@@ -632,20 +632,26 @@ def test_calibration_reuses_a_score_only_for_the_same_bytes_grader_and_configura
 
 def test_calibration_grades_the_bytes_it_hashed(tmp_path, monkeypatch):
     """A file edited while it is graded must not leave its old score under its new hash, nor the
-    new file's score under the old hash: the grader gets a private snapshot of the hashed bytes."""
+    new file's score under the old hash: the grader gets a private snapshot of the hashed bytes.
+    Each job's snapshot has a directory of its own, removed with its bytecode cache, so a later
+    job cannot load an earlier snapshot's bytecode."""
     cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_snapshot")
     src = tmp_path / "sampler.py"
     src.write_text("A = 1\n")
-    seen = {}
+    graded = []
 
     def fake_score(path, lane, cfg, work, confirm):
+        graded.append((Path(path), Path(path).read_text()))
+        (Path(path).parent / "__pycache__").mkdir()  # what importing the snapshot leaves behind
         src.write_text("A = 2\n")  # an edit during the run
-        seen["graded"] = Path(path).read_text()
         return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": 1.0}
 
     monkeypatch.setattr(cal.grade, "score_file", fake_score)
     out = tmp_path / "A0_start.json"
     rec = cal._job(("A0", "start", str(src), {"seed": 1}, str(out)))
-    assert seen["graded"] == "A = 1\n" and rec["sha256"] == hashlib.sha256(b"A = 1\n").hexdigest()
+    assert graded[0][1] == "A = 1\n" and rec["sha256"] == hashlib.sha256(b"A = 1\n").hexdigest()
     assert cal._current(out, grade.sha256(src), {"seed": 1}, rec["judge_digest"]) is None  # the edited file is scored again
-    assert list(tmp_path.glob("*.snapshot.py")) == []
+    rec2 = cal._job(("A0", "start", str(src), {"seed": 1}, str(out)))
+    assert graded[1][1] == "A = 2\n" and rec2["sha256"] == hashlib.sha256(b"A = 2\n").hexdigest()
+    assert graded[0][0].name == graded[1][0].name == "sampler.py" and graded[0][0].parent != graded[1][0].parent
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["A0_start.json", "sampler.py"]  # snapshots and caches are gone
