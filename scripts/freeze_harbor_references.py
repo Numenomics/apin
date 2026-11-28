@@ -181,9 +181,10 @@ def main(argv: list[str] | None = None) -> int:
         tmp.cleanup()
     for lane, why in broken.items():
         print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
-              f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. A frontier under "
-              f"the margin is replaced by the starting code (copy start.py over submission.py). Then rerun with "
-              f"--lanes {lane} --hidden-only.", file=sys.stderr)
+              f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. A frontier that "
+              f"fails or is under the margin is replaced by the starting code (copy start.py over submission.py). "
+              f"A starting code that fails must be repaired first. Then rerun with --lanes {lane} --hidden-only.",
+              file=sys.stderr)
     return 1 if broken else 0
 
 
