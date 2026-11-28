@@ -1,9 +1,9 @@
 {
   "lane": "A0",
   "label": "start",
-  "file": "harbor/tasks/a0-ground-up/tests/baseline.py",
+  "file": "/home/m0hawk/.t3/worktrees/apin/t3-2d6b0cf8-696045b21d46761f/harbor/tasks/a0-ground-up/tests/baseline.py",
   "config": {
-    "seed": 39389868,
+    "seed": 66842685,
     "dims": [
       6,
       20
@@ -12,96 +12,97 @@
     "n_chains": 48,
     "k_steps": 16,
     "adapt_draws": 100,
-    "horizon_steps": 500
+    "horizon_steps": 500,
+    "confirmation_seed": 16886668
   },
-  "wall_s": 257.9,
+  "wall_s": 181.9,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,
-  "soft_min_eff": 0.0003503255595069159,
+  "soft_min_eff": 9.92339822021967e-05,
   "per_repeat_soft_min": [
-    0.000361043496518362,
-    0.0003777903987267932,
-    0.00029730233050961235,
-    0.00033622813960261906,
-    0.00029429524986689386,
-    0.00038682643881733615,
-    0.00035777117730895083,
-    0.00040853289186209765
+    0.00011322621492050495,
+    0.00015271954467767753,
+    0.00029407103034629863,
+    8.975797302331408e-05,
+    0.00020350784670235527,
+    1.5728850100913965e-05,
+    6.214822040877421e-05,
+    0.00010356419600288973
   ],
   "per_repeat_by_class": [
     {
-      "gaussian_illcond": 0.00023069722748801806,
-      "funnel": 0.015517782923922111,
-      "banana": 0.003861361907736384,
-      "hybrid_rosenbrock": 0.0021008232317417377,
-      "student_t": 0.008372637331842205,
-      "mixture_crossable": 0.003078555587528459
+      "gaussian_illcond": 0.001026413503732445,
+      "funnel": 0.00040990277724449215,
+      "banana": 0.0013452231795518463,
+      "hybrid_rosenbrock": 7.236326868006662e-05,
+      "student_t": 0.0068876865312647115,
+      "mixture_crossable": 0.005055112349304252
     },
     {
-      "gaussian_illcond": 0.00024139547017457393,
-      "funnel": 0.01607600257159928,
-      "banana": 0.004369231560355887,
-      "hybrid_rosenbrock": 0.0022284192162015303,
-      "student_t": 0.009538912835402601,
-      "mixture_crossable": 0.022356616750400893
+      "gaussian_illcond": 0.0007037168459783697,
+      "funnel": 0.0008993530681151405,
+      "banana": 0.0007331935806536835,
+      "hybrid_rosenbrock": 9.759916329916534e-05,
+      "student_t": 0.008517307781571067,
+      "mixture_crossable": 0.010649781951507363
     },
     {
-      "gaussian_illcond": 0.00018996037800959127,
-      "funnel": 0.018687621532512678,
-      "banana": 0.003564178271746215,
-      "hybrid_rosenbrock": 0.0030590861273138152,
-      "student_t": 0.008372201718206686,
-      "mixture_crossable": 0.013917848089396043
+      "gaussian_illcond": 0.0009663906903305036,
+      "funnel": 0.000362962185247734,
+      "banana": 0.0011055720043287563,
+      "hybrid_rosenbrock": 0.00019154504030195334,
+      "student_t": 0.012675034744342882,
+      "mixture_crossable": 0.006257807386728505
     },
     {
-      "gaussian_illcond": 0.00021483469812795086,
-      "funnel": 0.015572818683916351,
-      "banana": 0.003305754149010393,
-      "hybrid_rosenbrock": 0.002472188400454825,
-      "student_t": 0.010438179800273492,
-      "mixture_crossable": 0.009420014548056533
+      "gaussian_illcond": 0.0008532522930462074,
+      "funnel": 0.0005527027393797515,
+      "banana": 0.0009698399523539241,
+      "hybrid_rosenbrock": 5.735236833291966e-05,
+      "student_t": 0.010429437983670969,
+      "mixture_crossable": 0.005270223128301887
     },
     {
-      "gaussian_illcond": 0.00018803911717612558,
-      "funnel": 0.016118212341464058,
-      "banana": 0.003436970169069916,
-      "hybrid_rosenbrock": 0.0029681536616283635,
-      "student_t": 0.007666726455626111,
-      "mixture_crossable": 0.02003591625129499
+      "gaussian_illcond": 0.0009342807278131676,
+      "funnel": 0.00030137603955328795,
+      "banana": 0.0016454174771484778,
+      "hybrid_rosenbrock": 0.00013119553928813216,
+      "student_t": 0.008942819470409251,
+      "mixture_crossable": 0.008666481775508533
     },
     {
-      "gaussian_illcond": 0.00024716322383535954,
-      "funnel": 0.01616562741957175,
-      "banana": 0.004661721750146944,
-      "hybrid_rosenbrock": 0.003063261203740814,
-      "student_t": 0.010745909630159487,
-      "mixture_crossable": 0.012193598457351941
+      "gaussian_illcond": 0.0009258697087256165,
+      "funnel": 0.0007995486766603974,
+      "banana": 0.0012018722744711462,
+      "hybrid_rosenbrock": 1.0049840419589528e-05,
+      "student_t": 0.00893047809517983,
+      "mixture_crossable": 0.006993824439127039
     },
     {
-      "gaussian_illcond": 0.0002285998422519262,
-      "funnel": 0.015321335848121283,
-      "banana": 0.004722873514649462,
-      "hybrid_rosenbrock": 0.002488718573336541,
-      "student_t": 0.014379122109611517,
-      "mixture_crossable": 0.008693476646531481
+      "gaussian_illcond": 0.0010032243844889305,
+      "funnel": 0.0004619355281607302,
+      "banana": 0.0016031332115417055,
+      "hybrid_rosenbrock": 3.970974709598316e-05,
+      "student_t": 0.009261990878307444,
+      "mixture_crossable": 0.007069420319387115
     },
     {
-      "gaussian_illcond": 0.000261040895413591,
-      "funnel": 0.016028791425890098,
-      "banana": 0.003933139986745855,
-      "hybrid_rosenbrock": 0.002328192249032988,
-      "student_t": 0.009483272467260806,
-      "mixture_crossable": 0.025313286970758582
+      "gaussian_illcond": 0.0007148490048353069,
+      "funnel": 0.0006904578040522133,
+      "banana": 0.001468704116382795,
+      "hybrid_rosenbrock": 6.617430767314652e-05,
+      "student_t": 0.008384664208810212,
+      "mixture_crossable": 0.007517017523112386
     }
   ],
   "by_class": {
-    "banana": 0.003949166289073856,
-    "funnel": 0.016157697777170094,
-    "gaussian_illcond": 0.00022384347241190006,
-    "hybrid_rosenbrock": 0.0025635428981947597,
-    "mixture_crossable": 0.012182389612768966,
-    "student_t": 0.009700545816232236
+    "banana": 0.0012205127081418602,
+    "funnel": 0.0005239978768170615,
+    "gaussian_illcond": 0.0008829757394505596,
+    "hybrid_rosenbrock": 6.363285551238994e-05,
+    "mixture_crossable": 0.006993002852505356,
+    "student_t": 0.009125688115303676
   },
   "error": null,
   "failed_targets": []
