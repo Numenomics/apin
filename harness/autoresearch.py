@@ -39,10 +39,9 @@ from . import flywheel, grade, judge, logdensity, queue
 from .grade import IMPROVEMENT_MARGIN
 from .models import ROOT
 
-# Tie band for the simplicity rule. At the standard configuration, copies of one sampler that
-# differ only in their random numbers score within 2.5% of each other (p95 1.1%, the A/A
-# calibration in harbor/README.md). A candidate within 2% of the best is therefore
-# indistinguishable from it, and the simpler file wins.
+# Tie band for the simplicity rule. Copies of one sampler that differ only in their random
+# numbers score further apart than this (the A/A calibration in harbor/README.md), so a
+# candidate within 2% of the best is indistinguishable from it, and the simpler file wins.
 TIE_BAND = 0.02
 START_FILE = "start.py"
 YARDSTICK_FILE = "yardstick.json"

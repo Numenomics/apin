@@ -28,7 +28,7 @@ DEFAULT_PRICING = ROOT / "benchmarks" / "pricing.json"
 RULE_BREAKS = ROOT / "benchmarks" / "rule_breaks.json"
 DEFAULT_OUT_JSON = ROOT / "flywheel" / "public" / "data" / "benchmark.json"
 TASKS_DIR = ROOT / "harbor" / "tasks"
-DEFAULT_RELEASE = "bench-v0.3.0"  # the current release. A job is never assigned to it by default.
+DEFAULT_RELEASE = "bench-v0.4.0"  # the current release. A job is never assigned to it by default.
 
 _TEST_CMD_RE = re.compile(
     r"\b(pytest|apin\s+(invariance|autoresearch\s+eval|score|track)|harbor/verify\.py|verify\.py)\b"
@@ -371,7 +371,7 @@ def parse_trial_dir(trial_dir: Path, pricing: dict[str, Any], *, release_tag: st
 def scan_jobs(jobs_dirs: list[Path], pricing: dict[str, Any], *, release_tag: str | None = None) -> list[dict[str, Any]]:
     """Every attempt found under the given Harbor jobs directories.
 
-    A job belongs to the release its directory name starts with (`bench-v0.3.0-...`). A job
+    A job belongs to the release its directory name starts with (`bench-v0.4.0-...`). A job
     without that prefix is skipped unless `release_tag` names its release: an old or a smoke
     job must not land on the current leaderboard by default."""
     trials: list[dict[str, Any]] = []

@@ -111,7 +111,7 @@ def test_invariance_passes_good_hmc_and_catches_ula_and_identity():
             return y, None
         return x, None
 
-    bad = invariance.check_target_invariance(tgt, (big_ula_adapt, big_ula_trans), seed=7, n_chains=256, k_steps=20)
+    bad = invariance.check_target_invariance(tgt, (big_ula_adapt, big_ula_trans), seed=7, n_chains=1024, k_steps=20)
     assert not bad.passed and not bad.invariance_ok, bad
 
 
@@ -368,3 +368,137 @@ def test_calibrate_mdb_detects_known_bad_kernels():
     assert by["ula_h=0.9"]["detected"], by["ula_h=0.9"]
     assert by["mala_discount=0.5"]["detected"], by["mala_discount=0.5"]
     assert by["hmc_missing_jacobian"]["detected"], by["hmc_missing_jacobian"]
+
+
+def test_ess_gain_counts_only_what_the_chains_added():
+    rng = np.random.default_rng(3)
+    starts = rng.standard_normal((2000, 1))
+    assert invariance.ess_gain(np.repeat(starts, 16, axis=1)) == 0.0     # frozen: nothing gained
+    assert 14.0 < invariance.ess_gain(rng.standard_normal((2000, 16))) < 16.0   # independent: k - 1
+
+    def ar1(rho: float) -> np.ndarray:
+        x, out = starts[:, 0].copy(), []
+        for _ in range(16):
+            x = rho * x + math.sqrt(1.0 - rho * rho) * rng.standard_normal(x.size)
+            out.append(x)
+        return np.stack(out, axis=1)
+
+    slow, fast = invariance.ess_gain(ar1(0.99)), invariance.ess_gain(ar1(0.5))
+    assert 0.0 < slow < 0.1 < 4.0 < fast < 6.0
+    assert invariance.ess_gain(np.full((8, 16), math.nan)) == 0.0
+    # Errors that cancel exactly are credited as k independent draws, not without bound.
+    assert invariance.ess_gain(np.tile([-0.5, 0.5], (48, 8))) == 16.0
+
+
+def test_a_cheap_kernel_that_barely_moves_does_not_outscore_one_that_mixes():
+    """The efficiency used to be Var / MSE of chains from fixed dispersed starts. A chain that
+    stayed at its start kept an ESS near 0.14 on the banana, so the cheapest kernel won."""
+    tgt = shapes.Banana(4, seed=3, rotated=True)
+
+    def adapt(oracle, budget, rng):
+        x = np.zeros(oracle.dim)
+        oracle.log_density(x)
+        return {}, (x, None), [1.0], "none"
+
+    def crawl(tuning, chain, oracle, rng):   # random walk with a tiny step: 2 density calls
+        x = chain.position
+        y = x + 0.02 * rng.standard_normal(x.size)
+        if math.log(rng.uniform()) < oracle.log_density(y) - oracle.log_density(x):
+            return y, None
+        return x, None
+
+    def hmc(tuning, chain, oracle, rng):     # 12 leapfrog steps: 13 gradient calls
+        x = chain.position
+        lp, g = oracle.log_density_gradient(x)
+        p = rng.standard_normal(x.size)
+        h0, y, eps = lp - 0.5 * float(p @ p), x.copy(), 0.25
+        for _ in range(12):
+            p = p + 0.5 * eps * g
+            y = y + eps * p
+            lpy, g = oracle.log_density_gradient(y)
+            if not math.isfinite(lpy):
+                return x, None
+            p = p + 0.5 * eps * g
+        if math.log(rng.uniform()) < lpy - 0.5 * float(p @ p) - h0:
+            return y, None
+        return x, None
+
+    kw = dict(seed=5, n_chains=48, k_steps=16)
+    slow = invariance.check_target_invariance(tgt, (adapt, crawl), **kw)
+    good = invariance.check_target_invariance(tgt, (adapt, hmc), **kw)
+    assert slow.passed and good.passed, (slow.reason, good.reason)
+    assert slow.cost_per_chain < 0.1 * good.cost_per_chain
+    assert slow.ess_gain < 0.01 < 1.0 < good.ess_gain
+    assert good.empirical_efficiency > 10.0 * slow.empirical_efficiency
+
+
+@pytest.mark.parametrize("hot", [1.0, math.nextafter(1.0, 0.0)])
+def test_reordering_frozen_walkers_gains_nothing(hot):
+    """Shuffling an ensemble moves every walker and calls the oracle only once, but adds no draw.
+    The same holds when the other walkers are declared a hair hotter than the cold one."""
+    tgt = shapes.IllCondGaussian(3, seed=5, rotated=False, kappa=4.0)
+
+    def adapt(oracle, budget, rng):
+        pos = np.zeros((4, oracle.dim))
+        oracle.log_density(pos[0])
+        return {}, Chain(pos, None), [1.0, hot, hot, hot], "none"
+
+    def shuffle(tuning, chain, oracle, rng):
+        return Chain(chain.position[rng.permutation(4)], None)
+
+    res = invariance.check_target_invariance(tgt, (adapt, shuffle), seed=3, n_chains=48, k_steps=12)
+    assert res.invariance_ok and res.mean_movement_sd > 0.1, res
+    assert res.ess_gain == 0.0 and res.empirical_efficiency == 0.0
+    assert not res.mixing_ok and not res.passed and "never changed" in res.reason
+
+
+def test_a_kernel_that_is_stationary_only_every_second_step_fails_invariance():
+    """x -> 4 - x -> x returns to its exact start after every even number of steps. Efficiency
+    scores every step, so the stationarity tests also read each chain after an odd earlier step."""
+    def adapt(oracle, budget, rng):
+        x = np.zeros(oracle.dim)
+        oracle.log_density(x)
+        return {}, (x, None), [1.0], "none"
+
+    def two_cycle(tuning, chain, oracle, rng):
+        y = 4.0 - chain.position
+        oracle.log_density(y)
+        return y, None
+
+    for tgt in (shapes.IllCondGaussian(4, seed=11, rotated=True, kappa=10.0), shapes.Banana(4, seed=3, rotated=True)):
+        res = invariance.check_target_invariance(tgt, (adapt, two_cycle), seed=7, n_chains=48, k_steps=16)
+        assert not res.invariance_ok and "after an odd earlier step" in res.reason, res
+
+    # A slow cycle: a sixteenth of a turn per step about a point one SD from the mean. It is two
+    # SDs off target at step 8, nearly home at step 15 and home at step 16.
+    disc = shapes.IllCondGaussian(2, seed=11, rotated=True, kappa=1.0)
+    centre = disc.from_latent(np.array([1.0, 0.0]))
+    cos, sin = math.cos(math.pi / 8.0), math.sin(math.pi / 8.0)
+
+    def slow_cycle(tuning, chain, oracle, rng):
+        d = chain.position - centre
+        y = centre + np.array([cos * d[0] - sin * d[1], sin * d[0] + cos * d[1]])
+        oracle.log_density(y)
+        return y, None
+
+    res = invariance.check_target_invariance(disc, (adapt, slow_cycle), seed=7, n_chains=48, k_steps=16)
+    assert not res.invariance_ok and not res.passed, res
+
+
+def test_a_slow_random_walk_on_student_t_scores_low_but_is_not_called_stuck():
+    tgt = shapes.StudentT(6, seed=5, rotated=False, nu=1.5)
+
+    def adapt(oracle, budget, rng):
+        x = np.zeros(oracle.dim)
+        oracle.log_density(x)
+        return {}, (x, None), [1.0], "none"
+
+    def crawl(tuning, chain, oracle, rng):
+        x = chain.position
+        y = x + 0.002 * rng.standard_normal(x.size)
+        if math.log(rng.uniform()) < oracle.log_density(y) - oracle.log_density(x):
+            return y, None
+        return x, None
+
+    res = invariance.check_target_invariance(tgt, (adapt, crawl), seed=3, n_chains=48, k_steps=16)
+    assert res.passed and 0.0 < res.ess_gain < 1e-3, res

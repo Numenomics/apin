@@ -39,10 +39,9 @@ from .models import ROOT
 PUBLIC_SEED = 15800004
 PUBLIC_CONFIRMATION_SEED = 60352169
 
-# The standard configuration. REPEATS comes from the A/A calibration in harbor/README.md
-# (scripts/calibrate_harbor_noise.py): at 8 repeats, copies of one sampler that differ only in their
-# random numbers scored at most 1.025x each other (p95 1.011, 26 copies over lanes A0 to A4). At 4
-# repeats they reached 1.23x, at 2 repeats 1.39x.
+# The standard configuration. REPEATS comes from an A/A calibration (scripts/calibrate_harbor_noise.py):
+# harbor/README.md lists how far copies of one sampler that differ only in their random numbers
+# score apart at 2, 4 and 8 repeats.
 REPEATS = 8
 DIMS = (6, 20)
 N_CHAINS = 48
@@ -50,8 +49,8 @@ K_STEPS = 16
 ADAPT_DRAWS = 100
 HORIZON_STEPS = 500
 
-# A speed-up counts as a gain only when it beats the comparison by this factor: twice the largest
-# A/A difference at 8 repeats.
+# A speed-up counts as a gain only when it beats the comparison by this factor. It was set from
+# the A/A calibration of an earlier efficiency measure. harbor/README.md has the current one.
 IMPROVEMENT_MARGIN = 1.05
 
 # The Tier 1 invariance and rank tests reject a correct sampler by chance now and then (about one
@@ -186,6 +185,8 @@ def _geo(vals) -> float:
 def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *, n_chains: int,
                k_steps: int, adapt_draws: int, lane: str | None, horizon_steps: int) -> dict:
     """Evaluate a submission on one suite via isolated workers. A failed check zeroes the soft-mins."""
+    if k_steps < 2:
+        raise ValueError("k_steps must be at least 2: efficiency is the ESS gained between the draws of a chain")
     per_target = []
     by_class: dict[str, list[float]] = {}
     by_class_short: dict[str, list[float]] = {}
@@ -204,7 +205,7 @@ def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *,
         eff_val = res.dual_horizon_eff if res.dual_horizon_eff > 0 else res.empirical_efficiency
         per_target.append({
             "family": tgt.family, "dim": tgt.dim, "rotated": tgt.rotated, "passed": res.passed,
-            "emp_eff": eff_val, "short_horizon_eff": res.short_horizon_eff,
+            "emp_eff": eff_val, "ess_gain": res.ess_gain, "short_horizon_eff": res.short_horizon_eff,
             "long_horizon_eff": res.long_horizon_eff, "b2_max": res.b2_max,
             "max_z": res.max_z, "z_threshold": res.z_threshold,
             "adapt_cost": res.adapt_cost, "adapt_cost_amortized": res.adapt_cost_amortized,

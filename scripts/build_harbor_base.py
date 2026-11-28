@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = ROOT / "harbor" / "tasks"
 BASE_DOCKERFILE = ROOT / "harbor" / "base.Dockerfile"
 
-RELEASE = "bench-v0.3.0"
+RELEASE = "bench-v0.4.0"
 BASE_IMAGE = "apin-harbor-base"
 
 # Copied verbatim (files or whole directories), relative to the repository root.

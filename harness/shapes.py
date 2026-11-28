@@ -50,6 +50,7 @@ class AnalyticTarget:
 
     family: str = ""
     multimodal: bool = False
+    unscored: tuple[str, ...] = ()  # functionals left out of efficiency (see efficiency_errors)
 
     def __init__(self, dim: int, seed: int, rotated: bool = False, scale_stress: float = 1.0):
         self.dim = int(dim)
@@ -140,6 +141,18 @@ class AnalyticTarget:
         """Return {functional_name: (exact_mean, exact_sd)} for every functional in latent_functionals()."""
         raise NotImplementedError
 
+    def efficiency_errors(self, z: np.ndarray) -> dict[str, np.ndarray]:
+        """The functionals that the efficiency measure scores (invariance.ess_gain), each minus
+        its exact mean, on latent draws z of shape (..., dim).
+
+        Every functional of `exact_truth()` is tested for invariance. Efficiency estimates an ESS
+        from a few dozen short chains, so it scores only continuous functionals whose squared
+        error has a finite variance. An indicator is constant on a chain that moves without
+        crossing its threshold, and one draw of a heavy-tailed moment can set the whole error. A
+        family names the functionals to leave out in `unscored`."""
+        funcs, truth = self.latent_functionals(z), self.exact_truth()
+        return {name: funcs[name] - mu for name, (mu, sd) in truth.items() if sd > 0 and name not in self.unscored}
+
 
 class IllCondGaussian(AnalyticTarget):
     family = "gaussian_illcond"
@@ -196,6 +209,7 @@ class NealsFunnel(AnalyticTarget):
     """Neal's funnel: v = z[0] ~ N(0, 3^2), z[1:] | v ~ N(0, exp(v))."""
 
     family = "funnel"
+    unscored = ("neck_v_lt_m6", "neck_v_lt_m3")
 
     def __init__(self, dim: int, seed: int, rotated: bool = False, scale_stress: float = 1.0, v_sd: float = 3.0):
         if dim < 2:
@@ -452,6 +466,12 @@ class StudentT(AnalyticTarget):
             out["z0_sq"] = (v, math.sqrt(m4 - v ** 2))
         return out
 
+    def efficiency_errors(self, z: np.ndarray) -> dict[str, np.ndarray]:
+        # The moments are heavy-tailed and the rest are indicators. The rank F(z0) - 1/2 is
+        # uniform on (-1/2, 1/2): its value scores location and its magnitude scores spread.
+        rank = student_t_dist.cdf(z[..., 0], self.nu) - 0.5
+        return {"z0_rank": rank, "z0_rank_abs": np.abs(rank) - 0.25}
+
 
 class GaussianMixture(AnalyticTarget):
     """2-component isotropic Gaussian mixture along z[0], with exact rejection-sampled tempered draws
@@ -461,6 +481,7 @@ class GaussianMixture(AnalyticTarget):
                  separation: float = 3.0, weights: tuple[float, float] = (0.5, 0.5), multimodal: bool = False):
         super().__init__(dim, seed, rotated=rotated, scale_stress=scale_stress)
         self.family = "mixture_separated" if multimodal else "mixture_crossable"
+        self.unscored = ("mode1_weight",)
         self.multimodal = multimodal
         self.sep = float(separation)
         self.w = np.asarray(weights, dtype=float)

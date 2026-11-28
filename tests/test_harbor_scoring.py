@@ -100,7 +100,8 @@ def test_scoring_constants_are_named_once(verify):
 
 
 def test_seeds_are_rotated_and_disjoint(verify):
-    retired = {88421077, 39389868, 78210474, 43547104, 64244275, 33259997, 10459241, 28495072, 91346270}
+    retired = {88421077, 39389868, 78210474, 43547104, 64244275, 33259997, 10459241, 28495072, 91346270,
+               72432996, 75713498, 42671534, 64942388, 43003757}
     seeds = [verify.HIDDEN_VERIFIER_SEED, verify.HIDDEN_CONFIRMATION_SEED,
              grade.PUBLIC_SEED, grade.PUBLIC_CONFIRMATION_SEED]
     assert not retired & set(seeds)
