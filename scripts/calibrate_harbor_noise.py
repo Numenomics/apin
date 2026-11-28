@@ -72,9 +72,10 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     t0 = time.perf_counter()
     work = Path(out_json).with_suffix(".work")
     # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
+    sha, digest = grade.sha256(Path(path)), judge.judge_digest()  # the keys of what is about to be graded
     score = grade.score_file(Path(path), lane, cfg, work, confirm=False)
-    rec = {"lane": lane, "label": label, "file": path, "sha256": grade.sha256(Path(path)), "config": cfg,
-           "judge_digest": judge.judge_digest(), "wall_s": round(time.perf_counter() - t0, 1),
+    rec = {"lane": lane, "label": label, "file": path, "sha256": sha, "config": cfg,
+           "judge_digest": digest, "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",
                                          "per_repeat_by_class", "by_class", "error", "failed_targets")}}
     Path(out_json).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")

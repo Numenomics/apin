@@ -155,12 +155,11 @@ def test_yardsticks_are_current(lane):
 
 @pytest.mark.parametrize("lane", ["A0", "A1", "A2", "A3", "A4"])
 def test_a_frozen_frontier_is_the_starting_code_or_beats_it_by_the_margin(verify, lane):
-    """The frontier rule. A lane's submission.py, frozen as tests/frontier.py, is its starting
-    code or a file that passes every check and beats the starting code by the margin on the
-    verifier seeds. A frontier tuned to an earlier grader must not stay the incumbent."""
-    tests = TASKS / verify.LANE_TASKS[lane] / "tests"
-    assert (tests / "frontier.py").read_bytes() == (ROOT / "autoresearch" / "lanes" / lane / "submission.py").read_bytes()
-    scores = verify.load_frozen(tests)["scores"]
+    """The frontier rule. A lane's frozen frontier, tests/frontier.py, is its starting code or a
+    file that passes every check and beats the starting code by the margin on the verifier seeds.
+    A frontier tuned to an earlier grader must not stay the incumbent. (test_frozen_scores_are_current
+    ties the frozen score to the bytes of tests/frontier.py.)"""
+    scores = verify.load_frozen(TASKS / verify.LANE_TASKS[lane] / "tests")["scores"]
     assert verify.frontier_problem(scores["start"], scores["frontier"]) is None
 
 

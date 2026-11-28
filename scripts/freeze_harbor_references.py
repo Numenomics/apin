@@ -180,10 +180,14 @@ def main(argv: list[str] | None = None) -> int:
     if tmp:
         tmp.cleanup()
     for lane, why in broken.items():
+        if grade.soft_min(hidden[lane]["start"]) is None:
+            fix = ("Repair the starting code, then run scripts/sync_harbor_tests.py and the whole freeze again: "
+                   "a new start.py also needs a new public yardstick.")
+        else:
+            fix = (f"Replace the frontier by the starting code (copy start.py over submission.py) and rerun with "
+                   f"--lanes {lane} --hidden-only.")
         print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
-              f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. A frontier that "
-              f"fails or is under the margin is replaced by the starting code (copy start.py over submission.py). "
-              f"A starting code that fails must be repaired first. Then rerun with --lanes {lane} --hidden-only.",
+              f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. {fix}",
               file=sys.stderr)
     return 1 if broken else 0
 
