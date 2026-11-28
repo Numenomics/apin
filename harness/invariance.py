@@ -592,7 +592,8 @@ def check_target_invariance(
     # Efficiency scores every step, so every step must be stationary, not only the last. The
     # tests therefore also read each chain once before the end: after step 1, 3, 5, ... in turn
     # over the chains. A kernel that leaves the target and is back by the last step
-    # (x -> T x -> x, or a slow rotation) is read while it is away.
+    # (x -> T x -> x, or a slow rotation) is away at some of those steps, and the chains read
+    # there show it when it is far enough away for 48 chains to tell (RULINGS.md R-012).
     odd_steps = list(range(0, k_steps - 1, 2))  # 0-based: after an odd number of steps
     early_step = [odd_steps[c % len(odd_steps)] for c in range(n_chains)] if odd_steps else []
     early_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
@@ -960,7 +961,8 @@ def calibrate_mdb(
 
 
 def soft_min_power_mean(values: list[float], p: float = -4.0) -> float:
-    """Power mean M_p(x) = (mean(x^p))^(1/p) with p = -4 (Council D3 soft-min)."""
+    """Power mean M_p(x) = (mean(x^p))^(1/p) with p = -4 (Council D3 soft-min). harness/tracks.py
+    uses it. The grader combines classes with grade.class_score."""
     arr = np.asarray(values, dtype=float)
     if len(arr) == 0 or np.any(arr <= 0.0) or not np.all(np.isfinite(arr)):
         return 0.0

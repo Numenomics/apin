@@ -11,7 +11,8 @@ For each lane this script
        - hidden: tests/baseline.py (the same bytes as start.py), tests/reference.py and
          tests/frontier.py on the hidden verifier seeds of harbor/verify.py, written to
          tests/frozen_scores.json (never shipped to agents),
-  3. keys every score by lane, judge digest, scoring config and the file's SHA-256.
+  3. keys every score by lane, judge digest, scoring config and the file's SHA-256,
+  4. checks the frontier rule (`frontier_problem`) and exits with status 1 when a lane breaks it.
 
 A file scored for several lanes with the same seam (A0, A2 and A3 run the whole sampler; A1 and A4
 have their own seams) is scored once. Rerun this after any change to a module in the judge digest
@@ -61,6 +62,23 @@ def _seam(lane: str) -> str:
 def _score(args: tuple[str, str, dict, str]) -> tuple[tuple, dict]:
     lane, path, cfg, work = args
     return (args[0], args[1], json.dumps(cfg, sort_keys=True)), grade.score_file(Path(path), lane, cfg, Path(work))
+
+
+def frontier_problem(start: dict, frontier: dict) -> str | None:
+    """The frontier rule: a lane's submission.py is either its starting code, or a file that
+    passes every check and beats the starting code by the improvement margin on the verifier
+    seeds. Returns what is wrong with a frozen frontier score, or None.
+
+    A frontier tuned to an earlier grader can fall behind the starting code under a new one. It
+    must not stay the lane's incumbent or the benchmark's frontier denominator then."""
+    if frontier.get("sha256") == start.get("sha256"):
+        return None
+    up = grade.speedup(frontier, start)
+    if up is None:
+        return "fails a check on the verifier seeds" if grade.soft_min(start) else "has no valid starting-code score"
+    if up < grade.IMPROVEMENT_MARGIN:
+        return f"scores {up:.2f}x of the starting code on the verifier seeds, under the {grade.IMPROVEMENT_MARGIN}x margin"
+    return None
 
 
 def _git_commit(path: Path) -> str | None:
@@ -160,7 +178,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"done in {time.perf_counter() - t0:.0f}s")
     if tmp:
         tmp.cleanup()
-    return 0
+    broken = {lane: why for lane in lanes if not a.public_only
+              and (why := frontier_problem(hidden[lane]["start"], hidden[lane]["frontier"]))}
+    for lane, why in broken.items():
+        print(f"FRONTIER RULE: autoresearch/lanes/{lane}/submission.py {why}. Copy start.py over it "
+              f"and rerun with --lanes {lane} --hidden-only.", file=sys.stderr)
+    return 1 if broken else 0
 
 
 if __name__ == "__main__":

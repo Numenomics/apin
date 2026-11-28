@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harness import grade  # noqa: E402
+from harness import grade, judge  # noqa: E402
 
 ENTRY_POINTS = ("adapt", "adapt_metric", "adapt_transport")
 
@@ -73,7 +73,8 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     work = Path(out_json).with_suffix(".work")
     # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
     score = grade.score_file(Path(path), lane, cfg, work, confirm=False)
-    rec = {"lane": lane, "label": label, "file": path, "config": cfg, "wall_s": round(time.perf_counter() - t0, 1),
+    rec = {"lane": lane, "label": label, "file": path, "config": cfg, "judge_digest": judge.judge_digest(),
+           "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",
                                          "per_repeat_by_class", "by_class", "error", "failed_targets")}}
     Path(out_json).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
@@ -163,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
 
     verify = _load_verify()
     cfg = verify.scoring_config(repeats=a.max_repeats, **({"seed": a.seed} if a.seed is not None else {}))
+    digest = judge.judge_digest()
     out_dir = a.out_dir
     copies_dir = out_dir / "copies"
     copies_dir.mkdir(parents=True, exist_ok=True)
@@ -185,7 +187,8 @@ def main(argv: list[str] | None = None) -> int:
             out_json = out_dir / f"{lane}_{label}.json"
             if out_json.is_file():
                 prev = json.loads(out_json.read_text())
-                if prev.get("config") == cfg:
+                # A score of an earlier grader is not a score of this one.
+                if prev.get("config") == cfg and prev.get("judge_digest") == digest:
                     continue
             jobs.append((lane, label, str(p), cfg, str(out_json)))
 
@@ -201,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{lane} {label}: FAILED {type(e).__name__}: {e}", flush=True)
 
     recs = [json.loads(p.read_text()) for p in sorted(out_dir.glob("A*_*.json"))]
-    recs = [r for r in recs if r.get("config") == cfg]
+    recs = [r for r in recs if r.get("config") == cfg and r.get("judge_digest") == digest]
     repeats_list = tuple(R for R in (1, 2, 4, 8, 16) if R <= a.max_repeats)
-    summary = {"config": cfg, "copies": a.copies, **summarize(recs, repeats_list)}
+    summary = {"config": cfg, "judge_digest": digest, "copies": a.copies, **summarize(recs, repeats_list)}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for R in repeats_list:
         p = summary["pooled"].get(f"r{R}") or {}

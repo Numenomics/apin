@@ -91,7 +91,7 @@ def test_scoring_constants_are_named_once(verify):
     import inspect
 
     assert inspect.signature(verify.classify).parameters["margin"].default == grade.IMPROVEMENT_MARGIN
-    assert verify.IMPROVEMENT_MARGIN == grade.IMPROVEMENT_MARGIN == 1.05 and grade.REPEATS == 8
+    assert verify.IMPROVEMENT_MARGIN == grade.IMPROVEMENT_MARGIN == 1.15 and grade.REPEATS == 8
     # The verifier is the grader at the standard configuration with the hidden seeds in place of
     # the public ones: nothing else differs.
     hidden, public = verify.scoring_config(), grade.config()
@@ -151,6 +151,61 @@ def test_yardsticks_are_current(lane):
     yd = autoresearch.load_yardstick(lane)
     assert yd["config"] == grade.config() and yd["config"]["seed"] == grade.PUBLIC_SEED
     assert yd["sha256"] == grade.sha256(ROOT / "autoresearch" / "lanes" / lane / "start.py")
+
+
+@pytest.mark.parametrize("lane", ["A0", "A1", "A2", "A3", "A4"])
+def test_a_frozen_frontier_is_the_starting_code_or_beats_it_by_the_margin(verify, lane):
+    """The frontier rule. A lane's submission.py, frozen as tests/frontier.py, is its starting
+    code or a file that passes every check and beats the starting code by the margin on the
+    verifier seeds. A frontier tuned to an earlier grader must not stay the incumbent."""
+    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_rule")
+    tests = TASKS / verify.LANE_TASKS[lane] / "tests"
+    assert (tests / "frontier.py").read_bytes() == (ROOT / "autoresearch" / "lanes" / lane / "submission.py").read_bytes()
+    scores = verify.load_frozen(tests)["scores"]
+    assert freeze.frontier_problem(scores["start"], scores["frontier"]) is None
+
+
+def test_frontier_rule_on_synthetic_scores():
+    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_rule_synthetic")
+    m = grade.IMPROVEMENT_MARGIN
+
+    def den(sha, sm):
+        return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm}
+
+    assert freeze.frontier_problem(den("a", 1.0), den("a", 1.0)) is None  # the starting code itself
+    assert freeze.frontier_problem(den("a", 1.0), den("b", m)) is None
+    assert "under the" in freeze.frontier_problem(den("a", 1.0), den("b", m * 0.99))
+    assert "fails a check" in freeze.frontier_problem(den("a", 1.0), den("b", None))
+
+
+def test_every_class_counts_equally_in_the_score():
+    """The score is the geometric mean of the class efficiencies, so a speed-up is the geometric
+    mean of the class speed-ups whatever each class's absolute level. Classes here differ by 100x,
+    as hybrid Rosenbrock and the Gaussians do."""
+    start = {"hard": 1e-4, "mid": 1e-3, "easy": 1e-2}
+    up = lambda score: grade.class_score(score.values()) / grade.class_score(start.values())  # noqa: E731
+
+    for cls in start:  # the same gain on any one class is worth the same
+        assert up({**start, cls: 8 * start[cls]}) == pytest.approx(2.0)
+    # A loss on an easy class is paid for. Under the earlier p = -4 power mean it cost under 0.1%.
+    assert up({**start, "easy": start["easy"] / 8}) == pytest.approx(0.5)
+    # Halving one class and doubling another cancel.
+    assert up({"hard": 2e-4, "mid": 5e-4, "easy": 1e-2}) == pytest.approx(1.0)
+    # A class with no efficiency has no score, and neither has an empty suite.
+    assert grade.class_score([1e-3, 0.0]) == 0.0 and grade.class_score([]) == 0.0
+    assert grade.class_score([1e-3, float("nan")]) == 0.0
+
+
+def test_the_suite_score_is_the_class_score_of_its_targets(verify):
+    """eval_suite's formula, through scores_from_targets: geometric mean within a class, then
+    class_score over classes, then geometric mean over repeats."""
+    effs = [[1e-2, 1e-4, 1e-3], [4e-2, 1e-4, 1e-3]]
+    res, suites = _fake_res(verify, effs, [["", "", ""], ["", "", ""]])
+    rebuilt = grade.scores_from_targets(res, suites)
+    per_repeat = [math.prod(e) ** (1 / 3) for e in effs]
+    assert rebuilt["per_repeat_soft_min"] == pytest.approx(per_repeat)
+    assert rebuilt["soft_min_eff"] == pytest.approx(math.sqrt(per_repeat[0] * per_repeat[1]))
+    assert rebuilt["short_horizon_soft_min"] == pytest.approx(rebuilt["soft_min_eff"] / 2)
 
 
 def test_test_sh_grades_in_isolated_mode_from_the_tests_dir(verify):

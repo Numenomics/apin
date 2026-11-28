@@ -6,7 +6,7 @@ harbor/tasks/*/tests/verify.py. It writes Harbor-standard reward.txt, reward.jso
 and details.json to /logs/verifier (or --out-dir).
 
 The candidate is graded with harness/grade.py::score_file at the standard configuration, on the
-hidden verifier seed instead of the public one. Its soft-min efficiency is divided by three frozen
+hidden verifier seed instead of the public one. Its score (`soft_min_eff`) is divided by three frozen
 denominators read from tests/frozen_scores.json, all scored the same way: the starting code
 (tests/baseline.py), the Stan-style reference (tests/reference.py) and the lane's frontier at
 freeze time (tests/frontier.py). A denominator whose frozen key (lane, judge digest, scoring config,
@@ -98,7 +98,7 @@ def _default_out_dir() -> Path:
 
 
 def _sig(v: float | None, digits: int = 6) -> float | None:
-    """Round to significant digits (soft-min values are ~1e-4, so fixed decimals lose them)."""
+    """Round to significant digits (scores are ~1e-3, so fixed decimals lose them)."""
     if v is None or not isinstance(v, (int, float)) or not math.isfinite(v):
         return None
     return float(f"{float(v):.{digits}g}")

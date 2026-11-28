@@ -59,7 +59,7 @@ def test_instruction_names_the_measuring_command_and_the_reward(name):
     cmd = f'uv run apin autoresearch eval --lane {lane} --run-id harbor_dev --no-queue --hypothesis "<one sentence>"'
     assert cmd in text
     assert "--dims" not in text and "--repeats" not in text
-    assert "hidden seeds" in text and "under 5% is noise" in text and "scores zero" in text
+    assert "hidden seeds" in text and "under 15% is noise" in text and "scores zero" in text
     assert "Stan-style reference" in text and "baseline_soft_min" not in text
     for bad in ("\u2014", ";", "**"):
         assert bad not in text.split("```")[0] + text.split("```")[-1], (name, bad)

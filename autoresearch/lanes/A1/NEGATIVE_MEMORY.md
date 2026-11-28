@@ -1,6 +1,6 @@
 # Negative Result Memory (`NEGATIVE_MEMORY.md`)
 
-> **Scoring change, 2026-11-28 (bench-v0.4.0).** Entries dated before this were judged by the previous efficiency measure: the error of late-window means from fixed dispersed starts, which rewarded cheap kernels on chains that did not move. An entry that failed only on its Tier 1 speed-up may no longer hold, and a hypothesis may retry it by naming its ID and this change. Entries about invalid kernels, CmdStan runs or real posteriors are not affected.
+> **Scoring change, 2026-11-28 (bench-v0.4.0).** Entries dated before this were judged by the previous efficiency measure: the error of late-window means from fixed dispersed starts, which rewarded cheap kernels on chains that did not move. An entry that failed only on its Tier 1 speed-up may no longer hold, and a hypothesis may retry it by naming its ID and this change. Entries about invalid kernels, CmdStan runs or real posteriors are not affected. Entries that mention the p=-4 soft-min or a 5% margin predate the geometric mean over classes and the 15% margin.
 
 Append-only ledger of **falsified hypotheses** injected into every autoresearch agent prompt before proposal generation. Pre-seeded from `apin`'s prior campaign (`REPORT.md` §6 and `HANDOFF.md`, experiments W-1..W-77).
 

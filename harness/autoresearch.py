@@ -6,7 +6,7 @@ from the candidate's speed-up over the lane's starting code.
 
 Each lane directory holds its frozen starting code (`start.py`) and the frozen public-seed score
 of that code (`yardstick.json`, written by scripts/freeze_harbor_references.py). The speed-up is
-candidate soft-min / yardstick soft-min. It is deterministic for a given file and comparable across
+candidate score / yardstick score. It is deterministic for a given file and comparable across
 runs and agents, because every trial is scored on the same seeds and configuration.
 
 Decisions (KEPT_DECISIONS in harness/flywheel.py are the kept ones):
@@ -760,7 +760,7 @@ def build_research_brief(
                     lines.append(f"- Current compatible frontier: `{fid}` ({sp_s}) by `{who}` — {hyp}")
                     weak = _weakest_classes(_node_by_class(lane_frontier))
                     if weak:
-                        lines.append(f"- Frontier weakest target classes (attack these first): {weak}")
+                        lines.append(f"- Frontier's lowest class efficiencies (every class counts equally in the score): {weak}")
                     local_sub = lane_dir / "submission.py" if lane_dir is not None else None
                     local_sha = _submission_stats(local_sub)[0] if (local_sub and local_sub.is_file()) else None
                     f_sha = lane_frontier.get("code_sha")
@@ -874,7 +874,7 @@ def build_research_brief(
                 )
                 if ranked_cls:
                     weakest = ", ".join(f"{k}={v:.4g}" for k, v in ranked_cls[:3])
-                    lines.append(f"- Weakest target classes (attack these first): {weakest}")
+                    lines.append(f"- Lowest class efficiencies (every class counts equally in the score): {weakest}")
             if tail_non_kept >= stall_window:
                 lines.append(
                     f"- **STALL DETECTED ({tail_non_kept} consecutive non-kept trials):** "
@@ -911,7 +911,7 @@ def build_research_brief(
             "## Action Checklist",
             "- Start from the live Flywheel frontier when one exists (`fetch --node <id>` + `--fork-of <id>`), and prefer **composing** compatible verified ideas across lanes (`--combines <id>`) before inventing complex heuristics.",
             "- Score each edit with `uv run apin autoresearch eval --lane " + lane + " --run-id <RUN_ID> --hypothesis \"...\"`. "
-            "It prints the speed-up over the starting code. A difference under 5% is noise.",
+            "It prints the speed-up over the starting code. A difference under 15% is noise.",
             "- Record reusable learnings via `uv run apin autoresearch note add --kind insight --lane " + lane + " --title \"...\" --body \"...\"`.",
             "- Freeze `submission.py` before running full real-Stan verification (`apin run logdensity` + `apin score --submission`).",
         ]

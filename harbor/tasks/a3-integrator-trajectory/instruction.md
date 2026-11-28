@@ -18,9 +18,9 @@ Run this after every change:
 uv run apin autoresearch eval --lane A3 --run-id harbor_dev --no-queue --hypothesis "<one sentence>"
 ```
 
-It prints `METRIC speedup=<x>`, the speed-up of your file over the starting code on public seeds. The unchanged file scores 1.0. A difference under 5% is noise. The tool says whether a change beat your best kept version by at least 5% and keeps that version in `/app/autoresearch/lanes/A3/runs/harbor_dev/incumbent.py`.
+It prints `METRIC speedup=<x>`, the speed-up of your file over the starting code on public seeds. The unchanged file scores 1.0. A difference under 15% is noise. The tool says whether a change beat your best kept version by at least 15% and keeps that version in `/app/autoresearch/lanes/A3/runs/harbor_dev/incumbent.py`.
 
-The score is a soft minimum over the target classes, so the weakest class sets it. A large gain on an easy class can vanish behind a small loss on the hardest one. Check the `CLASS_METRIC` lines after every run and work on the lowest class.
+The score is the geometric mean over six target classes, so every class counts equally. Your speed-up is the geometric mean of the six class speed-ups. A loss on one class must be paid for by gains on the others: halving one class needs a 2x gain spread over the rest. A class where the sampler does not move at all fails the run. Check the `CLASS_METRIC` lines after every run. A gain on any class raises the score.
 
 ## How you are graded
 

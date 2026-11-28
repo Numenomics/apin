@@ -25,7 +25,7 @@ uv run apin autoresearch brief --lane A1
 uv run apin autoresearch eval --lane A1 --run-id <handle>_a1 --hypothesis "baseline: unmodified local incumbent"
 ```
 
-Then edit `autoresearch/lanes/A1/submission.py`, write a one-sentence hypothesis stating what you expect, and run the `eval` command again with that sentence in `--hypothesis`. It prints your speed-up over the lane's starting code and says whether it kept the change. A change is kept when it beats the best version of your run by at least 5%.
+Then edit `autoresearch/lanes/A1/submission.py`, write a one-sentence hypothesis stating what you expect, and run the `eval` command again with that sentence in `--hypothesis`. It prints your speed-up over the lane's starting code and says whether it kept the change. A change is kept when it beats the best version of your run by at least 15%.
 
 ## What this is
 
@@ -74,7 +74,7 @@ Each lane has a brief in `autoresearch/lanes/<LANE>/program.md` and a list of re
 | Word | Meaning |
 |---|---|
 | **Lane** | Where you work: one editable file (a declared set of source paths in `S2`) and one fixed judge. `A0` to `A4`, `S2` and `S3`. |
-| **Trial** | One change to a lane's file with a hypothesis written first. Kept if its speed-up beats the best of its run by at least 5%. |
+| **Trial** | One change to a lane's file with a hypothesis written first. Kept if its speed-up beats the best of its run by at least 15%. |
 | **Run** | The trials you make under one `--run-id`. |
 | **Speed-up** | A trial's efficiency divided by the frozen efficiency of the lane's starting code (`start.py`), both scored by the same grader on the same seeds. It reads as "times the starting code" and compares across runs and agents. |
 | **Yardstick** | The frozen score of a lane's starting code (`autoresearch/lanes/<LANE>/yardstick.json`). Every speed-up names the yardstick it divides by. |
@@ -88,7 +88,7 @@ Each lane has a brief in `autoresearch/lanes/<LANE>/program.md` and a list of re
 Every lane, track and benchmark task runs these four checks in order.
 
 1. **Valid kernel.** The harness lints the code, replays it bit for bit in a clean process, and tests invariance on targets with exact draws. A kernel that does not preserve the target distribution scores zero.
-2. **Efficiency on every shape.** The grader (`harness/grade.py`) tests Gaussians, funnels, bananas, Rosenbrock ridges, mixtures and heavy tails in 6 and 20 dimensions, at a short and a long budget, on 8 seeded suites. Efficiency is the ESS gained per unit cost by chains that start from exact draws, so a chain that does not move scores nothing. The score is a soft minimum across shape classes, so the worst class sets it. Lanes report it as a speed-up over the starting code on public seeds. The benchmark runs the same grader on hidden seeds.
+2. **Efficiency on every shape.** The grader (`harness/grade.py`) tests Gaussians, funnels, bananas, Rosenbrock ridges, mixtures and heavy tails in 6 and 20 dimensions, at a short and a long budget, on 8 seeded suites. Efficiency is the ESS gained per unit cost by chains that start from exact draws, so a chain that does not move scores nothing. The score is the geometric mean over the six shape classes, so every class counts equally and a loss on one must be made up by gains on the others. A class where the sampler does not move at all still fails the trial. Lanes report it as a speed-up over the starting code on public seeds. The benchmark runs the same grader on hidden seeds.
 3. **Accuracy on real posteriors.** On Stan models from [posteriordb](https://github.com/stan-dev/posteriordb), every checked quantity must lie within 0.1 posterior standard deviations of the reference at 99.5% confidence.
 4. **Independent reproduction.** A maintainer reruns the submission on new seeds before marking it verified.
 

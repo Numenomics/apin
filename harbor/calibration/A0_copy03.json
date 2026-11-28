@@ -15,97 +15,96 @@
     "horizon_steps": 500,
     "confirmation_seed": 16886668
   },
-  "wall_s": 181.3,
-  "valid": false,
+  "judge_digest": "27808e35446ce1aa",
+  "wall_s": 170.2,
+  "valid": true,
   "tier0_ok": true,
-  "tier1_ok": false,
-  "soft_min_eff": 0.0,
+  "tier1_ok": true,
+  "soft_min_eff": 0.0010091914695208029,
   "per_repeat_soft_min": [
-    0.00024120597002038558,
-    0.00019029741732451134,
-    0.00016161186932380837,
-    9.100927738329031e-05,
-    7.638181983068832e-05,
-    6.087318991928601e-05,
-    0.00014301541132861234,
-    0.0
+    0.0010131763759920287,
+    0.0010570344351153716,
+    0.000935867548668349,
+    0.0010587247706180256,
+    0.0009268405145578797,
+    0.001117905568409859,
+    0.001095221288894661,
+    0.0008935212958436688
   ],
   "per_repeat_by_class": [
     {
-      "gaussian_illcond": 0.0008553953537882614,
-      "funnel": 0.0004133553805107032,
-      "banana": 0.0014324744772837119,
-      "hybrid_rosenbrock": 0.000154917511366857,
-      "student_t": 0.007933601498138198,
-      "mixture_crossable": 0.0075472999631573025
+      "gaussian_illcond": 0.0008726484759387883,
+      "funnel": 0.00032961461184917234,
+      "banana": 0.0009877201214538115,
+      "hybrid_rosenbrock": 0.00015442467791316038,
+      "student_t": 0.004603335565057599,
+      "mixture_crossable": 0.005356009014512477
     },
     {
-      "gaussian_illcond": 0.0008232796752573078,
-      "funnel": 0.0007898585405563348,
-      "banana": 0.0008050023706120412,
-      "hybrid_rosenbrock": 0.00012163662321391258,
-      "student_t": 0.008952822161776224,
-      "mixture_crossable": 0.008281975072239886
+      "gaussian_illcond": 0.000702311151097754,
+      "funnel": 0.0005650384634328355,
+      "banana": 0.0006691573666094218,
+      "hybrid_rosenbrock": 0.00023789143234236574,
+      "student_t": 0.006598540311084412,
+      "mixture_crossable": 0.0033463572116626504
     },
     {
-      "gaussian_illcond": 0.0008823530903463272,
-      "funnel": 0.0005323496748947912,
-      "banana": 0.0009998563255503203,
-      "hybrid_rosenbrock": 0.00010330516849354744,
-      "student_t": 0.00993719559552033,
-      "mixture_crossable": 0.0045296816725684
+      "gaussian_illcond": 0.0006368371535623052,
+      "funnel": 0.0004170517500681881,
+      "banana": 0.0009583262900634005,
+      "hybrid_rosenbrock": 0.00010113340858393968,
+      "student_t": 0.0071634779463850135,
+      "mixture_crossable": 0.0036436446375424274
     },
     {
-      "gaussian_illcond": 0.0013382613381504,
-      "funnel": 0.000933470385036037,
-      "banana": 0.0009502770188548479,
-      "hybrid_rosenbrock": 5.815022485885374e-05,
-      "student_t": 0.00788958776925682,
-      "mixture_crossable": 0.008857904532877117
+      "gaussian_illcond": 0.0006988008073733412,
+      "funnel": 0.0007106860294278263,
+      "banana": 0.0008152967180611755,
+      "hybrid_rosenbrock": 9.57092428007824e-05,
+      "student_t": 0.006768051295157635,
+      "mixture_crossable": 0.005369502551813114
     },
     {
-      "gaussian_illcond": 0.000931047959134349,
-      "funnel": 0.00035467413376705464,
-      "banana": 0.0010222698887753592,
-      "hybrid_rosenbrock": 4.8808167676206935e-05,
-      "student_t": 0.008376395343377011,
-      "mixture_crossable": 0.00921164809538153
+      "gaussian_illcond": 0.0006719911055271687,
+      "funnel": 0.00034388783588785863,
+      "banana": 0.001089363674053752,
+      "hybrid_rosenbrock": 6.294400200253049e-05,
+      "student_t": 0.008058084386015614,
+      "mixture_crossable": 0.0049646732044955205
     },
     {
-      "gaussian_illcond": 0.0009158050187272004,
-      "funnel": 0.0007540887592777918,
-      "banana": 0.0011098079602025427,
-      "hybrid_rosenbrock": 3.889462007714141e-05,
-      "student_t": 0.009515554374061687,
-      "mixture_crossable": 0.00569701630175721
+      "gaussian_illcond": 0.0005932984092033751,
+      "funnel": 0.0008183603775197524,
+      "banana": 0.0011512228840257932,
+      "hybrid_rosenbrock": 0.00010429576734738811,
+      "student_t": 0.006974647409864214,
+      "mixture_crossable": 0.004800258037158824
     },
     {
-      "gaussian_illcond": 0.0009681494613807312,
-      "funnel": 0.000650107277726721,
-      "banana": 0.0018837852834749694,
-      "hybrid_rosenbrock": 9.138957199288489e-05,
-      "student_t": 0.00875137147882089,
-      "mixture_crossable": 0.006284430285905603
+      "gaussian_illcond": 0.0009102428338543593,
+      "funnel": 0.00036992131396506927,
+      "banana": 0.0012396232329284576,
+      "hybrid_rosenbrock": 8.242920170296212e-05,
+      "student_t": 0.008746847691499986,
+      "mixture_crossable": 0.005734852776392132
     },
     {
-      "gaussian_illcond": 0.0009076362234738439,
-      "funnel": 0.0006525131147232208,
-      "banana": 0.0011034941807036007,
-      "hybrid_rosenbrock": 1.7122201019531268e-11,
-      "student_t": 0.0077581477901888475,
-      "mixture_crossable": 0.00923907736571172
+      "gaussian_illcond": 0.0008559007651984148,
+      "funnel": 0.0006366610967757487,
+      "banana": 0.0005518178140451499,
+      "hybrid_rosenbrock": 4.59417503152163e-05,
+      "student_t": 0.00617935255039203,
+      "mixture_crossable": 0.005961444314046465
     }
   ],
   "by_class": {
-    "banana": 0.001125993389997844,
-    "funnel": 0.0006069104123224276,
-    "gaussian_illcond": 0.0009425748886328763,
-    "hybrid_rosenbrock": 1.1636826882920022e-05,
-    "mixture_crossable": 0.007251042334134804,
-    "student_t": 0.008607642872000497
+    "banana": 0.0009032357601420217,
+    "funnel": 0.0004959254645309288,
+    "gaussian_illcond": 0.0007345071201980093,
+    "hybrid_rosenbrock": 9.847062902634862e-05,
+    "mixture_crossable": 0.004808272637679547,
+    "student_t": 0.006781598680088221
   },
-  "error": "tier1: hybrid_rosenbrock(d=20, rot=False): stuck/identity kernel: z0 never changed on the 48 exact-start chains",
-  "failed_targets": [
-    "hybrid_rosenbrock(d=20, rot=False): stuck/identity kernel: z0 never changed on the 48 exact-start chains"
-  ]
+  "error": null,
+  "failed_targets": []
 }

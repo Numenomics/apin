@@ -15,95 +15,98 @@
     "horizon_steps": 500,
     "confirmation_seed": 16886668
   },
-  "wall_s": 182.5,
-  "valid": true,
+  "judge_digest": "27808e35446ce1aa",
+  "wall_s": 171.5,
+  "valid": false,
   "tier0_ok": true,
-  "tier1_ok": true,
-  "soft_min_eff": 0.00013285478233484321,
+  "tier1_ok": false,
+  "soft_min_eff": 0.0,
   "per_repeat_soft_min": [
-    1.3020680644782546e-05,
-    0.0002294075145343079,
-    0.00016392116415883491,
-    0.00021866671271869966,
-    0.00019278682244705221,
-    0.0002159842158942672,
-    0.00014214162749993044,
-    0.00015315735648561586
+    0.0008931743462236874,
+    0.0009853643276208149,
+    0.0010017516800531411,
+    0.0009748111890973722,
+    0.0009646988227455901,
+    0.0009758952608550803,
+    0.0010928978152206137,
+    0.0
   ],
   "per_repeat_by_class": [
     {
-      "gaussian_illcond": 0.0010206793629879863,
-      "funnel": 0.0004162936729768154,
-      "banana": 0.0016201067314780657,
-      "hybrid_rosenbrock": 8.319474452982157e-06,
-      "student_t": 0.009112845392552105,
-      "mixture_crossable": 0.004709030871407202
+      "gaussian_illcond": 0.0006647860978844618,
+      "funnel": 0.00045283114028727794,
+      "banana": 0.0009003141490383189,
+      "hybrid_rosenbrock": 4.9211483888205296e-05,
+      "student_t": 0.0062283674729892505,
+      "mixture_crossable": 0.006111734319082241
     },
     {
-      "gaussian_illcond": 0.0009057204389924271,
-      "funnel": 0.0005422495226770144,
-      "banana": 0.000695013796385676,
-      "hybrid_rosenbrock": 0.00014687311938810135,
-      "student_t": 0.012470820025906113,
-      "mixture_crossable": 0.007896334565635814
+      "gaussian_illcond": 0.0005984690272758459,
+      "funnel": 0.0005673189864855519,
+      "banana": 0.0005731440116848014,
+      "hybrid_rosenbrock": 0.00011115361054330006,
+      "student_t": 0.006439361141071325,
+      "mixture_crossable": 0.006571763128206221
     },
     {
-      "gaussian_illcond": 0.0009954397552024358,
-      "funnel": 0.00039602920643733196,
-      "banana": 0.0010727734235155921,
-      "hybrid_rosenbrock": 0.0001048704311911496,
-      "student_t": 0.008835317114361705,
-      "mixture_crossable": 0.0033092544329915495
+      "gaussian_illcond": 0.0009434844398115218,
+      "funnel": 0.0003256699690174268,
+      "banana": 0.0009621435088546451,
+      "hybrid_rosenbrock": 9.979406912835273e-05,
+      "student_t": 0.0073970328677744005,
+      "mixture_crossable": 0.004630691914147062
     },
     {
-      "gaussian_illcond": 0.0008964820577402205,
-      "funnel": 0.0006205998640382752,
-      "banana": 0.0007979964133227464,
-      "hybrid_rosenbrock": 0.00013985912311884806,
-      "student_t": 0.006848183781020807,
-      "mixture_crossable": 0.006548798169753148
+      "gaussian_illcond": 0.0007860962519776334,
+      "funnel": 0.0006358085401528145,
+      "banana": 0.0007418195880768832,
+      "hybrid_rosenbrock": 7.330152741595304e-05,
+      "student_t": 0.004845638297879277,
+      "mixture_crossable": 0.006515663329490314
     },
     {
-      "gaussian_illcond": 0.0009374454994581534,
-      "funnel": 0.00028572946892904086,
-      "banana": 0.0013159445690976177,
-      "hybrid_rosenbrock": 0.00012427915200315302,
-      "student_t": 0.009167064303772806,
-      "mixture_crossable": 0.007213954734668844
+      "gaussian_illcond": 0.0006481137773093477,
+      "funnel": 0.00023910471351890354,
+      "banana": 0.0010556245000664813,
+      "hybrid_rosenbrock": 0.00014562349721124757,
+      "student_t": 0.006390095290834118,
+      "mixture_crossable": 0.005294962000823245
     },
     {
-      "gaussian_illcond": 0.0010028265327222776,
-      "funnel": 0.0008036502724572257,
-      "banana": 0.0011334687863351995,
-      "hybrid_rosenbrock": 0.000138051626805684,
-      "student_t": 0.009948820786162998,
-      "mixture_crossable": 0.0077706647134756475
+      "gaussian_illcond": 0.0005745906464436544,
+      "funnel": 0.0005844059074178643,
+      "banana": 0.000755228677624611,
+      "hybrid_rosenbrock": 7.47560271657368e-05,
+      "student_t": 0.006354823380268214,
+      "mixture_crossable": 0.0071699798316768775
     },
     {
-      "gaussian_illcond": 0.0010255244072740605,
-      "funnel": 0.00024251929786045764,
-      "banana": 0.001477071339915713,
-      "hybrid_rosenbrock": 9.127430147299542e-05,
-      "student_t": 0.00911632855781409,
-      "mixture_crossable": 0.007358905274202594
+      "gaussian_illcond": 0.0007815254457718295,
+      "funnel": 0.0003212572398158961,
+      "banana": 0.0012687176701611628,
+      "hybrid_rosenbrock": 0.0001337229896941602,
+      "student_t": 0.005926564007789433,
+      "mixture_crossable": 0.006750054116681334
     },
     {
-      "gaussian_illcond": 0.0008114177881357474,
-      "funnel": 0.0004687125634454812,
-      "banana": 0.001083742782736362,
-      "hybrid_rosenbrock": 9.791219727876707e-05,
-      "student_t": 0.007921434322189494,
-      "mixture_crossable": 0.012321420638079415
+      "gaussian_illcond": 0.0005748265123631383,
+      "funnel": 0.000511224223176947,
+      "banana": 0.0007638704472504896,
+      "hybrid_rosenbrock": 8.26175828668054e-05,
+      "student_t": 0.008089848829833308,
+      "mixture_crossable": 0.006586036350569535
     }
   ],
   "by_class": {
-    "banana": 0.0011098201509884295,
-    "funnel": 0.0004416737752499058,
-    "gaussian_illcond": 0.0009467281854844074,
-    "hybrid_rosenbrock": 8.508948572941703e-05,
-    "mixture_crossable": 0.006707247047968847,
-    "student_t": 0.009057253648234077
+    "banana": 0.0008546161135522579,
+    "funnel": 0.00043234390852692976,
+    "gaussian_illcond": 0.0006865591734436386,
+    "hybrid_rosenbrock": 9.126316013672343e-05,
+    "mixture_crossable": 0.0061495789499944374,
+    "student_t": 0.0063954700517769815
   },
-  "error": null,
-  "failed_targets": []
+  "error": "tier1: banana(d=20, rot=True): invariance rejected on r1_sq after an odd earlier step: |z|=4.57 > 4.32 (b2_max=0.4356)",
+  "failed_targets": [
+    "banana(d=20, rot=True): invariance rejected on r1_sq after an odd earlier step: |z|=4.57 > 4.32 (b2_max=0.4356)"
+  ]
 }

@@ -14,7 +14,7 @@
 --     later trial on an older yardstick does not switch the lane back.
 --   * nodes.frontier_step: walk the lane's eligible trials on its current yardstick in
 --     (created_at, id) order. The first one is a step. A later one is a step when its speedup
---     is at least STEP_MARGIN (1.05) times the latest step's. A trial below that is not a step
+--     is at least STEP_MARGIN (1.15) times the latest step's. A trial below that is not a step
 --     and does not raise the bar. A trial on another yardstick is never a step. The lane
 --     frontier is the latest step.
 --   * lane_stats.standard and lane_stats.steps count the graded trials on the current yardstick
@@ -168,8 +168,9 @@ END;
 --
 -- The second walks each dirty lane's eligible trials on its current yardstick from step to
 -- step: from the latest step found (at first, nothing, with a bar of 0), the next step is the
--- first eligible trial after it whose speedup is at least 1.05 times that step's
--- (1.049999999999 absorbs rounding, so 1.26 over 1.2 counts). Each search seeks
+-- first eligible trial after it whose speedup is at least 1.15 times that step's
+-- (1.149999999999 absorbs rounding, so 1.84 over 1.6 counts; the factor was 1.05 until
+-- bench-v0.4.0 and must equal STEP_MARGIN in src/index.ts). Each search seeks
 -- idx_nodes_eligible once and reads on to the next step, so the walk reads each eligible trial
 -- of the yardstick about once. Then it toggles each flag that differs: a walked trial that is
 -- not marked, and a marked trial the walk skipped (on any yardstick).
@@ -207,7 +208,7 @@ UPDATE nodes SET frontier_step = 1 - frontier_step WHERE id IN (
     SELECT n.lane, w.yardstick, n.created_at, n.id, n.speedup FROM walk AS w JOIN nodes AS n ON n.id = (
       SELECT p.id FROM nodes AS p INDEXED BY idx_nodes_eligible
       WHERE p.lane = w.lane AND p.yardstick = w.yardstick AND (p.created_at, p.id) > (w.created_at, w.id)
-        AND p.speedup >= w.speedup * 1.049999999999
+        AND p.speedup >= w.speedup * 1.149999999999
         AND (p.yardstick IS NOT NULL AND p.speedup > 0 AND p.state NOT IN ('retracted', 'disputed')
           AND (p.verified = 1 OR p.decision IN ('keep', 'keep_baseline', 'keep_simpler')))
       ORDER BY p.created_at, p.id LIMIT 1)

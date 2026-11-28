@@ -473,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ab = ar_sub.add_parser("brief", help="print a zero-synthesis verbatim brief (Flywheel frontier, claims, dead ends, stall check)")
     ab.add_argument("--lane", default="all", help="lane name (A0..A4) or 'all' for a cross-lane overview (default: all)")
-    ab.add_argument("--run-id", help="optional local run_id to include stall & weakest-class diagnostics")
+    ab.add_argument("--run-id", help="optional local run_id to include stall & per-class diagnostics")
     ab.add_argument("--offline", action="store_true", help="skip live Flywheel fetch (local files only)")
     ab.add_argument("--max-failures", type=int, default=8)
 

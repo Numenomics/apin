@@ -363,7 +363,7 @@ const SITE_BOUNDS = {
   // A cursor seeks to its place in the index: the rows before it are never read.
   "/api/lanes/A1/chart?after=<cursor>&limit=100": 100 + 50,
   "/api/lanes/A1/chart (full page, 1,000 points)": LIMITS.chartPoints + 50,
-  // Steps are few (each one beats the one before it by 5%), and the count comes from lane_stats.
+  // Steps are few (each one beats the one before it by 15%), and the count comes from lane_stats.
   "/api/nodes?step=1": LIMITS.nodesLimitDefault * 2 + 50,
   "/api/nodes?lane=A1&step=1&q=james": LIMITS.nodesLimitDefault * 2 + 200,
   "/api/search?q=james": LIMITS.searchWindow * 4 + 50,

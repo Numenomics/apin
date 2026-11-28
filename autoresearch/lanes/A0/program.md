@@ -7,7 +7,7 @@
 
 ## 1. Objective
 
-Design and evolve an adjusted Markov chain Monte Carlo sampler **from the ground up** — starting from a bare isotropic random-walk Metropolis stub with **zero pre-baked HMC, NUTS, or mass-matrix boilerplate** — that passes exact-draw invariance, dispersed-start mixing, and the 0.1-SD real-posterior bench gate while maximizing **horizon-amortized empirical efficiency** (ESS gained per cost unit by chains started from exact draws, soft-min $p = -4$ across all non-multimodal shape classes) and generalizing cleanly to higher dimensions and real Stan posteriors.
+Design and evolve an adjusted Markov chain Monte Carlo sampler **from the ground up** — starting from a bare isotropic random-walk Metropolis stub with **zero pre-baked HMC, NUTS, or mass-matrix boilerplate** — that passes exact-draw invariance, dispersed-start mixing, and the 0.1-SD real-posterior bench gate while maximizing **horizon-amortized empirical efficiency** (ESS gained per cost unit by chains started from exact draws, geometric mean over the six scored shape classes) and generalizing cleanly to higher dimensions and real Stan posteriors.
 
 ## 2. Hard Rules (Non-Negotiable)
 
@@ -20,7 +20,7 @@ Design and evolve an adjusted Markov chain Monte Carlo sampler **from the ground
 
 ## 3. Research Loop
 
-1. Use `apin autoresearch eval --lane A0 --run-id <run_id> --hypothesis "..."`. It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 5%. Run `--dry-run` first to lint and check for duplicates without writing a ledger row.
+1. Use `apin autoresearch eval --lane A0 --run-id <run_id> --hypothesis "..."`. It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 15%. Run `--dry-run` first to lint and check for duplicates without writing a ledger row.
 2. Inspect `autoresearch/lanes/A0/runs/<run_id>/trials/<trial_id>/metrics.json` after each trial (`by_class`, `per_target`, `adapt_cost`, `b2_max`, `overhead_ratio`).
 3. On discard, restore from `autoresearch/lanes/A0/runs/<run_id>/incumbent.py` (`cp autoresearch/lanes/A0/runs/<run_id>/incumbent.py autoresearch/lanes/A0/submission.py`). Do **not** run `git checkout` or `git reset` if other agents share the workspace.
 4. Once you have a strong incumbent, look at higher dimensions with `--dim 12` or `--dim 16` and `--allow-duplicate`. Such a trial is exploratory: it gets no speed-up and is never kept. Then check real Stan posteriors:

@@ -326,7 +326,7 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """--backfill-sql writes the BACKFILL block alone. It recomputes the step flags of trials
-    written without them, with the 5% margin, and it is idempotent."""
+    written without them, with the 15% margin, and it is idempotent."""
     seed_mod = _load_seed_module()
     out = tmp_path / "backfill.sql"
     seed_mod.main(["--backfill-sql", str(out)])
@@ -342,8 +342,8 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
     # Trials written straight into the table: no step flag set.
     rows = [
         ("A1:r:T1", "A1", "keep", 1.0, "y", "2026-01-01T00:01:00Z"),
-        ("A1:r:T2", "A1", "keep", 1.03, "y", "2026-01-01T00:02:00Z"),
-        ("A1:r:T3", "A1", "keep", 1.05, "y", "2026-01-01T00:03:00Z"),
+        ("A1:r:T2", "A1", "keep", 1.13, "y", "2026-01-01T00:02:00Z"),
+        ("A1:r:T3", "A1", "keep", 1.15, "y", "2026-01-01T00:03:00Z"),
         ("A1:r:T4", "A1", "keep", 9.0, None, "2026-01-01T00:04:00Z"),
         ("A1:r:T5", "A1", "keep", None, "y", "2026-01-01T00:05:00Z"),
         ("S1:r:T1", "S1", "discard_tier1", 5.0, "y", "2026-01-01T00:01:00Z"),
