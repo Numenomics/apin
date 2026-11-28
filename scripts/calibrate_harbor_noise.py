@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import json
 import math
@@ -71,9 +72,17 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     lane, label, path, cfg, out_json = args
     t0 = time.perf_counter()
     work = Path(out_json).with_suffix(".work")
-    # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
-    sha, digest = grade.sha256(Path(path)), judge.judge_digest()  # the keys of what is about to be graded
-    score = grade.score_file(Path(path), lane, cfg, work, confirm=False)
+    # Grade a private snapshot of the bytes that were hashed, so an edit to the file during the
+    # run cannot leave one file's score under another file's hash.
+    src = Path(path).read_bytes()
+    sha, digest = hashlib.sha256(src).hexdigest(), judge.judge_digest()
+    snapshot = Path(out_json).with_suffix(".snapshot.py")
+    snapshot.write_bytes(src)
+    try:
+        # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
+        score = grade.score_file(snapshot, lane, cfg, work, confirm=False)
+    finally:
+        snapshot.unlink(missing_ok=True)
     rec = {"lane": lane, "label": label, "file": path, "sha256": sha, "config": cfg,
            "judge_digest": digest, "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",

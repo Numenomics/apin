@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
                    "a new start.py also needs a new public yardstick.")
         else:
             fix = (f"Replace the frontier by the starting code (copy start.py over submission.py) and rerun with "
-                   f"--lanes {lane} --hidden-only.")
+                   f"--lanes {lane} --hidden-only, without --keep-frontier.")
         print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
               f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. {fix}",
               file=sys.stderr)

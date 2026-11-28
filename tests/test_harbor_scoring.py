@@ -5,6 +5,7 @@ harbor/tasks/ matches its source."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -627,3 +628,24 @@ def test_calibration_reuses_a_score_only_for_the_same_bytes_grader_and_configura
     assert cal._current(out, "a", {"seed": 1}, "e") is None  # the grader changed
     assert cal._current(out, "a", {"seed": 2}, "d") is None
     assert cal._current(tmp_path / "missing.json", "a", {"seed": 1}, "d") is None
+
+
+def test_calibration_grades_the_bytes_it_hashed(tmp_path, monkeypatch):
+    """A file edited while it is graded must not leave its old score under its new hash, nor the
+    new file's score under the old hash: the grader gets a private snapshot of the hashed bytes."""
+    cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_snapshot")
+    src = tmp_path / "sampler.py"
+    src.write_text("A = 1\n")
+    seen = {}
+
+    def fake_score(path, lane, cfg, work, confirm):
+        src.write_text("A = 2\n")  # an edit during the run
+        seen["graded"] = Path(path).read_text()
+        return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": 1.0}
+
+    monkeypatch.setattr(cal.grade, "score_file", fake_score)
+    out = tmp_path / "A0_start.json"
+    rec = cal._job(("A0", "start", str(src), {"seed": 1}, str(out)))
+    assert seen["graded"] == "A = 1\n" and rec["sha256"] == hashlib.sha256(b"A = 1\n").hexdigest()
+    assert cal._current(out, grade.sha256(src), {"seed": 1}, rec["judge_digest"]) is None  # the edited file is scored again
+    assert list(tmp_path.glob("*.snapshot.py")) == []
