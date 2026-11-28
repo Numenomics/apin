@@ -2,6 +2,7 @@
   "lane": "A4",
   "label": "start",
   "file": "/home/m0hawk/.t3/worktrees/apin/t3-2d6b0cf8-696045b21d46761f/harbor/tasks/a4-nonlinear-transport/tests/baseline.py",
+  "sha256": "232805dbfcd36b75f4a97e63b0e751b1e3ec1c93b6bcb3c6e77febdb82c62bd6",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 419.4,
+  "wall_s": 433.4,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,

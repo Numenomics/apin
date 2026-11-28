@@ -2,6 +2,7 @@
   "lane": "A0",
   "label": "start",
   "file": "/home/m0hawk/.t3/worktrees/apin/t3-2d6b0cf8-696045b21d46761f/harbor/tasks/a0-ground-up/tests/baseline.py",
+  "sha256": "5242eb877b330341f385ec5b85ab83e5f770d474f7dfedcc71e41f4415be2d3c",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 169.5,
+  "wall_s": 164.7,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,

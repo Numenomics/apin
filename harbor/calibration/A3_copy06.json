@@ -2,6 +2,7 @@
   "lane": "A3",
   "label": "copy06",
   "file": "harbor/calibration/copies/A3_copy06.py",
+  "sha256": "3790028e2036373a7c1c90153fbec134142a62c365ea1323df90521c7ebc4978",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 554.7,
+  "wall_s": 400.1,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,

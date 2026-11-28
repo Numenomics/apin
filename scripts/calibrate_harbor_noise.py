@@ -73,12 +73,23 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     work = Path(out_json).with_suffix(".work")
     # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
     score = grade.score_file(Path(path), lane, cfg, work, confirm=False)
-    rec = {"lane": lane, "label": label, "file": path, "config": cfg, "judge_digest": judge.judge_digest(),
-           "wall_s": round(time.perf_counter() - t0, 1),
+    rec = {"lane": lane, "label": label, "file": path, "sha256": grade.sha256(Path(path)), "config": cfg,
+           "judge_digest": judge.judge_digest(), "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",
                                          "per_repeat_by_class", "by_class", "error", "failed_targets")}}
     Path(out_json).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     return rec
+
+
+def _current(out_json: Path, sha: str, cfg: dict, digest: str) -> dict | None:
+    """The stored result when it is a score of these file bytes, by this grader, at this
+    configuration. A result of an earlier grader or of an earlier version of the file is not."""
+    try:
+        rec = json.loads(Path(out_json).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ok = rec.get("sha256") == sha and rec.get("config") == cfg and rec.get("judge_digest") == digest
+    return rec if ok else None
 
 
 def _geo(vals: list[float]) -> float:
@@ -170,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     copies_dir.mkdir(parents=True, exist_ok=True)
     extras = [x for x in a.extra.split(",") if x]
     jobs = []
+    requested: dict[Path, str] = {}  # result file -> SHA-256 of the file it must be a score of
     for lane in [x.strip().upper() for x in a.lanes.split(",") if x.strip()]:
         tests = ROOT / "harbor" / "tasks" / verify.LANE_TASKS[lane] / "tests"
         start = tests / verify.DENOMINATOR_FILES["start"]
@@ -185,11 +197,9 @@ def main(argv: list[str] | None = None) -> int:
                 files.append((role, p))
         for label, p in files:
             out_json = out_dir / f"{lane}_{label}.json"
-            if out_json.is_file():
-                prev = json.loads(out_json.read_text())
-                # A score of an earlier grader is not a score of this one.
-                if prev.get("config") == cfg and prev.get("judge_digest") == digest:
-                    continue
+            requested[out_json] = grade.sha256(p)
+            if _current(out_json, requested[out_json], cfg, digest):
+                continue
             jobs.append((lane, label, str(p), cfg, str(out_json)))
 
     print(f"{len(jobs)} files to score with {a.workers} workers", flush=True)
@@ -203,8 +213,9 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as e:  # noqa: BLE001 - keep the other jobs going
                 print(f"{lane} {label}: FAILED {type(e).__name__}: {e}", flush=True)
 
-    recs = [json.loads(p.read_text()) for p in sorted(out_dir.glob("A*_*.json"))]
-    recs = [r for r in recs if r.get("config") == cfg and r.get("judge_digest") == digest]
+    # Only the files asked for, and only scores of their present bytes under this grader.
+    recs = [rec for out_json, sha in sorted(requested.items()) if (rec := _current(out_json, sha, cfg, digest))]
+    missing = sorted(p.name for p in requested if not _current(p, requested[p], cfg, digest))
     repeats_list = tuple(R for R in (1, 2, 4, 8, 16) if R <= a.max_repeats)
     summary = {"config": cfg, "judge_digest": digest, "copies": a.copies, **summarize(recs, repeats_list)}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -214,6 +225,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"repeats={R}: pooled A/A ratio min {p['min']:.3f} median {p['median']:.3f} "
                   f"p95 {p['p95']:.3f} max {p['max']:.3f} (n={p['n']}); "
                   f"{p['invalid_copies']}/{p['copies']} copies invalid")
+    if missing:
+        print(f"no current score for {len(missing)} requested files: {', '.join(missing)}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -2,6 +2,7 @@
   "lane": "A4",
   "label": "copy04",
   "file": "harbor/calibration/copies/A4_copy04.py",
+  "sha256": "7198180208c02ad6dcfa251fb8f55679a5de77383f3ba10c707b692879058ac5",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 364.9,
+  "wall_s": 409.5,
   "valid": false,
   "tier0_ok": true,
   "tier1_ok": false,

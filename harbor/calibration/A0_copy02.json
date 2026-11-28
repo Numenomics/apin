@@ -2,6 +2,7 @@
   "lane": "A0",
   "label": "copy02",
   "file": "harbor/calibration/copies/A0_copy02.py",
+  "sha256": "29ece9cc03ed75ae27b076acc3236dd860430f4d6d0756dd475f4ee33377ce67",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 169.2,
+  "wall_s": 164.3,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,

@@ -158,24 +158,91 @@ def test_a_frozen_frontier_is_the_starting_code_or_beats_it_by_the_margin(verify
     """The frontier rule. A lane's submission.py, frozen as tests/frontier.py, is its starting
     code or a file that passes every check and beats the starting code by the margin on the
     verifier seeds. A frontier tuned to an earlier grader must not stay the incumbent."""
-    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_rule")
     tests = TASKS / verify.LANE_TASKS[lane] / "tests"
     assert (tests / "frontier.py").read_bytes() == (ROOT / "autoresearch" / "lanes" / lane / "submission.py").read_bytes()
     scores = verify.load_frozen(tests)["scores"]
-    assert freeze.frontier_problem(scores["start"], scores["frontier"]) is None
+    assert verify.frontier_problem(scores["start"], scores["frontier"]) is None
 
 
-def test_frontier_rule_on_synthetic_scores():
-    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_rule_synthetic")
+def _den_sha(sha, sm):
+    return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm}
+
+
+def test_frontier_rule_on_synthetic_scores(verify):
     m = grade.IMPROVEMENT_MARGIN
+    assert verify.frontier_problem(_den_sha("a", 1.0), _den_sha("a", 1.0)) is None  # the starting code itself
+    assert verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", m)) is None
+    assert "under the" in verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", m * 0.99))
+    assert "fails a check" in verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", None))
+    assert verify.frontier_problem(_den_sha("a", 1.0), None) == "is missing"
 
-    def den(sha, sm):
-        return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm}
 
-    assert freeze.frontier_problem(den("a", 1.0), den("a", 1.0)) is None  # the starting code itself
-    assert freeze.frontier_problem(den("a", 1.0), den("b", m)) is None
-    assert "under the" in freeze.frontier_problem(den("a", 1.0), den("b", m * 0.99))
-    assert "fails a check" in freeze.frontier_problem(den("a", 1.0), den("b", None))
+def test_a_frontier_that_breaks_the_rule_is_no_denominator(verify):
+    """A frontier scored live after a grader change may be under the margin. A candidate that
+    matches it must not be reported as having closed the gap to the frontier."""
+    start, ref = _den_sha("a", 1.0), _den_sha("r", 2.0)
+    r = verify.classify(True, 1.08, start, ref, _den_sha("b", 1.08))
+    assert r["frontier_speedup"] is None and r["gap_closed"] is None
+    assert r["outcome"] == "no_gain" and r["start_speedup"] == 1.08 and r["ref_speedup"] == 0.54
+    # The starting code as its own frontier: a ratio, and no gap to close.
+    r = verify.classify(True, 1.3, start, ref, _den_sha("a", 1.0))
+    assert r["frontier_speedup"] == 1.3 and r["gap_closed"] is None
+
+
+def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(tmp_path, monkeypatch, verify, capsys):
+    """Staging: tests/frontier.py and frozen_scores.json change only after the rule passes."""
+    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_staging")
+    lanes_dir, root = tmp_path / "autoresearch" / "lanes", tmp_path
+    tests = root / "harbor" / "tasks" / verify.LANE_TASKS["A2"] / "tests"
+    (lanes_dir / "A2").mkdir(parents=True)
+    tests.mkdir(parents=True)
+    start = (ROOT / "autoresearch" / "lanes" / "A2" / "start.py").read_bytes()
+    (lanes_dir / "A2" / "start.py").write_bytes(start)
+    (lanes_dir / "A2" / "submission.py").write_bytes(start + b"\n_NEW = 1\n")
+    (tests / "baseline.py").write_bytes(start)
+    (tests / "reference.py").write_bytes((TASKS / verify.LANE_TASKS["A2"] / "tests" / "reference.py").read_bytes())
+    (tests / "frontier.py").write_text("# the frontier published before\n")
+    monkeypatch.setattr(freeze, "ROOT", root)
+    monkeypatch.setattr(freeze, "LANES_DIR", lanes_dir)
+    monkeypatch.setattr(freeze, "_load_verify", lambda: verify)
+
+    def fake_score(sm_frontier):
+        def score(args):
+            lane, path, cfg, _work = args
+            sm = sm_frontier if Path(path).name == "submission.py" else 1.0
+            return (lane, path, json.dumps(cfg, sort_keys=True)), {"valid": True, "tier0_ok": True, "tier1_ok": True,
+                                                                    "soft_min_eff": sm, "wall_s": 0.0}
+        return score
+
+    class Inline:  # a pool that runs jobs in this process, so the stub is used
+        def __init__(self, **_):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, job):
+            from concurrent.futures import Future
+            fut = Future()
+            fut.set_result(fn(job))
+            return fut
+
+    monkeypatch.setattr(freeze, "ProcessPoolExecutor", Inline)
+    monkeypatch.setattr(freeze, "_score", fake_score(1.08))
+    assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 1
+    assert "FRONTIER RULE" in capsys.readouterr().err
+    assert (tests / "frontier.py").read_text() == "# the frontier published before\n"
+    assert not (tests / "frozen_scores.json").exists()
+
+    monkeypatch.setattr(freeze, "_score", fake_score(1.5))
+    assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 0
+    assert (tests / "frontier.py").read_bytes() == (lanes_dir / "A2" / "submission.py").read_bytes()
+    frozen = json.loads((tests / "frozen_scores.json").read_text())["scores"]["frontier"]
+    assert frozen["file"] == "frontier.py" and frozen["sha256"] == grade.sha256(tests / "frontier.py")
+    assert frozen["git_commit"] is None  # a file that is not committed has no commit to name
 
 
 def test_every_class_counts_equally_in_the_score():
@@ -527,3 +594,16 @@ def test_a_statistical_rejection_does_not_hide_a_stuck_kernel(verify):
     only = {"per_target": [{"passed": False, "reason": REJECT}, {"passed": True, "reason": ""}]}
     assert not grade.only_statistical(both)
     assert grade.only_statistical(only)
+
+
+def test_calibration_reuses_a_score_only_for_the_same_bytes_grader_and_configuration(tmp_path):
+    """scripts/calibrate_harbor_noise.py resumes from stored results. A result of an earlier
+    version of the file, of an earlier grader or of another configuration is scored again."""
+    cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_cache")
+    out = tmp_path / "A0_start.json"
+    out.write_text(json.dumps({"sha256": "a", "config": {"seed": 1}, "judge_digest": "d", "valid": True}))
+    assert cal._current(out, "a", {"seed": 1}, "d")["valid"] is True
+    assert cal._current(out, "b", {"seed": 1}, "d") is None  # the starting code changed
+    assert cal._current(out, "a", {"seed": 1}, "e") is None  # the grader changed
+    assert cal._current(out, "a", {"seed": 2}, "d") is None
+    assert cal._current(tmp_path / "missing.json", "a", {"seed": 1}, "d") is None

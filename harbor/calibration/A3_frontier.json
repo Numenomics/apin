@@ -2,6 +2,7 @@
   "lane": "A3",
   "label": "frontier",
   "file": "/home/m0hawk/.t3/worktrees/apin/t3-2d6b0cf8-696045b21d46761f/harbor/tasks/a3-integrator-trajectory/tests/frontier.py",
+  "sha256": "53469469a123599102bcc9bdae5843f62b5705b83e227056f5a6c7b66a158e4f",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 418.3,
+  "wall_s": 424.1,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,

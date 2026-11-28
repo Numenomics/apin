@@ -2368,6 +2368,24 @@ describe("frontier steps (migration 0005)", () => {
     assertConsistent(sqlite, "margin after the backfill");
   });
 
+  it("a database with flags set under the earlier 1.05 margin needs the backfill: it clears the old steps, and a later gain counts again", async () => {
+    const { env, sqlite } = makeEnv();
+    const post = (id, speedup, at) => reqJson(env, "POST", "/api/nodes", trial(id, { speedup, created_at: ts(at) }));
+    await post("A1:u:T1", 1, 1);
+    await post("A1:u:T2", 1.08, 2);
+    // As the deployed database holds it after the Worker of the 1.05 margin: 1.08 is a step.
+    sqlite.exec("UPDATE nodes SET frontier_step = 1 WHERE id = 'A1:u:T2'");
+    sqlite.exec("UPDATE lane_stats SET steps_dirty = 0");
+    // Without the backfill the stale step is the bar, and a real 1.16 over 1.00 is missed.
+    assert.equal((await post("A1:u:T3", 1.16, 3)).json.node.frontier_step, false);
+    // The release step after a margin change (MAINTAINING.md): run the BACKFILL block.
+    sqlite.exec(BACKFILL_SQL);
+    assert.deepEqual(steps(sqlite), ["A1:u:T1", "A1:u:T3"]);
+    assertConsistent(sqlite, "after the backfill of an upgraded database");
+    assert.equal((await post("A1:u:T4", 1.3, 4)).json.node.frontier_step, false);
+    assert.equal((await post("A1:u:T5", 1.34, 5)).json.node.frontier_step, true);
+  });
+
   it("stored flags equal a from-scratch walk after any sequence of writes", async () => {
     const { env, sqlite } = makeEnv({ apiKey: "root-admin-secret" });
     env.FLYWHEEL_INVITE_CODE = "inv";

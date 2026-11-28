@@ -16,7 +16,7 @@
     "horizon_steps": 500,
     "confirmation_seed": 16886668
   },
-  "frozen_at": "2026-11-28T21:31:00+00:00",
+  "frozen_at": "2026-11-28T22:29:01+00:00",
   "reference_name": "stan-windowed-diag-metric-2.37",
   "scores": {
     "start": {
@@ -46,7 +46,7 @@
       "long_horizon_soft_min": 0.00452618484787642,
       "median_adapt_cost": 1361.0,
       "b2_max": 0.2815896919171979,
-      "overhead_ratio": 4.3523453563570325,
+      "overhead_ratio": 4.786201248321751,
       "by_class": {
         "banana": 0.002440091969277842,
         "funnel": 0.00042511138071345457,
@@ -135,7 +135,7 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 363.2
+      "wall_s": 395.7
     },
     "reference": {
       "lane": "A1",
@@ -164,7 +164,7 @@
       "long_horizon_soft_min": 0.0037754574646946593,
       "median_adapt_cost": 3311.0,
       "b2_max": 0.2815896919171979,
-      "overhead_ratio": 4.240032475138797,
+      "overhead_ratio": 4.5297293574242,
       "by_class": {
         "banana": 0.002805220490921517,
         "funnel": 0.00035138861036685195,
@@ -253,7 +253,7 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 482.9,
+      "wall_s": 495.5,
       "name": "stan-windowed-diag-metric-2.37"
     },
     "frontier": {
@@ -283,7 +283,7 @@
       "long_horizon_soft_min": 0.00452618484787642,
       "median_adapt_cost": 1361.0,
       "b2_max": 0.2815896919171979,
-      "overhead_ratio": 4.3523453563570325,
+      "overhead_ratio": 4.786201248321751,
       "by_class": {
         "banana": 0.002440091969277842,
         "funnel": 0.00042511138071345457,
@@ -372,9 +372,9 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 363.2,
+      "wall_s": 395.7,
       "source": "autoresearch/lanes/A1/submission.py",
-      "git_commit": "b85c6e71898c1036023102c5b5969396475ef48c",
+      "git_commit": "d5b357bc1481bab06984fcb8b5859359d0902e2b",
       "copied_from_source": true
     }
   }

@@ -3,8 +3,9 @@
 hidden denominators.
 
 For each lane this script
-  1. copies the lane's current frontier autoresearch/lanes/<LANE>/submission.py to
-     harbor/tasks/<task>/tests/frontier.py (skip with --keep-frontier),
+  1. takes the lane's current frontier autoresearch/lanes/<LANE>/submission.py, and copies it to
+     harbor/tasks/<task>/tests/frontier.py once it has passed step 4 (--keep-frontier scores the
+     existing tests/frontier.py instead),
   2. scores, with harness/grade.py::score_file at the standard configuration,
        - public: autoresearch/lanes/<LANE>/start.py on the public seeds, written to
          autoresearch/lanes/<LANE>/yardstick.json (the lane loop's denominator, shipped to agents),
@@ -12,7 +13,9 @@ For each lane this script
          tests/frontier.py on the hidden verifier seeds of harbor/verify.py, written to
          tests/frozen_scores.json (never shipped to agents),
   3. keys every score by lane, judge digest, scoring config and the file's SHA-256,
-  4. checks the frontier rule (`frontier_problem`) and exits with status 1 when a lane breaks it.
+  4. checks the frontier rule (harbor/verify.py::frontier_problem) before it publishes a lane's
+     hidden scores. For a lane that breaks it, tests/frontier.py and tests/frozen_scores.json
+     stay as they were and the script exits with status 1.
 
 A file scored for several lanes with the same seam (A0, A2 and A3 run the whole sampler; A1 and A4
 have their own seams) is scored once. Rerun this after any change to a module in the judge digest
@@ -64,29 +67,19 @@ def _score(args: tuple[str, str, dict, str]) -> tuple[tuple, dict]:
     return (args[0], args[1], json.dumps(cfg, sort_keys=True)), grade.score_file(Path(path), lane, cfg, Path(work))
 
 
-def frontier_problem(start: dict, frontier: dict) -> str | None:
-    """The frontier rule: a lane's submission.py is either its starting code, or a file that
-    passes every check and beats the starting code by the improvement margin on the verifier
-    seeds. Returns what is wrong with a frozen frontier score, or None.
-
-    A frontier tuned to an earlier grader can fall behind the starting code under a new one. It
-    must not stay the lane's incumbent or the benchmark's frontier denominator then."""
-    if frontier.get("sha256") == start.get("sha256"):
-        return None
-    up = grade.speedup(frontier, start)
-    if up is None:
-        return "fails a check on the verifier seeds" if grade.soft_min(start) else "has no valid starting-code score"
-    if up < grade.IMPROVEMENT_MARGIN:
-        return f"scores {up:.2f}x of the starting code on the verifier seeds, under the {grade.IMPROVEMENT_MARGIN}x margin"
-    return None
-
-
 def _git_commit(path: Path) -> str | None:
+    """The last commit of `path`, when the committed file has the bytes on disk. None for a file
+    with uncommitted changes: its last commit would name a different sampler."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+
     try:
-        out = subprocess.run(["git", "log", "-1", "--format=%H", "--", str(path)], cwd=ROOT,
-                             capture_output=True, text=True, check=True)
-        return out.stdout.strip() or None
-    except (OSError, subprocess.CalledProcessError):
+        rel = str(Path(path).resolve().relative_to(ROOT))
+        commit = git("log", "-1", "--format=%H", "--", rel)
+        if not commit or git("rev-parse", f"{commit}:{rel}") != git("hash-object", rel):
+            return None
+        return commit
+    except (OSError, ValueError, subprocess.CalledProcessError):
         return None
 
 
@@ -123,12 +116,12 @@ def main(argv: list[str] | None = None) -> int:
         if (tests / verify.DENOMINATOR_FILES["start"]).read_bytes() != start.read_bytes():
             raise SystemExit(f"{tests / 'baseline.py'} differs from {start}: run scripts/sync_harbor_tests.py")
         src = LANES_DIR / lane / "submission.py"
-        if not a.keep_frontier:
-            shutil.copyfile(src, tests / verify.DENOMINATOR_FILES["frontier"])
         frontier_src[lane] = {"source": str(src.relative_to(ROOT)), "git_commit": _git_commit(src),
                               "copied_from_source": not a.keep_frontier}
         for role, name in verify.DENOMINATOR_FILES.items():
-            wanted.append((lane, role, tests / name, hidden_cfg))
+            # The frontier is scored from its source and copied only after it passes the rule.
+            staged = src if role == "frontier" and not a.keep_frontier else tests / name
+            wanted.append((lane, role, staged, hidden_cfg))
 
     jobs: dict[tuple, tuple] = {}
     for lane, _role, path, cfg in wanted:
@@ -163,8 +156,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"wrote {out.relative_to(ROOT)} ({entry['id']})")
         else:
             hidden[lane][role] = grade.frozen_entry(lane, role, path, cfg, digest, score)
+            hidden[lane][role]["file"] = verify.DENOMINATOR_FILES[role]
+    broken: dict[str, str] = {}
     for lane in lanes if not a.public_only else []:
         tests = ROOT / "harbor" / "tasks" / verify.LANE_TASKS[lane] / "tests"
+        why = verify.frontier_problem(hidden[lane]["start"], hidden[lane]["frontier"])
+        if why:
+            broken[lane] = why
+            continue
+        if not a.keep_frontier:
+            shutil.copyfile(LANES_DIR / lane / "submission.py", tests / verify.DENOMINATOR_FILES["frontier"])
         ref_name = verify.reference_name(tests / verify.DENOMINATOR_FILES["reference"])
         hidden[lane]["reference"]["name"] = ref_name
         hidden[lane]["frontier"].update(frontier_src[lane])
@@ -178,11 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"done in {time.perf_counter() - t0:.0f}s")
     if tmp:
         tmp.cleanup()
-    broken = {lane: why for lane in lanes if not a.public_only
-              and (why := frontier_problem(hidden[lane]["start"], hidden[lane]["frontier"]))}
     for lane, why in broken.items():
-        print(f"FRONTIER RULE: autoresearch/lanes/{lane}/submission.py {why}. Copy start.py over it "
-              f"and rerun with --lanes {lane} --hidden-only.", file=sys.stderr)
+        print(f"FRONTIER RULE: autoresearch/lanes/{lane}/submission.py {why}. Nothing was published for "
+              f"{lane}. Copy start.py over submission.py and rerun with --lanes {lane} --hidden-only.",
+              file=sys.stderr)
     return 1 if broken else 0
 
 

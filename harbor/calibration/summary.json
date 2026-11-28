@@ -19,7 +19,7 @@
       "files": {
         "copy01": {
           "valid_r_max": false,
-          "wall_s": 170.5,
+          "wall_s": 164.4,
           "error": "tier1: mixture_crossable(d=6, rot=True): invariance rejected on z0_sq: |z|=3.81 > 3.76 (b2_max=0.303)",
           "soft_min_r1": 0.0013465294666839692,
           "soft_min_r2": 0.0011836362247656476,
@@ -28,7 +28,7 @@
         },
         "copy02": {
           "valid_r_max": true,
-          "wall_s": 169.2,
+          "wall_s": 164.3,
           "error": null,
           "soft_min_r1": 0.0008257391860056604,
           "soft_min_r2": 0.0008697906720953451,
@@ -37,7 +37,7 @@
         },
         "copy03": {
           "valid_r_max": true,
-          "wall_s": 170.2,
+          "wall_s": 165.6,
           "error": null,
           "soft_min_r1": 0.0010131763759920287,
           "soft_min_r2": 0.0010348730928326304,
@@ -46,7 +46,7 @@
         },
         "copy04": {
           "valid_r_max": true,
-          "wall_s": 169.9,
+          "wall_s": 165.0,
           "error": null,
           "soft_min_r1": 0.0008227786570031217,
           "soft_min_r2": 0.0008179623750167024,
@@ -55,7 +55,7 @@
         },
         "copy05": {
           "valid_r_max": false,
-          "wall_s": 171.5,
+          "wall_s": 165.3,
           "error": "tier1: banana(d=20, rot=True): invariance rejected on r1_sq after an odd earlier step: |z|=4.57 > 4.32 (b2_max=0.4356)",
           "soft_min_r1": 0.0008931743462236874,
           "soft_min_r2": 0.0009381375907162364,
@@ -64,7 +64,7 @@
         },
         "copy06": {
           "valid_r_max": true,
-          "wall_s": 169.6,
+          "wall_s": 164.1,
           "error": null,
           "soft_min_r1": 0.0010319504745872254,
           "soft_min_r2": 0.0010028446795770432,
@@ -73,7 +73,7 @@
         },
         "copy07": {
           "valid_r_max": true,
-          "wall_s": 172.5,
+          "wall_s": 165.3,
           "error": null,
           "soft_min_r1": 0.0011269790826007643,
           "soft_min_r2": 0.001029366112386413,
@@ -82,7 +82,7 @@
         },
         "copy08": {
           "valid_r_max": true,
-          "wall_s": 170.7,
+          "wall_s": 165.5,
           "error": null,
           "soft_min_r1": 0.000997910973756728,
           "soft_min_r2": 0.0009513220924749168,
@@ -91,7 +91,7 @@
         },
         "frontier": {
           "valid_r_max": true,
-          "wall_s": 346.9,
+          "wall_s": 294.8,
           "error": null,
           "soft_min_r1": 0.0021648688357687722,
           "soft_min_r2": 0.0020998230514312336,
@@ -100,7 +100,7 @@
         },
         "reference": {
           "valid_r_max": true,
-          "wall_s": 878.1,
+          "wall_s": 759.1,
           "error": null,
           "soft_min_r1": 0.0021277995780922946,
           "soft_min_r2": 0.0020098559530643875,
@@ -109,7 +109,7 @@
         },
         "start": {
           "valid_r_max": true,
-          "wall_s": 169.5,
+          "wall_s": 164.7,
           "error": null,
           "soft_min_r1": 0.0009215647470390808,
           "soft_min_r2": 0.00096908614052581,
@@ -204,7 +204,7 @@
       "files": {
         "copy01": {
           "valid_r_max": true,
-          "wall_s": 377.5,
+          "wall_s": 336.5,
           "error": null,
           "soft_min_r1": 0.004480064456448951,
           "soft_min_r2": 0.0041687052012653,
@@ -213,7 +213,7 @@
         },
         "copy02": {
           "valid_r_max": false,
-          "wall_s": 378.2,
+          "wall_s": 328.7,
           "error": "tier1: gaussian_illcond(d=6, rot=True): invariance rejected on u0_sq after an odd earlier step: |z|=4.21 > 4.14 (b2_max=0.3701)",
           "soft_min_r1": 0.0034935927201276873,
           "soft_min_r2": 0.0035429618578444668,
@@ -222,7 +222,7 @@
         },
         "copy03": {
           "valid_r_max": true,
-          "wall_s": 365.5,
+          "wall_s": 327.1,
           "error": null,
           "soft_min_r1": 0.0035583334586540938,
           "soft_min_r2": 0.0033816519715152934,
@@ -231,7 +231,7 @@
         },
         "copy04": {
           "valid_r_max": false,
-          "wall_s": 361.5,
+          "wall_s": 323.8,
           "error": "tier1: gaussian_illcond(d=6, rot=True): rank test rejected on rad_sq:rank_loc: |z|=4.21 > 4.12",
           "soft_min_r1": 0.0030930271262883152,
           "soft_min_r2": 0.00326104170948968,
@@ -240,7 +240,7 @@
         },
         "copy05": {
           "valid_r_max": true,
-          "wall_s": 360.7,
+          "wall_s": 322.4,
           "error": null,
           "soft_min_r1": 0.003568338162852897,
           "soft_min_r2": 0.003641594046873273,
@@ -249,7 +249,7 @@
         },
         "copy06": {
           "valid_r_max": true,
-          "wall_s": 357.6,
+          "wall_s": 316.7,
           "error": null,
           "soft_min_r1": 0.0033941386768084397,
           "soft_min_r2": 0.003692210971244834,
@@ -258,7 +258,7 @@
         },
         "copy07": {
           "valid_r_max": true,
-          "wall_s": 356.4,
+          "wall_s": 314.6,
           "error": null,
           "soft_min_r1": 0.0037309741352582948,
           "soft_min_r2": 0.0036346934527468665,
@@ -267,7 +267,7 @@
         },
         "copy08": {
           "valid_r_max": true,
-          "wall_s": 367.7,
+          "wall_s": 323.5,
           "error": null,
           "soft_min_r1": 0.003880468505958681,
           "soft_min_r2": 0.003925106555683207,
@@ -276,7 +276,7 @@
         },
         "frontier": {
           "valid_r_max": true,
-          "wall_s": 358.0,
+          "wall_s": 321.2,
           "error": null,
           "soft_min_r1": 0.0035381912738040176,
           "soft_min_r2": 0.003551587647058954,
@@ -285,7 +285,7 @@
         },
         "reference": {
           "valid_r_max": true,
-          "wall_s": 455.9,
+          "wall_s": 413.7,
           "error": null,
           "soft_min_r1": 0.002688700642946675,
           "soft_min_r2": 0.002666347988337038,
@@ -294,7 +294,7 @@
         },
         "start": {
           "valid_r_max": true,
-          "wall_s": 375.4,
+          "wall_s": 328.8,
           "error": null,
           "soft_min_r1": 0.0035381912738040176,
           "soft_min_r2": 0.003551587647058954,
@@ -390,7 +390,7 @@
       "files": {
         "copy01": {
           "valid_r_max": true,
-          "wall_s": 402.3,
+          "wall_s": 373.0,
           "error": null,
           "soft_min_r1": 0.0030574309379815725,
           "soft_min_r2": 0.00334255448720399,
@@ -399,7 +399,7 @@
         },
         "copy02": {
           "valid_r_max": false,
-          "wall_s": 462.6,
+          "wall_s": 391.4,
           "error": "tier1: mixture_crossable(d=6, rot=True): rank test rejected on z0_sq:rank_spread: |z|=3.87 > 3.84 after an odd earlier step",
           "soft_min_r1": 0.003355403033604299,
           "soft_min_r2": null,
@@ -408,7 +408,7 @@
         },
         "copy03": {
           "valid_r_max": false,
-          "wall_s": 445.8,
+          "wall_s": 389.4,
           "error": "tier1: gaussian_illcond(d=6, rot=False): rank test rejected on u_last_sq:rank_spread: |z|=4.67 > 4.12 after an odd earlier step",
           "soft_min_r1": 0.0029825874482049216,
           "soft_min_r2": 0.0032506281165372163,
@@ -417,7 +417,7 @@
         },
         "copy04": {
           "valid_r_max": true,
-          "wall_s": 469.9,
+          "wall_s": 401.1,
           "error": null,
           "soft_min_r1": 0.0034593852700876768,
           "soft_min_r2": 0.0032191897879951643,
@@ -426,7 +426,7 @@
         },
         "copy05": {
           "valid_r_max": true,
-          "wall_s": 579.9,
+          "wall_s": 375.5,
           "error": null,
           "soft_min_r1": 0.0033193710171646232,
           "soft_min_r2": 0.003242303398315445,
@@ -435,7 +435,7 @@
         },
         "copy06": {
           "valid_r_max": true,
-          "wall_s": 587.1,
+          "wall_s": 394.7,
           "error": null,
           "soft_min_r1": 0.0029281120185608842,
           "soft_min_r2": 0.0032608091405260317,
@@ -444,7 +444,7 @@
         },
         "copy07": {
           "valid_r_max": true,
-          "wall_s": 554.7,
+          "wall_s": 382.0,
           "error": null,
           "soft_min_r1": 0.002923337213614622,
           "soft_min_r2": 0.003004046786977374,
@@ -453,7 +453,7 @@
         },
         "copy08": {
           "valid_r_max": true,
-          "wall_s": 613.9,
+          "wall_s": 395.4,
           "error": null,
           "soft_min_r1": 0.0030500672100890183,
           "soft_min_r2": 0.003213103076371527,
@@ -462,7 +462,7 @@
         },
         "frontier": {
           "valid_r_max": true,
-          "wall_s": 582.1,
+          "wall_s": 382.2,
           "error": null,
           "soft_min_r1": 0.0029256353153520286,
           "soft_min_r2": 0.0033224370695446983,
@@ -471,7 +471,7 @@
         },
         "reference": {
           "valid_r_max": true,
-          "wall_s": 983.8,
+          "wall_s": 797.7,
           "error": null,
           "soft_min_r1": 0.0021277995780922946,
           "soft_min_r2": 0.0020098559530643875,
@@ -480,7 +480,7 @@
         },
         "start": {
           "valid_r_max": true,
-          "wall_s": 407.7,
+          "wall_s": 373.9,
           "error": null,
           "soft_min_r1": 0.0029256353153520286,
           "soft_min_r2": 0.0033224370695446983,
@@ -574,7 +574,7 @@
       "files": {
         "copy01": {
           "valid_r_max": true,
-          "wall_s": 600.7,
+          "wall_s": 375.2,
           "error": null,
           "soft_min_r1": 0.0030574309379815725,
           "soft_min_r2": 0.00334255448720399,
@@ -583,7 +583,7 @@
         },
         "copy02": {
           "valid_r_max": false,
-          "wall_s": 625.0,
+          "wall_s": 402.7,
           "error": "tier1: mixture_crossable(d=6, rot=True): rank test rejected on z0_sq:rank_spread: |z|=3.87 > 3.84 after an odd earlier step",
           "soft_min_r1": 0.003355403033604299,
           "soft_min_r2": null,
@@ -592,7 +592,7 @@
         },
         "copy03": {
           "valid_r_max": false,
-          "wall_s": 595.3,
+          "wall_s": 394.6,
           "error": "tier1: gaussian_illcond(d=6, rot=False): rank test rejected on u_last_sq:rank_spread: |z|=4.67 > 4.12 after an odd earlier step",
           "soft_min_r1": 0.0029825874482049216,
           "soft_min_r2": 0.0032506281165372163,
@@ -601,7 +601,7 @@
         },
         "copy04": {
           "valid_r_max": true,
-          "wall_s": 567.3,
+          "wall_s": 408.0,
           "error": null,
           "soft_min_r1": 0.0034593852700876768,
           "soft_min_r2": 0.0032191897879951643,
@@ -610,7 +610,7 @@
         },
         "copy05": {
           "valid_r_max": true,
-          "wall_s": 537.9,
+          "wall_s": 380.2,
           "error": null,
           "soft_min_r1": 0.0033193710171646232,
           "soft_min_r2": 0.003242303398315445,
@@ -619,7 +619,7 @@
         },
         "copy06": {
           "valid_r_max": true,
-          "wall_s": 554.7,
+          "wall_s": 400.1,
           "error": null,
           "soft_min_r1": 0.0029281120185608842,
           "soft_min_r2": 0.0032608091405260317,
@@ -628,7 +628,7 @@
         },
         "copy07": {
           "valid_r_max": true,
-          "wall_s": 520.9,
+          "wall_s": 385.7,
           "error": null,
           "soft_min_r1": 0.002923337213614622,
           "soft_min_r2": 0.003004046786977374,
@@ -637,7 +637,7 @@
         },
         "copy08": {
           "valid_r_max": true,
-          "wall_s": 456.5,
+          "wall_s": 444.0,
           "error": null,
           "soft_min_r1": 0.0030500672100890183,
           "soft_min_r2": 0.003213103076371527,
@@ -646,7 +646,7 @@
         },
         "frontier": {
           "valid_r_max": true,
-          "wall_s": 418.3,
+          "wall_s": 424.1,
           "error": null,
           "soft_min_r1": 0.0029256353153520286,
           "soft_min_r2": 0.0033224370695446983,
@@ -655,7 +655,7 @@
         },
         "reference": {
           "valid_r_max": true,
-          "wall_s": 834.0,
+          "wall_s": 826.1,
           "error": null,
           "soft_min_r1": 0.0021277995780922946,
           "soft_min_r2": 0.0020098559530643875,
@@ -664,7 +664,7 @@
         },
         "start": {
           "valid_r_max": true,
-          "wall_s": 571.3,
+          "wall_s": 381.0,
           "error": null,
           "soft_min_r1": 0.0029256353153520286,
           "soft_min_r2": 0.0033224370695446983,
@@ -758,7 +758,7 @@
       "files": {
         "copy01": {
           "valid_r_max": true,
-          "wall_s": 406.9,
+          "wall_s": 413.7,
           "error": null,
           "soft_min_r1": 0.0034514982302430997,
           "soft_min_r2": 0.003488053592488172,
@@ -767,7 +767,7 @@
         },
         "copy02": {
           "valid_r_max": true,
-          "wall_s": 407.2,
+          "wall_s": 433.3,
           "error": null,
           "soft_min_r1": 0.0030791546418568955,
           "soft_min_r2": 0.003293986869850956,
@@ -776,7 +776,7 @@
         },
         "copy03": {
           "valid_r_max": false,
-          "wall_s": 405.4,
+          "wall_s": 444.8,
           "error": "tier1: gaussian_illcond(d=6, rot=True): invariance rejected on rad_sq: |z|=4.39 > 4.14 (b2_max=0.4016)",
           "soft_min_r1": 0.0035723117040596776,
           "soft_min_r2": 0.003273480739784599,
@@ -785,7 +785,7 @@
         },
         "copy04": {
           "valid_r_max": false,
-          "wall_s": 364.9,
+          "wall_s": 409.5,
           "error": "tier1: gaussian_illcond(d=6, rot=True): invariance rejected on lp: |z|=4.78 > 4.14 (b2_max=0.4765)",
           "soft_min_r1": 0.0031004689674241476,
           "soft_min_r2": 0.0029281800283057885,
@@ -794,7 +794,7 @@
         },
         "copy05": {
           "valid_r_max": true,
-          "wall_s": 396.9,
+          "wall_s": 435.4,
           "error": null,
           "soft_min_r1": 0.003858380369598289,
           "soft_min_r2": 0.0033824376484018425,
@@ -803,7 +803,7 @@
         },
         "copy06": {
           "valid_r_max": true,
-          "wall_s": 398.5,
+          "wall_s": 435.9,
           "error": null,
           "soft_min_r1": 0.0031443472700622838,
           "soft_min_r2": 0.0030696938074972757,
@@ -812,7 +812,7 @@
         },
         "copy07": {
           "valid_r_max": false,
-          "wall_s": 442.5,
+          "wall_s": 487.0,
           "error": "tier1: gaussian_illcond(d=6, rot=True): invariance rejected on lp: |z|=4.54 > 4.14 (b2_max=0.4296)",
           "soft_min_r1": 0.0037570534414837955,
           "soft_min_r2": 0.003459821398988868,
@@ -821,7 +821,7 @@
         },
         "copy08": {
           "valid_r_max": true,
-          "wall_s": 423.6,
+          "wall_s": 461.7,
           "error": null,
           "soft_min_r1": 0.003006561903011381,
           "soft_min_r2": 0.0028032681647176057,
@@ -830,7 +830,7 @@
         },
         "frontier": {
           "valid_r_max": true,
-          "wall_s": 412.3,
+          "wall_s": 415.2,
           "error": null,
           "soft_min_r1": 0.0036348168897333962,
           "soft_min_r2": 0.0030841648288634734,
@@ -839,7 +839,7 @@
         },
         "reference": {
           "valid_r_max": true,
-          "wall_s": 481.4,
+          "wall_s": 530.0,
           "error": null,
           "soft_min_r1": 0.0026889073816825223,
           "soft_min_r2": 0.002666450496372074,
@@ -848,7 +848,7 @@
         },
         "start": {
           "valid_r_max": true,
-          "wall_s": 419.4,
+          "wall_s": 433.4,
           "error": null,
           "soft_min_r1": 0.0036348168897333962,
           "soft_min_r2": 0.0030841648288634734,

@@ -2,6 +2,7 @@
   "lane": "A3",
   "label": "reference",
   "file": "/home/m0hawk/.t3/worktrees/apin/t3-2d6b0cf8-696045b21d46761f/harbor/tasks/a3-integrator-trajectory/tests/reference.py",
+  "sha256": "c4658816acb20403ac7ce874ffd57ddbd35a28b57d446286607670399445c2e4",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +17,7 @@
     "confirmation_seed": 16886668
   },
   "judge_digest": "27808e35446ce1aa",
-  "wall_s": 834.0,
+  "wall_s": 826.1,
   "valid": true,
   "tier0_ok": true,
   "tier1_ok": true,
