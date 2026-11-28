@@ -115,13 +115,13 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if (tests / verify.DENOMINATOR_FILES["start"]).read_bytes() != start.read_bytes():
             raise SystemExit(f"{tests / 'baseline.py'} differs from {start}: run scripts/sync_harbor_tests.py")
-        src = LANES_DIR / lane / "submission.py"
-        frontier_src[lane] = {"source": str(src.relative_to(ROOT)), "git_commit": _git_commit(src),
+        # The frontier is scored from its source and copied only after it passes the rule.
+        # With --keep-frontier the file already under tests/ is the one scored.
+        scored_frontier = tests / verify.DENOMINATOR_FILES["frontier"] if a.keep_frontier else LANES_DIR / lane / "submission.py"
+        frontier_src[lane] = {"source": str(scored_frontier.relative_to(ROOT)), "git_commit": _git_commit(scored_frontier),
                               "copied_from_source": not a.keep_frontier}
         for role, name in verify.DENOMINATOR_FILES.items():
-            # The frontier is scored from its source and copied only after it passes the rule.
-            staged = src if role == "frontier" and not a.keep_frontier else tests / name
-            wanted.append((lane, role, staged, hidden_cfg))
+            wanted.append((lane, role, scored_frontier if role == "frontier" else tests / name, hidden_cfg))
 
     jobs: dict[tuple, tuple] = {}
     for lane, _role, path, cfg in wanted:
@@ -180,9 +180,10 @@ def main(argv: list[str] | None = None) -> int:
     if tmp:
         tmp.cleanup()
     for lane, why in broken.items():
-        print(f"FRONTIER RULE: autoresearch/lanes/{lane}/submission.py {why}. Nothing was published for "
-              f"{lane}. Copy start.py over submission.py and rerun with --lanes {lane} --hidden-only.",
-              file=sys.stderr)
+        print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
+              f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. A frontier under "
+              f"the margin is replaced by the starting code (copy start.py over submission.py). Then rerun with "
+              f"--lanes {lane} --hidden-only.", file=sys.stderr)
     return 1 if broken else 0
 
 

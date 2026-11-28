@@ -241,12 +241,13 @@ def frontier_problem(start: dict | None, frontier: dict | None, margin: float = 
     and `classify` reports no frontier speed-up against one that is scored live."""
     if not frontier:
         return "is missing"
-    sha = frontier.get("sha256")
-    if sha is not None and start and sha == start.get("sha256"):
+    if grade.soft_min(start) is None:
+        return "has no starting-code score to stand against: the starting code fails a check on the verifier seeds"
+    if frontier.get("sha256") is not None and frontier.get("sha256") == start.get("sha256"):
         return None
     up = grade.speedup(frontier, start)
     if up is None:
-        return "fails a check on the verifier seeds" if grade.soft_min(start) else "has no valid starting-code score"
+        return "fails a check on the verifier seeds"
     if up < margin:
         return f"scores {up:.2f}x of the starting code on the verifier seeds, under the {margin}x margin"
     return None

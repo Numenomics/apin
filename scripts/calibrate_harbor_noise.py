@@ -182,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     extras = [x for x in a.extra.split(",") if x]
     jobs = []
     requested: dict[Path, str] = {}  # result file -> SHA-256 of the file it must be a score of
+    absent: list[str] = []
     for lane in [x.strip().upper() for x in a.lanes.split(",") if x.strip()]:
         tests = ROOT / "harbor" / "tasks" / verify.LANE_TASKS[lane] / "tests"
         start = tests / verify.DENOMINATOR_FILES["start"]
@@ -195,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
             p = tests / verify.DENOMINATOR_FILES[role]
             if p.is_file():
                 files.append((role, p))
+            else:
+                absent.append(str(p.relative_to(ROOT)))
         for label, p in files:
             out_json = out_dir / f"{lane}_{label}.json"
             requested[out_json] = grade.sha256(p)
@@ -202,6 +205,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             jobs.append((lane, label, str(p), cfg, str(out_json)))
 
+    if absent:
+        print(f"requested files do not exist: {', '.join(absent)}", file=sys.stderr)
+        return 1
     print(f"{len(jobs)} files to score with {a.workers} workers", flush=True)
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futs = {ex.submit(_job, j): j for j in jobs}
@@ -216,6 +222,10 @@ def main(argv: list[str] | None = None) -> int:
     # Only the files asked for, and only scores of their present bytes under this grader.
     recs = [rec for out_json, sha in sorted(requested.items()) if (rec := _current(out_json, sha, cfg, digest))]
     missing = sorted(p.name for p in requested if not _current(p, requested[p], cfg, digest))
+    if missing:
+        # summary.json stays as it was. The scores that did finish are reused by the next run.
+        print(f"no current score for {len(missing)} requested files: {', '.join(missing)}", file=sys.stderr)
+        return 1
     repeats_list = tuple(R for R in (1, 2, 4, 8, 16) if R <= a.max_repeats)
     summary = {"config": cfg, "judge_digest": digest, "copies": a.copies, **summarize(recs, repeats_list)}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -225,9 +235,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"repeats={R}: pooled A/A ratio min {p['min']:.3f} median {p['median']:.3f} "
                   f"p95 {p['p95']:.3f} max {p['max']:.3f} (n={p['n']}); "
                   f"{p['invalid_copies']}/{p['copies']} copies invalid")
-    if missing:
-        print(f"no current score for {len(missing)} requested files: {', '.join(missing)}", file=sys.stderr)
-        return 1
     return 0
 
 

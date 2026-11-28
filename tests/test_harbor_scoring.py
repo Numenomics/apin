@@ -175,6 +175,9 @@ def test_frontier_rule_on_synthetic_scores(verify):
     assert "under the" in verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", m * 0.99))
     assert "fails a check" in verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", None))
     assert verify.frontier_problem(_den_sha("a", 1.0), None) == "is missing"
+    # A starting code that fails a check leaves nothing to compare with, the same file included.
+    assert "starting code fails" in verify.frontier_problem(_den_sha("a", None), _den_sha("a", None))
+    assert "starting code fails" in verify.frontier_problem(_den_sha("a", None), _den_sha("b", 2.0))
 
 
 def test_a_frontier_that_breaks_the_rule_is_no_denominator(verify):
@@ -206,12 +209,13 @@ def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(
     monkeypatch.setattr(freeze, "LANES_DIR", lanes_dir)
     monkeypatch.setattr(freeze, "_load_verify", lambda: verify)
 
-    def fake_score(sm_frontier):
+    def fake_score(sm_frontier, sm_start=1.0):
         def score(args):
             lane, path, cfg, _work = args
-            sm = sm_frontier if Path(path).name == "submission.py" else 1.0
-            return (lane, path, json.dumps(cfg, sort_keys=True)), {"valid": True, "tier0_ok": True, "tier1_ok": True,
-                                                                    "soft_min_eff": sm, "wall_s": 0.0}
+            sm = sm_frontier if Path(path).name in ("submission.py", "frontier.py") else sm_start
+            return (lane, path, json.dumps(cfg, sort_keys=True)), {"valid": sm is not None, "tier0_ok": True,
+                                                                    "tier1_ok": sm is not None, "soft_min_eff": sm or 0.0,
+                                                                    "wall_s": 0.0}
         return score
 
     class Inline:  # a pool that runs jobs in this process, so the stub is used
@@ -243,6 +247,23 @@ def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(
     frozen = json.loads((tests / "frozen_scores.json").read_text())["scores"]["frontier"]
     assert frozen["file"] == "frontier.py" and frozen["sha256"] == grade.sha256(tests / "frontier.py")
     assert frozen["git_commit"] is None  # a file that is not committed has no commit to name
+    published = (tests / "frozen_scores.json").read_bytes()
+
+    # A starting code that fails a check: nothing is published, the same file as frontier included.
+    (lanes_dir / "A2" / "submission.py").write_bytes(start)
+    monkeypatch.setattr(freeze, "_score", fake_score(None, sm_start=None))
+    assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 1
+    assert "starting code fails" in capsys.readouterr().err
+    assert (tests / "frozen_scores.json").read_bytes() == published
+    assert (tests / "frontier.py").read_bytes() != start
+
+    # --keep-frontier scores the file under tests/ and names that file as its source.
+    monkeypatch.setattr(freeze, "_score", fake_score(1.5))
+    kept = (tests / "frontier.py").read_bytes()
+    assert freeze.main(["--lanes", "A2", "--hidden-only", "--keep-frontier"]) == 0
+    frozen = json.loads((tests / "frozen_scores.json").read_text())["scores"]["frontier"]
+    assert (tests / "frontier.py").read_bytes() == kept and frozen["sha256"] == grade.sha256(tests / "frontier.py")
+    assert frozen["source"].endswith("tests/frontier.py") and frozen["copied_from_source"] is False
 
 
 def test_every_class_counts_equally_in_the_score():
