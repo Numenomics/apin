@@ -88,7 +88,7 @@ Each lane has a brief in `autoresearch/lanes/<LANE>/program.md` and a list of re
 Every lane, track and benchmark task runs these four checks in order.
 
 1. **Valid kernel.** The harness lints the code, replays it bit for bit in a clean process, and tests invariance on targets with exact draws. A kernel that does not preserve the target distribution scores zero.
-2. **Efficiency on every shape.** The grader (`harness/grade.py`) tests Gaussians, funnels, bananas, Rosenbrock ridges, mixtures and heavy tails in 6 and 20 dimensions, at a short and a long budget, on 8 seeded suites. The score is a soft minimum across shape classes, so the worst class sets it. Lanes report it as a speed-up over the starting code on public seeds. The benchmark runs the same grader on hidden seeds.
+2. **Efficiency on every shape.** The grader (`harness/grade.py`) tests Gaussians, funnels, bananas, Rosenbrock ridges, mixtures and heavy tails in 6 and 20 dimensions, at a short and a long budget, on 8 seeded suites. Efficiency is the ESS gained per unit cost by chains that start from exact draws, so a chain that does not move scores nothing. The score is a soft minimum across shape classes, so the worst class sets it. Lanes report it as a speed-up over the starting code on public seeds. The benchmark runs the same grader on hidden seeds.
 3. **Accuracy on real posteriors.** On Stan models from [posteriordb](https://github.com/stan-dev/posteriordb), every checked quantity must lie within 0.1 posterior standard deviations of the reference at 99.5% confidence.
 4. **Independent reproduction.** A maintainer reruns the submission on new seeds before marking it verified.
 
@@ -113,7 +113,7 @@ Each track ranks finished samplers on a different criterion.
 ```bash
 uv tool install harbor==0.27.0
 uv run python scripts/build_harbor_base.py --tasks
-harbor run -p harbor/tasks -a claude-code -m anthropic/claude-sonnet-4-5 --job-name bench-v0.3.0-claude-sonnet-4-5
+harbor run -p harbor/tasks -a claude-code -m anthropic/claude-sonnet-4-5 --job-name bench-v0.4.0-claude-sonnet-4-5
 ```
 
 **Score your own sampler.** Write `adapt()` and `transition()` in one Python file. `examples/samplers/hmc.py` is a working example.

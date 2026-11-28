@@ -12,16 +12,18 @@ Implements Council Rulings B2, B3, and D3:
       * Gandy-Scott exact-draw rank uniformity (location + spread, including hot walkers),
       * simulation-calibrated omnibus threshold against exact draws (prevents rare-indicator
         over-rejection such as Neal's funnel neck `v < -6` at small batch sizes).
-  - Always pairs exact-draw invariance with a dedicated dispersed-start mixing pass:
-      * verifies late-step latent displacement (`s >= k_steps // 2`, killing step-0-nudge
-        and identity kernels),
-      * computes true exact empirical efficiency `min_f(Var_pi(f) / MSE_f) / cost_per_chain`
-        from dispersed starts with `adapt_counter` billed into `cost_per_chain`.
+  - Always pairs exact-draw invariance with a dedicated dispersed-start mixing pass that
+    verifies late-step latent displacement (`s >= k_steps // 2`, killing step-0-nudge and
+    identity kernels).
+  - Measures efficiency on the exact-start chains as the ESS they gained (`ess_gain`) per
+    unit cost, with `adapt_counter` billed into `cost_per_chain`. A chain that does not move
+    gains nothing, so it scores 0 however cheap it is.
   - Supports a calibrated Minimum-Detectable-Bias (MDB) power-curve check (`calibrate_mdb`).
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 from dataclasses import dataclass
@@ -225,7 +227,7 @@ class InvarianceResult:
     max_z: float
     z_threshold: float
     b2_max: float
-    empirical_efficiency: float  # min_f(Var_pi(f) / MSE_f) / cost_per_chain from dispersed starts
+    empirical_efficiency: float  # ess_gain / cost_per_chain, from the exact-start chains
     mean_movement_sd: float  # mean late-step latent displacement (kills identity/step-0-nudge kernels)
     cost_total: float
     overhead_ratio: float
@@ -235,7 +237,7 @@ class InvarianceResult:
     cost_per_chain: float = 0.0
     aux_ok: bool = True
     rank_ok: bool = True
-    dispersed_ess_min: float = 0.0
+    ess_gain: float = 0.0  # min over the scored functionals of the ESS gained per exact-start chain
     adapt_cost_amortized: float = 0.0
     horizon_steps: int = 500
     short_horizon_eff: float = 0.0   # H_short = 150 (rewards genuinely fast warmup)
@@ -463,6 +465,31 @@ def _counter_cost(counter: Counter, r_grad: float) -> float:
     return float(counter.density + r_grad * counter.gradient + r_grad * counter.hvp_calls + r_grad * counter.hess_calls)
 
 
+def ess_gain(err: np.ndarray) -> float:
+    """ESS that chains started from exact draws gained on one functional: W / B.
+
+    `err[c, s]` is the functional minus its exact mean after step `s` of chain `c`. W is the mean
+    within-chain variance of `err` and B the mean square of the chain means. An invariant kernel
+    keeps every draw an exact draw, so E[W] + E[B] = Var_pi(f) and W / B estimates
+    Var_pi(f) / MSE(chain mean) - 1: the ESS of one chain's mean, less the one draw its start
+    already was. k independent draws gain k - 1. A chain that never moves has W = 0 and gains
+    nothing, and a lazy chain gains in proportion to the steps it takes, so neither can raise
+    its efficiency by being cheap. Both terms come from the same chains: the ratio is exact at 0
+    and stays stable for slow chains, where Var_pi(f) / B - 1 would be noise around 0. The gain
+    is capped at k, the number of draws, so chains whose errors cancel cannot gain without bound.
+    """
+    err = np.asarray(err, dtype=float)
+    if err.ndim != 2 or err.shape[1] < 2 or not np.all(np.isfinite(err)) or float(np.max(np.abs(err))) > 1e150:
+        return 0.0
+    k = float(err.shape[1])
+    # Centred on the first draw, so rounding cannot give a frozen chain a variance.
+    within = float(np.mean(np.var(err - err[:, :1], axis=1)))
+    between = float(np.mean(np.mean(err, axis=1) ** 2))
+    if within <= 0.0:
+        return 0.0
+    return min(k, within / between) if between > 0.0 else k
+
+
 def check_target_invariance(
     target: AnalyticTarget,
     submission: Path | str | tuple[Callable, Callable],
@@ -485,10 +512,13 @@ def check_target_invariance(
       1. Exact-draw joint invariance: `n_chains` independent starts drawn from
          `(prod_w pi^{beta_w}) ⊗ aux_law`, evolved `k_steps`; test calibrated omnibus max-|z|
          across all cold walkers, declared `aux_spec` marginals & independence, inter-walker
-         independence, and Gandy-Scott exact-draw rank uniformity.
-      2. Dispersed-start mixing & empirical efficiency: `n_dispersed` independent starts from
-         `target.dispersed_starts()`, verifying late-step movement (`s >= k_steps // 2`) and
-         computing `min_f(Var_pi(f) / MSE_f) / cost_per_chain` with `adapt_counter` billed.
+         independence, and Gandy-Scott exact-draw rank uniformity. The tests run twice, each
+         at half of `alpha`: on the states after the last step, and on the states after an
+         odd earlier step (`early_step`).
+      2. Dispersed-start mixing: `n_dispersed` independent starts from
+         `target.dispersed_starts()`, verifying late-step movement (`s >= k_steps // 2`).
+      3. Efficiency: `min_f ess_gain(f) / cost_per_chain` over `target.efficiency_errors()` on
+         the exact-start chains of step 1, with `adapt_counter` billed.
     """
     use_ipc = isolated and isinstance(submission, (str, Path))
     rng = np.random.default_rng(seed)
@@ -559,10 +589,18 @@ def check_target_invariance(
 
     final_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
     final_aux: list[Any] = []
+    # Efficiency scores every step, so every step must be stationary, not only the last. The
+    # tests therefore also read each chain once before the end: after step 1, 3, 5, ... in turn
+    # over the chains. A kernel that leaves the target and is back by the last step
+    # (x -> T x -> x, or a slow rotation) is read while it is away.
+    odd_steps = list(range(0, k_steps - 1, 2))  # 0-based: after an odd number of steps
+    early_step = [odd_steps[c % len(odd_steps)] for c in range(n_chains)] if odd_steps else []
+    early_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
+    early_aux: list[Any] = []
+    # Latent positions of every walker after every step of the exact-start chains.
+    exact_latent = np.empty((n_chains, k_steps, walkers, target.dim), dtype=float)
 
     half_start = max(0, k_steps // 2)
-    n_late = max(1, k_steps - half_start)
-    disp_late_latent = np.empty((n_disp, n_late, target.dim), dtype=float)
     late_displacements: list[float] = []
 
     t_trans0 = logdensity._now()
@@ -577,6 +615,10 @@ def check_target_invariance(
                     aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
                     for s in range(k_steps):
                         pos, aux = sess.step(pos, aux, [seed, 10, c, s])
+                        exact_latent[c, s] = target.to_latent(pos)
+                        if early_step and s == early_step[c]:
+                            early_pos[c] = pos
+                            early_aux.append(copy.deepcopy(aux))
                     final_pos[c] = pos
                     final_aux.append(aux)
                 sess.verify_tuning_frozen()
@@ -592,7 +634,6 @@ def check_target_invariance(
                         cur_z = target.to_latent(pos[cold_idx[0]])
                         if s >= half_start:
                             late_displacements.append(float(np.linalg.norm(cur_z - prev_z)))
-                            disp_late_latent[c, s - half_start] = cur_z
                         prev_z = cur_z
                 sess.verify_tuning_frozen()
         else:
@@ -610,6 +651,10 @@ def check_target_invariance(
                     logdensity.validate_aux(aux_spec, aux_next, walkers, target.dim, is_1d)
                     inv_counter.check_step_provenance(pos, pos_next)
                     pos, aux = pos_next, aux_next
+                    exact_latent[c, s] = target.to_latent(pos)
+                    if early_step and s == early_step[c]:
+                        early_pos[c] = pos
+                        early_aux.append(copy.deepcopy(aux))
                 final_pos[c] = pos
                 final_aux.append(aux)
 
@@ -630,7 +675,6 @@ def check_target_invariance(
                     cur_z = target.to_latent(pos_next[cold_idx[0]])
                     if s >= half_start:
                         late_displacements.append(float(np.linalg.norm(cur_z - prev_z)))
-                        disp_late_latent[c, s - half_start] = cur_z
                     prev_z = cur_z
                     pos, aux = pos_next, aux_next
 
@@ -643,86 +687,118 @@ def check_target_invariance(
         )
     trans_elapsed = logdensity._now() - t_trans0
 
+    # The scored functionals minus their exact means, on the exact-start chains: (n_chains, k_steps).
+    # A functional is averaged over the cold walkers, so an ensemble gains nothing by reordering
+    # them (sorted first, so the sum does not depend on their order).
+    def walker_mean(vals: np.ndarray) -> np.ndarray:
+        return np.mean(np.sort(vals, axis=-1), axis=-1)
+
+    exact_errs = target.efficiency_errors(exact_latent)  # each value: (n_chains, k_steps, walkers)
+    scored = {name: walker_mean(err[..., cold_idx]) for name, err in exact_errs.items()}
+
     # 3. Evaluate calibrated omnibus statistic across all cold walkers, aux, and walker dependence
     truth_base = target.exact_truth()
     first_fn_name = next(iter(truth_base))
     first_mu, first_sd = truth_base[first_fn_name]
 
-    z_scores: dict[str, float] = {}
-    aux_z_scores: dict[str, float] = {}
-    b2_vals: dict[str, float] = {}
-    z_ref_primary = None
+    def stationarity(pos: np.ndarray, aux_list: list[Any], level: float, rank_seed: list[int]) -> dict:
+        """The calibrated tests of one state per chain, each family of tests at level `level`."""
+        z_scores: dict[str, float] = {}
+        aux_z_scores: dict[str, float] = {}
+        b2_vals: dict[str, float] = {}
+        z_ref_primary = None
 
-    for idx_pos, w in enumerate(cold_idx):
-        prefix = "" if len(cold_idx) == 1 else f"w{w}_"
-        z_end = target.to_latent(final_pos[:, w, :])
-        funcs = target.latent_functionals(z_end)
-        if idx_pos == 0:
-            z_ref_primary = (funcs[first_fn_name] - first_mu) / max(first_sd, 1e-12)
-        for name, (mu_true, sd_true) in truth_base.items():
-            vals = funcs[name]
-            err = float(np.mean(vals)) - mu_true
-            se_null = sd_true / math.sqrt(n_chains)
-            z_val = abs(err) / se_null if se_null > 0 else (0.0 if err == 0 else math.inf)
-            z_scores[f"{prefix}{name}"] = z_val
-            rel_err = (err / sd_true) if sd_true > 0 else 0.0
-            b2_vals[f"{prefix}{name}"] = (rel_err * rel_err) if (math.isfinite(rel_err) and abs(rel_err) < 1e150) else math.inf
+        for idx_pos, w in enumerate(cold_idx):
+            prefix = "" if len(cold_idx) == 1 else f"w{w}_"
+            z_end = target.to_latent(pos[:, w, :])
+            funcs = target.latent_functionals(z_end)
+            if idx_pos == 0:
+                z_ref_primary = (funcs[first_fn_name] - first_mu) / max(first_sd, 1e-12)
+            for name, (mu_true, sd_true) in truth_base.items():
+                vals = funcs[name]
+                err = float(np.mean(vals)) - mu_true
+                se_null = sd_true / math.sqrt(n_chains)
+                z_val = abs(err) / se_null if se_null > 0 else (0.0 if err == 0 else math.inf)
+                z_scores[f"{prefix}{name}"] = z_val
+                rel_err = (err / sd_true) if sd_true > 0 else 0.0
+                b2_vals[f"{prefix}{name}"] = (rel_err * rel_err) if (math.isfinite(rel_err) and abs(rel_err) < 1e150) else math.inf
 
-    # Auxiliary state stationarity & aux-position independence
-    if aux_spec["kind"] != "none":
-        aux_stacked = _stack_aux_list(aux_spec, final_aux)
-        aux_funcs, aux_truth = _aux_functionals_and_truth(aux_spec, aux_stacked, z_ref_primary, target.dim, is_1d)
-        for name, (mu_true, sd_true) in aux_truth.items():
-            vals = aux_funcs[name]
-            err = float(np.mean(vals)) - mu_true
-            se_null = sd_true / math.sqrt(n_chains)
-            z_val = abs(err) / se_null if se_null > 0 else (0.0 if err == 0 else math.inf)
-            z_scores[name] = z_val
-            aux_z_scores[name] = z_val
+        # Auxiliary state stationarity & aux-position independence
+        if aux_spec["kind"] != "none":
+            aux_stacked = _stack_aux_list(aux_spec, aux_list)
+            aux_funcs, aux_truth = _aux_functionals_and_truth(aux_spec, aux_stacked, z_ref_primary, target.dim, is_1d)
+            for name, (mu_true, sd_true) in aux_truth.items():
+                vals = aux_funcs[name]
+                err = float(np.mean(vals)) - mu_true
+                se_null = sd_true / math.sqrt(n_chains)
+                z_val = abs(err) / se_null if se_null > 0 else (0.0 if err == 0 else math.inf)
+                z_scores[name] = z_val
+                aux_z_scores[name] = z_val
 
-    # Inter-walker independence across all walker pairs involving primary cold walker
-    if walkers > 1:
-        z_primary0 = target.to_latent(final_pos[:, cold_idx[0], :])[:, 0]
-        for w in range(walkers):
-            if w == cold_idx[0]:
-                continue
-            z_w0 = target.to_latent(final_pos[:, w, :])[:, 0]
-            z_scores[f"walker_dep_{w}"] = _spearman_z(z_primary0, z_w0)
+        # Inter-walker independence across all walker pairs involving primary cold walker
+        if walkers > 1:
+            z_primary0 = target.to_latent(pos[:, cold_idx[0], :])[:, 0]
+            for w in range(walkers):
+                if w == cold_idx[0]:
+                    continue
+                z_w0 = target.to_latent(pos[:, w, :])[:, 0]
+                z_scores[f"walker_dep_{w}"] = _spearman_z(z_primary0, z_w0)
 
-    z_thresh = calibrated_omnibus_threshold(
-        target, aux_spec, walkers, is_1d, cold_idx, n_chains, alpha,
-    )
-    max_z = max(z_scores.values())
-    worst_fn = max(z_scores, key=z_scores.get)
-    b2_max = max(b2_vals.values()) if b2_vals else 0.0
-    aux_ok = all(math.isfinite(v) and v <= z_thresh for v in aux_z_scores.values())
-    omnibus_ok = bool(math.isfinite(max_z) and max_z <= z_thresh)
-
-    # 4. Gandy-Scott exact-draw rank uniformity test (location + spread, incl. hot walkers)
-    rank_ok, rank_reason = (True, "")
-    if check_ranks:
-        rank_ok, rank_reason = _gandy_scott_rank_check(
-            target, final_pos, betas, cold_idx, alpha, np.random.default_rng([seed, 999]),
+        z_thresh = calibrated_omnibus_threshold(
+            target, aux_spec, walkers, is_1d, cold_idx, n_chains, level,
         )
+        max_z = max(z_scores.values())
+        worst_fn = max(z_scores, key=z_scores.get)
+        b2_max = max(b2_vals.values()) if b2_vals else 0.0
+        aux_ok = all(math.isfinite(v) and v <= z_thresh for v in aux_z_scores.values())
+        omnibus_ok = bool(math.isfinite(max_z) and max_z <= z_thresh)
+
+        # Gandy-Scott exact-draw rank uniformity test (location + spread, incl. hot walkers)
+        rank_ok, rank_reason = (True, "")
+        if check_ranks:
+            rank_ok, rank_reason = _gandy_scott_rank_check(
+                target, pos, betas, cold_idx, level, np.random.default_rng(rank_seed),
+            )
+        return {"omnibus_ok": omnibus_ok, "aux_ok": aux_ok, "rank_ok": rank_ok, "rank_reason": rank_reason,
+                "max_z": max_z, "z_thresh": z_thresh, "worst_fn": worst_fn, "b2_max": b2_max}
+
+    # 4. Stationarity after the last step and, when there is one, after an odd earlier step. Each
+    # read is one exact draw per chain under invariance, so the calibration of the tests holds for
+    # both. Two reads at half the level keep each family of tests (omnibus, ranks) at its nominal
+    # level `alpha`, as before.
+    reads = [("", final_pos, final_aux, [seed, 999])]
+    if early_step:
+        reads.append((" after an odd earlier step", early_pos, early_aux, [seed, 998]))
+    tests = [(where, stationarity(pos, aux_list, alpha / len(reads), rank_seed)) for where, pos, aux_list, rank_seed in reads]
+    aux_ok = all(t["aux_ok"] for _, t in tests)
+    rank_ok = all(t["rank_ok"] for _, t in tests)
+    omnibus_ok = all(t["omnibus_ok"] for _, t in tests)
+    # Reported: the read whose worst statistic is furthest beyond its threshold.
+    worst_where, worst = max(tests, key=lambda wt: wt[1]["max_z"] / wt[1]["z_thresh"] if wt[1]["z_thresh"] > 0 else math.inf)
+    max_z, z_thresh, worst_fn = worst["max_z"], worst["z_thresh"], worst["worst_fn"]
+    b2_max = max(t["b2_max"] for _, t in tests)
+    rank_reason = next((t["rank_reason"] + where for where, t in tests if not t["rank_ok"]), "")
 
     invariance_ok = omnibus_ok and aux_ok and rank_ok
 
-    # 5. Dispersed-start mixing & true empirical efficiency Var_pi(f) / MSE per billed cost unit
+    # 5. Dispersed-start mixing: the kernel must still move late in chains started in the tails
     mean_move = float(np.mean(late_displacements)) if late_displacements else 0.0
-    mixing_ok = bool(mean_move >= min_movement_sd)
+    moved_ok = bool(mean_move >= min_movement_sd)
 
-    disp_funcs = target.latent_functionals(disp_late_latent)  # each value: (n_disp, n_late)
-    ess_effs: list[float] = []
-    for name, (mu_true, sd_true) in truth_base.items():
-        if sd_true <= 0:
-            continue
-        chain_means = np.mean(disp_funcs[name], axis=1)
-        diff = chain_means - mu_true
-        if not np.all(np.isfinite(diff)) or float(np.max(np.abs(diff))) > 1e150:
-            mse = math.inf
-        else:
-            mse = float(np.mean(diff * diff))
-        ess_effs.append((sd_true ** 2) / max(mse, 1e-12))
+    # 6. Efficiency: ESS gained per billed cost unit on the exact-start chains. Those chains are
+    # stationary from the first step, so this is steady-state efficiency, and a sampler has no
+    # start positions to learn. The worst scored functional sets the target's value.
+    gains = {name: ess_gain(err) for name, err in scored.items()}
+    if len(cold_idx) < walkers:
+        # The hot walkers also start from exact draws. An ensemble that only passes those around
+        # holds no new draw: the average over all its walkers never changes.
+        for name, err in exact_errs.items():
+            if ess_gain(walker_mean(err)) == 0.0:
+                gains[name] = 0.0
+    stuck_fn = min(gains, key=gains.get) if gains else ""
+    gain_min = float(gains[stuck_fn]) if gains else 0.0
+    gained_ok = bool(gain_min > 0.0 or k_steps < 2)  # one step has no within-chain variance to score
+    mixing_ok = moved_ok and gained_ok
 
     # Bill adapt_counter amortized to a realistic sampling horizon (default 500 steps, ~1:5 warmup:sampling
     # like Stan's 1000:5000) so Tier 1 rewards steady-state transition efficiency instead of starving warmup,
@@ -732,17 +808,17 @@ def check_target_invariance(
     disp_trans_cost = _counter_cost(disp_counter, r_grad)
     cost_total = adapt_cost + inv_trans_cost + disp_trans_cost
     adapt_amort = adapt_cost * (float(k_steps) / float(horizon_steps)) if horizon_steps > 0 else adapt_cost
-    disp_trans_per_chain = disp_trans_cost / max(1, n_disp)
-    cost_per_chain = max(1.0, adapt_amort + disp_trans_per_chain)
-    cost_short = max(1.0, adapt_cost * (float(k_steps) / 150.0) + disp_trans_per_chain)
-    cost_long = max(1.0, adapt_cost * (float(k_steps) / 1000.0) + disp_trans_per_chain)
+    # The transition cost is that of the chains the gain was measured on.
+    exact_trans_per_chain = inv_trans_cost / max(1, n_chains)
+    cost_per_chain = max(1.0, adapt_amort + exact_trans_per_chain)
+    cost_short = max(1.0, adapt_cost * (float(k_steps) / 150.0) + exact_trans_per_chain)
+    cost_long = max(1.0, adapt_cost * (float(k_steps) / 1000.0) + exact_trans_per_chain)
     max_adapt_cost = max(200_000.0, float(adapt_draws) * 1024.0 * max(1.0, r_grad))
     adapt_cap_ok = adapt_cost <= max_adapt_cost
 
-    disp_ess_min = float(min(ess_effs)) if ess_effs else 0.0
-    emp_eff = disp_ess_min / cost_per_chain
-    short_eff = disp_ess_min / cost_short
-    long_eff = disp_ess_min / cost_long
+    emp_eff = gain_min / cost_per_chain
+    short_eff = gain_min / cost_short
+    long_eff = gain_min / cost_long
     dual_eff = math.sqrt(max(short_eff, 0.0) * max(long_eff, 0.0))
 
     total_elapsed = adapt_elapsed + trans_elapsed
@@ -755,11 +831,13 @@ def check_target_invariance(
     # target also got stuck or blew the adaptation budget.
     failures = []
     if not omnibus_ok:
-        failures.append(f"invariance rejected on {worst_fn}: |z|={max_z:.2f} > {z_thresh:.2f} (b2_max={b2_max:.4g})")
+        failures.append(f"invariance rejected on {worst_fn}{worst_where}: |z|={max_z:.2f} > {z_thresh:.2f} (b2_max={b2_max:.4g})")
     if not rank_ok:
         failures.append(rank_reason)
-    if not mixing_ok:
+    if not moved_ok:
         failures.append(f"stuck/identity kernel: late mean latent step {mean_move:.3g} < {min_movement_sd:.3g}")
+    if not gained_ok:
+        failures.append(f"stuck/identity kernel: {stuck_fn} never changed on the {n_chains} exact-start chains")
     if not adapt_cap_ok:
         failures.append(f"adapt cost {adapt_cost:.0f} exceeded cap {max_adapt_cost:.0f}")
     reason = "; ".join(failures)
@@ -783,7 +861,7 @@ def check_target_invariance(
         cost_per_chain=cost_per_chain,
         aux_ok=aux_ok,
         rank_ok=rank_ok,
-        dispersed_ess_min=disp_ess_min,
+        ess_gain=gain_min,
         adapt_cost_amortized=adapt_amort,
         horizon_steps=int(horizon_steps),
         short_horizon_eff=short_eff,

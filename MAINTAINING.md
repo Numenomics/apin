@@ -109,7 +109,7 @@ git submodule update --init upstream/math upstream/stan
 4. Record measurements in `results/records/`, push the fork branch (or tag `apin/<name>-<label>` if detached), update the submodule pin and `upstream/STATUS.md`.
 5. Only the owner submits upstream PRs to `stan-dev`, `flatironinstitute`, `pymc-devs` or `cmdstanr`. Agents never do.
 
-## 5. Running a Benchmark Sweep (Harbor, release `bench-v0.3.0`)
+## 5. Running a Benchmark Sweep (Harbor, release `bench-v0.4.0`)
 
 The tasks need Harbor 0.27.0 or later and a Docker host where Harbor's egress-control sidecar works (it needs nftables, without it Harbor fails the trial instead of running it unrestricted). [harbor/README.md](harbor/README.md) explains what the container holds and the network policy of each phase.
 
@@ -121,7 +121,7 @@ uv run pytest -q tests/test_harbor_seal.py             # add -m slow to inspect 
 eval "$(grep -E '^export ZAI_API_KEY=' ~/.bashrc)"     # load the key without printing it
 harbor run -p harbor/tasks -a opencode-v2 -m zai-coding-plan/glm-5.3-flash \
   --ak reasoning_effort=high --api-key-name ZAI_API_KEY --allow-agent-host api.z.ai \
-  --job-name bench-v0.3.0-glm-5.3-flash-high     # the release prefix is how the collector tags trials
+  --job-name bench-v0.4.0-glm-5.3-flash-high     # the release prefix is how the collector tags trials
 uv run python scripts/collect_harbor_results.py --jobs jobs/
 ```
 

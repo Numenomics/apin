@@ -58,12 +58,13 @@ from harness import grade, judge, sandbox
 # file). During a run the agent cannot read it: tests/ reaches only the verifier container, after
 # the agent phase, and this file never enters the agent image. Both must stay disjoint from the
 # public seeds in harness/grade.py.
-# Retired: 88421077 (bench-v0.1), 39389868 and confirmation 78210474 (bench-v0.2).
-# Drawn for bench-v0.3 and never shipped, because the A0 starting code got stuck on hybrid
-# Rosenbrock d=20 there and an invalid starting code leaves no ratio: 43547104 / 64244275,
-# 33259997 / 10459241, 28495072 / 91346270.
-HIDDEN_VERIFIER_SEED = 72432996
-HIDDEN_CONFIRMATION_SEED = 75713498
+# Retired: 88421077 (bench-v0.1), 39389868 and confirmation 78210474 (bench-v0.2), 72432996 and
+# confirmation 75713498 (bench-v0.3).
+# Drawn and never shipped, because the A0 starting code got stuck on hybrid Rosenbrock d=20
+# there and an invalid starting code leaves no ratio. For bench-v0.3: 43547104 / 64244275,
+# 33259997 / 10459241, 28495072 / 91346270. For bench-v0.4: 42671534, 64942388, 43003757.
+HIDDEN_VERIFIER_SEED = 66842685
+HIDDEN_CONFIRMATION_SEED = 16886668
 IMPROVEMENT_MARGIN = grade.IMPROVEMENT_MARGIN
 
 # Lane -> Harbor task directory.

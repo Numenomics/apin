@@ -7,7 +7,7 @@
 
 ## 1. Objective
 
-Design and evolve an adjusted Markov chain Monte Carlo sampler **from the ground up** — starting from a bare isotropic random-walk Metropolis stub with **zero pre-baked HMC, NUTS, or mass-matrix boilerplate** — that passes exact-draw invariance, dispersed-start mixing, and the 0.1-SD real-posterior bench gate while maximizing **horizon-amortized empirical efficiency** (`Var_pi(f) / MSE` per cost unit, soft-min $p = -4$ across all non-multimodal shape classes) and generalizing cleanly to higher dimensions and real Stan posteriors.
+Design and evolve an adjusted Markov chain Monte Carlo sampler **from the ground up** — starting from a bare isotropic random-walk Metropolis stub with **zero pre-baked HMC, NUTS, or mass-matrix boilerplate** — that passes exact-draw invariance, dispersed-start mixing, and the 0.1-SD real-posterior bench gate while maximizing **horizon-amortized empirical efficiency** (ESS gained per cost unit by chains started from exact draws, soft-min $p = -4$ across all non-multimodal shape classes) and generalizing cleanly to higher dimensions and real Stan posteriors.
 
 ## 2. Hard Rules (Non-Negotiable)
 

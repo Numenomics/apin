@@ -137,13 +137,13 @@ def test_harbor_verify_records_solution_complexity_and_collector_builds_site_dat
     assert spec and spec.loader
     spec.loader.exec_module(mod)
 
-    assert mod.DEFAULT_RELEASE == "bench-v0.3.0"
+    assert mod.DEFAULT_RELEASE == "bench-v0.4.0"
     pricing = json.loads((ROOT / "benchmarks" / "pricing.json").read_text())
     # A job whose name carries no release tag is skipped unless a release is named for it.
     assert mod.collect_jobs([tmp_path / "job1"], pricing)["releases"] == []
     data = mod.collect_jobs([tmp_path / "job1"], pricing, release_tag=mod.DEFAULT_RELEASE)
     rel = data["releases"][0]
-    assert data["current_release"] == rel["release"] == "bench-v0.3.0"
+    assert data["current_release"] == rel["release"] == "bench-v0.4.0"
     assert len(rel["trials"]) == 1
     tr = rel["trials"][0]
     assert tr["input_tokens"] == 10000 and tr["cached_tokens"] == 40000 and tr["reasoning_tokens"] == 1200

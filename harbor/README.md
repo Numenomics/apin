@@ -10,7 +10,7 @@ This is a standardised, containerised benchmark for LLMs and coding agents, buil
 
 The benchmark is five speed-up tasks, one per lane `A0` to `A4`. The agent starts from frozen starting code and makes it faster. The grader (`harness/grade.py`) scores the final file at the standard configuration (dimensions 6 and 20, both budgets `H=150` and `H=1000`, 8 repeats) on hidden seeds. A file that fails an invariance, mixing or replay check is `invalid` and scores `0.0`. A purely statistical rejection counts only after it fails again on a second seed. See [Scoring](#scoring) for the rules.
 
-> How `soft_min_eff` works in A0 to A4: the grader combines per-class geometric means with a $p = -4$ power mean (`(mean_c eff_c^{-4})^{-1/4}`), so the worst target class dominates the score. For example, a small regression on `hybrid_rosenbrock` or `banana` can erase +50% gains on easier classes. Check `by_class` / `CLASS_METRIC` after every edit and improve the weakest class first.
+> How `soft_min_eff` works in A0 to A4: the grader combines per-class geometric means with a $p = -4$ power mean (`(mean_c eff_c^{-4})^{-1/4}`), so the worst target class dominates the score. For example, a small regression on `hybrid_rosenbrock` or `banana` can erase +50% gains on easier classes. Check `by_class` / `CLASS_METRIC` after every edit and improve the weakest class first. The efficiency of a target is the ESS gained per cost unit by chains that start from exact draws (`harness/invariance.py::ess_gain`), so a chain that does not move scores nothing however cheap its steps are.
 
 | Task | Lane | Starting code (`autoresearch/lanes/<LANE>/start.py`) | Stan-style reference (`tests/reference.py`) | Frontier (`tests/frontier.py`) |
 |---|---|---|---|---|
@@ -52,21 +52,23 @@ The verifier scores only the candidate at run time. It divides the candidate's `
 
 **Isolation.** `tests/test.sh` runs `/app/.venv/bin/python -I /tests/verify.py` in the separate verifier container. It reads the candidate from the path in `--submission` (the task's `artifacts` entry, e.g. `/app/autoresearch/lanes/A0/submission.py`), copies it into a private temporary directory and scores it from there. The harness and interpreter come from the image. The denominators and frozen scores come from `/tests`.
 
-### Frozen scores of bench-v0.3.0
+### Frozen scores of bench-v0.4.0
+
+bench-v0.4.0 changes what efficiency measures. Up to bench-v0.3.0 it was the error of late-window chain means from fixed dispersed starts. A chain that stayed at its start kept an ESS of about 0.14 on the banana and on hybrid Rosenbrock, so the score rewarded cheap steps over mixing. It is now the ESS gained by chains that start from exact draws. Speed-ups of the two releases are not comparable.
 
 Soft-min efficiency at the standard configuration (dimensions 6 and 20, 8 repeats). The public yardstick is what `apin autoresearch eval` divides by. The other columns are the verifier's denominators on the hidden seeds.
 
 | Lane | Public yardstick (id) | Starting code, hidden | Stan-style reference | reference / start | Frontier | frontier / start |
 |---|---|---|---|---|---|---|
-| A0 | 3.901e-4 (`A0-9f4329102727`) | 3.610e-4 | 3.805e-4 | 1.05 | 1.099e-3 | 3.05 |
-| A1 | 4.268e-4 (`A1-bef4899b12b6`) | 4.759e-4 | 3.397e-4 | 0.71 | 1.095e-3 | 2.30 |
-| A2 | 2.396e-4 (`A2-2d1d93ca843f`) | 2.677e-4 | 3.805e-4 | 1.42 | 3.205e-4 | 1.20 |
-| A3 | 2.396e-4 (`A3-39e156326f6f`) | 2.677e-4 | 3.805e-4 | 1.42 | 1.729e-3 | 6.46 |
-| A4 | 4.519e-4 (`A4-1798e590a9cc`) | 4.450e-4 | 3.397e-4 | 0.76 | fails a check (funnel d=6 and hybrid Rosenbrock d=6 stuck) | - |
+| A0 | 1.665e-4 (`A0-64f8641505ec`) | 9.923e-5 | 1.562e-4 | 1.57 | 1.755e-4 | 1.77 |
+| A1 | 2.916e-4 (`A1-ab293c5b4788`) | 3.033e-4 | 1.836e-4 | 0.61 | 2.168e-4 | 0.71 |
+| A2 | 1.787e-4 (`A2-b8bfae223c5d`) | 1.514e-4 | 1.562e-4 | 1.03 | 1.961e-4 | 1.30 |
+| A3 | 1.787e-4 (`A3-b1fe1a603321`) | 1.514e-4 | 1.562e-4 | 1.03 | 1.929e-4 | 1.27 |
+| A4 | 2.244e-4 (`A4-ddcd0fa69214`) | 2.059e-4 | 1.836e-4 | 0.89 | fails a check (banana d=6 stuck) | - |
 
-Under this grader, the Stan-style NUTS beats the 43-line RWM stub and the plain diagonal HMC starting code only modestly (1.05x and 1.42x). Stan's warmup with a diagonal metric scores 0.71 to 0.76x of the A1 and A4 starting code, so unchanged starting code in A1 and A4 already has `ref_speedup` 1.31 to 1.40 (still `no_gain`). The A1 and A4 references share the same dynamics (an affine map is a diagonal metric) and score the same to six digits. The A0 starting code gets stuck on hybrid Rosenbrock d=20 on some seeds. It passes on the public and the hidden seeds of this release.
+Hybrid Rosenbrock is the weakest class of every file in this table (0.6e-4 to 2.0e-4), so it sets every soft-min. No sampler here mixes along its ridge in 16 steps. The frontiers were tuned to the previous measure. Under this one the A1 frontier scores 0.71x of its starting code, and the others gain 1.3x to 1.8x on these seeds. The A1 and A4 references share the same dynamics (an affine map is a diagonal metric) and score the same to eight digits. The A0 starting code gets stuck on hybrid Rosenbrock d=20 on some seeds. It passes on the public and the hidden seeds of this release.
 
-One grader run of a single file took 116 s (A0 starting code) to 430 s (A4 frontier) while four ran in parallel on a shared 24-core machine, and about 1,230 s for the NUTS reference. That is the time of one lane trial and of the verifier's candidate run.
+One grader run of a single file took 181 s (A0 starting code) to 625 s (A4 frontier) while twelve ran in parallel on a shared 24-core machine, and 880 s for the NUTS reference. That is the time of one lane trial and of the verifier's candidate run.
 
 ### A/A calibration of repeats and margin
 
@@ -74,19 +76,23 @@ One grader run of a single file took 116 s (A0 starting code) to 430 s (A4 front
 
 | Repeats | A0 max (p95) | A1 max (p95) | A2 = A3 max (p95) | A4 max (p95) | Pooled p95 | Pooled max | Copies invalid |
 |---|---|---|---|---|---|---|---|
-| 2 | 0.99 (0.99) | 1.04 (1.02) | 1.39 (1.35) | 1.11 (1.07) | 1.20 | 1.39 | 0 / 32 |
-| 4 | 1.03 (1.02) | 1.04 (1.01) | 1.23 (1.21) | 1.08 (1.06) | 1.13 | 1.23 | 4 / 32 |
-| 8 | 1.00 (1.00) | 1.03 (1.01) | 1.02 (1.01) | 0.91 (0.89) | 1.01 | 1.03 | 6 / 32 |
+| 2 | 2.02 (2.01) | 1.49 (1.47) | 1.24 (1.21) | 1.25 (1.20) | 1.98 | 2.02 | 2 / 32 |
+| 4 | 1.34 (1.29) | 1.17 (1.16) | 1.26 (1.22) | 1.03 (1.03) | 1.22 | 1.34 | 3 / 32 |
+| 8 | 1.56 (1.53) | 1.09 (1.09) | 1.14 (1.12) | 1.17 (1.16) | 1.34 | 1.56 | 11 / 32 |
 
-The grader uses `REPEATS = 8` and `IMPROVEMENT_MARGIN = 1.05` (`harness/grade.py`), in the lane loop and in the verifier: at 8 repeats no copy exceeded 1.03x, while at 4 repeats a margin above the noise would have to be 1.25 and at 2 repeats 1.40. The copy medians at 8 repeats are 0.94 to 0.97 (A4 is 0.84 because its frozen starting code drew well), so a candidate equal in law to the starting code usually scores below 1.00x. The lane loop's tie band for the simplicity rule (2%, `TIE_BAND` in `harness/autoresearch.py`) sits inside this spread: two files within 2% of each other are indistinguishable, so the simpler one is kept.
+At 8 repeats the valid copies score 0.66x to 1.56x of the A0 starting code, 0.86x to 1.09x in A1, 0.99x to 1.14x in A2 and 0.80x to 1.17x in A4. The standard deviation of the log ratio is 0.38, 0.10, 0.05 and 0.18. The A0 stub barely moves on hybrid Rosenbrock d=20, so its score there rests on a few accepted proposals.
 
-The cost is the invalid column. The Tier 1 checks reject valid samplers by chance (each target check has a small false-rejection rate and the verifier runs 13 targets per repeat), so more repeats mean more checks. Of the 6 invalid copies at 8 repeats, 4 are chance rejections (|z| just above the threshold on Student-t, banana and mixture targets) and 2 are the A0 RWM stub getting stuck on hybrid Rosenbrock d=20. A single pass therefore marks about one valid submission in eight `invalid` (4/32, across five optimize tasks that is a false `invalid` in about half of all sweeps), which is why the verifier confirms statistical rejections.
+**`IMPROVEMENT_MARGIN = 1.05` is inside this spread.** The grader still uses `REPEATS = 8` and `IMPROVEMENT_MARGIN = 1.05` (`harness/grade.py`), in the lane loop and in the verifier. A speed-up between 1.05x and about 1.2x over the starting code (1.6x in A0) can be a copy of the starting code with other random numbers. The calibration of bench-v0.3.0 reported no copy above 1.03x. Its copies also scored 0.84x to 1.03x of their starting code, and most of that score was the fixed error of the start positions, which does not depend on the sampler's random numbers. The spread comes from the weakest class: the soft-min follows hybrid Rosenbrock, where every sampler mixes slowly. Scored with a geometric mean over classes, copies of three samplers differed by a standard deviation of 0.05 in log ratio, against 0.14 with the soft-min (measured outside this calibration, on the public seeds). The margin and the class aggregation are left as they were in this release. The lane loop's tie band for the simplicity rule (2%, `TIE_BAND` in `harness/autoresearch.py`) sits inside the spread: two files within 2% of each other are indistinguishable, so the simpler one is kept.
+
+Of the 11 invalid copies at 8 repeats, 4 are the A0 RWM stub getting stuck on hybrid Rosenbrock d=20. 4 are single chance rejections of A1 and A2 copies (|z| just above the threshold on Gaussian and mixture targets, three of them on the read after an odd earlier step). 3 are A4 copies rejected on the same rotated Gaussian d=6 target after the last step (|z| 4.4 to 4.8 against 4.14), which is more than chance explains and points at the A4 starting code on that target. The stationarity tests now run on two reads of each chain at half the level each. The calibration scores without confirmation, so a file with a chance rejection counts as invalid here. The verifier confirms statistical rejections.
 
 ### Confirmation of statistical rejections
 
 When the candidate passes Tier 0 and every Tier 1 failure is a statistical rejection (`invariance rejected on …` or `rank test rejected on …`), the grader runs Tier 1 once more with the same configuration on the configuration's confirmation seed (`HIDDEN_CONFIRMATION_SEED` in the verifier, `PUBLIC_CONFIRMATION_SEED` in the lane loop). Its suites are disjoint from the primary seed's. The candidate is `invalid` only if that run fails too, on any check. Tier 0 failures (lint, replay and the invariance smoke test), non-statistical Tier 1 failures (stuck kernel, adapt-cost cap, exceptions and timeouts in `adapt()` or `transition()`) and a missing file are `invalid` at once.
 
 After a confirmed pass, the grader keeps the first run's efficiency numbers. The judge reports every target's efficiency even when a check fails (zeroing only the suite's soft-min), so the grader rebuilds the soft-min from those target efficiencies with the judge's formulas (`scores_from_targets`, checked against the judge on every passing run). Those numbers stay paired with the frozen denominators (`efficiency_source: first_run_paired`). If a target reported no positive efficiency in the first run, there is nothing paired to report: the result is `unscorable` (`efficiency_source: none`), because a score from the confirmation seed cannot be divided by denominators scored on the verifier seed. The same rule applies to a denominator scored live or frozen.
+
+The table was measured for bench-v0.3.0 and has not been repeated for bench-v0.4.0.
 
 | | Single pass | With confirmation |
 |---|---|---|
@@ -127,7 +133,7 @@ Install the Harbor CLI once (0.27.0 or later, it has the per-phase network polic
 # 1. Install Harbor CLI (requires Docker daemon for containerized runs)
 uv tool install harbor==0.27.0
 
-# 2. Build the sealed base image apin-harbor-base:bench-v0.3.0 (--tasks also builds the 5 task images as a check)
+# 2. Build the sealed base image apin-harbor-base:bench-v0.4.0 (--tasks also builds the 5 task images as a check)
 uv run python scripts/build_harbor_base.py
 
 # 3. Run one task or the full suite via Harbor CLI (e.g. OpenCode V2 with effort variant)
@@ -176,6 +182,6 @@ uv run python scripts/collect_harbor_results.py --jobs jobs/
 cd flywheel && npx wrangler deploy
 ```
 
-A job counts toward the release its directory name starts with, for example `bench-v0.3.0-glm-5.3-flash-low`. The collector skips a job without that prefix unless you pass `--release`.
+A job counts toward the release its directory name starts with, for example `bench-v0.4.0-glm-5.3-flash-low`. The collector skips a job without that prefix unless you pass `--release`.
 
 The collector reads each task's title, lane, difficulty and time limit from its `task.toml`, so the page never restates them by hand. It records any run cut off by the model provider or infrastructure as `interrupted`, whatever the run produced, and any valid result the verifier could not score as `unscorable`. Neither counts as a result. The leaderboard covers the five speed-up tasks. Each row is ranked by the geometric mean of its speed-ups over the starting code, and a task with no valid attempt enters that mean at 0.1×. Attempts at bug-fix tasks of earlier releases stay in the data file as a record and appear in no row. Preview the page locally with `python3 -m http.server 8788 --directory flywheel/public` and open `http://localhost:8788/benchmark/`.
