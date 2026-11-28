@@ -95,11 +95,11 @@
 
   /* glyph: "keep" (on the kept line), "open" (scored, not kept), "tick" (never scored). */
   const DECISIONS = {
-    keep: { label: "kept", glyph: "keep", note: "Passed every check and beat the run's best by at least 5%" },
+    keep: { label: "kept", glyph: "keep", note: "Passed every check and beat the run's best by the margin (15%, and 5% for trials graded before bench-v0.4.0)" },
     keep_baseline: { label: "baseline", glyph: "keep", note: "First passing trial of a run, which later trials are compared to" },
     keep_simpler: { label: "kept, simpler", glyph: "keep", note: "Tied the run's best with less code" },
     archive_only: { label: "archived", glyph: "open", note: "Passed and did not beat the run's best, but is the best on one class of target" },
-    discard_no_gain: { label: "no gain", glyph: "open", note: "Passed but did not beat the run's best by 5%" },
+    discard_no_gain: { label: "no gain", glyph: "open", note: "Passed but did not beat the run's best by the margin (15%, and 5% for trials graded before bench-v0.4.0)" },
     exploratory: { label: "exploratory", glyph: "open", note: "Run at other settings than the lane's standard, so it does not count" },
     discard_tier0: { label: "failed checks", glyph: "tick", note: "Failed lint, replay or the invariance smoke test" },
     discard_tier1: { label: "failed accuracy", glyph: "tick", note: "Failed an accuracy or replay check on the target suite" },

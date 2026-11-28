@@ -45,7 +45,10 @@ def transition(tuning, chain, oracle, rng):
     lp = oracle.log_density(x)
     if not math.isfinite(lp):
         return x, None
-    scale = float(tuning["scale"])
+    # One proposal in four is ten times shorter. The tuned scale comes from a warmup chain that is
+    # still far from the target, and on a narrow ridge it can be so long that no proposal is ever
+    # accepted. A scale drawn independently of the position keeps the proposal symmetric.
+    scale = float(tuning["scale"]) * (0.1 if rng.random() < 0.25 else 1.0)
     y = x + scale * rng.standard_normal(x.size)
     lpy = oracle.log_density(y)
     if math.isfinite(lpy) and math.log(rng.uniform()) < min(0.0, lpy - lp):

@@ -123,16 +123,16 @@ def test_a_baseline_that_differs_from_start_is_graded(lane):
 def test_kept_at_the_margin_and_not_below_it(lane):
     ar_dir, lane_dir, _, _ = lane
     _trial(ar_dir, lane_dir, None)
-    below = _trial(ar_dir, lane_dir, _long(1.04))
-    assert below["decision"] == "discard_no_gain" and below["speedup"] == 1.04 and below["best_speedup"] == 1.0
-    at = _trial(ar_dir, lane_dir, _long(1.05))
-    assert at["decision"] == "keep" and at["ratio_vs_best"] == 1.05
-    assert (lane_dir / "runs" / "r" / "incumbent.py").read_text() == _long(1.05)
+    below = _trial(ar_dir, lane_dir, _long(1.14))
+    assert below["decision"] == "discard_no_gain" and below["speedup"] == 1.14 and below["best_speedup"] == 1.0
+    at = _trial(ar_dir, lane_dir, _long(1.15))
+    assert at["decision"] == "keep" and at["ratio_vs_best"] == 1.15
+    assert (lane_dir / "runs" / "r" / "incumbent.py").read_text() == _long(1.15)
     # The next keep is measured against the new best, never against the starting code.
-    nxt = _trial(ar_dir, lane_dir, _long(1.10))
-    assert nxt["decision"] == "discard_no_gain" and nxt["best_speedup"] == 1.05 and nxt["best_trial"] == "T0003"
+    nxt = _trial(ar_dir, lane_dir, _long(1.30))
+    assert nxt["decision"] == "discard_no_gain" and nxt["best_speedup"] == 1.15 and nxt["best_trial"] == "T0003"
     report = autoresearch.trial_report(nxt, "r")
-    assert report[-1] == "Best so far in run r: 1.05x the starting code (T0003). This trial was not kept (discard_no_gain)."
+    assert report[-1] == "Best so far in run r: 1.15x the starting code (T0003). This trial was not kept (discard_no_gain)."
 
 
 def test_tie_band_keeps_only_a_simpler_file(lane):
@@ -238,11 +238,11 @@ def test_a_stale_yardstick_stops_a_standard_trial(lane):
 
 def test_decide_rule():
     m, band = autoresearch.IMPROVEMENT_MARGIN, autoresearch.TIE_BAND
-    assert m == grade.IMPROVEMENT_MARGIN == 1.05 and band == 0.02
+    assert m == grade.IMPROVEMENT_MARGIN == 1.15 and band == 0.02
     assert autoresearch.decide(0.5, None, False) == "keep_baseline"
-    assert autoresearch.decide(1.05, 1.0, False) == "keep"
-    assert autoresearch.decide(1.0499, 1.0, True) == "keep_simpler"
-    assert autoresearch.decide(1.0499, 1.0, False) == "discard_no_gain"
+    assert autoresearch.decide(1.15, 1.0, False) == "keep"
+    assert autoresearch.decide(1.1499, 1.0, True) == "keep_simpler"
+    assert autoresearch.decide(1.1499, 1.0, False) == "discard_no_gain"
     assert autoresearch.decide(0.98, 1.0, True) == "keep_simpler"
     assert autoresearch.decide(0.979, 1.0, True) == "discard_no_gain"
 

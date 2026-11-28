@@ -5,6 +5,7 @@ harbor/tasks/ matches its source."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -91,7 +92,7 @@ def test_scoring_constants_are_named_once(verify):
     import inspect
 
     assert inspect.signature(verify.classify).parameters["margin"].default == grade.IMPROVEMENT_MARGIN
-    assert verify.IMPROVEMENT_MARGIN == grade.IMPROVEMENT_MARGIN == 1.05 and grade.REPEATS == 8
+    assert verify.IMPROVEMENT_MARGIN == grade.IMPROVEMENT_MARGIN == 1.15 and grade.REPEATS == 8
     # The verifier is the grader at the standard configuration with the hidden seeds in place of
     # the public ones: nothing else differs.
     hidden, public = verify.scoring_config(), grade.config()
@@ -151,6 +152,148 @@ def test_yardsticks_are_current(lane):
     yd = autoresearch.load_yardstick(lane)
     assert yd["config"] == grade.config() and yd["config"]["seed"] == grade.PUBLIC_SEED
     assert yd["sha256"] == grade.sha256(ROOT / "autoresearch" / "lanes" / lane / "start.py")
+
+
+@pytest.mark.parametrize("lane", ["A0", "A1", "A2", "A3", "A4"])
+def test_a_frozen_frontier_is_the_starting_code_or_beats_it_by_the_margin(verify, lane):
+    """The frontier rule. A lane's frozen frontier, tests/frontier.py, is its starting code or a
+    file that passes every check and beats the starting code by the margin on the verifier seeds.
+    A frontier tuned to an earlier grader must not stay the incumbent. (test_frozen_scores_are_current
+    ties the frozen score to the bytes of tests/frontier.py.)"""
+    scores = verify.load_frozen(TASKS / verify.LANE_TASKS[lane] / "tests")["scores"]
+    assert verify.frontier_problem(scores["start"], scores["frontier"]) is None
+
+
+def _den_sha(sha, sm):
+    return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm}
+
+
+def test_frontier_rule_on_synthetic_scores(verify):
+    m = grade.IMPROVEMENT_MARGIN
+    assert verify.frontier_problem(_den_sha("a", 1.0), _den_sha("a", 1.0)) is None  # the starting code itself
+    assert verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", m)) is None
+    assert "under the" in verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", m * 0.99))
+    assert "fails a check" in verify.frontier_problem(_den_sha("a", 1.0), _den_sha("b", None))
+    assert verify.frontier_problem(_den_sha("a", 1.0), None) == "is missing"
+    # A starting code that fails a check leaves nothing to compare with, the same file included.
+    assert "starting code fails" in verify.frontier_problem(_den_sha("a", None), _den_sha("a", None))
+    assert "starting code fails" in verify.frontier_problem(_den_sha("a", None), _den_sha("b", 2.0))
+
+
+def test_a_frontier_that_breaks_the_rule_is_no_denominator(verify):
+    """A frontier scored live after a grader change may be under the margin. A candidate that
+    matches it must not be reported as having closed the gap to the frontier."""
+    start, ref = _den_sha("a", 1.0), _den_sha("r", 2.0)
+    r = verify.classify(True, 1.08, start, ref, _den_sha("b", 1.08))
+    assert r["frontier_speedup"] is None and r["gap_closed"] is None
+    assert r["outcome"] == "no_gain" and r["start_speedup"] == 1.08 and r["ref_speedup"] == 0.54
+    # The starting code as its own frontier: a ratio, and no gap to close.
+    r = verify.classify(True, 1.3, start, ref, _den_sha("a", 1.0))
+    assert r["frontier_speedup"] == 1.3 and r["gap_closed"] is None
+
+
+def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(tmp_path, monkeypatch, verify, capsys):
+    """Staging: tests/frontier.py and frozen_scores.json change only after the rule passes."""
+    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_staging")
+    lanes_dir, root = tmp_path / "autoresearch" / "lanes", tmp_path
+    tests = root / "harbor" / "tasks" / verify.LANE_TASKS["A2"] / "tests"
+    (lanes_dir / "A2").mkdir(parents=True)
+    tests.mkdir(parents=True)
+    start = (ROOT / "autoresearch" / "lanes" / "A2" / "start.py").read_bytes()
+    (lanes_dir / "A2" / "start.py").write_bytes(start)
+    (lanes_dir / "A2" / "submission.py").write_bytes(start + b"\n_NEW = 1\n")
+    (tests / "baseline.py").write_bytes(start)
+    (tests / "reference.py").write_bytes((TASKS / verify.LANE_TASKS["A2"] / "tests" / "reference.py").read_bytes())
+    (tests / "frontier.py").write_text("# the frontier published before\n")
+    monkeypatch.setattr(freeze, "ROOT", root)
+    monkeypatch.setattr(freeze, "LANES_DIR", lanes_dir)
+    monkeypatch.setattr(freeze, "_load_verify", lambda: verify)
+
+    def fake_score(sm_frontier, sm_start=1.0):
+        def score(args):
+            lane, path, cfg, _work = args
+            sm = sm_frontier if Path(path).name in ("submission.py", "frontier.py") else sm_start
+            return (lane, path, json.dumps(cfg, sort_keys=True)), {"valid": sm is not None, "tier0_ok": True,
+                                                                    "tier1_ok": sm is not None, "soft_min_eff": sm or 0.0,
+                                                                    "wall_s": 0.0}
+        return score
+
+    class Inline:  # a pool that runs jobs in this process, so the stub is used
+        def __init__(self, **_):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, job):
+            from concurrent.futures import Future
+            fut = Future()
+            fut.set_result(fn(job))
+            return fut
+
+    monkeypatch.setattr(freeze, "ProcessPoolExecutor", Inline)
+    monkeypatch.setattr(freeze, "_score", fake_score(1.08))
+    assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 1
+    assert "FRONTIER RULE" in capsys.readouterr().err
+    assert (tests / "frontier.py").read_text() == "# the frontier published before\n"
+    assert not (tests / "frozen_scores.json").exists()
+
+    monkeypatch.setattr(freeze, "_score", fake_score(1.5))
+    assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 0
+    assert (tests / "frontier.py").read_bytes() == (lanes_dir / "A2" / "submission.py").read_bytes()
+    frozen = json.loads((tests / "frozen_scores.json").read_text())["scores"]["frontier"]
+    assert frozen["file"] == "frontier.py" and frozen["sha256"] == grade.sha256(tests / "frontier.py")
+    assert frozen["git_commit"] is None  # a file that is not committed has no commit to name
+    published = (tests / "frozen_scores.json").read_bytes()
+
+    # A starting code that fails a check: nothing is published, the same file as frontier included.
+    (lanes_dir / "A2" / "submission.py").write_bytes(start)
+    monkeypatch.setattr(freeze, "_score", fake_score(None, sm_start=None))
+    assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 1
+    assert "starting code fails" in capsys.readouterr().err
+    assert (tests / "frozen_scores.json").read_bytes() == published
+    assert (tests / "frontier.py").read_bytes() != start
+
+    # --keep-frontier scores the file under tests/ and names that file as its source.
+    monkeypatch.setattr(freeze, "_score", fake_score(1.5))
+    kept = (tests / "frontier.py").read_bytes()
+    assert freeze.main(["--lanes", "A2", "--hidden-only", "--keep-frontier"]) == 0
+    frozen = json.loads((tests / "frozen_scores.json").read_text())["scores"]["frontier"]
+    assert (tests / "frontier.py").read_bytes() == kept and frozen["sha256"] == grade.sha256(tests / "frontier.py")
+    assert frozen["source"].endswith("tests/frontier.py") and frozen["copied_from_source"] is False
+
+
+def test_every_class_counts_equally_in_the_score():
+    """The score is the geometric mean of the class efficiencies, so a speed-up is the geometric
+    mean of the class speed-ups whatever each class's absolute level. Classes here differ by 100x,
+    as hybrid Rosenbrock and the Gaussians do."""
+    start = {"hard": 1e-4, "mid": 1e-3, "easy": 1e-2}
+    up = lambda score: grade.class_score(score.values()) / grade.class_score(start.values())  # noqa: E731
+
+    for cls in start:  # the same gain on any one class is worth the same
+        assert up({**start, cls: 8 * start[cls]}) == pytest.approx(2.0)
+    # A loss on an easy class is paid for. Under the earlier p = -4 power mean it cost under 0.1%.
+    assert up({**start, "easy": start["easy"] / 8}) == pytest.approx(0.5)
+    # Halving one class and doubling another cancel.
+    assert up({"hard": 2e-4, "mid": 5e-4, "easy": 1e-2}) == pytest.approx(1.0)
+    # A class with no efficiency has no score, and neither has an empty suite.
+    assert grade.class_score([1e-3, 0.0]) == 0.0 and grade.class_score([]) == 0.0
+    assert grade.class_score([1e-3, float("nan")]) == 0.0
+
+
+def test_the_suite_score_is_the_class_score_of_its_targets(verify):
+    """eval_suite's formula, through scores_from_targets: geometric mean within a class, then
+    class_score over classes, then geometric mean over repeats."""
+    effs = [[1e-2, 1e-4, 1e-3], [4e-2, 1e-4, 1e-3]]
+    res, suites = _fake_res(verify, effs, [["", "", ""], ["", "", ""]])
+    rebuilt = grade.scores_from_targets(res, suites)
+    per_repeat = [math.prod(e) ** (1 / 3) for e in effs]
+    assert rebuilt["per_repeat_soft_min"] == pytest.approx(per_repeat)
+    assert rebuilt["soft_min_eff"] == pytest.approx(math.sqrt(per_repeat[0] * per_repeat[1]))
+    assert rebuilt["short_horizon_soft_min"] == pytest.approx(rebuilt["soft_min_eff"] / 2)
 
 
 def test_test_sh_grades_in_isolated_mode_from_the_tests_dir(verify):
@@ -472,3 +615,43 @@ def test_a_statistical_rejection_does_not_hide_a_stuck_kernel(verify):
     only = {"per_target": [{"passed": False, "reason": REJECT}, {"passed": True, "reason": ""}]}
     assert not grade.only_statistical(both)
     assert grade.only_statistical(only)
+
+
+def test_calibration_reuses_a_score_only_for_the_same_bytes_grader_and_configuration(tmp_path):
+    """scripts/calibrate_harbor_noise.py resumes from stored results. A result of an earlier
+    version of the file, of an earlier grader or of another configuration is scored again."""
+    cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_cache")
+    out = tmp_path / "A0_start.json"
+    out.write_text(json.dumps({"sha256": "a", "config": {"seed": 1}, "judge_digest": "d", "valid": True}))
+    assert cal._current(out, "a", {"seed": 1}, "d")["valid"] is True
+    assert cal._current(out, "b", {"seed": 1}, "d") is None  # the starting code changed
+    assert cal._current(out, "a", {"seed": 1}, "e") is None  # the grader changed
+    assert cal._current(out, "a", {"seed": 2}, "d") is None
+    assert cal._current(tmp_path / "missing.json", "a", {"seed": 1}, "d") is None
+
+
+def test_calibration_grades_the_bytes_it_hashed(tmp_path, monkeypatch):
+    """A file edited while it is graded must not leave its old score under its new hash, nor the
+    new file's score under the old hash: the grader gets a private snapshot of the hashed bytes.
+    Each job's snapshot has a directory of its own, removed with its bytecode cache, so a later
+    job cannot load an earlier snapshot's bytecode."""
+    cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_snapshot")
+    src = tmp_path / "sampler.py"
+    src.write_text("A = 1\n")
+    graded = []
+
+    def fake_score(path, lane, cfg, work, confirm):
+        graded.append((Path(path), Path(path).read_text()))
+        (Path(path).parent / "__pycache__").mkdir()  # what importing the snapshot leaves behind
+        src.write_text("A = 2\n")  # an edit during the run
+        return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": 1.0}
+
+    monkeypatch.setattr(cal.grade, "score_file", fake_score)
+    out = tmp_path / "A0_start.json"
+    rec = cal._job(("A0", "start", str(src), {"seed": 1}, str(out)))
+    assert graded[0][1] == "A = 1\n" and rec["sha256"] == hashlib.sha256(b"A = 1\n").hexdigest()
+    assert cal._current(out, grade.sha256(src), {"seed": 1}, rec["judge_digest"]) is None  # the edited file is scored again
+    rec2 = cal._job(("A0", "start", str(src), {"seed": 1}, str(out)))
+    assert graded[1][1] == "A = 2\n" and rec2["sha256"] == hashlib.sha256(b"A = 2\n").hexdigest()
+    assert graded[0][0].name == graded[1][0].name == "sampler.py" and graded[0][0].parent != graded[1][0].parent
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["A0_start.json", "sampler.py"]  # snapshots and caches are gone

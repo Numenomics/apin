@@ -120,11 +120,12 @@ export const LIMITS = {
 
 /**
  * A later trial moves the frontier when its speedup is at least this many times the latest
- * step's: a difference under 5% is noise (an A/A calibration of the grader). Not exported:
- * workerd refuses a module that exports a bare number.
+ * step's: a difference under 15% is noise (the A/A calibration of the grader in
+ * harbor/README.md). It is IMPROVEMENT_MARGIN in harness/grade.py. Not exported: workerd
+ * refuses a module that exports a bare number.
  */
-const STEP_MARGIN = 1.05;
-/** The factor the SQL compares with: STEP_MARGIN less a rounding allowance, so 1.26 over 1.2 counts. */
+const STEP_MARGIN = 1.15;
+/** The factor the SQL compares with: STEP_MARGIN less a rounding allowance, so 1.84 over 1.6 counts. */
 const STEP_FACTOR = STEP_MARGIN - 1e-12;
 
 type Role = "admin" | "contributor" | "provisional";

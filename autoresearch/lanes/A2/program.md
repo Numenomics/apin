@@ -7,7 +7,7 @@
 
 ## 1. Objective
 
-Improve `transition()` (and matching warmup parameters in `adapt()`) to eliminate multiscale/funnel failure modes (`NealsFunnel`, `Banana`, `HybridRosenbrock`, `StudentT(nu=1.5)`, and real Stan funnels like `eight_schools_centered` and `pilots`) while maximizing horizon-amortized soft-min empirical efficiency ($p = -4$) across all non-multimodal shape classes and preserving exact-draw invariance.
+Improve `transition()` (and matching warmup parameters in `adapt()`) to eliminate multiscale/funnel failure modes (`NealsFunnel`, `Banana`, `HybridRosenbrock`, `StudentT(nu=1.5)`, and real Stan funnels like `eight_schools_centered` and `pilots`) while maximizing horizon-amortized empirical efficiency (geometric mean over the six scored shape classes) and preserving exact-draw invariance.
 
 ## 2. Hard Rules (Non-Negotiable)
 
@@ -30,7 +30,7 @@ Improve `transition()` (and matching warmup parameters in `adapt()`) to eliminat
    ```bash
    apin autoresearch eval --lane A2 --run-id <run_id> --codex-ref walnuts-drghmc --hypothesis "..."
    ```
-   It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 5%. Use `--dry-run` first to lint/check duplicates without burning a ledger row. On discard, restore from `autoresearch/lanes/A2/runs/<run_id>/incumbent.py` (do **not** run `git checkout`/`git reset` while other agents share the repo).
+   It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 15%. Use `--dry-run` first to lint/check duplicates without burning a ledger row. On discard, restore from `autoresearch/lanes/A2/runs/<run_id>/incumbent.py` (do **not** run `git checkout`/`git reset` while other agents share the repo).
 4. **Real-posterior verification (especially `eight_schools_centered`!):**
    ```bash
    apin run logdensity --label a2_cand --opt sampler=autoresearch/lanes/A2/submission.py --models blr,eight_schools_noncentered,eight_schools_centered,gp_regr,garch11 --reps 3

@@ -14,7 +14,12 @@
   $("#cmd-verify").innerHTML = cmd("uv run python harbor/verify.py optimize --lane A1 \\\n  --submission path/to/submission.py");
   $("#cmd-collect").innerHTML = cmd("uv run python scripts/collect_harbor_results.py --jobs jobs/");
 
-  const GAIN = 1.05; /* below this a speed-up is within the noise of the measurement */
+  /* Below this a speed-up is within the noise of the measurement: 1.05 up to bench-v0.3.0,
+     1.15 from bench-v0.4.0 (IMPROVEMENT_MARGIN in harness/grade.py). */
+  const gain = () => {
+    const m = /v(\d+)\.(\d+)/.exec((state.rel && state.rel.release) || "");
+    return m && (Number(m[1]) > 0 || Number(m[2]) >= 4) ? 1.15 : 1.05;
+  };
   const RAMP_TOP = 8;
   const SHAPES = { low: "circle", medium: "triangle", high: "square", max: "diamond" };
   const X_AXES = {
@@ -52,7 +57,7 @@
     if (!cell) return "none";
     if (!cell.attempts) return "unfinished";
     if (!cell.valid) return "invalid";
-    return cell.speedup >= GAIN ? "gain" : "flat";
+    return cell.speedup >= gain() ? "gain" : "flat";
   }
   function cellLabel(cell) {
     const st = cellState(cell);
@@ -301,7 +306,7 @@
     const cell = cellOf(row, taskId) || {};
     const t = tries.find((a) => a.trial_id === (pick || cell.best_trial)) || tries[0];
     const sol = t.solution || {};
-    const tone = t.outcome === "interrupted" || t.outcome === "unscorable" ? "warn" : t.outcome === "invalid" ? "bad" : isNum(t.start_speedup) && t.start_speedup >= GAIN ? "good" : "mute";
+    const tone = t.outcome === "interrupted" || t.outcome === "unscorable" ? "warn" : t.outcome === "invalid" ? "bad" : isNum(t.start_speedup) && t.start_speedup >= gain() ? "good" : "mute";
     const pair = (k, v) => `<div><span>${esc(k)}</span><b>${esc(v)}</b></div>`;
     const ended = { finished: "the agent finished", time_limit: "reached the time limit", agent_error: "the agent exited with an error", provider_limit: "the model provider cut it off", infrastructure: "the infrastructure failed", agent_crash: "the agent never started" };
     const facts = [];

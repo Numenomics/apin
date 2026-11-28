@@ -1,8 +1,9 @@
 """The grader: one score for one sampler file, used by every caller that ranks a sampler.
 
-A trial's result is its speed-up: the file's soft-min efficiency at the standard configuration
-divided by the frozen score of the lane's starting code at the same configuration. Three callers
-use this module and differ only in the seed:
+A trial's result is its speed-up: the file's score at the standard configuration (`soft_min_eff`,
+the geometric mean of its class efficiencies, see `class_score`) divided by the frozen score of
+the lane's starting code at the same configuration. Three callers use this module and differ only
+in the seed:
 
   1. the lane loop (`apin autoresearch eval`, harness/autoresearch.py), on the public seed,
   2. an agent's own check inside a benchmark container, which is the same command,
@@ -49,9 +50,11 @@ K_STEPS = 16
 ADAPT_DRAWS = 100
 HORIZON_STEPS = 500
 
-# A speed-up counts as a gain only when it beats the comparison by this factor. It was set from
-# the A/A calibration of an earlier efficiency measure. harbor/README.md has the current one.
-IMPROVEMENT_MARGIN = 1.05
+# A speed-up counts as a gain only when it beats the comparison by this factor. It is the smallest
+# of 1.05, 1.10, 1.15, 1.20 at which a copy of a lane's starting code that differs only in its
+# random numbers counts as a gain over it in fewer than one comparison in twenty (the A/A
+# calibration in harbor/README.md). flywheel/src/index.ts holds the same number as STEP_MARGIN.
+IMPROVEMENT_MARGIN = 1.15
 
 # The Tier 1 invariance and rank tests reject a correct sampler by chance now and then (about one
 # file in eight at 8 repeats). A file whose only Tier 1 failures are such rejections is scored once
@@ -182,9 +185,22 @@ def _geo(vals) -> float:
     return float(np.exp(np.mean(np.log(np.maximum(np.asarray(vals, dtype=float), 1e-18)))))
 
 
+def class_score(class_values) -> float:
+    """The score of one suite from its class efficiencies: their geometric mean, or 0 when a class
+    has none. Every class has the same weight in log efficiency, so a speed-up is the geometric
+    mean of the class speed-ups and does not depend on how hard each class is. The result keeps
+    the name `soft_min_eff` in every output. Before this rule it was a power mean with p = -4,
+    which followed the class of lowest absolute efficiency alone (hybrid Rosenbrock for every
+    sampler measured), so a loss on any other class cost nothing."""
+    vals = np.asarray(list(class_values), dtype=float)
+    if len(vals) == 0 or np.any(vals <= 0.0) or not np.all(np.isfinite(vals)):
+        return 0.0
+    return _geo(vals)
+
+
 def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *, n_chains: int,
                k_steps: int, adapt_draws: int, lane: str | None, horizon_steps: int) -> dict:
-    """Evaluate a submission on one suite via isolated workers. A failed check zeroes the soft-mins."""
+    """Evaluate a submission on one suite via isolated workers. A failed check zeroes the scores."""
     if k_steps < 2:
         raise ValueError("k_steps must be at least 2: efficiency is the ESS gained between the draws of a chain")
     per_target = []
@@ -225,16 +241,15 @@ def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *,
     class_geo = {c: _geo(vs) for c, vs in by_class.items()}
     class_short = {c: _geo(vs) for c, vs in by_class_short.items()}
     class_long = {c: _geo(vs) for c, vs in by_class_long.items()}
-    soft_min = invariance.soft_min_power_mean(list(class_geo.values()), p=-4.0) if all_ok else 0.0
-    short_sm = invariance.soft_min_power_mean(list(class_short.values()), p=-4.0) if all_ok else 0.0
-    long_sm = invariance.soft_min_power_mean(list(class_long.values()), p=-4.0) if all_ok else 0.0
+    soft_min = class_score(class_geo.values()) if all_ok else 0.0
+    short_sm = class_score(class_short.values()) if all_ok else 0.0
+    long_sm = class_score(class_long.values()) if all_ok else 0.0
     return {
         "passed": all_ok,
         "soft_min_eff": soft_min,
         "short_horizon_soft_min": short_sm,
         "long_horizon_soft_min": long_sm,
         "median_adapt_cost": float(np.median(adapt_vals)) if adapt_vals else 0.0,
-        "geomean_eff": _geo(list(class_geo.values())) if class_geo else 0.0,
         "b2_max": b2_worst,
         "overhead_ratio": float(np.median(oh_vals)) if oh_vals else 0.0,
         "by_class": class_geo,
@@ -259,7 +274,6 @@ def eval_tier1(sub_path: Path, suites: list[tuple[int, list[shapes.AnalyticTarge
         "short_horizon_soft_min": _geo([r["short_horizon_soft_min"] for r in runs]) if all_ok else 0.0,
         "long_horizon_soft_min": _geo([r["long_horizon_soft_min"] for r in runs]) if all_ok else 0.0,
         "median_adapt_cost": float(np.median([r["median_adapt_cost"] for r in runs])),
-        "geomean_eff": _geo(list(by_class.values())) if by_class else 0.0,
         "b2_max": max(r["b2_max"] for r in runs),
         "overhead_ratio": float(np.median([r["overhead_ratio"] for r in runs])),
         "by_class": by_class,
@@ -278,7 +292,7 @@ def tier1(path: Path, lane: str, cfg: dict, seed: int) -> tuple[dict, list]:
 
 
 def scores_from_targets(res: dict, suites: list) -> dict:
-    """Soft-min, horizon soft-mins and class scores rebuilt from the per-target efficiencies with
+    """Score, horizon scores and class scores rebuilt from the per-target efficiencies with
     the formulas of `eval_suite` and `eval_tier1`, but without zeroing a suite that has a failed
     check. For a run whose checks all pass this equals the judge's numbers (score_file checks that
     on every such run)."""
@@ -299,9 +313,9 @@ def scores_from_targets(res: dict, suites: list) -> dict:
             long_.setdefault(tgt.family, []).append(p["long_horizon_eff"])
         by_class = {c: _geo(v) for c, v in cls.items()}
         reps.append({
-            "soft_min_eff": invariance.soft_min_power_mean(list(by_class.values()), p=-4.0),
-            "short_horizon_soft_min": invariance.soft_min_power_mean([_geo(v) for v in short.values()], p=-4.0),
-            "long_horizon_soft_min": invariance.soft_min_power_mean([_geo(v) for v in long_.values()], p=-4.0),
+            "soft_min_eff": class_score(by_class.values()),
+            "short_horizon_soft_min": class_score(_geo(v) for v in short.values()),
+            "long_horizon_soft_min": class_score(_geo(v) for v in long_.values()),
             "by_class": by_class,
         })
     if len(reps) == 1:
@@ -405,7 +419,7 @@ def score_file(path: Path, lane: str, cfg: dict, work_dir: Path, *, confirm: boo
                 "a Tier 1 failure that is not a statistical rejection" if confirm else "confirmation disabled")}
     out["wall_s"] = round(time.perf_counter() - t0, 1)
     if not out["valid"]:
-        # A pass with a failed check has no soft-min, and a failed repeat scores 0
+        # A pass with a failed check has no score, and a failed repeat scores 0
         # (scripts/calibrate_harbor_noise.py reads failed repeats this way).
         runs = res.get("per_repeat") or [res]
         out["per_repeat_soft_min"] = [v if run["passed"] else 0.0
@@ -447,7 +461,7 @@ def frozen_match(entry: dict | None, lane: str, role: str, sha: str, cfg: dict, 
 
 
 def soft_min(score: dict | None) -> float | None:
-    """The usable soft-min of a score or frozen entry, or None when it failed a check."""
+    """The usable `soft_min_eff` of a score or frozen entry, or None when it failed a check."""
     if not score or not score.get("valid") or score.get("unpaired"):
         return None
     v = score.get("soft_min_eff")
@@ -456,7 +470,7 @@ def soft_min(score: dict | None) -> float | None:
 
 def speedup(score: dict | None, start: dict | None) -> float | None:
     """Speed-up of a scored file over the frozen starting-code score of its lane, on the same
-    configuration: candidate soft-min / start soft-min. None when either failed a check."""
+    configuration: candidate score / start score. None when either failed a check."""
     c, s = soft_min(score), soft_min(start)
     return c / s if c is not None and s is not None else None
 

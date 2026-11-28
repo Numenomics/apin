@@ -6,7 +6,7 @@ harbor/tasks/*/tests/verify.py. It writes Harbor-standard reward.txt, reward.jso
 and details.json to /logs/verifier (or --out-dir).
 
 The candidate is graded with harness/grade.py::score_file at the standard configuration, on the
-hidden verifier seed instead of the public one. Its soft-min efficiency is divided by three frozen
+hidden verifier seed instead of the public one. Its score (`soft_min_eff`) is divided by three frozen
 denominators read from tests/frozen_scores.json, all scored the same way: the starting code
 (tests/baseline.py), the Stan-style reference (tests/reference.py) and the lane's frontier at
 freeze time (tests/frontier.py). A denominator whose frozen key (lane, judge digest, scoring config,
@@ -98,7 +98,7 @@ def _default_out_dir() -> Path:
 
 
 def _sig(v: float | None, digits: int = 6) -> float | None:
-    """Round to significant digits (soft-min values are ~1e-4, so fixed decimals lose them)."""
+    """Round to significant digits (scores are ~1e-3, so fixed decimals lose them)."""
     if v is None or not isinstance(v, (int, float)) or not math.isfinite(v):
         return None
     return float(f"{float(v):.{digits}g}")
@@ -231,9 +231,32 @@ def denominator(role: str, lane: str, path: Path, cfg: dict, digest: str, frozen
     return out
 
 
+def frontier_problem(start: dict | None, frontier: dict | None, margin: float = IMPROVEMENT_MARGIN) -> str | None:
+    """The frontier rule: a lane's frontier is its starting code, or a file that passes every
+    check and beats the starting code by the margin on the verifier seeds. Returns what is wrong
+    with a frontier score, or None.
+
+    A frontier tuned to an earlier grader can fall behind the starting code under a new one. It
+    must not be a denominator then. The freeze script publishes no frontier that breaks the rule,
+    and `classify` reports no frontier speed-up against one that is scored live."""
+    if not frontier:
+        return "is missing"
+    if grade.soft_min(start) is None:
+        return "has no starting-code score to stand against: the starting code fails a check on the verifier seeds"
+    if frontier.get("sha256") is not None and frontier.get("sha256") == start.get("sha256"):
+        return None
+    up = grade.speedup(frontier, start)
+    if up is None:
+        return "fails a check on the verifier seeds"
+    if up < margin:
+        return f"scores {up:.2f}x of the starting code on the verifier seeds, under the {margin}x margin"
+    return None
+
+
 def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference: dict,
              frontier: dict | None = None, margin: float = IMPROVEMENT_MARGIN) -> dict:
-    """Outcome rule. Denominators are dicts with `valid` and `soft_min_eff`.
+    """Outcome rule. Denominators are dicts with `valid` and `soft_min_eff`. A frontier that
+    breaks the frontier rule (`frontier_problem`) counts as no frontier.
 
     invalid     the candidate failed a Tier 0 or Tier 1 check (reward 0)
     unscorable  the candidate passed but the starting code or the reference failed a check on
@@ -242,7 +265,8 @@ def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference:
     improved    start_speedup >= margin, ref_speedup < 1
     solved      start_speedup >= margin, ref_speedup >= 1
     """
-    s, r, f = grade.soft_min(start), grade.soft_min(reference), grade.soft_min(frontier)
+    s, r = grade.soft_min(start), grade.soft_min(reference)
+    f = None if frontier_problem(start, frontier, margin) else grade.soft_min(frontier)
     c = float(candidate_sm) if candidate_valid and math.isfinite(candidate_sm) and candidate_sm > 0 else 0.0
     out = {"start_speedup": None, "ref_speedup": None, "frontier_speedup": None, "gap_closed": None}
     if not candidate_valid or c <= 0.0:
@@ -281,7 +305,7 @@ def _tests_dir_for(lane: str, explicit: Path | None) -> Path:
 
 def _summary(d: dict) -> dict:
     keys = ("valid", "source", "file", "sha256", "soft_min_eff", "short_horizon_soft_min", "long_horizon_soft_min",
-            "by_class", "per_repeat_soft_min", "b2_max", "confirmation", "error", "wall_s", "name")
+            "by_class", "per_repeat_soft_min", "b2_max", "confirmation", "error", "wall_s", "name", "rule")
     out = {k: d[k] for k in keys if k in d}
     for k in ("soft_min_eff", "short_horizon_soft_min", "long_horizon_soft_min"):
         if k in out:
@@ -350,6 +374,9 @@ def verify_optimize(lane: str, submission: Path, out_dir: Path, *, tests_dir: Pa
 
     ref_name = reference_name(files["reference"]) if files["reference"].is_file() else None
     dens["reference"]["name"] = ref_name
+    broken = frontier_problem(dens["start"], dens["frontier"], margin)
+    if broken:
+        dens["frontier"]["rule"] = f"not used as a denominator: the frontier {broken}"
     if cand.get("unpaired"):
         cls = {"outcome": "unscorable", "reward": 0.0, "start_speedup": None, "ref_speedup": None,
                "frontier_speedup": None, "gap_closed": None,

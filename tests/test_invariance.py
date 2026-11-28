@@ -502,3 +502,28 @@ def test_a_slow_random_walk_on_student_t_scores_low_but_is_not_called_stuck():
 
     res = invariance.check_target_invariance(tgt, (adapt, crawl), seed=3, n_chains=48, k_steps=16)
     assert res.passed and 0.0 < res.ess_gain < 1e-3, res
+
+
+def test_the_a0_starter_still_moves_when_its_tuned_step_is_far_too_long():
+    """autoresearch/lanes/A0/start.py tunes its step on a warmup chain that has not reached the
+    target. On a narrow ridge the step came out so long that no proposal was accepted on some
+    seeds (hybrid Rosenbrock d=20), and a lane's starting code must not be a stuck kernel. One
+    proposal in four is ten times shorter."""
+    from harness.models import ROOT
+
+    _, transition = judge.resolve_lane_submission(ROOT / "autoresearch" / "lanes" / "A0" / "start.py", "A0")
+
+    class StdNormal:
+        dim = 20
+
+        @staticmethod
+        def log_density(x):
+            return -0.5 * float(np.dot(x, x))
+
+    # A step of 3 in 20 dimensions lands about 13 SD out: never accepted. A step of 0.3 often is.
+    x, moves = np.zeros(20), 0
+    for s in range(200):
+        y, _ = transition({"scale": 3.0}, Chain(x.copy(), None), StdNormal, np.random.default_rng([5, s]))
+        moves += int(not np.array_equal(y, x))
+        x = np.asarray(y)
+    assert moves >= 5

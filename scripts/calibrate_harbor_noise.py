@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib.util
 import json
 import math
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -34,7 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harness import grade  # noqa: E402
+from harness import grade, judge  # noqa: E402
 
 ENTRY_POINTS = ("adapt", "adapt_metric", "adapt_transport")
 
@@ -71,13 +73,33 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     lane, label, path, cfg, out_json = args
     t0 = time.perf_counter()
     work = Path(out_json).with_suffix(".work")
-    # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
-    score = grade.score_file(Path(path), lane, cfg, work, confirm=False)
-    rec = {"lane": lane, "label": label, "file": path, "config": cfg, "wall_s": round(time.perf_counter() - t0, 1),
+    # Grade a private snapshot of the bytes that were hashed, so an edit to the file during the
+    # run cannot leave one file's score under another file's hash. The snapshot has a directory of
+    # its own, removed with its bytecode cache, so no later job can load this one's bytecode.
+    src = Path(path).read_bytes()
+    sha, digest = hashlib.sha256(src).hexdigest(), judge.judge_digest()
+    with tempfile.TemporaryDirectory(prefix="snapshot_", dir=Path(out_json).parent) as tmp:
+        snapshot = Path(tmp) / Path(path).name
+        snapshot.write_bytes(src)
+        # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
+        score = grade.score_file(snapshot, lane, cfg, work, confirm=False)
+    rec = {"lane": lane, "label": label, "file": path, "sha256": sha, "config": cfg,
+           "judge_digest": digest, "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",
                                          "per_repeat_by_class", "by_class", "error", "failed_targets")}}
     Path(out_json).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     return rec
+
+
+def _current(out_json: Path, sha: str, cfg: dict, digest: str) -> dict | None:
+    """The stored result when it is a score of these file bytes, by this grader, at this
+    configuration. A result of an earlier grader or of an earlier version of the file is not."""
+    try:
+        rec = json.loads(Path(out_json).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ok = rec.get("sha256") == sha and rec.get("config") == cfg and rec.get("judge_digest") == digest
+    return rec if ok else None
 
 
 def _geo(vals: list[float]) -> float:
@@ -163,11 +185,14 @@ def main(argv: list[str] | None = None) -> int:
 
     verify = _load_verify()
     cfg = verify.scoring_config(repeats=a.max_repeats, **({"seed": a.seed} if a.seed is not None else {}))
+    digest = judge.judge_digest()
     out_dir = a.out_dir
     copies_dir = out_dir / "copies"
     copies_dir.mkdir(parents=True, exist_ok=True)
     extras = [x for x in a.extra.split(",") if x]
     jobs = []
+    requested: dict[Path, str] = {}  # result file -> SHA-256 of the file it must be a score of
+    absent: list[str] = []
     for lane in [x.strip().upper() for x in a.lanes.split(",") if x.strip()]:
         tests = ROOT / "harbor" / "tasks" / verify.LANE_TASKS[lane] / "tests"
         start = tests / verify.DENOMINATOR_FILES["start"]
@@ -181,14 +206,18 @@ def main(argv: list[str] | None = None) -> int:
             p = tests / verify.DENOMINATOR_FILES[role]
             if p.is_file():
                 files.append((role, p))
+            else:
+                absent.append(str(p.relative_to(ROOT)))
         for label, p in files:
             out_json = out_dir / f"{lane}_{label}.json"
-            if out_json.is_file():
-                prev = json.loads(out_json.read_text())
-                if prev.get("config") == cfg:
-                    continue
+            requested[out_json] = grade.sha256(p)
+            if _current(out_json, requested[out_json], cfg, digest):
+                continue
             jobs.append((lane, label, str(p), cfg, str(out_json)))
 
+    if absent:
+        print(f"requested files do not exist: {', '.join(absent)}", file=sys.stderr)
+        return 1
     print(f"{len(jobs)} files to score with {a.workers} workers", flush=True)
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futs = {ex.submit(_job, j): j for j in jobs}
@@ -200,10 +229,15 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as e:  # noqa: BLE001 - keep the other jobs going
                 print(f"{lane} {label}: FAILED {type(e).__name__}: {e}", flush=True)
 
-    recs = [json.loads(p.read_text()) for p in sorted(out_dir.glob("A*_*.json"))]
-    recs = [r for r in recs if r.get("config") == cfg]
+    # Only the files asked for, and only scores of their present bytes under this grader.
+    recs = [rec for out_json, sha in sorted(requested.items()) if (rec := _current(out_json, sha, cfg, digest))]
+    missing = sorted(p.name for p in requested if not _current(p, requested[p], cfg, digest))
+    if missing:
+        # summary.json stays as it was. The scores that did finish are reused by the next run.
+        print(f"no current score for {len(missing)} requested files: {', '.join(missing)}", file=sys.stderr)
+        return 1
     repeats_list = tuple(R for R in (1, 2, 4, 8, 16) if R <= a.max_repeats)
-    summary = {"config": cfg, "copies": a.copies, **summarize(recs, repeats_list)}
+    summary = {"config": cfg, "judge_digest": digest, "copies": a.copies, **summarize(recs, repeats_list)}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for R in repeats_list:
         p = summary["pooled"].get(f"r{R}") or {}

@@ -2,7 +2,7 @@
   "schema": 2,
   "lane": "A3",
   "task": "a3-integrator-trajectory",
-  "judge_digest": "a423be1347d2dc84",
+  "judge_digest": "27808e35446ce1aa",
   "config": {
     "seed": 66842685,
     "dims": [
@@ -16,7 +16,7 @@
     "horizon_steps": 500,
     "confirmation_seed": 16886668
   },
-  "frozen_at": "2026-11-28T17:37:37+00:00",
+  "frozen_at": "2026-11-28T22:29:01+00:00",
   "reference_name": "stan-nuts-diag-2.37",
   "scores": {
     "start": {
@@ -24,7 +24,7 @@
       "role": "start",
       "file": "baseline.py",
       "sha256": "53469469a123599102bcc9bdae5843f62b5705b83e227056f5a6c7b66a158e4f",
-      "judge_digest": "a423be1347d2dc84",
+      "judge_digest": "27808e35446ce1aa",
       "config": {
         "seed": 66842685,
         "dims": [
@@ -41,12 +41,12 @@
       "valid": true,
       "tier0_ok": true,
       "tier1_ok": true,
-      "soft_min_eff": 0.00015136770833789102,
-      "short_horizon_soft_min": 0.00010232836445200201,
-      "long_horizon_soft_min": 0.0002236842110899892,
+      "soft_min_eff": 0.003325726630957291,
+      "short_horizon_soft_min": 0.002609831329452872,
+      "long_horizon_soft_min": 0.004237997106953755,
       "median_adapt_cost": 1639.0,
       "b2_max": 0.2815896919171979,
-      "overhead_ratio": 4.225842805932337,
+      "overhead_ratio": 4.350340070123195,
       "by_class": {
         "banana": 0.004374655383354173,
         "funnel": 0.0004140155305022375,
@@ -56,14 +56,14 @@
         "student_t": 0.012628691347777655
       },
       "per_repeat_soft_min": [
-        0.00014829297479208945,
-        0.00021247389517561058,
-        0.00011761469050008342,
-        0.00028667238559189627,
-        0.0001401048087664039,
-        0.0001613664532875292,
-        9.785635531306809e-05,
-        0.00011725651111481329
+        0.0029256353153520286,
+        0.0037730567522071823,
+        0.0039842688211449455,
+        0.0038966844789276546,
+        0.0027573575459371503,
+        0.0033003170976724575,
+        0.0031088981663255225,
+        0.003086595595366996
       ],
       "per_repeat_by_class": [
         {
@@ -135,14 +135,14 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 425.0
+      "wall_s": 445.7
     },
     "reference": {
       "lane": "A3",
       "role": "reference",
       "file": "reference.py",
       "sha256": "c4658816acb20403ac7ce874ffd57ddbd35a28b57d446286607670399445c2e4",
-      "judge_digest": "a423be1347d2dc84",
+      "judge_digest": "27808e35446ce1aa",
       "config": {
         "seed": 66842685,
         "dims": [
@@ -159,12 +159,12 @@
       "valid": true,
       "tier0_ok": true,
       "tier1_ok": true,
-      "soft_min_eff": 0.00015622972069573597,
-      "short_horizon_soft_min": 0.0001219298086678121,
-      "long_horizon_soft_min": 0.00020009392512527,
+      "soft_min_eff": 0.0021606320154206834,
+      "short_horizon_soft_min": 0.0017413222421957311,
+      "long_horizon_soft_min": 0.002680911432093283,
       "median_adapt_cost": 3311.0,
       "b2_max": 0.2815896919171979,
-      "overhead_ratio": 3.7763688419511725,
+      "overhead_ratio": 3.8954795440782144,
       "by_class": {
         "banana": 0.002265841004138576,
         "funnel": 0.0002937303057003235,
@@ -174,14 +174,14 @@
         "student_t": 0.00550258444693597
       },
       "per_repeat_soft_min": [
-        9.650174708755132e-05,
-        0.0001680685298135685,
-        0.00016678626862150613,
-        0.000309372560159035,
-        0.00018175648066462858,
-        0.00018039934574775414,
-        0.00011408235708363669,
-        0.00011337106882359547
+        0.0021277995780922946,
+        0.0018984499262332045,
+        0.001796555816449337,
+        0.0027936363186832425,
+        0.0023429823760031227,
+        0.0021858305778082155,
+        0.0023321532226485047,
+        0.001961387526980785
       ],
       "per_repeat_by_class": [
         {
@@ -253,15 +253,15 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 880.4,
+      "wall_s": 802.6,
       "name": "stan-nuts-diag-2.37"
     },
     "frontier": {
       "lane": "A3",
       "role": "frontier",
       "file": "frontier.py",
-      "sha256": "c40fae0176c66d11a42302089061b1978f7d06ed7ac753491583f37de03fd5c1",
-      "judge_digest": "a423be1347d2dc84",
+      "sha256": "53469469a123599102bcc9bdae5843f62b5705b83e227056f5a6c7b66a158e4f",
+      "judge_digest": "27808e35446ce1aa",
       "config": {
         "seed": 66842685,
         "dims": [
@@ -278,103 +278,103 @@
       "valid": true,
       "tier0_ok": true,
       "tier1_ok": true,
-      "soft_min_eff": 0.00019294323588124135,
-      "short_horizon_soft_min": 0.00017104722284489222,
-      "long_horizon_soft_min": 0.00021764219057845996,
-      "median_adapt_cost": 202.0,
-      "b2_max": 0.3179702392735576,
-      "overhead_ratio": 10.007164239685995,
+      "soft_min_eff": 0.003325726630957291,
+      "short_horizon_soft_min": 0.002609831329452872,
+      "long_horizon_soft_min": 0.004237997106953755,
+      "median_adapt_cost": 1639.0,
+      "b2_max": 0.2815896919171979,
+      "overhead_ratio": 4.350340070123195,
       "by_class": {
-        "banana": 0.0014646159976212671,
-        "funnel": 0.0006202988640526168,
-        "gaussian_illcond": 0.0022812049075150533,
-        "hybrid_rosenbrock": 0.00012344083837651426,
-        "mixture_crossable": 0.021444438081913746,
-        "student_t": 0.014481509137928972
+        "banana": 0.004374655383354173,
+        "funnel": 0.0004140155305022375,
+        "gaussian_illcond": 0.013994898109315895,
+        "hybrid_rosenbrock": 9.693082752128352e-05,
+        "mixture_crossable": 0.04360826405312651,
+        "student_t": 0.012628691347777655
       },
       "per_repeat_soft_min": [
-        0.00019236691276558772,
-        0.00032121236445041665,
-        0.00014252228556737862,
-        0.00020615379633913042,
-        0.00019403680319609015,
-        0.00021009690327714872,
-        0.0002397304074474546,
-        0.00010824624324418228
+        0.0029256353153520286,
+        0.0037730567522071823,
+        0.0039842688211449455,
+        0.0038966844789276546,
+        0.0027573575459371503,
+        0.0033003170976724575,
+        0.0031088981663255225,
+        0.003086595595366996
       ],
       "per_repeat_by_class": [
         {
-          "gaussian_illcond": 0.004708217264872239,
-          "funnel": 0.0006424091968429397,
-          "banana": 0.0017639119561324852,
-          "hybrid_rosenbrock": 0.00012295346456609414,
-          "student_t": 0.020312683925078363,
-          "mixture_crossable": 0.010631721723123617
+          "gaussian_illcond": 0.01504761782448358,
+          "funnel": 0.0003479000003708053,
+          "banana": 0.0034041781750665007,
+          "hybrid_rosenbrock": 9.488156565902947e-05,
+          "student_t": 0.011159420923901672,
+          "mixture_crossable": 0.033232512134343785
         },
         {
-          "gaussian_illcond": 0.0037467282208464435,
-          "funnel": 0.0006195963413157996,
-          "banana": 0.0009415105076231161,
-          "hybrid_rosenbrock": 0.0002059770761164328,
-          "student_t": 0.022871899165569004,
-          "mixture_crossable": 0.016135048938997684
+          "gaussian_illcond": 0.012654797498209828,
+          "funnel": 0.0007410480150479429,
+          "banana": 0.003952860077958605,
+          "hybrid_rosenbrock": 0.00013579703409471831,
+          "student_t": 0.015206209787445794,
+          "mixture_crossable": 0.03769083627260487
         },
         {
-          "gaussian_illcond": 0.004604815379685916,
-          "funnel": 0.0004248163762202471,
-          "banana": 0.0014187632604744868,
-          "hybrid_rosenbrock": 9.111215445094971e-05,
-          "student_t": 0.0157914185449266,
-          "mixture_crossable": 0.03088028660167397
+          "gaussian_illcond": 0.016657741720592572,
+          "funnel": 0.0005274101553384879,
+          "banana": 0.008022194858060992,
+          "hybrid_rosenbrock": 7.515684161866287e-05,
+          "student_t": 0.012289306317827351,
+          "mixture_crossable": 0.06145229235706215
         },
         {
-          "gaussian_illcond": 0.000950748826063066,
-          "funnel": 0.0010376507223532753,
-          "banana": 0.001041289317952213,
-          "hybrid_rosenbrock": 0.0001317496805137605,
-          "student_t": 0.007866726574943294,
-          "mixture_crossable": 0.013014541416988034
+          "gaussian_illcond": 0.012156097614430638,
+          "funnel": 0.0006851373651157593,
+          "banana": 0.003621564521306311,
+          "hybrid_rosenbrock": 0.0001834023245390111,
+          "student_t": 0.009768004748902158,
+          "mixture_crossable": 0.0647877194854702
         },
         {
-          "gaussian_illcond": 0.0008279541020204428,
-          "funnel": 0.0003964981286391118,
-          "banana": 0.0019239206938891672,
-          "hybrid_rosenbrock": 0.00012429286145801942,
-          "student_t": 0.010341151881138403,
-          "mixture_crossable": 0.021428654892080328
+          "gaussian_illcond": 0.01290352262219465,
+          "funnel": 0.00018878006224151356,
+          "banana": 0.0036359963761549165,
+          "hybrid_rosenbrock": 9.06877821827789e-05,
+          "student_t": 0.014782557738481247,
+          "mixture_crossable": 0.03701453419811962
         },
         {
-          "gaussian_illcond": 0.0014554038126124377,
-          "funnel": 0.0009672024336663103,
-          "banana": 0.0013337874138118753,
-          "hybrid_rosenbrock": 0.00013425829955027798,
-          "student_t": 0.018322246731069674,
-          "mixture_crossable": 0.03309891127041984
+          "gaussian_illcond": 0.013152720750956508,
+          "funnel": 0.00042721233296586316,
+          "banana": 0.006310756643855759,
+          "hybrid_rosenbrock": 0.00010319161713065454,
+          "student_t": 0.010096658762240347,
+          "mixture_crossable": 0.034976077655356555
         },
         {
-          "gaussian_illcond": 0.0024385766603590227,
-          "funnel": 0.000461751641969501,
-          "banana": 0.0021631501101768125,
-          "hybrid_rosenbrock": 0.00015364291056766796,
-          "student_t": 0.019726902867611106,
-          "mixture_crossable": 0.034418255334421104
+          "gaussian_illcond": 0.01515315966903617,
+          "funnel": 0.0002737128228842786,
+          "banana": 0.004740970402089823,
+          "hybrid_rosenbrock": 6.256727786025173e-05,
+          "student_t": 0.01641854253746382,
+          "mixture_crossable": 0.0446983539638889
         },
         {
-          "gaussian_illcond": 0.0032314801066839986,
-          "funnel": 0.0007054526654191441,
-          "banana": 0.0015546990279937587,
-          "hybrid_rosenbrock": 6.916485970451568e-05,
-          "student_t": 0.008966424431464993,
-          "mixture_crossable": 0.026572707947131416
+          "gaussian_illcond": 0.014838759131722395,
+          "funnel": 0.000419769705069685,
+          "banana": 0.003154027659105699,
+          "hybrid_rosenbrock": 7.493926330199233e-05,
+          "student_t": 0.01296012106406811,
+          "mixture_crossable": 0.045319565750093146
         }
       ],
       "failed_targets": [],
       "confirmation": {
         "ran": false
       },
-      "wall_s": 188.8,
+      "wall_s": 445.7,
       "source": "autoresearch/lanes/A3/submission.py",
-      "git_commit": "b85c6e71898c1036023102c5b5969396475ef48c",
+      "git_commit": "d5b357bc1481bab06984fcb8b5859359d0902e2b",
       "copied_from_source": true
     }
   }
