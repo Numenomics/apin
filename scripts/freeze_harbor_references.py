@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         if role == "yardstick":
             if grade.soft_min(score) is None:
                 # A lane cannot divide by a starting code that fails a check on the public seeds.
-                no_yardstick[lane] = score.get("error") or "no usable score"
+                no_yardstick[lane] = score.get("error") or "valid, but the first run left no paired score"
                 continue
             entry = grade.yardstick_entry(lane, path, cfg, digest, score)
             entry["frozen_at"] = stamp
@@ -203,9 +203,9 @@ def main(argv: list[str] | None = None) -> int:
               f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. {fix}",
               file=sys.stderr)
     for lane, why in no_yardstick.items():
-        print(f"YARDSTICK: autoresearch/lanes/{lane}/start.py fails a check on the public seeds ({why}). Its "
-              f"yardstick.json was not written. Repair the starting code or the grader, then run the sync script "
-              f"and the whole freeze again.", file=sys.stderr)
+        print(f"YARDSTICK: autoresearch/lanes/{lane}/start.py has no usable score on the public seeds ({why}). "
+              f"Its yardstick.json was not written. Repair the starting code or the grader, then run the sync "
+              f"script and the whole freeze again.", file=sys.stderr)
     return 1 if broken or no_yardstick else 0
 
 

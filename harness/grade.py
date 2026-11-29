@@ -77,8 +77,9 @@ IMPROVEMENT_MARGIN = 1.15
 # started far in the tails. A sampler that seldom moves out there shows no movement at all in
 # some batches of 24: the A1 starting code did on one hybrid Rosenbrock target (late movement 0
 # with 24 chains, 0.30 with 96 chains and the same tuning). A kernel that never moves fails the
-# larger batch too. An exact-start chain that never changes in 48 x K_STEPS transitions is not a
-# matter of chance, so that failure stays final.
+# larger batch too. A scored functional with zero measured gain on the exact-start chains stays a
+# final failure at this budget: the file gained nothing in 48 x K_STEPS transitions, so it has no
+# efficiency to report, whatever the reason.
 STATISTICAL_REJECTIONS = ("invariance rejected on", "rank test rejected on",
                           "stuck/identity kernel: late mean latent step")
 CONFIRM_CHAINS = 192
@@ -513,10 +514,12 @@ def score_file(path: Path, lane: str, cfg: dict, work_dir: Path, *, confirm: boo
     (`confirm_targets`). Returns a plain dict. `valid` is the pass flag and `confirmation` says
     whether a confirmation ran and how it ended, with one row per checked target in `targets`.
 
-    Tier 0 failures, non-statistical Tier 1 failures (stuck kernel, adapt-cost cap, exceptions,
-    timeouts inside adapt() or transition()) and a missing file are invalid at once. A file with
-    statistical rejections only is valid when every rejected target passes its targeted check.
-    Any failure of that check, statistical or not, leaves the file invalid. After a confirmed
+    Tier 0 failures, the Tier 1 failures that are final (zero gain on the exact-start chains,
+    adapt-cost cap, exceptions, timeouts inside adapt() or transition()) and a missing file are
+    invalid at once. A file whose Tier 1 failures are all of the kinds in STATISTICAL_REJECTIONS
+    (stationarity rejections, no late movement of the dispersed-start chains) is valid when
+    every such target passes its targeted check. Any failure of that check leaves the file
+    invalid. After a confirmed
     pass the efficiency numbers are the first run's, rebuilt from the per-target efficiencies
     (`scores_from_targets`), so they stay comparable with frozen scores on cfg["seed"]. If the
     first run left no usable efficiency, the file is valid but `unpaired`, with no score."""
