@@ -15,6 +15,11 @@ Design and evolve the **integrator, momentum-refreshment law, and trajectory-ter
 2. **Respect `autoresearch/RULINGS.md` strictly:** `requires = ["grad"]` only; no unpriced `hvp`/`hess`, no inspecting `oracle` internals, no target fingerprinting.
 3. **Exact-draw invariance + `aux_spec`:** If you carry persistent momentum (`"gaussian"`), unit-sphere microcanonical velocity (`"unit_sphere"`), or a direction/parity bit (`"rademacher"`), you MUST declare its exact stationary law in `aux_spec` and preserve $\pi \otimes \text{aux\_law}$ (including momentum flip on rejection for GHMC/MAMS so detailed balance holds!).
 4. **Simplicity rule:** A candidate within 2% of the run's best speed-up is kept as `keep_simpler` when it has fewer lines, fewer magic constants or at least 15% lower `overhead_ratio` than the incumbent.
+
+   **Class floor:** A trial whose efficiency on any target class is under 0.5x of the starting code's on that class is never kept, whatever its speed-up. The report prints a `CLASS FLOOR` line that names the class.
+
+   **What a trial runs:** For every target, 48 chains of 256 transitions from exact draws are tested and scored, and 24 chains of 16 transitions from the tails gate movement. A trial takes roughly 10 to 30 minutes. `APIN_SUITE_WORKERS` sets how many of its 8 suites run at once (default 2). It changes wall time only.
+
 5. **Never stop early** while trial/wall-clock budget remains.
 
 ## 3. Research Loop & Priority Hypotheses
