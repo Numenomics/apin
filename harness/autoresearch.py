@@ -518,7 +518,8 @@ def rerun_for_verification(
     When the rerun reproduces and `run_gate` is on, the trial's source then runs the full
     real-posterior gate (harness/real_gate.py, 10 to 40 minutes): `gate` is its result and
     `metrics["real_gate"]` its summary. A lane's frontier needs that result. A gate that crashes
-    (no BridgeStan here, say) raises like a crash of the rerun, so the caller posts nothing and
+    or cannot be measured on this machine (real_gate.SetupError: no BridgeStan toolchain or no
+    reference posterior, say) raises like a crash of the rerun, so the caller posts nothing and
     the trial stays in the queue: a rerun posted alone would close its queue item ungated.
     """
     yd = load_yardstick(lane, autoresearch_dir=autoresearch_dir)

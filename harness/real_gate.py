@@ -1,6 +1,7 @@
 """The real-posterior gate: step 8 of auto-research.md as one call.
 
     load() -> dict                      autoresearch/real_gate.json, checked
+    preflight(models) -> None           raise SetupError unless this machine can measure them
     run(submission, lane) -> dict       run and score a sampler file on the gate's models
     summarize(gate, rows, ...) -> dict  the per-model verdicts and counts, from `apin score` rows
     flywheel_fields(result) -> dict     what a verifier posts to the Flywheel, or None
@@ -14,6 +15,10 @@ budget. The reported models are run and shown, but not required. To change eithe
 
 `run` is `apin run logdensity` followed by `apin score --submission`: the same adapter, grid,
 budgets, seeds, queue and gate statistics (harness/grid.py, harness/score.py, harness/gate.py).
+Before the first rep it checks the machine (`preflight`). A model that cannot be measured here
+raises SetupError: it says nothing about the sampler, so a verifier posts nothing and the trial
+stays in the queue. A sampler that crashes or misses on a model the machine can measure is the
+sampler's failure, and that result is posted.
 
 Claim wording: a model "passed the 0.1-SD bench gate at this budget", never "is correct".
 """
@@ -26,7 +31,7 @@ import math
 import re
 from pathlib import Path
 
-from . import grid, models as models_mod, queue, sampler, score
+from . import grid, models as models_mod, queue, reference, sampler, score, stan_library
 from .models import ROOT
 
 GATE_PATH = ROOT / "autoresearch" / "real_gate.json"
@@ -35,6 +40,33 @@ DEFAULT_WORK = ROOT / "runs" / "real_gate"
 # hold only the adapt code, so the adapter must be told the lane (`--opt lane=` in step 8).
 JUDGE_KERNEL_LANES = ("A1", "A4")
 _ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+class SetupError(RuntimeError):
+    """This machine cannot measure the gate: a missing reference posterior or data file, or a
+    model that does not build or load. It is no evidence about the sampler."""
+
+
+def preflight(models: list[models_mod.Model], build_dir: Path = ROOT / "build") -> None:
+    """Raise SetupError unless every model can be run and scored on this machine.
+
+    Each model needs its reference posterior (models/reference/), and its BridgeStan library must
+    build and load with its data: the same tree, model file and build directory the logdensity
+    adapter and the scorer's lp__ use, so their builds afterwards are cache hits. Without this
+    check the adapter's build error inside a rep is a FAILED rep, which the scorer reads as the
+    sampler's failure, and a model without a reference is left out of the scores.
+    """
+    unreferenced = [m.name for m in models if not reference.path(m.name).is_file()]
+    if unreferenced:
+        raise SetupError(f"no reference posterior here for {', '.join(unreferenced)} (uv run apin reference build)")
+    import bridgestan
+
+    for m in models:
+        try:
+            lib = stan_library.build(stan_library.tree(), m.stan_file, build_dir)
+            bridgestan.StanModel(str(lib), str(m.data_file()), warn=False)
+        except Exception as exc:
+            raise SetupError(f"{m.name} does not build or load here: {type(exc).__name__}: {exc}") from exc
 
 
 def load(path: Path = GATE_PATH) -> dict:
@@ -81,7 +113,8 @@ def run(
     `models` runs a subset (or other models) for a quick check: the result is then partial and
     never `ok`. So is a run with other `reps` than the gate's. Runs and scores go under
     `work_dir` (default runs/real_gate/<label>/), and a finished rep is reused when its file,
-    seed and budget match (harness/grid.py).
+    seed and budget match (harness/grid.py). Raises SetupError, before any rep runs, when this
+    machine cannot measure a selected model (`preflight`).
     """
     gate = gate or load()
     selected = list(dict.fromkeys(models)) if models else gate["required"] + gate["reported"]
@@ -97,10 +130,14 @@ def run(
     spec = ",".join(selected)
     s_obj = sampler.get("logdensity", sampler.Settings(build_dir=ROOT / "build", options=options))
     with queue.eval_slot(f"gate:{label}:{spec}", enabled=use_queue):
+        preflight(models_mod.select(spec), ROOT / "build")
         grid.run_grid(s_obj, models_mod.select(spec), reps, work / "runs", label, log=log)
     g = score.declared(spec, reps, grid.BASE_SEED, ROOT / "build")
     scored = score.score(work / "runs", work / "scores", g, labels=[label], submissions={label: submission},
                          log=lambda *_: None)
+    unscored = sorted(set(selected) - {r["model"] for r in scored["per_model"]})
+    if unscored:  # never a verdict: a model that was not scored says nothing about the sampler
+        raise SetupError(f"not scored here: {', '.join(unscored)}")
     result = summarize(gate, scored["per_model"], selected=selected, reps=reps)
     result.update(lane=lane, submission=str(submission), label=label, work_dir=str(work),
                   submission_sha256=hashlib.sha256(submission.read_bytes()).hexdigest())
@@ -114,10 +151,10 @@ def _finite(v) -> float | None:
 def summarize(gate: dict, rows: list[dict], *, selected: list[str] | None = None, reps: int | None = None) -> dict:
     """Count the verdicts of `apin score`'s per-model rows (score.per_model) against the gate.
 
-    A model passed when its status is `right`. A selected model without a row has no reference in
-    this checkout and did not pass. `required_total` is always the gate's full required count, so a
-    subset can never report n of n. `ok` (every required model passed, on the full gate) is what
-    a frontier needs.
+    A model passed when its status is `right`. A selected model without a row was not scored and
+    did not pass (`run` raises SetupError before it returns one). `required_total` is always the
+    gate's full required count, so a subset can never report n of n. `ok` (every required model
+    passed, on the full gate) is what a frontier needs.
     """
     full = gate["required"] + gate["reported"]
     selected = list(selected or full)
@@ -133,7 +170,7 @@ def summarize(gate: dict, rows: list[dict], *, selected: list[str] | None = None
             "required": m in gate["required"],
             "status": status,
             "passed": passed,
-            "reason": (r.get("reason") or "") if r else "not scored: no reference posterior here (apin reference build)",
+            "reason": (r.get("reason") or "") if r else "not scored",
             "ess_per_cost": _finite(r.get("ess_per_cost")) if r and passed else None,
         })
     required = [p for p in per_model if p["required"]]

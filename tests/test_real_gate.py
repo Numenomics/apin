@@ -1,5 +1,6 @@
 """The real-posterior gate (harness/real_gate.py) and `apin autoresearch gate`, with the run and
-score layers stubbed: counting, partial runs, the lane option, the CLI and the wording."""
+score layers stubbed: counting, partial runs, the lane option, the CLI and the wording. The
+setup tests at the end run the real grid and score layers over a stubbed build."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import cli, flywheel, grid, queue, real_gate, sampler, score
+from harness import cli, flywheel, grid, queue, real_gate, reference, sampler, score, stan_library
 
 GATE = {"id": "test-gate-v1", "required": ["m1", "m2", "m3"], "reported": ["m4"], "reps": 3, "reference": "test"}
 FORBIDDEN = re.compile(r"\b(correct|exact|unbiased|proven)\b", re.I)
@@ -57,14 +58,16 @@ def test_every_required_model_passing_is_ok_and_reported_models_do_not_count():
                                               "real_ess_per_cost": pytest.approx(0.04)}
 
 
-def test_a_required_model_that_fails_or_is_unproven_or_missing_is_not_ok():
-    res = real_gate.summarize(GATE, _rows({"m1": "right", "m2": "unproven", "m4": "right"}))
+def test_a_required_model_that_fails_or_is_unproven_is_not_ok():
+    res = real_gate.summarize(GATE, _rows({"m1": "right", "m2": "unproven", "m3": "wrong", "m4": "right"}))
     assert (res["required_passed"], res["required_total"]) == (1, 3)
     assert not res["ok"] and not res["partial"] and res["real_ess_per_cost"] is None
-    missing = next(p for p in res["models"] if p["model"] == "m3")
-    assert missing["status"] == "missing" and "reference" in missing["reason"]
     # The verifier still posts it: k of n tells the Flywheel the trial is not a frontier.
     assert real_gate.flywheel_fields(res) == {"real_stan_passed": 1, "real_stan_total": 3, "real_gate": "test-gate-v1"}
+    # A model without a row was not scored. `run` raises before it returns one (the setup tests below).
+    unscored = real_gate.summarize(GATE, _rows({"m1": "right", "m2": "right", "m4": "right"}))
+    missing = next(p for p in unscored["models"] if p["model"] == "m3")
+    assert missing["status"] == "missing" and not missing["passed"] and not unscored["ok"]
 
 
 def test_the_ess_per_cost_is_the_geometric_mean_over_required_models():
@@ -132,6 +135,7 @@ class _Recorder:
             yield 0.0
 
         monkeypatch.setattr(sampler, "get", fake_get)
+        monkeypatch.setattr(real_gate, "preflight", lambda models, *a, **k: self.calls.update(preflight=[m.name for m in models]))
         monkeypatch.setattr(grid, "run_grid", fake_grid)
         monkeypatch.setattr(score, "declared", fake_declared)
         monkeypatch.setattr(score, "score", fake_score)
@@ -150,6 +154,7 @@ def test_run_is_step_8_with_the_lane_option_for_judge_kernel_lanes(monkeypatch, 
     assert options.get("lane") == lane_opt
     models, reps, runs_dir, label, kw = rec.calls["grid"]
     assert models == gate["required"] + gate["reported"] and reps == 3
+    assert rec.calls["preflight"] == models  # the setup is checked for every model that runs
     assert runs_dir == tmp_path / "work" / "runs" and label == res["label"]
     assert rec.calls["declared"] == (",".join(models), 3, grid.BASE_SEED)
     # The score refuses runs made with a different file (`apin score --submission`).
@@ -192,6 +197,88 @@ def test_the_run_identity_names_the_lane_so_a_reused_label_reruns_for_another_la
     assert identity(lane="A1") == identity(lane="A1")
     # A run without a lane keeps the identity it had, so its finished reps are still reused.
     assert "lane" not in identity()
+
+
+def _stub_builds(monkeypatch, tmp_path, build=None):
+    """The gate with its real grid and score layers, where no model is compiled or loaded."""
+    import bridgestan
+
+    monkeypatch.setattr(stan_library, "tree", lambda *_a, **_k: tmp_path / "bridgestan-x")
+    monkeypatch.setattr(stan_library, "build", build or (lambda root, stan_file, build_dir, *a: tmp_path / f"{stan_file.stem}_model.so"))
+    monkeypatch.setattr(bridgestan, "StanModel", lambda *a, **k: object())
+    sub = tmp_path / "submission.py"
+    sub.write_text("def adapt():\n    pass\n")
+    return sub
+
+
+def test_a_model_that_does_not_build_here_is_a_setup_error_and_not_a_sampler_failure(monkeypatch, tmp_path):
+    """A verifier without a working C++ toolchain: the logdensity adapter builds the model inside
+    each rep, so the build error became a FAILED rep, the model `wrong`, and verify-next posted
+    0 of 4 for a sampler that never ran."""
+    def no_toolchain(root, stan_file, build_dir, *a):
+        raise RuntimeError("BridgeStan build failed:\nmake: g++: No such file or directory")
+
+    sub = _stub_builds(monkeypatch, tmp_path, build=no_toolchain)
+    with pytest.raises(real_gate.SetupError, match="blr.*BridgeStan build failed"):
+        real_gate.run(sub, "A2", work_dir=tmp_path / "work", use_queue=False, log=lambda *_: None)
+    # Nothing ran and nothing was scored, so there is no result to post.
+    assert not list((tmp_path / "work").rglob("FAILED")) and not (tmp_path / "work" / "scores").exists()
+
+
+def test_a_missing_reference_posterior_is_a_setup_error_and_not_a_failed_model(monkeypatch, tmp_path):
+    sub = _stub_builds(monkeypatch, tmp_path)
+    ran: list[str] = []
+    monkeypatch.setattr(grid, "run_grid", lambda s_obj, models, *a, **k: ran.extend(m.name for m in models))
+    real_path = reference.path
+    monkeypatch.setattr(reference, "path", lambda name: tmp_path / "none.json" if name == "gp_regr" else real_path(name))
+    with pytest.raises(real_gate.SetupError, match="no reference posterior.*gp_regr"):
+        real_gate.run(sub, "A2", work_dir=tmp_path / "work", use_queue=False, log=lambda *_: None)
+    assert ran == []  # found before any rep runs
+    # A quick check on a subset is held to the same rule: there is nothing to compare its draws with.
+    with pytest.raises(real_gate.SetupError, match="gp_regr"):
+        real_gate.run(sub, "A2", models=["gp_regr"], reps=1, work_dir=tmp_path / "work", use_queue=False)
+
+
+def test_a_sampler_that_crashes_on_every_model_is_the_samplers_failure_and_is_posted(monkeypatch, tmp_path):
+    """The other side: with a working setup, a rep that dies in the submission is evidence about
+    the sampler. It is scored `wrong` and the verifier posts 0 of n."""
+    gate = real_gate.load()
+    sub = _stub_builds(monkeypatch, tmp_path)
+
+    class Crashes(sampler.Sampler):
+        name = "logdensity"
+
+        def run(self, req):
+            raise RuntimeError("submission adapt failed (exit 1):\nZeroDivisionError: division by zero")
+
+    monkeypatch.setattr(sampler, "get", lambda name, settings: Crashes(settings))
+    res = real_gate.run(sub, "A2", work_dir=tmp_path / "work", use_queue=False, log=lambda *_: None)
+    assert len(list((tmp_path / "work" / "runs").rglob("FAILED"))) == gate["reps"] * len(res["models"])
+    assert {p["status"] for p in res["models"]} == {"wrong"} and not res["partial"] and not res["ok"]
+    assert all("ZeroDivisionError" in p["reason"] for p in res["models"])
+    assert real_gate.flywheel_fields(res) == {"real_stan_passed": 0, "real_stan_total": len(gate["required"]),
+                                              "real_gate": gate["id"]}
+
+
+def test_preflight_builds_and_loads_each_model_with_its_data(monkeypatch, tmp_path):
+    import bridgestan
+
+    from harness import models as models_mod
+
+    built, loaded = [], []
+    monkeypatch.setattr(stan_library, "tree", lambda *_a, **_k: tmp_path / "bridgestan-x")
+    monkeypatch.setattr(stan_library, "build", lambda root, stan_file, build_dir, *a: built.append((root, stan_file.stem, build_dir))
+                        or tmp_path / f"{stan_file.stem}_model.so")
+    monkeypatch.setattr(bridgestan, "StanModel", lambda lib, data, **k: loaded.append((Path(lib).name, Path(data).name)))
+    selected = models_mod.select("blr,garch11")
+    real_gate.preflight(selected, tmp_path / "build")
+    # The same tree, model file and build directory as the logdensity adapter's own build.
+    assert built == [(tmp_path / "bridgestan-x", "blr", tmp_path / "build"), (tmp_path / "bridgestan-x", "garch11", tmp_path / "build")]
+    assert loaded == [("blr_model.so", selected[0].data_file().name), ("garch11_model.so", selected[1].data_file().name)]
+    # A library that builds but does not load (another compiler's runtime, bad data) is a setup error too.
+    monkeypatch.setattr(bridgestan, "StanModel", lambda *a, **k: (_ for _ in ()).throw(OSError("libtbb.so.12: cannot open")))
+    with pytest.raises(real_gate.SetupError, match="blr.*libtbb"):
+        real_gate.preflight(selected, tmp_path / "build")
 
 
 def test_cli_gate_prints_the_table_and_the_line_or_one_json_object(monkeypatch, tmp_path, capsys):

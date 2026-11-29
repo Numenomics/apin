@@ -181,6 +181,7 @@ export interface NodeRow {
   real_stan_total: number | null;
   real_ess_per_cost: number | null;
   real_gate?: string | null;
+  real_gate_by?: string | null;
   overhead_ratio: number | null;
   b2_max: number | null;
   dims: string | null;
@@ -222,6 +223,8 @@ export interface NodeRecord {
   real_ess_per_cost: number | null;
   /** The real-posterior gate id the real_stan_* result was measured under (REAL_GATE). */
   real_gate: string | null;
+  /** The handle that posted the stored gate result: a verifier or a maintainer. */
+  real_gate_by: string | null;
   overhead_ratio: number | null;
   b2_max: number | null;
   dims: number[] | null;
@@ -355,6 +358,8 @@ const LOCKED_STATES = new Set(["verified", "retracted"]);
 const FRONTIER_EXCLUDED_STATES = ["retracted", "disputed"];
 /** Node states a verification result may overwrite. */
 const RESULT_WRITABLE_STATES = ["unverified", "needs-replication", "replicated", "disputed"];
+/** The states a verification result sets: a review of the trial's source in its lane. */
+const REVIEW_RESULT_STATES = ["replicated", "disputed"];
 const PARENT_RELATIONS = new Set(["incumbent", "combines", "fork"]);
 const NOTE_STATES: Record<string, string[]> = {
   hypothesis: ["open", "supported", "refuted", "needs-replication"],
@@ -777,6 +782,7 @@ function deserializeNode(row: NodeRow): NodeRecord {
     real_stan_total: toFiniteInt(row.real_stan_total),
     real_ess_per_cost: toFiniteNumber(row.real_ess_per_cost),
     real_gate: row.real_gate ?? null,
+    real_gate_by: row.real_gate_by ?? null,
     overhead_ratio: toFiniteNumber(row.overhead_ratio),
     b2_max: toFiniteNumber(row.b2_max),
     dims,
@@ -1328,6 +1334,13 @@ const NODE_DATA_COLUMNS = [
 /** The real-posterior gate result: only a maintainer or the lease holder's verify result writes it. */
 const NODE_ADMIN_COLUMNS = ["real_stan_passed", "real_stan_total", "real_ess_per_cost", "real_gate"] as const;
 type GateColumn = (typeof NODE_ADMIN_COLUMNS)[number];
+/**
+ * nodes.real_gate_by: the handle that posted the stored gate result. The Worker sets it with the
+ * gate fields and clears it with them, never from a payload, so a purge can take back exactly
+ * the results its handle posted, whoever changed the trial's state or reran it since.
+ */
+const GATE_BY = "real_gate_by";
+const GATE_STORED_COLUMNS = [...NODE_ADMIN_COLUMNS, GATE_BY] as const;
 
 /**
  * The gate result fields in a payload, checked: counts are integers with
@@ -1567,6 +1580,7 @@ const opPostNode: Op = async (ctx, payload) => {
           ? serializeJsonField(payload.metrics)
           : null,
     ...Object.fromEntries(NODE_ADMIN_COLUMNS.map((c) => [c, gate.fields[c] ?? null])),
+    [GATE_BY]: NODE_ADMIN_COLUMNS.some((c) => (gate.fields[c] ?? null) !== null) ? principal.handle : null,
     id,
     author: isAdmin ? toNullableString(payload.author) : principal.handle,
     author_tier: isAdmin ? null : principal.role,
@@ -1609,19 +1623,27 @@ const opPostNode: Op = async (ctx, payload) => {
   updates.push("source_sha = COALESCE(excluded.source_sha, nodes.source_sha)", "updated_at = excluded.updated_at");
   // A gate result belongs to what was scored: an author's change to it (allowed only while the
   // trial is unverified and unleased) drops the result, so a new source cannot keep an old pass.
-  if (!isAdmin && changed.length > 0) updates.push(...NODE_ADMIN_COLUMNS.map((c) => `${c} = NULL`));
+  if (!isAdmin && changed.length > 0) updates.push(...GATE_STORED_COLUMNS.map((c) => `${c} = NULL`));
   if (isAdmin) {
     // The same holds for a maintainer's re-post: with another source or lane (the lane picks the
     // judge's kernel in A1 and A4) the trial keeps only the gate fields this post sends.
-    for (const c of NODE_ADMIN_COLUMNS) {
+    for (const c of GATE_STORED_COLUMNS) {
       updates.push(`${c} = CASE WHEN ${SQL_REPOST_SAME_SUBJECT} THEN COALESCE(excluded.${c}, nodes.${c}) ELSE excluded.${c} END`);
     }
     updates.push("author = COALESCE(excluded.author, nodes.author)");
+    // So does a rerun's result: a replicated or disputed trial with another source or lane is
+    // unverified again, and maybeEnqueue below queues it like a new trial (its finished queue
+    // item goes in this batch). A maintainer's own `verified` and a retraction stay.
+    const reopened = `(NOT ${SQL_REPOST_SAME_SUBJECT} AND nodes.state IN (${sqlList(REVIEW_RESULT_STATES)}))`;
+    const state = `CASE WHEN ${reopened} THEN 'unverified' ELSE nodes.state END`;
+    updates.push(...["state_reason", "state_by", "state_at"].map((c) => `${c} = CASE WHEN ${reopened} THEN NULL ELSE nodes.${c} END`));
     if (explicitVerified) {
       updates.push(
         "verified = excluded.verified",
-        "state = CASE WHEN excluded.verified = 1 THEN 'verified' WHEN nodes.state = 'verified' THEN 'unverified' ELSE nodes.state END"
+        `state = CASE WHEN excluded.verified = 1 THEN 'verified' WHEN nodes.state = 'verified' THEN 'unverified' ELSE ${state} END`
       );
+    } else {
+      updates.push(`state = ${state}`);
     }
   }
   // The lock lives in the write itself, for every non-maintainer update: the row is updated
@@ -1655,15 +1677,24 @@ const opPostNode: Op = async (ctx, payload) => {
   const writes: D1PreparedStatement[] = [upsert, stepSelfStmt(db, id)];
   if (isAdmin) {
     // Before the upsert, against the row as stored: a maintainer's new source or lane ends an
-    // active lease, so its holder cannot post a result for the old source or lane on the new one.
+    // active lease, so its holder cannot post a result for the old source or lane on the new one,
+    // and removes the finished queue item of a replicated or disputed trial, whose review the
+    // upsert takes back.
+    const newSubject = "(lane IS NOT ? OR (? IS NOT NULL AND source_sha IS NOT ?))";
     writes.unshift(
       db
         .prepare(
           `UPDATE verify_queue SET status = 'queued', lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = ?
            WHERE node_id = ? AND status = 'leased'
-             AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND (lane IS NOT ? OR (? IS NOT NULL AND source_sha IS NOT ?)))`
+             AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND ${newSubject})`
         )
-        .bind(now, id, id, lane, sourceSha, sourceSha)
+        .bind(now, id, id, lane, sourceSha, sourceSha),
+      db
+        .prepare(
+          `DELETE FROM verify_queue WHERE node_id = ? AND status = 'done'
+             AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND state IN (${sqlList(REVIEW_RESULT_STATES)}) AND ${newSubject})`
+        )
+        .bind(id, id, lane, sourceSha, sourceSha)
     );
   }
   if (sourceSha && sourceBytes) {
@@ -2714,7 +2745,10 @@ const opVerifyResult: Op = async (ctx, args) => {
   // gate id together. It replaces any earlier result, so a missing real_ess_per_cost clears it.
   const gate = parseGateFields(args, true);
   if ("status" in gate) return gate;
-  const gateCols = gate.fields.real_gate !== undefined && gate.fields.real_gate !== null ? NODE_ADMIN_COLUMNS : [];
+  // Posted without one, a result leaves the stored gate result and its poster (real_gate_by) alone.
+  const gateSets: [string, unknown][] = gate.fields.real_gate !== undefined && gate.fields.real_gate !== null
+    ? [...NODE_ADMIN_COLUMNS.map((c): [string, unknown] => [c, gate.fields[c] ?? null]), [GATE_BY, principal.handle]]
+    : [];
 
   const nodeRow = await getNodeRow(db, nodeId);
   if (!nodeRow) return out(404, { error: "not_found" });
@@ -2738,12 +2772,12 @@ const opVerifyResult: Op = async (ctx, args) => {
   const [, done] = await runBatch(db, [
     db
       .prepare(
-        `UPDATE nodes SET state = ?, verified = 0, state_reason = ?, state_by = ?, state_at = ?${gateCols.map((c) => `, ${c} = ?`).join("")}
+        `UPDATE nodes SET state = ?, verified = 0, state_reason = ?, state_by = ?, state_at = ?${gateSets.map(([c]) => `, ${c} = ?`).join("")}
          WHERE id = ? AND state IN (${placeholders(RESULT_WRITABLE_STATES.length)})
            AND EXISTS (SELECT 1 FROM verify_queue WHERE ${leaseOk})`
       )
       .bind(newState, reason.slice(0, LIMITS.reasonChars), principal.handle, now,
-        ...gateCols.map((c) => gate.fields[c] ?? null), nodeId, ...RESULT_WRITABLE_STATES, ...leaseParams),
+        ...gateSets.map(([, v]) => v), nodeId, ...RESULT_WRITABLE_STATES, ...leaseParams),
     db
       .prepare(
         `UPDATE verify_queue SET status = 'done', result = ?, result_json = ?, verifier = ?,
@@ -2909,33 +2943,34 @@ const opAdminHandle: Op = async (ctx, args) => {
           "DELETE FROM sources WHERE lower(uploaded_by) = lower(?) AND sha256 NOT IN (SELECT source_sha FROM nodes WHERE source_sha IS NOT NULL)"
         )
         .bind(handle),
-      // Lease results this handle posted on others' trials are reopened, not trusted. A gate
-      // result on such a trial goes with them (it came with the result, or the trial must be
-      // verified again anyway), so a purged verifier cannot leave a frontier behind.
+      // Lease results this handle posted on others' trials are reopened, not trusted.
       db
         .prepare(
-          `UPDATE nodes SET state = 'unverified', state_reason = NULL, state_by = NULL, state_at = NULL,
-             ${NODE_ADMIN_COLUMNS.map((c) => `${c} = CASE WHEN real_gate IS NULL THEN ${c} END`).join(", ")}
+          `UPDATE nodes SET state = 'unverified', state_reason = NULL, state_by = NULL, state_at = NULL
            WHERE state IN ('replicated', 'disputed', 'needs-replication') AND lower(state_by) = lower(?)`
         )
         .bind(handle),
-      // Its gate result goes too where someone else changed the trial's state since (a
-      // needs-replication flag takes over state_by): verify_queue.verifier still names who posted
-      // the last lease result. A trial a maintainer verified since keeps its result.
-      db
-        .prepare(
-          `UPDATE nodes SET ${NODE_ADMIN_COLUMNS.map((c) => `${c} = NULL`).join(", ")}
-           WHERE real_gate IS NOT NULL AND verified = 0
-             AND id IN (SELECT node_id FROM verify_queue WHERE lower(verifier) = lower(?))`
-        )
-        .bind(handle),
+      // Their queue items are queued again, and so is the item of every trial whose stored gate
+      // result the handle posted (real_gate_by), whoever flagged or reran the trial since: the
+      // next statement clears that result, and a verifier must be able to lease the trial to
+      // run the gate again.
       db
         .prepare(
           `UPDATE verify_queue SET status = 'queued', result = NULL, result_json = NULL, verifier = NULL,
              lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = ?
-           WHERE lower(verifier) = lower(?) OR lower(leased_by) = lower(?)`
+           WHERE lower(verifier) = lower(?) OR lower(leased_by) = lower(?)
+             OR node_id IN (SELECT id FROM nodes WHERE lower(${GATE_BY}) = lower(?) AND verified = 0)`
         )
-        .bind(now, handle, handle),
+        .bind(now, handle, handle, handle),
+      // The gate results the handle posted go, so a purged verifier cannot leave a frontier
+      // behind. Another handle's result stays (a maintainer's for a replacement source, say), and
+      // so does the result on a trial a maintainer verified since.
+      db
+        .prepare(
+          `UPDATE nodes SET ${GATE_STORED_COLUMNS.map((c) => `${c} = NULL`).join(", ")}
+           WHERE lower(${GATE_BY}) = lower(?) AND verified = 0`
+        )
+        .bind(handle),
       ...settleStepsStmts(db),
     ]);
     return out(200, {
@@ -2988,14 +3023,19 @@ const opAdminVerifyNode: Op = async (ctx, payload) => {
     return out(400, { error: "invalid_real_gate", detail: "real_stan_passed must not exceed real_stan_total" });
   }
   const state = verified ? "verified" : (existing.state === "verified" ? "unverified" : existing.state ?? "unverified");
+  const handle = (ctx.principal as AuthPrincipal).handle;
+  // A gate field in the payload makes the stored result the maintainer's; clearing all four clears the name.
+  const gateBy = Object.keys(gate.fields).length === 0
+    ? existing.real_gate_by ?? null
+    : gateValues.some((v) => v !== null) ? handle : null;
   const now = nowIso();
   await runBatch(db, [
     db
       .prepare(
         `UPDATE nodes SET verified = ?, state = ?, state_by = ?, state_at = ?,
-           ${NODE_ADMIN_COLUMNS.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`
+           ${GATE_STORED_COLUMNS.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`
       )
-      .bind(verified, state, (ctx.principal as AuthPrincipal).handle, now, ...gateValues, nodeId),
+      .bind(verified, state, handle, now, ...gateValues, gateBy, nodeId),
     ...settleStepsStmts(db),
   ]);
   if (verified) {

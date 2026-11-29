@@ -7,6 +7,12 @@
 --   * nodes.real_gate: the gate id the trial's real_stan_* result was measured under. Null when
 --     no gate result was posted. Rows with real_stan_* from earlier seeding (seed_from_apin.py)
 --     or an earlier admin verify have no gate id, so they do not qualify.
+--   * nodes.real_gate_by: the handle that posted the stored gate result, a verifier or a
+--     maintainer. The Worker sets it with the gate fields and clears it with them, never from a
+--     payload. A purge of a handle clears the results that handle posted, by this column, so it
+--     does not matter who flagged or reran the trial since, and a maintainer's result for a
+--     replacement source stays. It plays no part in eligibility, so the trigger below and the
+--     BACKFILL do not name it, and no row needs a value: no gate result exists before this file.
 --   * Yardstick-eligible, unchanged from 0005 (idx_nodes_eligible, sqlYardstickEligible in
 --     src/index.ts): graded, speedup > 0, not retracted or disputed, and verified or kept. It
 --     sets lane_stats.yardstick, and the verification queue works on that yardstick. It must not
@@ -37,6 +43,7 @@
 -- The triggers and indexes need no change.
 
 ALTER TABLE nodes ADD COLUMN real_gate TEXT;
+ALTER TABLE nodes ADD COLUMN real_gate_by TEXT;
 
 DROP TRIGGER IF EXISTS nodes_steps_dirty_au;
 

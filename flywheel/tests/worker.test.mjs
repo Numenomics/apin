@@ -3097,6 +3097,14 @@ describe("real-posterior gate (migration 0006)", () => {
       reqJson(env, "POST", `/api/verify/${encodeURIComponent(nodeId)}/result`, body, bearer(token));
     return { env, sqlite, author, v1, v2, post, node, frontier, lease, result };
   }
+  /** The stored flags are what migration 0006's backfill computes from the rows, with no lane left dirty. */
+  function assertFlagsSettled(sqlite) {
+    const flags = () => sqlite.prepare("SELECT id, frontier_step FROM nodes ORDER BY id").all().map((r) => ({ ...r }));
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM lane_stats WHERE steps_dirty = 1").get().n, 0);
+    const stored = flags();
+    sqlite.exec(BACKFILL_SQL);
+    assert.deepEqual(flags(), stored);
+  }
 
   it("names the gate of autoresearch/real_gate.json, and migration 0006's backfill uses that id and model count", () => {
     const gate = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../autoresearch/real_gate.json"), "utf8"));
@@ -3318,6 +3326,120 @@ describe("real-posterior gate (migration 0006)", () => {
     assert.equal(sqlite.prepare("SELECT status FROM verify_queue WHERE node_id = 'A1:g:T1'").get().status, "queued");
     assert.deepEqual([(await node("A1:g:T2")).state, (await node("A1:g:T2")).real_gate, await frontier()], ["verified", REAL_GATE.id, "A1:g:T2"]);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM lane_stats WHERE steps_dirty = 1").get().n, 0);
+  });
+
+  it("a purge clears the gate results its handle posted, whoever reviewed the trial since, and nobody else's", async () => {
+    const { env, sqlite, v1, v2, post, node, frontier, lease, result } = await setup();
+    const flag = (token, id) => reqJson(env, "POST", `/api/nodes/${encodeURIComponent(id)}/state`,
+      { state: "needs-replication", reason: "rerun differs" }, bearer(token));
+    const queue = (id) => ({ ...sqlite.prepare("SELECT status, verifier FROM verify_queue WHERE node_id = ?").get(id) });
+    // T1: v1's pass, a flag, then a maintainer's replacement source with the maintainer's own pass.
+    await post("A1:g:T1", { speedup: 1.2 });
+    const first = await result(v1, "A1:g:T1", { lease_token: await lease(v1, "A1:g:T1"), passed: true, ...GATE_PASS });
+    assert.equal(first.json.node.real_gate_by, "g-verifier-1");
+    await flag(v2, "A1:g:T1");
+    const replaced = await reqJson(env, "POST", "/api/nodes", trial("A1:g:T1", { speedup: 1.2, source: "# a replacement\n" }), ADMIN);
+    assert.deepEqual([replaced.json.node.real_gate, replaced.json.node.real_gate_by], [REAL_GATE.id, "admin"]);
+    assert.deepEqual(queue("A1:g:T1"), { status: "queued", verifier: "g-verifier-1" }); // the queue row still names v1
+    // T2: v1's pass, a flag, then v2 reruns it without the gate: the stored gate result is still v1's.
+    await post("A1:g:T2", { speedup: 1.5 });
+    await result(v1, "A1:g:T2", { lease_token: await lease(v1, "A1:g:T2"), passed: true, ...GATE_PASS });
+    await flag(v2, "A1:g:T2");
+    const again = await result(v2, "A1:g:T2", { lease_token: await lease(v2, "A1:g:T2"), passed: true });
+    assert.deepEqual([again.json.node.state_by, again.json.node.real_gate, again.json.node.real_gate_by],
+      ["g-verifier-2", REAL_GATE.id, "g-verifier-1"]);
+    assert.deepEqual(queue("A1:g:T2"), { status: "done", verifier: "g-verifier-2" });
+    assert.equal(await frontier(), "A1:g:T2");
+    // T3: a maintainer's own gate result on a trial v1 replicated (same source, no state change).
+    await post("A1:g:T3", { speedup: 2 });
+    await result(v1, "A1:g:T3", { lease_token: await lease(v1, "A1:g:T3"), passed: true });
+    const own = await reqJson(env, "POST", "/api/nodes", trial("A1:g:T3", { speedup: 2 }), ADMIN);
+    assert.deepEqual([own.json.node.state, own.json.node.state_by, own.json.node.real_gate_by], ["replicated", "g-verifier-1", "admin"]);
+
+    assert.equal((await reqJson(env, "POST", "/api/admin/handles/g-verifier-1/purge", undefined, ADMIN)).status, 200);
+    // The maintainer's results stay, v1's goes, and v2's rerun stands.
+    const [t1, t2, t3] = [await node("A1:g:T1"), await node("A1:g:T2"), await node("A1:g:T3")];
+    assert.deepEqual([t1.state, t1.real_gate, t1.real_gate_by, t1.frontier_step], ["needs-replication", REAL_GATE.id, "admin", true]);
+    assert.deepEqual([t2.state, t2.state_by, t2.real_gate, t2.real_stan_total, t2.real_gate_by, t2.frontier_step],
+      ["replicated", "g-verifier-2", null, null, null, false]);
+    assert.deepEqual([t3.state, t3.real_gate, t3.real_gate_by, t3.frontier_step], ["unverified", REAL_GATE.id, "admin", true]);
+    assert.equal(await frontier(), "A1:g:T3");
+    assertFlagsSettled(sqlite);
+    // A trial that lost its gate result can be leased again, so another verifier can run the gate.
+    assert.equal(queue("A1:g:T2").status, "queued");
+    const rerun = await result(v2, "A1:g:T2", { lease_token: await lease(v2, "A1:g:T2"), passed: true, ...GATE_PASS });
+    assert.deepEqual([rerun.json.node.real_gate_by, rerun.json.node.frontier_step, await frontier()], ["g-verifier-2", true, "A1:g:T3"]);
+  });
+
+  it("a maintainer's gate edits name the maintainer, and clearing the result clears the name", async () => {
+    const { env, v1, post, node, lease, result } = await setup();
+    const verify = (id, body) => reqJson(env, "POST", `/api/admin/nodes/${encodeURIComponent(id)}/verify`, body, ADMIN);
+    await post("A1:g:T1", { speedup: 1.2 });
+    assert.equal((await node("A1:g:T1")).real_gate_by, null); // an author's real_* fields are ignored
+    await result(v1, "A1:g:T1", { lease_token: await lease(v1, "A1:g:T1"), passed: true, ...GATE_PASS });
+    // Verifying without a gate field keeps the verifier's result and its name.
+    assert.equal((await verify("A1:g:T1", { verified: false })).json.node.real_gate_by, "g-verifier-1");
+    assert.equal((await verify("A1:g:T1", { verified: false, real_stan_passed: 3 })).json.node.real_gate_by, "admin");
+    const cleared = await verify("A1:g:T1", { verified: false, real_gate: null, real_stan_passed: null, real_stan_total: null, real_ess_per_cost: null });
+    assert.deepEqual([cleared.json.node.real_gate, cleared.json.node.real_gate_by], [null, null]);
+    // A payload cannot set the name.
+    const forged = await reqJson(env, "POST", "/api/nodes", trial("A1:g:T2", { speedup: 1.3, source: "# s\n", real_gate_by: "someone" }), ADMIN);
+    assert.equal(forged.json.node.real_gate_by, "admin");
+  });
+
+  it("a maintainer's new source or lane for a reviewed trial reopens its review", async () => {
+    const { env, sqlite, v1, v2, post, node, frontier, lease, result } = await setup();
+    const none = { real_gate: null, real_stan_passed: null, real_stan_total: null };
+    const repost = (id, extra) => reqJson(env, "POST", "/api/nodes", trial(id, { ...none, ...extra }), ADMIN);
+    const queue = (id) => ({ ...(sqlite.prepare("SELECT status, lane, result, verifier FROM verify_queue WHERE node_id = ?").get(id) ?? {}) });
+    const review = (n) => [n.state, n.state_by, n.state_reason, n.real_gate];
+    // Replicated with a gate pass: the review and the pass were of the old source.
+    await post("A1:g:T1", { speedup: 1.2 });
+    await result(v1, "A1:g:T1", { lease_token: await lease(v1, "A1:g:T1"), passed: true, ...GATE_PASS });
+    assert.deepEqual(queue("A1:g:T1"), { status: "done", lane: "A1", result: "pass", verifier: "g-verifier-1" });
+    // The same source and lane: still reviewed.
+    const same = await repost("A1:g:T1", { speedup: 1.2, source: "# A1:g:T1\n", title: "a new title" });
+    assert.deepEqual([same.json.node.state, same.json.node.state_by, same.json.verify_queued], ["replicated", "g-verifier-1", false]);
+    assert.equal(queue("A1:g:T1").status, "done");
+    const changed = await repost("A1:g:T1", { speedup: 1.2, source: "# a different file\n" });
+    assert.deepEqual([...review(changed.json.node), changed.json.verify_queued], ["unverified", null, null, null, true]);
+    assert.deepEqual(queue("A1:g:T1"), { status: "queued", lane: "A1", result: null, verifier: null });
+    assert.equal(await frontier(), null);
+    // The next verifier leases it without a flag and gates the new source.
+    const redo = await result(v2, "A1:g:T1", { lease_token: await lease(v2, "A1:g:T1"), passed: true, ...GATE_PASS });
+    assert.deepEqual([redo.json.node.state, redo.json.node.real_gate_by, await frontier()], ["replicated", "g-verifier-2", "A1:g:T1"]);
+    // Another lane reopens it the same way, and the new queue item is the new lane's.
+    const moved = await repost("A1:g:T1", { speedup: 1.2, lane: "A4" });
+    assert.deepEqual([...review(moved.json.node), moved.json.verify_queued], ["unverified", null, null, null, true]);
+    assert.deepEqual(queue("A1:g:T1"), { status: "queued", lane: "A4", result: null, verifier: null });
+
+    // A failed rerun was of the old source too: the trial is no longer disputed.
+    await post("A1:g:T2", { speedup: 1.5 });
+    await result(v1, "A1:g:T2", { lease_token: await lease(v1, "A1:g:T2"), passed: false });
+    assert.deepEqual([(await node("A1:g:T2")).state, queue("A1:g:T2").status], ["disputed", "done"]);
+    const fixed = await repost("A1:g:T2", { speedup: 1.5, source: "# the file that was meant\n" });
+    assert.deepEqual([fixed.json.node.state, fixed.json.verify_queued, queue("A1:g:T2").status], ["unverified", true, "queued"]);
+    assertFlagsSettled(sqlite); // disputed to unverified makes the trial yardstick-eligible again
+
+    // A reopened trial is queued only when it is eligible: this one is under the bar of a reviewed
+    // trial that passed the gate, so it is unverified and not queued.
+    await result(v1, "A1:g:T2", { lease_token: await lease(v1, "A1:g:T2"), passed: true });
+    await post("A1:g:T3", { speedup: 3 });
+    await result(v1, "A1:g:T3", { lease_token: await lease(v1, "A1:g:T3"), passed: true, ...GATE_PASS });
+    const low = await repost("A1:g:T2", { speedup: 1.5, source: "# once more\n" });
+    assert.deepEqual([low.json.node.state, low.json.verify_queued, queue("A1:g:T2")], ["unverified", false, {}]);
+
+    // A maintainer's own verification is the maintainer's to keep: a new source leaves it verified.
+    await reqJson(env, "POST", `/api/admin/nodes/${encodeURIComponent("A1:g:T3")}/verify`, {}, ADMIN);
+    const kept = await repost("A1:g:T3", { speedup: 3, source: "# verified, then replaced\n" });
+    assert.deepEqual([kept.json.node.state, kept.json.node.verified, kept.json.verify_queued, queue("A1:g:T3").status],
+      ["verified", 1, false, "done"]);
+    // Sent with the new source, `verified` decides the state as before.
+    await post("A1:g:T4", { speedup: 4 });
+    await result(v1, "A1:g:T4", { lease_token: await lease(v1, "A1:g:T4"), passed: true });
+    const stamped = await repost("A1:g:T4", { speedup: 4, source: "# replaced and verified\n", verified: true });
+    assert.deepEqual([stamped.json.node.state, stamped.json.node.state_reason, stamped.json.verify_queued], ["verified", null, false]);
+    assertFlagsSettled(sqlite);
   });
 
   it("migration 0006 on a database built by 0001 to 0005: earlier real_stan scores do not qualify, and every lane loses its steps", async () => {
