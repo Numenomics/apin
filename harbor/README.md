@@ -85,29 +85,27 @@ A file whose class efficiencies are missing or do not match the starting code's 
 
 ### Frozen scores of bench-v0.4.0
 
-The scores, ratios and run times in this section were measured with 16-step chains. The parent regenerates them for the 256-step protocol.
+bench-v0.4.0 changes what efficiency measures, in three steps. Up to bench-v0.3.0 it was the error of late-window chain means from fixed dispersed starts. A chain that stayed at its start kept an ESS of about 0.14 on the banana and on hybrid Rosenbrock, so the score rewarded cheap steps over mixing. It is now the ESS gained by chains that start from exact draws. Up to bench-v0.3.0 the classes were also combined with a power mean ($p = -4$), which followed hybrid Rosenbrock alone. They are now combined with a geometric mean. And a chain is scored over 256 transitions, where it was 16. Speed-ups of the two releases are not comparable.
 
-TODO(parent): numbers
+**Why 256 steps.** Thirteen samplers were run for 1,024 steps per chain and each chain was cut into windows of 16 to 1,024 steps, which gives the grader's quantity at every horizon from one run. The efficiency per step falls as the horizon grows and has not levelled off at 1,024 steps: on hybrid Rosenbrock the 1,024-step value is 7% to 29% of the 16-step value, on the funnel 12% to 48%, on the banana 22% to 79%, while Gaussians, mixtures and Student-t do not change. The speed-up over the starting code moves less, but at 16 steps the largest difference from its 1,024-step value was 29%, at 128 steps 20%, at 256 steps 12% and at 512 steps 12%. 256 is the shortest of these horizons at which every measured speed-up was within the margin of its 1,024-step value. The score remains a measure over a finite horizon. On the hardest targets no affordable horizon reaches the long-run rate.
 
-bench-v0.4.0 changes what efficiency measures, in two steps. Up to bench-v0.3.0 it was the error of late-window chain means from fixed dispersed starts. A chain that stayed at its start kept an ESS of about 0.14 on the banana and on hybrid Rosenbrock, so the score rewarded cheap steps over mixing. It is now the ESS gained by chains that start from exact draws. Up to bench-v0.3.0 the classes were also combined with a power mean ($p = -4$), which followed hybrid Rosenbrock alone. They are now combined with a geometric mean. Speed-ups of the two releases are not comparable.
-
-Scores (`soft_min_eff`) at the standard configuration (dimensions 6 and 20, 8 repeats). The public yardstick is what `apin autoresearch eval` divides by. The other columns are the verifier's denominators on the hidden seeds.
+Scores (`soft_min_eff`) at the standard configuration (dimensions 6 and 20, 8 repeats, 256 steps). The public yardstick is what `apin autoresearch eval` divides by. The other columns are the verifier's denominators on the hidden seeds.
 
 | Lane | Public yardstick (id) | Starting code, hidden | Stan-style reference | reference / start | Frontier | frontier / start |
 |---|---|---|---|---|---|---|
-| A0 | 1.006e-3 (`A0-90a7409f5fa0`) | 9.567e-4 | 2.161e-3 | 2.26 | 2.318e-3 | 2.42 |
-| A1 | 3.741e-3 (`A1-3c00ca45ad09`) | 3.663e-3 | 2.754e-3 | 0.75 | the starting code | - |
-| A2 | 3.398e-3 (`A2-996b27fe73e7`) | 3.326e-3 | 2.161e-3 | 0.65 | the starting code | - |
-| A3 | 3.398e-3 (`A3-8590f94d8d79`) | 3.326e-3 | 2.161e-3 | 0.65 | the starting code | - |
-| A4 | 3.212e-3 (`A4-a1c4be1aa9e9`) | 3.100e-3 | 2.750e-3 | 0.89 | the starting code | - |
+| A0 | 7.707e-4 (`A0-d177e5633eb2`) | 7.429e-4 | 1.493e-3 | 2.01 | 1.423e-3 | 1.91 |
+| A1 | 2.119e-3 (`A1-803c1b161314`) | 1.910e-3 | 1.646e-3 | 0.86 | the starting code | - |
+| A2 | 2.107e-3 (`A2-fe04f2d87f8f`) | 2.323e-3 | 1.493e-3 | 0.64 | the starting code | - |
+| A3 | 2.107e-3 (`A3-ab2e14fc832e`) | 2.323e-3 | 1.493e-3 | 0.64 | the starting code | - |
+| A4 | 2.431e-3 (`A4-7f1a397114c4`) | 2.229e-3 | 1.659e-3 | 0.74 | the starting code | - |
 
-**The frontier rule.** A lane's frontier (`autoresearch/lanes/<LANE>/submission.py`, frozen as `tests/frontier.py`) is its starting code, or a file that passes every check, beats the starting code by `IMPROVEMENT_MARGIN` on the hidden seeds and keeps the [class floor](#the-class-floor) there. `scripts/freeze_harbor_references.py` exits with status 1 when a frontier breaks the rule. The earlier frontiers of A1 to A4 were tuned to the measure of bench-v0.3.0. Under this one they scored 0.64x, 0.92x and 0.63x of their starting code on the hidden seeds (A1, A2, A3), and the A4 frontier got stuck on the banana in 6 dimensions, so these four lanes start again from their starting code. The A0 frontier scores 2.42x here and 2.34x on the public seeds.
+**The frontier rule.** A lane's frontier (`autoresearch/lanes/<LANE>/submission.py`, frozen as `tests/frontier.py`) is its starting code, or a file that passes every check, beats the starting code by `IMPROVEMENT_MARGIN` on the hidden seeds and keeps the [class floor](#the-class-floor) there. `scripts/freeze_harbor_references.py` publishes nothing for a lane whose frontier breaks the rule and exits with status 1. The earlier frontiers of A1 to A4 were tuned to the measure of bench-v0.3.0 and fell behind their starting code under this one, so these four lanes start again from their starting code. The A0 frontier scores 1.91x of its starting code here. Its weakest class is the funnel at 0.70x, above the floor.
 
-**The reference is below the starting code in A1 to A4.** The Stan-style reference scores 0.65x to 0.89x of the starting code there, so every file that beats the starting code by the margin is `solved`, and `improved` cannot occur. In A0 the reference is 2.26x the random-walk starting code. Class by class the A2 reference is 0.44x (Student-t) to 1.04x (hybrid Rosenbrock) of the starting code.
+**The reference is below the starting code in A1 to A4.** The Stan-style reference scores 0.64x to 0.86x of the starting code there, so every file that beats the starting code by the margin is `solved`, and `improved` cannot occur. In A0 the reference is 2.01x the random-walk starting code and above the A0 frontier. Class by class the A2 reference is 0.56x (hybrid Rosenbrock, Student-t) to 0.81x (mixture) of the starting code. The longer horizon did not change this picture: at 16 steps the four ratios were 0.65x to 0.89x.
 
-**The A0 starting code changed.** Its random-walk step is tuned on a warmup chain that has not reached the target. On hybrid Rosenbrock in 20 dimensions the step came out so long on some seeds that none of 768 proposals was accepted, and 4 of 8 copies of the file were invalid as stuck kernels on the hidden seeds. One proposal in four is now ten times shorter. No copy got stuck after the change (see the calibration below).
+**The starting codes pass on both seed sets.** Four of the eight distinct starting-code runs (four codes, since A2 and A3 share theirs, on the public and the hidden seeds) had one failure of a kind that can be chance, and the [targeted check](#confirmation-of-failures-that-can-be-chance) cleared each: a rank test for A0 on the public seeds and for A1 and A2 on the hidden seeds, and on the public seeds the dispersed-start movement gate for A1 on one hybrid Rosenbrock target in 20 dimensions. The A0 random-walk starting code draws one proposal in four at a tenth of its tuned step, so that it does not stand still on a narrow ridge.
 
-One grader run of a single file took 203 s (A0 starting code) to 483 s (A1 reference) while twelve ran in parallel on a shared 24-core machine, and 800 s for the NUTS reference. That is the time of one lane trial and of the verifier's candidate run.
+**Run times.** One grader run of a single file, as one process on a 24-core machine that ran about 23 such processes: 23 minutes for the A0 starting code, 58 to 74 minutes for the starting codes of A1 to A4, 45 minutes for the A0 frontier, and 2 hours for the NUTS reference. A lane trial or a verifier run takes the same work. With `APIN_SUITE_WORKERS=2`, the default, it takes about half that time on two free cores, and less with more workers on a larger host.
 
 ### A/A calibration of repeats and margin
 
