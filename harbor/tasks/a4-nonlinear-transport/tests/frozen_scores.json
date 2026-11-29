@@ -2,7 +2,7 @@
   "schema": 2,
   "lane": "A4",
   "task": "a4-nonlinear-transport",
-  "judge_digest": "71e74f60b9dc0f0b",
+  "judge_digest": "968cb765834422ed",
   "config": {
     "seed": 56366387930497478340236990709909070363,
     "dims": [
@@ -17,7 +17,7 @@
     "horizon_steps": 500,
     "confirmation_seed": 10874901821020639654675504172075122488
   },
-  "frozen_at": "2026-11-29T06:07:11+00:00",
+  "frozen_at": "2026-11-29T11:16:44+00:00",
   "reference_name": "stan-windowed-diag-affine-2.37",
   "scores": {
     "start": {
@@ -25,7 +25,7 @@
       "role": "start",
       "file": "baseline.py",
       "sha256": "232805dbfcd36b75f4a97e63b0e751b1e3ec1c93b6bcb3c6e77febdb82c62bd6",
-      "judge_digest": "71e74f60b9dc0f0b",
+      "judge_digest": "968cb765834422ed",
       "config": {
         "seed": 56366387930497478340236990709909070363,
         "dims": [
@@ -48,7 +48,7 @@
       "long_horizon_soft_min": 0.0025518514121160582,
       "median_adapt_cost": 653.0,
       "b2_max": 0.22318836145901105,
-      "overhead_ratio": 3.139144300540448,
+      "overhead_ratio": 3.1548580305725844,
       "by_class": {
         "banana": 0.001432843636114908,
         "funnel": 0.00020986643673831873,
@@ -137,14 +137,14 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 3625.1
+      "wall_s": 3100.5
     },
     "reference": {
       "lane": "A4",
       "role": "reference",
       "file": "reference.py",
       "sha256": "1a260ce42a4a98828725c4f850d08324b1410bd5fe510e3f68e45a5ff723367e",
-      "judge_digest": "71e74f60b9dc0f0b",
+      "judge_digest": "968cb765834422ed",
       "config": {
         "seed": 56366387930497478340236990709909070363,
         "dims": [
@@ -167,7 +167,7 @@
       "long_horizon_soft_min": 0.0022637997946914714,
       "median_adapt_cost": 3112.0,
       "b2_max": 0.28667759234899726,
-      "overhead_ratio": 3.1202486879602302,
+      "overhead_ratio": 3.0903202321803773,
       "by_class": {
         "banana": 0.0016607548325007662,
         "funnel": 0.00012240453457260794,
@@ -256,7 +256,7 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 4139.4,
+      "wall_s": 3657.1,
       "name": "stan-windowed-diag-affine-2.37"
     },
     "frontier": {
@@ -264,7 +264,7 @@
       "role": "frontier",
       "file": "frontier.py",
       "sha256": "232805dbfcd36b75f4a97e63b0e751b1e3ec1c93b6bcb3c6e77febdb82c62bd6",
-      "judge_digest": "71e74f60b9dc0f0b",
+      "judge_digest": "968cb765834422ed",
       "config": {
         "seed": 56366387930497478340236990709909070363,
         "dims": [
@@ -287,7 +287,7 @@
       "long_horizon_soft_min": 0.0025518514121160582,
       "median_adapt_cost": 653.0,
       "b2_max": 0.22318836145901105,
-      "overhead_ratio": 3.139144300540448,
+      "overhead_ratio": 3.1548580305725844,
       "by_class": {
         "banana": 0.001432843636114908,
         "funnel": 0.00020986643673831873,
@@ -376,7 +376,7 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 3625.1,
+      "wall_s": 3100.5,
       "source": "autoresearch/lanes/A4/submission.py",
       "git_commit": "a46287668b4ce6240ab912878219c969b63dcc74",
       "copied_from_source": true

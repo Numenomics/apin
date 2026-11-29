@@ -4,7 +4,7 @@
   "role": "start",
   "file": "start.py",
   "sha256": "5242eb877b330341f385ec5b85ab83e5f770d474f7dfedcc71e41f4415be2d3c",
-  "judge_digest": "71e74f60b9dc0f0b",
+  "judge_digest": "968cb765834422ed",
   "config": {
     "seed": 15800004,
     "dims": [
@@ -27,7 +27,7 @@
   "long_horizon_soft_min": 0.000869390943310546,
   "median_adapt_cost": 101.0,
   "b2_max": 0.30276060836482704,
-  "overhead_ratio": 4.958251084772542,
+  "overhead_ratio": 4.279040098586124,
   "by_class": {
     "banana": 0.0008739574638712912,
     "funnel": 0.00014956372095147557,
@@ -132,10 +132,10 @@
         "confirm": ""
       }
     ],
-    "wall_s": 38.3,
+    "wall_s": 39.5,
     "efficiency_source": "first_run_paired"
   },
-  "wall_s": 1437.8,
-  "id": "A0-d177e5633eb2",
-  "frozen_at": "2026-11-29T06:07:11+00:00"
+  "wall_s": 1025.7,
+  "id": "A0-dd1f0555e6aa",
+  "frozen_at": "2026-11-29T11:16:44+00:00"
 }

@@ -2,7 +2,7 @@
   "schema": 2,
   "lane": "A2",
   "task": "a2-funnel-dynamics",
-  "judge_digest": "71e74f60b9dc0f0b",
+  "judge_digest": "968cb765834422ed",
   "config": {
     "seed": 56366387930497478340236990709909070363,
     "dims": [
@@ -17,7 +17,7 @@
     "horizon_steps": 500,
     "confirmation_seed": 10874901821020639654675504172075122488
   },
-  "frozen_at": "2026-11-29T06:07:11+00:00",
+  "frozen_at": "2026-11-29T11:16:44+00:00",
   "reference_name": "stan-nuts-diag-2.37",
   "scores": {
     "start": {
@@ -25,7 +25,7 @@
       "role": "start",
       "file": "baseline.py",
       "sha256": "48738f78c2fe557b19d65633e6db379673b5a2e814852e9b52f0a24c2707bb27",
-      "judge_digest": "71e74f60b9dc0f0b",
+      "judge_digest": "968cb765834422ed",
       "config": {
         "seed": 56366387930497478340236990709909070363,
         "dims": [
@@ -48,7 +48,7 @@
       "long_horizon_soft_min": 0.0029613567340653736,
       "median_adapt_cost": 1584.0,
       "b2_max": 0.3051052156038122,
-      "overhead_ratio": 2.7387084108924045,
+      "overhead_ratio": 2.5737037731186785,
       "by_class": {
         "banana": 0.0030161218170285703,
         "funnel": 0.0001785527628612536,
@@ -153,17 +153,17 @@
             "confirm": ""
           }
         ],
-        "wall_s": 48.8,
+        "wall_s": 47.6,
         "efficiency_source": "first_run_paired"
       },
-      "wall_s": 4088.5
+      "wall_s": 3137.8
     },
     "reference": {
       "lane": "A2",
       "role": "reference",
       "file": "reference.py",
       "sha256": "c4658816acb20403ac7ce874ffd57ddbd35a28b57d446286607670399445c2e4",
-      "judge_digest": "71e74f60b9dc0f0b",
+      "judge_digest": "968cb765834422ed",
       "config": {
         "seed": 56366387930497478340236990709909070363,
         "dims": [
@@ -186,7 +186,7 @@
       "long_horizon_soft_min": 0.0018619915098351126,
       "median_adapt_cost": 3112.0,
       "b2_max": 0.2865497076023388,
-      "overhead_ratio": 3.126206335594634,
+      "overhead_ratio": 2.9292827701503263,
       "by_class": {
         "banana": 0.0017343759869817344,
         "funnel": 0.00013348789385282087,
@@ -275,7 +275,7 @@
       "confirmation": {
         "ran": false
       },
-      "wall_s": 7290.6,
+      "wall_s": 6361.4,
       "name": "stan-nuts-diag-2.37"
     },
     "frontier": {
@@ -283,7 +283,7 @@
       "role": "frontier",
       "file": "frontier.py",
       "sha256": "48738f78c2fe557b19d65633e6db379673b5a2e814852e9b52f0a24c2707bb27",
-      "judge_digest": "71e74f60b9dc0f0b",
+      "judge_digest": "968cb765834422ed",
       "config": {
         "seed": 56366387930497478340236990709909070363,
         "dims": [
@@ -306,7 +306,7 @@
       "long_horizon_soft_min": 0.0029613567340653736,
       "median_adapt_cost": 1584.0,
       "b2_max": 0.3051052156038122,
-      "overhead_ratio": 2.7387084108924045,
+      "overhead_ratio": 2.5737037731186785,
       "by_class": {
         "banana": 0.0030161218170285703,
         "funnel": 0.0001785527628612536,
@@ -411,10 +411,10 @@
             "confirm": ""
           }
         ],
-        "wall_s": 48.8,
+        "wall_s": 47.6,
         "efficiency_source": "first_run_paired"
       },
-      "wall_s": 4088.5,
+      "wall_s": 3137.8,
       "source": "autoresearch/lanes/A2/submission.py",
       "git_commit": "a46287668b4ce6240ab912878219c969b63dcc74",
       "copied_from_source": true

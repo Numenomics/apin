@@ -93,11 +93,11 @@ Scores (`soft_min_eff`) at the standard configuration (dimensions 6 and 20, 8 re
 
 | Lane | Public yardstick (id) | Starting code, hidden | Stan-style reference | reference / start | Frontier | frontier / start |
 |---|---|---|---|---|---|---|
-| A0 | 7.707e-4 (`A0-d177e5633eb2`) | 7.429e-4 | 1.493e-3 | 2.01 | 1.423e-3 | 1.91 |
-| A1 | 2.119e-3 (`A1-803c1b161314`) | 1.910e-3 | 1.646e-3 | 0.86 | the starting code | - |
-| A2 | 2.107e-3 (`A2-fe04f2d87f8f`) | 2.323e-3 | 1.493e-3 | 0.64 | the starting code | - |
-| A3 | 2.107e-3 (`A3-ab2e14fc832e`) | 2.323e-3 | 1.493e-3 | 0.64 | the starting code | - |
-| A4 | 2.431e-3 (`A4-7f1a397114c4`) | 2.229e-3 | 1.659e-3 | 0.74 | the starting code | - |
+| A0 | 7.707e-4 (`A0-dd1f0555e6aa`) | 7.429e-4 | 1.493e-3 | 2.01 | 1.423e-3 | 1.91 |
+| A1 | 2.119e-3 (`A1-1a782887727b`) | 1.910e-3 | 1.646e-3 | 0.86 | the starting code | - |
+| A2 | 2.107e-3 (`A2-37fef6db4718`) | 2.323e-3 | 1.493e-3 | 0.64 | the starting code | - |
+| A3 | 2.107e-3 (`A3-5d263206244d`) | 2.323e-3 | 1.493e-3 | 0.64 | the starting code | - |
+| A4 | 2.431e-3 (`A4-54e400934683`) | 2.229e-3 | 1.659e-3 | 0.74 | the starting code | - |
 
 **The frontier rule.** A lane's frontier (`autoresearch/lanes/<LANE>/submission.py`, frozen as `tests/frontier.py`) is its starting code, or a file that passes every check, beats the starting code by `IMPROVEMENT_MARGIN` on the hidden seeds and keeps the [class floor](#the-class-floor) there. `scripts/freeze_harbor_references.py` publishes nothing for a lane whose frontier breaks the rule and exits with status 1. The earlier frontiers of A1 to A4 were tuned to the measure of bench-v0.3.0 and fell behind their starting code under this one, so these four lanes start again from their starting code. The A0 frontier scores 1.91x of its starting code here. Its weakest class is the funnel at 0.70x, above the floor.
 
@@ -109,25 +109,23 @@ Scores (`soft_min_eff`) at the standard configuration (dimensions 6 and 20, 8 re
 
 ### A/A calibration of repeats and margin
 
-The tables and rates in this section were measured with 16-step chains. The parent regenerates them for the 256-step protocol.
+`scripts/calibrate_harbor_noise.py` scored each lane's starting code and 8 copies of it at 8 repeats, with the grader's own rule, targeted check included. Each copy differs only in its random numbers (drawing k extra uniforms at the top of its adapt entry point and, in A0 and A2, of `transition()`). The score at R repeats is the geometric mean of the first R per-repeat scores. Ratio = copy score / starting-code score. A3 has the code of A2 and is not scored again. Results: `harbor/calibration/summary.json` and one JSON per file, each keyed to the judge digest and to the SHA-256 of the scored file.
 
-TODO(parent): numbers
+| Repeats | A0 min to max | A1 min to max | A2 min to max | A4 min to max | Pooled p95 | Pooled max |
+|---|---|---|---|---|---|---|
+| 2 | 1.02 to 1.16 | 0.93 to 1.61 | 0.87 to 1.18 | 0.91 to 1.22 | 1.30 | 1.61 |
+| 4 | 1.00 to 1.06 | 0.87 to 1.25 | 0.92 to 1.12 | 0.80 to 1.16 | 1.20 | 1.25 |
+| 8 | 0.97 to 1.05 | 0.87 to 1.15 | 0.88 to 1.08 | 0.83 to 0.99 | 1.07 | 1.15 |
 
-`scripts/calibrate_harbor_noise.py` scored each lane's starting code and 8 copies of it at 8 repeats. Each copy differs only in its random numbers (drawing k extra uniforms at the top of its adapt entry point and, in A0/A2/A3, of `transition()`). The score at R repeats is the geometric mean of the first R per-repeat scores, which matches what the grader computes. Ratio = copy score / starting-code score. A3 has the same code as A2 and is counted once. Results: `harbor/calibration/summary.json` and one JSON per file, each keyed to the judge digest.
+All eight ratios of a lane share one denominator, so the spread between two files is better read from the scores themselves. At 8 repeats the standard deviation of the log score over a starting code and its copies is 0.028 (A0), 0.081 (A1), 0.063 (A2) and 0.068 (A4). If two files vary independently, their log ratio has that figure times √2: 0.040, 0.115, 0.089 and 0.096. The widest pair of copies of one file is 1.32x apart (A1).
 
-| Repeats | A0 min to max | A1 min to max | A2 = A3 min to max | A4 min to max | Pooled p95 | Pooled max | Copies invalid |
-|---|---|---|---|---|---|---|---|
-| 2 | 0.84 to 1.22 | 0.92 to 1.17 | 0.90 to 1.01 | 0.91 to 1.13 | 1.15 | 1.22 | 1 / 32 |
-| 4 | 0.88 to 1.06 | 0.89 to 1.07 | 0.89 to 0.97 | 0.94 to 1.07 | 1.07 | 1.07 | 2 / 32 |
-| 8 | 0.95 to 1.05 | 0.93 to 1.05 | 0.92 to 0.97 | 0.99 to 1.03 | 1.05 | 1.05 | 9 / 32 |
+**The spread is wider than at 16 steps.** There the four figures per file were 0.036, 0.042, 0.028 and 0.017. Most of the spread now comes from two classes: the standard deviation of the log class efficiency over the copies is 0.19 to 0.26 on the banana in A1, A2 and A4 (0.07 in A0) and 0.07 to 0.19 on hybrid Rosenbrock, against 0.04 to 0.11 on the other four. A chain that has not mixed in 256 steps gives a heavy-tailed estimate of how far its mean is off. In A1 and A4 a copy changes only the random numbers of `adapt()`, so their spread is the effect of the tuning that adaptation happened to find.
 
-All eight ratios of a lane share one denominator, so the spread between two files is better read from the scores themselves. At 8 repeats the standard deviation of the log score over a starting code and its valid copies is 0.036 (A0), 0.042 (A1), 0.028 (A2) and 0.017 (A4). If two files vary independently, their log ratio has that figure times √2: 0.024 to 0.059. On the public seeds (the same script with `--seed 15800004`, results not stored) the same figures are 0.031, 0.034, 0.044 and 0.048 per file, 0.043 to 0.068 per ratio. Two copies of one file can be further apart than either is from the original: the widest pair here is 1.12x (A1, 1.047 over 0.933).
+**`IMPROVEMENT_MARGIN = 1.20`, `REPEATS = 8`.** The margin is the smallest multiple of 0.05 that no copy reached and at which the measured spread gives a copy about one chance in twenty or less of counting as a gain, in every lane. Observed: of the 32 copies one scored 1.154x of its starting code, the next 1.083x, and none reached 1.20x. Projected, for a normal log ratio between two files that both pass: a copy clears 1.15 in 0% (A0), 11% (A1), 6% (A2) and 7% (A4) of comparisons, and 1.20 in 0%, 6%, 2% and 3%. In the same model a real gain of 20% is kept half the time. The lane loop and the verifier use the same number, and so does the Flywheel (`STEP_MARGIN`). The lane loop's tie band for the simplicity rule (2%, `TIE_BAND` in `harness/autoresearch.py`) sits inside the spread: two files within 2% of each other are indistinguishable, so the simpler one is kept. These rates are per comparison. A run that tries many variants on the same public seeds can still keep a lucky one, and the hidden seeds are the check on that.
 
-**`IMPROVEMENT_MARGIN = 1.15`, `REPEATS = 8`.** The margin is the smallest of 1.05, 1.10, 1.15 and 1.20 at which a copy of a starting code counts as a gain over it in fewer than one comparison in twenty, in every lane. Observed: of the 23 valid copies here one scored above 1.05x of its starting code (1.055x) and none reached 1.10x, and the largest of 32 on the public seeds was 1.07x. Projected, for a normal log ratio with the largest standard deviation measured (0.068) between two files that both pass: a copy clears 1.05 in 24% of comparisons, 1.10 in 8% and 1.15 in 2%. In the same model a real gain of 15% is kept half the time, and one of 29% in 19 cases of 20. The lane loop and the verifier use the same number, and so does the Flywheel (`STEP_MARGIN`). The lane loop's tie band for the simplicity rule (2%, `TIE_BAND` in `harness/autoresearch.py`) sits inside the spread: two files within 2% of each other are indistinguishable, so the simpler one is kept. These rates are per comparison. A run that tries many variants on the same public seeds can still keep a lucky one, and the hidden seeds are the check on that.
+**No copy is invalid.** 11 of the 32 copies had a failure of a kind that can be chance in their first pass, on 13 targets, and the targeted check cleared all 13: every one was a rejection by a stationarity test. Seven of the eleven are A4 copies rejected on the same rotated Gaussian in the same suite, which the starting codes of A1 and A2 also failed there at first pass. The copies and those starting codes share the exact starting draws and the rank-reference draws of that target, so this is one unlucky batch counted many times. Under the rule before this one (a second full pass, 16 steps) 9 of 32 copies were rejected at first pass, and the earlier measurement of that rule left 1 of 32 invalid.
 
-Under the power mean of bench-v0.3.0 the same copies spread four times as wide (0.66x to 1.56x in A0, 0.80x to 1.17x in A4, pooled p95 1.34), because that score was the efficiency of two hybrid Rosenbrock targets per repeat.
-
-**Invalid copies.** All 9 are single chance rejections of a stationarity test, and none is a stuck kernel. The three A4 copies fail on the same rotated Gaussian in the same repeat (|z| 4.4 to 4.8 against 4.14). Copies share their starting draws and, in A1 and A4, the judge's momentum draws, so this is one unlucky batch of 48 trajectories counted three times: with 2,000 chains in place of 48 the same three tunings give |z| 1.7 to 2.5 against 3.93. So 9 of 32 files (28%) failed at first pass, in 7 separate events. The tests run at level 0.001 per target and test family, on 104 targets, which bounds the first-pass rate of a valid file at 21% when its tests are independent. The calibration scores without confirmation, so a file with a chance rejection counts as invalid here. The verifier confirms statistical rejections.
+**The class floor can veto a copy.** One of the 32 copies had a class under half of its starting code's: an A1 copy at 0.497x on one class. The floor reads single classes, whose efficiencies spread far more than the score (see above), so a file whose true efficiency on a class equals the starting code's breaks the floor by chance in a few comparisons in a hundred. It still stops what it is for: a class at a third of the starting code's.
 
 ### Confirmation of failures that can be chance
 
