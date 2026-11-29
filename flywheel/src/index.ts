@@ -126,10 +126,12 @@ export const LIMITS = {
  */
 const STEP_MARGIN = 1.20;
 /**
- * The factor the SQL compares with: STEP_MARGIN less a rounding allowance, so 3.264 over 2.72
- * counts (2.72 * 1.2 is 3.2640000000000002 in floats).
+ * The factor every comparison uses: STEP_MARGIN less a rounding allowance, so 3.264 over 2.72
+ * counts (2.72 * 1.2 is 3.2640000000000002 in floats). It is written as this literal here, in
+ * the BACKFILL blocks of migrations 0005 and 0006 and in the tests' reference walk, and always
+ * multiplied with the earlier speedup once, so that all of them draw the line at the same number.
  */
-const STEP_FACTOR = STEP_MARGIN - 1e-12;
+const STEP_FACTOR = 1.199999999999;
 
 /**
  * The real-posterior gate a frontier step must have passed. `id` must equal `id` in

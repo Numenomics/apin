@@ -784,6 +784,7 @@ def test_a_tier1_pass_hands_every_target_its_seed_and_the_configured_steps(monke
 
 # --------------------------------------------------------------------------- real verifier
 
+@pytest.mark.slow  # a full Tier 1 pass at 256 steps: about half an hour
 def test_biased_sampler_is_invalid(verify, tmp_path):
     """examples/samplers/ula_wrong.py (unadjusted Langevin) fails the invariance checks: outcome
     invalid, reward 0. Uses the frozen denominators, so only the candidate is scored."""

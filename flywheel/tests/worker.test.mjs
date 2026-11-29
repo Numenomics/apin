@@ -2246,6 +2246,8 @@ it("exports nothing that stops the Worker from starting", async () => {
 describe("frontier steps (migrations 0005 and 0006)", () => {
   const KEPT = new Set(["keep", "keep_baseline", "keep_simpler"]);
   const MARGIN = 1.20;
+  /** The cutoff as the Worker (STEP_FACTOR) and the BACKFILL blocks write it. */
+  const FACTOR = 1.199999999999;
   const byPosition = (a, b) =>
     a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 
@@ -2280,7 +2282,7 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
       // Only trials on the lane's current yardstick that passed the current gate are compared.
       const eligible = isEligible(r) && passedGate(r) && r.yardstick === current.get(r.lane);
       // At least MARGIN times the latest step, up to rounding (3.264 over 2.72 counts).
-      const step = eligible && (!bar.has(r.lane) || r.speedup >= bar.get(r.lane) * MARGIN * (1 - 1e-12));
+      const step = eligible && (!bar.has(r.lane) || r.speedup >= bar.get(r.lane) * FACTOR);
       if (step) bar.set(r.lane, r.speedup);
       flags[r.id] = [standard ? 1 : 0, step ? 1 : 0];
     }
@@ -2420,6 +2422,24 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     assertConsistent(sqlite, "after the backfill of an upgraded database");
     assert.equal((await post("A1:u:T4", 1.45, 4)).json.node.frontier_step, false);
     assert.equal((await post("A1:u:T5", 1.52, 5)).json.node.frontier_step, true);
+  });
+
+  it("a write, the backfill and the reference walk draw the line at the same number", async () => {
+    const { env, sqlite } = makeEnv();
+    const post = (id, speedup, at) => reqJson(env, "POST", "/api/nodes", trial(id, { speedup, created_at: ts(at) }));
+    assert.ok(FACTOR < MARGIN && MARGIN - FACTOR < 2e-12);
+    const backfills = MIGRATIONS_SQL.filter((sql) => sql.includes("BACKFILL BEGIN"));
+    assert.equal(backfills.length, 2);
+    for (const sql of backfills) assert.ok(sql.includes(`w.speedup * ${FACTOR}`));
+    await post("A1:b:T1", 1, 1);
+    // Just under the cutoff is no step, on the write and after the backfill.
+    assert.equal((await post("A1:b:T2", 1.1999999999989999, 2)).json.node.frontier_step, false);
+    assert.equal((await post("A1:b:T3", FACTOR, 3)).json.node.frontier_step, true);
+    assertConsistent(sqlite, "at the cutoff");
+    const before = stored(sqlite);
+    sqlite.exec(BACKFILL_SQL);
+    assert.deepEqual(stored(sqlite), before);
+    assertConsistent(sqlite, "at the cutoff, after the backfill");
   });
 
   it("stored flags equal a from-scratch walk after any sequence of writes", async () => {
