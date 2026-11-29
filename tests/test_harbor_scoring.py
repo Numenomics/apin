@@ -1,7 +1,7 @@
 """The grader (harness/grade.py) and the Harbor verifier around it (harbor/verify.py): outcome
-rule, frozen denominators and yardsticks, output shape, the confirmation of statistical
-rejections, seeds, the judge digest, isolation of test.sh, and that every generated copy under
-harbor/tasks/ matches its source."""
+rule, class floor, frozen denominators and yardsticks, output shape, the targeted confirmation of
+statistical rejections, seeds, the judge digest, isolation of test.sh, and that every generated
+copy under harbor/tasks/ matches its source."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import autoresearch, grade, judge
+from harness import autoresearch, grade, invariance, judge
 from harness.models import ROOT
 
 TASKS = ROOT / "harbor" / "tasks"
@@ -35,8 +36,10 @@ def verify():
     return _load(ROOT / "harbor" / "verify.py", "apin_harbor_verify_scoring")
 
 
-def _den(sm, valid=True):
-    return {"valid": valid, "soft_min_eff": sm}
+def _den(sm, valid=True, by_class=None):
+    """A denominator score. Its one class has the efficiency `sm`, so two of them keep the class
+    floor exactly when their ratio does."""
+    return {"valid": valid, "soft_min_eff": sm, "by_class": by_class or ({"all": sm} if sm else {})}
 
 
 # ------------------------------------------------------------------------------- outcome rule
@@ -164,8 +167,9 @@ def test_a_frozen_frontier_is_the_starting_code_or_beats_it_by_the_margin(verify
     assert verify.frontier_problem(scores["start"], scores["frontier"]) is None
 
 
-def _den_sha(sha, sm):
-    return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm}
+def _den_sha(sha, sm, by_class=None):
+    return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm,
+            "by_class": by_class or ({"all": sm} if sm else {})}
 
 
 def test_frontier_rule_on_synthetic_scores(verify):
@@ -178,6 +182,55 @@ def test_frontier_rule_on_synthetic_scores(verify):
     # A starting code that fails a check leaves nothing to compare with, the same file included.
     assert "starting code fails" in verify.frontier_problem(_den_sha("a", None), _den_sha("a", None))
     assert "starting code fails" in verify.frontier_problem(_den_sha("a", None), _den_sha("b", 2.0))
+
+
+def test_class_floor_problem_names_the_worst_class_or_what_is_missing():
+    assert grade.CLASS_FLOOR == 0.5
+    start = {"by_class": {"banana": 2e-3, "funnel": 1e-3, "hybrid_rosenbrock": 1e-4}}
+    ok = {"by_class": {"banana": 8e-3, "funnel": 5e-4, "hybrid_rosenbrock": 1e-4}}  # funnel at exactly 0.5x
+    assert grade.class_floor_problem(ok, start) is None and grade.class_floor_problem(start, start) is None
+    low = {"by_class": {"banana": 8e-3, "funnel": 4.9e-4, "hybrid_rosenbrock": 3.4e-5}}
+    assert grade.class_floor_problem(low, start) == (
+        "hybrid_rosenbrock is 0.34x of the starting code, under the 0.5x class floor")
+    for broken in (None, {}, {"by_class": {}}, {"by_class": {"banana": 8e-3, "funnel": 1e-3}},
+                   {"by_class": {**ok["by_class"], "funnel": 0.0}},
+                   {"by_class": {**ok["by_class"], "funnel": float("nan")}},
+                   {"by_class": {**ok["by_class"], "student_t": 1.0}}):
+        assert "class efficiencies are missing" in grade.class_floor_problem(broken, start), broken
+        assert "class efficiencies are missing" in grade.class_floor_problem(ok, broken), broken
+
+
+def test_a_candidate_under_the_class_floor_has_no_gain_whatever_its_speedup(verify):
+    start = _den(1.0, by_class={"easy": 1.0, "hard": 1.0})
+    ref, front = _den(2.0), _den(4.0, by_class={"easy": 4.0, "hard": 4.0})
+    # 3x overall, bought with the hard class: 30x on one class, 0.3x on the other.
+    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={"easy": 30.0, "hard": 0.3})
+    assert r["outcome"] == "no_gain" and r["class_floor"].startswith("hard is 0.30x of the starting code")
+    assert r["start_speedup"] == 3.0 and r["reward"] == r["ref_speedup"] == 1.5  # the raw reference ratio
+    assert r["frontier_speedup"] == 0.75
+    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={"easy": 18.0, "hard": 0.5})
+    assert r["outcome"] == "solved" and "class_floor" not in r
+    # Class efficiencies that cannot be compared break the floor too.
+    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={})
+    assert r["outcome"] == "no_gain" and "missing" in r["class_floor"]
+    # Without the argument the floor is not checked, and a failed candidate stays invalid.
+    assert verify.classify(True, 3.0, start, ref, front)["outcome"] == "solved"
+    r = verify.classify(False, 0.0, start, ref, front, candidate_by_class={"easy": 30.0, "hard": 0.3})
+    assert r["outcome"] == "invalid" and "class_floor" not in r
+
+
+def test_a_frontier_under_the_class_floor_breaks_the_frontier_rule(verify):
+    start = _den_sha("a", 1.0, by_class={"easy": 1.0, "hard": 1.0})
+    assert verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"easy": 18.0, "hard": 0.5})) is None
+    why = verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"easy": 30.0, "hard": 0.3}))
+    assert "class floor" in why and "hard is 0.30x" in why
+    assert "class efficiencies are missing" in verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"easy": 9.0}))
+    # The starting code as its own frontier needs no class efficiencies.
+    assert verify.frontier_problem({"sha256": "a", "valid": True, "soft_min_eff": 1.0},
+                                   {"sha256": "a", "valid": True, "soft_min_eff": 1.0}) is None
+    # Such a frontier is no denominator.
+    r = verify.classify(True, 2.0, start, _den(1.0), _den_sha("b", 3.0, by_class={"easy": 30.0, "hard": 0.3}))
+    assert r["frontier_speedup"] is None and r["gap_closed"] is None
 
 
 def test_a_frontier_that_breaks_the_rule_is_no_denominator(verify):
@@ -208,6 +261,7 @@ def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(
     monkeypatch.setattr(freeze, "ROOT", root)
     monkeypatch.setattr(freeze, "LANES_DIR", lanes_dir)
     monkeypatch.setattr(freeze, "_load_verify", lambda: verify)
+    monkeypatch.setenv(grade.ENV_SUITE_WORKERS, "7")  # the script must leave a set value alone
 
     def fake_score(sm_frontier, sm_start=1.0):
         def score(args):
@@ -215,7 +269,7 @@ def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(
             sm = sm_frontier if Path(path).name in ("submission.py", "frontier.py") else sm_start
             return (lane, path, json.dumps(cfg, sort_keys=True)), {"valid": sm is not None, "tier0_ok": True,
                                                                     "tier1_ok": sm is not None, "soft_min_eff": sm or 0.0,
-                                                                    "wall_s": 0.0}
+                                                                    "by_class": {"all": sm} if sm else {}, "wall_s": 0.0}
         return score
 
     class Inline:  # a pool that runs jobs in this process, so the stub is used
@@ -237,6 +291,7 @@ def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(
     monkeypatch.setattr(freeze, "ProcessPoolExecutor", Inline)
     monkeypatch.setattr(freeze, "_score", fake_score(1.08))
     assert freeze.main(["--lanes", "A2", "--hidden-only"]) == 1
+    assert os.environ[grade.ENV_SUITE_WORKERS] == "7"
     assert "FRONTIER RULE" in capsys.readouterr().err
     assert (tests / "frontier.py").read_text() == "# the frontier published before\n"
     assert not (tests / "frozen_scores.json").exists()
@@ -462,22 +517,43 @@ def _fake_res(verify, effs, reasons):
 
 
 REJECT = "invariance rejected on z0_sq: |z|=4.1 > 3.9 (b2_max=0.3)"
+RANKS = "rank test rejected on z0_sq:rank_loc: |z|=3.4 > 3.1"
 STUCK = "stuck/identity kernel: late mean latent step 0 < 0.001"
+
+
+class _Check:
+    """What the targeted check reads of an InvarianceResult."""
+
+    def __init__(self, reason: str = ""):
+        self.passed, self.reason = not reason, reason
 
 
 @pytest.fixture
 def judge_stub(verify, monkeypatch):
-    """Replace Tier 0 and Tier 1 with scripted results keyed by seed; records the Tier 1 calls."""
-    script: dict = {}
+    """Replace Tier 0, Tier 1 and the targeted check with scripted results. `script[seed]` is the
+    Tier 1 result on that seed. `script["confirm"]` maps (repeat, index) to the reason the
+    targeted check of that target fails with. A target that is not named passes it. Returns the
+    script, the seeds of the Tier 1 passes and the targeted calls as (target, slot, keywords)."""
+    script: dict = {"confirm": {}}
     calls: list[int] = []
+    checks: list[tuple] = []
     monkeypatch.setattr(grade, "eval_tier0", lambda *a, **k: (True, {"stage": "passed"}))
 
     def tier1(path, lane, cfg, seed):
         calls.append(seed)
-        return _fake_res(verify, *script[seed])
+        res, suites = _fake_res(verify, *script[seed])
+        script["suites"] = suites
+        return res, suites
+
+    def check(target, submission, **kw):
+        slot = next((r, i) for r, (_, suite) in enumerate(script["suites"])
+                    for i, t in enumerate(suite) if t is target)  # the same object, not a rebuilt one
+        checks.append((target, slot, kw))
+        return _Check(script["confirm"].get(slot, ""))
 
     monkeypatch.setattr(grade, "tier1", tier1)
-    return script, calls
+    monkeypatch.setattr(invariance, "check_target_invariance", check)
+    return script, calls, checks
 
 
 def _cfg(verify):
@@ -488,94 +564,187 @@ GOOD = ([[1e-3, 2e-3, 3e-3], [1e-3, 2e-3, 3e-3]], [["", "", ""], ["", "", ""]])
 
 
 def test_statistical_rejection_confirmed_as_chance_keeps_first_run_numbers(verify, judge_stub, tmp_path):
-    script, calls = judge_stub
+    script, calls, checks = judge_stub
     cfg = _cfg(verify)
     first = ([[1e-3, 2e-3, 3e-3], [2e-3, 2e-3, 3e-3]], [["", REJECT, ""], ["", "", ""]])
     script[cfg["seed"]] = first
-    script[cfg["confirmation_seed"]] = ([[9e-3, 9e-3, 9e-3]] * 2, GOOD[1])
     tmp_path.joinpath("s.py").write_text("x = 1\n")
     r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
-    assert calls == [cfg["seed"], cfg["confirmation_seed"]]
+    assert calls == [cfg["seed"]]  # one Tier 1 pass: the confirmation is not a second one
+    assert [slot for _, slot, _ in checks] == [(0, 1)]  # only the rejected target is checked
     assert r["valid"] and r["tier1_ok"] and r["failed_targets"] == []
     c = r["confirmation"]
-    assert c["ran"] and c["passed"] and c["seed"] == cfg["confirmation_seed"]
-    assert c["efficiency_source"] == "first_run_paired" and "banana" not in str(c["failed_targets"])
+    assert c["ran"] and c["passed"] and c["seed"] == cfg["confirmation_seed"] and c["wall_s"] >= 0
+    assert c["efficiency_source"] == "first_run_paired" and c["failed_targets"] == []
     assert "funnel" in c["failed_targets_first_run"][0]
+    assert c["targets"] == [{"repeat": 0, "index": 1, "family": "funnel", "dim": 6, "rotated": True,
+                             "first": REJECT, "confirm": ""}]
     res, suites = _fake_res(verify, *first)
     assert r["soft_min_eff"] == pytest.approx(grade.scores_from_targets(res, suites)["soft_min_eff"])
-    assert r["soft_min_eff"] < 9e-3  # not the confirmation run's numbers
 
 
-def test_confirmed_rejection_is_invalid(verify, judge_stub, tmp_path):
-    script, _calls = judge_stub
+def test_the_targeted_check_reruns_the_same_target_and_tuning_on_new_chains(verify, judge_stub, tmp_path):
+    script, _calls, checks = judge_stub
     cfg = _cfg(verify)
-    bad = (GOOD[0], [["", REJECT, ""], ["", "", ""]])
-    script[cfg["seed"]] = bad
-    script[cfg["confirmation_seed"]] = (GOOD[0], [["", "", ""], [REJECT, "", ""]])
+    script[cfg["seed"]] = (GOOD[0], [["", REJECT, ""], ["", "", RANKS + "; " + REJECT]])
     tmp_path.joinpath("s.py").write_text("x = 1\n")
     r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
-    assert not r["valid"] and r["confirmation"]["ran"] and not r["confirmation"]["passed"]
-    assert str(cfg["confirmation_seed"]) in r["error"] and "gaussian_illcond" in r["error"]
+    assert r["valid"] and [slot for _, slot, _ in checks] == [(0, 1), (1, 2)]
+    assert (grade.CONFIRM_CHAINS, grade.CONFIRM_ALPHA) == (192, 0.01)
+    for target, (rep, idx), kw in checks:
+        assert target is script["suites"][rep][1][idx]
+        assert kw["n_chains"] == 192 and kw["alpha"] == 0.01 and kw["n_dispersed"] == 24
+        assert kw["k_steps"] == cfg["k_steps"] == 256 and kw["dispersed_steps"] == cfg["dispersed_steps"] == 16
+        assert kw["adapt_draws"] == cfg["adapt_draws"] and kw["horizon_steps"] == cfg["horizon_steps"]
+        assert kw["lane"] == "A2" and kw["isolated"] is True
+        # The tuning is that of the first run, and the chains are new.
+        assert kw["adapt_seed"] == cfg["seed"] + rep * 7919 + 1000 + 100 * idx
+        assert kw["seed"] == cfg["confirmation_seed"] + rep * 7919 + 1000 + 100 * idx
+        assert kw["seed"] != kw["adapt_seed"]
+    assert [(t["repeat"], t["index"], t["family"]) for t in r["confirmation"]["targets"]] == [
+        (0, 1, "funnel"), (1, 2, "banana")]
+
+
+@pytest.mark.parametrize("why", [REJECT, STUCK, "transition() failed: more than 19200.0 s"])
+def test_confirmed_rejection_is_invalid(verify, judge_stub, tmp_path, why):
+    """Any failure of the targeted check keeps the file invalid, statistical or not."""
+    script, calls, checks = judge_stub
+    cfg = _cfg(verify)
+    script[cfg["seed"]] = (GOOD[0], [["", REJECT, RANKS], ["", "", ""]])
+    script["confirm"][(0, 2)] = why
+    tmp_path.joinpath("s.py").write_text("x = 1\n")
+    r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
+    assert calls == [cfg["seed"]] and len(checks) == 2  # every rejected target is checked
+    c = r["confirmation"]
+    assert not r["valid"] and not r["tier1_ok"] and c["ran"] and not c["passed"]
+    assert c["failed_targets"] == r["failed_targets"] == [f"banana(d=6, rot=True): {why}"]
+    assert [t["confirm"] for t in c["targets"]] == ["", why] and len(c["failed_targets_first_run"]) == 2
+    assert str(cfg["confirmation_seed"]) in r["error"] and "banana" in r["error"] and "funnel" not in r["error"]
     assert r["soft_min_eff"] == 0.0 and r["per_repeat_soft_min"][0] == 0.0 and r["per_repeat_soft_min"][1] > 0
 
 
 @pytest.mark.parametrize("reasons", [
     [["", STUCK, ""], ["", "", ""]],                       # stuck kernel: not a statistical test
     [["", REJECT, STUCK], ["", "", ""]],                   # mixed
+    [["", REJECT + "; " + STUCK, ""], ["", "", ""]],      # two failed gates of one target
     [["adapt() failed: BudgetExceeded: more than 300.0 s", "", ""], ["", "", ""]],  # timeout
     [["", "", ""], ["adapt cost 300000 exceeded cap 204800", "", ""]],
 ])
 def test_non_statistical_failures_are_invalid_at_once(verify, judge_stub, tmp_path, reasons):
-    script, calls = judge_stub
+    script, calls, checks = judge_stub
     cfg = _cfg(verify)
     script[cfg["seed"]] = (GOOD[0], reasons)
     tmp_path.joinpath("s.py").write_text("x = 1\n")
     r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
-    assert not r["valid"] and calls == [cfg["seed"]] and not r["confirmation"]["ran"]
+    assert not r["valid"] and calls == [cfg["seed"]] and checks == []
+    assert not r["confirmation"]["ran"] and "not a statistical rejection" in r["confirmation"]["reason"]
+
+
+def test_no_confirmation_when_it_is_disabled_or_has_no_seed(verify, judge_stub, tmp_path):
+    script, _calls, checks = judge_stub
+    tmp_path.joinpath("s.py").write_text("x = 1\n")
+    for cfg, kw in ((_cfg(verify), {"confirm": False}),
+                    (verify.scoring_config(repeats=2, confirmation_seed=None), {})):
+        script[cfg["seed"]] = (GOOD[0], [["", REJECT, ""], ["", "", ""]])
+        r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w", **kw)
+        assert not r["valid"] and checks == [] and not r["confirmation"]["ran"]
 
 
 def test_tier0_failure_gets_no_tier1_and_no_confirmation(verify, judge_stub, tmp_path, monkeypatch):
-    _script, calls = judge_stub
+    _script, calls, checks = judge_stub
     monkeypatch.setattr(grade, "eval_tier0",
                         lambda *a, **k: (False, {"stage": "invariance_smoke", "error": "rejected"}))
     tmp_path.joinpath("s.py").write_text("x = 1\n")
     r = grade.score_file(tmp_path / "s.py", "A2", _cfg(verify), tmp_path / "w")
-    assert not r["valid"] and calls == [] and r["confirmation"] == {"ran": False}
+    assert not r["valid"] and calls == [] and checks == [] and r["confirmation"] == {"ran": False}
     assert not grade.score_file(tmp_path / "missing.py", "A2", _cfg(verify), tmp_path / "w")["valid"]
 
 
 def test_no_ratio_when_the_first_run_has_no_usable_numbers(verify, judge_stub, tmp_path):
-    script, _calls = judge_stub
+    script, _calls, checks = judge_stub
     cfg = _cfg(verify)
     script[cfg["seed"]] = ([[1e-3, 0.0, 3e-3], [1e-3, 2e-3, 3e-3]], [["", REJECT, ""], ["", "", ""]])
-    script[cfg["confirmation_seed"]] = ([[4e-3, 4e-3, 4e-3]] * 2, GOOD[1])
     tmp_path.joinpath("s.py").write_text("x = 1\n")
     r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
-    # A score from the confirmation seed is never divided by primary-seed denominators.
-    assert r["valid"] and r["unpaired"] and r["confirmation"]["efficiency_source"] == "none"
+    # The targeted check measures no score, so a first run without one leaves none.
+    assert len(checks) == 1 and r["valid"] and r["unpaired"] and r["confirmation"]["efficiency_source"] == "none"
     # No efficiency survives, so the file cannot serve as a denominator either, live or frozen.
     assert r["soft_min_eff"] == 0.0 and verify.classify(True, 1.0, r, r)["outcome"] == "unscorable"
 
 
+def _family_score(sm: float) -> dict:
+    """A passing score with the classes of `_fake_res`."""
+    return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": sm,
+            "by_class": {f: sm for f in _FAMILIES}, "per_repeat_soft_min": [sm, sm], "wall_s": 0.1}
+
+
 def test_confirmed_pass_in_the_verifier_output(verify, judge_stub, tmp_path, monkeypatch):
-    script, _calls = judge_stub
+    script, _calls, _checks = judge_stub
     cfg = verify.scoring_config()
     script[cfg["seed"]] = ([[3e-4, 3e-4, 3e-4]] * cfg["repeats"], [["", REJECT, ""]] + [["", "", ""]] * (cfg["repeats"] - 1))
-    script[cfg["confirmation_seed"]] = ([[3e-4, 3e-4, 3e-4]] * cfg["repeats"], [["", "", ""]] * cfg["repeats"])
     tests = _tests_dir(tmp_path, "a2-funnel-dynamics")
     real = grade.score_file
+    dens = {"baseline.py": 1e-4, "reference.py": 2e-4, "frontier.py": 4e-4}
     monkeypatch.setattr(grade, "score_file", lambda path, lane, cfg, work_dir, **k: (
         real(path, lane, cfg, work_dir, **k) if Path(path).name == "submission.py"
-        else _stub_score({"baseline.py": 1e-4, "reference.py": 2e-4, "frontier.py": 4e-4})(path, lane, cfg, work_dir)))
+        else _family_score(dens[Path(path).name])))
     sub = tmp_path / "cand.py"
     sub.write_text("x = 1\n")
     assert verify.verify_optimize("A2", sub, tmp_path / "out", tests_dir=tests) == 0
     reward = json.loads((tmp_path / "out" / "reward.json").read_text())
     details = json.loads((tmp_path / "out" / "details.json").read_text())
     assert reward["confirmed"] == 1 and reward["passed"] == 1 and details["outcome"] == "solved"
+    assert "class_floor" not in details
     c = details["confirmation"]
     assert c["ran"] and c["passed"] and c["seed"] == verify.HIDDEN_CONFIRMATION_SEED and c["failed_targets_first_run"]
+    assert c["targets"][0]["family"] == "funnel" and c["targets"][0]["confirm"] == ""
     assert reward["start_speedup"] == pytest.approx(3.0, rel=1e-4)
+
+
+def test_a_candidate_under_the_class_floor_in_the_verifier_output(verify, tmp_path, monkeypatch):
+    """3x the starting code overall, with one class at 0.3x of it: no gain, and the reward is
+    still the reference ratio."""
+    tests = _tests_dir(tmp_path, "a2-funnel-dynamics")
+    dens = {"baseline.py": 1e-4, "reference.py": 2e-4, "frontier.py": 4e-4}
+
+    def score(path, lane, cfg, work_dir, **k):
+        if Path(path).name != "submission.py":
+            return _family_score(dens[Path(path).name])
+        return {**_family_score(3e-4), "by_class": {"gaussian_illcond": 3e-3, "funnel": 3e-4, "banana": 3e-5}}
+
+    monkeypatch.setattr(grade, "score_file", score)
+    sub = tmp_path / "cand.py"
+    sub.write_text("x = 1\n")
+    assert verify.verify_optimize("A2", sub, tmp_path / "out", tests_dir=tests) == 0
+    reward = json.loads((tmp_path / "out" / "reward.json").read_text())
+    details = json.loads((tmp_path / "out" / "details.json").read_text())
+    assert details["outcome"] == "no_gain" and reward["solved"] == 0 and reward["improved"] == 0
+    assert details["class_floor"] == "banana is 0.30x of the starting code, under the 0.5x class floor"
+    assert reward["start_speedup"] == 3.0 and reward["reward"] == reward["ref_speedup"] == 1.5 and reward["passed"] == 1
+
+
+def test_a_tier1_pass_hands_every_target_its_seed_and_the_configured_steps(monkeypatch, tmp_path):
+    """`grade.target_seed` is the evaluation seed of a slot, and the targeted confirmation relies
+    on it. A Tier 1 pass must use the same derivation, and it must pass on both step counts."""
+    cfg = grade.config(dims=(4,), repeats=3, n_chains=20, k_steps=12, dispersed_steps=5, adapt_draws=30)
+    seen = []
+
+    def check(target, submission, **kw):
+        seen.append((target, kw))
+        return invariance.InvarianceResult(
+            target.family, target.rotated, True, True, True, 1.0, 4.0, 0.01, 1e-3, 0.5, 100.0, 1.0,
+            short_horizon_eff=1e-3, long_horizon_eff=2e-3, dual_horizon_eff=1.4e-3)
+
+    monkeypatch.setattr(invariance, "check_target_invariance", check)
+    monkeypatch.setenv(grade.ENV_SUITE_WORKERS, "1")  # in this process, so the stub records the calls
+    res, suites = grade.tier1(tmp_path / "s.py", "A2", cfg, 5000)
+    assert res["passed"] and [rseed for rseed, _ in suites] == [grade.suite_seed(5000, r) for r in range(3)]
+    slots = [(r, i, t) for r, (_, suite) in enumerate(suites) for i, t in enumerate(suite)]
+    assert len(seen) == len(slots) == 3 * 8
+    for (r, i, tgt), (target, kw) in zip(slots, seen, strict=True):
+        assert target is tgt and kw["seed"] == grade.target_seed(5000, r, i) == 5000 + 7919 * r + 1000 + 100 * i
+        assert kw["k_steps"] == 12 and kw["dispersed_steps"] == 5 and kw["n_chains"] == 20
+        assert "adapt_seed" not in kw  # a first run adapts on its own evaluation seed
 
 
 # --------------------------------------------------------------------------- real verifier
@@ -583,6 +752,12 @@ def test_confirmed_pass_in_the_verifier_output(verify, judge_stub, tmp_path, mon
 def test_biased_sampler_is_invalid(verify, tmp_path):
     """examples/samplers/ula_wrong.py (unadjusted Langevin) fails the invariance checks: outcome
     invalid, reward 0. Uses the frozen denominators, so only the candidate is scored."""
+    tests = TASKS / "a0-ground-up" / "tests"
+    frozen, cfg, digest = verify.load_frozen(tests).get("scores") or {}, verify.scoring_config(), judge.judge_digest()
+    stale = [role for role, name in verify.DENOMINATOR_FILES.items()
+             if not grade.frozen_match(frozen.get(role), "A0", role, grade.sha256(tests / name), cfg, digest)]
+    # With a stale freeze the verifier would score these files live, which takes hours.
+    assert not stale, f"stale frozen scores for {stale}: run scripts/freeze_harbor_references.py first"
     out = tmp_path / "out"
     r = subprocess.run(
         [sys.executable, "-I", str(TASKS / "a0-ground-up" / "tests" / "verify.py"), "optimize", "--lane", "A0",

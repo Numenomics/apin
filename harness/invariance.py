@@ -12,9 +12,9 @@ Implements Council Rulings B2, B3, and D3:
       * Gandy-Scott exact-draw rank uniformity (location + spread, including hot walkers),
       * simulation-calibrated omnibus threshold against exact draws (prevents rare-indicator
         over-rejection such as Neal's funnel neck `v < -6` at small batch sizes).
-  - Always pairs exact-draw invariance with a dedicated dispersed-start mixing pass that
-    verifies late-step latent displacement (`s >= k_steps // 2`, killing step-0-nudge and
-    identity kernels).
+  - Always pairs exact-draw invariance with a dedicated dispersed-start mixing pass of
+    `dispersed_steps` transitions that verifies late-step latent displacement
+    (`s >= dispersed_steps // 2`, killing step-0-nudge and identity kernels).
   - Measures efficiency on the exact-start chains as the ESS they gained (`ess_gain`) per
     unit cost, with `adapt_counter` billed into `cost_per_chain`. A chain that does not move
     gains nothing, so it scores 0 however cheap it is.
@@ -490,6 +490,26 @@ def ess_gain(err: np.ndarray) -> float:
     return min(k, within / between) if between > 0.0 else k
 
 
+# Wall limit of adapt() and, per 48 x 16 exact-start or 24 x 16 dispersed transitions, of a phase.
+PHASE_SECONDS = 300.0
+
+
+def early_read_steps(n_chains: int, k_steps: int) -> list[int]:
+    """The step after which the earlier stationarity read takes each chain: its 0-based index,
+    always the end of an odd number of steps and never the last step. Empty when `k_steps` has
+    no such step.
+
+    The reads are stratified: chain c takes the odd step at position
+    floor((c + 0.5) * m / n_chains) of the m odd steps, so the chains cover the whole chain
+    length evenly whatever m is. Taking the odd steps in turn (c mod m) would stop at step
+    2 * n_chains - 1 once m exceeds n_chains: 48 chains of 256 steps would never be read past
+    step 95."""
+    odd_steps = list(range(0, k_steps - 1, 2))
+    if not odd_steps:
+        return []
+    return [odd_steps[int((c + 0.5) * len(odd_steps) / n_chains)] for c in range(n_chains)]
+
+
 def check_target_invariance(
     target: AnalyticTarget,
     submission: Path | str | tuple[Callable, Callable],
@@ -507,6 +527,8 @@ def check_target_invariance(
     n_dispersed: int | None = None,
     check_ranks: bool = True,
     horizon_steps: int = 500,
+    dispersed_steps: int | None = None,
+    adapt_seed: int | None = None,
 ) -> InvarianceResult:
     """Run adapt() once, freeze tuning, then run:
       1. Exact-draw joint invariance: `n_chains` independent starts drawn from
@@ -514,24 +536,38 @@ def check_target_invariance(
          across all cold walkers, declared `aux_spec` marginals & independence, inter-walker
          independence, and Gandy-Scott exact-draw rank uniformity. The tests run twice, each
          at half of `alpha`: on the states after the last step, and on the states after an
-         odd earlier step (`early_step`).
+         odd earlier step (`early_step`, spread over all odd steps of the chain).
       2. Dispersed-start mixing: `n_dispersed` independent starts from
-         `target.dispersed_starts()`, verifying late-step movement (`s >= k_steps // 2`).
+         `target.dispersed_starts()`, run for `dispersed_steps` transitions (default: `k_steps`),
+         verifying late-step movement (`s >= dispersed_steps // 2`). This phase is a gate only.
       3. Efficiency: `min_f ess_gain(f) / cost_per_chain` over `target.efficiency_errors()` on
          the exact-start chains of step 1, with `adapt_counter` billed.
+
+    `seed` sets the exact starts, the dispersed starts and every transition's random numbers.
+    adapt() draws from a stream of its own, keyed by `adapt_seed` (default: `seed`). A caller
+    that passes the `adapt_seed` of an earlier call gets the same tuning on new chains
+    (harness/grade.py::confirm_targets).
     """
     use_ipc = isolated and isinstance(submission, (str, Path))
     rng = np.random.default_rng(seed)
+    # adapt() has its own stream. Seeded like `rng`, its first draws would be the numbers that
+    # also make the exact starts.
+    adapt_key = [int(seed if adapt_seed is None else adapt_seed), 101]
     n_disp = int(n_dispersed if n_dispersed is not None else max(24, n_chains // 2))
+    disp_steps = int(k_steps if dispersed_steps is None else dispersed_steps)
+    # The wall limits were sized for 48 x 16 exact-start and 24 x 16 dispersed transitions. Each
+    # phase keeps that allowance per transition when it runs more of them.
+    inv_seconds = PHASE_SECONDS * max(1.0, n_chains * k_steps / (48 * 16))
+    disp_seconds = PHASE_SECONDS * max(1.0, n_disp * disp_steps / (24 * 16))
 
     # 1. Adapt once and freeze tuning
-    adapt_counter = Counter(target, max_evaluations=10**7, max_seconds=300.0, capabilities=capabilities)
-    adapt_budget = Budget(1, adapt_draws, 10**7, 300.0)
+    adapt_counter = Counter(target, max_evaluations=10**7, max_seconds=PHASE_SECONDS, capabilities=capabilities)
+    adapt_budget = Budget(1, adapt_draws, 10**7, PHASE_SECONDS)
     t_adapt0 = logdensity._now()
     if use_ipc:
         try:
             tuning, pos0_2d, aux0, is_1d, betas, aux_spec, tuning_sha = ipc.run_isolated_adapt(
-                adapt_counter, Path(submission), adapt_budget, seed, lane=lane, seed_seq=[seed],
+                adapt_counter, Path(submission), adapt_budget, seed, lane=lane, seed_seq=adapt_key,
             )
             walkers = pos0_2d.shape[0]
         except Exception as e:
@@ -545,7 +581,7 @@ def check_target_invariance(
         else:
             adapt_fn, transition_fn = _resolve_submission(submission)
         try:
-            raw = adapt_fn(adapt_counter.oracle(), adapt_budget, np.random.default_rng(seed))
+            raw = adapt_fn(adapt_counter.oracle(), adapt_budget, np.random.default_rng(adapt_key))
         except Exception as e:
             return InvarianceResult(
                 target.family, target.rotated, False, False, False, math.inf, 0.0,
@@ -584,24 +620,25 @@ def check_target_invariance(
             disp_starts[:, w, :] = target.exact_tempered_draws(n_disp, b, rng)
 
     # 2. Run Phase A (exact-draw invariance) & Phase B (dispersed-start mixing) in a clean post-adapt worker
-    inv_counter = Counter(target, max_evaluations=10**8, max_seconds=300.0, capabilities=capabilities)
-    disp_counter = Counter(target, max_evaluations=10**8, max_seconds=300.0, capabilities=capabilities)
+    # The evaluation limit of 10**8 is far above any run here: 192 chains x 256 steps of a
+    # sampler that spends 1,023 gradients on every step (a NUTS tree of depth 10) make 5.0e7.
+    inv_counter = Counter(target, max_evaluations=10**8, max_seconds=inv_seconds, capabilities=capabilities)
+    disp_counter = Counter(target, max_evaluations=10**8, max_seconds=disp_seconds, capabilities=capabilities)
 
     final_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
     final_aux: list[Any] = []
     # Efficiency scores every step, so every step must be stationary, not only the last. The
-    # tests therefore also read each chain once before the end: after step 1, 3, 5, ... in turn
-    # over the chains. A kernel that leaves the target and is back by the last step
-    # (x -> T x -> x, or a slow rotation) is away at some of those steps, and the chains read
-    # there show it when it is far enough away for 48 chains to tell (RULINGS.md R-012).
-    odd_steps = list(range(0, k_steps - 1, 2))  # 0-based: after an odd number of steps
-    early_step = [odd_steps[c % len(odd_steps)] for c in range(n_chains)] if odd_steps else []
+    # tests therefore also read each chain once before the end, after an odd number of steps.
+    # A kernel that leaves the target and is back by the last step (x -> T x -> x, or a slow
+    # rotation) is away at some of those steps, and the chains read there show it when it is
+    # far enough away for 48 chains to tell (RULINGS.md R-012).
+    early_step = early_read_steps(n_chains, k_steps)
     early_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
     early_aux: list[Any] = []
     # Latent positions of every walker after every step of the exact-start chains.
     exact_latent = np.empty((n_chains, k_steps, walkers, target.dim), dtype=float)
 
-    half_start = max(0, k_steps // 2)
+    half_start = max(0, disp_steps // 2)
     late_displacements: list[float] = []
 
     t_trans0 = logdensity._now()
@@ -626,11 +663,12 @@ def check_target_invariance(
 
                 # Switch parent counter to disp_counter for Phase B (same frozen post-adapt worker)
                 sess.counter = disp_counter
+                disp_counter.t0 = logdensity._now()  # its limit covers Phase B alone
                 for c in range(n_disp):
                     pos = disp_starts[c].copy()
                     aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
                     prev_z = target.to_latent(pos[cold_idx[0]])
-                    for s in range(k_steps):
+                    for s in range(disp_steps):
                         pos, aux = sess.step(pos, aux, [seed, 20, c, s])
                         cur_z = target.to_latent(pos[cold_idx[0]])
                         if s >= half_start:
@@ -660,11 +698,12 @@ def check_target_invariance(
                 final_aux.append(aux)
 
             disp_oracle = disp_counter.oracle()
+            disp_counter.t0 = logdensity._now()  # its limit covers Phase B alone
             for c in range(n_disp):
                 pos = disp_starts[c].copy()
                 aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
                 prev_z = target.to_latent(pos[cold_idx[0]])
-                for s in range(k_steps):
+                for s in range(disp_steps):
                     disp_counter.reset_step()
                     arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
                     raw_next = transition_fn(tuning, arg, disp_oracle, np.random.default_rng([seed, 20, c, s]))
@@ -828,8 +867,8 @@ def check_target_invariance(
 
     passed = invariance_ok and mixing_ok and adapt_cap_ok
     # Every gate that failed is named, joined by "; ". A caller that treats statistical rejections
-    # differently (harbor/verify.py reruns them on a second seed) must be able to see that the same
-    # target also got stuck or blew the adaptation budget.
+    # differently (harness/grade.py checks such a target again on new chains) must be able to see
+    # that the same target also got stuck or blew the adaptation budget.
     failures = []
     if not omnibus_ok:
         failures.append(f"invariance rejected on {worst_fn}{worst_where}: |z|={max_z:.2f} > {z_thresh:.2f} (b2_max={b2_max:.4g})")

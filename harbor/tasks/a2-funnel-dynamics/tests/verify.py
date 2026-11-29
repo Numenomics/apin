@@ -236,6 +236,9 @@ def frontier_problem(start: dict | None, frontier: dict | None, margin: float = 
     check and beats the starting code by the margin on the verifier seeds. Returns what is wrong
     with a frontier score, or None.
 
+    It must also keep the class floor (grade.class_floor_problem): no class under
+    grade.CLASS_FLOOR times the starting code's efficiency on that class.
+
     A frontier tuned to an earlier grader can fall behind the starting code under a new one. It
     must not be a denominator then. The freeze script publishes no frontier that breaks the rule,
     and `classify` reports no frontier speed-up against one that is scored live."""
@@ -250,20 +253,29 @@ def frontier_problem(start: dict | None, frontier: dict | None, margin: float = 
         return "fails a check on the verifier seeds"
     if up < margin:
         return f"scores {up:.2f}x of the starting code on the verifier seeds, under the {margin}x margin"
+    floor = grade.class_floor_problem(frontier, start)
+    if floor:
+        return f"breaks the class floor on the verifier seeds: {floor}"
     return None
 
 
 def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference: dict,
-             frontier: dict | None = None, margin: float = IMPROVEMENT_MARGIN) -> dict:
+             frontier: dict | None = None, margin: float = IMPROVEMENT_MARGIN,
+             candidate_by_class: dict | None = None) -> dict:
     """Outcome rule. Denominators are dicts with `valid` and `soft_min_eff`. A frontier that
     breaks the frontier rule (`frontier_problem`) counts as no frontier.
 
     invalid     the candidate failed a Tier 0 or Tier 1 check (reward 0)
     unscorable  the candidate passed but the starting code or the reference failed a check on
                 these seeds, so there is no ratio to report (reward 0, never a substituted 1x)
-    no_gain     start_speedup < margin
+    no_gain     start_speedup < margin, or the candidate breaks the class floor
     improved    start_speedup >= margin, ref_speedup < 1
     solved      start_speedup >= margin, ref_speedup >= 1
+
+    `candidate_by_class` is the candidate's class efficiencies. When it is given, the class
+    floor is checked against the starting code's (grade.class_floor_problem). A candidate that
+    breaks it has outcome no_gain whatever its speed-up, and the result carries the reason as
+    `class_floor`. The reward of a scored candidate is always the reference ratio.
     """
     s, r = grade.soft_min(start), grade.soft_min(reference)
     f = None if frontier_problem(start, frontier, margin) else grade.soft_min(frontier)
@@ -284,7 +296,10 @@ def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference:
         out.update(outcome="unscorable", reward=0.0,
                    unscorable_reason=" and ".join(bad) + " failed a check on the verifier seeds")
         return out
-    if out["start_speedup"] < margin:
+    floor = None if candidate_by_class is None else grade.class_floor_problem({"by_class": candidate_by_class}, start)
+    if floor:
+        out["class_floor"] = floor
+    if out["start_speedup"] < margin or floor:
         outcome = "no_gain"
     elif out["ref_speedup"] < 1.0:
         outcome = "improved"
@@ -380,11 +395,11 @@ def verify_optimize(lane: str, submission: Path, out_dir: Path, *, tests_dir: Pa
     if cand.get("unpaired"):
         cls = {"outcome": "unscorable", "reward": 0.0, "start_speedup": None, "ref_speedup": None,
                "frontier_speedup": None, "gap_closed": None,
-               "unscorable_reason": "the candidate passed its confirmation run, but its first run left no "
+               "unscorable_reason": "the candidate passed its targeted confirmation, but its first run left no "
                                     "usable efficiency to compare with the frozen denominators"}
     else:
         cls = classify(cand["valid"], cand.get("soft_min_eff", 0.0), dens["start"], dens["reference"],
-                       dens["frontier"], margin=margin)
+                       dens["frontier"], margin=margin, candidate_by_class=cand.get("by_class") or {})
     outcome = cls["outcome"]
     payload = {
         **base_payload,
@@ -413,6 +428,8 @@ def verify_optimize(lane: str, submission: Path, out_dir: Path, *, tests_dir: Pa
     }
     if "unscorable_reason" in cls:
         payload["unscorable_reason"] = cls["unscorable_reason"]
+    if "class_floor" in cls:
+        payload["class_floor"] = cls["class_floor"]
     for k in ("short_horizon_soft_min", "long_horizon_soft_min"):
         if k in cand:
             payload[k] = _sig(cand[k])
@@ -503,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     op.add_argument("--confirmation-seed", type=int, default=HIDDEN_CONFIRMATION_SEED)
     op.add_argument("--n-chains", type=int, default=grade.N_CHAINS)
     op.add_argument("--k-steps", type=int, default=grade.K_STEPS)
+    op.add_argument("--dispersed-steps", type=int, default=grade.DISPERSED_STEPS)
     op.add_argument("--adapt-draws", type=int, default=grade.ADAPT_DRAWS)
     op.add_argument("--horizon-steps", type=int, default=grade.HORIZON_STEPS)
     op.add_argument("--out-dir", type=Path, default=None)
@@ -512,7 +530,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = scoring_config(
         seed=a.seed, confirmation_seed=a.confirmation_seed,
         dims=tuple(int(x.strip()) for x in a.dims.split(",") if x.strip()), repeats=a.repeats,
-        n_chains=a.n_chains, k_steps=a.k_steps, adapt_draws=a.adapt_draws, horizon_steps=a.horizon_steps,
+        n_chains=a.n_chains, k_steps=a.k_steps, dispersed_steps=a.dispersed_steps,
+        adapt_draws=a.adapt_draws, horizon_steps=a.horizon_steps,
     )
     overrides = {"start": a.baseline, "reference": a.reference, "frontier": a.frontier}
     # The verifier holds the hidden seeds and the frozen scores, and it writes the reward. Agent

@@ -24,6 +24,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import sys
 import tempfile
 import time
@@ -219,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"requested files do not exist: {', '.join(absent)}", file=sys.stderr)
         return 1
     print(f"{len(jobs)} files to score with {a.workers} workers", flush=True)
+    # The files already run in parallel here, so each grader run evaluates its suites one by one.
+    os.environ.setdefault(grade.ENV_SUITE_WORKERS, "1")
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futs = {ex.submit(_job, j): j for j in jobs}
         for fut in as_completed(futs):

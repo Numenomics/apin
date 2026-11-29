@@ -245,6 +245,41 @@ def test_decide_rule():
     assert autoresearch.decide(1.1499, 1.0, False) == "discard_no_gain"
     assert autoresearch.decide(0.98, 1.0, True) == "keep_simpler"
     assert autoresearch.decide(0.979, 1.0, True) == "discard_no_gain"
+    # A trial that breaks the class floor is never kept: not as a gain, not as the simpler file,
+    # not as the baseline of a run.
+    floor = "banana is 0.30x of the starting code, under the 0.5x class floor"
+    for args in ((0.5, None, False), (3.0, 1.0, False), (0.99, 1.0, True)):
+        assert autoresearch.decide(*args, class_floor=None) in flywheel.KEPT_DECISIONS
+        assert autoresearch.decide(*args, class_floor=floor) == "discard_no_gain"
+
+
+def test_a_trial_under_the_class_floor_is_never_kept(lane):
+    """The yardstick has banana 1.0 and funnel 3.0. A candidate at 3x overall with banana at 0.3x
+    of the starting code bought its speed-up with one class."""
+    ar_dir, lane_dir, _, posted = lane
+    run = lane_dir / "runs" / "r"
+    # As the first graded trial of a run it is not the baseline. It may still fill archive cells.
+    first = _trial(ar_dir, lane_dir, _long("3.0 banana=0.3 funnel=90"))
+    assert first["decision"] == "archive_only" and first["speedup"] == 3.0 and first["tier1_ok"]
+    assert first["class_floor"] == "banana is 0.30x of the starting code, under the 0.5x class floor"
+    assert not (run / "incumbent.py").exists() and "best_speedup_after" not in first
+    _start(lane_dir)
+    assert _trial(ar_dir, lane_dir, None)["decision"] == "keep_baseline"
+    # 3x the best kept speed-up, and still no keep.
+    row = _trial(ar_dir, lane_dir, _long("3.0 banana=0.4 funnel=90"))
+    assert row["decision"] == "discard_no_gain" and row["speedup"] == 3.0 and row["best_speedup"] == 1.0
+    assert "banana is 0.40x" in row["class_floor"]
+    report = autoresearch.trial_report(row, "r")
+    assert any(ln.startswith("CLASS FLOOR: banana is 0.40x of the starting code") for ln in report)
+    assert report[-1].endswith("This trial was not kept (discard_no_gain).")
+    # Within the tie band and simpler, but under the floor.
+    assert _trial(ar_dir, lane_dir, _short("0.99 banana=0.4 funnel=7"))["decision"] == "discard_no_gain"
+    assert (run / "incumbent.py").read_bytes() == A2_START.read_bytes()
+    assert all(p["decision"] not in flywheel.KEPT_DECISIONS for p in posted if p.get("class_floor"))
+    # At the floor exactly the trial is judged by its speed-up, as before.
+    kept = _trial(ar_dir, lane_dir, _long("1.5 banana=0.5 funnel=9"))
+    assert kept["decision"] == "keep" and "class_floor" not in kept
+    assert not any(ln.startswith("CLASS FLOOR") for ln in autoresearch.trial_report(kept, "r"))
 
 
 def test_rerun_reproduces_the_posted_speedup_or_reports_a_mismatch(lane):
