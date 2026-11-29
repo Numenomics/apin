@@ -96,8 +96,8 @@ END;
 -- The second walks each dirty lane's step-eligible trials on its current yardstick from step to
 -- step: from the latest step found (at first, nothing, with a bar of 0), the next step is the
 -- first trial after it that passed the current gate ('nuts-ref-v1', all 4 required models) and
--- whose speedup is at least 1.15 times that step's (1.149999999999 absorbs rounding, so 1.84 over
--- 1.6 counts; the factor must equal STEP_MARGIN in src/index.ts and the one in 0005's block).
+-- whose speedup is at least 1.20 times that step's (1.199999999999 absorbs rounding, so 3.264 over
+-- 2.72 counts; the factor must equal STEP_MARGIN in src/index.ts and the one in 0005's block).
 -- Each search seeks idx_nodes_eligible once and reads on to the next step, so the
 -- walk reads each yardstick-eligible trial of the yardstick about once. Then it toggles each flag
 -- that differs: a walked trial that is not marked, and a marked trial the walk skipped (on any
@@ -136,7 +136,7 @@ UPDATE nodes SET frontier_step = 1 - frontier_step WHERE id IN (
     SELECT n.lane, w.yardstick, n.created_at, n.id, n.speedup FROM walk AS w JOIN nodes AS n ON n.id = (
       SELECT p.id FROM nodes AS p INDEXED BY idx_nodes_eligible
       WHERE p.lane = w.lane AND p.yardstick = w.yardstick AND (p.created_at, p.id) > (w.created_at, w.id)
-        AND p.speedup >= w.speedup * 1.149999999999
+        AND p.speedup >= w.speedup * 1.199999999999
         AND ((p.yardstick IS NOT NULL AND p.speedup > 0 AND p.state NOT IN ('retracted', 'disputed')
           AND (p.verified = 1 OR p.decision IN ('keep', 'keep_baseline', 'keep_simpler')))
           AND (p.real_gate = 'nuts-ref-v1' AND p.real_stan_total = 4 AND p.real_stan_passed = 4))

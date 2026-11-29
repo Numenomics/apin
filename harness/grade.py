@@ -11,8 +11,9 @@ in the seed:
 
 `score_file` runs Tier 0 (lint, lane seam, isolated replay, invariance smoke test), then Tier 1
 (`repeats` separately seeded suites at `dims`), then, only after a purely statistical Tier 1
-rejection, one confirmation pass on the configuration's confirmation seed. For a given file and
-configuration the result is deterministic.
+rejection, a targeted check of each rejected target on the configuration's confirmation seed
+(`confirm_targets`). For a given file and configuration the result is deterministic. The suites of
+a Tier 1 pass may run in parallel processes (`suite_workers`), which changes wall time only.
 
 The hidden verifier seeds are not in this module. They live in harbor/verify.py, which never
 reaches an agent container. Every constant here can change a score, so this file is part of the
@@ -24,9 +25,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -46,32 +49,68 @@ PUBLIC_CONFIRMATION_SEED = 60352169
 REPEATS = 8
 DIMS = (6, 20)
 N_CHAINS = 48
-K_STEPS = 16
+# Transitions per exact-start chain. Efficiency is the ESS gained over these steps, and a speed-up
+# measured over 16 steps differed from its value over 1,024 steps by up to 29%, over 256 steps by
+# up to 12% (harbor/README.md).
+K_STEPS = 256
+# Transitions per dispersed-start chain. Those chains only gate late movement and are not scored,
+# so they stay short.
+DISPERSED_STEPS = 16
 ADAPT_DRAWS = 100
 HORIZON_STEPS = 500
 
 # A speed-up counts as a gain only when it beats the comparison by this factor. It is the smallest
-# of 1.05, 1.10, 1.15, 1.20 at which a copy of a lane's starting code that differs only in its
-# random numbers counts as a gain over it in fewer than one comparison in twenty (the A/A
-# calibration in harbor/README.md). flywheel/src/index.ts holds the same number as STEP_MARGIN.
-IMPROVEMENT_MARGIN = 1.15
+# multiple of 0.05 that no copy of a lane's starting code reached in the A/A calibration (copies
+# differ only in their random numbers), and at which the spread measured there gives a copy
+# about one chance in twenty or less of counting as a gain, in every lane (harbor/README.md).
+# flywheel/src/index.ts holds the same number as STEP_MARGIN.
+IMPROVEMENT_MARGIN = 1.20
 
-# The Tier 1 invariance and rank tests reject a correct sampler by chance now and then (about one
-# file in eight at 8 repeats). A file whose only Tier 1 failures are such rejections is scored once
-# more on the confirmation seed and is invalid only if that run fails too.
-STATISTICAL_REJECTIONS = ("invariance rejected on", "rank test rejected on")
+# Some Tier 1 gates can fail a valid sampler by chance, and across the many targets of a pass they
+# do now and then. A file whose only Tier 1 failures are of these kinds is not invalid yet. Each
+# such target is checked once more (`confirm_targets`): the same target and the same tuning, new
+# chains on the confirmation seed, CONFIRM_CHAINS exact-start chains tested at level
+# CONFIRM_ALPHA and CONFIRM_DISPERSED dispersed-start chains. The file is valid when every such
+# check passes. harbor/README.md gives the rule and its reasons.
+#
+# The kinds, by the start of the failure reason: the two families of stationarity tests, and the
+# movement gate of the dispersed-start chains. That gate reads the late steps of 24 chains
+# started far in the tails. A sampler that seldom moves out there shows no movement at all in
+# some batches of 24: the A1 starting code did on one hybrid Rosenbrock target (late movement 0
+# with 24 chains, 0.30 with 96 chains and the same tuning). A kernel that never moves fails the
+# larger batch too. A scored functional with zero measured gain on the exact-start chains stays a
+# final failure at this budget: the file gained nothing in 48 x K_STEPS transitions, so it has no
+# efficiency to report, whatever the reason.
+STATISTICAL_REJECTIONS = ("invariance rejected on", "rank test rejected on",
+                          "stuck/identity kernel: late mean latent step")
+CONFIRM_CHAINS = 192
+CONFIRM_ALPHA = 0.01
+CONFIRM_DISPERSED = 96
+
+# A speed-up must not be bought with one class. A file whose efficiency on any class is under
+# CLASS_FLOOR times the starting code's is never a gain, whatever its overall speed-up
+# (`class_floor_problem`).
+CLASS_FLOOR = 0.5
+# The target classes of every suite (`build_suite`), which the class floor needs all of.
+CLASSES = ("banana", "funnel", "gaussian_illcond", "hybrid_rosenbrock", "mixture_crossable", "student_t")
+
+
+# Suites of one Tier 1 pass evaluated at once, unless this environment variable says otherwise.
+# The count changes wall time only, so it is in no configuration and no frozen key.
+ENV_SUITE_WORKERS = "APIN_SUITE_WORKERS"
+DEFAULT_SUITE_WORKERS = 2
 
 
 def config(*, seed: int = PUBLIC_SEED, confirmation_seed: int | None = PUBLIC_CONFIRMATION_SEED,
            dims: tuple[int, ...] = DIMS, repeats: int = REPEATS, n_chains: int = N_CHAINS,
            k_steps: int = K_STEPS, adapt_draws: int = ADAPT_DRAWS,
-           horizon_steps: int = HORIZON_STEPS) -> dict:
+           horizon_steps: int = HORIZON_STEPS, dispersed_steps: int = DISPERSED_STEPS) -> dict:
     """A full scoring configuration. With no arguments it is the standard public one. It is part
     of every frozen key, so two scores are comparable only when their configurations are equal."""
     return {
         "seed": int(seed), "dims": [int(d) for d in dims], "repeats": int(max(1, repeats)),
-        "n_chains": int(n_chains), "k_steps": int(k_steps), "adapt_draws": int(adapt_draws),
-        "horizon_steps": int(horizon_steps),
+        "n_chains": int(n_chains), "k_steps": int(k_steps), "dispersed_steps": int(dispersed_steps),
+        "adapt_draws": int(adapt_draws), "horizon_steps": int(horizon_steps),
         "confirmation_seed": None if confirmation_seed is None else int(confirmation_seed),
     }
 
@@ -199,8 +238,10 @@ def class_score(class_values) -> float:
 
 
 def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *, n_chains: int,
-               k_steps: int, adapt_draws: int, lane: str | None, horizon_steps: int) -> dict:
-    """Evaluate a submission on one suite via isolated workers. A failed check zeroes the scores."""
+               k_steps: int, adapt_draws: int, lane: str | None, horizon_steps: int,
+               dispersed_steps: int | None = None) -> dict:
+    """Evaluate a submission on one suite via isolated workers. A failed check zeroes the scores.
+    Target i is evaluated on seed + 100 * i (`target_seed`)."""
     if k_steps < 2:
         raise ValueError("k_steps must be at least 2: efficiency is the ESS gained between the draws of a chain")
     per_target = []
@@ -215,6 +256,7 @@ def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *,
         res = invariance.check_target_invariance(
             tgt, sub_path, seed=seed + 100 * i, n_chains=n_chains, k_steps=k_steps,
             adapt_draws=adapt_draws, lane=lane, isolated=True, horizon_steps=horizon_steps,
+            dispersed_steps=dispersed_steps,
         )
         # Dual-horizon geometric mean (H_short=150 & H_long=1000) rewards genuine fast warmup
         # without letting warmup starvation hijack steady-state sampling quality.
@@ -257,14 +299,60 @@ def eval_suite(sub_path: Path, suite: list[shapes.AnalyticTarget], seed: int, *,
     }
 
 
+def suite_seed(seed: int, repeat: int) -> int:
+    """The seed of suite `repeat` of a Tier 1 pass on `seed`. It builds the suite's targets."""
+    return int(seed) + 7919 * int(repeat)
+
+
+def target_seed(seed: int, repeat: int, index: int) -> int:
+    """The evaluation seed of target `index` of suite `repeat` of a Tier 1 pass on `seed`: the
+    `seed` that `eval_tier1` and `eval_suite` hand to `check_target_invariance` for that slot."""
+    return suite_seed(seed, repeat) + 1000 + 100 * int(index)
+
+
+def suite_workers(n_suites: int) -> int:
+    """How many suites `eval_tier1` evaluates at once: APIN_SUITE_WORKERS when set (an integer
+    of at least 1), else DEFAULT_SUITE_WORKERS, and never more than there are suites. A caller
+    that already grades several files at once sets the variable to 1."""
+    raw = os.environ.get(ENV_SUITE_WORKERS, "").strip()
+    if not raw:
+        want = DEFAULT_SUITE_WORKERS
+    else:
+        try:
+            want = int(raw)
+        except ValueError:
+            want = 0
+        if want < 1:
+            raise ValueError(f"{ENV_SUITE_WORKERS} must be an integer of at least 1, got {raw!r}")
+    return max(1, min(want, int(n_suites)))
+
+
+def _eval_suite_job(job: tuple) -> dict:
+    sub_path, suite, seed, kw = job
+    return eval_suite(Path(sub_path), suite, seed=seed, **kw)
+
+
 def eval_tier1(sub_path: Path, suites: list[tuple[int, list[shapes.AnalyticTarget]]], *, n_chains: int,
-               k_steps: int, adapt_draws: int, lane: str | None, horizon_steps: int) -> dict:
-    """Evaluate on one or more separately seeded suites and aggregate by geometric mean."""
-    kw = dict(n_chains=n_chains, k_steps=k_steps, adapt_draws=adapt_draws, lane=lane, horizon_steps=horizon_steps)
+               k_steps: int, adapt_draws: int, lane: str | None, horizon_steps: int,
+               dispersed_steps: int | None = None) -> dict:
+    """Evaluate on one or more separately seeded suites and aggregate by geometric mean.
+
+    With several suites and several workers (`suite_workers`) the suites run in a process pool.
+    Each suite is evaluated by the same code on the same seeds either way and the results are
+    collected in suite order, so only wall time and the numbers measured from it
+    (`overhead_ratio`) depend on the worker count."""
+    kw = {"n_chains": n_chains, "k_steps": k_steps, "adapt_draws": adapt_draws, "lane": lane,
+          "horizon_steps": horizon_steps, "dispersed_steps": dispersed_steps}
     if len(suites) == 1:
         rseed, suite = suites[0]
         return eval_suite(sub_path, suite, seed=rseed + 1000, **kw)
-    runs = [eval_suite(sub_path, suite, seed=rseed + 1000, **kw) for rseed, suite in suites]
+    workers = suite_workers(len(suites))
+    if workers > 1:
+        jobs = [(str(sub_path), suite, rseed + 1000, kw) for rseed, suite in suites]
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            runs = list(pool.map(_eval_suite_job, jobs))
+    else:
+        runs = [eval_suite(sub_path, suite, seed=rseed + 1000, **kw) for rseed, suite in suites]
     all_ok = all(r["passed"] for r in runs)
     classes = sorted({c for r in runs for c in r["by_class"]})
     by_class = {c: _geo([r["by_class"][c] for r in runs if c in r["by_class"]]) for c in classes}
@@ -283,11 +371,12 @@ def eval_tier1(sub_path: Path, suites: list[tuple[int, list[shapes.AnalyticTarge
 
 
 def tier1(path: Path, lane: str, cfg: dict, seed: int) -> tuple[dict, list]:
-    """One Tier 1 pass: cfg["repeats"] suites seeded seed, seed + 7919, ..."""
+    """One Tier 1 pass: cfg["repeats"] suites seeded seed, seed + 7919, ... (`suite_seed`)."""
     dims = tuple(cfg["dims"])
-    suites = [(seed + r * 7919, build_suite(seed + r * 7919, dims)) for r in range(cfg["repeats"])]
+    suites = [(suite_seed(seed, r), build_suite(suite_seed(seed, r), dims)) for r in range(cfg["repeats"])]
     res = eval_tier1(path, suites, n_chains=cfg["n_chains"], k_steps=cfg["k_steps"],
-                     adapt_draws=cfg["adapt_draws"], lane=lane, horizon_steps=cfg["horizon_steps"])
+                     adapt_draws=cfg["adapt_draws"], lane=lane, horizon_steps=cfg["horizon_steps"],
+                     dispersed_steps=cfg["dispersed_steps"])
     return res, suites
 
 
@@ -331,8 +420,12 @@ def scores_from_targets(res: dict, suites: list) -> dict:
     return agg
 
 
+def _failure(family, dim, rotated, reason) -> str:
+    return f"{family}(d={dim}, rot={rotated}): {reason}"
+
+
 def _failures(res: dict) -> list[str]:
-    return [f"{p['family']}(d={p.get('dim')}, rot={p.get('rotated')}): {p.get('reason')}"
+    return [_failure(p["family"], p.get("dim"), p.get("rotated"), p.get("reason"))
             for p in (res.get("per_target") or []) if not p.get("passed")]
 
 
@@ -344,6 +437,71 @@ def only_statistical(res: dict) -> bool:
     return bool(reasons) and all(r.startswith(STATISTICAL_REJECTIONS) for r in reasons)
 
 
+def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -> list[dict]:
+    """The targeted check of every failed target of the Tier 1 result `res` on cfg["seed"].
+
+    A rejected target (suite `repeat`, position `index`) is run again as the same target object.
+    `adapt_seed` is its evaluation seed of the first run, so adapt() repeats its first run and
+    the tuning under test is the tuning that was rejected. `seed` is the evaluation seed that
+    cfg["confirmation_seed"] gives the same slot, so the starts and every transition are new.
+    The check uses CONFIRM_CHAINS chains at level CONFIRM_ALPHA per family of tests: with four
+    times the chains a bias that made the first rejection is twice as many standard errors wide.
+    2 * CONFIRM_ALPHA is the nominal combined level of the two families (omnibus, ranks) per
+    checked target. The check also reruns the movement gate and the limits, and its thresholds
+    are simulated, so the rate at which a valid sampler fails it is measured by the A/A
+    calibration and not given by that number.
+
+    The checks stop at the first one that fails: the file is invalid then, and a file rejected
+    on many targets would otherwise spend hours confirming it.
+
+    Returns one row per checked target: repeat, index, family, dim, rotated, `first` (the reason
+    of the first run) and `confirm` (the reason of the targeted check, "" when it passed)."""
+    conf_seed = int(cfg["confirmation_seed"])
+    slots = [(r, i) for r, (_, suite) in enumerate(suites) for i in range(len(suite))]
+    if {target_seed(cfg["seed"], r, i) for r, i in slots} & {target_seed(conf_seed, r, i) for r, i in slots}:
+        raise ValueError(f"the confirmation seed {conf_seed} gives a target an evaluation seed that the seed "
+                         f"{cfg['seed']} also uses: the targeted check would reuse random numbers of the first run")
+    rows = []
+    runs = res.get("per_repeat") or [res]
+    for r, (run, (_, suite)) in enumerate(zip(runs, suites, strict=True)):
+        for i, (tgt, p) in enumerate(zip(suite, run["per_target"], strict=True)):
+            if p.get("passed"):
+                continue
+            chk = invariance.check_target_invariance(
+                tgt, path, seed=target_seed(conf_seed, r, i), adapt_seed=target_seed(cfg["seed"], r, i),
+                n_chains=CONFIRM_CHAINS, alpha=CONFIRM_ALPHA, n_dispersed=CONFIRM_DISPERSED,
+                k_steps=cfg["k_steps"], dispersed_steps=cfg["dispersed_steps"],
+                adapt_draws=cfg["adapt_draws"], lane=lane, isolated=True, horizon_steps=cfg["horizon_steps"],
+            )
+            rows.append({"repeat": r, "index": i, "family": p["family"], "dim": p.get("dim"),
+                         "rotated": p.get("rotated"), "first": str(p.get("reason") or ""),
+                         "confirm": "" if chk.passed else (chk.reason or "failed")})
+            if not chk.passed:
+                return rows
+    return rows
+
+
+def class_floor_problem(score: dict | None, start: dict | None) -> str | None:
+    """What is wrong with a score's class efficiencies next to the starting code's, or None.
+
+    None needs both to have `by_class` with exactly the classes of a suite (CLASSES), every
+    value finite and positive, and every class of `score` at CLASS_FLOOR times the starting
+    code's or more. Otherwise the result is a sentence that names the worst class and its ratio,
+    or says that class efficiencies are missing."""
+    def usable(d) -> bool:
+        return isinstance(d, dict) and bool(d) and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+            for v in d.values())
+
+    mine, theirs = (score or {}).get("by_class"), (start or {}).get("by_class")
+    if not usable(mine) or not usable(theirs) or set(mine) != set(CLASSES) or set(theirs) != set(CLASSES):
+        return f"class efficiencies are missing, so the {CLASS_FLOOR}x class floor cannot be checked"
+    ratio, worst = min((float(mine[c]) / float(theirs[c]), c) for c in sorted(mine))
+    if ratio < CLASS_FLOOR:
+        return f"{worst} is {ratio:.2f}x of the starting code, under the {CLASS_FLOOR}x class floor"
+    return None
+
+
 def _check_rebuild(res: dict, rebuilt: dict) -> None:
     for k in ("soft_min_eff", "short_horizon_soft_min", "long_horizon_soft_min"):
         a, b = float(res[k]), float(rebuilt[k])
@@ -353,15 +511,19 @@ def _check_rebuild(res: dict, rebuilt: dict) -> None:
 
 def score_file(path: Path, lane: str, cfg: dict, work_dir: Path, *, confirm: bool = True) -> dict:
     """Grade one file: Tier 0, then Tier 1 on cfg["seed"], then (only after a purely statistical
-    Tier 1 rejection) one confirmation Tier 1 pass on cfg["confirmation_seed"]. Returns a plain
-    dict. `valid` is the pass flag and `confirmation` says whether a confirmation ran and how it
-    ended.
+    Tier 1 rejection) the targeted check of each rejected target on cfg["confirmation_seed"]
+    (`confirm_targets`). Returns a plain dict. `valid` is the pass flag and `confirmation` says
+    whether a confirmation ran and how it ended, with one row per checked target in `targets`.
 
-    Tier 0 failures, non-statistical Tier 1 failures (stuck kernel, adapt-cost cap, exceptions,
-    timeouts inside adapt() or transition()) and a missing file are invalid at once. After a
-    confirmed pass the efficiency numbers are the first run's, rebuilt from the per-target
-    efficiencies (`scores_from_targets`), so they stay comparable with frozen scores on cfg["seed"].
-    If the first run left no usable efficiency, the file is valid but `unpaired`, with no score."""
+    Tier 0 failures, the Tier 1 failures that are final (zero gain on the exact-start chains,
+    adapt-cost cap, exceptions, timeouts inside adapt() or transition()) and a missing file are
+    invalid at once. A file whose Tier 1 failures are all of the kinds in STATISTICAL_REJECTIONS
+    (stationarity rejections, no late movement of the dispersed-start chains) is valid when
+    every such target passes its targeted check. Any failure of that check leaves the file
+    invalid. After a confirmed
+    pass the efficiency numbers are the first run's, rebuilt from the per-target efficiencies
+    (`scores_from_targets`), so they stay comparable with frozen scores on cfg["seed"]. If the
+    first run left no usable efficiency, the file is valid but `unpaired`, with no score."""
     t0 = time.perf_counter()
     path = Path(path)
     out: dict = {"valid": False, "tier0_ok": False, "tier1_ok": False, "confirmation": {"ran": False}}
@@ -398,16 +560,17 @@ def score_file(path: Path, lane: str, cfg: dict, work_dir: Path, *, confirm: boo
         conf_seed = cfg.get("confirmation_seed")
         if confirm and conf_seed is not None and only_statistical(res):
             t_conf = time.perf_counter()
-            res2, _ = tier1(path, lane, cfg, int(conf_seed))
-            conf = {"ran": True, "passed": bool(res2["passed"]), "seed": int(conf_seed),
-                    "failed_targets_first_run": failed[:8], "failed_targets": _failures(res2)[:8],
-                    "wall_s": round(time.perf_counter() - t_conf, 1)}
-            if res2["passed"]:
+            rows = confirm_targets(path, lane, cfg, res, suites)
+            still = [_failure(t["family"], t["dim"], t["rotated"], t["confirm"]) for t in rows if t["confirm"]]
+            conf = {"ran": True, "passed": not still, "seed": int(conf_seed),
+                    "failed_targets_first_run": failed[:8], "failed_targets": still[:8],
+                    "targets": rows, "wall_s": round(time.perf_counter() - t_conf, 1)}
+            if conf["passed"]:
                 if first["complete"] and first["soft_min_eff"] > 0.0 and math.isfinite(first["soft_min_eff"]):
                     conf["efficiency_source"] = "first_run_paired"
                 else:
-                    # The first run left no usable efficiency. A score from the confirmation seed is
-                    # not comparable with frozen scores on the primary seed, so none is reported.
+                    # The first run left no usable efficiency, and the targeted check measures
+                    # none that is comparable with frozen scores on the primary seed.
                     conf["efficiency_source"] = "none"
                     out.update(unpaired=True, soft_min_eff=0.0, short_horizon_soft_min=0.0, long_horizon_soft_min=0.0)
                 out.update(valid=True, tier1_ok=True, failed_targets=[])

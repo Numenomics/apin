@@ -15,7 +15,8 @@ For each lane this script
   3. keys every score by lane, judge digest, scoring config and the file's SHA-256,
   4. checks the frontier rule (harbor/verify.py::frontier_problem) before it publishes a lane's
      hidden scores. For a lane that breaks it, tests/frontier.py and tests/frozen_scores.json
-     stay as they were and the script exits with status 1.
+     stay as they were and the script exits with status 1. A starting code that fails a check
+     on the public seeds gets no yardstick.json either, with the same exit status.
 
 A file scored for several lanes with the same seam (A0, A2 and A3 run the whole sampler; A1 and A4
 have their own seams) is scored once. Rerun this after any change to a module in the judge digest
@@ -24,6 +25,9 @@ scripts/sync_harbor_tests.py first so tests/baseline.py matches start.py.
 
     uv run python scripts/freeze_harbor_references.py --workers 4
     uv run python scripts/freeze_harbor_references.py --public-only --lanes A2
+
+--workers is the number of files graded at once. Each grader run evaluates its suites one by one
+here, unless APIN_SUITE_WORKERS is set: the processes in use are --workers x APIN_SUITE_WORKERS.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -132,6 +137,9 @@ def main(argv: list[str] | None = None) -> int:
 
     scores: dict[tuple, dict] = {}
     t0 = time.perf_counter()
+    # The files already run in parallel here, so each grader run evaluates its suites one by one.
+    # Set APIN_SUITE_WORKERS to give every grader run more than one suite at a time.
+    os.environ.setdefault(grade.ENV_SUITE_WORKERS, "1")
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futs = {ex.submit(_score, job): key for key, job in jobs.items()}
         for fut in as_completed(futs):
@@ -146,9 +154,14 @@ def main(argv: list[str] | None = None) -> int:
 
     stamp = datetime.now(UTC).replace(microsecond=0).isoformat()
     hidden: dict[str, dict] = {lane: {} for lane in lanes}
+    no_yardstick: dict[str, str] = {}
     for lane, role, path, cfg in wanted:
         score = scores[(_seam(lane), grade.sha256(path), json.dumps(cfg, sort_keys=True))]
         if role == "yardstick":
+            if grade.soft_min(score) is None:
+                # A lane cannot divide by a starting code that fails a check on the public seeds.
+                no_yardstick[lane] = score.get("error") or "valid, but the first run left no paired score"
+                continue
             entry = grade.yardstick_entry(lane, path, cfg, digest, score)
             entry["frozen_at"] = stamp
             out = LANES_DIR / lane / "yardstick.json"
@@ -189,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
               f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. {fix}",
               file=sys.stderr)
-    return 1 if broken else 0
+    for lane, why in no_yardstick.items():
+        print(f"YARDSTICK: autoresearch/lanes/{lane}/start.py has no usable score on the public seeds ({why}). "
+              f"Its yardstick.json was not written. Repair the starting code or the grader, then run the sync "
+              f"script and the whole freeze again.", file=sys.stderr)
+    return 1 if broken or no_yardstick else 0
 
 
 if __name__ == "__main__":

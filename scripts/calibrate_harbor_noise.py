@@ -24,6 +24,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import sys
 import tempfile
 import time
@@ -81,12 +82,13 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     with tempfile.TemporaryDirectory(prefix="snapshot_", dir=Path(out_json).parent) as tmp:
         snapshot = Path(tmp) / Path(path).name
         snapshot.write_bytes(src)
-        # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
-        score = grade.score_file(snapshot, lane, cfg, work, confirm=False)
+        # The grader's own rule, targeted check included. `first_pass_rejected` in the summary
+        # counts the files whose first pass had a statistical rejection.
+        score = grade.score_file(snapshot, lane, cfg, work)
     rec = {"lane": lane, "label": label, "file": path, "sha256": sha, "config": cfg,
            "judge_digest": digest, "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",
-                                         "per_repeat_by_class", "by_class", "error", "failed_targets")}}
+                                         "per_repeat_by_class", "by_class", "error", "failed_targets", "confirmation")}}
     Path(out_json).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     return rec
 
@@ -108,18 +110,52 @@ def _geo(vals: list[float]) -> float:
 
 
 def _prefix(rec: dict, R: int) -> float | None:
-    """Soft-min at R repeats, or None if the file fails a check within the first R repeats (a
-    failed repeat has soft-min 0; a Tier 0 failure has no repeats at all)."""
+    """Score at R repeats of a file with a usable score at the configured repeats, else None.
+
+    The verdict is that of the whole file: the targeted check runs once for it, so a prefix of
+    its repeats has no verdict of its own. A file that passed its targeted check but has no
+    paired score (`unpaired`) has no ratio either."""
     vals = rec.get("per_repeat_soft_min") or []
-    if not rec.get("tier0_ok") or len(vals) < R or min(vals[:R]) <= 0.0:
+    if grade.soft_min(rec) is None or len(vals) < R or min(vals[:R]) <= 0.0:
         return None
     return _geo(vals[:R])
 
 
+def _rejected(rec: dict) -> bool:
+    """True when the file's first pass had a statistical rejection and the targeted check ran."""
+    return bool((rec.get("confirmation") or {}).get("ran"))
+
+
+def _verdicts(copies: list[dict]) -> dict:
+    """What happened to a set of copies at the configured repeats: how many have no usable score,
+    how many had a statistical rejection at first pass, and how many targets the targeted check
+    then ran and failed."""
+    checked = [t for r in copies for t in ((r.get("confirmation") or {}).get("targets") or [])]
+    return {
+        "copies": len(copies),
+        "invalid_copies": sum(grade.soft_min(r) is None for r in copies),
+        "first_pass_rejected": sum(_rejected(r) for r in copies),
+        "targets_checked": len(checked),
+        "targets_failed": sum(bool(t.get("confirm")) for t in checked),
+    }
+
+
+def _ratio_stats(ratios: list[float]) -> dict:
+    if not ratios:
+        return {"n": 0}
+    arr = np.asarray(ratios)
+    return {"n": len(ratios), "min": float(arr.min()), "median": float(np.median(arr)),
+            "max": float(arr.max()), "p95": float(np.percentile(arr, 95)),
+            "sd_log": float(np.std(np.log(arr), ddof=1)) if len(arr) > 1 else None}
+
+
 def summarize(recs: list[dict], repeats_list: tuple[int, ...]) -> dict:
+    """Per lane and pooled: `verdicts` once, for the configured repeats, and for each R in
+    `repeats_list` the ratios copy score / starting-code score over the first R repeats of the
+    copies that have a usable score."""
     out: dict = {"lanes": {}, "pooled": {}}
     pooled: dict[int, list[float]] = {r: [] for r in repeats_list}
-    pooled_invalid: dict[int, list[int]] = {r: [0, 0] for r in repeats_list}
+    pooled_copies: list[dict] = []
     seen_starts: dict[tuple, str] = {}
     for lane in sorted({r["lane"] for r in recs}):
         lane_recs = {r["label"]: r for r in recs if r["lane"] == lane}
@@ -131,43 +167,25 @@ def summarize(recs: list[dict], repeats_list: tuple[int, ...]) -> dict:
         if key and duplicate_of is None:
             seen_starts[key] = lane
         copies = {k: v for k, v in lane_recs.items() if k.startswith("copy")}
-        lane_out: dict = {"files": {}, "duplicate_of": duplicate_of}
-        for label, r in sorted(lane_recs.items()):
-            lane_out["files"][label] = {
-                "valid_r_max": r["valid"], "wall_s": r["wall_s"], "error": r.get("error"),
-                **{f"soft_min_r{R}": _prefix(r, R) for R in repeats_list},
-            }
+        lane_out: dict = {
+            "duplicate_of": duplicate_of,
+            "start_valid": bool(orig) and grade.soft_min(orig) is not None,
+            "verdicts": _verdicts(list(copies.values())),
+            "files": {label: {"valid": r["valid"], "wall_s": r["wall_s"], "error": r.get("error"),
+                              "first_pass_rejected": _rejected(r),
+                              **{f"soft_min_r{R}": _prefix(r, R) for R in repeats_list}}
+                      for label, r in sorted(lane_recs.items())},
+        }
+        if duplicate_of is None:
+            pooled_copies.extend(copies.values())
         for R in repeats_list:
             base = _prefix(orig, R) if orig else None
-            vals = {k: _prefix(r, R) for k, r in copies.items()}
-            n_invalid = sum(v is None for v in vals.values())
+            ratios = [v / base for v in (_prefix(r, R) for r in copies.values()) if v is not None] if base else []
+            lane_out[f"r{R}"] = {**_ratio_stats(ratios), "ratios": [round(float(x), 4) for x in ratios]}
             if duplicate_of is None:
-                pooled_invalid[R][0] += n_invalid
-                pooled_invalid[R][1] += len(vals)
-            row: dict = {"copies": len(vals), "invalid_copies": n_invalid, "start_valid": base is not None}
-            ratios = [v / base for v in vals.values() if v is not None] if base else []
-            if ratios:
-                arr = np.asarray(ratios)
-                row.update({
-                    "n": len(ratios), "min": float(arr.min()), "median": float(np.median(arr)),
-                    "max": float(arr.max()), "p95": float(np.percentile(arr, 95)),
-                    "sd_log": float(np.std(np.log(arr), ddof=1)) if len(arr) > 1 else None,
-                    "ratios": [round(float(x), 4) for x in ratios],
-                })
-                if duplicate_of is None:
-                    pooled[R].extend(ratios)
-            lane_out[f"r{R}"] = row
+                pooled[R].extend(ratios)
         out["lanes"][lane] = lane_out
-    for R, vals in pooled.items():
-        row = {"invalid_copies": pooled_invalid[R][0], "copies": pooled_invalid[R][1]}
-        if vals:
-            arr = np.asarray(vals)
-            row.update({
-                "n": len(vals), "min": float(arr.min()), "median": float(np.median(arr)),
-                "p95": float(np.percentile(arr, 95)), "max": float(arr.max()),
-                "sd_log": float(np.std(np.log(arr), ddof=1)) if len(arr) > 1 else None,
-            })
-        out["pooled"][f"r{R}"] = row
+    out["pooled"] = {"verdicts": _verdicts(pooled_copies), **{f"r{R}": _ratio_stats(v) for R, v in pooled.items()}}
     return out
 
 
@@ -219,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"requested files do not exist: {', '.join(absent)}", file=sys.stderr)
         return 1
     print(f"{len(jobs)} files to score with {a.workers} workers", flush=True)
+    # The files already run in parallel here, so each grader run evaluates its suites one by one.
+    os.environ.setdefault(grade.ENV_SUITE_WORKERS, "1")
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futs = {ex.submit(_job, j): j for j in jobs}
         for fut in as_completed(futs):
@@ -236,15 +256,19 @@ def main(argv: list[str] | None = None) -> int:
         # summary.json stays as it was. The scores that did finish are reused by the next run.
         print(f"no current score for {len(missing)} requested files: {', '.join(missing)}", file=sys.stderr)
         return 1
-    repeats_list = tuple(R for R in (1, 2, 4, 8, 16) if R <= a.max_repeats)
+    # The reporting grid always holds the configured repeat count: the verdicts belong to it.
+    repeats_list = tuple(sorted({R for R in (1, 2, 4, 8, 16) if R <= a.max_repeats} | {a.max_repeats}))
     summary = {"config": cfg, "judge_digest": digest, "copies": a.copies, **summarize(recs, repeats_list)}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for R in repeats_list:
         p = summary["pooled"].get(f"r{R}") or {}
-        if "p95" in p:
+        if p.get("n"):
             print(f"repeats={R}: pooled A/A ratio min {p['min']:.3f} median {p['median']:.3f} "
-                  f"p95 {p['p95']:.3f} max {p['max']:.3f} (n={p['n']}); "
-                  f"{p['invalid_copies']}/{p['copies']} copies invalid")
+                  f"p95 {p['p95']:.3f} max {p['max']:.3f} (n={p['n']})")
+    v = summary["pooled"]["verdicts"]
+    print(f"at {a.max_repeats} repeats: {v['invalid_copies']}/{v['copies']} copies without a usable score, "
+          f"{v['first_pass_rejected']} rejected at first pass, {v['targets_failed']}/{v['targets_checked']} "
+          f"targeted checks failed")
     return 0
 
 

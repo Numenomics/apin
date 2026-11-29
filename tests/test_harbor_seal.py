@@ -152,7 +152,7 @@ def test_task_timeouts_and_network(name: str):
     cfg = _task(name)
     assert cfg["metadata"]["category"] == "optimize"
     assert cfg["agent"]["timeout_sec"] == 86400.0
-    assert cfg["verifier"]["timeout_sec"] == 7200.0
+    assert cfg["verifier"]["timeout_sec"] == 21600.0
     assert cfg["agent"]["network_mode"] == "allowlist"
     assert cfg["agent"].get("allowed_hosts", []) == []
     assert cfg["verifier"]["network_mode"] == "no-network"

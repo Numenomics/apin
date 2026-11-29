@@ -25,6 +25,11 @@ SMALL = grade.config(dims=(4,), repeats=1, n_chains=36, k_steps=10, adapt_draws=
 
 # --------------------------------------------------------------------------- stubbed grader
 
+def _classes(sm: float) -> dict:
+    """Class efficiencies of a suite: `sm` on every class, three times that on the funnel."""
+    return {**{c: sm for c in grade.CLASSES}, "funnel": 3 * sm}
+
+
 def _score(sm: float | None, *, tier0: bool = True, unpaired: bool = False, by_class: dict | None = None,
            overhead: float = 2.0) -> dict:
     """A grader result. sm=None means a failed Tier 1 check."""
@@ -36,7 +41,7 @@ def _score(sm: float | None, *, tier0: bool = True, unpaired: bool = False, by_c
     return {"valid": valid, "tier0_ok": True, "tier1_ok": valid, "unpaired": unpaired,
             "soft_min_eff": 0.0 if unpaired else sm, "short_horizon_soft_min": sm / 2,
             "long_horizon_soft_min": sm * 2, "median_adapt_cost": 100.0, "b2_max": 0.01,
-            "overhead_ratio": overhead, "by_class": by_class or {"banana": sm, "funnel": 3 * sm},
+            "overhead_ratio": overhead, "by_class": by_class or _classes(sm),
             "per_repeat_soft_min": [sm] * 8, "failed_targets": [] if valid else ["banana(d=6): stub"],
             "error": None if valid else "tier1: banana(d=6): stub",
             "confirmation": {"ran": False}, "wall_s": 0.1}
@@ -70,7 +75,7 @@ def lane(tmp_path, monkeypatch):
         if mark == "unpaired":
             return _score(5.0, unpaired=True)
         sm = float(mark)
-        classes = {"banana": sm, "funnel": 3 * sm}
+        classes = _classes(sm)
         classes.update({k: float(v) for k, v in (kv.split("=") for kv in m.group(2).split())})
         return _score(sm, by_class=classes)
 
@@ -123,16 +128,16 @@ def test_a_baseline_that_differs_from_start_is_graded(lane):
 def test_kept_at_the_margin_and_not_below_it(lane):
     ar_dir, lane_dir, _, _ = lane
     _trial(ar_dir, lane_dir, None)
-    below = _trial(ar_dir, lane_dir, _long(1.14))
-    assert below["decision"] == "discard_no_gain" and below["speedup"] == 1.14 and below["best_speedup"] == 1.0
-    at = _trial(ar_dir, lane_dir, _long(1.15))
-    assert at["decision"] == "keep" and at["ratio_vs_best"] == 1.15
-    assert (lane_dir / "runs" / "r" / "incumbent.py").read_text() == _long(1.15)
+    below = _trial(ar_dir, lane_dir, _long(1.19))
+    assert below["decision"] == "discard_no_gain" and below["speedup"] == 1.19 and below["best_speedup"] == 1.0
+    at = _trial(ar_dir, lane_dir, _long(1.2))
+    assert at["decision"] == "keep" and at["ratio_vs_best"] == 1.2
+    assert (lane_dir / "runs" / "r" / "incumbent.py").read_text() == _long(1.2)
     # The next keep is measured against the new best, never against the starting code.
-    nxt = _trial(ar_dir, lane_dir, _long(1.30))
-    assert nxt["decision"] == "discard_no_gain" and nxt["best_speedup"] == 1.15 and nxt["best_trial"] == "T0003"
+    nxt = _trial(ar_dir, lane_dir, _long(1.40))
+    assert nxt["decision"] == "discard_no_gain" and nxt["best_speedup"] == 1.2 and nxt["best_trial"] == "T0003"
     report = autoresearch.trial_report(nxt, "r")
-    assert report[-1] == "Best so far in run r: 1.15x the starting code (T0003). This trial was not kept (discard_no_gain)."
+    assert report[-1] == "Best so far in run r: 1.2x the starting code (T0003). This trial was not kept (discard_no_gain)."
 
 
 def test_tie_band_keeps_only_a_simpler_file(lane):
@@ -193,7 +198,7 @@ def test_exploratory_trials_are_never_kept(lane):
 def test_archive_only_when_a_class_sets_a_record(lane):
     ar_dir, lane_dir, _, _ = lane
     base = _trial(ar_dir, lane_dir, None)
-    assert sorted(base["archive_cells"]) == ["banana__oh_med", "funnel__oh_med"]
+    assert sorted(base["archive_cells"]) == sorted(f"{c}__oh_med" for c in grade.CLASSES)
     # No overall gain, but the funnel class beats its specialist by more than the margin.
     row = _trial(ar_dir, lane_dir, _long(1.0) + "# GRADE 1.0 funnel=9\n".replace("# GRADE", "# grade"))
     assert row["decision"] == "discard_no_gain" and row["archive_cells"] == []
@@ -238,13 +243,48 @@ def test_a_stale_yardstick_stops_a_standard_trial(lane):
 
 def test_decide_rule():
     m, band = autoresearch.IMPROVEMENT_MARGIN, autoresearch.TIE_BAND
-    assert m == grade.IMPROVEMENT_MARGIN == 1.15 and band == 0.02
+    assert m == grade.IMPROVEMENT_MARGIN == 1.20 and band == 0.02
     assert autoresearch.decide(0.5, None, False) == "keep_baseline"
-    assert autoresearch.decide(1.15, 1.0, False) == "keep"
-    assert autoresearch.decide(1.1499, 1.0, True) == "keep_simpler"
-    assert autoresearch.decide(1.1499, 1.0, False) == "discard_no_gain"
+    assert autoresearch.decide(1.2, 1.0, False) == "keep"
+    assert autoresearch.decide(1.1999, 1.0, True) == "keep_simpler"
+    assert autoresearch.decide(1.1999, 1.0, False) == "discard_no_gain"
     assert autoresearch.decide(0.98, 1.0, True) == "keep_simpler"
     assert autoresearch.decide(0.979, 1.0, True) == "discard_no_gain"
+    # A trial that breaks the class floor is never kept: not as a gain, not as the simpler file,
+    # not as the baseline of a run.
+    floor = "banana is 0.30x of the starting code, under the 0.5x class floor"
+    for args in ((0.5, None, False), (3.0, 1.0, False), (0.99, 1.0, True)):
+        assert autoresearch.decide(*args, class_floor=None) in flywheel.KEPT_DECISIONS
+        assert autoresearch.decide(*args, class_floor=floor) == "discard_no_gain"
+
+
+def test_a_trial_under_the_class_floor_is_never_kept(lane):
+    """The yardstick has banana 1.0 and funnel 3.0. A candidate at 3x overall with banana at 0.3x
+    of the starting code bought its speed-up with one class."""
+    ar_dir, lane_dir, _, posted = lane
+    run = lane_dir / "runs" / "r"
+    # As the first graded trial of a run it is not the baseline. It may still fill archive cells.
+    first = _trial(ar_dir, lane_dir, _long("3.0 banana=0.3 funnel=90"))
+    assert first["decision"] == "archive_only" and first["speedup"] == 3.0 and first["tier1_ok"]
+    assert first["class_floor"] == "banana is 0.30x of the starting code, under the 0.5x class floor"
+    assert not (run / "incumbent.py").exists() and "best_speedup_after" not in first
+    _start(lane_dir)
+    assert _trial(ar_dir, lane_dir, None)["decision"] == "keep_baseline"
+    # 3x the best kept speed-up, and still no keep.
+    row = _trial(ar_dir, lane_dir, _long("3.0 banana=0.4 funnel=90"))
+    assert row["decision"] == "discard_no_gain" and row["speedup"] == 3.0 and row["best_speedup"] == 1.0
+    assert "banana is 0.40x" in row["class_floor"]
+    report = autoresearch.trial_report(row, "r")
+    assert any(ln.startswith("CLASS FLOOR: banana is 0.40x of the starting code") for ln in report)
+    assert report[-1].endswith("This trial was not kept (discard_no_gain).")
+    # Within the tie band and simpler, but under the floor.
+    assert _trial(ar_dir, lane_dir, _short("0.99 banana=0.4 funnel=7"))["decision"] == "discard_no_gain"
+    assert (run / "incumbent.py").read_bytes() == A2_START.read_bytes()
+    assert all(p["decision"] not in flywheel.KEPT_DECISIONS for p in posted if p.get("class_floor"))
+    # At the floor exactly the trial is judged by its speed-up, as before.
+    kept = _trial(ar_dir, lane_dir, _long("1.5 banana=0.5 funnel=9"))
+    assert kept["decision"] == "keep" and "class_floor" not in kept
+    assert not any(ln.startswith("CLASS FLOOR") for ln in autoresearch.trial_report(kept, "r"))
 
 
 def test_rerun_reproduces_the_posted_speedup_or_reports_a_mismatch(lane, monkeypatch):

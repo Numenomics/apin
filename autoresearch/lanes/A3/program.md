@@ -15,6 +15,11 @@ Design and evolve the **integrator, momentum-refreshment law, and trajectory-ter
 2. **Respect `autoresearch/RULINGS.md` strictly:** `requires = ["grad"]` only; no unpriced `hvp`/`hess`, no inspecting `oracle` internals, no target fingerprinting.
 3. **Exact-draw invariance + `aux_spec`:** If you carry persistent momentum (`"gaussian"`), unit-sphere microcanonical velocity (`"unit_sphere"`), or a direction/parity bit (`"rademacher"`), you MUST declare its exact stationary law in `aux_spec` and preserve $\pi \otimes \text{aux\_law}$ (including momentum flip on rejection for GHMC/MAMS so detailed balance holds!).
 4. **Simplicity rule:** A candidate within 2% of the run's best speed-up is kept as `keep_simpler` when it has fewer lines, fewer magic constants or at least 15% lower `overhead_ratio` than the incumbent.
+
+   **Class floor:** A trial whose efficiency on any target class is under 0.5x of the starting code's on that class is never kept, whatever its speed-up. The report prints a `CLASS FLOOR` line that names the class.
+
+   **What a trial runs:** For every target, 48 chains of 256 transitions from exact draws are tested and scored, and 24 chains of 16 transitions from the tails gate movement. A trial takes roughly 10 to 30 minutes. `APIN_SUITE_WORKERS` sets how many of its 8 suites run at once (default 2). It changes wall time only.
+
 5. **Never stop early** while trial/wall-clock budget remains.
 
 ## 3. Research Loop & Priority Hypotheses
@@ -30,7 +35,7 @@ Design and evolve the **integrator, momentum-refreshment law, and trajectory-ter
    ```bash
    apin autoresearch eval --lane A3 --run-id <run_id> --codex-ref mams-microcanonical --hypothesis "..."
    ```
-   It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 15%. Use `--dry-run` first to lint/check duplicates without burning a ledger row. On discard, restore from `autoresearch/lanes/A3/runs/<run_id>/incumbent.py` (do **not** run `git checkout`/`git reset` while other agents share the repo).
+   It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 20%. Use `--dry-run` first to lint/check duplicates without burning a ledger row. On discard, restore from `autoresearch/lanes/A3/runs/<run_id>/incumbent.py` (do **not** run `git checkout`/`git reset` while other agents share the repo).
 4. **Real-posterior verification:**
    ```bash
    apin run logdensity --label a3_cand --opt sampler=autoresearch/lanes/A3/submission.py --models blr,eight_schools_noncentered,gp_regr,garch11,eight_schools_centered --reps 3

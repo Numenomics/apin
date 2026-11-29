@@ -2,6 +2,7 @@
 Student-t nu=1.5 defined functionals) and exact-draw invariance (good HMC passes, ULA /
 identity / biased MALA fail, lifted aux kernels work, soft-min LCB)."""
 
+import itertools
 import math
 from pathlib import Path
 
@@ -362,8 +363,8 @@ def test_calibrate_mdb_detects_known_bad_kernels():
     """Review 2 P0#3: graded MDB calibration detects ULA, (1-eps)-MALA, and uncorrected HMC."""
     tgt = shapes.IllCondGaussian(3, seed=9, rotated=False, kappa=9.0)
     rows = invariance.calibrate_mdb(
-        tgt, n_chains=220, k_steps=20, alpha=0.001, seed=3, ula_steps=(0.9,), mala_discounts=(0.5,),
-    )
+        tgt, n_chains=1024, k_steps=20, alpha=0.001, seed=3, ula_steps=(0.9,), mala_discounts=(0.5,),
+    )  # 1,024 chains: at 220 the ULA and the missing Jacobian are found on some seeds only
     by = {r["kernel"]: r for r in rows}
     assert by["ula_h=0.9"]["detected"], by["ula_h=0.9"]
     assert by["mala_discount=0.5"]["detected"], by["mala_discount=0.5"]
@@ -527,3 +528,273 @@ def test_the_a0_starter_still_moves_when_its_tuned_step_is_far_too_long():
         moves += int(not np.array_equal(y, x))
         x = np.asarray(y)
     assert moves >= 5
+
+
+# ------------------------------------------------- long chains: horizon, reads, limits, streams
+
+def _rwm_adapt(oracle, budget, rng):
+    x = np.zeros(oracle.dim)
+    oracle.log_density(x)
+    return {"step": 0.9}, (x, None), [1.0], "none"
+
+
+def _rwm(tuning, chain, oracle, rng):
+    x = chain.position
+    cand = x + tuning["step"] * rng.standard_normal(x.size)
+    if math.log(rng.uniform()) < oracle.log_density(cand) - oracle.log_density(x):
+        return cand, None
+    return x, None
+
+
+def test_the_dispersed_phase_has_its_own_length_and_does_not_touch_the_efficiency():
+    """Phase B runs `dispersed_steps` transitions per chain (default: `k_steps`). Efficiency and
+    its cost come from the exact-start chains alone, so they do not depend on that length."""
+    tgt = shapes.IllCondGaussian(3, seed=17, rotated=False, kappa=4.0)
+    calls = []
+
+    def counted(tuning, chain, oracle, rng):
+        calls.append(1)
+        return _rwm(tuning, chain, oracle, rng)
+
+    kw = {"seed": 5, "n_chains": 48, "k_steps": 20, "n_dispersed": 24}
+    same = invariance.check_target_invariance(tgt, (_rwm_adapt, counted), **kw)
+    assert len(calls) == 48 * 20 + 24 * 20
+    calls.clear()
+    short = invariance.check_target_invariance(tgt, (_rwm_adapt, counted), dispersed_steps=6, **kw)
+    assert len(calls) == 48 * 20 + 24 * 6
+    assert same.passed and short.passed, (same.reason, short.reason)
+    assert (short.ess_gain, short.cost_per_chain, short.short_horizon_eff, short.long_horizon_eff, short.max_z) == (
+        same.ess_gain, same.cost_per_chain, same.short_horizon_eff, same.long_horizon_eff, same.max_z)
+    assert short.transition_cost < same.transition_cost and short.mean_movement_sd > 0.0
+
+
+def test_the_earlier_read_is_spread_over_all_odd_steps():
+    """Chain c is read after the odd step at position floor((c + u_c) * m / n_chains) of the m
+    odd steps, u_c random. Reading the odd steps in turn (c mod m) never got past step
+    2 * n_chains - 1, and reading the middle of each stratum saw only 3 of the 8 odd phases of a
+    16-step cycle, so a kernel off target at the other phases passed."""
+    for seed in range(20):
+        steps = invariance.early_read_steps(48, 256, np.random.default_rng([seed, 997]))
+        assert len(steps) == 48 and steps == sorted(steps)
+        assert all(s % 2 == 0 and 0 <= s < 255 for s in steps)  # 0-based: an odd number of steps done
+        # Each chain stays in its own stratum of the 128 odd steps, so the cover is even.
+        assert all(int(c * 128 / 48) <= s // 2 <= int((c + 1) * 128 / 48) for c, s in enumerate(steps))
+        assert steps[0] <= 4 and steps[-1] >= 250
+        # Every phase of a 16-step cycle is read, and of a 32-step cycle nearly all.
+        assert {s % 16 for s in steps} == set(range(0, 16, 2)), seed
+        assert len({s % 32 for s in steps}) >= 12, seed
+    assert invariance.early_read_steps(48, 256, np.random.default_rng(1)) != invariance.early_read_steps(
+        48, 256, np.random.default_rng(2))
+    rng = np.random.default_rng(3)
+    # A short chain: every odd step is read by the same number of chains.
+    short = invariance.early_read_steps(48, 16, rng)
+    assert sorted(set(short)) == list(range(0, 15, 2)) and all(short.count(s) == 6 for s in set(short))
+    # More chains than odd steps, and chains too short to have an earlier odd step.
+    assert sorted(set(invariance.early_read_steps(192, 16, rng))) == list(range(0, 15, 2))
+    assert invariance.early_read_steps(48, 2, rng) == [0] * 48 and invariance.early_read_steps(48, 1, rng) == []
+
+
+def test_a_kernel_that_is_off_target_only_late_in_a_long_chain_fails_invariance():
+    """A valid random walk whose output is shifted off the target from step 129 to step 255 of a
+    256-step chain and is home again at step 256. The read after the last step sees nothing, so
+    the earlier read must reach the late steps."""
+    tgt = shapes.IllCondGaussian(3, seed=17, rotated=False, kappa=4.0)
+    n_chains, k_steps = 48, 256
+    shift, n = 5.0, [0]
+
+    def away(s: int) -> bool:  # the output of 0-based step s is shifted
+        return 128 <= s <= 254
+
+    def late_shift(tuning, chain, oracle, rng):
+        s = n[0] % k_steps if n[0] < n_chains * k_steps else -1  # -1: a dispersed-start chain
+        n[0] += 1
+        x = chain.position - (shift if s > 0 and away(s - 1) else 0.0)
+        y, _ = _rwm(tuning, Chain(x, None), oracle, rng)
+        y = y + (shift if away(s) else 0.0)
+        oracle.log_density(y)
+        return y, None
+
+    res = invariance.check_target_invariance(tgt, (_rwm_adapt, late_shift), seed=5, n_chains=n_chains,
+                                             k_steps=k_steps, dispersed_steps=16)
+    assert not res.invariance_ok and "after an odd earlier step" in res.reason, res
+
+
+def test_each_phase_has_a_wall_limit_that_grows_with_its_transitions(monkeypatch):
+    """The limits keep the allowance per transition of 300 s for 48 x 16 exact-start and 24 x 16
+    dispersed transitions. The dispersed phase is timed from its own start, not from the start
+    of the exact-start phase before it."""
+    from harness import logdensity
+
+    tgt = shapes.IllCondGaussian(3, seed=17, rotated=False, kappa=4.0)
+    clock = {"t": 0.0, "dt": 0.0}
+    monkeypatch.setattr(logdensity, "_now", lambda: clock["t"])
+
+    def timed(tuning, chain, oracle, rng):
+        clock["t"] += clock["dt"]
+        return _rwm(tuning, chain, oracle, rng)
+
+    def run(dt, **kw):
+        clock.update(t=0.0, dt=dt)
+        return invariance.check_target_invariance(tgt, (_rwm_adapt, timed), seed=5, n_chains=48, n_dispersed=24, **kw)
+
+    # 48 x 64 transitions of 0.3 s take 922 s: over 300 s, inside the 1,200 s of four times the
+    # transitions. The 24 x 16 dispersed transitions that follow take 115 s of their own 300 s.
+    ok = run(0.3, k_steps=64, dispersed_steps=16)
+    assert ok.passed, ok.reason
+    # The same allowance per transition still binds: 0.5 s each is 1,536 s.
+    slow = run(0.5, k_steps=64, dispersed_steps=16)
+    assert not slow.passed and "more than 1200.0 s" in slow.reason, slow.reason
+    # A dispersed phase past its own limit fails: 24 x 16 transitions of 0.9 s are 346 s, while
+    # the 48 x 4 exact-start transitions before it are inside theirs.
+    slow_b = run(0.9, k_steps=4, dispersed_steps=16)
+    assert not slow_b.passed and "more than 300.0 s" in slow_b.reason, slow_b.reason
+    # Short runs keep the 300 s they always had.
+    assert not run(0.5, k_steps=16, dispersed_steps=16).passed
+    assert run(0.3, k_steps=16, dispersed_steps=16).passed
+
+
+def test_adaptation_draws_from_a_stream_of_its_own():
+    """adapt() used to get a generator seeded like the one that draws the exact starts, so its
+    first normals were the numbers the starts are made of. `adapt_seed` picks the stream, and a
+    second call with the same `adapt_seed` on another `seed` repeats the adaptation."""
+    tgt = shapes.IllCondGaussian(3, seed=17, rotated=False, kappa=4.0)
+    seen = []
+
+    def adapt(oracle, budget, rng):
+        seen.append(rng.standard_normal(4))
+        return _rwm_adapt(oracle, budget, rng)
+
+    kw = {"n_chains": 24, "k_steps": 6, "n_dispersed": 24}
+    first = invariance.check_target_invariance(tgt, (adapt, _rwm), seed=5, **kw)
+    assert not np.array_equal(seen[0], np.random.default_rng(5).standard_normal(4))
+    assert np.array_equal(seen[0], np.random.default_rng(invariance.stream_key(5, 101)).standard_normal(4))
+    again = invariance.check_target_invariance(tgt, (adapt, _rwm), seed=9, adapt_seed=5, **kw)
+    assert np.array_equal(seen[1], seen[0])
+    assert again.max_z != first.max_z  # the same adaptation, new chains
+    invariance.check_target_invariance(tgt, (adapt, _rwm), seed=9, **kw)
+    assert np.array_equal(seen[2], np.random.default_rng(invariance.stream_key(9, 101)).standard_normal(4))
+
+
+def test_isolated_and_in_process_runs_adapt_from_the_same_stream(tmp_path):
+    """One file through both paths. Its step size comes from adapt()'s random numbers, so the two
+    results agree only when both paths hand adapt() the same stream."""
+    tgt = shapes.IllCondGaussian(3, seed=17, rotated=False, kappa=4.0)
+    sub = tmp_path / "rwm_random_step.py"
+    sub.write_text(
+        "import math\n"
+        "import numpy as np\n"
+        "def adapt(oracle, budget, rng):\n"
+        "    x = np.zeros(oracle.dim)\n"
+        "    oracle.log_density(x)\n"
+        "    return {'step': 0.3 + float(rng.uniform())}, (x, None), [1.0], 'none'\n"
+        "def transition(tuning, chain, oracle, rng):\n"
+        "    x = chain.position\n"
+        "    cand = x + tuning['step'] * rng.standard_normal(x.size)\n"
+        "    if math.log(rng.uniform()) < oracle.log_density(cand) - oracle.log_density(x):\n"
+        "        return cand, None\n"
+        "    return x, None\n"
+    )
+
+    def numbers(**kw):
+        r = invariance.check_target_invariance(tgt, sub, n_chains=24, k_steps=8, dispersed_steps=4, **kw)
+        return r.passed, r.ess_gain, r.max_z, r.cost_per_chain, r.mean_movement_sd
+
+    inside, isolated = numbers(seed=5, isolated=False), numbers(seed=5, isolated=True)
+    assert inside == isolated and inside[1] > 0.0
+    assert numbers(seed=5, adapt_seed=6, isolated=False) == numbers(seed=5, adapt_seed=6, isolated=True) != inside
+
+
+def test_null_replicates_are_drawn_in_chunks_of_bounded_size(monkeypatch):
+    """The threshold calibration draws 4,000 null replicates. In one piece, 192 chains of a
+    20-walker sampler in 20 dimensions need 2.3 GiB per array, more than a benchmark verifier
+    has. The draws come in chunks, and the threshold is still a calibrated one."""
+    tgt = shapes.IllCondGaussian(6, seed=3, rotated=True, kappa=10.0)
+    spec = {"kind": "normal"}
+    asked = []
+    real = invariance._sample_aux_batch
+
+    def spy(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng):
+        asked.append(n_batches * n_chains * walkers * dim)
+        return real(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng)
+
+    monkeypatch.setattr(invariance, "_sample_aux_batch", spy)
+    monkeypatch.setattr(invariance, "NULL_CHUNK_ELEMENTS", 50_000)
+    invariance._CALIBRATION_CACHE.clear()
+    chunked = invariance.calibrated_omnibus_threshold(tgt, spec, 4, False, [0], 192, 0.005, n_null=400)
+    assert len(asked) > 1 and max(asked) <= 50_000 and sum(asked) == 400 * 192 * 4 * 6
+    monkeypatch.setattr(invariance, "NULL_CHUNK_ELEMENTS", 10**9)
+    invariance._CALIBRATION_CACHE.clear()
+    whole = invariance.calibrated_omnibus_threshold(tgt, spec, 4, False, [0], 192, 0.005, n_null=400)
+    invariance._CALIBRATION_CACHE.clear()
+    # Other random numbers, the same law: both are thresholds of the same test.
+    assert 2.5 < chunked < 5.0 and abs(chunked - whole) < 0.5
+
+
+def test_a_phase_past_its_wall_limit_fails_even_without_an_oracle_call(monkeypatch):
+    """A Counter looks at the clock only when the sampler calls the oracle. A transition that
+    ends past the limit, or that never calls the oracle, is caught after the transition."""
+    from harness import logdensity
+
+    tgt = shapes.IllCondGaussian(3, seed=1, rotated=False, kappa=2.0)
+    clock = [0.0]
+    monkeypatch.setattr(logdensity, "_now", lambda: clock[0])
+    counter = logdensity.Counter(tgt, max_evaluations=10, max_seconds=300.0)
+    clock[0] = 300.0
+    invariance._within_limits(counter)  # at the limit: fine
+    clock[0] = 300.1
+    with pytest.raises(logdensity.BudgetExceeded, match="more than 300.0 s"):
+        invariance._within_limits(counter)
+    assert counter.exceeded  # and the sampler cannot go on with this counter
+
+
+def test_submission_code_gets_streams_that_do_not_name_the_seed_chain_or_step():
+    """A numpy Generator shows the entropy it was seeded with. Seeded with [seed, phase, chain,
+    step], it told a submission the evaluation seed and where it was in which chain, and with
+    those the step at which each chain is read. The streams are keyed by a hash instead."""
+    seen = []
+
+    def adapt(oracle, budget, rng):
+        seen.append(rng.bit_generator.seed_seq.entropy)
+        return {}, (np.zeros(oracle.dim), None), [1.0], "none"
+
+    def transition(tuning, chain, oracle, rng):
+        seen.append(rng.bit_generator.seed_seq.entropy)
+        x = chain.position
+        y = x + 0.5 * rng.standard_normal(x.size)
+        return (y if math.log(rng.uniform()) < oracle.log_density(y) - oracle.log_density(x) else x), None
+
+    tgt = shapes.IllCondGaussian(3, seed=2, rotated=False, kappa=2.0)
+    invariance.check_target_invariance(tgt, (adapt, transition), seed=4321, n_chains=4, k_steps=4,
+                                       adapt_draws=5, check_ranks=False)
+    assert len(seen) == 1 + 4 * 4 + 24 * 4 and len({tuple(e) for e in seen}) == len(seen)
+    for entropy in seen:
+        assert len(entropy) == 4 and all(0 <= w < 2**32 for w in entropy)
+        assert 4321 not in entropy and set(entropy).isdisjoint({10, 20, 101})
+    # The same parts give the same stream, and both execution paths build it from `stream_key`.
+    assert invariance.stream_key(4321, 10, 0, 0) == invariance.stream_key(4321, 10, 0, 0) == list(seen[1])
+    assert invariance.stream_key(4321, 10, 0, 1) != invariance.stream_key(4321, 10, 1, 0)
+
+
+def test_null_chunks_are_sized_from_the_aux_state_as_declared(monkeypatch):
+    """A unit-sphere aux state may be wider than the target, and a product has several parts."""
+    assert invariance._aux_width({"kind": "none"}, 20, 6, False) == 0
+    assert invariance._aux_width({"kind": "normal"}, 20, 6, False) == 120
+    assert invariance._aux_width({"kind": "normal"}, 20, 6, True) == 6
+    assert invariance._aux_width({"kind": "unit_sphere", "dim": 4096}, 20, 6, False) == 20 * 4096
+    assert invariance._aux_width({"kind": "product", "parts": [{"kind": "normal"}, {"kind": "uniform_discrete", "k": 5}]},
+                                 2, 6, False) == 12 + 5
+    tgt = shapes.IllCondGaussian(6, seed=3, rotated=True, kappa=10.0)
+    sizes = []
+    real = invariance._sample_aux_batch
+
+    def spy(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng):
+        out = real(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng)
+        sizes.append(out.size)
+        return out
+
+    monkeypatch.setattr(invariance, "_sample_aux_batch", spy)
+    monkeypatch.setattr(invariance, "NULL_CHUNK_ELEMENTS", 200_000)
+    invariance._CALIBRATION_CACHE.clear()
+    invariance.calibrated_omnibus_threshold(tgt, {"kind": "unit_sphere", "dim": 512}, 2, False, [0], 48, 0.005, n_null=40)
+    invariance._CALIBRATION_CACHE.clear()
+    assert max(sizes) <= 200_000 and len(sizes) > 1

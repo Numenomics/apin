@@ -124,7 +124,7 @@
       const a = agents.get(who(p)) || { name: who(p), model: p.agent_model, trials: 0, best: null };
       a.trials += 1;
       /* A contributor is ranked by the best trial of theirs that was the lane's best when
-         posted. A result inside the 15% margin of the best is not one, so no contributor can
+         posted. A result inside the 20% margin of the best is not one, so no contributor can
          show a number above the lane's best. */
       if (p.step && (!a.best || p.speedup > a.best.speedup)) a.best = p;
       agents.set(a.name, a);
@@ -161,7 +161,7 @@
     const parts = [];
     if (c.failed) parts.push("Could not load every trial of this lane. Reload the page to try again.");
     if (n) parts.push(`${fmt.int(n)} ${n === 1 ? "trial" : "trials"}.`);
-    if (n) parts.push("Speed-up is a sampler's efficiency divided by that of the lane's starting code, scored on eight repeats with fixed seeds. A difference under 15% is noise.");
+    if (n) parts.push("Speed-up is a sampler's efficiency divided by that of the lane's starting code, scored on eight repeats with fixed seeds. A difference under 20% is noise.");
     if (!c.loading && !c.failed && all > n) parts.push(`${fmt.int(all - n)} more ${all - n === 1 ? "was" : "were"} not graded and ${all - n === 1 ? "is" : "are"} in the list below.`);
     $("#reading").textContent = parts.join(" ");
   }

@@ -59,7 +59,7 @@ def test_instruction_names_the_measuring_command_and_the_reward(name):
     cmd = f'uv run apin autoresearch eval --lane {lane} --run-id harbor_dev --no-queue --hypothesis "<one sentence>"'
     assert cmd in text
     assert "--dims" not in text and "--repeats" not in text
-    assert "hidden seeds" in text and "under 15% is noise" in text and "scores zero" in text
+    assert "hidden seeds" in text and "under 20% is noise" in text and "scores zero" in text
     assert "Stan-style reference" in text and "baseline_soft_min" not in text
     for bad in ("\u2014", ";", "**"):
         assert bad not in text.split("```")[0] + text.split("```")[-1], (name, bad)
@@ -78,7 +78,7 @@ def _stub_grader(monkeypatch, soft_min: float = 6e-4):
         sm = soft_min if Path(path).name == "submission.py" else 2e-4
         return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": sm,
                 "short_horizon_soft_min": sm, "long_horizon_soft_min": sm, "b2_max": 0.01,
-                "overhead_ratio": 1.0, "by_class": {"banana": sm}, "per_repeat_soft_min": [sm],
+                "overhead_ratio": 1.0, "by_class": {c: sm for c in grade.CLASSES}, "per_repeat_soft_min": [sm],
                 "confirmation": {"ran": False}, "failed_targets": [], "wall_s": 0.1}
     monkeypatch.setattr(grade, "score_file", score_file)
 

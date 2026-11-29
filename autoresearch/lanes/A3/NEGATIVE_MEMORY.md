@@ -1,6 +1,6 @@
 # Negative Result Memory (`autoresearch/lanes/A3/NEGATIVE_MEMORY.md`)
 
-> **Scoring change, 2026-11-28 (bench-v0.4.0).** Entries dated before this were judged by the previous efficiency measure: the error of late-window means from fixed dispersed starts, which rewarded cheap kernels on chains that did not move. An entry that failed only on its Tier 1 speed-up may no longer hold, and a hypothesis may retry it by naming its ID and this change. Entries about invalid kernels, CmdStan runs or real posteriors are not affected. Entries that mention the p=-4 soft-min or a 5% margin predate the geometric mean over classes and the 15% margin.
+> **Scoring change, 2026-11-28 (bench-v0.4.0).** Entries dated before this were judged by the previous efficiency measure: the error of late-window means from fixed dispersed starts, which rewarded cheap kernels on chains that did not move. An entry that failed only on its Tier 1 speed-up may no longer hold, and a hypothesis may retry it by naming its ID and this change. Entries about invalid kernels, CmdStan runs or real posteriors are not affected. Entries that mention the p=-4 soft-min or a 5% margin predate the geometric mean over classes and the 20% margin.
 
 Pre-seeded from `autoresearch/lanes/A1/NEGATIVE_MEMORY.md` (`NM-001`..`NM-005`):
 - **NM-001:** Naive single-chain windowed warmup early-exit degrades marginal models.

@@ -20,7 +20,8 @@ network_mode = "allowlist"
 allowed_hosts = []
 
 [verifier]
-timeout_sec = 7200.0
+# One candidate run at 256 steps on 2 CPUs takes 20 to 60 minutes, more with targeted checks.
+timeout_sec = 21600.0
 network_mode = "no-network"
 # Grade in a fresh container from the same sealed image, so nothing the agent wrote
 # outside the submission file (harness/, .venv/) reaches the grader.
