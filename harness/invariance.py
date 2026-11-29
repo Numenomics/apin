@@ -252,6 +252,8 @@ def _omnibus_threshold(n_funcs: int, alpha: float) -> float:
 
 
 _CALIBRATION_CACHE: dict[tuple, float] = {}
+# Largest number of values in one array of null replicates (32 MB of float64).
+NULL_CHUNK_ELEMENTS = 4_000_000
 
 
 def calibrated_omnibus_threshold(
@@ -297,32 +299,42 @@ def calibrated_omnibus_threshold(
     max_z_null = np.zeros(n_null, dtype=float)
     n_total_funcs = 0
 
-    # Cold walker latent functionals
-    z_ref_primary = None
-    for idx_pos in range(len(cold_idx)):
-        z_all = target._latent_exact_draws(n_null * n_chains, rng).reshape(n_null, n_chains, target.dim)
-        funcs = target.latent_functionals(z_all)
-        if idx_pos == 0:
-            z_ref_primary = (funcs[first_fn_name] - first_mu) / max(first_sd, 1e-12)
-        for name, (mu_true, sd_true) in truth_base.items():
-            se = sd_true / math.sqrt(n_chains)
-            if se > 0.0:
-                means = funcs[name].mean(axis=1)
-                z_vec = np.abs(means - mu_true) / se
-                max_z_null = np.maximum(max_z_null, z_vec)
-            n_total_funcs += 1
+    # The null replicates are drawn in chunks of at most NULL_CHUNK_ELEMENTS numbers per array.
+    # In one piece, 4,000 replicates of 192 chains of a 20-walker sampler in 20 dimensions need
+    # 2.3 GiB per array, more than a benchmark verifier has.
+    chunk = max(1, min(n_null, NULL_CHUNK_ELEMENTS // max(1, n_chains * walkers * target.dim)))
+    for lo in range(0, n_null, chunk):
+        m = min(chunk, n_null - lo)
+        part = np.zeros(m, dtype=float)
+        count = 0
 
-    # Auxiliary state functionals & aux-position independence
-    if spec["kind"] != "none":
-        aux_batch = _sample_aux_batch(spec, n_null, n_chains, walkers, target.dim, is_1d, rng)
-        aux_funcs, aux_truth = _aux_functionals_and_truth(spec, aux_batch, z_ref_primary, target.dim, is_1d)
-        for name, (mu_true, sd_true) in aux_truth.items():
-            se = sd_true / math.sqrt(n_chains)
-            if se > 0.0:
-                means = aux_funcs[name].mean(axis=1)
-                z_vec = np.abs(means - mu_true) / se
-                max_z_null = np.maximum(max_z_null, z_vec)
-            n_total_funcs += 1
+        # Cold walker latent functionals
+        z_ref_primary = None
+        for idx_pos in range(len(cold_idx)):
+            z_all = target._latent_exact_draws(m * n_chains, rng).reshape(m, n_chains, target.dim)
+            funcs = target.latent_functionals(z_all)
+            if idx_pos == 0:
+                z_ref_primary = (funcs[first_fn_name] - first_mu) / max(first_sd, 1e-12)
+            for name, (mu_true, sd_true) in truth_base.items():
+                se = sd_true / math.sqrt(n_chains)
+                if se > 0.0:
+                    means = funcs[name].mean(axis=1)
+                    part = np.maximum(part, np.abs(means - mu_true) / se)
+                count += 1
+
+        # Auxiliary state functionals & aux-position independence
+        if spec["kind"] != "none":
+            aux_batch = _sample_aux_batch(spec, m, n_chains, walkers, target.dim, is_1d, rng)
+            aux_funcs, aux_truth = _aux_functionals_and_truth(spec, aux_batch, z_ref_primary, target.dim, is_1d)
+            for name, (mu_true, sd_true) in aux_truth.items():
+                se = sd_true / math.sqrt(n_chains)
+                if se > 0.0:
+                    means = aux_funcs[name].mean(axis=1)
+                    part = np.maximum(part, np.abs(means - mu_true) / se)
+                count += 1
+
+        max_z_null[lo:lo + m] = part
+        n_total_funcs = count  # the same in every chunk
 
     # Inter-walker independence null (for walkers > 1)
     if walkers > 1:
@@ -494,20 +506,35 @@ def ess_gain(err: np.ndarray) -> float:
 PHASE_SECONDS = 300.0
 
 
-def early_read_steps(n_chains: int, k_steps: int) -> list[int]:
+def _within_limits(counter: Counter) -> None:
+    """Raise when a phase is past its wall limit. A Counter looks at the clock only when the
+    sampler calls the oracle, so a transition that ends over the limit, or one that never calls
+    the oracle, is caught here, after every transition."""
+    if not counter.exceeded and logdensity._now() - counter.t0 > counter.max_seconds:
+        counter.exceeded = f"more than {counter.max_seconds} s"
+    if counter.exceeded:
+        raise logdensity.BudgetExceeded(counter.exceeded)
+
+
+def early_read_steps(n_chains: int, k_steps: int, rng: np.random.Generator) -> list[int]:
     """The step after which the earlier stationarity read takes each chain: its 0-based index,
     always the end of an odd number of steps and never the last step. Empty when `k_steps` has
     no such step.
 
-    The reads are stratified: chain c takes the odd step at position
-    floor((c + 0.5) * m / n_chains) of the m odd steps, so the chains cover the whole chain
-    length evenly whatever m is. Taking the odd steps in turn (c mod m) would stop at step
-    2 * n_chains - 1 once m exceeds n_chains: 48 chains of 256 steps would never be read past
-    step 95."""
+    The reads are stratified with a random offset: chain c takes the odd step at position
+    floor((c + u_c) * m / n_chains) of the m odd steps, u_c uniform on [0, 1) from `rng`. The
+    chains cover the whole chain length evenly whatever m is, and no step is excluded. Taking
+    the odd steps in turn (c mod m) would stop at step 2 * n_chains - 1 once m exceeds n_chains:
+    48 chains of 256 steps would never be read past step 95. Taking the middle of each stratum
+    would read only a few phases of any short cycle (3 of the 8 odd phases of a 16-step cycle
+    for 48 chains of 256 steps), and a kernel that is off target at the other phases would
+    pass."""
     odd_steps = list(range(0, k_steps - 1, 2))
     if not odd_steps:
         return []
-    return [odd_steps[int((c + 0.5) * len(odd_steps) / n_chains)] for c in range(n_chains)]
+    m = len(odd_steps)
+    u = rng.random(n_chains)
+    return [odd_steps[min(m - 1, int((c + u[c]) * m / n_chains))] for c in range(n_chains)]
 
 
 def check_target_invariance(
@@ -632,7 +659,8 @@ def check_target_invariance(
     # A kernel that leaves the target and is back by the last step (x -> T x -> x, or a slow
     # rotation) is away at some of those steps, and the chains read there show it when it is
     # far enough away for 48 chains to tell (RULINGS.md R-012).
-    early_step = early_read_steps(n_chains, k_steps)
+    # The offsets have a stream of their own, so no other draw moves with them.
+    early_step = early_read_steps(n_chains, k_steps, np.random.default_rng([seed, 997]))
     early_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
     early_aux: list[Any] = []
     # Latent positions of every walker after every step of the exact-start chains.
@@ -653,6 +681,7 @@ def check_target_invariance(
                     aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
                     for s in range(k_steps):
                         pos, aux = sess.step(pos, aux, [seed, 10, c, s])
+                        _within_limits(inv_counter)
                         exact_latent[c, s] = target.to_latent(pos)
                         if early_step and s == early_step[c]:
                             early_pos[c] = pos
@@ -670,6 +699,7 @@ def check_target_invariance(
                     prev_z = target.to_latent(pos[cold_idx[0]])
                     for s in range(disp_steps):
                         pos, aux = sess.step(pos, aux, [seed, 20, c, s])
+                        _within_limits(disp_counter)
                         cur_z = target.to_latent(pos[cold_idx[0]])
                         if s >= half_start:
                             late_displacements.append(float(np.linalg.norm(cur_z - prev_z)))
@@ -684,6 +714,7 @@ def check_target_invariance(
                     inv_counter.reset_step()
                     arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
                     raw_next = transition_fn(tuning, arg, inv_oracle, np.random.default_rng([seed, 10, c, s]))
+                    _within_limits(inv_counter)
                     pos_next, aux_next, _ = normalize_chain(
                         raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
                     )
@@ -707,6 +738,7 @@ def check_target_invariance(
                     disp_counter.reset_step()
                     arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
                     raw_next = transition_fn(tuning, arg, disp_oracle, np.random.default_rng([seed, 20, c, s]))
+                    _within_limits(disp_counter)
                     pos_next, aux_next, _ = normalize_chain(
                         raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
                     )

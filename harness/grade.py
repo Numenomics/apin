@@ -80,6 +80,13 @@ CONFIRM_DISPERSED = 24
 # CLASS_FLOOR times the starting code's is never a gain, whatever its overall speed-up
 # (`class_floor_problem`).
 CLASS_FLOOR = 0.5
+# The target classes of every suite (`build_suite`), which the class floor needs all of.
+CLASSES = ("banana", "funnel", "gaussian_illcond", "hybrid_rosenbrock", "mixture_crossable", "student_t")
+
+# The suites of a pass on seed s use evaluation seeds up to about s + 60,000. The primary seed
+# and the confirmation seed must be further apart, or the targeted check would reuse the random
+# numbers of first-run chains.
+SEED_SPAN = 100_000
 
 # Suites of one Tier 1 pass evaluated at once, unless this environment variable says otherwise.
 # The count changes wall time only, so it is in no configuration and no frozen key.
@@ -430,9 +437,10 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
     `adapt_seed` is its evaluation seed of the first run, so adapt() repeats its first run and
     the tuning under test is the tuning that was rejected. `seed` is the evaluation seed that
     cfg["confirmation_seed"] gives the same slot, so the starts and every transition are new.
-    The check uses CONFIRM_CHAINS chains at level CONFIRM_ALPHA: with four times the chains a
-    bias that made the first rejection is twice as many standard errors wide, and a first
-    rejection that was chance has one chance in a hundred of repeating.
+    The check uses CONFIRM_CHAINS chains at level CONFIRM_ALPHA per family of tests: with four
+    times the chains a bias that made the first rejection is twice as many standard errors wide.
+    For a valid sampler the two families (omnibus, ranks) bound the chance that a checked target
+    fails again at 2 * CONFIRM_ALPHA. The rate itself is measured by the A/A calibration.
 
     The checks stop at the first one that fails: the file is invalid then, and a file rejected
     on many targets would otherwise spend hours confirming it.
@@ -440,6 +448,9 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
     Returns one row per checked target: repeat, index, family, dim, rotated, `first` (the reason
     of the first run) and `confirm` (the reason of the targeted check, "" when it passed)."""
     conf_seed = int(cfg["confirmation_seed"])
+    if abs(conf_seed - int(cfg["seed"])) < SEED_SPAN:
+        raise ValueError(f"the confirmation seed {conf_seed} is within {SEED_SPAN} of the seed {cfg['seed']}: "
+                         "the targeted check would reuse random numbers of the first run")
     rows = []
     runs = res.get("per_repeat") or [res]
     for r, (run, (_, suite)) in enumerate(zip(runs, suites, strict=True)):
@@ -463,17 +474,17 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
 def class_floor_problem(score: dict | None, start: dict | None) -> str | None:
     """What is wrong with a score's class efficiencies next to the starting code's, or None.
 
-    None needs both to have `by_class` with the same class names, every value finite and
-    positive, and every class of `score` at CLASS_FLOOR times the starting code's or more.
-    Otherwise the result is a sentence that names the worst class and its ratio, or says that
-    class efficiencies are missing."""
+    None needs both to have `by_class` with exactly the classes of a suite (CLASSES), every
+    value finite and positive, and every class of `score` at CLASS_FLOOR times the starting
+    code's or more. Otherwise the result is a sentence that names the worst class and its ratio,
+    or says that class efficiencies are missing."""
     def usable(d) -> bool:
         return isinstance(d, dict) and bool(d) and all(
             isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
             for v in d.values())
 
     mine, theirs = (score or {}).get("by_class"), (start or {}).get("by_class")
-    if not usable(mine) or not usable(theirs) or set(mine) != set(theirs):
+    if not usable(mine) or not usable(theirs) or set(mine) != set(CLASSES) or set(theirs) != set(CLASSES):
         return f"class efficiencies are missing, so the {CLASS_FLOOR}x class floor cannot be checked"
     ratio, worst = min((float(mine[c]) / float(theirs[c]), c) for c in sorted(mine))
     if ratio < CLASS_FLOOR:

@@ -569,20 +569,29 @@ def test_the_dispersed_phase_has_its_own_length_and_does_not_touch_the_efficienc
 
 
 def test_the_earlier_read_is_spread_over_all_odd_steps():
-    """Chain c is read after the odd step at position floor((c + 0.5) * m / n_chains) of the m
-    odd steps. Reading the odd steps in turn (c mod m) never got past step 2 * n_chains - 1."""
-    steps = invariance.early_read_steps(48, 256)
-    assert len(steps) == 48 and steps == sorted(steps)
-    assert all(s % 2 == 0 and 0 <= s < 255 for s in steps)  # 0-based: an odd number of steps done
-    assert steps[0] <= 4 and steps[-1] >= 250 and len(set(steps)) == 48
-    gaps = {b - a for a, b in itertools.pairwise(steps)}
-    assert gaps <= {4, 6}, gaps  # even cover: 128 odd steps over 48 chains
+    """Chain c is read after the odd step at position floor((c + u_c) * m / n_chains) of the m
+    odd steps, u_c random. Reading the odd steps in turn (c mod m) never got past step
+    2 * n_chains - 1, and reading the middle of each stratum saw only 3 of the 8 odd phases of a
+    16-step cycle, so a kernel off target at the other phases passed."""
+    for seed in range(20):
+        steps = invariance.early_read_steps(48, 256, np.random.default_rng([seed, 997]))
+        assert len(steps) == 48 and steps == sorted(steps)
+        assert all(s % 2 == 0 and 0 <= s < 255 for s in steps)  # 0-based: an odd number of steps done
+        # Each chain stays in its own stratum of the 128 odd steps, so the cover is even.
+        assert all(int(c * 128 / 48) <= s // 2 <= int((c + 1) * 128 / 48) for c, s in enumerate(steps))
+        assert steps[0] <= 4 and steps[-1] >= 250
+        # Every phase of a 16-step cycle is read, and of a 32-step cycle nearly all.
+        assert {s % 16 for s in steps} == set(range(0, 16, 2)), seed
+        assert len({s % 32 for s in steps}) >= 12, seed
+    assert invariance.early_read_steps(48, 256, np.random.default_rng(1)) != invariance.early_read_steps(
+        48, 256, np.random.default_rng(2))
+    rng = np.random.default_rng(3)
     # A short chain: every odd step is read by the same number of chains.
-    short = invariance.early_read_steps(48, 16)
+    short = invariance.early_read_steps(48, 16, rng)
     assert sorted(set(short)) == list(range(0, 15, 2)) and all(short.count(s) == 6 for s in set(short))
     # More chains than odd steps, and chains too short to have an earlier odd step.
-    assert sorted(set(invariance.early_read_steps(192, 16))) == list(range(0, 15, 2))
-    assert invariance.early_read_steps(48, 2) == [0] * 48 and invariance.early_read_steps(48, 1) == []
+    assert sorted(set(invariance.early_read_steps(192, 16, rng))) == list(range(0, 15, 2))
+    assert invariance.early_read_steps(48, 2, rng) == [0] * 48 and invariance.early_read_steps(48, 1, rng) == []
 
 
 def test_a_kernel_that_is_off_target_only_late_in_a_long_chain_fails_invariance():
@@ -693,3 +702,46 @@ def test_isolated_and_in_process_runs_adapt_from_the_same_stream(tmp_path):
     inside, isolated = numbers(seed=5, isolated=False), numbers(seed=5, isolated=True)
     assert inside == isolated and inside[1] > 0.0
     assert numbers(seed=5, adapt_seed=6, isolated=False) == numbers(seed=5, adapt_seed=6, isolated=True) != inside
+
+
+def test_null_replicates_are_drawn_in_chunks_of_bounded_size(monkeypatch):
+    """The threshold calibration draws 4,000 null replicates. In one piece, 192 chains of a
+    20-walker sampler in 20 dimensions need 2.3 GiB per array, more than a benchmark verifier
+    has. The draws come in chunks, and the threshold is still a calibrated one."""
+    tgt = shapes.IllCondGaussian(6, seed=3, rotated=True, kappa=10.0)
+    spec = {"kind": "normal"}
+    asked = []
+    real = invariance._sample_aux_batch
+
+    def spy(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng):
+        asked.append(n_batches * n_chains * walkers * dim)
+        return real(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng)
+
+    monkeypatch.setattr(invariance, "_sample_aux_batch", spy)
+    monkeypatch.setattr(invariance, "NULL_CHUNK_ELEMENTS", 50_000)
+    invariance._CALIBRATION_CACHE.clear()
+    chunked = invariance.calibrated_omnibus_threshold(tgt, spec, 4, False, [0], 192, 0.005, n_null=400)
+    assert len(asked) > 1 and max(asked) <= 50_000 and sum(asked) == 400 * 192 * 4 * 6
+    monkeypatch.setattr(invariance, "NULL_CHUNK_ELEMENTS", 10**9)
+    invariance._CALIBRATION_CACHE.clear()
+    whole = invariance.calibrated_omnibus_threshold(tgt, spec, 4, False, [0], 192, 0.005, n_null=400)
+    invariance._CALIBRATION_CACHE.clear()
+    # Other random numbers, the same law: both are thresholds of the same test.
+    assert 2.5 < chunked < 5.0 and abs(chunked - whole) < 0.5
+
+
+def test_a_phase_past_its_wall_limit_fails_even_without_an_oracle_call(monkeypatch):
+    """A Counter looks at the clock only when the sampler calls the oracle. A transition that
+    ends past the limit, or that never calls the oracle, is caught after the transition."""
+    from harness import logdensity
+
+    tgt = shapes.IllCondGaussian(3, seed=1, rotated=False, kappa=2.0)
+    clock = [0.0]
+    monkeypatch.setattr(logdensity, "_now", lambda: clock[0])
+    counter = logdensity.Counter(tgt, max_evaluations=10, max_seconds=300.0)
+    clock[0] = 300.0
+    invariance._within_limits(counter)  # at the limit: fine
+    clock[0] = 300.1
+    with pytest.raises(logdensity.BudgetExceeded, match="more than 300.0 s"):
+        invariance._within_limits(counter)
+    assert counter.exceeded  # and the sampler cannot go on with this counter

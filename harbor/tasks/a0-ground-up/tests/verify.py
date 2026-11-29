@@ -272,10 +272,11 @@ def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference:
     improved    start_speedup >= margin, ref_speedup < 1
     solved      start_speedup >= margin, ref_speedup >= 1
 
-    `candidate_by_class` is the candidate's class efficiencies. When it is given, the class
-    floor is checked against the starting code's (grade.class_floor_problem). A candidate that
-    breaks it has outcome no_gain whatever its speed-up, and the result carries the reason as
-    `class_floor`. The reward of a scored candidate is always the reference ratio.
+    `candidate_by_class` is the candidate's class efficiencies. The class floor is checked
+    against the starting code's (grade.class_floor_problem). A candidate that breaks it, or
+    whose class efficiencies are missing, has outcome no_gain whatever its speed-up, and the
+    result carries the reason as `class_floor`. The reward of a scored candidate is always the
+    reference ratio.
     """
     s, r = grade.soft_min(start), grade.soft_min(reference)
     f = None if frontier_problem(start, frontier, margin) else grade.soft_min(frontier)
@@ -296,7 +297,7 @@ def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference:
         out.update(outcome="unscorable", reward=0.0,
                    unscorable_reason=" and ".join(bad) + " failed a check on the verifier seeds")
         return out
-    floor = None if candidate_by_class is None else grade.class_floor_problem({"by_class": candidate_by_class}, start)
+    floor = grade.class_floor_problem({"by_class": candidate_by_class}, start)
     if floor:
         out["class_floor"] = floor
     if out["start_speedup"] < margin or floor:

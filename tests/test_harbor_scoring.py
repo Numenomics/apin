@@ -36,10 +36,21 @@ def verify():
     return _load(ROOT / "harbor" / "verify.py", "apin_harbor_verify_scoring")
 
 
+def _cls(easy, hard=None):
+    """Class efficiencies of a suite: `hard` on hybrid Rosenbrock, `easy` on the other five."""
+    return {c: (easy if hard is None or c != "hybrid_rosenbrock" else hard) for c in grade.CLASSES}
+
+
 def _den(sm, valid=True, by_class=None):
-    """A denominator score. Its one class has the efficiency `sm`, so two of them keep the class
+    """A denominator score. Every class has the efficiency `sm`, so two of them keep the class
     floor exactly when their ratio does."""
-    return {"valid": valid, "soft_min_eff": sm, "by_class": by_class or ({"all": sm} if sm else {})}
+    return {"valid": valid, "soft_min_eff": sm, "by_class": by_class or (_cls(sm) if sm else {})}
+
+
+def _classify(verify, valid, sm, start, reference, frontier=None, **kw):
+    """verify.classify for a candidate whose every class has the efficiency `sm`."""
+    kw.setdefault("candidate_by_class", _cls(sm) if sm else {})
+    return verify.classify(valid, sm, start, reference, frontier, **kw)
 
 
 # ------------------------------------------------------------------------------- outcome rule
@@ -48,47 +59,47 @@ def test_outcome_rule_on_synthetic_numbers(verify):
     m = verify.IMPROVEMENT_MARGIN
     start, ref, front = _den(1.0), _den(2.0), _den(4.0)
 
-    r = verify.classify(False, 0.0, start, ref, front)
+    r = _classify(verify, False, 0.0, start, ref, front)
     assert r["outcome"] == "invalid" and r["reward"] == 0.0
     assert r["ref_speedup"] == r["start_speedup"] == r["frontier_speedup"] == 0.0 and r["gap_closed"] is None
 
-    r = verify.classify(True, 1.0, start, ref, front)  # unchanged starting code
+    r = _classify(verify, True, 1.0, start, ref, front)  # unchanged starting code
     assert r["outcome"] == "no_gain" and r["start_speedup"] == 1.0 and r["reward"] == pytest.approx(0.5)
     assert r["gap_closed"] == 0.0
 
     just_below = m * 0.999
-    assert verify.classify(True, just_below, start, ref, front)["outcome"] == "no_gain"
-    r = verify.classify(True, m, start, ref, front)
+    assert _classify(verify, True, just_below, start, ref, front)["outcome"] == "no_gain"
+    r = _classify(verify, True, m, start, ref, front)
     assert r["outcome"] == "improved" and r["ref_speedup"] == pytest.approx(m / 2.0)
 
-    r = verify.classify(True, 2.0, start, ref, front)
+    r = _classify(verify, True, 2.0, start, ref, front)
     assert r["outcome"] == "solved" and r["reward"] == r["ref_speedup"] == 1.0
     assert r["frontier_speedup"] == 0.5 and r["gap_closed"] == pytest.approx(0.5)  # log 2 / log 4
 
-    r = verify.classify(True, 8.0, start, ref, front)
+    r = _classify(verify, True, 8.0, start, ref, front)
     assert r["gap_closed"] == pytest.approx(1.5)  # beyond the frontier
 
 
 def test_solved_needs_the_margin_even_when_the_reference_is_weak(verify):
     # A reference weaker than the starting code: unchanged code beats it but gained nothing.
-    r = verify.classify(True, 1.0, _den(1.0), _den(0.5), None)
+    r = _classify(verify, True, 1.0, _den(1.0), _den(0.5), None)
     assert r["outcome"] == "no_gain" and r["ref_speedup"] == 2.0 and r["reward"] == 2.0
 
 
 def test_gap_closed_is_null_unless_the_frontier_is_valid_and_ahead(verify):
-    assert verify.classify(True, 2.0, _den(1.0), _den(1.0), _den(0.8))["gap_closed"] is None
-    assert verify.classify(True, 2.0, _den(1.0), _den(1.0), _den(1.0))["gap_closed"] is None
-    r = verify.classify(True, 2.0, _den(1.0), _den(1.0), _den(3.0, valid=False))
+    assert _classify(verify, True, 2.0, _den(1.0), _den(1.0), _den(0.8))["gap_closed"] is None
+    assert _classify(verify, True, 2.0, _den(1.0), _den(1.0), _den(1.0))["gap_closed"] is None
+    r = _classify(verify, True, 2.0, _den(1.0), _den(1.0), _den(3.0, valid=False))
     assert r["gap_closed"] is None and r["frontier_speedup"] is None
-    assert verify.classify(True, 2.0, _den(1.0), _den(1.0), None)["gap_closed"] is None
+    assert _classify(verify, True, 2.0, _den(1.0), _den(1.0), None)["gap_closed"] is None
 
 
 def test_failed_denominators_make_the_run_unscorable_never_1x(verify):
     for start, ref in ((_den(1.0, False), _den(1.0)), (_den(1.0), _den(1.0, False)), (_den(0.0), _den(1.0))):
-        r = verify.classify(True, 3.0, start, ref, None)
+        r = _classify(verify, True, 3.0, start, ref, None)
         assert r["outcome"] == "unscorable" and r["reward"] == 0.0 and r["unscorable_reason"]
     # The candidate's own failure still reads as invalid.
-    assert verify.classify(False, 0.0, _den(1.0, False), _den(1.0), None)["outcome"] == "invalid"
+    assert _classify(verify, False, 0.0, _den(1.0, False), _den(1.0), None)["outcome"] == "invalid"
 
 
 def test_scoring_constants_are_named_once(verify):
@@ -169,7 +180,7 @@ def test_a_frozen_frontier_is_the_starting_code_or_beats_it_by_the_margin(verify
 
 def _den_sha(sha, sm, by_class=None):
     return {"sha256": sha, "valid": sm is not None, "soft_min_eff": sm,
-            "by_class": by_class or ({"all": sm} if sm else {})}
+            "by_class": by_class or (_cls(sm) if sm else {})}
 
 
 def test_frontier_rule_on_synthetic_scores(verify):
@@ -186,50 +197,55 @@ def test_frontier_rule_on_synthetic_scores(verify):
 
 def test_class_floor_problem_names_the_worst_class_or_what_is_missing():
     assert grade.CLASS_FLOOR == 0.5
-    start = {"by_class": {"banana": 2e-3, "funnel": 1e-3, "hybrid_rosenbrock": 1e-4}}
-    ok = {"by_class": {"banana": 8e-3, "funnel": 5e-4, "hybrid_rosenbrock": 1e-4}}  # funnel at exactly 0.5x
+    assert sorted(grade.CLASSES) == sorted({t.family for t in grade.build_suite(1, grade.DIMS)})
+    start = {"by_class": {**_cls(2e-3, 1e-4), "funnel": 1e-3}}
+    ok = {"by_class": {**_cls(8e-3, 1e-4), "funnel": 5e-4}}  # funnel at exactly 0.5x
     assert grade.class_floor_problem(ok, start) is None and grade.class_floor_problem(start, start) is None
-    low = {"by_class": {"banana": 8e-3, "funnel": 4.9e-4, "hybrid_rosenbrock": 3.4e-5}}
+    low = {"by_class": {**_cls(8e-3, 3.4e-5), "funnel": 4.9e-4}}
     assert grade.class_floor_problem(low, start) == (
         "hybrid_rosenbrock is 0.34x of the starting code, under the 0.5x class floor")
     for broken in (None, {}, {"by_class": {}}, {"by_class": {"banana": 8e-3, "funnel": 1e-3}},
                    {"by_class": {**ok["by_class"], "funnel": 0.0}},
                    {"by_class": {**ok["by_class"], "funnel": float("nan")}},
-                   {"by_class": {**ok["by_class"], "student_t": 1.0}}):
+                   {"by_class": {**ok["by_class"], "extra_class": 1.0}}):
         assert "class efficiencies are missing" in grade.class_floor_problem(broken, start), broken
         assert "class efficiencies are missing" in grade.class_floor_problem(ok, broken), broken
+    # Two records that lack the same classes cannot be compared either.
+    one = {"by_class": {"banana": 1.0}}
+    assert "class efficiencies are missing" in grade.class_floor_problem({"by_class": {"banana": 2.0}}, one)
 
 
 def test_a_candidate_under_the_class_floor_has_no_gain_whatever_its_speedup(verify):
-    start = _den(1.0, by_class={"easy": 1.0, "hard": 1.0})
-    ref, front = _den(2.0), _den(4.0, by_class={"easy": 4.0, "hard": 4.0})
+    start = _den(1.0, by_class=_cls(1.0, 1.0))
+    ref, front = _den(2.0), _den(4.0, by_class=_cls(4.0, 4.0))
     # 3x overall, bought with the hard class: 30x on one class, 0.3x on the other.
-    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={"easy": 30.0, "hard": 0.3})
-    assert r["outcome"] == "no_gain" and r["class_floor"].startswith("hard is 0.30x of the starting code")
+    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class=_cls(30.0, 0.3))
+    assert r["outcome"] == "no_gain" and r["class_floor"].startswith("hybrid_rosenbrock is 0.30x of the starting code")
     assert r["start_speedup"] == 3.0 and r["reward"] == r["ref_speedup"] == 1.5  # the raw reference ratio
     assert r["frontier_speedup"] == 0.75
-    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={"easy": 18.0, "hard": 0.5})
+    r = verify.classify(True, 3.0, start, ref, front, candidate_by_class=_cls(18.0, 0.5))
     assert r["outcome"] == "solved" and "class_floor" not in r
     # Class efficiencies that cannot be compared break the floor too.
     r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={})
     assert r["outcome"] == "no_gain" and "missing" in r["class_floor"]
-    # Without the argument the floor is not checked, and a failed candidate stays invalid.
-    assert verify.classify(True, 3.0, start, ref, front)["outcome"] == "solved"
-    r = verify.classify(False, 0.0, start, ref, front, candidate_by_class={"easy": 30.0, "hard": 0.3})
+    # Without class efficiencies there is no gain either, and a failed candidate stays invalid.
+    r = verify.classify(True, 3.0, start, ref, front)
+    assert r["outcome"] == "no_gain" and "missing" in r["class_floor"]
+    r = verify.classify(False, 0.0, start, ref, front, candidate_by_class=_cls(30.0, 0.3))
     assert r["outcome"] == "invalid" and "class_floor" not in r
 
 
 def test_a_frontier_under_the_class_floor_breaks_the_frontier_rule(verify):
-    start = _den_sha("a", 1.0, by_class={"easy": 1.0, "hard": 1.0})
-    assert verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"easy": 18.0, "hard": 0.5})) is None
-    why = verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"easy": 30.0, "hard": 0.3}))
-    assert "class floor" in why and "hard is 0.30x" in why
-    assert "class efficiencies are missing" in verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"easy": 9.0}))
+    start = _den_sha("a", 1.0, by_class=_cls(1.0, 1.0))
+    assert verify.frontier_problem(start, _den_sha("b", 3.0, by_class=_cls(18.0, 0.5))) is None
+    why = verify.frontier_problem(start, _den_sha("b", 3.0, by_class=_cls(30.0, 0.3)))
+    assert "class floor" in why and "hybrid_rosenbrock is 0.30x" in why
+    assert "class efficiencies are missing" in verify.frontier_problem(start, _den_sha("b", 3.0, by_class={"banana": 9.0}))
     # The starting code as its own frontier needs no class efficiencies.
     assert verify.frontier_problem({"sha256": "a", "valid": True, "soft_min_eff": 1.0},
                                    {"sha256": "a", "valid": True, "soft_min_eff": 1.0}) is None
     # Such a frontier is no denominator.
-    r = verify.classify(True, 2.0, start, _den(1.0), _den_sha("b", 3.0, by_class={"easy": 30.0, "hard": 0.3}))
+    r = _classify(verify, True, 2.0, start, _den(1.0), _den_sha("b", 3.0, by_class=_cls(30.0, 0.3)))
     assert r["frontier_speedup"] is None and r["gap_closed"] is None
 
 
@@ -237,11 +253,11 @@ def test_a_frontier_that_breaks_the_rule_is_no_denominator(verify):
     """A frontier scored live after a grader change may be under the margin. A candidate that
     matches it must not be reported as having closed the gap to the frontier."""
     start, ref = _den_sha("a", 1.0), _den_sha("r", 2.0)
-    r = verify.classify(True, 1.08, start, ref, _den_sha("b", 1.08))
+    r = _classify(verify, True, 1.08, start, ref, _den_sha("b", 1.08))
     assert r["frontier_speedup"] is None and r["gap_closed"] is None
     assert r["outcome"] == "no_gain" and r["start_speedup"] == 1.08 and r["ref_speedup"] == 0.54
     # The starting code as its own frontier: a ratio, and no gap to close.
-    r = verify.classify(True, 1.3, start, ref, _den_sha("a", 1.0))
+    r = _classify(verify, True, 1.3, start, ref, _den_sha("a", 1.0))
     assert r["frontier_speedup"] == 1.3 and r["gap_closed"] is None
 
 
@@ -269,7 +285,7 @@ def test_the_freeze_publishes_nothing_for_a_lane_whose_frontier_breaks_the_rule(
             sm = sm_frontier if Path(path).name in ("submission.py", "frontier.py") else sm_start
             return (lane, path, json.dumps(cfg, sort_keys=True)), {"valid": sm is not None, "tier0_ok": True,
                                                                     "tier1_ok": sm is not None, "soft_min_eff": sm or 0.0,
-                                                                    "by_class": {"all": sm} if sm else {}, "wall_s": 0.0}
+                                                                    "by_class": _cls(sm) if sm else {}, "wall_s": 0.0}
         return score
 
     class Inline:  # a pool that runs jobs in this process, so the stub is used
@@ -406,7 +422,7 @@ def _stub_score(soft_min_by_file: dict[str, float | None]):
                     "tier0_info": {"stage": "invariance_smoke"}, "wall_s": 0.0}
         return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": sm,
                 "short_horizon_soft_min": sm / 2, "long_horizon_soft_min": sm * 2, "b2_max": 0.01,
-                "overhead_ratio": 1.5, "by_class": {"banana": sm, "funnel": sm * 3},
+                "overhead_ratio": 1.5, "by_class": {**_cls(sm), "funnel": sm * 3},
                 "per_repeat_soft_min": [sm, sm], "per_repeat_by_class": [], "failed_targets": [], "wall_s": 0.1}
     return score_file
 
@@ -480,7 +496,7 @@ def test_frozen_denominators_are_used_only_when_the_key_matches(verify, tmp_path
     assert {r: d["source"] for r, d in details["denominators"].items()} == {
         "start": "frozen", "reference": "frozen", "frontier": "live"}
     assert details["start_speedup"] == 2.0 and details["ref_speedup"] == 2.0
-    assert details["outcome"] == verify.classify(True, 2.0e-4, scores["start"], scores["reference"])["outcome"]
+    assert details["outcome"] == _classify(verify, True, 2.0e-4, scores["start"], scores["reference"])["outcome"]
 
 
 # ----------------------------------------------------------------- confirmation of rejections
@@ -683,13 +699,13 @@ def test_no_ratio_when_the_first_run_has_no_usable_numbers(verify, judge_stub, t
     # The targeted check measures no score, so a first run without one leaves none.
     assert len(checks) == 1 and r["valid"] and r["unpaired"] and r["confirmation"]["efficiency_source"] == "none"
     # No efficiency survives, so the file cannot serve as a denominator either, live or frozen.
-    assert r["soft_min_eff"] == 0.0 and verify.classify(True, 1.0, r, r)["outcome"] == "unscorable"
+    assert r["soft_min_eff"] == 0.0 and _classify(verify, True, 1.0, r, r)["outcome"] == "unscorable"
 
 
 def _family_score(sm: float) -> dict:
     """A passing score with the classes of `_fake_res`."""
     return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": sm,
-            "by_class": {f: sm for f in _FAMILIES}, "per_repeat_soft_min": [sm, sm], "wall_s": 0.1}
+            "by_class": _cls(sm), "per_repeat_soft_min": [sm, sm], "wall_s": 0.1}
 
 
 def test_confirmed_pass_in_the_verifier_output(verify, judge_stub, tmp_path, monkeypatch):
@@ -698,6 +714,7 @@ def test_confirmed_pass_in_the_verifier_output(verify, judge_stub, tmp_path, mon
     script[cfg["seed"]] = ([[3e-4, 3e-4, 3e-4]] * cfg["repeats"], [["", REJECT, ""]] + [["", "", ""]] * (cfg["repeats"] - 1))
     tests = _tests_dir(tmp_path, "a2-funnel-dynamics")
     real = grade.score_file
+    monkeypatch.setattr(grade, "CLASSES", _FAMILIES)  # the stubbed suites have these three classes
     dens = {"baseline.py": 1e-4, "reference.py": 2e-4, "frontier.py": 4e-4}
     monkeypatch.setattr(grade, "score_file", lambda path, lane, cfg, work_dir, **k: (
         real(path, lane, cfg, work_dir, **k) if Path(path).name == "submission.py"
@@ -724,7 +741,7 @@ def test_a_candidate_under_the_class_floor_in_the_verifier_output(verify, tmp_pa
     def score(path, lane, cfg, work_dir, **k):
         if Path(path).name != "submission.py":
             return _family_score(dens[Path(path).name])
-        return {**_family_score(3e-4), "by_class": {"gaussian_illcond": 3e-3, "funnel": 3e-4, "banana": 3e-5}}
+        return {**_family_score(3e-4), "by_class": {**_cls(3e-4), "gaussian_illcond": 3e-3, "banana": 3e-5}}
 
     monkeypatch.setattr(grade, "score_file", score)
     sub = tmp_path / "cand.py"
@@ -844,3 +861,23 @@ def test_calibration_grades_the_bytes_it_hashed(tmp_path, monkeypatch):
     assert graded[1][1] == "A = 2\n" and rec2["sha256"] == hashlib.sha256(b"A = 2\n").hexdigest()
     assert graded[0][0].name == graded[1][0].name == "sampler.py" and graded[0][0].parent != graded[1][0].parent
     assert sorted(p.name for p in tmp_path.iterdir()) == ["A0_start.json", "sampler.py"]  # snapshots and caches are gone
+
+
+def test_the_targeted_check_refuses_a_confirmation_seed_next_to_the_seed(verify, tmp_path):
+    """The suites of a pass use seeds up to about 60,000 above its seed. A confirmation seed
+    inside that range would hand the targeted check random numbers of first-run chains."""
+    cfg = grade.config(seed=7, confirmation_seed=7 + grade.SEED_SPAN - 1, repeats=1)
+    res, suites = _fake_res(verify, [[1e-3, 1e-3, 1e-3]], [["", REJECT, ""]])
+    with pytest.raises(ValueError, match="confirmation seed"):
+        grade.confirm_targets(tmp_path / "s.py", "A2", cfg, res, suites)
+
+
+def test_calibration_counts_a_file_as_valid_or_invalid_as_a_whole():
+    """The targeted check runs once for a file at the configured repeats. A prefix of its repeats
+    has no verdict of its own, so an invalid file is invalid at every repeat count."""
+    cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_prefix")
+    ok = {"valid": True, "tier0_ok": True, "per_repeat_soft_min": [1.0, 4.0, 1.0, 1.0]}
+    bad = {"valid": False, "tier0_ok": True, "per_repeat_soft_min": [1.0, 4.0, 0.0, 1.0]}
+    assert cal._prefix(ok, 2) == pytest.approx(2.0) and cal._prefix(ok, 4) == pytest.approx(4 ** 0.25)
+    assert cal._prefix(bad, 2) is None and cal._prefix(bad, 4) is None
+    assert cal._rejected({"confirmation": {"ran": True, "passed": True}}) and not cal._rejected({"confirmation": {"ran": False}})

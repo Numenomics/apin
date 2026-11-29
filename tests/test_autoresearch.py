@@ -25,6 +25,11 @@ SMALL = grade.config(dims=(4,), repeats=1, n_chains=36, k_steps=10, adapt_draws=
 
 # --------------------------------------------------------------------------- stubbed grader
 
+def _classes(sm: float) -> dict:
+    """Class efficiencies of a suite: `sm` on every class, three times that on the funnel."""
+    return {**{c: sm for c in grade.CLASSES}, "funnel": 3 * sm}
+
+
 def _score(sm: float | None, *, tier0: bool = True, unpaired: bool = False, by_class: dict | None = None,
            overhead: float = 2.0) -> dict:
     """A grader result. sm=None means a failed Tier 1 check."""
@@ -36,7 +41,7 @@ def _score(sm: float | None, *, tier0: bool = True, unpaired: bool = False, by_c
     return {"valid": valid, "tier0_ok": True, "tier1_ok": valid, "unpaired": unpaired,
             "soft_min_eff": 0.0 if unpaired else sm, "short_horizon_soft_min": sm / 2,
             "long_horizon_soft_min": sm * 2, "median_adapt_cost": 100.0, "b2_max": 0.01,
-            "overhead_ratio": overhead, "by_class": by_class or {"banana": sm, "funnel": 3 * sm},
+            "overhead_ratio": overhead, "by_class": by_class or _classes(sm),
             "per_repeat_soft_min": [sm] * 8, "failed_targets": [] if valid else ["banana(d=6): stub"],
             "error": None if valid else "tier1: banana(d=6): stub",
             "confirmation": {"ran": False}, "wall_s": 0.1}
@@ -70,7 +75,7 @@ def lane(tmp_path, monkeypatch):
         if mark == "unpaired":
             return _score(5.0, unpaired=True)
         sm = float(mark)
-        classes = {"banana": sm, "funnel": 3 * sm}
+        classes = _classes(sm)
         classes.update({k: float(v) for k, v in (kv.split("=") for kv in m.group(2).split())})
         return _score(sm, by_class=classes)
 
@@ -193,7 +198,7 @@ def test_exploratory_trials_are_never_kept(lane):
 def test_archive_only_when_a_class_sets_a_record(lane):
     ar_dir, lane_dir, _, _ = lane
     base = _trial(ar_dir, lane_dir, None)
-    assert sorted(base["archive_cells"]) == ["banana__oh_med", "funnel__oh_med"]
+    assert sorted(base["archive_cells"]) == sorted(f"{c}__oh_med" for c in grade.CLASSES)
     # No overall gain, but the funnel class beats its specialist by more than the margin.
     row = _trial(ar_dir, lane_dir, _long(1.0) + "# GRADE 1.0 funnel=9\n".replace("# GRADE", "# grade"))
     assert row["decision"] == "discard_no_gain" and row["archive_cells"] == []

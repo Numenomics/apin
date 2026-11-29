@@ -110,10 +110,11 @@ def _geo(vals: list[float]) -> float:
 
 
 def _prefix(rec: dict, R: int) -> float | None:
-    """Soft-min at R repeats, or None if the file fails a check within the first R repeats (a
-    failed repeat has soft-min 0; a Tier 0 failure has no repeats at all)."""
+    """Score at R repeats of a file that is valid at the configured repeats, else None."""
     vals = rec.get("per_repeat_soft_min") or []
-    if not rec.get("tier0_ok") or len(vals) < R or min(vals[:R]) <= 0.0:
+    # Validity is that of the whole file at the configured repeats: the targeted check runs once
+    # for the file, so a prefix has no verdict of its own.
+    if not rec.get("valid") or len(vals) < R or min(vals[:R]) <= 0.0:
         return None
     return _geo(vals[:R])
 
