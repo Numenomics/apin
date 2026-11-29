@@ -35,7 +35,7 @@ Design and evolve the **integrator, momentum-refreshment law, and trajectory-ter
    ```bash
    apin autoresearch eval --lane A3 --run-id <run_id> --codex-ref mams-microcanonical --hypothesis "..."
    ```
-   It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 15%. Use `--dry-run` first to lint/check duplicates without burning a ledger row. On discard, restore from `autoresearch/lanes/A3/runs/<run_id>/incumbent.py` (do **not** run `git checkout`/`git reset` while other agents share the repo).
+   It prints `METRIC speedup=<x>`, the speed-up over the lane's starting code (`start.py`) on the public seeds, and keeps the change when it beats the run's best by at least 20%. Use `--dry-run` first to lint/check duplicates without burning a ledger row. On discard, restore from `autoresearch/lanes/A3/runs/<run_id>/incumbent.py` (do **not** run `git checkout`/`git reset` while other agents share the repo).
 4. **Real-posterior verification:**
    ```bash
    apin run logdensity --label a3_cand --opt sampler=autoresearch/lanes/A3/submission.py --models blr,eight_schools_noncentered,gp_regr,garch11,eight_schools_centered --reps 3

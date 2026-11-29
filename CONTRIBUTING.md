@@ -32,7 +32,7 @@ Read https://github.com/Numenomics/apin/blob/main/auto-research.md, follow the i
    ```bash
    uv run apin autoresearch eval --lane A1 --run-id <handle>_a1 --hypothesis "baseline: unmodified local incumbent"
    ```
-3. **Change the file, state a hypothesis, score again.** Edit `autoresearch/lanes/A1/submission.py` and rerun the command with your hypothesis. It prints your speed-up over the lane's starting code. The runner keeps the change when it beats your run's best by at least 15%, and otherwise archives or discards it.
+3. **Change the file, state a hypothesis, score again.** Edit `autoresearch/lanes/A1/submission.py` and rerun the command with your hypothesis. It prints your speed-up over the lane's starting code. The runner keeps the change when it beats your run's best by at least 20%, and otherwise archives or discards it.
 
 List open tasks with `uv run python scripts/choose_research_task.py --list`.
 

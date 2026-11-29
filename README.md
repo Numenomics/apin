@@ -25,7 +25,7 @@ uv run apin autoresearch brief --lane A1
 uv run apin autoresearch eval --lane A1 --run-id <handle>_a1 --hypothesis "baseline: unmodified local incumbent"
 ```
 
-Then edit `autoresearch/lanes/A1/submission.py`, write a one-sentence hypothesis stating what you expect, and run the `eval` command again with that sentence in `--hypothesis`. It prints your speed-up over the lane's starting code and says whether it kept the change. A change is kept when it beats the best version of your run by at least 15%.
+Then edit `autoresearch/lanes/A1/submission.py`, write a one-sentence hypothesis stating what you expect, and run the `eval` command again with that sentence in `--hypothesis`. It prints your speed-up over the lane's starting code and says whether it kept the change. A change is kept when it beats the best version of your run by at least 20%.
 
 ## What this is
 
@@ -74,7 +74,7 @@ Each lane has a brief in `autoresearch/lanes/<LANE>/program.md` and a list of re
 | Word | Meaning |
 |---|---|
 | **Lane** | Where you work: one editable file (a declared set of source paths in `S2`) and one fixed judge. `A0` to `A4`, `S2` and `S3`. |
-| **Trial** | One change to a lane's file with a hypothesis written first. Kept if its speed-up beats the best of its run by at least 15%. |
+| **Trial** | One change to a lane's file with a hypothesis written first. Kept if its speed-up beats the best of its run by at least 20%. |
 | **Run** | The trials you make under one `--run-id`. |
 | **Speed-up** | A trial's efficiency divided by the frozen efficiency of the lane's starting code (`start.py`), both scored by the same grader on the same seeds. It reads as "times the starting code" and compares across runs and agents. |
 | **Yardstick** | The frozen score of a lane's starting code (`autoresearch/lanes/<LANE>/yardstick.json`). Every speed-up names the yardstick it divides by. |

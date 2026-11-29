@@ -1,6 +1,6 @@
 # Negative Result Memory (`autoresearch/lanes/A0/NEGATIVE_MEMORY.md`)
 
-> **Scoring change, 2026-11-28 (bench-v0.4.0).** Entries dated before this were judged by the previous efficiency measure: the error of late-window means from fixed dispersed starts, which rewarded cheap kernels on chains that did not move. An entry that failed only on its Tier 1 speed-up may no longer hold, and a hypothesis may retry it by naming its ID and this change. Entries about invalid kernels, CmdStan runs or real posteriors are not affected. Entries that mention the p=-4 soft-min or a 5% margin predate the geometric mean over classes and the 15% margin.
+> **Scoring change, 2026-11-28 (bench-v0.4.0).** Entries dated before this were judged by the previous efficiency measure: the error of late-window means from fixed dispersed starts, which rewarded cheap kernels on chains that did not move. An entry that failed only on its Tier 1 speed-up may no longer hold, and a hypothesis may retry it by naming its ID and this change. Entries about invalid kernels, CmdStan runs or real posteriors are not affected. Entries that mention the p=-4 soft-min or a 5% margin predate the geometric mean over classes and the 20% margin.
 
 Ground-up Lane A0 starts with a clean slate (no pre-seeded algorithmic priors). Append scoped entries (`NM-A0-001`, ...) only after a mechanism fails cleanly across $\ge 2$ disciplined trials.
 

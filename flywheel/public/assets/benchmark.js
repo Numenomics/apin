@@ -15,10 +15,10 @@
   $("#cmd-collect").innerHTML = cmd("uv run python scripts/collect_harbor_results.py --jobs jobs/");
 
   /* Below this a speed-up is within the noise of the measurement: 1.05 up to bench-v0.3.0,
-     1.15 from bench-v0.4.0 (IMPROVEMENT_MARGIN in harness/grade.py). */
+     1.20 from bench-v0.4.0 (IMPROVEMENT_MARGIN in harness/grade.py). */
   const gain = () => {
     const m = /v(\d+)\.(\d+)/.exec((state.rel && state.rel.release) || "");
-    return m && (Number(m[1]) > 0 || Number(m[2]) >= 4) ? 1.15 : 1.05;
+    return m && (Number(m[1]) > 0 || Number(m[2]) >= 4) ? 1.20 : 1.05;
   };
   const RAMP_TOP = 8;
   const SHAPES = { low: "circle", medium: "triangle", high: "square", max: "diamond" };

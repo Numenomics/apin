@@ -938,7 +938,7 @@ def build_research_brief(
             "## Action Checklist",
             "- Start from the live Flywheel frontier when one exists (`fetch --node <id>` + `--fork-of <id>`), and prefer **composing** compatible verified ideas across lanes (`--combines <id>`) before inventing complex heuristics.",
             "- Score each edit with `uv run apin autoresearch eval --lane " + lane + " --run-id <RUN_ID> --hypothesis \"...\"`. "
-            "It prints the speed-up over the starting code. A difference under 15% is noise.",
+            "It prints the speed-up over the starting code. A difference under 20% is noise.",
             "- Record reusable learnings via `uv run apin autoresearch note add --kind insight --lane " + lane + " --title \"...\" --body \"...\"`.",
             "- Freeze `submission.py` before running full real-Stan verification (`apin run logdensity` + `apin score --submission`).",
         ]

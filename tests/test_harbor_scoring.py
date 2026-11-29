@@ -106,7 +106,7 @@ def test_scoring_constants_are_named_once(verify):
     import inspect
 
     assert inspect.signature(verify.classify).parameters["margin"].default == grade.IMPROVEMENT_MARGIN
-    assert verify.IMPROVEMENT_MARGIN == grade.IMPROVEMENT_MARGIN == 1.15 and grade.REPEATS == 8
+    assert verify.IMPROVEMENT_MARGIN == grade.IMPROVEMENT_MARGIN == 1.20 and grade.REPEATS == 8
     # The verifier is the grader at the standard configuration with the hidden seeds in place of
     # the public ones: nothing else differs.
     hidden, public = verify.scoring_config(), grade.config()

@@ -1724,7 +1724,7 @@ describe("bounded reads", () => {
         parent_id: i > 0 ? `A1:chain:T${String(i - 1).padStart(4, "0")}` : null,
         decision: "keep",
         soft_min_eff: i / 1e4,
-        speedup: 1.06 ** i,
+        speedup: 1.25 ** i,
         created_at: ts(i),
       })), { gate: true }
     );
@@ -1735,7 +1735,7 @@ describe("bounded reads", () => {
     assert.equal(dag.nodes[0].id, "A1:chain:T0100"); // oldest of the newest 300 first
     assert.equal(dag.edges.length, 299); // only edges whose both ends are present
     assert.ok(!("metrics_json" in dag.nodes[0]));
-    // The frontier is the latest step: every trial here is 6% faster than the one before it.
+    // The frontier is the latest step: every trial here is 25% faster than the one before it.
     assert.equal(dag.frontier.A1.id, "A1:chain:T0399");
     assert.equal(dag.frontier.A1.frontier_step, true);
     const small = (await reqJson(env, "GET", "/api/dag?lane=A2")).json;
@@ -2245,7 +2245,7 @@ it("exports nothing that stops the Worker from starting", async () => {
 
 describe("frontier steps (migrations 0005 and 0006)", () => {
   const KEPT = new Set(["keep", "keep_baseline", "keep_simpler"]);
-  const MARGIN = 1.15;
+  const MARGIN = 1.20;
   const byPosition = (a, b) =>
     a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 
@@ -2279,7 +2279,7 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
       const standard = r.yardstick !== null;
       // Only trials on the lane's current yardstick that passed the current gate are compared.
       const eligible = isEligible(r) && passedGate(r) && r.yardstick === current.get(r.lane);
-      // At least MARGIN times the latest step, up to rounding (1.26 over 1.2 counts).
+      // At least MARGIN times the latest step, up to rounding (3.264 over 2.72 counts).
       const step = eligible && (!bar.has(r.lane) || r.speedup >= bar.get(r.lane) * MARGIN * (1 - 1e-12));
       if (step) bar.set(r.lane, r.speedup);
       flags[r.id] = [standard ? 1 : 0, step ? 1 : 0];
@@ -2347,7 +2347,7 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     await post("A2:g:T1", { speedup: null, created_at: ts(3) }); // graded, failed its checks
     await post("A2:g:T2", { speedup: 1, decision: "keep_baseline", created_at: ts(4) });
     await post("A2:g:T3", { speedup: null, created_at: ts(5) });
-    await post("A2:g:T4", { speedup: 1.2, created_at: ts(6) });
+    await post("A2:g:T4", { speedup: 1.3, created_at: ts(6) });
     await post("A2:g:T5", { speedup: 5, decision: "discard_tier1", created_at: ts(7) }); // not kept
     assertConsistent(sqlite, "graded and exploratory");
     const node = async (id) => (await reqJson(env, "GET", `/api/nodes/${encodeURIComponent(id)}`)).json.node;
@@ -2381,45 +2381,45 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     assert.deepEqual(stored(sqlite), before);
   });
 
-  it("a later trial is a step at 1.15 times the latest step, not at 1.149, and a trial under the margin does not move the best", async () => {
+  it("a later trial is a step at 1.2 times the latest step, not at 1.199, and a trial under the margin does not move the best", async () => {
     const { env, sqlite } = makeEnv();
     const post = (id, speedup, at) => reqJson(env, "POST", "/api/nodes", trial(id, { speedup, created_at: ts(at) }));
     await post("A1:m:T1", 1, 1);
-    assert.equal((await post("A1:m:T2", 1.149, 2)).json.node.frontier_step, false);
-    assert.equal((await post("A1:m:T3", 1.15, 3)).json.node.frontier_step, true);
-    // 1.30 beats the best (1.15) by under 15%: not a step, and the bar stays 1.15.
-    assert.equal((await post("A1:m:T4", 1.3, 4)).json.node.frontier_step, false);
-    // 1.3225 is 1.15 times the old best, though under 15% above 1.30: a step.
-    assert.equal((await post("A1:m:T5", 1.3225, 5)).json.node.frontier_step, true);
-    // Rounding does not hide a step that is exactly at the margin (1.6 * 1.15 < 1.84 in floats).
-    await post("A1:r:T1", 1.6, 10);
-    assert.equal((await post("A1:r:T2", 1.84, 11)).json.node.frontier_step, true);
+    assert.equal((await post("A1:m:T2", 1.199, 2)).json.node.frontier_step, false);
+    assert.equal((await post("A1:m:T3", 1.2, 3)).json.node.frontier_step, true);
+    // 1.40 beats the best (1.20) by under 20%: not a step, and the bar stays 1.20.
+    assert.equal((await post("A1:m:T4", 1.4, 4)).json.node.frontier_step, false);
+    // 1.44 is 1.2 times the old best, though under 20% above 1.40: a step.
+    assert.equal((await post("A1:m:T5", 1.44, 5)).json.node.frontier_step, true);
+    // Rounding does not hide a step that is exactly at the margin (2.72 * 1.2 > 3.264 in floats).
+    await post("A1:r:T1", 2.72, 10);
+    assert.equal((await post("A1:r:T2", 3.264, 11)).json.node.frontier_step, true);
     assert.deepEqual(steps(sqlite), ["A1:m:T1", "A1:m:T3", "A1:m:T5", "A1:r:T1", "A1:r:T2"]);
     assertConsistent(sqlite, "margin");
     const frontier = (await reqJson(env, "GET", "/api/frontier?lane=A1")).json.frontier.A1;
-    assert.deepEqual([frontier.id, frontier.speedup], ["A1:r:T2", 1.84]);
+    assert.deepEqual([frontier.id, frontier.speedup], ["A1:r:T2", 3.264]);
     // The full-lane recompute applies the same margin.
     sqlite.exec("UPDATE nodes SET frontier_step = 1 - frontier_step");
     sqlite.exec(BACKFILL_SQL);
     assertConsistent(sqlite, "margin after the backfill");
   });
 
-  it("a database with flags set under the earlier 1.05 margin needs the backfill: it clears the old steps, and a later gain counts again", async () => {
+  it("a database with flags set under an earlier margin (1.05 or 1.15) needs the backfill: it clears the old steps, and a later gain counts again", async () => {
     const { env, sqlite } = makeEnv();
     const post = (id, speedup, at) => reqJson(env, "POST", "/api/nodes", trial(id, { speedup, created_at: ts(at) }));
     await post("A1:u:T1", 1, 1);
-    await post("A1:u:T2", 1.08, 2);
-    // As the deployed database holds it after the Worker of the 1.05 margin: 1.08 is a step.
+    await post("A1:u:T2", 1.16, 2);
+    // As the deployed database holds it after a Worker of the 1.05 or the 1.15 margin: 1.16 is a step.
     sqlite.exec("UPDATE nodes SET frontier_step = 1 WHERE id = 'A1:u:T2'");
     sqlite.exec("UPDATE lane_stats SET steps_dirty = 0");
-    // Without the backfill the stale step is the bar, and a real 1.16 over 1.00 is missed.
-    assert.equal((await post("A1:u:T3", 1.16, 3)).json.node.frontier_step, false);
+    // Without the backfill the stale step is the bar, and a real 1.25 over 1.00 is missed.
+    assert.equal((await post("A1:u:T3", 1.25, 3)).json.node.frontier_step, false);
     // The release step after a margin change (MAINTAINING.md): run the BACKFILL block.
     sqlite.exec(BACKFILL_SQL);
     assert.deepEqual(steps(sqlite), ["A1:u:T1", "A1:u:T3"]);
     assertConsistent(sqlite, "after the backfill of an upgraded database");
-    assert.equal((await post("A1:u:T4", 1.3, 4)).json.node.frontier_step, false);
-    assert.equal((await post("A1:u:T5", 1.34, 5)).json.node.frontier_step, true);
+    assert.equal((await post("A1:u:T4", 1.45, 4)).json.node.frontier_step, false);
+    assert.equal((await post("A1:u:T5", 1.52, 5)).json.node.frontier_step, true);
   });
 
   it("stored flags equal a from-scratch walk after any sequence of writes", async () => {
@@ -2436,8 +2436,8 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
     const pick = (xs) => xs[Math.floor(rand() * xs.length)];
     const LANES_ = ["A1", "A2", "S1"];
-    // Speed-ups on both sides of the margin from each other (1.15 over 1, 1.3225 over 1.15, ...).
-    const SPEEDUPS = [1, 1.03, 1.149, 1.15, 1.16, 1.3, 1.3225, 1.323, 1.5, 1.6, 1.84, 2.2, null];
+    // Speed-ups on both sides of the margin from each other (1.2 over 1, 1.44 over 1.2, ...).
+    const SPEEDUPS = [1, 1.03, 1.199, 1.2, 1.21, 1.4, 1.44, 1.441, 1.7, 2.72, 3.264, 4, null];
     const DECISIONS = ["keep", "keep", "keep_baseline", "keep_simpler", "discard_tier1", "archive_only"];
     // A second yardstick, so lanes switch yardsticks and old ones get later trials.
     const YARDSTICKS = ["A-y1", "A-y1", "A-y2", null];
@@ -2581,20 +2581,20 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     const { env, sqlite } = makeEnv();
     const post = (id, speedup, at, extra = {}) => reqJson(env, "POST", "/api/nodes", trial(id, { speedup, created_at: ts(at), ...extra }));
     await post("A1:r:T1", 1, 10);
-    await post("A1:r:T2", 1.3, 20);
-    await post("A1:r:T3", 1.45, 30); // under 1.15 x 1.3: not a step
-    await post("A1:r:T4", 1.8, 40);
+    await post("A1:r:T2", 1.4, 20);
+    await post("A1:r:T3", 1.6, 30); // under 1.2 x 1.4: not a step
+    await post("A1:r:T4", 2.1, 40);
     assert.deepEqual(steps(sqlite), ["A1:r:T1", "A1:r:T2", "A1:r:T4"]);
-    // 1.20 at position 15 is a step. T2 (1.30) is now under the margin, and T3 (1.45) clears
+    // 1.25 at position 15 is a step. T2 (1.40) is now under the margin, and T3 (1.60) clears
     // it: a trial that was not a step becomes one.
-    const mid = await post("A1:m:T1", 1.2, 15);
+    const mid = await post("A1:m:T1", 1.25, 15);
     assert.equal(mid.json.node.frontier_step, true);
     assert.deepEqual(steps(sqlite), ["A1:r:T1", "A1:m:T1", "A1:r:T3", "A1:r:T4"]);
     // At the very start, with the best speedup so far: the first step, and every other step is beaten.
-    await post("A1:m:T0", 1.8, 1);
+    await post("A1:m:T0", 2.1, 1);
     assert.deepEqual(steps(sqlite), ["A1:m:T0"]);
     // Under the margin in the middle: not a step, and nothing changes.
-    await post("A1:m:T2", 1.9, 25);
+    await post("A1:m:T2", 2.3, 25);
     assert.deepEqual(steps(sqlite), ["A1:m:T0"]);
     // An ineligible trial in the middle changes nothing either.
     await post("A1:m:T3", 9, 5, { decision: "discard_tier1" });
@@ -2616,10 +2616,10 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     // A 2.0x step on yardstick X, reviewed, so it would set the verification bar on X.
     assert.equal((await post("A1:x:T1", "X", 2, 1)).json.node.frontier_step, true);
     await reqJson(env, "POST", `/api/nodes/${encodeURIComponent("A1:x:T1")}/state`, { state: "replicated" }, ADMIN);
-    // Then a new yardstick Y: its 1.0x baseline and a 1.2x improvement are both steps.
+    // Then a new yardstick Y: its 1.0x baseline and a 1.3x improvement are both steps.
     const base = await post("A1:y:T2", "Y", 1, 2);
     assert.deepEqual([base.json.node.frontier_step, base.json.verify_queued], [true, true]);
-    assert.equal((await post("A1:y:T3", "Y", 1.2, 3)).json.node.frontier_step, true);
+    assert.equal((await post("A1:y:T3", "Y", 1.3, 3)).json.node.frontier_step, true);
     assert.deepEqual([(await node("A1:x:T1")).frontier_step, (await node("A1:y:T2")).frontier_step], [false, true]);
     assert.equal(laneYardstick(), "Y");
     assert.equal(await best(), "A1:y:T3");
@@ -2645,10 +2645,10 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     assertConsistent(sqlite, "a stale yardstick");
 
     // A re-post that changes only a trial's yardstick moves the lane too: Z's first trial is the newest.
-    await post("A1:y:T3", "Z", 1.2, 3);
+    await post("A1:y:T3", "Z", 1.3, 3);
     assert.deepEqual([laneYardstick(), await best(), (await chart()).points.map((p) => p.id)], ["Z", "A1:y:T3", ["A1:y:T3"]]);
     assertConsistent(sqlite, "a re-post on a new yardstick");
-    await post("A1:y:T3", "Y", 1.2, 3);
+    await post("A1:y:T3", "Y", 1.3, 3);
     assert.deepEqual(await chart(), c);
     assertConsistent(sqlite, "back on Y");
     // Retracting Y's only trials leaves X as the lane's yardstick, with its own steps.
@@ -2826,8 +2826,8 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
       `INSERT INTO nodes (id, lane, run_id, decision, speedup, yardstick, verified, state, created_at, real_gate, real_stan_passed, real_stan_total)
        VALUES (?, ?, 'old', ?, ?, ?, 0, 'unverified', ?, '${REAL_GATE.id}', 4, 4)`
     );
-    insert.run("A1:old:T1", "A1", "keep", 1.2, "Y1", ts(2)); // between the two steps
-    insert.run("A1:old:T2", "A1", "keep", 1.5, "Y1", ts(4)); // a new best: steps 1, 1.2 and 1.5 once T2 is disputed
+    insert.run("A1:old:T1", "A1", "keep", 1.25, "Y1", ts(2)); // between the two steps
+    insert.run("A1:old:T2", "A1", "keep", 1.6, "Y1", ts(4)); // a new best: steps 1, 1.25 and 1.6 once T2 is disputed
     insert.run("A1:old:T3", "A1", "keep", 9, null, ts(5)); // exploratory
     insert.run("A2:old:T1", "A2", "keep", 1, "Y1", ts(1)); // a lane the Worker never wrote
     insert.run("S1:old:T1", "S1", "keep_baseline", 1, "Y1", ts(1));
@@ -3067,10 +3067,10 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     assert.equal((await post("A1:x:T2", { yardstick: null, speedup: 90 })).json.verify_queued, false);
     // A graded trial that failed its checks has nothing to verify.
     assert.equal((await post("A1:g:T0", { speedup: null })).json.verify_queued, false);
-    // A reviewed graded trial does set it, and a new trial must clear it by 15%.
+    // A reviewed graded trial does set it, and a new trial must clear it by 20%.
     await reqJson(env, "POST", `/api/nodes/${encodeURIComponent("A1:g:T1")}/state`, { state: "replicated" }, ADMIN);
-    assert.equal((await post("A1:g:T2", { speedup: 1.149 })).json.verify_queued, false);
-    assert.equal((await post("A1:g:T3", { speedup: 1.15 })).json.verify_queued, true);
+    assert.equal((await post("A1:g:T2", { speedup: 1.199 })).json.verify_queued, false);
+    assert.equal((await post("A1:g:T3", { speedup: 1.2 })).json.verify_queued, true);
   });
 });
 
@@ -3140,8 +3140,8 @@ describe("real-posterior gate (migration 0006)", () => {
     const f = (await reqJson(env, "GET", "/api/frontier?lane=A1")).json;
     assert.deepEqual([f.frontier.A1.id, f.frontier.A1.real_gate, f.real_gate], ["A1:g:T6", REAL_GATE.id, REAL_GATE.id]);
     // The bar is the latest gated step, not the faster ungated trials before it.
-    assert.equal((await post("A1:g:T7", { ...GATE_PASS, speedup: 1.26 })).json.node.frontier_step, false);
-    assert.equal((await post("A1:g:T8", { ...GATE_PASS, speedup: 1.27 })).json.node.frontier_step, true);
+    assert.equal((await post("A1:g:T7", { ...GATE_PASS, speedup: 1.31 })).json.node.frontier_step, false);
+    assert.equal((await post("A1:g:T8", { ...GATE_PASS, speedup: 1.33 })).json.node.frontier_step, true);
     assert.deepEqual(sqlite.prepare("SELECT id FROM nodes WHERE frontier_step = 1 ORDER BY created_at").all().map((r) => r.id), ["A1:g:T6", "A1:g:T8"]);
     // The backfill agrees.
     const before = sqlite.prepare("SELECT id, frontier_step FROM nodes ORDER BY id").all().map((r) => ({ ...r }));
