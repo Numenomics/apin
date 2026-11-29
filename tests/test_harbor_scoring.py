@@ -115,11 +115,14 @@ def test_scoring_constants_are_named_once(verify):
 
 
 def test_seeds_are_rotated_and_disjoint(verify):
-    retired = {88421077, 39389868, 78210474, 43547104, 64244275, 33259997, 10459241, 28495072, 91346270,
+    retired = {66842685, 16886668, 88421077, 39389868, 78210474, 43547104, 64244275, 33259997, 10459241, 28495072, 91346270,
                72432996, 75713498, 42671534, 64942388, 43003757}
     seeds = [verify.HIDDEN_VERIFIER_SEED, verify.HIDDEN_CONFIRMATION_SEED,
              grade.PUBLIC_SEED, grade.PUBLIC_CONFIRMATION_SEED]
     assert not retired & set(seeds)
+    # A hidden seed must not be found by trying every seed against a stream key
+    # (harness/invariance.py::stream_key), so it has 128 random bits.
+    assert min(verify.HIDDEN_VERIFIER_SEED.bit_length(), verify.HIDDEN_CONFIRMATION_SEED.bit_length()) > 100
     # A seed s uses suites seeded from s to about s + 7919 * repeats + 2,500.
     span = 7919 * grade.REPEATS + 100_000
     for i, a in enumerate(seeds + sorted(retired)):

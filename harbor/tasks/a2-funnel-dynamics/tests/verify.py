@@ -63,8 +63,16 @@ from harness import grade, judge, sandbox
 # Drawn and never shipped, because the A0 starting code got stuck on hybrid Rosenbrock d=20
 # there and an invalid starting code leaves no ratio. For bench-v0.3: 43547104 / 64244275,
 # 33259997 / 10459241, 28495072 / 91346270. For bench-v0.4: 42671534, 64942388, 43003757.
-HIDDEN_VERIFIER_SEED = 66842685
-HIDDEN_CONFIRMATION_SEED = 16886668
+# Drawn for bench-v0.4 and never shipped, because they were too short: 66842685 and confirmation
+# 16886668.
+#
+# The seeds have 128 random bits (`secrets.randbits(128)`). A sampler is handed random generators
+# whose seeds are hashes of the evaluation seed, the chain and the step
+# (harness/invariance.py::stream_key). A seed of eight digits could be found from such a hash by
+# trying every seed within the time adapt() is allowed, and with it the step at which each chain
+# is tested.
+HIDDEN_VERIFIER_SEED = 56366387930497478340236990709909070363
+HIDDEN_CONFIRMATION_SEED = 10874901821020639654675504172075122488
 IMPROVEMENT_MARGIN = grade.IMPROVEMENT_MARGIN
 
 # Lane -> Harbor task directory.

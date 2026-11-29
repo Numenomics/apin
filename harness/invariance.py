@@ -514,8 +514,11 @@ def stream_key(*parts: int) -> list[int]:
     A numpy Generator shows the entropy it was seeded with (`bit_generator.seed_seq.entropy`).
     Seeded with `[seed, phase, chain, step]`, it would tell a submission which chain and step it
     is in and the evaluation seed, and with those the step at which each chain is read. The
-    words are a hash of the parts, so the stream is the same for the same parts and says nothing
-    else. Both execution paths seed from this."""
+    words are a hash of the parts, so the stream is the same for the same parts and does not
+    show them. A hash can still be searched: with a seed of few bits a submission could try
+    every seed. The hidden verifier seeds therefore have 128 random bits (harbor/verify.py). On
+    the public seeds nothing is hidden from a sampler, and RULINGS.md R-003 bans using it. Both
+    execution paths seed from this."""
     digest = hashlib.sha256(repr(tuple(int(x) for x in parts)).encode("utf-8")).digest()
     return [int.from_bytes(digest[i:i + 4], "little") for i in range(0, 16, 4)]
 
@@ -706,9 +709,13 @@ def check_target_invariance(
 
     def score_chain(c: int) -> None:
         for name, err in target.efficiency_errors(chain_latent).items():  # err: (k_steps, walkers)
-            scored.setdefault(name, np.empty((n_chains, k_steps), dtype=float))[c] = walker_mean(err[..., cold_idx])
+            if name not in scored:
+                scored[name] = np.empty((n_chains, k_steps), dtype=float)
+                if len(cold_idx) < walkers:
+                    scored_all[name] = np.empty((n_chains, k_steps), dtype=float)
+            scored[name][c] = walker_mean(err[..., cold_idx])
             if len(cold_idx) < walkers:
-                scored_all.setdefault(name, np.empty((n_chains, k_steps), dtype=float))[c] = walker_mean(err)
+                scored_all[name][c] = walker_mean(err)
 
     half_start = max(0, disp_steps // 2)
     late_displacements: list[float] = []
