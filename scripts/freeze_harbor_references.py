@@ -15,7 +15,8 @@ For each lane this script
   3. keys every score by lane, judge digest, scoring config and the file's SHA-256,
   4. checks the frontier rule (harbor/verify.py::frontier_problem) before it publishes a lane's
      hidden scores. For a lane that breaks it, tests/frontier.py and tests/frozen_scores.json
-     stay as they were and the script exits with status 1.
+     stay as they were and the script exits with status 1. A starting code that fails a check
+     on the public seeds gets no yardstick.json either, with the same exit status.
 
 A file scored for several lanes with the same seam (A0, A2 and A3 run the whole sampler; A1 and A4
 have their own seams) is scored once. Rerun this after any change to a module in the judge digest
@@ -153,9 +154,14 @@ def main(argv: list[str] | None = None) -> int:
 
     stamp = datetime.now(UTC).replace(microsecond=0).isoformat()
     hidden: dict[str, dict] = {lane: {} for lane in lanes}
+    no_yardstick: dict[str, str] = {}
     for lane, role, path, cfg in wanted:
         score = scores[(_seam(lane), grade.sha256(path), json.dumps(cfg, sort_keys=True))]
         if role == "yardstick":
+            if grade.soft_min(score) is None:
+                # A lane cannot divide by a starting code that fails a check on the public seeds.
+                no_yardstick[lane] = score.get("error") or "no usable score"
+                continue
             entry = grade.yardstick_entry(lane, path, cfg, digest, score)
             entry["frozen_at"] = stamp
             out = LANES_DIR / lane / "yardstick.json"
@@ -196,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
               f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. {fix}",
               file=sys.stderr)
-    return 1 if broken else 0
+    for lane, why in no_yardstick.items():
+        print(f"YARDSTICK: autoresearch/lanes/{lane}/start.py fails a check on the public seeds ({why}). Its "
+              f"yardstick.json was not written. Repair the starting code or the grader, then run the sync script "
+              f"and the whole freeze again.", file=sys.stderr)
+    return 1 if broken or no_yardstick else 0
 
 
 if __name__ == "__main__":

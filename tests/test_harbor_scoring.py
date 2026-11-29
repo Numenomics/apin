@@ -537,7 +537,8 @@ def _fake_res(verify, effs, reasons):
 
 REJECT = "invariance rejected on z0_sq: |z|=4.1 > 3.9 (b2_max=0.3)"
 RANKS = "rank test rejected on z0_sq:rank_loc: |z|=3.4 > 3.1"
-STUCK = "stuck/identity kernel: late mean latent step 0 < 0.001"
+STUCK = "stuck/identity kernel: z0 never changed on the 48 exact-start chains"
+LATE = "stuck/identity kernel: late mean latent step 0 < 0.001"  # the dispersed-start gate: checked again
 
 
 class _Check:
@@ -612,7 +613,7 @@ def test_the_targeted_check_reruns_the_same_target_and_tuning_on_new_chains(veri
     assert (grade.CONFIRM_CHAINS, grade.CONFIRM_ALPHA) == (192, 0.01)
     for target, (rep, idx), kw in checks:
         assert target is script["suites"][rep][1][idx]
-        assert kw["n_chains"] == 192 and kw["alpha"] == 0.01 and kw["n_dispersed"] == 24
+        assert kw["n_chains"] == 192 and kw["alpha"] == 0.01 and kw["n_dispersed"] == 96
         assert kw["k_steps"] == cfg["k_steps"] == 256 and kw["dispersed_steps"] == cfg["dispersed_steps"] == 16
         assert kw["adapt_draws"] == cfg["adapt_draws"] and kw["horizon_steps"] == cfg["horizon_steps"]
         assert kw["lane"] == "A2" and kw["isolated"] is True
@@ -824,6 +825,28 @@ def test_a_statistical_rejection_does_not_hide_a_stuck_kernel(verify):
     only = {"per_target": [{"passed": False, "reason": REJECT}, {"passed": True, "reason": ""}]}
     assert not grade.only_statistical(both)
     assert grade.only_statistical(only)
+    # No late movement in 24 dispersed-start chains can be chance, so it is checked again. Exact-
+    # start chains that never change in any of their transitions are final.
+    assert grade.only_statistical({"per_target": [{"passed": False, "reason": LATE}]})
+    assert grade.only_statistical({"per_target": [{"passed": False, "reason": REJECT + "; " + LATE}]})
+    assert not grade.only_statistical({"per_target": [{"passed": False, "reason": LATE + "; " + STUCK}]})
+    assert grade.CONFIRM_DISPERSED == 96
+
+
+def test_no_late_movement_from_dispersed_starts_gets_a_targeted_check(verify, judge_stub, tmp_path):
+    """24 dispersed-start chains of a sampler that seldom moves in the tails can all stand still.
+    The targeted check reads 96 of them on new starts: movement there keeps the file valid, and
+    a kernel that still does not move stays invalid."""
+    script, calls, checks = judge_stub
+    cfg = _cfg(verify)
+    script[cfg["seed"]] = (GOOD[0], [["", LATE, ""], ["", "", ""]])
+    tmp_path.joinpath("s.py").write_text("x = 1\n")
+    r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
+    assert r["valid"] and r["confirmation"]["passed"] and len(checks) == 1
+    assert checks[0][2]["n_dispersed"] == 96 and checks[0][2]["n_chains"] == 192
+    script["confirm"][(0, 1)] = LATE
+    r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w2")
+    assert not r["valid"] and r["confirmation"]["ran"] and not r["confirmation"]["passed"]
 
 
 def test_calibration_reuses_a_score_only_for_the_same_bytes_grader_and_configuration(tmp_path):
@@ -905,3 +928,49 @@ def test_calibration_counts_a_file_as_valid_or_invalid_as_a_whole():
                                 "targets_checked": 3, "targets_failed": 1}
     assert lane["r2"]["n"] == 1 and lane["r2"]["ratios"] == [2.0] and "invalid_copies" not in lane["r2"]
     assert out["pooled"]["verdicts"] == lane["verdicts"] and out["pooled"]["r3"]["n"] == 1
+
+
+def test_the_freeze_writes_no_yardstick_for_a_starting_code_that_fails_on_the_public_seeds(tmp_path, monkeypatch, verify, capsys):
+    """A lane divides every speed-up by its yardstick, so an invalid one must not be written."""
+    freeze = _load(ROOT / "scripts" / "freeze_harbor_references.py", "apin_freeze_yardstick")
+    lanes_dir = tmp_path / "autoresearch" / "lanes"
+    (lanes_dir / "A2").mkdir(parents=True)
+    (lanes_dir / "A2" / "start.py").write_bytes((ROOT / "autoresearch" / "lanes" / "A2" / "start.py").read_bytes())
+    (lanes_dir / "A2" / "yardstick.json").write_text("the yardstick before\n")
+    monkeypatch.setattr(freeze, "ROOT", tmp_path)
+    monkeypatch.setattr(freeze, "LANES_DIR", lanes_dir)
+    monkeypatch.setattr(freeze, "_load_verify", lambda: verify)
+
+    class Inline:
+        def __init__(self, **_):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, job):
+            from concurrent.futures import Future
+            fut = Future()
+            fut.set_result(fn(job))
+            return fut
+
+    def score(valid):
+        def run(args):
+            lane, path, cfg, _work = args
+            return (lane, path, json.dumps(cfg, sort_keys=True)), {
+                "valid": valid, "tier0_ok": True, "tier1_ok": valid, "soft_min_eff": 1.0 if valid else 0.0,
+                "by_class": _cls(1.0), "error": None if valid else "tier1: hybrid_rosenbrock(d=20, rot=False): stuck",
+                "wall_s": 0.0}
+        return run
+
+    monkeypatch.setattr(freeze, "ProcessPoolExecutor", Inline)
+    monkeypatch.setattr(freeze, "_score", score(False))
+    assert freeze.main(["--lanes", "A2", "--public-only"]) == 1
+    assert "YARDSTICK" in capsys.readouterr().err
+    assert (lanes_dir / "A2" / "yardstick.json").read_text() == "the yardstick before\n"
+    monkeypatch.setattr(freeze, "_score", score(True))
+    assert freeze.main(["--lanes", "A2", "--public-only"]) == 0
+    assert json.loads((lanes_dir / "A2" / "yardstick.json").read_text())["valid"] is True

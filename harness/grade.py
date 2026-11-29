@@ -65,16 +65,25 @@ HORIZON_STEPS = 500
 # calibration in harbor/README.md). flywheel/src/index.ts holds the same number as STEP_MARGIN.
 IMPROVEMENT_MARGIN = 1.15
 
-# The Tier 1 invariance and rank tests are statistical, so across the many targets of a pass they
-# reject by chance now and then. A file whose only Tier 1 failures are such rejections is not
-# invalid yet. Each rejected target is checked once more (`confirm_targets`): the same target and
-# the same tuning, new chains on the confirmation seed, CONFIRM_CHAINS of them, tested at level
-# CONFIRM_ALPHA. The file is valid when every such check passes. harbor/README.md gives the rule
-# and its reasons.
-STATISTICAL_REJECTIONS = ("invariance rejected on", "rank test rejected on")
+# Some Tier 1 gates can fail a valid sampler by chance, and across the many targets of a pass they
+# do now and then. A file whose only Tier 1 failures are of these kinds is not invalid yet. Each
+# such target is checked once more (`confirm_targets`): the same target and the same tuning, new
+# chains on the confirmation seed, CONFIRM_CHAINS exact-start chains tested at level
+# CONFIRM_ALPHA and CONFIRM_DISPERSED dispersed-start chains. The file is valid when every such
+# check passes. harbor/README.md gives the rule and its reasons.
+#
+# The kinds, by the start of the failure reason: the two families of stationarity tests, and the
+# movement gate of the dispersed-start chains. That gate reads the late steps of 24 chains
+# started far in the tails. A sampler that seldom moves out there shows no movement at all in
+# some batches of 24: the A1 starting code did on one hybrid Rosenbrock target (late movement 0
+# with 24 chains, 0.30 with 96 chains and the same tuning). A kernel that never moves fails the
+# larger batch too. An exact-start chain that never changes in 48 x K_STEPS transitions is not a
+# matter of chance, so that failure stays final.
+STATISTICAL_REJECTIONS = ("invariance rejected on", "rank test rejected on",
+                          "stuck/identity kernel: late mean latent step")
 CONFIRM_CHAINS = 192
 CONFIRM_ALPHA = 0.01
-CONFIRM_DISPERSED = 24
+CONFIRM_DISPERSED = 96
 
 # A speed-up must not be bought with one class. A file whose efficiency on any class is under
 # CLASS_FLOOR times the starting code's is never a gain, whatever its overall speed-up
