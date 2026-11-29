@@ -24,6 +24,9 @@ scripts/sync_harbor_tests.py first so tests/baseline.py matches start.py.
 
     uv run python scripts/freeze_harbor_references.py --workers 4
     uv run python scripts/freeze_harbor_references.py --public-only --lanes A2
+
+--workers is the number of files graded at once. Each grader run evaluates its suites one by one
+here, unless APIN_SUITE_WORKERS is set: the processes in use are --workers x APIN_SUITE_WORKERS.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -132,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
 
     scores: dict[tuple, dict] = {}
     t0 = time.perf_counter()
+    # The files already run in parallel here, so each grader run evaluates its suites one by one.
+    # Set APIN_SUITE_WORKERS to give every grader run more than one suite at a time.
+    os.environ.setdefault(grade.ENV_SUITE_WORKERS, "1")
     with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futs = {ex.submit(_score, job): key for key, job in jobs.items()}
         for fut in as_completed(futs):

@@ -14,8 +14,9 @@ Decisions (KEPT_DECISIONS in harness/flywheel.py are the kept ones):
   keep             speed-up >= IMPROVEMENT_MARGIN x the best speed-up kept so far in this run
   keep_simpler     within TIE_BAND of that best and simpler than the current incumbent
   archive_only     no overall gain, but a new best score for one target class (MAP-Elites cell)
-  discard_no_gain  anything else that passed every check
-  discard_tier0 / discard_tier1   failed a check (Tier 1 after the confirmation recheck)
+  discard_no_gain  anything else that passed every check, and every trial that breaks the class
+                   floor (a class under grade.CLASS_FLOOR x the starting code), whatever its speed-up
+  discard_tier0 / discard_tier1   failed a check (Tier 1 after the targeted confirmation)
   discard_duplicate / discard_error
   exploratory      passed every check at a non-standard configuration: never kept, no speed-up
 
@@ -191,9 +192,13 @@ def _is_simpler(cand_loc: int, inc_loc: int, cand_consts: int, inc_consts: int,
     return False
 
 
-def decide(speedup: float, best: float | None, simpler: bool) -> str:
+def decide(speedup: float, best: float | None, simpler: bool, class_floor: str | None = None) -> str:
     """Decision for a graded trial that passed every check, given the best speed-up kept so far
-    in this run (None for the run's first graded trial)."""
+    in this run (None for the run's first graded trial). `class_floor` is what
+    grade.class_floor_problem found against the lane's yardstick: a trial that breaks the floor
+    is never kept, not even as the run's baseline."""
+    if class_floor:
+        return "discard_no_gain"
     if best is None:
         return "keep_baseline"
     if speedup >= IMPROVEMENT_MARGIN * best:
@@ -322,6 +327,7 @@ def evaluate_lane_trial(
         "repeats": cfg["repeats"],
         "n_chains": cfg["n_chains"],
         "k_steps": cfg["k_steps"],
+        "dispersed_steps": cfg["dispersed_steps"],
         "adapt_draws": cfg["adapt_draws"],
         "horizon_steps": cfg["horizon_steps"],
         "exploratory": exploratory,
@@ -392,6 +398,7 @@ def evaluate_lane_trial(
                                "error": f"{type(e).__name__}: {e}"})
 
         sp = grade.speedup(score, yd) if yd is not None else None
+        floor = grade.class_floor_problem(score, yd) if sp is not None else None
         if not score.get("tier0_ok"):
             decision = "discard_tier0"
         elif not score.get("valid") or score.get("unpaired") or (not exploratory and sp is None):
@@ -402,7 +409,7 @@ def evaluate_lane_trial(
             simpler = inc_row is not None and _is_simpler(
                 cand_loc, int(inc_row.get("loc") or 0), cand_consts, int(inc_row.get("magic_constants") or 0),
                 float(score.get("overhead_ratio") or 0.0), float(inc_row.get("overhead_ratio") or 0.0))
-            decision = decide(sp, best, simpler)
+            decision = decide(sp, best, simpler, floor)
 
         archived: list[str] = []
         if sp is not None:
@@ -437,11 +444,13 @@ def evaluate_lane_trial(
         "archive_cells": archived,
         "decision": decision,
     }
+    if floor:
+        row["class_floor"] = floor
     if decision in flywheel.KEPT_DECISIONS:
         row["best_speedup_after"] = max(row["speedup"], best or 0.0)
     if decision.startswith("discard_tier"):
         row["error"] = score.get("error") or (
-            "passed only on the confirmation seed; the public seed left a target without an efficiency, "
+            "passed its targeted confirmation, but the public seed left a target without an efficiency, "
             "so there is no score to compare" if score.get("unpaired") else "failed")
         row["failed_targets"] = score.get("failed_targets", [])
         if not score.get("tier0_ok"):
@@ -473,6 +482,9 @@ def trial_report(row: dict, run_id: str) -> list[str]:
         lines.append(f"CLASS_METRIC {cls_name}={cls_val}")
     if row.get("error"):
         lines.append(f"Failed a check: {row['error']}")
+    if row.get("class_floor"):
+        lines.append(f"CLASS FLOOR: {row['class_floor']}. A trial that breaks the class floor is never kept, "
+                     "whatever its speed-up.")
     if row.get("decision") == "discard_duplicate":
         lines.append(DUPLICATE_HINT)
 
