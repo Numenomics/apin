@@ -60,10 +60,11 @@ ADAPT_DRAWS = 100
 HORIZON_STEPS = 500
 
 # A speed-up counts as a gain only when it beats the comparison by this factor. It is the smallest
-# of 1.05, 1.10, 1.15, 1.20 at which a copy of a lane's starting code that differs only in its
-# random numbers counts as a gain over it in fewer than one comparison in twenty (the A/A
-# calibration in harbor/README.md). flywheel/src/index.ts holds the same number as STEP_MARGIN.
-IMPROVEMENT_MARGIN = 1.15
+# multiple of 0.05 that no copy of a lane's starting code reached in the A/A calibration (copies
+# differ only in their random numbers), and at which the spread measured there gives a copy
+# about one chance in twenty or less of counting as a gain, in every lane (harbor/README.md).
+# flywheel/src/index.ts holds the same number as STEP_MARGIN.
+IMPROVEMENT_MARGIN = 1.20
 
 # Some Tier 1 gates can fail a valid sampler by chance, and across the many targets of a pass they
 # do now and then. A file whose only Tier 1 failures are of these kinds is not invalid yet. Each
