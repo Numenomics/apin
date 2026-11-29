@@ -8,9 +8,9 @@ This is a standardised, containerised benchmark for LLMs and coding agents, buil
 
 ## Tasks
 
-The benchmark is five speed-up tasks, one per lane `A0` to `A4`. The agent starts from frozen starting code and makes it faster. The grader (`harness/grade.py`) scores the final file at the standard configuration (dimensions 6 and 20, both budgets `H=150` and `H=1000`, 8 repeats) on hidden seeds. A file that fails an invariance, mixing or replay check is `invalid` and scores `0.0`. A purely statistical rejection counts only after it fails again on a second seed. See [Scoring](#scoring) for the rules.
+The benchmark is five speed-up tasks, one per lane `A0` to `A4`. The agent starts from frozen starting code and makes it faster. The grader (`harness/grade.py`) scores the final file at the standard configuration (dimensions 6 and 20, both budgets `H=150` and `H=1000`, 8 repeats) on hidden seeds. A file that fails an invariance, mixing or replay check is `invalid` and scores `0.0`. A purely statistical rejection counts only after the rejected target fails a targeted check on a second seed. A file whose efficiency on any class is under 0.5x of the starting code's is never a gain. See [Scoring](#scoring) for the rules.
 
-> How `soft_min_eff` works in A0 to A4: the grader takes the geometric mean of the class efficiencies over the six scored classes (`gaussian_illcond`, `funnel`, `banana`, `hybrid_rosenbrock`, `student_t`, `mixture_crossable`). The field keeps its old name for compatibility. Every class counts equally, and the speed-up over the starting code is the geometric mean of the six class speed-ups. A loss on one class must be paid for by gains on the others: halving one class needs a 2x gain spread over the rest. A class where the sampler does not move at all still fails the trial. Before this rule the score was a power mean with $p = -4$, which followed the class with the lowest absolute efficiency alone (hybrid Rosenbrock for every sampler measured), so the other classes had no influence and the score was noisy. Check `by_class` / `CLASS_METRIC` after every edit: a gain on any class raises the score, and a loss on one must be made up elsewhere. The efficiency of a target is the ESS gained per cost unit by chains that start from exact draws (`harness/invariance.py::ess_gain`), so a chain that does not move scores nothing however cheap its steps are.
+> How `soft_min_eff` works in A0 to A4: the grader takes the geometric mean of the class efficiencies over the six scored classes (`gaussian_illcond`, `funnel`, `banana`, `hybrid_rosenbrock`, `student_t`, `mixture_crossable`). The field keeps its old name for compatibility. Every class counts equally, and the speed-up over the starting code is the geometric mean of the six class speed-ups. A loss on one class must be paid for by gains on the others: halving one class needs a 2x gain spread over the rest. A class where the sampler does not move at all still fails the trial. Before this rule the score was a power mean with $p = -4$, which followed the class with the lowest absolute efficiency alone (hybrid Rosenbrock for every sampler measured), so the other classes had no influence and the score was noisy. Check `by_class` / `CLASS_METRIC` after every edit: a gain on any class raises the score, and a loss on one must be made up elsewhere. The efficiency of a target is the ESS gained per cost unit by chains that start from exact draws and run 256 transitions (`harness/invariance.py::ess_gain`), so a chain that does not move scores nothing however cheap its steps are. See [What one target runs](#what-one-target-runs).
 
 | Task | Lane | Starting code (`autoresearch/lanes/<LANE>/start.py`) | Stan-style reference (`tests/reference.py`) | Frontier (`tests/frontier.py`) |
 |---|---|---|---|---|
@@ -40,9 +40,9 @@ The verifier scores only the candidate at run time. It divides the candidate's `
 | `start_speedup` | candidate / starting code. The leaderboard ranks by this |
 | `frontier_speedup` | candidate / the lane's frontier at freeze time (`null` if the frontier fails a check on the hidden seeds). The frontier is the lane's `submission.py`: the starting code until a file beats it by the margin on the hidden seeds |
 | `gap_closed` | `log(candidate/start) / log(frontier/start)`: 0 = no better than the start, 1 = as good as the frontier. `null` unless the frontier is valid and ahead of the start |
-| `outcome` | `invalid` (candidate failed Tier 0, a non-statistical Tier 1 check, or a statistical Tier 1 check on both the verifier seed and the confirmation seed, see [Confirmation](#confirmation-of-statistical-rejections)), `unscorable` (candidate valid, but the starting code or the reference failed a check, so there is no ratio, reward 0, never a substituted 1x), `no_gain` (`start_speedup < 1.15`), `improved` (`start_speedup >= 1.15`, `ref_speedup < 1`), `solved` (`start_speedup >= 1.15`, `ref_speedup >= 1`) |
+| `outcome` | `invalid` (candidate failed Tier 0, a non-statistical Tier 1 check, or a statistical Tier 1 check and then the targeted check of the same target on the confirmation seed, see [Confirmation](#confirmation-of-statistical-rejections)), `unscorable` (candidate valid, but the starting code or the reference failed a check, so there is no ratio, reward 0, never a substituted 1x), `no_gain` (`start_speedup < 1.15`, or the candidate breaks the [class floor](#the-class-floor) whatever its speed-up), `improved` (`start_speedup >= 1.15`, `ref_speedup < 1`), `solved` (`start_speedup >= 1.15`, `ref_speedup >= 1`) |
 
-`reward.json` (numbers only, for Harbor) holds `reward`, `passed`, `solved`, `improved`, `unscorable`, the three speed-ups, `gap_closed` (left out when null), `soft_min_eff`, `start_soft_min`, `reference_soft_min`, `frontier_soft_min`, `short_horizon_soft_min`, `long_horizon_soft_min`, `b2_max`, `overhead_ratio`, `confirmed` (1 when a confirmation run ran and passed), `improvement_margin`, `repeats`, `candidate_wall_s` and the `solution_*` code statistics. `details.json` adds `outcome`, `lane`, `task`, `config`, `judge_digest`, `confirmation` (`ran`, `passed`, `seed`, `failed_targets_first_run`, `failed_targets`, `wall_s`, `efficiency_source`), `reference` (`name`, `file`, `source`: `frozen` or `live`, `valid`), `denominators` (per denominator: `valid`, `source`, `sha256`, soft-mins, `by_class`, `per_repeat_soft_min`, `confirmation`, `error`), the candidate's `by_class` and `per_repeat_soft_min`, and `error` / `failed_targets` / `tier0_info` for an invalid candidate. Scores are rounded to 6 significant digits.
+`reward.json` (numbers only, for Harbor) holds `reward`, `passed`, `solved`, `improved`, `unscorable`, the three speed-ups, `gap_closed` (left out when null), `soft_min_eff`, `start_soft_min`, `reference_soft_min`, `frontier_soft_min`, `short_horizon_soft_min`, `long_horizon_soft_min`, `b2_max`, `overhead_ratio`, `confirmed` (1 when a confirmation run ran and passed), `improvement_margin`, `repeats`, `candidate_wall_s` and the `solution_*` code statistics. `details.json` adds `outcome`, `lane`, `task`, `config`, `judge_digest`, `confirmation` (`ran`, `passed`, `seed`, `failed_targets_first_run`, `failed_targets`, `targets`, `wall_s`, `efficiency_source`), `class_floor` (the reason, only when the candidate breaks the class floor), `reference` (`name`, `file`, `source`: `frozen` or `live`, `valid`), `denominators` (per denominator: `valid`, `source`, `sha256`, soft-mins, `by_class`, `per_repeat_soft_min`, `confirmation`, `error`), the candidate's `by_class` and `per_repeat_soft_min`, and `error` / `failed_targets` / `tier0_info` for an invalid candidate. Scores are rounded to 6 significant digits.
 
 **Frozen scores.** `scripts/freeze_harbor_references.py` writes both kinds in one command. It scores each lane's `start.py` on the public seeds into `autoresearch/lanes/<LANE>/yardstick.json`, copies `autoresearch/lanes/<LANE>/submission.py` to `tests/frontier.py`, and scores `tests/baseline.py`, `tests/reference.py` and `tests/frontier.py` on the hidden seeds into `tests/frozen_scores.json`. Every score is keyed by lane, `judge_digest` (`harness.judge.judge_digest()`), the scoring config and the file's SHA-256. A yardstick also carries an id that changes when its key or its score changes, and every lane trial records that id. The verifier uses a frozen score only when the whole key matches and scores the file live otherwise (`source: "live"` in `details.json`), so a stale freeze only adds run time. The lane loop refuses to grade against a stale yardstick. Refreeze after any change to a module in the judge digest, to a `start.py`, to a reference or to a seed. `tests/test_harbor_scoring.py` fails until you do. The digest covers the modules that can change a score (`logdensity`, `ipc`, `sandbox`, `shapes`, `invariance`, `judge`, `grade`) and leaves out the lane loop's bookkeeping.
 
@@ -52,7 +52,42 @@ The verifier scores only the candidate at run time. It divides the candidate's `
 
 **Isolation.** `tests/test.sh` runs `/app/.venv/bin/python -I /tests/verify.py` in the separate verifier container. It reads the candidate from the path in `--submission` (the task's `artifacts` entry, e.g. `/app/autoresearch/lanes/A0/submission.py`), copies it into a private temporary directory and scores it from there. The harness and interpreter come from the image. The denominators and frozen scores come from `/tests`.
 
+### What one target runs
+
+A Tier 1 pass is 8 separately seeded suites of 13 targets. For each target the grader (`harness/invariance.py::check_target_invariance`) runs `adapt()` once, freezes the tuning, and then runs two sets of chains.
+
+| Chains | Start | Transitions | Used for |
+|---|---|---|---|
+| 48 | exact draws from the target | 256 (`K_STEPS`) | the stationarity tests and the efficiency |
+| 24 | dispersed starts in the tails | 16 (`DISPERSED_STEPS`) | a gate only: the kernel must still move in the second half of these chains |
+
+**Efficiency** is the ESS the 48 exact-start chains gain over their 256 transitions, divided by the cost of those transitions plus the amortised cost of `adapt()`. The dispersed chains are not scored and their cost is not in the efficiency.
+
+**Why 256 transitions.** Up to this change the chains ran 16 transitions. A speed-up measured over 16 transitions differed from the same speed-up measured over 1,024 transitions by up to 29%. Over 128 transitions the difference was up to 20%, and over 256 it was up to 12%, which is inside the 15% margin. On the curved targets the efficiency per step is several times lower over long chains than over 16 steps, so 16 steps overstate what a longer run gains there.
+
+**Stationarity reads.** The tests read every exact-start chain twice: after its last step, and after one odd earlier step. The earlier reads are spread evenly over all odd steps of the chain (chain c of n reads the odd step at position floor((c + 0.5) m / n) of the m odd steps), so the late steps of a long chain are read as often as the early ones.
+
+**Random streams.** One seed per target sets the exact starts, the dispersed starts and every transition's random numbers. `adapt()` draws from a stream of its own.
+
+**Limits.** Each phase has a wall limit of 300 s per 48 x 16 exact-start or 24 x 16 dispersed transitions, so the 48 x 256 exact-start transitions of one target may take 4,800 s and the dispersed phase 300 s. `adapt()` has 300 s. A phase over its limit fails the target, and a timeout is not a statistical rejection.
+
+**Parallel suites.** The 8 suites of a pass run in a pool of processes, 2 at a time by default. `APIN_SUITE_WORKERS` sets the number (1 runs them one by one). The count changes wall time only: the score of a file does not depend on it, and it is in no frozen key.
+
+### The class floor
+
+A speed-up is a geometric mean over classes, so a large gain on one class can pay for a large loss on another. The class floor limits that: a file whose efficiency on any class is under 0.5x of the starting code's efficiency on that class (`CLASS_FLOOR` in `harness/grade.py`) is never a gain, whatever its overall speed-up. `grade.class_floor_problem` names the worst class and its ratio, for example "hybrid_rosenbrock is 0.34x of the starting code, under the 0.5x class floor". The rule applies in three places.
+
+- The lane loop never keeps such a trial (`discard_no_gain`, or `archive_only` when it sets a class record). The reason is in the trial row as `class_floor` and in the printed report.
+- The verifier reports `no_gain` and puts the reason in `details.json` as `class_floor`. The reward is still the reference ratio.
+- A frontier that is not the starting code must keep the floor against the starting code on the hidden seeds (the frontier rule below).
+
+A file whose class efficiencies are missing or do not match the starting code's classes breaks the floor too, because the floor cannot be checked.
+
 ### Frozen scores of bench-v0.4.0
+
+The scores, ratios and run times in this section were measured with 16-step chains. The parent regenerates them for the 256-step protocol.
+
+TODO(parent): numbers
 
 bench-v0.4.0 changes what efficiency measures, in two steps. Up to bench-v0.3.0 it was the error of late-window chain means from fixed dispersed starts. A chain that stayed at its start kept an ESS of about 0.14 on the banana and on hybrid Rosenbrock, so the score rewarded cheap steps over mixing. It is now the ESS gained by chains that start from exact draws. Up to bench-v0.3.0 the classes were also combined with a power mean ($p = -4$), which followed hybrid Rosenbrock alone. They are now combined with a geometric mean. Speed-ups of the two releases are not comparable.
 
@@ -66,7 +101,7 @@ Scores (`soft_min_eff`) at the standard configuration (dimensions 6 and 20, 8 re
 | A3 | 3.398e-3 (`A3-8590f94d8d79`) | 3.326e-3 | 2.161e-3 | 0.65 | the starting code | - |
 | A4 | 3.212e-3 (`A4-a1c4be1aa9e9`) | 3.100e-3 | 2.750e-3 | 0.89 | the starting code | - |
 
-**The frontier rule.** A lane's frontier (`autoresearch/lanes/<LANE>/submission.py`, frozen as `tests/frontier.py`) is its starting code, or a file that passes every check and beats the starting code by `IMPROVEMENT_MARGIN` on the hidden seeds. `scripts/freeze_harbor_references.py` exits with status 1 when a frontier breaks the rule. The earlier frontiers of A1 to A4 were tuned to the measure of bench-v0.3.0. Under this one they scored 0.64x, 0.92x and 0.63x of their starting code on the hidden seeds (A1, A2, A3), and the A4 frontier got stuck on the banana in 6 dimensions, so these four lanes start again from their starting code. The A0 frontier scores 2.42x here and 2.34x on the public seeds.
+**The frontier rule.** A lane's frontier (`autoresearch/lanes/<LANE>/submission.py`, frozen as `tests/frontier.py`) is its starting code, or a file that passes every check, beats the starting code by `IMPROVEMENT_MARGIN` on the hidden seeds and keeps the [class floor](#the-class-floor) there. `scripts/freeze_harbor_references.py` exits with status 1 when a frontier breaks the rule. The earlier frontiers of A1 to A4 were tuned to the measure of bench-v0.3.0. Under this one they scored 0.64x, 0.92x and 0.63x of their starting code on the hidden seeds (A1, A2, A3), and the A4 frontier got stuck on the banana in 6 dimensions, so these four lanes start again from their starting code. The A0 frontier scores 2.42x here and 2.34x on the public seeds.
 
 **The reference is below the starting code in A1 to A4.** The Stan-style reference scores 0.65x to 0.89x of the starting code there, so every file that beats the starting code by the margin is `solved`, and `improved` cannot occur. In A0 the reference is 2.26x the random-walk starting code. Class by class the A2 reference is 0.44x (Student-t) to 1.04x (hybrid Rosenbrock) of the starting code.
 
@@ -75,6 +110,10 @@ Scores (`soft_min_eff`) at the standard configuration (dimensions 6 and 20, 8 re
 One grader run of a single file took 203 s (A0 starting code) to 483 s (A1 reference) while twelve ran in parallel on a shared 24-core machine, and 800 s for the NUTS reference. That is the time of one lane trial and of the verifier's candidate run.
 
 ### A/A calibration of repeats and margin
+
+The tables and rates in this section were measured with 16-step chains. The parent regenerates them for the 256-step protocol.
+
+TODO(parent): numbers
 
 `scripts/calibrate_harbor_noise.py` scored each lane's starting code and 8 copies of it at 8 repeats. Each copy differs only in its random numbers (drawing k extra uniforms at the top of its adapt entry point and, in A0/A2/A3, of `transition()`). The score at R repeats is the geometric mean of the first R per-repeat scores, which matches what the grader computes. Ratio = copy score / starting-code score. A3 has the same code as A2 and is counted once. Results: `harbor/calibration/summary.json` and one JSON per file, each keyed to the judge digest.
 
@@ -94,19 +133,34 @@ Under the power mean of bench-v0.3.0 the same copies spread four times as wide (
 
 ### Confirmation of statistical rejections
 
-When the candidate passes Tier 0 and every Tier 1 failure is a statistical rejection (`invariance rejected on …` or `rank test rejected on …`), the grader runs Tier 1 once more with the same configuration on the configuration's confirmation seed (`HIDDEN_CONFIRMATION_SEED` in the verifier, `PUBLIC_CONFIRMATION_SEED` in the lane loop). Its suites are disjoint from the primary seed's. The candidate is `invalid` only if that run fails too, on any check. Tier 0 failures (lint, replay and the invariance smoke test), non-statistical Tier 1 failures (stuck kernel, adapt-cost cap, exceptions and timeouts in `adapt()` or `transition()`) and a missing file are `invalid` at once.
+The Tier 1 tests are statistical. A pass tests 104 targets at level 0.001 per target and test family, so a sampler that keeps the target is rejected by chance on some target now and then. When the candidate passes Tier 0 and every Tier 1 failure is a statistical rejection (`invariance rejected on …` or `rank test rejected on …`), the grader checks each rejected target once more (`harness/grade.py::confirm_targets`).
 
-After a confirmed pass, the grader keeps the first run's efficiency numbers. The judge reports every target's efficiency even when a check fails (zeroing only the suite's score), so the grader rebuilds the score from those target efficiencies with the judge's formulas (`scores_from_targets`, checked against the judge on every passing run). Those numbers stay paired with the frozen denominators (`efficiency_source: first_run_paired`). If a target reported no positive efficiency in the first run, there is nothing paired to report: the result is `unscorable` (`efficiency_source: none`), because a score from the confirmation seed cannot be divided by denominators scored on the verifier seed. The same rule applies to a denominator scored live or frozen.
+| | First run | Targeted check |
+|---|---|---|
+| Target | suite r, position i | the same target object |
+| `adapt()` | on the target's evaluation seed | on the same seed (`adapt_seed`), so the tuning is the one that was rejected |
+| Starts and transitions | the target's evaluation seed | the seed the confirmation seed gives the same slot (`HIDDEN_CONFIRMATION_SEED` in the verifier, `PUBLIC_CONFIRMATION_SEED` in the lane loop) |
+| Exact-start chains | 48 | 192 (`CONFIRM_CHAINS`) |
+| Test level | 0.001 | 0.01 (`CONFIRM_ALPHA`) |
+| Transitions | 256, and 24 x 16 dispersed | the same |
 
-The table was measured for bench-v0.3.0 and has not been repeated for bench-v0.4.0. Its rates are too low for bench-v0.4.0: in the A/A calibration above 9 of 32 valid copies were rejected at first pass, against 4 of 32 in the table. If the confirmation run rejects independently at a rate of 21% to 28%, 4% to 8% of valid files are `invalid` by chance. That figure is a projection: confirmation runs were not measured for this release. A lower test level would cut it. It needs a power check against biased samplers first and is not part of this release.
+The candidate is valid when every rejected target passes its targeted check. Any failure of that check, statistical or not, leaves it `invalid`. Tier 0 failures (lint, replay and the invariance smoke test), non-statistical Tier 1 failures (stuck kernel, adapt-cost cap, exceptions and timeouts in `adapt()` or `transition()`) and a missing file are `invalid` at once, with no check.
 
-| | Single pass | With confirmation |
+The reasons for this form. A rejection is either chance in the 48 chains or a bias of that tuning on that target. New chains on the same tuning separate the two, and a second pass over other targets and other tunings would not. With four times the chains a bias of a given size is twice as many standard errors wide. The check tests one target where a pass tests 104, so the looser level of 0.01 keeps the chance of a second false rejection near 2 in 100 per checked target (two test families, each at level 0.01) and makes the check more sensitive to a bias. The check costs four times the exact-start chains of one target. The earlier rule cost a second Tier 1 pass.
+
+`details.json` lists every checked target under `confirmation.targets`: `repeat`, `index`, `family`, `dim`, `rotated`, the reason of the first run (`first`) and the reason of the targeted check (`confirm`, empty when it passed).
+
+After a confirmed pass, the grader keeps the first run's efficiency numbers. The judge reports every target's efficiency even when a check fails (zeroing only the suite's score), so the grader rebuilds the score from those target efficiencies with the judge's formulas (`scores_from_targets`, checked against the judge on every passing run). Those numbers stay paired with the frozen denominators (`efficiency_source: first_run_paired`). If a target reported no positive efficiency in the first run, there is nothing paired to report: the result is `unscorable` (`efficiency_source: none`), because the targeted check measures no score that could be divided by denominators scored on the verifier seed. The same rule applies to a denominator scored live or frozen.
+
+No rate has been measured for the targeted check yet. Up to this change the confirmation was a second full Tier 1 pass on the confirmation seed. The table below was measured for that earlier rule at bench-v0.3.0 and is kept as a record. In the A/A calibration above, 9 of 32 valid copies were rejected at first pass with 16-step chains.
+
+| | Single pass | With the earlier confirmation (a second Tier 1 pass) |
 |---|---|---|
 | A/A copies `invalid` at 8 repeats (32 copies) | 6 (4 chance rejections, 2 stuck A0 stubs) | 3 (all the A0 RWM stub getting stuck: 2 at once, 1 in its confirmation run) |
 | Chance rejections still `invalid` | 4 of 4 | 0 of 4 on their own account. The 4th copy then got stuck |
 | False `invalid` rate of a valid sampler that does not get stuck | ≈ 12.5% per file (4/32), ≈ 49% chance of one per 5-task sweep | ≈ 1.6% per file (two independent rejections, 0.125², 8% at the 95% upper bound), ≈ 8% per sweep |
 
-Data: `harbor/calibration/confirmation_rerun.json`. Confirmation adds one Tier 1 pass of the candidate and runs only after a statistical rejection: 195 to 420 s for the copies here and 420 s for the A1 frontier on this loaded machine (about the candidate-only time minus Tier 0). A sampler that gets stuck on some seeds, like the A0 RWM stub on hybrid Rosenbrock d=20, is still marked `invalid` because getting stuck is a real defect at that seed.
+Data: `harbor/calibration/confirmation_rerun.json`. A sampler that gets stuck on some seeds, like the A0 RWM stub on hybrid Rosenbrock d=20, is still marked `invalid` because getting stuck is a real defect at that seed.
 
 ### How the reference compares with CmdStan
 

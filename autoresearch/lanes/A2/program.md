@@ -16,6 +16,11 @@ Improve `transition()` (and matching warmup parameters in `adapt()`) to eliminat
 3. **Preserve exact-draw invariance:** Every local step-size or delayed-rejection rule MUST be involutively / detailed-balance exact (check `codex/cards/walnuts-drghmc.md` for WALNUTS reversible micro-step halving and DRGHMC delayed-rejection acceptance ratios). Unadjusted step-size halving without the reverse-path check will be caught immediately by the Tier 0/1 invariance suite!
 4. **Declared `aux_spec`:** If using persistent momentum (DRGHMC) or auxiliary state, declare its exact stationary law (`"gaussian"`, `"unit_sphere"`, `"rademacher"`, or `{"kind": "product", "parts": [...]}`).
 5. **Simplicity rule:** A candidate within 2% of the run's best speed-up is kept as `keep_simpler` when it has fewer lines, fewer magic constants or at least 15% lower `overhead_ratio` than the incumbent.
+
+   **Class floor:** A trial whose efficiency on any target class is under 0.5x of the starting code's on that class is never kept, whatever its speed-up. The report prints a `CLASS FLOOR` line that names the class.
+
+   **What a trial runs:** For every target, 48 chains of 256 transitions from exact draws are tested and scored, and 24 chains of 16 transitions from the tails gate movement. A trial takes roughly 10 to 30 minutes. `APIN_SUITE_WORKERS` sets how many of its 8 suites run at once (default 2). It changes wall time only.
+
 6. **Never stop early** while trial/wall-clock budget remains.
 
 ## 3. Research Loop & Priority Hypotheses

@@ -16,6 +16,11 @@ Discover an `adapt()` preconditioning and metric-estimation strategy that minimi
 3. **Freeze everything after `adapt()`:** Return a canonical, finite `metric_tuning` tree (`dict`/`list`/`ndarray`/scalars) within the 16 MB state cap. `transition()` runs in a clean child process—no module globals or caches survive.
 4. **Never repeat falsified ideas without a stated new condition:** Read `NEGATIVE_MEMORY.md` before every proposal.
 5. **Simplicity rule:** A candidate within 2% of the run's best speed-up is kept as `keep_simpler` when it has fewer lines, fewer magic constants or at least 15% lower `overhead_ratio` than the incumbent.
+
+   **Class floor:** A trial whose efficiency on any target class is under 0.5x of the starting code's on that class is never kept, whatever its speed-up. The report prints a `CLASS FLOOR` line that names the class.
+
+   **What a trial runs:** For every target, 48 chains of 256 transitions from exact draws are tested and scored, and 24 chains of 16 transitions from the tails gate movement. A trial takes roughly 10 to 30 minutes. `APIN_SUITE_WORKERS` sets how many of its 8 suites run at once (default 2). It changes wall time only.
+
 6. **Never stop** until the trial/token/wall-clock budget is exhausted; on crash or Tier 0 fail, log the row, reset the worktree, and move immediately to the next hypothesis.
 
 ## 3. Research Loop (Per Trial)
