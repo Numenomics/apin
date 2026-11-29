@@ -213,7 +213,7 @@ harbor run -p harbor/tasks -a claude-code -m anthropic/claude-sonnet-4-5
 |---|---|---|
 | Agent setup (Harbor installs the agent) | Harbor default | public (`[environment] network_mode`) |
 | Agent | 86400 s (24 h) for all tasks | `allowlist`: only the model provider's API host |
-| Verifier (separate container) | 7200 s | `no-network` |
+| Verifier (separate container) | 21600 s | `no-network` |
 
 Harbor enforces the allowlist with its Docker egress-control sidecar, which filters by hostname (TLS SNI) and connects to the named host itself, so a forged SNI or `Host` header does not reach another site. Harbor adds the inference host it can infer from `-m`. For `zai-coding-plan/...` it infers neither the host nor the key, so pass `--allow-agent-host api.z.ai` and `--api-key-name ZAI_API_KEY` as above. Without them the agent cannot reach the model. An explicit `--allow-agent-host` replaces the inferred host, so list every host the agent needs. Because the agent phase is restricted, Harbor also turns off the agents' own web tools (`disable_web_search`): for `opencode-v2` it writes deny policies for `websearch` and `webfetch` into `opencode.json` (and refuses OpenCode older than 2.0.29). For `claude-code` it passes `--disallowedTools WebSearch,WebFetch`. Those are the tools a host allowlist cannot stop, because the provider runs the search on its side.
 

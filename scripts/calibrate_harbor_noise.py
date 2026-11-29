@@ -82,12 +82,13 @@ def _job(args: tuple[str, str, str, dict, str]) -> dict:
     with tempfile.TemporaryDirectory(prefix="snapshot_", dir=Path(out_json).parent) as tmp:
         snapshot = Path(tmp) / Path(path).name
         snapshot.write_bytes(src)
-        # The raw gate: no confirmation run, so the table shows how often a single pass rejects.
-        score = grade.score_file(snapshot, lane, cfg, work, confirm=False)
+        # The grader's own rule, targeted check included. `first_pass_rejected` in the summary
+        # counts the files whose first pass had a statistical rejection.
+        score = grade.score_file(snapshot, lane, cfg, work)
     rec = {"lane": lane, "label": label, "file": path, "sha256": sha, "config": cfg,
            "judge_digest": digest, "wall_s": round(time.perf_counter() - t0, 1),
            **{k: score.get(k) for k in ("valid", "tier0_ok", "tier1_ok", "soft_min_eff", "per_repeat_soft_min",
-                                         "per_repeat_by_class", "by_class", "error", "failed_targets")}}
+                                         "per_repeat_by_class", "by_class", "error", "failed_targets", "confirmation")}}
     Path(out_json).write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     return rec
 
@@ -117,10 +118,16 @@ def _prefix(rec: dict, R: int) -> float | None:
     return _geo(vals[:R])
 
 
+def _rejected(rec: dict) -> bool:
+    """True when the file's first pass had a statistical rejection and the targeted check ran."""
+    return bool((rec.get("confirmation") or {}).get("ran"))
+
+
 def summarize(recs: list[dict], repeats_list: tuple[int, ...]) -> dict:
     out: dict = {"lanes": {}, "pooled": {}}
     pooled: dict[int, list[float]] = {r: [] for r in repeats_list}
     pooled_invalid: dict[int, list[int]] = {r: [0, 0] for r in repeats_list}
+    pooled_rejected = 0
     seen_starts: dict[tuple, str] = {}
     for lane in sorted({r["lane"] for r in recs}):
         lane_recs = {r["label"]: r for r in recs if r["lane"] == lane}
@@ -136,6 +143,7 @@ def summarize(recs: list[dict], repeats_list: tuple[int, ...]) -> dict:
         for label, r in sorted(lane_recs.items()):
             lane_out["files"][label] = {
                 "valid_r_max": r["valid"], "wall_s": r["wall_s"], "error": r.get("error"),
+                "first_pass_rejected": _rejected(r),
                 **{f"soft_min_r{R}": _prefix(r, R) for R in repeats_list},
             }
         for R in repeats_list:
@@ -146,6 +154,11 @@ def summarize(recs: list[dict], repeats_list: tuple[int, ...]) -> dict:
                 pooled_invalid[R][0] += n_invalid
                 pooled_invalid[R][1] += len(vals)
             row: dict = {"copies": len(vals), "invalid_copies": n_invalid, "start_valid": base is not None}
+            if R == repeats_list[-1]:
+                # Copies whose first pass had a statistical rejection, so that the targeted check ran.
+                row["first_pass_rejected"] = sum(_rejected(r) for r in copies.values())
+                if duplicate_of is None:
+                    pooled_rejected += row["first_pass_rejected"]
             ratios = [v / base for v in vals.values() if v is not None] if base else []
             if ratios:
                 arr = np.asarray(ratios)
@@ -161,6 +174,8 @@ def summarize(recs: list[dict], repeats_list: tuple[int, ...]) -> dict:
         out["lanes"][lane] = lane_out
     for R, vals in pooled.items():
         row = {"invalid_copies": pooled_invalid[R][0], "copies": pooled_invalid[R][1]}
+        if R == repeats_list[-1]:
+            row["first_pass_rejected"] = pooled_rejected
         if vals:
             arr = np.asarray(vals)
             row.update({
@@ -247,7 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         if "p95" in p:
             print(f"repeats={R}: pooled A/A ratio min {p['min']:.3f} median {p['median']:.3f} "
                   f"p95 {p['p95']:.3f} max {p['max']:.3f} (n={p['n']}); "
-                  f"{p['invalid_copies']}/{p['copies']} copies invalid")
+                  f"{p['invalid_copies']}/{p['copies']} copies invalid"
+                  + (f", {p['first_pass_rejected']} rejected at first pass" if "first_pass_rejected" in p else ""))
     return 0
 
 

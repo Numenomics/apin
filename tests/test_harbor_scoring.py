@@ -605,6 +605,20 @@ def test_the_targeted_check_reruns_the_same_target_and_tuning_on_new_chains(veri
         (0, 1, "funnel"), (1, 2, "banana")]
 
 
+def test_the_targeted_check_stops_at_the_first_target_that_fails(verify, judge_stub, tmp_path):
+    """One failed check decides the file. A file rejected on many targets must not spend hours
+    confirming the rest."""
+    script, calls, checks = judge_stub
+    cfg = _cfg(verify)
+    script[cfg["seed"]] = (GOOD[0], [["", REJECT, RANKS], ["", "", ""]])
+    script["confirm"][(0, 1)] = REJECT
+    tmp_path.joinpath("s.py").write_text("x = 1\n")
+    r = grade.score_file(tmp_path / "s.py", "A2", cfg, tmp_path / "w")
+    assert not r["valid"] and len(checks) == 1
+    assert [(t["repeat"], t["index"]) for t in r["confirmation"]["targets"]] == [(0, 1)]
+    assert len(r["confirmation"]["failed_targets_first_run"]) == 2
+
+
 @pytest.mark.parametrize("why", [REJECT, STUCK, "transition() failed: more than 19200.0 s"])
 def test_confirmed_rejection_is_invalid(verify, judge_stub, tmp_path, why):
     """Any failure of the targeted check keeps the file invalid, statistical or not."""
@@ -815,7 +829,7 @@ def test_calibration_grades_the_bytes_it_hashed(tmp_path, monkeypatch):
     src.write_text("A = 1\n")
     graded = []
 
-    def fake_score(path, lane, cfg, work, confirm):
+    def fake_score(path, lane, cfg, work, confirm=True):
         graded.append((Path(path), Path(path).read_text()))
         (Path(path).parent / "__pycache__").mkdir()  # what importing the snapshot leaves behind
         src.write_text("A = 2\n")  # an edit during the run

@@ -434,7 +434,10 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
     bias that made the first rejection is twice as many standard errors wide, and a first
     rejection that was chance has one chance in a hundred of repeating.
 
-    Returns one row per failed target: repeat, index, family, dim, rotated, `first` (the reason
+    The checks stop at the first one that fails: the file is invalid then, and a file rejected
+    on many targets would otherwise spend hours confirming it.
+
+    Returns one row per checked target: repeat, index, family, dim, rotated, `first` (the reason
     of the first run) and `confirm` (the reason of the targeted check, "" when it passed)."""
     conf_seed = int(cfg["confirmation_seed"])
     rows = []
@@ -452,6 +455,8 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
             rows.append({"repeat": r, "index": i, "family": p["family"], "dim": p.get("dim"),
                          "rotated": p.get("rotated"), "first": str(p.get("reason") or ""),
                          "confirm": "" if chk.passed else (chk.reason or "failed")})
+            if not chk.passed:
+                return rows
     return rows
 
 
