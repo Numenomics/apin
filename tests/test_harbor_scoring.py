@@ -866,18 +866,39 @@ def test_calibration_grades_the_bytes_it_hashed(tmp_path, monkeypatch):
 def test_the_targeted_check_refuses_a_confirmation_seed_next_to_the_seed(verify, tmp_path):
     """The suites of a pass use seeds up to about 60,000 above its seed. A confirmation seed
     inside that range would hand the targeted check random numbers of first-run chains."""
-    cfg = grade.config(seed=7, confirmation_seed=7 + grade.SEED_SPAN - 1, repeats=1)
     res, suites = _fake_res(verify, [[1e-3, 1e-3, 1e-3]], [["", REJECT, ""]])
+    for conf in (7, 7 + 100, 7 - 200):  # the same slots, or slot (0, 1) on slot (0, 0) and back
+        with pytest.raises(ValueError, match="confirmation seed"):
+            grade.confirm_targets(tmp_path / "s.py", "A2", grade.config(seed=7, confirmation_seed=conf, repeats=1), res, suites)
+    # Fourteen suites: repeat 13 of the seed has the evaluation seeds of repeat 0 of seed + 13 x 7919.
+    res14, suites14 = _fake_res(verify, [[1e-3, 1e-3, 1e-3]] * 14, [["", REJECT, ""]] + [["", "", ""]] * 13)
     with pytest.raises(ValueError, match="confirmation seed"):
-        grade.confirm_targets(tmp_path / "s.py", "A2", cfg, res, suites)
+        grade.confirm_targets(tmp_path / "s.py", "A2", grade.config(seed=7, confirmation_seed=7 + 13 * 7919, repeats=14),
+                              res14, suites14)
 
 
 def test_calibration_counts_a_file_as_valid_or_invalid_as_a_whole():
     """The targeted check runs once for a file at the configured repeats. A prefix of its repeats
-    has no verdict of its own, so an invalid file is invalid at every repeat count."""
+    has no verdict of its own, so a file without a usable score has none at any repeat count, and
+    the verdicts are reported once, with the targets the targeted check ran."""
     cal = _load(ROOT / "scripts" / "calibrate_harbor_noise.py", "apin_calibrate_prefix")
-    ok = {"valid": True, "tier0_ok": True, "per_repeat_soft_min": [1.0, 4.0, 1.0, 1.0]}
-    bad = {"valid": False, "tier0_ok": True, "per_repeat_soft_min": [1.0, 4.0, 0.0, 1.0]}
-    assert cal._prefix(ok, 2) == pytest.approx(2.0) and cal._prefix(ok, 4) == pytest.approx(4 ** 0.25)
-    assert cal._prefix(bad, 2) is None and cal._prefix(bad, 4) is None
-    assert cal._rejected({"confirmation": {"ran": True, "passed": True}}) and not cal._rejected({"confirmation": {"ran": False}})
+
+    def rec(label, vals, valid=True, **extra):
+        sm = math.prod(vals) ** (1 / len(vals)) if valid else 0.0
+        return {"lane": "A2", "label": label, "valid": valid, "tier0_ok": True, "soft_min_eff": sm,
+                "per_repeat_soft_min": vals, "wall_s": 1.0, "confirmation": {"ran": False}, **extra}
+
+    ok = rec("copy01", [1.0, 4.0, 1.0])
+    bad = rec("copy02", [1.0, 4.0, 0.0], valid=False,
+              confirmation={"ran": True, "passed": False, "targets": [{"confirm": ""}, {"confirm": "rejected"}]})
+    unpaired = rec("copy03", [1.0, 1.0, 1.0], unpaired=True,
+                   confirmation={"ran": True, "passed": True, "targets": [{"confirm": ""}]})
+    assert cal._prefix(ok, 2) == pytest.approx(2.0) and cal._prefix(ok, 3) == pytest.approx(4 ** (1 / 3))
+    assert cal._prefix(bad, 2) is None and cal._prefix(bad, 3) is None
+    assert cal._prefix(unpaired, 2) is None  # valid, but with no score to put in a ratio
+    out = cal.summarize([rec("start", [1.0, 1.0, 1.0]), ok, bad, unpaired], (1, 2, 3))
+    lane = out["lanes"]["A2"]
+    assert lane["verdicts"] == {"copies": 3, "invalid_copies": 2, "first_pass_rejected": 2,
+                                "targets_checked": 3, "targets_failed": 1}
+    assert lane["r2"]["n"] == 1 and lane["r2"]["ratios"] == [2.0] and "invalid_copies" not in lane["r2"]
+    assert out["pooled"]["verdicts"] == lane["verdicts"] and out["pooled"]["r3"]["n"] == 1

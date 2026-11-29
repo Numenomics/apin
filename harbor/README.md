@@ -65,9 +65,9 @@ A Tier 1 pass is 8 separately seeded suites of 13 targets. For each target the g
 
 **Why 256 transitions.** Up to this change the chains ran 16 transitions. A speed-up measured over 16 transitions differed from the same speed-up measured over 1,024 transitions by up to 29%. Over 128 transitions the difference was up to 20%, and over 256 it was up to 12%, which is inside the 15% margin. On the curved targets the efficiency per step is several times lower over long chains than over 16 steps, so 16 steps overstate what a longer run gains there.
 
-**Stationarity reads.** The tests read every exact-start chain twice: after its last step, and after one odd earlier step. The earlier reads are spread evenly over all odd steps of the chain (chain c of n reads the odd step at position floor((c + 0.5) m / n) of the m odd steps), so the late steps of a long chain are read as often as the early ones.
+**Stationarity reads.** The tests read every exact-start chain twice: after its last step, and after one odd earlier step. The earlier reads are spread over all odd steps of the chain with a random offset: chain c of n reads the odd step at position floor((c + u) * m / n) of the m odd steps, u uniform on [0, 1) from a stream the sampler cannot see. Every part of the chain is read, and so is every phase of a short cycle. Each read is tested at half the level.
 
-**Random streams.** One seed per target sets the exact starts, the dispersed starts and every transition's random numbers. `adapt()` draws from a stream of its own.
+**Random streams.** One seed per target sets the exact starts, the dispersed starts and every transition's random numbers. `adapt()` draws from a stream of its own. The generators handed to `adapt()` and `transition()` are seeded with a hash of the seed, phase, chain and step (`stream_key`), so their seed metadata tells a sampler nothing about where it is.
 
 **Limits.** Each phase has a wall limit of 300 s per 48 x 16 exact-start or 24 x 16 dispersed transitions, so the 48 x 256 exact-start transitions of one target may take 4,800 s and the dispersed phase 300 s. `adapt()` has 300 s. A phase over its limit fails the target, and a timeout is not a statistical rejection.
 

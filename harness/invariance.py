@@ -299,10 +299,12 @@ def calibrated_omnibus_threshold(
     max_z_null = np.zeros(n_null, dtype=float)
     n_total_funcs = 0
 
-    # The null replicates are drawn in chunks of at most NULL_CHUNK_ELEMENTS numbers per array.
-    # In one piece, 4,000 replicates of 192 chains of a 20-walker sampler in 20 dimensions need
-    # 2.3 GiB per array, more than a benchmark verifier has.
-    chunk = max(1, min(n_null, NULL_CHUNK_ELEMENTS // max(1, n_chains * walkers * target.dim)))
+    # The null replicates are drawn in chunks of at most NULL_CHUNK_ELEMENTS numbers per array,
+    # sized from the widest array of a replicate: the latent draw of a cold walker or the aux
+    # state of all walkers. In one piece, 4,000 replicates of 192 chains of a 20-walker sampler
+    # in 20 dimensions need 2.3 GiB per array, more than a benchmark verifier has.
+    width = max(target.dim, _aux_width(spec, walkers, target.dim, is_1d))
+    chunk = max(1, min(n_null, NULL_CHUNK_ELEMENTS // max(1, n_chains * width)))
     for lo in range(0, n_null, chunk):
         m = min(chunk, n_null - lo)
         part = np.zeros(m, dtype=float)
@@ -359,13 +361,13 @@ def calibrated_omnibus_threshold(
     return thresh
 
 
-_RANK_THRESH_CACHE: dict[tuple[int, int, int, float], float] = {}
+_RANK_THRESH_CACHE: dict[tuple[int, int, int, float, int], float] = {}
 
 
 def _calibrated_rank_threshold(n_chains: int, n_ranks: int, n_checks: int, alpha: float,
                                *, n_null: int = 4000) -> float:
     """Finite-sample calibrated max-|z| cutoff for discrete-uniform Gandy-Scott rank tests."""
-    key = (int(n_chains), int(n_ranks), int(n_checks), round(float(alpha), 8))
+    key = (int(n_chains), int(n_ranks), int(n_checks), round(float(alpha), 8), int(n_null))
     cached = _RANK_THRESH_CACHE.get(key)
     if cached is not None:
         return cached
@@ -506,6 +508,32 @@ def ess_gain(err: np.ndarray) -> float:
 PHASE_SECONDS = 300.0
 
 
+def stream_key(*parts: int) -> list[int]:
+    """The seed of a random stream handed to submission code, as four 32-bit words.
+
+    A numpy Generator shows the entropy it was seeded with (`bit_generator.seed_seq.entropy`).
+    Seeded with `[seed, phase, chain, step]`, it would tell a submission which chain and step it
+    is in and the evaluation seed, and with those the step at which each chain is read. The
+    words are a hash of the parts, so the stream is the same for the same parts and says nothing
+    else. Both execution paths seed from this."""
+    digest = hashlib.sha256(repr(tuple(int(x) for x in parts)).encode("utf-8")).digest()
+    return [int.from_bytes(digest[i:i + 4], "little") for i in range(0, 16, 4)]
+
+
+def _aux_width(aux_spec: dict, walkers: int, dim: int, is_1d: bool) -> int:
+    """Numbers per chain in one null draw of an aux state (`_sample_aux_batch`), for sizing chunks."""
+    spec = normalize_aux_spec(aux_spec)
+    kind = spec["kind"]
+    if kind == "none":
+        return 0
+    if kind == "uniform_discrete":
+        return int(spec["k"])  # its functionals hold one indicator array per value
+    if kind == "product":
+        return sum(_aux_width(sub, walkers, dim, is_1d) for sub in spec["parts"])
+    d = int(spec.get("dim", dim)) if kind == "unit_sphere" else int(dim)
+    return d * (1 if is_1d else int(walkers))
+
+
 def _within_limits(counter: Counter) -> None:
     """Raise when a phase is past its wall limit. A Counter looks at the clock only when the
     sampler calls the oracle, so a transition that ends over the limit, or one that never calls
@@ -579,7 +607,7 @@ def check_target_invariance(
     rng = np.random.default_rng(seed)
     # adapt() has its own stream. Seeded like `rng`, its first draws would be the numbers that
     # also make the exact starts.
-    adapt_key = [int(seed if adapt_seed is None else adapt_seed), 101]
+    adapt_key = stream_key(seed if adapt_seed is None else adapt_seed, 101)
     n_disp = int(n_dispersed if n_dispersed is not None else max(24, n_chains // 2))
     disp_steps = int(k_steps if dispersed_steps is None else dispersed_steps)
     # The wall limits were sized for 48 x 16 exact-start and 24 x 16 dispersed transitions. Each
@@ -663,8 +691,24 @@ def check_target_invariance(
     early_step = early_read_steps(n_chains, k_steps, np.random.default_rng([seed, 997]))
     early_pos = np.empty((n_chains, walkers, target.dim), dtype=float)
     early_aux: list[Any] = []
-    # Latent positions of every walker after every step of the exact-start chains.
-    exact_latent = np.empty((n_chains, k_steps, walkers, target.dim), dtype=float)
+    # The scored functionals minus their exact means on the exact-start chains, averaged over
+    # the cold walkers (`scored`) and over all walkers (`scored_all`): name -> (n_chains, k_steps).
+    # A functional is averaged over walkers so that an ensemble gains nothing by reordering them
+    # (sorted first, so the sum does not depend on their order). One chain is scored at a time:
+    # the latent path of all chains at once is n_chains x k_steps x walkers x dim numbers, which
+    # for a large ensemble is more memory than a benchmark verifier has.
+    chain_latent = np.empty((k_steps, walkers, target.dim), dtype=float)
+    scored: dict[str, np.ndarray] = {}
+    scored_all: dict[str, np.ndarray] = {}
+
+    def walker_mean(vals: np.ndarray) -> np.ndarray:
+        return np.mean(np.sort(vals, axis=-1), axis=-1)
+
+    def score_chain(c: int) -> None:
+        for name, err in target.efficiency_errors(chain_latent).items():  # err: (k_steps, walkers)
+            scored.setdefault(name, np.empty((n_chains, k_steps), dtype=float))[c] = walker_mean(err[..., cold_idx])
+            if len(cold_idx) < walkers:
+                scored_all.setdefault(name, np.empty((n_chains, k_steps), dtype=float))[c] = walker_mean(err)
 
     half_start = max(0, disp_steps // 2)
     late_displacements: list[float] = []
@@ -680,14 +724,15 @@ def check_target_invariance(
                     pos = exact_starts[c].copy()
                     aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
                     for s in range(k_steps):
-                        pos, aux = sess.step(pos, aux, [seed, 10, c, s])
+                        pos, aux = sess.step(pos, aux, stream_key(seed, 10, c, s))
                         _within_limits(inv_counter)
-                        exact_latent[c, s] = target.to_latent(pos)
+                        chain_latent[s] = target.to_latent(pos)
                         if early_step and s == early_step[c]:
                             early_pos[c] = pos
                             early_aux.append(copy.deepcopy(aux))
                     final_pos[c] = pos
                     final_aux.append(aux)
+                    score_chain(c)
                 sess.verify_tuning_frozen()
 
                 # Switch parent counter to disp_counter for Phase B (same frozen post-adapt worker)
@@ -698,7 +743,7 @@ def check_target_invariance(
                     aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
                     prev_z = target.to_latent(pos[cold_idx[0]])
                     for s in range(disp_steps):
-                        pos, aux = sess.step(pos, aux, [seed, 20, c, s])
+                        pos, aux = sess.step(pos, aux, stream_key(seed, 20, c, s))
                         _within_limits(disp_counter)
                         cur_z = target.to_latent(pos[cold_idx[0]])
                         if s >= half_start:
@@ -713,7 +758,7 @@ def check_target_invariance(
                 for s in range(k_steps):
                     inv_counter.reset_step()
                     arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
-                    raw_next = transition_fn(tuning, arg, inv_oracle, np.random.default_rng([seed, 10, c, s]))
+                    raw_next = transition_fn(tuning, arg, inv_oracle, np.random.default_rng(stream_key(seed, 10, c, s)))
                     _within_limits(inv_counter)
                     pos_next, aux_next, _ = normalize_chain(
                         raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
@@ -721,12 +766,13 @@ def check_target_invariance(
                     logdensity.validate_aux(aux_spec, aux_next, walkers, target.dim, is_1d)
                     inv_counter.check_step_provenance(pos, pos_next)
                     pos, aux = pos_next, aux_next
-                    exact_latent[c, s] = target.to_latent(pos)
+                    chain_latent[s] = target.to_latent(pos)
                     if early_step and s == early_step[c]:
                         early_pos[c] = pos
                         early_aux.append(copy.deepcopy(aux))
                 final_pos[c] = pos
                 final_aux.append(aux)
+                score_chain(c)
 
             disp_oracle = disp_counter.oracle()
             disp_counter.t0 = logdensity._now()  # its limit covers Phase B alone
@@ -737,7 +783,7 @@ def check_target_invariance(
                 for s in range(disp_steps):
                     disp_counter.reset_step()
                     arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
-                    raw_next = transition_fn(tuning, arg, disp_oracle, np.random.default_rng([seed, 20, c, s]))
+                    raw_next = transition_fn(tuning, arg, disp_oracle, np.random.default_rng(stream_key(seed, 20, c, s)))
                     _within_limits(disp_counter)
                     pos_next, aux_next, _ = normalize_chain(
                         raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
@@ -758,15 +804,6 @@ def check_target_invariance(
             math.inf, 0.0, 0.0, 0.0, 0.0, f"transition() failed: {e}",
         )
     trans_elapsed = logdensity._now() - t_trans0
-
-    # The scored functionals minus their exact means, on the exact-start chains: (n_chains, k_steps).
-    # A functional is averaged over the cold walkers, so an ensemble gains nothing by reordering
-    # them (sorted first, so the sum does not depend on their order).
-    def walker_mean(vals: np.ndarray) -> np.ndarray:
-        return np.mean(np.sort(vals, axis=-1), axis=-1)
-
-    exact_errs = target.efficiency_errors(exact_latent)  # each value: (n_chains, k_steps, walkers)
-    scored = {name: walker_mean(err[..., cold_idx]) for name, err in exact_errs.items()}
 
     # 3. Evaluate calibrated omnibus statistic across all cold walkers, aux, and walker dependence
     truth_base = target.exact_truth()
@@ -864,8 +901,8 @@ def check_target_invariance(
     if len(cold_idx) < walkers:
         # The hot walkers also start from exact draws. An ensemble that only passes those around
         # holds no new draw: the average over all its walkers never changes.
-        for name, err in exact_errs.items():
-            if ess_gain(walker_mean(err)) == 0.0:
+        for name, err in scored_all.items():
+            if ess_gain(err) == 0.0:
                 gains[name] = 0.0
     stuck_fn = min(gains, key=gains.get) if gains else ""
     gain_min = float(gains[stuck_fn]) if gains else 0.0

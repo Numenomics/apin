@@ -363,8 +363,8 @@ def test_calibrate_mdb_detects_known_bad_kernels():
     """Review 2 P0#3: graded MDB calibration detects ULA, (1-eps)-MALA, and uncorrected HMC."""
     tgt = shapes.IllCondGaussian(3, seed=9, rotated=False, kappa=9.0)
     rows = invariance.calibrate_mdb(
-        tgt, n_chains=220, k_steps=20, alpha=0.001, seed=3, ula_steps=(0.9,), mala_discounts=(0.5,),
-    )
+        tgt, n_chains=1024, k_steps=20, alpha=0.001, seed=3, ula_steps=(0.9,), mala_discounts=(0.5,),
+    )  # 1,024 chains: at 220 the ULA and the missing Jacobian are found on some seeds only
     by = {r["kernel"]: r for r in rows}
     assert by["ula_h=0.9"]["detected"], by["ula_h=0.9"]
     assert by["mala_discount=0.5"]["detected"], by["mala_discount=0.5"]
@@ -667,12 +667,12 @@ def test_adaptation_draws_from_a_stream_of_its_own():
     kw = {"n_chains": 24, "k_steps": 6, "n_dispersed": 24}
     first = invariance.check_target_invariance(tgt, (adapt, _rwm), seed=5, **kw)
     assert not np.array_equal(seen[0], np.random.default_rng(5).standard_normal(4))
-    assert np.array_equal(seen[0], np.random.default_rng([5, 101]).standard_normal(4))
+    assert np.array_equal(seen[0], np.random.default_rng(invariance.stream_key(5, 101)).standard_normal(4))
     again = invariance.check_target_invariance(tgt, (adapt, _rwm), seed=9, adapt_seed=5, **kw)
     assert np.array_equal(seen[1], seen[0])
     assert again.max_z != first.max_z  # the same adaptation, new chains
     invariance.check_target_invariance(tgt, (adapt, _rwm), seed=9, **kw)
-    assert np.array_equal(seen[2], np.random.default_rng([9, 101]).standard_normal(4))
+    assert np.array_equal(seen[2], np.random.default_rng(invariance.stream_key(9, 101)).standard_normal(4))
 
 
 def test_isolated_and_in_process_runs_adapt_from_the_same_stream(tmp_path):
@@ -745,3 +745,56 @@ def test_a_phase_past_its_wall_limit_fails_even_without_an_oracle_call(monkeypat
     with pytest.raises(logdensity.BudgetExceeded, match="more than 300.0 s"):
         invariance._within_limits(counter)
     assert counter.exceeded  # and the sampler cannot go on with this counter
+
+
+def test_submission_code_gets_streams_that_do_not_name_the_seed_chain_or_step():
+    """A numpy Generator shows the entropy it was seeded with. Seeded with [seed, phase, chain,
+    step], it told a submission the evaluation seed and where it was in which chain, and with
+    those the step at which each chain is read. The streams are keyed by a hash instead."""
+    seen = []
+
+    def adapt(oracle, budget, rng):
+        seen.append(rng.bit_generator.seed_seq.entropy)
+        return {}, (np.zeros(oracle.dim), None), [1.0], "none"
+
+    def transition(tuning, chain, oracle, rng):
+        seen.append(rng.bit_generator.seed_seq.entropy)
+        x = chain.position
+        y = x + 0.5 * rng.standard_normal(x.size)
+        return (y if math.log(rng.uniform()) < oracle.log_density(y) - oracle.log_density(x) else x), None
+
+    tgt = shapes.IllCondGaussian(3, seed=2, rotated=False, kappa=2.0)
+    invariance.check_target_invariance(tgt, (adapt, transition), seed=4321, n_chains=4, k_steps=4,
+                                       adapt_draws=5, check_ranks=False)
+    assert len(seen) == 1 + 4 * 4 + 24 * 4 and len({tuple(e) for e in seen}) == len(seen)
+    for entropy in seen:
+        assert len(entropy) == 4 and all(0 <= w < 2**32 for w in entropy)
+        assert 4321 not in entropy and set(entropy).isdisjoint({10, 20, 101})
+    # The same parts give the same stream, and both execution paths build it from `stream_key`.
+    assert invariance.stream_key(4321, 10, 0, 0) == invariance.stream_key(4321, 10, 0, 0) == list(seen[1])
+    assert invariance.stream_key(4321, 10, 0, 1) != invariance.stream_key(4321, 10, 1, 0)
+
+
+def test_null_chunks_are_sized_from_the_aux_state_as_declared(monkeypatch):
+    """A unit-sphere aux state may be wider than the target, and a product has several parts."""
+    assert invariance._aux_width({"kind": "none"}, 20, 6, False) == 0
+    assert invariance._aux_width({"kind": "normal"}, 20, 6, False) == 120
+    assert invariance._aux_width({"kind": "normal"}, 20, 6, True) == 6
+    assert invariance._aux_width({"kind": "unit_sphere", "dim": 4096}, 20, 6, False) == 20 * 4096
+    assert invariance._aux_width({"kind": "product", "parts": [{"kind": "normal"}, {"kind": "uniform_discrete", "k": 5}]},
+                                 2, 6, False) == 12 + 5
+    tgt = shapes.IllCondGaussian(6, seed=3, rotated=True, kappa=10.0)
+    sizes = []
+    real = invariance._sample_aux_batch
+
+    def spy(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng):
+        out = real(aux_spec, n_batches, n_chains, walkers, dim, is_1d, rng)
+        sizes.append(out.size)
+        return out
+
+    monkeypatch.setattr(invariance, "_sample_aux_batch", spy)
+    monkeypatch.setattr(invariance, "NULL_CHUNK_ELEMENTS", 200_000)
+    invariance._CALIBRATION_CACHE.clear()
+    invariance.calibrated_omnibus_threshold(tgt, {"kind": "unit_sphere", "dim": 512}, 2, False, [0], 48, 0.005, n_null=40)
+    invariance._CALIBRATION_CACHE.clear()
+    assert max(sizes) <= 200_000 and len(sizes) > 1

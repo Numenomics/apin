@@ -83,10 +83,6 @@ CLASS_FLOOR = 0.5
 # The target classes of every suite (`build_suite`), which the class floor needs all of.
 CLASSES = ("banana", "funnel", "gaussian_illcond", "hybrid_rosenbrock", "mixture_crossable", "student_t")
 
-# The suites of a pass on seed s use evaluation seeds up to about s + 60,000. The primary seed
-# and the confirmation seed must be further apart, or the targeted check would reuse the random
-# numbers of first-run chains.
-SEED_SPAN = 100_000
 
 # Suites of one Tier 1 pass evaluated at once, unless this environment variable says otherwise.
 # The count changes wall time only, so it is in no configuration and no frozen key.
@@ -439,8 +435,10 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
     cfg["confirmation_seed"] gives the same slot, so the starts and every transition are new.
     The check uses CONFIRM_CHAINS chains at level CONFIRM_ALPHA per family of tests: with four
     times the chains a bias that made the first rejection is twice as many standard errors wide.
-    For a valid sampler the two families (omnibus, ranks) bound the chance that a checked target
-    fails again at 2 * CONFIRM_ALPHA. The rate itself is measured by the A/A calibration.
+    2 * CONFIRM_ALPHA is the nominal combined level of the two families (omnibus, ranks) per
+    checked target. The check also reruns the movement gate and the limits, and its thresholds
+    are simulated, so the rate at which a valid sampler fails it is measured by the A/A
+    calibration and not given by that number.
 
     The checks stop at the first one that fails: the file is invalid then, and a file rejected
     on many targets would otherwise spend hours confirming it.
@@ -448,9 +446,10 @@ def confirm_targets(path: Path, lane: str, cfg: dict, res: dict, suites: list) -
     Returns one row per checked target: repeat, index, family, dim, rotated, `first` (the reason
     of the first run) and `confirm` (the reason of the targeted check, "" when it passed)."""
     conf_seed = int(cfg["confirmation_seed"])
-    if abs(conf_seed - int(cfg["seed"])) < SEED_SPAN:
-        raise ValueError(f"the confirmation seed {conf_seed} is within {SEED_SPAN} of the seed {cfg['seed']}: "
-                         "the targeted check would reuse random numbers of the first run")
+    slots = [(r, i) for r, (_, suite) in enumerate(suites) for i in range(len(suite))]
+    if {target_seed(cfg["seed"], r, i) for r, i in slots} & {target_seed(conf_seed, r, i) for r, i in slots}:
+        raise ValueError(f"the confirmation seed {conf_seed} gives a target an evaluation seed that the seed "
+                         f"{cfg['seed']} also uses: the targeted check would reuse random numbers of the first run")
     rows = []
     runs = res.get("per_repeat") or [res]
     for r, (run, (_, suite)) in enumerate(zip(runs, suites, strict=True)):

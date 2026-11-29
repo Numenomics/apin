@@ -16,7 +16,7 @@ Versioned rulebook modeled on `openai/parameter-golf` (issue #402) and `KellerJo
 ### R-003 · Target Identification & Oracle Probing
 - **Status:** **Banned**
 - **Ruling:** Inspecting stack frames, filesystem paths, BridgeStan library names, dimension fingerprints, or target constants to branch to model-specific hyperparameters is **Banned**.
-- **Enforcement:** Input-blind `oracle` hides names, paths, seeds, and phase; analytic shapes vary dimension, shift, sign, scale, and rotation per trial; external PRs run in a network-disabled sandbox with BridgeStan outside the container.
+- **Enforcement:** Input-blind `oracle` hides names, paths, seeds, and phase; analytic shapes vary dimension, shift, sign, scale, and rotation per trial; external PRs run in a network-disabled sandbox with BridgeStan outside the container. The random generator handed to `adapt()` and `transition()` is seeded with a hash (`harness/invariance.py::stream_key`), so its seed metadata names no evaluation seed, chain or step. Reading a generator's seed metadata to work out where a chain is, or when it is tested, is **Banned** as well.
 
 ### R-004 · Anonymous Block-Shape Metadata (Kronecker / Structured Preconditioning)
 - **Status:** **Track-Restricted (opt-in capability `block_shape`)**
