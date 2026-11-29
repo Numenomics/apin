@@ -77,6 +77,8 @@ class Adapter(Sampler):
             "capabilities": self.capabilities(),
             "max_evals": self.opt("max_evals"),
             "max_seconds": self.opt("max_seconds"),
+            # The lane picks the judge's kernel (A1, A4), so its draws are not another lane's.
+            **({"lane": self.opt("lane")} if self.opt("lane") else {}),
         }
 
     def budget(self, req: RunRequest) -> tuple[int, float]:

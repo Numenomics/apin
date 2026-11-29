@@ -175,6 +175,25 @@ def test_run_labels_by_content_and_lane_and_honours_models_reps_and_no_queue(mon
         real_gate.run(sub, "A1", label="../escape")
 
 
+def test_the_run_identity_names_the_lane_so_a_reused_label_reruns_for_another_lane(monkeypatch, tmp_path):
+    """grid.run_grid reuses a finished rep whose identity matches. The lane picks the judge's kernel
+    (A1, A4), so the same file under the same --label in another lane must not reuse those draws."""
+    from harness import stan_library
+    from harness.adapters import logdensity as adapter
+
+    monkeypatch.setattr(stan_library, "tree", lambda *_: tmp_path / "bridgestan-x")
+    sub = tmp_path / "s.py"
+    sub.write_text("x = 1\n")
+
+    def identity(**options):
+        return adapter.Adapter(sampler.Settings(options={"sampler": str(sub), **options})).describe()
+
+    assert identity(lane="A1") != identity(lane="A4") and identity(lane="A1") != identity()
+    assert identity(lane="A1") == identity(lane="A1")
+    # A run without a lane keeps the identity it had, so its finished reps are still reused.
+    assert "lane" not in identity()
+
+
 def test_cli_gate_prints_the_table_and_the_line_or_one_json_object(monkeypatch, tmp_path, capsys):
     seen: dict = {}
     sub = tmp_path / "s.py"
@@ -223,4 +242,3 @@ def test_verify_result_posts_the_gate_fields_only_with_a_gate_id(monkeypatch):
     assert sent[1][2] == {"lease_token": "vlease_x", "passed": True, "real_stan_passed": 3, "real_stan_total": 4,
                           "real_gate": "nuts-ref-v1"}
     assert sent[2][2] == {"lease_token": "vlease_x", "passed": False, "note": "mismatch"}
-

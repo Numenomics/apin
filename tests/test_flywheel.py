@@ -321,10 +321,13 @@ def test_seed_from_apin_generates_valid_sql(tmp_path: Path) -> None:
     assert conn.execute("SELECT real_gate FROM nodes WHERE real_gate IS NOT NULL").fetchall() == []
     assert conn.execute("SELECT standard, steps, yardstick IS NOT NULL FROM lane_stats WHERE lane = 'A1'").fetchone() == (1, 0, 1)
     # Once T0002 carries a passing result under the current gate, the same backfill makes it the step.
-    gate_id = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())["id"]
-    conn.execute("UPDATE nodes SET real_gate = ?, real_stan_passed = 3, real_stan_total = 3 WHERE id = 'A1:glm53_a1_1h:T0002'",
-                 (gate_id,))
-    conn.executescript(seed_mod.flag_backfill_sql())
+    # All of fewer models than the gate requires (3 of 3) is not a pass.
+    gate = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())
+    for n, steps in ((len(gate["required"]) - 1, []), (len(gate["required"]), [("A1:glm53_a1_1h:T0002",)])):
+        conn.execute("UPDATE nodes SET real_gate = ?, real_stan_passed = ?, real_stan_total = ? WHERE id = 'A1:glm53_a1_1h:T0002'",
+                     (gate["id"], n, n))
+        conn.executescript(seed_mod.flag_backfill_sql())
+        assert conn.execute("SELECT id FROM nodes WHERE frontier_step = 1").fetchall() == steps
     assert conn.execute("SELECT id FROM nodes WHERE frontier_step = 1").fetchall() == [("A1:glm53_a1_1h:T0002",)]
     assert conn.execute("SELECT standard, steps FROM lane_stats WHERE lane = 'A1'").fetchone() == (1, 1)
     assert seed_mod.flag_backfill_sql() in seed_sql

@@ -473,7 +473,7 @@ def test_cli_verify_next_posts_the_real_posterior_gate_result(
     def fake_rerun(path, lane, **kw):
         seen.update(kw)
         metrics = {"speedup": 1.31, "real_gate": real_gate.metrics_summary(gate_res)}
-        return {"comparable": True, "passed": True, "metrics": metrics, "reason": "reproduced", "gate": gate_res, "gate_error": None}
+        return {"comparable": True, "passed": True, "metrics": metrics, "reason": "reproduced", "gate": gate_res}
 
     monkeypatch.setattr(autoresearch, "rerun_for_verification", fake_rerun)
     assert cli.main(["autoresearch", "verify-next"]) == 0
@@ -486,14 +486,16 @@ def test_cli_verify_next_posts_the_real_posterior_gate_result(
     assert f"real-posterior gate {gate['id']}: {n} of {n} required" in body["note"]
     assert f"{n} of {n} required models passed the 0.1-SD bench gate at this budget" in capsys.readouterr().out
 
-    # A crashed gate posts the synthetic result alone, and says so.
-    monkeypatch.setattr(autoresearch, "rerun_for_verification", lambda *a, **k: {
-        "comparable": True, "passed": True, "metrics": {"speedup": 1.31}, "reason": "reproduced",
-        "gate": None, "gate_error": "RuntimeError: no bridgestan"})
-    assert cli.main(["autoresearch", "verify-next"]) == 0
-    body = fake.calls[-1]["body"]
-    assert not any(k.startswith("real_") for k in body) and "gate crashed" in body["note"]
-    assert "no bridgestan" in capsys.readouterr().err
+    # A crashed gate (a local problem, such as no BridgeStan) posts nothing: a rerun posted alone
+    # would close the queue item, and the next verify-next would skip the trial ungated.
+    # rerun_for_verification lets the gate's crash through (tests/test_autoresearch.py).
+    monkeypatch.setattr(autoresearch, "rerun_for_verification",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no bridgestan")))
+    n_calls = len(fake.calls)
+    assert cli.main(["autoresearch", "verify-next"]) == 1
+    assert all(c["path"] != f"/api/verify/{node_id}/result" for c in fake.calls[n_calls:])
+    err = capsys.readouterr().err
+    assert "no bridgestan" in err and "no result posted" in err and "stays in the queue" in err
 
     # --no-real-gate skips it; a failed synthetic rerun posts as before, without the gate.
     monkeypatch.setattr(autoresearch, "rerun_for_verification", lambda *a, **k: seen.update(k) or {

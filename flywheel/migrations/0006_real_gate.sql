@@ -1,7 +1,8 @@
 -- 0006: the real-posterior gate. A trial is a frontier step only when an independent verifier
 -- (`apin autoresearch verify-next`) or a maintainer posted a real-posterior gate result for it
 -- under the current gate id, and every required model passed. The gate is defined in
--- autoresearch/real_gate.json and its id is REAL_GATE in src/index.ts.
+-- autoresearch/real_gate.json, and its id and its number of required models are REAL_GATE in
+-- src/index.ts.
 --
 --   * nodes.real_gate: the gate id the trial's real_stan_* result was measured under. Null when
 --     no gate result was posted. Rows with real_stan_* from earlier seeding (seed_from_apin.py)
@@ -12,7 +13,8 @@
 --     need the gate: the verifier that runs the gate leases only trials on the lane's current
 --     yardstick, so a yardstick that waited for the gate could never get a gated trial.
 --   * Step-eligible (sqlStepEligible): yardstick-eligible, and real_gate = 'nuts-ref-v1' AND
---     real_stan_total > 0 AND real_stan_passed = real_stan_total. The step walk compares only
+--     real_stan_total = 4 AND real_stan_passed = 4, the gate's four required models. A result
+--     that counts fewer or more models (1 of 1) is not a pass. The step walk compares only
 --     these. A lane with none has no frontier.
 --   * nodes_steps_dirty_au is recreated: it also fires when real_stan_passed, real_stan_total or
 --     real_gate change, and an eligible trial whose gate result changed counts as changed. So a
@@ -29,9 +31,10 @@
 -- flags from scratch and then the lane_stats counters. It supersedes the BACKFILL block of 0005.
 -- seed_from_apin.py copies this one to the end of seed.sql and prints it with --backfill-sql.
 --
--- To bump the gate id: change `id` in autoresearch/real_gate.json and REAL_GATE in src/index.ts,
--- and add a migration whose BACKFILL block is this one with the new id. Apply it and deploy the
--- Worker together. The triggers and indexes need no change.
+-- To bump the gate id: change `id` in autoresearch/real_gate.json and REAL_GATE in src/index.ts
+-- (its `required` is the length of the JSON file's `required` list), and add a migration whose
+-- BACKFILL block is this one with the new id and count. Apply it and deploy the Worker together.
+-- The triggers and indexes need no change.
 
 ALTER TABLE nodes ADD COLUMN real_gate TEXT;
 
@@ -85,7 +88,7 @@ END;
 --
 -- The second walks each dirty lane's step-eligible trials on its current yardstick from step to
 -- step: from the latest step found (at first, nothing, with a bar of 0), the next step is the
--- first trial after it that passed the current gate ('nuts-ref-v1', every required model) and
+-- first trial after it that passed the current gate ('nuts-ref-v1', all 4 required models) and
 -- whose speedup is at least 1.15 times that step's (1.149999999999 absorbs rounding, so 1.84 over
 -- 1.6 counts; the factor must equal STEP_MARGIN in src/index.ts and the one in 0005's block).
 -- Each search seeks idx_nodes_eligible once and reads on to the next step, so the
@@ -129,7 +132,7 @@ UPDATE nodes SET frontier_step = 1 - frontier_step WHERE id IN (
         AND p.speedup >= w.speedup * 1.149999999999
         AND ((p.yardstick IS NOT NULL AND p.speedup > 0 AND p.state NOT IN ('retracted', 'disputed')
           AND (p.verified = 1 OR p.decision IN ('keep', 'keep_baseline', 'keep_simpler')))
-          AND (p.real_gate = 'nuts-ref-v1' AND p.real_stan_total > 0 AND p.real_stan_passed = p.real_stan_total))
+          AND (p.real_gate = 'nuts-ref-v1' AND p.real_stan_total = 4 AND p.real_stan_passed = 4))
       ORDER BY p.created_at, p.id LIMIT 1)
   )
   SELECT n.id FROM walk AS w JOIN nodes AS n ON n.id = w.id WHERE n.frontier_step = 0

@@ -7,9 +7,9 @@
 
 A trial counts as its lane's frontier only when an independent verifier ran this gate on its
 source and it passed the 0.1-SD bench gate on every required model, under the current gate `id`
-(the Flywheel checks the id: REAL_GATE_ID in flywheel/src/index.ts). The required models are those
-the Stan NUTS reference passes at this budget. The reported models are run and shown, but not
-required. To change either list, re-measure the reference at the step 8 budget and bump `id`
+(the Flywheel checks the id and the number of required models: REAL_GATE in
+flywheel/src/index.ts). The required models are those the Stan NUTS reference passes at this
+budget. The reported models are run and shown, but not required. To change either list, re-measure the reference at the step 8 budget and bump `id`
 (the `reference` note in the JSON file says how).
 
 `run` is `apin run logdensity` followed by `apin score --submission`: the same adapter, grid,

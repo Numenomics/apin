@@ -1532,10 +1532,10 @@ describe("bounded reads", () => {
       { id: "A1:r1:T1", decision: "discard_tier0", created_at: ts(1) },
       { id: "A1:r1:T2", decision: "keep_baseline", soft_min_eff: 0.1, created_at: ts(2), agent_model: "glm", real_stan_passed: 4, real_stan_total: 4, real_gate: REAL_GATE.id },
       { id: "A1:r1:T3", decision: "discard_no_gain", soft_min_eff: 0.05, created_at: ts(3) },
-      { id: "A1:r1:T4", decision: "keep", soft_min_eff: 0.2, created_at: ts(4), real_stan_passed: 5, real_stan_total: 5, real_gate: REAL_GATE.id },
+      { id: "A1:r1:T4", decision: "keep", soft_min_eff: 0.2, created_at: ts(4), ...GATE_PASS },
       { id: "A1:r1:T5", decision: "archive_only", soft_min_eff: 0.9, created_at: ts(5) },
       { id: "A1:r1:T6", decision: "keep_incumbent_failed", soft_min_eff: 0.3, created_at: ts(6) },
-      { id: "A1:r1:T7", decision: "keep", soft_min_eff: 0.4, created_at: ts(7), real_stan_passed: 5, real_stan_total: 5, real_gate: REAL_GATE.id },
+      { id: "A1:r1:T7", decision: "keep", soft_min_eff: 0.4, created_at: ts(7), ...GATE_PASS },
       // Another A1 run, never kept; a disputed high score that must not be the frontier.
       { id: "A1:r2:T1", decision: "keep", soft_min_eff: 0.95, state: "disputed", created_at: ts(8), author: "bob", agent_model: "deepseek" },
       { id: "A1:r2:T2", decision: "discard_no_gain", soft_min_eff: 0.01, created_at: ts(9), author: "bob",
@@ -1569,8 +1569,8 @@ describe("bounded reads", () => {
     assert.equal(a1.frontier.id, "A1:r1:T7");
     assert.deepEqual([a1.frontier.speedup, a1.frontier.yardstick], [400, "Y1"]);
     assert.ok(!("run" in a1));
-    // Highest pass share wins, newest on ties (T4 and T7 both 5/5; T7 is newer).
-    assert.deepEqual(a1.stan, { id: "A1:r1:T7", run_id: "r1", trial_id: "T7", real_stan_passed: 5, real_stan_total: 5 });
+    // Highest pass share wins, newest on ties (T2, T4 and T7 are all 4/4; T7 is the newest).
+    assert.deepEqual(a1.stan, { id: "A1:r1:T7", run_id: "r1", trial_id: "T7", real_stan_passed: 4, real_stan_total: 4 });
 
     const a3 = o.lanes[1];
     assert.deepEqual([a3.frontier, a3.steps], [null, 0]);
@@ -2253,7 +2253,7 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
   const isEligible = (r) =>
     r.yardstick !== null && r.speedup > 0 && !["retracted", "disputed"].includes(r.state) && (r.verified === 1 || KEPT.has(r.decision));
   /** Passed the current real-posterior gate on every required model. */
-  const passedGate = (r) => r.real_gate === REAL_GATE.id && r.real_stan_total > 0 && r.real_stan_passed === r.real_stan_total;
+  const passedGate = (r) => r.real_gate === REAL_GATE.id && r.real_stan_total === REAL_GATE.required && r.real_stan_passed === REAL_GATE.required;
   const ROW = "id, lane, created_at, speedup, yardstick, decision, verified, state, real_gate, real_stan_passed, real_stan_total";
   /** Each lane's current yardstick: the one whose first eligible trial is the newest. */
   function expectedYardsticks(rows) {
@@ -2441,10 +2441,11 @@ describe("frontier steps (migrations 0005 and 0006)", () => {
     const DECISIONS = ["keep", "keep", "keep_baseline", "keep_simpler", "discard_tier1", "archive_only"];
     // A second yardstick, so lanes switch yardsticks and old ones get later trials.
     const YARDSTICKS = ["A-y1", "A-y1", "A-y2", null];
-    // Gate results: passing, partial, stale id, cleared.
+    // Gate results: passing, partial, all of too few models, stale id, cleared.
     const GATE_RESULTS = [
       GATE_PASS, GATE_PASS,
       { real_gate: REAL_GATE.id, real_stan_passed: 3, real_stan_total: 4 },
+      { real_gate: REAL_GATE.id, real_stan_passed: 1, real_stan_total: 1 },
       { real_gate: "old-gate", real_stan_passed: 4, real_stan_total: 4 },
       { real_gate: null, real_stan_passed: null, real_stan_total: null },
     ];
@@ -3097,12 +3098,15 @@ describe("real-posterior gate (migration 0006)", () => {
     return { env, sqlite, author, v1, v2, post, node, frontier, lease, result };
   }
 
-  it("names the gate of autoresearch/real_gate.json, and migration 0006's backfill uses that id", () => {
+  it("names the gate of autoresearch/real_gate.json, and migration 0006's backfill uses that id and model count", () => {
     const gate = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../autoresearch/real_gate.json"), "utf8"));
     assert.equal(REAL_GATE.id, gate.id);
+    assert.equal(REAL_GATE.required, gate.required.length);
     assert.match(REAL_GATE.id, /^[A-Za-z0-9._-]{1,64}$/);
-    assert.ok(BACKFILL_SQL.includes(`p.real_gate = '${REAL_GATE.id}'`));
-    assert.ok(gate.required.length <= REAL_GATE.maxModels);
+    const n = REAL_GATE.required;
+    assert.ok(BACKFILL_SQL.includes(`(p.real_gate = '${REAL_GATE.id}' AND p.real_stan_total = ${n} AND p.real_stan_passed = ${n})`));
+    assert.ok(n >= 1 && n <= REAL_GATE.maxModels);
+    assert.deepEqual([GATE_PASS.real_stan_passed, GATE_PASS.real_stan_total], [n, n]);
   });
 
   it("a kept trial is a step only with a passing result under the current gate id", async () => {
@@ -3119,6 +3123,10 @@ describe("real-posterior gate (migration 0006)", () => {
     assert.equal((await post("A1:g:T3", { real_gate: REAL_GATE.id, real_stan_passed: 3, real_stan_total: 4, speedup: 1.3 })).json.node.frontier_step, false);
     assert.equal((await post("A1:g:T4", { real_gate: "nuts-ref-v0", real_stan_passed: 4, real_stan_total: 4, speedup: 1.4 })).json.node.frontier_step, false);
     assert.equal((await post("A1:g:T5", { real_gate: REAL_GATE.id, real_stan_passed: 0, real_stan_total: 0, speedup: 1.5 })).json.node.frontier_step, false);
+    // Every model of a shorter or longer list than the gate requires (1 of 1, 5 of 5): not a step.
+    assert.equal((await post("A1:g:U5", { real_gate: REAL_GATE.id, real_stan_passed: 1, real_stan_total: 1, speedup: 1.55 })).json.node.frontier_step, false);
+    assert.equal((await post("A1:g:V5", { real_gate: REAL_GATE.id, real_stan_passed: 5, real_stan_total: 5, speedup: 1.56 })).json.node.frontier_step, false);
+    assert.equal((await reqJson(env, "GET", "/api/frontier?lane=A1")).json.frontier.A1, undefined);
     // The current id and every required model passed: a step, and the lane's frontier.
     assert.equal((await post("A1:g:T6", { ...GATE_PASS, speedup: 1.1 })).json.node.frontier_step, true);
     const f = (await reqJson(env, "GET", "/api/frontier?lane=A1")).json;
@@ -3134,7 +3142,7 @@ describe("real-posterior gate (migration 0006)", () => {
   });
 
   it("authors never set the gate fields; the lease holder posts them and the frontier moves in the same batch", async () => {
-    const { sqlite, author, v1, v2, post, node, frontier, lease, result } = await setup();
+    const { env, sqlite, author, v1, v2, post, node, frontier, lease, result } = await setup();
     // The author's own gate fields are dropped.
     const posted = await post("A1:g:T1", { speedup: 1.2, real_gate: REAL_GATE.id, real_stan_passed: 4, real_stan_total: 4 });
     assert.equal(posted.status, 201);
@@ -3160,6 +3168,7 @@ describe("real-posterior gate (migration 0006)", () => {
       [{ real_stan_passed: 4, real_stan_total: 4, real_gate: "x".repeat(65) }, "a long gate id"],
       [{ real_stan_passed: 4, real_stan_total: 4 }, "no gate id"],
       [{ real_gate: REAL_GATE.id }, "no counts"],
+      [{ real_stan_passed: 1, real_stan_total: 1, real_gate: REAL_GATE.id }, "fewer models than the gate requires"],
       [{ real_ess_per_cost: 0.1 }, "ess without a result"],
       [{ ...GATE_PASS, real_ess_per_cost: -1 }, "negative ess"],
     ]) {
@@ -3188,6 +3197,11 @@ describe("real-posterior gate (migration 0006)", () => {
     assert.deepEqual([partial.json.node.state, partial.json.node.frontier_step], ["replicated", false]);
     assert.equal(await frontier(), "A1:g:T1");
     assert.equal((await post("A1:g:T3", { speedup: 1.5 })).json.verify_queued, true);
+    // Nor does 1 of 1 under the current id (a maintainer can store it; a verifier's is refused).
+    await reqJson(env, "POST", `/api/admin/nodes/${encodeURIComponent("A1:g:T2")}/verify`,
+      { verified: false, real_gate: REAL_GATE.id, real_stan_passed: 1, real_stan_total: 1 }, ADMIN);
+    assert.deepEqual([(await node("A1:g:T2")).real_stan_total, (await node("A1:g:T2")).frontier_step, await frontier()], [1, false, "A1:g:T1"]);
+    assert.equal((await post("A1:g:T4", { speedup: 1.6 })).json.verify_queued, true);
 
     // A result without gate fields (verify-next --no-real-gate) replicates the trial, no more.
     const t3 = await lease(v1, "A1:g:T3");
@@ -3244,6 +3258,68 @@ describe("real-posterior gate (migration 0006)", () => {
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM lane_stats WHERE steps_dirty = 1").get().n, 0);
   });
 
+  it("a maintainer's new source or lane for a trial drops its gate result and ends an active lease", async () => {
+    const { env, sqlite, v1, v2, post, node, frontier, lease, result } = await setup();
+    const none = { real_gate: null, real_stan_passed: null, real_stan_total: null };
+    const repost = (id, extra) => reqJson(env, "POST", "/api/nodes", trial(id, { ...none, ...extra }), ADMIN);
+    const queue = (id) => ({ ...sqlite.prepare("SELECT status, leased_by, lease_token_hash FROM verify_queue WHERE node_id = ?").get(id) });
+    await post("A1:g:T1", { speedup: 1.2 });
+    await result(v1, "A1:g:T1", { lease_token: await lease(v1, "A1:g:T1"), passed: true, ...GATE_PASS });
+    assert.equal(await frontier(), "A1:g:T1");
+    // The same source and lane: the result still describes the trial.
+    assert.equal((await repost("A1:g:T1", { speedup: 1.2, source: "# A1:g:T1\n", title: "a new title" })).status, 200);
+    assert.deepEqual([(await node("A1:g:T1")).real_gate, await frontier()], [REAL_GATE.id, "A1:g:T1"]);
+    // Another source: the pass was for the old one.
+    const changed = await repost("A1:g:T1", { speedup: 1.2, source: "# a different file\n" });
+    assert.deepEqual([changed.json.node.real_gate, changed.json.node.real_stan_total, changed.json.node.frontier_step], [null, null, false]);
+    assert.equal(await frontier(), null);
+    // A new source together with its own complete result keeps that result.
+    assert.equal((await repost("A1:g:T1", { speedup: 1.2, source: "# a third file\n", ...GATE_PASS })).json.node.frontier_step, true);
+    // Another lane: the judge supplies another kernel there (A1, A4), so the pass does not carry over.
+    const moved = await repost("A1:g:T1", { speedup: 1.2, lane: "A4" });
+    assert.deepEqual([moved.json.node.lane, moved.json.node.real_gate, moved.json.node.frontier_step], ["A4", null, false]);
+    assert.deepEqual([await frontier(), await frontier("A4")], [null, null]);
+
+    // A verifier holds a lease while the maintainer replaces the source or moves the lane: the
+    // lease ends in the same batch, so a result for the old source or lane cannot land on the new one.
+    for (const [id, change] of [["A1:g:T2", { source: "# replaced under lease\n" }], ["A1:g:T3", { lane: "A4" }]]) {
+      await post(id, { speedup: 2 });
+      const token = await lease(v2, id);
+      assert.equal(queue(id).status, "leased");
+      // A re-post that changes neither keeps the lease.
+      await repost(id, { speedup: 2, title: "still leased" });
+      assert.deepEqual([queue(id).status, queue(id).leased_by], ["leased", "g-verifier-2"]);
+      assert.equal((await repost(id, { speedup: 2, ...change })).status, 200);
+      assert.deepEqual(queue(id), { status: "queued", leased_by: null, lease_token_hash: null });
+      const late = await result(v2, id, { lease_token: token, passed: true, ...GATE_PASS });
+      assert.deepEqual([late.status, late.json.error], [409, "not_leased"]);
+      assert.deepEqual([(await node(id)).state, (await node(id)).real_gate], ["unverified", null]);
+    }
+  });
+
+  it("a purged verifier's gate result goes even when someone else flagged the trial since", async () => {
+    const { env, sqlite, v1, v2, post, node, frontier, lease, result } = await setup();
+    await post("A1:g:T1", { speedup: 1.2 });
+    await result(v1, "A1:g:T1", { lease_token: await lease(v1, "A1:g:T1"), passed: true, ...GATE_PASS });
+    // Another contributor's flag takes over state_by and reopens the queue item.
+    const flag = await reqJson(env, "POST", `/api/nodes/${encodeURIComponent("A1:g:T1")}/state`,
+      { state: "needs-replication", reason: "rerun differs" }, bearer(v2));
+    assert.deepEqual([flag.status, flag.json.node.state_by], [200, "g-verifier-2"]);
+    assert.equal(await frontier(), "A1:g:T1");
+    // A maintainer's own verification of another trial stands when its earlier verifier is purged.
+    await post("A1:g:T2", { speedup: 1.5 });
+    await result(v1, "A1:g:T2", { lease_token: await lease(v1, "A1:g:T2"), passed: true, ...GATE_PASS });
+    await reqJson(env, "POST", `/api/admin/nodes/${encodeURIComponent("A1:g:T2")}/verify`, {}, ADMIN);
+    assert.equal(await frontier(), "A1:g:T2");
+
+    assert.equal((await reqJson(env, "POST", "/api/admin/handles/g-verifier-1/purge", undefined, ADMIN)).status, 200);
+    const after = await node("A1:g:T1");
+    assert.deepEqual([after.state, after.real_gate, after.real_stan_total, after.frontier_step], ["needs-replication", null, null, false]);
+    assert.equal(sqlite.prepare("SELECT status FROM verify_queue WHERE node_id = 'A1:g:T1'").get().status, "queued");
+    assert.deepEqual([(await node("A1:g:T2")).state, (await node("A1:g:T2")).real_gate, await frontier()], ["verified", REAL_GATE.id, "A1:g:T2"]);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM lane_stats WHERE steps_dirty = 1").get().n, 0);
+  });
+
   it("migration 0006 on a database built by 0001 to 0005: earlier real_stan scores do not qualify, and every lane loses its steps", async () => {
     const sqlite = new DatabaseSync(":memory:");
     sqlite.exec(SCHEMA_SQL);
@@ -3268,6 +3344,8 @@ describe("real-posterior gate (migration 0006)", () => {
     // A gate result then arrives through the Worker and the lane has a frontier again.
     const env = { DB: d1Over(sqlite), FLYWHEEL_DEV_OPEN_ADMIN: "1" };
     await reqJson(env, "POST", `/api/admin/nodes/${encodeURIComponent("A1:r:T2")}/verify`, { real_gate: REAL_GATE.id });
+    assert.equal((await reqJson(env, "GET", "/api/frontier")).json.frontier.A1, undefined); // 5 of 5 is not the gate's count
+    await reqJson(env, "POST", `/api/admin/nodes/${encodeURIComponent("A1:r:T2")}/verify`, GATE_PASS);
     assert.equal((await reqJson(env, "GET", "/api/frontier")).json.frontier.A1.id, "A1:r:T2");
     assert.equal((await reqJson(env, "GET", "/api/overview")).json.lanes.find((l) => l.lane === "A2").frontier, null);
   });

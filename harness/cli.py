@@ -340,9 +340,9 @@ def _ar_verify_next(a: argparse.Namespace) -> int:
             tolerance=a.tolerance, work_dir=work / "work", use_queue=not a.no_queue,
             run_gate=not a.no_real_gate,
         )
-    except Exception as exc:  # an evaluator crash is not evidence against the trial
-        print(f"The rerun crashed ({type(exc).__name__}: {exc}); no result posted. "
-              f"The lease expires at {lease.get('lease_expires_at')}.", file=sys.stderr)
+    except Exception as exc:  # a crash of the evaluator or the gate is not evidence against the trial
+        print(f"The rerun or its real-posterior gate crashed ({type(exc).__name__}: {exc}); no result posted, "
+              f"so the trial stays in the queue. The lease expires at {lease.get('lease_expires_at')}.", file=sys.stderr)
         return 1
     if not outcome.get("comparable", True):
         # Not evidence for or against the trial: post nothing and let the lease expire.
@@ -354,10 +354,6 @@ def _ar_verify_next(a: argparse.Namespace) -> int:
         print(real_gate.table(gate))
         print(real_gate.summary_line(gate))
         note += f"; real-posterior gate {gate['gate_id']}: {gate['required_passed']} of {gate['required_total']} required"
-    elif outcome.get("gate_error"):
-        print(f"The real-posterior gate crashed ({outcome['gate_error']}); posting the synthetic result alone, "
-              "so the trial cannot be its lane's frontier yet.", file=sys.stderr)
-        note += "; real-posterior gate crashed, not run"
     elif outcome["passed"] and a.no_real_gate:
         note += "; real-posterior gate skipped (--no-real-gate)"
     try:

@@ -268,20 +268,20 @@ def test_rerun_reproduces_the_posted_speedup_or_reports_a_mismatch(lane, monkeyp
     # A reproduced rerun then runs the full real-posterior gate on the same file.
     assert len(gate_calls) == 1 and gate_calls[0][0] == cand and gate_calls[0][1] == "A2"
     assert gate_calls[0][2]["use_queue"] is False and "models" not in gate_calls[0][2]
-    assert ok["gate"]["ok"] and ok["gate_error"] is None
+    assert ok["gate"]["ok"]
     assert ok["metrics"]["real_gate"] == {
         "id": gate["id"], "ok": True, "required_passed": len(gate["required"]), "required_total": len(gate["required"]),
         "models": {**{m: "right" for m in gate["required"]}, **{m: "unproven" for m in gate["reported"]}},
         "submission_sha256": "abc",
     }
-    # --no-real-gate skips it; a crash in it leaves the synthetic result standing.
+    # --no-real-gate skips it; a crash in it raises, so the caller posts nothing for the trial.
     skipped = autoresearch.rerun_for_verification(cand, "A2", claimed_speedup=1.3, claimed_yardstick=yd["id"],
                                                   autoresearch_dir=ar_dir, use_queue=False, run_gate=False)
     assert skipped["passed"] and skipped["gate"] is None and "real_gate" not in skipped["metrics"] and len(gate_calls) == 1
     monkeypatch.setattr(real_gate, "run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no bridgestan")))
-    crashed = autoresearch.rerun_for_verification(cand, "A2", claimed_speedup=1.3, claimed_yardstick=yd["id"],
-                                                  autoresearch_dir=ar_dir, use_queue=False)
-    assert crashed["passed"] and crashed["gate"] is None and "no bridgestan" in crashed["gate_error"]
+    with pytest.raises(RuntimeError, match="no bridgestan"):
+        autoresearch.rerun_for_verification(cand, "A2", claimed_speedup=1.3, claimed_yardstick=yd["id"],
+                                            autoresearch_dir=ar_dir, use_queue=False)
     monkeypatch.setattr(real_gate, "run", lambda *a, **k: pytest.fail("a failed rerun must not run the gate"))
     bad = autoresearch.rerun_for_verification(cand, "A2", claimed_speedup=1.5, claimed_yardstick=yd["id"],
                                               autoresearch_dir=ar_dir, use_queue=False)

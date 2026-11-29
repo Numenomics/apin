@@ -511,14 +511,15 @@ def rerun_for_verification(
 
     The rerun is the same computation as the trial it checks, so it should reproduce the posted
     speed-up to within `tolerance` (relative). Returns ``{comparable, passed, metrics, reason,
-    gate, gate_error}``. `comparable` is False when the trial was graded against another
+    gate}``. `comparable` is False when the trial was graded against another
     yardstick (an older judge or starting code) or posted no speed-up. Such a rerun says nothing
     about the trial. Nothing is written to any ledger.
 
     When the rerun reproduces and `run_gate` is on, the trial's source then runs the full
     real-posterior gate (harness/real_gate.py, 10 to 40 minutes): `gate` is its result and
     `metrics["real_gate"]` its summary. A lane's frontier needs that result. A gate that crashes
-    leaves `gate` None and says why in `gate_error`; the synthetic result stands on its own.
+    (no BridgeStan here, say) raises like a crash of the rerun, so the caller posts nothing and
+    the trial stays in the queue: a rerun posted alone would close its queue item ungated.
     """
     yd = load_yardstick(lane, autoresearch_dir=autoresearch_dir)
     metrics: dict = {"yardstick": yd["id"], "judge_digest": yd["judge_digest"], "config": grade.config(),
@@ -547,14 +548,10 @@ def rerun_for_verification(
     passed = rel <= tolerance
     reason = (f"reproduced {sp:.6g}x (posted {claimed_speedup:.6g}x)" if passed
               else f"mismatch: rerun {sp:.6g}x, posted {claimed_speedup:.6g}x ({rel:.2%} apart)")
-    out = {"comparable": True, "passed": passed, "metrics": metrics, "reason": reason, "gate": None, "gate_error": None}
+    out = {"comparable": True, "passed": passed, "metrics": metrics, "reason": reason, "gate": None}
     if passed and run_gate:
-        try:
-            out["gate"] = real_gate.run(Path(source_path), lane, work_dir=work / "real_gate", use_queue=use_queue)
-        except Exception as exc:  # a crash is not evidence against the trial: post the synthetic result alone
-            out["gate_error"] = f"{type(exc).__name__}: {exc}"
-        else:
-            metrics["real_gate"] = real_gate.metrics_summary(out["gate"])
+        out["gate"] = real_gate.run(Path(source_path), lane, work_dir=work / "real_gate", use_queue=use_queue)
+        metrics["real_gate"] = real_gate.metrics_summary(out["gate"])
     return out
 
 
