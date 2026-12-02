@@ -1728,7 +1728,6 @@ def test_interrupted_sbc_reports_only_what_it_measured():
         d = np.random.default_rng(seed).standard_normal((40, target.dim))
         return d, np.full(40, 1 / 40), 10.0 * len(calls)
 
-    res = v2_eval.check_sbc(None, v2_eval.ApproxBudget(40, 1000, 10.0), n_datasets=8, seed=3, runner=runner,
-                            cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS)
+    res = v2_eval.check_sbc(runner, v2_eval.ApproxBudget(40, 1000, 10.0), n_datasets=8, seed=3)
     assert res.passed is False and res.n_datasets == 8 and res.n_completed == 2
     assert res.min_ks_p is None and res.max_rank_z is None and res.mean_cost == pytest.approx(15.0)

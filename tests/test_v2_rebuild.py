@@ -187,118 +187,55 @@ def test_v2_randomized_transport_validator_accepts_valid_and_rejects_local_cheat
 
 
 # ---------------------------------------------------------------------------
-# 4. v2 Paradigm-neutral evaluator: weighted IS, bias-floor, SBC
+# 4. v2 evaluator (Pass 2 APIs): gated decision, panel budgets, SBC ranks
 # ---------------------------------------------------------------------------
 
-def test_v2_eval_weighted_importance_sampling_passes_and_biased_vi_fails():
-    tgt = shapes.IllCondGaussian(dim=4, seed=101, rotated=True, kappa=9.0)
-    rng_ref = np.random.default_rng(42)
-    ref_draws = tgt.exact_draws(20_000, rng_ref)
-    ref_lp = np.array([tgt.log_density(x) for x in ref_draws])
-    ref = v2_eval.ReferenceTruth(dim=4, draws=ref_draws, lp=ref_lp, mcse_scale=0.008)
-
-    # 1. Paradigm-neutral self-normalized Importance Sampling from an overdispersed Student-t proposal
-    def is_approximator(oracle, budget, rng):
-        n = budget.max_draws
-        # Quick mode + rough scale via 12 gradient ascent steps
-        x = np.zeros(oracle.dim)
-        for _ in range(12):
-            lp, g = oracle.log_density_gradient(x)
-            x = x + 0.25 * np.clip(g, -5.0, 5.0)
-        scale = 3.5
-        z = rng.standard_normal((n, oracle.dim)) * scale
-        draws = x[None, :] + z
-        lw = np.empty(n, dtype=np.float64)
-        for i in range(n):
-            lp_t = oracle.log_density(draws[i])
-            lp_q = -0.5 * float(np.sum((z[i] / scale) ** 2)) - oracle.dim * math.log(scale * math.sqrt(2.0 * math.pi))
-            lw[i] = lp_t - lp_q
-        return draws, lw
-
-    budget = v2_eval.ApproxBudget(max_draws=2500, max_evaluations=20_000, max_seconds=30.0)
-    res_is = v2_eval.evaluate_approximator(tgt, ref, is_approximator, budget, n_replicates=8, seed=7)
-    assert res_is.passed, res_is.reason
-    assert res_is.ess_eff > 100.0
-    assert res_is.ess_eff_per_cost > 0.0
-
-    # 2. Biased mean-field Gaussian approximator (shifted by 0.45 SD -> must fail gate & bias-floor!)
-    def biased_vi(oracle, budget, rng):
-        oracle.log_density(np.zeros(oracle.dim))
-        draws = tgt._shift[None, :] + 0.45 + rng.standard_normal((budget.max_draws, oracle.dim)) * 0.6
-        return draws, None
-
-    res_bad = v2_eval.evaluate_approximator(tgt, ref, biased_vi, budget, n_replicates=8, seed=7)
-    assert not res_bad.passed
-    assert res_bad.status == "failed_bias"
-
-    bf = v2_eval.check_bias_floor(
-        tgt, ref, biased_vi,
-        v2_eval.ApproxBudget(max_draws=200, max_evaluations=10_000, max_seconds=30.0),
-        n_replicates=6, seed=9,
-    )
-    assert not bf.passed
-    assert bf.status == "approximate_bias_floor"
-    assert bf.estimated_floor_sd > 0.1
+def _gate(errors, mcse=0.0, disputed=None):
+    e = np.asarray(errors, dtype=float)
+    j = e.shape[1]
+    return v2_eval.gate_decision(e, np.full(j, mcse), np.zeros(j, bool) if disputed is None else np.asarray(disputed),
+                                 np.ones(j, bool), [f"f{k}" for k in range(j)])
 
 
-def test_v2_sbc_passes_exact_laplace_is_and_rejects_biased_approximator():
-    # Laplace + Importance Sampling on fresh prior-simulated Bayesian logistic regression posteriors
-    def laplace_is(oracle, budget, rng):
-        d = oracle.dim
-        x = np.zeros(d)
-        # Newton / damped gradient ascent to MAP
-        for _ in range(25):
-            _, g = oracle.log_density_gradient(x)
-            step = 0.25 * g
-            nrm = float(np.linalg.norm(step))
-            if nrm > 1.0:
-                step /= nrm
-            x = x + step
-        # Finite-difference Hessian at MAP
-        h_fd = 1e-4
-        hess = np.zeros((d, d))
-        for j in range(d):
-            e = np.zeros(d)
-            e[j] = h_fd
-            _, gp = oracle.log_density_gradient(x + e)
-            _, gm = oracle.log_density_gradient(x - e)
-            hess[:, j] = (gp - gm) / (2.0 * h_fd)
-        neg_h = -0.5 * (hess + hess.T)
-        evals, evecs = np.linalg.eigh(neg_h)
-        evals = np.maximum(evals, 0.2)
-        cov = evecs @ np.diag(1.0 / evals) @ evecs.T
-        chol = np.linalg.cholesky(cov * 2.25)  # 1.5x widened proposal for heavy-tailed safety
-        inv_cov = np.linalg.inv(cov * 2.25)
-        sign, logdet = np.linalg.slogdet(cov * 2.25)
-        n = budget.max_draws
-        z = rng.standard_normal((n, d))
-        draws = x[None, :] + z @ chol.T
-        lw = np.empty(n)
-        for i in range(n):
-            diff = draws[i] - x
-            lp_q = -0.5 * (float(diff @ inv_cov @ diff) + logdet + d * math.log(2.0 * math.pi))
-            lw[i] = oracle.log_density(draws[i]) - lp_q
-        return draws, lw
-
-    budget = v2_eval.ApproxBudget(max_draws=400, max_evaluations=10_000, max_seconds=30.0)
-    sbc_ok = v2_eval.check_sbc(laplace_is, budget, dim=3, n_datasets=40, seed=123)
-    assert sbc_ok.passed, sbc_ok.reason
-
-    # Biased approximator (always returns shifted N(1.5, 0.2^2)) must fail SBC cleanly!
-    def bad_approx(oracle, budget, rng):
-        oracle.log_density(np.zeros(oracle.dim))
-        return 1.5 + 0.2 * rng.standard_normal((budget.max_draws, oracle.dim)), None
-
-    sbc_bad = v2_eval.check_sbc(bad_approx, budget, dim=3, n_datasets=40, seed=123)
-    assert not sbc_bad.passed
-    assert "SBC" in sbc_bad.reason
-
-
-def test_v2_overlapping_budget_is_randomized():
+def test_v2_gate_passes_precise_unbiased_and_fails_biased_replicates():
     rng = np.random.default_rng(7)
-    budgets = [v2_eval.sample_overlapping_budget(rng).max_draws for _ in range(10)]
-    assert len(set(budgets)) >= 8
-    assert all(200 <= b <= 2000 for b in budgets)
+    good = rng.normal(0.0, 0.01, size=(8, 20))
+    assert _gate(good, mcse=0.005).status == "passed_0.1sd_gate"
+    biased = good.copy()
+    biased[:, 3] += 0.45  # a 0.45-SD bias on one functional, as a shifted mean-field VI would give
+    g = _gate(biased, mcse=0.005)
+    assert g.status == "failed_bias" and g.worst_lower_functional == "f3" and g.worst_lower > 0.1
+    noisy = rng.normal(0.0, 0.2, size=(3, 20))  # unbiased but too few, too noisy replicates
+    assert _gate(noisy, mcse=0.005).status == "unproven"
+
+
+def test_v2_panel_budgets_are_randomized_overlapping_and_submission_free():
+    from harness import v2_panel
+
+    panel = v2_panel.PanelSpec("v2-test", 7, reps=10)
+    plans = v2_panel.replicate_schedule(panel, "blr")
+    assert len({p.budget.max_draws for p in plans}) >= 8
+    assert {p.stratum for p in plans} == {"low", "high"}
+    assert v2_panel.overlap(v2_panel.LOW, v2_panel.HIGH)
+    for p in plans:
+        c = v2_panel.CURVE
+        assert c.draws[0] <= p.budget.max_draws <= c.draws[1]
+    import inspect
+    assert "submission" not in inspect.signature(v2_panel.replicate_schedule).parameters
+
+
+def test_v2_sbc_ranks_are_uniform_for_exact_draws_and_reject_shifted_draws():
+    from harness import v2_sbc
+
+    rng = np.random.default_rng(3)
+    u_ok, u_bad = [], []
+    for _ in range(60):
+        t = rng.standard_normal()
+        u_ok.append(v2_sbc.randomized_rank(rng.standard_normal(100), t, rng))
+        u_bad.append(v2_sbc.randomized_rank(rng.standard_normal(100) + 1.0, t, rng))
+    ok, bad = v2_sbc.uniformity_pvalues(np.array(u_ok)), v2_sbc.uniformity_pvalues(np.array(u_bad))
+    adj, rej = v2_sbc.holm([ok["ks_p"], ok["z_p"], bad["ks_p"], bad["z_p"]], 0.01)
+    assert rej == [False, False, True, True]
 
 
 # ---------------------------------------------------------------------------

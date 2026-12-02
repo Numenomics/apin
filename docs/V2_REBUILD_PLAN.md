@@ -212,14 +212,94 @@ Before handing back to the coordinator, Opus MUST obtain independent read-only c
 
 ---
 
-## 3. PASS 2–4 BLUEPRINT (Context Only — Implement in Subsequent Passes)
+## 3. PASS 2 SPECIFICATION (Current Active Assignment for Claude Opus 5.5 Medium)
 
-### Pass 2 — Shared Scoring Design, Data-Dependent SBC & Empirical Calibration
-- **Shared Verifier-Owned Panel:** Freeze `(panel_version, panel_seed)` defining targets, functional definitions (plus optional seeded post-commitment projections on private draw references), and **jointly overlapping** `(max_draws, max_evaluations, max_seconds)` budgets shared across baseline and candidate. Store unrounded `(R, J)` replicate errors & costs for paired within-model replicate-block bootstrap.
-- **Full Gated Decision Table:** Specify one-sided equivalence bound + multiplicity-adjusted wrong bound, exact equality rule at `0.1`, zero-variance handling, and explicit reference uncertainty handling (shared across replicates — MUST NOT shrink by `sqrt(R)`; calibrate any Welch/Student-t degrees-of-freedom rule explicitly against empirical whole-panel simulations).
-- **Budget-Stratified Bias Diagnostics:** Report per-budget-stratum signed/absolute errors so opposite biases at small vs large budgets cannot cancel; keep `4B/B` diagnostic until calibrated on the same functional and target with realized cost and fresh confirmation replicates.
-- **Data-Dependent Multi-Family SBC:** 3 families (correlated logistic, centered hierarchical funnel, heavy-tail Student-t regression) with data-dependent test quantities (`log p(y | theta)` and `log p(theta, y)` per Modrák et al. 2023), randomized ties, output-type-calibrated rank checks (unweighted vs importance-weighted), sticky `counter.exceeded` check after every dataset, and mandatory **prior-only negative control** that MUST fail SBC.
-- **Empirical Calibration Study:** Run independent baseline-vs-baseline matched-panel evaluations plus positive/negative controls (ordinary Stan NUTS, weighted Laplace+IS, prior-only output, biased mean-field VI / fixed-step ULA), publishing baseline pass rates, false-promotion rates, inconclusive rates, control detection rates with uncertainty, and runtimes BEFORE choosing official `R`, budgets, and freezing v2 denominators.
+> **Scope discipline for Opus (Pass 2 — Zero Backwards Compatibility):**
+> - User explicitly authorized **zero backwards compatibility**. You may cleanly remove the old in-process `ReferenceTruth` / `evaluate_approximator` / `check_bias_floor` / `sample_overlapping_budget` legacy helpers from `harness/v2_eval.py` and migrate `tests/test_v2_rebuild.py` to the real Pass 2 isolated APIs!
+> - **Still defer to Passes 3–4:** Do NOT build `C1`/`C2`/`C3` lanes yet (Pass 3), do NOT touch `harbor/` or `flywheel/` yet (Pass 4), and do NOT delete legacy `A0`–`A4` / `S2`–`S3` / `tracks.py` / `grade.py` yet (Pass 4, so existing tests stay green during Pass 2). Do NOT run `git commit` or `git push`.
+> - **Bounded `gpt-6.2-sol` reviews (2 checkpoints + 1 final check — max 3 Sol rounds total!):** Fix every P0/P1 raised by Sol; do NOT spin into >3 open-ended rounds.
+
+### 3.1 Shared Verifier-Owned Panel & Joint Budget Overlap (`harness/v2_panel.py` — New Module)
+1. Define immutable `PanelSpec`:
+   - `panel_version: str` (e.g. `"v2-panel-cal-1"`)
+   - `panel_seed: int`
+   - `required_models: tuple[str, ...]` (e.g. `("blr", "eight_schools_noncentered", "gp_regr", "garch11")`)
+   - `reported_models: tuple[str, ...]` (e.g. `("eight_schools_centered",)`)
+   - `reps: int`
+   - `budget_strata: tuple[ApproxBudget, ...]` (e.g. 2 overlapping budget strata `"low"` and `"high"` shared across public & verifier panels — every replicate's `(max_draws, max_evaluations, max_seconds)` is drawn strictly from `(panel_version, panel_seed, model, rep)` so baseline and candidate get **identical** budgets, seeds, and functional lists!)
+   - `bias_floor_models: tuple[str, ...]` (diagnostic `4B/B` models)
+   - `sbc_datasets_per_family: int`
+2. Add deterministic schedule helpers `replicate_schedule(panel, model) -> list[ReplicatePlan(rep_id, seed, stratum, budget)]` so every replicate is paired 1-to-1 between baseline and candidate, and **never** depends on `submission_id` or candidate source bytes.
+3. Add a **validated exchangeable resampling fixture helper** (`build_resampled_blr_instance` or general exchangeable row-bootstrapper strictly allowlisted to exchangeable models — NEVER row-bootstrapping time-series `garch11`!).
+
+### 3.2 Gated Decision Table, Resolution-Safe `ESS_eff` & Paired Bootstrap (`harness/v2_eval.py`)
+1. **Gated Mode (`mode="gated"`, `reps >= 3`) alongside Diagnostic Mode (`mode="diagnostic"`, `reps >= 1`):**
+   - For each positive-SD functional `j` across `R` replicates:
+     - `m_j = mean(e_j)`, `se_emp_j = std(e_j, ddof=1) / sqrt(R)`, `mcse_j = spec.ref_mcse_sd[j]` (shared across replicates — **MUST NOT** be divided by `sqrt(R)`!).
+     - Zero-variance safe: when `se_emp_j == 0.0`, `se_emp_j` contributes `0.0` cleanly with no `NaN`/divide-by-zero.
+     - **Equivalence ("right") bound** (`alpha_right = 0.005` configurable):
+       `upper_j = abs(m_j) + t.ppf(1 - alpha_right, df=R - 1) * se_emp_j + norm.ppf(1 - alpha_right) * mcse_j`.
+       Passes iff `upper_j < tolerance_sd` (strict `< 0.10`; exact equality `0.10` is `unproven`, matching `harness/gate.py`). **Disputed functionals are included** in the right bound (never silently treated as passing).
+     - **Multiplicity-adjusted failure ("wrong") bound** (`alpha_wrong = 0.01 / (2 * max(1, n_pos_non_disputed))`):
+       `lower_j = abs(m_j) - (t.ppf(1 - alpha_wrong, df=R - 1) * se_emp_j + norm.ppf(1 - alpha_wrong) * mcse_j)`.
+       Fails bias iff `lower_j > tolerance_sd` on any **non-disputed** functional (disputed functionals are excluded from the wrong bound, matching `harness/gate.py:226`).
+     - **Strict precedence:** `error` > `failed_bias` > `unproven` > `passed_0.1sd_gate`. A dispute or `below_reference_resolution` on one functional NEVER hides a failure on another!
+2. **Resolution-Safe `ESS_eff` (No `1e-12` → `10^12` Blowup):**
+   - For each non-disputed positive-SD functional `j`, compute `raw_mse_j = mean(e_j^2)` and `floor_var_j = 2.0 * mcse_j^2`.
+   - Set `below_reference_resolution[j] = (raw_mse_j <= floor_var_j)`.
+   - Compute `capped_mse_j = max(raw_mse_j, floor_var_j)` and `ess_eff = 1.0 / max_j(capped_mse_j)` (strictly finite and bounded by reference resolution; report `resolution_limited = all_worst_below_floor`).
+   - Compute `ess_eff_per_cost = ess_eff / mean_cost` and `ess_eff_per_s = ess_eff / mean_candidate_wall_s`.
+3. **Budget-Stratified Bias Diagnostics & Diagnostic `4B/B` Audit:**
+   - Record `stratum` on every `ReplicateRecord` and compute `per_stratum_diagnostics: dict[str, dict]` (`max_abs_mean_err_sd`, `worst_signed_mean_err_sd`, `worst_functional`) so opposite biases at small vs large budgets are surfaced explicitly!
+   - Implement `run_diagnostic_bias_floor(target, submission, base_budget, high_budget, ...)` comparing the **same functional `j*` and same target** at `base_budget` vs `high_budget` (~4× cost), recording realized cost ratio `cost_high / cost_base` and `mse_high[j*] / mse_base[j*]`. Strictly **diagnostic** in Pass 2 (never rejects candidates until empirically calibrated).
+4. **Paired Comparison & Within-Model Replicate-Block Bootstrap (`compare_paired_reports(baseline, candidate, ...)`):**
+   - Validate strict pairing: identical `panel_version`, `panel_seed`, required model list, ordered `functional_names`, `reps`, and per-replicate `(seed, requested_budget)`.
+   - Per-model ratios `r_m = cand.ess_eff_per_cost / base.ess_eff_per_cost` and `wall_r_m = cand.ess_eff_per_s / base.ess_eff_per_s`.
+   - Aggregate `raw_speedup = exp(mean(log(r_m)))` across required models; check `CLASS_FLOOR = 0.50` (`floor_violated = any(r_m < 0.50)`).
+   - **Paired within-model replicate-block bootstrap (`n_boot = 1000`, seeded deterministically):** for each bootstrap draw, independently resample `R` replicate indices with replacement *within each fixed required model* (using the SAME indices for baseline and candidate!), recompute `ESS_eff`, `mean_cost`, `r_m`, and geometric mean speedup → return `(ci_low, ci_high)` 95% CI.
+   - Distinct `V2EvalReport.outcome ∈ {"passed", "floor_violation", "unproven", "failed_bias", "sbc_failed", "invalid", "diagnostic_only"}`, preserving `raw_speedup` separately from `effective_speedup` (`0.0` on `floor_violation` or any failure).
+
+### 3.3 Data-Dependent Multi-Family Isolated SBC (`harness/v2_sbc.py` — New Module)
+1. **3 Distinct Bayesian Prior-Simulated Families** (each returning `SBCTargetInstance(family, name, dim, theta_true, log_density, log_density_gradient, log_likelihood, log_prior)`):
+   - **`CorrelatedLogisticSBC`**: randomized `dim ∈ [4, 10]`, `n_obs ∈ [40, 100]`, correlated design matrix `X`, `beta* ~ N(0, I)`, `y ~ Bernoulli(sigmoid(X beta*))`.
+   - **`HierarchicalFunnelSBC`**: centered hierarchical normal funnel (`mu ~ N(0, 2^2)`, `log_tau ~ N(0, 0.8^2)`, `theta_j ~ N(mu, tau^2)`, `y_j ~ N(theta_j, sigma_j^2)`, randomized `J ∈ [5, 10]`).
+   - **`StudentTRegressionSBC`**: heavy-tailed Student-t linear regression (`nu ∈ [2.5, 5.0]`, `beta ~ N(0, 1.5^2)`, `log_sigma ~ N(0, 0.5^2)`, correlated `X`, `n_obs ∈ [30, 80]`).
+2. **Data-Dependent Test Quantities (Modrák et al. 2023 — Kills Prior-Only Cheats!):**
+   - For every dataset `(theta*, y)` and returned posterior draws `(draws, weights)`:
+     - `log_lik`: `log p(y | theta)` (data-dependent — catches prior-only samplers immediately!)
+     - `log_joint`: `log p(theta, y)` (data-dependent joint target density)
+     - `radius`: `||theta||_2` (dimension-invariant)
+     - `coord0`, `coord_mean`, `coord_var` (dimension-invariant parameter summaries)
+3. **Isolated Execution & Calibrated Finite-Sample Rank Checks:**
+   - Every dataset runs inside `v2_ipc.run_isolated_approximate()` (strict confinement, parent `Counter`, sticky `counter.exceeded` checked after EVERY dataset, synthetic cost weights `{"r_grad": 2.0}`).
+   - **Weighted draws (`log_weights` present):** compute Kish ESS `1 / sum(w^2)`; reject collapsed weights (`kish_ess < 16`); perform deterministic systematic importance resampling (SIR) to `M = min(128, max(16, int(floor(kish_ess))))` draws before computing randomized-tie ranks!
+   - **Unweighted draws:** compute randomized-tie rank `r_i = count(q < q_true) + UniformInteger[0, count(q == q_true)]` normalized to `(r_i + U_i) / (M + 1)` with `U_i ~ Uniform(0, 1)`. *(Amended in Pass 2 after Sol checkpoint 1: a uniform position among the tied values is the exchangeable rank; `Binomial(ties, 0.5)` over-weights the middle positions.)*
+   - Evaluate uniformity across datasets per `(family, quantity)` using Kolmogorov–Smirnov + rank-mean z-test with explicit Holm/Bonferroni multiplicity adjustment across families & quantities, returning a typed `SBCReport` (per-family & per-quantity p-values, worst quantity, failure reason, realized cost, wall time).
+
+### 3.4 Self-Contained Control Approximators & Calibration Harness (`scripts/calibrate_v2_panel.py`, `harness/cli.py`)
+1. Add clean self-contained control submissions (under `tests/controls/` or `examples/v2_controls/`, passing `logdensity.check_imports()`):
+   - **`laplace_is.py`**: weighted Laplace approximation + Student-t Importance Sampling (`approximate() -> (draws, log_weights)`) — non-MCMC weighted positive control!
+   - **`prior_only.py`**: draws directly from `N(0, I)` ignoring the oracle/data — negative control that MUST FAIL SBC (caught by `log_lik` / `log_joint`) and Stan gate!
+   - **`biased_ula.py`**: fixed-step unadjusted Langevin (no MH correction) — biased negative control caught by gate / SBC / `4B/B` diagnostic!
+2. Add `uv run apin v2 calibrate` (backed by `scripts/calibrate_v2_panel.py` / `harness/v2_panel.py`) to run an empirical calibration study on this 2-core host under the host lock:
+   - Measure **independent baseline-vs-baseline** (`autoresearch/lanes/O/start.py` on matched panel designs across multiple independent panel seeds) on the 4 required public Stan models (`blr`, `eight_schools_noncentered`, `gp_regr`, `garch11`, plus `eight_schools_centered` reported) + 3-family SBC.
+   - Measure `laplace_is.py`, `prior_only.py`, and `biased_ula.py` on SBC + fast real target (`blr`) to verify control detection rates with Wilson CIs.
+   - Write measured findings (baseline pass rate, inconclusive rate, false-promotion rate at `1.20×`, false-floor rate at `0.50×`, control detection rates, and exact wall-clock timings on 2 cores) into **`docs/V2_CALIBRATION_REPORT.md`** with an explicit recommendation for official `R` and per-model budgets!
+
+### 3.5 Pass 2 Verification & Bounded `gpt-6.2-sol` Reviews (Max 3 Rounds)
+1. **Tests (`tests/test_v2_pass2.py` + updated `tests/test_v2_rebuild.py`):**
+   - `uv run pytest -q` (100% passing).
+   - Paired-panel invariance: identical seeds/budgets/functionals for baseline & candidate; mismatching panels raise `ValueError`.
+   - Gated decision table tests: exact `0.10` boundary -> `unproven`; zero empirical variance (`se_emp == 0`); shared `ref_mcse` does NOT shrink with `sqrt(R)`; `disputed` excluded from wrong bound & included in right bound; resolution-safe `ESS_eff` never explodes to `10^12`; `floor_violation` preserves `raw_speedup` and sets `effective_speedup = 0.0`; budget-stratified bias catches opposite-sign strata; paired bootstrap CI is tighter than unpaired on matched replicates.
+   - Data-dependent SBC tests: `O/start.py` (NUTS) passes 3-family SBC; `laplace_is.py` (weighted non-MCMC) passes SBC; **`prior_only.py` FAILS SBC specifically on data-dependent `log_lik` / `log_joint`**; `biased_ula.py` fails SBC/gate; collapsed importance weights (`kish_ess < 16`) rejected; sticky `counter.exceeded` caught inside SBC.
+   - Real BridgeStan calibration smoke (`uv run apin v2 calibrate ...` writing `docs/V2_CALIBRATION_REPORT.md`).
+2. **Bounded `gpt-6.2-sol` (`reasoningEffort: high`) Reviews:**
+   - **Checkpoint 1:** Review `harness/v2_panel.py`, `harness/v2_eval.py` (gated decision table, resolution-safe `ESS_eff`, paired bootstrap, budget-stratified diagnostics), and `harness/v2_sbc.py` (3 families, data-dependent quantities, SIR weighted ranks, prior-only control). Fix all P0/P1s.
+   - **Checkpoint 2 (Final):** Review the final diff, `pytest -q` + `-m slow` results, and `docs/V2_CALIBRATION_REPORT.md` measured numbers. Close any P0s and hand back!
+
+---
+
+## 4. PASS 3–4 BLUEPRINT (Context Only — Subsequent Passes)
 
 ### Pass 3 — Component Lanes `C1`, `C2`, `C3` (One Seam at a Time)
 - **`C1` (Warmup):** Isolated `adapt_metric`; parent revalidates metric/shape/finiteness/`x0` provenance, then drives Stan 2.37 multinomial NUTS (`harness/v2_nuts.py`) directly in parent on the same `Counter`.

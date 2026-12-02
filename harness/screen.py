@@ -408,12 +408,11 @@ def _run_legacy_screen(
         t4 = time.perf_counter()
         try:
             sbc = v2_eval.check_sbc(
-                None,
+                isolated_sbc_runner(sub, lane),
                 SBC_BUDGET,
                 dim=min(4, dim),
                 n_datasets=sbc_datasets,
                 seed=seed + 500,
-                runner=isolated_sbc_runner(sub, lane),
             )
             sbc_ok = sbc.passed
             out["stages"]["sbc"] = {

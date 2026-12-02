@@ -1,39 +1,33 @@
-"""v2 Paradigm-Neutral, Anti-Goodhart Posterior Approximator Evaluator (Track O).
+"""v2 Track O evaluator: weighted functionals, gated decision table, paired comparison.
 
-Official Track O path (Pass 1, diagnostic only): `evaluate_track_o()` at the end of this file
-runs a submission file through the confined worker (`harness/v2_ipc.py`) on Stan targets
-(`harness/v2_targets.py`) and scores it against `SummaryReference` / `DrawReference`
-functionals. It reports `diagnostic_only`, `error` / `invalid`, or raises SetupError.
+Official path: `evaluate_track_o()` runs a submission file through the confined worker
+(`harness/v2_ipc.py`) on Stan targets (`harness/v2_targets.py`) and scores every replicate
+against `SummaryReference` / `DrawReference` functionals. With a `PanelSpec`
+(`harness/v2_panel.py`) every replicate's seed, budget stratum and budget come from the panel
+alone, so a baseline and a candidate run on identical conditions.
 
-The in-process helpers below (`ReferenceTruth`, `evaluate_approximator`, `check_bias_floor`,
-`sample_overlapping_budget`, and `check_sbc` without a `runner`) are legacy/internal helpers
-for synthetic fixtures and tests, not official paths. The design notes that follow describe them.
+Two modes:
+  - `mode="diagnostic"` (reps >= 1): measures cost and error; no gate decision.
+  - `mode="gated"` (reps >= 3): the decision table in `gate_decision()`:
+      error > failed_bias > unproven > passed_0.1sd_gate (strict precedence).
+    The reference MCSE is shared by every replicate, so it is never divided by sqrt(R).
 
-Implements the Architecture Council (Neon / Fable / Astra) v2 evaluation core:
-  1. Unified `approximate(oracle, budget, rng) -> (draws[N, d], log_weights[N] | None)` ABI
-     supporting MCMC, SMC, VI+IS, Laplace+IS, normalizing flows, PDMPs, and nested sampling
-     on the exact same footing. Legacy `adapt()` / `transition()` Markov submissions are
-     wrapped automatically via `wrap_markov_submission()`.
-  2. Zero reliance on self-reported diagnostics (`R-hat`, `ess_mean`). Accuracy and
-     effective sample size (`ESS_eff = 1 / max_j MSE_j`) are measured strictly across
-     independent replicates against reference/exact expectations + hidden post-commitment
-     random projections.
-  3. Replicate intersection-union gate (0.1-SD tolerance using empirical between-replicate SE),
-     bias-floor scaling audit (`MSE(4B) / MSE(B)` catches biased approximators like ULA or
-     mean-field VI that plateau above 0.05 SD), and all-in cost billing from call #1.
-  4. Simulation-Based Calibration (SBC) on fresh prior-simulated Bayesian posteriors
-     (hierarchical normal-variance and correlated Bayesian logistic/linear regressions with
-     randomized design matrices and sample sizes) — unlimited fresh posteriors with no
-     closed-form shape classifier or memorizable `posteriordb` lookup table.
+`ess_eff = 1 / max_j max(raw_mse_j, 2 * ref_mcse_j**2)` is bounded by the reference's
+resolution (no 1e-12 floor turning into 1e12). `compare_paired_reports()` turns two reports of
+the same panel into a speed-up with a paired within-model replicate-block bootstrap CI and the
+0.5x class floor. `run_diagnostic_bias_floor()` is the 4B/B audit, diagnostic only.
 
-Claim wording: passing the replicate gate means "passed the 0.1-SD replicate gate at this
-budget", never "is correct", "exact", "unbiased", or "proven".
+`check_sbc()` and `PriorSimulatedLogisticTarget` remain only for the legacy Markov-lane screen
+(`harness/screen.py --sbc`, retired in Pass 4); Track O uses `harness/v2_sbc.py`.
+
+Claim wording: a model that passes says "passed the 0.1-SD bench gate at this budget", never
+"is correct", "exact", "unbiased" or "proven".
 """
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
+import json
 import math
 import sys
 import tempfile
@@ -44,11 +38,10 @@ from typing import Any, Callable
 
 import numpy as np
 from scipy.special import logsumexp, ndtri
-from scipy.stats import kstest
+from scipy.stats import kstest, norm
+from scipy.stats import t as student_t
 
-from . import cost as cost_mod
-from . import logdensity
-from .logdensity import Budget, BudgetExceeded, Chain, ContractError, Counter, Oracle
+from .logdensity import ContractError
 from .real_gate import SetupError
 from .v2_ipc import wrap_markov_submission  # noqa: F401  (lives with the worker that runs it)
 
@@ -67,50 +60,6 @@ class ApproxBudget:
 # Explicit cost weights for synthetic fixtures (shapes, prior-simulated SBC targets) only. A Stan
 # target is priced with cost.weights_for(model); a missing Stan price is a SetupError.
 SYNTHETIC_COST_WEIGHTS: dict[str, float] = {"r_grad": 2.0}
-
-
-@dataclass
-class ReferenceTruth:
-    """Reference expectations and standard deviations for paradigm-neutral scoring.
-
-    If `draws` (`(M, dim)`) is provided (sealed thinned reference draws), hidden random
-    projections are generated *after* the submission digest is committed so moment-matchers
-    cannot game a static projection list.
-    """
-
-    dim: int
-    draws: np.ndarray  # (M, dim) reference draws in unconstrained space
-    lp: np.ndarray | None = None  # (M,) exact or BridgeStan log-density at `draws`
-    mcse_scale: float = 0.01  # conservative reference MCSE in SD units if exact draws are finite
-
-
-@dataclass
-class ReplicateGateResult:
-    passed: bool
-    status: str  # "passed_0.1sd_gate", "failed_bias", "unproven", "error", "overhead_exceeded"
-    ess_eff: float
-    max_mse: float
-    max_rmse_sd: float
-    worst_functional: str
-    mean_cost: float
-    ess_eff_per_cost: float
-    mean_wall_s: float
-    mean_overhead_ratio: float
-    n_replicates: int
-    reason: str = ""
-    per_functional: dict[str, dict[str, float]] = field(default_factory=dict)
-
-
-@dataclass
-class BiasFloorResult:
-    passed: bool
-    status: str  # "consistent_with_zero_bias", "approximate_bias_floor", "inconclusive"
-    mse_b: float
-    mse_4b: float
-    ratio_4b_to_b: float
-    rmse_4b_sd: float
-    estimated_floor_sd: float
-    reason: str = ""
 
 
 @dataclass
@@ -174,271 +123,6 @@ def normalize_weighted_draws(
     return draws, w
 
 
-# ---------------------------------------------------------------------------
-# Hidden post-commitment functionals & replicate gate
-# ---------------------------------------------------------------------------
-
-def _build_functionals(
-    ref: ReferenceTruth,
-    *,
-    hidden_seed: int,
-    submission_id: str,
-    n_random_proj: int = 8,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[str, Callable[[np.ndarray, np.ndarray | None], np.ndarray], float, float]]]:
-    """Build standardized coordinate, hidden-projection, and lp__ test functionals."""
-    ref_draws = np.asarray(ref.draws, dtype=np.float64)
-    mu = np.mean(ref_draws, axis=0)
-    sd = np.std(ref_draws, axis=0, ddof=1)
-    sd = np.where(sd > 1e-12, sd, 1.0)
-    z_ref = (ref_draws - mu[None, :]) / sd[None, :]
-
-    # Commit-then-reveal random unit directions bound to (hidden_seed, submission_id)
-    seed_hash = hashlib.sha256(f"{hidden_seed}:{submission_id}".encode("utf-8")).digest()
-    prng = np.random.default_rng(int.from_bytes(seed_hash[:8], "little"))
-    proj_raw = prng.standard_normal((n_random_proj, ref.dim))
-    proj_norms = np.linalg.norm(proj_raw, axis=1, keepdims=True)
-    proj_dirs = proj_raw / np.where(proj_norms > 0.0, proj_norms, 1.0)
-
-    # Also choose random quantile levels in [0.05, 0.20] and [0.80, 0.95] post-commitment
-    q_lo_level = float(prng.uniform(0.05, 0.15))
-    q_hi_level = float(prng.uniform(0.85, 0.95))
-
-    series_specs: list[tuple[str, Callable[[np.ndarray, np.ndarray | None], np.ndarray], np.ndarray]] = []
-    # Coordinates (up to 16 evenly spaced if high-d; all if dim <= 16)
-    coord_idx = list(range(ref.dim)) if ref.dim <= 16 else np.linspace(0, ref.dim - 1, 16, dtype=int).tolist()
-    for idx in coord_idx:
-        series_specs.append((f"x[{idx}]", lambda z, lp, i=idx: z[:, i], z_ref[:, idx]))
-    for p_i in range(n_random_proj):
-        v = proj_dirs[p_i]
-        series_specs.append((f"hproj[{p_i}]", lambda z, lp, vec=v: z @ vec, z_ref @ v))
-    if ref.lp is not None:
-        lp_ref = np.asarray(ref.lp, dtype=np.float64)
-        lp_mu = float(np.mean(lp_ref))
-        lp_sd = max(float(np.std(lp_ref, ddof=1)), 1e-12)
-        series_specs.append(("lp__", lambda z, lp, m=lp_mu, s=lp_sd: (lp - m) / s, (lp_ref - lp_mu) / lp_sd))
-
-    funcs: list[tuple[str, Callable[[np.ndarray, np.ndarray | None], np.ndarray], float, float]] = []
-    for sname, sfn, ref_vals in series_specs:
-        q_lo = float(np.quantile(ref_vals, q_lo_level))
-        q_hi = float(np.quantile(ref_vals, q_hi_level))
-        variants = [
-            ("mean", lambda v: v),
-            ("sq", lambda v: v * v),
-            ("q_lo", lambda v, q=q_lo: (v <= q).astype(np.float64)),
-            ("q_hi", lambda v, q=q_hi: (v <= q).astype(np.float64)),
-        ]
-        for vname, vfn in variants:
-            rv = vfn(ref_vals)
-            f_mu = float(np.mean(rv))
-            f_sd = float(np.std(rv, ddof=1))
-            if f_sd > 1e-10:
-                funcs.append((f"{sname}:{vname}", lambda z, lp, sf=sfn, vf=vfn: vf(sf(z, lp)), f_mu, f_sd))
-    return mu, sd, proj_dirs, funcs
-
-
-def evaluate_approximator(
-    target: Any,
-    ref: ReferenceTruth,
-    approx_fn: Callable[[Oracle, ApproxBudget, np.random.Generator], Any],
-    budget: ApproxBudget,
-    *,
-    n_replicates: int = 8,
-    seed: int = 20261202,
-    hidden_seed: int = 998244353,
-    submission_id: str = "candidate",
-    tolerance_sd: float = 0.1,
-    alpha_right: float = 0.005,
-    max_overhead_ratio: float | None = None,
-    cost_weights: dict[str, float] = SYNTHETIC_COST_WEIGHTS,
-) -> ReplicateGateResult:
-    """Legacy in-process helper for synthetic fixtures (tests only; not an official v2 path).
-
-    Evaluates a weighted or unweighted approximator across `n_replicates` runs, scoring from
-    realized errors against `ref` + hidden post-commitment projections. Official Track O runs
-    go through `evaluate_track_o()` and `harness/v2_ipc.py`.
-    """
-    if n_replicates < 3:
-        raise ValueError("n_replicates must be >= 3 to estimate empirical between-replicate SE")
-
-    mu_ref, sd_ref, _, funcs = _build_functionals(
-        ref, hidden_seed=hidden_seed, submission_id=submission_id,
-    )
-    n_funcs = len(funcs)
-    errs = np.empty((n_replicates, n_funcs), dtype=np.float64)
-    costs = np.empty(n_replicates, dtype=np.float64)
-    wall_times = np.empty(n_replicates, dtype=np.float64)
-    overheads = np.empty(n_replicates, dtype=np.float64)
-
-    for r in range(n_replicates):
-        counter = Counter(target, max_evaluations=budget.max_evaluations, max_seconds=budget.max_seconds)
-        oracle = counter.oracle()
-        rng = np.random.default_rng(np.random.SeedSequence([seed, r]))
-        t0 = logdensity._now()
-        try:
-            raw = approx_fn(oracle, budget, rng)
-            draws, weights = normalize_weighted_draws(raw, target.param_unc_num(), budget.max_draws)
-        except Exception as exc:
-            return ReplicateGateResult(
-                passed=False, status="error", ess_eff=0.0, max_mse=math.inf, max_rmse_sd=math.inf,
-                worst_functional="", mean_cost=0.0, ess_eff_per_cost=0.0, mean_wall_s=0.0,
-                mean_overhead_ratio=0.0, n_replicates=n_replicates, reason=f"rep {r} failed: {exc}",
-            )
-        wall = max(1e-9, logdensity._now() - t0)
-        if counter.exceeded:
-            return ReplicateGateResult(
-                passed=False, status="error", ess_eff=0.0, max_mse=math.inf, max_rmse_sd=math.inf,
-                worst_functional="", mean_cost=0.0, ess_eff_per_cost=0.0, mean_wall_s=wall,
-                mean_overhead_ratio=0.0, n_replicates=n_replicates,
-                reason=f"rep {r} exceeded budget: {counter.exceeded}",
-            )
-        cost = cost_mod.compute_cost(counter.density, counter.gradient, cost_weights,
-                                     counter.hvp_calls, counter.hess_calls)
-        costs[r] = max(1.0, cost)
-        wall_times[r] = wall
-        overheads[r] = max(0.0, wall - counter.eval_s) / counter.eval_s if counter.eval_s > 0.0 else 0.0
-
-        z = (draws - mu_ref[None, :]) / sd_ref[None, :]
-        lp_vals = None
-        if ref.lp is not None:
-            lp_vals = np.array([float(target.log_density(row)) for row in draws], dtype=np.float64)
-            if not np.all(np.isfinite(lp_vals)):
-                return ReplicateGateResult(
-                    passed=False, status="error", ess_eff=0.0, max_mse=math.inf, max_rmse_sd=math.inf,
-                    worst_functional="lp__", mean_cost=float(np.mean(costs[: r + 1])), ess_eff_per_cost=0.0,
-                    mean_wall_s=float(np.mean(wall_times[: r + 1])),
-                    mean_overhead_ratio=float(np.mean(overheads[: r + 1])),
-                    n_replicates=n_replicates, reason=f"rep {r} returned draw outside target support (non-finite lp__)",
-                )
-
-        for j, (_, f_fn, f_mu, f_sd) in enumerate(funcs):
-            f_vals = f_fn(z, lp_vals)
-            est = float(np.dot(weights, f_vals))
-            errs[r, j] = (est - f_mu) / f_sd
-
-    mean_cost = float(np.mean(costs))
-    mean_wall = float(np.mean(wall_times))
-    mean_oh = float(np.mean(overheads))
-
-    if max_overhead_ratio is not None and mean_oh > max_overhead_ratio:
-        return ReplicateGateResult(
-            passed=False, status="overhead_exceeded", ess_eff=0.0, max_mse=math.inf, max_rmse_sd=math.inf,
-            worst_functional="", mean_cost=mean_cost, ess_eff_per_cost=0.0, mean_wall_s=mean_wall,
-            mean_overhead_ratio=mean_oh, n_replicates=n_replicates,
-            reason=f"overhead_ratio {mean_oh:.2f}x exceeded cap {max_overhead_ratio:.2f}x",
-        )
-
-    z_r = float(ndtri(1.0 - alpha_right))
-    z_w = float(-ndtri(0.01 / (2.0 * max(1, n_funcs))))
-    ref_var = ref.mcse_scale ** 2
-
-    per_func: dict[str, dict[str, float]] = {}
-    max_mse = 0.0
-    worst_fn = ""
-    any_wrong = False
-    all_right = True
-    fail_reason = ""
-
-    for j, (fname, _, _, _) in enumerate(funcs):
-        ej = errs[:, j]
-        mean_e = float(np.mean(ej))
-        se_emp = float(np.std(ej, ddof=1) / math.sqrt(n_replicates))
-        se_tot = math.hypot(se_emp, ref.mcse_scale)
-        raw_mse = float(np.mean(ej * ej))
-        net_mse = max(1e-12, raw_mse - ref_var)
-        per_func[fname] = {
-            "mean_err_sd": round(mean_e, 5),
-            "se_sd": round(se_tot, 5),
-            "mse": round(net_mse, 6),
-            "rmse_sd": round(math.sqrt(net_mse), 5),
-            "upper_bound": round(abs(mean_e) + z_r * se_tot, 5),
-        }
-        if net_mse > max_mse:
-            max_mse = net_mse
-            worst_fn = fname
-        if abs(mean_e) - z_w * se_tot > tolerance_sd:
-            any_wrong = True
-            if not fail_reason:
-                fail_reason = f"bias exceeded {tolerance_sd} SD on {fname}: mean_err={mean_e:+.3f} SD (se={se_tot:.3f})"
-        if abs(mean_e) + z_r * se_tot >= tolerance_sd:
-            all_right = False
-            if not fail_reason:
-                fail_reason = f"unproven on {fname}: |err|+z*se={abs(mean_e) + z_r * se_tot:.3f} >= {tolerance_sd}"
-
-    ess_eff = 1.0 / max(max_mse, 1e-12)
-    ess_per_cost = ess_eff / mean_cost if mean_cost > 0 else 0.0
-    passed = (not any_wrong) and all_right
-    status = "passed_0.1sd_gate" if passed else ("failed_bias" if any_wrong else "unproven")
-    return ReplicateGateResult(
-        passed=passed,
-        status=status,
-        ess_eff=ess_eff,
-        max_mse=max_mse,
-        max_rmse_sd=math.sqrt(max_mse),
-        worst_functional=worst_fn,
-        mean_cost=mean_cost,
-        ess_eff_per_cost=ess_per_cost,
-        mean_wall_s=mean_wall,
-        mean_overhead_ratio=mean_oh,
-        n_replicates=n_replicates,
-        reason="" if passed else fail_reason,
-        per_functional=per_func,
-    )
-
-
-def check_bias_floor(
-    target: Any,
-    ref: ReferenceTruth,
-    approx_fn: Callable[[Oracle, ApproxBudget, np.random.Generator], Any],
-    base_budget: ApproxBudget,
-    *,
-    n_replicates: int = 8,
-    seed: int = 20261202,
-    hidden_seed: int = 998244353,
-    submission_id: str = "candidate",
-    max_mse_ratio: float = 0.45,
-    floor_rmse_trigger: float = 0.05,
-) -> BiasFloorResult:
-    """Audit whether error shrinks at Monte Carlo rate O(1/B) between budget B and 4B.
-
-    Under unbiased MC, MSE(4B) / MSE(B) ~ 0.25. A biased approximator (ULA, MFVI, Laplace
-    without IS) plateaus at bias^2 > 0, giving MSE(4B) / MSE(B) -> 1.0 while RMSE(4B) > 0.05 SD.
-    """
-    b4 = ApproxBudget(
-        max_draws=base_budget.max_draws * 4,
-        max_evaluations=base_budget.max_evaluations * 4,
-        max_seconds=base_budget.max_seconds * 4.0,
-    )
-    r1 = evaluate_approximator(
-        target, ref, approx_fn, base_budget,
-        n_replicates=n_replicates, seed=seed, hidden_seed=hidden_seed, submission_id=submission_id,
-    )
-    r4 = evaluate_approximator(
-        target, ref, approx_fn, b4,
-        n_replicates=n_replicates, seed=seed + 10_000, hidden_seed=hidden_seed, submission_id=submission_id,
-    )
-    if r1.status == "error" or r4.status == "error":
-        return BiasFloorResult(
-            passed=False, status="inconclusive", mse_b=r1.max_mse, mse_4b=r4.max_mse,
-            ratio_4b_to_b=math.inf, rmse_4b_sd=r4.max_rmse_sd, estimated_floor_sd=math.inf,
-            reason=r1.reason or r4.reason,
-        )
-    ratio = r4.max_mse / max(r1.max_mse, 1e-12)
-    # Solve MSE(B) = b^2 + v/B and MSE(4B) = b^2 + v/(4B) => b^2 = (4*MSE(4B) - MSE(B)) / 3
-    est_b2 = max(0.0, (4.0 * r4.max_mse - r1.max_mse) / 3.0)
-    est_floor = math.sqrt(est_b2)
-    if r4.max_rmse_sd > floor_rmse_trigger and ratio > max_mse_ratio:
-        return BiasFloorResult(
-            passed=False, status="approximate_bias_floor",
-            mse_b=r1.max_mse, mse_4b=r4.max_mse, ratio_4b_to_b=ratio,
-            rmse_4b_sd=r4.max_rmse_sd, estimated_floor_sd=est_floor,
-            reason=f"MSE(4B)/MSE(B)={ratio:.2f} > {max_mse_ratio:.2f} with RMSE(4B)={r4.max_rmse_sd:.3f} SD (est. bias floor ~{est_floor:.3f} SD)",
-        )
-    return BiasFloorResult(
-        passed=True, status="consistent_with_zero_bias",
-        mse_b=r1.max_mse, mse_4b=r4.max_mse, ratio_4b_to_b=ratio,
-        rmse_4b_sd=r4.max_rmse_sd, estimated_floor_sd=est_floor,
-    )
-
 
 # ---------------------------------------------------------------------------
 # Simulation-Based Calibration (SBC) on fresh prior-simulated Bayesian models
@@ -492,7 +176,7 @@ class PriorSimulatedLogisticTarget:
 
 
 def check_sbc(
-    approx_fn: Callable[[Oracle, ApproxBudget, np.random.Generator], Any] | None,
+    runner: Callable[[Any, ApproxBudget, int], tuple[np.ndarray, np.ndarray, float]],
     budget: ApproxBudget,
     *,
     dim: int = 5,
@@ -500,21 +184,13 @@ def check_sbc(
     seed: int = 20261202,
     alpha: float = 0.005,
     target_factory: Callable[[int, int], Any] = PriorSimulatedLogisticTarget,
-    runner: Callable[[Any, ApproxBudget, int], tuple[np.ndarray, np.ndarray, float]] | None = None,
-    cost_weights: dict[str, float] = SYNTHETIC_COST_WEIGHTS,
 ) -> SBCResult:
-    """Run Simulation-Based Calibration (Talts et al. 2018) on `n_datasets` fresh prior-simulated posteriors.
-
-    Works identically for weighted (`log_weights != None`) and unweighted draws via the
-    weighted empirical CDF rank `u = sum_{i: draw_i < theta*} w_i + 0.5 * sum_{i: draw_i == theta*} w_i`.
-    Under exact posterior approximation, `u ~ Uniform(0, 1)` on every coordinate and on `||theta||^2`.
-
-    `runner(target, budget, seed) -> (draws, weights, cost)` runs one dataset elsewhere (the
-    isolated worker: `harness/screen.py` passes `v2_ipc.run_isolated_markov_approximate`);
-    without it `approx_fn` runs in this process (synthetic tests only).
-    """
-    if (approx_fn is None) == (runner is None):
-        raise ValueError("pass exactly one of approx_fn and runner")
+    """Legacy-lane SBC (screen.py --sbc): weighted empirical-CDF ranks on prior-simulated logistic
+    regressions. `runner(target, budget, seed) -> (draws, weights, cost)` runs one dataset in the
+    isolated worker (`v2_ipc.run_isolated_markov_approximate`); nothing runs in this process.
+    Track O uses the data-dependent multi-family SBC in harness/v2_sbc.py."""
+    if not callable(runner):
+        raise ValueError("check_sbc needs an isolated runner")
     n_checks = dim + 1  # each coordinate + squared radius
     ranks = np.empty((n_datasets, n_checks), dtype=np.float64)
     costs = np.empty(n_datasets, dtype=np.float64)
@@ -522,17 +198,8 @@ def check_sbc(
     for m in range(n_datasets):
         tgt = target_factory(dim, seed + 97 * m)
         try:
-            if runner is not None:
-                run_seed = int(np.random.SeedSequence([seed, 777, m]).generate_state(1, np.uint64)[0])
-                draws, weights, costs[m] = runner(tgt, budget, run_seed)
-            else:
-                counter = Counter(tgt, max_evaluations=budget.max_evaluations, max_seconds=budget.max_seconds)
-                rng = np.random.default_rng(np.random.SeedSequence([seed, 777, m]))
-                raw = approx_fn(counter.oracle(), budget, rng)
-                draws, weights = normalize_weighted_draws(raw, tgt.param_unc_num(), budget.max_draws)
-                if counter.exceeded:
-                    raise BudgetExceeded(f"went past its budget ({counter.exceeded}) and caught the error")
-                costs[m] = cost_mod.compute_cost(counter.density, counter.gradient, cost_weights)
+            run_seed = int(np.random.SeedSequence([seed, 777, m]).generate_state(1, np.uint64)[0])
+            draws, weights, costs[m] = runner(tgt, budget, run_seed)
         except SetupError:
             raise
         except Exception as exc:
@@ -588,22 +255,6 @@ def check_sbc(
             n_completed=n_datasets,
 )
 
-
-def sample_overlapping_budget(
-    rng: np.random.Generator,
-    *,
-    min_draws: int = 200,
-    max_draws: int = 2000,
-    evals_per_draw: int = 200,
-    max_seconds: float = 120.0,
-) -> ApproxBudget:
-    """Draw a log-uniform budget so submissions cannot branch on fixed grader vs gate draw counts."""
-    draws = int(round(math.exp(float(rng.uniform(math.log(min_draws), math.log(max_draws))))))
-    return ApproxBudget(
-        max_draws=draws,
-        max_evaluations=draws * evals_per_draw,
-        max_seconds=max_seconds,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -843,11 +494,168 @@ def worst_functional(spec: FunctionalSpec, errors: np.ndarray) -> tuple[float, s
     return float(absval[k]), spec.names[k]
 
 
+# ---------------------------------------------------------------------------
+# Pass 2: gated decision table, resolution-safe ESS_eff, budget strata
+# ---------------------------------------------------------------------------
+
+TOLERANCE_SD = 0.10  # the 0.1-SD bench gate; strict: an upper bound of exactly 0.10 is unproven
+ALPHA_RIGHT = 0.005  # one-sided level of the equivalence ("right") bound, per functional
+ALPHA_WRONG_FAMILY = 0.01  # family-wise level of the failure ("wrong") bound, split over functionals
+MIN_GATED_REPS = 3
+CLASS_FLOOR = 0.50  # a required model below 0.5x of the baseline breaks the class floor
+PROMOTION_BAR = 1.20  # AGENTS.md rule 7: a gain under 20% is noise
+N_BOOT = 1000
+
+MODEL_STATUSES = ("passed_0.1sd_gate", "failed_bias", "unproven", "error", "diagnostic_only")
+OUTCOMES = ("passed", "floor_violation", "unproven", "failed_bias", "sbc_failed", "invalid", "diagnostic_only")
+
+
+@dataclass
+class GateDecision:
+    """The gated verdict of one model from its (R, J) replicate errors.
+
+    Bounds are listed per functional (None where the functional is not gated: a zero-SD exact
+    value, checked row by row in `evaluate_functionals`)."""
+
+    status: str  # passed_0.1sd_gate | failed_bias | unproven
+    reason: str
+    reps: int
+    tolerance_sd: float
+    alpha_right: float
+    alpha_wrong: float
+    n_positive: int  # functionals with reference SD > 0
+    n_pos_non_disputed: int
+    t_right: float
+    z_right: float
+    t_wrong: float
+    z_wrong: float
+    upper: list  # (J,) float | None
+    lower: list  # (J,) float | None (None also for disputed: excluded from the wrong bound)
+    worst_upper: float | None = None
+    worst_upper_functional: str = ""
+    worst_lower: float | None = None
+    worst_lower_functional: str = ""
+
+
+def gate_decision(errors: np.ndarray, ref_mcse_sd: np.ndarray, disputed: np.ndarray, positive_sd: np.ndarray,
+                  names: list[str], *, tolerance_sd: float = TOLERANCE_SD, alpha_right: float = ALPHA_RIGHT,
+                  alpha_wrong_family: float = ALPHA_WRONG_FAMILY) -> GateDecision:
+    """failed_bias > unproven > passed_0.1sd_gate for one model (errors are decided by the caller).
+
+    For each functional j with reference SD > 0, over R replicates:
+        m_j = mean(e_j),  se_emp_j = std(e_j, ddof=1) / sqrt(R),  mcse_j = ref_mcse_sd[j]
+    The reference MCSE is one number shared by every replicate (all replicates are compared with
+    the same reference), so it is NOT divided by sqrt(R).
+        upper_j = |m_j| + t(1 - a_r, R-1) * se_emp_j + z(1 - a_r) * mcse_j
+        lower_j = |m_j| - (t(1 - a_w, R-1) * se_emp_j + z(1 - a_w) * mcse_j)
+    with a_w = alpha_wrong_family / (2 * max(1, n_pos_non_disputed)). A disputed functional (the
+    reference's halves disagree) cannot fail the run, so it is left out of the wrong bound, but it
+    must still be inside the tolerance to pass (it is in the right bound). failed_bias iff some
+    non-disputed lower_j > tol; else passed iff every upper_j < tol (strict); else unproven."""
+    e = np.asarray(errors, dtype=np.float64)
+    if e.ndim != 2:
+        raise ValueError(f"errors must be (R, J), got {e.shape}")
+    r, j = e.shape
+    if r < MIN_GATED_REPS:
+        raise ValueError(f"the gated decision needs at least {MIN_GATED_REPS} replicates, got {r}")
+    mc = np.asarray(ref_mcse_sd, dtype=np.float64)
+    disp = np.asarray(disputed, dtype=bool)
+    pos = np.asarray(positive_sd, dtype=bool)
+    if not (mc.shape == disp.shape == pos.shape == (j,)) or len(names) != j:
+        raise ValueError("ref_mcse_sd, disputed, positive_sd and names must all have length J")
+    if not (np.all(np.isfinite(e)) and np.all(np.isfinite(mc)) and np.all(mc >= 0)):
+        raise ValueError("errors and reference MCSEs must be finite (MCSEs >= 0)")
+    n_pos = int(pos.sum())
+    wrong_mask = pos & ~disp
+    n_wrong = int(wrong_mask.sum())
+    a_w = alpha_wrong_family / (2.0 * max(1, n_wrong))
+    t_r = float(student_t.ppf(1.0 - alpha_right, df=r - 1))
+    z_r = float(norm.ppf(1.0 - alpha_right))
+    t_w = float(student_t.ppf(1.0 - a_w, df=r - 1))
+    z_w = float(norm.ppf(1.0 - a_w))
+    # A constant column takes its stored value as the mean and exactly zero spread: np.mean of R
+    # equal floats can round (0.1 x 22 -> 0.10000000000000002) and flip a verdict at the boundary.
+    const = np.ptp(e, axis=0) == 0.0
+    m = np.where(const, e[0], np.mean(e, axis=0))
+    se_emp = np.where(const, 0.0, np.std(e, axis=0, ddof=1) / math.sqrt(r))
+    upper = np.abs(m) + t_r * se_emp + z_r * mc
+    lower = np.abs(m) - (t_w * se_emp + z_w * mc)
+    up_list = [float(upper[k]) if pos[k] else None for k in range(j)]
+    lo_list = [float(lower[k]) if wrong_mask[k] else None for k in range(j)]
+    out = GateDecision(status="unproven", reason="", reps=r, tolerance_sd=float(tolerance_sd),
+                       alpha_right=float(alpha_right), alpha_wrong=float(a_w), n_positive=n_pos,
+                       n_pos_non_disputed=n_wrong, t_right=t_r, z_right=z_r, t_wrong=t_w, z_wrong=z_w,
+                       upper=up_list, lower=lo_list)
+    if n_wrong:
+        k = int(np.argmax(np.where(wrong_mask, lower, -np.inf)))
+        out.worst_lower, out.worst_lower_functional = float(lower[k]), names[k]
+    if n_pos:
+        k = int(np.argmax(np.where(pos, upper, -np.inf)))
+        out.worst_upper, out.worst_upper_functional = float(upper[k]), names[k]
+    if n_wrong and out.worst_lower > tolerance_sd:
+        k = names.index(out.worst_lower_functional)
+        out.status = "failed_bias"
+        out.reason = (f"bias on {names[k]}: mean error {m[k]:+.4f} SD, lower bound {lower[k]:.4f} > "
+                      f"{tolerance_sd} SD")
+        return out
+    if n_pos == 0:
+        out.reason = "no functional with a positive reference SD"
+        return out
+    if out.worst_upper < tolerance_sd:
+        out.status, out.reason = "passed_0.1sd_gate", ""
+        return out
+    k = names.index(out.worst_upper_functional)
+    tag = " (disputed by the reference halves)" if disp[k] else ""
+    out.reason = (f"unproven on {names[k]}{tag}: upper bound {upper[k]:.4f} >= {tolerance_sd} SD "
+                  f"(mean {m[k]:+.4f}, se_emp {se_emp[k]:.4f}, ref mcse {mc[k]:.4f})")
+    return out
+
+
+@dataclass
+class EssEff:
+    ess_eff: float | None
+    worst_functional: str
+    raw_mse: float | None  # at the worst functional
+    floor_var: float | None
+    resolution_limited: bool
+    below_reference_resolution: list  # (J,) bool
+
+
+def resolution_safe_ess(errors: np.ndarray, ref_mcse_sd: np.ndarray, mask: np.ndarray,
+                        names: list[str]) -> EssEff:
+    """ESS_eff = 1 / max_j max(raw_mse_j, 2 * mcse_j**2) over the functionals in `mask`
+    (non-disputed, reference SD > 0).
+
+    raw_mse_j = mean_r(e_rj**2). Below 2 * mcse_j**2 the reference cannot resolve the error, so the
+    MSE is capped there instead of being netted down to ~0 (which would explode ESS_eff).
+    `resolution_limited` is True when every functional attaining the maximum is at its floor."""
+    e = np.asarray(errors, dtype=np.float64)
+    mc = np.asarray(ref_mcse_sd, dtype=np.float64)
+    msk = np.asarray(mask, dtype=bool)
+    j = mc.shape[0]
+    if e.ndim != 2 or e.shape[0] == 0:
+        return EssEff(None, "", None, None, False, [False] * j)
+    raw = np.mean(e * e, axis=0)
+    floor = 2.0 * mc * mc
+    below = (raw <= floor) & msk
+    if not np.any(msk):
+        return EssEff(None, "", None, None, False, below.tolist())
+    capped = np.where(msk, np.maximum(raw, floor), -np.inf)
+    worst = float(np.max(capped))
+    if not (worst > 0.0 and math.isfinite(worst)):
+        return EssEff(None, "", None, None, False, below.tolist())
+    at_max = msk & (capped == worst)
+    k = int(np.argmax(capped))
+    limited = bool(np.all(raw[at_max] <= floor[at_max]))
+    return EssEff(1.0 / worst, names[k], float(raw[k]), float(floor[k]), limited, below.tolist())
+
+
 @dataclass
 class ReplicateRecord:
     rep_id: int
     seed: int
     requested_budget: dict
+    stratum: str = "fixed"
     n_draws: int = 0
     density_evals: int = 0
     gradient_evals: int = 0
@@ -863,7 +671,7 @@ class ReplicateRecord:
 @dataclass
 class TargetEvalReport:
     model: str
-    status: str  # "diagnostic_only" or "error"
+    status: str  # diagnostic_only | error, or in gated mode passed_0.1sd_gate | failed_bias | unproven | error
     reason: str
     setup_wall_s: float
     cost_weights: dict
@@ -873,9 +681,20 @@ class TargetEvalReport:
     disputed: list[bool]
     below_reference_resolution: list[bool]
     per_replicate: list[ReplicateRecord]
-    ess_eff: float | None = None  # None in Pass 1 (diagnostic only)
+    positive_sd: list[bool] = field(default_factory=list)  # (J,) reference SD > 0 (gated functionals)
+    mode: str = "diagnostic"
+    required: bool = True
+    functional_digest: str = ""  # sha256 of the functional definitions (names, targets, SDs, MCSEs, disputes)
+    gate: dict | None = None  # GateDecision as a dict (gated mode)
+    ess_eff: float | None = None
+    ess_worst_functional: str = ""
+    resolution_limited: bool = False
+    mean_cost: float | None = None
+    mean_candidate_wall_s: float | None = None
     ess_eff_per_cost: float | None = None
-    speedup: float | None = None
+    ess_eff_per_s: float | None = None
+    per_stratum_diagnostics: dict = field(default_factory=dict)
+    speedup: float | None = None  # a single report has no speed-up; see compare_paired_reports
 
     @property
     def n_functionals(self) -> int:
@@ -885,19 +704,82 @@ class TargetEvalReport:
     def n_disputed(self) -> int:
         return int(sum(self.disputed))
 
+    def ok_records(self) -> list[ReplicateRecord]:
+        """The replicates whose errors are in replicate_errors, in the same order."""
+        return [r for r in self.per_replicate if r.error is None][: len(self.replicate_errors)]
+
+
+def per_stratum_diagnostics(errors: np.ndarray, strata: list[str], costs: list[float], mask: np.ndarray,
+                            names: list[str]) -> dict:
+    """Per budget stratum: the largest |mean error| and its signed value over the masked functionals.
+
+    Pooling replicates across strata can cancel a positive bias at small budgets against a
+    negative one at large budgets; reporting each stratum separately shows it."""
+    e = np.asarray(errors, dtype=np.float64)
+    msk = np.asarray(mask, dtype=bool)
+    out: dict[str, dict] = {}
+    if e.ndim != 2 or e.shape[0] == 0 or not np.any(msk):
+        return out
+    for s in sorted(set(strata), key=strata.index):
+        idx = [i for i, x in enumerate(strata) if x == s]
+        m = np.mean(e[idx], axis=0)
+        a = np.where(msk, np.abs(m), -1.0)
+        k = int(np.argmax(a))
+        out[s] = {"n_reps": len(idx), "max_abs_mean_err_sd": float(a[k]), "worst_signed_mean_err_sd": float(m[k]),
+                  "worst_functional": names[k], "mean_cost": float(np.mean([costs[i] for i in idx]))}
+    return out
+
+
+def finalize_target(rep: TargetEvalReport, *, tolerance_sd: float = TOLERANCE_SD, alpha_right: float = ALPHA_RIGHT,
+                    alpha_wrong_family: float = ALPHA_WRONG_FAMILY) -> TargetEvalReport:
+    """Fill ESS_eff, cost rates, strata and (gated mode) the gate decision from the stored arrays."""
+    names = rep.functional_names
+    mc = np.asarray(rep.ref_mcse_sd, dtype=np.float64)
+    disp = np.asarray(rep.disputed, dtype=bool)
+    pos = np.asarray(rep.positive_sd, dtype=bool) if rep.positive_sd else np.ones(len(names), dtype=bool)
+    mask = pos & ~disp
+    ok = rep.ok_records()
+    if rep.replicate_errors:
+        e = np.asarray(rep.replicate_errors, dtype=np.float64)
+        ess = resolution_safe_ess(e, mc, mask, names)
+        rep.below_reference_resolution = [bool(x) for x in ess.below_reference_resolution]
+        rep.ess_eff, rep.ess_worst_functional, rep.resolution_limited = ess.ess_eff, ess.worst_functional, ess.resolution_limited
+        costs = [float(r.cost) for r in ok]
+        walls = [float(r.candidate_wall_s) for r in ok]
+        rep.mean_cost = float(np.mean(costs)) if costs else None
+        rep.mean_candidate_wall_s = float(np.mean(walls)) if walls else None
+        if rep.ess_eff is not None and rep.mean_cost and rep.mean_cost > 0:
+            rep.ess_eff_per_cost = rep.ess_eff / rep.mean_cost
+        if rep.ess_eff is not None and rep.mean_candidate_wall_s and rep.mean_candidate_wall_s > 0:
+            rep.ess_eff_per_s = rep.ess_eff / rep.mean_candidate_wall_s
+        rep.per_stratum_diagnostics = per_stratum_diagnostics(e, [r.stratum for r in ok], costs, mask, names)
+    else:
+        rep.below_reference_resolution = [False] * len(names)
+    if rep.mode == "gated" and rep.status != "error":
+        g = gate_decision(np.asarray(rep.replicate_errors, dtype=np.float64), mc, disp, pos, names,
+                          tolerance_sd=tolerance_sd, alpha_right=alpha_right, alpha_wrong_family=alpha_wrong_family)
+        from dataclasses import asdict
+
+        rep.gate = asdict(g)
+        rep.status, rep.reason = g.status, g.reason
+    return rep
+
 
 @dataclass
 class V2EvalReport:
-    outcome: str  # "diagnostic_only" or "invalid"
+    outcome: str  # one of OUTCOMES
     submission: str
     panel_seed: int
     reps: int
-    budget: dict
+    budget: dict  # the fixed per-replicate budget, or {} when a panel sets budgets per replicate
     targets: list[TargetEvalReport]
     reason: str = ""
     source_sha256: str = ""  # of the snapshot every replicate ran (v2_ipc.snapshot_source)
-    note: str = ("Pass 1 is diagnostic only: replicates measure plumbing, cost and error, not panel "
-                 "pass rates. No gate pass, speed-up or floor decision is made.")
+    mode: str = "diagnostic"
+    panel: dict | None = None  # PanelSpec.to_dict() when a panel was used
+    sbc: dict | None = None  # v2_sbc.SBCReport as a dict, when run
+    note: str = ("Diagnostic mode: replicates measure cost and error. No gate pass, speed-up or floor "
+                 "decision is made.")
 
     def to_dict(self) -> dict:
         from dataclasses import asdict
@@ -907,6 +789,35 @@ class V2EvalReport:
             d["n_functionals"] = t.n_functionals
             d["n_disputed"] = t.n_disputed
         return _json_safe(out)
+
+    def target(self, model: str) -> TargetEvalReport:
+        for t in self.targets:
+            if t.model == model:
+                return t
+        raise KeyError(model)
+
+
+GATED_NOTE = ("Gated mode: a model passes when every functional's upper bound is under 0.1 SD; that is "
+              "'passed the 0.1-SD bench gate at this budget', nothing more.")
+
+
+def panel_outcome(targets: list[TargetEvalReport], mode: str, sbc_passed: bool | None = None) -> tuple[str, str]:
+    """invalid > failed_bias > sbc_failed > unproven > passed over the required models."""
+    req = [t for t in targets if t.required]
+    bad = [t for t in req if t.status == "error"]
+    if bad:
+        return "invalid", "; ".join(f"{t.model}: {t.reason}" for t in bad)
+    if mode != "gated":
+        return "diagnostic_only", ""
+    fb = [t for t in req if t.status == "failed_bias"]
+    if fb:
+        return "failed_bias", "; ".join(f"{t.model}: {t.reason}" for t in fb)
+    if sbc_passed is False:
+        return "sbc_failed", "SBC failed"
+    un = [t for t in req if t.status != "passed_0.1sd_gate"]
+    if un:
+        return "unproven", "; ".join(f"{t.model}: {t.reason}" for t in un)
+    return "passed", ""
 
 
 def _json_safe(obj: Any) -> Any:
@@ -921,7 +832,8 @@ def _json_safe(obj: Any) -> Any:
 
 
 def replicate_seed(panel_seed: int, model: str, rep: int) -> int:
-    """Seed of one replicate: a function of the panel and the model only, never of the submission."""
+    """Seed of one replicate without a panel: a function of the seed and the model only, never of
+    the submission. (With a PanelSpec, v2_panel.replicate_plan also folds in panel_version.)"""
     import zlib
 
     ss = np.random.SeedSequence([int(panel_seed), zlib.crc32(model.encode("utf-8")), int(rep)])
@@ -933,23 +845,55 @@ def _budget_dict(budget: ApproxBudget) -> dict:
             "max_seconds": float(budget.max_seconds)}
 
 
-def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget, *, reps: int,
-                      panel_seed: int = DEFAULT_PANEL_SEED, strict_sandbox: bool = True,
-                      spec: FunctionalSpec | None = None) -> TargetEvalReport:
-    """`reps` isolated replicates of a submission on one loaded StanTarget (harness/v2_targets.py)."""
+def functional_digest(spec: FunctionalSpec) -> str:
+    """Binds a report to the exact functional definitions it was scored against."""
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(json.dumps(list(spec.names)).encode("utf-8"))
+    for arr in (spec.target, spec.sd, spec.mcse, spec.disputed.astype(np.float64)):
+        h.update(np.ascontiguousarray(arr, dtype="<f8").tobytes())
+    return h.hexdigest()
+
+
+def fixed_plans(model: str, budget: ApproxBudget, reps: int, panel_seed: int) -> list:
+    """Plans for a run without a panel: one budget, seeds from replicate_seed()."""
+    from .v2_panel import ReplicatePlan
+
+    return [ReplicatePlan(r, replicate_seed(panel_seed, model, r), "fixed", budget) for r in range(reps)]
+
+
+def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget | None = None, *,
+                      reps: int | None = None, panel_seed: int = DEFAULT_PANEL_SEED, strict_sandbox: bool = True,
+                      spec: FunctionalSpec | None = None, plans: list | None = None, mode: str = "diagnostic",
+                      required: bool = True) -> TargetEvalReport:
+    """Isolated replicates of a submission on one loaded StanTarget (harness/v2_targets.py).
+
+    Either `plans` (from v2_panel.replicate_schedule) or `budget` + `reps`. The first failing
+    replicate stops the model with status "error" (its partial diagnostics are kept)."""
     from . import v2_ipc
 
-    if reps < 1:
+    if mode not in ("diagnostic", "gated"):
+        raise ValueError(f"mode must be 'diagnostic' or 'gated', got {mode!r}")
+    if plans is None:
+        if budget is None or reps is None:
+            raise ValueError("pass plans, or budget and reps")
+        if reps < 1:
+            raise ValueError("reps must be >= 1")
+        plans = fixed_plans(target.name, budget, reps, panel_seed)
+    if not plans:
         raise ValueError("reps must be >= 1")
+    if mode == "gated" and len(plans) < MIN_GATED_REPS:
+        raise ValueError(f"gated mode needs at least {MIN_GATED_REPS} replicates")
     spec = spec or FunctionalSpec.from_reference(target.ref)
     records: list[ReplicateRecord] = []
     errors_ok: list[np.ndarray] = []
-    status, reason = "diagnostic_only", ""
-    for r in range(reps):
-        seed = replicate_seed(panel_seed, target.name, r)
-        rec = ReplicateRecord(rep_id=r, seed=seed, requested_budget=_budget_dict(budget))
+    status, reason = ("diagnostic_only" if mode == "diagnostic" else "pending"), ""
+    for plan in plans:
+        b = plan.budget
+        rec = ReplicateRecord(rep_id=plan.rep_id, seed=plan.seed, requested_budget=_budget_dict(b), stratum=plan.stratum)
         try:
-            res = v2_ipc.run_isolated_approximate(target.sampling_target(), submission, budget, seed=seed,
+            res = v2_ipc.run_isolated_approximate(target.sampling_target(), submission, b, seed=plan.seed,
                                                   cost_weights=target.cost_weights, strict_sandbox=strict_sandbox)
             rec.n_draws, rec.density_evals, rec.gradient_evals = res.n_draws, res.density_evals, res.gradient_evals
             rec.cost, rec.candidate_wall_s, rec.overhead_ratio = res.cost, res.candidate_wall_s, res.overhead_ratio
@@ -970,23 +914,342 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget,
                 rec.candidate_wall_s = float(partial["candidate_wall_s"])
             rec.error = f"{type(exc).__name__}: {exc}"
             records.append(rec)
-            status, reason = "error", f"replicate {r}: {rec.error}"
+            status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
             break
         records.append(rec)
 
-    ref_mcse_sd = spec.ref_mcse_sd
-    if errors_ok:
-        e = np.stack(errors_ok)
-        below = (np.mean(e * e, axis=0) <= 2.0 * ref_mcse_sd ** 2).tolist()
-    else:
-        below = [False] * len(spec.names)
-    return TargetEvalReport(
+    rep = TargetEvalReport(
         model=target.name, status=status, reason=reason, setup_wall_s=float(target.setup_wall_s),
         cost_weights=dict(target.cost_weights), functional_names=list(spec.names),
-        replicate_errors=[[float(x) for x in e] for e in errors_ok], ref_mcse_sd=[float(x) for x in ref_mcse_sd],
-        disputed=[bool(x) for x in spec.disputed], below_reference_resolution=[bool(x) for x in below],
-        per_replicate=records,
+        replicate_errors=[[float(x) for x in e] for e in errors_ok],
+        ref_mcse_sd=[float(x) for x in spec.ref_mcse_sd], disputed=[bool(x) for x in spec.disputed],
+        below_reference_resolution=[], per_replicate=records, positive_sd=[bool(x) for x in (spec.sd > 0)],
+        mode=mode, required=required, functional_digest=functional_digest(spec),
     )
+    return finalize_target(rep)
+
+
+# ---------------------------------------------------------------------------
+# Paired comparison and replicate-block bootstrap
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PairedComparison:
+    outcome: str  # one of OUTCOMES
+    reason: str
+    raw_speedup: float | None  # geometric mean over required models of ess_eff_per_cost ratios
+    effective_speedup: float | None  # raw_speedup when passed, 0.0 on a floor violation or failure
+    wall_speedup: float | None
+    per_model_ratio: dict
+    per_model_wall_ratio: dict
+    floor_violated: bool
+    class_floor: float
+    ci_low: float | None
+    ci_high: float | None
+    n_boot: int
+    promotes: bool  # passed, a passing SBC of the same source and panel, and raw_speedup >= PROMOTION_BAR
+    baseline_outcome: str
+    candidate_outcome: str
+    sbc_ok: bool = False  # the candidate carries a passing SBC report bound to its source and panel
+
+    def to_dict(self) -> dict:
+        from dataclasses import asdict
+
+        return _json_safe(asdict(self))
+
+
+def _plan_key(r: ReplicateRecord) -> tuple:
+    return (int(r.rep_id), int(r.seed), r.stratum, tuple(sorted(r.requested_budget.items())))
+
+
+def check_pairing(baseline: V2EvalReport, candidate: V2EvalReport) -> None:
+    """ValueError unless both reports ran the same panel: version, seed, models, functional
+    definitions, cost weights and per-replicate (rep, seed, stratum, budget).
+
+    A model where either side failed may hold a prefix of the plans (the failing replicate ends
+    it); every other model must hold the panel's full, unique replicate list on both sides."""
+    pb, pc = baseline.panel or {}, candidate.panel or {}
+    if not pb or pb != pc:
+        raise ValueError("reports come from different panels (panel spec, panel_version or panel_seed differ)")
+    if baseline.panel_seed != candidate.panel_seed:
+        raise ValueError("reports come from different panels (panel_seed)")
+    if baseline.reps != candidate.reps or baseline.mode != candidate.mode:
+        raise ValueError("reports differ in reps or mode")
+    mb = [(t.model, t.required) for t in baseline.targets]
+    mcand = [(t.model, t.required) for t in candidate.targets]
+    if mb != mcand:
+        raise ValueError(f"reports cover different models: {mb} vs {mcand}")
+    panel_models = list(pb.get("required_models", [])) + list(pb.get("reported_models", []))
+    if panel_models and [m for m, _ in mb] != [m for m in panel_models if m in dict(mb)]:
+        raise ValueError("report models are not the panel's models")
+    req = set(pb.get("required_models", []))
+    if req and {m for m, r in mb if r} != req:
+        raise ValueError("required models differ from the panel's")
+    for tb, tc in zip(baseline.targets, candidate.targets):
+        if tb.functional_names != tc.functional_names or tb.functional_digest != tc.functional_digest:
+            raise ValueError(f"{tb.model}: functional definitions differ")
+        if (tb.ref_mcse_sd != tc.ref_mcse_sd or tb.disputed != tc.disputed or tb.positive_sd != tc.positive_sd):
+            raise ValueError(f"{tb.model}: reference MCSEs, dispute or positive-SD masks differ")
+        if tb.cost_weights != tc.cost_weights:
+            raise ValueError(f"{tb.model}: cost weights differ")
+        kb = [_plan_key(r) for r in tb.per_replicate]
+        kc = [_plan_key(r) for r in tc.per_replicate]
+        for k in (kb, kc):
+            if len({x[0] for x in k}) != len(k):
+                raise ValueError(f"{tb.model}: a replicate id repeats")
+        if tb.status == "error" or tc.status == "error":
+            n = min(len(kb), len(kc))
+            if kb[:n] != kc[:n]:
+                raise ValueError(f"{tb.model}: per-replicate seeds/budgets/strata differ")
+            continue
+        if kb != kc:
+            raise ValueError(f"{tb.model}: per-replicate seeds/budgets/strata differ")
+        if len(kb) != baseline.reps or [x[0] for x in kb] != list(range(baseline.reps)):
+            raise ValueError(f"{tb.model}: replicates are not the panel's full list 0..{baseline.reps - 1}")
+        if len(tb.replicate_errors) != len(kb) or len(tc.replicate_errors) != len(kc):
+            raise ValueError(f"{tb.model}: replicate errors do not cover every replicate")
+
+
+def _ess_batch(e: np.ndarray, floor: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """ESS_eff for a batch of resampled error blocks e: (B, R, J) -> (B,)."""
+    raw = np.mean(e * e, axis=1)
+    capped = np.where(mask[None, :], np.maximum(raw, floor[None, :]), -np.inf)
+    worst = np.max(capped, axis=1)
+    with np.errstate(divide="ignore"):
+        return np.where(worst > 0, 1.0 / worst, np.nan)
+
+
+def _model_arrays(t: TargetEvalReport) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    e = np.asarray(t.replicate_errors, dtype=np.float64)
+    mc = np.asarray(t.ref_mcse_sd, dtype=np.float64)
+    pos = np.asarray(t.positive_sd, dtype=bool) if t.positive_sd else np.ones(mc.shape, dtype=bool)
+    mask = pos & ~np.asarray(t.disputed, dtype=bool)
+    costs = np.asarray([r.cost for r in t.ok_records()], dtype=np.float64)
+    return e, 2.0 * mc * mc, mask, costs
+
+
+def bootstrap_speedup(pairs: list[tuple[TargetEvalReport, TargetEvalReport]], *, n_boot: int = N_BOOT,
+                      seed: int = 0, paired: bool = True) -> np.ndarray:
+    """Bootstrap distribution of the geometric-mean ESS_eff-per-cost ratio.
+
+    Paired within-model replicate-block bootstrap: for each required model independently, draw R
+    replicate indices with replacement and apply the SAME indices to baseline and candidate (their
+    replicate r ran the same seed and budget), then recompute ESS_eff, mean cost and the ratio.
+    `paired=False` draws separate indices for each side (for comparison only)."""
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0xB0075]))
+    logs = np.zeros(n_boot)
+    for tb, tc in pairs:
+        eb, fb, mb, cb = _model_arrays(tb)
+        ec, fc, mcand, cc = _model_arrays(tc)
+        r = eb.shape[0]
+        if r == 0 or ec.shape != eb.shape or cb.shape != (r,) or cc.shape != (r,):
+            raise ValueError(f"{tb.model}: baseline and candidate replicate arrays do not match")
+        ib = rng.integers(0, r, size=(n_boot, r))
+        ic = ib if paired else rng.integers(0, r, size=(n_boot, r))
+        sb = _ess_batch(eb[ib], fb, mb) / np.mean(cb[ib], axis=1)
+        sc = _ess_batch(ec[ic], fc, mcand) / np.mean(cc[ic], axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            logs += np.log(sc / sb)
+    return np.exp(logs / max(1, len(pairs)))
+
+
+def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n_boot: int = N_BOOT,
+                           class_floor: float = CLASS_FLOOR, promotion_bar: float = PROMOTION_BAR,
+                           boot_seed: int | None = None) -> PairedComparison:
+    """Speed-up of `candidate` over `baseline` on the same panel (check_pairing first).
+
+    r_m = cand.ess_eff_per_cost / base.ess_eff_per_cost per required model; raw_speedup is their
+    geometric mean. A model under `class_floor` is a floor violation: raw_speedup is kept,
+    effective_speedup is 0.0. A candidate that did not pass the gate gets its own outcome and
+    effective_speedup 0.0. The 95% CI is the paired within-model replicate-block bootstrap."""
+    check_pairing(baseline, candidate)
+    req = [(tb, tc) for tb, tc in zip(baseline.targets, candidate.targets) if tb.required]
+    if not req:
+        raise ValueError("no required models to compare")
+    ratios, wall = {}, {}
+    usable = True
+    for tb, tc in req:
+        if tb.ess_eff_per_cost and tc.ess_eff_per_cost is not None and tb.status != "error" and tc.status != "error":
+            ratios[tb.model] = tc.ess_eff_per_cost / tb.ess_eff_per_cost
+        else:
+            ratios[tb.model] = None
+            usable = False
+        if tb.ess_eff_per_s and tc.ess_eff_per_s is not None:
+            wall[tb.model] = tc.ess_eff_per_s / tb.ess_eff_per_s
+        else:
+            wall[tb.model] = None
+    raw = wall_sp = ci_lo = ci_hi = None
+    floor = False
+    if usable:
+        vals = list(ratios.values())
+        raw = math.exp(sum(math.log(v) if v > 0 else -math.inf for v in vals) / len(vals)) if all(v > 0 for v in vals) else 0.0
+        floor = any(v < class_floor for v in vals)
+        if all(v is not None and v > 0 for v in wall.values()):
+            wall_sp = math.exp(sum(math.log(v) for v in wall.values()) / len(wall))
+        if n_boot > 0:
+            import zlib
+
+            seed = boot_seed if boot_seed is not None else (int(baseline.panel_seed) ^ zlib.crc32(
+                str((baseline.panel or {}).get("panel_version", "")).encode("utf-8")))
+            dist = bootstrap_speedup(req, n_boot=n_boot, seed=seed, paired=True)
+            dist = dist[np.isfinite(dist)]
+            if dist.size:
+                ci_lo, ci_hi = float(np.percentile(dist, 2.5)), float(np.percentile(dist, 97.5))
+    cand_out = candidate.outcome
+    if baseline.outcome == "invalid":
+        outcome, reason, eff = "invalid", f"baseline invalid: {baseline.reason}", 0.0
+    elif cand_out == "diagnostic_only":
+        outcome, reason, eff = "diagnostic_only", "diagnostic mode: no promotion decision", None
+    elif cand_out != "passed":
+        outcome, reason, eff = cand_out, candidate.reason, 0.0
+    elif not usable:
+        outcome, reason, eff = "invalid", "a required model has no ESS_eff per cost", 0.0
+    elif floor:
+        bad = [m for m, v in ratios.items() if v < class_floor]
+        outcome, reason, eff = "floor_violation", f"below the {class_floor}x class floor on {bad}", 0.0
+    else:
+        outcome, reason, eff = "passed", "", raw
+    sbc_ok = sbc_binds(candidate)
+    if outcome == "passed" and not sbc_ok:
+        reason = "no passing SBC report bound to this source and panel: not promotable"
+    return PairedComparison(
+        outcome=outcome, reason=reason, raw_speedup=raw, effective_speedup=eff, wall_speedup=wall_sp,
+        per_model_ratio=ratios, per_model_wall_ratio=wall, floor_violated=floor, class_floor=class_floor,
+        ci_low=ci_lo, ci_high=ci_hi, n_boot=int(n_boot),
+        promotes=bool(outcome == "passed" and sbc_ok and raw is not None and raw >= promotion_bar),
+        baseline_outcome=baseline.outcome, candidate_outcome=cand_out, sbc_ok=sbc_ok,
+    )
+
+
+def sbc_binds(rep: V2EvalReport) -> bool:
+    """True when `rep` carries a completed, strictly confined, passing SBC report of the same
+    source bytes, panel, expected families/quantities, test count, budget and alpha."""
+    from . import v2_sbc
+
+    s = rep.sbc or {}
+    p = rep.panel or {}
+    want_n = p.get("sbc_datasets_per_family")
+    if not (s.get("passed") is True and s.get("failure") is None and s.get("strict_sandbox") is True
+            and rep.source_sha256 and s.get("source_sha256") == rep.source_sha256
+            and s.get("panel_version") == p.get("panel_version") and s.get("panel_seed") == rep.panel_seed
+            and isinstance(want_n, int) and want_n >= 2 and s.get("n_datasets_per_family") == want_n):
+        return False
+    expected_budget = p.get("sbc_budget") or _budget_dict(v2_sbc.SBC_BUDGET)
+    expected_alpha = p.get("sbc_alpha", v2_sbc.SBC_ALPHA)
+    if s.get("budget") != expected_budget or s.get("alpha") != expected_alpha:
+        return False
+    expected_fams = tuple(p.get("sbc_families") or v2_sbc.FAMILIES)
+    fams = s.get("families")
+    if not isinstance(fams, dict) or set(fams.keys()) != set(expected_fams):
+        return False
+    expected_tests = len(expected_fams) * len(v2_sbc.QUANTITIES) * 2
+    if s.get("n_tests") != expected_tests:
+        return False
+    for fam in expected_fams:
+        info = fams.get(fam) or {}
+        if info.get("n_completed") != want_n:
+            return False
+        qs = info.get("quantities")
+        if not isinstance(qs, dict) or set(qs.keys()) != set(v2_sbc.QUANTITIES):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic 4B/B bias-floor audit
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BiasFloorDiagnostic:
+    """MSE at a ~4x budget over MSE at the base budget, on ONE functional j* and ONE target.
+
+    Diagnostic only (Pass 2): it never rejects a candidate. Under Monte Carlo scaling the ratio is
+    about 1 / cost_ratio; a biased method plateaus near 1. j* is the worst functional of the base
+    run, so mse_base[j*] is biased upward by the selection and the ratio downward (lenient)."""
+
+    model: str
+    status: str  # consistent_with_mc_rate | plateau_suspect | inconclusive | error
+    reason: str
+    functional: str
+    mse_base: float | None
+    mse_high: float | None
+    mse_ratio: float | None
+    cost_base: float | None
+    cost_high: float | None
+    cost_ratio: float | None
+    expected_mc_ratio: float | None
+    rmse_high_sd: float | None
+    estimated_floor_sd: float | None
+    base: dict = field(default_factory=dict)
+    high: dict = field(default_factory=dict)
+
+
+def bias_floor_from_reports(base: TargetEvalReport, high: TargetEvalReport, *, plateau_ratio: float = 0.6,
+                            min_rmse_sd: float = 0.05) -> BiasFloorDiagnostic:
+    """The 4B/B numbers from two reports of the same target and functional list."""
+    if base.functional_names != high.functional_names or base.model != high.model:
+        raise ValueError("the two runs must be on the same target with the same functionals")
+    out = BiasFloorDiagnostic(model=base.model, status="inconclusive", reason="", functional="", mse_base=None,
+                              mse_high=None, mse_ratio=None, cost_base=base.mean_cost, cost_high=high.mean_cost,
+                              cost_ratio=None, expected_mc_ratio=None, rmse_high_sd=None, estimated_floor_sd=None)
+    if base.status == "error" or high.status == "error" or not base.replicate_errors or not high.replicate_errors:
+        out.status, out.reason = "error", base.reason or high.reason or "no replicates"
+        return out
+    eb = np.asarray(base.replicate_errors)
+    eh = np.asarray(high.replicate_errors)
+    mask = np.asarray(base.positive_sd or [True] * eb.shape[1], dtype=bool) & ~np.asarray(base.disputed, dtype=bool)
+    mse_b = np.mean(eb * eb, axis=0)
+    mse_h = np.mean(eh * eh, axis=0)
+    k = int(np.argmax(np.where(mask, mse_b, -np.inf)))
+    out.functional = base.functional_names[k]
+    out.mse_base, out.mse_high = float(mse_b[k]), float(mse_h[k])
+    out.rmse_high_sd = math.sqrt(out.mse_high)
+    if not (base.mean_cost and high.mean_cost):
+        out.reason = "no cost"
+        return out
+    out.cost_ratio = high.mean_cost / base.mean_cost
+    out.expected_mc_ratio = 1.0 / out.cost_ratio
+    out.mse_ratio = out.mse_high / out.mse_base if out.mse_base > 0 else None
+    if out.cost_ratio > 1.0:
+        b2 = (out.cost_ratio * out.mse_high - out.mse_base) / (out.cost_ratio - 1.0)
+        out.estimated_floor_sd = math.sqrt(max(0.0, b2))
+    if out.mse_ratio is None or out.cost_ratio < 2.0:
+        out.reason = f"realized cost ratio {out.cost_ratio:.2f} is too small to read a rate"
+        return out
+    if out.mse_ratio > plateau_ratio and out.rmse_high_sd > min_rmse_sd:
+        out.status = "plateau_suspect"
+        out.reason = (f"MSE ratio {out.mse_ratio:.2f} at cost ratio {out.cost_ratio:.2f} (MC rate ~{out.expected_mc_ratio:.2f}); "
+                      f"RMSE at the high budget {out.rmse_high_sd:.3f} SD on {out.functional}")
+    elif len(base.replicate_errors) < 3 or len(high.replicate_errors) < 3:
+        out.status = "inconclusive"
+        out.reason = (f"fewer than 3 replicates per budget (base={len(base.replicate_errors)}, "
+                      f"high={len(high.replicate_errors)}); MSE ratio {out.mse_ratio:.2f} vs MC rate "
+                      f"~{out.expected_mc_ratio:.2f}, high-budget RMSE {out.rmse_high_sd:.3f} SD on {out.functional}")
+    elif out.rmse_high_sd > min_rmse_sd and out.mse_ratio > 1.5 * out.expected_mc_ratio:
+        out.status = "inconclusive"
+        out.reason = (f"MSE ratio {out.mse_ratio:.2f} exceeds 1.5x MC rate (~{out.expected_mc_ratio:.2f}) "
+                      f"with high-budget RMSE {out.rmse_high_sd:.3f} SD on {out.functional}")
+    else:
+        out.status = "consistent_with_mc_rate"
+    return out
+
+
+def run_diagnostic_bias_floor(target: Any, submission: Path | str, base_budget: ApproxBudget,
+                              high_budget: ApproxBudget, *, reps: int = 4, panel_seed: int = DEFAULT_PANEL_SEED,
+                              strict_sandbox: bool = True, spec: FunctionalSpec | None = None) -> BiasFloorDiagnostic:
+    """Run `reps` isolated replicates at each budget on the same target and compare one functional.
+
+    The high-budget replicates use seeds independent of the base ones. Diagnostic only."""
+    spec = spec or FunctionalSpec.from_reference(target.ref)
+    base = evaluate_target_o(target, submission, base_budget, reps=reps, panel_seed=panel_seed,
+                             strict_sandbox=strict_sandbox, spec=spec)
+    high_seed = int(np.random.SeedSequence([int(panel_seed), 0x4B4B]).generate_state(1, np.uint64)[0])
+    high = evaluate_target_o(target, submission, high_budget, reps=reps, panel_seed=high_seed,
+                             strict_sandbox=strict_sandbox, spec=spec)
+    out = bias_floor_from_reports(base, high)
+    out.base = {"budget": _budget_dict(base_budget), "status": base.status, "mean_cost": base.mean_cost}
+    out.high = {"budget": _budget_dict(high_budget), "status": high.status, "mean_cost": high.mean_cost}
+    return out
 
 
 @contextlib.contextmanager
@@ -1012,17 +1275,20 @@ def host_slot(job: str, *, enabled: bool = True):
             raise SetupError(f"cannot release the host evaluation lock: {type(exc).__name__}: {exc}") from exc
 
 
-def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...] = DEFAULT_O_MODELS, *,
+def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...] | None = DEFAULT_O_MODELS, *,
                      reps: int = 2, budget: ApproxBudget = DEFAULT_O_BUDGET,
                      panel_seed: int = DEFAULT_PANEL_SEED, strict_sandbox: bool = True,
                      build_dir: Path | None = None, fetch: bool = False, use_queue: bool = True,
-                     job: str = "v2:eval-o") -> V2EvalReport:
-    """Pass 1 diagnostic run of a Track O submission file on Stan models, under the host lock.
+                     job: str = "v2:eval-o", panel: Any = None, mode: str = "diagnostic",
+                     sbc: bool = False) -> V2EvalReport:
+    """Run a Track O submission file on Stan models in confined workers, under the host lock.
+
+    With `panel` (v2_panel.PanelSpec) the models, replicate count, seeds and budgets come from the
+    panel and `models`, `reps`, `budget` and `panel_seed` are ignored. `sbc=True` (panel only) also
+    runs the data-dependent multi-family SBC (harness/v2_sbc.py).
 
     Every target is loaded and checked before the first candidate run, so a SetupError (missing
     data, reference, cost price, build or strict sandbox) never follows a candidate verdict."""
-    from . import v2_ipc, v2_targets
-
     try:
         sub = Path(submission).expanduser().resolve()
         found = sub.is_file()
@@ -1030,25 +1296,38 @@ def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...]
         raise SetupError(f"submission path unusable: {submission}: {exc}") from exc
     if not found:
         raise SetupError(f"submission file not found: {sub}")
-    names = [m.strip() for m in models if m.strip()]
+    if mode not in ("diagnostic", "gated"):
+        raise ValueError(f"mode must be 'diagnostic' or 'gated', got {mode!r}")
+    if panel is not None:
+        names = list(panel.models)
+    else:
+        if sbc:
+            raise ValueError("SBC runs only with a panel")
+        names = [m.strip() for m in (models or ()) if m.strip()]
     if not names:
         raise SetupError("no models selected")
+    if mode == "gated" and (panel.reps if panel is not None else reps) < MIN_GATED_REPS:
+        raise ValueError(f"gated mode needs at least {MIN_GATED_REPS} replicates")
     try:
         snap_dir = tempfile.TemporaryDirectory(prefix="apin-o-src-")
     except OSError as exc:
         raise SetupError(f"cannot create a snapshot directory: {exc}") from exc
+    from . import v2_ipc
+
     with snap_dir as tmp:
         snap, digest = v2_ipc.snapshot_source(sub, Path(tmp))
         rep = _evaluate_track_o_snapshot(snap, names, reps=reps, budget=budget, panel_seed=panel_seed,
                                          strict_sandbox=strict_sandbox, build_dir=build_dir, fetch=fetch,
-                                         use_queue=use_queue, job=f"{job}:{sub.name}")
+                                         use_queue=use_queue, job=f"{job}:{sub.name}", panel=panel, mode=mode,
+                                         sbc=sbc)
     rep.submission, rep.source_sha256 = str(sub), digest
     return rep
 
 
 def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget: ApproxBudget, panel_seed: int,
                                strict_sandbox: bool, build_dir: Path | None, fetch: bool, use_queue: bool,
-                               job: str) -> V2EvalReport:
+                               job: str, panel: Any = None, mode: str = "diagnostic",
+                               sbc: bool = False) -> V2EvalReport:
     from . import v2_ipc, v2_targets
 
     with host_slot(f"{job}:{','.join(names)}", enabled=use_queue):
@@ -1062,13 +1341,31 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
                 specs.append(FunctionalSpec.from_reference(t.ref))
             except Exception as exc:
                 raise SetupError(f"{t.name}: reference cannot define its functionals ({type(exc).__name__}: {exc})") from exc
-        reports = [evaluate_target_o(t, sub, budget, reps=reps, panel_seed=panel_seed,
-                                     strict_sandbox=strict_sandbox, spec=sp) for t, sp in zip(targets, specs)]
-    bad = [t for t in reports if t.status != "diagnostic_only"]
+        reports = []
+        for t, sp in zip(targets, specs):
+            if panel is not None:
+                from .v2_panel import replicate_schedule
+
+                reports.append(evaluate_target_o(t, sub, plans=replicate_schedule(panel, t.name),
+                                                 strict_sandbox=strict_sandbox, spec=sp, mode=mode,
+                                                 required=t.name in panel.required_models))
+            else:
+                reports.append(evaluate_target_o(t, sub, budget, reps=reps, panel_seed=panel_seed,
+                                                 strict_sandbox=strict_sandbox, spec=sp, mode=mode))
+        sbc_report = None
+        if sbc:
+            from . import v2_sbc
+
+            sbc_report = v2_sbc.run_sbc_panel(sub, panel, strict_sandbox=strict_sandbox)
+    outcome, reason = panel_outcome(reports, mode, None if sbc_report is None else sbc_report.passed)
+    if outcome == "sbc_failed" and sbc_report is not None:
+        reason = f"SBC: {sbc_report.reason}"
     return V2EvalReport(
-        outcome="invalid" if bad else "diagnostic_only", submission=str(sub), panel_seed=int(panel_seed),
-        reps=int(reps), budget=_budget_dict(budget), targets=reports,
-        reason="; ".join(f"{t.model}: {t.reason}" for t in bad),
+        outcome=outcome, submission=str(sub), panel_seed=int(panel.panel_seed if panel is not None else panel_seed),
+        reps=int(panel.reps if panel is not None else reps), budget={} if panel is not None else _budget_dict(budget),
+        targets=reports, reason=reason, mode=mode, panel=panel.to_dict() if panel is not None else None,
+        sbc=sbc_report.to_dict() if sbc_report is not None else None,
+        **({"note": GATED_NOTE} if mode == "gated" else {}),
     )
 
 
@@ -1086,23 +1383,44 @@ def safe_text(value: Any, limit: int = 2000) -> str:
 
 
 def format_track_o_report(rep: V2EvalReport, title: str = "apin v2 eval-o") -> str:
-    lines = [f"[{title}] outcome={rep.outcome} submission={safe_text(rep.submission)} "
+    lines = [f"[{title}] outcome={rep.outcome} mode={rep.mode} submission={safe_text(rep.submission)} "
              f"sha256={rep.source_sha256[:16] or '?'}",
-             f"  {rep.note}",
-             f"  panel_seed={rep.panel_seed} reps={rep.reps} requested budget per replicate: "
-             f"max_draws={rep.budget['max_draws']} max_evaluations={rep.budget['max_evaluations']} "
-             f"max_seconds={rep.budget['max_seconds']:g}"]
+             f"  {rep.note}"]
+    if rep.panel:
+        lines.append(f"  panel={rep.panel.get('panel_version')} panel_seed={rep.panel_seed} reps={rep.reps} "
+                     f"strata={[s['name'] for s in rep.panel.get('budget_strata', [])]} (budgets per replicate below)")
+    else:
+        lines.append(f"  panel_seed={rep.panel_seed} reps={rep.reps} requested budget per replicate: "
+                     f"max_draws={rep.budget['max_draws']} max_evaluations={rep.budget['max_evaluations']} "
+                     f"max_seconds={rep.budget['max_seconds']:g}")
     for t in rep.targets:
-        lines.append(f"  {t.model}: status={t.status} setup={t.setup_wall_s:.2f}s functionals={t.n_functionals} "
-                     f"disputed={t.n_disputed} r_grad={t.cost_weights.get('r_grad')}")
+        lines.append(f"  {t.model}{'' if t.required else ' (reported)'}: status={t.status} setup={t.setup_wall_s:.2f}s "
+                     f"functionals={t.n_functionals} disputed={t.n_disputed} r_grad={t.cost_weights.get('r_grad')} "
+                     f"ess_eff={_fmt(t.ess_eff, '.1f')}{' (resolution-limited)' if t.resolution_limited else ''} "
+                     f"ess_eff/cost={_fmt(t.ess_eff_per_cost, '.3g')} ess_eff/s={_fmt(t.ess_eff_per_s, '.3g')}")
         for r in t.per_replicate:
-            line = (f"    rep {r.rep_id} seed={r.seed} draws={r.n_draws} density={r.density_evals} "
-                    f"grad={r.gradient_evals} cost={_fmt(r.cost, '.1f')} candidate={_fmt(r.candidate_wall_s, '.2f')}s "
-                    f"scoring={_fmt(r.scoring_wall_s, '.3f')}s overhead={_fmt(r.overhead_ratio, '.2f')}x "
-                    f"max|err|={_fmt(r.max_abs_err_sd, '.4f')} SD worst={r.worst_functional or 'n/a'}")
+            b = r.requested_budget
+            line = (f"    rep {r.rep_id} [{r.stratum}] seed={r.seed} budget=({b.get('max_draws')}, "
+                    f"{b.get('max_evaluations')}, {_fmt(b.get('max_seconds'), '.1f')}s) draws={r.n_draws} "
+                    f"density={r.density_evals} grad={r.gradient_evals} cost={_fmt(r.cost, '.1f')} "
+                    f"candidate={_fmt(r.candidate_wall_s, '.2f')}s scoring={_fmt(r.scoring_wall_s, '.3f')}s "
+                    f"overhead={_fmt(r.overhead_ratio, '.2f')}x max|err|={_fmt(r.max_abs_err_sd, '.4f')} SD "
+                    f"worst={r.worst_functional or 'n/a'}")
             if r.error:
                 line += f" ERROR {safe_text(r.error)}"
             lines.append(line)
+        if t.gate:
+            g = t.gate
+            lines.append(f"    gate: worst upper {_fmt(g.get('worst_upper'), '.4f')} on {g.get('worst_upper_functional')}, "
+                         f"worst lower {_fmt(g.get('worst_lower'), '.4f')} on {g.get('worst_lower_functional')}, "
+                         f"alpha_wrong={g.get('alpha_wrong'):.2e}")
+        for s_name, d in t.per_stratum_diagnostics.items():
+            lines.append(f"    stratum {s_name}: reps={d['n_reps']} max|mean err|={d['max_abs_mean_err_sd']:.4f} SD "
+                         f"(signed {d['worst_signed_mean_err_sd']:+.4f}) on {d['worst_functional']}")
         if t.reason:
             lines.append(f"    reason: {safe_text(t.reason)}")
+    if rep.sbc:
+        lines.append(f"  sbc: passed={rep.sbc.get('passed')} {safe_text(rep.sbc.get('reason') or '')}")
+    if rep.reason and rep.outcome not in ("passed", "diagnostic_only"):
+        lines.append(f"  reason: {safe_text(rep.reason)}")
     return "\n".join(lines)

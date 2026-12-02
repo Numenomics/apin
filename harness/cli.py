@@ -505,6 +505,25 @@ def _track_o_evaluate(a: argparse.Namespace, sub_path: Path, title: str, model_n
     return v2_eval.evaluate_track_o(sub_path, model_names, reps=a.reps, budget=_o_budget(a), panel_seed=a.seed)
 
 
+def _run_v2_calibrate(a: argparse.Namespace) -> int:
+    """`apin v2 calibrate`: scripts/calibrate_v2_panel.py (0 written, 2 SetupError)."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "calibrate_v2_panel.py"
+    spec = importlib.util.spec_from_file_location("calibrate_v2_panel", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses look the module up there
+    spec.loader.exec_module(mod)
+    argv = ["--profile", a.profile]
+    if a.report:
+        argv += ["--report", str(a.report)]
+    if a.json_out:
+        argv += ["--json-out", str(a.json_out)]
+    if a.no_queue:
+        argv.append("--no-queue")
+    return mod.main(argv)
+
+
 def _emit_report(a: argparse.Namespace, title: str, data: dict, text, code: int) -> int:
     """Write the report (--json-out file, then --json or text on stdout) and return `code`, or 2
     when any of it cannot be written: an output failure says nothing about the submission. A
@@ -871,6 +890,12 @@ def _main(argv: list[str] | None = None) -> int:
     veo.add_argument("--seed", type=int, default=v2_eval.DEFAULT_PANEL_SEED, help="panel seed")
     veo.add_argument("--json", action="store_true", dest="json_output", help="print the full report as JSON")
     _add_track_o_args(veo, models_default=None)
+    vcal = v2_sub.add_parser("calibrate", help="Pass 2 empirical calibration of the Track O panel "
+                                               "(baseline vs baseline, SBC, controls) under the host lock")
+    vcal.add_argument("--profile", choices=("standard", "smoke"), default="standard")
+    vcal.add_argument("--report", type=Path, help="Markdown report (default docs/V2_CALIBRATION_REPORT.md)")
+    vcal.add_argument("--json-out", type=Path, help="also write every measurement as JSON")
+    vcal.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
 
 
     as2 = ar_sub.add_parser("eval-s2", help="evaluate Lane S2 gradient/compiler speed patch")
@@ -1002,6 +1027,8 @@ def _main(argv: list[str] | None = None) -> int:
     if a.cmd == "v2":
         if a.v2_cmd == "eval-o":
             return _run_track_o(a, a.submission, "apin v2 eval-o")
+        if a.v2_cmd == "calibrate":
+            return _run_v2_calibrate(a)
         return 2
     if a.cmd == "autoresearch":
         if a.ar_cmd == "brief":
