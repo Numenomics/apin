@@ -3078,6 +3078,9 @@ const opHealth: Op = async (ctx) => {
     nodes: Number(totals[0]?.n ?? 0),
     active_claims: await countActiveClaims(db),
     lanes: lanes.map((r) => String(r.lane)),
+    real_gate: REAL_GATE.id,
+    real_gate_required: REAL_GATE.required,
+    step_margin: STEP_MARGIN,
   });
 };
 

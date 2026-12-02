@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import grid, logdensity, stan_library
+from .. import grid, logdensity, stan_library, worker_env
 from ..models import ROOT
 from ..sampler import RunRequest, Sampler, Timing
 
@@ -94,7 +94,7 @@ class Adapter(Sampler):
         out = req.out_dir.resolve()
         work = out / "_work"
         work.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+        env = worker_env.sanitized_worker_env()
         caps = self.capabilities()
         replay_steps = int(self.opt("replay_steps") or logdensity.REPLAY_STEPS)
         lane = self.opt("lane") or None

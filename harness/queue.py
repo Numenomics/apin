@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +23,15 @@ from typing import Iterator
 
 from .models import ROOT
 
-DEFAULT_LOCK_PATH = ROOT / ".apin_eval_queue.lock"
-DEFAULT_STATUS_PATH = ROOT / ".apin_eval_queue.json"
+
+def default_lock_path() -> Path:
+    """Host-wide per-user lock path so concurrent agents in separate clones/worktrees share one queue."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(tempfile.gettempdir()) / f"apin_eval_queue_{uid}.lock"
+
+
+DEFAULT_LOCK_PATH = default_lock_path()
+DEFAULT_STATUS_PATH = DEFAULT_LOCK_PATH.with_suffix(".json")
 
 
 def queue_enabled(flag_enabled: bool = True) -> bool:

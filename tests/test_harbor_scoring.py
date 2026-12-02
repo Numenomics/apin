@@ -224,16 +224,16 @@ def test_a_candidate_under_the_class_floor_has_no_gain_whatever_its_speedup(veri
     # 3x overall, bought with the hard class: 30x on one class, 0.3x on the other.
     r = verify.classify(True, 3.0, start, ref, front, candidate_by_class=_cls(30.0, 0.3))
     assert r["outcome"] == "no_gain" and r["class_floor"].startswith("hybrid_rosenbrock is 0.30x of the starting code")
-    assert r["start_speedup"] == 3.0 and r["reward"] == r["ref_speedup"] == 1.5  # the raw reference ratio
+    assert r["start_speedup"] == 3.0 and r["ref_speedup"] == 1.5 and r["reward"] == 0.0  # floor broken -> zero reward
     assert r["frontier_speedup"] == 0.75
     r = verify.classify(True, 3.0, start, ref, front, candidate_by_class=_cls(18.0, 0.5))
-    assert r["outcome"] == "solved" and "class_floor" not in r
+    assert r["outcome"] == "solved" and r["reward"] == 1.5 and "class_floor" not in r
     # Class efficiencies that cannot be compared break the floor too.
     r = verify.classify(True, 3.0, start, ref, front, candidate_by_class={})
-    assert r["outcome"] == "no_gain" and "missing" in r["class_floor"]
+    assert r["outcome"] == "no_gain" and r["reward"] == 0.0 and "missing" in r["class_floor"]
     # Without class efficiencies there is no gain either, and a failed candidate stays invalid.
     r = verify.classify(True, 3.0, start, ref, front)
-    assert r["outcome"] == "no_gain" and "missing" in r["class_floor"]
+    assert r["outcome"] == "no_gain" and r["reward"] == 0.0 and "missing" in r["class_floor"]
     r = verify.classify(False, 0.0, start, ref, front, candidate_by_class=_cls(30.0, 0.3))
     assert r["outcome"] == "invalid" and "class_floor" not in r
 
@@ -755,7 +755,7 @@ def test_a_candidate_under_the_class_floor_in_the_verifier_output(verify, tmp_pa
     details = json.loads((tmp_path / "out" / "details.json").read_text())
     assert details["outcome"] == "no_gain" and reward["solved"] == 0 and reward["improved"] == 0
     assert details["class_floor"] == "banana is 0.30x of the starting code, under the 0.5x class floor"
-    assert reward["start_speedup"] == 3.0 and reward["reward"] == reward["ref_speedup"] == 1.5 and reward["passed"] == 1
+    assert reward["start_speedup"] == 3.0 and reward["ref_speedup"] == 1.5 and reward["reward"] == 0.0 and reward["passed"] == 1
 
 
 def test_a_tier1_pass_hands_every_target_its_seed_and_the_configured_steps(monkeypatch, tmp_path):

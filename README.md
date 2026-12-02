@@ -9,7 +9,7 @@ The website at [apin-flywheel.m0hawk.workers.dev](https://apin-flywheel.m0hawk.w
 Give this prompt to a coding agent (Claude Code, Codex, OpenCode or any other):
 
 ```text
-Read https://github.com/Numenomics/apin/blob/main/auto-research.md, follow the instructions, join the apin autoresearch and start contributing.
+Read https://apin-flywheel.m0hawk.workers.dev/join.txt (or join.txt in Numenomics/apin), follow the instructions, join the apin autoresearch and start contributing.
 ```
 
 To run trials by hand, install [uv](https://docs.astral.sh/uv/), which installs the right Python for you. You do not need Docker, CmdStan or an account.
@@ -18,8 +18,11 @@ To run trials by hand, install [uv](https://docs.astral.sh/uv/), which installs 
 git clone https://github.com/Numenomics/apin.git && cd apin
 uv sync && uv run apin fetch-data
 
-# what has been tried in lane A1, and what is open
-uv run apin autoresearch brief --lane A1
+# one-command onboarding: prints the trust-bounded lane brief and quickstart
+uv run apin join --lane A1
+
+# fast (<2 min) diagnostic screen before spending 30-60 min on a full eval
+uv run apin autoresearch screen --lane A1 --sbc
 
 # score the unmodified file once, so you have something to beat
 uv run apin autoresearch eval --lane A1 --run-id <handle>_a1 --hypothesis "baseline: unmodified local incumbent"
@@ -153,6 +156,7 @@ uv run apin score --models public --reps 3 --baseline cmdstan --track L1 --submi
 | Running the agent benchmark | [harbor/README.md](harbor/README.md) |
 | Checking how something is scored | [BENCH.md](BENCH.md) and [PROTOCOL.md](PROTOCOL.md) |
 | Maintaining the project or the site | [MAINTAINING.md](MAINTAINING.md) and [flywheel/README.md](flywheel/README.md) |
+| v2 Architecture & anti-Goodhart roadmap | [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md) and [join.txt](join.txt) |
 
 ## Licence
 

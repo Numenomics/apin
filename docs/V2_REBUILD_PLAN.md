@@ -1,0 +1,233 @@
+# apin v2 Complete Rebuild — 4-Pass Implementation Plan (Astra Rounds 1 & 2 Reviewed)
+
+> **Target Implementer:** Claude Opus 5.5 (`effort: "medium"`) — **execute Pass 1 ONLY**, obtaining required **`gpt-6.2-sol`** reviews at the three checkpoints in Section 2.7 before handing back.
+>
+> **Status:** Pass 1 implemented by Claude Opus 5.5 (`effort: "medium"`) and reviewed across 16 rounds by `gpt-6.2-sol` (`reasoningEffort: "high"`). Passes 2–4 updated per user directive: **no backwards compatibility required** (clean-slate v2 cutover; delete legacy v1 lanes, synthetic grader, dual ABIs, and Flywheel/Harbor v1 shims outright).
+>
+> **Branch & Baseline:** `refactor/rebuild-autoresearch-system` (worktree `/home/m0hawk/.t3/worktrees/apin/t3-d526ae7c-ea13c5a5b95caea7`).
+>
+> **User Scope Releases:**
+> 1. Legacy synthetic scores (`yardstick.json`, `frozen_scores.json`, old Flywheel v1 frontiers) have no lasting value.
+> 2. **Zero backwards compatibility required** — Passes 2–4 may delete legacy `A0`–`A4`/`S2`–`S3`, `L1`–`L5` (`harness/tracks.py`), `harness/grade.py`, legacy `harness/ipc.py`, legacy `apin run`/`apin score` shims, legacy `screen.py` Markov paths, legacy Harbor `a0`–`a4` tasks, and v1 Flywheel schema/UI compat paths outright.
+
+---
+
+## 0. Architectural Decisions & Hard Invariants
+
+### Core Rule
+**Score and validity come from the same parent-owned, process-isolated runs on real Stan posteriors + fresh prior-simulated SBC posteriors, normalized against Stan NUTS (`1.0×`).**
+Synthetic shapes (`harness/shapes.py`) are **never scored**; they remain strictly high-power exact-draw global-balance unit tests for Markov kernels in Lane `C2`.
+
+### Seven Non-Negotiable Invariants
+1. **Strict Worker Boundary on Every v2 Path:** Every Track `O` submission load, screen, evaluation, and legacy `--sbc` screen runs inside a confined child process (`sandbox.confine_worker(submission_path, mode="strict")` before importing submission code, failing with `SetupError` if strict confinement is unavailable) spawned with `worker_env.sanitized_worker_env()`. The parent exclusively owns `Counter`, targets (`BridgeStan` / prior-simulated), timings, budgets, reference mappings, and verdicts. The child never imports `bridgestan`, `shapes`, `reference`, or `Counter`.
+2. **All-In Billing From Call #1:** Warmup, optimization, flow training, tempering, and sampling charge the same parent `Counter`.
+   - **Budget limit vs. score cost:** Parent `Counter` enforces `max_evaluations` on raw calls (sticky `counter.exceeded` checked after every phase) and enforces `requires = []` (`density_only`) strictly. Score cost for Stan targets uses `harness/cost.py::weights_for(model)` passed to `harness/cost.py::compute_cost()` — a missing Stan price in `models/costs.json` is a `SetupError`! Default `r_grad = 2.0` is reserved strictly for explicit synthetic test fixtures. **Never** send model-specific `r_grad` inside worker-visible `ApproxBudget`.
+3. **Exact Coordinate & Density Convention Parity:**
+   - BridgeStan's default is `propto=True`. Therefore, the sampling oracle (`Counter`) **explicitly** calls BridgeStan with `propto=False, jacobian=True` (`harness/logdensity.py:632`), while scoring `lp__` **explicitly** calls BridgeStan with `propto=True, jacobian=True` on the **benchmark** model (`harness/reference.py:325`).
+   - Submissions return unconstrained draws (`dim = model.param_unc_num()`). For candidate draws, zip `model.param_names(include_tp=True, include_gq=False)` and `model.param_constrain(theta, include_tp=True, include_gq=False)` with identical flags, then select by `ref.names` (so `eight_schools_noncentered` selects `theta.1..theta.8, mu, tau` in exact order from its 18 constrained columns).
+   - Both `SummaryReference` and `DrawReference` compute the exact same shared functional definitions via `harness/reference.py` (`summarise`, `standardise`, `functions`, `targets`) and `harness/gate.py` (`disputed`, constant check, zero-SD check).
+4. **Identical Verifier-Owned Evaluation Conditions (Paired Comparison):** Target instances, functional definitions, and budget draws depend ONLY on `(panel_version, panel_seed)` — **never** on `submission_id`. Store unrounded replicate-level errors and costs for paired within-model replicate-block bootstrap.
+5. **Measured Calibration Before Freezing Official Scores:** Pass 1 is **diagnostic-only** (never claims a gate pass, speedup, or floor decision). Official `R`, budgets, gated bounds, `4B/B`, and `1.20×`/`0.50×` thresholds are calibrated empirically in Pass 2 before freezing any v2 denominators.
+6. **Verifier-Owned Frontier Credit (Flywheel — Pass 4):** Clients may post trials + source + optional `claimed_speedup` (scheduling hint only), while only independent verifiers (`POST /api/verify/claim` + `POST /api/verify/:id/result`) or maintainers write `verified_speedup` and move `frontier_step` / `/api/frontier`.
+7. **Strict Claim Wording (`AGENTS.md` Rule 3):** Always say `"passed the 0.1-SD bench gate at this budget"` — never `"is correct"`, `"exact"`, `"unbiased"`, or `"proven"`. Never post upstream (`AGENTS.md` Rule 1).
+
+### Explicit Non-Goals (Deferred Out of This 4-Pass Series)
+- Rust `apin-core` rewrite (wait until Python v2 contract + calibration stabilize).
+- Offline generation of 200 sealed Stan references.
+- Live Cloudflare production deploy (`wrangler d1 migrations apply` + `wrangler deploy` run by maintainer after merge).
+- Optional JAX/PyTorch container images.
+
+---
+
+## 1. Staged 4-Pass Execution Roadmap
+
+| Pass | Deliverable | Exit Condition | Status |
+|---|---|---|---|
+| **Pass 1** *(Implemented & Sol-reviewed)* | **Diagnostic-only** isolated Track `O` execution path (`harness/v2_ipc.py` + private Linux namespaces/seccomp `harness/ns.py`), strict worker boundary & true absolute monotonic deadline, scalar oracle, binary `(draws, log_weights)` wire contract, exact unified `SummaryReference` + `DrawReference` parity mapping, typed diagnostic report, budget-bounded Stan NUTS port (`harness/stan_warmup.py` + `O/start.py`), real CLI smoke | Run `blr` (52 functionals) and `eight_schools_noncentered` (84 functionals) through both CLI entry points (`apin v2 eval-o` and `apin autoresearch screen --lane O`) under the host lock. Verify density flags (`propto=False` vs `propto=True` on `eight_schools_noncentered`), `-inf` zero-weight round-trip, parent-owned limits/deadlines/reaping, exact ordered-list `SummaryReference`↔`DrawReference` parity, `SetupError` handling, zero regressions in `pytest -q`, and **3 `gpt-6.2-sol` review checkpoints closed**. | **DONE** |
+| **Pass 2** *(Next)* | Shared verifier-owned panel & paired scoring design, data-dependent multi-family SBC (`log p(y\|theta)` + randomized ties + prior-only negative control), budget-stratified bias diagnostics, whole-panel empirical calibration of `R`, budgets, gated decision table (Welch/Student-t, non-shrinking shared ref MCSE, wrong bound, equality at `0.1`), `ESS_eff` uncertainty & diagnostic `4B/B`. *(Strip legacy `test_v2_rebuild.py` / `screen.py` Markov compat shims as clean v2 replaces them.)* | Measure ordinary Stan NUTS, a weighted non-MCMC method (Laplace+IS), a prior-only negative control, and biased controls across independent whole panels on matched panel designs. Publish baseline repeatability, control detection rates with uncertainty, and runtime BEFORE selecting official `R`, budgets, and freezing v2 denominators. | **NEXT** |
+| **Pass 3** | Component lanes `C1`, `C2`, `C3` one seam at a time built cleanly on `harness/v2_ipc.py` + `harness/ns.py` (`C1` parent NUTS + revalidated metric/x0; `C2` zero-oracle `init_kernel(warmup_state, rng)` + parent-observed step boundary + exact-draw invariance/mixing/replay + non-reversible positive control; `C3` explicit transform RPCs + parent-owned stratified bulk/tail/visited-state Jacobian probes) + fresh-data checks + full release fingerprint. *(No legacy `A0`–`A4` / `ipc.py` / `grade.py` compatibility needed.)* | Demonstrate lane-local baseline parity, `C2` invariance/mixing/replay (including non-reversible kernel), and `C3` parent-owned probe rejection. Bind denominators to full release fingerprint before any official freeze. Add IPC batching only where profiling justifies it. | Pending |
+| **Pass 4** | Clean-slate offline Harbor v2 tasks (`O`, `C1`, `C2`, `C3` only; no non-shipped datasets or private draws in agent image), clean-slate Flywheel v2 D1 schema & UI (`O`, `C1`, `C2`, `C3`, `S`; verifier-owned scoring with zero v1 `A0`–`A4` or dual-column compat shims), onboarding docs, and outright deletion of retired v1 code (`A0`–`A4`, `S2`–`S3`, `harness/grade.py`, `harness/tracks.py`, legacy `harness/ipc.py`, legacy `frozen_scores.json`/`yardstick.json`) | Pass cold offline Harbor verifier smoke (networking disabled), Flywheel `worker.test.mjs` + `scale.test.mjs` + migration/backfill/lease/purge tests, and end-to-end independent promotion. Freeze v2 release artifacts and remove all retired v1 files. | Pending |
+
+---
+
+## 2. PASS 1 SPECIFICATION (Immediate Assignment for Claude Opus 5.5 Medium)
+
+> **Scope discipline for Opus (Diagnostic-Only Pass 1):**
+> - **DO NOT modify any of the 7 legacy `judge_digest()` modules** (`harness/logdensity.py`, `harness/ipc.py`, `harness/sandbox.py`, `harness/shapes.py`, `harness/invariance.py`, `harness/judge.py`, `harness/grade.py`)!
+>   - **Why (Astra Round-2 P0 #1):** All 5 legacy Harbor `frozen_scores.json` and lane `yardstick.json` files are tied to `judge_digest() == 968cb765834422ed` (`tests/test_harbor_scoring.py:148`). Editing any of those 7 files requires a multi-hour legacy synthetic refreeze (`AGENTS.md` Rule 8) on synthetic scores that Pass 4 retires anyway!
+>   - Instead, put the entire new v2 isolated worker, strict confinement preflight, binary `(draws, log_weights)` wire protocol, absolute monotonic deadline, process-group reaping, and isolated legacy-SBC runner in **`harness/v2_ipc.py`** (importing `harness/worker_env.py`, `harness/sandbox.py`, and `harness/real_gate.py::SetupError` without editing any `judge_digest()` module!). Legacy `ipc.py` / `grade.py` are retired/replaced in Passes 3–4.
+> - **DO NOT** delete legacy `A0`–`A4` / `S2`–`S3` / `tracks.py`, do **NOT** touch `harbor/`, `flywheel/`, `models/`, or `data/`, do **NOT** add `TAG_CMD_RUN_CHAIN` or `TAG_OP_GRAD_BATCH`, do **NOT** add prebuilt `.so` discovery/offline packaging yet (deferred to Pass 4), and do **NOT** freeze any v2 scores or claim gate passes/speedups/floors in Pass 1!
+> - **DO NOT** run `git commit` or `git push`.
+
+### 2.1 Strict Isolated Worker Protocol (`harness/v2_ipc.py` — New Module)
+Implement a clean, self-contained, testable binary-framed IPC engine for Track `O` (plus an isolated legacy-SBC adapter for `screen.py`):
+
+1. **Trusted Preflight (`check_strict_sandbox_available()`):**
+   - Probe once per process in a throwaway child (`sanitized_worker_env()`) calling `sandbox.confine_worker(Path(sandbox.__file__), mode="strict")` and asserting `res["active"] is True`.
+   - Raise `real_gate.SetupError` if strict Landlock + seccomp confinement cannot activate on this host. Official v2 paths call this preflight before spawning any candidate worker and **never** downgrade to unconfined execution (unit tests testing non-sandbox failure modes may still pass `strict_sandbox=True` on this Linux host, where strict confinement is confirmed working!).
+2. **Process Spawning & Process-Group Cleanup:**
+   - Spawn child with `env=worker_env.sanitized_worker_env()`, `start_new_session=True`, `close_fds=True`, `pass_fds=(child_sock.fileno(),)`.
+   - On **every** exit path (normal finish, error, timeout, exception), send quit if alive, terminate remaining process-group members (`os.killpg(proc.pid, signal.SIGTERM)` → brief bounded grace → `os.killpg(proc.pid, signal.SIGKILL)` ignoring `ProcessLookupError`), and `wait()` on the direct child so no zombies or orphan grandchildren survive (including when the child leader exits before its grandchild!).
+3. **Framing & True End-to-End Absolute Monotonic Deadline:**
+   - Outer frame: `<BI` (`tag: uint8`, `length: uint32`), bounded by `MAX_FRAME_BYTES = 64 * 1024 * 1024`. Check `length <= MAX_FRAME_BYTES` **before** allocating/reading payload bytes; raise `ContractError` on oversize or truncated frames.
+   - **Carry ONE absolute monotonic deadline (`deadline = time.monotonic() + max_seconds`)** through handshake, every `_recv_exact()` loop iteration, every `_send_all()` write, response acceptance, and bounded cleanup:
+     - Inside `_recv_exact(sock, n, deadline)`: before **every** `sock.recv()` call, compute `remaining = deadline - time.monotonic()`. If `remaining <= 0.0`, abort immediately with `BudgetExceeded("wall-clock deadline exceeded")` — **NO** 50 ms floor! Set `sock.settimeout(remaining)` for that `recv()` (and handle `socket.timeout` → `BudgetExceeded`). Same for `_send_all(sock, data, deadline)`.
+     - Recheck `time.monotonic() >= deadline` immediately after every synchronous parent oracle call (documenting in code comment that a single in-process native BridgeStan C call cannot be interrupted mid-call by a socket timeout).
+4. **Explicit Protocol State Machine (Zero Oracle Calls Before Authorization):**
+   - `INIT` (child): Before importing `submission_path`, if `strict_sandbox`, call `sandbox.confine_worker(submission_path, mode="strict")` explicitly (so `APIN_SANDBOX` env cannot downgrade it!). Any pre-import infrastructure/confinement failure sends **`TAG_RESP_SETUP_ERR = 32`** (which the parent converts to `SetupError`). Once confinement succeeds, the child transitions past pre-import so **no submission exception can ever send `TAG_RESP_SETUP_ERR` or impersonate a `SetupError`!**
+   - `DECLARE` (child): Child loads `submission_path`, checks callable `approximate(oracle, budget, rng)`, reads module attribute `requires` (default `["grad"]`), and sends **`TAG_HANDSHAKE_READY = 2`** with JSON payload `{"requires": [...]}`.
+   - `AUTHORIZE` (parent):
+     - Parent rejects ANY `TAG_OP_*` received before `TAG_HANDSHAKE_READY` with **zero target calls** (`ContractError`).
+     - Parent rejects a second `TAG_HANDSHAKE_READY` (`ContractError`).
+     - Parent validates `requires` against Pass 1 allowed set (`[]` → `density_only`, `["grad"]` → `grad`; reject unknown capabilities or `hvp`/`hess` unless explicitly permitted by parent policy), intersects with parent policy, constructs parent `Counter(target, max_evaluations=budget.max_evaluations, max_seconds=remaining, capabilities=effective_caps)`, and sends **`TAG_CMD_APPROXIMATE = 6`** carrying ONLY `(max_draws, max_evaluations, max_seconds, seed)` — **NEVER** model-specific `r_grad`!
+   - `RUNNING` (parent ↔ child):
+     - Parent serves scalar `TAG_OP_DENSITY = 10` and `TAG_OP_GRAD = 11` (rejecting `TAG_OP_GRAD` with `TAG_ERR_CAP` if `density_only`; rejecting `HVP`/`HESS` in Pass 1 unless enabled).
+     - Child finishes by sending dedicated binary tag **`TAG_RESP_APPROX_BIN = 33`** (NOT `TAG_RESP_OK`, avoiding `decode_canonical`!) or `TAG_RESP_ERR = 31`.
+   - `DECODE` (parent):
+     - Binary layout of `TAG_RESP_APPROX_BIN`:
+       - Header `<III`: `(n_draws, dim, has_log_weights)`.
+       - Validate `has_log_weights in (0, 1)`, `dim == target_dim`, `2 <= n_draws <= budget.max_draws`, and exact byte length `12 + n_draws * dim * 8 + (n_draws * 8 if has_log_weights else 0)` **before** decoding arrays!
+       - Decode C-contiguous little-endian `float64` `draws` and optional `log_weights`.
+     - Validate & normalize **once in parent** via `v2_eval.normalize_weighted_draws()`:
+       - `draws`: all finite, shape `(n_draws, dim)`.
+       - `log_weights`: **PERMIT `-inf`** as exact zero weight; **STRICTLY REJECT `NaN` and `+inf`** (`ContractError`); require at least one finite entry and positive finite total mass after `logsumexp` over finite entries (entries at `-inf` normalize to `0.0`).
+     - Check sticky `counter.exceeded` **after** worker returns (catches submissions that catch and swallow `BudgetExceeded`!).
+   - Compute calibrated cost in parent via `harness/cost.py::compute_cost()` using parent-owned cost weights (`cost.weights_for(model)` for Stan targets; explicit synthetic weights dict only for synthetic fixtures).
+   - Return typed `IsolatedApproxResult` with: `draws`, `weights`, `log_weights`, `density_evals`, `gradient_evals`, `hvp_evals`, `hess_evals`, `cost`, `eval_s`, `candidate_wall_s`, `overhead_ratio`, `requires`.
+5. **Isolated Legacy-SBC Helper (`run_isolated_markov_approximate()`):**
+   - For `harness/screen.py --sbc` on legacy Markov lanes (`A0`–`A4`): spawns a confined `v2_ipc` worker (`sanitized_worker_env()`) that loads and wraps the legacy submission inside the child (NEVER importing it in the parent!), closing the `screen.py:137` in-parent import bug while keeping legacy `screen --lane A2 --sbc` working!
+
+### 2.2 BridgeStan Target & Exact Reference Parity (`harness/v2_targets.py`, `harness/v2_eval.py`)
+1. **`harness/stan_library.py` (minimal Pass 1 fix only):**
+   - Replace hardcoded `MAKEFLAGS="-j4"` (line 45) with configurable `APIN_MAKE_JOBS` defaulting to `max(1, min(2, os.cpu_count() or 1))`. (Defer prebuilt `.so` discovery / offline packaging to Pass 4.)
+2. **`StanTarget` in `harness/v2_targets.py` (new module):**
+   - Loads `Model` from `models/manifest.json`, checks `model.data_file(fetch=False)` (or explicit `fetch` flag), checks `reference.path(model.name).is_file()`, checks `cost.weights_for(model.name)` exists in `models/costs.json`, builds/opens BridgeStan `.so` via `stan_library.build()`. Any missing data, missing reference, missing Stan cost entry, or build/load error raises **`real_gate.SetupError`** (NEVER a candidate verdict!).
+   - Track `setup_wall_s` separately from `candidate_wall_s` and `scoring_wall_s`.
+   - **Explicit `Counter` adapter & dual density conventions:**
+     - Provide a clean sampling-target adapter passed to `Counter` implementing `param_unc_num()`, `log_density(theta, propto=False, jacobian=True)`, `log_density_gradient(theta, propto=False, jacobian=True)` (matching exact calls in `harness/logdensity.py:632`, explicitly passing `propto=False, jacobian=True` since BridgeStan defaults to `propto=True`!).
+     - Provide `scoring_lp(unconstrained_draws)` calling BridgeStan with **`propto=True, jacobian=True`** on the **benchmark** model (exact match to CmdStan / `harness/reference.py:325`).
+   - **Exact named constrained mapping (`constrain_draws(unconstrained_draws)`):**
+     - Call `names = list(model.param_names(include_tp=True, include_gq=False))` once.
+     - For each draw `theta`, call `vals = model.param_constrain(theta, include_tp=True, include_gq=False)` (identical flags!), zip `names` with `vals`, and assemble `{name: arr_of_len_N}` for all names needed by `ref.names` and `ref.constants`!
+     - Any non-finite constrained value or non-finite scoring `lp__` produces a candidate failure (`ContractError` / `status = "error"`).
+3. **One Unified Functional Definition Across `SummaryReference` & `DrawReference`:**
+   - **`SummaryReference`:** Wraps `harness/reference.Reference` loaded via `reference.load(model_name)` (which also loads `models/reference/halves/<model>.json` when present). Computes `disputed_mask = gate.disputed(ref)` (shape `(len(ref.series), len(reference.FUNCTIONS))`).
+   - **`DrawReference`:** Preserves chain boundaries via `draws_by_chain: dict[str, np.ndarray]` mapping each variable name to shape `(n_draws, n_chains)` (or explicit `(draws_per_chain, n_chains, d)` + `names` + optional `lp: (n_draws, n_chains)`), selects the exact same named constrained variables (`names`), and constructs its shared functional definitions using **`harness/reference.py::summarise()`** (same half-split correlation eigenvectors, same rounding, same `<=` cutoff tie convention, same `sqrt(p * (1 - p))` indicator SDs, same per-functional MCSEs, and same `gate.disputed()` half-agreement mask)!
+     - *(Additional post-commitment seeded random projections on private draws are deferred to Pass 2 so Pass 1 parity is 100% exact on the shared scientific quantities!)*
+   - **Weighted Functional Evaluator (shared by both loaders!):**
+     - Given weighted draws `(constrained_dict, lp__, weights)` and a `Reference`:
+       1. Check `ref.constants`: for every constant `name, expected` in `ref.constants.items()`, compute **`max(abs(values - expected))`** over all positive-weight draws (and verify all draws are finite), rejecting with candidate error if above `harness/gate.py:171`'s tolerance (`1e-6`, matching `gate.py`!).
+       2. Standardize all series (`ref.names`, `proj.1..proj.K`, `lp__`) using `ref.loc`, `ref.scale`, `ref.directions`, and `ref.stats["loc"]` / `ref.stats["scale"]` (matching `Reference.standardise()` arithmetic!).
+       3. For every series `i` and every `f_idx, fname` in `enumerate(reference.FUNCTIONS)` (`mean`, `square`, `below_q05`, `below_q95`):
+          - Evaluate `f_vals = ref.functions(s, i)[f_idx]`.
+          - **Reject non-finite derived functionals** (including overflow after `s * s` on a finite extreme draw!) as candidate error!
+          - Compute weighted estimate `est = float(np.dot(weights, f_vals))`.
+          - Let `ref_mean, ref_sd, ref_mcse` come from `ref.targets()`.
+          - If `ref_sd == 0.0` (zero-SD functional): compare `abs(est - ref_mean)` directly against `harness/gate.py:198` tolerance before any division (never divide by zero!).
+          - Otherwise record standardized error `(est - ref_mean) / ref_sd` and standardized reference MCSE `ref_mcse / ref_sd`, plus `disputed = bool(disputed_mask[i, f_idx])`.
+     - **Exact Expected Functional Counts:**
+       - `blr`: **52** named functionals.
+       - `eight_schools_noncentered`: **84** named functionals.
+
+### 2.3 Typed Diagnostic Report (`harness/v2_eval.py`)
+1. **Pass 1 Diagnostic-Only State Machine (Astra Round-2 P0 #4):**
+   - Trusted setup failure → raises `SetupError` (NO candidate verdict).
+   - Worker/protocol/ABI/output/constant/nonfinite/budget/deadline failure on ANY replicate → `TargetEvalReport(status="error", ...)` and `V2EvalReport(outcome="invalid", ...)` — even at `R = 1`, preserving partial-run replicate diagnostics and failure reason!
+   - Successful execution at ANY `R >= 1` → `TargetEvalReport(status="diagnostic_only", ...)` and `V2EvalReport(outcome="diagnostic_only", ...)`! Pass 1 does **NOT** declare gate passes, speedups, or floor violations (those are calibrated and enabled in Pass 2).
+   - **Per-functional fields (unrounded arrays + summary dict):**
+     - `functional_names: list[str]` (exact ordered list)
+     - `replicate_errors: list[list[float]]` (`(R, J)` unrounded standardized errors)
+     - `ref_mcse_sd: list[float]` (`(J,)` per-functional standardized reference MCSE)
+     - `disputed: list[bool]` (`(J,)` per-functional `gate.disputed()` mask — never hides an error on another functional!)
+     - `below_reference_resolution: list[bool]` (`(J,)` True when empirical MSE is at or below `2 * ref_mcse_sd[j]^2` — never clips `raw_mse - ref_var` at `1e-12`!)
+     - `per_replicate`: list of `ReplicateRecord` with `rep_id`, `seed`, `requested_budget`, `n_draws`, `density_evals`, `gradient_evals`, `cost`, `candidate_wall_s`, `scoring_wall_s`, `overhead_ratio`, `max_abs_err_sd`, `worst_functional`.
+     - Nullable `ess_eff: float | None`, `ess_eff_per_cost: float | None`, `speedup: float | None` (`None` in Pass 1 diagnostic mode or when below reference resolution).
+2. **Existing Test Compatibility (`tests/test_v2_rebuild.py`):**
+   - Keep `ApproxBudget` worker-visible fields cleanly `(max_draws, max_evaluations, max_seconds)` (never serialized with `r_grad` over IPC!).
+   - Either keep a clearly marked legacy/internal compatibility helper for existing `tests/test_v2_rebuild.py` (`ReferenceTruth`, `evaluate_approximator`, `check_bias_floor`, `sample_overlapping_budget`, `check_sbc`) OR migrate those callers cleanly in `tests/test_v2_rebuild.py` and `v2_eval.py` so `uv run pytest -q` passes 100% with zero broken callers while all official CLI paths (`apin v2 eval-o`, `apin autoresearch screen --lane O`) take ONLY a submission file path and run strictly through `v2_ipc`!
+
+### 2.4 Budget-Bounded Stan NUTS Port (`harness/stan_warmup.py` & `autoresearch/lanes/O/start.py`)
+1. **Single Audited Source + Self-Contained Lane File:**
+   - Extract the repository's Stan 2.37 diagonal windowed warmup + multinomial NUTS port from `harbor/references/stan_core.py` (documenting its short-warmup and gradient-caching port choices explicitly!) into `harness/stan_warmup.py`.
+   - Mirror the exact same self-contained implementation (NumPy/SciPy/stdlib only, zero `harness.*` imports, passes `logdensity.check_imports()`) into `autoresearch/lanes/O/start.py` and `autoresearch/lanes/O/submission.py`, with a minimal `autoresearch/lanes/O/program.md`.
+   - Add a **fixed-seed draw & parent-call-count parity test** verifying `harness/stan_warmup.py::stan_nuts_approximate` and `autoresearch/lanes/O/start.py::approximate` produce identical draws and identical oracle call counts!
+2. **Implementable Stopping Rule (Astra Round-2 P0 #7 — Never Trips `BudgetExceeded` or Pads Draws):**
+   - Maintain a local `calls_used` counter incremented BEFORE every oracle invocation (including initialization, origin check, step-size search, metric-update step-size re-search, and every leapfrog step!).
+   - Bound initialization attempts (`max_init_evals = min(20, max_evals // 10)`) and every step-size search (`max_eps_evals = min(20, max_evals // 10)`).
+   - Reserve an explicit sampling budget (`min_sampling_reserve = 8` evals, enough for at least 2 completed depth-1 trajectories) so warmup ALWAYS stops early enough to leave room for sampling!
+   - Before starting **each** NUTS trajectory (during warmup AND sampling), compute remaining evals `rem` and pick `max_depth` BEFORE building the tree so the worst-case tree (`(2**max_depth) - 1` leapfrogs + 1 cached/initial eval if needed) CANNOT exceed `rem`:
+     - If `rem < 2`, stop sampling cleanly immediately (do NOT start a trajectory that could overrun!).
+     - Otherwise `max_depth = min(10, int(math.floor(math.log2(rem + 1))) )` (accounting for any extra endpoint/init evals so a single trajectory NEVER exceeds `rem`).
+   - **Never** pad with repeated endpoint draws and **never** accept a partially built trajectory!
+   - If `budget.max_evaluations` is too small to yield at least 2 completed draws (e.g., `max_evaluations = 5`), raise a clear `ValueError("budget too small to complete at least 2 NUTS draws")` (tested explicitly with a tight-budget trace!).
+
+### 2.5 Real CLI Entry Points (`harness/cli.py`, `harness/screen.py`)
+1. **`uv run apin autoresearch screen --lane O --submission <path> [--models blr,eight_schools_noncentered] [--reps 2] [--max-evals ...] [--max-draws ...] [--max-seconds ...]`:**
+   - Dispatch `lane == "O"` **at the very start of `run_screen()`** (before `grade.load_check` / Markov replay!).
+   - Acquire `queue.eval_slot` once.
+   - Run isolated Track `O` diagnostic evaluation via `v2_ipc` + `v2_targets` + `v2_eval`.
+   - Print structured human-readable summary showing per-model status (`diagnostic_only` / `error`), requested budget, replicate IDs, raw oracle counts, realized cost, separate setup / candidate / scoring times, max error in SDs, worst functional, and disputed functional count.
+   - Exit codes: `0` = diagnostic completed cleanly, `1` = candidate error/invalid, `2` = `SetupError` (never a candidate verdict!).
+2. **`uv run apin v2 eval-o --submission <path> --models blr,eight_schools_noncentered --reps 2 [--max-evals ...] [--max-draws ...] [--max-seconds ...] [--json-out <path>]`:**
+   - Acquire `queue.eval_slot` once, run the exact same `v2_ipc` + `v2_targets` + `v2_eval` pipeline, optionally emit full JSON report, and enforce the same exit-code contract (`0` diagnostic ok / `1` candidate invalid / `2` `SetupError`).
+3. **Keep legacy `apin run` / `apin score` unweighted contract explicit** (unchanged in Pass 1).
+
+### 2.6 Pass 1 Verification Matrix (`tests/test_v2_pass1.py` + Real CLI Runs)
+Opus MUST implement and run ALL of the following:
+1. **Default pytest suite (`uv run pytest -q`):** 100% passing (zero regressions, including `test_frozen_scores_are_current` and `test_yardsticks_are_current` since `judge_digest()` is untouched!).
+2. **Focused Pass 1 tests (`tests/test_v2_pass1.py`):**
+   - **Worker & CLI Boundary:**
+     - Secret env vars (`APIN_FLYWHEEL_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `T3_ACP_MCP_AUTHORIZATION`) stripped; single-thread BLAS pinned.
+     - Strict sandbox activates before submission import; simulated strict unavailability raises `SetupError` (exit code 2 on CLI), and post-import submission exception CANNOT send `TAG_RESP_SETUP_ERR` or produce `SetupError`.
+     - Pre-handshake oracle call rejected with **zero** target calls; duplicate `TAG_HANDSHAKE_READY` rejected.
+     - Worker receives ONLY `(max_draws, max_evaluations, max_seconds)` — no `r_grad`.
+     - `requires = []` (`density_only`) rejects gradient calls with `TAG_ERR_CAP`; `requires = ["hess"]` rejected in Pass 1.
+     - Binary wire round-trip with valid weighted draws including `-inf` zero-weight draws normalizes `-inf` to `0.0`; `NaN` and `+inf` weights and all-`-inf` weights rejected (`ContractError`).
+     - Oversize frame (`> 64 MiB`) rejected before payload allocation; malformed/truncated frame rejected.
+     - Swallowed `BudgetExceeded` caught by sticky `counter.exceeded`.
+     - True absolute monotonic deadline tested on: (a) partial-frame slow drip, (b) late final reply after deadline, (c) process-group cleanup when child leader exits after spawning a background grandchild!
+     - Legacy `screen.py --sbc` runs in an isolated child worker (never imports submission in parent).
+   - **Reference Parity, Disputed Halves & Budget Semantics:**
+     - Exact ordered-list parity fixture (`SummaryReference` vs `DrawReference` built via `reference.summarise()` from chain-preserved draws on a transformed-parameter model): assert identical ordered `functional_names`, matching errors/SDs/MCSEs/dispute masks within `1e-6`, including nonuniform weights with `-inf`, an exact quantile cutoff tie (`v == q05`), and an independently hand-calculated weighted expectation!
+     - Constant check catches a single bad row (even when weighted mean equals constant!); `sd_j == 0` direct tolerance comparison; non-finite derived functional (e.g., `s * s` overflow from `1e200` draw) rejected as candidate error!
+     - `logmesquite_logvash` disputed-half test: confirms `beta.6 / below_q95` is flagged `disputed=True` AND confirms a dispute on one functional does NOT hide a failure/error on another functional!
+     - Missing Stan cost in `models/costs.json` or missing data/reference raises `SetupError` (no candidate verdict).
+     - `stan_warmup.py` vs `autoresearch/lanes/O/start.py` fixed-seed draw & parent-call-count parity test + tight-budget trace tests (completes cleanly without tripping `BudgetExceeded`, never pads draws, raises clean error when budget < 2 draws).
+   - **Slow Real-BridgeStan Tests (`uv run pytest -q -m slow tests/test_v2_pass1.py`):**
+     - Fixed-point BridgeStan density convention test on `eight_schools_noncentered` at `u = 0.1 * np.arange(10)` confirming sampling `propto=False, jacobian=True` (`-43.45652951593789`) differs from scoring `propto=True, jacobian=True` (`-3.501772750581639`), and confirming exact named functional counts (**52** on `blr`, **84** on `eight_schools_noncentered`).
+     - End-to-end isolated `O/start.py` diagnostic run on `blr` and `eight_schools_noncentered`.
+3. **Real CLI Smoke Runs (under the host evaluation lock, explicitly reported):**
+   - `uv run apin v2 eval-o --submission autoresearch/lanes/O/start.py --models blr,eight_schools_noncentered --reps 2`
+   - `uv run apin autoresearch screen --lane O --submission autoresearch/lanes/O/start.py`
+   - Report exact measured setup/build time, per-replicate requested budget, raw oracle counts, realized cost, candidate wall time, scoring wall time, max functional error in SDs, and worst functional for both models (explicitly noting 2 diagnostic replicates measure plumbing and runtime, not panel pass rates!).
+
+### 2.7 Required `gpt-6.2-sol` Reviews Before Handback (Mandatory for Opus!)
+Before handing back to the coordinator, Opus MUST obtain independent read-only code reviews from **`gpt-6.2-sol`** (`delegate_task`, `target={"providerInstanceId": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "high"}}`, `role="review"`, `isolation="shared"`) at these three checkpoints, fix every P0 finding raised by Sol, and include Sol's review thread links and finding dispositions in its final report:
+
+| Checkpoint | Evidence Opus Gives `gpt-6.2-sol` | Acceptance Criterion |
+|---|---|---|
+| **1. Worker & CLI boundary** | Diff of `v2_ipc.py`, `screen.py`, `cli.py`, protocol state machine, and focused tests for pre-handshake calls, strict setup failure, malformed/partial frames, forbidden gradient, sticky overrun, and process-group cleanup | Zero target calls before authorization. Worker receives only its 3 budget fields. Both CLI paths preserve `SetupError` attribution & exit codes. Legacy `--sbc` stays isolated. |
+| **2. Reference & budget semantics** | Diff of `v2_targets.py`, `v2_eval.py`, `stan_warmup.py`, `O/start.py`, both ordered functional lists, fixed-point BridgeStan values on `eight_schools_noncentered`, independently computed weighted parity fixture, dispute/zero-SD/overflow cases, and tight-budget traces | All 52 (`blr`) and 84 (`eight_schools_noncentered`) quantities accounted for. Both reference loaders agree on full ordered functional list. A dispute cannot hide another failure. Parent counts match completed baseline work, including init and warmup. |
+| **3. Final handback on revised diff** | Full default `uv run pytest -q`, explicitly selected slow tests (`-m slow`), both direct CLI smoke outputs under the host lock, `git diff --stat` (confirming `judge_digest()` modules untouched and legacy frozen tests still green), and disposition of every earlier Sol finding | Sol can trace each reported measurement to its model, budget, and replicate. Both CLI commands finish with documented `diagnostic_only` outcome. Every P0 is closed against the final diff. |
+
+---
+
+## 3. PASS 2–4 BLUEPRINT (Context Only — Implement in Subsequent Passes)
+
+### Pass 2 — Shared Scoring Design, Data-Dependent SBC & Empirical Calibration
+- **Shared Verifier-Owned Panel:** Freeze `(panel_version, panel_seed)` defining targets, functional definitions (plus optional seeded post-commitment projections on private draw references), and **jointly overlapping** `(max_draws, max_evaluations, max_seconds)` budgets shared across baseline and candidate. Store unrounded `(R, J)` replicate errors & costs for paired within-model replicate-block bootstrap.
+- **Full Gated Decision Table:** Specify one-sided equivalence bound + multiplicity-adjusted wrong bound, exact equality rule at `0.1`, zero-variance handling, and explicit reference uncertainty handling (shared across replicates — MUST NOT shrink by `sqrt(R)`; calibrate any Welch/Student-t degrees-of-freedom rule explicitly against empirical whole-panel simulations).
+- **Budget-Stratified Bias Diagnostics:** Report per-budget-stratum signed/absolute errors so opposite biases at small vs large budgets cannot cancel; keep `4B/B` diagnostic until calibrated on the same functional and target with realized cost and fresh confirmation replicates.
+- **Data-Dependent Multi-Family SBC:** 3 families (correlated logistic, centered hierarchical funnel, heavy-tail Student-t regression) with data-dependent test quantities (`log p(y | theta)` and `log p(theta, y)` per Modrák et al. 2023), randomized ties, output-type-calibrated rank checks (unweighted vs importance-weighted), sticky `counter.exceeded` check after every dataset, and mandatory **prior-only negative control** that MUST fail SBC.
+- **Empirical Calibration Study:** Run independent baseline-vs-baseline matched-panel evaluations plus positive/negative controls (ordinary Stan NUTS, weighted Laplace+IS, prior-only output, biased mean-field VI / fixed-step ULA), publishing baseline pass rates, false-promotion rates, inconclusive rates, control detection rates with uncertainty, and runtimes BEFORE choosing official `R`, budgets, and freezing v2 denominators.
+
+### Pass 3 — Component Lanes `C1`, `C2`, `C3` (One Seam at a Time)
+- **`C1` (Warmup):** Isolated `adapt_metric`; parent revalidates metric/shape/finiteness/`x0` provenance, then drives Stan 2.37 multinomial NUTS (`harness/v2_nuts.py`) directly in parent on the same `Counter`.
+- **`C2` (Kernel):** Parent runs Stan windowed warmup (`harness/stan_warmup.py`, explicit `window_mean=None` fallback) and passes `warmup_state` to **zero-oracle** `init_kernel(warmup_state, rng)` with explicit cold-position ownership & legal `aux_spec`. Keep parent-observed step boundary + fresh-process bit-exact replay + exact-draw invariance/aux-stationarity/dispersed-start mixing on `shapes.py` + non-reversible positive control. Add batching only where profiling justifies it AND preserves parent-owned provenance/call counts.
+- **`C3` (Transport):** Isolated `adapt_transport` + explicit worker RPCs (`forward`, `inverse`, `pullback_grad`) on frozen tuning; parent owns probe selection, finite differences, Jacobian checks, and NUTS acceptance. Fix `z` vs `theta` probe space, enforce `n_probes >= 32`, stratify full-determinant checks across bulk, tails, and visited states, and reject nonfinite FD operands.
+- **Fresh-Data Parity & Release Fingerprint:** Give component lanes earning posterior frontier credit the same fresh-data checks, and bind denominators to the full release fingerprint (references/halves, targets/data/costs, BridgeStan build identity, split, budgets, functional spec, baseline source, keeping wall-time baselines separate) **before** any official freeze.
+
+### Pass 4 — Offline Harbor, Flywheel `0007_v2_lanes.sql`, Onboarding & Clean Retirement
+- **Offline Harbor (`harbor/`):** Strictly respect `data/SOURCES.md` (no fetch-only datasets in agent image; no private draws under `models/` since `scripts/build_harbor_base.py:39` allowlists `models/`). Move prebuilt `.so` discovery and offline library resolution (from actual callers, bypassing `stan_library.tree()`'s Makefile check) into Pass 4. Inject private draws, instances, and hidden seeds only into the separate verifier container. Pass cold offline verifier smoke with networking disabled.
+- **Flywheel Migration `0007_v2_lanes.sql` & `flywheel/src/index.ts`:** Use actual production routes (`POST /api/verify/claim`, `POST /api/verify/:id/result`, `/api/admin/nodes/:id/verify`) and actual CLI entry points (`evaluate_lane_trial`, `rerun_for_verification`, `_ar_verify_next`, `real_gate.load`). Release-owned active yardstick per v2 lane; separate `claimed_speedup` (optional scheduling hint) from `verified_speedup` (review bar, step walk, chart, frontier); allow independent verifier pass (`state='replicated'`) to move `frontier_step`; sync `REAL_GATE` required membership/count with versioned verifier panel; keep `S.engine`/`S.rewind` outside posterior frontier; keep full per-functional reports outside the 8 KiB `metrics` cap; rewrite all triggers (`ai`/`au`/`ad`), partial indexes, settle statements, backfill, `seed_from_apin.py`, `worker.test.mjs`, and `scale.test.mjs`, testing incremental-vs-fresh-backfill equivalence after first trial (including no client claim), backdated insert, score change, deletion, retraction, lease replacement, and verifier purge.
+- **Clean Retirement & Docs (Last Step of Pass 4):** Migrate all legacy consumers (`score.py`, `systems_lanes.py` `machine_fingerprint()`, `rewind.py` `S3/tasks.json`, `records.py`, `harbor/verify.py`, `sync_harbor_tests.py`, `freeze_harbor_references.py`), update `AGENTS.md`, `README.md`, `BENCH.md`, `PROTOCOL.md`, `auto-research.md`, `RULINGS.md` (`R-001`, `R-006`–`R-009`), `join.txt`, `flywheel/public/join.txt`, freeze release artifacts, and then delete retired `autoresearch/lanes/{A0..A4,S2,S3}` and `harness/tracks.py`.

@@ -282,9 +282,9 @@ def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference:
 
     `candidate_by_class` is the candidate's class efficiencies. The class floor is checked
     against the starting code's (grade.class_floor_problem). A candidate that breaks it, or
-    whose class efficiencies are missing, has outcome no_gain whatever its speed-up, and the
-    result carries the reason as `class_floor`. The reward of a scored candidate is always the
-    reference ratio.
+    whose class efficiencies are missing, has outcome no_gain and reward 0.0 whatever its
+    speed-up, and the result carries the reason as `class_floor`. The raw reference ratio
+    stays in `ref_speedup` for diagnostics; reward is paid only when the floor holds.
     """
     s, r = grade.soft_min(start), grade.soft_min(reference)
     f = None if frontier_problem(start, frontier, margin) else grade.soft_min(frontier)
@@ -314,7 +314,8 @@ def classify(candidate_valid: bool, candidate_sm: float, start: dict, reference:
         outcome = "improved"
     else:
         outcome = "solved"
-    out.update(outcome=outcome, reward=out["ref_speedup"])
+    reward = 0.0 if floor else out["ref_speedup"]
+    out.update(outcome=outcome, reward=reward)
     return out
 
 

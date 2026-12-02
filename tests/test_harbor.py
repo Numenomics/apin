@@ -89,7 +89,10 @@ def test_verifier_default_out_dir_outside_docker(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     sub = ROOT / "autoresearch" / "lanes" / "A2" / "start.py"
     assert verify.main(["optimize", "--lane", "A2", "--submission", str(sub)]) == 0
-    assert float((tmp_path / "verifier_out" / "reward.txt").read_text().strip()) > 0
+    # The stub's 6e-4 is under half of the frozen starting code's efficiency, so the class floor
+    # (harbor/verify.py classify) pays reward 0.0; this test is about where the files land.
+    assert float((tmp_path / "verifier_out" / "reward.txt").read_text().strip()) >= 0.0
+    assert json.loads((tmp_path / "verifier_out" / "details.json").read_text())["lane"] == "A2"
 
 
 def test_harbor_verify_records_solution_complexity_and_collector_builds_site_data(tmp_path, monkeypatch):

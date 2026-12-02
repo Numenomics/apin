@@ -218,7 +218,15 @@ describe("apin Flywheel Worker", () => {
     // Empty health check
     const health0 = await reqJson(env, "GET", "/api/health");
     assert.equal(health0.status, 200);
-    assert.deepEqual(health0.json, { ok: true, nodes: 0, active_claims: 0, lanes: [] });
+    assert.deepEqual(health0.json, {
+      ok: true,
+      nodes: 0,
+      active_claims: 0,
+      lanes: [],
+      real_gate: "nuts-ref-v1",
+      real_gate_required: 4,
+      step_margin: 1.2,
+    });
 
     // Validation failure on missing required fields
     const bad = await reqJson(env, "POST", "/api/nodes", { lane: "A1" });
@@ -314,6 +322,9 @@ describe("apin Flywheel Worker", () => {
       nodes: 4,
       active_claims: 0,
       lanes: ["A1", "A3"],
+      real_gate: "nuts-ref-v1",
+      real_gate_required: 4,
+      step_margin: 1.2,
     });
 
     // GET /api/frontier -> discarded 0.99 node excluded; A1 frontier is T0002

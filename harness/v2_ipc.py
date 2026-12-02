@@ -1,0 +1,1001 @@
+"""Isolated worker for Track O: one confined child process per replicate, one parent-owned oracle.
+
+    check_strict_sandbox_available() -> dict     SetupError unless strict Landlock + seccomp work here
+    run_isolated_approximate(target, path, budget, seed=..., cost_weights=...) -> IsolatedApproxResult
+    run_isolated_markov_approximate(...)          the same for a legacy adapt()/transition() file
+
+The parent owns the target, the `Counter`, the budget, the clock, the cost weights and the
+verdict. The child holds only a socket, a remote oracle, a three-field budget and the submission.
+When this file runs as the worker (`python -m harness.v2_ipc`), it imports the standard library,
+NumPy, `harness.sandbox` and `harness.worker_env` only: never bridgestan, `shapes`, `reference` or
+`logdensity` (which holds `Counter`). Parent-only modules are imported inside parent functions.
+The legacy Markov worker (`--sbc` screens of lanes A0-A4) also imports `judge` and `logdensity`
+before confinement, because it loads and wraps the lane's adapt()/transition() in the child.
+
+Wire protocol (both directions): frames of `<BI` (tag uint8, length uint32) + payload, at most
+MAX_FRAME_BYTES. The parent checks the length before it reads the payload.
+
+    INIT       child confines itself (strict: sandbox.confine_worker(path, mode="strict")) before
+               it imports the submission, then sends TAG_WORKER_CONFINED. A failure before that
+               frame is TAG_RESP_SETUP_ERR, which the parent turns into SetupError. After that
+               frame the parent never reads anything as a setup error.
+    DECLARE    child loads the submission, checks `approximate(oracle, budget, rng)`, reads
+               `requires` (default ["grad"]) and sends TAG_HANDSHAKE_READY {"requires": [...]}.
+    AUTHORIZE  parent rejects any oracle frame before READY (no target call is made) and a second
+               READY; validates `requires` ([] -> density_only, ["grad"] -> grad; nothing else in
+               Pass 1); builds the Counter; sends TAG_CMD_APPROXIMATE with exactly
+               (max_draws, max_evaluations, max_seconds, seed).
+    RUNNING    parent serves TAG_OP_DENSITY / TAG_OP_GRAD (TAG_ERR_CAP for a gradient under
+               density_only, and for HVP / Hessian calls in Pass 1). The child ends with
+               TAG_RESP_APPROX_BIN or TAG_RESP_ERR.
+    DECODE     parent checks the `<III` header (n_draws, dim, has_log_weights) and the exact byte
+               length before it decodes, normalizes the weights once, checks the sticky
+               `counter.exceeded`, and prices the run with the parent's cost weights.
+
+One absolute monotonic deadline (`time.monotonic() + budget.max_seconds`) covers the handshake,
+every partial socket read and write, the whole run and the response. A worker that is not done
+by then is stopped, its whole process group killed and the direct child reaped.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import numpy as np
+
+from . import ns, sandbox, worker_env
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# ---------------------------------------------------------------------------
+# Wire format
+# ---------------------------------------------------------------------------
+
+TAG_HANDSHAKE_READY = 2
+TAG_WORKER_CONFINED = 3
+TAG_CMD_QUIT = 5
+TAG_CMD_APPROXIMATE = 6
+
+TAG_OP_DENSITY = 10
+TAG_OP_GRAD = 11
+TAG_OP_HVP = 12
+TAG_OP_HESS = 13
+ORACLE_OPS = (TAG_OP_DENSITY, TAG_OP_GRAD, TAG_OP_HVP, TAG_OP_HESS)
+
+TAG_VAL_DENSITY = 20
+TAG_VAL_GRAD = 21
+
+TAG_RESP_ERR = 31
+TAG_RESP_SETUP_ERR = 32
+TAG_RESP_APPROX_BIN = 33
+
+TAG_ERR_BUDGET = 40
+TAG_ERR_CAP = 41
+TAG_ERR_VALUE = 42
+TAG_ERR_RUNTIME = 43
+
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+MAX_MESSAGE_CHARS = 4000
+_HDR = struct.Struct("<BI")
+_APPROX_CMD = struct.Struct("<QQdQ")  # max_draws, max_evaluations, max_seconds, seed
+_APPROX_HDR = struct.Struct("<III")  # n_draws, dim, has_log_weights
+_F64 = np.dtype("<f8")
+
+# Capabilities a submission may declare in Pass 1, and what each means for the parent Counter.
+PASS1_REQUIRES = ("grad",)
+KNOWN_REQUIRES = ("grad", "hvp", "hess")
+REAP_GRACE_S = 0.5
+KILL_GRACE_S = 0.05
+
+
+class WorkerBudget(NamedTuple):
+    """Everything the worker learns about its budget. Never a cost weight."""
+
+    max_draws: int
+    max_evaluations: int
+    max_seconds: float
+
+
+class WorkerError(RuntimeError):
+    """The submission raised, or failed to load, inside the worker (a candidate failure)."""
+
+
+class _WireError(Exception):
+    pass
+
+
+class _PeerClosed(_WireError):
+    pass
+
+
+class _FrameTooLarge(_WireError):
+    pass
+
+
+class _DeadlineHit(_WireError):
+    pass
+
+
+class _Truncated(_WireError):
+    """The peer closed in the middle of a frame (a malformed frame, never a clean close)."""
+
+
+def __getattr__(name: str):
+    # Parent-side names, resolved lazily so the worker never imports logdensity or real_gate.
+    if name in ("BudgetExceeded", "CapabilityError", "ContractError", "Counter"):
+        from . import logdensity
+
+        return getattr(logdensity, name)
+    if name == "SetupError":
+        from .real_gate import SetupError
+
+        return SetupError
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _remaining(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise _DeadlineHit("wall-clock deadline exceeded")
+    return remaining
+
+
+def _send_all(sock: socket.socket, data: bytes, deadline: float | None) -> None:
+    """Write all of `data`; every partial write is bounded by the same absolute deadline."""
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        sock.settimeout(_remaining(deadline))
+        try:
+            n = sock.send(view[off:])
+        except socket.timeout as exc:
+            raise _DeadlineHit("wall-clock deadline exceeded") from exc
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise _PeerClosed(str(exc)) from exc
+        off += n
+
+
+def _recv_exact(sock: socket.socket, n: int, deadline: float | None) -> bytearray:
+    """Read exactly n bytes; before every recv() the time left to the deadline is recomputed."""
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        sock.settimeout(_remaining(deadline))
+        try:
+            k = sock.recv_into(view[got:], min(n - got, 1 << 20))
+        except socket.timeout as exc:
+            raise _DeadlineHit("wall-clock deadline exceeded") from exc
+        except ConnectionResetError as exc:
+            raise _PeerClosed(str(exc)) from exc
+        if k == 0:
+            raise _PeerClosed(f"peer closed the connection after {got} of {n} bytes")
+        got += k
+    return buf
+
+
+def _send_frame(sock: socket.socket, tag: int, payload: bytes, deadline: float | None) -> None:
+    if len(payload) > MAX_FRAME_BYTES:
+        raise _FrameTooLarge(f"frame of {len(payload)} bytes exceeds {MAX_FRAME_BYTES}")
+    _send_all(sock, _HDR.pack(tag, len(payload)) + payload, deadline)
+
+
+# Frames other than the result (and the parent's own commands) are small: a worker cannot make
+# the parent hold megabytes of handshake, error text or oracle requests.
+MAX_CONTROL_FRAME_BYTES = 1024 * 1024
+_TAG_LIMITS = {TAG_RESP_APPROX_BIN: MAX_FRAME_BYTES}
+
+
+def _recv_frame(sock: socket.socket, deadline: float | None, max_bytes: int = MAX_FRAME_BYTES) -> tuple[int, bytes]:
+    """One frame. A close before its first byte is _PeerClosed; a close inside it is _Truncated.
+    The length limit depends on the tag: MAX_FRAME_BYTES for a result, MAX_CONTROL_FRAME_BYTES
+    otherwise (oracle requests take 8 bytes per coordinate: room for 131072 dimensions)."""
+    try:
+        first = _recv_exact(sock, 1, deadline)
+    except _PeerClosed:
+        raise
+    try:
+        rest = _recv_exact(sock, _HDR.size - 1, deadline)
+        tag, length = _HDR.unpack(bytes(first + rest))
+        max_bytes = min(max_bytes, _TAG_LIMITS.get(tag, MAX_CONTROL_FRAME_BYTES))
+        if length > max_bytes:  # checked before a single payload byte is allocated or read
+            raise _FrameTooLarge(f"frame tag {tag} announces {length} bytes, over the {max_bytes}-byte limit")
+        return tag, bytes(_recv_exact(sock, length, deadline)) if length else b""
+    except _PeerClosed as exc:
+        raise _Truncated(f"truncated frame: {exc}") from exc
+
+
+def recv_frame(sock: socket.socket, deadline: float) -> tuple[int, bytes]:
+    """Parent-side frame read: BudgetExceeded at the deadline, ContractError on a bad frame.
+    A clean close between frames raises EOFError; a close inside a frame is a ContractError."""
+    from .logdensity import BudgetExceeded, ContractError
+
+    try:
+        return _recv_frame(sock, deadline)
+    except _DeadlineHit as exc:
+        raise BudgetExceeded("wall-clock deadline exceeded") from exc
+    except (_FrameTooLarge, _Truncated) as exc:
+        raise ContractError(str(exc)) from exc
+    except _PeerClosed as exc:
+        raise EOFError(f"worker closed the connection: {exc}") from exc
+
+
+def send_frame(sock: socket.socket, tag: int, payload: bytes, deadline: float) -> None:
+    """Parent-side frame write under the same deadline contract as recv_frame."""
+    from .logdensity import BudgetExceeded, ContractError
+
+    try:
+        _send_frame(sock, tag, payload, deadline)
+    except _DeadlineHit as exc:
+        raise BudgetExceeded("wall-clock deadline exceeded") from exc
+    except _FrameTooLarge as exc:
+        raise ContractError(str(exc)) from exc
+    except _PeerClosed as exc:
+        raise EOFError(f"worker closed the connection: {exc}") from exc
+
+
+def encode_approximate_command(budget: Any, seed: int) -> bytes:
+    """TAG_CMD_APPROXIMATE payload: exactly (max_draws, max_evaluations, max_seconds, seed)."""
+    return _APPROX_CMD.pack(int(budget.max_draws), int(budget.max_evaluations), float(budget.max_seconds),
+                            int(seed) & 0xFFFFFFFFFFFFFFFF)
+
+
+def decode_approximate_command(payload: bytes) -> tuple[WorkerBudget, int]:
+    if len(payload) != _APPROX_CMD.size:
+        raise ValueError(f"approximate command must be {_APPROX_CMD.size} bytes, got {len(payload)}")
+    max_draws, max_evals, max_seconds, seed = _APPROX_CMD.unpack(payload)
+    return WorkerBudget(int(max_draws), int(max_evals), float(max_seconds)), int(seed)
+
+
+def encode_approx_result(raw: Any) -> bytes:
+    """Worker side: `(draws, log_weights | None)` -> TAG_RESP_APPROX_BIN payload. The pair is the
+    ABI (autoresearch/lanes/O/program.md); anything else is the candidate's error."""
+    if not (isinstance(raw, tuple) and len(raw) == 2):
+        raise ValueError(f"approximate() must return (draws, log_weights or None), got {type(raw).__name__}")
+    draws_raw, lw_raw = raw
+    draws = np.ascontiguousarray(np.asarray(draws_raw, dtype=np.float64), dtype=_F64)
+    if draws.ndim != 2:
+        raise ValueError(f"draws must be a 2D array (n_draws, dim), got shape {draws.shape}")
+    n, dim = draws.shape
+    if n >= 2**32 or dim >= 2**32:
+        raise ValueError("draws are too large to send")
+    parts = [_APPROX_HDR.pack(n, dim, 0 if lw_raw is None else 1), draws.tobytes()]
+    if lw_raw is not None:
+        lw = np.ascontiguousarray(np.asarray(lw_raw, dtype=np.float64), dtype=_F64)
+        if lw.shape != (n,):
+            raise ValueError(f"log_weights must have shape ({n},), got {lw.shape}")
+        parts.append(lw.tobytes())
+    return b"".join(parts)
+
+
+def decode_approx_result(payload: bytes, dim: int, max_draws: int) -> tuple[np.ndarray, np.ndarray | None]:
+    """Parent side: check header and exact length before decoding any array."""
+    from .logdensity import ContractError
+
+    if len(payload) < _APPROX_HDR.size:
+        raise ContractError(f"approximate() result frame is {len(payload)} bytes, shorter than its header")
+    n, got_dim, has_lw = _APPROX_HDR.unpack_from(payload, 0)
+    if has_lw not in (0, 1):
+        raise ContractError(f"has_log_weights must be 0 or 1, got {has_lw}")
+    if got_dim != dim:
+        raise ContractError(f"draws have dim {got_dim}, the target has {dim}")
+    if not 2 <= n <= max_draws:
+        raise ContractError(f"draw count N={n} outside [2, {max_draws}]")
+    expected = _APPROX_HDR.size + n * dim * 8 + (n * 8 if has_lw else 0)
+    if len(payload) != expected:
+        raise ContractError(f"approximate() result frame is {len(payload)} bytes, expected {expected}")
+    draws = np.frombuffer(payload, dtype=_F64, count=n * dim, offset=_APPROX_HDR.size).reshape(n, dim)
+    draws = draws.astype(np.float64, copy=True)
+    lw = None
+    if has_lw:
+        lw = np.frombuffer(payload, dtype=_F64, count=n, offset=_APPROX_HDR.size + n * dim * 8)
+        lw = lw.astype(np.float64, copy=True)
+    return draws, lw
+
+
+def _json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+
+def _err_payload(exc: BaseException) -> bytes:
+    return _json_bytes({"kind": type(exc).__name__, "message": str(exc)[:MAX_MESSAGE_CHARS]})
+
+
+def _parse_err(payload: bytes) -> str:
+    try:
+        d = json.loads(payload.decode("utf-8"))
+        return f"{d.get('kind', 'Error')}: {str(d.get('message', ''))[:MAX_MESSAGE_CHARS]}"
+    except Exception:
+        return payload[:MAX_MESSAGE_CHARS].decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# Strict sandbox preflight (parent, trusted)
+# ---------------------------------------------------------------------------
+
+_PREFLIGHT_CODE = "from harness import v2_ipc; v2_ipc._preflight_probe_main()"
+_preflight: dict | None = None
+
+
+# Every confined worker (and the legacy screen supervisor) runs as init of private user, PID, IPC
+# and network namespaces; see harness/ns.py.
+enter_private_pid_namespace = ns.enter_private_namespaces
+
+
+def _preflight_probe_main() -> None:
+    """The preflight child: the same namespace, confinement and process guard as a worker."""
+    try:
+        enter_private_pid_namespace()
+        r = sandbox.confine_worker(Path(sandbox.__file__), mode="strict")
+        _install_session_guard()
+        ns.limit_file_size()
+        ns.limit_address_space()
+        out = {"active": r.get("active") is True and os.getpid() == 1, "landlock_abi": r.get("landlock_abi"),
+               "network_guard": r.get("network_guard"), "pid_namespace": os.getpid() == 1}
+    except BaseException as exc:
+        out = {"active": False, "error": f"{type(exc).__name__}: {exc}"}
+    print(json.dumps(out), flush=True)
+
+
+def _probe_strict_sandbox() -> dict:
+    """Run the worker's isolation (PID namespace, strict confinement, process guard) in a
+    throwaway child and report what it installed."""
+    try:
+        r = subprocess.run([ns.python_executable(), "-c", _PREFLIGHT_CODE], cwd=ROOT, env=worker_env.sanitized_worker_env(),
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"active": False, "error": f"{type(exc).__name__}: {exc}"}
+    if r.returncode != 0:
+        return {"active": False, "error": (r.stderr or "")[-1500:]}
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"active": False, "error": f"unreadable probe output: {r.stdout[-500:]!r}"}
+
+
+def check_strict_sandbox_available() -> dict:
+    """SetupError unless strict Landlock + seccomp confinement activates on this host (cached once)."""
+    global _preflight
+    from .real_gate import SetupError
+
+    if _preflight is None:
+        _preflight = _probe_strict_sandbox()
+    if _preflight.get("active") is not True:
+        raise SetupError("strict worker confinement (Landlock + seccomp) is unavailable on this host: "
+                         f"{_preflight.get('error') or _preflight}")
+    return dict(_preflight)
+
+
+# ---------------------------------------------------------------------------
+# Process lifecycle (parent)
+# ---------------------------------------------------------------------------
+
+def _worker_command(fd: int, mode: str, strict: bool, dim: int, submission: Path, lane: str | None) -> list[str]:
+    return [ns.python_executable(), "-m", "harness.v2_ipc", str(fd), mode, "1" if strict else "0", str(int(dim)),
+            str(submission), lane or ""]
+
+
+def _spawn_worker(mode: str, strict: bool, dim: int, submission: Path, lane: str | None):
+    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    err_file = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(
+            _worker_command(child_sock.fileno(), mode, strict, dim, submission, lane),
+            cwd=ROOT,
+            env=worker_env.sanitized_worker_env(),
+            pass_fds=(child_sock.fileno(),),
+            close_fds=True,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_file,
+        )
+    except BaseException:
+        parent_sock.close()
+        err_file.close()
+        raise
+    finally:
+        child_sock.close()
+    return proc, parent_sock, err_file
+
+
+def _leader_exited(pid: int) -> bool:
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+
+
+def _proc_is_own_namespace() -> bool:
+    """True when /proc shows pids as this process sees them (it does not inside a nested PID
+    namespace that kept the host's /proc mount, where its pids and group ids mean other processes)."""
+    try:
+        return os.readlink("/proc/self") == str(os.getpid())
+    except OSError:
+        return False
+
+
+def _group_members(pgid: int) -> list[int]:
+    """Processes (zombies included) whose process group is `pgid`, from /proc.
+
+    Empty when /proc belongs to another PID namespace: its ids would name other processes. That
+    happens only inside a supervisor namespace, where the strict worker is itself the init of a
+    nested namespace, so killing the worker's group (holder and init) kills its descendants."""
+    out = []
+    if not _proc_is_own_namespace():
+        return out
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as fh:
+                fields = fh.read().rsplit(b")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[2]) == pgid:  # zombies count: cleanup is done only when they are reaped
+            out.append(int(name))
+    return out
+
+
+def reap_process_group(proc: subprocess.Popen, grace_s: float = REAP_GRACE_S, settle_s: float = 2.0) -> list[int]:
+    """Kill every process in the worker's group, reap the direct child, and return any group
+    member still alive after `settle_s` (empty on success). Bounded in time.
+
+    The leader is not reaped until the group has been signalled: an unreaped (zombie) leader keeps
+    its pid, and so the group id, from being reused, so killpg cannot hit an unrelated group. A
+    strict worker cannot leave the group (setsid/setpgid are denied by `_install_session_guard`)."""
+    pgid = proc.pid
+    end = time.monotonic() + max(0.0, grace_s)
+    while time.monotonic() < end and not _leader_exited(proc.pid):
+        time.sleep(0.005)
+    for sig, pause in ((signal.SIGTERM, KILL_GRACE_S), (signal.SIGKILL, 0.0)):
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+        if pause:
+            time.sleep(pause)
+    end = time.monotonic() + settle_s
+    while not _leader_exited(proc.pid) and time.monotonic() < end:
+        time.sleep(0.005)
+    if not _leader_exited(proc.pid):
+        try:
+            os.kill(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        end = time.monotonic() + settle_s
+        while not _leader_exited(proc.pid) and time.monotonic() < end:
+            time.sleep(0.005)
+    # The leader is still unreaped (a zombie at most), so its pid, and the group id, cannot have
+    # been reused: the sweep below cannot reach an unrelated group.
+    end = time.monotonic() + settle_s
+    # Signal through the pinned group, never by member pid: a member that exits between the
+    # scan and the kill could have its pid reused. The scan only observes who is left.
+    left = [p for p in _group_members(pgid) if p != proc.pid]
+    while left and time.monotonic() < end:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        time.sleep(0.01)
+        left = [p for p in _group_members(pgid) if p != proc.pid]
+    try:
+        proc.wait(timeout=settle_s)
+    except subprocess.TimeoutExpired:
+        left.append(proc.pid)
+    return left
+
+
+def _close_worker(proc: subprocess.Popen, sock: socket.socket, err_file, graceful: bool = True) -> tuple[str, list[int]]:
+    """Bounded cleanup on every exit path; returns the tail of the worker's stderr and any
+    process of the worker's group still present afterwards (empty on success)."""
+    try:
+        if not _leader_exited(proc.pid):
+            _send_frame(sock, TAG_CMD_QUIT, b"", time.monotonic() + 0.2)
+    except (_WireError, OSError):
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+    # A worker that failed or ran out of time gets no grace period: its group is killed at once.
+    survivors = reap_process_group(proc, grace_s=REAP_GRACE_S if graceful else 0.0)
+    try:
+        err_file.seek(0, os.SEEK_END)
+        size = err_file.tell()
+        err_file.seek(max(0, size - 2000))
+        return err_file.read().decode("utf-8", errors="replace"), survivors
+    except OSError:
+        return "", survivors
+    finally:
+        err_file.close()
+
+
+# ---------------------------------------------------------------------------
+# Parent: authorize, serve, decode
+# ---------------------------------------------------------------------------
+
+@dataclass
+class IsolatedApproxResult:
+    draws: np.ndarray  # (N, dim) unconstrained draws
+    weights: np.ndarray  # (N,) normalized; -inf log weights are exact zeros
+    log_weights: np.ndarray | None
+    density_evals: int
+    gradient_evals: int
+    hvp_evals: int
+    hess_evals: int
+    cost: float  # density + r_grad * gradient (+ priced hvp/hess), parent cost weights
+    eval_s: float  # time inside the target
+    candidate_wall_s: float  # spawn to decoded response
+    overhead_ratio: float  # (candidate_wall_s - eval_s) / eval_s
+    requires: list[str] = field(default_factory=list)
+    confinement: dict = field(default_factory=dict)
+
+    @property
+    def n_draws(self) -> int:
+        return int(self.draws.shape[0])
+
+
+def read_source_bounded(path: Path) -> str:
+    """A submission's source, never holding more than the cap (+1 byte, to see an excess).
+    ImportError over the cap, UnicodeDecodeError on bad UTF-8: both are the candidate's."""
+    from .logdensity import MAX_SOURCE_BYTES
+    from .real_gate import SetupError
+
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_SOURCE_BYTES + 1)
+    except OSError as exc:  # the file cannot be read here: no verdict on its contents
+        raise SetupError(f"cannot read the submission {path}: {exc}") from exc
+    if len(raw) > MAX_SOURCE_BYTES:
+        raise ImportError(f"submission exceeds the {MAX_SOURCE_BYTES}-byte source cap")
+    return raw.decode("utf-8")
+
+
+def snapshot_source(path: Path, dest_dir: Path) -> tuple[Path, str]:
+    """Copy a submission's bytes (at most the source cap + 1) into `dest_dir` under the same name,
+    and return the copy and its SHA-256. Every run of one evaluation uses that copy, so a report
+    describes one version of the file even if it is edited meanwhile. An I/O error is a SetupError;
+    bad contents are left for the lint to report against the candidate."""
+    import hashlib
+    from .logdensity import MAX_SOURCE_BYTES
+    from .real_gate import SetupError
+
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_SOURCE_BYTES + 1)
+        dest = Path(dest_dir) / Path(path).name
+        dest.write_bytes(raw)
+    except OSError as exc:
+        raise SetupError(f"cannot snapshot the submission {path}: {exc}") from exc
+    return dest, hashlib.sha256(raw).hexdigest()
+
+
+def authorize_requires(requires: Any, allowed: tuple[str, ...] = PASS1_REQUIRES) -> set[str]:
+    """Counter capabilities for a declared `requires`: [] -> {"density_only"}, ["grad"] -> set()."""
+    from .logdensity import ContractError
+
+    if not isinstance(requires, list) or not all(isinstance(x, str) for x in requires):
+        raise ContractError(f"`requires` must be a list of strings, got {requires!r}")
+    req = set(requires)
+    if len(req) != len(requires):
+        raise ContractError(f"`requires` lists a capability twice: {requires!r}")
+    unknown = sorted(req - set(KNOWN_REQUIRES))
+    if unknown:
+        raise ContractError(f"unknown capability {unknown[0]!r} in `requires`")
+    refused = sorted(req - set(allowed))
+    if refused:
+        raise ContractError(f"capability {refused[0]!r} is not permitted here (allowed: {list(allowed)})")
+    return set() if "grad" in req else {"density_only"}
+
+
+def _serve_op(sock: socket.socket, tag: int, payload: bytes, counter, dim: int, deadline: float) -> None:
+    from .logdensity import BudgetExceeded, CapabilityError, ContractError
+
+    if len(payload) != dim * 8:
+        raise ContractError(f"oracle call with {len(payload)} bytes; expected {dim * 8}")
+    theta = np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True)
+    try:
+        if tag == TAG_OP_DENSITY:
+            lp = counter.log_density(theta)
+            reply = (TAG_VAL_DENSITY, struct.pack("<d", float(lp)))
+        elif tag == TAG_OP_GRAD:
+            lp, g = counter.log_density_gradient(theta)
+            reply = (TAG_VAL_GRAD, struct.pack("<d", float(lp)) + np.ascontiguousarray(g, dtype=_F64).tobytes())
+        else:
+            reply = (TAG_ERR_CAP, b"hvp and Hessian oracle calls are not available in Pass 1")
+    except BudgetExceeded as exc:
+        reply = (TAG_ERR_BUDGET, str(exc).encode("utf-8"))
+    except CapabilityError as exc:
+        reply = (TAG_ERR_CAP, str(exc).encode("utf-8"))
+    except ValueError as exc:
+        reply = (TAG_ERR_VALUE, str(exc).encode("utf-8"))
+    except Exception as exc:  # the target itself misbehaved; tell the worker, keep the count
+        reply = (TAG_ERR_RUNTIME, f"{type(exc).__name__}: {exc}".encode("utf-8"))
+    finally:
+        # Counter records each finite point for the legacy transition-provenance check, which
+        # Track O does not use; without this the evaluator would keep every point of the run.
+        counter.step_seen.clear()
+    # A native BridgeStan call cannot be interrupted by a socket timeout, so the deadline is
+    # rechecked right after every synchronous oracle call.
+    if time.monotonic() >= deadline:
+        raise BudgetExceeded("wall-clock deadline exceeded")
+    send_frame(sock, reply[0], reply[1], deadline)
+
+
+def _run_isolated(target: Any, submission_path: Path | str, budget: Any, *, seed: int,
+                  cost_weights: dict[str, float] | None, strict_sandbox: bool, mode: str, lane: str | None,
+                  allowed_requires: tuple[str, ...]) -> IsolatedApproxResult:
+    from . import cost as cost_mod
+    from . import logdensity, v2_eval
+    from .logdensity import BudgetExceeded, ContractError, Counter
+    from .real_gate import SetupError
+
+    sub = Path(submission_path).expanduser().resolve()
+    if not sub.is_file():
+        raise SetupError(f"submission file not found: {sub}")
+    try:
+        cost_mod.compute_cost(0, 0, cost_weights)
+    except (TypeError, ValueError) as exc:
+        raise SetupError(f"no usable cost weights for this target: {exc}") from exc
+    if strict_sandbox:
+        check_strict_sandbox_available()
+    try:
+        logdensity.check_imports(read_source_bounded(sub))
+    except (ImportError, SyntaxError, UnicodeDecodeError) as exc:
+        raise ContractError(f"submission lint: {exc}") from exc
+
+    dim = int(target.param_unc_num())
+    deadline = time.monotonic() + float(budget.max_seconds)
+    t0 = time.perf_counter()
+    try:
+        proc, sock, err_file = _spawn_worker(mode, strict_sandbox, dim, sub, lane)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise SetupError(f"cannot start the worker process: {type(exc).__name__}: {exc}") from exc
+    counter = None
+    confinement: dict = {}
+    closed = False
+    survivors: list[int] = []
+    try:
+        # INIT and DECLARE: no oracle frame is served before READY.
+        while True:
+            try:
+                tag, payload = recv_frame(sock, deadline)
+            except EOFError as exc:
+                if not confinement:
+                    raise SetupError(f"worker exited before confinement: {exc}") from exc
+                raise ContractError(f"worker exited while loading the submission: {exc}") from exc
+            except BudgetExceeded as exc:
+                if not confinement:  # no candidate code has run: the budget is too short for this host
+                    raise SetupError(f"--max-seconds ran out before the worker was confined ({exc}); "
+                                     "raise the time budget") from exc
+                raise
+            if tag == TAG_RESP_SETUP_ERR:
+                if confinement:
+                    raise ContractError("worker sent a setup error after confinement")
+                raise SetupError(f"worker setup failed: {_parse_err(payload)}")
+            if tag == TAG_WORKER_CONFINED:
+                if confinement:
+                    raise ContractError("worker announced confinement twice")
+                try:
+                    confinement = dict(json.loads(payload.decode("utf-8"))) or {"mode": "?"}
+                except (ValueError, TypeError) as exc:
+                    raise SetupError(f"unreadable confinement report: {exc}") from exc
+                if strict_sandbox and (confinement.get("active") is not True
+                                       or confinement.get("pid_namespace") is not True):
+                    raise SetupError(f"worker reports strict isolation inactive: {confinement}")
+                continue
+            if tag in ORACLE_OPS:
+                raise ContractError("oracle call before the handshake was authorized")
+            if not confinement:
+                raise ContractError(f"unexpected frame tag {tag} before confinement")
+            if tag == TAG_RESP_ERR:
+                raise WorkerError(f"submission failed to load: {_parse_err(payload)}")
+            if tag == TAG_HANDSHAKE_READY:
+                break
+            raise ContractError(f"unexpected frame tag {tag} during the handshake")
+
+        # AUTHORIZE
+        try:
+            declared = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ContractError(f"unreadable handshake: {exc}") from exc
+        if not isinstance(declared, dict) or set(declared) != {"requires"}:
+            raise ContractError(f"handshake must be exactly {{'requires': [...]}}, got {declared!r}")
+        requires = declared["requires"]
+        caps = authorize_requires(requires, allowed_requires)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise BudgetExceeded("wall-clock deadline exceeded")
+        counter = Counter(target, max_evaluations=int(budget.max_evaluations), max_seconds=remaining,
+                          capabilities=caps)
+        send_frame(sock, TAG_CMD_APPROXIMATE, encode_approximate_command(budget, seed), deadline)
+
+        # RUNNING
+        while True:
+            try:
+                tag, payload = recv_frame(sock, deadline)
+            except EOFError as exc:
+                raise ContractError(f"worker exited during approximate(): {exc}") from exc
+            if tag in ORACLE_OPS:
+                _serve_op(sock, tag, payload, counter, dim, deadline)
+                continue
+            if tag == TAG_RESP_APPROX_BIN:
+                break
+            if tag == TAG_RESP_ERR:
+                raise WorkerError(f"approximate() raised {_parse_err(payload)}")
+            if tag == TAG_HANDSHAKE_READY:
+                raise ContractError("duplicate handshake")
+            if tag == TAG_RESP_SETUP_ERR:
+                raise ContractError("worker sent a setup error after the handshake")
+            raise ContractError(f"unexpected frame tag {tag} while running")
+        if time.monotonic() >= deadline:
+            raise BudgetExceeded("wall-clock deadline exceeded")
+
+        # DECODE
+        draws, lw = decode_approx_result(payload, dim, int(budget.max_draws))
+        draws, weights = v2_eval.normalize_weighted_draws((draws, lw), dim, int(budget.max_draws))
+        if time.monotonic() >= deadline:  # acceptance happens only inside the deadline
+            raise BudgetExceeded("wall-clock deadline exceeded")
+        if counter.exceeded:
+            raise BudgetExceeded(f"approximate() went past its budget ({counter.exceeded}) and caught the error")
+        wall = time.perf_counter() - t0
+        cost = cost_mod.compute_cost(counter.density, counter.gradient, cost_weights,
+                                     counter.hvp_calls, counter.hess_calls)
+        overhead = max(0.0, wall - counter.eval_s) / counter.eval_s if counter.eval_s > 0 else math.inf
+        result = IsolatedApproxResult(
+            draws=draws, weights=weights, log_weights=lw, density_evals=counter.density,
+            gradient_evals=counter.gradient, hvp_evals=counter.hvp_calls, hess_evals=counter.hess_calls,
+            cost=float(cost), eval_s=float(counter.eval_s), candidate_wall_s=float(wall),
+            overhead_ratio=float(overhead), requires=list(requires), confinement=confinement,
+        )
+    except BaseException as exc:
+        closed = True
+        stderr_tail, _ = _close_worker(proc, sock, err_file, graceful=False)
+        try:  # partial diagnostics for the report; the exception itself decides the verdict
+            exc.v2_partial = {  # type: ignore[attr-defined]
+                "density_evals": counter.density if counter else 0,
+                "gradient_evals": counter.gradient if counter else 0,
+                "candidate_wall_s": time.perf_counter() - t0,
+                "stderr_tail": stderr_tail[-1000:],
+            }
+        except Exception:
+            pass
+        raise
+    finally:
+        if not closed:
+            _, survivors = _close_worker(proc, sock, err_file)
+    if survivors:  # a result is accepted only after the worker's processes are all gone
+        raise ContractError(f"worker processes {survivors} survived cleanup")
+    return result
+
+
+def run_isolated_approximate(target: Any, submission_path: Path | str, budget: Any, *, seed: int,
+                             cost_weights: dict[str, float] | None, strict_sandbox: bool = True,
+                             allowed_requires: tuple[str, ...] = PASS1_REQUIRES) -> IsolatedApproxResult:
+    """Run `approximate(oracle, budget, rng)` from `submission_path` in a confined worker.
+
+    `target` has `param_unc_num()`, `log_density(x, propto, jacobian)` and
+    `log_density_gradient(x, propto, jacobian)`; the parent Counter calls it with
+    propto=False, jacobian=True. Raises SetupError for trusted setup failures (no candidate
+    verdict) and ContractError, BudgetExceeded or WorkerError for candidate failures."""
+    return _run_isolated(target, submission_path, budget, seed=seed, cost_weights=cost_weights,
+                         strict_sandbox=strict_sandbox, mode="approx", lane=None, allowed_requires=allowed_requires)
+
+
+def run_isolated_markov_approximate(target: Any, submission_path: Path | str, budget: Any, *, seed: int,
+                                    lane: str | None, cost_weights: dict[str, float] | None,
+                                    strict_sandbox: bool = True) -> IsolatedApproxResult:
+    """The same for a legacy lane file (adapt()/transition(), or a judge-owned kernel for A1/A4).
+
+    The worker loads and wraps the legacy submission (`wrap_markov_submission`); the parent never
+    imports it."""
+    return _run_isolated(target, submission_path, budget, seed=seed, cost_weights=cost_weights,
+                         strict_sandbox=strict_sandbox, mode="markov", lane=lane, allowed_requires=PASS1_REQUIRES)
+
+
+# ---------------------------------------------------------------------------
+# Worker (child)
+# ---------------------------------------------------------------------------
+
+class RemoteBudgetExceeded(RuntimeError):
+    pass
+
+
+class RemoteCapabilityError(RuntimeError):
+    pass
+
+
+class RemoteOracle:
+    """The worker's oracle: `dim` and four callables that forward to the parent's Counter."""
+
+    __slots__ = ("block_shape", "dim", "hess", "hvp", "log_density", "log_density_gradient")
+
+    def __init__(self, sock: socket.socket, dim: int):
+        d = int(dim)
+
+        def call(tag: int, theta) -> bytes:
+            x = np.ascontiguousarray(np.asarray(theta, dtype=np.float64), dtype=_F64)
+            if x.shape != (d,):
+                raise ValueError(f"theta must have shape ({d},), got {x.shape}")
+            _send_frame(sock, tag, x.tobytes(), None)
+            rtag, payload = _recv_frame(sock, None)
+            msg = payload.decode("utf-8", errors="replace")
+            if rtag == TAG_ERR_BUDGET:
+                raise RemoteBudgetExceeded(msg)
+            if rtag == TAG_ERR_CAP:
+                raise RemoteCapabilityError(msg)
+            if rtag == TAG_ERR_VALUE:
+                raise ValueError(msg)
+            if rtag == TAG_ERR_RUNTIME:
+                raise RuntimeError(msg)
+            return payload
+
+        def log_density(theta) -> float:
+            return struct.unpack("<d", call(TAG_OP_DENSITY, theta))[0]
+
+        def log_density_gradient(theta) -> tuple[float, np.ndarray]:
+            payload = call(TAG_OP_GRAD, theta)
+            return struct.unpack_from("<d", payload, 0)[0], np.frombuffer(payload, dtype=_F64, offset=8).copy()
+
+        def hvp(theta, v):
+            call(TAG_OP_HVP, theta)
+            raise RemoteCapabilityError("hvp is not available")
+
+        def hess(theta):
+            call(TAG_OP_HESS, theta)
+            raise RemoteCapabilityError("hess is not available")
+
+        for k, v in (("dim", d), ("block_shape", None), ("log_density", log_density),
+                     ("log_density_gradient", log_density_gradient), ("hvp", hvp), ("hess", hess)):
+            object.__setattr__(self, k, v)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("oracle is immutable")
+
+
+def wrap_markov_submission(adapt_fn, transition_fn, *, warmup_fraction: float = 0.25):
+    """Wrap a legacy `(adapt, transition)` Markov kernel into the `approximate()` ABI.
+
+    Runs in the legacy worker, so it imports logdensity only when called."""
+    from . import logdensity
+    from .logdensity import Budget, Chain
+
+    def approximate(oracle, budget, rng):
+        n_draws = int(budget.max_draws)
+        # A conservative fraction of max_evaluations goes to adapt(); transition() runs for draws.
+        adapt_draws = max(20, int(round(n_draws * warmup_fraction)))
+        adapt_budget = Budget(1, adapt_draws, max(100, budget.max_evaluations // 2), budget.max_seconds * 0.5)
+        tuning, chain0, betas_raw, _aux_spec = adapt_fn(oracle, adapt_budget, rng)
+        pos_2d, aux, is_1d = logdensity.normalize_chain(chain0, oracle.dim)
+        walkers = pos_2d.shape[0]
+        betas = logdensity.validate_betas(betas_raw, walkers)
+        cold_w = [w for w, b in enumerate(betas.tolist()) if b == 1.0][0]
+        out = np.empty((n_draws, oracle.dim), dtype=np.float64)
+        pos = pos_2d
+        for i in range(n_draws):
+            arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
+            nxt = transition_fn(tuning, arg, oracle, rng)
+            pos, aux, _ = logdensity.normalize_chain(nxt, oracle.dim, expected_walkers=walkers, expected_is_1d=is_1d)
+            out[i] = pos[cold_w]
+        return out, None
+
+    return approximate
+
+
+def _load_approximate(sub: Path) -> tuple[Any, list]:
+    import importlib.util
+
+    name = "apin_v2_submission"
+    spec = importlib.util.spec_from_file_location(name, sub)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {sub}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    fn = getattr(mod, "approximate", None)
+    if not callable(fn):
+        raise AttributeError(f"{sub.name} must define approximate(oracle, budget, rng)")
+    requires = getattr(mod, "requires", ["grad"])
+    if isinstance(requires, tuple):
+        requires = list(requires)
+    if not isinstance(requires, list) or not all(isinstance(x, str) for x in requires):
+        raise TypeError(f"`requires` must be a list of strings, got {requires!r}")
+    return fn, list(requires)
+
+
+def _install_session_guard() -> None:
+    """seccomp: deny setsid/setpgid, new sockets, io_uring and file-metadata changes (harness/ns.py)."""
+    ns.install_worker_guard()
+
+
+def _worker_main(argv: list[str]) -> int:
+    fd, mode, strict, dim, sub, lane = int(argv[0]), argv[1], argv[2] == "1", int(argv[3]), Path(argv[4]), argv[5] or None
+    sock = socket.socket(fileno=fd)
+    try:
+        # INIT: everything before the confinement report is infrastructure, so a failure here is a
+        # setup error. The submission has not been imported yet.
+        try:
+            if mode == "markov":
+                from . import judge, logdensity  # noqa: F401  (needed after Landlock closes the repo)
+            elif mode != "approx":
+                raise ValueError(f"unknown worker mode {mode!r}")
+            if strict:
+                enter_private_pid_namespace(holder_closes=(sock,))
+                res = sandbox.confine_worker(sub, mode="strict")
+                if res.get("active") is not True:
+                    raise RuntimeError(f"strict confinement inactive: {res}")
+                _install_session_guard()
+                ns.limit_file_size()
+                ns.limit_address_space()
+            else:
+                res = {"mode": "off", "active": False}
+            report = {"mode": res.get("mode"), "active": res.get("active") is True, "pid_namespace": os.getpid() == 1,
+                      "landlock_abi": res.get("landlock_abi"), "network_guard": bool(res.get("network_guard"))}
+        except BaseException as exc:
+            _send_frame(sock, TAG_RESP_SETUP_ERR, _err_payload(exc), None)
+            return 3
+        _send_frame(sock, TAG_WORKER_CONFINED, _json_bytes(report), None)
+
+        # DECLARE: from here on nothing is a setup error.
+        try:
+            if mode == "markov":
+                from . import judge
+
+                adapt_fn, trans_fn = judge.resolve_lane_submission(sub, lane)
+                approx_fn = wrap_markov_submission(adapt_fn, trans_fn, warmup_fraction=0.35)
+                requires = ["grad"]
+            else:
+                approx_fn, requires = _load_approximate(sub)
+        except BaseException as exc:
+            _send_frame(sock, TAG_RESP_ERR, _err_payload(exc), None)
+            return 1
+        _send_frame(sock, TAG_HANDSHAKE_READY, _json_bytes({"requires": requires}), None)
+
+        tag, payload = _recv_frame(sock, None)
+        if tag != TAG_CMD_APPROXIMATE:
+            return 0
+        budget, seed = decode_approximate_command(payload)
+        oracle = RemoteOracle(sock, dim)
+        rng = np.random.default_rng(seed)
+        try:
+            out = encode_approx_result(approx_fn(oracle, budget, rng))
+            if len(out) > MAX_FRAME_BYTES:
+                raise ValueError(f"approximate() result is {len(out)} bytes, over the {MAX_FRAME_BYTES}-byte frame limit")
+        except BaseException as exc:
+            _send_frame(sock, TAG_RESP_ERR, _err_payload(exc), None)
+        else:
+            _send_frame(sock, TAG_RESP_APPROX_BIN, out, None)
+        while True:  # wait for quit so the parent decides when the worker ends
+            tag, _ = _recv_frame(sock, None)
+            if tag == TAG_CMD_QUIT:
+                return 0
+    except _WireError:
+        return 4
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(_worker_main(sys.argv[1:]))

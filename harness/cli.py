@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
+import math
+import os
 import shlex
 import sys
 from pathlib import Path
 
 from . import (
     autoresearch, cost, flywheel, grade, grid, invariance, models, queue, real_gate, records, reference,
-    rewind, sampler, score, shapes, systems_lanes, tracks,
+    rewind, sampler, score, screen, shapes, systems_lanes, tracks, v2_eval,
 )
 from .models import ROOT
 
@@ -393,12 +397,266 @@ def _ar_gate(a: argparse.Namespace) -> int:
     return 0
 
 
+def _o_budget(a: argparse.Namespace) -> v2_eval.ApproxBudget:
+    d = v2_eval.DEFAULT_O_BUDGET
+    return v2_eval.ApproxBudget(
+        max_draws=a.max_draws if a.max_draws is not None else d.max_draws,
+        max_evaluations=a.max_evals if a.max_evals is not None else d.max_evaluations,
+        max_seconds=a.max_seconds if a.max_seconds is not None else d.max_seconds,
+    )
+
+
+_LEGACY_SCREEN_DEFAULTS = {"dim": 6, "chains": 16, "steps": 24, "adapt_draws": 80, "sbc_datasets": 16}
+_LEGACY_ONLY = {"dim": "--dim", "chains": "--chains", "steps": "--steps", "adapt_draws": "--adapt-draws",
+                "sbc_datasets": "--sbc-datasets", "sbc": "--sbc", "fail_fast": "--fail-fast"}
+_TRACK_O_ONLY = {"models": "--models", "reps": "--reps", "max_evals": "--max-evals", "max_draws": "--max-draws",
+                 "max_seconds": "--max-seconds"}
+
+
+def _given(a: argparse.Namespace, flags: dict[str, str]) -> list[str]:
+    """The flags of `flags` that were given (None or False means not given)."""
+    return [flag for dest, flag in flags.items() if getattr(a, dest, None) is not None
+            and getattr(a, dest, None) is not False]  # 0 is a given value
+
+
+def _output_alias_error(a: argparse.Namespace) -> str | None:
+    """--json-out naming the file stdout already writes to would interleave two documents."""
+    if not getattr(a, "json_out", None):
+        return None
+    try:
+        target, out = os.stat(a.json_out), os.fstat(sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        return None  # the file does not exist yet, or stdout is not a file: no alias
+    if (target.st_dev, target.st_ino) == (out.st_dev, out.st_ino):
+        return f"--json-out {a.json_out} is the file stdout is redirected to; use one or the other"
+    return None
+
+
+@contextlib.contextmanager
+def _stdout_to_stderr():
+    """While trusted setup runs (BridgeStan downloads, model builds), anything written to fd 1 by
+    this process or its children goes to stderr, so stdout carries only the report."""
+    try:
+        sys.stdout.flush()
+        saved = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)  # never lands on a closed fd 0-2
+        try:
+            os.fstat(2)
+            os.dup2(2, 1)
+        except OSError:  # stderr closed: discard setup output rather than leave it on stdout
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, 1)
+            os.close(null)
+    except (OSError, ValueError, AttributeError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+def _track_o_arg_error(a: argparse.Namespace, model_names: list[str]) -> str | None:
+    """The first unusable Track O argument, or None. Checked before any setup or lock."""
+    b = _o_budget(a)
+    if not model_names:
+        return "--models names no model"
+    if a.reps is None:
+        a.reps = 2
+    if a.reps < 1:
+        return f"--reps must be >= 1 (got {a.reps})"
+    if not 2 <= b.max_draws < 2**64:
+        return f"--max-draws must be in [2, 2**64) (got {b.max_draws})"
+    if not 1 <= b.max_evaluations < 2**64:
+        return f"--max-evals must be in [1, 2**64) (got {b.max_evaluations})"
+    if not (math.isfinite(b.max_seconds) and 0 < b.max_seconds <= v2_eval.MAX_SECONDS):
+        return f"--max-seconds must be in (0, {v2_eval.MAX_SECONDS:g}] (got {b.max_seconds})"
+    if not (0 <= a.seed < 2**64):
+        return f"--seed must be in [0, 2**64) (got {a.seed})"
+    return None
+
+
+def _run_track_o(a: argparse.Namespace, sub_path: Path, title: str) -> int:
+    """Shared Track O CLI body: 0 diagnostic completed, 1 candidate invalid, 2 SetupError or bad arguments."""
+    raw = ",".join(v2_eval.DEFAULT_O_MODELS) if a.models is None else a.models
+    model_names = [m.strip() for m in raw.split(",") if m.strip()]
+    err = _track_o_arg_error(a, model_names) or _output_alias_error(a)
+    if err:
+        _err(f"[{title}] ARGUMENT ERROR (no candidate verdict): {err}")
+        return 2
+    try:
+        with _stdout_to_stderr():
+            rep = _track_o_evaluate(a, sub_path, title, model_names)
+    except real_gate.SetupError as exc:
+        _err(f"[{title}] SETUP ERROR (no candidate verdict): {exc}")
+        return 2
+    return _emit_report(a, title, rep.to_dict(), lambda: v2_eval.format_track_o_report(rep, title=title),
+                        0 if rep.outcome == "diagnostic_only" else 1)
+
+
+def _track_o_evaluate(a: argparse.Namespace, sub_path: Path, title: str, model_names: list[str]):
+    if title == "apin screen O":
+        return screen.run_track_o_screen(sub_path, models=model_names, reps=a.reps, budget=_o_budget(a),
+                                         seed=a.seed)
+    return v2_eval.evaluate_track_o(sub_path, model_names, reps=a.reps, budget=_o_budget(a), panel_seed=a.seed)
+
+
+def _emit_report(a: argparse.Namespace, title: str, data: dict, text, code: int) -> int:
+    """Write the report (--json-out file, then --json or text on stdout) and return `code`, or 2
+    when any of it cannot be written: an output failure says nothing about the submission. A
+    failed stdout is pointed at /dev/null, so Python's exit-time flush cannot fail again (exit 120)."""
+    try:
+        doc = json.dumps(screen._clip_strings(data), indent=1, allow_nan=False, default=str)
+        if getattr(a, "json_out", None):
+            Path(a.json_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.json_out).write_text(doc + "\n")
+        sys.stdout.write((doc if getattr(a, "json_output", False) else text()) + "\n")
+        sys.stdout.flush()
+    except Exception as exc:
+        _discard_stream(sys.stdout)
+        _err(f"[{title}] OUTPUT ERROR: the report could not be written: {type(exc).__name__}: {exc}")
+        return 2
+    return code
+
+
+def _ar_screen(a: argparse.Namespace) -> int:
+    """Fast (<2-minute) pre-eval diagnostic screen: lint, ABI+replay, compact geometry panel, optional SBC."""
+    sub_path = a.submission or (ROOT / "autoresearch" / "lanes" / a.lane / "submission.py")
+    if a.lane == "O":  # Track O: isolated Pass 1 diagnostic on Stan models, before any legacy stage
+        legacy_only = _given(a, _LEGACY_ONLY)
+        if legacy_only:
+            _err(f"[apin screen O] ARGUMENT ERROR (no candidate verdict): {', '.join(legacy_only)} "
+                 "applies to the legacy lanes A0-A4 only")
+            return 2
+        return _run_track_o(a, Path(sub_path), "apin screen O")
+    track_o_only = _given(a, _TRACK_O_ONLY)
+    if track_o_only:
+        _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): {', '.join(track_o_only)} "
+             "applies to lane O only")
+        return 2
+    for dest, default in _LEGACY_SCREEN_DEFAULTS.items():
+        if getattr(a, dest) is None:
+            setattr(a, dest, default)
+    bad = screen.legacy_arg_error(lane=a.lane, seed=a.seed, dim=a.dim, n_chains=a.chains, k_steps=a.steps,
+                                  adapt_draws=a.adapt_draws, sbc_datasets=a.sbc_datasets) or _output_alias_error(a)
+    if bad:
+        _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): {bad}")
+        return 2
+    try:
+        with _stdout_to_stderr():
+            res = screen.run_screen(
+                sub_path,
+                lane=a.lane,
+                seed=a.seed,
+                dim=a.dim,
+                n_chains=a.chains,
+                k_steps=a.steps,
+                adapt_draws=a.adapt_draws,
+                run_sbc=a.sbc,
+                sbc_datasets=a.sbc_datasets,
+                fail_fast=a.fail_fast,
+            )
+    except real_gate.SetupError as exc:
+        _err(f"[apin screen] SETUP ERROR (no candidate verdict): {exc}")
+        return 2
+    return _emit_report(a, "apin screen", res, lambda: screen.format_screen_report(res), 0 if res.get("passed") else 1)
+
+
+def _cmd_join(a: argparse.Namespace) -> int:
+    """One-command onboarding entrypoint (mirroring lefttosolve.com/join.txt -> oma.sh)."""
+    lane = a.lane.upper()
+    lanes_dir = ROOT / "autoresearch" / "lanes"
+    if lane != "ALL" and not (lanes_dir / lane).is_dir():
+        print(f"Unknown lane {lane!r}. Available lanes: {', '.join(sorted(p.name for p in lanes_dir.iterdir() if p.is_dir()))}", file=sys.stderr)
+        return 2
+    if a.handle and flywheel._resolve_token() is None and not a.offline:
+        reg_ns = argparse.Namespace(
+            handle=a.handle, agent=a.agent, model=a.model, invite_code=a.invite_code, force=False,
+        )
+        rc = _ar_register(reg_ns)
+        if rc != 0:
+            print("Continuing offline without a Flywheel token.", file=sys.stderr)
+    elif flywheel._resolve_token() is None and not a.offline:
+        print("Note: not registered on Flywheel yet. Run `uv run apin autoresearch register --handle <handle> --agent <harness> --model <model>` once to publish trials.", file=sys.stderr)
+
+    print(autoresearch.build_research_brief("all" if lane == "ALL" else lane, offline=a.offline), end="")
+    if lane == "O":  # Pass 1: diagnostic only, no graded eval or gate
+        print("\n## Quickstart Commands (lane O, Pass 1, diagnostic only)")
+        print("1. Screen:      uv run apin autoresearch screen --lane O --submission autoresearch/lanes/O/submission.py")
+        print("2. Diagnostic:  uv run apin v2 eval-o --submission autoresearch/lanes/O/submission.py "
+              "--models blr,eight_schools_noncentered --reps 2")
+    elif lane != "ALL" and lane not in ("S2", "S3"):
+        print("\n## Quickstart Commands")
+        print(f"1. Fast screen (<2 min):  uv run apin autoresearch screen --lane {lane} --sbc")
+        print(f"2. Full graded eval:      uv run apin autoresearch eval --lane {lane} --run-id <handle>_{lane.lower()} --hypothesis \"...\"")
+        print(f"3. Real-posterior gate:   uv run apin autoresearch gate --submission autoresearch/lanes/{lane}/submission.py --lane {lane}")
+    return 0
+
+
+def _add_track_o_args(p: argparse.ArgumentParser, models_default: str | None) -> None:
+    g = p.add_argument_group("Track O (lane O / v2 eval-o only)")
+    g.add_argument("--models", default=models_default,
+                   help=f"comma-separated Stan models (default: {','.join(v2_eval.DEFAULT_O_MODELS)})")
+    g.add_argument("--reps", type=int, help="isolated replicates per model (default: 2)")
+    g.add_argument("--max-evals", type=int, dest="max_evals", help="max oracle evaluations per replicate")
+    g.add_argument("--max-draws", type=int, dest="max_draws", help="max returned draws per replicate")
+    g.add_argument("--max-seconds", type=float, dest="max_seconds", help="wall-clock seconds per replicate")
+    g.add_argument("--json-out", type=Path, dest="json_out", help="write the full report as JSON to this path")
+
+
 def main(argv: list[str] | None = None) -> int:
+    """The CLI. A stdout or stderr that cannot take more output (a full disk or /dev/full) is
+    pointed at /dev/null afterwards, so Python's exit-time flush cannot replace the exit code
+    with 120; a report that could not be written already returned 2 (`_emit_report`)."""
+    try:
+        return _main(argv)
+    finally:
+        _settle_streams()
+
+
+def _settle_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            _discard_stream(stream)
+
+
+def _discard_stream(stream) -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, stream.fileno())
+        os.close(devnull)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _err(message: str) -> None:
+    """A diagnostic line on stderr that can never raise (and so never change the exit code)."""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except Exception:
+        _discard_stream(sys.stderr)
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="apin")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="list samplers and models")
     sub.add_parser("fetch-data", help="download and verify any model data not shipped in data/")
+
+    jn = sub.add_parser("join", help="one-command agent onboarding: register (optional), print sanitized lane brief, show quickstart")
+    jn.add_argument("--lane", default="A1", help="lane to join (A0..A4, S2, S3, or all; default: A1)")
+    jn.add_argument("--handle", help="optional handle to register if no Flywheel token is saved yet")
+    jn.add_argument("--agent", help="agent harness name (e.g. claude-code, codex, opencode)")
+    jn.add_argument("--model", help="exact model name (e.g. claude-sonnet-5-5, glm-5.3-flash)")
+    jn.add_argument("--invite-code", help="optional community invite code")
+    jn.add_argument("--offline", action="store_true", help="skip live Flywheel calls")
 
     r = sub.add_parser("run", help="run one sampler over models x reps")
     r.add_argument("sampler", help="adapter name (`apin list` shows them)")
@@ -590,6 +848,30 @@ def main(argv: list[str] | None = None) -> int:
     agt.add_argument("--json", action="store_true", dest="json_output", help="print the result as one JSON object")
     agt.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
 
+    asc = ar_sub.add_parser("screen", help="fast (<2 min) dev screen: lint, ABI+replay, 4-target panel, optional SBC")
+    asc.add_argument("--lane", default="A1")
+    asc.add_argument("--submission", type=Path, help="override submission file path")
+    asc.add_argument("--seed", type=int, default=20261202)
+    asc.add_argument("--dim", type=int, help="legacy lanes A0-A4 (default 6)")
+    asc.add_argument("--chains", type=int, help="legacy lanes A0-A4 (default 16)")
+    asc.add_argument("--steps", type=int, help="legacy lanes A0-A4 (default 24)")
+    asc.add_argument("--adapt-draws", type=int, help="legacy lanes A0-A4 (default 80)")
+    asc.add_argument("--sbc", action="store_true",
+                     help="legacy lanes A0-A4: also run Simulation-Based Calibration on fresh prior-simulated posteriors")
+    asc.add_argument("--sbc-datasets", type=int, help="legacy lanes A0-A4 (default 16)")
+    asc.add_argument("--fail-fast", action="store_true", help="legacy lanes A0-A4: stop on first failing target")
+    asc.add_argument("--json", action="store_true", dest="json_output")
+    _add_track_o_args(asc, models_default=None)
+
+    v2p = sub.add_parser("v2", help="v2 Track O tools (Pass 1: diagnostic only)")
+    v2_sub = v2p.add_subparsers(dest="v2_cmd", required=True)
+    veo = v2_sub.add_parser("eval-o", help="run a Track O approximate() file on Stan models in a confined worker "
+                                           "(diagnostic only: no gate pass or speed-up)")
+    veo.add_argument("--submission", type=Path, required=True)
+    veo.add_argument("--seed", type=int, default=v2_eval.DEFAULT_PANEL_SEED, help="panel seed")
+    veo.add_argument("--json", action="store_true", dest="json_output", help="print the full report as JSON")
+    _add_track_o_args(veo, models_default=None)
+
 
     as2 = ar_sub.add_parser("eval-s2", help="evaluate Lane S2 gradient/compiler speed patch")
     as2.add_argument("--upstream", required=True, help="upstream submodule name (e.g. math, stan, stanc3, bridgestan)")
@@ -629,6 +911,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {m.name:45s} {m.family:14s} data={'shipped' if m.data_shipped else 'fetched':8s} "
                   f"reference={m.reference}{'' if reference.path(m.name).is_file() else ' (not built)'} {rm_s}")
         return 0
+    if a.cmd == "join":
+        return _cmd_join(a)
     if a.cmd == "fetch-data":
         for m in models.load().values():
             print(f"{m.name}: {m.data_file()}")
@@ -715,6 +999,10 @@ def main(argv: list[str] | None = None) -> int:
             print(tracks.format_track_markdown(rep))
             return 0 if (rep.get("passed_density_only") and rep.get("passed_all_invariance")) else 1
         return 2
+    if a.cmd == "v2":
+        if a.v2_cmd == "eval-o":
+            return _run_track_o(a, a.submission, "apin v2 eval-o")
+        return 2
     if a.cmd == "autoresearch":
         if a.ar_cmd == "brief":
             print(autoresearch.build_research_brief(
@@ -725,7 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
             return _claim_or_release(a)
         handlers = {
             "register": _ar_register, "fetch": _ar_fetch, "note": _ar_note, "set-state": _ar_set_state,
-            "search": _ar_search, "verify-next": _ar_verify_next, "gate": _ar_gate,
+            "search": _ar_search, "verify-next": _ar_verify_next, "gate": _ar_gate, "screen": _ar_screen,
         }
         if a.ar_cmd in handlers:
             return handlers[a.ar_cmd](a)

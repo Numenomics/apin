@@ -148,6 +148,12 @@ def _finite(v) -> float | None:
     return float(v) if isinstance(v, (int, float)) and math.isfinite(v) and v > 0 else None
 
 
+def _geo_mean(vals: list[float | None]) -> float | None:
+    if not vals or any(v is None for v in vals):
+        return None
+    return math.exp(sum(math.log(float(v)) for v in vals) / len(vals))
+
+
 def summarize(gate: dict, rows: list[dict], *, selected: list[str] | None = None, reps: int | None = None) -> dict:
     """Count the verdicts of `apin score`'s per-model rows (score.per_model) against the gate.
 
@@ -155,32 +161,47 @@ def summarize(gate: dict, rows: list[dict], *, selected: list[str] | None = None
     did not pass (`run` raises SetupError before it returns one). `required_total` is always the
     gate's full required count, so a subset can never report n of n. `ok` (every required model
     passed, on the full gate) is what a frontier needs.
+
+    Also surfaces per-model and geometric-mean real-posterior efficiency (`ess_per_cost`,
+    `ess_per_eval`, `ess_per_s`, `cost_to_gate`, `cost_to_ess`, and optional `speedup_vs_ref`
+    when `gate["reference_ess_per_cost"]` is present) so passing trials are ranked on real
+    posterior efficiency rather than synthetic proxy speed-ups alone.
     """
     full = gate["required"] + gate["reported"]
     selected = list(selected or full)
     reps = gate["reps"] if reps is None else reps
     by_model = {r["model"]: r for r in rows}
+    ref_costs = gate.get("reference_ess_per_cost") if isinstance(gate.get("reference_ess_per_cost"), dict) else {}
     per_model = []
     for m in selected:
         r = by_model.get(m)
         status = r["status"] if r else "missing"
         passed = status == "right"
+        epc = _finite(r.get("ess_per_cost")) if r and passed else None
+        ref_epc = _finite(ref_costs.get(m)) if m in ref_costs else None
         per_model.append({
             "model": m,
             "required": m in gate["required"],
             "status": status,
             "passed": passed,
             "reason": (r.get("reason") or "") if r else "not scored",
-            "ess_per_cost": _finite(r.get("ess_per_cost")) if r and passed else None,
+            "ess_per_cost": epc,
+            "ess_per_eval": _finite(r.get("ess_per_eval")) if r and passed else None,
+            "ess_per_s": _finite(r.get("ess_per_s")) if r and passed else None,
+            "cost_to_gate": _finite(r.get("cost_to_gate")) if r and passed else None,
+            "cost_to_ess": _finite(r.get("cost_to_ess")) if r and passed else None,
+            "overhead_ratio": _finite(r.get("overhead_ratio")) if r else None,
+            "speedup_vs_ref": (epc / ref_epc) if (epc is not None and ref_epc is not None) else None,
         })
     required = [p for p in per_model if p["required"]]
     reported = [p for p in per_model if p["model"] in gate["reported"]]
     partial = set(selected) != set(full) or reps != gate["reps"]
     required_passed = sum(p["passed"] for p in required)
     ok = not partial and required_passed == len(gate["required"])
-    costs = [p["ess_per_cost"] for p in required]
-    ess = (math.exp(sum(math.log(c) for c in costs) / len(costs))
-           if ok and costs and all(c is not None for c in costs) else None)
+    ess = _geo_mean([p["ess_per_cost"] for p in required]) if ok else None
+    ess_eval = _geo_mean([p["ess_per_eval"] for p in required]) if ok else None
+    ess_s = _geo_mean([p["ess_per_s"] for p in required]) if ok else None
+    speedup_ref = _geo_mean([p["speedup_vs_ref"] for p in required]) if ok else None
     return {
         "gate_id": gate["id"],
         "models": per_model,
@@ -192,8 +213,11 @@ def summarize(gate: dict, rows: list[dict], *, selected: list[str] | None = None
         "reps": reps,
         "partial": partial,
         "ok": ok,
-        # Geometric mean over the required models, as the bench ranks: only when all passed.
+        # Geometric means over the required models, as the bench ranks: only when all passed.
         "real_ess_per_cost": ess,
+        "real_ess_per_eval": ess_eval,
+        "real_ess_per_s": ess_s,
+        "real_speedup_vs_ref": speedup_ref,
     }
 
 
@@ -201,6 +225,11 @@ def summary_line(result: dict) -> str:
     """The one sentence to report. It never says correct, exact, unbiased or proven."""
     line = (f"{result['required_passed']} of {result['required_total']} required models passed "
             f"the 0.1-SD bench gate at this budget")
+    if result.get("real_ess_per_cost") is not None:
+        line += f" (geo ESS/cost={result['real_ess_per_cost']:.3g}"
+        if result.get("real_speedup_vs_ref") is not None:
+            line += f", {result['real_speedup_vs_ref']:.2f}x Stan ref"
+        line += ")"
     if result["partial"]:
         line += (f" (partial run: {result['required_run']} of {result['required_total']} required models, "
                  f"{result['reps']} reps; it cannot qualify a frontier)")
@@ -208,14 +237,17 @@ def summary_line(result: dict) -> str:
 
 
 def table(result: dict) -> str:
-    """A plain per-model table: model, role, verdict, ESS per cost and the gate's reason."""
+    """A plain per-model table: model, role, verdict, ESS/cost, ESS/s, cost-to-gate and reason."""
     verdicts = {"right": "passed", "wrong": "failed", "unproven": "unproven", "missing": "not scored"}
-    lines = [f"{'model':28s} {'role':9s} {'verdict':11s} {'ess/cost':>10s}  reason"]
+    lines = [f"{'model':28s} {'role':9s} {'verdict':11s} {'ess/cost':>10s} {'ess/s':>9s} {'cost/gate':>10s}  reason"]
     for p in result["models"]:
-        ess = f"{p['ess_per_cost']:.3g}" if p["ess_per_cost"] is not None else "-"
+        ess = f"{p['ess_per_cost']:.3g}" if p.get("ess_per_cost") is not None else "-"
+        eps = f"{p['ess_per_s']:.3g}" if p.get("ess_per_s") is not None else "-"
+        ctg = f"{p['cost_to_gate']:.3g}" if p.get("cost_to_gate") is not None else "-"
         role = "required" if p["required"] else "reported"
-        lines.append(f"{p['model']:28s} {role:9s} {verdicts.get(p['status'], p['status']):11s} {ess:>10s}  "
-                     f"{' '.join(str(p['reason']).split())[:160]}")
+        lines.append(f"{p['model']:28s} {role:9s} {verdicts.get(p['status'], p['status']):11s} "
+                     f"{ess:>10s} {eps:>9s} {ctg:>10s}  "
+                     f"{' '.join(str(p['reason']).split())[:140]}")
     return "\n".join(lines)
 
 
