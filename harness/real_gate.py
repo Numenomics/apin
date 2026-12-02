@@ -70,7 +70,9 @@ def preflight(models: list[models_mod.Model], build_dir: Path = ROOT / "build") 
 
 
 def load(path: Path = GATE_PATH) -> dict:
-    """The gate definition: `id`, `required` and `reported` models, `reps` and the `reference` note."""
+    """The gate definition: `id`, `required` and `reported` models, `reps`, the `reference` note
+    and the v2 release fields (`yardstick`, `lanes`, `algo_lanes`, `sbc_required`,
+    `c2_invariance_required`), which the Flywheel's REAL_GATE mirrors."""
     raw = json.loads(Path(path).read_text())
     gid, reps = raw.get("id"), raw.get("reps")
     required, reported = list(raw.get("required") or []), list(raw.get("reported") or [])
@@ -81,8 +83,21 @@ def load(path: Path = GATE_PATH) -> dict:
         raise ValueError(f"{path}: `required` must be non-empty and no model may be listed twice")
     if not isinstance(reps, int) or isinstance(reps, bool) or reps < 1:
         raise ValueError(f"{path}: `reps` must be a positive integer, got {reps!r}")
+    yardstick = raw.get("yardstick", gid)
+    if not isinstance(yardstick, str) or not _ID.fullmatch(yardstick):
+        raise ValueError(f"{path}: `yardstick` must be 1-64 letters, digits, `.`, `_` or `-`, got {yardstick!r}")
+    lanes, algo = list(raw.get("lanes") or []), list(raw.get("algo_lanes") or [])
+    if not set(algo) <= set(lanes) or len(set(lanes)) != len(lanes):
+        raise ValueError(f"{path}: `algo_lanes` must be a subset of `lanes`, each listed once")
+    flags = {}
+    for key in ("sbc_required", "c2_invariance_required"):
+        val = raw.get(key, False)
+        if not isinstance(val, bool):
+            raise ValueError(f"{path}: `{key}` must be true or false, got {val!r}")
+        flags[key] = val
     return {"id": gid, "required": required, "reported": reported, "reps": reps,
-            "reference": str(raw.get("reference") or "")}
+            "reference": str(raw.get("reference") or ""), "yardstick": yardstick, "lanes": lanes,
+            "algo_lanes": algo, **flags}
 
 
 def valid_label(label: str) -> bool:
@@ -251,14 +266,50 @@ def table(result: dict) -> str:
     return "\n".join(lines)
 
 
-def flywheel_fields(result: dict) -> dict | None:
-    """The fields a verifier posts with its result, or None for a partial run (never posted)."""
+def flywheel_fields(
+    result: dict,
+    *,
+    verified_speedup: float | None = None,
+    eval_digest: str | None = None,
+    panel_version: str | None = None,
+    sbc_passed: bool | None = None,
+    invariance_passed: bool | None = None,
+) -> dict | None:
+    """The verifier-owned fields a verifier posts with its result, or None for a partial run
+    (never posted).
+
+    The gate fields come from `result` (this module's `summarize`): `real_gate`, the counts and
+    the exact list of required models that passed (`real_models_passed`). The v2 verdict fields
+    (`verified_speedup`, `eval_digest`, `panel_version`, `sbc_passed`, `invariance_passed`) come
+    from the keyword arguments, or else from keys of the same name in `result`. A field that was
+    not measured is left out, never guessed. The Flywheel accepts these only from the lease holder
+    or a maintainer, and a trial is a frontier step only when all of them pass under the current
+    gate id (and invariance on C2): it then passed the 0.1-SD bench gate at this budget.
+    """
     if result.get("partial"):
         return None
-    fields = {"real_stan_passed": int(result["required_passed"]), "real_stan_total": int(result["required_total"]),
-              "real_gate": result["gate_id"]}
+    passed_models = sorted(p["model"] for p in result.get("models") or [] if p.get("required") and p.get("passed"))
+    fields: dict = {"real_stan_passed": int(result["required_passed"]), "real_stan_total": int(result["required_total"]),
+                    "real_gate": result["gate_id"], "real_models_passed": passed_models}
     if result.get("real_ess_per_cost") is not None:
         fields["real_ess_per_cost"] = float(result["real_ess_per_cost"])
+    given = {"verified_speedup": verified_speedup, "eval_digest": eval_digest, "panel_version": panel_version,
+             "sbc_passed": sbc_passed, "invariance_passed": invariance_passed}
+    for key, val in given.items():
+        val = result.get(key) if val is None else val
+        if val is None:
+            continue
+        if key == "verified_speedup":
+            num = float(val)
+            if not math.isfinite(num) or num <= 0:
+                raise ValueError(f"verified_speedup must be a finite number above 0, got {val!r}")
+            fields[key] = num
+        elif key in ("sbc_passed", "invariance_passed"):
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be true or false, got {val!r}")
+            fields[key] = val
+        else:
+            fields[key] = str(val)
     return fields
 
 

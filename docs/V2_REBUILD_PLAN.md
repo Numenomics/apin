@@ -45,8 +45,9 @@ Synthetic shapes (`harness/shapes.py`) are **never scored**; they remain strictl
 |---|---|---|---|
 | **Pass 1** *(Implemented & Sol-reviewed)* | **Diagnostic-only** isolated Track `O` execution path (`harness/v2_ipc.py` + private Linux namespaces/seccomp `harness/ns.py`), strict worker boundary & true absolute monotonic deadline, scalar oracle, binary `(draws, log_weights)` wire contract, exact unified `SummaryReference` + `DrawReference` parity mapping, typed diagnostic report, budget-bounded Stan NUTS port (`harness/stan_warmup.py` + `O/start.py`), real CLI smoke | Run `blr` (52 functionals) and `eight_schools_noncentered` (84 functionals) through both CLI entry points (`apin v2 eval-o` and `apin autoresearch screen --lane O`) under the host lock. Verify density flags (`propto=False` vs `propto=True` on `eight_schools_noncentered`), `-inf` zero-weight round-trip, parent-owned limits/deadlines/reaping, exact ordered-list `SummaryReference`↔`DrawReference` parity, `SetupError` handling, zero regressions in `pytest -q`, and **3 `gpt-6.2-sol` review checkpoints closed**. | **DONE** |
 | **Pass 2** *(Committed at `e4ac0ff`)* | Shared verifier-owned panel (`v2_panel.py`), gated decision table + resolution-safe `ESS_eff` + paired within-model replicate-block bootstrap (`v2_eval.py`), data-dependent 3-family isolated SBC (`v2_sbc.py`), controls (`examples/v2_controls/`), and empirical calibration (`scripts/calibrate_v2_panel.py`, `docs/V2_CALIBRATION_REPORT.md`) | 47/47 Pass 2 + rebuild fast tests, 6/6 slow tests, 287/287 combined suite, full calibration report, Sol Checkpoints 1 & 2 closed (all P1/P2 findings fixed & regression-tested). | **DONE** |
-| **Pass 3** *(Current Active Assignment)* | Component lanes `C1`, `C2`, `C3` one seam at a time built cleanly on `harness/v2_ipc.py` + `harness/ns.py` + `harness/v2_nuts.py` + `harness/stan_warmup.py` (`C1` parent NUTS + revalidated metric/`x0`; `C2` zero-oracle `init_kernel(warmup_state, rng)` + parent-observed step boundary + exact-draw invariance/mixing/replay + non-reversible positive control; `C3` explicit transform RPCs + parent-owned stratified `>=32`-probe bulk/tail/visited-state Jacobian validation) + fresh-data checks for component lanes + full v2 release fingerprint (`harness/v2_fingerprint.py`). | Demonstrate lane-local baseline parity (`C1`/`C2`/`C3` vs `O/start.py`), `C2` invariance/mixing/replay (including a non-reversible kernel positive control), `C3` parent-owned stratified probe rejection, fresh-data SBC parity for `C1`/`C2`/`C3`, full release fingerprint hashing every real pass/fail dependency, and bounded `gpt-6.2-sol` reviews closed. | **NEXT** |
-| **Pass 4** | Clean-slate offline Harbor v2 tasks (`O`, `C1`, `C2`, `C3` only; no non-shipped datasets or private draws in agent image), clean-slate Flywheel v2 D1 schema & UI (`O`, `C1`, `C2`, `C3`, `S`; verifier-owned scoring with zero v1 `A0`–`A4` or dual-column compat shims), onboarding docs, and outright deletion of retired v1 code (`A0`–`A4`, `S2`–`S3`, `harness/grade.py`, `harness/tracks.py`, legacy `harness/ipc.py`, legacy `frozen_scores.json`/`yardstick.json`) | Pass cold offline Harbor verifier smoke (networking disabled), Flywheel `worker.test.mjs` + `scale.test.mjs` + migration/backfill/lease/purge tests, and end-to-end independent promotion. Freeze v2 release artifacts and remove all retired v1 files. | Pending |
+| **Pass 3** *(Committed at `87afc37`)* | Component lanes `C1`, `C2`, `C3` on `v2_ipc.py` + `ns.py` + `v2_nuts.py` + `stan_warmup.py` (`v2_lanes.py`, `v2_fingerprint.py`, `autoresearch/lanes/{C1,C2,C3}/`, non-reversible GHMC & negative controls, fresh-data SBC parity, full release fingerprint) | 356/356 fast tests, 8/8 slow tests (real `blr` CLI for C1/C2/C3, full 3-family SBC, full 4-target C2 invariance gate), 3 `gpt-6.2-sol` review rounds addressed. | **DONE** |
+| **Pass 4A** *(Current Active Assignment)* | Clean-slate Flywheel v2 (`flywheel/migrations/0007_v2_lanes.sql`, `flywheel/src/index.ts`, `flywheel/public/assets/*`, `flywheel/seed_from_apin.py`, `flywheel/tests/{worker,scale}.test.mjs`, `autoresearch/real_gate.json`, `harness/real_gate.py`, `harness/flywheel.py`, `scripts/verify_flywheel_deploy.py`) — verifier-owned scoring, explicit release-owned active yardstick per v2 lane, `POST /api/verify/claim` + `/api/verify/:id/result`, incremental-vs-fresh-backfill SQL parity | `cd flywheel && node --test tests/worker.test.mjs tests/scale.test.mjs` 100% green; `uv run pytest -q tests/test_flywheel_research.py tests/test_real_gate.py` 100% green; bounded `gpt-6.2-sol` reviews closed. | **NEXT** |
+| **Pass 4B** | Clean-slate offline Harbor v2 tasks (`O`, `C1`, `C2`, `C3` only; `stan_library` offline prebuilt loader; no fetch-only datasets or private draws in agent image), Lane `S` (`S.engine` + `S.rewind`), `harness/autoresearch.py` & `harness/cli.py` v2 eval/verify cutover, outright deletion of retired v1 code (`A0`–`A4`, `S2`–`S3`, `harbor/tasks/a0..a4`, `harness/tracks.py`, `harness/grade.py`, legacy `harness/ipc.py`), and full v2 docs (`AGENTS.md`, `README.md`, `BENCH.md`, `PROTOCOL.md`, `auto-research.md`, `RULINGS.md`, `join.txt`) | Cold offline Harbor verifier smoke (networking disabled), `sync_harbor_tests.py --check`, full `pytest -q` + selected `-m slow` 100% green, zero stale `A0`–`A4`/`L1`–`L5` references, bounded `gpt-6.2-sol` reviews closed. | Pending |
 
 ---
 
@@ -391,7 +392,86 @@ Before handing back to the coordinator, Opus MUST obtain independent read-only c
 
 ---
 
-## 5. PASS 4 BLUEPRINT (Clean-Slate Harbor, Flywheel & Legacy Retirement — Final Pass)
-- **Offline Harbor (`harbor/`):** Strictly respect `data/SOURCES.md` (no fetch-only datasets in agent image; no private draws under `models/` since `scripts/build_harbor_base.py:39` allowlists `models/`). Move prebuilt `.so` discovery and offline library resolution (from actual callers, bypassing `stan_library.tree()`'s Makefile check) into Pass 4. Inject private draws, instances, and hidden seeds only into the separate verifier container. Pass cold offline verifier smoke with networking disabled.
-- **Flywheel Migration `0007_v2_lanes.sql` & `flywheel/src/index.ts`:** Use actual production routes (`POST /api/verify/claim`, `POST /api/verify/:id/result`, `/api/admin/nodes/:id/verify`) and actual CLI entry points (`evaluate_lane_trial`, `rerun_for_verification`, `_ar_verify_next`, `real_gate.load`). Release-owned active yardstick per v2 lane; separate `claimed_speedup` (optional scheduling hint) from `verified_speedup` (review bar, step walk, chart, frontier); allow independent verifier pass (`state='replicated'`) to move `frontier_step`; sync `REAL_GATE` required membership/count with versioned verifier panel; keep `S.engine`/`S.rewind` outside posterior frontier; keep full per-functional reports outside the 8 KiB `metrics` cap; rewrite all triggers (`ai`/`au`/`ad`), partial indexes, settle statements, backfill, `seed_from_apin.py`, `worker.test.mjs`, and `scale.test.mjs`, testing incremental-vs-fresh-backfill equivalence after first trial (including no client claim), backdated insert, score change, deletion, retraction, lease replacement, and verifier purge.
-- **Clean Retirement & Docs (Last Step of Pass 4):** Migrate all legacy consumers (`score.py`, `systems_lanes.py` `machine_fingerprint()`, `rewind.py` `S3/tasks.json`, `records.py`, `harbor/verify.py`, `sync_harbor_tests.py`, `freeze_harbor_references.py`), update `AGENTS.md`, `README.md`, `BENCH.md`, `PROTOCOL.md`, `auto-research.md`, `RULINGS.md` (`R-001`, `R-006`–`R-009`), `join.txt`, `flywheel/public/join.txt`, freeze release artifacts, and then delete retired `autoresearch/lanes/{A0..A4,S2,S3}` and `harness/tracks.py`.
+## 5. PASS 4A SPECIFICATION — Clean-Slate Flywheel v2 (Current Active Assignment for Claude Opus 5.5 Medium)
+
+> **Scope discipline for Opus (Pass 4A — Zero Backwards Compatibility for v1 Frontiers/Scores):**
+> - Focus strictly on **Flywheel v2** (`flywheel/`, `autoresearch/real_gate.json`, `harness/real_gate.py`, `harness/flywheel.py`, `scripts/verify_flywheel_deploy.py`) and their test suites!
+> - Do **NOT** delete legacy `A0`–`A4`/`S2`–`S3`/`tracks.py`/`grade.py`/`harbor/tasks/a0..a4` yet (that is Pass 4B right after 4A). Do **NOT** modify `models/` or `data/`. Do **NOT** run `git commit` or `git push`.
+> - **Bounded `gpt-6.2-sol` (`reasoningEffort: high`) reviews:** 2 structured checkpoints (max 3 rounds total). Fix all P0/P1 findings and hand back!
+
+### 5.1 Flywheel D1 Migration `flywheel/migrations/0007_v2_lanes.sql`
+Applies cleanly on top of `0001`–`0006` (both on fresh DBs and existing deployed DBs with legacy `A0`–`A4`/`S2`–`S3` rows):
+1. **Explicit Release-Owned Active Yardstick per v2 Lane (`lane_stats` & `nodes`):**
+   - Add columns to `nodes`:
+     - `claimed_speedup REAL` (optional client scheduling hint; NEVER moves frontier or sets review bar!)
+     - `verified_speedup REAL` (written ONLY by independent verifier `POST /api/verify/:id/result` or maintainer `/api/admin/nodes/:id/verify`!)
+     - `eval_digest TEXT` (verifier's `v2_fingerprint` / `judge_digest` string)
+     - `panel_version TEXT` (verifier's `PanelSpec.panel_version`)
+     - `sbc_passed INTEGER` (`0` / `1` / NULL)
+     - `invariance_passed INTEGER` (`0` / `1` / NULL — required for `C2`, optional/NULL for others)
+   - Keep `speedup` synchronized cleanly or deprecated in favor of `verified_speedup` (cleanest D1 approach: `verified_speedup` is the canonical frontier/chart/step-walk column; client `POST /api/nodes` writes ONLY `claimed_speedup` and leaves `verified_speedup = NULL`, `real_gate = NULL`, `sbc_passed = NULL`, `invariance_passed = NULL`, `frontier_step = 0`!).
+   - **Fix the Astra `lane_stats.yardstick = NULL` queue deadlock:**
+     - Seed `lane_stats` with explicit release-owned active yardsticks for v2 algorithm lanes (`O`, `C1`, `C2`, `C3` — e.g., `yardstick = 'v2-real-sbc-v1'` or `lane_stats.active_yardstick` set by release config/migration so the very first source-bearing v2 trial — EVEN when `claimed_speedup IS NULL` and `verified_speedup IS NULL`! — is immediately eligible for `POST /api/verify/claim`!).
+   - **Archive legacy v1 lanes & exclude non-posterior lanes from frontier/queue:**
+     - Zero out all legacy `frontier_step = 0` for `A0`–`A4`, `S2`, `S3` and exclude retired lanes (`A0`–`A4`, `S2`, `S3`) from `POST /api/verify/claim`!
+     - Keep `S` (`S.engine` / `S.rewind`) strictly outside the posterior-gate frontier (different units/acceptance rules!).
+2. **Exact Verifier-Owned Frontier Eligibility & Step Walk:**
+   - Posterior frontier lanes: `('O', 'C1', 'C2', 'C3')` (`V2_ALGO_LANES`).
+   - Step-eligible predicate (`sqlStepEligible`):
+     - `lane IN ('O', 'C1', 'C2', 'C3')`
+     - `yardstick IS NOT NULL` (matches lane's active release yardstick)
+     - `state NOT IN ('retracted', 'disputed')`
+     - `(verified = 1 OR state = 'replicated')` — **fixes Astra's P0 #12 where an independent verifier pass (`state='replicated', verified=0`) was previously excluded!**
+     - `verified_speedup IS NOT NULL AND verified_speedup > 0`
+     - `real_gate = 'v2-real-sbc-v1' AND real_stan_total = 4 AND real_stan_passed = 4` (matching `REAL_GATE` in `flywheel/src/index.ts` and `autoresearch/real_gate.json`!)
+     - `sbc_passed = 1` (fresh-data SBC required across ALL posterior-frontier lanes `O`, `C1`, `C2`, `C3`!)
+     - `(lane != 'C2' OR invariance_passed = 1)`
+   - **First step relative to `1.0×` baseline:** The step walk starts with bar `1.0` (`verified_speedup >= 1.0 * 1.199999999999` — i.e., a candidate must beat the `1.0×` Stan NUTS baseline by at least `STEP_MARGIN = 1.20×` to claim the very first frontier step, and each subsequent step must beat the previous step by `STEP_FACTOR = 1.199999999999`!).
+3. **Complete SQL Trigger, Index & Backfill Rewrite:**
+   - Rewrite `nodes_steps_dirty_ai`, `nodes_steps_dirty_au`, `nodes_steps_dirty_ad`, `idx_nodes_eligible` (partial index predicate MUST match every forced `INDEXED BY idx_nodes_eligible` query!), `idx_nodes_steps`, `stepSelfStmt`, `SQL_SETTLE_YARDSTICK`, `SQL_SETTLE_STEPS`, the reviewed-best query, and the `BACKFILL` block together!
+   - Update `flywheel/seed_from_apin.py` to read `0007_v2_lanes.sql` instead of `0006_real_gate.sql`.
+
+### 5.2 Flywheel Worker (`flywheel/src/index.ts`) & Web UI (`flywheel/public/`)
+1. **`flywheel/src/index.ts`:**
+   - Update `REAL_GATE = { id: "v2-real-sbc-v1", required: 4, requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11"], maxModels: 20, algoLanes: ["O", "C1", "C2", "C3"], allLanes: ["O", "C1", "C2", "C3", "S"] } as const`.
+   - **`POST /api/nodes`:** Accept source-bearing v2 trials on `O`, `C1`, `C2`, `C3`, `S` with optional `claimed_speedup` (may be omitted/null!). Authors CANNOT set `verified_speedup`, `eval_digest`, `panel_version`, `sbc_passed`, `invariance_passed`, `real_gate`, or `real_gate_by` (ignored/rejected for non-admin).
+   - **`POST /api/verify/claim` & `POST /api/verify/:id/result` (Actual Lease Protocol!):**
+     - Queue admits source-bearing unverified trials on active v2 algorithm lanes (`O`, `C1`, `C2`, `C3`) matching the lane's active release yardstick — even when `claimed_speedup IS NULL`! Order by `claimed_speedup DESC NULLS LAST, created_at ASC` (scheduling hint only).
+     - `POST /api/verify/:id/result` (lease-guarded transaction, independent verifier `handle !== node.author` unless admin): validates `verified_speedup`, `eval_digest`, `panel_version`, `real_gate`, `real_stan_passed`, `real_stan_total`, exact `real_models_passed` membership matching `REAL_GATE.requiredModels` when passing, `sbc_passed`, `invariance_passed`, bound to the trial's current `source_sha256`, `lane`, and `yardstick` in the same lease-guarded transaction! Keep full per-functional reports outside the 8 KiB `metrics` cap (store compact summary metrics only).
+     - Clearing rule: source replacement, lane change, invalidation, or verifier purge clears `verified_speedup`, `eval_digest`, `panel_version`, `sbc_passed`, `invariance_passed`, `real_gate`, `real_gate_by` and recomputes frontier steps atomically!
+   - **`/api/health`:** Expose `real_gate: "v2-real-sbc-v1"`, `real_gate_required: 4`, `step_margin: 1.2`, `verifier_owned_scoring: true`, `v2_lanes: ["O", "C1", "C2", "C3", "S"]`, `v2_algo_lanes: ["O", "C1", "C2", "C3"]`.
+   - **`/api/overview`, `/api/frontier`, `/api/lanes/:lane/chart`:** Serve `verified_speedup` as the official chart/frontier number alongside optional `claimed_speedup`; default overview displays v2 lanes (`O`, `C1`, `C2`, `C3`, `S`).
+2. **Web UI (`flywheel/public/assets/{site.js, site.css, lanes.js, autoresearch.js, benchmark.js}`, `flywheel/public/lanes/index.html`):**
+   - Replace `LANES` with `O`, `C1`, `C2`, `C3`, `S` (matching CSS swatch vars `--lane-O`, `--lane-C1`, `--lane-C2`, `--lane-C3`, `--lane-S`).
+   - Remove legacy `TRACKS` (`L1`–`L5`) table; update `BENCH_TASK` to `{ O: "o-open-inference", C1: "c1-warmup-preconditioning", C2: "c2-transition-kernel", C3: "c3-nonlinear-transport" }`.
+   - Display `verified_speedup` cleanly in trial ledgers, charts, and frontier badges (showing unverified trials as pending verification rather than pretending `claimed_speedup` is official).
+
+### 5.3 Python Flywheel Client, Real Gate Config & Deploy Canary
+1. **`autoresearch/real_gate.json`:** Update `id` to `"v2-real-sbc-v1"`, `required` to `["blr", "eight_schools_noncentered", "gp_regr", "garch11"]`, `reported` to `["eight_schools_centered"]`, `sbc_required: true`, `c2_invariance_required: true`, matching `REAL_GATE` in `flywheel/src/index.ts`!
+2. **`harness/real_gate.py`:** Update `load()` to parse and preserve v2 fields (`sbc_required`, `c2_invariance_required`, `required`, `reported`, `reps`), update `flywheel_fields()` to emit `verified_speedup`, `eval_digest`, `panel_version`, `real_gate`, `real_stan_passed`, `real_stan_total`, `real_models_passed`, `sbc_passed`, `invariance_passed`.
+3. **`harness/flywheel.py`:** Post `claimed_speedup` (not authoritative `verified_speedup`) on trial creation; post verifier-owned fields (`verified_speedup`, `eval_digest`, `panel_version`, `real_gate`, `sbc_passed`, `invariance_passed`) on `post_verify_result()`.
+4. **`scripts/verify_flywheel_deploy.py`:** Assert `/api/health` exposes `real_gate == "v2-real-sbc-v1"`, `real_gate_required == 4`, `verifier_owned_scoring == true`, and `v2_lanes == ["O", "C1", "C2", "C3", "S"]`.
+
+### 5.4 Pass 4A Verification & Bounded `gpt-6.2-sol` Reviews (Max 3 Rounds)
+1. **Flywheel Node Tests (`cd flywheel && node --test tests/worker.test.mjs tests/scale.test.mjs`):**
+   - Update migration reader from `0006_real_gate.sql` → `0007_v2_lanes.sql` in both `worker.test.mjs` and `scale.test.mjs`.
+   - Assert incremental `frontier_step` flags and `lane_stats` counters match a fresh `BACKFILL` after:
+     - First v2 trial posted with **no `claimed_speedup`** admitted to `/api/verify/claim` and promoted by an independent verifier (`state='replicated'`),
+     - Author attempting to spoof `verified_speedup` / `real_gate` / `sbc_passed` (ignored/rejected!),
+     - Trial failing SBC (`sbc_passed = 0`) or `C2` failing invariance (`invariance_passed = 0`) or missing one required model (cannot become a frontier step!),
+     - Trial below `1.20×` baseline (`verified_speedup = 1.19`) cannot claim first step; `verified_speedup = 1.20` claims first step; subsequent step needs `>= 1.20×` previous step,
+     - Backdated maintainer insert, score change, deletion, retraction, source replacement under active lease, and verifier purge (clearing all verdicts that verifier posted!),
+     - Legacy `A0`–`A4` / `S2`–`S3` rows zeroed by `0007` and excluded from `/api/verify/claim`, and `S` lane excluded from posterior frontier!
+2. **Python Tests:** `uv run pytest -q tests/test_flywheel_research.py tests/test_real_gate.py tests/test_v2_pass1.py tests/test_v2_pass2.py tests/test_v2_pass3.py` all passing!
+3. **Bounded `gpt-6.2-sol` (`reasoningEffort: high`) Reviews (2 Checkpoints, max 3 rounds):**
+   - **Checkpoint 1:** Review `0007_v2_lanes.sql` (triggers, partial indexes vs `INDEXED BY`, backfill, queue admission without client claim, `state='replicated'` step eligibility), `flywheel/src/index.ts`, and `harness/flywheel.py`. Fix all P0/P1s.
+   - **Checkpoint 2 (Final):** Review final diff, `worker.test.mjs` + `scale.test.mjs` + Python test outputs, and UI assets. Close any P0s and hand back!
+
+---
+
+## 6. PASS 4B BLUEPRINT — Clean-Slate Offline Harbor v2, Lane `S`, Legacy Deletion & Docs (Final Pass)
+- Offline prebuilt `.so` resolution in `harness/stan_library.py` (from actual callers, bypassing `tree()` Makefile check) + `scripts/build_harbor_base.py` explicit public asset staging (respecting `data/SOURCES.md`; zero fetch-only datasets or private draws under `models/`).
+- Replace `harbor/tasks/{a0..a4}` with `o-open-inference`, `c1-warmup-preconditioning`, `c2-transition-kernel`, `c3-nonlinear-transport`; rewrite `harbor/verify.py` + `scripts/sync_harbor_tests.py` + `scripts/freeze_harbor_references.py` on `v2_eval` + `v2_lanes` + `v2_sbc` + `v2_fingerprint`; pass cold offline Harbor verifier smoke with networking disabled.
+- Migrate `S2` + `S3` → `autoresearch/lanes/S/{engine,rewind}` (`harness/rewind.py` -> `S/rewind/tasks.json`), move `machine_fingerprint()` out of `tracks.py`, wire `harness/autoresearch.py` (`evaluate_lane_trial`, `rerun_for_verification`) and `harness/cli.py` (`_ar_verify_next`) strictly to v2 lanes (`O`, `C1`, `C2`, `C3`, `S`), update `autoresearch/task_catalog.json` and `scripts/choose_research_task.py`.
+- Delete retired v1 code outright: `autoresearch/lanes/{A0..A4,S2,S3}`, `harbor/tasks/{a0..a4}`, `harness/tracks.py`, `harness/grade.py`, legacy `harness/ipc.py`, and obsolete v1-only tests.
+- Update `AGENTS.md`, `README.md`, `BENCH.md`, `PROTOCOL.md`, `auto-research.md`, `autoresearch/RULINGS.md` (`R-001`, `R-006`–`R-009`), `join.txt`, and `flywheel/public/join.txt` (byte-identical!).

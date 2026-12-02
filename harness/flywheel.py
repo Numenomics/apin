@@ -325,28 +325,75 @@ def purge_handle(handle: str, *, url: str | None = None, token: str | None = Non
     return _handle_action("purge", handle, url, token, timeout)
 
 
+# The verdict a verifier (the lease holder) or a maintainer posts. Authors never send these: the
+# Flywheel refuses a trial post that carries any of them (403 verifier_owned_fields).
+VERIFIER_OWNED_FIELDS = (
+    "verified_speedup", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
+    "real_gate", "real_stan_passed", "real_stan_total", "real_models_passed", "real_ess_per_cost",
+)
+
+
+def _verdict_payload(verdict: dict[str, Any], *, keep_none: bool) -> dict[str, Any]:
+    """The verifier-owned fields in ``verdict``, checked and typed as the Worker checks them.
+
+    Types are strict, never coerced: ``sbc_passed`` and ``invariance_passed`` must be real
+    booleans (the string "false" is refused, not sent as true), ``verified_speedup`` and
+    ``real_ess_per_cost`` real numbers, the counts real integers, ``real_models_passed`` a list of
+    names (sent sorted). With ``keep_none`` (a maintainer's verify) an explicit None is sent as
+    JSON null, which clears that stored field; otherwise None is left out. Without it (a verify
+    result, which replaces the whole verdict) the gate fields go together or not at all.
+    Raises TypeError for an unknown field and ValueError for a bad value."""
+    unknown = set(verdict) - set(VERIFIER_OWNED_FIELDS)
+    if unknown:
+        raise TypeError(f"unknown verdict fields: {sorted(unknown)}")
+    out: dict[str, Any] = {}
+    for key in VERIFIER_OWNED_FIELDS:
+        if key not in verdict:
+            continue
+        val = verdict[key]
+        if val is None:
+            if keep_none:
+                out[key] = None
+            continue
+        if key in ("sbc_passed", "invariance_passed"):
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be True or False, got {val!r}")
+        elif key in ("verified_speedup", "real_ess_per_cost"):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"{key} must be a finite number, got {val!r}")
+            val = float(val)
+            if val < 0 or (key == "verified_speedup" and val == 0):
+                raise ValueError(f"{key} must be above 0, got {val!r}")
+        elif key in ("real_stan_passed", "real_stan_total"):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{key} must be a non-negative integer, got {val!r}")
+        elif key == "real_models_passed":
+            if isinstance(val, str) or not all(isinstance(m, str) and m for m in val):
+                raise ValueError(f"real_models_passed must be a list of model names, got {val!r}")
+            val = sorted(val)
+        elif not isinstance(val, str) or not val:
+            raise ValueError(f"{key} must be a non-empty string, got {val!r}")
+        out[key] = val
+    if not keep_none:
+        gate = [k for k in ("real_gate", "real_stan_passed", "real_stan_total", "real_models_passed") if k in out]
+        if gate and len(gate) != 4:
+            raise ValueError("real_gate, real_stan_passed, real_stan_total and real_models_passed go together")
+    return out
+
+
 def verify_node(
     node_id: str,
     *,
     verified: bool = True,
-    real_stan_passed: int | None = None,
-    real_stan_total: int | None = None,
-    real_ess_per_cost: float | None = None,
-    real_gate: str | None = None,
     url: str | None = None,
     token: str | None = None,
     timeout: float = 10.0,
+    **verdict: Any,
 ) -> dict[str, Any] | None:
-    """Admin-only: mark a node verified=1 (optionally attaching a real-posterior gate result)."""
-    payload: dict[str, Any] = {"verified": verified}
-    if real_stan_passed is not None:
-        payload["real_stan_passed"] = int(real_stan_passed)
-    if real_stan_total is not None:
-        payload["real_stan_total"] = int(real_stan_total)
-    if real_ess_per_cost is not None:
-        payload["real_ess_per_cost"] = float(real_ess_per_cost)
-    if real_gate is not None:
-        payload["real_gate"] = str(real_gate)
+    """Admin-only: mark a node verified (or not), optionally with a verdict: any of
+    VERIFIER_OWNED_FIELDS as keyword arguments (see `_verdict_payload`). A field given as None is
+    sent as null, which clears it; a field left out keeps its stored value."""
+    payload: dict[str, Any] = {"verified": verified, **_verdict_payload(verdict, keep_none=True)}
     return _request_json("POST", f"/api/admin/nodes/{_q(node_id)}/verify", payload, url=url, token=token, timeout=timeout)
 
 
@@ -584,29 +631,31 @@ def verify_result(
     *,
     metrics: dict[str, Any] | None = None,
     note: str | None = None,
-    real_stan_passed: int | None = None,
-    real_stan_total: int | None = None,
-    real_gate: str | None = None,
-    real_ess_per_cost: float | None = None,
+    source_sha256: str | None = None,
     url: str | None = None,
     token: str | None = None,
     timeout: float = 10.0,
+    **verdict: Any,
 ) -> dict[str, Any] | None:
     """Post a rerun result: passed sets the trial ``replicated``, failed sets it ``disputed``.
 
-    The ``real_*`` fields carry the real-posterior gate result (harness/real_gate.py): required
-    models passed, required total and the gate id. The lane frontier counts the trial only when
-    they are all there, the id is current and every required model passed."""
+    ``verdict`` holds the verifier-owned fields (VERIFIER_OWNED_FIELDS): the official score
+    ``verified_speedup``, ``eval_digest`` and ``panel_version`` of the evaluation, ``sbc_passed``,
+    ``invariance_passed`` (required on C2) and the real-posterior gate result (``real_gate``, the
+    counts and the exact ``real_models_passed``; harness/real_gate.py::flywheel_fields). The
+    Flywheel refuses a pass that misses any of them (400 inconsistent_verdict). ``source_sha256``
+    names the leased source: the Flywheel refuses the result if the trial's source changed since
+    (409 subject_changed). ``metrics`` is a compact summary (at most 8 KiB); keep the full
+    per-functional report in the run directory."""
+    body = _verdict_payload(verdict, keep_none=False)
     payload: dict[str, Any] = {"lease_token": lease_token, "passed": bool(passed)}
     if metrics is not None:
         payload["metrics"] = metrics
     if note:
         payload["note"] = note[:1000]
-    if real_gate is not None:
-        payload.update(real_stan_passed=int(real_stan_passed), real_stan_total=int(real_stan_total),
-                       real_gate=str(real_gate))
-        if real_ess_per_cost is not None:
-            payload["real_ess_per_cost"] = float(real_ess_per_cost)
+    if source_sha256 is not None:
+        payload["source_sha256"] = str(source_sha256)
+    payload.update(body)
     return _request_json("POST", f"/api/verify/{_q(node_id)}/result", payload, url=url, token=token, timeout=timeout)
 
 
@@ -636,6 +685,17 @@ def _source_for_upload(source: str | None) -> str | None:
     return source
 
 
+def _claimed_speedup(row: dict[str, Any]) -> float | None:
+    """The row's claim (``claimed_speedup``, else its ``speedup``) when it was graded on a
+    yardstick and is a finite number above 0; else None."""
+    if not row.get("yardstick"):
+        return None
+    val = row.get("claimed_speedup", row.get("speedup"))
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+        return None
+    return float(val)
+
+
 def trial_payload(
     row: dict[str, Any],
     *,
@@ -648,7 +708,7 @@ def trial_payload(
     source: str | None = None,
 ) -> dict[str, Any]:
     """Build the ``POST /api/nodes`` body for one ledger row."""
-    row_lane = str(row.get("lane") or lane or "A1")
+    row_lane = str(row.get("lane") or lane or "O")
     trial_id = str(row.get("trial_id") or "T0001")
     hypothesis = str(row.get("hypothesis") or "").strip() or None
     dims = row.get("dims")
@@ -673,11 +733,13 @@ def trial_payload(
         "title": title,
         "hypothesis": hypothesis,
         "decision": str(row.get("decision") or "unknown"),
-        # Times the lane's starting code, on the public seed. Null when the trial failed a check
-        # or ran at a non-standard (exploratory) configuration.
-        "speedup": row.get("speedup") if row.get("yardstick") else None,
-        # The yardstick the speed-up is measured against (harness/grade.py::yardstick_id). Null
-        # for an exploratory trial. Speed-ups compare only under the same yardstick.
+        # The author's own measurement: only a scheduling hint for the verification queue (claimed
+        # trials are leased first, fastest claim first). The official score is verified_speedup,
+        # which only an independent verifier posts. Null when the trial failed a check or ran at
+        # a non-standard (exploratory) configuration.
+        "claimed_speedup": _claimed_speedup(row),
+        # The yardstick the speed-up is measured against: the release's on a v2 posterior lane
+        # (autoresearch/real_gate.json). Null for an exploratory trial, which is never queued.
         "yardstick": row.get("yardstick"),
         "soft_min_eff": row.get("soft_min_eff"),
         "ratio_vs_incumbent": row.get("ratio_vs_best"),

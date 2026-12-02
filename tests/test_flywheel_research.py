@@ -407,7 +407,7 @@ def test_cli_verify_next_leases_reruns_and_posts(
         "ok": True,
         "lease": {"node_id": node_id, "lane": "A1", "lease_token": "vlease_abc", "lease_expires_at": "2026-11-23T02:00:00Z"},
         "node": {"id": node_id, "lane": "A1", "soft_min_eff": 0.002, "dims": [6, 20],
-                 "speedup": 1.31, "yardstick": "A1-0123456789ab"},
+                 "claimed_speedup": 1.31, "yardstick": "A1-0123456789ab"},
     })
     fake.on("GET", f"/api/nodes/{node_id}/source", _source_payload(node_id, "def adapt(): pass\n"))
     fake.on("POST", f"/api/verify/{node_id}/result", lambda c: {"ok": True, "result": "pass" if c["body"]["passed"] else "fail"})
@@ -460,7 +460,7 @@ def test_cli_verify_next_posts_the_real_posterior_gate_result(
     fake.on("POST", "/api/verify/claim", {
         "ok": True,
         "lease": {"node_id": node_id, "lane": "A1", "lease_token": "vlease_abc", "lease_expires_at": "2026-11-23T02:00:00Z"},
-        "node": {"id": node_id, "lane": "A1", "speedup": 1.31, "yardstick": "A1-0123456789ab"},
+        "node": {"id": node_id, "lane": "A1", "claimed_speedup": 1.31, "yardstick": "A1-0123456789ab"},
     })
     fake.on("GET", f"/api/nodes/{node_id}/source", _source_payload(node_id, "def adapt_metric(): pass\n"))
     fake.on("POST", f"/api/verify/{node_id}/result", {"ok": True})
@@ -481,6 +481,8 @@ def test_cli_verify_next_posts_the_real_posterior_gate_result(
     body = fake.calls[-1]["body"]
     n = len(gate["required"])
     assert (body["real_stan_passed"], body["real_stan_total"], body["real_gate"]) == (n, n, gate["id"])
+    # The exact set of required models that passed, which the Flywheel checks against its own list.
+    assert body["real_models_passed"] == sorted(gate["required"])
     assert body["real_ess_per_cost"] == pytest.approx(0.02)
     assert body["metrics"]["real_gate"]["models"][gate["reported"][0]] == "wrong"
     assert f"real-posterior gate {gate['id']}: {n} of {n} required" in body["note"]

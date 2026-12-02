@@ -26,10 +26,27 @@ def _rows(statuses: dict[str, str], ess: float = 0.02) -> list[dict]:
 
 def test_the_shipped_gate_file_loads_and_matches_the_owner_decision():
     gate = real_gate.load()
-    assert gate["id"] == "nuts-ref-v1"
+    assert gate["id"] == "v2-real-sbc-v1"
     assert gate["required"] == ["blr", "eight_schools_noncentered", "gp_regr", "garch11"]
     assert gate["reported"] == ["eight_schools_centered"] and gate["reps"] == 3
     assert "2026-11-28" in gate["reference"] and "bump" in gate["reference"]
+    # The v2 release fields survive load(): the Flywheel's REAL_GATE mirrors them.
+    assert gate["yardstick"] == "v2-real-sbc-v1"
+    assert gate["lanes"] == ["O", "C1", "C2", "C3", "S"] and gate["algo_lanes"] == ["O", "C1", "C2", "C3"]
+    assert gate["sbc_required"] is True and gate["c2_invariance_required"] is True
+
+
+def test_the_flywheel_worker_names_the_same_release():
+    """REAL_GATE in flywheel/src/index.ts must equal autoresearch/real_gate.json (id, models, lanes)."""
+    gate = real_gate.load()
+    src = (Path(__file__).resolve().parents[1] / "flywheel" / "src" / "index.ts").read_text(encoding="utf-8")
+    block = src[src.index("export const REAL_GATE"):]
+    block = block[: block.index("as const")]
+    assert f'id: "{gate["id"]}"' in block and f'yardstick: "{gate["yardstick"]}"' in block
+    assert f"required: {len(gate['required'])}," in block
+    assert "requiredModels: [" + ", ".join(f'"{m}"' for m in gate["required"]) + "]" in block
+    assert "algoLanes: [" + ", ".join(f'"{m}"' for m in gate["algo_lanes"]) + "]" in block
+    assert "allLanes: [" + ", ".join(f'"{m}"' for m in gate["lanes"]) + "]" in block
 
 
 @pytest.mark.parametrize("bad", [
@@ -39,6 +56,9 @@ def test_the_shipped_gate_file_loads_and_matches_the_owner_decision():
     {**GATE, "reported": ["m1"]},  # listed twice
     {**GATE, "reps": 0},
     {**GATE, "reps": True},
+    {**GATE, "yardstick": "has space"},
+    {**GATE, "lanes": ["O"], "algo_lanes": ["O", "C1"]},
+    {**GATE, "sbc_required": "yes"},
 ])
 def test_load_refuses_a_malformed_gate(tmp_path: Path, bad: dict):
     path = tmp_path / "gate.json"
@@ -55,7 +75,22 @@ def test_every_required_model_passing_is_ok_and_reported_models_do_not_count():
     by = {p["model"]: p for p in res["models"]}
     assert by["m4"]["required"] is False and by["m4"]["passed"] is False and by["m4"]["ess_per_cost"] is None
     assert real_gate.flywheel_fields(res) == {"real_stan_passed": 3, "real_stan_total": 3, "real_gate": "test-gate-v1",
+                                              "real_models_passed": ["m1", "m2", "m3"],
                                               "real_ess_per_cost": pytest.approx(0.04)}
+    # With the v2 verdict of the same evaluation (the official score, digest, panel, SBC and
+    # invariance), the verifier posts all of it; a field not measured is left out, never guessed.
+    full = real_gate.flywheel_fields(res, verified_speedup=1.5, eval_digest="v2fp-abc", panel_version="v2-panel-1",
+                                     sbc_passed=True, invariance_passed=False)
+    assert full == {"real_stan_passed": 3, "real_stan_total": 3, "real_gate": "test-gate-v1",
+                    "real_models_passed": ["m1", "m2", "m3"], "real_ess_per_cost": pytest.approx(0.04),
+                    "verified_speedup": 1.5, "eval_digest": "v2fp-abc", "panel_version": "v2-panel-1",
+                    "sbc_passed": True, "invariance_passed": False}
+    from_result = real_gate.flywheel_fields({**res, "verified_speedup": 2.0, "sbc_passed": True})
+    assert (from_result["verified_speedup"], from_result["sbc_passed"]) == (2.0, True)
+    assert "invariance_passed" not in from_result and "eval_digest" not in from_result
+    for bad in ({"verified_speedup": 0.0}, {"verified_speedup": math.inf}, {"sbc_passed": 1}):
+        with pytest.raises(ValueError):
+            real_gate.flywheel_fields(res, **bad)
 
 
 def test_a_required_model_that_fails_or_is_unproven_is_not_ok():
@@ -63,7 +98,8 @@ def test_a_required_model_that_fails_or_is_unproven_is_not_ok():
     assert (res["required_passed"], res["required_total"]) == (1, 3)
     assert not res["ok"] and not res["partial"] and res["real_ess_per_cost"] is None
     # The verifier still posts it: k of n tells the Flywheel the trial is not a frontier.
-    assert real_gate.flywheel_fields(res) == {"real_stan_passed": 1, "real_stan_total": 3, "real_gate": "test-gate-v1"}
+    assert real_gate.flywheel_fields(res) == {"real_stan_passed": 1, "real_stan_total": 3, "real_gate": "test-gate-v1",
+                                              "real_models_passed": ["m1"]}
     # A model without a row was not scored. `run` raises before it returns one (the setup tests below).
     unscored = real_gate.summarize(GATE, _rows({"m1": "right", "m2": "right", "m4": "right"}))
     missing = next(p for p in unscored["models"] if p["model"] == "m3")
@@ -257,7 +293,7 @@ def test_a_sampler_that_crashes_on_every_model_is_the_samplers_failure_and_is_po
     assert {p["status"] for p in res["models"]} == {"wrong"} and not res["partial"] and not res["ok"]
     assert all("ZeroDivisionError" in p["reason"] for p in res["models"])
     assert real_gate.flywheel_fields(res) == {"real_stan_passed": 0, "real_stan_total": len(gate["required"]),
-                                              "real_gate": gate["id"]}
+                                              "real_gate": gate["id"], "real_models_passed": []}
 
 
 def test_preflight_builds_and_loads_each_model_with_its_data(monkeypatch, tmp_path):
@@ -316,16 +352,60 @@ def test_cli_gate_prints_the_table_and_the_line_or_one_json_object(monkeypatch, 
     assert "no bridgestan" in capsys.readouterr().err
 
 
-def test_verify_result_posts_the_gate_fields_only_with_a_gate_id(monkeypatch):
+def test_verify_result_posts_the_verifier_owned_verdict(monkeypatch):
     sent: list[tuple] = []
     monkeypatch.setattr(flywheel, "_request_json", lambda method, path, payload=None, **kw: sent.append((method, path, payload)) or {})
-    flywheel.verify_result("A1:r:T1", "vlease_x", True, metrics={"speedup": 1.2}, note="reproduced",
-                           real_stan_passed=4, real_stan_total=4, real_gate="nuts-ref-v1", real_ess_per_cost=0.03)
-    flywheel.verify_result("A1:r:T1", "vlease_x", True, real_stan_passed=3, real_stan_total=4, real_gate="nuts-ref-v1")
-    flywheel.verify_result("A1:r:T1", "vlease_x", False, note="mismatch")
-    assert [s[:2] for s in sent] == [("POST", "/api/verify/A1%3Ar%3AT1/result")] * 3
-    assert sent[0][2] == {"lease_token": "vlease_x", "passed": True, "metrics": {"speedup": 1.2}, "note": "reproduced",
-                          "real_stan_passed": 4, "real_stan_total": 4, "real_gate": "nuts-ref-v1", "real_ess_per_cost": 0.03}
-    assert sent[1][2] == {"lease_token": "vlease_x", "passed": True, "real_stan_passed": 3, "real_stan_total": 4,
-                          "real_gate": "nuts-ref-v1"}
+    models = ["gp_regr", "blr", "garch11", "eight_schools_noncentered"]
+    flywheel.verify_result("O:r:T1", "vlease_x", True, metrics={"worst_z": 0.08}, note="passed",
+                           source_sha256="a" * 64, verified_speedup=1.5, eval_digest="v2fp-abc", panel_version="v2-panel-1",
+                           sbc_passed=True, invariance_passed=True, real_stan_passed=4, real_stan_total=4,
+                           real_gate="v2-real-sbc-v1", real_models_passed=models, real_ess_per_cost=0.03)
+    flywheel.verify_result("O:r:T1", "vlease_x", False, verified_speedup=1.1, sbc_passed=False)
+    flywheel.verify_result("O:r:T1", "vlease_x", False, note="mismatch")
+    assert [s[:2] for s in sent] == [("POST", "/api/verify/O%3Ar%3AT1/result")] * 3
+    assert sent[0][2] == {"lease_token": "vlease_x", "passed": True, "metrics": {"worst_z": 0.08}, "note": "passed",
+                          "source_sha256": "a" * 64, "verified_speedup": 1.5, "eval_digest": "v2fp-abc",
+                          "panel_version": "v2-panel-1", "sbc_passed": True, "invariance_passed": True,
+                          "real_gate": "v2-real-sbc-v1", "real_stan_passed": 4, "real_stan_total": 4,
+                          "real_models_passed": sorted(models), "real_ess_per_cost": 0.03}
+    assert sent[1][2] == {"lease_token": "vlease_x", "passed": False, "verified_speedup": 1.1, "sbc_passed": False}
     assert sent[2][2] == {"lease_token": "vlease_x", "passed": False, "note": "mismatch"}
+    # The gate fields go together, and nothing else is a verdict field.
+    with pytest.raises(ValueError):
+        flywheel.verify_result("O:r:T1", "vlease_x", True, real_gate="v2-real-sbc-v1", real_stan_passed=4)
+    with pytest.raises(TypeError):
+        flywheel.verify_result("O:r:T1", "vlease_x", True, speedup=2.0)
+    # The admin route takes the same verdict.
+    flywheel.verify_node("O:r:T1", verified=True, verified_speedup=2.0, sbc_passed=True)
+    assert sent[-1] == ("POST", "/api/admin/nodes/O%3Ar%3AT1/verify", {"verified": True, "verified_speedup": 2.0, "sbc_passed": True})
+    # An explicit None clears that field on the admin route (JSON null).
+    flywheel.verify_node("O:r:T1", verified=False, eval_digest=None)
+    assert sent[-1][2] == {"verified": False, "eval_digest": None}
+    # Types are strict: a string "false" is never sent as true, and bad numbers are refused.
+    n_sent = len(sent)
+    for bad in ({"sbc_passed": "false"}, {"invariance_passed": 0}, {"verified_speedup": True},
+                {"verified_speedup": "2"}, {"verified_speedup": 0}, {"real_ess_per_cost": float("nan")}):
+        with pytest.raises(ValueError):
+            flywheel.verify_result("O:r:T1", "vlease_x", False, **bad)
+        with pytest.raises(ValueError):
+            flywheel.verify_node("O:r:T1", **bad)
+    with pytest.raises(ValueError):
+        flywheel.verify_result("O:r:T1", "vlease_x", True, real_gate="v2-real-sbc-v1", real_stan_passed=True,
+                               real_stan_total=4, real_models_passed=models)
+    assert len(sent) == n_sent
+
+
+def test_a_trial_post_never_carries_a_verifier_owned_field():
+    """An author posts only its claim (claimed_speedup): the Flywheel refuses verdict fields from authors."""
+    row = {"trial_id": "T0002", "lane": "C2", "decision": "keep", "speedup": 1.4, "yardstick": "v2-real-sbc-v1",
+           "verified_speedup": 9.0, "sbc_passed": True, "real_gate": "v2-real-sbc-v1"}
+    body = flywheel.trial_payload(row, run_id="r")
+    assert body["claimed_speedup"] == 1.4 and body["yardstick"] == "v2-real-sbc-v1" and body["lane"] == "C2"
+    assert "speedup" not in body
+    assert not set(body) & set(flywheel.VERIFIER_OWNED_FIELDS)
+    # An explicit claim wins; no yardstick (exploratory) or a bad number posts no claim.
+    assert flywheel.trial_payload({**row, "claimed_speedup": 1.6}, run_id="r")["claimed_speedup"] == 1.6
+    for bad in ({"yardstick": None}, {"speedup": 0}, {"speedup": float("nan")}, {"speedup": True}):
+        assert flywheel.trial_payload({**row, **bad}, run_id="r")["claimed_speedup"] is None
+    # The default lane is the open-inference lane O.
+    assert flywheel.trial_payload({"trial_id": "T1"}, run_id="r")["lane"] == "O"

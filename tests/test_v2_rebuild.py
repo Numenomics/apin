@@ -273,12 +273,19 @@ def test_verify_flywheel_deploy_canary():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    gate = {"id": "nuts-ref-v1", "required": ["blr", "eight_schools_noncentered", "gp_regr", "garch11"]}
+    gate = {"id": "v2-real-sbc-v1", "yardstick": "v2-real-sbc-v1", "required": ["blr", "eight_schools_noncentered", "gp_regr", "garch11"],
+            "lanes": ["O", "C1", "C2", "C3", "S"], "algo_lanes": ["O", "C1", "C2", "C3"],
+            "sbc_required": True, "c2_invariance_required": True}
+    models = sorted(gate["required"])
+    health_ok = {"ok": True, "real_gate": "v2-real-sbc-v1", "real_gate_required": 4, "verifier_owned_scoring": True,
+                 "v2_lanes": ["O", "C1", "C2", "C3", "S"]}
+    verdict = {"verified_speedup": 1.4, "real_gate": "v2-real-sbc-v1", "real_stan_passed": 4, "real_stan_total": 4,
+               "real_models_passed": models, "sbc_passed": 1, "invariance_passed": None}
 
-    # Stale production simulation (missing real_gate + ungated 292x A0 node)
+    # Stale production simulation (a v1 Worker: no v2 release, an ungated 292x A0 node)
     def stale_fetch(url: str) -> str:
         if url.endswith("/api/health"):
-            return json.dumps({"ok": True, "nodes": 1113, "active_claims": 0, "lanes": ["A0"]})
+            return json.dumps({"ok": True, "real_gate": "nuts-ref-v1", "real_gate_required": 4, "lanes": ["A0"]})
         if url.endswith("/api/frontier"):
             return json.dumps({"frontier": {"A0": {"id": "A0:x:T1", "speedup": 292.0, "real_gate": None, "real_stan_passed": None, "real_stan_total": None}}})
         raise RuntimeError("404")
@@ -286,25 +293,44 @@ def test_verify_flywheel_deploy_canary():
     ok, probs = mod.check_deployment("https://mock.local", gate=gate, fetcher=stale_fetch)
     assert not ok
     assert any("real_gate" in p for p in probs)
+    assert any("verifier_owned_scoring" in p for p in probs) and any("v2_lanes" in p for p in probs)
     assert any("ungated frontier node" in p for p in probs)
 
-    # Healthy deployment simulation
-    def ok_fetch(url: str) -> str:
-        if url.endswith("/api/health"):
-            return json.dumps({"ok": True, "real_gate": "nuts-ref-v1", "real_gate_required": 4})
-        if url.endswith("/api/frontier"):
-            return json.dumps({
-                "real_gate": "nuts-ref-v1",
-                "frontier": {
-                    "A1": {"id": "A1:ok:T1", "speedup": 1.4, "real_gate": "nuts-ref-v1", "real_stan_passed": 4, "real_stan_total": 4}
-                },
-            })
-        if url.endswith("/join.txt"):
-            return (ROOT / "join.txt").read_text(encoding="utf-8")
-        raise RuntimeError("404")
+    def fetch_with(frontier: dict, health: dict = health_ok, chart_status: int = 200, chart_yardstick: str | None = "v2-real-sbc-v1"):
+        def fetch(url: str) -> str:
+            if url.endswith("/api/health"):
+                return json.dumps(health)
+            if url.endswith("/api/frontier"):
+                return json.dumps({"real_gate": "v2-real-sbc-v1", "frontier": frontier})
+            if "/chart" in url:
+                if chart_status != 200:
+                    raise RuntimeError(f"HTTP {chart_status}")
+                return json.dumps({"yardstick": chart_yardstick, "posterior_frontier": True, "points": []})
+            if url.endswith("/join.txt"):
+                return (ROOT / "join.txt").read_text(encoding="utf-8")
+            raise RuntimeError("404")
+        return fetch
 
-    ok2, probs2 = mod.check_deployment("https://mock.local", gate=gate, fetcher=ok_fetch)
+    # Healthy deployment simulation
+    good = {"O": {"id": "O:ok:T1", **verdict}, "C2": {"id": "C2:ok:T1", **verdict, "invariance_passed": 1}}
+    ok2, probs2 = mod.check_deployment("https://mock.local", gate=gate, fetcher=fetch_with(good))
     assert ok2, probs2
+
+    # A frontier node without SBC, a C2 node without invariance, a missing model or no verified score is drift.
+    for lane, bad in (("O", {"sbc_passed": 0}), ("C2", {"invariance_passed": None}),
+                      ("O", {"real_models_passed": models[:3]}), ("O", {"verified_speedup": None}),
+                      ("S", {})):
+        ok3, probs3 = mod.check_deployment("https://mock.local", gate=gate,
+                                           fetcher=fetch_with({lane: {"id": f"{lane}:x:T1", **verdict, **bad}}))
+        assert not ok3 and any("ungated frontier node" in p for p in probs3), (lane, bad)
+    ok4, probs4 = mod.check_deployment("https://mock.local", gate=gate,
+                                       fetcher=fetch_with(good, {**health_ok, "verifier_owned_scoring": False}))
+    assert not ok4 and any("verifier_owned_scoring" in p for p in probs4)
+    # A Worker deployed without migration 0007: health and an empty frontier look right, the chart does not.
+    ok5, probs5 = mod.check_deployment("https://mock.local", gate=gate, fetcher=fetch_with({}, chart_status=500))
+    assert not ok5 and any("0007" in p for p in probs5)
+    ok6, probs6 = mod.check_deployment("https://mock.local", gate=gate, fetcher=fetch_with({}, chart_yardstick=None))
+    assert not ok6 and any("yardstick" in p for p in probs6)
 
 
 def test_fast_screen_runs_on_hmc_example():

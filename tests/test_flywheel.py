@@ -309,27 +309,34 @@ def test_seed_from_apin_generates_valid_sql(tmp_path: Path) -> None:
     assert conn.execute("SELECT lane, run_id, trials, kept, archived FROM run_stats").fetchall() == [
         ("A1", "glm53_a1_1h", 3, 2, 1)
     ]
-    # seed.sql ends with migration 0006's backfill: only T0002 was graded, but its seeded real-Stan
-    # score carries no gate id (real_gate), so the lane has no frontier step until a verifier runs
-    # the real-posterior gate. The lane counters agree.
-    flags = conn.execute("SELECT id, yardstick IS NOT NULL, frontier_step, speedup FROM nodes ORDER BY id").fetchall()
+    # seed.sql ends with migration 0007's backfill. The ledger's speed-up is only the author's claim
+    # (claimed_speedup), lane A1 is retired in v2 and its yardstick is not the release's, and the
+    # seeded real-Stan score carries no gate id: no frontier step anywhere.
+    flags = conn.execute(
+        "SELECT id, yardstick IS NOT NULL, frontier_step, claimed_speedup, verified_speedup FROM nodes ORDER BY id"
+    ).fetchall()
     assert flags == [
-        ("A1:glm53_a1_1h:T0001", 0, 0, None),
-        ("A1:glm53_a1_1h:T0002", 1, 0, 1.27),
-        ("A1:glm53_a1_1h:T0003", 0, 0, None),
+        ("A1:glm53_a1_1h:T0001", 0, 0, None, None),
+        ("A1:glm53_a1_1h:T0002", 1, 0, 1.27, None),
+        ("A1:glm53_a1_1h:T0003", 0, 0, None, None),
     ]
     assert conn.execute("SELECT real_gate FROM nodes WHERE real_gate IS NOT NULL").fetchall() == []
-    assert conn.execute("SELECT standard, steps, yardstick IS NOT NULL FROM lane_stats WHERE lane = 'A1'").fetchone() == (1, 0, 1)
-    # Once T0002 carries a passing result under the current gate, the same backfill makes it the step.
-    # All of fewer models than the gate requires (3 of 3) is not a pass.
+    assert conn.execute("SELECT standard, steps, yardstick FROM lane_stats WHERE lane = 'A1'").fetchone() == (0, 0, None)
+    # On a v2 posterior lane, with an independent verifier's passing verdict under the current
+    # gate (every required model, SBC), the same backfill makes it the step. One model short is not.
     gate = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())
-    for n, steps in ((len(gate["required"]) - 1, []), (len(gate["required"]), [("A1:glm53_a1_1h:T0002",)])):
-        conn.execute("UPDATE nodes SET real_gate = ?, real_stan_passed = ?, real_stan_total = ? WHERE id = 'A1:glm53_a1_1h:T0002'",
-                     (gate["id"], n, n))
+    required = sorted(gate["required"])
+    for models, steps in ((required[:-1], []), (required, [("A1:glm53_a1_1h:T0002",)])):
+        conn.execute(
+            "UPDATE nodes SET lane = 'O', yardstick = ?, state = 'replicated', verified_speedup = 1.27, real_gate = ?,"
+            " real_stan_passed = ?, real_stan_total = ?, real_models_passed = ?, sbc_passed = 1, real_gate_by = 'verifier',"
+            " eval_digest = 'v2fp-0123456789abcdef', panel_version = 'v2-panel-1'"
+            " WHERE id = 'A1:glm53_a1_1h:T0002'",
+            (gate["yardstick"], gate["id"], len(models), len(required), json.dumps(models, separators=(",", ":"))),
+        )
         conn.executescript(seed_mod.flag_backfill_sql())
         assert conn.execute("SELECT id FROM nodes WHERE frontier_step = 1").fetchall() == steps
-    assert conn.execute("SELECT id FROM nodes WHERE frontier_step = 1").fetchall() == [("A1:glm53_a1_1h:T0002",)]
-    assert conn.execute("SELECT standard, steps FROM lane_stats WHERE lane = 'A1'").fetchone() == (1, 1)
+    assert conn.execute("SELECT standard, steps, yardstick FROM lane_stats WHERE lane = 'O'").fetchone() == (1, 1, gate["yardstick"])
     assert seed_mod.flag_backfill_sql() in seed_sql
     conn.close()
 
@@ -351,40 +358,37 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
     conn.executescript((REPO_ROOT / "flywheel" / "schema.sql").read_text(encoding="utf-8"))
     for mig in sorted((REPO_ROOT / "flywheel" / "migrations").glob("*.sql")):
         conn.executescript(mig.read_text(encoding="utf-8"))
-    # Trials written straight into the table: no step flag set. All but A1:r:T6 passed the
-    # current real-posterior gate; T6 has a full score under an older gate id, so it is no step.
-    gate_id = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())["id"]
+    # Trials written straight into the table: no step flag set. Each O trial with a speed-up carries
+    # a verifier's passing verdict under the current gate, except O:r:T6 (an older gate id) and
+    # O:r:T7 (SBC failed). The walk starts at Stan NUTS (1.0): a step needs 1.20x the bar.
+    # Lane S and the retired lane A1 never have steps.
+    gate = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())
+    y, gid, models = gate["yardstick"], gate["id"], json.dumps(sorted(gate["required"]), separators=(",", ":"))
     rows = [
-        ("A1:r:T1", "A1", "keep", 1.0, "y", "2026-01-01T00:01:00Z", gate_id),
-        ("A1:r:T2", "A1", "keep", 1.18, "y", "2026-01-01T00:02:00Z", gate_id),
-        ("A1:r:T3", "A1", "keep", 1.2, "y", "2026-01-01T00:03:00Z", gate_id),
-        ("A1:r:T4", "A1", "keep", 9.0, None, "2026-01-01T00:04:00Z", gate_id),
-        ("A1:r:T5", "A1", "keep", None, "y", "2026-01-01T00:05:00Z", gate_id),
-        ("A1:r:T6", "A1", "keep", 2.0, "y", "2026-01-01T00:06:00Z", "older-gate"),
-        ("S1:r:T1", "S1", "discard_tier1", 5.0, "y", "2026-01-01T00:01:00Z", gate_id),
-        ("S1:r:T2", "S1", "keep_simpler", 2.0, "y", "2026-01-01T00:02:00Z", gate_id),
+        ("O:r:T1", "O", 1.0, y, "2026-01-01T00:01:00Z", gid, 1),
+        ("O:r:T2", "O", 1.2, y, "2026-01-01T00:02:00Z", gid, 1),
+        ("O:r:T3", "O", 1.43, y, "2026-01-01T00:03:00Z", gid, 1),
+        ("O:r:T4", "O", 9.0, None, "2026-01-01T00:04:00Z", gid, 1),
+        ("O:r:T5", "O", None, y, "2026-01-01T00:05:00Z", gid, 1),
+        ("O:r:T6", "O", 2.0, y, "2026-01-01T00:06:00Z", "older-gate", 1),
+        ("O:r:T7", "O", 2.0, y, "2026-01-01T00:07:00Z", gid, 0),
+        ("O:r:T8", "O", 1.44, y, "2026-01-01T00:08:00Z", gid, 1),
+        ("S:r:T1", "S", 5.0, y, "2026-01-01T00:01:00Z", gid, 1),
+        ("A1:r:T1", "A1", 5.0, y, "2026-01-01T00:01:00Z", gid, 1),
     ]
     conn.executemany(
-        "INSERT INTO nodes (id, lane, run_id, decision, speedup, yardstick, created_at, real_gate, real_stan_passed, real_stan_total)"
-        " VALUES (?, ?, 'r', ?, ?, ?, ?, ?, 4, 4)",
+        "INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, yardstick, created_at, real_gate, real_stan_passed,"
+        " real_stan_total, real_models_passed, sbc_passed, state, real_gate_by, eval_digest, panel_version)"
+        f" VALUES (?, ?, 'r', 'keep', ?, ?, ?, ?, 4, 4, '{models}', ?, 'replicated', 'verifier', 'v2fp-0', 'v2-panel-1')",
         rows,
     )
     assert conn.execute("SELECT SUM(frontier_step) FROM nodes").fetchone() == (0,)
     for _ in range(2):
         conn.executescript(sql)
-        flags = conn.execute("SELECT id, yardstick IS NOT NULL, frontier_step FROM nodes ORDER BY id").fetchall()
-        assert flags == [
-            ("A1:r:T1", 1, 1),
-            ("A1:r:T2", 1, 0),
-            ("A1:r:T3", 1, 1),
-            ("A1:r:T4", 0, 0),
-            ("A1:r:T5", 1, 0),
-            ("A1:r:T6", 1, 0),
-            ("S1:r:T1", 1, 0),
-            ("S1:r:T2", 1, 1),
-        ]
-        stats = conn.execute("SELECT lane, standard, steps, steps_dirty FROM lane_stats ORDER BY lane").fetchall()
-        assert stats == [("A1", 5, 2, 0), ("S1", 2, 1, 0)]
+        steps = [r[0] for r in conn.execute("SELECT id FROM nodes WHERE frontier_step = 1 ORDER BY id")]
+        assert steps == ["O:r:T2", "O:r:T8"]
+        stats = conn.execute("SELECT lane, yardstick, standard, steps, steps_dirty FROM lane_stats WHERE lane IN ('A1', 'O', 'S') ORDER BY lane").fetchall()
+        assert stats == [("A1", None, 0, 0, 0), ("O", y, 7, 2, 0), ("S", None, 0, 0, 0)]
     conn.close()
 
 
@@ -426,7 +430,9 @@ def test_token_only_defaults_to_public_url_and_post_trial_row(monkeypatch: pytes
     assert calls[0]["body"]["id"] == "A4:r1:T0002"
     assert calls[0]["body"]["parent_id"] == "A4:r1:T0001"
     assert calls[0]["body"]["verified"] == 0
-    assert calls[0]["body"]["speedup"] == 1.27 and calls[0]["body"]["yardstick"] == "A4-0123456789ab"
+    # The ledger's speed-up is posted as the author's claim; only a verifier posts verified_speedup.
+    assert calls[0]["body"]["claimed_speedup"] == 1.27 and calls[0]["body"]["yardstick"] == "A4-0123456789ab"
+    assert "speedup" not in calls[0]["body"] and "verified_speedup" not in calls[0]["body"]
     assert calls[0]["body"]["soft_min_eff"] == 0.0008
 
 

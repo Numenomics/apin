@@ -1,5 +1,7 @@
-/* Autoresearch page: one lane at a time. The chart shows every graded trial of the lane by
-   its speed-up over the lane's starting code, and the best speed-up so far as a stepped line.
+/* Autoresearch page: one lane at a time. The chart shows every trial of the lane by its
+   verified speed-up over Stan NUTS (the official score, posted by an independent verifier), and
+   the lane's frontier steps as a stepped line. A trial without a verdict is pending verification:
+   it sits on the bottom row, and the author's own claim is never drawn as a score.
    All data comes from apin.api in bounded pages. */
 (function () {
   "use strict";
@@ -25,7 +27,9 @@
   const who = (n) => n.author || n.agent_model || "unknown";
   /* A contributor who registered without an invite is marked until a maintainer promotes them. */
   const byline = (n) => esc(who(n)) + (n.author_tier === "provisional" ? ' <span class="tag" title="Registered without an invite and not yet promoted by a maintainer">new</span>' : "");
-  const scored = (p) => isNum(p.speedup) && p.speedup > 0;
+  /* The official score: the verified speed-up, or null while verification is pending. */
+  const val = (p) => (isNum(p.verified_speedup) && Number(p.verified_speedup) > 0 ? Number(p.verified_speedup) : null);
+  const scored = (p) => val(p) !== null;
   const hashValue = (name) => {
     const raw = (location.hash.match(new RegExp("^#" + name + "=(.+)$")) || [])[1];
     try {
@@ -47,7 +51,7 @@
 
   function lanes() {
     const withTrials = new Set(state.overview.lanes.map((l) => l.lane));
-    const known = apin.LANES.filter((l) => l.kind === "algorithm" || withTrials.has(l.id));
+    const known = apin.LANES.filter((l) => l.kind === "posterior" || withTrials.has(l.id));
     const extra = [...withTrials].filter((id) => !apin.LANES.some((l) => l.id === id)).sort();
     return known.concat(extra.map((id) => ({ id, name: "" })));
   }
@@ -108,12 +112,14 @@
     $("#prompt").innerHTML = cmd(apin.lanePrompt(laneOf(state.lane)), { prose: true });
 
     if (!best) {
-      $("#best").innerHTML = `<p class="caption">${state.chart.loading ? "Loading." : state.chart.failed ? "Could not load this lane." : "No trial has passed the real-posterior gate yet. A kept trial counts once an independent verifier has run the gate on it."}</p>`;
+      const posterior = apin.POSTERIOR_LANES.includes(state.lane);
+      $("#best").innerHTML = `<p class="caption">${state.chart.loading ? "Loading." : state.chart.failed ? "Could not load this lane." : !posterior ? "This lane has no posterior frontier: engine work is measured in its own units." : "No frontier step yet. A trial counts once an independent verifier posts a verified speed-up of at least 1.20× Stan NUTS and it passed the 0.1-SD bench gate at this budget on every required model, with fresh-data SBC" + (state.lane === "C2" ? " and exact-draw invariance" : "") + "."}</p>`;
     } else {
-      const n = (isNum(summary.steps) ? summary.steps : steps.length) - 1;
-      const gain = n > 0 ? `${n} ${n === 1 ? "improvement" : "improvements"}` : "No improvement yet";
+      /* Every step, the first one included, beat its bar (Stan NUTS, then the latest step) by 20%. */
+      const n = isNum(summary.steps) ? summary.steps : steps.length;
+      const gain = `${n} ${n === 1 ? "frontier step" : "frontier steps"}`;
       $("#best").innerHTML =
-        `<div class="value">${fmt.speedup(best.speedup)}</div><div class="over">over the starting code, and passed the real-posterior gate</div>` +
+        `<div class="value">${fmt.speedup(val(best))}</div><div class="over">verified, over Stan NUTS. It passed the 0.1-SD bench gate at this budget</div>` +
         `<div class="who"><button type="button" data-node="${esc(best.id)}">${esc(best.trial_id || best.id)} by ${esc(who(best))}</button>` +
         `${best.agent_model && best.agent_model !== best.author ? `, ${esc(best.agent_model)}` : ""}<br>${esc(fmt.day(best.created_at))}. ${esc(gain)}.</div>`;
     }
@@ -126,10 +132,10 @@
       /* A contributor is ranked by the best trial of theirs that was the lane's best when
          posted. A result inside the 20% margin of the best is not one, so no contributor can
          show a number above the lane's best. */
-      if (p.step && (!a.best || p.speedup > a.best.speedup)) a.best = p;
+      if (p.step && (!a.best || val(p) > val(a.best))) a.best = p;
       agents.set(a.name, a);
     }
-    const ranked = [...agents.values()].sort((a, b) => (b.best ? b.best.speedup : 0) - (a.best ? a.best.speedup : 0) || b.trials - a.trials);
+    const ranked = [...agents.values()].sort((a, b) => (b.best ? val(b.best) : 0) - (a.best ? val(a.best) : 0) || b.trials - a.trials);
     $("#ranks").innerHTML = ranked.length
       ? ranked
           .slice(0, 12)
@@ -138,7 +144,7 @@
               `<li><span class="n">${i + 1}</span><span class="name"><i style="background:${colors.get(a.name) || "var(--lane-none)"}"></i>` +
               (a.best ? `<button type="button" data-node="${esc(a.best.id)}">${esc(a.name)}</button>` : esc(a.name)) +
               `<span class="sub">${a.model && a.model !== a.name ? esc(a.model) + ", " : ""}${fmt.int(a.trials)} ${a.trials === 1 ? "trial" : "trials"}</span></span>` +
-              `<span class="val">${a.best ? fmt.speedup(a.best.speedup) : "—"}</span></li>`
+              `<span class="val">${a.best ? fmt.speedup(val(a.best)) : "—"}</span></li>`
           )
           .join("")
       : `<li><span></span><span class="sub">${state.chart.loading ? "Loading." : "Nobody has posted here yet."}</span><span></span></li>`;
@@ -151,7 +157,9 @@
     const mark = (c) => `<svg viewBox="-8 -8 16 16" aria-hidden="true"><circle r="4.4" fill="${c}"/></svg>`;
     $("#legend").innerHTML =
       [...colors].map(([name, c]) => `<span>${mark(c)}${esc(name)}</span>`).join("") +
-      (pts.length ? `<span><svg viewBox="-8 -8 16 16" aria-hidden="true"><circle r="2.6" fill="var(--ink-3)" fill-opacity="0.5"/></svg>not an improvement</span>` : "");
+      (pts.length ? `<span><svg viewBox="-8 -8 16 16" aria-hidden="true"><circle r="2.6" fill="var(--ink-3)" fill-opacity="0.5"/></svg>verified, not a step</span>` +
+        `<span><svg viewBox="-8 -8 16 16" aria-hidden="true"><path d="M0 -4V4" stroke="var(--ink-3)" stroke-width="1.6"/></svg>pending verification</span>` +
+        `<span><svg viewBox="-8 -8 16 16" aria-hidden="true"><path d="M0 -4V4" stroke="var(--bad-mark)" stroke-width="1.6"/></svg>failed verification</span>` : "");
   }
 
   function renderReading() {
@@ -161,8 +169,12 @@
     const parts = [];
     if (c.failed) parts.push("Could not load every trial of this lane. Reload the page to try again.");
     if (n) parts.push(`${fmt.int(n)} ${n === 1 ? "trial" : "trials"}.`);
-    if (n) parts.push("Speed-up is a sampler's efficiency divided by that of the lane's starting code, scored on eight repeats with fixed seeds. A difference under 20% is noise.");
-    if (!c.loading && !c.failed && all > n) parts.push(`${fmt.int(all - n)} more ${all - n === 1 ? "was" : "were"} not graded and ${all - n === 1 ? "is" : "are"} in the list below.`);
+    const pending = c.points.filter((p) => !scored(p) && !p.verdict).length;
+    const failedRuns = c.points.filter((p) => !scored(p) && p.verdict).length;
+    if (n) parts.push("The score is the verified speed-up over Stan NUTS: an independent verifier's efficiency ratio on the release panel. A trial's own claimed speed-up is only a hint for the verification queue. A difference under 20% is noise.");
+    if (pending) parts.push(`${fmt.int(pending)} ${pending === 1 ? "trial is" : "trials are"} pending verification (grey ticks on the bottom row).`);
+    if (failedRuns) parts.push(`${fmt.int(failedRuns)} failed verification without a score (red ticks).`);
+    if (!c.loading && !c.failed && all > n) parts.push(`${fmt.int(all - n)} more ${all - n === 1 ? "was" : "were"} exploratory and ${all - n === 1 ? "is" : "are"} in the list below.`);
     $("#reading").textContent = parts.join(" ");
   }
 
@@ -213,12 +225,12 @@
     let high = 1e-9;
     for (const p of pts) {
       if (!scored(p)) continue;
-      if (p.speedup < low) low = p.speedup;
-      if (p.speedup > high) high = p.speedup;
+      if (val(p) < low) low = val(p);
+      if (val(p) > high) high = val(p);
     }
-    if (low === Infinity) low = high = 1; // every trial failed its checks
-    const best = steps.length ? steps[steps.length - 1].speedup : high;
-    const first = steps.length ? steps[0].speedup : best;
+    if (low === Infinity) low = high = 1; // no verdict yet
+    const best = steps.length ? val(steps[steps.length - 1]) : high;
+    const first = steps.length ? Math.min(val(steps[0]), 1) : Math.min(best, 1);
     /* The axis follows the line: a trial far below the start or far above the best sits at the edge. */
     const lo = Math.max(Math.min(low, first), first / 8) / 1.2;
     const hi = Math.min(Math.max(high, best), best * 3) * 1.25;
@@ -238,21 +250,21 @@
     }
     if (lo <= 1 && hi >= 1) {
       el.appendChild(svg("line", { class: "ref", x1: pad.l, x2: W - pad.r, y1: sy(1), y2: sy(1) }));
-      el.appendChild(svg("text", { class: "ref-label", x: W - pad.r - 6, y: sy(1) - 6, "text-anchor": "end" }, "the starting code"));
+      el.appendChild(svg("text", { class: "ref-label", x: W - pad.r - 6, y: sy(1) - 6, "text-anchor": "end" }, "Stan NUTS"));
     }
     el.appendChild(svg("line", { class: "axis", x1: pad.l, x2: W - pad.r, y1: H - pad.b, y2: H - pad.b }));
     const want = n / (W < 620 ? 4 : 8);
     const every = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000].find((v) => v >= want) || 100000;
     for (let i = 0; i < n; i += every) el.appendChild(svg("text", { x: sx(i), y: H - pad.b + 17, "text-anchor": "middle" }, "#" + i));
     el.appendChild(svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, "Trial, in the order posted"));
-    el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, "Speed-up over the starting code, log scale"));
+    el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, "Verified speed-up over Stan NUTS, log scale"));
 
     const colors = agentColors(pts);
     const picked = state.agent;
     state.geom = { n, W, pad, sx, sy, floor };
 
-    /* Every trial that did not set a new best is one dot on the canvas, or a tick on the
-       bottom row when it has no score. A canvas keeps a lane of many thousand trials fast. */
+    /* Every trial that is not a step is one dot on the canvas, or a tick on the bottom row
+       while it has no verified score (pending verification). A canvas keeps a lane of many thousand trials fast. */
     const css = getComputedStyle(document.documentElement);
     const token = (v) => css.getPropertyValue((String(v).match(/--[\w-]+/) || ["--ink"])[0]).trim() || css.getPropertyValue("--ink").trim();
     const drawDots = (keep, color, alpha, r) => {
@@ -266,19 +278,23 @@
         const p = pts[i];
         if (p.step || !keep(p) || !scored(p)) continue;
         const x = sx(i);
-        const y = sy(p.speedup);
+        const y = sy(val(p));
         ctx.moveTo(x + r, y);
         ctx.arc(x, y, r, 0, 2 * Math.PI);
       }
       ctx.fill();
-      ctx.beginPath();
-      for (let i = 0; i < n; i += 1) {
-        const p = pts[i];
-        if (p.step || !keep(p) || scored(p)) continue;
-        ctx.moveTo(sx(i), floor - 6);
-        ctx.lineTo(sx(i), floor);
+      /* Bottom row: pending verification in the dot colour, failed verification without a score in red. */
+      for (const failedRun of [false, true]) {
+        ctx.strokeStyle = failedRun ? token("--bad-mark") : color;
+        ctx.beginPath();
+        for (let i = 0; i < n; i += 1) {
+          const p = pts[i];
+          if (p.step || !keep(p) || scored(p) || Boolean(p.verdict) !== failedRun) continue;
+          ctx.moveTo(sx(i), floor - 6);
+          ctx.lineTo(sx(i), floor);
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
     };
     drawDots((p) => !picked || who(p) !== picked, token("--ink-3"), picked ? 0.14 : 0.34, 2.6);
     if (picked) drawDots((p) => who(p) === picked, token(colors.get(picked) || "--ink"), 0.9, 3.4);
@@ -289,7 +305,7 @@
       let d = "";
       steps.forEach((p, k) => {
         const x = sx(idx.get(p.id));
-        const y = sy(p.speedup);
+        const y = sy(val(p));
         d += k ? `H${x.toFixed(1)}V${y.toFixed(1)}` : `M${x.toFixed(1)} ${y.toFixed(1)}`;
       });
       d += `H${(W - pad.r).toFixed(1)}`;
@@ -302,10 +318,10 @@
       steps.forEach((p, k) => {
         const i = idx.get(p.id);
         const x = sx(i);
-        const y = sy(p.speedup);
+        const y = sy(val(p));
         const color = colors.get(who(p)) || "var(--lane-none)";
         const faded = picked && who(p) !== picked;
-        const g = svg("g", { class: "dot", "data-i": i, "data-node": p.id, tabindex: 0, role: "button", "aria-label": `${p.trial_id || p.id} by ${who(p)}: speed-up ${fmt.speedup(p.speedup)}. ${clip(headline(p), 120)}` });
+        const g = svg("g", { class: "dot", "data-i": i, "data-node": p.id, tabindex: 0, role: "button", "aria-label": `${p.trial_id || p.id} by ${who(p)}: verified speed-up ${fmt.speedup(val(p))}, a frontier step. ${clip(headline(p), 120)}` });
         g.appendChild(svg("circle", { cx: x, cy: y, r: 11, fill: color, "fill-opacity": faded ? 0.05 : 0.16 }));
         g.appendChild(svg("circle", { class: "mark", cx: x, cy: y, r: 5, fill: color, "fill-opacity": faded ? 0.3 : 1, stroke: "var(--paper)", "stroke-width": 1 }));
         el.appendChild(g);
@@ -314,7 +330,7 @@
         const chars = Math.floor(Math.min(room, 190) / 5.9);
         if (chars < 8) return;
         lastLabel = x;
-        const text = svg("text", { class: "label", x: x + 7, y: y - 9, transform: `rotate(${angle} ${(x + 7).toFixed(1)} ${(y - 9).toFixed(1)})` }, k === 0 ? "start" : clip(headline(p), chars));
+        const text = svg("text", { class: "label", x: x + 7, y: y - 9, transform: `rotate(${angle} ${(x + 7).toFixed(1)} ${(y - 9).toFixed(1)})` }, clip(headline(p), chars));
         el.appendChild(text);
       });
     }
@@ -323,7 +339,8 @@
   function pointTip(p) {
     return (
       `<b>${esc(p.trial_id || p.id)}</b> · ${esc(decision(p).label)} · ${esc(who(p))}<br>` +
-      `<span class="k">Speed-up</span> ${scored(p) ? fmt.speedup(p.speedup) : "none, it failed a check"}${p.step ? " · best when posted" : ""}<br>` +
+      `<span class="k">Verified speed-up</span> ${scored(p) ? fmt.speedup(val(p)) : p.verdict ? "none, verification failed" : "pending verification"}${p.step ? " · frontier step" : ""}<br>` +
+      (isNum(p.claimed_speedup) ? `<span class="k">Claimed by the author</span> ${fmt.speedup(p.claimed_speedup)} (not official)<br>` : "") +
       esc(clip(headline(p), 150))
     );
   }
@@ -346,7 +363,7 @@
       const p = pts[i];
       if (!p || p.step) continue;
       const dx = g.sx(i) - x;
-      const dy = (scored(p) ? g.sy(p.speedup) : g.floor - 3) - y;
+      const dy = (scored(p) ? g.sy(val(p)) : g.floor - 3) - y;
       if (dx * dx + dy * dy < nearest) {
         nearest = dx * dx + dy * dy;
         found = i;
@@ -420,13 +437,17 @@
     const total = count !== null && count >= shown ? fmt.int(count) : fmt.int(shown) + (l.next !== null ? " or more" : "");
     const among = window ? ` among the newest ${fmt.int(window)}` : "";
     if (l.kind === "note") return `${total} ${q ? "matching notes" : "notes"}${among}.`;
-    if (q) return `${total} matching ${step ? "trials that were the best when posted" : "trials"}${among}, newest first.`;
+    if (q) return `${total} matching ${step ? "frontier steps" : "trials"}${among}, newest first.`;
     if (!step) return `${total} trials, newest first.`;
-    /* Each lane's first kept trial starts its line. It is in this list but is not an improvement. */
-    const starts = state.overview.lanes.filter((x) => (!lane || x.lane === lane) && x.steps > 0).length;
-    if (count === null || count < starts) return `${total} trials that were the best when posted, newest first.`;
-    const n = count - starts;
-    return `${fmt.int(n)} ${n === 1 ? "improvement" : "improvements"} and ${starts} starting ${starts === 1 ? "trial" : "trials"}, newest first.`;
+    /* Every step, the first one included, beat the bar before it (Stan NUTS, then the latest step) by 20%. */
+    return `${total} frontier ${count === 1 ? "step" : "steps"}, newest first.`;
+  }
+
+  /* The official score in the trial list: the verified speed-up, or the state of its verification. */
+  function scoreCell(r) {
+    const sc = apin.score(r);
+    if (sc.kind === "verified") return esc(sc.label);
+    return `<span class="status ${sc.kind === "failed" ? "bad" : "mute"}">${esc(sc.label)}</span>`;
   }
 
   function renderList(info) {
@@ -452,14 +473,14 @@
       return;
     }
     $("#list").innerHTML =
-      "<thead><tr><th>Lane</th><th>Trial</th><th>By</th><th>Outcome</th><th class='num'>Speed-up</th><th>Hypothesis</th><th>Posted</th></tr></thead><tbody>" +
+      "<thead><tr><th>Lane</th><th>Trial</th><th>By</th><th>Outcome</th><th class='num'>Verified speed-up</th><th>Hypothesis</th><th>Posted</th></tr></thead><tbody>" +
       l.rows
         .map(
           (r) =>
             `<tr class="clickable${r.id === state.selected ? " is-selected" : ""}" data-node="${esc(r.id)}" tabindex="0"><td>${apin.laneTag(r.lane)}</td>` +
             `<td><code>${esc(r.run_id)}</code> ${esc(r.trial_id || "")}</td><td>${byline(r)}</td>` +
-            `<td>${r.frontier_step ? '<span class="mark-step" title="The best in its lane when it was posted"></span>' : ""}${apin.decisionMark(r.decision, r.lane)}</td>` +
-            `<td class="num">${fmt.speedup(r.speedup)}</td><td class="wrap-cell">${esc(clip(headline(r), 200))}</td><td>${esc(fmt.day(r.created_at))}</td></tr>`
+            `<td>${r.frontier_step ? '<span class="mark-step" title="A frontier step of its lane"></span>' : ""}${apin.decisionMark(r.decision, r.lane)}</td>` +
+            `<td class="num">${scoreCell(r)}</td><td class="wrap-cell">${esc(clip(headline(r), 200))}</td><td>${esc(fmt.day(r.created_at))}</td></tr>`
         )
         .join("") +
       "</tbody>";
@@ -483,13 +504,21 @@
 
     const m = n.metrics || {};
     const pair = (k, v) => `<div><span>${esc(k)}</span><b>${esc(v)}</b></div>`;
+    const sc = apin.score(n);
+    const yes = (v) => (v === 1 || v === true ? "passed" : v === 0 || v === false ? "failed" : "not run");
+    const models = Array.isArray(n.real_models_passed) ? n.real_models_passed.join(", ") : "";
     const facts = [
-      pair("Speed-up over the starting code", fmt.speedup(n.speedup)),
+      pair("Verified speed-up over Stan NUTS", sc.label),
+      pair("Claimed by the author (not official)", fmt.speedup(n.claimed_speedup)),
+      pair("Verified by", n.real_gate_by || "—"),
+      pair("Fresh-data SBC", yes(n.sbc_passed)),
+      ...(n.lane === "C2" ? [pair("Exact-draw invariance", yes(n.invariance_passed))] : []),
+      pair("Evaluation", n.eval_digest ? `${n.eval_digest}${n.panel_version ? ` on ${n.panel_version}` : ""}` : "—"),
       pair("Efficiency", fmt.eff(n.soft_min_eff)),
       pair("Against the best of its run", fmt.times(n.ratio_vs_incumbent, 3)),
       pair("Short budget", fmt.eff(n.short_horizon_eff)),
       pair("Long budget", fmt.eff(n.long_horizon_eff)),
-      pair("Real Stan models passed", n.real_stan_total > 0 ? `${n.real_stan_passed} of ${n.real_stan_total}${n.real_gate ? ` (gate ${n.real_gate})` : ", before the gate"}` : "not run"),
+      pair("Required models that passed the 0.1-SD bench gate", n.real_stan_total > 0 ? `${n.real_stan_passed} of ${n.real_stan_total}${n.real_gate ? ` (gate ${n.real_gate})` : ", before the gate"}${models ? `: ${models}` : ""}` : "not run"),
       pair("Overhead", fmt.times(n.overhead_ratio, 2)),
       pair("Worst squared bias", fmt.num(n.b2_max, 4)),
       pair("Dimensions", Array.isArray(n.dims) && n.dims.length ? n.dims.join(", ") : "—"),
@@ -517,7 +546,7 @@
       body:
         `<div>${apin.decisionMark(n.decision, n.lane)} &nbsp; ${status(st.tone, st.label)}` +
         `<p class="caption" style="margin-top:6px">${esc(d.note || "")}. ${esc(st.note)}${n.state_reason ? " Reason given: " + esc(n.state_reason) : ""}` +
-        `${n.frontier_step ? " It passed the real-posterior gate and was the best in its lane when it was posted." : n.standard === false ? " It was not graded, so it is not on the chart." : ""}</p></div>` +
+        `${n.frontier_step ? " It is a frontier step: an independent verifier's speed-up beat the lane's bar by 20%, and it passed the 0.1-SD bench gate at this budget." : sc.kind === "pending" && n.standard !== false ? " Its score is pending verification: the author's claim is not official." : n.standard === false ? " It is exploratory, so it is not on the chart." : ""}</p></div>` +
         `<div><h4>Hypothesis</h4><p class="quote">${esc(n.hypothesis || "No hypothesis was recorded for this trial.")}</p></div>` +
         `<div class="kv">${facts.join("")}</div>` +
         (refs ? `<div><h4>Technique cards cited</h4><div class="chips">${refs}</div></div>` : "") +
@@ -635,7 +664,7 @@
     /* Open on the lane named in the link, or the lane with the newest trial. */
     const newest = [...state.overview.lanes].sort((a, b) => String(b.latest_at).localeCompare(String(a.latest_at)))[0];
     const options = lanes().map((l) => l.id);
-    const start = [fromHash, trialLane, newest && newest.lane, "A0"].find((id) => id && options.includes(id)) || options[0];
+    const start = [fromHash, trialLane, newest && newest.lane, "O"].find((id) => id && options.includes(id)) || options[0];
     state.redraw = apin.watchWidth($("#plot-box"), renderPlot);
     pickLane(start, true);
     if (trial) openNode(trial, true);

@@ -339,11 +339,13 @@ def test_trial_payload_posts_speedup_and_yardstick():
     graded = {"trial_id": "T0002", "lane": "A2", "decision": "keep", "speedup": 1.2, "yardstick": "A2-abc",
               "soft_min_eff": 3e-4, "ratio_vs_best": 1.1}
     body = flywheel.trial_payload(graded, run_id="r")
-    assert body["speedup"] == 1.2 and body["yardstick"] == "A2-abc" and body["soft_min_eff"] == 3e-4
+    # The author's speed-up is posted as a claim only (v2): the verified score is the verifier's.
+    assert body["claimed_speedup"] == 1.2 and body["yardstick"] == "A2-abc" and body["soft_min_eff"] == 3e-4
+    assert "speedup" not in body and "verified_speedup" not in body
     assert body["ratio_vs_incumbent"] == 1.1
     explore = flywheel.trial_payload({**graded, "decision": "exploratory", "yardstick": None, "speedup": None},
                                      run_id="r")
-    assert explore["speedup"] is None and explore["yardstick"] is None
+    assert explore["claimed_speedup"] is None and explore["yardstick"] is None
     assert "keep_incumbent_failed" not in flywheel.KEPT_DECISIONS
 
 

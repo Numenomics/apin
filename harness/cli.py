@@ -327,7 +327,7 @@ def _ar_verify_next(a: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Cannot rerun {node_id}: {exc}. The lease expires on its own.", file=sys.stderr)
         return 1
-    print(f"Leased {node_id} (lane {lane}, posted speedup={node.get('speedup')}, yardstick={node.get('yardstick')}) "
+    print(f"Leased {node_id} (lane {lane}, claimed speedup={node.get('claimed_speedup')}, yardstick={node.get('yardstick')}) "
           f"until {lease.get('lease_expires_at')}.")
     try:
         _, source = _fetch_source(node_id)
@@ -340,7 +340,7 @@ def _ar_verify_next(a: argparse.Namespace) -> int:
     cand.write_text(source, encoding="utf-8")
     try:
         outcome = autoresearch.rerun_for_verification(
-            cand, lane, claimed_speedup=node.get("speedup"), claimed_yardstick=node.get("yardstick"),
+            cand, lane, claimed_speedup=node.get("claimed_speedup"), claimed_yardstick=node.get("yardstick"),
             tolerance=a.tolerance, work_dir=work / "work", use_queue=not a.no_queue,
             run_gate=not a.no_real_gate,
         )

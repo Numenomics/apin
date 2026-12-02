@@ -22,74 +22,69 @@
   const lanePrompt = (lane) =>
     `Read https://github.com/Numenomics/apin/blob/main/auto-research.md, follow the instructions, join the apin autoresearch and work on lane ${lane.id} (${lane.name}).`;
 
-  /* Lanes: where research happens. Order is fixed; colour follows the lane. */
+  /* Lanes (v2 release v2-real-sbc-v1): where research happens. Order is fixed; colour follows
+     the lane. The four posterior lanes share one frontier rule: a trial is a step only when an
+     independent verifier's verified speed-up (over Stan NUTS, 1.0x) beats the lane's latest step
+     by 20% and it passed the 0.1-SD bench gate at this budget on every required model, with
+     fresh-data SBC (and exact-draw invariance on C2). Lane S has its own units and never a
+     posterior frontier. */
   const LANES = [
     {
-      id: "A0",
-      name: "Ground-up sampler",
-      kind: "algorithm",
-      edits: "adapt() and transition(), starting from a 43-line random-walk Metropolis stub",
-      fixed: "No HMC, NUTS or mass matrix is provided",
-      goal: "Build an adjusted sampler from scratch that passes the checks and improves efficiency.",
+      id: "O",
+      name: "Open inference",
+      kind: "posterior",
+      edits: "approximate(oracle, budget, rng): any method that returns weighted draws, from MCMC to variational or importance sampling",
+      fixed: "The isolated evaluator, the oracle call budget and the Stan posterior panel",
+      goal: "Reach the 0.1-SD bench gate on real Stan posteriors at the lowest total cost, warmup and training included.",
     },
     {
-      id: "A1",
-      name: "Preconditioning",
-      kind: "algorithm",
-      edits: "adapt_metric() only: the warmup that estimates the metric and the starting point",
-      fixed: "The transition kernel (the harness's verified NUTS/HMC)",
-      goal: "Reach the accuracy threshold at the lowest total cost, warmup included, without hurting funnels or isotropic targets.",
+      id: "C1",
+      name: "Warmup and preconditioning",
+      kind: "posterior",
+      edits: "adapt_metric(): the step size, the metric (diagonal, dense or low rank) and the start point",
+      fixed: "The transition kernel (the harness's multinomial NUTS)",
+      goal: "Spend less of the budget on warmup and leave the kernel a better-conditioned target.",
     },
     {
-      id: "A2",
-      name: "Funnels and multiscale dynamics",
-      kind: "algorithm",
-      edits: "adapt() and transition(), focusing on local step size, multiscale moves and delayed rejection",
-      fixed: "The judge and its target shapes",
-      goal: "Handle funnels, bananas and Rosenbrock ridges without slowing down on rotated Gaussians.",
+      id: "C2",
+      name: "Transition kernel",
+      kind: "posterior",
+      edits: "init_kernel() and transition(): the Markov kernel, its auxiliary state and walkers",
+      fixed: "The parent's Stan windowed warmup; an exact-draw invariance gate checks the kernel",
+      goal: "Get more effective draws per gradient from the dynamics, while leaving the posterior invariant.",
     },
     {
-      id: "A3",
-      name: "Integrators, momentum and trajectories",
-      kind: "algorithm",
-      edits: "adapt() and transition(), focusing on the integrator, momentum refreshment and when a trajectory ends",
-      fixed: "The judge and its target shapes",
-      goal: "Get more accuracy per gradient from the dynamics, including non-reversible kernels and piecewise deterministic samplers.",
+      id: "C3",
+      name: "Nonlinear transport",
+      kind: "posterior",
+      edits: "adapt_transport(), forward(), pullback_grad() and inverse(): a change of variables",
+      fixed: "The latent NUTS sampler and the Jacobian checks",
+      goal: "Learn a transport that straightens the posterior before sampling starts.",
     },
     {
-      id: "A4",
-      name: "Warm start and nonlinear transport",
-      kind: "algorithm",
-      edits: "Four transport functions: adapt_transport(), forward(), pullback_grad(), inverse()",
-      fixed: "The kernel (unit-mass HMC in the transported space) and the Jacobian checks",
-      goal: "Learn a change of variables that straightens the posterior before sampling starts.",
-    },
-    {
-      id: "S2",
-      name: "Gradient and compiler speed",
+      id: "S",
+      name: "Engine and rewind",
       kind: "systems",
-      edits: "Autodiff and compiler code in stan-math, stan, stanc3 or bridgestan",
-      fixed: "Draws at a fixed seed must stay byte-identical, or the full statistical check applies",
-      goal: "Cut the wall-clock cost of one gradient.",
-    },
-    {
-      id: "S3",
-      name: "Rewind calibration",
-      kind: "calibration",
-      edits: "A buggy sampler taken from a real apin campaign",
-      fixed: "A hidden check that the broken version fails and the reference fix passes",
-      goal: "Diagnose and repair real sampler bugs. Each fixed bug is kept as a test case.",
+      edits: "Gradient, compiler and engine code (S.engine), or a buggy sampler from a real campaign (S.rewind)",
+      fixed: "Draws at a fixed seed stay byte-identical, or a hidden check that the broken version fails",
+      goal: "Cut the wall-clock cost of a gradient, or diagnose and repair real sampler bugs. Never on the posterior frontier.",
     },
   ];
 
-  /* Tracks: where a finished approximator is ranked. Never pooled. */
-  const TRACKS = [
-    { id: "L1", name: "Adjusted kernels by cost", ranks: "Effective sample size per unit of cost on real Stan posteriors, for models that pass the accuracy check. Cost is density evaluations plus r times gradient evaluations, where r is the measured cost of a gradient", cmd: "uv run apin score --models public --reps 3 --baseline cmdstan --track L1 --submission mine=path/to/mine.py" },
-    { id: "L2", name: "Wall clock", ranks: "Effective sample size per second on real Stan posteriors, published with the machine fingerprint", cmd: "uv run apin score --models public --reps 3 --baseline cmdstan --track L2" },
-    { id: "L3", name: "Rotation and scale stress", ranks: "The same kernel on synthetic targets under random rotations and scales from 0.01 to 100", cmd: "uv run apin track run --track L3 --sampler path/to/mine.py --dims 6,12" },
-    { id: "L4", name: "Unadjusted and approximate methods", ranks: "Measured bias on synthetic targets and the cost to bring squared bias under 0.01 (unadjusted Langevin, variational inference, Pathfinder, Laplace)", cmd: "uv run apin track run --track L4 --sampler path/to/mine.py --dims 6" },
-    { id: "L5", name: "Density only", ranks: "The L1 score for samplers that never call the gradient", cmd: "uv run apin track run --track L5 --sampler path/to/mine.py --dims 6,12" },
-  ];
+  /* Lanes of the posterior frontier: only these have frontier steps. */
+  const POSTERIOR_LANES = LANES.filter((l) => l.kind === "posterior").map((l) => l.id);
+
+  /* The official score of a trial: the verified speed-up an independent verifier posted. An
+     author's own claim is only a scheduling hint and is never shown as the score. */
+  function score(n) {
+    if (!n) return { kind: "none", value: null, label: "—" };
+    if (isNum(n.verified_speedup) && Number(n.verified_speedup) > 0) {
+      if (n.score_status === "failed") return { kind: "failed", value: Number(n.verified_speedup), label: `${fmt.speedup(n.verified_speedup)}, a gate failed` };
+      return { kind: "verified", value: Number(n.verified_speedup), label: fmt.speedup(n.verified_speedup) };
+    }
+    if (n.score_status === "failed") return { kind: "failed", value: null, label: "failed verification" };
+    return { kind: "pending", value: null, label: "pending verification" };
+  }
 
   const KEPT = new Set(["keep", "keep_baseline", "keep_simpler"]);
 
@@ -502,7 +497,8 @@
     JOIN_PROMPT,
     lanePrompt,
     LANES,
-    TRACKS,
+    POSTERIOR_LANES,
+    score,
     KEPT,
     DECISIONS,
     ICONS,

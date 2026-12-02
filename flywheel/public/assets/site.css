@@ -24,25 +24,22 @@
   --warn-mark: #c98500;
 
   /* lanes: fixed order, never cycled (validated categorical set) */
-  --lane-A0: #2a78d6;
-  --lane-A1: #eb6834;
-  --lane-A2: #1baf7a;
-  --lane-A3: #eda100;
-  --lane-A4: #e87ba4;
-  --lane-S1: #008300;
-  --lane-S2: #6250d6;
-  --lane-S3: #e34948;
+  --lane-O: #2a78d6;
+  --lane-C1: #eb6834;
+  --lane-C2: #1baf7a;
+  --lane-C3: #eda100;
+  --lane-S: #6250d6;
   --lane-none: #8b867b;
 
   /* series slots for anything that is not a lane (benchmark models): same validated set, same order */
-  --series-1: var(--lane-A0);
-  --series-2: var(--lane-A1);
-  --series-3: var(--lane-A2);
-  --series-4: var(--lane-A3);
-  --series-5: var(--lane-A4);
-  --series-6: var(--lane-S1);
-  --series-7: var(--lane-S2);
-  --series-8: var(--lane-S3);
+  --series-1: var(--lane-O);
+  --series-2: var(--lane-C1);
+  --series-3: var(--lane-C2);
+  --series-4: var(--lane-C3);
+  --series-5: #e87ba4;
+  --series-6: #008300;
+  --series-7: var(--lane-S);
+  --series-8: #e34948;
 
   /* one-hue ramp for magnitude, light to dark */
   --seq-1: #cde2fb;
@@ -80,14 +77,14 @@
     --bad-mark: #e66767;
     --warn: #e2b04a;
     --warn-mark: #c98500;
-    --lane-A0: #3987e5;
-    --lane-A1: #d95926;
-    --lane-A2: #199e70;
-    --lane-A3: #c98500;
-    --lane-A4: #d55181;
-    --lane-S1: #0ca30c;
-    --lane-S2: #9085e9;
-    --lane-S3: #e66767;
+    --lane-O: #3987e5;
+    --lane-C1: #d95926;
+    --lane-C2: #199e70;
+    --lane-C3: #c98500;
+    --lane-S: #9085e9;
+    --series-5: #d55181;
+    --series-6: #0ca30c;
+    --series-8: #e66767;
     --lane-none: #7d786e;
     --seq-1: #12305a;
     --seq-2: #184f95;
@@ -114,14 +111,14 @@
   --bad-mark: #e66767;
   --warn: #e2b04a;
   --warn-mark: #c98500;
-  --lane-A0: #3987e5;
-  --lane-A1: #d95926;
-  --lane-A2: #199e70;
-  --lane-A3: #c98500;
-  --lane-A4: #d55181;
-  --lane-S1: #0ca30c;
-  --lane-S2: #9085e9;
-  --lane-S3: #e66767;
+  --lane-O: #3987e5;
+  --lane-C1: #d95926;
+  --lane-C2: #199e70;
+  --lane-C3: #c98500;
+  --lane-S: #9085e9;
+  --series-5: #d55181;
+  --series-6: #0ca30c;
+  --series-8: #e66767;
   --lane-none: #7d786e;
   --seq-1: #12305a;
   --seq-2: #184f95;
