@@ -448,23 +448,14 @@ def stan_init(meter: _Meter, rng, max_tries: int):
     raise ValueError(f"no finite initial point in {max_tries} evaluations")
 
 
-def stan_nuts_run(oracle, budget, rng) -> dict:
-    """Stan's adaptive warmup and NUTS sampling inside `budget`. Returns the draws and a trace.
+def stan_warmup(meter: _Meter, rng, *, num_warmup: int, warmup_limit: int, max_init: int, max_eps: int) -> dict:
+    """Stan's initialization and adaptive warmup: at most `num_warmup` iterations and at most
+    `warmup_limit` evaluations on `meter` (counted from the meter's start).
 
-    `budget` has `max_draws`, `max_evaluations` and `max_seconds` (the parent enforces the
-    seconds). Warmup runs for up to `max_draws` iterations, as CmdStan's default runs as many
-    warmup as sampling iterations."""
-    max_evals = int(budget.max_evaluations)
-    max_draws = int(budget.max_draws)
-    max_init = min(MAX_INIT_EVALS, max_evals // 10)
-    max_eps = min(MAX_EPS_EVALS, max_evals // 10)
-    if max_draws < 2 or max_init < 1:
-        raise _too_small()
-    meter = _Meter(oracle, max_evals)
-    warmup_limit = max_evals - max(MIN_SAMPLING_RESERVE, max_evals // 2)
-    num_warmup = max_draws
+    Returns the last warmup point (`q`, `lp`, `g`), the adapted metric `inv_m` and step size
+    `eps`, the closed variance windows, and `window_mean`: the mean of the last closed window,
+    or None when no window closed (a short warmup)."""
     dim = meter.dim
-
     q, lp, g = stan_init(meter, rng, max_init)
     init_calls = meter.calls_used
     inv_m = np.ones(dim, dtype=np.float64)
@@ -490,7 +481,34 @@ def stan_nuts_run(oracle, budget, rng) -> dict:
             step.mu = math.log(10.0 * nom_eps)
             step.restart()
     nom_eps = step.complete(nom_eps)
-    warmup_calls = meter.calls_used
+    window_mean = getattr(var, "last_window_mean", None)
+    return {"q": q, "lp": lp, "g": g, "inv_m": np.asarray(inv_m, dtype=np.float64), "eps": float(nom_eps),
+            "init_calls": init_calls, "warmup_calls": meter.calls_used, "warmup_iterations": warmup_iters,
+            "windows": list(var.windows),
+            "window_mean": None if window_mean is None else np.asarray(window_mean, dtype=np.float64)}
+
+
+# ---- end of the shared Stan warmup core (lanes C1 and C3 copy everything above, from the
+# `from __future__` line, byte for byte; tests/test_v2_pass3.py checks it) ----
+
+
+def stan_nuts_run(oracle, budget, rng) -> dict:
+    """Stan's adaptive warmup and NUTS sampling inside `budget`. Returns the draws and a trace.
+
+    `budget` has `max_draws`, `max_evaluations` and `max_seconds` (the parent enforces the
+    seconds). Warmup runs for up to `max_draws` iterations, as CmdStan's default runs as many
+    warmup as sampling iterations."""
+    max_evals = int(budget.max_evaluations)
+    max_draws = int(budget.max_draws)
+    max_init = min(MAX_INIT_EVALS, max_evals // 10)
+    max_eps = min(MAX_EPS_EVALS, max_evals // 10)
+    if max_draws < 2 or max_init < 1:
+        raise _too_small()
+    meter = _Meter(oracle, max_evals)
+    warmup_limit = max_evals - max(MIN_SAMPLING_RESERVE, max_evals // 2)
+    w = stan_warmup(meter, rng, num_warmup=max_draws, warmup_limit=warmup_limit, max_init=max_init,
+                    max_eps=max_eps)
+    q, lp, g, inv_m, nom_eps = w["q"], w["lp"], w["g"], w["inv_m"], w["eps"]
 
     # Sampling schedule, fixed before the first draw: the number of draws and one tree depth whose
     # worst case fits every draw. A depth that changed with the evaluations earlier trajectories
@@ -508,9 +526,9 @@ def stan_nuts_run(oracle, budget, rng) -> dict:
     if len(draws) < 2:
         raise _too_small()
     return {
-        "draws": np.stack(draws), "calls_used": meter.calls_used, "init_calls": init_calls,
-        "warmup_calls": warmup_calls, "warmup_iterations": warmup_iters, "eps": float(nom_eps),
-        "inv_m": np.asarray(inv_m, dtype=np.float64), "windows": list(var.windows), "depths": depths,
+        "draws": np.stack(draws), "calls_used": meter.calls_used, "init_calls": w["init_calls"],
+        "warmup_calls": w["warmup_calls"], "warmup_iterations": w["warmup_iterations"], "eps": float(nom_eps),
+        "inv_m": np.asarray(inv_m, dtype=np.float64), "windows": w["windows"], "depths": depths,
         "n_divergent": n_divergent, "sample_depth": sample_depth,
     }
 

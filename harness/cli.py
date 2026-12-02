@@ -480,8 +480,9 @@ def _track_o_arg_error(a: argparse.Namespace, model_names: list[str]) -> str | N
     return None
 
 
-def _run_track_o(a: argparse.Namespace, sub_path: Path, title: str) -> int:
-    """Shared Track O CLI body: 0 diagnostic completed, 1 candidate invalid, 2 SetupError or bad arguments."""
+def _run_track_o(a: argparse.Namespace, sub_path: Path, title: str, lane: str = "O") -> int:
+    """Shared v2 lane CLI body (O, C1, C2, C3): 0 diagnostic completed, 1 candidate invalid,
+    2 SetupError or bad arguments."""
     raw = ",".join(v2_eval.DEFAULT_O_MODELS) if a.models is None else a.models
     model_names = [m.strip() for m in raw.split(",") if m.strip()]
     err = _track_o_arg_error(a, model_names) or _output_alias_error(a)
@@ -490,7 +491,7 @@ def _run_track_o(a: argparse.Namespace, sub_path: Path, title: str) -> int:
         return 2
     try:
         with _stdout_to_stderr():
-            rep = _track_o_evaluate(a, sub_path, title, model_names)
+            rep = _track_o_evaluate(a, sub_path, title, model_names, lane)
     except real_gate.SetupError as exc:
         _err(f"[{title}] SETUP ERROR (no candidate verdict): {exc}")
         return 2
@@ -498,11 +499,11 @@ def _run_track_o(a: argparse.Namespace, sub_path: Path, title: str) -> int:
                         0 if rep.outcome == "diagnostic_only" else 1)
 
 
-def _track_o_evaluate(a: argparse.Namespace, sub_path: Path, title: str, model_names: list[str]):
-    if title == "apin screen O":
+def _track_o_evaluate(a: argparse.Namespace, sub_path: Path, title: str, model_names: list[str], lane: str = "O"):
+    if title.startswith("apin screen "):
         return screen.run_track_o_screen(sub_path, models=model_names, reps=a.reps, budget=_o_budget(a),
-                                         seed=a.seed)
-    return v2_eval.evaluate_track_o(sub_path, model_names, reps=a.reps, budget=_o_budget(a), panel_seed=a.seed)
+                                         seed=a.seed, lane=lane)
+    return v2_eval.evaluate_lane_v2(lane, sub_path, model_names, reps=a.reps, budget=_o_budget(a), panel_seed=a.seed)
 
 
 def _run_v2_calibrate(a: argparse.Namespace) -> int:
@@ -545,17 +546,17 @@ def _emit_report(a: argparse.Namespace, title: str, data: dict, text, code: int)
 def _ar_screen(a: argparse.Namespace) -> int:
     """Fast (<2-minute) pre-eval diagnostic screen: lint, ABI+replay, compact geometry panel, optional SBC."""
     sub_path = a.submission or (ROOT / "autoresearch" / "lanes" / a.lane / "submission.py")
-    if a.lane == "O":  # Track O: isolated Pass 1 diagnostic on Stan models, before any legacy stage
+    if a.lane in screen.TRACK_O_LANES:  # v2 lanes: isolated diagnostic on Stan models, before any legacy stage
         legacy_only = _given(a, _LEGACY_ONLY)
         if legacy_only:
-            _err(f"[apin screen O] ARGUMENT ERROR (no candidate verdict): {', '.join(legacy_only)} "
+            _err(f"[apin screen {a.lane}] ARGUMENT ERROR (no candidate verdict): {', '.join(legacy_only)} "
                  "applies to the legacy lanes A0-A4 only")
             return 2
-        return _run_track_o(a, Path(sub_path), "apin screen O")
+        return _run_track_o(a, Path(sub_path), f"apin screen {a.lane}", a.lane)
     track_o_only = _given(a, _TRACK_O_ONLY)
     if track_o_only:
         _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): {', '.join(track_o_only)} "
-             "applies to lane O only")
+             f"applies to the v2 lanes ({', '.join(screen.TRACK_O_LANES)}) only")
         return 2
     for dest, default in _LEGACY_SCREEN_DEFAULTS.items():
         if getattr(a, dest) is None:
@@ -890,6 +891,13 @@ def _main(argv: list[str] | None = None) -> int:
     veo.add_argument("--seed", type=int, default=v2_eval.DEFAULT_PANEL_SEED, help="panel seed")
     veo.add_argument("--json", action="store_true", dest="json_output", help="print the full report as JSON")
     _add_track_o_args(veo, models_default=None)
+    vev = v2_sub.add_parser("eval", help="run a v2 lane file (O approximate(); C1 adapt_metric(); C2 init_kernel() + "
+                                          "transition(); C3 transport) on Stan models in confined workers (diagnostic)")
+    vev.add_argument("--lane", choices=screen.TRACK_O_LANES, default="O")
+    vev.add_argument("--submission", type=Path, required=True)
+    vev.add_argument("--seed", type=int, default=v2_eval.DEFAULT_PANEL_SEED, help="panel seed")
+    vev.add_argument("--json", action="store_true", dest="json_output", help="print the full report as JSON")
+    _add_track_o_args(vev, models_default=None)
     vcal = v2_sub.add_parser("calibrate", help="Pass 2 empirical calibration of the Track O panel "
                                                "(baseline vs baseline, SBC, controls) under the host lock")
     vcal.add_argument("--profile", choices=("standard", "smoke"), default="standard")
@@ -1027,6 +1035,8 @@ def _main(argv: list[str] | None = None) -> int:
     if a.cmd == "v2":
         if a.v2_cmd == "eval-o":
             return _run_track_o(a, a.submission, "apin v2 eval-o")
+        if a.v2_cmd == "eval":
+            return _run_track_o(a, a.submission, f"apin v2 eval {a.lane}", a.lane)
         if a.v2_cmd == "calibrate":
             return _run_v2_calibrate(a)
         return 2

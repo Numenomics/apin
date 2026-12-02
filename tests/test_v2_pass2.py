@@ -318,6 +318,11 @@ def test_speedup_is_the_geometric_mean_of_ess_per_cost_ratios():
     cand.source_sha256 = "abc"
     full_sbc = _complete_sbc_dict("abc", "v2-test", 5, cand.panel["sbc_datasets_per_family"])
     cand.sbc = full_sbc
+    # Promotion also needs the baseline to be the lane's own starting code (Pass 3).
+    assert not v2_eval.compare_paired_reports(base, cand, n_boot=0).promotes
+    import hashlib
+
+    base.source_sha256 = hashlib.sha256((ROOT / "autoresearch" / "lanes" / "O" / "start.py").read_bytes()).hexdigest()
     assert v2_eval.compare_paired_reports(base, cand, n_boot=0).promotes
     # Incomplete or mismatched SBC evidence must never promote:
     for bad in (

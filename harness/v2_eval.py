@@ -507,7 +507,11 @@ PROMOTION_BAR = 1.20  # AGENTS.md rule 7: a gain under 20% is noise
 N_BOOT = 1000
 
 MODEL_STATUSES = ("passed_0.1sd_gate", "failed_bias", "unproven", "error", "diagnostic_only")
-OUTCOMES = ("passed", "floor_violation", "unproven", "failed_bias", "sbc_failed", "invalid", "diagnostic_only")
+OUTCOMES = ("passed", "floor_violation", "unproven", "failed_bias", "kernel_failed", "sbc_failed", "invalid",
+            "diagnostic_only")
+# Lanes whose gated verdict also needs a kernel gate: C2's exact-draw global-balance invariance on the
+# analytic shapes targets plus its own fresh-process replay (v2_lanes.check_c2_invariance).
+KERNEL_GATED_LANES = ("C2",)
 
 
 @dataclass
@@ -666,6 +670,7 @@ class ReplicateRecord:
     max_abs_err_sd: float | None = None
     worst_functional: str = ""
     error: str | None = None
+    diagnostics: dict = field(default_factory=dict)  # lane-specific parent observations (C1-C3)
 
 
 @dataclass
@@ -778,6 +783,8 @@ class V2EvalReport:
     mode: str = "diagnostic"
     panel: dict | None = None  # PanelSpec.to_dict() when a panel was used
     sbc: dict | None = None  # v2_sbc.SBCReport as a dict, when run
+    lane: str = "O"  # O, C1, C2 or C3 (harness/v2_lanes.py); every lane is scored the same way
+    lane_gate: dict | None = None  # C2: v2_lanes.C2InvarianceReport as a dict (gated mode only)
     note: str = ("Diagnostic mode: replicates measure cost and error. No gate pass, speed-up or floor "
                  "decision is made.")
 
@@ -801,8 +808,10 @@ GATED_NOTE = ("Gated mode: a model passes when every functional's upper bound is
               "'passed the 0.1-SD bench gate at this budget', nothing more.")
 
 
-def panel_outcome(targets: list[TargetEvalReport], mode: str, sbc_passed: bool | None = None) -> tuple[str, str]:
-    """invalid > failed_bias > sbc_failed > unproven > passed over the required models."""
+def panel_outcome(targets: list[TargetEvalReport], mode: str, sbc_passed: bool | None = None,
+                  kernel_passed: bool | None = None) -> tuple[str, str]:
+    """invalid > failed_bias > kernel_failed > sbc_failed > unproven > passed over the required models.
+    `kernel_passed` is the lane gate (C2 invariance), None when the lane has none."""
     req = [t for t in targets if t.required]
     bad = [t for t in req if t.status == "error"]
     if bad:
@@ -812,6 +821,8 @@ def panel_outcome(targets: list[TargetEvalReport], mode: str, sbc_passed: bool |
     fb = [t for t in req if t.status == "failed_bias"]
     if fb:
         return "failed_bias", "; ".join(f"{t.model}: {t.reason}" for t in fb)
+    if kernel_passed is False:
+        return "kernel_failed", "kernel gate failed"
     if sbc_passed is False:
         return "sbc_failed", "SBC failed"
     un = [t for t in req if t.status != "passed_0.1sd_gate"]
@@ -866,12 +877,16 @@ def fixed_plans(model: str, budget: ApproxBudget, reps: int, panel_seed: int) ->
 def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget | None = None, *,
                       reps: int | None = None, panel_seed: int = DEFAULT_PANEL_SEED, strict_sandbox: bool = True,
                       spec: FunctionalSpec | None = None, plans: list | None = None, mode: str = "diagnostic",
-                      required: bool = True) -> TargetEvalReport:
-    """Isolated replicates of a submission on one loaded StanTarget (harness/v2_targets.py).
+                      required: bool = True, lane: str = "O") -> TargetEvalReport:
+    """Isolated replicates of a submission of `lane` (O, C1, C2, C3) on one loaded StanTarget.
 
     Either `plans` (from v2_panel.replicate_schedule) or `budget` + `reps`. The first failing
-    replicate stops the model with status "error" (its partial diagnostics are kept)."""
-    from . import v2_ipc
+    replicate stops the model with status "error" (its partial diagnostics are kept). The plans,
+    functionals and scoring never depend on the lane."""
+    from . import v2_lanes
+
+    if lane not in v2_lanes.LANES:
+        raise ValueError(f"unknown v2 lane {lane!r} (lanes: {', '.join(v2_lanes.LANES)})")
 
     if mode not in ("diagnostic", "gated"):
         raise ValueError(f"mode must be 'diagnostic' or 'gated', got {mode!r}")
@@ -893,8 +908,9 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
         b = plan.budget
         rec = ReplicateRecord(rep_id=plan.rep_id, seed=plan.seed, requested_budget=_budget_dict(b), stratum=plan.stratum)
         try:
-            res = v2_ipc.run_isolated_approximate(target.sampling_target(), submission, b, seed=plan.seed,
-                                                  cost_weights=target.cost_weights, strict_sandbox=strict_sandbox)
+            res = v2_lanes.run_lane(lane, target.sampling_target(), submission, b, seed=plan.seed,
+                                    cost_weights=target.cost_weights, strict_sandbox=strict_sandbox)
+            rec.diagnostics = dict(res.diagnostics)
             rec.n_draws, rec.density_evals, rec.gradient_evals = res.n_draws, res.density_evals, res.gradient_evals
             rec.cost, rec.candidate_wall_s, rec.overhead_ratio = res.cost, res.candidate_wall_s, res.overhead_ratio
             t0 = time.perf_counter()
@@ -912,6 +928,8 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
             rec.gradient_evals = int(partial.get("gradient_evals", rec.gradient_evals))
             if rec.candidate_wall_s is None and "candidate_wall_s" in partial:
                 rec.candidate_wall_s = float(partial["candidate_wall_s"])
+            if partial.get("diagnostics"):
+                rec.diagnostics = dict(partial["diagnostics"])
             rec.error = f"{type(exc).__name__}: {exc}"
             records.append(rec)
             status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
@@ -968,6 +986,9 @@ def check_pairing(baseline: V2EvalReport, candidate: V2EvalReport) -> None:
 
     A model where either side failed may hold a prefix of the plans (the failing replicate ends
     it); every other model must hold the panel's full, unique replicate list on both sides."""
+    if baseline.lane != candidate.lane:
+        raise ValueError(f"reports come from different lanes ({baseline.lane} vs {candidate.lane}): a speed-up is "
+                         "measured against the candidate's own lane")
     pb, pc = baseline.panel or {}, candidate.panel or {}
     if not pb or pb != pc:
         raise ValueError("reports come from different panels (panel spec, panel_version or panel_seed differ)")
@@ -1110,15 +1131,93 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
     else:
         outcome, reason, eff = "passed", "", raw
     sbc_ok = sbc_binds(candidate)
+    gate_ok = lane_gate_binds(candidate)
+    base_ok = baseline_is_lane_start(baseline)
     if outcome == "passed" and not sbc_ok:
         reason = "no passing SBC report bound to this source and panel: not promotable"
+    elif outcome == "passed" and not gate_ok:
+        reason = f"no passing {candidate.lane} kernel gate for this source and panel: not promotable"
+    elif outcome == "passed" and not base_ok:
+        reason = (f"the baseline is not autoresearch/lanes/{baseline.lane}/start.py: the speed-up is reported "
+                  "but not promotable")
     return PairedComparison(
         outcome=outcome, reason=reason, raw_speedup=raw, effective_speedup=eff, wall_speedup=wall_sp,
         per_model_ratio=ratios, per_model_wall_ratio=wall, floor_violated=floor, class_floor=class_floor,
         ci_low=ci_lo, ci_high=ci_hi, n_boot=int(n_boot),
-        promotes=bool(outcome == "passed" and sbc_ok and raw is not None and raw >= promotion_bar),
+        promotes=bool(outcome == "passed" and sbc_ok and gate_ok and base_ok and raw is not None
+                      and raw >= promotion_bar),
         baseline_outcome=baseline.outcome, candidate_outcome=cand_out, sbc_ok=sbc_ok,
     )
+
+
+def baseline_is_lane_start(rep: V2EvalReport) -> bool:
+    """True when `rep` scored the lane's own starting code (autoresearch/lanes/<lane>/start.py, read
+    by the verifier now): the denominator of a promotable speed-up."""
+    import hashlib
+
+    from .models import ROOT
+
+    try:
+        sha = hashlib.sha256((ROOT / "autoresearch" / "lanes" / rep.lane / "start.py").read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return bool(rep.source_sha256) and rep.source_sha256 == sha
+
+
+def scored_evals_per_step(rep: V2EvalReport) -> list[int]:
+    """The C2 evals_per_step values the scored replicates handed init_kernel."""
+    vals = set()
+    for t in rep.targets:
+        for r in t.per_replicate:
+            v = (r.diagnostics or {}).get("evals_per_step")
+            if v is not None:
+                vals.add(int(v))
+    return sorted(vals)
+
+
+def lane_gate_binds(rep: V2EvalReport) -> bool:
+    """True when `rep`'s lane needs no kernel gate, or carries a passing one bound to it: the same
+    source bytes, strict confinement, the default gate settings at the panel seed, all four analytic
+    families for every evals_per_step value the scored replicates used, and each entry's own
+    fresh-worker replay (10 random + 5 consecutive steps)."""
+    if rep.lane not in KERNEL_GATED_LANES:
+        return True
+    from . import v2_lanes
+
+    g = rep.lane_gate or {}
+    if not (g.get("passed") is True and g.get("strict_sandbox") is True and rep.source_sha256
+            and g.get("source_sha256") == rep.source_sha256):
+        return False
+    cfg = dict(g.get("config") or {})
+    values = cfg.get("per_step_values") or []
+    scored = scored_evals_per_step(rep)
+    if not scored or not set(scored) <= set(values):
+        return False
+    if cfg != v2_lanes.gate_config(rep.panel_seed, values):
+        return False
+    want = {(f, v) for f in v2_lanes.INVARIANCE_FAMILIES for v in values}
+    entries = g.get("targets") or []
+    got = {(e.get("target"), e.get("evals_per_step")) for e in entries}
+    if got != want or len(entries) != len(want):
+        return False
+    for e in entries:
+        if not (e.get("passed") is True and _replay_plan_ok(e.get("replay") or {})):
+            return False
+    return True
+
+
+def _replay_plan_ok(r: dict) -> bool:
+    """A passing replay of C2_REPLAY_RANDOM_STEPS distinct in-range steps and C2_REPLAY_WINDOW
+    consecutive in-range steps, out of the `steps` the run recorded."""
+    from . import v2_lanes
+
+    n, rand, win = r.get("steps"), r.get("random_steps"), r.get("window")
+    if r.get("passed") is not True or type(n) is not int or not isinstance(rand, list) or not isinstance(win, list):
+        return False
+    if not all(type(i) is int and 0 <= i < n for i in rand + win):
+        return False
+    return (len(set(rand)) == len(rand) == v2_lanes.C2_REPLAY_RANDOM_STEPS and len(win) == v2_lanes.C2_REPLAY_WINDOW
+            and win == list(range(win[0], win[0] + len(win))))
 
 
 def sbc_binds(rep: V2EvalReport) -> bool:
@@ -1130,7 +1229,7 @@ def sbc_binds(rep: V2EvalReport) -> bool:
     p = rep.panel or {}
     want_n = p.get("sbc_datasets_per_family")
     if not (s.get("passed") is True and s.get("failure") is None and s.get("strict_sandbox") is True
-            and rep.source_sha256 and s.get("source_sha256") == rep.source_sha256
+            and s.get("lane", "O") == rep.lane and rep.source_sha256 and s.get("source_sha256") == rep.source_sha256
             and s.get("panel_version") == p.get("panel_version") and s.get("panel_seed") == rep.panel_seed
             and isinstance(want_n, int) and want_n >= 2 and s.get("n_datasets_per_family") == want_n):
         return False
@@ -1280,8 +1379,9 @@ def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...]
                      panel_seed: int = DEFAULT_PANEL_SEED, strict_sandbox: bool = True,
                      build_dir: Path | None = None, fetch: bool = False, use_queue: bool = True,
                      job: str = "v2:eval-o", panel: Any = None, mode: str = "diagnostic",
-                     sbc: bool = False) -> V2EvalReport:
-    """Run a Track O submission file on Stan models in confined workers, under the host lock.
+                     sbc: bool = False, lane: str = "O") -> V2EvalReport:
+    """Run a submission file of `lane` (O, C1, C2 or C3; harness/v2_lanes.py) on Stan models in
+    confined workers, under the host lock. Every lane gets the same panel, functionals and SBC.
 
     With `panel` (v2_panel.PanelSpec) the models, replicate count, seeds and budgets come from the
     panel and `models`, `reps`, `budget` and `panel_seed` are ignored. `sbc=True` (panel only) also
@@ -1298,6 +1398,10 @@ def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...]
         raise SetupError(f"submission file not found: {sub}")
     if mode not in ("diagnostic", "gated"):
         raise ValueError(f"mode must be 'diagnostic' or 'gated', got {mode!r}")
+    from . import v2_lanes
+
+    if lane not in v2_lanes.LANES:
+        raise ValueError(f"unknown v2 lane {lane!r} (lanes: {', '.join(v2_lanes.LANES)})")
     if panel is not None:
         names = list(panel.models)
     else:
@@ -1319,7 +1423,7 @@ def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...]
         rep = _evaluate_track_o_snapshot(snap, names, reps=reps, budget=budget, panel_seed=panel_seed,
                                          strict_sandbox=strict_sandbox, build_dir=build_dir, fetch=fetch,
                                          use_queue=use_queue, job=f"{job}:{sub.name}", panel=panel, mode=mode,
-                                         sbc=sbc)
+                                         sbc=sbc, lane=lane)
     rep.submission, rep.source_sha256 = str(sub), digest
     return rep
 
@@ -1327,7 +1431,7 @@ def evaluate_track_o(submission: Path | str, models: list[str] | tuple[str, ...]
 def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget: ApproxBudget, panel_seed: int,
                                strict_sandbox: bool, build_dir: Path | None, fetch: bool, use_queue: bool,
                                job: str, panel: Any = None, mode: str = "diagnostic",
-                               sbc: bool = False) -> V2EvalReport:
+                               sbc: bool = False, lane: str = "O") -> V2EvalReport:
     from . import v2_ipc, v2_targets
 
     with host_slot(f"{job}:{','.join(names)}", enabled=use_queue):
@@ -1348,25 +1452,48 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
 
                 reports.append(evaluate_target_o(t, sub, plans=replicate_schedule(panel, t.name),
                                                  strict_sandbox=strict_sandbox, spec=sp, mode=mode,
-                                                 required=t.name in panel.required_models))
+                                                 required=t.name in panel.required_models, lane=lane))
             else:
                 reports.append(evaluate_target_o(t, sub, budget, reps=reps, panel_seed=panel_seed,
-                                                 strict_sandbox=strict_sandbox, spec=sp, mode=mode))
+                                                 strict_sandbox=strict_sandbox, spec=sp, mode=mode, lane=lane))
         sbc_report = None
         if sbc:
             from . import v2_sbc
 
-            sbc_report = v2_sbc.run_sbc_panel(sub, panel, strict_sandbox=strict_sandbox)
-    outcome, reason = panel_outcome(reports, mode, None if sbc_report is None else sbc_report.passed)
+            sbc_report = v2_sbc.run_sbc_panel(sub, panel, strict_sandbox=strict_sandbox, lane=lane)
+        lane_gate = None
+        if mode == "gated" and lane in KERNEL_GATED_LANES:
+            from . import v2_lanes
+
+            # Every evals_per_step value a scored replicate used, so the gate runs the kernel as scored.
+            # (A required replicate that failed already makes the outcome invalid; the gate itself
+            # records candidate failures as failed entries, never as exceptions.)
+            scored = {int(r.diagnostics["evals_per_step"]) for t in reports for r in t.per_replicate
+                      if (r.diagnostics or {}).get("evals_per_step") is not None}
+            lane_gate = v2_lanes.check_c2_invariance(
+                sub, seed=int(panel.panel_seed if panel is not None else panel_seed), strict_sandbox=strict_sandbox,
+                per_step_values=sorted(scored | set(v2_lanes.INVARIANCE_PER_STEP)))
+    outcome, reason = panel_outcome(reports, mode, None if sbc_report is None else sbc_report.passed,
+                                    None if lane_gate is None else bool(lane_gate.passed))
+    if outcome == "kernel_failed" and lane_gate is not None:
+        reason = f"C2 invariance gate: {lane_gate.reason}"
     if outcome == "sbc_failed" and sbc_report is not None:
         reason = f"SBC: {sbc_report.reason}"
     return V2EvalReport(
         outcome=outcome, submission=str(sub), panel_seed=int(panel.panel_seed if panel is not None else panel_seed),
         reps=int(panel.reps if panel is not None else reps), budget={} if panel is not None else _budget_dict(budget),
         targets=reports, reason=reason, mode=mode, panel=panel.to_dict() if panel is not None else None,
-        sbc=sbc_report.to_dict() if sbc_report is not None else None,
+        sbc=sbc_report.to_dict() if sbc_report is not None else None, lane=lane,
+        lane_gate=lane_gate.to_dict() if lane_gate is not None else None,
         **({"note": GATED_NOTE} if mode == "gated" else {}),
     )
+
+
+def evaluate_lane_v2(lane: str, submission: Path | str, models: list[str] | tuple[str, ...] | None = DEFAULT_O_MODELS,
+                     **kw: Any) -> V2EvalReport:
+    """`evaluate_track_o` for any v2 lane: O, C1, C2 or C3, on the same panel, functionals and SBC."""
+    kw.setdefault("job", f"v2:eval-{lane}")
+    return evaluate_track_o(submission, models, lane=lane, **kw)
 
 
 def _fmt(x: float | None, spec: str) -> str:
@@ -1382,8 +1509,27 @@ def safe_text(value: Any, limit: int = 2000) -> str:
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in t)
 
 
+def lane_summary(d: dict) -> str:
+    """One line of a component lane's parent observations for the text report."""
+    parts = []
+    for k in ("adapt_evals", "warmup_evals", "metric_kind", "eps", "n_sample", "n_steps", "sample_depth",
+              "window_closed", "walkers", "aux_kind", "transform_calls"):
+        if k in d:
+            v = d[k]
+            parts.append(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}")
+    for k in ("pre_probes", "post_probes"):
+        if isinstance(d.get(k), dict):
+            p = d[k]
+            parts.append(f"{k}={p.get('n_probes')} (full {sum((p.get('full_checks') or {}).values())})")
+    if isinstance(d.get("replay"), dict):
+        r = d["replay"]
+        parts.append(f"replay={len(r.get('random_steps', []))} random + {len(r.get('window', []))}-step window "
+                     f"ok ({r.get('wall_s', 0):.2f}s)")
+    return " ".join(parts)
+
+
 def format_track_o_report(rep: V2EvalReport, title: str = "apin v2 eval-o") -> str:
-    lines = [f"[{title}] outcome={rep.outcome} mode={rep.mode} submission={safe_text(rep.submission)} "
+    lines = [f"[{title}] lane={rep.lane} outcome={rep.outcome} mode={rep.mode} submission={safe_text(rep.submission)} "
              f"sha256={rep.source_sha256[:16] or '?'}",
              f"  {rep.note}"]
     if rep.panel:
@@ -1409,6 +1555,8 @@ def format_track_o_report(rep: V2EvalReport, title: str = "apin v2 eval-o") -> s
             if r.error:
                 line += f" ERROR {safe_text(r.error)}"
             lines.append(line)
+            if r.diagnostics:
+                lines.append(f"      {rep.lane}: {safe_text(lane_summary(r.diagnostics))}")
         if t.gate:
             g = t.gate
             lines.append(f"    gate: worst upper {_fmt(g.get('worst_upper'), '.4f')} on {g.get('worst_upper_functional')}, "

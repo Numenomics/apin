@@ -1,0 +1,56 @@
+# Lane C3: nonlinear transport (Pass 3)
+
+Lane C3 changes one seam: a diffeomorphism `theta = T(z)` under which the parent's sampler runs
+in a latent space. The submission defines only:
+
+```python
+requires = ["grad"]            # or [] for density-only adaptation
+
+def adapt_transport(oracle, budget, rng):     # budget.max_evaluations is the adaptation share
+    return transport_tuning, z0               # z0 is a LATENT point
+
+def forward(tuning, z):        return theta, log_abs_det_J
+def pullback_grad(tuning, z, grad_theta):     return grad_z   # J^T grad_theta + grad_z log|det J|
+def inverse(tuning, theta):    return z
+```
+
+`transport_tuning` must be a dict with a step size `"eps"` in `[1e-8, 10]` for the latent NUTS.
+Defining `approximate`, `adapt`, `transition`, `adapt_metric` or `init_kernel` is refused.
+
+## What the parent does
+
+1. Runs `adapt_transport` in a confined worker against the replicate's counter (adaptation share:
+   `max_evaluations - max(8, max_evaluations // 2)`).
+2. Starts a new confined worker that holds only the frozen tuning and has no oracle. It answers
+   `forward`, `inverse` and `pullback_grad` requests, one at a time.
+3. Checks the transport at >= 32 points it picks with an RNG seeded from OS entropy, 3/4 in the bulk
+   (`z ~ N(0, 0.7^2)`) and 1/4 in the tails (`z ~ N(0, 2.2^2)`), plus `z0`: round trips, the
+   finite-difference Jacobian's log-determinant against `log_abs_det_J`, and `pullback_grad`
+   against `J^T v + grad log|det J|`. Above 12 dimensions the full Jacobian runs on probes from
+   every stratum (bulk, tail, visited) and the rest get a directional check. Any non-finite value
+   is refused.
+4. Runs unit-metric NUTS in z space on the same counter (`log p(T(z)) + log|det J(z)|`).
+5. Starts one more fresh transform worker with the same frozen tuning. For every accepted latent
+   state it must reproduce, bit for bit, the scored `T(z)`, the chain's `log p + log|det J|` and
+   its pulled-back gradient (so the map may not change while it serves the chain). That worker
+   then gets the probe checks again, at the visited latent states.
+
+Draws (`T(z)`) are scored like Track O's: the same real-posterior panel and the same SBC.
+
+## Starting code
+
+`start.py` (copied to `submission.py`) is a diagonal affine whitening from Stan's warmup. Its
+warmup core is a byte-for-byte copy of `harness/stan_warmup.py`.
+`examples/v2_controls/c3_tail_defect.py` is a transport with a wrong log-determinant in its tails
+only; the parent's probes reject it.
+
+## Running it
+
+```bash
+uv run apin autoresearch screen --lane C3 --submission autoresearch/lanes/C3/submission.py
+uv run apin v2 eval --lane C3 --submission autoresearch/lanes/C3/submission.py --models blr --reps 2
+```
+
+Exit code 0: the diagnostic completed; 1: the submission failed; 2: setup error (no verdict).
+A result is at most "passed the 0.1-SD bench gate at this budget"; never describe it as correct,
+exact, unbiased or proven.

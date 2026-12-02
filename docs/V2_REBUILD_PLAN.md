@@ -44,8 +44,8 @@ Synthetic shapes (`harness/shapes.py`) are **never scored**; they remain strictl
 | Pass | Deliverable | Exit Condition | Status |
 |---|---|---|---|
 | **Pass 1** *(Implemented & Sol-reviewed)* | **Diagnostic-only** isolated Track `O` execution path (`harness/v2_ipc.py` + private Linux namespaces/seccomp `harness/ns.py`), strict worker boundary & true absolute monotonic deadline, scalar oracle, binary `(draws, log_weights)` wire contract, exact unified `SummaryReference` + `DrawReference` parity mapping, typed diagnostic report, budget-bounded Stan NUTS port (`harness/stan_warmup.py` + `O/start.py`), real CLI smoke | Run `blr` (52 functionals) and `eight_schools_noncentered` (84 functionals) through both CLI entry points (`apin v2 eval-o` and `apin autoresearch screen --lane O`) under the host lock. Verify density flags (`propto=False` vs `propto=True` on `eight_schools_noncentered`), `-inf` zero-weight round-trip, parent-owned limits/deadlines/reaping, exact ordered-list `SummaryReference`↔`DrawReference` parity, `SetupError` handling, zero regressions in `pytest -q`, and **3 `gpt-6.2-sol` review checkpoints closed**. | **DONE** |
-| **Pass 2** *(Next)* | Shared verifier-owned panel & paired scoring design, data-dependent multi-family SBC (`log p(y\|theta)` + randomized ties + prior-only negative control), budget-stratified bias diagnostics, whole-panel empirical calibration of `R`, budgets, gated decision table (Welch/Student-t, non-shrinking shared ref MCSE, wrong bound, equality at `0.1`), `ESS_eff` uncertainty & diagnostic `4B/B`. *(Strip legacy `test_v2_rebuild.py` / `screen.py` Markov compat shims as clean v2 replaces them.)* | Measure ordinary Stan NUTS, a weighted non-MCMC method (Laplace+IS), a prior-only negative control, and biased controls across independent whole panels on matched panel designs. Publish baseline repeatability, control detection rates with uncertainty, and runtime BEFORE selecting official `R`, budgets, and freezing v2 denominators. | **NEXT** |
-| **Pass 3** | Component lanes `C1`, `C2`, `C3` one seam at a time built cleanly on `harness/v2_ipc.py` + `harness/ns.py` (`C1` parent NUTS + revalidated metric/x0; `C2` zero-oracle `init_kernel(warmup_state, rng)` + parent-observed step boundary + exact-draw invariance/mixing/replay + non-reversible positive control; `C3` explicit transform RPCs + parent-owned stratified bulk/tail/visited-state Jacobian probes) + fresh-data checks + full release fingerprint. *(No legacy `A0`–`A4` / `ipc.py` / `grade.py` compatibility needed.)* | Demonstrate lane-local baseline parity, `C2` invariance/mixing/replay (including non-reversible kernel), and `C3` parent-owned probe rejection. Bind denominators to full release fingerprint before any official freeze. Add IPC batching only where profiling justifies it. | Pending |
+| **Pass 2** *(Committed at `e4ac0ff`)* | Shared verifier-owned panel (`v2_panel.py`), gated decision table + resolution-safe `ESS_eff` + paired within-model replicate-block bootstrap (`v2_eval.py`), data-dependent 3-family isolated SBC (`v2_sbc.py`), controls (`examples/v2_controls/`), and empirical calibration (`scripts/calibrate_v2_panel.py`, `docs/V2_CALIBRATION_REPORT.md`) | 47/47 Pass 2 + rebuild fast tests, 6/6 slow tests, 287/287 combined suite, full calibration report, Sol Checkpoints 1 & 2 closed (all P1/P2 findings fixed & regression-tested). | **DONE** |
+| **Pass 3** *(Current Active Assignment)* | Component lanes `C1`, `C2`, `C3` one seam at a time built cleanly on `harness/v2_ipc.py` + `harness/ns.py` + `harness/v2_nuts.py` + `harness/stan_warmup.py` (`C1` parent NUTS + revalidated metric/`x0`; `C2` zero-oracle `init_kernel(warmup_state, rng)` + parent-observed step boundary + exact-draw invariance/mixing/replay + non-reversible positive control; `C3` explicit transform RPCs + parent-owned stratified `>=32`-probe bulk/tail/visited-state Jacobian validation) + fresh-data checks for component lanes + full v2 release fingerprint (`harness/v2_fingerprint.py`). | Demonstrate lane-local baseline parity (`C1`/`C2`/`C3` vs `O/start.py`), `C2` invariance/mixing/replay (including a non-reversible kernel positive control), `C3` parent-owned stratified probe rejection, fresh-data SBC parity for `C1`/`C2`/`C3`, full release fingerprint hashing every real pass/fail dependency, and bounded `gpt-6.2-sol` reviews closed. | **NEXT** |
 | **Pass 4** | Clean-slate offline Harbor v2 tasks (`O`, `C1`, `C2`, `C3` only; no non-shipped datasets or private draws in agent image), clean-slate Flywheel v2 D1 schema & UI (`O`, `C1`, `C2`, `C3`, `S`; verifier-owned scoring with zero v1 `A0`–`A4` or dual-column compat shims), onboarding docs, and outright deletion of retired v1 code (`A0`–`A4`, `S2`–`S3`, `harness/grade.py`, `harness/tracks.py`, legacy `harness/ipc.py`, legacy `frozen_scores.json`/`yardstick.json`) | Pass cold offline Harbor verifier smoke (networking disabled), Flywheel `worker.test.mjs` + `scale.test.mjs` + migration/backfill/lease/purge tests, and end-to-end independent promotion. Freeze v2 release artifacts and remove all retired v1 files. | Pending |
 
 ---
@@ -299,15 +299,99 @@ Before handing back to the coordinator, Opus MUST obtain independent read-only c
 
 ---
 
-## 4. PASS 3–4 BLUEPRINT (Context Only — Subsequent Passes)
+## 4. PASS 3 SPECIFICATION (Current Active Assignment for Claude Opus 5.5 Medium)
 
-### Pass 3 — Component Lanes `C1`, `C2`, `C3` (One Seam at a Time)
-- **`C1` (Warmup):** Isolated `adapt_metric`; parent revalidates metric/shape/finiteness/`x0` provenance, then drives Stan 2.37 multinomial NUTS (`harness/v2_nuts.py`) directly in parent on the same `Counter`.
-- **`C2` (Kernel):** Parent runs Stan windowed warmup (`harness/stan_warmup.py`, explicit `window_mean=None` fallback) and passes `warmup_state` to **zero-oracle** `init_kernel(warmup_state, rng)` with explicit cold-position ownership & legal `aux_spec`. Keep parent-observed step boundary + fresh-process bit-exact replay + exact-draw invariance/aux-stationarity/dispersed-start mixing on `shapes.py` + non-reversible positive control. Add batching only where profiling justifies it AND preserves parent-owned provenance/call counts.
-- **`C3` (Transport):** Isolated `adapt_transport` + explicit worker RPCs (`forward`, `inverse`, `pullback_grad`) on frozen tuning; parent owns probe selection, finite differences, Jacobian checks, and NUTS acceptance. Fix `z` vs `theta` probe space, enforce `n_probes >= 32`, stratify full-determinant checks across bulk, tails, and visited states, and reject nonfinite FD operands.
-- **Fresh-Data Parity & Release Fingerprint:** Give component lanes earning posterior frontier credit the same fresh-data checks, and bind denominators to the full release fingerprint (references/halves, targets/data/costs, BridgeStan build identity, split, budgets, functional spec, baseline source, keeping wall-time baselines separate) **before** any official freeze.
+> **Scope discipline for Opus (Pass 3 — Zero Backwards Compatibility for v2 Component Lanes):**
+> - Build `C1`, `C2`, `C3` cleanly on top of `harness/v2_ipc.py` + `harness/ns.py` + `harness/v2_nuts.py` + `harness/stan_warmup.py` + `harness/v2_eval.py` + `harness/v2_sbc.py`!
+> - Do **NOT** touch `harbor/`, `flywheel/`, `models/`, or `data/` yet (Pass 4), and do **NOT** delete legacy `A0`–`A4`/`S2`–`S3`/`tracks.py`/`grade.py`/`ipc.py` yet (Pass 4 handles the clean retirement sweep all at once!). Also keep the 7 legacy `judge_digest()` modules untouched in Pass 3 so all existing tests stay green until Pass 4 retires them cleanly.
+> - Do **NOT** freeze official v2 denominators yet (only build and test the full release fingerprint module!).
+> - Do **NOT** run `git commit` or `git push`.
+> - **Bounded `gpt-6.2-sol` (`reasoningEffort: high`) reviews:** 2 structured checkpoints (max 3 total Sol rounds). Fix all P0/P1 findings and hand back!
 
-### Pass 4 — Offline Harbor, Flywheel `0007_v2_lanes.sql`, Onboarding & Clean Retirement
+### 4.1 Lane `C1` — Warmup & Preconditioning (`harness/v2_lanes.py`, `harness/v2_ipc.py`, `autoresearch/lanes/C1/`)
+1. **Submission ABI (narrow seam, zero `harness.*` imports):**
+   - Must define ONLY `adapt_metric(oracle, budget, rng) -> (metric_tuning, x0)` (and optional `requires = ["grad"]` or `[]`); forbid `approximate`, `adapt`, `transition`, `init_kernel`.
+   - Supported `metric_tuning` schemas (revalidated strictly in parent!):
+     - Diagonal: `{"eps": float, "inv_m": (d,)}`
+     - Dense Cholesky: `{"eps": float, "inv_m_chol": (d, d)}` lower-triangular, positive diagonal
+     - Low-rank + diagonal: `{"eps": float, "inv_m_diag": (d,), "low_rank_u": (d, k), "low_rank_eigs": (k,)}` with orthonormal columns `U^T U = I`
+2. **Parent-Owned Execution (`run_isolated_c1` in `harness/v2_ipc.py` / `harness/v2_lanes.py`):**
+   - Runs `adapt_metric()` in the confined `v2_ipc` child worker (`ns.py` + strict sandbox + sanitized env + absolute monotonic deadline) against parent `Counter` with an explicit warmup budget share (leaving room for parent sampling on the SAME `Counter`!).
+   - Parent revalidates `metric_tuning` (schema, shapes, finiteness, positive diagonal / orthonormality, `eps` bounds), validates `x0` shape/finiteness, AND checks **`x0` provenance** (parent checks `x0` was evaluated cleanly or evaluates/charges finite `log_density_gradient(x0)` in parent on the SAME `Counter` so a submission cannot smuggle an unbilled or non-finite starting point!).
+   - Parent then drives **trusted Stan 2.37 multinomial NUTS (`harness/v2_nuts.py::nuts_metric_transition`) directly in the parent process** on the **same `Counter`** (zero IPC overhead during sampling, all-in cost billed from call #1, using the same budget-safe `sampling_schedule` so NUTS never trips `max_evaluations` or pads draws!).
+3. **Self-contained baseline:** `autoresearch/lanes/C1/{start.py, submission.py, program.md}` — standalone Stan 2.37 diagonal windowed warmup (`adapt_metric`) passing `logdensity.check_imports()`. Verify lane-local baseline parity (reasonable agreement & clean completion on `blr` + SBC).
+
+### 4.2 Lane `C2` — Transition Kernel (`harness/v2_lanes.py`, `harness/v2_ipc.py`, `autoresearch/lanes/C2/`)
+1. **Submission ABI (Zero-Oracle Initializer + Pure Markov Transition!):**
+   - Must define ONLY:
+     - `init_kernel(warmup_state, rng) -> (kernel_tuning, chain0, betas, aux_spec)` — **ZERO oracle calls** (no `oracle` argument is passed to `init_kernel`!).
+     - `transition(tuning, chain, oracle, rng) -> next_chain`
+   - Forbid `approximate`, `adapt`, `adapt_metric`, `adapt_transport`.
+   - `warmup_state` provided by parent Stan windowed warmup (`harness/stan_warmup.py`):
+     `{"x0": (d,), "eps": float, "inv_m": (d,), "mean": (d,), "sd": (d,), "window_closed": bool, "adapt_evals": int}`
+     with explicit deterministic fallback when `window_mean is None` (`mean = x0.copy()`, `sd = np.sqrt(inv_m)`, `window_closed = False`).
+   - Parent owns cold-position validation: cold walker(s) (`beta == 1.0`) MUST start at `warmup_state["x0"]` (parent enforces exact match `np.array_equal(cold_pos, x0)` or overwrites/rejects mismatch with `ContractError` so `init_kernel` cannot sneak in a shifted start!), validates legal `betas` and `aux_spec` (`none`, `standard_normal`, `unit_sphere`, `rademacher`, `uniform_01`, `dict`), and freezes `kernel_tuning` (SHA-256 digest checked across steps).
+2. **Parent-Observed Step Boundary + Fresh-Process Bit-Exact Replay:**
+   - Sampling uses a **parent-observed step boundary** over `v2_ipc` (`TAG_CMD_C2_INIT`, `TAG_CMD_C2_STEP`): for EVERY step `t`, parent sends `(step_seed, chain_state)` to the confined child, serves scalar oracle RPCs through parent `Counter`, validates returned `(position, aux)`, checks per-step position provenance & finiteness, and records parent-observed call counts.
+   - Fresh-process unbilled **bit-exact replay** on `>= 10` random steps + a contiguous 5-step window in a brand-new confined worker verifies identical output `(position, aux)` AND identical per-step oracle call counts!
+   - Do **NOT** add `TAG_CMD_RUN_CHAIN` batching in Pass 3 (keep parent-observed step boundary cleanly).
+3. **Exact-Draw Global-Balance Invariance, Aux Stationarity & Dispersed-Start Mixing (Unit-Test Gate on `shapes.py` — NEVER Scored!):**
+   - Add `check_c2_invariance(submission_path, ...)` in `harness/v2_lanes.py` running exact-draw global-balance invariance, declared `aux_spec` stationarity, and dispersed-start mixing on `harness/shapes.py` targets (`IllCondGaussian`, `NealsFunnel`, `Banana`, `StudentT`) through `v2_ipc`'s confined step worker — strictly pass/fail (NEVER produces a score or speedup!).
+4. **Baselines & Positive/Negative Controls:**
+   - `autoresearch/lanes/C2/{start.py, submission.py, program.md}` — standalone Stan 2.37 multinomial NUTS implementing `init_kernel(warmup_state, rng)` + `transition(tuning, chain, oracle, rng)`.
+   - **Non-reversible positive control** (e.g. `examples/v2_controls/c2_nonreversible_ghmc.py` — persistent-momentum / Horowitz GHMC with declared `aux_spec = "standard_normal"` or non-reversible lifted kernel): MUST PASS `check_c2_invariance` (including `aux_spec` stationarity + replay) AND SBC!
+   - **Broken kernel negative control** (e.g. unadjusted Langevin or wrong-sign momentum flip): MUST FAIL `check_c2_invariance`!
+
+### 4.3 Lane `C3` — Nonlinear Transport (`harness/v2_lanes.py`, `harness/v2_ipc.py`, `harness/v2_nuts.py`, `autoresearch/lanes/C3/`)
+1. **Submission ABI (narrow diffeomorphic transport seam, zero `harness.*` imports):**
+   - Must define ONLY `adapt_transport(oracle, budget, rng) -> (transport_tuning, z0)`, `forward(tuning, z) -> (theta, log_abs_det_J)`, `pullback_grad(tuning, z, grad_theta) -> grad_z`, `inverse(tuning, theta) -> z`.
+   - Forbid `approximate`, `adapt`, `transition`, `adapt_metric`, `init_kernel`.
+2. **Explicit Worker Transform RPCs & Parent-Owned NUTS + Stratified Probes:**
+   - Phase 1 (isolated child): runs `adapt_transport(oracle, adapt_budget, rng)` against parent `Counter`, returns frozen `transport_tuning` + `z0` (explicitly in latent **`z`** space!).
+   - Phase 2 (separate post-adaptation confined worker holding ONLY frozen `transport_tuning` — NO oracle access!): exposes explicit binary/framed RPCs:
+     - `TAG_CMD_C3_FORWARD`: `z -> (theta, log_abs_det_J)`
+     - `TAG_CMD_C3_INVERSE`: `theta -> z`
+     - `TAG_CMD_C3_PULLBACK_GRAD`: `(z, grad_theta) -> grad_z`
+   - **Fix `harness/v2_nuts.py::validate_transport_randomized` (Astra P0 #10!):**
+     - Enforce `n_probes >= 32` strictly (reject `< 32`!).
+     - Explicitly distinguish `extra_z_points` (latent `z` states, such as accepted chain states!) vs `extra_theta_points` (target `theta` states, converted via `inverse`), fixing the `z`/`theta` mismatch!
+     - **Stratify full finite-difference determinant checks across bulk, tails, AND visited chain states** (fixing the `d > 12` bug where all 8 determinant checks came only from bulk!).
+     - Explicitly reject ANY nonfinite finite-difference operand (`theta_plus`, `theta_minus`, `ldj`, `z_back`, `grad_z`) with `ContractError`.
+   - Parent owns ALL probe selection (hidden RNG), finite differences, Jacobian/log-det/pullback checks, pre-sampling probes (`>= 32` bulk + tail), trusted latent NUTS transitions (`v2_nuts.make_nuts_transport_transition` calling worker RPCs on the SAME parent `Counter`), and post-sampling visited-state probes on accepted `z` states!
+3. **Self-contained baseline & negative control:**
+   - `autoresearch/lanes/C3/{start.py, submission.py, program.md}` — standalone Stan 2.37 diagonal affine whitening transport (`adapt_transport`, `forward`, `pullback_grad`, `inverse`).
+   - **Local-defect transport negative control** (correct near origin/first 3 points, wrong `log_abs_det_J` in tail or visited region): MUST BE REJECTED by parent-owned stratified `>= 32`-probe validation!
+
+### 4.4 Fresh-Data Parity, Unified CLI & Full Release Fingerprint (`harness/v2_fingerprint.py`, `harness/v2_eval.py`, `harness/v2_sbc.py`, `harness/cli.py`)
+1. **Fresh-Data Parity for Component Lanes:**
+   - Extend `v2_eval.evaluate_lane_v2(lane, submission, ...)` and `v2_sbc.run_sbc(..., lane=lane)` so `O`, `C1`, `C2`, `C3` all run through the **exact same real-posterior panel AND 3-family data-dependent SBC**! (Every component lane earning posterior frontier credit passes the exact same fresh-data checks as Track `O`!)
+   - Wire `uv run apin v2 eval --lane <O|C1|C2|C3> --submission <path> ...` and `uv run apin autoresearch screen --lane <O|C1|C2|C3> --submission <path>` cleanly.
+2. **Full v2 Release Fingerprint (`harness/v2_fingerprint.py` — New Module):**
+   - Compute deterministic `release_fingerprint(...) -> dict` (and compact SHA-256 hex digest) covering EVERY real dependency of pass/fail BEFORE any official v2 freeze (Pass 4):
+     - All v2 evaluator & lane code modules (`v2_ipc`, `ns`, `worker_env`, `sandbox`, `stan_warmup`, `v2_nuts`, `v2_targets`, `v2_panel`, `v2_eval`, `v2_sbc`, `v2_lanes`, `v2_fingerprint`, `reference`, `gate`, `cost`, `shapes`, `invariance`),
+     - Reference summaries + halves hashes (`models/reference/<m>.json` & `models/reference/halves/<m>.json`),
+     - Target `.stan`, data file, and `models/costs.json` hashes,
+     - BridgeStan version / library identity,
+     - `PanelSpec` (`panel_version`, `panel_seed`, split, required/reported models, reps, budget curves/strata, SBC settings),
+     - Baseline `start.py` SHA-256,
+     - `numpy` & `scipy` versions,
+     - Explicitly keeping **machine-specific wall-time baselines separate** from the score/pass-fail release fingerprint!
+
+### 4.5 Pass 3 Verification & Bounded `gpt-6.2-sol` Reviews (Max 3 Rounds)
+1. **Tests (`tests/test_v2_pass3.py`):**
+   - `C1`: ABI rejection (forbids `transition`/`approximate`), parent metric validation (diag, dense Cholesky, low-rank+diag, non-orthonormal rejection, `x0` provenance/finiteness), parent NUTS execution on same `Counter`, baseline parity vs `O/start.py` on synthetic target & SBC.
+   - `C2`: zero-oracle `init_kernel(warmup_state, rng)` (including `window_mean=None` fallback!), cold-position `x0` ownership enforcement, parent-observed step boundary + fresh-process bit-exact replay (positions, aux, call counts), `check_c2_invariance` passing on `C2/start.py` AND on non-reversible GHMC positive control, failing on broken kernel negative control, and SBC passing on `C2/start.py`.
+   - `C3`: explicit `FORWARD`/`INVERSE`/`PULLBACK_GRAD` worker RPCs on frozen tuning (zero oracle access in Phase 2), parent-owned stratified `>= 32`-probe validator catching a local tail/visited-state Jacobian defect (`d > 12` stratified determinant test + nonfinite FD operand rejection + `extra_z_points` vs `extra_theta_points` test), and `C3/start.py` passing synthetic target + SBC.
+   - `v2_fingerprint`: changing any target `.stan`, data, reference, half, cost price, panel seed, baseline source, or v2 module changes the release fingerprint; changing machine/wall-time metadata does NOT change it!
+   - Slow tests (`@pytest.mark.slow`): real BridgeStan `blr` diagnostic run for `C1/start.py`, `C2/start.py`, and `C3/start.py` via `apin v2 eval --lane <L>`.
+   - Full regression check: `uv run pytest -q tests/test_v2_pass1.py tests/test_v2_pass2.py tests/test_v2_pass3.py tests/test_v2_rebuild.py tests/test_harbor_scoring.py`.
+2. **Bounded `gpt-6.2-sol` (`reasoningEffort: high`) Reviews (2 Checkpoints, max 3 rounds):**
+   - **Checkpoint 1:** Review `C1`/`C2`/`C3` IPC seams (`v2_ipc.py`, `v2_lanes.py`, `v2_nuts.py`), zero-oracle `C2` init + replay, `C3` parent-owned stratified probes, and `v2_fingerprint.py`. Fix all P0/P1 findings.
+   - **Checkpoint 2 (Final):** Review final diff, test results (`pytest -q` + `-m slow`), and real CLI outputs for `C1`/`C2`/`C3`. Close any P0s and hand back!
+
+---
+
+## 5. PASS 4 BLUEPRINT (Clean-Slate Harbor, Flywheel & Legacy Retirement — Final Pass)
 - **Offline Harbor (`harbor/`):** Strictly respect `data/SOURCES.md` (no fetch-only datasets in agent image; no private draws under `models/` since `scripts/build_harbor_base.py:39` allowlists `models/`). Move prebuilt `.so` discovery and offline library resolution (from actual callers, bypassing `stan_library.tree()`'s Makefile check) into Pass 4. Inject private draws, instances, and hidden seeds only into the separate verifier container. Pass cold offline verifier smoke with networking disabled.
 - **Flywheel Migration `0007_v2_lanes.sql` & `flywheel/src/index.ts`:** Use actual production routes (`POST /api/verify/claim`, `POST /api/verify/:id/result`, `/api/admin/nodes/:id/verify`) and actual CLI entry points (`evaluate_lane_trial`, `rerun_for_verification`, `_ar_verify_next`, `real_gate.load`). Release-owned active yardstick per v2 lane; separate `claimed_speedup` (optional scheduling hint) from `verified_speedup` (review bar, step walk, chart, frontier); allow independent verifier pass (`state='replicated'`) to move `frontier_step`; sync `REAL_GATE` required membership/count with versioned verifier panel; keep `S.engine`/`S.rewind` outside posterior frontier; keep full per-functional reports outside the 8 KiB `metrics` cap; rewrite all triggers (`ai`/`au`/`ad`), partial indexes, settle statements, backfill, `seed_from_apin.py`, `worker.test.mjs`, and `scale.test.mjs`, testing incremental-vs-fresh-backfill equivalence after first trial (including no client claim), backdated insert, score change, deletion, retraction, lease replacement, and verifier purge.
 - **Clean Retirement & Docs (Last Step of Pass 4):** Migrate all legacy consumers (`score.py`, `systems_lanes.py` `machine_fingerprint()`, `rewind.py` `S3/tasks.json`, `records.py`, `harbor/verify.py`, `sync_harbor_tests.py`, `freeze_harbor_references.py`), update `AGENTS.md`, `README.md`, `BENCH.md`, `PROTOCOL.md`, `auto-research.md`, `RULINGS.md` (`R-001`, `R-006`–`R-009`), `join.txt`, `flywheel/public/join.txt`, freeze release artifacts, and then delete retired `autoresearch/lanes/{A0..A4,S2,S3}` and `harness/tracks.py`.

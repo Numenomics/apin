@@ -351,6 +351,7 @@ class SBCReport:
     failure: dict | None = None  # the first dataset that failed: family, index, error
     source_sha256: str = ""  # of the snapshotted file every dataset ran
     strict_sandbox: bool = True
+    lane: str = "O"  # every v2 lane (O, C1, C2, C3) runs the same families, datasets and tests
     total_cost: float = 0.0
     wall_s: float = 0.0
 
@@ -360,8 +361,11 @@ class SBCReport:
 
 def run_sbc(submission: Path | str, *, panel_version: str = "v2-sbc-cal-1", panel_seed: int = 20261202,
             n_per_family: int = 12, families: tuple[str, ...] = tuple(FAMILIES), budget: ApproxBudget = SBC_BUDGET,
-            alpha: float = SBC_ALPHA, strict_sandbox: bool = True) -> SBCReport:
+            alpha: float = SBC_ALPHA, strict_sandbox: bool = True, lane: str = "O") -> SBCReport:
     """Run the submission on `n_per_family` fresh datasets of each family, each in a confined worker.
+
+    `lane` (O, C1, C2, C3; harness/v2_lanes.py) picks how one dataset is run; the datasets, seeds,
+    budget and rank tests are the same for every lane.
 
     Snapshots the submission file once into a private temporary directory before running any dataset
     so `source_sha256` binds every dataset to the exact same source bytes. A candidate failure on
@@ -371,6 +375,10 @@ def run_sbc(submission: Path | str, *, panel_version: str = "v2-sbc-cal-1", pane
     import tempfile
     from . import v2_ipc
 
+    from . import v2_lanes
+
+    if lane not in v2_lanes.LANES:
+        raise ValueError(f"unknown v2 lane {lane!r} (lanes: {', '.join(v2_lanes.LANES)})")
     if n_per_family < 2:
         raise ValueError("SBC needs at least 2 datasets per family")
     unknown = [f for f in families if f not in FAMILIES]
@@ -389,20 +397,20 @@ def run_sbc(submission: Path | str, *, panel_version: str = "v2-sbc-cal-1", pane
         snap, digest = v2_ipc.snapshot_source(sub, Path(tmp))
         return _run_sbc_snapshot(snap, str(sub), digest, panel_version=panel_version, panel_seed=panel_seed,
                                  n_per_family=n_per_family, families=families, budget=budget, alpha=alpha,
-                                 strict_sandbox=strict_sandbox)
+                                 strict_sandbox=strict_sandbox, lane=lane)
 
 
 def _run_sbc_snapshot(snap: Path, display_sub: str, digest: str, *, panel_version: str, panel_seed: int,
                       n_per_family: int, families: tuple[str, ...], budget: ApproxBudget, alpha: float,
-                      strict_sandbox: bool) -> SBCReport:
-    from . import v2_ipc
+                      strict_sandbox: bool, lane: str = "O") -> SBCReport:
+    from . import v2_lanes
 
     t_start = time.perf_counter()
     rep = SBCReport(passed=False, reason="", submission=display_sub, panel_version=panel_version,
                     panel_seed=int(panel_seed), alpha=float(alpha), n_datasets_per_family=int(n_per_family),
                     budget={"max_draws": budget.max_draws, "max_evaluations": budget.max_evaluations,
                             "max_seconds": budget.max_seconds}, families={}, source_sha256=digest,
-                    strict_sandbox=bool(strict_sandbox))
+                    strict_sandbox=bool(strict_sandbox), lane=lane)
     us: dict[str, dict[str, list[float]]] = {}
     for fam in families:
         info = {"n_completed": 0, "dims": [], "n_obs": [], "costs": [], "wall_s": 0.0, "kish_ess": [], "quantities": {}}
@@ -413,8 +421,8 @@ def _run_sbc_snapshot(snap: Path, display_sub: str, digest: str, *, panel_versio
             seed = run_seed(fam, panel_version, panel_seed, i)
             t0 = time.perf_counter()
             try:
-                res = v2_ipc.run_isolated_approximate(inst, snap, budget, seed=seed, cost_weights=SYNTHETIC_COST_WEIGHTS,
-                                                      strict_sandbox=strict_sandbox)
+                res = v2_lanes.run_lane(lane, inst, snap, budget, seed=seed, cost_weights=SYNTHETIC_COST_WEIGHTS,
+                                        strict_sandbox=strict_sandbox)
                 rng = verifier_rng(fam, panel_version, panel_seed, i)
                 pool, meta = rank_draws(res.draws, res.weights, res.log_weights is not None, rng)
                 q_draws = inst.quantities(pool)
@@ -473,7 +481,8 @@ def _finish_family(info: dict) -> None:
 
 
 def run_sbc_panel(submission: Path | str, panel: Any, *, strict_sandbox: bool = True,
-                  budget: ApproxBudget = SBC_BUDGET) -> SBCReport:
+                  budget: ApproxBudget = SBC_BUDGET, lane: str = "O") -> SBCReport:
     """SBC with the panel's version, seed and datasets per family."""
     return run_sbc(submission, panel_version=panel.panel_version, panel_seed=panel.panel_seed,
-                   n_per_family=panel.sbc_datasets_per_family, budget=budget, strict_sandbox=strict_sandbox)
+                   n_per_family=panel.sbc_datasets_per_family, budget=budget, strict_sandbox=strict_sandbox,
+                   lane=lane)

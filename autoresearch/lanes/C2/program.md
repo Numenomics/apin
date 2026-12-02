@@ -1,0 +1,74 @@
+# Lane C2: transition kernels (Pass 3)
+
+Lane C2 changes one seam: the Markov transition. The submission defines only:
+
+```python
+requires = ["grad"]            # or [] for a density-only kernel
+
+def init_kernel(warmup_state, rng):          # no oracle: it cannot evaluate the target
+    return kernel_tuning, chain0, betas, aux_spec
+
+def transition(tuning, chain, oracle, rng):  # chain.position, chain.aux
+    return next_position, next_aux           # or a Chain-like object with .position and .aux
+```
+
+Defining `approximate`, `adapt`, `adapt_metric` or `adapt_transport` is refused.
+
+`warmup_state` comes from the parent's own Stan windowed warmup:
+`{"x0", "eps", "inv_m", "mean", "sd", "window_closed", "adapt_evals", "evals_per_step"}`. When no
+variance window closed (a short warmup), `mean` is `x0` and `window_closed` is `False`. The parent
+runs `n_steps = min(max_draws, evaluations left // 8)` transitions; `evals_per_step` is the largest
+power of two (8 to 1024) not above `evaluations left // n_steps`. It is a guide: the budget is
+enforced on the total, and a kernel that goes past `max_evaluations` fails. The invariance gate
+runs your kernel with every `evals_per_step` value your scored runs used.
+
+- `chain0`: position `(d,)`, or `(walkers, d)` with one `beta` per walker; `betas` in `(0, 1]`
+  with at least one `1.0`. Every cold walker (`beta == 1`) must start exactly at
+  `warmup_state["x0"]`. Draws are the first cold walker's positions.
+- `aux_spec`: `"none"`, `"standard_normal"`, `"unit_sphere"`, `"rademacher"`, `"uniform_01"`, or
+  a dict in the harness vocabulary (`normal`, `unit_sphere`, `uniform_discrete`, `product`). `aux`
+  must be a draw-shaped value of that law; the invariance gate tests that the kernel keeps it
+  stationary. `rademacher` and `uniform_01` take one value per coordinate (an array shaped like the
+  position: all `+-1.0`, or all in `[Phi(-8), Phi(8)]`, about `[6.2e-16, 1 - 6.7e-16]`); the gate
+  checks them through an exact change of variables to a standard normal. They are top-level laws
+  only (not inside `product`).
+- `chain0`'s aux is checked against the law and then replaced: a scored chain starts from the
+  parent's own draw of the declared law, as the gate's chains do.
+- `kernel_tuning` is frozen: its digest is checked after every step.
+
+## What the parent checks
+
+- Every step is a separate request: the parent sends `(seed, position, aux)`, serves the oracle
+  calls, and checks the returned position (shape, finiteness, provenance: a new position must
+  have been evaluated with a finite log density during that step) and aux.
+- A run needs at least 10 transitions. Before the first step the parent picks, from OS entropy
+  you never see, 10 random steps and a contiguous 5-step window; a fresh worker replays them.
+  Positions, aux and per-step oracle call counts must match bit for bit (so: no hidden state, no
+  clocks). Hot walkers (`beta < 1`) may start anywhere, but the parent evaluates and bills each
+  start.
+- `check_c2_invariance` (harness/v2_lanes.py) runs exact-draw global-balance invariance, aux
+  stationarity and dispersed-start mixing on all four analytic targets, for every `evals_per_step`
+  value, then replays 10 random and 5 consecutive steps of each of those runs in a fresh worker.
+  It is pass/fail, never a score. In gated mode a C2 report with a failed gate is
+  `kernel_failed`, and a paired comparison promotes a C2 candidate only when its report carries a
+  passing gate for the same source bytes, panel seed and settings, and its baseline is this
+  lane's `start.py`.
+- Draws are scored like Track O's: the same real-posterior panel and the same 3-family SBC.
+
+## Starting code
+
+`start.py` (copied to `submission.py`) is Stan 2.37 multinomial NUTS with the warmup's diagonal
+metric; its core is a byte-for-byte copy of `harness/stan_warmup.py`.
+`examples/v2_controls/c2_nonreversible_ghmc.py` is a non-reversible (persistent-momentum) kernel
+that declares `aux_spec = "standard_normal"`.
+
+## Running it
+
+```bash
+uv run apin autoresearch screen --lane C2 --submission autoresearch/lanes/C2/submission.py
+uv run apin v2 eval --lane C2 --submission autoresearch/lanes/C2/submission.py --models blr --reps 2
+```
+
+Exit code 0: the diagnostic completed; 1: the submission failed; 2: setup error (no verdict).
+A result is at most "passed the 0.1-SD bench gate at this budget"; never describe it as correct,
+exact, unbiased or proven.

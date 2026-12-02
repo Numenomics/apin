@@ -80,6 +80,18 @@ TAG_VAL_GRAD = 21
 TAG_RESP_ERR = 31
 TAG_RESP_SETUP_ERR = 32
 TAG_RESP_APPROX_BIN = 33
+TAG_RESP_TREE = 34  # a lane result as a tree (encode_tree)
+TAG_RESP_VEC = 35  # a C3 transform result: raw little-endian float64
+
+# Component lanes (Pass 3). One command per seam; the parent observes every boundary.
+TAG_CMD_C1_ADAPT = 7  # adapt_metric(oracle, budget, rng) -> (metric_tuning, x0)
+TAG_CMD_C3_ADAPT = 8  # adapt_transport(oracle, budget, rng) -> (transport_tuning, z0)
+TAG_CMD_C2_INIT = 50  # init_kernel(warmup_state, rng), no oracle -> (tuning, chain0, betas, aux_spec)
+TAG_CMD_C2_STEP = 51  # transition(tuning, chain, oracle, rng) -> next chain
+TAG_CMD_C3_LOAD = 52  # hand a frozen transport_tuning to a transform-only worker
+TAG_CMD_C3_FORWARD = 53  # z -> (theta, log|det J|)
+TAG_CMD_C3_INVERSE = 54  # theta -> z
+TAG_CMD_C3_PULLBACK_GRAD = 55  # (z, grad_theta) -> grad_z
 
 TAG_ERR_BUDGET = 40
 TAG_ERR_CAP = 41
@@ -197,7 +209,13 @@ def _send_frame(sock: socket.socket, tag: int, payload: bytes, deadline: float |
 # Frames other than the result (and the parent's own commands) are small: a worker cannot make
 # the parent hold megabytes of handshake, error text or oracle requests.
 MAX_CONTROL_FRAME_BYTES = 1024 * 1024
-_TAG_LIMITS = {TAG_RESP_APPROX_BIN: MAX_FRAME_BYTES}
+# Lane trees (C2 chain states and step results, C3 tunings) are bounded by one shared limit in both
+# directions, so a worker cannot send a state the parent would refuse to send back (the C2 step
+# loop echoes the chain), and a tree never asks for more than LANE_TREE_BYTES of memory per frame.
+LANE_TREE_BYTES = 16 * 1024 * 1024
+_TAG_LIMITS = {TAG_RESP_APPROX_BIN: MAX_FRAME_BYTES, TAG_RESP_TREE: LANE_TREE_BYTES,
+               TAG_CMD_C2_INIT: LANE_TREE_BYTES, TAG_CMD_C2_STEP: LANE_TREE_BYTES,
+               TAG_CMD_C3_LOAD: LANE_TREE_BYTES}
 
 
 def _recv_frame(sock: socket.socket, deadline: float | None, max_bytes: int = MAX_FRAME_BYTES) -> tuple[int, bytes]:
@@ -321,6 +339,119 @@ def _parse_err(payload: bytes) -> str:
         return f"{d.get('kind', 'Error')}: {str(d.get('message', ''))[:MAX_MESSAGE_CHARS]}"
     except Exception:
         return payload[:MAX_MESSAGE_CHARS].decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# Tree codec (component lanes): tunings, chain states and warmup states on the wire
+# ---------------------------------------------------------------------------
+#
+# JSON with sorted keys; ndarrays become {"__nd__": dtype, "shape": [...], "b64": raw bytes} with
+# dtype one of <f8, <i8, |b1 (other numeric arrays are converted; anything else is refused).
+# Floats keep their exact value (repr round-trips; NaN and infinities are allowed on the wire and
+# checked by whoever reads them). Tuples become lists. encode(decode(x)) == x byte for byte, so a
+# digest of the encoding is the same on both sides.
+
+_ND_KEY = "__nd__"
+_ND_DTYPES = {"<f8": np.dtype("<f8"), "<i8": np.dtype("<i8"), "|b1": np.dtype("|b1")}
+
+
+class TreeError(ValueError):
+    """A value that cannot cross the wire as a tree."""
+
+
+def _to_plain(obj: Any, depth: int = 0) -> Any:
+    import base64
+
+    if depth > 64:
+        raise TreeError("tree is nested more than 64 levels deep")
+    if obj is None or type(obj) in (bool, str, int, float):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        kind = obj.dtype.kind
+        if kind == "f":
+            arr = np.ascontiguousarray(obj, dtype="<f8")
+        elif kind in "iu":
+            if obj.size and kind == "u" and int(obj.max()) >= 2**63:
+                raise TreeError("unsigned array values do not fit int64")
+            arr = np.ascontiguousarray(obj, dtype="<i8")
+        elif kind == "b":
+            arr = np.ascontiguousarray(obj, dtype="|b1")
+        else:
+            raise TreeError(f"arrays of dtype {obj.dtype} cannot cross the wire")
+        return {_ND_KEY: arr.dtype.str, "shape": list(arr.shape), "b64": base64.b64encode(arr.tobytes()).decode("ascii")}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain(v, depth + 1) for v in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if type(k) is not str:
+                raise TreeError(f"dict keys must be str, got {type(k).__name__}")
+            if k == _ND_KEY:
+                raise TreeError(f"dict key {_ND_KEY!r} is reserved")
+            out[k] = _to_plain(v, depth + 1)
+        return out
+    raise TreeError(f"values of type {type(obj).__name__} cannot cross the wire")
+
+
+def encode_tree(obj: Any) -> bytes:
+    try:
+        return json.dumps(_to_plain(obj), sort_keys=True, separators=(",", ":"), allow_nan=True).encode("utf-8")
+    except RecursionError as exc:
+        raise TreeError("tree is nested too deeply") from exc
+
+
+def _nd_hook(d: dict) -> Any:
+    import base64
+    import binascii
+
+    if _ND_KEY not in d:
+        return d
+    if set(d) != {_ND_KEY, "shape", "b64"}:
+        raise TreeError(f"array node has keys {sorted(d)}")
+    dt = _ND_DTYPES.get(d[_ND_KEY]) if isinstance(d[_ND_KEY], str) else None
+    shape = d["shape"]
+    if dt is None or not isinstance(shape, list) or not all(type(x) is int and x >= 0 for x in shape):
+        raise TreeError("malformed array node")
+    if not isinstance(d["b64"], str):
+        raise TreeError("malformed array node")
+    try:
+        raw = base64.b64decode(d["b64"].encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError) as exc:
+        raise TreeError(f"array bytes are not base64: {exc}") from exc
+    n = 1
+    for x in shape:
+        n *= x
+    if len(raw) != n * dt.itemsize:
+        raise TreeError(f"array node has {len(raw)} bytes for shape {shape}")
+    return np.frombuffer(raw, dtype=dt).reshape(shape).copy()
+
+
+def decode_tree(payload: bytes) -> Any:
+    try:
+        return json.loads(payload.decode("utf-8"), object_hook=_nd_hook)
+    except TreeError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise TreeError(f"unreadable tree: {type(exc).__name__}: {exc}") from exc
+
+
+def tree_digest(obj: Any) -> str:
+    import hashlib
+
+    return hashlib.sha256(encode_tree(obj)).hexdigest()
+
+
+class Chain(NamedTuple):
+    """The Markov state lane C2's transition() receives: position (d,) or (walkers, d), and aux."""
+
+    position: Any
+    aux: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +679,8 @@ class IsolatedApproxResult:
     overhead_ratio: float  # (candidate_wall_s - eval_s) / eval_s
     requires: list[str] = field(default_factory=list)
     confinement: dict = field(default_factory=dict)
+    lane: str = "O"
+    diagnostics: dict = field(default_factory=dict)  # lane-specific parent observations
 
     @property
     def n_draws(self) -> int:
@@ -607,7 +740,11 @@ def authorize_requires(requires: Any, allowed: tuple[str, ...] = PASS1_REQUIRES)
     return set() if "grad" in req else {"density_only"}
 
 
-def _serve_op(sock: socket.socket, tag: int, payload: bytes, counter, dim: int, deadline: float) -> None:
+def _serve_op(sock: socket.socket, tag: int, payload: bytes, counter, dim: int, deadline: float, *,
+              clear_seen: bool = True) -> None:
+    """Answer one oracle frame from `counter` (a Counter, or any object with its two methods).
+    `clear_seen=False` keeps the Counter's per-step record of evaluated points (lane C2 checks
+    each transition's provenance against it; the caller resets it before every step)."""
     from .logdensity import BudgetExceeded, CapabilityError, ContractError
 
     if len(payload) != dim * 8:
@@ -631,14 +768,73 @@ def _serve_op(sock: socket.socket, tag: int, payload: bytes, counter, dim: int, 
     except Exception as exc:  # the target itself misbehaved; tell the worker, keep the count
         reply = (TAG_ERR_RUNTIME, f"{type(exc).__name__}: {exc}".encode("utf-8"))
     finally:
-        # Counter records each finite point for the legacy transition-provenance check, which
-        # Track O does not use; without this the evaluator would keep every point of the run.
-        counter.step_seen.clear()
+        # Counter records each finite point for the transition-provenance check, which Track O
+        # does not use; without this the evaluator would keep every point of the run.
+        if clear_seen and hasattr(counter, "step_seen"):
+            counter.step_seen.clear()
     # A native BridgeStan call cannot be interrupted by a socket timeout, so the deadline is
     # rechecked right after every synchronous oracle call.
     if time.monotonic() >= deadline:
         raise BudgetExceeded("wall-clock deadline exceeded")
     send_frame(sock, reply[0], reply[1], deadline)
+
+
+def _handshake(sock: socket.socket, deadline: float, strict_sandbox: bool, confinement: dict, *,
+               after_candidate: bool = False) -> list:
+    """INIT and DECLARE, parent side. Fills `confinement` (the worker's report) in place, so a
+    caller that catches an exception can still tell whether confinement had been reached, and
+    returns the declared `requires` list. No oracle frame is served before READY.
+
+    `after_candidate` marks a later worker of a run whose candidate code already spent the clock
+    (a replay or verification worker): a deadline there is the candidate's BudgetExceeded, not a
+    host too slow to confine a worker (SetupError)."""
+    from .logdensity import BudgetExceeded, ContractError
+    from .real_gate import SetupError
+
+    while True:
+        try:
+            tag, payload = recv_frame(sock, deadline)
+        except EOFError as exc:
+            if not confinement:
+                raise SetupError(f"worker exited before confinement: {exc}") from exc
+            raise ContractError(f"worker exited while loading the submission: {exc}") from exc
+        except BudgetExceeded as exc:
+            if not confinement and not after_candidate:  # no candidate code has run: host too slow
+                raise SetupError(f"--max-seconds ran out before the worker was confined ({exc}); "
+                                 "raise the time budget") from exc
+            raise
+        if tag == TAG_RESP_SETUP_ERR:
+            if confinement:
+                raise ContractError("worker sent a setup error after confinement")
+            raise SetupError(f"worker setup failed: {_parse_err(payload)}")
+        if tag == TAG_WORKER_CONFINED:
+            if confinement:
+                raise ContractError("worker announced confinement twice")
+            try:
+                report = dict(json.loads(payload.decode("utf-8"))) or {"mode": "?"}
+            except (ValueError, TypeError) as exc:
+                raise SetupError(f"unreadable confinement report: {exc}") from exc
+            confinement.update(report)
+            if strict_sandbox and (confinement.get("active") is not True
+                                   or confinement.get("pid_namespace") is not True):
+                raise SetupError(f"worker reports strict isolation inactive: {confinement}")
+            continue
+        if tag in ORACLE_OPS:
+            raise ContractError("oracle call before the handshake was authorized")
+        if not confinement:
+            raise ContractError(f"unexpected frame tag {tag} before confinement")
+        if tag == TAG_RESP_ERR:
+            raise WorkerError(f"submission failed to load: {_parse_err(payload)}")
+        if tag == TAG_HANDSHAKE_READY:
+            break
+        raise ContractError(f"unexpected frame tag {tag} during the handshake")
+    try:
+        declared = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ContractError(f"unreadable handshake: {exc}") from exc
+    if not isinstance(declared, dict) or set(declared) != {"requires"}:
+        raise ContractError(f"handshake must be exactly {{'requires': [...]}}, got {declared!r}")
+    return declared["requires"]
 
 
 def _run_isolated(target: Any, submission_path: Path | str, budget: Any, *, seed: int,
@@ -675,52 +871,8 @@ def _run_isolated(target: Any, submission_path: Path | str, budget: Any, *, seed
     closed = False
     survivors: list[int] = []
     try:
-        # INIT and DECLARE: no oracle frame is served before READY.
-        while True:
-            try:
-                tag, payload = recv_frame(sock, deadline)
-            except EOFError as exc:
-                if not confinement:
-                    raise SetupError(f"worker exited before confinement: {exc}") from exc
-                raise ContractError(f"worker exited while loading the submission: {exc}") from exc
-            except BudgetExceeded as exc:
-                if not confinement:  # no candidate code has run: the budget is too short for this host
-                    raise SetupError(f"--max-seconds ran out before the worker was confined ({exc}); "
-                                     "raise the time budget") from exc
-                raise
-            if tag == TAG_RESP_SETUP_ERR:
-                if confinement:
-                    raise ContractError("worker sent a setup error after confinement")
-                raise SetupError(f"worker setup failed: {_parse_err(payload)}")
-            if tag == TAG_WORKER_CONFINED:
-                if confinement:
-                    raise ContractError("worker announced confinement twice")
-                try:
-                    confinement = dict(json.loads(payload.decode("utf-8"))) or {"mode": "?"}
-                except (ValueError, TypeError) as exc:
-                    raise SetupError(f"unreadable confinement report: {exc}") from exc
-                if strict_sandbox and (confinement.get("active") is not True
-                                       or confinement.get("pid_namespace") is not True):
-                    raise SetupError(f"worker reports strict isolation inactive: {confinement}")
-                continue
-            if tag in ORACLE_OPS:
-                raise ContractError("oracle call before the handshake was authorized")
-            if not confinement:
-                raise ContractError(f"unexpected frame tag {tag} before confinement")
-            if tag == TAG_RESP_ERR:
-                raise WorkerError(f"submission failed to load: {_parse_err(payload)}")
-            if tag == TAG_HANDSHAKE_READY:
-                break
-            raise ContractError(f"unexpected frame tag {tag} during the handshake")
-
-        # AUTHORIZE
-        try:
-            declared = json.loads(payload.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise ContractError(f"unreadable handshake: {exc}") from exc
-        if not isinstance(declared, dict) or set(declared) != {"requires"}:
-            raise ContractError(f"handshake must be exactly {{'requires': [...]}}, got {declared!r}")
-        requires = declared["requires"]
+        # INIT, DECLARE and AUTHORIZE: no oracle frame is served before READY.
+        requires = _handshake(sock, deadline, strict_sandbox, confinement)
         caps = authorize_requires(requires, allowed_requires)
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -810,6 +962,160 @@ def run_isolated_markov_approximate(target: Any, submission_path: Path | str, bu
     imports it."""
     return _run_isolated(target, submission_path, budget, seed=seed, cost_weights=cost_weights,
                          strict_sandbox=strict_sandbox, mode="markov", lane=lane, allowed_requires=PASS1_REQUIRES)
+
+
+# ---------------------------------------------------------------------------
+# Component lanes (Pass 3): one confined worker per seam, parent-observed boundaries
+# ---------------------------------------------------------------------------
+
+# Worker modes and the entry points each loads. "c3fit" runs adapt_transport against the parent's
+# oracle; "c3map" is a brand-new worker holding only the frozen transport tuning, with no oracle.
+LANE_ENTRY_POINTS = {
+    "c1": ("adapt_metric",),
+    "c2": ("init_kernel", "transition"),
+    "c3fit": ("adapt_transport", "forward", "pullback_grad", "inverse"),
+    "c3map": ("adapt_transport", "forward", "pullback_grad", "inverse"),
+}
+LANE_FORBIDDEN = {
+    "c1": ("approximate", "adapt", "transition", "init_kernel", "adapt_transport"),
+    "c2": ("approximate", "adapt", "adapt_metric", "adapt_transport"),
+    "c3fit": ("approximate", "adapt", "transition", "adapt_metric", "init_kernel"),
+    "c3map": ("approximate", "adapt", "transition", "adapt_metric", "init_kernel"),
+}
+LANE_MODES = tuple(LANE_ENTRY_POINTS)
+
+
+class LaneSession:
+    """Parent side of one confined component-lane worker.
+
+        with LaneSession("c2", path, dim, deadline=...) as s:
+            tree = s.request_tree(TAG_CMD_C2_INIT, encode_tree(...))            # no oracle access
+            tree = s.request_tree(TAG_CMD_C2_STEP, encode_tree(...), oracle=counter)
+
+    Opening lints the file, spawns the worker (strict confinement, sanitized environment, private
+    namespaces), runs INIT and DECLARE, and authorizes `requires` (`caps` is what a parent Counter
+    for this worker may grant). Every request carries the session's absolute deadline. An oracle
+    frame is answered only when the request passed an `oracle`; otherwise it is a ContractError
+    (C2 init and every C3 transform request have no oracle access). Closing reaps the worker's
+    whole process group; a survivor is a ContractError."""
+
+    def __init__(self, mode: str, submission: Path | str, dim: int, *, deadline: float, strict_sandbox: bool = True,
+                 allowed_requires: tuple[str, ...] = PASS1_REQUIRES, after_candidate: bool = False):
+        if mode not in LANE_MODES:
+            raise ValueError(f"unknown lane worker mode {mode!r}")
+        self.mode = mode
+        self.submission = Path(submission).expanduser().resolve()
+        self.dim = int(dim)
+        self.deadline = float(deadline)
+        self.strict_sandbox = bool(strict_sandbox)
+        self.allowed_requires = allowed_requires
+        self.after_candidate = bool(after_candidate)
+        self.requires: list[str] = []
+        self.caps: set[str] = set()
+        self.confinement: dict = {}
+        self.stderr_tail = ""
+        self._proc = self._sock = self._err = None
+        self.requests = 0
+
+    def open(self) -> "LaneSession":
+        from . import logdensity
+        from .logdensity import ContractError
+        from .real_gate import SetupError
+
+        if not self.submission.is_file():
+            raise SetupError(f"submission file not found: {self.submission}")
+        if self.strict_sandbox:
+            check_strict_sandbox_available()
+        try:
+            logdensity.check_imports(read_source_bounded(self.submission))
+        except (ImportError, SyntaxError, UnicodeDecodeError) as exc:
+            raise ContractError(f"submission lint: {exc}") from exc
+        try:
+            self._proc, self._sock, self._err = _spawn_worker(self.mode, self.strict_sandbox, self.dim,
+                                                              self.submission, None)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise SetupError(f"cannot start the worker process: {type(exc).__name__}: {exc}") from exc
+        try:
+            self.requires = _handshake(self._sock, self.deadline, self.strict_sandbox, self.confinement,
+                                       after_candidate=self.after_candidate)
+            self.caps = authorize_requires(self.requires, self.allowed_requires)
+        except BaseException:
+            self.close(graceful=False)
+            raise
+        return self
+
+    def __enter__(self) -> "LaneSession":
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        survivors = self.close(graceful=exc_type is None)
+        if survivors and exc_type is None:
+            from .logdensity import ContractError
+
+            raise ContractError(f"worker processes {survivors} survived cleanup")
+
+    def close(self, graceful: bool = True) -> list[int]:
+        if self._proc is None:
+            return []
+        proc, sock, err = self._proc, self._sock, self._err
+        self._proc = self._sock = self._err = None
+        self.stderr_tail, survivors = _close_worker(proc, sock, err, graceful=graceful)
+        return survivors
+
+    def request(self, tag: int, payload: bytes, *, expect: int, oracle: Any = None, clear_seen: bool = True) -> bytes:
+        """Send one command and serve oracle frames (only with `oracle`) until the `expect` reply."""
+        from .logdensity import BudgetExceeded, ContractError
+
+        if self._sock is None:
+            raise RuntimeError("the lane session is not open")
+        limit = _TAG_LIMITS.get(tag, MAX_CONTROL_FRAME_BYTES)
+        if len(payload) > limit:  # the worker would refuse it: the chain state outgrew the frame limit
+            raise ContractError(f"{self.mode} request of {len(payload)} bytes exceeds the {limit}-byte frame limit")
+        self.requests += 1
+        send_frame(self._sock, tag, payload, self.deadline)
+        while True:
+            try:
+                rtag, rp = recv_frame(self._sock, self.deadline)
+            except EOFError as exc:
+                raise ContractError(f"worker exited during a {self.mode} request: {exc}") from exc
+            if rtag in ORACLE_OPS:
+                if oracle is None:
+                    raise ContractError(f"oracle call during a {self.mode} request that has no oracle access")
+                _serve_op(self._sock, rtag, rp, oracle, self.dim, self.deadline, clear_seen=clear_seen)
+                continue
+            if rtag == expect:
+                if time.monotonic() >= self.deadline:
+                    raise BudgetExceeded("wall-clock deadline exceeded")
+                return rp
+            if rtag == TAG_RESP_ERR:
+                exceeded = getattr(oracle, "exceeded", "") if oracle is not None else ""
+                if exceeded:  # the error follows a budget overrun the parent already recorded
+                    raise BudgetExceeded(f"{self.mode} worker went past its budget ({exceeded}): {_parse_err(rp)}")
+                raise WorkerError(f"{self.mode} worker raised {_parse_err(rp)}")
+            if rtag == TAG_HANDSHAKE_READY:
+                raise ContractError("duplicate handshake")
+            if rtag == TAG_RESP_SETUP_ERR:
+                raise ContractError("worker sent a setup error after the handshake")
+            raise ContractError(f"unexpected frame tag {rtag} from a {self.mode} worker")
+
+    def request_tree(self, tag: int, payload: bytes, *, oracle: Any = None, clear_seen: bool = True) -> Any:
+        from .logdensity import ContractError
+
+        raw = self.request(tag, payload, expect=TAG_RESP_TREE, oracle=oracle, clear_seen=clear_seen)
+        try:
+            return decode_tree(raw)
+        except TreeError as exc:
+            raise ContractError(f"unreadable {self.mode} reply: {exc}") from exc
+
+    def request_vec(self, tag: int, *arrays: np.ndarray, n_out: int) -> np.ndarray:
+        """A C3 transform: raw float64 in, exactly `n_out` raw float64 out. No oracle access."""
+        from .logdensity import ContractError
+
+        payload = b"".join(np.ascontiguousarray(np.asarray(a, dtype=np.float64), dtype=_F64).tobytes() for a in arrays)
+        raw = self.request(tag, payload, expect=TAG_RESP_VEC)
+        if len(raw) != n_out * 8:
+            raise ContractError(f"{self.mode} transform reply has {len(raw)} bytes, expected {n_out * 8}")
+        return np.frombuffer(raw, dtype=_F64).astype(np.float64, copy=True)
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +1228,130 @@ def _load_approximate(sub: Path) -> tuple[Any, list]:
     return fn, list(requires)
 
 
+def _load_module(sub: Path):
+    import importlib.util
+
+    name = "apin_v2_submission"
+    spec = importlib.util.spec_from_file_location(name, sub)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {sub}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_requires(mod) -> list:
+    requires = getattr(mod, "requires", ["grad"])
+    if isinstance(requires, tuple):
+        requires = list(requires)
+    if not isinstance(requires, list) or not all(isinstance(x, str) for x in requires):
+        raise TypeError(f"`requires` must be a list of strings, got {requires!r}")
+    return list(requires)
+
+
+def _load_lane(sub: Path, mode: str):
+    """Load a component-lane file and check its narrow ABI: every entry point of `mode` is a
+    callable, and no entry point of another seam is defined."""
+    mod = _load_module(sub)
+    missing = [n for n in LANE_ENTRY_POINTS[mode] if not callable(getattr(mod, n, None))]
+    if missing:
+        raise AttributeError(f"{sub.name} must define {', '.join(missing)}")
+    extra = [n for n in LANE_FORBIDDEN[mode] if hasattr(mod, n)]
+    if extra:
+        raise AttributeError(f"{sub.name} defines {', '.join(extra)}, which this lane forbids "
+                             f"(the lane's only entry points are {', '.join(LANE_ENTRY_POINTS[mode])})")
+    return mod, _read_requires(mod)
+
+
+def _chain_parts(raw: Any, what: str) -> tuple[np.ndarray, Any]:
+    if hasattr(raw, "position") and hasattr(raw, "aux"):
+        pos, aux = raw.position, raw.aux
+    elif isinstance(raw, (tuple, list)) and len(raw) == 2:
+        pos, aux = raw
+    else:
+        raise ValueError(f"{what} must be a Chain(position, aux) or a (position, aux) pair")
+    return np.asarray(pos, dtype=np.float64), aux
+
+
+def _vec_in(payload: bytes, n: int) -> np.ndarray:
+    if len(payload) != n * 8:
+        raise ValueError(f"transform request has {len(payload)} bytes, expected {n * 8}")
+    return np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True)
+
+
+def _vec_out(raw: Any, dim: int, what: str) -> bytes:
+    v = np.ascontiguousarray(np.asarray(raw, dtype=np.float64), dtype=_F64)
+    if v.shape != (dim,):
+        raise ValueError(f"{what} must have shape ({dim},), got {v.shape}")
+    return v.tobytes()
+
+
+def _lane_command(sock: socket.socket, mode: str, mod, dim: int, tag: int, payload: bytes, state: dict) -> tuple[int, bytes]:
+    if tag in (TAG_CMD_C1_ADAPT, TAG_CMD_C3_ADAPT):
+        if (tag == TAG_CMD_C1_ADAPT) != (mode == "c1") or mode == "c3map":
+            raise RuntimeError(f"command {tag} is not part of worker mode {mode}")
+        budget, seed = decode_approximate_command(payload)
+        fn = mod.adapt_metric if mode == "c1" else mod.adapt_transport
+        raw = fn(RemoteOracle(sock, dim), budget, np.random.default_rng(seed))
+        if not (isinstance(raw, tuple) and len(raw) == 2):
+            raise ValueError(f"{fn.__name__}() must return a 2-tuple (tuning, start point)")
+        return TAG_RESP_TREE, encode_tree({"tuning": raw[0], "start": raw[1]})
+    if mode == "c2" and tag == TAG_CMD_C2_INIT:
+        req = decode_tree(payload)
+        # init_kernel gets the warmup state and a generator: no oracle object exists in this call.
+        raw = mod.init_kernel(req["warmup_state"], np.random.default_rng(int(req["seed"])))
+        if not (isinstance(raw, tuple) and len(raw) == 4):
+            raise ValueError("init_kernel() must return (kernel_tuning, chain0, betas, aux_spec)")
+        tuning, chain0, betas, aux_spec = raw
+        pos, aux = _chain_parts(chain0, "chain0")
+        state["tuning"] = tuning
+        return TAG_RESP_TREE, encode_tree({"tuning": tuning, "position": pos, "aux": aux, "betas": betas,
+                                           "aux_spec": aux_spec, "tuning_sha": tree_digest(tuning)})
+    if mode == "c2" and tag == TAG_CMD_C2_STEP:
+        if "tuning" not in state:
+            raise RuntimeError("transition requested before init_kernel")
+        req = decode_tree(payload)
+        chain = Chain(np.asarray(req["position"], dtype=np.float64), req["aux"])
+        nxt = mod.transition(state["tuning"], chain, RemoteOracle(sock, dim), np.random.default_rng(int(req["seed"])))
+        pos, aux = _chain_parts(nxt, "transition() result")
+        return TAG_RESP_TREE, encode_tree({"position": pos, "aux": aux, "tuning_sha": tree_digest(state["tuning"])})
+    if mode == "c3map":
+        if tag == TAG_CMD_C3_LOAD:
+            state["tuning"] = encode_tree(decode_tree(payload)["tuning"])
+            return TAG_RESP_TREE, encode_tree({})
+        if "tuning" not in state:
+            raise RuntimeError("transform requested before the tuning was loaded")
+        t = decode_tree(state["tuning"])  # a fresh copy per call: mutating it carries nothing over
+        if tag == TAG_CMD_C3_FORWARD:
+            th, ldj = mod.forward(t, _vec_in(payload, dim))
+            return TAG_RESP_VEC, _vec_out(th, dim, "forward() theta") + struct.pack("<d", float(ldj))
+        if tag == TAG_CMD_C3_INVERSE:
+            return TAG_RESP_VEC, _vec_out(mod.inverse(t, _vec_in(payload, dim)), dim, "inverse() z")
+        if tag == TAG_CMD_C3_PULLBACK_GRAD:
+            zg = _vec_in(payload, 2 * dim)
+            return TAG_RESP_VEC, _vec_out(mod.pullback_grad(t, zg[:dim], zg[dim:]), dim, "pullback_grad() grad_z")
+    raise RuntimeError(f"command {tag} is not part of worker mode {mode}")
+
+
+def _lane_loop(sock: socket.socket, mode: str, mod, dim: int) -> int:
+    state: dict = {}
+    while True:
+        tag, payload = _recv_frame(sock, None)
+        if tag == TAG_CMD_QUIT:
+            return 0
+        try:
+            rtag, out = _lane_command(sock, mode, mod, dim, tag, payload, state)
+            if len(out) > MAX_FRAME_BYTES:
+                raise ValueError(f"reply is {len(out)} bytes, over the {MAX_FRAME_BYTES}-byte frame limit")
+        except _WireError:
+            raise
+        except BaseException as exc:
+            _send_frame(sock, TAG_RESP_ERR, _err_payload(exc), None)
+            continue
+        _send_frame(sock, rtag, out, None)
+
+
 def _install_session_guard() -> None:
     """seccomp: deny setsid/setpgid, new sockets, io_uring and file-metadata changes (harness/ns.py)."""
     ns.install_worker_guard()
@@ -936,7 +1366,7 @@ def _worker_main(argv: list[str]) -> int:
         try:
             if mode == "markov":
                 from . import judge, logdensity  # noqa: F401  (needed after Landlock closes the repo)
-            elif mode != "approx":
+            elif mode != "approx" and mode not in LANE_MODES:
                 raise ValueError(f"unknown worker mode {mode!r}")
             if strict:
                 enter_private_pid_namespace(holder_closes=(sock,))
@@ -963,12 +1393,16 @@ def _worker_main(argv: list[str]) -> int:
                 adapt_fn, trans_fn = judge.resolve_lane_submission(sub, lane)
                 approx_fn = wrap_markov_submission(adapt_fn, trans_fn, warmup_fraction=0.35)
                 requires = ["grad"]
+            elif mode in LANE_MODES:
+                lane_mod, requires = _load_lane(sub, mode)
             else:
                 approx_fn, requires = _load_approximate(sub)
         except BaseException as exc:
             _send_frame(sock, TAG_RESP_ERR, _err_payload(exc), None)
             return 1
         _send_frame(sock, TAG_HANDSHAKE_READY, _json_bytes({"requires": requires}), None)
+        if mode in LANE_MODES:
+            return _lane_loop(sock, mode, lane_mod, dim)
 
         tag, payload = _recv_frame(sock, None)
         if tag != TAG_CMD_APPROXIMATE:

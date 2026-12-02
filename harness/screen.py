@@ -29,7 +29,7 @@ from typing import Any
 
 from . import grade, invariance, ipc, logdensity, ns, shapes, v2_eval, v2_ipc, worker_env
 
-TRACK_O_LANES = ("O",)
+TRACK_O_LANES = ("O", "C1", "C2", "C3")  # v2 lanes: isolated Stan-panel evaluation (harness/v2_lanes.py)
 SBC_BUDGET = v2_eval.ApproxBudget(max_draws=120, max_evaluations=200_000, max_seconds=30.0)
 
 
@@ -41,12 +41,13 @@ def run_track_o_screen(
     budget: v2_eval.ApproxBudget = v2_eval.DEFAULT_O_BUDGET,
     seed: int = v2_eval.DEFAULT_PANEL_SEED,
     use_queue: bool = True,
+    lane: str = "O",
 ) -> v2_eval.V2EvalReport:
-    """Track O screen: the Pass 1 diagnostic evaluation, isolated, under the host lock once.
+    """v2 lane screen (O, C1, C2, C3): the diagnostic evaluation, isolated, under the host lock once.
 
     Raises SetupError when this machine cannot measure the models (no candidate verdict)."""
-    return v2_eval.evaluate_track_o(submission, models, reps=reps, budget=budget, panel_seed=seed,
-                                    use_queue=use_queue, job="screen:O")
+    return v2_eval.evaluate_lane_v2(lane, submission, models, reps=reps, budget=budget, panel_seed=seed,
+                                    use_queue=use_queue, job=f"screen:{lane}")
 
 
 def run_screen(
@@ -69,7 +70,7 @@ def run_screen(
     from .real_gate import SetupError
 
     if lane in TRACK_O_LANES:
-        return run_track_o_screen(Path(submission), seed=seed).to_dict()
+        return run_track_o_screen(Path(submission), seed=seed, lane=lane).to_dict()
     bad = legacy_arg_error(lane=lane, seed=seed, dim=dim, n_chains=n_chains, k_steps=k_steps,
                            adapt_draws=adapt_draws, sbc_datasets=sbc_datasets)
     if bad:

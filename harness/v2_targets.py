@@ -132,6 +132,16 @@ def load_stan_target(name: str, *, build_dir: Path = DEFAULT_BUILD_DIR, fetch: b
         raise SetupError(f"{name}: data file unavailable ({type(exc).__name__}: {exc})") from exc
     if not data_path.is_file():
         raise SetupError(f"{name}: data file missing at {data_path}")
+    if model.data_sha256:  # a cached (or edited) data file must still be the pinned one
+        import hashlib
+
+        try:
+            got = hashlib.sha256(data_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise SetupError(f"{name}: data file unreadable ({exc})") from exc
+        if got != model.data_sha256:
+            raise SetupError(f"{name}: data file {data_path} has SHA-256 {got[:16]}..., not the pinned "
+                             f"{model.data_sha256[:16]}...; delete it and run `apin fetch-data`")
     if not reference.path(name).is_file():
         raise SetupError(f"{name}: no reference posterior at {reference.path(name)}")
     try:

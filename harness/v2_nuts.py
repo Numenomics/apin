@@ -55,9 +55,31 @@ def _uturn_ok(p_sharp_minus: np.ndarray, p_sharp_plus: np.ndarray, rho: np.ndarr
 
 
 def _metric_ops(tuning: dict[str, Any], rng: np.random.Generator):
-    """Return `(sample_p, apply_inv_m, kinetic)` for diagonal, dense Cholesky, or low-rank+diagonal metric."""
+    """Return `(sample_p, apply_inv_m, kinetic)` for diagonal, dense Cholesky, or low-rank+diagonal metric.
+
+    Low rank: M^{-1} = D^{1/2} (P + U diag(eigs) U^T) D^{1/2} with P = I - U U^T. judge's form,
+    I + U diag(eigs - 1) U^T, cancels catastrophically when an eigenvalue is far below 1 (the
+    kinetic energy can go negative); this one is a sum of squares. The momentum draw is judge's
+    (same random numbers), whose covariance is M for an orthonormal U (validate_metric enforces it)."""
     p0, apply_inv_m, kinetic = judge._sample_momentum_and_apply(tuning, rng)
-    return p0, apply_inv_m, kinetic
+    if "low_rank_u" not in tuning:
+        return p0, apply_inv_m, kinetic
+    sqrt_d = np.sqrt(np.asarray(tuning["inv_m_diag"], dtype=np.float64))
+    u = np.asarray(tuning["low_rank_u"], dtype=np.float64)
+    eigs = np.asarray(tuning["low_rank_eigs"], dtype=np.float64)
+
+    def apply_stable(mom: np.ndarray) -> np.ndarray:
+        w = sqrt_d * mom
+        c = u.T @ w
+        return sqrt_d * ((w - u @ c) + u @ (eigs * c))
+
+    def kinetic_stable(mom: np.ndarray) -> float:
+        w = sqrt_d * mom
+        c = u.T @ w
+        r = w - u @ c
+        return 0.5 * (float(r @ r) + float(np.sum(eigs * c * c)))
+
+    return p0, apply_stable, kinetic_stable
 
 
 def _run_nuts(
@@ -191,119 +213,293 @@ def nuts_metric_transition(
     return chosen.q, None
 
 
+MIN_TRANSPORT_PROBES = 32
+FULL_FD_PER_STRATUM = 3  # full finite-difference Jacobians per stratum when dim > FULL_FD_ALL_DIM
+FULL_FD_ALL_DIM = 12  # at or below this dimension every probe gets the full Jacobian check
+MAX_EXTRA_PER_STRATUM = 16
+BULK_SD = 0.7
+TAIL_SD = 2.2
+FD_STEP = 1e-6
+
+
+class TransportProbeReport(dict):
+    """What `probe_transport` checked: probe counts per stratum and full-Jacobian checks per stratum."""
+
+
+def _as_points(raw: Any, dim: int, what: str) -> np.ndarray:
+    pts = np.asarray(raw, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts[None, :]
+    if pts.ndim != 2 or pts.shape[1] != dim:
+        raise ValueError(f"{what} must have shape (n, {dim}), got {pts.shape}")
+    if not np.all(np.isfinite(pts)):
+        raise ValueError(f"{what} must be finite")
+    return pts
+
+
+def _pick(rows: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
+    if rows.shape[0] <= k:
+        return rows
+    return rows[np.sort(rng.choice(rows.shape[0], size=k, replace=False))]
+
+
+def _vec(raw: Any, dim: int, what: str, idx: int) -> np.ndarray:
+    try:
+        v = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(f"Transport {what} is not numeric at probe {idx}: {exc}") from exc
+    if v.shape != (dim,) or not np.all(np.isfinite(v)):
+        raise ContractError(f"Transport {what} is non-finite or has the wrong shape at probe {idx}")
+    return v
+
+
+def _scalar(raw: Any, what: str, idx: int) -> float:
+    try:
+        x = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(f"Transport {what} is not a number at probe {idx}: {exc}") from exc
+    if not math.isfinite(x):
+        raise ContractError(f"Transport {what} is non-finite at probe {idx}")
+    return x
+
+
+def probe_transport(
+    mod: Any,
+    transport_tuning: Any,
+    dim: int,
+    rng: np.random.Generator,
+    *,
+    n_probes: int = MIN_TRANSPORT_PROBES,
+    extra_z_points: np.ndarray | None = None,
+    extra_theta_points: np.ndarray | None = None,
+    full_per_stratum: int = FULL_FD_PER_STRATUM,
+    max_extra_per_stratum: int = MAX_EXTRA_PER_STRATUM,
+) -> TransportProbeReport:
+    """Check a transport's invertibility, log|det J| and pullback_grad at parent-chosen points.
+
+    The caller owns `rng` (a hidden stream the submission never sees). Strata:
+      - "bulk": 3/4 of `n_probes` latent points z ~ N(0, 0.7^2 I);
+      - "tail": the rest, z ~ N(0, 2.2^2 I);
+      - "visited_z": `extra_z_points`, latent states (accepted chain states are latent z);
+      - "visited_theta": `extra_theta_points`, target-space states mapped to z by `inverse`.
+    The extra strata keep at most `max_extra_per_stratum` rows each, chosen by `rng`.
+
+    Every probe gets round trips z -> theta -> z -> theta. For dim <= 12 every probe also gets the
+    full finite-difference Jacobian (log|det J| and pullback_grad against J^T v + grad log|det J|).
+    Above that, the full check runs on `full_per_stratum` probes drawn by `rng` from EACH stratum
+    (bulk, tail and visited states alike), and the others get a directional derivative check.
+    A non-finite operand anywhere (forward, inverse, finite-difference points, log-det values,
+    pullback) is a ContractError."""
+    if int(n_probes) < MIN_TRANSPORT_PROBES:
+        raise ValueError(f"n_probes must be >= {MIN_TRANSPORT_PROBES}, got {n_probes}")
+    if not isinstance(transport_tuning, dict):
+        raise ContractError(f"Transport tuning must be a dict, got {type(transport_tuning).__name__}")
+    if "eps" not in transport_tuning:
+        raise ContractError("Transport tuning must include positive finite 'eps'")
+    try:
+        eps = float(transport_tuning["eps"])
+    except (TypeError, ValueError) as exc:
+        raise ContractError(f"Transport 'eps' is not a number: {exc}") from exc
+    if not math.isfinite(eps) or not (judge.A1_EPS_MIN <= eps <= judge.A1_EPS_MAX):
+        raise ContractError(f"Transport 'eps' must be finite in [{judge.A1_EPS_MIN}, {judge.A1_EPS_MAX}], got {eps!r}")
+
+    n_total = int(n_probes)
+    n_bulk = (3 * n_total) // 4
+    strata: list[tuple[str, np.ndarray]] = [
+        ("bulk", rng.normal(0.0, BULK_SD, size=(n_bulk, dim))),
+        ("tail", rng.normal(0.0, TAIL_SD, size=(n_total - n_bulk, dim))),
+    ]
+    if extra_z_points is not None:
+        strata.append(("visited_z", _pick(_as_points(extra_z_points, dim, "extra_z_points"), max_extra_per_stratum, rng)))
+    if extra_theta_points is not None:
+        th_pts = _pick(_as_points(extra_theta_points, dim, "extra_theta_points"), max_extra_per_stratum, rng)
+        zs = np.empty_like(th_pts)
+        for i, row in enumerate(th_pts):
+            zs[i] = _vec(mod.inverse(transport_tuning, row), dim, "inverse() of a visited theta", i)
+            # The supplied theta itself must come back: inverse may not swap in another valid point.
+            back = _vec(mod.forward(transport_tuning, zs[i])[0], dim, "forward(inverse(visited theta))", i)
+            if float(np.max(np.abs(back - row))) > 1e-6 * (1.0 + float(np.max(np.abs(row)))):
+                raise ContractError(f"Transport forward(inverse(theta)) does not return visited theta {i}")
+        strata.append(("visited_theta", zs))
+
+    report = TransportProbeReport(n_probes=0, strata={}, full_checks={}, directional_checks=0)
+    idx = 0
+    for name, pts in strata:
+        n = pts.shape[0]
+        if dim <= FULL_FD_ALL_DIM:
+            full = set(range(n))
+        else:
+            full = set(rng.choice(n, size=min(full_per_stratum, n), replace=False).tolist()) if n else set()
+        report["strata"][name] = int(n)
+        report["full_checks"][name] = len(full)
+        for k in range(n):
+            _check_probe(mod, transport_tuning, dim, pts[k], idx, k in full, rng)
+            report["n_probes"] += 1
+            if k not in full:
+                report["directional_checks"] += 1
+            idx += 1
+    return report
+
+
+def _check_probe(mod: Any, t: Any, dim: int, z: np.ndarray, idx: int, full: bool, rng: np.random.Generator) -> None:
+    th_raw, ldj_raw = mod.forward(t, z)
+    theta = _vec(th_raw, dim, "forward() theta", idx)
+    ldj = _scalar(ldj_raw, "forward() log|det J|", idx)
+    z_back = _vec(mod.inverse(t, theta), dim, "inverse(forward(z))", idx)
+    if float(np.max(np.abs(z_back - z))) > 1e-6 * (1.0 + float(np.max(np.abs(z)))):
+        raise ContractError(f"Transport inverse(forward(z)) round-trip failed at probe {idx}: "
+                            f"max_err={float(np.max(np.abs(z_back - z))):.3e}")
+    th_back_raw, ldj_back_raw = mod.forward(t, z_back)
+    theta_back = _vec(th_back_raw, dim, "forward(inverse(theta))", idx)
+    _scalar(ldj_back_raw, "forward(inverse(theta)) log|det J|", idx)
+    if float(np.max(np.abs(theta_back - theta))) > 1e-6 * (1.0 + float(np.max(np.abs(theta)))):
+        raise ContractError(f"Transport forward(inverse(theta)) round-trip failed at probe {idx}")
+
+    h = FD_STEP
+    if full:
+        jac = np.empty((dim, dim), dtype=np.float64)
+        dldj_fd = np.empty(dim, dtype=np.float64)
+        for j in range(dim):
+            zp = z.copy()
+            zm = z.copy()
+            zp[j] += h
+            zm[j] -= h
+            tp_raw, lp_raw = mod.forward(t, zp)
+            tm_raw, lm_raw = mod.forward(t, zm)
+            tp = _vec(tp_raw, dim, "finite-difference theta_plus", idx)
+            tm = _vec(tm_raw, dim, "finite-difference theta_minus", idx)
+            lp = _scalar(lp_raw, "finite-difference log|det J| (plus)", idx)
+            lm = _scalar(lm_raw, "finite-difference log|det J| (minus)", idx)
+            jac[:, j] = (tp - tm) / (2.0 * h)
+            dldj_fd[j] = (lp - lm) / (2.0 * h)
+        if not np.all(np.isfinite(jac)) or not np.all(np.isfinite(dldj_fd)):
+            raise ContractError(f"Transport finite-difference Jacobian is non-finite at probe {idx}")
+        sign, ldj_fd = np.linalg.slogdet(jac)
+        if sign == 0 or not math.isfinite(float(ldj_fd)):
+            raise ContractError(f"Transport Jacobian singular at probe {idx}")
+        if abs(ldj - float(ldj_fd)) > 1e-4 * (1.0 + abs(float(ldj_fd))):
+            raise ContractError(f"Transport log|det J| mismatch at probe {idx}: got {ldj:.6f}, fd {float(ldj_fd):.6f}")
+        v = rng.standard_normal(dim)
+        pb = _vec(mod.pullback_grad(t, z, v), dim, "pullback_grad", idx)
+        pb_fd = jac.T @ v + dldj_fd
+        err_pb = float(np.max(np.abs(pb - pb_fd)))
+        scale_pb = 1.0 + float(np.max(np.abs(pb_fd)))
+        if err_pb > 2e-3 * scale_pb:
+            raise ContractError(f"Transport pullback_grad mismatch at probe {idx}: max_err={err_pb:.3e} (scale {scale_pb:.3e})")
+        return
+    # Directional derivative: u^T (J^T v + grad ldj) == d/dt [v^T T(z + t u) + ldj(z + t u)]
+    u = rng.standard_normal(dim)
+    u /= max(float(np.linalg.norm(u)), 1e-12)
+    v = rng.standard_normal(dim)
+    tp_raw, lp_raw = mod.forward(t, z + h * u)
+    tm_raw, lm_raw = mod.forward(t, z - h * u)
+    tp = _vec(tp_raw, dim, "finite-difference theta_plus", idx)
+    tm = _vec(tm_raw, dim, "finite-difference theta_minus", idx)
+    lp = _scalar(lp_raw, "finite-difference log|det J| (plus)", idx)
+    lm = _scalar(lm_raw, "finite-difference log|det J| (minus)", idx)
+    dir_fd = (float(np.dot(v, tp - tm)) + (lp - lm)) / (2.0 * h)
+    pb = _vec(mod.pullback_grad(t, z, v), dim, "pullback_grad", idx)
+    dir_an = float(np.dot(u, pb))
+    if not math.isfinite(dir_fd) or abs(dir_an - dir_fd) > 2e-3 * (1.0 + abs(dir_fd)):
+        raise ContractError(f"Transport directional pullback mismatch at probe {idx}: got {dir_an:.6f}, fd {dir_fd:.6f}")
+
+
 def validate_transport_randomized(
     mod: Any,
     transport_tuning: Any,
     dim: int,
     rng: np.random.Generator,
     *,
-    n_probes: int = 32,
-    extra_points: np.ndarray | None = None,
+    n_probes: int = MIN_TRANSPORT_PROBES,
+    extra_z_points: np.ndarray | None = None,
+    extra_theta_points: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Verify diffeomorphic transport invertibility, log|det J|, and pullback_grad at >=32 random points.
-
-    Replaces `judge.validate_a4_transport`'s hardcoded seed 1337 / 3-probe check with a
-    caller-supplied hidden RNG spanning bulk (sd=0.7) and tail (sd=2.2) radii plus any
-    supplied chain states (`extra_points` in theta-space).
-    """
-    if not isinstance(transport_tuning, dict):
-        raise ContractError(f"Transport tuning must be a dict, got {type(transport_tuning).__name__}")
-    if "eps" not in transport_tuning:
-        raise ContractError("Transport tuning must include positive finite 'eps'")
-    eps = float(transport_tuning["eps"])
-    if not math.isfinite(eps) or not (judge.A1_EPS_MIN <= eps <= judge.A1_EPS_MAX):
-        raise ContractError(f"Transport 'eps' must be finite in [{judge.A1_EPS_MIN}, {judge.A1_EPS_MAX}], got {eps!r}")
-
-    n_total = max(8, int(n_probes))
-    n_bulk = (3 * n_total) // 4
-    n_tail = n_total - n_bulk
-    probe_zs: list[np.ndarray] = [
-        *[rng.normal(0.0, 0.7, size=dim) for _ in range(n_bulk)],
-        *[rng.normal(0.0, 2.2, size=dim) for _ in range(n_tail)],
-    ]
-    if extra_points is not None:
-        pts = np.asarray(extra_points, dtype=np.float64)
-        if pts.ndim == 1:
-            pts = pts[None, :]
-        for row in pts:
-            if row.shape == (dim,) and np.all(np.isfinite(row)):
-                z_pt = np.asarray(mod.inverse(transport_tuning, row), dtype=np.float64)
-                if z_pt.shape != (dim,) or not np.all(np.isfinite(z_pt)):
-                    raise ContractError("Transport inverse() returned non-finite output on chain state")
-                probe_zs.append(z_pt)
-
-    h_fd = 1e-6
-    for idx, z in enumerate(probe_zs):
-        theta, ldj = mod.forward(transport_tuning, z)
-        theta = np.asarray(theta, dtype=np.float64)
-        ldj = float(ldj)
-        if theta.shape != (dim,) or not np.all(np.isfinite(theta)) or not math.isfinite(ldj):
-            raise ContractError(f"Transport forward() invalid at probe {idx}")
-        z_back = np.asarray(mod.inverse(transport_tuning, theta), dtype=np.float64)
-        if z_back.shape != (dim,) or not np.all(np.isfinite(z_back)):
-            raise ContractError(f"Transport inverse() invalid at probe {idx}")
-        if float(np.max(np.abs(z_back - z))) > 1e-6 * (1.0 + float(np.max(np.abs(z)))):
-            raise ContractError(
-                f"Transport inverse(forward(z)) round-trip failed at probe {idx}: "
-                f"max_err={float(np.max(np.abs(z_back - z))):.3e}"
-            )
-        theta_back, _ = mod.forward(transport_tuning, z_back)
-        if float(np.max(np.abs(np.asarray(theta_back, dtype=np.float64) - theta))) > 1e-6 * (1.0 + float(np.max(np.abs(theta)))):
-            raise ContractError(f"Transport forward(inverse(theta)) round-trip failed at probe {idx}")
-
-        # Full finite-difference Jacobian on first 8 probes (bulk + tail + chain), directional JVP on remaining
-        # so d=20..100 verification stays fast while still checking every probe rigorously.
-        if idx < 8 or dim <= 12:
-            jac = np.empty((dim, dim), dtype=np.float64)
-            dldj_fd = np.empty(dim, dtype=np.float64)
-            for j in range(dim):
-                zp = z.copy()
-                zm = z.copy()
-                zp[j] += h_fd
-                zm[j] -= h_fd
-                tp, lp = mod.forward(transport_tuning, zp)
-                tm, lm = mod.forward(transport_tuning, zm)
-                jac[:, j] = (np.asarray(tp, dtype=np.float64) - np.asarray(tm, dtype=np.float64)) / (2.0 * h_fd)
-                dldj_fd[j] = (float(lp) - float(lm)) / (2.0 * h_fd)
-            sign, ldj_fd = np.linalg.slogdet(jac)
-            if sign == 0 or not math.isfinite(float(ldj_fd)):
-                raise ContractError(f"Transport Jacobian singular at probe {idx}")
-            if abs(ldj - float(ldj_fd)) > 1e-4 * (1.0 + abs(float(ldj_fd))):
-                raise ContractError(
-                    f"Transport log|det J| mismatch at probe {idx}: got {ldj:.6f}, fd {float(ldj_fd):.6f}"
-                )
-            v = rng.standard_normal(dim)
-            pb = np.asarray(mod.pullback_grad(transport_tuning, z, v), dtype=np.float64)
-            pb_fd = jac.T @ v + dldj_fd
-            if pb.shape != (dim,) or not np.all(np.isfinite(pb)):
-                raise ContractError(f"Transport pullback_grad invalid at probe {idx}")
-            err_pb = float(np.max(np.abs(pb - pb_fd)))
-            scale_pb = 1.0 + float(np.max(np.abs(pb_fd)))
-            if err_pb > 2e-3 * scale_pb:
-                raise ContractError(
-                    f"Transport pullback_grad mismatch at probe {idx}: max_err={err_pb:.3e} (scale {scale_pb:.3e})"
-                )
-        else:
-            # Directional derivative check: u^T (J^T v + grad ldj) == d/dt [v^T T(z+tu) + ldj(z+tu)]
-            u = rng.standard_normal(dim)
-            u /= max(float(np.linalg.norm(u)), 1e-12)
-            v = rng.standard_normal(dim)
-            tp, lp = mod.forward(transport_tuning, z + h_fd * u)
-            tm, lm = mod.forward(transport_tuning, z - h_fd * u)
-            dir_fd = (float(np.dot(v, np.asarray(tp, dtype=np.float64) - np.asarray(tm, dtype=np.float64)))
-                      + (float(lp) - float(lm))) / (2.0 * h_fd)
-            pb = np.asarray(mod.pullback_grad(transport_tuning, z, v), dtype=np.float64)
-            if pb.shape != (dim,) or not np.all(np.isfinite(pb)):
-                raise ContractError(f"Transport pullback_grad invalid at probe {idx}")
-            dir_an = float(np.dot(u, pb))
-            scale = 1.0 + abs(dir_fd)
-            if abs(dir_an - dir_fd) > 2e-3 * scale:
-                raise ContractError(
-                    f"Transport directional pullback mismatch at probe {idx}: "
-                    f"got {dir_an:.6f}, fd {dir_fd:.6f}"
-                )
-
+    """`probe_transport` and return the tuning as a dict (ContractError on any defect)."""
+    probe_transport(mod, transport_tuning, dim, rng, n_probes=n_probes, extra_z_points=extra_z_points,
+                    extra_theta_points=extra_theta_points)
     return dict(transport_tuning)
+
+
+# ---------------------------------------------------------------------------
+# Gradient-cached chains for the parent (lanes C1 and C3)
+# ---------------------------------------------------------------------------
+
+def nuts_metric_chain(tuning: dict[str, Any], x0: np.ndarray, lp0: float, g0: np.ndarray, oracle: Any,
+                      rng: np.random.Generator, n_draws: int, max_depth: int) -> np.ndarray:
+    """`n_draws` Stan multinomial NUTS transitions under a validated metric (`judge.validate_a1_metric_tuning`)
+    from a point whose log density and gradient the caller already holds.
+
+    The gradient of the current point is carried from one transition to the next, so a draw costs
+    at most 2**max_depth - 1 evaluations (stan_warmup.sampling_schedule plans with that)."""
+    q, lp, g = np.asarray(x0, dtype=np.float64), float(lp0), np.asarray(g0, dtype=np.float64)
+    if not _finite(lp, g):
+        raise ContractError("the starting point has a non-finite log density or gradient")
+    eps = float(tuning["eps"])
+
+    def eval_fn(x: np.ndarray) -> tuple[float, np.ndarray, None]:
+        lpi, gi = oracle.log_density_gradient(x)
+        return float(lpi), np.asarray(gi, dtype=np.float64), None
+
+    out = np.empty((int(n_draws), q.size), dtype=np.float64)
+    for i in range(int(n_draws)):
+        p0, apply_inv_m, kinetic = _metric_ops(tuning, rng)
+        pt = _run_nuts(q, lp, g, p0, eps, eval_fn, apply_inv_m, kinetic, rng, max_depth=max_depth)
+        q, lp, g = pt.q, float(pt.lp), pt.g
+        out[i] = q
+    return out
+
+
+def nuts_transport_chain(mod: Any, tuning: dict[str, Any], z0: np.ndarray, oracle: Any, rng: np.random.Generator,
+                         n_draws: int, max_depth: int) -> tuple[np.ndarray, np.ndarray, int]:
+    """Unit-mass multinomial NUTS in latent z space through `mod` (forward / pullback_grad).
+
+    Charges one gradient for z0, then at most 2**max_depth - 1 per draw (the current point's
+    gradient is carried). Returns (theta draws, accepted z states, their latent log densities,
+    their latent gradients): the parent re-derives the last three in a fresh transform worker."""
+    z = np.asarray(z0, dtype=np.float64)
+    th_raw, ldj = mod.forward(tuning, z)
+    th = np.asarray(th_raw, dtype=np.float64)
+    if th.shape != z.shape or not np.all(np.isfinite(th)) or not math.isfinite(float(ldj)):
+        raise ContractError("forward(z0) is not a finite point")
+    lp_th, g_th = oracle.log_density_gradient(th)
+    g_th = np.asarray(g_th, dtype=np.float64)
+    if not _finite(float(lp_th), g_th):
+        raise ContractError("z0 maps to a point with a non-finite log density or gradient")
+    gz = np.asarray(mod.pullback_grad(tuning, z, g_th), dtype=np.float64)
+    if gz.shape != z.shape or not np.all(np.isfinite(gz)):
+        raise ContractError("pullback_grad at z0 is not finite")
+    lp = float(lp_th) + float(ldj)
+    eps = float(tuning["eps"])
+
+    def eval_z(zz: np.ndarray) -> tuple[float, np.ndarray, np.ndarray | None]:
+        t_raw, l = mod.forward(tuning, zz)
+        t = np.asarray(t_raw, dtype=np.float64)
+        if t.shape != zz.shape or not (np.all(np.isfinite(t)) and math.isfinite(float(l))):
+            return -math.inf, np.full_like(zz, math.nan), None
+        lpt, gt = oracle.log_density_gradient(t)
+        gt = np.asarray(gt, dtype=np.float64)
+        if not _finite(float(lpt), gt):
+            return -math.inf, np.full_like(zz, math.nan), None
+        gzz = np.asarray(mod.pullback_grad(tuning, zz, gt), dtype=np.float64)
+        if gzz.shape != zz.shape or not np.all(np.isfinite(gzz)):
+            return -math.inf, np.full_like(zz, math.nan), None
+        return float(lpt) + float(l), gzz, t
+
+    n = int(n_draws)
+    thetas = np.empty((n, z.size), dtype=np.float64)
+    zs = np.empty((n, z.size), dtype=np.float64)
+    lps = np.empty(n, dtype=np.float64)
+    gzs = np.empty((n, z.size), dtype=np.float64)
+    for i in range(n):
+        p0 = rng.standard_normal(z.size)
+        pt = _run_nuts(z, lp, gz, p0, eps, eval_z, apply_inv_m=lambda p: p,
+                       kinetic=lambda p: 0.5 * float(np.dot(p, p)), rng=rng, theta0=th, max_depth=max_depth)
+        z, lp, gz, th = pt.q, float(pt.lp), pt.g, pt.theta
+        thetas[i] = th
+        zs[i] = z
+        lps[i] = lp
+        gzs[i] = gz
+    return thetas, zs, lps, gzs
 
 
 def make_nuts_transport_transition(mod: Any, *, max_depth: int = MAX_TREE_DEPTH) -> Callable:
