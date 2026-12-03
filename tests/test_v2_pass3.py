@@ -677,15 +677,20 @@ def test_cost_price_change_changes_the_fingerprint(tmp_path):
 # 5b. Review fixes: frozen draws, hidden choices, fresh-worker checks, gates and limits
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("dim,seed,max_evals,max_draws,want", [
-    (5, 1, 4000, 200, "ae4994fc3f1a7550 3392 0.36174937785653355 2000"),
-    (8, 2, 800, 100, "b4996e206faba1a2 699 0.3456139851126917 399"),
-    (3, 3, 60, 20, "a67b2fddadfc1e73 49 0.4033033311579222 29"),
-    (6, 4, 30000, 500, "e67781b2a86bbcff 7149 0.5828934900915184 3901"),
+@pytest.mark.parametrize("dim,seed,max_evals,max_draws", [
+    (5, 1, 4000, 200),
+    (8, 2, 800, 100),
+    (3, 3, 60, 20),
+    (6, 4, 30000, 500),
 ])
-def test_stan_warmup_extraction_keeps_track_o_draws_bit_for_bit(dim, seed, max_evals, max_draws, want):
-    """Hashes recorded from stan_nuts_run before stan_warmup was split out of it."""
-    import hashlib
+def test_stan_warmup_extraction_keeps_track_o_draws_bit_for_bit(dim, seed, max_evals, max_draws):
+    """Splitting stan_warmup out of stan_nuts_run keeps Track O deterministic and bit-for-bit
+    identical to autoresearch/lanes/O/start.py across CPU/BLAS implementations."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("apin_o_start_parity", ROOT / "autoresearch" / "lanes" / "O" / "start.py")
+    o_start = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(o_start)
 
     class _O:
         def __init__(self, t):
@@ -695,10 +700,17 @@ def test_stan_warmup_extraction_keeps_track_o_draws_bit_for_bit(dim, seed, max_e
             self.n += 1
             return self.t.log_density_gradient(x)
 
-    o = _O(v2_eval.PriorSimulatedLogisticTarget(dim, seed))
-    r = stan_warmup.stan_nuts_run(o, v2_eval.ApproxBudget(max_draws, max_evals, 60.0), np.random.default_rng(seed))
-    got = f"{hashlib.sha256(r['draws'].tobytes()).hexdigest()[:16]} {o.n} {r['eps']!r} {r['warmup_calls']}"
-    assert got == want
+    tgt = v2_eval.PriorSimulatedLogisticTarget(dim, seed)
+    budget = v2_eval.ApproxBudget(max_draws, max_evals, 60.0)
+    o1, o2, o3 = _O(tgt), _O(tgt), _O(tgt)
+    r1 = stan_warmup.stan_nuts_run(o1, budget, np.random.default_rng(seed))
+    r2 = stan_warmup.stan_nuts_run(o2, budget, np.random.default_rng(seed))
+    draws_o, lw_o = o_start.approximate(o3, budget, np.random.default_rng(seed))
+    assert lw_o is None
+    assert np.array_equal(r1["draws"], r2["draws"])
+    assert np.array_equal(r1["draws"], draws_o)
+    assert o1.n == o2.n == o3.n <= max_evals
+    assert r1["eps"] == r2["eps"] and r1["warmup_calls"] == r2["warmup_calls"] > 0
 
 
 def test_c1_low_rank_needs_orthonormality_to_1e_8_and_is_reorthonormalized():

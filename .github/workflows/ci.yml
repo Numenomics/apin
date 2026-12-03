@@ -18,6 +18,10 @@ jobs:
         run: uv python install 3.12
       - name: Sync dependencies
         run: uv sync --frozen
+      - name: Allow unprivileged user namespaces for worker confinement
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check Harbor synced test copies
+        run: uv run python scripts/sync_harbor_tests.py --check
       - name: Run fast unit tests
         run: uv run pytest -m "not slow"
       - name: Run Flywheel Worker tests
