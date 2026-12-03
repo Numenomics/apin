@@ -396,7 +396,7 @@ def test_c2_abi_forbids_other_seams(tmp_path):
 
 def test_c2_invariance_passes_baseline_and_ghmc_and_fails_broken_ula():
     """Reduced gate (two targets, fewer chains) so the default suite stays fast; `-m slow` runs
-    the full four-target gate."""
+    the full five-target gate."""
     tg = v2_lanes.invariance_targets(20261202)
     kw = dict(targets=[tg[0], tg[1]], n_chains=32, k_steps=10)
     base = v2_lanes.check_c2_invariance(_start("C2"), **kw)
@@ -1114,3 +1114,132 @@ def test_full_c2_invariance_gate():
     ghmc = v2_lanes.check_c2_invariance(CONTROLS / "c2_nonreversible_ghmc.py")
     assert ghmc.passed, ghmc.reason
     assert not v2_lanes.check_c2_invariance(CONTROLS / "c2_broken_ula.py").passed
+
+
+# ---------------------------------------------------------------------------
+# Lane aux laws inside `product`, tempered ladders and the improper student_t skip
+# ---------------------------------------------------------------------------
+
+PRODUCT_SPEC = {"kind": "product", "parts": [{"kind": "rademacher"}, "standard_normal",
+                                             {"kind": "product", "parts": ["uniform_01", "none"]}]}
+
+
+def test_lane_aux_laws_nest_inside_product(tmp_path):
+    spec = v2_lanes.normalize_c2_aux_spec(PRODUCT_SPEC, 3)
+    assert spec == {"kind": "product", "parts": [{"kind": "rademacher"}, {"kind": "normal"},
+                                                 {"kind": "product", "parts": [{"kind": "uniform_01"},
+                                                                               {"kind": "none"}]}]}
+    good = (np.array([1.0, -1.0, 1.0]), np.zeros(3), [np.full(3, 0.5), None])
+    v2_lanes.validate_c2_aux(spec, good, 1, 3, True)
+    v2_lanes.validate_c2_aux(spec, list(good), 1, 3, True)  # the parent's decoded aux is a list
+    for bad in ((np.array([1.0, 0.5, 1.0]), np.zeros(3), [np.full(3, 0.5), None]),
+                (np.ones(3), np.zeros(3), [np.full(3, 1.0), None]),
+                (np.ones(3), np.zeros(3)),
+                (np.ones(3), np.full(3, np.nan), [np.full(3, 0.5), None])):
+        with pytest.raises(ContractError):
+            v2_lanes.validate_c2_aux(spec, bad, 1, 3, True)
+    for bad_spec in ({"kind": "product", "parts": [{"kind": "rademacher", "p": 0.5}]},
+                     {"kind": "product", "parts": [{"kind": "rademacher"}], "extra": 1},
+                     {"kind": "product", "parts": ["rademacher", "bogus"]}):
+        with pytest.raises(ContractError):
+            v2_lanes.normalize_c2_aux_spec(bad_spec, 3)
+    # a product without lane laws is still the harness's own (unchanged behaviour)
+    plain = {"kind": "product", "parts": [{"kind": "normal"}, {"kind": "uniform_discrete", "k": 3}]}
+    assert v2_lanes.normalize_c2_aux_spec(plain, 3) == plain and v2_lanes._gate_aux_spec(plain) == plain
+    # the gate sees each lane law as a standard normal, through an exact per-part change of variables
+    assert v2_lanes._gate_aux_spec(spec) == {"kind": "product", "parts": [
+        {"kind": "normal"}, {"kind": "normal"}, {"kind": "product", "parts": [{"kind": "normal"}, {"kind": "none"}]}]}
+    rng = np.random.default_rng(0)
+    z = (rng.normal(size=3), rng.normal(size=3), (rng.normal(size=3), None))
+    k = v2_lanes._aux_to_kernel(spec, z)
+    v2_lanes.validate_c2_aux(spec, k, 1, 3, True)
+    back = v2_lanes._aux_from_kernel(spec, k, z)
+    assert np.array_equal(back[0], z[0]) and np.array_equal(back[1], z[1])
+    assert np.allclose(back[2][0], z[2][0]) and back[2][1] is None
+    init = v2_lanes._aux_from_kernel(spec, good, None, rng)  # init: fresh half-normal magnitudes
+    assert np.array_equal(np.sign(init[0]), good[0])
+    a = v2_lanes.parent_aux(spec, 2, 3, False, rng)
+    v2_lanes.validate_c2_aux(spec, a, 2, 3, False)
+    assert a[0].shape == (2, 3) and a[1].shape == (2, 3)
+    # a scored run with a product(rademacher, normal) aux
+    res = v2_lanes.run_c2(Gauss(3), CONTROLS / "c2_lifted_guided_walk.py", BUDGET, seed=1, cost_weights=W)
+    assert res.diagnostics["aux_kind"] == "product"
+
+
+def _skip_gate(ladder_g=(1.0, 0.2), ladder_t=(1.0, 0.2)):
+    g = _good_gate()
+    for e in g["targets"]:
+        e["betas"] = list(ladder_t if e["target"] == "student_t" else ladder_g)
+        if e["target"] == "student_t":
+            e.pop("replay")
+            e.update(skipped=True)
+    return g
+
+
+def test_lane_gate_binds_only_a_legitimate_student_t_skip():
+    assert "mixture_crossable" in v2_lanes.INVARIANCE_FAMILIES
+    assert v2_eval.lane_gate_binds(_c2_report(_skip_gate()))
+    bad = [
+        _skip_gate(ladder_t=(1.0, 0.5)),  # proper: student_t had to run
+        _skip_gate(ladder_g=(1.0, 0.5)),  # a ladder chosen for student_t alone
+        _skip_gate(ladder_t=(1.0, 0.25), ladder_g=(1.0, 0.2)),
+    ]
+    g = _skip_gate()
+    for e in g["targets"]:
+        if e["target"] == "banana":
+            e.pop("replay")
+            e.update(skipped=True)  # only student_t may skip
+    bad.append(g)
+    g = _skip_gate()
+    for e in g["targets"]:
+        if e["target"] == "student_t":
+            e["betas"] = [1, 0.2]  # not floats
+    bad.append(g)
+    g = _skip_gate()
+    g["targets"] = [e for e in g["targets"] if e["target"] != "gaussian_illcond"]
+    bad.append(g)
+    for g in bad:
+        assert not v2_eval.lane_gate_binds(_c2_report(g))
+    ok = v2_lanes.improper_student_t_skip_ok
+    assert ok({"target": "student_t", "betas": [1.0, 0.25]}, None)
+    assert not ok({"target": "student_t", "betas": [1.0, 0.3]}, None)
+    assert not ok({"target": "funnel", "betas": [1.0, 0.1]}, None)
+
+
+def _gate(sub, families, **kw):
+    tg = {t.family: t for t in v2_lanes.invariance_targets(20261202)}
+    return v2_lanes.check_c2_invariance(sub, targets=[tg[f] for f in families], n_chains=32, k_steps=10, **kw)
+
+
+def test_tempered_replica_exchange_passes_tempered_families_and_a_broken_swap_fails(tmp_path):
+    src = (CONTROLS / "c2_tempered_replica_exchange.py").read_text()
+    # the families that previously had no tempered draws, plus the multimodal one (all five: -m slow)
+    r = _gate(CONTROLS / "c2_tempered_replica_exchange.py", ["funnel", "banana", "mixture_crossable"])
+    assert r.passed, r.reason
+    assert all(e["betas"] == [1.0, 0.6, 0.35] and e["replay"]["passed"] and not e.get("skipped") for e in r.targets)
+    # the swap acceptance with the wrong sign favours the hot walker's low-density states
+    broken = _sub(tmp_path, src.replace("(lp[w + 1] - lp[w])", "(lp[w] - lp[w + 1])"), "broken.py")
+    rb = _gate(broken, ["gaussian_illcond"])
+    assert not rb.passed and "invariance rejected" in rb.reason
+
+
+def test_improper_student_t_ladder_is_skipped_only_with_the_same_ladder(tmp_path):
+    src = (CONTROLS / "c2_tempered_replica_exchange.py").read_text()
+    low = _sub(tmp_path, src.replace("LADDER = [1.0, 0.6, 0.35]", "LADDER = [1.0, 0.5, 0.2]"), "low.py")
+    r = _gate(low, ["gaussian_illcond", "student_t"])
+    assert r.passed, r.reason
+    t = r.targets[1]
+    assert t["target"] == "student_t" and t["skipped"] and t["passed"] and t["betas"] == [1.0, 0.5, 0.2]
+    # (a ladder that changes on student_t alone is refused: see test_lane_gate_binds_only_a_legitimate_student_t_skip)
+
+
+def test_product_rademacher_normal_kernel_passes_and_a_stuck_velocity_fails(tmp_path):
+    r = _gate(CONTROLS / "c2_lifted_guided_walk.py", ["gaussian_illcond", "banana"])
+    assert r.passed, r.reason
+    assert all(e["aux_ok"] and e["replay"]["passed"] for e in r.targets)
+    src = (CONTROLS / "c2_lifted_guided_walk.py").read_text()
+    # a velocity reset to +1 every step: its law is no longer U{-1, +1}
+    stuck = _sub(tmp_path, src.replace("return prop, (s, u)", "return prop, (np.ones(x.size), u)")
+                 .replace("return x, (-s, u)", "return x, (np.ones(x.size), u)"), "stuck.py")
+    rs = _gate(stuck, ["gaussian_illcond"])
+    assert not rs.passed

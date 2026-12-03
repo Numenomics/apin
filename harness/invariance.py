@@ -38,7 +38,7 @@ from scipy.stats import rankdata
 
 from . import logdensity
 from .logdensity import Budget, Chain, Counter, canonical_digest, normalize_aux_spec, normalize_chain
-from .shapes import AnalyticTarget
+from .shapes import AnalyticTarget, ImproperTemperedTarget
 
 
 def sample_aux(aux_spec: dict, walkers: int, dim: int, is_1d: bool, rng: np.random.Generator) -> Any:
@@ -656,6 +656,12 @@ def check_target_invariance(
         )
     adapt_elapsed = logdensity._now() - t_adapt0
 
+    # Every family has exact draws from pi^beta except where pi^beta is not integrable (heavy tails
+    # at a small beta). That is no kernel failure and no pass: the caller decides (v2_lanes skips
+    # only student_t, under a ladder it checks).
+    improper = [b for b in betas.tolist() if not target.tempered_proper(b)]
+    if improper:
+        raise ImproperTemperedTarget(f"{target.family}: pi^beta is improper (not integrable) at beta={improper}")
     cold_idx = [w for w, b in enumerate(betas.tolist()) if b == 1.0]
     exact_starts = np.empty((n_chains, walkers, target.dim), dtype=float)
     for w, b in enumerate(betas.tolist()):

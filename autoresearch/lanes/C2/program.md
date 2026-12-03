@@ -39,8 +39,12 @@ runs your kernel with every `evals_per_step` value your scored runs used.
   must be a draw-shaped value of that law; the invariance gate tests that the kernel keeps it
   stationary. `rademacher` and `uniform_01` take one value per coordinate (an array shaped like the
   position: all `+-1.0`, or all in `[Phi(-8), Phi(8)]`, about `[6.2e-16, 1 - 6.7e-16]`); the gate
-  checks them through an exact change of variables to a standard normal. They are top-level laws
-  only (not inside `product`).
+  checks them through an exact change of variables to a standard normal. They may also be parts
+  of a `product` (at any depth), each part with its own change of variables, for example a PDMP or
+  lifted kernel's velocity next to other state:
+  `{"kind": "product", "parts": [{"kind": "rademacher"}, "standard_normal"]}` with
+  `aux = (s, u)`. A product's aux is a tuple or list with one value per part (it comes back from
+  the parent as a list). `examples/v2_controls/c2_lifted_guided_walk.py` is such a kernel.
 - `chain0`'s aux is checked against the law and then replaced: a scored chain starts from the
   parent's own draw of the declared law, as the gate's chains do.
 - `kernel_tuning` is frozen: its digest is checked after every step.
@@ -56,8 +60,23 @@ runs your kernel with every `evals_per_step` value your scored runs used.
   clocks). Hot walkers (`beta < 1`) may start anywhere, but the parent evaluates and bills each
   start.
 - `check_c2_invariance` (harness/v2_lanes.py) runs exact-draw global-balance invariance, aux
-  stationarity and dispersed-start mixing on all four analytic targets, for every `evals_per_step`
-  value, then replays 10 random and 5 consecutive steps of each of those runs in a fresh worker.
+  stationarity and dispersed-start mixing on all five analytic targets (`gaussian_illcond`,
+  `funnel`, `banana`, `student_t`, `mixture_crossable`), for every `evals_per_step` value, then
+  replays 10 random and 5 consecutive steps of each of those runs in a fresh worker.
+- Tempered walkers: the gate starts each walker from an exact draw of `pi^beta` and tests the
+  joint law `prod_w pi^{beta_w}` (hot walkers through exact-draw ranks). Every family has exact
+  tempered draws for every `beta` in `(0, 1]`, so a ladder cannot dodge a family, with one
+  exception: `student_t` (independent `t_3` coordinates) has an integrable `pi^beta` only for
+  `beta > 1/4`. If your ladder goes to `1/4` or below there, the `student_t` entry is `skipped`
+  (passed, nothing run) only when the ladder equals the one you declared on `gaussian_illcond` at
+  the same `evals_per_step`; a ladder that changes on `student_t` fails. Every other family must
+  pass. `examples/v2_controls/c2_tempered_replica_exchange.py` is a replica-exchange kernel.
+- Continuous-time kernels (PDMPs: zig-zag, bouncy particle, boomerang) must still return
+  positions that pass the provenance check: a returned position that was not the step's input
+  must have been evaluated with a finite log density during the step. A kernel that reads out an
+  interpolated point between events (not an event point) must call `oracle.log_density` at that
+  readout point in C2 (it is billed like any call). If that cost is unacceptable, run the
+  sampler in Lane O, which has no per-step provenance check.
   It is pass/fail, never a score. In gated mode a C2 report with a failed gate is
   `kernel_failed`, and a paired comparison promotes a C2 candidate only when its report carries a
   passing gate for the same source bytes, panel seed and settings, and its baseline is this

@@ -1176,9 +1176,11 @@ def scored_evals_per_step(rep: V2EvalReport) -> list[int]:
 
 def lane_gate_binds(rep: V2EvalReport) -> bool:
     """True when `rep`'s lane needs no kernel gate, or carries a passing one bound to it: the same
-    source bytes, strict confinement, the default gate settings at the panel seed, all four analytic
-    families for every evals_per_step value the scored replicates used, and each entry's own
-    fresh-worker replay (10 random + 5 consecutive steps)."""
+    source bytes, strict confinement, the default gate settings at the panel seed, every analytic
+    family (v2_lanes.INVARIANCE_FAMILIES) for every evals_per_step value the scored replicates
+    used, and each entry's own fresh-worker replay (10 random + 5 consecutive steps). The one entry
+    that may carry no run is a `skipped` student_t whose recorded ladder makes pi^beta improper
+    and equals the gaussian_illcond entry's ladder (v2_lanes.improper_student_t_skip_ok)."""
     if rep.lane not in KERNEL_GATED_LANES:
         return True
     from . import v2_lanes
@@ -1199,8 +1201,15 @@ def lane_gate_binds(rep: V2EvalReport) -> bool:
     got = {(e.get("target"), e.get("evals_per_step")) for e in entries}
     if got != want or len(entries) != len(want):
         return False
+    refs = {e.get("evals_per_step"): e for e in entries if e.get("target") == "gaussian_illcond"}
     for e in entries:
-        if not (e.get("passed") is True and _replay_plan_ok(e.get("replay") or {})):
+        if e.get("passed") is not True:
+            return False
+        if e.get("skipped") is True:
+            ref = refs.get(e.get("evals_per_step"))
+            if ref is None or ref.get("skipped") is True or not v2_lanes.improper_student_t_skip_ok(e, ref):
+                return False
+        elif not _replay_plan_ok(e.get("replay") or {}):
             return False
     return True
 

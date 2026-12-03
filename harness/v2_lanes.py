@@ -418,10 +418,23 @@ def verify_c3_draws(target: Any, sub: Path, dim: int, tuning: dict, thetas: np.n
 # C2: transition kernel
 # ---------------------------------------------------------------------------
 
+def _has_lane_kind(spec: Any) -> bool:
+    """Whether a (raw or normalized) aux_spec uses a lane-level law anywhere, including inside `product`."""
+    if isinstance(spec, str):
+        return spec in LANE_AUX_KINDS
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("kind") in LANE_AUX_KINDS:
+        return True
+    return spec.get("kind") == "product" and isinstance(spec.get("parts"), list) and any(
+        _has_lane_kind(p) for p in spec["parts"])
+
+
 def normalize_c2_aux_spec(raw: Any, dim: int) -> dict:
     """`aux_spec` of a C2 kernel: "none", "standard_normal", "unit_sphere", "rademacher",
     "uniform_01", or a dict in the harness vocabulary (logdensity.ALLOWED_AUX_KINDS: none, normal,
-    unit_sphere, uniform_discrete, product), validated against `dim`."""
+    unit_sphere, uniform_discrete, product), validated against `dim`. A `product`'s parts may use
+    the same shorthands and the lane-level laws (rademacher, uniform_01), at any depth."""
     if isinstance(raw, str):
         if raw not in AUX_SHORTHANDS:
             raise ContractError(f"unknown aux_spec {raw!r}; use one of {sorted(AUX_SHORTHANDS)} or a dict")
@@ -430,6 +443,10 @@ def normalize_c2_aux_spec(raw: Any, dim: int) -> dict:
         if set(raw) != {"kind"}:
             raise ContractError(f"aux_spec {raw['kind']!r} takes no parameters")
         return {"kind": str(raw["kind"])}
+    if isinstance(raw, dict) and raw.get("kind") == "product" and _has_lane_kind(raw):
+        if set(raw) != {"kind", "parts"}:
+            raise ContractError("product aux_spec takes only 'parts'")
+        return {"kind": "product", "parts": [normalize_c2_aux_spec(p, dim) for p in raw["parts"]]}
     spec = logdensity.normalize_aux_spec(raw)
     logdensity.validate_aux_spec(spec, dim)
     return spec
@@ -437,8 +454,16 @@ def normalize_c2_aux_spec(raw: Any, dim: int) -> dict:
 
 def validate_c2_aux(spec: dict, aux: Any, walkers: int, dim: int, is_1d: bool) -> None:
     """logdensity.validate_aux, plus the lane-level laws: a finite float array shaped like the
-    position, all +-1 (rademacher) or all strictly inside (0, 1) (uniform_01)."""
+    position, all +-1 (rademacher) or all strictly inside (0, 1) (uniform_01). A `product` that
+    holds a lane-level law is checked part by part."""
     kind = spec["kind"]
+    if kind == "product" and _has_lane_kind(spec):
+        parts = spec["parts"]
+        if not isinstance(aux, (list, tuple)) or len(aux) != len(parts):
+            raise ContractError(f"product aux must have {len(parts)} elements")
+        for sub_spec, sub_aux in zip(parts, aux):
+            validate_c2_aux(sub_spec, sub_aux, walkers, dim, is_1d)
+        return
     if kind not in LANE_AUX_KINDS:
         logdensity.validate_aux(spec, aux, walkers, dim, is_1d)
         return
@@ -456,23 +481,31 @@ def validate_c2_aux(spec: dict, aux: Any, walkers: int, dim: int, is_1d: bool) -
 
 
 def _gate_aux_spec(spec: dict) -> dict:
-    return {"kind": "normal"} if spec["kind"] in LANE_AUX_KINDS else spec
+    """The law the gate sees: each lane-level law (at any depth of a product) as a standard normal."""
+    if spec["kind"] in LANE_AUX_KINDS:
+        return {"kind": "normal"}
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        return {"kind": "product", "parts": [_gate_aux_spec(p) for p in spec["parts"]]}
+    return spec
 
 
 def _aux_to_kernel(spec: dict, z: Any) -> Any:
-    """The gate's normal z -> the kernel's aux (identity for harness-vocabulary laws)."""
+    """The gate's normal z -> the kernel's aux (identity for harness-vocabulary laws), part by
+    part inside a product."""
     from scipy.special import ndtr
 
     if spec["kind"] == "uniform_01":
         return ndtr(np.clip(np.asarray(z, dtype=np.float64), -8.0, 8.0))
     if spec["kind"] == "rademacher":
         return np.where(np.asarray(z, dtype=np.float64) >= 0.0, 1.0, -1.0)
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        return tuple(_aux_to_kernel(p, zi) for p, zi in zip(spec["parts"], z))
     return z
 
 
 def _aux_from_kernel(spec: dict, aux: Any, z_in: Any, rng: np.random.Generator | None = None) -> Any:
     """The kernel's aux -> the gate's normal z. rademacher reuses |z_in| (a fresh half-normal from
-    `rng` when there is no z_in yet, at init)."""
+    `rng` when there is no z_in yet, at init). A product maps each part with its own z_in part."""
     from scipy.special import ndtri
 
     if spec["kind"] == "uniform_01":
@@ -481,6 +514,9 @@ def _aux_from_kernel(spec: dict, aux: Any, z_in: Any, rng: np.random.Generator |
         s = np.asarray(aux, dtype=np.float64)
         mag = np.abs(np.asarray(z_in, dtype=np.float64)) if z_in is not None else np.abs(rng.standard_normal(s.shape))
         return s * mag
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        zs = z_in if z_in is not None else [None] * len(spec["parts"])
+        return tuple(_aux_from_kernel(p, a, zi, rng) for p, a, zi in zip(spec["parts"], aux, zs))
     return aux
 
 
@@ -493,6 +529,8 @@ def parent_aux(spec: dict, walkers: int, dim: int, is_1d: bool, rng: np.random.G
     if spec["kind"] in LANE_AUX_KINDS:
         shape = (dim,) if is_1d else (walkers, dim)
         return _aux_to_kernel(spec, rng.standard_normal(shape))
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        return tuple(parent_aux(p, walkers, dim, is_1d, rng) for p in spec["parts"])
     return invariance.sample_aux(spec, walkers, dim, is_1d, rng)
 
 
@@ -853,23 +891,46 @@ INVARIANCE_SECONDS = 900.0
 INVARIANCE_PER_STEP = (64,)  # evals_per_step values the standalone gate runs (gated eval adds the scored ones)
 INVARIANCE_DEFAULTS = {"dim": 6, "n_chains": 48, "k_steps": 16, "adapt_draws": 150, "alpha": 0.001,
                        "warm_evals": 20_000}
-INVARIANCE_FAMILIES = ("gaussian_illcond", "funnel", "banana", "student_t")
+INVARIANCE_FAMILIES = ("gaussian_illcond", "funnel", "banana", "student_t", "mixture_crossable")
+INVARIANCE_STUDENT_T_NU = 3.0
+# Every family has exact draws from pi^beta for every beta in (0, 1] (tempered walkers included),
+# except student_t: independent t_nu coordinates make pi^beta integrable only when
+# beta (nu + 1) > 1 (beta > 1/4 at nu = 3). A kernel whose ladder goes below that on student_t gets a
+# `skipped` student_t entry (passed, no run) only when that ladder is the one it declared on
+# gaussian_illcond at the same evals_per_step; the other four families have no such exemption.
+# v2_eval.lane_gate_binds rechecks both conditions from the entries' recorded betas.
 
 
 def invariance_targets(seed: int, dim: int = 6) -> list:
     from . import shapes
 
-    ss = np.random.SeedSequence([int(seed), 0x1A5]).generate_state(4, np.uint32).tolist()
+    ss = np.random.SeedSequence([int(seed), 0x1A5]).generate_state(5, np.uint32).tolist()
     return [shapes.IllCondGaussian(dim, int(ss[0]), rotated=True, kappa=100.0),
             shapes.NealsFunnel(dim, int(ss[1])),
             shapes.Banana(dim, int(ss[2])),
-            shapes.StudentT(dim, int(ss[3]), nu=3.0)]
+            shapes.StudentT(dim, int(ss[3]), nu=INVARIANCE_STUDENT_T_NU),
+            shapes.GaussianMixture(dim, int(ss[4]), rotated=True, separation=3.0)]
+
+
+def improper_student_t_skip_ok(entry: dict, reference: dict | None) -> bool:
+    """Whether a `skipped` gate entry is the one legitimate skip: student_t, a recorded ladder with
+    some beta at which pi^beta is improper, and the same ladder as the gaussian_illcond entry
+    (`reference`) at the same evals_per_step."""
+    from . import shapes
+
+    betas = entry.get("betas")
+    if not (entry.get("target") == "student_t" and isinstance(betas, list) and betas
+            and all(isinstance(b, float) and 0.0 < b <= 1.0 for b in betas)):
+        return False
+    if all(shapes.student_t_tempered_proper(b, INVARIANCE_STUDENT_T_NU) for b in betas):
+        return False
+    return reference is None or reference.get("betas") == betas
 
 
 def gate_config(seed: int, per_step_values: tuple[int, ...] | list[int], *, targets: list[str] | None = None,
                 **over: Any) -> dict:
     """The configuration a C2 gate ran with; v2_eval.lane_gate_binds compares it with the one a
-    promotion needs (default settings, all four families, every scored evals_per_step)."""
+    promotion needs (default settings, all INVARIANCE_FAMILIES, every scored evals_per_step)."""
     cfg = dict(INVARIANCE_DEFAULTS, **over)
     return {"seed": int(seed), "per_step_values": sorted({int(v) for v in per_step_values}),
             "targets": list(targets if targets is not None else INVARIANCE_FAMILIES), **cfg}
@@ -1008,7 +1069,7 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
     SetupError (this host) propagates."""
     import hashlib
 
-    from . import invariance
+    from . import invariance, shapes
     from .v2_eval import SYNTHETIC_COST_WEIGHTS
 
     sub = _preflight(submission, SYNTHETIC_COST_WEIGHTS, strict_sandbox)
@@ -1023,8 +1084,10 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
                                                 adapt_draws=int(adapt_draws), alpha=float(alpha)))
     failures = []
     for per_step in values:
+        reference: dict | None = None  # the gaussian_illcond entry at this evals_per_step
         for k, tgt in enumerate(tgts):
             entry: dict = {"target": tgt.family, "rotated": tgt.rotated, "evals_per_step": per_step}
+            gk = None
             try:
                 with v2_ipc.LaneSession("c2", sub, tgt.dim, deadline=time.monotonic() + INVARIANCE_SECONDS,
                                         strict_sandbox=strict_sandbox) as s:
@@ -1046,9 +1109,21 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
                                                         strict_sandbox=strict_sandbox)
             except SetupError:
                 raise
+            except shapes.ImproperTemperedTarget as exc:
+                # Raised only by the parent's own exact_tempered_draws, for betas it validated.
+                entry["betas"] = [float(b) for b in gk.init.betas] if gk is not None and gk.init is not None else None
+                if improper_student_t_skip_ok(entry, reference):
+                    entry.update(passed=True, skipped=True, reason=f"skipped: {exc}")
+                else:
+                    entry.update(passed=False, reason=f"{type(exc).__name__}: {exc} (a skip needs student_t and the "
+                                 "ladder declared on gaussian_illcond)", replay={"passed": False})
             except Exception as exc:
                 entry.update(passed=False, reason=f"{type(exc).__name__}: {exc}",
                              replay=entry.get("replay") or {"passed": False})
+            if "betas" not in entry and gk is not None and gk.init is not None:
+                entry["betas"] = [float(b) for b in gk.init.betas]
+            if tgt.family == "gaussian_illcond" and reference is None:
+                reference = entry
             rep.targets.append(entry)
             if not entry["passed"]:
                 failures.append(f"{tgt.family} (evals_per_step={per_step}): {entry['reason']}")
