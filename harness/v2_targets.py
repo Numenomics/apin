@@ -172,7 +172,7 @@ def load_stan_target(name: str, *, build_dir: Path = DEFAULT_BUILD_DIR, fetch: b
     try:
         import bridgestan
 
-        lib = stan_library.build(stan_library.tree(), model.stan_file, Path(build_dir))
+        lib = stan_library.library(model.stan_file, Path(build_dir))
         bs = bridgestan.StanModel(str(lib), str(data_path), warn=False, capture_stan_prints=True)
         constrained_names = list(bs.param_names(include_tp=True, include_gq=False))
     except Exception as exc:

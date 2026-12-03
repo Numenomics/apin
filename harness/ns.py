@@ -18,9 +18,8 @@ chown, utimes, xattrs, truncate by path) and leaving the process group (setsid, 
 `limit_address_space()` caps each worker's memory (RLIMIT_AS). `limit_file_size()` caps every file the process writes (RLIMIT_FSIZE, hard limit included, which
 only CAP_SYS_RESOURCE in the host user namespace could raise again).
 
-`write_launcher(dir)` writes an executable that does the same and then execs the real Python. The
-legacy screen points `sys.executable` at it, so every worker that the frozen legacy modules
-(`grade.py`, `ipc.py`) start runs in its own namespaces, without changing those modules.
+`write_launcher(dir)` writes an executable that does the same and then execs the real Python, so
+a worker started through it runs in its own namespaces.
 
 This module imports nothing outside the standard library, so a launcher costs one small Python
 start-up before the worker's own."""

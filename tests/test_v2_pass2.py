@@ -11,13 +11,11 @@ import json
 import math
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
 
 from harness import logdensity, v2_eval, v2_panel, v2_sbc
-from harness.logdensity import BudgetExceeded
 from harness.models import ROOT
 from harness.real_gate import SetupError
 
@@ -626,17 +624,6 @@ def test_controls_are_self_contained():
         logdensity.check_imports(src)
         assert "harness" not in src.replace("harness.", "")  # no harness imports
 
-
-def test_legacy_check_sbc_requires_an_isolated_runner():
-    with pytest.raises(ValueError, match="isolated runner"):
-        v2_eval.check_sbc(None, v2_eval.ApproxBudget(10, 10, 1.0))
-    for gone in ("ReferenceTruth", "evaluate_approximator", "check_bias_floor", "sample_overlapping_budget"):
-        assert not hasattr(v2_eval, gone)
-
-
-# ---------------------------------------------------------------------------
-# 7. Slow: full 3-family SBC, real Stan gated run, calibration smoke
-# ---------------------------------------------------------------------------
 
 @pytest.mark.slow
 def test_stan_nuts_passes_three_family_sbc():

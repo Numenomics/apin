@@ -1,6 +1,6 @@
 """Zero-dependency Linux kernel sandboxing for untrusted submission workers.
 
-Installs two unprivileged OS-level confinement layers inside `harness.ipc` child
+Installs two unprivileged OS-level confinement layers inside `harness.v2_ipc` worker
 processes immediately before importing untrusted submission code:
   1. Linux Landlock (syscalls 444/445/446): restricts filesystem reads strictly to
      the Python runtime/site-packages and the single submission file (blocking reads

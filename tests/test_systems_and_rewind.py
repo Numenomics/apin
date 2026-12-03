@@ -1,4 +1,4 @@
-"""Unit tests for systems lane S2 and rewind calibration lane S3 (AUARC)."""
+"""Unit tests for lane S: the engine trial and the rewind calibration suite (AUARC)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _init_git_repo(path: Path) -> None:
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
 
 
-def test_s2_fd_check_byte_identical_canary_and_timing(tmp_path):
+def test_engine_fd_check_byte_identical_canary_and_timing(tmp_path):
     repo = tmp_path / "math_repo"
     _init_git_repo(repo)
     ar_dir = tmp_path / "ar"
@@ -54,7 +54,7 @@ def test_s2_fd_check_byte_identical_canary_and_timing(tmp_path):
     assert canary_eq["byte_identical"] is True
     assert canary_eq["waiver_granted"] is True
 
-    r_ok = systems_lanes.evaluate_s2_trial(
+    r_ok = systems_lanes.evaluate_engine_trial(
         "math", "test s2 speedup", allowed_paths=["src/"],
         clean_build_cmd="true", test_cmd="true",
         baseline_draws=[b_dir_f], candidate_draws=[c_dir_f],
@@ -69,22 +69,30 @@ def test_s2_fd_check_byte_identical_canary_and_timing(tmp_path):
 
     # Non-byte-identical draws trigger statistical gate requirement
     c_dir_f.write_text("x\n1.0\n2.0001\n")
-    r_stat = systems_lanes.evaluate_s2_trial(
+    r_stat = systems_lanes.evaluate_engine_trial(
         "math", "non identical", allowed_paths=["src/"],
         baseline_draws=[b_dir_f], candidate_draws=[c_dir_f],
         upstream_dir=repo, autoresearch_dir=ar_dir, run_id="t2",
     )
     assert r_stat["decision"] == "needs_statistical_gate"
 
+    # A build and tests alone (what `apin autoresearch eval-s engine` runs today) are never a keep.
+    r_bare = systems_lanes.evaluate_engine_trial(
+        "math", "build only", allowed_paths=["src/"], clean_build_cmd="true", test_cmd="true",
+        upstream_dir=repo, autoresearch_dir=ar_dir, run_id="t2",
+    )
+    assert r_bare["decision"] == "unverified"
+    assert all(k in r_bare["reason"] for k in ("finite-difference", "byte-identical", "timing"))
 
-def test_s3_auarc_and_rewind_calibration(tmp_path):
+
+def test_rewind_auarc_and_rewind_calibration(tmp_path):
     # AUARC math: instant solve -> 1.0; solve halfway -> 0.5; fail -> 0.0
     assert rewind.compute_auarc([{"passed": True, "resource_used": 0.0}], max_resource=1.0) == 1.0
     assert rewind.compute_auarc([{"passed": True, "resource_used": 0.5}], max_resource=1.0) == 0.5
     assert rewind.compute_auarc([{"passed": False, "resource_used": 0.1}], max_resource=1.0) == 0.0
 
-    rep_base = rewind.evaluate_s3_suite(mode="base", out_dir=tmp_path / "s3")
-    rep_ref = rewind.evaluate_s3_suite(mode="reference", out_dir=tmp_path / "s3")
+    rep_base = rewind.evaluate_suite(mode="base", out_dir=tmp_path / "rewind")
+    rep_ref = rewind.evaluate_suite(mode="reference", out_dir=tmp_path / "rewind")
 
     # Every base fixture MUST fail its hidden check, and every reference fix MUST pass!
     assert rep_base["total"] == 3

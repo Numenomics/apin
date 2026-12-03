@@ -35,7 +35,6 @@ CmdStan runs) or "none".
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import re
@@ -336,7 +335,7 @@ def log_density(model: Model, draws: dict[str, np.ndarray], build_dir: Path, str
 
     from . import stan_library
 
-    lib = stan_library.build(stan_library.tree(), model.stan_file, build_dir)
+    lib = stan_library.library(model.stan_file, build_dir)
     sm = bridgestan.StanModel(str(lib), str(model.data_file()), warn=False, capture_stan_prints=True)
     full = {**draws, **(DERIVED[model.name](draws) if model.name in DERIVED else {})}
     names = list(sm.param_names())

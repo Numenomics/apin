@@ -17,8 +17,8 @@ resolution (no 1e-12 floor turning into 1e12). `compare_paired_reports()` turns 
 the same panel into a speed-up with a paired within-model replicate-block bootstrap CI and the
 0.5x class floor. `run_diagnostic_bias_floor()` is the 4B/B audit, diagnostic only.
 
-`check_sbc()` and `PriorSimulatedLogisticTarget` remain only for the legacy Markov-lane screen
-(`harness/screen.py --sbc`, retired in Pass 4); Track O uses `harness/v2_sbc.py`.
+`PriorSimulatedLogisticTarget` is a synthetic logistic posterior for tests; the official SBC is the
+data-dependent multi-family SBC in `harness/v2_sbc.py`.
 
 Claim wording: a model that passes says "passed the 0.1-SD bench gate at this budget", never
 "is correct", "exact", "unbiased" or "proven".
@@ -34,16 +34,15 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
-from scipy.special import logsumexp, ndtri
-from scipy.stats import kstest, norm
+from scipy.special import logsumexp
+from scipy.stats import norm
 from scipy.stats import t as student_t
 
 from .logdensity import ContractError
 from .real_gate import SetupError
-from .v2_ipc import wrap_markov_submission  # noqa: F401  (lives with the worker that runs it)
 
 
 @dataclass(frozen=True)
@@ -61,23 +60,6 @@ class ApproxBudget:
 # target is priced with cost.weights_for(model); a missing Stan price is a SetupError.
 SYNTHETIC_COST_WEIGHTS: dict[str, float] = {"r_grad": 2.0}
 
-
-@dataclass
-class SBCResult:
-    passed: bool
-    n_datasets: int  # requested
-    n_params_checked: int
-    min_ks_p: float | None  # None: never computed (a dataset failed first)
-    max_rank_z: float | None
-    z_threshold: float | None
-    mean_cost: float | None  # over the datasets that completed; None if none did
-    reason: str = ""
-    n_completed: int | None = None  # datasets that completed (= n_datasets when all did)
-
-
-# ---------------------------------------------------------------------------
-# Normalized weighted draw helpers
-# ---------------------------------------------------------------------------
 
 def normalize_weighted_draws(
     raw: Any,
@@ -173,88 +155,6 @@ class PriorSimulatedLogisticTarget:
         probs = 1.0 / (1.0 + np.exp(-np.clip(eta, -40.0, 40.0)))
         grad = self.X.T @ (self.y - probs) - inv_var * x
         return log_lik + log_prior, grad
-
-
-def check_sbc(
-    runner: Callable[[Any, ApproxBudget, int], tuple[np.ndarray, np.ndarray, float]],
-    budget: ApproxBudget,
-    *,
-    dim: int = 5,
-    n_datasets: int = 40,
-    seed: int = 20261202,
-    alpha: float = 0.005,
-    target_factory: Callable[[int, int], Any] = PriorSimulatedLogisticTarget,
-) -> SBCResult:
-    """Legacy-lane SBC (screen.py --sbc): weighted empirical-CDF ranks on prior-simulated logistic
-    regressions. `runner(target, budget, seed) -> (draws, weights, cost)` runs one dataset in the
-    isolated worker (`v2_ipc.run_isolated_markov_approximate`); nothing runs in this process.
-    Track O uses the data-dependent multi-family SBC in harness/v2_sbc.py."""
-    if not callable(runner):
-        raise ValueError("check_sbc needs an isolated runner")
-    n_checks = dim + 1  # each coordinate + squared radius
-    ranks = np.empty((n_datasets, n_checks), dtype=np.float64)
-    costs = np.empty(n_datasets, dtype=np.float64)
-
-    for m in range(n_datasets):
-        tgt = target_factory(dim, seed + 97 * m)
-        try:
-            run_seed = int(np.random.SeedSequence([seed, 777, m]).generate_state(1, np.uint64)[0])
-            draws, weights, costs[m] = runner(tgt, budget, run_seed)
-        except SetupError:
-            raise
-        except Exception as exc:
-            return SBCResult(
-                passed=False, n_datasets=n_datasets, n_params_checked=n_checks,
-                min_ks_p=None, max_rank_z=None, z_threshold=None,
-                mean_cost=float(np.mean(costs[:m])) if m else None,
-                reason=f"SBC dataset {m} failed: {exc}", n_completed=m,
-            )
-        theta_star = np.asarray(tgt.theta_true, dtype=np.float64)
-        for j in range(dim):
-            less = float(np.sum(weights[draws[:, j] < theta_star[j]]))
-            eq = float(np.sum(weights[draws[:, j] == theta_star[j]]))
-            ranks[m, j] = less + 0.5 * eq
-        # Also test joint radial statistic ||theta||^2 (catches correlation/covariance mismatch!)
-        r_draws = np.sum(draws * draws, axis=1)
-        r_star = float(np.dot(theta_star, theta_star))
-        ranks[m, dim] = float(np.sum(weights[r_draws < r_star])) + 0.5 * float(np.sum(weights[r_draws == r_star]))
-
-    # Bonferroni-corrected location + spread z-test and KS test across all checked coordinates
-    z_thresh = float(-ndtri(alpha / (4.0 * n_checks)))
-    sd_mean = math.sqrt((1.0 / 12.0) / n_datasets)
-    sd_abs = math.sqrt((1.0 / 48.0) / n_datasets)
-    max_z = 0.0
-    min_ks_p = 1.0
-    worst_reason = ""
-
-    for j in range(n_checks):
-        u = ranks[:, j]
-        z_loc = abs(float(np.mean(u)) - 0.5) / sd_mean
-        z_spr = abs(float(np.mean(np.abs(u - 0.5))) - 0.25) / sd_abs
-        ks_p = float(kstest(u, "uniform").pvalue)
-        label = f"theta[{j}]" if j < dim else "||theta||^2"
-        if max(z_loc, z_spr) > max_z:
-            max_z = max(z_loc, z_spr)
-            if max_z > z_thresh:
-                worst_reason = f"SBC rank uniformity rejected on {label}: z={max_z:.2f} > {z_thresh:.2f} (KS p={ks_p:.4g})"
-        if ks_p < min_ks_p:
-            min_ks_p = ks_p
-            if ks_p < alpha / n_checks and not worst_reason:
-                worst_reason = f"SBC KS rejected on {label}: p={ks_p:.4g} < {alpha / n_checks:.4g}"
-
-    passed = (max_z <= z_thresh) and (min_ks_p >= alpha / n_checks)
-    return SBCResult(
-        passed=passed,
-        n_datasets=n_datasets,
-        n_params_checked=n_checks,
-        min_ks_p=min_ks_p,
-        max_rank_z=max_z,
-        z_threshold=z_thresh,
-        mean_cost=float(np.mean(costs)),
-        reason="" if passed else worst_reason,
-            n_completed=n_datasets,
-)
-
 
 
 # ---------------------------------------------------------------------------
@@ -802,6 +702,25 @@ class V2EvalReport:
             if t.model == model:
                 return t
         raise KeyError(model)
+
+
+def report_from_dict(d: dict) -> V2EvalReport:
+    """A V2EvalReport from its to_dict() form (a frozen baseline, a cached report). JSON keeps every
+    finite float exactly, so a reloaded report pairs and compares like the original."""
+    from dataclasses import fields
+
+    def pick(cls, raw: dict) -> dict:
+        names = {f.name for f in fields(cls)}
+        return {k: v for k, v in raw.items() if k in names}
+
+    targets = []
+    for t in d.get("targets") or []:
+        kw = pick(TargetEvalReport, t)
+        kw["per_replicate"] = [ReplicateRecord(**pick(ReplicateRecord, r)) for r in t.get("per_replicate") or []]
+        targets.append(TargetEvalReport(**kw))
+    kw = pick(V2EvalReport, d)
+    kw["targets"] = targets
+    return V2EvalReport(**kw)
 
 
 GATED_NOTE = ("Gated mode: a model passes when every functional's upper bound is under 0.1 SD; that is "

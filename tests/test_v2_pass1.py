@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from harness import cli, cost, gate, logdensity, reference, screen, shapes, stan_warmup, v2_eval, v2_ipc, v2_targets
+from harness import cli, logdensity, reference, screen, shapes, stan_warmup, v2_eval, v2_ipc, v2_targets
 from harness.logdensity import BudgetExceeded, ContractError, Counter
 from harness.models import ROOT
 from harness.real_gate import SetupError
@@ -467,33 +467,6 @@ def test_reap_process_group_directly(tmp_path):
     assert _wait_dead(int(pid_file.read_text()))
 
 
-def test_legacy_sbc_runs_the_lane_file_in_a_worker_not_the_parent(monkeypatch):
-    src = (ROOT / "harness" / "screen.py").read_text()
-    assert "resolve_lane_submission" not in src and "isolated_sbc_runner(sub, lane)" in src
-    before = set(sys.modules)
-    run = screen.isolated_sbc_runner((ROOT / "examples" / "samplers" / "hmc.py").resolve(), None)
-    draws, weights, c = run(v2_eval.PriorSimulatedLogisticTarget(3, 11), screen.SBC_BUDGET, 5)
-    assert draws.shape == (screen.SBC_BUDGET.max_draws, 3) and c > 0 and abs(weights.sum() - 1) < 1e-12
-    assert not {m for m in set(sys.modules) - before if "submission" in m}
-    assert "apin_submission" not in sys.modules or sys.modules["apin_submission"] is None or before >= {"apin_submission"}
-
-
-def test_screen_dispatches_lane_o_before_any_legacy_stage(monkeypatch):
-    def boom(*a, **k):
-        raise AssertionError("legacy stage ran for lane O")
-
-    monkeypatch.setattr(screen.grade, "load_check", boom)
-    monkeypatch.setattr(screen.ipc, "execute_run_isolated", boom)
-    monkeypatch.setattr(v2_ipc, "_preflight", None)
-    monkeypatch.setattr(v2_ipc, "_probe_strict_sandbox", lambda: {"active": False, "error": "simulated"})
-    with pytest.raises(SetupError):
-        screen.run_screen(O_START, lane="O")
-
-
-# ---------------------------------------------------------------------------
-# 2. Reference parity, disputed halves, budget semantics
-# ---------------------------------------------------------------------------
-
 def _tp_model_draws(seed: int = 3, n: int = 400, chains: int = 4):
     """Chain-preserved draws of a small model with transformed parameters and a constant."""
     rng = np.random.default_rng(seed)
@@ -885,54 +858,6 @@ def test_cli_exit_codes(monkeypatch, cmd, result, code, tmp_path):
         assert json.loads(out.read_text())["outcome"] == result
 
 
-_SUPERVISOR_PROBE = """
-import json, os, sys
-from harness import v2_ipc
-v2_ipc.enter_private_pid_namespace()
-env = {k: os.environ.get(k) for k in ("APIN_SANDBOX", "OMP_NUM_THREADS")}
-env["secrets"] = sorted(k for k in os.environ if "KEY" in k or "TOKEN" in k or "SECRET" in k)
-env["pid"] = os.getpid()
-env.update(passed=False, stages={})
-print("APIN_SCREEN_RESULT " + json.dumps(env))
-"""
-
-
-def test_legacy_screen_runs_in_a_strict_secret_free_supervisor(monkeypatch):
-    for k in SECRETS:
-        monkeypatch.setenv(k, "secret-value")
-    monkeypatch.setenv("APIN_SANDBOX", "off")
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", _SUPERVISOR_PROBE])
-    res = screen.run_screen(ROOT / "examples" / "samplers" / "hmc.py", lane=None)
-    assert res["APIN_SANDBOX"] == "strict" and res["OMP_NUM_THREADS"] == "1"
-    assert res["secrets"] == [] and res["pid"] == 1
-    assert os.environ["APIN_SANDBOX"] == "off" and os.environ["OPENAI_API_KEY"] == "secret-value"
-
-
-def test_legacy_screen_supervisor_runs_the_real_stages(monkeypatch):
-    for k in SECRETS:
-        monkeypatch.setenv(k, "secret-value")
-    bad = ROOT / "examples" / "samplers" / "hmc.py"
-    res = screen.run_screen(bad, lane=None, dim=2, n_chains=2, k_steps=4, adapt_draws=4, run_sbc=False)
-    assert "stages" in res and "load_lint" in res["stages"]
-    assert os.environ["OPENAI_API_KEY"] == "secret-value"
-
-
-def test_legacy_screen_supervisor_timeout_and_missing_result(monkeypatch):
-    monkeypatch.setattr(screen, "_supervisor_command",
-                        lambda args: [sys.executable, "-c", "import time; time.sleep(60)"])
-    t0 = time.monotonic()
-    res = screen.run_legacy_screen_supervised({"submission": "x", "lane": None}, timeout_s=0.5)
-    assert time.monotonic() - t0 < 5.0
-    assert res["passed"] is False and "exceeded" in res["first_failure"]
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", "pass"])
-    with pytest.raises(SetupError, match="without a result"):
-        screen.run_legacy_screen_supervised({"submission": "x", "lane": None})
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint 2 review follow-ups
-# ---------------------------------------------------------------------------
-
 def test_draw_reference_dispute_mask_matches_the_stored_rounding(tmp_path, monkeypatch):
     rng = np.random.default_rng(42)
     x = rng.standard_normal((100, 4))
@@ -1055,14 +980,6 @@ print("APIN_SCREEN_RESULT " + json.dumps(out))
 """
 
 
-def test_supervisor_init_ignores_signals_from_its_descendants(monkeypatch):
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", _INIT_PROBE])
-    res = screen.run_legacy_screen_supervised({"submission": "x", "lane": None}, timeout_s=60)
-    assert res["pid"] == 1 and res["child_rc"] == 0
-    # the host /proc is not this namespace's view: no group sweep with mismatched ids
-    assert res["own_proc"] is False and res["members"] == []
-
-
 def test_proc_view_matches_outside_a_namespace():
     assert v2_ipc._proc_is_own_namespace() is True
 
@@ -1105,21 +1022,6 @@ print("APIN_SCREEN_RESULT " + json.dumps({"me": me, "child": out, "passed": Fals
 """
 
 
-def test_legacy_launcher_gives_each_worker_its_own_namespaces(monkeypatch):
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", _LAUNCH_PROBE])
-    res = screen.run_legacy_screen_supervised({"submission": "x", "lane": None}, timeout_s=60)
-    assert res["child"]["pid"] == 1
-    for k in ("ipc", "net", "pid", "user"):
-        assert res["child"]["ns"][k] != res["me"][k], k
-
-
-def test_supervisor_namespaces_are_private_from_the_evaluator(monkeypatch):
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", _LAUNCH_PROBE])
-    res = screen.run_legacy_screen_supervised({"submission": "x", "lane": None}, timeout_s=60)
-    for k in ("ipc", "net", "pid", "user"):
-        assert res["me"][k] != os.readlink(f"/proc/self/ns/{k}"), k
-
-
 def test_present_but_empty_halves_file_is_a_setup_error(monkeypatch):
     ref = reference.load("blr")
     ref.halves = {}
@@ -1128,16 +1030,6 @@ def test_present_but_empty_halves_file_is_a_setup_error(monkeypatch):
         v2_eval.SummaryReference("blr")
     with pytest.raises(SetupError, match="malformed"):
         v2_targets.load_stan_target("blr")
-
-
-def test_legacy_screen_setup_error_exits_2(monkeypatch, capsys):
-    def unavailable(*a, **k):
-        raise SetupError("strict confinement unavailable (simulated)")
-
-    monkeypatch.setattr(screen, "run_legacy_screen_supervised", unavailable)
-    argv = ["autoresearch", "screen", "--lane", "A0", "--submission", str(ROOT / "examples" / "samplers" / "hmc.py")]
-    assert cli.main(argv) == 2
-    assert "SETUP ERROR" in capsys.readouterr().err
 
 
 def test_reap_never_sweeps_after_releasing_the_leader_pid(monkeypatch):
@@ -1264,38 +1156,9 @@ def test_launcher_clipping_never_splits_a_utf8_character(tmp_path, prefix):
     spew = (f"import sys\nsys.stderr.write('a' * {prefix} + '\\u00e9\\u20ac\\U0001F600' * 200000)\n"
             "sys.stderr.write('\\nLAST\\n')")
     res = subprocess.run([str(launcher), "-c", spew], cwd=ROOT, capture_output=True, timeout=60)
-    text = res.stderr.decode("utf-8")  # strict, as grade.load_check decodes it
+    text = res.stderr.decode("utf-8")  # strict, as a reader of the launcher's stderr decodes it
     assert res.returncode == 0 and "bytes dropped" in text and text.rstrip().endswith("LAST")
 
-
-def test_nested_sbc_setup_error_is_not_a_candidate_failure(monkeypatch):
-    def unavailable(*a, **k):
-        raise SetupError("nested strict confinement unavailable (simulated)")
-
-    monkeypatch.setattr(v2_eval, "check_sbc", unavailable)
-    with pytest.raises(SetupError, match="simulated"):
-        screen._run_legacy_screen(ROOT / "autoresearch" / "lanes" / "A0" / "start.py", lane="A0", seed=1, dim=2,
-                                  n_chains=2, k_steps=4, adapt_draws=4, run_sbc=True, sbc_datasets=2,
-                                  fail_fast=False)
-
-
-def test_huge_candidate_messages_are_clipped_in_the_screen_result(monkeypatch):
-    def loud(*a, **k):
-        raise RuntimeError("\u00e9" * 5_000_000)
-
-    monkeypatch.setattr(screen.grade, "load_check", loud)
-    res = screen._run_legacy_screen(ROOT / "autoresearch" / "lanes" / "A0" / "start.py", lane="A0", seed=1, dim=2,
-                                    n_chains=2, k_steps=4, adapt_draws=4, run_sbc=False, sbc_datasets=2,
-                                    fail_fast=True)
-    assert res["passed"] is False and len(res["stages"]["load_lint"]["error"]) < 2100
-    assert len(res["first_failure"]) < 2200
-    big = {"a": ["x" * 10**6] * 3, "b": {"c" * 10**4: "d"}}
-    assert len(json.dumps(screen._clip_strings(big))) < 10_000
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint 3 sixth re-review follow-ups
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("tag", [2, 3, 31, 32, 10, 11])
 def test_control_frames_have_a_small_limit(tag):
@@ -1333,47 +1196,11 @@ def test_oversized_source_is_rejected_without_reading_it_all(tmp_path, monkeypat
     assert reads == [logdensity.MAX_SOURCE_BYTES + 1]
 
 
-def test_legacy_screen_json_is_strict(monkeypatch, capsys):
-    res = {"submission": "x", "lane": "A0", "passed": False, "first_failure": "sbc: boom",
-           "stages": {"sbc": {"passed": False, "max_rank_z": float("inf"), "error": "e" * 10**5}}}
-    monkeypatch.setattr(screen, "run_screen", lambda *a, **k: res)
-    argv = ["autoresearch", "screen", "--lane", "A0", "--submission", str(ROOT / "examples" / "samplers" / "hmc.py"),
-            "--json"]
-    assert cli.main(argv) == 1
-    out = json.loads(capsys.readouterr().out, parse_constant=lambda c: pytest.fail(f"non-strict token {c}"))
-    assert out["stages"]["sbc"]["max_rank_z"] is None and len(out["stages"]["sbc"]["error"]) < 2100
-
-
-def test_join_lane_o_prints_the_diagnostic_commands(capsys):
+def test_join_lane_o_prints_the_screen_and_eval_commands(capsys):
     assert cli.main(["join", "--lane", "O", "--offline"]) == 0
     out = capsys.readouterr().out
-    assert "apin v2 eval-o" in out and "--sbc" not in out
-    assert "autoresearch eval --lane O" not in out and "autoresearch gate" not in out
+    assert "autoresearch screen --lane O" in out and "autoresearch eval --lane O" in out and "--sbc" not in out
 
-
-def test_text_report_prints_missing_metrics_as_na():
-    res = {"submission": "x", "lane": "A0", "passed": False, "first_failure": "f", "wall_s": 1.0,
-           "stages": {"geometry_panel": {"geo_eff": None, "wall_s": 1.0,
-                                         "targets": [{"family": "funnel", "passed": False, "eff": None,
-                                                      "ess_gain": None, "adapt_cost": 81, "overhead_ratio": None,
-                                                      "max_z": None, "z_thresh": 4.0, "reason": "r"}]},
-                      "sbc": {"passed": False, "n_datasets": 2, "max_rank_z": None, "z_threshold": 3.5,
-                              "min_ks_p": None, "wall_s": 1.0, "error": "e"}}}
-    text = screen.format_screen_report(res)
-    assert "geo_eff=n/a" in text and "eff=n/a" in text and "max_z=n/a" in text
-
-
-def test_legacy_screen_lint_reads_a_bounded_source(tmp_path):
-    big = tmp_path / "big.py"
-    big.write_bytes(b"#" * (logdensity.MAX_SOURCE_BYTES + 10))
-    res = screen._run_legacy_screen(big, lane="A0", seed=1, dim=2, n_chains=2, k_steps=4, adapt_draws=4,
-                                    run_sbc=False, sbc_datasets=2, fail_fast=True)
-    assert res["passed"] is False and "source cap" in res["first_failure"]
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint 3 eighth re-review follow-ups
-# ---------------------------------------------------------------------------
 
 def test_served_oracle_calls_do_not_accumulate_points():
     class Rec:
@@ -1419,7 +1246,7 @@ def test_unwritable_json_out_exits_2(monkeypatch, cmd, tmp_path, capsys):
     assert "OUTPUT ERROR" in capsys.readouterr().err
 
 
-def test_live_lane_o_brief_offers_no_graded_starting_point(monkeypatch):
+def test_live_lane_o_brief_offers_the_verified_frontier_as_starting_point(monkeypatch):
     from harness import autoresearch, flywheel
 
     row = {"lane": "O", "id": "n1", "speedup": 2.0, "verified": True, "title": "t", "hypothesis": "h"}
@@ -1427,8 +1254,9 @@ def test_live_lane_o_brief_offers_no_graded_starting_point(monkeypatch):
     monkeypatch.setattr(flywheel, "get_nodes", lambda **k: {"nodes": []})
     monkeypatch.setattr(flywheel, "get_claims", lambda **k: {"claims": []})
     out = autoresearch.build_research_brief("O", flywheel_url="https://example.invalid")
-    assert "Starting Point on O" not in out and "--fork-of" not in out
-    assert "apin v2 eval-o" in out
+    # Lane O is a posterior lane with verifier-owned scoring: its verified frontier is a starting point.
+    assert "Starting Point on O" in out and "--fork-of n1" in out
+    assert "autoresearch eval --lane O" in out
 
 
 # ---------------------------------------------------------------------------
@@ -1442,8 +1270,6 @@ rep = v2_eval.V2EvalReport(outcome="diagnostic_only", submission="x", panel_seed
                            budget={"max_draws": 2, "max_evaluations": 1, "max_seconds": 1.0}, targets=[])
 v2_eval.evaluate_track_o = lambda *a, **k: rep
 screen.run_track_o_screen = lambda *a, **k: rep
-res = {"submission": "x", "lane": "A0", "passed": True, "stages": {}}
-screen.run_screen = lambda *a, **k: res
 sys.exit(cli.main(sys.argv[1:]))
 """
 
@@ -1451,7 +1277,7 @@ sys.exit(cli.main(sys.argv[1:]))
 @pytest.mark.parametrize("argv", [["v2", "eval-o", "--submission", str(O_START), "--json"],
                                   ["v2", "eval-o", "--submission", str(O_START)],
                                   ["autoresearch", "screen", "--lane", "O", "--submission", str(O_START)],
-                                  ["autoresearch", "screen", "--lane", "A0", "--submission", str(O_START), "--json"]])
+                                  ["autoresearch", "screen", "--lane", "O", "--submission", str(O_START), "--json"]])
 def test_stdout_write_failure_exits_2(argv):
     with open("/dev/full", "w") as full:
         r = subprocess.run([sys.executable, "-c", _FULL_STDOUT, *argv], cwd=ROOT, stdout=full,
@@ -1496,45 +1322,8 @@ def test_unreadable_source_is_a_setup_error(tmp_path):
             pytest.skip("running with privileges that ignore file modes")
         with pytest.raises(SetupError, match="cannot (read|snapshot) the submission"):
             v2_eval.evaluate_track_o(sub, ["blr"], reps=1, use_queue=False)
-        with pytest.raises(SetupError, match="cannot (read|snapshot) the submission"):
-            screen.run_screen(sub, lane="A0")
     finally:
         sub.chmod(0o644)
-
-
-@pytest.mark.parametrize("extra", [["--seed", "-100"], ["--dim", "1"], ["--chains", "0"], ["--steps", "0"],
-                                   ["--adapt-draws", "-1"], ["--sbc-datasets", "1"], ["--lane", "Z9"]])
-def test_legacy_screen_rejects_unusable_arguments(extra, capsys, monkeypatch):
-    monkeypatch.setattr(screen, "run_screen", lambda *a, **k: pytest.fail("setup must not start"))
-    argv = ["autoresearch", "screen", "--submission", str(ROOT / "examples" / "samplers" / "hmc.py"), *extra]
-    assert cli.main(argv) == 2
-    assert "ARGUMENT ERROR" in capsys.readouterr().err
-
-
-def test_legacy_screen_missing_submission_exits_2(tmp_path, capsys):
-    argv = ["autoresearch", "screen", "--lane", "A0", "--submission", str(tmp_path / "nope.py")]
-    assert cli.main(argv) == 2
-    assert "not found" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("body,match", [
-    ('print("APIN_SCREEN_RESULT {\\"passed\\": tr")', "unreadable result"),
-    ('print("APIN_SCREEN_RESULT [1, 2]")', "not an object"),
-    ('print("APIN_SCREEN_RESULT {\\"lane\\": \\"A0\\"}")', "incomplete result"),
-])
-def test_malformed_supervisor_results_are_setup_errors(monkeypatch, body, match):
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", body])
-    with pytest.raises(SetupError, match=match):
-        screen.run_legacy_screen_supervised({"submission": "x", "lane": "A0"}, timeout_s=60)
-
-
-def test_supervisor_launcher_failure_is_a_setup_error(monkeypatch):
-    code = ("import sys\nfrom harness import ns, screen\n"
-            "def no(*a, **k):\n    raise PermissionError('noexec mount')\n"
-            "ns.write_launcher = no\nsys.exit(screen._supervisor_main(sys.argv[1:]))\n")
-    monkeypatch.setattr(screen, "_supervisor_command", lambda args: [sys.executable, "-c", code, json.dumps(args)])
-    with pytest.raises(SetupError, match="noexec mount"):
-        screen.run_legacy_screen_supervised({"submission": "x", "lane": "A0"}, timeout_s=60)
 
 
 def test_approximate_must_return_the_documented_pair():
@@ -1557,25 +1346,12 @@ def test_report_arrays_are_never_truncated():
 
 @pytest.mark.parametrize("argv", [["v2", "eval-o", "--submission", str(O_START), "--json"],
                                   ["v2", "eval-o", "--submission", str(O_START), "--reps", "0"],
-                                  ["autoresearch", "screen", "--lane", "A0", "--submission", str(O_START)]])
+                                  ["autoresearch", "screen", "--lane", "C1", "--submission", str(O_START)]])
 def test_full_stdout_and_stderr_still_exit_2(argv):
     with open("/dev/full", "w") as full:
         r = subprocess.run([sys.executable, "-c", _FULL_STDOUT, *argv], cwd=ROOT, stdout=full, stderr=full,
                            timeout=120)
     assert r.returncode == 2
-
-
-def test_legacy_lint_host_failures_are_setup_errors(monkeypatch, tmp_path):
-    def cannot_start(*a, **k):
-        raise FileNotFoundError("python vanished")
-
-    monkeypatch.setattr(screen.grade, "load_check", cannot_start)
-    kw = dict(lane="A0", seed=1, dim=2, n_chains=2, k_steps=4, adapt_draws=4, run_sbc=False, sbc_datasets=2,
-              fail_fast=True)
-    with pytest.raises(SetupError, match="cannot start the load check"):
-        screen._run_legacy_screen(ROOT / "autoresearch" / "lanes" / "A0" / "start.py", **kw)
-    with pytest.raises(SetupError, match="not found"):
-        screen._run_legacy_screen(tmp_path / "gone.py", **kw)
 
 
 def test_deadline_before_confinement_is_a_setup_error(fake_worker):
@@ -1613,55 +1389,6 @@ def test_every_replicate_runs_one_snapshot_of_the_source(tmp_path, monkeypatch):
     assert len(seen) == 2 and len({p for p, _ in seen}) == 1 and seen[0][0] != sub
     assert {d for _, d in seen} == {original} and rep.source_sha256 == original
     assert rep.submission == str(sub.resolve()) and not seen[0][0].exists()  # snapshot removed afterwards
-
-
-@pytest.mark.parametrize("flag", ["--sbc", "--fail-fast"])
-def test_lane_o_rejects_legacy_only_flags(flag, capsys, monkeypatch):
-    monkeypatch.setattr(screen, "run_track_o_screen", lambda *a, **k: pytest.fail("setup must not start"))
-    assert cli.main(["autoresearch", "screen", "--lane", "O", "--submission", str(O_START), flag]) == 2
-    assert "legacy lanes" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("exc,setup", [(OSError(28, "No space left on device"), True),
-                                       (ConnectionResetError("worker reset the socket"), False),
-                                       (TimeoutError("worker timed out"), False)])
-def test_abi_replay_host_errors_are_setup_errors(monkeypatch, exc, setup):
-    monkeypatch.setattr(screen.grade, "load_check", lambda *a, **k: None)
-
-    def boom(*a, **k):
-        raise exc
-
-    monkeypatch.setattr(screen.ipc, "execute_run_isolated", boom)
-    kw = dict(lane="A0", seed=1, dim=2, n_chains=2, k_steps=4, adapt_draws=4, run_sbc=False, sbc_datasets=2,
-              fail_fast=True)
-    sub = ROOT / "autoresearch" / "lanes" / "A0" / "start.py"
-    if setup:
-        with pytest.raises(SetupError, match="could not run here"):
-            screen._run_legacy_screen(sub, **kw)
-    else:
-        res = screen._run_legacy_screen(sub, **kw)
-        assert res["passed"] is False and res["first_failure"].startswith("abi_replay")
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint 3 twelfth re-review follow-ups
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("lane,extra,flag", [
-    ("O", ["--dim", "4"], "--dim"), ("O", ["--chains", "4"], "--chains"), ("O", ["--steps", "3"], "--steps"),
-    ("O", ["--adapt-draws", "5"], "--adapt-draws"), ("O", ["--sbc-datasets", "4"], "--sbc-datasets"),
-    ("A0", ["--max-seconds", "1"], "--max-seconds"), ("A0", ["--models", "blr"], "--models"),
-    ("A0", ["--reps", "3"], "--reps"), ("A0", ["--max-evals", "10"], "--max-evals"),
-    ("A0", ["--max-draws", "10"], "--max-draws"),
-    ("O", ["--adapt-draws", "0"], "--adapt-draws"), ("A0", ["--max-seconds", "0"], "--max-seconds"),
-    ("A0", ["--reps", "0"], "--reps")])
-def test_screen_rejects_flags_of_the_other_lane(lane, extra, flag, capsys, monkeypatch):
-    monkeypatch.setattr(screen, "run_track_o_screen", lambda *a, **k: pytest.fail("setup must not start"))
-    monkeypatch.setattr(screen, "run_screen", lambda *a, **k: pytest.fail("setup must not start"))
-    sub = O_START if lane == "O" else ROOT / "autoresearch" / "lanes" / "A0" / "start.py"
-    assert cli.main(["autoresearch", "screen", "--lane", lane, "--submission", str(sub), *extra]) == 2
-    err = capsys.readouterr().err
-    assert "ARGUMENT ERROR" in err and flag in err
 
 
 _NOISY_SETUP = """
@@ -1711,23 +1438,6 @@ def test_candidate_text_cannot_fake_a_verdict_line():
                                  below_reference_resolution=[], per_replicate=[rec])
     rep = v2_eval.V2EvalReport(outcome="invalid", submission="x", panel_seed=1, reps=1,
                                budget={"max_draws": 2, "max_evaluations": 1, "max_seconds": 1.0}, targets=[t])
-    for text in (v2_eval.format_track_o_report(rep),
-                 screen.format_screen_report({"submission": "x", "lane": "A0", "passed": False, "wall_s": 1.0,
-                                              "first_failure": evil, "stages": {}})):
+    for text in (v2_eval.format_track_o_report(rep),):
         assert "\x1b" not in text and "\r" not in text
         assert sum(ln.lstrip().startswith("[apin") for ln in text.splitlines()) == 1
-
-
-def test_interrupted_sbc_reports_only_what_it_measured():
-    calls = []
-
-    def runner(target, budget, seed):
-        calls.append(seed)
-        if len(calls) == 3:
-            raise ContractError("candidate failed on dataset 2")
-        d = np.random.default_rng(seed).standard_normal((40, target.dim))
-        return d, np.full(40, 1 / 40), 10.0 * len(calls)
-
-    res = v2_eval.check_sbc(runner, v2_eval.ApproxBudget(40, 1000, 10.0), n_datasets=8, seed=3)
-    assert res.passed is False and res.n_datasets == 8 and res.n_completed == 2
-    assert res.min_ks_p is None and res.max_rank_z is None and res.mean_cost == pytest.approx(15.0)

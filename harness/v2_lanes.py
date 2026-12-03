@@ -54,7 +54,7 @@ import numpy as np
 from scipy.special import ndtr as _ndtr
 
 from . import cost as cost_mod
-from . import judge, logdensity, stan_warmup, v2_ipc, v2_nuts
+from . import logdensity, stan_warmup, v2_ipc, v2_nuts
 from .logdensity import BudgetExceeded, CapabilityError, ContractError, Counter
 from .real_gate import SetupError
 
@@ -228,16 +228,16 @@ def _adapt_in_worker(run: _Run, mode: str, tag: int, sub: Path, seed: int, stric
 # ---------------------------------------------------------------------------
 
 def validate_metric(metric_tuning: Any, dim: int) -> dict[str, Any]:
-    """Parent revalidation of a C1 metric (judge.validate_a1_metric_tuning: schema, shapes,
+    """Parent revalidation of a C1 metric (v2_nuts.validate_metric_tuning: schema, shapes,
     finiteness, lower-triangular positive-diagonal Cholesky, orthonormal low-rank U, eps range)."""
     try:
-        out = judge.validate_a1_metric_tuning(metric_tuning, dim)
+        out = v2_nuts.validate_metric_tuning(metric_tuning, dim)
     except ContractError:
         raise
     except (TypeError, ValueError) as exc:
         raise ContractError(f"metric_tuning is malformed: {exc}") from exc
     if out["kind"] == "low_rank":
-        # judge's orthonormality tolerance (1e-5) lets a near-null eigenvalue with a column of norm
+        # validate_metric_tuning's orthonormality tolerance (1e-5) lets a near-null eigenvalue with a column of norm
         # 1 + 1e-6 make M^{-1} indefinite, and the momentum draw then disagrees with the kinetic
         # energy. The parent holds U to 1e-8 and then uses an exactly orthonormal basis of it.
         u = out["low_rank_u"]
@@ -921,7 +921,7 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
                     gk = _GateKernel(s, tgt.dim, INVARIANCE_DEFAULTS["warm_evals"], per_step)
                     res = invariance.check_target_invariance(tgt, (gk.adapt, gk.transition), seed=int(seed) + 7919 * k,
                                                              n_chains=n_chains, k_steps=k_steps,
-                                                             adapt_draws=adapt_draws, alpha=alpha, isolated=False)
+                                                             adapt_draws=adapt_draws, alpha=alpha)
                 entry.update(passed=res.passed, invariance_ok=res.invariance_ok, aux_ok=res.aux_ok,
                              rank_ok=res.rank_ok, mixing_ok=res.mixing_ok, max_z=res.max_z,
                              z_threshold=res.z_threshold, mean_movement_sd=res.mean_movement_sd, reason=res.reason)

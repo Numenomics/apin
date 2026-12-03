@@ -1,6 +1,6 @@
 # Card: `fisher-low-rank` — Low-Rank Fisher-Divergence Mass Matrix
 
-- **Axis / Lanes / Phase:** Axis 1 (Global Metric) · Lanes `A1`, `A0` · Phase `adapt`
+- **Axis / Lanes / Phase:** Axis 1 (Global Metric) · Lanes `C1`, `O` · Phase `adapt`
 - **Requires:** `["grad"]` · **Aux state:** `none`
 - **Source & Licence:** `nuts-rs` (`src/adapt_strategy/low_rank.rs`, MIT — `direct_port_with_attribution`); `AdvancedVI.jl` Batch-and-Match (MIT)
 

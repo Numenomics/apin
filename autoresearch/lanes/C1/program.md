@@ -1,4 +1,4 @@
-# Lane C1: warmup and preconditioning (Pass 3)
+# Lane C1: warmup and preconditioning
 
 Lane C1 changes one seam: how the sampler adapts its metric and step size. The submission defines
 only this function (and optionally `requires`):
@@ -47,11 +47,31 @@ byte-for-byte copy of `harness/stan_warmup.py`.
 
 ## Running it
 
+Iterate with a fast screen, then the official evaluation:
+
 ```bash
-uv run apin autoresearch screen --lane C1 --submission autoresearch/lanes/C1/submission.py
-uv run apin v2 eval --lane C1 --submission autoresearch/lanes/C1/submission.py --models blr --reps 2
+uv run apin autoresearch screen --lane C1
+uv run apin autoresearch eval --lane C1 --run-id <handle>_c1 --hypothesis "<one falsifiable sentence>"
 ```
 
-Exit code 0: the diagnostic completed; 1: the submission failed; 2: setup error (no verdict).
-Pass 3 is diagnostic: it freezes no score. A result is at most "passed the 0.1-SD bench gate at
-this budget"; never describe it as correct, exact, unbiased or proven.
+`screen` runs `submission.py` (or `--submission FILE`) in the same confined worker on a few models
+(default blr and eight_schools_noncentered, 2 replicates) at a small budget. It prints, for each
+model and replicate, the budget, the oracle counts, the cost, the times and the largest functional
+error in reference SDs. It gives no gate pass and no speed-up. Exit code 0: the diagnostic
+completed; 1: the submission failed (`invalid`); 2: setup error (this machine cannot measure; no
+verdict).
+
+`uv run apin v2 eval --lane C1 --submission autoresearch/lanes/C1/submission.py --models blr --reps 2`
+runs the same diagnostic with your choice of models and replicates.
+
+`eval` runs the official panel of `autoresearch/real_gate.json` (blr, eight_schools_noncentered,
+gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each), fresh-data SBC
+and the paired comparison with this lane's `start.py` on the same panel. Only outcome `passed`
+has a speed-up: every required model passed the 0.1-SD bench gate at this budget, SBC passed
+and no required model is under 0.5x of the starting code. A gain under 20% is noise. `--models`,
+`--reps` and `--seed` make a run exploratory: never kept, no speed-up. The speed-up `eval`
+prints is your claim; an independent verifier (`apin autoresearch verify-next`) posts the
+official `verified_speedup`. See `auto-research.md` for the whole loop.
+
+A result is at most "passed the 0.1-SD bench gate at this budget"; never describe it as correct,
+exact, unbiased or proven.

@@ -31,10 +31,10 @@ MAX_SOURCE_BYTES = 256 * 1024
 PARENT_RELATIONS = ("incumbent", "combines", "fork")
 
 _METRIC_KEYS = (
-    "loc", "magic_constants", "wall_s", "queue_wait_s", "archive_cells",
-    "tier0_ok", "tier1_ok", "tier0_info", "confirmed", "exploratory", "graded_from",
-    "best_speedup", "best_trial", "median_adapt_cost", "judge_digest", "seed", "repeats",
-    "n_chains", "k_steps", "adapt_draws", "horizon_steps", "by_class", "error",
+    "loc", "magic_constants", "wall_s", "queue_wait_s", "archive_cells", "tier0_ok", "tier1_ok", "exploratory",
+    "best_speedup", "best_trial", "eval_digest", "panel_version", "outcome", "effective_speedup", "ci_low",
+    "ci_high", "by_model", "sbc_passed", "invariance_passed", "required_passed", "required_total",
+    "baseline_source", "models", "reps", "panel_seed", "class_floor", "error",
 )
 
 

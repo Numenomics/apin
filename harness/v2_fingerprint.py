@@ -5,7 +5,7 @@
 `components` (hashed, in canonical JSON) holds:
   - code: SHA-256 of every module whose bytes can change a v2 verdict: the worker, sandbox and
     namespaces (v2_ipc, ns, worker_env, sandbox), the oracle and lint (logdensity), the kernels
-    and warmup (stan_warmup, v2_nuts, judge's metric checks), targets and scoring (v2_targets,
+    and warmup (stan_warmup, v2_nuts, with the C1 metric checks), targets and scoring (v2_targets,
     v2_panel, v2_eval, v2_sbc, reference, gate, cost, models, stan_library), the lanes
     (v2_lanes), the C2 invariance suite (shapes, invariance) and this module;
   - models: for every panel model, the .stan file (and a separate reference .stan, if any), the
@@ -40,11 +40,11 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
-CODE_MODULES = ("v2_ipc", "ns", "worker_env", "sandbox", "logdensity", "stan_warmup", "v2_nuts", "judge",
+CODE_MODULES = ("v2_ipc", "ns", "worker_env", "sandbox", "logdensity", "stan_warmup", "v2_nuts",
                 "v2_targets", "v2_panel", "v2_eval", "v2_sbc", "v2_lanes", "v2_fingerprint", "reference", "gate",
                 "cost", "models", "stan_library", "shapes", "invariance")
 BASELINE_LANES = ("O", "C1", "C2", "C3")
-FINGERPRINT_VERSION = "v2-release-fingerprint-2"
+FINGERPRINT_VERSION = "v2-release-fingerprint-3"
 
 
 def _sha_file(path: Path) -> str | None:
@@ -101,7 +101,20 @@ def tree_identity(tree: Path) -> dict:
 
 
 def bridgestan_identity() -> dict:
-    """The BridgeStan version and its source tree's identity (tree_identity), never its path."""
+    """The BridgeStan version and its source tree's identity (tree_identity), never its path.
+
+    With prebuilt libraries ($APIN_PREBUILT_DIR, offline verifiers) it is the identity the build
+    host recorded in the prebuilt manifest (stan_library.write_prebuilt), so a verifier that has no
+    source tree or compiler reports the digest of the release it was built from."""
+    from . import stan_library
+
+    pdir = stan_library.resolve_prebuilt_dir()
+    if pdir is not None:
+        try:
+            ident = stan_library.prebuilt_manifest(pdir).get("bridgestan")
+        except RuntimeError as exc:
+            return {"prebuilt": f"unavailable ({exc})"}
+        return dict(ident) if isinstance(ident, dict) else {"prebuilt": "no recorded identity"}
     out: dict[str, Any] = {}
     try:
         from importlib.metadata import version
@@ -110,8 +123,6 @@ def bridgestan_identity() -> dict:
     except Exception as exc:  # no package: the identity says so, and the digest changes with it
         out["package"] = f"unavailable ({type(exc).__name__})"
     try:
-        from . import stan_library
-
         out["tree"] = tree_identity(stan_library.tree())
         out["compiler"] = stan_library.compiler_identity()
     except Exception as exc:
@@ -139,6 +150,34 @@ def numerics() -> dict:
     import scipy
 
     return {"numpy": numpy.__version__, "scipy": scipy.__version__}
+
+
+def machine_fingerprint() -> dict[str, Any]:
+    """The host's hardware and toolchain, recorded beside wall-clock results (`apin score --track
+    L2`, the systems lane S). Never part of a release fingerprint."""
+    from datetime import datetime, timezone
+
+    import numpy
+    import scipy
+
+    cpu_model = platform.processor() or ""
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpu_model and cpuinfo.is_file():
+        for line in cpuinfo.read_text(errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                cpu_model = line.split(":", 1)[1].strip()
+                break
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "os": platform.platform(),
+        "arch": platform.machine(),
+        "cpu_model": cpu_model or "unknown",
+        "cpu_count": os.cpu_count() or 1,
+        "python": platform.python_version(),
+        "numpy": numpy.__version__,
+        "scipy": scipy.__version__,
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS", "unset"),
+    }
 
 
 def machine_profile(wall_time_baselines: dict | None = None) -> dict:

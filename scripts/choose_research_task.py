@@ -38,7 +38,7 @@ def pick_task(tasks: list[dict], seed: str | None = None) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Choose an autoresearch task card for apin.")
-    ap.add_argument("--lane", help="Filter by lane (A0, A1, A2, A3)")
+    ap.add_argument("--lane", help="Filter by lane (O, C1, C2, C3, S)")
     ap.add_argument("--list", action="store_true", help="List all matching task cards")
     ap.add_argument("--seed", help="Deterministic selection seed (e.g. agent name or run_id)")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")

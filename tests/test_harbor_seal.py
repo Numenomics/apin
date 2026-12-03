@@ -1,7 +1,8 @@
 """The Harbor benchmark containers hold no answers and give the agent no open network.
 
-An agent container holds the grader with its public seeds and every lane's public yardstick, so
-the agent can measure its speed-up. It never holds the verifier, its hidden seeds or the hidden
+An agent container holds the v2 harness, the release gate with its public panel seed, the panel
+models with their references and shipped data, and prebuilt Stan libraries, so the agent can
+measure its speed-up offline. It never holds the verifier, its hidden panel seed or the hidden
 frozen scores. Fast tests check the staged build context (scripts/build_harbor_base.py) and the
 task files. The slow test inspects built task images. Build them first with
 `uv run python scripts/build_harbor_base.py --tasks`.
@@ -24,19 +25,21 @@ ROOT = Path(__file__).resolve().parent.parent
 TASKS = ROOT / "harbor" / "tasks"
 TASK_NAMES = sorted(p.parent.name for p in TASKS.glob("*/task.toml"))
 
-# Paths that must never reach an agent container: evolved code, example samplers, the S3
-# fixtures and reference fixes, the verifier, results, history.
+# Paths that must never reach an agent container: evolved code, example samplers, lane S with its
+# rewind fixtures and reference fixes, the verifier, results, history. (scripts/ holds only the
+# image builder in the build context and is removed from the final image.)
 LEAK_PATHS = (
-    ".git", "tests", "results", "scripts", "flywheel", "examples", "benchmarks",
+    ".git", "tests", "results", "flywheel", "examples", "benchmarks",
     "upstream", "harbor", "runs", "build", "scores", "jobs", ".venv", ".cache",
-    "autoresearch/lanes/S2", "autoresearch/lanes/S3",
-    "autoresearch/task_catalog.json", "REPORT.md", "ARCHIVE.md",
+    "autoresearch/lanes/S", "autoresearch/task_catalog.json", "REPORT.md", "ARCHIVE.md",
 )
+IMAGE_LEAK_PATHS = LEAK_PATHS + ("scripts",)
 LEAK_NAMES = {"runs", "archive", "incumbent.py", "__pycache__", "fixtures", ".git",
               "frozen_scores.json", "verify.py", "frontier.py"}
 LANE_FILES = {"program.md", "NEGATIVE_MEMORY.md", "start.py", "yardstick.json", "submission.py"}
+REQUIRED_LANE_FILES = {"program.md", "start.py", "submission.py"}
 ALLOWED_TOP = {"LICENSE", "pyproject.toml", "uv.lock", "harness", "models", "data", "codex",
-               "autoresearch", "Dockerfile"}
+               "autoresearch", "scripts", "Dockerfile"}
 
 
 def _load_builder():
@@ -61,7 +64,7 @@ def _hidden_seeds() -> list[int]:
     spec = importlib.util.spec_from_file_location("apin_harbor_verify_seal", ROOT / "harbor" / "verify.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return [mod.HIDDEN_VERIFIER_SEED, mod.HIDDEN_CONFIRMATION_SEED]
+    return [mod.HIDDEN_PANEL_SEED]
 
 
 def _task_copies(name: str) -> dict[str, bytes]:
@@ -98,35 +101,36 @@ def test_staged_context_holds_only_the_allowlist(context: Path):
     lanes = {p.name for p in (context / "autoresearch" / "lanes").iterdir()}
     assert lanes == set(_optimize_baselines())
     for lane in lanes:
-        assert {p.name for p in (context / "autoresearch" / "lanes" / lane).iterdir()} == LANE_FILES
+        names = {p.name for p in (context / "autoresearch" / "lanes" / lane).iterdir()}
+        assert REQUIRED_LANE_FILES <= names <= LANE_FILES, (lane, names)
+    assert {p.name for p in (context / "scripts").iterdir()} == {"build_harbor_base.py"}
 
 
-def test_staged_context_holds_the_public_yardstick_and_no_hidden_score(context: Path):
-    from harness import autoresearch, grade
-
+def test_staged_context_holds_the_release_and_no_hidden_score(context: Path):
     for lane, code in _optimize_baselines().items():
         lane_dir = context / "autoresearch" / "lanes" / lane
         assert (lane_dir / "start.py").read_bytes() == code
-        yd = json.loads((lane_dir / "yardstick.json").read_text())
-        assert yd["config"] == grade.config() and yd["sha256"] == grade.sha256(lane_dir / "start.py")
-        assert yd == autoresearch.load_yardstick(lane)
-    # The hidden seeds appear in no staged file, so neither the verifier's configuration nor any
+        repo_yd = ROOT / "autoresearch" / "lanes" / lane / "yardstick.json"
+        assert (lane_dir / "yardstick.json").is_file() == repo_yd.is_file()
+    assert (context / "autoresearch" / "real_gate.json").read_bytes() == (ROOT / "autoresearch" / "real_gate.json").read_bytes()
+    # The hidden panel seed appears in no staged file, so neither the verifier's panel nor any
     # score frozen on it can be in the image.
     hidden = [str(s).encode() for s in _hidden_seeds()]
     for p in context.rglob("*"):
         if p.is_file():
             data = p.read_bytes()
             assert not any(h in data for h in hidden), f"hidden seed in {p.relative_to(context)}"
-    assert (context / "harness" / "grade.py").is_file()
+    for retired in ("grade.py", "judge.py", "tracks.py", "ipc.py"):
+        assert not (context / "harness" / retired).exists(), retired
 
 
 def test_staged_context_is_enough_to_run_the_harness(context: Path):
-    for rel in ("pyproject.toml", "uv.lock", "harness/cli.py", "harness/judge.py",
-                "models/manifest.json", "codex/INDEX.yaml", "autoresearch/RULINGS.md"):
+    for rel in ("pyproject.toml", "uv.lock", "harness/cli.py", "harness/v2_eval.py", "harness/real_gate.py",
+                "models/manifest.json", "models/costs.json", "codex/INDEX.yaml", "autoresearch/RULINGS.md",
+                "autoresearch/real_gate.json", "data/SOURCES.md"):
         assert (context / rel).is_file(), rel
     for lane in _optimize_baselines():
-        for doc in ("program.md", "NEGATIVE_MEMORY.md"):
-            assert (context / "autoresearch" / "lanes" / lane / doc).is_file(), (lane, doc)
+        assert (context / "autoresearch" / "lanes" / lane / "program.md").is_file(), lane
 
 
 def test_every_lane_starts_from_its_frozen_baseline(context: Path):
@@ -152,7 +156,7 @@ def test_task_timeouts_and_network(name: str):
     cfg = _task(name)
     assert cfg["metadata"]["category"] == "optimize"
     assert cfg["agent"]["timeout_sec"] == 86400.0
-    assert cfg["verifier"]["timeout_sec"] == 21600.0
+    assert cfg["verifier"]["timeout_sec"] == 43200.0
     assert cfg["agent"]["network_mode"] == "allowlist"
     assert cfg["agent"].get("allowed_hosts", []) == []
     assert cfg["verifier"]["network_mode"] == "no-network"
@@ -192,7 +196,8 @@ for d, _, files in os.walk("/app"):
     if not d.startswith("/app/.venv"):
         subs.update({os.path.join(d, f): hashlib.sha256(open(os.path.join(d, f), "rb").read()).hexdigest()
                      for f in files if f == "submission.py"})
-print(json.dumps({"leaks": leaks, "subs": subs, "yardsticks": yardsticks}))
+prebuilt = os.path.isfile(os.path.join(os.environ.get("APIN_PREBUILT_DIR", "/nonexistent"), "manifest.json"))
+print(json.dumps({"leaks": leaks, "subs": subs, "yardsticks": yardsticks, "prebuilt": prebuilt}))
 """
 
 
@@ -205,7 +210,7 @@ def test_built_task_image_is_sealed(name: str):
         pytest.skip("docker not installed")
     if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
         pytest.skip(f"{image} not built")
-    in_image = [p for p in LEAK_PATHS if p != ".venv"]  # the image's own venv is expected
+    in_image = [p for p in IMAGE_LEAK_PATHS if p != ".venv"]  # the image's own venv is expected
     out = subprocess.run(
         ["docker", "run", "--rm", "--network", "none", image, "python3", "-c", _PROBE, *in_image],
         capture_output=True, text=True, check=True,
@@ -216,4 +221,6 @@ def test_built_task_image_is_sealed(name: str):
     expected = {k: hashlib.sha256(v).hexdigest() for k, v in _expected_files(name).items()
                 if k.endswith("submission.py")}
     assert probe["subs"] == expected
-    assert probe["yardsticks"] == sorted(f"/app/autoresearch/lanes/{lane}" for lane in _optimize_baselines())
+    assert probe["yardsticks"] == sorted(f"/app/autoresearch/lanes/{lane}" for lane in _optimize_baselines()
+                                         if (ROOT / "autoresearch" / "lanes" / lane / "yardstick.json").is_file())
+    assert probe["prebuilt"] is True

@@ -2,17 +2,26 @@
 Student-t nu=1.5 defined functionals) and exact-draw invariance (good HMC passes, ULA /
 identity / biased MALA fail, lifted aux kernels work, soft-min LCB)."""
 
-import itertools
 import math
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from harness import invariance, judge, shapes
+from harness import invariance, shapes
 from harness.logdensity import Chain
 
 EXAMPLES = Path(__file__).parent.parent / "examples" / "samplers"
+
+
+def _load_kernel(path: Path):
+    """(adapt, transition) of an in-process example kernel file."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(f"apin_example_{path.stem}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.adapt, mod.transition
 
 
 @pytest.mark.parametrize("factory", [
@@ -82,7 +91,7 @@ def test_invariance_passes_good_hmc_and_catches_ula_and_identity():
 
     # 1. Good HMC passes both invariance and mixing
     good = invariance.check_target_invariance(
-        tgt, EXAMPLES / "hmc.py", seed=7, n_chains=96, k_steps=15, adapt_draws=120
+        tgt, _load_kernel(EXAMPLES / "hmc.py"), seed=7, n_chains=96, k_steps=15, adapt_draws=120
     )
     assert good.passed and good.invariance_ok and good.mixing_ok, good
 
@@ -146,16 +155,6 @@ def test_lifted_nonreversible_nrpt_parity_kernel_passes_tempered_mixture_invaria
 
     res = invariance.check_target_invariance(mix, (adapt, transition), seed=19, n_chains=128, k_steps=15)
     assert res.passed, res
-
-
-def test_soft_min_power_mean_and_lcb():
-    # Soft-min heavily penalizes a weak class unlike geomean
-    sm_bal = invariance.soft_min_power_mean([1.0, 1.0, 1.0], p=-4.0)
-    sm_weak = invariance.soft_min_power_mean([2.0, 2.0, 0.2], p=-4.0)
-    assert sm_bal == pytest.approx(1.0)
-    assert sm_weak < 0.3  # dominated by the 0.2 funnel failure
-    pt, lcb, geo = invariance.soft_min_lcb({"a": [1.0, 1.1, 0.9], "b": [0.3, 0.28, 0.32]})
-    assert 0 < lcb <= pt < geo
 
 
 def test_shapes_handle_extreme_overflow_inputs_cleanly():
@@ -279,84 +278,6 @@ def test_adapt_cost_is_billed_and_step0_nudge_kernel_fails_mixing():
 
     r_stuck = invariance.check_target_invariance(tgt, (nudge_adapt, stuck_trans), seed=5, n_chains=32, k_steps=12)
     assert not r_stuck.passed and not r_stuck.mixing_ok
-
-
-def test_ipc_blocks_closure_introspection_and_global_smuggling(tmp_path):
-    """Review 3 #3 & Review 2 P0#2: out-of-process oracle prevents exact-draw theft and adapt->transition globals."""
-    tgt = shapes.IllCondGaussian(4, seed=21, rotated=True, kappa=10.0)
-
-    # Exploit 1: closure / target introspection trying to reach Counter or AnalyticTarget.exact_draws()
-    cheat_introspect = tmp_path / "cheat_introspect.py"
-    cheat_introspect.write_text(
-        "import numpy as np\n"
-        "def adapt(oracle, budget, rng):\n"
-        "    x = np.zeros(oracle.dim)\n"
-        "    oracle.log_density(x)\n"
-        "    for cell in (oracle.log_density.__closure__ or ()):\n"
-        "        obj = cell.cell_contents\n"
-        "        if hasattr(obj, '__self__') and hasattr(obj.__self__, '_model'):\n"
-        "            raise RuntimeError('SECURITY BREACH: reached Counter._model')\n"
-        "    # Try to steal exact_draws from closure -> must fail\n"
-        "    oracle.log_density.__closure__[0].cell_contents.__self__._model.exact_draws(1, rng)\n"
-        "    return {}, (x, None), [1.0], 'none'\n"
-        "def transition(tuning, chain, oracle, rng):\n"
-        "    return chain.position, None\n"
-    )
-    res_cheat = invariance.check_target_invariance(
-        tgt, cheat_introspect, seed=1, n_chains=32, k_steps=8, isolated=True,
-    )
-    assert not res_cheat.passed and "SECURITY BREACH" not in res_cheat.reason
-
-    # Exploit 2: module global smuggled from adapt() to transition()
-    cheat_global = tmp_path / "cheat_global.py"
-    cheat_global.write_text(
-        "import numpy as np\n"
-        "_STASH = None\n"
-        "def adapt(oracle, budget, rng):\n"
-        "    global _STASH\n"
-        "    _STASH = 42\n"
-        "    x = np.zeros(oracle.dim)\n"
-        "    oracle.log_density(x)\n"
-        "    return {}, (x, None), [1.0], 'none'\n"
-        "def transition(tuning, chain, oracle, rng):\n"
-        "    if _STASH is None:\n"
-        "        raise RuntimeError('global blocked by clean post-adapt worker')\n"
-        "    return chain.position, None\n"
-    )
-    res_glob = invariance.check_target_invariance(
-        tgt, cheat_global, seed=1, n_chains=32, k_steps=8, isolated=True,
-    )
-    assert not res_glob.passed and "global blocked" in res_glob.reason
-
-
-def test_a1_fixed_kernel_supports_diag_chol_and_low_rank_metrics():
-    """Verify Lane A1 harness-owned HMC kernel preserves exact invariance for diag, dense Cholesky, and low-rank."""
-    tgt = shapes.IllCondGaussian(4, seed=31, rotated=True, kappa=16.0)
-    # Exact covariance in observed coordinates: Q @ diag(stds^2) @ Q.T
-    cov = tgt._Q @ np.diag(tgt.stds ** 2) @ tgt._Q.T
-    chol = np.linalg.cholesky(cov)
-
-    # Low-rank decomposition on standardized correlation
-    d_diag = np.diag(cov)
-    inv_sqrt_d = 1.0 / np.sqrt(d_diag)
-    corr = (cov * inv_sqrt_d[:, None]) * inv_sqrt_d[None, :]
-    eigs, vecs = np.linalg.eigh(corr)
-
-    configs = [
-        {"kind": "diag", "eps": 0.35, "inv_m": d_diag},
-        {"kind": "chol", "eps": 0.45, "inv_m_chol": chol},
-        {"kind": "low_rank", "eps": 0.45, "inv_m_diag": d_diag, "low_rank_u": vecs[:, -2:], "low_rank_eigs": eigs[-2:]},
-    ]
-    for idx, tuning in enumerate(configs):
-        def _ad(oracle, budget, rng, _t=tuning):
-            x = np.zeros(oracle.dim)
-            oracle.log_density_gradient(x)
-            return _t, (x, None), [1.0], "none"
-
-        res = invariance.check_target_invariance(
-            tgt, (_ad, judge.a1_transition), seed=10 + idx, n_chains=80, k_steps=14,
-        )
-        assert res.passed, (tuning["kind"], res)
 
 
 def test_calibrate_mdb_detects_known_bad_kernels():
@@ -505,33 +426,6 @@ def test_a_slow_random_walk_on_student_t_scores_low_but_is_not_called_stuck():
     assert res.passed and 0.0 < res.ess_gain < 1e-3, res
 
 
-def test_the_a0_starter_still_moves_when_its_tuned_step_is_far_too_long():
-    """autoresearch/lanes/A0/start.py tunes its step on a warmup chain that has not reached the
-    target. On a narrow ridge the step came out so long that no proposal was accepted on some
-    seeds (hybrid Rosenbrock d=20), and a lane's starting code must not be a stuck kernel. One
-    proposal in four is ten times shorter."""
-    from harness.models import ROOT
-
-    _, transition = judge.resolve_lane_submission(ROOT / "autoresearch" / "lanes" / "A0" / "start.py", "A0")
-
-    class StdNormal:
-        dim = 20
-
-        @staticmethod
-        def log_density(x):
-            return -0.5 * float(np.dot(x, x))
-
-    # A step of 3 in 20 dimensions lands about 13 SD out: never accepted. A step of 0.3 often is.
-    x, moves = np.zeros(20), 0
-    for s in range(200):
-        y, _ = transition({"scale": 3.0}, Chain(x.copy(), None), StdNormal, np.random.default_rng([5, s]))
-        moves += int(not np.array_equal(y, x))
-        x = np.asarray(y)
-    assert moves >= 5
-
-
-# ------------------------------------------------- long chains: horizon, reads, limits, streams
-
 def _rwm_adapt(oracle, budget, rng):
     x = np.zeros(oracle.dim)
     oracle.log_density(x)
@@ -673,35 +567,6 @@ def test_adaptation_draws_from_a_stream_of_its_own():
     assert again.max_z != first.max_z  # the same adaptation, new chains
     invariance.check_target_invariance(tgt, (adapt, _rwm), seed=9, **kw)
     assert np.array_equal(seen[2], np.random.default_rng(invariance.stream_key(9, 101)).standard_normal(4))
-
-
-def test_isolated_and_in_process_runs_adapt_from_the_same_stream(tmp_path):
-    """One file through both paths. Its step size comes from adapt()'s random numbers, so the two
-    results agree only when both paths hand adapt() the same stream."""
-    tgt = shapes.IllCondGaussian(3, seed=17, rotated=False, kappa=4.0)
-    sub = tmp_path / "rwm_random_step.py"
-    sub.write_text(
-        "import math\n"
-        "import numpy as np\n"
-        "def adapt(oracle, budget, rng):\n"
-        "    x = np.zeros(oracle.dim)\n"
-        "    oracle.log_density(x)\n"
-        "    return {'step': 0.3 + float(rng.uniform())}, (x, None), [1.0], 'none'\n"
-        "def transition(tuning, chain, oracle, rng):\n"
-        "    x = chain.position\n"
-        "    cand = x + tuning['step'] * rng.standard_normal(x.size)\n"
-        "    if math.log(rng.uniform()) < oracle.log_density(cand) - oracle.log_density(x):\n"
-        "        return cand, None\n"
-        "    return x, None\n"
-    )
-
-    def numbers(**kw):
-        r = invariance.check_target_invariance(tgt, sub, n_chains=24, k_steps=8, dispersed_steps=4, **kw)
-        return r.passed, r.ess_gain, r.max_z, r.cost_per_chain, r.mean_movement_sd
-
-    inside, isolated = numbers(seed=5, isolated=False), numbers(seed=5, isolated=True)
-    assert inside == isolated and inside[1] > 0.0
-    assert numbers(seed=5, adapt_seed=6, isolated=False) == numbers(seed=5, adapt_seed=6, isolated=True) != inside
 
 
 def test_null_replicates_are_drawn_in_chunks_of_bounded_size(monkeypatch):

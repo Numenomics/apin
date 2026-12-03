@@ -1,9 +1,10 @@
 """Slice 3 submission records (`records/`), paired hierarchical bootstrap, and Blum-Hardt Ladder.
 
 Implements Council Rulings B3, B4 and D4:
-  - Self-contained PR record validation under records/<release>/<track>/<date>_<slug>/
+  - Self-contained PR record validation under records/<release>/<lane>/<date>_<slug>/, where
+    the lane is a v2 lane (O, C1, C2, C3 or S)
   - Permissive license enforcement (BSD-3-Clause, MIT, Apache-2.0 only)
-  - Structured involutive-MCMC invariance.md check for adjusted tracks (L1, L2, L3, L5)
+  - Structured involutive-MCMC invariance.md check for the Markov-kernel lane C2
   - Paired hierarchical bootstrap (resampling models, then reps) with paired p-value
   - Blum-Hardt Ladder holdout promotion guard (prevents adaptive holdout overfitting)
 """
@@ -20,8 +21,8 @@ import numpy as np
 from . import logdensity
 
 PERMISSIVE_LICENSES = {"BSD-3-Clause", "MIT", "Apache-2.0"}
-VALID_TRACKS = {"L1", "L2", "L3", "L4", "L5", "S2"}
-ADJUSTED_TRACKS = {"L1", "L2", "L3", "L5"}
+VALID_TRACKS = {"O", "C1", "C2", "C3", "S"}  # the v2 lanes (autoresearch/real_gate.json `lanes`)
+ADJUSTED_TRACKS = {"C2"}  # a Markov kernel must document its invariance argument
 REQUIRED_JSON_FIELDS = {
     "entry_id", "author", "date", "release", "track", "license",
     "capabilities_requested", "kernel_class", "aux_spec_summary", "reproduce_cmd",
@@ -30,7 +31,7 @@ REQUIRED_INVARIANCE_MARKERS = ("state space", "aux", "composition")
 
 
 def validate_record_dir(record_dir: Path) -> dict:
-    """Validate a PR record directory under records/<release>/<track>/<date>_<slug>/.
+    """Validate a PR record directory under records/<release>/<lane>/<date>_<slug>/.
     Returns parsed submission.json metadata on success; raises ValueError on any violation."""
     d = Path(record_dir)
     if not d.is_dir():

@@ -1,7 +1,8 @@
-"""Unit tests for the apin Harbor Agent Benchmark task suite (`harbor/`)."""
+"""Unit tests for the apin Harbor Agent Benchmark v2 task suite (`harbor/`)."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -12,17 +13,21 @@ from pathlib import Path
 
 import pytest
 
-from harness import grade
+from harness import real_gate
 from harness.models import ROOT
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from v2_fakes import bind_everything, fake_report  # noqa: E402
 
 HARBOR_TASKS_DIR = ROOT / "harbor" / "tasks"
 EXPECTED_TASKS = {
-    "a0-ground-up",
-    "a1-preconditioning",
-    "a2-funnel-dynamics",
-    "a3-integrator-trajectory",
-    "a4-nonlinear-transport",
+    "o-open-inference",
+    "c1-warmup-preconditioning",
+    "c2-transition-kernel",
+    "c3-nonlinear-transport",
 }
+TASK_LANES = {"o-open-inference": "O", "c1-warmup-preconditioning": "C1", "c2-transition-kernel": "C2",
+              "c3-nonlinear-transport": "C3"}
 
 
 def test_harbor_task_directories_and_schemas():
@@ -32,36 +37,38 @@ def test_harbor_task_directories_and_schemas():
 
     for name in sorted(EXPECTED_TASKS):
         tdir = HARBOR_TASKS_DIR / name
-        toml_path = tdir / "task.toml"
-        instr_path = tdir / "instruction.md"
-        docker_path = tdir / "environment" / "Dockerfile"
-        test_sh = tdir / "tests" / "test.sh"
-        base_py = tdir / "environment" / "baseline.py"
-
-        assert toml_path.is_file(), f"{name}: missing task.toml"
-        assert instr_path.is_file() and len(instr_path.read_text().strip()) > 80
-        assert docker_path.is_file()
-        assert test_sh.is_file() and os.access(test_sh, os.X_OK), f"{name}: tests/test.sh must be executable"
-        assert base_py.is_file(), f"{name}: missing frozen baseline.py"
-
-        cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        for rel in ("task.toml", "instruction.md", "environment/Dockerfile", "environment/baseline.py",
+                    "solution/solve.sh", "tests/test.sh", "tests/verify.py", "tests/baseline.py",
+                    "tests/reference.py", "tests/frontier.py"):
+            assert (tdir / rel).is_file(), f"{name}: missing {rel}"
+        for rel in ("tests/test.sh", "solution/solve.sh"):
+            assert os.access(tdir / rel, os.X_OK), f"{name}: {rel} must be executable"
+        assert len((tdir / "instruction.md").read_text().strip()) > 80
+        cfg = tomllib.loads((tdir / "task.toml").read_text(encoding="utf-8"))
         for sec in ("metadata", "agent", "verifier", "environment"):
             assert sec in cfg, f"{name}: task.toml missing [{sec}]"
-        assert cfg["agent"]["timeout_sec"] > 0
-        assert cfg["verifier"]["timeout_sec"] > 0
-        assert cfg["metadata"]["category"] == "optimize"
+        lane = TASK_LANES[name]
+        assert cfg["metadata"]["lane"] == lane and cfg["metadata"]["category"] == "optimize"
+        assert cfg["artifacts"] == [f"/app/autoresearch/lanes/{lane}/submission.py"]
+        assert cfg["agent"]["timeout_sec"] > 0 and cfg["verifier"]["timeout_sec"] > 0
+        assert cfg["verifier"]["network_mode"] == "no-network" and cfg["verifier"]["environment_mode"] == "separate"
+        test_sh = (tdir / "tests" / "test.sh").read_text()
+        assert f"--lane {lane}" in test_sh and "python -I /tests/verify.py optimize" in test_sh
+        assert "apin-harbor-base:bench-v2.0.0" in (tdir / "environment" / "Dockerfile").read_text()
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_TASKS))
 def test_instruction_names_the_measuring_command_and_the_reward(name):
-    lane = tomllib.loads((HARBOR_TASKS_DIR / name / "task.toml").read_text())["metadata"]["lane"]
+    lane = TASK_LANES[name]
     text = (HARBOR_TASKS_DIR / name / "instruction.md").read_text()
     cmd = f'uv run apin autoresearch eval --lane {lane} --run-id harbor_dev --no-queue --hypothesis "<one sentence>"'
-    assert cmd in text
+    assert cmd in text and f"uv run apin autoresearch screen --lane {lane} --no-queue" in text
     assert "--dims" not in text and "--repeats" not in text
-    assert "hidden seeds" in text and "under 20% is noise" in text and "scores zero" in text
-    assert "Stan-style reference" in text and "baseline_soft_min" not in text
-    for bad in ("\u2014", ";", "**"):
+    assert "hidden panel seed" in text and "under 20% is noise" in text and "0.5x" in text
+    assert "passed the 0.1-SD bench gate at this budget" in text
+    for word in ("is correct", "unbiased", "proven", "exactly"):
+        assert word not in text, (name, word)
+    for bad in ("\u2014", "**"):
         assert bad not in text.split("```")[0] + text.split("```")[-1], (name, bad)
 
 
@@ -73,38 +80,32 @@ def _verify():
     return mod
 
 
-def _stub_grader(monkeypatch, soft_min: float = 6e-4):
-    def score_file(path, lane, cfg, work_dir, **kw):
-        sm = soft_min if Path(path).name == "submission.py" else 2e-4
-        return {"valid": True, "tier0_ok": True, "tier1_ok": True, "soft_min_eff": sm,
-                "short_horizon_soft_min": sm, "long_horizon_soft_min": sm, "b2_max": 0.01,
-                "overhead_ratio": 1.0, "by_class": {c: sm for c in grade.CLASSES}, "per_repeat_soft_min": [sm],
-                "confirmation": {"ran": False}, "failed_targets": [], "wall_s": 0.1}
-    monkeypatch.setattr(grade, "score_file", score_file)
+def _stub_evaluate(cand_cost: float = 50.0):
+    def evaluate(path, lane, panel, *, use_queue=True, job=""):
+        sha = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        return fake_report(lane, panel, cand_cost if job == "harbor-candidate" else 100.0, sha=sha)
+    return evaluate
 
 
 def test_verifier_default_out_dir_outside_docker(tmp_path, monkeypatch):
     verify = _verify()
-    _stub_grader(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    sub = ROOT / "autoresearch" / "lanes" / "A2" / "start.py"
-    assert verify.main(["optimize", "--lane", "A2", "--submission", str(sub)]) == 0
-    # The stub's 6e-4 is under half of the frozen starting code's efficiency, so the class floor
-    # (harbor/verify.py classify) pays reward 0.0; this test is about where the files land.
-    assert float((tmp_path / "verifier_out" / "reward.txt").read_text().strip()) >= 0.0
-    assert json.loads((tmp_path / "verifier_out" / "details.json").read_text())["lane"] == "A2"
+    assert verify._default_out_dir() in (Path("/logs/verifier"), tmp_path / "verifier_out")
 
 
 def test_harbor_verify_records_solution_complexity_and_collector_builds_site_data(tmp_path, monkeypatch):
     """harbor/verify.py records LOC/cyclomatic/AST stats & archives submission.py; collector builds the site's benchmark data."""
     verify = _verify()
-    _stub_grader(monkeypatch)
+    bind_everything(monkeypatch)
+    monkeypatch.setattr(real_gate, "release_digest", lambda panel: "ab" * 32)
     out_dir = tmp_path / "job1" / "trial_a" / "verifier"
-    sub = ROOT / "autoresearch" / "lanes" / "A0" / "submission.py"
-    assert verify.verify_optimize("A0", sub, out_dir) == 0
+    sub = ROOT / "autoresearch" / "lanes" / "O" / "submission.py"
+    panel = real_gate.official_panel()  # the full panel: a partial one is never collected
+    assert verify.verify_optimize("O", sub, out_dir, panel=panel, evaluate=_stub_evaluate(),
+                                  runtime_info={"python": "x"}) == 0
     reward_num = json.loads((out_dir / "reward.json").read_text())
     assert all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in reward_num.values()), reward_num
-    assert reward_num["passed"] == 1 and reward_num["solution_loc"] > 10
+    assert reward_num["passed"] == 1 and reward_num["solution_loc"] > 10 and reward_num["reward"] == pytest.approx(2.0)
     details = json.loads((out_dir / "details.json").read_text())
     sol = details["solution"]
     assert sol["loc"] > 10 and sol["cyclomatic_complexity"] >= 1 and sol["ast_nodes"] > 20
@@ -114,15 +115,15 @@ def test_harbor_verify_records_solution_complexity_and_collector_builds_site_dat
     agent_dir = trial_dir / "agent"
     agent_dir.mkdir(parents=True)
     (trial_dir / "result.json").write_text(json.dumps({
-        "trial_name": "a0-ground-up__abc",
-        "task_name": "a0-ground-up",
+        "trial_name": "o-open-inference__abc",
+        "task_name": "o-open-inference",
         "config": {
             "agent": {
                 "name": "opencode-v2",
                 "model_name": "zai-coding-plan/glm-5.3-flash",
                 "kwargs": {"reasoning_effort": "high"},
             },
-            "task": {"path": "harbor/tasks/a0-ground-up"},
+            "task": {"path": "harbor/tasks/o-open-inference"},
         },
         "started_at": "2026-11-22T04:00:00Z",
         "finished_at": "2026-11-22T04:01:30Z",
@@ -130,8 +131,8 @@ def test_harbor_verify_records_solution_complexity_and_collector_builds_site_dat
         "verifier_result": {"rewards": {"reward": reward_num["reward"]}},
     }))
     (agent_dir / "opencode-v2.txt").write_text("\n".join([
-        json.dumps({"type": "tool_use", "part": {"state": {"input": {"command": "uv run apin autoresearch eval --lane A0 --run-id harbor_dev --no-queue --hypothesis h"}}}}),
-        json.dumps({"type": "text", "part": {"text": "Replaced the random walk with windowed dense HMC."}}),
+        json.dumps({"type": "tool_use", "part": {"state": {"input": {"command": "uv run apin autoresearch eval --lane O --run-id harbor_dev --no-queue --hypothesis h"}}}}),
+        json.dumps({"type": "text", "part": {"text": "Replaced the warmup with a Pathfinder fit."}}),
         json.dumps({"type": "step_finish", "part": {"tokens": {"input": 10000, "output": 500, "reasoning": 1200, "cache": {"read": 40000, "write": 2000}}, "cost": 0.0}}),
     ]) + "\n")
 
@@ -140,25 +141,26 @@ def test_harbor_verify_records_solution_complexity_and_collector_builds_site_dat
     assert spec and spec.loader
     spec.loader.exec_module(mod)
 
-    assert mod.DEFAULT_RELEASE == "bench-v0.4.0"
+    assert mod.DEFAULT_RELEASE == "bench-v2.0.0"
     pricing = json.loads((ROOT / "benchmarks" / "pricing.json").read_text())
     # A job whose name carries no release tag is skipped unless a release is named for it.
     assert mod.collect_jobs([tmp_path / "job1"], pricing)["releases"] == []
     data = mod.collect_jobs([tmp_path / "job1"], pricing, release_tag=mod.DEFAULT_RELEASE)
     rel = data["releases"][0]
-    assert data["current_release"] == rel["release"] == "bench-v0.4.0"
+    assert data["current_release"] == rel["release"] == "bench-v2.0.0"
     assert len(rel["trials"]) == 1
     tr = rel["trials"][0]
     assert tr["input_tokens"] == 10000 and tr["cached_tokens"] == 40000 and tr["reasoning_tokens"] == 1200
     assert tr["cache_hit_rate"] == 0.8 and tr["test_runs"] == 1 and tr["tool_calls"] == 1 and tr["turns"] == 1
     assert tr["cost_usd"] > 0 and tr["agent_wall_s"] == 75.0
-    assert "dense HMC" in tr["approach_summary"]
+    assert "Pathfinder" in tr["approach_summary"]
     assert tr["termination"] == "finished" and tr["category"] == "optimize"
     assert tr["outcome"] == details["outcome"] and tr["start_speedup"] == details["start_speedup"]
+    assert tr["raw_speedup"] == details["raw_speedup"] and tr["sbc_passed"] is True
     assert rel["tasks"] == mod.speedup_tasks() == sorted(EXPECTED_TASKS)
     assert [r["config_key"] for r in rel["leaderboard"]] == [tr["config_key"]]
     # Every task on the page is described from its own task.toml, never restated by hand.
-    assert mod.load_task_meta(["a1-preconditioning"])["a1-preconditioning"]["lane"] == "A1"
+    assert mod.load_task_meta(["c1-warmup-preconditioning"])["c1-warmup-preconditioning"]["lane"] == "C1"
 
 
 def test_collector_reaggregates_the_published_benchmark_file(tmp_path):
@@ -271,11 +273,12 @@ def test_collector_ranks_by_speedup_and_never_scores_interrupted_runs(monkeypatc
     # Complete settings first, then the larger speed-up. B's bigger ratio does not lift it over A.
     assert [r["config_key"] for r in rel["leaderboard"]] == ["m/a#low", "m/c#low", "m/b#low"]
 
-    # Against the real task list, a row that ran two of the five tasks is not complete,
-    # even though no row in the release ran the other three.
+    # Against the real task list (the four v2 tasks plus the two these trials ran), a row that ran
+    # two of them is not complete, even though no row in the release ran the others.
     monkeypatch.undo()
     full = mod.aggregate_results(trials, {"models": {}}, release_tag="bench-v0.2.0")["releases"][0]
-    assert len(full["tasks"]) == 5 and not any(r["complete"] for r in full["leaderboard"])
+    assert full["tasks"] == sorted(set(mod.speedup_tasks()) | {"a0-ground-up", "a1-preconditioning"})
+    assert len(full["tasks"]) == 6 and not any(r["complete"] for r in full["leaderboard"])
     assert {r["config_key"]: r["tasks_run"] for r in full["leaderboard"]} == {"m/a#low": 2, "m/b#low": 1, "m/c#low": 2}
 
 
@@ -333,3 +336,36 @@ def test_collector_termination_rule_does_not_score_runs_that_never_had_a_fair_ch
     assert kind("AgentTimeoutError", rate_limited=True, tool_calls=9, graded=False) == "provider_limit"
     assert kind("NonZeroAgentExitCodeError", rate_limited=False, tool_calls=9) == "agent_error"
     assert {"provider_limit", "infrastructure", "agent_crash"} == set(mod.INTERRUPTED)
+
+
+def test_collector_ranks_a_floor_violation_like_a_failed_attempt():
+    """A floor violation earns reward 0: it never ranks above a passing 0.9x attempt."""
+    mod = _load_collector()
+    fl = {**_attempt("f1", "m/f#low", "o-open-inference", outcome="no_gain", start=None, release="bench-v2.0.0"),
+          "floor_violated": True, "raw_speedup": 1.26}
+    slow = _attempt("s1", "m/s#low", "o-open-inference", outcome="no_gain", start=0.9, release="bench-v2.0.0")
+    floor_task = mod._summarise_task([mod.classify_attempt(dict(fl))])
+    slow_task = mod._summarise_task([mod.classify_attempt(dict(slow))])
+    assert floor_task["speedup"] == mod.INVALID_FLOOR < slow_task["speedup"] == 0.9
+
+
+def test_collector_never_scores_a_partial_smoke_or_guesses_a_v2_outcome():
+    mod = _load_collector()
+    smoke = {**_attempt("p1", "m/p#low", "o-open-inference", outcome="solved", start=3.0, release="bench-v2.0.0"),
+             "partial": True}
+    assert mod.classify_attempt(smoke)["outcome"] == "partial" and "partial" in mod.NOT_SCORED
+    # No verifier outcome on a v2 attempt: unscorable, never a ratio-threshold guess.
+    bare = _attempt("v1", "m/p#low", "o-open-inference", outcome=None, start=1.1, ref=1.1, release="bench-v2.0.0")
+    assert mod.classify_attempt(bare)["outcome"] == "unscorable"
+
+
+def test_reward_json_carries_the_outcome_code_and_the_partial_flag(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("apin_harbor_verify_rj", ROOT / "harbor" / "verify.py")
+    verify = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify)
+    mod = _load_collector()
+    verify._write_rewards(tmp_path, 1.1, {"outcome": "no_gain", "partial": True, "passed": 1})
+    rj = json.loads((tmp_path / "reward.json").read_text())
+    assert mod.V2_OUTCOME_CODES[rj["outcome_code"] - 1] == "no_gain" and rj["partial"] == 1
+    assert tuple(verify.OUTCOMES) == mod.V2_OUTCOME_CODES

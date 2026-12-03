@@ -11,11 +11,12 @@ import math
 import os
 import shlex
 import sys
+import tempfile
 from pathlib import Path
 
 from . import (
-    autoresearch, cost, flywheel, grade, grid, invariance, models, queue, real_gate, records, reference,
-    rewind, sampler, score, screen, shapes, systems_lanes, tracks, v2_eval,
+    autoresearch, cost, flywheel, grid, models, queue, real_gate, records, reference, rewind, sampler, score,
+    screen, systems_lanes, v2_eval,
 )
 from .models import ROOT
 
@@ -310,6 +311,8 @@ def _ar_search(a: argparse.Namespace) -> int:
 
 
 def _ar_verify_next(a: argparse.Namespace) -> int:
+    """Lease the next queued trial, compute the verifier's own v2 verdict on the official panel and
+    post it with every verifier-owned field (real_gate.flywheel_fields)."""
     if flywheel._resolve_token() is None:
         return _no_token()
     try:
@@ -327,48 +330,50 @@ def _ar_verify_next(a: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Cannot rerun {node_id}: {exc}. The lease expires on its own.", file=sys.stderr)
         return 1
+    if lane not in autoresearch.POSTERIOR_LANES:
+        print(f"{node_id} is on lane {lane}, which has no verifier rerun; no result posted.", file=sys.stderr)
+        return 1
     print(f"Leased {node_id} (lane {lane}, claimed speedup={node.get('claimed_speedup')}, yardstick={node.get('yardstick')}) "
           f"until {lease.get('lease_expires_at')}.")
     try:
-        _, source = _fetch_source(node_id)
+        meta, source = _fetch_source(node_id)
     except flywheel.FlywheelError as exc:
         print(f"Could not fetch its source: {_refusal(exc)}. The lease expires on its own.", file=sys.stderr)
         return 1
-    work = ROOT / "autoresearch" / "lanes" / lane / "runs" / a.run_id / _safe_name(node_id)
-    work.mkdir(parents=True, exist_ok=True)
+    # A private directory per lease: two verifiers (or two node ids that sanitize alike) never
+    # share a candidate path, so nothing can replace the file between the fetch and the snapshot.
+    parent = ROOT / "autoresearch" / "lanes" / lane / "runs" / a.run_id
+    parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f"{_safe_name(node_id)}-", dir=parent))
     cand = work / "candidate.py"
-    cand.write_text(source, encoding="utf-8")
+    cand.write_bytes(source.encode("utf-8"))
+    source_sha = str(meta["sha256"])  # checked by _fetch_source; the Flywheel refuses a changed subject (409)
     try:
         outcome = autoresearch.rerun_for_verification(
-            cand, lane, claimed_speedup=node.get("claimed_speedup"), claimed_yardstick=node.get("yardstick"),
-            tolerance=a.tolerance, work_dir=work / "work", use_queue=not a.no_queue,
-            run_gate=not a.no_real_gate,
-        )
-    except Exception as exc:  # a crash of the evaluator or the gate is not evidence against the trial
-        print(f"The rerun or its real-posterior gate crashed ({type(exc).__name__}: {exc}); no result posted, "
+            cand, lane, claimed_speedup=node.get("claimed_speedup"), work_dir=work / "work",
+            use_queue=not a.no_queue)
+    except Exception as exc:  # a crash or SetupError of the evaluator is not evidence against the trial
+        print(f"The verifier's evaluation did not finish ({type(exc).__name__}: {exc}); no result posted, "
               f"so the trial stays in the queue. The lease expires at {lease.get('lease_expires_at')}.", file=sys.stderr)
         return 1
-    if not outcome.get("comparable", True):
-        # Not evidence for or against the trial: post nothing and let the lease expire.
-        print(f"{node_id}: {outcome.get('reason')}; no result posted. "
-              f"The lease expires at {lease.get('lease_expires_at')}.", file=sys.stderr)
+    gate = outcome["gate"]
+    evaluated = gate.get("source_sha256")
+    if evaluated != source_sha:
+        print(f"The verifier evaluated source sha256={evaluated}, not the fetched {source_sha}; no result posted, "
+              f"so the trial stays in the queue. The lease expires at {lease.get('lease_expires_at')}.", file=sys.stderr)
         return 1
-    gate, note = outcome.get("gate"), str(outcome.get("reason") or "")
-    if gate:
-        print(real_gate.table(gate))
-        print(real_gate.summary_line(gate))
-        note += f"; real-posterior gate {gate['gate_id']}: {gate['required_passed']} of {gate['required_total']} required"
-    elif outcome["passed"] and a.no_real_gate:
-        note += "; real-posterior gate skipped (--no-real-gate)"
+    print(real_gate.table(gate))
+    print(real_gate.summary_line(gate))
+    note = str(outcome.get("reason") or "")[:1000]
     try:
         flywheel.verify_result(node_id, str(lease.get("lease_token")), outcome["passed"],
-                               metrics=outcome["metrics"], note=note or None,
-                               **((real_gate.flywheel_fields(gate) or {}) if gate else {}))
+                               metrics=outcome["metrics"], note=note or None, source_sha256=source_sha,
+                               **outcome["verdict"])
     except flywheel.FlywheelError as exc:
         print(f"The Flywheel refused the result: {_refusal(exc)}", file=sys.stderr)
         return 1
     verdict = "replicated" if outcome["passed"] else "disputed"
-    print(f"{node_id}: rerun {'PASSED' if outcome['passed'] else 'FAILED'} ({outcome.get('reason')}); "
+    print(f"{node_id}: verifier {'PASSED' if outcome['passed'] else 'FAILED'} ({outcome.get('reason')}); "
           f"trial marked {verdict}. Candidate and work files: {work}")
     return 0
 
@@ -385,6 +390,9 @@ def _ar_gate(a: argparse.Namespace) -> int:
     try:
         res = real_gate.run(a.submission, a.lane, models=_split_ids(a.models) or None, reps=a.reps,
                             label=a.label, use_queue=not a.no_queue, log=log)
+    except real_gate.SetupError as exc:
+        print(f"SETUP ERROR (no candidate verdict): {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         print(f"The real-posterior gate did not finish: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
@@ -393,8 +401,12 @@ def _ar_gate(a: argparse.Namespace) -> int:
         return 0
     print(real_gate.table(res))
     print(real_gate.summary_line(res))
-    print(f"Runs and scores: {res['work_dir']}")
-    return 0
+    sp = res.get("raw_speedup")
+    print(f"outcome={res['outcome']} speedup={'n/a' if sp is None else f'{sp:.4g}x'} "
+          f"ci=[{res.get('ci_low')}, {res.get('ci_high')}] sbc={res.get('sbc_passed')} "
+          f"invariance={res.get('invariance_passed')} baseline={res.get('baseline_source')}")
+    print(f"Reports: {res['work_dir']}")
+    return 0 if res.get("passed") else 1
 
 
 def _o_budget(a: argparse.Namespace) -> v2_eval.ApproxBudget:
@@ -404,13 +416,6 @@ def _o_budget(a: argparse.Namespace) -> v2_eval.ApproxBudget:
         max_evaluations=a.max_evals if a.max_evals is not None else d.max_evaluations,
         max_seconds=a.max_seconds if a.max_seconds is not None else d.max_seconds,
     )
-
-
-_LEGACY_SCREEN_DEFAULTS = {"dim": 6, "chains": 16, "steps": 24, "adapt_draws": 80, "sbc_datasets": 16}
-_LEGACY_ONLY = {"dim": "--dim", "chains": "--chains", "steps": "--steps", "adapt_draws": "--adapt-draws",
-                "sbc_datasets": "--sbc-datasets", "sbc": "--sbc", "fail_fast": "--fail-fast"}
-_TRACK_O_ONLY = {"models": "--models", "reps": "--reps", "max_evals": "--max-evals", "max_draws": "--max-draws",
-                 "max_seconds": "--max-seconds"}
 
 
 def _given(a: argparse.Namespace, flags: dict[str, str]) -> list[str]:
@@ -544,46 +549,53 @@ def _emit_report(a: argparse.Namespace, title: str, data: dict, text, code: int)
 
 
 def _ar_screen(a: argparse.Namespace) -> int:
-    """Fast (<2-minute) pre-eval diagnostic screen: lint, ABI+replay, compact geometry panel, optional SBC."""
+    """Fast diagnostic screen of a posterior lane file: isolated, on Stan models, under the host lock."""
+    if a.lane not in screen.TRACK_O_LANES:
+        _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): lane must be one of {', '.join(screen.TRACK_O_LANES)}")
+        return 2
     sub_path = a.submission or (ROOT / "autoresearch" / "lanes" / a.lane / "submission.py")
-    if a.lane in screen.TRACK_O_LANES:  # v2 lanes: isolated diagnostic on Stan models, before any legacy stage
-        legacy_only = _given(a, _LEGACY_ONLY)
-        if legacy_only:
-            _err(f"[apin screen {a.lane}] ARGUMENT ERROR (no candidate verdict): {', '.join(legacy_only)} "
-                 "applies to the legacy lanes A0-A4 only")
-            return 2
-        return _run_track_o(a, Path(sub_path), f"apin screen {a.lane}", a.lane)
-    track_o_only = _given(a, _TRACK_O_ONLY)
-    if track_o_only:
-        _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): {', '.join(track_o_only)} "
-             f"applies to the v2 lanes ({', '.join(screen.TRACK_O_LANES)}) only")
-        return 2
-    for dest, default in _LEGACY_SCREEN_DEFAULTS.items():
-        if getattr(a, dest) is None:
-            setattr(a, dest, default)
-    bad = screen.legacy_arg_error(lane=a.lane, seed=a.seed, dim=a.dim, n_chains=a.chains, k_steps=a.steps,
-                                  adapt_draws=a.adapt_draws, sbc_datasets=a.sbc_datasets) or _output_alias_error(a)
-    if bad:
-        _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): {bad}")
-        return 2
+    return _run_track_o(a, Path(sub_path), f"apin screen {a.lane}", a.lane)
+
+
+def _run_v2_invariance(a: argparse.Namespace) -> int:
+    """`apin v2 invariance`: the C2 gate alone (v2_lanes.check_c2_invariance); pass/fail only."""
+    from . import v2_lanes
+
     try:
-        with _stdout_to_stderr():
-            res = screen.run_screen(
-                sub_path,
-                lane=a.lane,
-                seed=a.seed,
-                dim=a.dim,
-                n_chains=a.chains,
-                k_steps=a.steps,
-                adapt_draws=a.adapt_draws,
-                run_sbc=a.sbc,
-                sbc_datasets=a.sbc_datasets,
-                fail_fast=a.fail_fast,
-            )
+        rep = v2_lanes.check_c2_invariance(a.submission, seed=a.seed, dim=a.dim)
     except real_gate.SetupError as exc:
-        _err(f"[apin screen] SETUP ERROR (no candidate verdict): {exc}")
+        _err(f"[apin v2 invariance] SETUP ERROR (no candidate verdict): {exc}")
         return 2
-    return _emit_report(a, "apin screen", res, lambda: screen.format_screen_report(res), 0 if res.get("passed") else 1)
+    if a.json_output:
+        print(json.dumps(rep.to_dict(), default=str))
+    else:
+        for t in rep.targets:
+            print(f"{'PASS' if t.get('passed') else 'FAIL':4s} {str(t.get('target')):20s} "
+                  f"per_step={t.get('evals_per_step')} {screen._clip(t.get('reason') or '', 200)}")
+        print(f"C2 invariance gate: {'PASSED' if rep.passed else 'FAILED'} {screen._clip(rep.reason, 400)}")
+    return 0 if rep.passed else 1
+
+
+def _ar_eval_s(a: argparse.Namespace) -> int:
+    """`apin autoresearch eval-s engine|rewind`: lane S (outside the posterior frontier)."""
+    if a.s_part == "engine":
+        row = systems_lanes.evaluate_engine_trial(
+            a.upstream, a.hypothesis, allowed_paths=a.allowed_paths, clean_build_cmd=a.clean_build_cmd,
+            test_cmd=a.test_cmd, run_id=a.run_id, dry_run=a.dry_run)
+        print(f"{row['trial_id']} [S:engine:{a.upstream}] decision={row['decision']} paths_ok={row.get('paths_ok')} "
+              f"wall={row['wall_s']}s" + (f" ({row['reason']})" if row.get("reason") else ""))
+        return 0 if row["decision"] in ("dry_run_ok", "keep") else 1
+    custom = dict(x.split("=", 1) for x in a.submission)
+    try:
+        rep = rewind.evaluate_suite({k: Path(v) for k, v in custom.items()} if custom else None,
+                                    mode=a.mode, tasks_path=a.tasks, run_id=a.run_id, out_dir=a.out)
+    except real_gate.SetupError as exc:
+        _err(f"[apin eval-s rewind] SETUP ERROR (no verdict): {exc}")
+        return 2
+    print(f"[S:rewind:{a.mode}] passed={rep['passed']}/{rep['total']} pass_rate={rep['pass_rate']} auarc={rep['auarc']}")
+    for r in rep["results"]:
+        print(f"  {'PASS' if r['passed'] else 'FAIL'} {r['task_id']:32s} ({screen._clip(r['reason'], 200)})")
+    return 0 if (rep["passed"] == rep["total"] if a.mode == "reference" else True) else 1
 
 
 def _cmd_join(a: argparse.Namespace) -> int:
@@ -604,16 +616,17 @@ def _cmd_join(a: argparse.Namespace) -> int:
         print("Note: not registered on Flywheel yet. Run `uv run apin autoresearch register --handle <handle> --agent <harness> --model <model>` once to publish trials.", file=sys.stderr)
 
     print(autoresearch.build_research_brief("all" if lane == "ALL" else lane, offline=a.offline), end="")
-    if lane == "O":  # Pass 1: diagnostic only, no graded eval or gate
-        print("\n## Quickstart Commands (lane O, Pass 1, diagnostic only)")
-        print("1. Screen:      uv run apin autoresearch screen --lane O --submission autoresearch/lanes/O/submission.py")
-        print("2. Diagnostic:  uv run apin v2 eval-o --submission autoresearch/lanes/O/submission.py "
-              "--models blr,eight_schools_noncentered --reps 2")
-    elif lane != "ALL" and lane not in ("S2", "S3"):
-        print("\n## Quickstart Commands")
-        print(f"1. Fast screen (<2 min):  uv run apin autoresearch screen --lane {lane} --sbc")
-        print(f"2. Full graded eval:      uv run apin autoresearch eval --lane {lane} --run-id <handle>_{lane.lower()} --hypothesis \"...\"")
-        print(f"3. Real-posterior gate:   uv run apin autoresearch gate --submission autoresearch/lanes/{lane}/submission.py --lane {lane}")
+    if lane in autoresearch.POSTERIOR_LANES:
+        print(f"\n## Quickstart Commands (lane {lane})")
+        print(f"1. Diagnostic screen:  uv run apin autoresearch screen --lane {lane}")
+        print(f"2. Official eval:      uv run apin autoresearch eval --lane {lane} --run-id <handle>_{lane.lower()} "
+              "--hypothesis \"...\"")
+        print("3. Verify others:      uv run apin autoresearch verify-next")
+    elif lane == "S":
+        print("\n## Quickstart Commands (lane S)")
+        print("1. Rewind calibration: uv run apin autoresearch eval-s rewind --mode reference")
+        print("2. Engine patch:       uv run apin autoresearch eval-s engine --upstream <name> --allowed-path <prefix> "
+              "--hypothesis \"...\" --dry-run")
     return 0
 
 
@@ -671,7 +684,7 @@ def _main(argv: list[str] | None = None) -> int:
     sub.add_parser("fetch-data", help="download and verify any model data not shipped in data/")
 
     jn = sub.add_parser("join", help="one-command agent onboarding: register (optional), print sanitized lane brief, show quickstart")
-    jn.add_argument("--lane", default="A1", help="lane to join (A0..A4, S2, S3, or all; default: A1)")
+    jn.add_argument("--lane", default="O", help="lane to join (O, C1, C2, C3, S, or all; default: O)")
     jn.add_argument("--handle", help="optional handle to register if no Flywheel token is saved yet")
     jn.add_argument("--agent", help="agent harness name (e.g. claude-code, codex, opencode)")
     jn.add_argument("--model", help="exact model name (e.g. claude-sonnet-5-5, glm-5.3-flash)")
@@ -743,16 +756,6 @@ def _main(argv: list[str] | None = None) -> int:
     cv = cx_sub.add_parser("validate", help="validate codex/INDEX.yaml schema and card links")
     cv.add_argument("--index", type=Path, default=ROOT / "codex" / "INDEX.yaml")
 
-    inv = sub.add_parser("invariance", help="run Slice 4 analytic exact-draw invariance & empirical efficiency check")
-    inv.add_argument("--sampler", type=Path, required=True)
-    inv.add_argument("--dim", type=int, default=6)
-    inv.add_argument("--chains", type=int, help="number of parallel exact-start chains (default: 64, or 256 with --strict)")
-    inv.add_argument("--steps", type=int, help="steps per chain (default: 20, or 40 with --strict)")
-    inv.add_argument("--alpha", type=float, help="calibrated omnibus alpha (default: 0.001, or 1e-4 with --strict)")
-    inv.add_argument("--strict", action="store_true",
-                     help="strict verification mode: longer chains + more chains + tighter alpha (256 chains x 40 steps, alpha=1e-4)")
-    inv.add_argument("--seed", type=int, default=1)
-
     rec = sub.add_parser("records", help="validate PR submission records")
     rec_sub = rec.add_subparsers(dest="rec_cmd", required=True)
     rv = rec_sub.add_parser("validate", help="validate a records/<release>/<track>/<date>_<slug>/ directory")
@@ -760,17 +763,15 @@ def _main(argv: list[str] | None = None) -> int:
 
     ar = sub.add_parser("autoresearch", help="run Karpathy-ratchet + MAP-Elites autoresearch trials")
     ar_sub = ar.add_subparsers(dest="ar_cmd", required=True)
-    ae = ar_sub.add_parser("eval", help="grade the lane submission.py and print its speed-up over the starting code")
-    ae.add_argument("--lane", default="A1")
+    ae = ar_sub.add_parser("eval", help="evaluate the lane submission.py on the official panel and print its speed-up over start.py")
+    ae.add_argument("--lane", default="O", choices=autoresearch.POSTERIOR_LANES)
     ae.add_argument("--hypothesis", required=True)
     ae.add_argument("--codex-ref", action="append", default=[])
     ae.add_argument("--run-id", default="default")
-    ae.add_argument("--seed", type=int, help="exploratory: score on another seed")
-    ae.add_argument("--dim", type=int, help="exploratory: a single Tier 1 dimension (e.g. --dim 16)")
-    ae.add_argument("--dims", help="exploratory: comma-separated Tier 1 dimension ladder (standard: 6,20)")
-    ae.add_argument("--repeats", type=int, help="exploratory: Tier 1 suites per trial (standard: 8)")
-    ae.add_argument("--horizon-steps", type=int,
-                    help="exploratory: sampling horizon for amortizing adapt cost (standard: 500)")
+    ae.add_argument("--models", action="append", metavar="MODEL[,MODEL]",
+                    help="exploratory: a partial panel of these models (never kept, no speed-up)")
+    ae.add_argument("--reps", type=int, help="exploratory: replicates per model (official: the gate's reps)")
+    ae.add_argument("--seed", type=int, help="exploratory: another panel seed")
     ae.add_argument("--submission", type=Path, help="override submission file path")
     ae.add_argument("--allow-duplicate", action="store_true")
     ae.add_argument("--dry-run", action="store_true", help="lint & check duplicates without writing a ledger row")
@@ -783,14 +784,14 @@ def _main(argv: list[str] | None = None) -> int:
                     help="Flywheel trial whose source this candidate started from (see `apin autoresearch fetch`)")
 
     ab = ar_sub.add_parser("brief", help="print a zero-synthesis verbatim brief (Flywheel frontier, claims, dead ends, stall check)")
-    ab.add_argument("--lane", default="all", help="lane name (A0..A4) or 'all' for a cross-lane overview (default: all)")
-    ab.add_argument("--run-id", help="optional local run_id to include stall & per-class diagnostics")
+    ab.add_argument("--lane", default="all", help="lane name (O, C1, C2, C3, S) or 'all' for a cross-lane overview (default: all)")
+    ab.add_argument("--run-id", help="optional local run_id to include stall & per-model diagnostics")
     ab.add_argument("--offline", action="store_true", help="skip live Flywheel fetch (local files only)")
     ab.add_argument("--max-failures", type=int, default=8)
 
     ac = ar_sub.add_parser("claim", help="reserve a task on the Flywheel so nobody else runs the same idea (needs a token: `apin autoresearch register`)")
     ac.add_argument("--task", required=True, help="task id from scripts/choose_research_task.py --list, or a short slug of your own")
-    ac.add_argument("--lane", required=True, help="lane the task belongs to (A0..A4, S2, S3)")
+    ac.add_argument("--lane", required=True, help="lane the task belongs to (O, C1, C2, C3, S)")
     ac.add_argument("--agent", required=True, help="your handle, or the model doing the work")
     ac.add_argument("--summary", default="", help="one sentence on what you plan to try")
     ac.add_argument("--ttl-minutes", type=int, default=60, help="how long the claim holds before it expires on its own")
@@ -806,7 +807,7 @@ def _main(argv: list[str] | None = None) -> int:
     arg.add_argument("--force", action="store_true", help="replace an already saved token")
 
     afe = ar_sub.add_parser("fetch", help="download a Flywheel trial's source to a candidate file")
-    afe.add_argument("--node", required=True, help="trial id, e.g. A1:run:T0004")
+    afe.add_argument("--node", required=True, help="trial id, e.g. C1:run:T0004")
     afe.add_argument("--out", type=Path, help="default: autoresearch/lanes/<lane>/runs/<run-id>/candidates/<node>.py")
     afe.add_argument("--run-id", default="default", help="run directory for the default --out (default: default)")
     afe.add_argument("--force", action="store_true", help="overwrite an existing file (needed for submission.py)")
@@ -846,21 +847,16 @@ def _main(argv: list[str] | None = None) -> int:
     asr.add_argument("--offset", type=int, default=0)
     asr.add_argument("--json", action="store_true", dest="json_output")
 
-    avn = ar_sub.add_parser("verify-next", help="lease the next queued trial, rerun it through the grader, post the result")
-    avn.add_argument("--lane")
-    avn.add_argument("--tolerance", type=float, default=autoresearch.REPLICATION_TOLERANCE,
-                     help="pass when the rerun's speed-up is within this relative difference of the posted one "
-                          f"(default: {autoresearch.REPLICATION_TOLERANCE})")
+    avn = ar_sub.add_parser("verify-next", help="lease the next queued trial, evaluate it on the official panel, post the verdict")
+    avn.add_argument("--lane", choices=autoresearch.POSTERIOR_LANES)
     avn.add_argument("--ttl-minutes", type=int, default=240,
-                     help="lease length (default 240: the rerun plus the 10 to 40 minute real-posterior gate and queue waits)")
+                     help="lease length (default 240: the official panel, the baseline and queue waits)")
     avn.add_argument("--run-id", default="verify", help="run directory for candidates and work files")
     avn.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
-    avn.add_argument("--no-real-gate", action="store_true",
-                     help="post the synthetic rerun only; without the real-posterior gate the trial cannot be a frontier")
 
-    agt = ar_sub.add_parser("gate", help="step 8: run a sampler file on the real-posterior gate (autoresearch/real_gate.json)")
+    agt = ar_sub.add_parser("gate", help="step 8: a lane file on the official panel against start.py (autoresearch/real_gate.json)")
     agt.add_argument("--submission", type=Path, required=True, help="the frozen file you graded")
-    agt.add_argument("--lane", help="its lane; A1 and A4 need it, because the judge supplies their kernel")
+    agt.add_argument("--lane", required=True, choices=autoresearch.POSTERIOR_LANES, help="its posterior lane")
     agt.add_argument("--models", action="append", metavar="MODEL[,MODEL]",
                      help="quick check on these models only: the result is partial and cannot qualify a frontier")
     agt.add_argument("--reps", type=int, help="default: the gate's reps; any other value makes the result partial")
@@ -868,22 +864,14 @@ def _main(argv: list[str] | None = None) -> int:
     agt.add_argument("--json", action="store_true", dest="json_output", help="print the result as one JSON object")
     agt.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
 
-    asc = ar_sub.add_parser("screen", help="fast (<2 min) dev screen: lint, ABI+replay, 4-target panel, optional SBC")
-    asc.add_argument("--lane", default="A1")
+    asc = ar_sub.add_parser("screen", help="fast diagnostic screen of a posterior lane file (no gate pass or speed-up)")
+    asc.add_argument("--lane", default="O", choices=screen.TRACK_O_LANES)
     asc.add_argument("--submission", type=Path, help="override submission file path")
-    asc.add_argument("--seed", type=int, default=20261202)
-    asc.add_argument("--dim", type=int, help="legacy lanes A0-A4 (default 6)")
-    asc.add_argument("--chains", type=int, help="legacy lanes A0-A4 (default 16)")
-    asc.add_argument("--steps", type=int, help="legacy lanes A0-A4 (default 24)")
-    asc.add_argument("--adapt-draws", type=int, help="legacy lanes A0-A4 (default 80)")
-    asc.add_argument("--sbc", action="store_true",
-                     help="legacy lanes A0-A4: also run Simulation-Based Calibration on fresh prior-simulated posteriors")
-    asc.add_argument("--sbc-datasets", type=int, help="legacy lanes A0-A4 (default 16)")
-    asc.add_argument("--fail-fast", action="store_true", help="legacy lanes A0-A4: stop on first failing target")
+    asc.add_argument("--seed", type=int, default=v2_eval.DEFAULT_PANEL_SEED, help="panel seed")
     asc.add_argument("--json", action="store_true", dest="json_output")
     _add_track_o_args(asc, models_default=None)
 
-    v2p = sub.add_parser("v2", help="v2 Track O tools (Pass 1: diagnostic only)")
+    v2p = sub.add_parser("v2", help="v2 lane tools: diagnostic eval, C2 invariance gate, panel calibration")
     v2_sub = v2p.add_subparsers(dest="v2_cmd", required=True)
     veo = v2_sub.add_parser("eval-o", help="run a Track O approximate() file on Stan models in a confined worker "
                                            "(diagnostic only: no gate pass or speed-up)")
@@ -906,33 +894,30 @@ def _main(argv: list[str] | None = None) -> int:
     vcal.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
 
 
-    as2 = ar_sub.add_parser("eval-s2", help="evaluate Lane S2 gradient/compiler speed patch")
-    as2.add_argument("--upstream", required=True, help="upstream submodule name (e.g. math, stan, stanc3, bridgestan)")
-    as2.add_argument("--hypothesis", required=True)
-    as2.add_argument("--allowed-path", action="append", default=[], dest="allowed_paths")
-    as2.add_argument("--clean-build-cmd")
-    as2.add_argument("--test-cmd")
-    as2.add_argument("--run-id", default="default")
-    as2.add_argument("--dry-run", action="store_true")
+    vin = v2_sub.add_parser("invariance", help="the C2 exact-draw invariance and dispersed-start mixing gate "
+                                               "on analytic targets, in confined workers")
+    vin.add_argument("--submission", type=Path, required=True, help="a C2 file (init_kernel + transition)")
+    vin.add_argument("--seed", type=int, default=20261202)
+    vin.add_argument("--dim", type=int, default=6)
+    vin.add_argument("--json", action="store_true", dest="json_output")
 
-    as3 = ar_sub.add_parser("eval-s3", help="run Lane S3 rewind calibration & agent grading (AUARC)")
-    as3.add_argument("--mode", choices=("base", "reference", "custom"), default="reference")
-    as3.add_argument("--tasks", type=Path, default=rewind.DEFAULT_TASKS_PATH)
-    as3.add_argument("--submission", action="append", default=[], metavar="TASK_ID=PATH",
-                     help="custom submission for one rewind task (repeatable)")
-    as3.add_argument("--run-id", default="calibration")
-    as3.add_argument("--out", type=Path)
-
-    tr = sub.add_parser("track", help="run specialized benchmark tracks (L3 stress, L4 unadjusted, L5 density-only)")
-    tr_sub = tr.add_subparsers(dest="track_cmd", required=True)
-    tr_run = tr_sub.add_parser("run", help="run a submission on Track L3, L4, or L5")
-    tr_run.add_argument("--track", choices=("L3", "L4", "L5"), required=True)
-    tr_run.add_argument("--sampler", type=Path, required=True)
-    tr_run.add_argument("--lane", help="optional lane wrapper (e.g. A1, A4)")
-    tr_run.add_argument("--dims", default="6,12", help="comma-separated dimensions (default: 6,12)")
-    tr_run.add_argument("--seed", type=int, default=20261121)
-    tr_run.add_argument("--chains", type=int, default=48)
-    tr_run.add_argument("--out", type=Path)
+    aes = ar_sub.add_parser("eval-s", help="lane S (systems): an engine patch or the rewind suite")
+    aes_sub = aes.add_subparsers(dest="s_part", required=True)
+    se = aes_sub.add_parser("engine", help="evaluate an upstream gradient/compiler speed patch")
+    se.add_argument("--upstream", required=True, help="upstream submodule name (e.g. math, stan, stanc3, bridgestan)")
+    se.add_argument("--hypothesis", required=True)
+    se.add_argument("--allowed-path", action="append", default=[], dest="allowed_paths")
+    se.add_argument("--clean-build-cmd")
+    se.add_argument("--test-cmd")
+    se.add_argument("--run-id", default="default")
+    se.add_argument("--dry-run", action="store_true")
+    sr = aes_sub.add_parser("rewind", help="the rewind suite: calibration (base, reference) or a custom fix")
+    sr.add_argument("--mode", choices=("base", "reference", "custom"), default="reference")
+    sr.add_argument("--tasks", type=Path, default=rewind.DEFAULT_TASKS_PATH)
+    sr.add_argument("--submission", action="append", default=[], metavar="TASK_ID=PATH",
+                    help="custom submission for one rewind task (repeatable)")
+    sr.add_argument("--run-id", default="calibration")
+    sr.add_argument("--out", type=Path)
 
     a = ap.parse_args(argv)
     if a.cmd == "list":
@@ -991,47 +976,10 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "codex":
         return _validate_codex(a.index)
-    if a.cmd == "invariance":
-        n_chains = a.chains if a.chains is not None else (256 if a.strict else 64)
-        k_steps = a.steps if a.steps is not None else (40 if a.strict else 20)
-        alpha = a.alpha if a.alpha is not None else (1e-4 if a.strict else 0.001)
-        if a.strict:
-            print(f"[invariance: STRICT] dim={a.dim} chains={n_chains} steps={k_steps} alpha={alpha:g}")
-        suite = shapes.make_suite(a.seed, dim=a.dim)
-        failed = 0
-        for i, tgt in enumerate(suite):
-            r = invariance.check_target_invariance(tgt, a.sampler, seed=a.seed + 100 * i,
-                                                   n_chains=n_chains, k_steps=k_steps, alpha=alpha)
-            status = "PASS" if r.passed else "FAIL"
-            print(f"{status:4s} {tgt.family:20s} rot={str(tgt.rotated):5s} max_z={r.max_z:5.2f}/{r.z_threshold:4.2f} "
-                  f"b2={r.b2_max:.4g} eff={r.empirical_efficiency:.3g} {r.reason}")
-            failed += 0 if r.passed else 1
-        return 1 if failed else 0
     if a.cmd == "records":
         meta = records.validate_record_dir(a.path)
         print(f"record valid: {meta['entry_id']} ({meta['track']}, {meta['license']})")
         return 0
-    if a.cmd == "track":
-        dims_tuple = tuple(int(x.strip()) for x in a.dims.split(",") if x.strip())
-        if a.track == "L3":
-            rep = tracks.run_track_l3(
-                a.sampler, dims=dims_tuple, seed=a.seed, n_chains=a.chains, lane=a.lane, out_dir=a.out,
-            )
-            print(tracks.format_track_markdown(rep))
-            return 0 if rep["passed_all_invariance"] else 1
-        if a.track == "L4":
-            rep = tracks.run_track_l4(
-                a.sampler, dims=dims_tuple, seed=a.seed, n_chains=a.chains, lane=a.lane, out_dir=a.out,
-            )
-            print(tracks.format_track_markdown(rep))
-            return 0
-        if a.track == "L5":
-            rep = tracks.run_track_l5(
-                a.sampler, dims=dims_tuple, seed=a.seed, n_chains=a.chains, out_dir=a.out,
-            )
-            print(tracks.format_track_markdown(rep))
-            return 0 if (rep.get("passed_density_only") and rep.get("passed_all_invariance")) else 1
-        return 2
     if a.cmd == "v2":
         if a.v2_cmd == "eval-o":
             return _run_track_o(a, a.submission, "apin v2 eval-o")
@@ -1039,6 +987,8 @@ def _main(argv: list[str] | None = None) -> int:
             return _run_track_o(a, a.submission, f"apin v2 eval {a.lane}", a.lane)
         if a.v2_cmd == "calibrate":
             return _run_v2_calibrate(a)
+        if a.v2_cmd == "invariance":
+            return _run_v2_invariance(a)
         return 2
     if a.cmd == "autoresearch":
         if a.ar_cmd == "brief":
@@ -1054,41 +1004,18 @@ def _main(argv: list[str] | None = None) -> int:
         }
         if a.ar_cmd in handlers:
             return handlers[a.ar_cmd](a)
-        if a.ar_cmd == "eval-s2":
-            row = systems_lanes.evaluate_s2_trial(
-                a.upstream, a.hypothesis, allowed_paths=a.allowed_paths,
-                clean_build_cmd=a.clean_build_cmd, test_cmd=a.test_cmd,
-                run_id=a.run_id, dry_run=a.dry_run,
-            )
-            print(f"{row['trial_id']} [S2:{a.upstream}] decision={row['decision']} paths_ok={row.get('paths_ok')} wall={row['wall_s']}s")
-            return 0 if row["decision"] in ("dry_run_ok", "keep", "keep_verified") else 1
-        if a.ar_cmd == "eval-s3":
-            custom = dict(x.split("=", 1) for x in a.submission)
-            rep = rewind.evaluate_s3_suite(
-                {k: Path(v) for k, v in custom.items()} if custom else None,
-                mode=a.mode, tasks_path=a.tasks, run_id=a.run_id, out_dir=a.out,
-            )
-            print(f"[S3:{a.mode}] passed={rep['passed']}/{rep['total']} pass_rate={rep['pass_rate']} auarc={rep['auarc']}")
-            for r in rep["results"]:
-                print(f"  {'PASS' if r['passed'] else 'FAIL'} {r['task_id']:32s} eff={r['emp_eff']:.3g} ({r['reason']})")
-            return 0 if (rep["passed"] == rep["total"] if a.mode == "reference" else True) else 1
-        overrides: dict = {}
-        if a.dim is not None:
-            overrides["dims"] = (a.dim,)
-        elif a.dims:
-            overrides["dims"] = tuple(int(x.strip()) for x in a.dims.split(",") if x.strip())
-        for key in ("seed", "repeats", "horizon_steps"):
-            if getattr(a, key) is not None:
-                overrides[key] = getattr(a, key)
+        if a.ar_cmd == "eval-s":
+            return _ar_eval_s(a)
         try:
             row = autoresearch.evaluate_lane_trial(
-                a.lane, a.hypothesis, cfg=grade.config(**overrides), codex_refs=a.codex_ref,
+                a.lane, a.hypothesis, models=_split_ids(a.models) or None, reps=a.reps, panel_seed=a.seed,
+                codex_refs=a.codex_ref,
                 run_id=a.run_id, allow_duplicate=a.allow_duplicate,
                 submission_path=a.submission, dry_run=a.dry_run, use_queue=not a.no_queue,
                 combines=_split_ids(a.combines), fork_of=_split_ids(a.fork_of),
             )
-        except autoresearch.YardstickError as exc:
-            print(f"Cannot grade this trial: {exc}", file=sys.stderr)
+        except real_gate.SetupError as exc:
+            print(f"SETUP ERROR (no candidate verdict, no row written): {exc}", file=sys.stderr)
             return 2
         if a.json_output:
             print(json.dumps(autoresearch.format_evaluator_json(row, run_id=a.run_id)))
@@ -1096,7 +1023,7 @@ def _main(argv: list[str] | None = None) -> int:
             print("\n".join(_trial_hints(row)), file=sys.stderr, end="")
             if a.dry_run:
                 return 0 if row["decision"] == "dry_run_ok" else 2
-            return 0 if row["tier0_ok"] else 1
+            return 0 if row.get("outcome") == "passed" else 1
         if a.dry_run:
             print(f"{row['trial_id']} [{row['lane']}] dry_run={row['decision']} "
                   f"dup={row['is_duplicate']} lint_ok={row['lint_ok']} loc={row['loc']} "
@@ -1104,7 +1031,7 @@ def _main(argv: list[str] | None = None) -> int:
             print("\n".join(_trial_hints(row)), end="")
             return 0 if row["decision"] == "dry_run_ok" else 2
         print("\n".join(autoresearch.trial_report(row, a.run_id)))
-        return 0 if row["tier0_ok"] else 1
+        return 0 if row.get("outcome") == "passed" else 1
     return 2
 
 

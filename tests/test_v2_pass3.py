@@ -598,7 +598,7 @@ def test_cli_argument_errors_have_no_verdict():
     assert r.returncode == 2
     r = subprocess.run([sys.executable, "-m", "harness.cli", "autoresearch", "screen", "--lane", "C2", "--dim", "3"],
                        cwd=ROOT, capture_output=True, text=True)
-    assert r.returncode == 2 and "legacy lanes" in r.stderr
+    assert r.returncode == 2 and "unrecognized arguments: --dim" in r.stderr
 
 
 # ---------------------------------------------------------------------------

@@ -2,15 +2,12 @@
 
     check_strict_sandbox_available() -> dict     SetupError unless strict Landlock + seccomp work here
     run_isolated_approximate(target, path, budget, seed=..., cost_weights=...) -> IsolatedApproxResult
-    run_isolated_markov_approximate(...)          the same for a legacy adapt()/transition() file
 
 The parent owns the target, the `Counter`, the budget, the clock, the cost weights and the
 verdict. The child holds only a socket, a remote oracle, a three-field budget and the submission.
 When this file runs as the worker (`python -m harness.v2_ipc`), it imports the standard library,
 NumPy, `harness.sandbox` and `harness.worker_env` only: never bridgestan, `shapes`, `reference` or
 `logdensity` (which holds `Counter`). Parent-only modules are imported inside parent functions.
-The legacy Markov worker (`--sbc` screens of lanes A0-A4) also imports `judge` and `logdensity`
-before confinement, because it loads and wraps the lane's adapt()/transition() in the child.
 
 Wire protocol (both directions): frames of `<BI` (tag uint8, length uint32) + payload, at most
 MAX_FRAME_BYTES. The parent checks the length before it reads the payload.
@@ -953,17 +950,6 @@ def run_isolated_approximate(target: Any, submission_path: Path | str, budget: A
                          strict_sandbox=strict_sandbox, mode="approx", lane=None, allowed_requires=allowed_requires)
 
 
-def run_isolated_markov_approximate(target: Any, submission_path: Path | str, budget: Any, *, seed: int,
-                                    lane: str | None, cost_weights: dict[str, float] | None,
-                                    strict_sandbox: bool = True) -> IsolatedApproxResult:
-    """The same for a legacy lane file (adapt()/transition(), or a judge-owned kernel for A1/A4).
-
-    The worker loads and wraps the legacy submission (`wrap_markov_submission`); the parent never
-    imports it."""
-    return _run_isolated(target, submission_path, budget, seed=seed, cost_weights=cost_weights,
-                         strict_sandbox=strict_sandbox, mode="markov", lane=lane, allowed_requires=PASS1_REQUIRES)
-
-
 # ---------------------------------------------------------------------------
 # Component lanes (Pass 3): one confined worker per seam, parent-observed boundaries
 # ---------------------------------------------------------------------------
@@ -1178,35 +1164,6 @@ class RemoteOracle:
         raise AttributeError("oracle is immutable")
 
 
-def wrap_markov_submission(adapt_fn, transition_fn, *, warmup_fraction: float = 0.25):
-    """Wrap a legacy `(adapt, transition)` Markov kernel into the `approximate()` ABI.
-
-    Runs in the legacy worker, so it imports logdensity only when called."""
-    from . import logdensity
-    from .logdensity import Budget, Chain
-
-    def approximate(oracle, budget, rng):
-        n_draws = int(budget.max_draws)
-        # A conservative fraction of max_evaluations goes to adapt(); transition() runs for draws.
-        adapt_draws = max(20, int(round(n_draws * warmup_fraction)))
-        adapt_budget = Budget(1, adapt_draws, max(100, budget.max_evaluations // 2), budget.max_seconds * 0.5)
-        tuning, chain0, betas_raw, _aux_spec = adapt_fn(oracle, adapt_budget, rng)
-        pos_2d, aux, is_1d = logdensity.normalize_chain(chain0, oracle.dim)
-        walkers = pos_2d.shape[0]
-        betas = logdensity.validate_betas(betas_raw, walkers)
-        cold_w = [w for w, b in enumerate(betas.tolist()) if b == 1.0][0]
-        out = np.empty((n_draws, oracle.dim), dtype=np.float64)
-        pos = pos_2d
-        for i in range(n_draws):
-            arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
-            nxt = transition_fn(tuning, arg, oracle, rng)
-            pos, aux, _ = logdensity.normalize_chain(nxt, oracle.dim, expected_walkers=walkers, expected_is_1d=is_1d)
-            out[i] = pos[cold_w]
-        return out, None
-
-    return approximate
-
-
 def _load_approximate(sub: Path) -> tuple[Any, list]:
     import importlib.util
 
@@ -1358,15 +1315,13 @@ def _install_session_guard() -> None:
 
 
 def _worker_main(argv: list[str]) -> int:
-    fd, mode, strict, dim, sub, lane = int(argv[0]), argv[1], argv[2] == "1", int(argv[3]), Path(argv[4]), argv[5] or None
+    fd, mode, strict, dim, sub, _lane = int(argv[0]), argv[1], argv[2] == "1", int(argv[3]), Path(argv[4]), argv[5] or None
     sock = socket.socket(fileno=fd)
     try:
         # INIT: everything before the confinement report is infrastructure, so a failure here is a
         # setup error. The submission has not been imported yet.
         try:
-            if mode == "markov":
-                from . import judge, logdensity  # noqa: F401  (needed after Landlock closes the repo)
-            elif mode != "approx" and mode not in LANE_MODES:
+            if mode != "approx" and mode not in LANE_MODES:
                 raise ValueError(f"unknown worker mode {mode!r}")
             if strict:
                 enter_private_pid_namespace(holder_closes=(sock,))
@@ -1387,13 +1342,7 @@ def _worker_main(argv: list[str]) -> int:
 
         # DECLARE: from here on nothing is a setup error.
         try:
-            if mode == "markov":
-                from . import judge
-
-                adapt_fn, trans_fn = judge.resolve_lane_submission(sub, lane)
-                approx_fn = wrap_markov_submission(adapt_fn, trans_fn, warmup_fraction=0.35)
-                requires = ["grad"]
-            elif mode in LANE_MODES:
+            if mode in LANE_MODES:
                 lane_mod, requires = _load_lane(sub, mode)
             else:
                 approx_fn, requires = _load_approximate(sub)

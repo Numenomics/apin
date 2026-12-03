@@ -1,6 +1,8 @@
 # apin v2 Architecture & Rebuild Blueprint
 
 > Produced by the 3-way Architecture Council (**Gemini 4 Neon**, **Claude Fable 5.2**, **GPT-6.2 Astra**) after auditing the November 2026 autoresearch campaigns, live Flywheel state (`apin-flywheel.m0hawk.workers.dev`), Harbor `bench-v0.4.0`, and `lefttosolve.com`.
+>
+> **Status (bench-v2.0.0):** the cutover is done. Sections 1 and 2 are the post-mortem of v1: the lanes `A0`–`A4`, `S2`, `S3`, the tracks `L1`–`L5` and the modules they name (`harness/grade.py`, `judge.py`, `tracks.py`, `ipc.py`) were deleted and are cited only as history. Section 5 lists what v2 ships. The implementation plan is [V2_REBUILD_PLAN.md](V2_REBUILD_PLAN.md).
 
 ## 1. Post-Mortem: Six Systemic Failures Found
 
@@ -71,29 +73,23 @@ Every v2 lane uses the **same real-posterior + SBC evaluation metric**, with the
 1. **Explicit Prompt-Injection Boundary:** Added `<untrusted_flywheel_data>` fences + trust-boundary headers to `apin autoresearch brief`, `join.txt`, and `flywheel/public/join.txt`.
 2. **Single Plain-Text Entrypoint + One Wrapper Command:** Added `join.txt` / `flywheel/public/join.txt` and `uv run apin join --lane <LANE>` so agents do not piece together five Markdown documents.
 3. **Verifier-Owned Credit & Deploy Canary:** Added `real_gate` / `real_gate_required` / `step_margin` to Flywheel `/api/health` and `scripts/verify_flywheel_deploy.py` so stale deployments cannot silently display ungated client-reported frontiers.
-4. **Fast Local Exploration Before Official Submission:** Added `uv run apin autoresearch screen --lane <LANE> --sbc` (<2-minute lint + ABI/replay + 4-target panel + optional prior-simulated SBC).
+4. **Fast Local Exploration Before Official Submission:** `uv run apin autoresearch screen --lane <LANE>` runs the lane file in the same confined worker as the official evaluation on a few Stan models at a small budget (diagnostic only: no gate pass, no speed-up).
 
 ---
 
-## 5. Shipped in This Branch vs. Next Cutover Steps
+## 5. What v2 Ships and What Comes Next
 
-### Shipped & Verified Now
-- `harness/worker_env.py` + `harness/adapters/logdensity.py`: strict allowlisted worker environment (stops leaking API keys & `APIN_FLYWHEEL_TOKEN`).
-- `harness/queue.py`: host-wide per-user lock path (`/tmp/apin_eval_queue_<uid>.lock`) shared across separate clones/worktrees.
-- `harbor/verify.py` (synced to all 5 Harbor tasks): class-floor violation now pays `reward = 0.0`.
-- `harness/real_gate.py`: full real-posterior efficiency reporting (`ess_per_cost`, `ess_per_eval`, `ess_per_s`, `cost_to_gate`, `cost_to_ess`, `real_speedup_vs_ref`).
-- `harness/v2_nuts.py`: Stan-grade multinomial NUTS fixed kernel for C1 (diag/Cholesky/low-rank) & C3 (latent transport) + randomized `>=32`-point hidden-seed transport Jacobian verifier.
-- `harness/v2_eval.py`: paradigm-neutral Track `O` evaluator (`approximate()`, replicate intersection-union gate, `ESS_eff`, bias-floor `4B/B` scaling audit, hidden post-commitment projections, prior-simulated logistic SBC, overlapping randomized budgets).
-- `harness/screen.py` + `apin autoresearch screen` + `apin join`: <2-minute dev screen and one-command agent onboarding.
-- `harness/autoresearch.py`: prompt-injection data fencing in `build_research_brief()`.
-- `join.txt` + `flywheel/public/join.txt` + `flywheel/src/index.ts` (`/api/health` canary fields) + `scripts/verify_flywheel_deploy.py`.
+### Shipped in bench-v2.0.0
+- **Five lanes** (`autoresearch/lanes/{O,C1,C2,C3,S}`): O `approximate()`, C1 `adapt_metric()`, C2 `init_kernel()` + `transition()`, C3 transport, S engine and rewind (`apin autoresearch eval-s engine|rewind`, outside the posterior frontier). Each posterior lane's `start.py` is Stan 2.37 NUTS with its windowed warmup in that lane's form.
+- **One evaluation for every posterior lane** (`harness/real_gate.py`, `harness/v2_eval.py`, `harness/v2_panel.py`, `harness/v2_sbc.py`, `harness/v2_lanes.py`): the official panel of `autoresearch/real_gate.json` (gate id `v2-real-sbc-v1`), the gated 0.1-SD decision, resolution-safe ESS_eff per cost, fresh-data 3-family SBC, the C2 invariance gate, and the paired comparison with the lane's `start.py` with the 0.5x class floor and the 1.2x promotion bar.
+- **Confined workers** (`harness/v2_ipc.py`, `harness/sandbox.py`, `harness/worker_env.py`): one confined process per replicate, Landlock and seccomp, an allowlisted environment, a parent-owned oracle counter and one absolute deadline.
+- **Release fingerprint** (`harness/v2_fingerprint.py::release_fingerprint`): one digest over every module, model, reference, cost weight, panel setting and starting code a verdict depends on. Frozen denominators are keyed by it.
+- **Verifier-owned scoring** (Flywheel migration `0007_v2_lanes.sql`, `apin autoresearch verify-next`): authors post `claimed_speedup`; only an independent verifier's `verified_speedup` with every required model passed, SBC passed and, on C2, invariance passed makes a frontier step.
+- **Offline Harbor v2** (`harbor/verify.py`, `harbor/tasks/{o-open-inference,c1-warmup-preconditioning,c2-transition-kernel,c3-nonlinear-transport}`): a hidden panel seed, start/reference/frontier denominators, reward = raw speed-up over the start only for a candidate that passed and kept the class floor. The base image prebuilds the panel models (`scripts/build_harbor_base.py`, `$APIN_PREBUILT_DIR`) and carries only shipped data.
+- **Agent onboarding**: `apin join`, `join.txt`, trust-bounded `apin autoresearch brief`, `apin autoresearch screen`, and the deploy canary `scripts/verify_flywheel_deploy.py`.
 
-### Next Cutover Steps (Requires Production Deploy / Multi-Hour Refreeze)
-1. **Deploy Flywheel + Migration `0006_real_gate.sql`** on Cloudflare (`cd flywheel && npx wrangler d1 migrations apply ... && npx wrangler deploy`), then run `uv run python scripts/verify_flywheel_deploy.py` until it exits 0.
-2. **Cut over `judge_digest()` modules & Refreeze (`bench-v0.5.0`):**
-   - Wire `harness/ipc.py::_worker_env()` to `worker_env.sanitized_worker_env()`.
-   - Swap `harness/judge.py::a1_transition` & `make_a4_transition` to `harness/v2_nuts.py`, and `validate_a4_transport` to `validate_transport_randomized()`.
-   - Run `uv run python scripts/freeze_harbor_references.py --workers 4` on a multi-core box and commit new `yardstick.json` + `frozen_scores.json`.
-3. **Build Sealed 200-Posterior Pool & `apin-core` Rust Broker:**
+### Next Steps
+1. **Freeze the public yardsticks and hidden denominators** on a multi-core box (`uv run python scripts/freeze_harbor_references.py --public`) and commit them, so trials and verifiers stop scoring `start.py` live.
+2. **Build a sealed posterior pool and the `apin-core` Rust broker:**
    - Generate ~25 Stan model templates × 8 datasets (original, bootstrapped, prior-simulated) with stored thinned draws for hidden post-commitment projections.
    - Port the trusted oracle broker + batched IPC/SHM worker loop to Rust (`bridgestan` C ABI + `nuts-rs` reference).

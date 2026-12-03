@@ -1,36 +1,42 @@
-"""Lane S3 — Rewind Calibration & Agent Grading (AUARC).
+"""Lane S, rewind part: grade agents on pre-registered bug fixes (pass rate and AUARC).
 
-Implements lane S3 (`autoresearch/lanes/S3/program.md`):
-  - Evaluates candidate agent patches against pre-registered rewind tasks where the
-    base snapshot fails a hidden invariance/efficiency/correctness check and the
-    reference fix passes.
-  - Computes AUARC (Area Under Accuracy–Resource Curve) across a graded task suite
-    so different agent models, prompts, and harness configurations can be benchmarked
-    quantitatively.
+Each task (autoresearch/lanes/S/rewind/tasks.json) names a base fixture that fails a hidden v2
+lane check and a reference fix that passes it:
+  - lane C2 kernels (`init_kernel` + `transition`) run the C2 exact-draw invariance gate
+    (harness/v2_lanes.py::check_c2_invariance) on the task's synthetic target;
+  - lane C3 transports (`adapt_transport`, `forward`, `pullback_grad`, `inverse`) run one C3
+    replicate (harness/v2_lanes.py::run_c3) on the task's synthetic target, whose parent-owned
+    probes check the Jacobian log-determinant and the pulled-back gradient.
+Every submission runs in the same confined workers as a v2 lane trial. AUARC (Area Under the
+Accuracy-Resource Curve) ranks configurations that solve the same tasks with fewer resources.
+The checks are pass/fail on synthetic shapes: they never produce a posterior score.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import invariance, shapes
+from . import shapes
 from .models import ROOT
+from .real_gate import SetupError
 
-DEFAULT_TASKS_PATH = ROOT / "autoresearch" / "lanes" / "S3" / "tasks.json"
+DEFAULT_TASKS_PATH = ROOT / "autoresearch" / "lanes" / "S" / "rewind" / "tasks.json"
+TASKS_SCHEMA = 2
+REWIND_LANES = ("C2", "C3")
+C3_BUDGET = (400, 20_000, 120.0)  # (max_draws, max_evaluations, max_seconds) of the C3 replicate
 
 
 @dataclass(frozen=True)
 class RewindTask:
     task_id: str
     title: str
-    kind: str  # "invariance_fix" | "efficiency_fix" | "upstream_rewind"
-    lane: str | None
+    kind: str  # "invariance_fix" (C2) | "transport_fix" (C3)
+    lane: str  # "C2" or "C3": the v2 lane check the fixture runs
     base_submission: str
     reference_submission: str | None
     target_family: str
@@ -40,21 +46,24 @@ class RewindTask:
     n_chains: int = 48
     k_steps: int = 16
     adapt_draws: int = 100
-    min_efficiency: float | None = None
     target_kwargs: dict[str, Any] | None = None
     resource_budget: float = 1.0
 
 
 def load_tasks(path: Path = DEFAULT_TASKS_PATH) -> list[RewindTask]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("schema_version") != TASKS_SCHEMA:
+        raise ValueError(f"{path}: expected schema_version {TASKS_SCHEMA}")
     out: list[RewindTask] = []
     for t in data.get("tasks", []):
+        if t.get("lane") not in REWIND_LANES:
+            raise ValueError(f"{path}: task {t.get('id')!r} must name lane C2 or C3, got {t.get('lane')!r}")
         out.append(
             RewindTask(
                 task_id=str(t["id"]),
                 title=str(t["title"]),
                 kind=str(t["kind"]),
-                lane=t.get("lane"),
+                lane=str(t["lane"]),
                 base_submission=str(t["base_submission"]),
                 reference_submission=t.get("reference_submission"),
                 target_family=str(t["target_family"]),
@@ -64,7 +73,6 @@ def load_tasks(path: Path = DEFAULT_TASKS_PATH) -> list[RewindTask]:
                 n_chains=int(t.get("n_chains", 48)),
                 k_steps=int(t.get("k_steps", 16)),
                 adapt_draws=int(t.get("adapt_draws", 100)),
-                min_efficiency=float(t["min_efficiency"]) if t.get("min_efficiency") is not None else None,
                 target_kwargs=dict(t.get("target_kwargs") or {}),
                 resource_budget=float(t.get("resource_budget", 1.0)),
             )
@@ -87,7 +95,30 @@ def _make_target(task: RewindTask) -> shapes.AnalyticTarget:
         return shapes.StudentT(task.dim, task.seed, rotated=task.rotated, **kw)
     if fam == "mixture_crossable":
         return shapes.GaussianMixture(task.dim, task.seed, rotated=task.rotated, **kw)
-    raise ValueError(f"unknown S3 target_family: {fam!r}")
+    raise ValueError(f"unknown rewind target_family: {fam!r}")
+
+
+def _run_check(task: RewindTask, target: shapes.AnalyticTarget, sub: Path, *, strict_sandbox: bool) -> dict:
+    """{"passed", "reason", "detail"} of the task's lane check. A candidate failure is a failed
+    check; a SetupError (this host cannot confine the worker) propagates."""
+    from . import v2_lanes
+    from .v2_eval import SYNTHETIC_COST_WEIGHTS, ApproxBudget
+
+    if task.lane == "C2":
+        rep = v2_lanes.check_c2_invariance(sub, seed=task.seed + 17, dim=task.dim, n_chains=task.n_chains,
+                                           k_steps=task.k_steps, adapt_draws=task.adapt_draws,
+                                           strict_sandbox=strict_sandbox, targets=[target])
+        return {"passed": bool(rep.passed), "reason": rep.reason or "C2 invariance gate failed",
+                "detail": {"targets": rep.targets}}
+    draws, evals, seconds = C3_BUDGET
+    try:
+        res = v2_lanes.run_c3(target, sub, ApproxBudget(draws, evals, seconds), seed=task.seed + 17,
+                              cost_weights=SYNTHETIC_COST_WEIGHTS, strict_sandbox=strict_sandbox)
+    except SetupError:
+        raise
+    except Exception as exc:
+        return {"passed": False, "reason": f"{type(exc).__name__}: {exc}"}
+    return {"passed": True, "reason": "", "detail": {"n_draws": int(res.draws.shape[0])}}
 
 
 def evaluate_rewind_task(
@@ -95,51 +126,42 @@ def evaluate_rewind_task(
     submission_path: Path,
     *,
     resource_used: float = 0.0,
+    strict_sandbox: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate one submission file against a RewindTask's hidden invariance + efficiency check."""
+    """Run one submission file through its task's hidden lane check (C2 invariance or C3 probes)."""
     t0 = time.perf_counter()
     sub = Path(submission_path)
     if not sub.is_absolute():
         sub = (ROOT / sub).resolve()
     tgt = _make_target(task)
     try:
-        res = invariance.check_target_invariance(
-            tgt, sub, seed=task.seed + 17, n_chains=task.n_chains,
-            k_steps=task.k_steps, adapt_draws=task.adapt_draws,
-            lane=task.lane, isolated=True,
-        )
-        eff = res.dual_horizon_eff if res.dual_horizon_eff > 0 else res.empirical_efficiency
-        eff_ok = True if task.min_efficiency is None else (eff >= task.min_efficiency)
-        passed = bool(res.passed and eff_ok)
-        reason = res.reason if not res.passed else (
-            "passed" if eff_ok else f"efficiency {eff:.3e} < min_efficiency {task.min_efficiency:.3e}"
-        )
+        check = _run_check(task, tgt, sub, strict_sandbox=strict_sandbox)
         return {
             "task_id": task.task_id,
             "title": task.title,
             "kind": task.kind,
+            "lane": task.lane,
             "submission": str(sub),
-            "passed": passed,
-            "invariance_passed": bool(res.passed),
-            "emp_eff": round(float(eff), 8),
-            "min_efficiency": task.min_efficiency,
-            "max_z": round(float(res.max_z), 3),
-            "z_threshold": round(float(res.z_threshold), 3),
-            "b2_max": round(float(res.b2_max), 6),
+            "passed": bool(check["passed"]),
+            "invariance_passed": bool(check["passed"]),
+            "emp_eff": 0.0,
             "resource_used": float(resource_used),
-            "reason": reason,
+            "reason": "passed" if check["passed"] else check["reason"],
+            "detail": check.get("detail", {}),
             "wall_s": round(time.perf_counter() - t0, 3),
         }
+    except SetupError:
+        raise
     except Exception as e:
         return {
             "task_id": task.task_id,
             "title": task.title,
             "kind": task.kind,
+            "lane": task.lane,
             "submission": str(sub),
             "passed": False,
             "invariance_passed": False,
             "emp_eff": 0.0,
-            "min_efficiency": task.min_efficiency,
             "resource_used": float(resource_used),
             "reason": f"{type(e).__name__}: {e}",
             "wall_s": round(time.perf_counter() - t0, 3),
@@ -171,7 +193,7 @@ def compute_auarc(results: list[dict[str, Any]], max_resource: float | None = No
     return round(float(area), 6)
 
 
-def evaluate_s3_suite(
+def evaluate_suite(
     submissions_by_task: dict[str, Path] | None = None,
     *,
     mode: str = "reference",
@@ -180,8 +202,9 @@ def evaluate_s3_suite(
     max_resource: float = 1.0,
     run_id: str = "calibration",
     out_dir: Path | None = None,
+    strict_sandbox: bool = True,
 ) -> dict[str, Any]:
-    """Run the full Lane S3 rewind suite (`mode='base'`, `'reference'`, or explicit `submissions_by_task`)."""
+    """Run the lane S rewind suite (`mode='base'`, `'reference'`, or explicit `submissions_by_task`)."""
     tasks = load_tasks(tasks_path)
     results = []
     for task in tasks:
@@ -194,12 +217,13 @@ def evaluate_s3_suite(
         else:
             continue
         r_used = float((resources_by_task or {}).get(task.task_id, 0.0))
-        results.append(evaluate_rewind_task(task, sub, resource_used=r_used))
+        results.append(evaluate_rewind_task(task, sub, resource_used=r_used, strict_sandbox=strict_sandbox))
 
     n_passed = sum(1 for r in results if r["passed"])
     auarc = compute_auarc(results, max_resource=max_resource)
     report = {
-        "lane": "S3",
+        "lane": "S",
+        "part": "rewind",
         "run_id": run_id,
         "mode": mode,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -212,5 +236,5 @@ def evaluate_s3_suite(
     if out_dir is not None:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / f"s3_{mode}.json").write_text(json.dumps(report, indent=2))
+        (out_dir / f"rewind_{mode}.json").write_text(json.dumps(report, indent=2))
     return report

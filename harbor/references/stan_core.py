@@ -1,8 +1,7 @@
-# --- stan_core.py: shared Stan-equivalent warmup and NUTS kernel --------------------------------
-# This block is the shared part of every Harbor reference file. scripts/sync_harbor_tests.py
-# writes harbor/tasks/<task>/tests/reference.py as `stan_core.py` + one lane tail
-# (lane_nuts.py, lane_a1_metric.py, lane_a4_transport.py). The worker sandbox lets a submission
-# read only its own file, so each reference must be one self-contained file.
+# --- stan_core.py: Stan-equivalent warmup and NUTS kernel (one self-contained file) -----------
+# The audited Stan 2.37 port that autoresearch/lanes/O/start.py and harness/stan_warmup.py are
+# taken from. scripts/compare_stan_reference.py runs it against real CmdStan
+# (harbor/references/cmdstan_comparison.json). It uses NumPy and the standard library only.
 """Stan-equivalent reference sampler for the apin Harbor verifier (verifier side only).
 
 Port of Stan 2.37 (`stan/src/stan/mcmc/hmc/nuts/base_nuts.hpp`, `base_hmc.hpp`,

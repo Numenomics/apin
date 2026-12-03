@@ -1,14 +1,15 @@
 """Stan-grade fixed multinomial NUTS transition kernels for v2 component lanes (C1 Warmup, C3 Transport)
 and randomized multi-point transport diffeomorphism verification.
 
-Fixes two structural flaws in the v1 `harness/judge.py` fixed kernels:
-  1. `judge.a1_transition` and `judge.make_a4_transition` use fixed path length (`L = 2.0`)
-     plain HMC instead of dynamic-trajectory NUTS, causing even strong metrics and Stan's own
-     warmup reference to struggle on multiscale real posteriors (`real_gate.json`).
-  2. `judge.run_a4_adapt` checks transport invertibility and finite-difference Jacobians at only
-     3 probe points from hardcoded `np.random.default_rng(1337)`. Here `validate_transport_randomized`
-     probes `n_probes >= 32` points drawn from a caller-supplied hidden RNG (spanning both bulk
-     and tail radii plus optional chain states), catching local Jacobian mismatches and domain bugs.
+Two design points:
+  1. Dynamic-trajectory multinomial NUTS (not fixed-path-length HMC), so a good metric or
+     transport is not held back by a poorly chosen trajectory length on multiscale posteriors.
+  2. `validate_transport_randomized` probes `n_probes >= 32` points drawn from a caller-supplied
+     hidden RNG (bulk and tail radii plus visited chain states), catching local Jacobian
+     mismatches and domain bugs that a few fixed probe points miss.
+
+It also owns the C1 metric contract (`validate_metric_tuning`, `EPS_MIN`/`EPS_MAX`) and the exact
+momentum draw p ~ N(0, M) for each metric kind (`sample_momentum_and_apply`).
 """
 
 from __future__ import annotations
@@ -19,11 +20,131 @@ from typing import Any, Callable
 import numpy as np
 from scipy.linalg import solve_triangular
 
-from . import judge, logdensity
+from . import logdensity
 from .logdensity import ContractError
 
 MAX_TREE_DEPTH = 10
 MAX_DELTA_H = 1000.0
+EPS_MIN = 1e-8  # step sizes a metric or transport may declare
+EPS_MAX = 10.0
+
+
+def validate_metric_tuning(metric_tuning: Any, dim: int) -> dict[str, Any]:
+    """Validate and normalize a C1 `metric_tuning` (returned by `adapt_metric()`): diagonal,
+    dense Cholesky or low-rank + diagonal, with `eps` in [EPS_MIN, EPS_MAX]."""
+    if not isinstance(metric_tuning, dict):
+        raise ContractError(f"C1 metric_tuning must be a dict, got {type(metric_tuning).__name__}")
+    if "eps" not in metric_tuning:
+        raise ContractError("C1 metric_tuning must include positive finite 'eps'")
+    eps = float(metric_tuning["eps"])
+    if not math.isfinite(eps) or not (EPS_MIN <= eps <= EPS_MAX):
+        raise ContractError(f"C1 'eps' must be finite in [{EPS_MIN}, {EPS_MAX}], got {eps!r}")
+
+    has_diag = "inv_m" in metric_tuning
+    has_chol = "inv_m_chol" in metric_tuning
+    has_lr = "inv_m_diag" in metric_tuning
+    modes = int(has_diag) + int(has_chol) + int(has_lr)
+    if modes != 1:
+        raise ContractError(
+            "C1 metric_tuning must specify exactly one of: "
+            "'inv_m' (diagonal), 'inv_m_chol' (dense Cholesky), or 'inv_m_diag' (+ optional low-rank)"
+        )
+
+    out: dict[str, Any] = {"eps": eps}
+    if has_diag:
+        inv_m = np.asarray(metric_tuning["inv_m"], dtype=np.float64)
+        if inv_m.shape != (dim,) or not np.all(np.isfinite(inv_m)) or not np.all(inv_m > 0.0):
+            raise ContractError(f"C1 'inv_m' must be strictly positive finite shape ({dim},)")
+        out["kind"] = "diag"
+        out["inv_m"] = inv_m
+    elif has_chol:
+        chol = np.asarray(metric_tuning["inv_m_chol"], dtype=np.float64)
+        if chol.shape != (dim, dim) or not np.all(np.isfinite(chol)):
+            raise ContractError(f"C1 'inv_m_chol' must be finite shape ({dim}, {dim})")
+        if not np.allclose(np.triu(chol, k=1), 0.0, atol=1e-10):
+            raise ContractError("C1 'inv_m_chol' must be lower-triangular")
+        if not np.all(np.diag(chol) > 0.0):
+            raise ContractError("C1 'inv_m_chol' must have strictly positive diagonal")
+        out["kind"] = "chol"
+        out["inv_m_chol"] = np.tril(chol)
+    else:
+        inv_d = np.asarray(metric_tuning["inv_m_diag"], dtype=np.float64)
+        if inv_d.shape != (dim,) or not np.all(np.isfinite(inv_d)) or not np.all(inv_d > 0.0):
+            raise ContractError(f"C1 'inv_m_diag' must be strictly positive finite shape ({dim},)")
+        u = metric_tuning.get("low_rank_u")
+        eigs = metric_tuning.get("low_rank_eigs")
+        if (u is None) != (eigs is None):
+            raise ContractError("C1 low-rank metric requires both 'low_rank_u' and 'low_rank_eigs'")
+        if u is None:
+            out["kind"] = "diag"
+            out["inv_m"] = inv_d
+        else:
+            u_arr = np.asarray(u, dtype=np.float64)
+            e_arr = np.asarray(eigs, dtype=np.float64)
+            if u_arr.ndim != 2 or u_arr.shape[0] != dim or u_arr.shape[1] < 1 or u_arr.shape[1] > dim:
+                raise ContractError(f"C1 'low_rank_u' must have shape ({dim}, k) with 1 <= k <= {dim}")
+            if e_arr.shape != (u_arr.shape[1],) or not np.all(np.isfinite(e_arr)) or not np.all(e_arr > 0.0):
+                raise ContractError("C1 'low_rank_eigs' must be strictly positive finite shape (k,)")
+            if not np.all(np.isfinite(u_arr)):
+                raise ContractError("C1 'low_rank_u' must be finite")
+            gram = u_arr.T @ u_arr
+            if not np.allclose(gram, np.eye(u_arr.shape[1]), atol=1e-5, rtol=1e-5):
+                raise ContractError("C1 'low_rank_u' columns must be orthonormal (U^T U = I)")
+            out["kind"] = "low_rank"
+            out["inv_m_diag"] = inv_d
+            out["low_rank_u"] = u_arr
+            out["low_rank_eigs"] = e_arr
+    return out
+
+
+def sample_momentum_and_apply(tuning: dict[str, Any], rng: np.random.Generator):
+    """Return (p, apply_inv_m, kinetic) for exact p ~ N(0, M) and v = M^{-1} p."""
+    kind = tuning["kind"]
+    if kind == "diag":
+        inv_m = tuning["inv_m"]
+        p = rng.standard_normal(inv_m.size) / np.sqrt(inv_m)
+
+        def apply_inv_m(mom: np.ndarray) -> np.ndarray:
+            return inv_m * mom
+
+        def kinetic(mom: np.ndarray) -> float:
+            return 0.5 * float(np.sum(inv_m * mom * mom))
+
+        return p, apply_inv_m, kinetic
+
+    if kind == "chol":
+        chol = tuning["inv_m_chol"]
+        z = rng.standard_normal(chol.shape[0])
+        # M^{-1} = L L^T => L^T p = z gives Cov(p) = (L L^T)^{-1} = M
+        p = solve_triangular(chol, z, lower=True, trans="T")
+
+        def apply_inv_m(mom: np.ndarray) -> np.ndarray:
+            return chol @ (chol.T @ mom)
+
+        def kinetic(mom: np.ndarray) -> float:
+            w = chol.T @ mom
+            return 0.5 * float(w @ w)
+
+        return p, apply_inv_m, kinetic
+
+    # low_rank: M^{-1} = D^{1/2} (I + U diag(eigs - 1) U^T) D^{1/2}
+    inv_d = tuning["inv_m_diag"]
+    sqrt_d = np.sqrt(inv_d)
+    u = tuning["low_rank_u"]
+    eigs = tuning["low_rank_eigs"]
+    z = rng.standard_normal(inv_d.size)
+    inv_sqrt_delta = (1.0 / np.sqrt(eigs)) - 1.0
+    p = (z + u @ (inv_sqrt_delta * (u.T @ z))) / sqrt_d
+    eig_delta = eigs - 1.0
+
+    def apply_inv_m(mom: np.ndarray) -> np.ndarray:
+        w = sqrt_d * mom
+        return sqrt_d * (w + u @ (eig_delta * (u.T @ w)))
+
+    def kinetic(mom: np.ndarray) -> float:
+        return 0.5 * float(mom @ apply_inv_m(mom))
+
+    return p, apply_inv_m, kinetic
 
 
 class _Point:
@@ -57,11 +178,11 @@ def _uturn_ok(p_sharp_minus: np.ndarray, p_sharp_plus: np.ndarray, rho: np.ndarr
 def _metric_ops(tuning: dict[str, Any], rng: np.random.Generator):
     """Return `(sample_p, apply_inv_m, kinetic)` for diagonal, dense Cholesky, or low-rank+diagonal metric.
 
-    Low rank: M^{-1} = D^{1/2} (P + U diag(eigs) U^T) D^{1/2} with P = I - U U^T. judge's form,
-    I + U diag(eigs - 1) U^T, cancels catastrophically when an eigenvalue is far below 1 (the
-    kinetic energy can go negative); this one is a sum of squares. The momentum draw is judge's
+    Low rank: M^{-1} = D^{1/2} (P + U diag(eigs) U^T) D^{1/2} with P = I - U U^T. the plain form,
+    I + U diag(eigs - 1) U^T (sample_momentum_and_apply), cancels catastrophically when an eigenvalue is far below 1 (the
+    kinetic energy can go negative); this one is a sum of squares. The momentum draw is sample_momentum_and_apply's
     (same random numbers), whose covariance is M for an orthonormal U (validate_metric enforces it)."""
-    p0, apply_inv_m, kinetic = judge._sample_momentum_and_apply(tuning, rng)
+    p0, apply_inv_m, kinetic = sample_momentum_and_apply(tuning, rng)
     if "low_rank_u" not in tuning:
         return p0, apply_inv_m, kinetic
     sqrt_d = np.sqrt(np.asarray(tuning["inv_m_diag"], dtype=np.float64))
@@ -195,7 +316,7 @@ def nuts_metric_transition(
     """Fixed Stan-grade multinomial NUTS transition for Warmup/Preconditioning (C1 / ex-A1).
 
     Supports diagonal (`inv_m`), dense Cholesky (`inv_m_chol`), and low-rank+diagonal
-    (`inv_m_diag`, `low_rank_u`, `low_rank_eigs`) metrics validated by `judge.validate_a1_metric_tuning`.
+    (`inv_m_diag`, `low_rank_u`, `low_rank_eigs`) metrics validated by `validate_metric_tuning`.
     """
     x = np.asarray(chain.position, dtype=np.float64)
     lp, g = oracle.log_density_gradient(x)
@@ -300,8 +421,8 @@ def probe_transport(
         eps = float(transport_tuning["eps"])
     except (TypeError, ValueError) as exc:
         raise ContractError(f"Transport 'eps' is not a number: {exc}") from exc
-    if not math.isfinite(eps) or not (judge.A1_EPS_MIN <= eps <= judge.A1_EPS_MAX):
-        raise ContractError(f"Transport 'eps' must be finite in [{judge.A1_EPS_MIN}, {judge.A1_EPS_MAX}], got {eps!r}")
+    if not math.isfinite(eps) or not (EPS_MIN <= eps <= EPS_MAX):
+        raise ContractError(f"Transport 'eps' must be finite in [{EPS_MIN}, {EPS_MAX}], got {eps!r}")
 
     n_total = int(n_probes)
     n_bulk = (3 * n_total) // 4
@@ -426,7 +547,7 @@ def validate_transport_randomized(
 
 def nuts_metric_chain(tuning: dict[str, Any], x0: np.ndarray, lp0: float, g0: np.ndarray, oracle: Any,
                       rng: np.random.Generator, n_draws: int, max_depth: int) -> np.ndarray:
-    """`n_draws` Stan multinomial NUTS transitions under a validated metric (`judge.validate_a1_metric_tuning`)
+    """`n_draws` Stan multinomial NUTS transitions under a validated metric (`validate_metric_tuning`)
     from a point whose log density and gradient the caller already holds.
 
     The gradient of the current point is carried from one transition to the next, so a draw costs

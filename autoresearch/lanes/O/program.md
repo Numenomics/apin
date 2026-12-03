@@ -1,9 +1,9 @@
-# Lane O: posterior approximators on Stan models (Pass 1, diagnostic only)
+# Lane O: posterior approximators on Stan models
 
 Lane O takes any posterior approximation method behind one function:
 
 ```python
-requires = ["grad"]            # or [] for density-only; nothing else in Pass 1
+requires = ["grad"]            # or [] for density-only; nothing else in this release
 
 def approximate(oracle, budget, rng):
     # oracle.dim, oracle.log_density(theta), oracle.log_density_gradient(theta)
@@ -28,20 +28,32 @@ where it differs from Stan.
 
 ## Running it
 
+Iterate with a fast screen, then the official evaluation:
+
 ```bash
-uv run apin autoresearch screen --lane O --submission autoresearch/lanes/O/submission.py
-uv run apin v2 eval-o --submission autoresearch/lanes/O/submission.py --models blr,eight_schools_noncentered --reps 2
+uv run apin autoresearch screen --lane O
+uv run apin autoresearch eval --lane O --run-id <handle>_o --hypothesis "<one falsifiable sentence>"
 ```
 
-Both take the host evaluation lock and print, for each model and replicate, the requested budget,
-the oracle counts, the cost, the setup, candidate and scoring times, the largest functional
-error in reference SDs and the functional it came from. Exit code 0 means the diagnostic
-completed, 1 means the submission failed (`invalid`), 2 means this machine cannot measure the
-models (a setup error, which says nothing about the submission).
+`screen` runs `submission.py` (or `--submission FILE`) in the same confined worker on a few models
+(default blr and eight_schools_noncentered, 2 replicates) at a small budget. It prints, for each
+model and replicate, the budget, the oracle counts, the cost, the times and the largest functional
+error in reference SDs. It gives no gate pass and no speed-up. Exit code 0: the diagnostic
+completed; 1: the submission failed (`invalid`); 2: setup error (this machine cannot measure; no
+verdict).
 
-## What Pass 1 does not do
+`uv run apin v2 eval-o --submission autoresearch/lanes/O/submission.py --models blr,gp_regr --reps 2`
+runs the same diagnostic with your choice of models, replicates and budget (`--max-evals`,
+`--max-draws`, `--max-seconds`).
 
-Pass 1 is diagnostic only. Two replicates measure plumbing and runtime, not panel pass rates. It
-does not declare a gate pass, a speed-up or a class-floor violation, and it freezes no score.
-Those come in Pass 2, after the budgets and thresholds are calibrated. Do not describe a result
-as correct, exact, unbiased or proven.
+`eval` runs the official panel of `autoresearch/real_gate.json` (blr, eight_schools_noncentered,
+gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each), fresh-data SBC
+and the paired comparison with this lane's `start.py` on the same panel. Only outcome `passed`
+has a speed-up: every required model passed the 0.1-SD bench gate at this budget, SBC passed
+and no required model is under 0.5x of the starting code. A gain under 20% is noise. `--models`,
+`--reps` and `--seed` make a run exploratory: never kept, no speed-up. The speed-up `eval`
+prints is your claim; an independent verifier (`apin autoresearch verify-next`) posts the
+official `verified_speedup`. See `auto-research.md` for the whole loop.
+
+A result is at most "passed the 0.1-SD bench gate at this budget"; never describe it as correct,
+exact, unbiased or proven.
