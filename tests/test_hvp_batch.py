@@ -132,8 +132,10 @@ def test_requires_authorizes_grad_and_hvp_and_refuses_hess():
     for bad in (["hess"], ["grad", "hess"], ["hvp", "hvp"]):
         with pytest.raises(ContractError):
             v2_ipc.authorize_requires(bad)
-    assert v2_lanes.oracle_caps({"density_only", "hvp"}) == {"hvp"}
-    assert v2_lanes.oracle_caps({"density_only"}) == set()
+    assert v2_lanes.oracle_caps({"density_only", "hvp"}) == {"density_only", "hvp"}
+    assert v2_lanes.oracle_caps({"density_only"}) == {"density_only"}
+    assert v2_lanes.oracle_caps({"hvp"}) == {"hvp"}
+    assert v2_lanes.oracle_caps(set()) == set()
 
 
 def test_synthetic_weights_price_hvp():

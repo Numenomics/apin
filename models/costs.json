@@ -189,7 +189,7 @@
   },
   "lsat_model": {
     "r_grad": 2.1323,
-    "r_hvp": null,
+    "r_hvp": 5.8449,
     "r_hess": null,
     "median_density_us": 76.8524,
     "median_grad_us": 163.8709,
@@ -197,7 +197,8 @@
     "dim": 1006,
     "stan_sha256": "9f3d0abccfb55fcab634d81a19d74507409b836c549224b923b237ecf9f2c817",
     "data_sha256": "eb36bced252d0acfeb1ea195c2c3c932602c884e9af1dacfdc6fefacaabe1a03",
-    "bridgestan_key": "bs-lsat_model-fc2951253954a054"
+    "bridgestan_key": "bs-lsat_model-fc2951253954a054",
+    "median_hvp_us": 1007.2473
   },
   "pilots": {
     "r_grad": 2.0272,

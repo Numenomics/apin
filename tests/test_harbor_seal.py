@@ -36,7 +36,8 @@ LEAK_PATHS = (
 IMAGE_LEAK_PATHS = LEAK_PATHS + ("scripts",)
 LEAK_NAMES = {"runs", "archive", "incumbent.py", "__pycache__", "fixtures", ".git",
               "frozen_scores.json", "verify.py", "frontier.py"}
-LANE_FILES = {"program.md", "NEGATIVE_MEMORY.md", "start.py", "yardstick.json", "submission.py"}
+LANE_FILES = {"program.md", "NEGATIVE_MEMORY.md", "start.py", "start_density_only.py",
+              "yardstick.json", "yardstick_density_only.json", "submission.py"}
 REQUIRED_LANE_FILES = {"program.md", "start.py", "submission.py"}
 ALLOWED_TOP = {"LICENSE", "pyproject.toml", "uv.lock", "harness", "models", "data", "codex",
                "autoresearch", "scripts", "Dockerfile"}

@@ -350,6 +350,12 @@ class BimodalMixtureSBC(SBCTargetInstance):
         g[1:] -= x[1:]
         return g
 
+    def _hvp(self, x, v):
+        out = -(self.X.T @ (self.X @ v)) / (self.sigma ** 2) - v
+        t = math.tanh(self.a * float(x[0]))
+        out[0] += (self.a * self.a) * (1.0 - t * t) * float(v[0])
+        return out
+
 
 FAMILIES: dict[str, type[SBCTargetInstance]] = {
     CorrelatedLogisticSBC.family: CorrelatedLogisticSBC,

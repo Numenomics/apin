@@ -358,3 +358,11 @@ def test_gate_run_corrects_a_baseline_when_the_handshake_disagrees_with_the_file
     sub.write_text("requires = list()\ndef approximate(o, b, r):\n    pass\n")  # not readable statically
     res = real_gate.run(sub, "O", work_dir=tmp_path / "w", use_queue=False, log=lambda *_: None)
     assert seen == [False, True] and res["capability_tier"] == "density_only"
+
+
+def test_hvp_only_is_not_classified_as_density_only():
+    assert v2_eval.capability_tier([], "O") == "density_only"
+    assert v2_eval.capability_tier([], "C2") == "density_only"
+    assert v2_eval.capability_tier(["hvp"], "O") == "grad"
+    assert v2_eval.capability_tier(["hvp"], "C2") == "grad"
+    assert v2_eval.capability_tier(["grad", "hvp"], "O") == "grad"
