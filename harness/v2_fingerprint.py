@@ -20,7 +20,8 @@
     identity keys the model library cache (stan_library.build), whose provenance file is checked
     on every cache hit;
   - panel: PanelSpec.to_dict() plus the SBC families, budget and alpha;
-  - baselines: SHA-256 of each lane's starting code (autoresearch/lanes/<lane>/start.py);
+  - baselines: SHA-256 of each lane's starting code (autoresearch/lanes/<lane>/start.py, and
+    start_density_only.py where a lane has a density-only baseline);
   - numerics: numpy and scipy versions.
 
 `machine` is reported but never hashed: host name, CPU count, platform, Python build, and any
@@ -142,7 +143,16 @@ def panel_dict(panel: Any) -> dict:
 
 
 def baseline_hashes(root: Path = ROOT, lanes: tuple[str, ...] = BASELINE_LANES) -> dict[str, str | None]:
-    return {lane: _sha_file(root / "autoresearch" / "lanes" / lane / "start.py") for lane in lanes}
+    """SHA-256 of each lane's start.py, and (key "<lane>:density_only") of its gradient-free
+    start_density_only.py where the lane has one."""
+    out: dict[str, str | None] = {}
+    for lane in lanes:
+        d = root / "autoresearch" / "lanes" / lane
+        out[lane] = _sha_file(d / "start.py")
+        dens = d / "start_density_only.py"
+        if dens.is_file():
+            out[f"{lane}:density_only"] = _sha_file(dens)
+    return out
 
 
 def numerics() -> dict:

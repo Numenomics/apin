@@ -14,8 +14,17 @@ def transition(tuning, chain, oracle, rng):  # chain.position, chain.aux
 
 Defining `approximate`, `adapt`, `adapt_metric` or `adapt_transport` is refused.
 
-`warmup_state` comes from the parent's own Stan windowed warmup:
-`{"x0", "eps", "inv_m", "mean", "sd", "window_closed", "adapt_evals", "evals_per_step"}`. When no
+`warmup_state` comes from the parent's own warmup:
+`{"x0", "eps", "inv_m", "mean", "sd", "window_closed", "adapt_evals", "evals_per_step"}`.
+For a gradient kernel (`requires = ["grad"]`) that warmup is Stan's windowed NUTS warmup, and
+`eps` is its leapfrog step size. For a density-only kernel (`requires = []`) the parent reads the
+worker's declaration at its handshake, before any oracle call, and runs a density-only warmup
+instead (`harness/v2_lanes.py::parent_density_warmup`: Stan's initialization, then adaptive
+random-walk Metropolis with Stan's windowed diagonal variance schedule and dual-averaged scale
+toward acceptance 0.234). It calls only `log_density`, on a Counter that refuses gradients, so a
+density-only run makes zero gradient calls end to end (warmup, steps, replay and the invariance
+gate). There `eps` is the random-walk scale in units of `sd = sqrt(inv_m)`
+(proposal `x + eps * sd * z`). When no
 variance window closed (a short warmup), `mean` is `x0` and `window_closed` is `False`. The parent
 runs `n_steps = min(max_draws, evaluations left // 8)` transitions; `evals_per_step` is the largest
 power of two (8 to 1024) not above `evaluations left // n_steps`. It is a guide: the budget is
@@ -59,6 +68,11 @@ runs your kernel with every `evals_per_step` value your scored runs used.
 
 `start.py` (copied to `submission.py`) is Stan 2.37 multinomial NUTS with the warmup's diagonal
 metric; its core is a byte-for-byte copy of `harness/stan_warmup.py`.
+`start_density_only.py` is the density-only baseline (`requires = []`): each step evaluates its
+start point and then makes `evals_per_step - 1` preconditioned random-walk Metropolis proposals
+with the warmup's `eps` and `sd` (`aux_spec = "none"`). A submission that declares
+`requires = []` is paired with it, not with `start.py`: its speed-up is over this file, on the
+yardstick `<release>.density_only`, and is never compared with gradient kernels' speed-ups.
 `examples/v2_controls/c2_nonreversible_ghmc.py` is a non-reversible (persistent-momentum) kernel
 that declares `aux_spec = "standard_normal"`.
 

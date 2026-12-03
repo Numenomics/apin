@@ -404,7 +404,8 @@ def _ar_gate(a: argparse.Namespace) -> int:
     sp = res.get("raw_speedup")
     print(f"outcome={res['outcome']} speedup={'n/a' if sp is None else f'{sp:.4g}x'} "
           f"ci=[{res.get('ci_low')}, {res.get('ci_high')}] sbc={res.get('sbc_passed')} "
-          f"invariance={res.get('invariance_passed')} baseline={res.get('baseline_source')}")
+          f"invariance={res.get('invariance_passed')} baseline={res.get('baseline_source')} "
+          f"tier={res.get('capability_tier', 'grad')} yardstick={res.get('yardstick')}")
     print(f"Reports: {res['work_dir']}")
     return 0 if res.get("passed") else 1
 
@@ -763,7 +764,8 @@ def _main(argv: list[str] | None = None) -> int:
 
     ar = sub.add_parser("autoresearch", help="run Karpathy-ratchet + MAP-Elites autoresearch trials")
     ar_sub = ar.add_subparsers(dest="ar_cmd", required=True)
-    ae = ar_sub.add_parser("eval", help="evaluate the lane submission.py on the official panel and print its speed-up over start.py")
+    ae = ar_sub.add_parser("eval", help="evaluate the lane submission.py on the official panel and print its speed-up over start.py "
+                               "(over start_density_only.py for a requires = [] submission on lane O or C2)")
     ae.add_argument("--lane", default="O", choices=autoresearch.POSTERIOR_LANES)
     ae.add_argument("--hypothesis", required=True)
     ae.add_argument("--codex-ref", action="append", default=[])
@@ -854,7 +856,8 @@ def _main(argv: list[str] | None = None) -> int:
     avn.add_argument("--run-id", default="verify", help="run directory for candidates and work files")
     avn.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
 
-    agt = ar_sub.add_parser("gate", help="step 8: a lane file on the official panel against start.py (autoresearch/real_gate.json)")
+    agt = ar_sub.add_parser("gate", help="step 8: a lane file on the official panel against start.py, or start_density_only.py "
+                                                  "for a requires = [] file on lane O or C2 (autoresearch/real_gate.json)")
     agt.add_argument("--submission", type=Path, required=True, help="the frozen file you graded")
     agt.add_argument("--lane", required=True, choices=autoresearch.POSTERIOR_LANES, help="its posterior lane")
     agt.add_argument("--models", action="append", metavar="MODEL[,MODEL]",

@@ -15,7 +15,8 @@ N_FUNCTIONALS = 3
 
 
 def fake_report(lane: str, panel, costs: dict[str, float] | float, *, sha: str, outcome: str = "passed",
-                status: str = "passed_0.1sd_gate", reason: str = "") -> v2_eval.V2EvalReport:
+                status: str = "passed_0.1sd_gate", reason: str = "",
+                requires: list[str] | None = None) -> v2_eval.V2EvalReport:
     models = list(panel.required_models) + list(panel.reported_models)
     targets = []
     for i, model in enumerate(models):
@@ -37,11 +38,12 @@ def fake_report(lane: str, panel, costs: dict[str, float] | float, *, sha: str, 
         targets.append(t)
     return v2_eval.V2EvalReport(outcome=outcome, submission="x", panel_seed=panel.panel_seed, reps=panel.reps,
                                 budget={}, targets=targets, reason=reason, source_sha256=sha, mode="gated",
-                                panel=panel.to_dict(), lane=lane)
+                                panel=panel.to_dict(), lane=lane, requires=requires,
+                                capability_tier=v2_eval.capability_tier(requires, lane))
 
 
 def bind_everything(monkeypatch) -> None:
     """Treat every report as carrying a passing SBC, kernel gate and lane-start baseline."""
     monkeypatch.setattr(v2_eval, "sbc_binds", lambda rep: True)
     monkeypatch.setattr(v2_eval, "lane_gate_binds", lambda rep: True)
-    monkeypatch.setattr(v2_eval, "baseline_is_lane_start", lambda rep: True)
+    monkeypatch.setattr(v2_eval, "baseline_is_lane_start", lambda rep, candidate=None: True)

@@ -26,6 +26,15 @@ def approximate(oracle, budget, rng):
 NUTS, bounded by the budget. It is byte-identical to `harness/stan_warmup.py`; its docstring lists
 where it differs from Stan.
 
+`start_density_only.py` is the density-only baseline (`requires = []`, zero gradient calls):
+adaptive random-walk Metropolis with Stan's initialization and windowed schedule, a regularized
+dense covariance and a dual-averaged scale toward acceptance 0.234, then evenly thinned
+sampling, all inside `max_evaluations`. A submission that declares `requires = []` (surrogate
+DA-MCMC, gradient-free VI, ...) is paired with it, not with Stan NUTS: its speed-up is over
+`start_density_only.py`, on the yardstick `<release>.density_only` (frozen record
+`yardstick_density_only.json`), and is never compared with gradient submissions' speed-ups. To
+start from it, copy it to `submission.py`.
+
 ## Running it
 
 Iterate with a fast screen, then the official evaluation:

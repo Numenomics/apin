@@ -412,6 +412,61 @@ OUTCOMES = ("passed", "floor_violation", "unproven", "failed_bias", "kernel_fail
 # Lanes whose gated verdict also needs a kernel gate: C2's exact-draw global-balance invariance on the
 # analytic shapes targets plus its own fresh-process replay (v2_lanes.check_c2_invariance).
 KERNEL_GATED_LANES = ("C2",)
+# Lanes with a density-only starting baseline (autoresearch/lanes/<lane>/start_density_only.py). A
+# submission of these lanes that declares `requires = []` is paired with that file, never with the
+# gradient-based start.py. On C1 and C3 the parent's own kernel uses gradients whatever the
+# submission declares, so every C1 / C3 submission is in the "grad" tier.
+DENSITY_ONLY_LANES = ("O", "C2")
+CAPABILITY_TIERS = ("grad", "density_only")
+
+
+def capability_tier(requires: list[str] | None, lane: str) -> str:
+    """"density_only" for a submission of a DENSITY_ONLY_LANES lane that declared no "grad"
+    (requires = []), else "grad". `requires` None (a report from before tiers were recorded, or a
+    submission whose handshake never ran) is "grad"."""
+    if requires is None or lane not in DENSITY_ONLY_LANES:
+        return "grad"
+    return "grad" if "grad" in requires else "density_only"
+
+
+def report_tier(rep: "V2EvalReport") -> str:
+    return capability_tier(rep.requires, rep.lane)
+
+
+def declared_requires(path: Path | str) -> list[str] | None:
+    """The `requires` a submission file declares, read statically (no code runs): the literal of a
+    top-level `requires = [...]` assignment, ["grad"] when there is none (v2_ipc._read_requires'
+    default), None when it is not a plain list or tuple of strings. The worker's handshake is the
+    binding declaration; this only lets a caller pick a baseline before the run."""
+    import ast
+
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return None
+    found: Any = ["grad"]
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else (
+            [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else [])
+        if any(isinstance(t, ast.Name) and t.id == "requires" for t in targets):
+            try:
+                found = ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError):
+                return None
+    if isinstance(found, tuple):
+        found = list(found)
+    if not (isinstance(found, list) and all(isinstance(x, str) for x in found)):
+        return None
+    return found
+
+
+def requires_from_records(records: list["ReplicateRecord"]) -> list[str] | None:
+    """The one `requires` every replicate that got as far as the worker's handshake declared
+    (sorted), None when none did. ContractError when two replicates declared different lists."""
+    seen = {tuple(sorted(r.requires)) for r in records if r.requires is not None}
+    if len(seen) > 1:
+        raise ContractError(f"replicates declared different `requires`: {sorted(list(x) for x in seen)}")
+    return list(next(iter(seen))) if seen else None
 
 
 @dataclass
@@ -571,6 +626,7 @@ class ReplicateRecord:
     worst_functional: str = ""
     error: str | None = None
     diagnostics: dict = field(default_factory=dict)  # lane-specific parent observations (C1-C3)
+    requires: list[str] | None = None  # what the worker declared at its handshake (None: never reached)
 
 
 @dataclass
@@ -685,6 +741,10 @@ class V2EvalReport:
     sbc: dict | None = None  # v2_sbc.SBCReport as a dict, when run
     lane: str = "O"  # O, C1, C2 or C3 (harness/v2_lanes.py); every lane is scored the same way
     lane_gate: dict | None = None  # C2: v2_lanes.C2InvarianceReport as a dict (gated mode only)
+    # The submission's declared `requires` (the same on every replicate, requires_from_records) and
+    # its capability tier (capability_tier): "density_only" reports pair only with density-only ones.
+    requires: list[str] | None = None
+    capability_tier: str = "grad"
     note: str = ("Diagnostic mode: replicates measure cost and error. No gate pass, speed-up or floor "
                  "decision is made.")
 
@@ -830,6 +890,7 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
             res = v2_lanes.run_lane(lane, target.sampling_target(), submission, b, seed=plan.seed,
                                     cost_weights=target.cost_weights, strict_sandbox=strict_sandbox)
             rec.diagnostics = dict(res.diagnostics)
+            rec.requires = sorted(str(x) for x in res.requires)
             rec.n_draws, rec.density_evals, rec.gradient_evals = res.n_draws, res.density_evals, res.gradient_evals
             rec.cost, rec.candidate_wall_s, rec.overhead_ratio = res.cost, res.candidate_wall_s, res.overhead_ratio
             t0 = time.perf_counter()
@@ -849,6 +910,8 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
                 rec.candidate_wall_s = float(partial["candidate_wall_s"])
             if partial.get("diagnostics"):
                 rec.diagnostics = dict(partial["diagnostics"])
+            if isinstance(partial.get("requires"), list):
+                rec.requires = sorted(str(x) for x in partial["requires"])
             rec.error = f"{type(exc).__name__}: {exc}"
             records.append(rec)
             status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
@@ -908,6 +971,11 @@ def check_pairing(baseline: V2EvalReport, candidate: V2EvalReport) -> None:
     if baseline.lane != candidate.lane:
         raise ValueError(f"reports come from different lanes ({baseline.lane} vs {candidate.lane}): a speed-up is "
                          "measured against the candidate's own lane")
+    tb_, tc_ = report_tier(baseline), report_tier(candidate)
+    if tb_ != tc_:
+        raise ValueError(f"reports come from different capability tiers ({tb_} baseline vs {tc_} candidate): a "
+                         "density-only submission is measured only against a density-only baseline "
+                         "(start_density_only.py), a gradient one only against start.py")
     pb, pc = baseline.panel or {}, candidate.panel or {}
     if not pb or pb != pc:
         raise ValueError("reports come from different panels (panel spec, panel_version or panel_seed differ)")
@@ -1051,14 +1119,14 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
         outcome, reason, eff = "passed", "", raw
     sbc_ok = sbc_binds(candidate)
     gate_ok = lane_gate_binds(candidate)
-    base_ok = baseline_is_lane_start(baseline)
+    base_ok = baseline_is_lane_start(baseline, candidate=candidate)
     if outcome == "passed" and not sbc_ok:
         reason = "no passing SBC report bound to this source and panel: not promotable"
     elif outcome == "passed" and not gate_ok:
         reason = f"no passing {candidate.lane} kernel gate for this source and panel: not promotable"
     elif outcome == "passed" and not base_ok:
-        reason = (f"the baseline is not autoresearch/lanes/{baseline.lane}/start.py: the speed-up is reported "
-                  "but not promotable")
+        reason = (f"the baseline is not autoresearch/lanes/{baseline.lane}/{start_name(report_tier(candidate))}: "
+                  "the speed-up is reported but not promotable")
     return PairedComparison(
         outcome=outcome, reason=reason, raw_speedup=raw, effective_speedup=eff, wall_speedup=wall_sp,
         per_model_ratio=ratios, per_model_wall_ratio=wall, floor_violated=floor, class_floor=class_floor,
@@ -1069,15 +1137,27 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
     )
 
 
-def baseline_is_lane_start(rep: V2EvalReport) -> bool:
-    """True when `rep` scored the lane's own starting code (autoresearch/lanes/<lane>/start.py, read
-    by the verifier now): the denominator of a promotable speed-up."""
+def start_name(tier: str = "grad") -> str:
+    """The starting-code file of a capability tier: start.py, or start_density_only.py."""
+    if tier not in CAPABILITY_TIERS:
+        raise ValueError(f"unknown capability tier {tier!r}")
+    return "start_density_only.py" if tier == "density_only" else "start.py"
+
+
+def baseline_is_lane_start(rep: V2EvalReport, candidate: V2EvalReport | None = None) -> bool:
+    """True when `rep` scored the lane's own starting code of its capability tier, read by the
+    verifier now: autoresearch/lanes/<lane>/start.py for a gradient report, start_density_only.py
+    for a density-only one (report_tier). With `candidate`, the candidate's tier must also be the
+    baseline's: the denominator of a promotable speed-up."""
     import hashlib
 
     from .models import ROOT
 
+    tier = report_tier(rep)
+    if candidate is not None and report_tier(candidate) != tier:
+        return False
     try:
-        sha = hashlib.sha256((ROOT / "autoresearch" / "lanes" / rep.lane / "start.py").read_bytes()).hexdigest()
+        sha = hashlib.sha256((ROOT / "autoresearch" / "lanes" / rep.lane / start_name(tier)).read_bytes()).hexdigest()
     except OSError:
         return False
     return bool(rep.source_sha256) and rep.source_sha256 == sha
@@ -1392,6 +1472,7 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
             lane_gate = v2_lanes.check_c2_invariance(
                 sub, seed=int(panel.panel_seed if panel is not None else panel_seed), strict_sandbox=strict_sandbox,
                 per_step_values=sorted(scored | set(v2_lanes.INVARIANCE_PER_STEP)))
+    requires = requires_from_records([r for t in reports for r in t.per_replicate])
     outcome, reason = panel_outcome(reports, mode, None if sbc_report is None else sbc_report.passed,
                                     None if lane_gate is None else bool(lane_gate.passed))
     if outcome == "kernel_failed" and lane_gate is not None:
@@ -1404,6 +1485,7 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
         targets=reports, reason=reason, mode=mode, panel=panel.to_dict() if panel is not None else None,
         sbc=sbc_report.to_dict() if sbc_report is not None else None, lane=lane,
         lane_gate=lane_gate.to_dict() if lane_gate is not None else None,
+        requires=requires, capability_tier=capability_tier(requires, lane),
         **({"note": GATED_NOTE} if mode == "gated" else {}),
     )
 

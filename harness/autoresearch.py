@@ -175,10 +175,13 @@ def outcome_decision(outcome: str, *, exploratory: bool) -> str | None:
     return None if outcome == "passed" else "discard_error"
 
 
-def _run_state(prior: list[dict], eval_digest: str | None) -> tuple[dict | None, dict | None]:
-    """(best kept row, incumbent row) among this run's kept rows scored under `eval_digest`."""
+def _run_state(prior: list[dict], eval_digest: str | None,
+               yardstick: str | None = None) -> tuple[dict | None, dict | None]:
+    """(best kept row, incumbent row) among this run's kept rows scored under `eval_digest` (and,
+    when given, on `yardstick`: a density-only trial never competes with a gradient one)."""
     kept = [r for r in prior if r.get("decision") in flywheel.KEPT_DECISIONS and eval_digest is not None
-            and r.get("eval_digest") == eval_digest and isinstance(r.get("speedup"), (int, float))]
+            and r.get("eval_digest") == eval_digest and isinstance(r.get("speedup"), (int, float))
+            and (yardstick is None or r.get("yardstick") == yardstick)]
     if not kept:
         return None, None
     best = max(kept, key=lambda r: r["speedup"])
@@ -360,7 +363,11 @@ def evaluate_lane_trial(
                        "error": f"{type(e).__name__}: {e}"})
 
     digest = res["eval_digest"]
-    best_row, inc_row = _run_state(prior, digest)
+    # The yardstick the speed-up is on: the release's, or `<release>.density_only` for a
+    # density-only trial paired with start_density_only.py (real_gate.yardstick_id).
+    yardstick = str(res.get("yardstick") or gate["yardstick"])
+    density_only = res.get("capability_tier") == "density_only"
+    best_row, inc_row = _run_state(prior, digest, yardstick if not exploratory else None)
     best = float(best_row["speedup"]) if best_row else None
     outcome = str(res["outcome"])
     raw_sp = res.get("raw_speedup") if not exploratory else None
@@ -373,7 +380,7 @@ def evaluate_lane_trial(
     sp = raw_sp if outcome in ("passed", "floor_violation") else None
     archived: list[str] = []
     if outcome == "passed" and not exploratory:
-        archived = _update_archive(archive_dir, snap_path, res.get("per_model_ratio") or {}, trial_id=trial_id,
+        archived = _update_archive(archive_dir / "density_only" if density_only else archive_dir, snap_path, res.get("per_model_ratio") or {}, trial_id=trial_id,
                                    cand_sha=cand_sha, eval_digest=digest, speedup=float(raw_sp),
                                    hypothesis=hypothesis)
         if decision == "discard_no_gain" and archived:
@@ -385,7 +392,8 @@ def evaluate_lane_trial(
 
     row = {
         **base_meta,
-        "yardstick": None if exploratory else str(gate["yardstick"]),
+        "yardstick": None if exploratory else yardstick,
+        "capability_tier": res.get("capability_tier") or "grad",
         "eval_digest": digest,
         "panel_version": res.get("panel_version"),
         "outcome": outcome,

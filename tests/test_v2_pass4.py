@@ -283,7 +283,7 @@ def test_harbor_passed_but_unbound_candidate_is_unproven(tmp_path, monkeypatch):
     """A passing comparison without a bound SBC report (or C2 gate) never earns a reward."""
     monkeypatch.setattr(v2_eval, "sbc_binds", lambda rep: False)
     monkeypatch.setattr(v2_eval, "lane_gate_binds", lambda rep: True)
-    monkeypatch.setattr(v2_eval, "baseline_is_lane_start", lambda rep: True)
+    monkeypatch.setattr(v2_eval, "baseline_is_lane_start", lambda rep, candidate=None: True)
     rc, d, r, _ = _grade(tmp_path, monkeypatch, "C2", 50.0, bind=False)
     assert d["outcome"] == "unproven" and r["reward"] == 0.0 and "SBC" in d["reason"]
 
