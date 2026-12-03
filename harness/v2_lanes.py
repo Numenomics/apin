@@ -702,12 +702,21 @@ def validate_c2_init(reply: Any, x0: np.ndarray, dim: int) -> C2Init:
     return C2Init(reply["tuning"], sha, pos2d, aux, is_1d, betas, spec, cold)
 
 
+def oracle_caps(caps: set[str]) -> set[str]:
+    """The capabilities a parent-owned C2 Counter needs for a worker authorized with `caps`:
+    "density_only" (refusing gradients in warmup, steps and replay) and "hvp" (when declared)."""
+    return set(caps) & {"density_only", "hvp"}
+
+
 class _CapOracle:
-    """An oracle that refuses gradients when the kernel declared density-only."""
+    """What a C2 step worker reaches: the declared capabilities only. Refuses gradients when the
+    kernel declared density-only and HVPs it did not declare. Batches reach _serve_op as rows of
+    these scalar methods, so they are refused and counted exactly like scalar calls."""
 
     def __init__(self, oracle: Any, caps: set[str]):
         self._o = oracle
         self._density_only = "density_only" in caps
+        self._hvp = "hvp" in caps
 
     @property
     def exceeded(self) -> str:
@@ -720,6 +729,11 @@ class _CapOracle:
         if self._density_only:
             raise CapabilityError("this kernel declared requires = [] (density only)")
         return self._o.log_density_gradient(theta)
+
+    def hvp(self, theta, v):
+        if not self._hvp:
+            raise CapabilityError("oracle.hvp is disabled; this kernel did not declare \"hvp\" in requires")
+        return self._o.hvp(theta, v)
 
 
 @dataclass
@@ -773,7 +787,7 @@ def run_c2(target: Any, submission: Path | str, budget: Any, *, seed: int, cost_
         with _session(run, "c2", sub, strict_sandbox) as s:
             run.requires, run.confinement = list(s.requires), dict(s.confinement)
             caps = set(s.caps)
-            counter = run.new_counter(run.max_evals, caps & {"density_only"})
+            counter = run.new_counter(run.max_evals, oracle_caps(caps))
             # Trusted warmup in the parent, billed on the replicate's Counter.
             w = lane_warmup(counter, caps, num_warmup=run.max_draws, warmup_limit=adapt_share(run.max_evals),
                             rng=_rng(seed, "C2", 0))
@@ -847,8 +861,8 @@ def replay_c2(target: Any, sub: Path, dim: int, init_payload: bytes, init_bytes:
     bytes) and the same per-step oracle call counts. ContractError on any difference."""
     t0 = time.perf_counter()
     rand, window = plan
-    # The replay Counter grants what the scored run's Counter granted: no gradient for a density-only kernel.
-    counter = Counter(target, max_evaluations=2**62, max_seconds=seconds, capabilities=set(caps) & {"density_only"})
+    # The replay Counter grants what the scored run's Counter granted (density_only and/or hvp).
+    counter = Counter(target, max_evaluations=2**62, max_seconds=seconds, capabilities=oracle_caps(caps))
     with v2_ipc.LaneSession("c2", sub, dim, deadline=time.monotonic() + seconds, strict_sandbox=strict_sandbox,
                             after_candidate=True) as r:
         reply = r.request_tree(v2_ipc.TAG_CMD_C2_INIT, init_payload)
@@ -955,11 +969,12 @@ class C2InvarianceReport:
 
 
 class _Tally:
-    """Counts the oracle calls one gate step makes (replay compares them)."""
+    """Counts the oracle calls one gate step makes, as [density, gradient, hvp, hess] like
+    Counter.step_counts() (replay compares them). A batch arrives as rows, one count each."""
 
     def __init__(self, oracle: Any):
         self._o = oracle
-        self.counts = [0, 0]
+        self.counts = [0, 0, 0, 0]
 
     @property
     def exceeded(self) -> str:
@@ -972,6 +987,10 @@ class _Tally:
     def log_density_gradient(self, theta):
         self.counts[1] += 1
         return self._o.log_density_gradient(theta)
+
+    def hvp(self, theta, v):
+        self.counts[2] += 1
+        return self._o.hvp(theta, v)
 
 
 class _GateKernel:
@@ -1045,7 +1064,7 @@ def replay_gate_steps(gk: _GateKernel, target: Any, sub: Path, *, rng: np.random
         for i in rand + window:
             rec = gk.steps[i]
             tally = _Tally(Counter(target, max_evaluations=2**62, max_seconds=seconds,
-                                   capabilities=set(r.caps) & {"density_only"}))
+                                   capabilities=oracle_caps(r.caps)))
             reply = r.request_tree(v2_ipc.TAG_CMD_C2_STEP, rec.payload, oracle=_CapOracle(tally, r.caps),
                                    clear_seen=False)
             if twin._check(reply) != rec.result:
@@ -1092,13 +1111,12 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
                 with v2_ipc.LaneSession("c2", sub, tgt.dim, deadline=time.monotonic() + INVARIANCE_SECONDS,
                                         strict_sandbox=strict_sandbox) as s:
                     gk = _GateKernel(s, tgt.dim, INVARIANCE_DEFAULTS["warm_evals"], per_step)
-                    # A density-only kernel (requires = []) runs on Counters that refuse gradients,
-                    # its warmup included (lane_warmup); a gradient kernel's run is unchanged.
-                    caps = (set(s.caps) & {"density_only"}) or None
+                    # A density-only kernel runs on Counters that refuse gradients (warmup included);
+                    # an HVP kernel gets "hvp" on the Counter as well.
                     res = invariance.check_target_invariance(tgt, (gk.adapt, gk.transition), seed=int(seed) + 7919 * k,
                                                              n_chains=n_chains, k_steps=k_steps,
                                                              adapt_draws=adapt_draws, alpha=alpha,
-                                                             capabilities=caps)
+                                                             capabilities=oracle_caps(s.caps))
                 entry.update(passed=res.passed, invariance_ok=res.invariance_ok, aux_ok=res.aux_ok,
                              rank_ok=res.rank_ok, mixing_ok=res.mixing_ok, max_z=res.max_z,
                              z_threshold=res.z_threshold, mean_movement_sd=res.mean_movement_sd, reason=res.reason)

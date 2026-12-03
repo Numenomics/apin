@@ -58,7 +58,7 @@ class ApproxBudget:
 
 # Explicit cost weights for synthetic fixtures (shapes, prior-simulated SBC targets) only. A Stan
 # target is priced with cost.weights_for(model); a missing Stan price is a SetupError.
-SYNTHETIC_COST_WEIGHTS: dict[str, float] = {"r_grad": 2.0}
+SYNTHETIC_COST_WEIGHTS: dict[str, float] = {"r_grad": 2.0, "r_hvp": 4.0}
 
 
 def normalize_weighted_draws(
@@ -421,12 +421,12 @@ CAPABILITY_TIERS = ("grad", "density_only")
 
 
 def capability_tier(requires: list[str] | None, lane: str) -> str:
-    """"density_only" for a submission of a DENSITY_ONLY_LANES lane that declared no "grad"
-    (requires = []), else "grad". `requires` None (a report from before tiers were recorded, or a
+    """"density_only" for a submission of a DENSITY_ONLY_LANES lane that declared no derivatives
+    (requires == []), else "grad". `requires` None (a report from before tiers were recorded, or a
     submission whose handshake never ran) is "grad"."""
     if requires is None or lane not in DENSITY_ONLY_LANES:
         return "grad"
-    return "grad" if "grad" in requires else "density_only"
+    return "density_only" if len(requires) == 0 else "grad"
 
 
 def report_tier(rep: "V2EvalReport") -> str:

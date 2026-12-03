@@ -82,6 +82,10 @@ class AnalyticTarget:
     def _latent_log_density_grad(self, z: np.ndarray) -> tuple[float, np.ndarray]:
         raise NotImplementedError
 
+    def _latent_hvp(self, z: np.ndarray, w: np.ndarray, gz: np.ndarray) -> np.ndarray:
+        """H_z w, the latent Hessian of the log density times w (gz is the latent gradient at z)."""
+        raise NotImplementedError
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         raise NotImplementedError
 
@@ -116,6 +120,28 @@ class AnalyticTarget:
         if not math.isfinite(lp) or not np.all(np.isfinite(gx)):
             return -math.inf, np.full(self.dim, math.nan)
         return lp, np.asarray(gx, dtype=float)
+
+    def log_density_hessian_vector_product(self, x: np.ndarray, v: np.ndarray, propto: bool = False,
+                                           jacobian: bool = True) -> tuple[float, np.ndarray]:
+        """(log density, H_x v). With x = shift + scale * Q z, H_x = Q H_z Q^T / scale^2. Outside
+        the support (as for the gradient) it is (-inf, NaN); a non-finite v gives a NaN product."""
+        lp, _ = self.log_density_gradient(x, propto=propto, jacobian=jacobian)
+        if not math.isfinite(lp):
+            return -math.inf, np.full(self.dim, math.nan)
+        vec = np.asarray(v, dtype=float)
+        if vec.shape != (self.dim,) or not np.all(np.isfinite(vec)):
+            return lp, np.full(self.dim, math.nan)
+        try:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                z = self.to_latent(np.asarray(x, dtype=float))
+                _, gz = self._latent_log_density_grad(z)
+                hz = self._latent_hvp(z, vec @ self._Q, gz)
+                hx = (np.asarray(hz, dtype=float) @ self._Q.T) / (self._scale * self._scale)
+        except (OverflowError, FloatingPointError):
+            return -math.inf, np.full(self.dim, math.nan)
+        if not np.all(np.isfinite(hx)):
+            return -math.inf, np.full(self.dim, math.nan)
+        return lp, np.asarray(hx, dtype=float)
 
     def _latent_dispersed_starts(self, n: int, rng: np.random.Generator) -> np.ndarray:
         """Default overdispersed latent starts away from equilibrium (finite log-density)."""
@@ -180,6 +206,9 @@ class IllCondGaussian(AnalyticTarget):
         lp = self._log_norm - 0.5 * float(np.sum((z ** 2) * self.inv_var))
         return lp, -z * self.inv_var
 
+    def _latent_hvp(self, z, w, gz):
+        return -w * self.inv_var
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         return rng.standard_normal((n, self.dim)) * self.stds[None, :]
 
@@ -243,6 +272,13 @@ class NealsFunnel(AnalyticTarget):
         g[0] = -v / (self.v_sd ** 2) - 0.5 * m + 0.5 * inv_ev * float(x @ x)
         g[1:] = -x * inv_ev
         return lp, g
+
+    def _latent_hvp(self, z, w, gz):
+        x, inv_ev = z[1:], math.exp(-float(z[0]))
+        out = np.empty(self.dim, dtype=float)
+        out[0] = (-1.0 / self.v_sd ** 2 - 0.5 * inv_ev * float(x @ x)) * w[0] + inv_ev * float(x @ w[1:])
+        out[1:] = inv_ev * x * w[0] - inv_ev * w[1:]
+        return out
 
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         v = rng.normal(0.0, self.v_sd, size=(n, 1))
@@ -337,6 +373,17 @@ class Banana(AnalyticTarget):
             g[2:] = -rest
         return lp, g
 
+    def _latent_hvp(self, z, w, gz):
+        z0 = float(z[0])
+        r1 = float(z[1]) - self.b * (z0 * z0 - self.s0 * self.s0)
+        inv1 = 1.0 / self.s1 ** 2
+        h00 = -1.0 / self.s0 ** 2 + 2.0 * self.b * inv1 * (r1 - 2.0 * self.b * z0 * z0)
+        h01 = 2.0 * self.b * z0 * inv1
+        out = -np.asarray(w, dtype=float).copy()
+        out[0] = h00 * w[0] + h01 * w[1]
+        out[1] = h01 * w[0] - inv1 * w[1]
+        return out
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         z0 = rng.normal(0.0, self.s0, size=(n, 1))
         z1 = self.b * (z0 ** 2 - self.s0 ** 2) + rng.normal(0.0, self.s1, size=(n, 1))
@@ -414,6 +461,16 @@ class HybridRosenbrock(AnalyticTarget):
         g[1:] = -2.0 * self.b * diff
         return lp, g
 
+    def _latent_hvp(self, z, w, gz):
+        z0 = float(z[0])
+        diff = z[1:] - z0 * z0
+        m = self.dim - 1
+        out = np.empty(self.dim, dtype=float)
+        out[0] = ((-2.0 * self.a + 4.0 * self.b * float(np.sum(diff)) - 8.0 * self.b * m * z0 * z0) * w[0]
+                  + 4.0 * self.b * z0 * float(np.sum(w[1:])))
+        out[1:] = 4.0 * self.b * z0 * w[0] - 2.0 * self.b * w[1:]
+        return out
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         z0 = rng.normal(self.mu, self.s0, size=(n, 1))
         rest = (z0 ** 2) + rng.normal(0.0, self.sb, size=(n, self.dim - 1))
@@ -468,6 +525,10 @@ class StudentT(AnalyticTarget):
         lp = self.dim * self._log_c - 0.5 * (self.nu + 1.0) * float(np.sum(np.log(t)))
         g = -(self.nu + 1.0) * z / (self.nu + z ** 2)
         return lp, g
+
+    def _latent_hvp(self, z, w, gz):
+        q = self.nu + z ** 2
+        return -(self.nu + 1.0) * (self.nu - z ** 2) / (q * q) * w
 
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         return rng.standard_t(self.nu, size=(n, self.dim))
@@ -560,6 +621,13 @@ class GaussianMixture(AnalyticTarget):
         resp = np.exp(terms - lp)
         g = -(resp[:, None] * (z[None, :] - self.mus)).sum(axis=0)
         return lp, g
+
+    def _latent_hvp(self, z, w, gz):
+        # H = sum_i r_i d_i d_i^T - I - g g^T with d_i = z - mu_i and r_i the responsibilities.
+        terms = self._comp_log_terms(z)
+        resp = np.exp(terms - float(logsumexp(terms)))
+        d = z[None, :] - self.mus
+        return (resp * (d @ w)) @ d - w - gz * float(gz @ w)
 
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         comps = rng.choice(2, size=n, p=self.w)

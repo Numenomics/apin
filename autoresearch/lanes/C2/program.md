@@ -3,7 +3,7 @@
 Lane C2 changes one seam: the Markov transition. The submission defines only:
 
 ```python
-requires = ["grad"]            # or [] for a density-only kernel
+requires = ["grad"]            # or [], ["grad", "hvp"], ["hvp"]; see "The oracle" below
 
 def init_kernel(warmup_state, rng):          # no oracle: it cannot evaluate the target
     return kernel_tuning, chain0, betas, aux_spec
@@ -11,6 +11,28 @@ def init_kernel(warmup_state, rng):          # no oracle: it cannot evaluate the
 def transition(tuning, chain, oracle, rng):  # chain.position, chain.aux
     return next_position, next_aux           # or a Chain-like object with .position and .aux
 ```
+
+**The oracle** (rulings R-003 and R-005). Every method below is billed by the parent, from the
+first call:
+
+| call | returns | cost per call |
+|---|---|---|
+| `oracle.log_density(theta)` | `lp` | 1 |
+| `oracle.log_density_gradient(theta)` | `(lp, grad)`, `grad` of shape `(dim,)` | `r_grad` |
+| `oracle.hvp(theta, v)` | `(lp, H v)`, `H` the Hessian of the log density | `r_hvp` |
+| `oracle.log_density_batch(thetas)` | `lps` of shape `(B,)` | `B` |
+| `oracle.log_density_gradient_batch(thetas)` | `(lps, grads)` of shapes `(B,)`, `(B, dim)` | `B * r_grad` |
+
+- `requires` declares what you use: `[]` (density only), `["grad"]` (the default), `["grad", "hvp"]`
+  or `["hvp"]` (HVP without gradients). A call you did not declare raises a capability error.
+  `oracle.hess` is unpriced and always refused.
+- `thetas` is a finite `(B, dim)` array, `1 <= B <= 16384` and at most 1 MiB. A batch is
+  evaluated row by row, so it costs exactly what `B` scalar calls cost and gives bit-identical
+  values; it only saves round trips to the parent. When the budget runs out in the middle of a
+  batch, the call raises at that row and the rows before it stay billed.
+- C2: `transition()` gets the oracle; `init_kernel()` never does. A batch counts as `B` calls in
+  the per-step counts the fresh-worker replay compares, and every row with a finite log density
+  counts as evaluated for the step-provenance check.
 
 Defining `approximate`, `adapt`, `adapt_metric` or `adapt_transport` is refused.
 

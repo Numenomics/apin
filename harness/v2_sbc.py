@@ -65,8 +65,10 @@ def _correlated_design(rng: np.random.Generator, n: int, d: int, scale: float) -
 
 
 class SBCTargetInstance:
-    """One simulated posterior. The parent's Counter calls log_density / log_density_gradient
-    (unnormalized log posterior = log prior + log likelihood, both normalized densities)."""
+    """One simulated posterior. The parent's Counter calls log_density / log_density_gradient /
+    log_density_hessian_vector_product (unnormalized log posterior = log prior + log likelihood,
+    both normalized densities). Each family implements the gradient and the Hessian-vector
+    product analytically."""
 
     family = "base"
 
@@ -89,6 +91,9 @@ class SBCTargetInstance:
     def _grad(self, x: np.ndarray) -> np.ndarray:
         raise NotImplementedError
 
+    def _hvp(self, x: np.ndarray, v: np.ndarray) -> np.ndarray:
+        raise NotImplementedError
+
     def _usable(self, x: np.ndarray) -> bool:
         return x.shape == (self.dim,) and bool(np.all(np.isfinite(x))) and float(np.max(np.abs(x))) < 1e6
 
@@ -108,6 +113,20 @@ class SBCTargetInstance:
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             g = self._grad(x)
         return lp, g
+
+    def log_density_hessian_vector_product(self, theta, v, propto: bool = False, jacobian: bool = True):
+        """(log density, H v) with H the Hessian of the log density at theta. Outside the support
+        (or at an unusable point) it is (-inf, NaN); a non-finite v gives a NaN product."""
+        x = np.asarray(theta, dtype=np.float64)
+        w = np.asarray(v, dtype=np.float64)
+        lp = self.log_density(x)
+        if not math.isfinite(lp):
+            return -math.inf, np.full(self.dim, math.nan)
+        if w.shape != (self.dim,) or not np.all(np.isfinite(w)):
+            return lp, np.full(self.dim, math.nan)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            hv = np.asarray(self._hvp(x, w), dtype=np.float64)
+        return lp, hv
 
     def quantities(self, theta: np.ndarray) -> dict[str, np.ndarray]:
         """Every test quantity at each row of theta (N, d)."""
@@ -141,6 +160,11 @@ class CorrelatedLogisticSBC(SBCTargetInstance):
     def _grad(self, x):
         p = 0.5 * (1.0 + np.tanh(0.5 * (self.X @ x)))
         return self.X.T @ (self.y - p) - x
+
+    def _hvp(self, x, v):
+        # H = -X^T diag(p (1 - p)) X - I
+        p = 0.5 * (1.0 + np.tanh(0.5 * (self.X @ x)))
+        return -(self.X.T @ (p * (1.0 - p) * (self.X @ v))) - v
 
 
 class HierarchicalFunnelSBC(SBCTargetInstance):
@@ -181,6 +205,18 @@ class HierarchicalFunnelSBC(SBCTargetInstance):
         g[1] = -lt / self.LT_SD ** 2 - len(th) + float(np.sum(dev * dev)) * inv_t2
         g[2:] = -dev * inv_t2 + (self.y - th) / self.sigma ** 2
         return g
+
+    def _hvp(self, x, v):
+        mu, lt, th = x[0], x[1], x[2:]
+        vm, vl, vt = v[0], v[1], v[2:]
+        c = math.exp(-2.0 * lt)
+        dev = th - mu
+        s1, s2, j = float(np.sum(dev)), float(np.sum(dev * dev)), len(th)
+        out = np.empty(self.dim)
+        out[0] = (-1.0 / self.MU_SD ** 2 - j * c) * vm - 2.0 * s1 * c * vl + c * float(np.sum(vt))
+        out[1] = -2.0 * s1 * c * vm + (-1.0 / self.LT_SD ** 2 - 2.0 * s2 * c) * vl + 2.0 * c * float(dev @ vt)
+        out[2:] = c * vm + 2.0 * c * dev * vl - (c + 1.0 / self.sigma ** 2) * vt
+        return out
 
 
 class StudentTRegressionSBC(SBCTargetInstance):
@@ -223,6 +259,21 @@ class StudentTRegressionSBC(SBCTargetInstance):
         g[:-1] = self.X.T @ (k * res) - beta / self.BETA_SD ** 2
         g[-1] = -len(self.y) + float(np.sum(k * res * res)) - ls / self.LS_SD ** 2
         return g
+
+    def _hvp(self, x, v):
+        beta, ls = x[:-1], x[-1]
+        vb, vl = v[:-1], v[-1]
+        a = self.nu + 1.0
+        res = self.y - self.X @ beta
+        ns2 = self.nu * math.exp(2.0 * ls)
+        d = ns2 + res * res
+        u = self.X @ vb
+        cross = -2.0 * a * ns2 * res / (d * d)  # d^2 lp / (d beta-direction d log_sigma), per row
+        out = np.empty(self.dim)
+        out[:-1] = (-(self.X.T @ (a * (d - 2.0 * res * res) / (d * d) * u)) - vb / self.BETA_SD ** 2
+                    + (self.X.T @ cross) * vl)
+        out[-1] = float(cross @ u) + (-2.0 * a * ns2 * float(np.sum(res * res / (d * d))) - 1.0 / self.LS_SD ** 2) * vl
+        return out
 
 
 FAMILIES: dict[str, type[SBCTargetInstance]] = {

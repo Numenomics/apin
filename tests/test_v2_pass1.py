@@ -258,7 +258,8 @@ def approximate(oracle, budget, rng):
                                     "hess.py"))
     assert v2_ipc.authorize_requires([]) == {"density_only"}
     assert v2_ipc.authorize_requires(["grad"]) == set()
-    for bad in (["hvp"], ["grad", "grad"], ["teleport"], "grad", [1]):
+    assert v2_ipc.authorize_requires(["grad", "hvp"]) == {"hvp"}
+    for bad in (["hess"], ["grad", "grad"], ["teleport"], "grad", [1]):
         with pytest.raises(ContractError):
             v2_ipc.authorize_requires(bad)
 

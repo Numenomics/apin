@@ -13,7 +13,7 @@
   },
   "arma11": {
     "r_grad": 2.7918,
-    "r_hvp": null,
+    "r_hvp": 6.4349,
     "r_hess": null,
     "median_density_us": 5.4934,
     "median_grad_us": 15.3363,
@@ -21,11 +21,12 @@
     "dim": 4,
     "stan_sha256": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8",
     "data_sha256": "42dae9f7ccca02a5e62f6e89e6e0ffcc15dee5d42638d7540147b0c8b88b8cab",
-    "bridgestan_key": "bs-arma11-a00fbc2d4ec83c61"
+    "bridgestan_key": "bs-arma11-a00fbc2d4ec83c61",
+    "median_hvp_us": 93.6328
   },
   "blr": {
     "r_grad": 2.7459,
-    "r_hvp": null,
+    "r_hvp": 2.7459,
     "r_hess": null,
     "median_density_us": 4.4144,
     "median_grad_us": 12.1218,
@@ -33,7 +34,8 @@
     "dim": 6,
     "stan_sha256": "e6407c4391ab11c0b59f17f3a04132df87aa69b7dae459e173036f16f9e8b161",
     "data_sha256": "d78239c2ff72fb578461d3ed4494f8c5d46e9089c61b4275d7c2f530452e3e9e",
-    "bridgestan_key": "bs-blr-6c3a87a309ce655e"
+    "bridgestan_key": "bs-blr-6c3a87a309ce655e",
+    "median_hvp_us": 32.0239
   },
   "bym2_offset_only": {
     "r_grad": 3.1549,
@@ -73,7 +75,7 @@
   },
   "eight_schools_centered": {
     "r_grad": 1.9056,
-    "r_hvp": null,
+    "r_hvp": 5.9807,
     "r_hess": null,
     "median_density_us": 4.3806,
     "median_grad_us": 8.3477,
@@ -81,11 +83,12 @@
     "dim": 10,
     "stan_sha256": "ccaf2d7beed22602f62f276cd4096194ab5de5b5c1d6bb2bae9a3655a3845c05",
     "data_sha256": "f06889e8cae3755c00a4a44f002d5fc3acf3263ff9ae8ffe5655b1907bcadd80",
-    "bridgestan_key": "bs-eight_schools_centered-04fa41c56448f818"
+    "bridgestan_key": "bs-eight_schools_centered-04fa41c56448f818",
+    "median_hvp_us": 74.3065
   },
   "eight_schools_noncentered": {
     "r_grad": 1.931,
-    "r_hvp": null,
+    "r_hvp": 1.931,
     "r_hess": null,
     "median_density_us": 4.3686,
     "median_grad_us": 8.4357,
@@ -93,11 +96,12 @@
     "dim": 10,
     "stan_sha256": "b28d5326b1936cce0014c98c2591d1ba5c1d21987ea5a5d0d9c074c6d6ce9253",
     "data_sha256": "f06889e8cae3755c00a4a44f002d5fc3acf3263ff9ae8ffe5655b1907bcadd80",
-    "bridgestan_key": "bs-eight_schools_noncentered-95e8636a57de2625"
+    "bridgestan_key": "bs-eight_schools_noncentered-95e8636a57de2625",
+    "median_hvp_us": 39.3463
   },
   "garch11": {
     "r_grad": 2.4509,
-    "r_hvp": null,
+    "r_hvp": 3.6096,
     "r_hess": null,
     "median_density_us": 11.7367,
     "median_grad_us": 28.7654,
@@ -105,11 +109,12 @@
     "dim": 4,
     "stan_sha256": "bbfe1929a9dbf6f5a4066f6099d90fc8c3e1bf1c65e1072b47af19534c60a679",
     "data_sha256": "6f5dd0d191c8f5f0dd655d1936a78dded65c41807d9c733e18d08a2fb0437ce0",
-    "bridgestan_key": "bs-garch11-aa6f62db17aa7123"
+    "bridgestan_key": "bs-garch11-aa6f62db17aa7123",
+    "median_hvp_us": 69.9998
   },
   "gp_regr": {
     "r_grad": 1.9601,
-    "r_hvp": null,
+    "r_hvp": 6.2445,
     "r_hess": null,
     "median_density_us": 6.9152,
     "median_grad_us": 13.5543,
@@ -117,7 +122,8 @@
     "dim": 3,
     "stan_sha256": "bfbba64339a06d6ca5e0619aa0e3bffee2865504ee00768dd999066182db9873",
     "data_sha256": "9094c25b7653ba5f347178b2614d697fd7b709d4ee16ca33112ffd6266936e12",
-    "bridgestan_key": "bs-gp_regr-1603b47594df227a"
+    "bridgestan_key": "bs-gp_regr-1603b47594df227a",
+    "median_hvp_us": 89.1623
   },
   "hier_2pl": {
     "r_grad": 1.8659,
@@ -157,7 +163,7 @@
   },
   "lotka_volterra": {
     "r_grad": 3.3503,
-    "r_hvp": null,
+    "r_hvp": 5.7057,
     "r_hess": null,
     "median_density_us": 27.1763,
     "median_grad_us": 91.0481,
@@ -165,11 +171,12 @@
     "dim": 8,
     "stan_sha256": "f1cb4dda6af07ea721d5a38c6cbe8e3b60f7d48294db0374f331dc9803fe4328",
     "data_sha256": "381934bf92c9f86e938da824fda8adcc0b5b43dd3c0eb62c0686006beea0893d",
-    "bridgestan_key": "bs-lotka_volterra-bf201d5abd468aa8"
+    "bridgestan_key": "bs-lotka_volterra-bf201d5abd468aa8",
+    "median_hvp_us": 427.24
   },
   "low_dim_gauss_mix": {
     "r_grad": 2.9955,
-    "r_hvp": null,
+    "r_hvp": 7.0586,
     "r_hess": null,
     "median_density_us": 64.2976,
     "median_grad_us": 192.6025,
@@ -177,7 +184,8 @@
     "dim": 5,
     "stan_sha256": "b94ee44ab73502a0053c4a52b7e9d582ca4f466994d7beef4a4e606ff8582344",
     "data_sha256": "9adb76f51fed5426f26090ce18c2bf732aef7695aadb57fa12e11efc5f0d9efb",
-    "bridgestan_key": "bs-low_dim_gauss_mix-81641531ad64da40"
+    "bridgestan_key": "bs-low_dim_gauss_mix-81641531ad64da40",
+    "median_hvp_us": 619.4101
   },
   "lsat_model": {
     "r_grad": 2.1323,

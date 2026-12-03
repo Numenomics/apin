@@ -3,8 +3,9 @@
     load_stan_target(name) -> StanTarget     SetupError on missing data, reference, cost or build
 
 A StanTarget hands the parent Counter a sampling adapter (`sampling_target()`) whose only
-methods are `param_unc_num()`, `log_density(theta, propto=False, jacobian=True)` and
-`log_density_gradient(theta, propto=False, jacobian=True)`. BridgeStan's own default is
+methods are `param_unc_num()`, `log_density(theta, propto=False, jacobian=True)`,
+`log_density_gradient(theta, propto=False, jacobian=True)` and
+`log_density_hessian_vector_product(theta, v, propto=False, jacobian=True)`. BridgeStan's own default is
 propto=True, so the adapter passes the flags explicitly; the Counter calls it with
 propto=False, jacobian=True (harness/logdensity.py, Counter.log_density).
 
@@ -35,7 +36,7 @@ DEFAULT_BUILD_DIR = ROOT / "build"
 
 
 class StanSamplingTarget:
-    """What the parent Counter sees: dimension, log density and gradient. Nothing else."""
+    """What the parent Counter sees: dimension, log density, gradient and Hessian-vector product."""
 
     __slots__ = ("_bs",)
 
@@ -51,6 +52,12 @@ class StanSamplingTarget:
     def log_density_gradient(self, theta, propto: bool = False, jacobian: bool = True):
         lp, g = self._bs.log_density_gradient(np.asarray(theta, dtype=np.float64), propto=propto, jacobian=jacobian)
         return float(lp), np.asarray(g, dtype=np.float64)
+
+    def log_density_hessian_vector_product(self, theta, v, propto: bool = False, jacobian: bool = True):
+        lp, hv = self._bs.log_density_hessian_vector_product(np.asarray(theta, dtype=np.float64),
+                                                             np.asarray(v, dtype=np.float64),
+                                                             propto=propto, jacobian=jacobian)
+        return float(lp), np.asarray(hv, dtype=np.float64)
 
 
 @dataclass

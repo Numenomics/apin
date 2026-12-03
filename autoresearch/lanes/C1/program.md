@@ -4,13 +4,33 @@ Lane C1 changes one seam: how the sampler adapts its metric and step size. The s
 only this function (and optionally `requires`):
 
 ```python
-requires = ["grad"]            # or [] for density-only adaptation
+requires = ["grad"]            # or [], ["grad", "hvp"], ["hvp"]; see "The oracle" below
 
 def adapt_metric(oracle, budget, rng):
-    # oracle.dim, oracle.log_density(theta), oracle.log_density_gradient(theta)
+    # oracle.dim, oracle.log_density(theta), oracle.log_density_gradient(theta), oracle.hvp(theta, v),
+    # oracle.log_density_batch(thetas), oracle.log_density_gradient_batch(thetas)
     # budget.max_draws, budget.max_evaluations (the adaptation share), budget.max_seconds
     return metric_tuning, x0
 ```
+
+**The oracle** (rulings R-003 and R-005). Every method below is billed by the parent, from the
+first call:
+
+| call | returns | cost per call |
+|---|---|---|
+| `oracle.log_density(theta)` | `lp` | 1 |
+| `oracle.log_density_gradient(theta)` | `(lp, grad)`, `grad` of shape `(dim,)` | `r_grad` |
+| `oracle.hvp(theta, v)` | `(lp, H v)`, `H` the Hessian of the log density | `r_hvp` |
+| `oracle.log_density_batch(thetas)` | `lps` of shape `(B,)` | `B` |
+| `oracle.log_density_gradient_batch(thetas)` | `(lps, grads)` of shapes `(B,)`, `(B, dim)` | `B * r_grad` |
+
+- `requires` declares what you use: `[]` (density only), `["grad"]` (the default), `["grad", "hvp"]`
+  or `["hvp"]` (HVP without gradients). A call you did not declare raises a capability error.
+  `oracle.hess` is unpriced and always refused.
+- `thetas` is a finite `(B, dim)` array, `1 <= B <= 16384` and at most 1 MiB. A batch is
+  evaluated row by row, so it costs exactly what `B` scalar calls cost and gives bit-identical
+  values; it only saves round trips to the parent. When the budget runs out in the middle of a
+  batch, the call raises at that row and the rows before it stay billed.
 
 `metric_tuning` is one of:
 

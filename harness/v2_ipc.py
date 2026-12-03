@@ -19,15 +19,30 @@ MAX_FRAME_BYTES. The parent checks the length before it reads the payload.
     DECLARE    child loads the submission, checks `approximate(oracle, budget, rng)`, reads
                `requires` (default ["grad"]) and sends TAG_HANDSHAKE_READY {"requires": [...]}.
     AUTHORIZE  parent rejects any oracle frame before READY (no target call is made) and a second
-               READY; validates `requires` ([] -> density_only, ["grad"] -> grad; nothing else in
-               Pass 1); builds the Counter; sends TAG_CMD_APPROXIMATE with exactly
+               READY; validates `requires` against ALLOWED_REQUIRES ([] -> density_only,
+               ["grad"] -> gradients, "hvp" adds Hessian-vector products; "hess" is unpriced and
+               refused); builds the Counter; sends TAG_CMD_APPROXIMATE with exactly
                (max_draws, max_evaluations, max_seconds, seed).
-    RUNNING    parent serves TAG_OP_DENSITY / TAG_OP_GRAD (TAG_ERR_CAP for a gradient under
-               density_only, and for HVP / Hessian calls in Pass 1). The child ends with
+    RUNNING    parent serves the oracle ops below (TAG_ERR_CAP for a gradient under density_only,
+               an HVP not declared in `requires`, and every Hessian call). The child ends with
                TAG_RESP_APPROX_BIN or TAG_RESP_ERR.
     DECODE     parent checks the `<III` header (n_draws, dim, has_log_weights) and the exact byte
                length before it decodes, normalizes the weights once, checks the sticky
                `counter.exceeded`, and prices the run with the parent's cost weights.
+
+Oracle ops (little-endian float64 payloads; d = dim, B = rows in a batch):
+
+    TAG_OP_DENSITY        theta (d)          -> TAG_VAL_DENSITY        lp (1)
+    TAG_OP_GRAD           theta (d)          -> TAG_VAL_GRAD           lp (1) + grad (d)
+    TAG_OP_HVP            theta (d) + v (d)  -> TAG_VAL_HVP            lp (1) + H v (d)
+    TAG_OP_DENSITY_BATCH  thetas (B * d)     -> TAG_VAL_DENSITY_BATCH  lps (B)
+    TAG_OP_GRAD_BATCH     thetas (B * d)     -> TAG_VAL_GRAD_BATCH     lps (B) + grads (B * d)
+
+A batch is billed exactly like B scalar calls: the parent evaluates it row by row through the
+same Counter methods, so every row is charged, checked against max_evaluations and the deadline,
+and recorded for C2 provenance. The first row that hits BudgetExceeded or CapabilityError ends
+the batch with that error frame (the rows before it stay billed; `counter.exceeded` is sticky).
+A batch has 1 <= B <= MAX_BATCH_ROWS finite rows and at most MAX_CONTROL_FRAME_BYTES of request.
 
 One absolute monotonic deadline (`time.monotonic() + budget.max_seconds`) covers the handshake,
 every partial socket read and write, the whole run and the response. A worker that is not done
@@ -69,10 +84,15 @@ TAG_OP_DENSITY = 10
 TAG_OP_GRAD = 11
 TAG_OP_HVP = 12
 TAG_OP_HESS = 13
-ORACLE_OPS = (TAG_OP_DENSITY, TAG_OP_GRAD, TAG_OP_HVP, TAG_OP_HESS)
+TAG_OP_DENSITY_BATCH = 14
+TAG_OP_GRAD_BATCH = 15
+ORACLE_OPS = (TAG_OP_DENSITY, TAG_OP_GRAD, TAG_OP_HVP, TAG_OP_HESS, TAG_OP_DENSITY_BATCH, TAG_OP_GRAD_BATCH)
 
 TAG_VAL_DENSITY = 20
 TAG_VAL_GRAD = 21
+TAG_VAL_HVP = 22
+TAG_VAL_DENSITY_BATCH = 24
+TAG_VAL_GRAD_BATCH = 25
 
 TAG_RESP_ERR = 31
 TAG_RESP_SETUP_ERR = 32
@@ -102,9 +122,12 @@ _APPROX_CMD = struct.Struct("<QQdQ")  # max_draws, max_evaluations, max_seconds,
 _APPROX_HDR = struct.Struct("<III")  # n_draws, dim, has_log_weights
 _F64 = np.dtype("<f8")
 
-# Capabilities a submission may declare in Pass 1, and what each means for the parent Counter.
-PASS1_REQUIRES = ("grad",)
+# Capabilities a submission may declare (each priced in models/costs.json: r_grad, r_hvp), and
+# every capability name the protocol knows. "hess" is known but unpriced, so it is refused.
+ALLOWED_REQUIRES = ("grad", "hvp")
 KNOWN_REQUIRES = ("grad", "hvp", "hess")
+# Rows in one batched oracle call. The request is also bounded by MAX_CONTROL_FRAME_BYTES.
+MAX_BATCH_ROWS = 16384
 REAP_GRACE_S = 0.5
 KILL_GRACE_S = 0.05
 
@@ -210,9 +233,11 @@ MAX_CONTROL_FRAME_BYTES = 1024 * 1024
 # directions, so a worker cannot send a state the parent would refuse to send back (the C2 step
 # loop echoes the chain), and a tree never asks for more than LANE_TREE_BYTES of memory per frame.
 LANE_TREE_BYTES = 16 * 1024 * 1024
+# A batched gradient reply carries B * (1 + d) values for a request of B * d (at most
+# MAX_CONTROL_FRAME_BYTES), so it is at most twice the control limit.
 _TAG_LIMITS = {TAG_RESP_APPROX_BIN: MAX_FRAME_BYTES, TAG_RESP_TREE: LANE_TREE_BYTES,
                TAG_CMD_C2_INIT: LANE_TREE_BYTES, TAG_CMD_C2_STEP: LANE_TREE_BYTES,
-               TAG_CMD_C3_LOAD: LANE_TREE_BYTES}
+               TAG_CMD_C3_LOAD: LANE_TREE_BYTES, TAG_VAL_GRAD_BATCH: 2 * MAX_CONTROL_FRAME_BYTES}
 
 
 def _recv_frame(sock: socket.socket, deadline: float | None, max_bytes: int = MAX_FRAME_BYTES) -> tuple[int, bytes]:
@@ -719,8 +744,10 @@ def snapshot_source(path: Path, dest_dir: Path) -> tuple[Path, str]:
     return dest, hashlib.sha256(raw).hexdigest()
 
 
-def authorize_requires(requires: Any, allowed: tuple[str, ...] = PASS1_REQUIRES) -> set[str]:
-    """Counter capabilities for a declared `requires`: [] -> {"density_only"}, ["grad"] -> set()."""
+def authorize_requires(requires: Any, allowed: tuple[str, ...] = ALLOWED_REQUIRES) -> set[str]:
+    """Counter capabilities for a declared `requires`: [] -> {"density_only"}, ["grad"] -> set(),
+    ["grad", "hvp"] -> {"hvp"}, ["hvp"] -> {"density_only", "hvp"}. A capability the Counter is
+    not given is refused at call time (TAG_ERR_CAP)."""
     from .logdensity import ContractError
 
     if not isinstance(requires, list) or not all(isinstance(x, str) for x in requires):
@@ -734,32 +761,97 @@ def authorize_requires(requires: Any, allowed: tuple[str, ...] = PASS1_REQUIRES)
     refused = sorted(req - set(allowed))
     if refused:
         raise ContractError(f"capability {refused[0]!r} is not permitted here (allowed: {list(allowed)})")
-    return set() if "grad" in req else {"density_only"}
+    caps = set() if "grad" in req else {"density_only"}
+    if "hvp" in req:
+        caps.add("hvp")
+    return caps
+
+
+def _batch_rows(payload: bytes, dim: int) -> np.ndarray:
+    """(B, dim) rows of a batched oracle request. ContractError for a malformed frame (the worker's
+    RemoteOracle never sends one); ValueError for non-finite rows (answered TAG_ERR_VALUE)."""
+    from .logdensity import ContractError
+
+    row = dim * 8
+    if row <= 0 or not payload or len(payload) % row:
+        raise ContractError(f"batched oracle call with {len(payload)} bytes; expected a positive multiple of {row}")
+    n = len(payload) // row
+    if n > MAX_BATCH_ROWS:
+        raise ContractError(f"batched oracle call with {n} rows; at most {MAX_BATCH_ROWS} are allowed")
+    rows = np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True).reshape(n, dim)
+    if not np.all(np.isfinite(rows)):
+        raise ValueError("every row of a batched oracle call must be finite")
+    return rows
+
+
+def _check_deadline(deadline: float) -> None:
+    from .logdensity import BudgetExceeded
+
+    # A native BridgeStan call cannot be interrupted by a socket timeout, so the deadline is
+    # rechecked right after every synchronous oracle call (and after every row of a batch).
+    if time.monotonic() >= deadline:
+        raise BudgetExceeded("wall-clock deadline exceeded")
 
 
 def _serve_op(sock: socket.socket, tag: int, payload: bytes, counter, dim: int, deadline: float, *,
               clear_seen: bool = True) -> None:
-    """Answer one oracle frame from `counter` (a Counter, or any object with its two methods).
+    """Answer one oracle frame from `counter` (a Counter, or any object with its scalar methods:
+    log_density, log_density_gradient and, for HVP, hvp). A batch is evaluated row by row through
+    those scalar methods, so it is billed, budgeted and recorded exactly like B scalar calls.
     `clear_seen=False` keeps the Counter's per-step record of evaluated points (lane C2 checks
     each transition's provenance against it; the caller resets it before every step)."""
     from .logdensity import BudgetExceeded, CapabilityError, ContractError
 
-    if len(payload) != dim * 8:
-        raise ContractError(f"oracle call with {len(payload)} bytes; expected {dim * 8}")
-    theta = np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True)
+    if tag in (TAG_OP_DENSITY, TAG_OP_GRAD, TAG_OP_HESS):
+        if len(payload) != dim * 8:
+            raise ContractError(f"oracle call with {len(payload)} bytes; expected {dim * 8}")
+    elif tag == TAG_OP_HVP:
+        if len(payload) != 2 * dim * 8:
+            raise ContractError(f"hvp call with {len(payload)} bytes; expected {2 * dim * 8}")
+    elif tag not in (TAG_OP_DENSITY_BATCH, TAG_OP_GRAD_BATCH):
+        raise ContractError(f"unknown oracle op {tag}")
     try:
         if tag == TAG_OP_DENSITY:
+            theta = np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True)
             lp = counter.log_density(theta)
             reply = (TAG_VAL_DENSITY, struct.pack("<d", float(lp)))
         elif tag == TAG_OP_GRAD:
+            theta = np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True)
             lp, g = counter.log_density_gradient(theta)
-            reply = (TAG_VAL_GRAD, struct.pack("<d", float(lp)) + np.ascontiguousarray(g, dtype=_F64).tobytes())
+            reply = (TAG_VAL_GRAD, struct.pack("<d", float(lp)) + _vec_bytes(g, dim, "gradient"))
+        elif tag == TAG_OP_HVP:
+            both = np.frombuffer(payload, dtype=_F64).astype(np.float64, copy=True)
+            hvp = getattr(counter, "hvp", None)
+            if hvp is None:
+                raise CapabilityError("oracle.hvp is not available here")
+            lp, hv = hvp(both[:dim], both[dim:])
+            reply = (TAG_VAL_HVP, struct.pack("<d", float(lp)) + _vec_bytes(hv, dim, "hvp"))
+        elif tag == TAG_OP_HESS:
+            reply = (TAG_ERR_CAP, b"oracle.hess is not priced and not available")
         else:
-            reply = (TAG_ERR_CAP, b"hvp and Hessian oracle calls are not available in Pass 1")
+            rows = _batch_rows(payload, dim)
+            lps = np.empty(rows.shape[0], dtype=_F64)
+            if tag == TAG_OP_DENSITY_BATCH:
+                for i, row in enumerate(rows):
+                    lps[i] = float(counter.log_density(row))
+                    _check_deadline(deadline)
+                reply = (TAG_VAL_DENSITY_BATCH, lps.tobytes())
+            else:
+                grads = np.empty(rows.shape, dtype=_F64)
+                for i, row in enumerate(rows):
+                    lp, g = counter.log_density_gradient(row)
+                    lps[i] = float(lp)
+                    grads[i] = np.frombuffer(_vec_bytes(g, dim, "gradient"), dtype=_F64)
+                    _check_deadline(deadline)
+                reply = (TAG_VAL_GRAD_BATCH, lps.tobytes() + grads.tobytes())
     except BudgetExceeded as exc:
+        if time.monotonic() >= deadline:  # past the run's deadline: the run ends here
+            raise
         reply = (TAG_ERR_BUDGET, str(exc).encode("utf-8"))
     except CapabilityError as exc:
         reply = (TAG_ERR_CAP, str(exc).encode("utf-8"))
+    except ContractError:
+        raise
     except ValueError as exc:
         reply = (TAG_ERR_VALUE, str(exc).encode("utf-8"))
     except Exception as exc:  # the target itself misbehaved; tell the worker, keep the count
@@ -769,11 +861,15 @@ def _serve_op(sock: socket.socket, tag: int, payload: bytes, counter, dim: int, 
         # does not use; without this the evaluator would keep every point of the run.
         if clear_seen and hasattr(counter, "step_seen"):
             counter.step_seen.clear()
-    # A native BridgeStan call cannot be interrupted by a socket timeout, so the deadline is
-    # rechecked right after every synchronous oracle call.
-    if time.monotonic() >= deadline:
-        raise BudgetExceeded("wall-clock deadline exceeded")
+    _check_deadline(deadline)
     send_frame(sock, reply[0], reply[1], deadline)
+
+
+def _vec_bytes(raw: Any, dim: int, what: str) -> bytes:
+    v = np.ascontiguousarray(np.asarray(raw, dtype=np.float64), dtype=_F64)
+    if v.shape != (dim,):
+        raise RuntimeError(f"the target returned a {what} of shape {v.shape}, expected ({dim},)")
+    return v.tobytes()
 
 
 def _handshake(sock: socket.socket, deadline: float, strict_sandbox: bool, confinement: dict, *,
@@ -939,7 +1035,7 @@ def _run_isolated(target: Any, submission_path: Path | str, budget: Any, *, seed
 
 def run_isolated_approximate(target: Any, submission_path: Path | str, budget: Any, *, seed: int,
                              cost_weights: dict[str, float] | None, strict_sandbox: bool = True,
-                             allowed_requires: tuple[str, ...] = PASS1_REQUIRES) -> IsolatedApproxResult:
+                             allowed_requires: tuple[str, ...] = ALLOWED_REQUIRES) -> IsolatedApproxResult:
     """Run `approximate(oracle, budget, rng)` from `submission_path` in a confined worker.
 
     `target` has `param_unc_num()`, `log_density(x, propto, jacobian)` and
@@ -986,7 +1082,7 @@ class LaneSession:
     whole process group; a survivor is a ContractError."""
 
     def __init__(self, mode: str, submission: Path | str, dim: int, *, deadline: float, strict_sandbox: bool = True,
-                 allowed_requires: tuple[str, ...] = PASS1_REQUIRES, after_candidate: bool = False):
+                 allowed_requires: tuple[str, ...] = ALLOWED_REQUIRES, after_candidate: bool = False):
         if mode not in LANE_MODES:
             raise ValueError(f"unknown lane worker mode {mode!r}")
         self.mode = mode
@@ -1117,47 +1213,89 @@ class RemoteCapabilityError(RuntimeError):
 
 
 class RemoteOracle:
-    """The worker's oracle: `dim` and four callables that forward to the parent's Counter."""
+    """The worker's oracle: `dim` and the callables that forward to the parent's Counter.
 
-    __slots__ = ("block_shape", "dim", "hess", "hvp", "log_density", "log_density_gradient")
+        log_density(theta) -> lp
+        log_density_gradient(theta) -> (lp, grad)
+        hvp(theta, v) -> (lp, H v)                         only with "hvp" in `requires`
+        log_density_batch(thetas) -> lps                   thetas (B, dim) -> (B,)
+        log_density_gradient_batch(thetas) -> (lps, grads) (B,) and (B, dim)
+        hess(theta)                                        always refused (unpriced)
+
+    A batch is billed as B calls of its scalar op; its rows must be finite."""
+
+    __slots__ = ("block_shape", "dim", "hess", "hvp", "log_density", "log_density_batch", "log_density_gradient",
+                 "log_density_gradient_batch")
 
     def __init__(self, sock: socket.socket, dim: int):
         d = int(dim)
 
-        def call(tag: int, theta) -> bytes:
+        def vec(theta, what: str) -> np.ndarray:
             x = np.ascontiguousarray(np.asarray(theta, dtype=np.float64), dtype=_F64)
             if x.shape != (d,):
-                raise ValueError(f"theta must have shape ({d},), got {x.shape}")
-            _send_frame(sock, tag, x.tobytes(), None)
-            rtag, payload = _recv_frame(sock, None)
-            msg = payload.decode("utf-8", errors="replace")
-            if rtag == TAG_ERR_BUDGET:
-                raise RemoteBudgetExceeded(msg)
-            if rtag == TAG_ERR_CAP:
-                raise RemoteCapabilityError(msg)
-            if rtag == TAG_ERR_VALUE:
-                raise ValueError(msg)
-            if rtag == TAG_ERR_RUNTIME:
-                raise RuntimeError(msg)
-            return payload
+                raise ValueError(f"{what} must have shape ({d},), got {x.shape}")
+            return x
+
+        def rows(thetas) -> np.ndarray:
+            x = np.ascontiguousarray(np.asarray(thetas, dtype=np.float64), dtype=_F64)
+            if x.ndim != 2 or x.shape[1] != d or x.shape[0] < 1:
+                raise ValueError(f"thetas must have shape (B >= 1, {d}), got {x.shape}")
+            if x.shape[0] > MAX_BATCH_ROWS or x.nbytes > MAX_CONTROL_FRAME_BYTES:
+                raise ValueError(f"a batch holds at most {MAX_BATCH_ROWS} rows and {MAX_CONTROL_FRAME_BYTES} bytes, "
+                                 f"got {x.shape[0]} rows")
+            if not np.all(np.isfinite(x)):
+                raise ValueError("every row of a batch must be finite")
+            return x
+
+        def call(tag: int, payload: bytes, expect: int, n_out: int) -> bytes:
+            _send_frame(sock, tag, payload, None)
+            rtag, out = _recv_frame(sock, None)
+            if rtag != expect:
+                msg = out.decode("utf-8", errors="replace")
+                if rtag == TAG_ERR_BUDGET:
+                    raise RemoteBudgetExceeded(msg)
+                if rtag == TAG_ERR_CAP:
+                    raise RemoteCapabilityError(msg)
+                if rtag == TAG_ERR_VALUE:
+                    raise ValueError(msg)
+                if rtag == TAG_ERR_RUNTIME:
+                    raise RuntimeError(msg)
+                raise RuntimeError(f"unexpected oracle reply tag {rtag}")
+            if len(out) != n_out * 8:
+                raise RuntimeError(f"oracle reply has {len(out)} bytes, expected {n_out * 8}")
+            return out
 
         def log_density(theta) -> float:
-            return struct.unpack("<d", call(TAG_OP_DENSITY, theta))[0]
+            return struct.unpack("<d", call(TAG_OP_DENSITY, vec(theta, "theta").tobytes(), TAG_VAL_DENSITY, 1))[0]
 
         def log_density_gradient(theta) -> tuple[float, np.ndarray]:
-            payload = call(TAG_OP_GRAD, theta)
-            return struct.unpack_from("<d", payload, 0)[0], np.frombuffer(payload, dtype=_F64, offset=8).copy()
+            out = call(TAG_OP_GRAD, vec(theta, "theta").tobytes(), TAG_VAL_GRAD, 1 + d)
+            return struct.unpack_from("<d", out, 0)[0], np.frombuffer(out, dtype=_F64, offset=8).copy()
 
-        def hvp(theta, v):
-            call(TAG_OP_HVP, theta)
-            raise RemoteCapabilityError("hvp is not available")
+        def hvp(theta, v) -> tuple[float, np.ndarray]:
+            payload = vec(theta, "theta").tobytes() + vec(v, "v").tobytes()
+            out = call(TAG_OP_HVP, payload, TAG_VAL_HVP, 1 + d)
+            return struct.unpack_from("<d", out, 0)[0], np.frombuffer(out, dtype=_F64, offset=8).copy()
+
+        def log_density_batch(thetas) -> np.ndarray:
+            x = rows(thetas)
+            return np.frombuffer(call(TAG_OP_DENSITY_BATCH, x.tobytes(), TAG_VAL_DENSITY_BATCH, x.shape[0]),
+                                 dtype=_F64).copy()
+
+        def log_density_gradient_batch(thetas) -> tuple[np.ndarray, np.ndarray]:
+            x = rows(thetas)
+            b = x.shape[0]
+            out = np.frombuffer(call(TAG_OP_GRAD_BATCH, x.tobytes(), TAG_VAL_GRAD_BATCH, b * (1 + d)), dtype=_F64)
+            return out[:b].copy(), out[b:].reshape(b, d).copy()
 
         def hess(theta):
-            call(TAG_OP_HESS, theta)
+            call(TAG_OP_HESS, vec(theta, "theta").tobytes(), -1, 0)
             raise RemoteCapabilityError("hess is not available")
 
         for k, v in (("dim", d), ("block_shape", None), ("log_density", log_density),
-                     ("log_density_gradient", log_density_gradient), ("hvp", hvp), ("hess", hess)):
+                     ("log_density_gradient", log_density_gradient), ("hvp", hvp), ("hess", hess),
+                     ("log_density_batch", log_density_batch),
+                     ("log_density_gradient_batch", log_density_gradient_batch)):
             object.__setattr__(self, k, v)
 
     def __setattr__(self, name, value):
