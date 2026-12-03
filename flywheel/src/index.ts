@@ -139,13 +139,14 @@ const STEP_BASE = 1.0;
 /**
  * The v2 release: the real-posterior gate a frontier step must have passed, the lanes and the
  * release-owned yardstick. `id`, `requiredModels` (`required` is its length), `algoLanes` and
- * `yardstick` must equal autoresearch/real_gate.json, and migration 0007 inlines them in
- * idx_nodes_eligible, its triggers and its BACKFILL block. A trial is a step only when an
+ * `yardstick` must equal autoresearch/real_gate.json, and the latest release migration (0008 for
+ * v2-real-sbc-v2; 0007 for v2-real-sbc-v1) inlines them in idx_nodes_eligible, its triggers and
+ * its BACKFILL block. A trial is a step only when an
  * independent verifier (or a maintainer) posted a verdict under this id on which every required
  * model passed (real_gate = id, real_stan_total = real_stan_passed = required, and
  * real_models_passed is exactly `requiredModels`), fresh-data SBC passed and, on C2, the
  * invariance gate passed. To bump the release, change it here, in real_gate.json and in a new
- * migration together (see 0007's header). `maxModels` bounds the real_stan_* counts.
+ * migration together (see 0007's header; 0008 is the worked example). `maxModels` bounds the real_stan_* counts.
  *   * algoLanes: the posterior-frontier lanes. Each has the active yardstick `yardstick`, set by
  *     the release, so its very first source-bearing trial can be leased by a verifier.
  *   * allLanes: the lanes that take new trials from contributors. S (engine and rewind) is never
@@ -153,14 +154,14 @@ const STEP_BASE = 1.0;
  *   * retiredLanes: the v1 lanes. Their trials stay as history; they never step and are never leased.
  */
 export const REAL_GATE = {
-  id: "v2-real-sbc-v1",
-  required: 4,
-  requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11"],
+  id: "v2-real-sbc-v2",
+  required: 5,
+  requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"],
   maxModels: 20,
   algoLanes: ["O", "C1", "C2", "C3"],
   allLanes: ["O", "C1", "C2", "C3", "S"],
   retiredLanes: ["A0", "A1", "A2", "A3", "A4", "S2", "S3"],
-  yardstick: "v2-real-sbc-v1",
+  yardstick: "v2-real-sbc-v2",
   invarianceLanes: ["C2"],
 } as const;
 const REAL_GATE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -889,7 +890,8 @@ const sqlIn = (xs: readonly string[]) => `(${sqlList(xs)})`;
  * replicated), not retracted or disputed, with a verdict under the current gate on which every
  * required model passed, fresh-data SBC passed and, on C2, invariance passed. `t` is a table alias
  * with its dot, or "" for the bare table. Must equal, term for term, the condition of
- * idx_nodes_eligible, the nodes_steps_dirty triggers and the BACKFILL block of migration 0007, or
+ * idx_nodes_eligible, the nodes_steps_dirty triggers and the BACKFILL block of the latest release
+ * migration (0008), or
  * the INDEXED BY clauses below fail.
  */
 /** The release's required models as the Worker stores a full pass: sorted JSON, no spaces. */
@@ -1052,7 +1054,7 @@ function stepSelfStmt(db: D1DatabaseLike, id: string): D1PreparedStatement {
 /**
  * Puts back each dirty lane's release yardstick (SQL_LANE_YARDSTICK) where it differs, and then
  * counts the lane's graded trials on it again (lane_stats.standard). Reads no row when no lane is
- * dirty. Must equal the first recompute statement of migration 0007's BACKFILL block.
+ * dirty. Must equal the first recompute statement of the BACKFILL block of migrations 0007 and 0008.
  */
 const SQL_SETTLE_YARDSTICK = `UPDATE lane_stats SET yardstick = r.yardstick,
   standard = (SELECT COUNT(*) FROM nodes AS g INDEXED BY idx_nodes_lane_graded WHERE g.lane = r.lane AND g.yardstick = r.yardstick)
@@ -1066,7 +1068,7 @@ WHERE lane_stats.lane = r.lane AND lane_stats.yardstick IS NOT r.yardstick`;
  * first step-eligible trial after it whose verified_speedup clears the bar. It reads
  * idx_nodes_eligible forward from the step, so the searches together read each step-eligible
  * trial of the lane about once. A marked trial the walk skipped is cleared. Reads no row when no
- * lane is dirty. Must equal the second recompute statement of migration 0007's BACKFILL block.
+ * lane is dirty. Must equal the second recompute statement of the BACKFILL block of migrations 0007 and 0008.
  */
 const SQL_SETTLE_STEPS = `UPDATE nodes SET frontier_step = 1 - frontier_step WHERE id IN (
   WITH RECURSIVE walk(lane, created_at, id, bar) AS (

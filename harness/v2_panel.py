@@ -32,8 +32,8 @@ import numpy as np
 
 from .v2_eval import ApproxBudget
 
-REQUIRED_MODELS = ("blr", "eight_schools_noncentered", "gp_regr", "garch11")
-REPORTED_MODELS = ("eight_schools_centered",)
+REQUIRED_MODELS = ("blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix")
+REPORTED_MODELS = ("eight_schools_centered", "lotka_volterra", "lsat_model")
 
 
 @dataclass(frozen=True)
@@ -98,6 +98,35 @@ def overlap(a: BudgetStratum, b: BudgetStratum) -> bool:
 CURVE = BudgetCurve(draws=(500, 1600), evaluations=(16_000, 52_000), seconds=(60.0, 120.0))
 LOW = BudgetStratum("low", 0.0, 0.65)
 HIGH = BudgetStratum("high", 0.35, 1.0)
+
+# Per-model curves of the official panel (real_gate.official_panel). A model not listed uses CURVE.
+# Measured with autoresearch/lanes/O/start.py (Stan NUTS) under the host lock, 2026-12-03, on the
+# 2-core host; parent-counted wall per oracle call includes the worker IPC:
+#   - blr: the variance bottleneck of docs/V2_CALIBRATION_REPORT.md (worst unit SD 58 vs 8-15 on
+#     the other required models), so twice the draws and evaluations of CURVE.
+#   - low_dim_gauss_mix (5D, N = 1000 mixture likelihood, about 2.6 ms per gradient call): at
+#     CURVE's top (1600 draws) NUTS stops at the draw cap after 21k gradients, ESS_eff 375, max
+#     error 0.052 SD in 56 s; more draws, and seconds for 100k gradients.
+#   - lotka_volterra (8D ODE, about 2.2 ms per gradient call): ESS_eff 44 per 49k gradients, max
+#     error 0.151 SD in 108 s at CURVE's top; reported only, on a curve that bounds its wall time.
+#   - lsat_model (1006D IRT, about 3.9 ms per gradient call): ESS_eff 62 per 50k gradients, max
+#     error 0.127 SD over 4060 functionals in 196 s; reported only, on a smaller, bounded curve.
+BLR_CURVE = BudgetCurve(draws=(1000, 3200), evaluations=(32_000, 104_000), seconds=(120.0, 240.0))
+GAUSS_MIX_CURVE = BudgetCurve(draws=(1600, 4000), evaluations=(40_000, 100_000), seconds=(240.0, 480.0))
+LOTKA_VOLTERRA_CURVE = BudgetCurve(draws=(1000, 1600), evaluations=(32_000, 52_000), seconds=(180.0, 300.0))
+LSAT_CURVE = BudgetCurve(draws=(800, 1200), evaluations=(20_000, 32_000), seconds=(180.0, 300.0))
+MODEL_CURVES: tuple[tuple[str, BudgetCurve], ...] = (
+    ("blr", BLR_CURVE),
+    ("low_dim_gauss_mix", GAUSS_MIX_CURVE),
+    ("lotka_volterra", LOTKA_VOLTERRA_CURVE),
+    ("lsat_model", LSAT_CURVE),
+)
+
+
+def official_model_curves(models) -> tuple[tuple[str, BudgetCurve], ...]:
+    """MODEL_CURVES restricted to `models` (in MODEL_CURVES order), for a panel of those models."""
+    keep = set(models)
+    return tuple((m, c) for m, c in MODEL_CURVES if m in keep)
 
 
 @dataclass(frozen=True)

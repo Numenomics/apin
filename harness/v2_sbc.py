@@ -5,10 +5,13 @@ The submission approximates p(theta | y) in a confined worker (`v2_ipc.run_isola
 strict sandbox, parent-owned Counter, synthetic cost weights). If the approximation is the
 posterior, the rank of q(theta*) among q(draws) is uniform for every test quantity q.
 
-Three families, each with a randomized size and design per dataset:
+Five families, each with a randomized size and design per dataset:
   - CorrelatedLogisticSBC: logistic regression, dim in [4, 10], n_obs in [40, 100], correlated X.
   - HierarchicalFunnelSBC: centered hierarchical normal, (mu, log_tau, theta_1..J), J in [5, 10].
   - StudentTRegressionSBC: heavy-tailed Student-t regression, (beta_1..p, log_sigma), nu in [2.5, 5].
+  - HighDimLogisticSBC: logistic regression, dim in [24, 40], n_obs in [2 dim, 4 dim], rho in [0.5, 0.9].
+  - BimodalMixtureSBC: two-component location-mixture prior on theta_0 with weak data on it, so the
+    posterior is an exact, moderately separated two-mode Gaussian mixture (dim in [3, 6]).
 
 Test quantities (Modrak et al. 2023): `log_lik` = log p(y | theta) and `log_joint` = log p(theta, y)
 depend on the data, so a method that ignores the data (draws from the prior) fails on them even
@@ -276,10 +279,84 @@ class StudentTRegressionSBC(SBCTargetInstance):
         return out
 
 
+class HighDimLogisticSBC(CorrelatedLogisticSBC):
+    """Logistic regression in dim in [24, 40] with n_obs in [2 dim, 4 dim] and a strongly correlated
+    design (rho in [0.5, 0.9]); beta ~ N(0, I). Where the data dominate the prior the posterior is
+    correlated, so diagonal preconditioning, unadjusted integrators and particle methods whose
+    spread shrinks with dimension (SVGD) are checked at a dimension the small families never reach."""
+
+    family = "high_dim_logistic"
+
+    def __init__(self, rng: np.random.Generator, name: str):
+        d = int(rng.integers(24, 41))
+        n = int(rng.integers(2 * d, 4 * d + 1))
+        rho = float(rng.uniform(0.5, 0.9))
+        idx = np.arange(d)
+        chol = np.linalg.cholesky(rho ** np.abs(idx[:, None] - idx[None, :]))
+        self.X = (rng.standard_normal((n, d)) @ chol.T) * (2.0 / math.sqrt(d))
+        beta = rng.standard_normal(d)
+        eta = self.X @ beta
+        self.y = (rng.uniform(size=n) < 1.0 / (1.0 + np.exp(-eta))).astype(np.float64)
+        SBCTargetInstance.__init__(self, name, d, beta, {"dim": d, "n_obs": n, "rho": rho})
+
+
+def _log_cosh(x: np.ndarray) -> np.ndarray:
+    ax = np.abs(x)
+    return ax + np.log1p(np.exp(-2.0 * ax)) - math.log(2.0)
+
+
+class BimodalMixtureSBC(SBCTargetInstance):
+    """theta = (theta_0, beta_1..p), p in [2, 5]. Prior: theta_0 ~ 0.5 N(-a, 1) + 0.5 N(a, 1) with
+    known a ~ U(1.8, 2.3), beta ~ N(0, I). Data: y_i = w z_i theta_0 + x_i beta + sigma eps_i with
+    known sigma ~ U(0.6, 1.2), z_i ~ N(0, 1), correlated x_i, and w set so the data carry only
+    kappa ~ U(0.05, 0.2) units of precision about theta_0. The posterior is an exact two-component
+    Gaussian mixture (conjugate per component) whose modes sit about 2a / (1 + kappa) apart along
+    theta_0 with a barrier of roughly 0.9 to 1.9 nats: a well-tuned sampler crosses it, while a
+    single-mode method (Laplace, mean-field VI, an IS proposal at one mode) misses the other mode
+    whenever it holds real mass, and the ranks of coord0 / radius show it."""
+
+    family = "bimodal_mixture"
+
+    def __init__(self, rng: np.random.Generator, name: str):
+        p = int(rng.integers(2, 6))
+        n = int(rng.integers(20, 41))
+        self.a = float(rng.uniform(1.8, 2.3))
+        self.sigma = float(rng.uniform(0.6, 1.2))
+        kappa = float(rng.uniform(0.05, 0.2))
+        z = rng.standard_normal(n)
+        z *= math.sqrt(kappa * self.sigma ** 2 / float(np.sum(z * z)))
+        self.X = np.column_stack([z, _correlated_design(rng, n, p, 1.0)])
+        sign = 1.0 if rng.uniform() < 0.5 else -1.0
+        t0 = rng.normal(sign * self.a, 1.0)
+        beta = rng.standard_normal(p)
+        theta = np.concatenate([[t0], beta])
+        self.y = self.X @ theta + self.sigma * rng.standard_normal(n)
+        super().__init__(name, p + 1, theta, {"dim": p + 1, "n_obs": n, "a": self.a, "kappa": kappa})
+
+    def log_likelihood(self, theta):
+        r = (self.y[None, :] - theta @ self.X.T) / self.sigma
+        n = len(self.y)
+        return -0.5 * np.sum(r * r, axis=1) - n * (math.log(self.sigma) + 0.5 * _LOG2PI)
+
+    def log_prior(self, theta):
+        t0, beta = theta[:, 0], theta[:, 1:]
+        lp0 = -0.5 * (t0 * t0 + self.a ** 2) + _log_cosh(self.a * t0) - 0.5 * _LOG2PI
+        return lp0 - 0.5 * np.sum(beta * beta, axis=1) - 0.5 * beta.shape[1] * _LOG2PI
+
+    def _grad(self, x):
+        r = (self.y - self.X @ x) / self.sigma ** 2
+        g = self.X.T @ r
+        g[0] += -x[0] + self.a * math.tanh(self.a * x[0])
+        g[1:] -= x[1:]
+        return g
+
+
 FAMILIES: dict[str, type[SBCTargetInstance]] = {
     CorrelatedLogisticSBC.family: CorrelatedLogisticSBC,
     HierarchicalFunnelSBC.family: HierarchicalFunnelSBC,
     StudentTRegressionSBC.family: StudentTRegressionSBC,
+    HighDimLogisticSBC.family: HighDimLogisticSBC,
+    BimodalMixtureSBC.family: BimodalMixtureSBC,
 }
 
 

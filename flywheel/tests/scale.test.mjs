@@ -27,7 +27,7 @@ const MIGRATIONS = fs
   .map((f) => fs.readFileSync(path.resolve(here, "../migrations", f), "utf8"));
 /** Trials below are inserted straight into SQLite, as seed.sql does, so they need 0006's flag backfill. */
 const BACKFILL = fs
-  .readFileSync(path.resolve(here, "../migrations/0007_v2_lanes.sql"), "utf8")
+  .readFileSync(path.resolve(here, "../migrations/0008_release_v2_real_sbc_v2.sql"), "utf8")
   .split("-- BACKFILL BEGIN")[1]
   .split("-- BACKFILL END")[0];
 

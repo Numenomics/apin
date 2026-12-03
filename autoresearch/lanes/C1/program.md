@@ -58,7 +58,7 @@ unconstrained space. Defining `approximate`, `adapt`, `transition`, `init_kernel
    counter, with Track O's budget-safe schedule (no draw is padded and no trajectory is cut).
 
 The draws are scored exactly like Track O's: the same real-posterior panel, the same functionals
-and the same data-dependent 3-family SBC.
+and the same data-dependent 5-family SBC.
 
 ## Starting code
 
@@ -85,7 +85,8 @@ verdict).
 runs the same diagnostic with your choice of models and replicates.
 
 `eval` runs the official panel of `autoresearch/real_gate.json` (blr, eight_schools_noncentered,
-gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each), fresh-data SBC
+gp_regr, garch11 and low_dim_gauss_mix required; eight_schools_centered, lotka_volterra and
+lsat_model reported; 3 replicates each), fresh-data SBC
 and the paired comparison with this lane's `start.py` on the same panel. Only outcome `passed`
 has a speed-up: every required model passed the 0.1-SD bench gate at this budget, SBC passed
 and no required model is under 0.5x of the starting code. A gain under 20% is noise. `--models`,

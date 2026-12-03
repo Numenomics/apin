@@ -59,7 +59,7 @@ def check_deployment(base_url: str, *, gate: dict | None = None, fetcher=_fetch_
     if health.get("real_gate") != want_id:
         problems.append(
             f"/api/health real_gate={health.get('real_gate')!r}, expected {want_id!r} "
-            "(Worker deploy or migration 0007_v2_lanes.sql is stale)"
+            "(Worker deploy or migration 0007_v2_lanes.sql / 0008_release_v2_real_sbc_v2.sql is stale)"
         )
     if health.get("real_gate_required") != want_req:
         problems.append(f"/api/health real_gate_required={health.get('real_gate_required')!r}, expected {want_req}")
@@ -110,7 +110,7 @@ def check_deployment(base_url: str, *, gate: dict | None = None, fetcher=_fetch_
         if chart.get("yardstick") != want_yardstick or chart.get("posterior_frontier") is not True:
             problems.append(f"/api/lanes/{lane}/chart yardstick={chart.get('yardstick')!r}, "
                             f"posterior_frontier={chart.get('posterior_frontier')!r}; expected {want_yardstick!r}, True "
-                            "(migration 0007_v2_lanes.sql missing or its lane_stats seed lost)")
+                            "(migration 0007_v2_lanes.sql or 0008_release_v2_real_sbc_v2.sql missing, or its lane_stats seed lost)")
 
     try:
         jt = fetcher(f"{base}/join.txt")

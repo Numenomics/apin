@@ -626,7 +626,7 @@ def test_controls_are_self_contained():
 
 
 @pytest.mark.slow
-def test_stan_nuts_passes_three_family_sbc():
+def test_stan_nuts_passes_five_family_sbc():
     rep = v2_sbc.run_sbc(O_START, n_per_family=12)
     assert rep.passed, rep.reason
     assert set(rep.families) == set(v2_sbc.FAMILIES)

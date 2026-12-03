@@ -493,7 +493,7 @@ def test_verify_next_promotes_with_every_verifier_owned_field(tmp_path, monkeypa
     assert posted["source_sha256"] == posted["expected_sha"]
     assert posted["verified_speedup"] == pytest.approx(2.0) and posted["eval_digest"] == FAKE_DIGEST
     assert posted["panel_version"] == gate["id"] and posted["real_gate"] == gate["id"]
-    assert posted["real_stan_passed"] == posted["real_stan_total"] == 4
+    assert posted["real_stan_passed"] == posted["real_stan_total"] == len(gate["required"])
     assert posted["real_models_passed"] == sorted(gate["required"])
     assert posted["sbc_passed"] is True and posted["invariance_passed"] is True
     assert posted["metrics"]["outcome"] == "passed" and posted["metrics"]["claimed_speedup"] == 1.7

@@ -192,3 +192,35 @@ prior_only.py mean rank u per family (data-dependent quantities pile near 1; coo
   1. `blr` is the single variance bottleneck (`worst_unit_sd = 58.03` vs. `8.29–15.09` on `gp_regr`/`eight_schools_noncentered`/`garch11`) and requires a dedicated higher per-model budget curve.
   2. Raw `ESS_eff / cost >= 1.20×` alone has ~15% null false-promotion rate even at `R = 12`, whereas the **paired bootstrap 95% CI excluding 1.0** had `0/4` false promotions — supporting paired-CI gating alongside `1.20×`.
   3. Data-dependent SBC (`log_lik`, `log_joint`) rejected `prior_only.py` on 3/3 families (`p_adj = 1.3e-11`) where coordinate-only SBC had `p_adj = 1.0`, while `laplace_is.py` beat diagonal NUTS by 778× on `blr` and was rejected on `hierarchical_funnel` via `CollapsedWeights` (`Kish ESS = 2.7 < 16`).
+
+## Addendum (2026-12-03): release v2-real-sbc-v2, a broader panel and SBC suite
+
+Measured with `autoresearch/lanes/O/start.py` (Stan NUTS port) under the host FIFO lock on the 2-core host. Wall times include the worker IPC: one oracle call costs about 2.2-3.9 ms end to end on these models.
+
+Diagnostic, 1 replicate at the top of the shared curve (1600 draws, 52k evaluations):
+
+| model | BridgeStan build | candidate wall | gradients | ESS_eff | max error |
+|---|---|---|---|---|---|
+| low_dim_gauss_mix (5D) | 103 s | 56 s | 21k (draw cap) | 375 | 0.052 SD |
+| lotka_volterra (8D ODE) | 168 s | 108 s | 49k | 44 | 0.151 SD |
+| lsat_model (1006D IRT, 4060 functionals) | 113 s | 196 s | 50k | 62 | 0.127 SD |
+
+Gated, 3 replicates on the per-model curves of `harness/v2_panel.py` (`MODEL_CURVES`):
+
+| model | curve (draws / evaluations / seconds) | per-rep max error | per-rep wall | status |
+|---|---|---|---|---|
+| low_dim_gauss_mix | 1600-4000 / 40k-100k / 240-480 s | 0.080, 0.069, 0.101 SD | 52, 102, 48 s | unproven (upper 0.41 SD on sigma.1:square) |
+| blr | 1000-3200 / 32k-104k / 120-240 s | 0.088, 0.075, 0.101 SD | 41, 51, 44 s | unproven (upper 0.42 SD on proj.5:square) |
+| eight_schools_centered | shared curve | 0.37, 0.55, 0.41 SD | 10-13 s | failed_bias (tau:below_q05, mean -0.23 SD) |
+
+Placement: low_dim_gauss_mix is required: on its curve Stan NUTS matches blr's per-replicate error and costs about 1.4x blr's wall time per replicate. eight_schools_centered stays reported (a real funnel bias of the reference sampler). lotka_volterra and lsat_model are reported: their ESS_eff per gradient is 14-20x lower than low_dim_gauss_mix's, so only matching its ESS_eff per replicate (which is itself not enough to pass at 3 replicates) would take 300k-420k gradients, 15-20 min per replicate. Their curves bound their wall time instead (lotka_volterra 32k-52k evaluations, 180-300 s; lsat_model 20k-32k evaluations, 180-300 s).
+
+Gate resolution at 3 replicates: with `ALPHA_RIGHT = 0.005` the right bound uses t(0.995, 2) = 9.92, so a model whose per-replicate errors sit near 0.07-0.10 SD (blr, low_dim_gauss_mix) has an upper bound near 0.4 SD and is `unproven` even for the reference sampler at these budgets. This was already true under v2-real-sbc-v1 (section 2: P(pass) 0.00 for every required model at R = 3). It is a calibration question for the gate (reps or budget), separate from the choice of panel models.
+
+SBC, 24 data sets per family, family-wise alpha 0.01 (Holm), the two new families only:
+
+| submission | high_dim_logistic (dim 24-40) | bimodal_mixture (dim 3-6) | verdict |
+|---|---|---|---|
+| start.py (NUTS) | all p_adj = 1.0 | all p_adj = 1.0 | passed (212 s) |
+| prior_only.py | log_lik / log_joint mean u 1.00, p_adj 1.3e-49 | log_lik mean u 0.99; radius and coord_var also rejected | failed |
+| laplace_is.py | passed (min Kish ESS 62) | CollapsedWeights on dataset 7 (Kish ESS 4.6 < 16) | failed |

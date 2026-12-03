@@ -1,12 +1,33 @@
 {
-  "id": "v2-real-sbc-v1",
-  "required": ["blr", "eight_schools_noncentered", "gp_regr", "garch11"],
-  "reported": ["eight_schools_centered"],
+  "id": "v2-real-sbc-v2",
+  "required": [
+    "blr",
+    "eight_schools_noncentered",
+    "gp_regr",
+    "garch11",
+    "low_dim_gauss_mix"
+  ],
+  "reported": [
+    "eight_schools_centered",
+    "lotka_volterra",
+    "lsat_model"
+  ],
   "reps": 3,
-  "yardstick": "v2-real-sbc-v1",
-  "lanes": ["O", "C1", "C2", "C3", "S"],
-  "algo_lanes": ["O", "C1", "C2", "C3"],
+  "yardstick": "v2-real-sbc-v2",
+  "lanes": [
+    "O",
+    "C1",
+    "C2",
+    "C3",
+    "S"
+  ],
+  "algo_lanes": [
+    "O",
+    "C1",
+    "C2",
+    "C3"
+  ],
   "sbc_required": true,
   "c2_invariance_required": true,
-  "reference": "Release v2-real-sbc-v1 (V2 rebuild, Pass 4A). Required: the models on which the Stan NUTS reference passed the 0.1-SD bench gate at the step 8 budget (3 reps, manifest budgets), measured 2026-11-28; eight_schools_centered is run and reported, not required. A trial on a posterior lane (O, C1, C2, C3) is a frontier step only when an independent verifier posts verified_speedup with every required model passed, fresh-data SBC passed and, on C2, exact-draw invariance passed, under this id. The first step must reach 1.20x Stan NUTS (bar 1.0). To change the set, re-measure the reference on the candidate models, then bump id here, REAL_GATE in flywheel/src/index.ts and the BACKFILL block in a new Flywheel migration together."
+  "reference": "Release v2-real-sbc-v2 (broader panel and SBC, 2026-12-03), replacing v2-real-sbc-v1 (Pass 4A, measured 2026-11-28). Required: blr, eight_schools_noncentered, gp_regr and garch11 (v1's required models, on which the Stan NUTS reference passed the 0.1-SD bench gate at the step 8 budget, 3 reps, manifest budgets) plus low_dim_gauss_mix (5D mixture likelihood): measured 2026-12-03 with autoresearch/lanes/O/start.py on its per-model curve (harness/v2_panel.py MODEL_CURVES), 3 gated reps, it behaves like blr on its doubled curve (per-rep max error 0.07-0.10 SD on both; 47-102 s per rep against 41-51 s). Reported, not required: eight_schools_centered (centered funnel; Stan NUTS failed_bias on tau:below_q05, mean error -0.23 SD), lotka_volterra (8D stiff ODE; ESS_eff 44 per 49k gradients, max error 0.15 SD in 108 s per rep) and lsat_model (1006D IRT; ESS_eff 62 per 50k gradients, max error 0.13 SD over 4060 functionals in 196 s per rep). Fresh-data SBC adds the high_dim_logistic (dim 24-40) and bimodal_mixture families (harness/v2_sbc.py). A trial on a posterior lane (O, C1, C2, C3) is a frontier step only when an independent verifier posts verified_speedup with every required model passed, fresh-data SBC passed and, on C2, exact-draw invariance passed, under this id. The first step must reach 1.20x Stan NUTS (bar 1.0). To change the set, re-measure the reference on the candidate models, then bump id here, REAL_GATE in flywheel/src/index.ts and the BACKFILL block in a new Flywheel migration together (0008 is the latest)."
 }

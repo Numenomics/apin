@@ -23,7 +23,7 @@ Each task's `instruction.md` tells the agent how to measure (`apin autoresearch 
 
 ## Scoring
 
-The verifier, `harbor/verify.py optimize --lane <LANE>`, runs the official v2 evaluation on the release panel (`autoresearch/real_gate.json`: blr, eight_schools_noncentered, gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each, 24 SBC data sets per family) at the hidden panel seed `HIDDEN_PANEL_SEED` in `harbor/verify.py`:
+The verifier, `harbor/verify.py optimize --lane <LANE>`, runs the official v2 evaluation on the release panel (`autoresearch/real_gate.json`: blr, eight_schools_noncentered, gp_regr, garch11 and low_dim_gauss_mix required, eight_schools_centered, lotka_volterra and lsat_model reported, 3 replicates each, 24 SBC data sets per family) at the hidden panel seed `HIDDEN_PANEL_SEED` in `harbor/verify.py`:
 
 1. The candidate runs the gated evaluation: every panel model in confined workers against its reference posterior, fresh-data SBC and, on C2, the invariance gate. Its outcome is `passed`, `failed_bias`, `unproven`, `sbc_failed`, `kernel_failed` or `invalid` (BENCH.md, "v2: how the lanes and the benchmark are scored").
 2. Only a candidate that passed is compared. Its paired ESS_eff-per-cost speed-up is computed against three denominators scored the same way on the same panel:

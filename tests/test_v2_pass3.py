@@ -568,7 +568,7 @@ def test_c3_abi_forbids_other_seams(tmp_path):
 def test_component_lane_runs_the_same_sbc_datasets(lane):
     rep = v2_sbc.run_sbc(_start(lane), n_per_family=3, budget=SMALL_SBC, lane=lane)
     assert rep.failure is None, rep.reason
-    assert rep.lane == lane and rep.n_tests == 3 * len(v2_sbc.QUANTITIES) * 2
+    assert rep.lane == lane and rep.n_tests == len(v2_sbc.FAMILIES) * len(v2_sbc.QUANTITIES) * 2
     assert all(f["n_completed"] == 3 for f in rep.families.values())
 
 

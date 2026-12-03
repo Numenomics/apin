@@ -113,7 +113,8 @@ def valid_label(label: str) -> bool:
 def official_panel(gate: dict | None = None, *, panel_seed: int | None = None, models: list[str] | None = None,
                    reps: int | None = None, sbc_datasets_per_family: int | None = None):
     """The release's PanelSpec: panel_version = the gate id, the gate's required and reported
-    models and reps, budgets and strata from harness/v2_panel.py. `panel_seed` overrides the public
+    models and reps, budgets, strata and per-model budget curves (v2_panel.MODEL_CURVES) from
+    harness/v2_panel.py. `panel_seed` overrides the public
     seed (the Harbor verifier's hidden seed); `models` / `reps` make a partial panel (never a
     frontier: `summarize` marks it partial)."""
     from . import v2_panel
@@ -131,6 +132,7 @@ def official_panel(gate: dict | None = None, *, panel_seed: int | None = None, m
         panel_seed=int(gate.get("panel_seed", DEFAULT_PANEL_SEED) if panel_seed is None else panel_seed),
         required_models=tuple(required), reported_models=tuple(reported),
         reps=int(gate["reps"] if reps is None else reps),
+        model_curves=v2_panel.official_model_curves(required + reported),
         sbc_datasets_per_family=int(sbc_datasets_per_family or gate.get("sbc_datasets_per_family",
                                                                          DEFAULT_SBC_DATASETS)))
 

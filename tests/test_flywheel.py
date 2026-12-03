@@ -364,6 +364,7 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
     # Lane S and the retired lane A1 never have steps.
     gate = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())
     y, gid, models = gate["yardstick"], gate["id"], json.dumps(sorted(gate["required"]), separators=(",", ":"))
+    n = len(gate["required"])
     rows = [
         ("O:r:T1", "O", 1.0, y, "2026-01-01T00:01:00Z", gid, 1),
         ("O:r:T2", "O", 1.2, y, "2026-01-01T00:02:00Z", gid, 1),
@@ -379,7 +380,7 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
     conn.executemany(
         "INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, yardstick, created_at, real_gate, real_stan_passed,"
         " real_stan_total, real_models_passed, sbc_passed, state, real_gate_by, eval_digest, panel_version)"
-        f" VALUES (?, ?, 'r', 'keep', ?, ?, ?, ?, 4, 4, '{models}', ?, 'replicated', 'verifier', 'v2fp-0', 'v2-panel-1')",
+        f" VALUES (?, ?, 'r', 'keep', ?, ?, ?, ?, {n}, {n}, '{models}', ?, 'replicated', 'verifier', 'v2fp-0', 'v2-panel-1')",
         rows,
     )
     assert conn.execute("SELECT SUM(frontier_step) FROM nodes").fetchone() == (0,)
