@@ -16,18 +16,18 @@ const MIGRATIONS_SQL = fs
   .filter((f) => f.endsWith(".sql"))
   .sort()
   .map((f) => fs.readFileSync(path.join(MIGRATIONS_DIR, f), "utf8"));
-/** The flag backfill of the latest release migration (0008, release v2-real-sbc-v2), for trials written straight into SQLite (as seed.sql does). */
+/** The flag backfill of the latest release migration (0009, release v2-real-sbc-v3), for trials written straight into SQLite (as seed.sql does). */
 const BACKFILL_SQL = fs
-  .readFileSync(path.join(MIGRATIONS_DIR, "0008_release_v2_real_sbc_v2.sql"), "utf8")
+  .readFileSync(path.join(MIGRATIONS_DIR, "0009_release_v2_real_sbc_v3.sql"), "utf8")
   .split("-- BACKFILL BEGIN")[1]
   .split("-- BACKFILL END")[0];
 /**
  * A passing verdict under the current release, as a verifier or a maintainer posts it: every
- * required model, SBC and invariance. verified_speedup comes with it separately.
+ * required model, SBC, invariance and paired bootstrap ci_low > 1.0. verified_speedup comes with it separately.
  */
 const GATE_PASS = {
   real_gate: REAL_GATE.id, real_stan_passed: REAL_GATE.required, real_stan_total: REAL_GATE.required, real_models_passed: [...REAL_GATE.requiredModels],
-  sbc_passed: true, invariance_passed: true, eval_digest: "v2fp-0123456789abcdef", panel_version: "v2-panel-1",
+  sbc_passed: true, invariance_passed: true, verified_ci_low: 1.15, eval_digest: "v2fp-0123456789abcdef", panel_version: "v2-panel-1",
 };
 /** The release's yardstick: the active yardstick of every posterior-frontier lane. */
 const Y = REAL_GATE.yardstick;
@@ -35,10 +35,10 @@ const Y = REAL_GATE.yardstick;
 const PASS_VERDICT = { verified_speedup: 1.5, ...GATE_PASS };
 /** The release fields of GET /api/health. */
 const V2_HEALTH = {
-  real_gate: "v2-real-sbc-v2",
+  real_gate: "v2-real-sbc-v3",
   real_gate_required: 5,
   real_gate_models: ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"],
-  yardstick: "v2-real-sbc-v2",
+  yardstick: "v2-real-sbc-v3",
   step_margin: 1.2,
   step_base: 1,
   verifier_owned_scoring: true,
@@ -1507,14 +1507,14 @@ describe("verification queue", () => {
 const TRIAL_COLUMNS = [
   "id", "parent_id", "lane", "run_id", "trial_id", "agent_model", "author", "author_tier", "title", "hypothesis",
   "decision", "soft_min_eff", "claimed_speedup", "verified_speedup", "yardstick", "real_stan_passed", "real_stan_total", "real_gate",
-  "real_models_passed", "sbc_passed", "invariance_passed", "real_gate_by", "eval_digest", "panel_version", "verified", "state", "codex_refs",
+  "real_models_passed", "sbc_passed", "invariance_passed", "verified_ci_low", "real_gate_by", "eval_digest", "panel_version", "verified", "state", "codex_refs",
   "metrics_json", "dims", "created_at",
 ];
 
 /** The stored form of GATE_PASS, for rows written straight into SQLite. */
 const GATE_PASS_ROW = {
   real_gate: REAL_GATE.id, real_stan_passed: REAL_GATE.required, real_stan_total: REAL_GATE.required,
-  real_models_passed: JSON.stringify([...REAL_GATE.requiredModels].sort()), sbc_passed: 1, invariance_passed: 1, real_gate_by: "verifier",
+  real_models_passed: JSON.stringify([...REAL_GATE.requiredModels].sort()), sbc_passed: 1, invariance_passed: 1, verified_ci_low: 1.15, real_gate_by: "verifier",
   eval_digest: GATE_PASS.eval_digest, panel_version: GATE_PASS.panel_version,
 };
 
@@ -1550,7 +1550,8 @@ const ts = (i) => new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
 /** Stores a passing verdict on trials an author posted (as a verifier would) and recomputes the flags. */
 function passGate(sqlite, ids) {
   const stmt = sqlite.prepare(
-    `UPDATE nodes SET state = 'replicated', verified_speedup = coalesce(verified_speedup, claimed_speedup, 1.5), real_gate = ?,
+    `UPDATE nodes SET state = 'replicated', verified_speedup = coalesce(verified_speedup, claimed_speedup, 1.5),
+       verified_ci_low = coalesce(verified_ci_low, 1.15), real_gate = ?,
        real_stan_passed = ${REAL_GATE.required}, real_stan_total = ${REAL_GATE.required}, real_models_passed = ?, sbc_passed = 1, invariance_passed = 1, real_gate_by = 'verifier',
        eval_digest = 'v2fp-0123456789abcdef', panel_version = 'v2-panel-1'
      WHERE id = ?`
@@ -2292,11 +2293,12 @@ describe("v2 flywheel: verifier-owned frontier (migration 0007)", () => {
   const MODELS = [...REAL_GATE.requiredModels];
   const byPosition = (a, b) =>
     a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  const ROW = "id, lane, created_at, verified_speedup, yardstick, verified, state, real_gate, real_stan_passed, real_stan_total, sbc_passed, invariance_passed, eval_digest, panel_version, real_models_passed";
+  const ROW = "id, lane, created_at, verified_speedup, verified_ci_low, yardstick, verified, state, real_gate, real_stan_passed, real_stan_total, sbc_passed, invariance_passed, eval_digest, panel_version, real_models_passed";
   /** The step rule, independent of the Worker and the migration (sqlStepEligible). */
   const stepEligible = (r) =>
     ALGO.has(r.lane) && r.yardstick === Y && !["retracted", "disputed"].includes(r.state) && (r.verified === 1 || r.state === "replicated")
     && r.verified_speedup !== null && r.verified_speedup > 0
+    && r.verified_ci_low !== null && r.verified_ci_low > 1.0
     && r.real_gate === REAL_GATE.id && r.real_stan_total === REAL_GATE.required && r.real_stan_passed === REAL_GATE.required
     && r.eval_digest !== null && r.panel_version !== null && r.real_models_passed === JSON.stringify([...MODELS].sort())
     && r.sbc_passed === 1 && (r.lane !== "C2" || r.invariance_passed === 1);
@@ -2366,9 +2368,9 @@ describe("v2 flywheel: verifier-owned frontier (migration 0007)", () => {
     return { env, sqlite, author, v1, v2, post, seed, node, frontier, lease, result };
   }
 
-  it("names the release of autoresearch/real_gate.json, and the release migration (0008) inlines its gate, yardstick, models and lanes", () => {
+  it("names the release of autoresearch/real_gate.json, and the release migration (0009) inlines its gate, yardstick, models and lanes", () => {
     const gate = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../autoresearch/real_gate.json"), "utf8"));
-    assert.equal(REAL_GATE.id, "v2-real-sbc-v2");
+    assert.equal(REAL_GATE.id, "v2-real-sbc-v3");
     assert.equal(REAL_GATE.id, gate.id);
     assert.deepEqual([...REAL_GATE.requiredModels], gate.required);
     assert.equal(REAL_GATE.required, gate.required.length);
@@ -2379,15 +2381,34 @@ describe("v2 flywheel: verifier-owned frontier (migration 0007)", () => {
     const n = REAL_GATE.required;
     const lanes = REAL_GATE.algoLanes.map((l) => `'${l}'`).join(", ");
     for (const t of ["p.", ""]) {
-      const text = t ? BACKFILL_SQL : fs.readFileSync(path.join(MIGRATIONS_DIR, "0008_release_v2_real_sbc_v2.sql"), "utf8");
+      const text = t ? BACKFILL_SQL : fs.readFileSync(path.join(MIGRATIONS_DIR, "0009_release_v2_real_sbc_v3.sql"), "utf8");
       for (const term of [
         `${t}lane IN (${lanes})`, `${t}yardstick = '${Y}'`, `${t}real_gate = '${REAL_GATE.id}' AND ${t}real_stan_total = ${n} AND ${t}real_stan_passed = ${n}`,
+        `${t}verified_ci_low IS NOT NULL AND ${t}verified_ci_low > 1.0`,
         `${t}sbc_passed = 1 AND (${t}lane <> 'C2' OR ${t}invariance_passed = 1)`, `(${t}verified = 1 OR ${t}state = 'replicated')`,
         `${t}real_models_passed = '${JSON.stringify([...REAL_GATE.requiredModels].sort())}'`,
       ]) assert.ok(text.includes(term), term);
     }
     assert.ok(BACKFILL_SQL.includes(`p.verified_speedup >= w.bar * ${FACTOR}`));
     assert.ok(BACKFILL_SQL.includes("SELECT lane, '', '', 1.0 FROM lane_stats"));
+  });
+
+  it("requires verified_ci_low > 1.0 for a frontier step while allowing passing non-promoting verdicts", async () => {
+    const { env, sqlite, v1, post, node, frontier, lease, result } = await setup();
+    await post("O:ci:T1", { claimed_speedup: 1.5 });
+    let l = await lease(v1);
+    const r1 = await result(v1, l.node_id, { lease_token: l.lease_token, passed: true, ...PASS_VERDICT, verified_ci_low: 0.98 });
+    assert.equal(r1.status, 200);
+    assert.equal((await node("O:ci:T1")).frontier_step, false);
+    assert.equal(await frontier("O"), null);
+
+    await post("O:ci:T2", { claimed_speedup: 1.5 });
+    l = await lease(v1);
+    const r2 = await result(v1, l.node_id, { lease_token: l.lease_token, passed: true, ...PASS_VERDICT, verified_ci_low: 1.05 });
+    assert.equal(r2.status, 200);
+    assert.equal((await node("O:ci:T2")).frontier_step, true);
+    assert.equal(await frontier("O"), "O:ci:T2");
+    assertConsistent(sqlite, "after verified_ci_low boundary check");
   });
 
   it("a lane's first trial, with no claimed speed-up, is leasable at once; an independent pass (replicated) makes it the first step", async () => {
@@ -3182,9 +3203,9 @@ describe("v2 flywheel: verifier-owned frontier (migration 0007)", () => {
     await reqJson(env, "POST", "/api/nodes", verifiedTrial("O:new:T1", { verified_speedup: 1.3, created_at: ts(1) }));
     await reqJson(env, "POST", "/api/nodes", verifiedTrial("O:new:T2", { verified_speedup: 1.7, created_at: ts(3) }));
     const insert = sqlite.prepare(
-      `INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, yardstick, verified, state, created_at, real_gate, real_stan_passed,
+      `INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, verified_ci_low, yardstick, verified, state, created_at, real_gate, real_stan_passed,
          real_stan_total, real_models_passed, sbc_passed, invariance_passed, real_gate_by, eval_digest, panel_version)
-       VALUES (?, ?, 'old', 'keep', ?, ?, 0, 'replicated', ?, '${REAL_GATE.id}', ${REAL_GATE.required}, ${REAL_GATE.required}, ?, 1, ?, 'verifier', 'v2fp-0', 'v2-panel-1')`
+       VALUES (?, ?, 'old', 'keep', ?, 1.15, ?, 0, 'replicated', ?, '${REAL_GATE.id}', ${REAL_GATE.required}, ${REAL_GATE.required}, ?, 1, ?, 'verifier', 'v2fp-0', 'v2-panel-1')`
     );
     const models = GATE_PASS_ROW.real_models_passed;
     insert.run("O:old:T1", "O", 1.6, Y, ts(2), models, null); // between the two: a step, and T2 (1.7) no longer is

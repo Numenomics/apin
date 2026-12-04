@@ -21,20 +21,24 @@ def fake_report(lane: str, panel, costs: dict[str, float] | float, *, sha: str, 
     targets = []
     for i, model in enumerate(models):
         cost = float(costs[model] if isinstance(costs, dict) else costs)
-        errs = np.random.default_rng(1000 + i).normal(0.0, 0.05, size=(panel.reps, N_FUNCTIONALS))
+        n_reps = panel.reps_for(model) if hasattr(panel, "reps_for") else panel.reps
+        errs = np.random.default_rng(1000 + i).normal(0.0, 0.05, size=(n_reps, N_FUNCTIONALS))
         recs = [v2_eval.ReplicateRecord(rep_id=r, seed=7000 + r, requested_budget={"max_draws": 10, "max_evaluations": 100,
                                                                                   "max_seconds": 1.0},
                                         stratum=["low", "high"][r % 2], cost=cost, candidate_wall_s=1.0)
-                for r in range(panel.reps)]
+                for r in range(n_reps)]
+        is_req = model in panel.required_models
+        target_mode = "gated" if (is_req or n_reps >= v2_eval.MIN_GATED_REPS) else "diagnostic"
         t = v2_eval.TargetEvalReport(model=model, status=status, reason=reason, setup_wall_s=0.0,
                                      cost_weights=dict(v2_eval.SYNTHETIC_COST_WEIGHTS),
                                      functional_names=[f"f{j}" for j in range(N_FUNCTIONALS)],
                                      replicate_errors=errs.tolist(), ref_mcse_sd=[0.001] * N_FUNCTIONALS,
                                      disputed=[False] * N_FUNCTIONALS, below_reference_resolution=[],
-                                     per_replicate=recs, positive_sd=[True] * N_FUNCTIONALS, mode="gated",
-                                     required=model in panel.required_models)
+                                     per_replicate=recs, positive_sd=[True] * N_FUNCTIONALS, mode=target_mode,
+                                     required=is_req)
         t = v2_eval.finalize_target(t)
-        t.status = status
+        if target_mode == "gated":
+            t.status = status
         targets.append(t)
     return v2_eval.V2EvalReport(outcome=outcome, submission="x", panel_seed=panel.panel_seed, reps=panel.reps,
                                 budget={}, targets=targets, reason=reason, source_sha256=sha, mode="gated",

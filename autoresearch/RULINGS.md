@@ -2,7 +2,7 @@
 
 Versioned rulebook modeled on `openai/parameter-golf` (issue #402) and `KellerJordan/modded-nanogpt`. Every discovered loophole or borderline optimization gets a numbered ruling stating whether it is **Legal**, **Lane-Restricted**, or **Banned**, and how the harness enforces it. Ruling ids never change. When a ruling is rewritten, its earlier text is kept in a short **Superseded** line.
 
-**v2 (bench-v2.0.0, gate id `v2-real-sbc-v2`).** The v1 lanes `A0`–`A4`, `S2`, `S3`, the synthetic-target grader and the tracks `L1`–`L5` were deleted. The lanes are now `O` (`approximate`), `C1` (`adapt_metric`), `C2` (`init_kernel` + `transition`), `C3` (`adapt_transport`, `forward`, `pullback_grad`, `inverse`) and `S` (systems). Every posterior lane (O, C1, C2, C3) is scored on the same real-posterior panel with fresh-data SBC (`autoresearch/real_gate.json`), against its own `start.py`, by an independent verifier.
+**v2 (bench-v2.0.0, gate id `v2-real-sbc-v3`).** The v1 lanes `A0`–`A4`, `S2`, `S3`, the synthetic-target grader and the tracks `L1`–`L5` were deleted. The lanes are now `O` (`approximate`), `C1` (`adapt_metric`), `C2` (`init_kernel` + `transition`), `C3` (`adapt_transport`, `forward`, `pullback_grad`, `inverse`) and `S` (systems). Every posterior lane (O, C1, C2, C3) is scored on the same real-posterior panel with fresh-data SBC (`autoresearch/real_gate.json`), against its own `start.py`, by an independent verifier.
 
 ---
 

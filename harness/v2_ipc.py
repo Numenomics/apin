@@ -703,6 +703,7 @@ class IsolatedApproxResult:
     confinement: dict = field(default_factory=dict)
     lane: str = "O"
     diagnostics: dict = field(default_factory=dict)  # lane-specific parent observations
+    oracle_roundtrips: int = 0  # IPC oracle frames served (1 per scalar or batch request)
 
     @property
     def n_draws(self) -> int:
@@ -975,12 +976,14 @@ def _run_isolated(target: Any, submission_path: Path | str, budget: Any, *, seed
         send_frame(sock, TAG_CMD_APPROXIMATE, encode_approximate_command(budget, seed), deadline)
 
         # RUNNING
+        oracle_roundtrips = 0
         while True:
             try:
                 tag, payload = recv_frame(sock, deadline)
             except EOFError as exc:
                 raise ContractError(f"worker exited during approximate(): {exc}") from exc
             if tag in ORACLE_OPS:
+                oracle_roundtrips += 1
                 _serve_op(sock, tag, payload, counter, dim, deadline)
                 continue
             if tag == TAG_RESP_APPROX_BIN:
@@ -1011,6 +1014,7 @@ def _run_isolated(target: Any, submission_path: Path | str, budget: Any, *, seed
             gradient_evals=counter.gradient, hvp_evals=counter.hvp_calls, hess_evals=counter.hess_calls,
             cost=float(cost), eval_s=float(counter.eval_s), candidate_wall_s=float(wall),
             overhead_ratio=float(overhead), requires=list(requires), confinement=confinement,
+            oracle_roundtrips=int(oracle_roundtrips),
         )
     except BaseException as exc:
         closed = True
@@ -1098,6 +1102,7 @@ class LaneSession:
         self.stderr_tail = ""
         self._proc = self._sock = self._err = None
         self.requests = 0
+        self.oracle_roundtrips = 0
 
     def open(self) -> "LaneSession":
         from . import logdensity
@@ -1163,6 +1168,7 @@ class LaneSession:
             if rtag in ORACLE_OPS:
                 if oracle is None:
                     raise ContractError(f"oracle call during a {self.mode} request that has no oracle access")
+                self.oracle_roundtrips += 1
                 _serve_op(self._sock, rtag, rp, oracle, self.dim, self.deadline, clear_seen=clear_seen)
                 continue
             if rtag == expect:

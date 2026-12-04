@@ -154,14 +154,14 @@ const STEP_BASE = 1.0;
  *   * retiredLanes: the v1 lanes. Their trials stay as history; they never step and are never leased.
  */
 export const REAL_GATE = {
-  id: "v2-real-sbc-v2",
+  id: "v2-real-sbc-v3",
   required: 5,
   requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"],
   maxModels: 20,
   algoLanes: ["O", "C1", "C2", "C3"],
   allLanes: ["O", "C1", "C2", "C3", "S"],
   retiredLanes: ["A0", "A1", "A2", "A3", "A4", "S2", "S3"],
-  yardstick: "v2-real-sbc-v2",
+  yardstick: "v2-real-sbc-v3",
   invarianceLanes: ["C2"],
 } as const;
 const REAL_GATE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -224,6 +224,7 @@ export interface NodeRow {
   updated_at?: string | null;
   claimed_speedup?: number | null;
   verified_speedup?: number | null;
+  verified_ci_low?: number | null;
   eval_digest?: string | null;
   panel_version?: string | null;
   sbc_passed?: number | null;
@@ -276,6 +277,8 @@ export interface NodeRecord {
    * maintainer) measured it. Null until a verdict is posted.
    */
   verified_speedup: number | null;
+  /** Paired bootstrap 2.5th percentile of speed-up over Stan NUTS; > 1.0 required for a frontier step. */
+  verified_ci_low: number | null;
   /** The verifier's v2 release fingerprint (harness/v2_fingerprint.py). */
   eval_digest: string | null;
   /** The verifier's panel (PanelSpec.panel_version). */
@@ -856,6 +859,7 @@ function deserializeNode(row: NodeRow): NodeRecord {
     has_source: Boolean(row.source_sha),
     claimed_speedup: toFiniteNumber(row.claimed_speedup),
     verified_speedup: toFiniteNumber(row.verified_speedup),
+    verified_ci_low: toFiniteNumber(row.verified_ci_low),
     eval_digest: row.eval_digest ?? null,
     panel_version: row.panel_version ?? null,
     sbc_passed: toFiniteInt(row.sbc_passed),
@@ -900,6 +904,7 @@ const sqlStepEligible = (t = "") =>
   `(${t}lane IN ${sqlIn(REAL_GATE.algoLanes)} AND ${t}yardstick = '${REAL_GATE.yardstick}'
     AND ${t}state NOT IN ${sqlIn(FRONTIER_EXCLUDED_STATES)} AND (${t}verified = 1 OR ${t}state = 'replicated')
     AND ${t}verified_speedup IS NOT NULL AND ${t}verified_speedup > 0
+    AND ${t}verified_ci_low IS NOT NULL AND ${t}verified_ci_low > 1.0
     AND ${t}real_gate = '${REAL_GATE.id}' AND ${t}real_stan_total = ${REAL_GATE.required} AND ${t}real_stan_passed = ${REAL_GATE.required}
     AND ${t}eval_digest IS NOT NULL AND ${t}panel_version IS NOT NULL
     AND ${t}real_models_passed = '${CANONICAL_MODELS}' AND ${t}sbc_passed = 1 AND (${t}lane <> 'C2' OR ${t}invariance_passed = 1))`;
@@ -909,9 +914,11 @@ function stepEligibleRow(r: NodeRow): boolean {
   const lanes: readonly string[] = REAL_GATE.algoLanes;
   const state = r.state ?? (r.verified ? "verified" : "unverified");
   const v = toFiniteNumber(r.verified_speedup);
+  const ciLow = toFiniteNumber(r.verified_ci_low);
   return lanes.includes(r.lane) && r.yardstick === REAL_GATE.yardstick
     && !FRONTIER_EXCLUDED_STATES.includes(state) && (Number(r.verified) === 1 || state === "replicated")
     && v !== null && v > 0
+    && ciLow !== null && ciLow > 1.0
     && r.real_gate === REAL_GATE.id && Number(r.real_stan_total) === REAL_GATE.required
     && Number(r.real_stan_passed) === REAL_GATE.required
     && r.eval_digest != null && r.panel_version != null && r.real_models_passed === CANONICAL_MODELS
@@ -1392,7 +1399,7 @@ const NODE_DATA_COLUMNS = [
  * and a new source, a lane change, a needs-replication flag or a purge clears all of it.
  */
 const VERDICT_COLUMNS = [
-  "verified_speedup", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
+  "verified_speedup", "verified_ci_low", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
   "real_gate", "real_stan_passed", "real_stan_total", "real_models_passed", "real_ess_per_cost",
 ] as const;
 type VerdictColumn = (typeof VERDICT_COLUMNS)[number];
@@ -1426,9 +1433,11 @@ function parseVerdict(payload: Args, complete: boolean): { fields: Partial<Recor
   const badGate = (detail: string) => out(400, { error: "invalid_real_gate", detail });
   const fields: Partial<Record<VerdictColumn, unknown>> = {};
   for (const c of VERDICT_COLUMNS) if (payload[c] !== undefined) fields[c] = payload[c];
-  const v = fields.verified_speedup;
-  if (v !== undefined && v !== null && !(typeof v === "number" && Number.isFinite(v) && v > 0)) {
-    return bad("verified_speedup must be a number above 0, or null");
+  for (const c of ["verified_speedup", "verified_ci_low"] as const) {
+    const v = fields[c];
+    if (v !== undefined && v !== null && !(typeof v === "number" && Number.isFinite(v) && v > 0)) {
+      return bad(`${c} must be a number above 0, or null`);
+    }
   }
   for (const c of ["eval_digest", "panel_version"] as const) {
     const x = fields[c];
@@ -3700,6 +3709,7 @@ const MCP_TOOLS: McpTool[] = [
         node_id: str, lease_token: str, passed: { type: "boolean" }, metrics: { type: "object" }, note: str,
         source_sha256: { type: "string", description: "SHA-256 of the source you measured; the result is refused if the trial has another." },
         verified_speedup: { type: "number", exclusiveMinimum: 0, description: "Measured efficiency over Stan NUTS (1.0): the official score." },
+        verified_ci_low: { type: "number", exclusiveMinimum: 0, description: "Paired bootstrap 2.5th percentile of speed-up over Stan NUTS (> 1.0 required for a frontier step)." },
         eval_digest: { type: "string", description: "Your v2 release fingerprint (harness/v2_fingerprint.py)." },
         panel_version: { type: "string", description: "The panel you ran (PanelSpec.panel_version)." },
         sbc_passed: { type: "boolean", description: "Fresh-data SBC verdict." },

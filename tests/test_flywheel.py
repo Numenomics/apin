@@ -328,7 +328,8 @@ def test_seed_from_apin_generates_valid_sql(tmp_path: Path) -> None:
     required = sorted(gate["required"])
     for models, steps in ((required[:-1], []), (required, [("A1:glm53_a1_1h:T0002",)])):
         conn.execute(
-            "UPDATE nodes SET lane = 'O', yardstick = ?, state = 'replicated', verified_speedup = 1.27, real_gate = ?,"
+            "UPDATE nodes SET lane = 'O', yardstick = ?, state = 'replicated', verified_speedup = 1.27,"
+            " verified_ci_low = 1.05, real_gate = ?,"
             " real_stan_passed = ?, real_stan_total = ?, real_models_passed = ?, sbc_passed = 1, real_gate_by = 'verifier',"
             " eval_digest = 'v2fp-0123456789abcdef', panel_version = 'v2-panel-1'"
             " WHERE id = 'A1:glm53_a1_1h:T0002'",
@@ -366,21 +367,22 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
     y, gid, models = gate["yardstick"], gate["id"], json.dumps(sorted(gate["required"]), separators=(",", ":"))
     n = len(gate["required"])
     rows = [
-        ("O:r:T1", "O", 1.0, y, "2026-01-01T00:01:00Z", gid, 1),
-        ("O:r:T2", "O", 1.2, y, "2026-01-01T00:02:00Z", gid, 1),
-        ("O:r:T3", "O", 1.43, y, "2026-01-01T00:03:00Z", gid, 1),
-        ("O:r:T4", "O", 9.0, None, "2026-01-01T00:04:00Z", gid, 1),
-        ("O:r:T5", "O", None, y, "2026-01-01T00:05:00Z", gid, 1),
-        ("O:r:T6", "O", 2.0, y, "2026-01-01T00:06:00Z", "older-gate", 1),
-        ("O:r:T7", "O", 2.0, y, "2026-01-01T00:07:00Z", gid, 0),
-        ("O:r:T8", "O", 1.44, y, "2026-01-01T00:08:00Z", gid, 1),
-        ("S:r:T1", "S", 5.0, y, "2026-01-01T00:01:00Z", gid, 1),
-        ("A1:r:T1", "A1", 5.0, y, "2026-01-01T00:01:00Z", gid, 1),
+        ("O:r:T1", "O", 1.0, 0.95, y, "2026-01-01T00:01:00Z", gid, 1),
+        ("O:r:T2", "O", 1.2, 1.05, y, "2026-01-01T00:02:00Z", gid, 1),
+        ("O:r:T3", "O", 1.43, 1.15, y, "2026-01-01T00:03:00Z", gid, 1),
+        ("O:r:T4", "O", 9.0, 2.0, None, "2026-01-01T00:04:00Z", gid, 1),
+        ("O:r:T5", "O", None, None, y, "2026-01-01T00:05:00Z", gid, 1),
+        ("O:r:T6", "O", 2.0, 1.2, y, "2026-01-01T00:06:00Z", "older-gate", 1),
+        ("O:r:T7", "O", 2.0, 1.2, y, "2026-01-01T00:07:00Z", gid, 0),
+        ("O:r:T8", "O", 1.44, 1.10, y, "2026-01-01T00:08:00Z", gid, 1),
+        ("O:r:T9", "O", 2.5, 0.99, y, "2026-01-01T00:09:00Z", gid, 1),
+        ("S:r:T1", "S", 5.0, 2.0, y, "2026-01-01T00:01:00Z", gid, 1),
+        ("A1:r:T1", "A1", 5.0, 2.0, y, "2026-01-01T00:01:00Z", gid, 1),
     ]
     conn.executemany(
-        "INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, yardstick, created_at, real_gate, real_stan_passed,"
-        " real_stan_total, real_models_passed, sbc_passed, state, real_gate_by, eval_digest, panel_version)"
-        f" VALUES (?, ?, 'r', 'keep', ?, ?, ?, ?, {n}, {n}, '{models}', ?, 'replicated', 'verifier', 'v2fp-0', 'v2-panel-1')",
+        "INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, verified_ci_low, yardstick, created_at, real_gate,"
+        " real_stan_passed, real_stan_total, real_models_passed, sbc_passed, state, real_gate_by, eval_digest, panel_version)"
+        f" VALUES (?, ?, 'r', 'keep', ?, ?, ?, ?, ?, {n}, {n}, '{models}', ?, 'replicated', 'verifier', 'v2fp-0', 'v2-panel-1')",
         rows,
     )
     assert conn.execute("SELECT SUM(frontier_step) FROM nodes").fetchone() == (0,)
@@ -389,7 +391,7 @@ def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
         steps = [r[0] for r in conn.execute("SELECT id FROM nodes WHERE frontier_step = 1 ORDER BY id")]
         assert steps == ["O:r:T2", "O:r:T8"]
         stats = conn.execute("SELECT lane, yardstick, standard, steps, steps_dirty FROM lane_stats WHERE lane IN ('A1', 'O', 'S') ORDER BY lane").fetchall()
-        assert stats == [("A1", None, 0, 0, 0), ("O", y, 7, 2, 0), ("S", None, 0, 0, 0)]
+        assert stats == [("A1", None, 0, 0, 0), ("O", y, 8, 2, 0), ("S", None, 0, 0, 0)]
     conn.close()
 
 

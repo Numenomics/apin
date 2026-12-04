@@ -18,18 +18,18 @@ from typing import Any
 
 KEPT_DECISIONS = {"keep", "keep_baseline", "keep_simpler"}
 
-# Migration 0007 (v2 lanes), re-issued under release v2-real-sbc-v2 by 0008, holds the statements
-# that set nodes.frontier_step from the rows (it supersedes the blocks of 0005 and 0006). A step
-# needs an independent verifier's v2 verdict: verified_speedup, every required model, SBC and, on C2, invariance, under the current gate id.
+# Migration 0007 (v2 lanes), re-issued under release v2-real-sbc-v3 by 0009, holds the statements
+# that set nodes.frontier_step from the rows (it supersedes the blocks of 0005, 0006 and 0008). A step
+# needs an independent verifier's v2 verdict: verified_speedup, verified_ci_low > 1.0, every required model, SBC and, on C2, invariance, under the current gate id.
 # The Worker sets the flags on every write, but seed.sql writes rows directly, so it ends with the
 # same statements, read from the migration so they are kept in one place. A ledger's speed-up is
 # the author's claim (claimed_speedup), never a verified score, and seeded real_stan_* values
 # carry no gate id (nodes.real_gate), so a seeded trial is never a frontier step.
-FLAG_MIGRATION = Path(__file__).resolve().parent / "migrations" / "0008_release_v2_real_sbc_v2.sql"
+FLAG_MIGRATION = Path(__file__).resolve().parent / "migrations" / "0009_release_v2_real_sbc_v3.sql"
 
 
 def flag_backfill_sql(migration: Path = FLAG_MIGRATION) -> str:
-    """The statements between BACKFILL BEGIN and BACKFILL END in the latest release migration (0008)."""
+    """The statements between BACKFILL BEGIN and BACKFILL END in the latest release migration (0009)."""
     text = migration.read_text(encoding="utf-8")
     _, _, rest = text.partition("-- BACKFILL BEGIN")
     block, found, _ = rest.partition("-- BACKFILL END")

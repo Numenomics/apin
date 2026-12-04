@@ -139,11 +139,12 @@ runs the same diagnostic with your choice of models and replicates, and
 gate alone (pass/fail).
 
 `eval` runs the official panel of `autoresearch/real_gate.json` (blr, eight_schools_noncentered,
-gp_regr, garch11 and low_dim_gauss_mix required; eight_schools_centered, lotka_volterra and
-lsat_model reported; 3 replicates each), fresh-data SBC, the C2 invariance gate
+gp_regr, garch11 and low_dim_gauss_mix required at 12 replicates; eight_schools_centered,
+lotka_volterra and lsat_model reported at 2 diagnostic replicates), fresh-data SBC, the C2 invariance gate
 and the paired comparison with this lane's `start.py` on the same panel. Only outcome `passed`
 has a speed-up: every required model passed the 0.1-SD bench gate at this budget, SBC passed, the invariance gate passed
-and no required model is under 0.5x of the starting code. A gain under 20% is noise. `--models`,
+and no required model breaks the two-part 0.5x class floor. Frontier promotion requires at least
+1.20x speed-up and a paired 95% lower CI bound `ci_low > 1.0`. `--models`,
 `--reps` and `--seed` make a run exploratory: never kept, no speed-up. The speed-up `eval`
 prints is your claim; an independent verifier (`apin autoresearch verify-next`) posts the
 official `verified_speedup`. See `auto-research.md` for the whole loop.

@@ -27,7 +27,7 @@ const MIGRATIONS = fs
   .map((f) => fs.readFileSync(path.resolve(here, "../migrations", f), "utf8"));
 /** Trials below are inserted straight into SQLite, as seed.sql does, so they need 0006's flag backfill. */
 const BACKFILL = fs
-  .readFileSync(path.resolve(here, "../migrations/0008_release_v2_real_sbc_v2.sql"), "utf8")
+  .readFileSync(path.resolve(here, "../migrations/0009_release_v2_real_sbc_v3.sql"), "utf8")
   .split("-- BACKFILL BEGIN")[1]
   .split("-- BACKFILL END")[0];
 
@@ -45,7 +45,7 @@ const METRICS = JSON.stringify({
 const SOURCE = "import numpy as np\n" + "def adapt(state):\n    return state\n".repeat(250);
 const NODE_COLS = [
   "id", "parent_id", "lane", "run_id", "trial_id", "agent_model", "author", "author_tier", "title", "hypothesis",
-  "decision", "soft_min_eff", "claimed_speedup", "verified_speedup", "yardstick", "ratio_vs_incumbent", "real_stan_passed",
+  "decision", "soft_min_eff", "claimed_speedup", "verified_speedup", "verified_ci_low", "yardstick", "ratio_vs_incumbent", "real_stan_passed",
   "real_stan_total", "real_gate", "real_models_passed", "sbc_passed", "invariance_passed", "eval_digest", "panel_version",
   "real_gate_by", "overhead_ratio", "b2_max", "dims", "codex_refs", "code_sha", "metrics_json", "verified", "state", "created_at",
 ];
@@ -95,8 +95,8 @@ function synthesize(n) {
     statements.push([INSERT_NODE, [
       id, parent, run.lane, run.run_id, `T${k + 1}`, MODELS[(k + run.run_id.length) % MODELS.length],
       `agent-${run.run_id}`, "provisional", `T${k + 1}: ${HYPOTHESIS.slice(0, 70)}`, HYPOTHESIS, decision,
-      rand() / 100, speedup, gated ? speedup : null, graded ? (ALGO.has(run.lane) ? REAL_GATE.yardstick : `${run.lane}:judge-1:r8`) : null,
-      1 + rand(), stan ? Math.floor(rand() * 6) : gated ? 4 : null, stan ? 5 : gated ? 4 : null, gated ? REAL_GATE.id : null,
+      rand() / 100, speedup, gated ? speedup : null, gated && speedup ? Math.max(1.05, speedup * 0.9) : null, graded ? (ALGO.has(run.lane) ? REAL_GATE.yardstick : `${run.lane}:judge-1:r8`) : null,
+      1 + rand(), stan ? Math.floor(rand() * 6) : gated ? 5 : null, stan ? 5 : gated ? 5 : null, gated ? REAL_GATE.id : null,
       gated ? MODELS_PASSED : null, gated ? 1 : null, gated ? 1 : null, gated ? "v2fp-0123456789abcdef" : null, gated ? "v2-panel-1" : null,
       gated ? "verifier" : null, 4 + rand(), 0.1, "[6,20]", '["fisher-low-rank"]', "cbc54bbbd03d8511", METRICS, 0,
       gated ? "replicated" : "unverified", created,
@@ -115,7 +115,7 @@ function synthesize(n) {
   for (let k = 0; k < TIE_TRIALS; k += 1) {
     statements.push([INSERT_NODE, [
       `TIE:tie:T${String(k).padStart(4, "0")}`, null, "TIE", "tie", `T${k}`, "tie-model", "agent-tie", "provisional",
-      `T${k}: tie`, HYPOTHESIS, "discard_tier1", 0.001, 1, null, "TIE:judge-1:r8", 1, null, null, null, null, null, null, null, null,
+      `T${k}: tie`, HYPOTHESIS, "discard_tier1", 0.001, 1, null, null, "TIE:judge-1:r8", 1, null, null, null, null, null, null, null, null,
       null, 4, 0.1, "[6,20]",
       '["fisher-low-rank"]', "cbc54bbbd03d8511", METRICS, 0, "unverified", tieAt,
     ]]);

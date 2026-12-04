@@ -70,6 +70,17 @@ class StanTarget:
     library: Path
     setup_wall_s: float
     constrained_names: list[str] = field(default_factory=list)
+    data_path: Path | None = None
+
+    def clone(self) -> "StanTarget":
+        """Fresh BridgeStan handle on the same compiled library (thread-safe per-replicate copy)."""
+        import bridgestan
+
+        dp = self.data_path if self.data_path is not None else self.model.data_file(fetch=False)
+        bs = bridgestan.StanModel(str(self.library), str(dp), warn=False, capture_stan_prints=True)
+        return StanTarget(name=self.name, model=self.model, bs=bs, ref=self.ref, cost_weights=self.cost_weights,
+                          library=self.library, setup_wall_s=self.setup_wall_s,
+                          constrained_names=self.constrained_names, data_path=dp)
 
     @property
     def dim(self) -> int:
@@ -188,4 +199,5 @@ def load_stan_target(name: str, *, build_dir: Path = DEFAULT_BUILD_DIR, fetch: b
     if missing:
         raise SetupError(f"{name}: the reference names {missing[:5]}, which the model does not output")
     return StanTarget(name=name, model=model, bs=bs, ref=ref, cost_weights=weights, library=lib,
-                      setup_wall_s=time.perf_counter() - t0, constrained_names=constrained_names)
+                      setup_wall_s=time.perf_counter() - t0, constrained_names=constrained_names,
+                      data_path=data_path)

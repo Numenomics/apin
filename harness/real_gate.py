@@ -79,6 +79,9 @@ def load(path: Path = GATE_PATH) -> dict:
         raise ValueError(f"{path}: `required` must be non-empty and no model may be listed twice")
     if not isinstance(reps, int) or isinstance(reps, bool) or reps < 1:
         raise ValueError(f"{path}: `reps` must be a positive integer, got {reps!r}")
+    reported_reps = raw.get("reported_reps")
+    if reported_reps is not None and (not isinstance(reported_reps, int) or isinstance(reported_reps, bool) or reported_reps < 1):
+        raise ValueError(f"{path}: `reported_reps` must be a positive integer or null, got {reported_reps!r}")
     yardstick = raw.get("yardstick", gid)
     if not isinstance(yardstick, str) or not _ID.fullmatch(yardstick):
         raise ValueError(f"{path}: `yardstick` must be 1-64 letters, digits, `.`, `_` or `-`, got {yardstick!r}")
@@ -97,6 +100,7 @@ def load(path: Path = GATE_PATH) -> dict:
             raise ValueError(f"{path}: `{key}` must be true or false, got {val!r}")
         flags[key] = val
     return {"id": gid, "required": required, "reported": reported, "reps": reps,
+            "reported_reps": reported_reps,
             "reference": str(raw.get("reference") or ""), "yardstick": yardstick, "lanes": lanes,
             "algo_lanes": algo, "panel_seed": seed, "sbc_datasets_per_family": sbc_n, **flags}
 
@@ -127,11 +131,14 @@ def official_panel(gate: dict | None = None, *, panel_seed: int | None = None, m
         reported = [m for m in sel if m in gate["reported"]]
         if not required:
             required, reported = reported, []
+    rep_count = int(gate["reps"] if reps is None else reps)
+    rep_reported = gate.get("reported_reps") if reps is None else None
     return v2_panel.PanelSpec(
         panel_version=str(gate["id"]),
         panel_seed=int(gate.get("panel_seed", DEFAULT_PANEL_SEED) if panel_seed is None else panel_seed),
         required_models=tuple(required), reported_models=tuple(reported),
-        reps=int(gate["reps"] if reps is None else reps),
+        reps=rep_count,
+        reported_reps=int(rep_reported) if rep_reported is not None else None,
         model_curves=v2_panel.official_model_curves(required + reported),
         sbc_datasets_per_family=int(sbc_datasets_per_family or gate.get("sbc_datasets_per_family",
                                                                          DEFAULT_SBC_DATASETS)))
@@ -139,10 +146,11 @@ def official_panel(gate: dict | None = None, *, panel_seed: int | None = None, m
 
 def is_official(gate: dict, panel) -> bool:
     """True when `panel` is the release's full panel: every required and reported model, the gate's
-    reps and its SBC datasets per family (any seed: the Harbor verifier uses a hidden one). Any
-    other panel is partial: never `ok`, never posted, never a verified speed-up."""
+    reps (and reported_reps) and its SBC datasets per family (any seed: the Harbor verifier uses a
+    hidden one). Any other panel is partial: never `ok`, never posted, never a verified speed-up."""
     full = set(gate["required"]) | set(gate["reported"])
     return (set(panel.models) == full and panel.reps == gate["reps"]
+            and panel.reported_reps == gate.get("reported_reps")
             and panel.sbc_datasets_per_family == int(gate.get("sbc_datasets_per_family", DEFAULT_SBC_DATASETS)))
 
 
@@ -314,8 +322,10 @@ def verdict(gate: dict, panel, baseline, candidate, *, digest: str, selected: li
         lane=candidate.lane, outcome=outcome, reason=reason, passed=bool(passed),
         raw_speedup=cmp.raw_speedup, effective_speedup=cmp.effective_speedup, wall_speedup=cmp.wall_speedup,
         ci_low=cmp.ci_low, ci_high=cmp.ci_high, floor_violated=cmp.floor_violated,
-        per_model_ratio=cmp.per_model_ratio, promotes=bool(passed and cmp.promotes),
+        per_model_ratio=cmp.per_model_ratio, per_model_ci=cmp.per_model_ci, promotes=bool(passed and cmp.promotes),
         verified_speedup=cmp.raw_speedup if passed else None,
+        verified_ci_low=(cmp.ci_low if (passed and cmp.ci_low is not None and math.isfinite(cmp.ci_low) and cmp.ci_low > 0)
+                         else None),
         eval_digest=digest, panel_version=panel.panel_version, sbc_passed=bool(sbc_ok),
         invariance_passed=inv_ok, source_sha256=candidate.source_sha256,
         candidate_outcome=candidate.outcome, baseline_outcome=baseline.outcome,
@@ -513,6 +523,7 @@ def flywheel_fields(
     result: dict,
     *,
     verified_speedup: float | None = None,
+    verified_ci_low: float | None = None,
     eval_digest: str | None = None,
     panel_version: str | None = None,
     sbc_passed: bool | None = None,
@@ -536,16 +547,17 @@ def flywheel_fields(
                     "real_gate": result["gate_id"], "real_models_passed": passed_models}
     if result.get("real_ess_per_cost") is not None:
         fields["real_ess_per_cost"] = float(result["real_ess_per_cost"])
-    given = {"verified_speedup": verified_speedup, "eval_digest": eval_digest, "panel_version": panel_version,
+    given = {"verified_speedup": verified_speedup, "verified_ci_low": verified_ci_low,
+             "eval_digest": eval_digest, "panel_version": panel_version,
              "sbc_passed": sbc_passed, "invariance_passed": invariance_passed}
     for key, val in given.items():
         val = result.get(key) if val is None else val
         if val is None:
             continue
-        if key == "verified_speedup":
+        if key in ("verified_speedup", "verified_ci_low"):
             num = float(val)
             if not math.isfinite(num) or num <= 0:
-                raise ValueError(f"verified_speedup must be a finite number above 0, got {val!r}")
+                raise ValueError(f"{key} must be a finite number above 0, got {val!r}")
             fields[key] = num
         elif key in ("sbc_passed", "invariance_passed"):
             if not isinstance(val, bool):

@@ -155,6 +155,7 @@ class _Run:
         self.requires: list[str] | None = None  # the worker's declared `requires`, once its handshake ran
         self.confinement: dict = {}
         self.diag: dict = {}
+        self.oracle_roundtrips: int = 0
 
     def new_counter(self, max_evaluations: int, caps: set[str]) -> Counter:
         remaining = self.deadline - time.monotonic()
@@ -183,7 +184,8 @@ class _Run:
             draws=draws, weights=weights, log_weights=None, density_evals=c.density, gradient_evals=c.gradient,
             hvp_evals=c.hvp_calls, hess_evals=c.hess_calls, cost=float(cost), eval_s=float(c.eval_s),
             candidate_wall_s=float(wall), overhead_ratio=float(overhead), requires=list(self.requires or []),
-            confinement=dict(self.confinement), lane=self.lane, diagnostics=self.diag)
+            confinement=dict(self.confinement), lane=self.lane, diagnostics=self.diag,
+            oracle_roundtrips=int(self.oracle_roundtrips))
 
     def annotate(self, exc: BaseException) -> None:
         try:
@@ -214,6 +216,7 @@ def _adapt_in_worker(run: _Run, mode: str, tag: int, sub: Path, seed: int, stric
         counter = run.new_counter(adapt_evals, s.caps)
         wb = v2_ipc.WorkerBudget(run.max_draws, adapt_evals, float(run.budget.max_seconds))
         tree = s.request_tree(tag, v2_ipc.encode_approximate_command(wb, seed), oracle=counter)
+        run.oracle_roundtrips += s.oracle_roundtrips
     run.check_live("adaptation")
     if not (isinstance(tree, dict) and set(tree) == {"tuning", "start"}):
         raise ContractError("adaptation reply must be {'tuning', 'start'}")
@@ -830,6 +833,7 @@ def run_c2(target: Any, submission: Path | str, budget: Any, *, seed: int, cost_
                     records[t] = StepRecord(payload, int(step_seeds[t]), result, counter.step_counts())
                 pos, aux = pos_next, aux_next
                 draws[t] = pos[init.cold[0]]
+            run.oracle_roundtrips += s.oracle_roundtrips
         run.diag.update(walkers=int(init.pos2d.shape[0]), aux_kind=init.aux_spec["kind"], tuning_sha=init.tuning_sha)
         result = run.finish(draws)
         if replay:

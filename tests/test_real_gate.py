@@ -25,12 +25,13 @@ def _rows(statuses: dict[str, str], ess: float = 0.02) -> list[dict]:
 
 def test_the_shipped_gate_file_loads_and_matches_the_owner_decision():
     gate = real_gate.load()
-    assert gate["id"] == "v2-real-sbc-v2"
+    assert gate["id"] == "v2-real-sbc-v3"
     assert gate["required"] == ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"]
-    assert gate["reported"] == ["eight_schools_centered", "lotka_volterra", "lsat_model"] and gate["reps"] == 3
-    assert "2026-12-03" in gate["reference"] and "bump" in gate["reference"]
+    assert gate["reported"] == ["eight_schools_centered", "lotka_volterra", "lsat_model"]
+    assert gate["reps"] == 12 and gate["reported_reps"] == 2
+    assert "2026-12-04" in gate["reference"] and "bump" in gate["reference"]
     # The v2 release fields survive load(): the Flywheel's REAL_GATE mirrors them.
-    assert gate["yardstick"] == "v2-real-sbc-v2"
+    assert gate["yardstick"] == "v2-real-sbc-v3"
     assert gate["lanes"] == ["O", "C1", "C2", "C3", "S"] and gate["algo_lanes"] == ["O", "C1", "C2", "C3"]
     assert gate["sbc_required"] is True and gate["c2_invariance_required"] is True
 
@@ -374,15 +375,16 @@ def test_official_panel_carries_the_per_model_curves():
     panel = real_gate.official_panel(gate)
     assert panel.required_models == tuple(gate["required"]) == v2_panel.REQUIRED_MODELS
     assert panel.reported_models == tuple(gate["reported"]) == v2_panel.REPORTED_MODELS
-    assert panel.curve_for("blr") is v2_panel.BLR_CURVE
+    assert panel.curve_for("blr") is v2_panel.CURVE
     assert panel.curve_for("low_dim_gauss_mix") is v2_panel.GAUSS_MIX_CURVE
     assert panel.curve_for("lotka_volterra") is v2_panel.LOTKA_VOLTERRA_CURVE
     assert panel.curve_for("lsat_model") is v2_panel.LSAT_CURVE
     assert panel.curve_for("gp_regr") is v2_panel.CURVE
-    assert set(panel.to_dict()["model_curves"]) == {"blr", "low_dim_gauss_mix", "lotka_volterra", "lsat_model"}
+    assert set(panel.to_dict()["model_curves"]) == {"low_dim_gauss_mix", "lotka_volterra", "lsat_model"}
+    assert panel.reps_for("blr") == 12 and panel.reps_for("lsat_model") == 2
     # A partial panel keeps only its own models' curves, and the same budgets for them.
-    part = real_gate.official_panel(gate, models=["blr", "gp_regr"])
-    assert dict(part.model_curves) == {"blr": v2_panel.BLR_CURVE}
+    part = real_gate.official_panel(gate, models=["blr", "low_dim_gauss_mix"])
+    assert dict(part.model_curves) == {"low_dim_gauss_mix": v2_panel.GAUSS_MIX_CURVE}
     assert v2_panel.replicate_schedule(part, "blr") == v2_panel.replicate_schedule(panel, "blr")
 
 
