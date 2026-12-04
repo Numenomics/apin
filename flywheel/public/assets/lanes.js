@@ -1,4 +1,4 @@
-/* Lanes page: the lane definitions live in site.js (apin.LANES, apin.TRACKS). */
+/* Lanes page: the lane definitions live in site.js (apin.LANES). */
 (function () {
   "use strict";
   const { $, esc, fmt, cmd } = apin;
@@ -6,22 +6,25 @@
   apin.mount("lanes");
 
   const KINDS = [
-    { id: "algorithm", title: "Algorithm lanes" },
+    { id: "posterior", title: "Posterior lanes" },
     { id: "systems", title: "Engine lane" },
-    { id: "calibration", title: "Bug lane" },
   ];
-  const BENCH_TASK = { A0: "a0-ground-up", A1: "a1-preconditioning", A2: "a2-funnel-dynamics", A3: "a3-integrator-trajectory", A4: "a4-nonlinear-transport" };
+  const BENCH_TASK = { O: "o-open-inference", C1: "c1-warmup-preconditioning", C2: "c2-transition-kernel", C3: "c3-nonlinear-transport" };
 
-  /* The lane's frontier, once the Flywheel has answered: the best trial that an independent
-     verifier ran through the real-posterior gate and that passed it. A lane may have none. */
-  function standing(summary) {
+  /* The lane's frontier, once the Flywheel has answered: its latest step, a trial whose verified
+     speed-up an independent verifier posted with every gate passed. A lane may have none. Lane S
+     has no posterior frontier. */
+  function standing(lane, summary) {
     if (!summary) return "";
+    if (!apin.POSTERIOR_LANES.includes(lane)) {
+      return `<div><dt>Frontier</dt><dd>None: engine work is measured in its own units. ${summary.trials ? `${fmt.int(summary.trials)} trials.` : "No trials posted yet."}</dd></div>`;
+    }
     const t = summary.frontier;
-    const dt = "<dt>Best that passed the real-posterior gate</dt>";
+    const dt = "<dt>Frontier (verified speed-up over Stan NUTS)</dt>";
     if (!t) {
       return `<div>${dt}<dd>${summary.trials ? `None yet, from ${fmt.int(summary.trials)} trials.` : "No trials posted yet."}</dd></div>`;
     }
-    return `<div>${dt}<dd><a href="/autoresearch/#trial=${encodeURIComponent(t.id)}">${fmt.speedup(t.speedup)} by ${esc(t.author || t.agent_model || "unknown")}</a>, from ${fmt.int(summary.trials)} trials</dd></div>`;
+    return `<div>${dt}<dd><a href="/autoresearch/#trial=${encodeURIComponent(t.id)}">${esc(apin.score(t).label)} by ${esc(t.author || t.agent_model || "unknown")}</a>, from ${fmt.int(summary.trials)} trials. It passed the 0.1-SD bench gate at this budget.</dd></div>`;
   }
 
   function render(byLane) {
@@ -35,13 +38,14 @@
               `<a href="${apin.REPO}/blob/main/autoresearch/lanes/${l.id}/program.md">Lane brief</a>`,
               `<a href="${apin.REPO}/blob/main/autoresearch/lanes/${l.id}/NEGATIVE_MEMORY.md">Ideas already refuted</a>`,
             ];
-            if (BENCH_TASK[l.id]) links.push(`<a href="/benchmark/">Benchmark task</a>`);
+            /* The v2 Harbor tasks ship with the next release: named, not linked, until then. */
+            if (BENCH_TASK[l.id]) links.push(`<span class="sub">Benchmark task <code>${esc(BENCH_TASK[l.id])}</code> (coming)</span>`);
             /* The Autoresearch page has a tab only for a lane with trials. */
             if (byLane && byLane.has(l.id) && byLane.get(l.id).trials) links.unshift(`<a href="/autoresearch/#lane=${l.id}">Trials</a>`);
             return (
               `<div class="row lane" id="${l.id}"><div><div class="code"><i class="swatch" style="background:${apin.laneColor(l.id)}"></i>${l.id}</div></div>` +
               `<div class="what"><h3>${esc(l.name)}</h3><p>${esc(l.goal)}</p>` +
-              `<dl class="facts"><div><dt>The agent edits</dt><dd>${esc(l.edits)}</dd></div><div><dt>Held fixed</dt><dd>${esc(l.fixed)}</dd></div>${standing(byLane && (byLane.get(l.id) || { trials: 0 }))}</dl></div>` +
+              `<dl class="facts"><div><dt>The agent edits</dt><dd>${esc(l.edits)}</dd></div><div><dt>Held fixed</dt><dd>${esc(l.fixed)}</dd></div>${standing(l.id, byLane && (byLane.get(l.id) || { trials: 0 }))}</dl></div>` +
               `<div class="do">${cmd(apin.lanePrompt(l), { prose: true })}<div class="links">${links.join("")}</div></div></div>`
             );
           })
@@ -54,15 +58,6 @@
       if (target) target.scrollIntoView();
     }
   }
-
-  $("#track-table").innerHTML =
-    "<thead><tr><th>Track</th><th>What it ranks</th><th>Command</th></tr></thead><tbody>" +
-    apin.TRACKS.map(
-      (t) =>
-        `<tr><td><span class="lane-tag">${esc(t.id)}</span><div class="sub" style="font-family:var(--sans)">${esc(t.name)}</div></td>` +
-        `<td class="wrap-cell" style="min-width:240px">${esc(t.ranks)}</td><td style="width:56%;min-width:320px;white-space:normal">${cmd(t.cmd)}</td></tr>`
-    ).join("") +
-    "</tbody>";
 
   render(null);
   apin.api

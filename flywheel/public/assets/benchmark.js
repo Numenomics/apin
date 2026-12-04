@@ -9,13 +9,14 @@
   apin.mount("benchmark");
 
   $("#cmd-run").innerHTML = cmd(
-    "uv tool install harbor==0.27.0\nuv run python scripts/build_harbor_base.py --tasks\nharbor run -p harbor/tasks -a claude-code -m anthropic/claude-sonnet-4-5 \\\n  --job-name bench-v0.4.0-claude-sonnet-4-5"
+    "uv tool install harbor==0.27.0\nuv run python scripts/build_harbor_base.py --tasks\nharbor run -p harbor/tasks -a claude-code -m anthropic/claude-sonnet-4-5 \\\n  --job-name bench-v2.0.0-claude-sonnet-4-5"
   );
-  $("#cmd-verify").innerHTML = cmd("uv run python harbor/verify.py optimize --lane A1 \\\n  --submission path/to/submission.py");
+  $("#cmd-verify").innerHTML = cmd("uv run python harbor/verify.py optimize --lane C1 \\\n  --submission path/to/submission.py");
   $("#cmd-collect").innerHTML = cmd("uv run python scripts/collect_harbor_results.py --jobs jobs/");
 
   /* Below this a speed-up is within the noise of the measurement: 1.05 up to bench-v0.3.0,
-     1.20 from bench-v0.4.0 (IMPROVEMENT_MARGIN in harness/grade.py). */
+     1.20 from bench-v0.4.0 and in every v2 release (PROMOTION_BAR in harness/v2_eval.py). Tasks:
+     o-open-inference, c1-warmup-preconditioning, c2-transition-kernel, c3-nonlinear-transport. */
   const gain = () => {
     const m = /v(\d+)\.(\d+)/.exec((state.rel && state.rel.release) || "");
     return m && (Number(m[1]) > 0 || Number(m[2]) >= 4) ? 1.20 : 1.05;
@@ -73,6 +74,9 @@
     if (t.outcome === "interrupted") return `did not finish: ${ends[t.termination] || "interrupted"}`;
     if (t.outcome === "invalid") return t.rule_break ? `broke a rule (${t.rule_break.rules})` : "failed the checks";
     if (t.outcome === "unscorable") return "could not be scored";
+    const gateFail = { failed_bias: "failed the 0.1-SD bench gate", sbc_failed: "failed simulation-based calibration", unproven: "unproven at this budget" };
+    if (gateFail[t.outcome]) return gateFail[t.outcome];
+    if (t.floor_violated) return `under the class floor (${isNum(t.raw_speedup) ? fmt.times(t.raw_speedup) : "no ratio"}): no gain`;
     if (!isNum(t.start_speedup)) return "no ratio recorded";
     return `${fmt.times(t.start_speedup)} the starting code`;
   }
@@ -306,7 +310,7 @@
     const cell = cellOf(row, taskId) || {};
     const t = tries.find((a) => a.trial_id === (pick || cell.best_trial)) || tries[0];
     const sol = t.solution || {};
-    const tone = t.outcome === "interrupted" || t.outcome === "unscorable" ? "warn" : t.outcome === "invalid" ? "bad" : isNum(t.start_speedup) && t.start_speedup >= gain() ? "good" : "mute";
+    const tone = t.outcome === "interrupted" || t.outcome === "unscorable" ? "warn" : t.outcome === "invalid" || t.outcome === "failed_bias" || t.outcome === "sbc_failed" ? "bad" : isNum(t.start_speedup) && t.start_speedup >= gain() ? "good" : "mute";
     const pair = (k, v) => `<div><span>${esc(k)}</span><b>${esc(v)}</b></div>`;
     const ended = { finished: "the agent finished", time_limit: "reached the time limit", agent_error: "the agent exited with an error", provider_limit: "the model provider cut it off", infrastructure: "the infrastructure failed", agent_crash: "the agent never started" };
     const facts = [];

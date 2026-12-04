@@ -24,13 +24,13 @@ import csv
 import hashlib
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
-from . import cmdstan, cost as cost_mod, gate, grid as grid_mod, models as models_mod, records, reference, tracks
+from . import cmdstan, cost as cost_mod, gate, grid as grid_mod, models as models_mod, records, reference, v2_fingerprint
 from .reference import LP, Reference
 
 BOOTSTRAP = 2000
@@ -623,7 +623,7 @@ def score(runs_dir: Path, out_dir: Path, g: Grid, baseline: str | None = None, l
           log=print, submissions: dict[str, Path] | None = None, track: str = "L1", *,
           strict: bool = False, target_ess: float = DEFAULT_TARGET_ESS) -> dict:
     if track not in ("L1", "L2", "L5"):
-        raise ValueError(f"apin score supports tracks L1, L2, L5 (got {track!r}; use `apin track run` for L3/L4)")
+        raise ValueError(f"apin score supports tracks L1, L2, L5 (got {track!r})")
     if not (isinstance(target_ess, (int, float)) and math.isfinite(target_ess) and target_ess > 0):
         raise ValueError(f"target_ess must be a positive finite number, got {target_ess!r}")
     digests = {k: hashlib.sha256(Path(p).read_bytes()).hexdigest() for k, p in (submissions or {}).items()}
@@ -645,7 +645,7 @@ def score(runs_dir: Path, out_dir: Path, g: Grid, baseline: str | None = None, l
             raise ValueError(f"label {ld.name!r} mixes {len(ids)} sampler identities (submission or options); "
                              "give each its own label")
         rows += lab
-    machine = tracks.machine_fingerprint() if track == "L2" else None
+    machine = v2_fingerprint.machine_fingerprint() if track == "L2" else None
     models = per_model(rows, g, strict=strict)
     ranking = rank(models, baseline, names, track=track)
     tab = table(ranking, models, baseline, names, track=track, machine=machine,

@@ -1,7 +1,7 @@
 # Technique Card: `pdmp-boomerang-zigzag`
 
 - **Axis:** 3 (Non-Reversible Continuous-Time PDMP Dynamics)
-- **Lanes:** `A3`, `A2`, `A0` | **Phase:** `adapt` + `transition` | **Requires:** `grad`
+- **Lanes:** `C2`, `O` | **Phase:** `adapt` + `transition` | **Requires:** `grad`
 - **Source:** `mschauer/ZigZagBoomerang.jl` (`src/boomerang.jl`, MIT, SHA `691afe2200fa99d762b58f5c5fd7894cc9342294`)
 - **References:** Bierkens, Grazzi, Kamatani, Roberts & Schauer (ICML 2020, *The Boomerang Sampler*); Bierkens, Fearnhead & Roberts (2019, *Zig-Zag*); Corbella, Spencer & Roberts (2022, *Automatic Zig-Zag*); Sutton & Fearnhead (2023, *Concave-Convex PDMP*).
 
@@ -18,5 +18,5 @@ Piecewise Deterministic Markov Processes (PDMPs) evolve $(x_t, v_t)$ along deter
 - Carry the velocity $v$ in `chain.aux` and declare its exact stationary law in `aux_spec`. Note: `invariance.py` checks **global balance** ($\pi \otimes \text{aux\_law}$ stationarity), so exact non-reversible PDMPs pass without needing detailed balance!
 
 ## Known Failure Modes & Validation
-- **Bound violation bias:** If numerical thinning underestimates $\bar{\lambda}(t)$, `invariance.py` catches the drift immediately (`max_z` / `b2_max` — route unadjusted approximate PDMPs to Track L4 only).
+- **Bound violation bias:** If numerical thinning underestimates $\bar{\lambda}(t)$, `invariance.py` catches the drift immediately (`max_z` / `b2_max` — route unadjusted approximate PDMPs to lane O only, where they are judged by their results (R-006)).
 - **Zero-refreshment reducibility:** BPS without occasional velocity refreshment can be reducible on spherical targets — include nonzero refreshment rate $\lambda_{\text{ref}} > 0$.

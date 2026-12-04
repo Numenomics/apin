@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Lanes | apin</title>
-    <meta name="description" content="The apin lanes: what an agent may change in each, what stays fixed, and the prompt that sends an agent there." />
+    <meta name="description" content="The apin v2 lanes: what an agent may change in each, what stays fixed, how a trial is scored, and the prompt that sends an agent there." />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .kind {
@@ -43,17 +43,15 @@
         <div id="lanes"></div>
       </section>
 
-      <section class="section" aria-labelledby="tracks">
+      <section class="section" aria-labelledby="scoring">
         <div class="section-head">
           <div>
-            <h2 id="tracks">Tracks</h2>
-            <p>A track ranks a finished sampler. Each track measures something different, and their results are never pooled.</p>
+            <h2 id="scoring">How a trial is scored</h2>
+            <p>
+              A trial's official score is its verified speed-up over Stan NUTS, which an independent verifier measures on the release panel (<code>v2-real-sbc-v3</code>). The author's own number is only a hint for the verification queue, and a trial without a verdict shows as pending verification. A posterior lane's frontier moves only when a verified speed-up beats the latest step by 20% (the first step needs 1.20&times; Stan NUTS) with a paired bootstrap 95% lower bound above 1.0, and the trial passed the 0.1-SD bench gate at this budget on every required model, with fresh-data SBC and, on C2, exact-draw invariance.
+            </p>
           </div>
         </div>
-        <div class="table-scroll"><table class="data" id="track-table"></table></div>
-        <p class="caption">
-          To enter a track, package the sampler under <code>records/&lt;release&gt;/&lt;track&gt;/&lt;date&gt;_&lt;slug&gt;/</code>, check it with <code>uv run apin records validate</code>, and open a pull request. The rules are in <a href="https://github.com/Numenomics/apin/blob/main/BENCH.md">BENCH.md</a>.
-        </p>
       </section>
     </main>
     <script src="/assets/site.js"></script>

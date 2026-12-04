@@ -1,12 +1,12 @@
-"""Systems autoresearch lane S2 (gradient and compiler speed).
+"""Lane S, engine part: gradient and compiler speed in the upstream Stan stack.
 
-Implements `autoresearch/RULINGS.md` R-008:
-  - Lane S2: scoped gradient/compiler patches (`upstream/math`, `upstream/stan`, `upstream/stanc3`,
+Implements `autoresearch/RULINGS.md` R-009 (autoresearch/lanes/S/engine/program.md):
+  - scoped gradient/compiler patches (`upstream/math`, `upstream/stan`, `upstream/stanc3`,
     `upstream/bridgestan`), enforcing:
       1. `allowed_paths` diff guard,
       2. clean-rebuild verification (hard ban on mixed ISA/SIMD builds, NM-A1-002 / W-27),
       3. finite-difference gradient parity (`max_rel_err < 1e-5`),
-      4. byte-identical draw canary at fixed seed (grants R-008 exact-math waiver of statistical test),
+      4. byte-identical draw canary at fixed seed (grants the R-009 byte-identical waiver of the statistical test),
       5. paired wall-clock per gradient call (`median_us` & speedup ratio).
 """
 
@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import tracks
+from . import v2_fingerprint
 from .models import ROOT
 
 
@@ -96,7 +96,7 @@ def finite_diff_gradient_check(
 
 
 def check_byte_identical_draws(baseline_files: list[Path], candidate_files: list[Path]) -> dict[str, Any]:
-    """Verify exact SHA-256 byte identity across paired draw CSV/binary outputs (R-008 waiver)."""
+    """Verify exact SHA-256 byte identity across paired draw CSV/binary outputs (R-009 waiver)."""
     b_map = {p.name: p for p in sorted(baseline_files)}
     c_map = {p.name: p for p in sorted(candidate_files)}
     if set(b_map) != set(c_map) or not b_map:
@@ -118,7 +118,7 @@ def check_byte_identical_draws(baseline_files: list[Path], candidate_files: list
         "waiver_granted": len(mismatches) == 0,
         "mismatches": mismatches,
         "digests": digests,
-        "reason": "byte-identical (R-008 exact-math waiver)" if not mismatches else f"differs on {mismatches}",
+        "reason": "byte-identical (R-009 waiver)" if not mismatches else f"differs on {mismatches}",
     }
 
 
@@ -199,7 +199,7 @@ def _patch_digest(repo_dir: Path, base_ref: str = "HEAD") -> str:
     return hashlib.sha256(r.stdout.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
-def evaluate_s2_trial(
+def evaluate_engine_trial(
     upstream: str,
     hypothesis: str,
     *,
@@ -218,10 +218,11 @@ def evaluate_s2_trial(
     upstream_dir: Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate one Lane S2 (Gradient & Compiler Speed) trial with clean-build, FD, and byte-identity gates."""
+    """One lane S engine trial (gradient and compiler speed): path guard, clean build, tests, FD gradient
+    parity, byte-identical draw canary and paired per-gradient timing."""
     t0 = time.perf_counter()
     repo_dir = Path(upstream_dir) if upstream_dir is not None else (ROOT / "upstream" / upstream)
-    run_dir = autoresearch_dir / "lanes" / "S2" / "runs" / run_id
+    run_dir = autoresearch_dir / "lanes" / "S" / "runs" / run_id / "engine"
     prior = (
         [json.loads(ln) for ln in (run_dir / "ledger.jsonl").read_text().splitlines() if ln.strip()]
         if (run_dir / "ledger.jsonl").is_file() else []
@@ -230,7 +231,7 @@ def evaluate_s2_trial(
 
     if not repo_dir.is_dir():
         return {
-            "trial_id": trial_id, "lane": "S2", "upstream": upstream,
+            "trial_id": trial_id, "lane": "S", "part": "engine", "upstream": upstream,
             "decision": "error_missing_upstream", "error": f"upstream directory not found: {repo_dir}",
             "wall_s": round(time.perf_counter() - t0, 3),
         }
@@ -241,7 +242,7 @@ def evaluate_s2_trial(
 
     if dry_run:
         return {
-            "trial_id": trial_id, "lane": "S2", "upstream": upstream, "candidate_sha": cand_sha,
+            "trial_id": trial_id, "lane": "S", "part": "engine", "upstream": upstream, "candidate_sha": cand_sha,
             "changed_files": changed, "paths_ok": paths_ok, "path_violations": violations,
             "decision": "dry_run_ok" if paths_ok else "dry_run_path_violation",
             "wall_s": round(time.perf_counter() - t0, 3),
@@ -250,7 +251,7 @@ def evaluate_s2_trial(
     row: dict[str, Any] = {
         "trial_id": trial_id,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "lane": "S2",
+        "lane": "S", "part": "engine",
         "upstream": upstream,
         "candidate_sha": cand_sha,
         "changed_files": changed,
@@ -264,7 +265,7 @@ def evaluate_s2_trial(
         "baseline_median_us": None,
         "candidate_median_us": None,
         "hypothesis": hypothesis,
-        "machine": tracks.machine_fingerprint(),
+        "machine": v2_fingerprint.machine_fingerprint(),
     }
     if not paths_ok:
         row.update(decision="discard_path_violation", wall_s=round(time.perf_counter() - t0, 3))
@@ -311,13 +312,19 @@ def evaluate_s2_trial(
         row["baseline_median_us"] = timing["baseline_median_us"]
         row["candidate_median_us"] = timing["candidate_median_us"]
         row["speedup_ratio"] = timing["speedup_ratio"]
-        sr = timing["speedup_ratio"]
-        if sr is not None and sr >= min_speedup:
-            row["decision"] = "keep"
-        else:
-            row["decision"] = "discard_no_gain"
+
+    # R-009: a speed patch is kept only when every check ran and passed. A run that skipped the
+    # finite-difference parity, the byte-identical canary or the paired timing is not a result.
+    missing = [name for name, val in (("finite-difference gradient parity", row["fd_ok"]),
+                                      ("byte-identical draw canary", row["byte_identical"]),
+                                      ("paired per-gradient timing", row["speedup_ratio"])) if val is None]
+    if missing:
+        row["decision"] = "unverified"
+        row["reason"] = "not run: " + ", ".join(missing)
+    elif row["speedup_ratio"] >= min_speedup:
+        row["decision"] = "keep"
     else:
-        row["decision"] = "keep_verified"
+        row["decision"] = "discard_no_gain"
 
     row["wall_s"] = round(time.perf_counter() - t0, 3)
     return _append_systems_ledger(run_dir, row)

@@ -1,86 +1,77 @@
 {
-  "schema_version": 1,
-  "updated": "2026-11-21",
+  "schema_version": 2,
+  "updated": "2026-12-03",
+  "note": "v2 task cards for the five lanes (O, C1, C2, C3 on the real-posterior panel of autoresearch/real_gate.json; S outside the posterior frontier). A result is at most 'passed the 0.1-SD bench gate at this budget' and counts only after an independent verifier posts verified_speedup.",
   "tasks": [
     {
-      "id": "a3-pdmp-blackbox",
-      "lane": "A3",
-      "priority": 10,
-      "title": "Black-box non-reversible PDMP (Boomerang / Zig-Zag / BPS) with exact invariance",
-      "codex_refs": ["pdmp-boomerang-zigzag"],
-      "goal": "Implement and benchmark a black-box PDMP (Boomerang elliptical flow around a learned Gaussian reference or automatic-thinning / Metropolis-adjusted Zig-Zag/BPS) using declared aux_spec, passing Tier 0/1 global-balance invariance at dims=(6,20) and real Stan posteriors.",
-      "bottlenecks": ["black-box thinning bounds", "refreshment rate vs reducibility", "cost per effective sample vs HMC"],
-      "starting_file": "autoresearch/lanes/A3/submission.py"
-    },
-    {
-      "id": "a2-funnel-neck-survival",
-      "lane": "A2",
-      "priority": 10,
-      "title": "Crack eight_schools_centered & pilots funnels without harming Gaussian ESS/cost",
-      "codex_refs": ["walnuts-drghmc"],
-      "goal": "Evolve multiscale transition dynamics (reversible WALNUTS micro-step halving, DRGHMC, or adaptive-refresh GHMC+Barker) that pass eight_schools_centered (R-hat < 1.01, zero bias) while keeping >= 0.9x a1_diag ESS/cost on blr/gp_regr/garch11.",
-      "bottlenecks": ["eight_schools_centered R-hat 1.014 -> < 1.01", "avoiding Barker cost drag on easy Gaussians"],
-      "starting_file": "autoresearch/lanes/A2/submission.py"
-    },
-    {
-      "id": "a1-heavy-tail-robust-fisher",
-      "lane": "A1",
+      "id": "o-pathfinder-importance",
+      "lane": "O",
       "priority": 9,
-      "title": "Unify Fisher low-rank preconditioning with heavy-tail MAD/score robustness & fast warmup",
-      "codex_refs": ["fisher-low-rank"],
-      "goal": "Combine robust diagonal scaling (MAD / Fisher score-variance) with low-rank correlation adaptation that beats a1_diag on all 4 passing Stan models AND improves dim=20 StudentT(nu=1.5) and banana without triggering funnel bias on eight_schools_centered.",
-      "bottlenecks": ["StudentT(nu=1.5) infinite variance", "banana curvature false low-rank", "Pathfinder/L-BFGS warmup seeding"],
-      "starting_file": "autoresearch/lanes/A1/submission.py"
+      "title": "Pathfinder or variational warm start with importance-weighted draws",
+      "codex_refs": ["surrogate-and-ess", "fisher-low-rank"],
+      "goal": "Replace part of Stan's warmup in approximate() with a cheap L-BFGS / Pathfinder fit and importance-weighted or short-NUTS-refined draws, so ESS_eff per cost rises on blr, gp_regr and garch11 without failing the 0.1-SD bench gate or SBC on eight_schools_noncentered.",
+      "bottlenecks": ["importance weights collapse on funnels", "fit cost against the evaluation budget", "SBC on data-dependent families"],
+      "starting_file": "autoresearch/lanes/O/submission.py"
     },
     {
-      "id": "a3-higher-order-symplectic-ghmc",
-      "lane": "A3",
-      "priority": 8,
-      "title": "Higher-order symplectic splitting + persistent-momentum GHMC / dynamic trajectory (MAMS/ChEES)",
-      "codex_refs": ["mams-microcanonical"],
-      "goal": "Test McLachlan/BCSS splitting, persistent-momentum GHMC, MAMS (unit_sphere aux_spec), and ChEES/NUTS-style trajectory adaptation across dims=(6,20) and 5 public Stan models.",
-      "bottlenecks": ["2-stage gradient overhead vs step-size gain", "momentum persistence tuning", "high-dim scaling"],
-      "starting_file": "autoresearch/lanes/A3/submission.py"
-    },
-    {
-      "id": "a0-ground-up-no-priors",
-      "lane": "A0",
-      "priority": 7,
-      "title": "Ground-up MCMC sampler from scratch (no priors) passing >= 4/5 public Stan models",
-      "codex_refs": [],
-      "goal": "Starting from the 43-line isotropic RWM stub in Lane A0, evolve a gradient-capable sampler from first principles that beats diagonal HMC across dims=(6,20) and passes >= 4/5 public Stan posteriors.",
-      "bottlenecks": ["scaling past d=6 where RWM collapses", "exact aux_spec invariance", "real Stan R-hat convergence"],
-      "starting_file": "autoresearch/lanes/A0/submission.py"
-    },
-    {
-      "id": "a4-nonlinear-transport-warmstart",
-      "lane": "A4",
+      "id": "c1-low-rank-fisher-metric",
+      "lane": "C1",
       "priority": 10,
-      "title": "Warm-start & nonlinear diffeomorphic transport (un-funneling + sinh-arcsinh + L-BFGS)",
+      "title": "Low-rank plus diagonal metric from gradient (Fisher) information with a cheaper warmup",
       "codex_refs": ["fisher-low-rank"],
-      "goal": "Evolve a fast frozen diffeomorphic transport map T: z -> theta in Lane A4 (verified automatically by round-trip inverse and finite-diff Jacobian checks) that un-funnels NealsFunnel / eight_schools_centered and whitens rotated Gaussians across dims=(6,20).",
-      "bottlenecks": ["adapt_cost on short horizon H=150", "exact triangular funnel unwarping", "heavy-tail sinh-arcsinh stability"],
-      "starting_file": "autoresearch/lanes/A4/submission.py"
+      "goal": "Return a low-rank + diagonal metric from adapt_metric() built from score covariance or draw covariance, with fewer adaptation evaluations than Stan's windowed warmup, so the fixed Stan NUTS gets more ESS_eff per cost on every required model and none falls under 0.5x.",
+      "bottlenecks": ["adaptation share of the budget", "garch11 and gp_regr curvature", "step size after the metric change"],
+      "starting_file": "autoresearch/lanes/C1/submission.py"
     },
     {
-      "id": "s2-gradient-compiler-speed",
-      "lane": "S2",
+      "id": "c2-walnuts-drghmc-kernel",
+      "lane": "C2",
       "priority": 8,
-      "title": "Gradient & compiler wall-clock optimization (stan-math / stanc3 / bridgestan) with byte-identical canary",
-      "codex_refs": [],
-      "goal": "Cut wall-clock per gradient evaluation in stan-math / stanc3 / bridgestan under clean-rebuild, finite-difference parity, and byte-identical draw canary (R-008 exact-math waiver).",
-      "bottlenecks": ["clean rebuild enforcement (W-27)", "Eigen reverse-mode aliasing"],
-      "starting_file": "autoresearch/lanes/S2/program.md"
+      "title": "Locally adaptive step size kernels (WALNUTS / DRGHMC) that keep the target invariant",
+      "codex_refs": ["walnuts-drghmc"],
+      "goal": "Implement a transition() whose step size adapts within the trajectory while keeping the target invariant (exact-draw invariance gate with declared aux_spec and fresh-worker replay), so eight_schools_noncentered and gp_regr mix faster per cost than the fixed-metric NUTS start.",
+      "bottlenecks": ["reversibility of the step-size choice", "extra gradients per transition", "invariance gate per evals_per_step value"],
+      "starting_file": "autoresearch/lanes/C2/submission.py"
     },
     {
-      "id": "s3-rewind-calibration-auarc",
-      "lane": "S3",
+      "id": "c2-microcanonical-mams",
+      "lane": "C2",
+      "priority": 7,
+      "title": "Metropolis-adjusted microcanonical dynamics (MAMS) with a declared unit-sphere momentum",
+      "codex_refs": ["mams-microcanonical"],
+      "goal": "Implement MAMS as an init_kernel()/transition() pair with a declared aux_spec, passing the C2 invariance gate and the 0.1-SD bench gate on every required model at a higher ESS_eff per cost than the start.",
+      "bottlenecks": ["energy error control", "trajectory length tuning from warmup_state", "aux stationarity"],
+      "starting_file": "autoresearch/lanes/C2/submission.py"
+    },
+    {
+      "id": "c3-monotone-transport-unfunnel",
+      "lane": "C3",
+      "priority": 9,
+      "title": "Triangular monotone transport that un-funnels hierarchical models and whitens the rest",
+      "codex_refs": ["mpart-monotone-transport"],
+      "goal": "Fit a triangular monotone (or sinh-arcsinh plus affine) map in adapt_transport() with correct forward, inverse and pullback_grad, so latent NUTS beats the start on eight_schools_noncentered, blr and garch11 and keeps every required model above 0.5x.",
+      "bottlenecks": ["fit cost inside the adaptation share", "Jacobian and inverse checks", "heavy tails after the map"],
+      "starting_file": "autoresearch/lanes/C3/submission.py"
+    },
+    {
+      "id": "s-engine-gradient-speed",
+      "lane": "S",
       "priority": 6,
-      "title": "Rewind calibration & agent grading (AUARC across invariance & transport bug-fix tasks)",
+      "title": "Gradient and compiler wall-clock speed (stan-math, stanc3, bridgestan) with a byte-identical canary",
       "codex_refs": [],
-      "goal": "Grade agent models and harness configurations on reproducible rewind tasks where base fails hidden invariance/efficiency checks and reference passes.",
-      "bottlenecks": ["expanding upstream commit-pair rewind tasks", "AUARC tracking across agent models"],
-      "starting_file": "autoresearch/lanes/S3/tasks.json"
+      "goal": "Cut wall-clock per gradient evaluation in an upstream submodule under a clean rebuild, finite-difference parity and a byte-identical draw canary (RULINGS R-009). Score with `apin autoresearch eval-s engine`.",
+      "bottlenecks": ["clean rebuild enforcement", "Eigen reverse-mode aliasing"],
+      "starting_file": "autoresearch/lanes/S/engine/program.md"
+    },
+    {
+      "id": "s-rewind-suite",
+      "lane": "S",
+      "priority": 5,
+      "title": "Rewind suite: new pre-registered bug-fix tasks for the C2 and C3 gates",
+      "codex_refs": [],
+      "goal": "Add rewind tasks where a base fixture fails the v2 gate (C2 invariance or C3 transport checks) and a reference fixture passes, and keep `apin autoresearch eval-s rewind --mode base|reference` calibrated.",
+      "bottlenecks": ["base must fail and reference pass on every run", "task runtime"],
+      "starting_file": "autoresearch/lanes/S/rewind/tasks.json"
     }
   ]
 }

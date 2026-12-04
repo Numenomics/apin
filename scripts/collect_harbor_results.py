@@ -28,10 +28,10 @@ DEFAULT_PRICING = ROOT / "benchmarks" / "pricing.json"
 RULE_BREAKS = ROOT / "benchmarks" / "rule_breaks.json"
 DEFAULT_OUT_JSON = ROOT / "flywheel" / "public" / "data" / "benchmark.json"
 TASKS_DIR = ROOT / "harbor" / "tasks"
-DEFAULT_RELEASE = "bench-v0.4.0"  # the current release. A job is never assigned to it by default.
+DEFAULT_RELEASE = "bench-v2.0.0"  # the current release. A job is never assigned to it by default.
 
 _TEST_CMD_RE = re.compile(
-    r"\b(pytest|apin\s+(invariance|autoresearch\s+eval|score|track)|harbor/verify\.py|verify\.py)\b"
+    r"\b(pytest|apin\s+(invariance|v2\s+\w+|autoresearch\s+(eval|screen)|score|track)|harbor/verify\.py|verify\.py)\b"
 )
 _TRIVIAL_CONSTS = frozenset({-1, 0, 1, 2, -1.0, 0.0, 1.0, 2.0})
 
@@ -290,6 +290,9 @@ def parse_trial_dir(trial_dir: Path, pricing: dict[str, Any], *, release_tag: st
             except ValueError:
                 pass
 
+    if "outcome" not in reward_data and isinstance(reward_data.get("outcome_code"), int) \
+            and 1 <= reward_data["outcome_code"] <= len(V2_OUTCOME_CODES):
+        reward_data["outcome"] = V2_OUTCOME_CODES[reward_data["outcome_code"] - 1]  # reward.json only
     rewards_map = ver_res.get("rewards") or {}
     reward = float(reward_data.get("reward", rewards_map.get("reward") or 0.0))
     passed = bool(reward_data.get("passed")) if "passed" in reward_data else (reward > 0.0)
@@ -330,6 +333,13 @@ def parse_trial_dir(trial_dir: Path, pricing: dict[str, Any], *, release_tag: st
         "rate_limited": rate_limited,
         "reward": round(reward, 6),
         "verifier_outcome": reward_data.get("outcome"),
+        "partial": bool(reward_data.get("partial")),
+        "v2_outcome": reward_data.get("v2_outcome"),
+        "raw_speedup": reward_data.get("raw_speedup"),
+        "floor_violated": reward_data.get("floor_violated"),
+        "sbc_passed": reward_data.get("sbc_passed"),
+        "invariance_passed": reward_data.get("invariance_passed"),
+        "per_model_ratio": reward_data.get("per_model_ratio") or {},
         "ref_speedup": reward_data.get("ref_speedup"),
         "start_speedup": reward_data.get("start_speedup", reward_data.get("speedup")),
         "reference": reward_data.get("reference"),
@@ -429,10 +439,7 @@ def load_task_meta(task_ids: list[str], tasks_dir: Path = TASKS_DIR) -> dict[str
         frozen_path = tasks_dir / task_id / "tests" / "frozen_scores.json"
         if frozen_path.is_file():
             scores = (json.loads(frozen_path.read_text(encoding="utf-8")).get("scores") or {})
-            info["denominators"] = {
-                role: (float(entry["soft_min_eff"]) if entry.get("valid") and entry.get("soft_min_eff") else None)
-                for role, entry in scores.items()
-            }
+            info["denominators"] = {role: _frozen_value(entry) for role, entry in scores.items()}
         meta[task_id] = info
     return meta
 
@@ -456,7 +463,7 @@ INVALID_FLOOR = 0.1  # a task with no valid attempt enters the geometric mean at
 OUTCOMES = ("solved", "improved", "no_gain", "invalid")
 # Not evidence about the agent: the run was cut off, or the verifier could not score a valid
 # result because one of its own denominators failed. Both are left out of every count.
-NOT_SCORED = ("interrupted", "unscorable")
+NOT_SCORED = ("interrupted", "unscorable", "partial")
 SCORING_NOTES = {
     "reference": "A speed-up is a sampler's efficiency relative to the starting code, on hidden seeds, "
                  "in a sealed container with a 24-hour limit.",
@@ -491,6 +498,26 @@ def _num(v: Any) -> float | None:
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
+def _frozen_value(entry: Any) -> float | None:
+    """A frozen denominator as one number: v2 (`report`) the geometric mean ESS_eff per cost over
+    its required models when it passed, v1 its `soft_min_eff`."""
+    if not isinstance(entry, dict):
+        return None
+    rep = entry.get("report")
+    if isinstance(rep, dict):
+        if rep.get("outcome") != "passed":
+            return None
+        vals = [_num(t.get("ess_eff_per_cost")) for t in rep.get("targets") or [] if t.get("required")]
+        return _geomean([v for v in vals if v]) if vals and all(v and v > 0 for v in vals) else None
+    return float(entry["soft_min_eff"]) if entry.get("valid") and entry.get("soft_min_eff") else None
+
+
+# v2 verifier outcomes that failed a check: aggregated as invalid (the attempt left no passing file).
+V2_FAILED = ("failed_bias", "sbc_failed", "unproven")
+# harbor/verify.py OUTCOMES, in order: reward.json's `outcome_code` is the 1-based index.
+V2_OUTCOME_CODES = ("invalid", "failed_bias", "sbc_failed", "unproven", "unscorable", "no_gain", "improved", "solved")
+
+
 def classify_attempt(trial: dict[str, Any]) -> dict[str, Any]:
     """Normalise one attempt, old or new, to: termination, outcome, ratio fields.
 
@@ -513,12 +540,21 @@ def classify_attempt(trial: dict[str, Any]) -> dict[str, Any]:
         t.update({"outcome": "interrupted", "passed": False, "reward": 0.0, "ref_speedup": None, "start_speedup": None,
                   "frontier_speedup": None, "gap_closed": None})
         return t
+    if t.get("partial"):
+        # A smoke run on a partial panel (fewer models, reps or SBC data sets) is never a result.
+        t.update({"outcome": "partial", "reward": 0.0})
+        return t
     reported = t.get("verifier_outcome")
     start, ref = _num(t.get("start_speedup")), _num(t.get("ref_speedup"))
+    v2 = str(t.get("release") or "").startswith("bench-v2.")
     if reported in OUTCOMES or reported == "unscorable":
         outcome = reported
+    elif reported in V2_FAILED:
+        outcome = "invalid"
     elif t["category"] == "rewind":
         outcome = "solved" if t.get("passed") else "invalid"
+    elif v2:
+        outcome = "unscorable"  # a v2 attempt without the verifier's outcome: never guessed from ratios
     elif not t.get("passed"):
         outcome = "invalid"
     elif start is None or start < 1.0 + IMPROVED_MARGIN:
@@ -541,10 +577,14 @@ def _summarise_task(rows: list[dict[str, Any]]) -> dict[str, Any]:
     valid = [r for r in scored if r["outcome"] != "invalid"]
     # An invalid attempt enters the task mean at INVALID_FLOOR: worse than returning the
     # starting code unchanged (1.0), and still a number the geometric mean can use.
-    ratios = [INVALID_FLOOR if r["outcome"] == "invalid" else (_num(r.get("start_speedup")) or 0.0) for r in scored]
+    # A floor violation (v2) earns reward 0 like a failed attempt, so it ranks like one: it enters
+    # at INVALID_FLOOR too (its raw speed-up stays in the trial's details, never in the ranking).
+    ratios = [INVALID_FLOOR if (r["outcome"] == "invalid" or r.get("floor_violated"))
+              else (_num(r.get("start_speedup")) or 0.0) for r in scored]
     refs = [v for v in (_num(r.get("ref_speedup")) for r in valid) if v is not None]
     counts = {o: sum(1 for r in scored if r["outcome"] == o) for o in OUTCOMES}
-    best = max(scored, key=lambda r: (r["outcome"] != "invalid", _num(r.get("start_speedup")) or 0.0), default=None)
+    best = max(scored, key=lambda r: (r["outcome"] != "invalid" and not r.get("floor_violated"),
+                                      _num(r.get("start_speedup")) or 0.0), default=None)
     return {
         "attempts": len(scored),
         "interrupted": len(rows) - len(scored),

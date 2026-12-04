@@ -1,13 +1,16 @@
 """walnutpie's stan_cli (flatironinstitute/walnutpie, built from upstream/walnutpie).
 
 stan_cli samples one chain per process from a BridgeStan model library, so
-this adapter builds the .so with BridgeStan and starts one process per chain.
-Chain c gets seed + c.
+this adapter resolves the .so through stan_library.library() (a prebuilt
+directory from $APIN_PREBUILT_DIR, else a build from the BridgeStan tree) and
+starts one process per chain. Chain c gets seed + c. With prebuilt libraries
+each chain runs with LD_LIBRARY_PATH at the prebuilt directory, so the model's
+TBB runtime loads without the BridgeStan tree.
 
 Settings (option, else environment variable):
   cli=PATH         stan_cli binary            (WALNUTPIE_CLI; default
                                                upstream/walnutpie/build/examples/stan_cli)
-  bridgestan=PATH  BridgeStan source tree     (BRIDGESTAN)
+  bridgestan=PATH  BridgeStan source tree     (BRIDGESTAN; not needed with $APIN_PREBUILT_DIR)
   flags=...        extra stan_cli flags, space separated (e.g. "--metric-window 50")
 """
 
@@ -46,26 +49,37 @@ class Adapter(Sampler):
         return Path(raw).expanduser().resolve()
 
     @property
+    def prebuilt(self) -> Path | None:
+        return stan_library.resolve_prebuilt_dir()
+
+    @property
     def bridgestan(self) -> Path:
         raw = self.opt("bridgestan") or os.environ.get("BRIDGESTAN")
         if not raw:
-            raise RuntimeError("no BridgeStan tree: pass --opt bridgestan=PATH or set BRIDGESTAN")
+            raise RuntimeError("no BridgeStan tree: pass --opt bridgestan=PATH, set BRIDGESTAN or "
+                               f"set {stan_library.PREBUILT_ENV}")
         return Path(raw).expanduser().resolve()
 
     def check(self) -> None:
         if not self.cli.is_file():
             raise RuntimeError(f"stan_cli not found at {self.cli}; build upstream/walnutpie (PROTOCOL.md)")
-        if not (self.bridgestan / "Makefile").is_file():
+        if self.prebuilt is None and not (self.bridgestan / "Makefile").is_file():
             raise RuntimeError(f"{self.bridgestan} is not a BridgeStan source tree")
 
     def describe(self) -> dict:
-        return {"cli": str(self.cli), "bridgestan": str(self.bridgestan), "flags": self.opt("flags", "")}
+        pdir = self.prebuilt
+        lib = {"prebuilt": str(pdir)} if pdir is not None else {"bridgestan": str(self.bridgestan)}
+        return {"cli": str(self.cli), **lib, "flags": self.opt("flags", "")}
 
     def build(self, stan_file: Path) -> Path:
-        return stan_library.build(self.bridgestan, stan_file, self.settings.build_dir)
+        if self.prebuilt is not None:
+            return stan_library.library(stan_file, self.settings.build_dir)
+        return stan_library.library(stan_file, self.settings.build_dir, bridgestan_root=self.bridgestan)
 
     def argv(self, so: Path, req: RunRequest, c: int) -> list[str]:
-        return [str(self.cli), str(so), str(req.data_file), "--seed", str(req.seed + c),
+        pdir = self.prebuilt
+        env = ["env", f"LD_LIBRARY_PATH={pdir}"] if pdir is not None else []
+        return env + [str(self.cli), str(so), str(req.data_file), "--seed", str(req.seed + c),
                 "--warmup", str(req.warmup), "--samples", str(req.draws),
                 "--output", str(req.out_dir / f"chain_{c}.csv")] + (self.opt("flags") or "").split()
 

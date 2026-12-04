@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from harness import ipc, logdensity, sandbox, shapes
+import numpy as np
+
+from harness import v2_eval, v2_ipc
 
 ROOT = Path(__file__).parent.parent
-EXAMPLES = ROOT / "examples" / "samplers"
+O_START = ROOT / "autoresearch" / "lanes" / "O" / "start.py"
 
 
 def _linux_sandbox_available() -> bool:
@@ -32,64 +34,67 @@ def _linux_sandbox_available() -> bool:
     return probe.returncode == 0
 
 
-def test_normal_submission_runs_under_strict_sandbox(tmp_path, monkeypatch):
-    """A legitimate sampler (hmc.py) succeeds cleanly with APIN_SANDBOX=strict on Linux."""
-    if not _linux_sandbox_available():
-        pytest.skip("Linux Landlock/seccomp unavailable in this environment")
-    monkeypatch.setenv(sandbox.ENV_SANDBOX, "strict")
-    tgt = shapes.IllCondGaussian(dim=3, seed=7, rotated=True, kappa=10.0)
-    budget = logdensity.Budget(chains=1, draws=20, max_evaluations=50_000, max_seconds=30.0)
-    draws, summary = ipc.execute_run_isolated(
-        tgt, EXAMPLES / "hmc.py", budget, run_seed=11, work_dir=tmp_path, replay_count=3,
-    )
-    assert draws.shape == (1, 20, 3)
-    assert summary["replay"]["replayed_singles"] == 3
+class _Normal:
+    """A standard normal target for the confined v2 workers."""
+
+    def __init__(self, dim: int = 3):
+        self.dim = dim
+
+    def param_unc_num(self) -> int:
+        return self.dim
+
+    def log_density(self, x, propto=False, jacobian=True):
+        x = np.asarray(x, dtype=float)
+        return -0.5 * float(x @ x)
+
+    def log_density_gradient(self, x, propto=False, jacobian=True):
+        x = np.asarray(x, dtype=float)
+        return -0.5 * float(x @ x), -x
 
 
-def test_sandbox_blocks_secret_file_read_file_write_and_network_bypass(tmp_path, monkeypatch):
-    """Even when a submission passes AST import lint (e.g. pure NumPy file I/O) or bypasses it,
-    Landlock + seccomp block secret file reads, file writes, and network sockets."""
-    if not _linux_sandbox_available():
-        pytest.skip("Linux Landlock/seccomp unavailable in this environment")
-    monkeypatch.setenv(sandbox.ENV_SANDBOX, "strict")
+_BUDGET = v2_eval.ApproxBudget(max_draws=40, max_evaluations=800, max_seconds=30.0)
 
+
+@pytest.mark.skipif(not _linux_sandbox_available(), reason="Landlock + seccomp not available on this host")
+def test_normal_submission_runs_under_strict_sandbox(tmp_path):
+    """The lane O starting code runs in a strictly confined v2 worker and returns its draws."""
+    res = v2_ipc.run_isolated_approximate(_Normal(), O_START, _BUDGET, seed=11,
+                                          cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS, strict_sandbox=True)
+    assert res.draws.shape[1] == 3 and np.all(np.isfinite(res.draws))
+
+
+@pytest.mark.skipif(not _linux_sandbox_available(), reason="Landlock + seccomp not available on this host")
+def test_sandbox_blocks_secret_file_read_file_write_and_network_bypass(tmp_path):
     secret = tmp_path / "secret.txt"
-    secret.write_text("1.0 2.0\n")
-    smuggle = tmp_path / "smuggled.npy"
-
-    # 1. File read outside allowed roots is blocked by Landlock even via allowed numpy I/O
-    sub_read = tmp_path / "evil_read.py"
+    secret.write_text("TOP_SECRET_FLAG")
+    target = tmp_path / "pwn.txt"
+    # 1. Reading any file other than its own source is blocked by Landlock, even with the lint bypassed.
+    sub_read = tmp_path / "sub_read.py"
     sub_read.write_text(
-        "import numpy as np\n"
-        "def adapt(oracle, budget, rng):\n"
-        f"    np.loadtxt({str(secret)!r})\n"
-        "    x = np.zeros(oracle.dim)\n"
-        "    oracle.log_density(x)\n"
-        "    return {}, (x, None), [1.0], 'none'\n"
-        "def transition(tuning, chain, oracle, rng):\n"
-        "    return chain.position, None\n"
+        "requires = ['grad']\n"
+        "def approximate(oracle, budget, rng):\n"
+        f"    data = __builtins__['open']({str(secret)!r}).read() if isinstance(__builtins__, dict) "
+        f"else __builtins__.open({str(secret)!r}).read()\n"
+        "    raise RuntimeError('read ' + data)\n"
     )
-    tgt = shapes.IllCondGaussian(dim=2, seed=1)
-    counter = logdensity.Counter(tgt, max_evaluations=1000, max_seconds=10.0)
-    budget = logdensity.Budget(1, 5, 1000, 10.0)
-    with pytest.raises(RuntimeError, match="Permission"):
-        ipc.run_isolated_adapt(counter, sub_read, budget, run_seed=1)
-
-    # 2. File write to /tmp or tmp_path is blocked by Landlock even via allowed numpy I/O
-    sub_write = tmp_path / "evil_write.py"
+    with pytest.raises(Exception) as exc:
+        v2_ipc.run_isolated_approximate(_Normal(), sub_read, _BUDGET, seed=1,
+                                        cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS, strict_sandbox=True)
+    assert "TOP_SECRET_FLAG" not in str(exc.value)
+    # 2. Writing a file is blocked too.
+    sub_write = tmp_path / "sub_write.py"
     sub_write.write_text(
-        "import numpy as np\n"
-        "def adapt(oracle, budget, rng):\n"
-        f"    np.save({str(smuggle)!r}, np.zeros(2))\n"
-        "    x = np.zeros(oracle.dim)\n"
-        "    oracle.log_density(x)\n"
-        "    return {}, (x, None), [1.0], 'none'\n"
-        "def transition(tuning, chain, oracle, rng):\n"
-        "    return chain.position, None\n"
+        "requires = ['grad']\n"
+        "def approximate(oracle, budget, rng):\n"
+        f"    f = __builtins__['open']({str(target)!r}, 'w') if isinstance(__builtins__, dict) "
+        f"else __builtins__.open({str(target)!r}, 'w')\n"
+        "    f.write('x')\n"
+        "    raise RuntimeError('wrote')\n"
     )
-    with pytest.raises(RuntimeError, match="Permission"):
-        ipc.run_isolated_adapt(counter, sub_write, budget, run_seed=2)
-    assert not smuggle.exists()
+    with pytest.raises(Exception):
+        v2_ipc.run_isolated_approximate(_Normal(), sub_write, _BUDGET, seed=2,
+                                        cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS, strict_sandbox=True)
+    assert not target.exists()
 
     # 3. IPv4 / IPv6 network socket creation is blocked by seccomp-BPF even if AST lint is bypassed
     net_probe = subprocess.run(

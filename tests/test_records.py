@@ -7,12 +7,12 @@ import pytest
 from harness import records
 
 
-def _make_record(tmp_path, *, track="L1", license_id="BSD-3-Clause", with_inv=True):
+def _make_record(tmp_path, *, track="C2", license_id="BSD-3-Clause", with_inv=True):
     d = tmp_path / "2026-11-20_demo"
     d.mkdir(parents=True)
     (d / "submission.py").write_text(
         "import numpy as np\n"
-        "def adapt(oracle, budget, rng): ...\n"
+        "def init_kernel(warmup_state, rng): ...\n"
         "def transition(tuning, chain, oracle, rng): ...\n"
     )
     (d / "submission.json").write_text(json.dumps({
@@ -25,7 +25,7 @@ def _make_record(tmp_path, *, track="L1", license_id="BSD-3-Clause", with_inv=Tr
         "capabilities_requested": ["grad"],
         "kernel_class": "reversible",
         "aux_spec_summary": "none",
-        "reproduce_cmd": "uv run apin run logdensity --opt sampler=submission.py",
+        "reproduce_cmd": "uv run apin autoresearch gate --lane C2 --submission submission.py",
     }))
     (d / "pins.toml").write_text('[apin]\nharness_sha = "deadbeef"\n')
     (d / "README.md").write_text("# Demo submission\n")
@@ -46,13 +46,17 @@ def test_validate_record_dir_accepts_valid_and_rejects_violations(tmp_path):
     with pytest.raises(ValueError, match="license"):
         records.validate_record_dir(bad_lic)
 
-    no_inv = _make_record(tmp_path / "no_inv", track="L1", with_inv=False)
+    no_inv = _make_record(tmp_path / "no_inv", track="C2", with_inv=False)
     with pytest.raises(ValueError, match="invariance.md"):
         records.validate_record_dir(no_inv)
 
-    # L4 unadjusted does not require invariance.md
-    l4 = _make_record(tmp_path / "l4", track="L4", with_inv=False)
-    assert records.validate_record_dir(l4)["track"] == "L4"
+    # Lane O (an approximate() file) needs no invariance.md
+    o_lane = _make_record(tmp_path / "o", track="O", with_inv=False)
+    assert records.validate_record_dir(o_lane)["track"] == "O"
+
+    # A retired v1 track is refused
+    with pytest.raises(ValueError, match="unknown track"):
+        records.validate_record_dir(_make_record(tmp_path / "l1", track="L1"))
 
 
 def test_paired_hierarchical_bootstrap():

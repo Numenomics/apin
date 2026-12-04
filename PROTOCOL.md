@@ -1,6 +1,6 @@
 # Measurement protocol
 
-This file says how apin measures a sampler or a patch, what a runner must write, and the mistakes that cost the most time in the past. `apin run` and `apin score` implement the protocol. Where they leave a choice to you, this file says what to choose.
+This file says how apin measures a sampler or a patch, what a runner must write, and the mistakes that cost the most time in the past. Two tools implement it. `apin run` and `apin score` measure external samplers (CmdStan, nutpie, Pathfinder, walnutpie) on the full model grid. The v2 lane evaluation (`apin autoresearch screen`, `eval`, `gate`, `verify-next` and the Harbor verifier) measures a lane file on the release panel; its section is "The v2 lane evaluation" below. Where the tools leave a choice to you, this file says what to choose.
 
 ## The grid
 
@@ -8,7 +8,7 @@ The core set is the 21 posteriordb models in `models/manifest.json`. Each has a 
 
 Each cell is one sampler, one model and one rep:
 
-- 4 chains, 1000 warmup iterations, and the draws per chain in the model's `budget` in `models/manifest.json`: 5000 for most models, 10 000 for lsat_model and 20 000 for accel_gp. These budgets are what stock NUTS needs to be proven right at the gate's tolerance (BENCH.md, "The budget"). `--chains`, `--warmup` and `--draws` override them for experiments, but the scorer marks a rep with another budget wrong. CmdStan saves its warmup draws so that their gradient count is known. `read_csv` keeps them apart, and they are never scored.
+- 4 chains, 1000 warmup iterations, and the draws per chain in the model's `budget` in `models/manifest.json`: 5000 for most models, 10 000 for lsat_model and 20 000 for accel_gp. These budgets are what stock NUTS needs to pass the 0.1-SD bench gate at this budget (BENCH.md, "The budget"). `--chains`, `--warmup` and `--draws` override them for experiments, but the scorer marks a rep with another budget wrong. CmdStan saves its warmup draws so that their gradient count is known. `read_csv` keeps them apart, and they are never scored.
 - 3 reps for development, 5 for a benchmark result. Rep r uses seed BASE + 1000·r, with BASE 20260819 unless `--base-seed` says otherwise. Chains inside a rep get the chain id or seed offset that their sampler uses (CmdStan `id=c+1`; walnutpie `seed+c`).
 - Use at most 4 cores for the whole grid. The harness does not enforce this. The old campaign ran on a 12-core Ryzen 9 5900X and kept to 4 cores so that memory bandwidth and turbo states were comparable between arms. A rep's 4 chains run in parallel. Run one grid at a time.
 
@@ -24,7 +24,7 @@ Every rep gets a verdict from the correctness gate (next section): right, wrong 
 |---|---|
 | `ess_per_cost` | **Primary efficiency:** credited ESS divided by target-calibrated cost `n_density + r_m * n_gradient (+ r_hvp * n_hvp + r_hess * n_hess)`, warmup included, where `r_m >= 1.0` is measured once per model through BridgeStan (`models/costs.json`). Missing `r_m` is a hard error. Checkpoint `cost_to_gate` (earliest prefix checkpoint passing the 0.1-SD gate) is also recorded per rep and compared via paired hierarchical bootstrap. |
 | `ess_per_eval` | Diagnostic 1:1 efficiency: credited ESS divided by every density and gradient evaluation, warmup included. It does not depend on load, depends on the machine only through floating-point results, and does not let a sampler hide work in warmup. Needs complete counts; an adapter that cannot count all evaluations sets `timing.uncounted`. |
-| `ess_per_s` | credited ESS divided by the sum of the record's `chain_s` entries. For CmdStan and `logdensity`, each entry is that chain's own time (warmup plus sampling), removing parallel dispatch. For nutpie every entry is the wall time of the whole batch. `overhead_ratio` (`overhead_s / eval_s`) is printed alongside. |
+| `ess_per_s` | credited ESS divided by the sum of the record's `chain_s` entries. For CmdStan, each entry is that chain's own time (warmup plus sampling), removing parallel dispatch. For nutpie every entry is the wall time of the whole batch. `overhead_ratio` (`overhead_s / eval_s`) is printed alongside. |
 
 Never compare numbers that use different conventions. A report states which one it uses.
 
@@ -50,10 +50,10 @@ For each checked quantity j (a function of a series), with e_j the error of the 
 
 - wrong, before the tests below, when a function whose reference value is exact (its reference SD is 0) misses that value by more than 1e-6 (relative) and the halves agree on it. When the halves disagree, the miss only blocks right: the rep goes through the tests below, can still be wrong on another quantity, and is unproven where it would have been right;
 - wrong when some |e_j| − z_w·s_j exceeds the tolerance 0.1 on a quantity the two halves of the reference agree on, z_w the Bonferroni value for all quantities of all reps at 1 % per model. The halves disagree when their estimates differ by more than 5 times the smaller of their two MCSEs. A half whose MCSE is 0 claims an exact estimate, so against it any difference above 1e-6 is a disagreement, relative to the larger magnitude of the two estimates when that is above 1 in absolute value; with both MCSEs positive, 5 times the smaller decides however small it is. A quantity the halves disagree on can keep the rep from right but cannot make it wrong (BENCH.md, rule 1);
-- right when every |e_j| + 1.645·s_j is below 0.1 and no exact value is missed;
+- right when every |e_j| + z_r·s_j is below 0.1 and no exact value is missed, z_r = Φ⁻¹(1 − `gate.ALPHA_RIGHT`): 2.576 at the default 0.5 % per rep, 3.090 under `--strict` (the historical rates below were measured with the original 1.645, a 5 % level);
 - unproven otherwise.
 
-Both tests trust s_j. So they run only on chains that look mixed: split R-hat below 1.01 and bulk and tail ESS of at least 400 on every series, and no two chains near-identical. Chains that fail this are unproven, not wrong. With strong autocorrelation and few effective draws, the ESS estimate is itself noisy and understates the MCSE. The old gate called such correct runs wrong.
+Both tests trust s_j. So they run only on chains that look mixed: split R-hat below 1.01 and bulk and tail ESS of at least 400 on every series. Chains that fail this are unproven, not wrong. With strong autocorrelation and few effective draws, the ESS estimate is itself noisy and understates the MCSE. The old gate called such correct runs wrong.
 
 The rates, from `harness/gate_rates.py` (`results/tables/gate_rates.md`):
 
@@ -94,61 +94,22 @@ The old walnutpie arms (W-63 to W-133) used Pathfinder inits listed in `scratch/
 5. Run the grid with a new `--label` per arm and score with `--baseline`.
 6. Write the record under `results/records/` and update `upstream/STATUS.md` in the same commit. If a later result contradicts a record, add a dated correction at the top of the old record and at the place where the claim was made. Do not delete the old text.
 
-## Slice 2 kernel ABI & cost unit (`harness/logdensity.py`, `harness/cost.py`)
+For lane S, `apin autoresearch eval-s engine` automates steps 2 to 4 for one upstream submodule: a path guard, a clean rebuild, finite-difference gradient parity, the byte-identical draw canary and paired per-gradient timing (`autoresearch/lanes/S/engine/program.md`).
 
-- Submissions implement `adapt(oracle, budget, rng) -> (tuning, chain0, betas, aux_spec)` and `transition(tuning, chain, oracle, rng) -> chain_next`.
-- Each chain runs `adapt`, `sample`, and unbilled `replay` in separate `OMP_NUM_THREADS=1` child processes under a hard wall-clock deadline; raw unconstrained draws are stored in `unconstrained.npz` with shape `(runs, walkers, draws, dim)` and cold walkers (`beta == 1.0`) are constrained to `chain_<c>.csv`.
-- `timing.extra` records split `adapt_*` and `transition_*` counts (`density_evals`, `gradient_evals`, `hvp_evals`, `hess_evals`), `eval_s`, `overhead_s`, `overhead_ratio`, `walkers`, `betas`, `tempered`, `tuning_sha256`, `replay_singles`, `replay_window`, and `bridgestan_key`.
-- `apin costs build` measures `r_grad` at raw reference draws into `models/costs.json`; `apin score` ranks by models passing the 0.1-SD gate, then by `ess_per_cost` against baseline (keeping 1:1 `ess_per_eval`, `ess_per_s`, and `overhead_ratio` alongside), and hashes Stan model, data, reference+halves, BridgeStan build, and gate source in `gate.json`.
+## The v2 lane evaluation
 
----
+A lane file (O, C1, C2 or C3) is measured by `harness/real_gate.py` and `harness/v2_eval.py` on the panel of `autoresearch/real_gate.json`. BENCH.md, "v2: how the lanes and the benchmark are scored", states the decision rules. This section gives the measurement.
 
-## The log-density seam
+- **The panel.** Models, replicates, seeds and budgets come from a `PanelSpec` (`harness/v2_panel.py`). Each replicate's seed, budget stratum and budget are a function of `(panel_version, panel_seed, model, rep)` only. The official panel is every required and reported model of the gate at its `reps` (3), at the public panel seed 20261202, with 24 SBC data sets per family. Any other `--models`, `--reps` or `--seed` makes a run partial or exploratory, never a result.
+- **The oracle.** The density is on the unconstrained space, with the Jacobian of the constraining transform and all constants (BridgeStan with `jacobian=True, propto=False`). `theta` must be a float array of shape `(dim,)`. A point the model rejects has log density `−inf`; the submission never sees the exception. The parent's `Counter` (`harness/logdensity.py`) charges every call before evaluation, keeps the budget limits sticky and, for C2, checks step provenance.
+- **The worker.** One confined child process per replicate (`harness/v2_ipc.py`): Landlock and seccomp, an allowlisted environment (`harness/worker_env.py`), one absolute deadline for the whole exchange. The parent checks every reply's shape, size and finiteness before it decodes it. A machine that cannot confine the worker raises a setup error: no verdict, and a verifier posts nothing.
+- **Cost.** `cost = n_density + r_m · n_gradient`, with `r_m >= 1.0` measured once per model through BridgeStan (`apin costs build`) and frozen in `models/costs.json`. A missing `r_m` is a hard error. Wall time per replicate is reported beside it and never decides a verdict.
+- **Functionals.** The draws (unconstrained, weighted when the file returns log weights) are constrained by the harness, which also computes lp__. The functionals are those of the references (next sections): four functions of every standardised variable, of each stored projection and of lp__. The error of each is measured in reference SDs.
+- **Models.** Stan models are built into BridgeStan libraries by `harness/stan_library.py::library()`, which uses a prebuilt directory when `$APIN_PREBUILT_DIR` is set (checked against its manifest, with the TBB runtime loaded first, as in the Harbor image) and otherwise builds and caches by source and BridgeStan tree.
+- **Reproducibility.** A report carries the release fingerprint (`eval_digest`, `harness/v2_fingerprint.py::release_fingerprint`): a digest over the evaluator modules, the panel models' sources, data, references and manifest entries, the cost weights, the BridgeStan identity, the panel and SBC settings, each lane's `start.py`, and the NumPy and SciPy versions. Machine details are reported but not hashed, so two hosts running the same release get the same digest. Frozen denominators (`autoresearch/lanes/<LANE>/yardstick.json`, `harbor/tasks/<task>/tests/frozen_scores.json`) are used only when their digest, panel and file SHA-256 match.
+- **Diagnostics.** `apin autoresearch screen` and `apin v2 eval`/`eval-o` run the same workers in diagnostic mode (default blr and eight_schools_noncentered, 2 replicates): they report oracle counts, cost, setup, candidate and scoring times and the largest functional error, and declare no gate pass. Exit code 0 means the diagnostic completed, 1 that the submission failed, 2 a setup error.
 
-The `logdensity` adapter (`harness/adapters/logdensity.py`) runs a Markov chain sampler written in Python against any core model, through BridgeStan, using the Slice 2 `adapt`/`transition` kernel ABI (`harness/logdensity.py`) over out-of-process brokered oracle IPC (`harness/ipc.py`). A submission is one file that defines
-
-```python
-def adapt(oracle: Oracle, budget: Budget, rng: numpy.random.Generator) -> tuple[tuning, chain0, betas, aux_spec]:
-    ...
-
-def transition(tuning, chain: Chain, oracle: Oracle, rng: numpy.random.Generator) -> Chain | tuple[np.ndarray, Any]:
-    ...
-```
-
-with these types from `harness/logdensity.py`:
-
-```python
-class Oracle:
-    dim: int
-    block_shape: tuple[tuple[int, ...], ...] | None  # None unless capability 'block_shape' enabled
-    log_density(theta) -> float
-    log_density_gradient(theta) -> tuple[float, np.ndarray]
-    hvp(theta, v) -> tuple[float, np.ndarray]        # requires priced 'hvp' capability
-    hess(theta) -> tuple[float, np.ndarray, np.ndarray]  # requires priced 'hess' capability
-
-@dataclass(frozen=True)
-class Budget:
-    chains: int           # independent runs in the rep (informational)
-    draws: int            # post-warmup transition() calls for this run
-    max_evaluations: int  # total oracle calls for this run (adapt + transition combined)
-    max_seconds: float    # wall time limit for this run
-
-@dataclass(frozen=True)
-class Chain:
-    position: np.ndarray  # (dim,) for single walker or (K, dim) for K walkers
-    aux: Any = None       # typed auxiliary Markov state matching aux_spec
-```
-
-The contract:
-
-- The density is on the unconstrained space, with the Jacobian of the constraining transform and all constants (BridgeStan with `jacobian=True, propto=False`). `theta` must be a float array of shape `(dim,)`.
-- A point the model rejects (Stan raises a domain error) has log density `−inf` and a NaN gradient. The submission never sees the exception.
-- The harness counts every call in the parent process over a Unix socketpair (`harness/ipc.py`), so neither `Counter` nor BridgeStan exists in the submission's process. Every call is charged before evaluation, at rejected points too, and `adapt` vs. `transition` counts are recorded separately (`adapt_*`, `transition_*`).
-- The defaults are `max_evaluations` = chains × (warmup + draws) × 1023 and `max_seconds` = 1800. `--opt max_evals=N` and `--opt max_seconds=S` override them (non-grid limits are marked wrong by `apin score`).
-- `adapt()` runs in one clean child process (`OMP_NUM_THREADS=1`), validates `(tuning, chain0, betas, aux_spec)`, checks `chain0` finite provenance, and serializes `tuning` canonically (no pickle) with a SHA-256 digest. `transition()` runs in a second clean child process with derived per-step RNGs, per-step finite provenance checking, and post-run `tuning` SHA-256 verification. A third clean child process replays ~20 random steps plus a 3-step contiguous window bit-for-bit (unbilled).
-- The submission may import only `numpy`, `scipy`, and standard modules `math`, `typing`, `dataclasses`, `functools`, `itertools`, `collections`, and `__future__`, and may not name `open`, `exec`, `eval`, `compile`, `__import__`, `breakpoint`, `input`, `globals`, or `vars`. An AST check enforces both before execution (a lint, not an OS container sandbox).
-
-`timing.wall_s` is the sum of per-chain `adapt + sample` times (`chain_s` holds each chain's time); model compilation and post-run constraining are excluded. `timing.evaluations` holds total calls and `timing.extra` holds split `adapt_*`/`transition_*` counts, `eval_s`, `overhead_s`, `overhead_ratio`, `walkers`, `betas`, `tempered`, `tuning_sha256`, `replay_singles`, `replay_window`, and `bridgestan_key`.
+## CmdStan's gradient count
 
 CmdStan's gradient count (`adapters/cmdstan.py`, `gradients`) follows the CmdStan 2.39 source in `stan/src/stan/mcmc/hmc`:
 
@@ -156,13 +117,7 @@ CmdStan's gradient count (`adapters/cmdstan.py`, `gradients`) follows the CmdSta
 - 2k + 4 gradients per step-size search (`base_hmc.hpp`, `init_stepsize`), where k is the number of times the search halved or doubled the step size. There is one search before warmup and one after each metric update, six in all at 1000 warmup iterations. CmdStan does not report k. The adapter finds it by replaying the dual averaging (`stepsize_adaptation.hpp`) from `accept_stat__` and `stepsize__` of the warmup rows. A trace that does not replay to 1e-4 in log2 leaves the run uncounted. `tests/test_adapters.py` checks the rebuilt k against a CmdStan chain.
 - Not counted: the initialisation attempts (`services/util/initialize.hpp`). Each costs one density and, if that is finite, one gradient. There are at most 100, so 2 to 200 evaluations per chain. The rest of a chain costs at least 2 × (warmup + draws), 12 000 at the bench budget.
 
-`examples/samplers/` holds two submissions: `hmc.py`, HMC with a diagonal metric, a step size tuned by dual averaging in warmup and a jittered number of steps, and `ula_wrong.py`, the unadjusted Langevin algorithm with a large step, which is wrong on purpose. Run one with
-
-```bash
-uv run apin run logdensity --label hmc --opt sampler=examples/samplers/hmc.py --models easy/small
-```
-
-The first run of each model builds a BridgeStan library, which takes one to two minutes per model; later runs reuse it from `build/`. The BridgeStan tree is the one the `bridgestan` Python package keeps (it downloads it on first use) unless `--opt bridgestan=PATH` or `BRIDGESTAN` names another.
+The first run of each model builds a BridgeStan library, which takes one to two minutes per model; later runs reuse it from `build/`. The BridgeStan tree is the one the `bridgestan` Python package keeps (it downloads it on first use) unless `BRIDGESTAN` names another.
 
 ## Runner output schema
 
@@ -174,7 +129,6 @@ runs/<label>/<model>/rep<r>/
     run.json        the request, the sampler identity and the timing
     DONE | FAILED   marker
     gate.json       correctness verdict, written by apin score
-    spec.json, evaluations.json, submission.log   logdensity adapter only
 ```
 
 `chain_<c>.csv` may begin with `#` comment lines. The first other line is a header of variable names, flattened in Stan's column-major style (`theta.1`, `L.2.1`). Each further line is one post-warmup draw. Columns that end in `__` are diagnostics. CmdStan's own CSVs also hold the warmup draws, before the `# Adaptation terminated` comment; the reader keeps them apart.
@@ -192,7 +146,7 @@ runs/<label>/<model>/rep<r>/
 | `timing.warmup_s`, `timing.sampling_s` | per chain, or null when the sampler does not report them |
 | `timing.grads_sampling`, `timing.grads_warmup` | gradient evaluations summed over chains, or null |
 | `timing.extra.step_size_searches` | CmdStan: per chain, the halvings or doublings of each step-size search |
-| `timing.evaluations` | every density and gradient evaluation, when the harness counts them itself (logdensity), else null |
+| `timing.evaluations` | every density and gradient evaluation, when the harness counts them itself, else null |
 | `timing.divergences` | summed over chains, or null when the sampler does not report them |
 | `timing.uncounted` | why the counts above leave out some evaluations, or empty when they are complete; a rep the harness metered must leave it empty |
 | `timing.extra` | anything adapter-specific; `density_evals`, `gradient_evals`, `max_evaluations` and `max_seconds` when the harness counts them |

@@ -21,7 +21,7 @@ sampling gradient. CmdStan is not needed where the analysis runs:
     # where CmdStan is (here: m0pad, which has ~/.cmdstan/cmdstan-2.37.0)
     python3 scripts/compare_stan_reference.py run-cmdstan --cmdstan ~/.cmdstan/cmdstan-2.37.0 --out out/
     # here, with the CSVs copied back
-    uv run python scripts/compare_stan_reference.py analyze --cmdstan-csv out/ --json results.json
+    uv run python scripts/compare_stan_reference.py analyze --cmdstan-csv out/ --json harbor/references/cmdstan_comparison.json
 """
 
 from __future__ import annotations
@@ -139,7 +139,7 @@ class _Oracle:
 
 
 def _load_reference():
-    path = ROOT / "harbor" / "tasks" / "a0-ground-up" / "tests" / "reference.py"
+    path = ROOT / "harbor" / "references" / "stan_core.py"
     spec = importlib.util.spec_from_file_location("apin_stan_reference", path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["apin_stan_reference"] = mod

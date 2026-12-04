@@ -1,212 +1,182 @@
 #!/usr/bin/env python3
-"""Freeze every score that a speed-up is divided by: the lane yardsticks and the benchmark's
-hidden denominators.
+"""Freeze the v2 denominators, bound to the release fingerprint (harness/v2_fingerprint.py).
 
-For each lane this script
-  1. takes the lane's current frontier autoresearch/lanes/<LANE>/submission.py, and copies it to
-     harbor/tasks/<task>/tests/frontier.py once it has passed step 4 (--keep-frontier scores the
-     existing tests/frontier.py instead),
-  2. scores, with harness/grade.py::score_file at the standard configuration,
-       - public: autoresearch/lanes/<LANE>/start.py on the public seeds, written to
-         autoresearch/lanes/<LANE>/yardstick.json (the lane loop's denominator, shipped to agents),
-       - hidden: tests/baseline.py (the same bytes as start.py), tests/reference.py and
-         tests/frontier.py on the hidden verifier seeds of harbor/verify.py, written to
-         tests/frozen_scores.json (never shipped to agents),
-  3. keys every score by lane, judge digest, scoring config and the file's SHA-256,
-  4. checks the frontier rule (harbor/verify.py::frontier_problem) before it publishes a lane's
-     hidden scores. For a lane that breaks it, tests/frontier.py and tests/frozen_scores.json
-     stay as they were and the script exits with status 1. A starting code that fails a check
-     on the public seeds gets no yardstick.json either, with the same exit status.
+For every posterior lane (O, C1, C2, C3) with a Harbor task this script
 
-A file scored for several lanes with the same seam (A0, A2 and A3 run the whole sampler; A1 and A4
-have their own seams) is scored once. Rerun this after any change to a module in the judge digest
-(harness/judge.py::judge_digest), to start.py, to a reference, or to a seed. Run
-scripts/sync_harbor_tests.py first so tests/baseline.py matches start.py.
+  1. scores the lane's starting code (autoresearch/lanes/<LANE>/start.py) with the gated v2
+     evaluation (harness/real_gate.py::evaluate: every panel model in confined workers, fresh-data
+     SBC, and the C2 invariance gate) on
+       - the hidden Harbor panel (harbor/verify.py::hidden_panel), written to
+         harbor/tasks/<task>/tests/frozen_scores.json (roles start and reference: both are
+         start.py; frontier too unless --frontier gives the lane's verified frontier file), and
+       - with --public, the official public panel (real_gate.official_panel), written to
+         autoresearch/lanes/<LANE>/yardstick.json, which `apin autoresearch eval` and
+         `verify-next` use instead of rerunning start.py (real_gate.baseline_report);
+  2. keys every record by lane, release digest (eval_digest), panel and the file's SHA-256, so a
+     record goes stale on its own after any change to a fingerprinted module, model, reference,
+     cost, panel or starting code: the verifier and the trial loop then score the denominator
+     live instead of trusting a stale number.
 
-    uv run python scripts/freeze_harbor_references.py --workers 4
-    uv run python scripts/freeze_harbor_references.py --public-only --lanes A2
+Every evaluation runs sequentially under the host's FIFO lock (harness/queue.py). One lane on the
+full panel takes hours on two cores; do not freeze on a shared small host while others evaluate.
 
---workers is the number of files graded at once. Each grader run evaluates its suites one by one
-here, unless APIN_SUITE_WORKERS is set: the processes in use are --workers x APIN_SUITE_WORKERS.
+    uv run python scripts/freeze_harbor_references.py --lanes C1             # hidden panel only
+    uv run python scripts/freeze_harbor_references.py --lanes C1 --public    # and the public yardstick
+    uv run python scripts/freeze_harbor_references.py --lanes C2 --frontier C2=path/to/frontier.py
+    uv run python scripts/freeze_harbor_references.py --check                # report stale records, no runs
+
+A denominator whose report did not pass is never written: the script stops with exit 3 and the
+release is not ready (the verifier would grade every candidate `unscorable` against it).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
-import os
 import shutil
-import subprocess
 import sys
-import tempfile
-import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from harness import grade, judge  # noqa: E402
+from harness import real_gate  # noqa: E402
 
-LANES_DIR = ROOT / "autoresearch" / "lanes"
+TASKS = ROOT / "harbor" / "tasks"
 
 
-def _load_verify():
+class FreezeError(RuntimeError):
+    """A denominator that did not pass: nothing is written, and the release is not ready."""
+
+
+def _require_passed(lane: str, what: str, rep) -> None:
+    if rep.outcome != "passed":
+        raise FreezeError(f"[{lane}] {what} did not pass on this panel ({rep.outcome}: {rep.reason}); "
+                          "a denominator must pass the 0.1-SD bench gate at this budget, so nothing was written")
+
+
+def load_verify():
+    """harbor/verify.py as a module (it is not a package member)."""
     spec = importlib.util.spec_from_file_location("apin_harbor_verify", ROOT / "harbor" / "verify.py")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["apin_harbor_verify"] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-def _seam(lane: str) -> str:
-    """Lanes whose files are scored identically (judge.resolve_lane_submission, ipc)."""
-    return lane if lane in ("A1", "A4") else "full"
+def _sha(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _score(args: tuple[str, str, dict, str]) -> tuple[tuple, dict]:
-    lane, path, cfg, work = args
-    return (args[0], args[1], json.dumps(cfg, sort_keys=True)), grade.score_file(Path(path), lane, cfg, Path(work))
+def freeze_hidden(verify, lane: str, frontier: Path | None, *, use_queue: bool = True, log=print) -> Path:
+    tests = TASKS / verify.LANE_TASKS[lane] / "tests"
+    panel = verify.hidden_panel()
+    digest = real_gate.release_digest(panel)
+    start = ROOT / "autoresearch" / "lanes" / lane / "start.py"
+    if frontier is not None:
+        shutil.copyfile(frontier, tests / "frontier.py")
+    log(f"[{lane}] hidden panel {panel.panel_version}, release {digest[:16]}: scoring start.py")
+    start_rep = real_gate.evaluate(start, lane, panel, use_queue=use_queue, job="freeze-start")
+    _require_passed(lane, "start.py (hidden panel)", start_rep)
+    reports = {"start": (_sha(start), start_rep), "reference": (_sha(start), start_rep)}
+    front = tests / "frontier.py"
+    if _sha(front) == _sha(start):
+        reports["frontier"] = (_sha(start), start_rep)
+    else:
+        log(f"[{lane}] scoring the frontier {front}")
+        front_rep = real_gate.evaluate(front, lane, panel, use_queue=use_queue, job="freeze-frontier")
+        _require_passed(lane, f"the frontier {front.name}", front_rep)
+        reports["frontier"] = (_sha(front), front_rep)
+    out = tests / verify.FROZEN_FILE
+    out.write_text(json.dumps(verify.frozen_record(lane, panel, digest, reports)) + "\n", encoding="utf-8")
+    log(f"[{lane}] wrote {out.relative_to(ROOT)} (start outcome: {start_rep.outcome})")
+    return out
 
 
-def _git_commit(path: Path) -> str | None:
-    """The last commit of `path`, when the committed file has the bytes on disk. None for a file
-    with uncommitted changes: its last commit would name a different sampler."""
-    def git(*args: str) -> str:
-        return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+def freeze_public(lane: str, *, use_queue: bool = True, log=print) -> Path:
+    panel = real_gate.official_panel()
+    digest = real_gate.release_digest(panel)
+    start = real_gate.start_file(lane)
+    log(f"[{lane}] public panel {panel.panel_version}, release {digest[:16]}: scoring start.py")
+    rep = real_gate.evaluate(start, lane, panel, use_queue=use_queue, job="freeze-yardstick")
+    _require_passed(lane, "start.py (public panel)", rep)
+    out = start.parent / real_gate.YARDSTICK_FILE
+    out.write_text(json.dumps(real_gate.yardstick_record(lane, panel, digest, rep)) + "\n", encoding="utf-8")
+    log(f"[{lane}] wrote {out.relative_to(ROOT)} (start outcome: {rep.outcome})")
+    return out
 
-    try:
-        rel = str(Path(path).resolve().relative_to(ROOT))
-        commit = git("log", "-1", "--format=%H", "--", rel)
-        if not commit or git("rev-parse", f"{commit}:{rel}") != git("hash-object", rel):
-            return None
-        return commit
-    except (OSError, ValueError, subprocess.CalledProcessError):
-        return None
+
+def stale(verify, lanes: list[str]) -> list[str]:
+    """Human-readable lines for every frozen record that the verifier or the trial loop would not
+    use (no evaluation run): each role is checked with the same validator they use, against the
+    current file's SHA-256, and its report must have passed."""
+    out = []
+    hidden = verify.hidden_panel()
+    hdig = real_gate.release_digest(hidden)
+    public = real_gate.official_panel()
+    pdig = real_gate.release_digest(public)
+    for lane in lanes:
+        tests = TASKS / verify.LANE_TASKS[lane] / "tests"
+        fz = verify.load_frozen(tests)
+        if not fz:
+            out.append(f"{lane}: no {verify.FROZEN_FILE} (the verifier scores the denominators live)")
+        else:
+            for role, name in verify.DENOMINATOR_FILES.items():
+                path = tests / name
+                rep = verify._frozen_report(fz, role, lane, hidden, hdig, _sha(path)) if path.is_file() else None
+                if rep is None:
+                    out.append(f"{lane}: {verify.FROZEN_FILE} role {role} does not bind to {name} on release {hdig[:16]}")
+                elif rep.outcome != "passed":
+                    out.append(f"{lane}: {verify.FROZEN_FILE} role {role} did not pass ({rep.outcome})")
+        start = real_gate.start_file(lane)
+        yd = start.parent / real_gate.YARDSTICK_FILE
+        if not yd.is_file():
+            out.append(f"{lane}: no {real_gate.YARDSTICK_FILE} (trials score start.py live, then cache it)")
+        else:
+            try:
+                rec = json.loads(yd.read_text(encoding="utf-8"))
+            except ValueError:
+                rec = {}
+            if real_gate._usable(rec, lane, public, pdig, _sha(start)) is None:
+                out.append(f"{lane}: {real_gate.YARDSTICK_FILE} is stale or did not pass")
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
+    verify = load_verify()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--lanes", default="A0,A1,A2,A3,A4")
-    ap.add_argument("--workers", type=int, default=4)
-    which = ap.add_mutually_exclusive_group()
-    which.add_argument("--public-only", action="store_true", help="only the lane yardsticks")
-    which.add_argument("--hidden-only", action="store_true", help="only the benchmark's hidden denominators")
-    ap.add_argument("--keep-frontier", action="store_true", help="do not refresh tests/frontier.py")
-    ap.add_argument("--work-dir", type=Path, default=None, help="scratch directory (default: a temp dir)")
+    ap.add_argument("--lanes", default=",".join(verify.LANE_TASKS), help="comma list (default: every task lane)")
+    ap.add_argument("--public", action="store_true", help="also write autoresearch/lanes/<LANE>/yardstick.json")
+    ap.add_argument("--public-only", action="store_true", help="write only the public yardstick")
+    ap.add_argument("--frontier", action="append", default=[], metavar="LANE=PATH",
+                    help="copy PATH to tests/frontier.py of LANE's task before freezing")
+    ap.add_argument("--check", action="store_true", help="report stale or missing records and exit 1 if any")
+    ap.add_argument("--no-queue", action="store_true", help="bypass the host FIFO evaluation lock")
     a = ap.parse_args(argv)
-
-    verify = _load_verify()
-    hidden_cfg, public_cfg = verify.scoring_config(), grade.config()
-    if hidden_cfg["seed"] == public_cfg["seed"] or hidden_cfg["confirmation_seed"] == public_cfg["confirmation_seed"]:
-        raise SystemExit("the hidden verifier seeds must differ from the public seeds")
-    digest = judge.judge_digest()
-    lanes = [x.strip().upper() for x in a.lanes.split(",") if x.strip()]
-    tmp = tempfile.TemporaryDirectory(prefix="apin_freeze_") if a.work_dir is None else None
-    work = Path(tmp.name) if tmp else a.work_dir
-
-    # (lane, role, path, cfg) to freeze; role "yardstick" is the public score of start.py.
-    wanted: list[tuple[str, str, Path, dict]] = []
-    frontier_src: dict[str, dict] = {}
-    for lane in lanes:
-        start = LANES_DIR / lane / "start.py"
-        tests = ROOT / "harbor" / "tasks" / verify.LANE_TASKS[lane] / "tests"
-        if not a.hidden_only:
-            wanted.append((lane, "yardstick", start, public_cfg))
-        if a.public_only:
-            continue
-        if (tests / verify.DENOMINATOR_FILES["start"]).read_bytes() != start.read_bytes():
-            raise SystemExit(f"{tests / 'baseline.py'} differs from {start}: run scripts/sync_harbor_tests.py")
-        # The frontier is scored from its source and copied only after it passes the rule.
-        # With --keep-frontier the file already under tests/ is the one scored.
-        scored_frontier = tests / verify.DENOMINATOR_FILES["frontier"] if a.keep_frontier else LANES_DIR / lane / "submission.py"
-        frontier_src[lane] = {"source": str(scored_frontier.relative_to(ROOT)), "git_commit": _git_commit(scored_frontier),
-                              "copied_from_source": not a.keep_frontier}
-        for role, name in verify.DENOMINATOR_FILES.items():
-            wanted.append((lane, role, scored_frontier if role == "frontier" else tests / name, hidden_cfg))
-
-    jobs: dict[tuple, tuple] = {}
-    for lane, _role, path, cfg in wanted:
-        key = (_seam(lane), grade.sha256(path), json.dumps(cfg, sort_keys=True))
-        jobs.setdefault(key, (lane, str(path), cfg, str(work / f"job{len(jobs):02d}")))
-    print(f"judge digest {digest}; {len(wanted)} scores from {len(jobs)} grader runs with {a.workers} workers",
-          flush=True)
-
-    scores: dict[tuple, dict] = {}
-    t0 = time.perf_counter()
-    # The files already run in parallel here, so each grader run evaluates its suites one by one.
-    # Set APIN_SUITE_WORKERS to give every grader run more than one suite at a time.
-    os.environ.setdefault(grade.ENV_SUITE_WORKERS, "1")
-    with ProcessPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        futs = {ex.submit(_score, job): key for key, job in jobs.items()}
-        for fut in as_completed(futs):
-            key = futs[fut]
-            _, score = fut.result()
-            scores[key] = score
-            lane, path = jobs[key][0], Path(jobs[key][1])
-            print(f"{lane} {path.relative_to(ROOT)} seed={json.loads(key[2])['seed']}: valid={score['valid']} "
-                  f"soft_min={score.get('soft_min_eff')} {score.get('wall_s')}s {score.get('error') or ''}", flush=True)
-    if judge.judge_digest() != digest:
-        raise SystemExit("the judge digest changed during the run; rerun")
-
-    stamp = datetime.now(UTC).replace(microsecond=0).isoformat()
-    hidden: dict[str, dict] = {lane: {} for lane in lanes}
-    no_yardstick: dict[str, str] = {}
-    for lane, role, path, cfg in wanted:
-        score = scores[(_seam(lane), grade.sha256(path), json.dumps(cfg, sort_keys=True))]
-        if role == "yardstick":
-            if grade.soft_min(score) is None:
-                # A lane cannot divide by a starting code that fails a check on the public seeds.
-                no_yardstick[lane] = score.get("error") or "valid, but the first run left no paired score"
-                continue
-            entry = grade.yardstick_entry(lane, path, cfg, digest, score)
-            entry["frozen_at"] = stamp
-            out = LANES_DIR / lane / "yardstick.json"
-            out.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
-            print(f"wrote {out.relative_to(ROOT)} ({entry['id']})")
-        else:
-            hidden[lane][role] = grade.frozen_entry(lane, role, path, cfg, digest, score)
-            hidden[lane][role]["file"] = verify.DENOMINATOR_FILES[role]
-    broken: dict[str, str] = {}
-    for lane in lanes if not a.public_only else []:
-        tests = ROOT / "harbor" / "tasks" / verify.LANE_TASKS[lane] / "tests"
-        why = verify.frontier_problem(hidden[lane]["start"], hidden[lane]["frontier"])
-        if why:
-            broken[lane] = why
-            continue
-        if not a.keep_frontier:
-            shutil.copyfile(LANES_DIR / lane / "submission.py", tests / verify.DENOMINATOR_FILES["frontier"])
-        ref_name = verify.reference_name(tests / verify.DENOMINATOR_FILES["reference"])
-        hidden[lane]["reference"]["name"] = ref_name
-        hidden[lane]["frontier"].update(frontier_src[lane])
-        doc = {
-            "schema": verify.FROZEN_SCHEMA, "lane": lane, "task": verify.LANE_TASKS[lane],
-            "judge_digest": digest, "config": hidden_cfg, "frozen_at": stamp, "reference_name": ref_name,
-            "scores": hidden[lane],
-        }
-        (tests / verify.FROZEN_FILE).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-        print(f"wrote {(tests / verify.FROZEN_FILE).relative_to(ROOT)}")
-    print(f"done in {time.perf_counter() - t0:.0f}s")
-    if tmp:
-        tmp.cleanup()
-    for lane, why in broken.items():
-        if grade.soft_min(hidden[lane]["start"]) is None:
-            fix = ("Repair the starting code, then run scripts/sync_harbor_tests.py and the whole freeze again: "
-                   "a new start.py also needs a new public yardstick.")
-        else:
-            fix = (f"Replace the frontier by the starting code (copy start.py over submission.py) and rerun with "
-                   f"--lanes {lane} --hidden-only, without --keep-frontier.")
-        print(f"FRONTIER RULE: {frontier_src[lane]['source']} {why}. The hidden scores of {lane} were not "
-              f"published: its tests/frontier.py and tests/frozen_scores.json are as they were. {fix}",
-              file=sys.stderr)
-    for lane, why in no_yardstick.items():
-        print(f"YARDSTICK: autoresearch/lanes/{lane}/start.py has no usable score on the public seeds ({why}). "
-              f"Its yardstick.json was not written. Repair the starting code or the grader, then run the sync "
-              f"script and the whole freeze again.", file=sys.stderr)
-    return 1 if broken or no_yardstick else 0
+    lanes = [x.strip() for x in a.lanes.split(",") if x.strip()]
+    bad = [lane for lane in lanes if lane not in verify.LANE_TASKS]
+    if bad:
+        ap.error(f"unknown lanes {bad}; lanes: {', '.join(verify.LANE_TASKS)}")
+    if a.check:
+        lines = stale(verify, lanes)
+        print("\n".join(lines) if lines else "every frozen record binds to this release")
+        return 1 if lines else 0
+    fronts = dict(x.split("=", 1) for x in a.frontier)
+    try:
+        for lane in lanes:
+            if not a.public_only:
+                freeze_hidden(verify, lane, Path(fronts[lane]) if lane in fronts else None, use_queue=not a.no_queue)
+            if a.public or a.public_only:
+                freeze_public(lane, use_queue=not a.no_queue)
+    except real_gate.SetupError as exc:
+        print(f"SETUP ERROR (nothing frozen for the remaining lanes): {exc}", file=sys.stderr)
+        return 2
+    except FreezeError as exc:
+        print(f"NOT FROZEN: {exc}", file=sys.stderr)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

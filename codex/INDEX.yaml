@@ -116,7 +116,7 @@ repositories:
     checkout: upstream/emcee
     commit: PIN_AT_SLICE_5
     axes: [5, 6]
-    role: Canonical affine-invariant ensemble baseline for Track L5 and K-point ABI
+    role: Canonical affine-invariant ensemble baseline for lane O (open inference)
 
   - id: posterior
     tier: 1
@@ -265,7 +265,7 @@ cards:
   - id: fisher-low-rank
     card: cards/fisher-low-rank.md
     axis: 1
-    lanes: [A1, A0]
+    lanes: [C1, O]
     phase: adapt
     requires: [grad]
     state_schema:
@@ -290,7 +290,7 @@ cards:
   - id: walnuts-drghmc
     card: cards/walnuts-drghmc.md
     axis: 3
-    lanes: [A2, A0]
+    lanes: [C2, O]
     phase: transition
     requires: [grad]
     state_schema:
@@ -315,7 +315,7 @@ cards:
   - id: mpart-monotone-transport
     card: cards/mpart-monotone-transport.md
     axis: 2
-    lanes: [A4, A0]
+    lanes: [C3, O]
     phase: adapt
     requires: [grad]
     state_schema:
@@ -340,7 +340,7 @@ cards:
   - id: mams-microcanonical
     card: cards/mams-microcanonical.md
     axis: 4
-    lanes: [A3, A0]
+    lanes: [C2, O]
     phase: transition
     requires: [grad]
     state_schema:
@@ -349,7 +349,7 @@ cards:
     invariance_obligations:
       kernel_class: nonreversible_lifted
       must_freeze_after_adapt: true
-      key_risk: Unadjusted MCLMC fails L1 invariance; MAMS requires exact MH step on joint (position, unit_sphere) law
+      key_risk: Unadjusted MCLMC fails the C2 invariance gate; MAMS requires exact MH step on joint (position, unit_sphere) law
     cost:
       extra_evals_per_step: 1_grad_per_step
       overhead_order: O(d)
@@ -365,7 +365,7 @@ cards:
   - id: surrogate-and-ess
     card: cards/surrogate-and-ess.md
     axis: 4
-    lanes: [A3, A0]
+    lanes: [C2, O]
     phase: both
     requires: [density_only_or_grad]
     state_schema:
@@ -390,7 +390,7 @@ cards:
   - id: nrpt-deo-tempering
     card: cards/nrpt-deo-tempering.md
     axis: 6
-    lanes: [A0]
+    lanes: [O]
     phase: both
     requires: [grad]
     state_schema:
@@ -415,7 +415,7 @@ cards:
   - id: pdmp-boomerang-zigzag
     card: cards/pdmp-boomerang-zigzag.md
     axis: 3
-    lanes: [A3, A2, A0]
+    lanes: [C2, O]
     phase: both
     requires: [grad]
     state_schema:

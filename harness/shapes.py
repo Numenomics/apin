@@ -24,7 +24,11 @@ from typing import Callable
 
 import numpy as np
 from scipy.special import gammaln, logsumexp
-from scipy.stats import norm, t as student_t_dist
+from scipy.stats import norm, t as student_t_dist, truncnorm
+
+
+class ImproperTemperedTarget(ValueError):
+    """pi(z)^beta is not integrable, so it has no exact draws (a heavy-tailed target at a small beta)."""
 
 
 def _random_orthogonal(dim: int, rng: np.random.Generator) -> np.ndarray:
@@ -78,11 +82,20 @@ class AnalyticTarget:
     def _latent_log_density_grad(self, z: np.ndarray) -> tuple[float, np.ndarray]:
         raise NotImplementedError
 
+    def _latent_hvp(self, z: np.ndarray, w: np.ndarray, gz: np.ndarray) -> np.ndarray:
+        """H_z w, the latent Hessian of the log density times w (gz is the latent gradient at z)."""
+        raise NotImplementedError
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         raise NotImplementedError
 
     def _latent_tempered_draws(self, n: int, beta: float, rng: np.random.Generator) -> np.ndarray | None:
         return None
+
+    def tempered_proper(self, beta: float) -> bool:
+        """Whether pi(z)^beta is integrable (a proper law with exact draws). True for every
+        light-tailed family; a heavy-tailed family overrides it."""
+        return True
 
     def log_density(self, x: np.ndarray, propto: bool = False, jacobian: bool = True) -> float:
         lp, _ = self.log_density_gradient(x, propto=propto, jacobian=jacobian)
@@ -108,6 +121,28 @@ class AnalyticTarget:
             return -math.inf, np.full(self.dim, math.nan)
         return lp, np.asarray(gx, dtype=float)
 
+    def log_density_hessian_vector_product(self, x: np.ndarray, v: np.ndarray, propto: bool = False,
+                                           jacobian: bool = True) -> tuple[float, np.ndarray]:
+        """(log density, H_x v). With x = shift + scale * Q z, H_x = Q H_z Q^T / scale^2. Outside
+        the support (as for the gradient) it is (-inf, NaN); a non-finite v gives a NaN product."""
+        lp, _ = self.log_density_gradient(x, propto=propto, jacobian=jacobian)
+        if not math.isfinite(lp):
+            return -math.inf, np.full(self.dim, math.nan)
+        vec = np.asarray(v, dtype=float)
+        if vec.shape != (self.dim,) or not np.all(np.isfinite(vec)):
+            return lp, np.full(self.dim, math.nan)
+        try:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                z = self.to_latent(np.asarray(x, dtype=float))
+                _, gz = self._latent_log_density_grad(z)
+                hz = self._latent_hvp(z, vec @ self._Q, gz)
+                hx = (np.asarray(hz, dtype=float) @ self._Q.T) / (self._scale * self._scale)
+        except (OverflowError, FloatingPointError):
+            return -math.inf, np.full(self.dim, math.nan)
+        if not np.all(np.isfinite(hx)):
+            return -math.inf, np.full(self.dim, math.nan)
+        return lp, np.asarray(hx, dtype=float)
+
     def _latent_dispersed_starts(self, n: int, rng: np.random.Generator) -> np.ndarray:
         """Default overdispersed latent starts away from equilibrium (finite log-density)."""
         base = self._latent_exact_draws(n, rng)
@@ -128,6 +163,10 @@ class AnalyticTarget:
     def exact_tempered_draws(self, n: int, beta: float, rng: np.random.Generator) -> np.ndarray:
         if beta == 1.0:
             return self.exact_draws(n, rng)
+        if not (0.0 < beta < 1.0):
+            raise ValueError(f"beta must lie in (0, 1], got {beta!r}")
+        if not self.tempered_proper(float(beta)):
+            raise ImproperTemperedTarget(f"{self.family}: pi^beta is improper (not integrable) at beta={beta!r}")
         z = self._latent_tempered_draws(n, float(beta), rng)
         if z is None:
             raise NotImplementedError(f"{self.family} does not support exact tempered draws for beta={beta}")
@@ -166,6 +205,9 @@ class IllCondGaussian(AnalyticTarget):
     def _latent_log_density_grad(self, z: np.ndarray) -> tuple[float, np.ndarray]:
         lp = self._log_norm - 0.5 * float(np.sum((z ** 2) * self.inv_var))
         return lp, -z * self.inv_var
+
+    def _latent_hvp(self, z, w, gz):
+        return -w * self.inv_var
 
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         return rng.standard_normal((n, self.dim)) * self.stds[None, :]
@@ -231,6 +273,13 @@ class NealsFunnel(AnalyticTarget):
         g[1:] = -x * inv_ev
         return lp, g
 
+    def _latent_hvp(self, z, w, gz):
+        x, inv_ev = z[1:], math.exp(-float(z[0]))
+        out = np.empty(self.dim, dtype=float)
+        out[0] = (-1.0 / self.v_sd ** 2 - 0.5 * inv_ev * float(x @ x)) * w[0] + inv_ev * float(x @ w[1:])
+        out[1:] = inv_ev * x * w[0] - inv_ev * w[1:]
+        return out
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         v = rng.normal(0.0, self.v_sd, size=(n, 1))
         x = rng.standard_normal((n, self.dim - 1)) * np.exp(0.5 * v)
@@ -244,6 +293,26 @@ class NealsFunnel(AnalyticTarget):
 
     def params_key(self) -> tuple:
         return (self.family, self.dim, round(self.v_sd, 6))
+
+    V_LIMIT = 40.0  # _latent_log_density_grad is -inf for |v| > 40, so pi (and pi^beta) is truncated there
+
+    def tempered_v_law(self, beta: float) -> tuple[float, float]:
+        """(mean, sd) of the untruncated normal that v follows under pi^beta.
+
+        beta * log pi = -beta v^2 / (2 s^2) - beta m v / 2 - beta e^{-v} |x|^2 / 2 + const, so
+        x | v ~ N(0, (e^v / beta) I_m), and integrating x out adds (m / 2) v:
+        log p(v) = -beta v^2 / (2 s^2) + (1 - beta) m v / 2 + const,
+        i.e. v ~ N((1 - beta) m s^2 / (2 beta), s^2 / beta), truncated to |v| <= 40."""
+        m = self.dim - 1
+        return (1.0 - beta) * m * self.v_sd ** 2 / (2.0 * beta), self.v_sd / math.sqrt(beta)
+
+    def _latent_tempered_draws(self, n: int, beta: float, rng: np.random.Generator) -> np.ndarray:
+        mu, sd = self.tempered_v_law(beta)
+        lo, hi = (-self.V_LIMIT - mu) / sd, (self.V_LIMIT - mu) / sd
+        v = truncnorm.rvs(lo, hi, loc=mu, scale=sd, size=n, random_state=rng)
+        v = np.clip(np.asarray(v, dtype=float), -self.V_LIMIT, self.V_LIMIT).reshape(n, 1)
+        x = rng.standard_normal((n, self.dim - 1)) * np.exp(0.5 * v) / math.sqrt(beta)
+        return np.concatenate([v, x], axis=1)
 
     def latent_functionals(self, z: np.ndarray) -> dict[str, np.ndarray]:
         v = z[..., 0]
@@ -304,6 +373,17 @@ class Banana(AnalyticTarget):
             g[2:] = -rest
         return lp, g
 
+    def _latent_hvp(self, z, w, gz):
+        z0 = float(z[0])
+        r1 = float(z[1]) - self.b * (z0 * z0 - self.s0 * self.s0)
+        inv1 = 1.0 / self.s1 ** 2
+        h00 = -1.0 / self.s0 ** 2 + 2.0 * self.b * inv1 * (r1 - 2.0 * self.b * z0 * z0)
+        h01 = 2.0 * self.b * z0 * inv1
+        out = -np.asarray(w, dtype=float).copy()
+        out[0] = h00 * w[0] + h01 * w[1]
+        out[1] = h01 * w[0] - inv1 * w[1]
+        return out
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         z0 = rng.normal(0.0, self.s0, size=(n, 1))
         z1 = self.b * (z0 ** 2 - self.s0 ** 2) + rng.normal(0.0, self.s1, size=(n, 1))
@@ -323,6 +403,16 @@ class Banana(AnalyticTarget):
 
     def params_key(self) -> tuple:
         return (self.family, self.dim, round(self.s0, 6), round(self.s1, 6), round(self.b, 6))
+
+    def _latent_tempered_draws(self, n: int, beta: float, rng: np.random.Generator) -> np.ndarray:
+        # beta * log pi keeps the sequential structure with every variance divided by beta:
+        # z0 ~ N(0, s0^2 / beta), z1 | z0 ~ N(b (z0^2 - s0^2), s1^2 / beta), z[2:] ~ N(0, I / beta).
+        r = 1.0 / math.sqrt(beta)
+        z0 = rng.normal(0.0, self.s0 * r, size=(n, 1))
+        z1 = self.b * (z0 ** 2 - self.s0 ** 2) + rng.normal(0.0, self.s1 * r, size=(n, 1))
+        if self.dim == 2:
+            return np.concatenate([z0, z1], axis=1)
+        return np.concatenate([z0, z1, r * rng.standard_normal((n, self.dim - 2))], axis=1)
 
     def latent_functionals(self, z: np.ndarray) -> dict[str, np.ndarray]:
         z0, z1 = z[..., 0], z[..., 1]
@@ -370,6 +460,16 @@ class HybridRosenbrock(AnalyticTarget):
         g[0] = -2.0 * self.a * (z0 - self.mu) + 4.0 * self.b * z0 * float(np.sum(diff))
         g[1:] = -2.0 * self.b * diff
         return lp, g
+
+    def _latent_hvp(self, z, w, gz):
+        z0 = float(z[0])
+        diff = z[1:] - z0 * z0
+        m = self.dim - 1
+        out = np.empty(self.dim, dtype=float)
+        out[0] = ((-2.0 * self.a + 4.0 * self.b * float(np.sum(diff)) - 8.0 * self.b * m * z0 * z0) * w[0]
+                  + 4.0 * self.b * z0 * float(np.sum(w[1:])))
+        out[1:] = 4.0 * self.b * z0 * w[0] - 2.0 * self.b * w[1:]
+        return out
 
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         z0 = rng.normal(self.mu, self.s0, size=(n, 1))
@@ -426,6 +526,10 @@ class StudentT(AnalyticTarget):
         g = -(self.nu + 1.0) * z / (self.nu + z ** 2)
         return lp, g
 
+    def _latent_hvp(self, z, w, gz):
+        q = self.nu + z ** 2
+        return -(self.nu + 1.0) * (self.nu - z ** 2) / (q * q) * w
+
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         return rng.standard_t(self.nu, size=(n, self.dim))
 
@@ -435,6 +539,16 @@ class StudentT(AnalyticTarget):
 
     def params_key(self) -> tuple:
         return (self.family, self.dim, round(self.nu, 6))
+
+    def tempered_proper(self, beta: float) -> bool:
+        return student_t_tempered_proper(beta, self.nu)
+
+    def _latent_tempered_draws(self, n: int, beta: float, rng: np.random.Generator) -> np.ndarray:
+        # The coordinates are independent t_nu, each with log density -(nu + 1)/2 log(1 + z^2 / nu).
+        # Times beta that is -(nu' + 1)/2 log(1 + y^2 / nu') with nu' = beta (nu + 1) - 1 and
+        # z = sqrt(nu / nu') y: a scaled t_{nu'}, proper iff nu' > 0.
+        nu_b = beta * (self.nu + 1.0) - 1.0
+        return math.sqrt(self.nu / nu_b) * rng.standard_t(nu_b, size=(n, self.dim))
 
     def latent_functionals(self, z: np.ndarray) -> dict[str, np.ndarray]:
         z0 = z[..., 0]
@@ -473,6 +587,11 @@ class StudentT(AnalyticTarget):
         return {"z0_rank": rank, "z0_rank_abs": np.abs(rank) - 0.25}
 
 
+def student_t_tempered_proper(beta: float, nu: float) -> bool:
+    """pi^beta of independent Student-t(nu) coordinates is integrable iff beta (nu + 1) > 1."""
+    return float(beta) * (float(nu) + 1.0) > 1.0
+
+
 class GaussianMixture(AnalyticTarget):
     """2-component isotropic Gaussian mixture along z[0], with exact rejection-sampled tempered draws
     for any beta in (0, 1] via the envelope (sum a_i)^beta <= sum a_i^beta (Council B2)."""
@@ -502,6 +621,13 @@ class GaussianMixture(AnalyticTarget):
         resp = np.exp(terms - lp)
         g = -(resp[:, None] * (z[None, :] - self.mus)).sum(axis=0)
         return lp, g
+
+    def _latent_hvp(self, z, w, gz):
+        # H = sum_i r_i d_i d_i^T - I - g g^T with d_i = z - mu_i and r_i the responsibilities.
+        terms = self._comp_log_terms(z)
+        resp = np.exp(terms - float(logsumexp(terms)))
+        d = z[None, :] - self.mus
+        return (resp * (d @ w)) @ d - w - gz * float(gz @ w)
 
     def _latent_exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
         comps = rng.choice(2, size=n, p=self.w)

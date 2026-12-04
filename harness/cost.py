@@ -10,7 +10,6 @@ Missing weights are an explicit error, never silently defaulted to 1.0.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import math
 import time
@@ -110,8 +109,7 @@ def measure_model(model: Model, build_dir: Path = ROOT / "build", bridgestan_roo
     """Measure r_grad (and optionally r_hvp, r_hess) for one model via BridgeStan at reference draws."""
     import bridgestan
 
-    bs_tree = stan_library.tree(bridgestan_root)
-    so = stan_library.build(bs_tree, model.stan_file, build_dir)
+    so = stan_library.library(model.stan_file, build_dir, bridgestan_root=bridgestan_root)
     data_path = model.data_file()
     bs_model = bridgestan.StanModel(str(so), str(data_path), seed=1, capture_stan_prints=True, warn=False)
     raw = _raw_reference_draws(model, build_dir, list(bs_model.param_names(include_tp=False, include_gq=False)))

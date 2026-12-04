@@ -1,7 +1,6 @@
 """Tests for harness/cost.py and codex validation."""
 
 import json
-from pathlib import Path
 
 import pytest
 

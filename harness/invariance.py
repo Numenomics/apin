@@ -2,9 +2,11 @@
 simulation-calibrated omnibus thresholds, adapt-billed empirical efficiency, and MDB calibration.
 
 Implements Council Rulings B2, B3, and D3:
-  - Runs file-path submissions in isolated out-of-process brokered workers (`harness.ipc`)
-    so `adapt()` and `transition()` never share globals and cannot introspect `Counter` or
-    `AnalyticTarget.exact_draws()`.
+  - Takes the kernel as an `(adapt, transition)` pair of callables. Lane C2's gate
+    (`harness/v2_lanes.py::check_c2_invariance`) passes callables that forward every call to the
+    submission's confined step worker (`harness/v2_ipc.py`), so the submission never shares a
+    process with `Counter` or `AnalyticTarget.exact_draws()`. It is a pass/fail unit gate on
+    synthetic shapes and never produces a score.
   - Samples exact joint starts `(position, aux) ~ (prod_w pi^{beta_w}) ⊗ aux_law` and tests:
       * every cold walker's unrotated latent functionals,
       * declared `aux_spec` marginal stationarity and `aux`-position independence,
@@ -27,7 +29,6 @@ import copy
 import hashlib
 import math
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -35,9 +36,9 @@ from scipy.linalg import solve_triangular
 from scipy.special import ndtri
 from scipy.stats import rankdata
 
-from . import ipc, judge, logdensity
-from .logdensity import Budget, Chain, Counter, _resolve_submission, canonical_digest, normalize_aux_spec, normalize_chain
-from .shapes import AnalyticTarget
+from . import logdensity
+from .logdensity import Budget, Chain, Counter, canonical_digest, normalize_aux_spec, normalize_chain
+from .shapes import AnalyticTarget, ImproperTemperedTarget
 
 
 def sample_aux(aux_spec: dict, walkers: int, dim: int, is_1d: bool, rng: np.random.Generator) -> Any:
@@ -568,9 +569,18 @@ def early_read_steps(n_chains: int, k_steps: int, rng: np.random.Generator) -> l
     return [odd_steps[min(m - 1, int((c + u[c]) * m / n_chains))] for c in range(n_chains)]
 
 
+def _kernel_pair(submission: Any) -> tuple[Callable, Callable]:
+    """The `(adapt, transition)` callables of a kernel. A file path is refused: a submission file
+    runs only in a confined worker (harness/v2_lanes.py builds the callables that reach it)."""
+    if isinstance(submission, tuple) and len(submission) == 2 and all(callable(f) for f in submission):
+        return submission[0], submission[1]
+    raise TypeError("the invariance check takes an (adapt, transition) pair of callables; run a submission "
+                    "file through harness/v2_lanes.py::check_c2_invariance")
+
+
 def check_target_invariance(
     target: AnalyticTarget,
-    submission: Path | str | tuple[Callable, Callable],
+    submission: tuple[Callable, Callable],
     *,
     seed: int = 1,
     n_chains: int = 64,
@@ -580,8 +590,6 @@ def check_target_invariance(
     min_movement_sd: float = 1e-3,
     r_grad: float = 2.0,
     capabilities: set[str] | None = None,
-    lane: str | None = None,
-    isolated: bool = True,
     n_dispersed: int | None = None,
     check_ranks: bool = True,
     horizon_steps: int = 500,
@@ -603,10 +611,8 @@ def check_target_invariance(
 
     `seed` sets the exact starts, the dispersed starts and every transition's random numbers.
     adapt() draws from a stream of its own, keyed by `adapt_seed` (default: `seed`). A caller
-    that passes the `adapt_seed` of an earlier call gets the same tuning on new chains
-    (harness/grade.py::confirm_targets).
+    that passes the `adapt_seed` of an earlier call gets the same tuning on new chains.
     """
-    use_ipc = isolated and isinstance(submission, (str, Path))
     rng = np.random.default_rng(seed)
     # adapt() has its own stream. Seeded like `rng`, its first draws would be the numbers that
     # also make the exact starts.
@@ -622,49 +628,40 @@ def check_target_invariance(
     adapt_counter = Counter(target, max_evaluations=10**7, max_seconds=PHASE_SECONDS, capabilities=capabilities)
     adapt_budget = Budget(1, adapt_draws, 10**7, PHASE_SECONDS)
     t_adapt0 = logdensity._now()
-    if use_ipc:
-        try:
-            tuning, pos0_2d, aux0, is_1d, betas, aux_spec, tuning_sha = ipc.run_isolated_adapt(
-                adapt_counter, Path(submission), adapt_budget, seed, lane=lane, seed_seq=adapt_key,
-            )
-            walkers = pos0_2d.shape[0]
-        except Exception as e:
-            return InvarianceResult(
-                target.family, target.rotated, False, False, False, math.inf, 0.0,
-                math.inf, 0.0, 0.0, 0.0, 0.0, f"adapt() failed: {e}",
-            )
-    else:
-        if isinstance(submission, (str, Path)):
-            adapt_fn, transition_fn = judge.resolve_lane_submission(Path(submission), lane)
-        else:
-            adapt_fn, transition_fn = _resolve_submission(submission)
-        try:
-            raw = adapt_fn(adapt_counter.oracle(), adapt_budget, np.random.default_rng(adapt_key))
-        except Exception as e:
-            return InvarianceResult(
-                target.family, target.rotated, False, False, False, math.inf, 0.0,
-                math.inf, 0.0, 0.0, 0.0, 0.0, f"adapt() raised: {e}",
-            )
-        if not isinstance(raw, tuple) or len(raw) != 4:
-            return InvarianceResult(
-                target.family, target.rotated, False, False, False, math.inf, 0.0,
-                math.inf, 0.0, 0.0, 0.0, 0.0, "adapt() did not return 4-tuple",
-            )
-        tuning, chain0_raw, betas_raw, aux_spec_raw = raw
-        try:
-            pos0_2d, aux0, is_1d = normalize_chain(chain0_raw, target.dim)
-            walkers = pos0_2d.shape[0]
-            betas = logdensity.validate_betas(betas_raw, walkers)
-            aux_spec = logdensity.normalize_aux_spec(aux_spec_raw)
-            logdensity.validate_aux(aux_spec, aux0, walkers, target.dim, is_1d)
-            tuning_sha = logdensity.canonical_digest(tuning)
-        except Exception as e:
-            return InvarianceResult(
-                target.family, target.rotated, False, False, False, math.inf, 0.0,
-                math.inf, 0.0, 0.0, 0.0, 0.0, f"adapt() contract error: {e}",
-            )
+    adapt_fn, transition_fn = _kernel_pair(submission)
+    try:
+        raw = adapt_fn(adapt_counter.oracle(), adapt_budget, np.random.default_rng(adapt_key))
+    except Exception as e:
+        return InvarianceResult(
+            target.family, target.rotated, False, False, False, math.inf, 0.0,
+            math.inf, 0.0, 0.0, 0.0, 0.0, f"adapt() raised: {e}",
+        )
+    if not isinstance(raw, tuple) or len(raw) != 4:
+        return InvarianceResult(
+            target.family, target.rotated, False, False, False, math.inf, 0.0,
+            math.inf, 0.0, 0.0, 0.0, 0.0, "adapt() did not return 4-tuple",
+        )
+    tuning, chain0_raw, betas_raw, aux_spec_raw = raw
+    try:
+        pos0_2d, aux0, is_1d = normalize_chain(chain0_raw, target.dim)
+        walkers = pos0_2d.shape[0]
+        betas = logdensity.validate_betas(betas_raw, walkers)
+        aux_spec = logdensity.normalize_aux_spec(aux_spec_raw)
+        logdensity.validate_aux(aux_spec, aux0, walkers, target.dim, is_1d)
+        tuning_sha = logdensity.canonical_digest(tuning)
+    except Exception as e:
+        return InvarianceResult(
+            target.family, target.rotated, False, False, False, math.inf, 0.0,
+            math.inf, 0.0, 0.0, 0.0, 0.0, f"adapt() contract error: {e}",
+        )
     adapt_elapsed = logdensity._now() - t_adapt0
 
+    # Every family has exact draws from pi^beta except where pi^beta is not integrable (heavy tails
+    # at a small beta). That is no kernel failure and no pass: the caller decides (v2_lanes skips
+    # only student_t, under a ladder it checks).
+    improper = [b for b in betas.tolist() if not target.tempered_proper(b)]
+    if improper:
+        raise ImproperTemperedTarget(f"{target.family}: pi^beta is improper (not integrable) at beta={improper}")
     cold_idx = [w for w, b in enumerate(betas.tolist()) if b == 1.0]
     exact_starts = np.empty((n_chains, walkers, target.dim), dtype=float)
     for w, b in enumerate(betas.tolist()):
@@ -722,89 +719,53 @@ def check_target_invariance(
 
     t_trans0 = logdensity._now()
     try:
-        if use_ipc:
-            with ipc.IsolatedTransitionSession(
-                inv_counter, Path(submission), tuning, tuning_sha, walkers, is_1d, aux_spec, lane=lane,
-            ) as sess:
-                # Phase A: exact-draw invariance
-                for c in range(n_chains):
-                    pos = exact_starts[c].copy()
-                    aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
-                    for s in range(k_steps):
-                        pos, aux = sess.step(pos, aux, stream_key(seed, 10, c, s))
-                        _within_limits(inv_counter)
-                        chain_latent[s] = target.to_latent(pos)
-                        if early_step and s == early_step[c]:
-                            early_pos[c] = pos
-                            early_aux.append(copy.deepcopy(aux))
-                    final_pos[c] = pos
-                    final_aux.append(aux)
-                    score_chain(c)
-                sess.verify_tuning_frozen()
+        inv_oracle = inv_counter.oracle()
+        for c in range(n_chains):
+            pos = exact_starts[c].copy()
+            aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
+            for s in range(k_steps):
+                inv_counter.reset_step()
+                arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
+                raw_next = transition_fn(tuning, arg, inv_oracle, np.random.default_rng(stream_key(seed, 10, c, s)))
+                _within_limits(inv_counter)
+                pos_next, aux_next, _ = normalize_chain(
+                    raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
+                )
+                logdensity.validate_aux(aux_spec, aux_next, walkers, target.dim, is_1d)
+                inv_counter.check_step_provenance(pos, pos_next)
+                pos, aux = pos_next, aux_next
+                chain_latent[s] = target.to_latent(pos)
+                if early_step and s == early_step[c]:
+                    early_pos[c] = pos
+                    early_aux.append(copy.deepcopy(aux))
+            final_pos[c] = pos
+            final_aux.append(aux)
+            score_chain(c)
 
-                # Switch parent counter to disp_counter for Phase B (same frozen post-adapt worker)
-                sess.counter = disp_counter
-                disp_counter.t0 = logdensity._now()  # its limit covers Phase B alone
-                for c in range(n_disp):
-                    pos = disp_starts[c].copy()
-                    aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
-                    prev_z = target.to_latent(pos[cold_idx[0]])
-                    for s in range(disp_steps):
-                        pos, aux = sess.step(pos, aux, stream_key(seed, 20, c, s))
-                        _within_limits(disp_counter)
-                        cur_z = target.to_latent(pos[cold_idx[0]])
-                        if s >= half_start:
-                            late_displacements.append(float(np.linalg.norm(cur_z - prev_z)))
-                        prev_z = cur_z
-                sess.verify_tuning_frozen()
-        else:
-            inv_oracle = inv_counter.oracle()
-            for c in range(n_chains):
-                pos = exact_starts[c].copy()
-                aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
-                for s in range(k_steps):
-                    inv_counter.reset_step()
-                    arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
-                    raw_next = transition_fn(tuning, arg, inv_oracle, np.random.default_rng(stream_key(seed, 10, c, s)))
-                    _within_limits(inv_counter)
-                    pos_next, aux_next, _ = normalize_chain(
-                        raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
-                    )
-                    logdensity.validate_aux(aux_spec, aux_next, walkers, target.dim, is_1d)
-                    inv_counter.check_step_provenance(pos, pos_next)
-                    pos, aux = pos_next, aux_next
-                    chain_latent[s] = target.to_latent(pos)
-                    if early_step and s == early_step[c]:
-                        early_pos[c] = pos
-                        early_aux.append(copy.deepcopy(aux))
-                final_pos[c] = pos
-                final_aux.append(aux)
-                score_chain(c)
+        disp_oracle = disp_counter.oracle()
+        disp_counter.t0 = logdensity._now()  # its limit covers Phase B alone
+        for c in range(n_disp):
+            pos = disp_starts[c].copy()
+            aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
+            prev_z = target.to_latent(pos[cold_idx[0]])
+            for s in range(disp_steps):
+                disp_counter.reset_step()
+                arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
+                raw_next = transition_fn(tuning, arg, disp_oracle, np.random.default_rng(stream_key(seed, 20, c, s)))
+                _within_limits(disp_counter)
+                pos_next, aux_next, _ = normalize_chain(
+                    raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
+                )
+                logdensity.validate_aux(aux_spec, aux_next, walkers, target.dim, is_1d)
+                disp_counter.check_step_provenance(pos, pos_next)
+                cur_z = target.to_latent(pos_next[cold_idx[0]])
+                if s >= half_start:
+                    late_displacements.append(float(np.linalg.norm(cur_z - prev_z)))
+                prev_z = cur_z
+                pos, aux = pos_next, aux_next
 
-            disp_oracle = disp_counter.oracle()
-            disp_counter.t0 = logdensity._now()  # its limit covers Phase B alone
-            for c in range(n_disp):
-                pos = disp_starts[c].copy()
-                aux = sample_aux(aux_spec, walkers, target.dim, is_1d, rng)
-                prev_z = target.to_latent(pos[cold_idx[0]])
-                for s in range(disp_steps):
-                    disp_counter.reset_step()
-                    arg = Chain(pos[0].copy() if is_1d else pos.copy(), aux)
-                    raw_next = transition_fn(tuning, arg, disp_oracle, np.random.default_rng(stream_key(seed, 20, c, s)))
-                    _within_limits(disp_counter)
-                    pos_next, aux_next, _ = normalize_chain(
-                        raw_next, target.dim, expected_walkers=walkers, expected_is_1d=is_1d
-                    )
-                    logdensity.validate_aux(aux_spec, aux_next, walkers, target.dim, is_1d)
-                    disp_counter.check_step_provenance(pos, pos_next)
-                    cur_z = target.to_latent(pos_next[cold_idx[0]])
-                    if s >= half_start:
-                        late_displacements.append(float(np.linalg.norm(cur_z - prev_z)))
-                    prev_z = cur_z
-                    pos, aux = pos_next, aux_next
-
-            if logdensity.canonical_digest(tuning) != tuning_sha:
-                raise logdensity.ContractError("tuning mutated during invariance test")
+        if logdensity.canonical_digest(tuning) != tuning_sha:
+            raise logdensity.ContractError("tuning mutated during invariance test")
     except Exception as e:
         return InvarianceResult(
             target.family, target.rotated, False, False, False, math.inf, 0.0,
@@ -943,7 +904,7 @@ def check_target_invariance(
 
     passed = invariance_ok and mixing_ok and adapt_cap_ok
     # Every gate that failed is named, joined by "; ". A caller that treats statistical rejections
-    # differently (harness/grade.py checks such a target again on new chains) must be able to see
+    # differently (re-checking such a target on new chains, say) must be able to see
     # that the same target also got stuck or blew the adaptation budget.
     failures = []
     if not omnibus_ok:
@@ -1073,32 +1034,3 @@ def calibrate_mdb(
     rows.append({"kernel": "hmc_missing_jacobian", "detected": not r.invariance_ok, "max_z": r.max_z,
                  "z_threshold": r.z_threshold, "b2_max": r.b2_max, "reason": r.reason})
     return rows
-
-
-def soft_min_power_mean(values: list[float], p: float = -4.0) -> float:
-    """Power mean M_p(x) = (mean(x^p))^(1/p) with p = -4 (Council D3 soft-min). harness/tracks.py
-    uses it. The grader combines classes with grade.class_score."""
-    arr = np.asarray(values, dtype=float)
-    if len(arr) == 0 or np.any(arr <= 0.0) or not np.all(np.isfinite(arr)):
-        return 0.0
-    return float(np.mean(arr ** p) ** (1.0 / p))
-
-
-def soft_min_lcb(class_scores: dict[str, list[float]], p: float = -4.0, n_boot: int = 1000,
-                 seed: int = 0) -> tuple[float, float, float]:
-    """Return (point_soft_min, lcb_95, overall_geomean) over non-multimodal class score lists."""
-    classes = sorted(class_scores)
-    means = [float(np.exp(np.mean(np.log(np.maximum(class_scores[c], 1e-18))))) for c in classes]
-    point = soft_min_power_mean(means, p=p)
-    geo = float(np.exp(np.mean(np.log(np.maximum(means, 1e-18)))))
-    rng = np.random.default_rng(seed)
-    boots = np.empty(n_boot, dtype=float)
-    for b in range(n_boot):
-        c_vals = []
-        for c in classes:
-            v = np.asarray(class_scores[c], dtype=float)
-            pick = v[rng.integers(0, len(v), size=len(v))]
-            c_vals.append(float(np.exp(np.mean(np.log(np.maximum(pick, 1e-18))))))
-        boots[b] = soft_min_power_mean(c_vals, p=p)
-    lcb = float(np.percentile(boots, 5.0))
-    return point, lcb, geo

@@ -76,6 +76,8 @@ export const LIMITS = {
   smallBodyBytes: 8 * 1024,
   noteBodyBytes: 32 * 1024,
   verifyResultBodyBytes: 32 * 1024,
+  /** The compact metrics a verify result may store (the full per-functional report stays outside). */
+  verifyMetricsBytes: 8 * 1024,
   nodeBodyBytes: 384 * 1024,
   nodeMetaBytes: 32 * 1024,
   sourceBytes: 256 * 1024,
@@ -119,31 +121,49 @@ export const LIMITS = {
 } as const;
 
 /**
- * A later trial moves the frontier when its speedup is at least this many times the latest
- * step's: a difference under 20% is noise (the A/A calibration of the grader in
- * harbor/README.md). It is IMPROVEMENT_MARGIN in harness/grade.py. Not exported: workerd
- * refuses a module that exports a bare number.
+ * A trial moves the frontier when its verified_speedup is at least this many times the bar: 1.0
+ * (Stan NUTS) for a lane's first step, then the latest step's verified_speedup. A difference under
+ * 20% is noise. Not exported: workerd refuses a module that exports a bare number.
  */
 const STEP_MARGIN = 1.20;
 /**
  * The factor every comparison uses: STEP_MARGIN less a rounding allowance, so 3.264 over 2.72
  * counts (2.72 * 1.2 is 3.2640000000000002 in floats). It is written as this literal here, in
- * the BACKFILL blocks of migrations 0005 and 0006 and in the tests' reference walk, and always
- * multiplied with the earlier speedup once, so that all of them draw the line at the same number.
+ * the BACKFILL block of migration 0007 and in the tests' reference walk, and always multiplied
+ * with the bar once, so that all of them draw the line at the same number.
  */
 const STEP_FACTOR = 1.199999999999;
+/** The bar of a lane's first step: Stan NUTS, the v2 baseline every verified_speedup is relative to. */
+const STEP_BASE = 1.0;
 
 /**
- * The real-posterior gate a frontier step must have passed. `id` must equal `id` in
- * autoresearch/real_gate.json and `required` the length of its `required` list, and the BACKFILL
- * block of the latest migration inlines both (migration 0006). A trial is a step only when an
- * independent verifier (or a maintainer) posted a result under this id and all `required` models
- * passed: real_gate = id and real_stan_total = real_stan_passed = required. A result that counts
- * fewer or more models (1 of 1) is not a pass. To bump the gate, change it here, in
- * real_gate.json and in the BACKFILL block of a new migration together, then run that block.
- * `maxModels` bounds the real_stan_* counts a result may post.
+ * The v2 release: the real-posterior gate a frontier step must have passed, the lanes and the
+ * release-owned yardstick. `id`, `requiredModels` (`required` is its length), `algoLanes` and
+ * `yardstick` must equal autoresearch/real_gate.json, and the latest release migration (0008 for
+ * v2-real-sbc-v2; 0007 for v2-real-sbc-v1) inlines them in idx_nodes_eligible, its triggers and
+ * its BACKFILL block. A trial is a step only when an
+ * independent verifier (or a maintainer) posted a verdict under this id on which every required
+ * model passed (real_gate = id, real_stan_total = real_stan_passed = required, and
+ * real_models_passed is exactly `requiredModels`), fresh-data SBC passed and, on C2, the
+ * invariance gate passed. To bump the release, change it here, in real_gate.json and in a new
+ * migration together (see 0007's header; 0008 is the worked example). `maxModels` bounds the real_stan_* counts.
+ *   * algoLanes: the posterior-frontier lanes. Each has the active yardstick `yardstick`, set by
+ *     the release, so its very first source-bearing trial can be leased by a verifier.
+ *   * allLanes: the lanes that take new trials from contributors. S (engine and rewind) is never
+ *     on the posterior frontier.
+ *   * retiredLanes: the v1 lanes. Their trials stay as history; they never step and are never leased.
  */
-export const REAL_GATE = { id: "nuts-ref-v1", required: 4, maxModels: 20 } as const;
+export const REAL_GATE = {
+  id: "v2-real-sbc-v3",
+  required: 5,
+  requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"],
+  maxModels: 20,
+  algoLanes: ["O", "C1", "C2", "C3"],
+  allLanes: ["O", "C1", "C2", "C3", "S"],
+  retiredLanes: ["A0", "A1", "A2", "A3", "A4", "S2", "S3"],
+  yardstick: "v2-real-sbc-v3",
+  invarianceLanes: ["C2"],
+} as const;
 const REAL_GATE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 type Role = "admin" | "contributor" | "provisional";
@@ -202,7 +222,14 @@ export interface NodeRow {
   source_sha?: string | null;
   author_tier?: string | null;
   updated_at?: string | null;
-  speedup?: number | null;
+  claimed_speedup?: number | null;
+  verified_speedup?: number | null;
+  verified_ci_low?: number | null;
+  eval_digest?: string | null;
+  panel_version?: string | null;
+  sbc_passed?: number | null;
+  invariance_passed?: number | null;
+  real_models_passed?: string | null;
   yardstick?: string | null;
   frontier_step?: number | null;
 }
@@ -243,8 +270,32 @@ export interface NodeRecord {
   state_by: string | null;
   state_at: string | null;
   has_source: boolean;
-  /** Efficiency over the lane's starting code (1 is the starting code). Null when failed or exploratory. */
-  speedup: number | null;
+  /** The author's own speed-up over Stan NUTS: a scheduling hint for the verifier, never a score. */
+  claimed_speedup: number | null;
+  /**
+   * The official score: efficiency over Stan NUTS (1.0) as an independent verifier (or a
+   * maintainer) measured it. Null until a verdict is posted.
+   */
+  verified_speedup: number | null;
+  /** Paired bootstrap 2.5th percentile of speed-up over Stan NUTS; > 1.0 required for a frontier step. */
+  verified_ci_low: number | null;
+  /** The verifier's v2 release fingerprint (harness/v2_fingerprint.py). */
+  eval_digest: string | null;
+  /** The verifier's panel (PanelSpec.panel_version). */
+  panel_version: string | null;
+  /** Fresh-data SBC verdict: 1 passed, 0 failed, null not run. */
+  sbc_passed: number | null;
+  /** Exact-draw invariance verdict (required on C2): 1 passed, 0 failed, null not run. */
+  invariance_passed: number | null;
+  /** The required models of the real-posterior gate that passed, as the verifier posted them. */
+  real_models_passed: string[] | null;
+  /**
+   * "pending" while the trial waits for a verdict, "passed" when its stored verdict passed every
+   * gate of the current release (reviewed, verified_speedup > 0, real models, SBC and, on C2,
+   * invariance: sqlStepEligible), "failed" otherwise. A passed trial is a step only when it also
+   * clears the step bar.
+   */
+  score_status: "pending" | "passed" | "failed";
   /** The grading setup's id. Null for an exploratory trial. */
   yardstick: string | null;
   /** Graded: yardstick is not null. Only standard trials are on the chart and can move a frontier. */
@@ -753,6 +804,11 @@ async function readJsonBody(request: Request, maxBytes: number, allowEmpty = fal
 // Node (trial) records
 // ---------------------------------------------------------------------------
 
+function parseModelList(raw: string | null | undefined): string[] | null {
+  const v = parseJsonSafe<unknown>(raw, null);
+  return Array.isArray(v) ? v.map((x) => String(x)) : null;
+}
+
 function deserializeNode(row: NodeRow): NodeRecord {
   const parsedDims = parseJsonSafe<unknown>(row.dims, null);
   const dims = Array.isArray(parsedDims)
@@ -801,7 +857,16 @@ function deserializeNode(row: NodeRow): NodeRecord {
     state_by: row.state_by ?? null,
     state_at: row.state_at ?? null,
     has_source: Boolean(row.source_sha),
-    speedup: toFiniteNumber(row.speedup),
+    claimed_speedup: toFiniteNumber(row.claimed_speedup),
+    verified_speedup: toFiniteNumber(row.verified_speedup),
+    verified_ci_low: toFiniteNumber(row.verified_ci_low),
+    eval_digest: row.eval_digest ?? null,
+    panel_version: row.panel_version ?? null,
+    sbc_passed: toFiniteInt(row.sbc_passed),
+    invariance_passed: toFiniteInt(row.invariance_passed),
+    real_models_passed: parseModelList(row.real_models_passed),
+    // Pending until a verdict or a failed rerun (disputed) is recorded.
+    score_status: stepEligibleRow(row) ? "passed" : row.real_gate_by || row.state === "disputed" ? "failed" : "pending",
     yardstick: row.yardstick ?? null,
     standard: row.yardstick !== null && row.yardstick !== undefined,
     frontier_step: Number(row.frontier_step) === 1,
@@ -822,26 +887,47 @@ function deserializeNode(row: NodeRow): NodeRecord {
 const OUTCOME_KEPT = ["keep", "keep_baseline", "keep_simpler", "keep_incumbent_failed"];
 const sqlList = (xs: readonly string[]) => xs.map((x) => `'${x}'`).join(", ");
 const SQL_OUTCOME_KEPT = sqlList(OUTCOME_KEPT);
+const sqlIn = (xs: readonly string[]) => `(${sqlList(xs)})`;
 /**
- * A trial that counts for its lane's current yardstick: graded, with a speedup, not retracted or
- * disputed, and kept or verified. It sets the yardstick and the verification queue works on it,
- * so it must not need the real-posterior gate: the gate runs only on queued trials. `t` is a
- * table alias with its dot, or "" for the bare table. Must match the triggers, the BACKFILL block
- * and the condition of idx_nodes_eligible in migrations 0005 and 0006.
+ * A trial that takes part in the step walk (migration 0007): on a posterior-frontier lane and the
+ * release's yardstick, reviewed (a maintainer's verified, or an independent verifier's
+ * replicated), not retracted or disputed, with a verdict under the current gate on which every
+ * required model passed, fresh-data SBC passed and, on C2, invariance passed. `t` is a table alias
+ * with its dot, or "" for the bare table. Must equal, term for term, the condition of
+ * idx_nodes_eligible, the nodes_steps_dirty triggers and the BACKFILL block of the latest release
+ * migration (0008), or
+ * the INDEXED BY clauses below fail.
  */
-const sqlYardstickEligible = (t = "") =>
-  `(${t}yardstick IS NOT NULL AND ${t}speedup > 0 AND ${t}state NOT IN (${sqlList(FRONTIER_EXCLUDED_STATES)})
-    AND (${t}verified = 1 OR ${t}decision IN (${sqlList([...KEPT_DECISIONS])})))`;
+/** The release's required models as the Worker stores a full pass: sorted JSON, no spaces. */
+const CANONICAL_MODELS = JSON.stringify([...REAL_GATE.requiredModels].sort());
+const sqlStepEligible = (t = "") =>
+  `(${t}lane IN ${sqlIn(REAL_GATE.algoLanes)} AND ${t}yardstick = '${REAL_GATE.yardstick}'
+    AND ${t}state NOT IN ${sqlIn(FRONTIER_EXCLUDED_STATES)} AND (${t}verified = 1 OR ${t}state = 'replicated')
+    AND ${t}verified_speedup IS NOT NULL AND ${t}verified_speedup > 0
+    AND ${t}verified_ci_low IS NOT NULL AND ${t}verified_ci_low > 1.0
+    AND ${t}real_gate = '${REAL_GATE.id}' AND ${t}real_stan_total = ${REAL_GATE.required} AND ${t}real_stan_passed = ${REAL_GATE.required}
+    AND ${t}eval_digest IS NOT NULL AND ${t}panel_version IS NOT NULL
+    AND ${t}real_models_passed = '${CANONICAL_MODELS}' AND ${t}sbc_passed = 1 AND (${t}lane <> 'C2' OR ${t}invariance_passed = 1))`;
 
-/** A result under the current real-posterior gate on which all its required models passed (REAL_GATE). */
-const sqlGatePassed = (t = "") =>
-  `(${t}real_gate = '${REAL_GATE.id}' AND ${t}real_stan_total = ${REAL_GATE.required} AND ${t}real_stan_passed = ${REAL_GATE.required})`;
+/** sqlStepEligible in JavaScript, for one row as read (score_status). */
+function stepEligibleRow(r: NodeRow): boolean {
+  const lanes: readonly string[] = REAL_GATE.algoLanes;
+  const state = r.state ?? (r.verified ? "verified" : "unverified");
+  const v = toFiniteNumber(r.verified_speedup);
+  const ciLow = toFiniteNumber(r.verified_ci_low);
+  return lanes.includes(r.lane) && r.yardstick === REAL_GATE.yardstick
+    && !FRONTIER_EXCLUDED_STATES.includes(state) && (Number(r.verified) === 1 || state === "replicated")
+    && v !== null && v > 0
+    && ciLow !== null && ciLow > 1.0
+    && r.real_gate === REAL_GATE.id && Number(r.real_stan_total) === REAL_GATE.required
+    && Number(r.real_stan_passed) === REAL_GATE.required
+    && r.eval_digest != null && r.panel_version != null && r.real_models_passed === CANONICAL_MODELS
+    && Number(r.sbc_passed) === 1 && (r.lane !== "C2" || Number(r.invariance_passed) === 1);
+}
 
-/**
- * A trial that takes part in the step walk: yardstick-eligible and passed the current
- * real-posterior gate. Must match the BACKFILL block of migration 0006.
- */
-const sqlStepEligible = (t = "") => `(${sqlYardstickEligible(t)} AND ${sqlGatePassed(t)})`;
+/** The release yardstick of a lane: REAL_GATE.yardstick on a posterior-frontier lane, else NULL. */
+const SQL_LANE_YARDSTICK = (lane: string) =>
+  `CASE WHEN ${lane} IN ${sqlIn(REAL_GATE.algoLanes)} THEN '${REAL_GATE.yardstick}' END`;
 
 type NodeWithoutRaw = Omit<NodeRecord, "metrics_json">;
 
@@ -930,49 +1016,42 @@ async function laneFrontiers(db: D1DatabaseLike, lanes: string[]): Promise<Recor
 // ---------------------------------------------------------------------------
 // Frontier steps
 //
-// Speed-ups are comparable only within one yardstick. Each lane has one current yardstick
-// (lane_stats.yardstick): the one whose first yardstick-eligible trial (sqlYardstickEligible) is
-// the newest. It does not need the real-posterior gate, because only trials on it are queued for
-// the verifier that runs the gate. Walk the lane's step-eligible trials (sqlStepEligible: also
-// passed the current gate, REAL_GATE) on it in (created_at, id) order. The first is a step. A
-// later one is a step when its speedup is at least STEP_MARGIN times the latest step's. A trial
-// under that margin is not a step and does not raise the bar. A trial on another yardstick, or
-// without a passing result under the current gate id, is never a step. nodes.frontier_step
-// stores the result, and the lane frontier is the latest step. A lane may have none.
+// The posterior frontier (lanes REAL_GATE.algoLanes) is verifier-owned. Each such lane has one
+// active yardstick, set by the release (REAL_GATE.yardstick, seeded in lane_stats by migration
+// 0007), so no trial can move it. Walk the lane's step-eligible trials (sqlStepEligible) in
+// (created_at, id) order from a bar of STEP_BASE (1.0, Stan NUTS). A trial is a step when its
+// verified_speedup is at least STEP_MARGIN times the bar, and a step raises the bar to its own
+// verified_speedup. A trial under the bar is not a step and does not raise it. Lane S and the
+// retired v1 lanes are never step-eligible. nodes.frontier_step stores the result, and the lane
+// frontier is the latest step. A lane may have none. claimed_speedup plays no part.
 //
 // Every flag a write changes commits in the write's own batch, computed in SQL from the rows
 // as they are inside that transaction, so overlapping requests cannot leave stale flags.
-//   * A new trial: stepSelfStmt sets its own flag from the latest step before it. When it is on
-//     the current yardstick, is not that yardstick's first yardstick-eligible trial and no step
-//     follows it (the newest trial, the usual post), nothing else can change: a step raises the
-//     bar, so a later trial that was not a step still is not. Otherwise the insert trigger of
-//     migration 0005 marks the lane dirty. A trial posted from a stale checkout, on an older
-//     yardstick that already has an eligible trial, changes nothing. An author cannot post a gate
-//     result, so an author's new trial is never a step at once.
-//   * Any other change: the triggers mark the lane dirty when other flags or the current
-//     yardstick may move: the trial was a step, is yardstick-eligible now and changed its
-//     position, speedup, yardstick or gate result (the update trigger of migration 0006), or was
-//     the first yardstick-eligible trial of its yardstick. A verifier's passing gate result is
-//     such a change, so the frontier moves in the result's own batch.
-//   * settleStepsStmts, last in every batch that writes trials, sets each dirty lane's current
-//     yardstick, walks the lane again from its first trial and clears the mark. That reads the
-//     lane's yardstick-eligible trials on the yardstick about once: the rare path.
+//   * A new trial: stepSelfStmt sets its own flag from the latest step before it. When a step
+//     follows it (a maintainer's backdated insert), the insert trigger of migration 0007 marks
+//     the lane dirty. An author cannot post a verdict, so an author's new trial is never a step.
+//   * Any other change: the triggers mark the lane dirty when other flags may move: the trial was
+//     a step, or is step-eligible now and changed its eligibility, position or verified_speedup
+//     (the update trigger of migration 0007). A verifier's passing verdict is such a change, so
+//     the frontier moves in the verdict's own batch.
+//   * settleStepsStmts, last in every batch that writes trials, puts back each dirty lane's
+//     release yardstick if it differs, walks the lane again from its first trial and clears the
+//     mark. That reads the lane's step-eligible trials about once: the rare path.
 // ---------------------------------------------------------------------------
 
 /**
- * Sets one trial's own flag from the latest step before it. Earlier flags never depend on
- * later trials. Correct for a new trial on a lane that is not dirty, and a no-op for an
+ * Sets one trial's own flag from the latest step before it (or STEP_BASE). Earlier flags never
+ * depend on later trials. Correct for a new trial on a lane that is not dirty, and a no-op for an
  * unchanged one. A dirty lane is walked again by settleStepsStmts in the same batch.
  */
 function stepSelfStmt(db: D1DatabaseLike, id: string): D1PreparedStatement {
   return db
     .prepare(
       `UPDATE nodes SET frontier_step = CASE WHEN ${sqlStepEligible()}
-         AND yardstick = (SELECT l.yardstick FROM lane_stats AS l WHERE l.lane = nodes.lane)
-         AND coalesce(speedup >= ${STEP_FACTOR} * (
-           SELECT p.speedup FROM nodes AS p INDEXED BY idx_nodes_steps
+         AND verified_speedup >= ${STEP_FACTOR} * coalesce((
+           SELECT p.verified_speedup FROM nodes AS p INDEXED BY idx_nodes_steps
            WHERE p.lane = nodes.lane AND p.frontier_step = 1 AND (p.created_at, p.id) < (nodes.created_at, nodes.id)
-           ORDER BY p.created_at DESC, p.id DESC LIMIT 1), 1)
+           ORDER BY p.created_at DESC, p.id DESC LIMIT 1), ${STEP_BASE.toFixed(1)})
          THEN 1 ELSE 0 END
        WHERE id = ?`
     )
@@ -980,54 +1059,32 @@ function stepSelfStmt(db: D1DatabaseLike, id: string): D1PreparedStatement {
 }
 
 /**
- * Sets each dirty lane's current yardstick. Lists the lane's yardsticks that have a
- * yardstick-eligible trial (one seek of idx_nodes_eligible each), takes the first such trial of
- * each (one more seek) and keeps the yardstick whose first trial is the newest. The gate plays no
- * part. When the yardstick changes it counts the lane's graded trials on the new one again
- * (lane_stats.standard). Reads no row when no lane is dirty. Must equal the first recompute
- * statement of migration 0006's BACKFILL block (the same statement as in 0005).
+ * Puts back each dirty lane's release yardstick (SQL_LANE_YARDSTICK) where it differs, and then
+ * counts the lane's graded trials on it again (lane_stats.standard). Reads no row when no lane is
+ * dirty. Must equal the first recompute statement of the BACKFILL block of migrations 0007 and 0008.
  */
-const SQL_SETTLE_YARDSTICK = `WITH RECURSIVE ys(lane, yardstick) AS (
-    SELECT lane, '' FROM lane_stats INDEXED BY idx_lane_stats_dirty WHERE steps_dirty = 1
-    UNION ALL
-    SELECT ys.lane, (
-      SELECT e.yardstick FROM nodes AS e INDEXED BY idx_nodes_eligible
-      WHERE e.lane = ys.lane AND e.yardstick > ys.yardstick
-        AND ${sqlYardstickEligible("e.")}
-      ORDER BY e.yardstick LIMIT 1)
-    FROM ys WHERE ys.yardstick IS NOT NULL
-  ),
-  cur(lane, yardstick) AS MATERIALIZED (
-    SELECT d.lane, (
-      SELECT ys.yardstick FROM ys JOIN nodes AS f ON f.id = (
-        SELECT e.id FROM nodes AS e INDEXED BY idx_nodes_eligible
-        WHERE e.lane = ys.lane AND e.yardstick = ys.yardstick
-          AND ${sqlYardstickEligible("e.")}
-        ORDER BY e.created_at, e.id LIMIT 1)
-      WHERE ys.lane = d.lane ORDER BY f.created_at DESC, f.id DESC LIMIT 1)
-    FROM lane_stats AS d INDEXED BY idx_lane_stats_dirty WHERE d.steps_dirty = 1
-  )
-UPDATE lane_stats SET yardstick = cur.yardstick,
-  standard = (SELECT COUNT(*) FROM nodes AS g INDEXED BY idx_nodes_lane_graded WHERE g.lane = cur.lane AND g.yardstick = cur.yardstick)
-FROM cur WHERE lane_stats.lane = cur.lane AND lane_stats.yardstick IS NOT cur.yardstick`;
+const SQL_SETTLE_YARDSTICK = `UPDATE lane_stats SET yardstick = r.yardstick,
+  standard = (SELECT COUNT(*) FROM nodes AS g INDEXED BY idx_nodes_lane_graded WHERE g.lane = r.lane AND g.yardstick = r.yardstick)
+FROM (SELECT d.lane, ${SQL_LANE_YARDSTICK("d.lane")} AS yardstick
+      FROM lane_stats AS d INDEXED BY idx_lane_stats_dirty WHERE d.steps_dirty = 1) AS r
+WHERE lane_stats.lane = r.lane AND lane_stats.yardstick IS NOT r.yardstick`;
 
 /**
- * Walks every dirty lane from step to step on its current yardstick and toggles each flag that
- * differs from the walk. The walk starts before the lane's first trial with a bar of 0. From
- * each step it seeks the first step-eligible trial (passed the current gate) on the yardstick
- * after it whose speedup clears the bar. It reads idx_nodes_eligible forward from the step, so
- * the searches together read each yardstick-eligible trial of the yardstick about once. A marked
- * trial the walk skipped, on any yardstick, is cleared. Reads no row when no lane is dirty. Must
- * equal the second recompute statement of migration 0006's BACKFILL block.
+ * Walks every dirty lane from step to step and toggles each flag that differs from the walk. The
+ * walk starts before the lane's first trial with a bar of STEP_BASE. From each step it seeks the
+ * first step-eligible trial after it whose verified_speedup clears the bar. It reads
+ * idx_nodes_eligible forward from the step, so the searches together read each step-eligible
+ * trial of the lane about once. A marked trial the walk skipped is cleared. Reads no row when no
+ * lane is dirty. Must equal the second recompute statement of the BACKFILL block of migrations 0007 and 0008.
  */
 const SQL_SETTLE_STEPS = `UPDATE nodes SET frontier_step = 1 - frontier_step WHERE id IN (
-  WITH RECURSIVE walk(lane, yardstick, created_at, id, speedup) AS (
-    SELECT lane, yardstick, '', '', 0 FROM lane_stats INDEXED BY idx_lane_stats_dirty WHERE steps_dirty = 1
+  WITH RECURSIVE walk(lane, created_at, id, bar) AS (
+    SELECT lane, '', '', ${STEP_BASE.toFixed(1)} FROM lane_stats INDEXED BY idx_lane_stats_dirty WHERE steps_dirty = 1
     UNION ALL
-    SELECT n.lane, w.yardstick, n.created_at, n.id, n.speedup FROM walk AS w JOIN nodes AS n ON n.id = (
+    SELECT n.lane, n.created_at, n.id, n.verified_speedup FROM walk AS w JOIN nodes AS n ON n.id = (
       SELECT p.id FROM nodes AS p INDEXED BY idx_nodes_eligible
-      WHERE p.lane = w.lane AND p.yardstick = w.yardstick AND (p.created_at, p.id) > (w.created_at, w.id)
-        AND p.speedup >= w.speedup * ${STEP_FACTOR}
+      WHERE p.lane = w.lane AND (p.created_at, p.id) > (w.created_at, w.id)
+        AND p.verified_speedup >= w.bar * ${STEP_FACTOR}
         AND ${sqlStepEligible("p.")}
       ORDER BY p.created_at, p.id LIMIT 1)
   )
@@ -1334,102 +1391,166 @@ function parseParents(payload: Args, childId: string): { edges: ParentEdge[]; gi
 const NODE_DATA_COLUMNS = [
   "parent_id", "lane", "run_id", "trial_id", "agent_model", "title", "hypothesis", "decision",
   "soft_min_eff", "ratio_vs_incumbent", "short_horizon_eff", "long_horizon_eff", "overhead_ratio",
-  "b2_max", "dims", "codex_refs", "code_sha", "metrics_json", "speedup", "yardstick",
+  "b2_max", "dims", "codex_refs", "code_sha", "metrics_json", "claimed_speedup", "yardstick",
 ] as const;
-/** The real-posterior gate result: only a maintainer or the lease holder's verify result writes it. */
-const NODE_ADMIN_COLUMNS = ["real_stan_passed", "real_stan_total", "real_ess_per_cost", "real_gate"] as const;
-type GateColumn = (typeof NODE_ADMIN_COLUMNS)[number];
 /**
- * nodes.real_gate_by: the handle that posted the stored gate result. The Worker sets it with the
- * gate fields and clears it with them, never from a payload, so a purge can take back exactly
- * the results its handle posted, whoever changed the trial's state or reran it since.
+ * The verdict: only the lease holder's verify result or a maintainer writes it, never an author.
+ * It is one record, measured on one (source, lane, yardstick): a new verdict replaces all of it,
+ * and a new source, a lane change, a needs-replication flag or a purge clears all of it.
+ */
+const VERDICT_COLUMNS = [
+  "verified_speedup", "verified_ci_low", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
+  "real_gate", "real_stan_passed", "real_stan_total", "real_models_passed", "real_ess_per_cost",
+] as const;
+type VerdictColumn = (typeof VERDICT_COLUMNS)[number];
+/**
+ * nodes.real_gate_by: the handle that posted the stored verdict. The Worker sets it with the
+ * verdict and clears it with it, never from a payload, so a purge can take back exactly the
+ * verdicts its handle posted, whoever changed the trial's state or reran it since.
  */
 const GATE_BY = "real_gate_by";
-const GATE_STORED_COLUMNS = [...NODE_ADMIN_COLUMNS, GATE_BY] as const;
+const VERDICT_STORED_COLUMNS = [...VERDICT_COLUMNS, GATE_BY] as const;
+/** SET clause that clears the stored verdict. */
+const SQL_CLEAR_VERDICT = VERDICT_STORED_COLUMNS.map((c) => `${c} = NULL`).join(", ");
+const DIGEST_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
- * The gate result fields in a payload, checked: counts are integers with
- * 0 <= real_stan_passed <= real_stan_total <= REAL_GATE.maxModels, real_gate is a short id and
- * real_ess_per_cost a number >= 0. A field left out is absent from `fields`; null clears it.
- * `complete` (a verification result) asks for passed, total and gate together or none of them,
- * and under the current gate id for a total of REAL_GATE.required.
+ * The verdict fields in a payload, checked and normalised to their stored form. A field left out
+ * is absent from `fields`; null clears it.
+ *   * verified_speedup: a number above 0. eval_digest and panel_version: identifiers (letters,
+ *     digits, `._:-`) of at most 128 characters.
+ *   * sbc_passed, invariance_passed: true/false or 1/0.
+ *   * real_gate: a short id. real_stan_passed <= real_stan_total <= REAL_GATE.maxModels.
+ *     real_models_passed: distinct names, each one of REAL_GATE.requiredModels when real_gate is
+ *     the current id, as many as real_stan_passed. A result under the current id counts
+ *     REAL_GATE.required models in total.
+ *   * real_ess_per_cost: a number of at least 0.
+ * `complete` (a verify result) asks for the gate fields together (real_gate, real_stan_passed,
+ * real_stan_total, real_models_passed) or none of them.
  */
-function parseGateFields(payload: Args, complete: boolean): { fields: Partial<Record<GateColumn, unknown>> } | Outcome {
-  const bad = (detail: string) => out(400, { error: "invalid_real_gate", detail });
-  const fields: Partial<Record<GateColumn, unknown>> = {};
-  for (const c of NODE_ADMIN_COLUMNS) if (payload[c] !== undefined) fields[c] = payload[c];
-  for (const c of ["real_stan_passed", "real_stan_total"] as const) {
+function parseVerdict(payload: Args, complete: boolean): { fields: Partial<Record<VerdictColumn, unknown>> } | Outcome {
+  const bad = (detail: string) => out(400, { error: "invalid_verdict", detail });
+  const badGate = (detail: string) => out(400, { error: "invalid_real_gate", detail });
+  const fields: Partial<Record<VerdictColumn, unknown>> = {};
+  for (const c of VERDICT_COLUMNS) if (payload[c] !== undefined) fields[c] = payload[c];
+  for (const c of ["verified_speedup", "verified_ci_low"] as const) {
     const v = fields[c];
-    if (v !== undefined && v !== null && !(Number.isInteger(v) && (v as number) >= 0 && (v as number) <= REAL_GATE.maxModels)) {
-      return bad(`${c} must be an integer from 0 to ${REAL_GATE.maxModels}`);
+    if (v !== undefined && v !== null && !(typeof v === "number" && Number.isFinite(v) && v > 0)) {
+      return bad(`${c} must be a number above 0, or null`);
+    }
+  }
+  for (const c of ["eval_digest", "panel_version"] as const) {
+    const x = fields[c];
+    if (x !== undefined && x !== null && !(typeof x === "string" && DIGEST_RE.test(x))) {
+      return bad(`${c} must be 1-128 letters, digits or ._:-`);
+    }
+  }
+  for (const c of ["sbc_passed", "invariance_passed"] as const) {
+    const x = fields[c];
+    if (x === undefined || x === null) continue;
+    if (x === true || x === 1) fields[c] = 1;
+    else if (x === false || x === 0) fields[c] = 0;
+    else return bad(`${c} must be true, false or null`);
+  }
+  for (const c of ["real_stan_passed", "real_stan_total"] as const) {
+    const x = fields[c];
+    if (x !== undefined && x !== null && !(Number.isInteger(x) && (x as number) >= 0 && (x as number) <= REAL_GATE.maxModels)) {
+      return badGate(`${c} must be an integer from 0 to ${REAL_GATE.maxModels}`);
     }
   }
   const [passed, total] = [fields.real_stan_passed, fields.real_stan_total];
   if (typeof passed === "number" && typeof total === "number" && passed > total) {
-    return bad("real_stan_passed must not exceed real_stan_total");
+    return badGate("real_stan_passed must not exceed real_stan_total");
   }
   const gate = fields.real_gate;
   if (gate !== undefined && gate !== null && !(typeof gate === "string" && REAL_GATE_ID_RE.test(gate))) {
-    return bad("real_gate must be 1-64 letters, digits, '.', '_' or '-'");
+    return badGate("real_gate must be 1-64 letters, digits, '.', '_' or '-'");
   }
   const ess = fields.real_ess_per_cost;
   if (ess !== undefined && ess !== null && !(typeof ess === "number" && Number.isFinite(ess) && ess >= 0)) {
-    return bad("real_ess_per_cost must be a number of at least 0");
+    return badGate("real_ess_per_cost must be a number of at least 0");
+  }
+  const models = fields.real_models_passed;
+  if (models !== undefined && models !== null) {
+    if (!Array.isArray(models) || models.length > REAL_GATE.maxModels
+        || !models.every((m) => typeof m === "string" && REAL_GATE_ID_RE.test(m))
+        || new Set(models).size !== models.length) {
+      return badGate(`real_models_passed must be a list of at most ${REAL_GATE.maxModels} distinct model names`);
+    }
+    const required: readonly string[] = REAL_GATE.requiredModels;
+    if (gate === REAL_GATE.id && !models.every((m) => required.includes(m as string))) {
+      return badGate(`real_models_passed may name only the required models of gate ${REAL_GATE.id}: ${required.join(", ")}`);
+    }
+    if (typeof passed === "number" && models.length !== passed) {
+      return badGate("real_models_passed must name exactly real_stan_passed models");
+    }
+    fields.real_models_passed = JSON.stringify([...(models as string[])].sort());
+  }
+  if (gate === REAL_GATE.id && total !== undefined && total !== null && total !== REAL_GATE.required) {
+    return badGate(`real_stan_total must be ${REAL_GATE.required}, the required models of gate ${REAL_GATE.id}`);
   }
   if (complete) {
-    const given = (["real_stan_passed", "real_stan_total", "real_gate"] as const).filter((c) => fields[c] !== undefined && fields[c] !== null);
-    if (given.length !== 0 && given.length !== 3) return bad("send real_stan_passed, real_stan_total and real_gate together");
-    if (given.length === 0 && ess !== undefined && ess !== null) return bad("real_ess_per_cost needs a gate result");
-    if (gate === REAL_GATE.id && total !== REAL_GATE.required) {
-      return bad(`real_stan_total must be ${REAL_GATE.required}, the required models of gate ${REAL_GATE.id}`);
+    const keys = ["real_stan_passed", "real_stan_total", "real_gate", "real_models_passed"] as const;
+    const given = keys.filter((c) => fields[c] !== undefined && fields[c] !== null);
+    if (given.length !== 0 && given.length !== keys.length) {
+      return badGate("send real_gate, real_stan_passed, real_stan_total and real_models_passed together");
     }
+    if (given.length === 0 && ess !== undefined && ess !== null) return badGate("real_ess_per_cost needs a gate result");
   }
   return { fields };
 }
 
-/**
- * A queue item worth verifying now: its trial has a speedup on its lane's current yardstick. A
- * trial re-posted ungraded, without a speedup or on another yardstick keeps its queue row, so
- * the queue checks the trial as it is now. `n` is the trial.
- */
-const SQL_QUEUE_WORTH = "n.speedup > 0 AND n.yardstick = (SELECT l.yardstick FROM lane_stats AS l WHERE l.lane = n.lane)";
-
-/**
- * The bar for the verification queue: the best speedup among the lane's replicated or verified
- * trials with source on the given yardstick that passed the current real-posterior gate.
- * Unreviewed or sourceless scores never set it, so nobody can block the queue by posting an
- * inflated claim, and neither does a reviewed trial that failed the gate (most synthetic bests
- * do), so a slower trial that may pass it is still queued. Reads the partial index from the top
- * speedup down to the first trial that passed: the lane's reviewed trials at most.
- */
-async function reviewedBest(db: D1DatabaseLike, lane: string, yardstick: string, excludeId: string): Promise<number | null> {
-  const row = await db
-    .prepare(
-      `SELECT speedup AS best FROM nodes INDEXED BY idx_nodes_reviewed_best
-       WHERE lane = ? AND yardstick = ? AND state IN ('replicated', 'verified') AND source_sha IS NOT NULL
-         AND speedup IS NOT NULL AND id <> ? AND ${sqlGatePassed()}
-       ORDER BY speedup DESC LIMIT 1`
-    )
-    .bind(lane, yardstick, excludeId)
-    .first<{ best: number | null }>();
-  return toFiniteNumber(row?.best);
+/** The verdict columns of a passing result, checked against the release: every gate must pass. */
+function passingVerdictRefusal(fields: Partial<Record<VerdictColumn, unknown>>, lane: string): Outcome | null {
+  const missing: string[] = [];
+  if (fields.verified_speedup === undefined || fields.verified_speedup === null) missing.push("verified_speedup");
+  if (!fields.eval_digest) missing.push("eval_digest");
+  if (!fields.panel_version) missing.push("panel_version");
+  if (fields.real_gate !== REAL_GATE.id || fields.real_stan_passed !== REAL_GATE.required || fields.real_stan_total !== REAL_GATE.required
+      || fields.real_models_passed !== JSON.stringify([...REAL_GATE.requiredModels].sort())) {
+    missing.push(`real_gate ${REAL_GATE.id} with real_models_passed = ${REAL_GATE.requiredModels.join(", ")}`);
+  }
+  if (fields.sbc_passed !== 1) missing.push("sbc_passed = true");
+  if ((REAL_GATE.invarianceLanes as readonly string[]).includes(lane) && fields.invariance_passed !== 1) {
+    missing.push("invariance_passed = true");
+  }
+  return missing.length === 0
+    ? null
+    : out(400, {
+        error: "inconsistent_verdict",
+        detail: `a passing result on lane ${lane} must carry every gate of release ${REAL_GATE.id} as passed`,
+        missing,
+      });
 }
 
+/** Payload fields an author may never send: the verdict and its poster. */
+const VERIFIER_OWNED_FIELDS = [...VERDICT_STORED_COLUMNS] as const;
+
 /**
- * A kept trial with source and a speedup on its lane's current yardstick is queued when the lane
- * has no reviewed trial on that yardstick yet, or its speedup is at least STEP_MARGIN times the
- * best reviewed one (the step rule).
+ * A queue item worth verifying now: its trial has source and sits on a posterior-frontier lane
+ * and the release's yardstick, whatever it claims. A trial re-posted on another yardstick keeps
+ * its queue row, so the queue checks the trial as it is now. `n` is the trial. Names the release
+ * constants, not lane_stats, so a lane's first trial is leasable at once.
+ */
+const SQL_QUEUE_WORTH =
+  `n.lane IN ${sqlIn(REAL_GATE.algoLanes)} AND n.yardstick = '${REAL_GATE.yardstick}' AND n.source_sha IS NOT NULL`;
+/** The queue's order: the author's claimed speed-up first (a hint only, unclaimed last), then age. */
+const SQL_QUEUE_ORDER = "(n.claimed_speedup IS NULL), n.claimed_speedup DESC, q.created_at ASC, q.node_id ASC";
+
+/**
+ * A trial with source on a posterior-frontier lane and the release's yardstick is queued for an
+ * independent verifier, with or without a claimed speed-up: only a verifier's measurement can
+ * score it. A verified, retracted or disputed trial is not.
  */
 async function maybeEnqueue(db: D1DatabaseLike, node: NodeRecord): Promise<boolean> {
-  if (!KEPT_DECISIONS.has(node.decision) || node.speedup === null || !node.has_source || node.yardstick === null) return false;
+  if (!node.has_source || node.yardstick !== REAL_GATE.yardstick) return false;
+  if (!(REAL_GATE.algoLanes as readonly string[]).includes(node.lane)) return false;
   if (LOCKED_STATES.has(node.state) || FRONTIER_EXCLUDED_STATES.includes(node.state)) return false;
-  const best = await reviewedBest(db, node.lane, node.yardstick, node.id);
-  if (best !== null && node.speedup < STEP_FACTOR * best) return false;
   const now = nowIso();
   const res = await db
     .prepare(
       `INSERT OR IGNORE INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
-       SELECT id, lane, 'queued', 'beats_frontier', 0, ?, ? FROM nodes AS n WHERE id = ? AND ${SQL_QUEUE_WORTH}`
+       SELECT id, lane, 'queued', 'new_trial', 0, ?, ? FROM nodes AS n WHERE id = ? AND ${SQL_QUEUE_WORTH}`
     )
     .bind(now, now, node.id)
     .run();
@@ -1437,16 +1558,16 @@ async function maybeEnqueue(db: D1DatabaseLike, node: NodeRecord): Promise<boole
 }
 
 /**
- * In a re-post's upsert: the post keeps the trial's lane and source (a post without source keeps
- * the stored one), which are what a real-posterior gate result was measured on.
+ * In a re-post's upsert: the post keeps the trial's lane, yardstick and source (a post without
+ * source keeps the stored one), which are what a verdict was measured on.
  */
 const SQL_REPOST_SAME_SUBJECT =
-  "(nodes.lane IS excluded.lane AND (excluded.source_sha IS NULL OR excluded.source_sha IS nodes.source_sha))";
+  "(nodes.lane IS excluded.lane AND nodes.yardstick IS excluded.yardstick AND (excluded.source_sha IS NULL OR excluded.source_sha IS nodes.source_sha))";
 
 /** Fields whose change would alter what a reviewer scored. */
 const SCORED_COLUMNS = [
   "lane", "decision", "soft_min_eff", "ratio_vs_incumbent", "short_horizon_eff", "long_horizon_eff",
-  "overhead_ratio", "b2_max", "code_sha", "speedup", "yardstick",
+  "overhead_ratio", "b2_max", "code_sha", "claimed_speedup", "yardstick",
 ] as const;
 const SCORED_JSON_COLUMNS = ["dims", "metrics_json"] as const;
 
@@ -1510,9 +1631,31 @@ const opPostNode: Op = async (ctx, payload) => {
   if (long) return out(400, { error: "field_too_long", ...long });
   const badId = badIdentifier(payload, ["id", "run_id", "trial_id", "author", "yardstick"], ["lane"]);
   if (badId) return badId;
-  const speedup = payload.speedup ?? null;
-  if (speedup !== null && !(typeof speedup === "number" && Number.isFinite(speedup) && speedup > 0)) {
-    return out(400, { error: "invalid_speedup", detail: "speedup must be a number above 0, or null" });
+  // A new trial goes to a v2 lane. A maintainer may still write any lane (seeding history).
+  if (!isAdmin && !(REAL_GATE.allLanes as readonly string[]).includes(lane)) {
+    const retired = (REAL_GATE.retiredLanes as readonly string[]).includes(lane);
+    return out(400, {
+      error: retired ? "lane_retired" : "invalid_lane",
+      detail: retired ? `lane ${lane} is retired; post to a v2 lane` : "not a v2 lane",
+      allowed: [...REAL_GATE.allLanes],
+    });
+  }
+  // The author's claimed speed-up is a scheduling hint; it may be left out.
+  const claimedSpeedup = payload.claimed_speedup ?? null;
+  if (claimedSpeedup !== null && !(typeof claimedSpeedup === "number" && Number.isFinite(claimedSpeedup) && claimedSpeedup > 0)) {
+    return out(400, { error: "invalid_claimed_speedup", detail: "claimed_speedup must be a number above 0, or null" });
+  }
+  // The verdict is verifier-owned: an author who sends any of it is refused, not ignored, so a
+  // client cannot believe it set a score.
+  if (!isAdmin) {
+    const spoofed = VERIFIER_OWNED_FIELDS.filter((c) => payload[c] !== undefined && payload[c] !== null);
+    if (spoofed.length > 0) {
+      return out(403, {
+        error: "verifier_owned_fields",
+        detail: "only an independent verifier (POST /api/verify/:id/result) or a maintainer writes the verdict",
+        fields: spoofed,
+      });
+    }
   }
   // created_at is the order of the frontier walk, so only a maintainer (seeding, backfills)
   // may set it. Everyone else gets the server time, and nobody can backdate a trial.
@@ -1522,8 +1665,8 @@ const opPostNode: Op = async (ctx, payload) => {
     return out(400, { error: "invalid_created_at", detail: "created_at must be a date, for example 2026-11-24T10:00:00Z" });
   }
 
-  // Only a maintainer posts a gate result with a trial. An author's real_* fields are ignored.
-  const gate = isAdmin ? parseGateFields(payload, false) : { fields: {} };
+  // Only a maintainer posts a verdict with a trial (seeding, backfills).
+  const gate = isAdmin ? parseVerdict(payload, false) : { fields: {} as Partial<Record<VerdictColumn, unknown>> };
   if ("status" in gate) return gate;
 
   const id = toNullableString(payload.id) ?? crypto.randomUUID();
@@ -1574,7 +1717,7 @@ const opPostNode: Op = async (ctx, payload) => {
     overhead_ratio: toFiniteNumber(payload.overhead_ratio),
     b2_max: toFiniteNumber(payload.b2_max),
     dims: serializeJsonField(payload.dims),
-    speedup,
+    claimed_speedup: claimedSpeedup,
     yardstick: toNullableString(payload.yardstick),
     codex_refs: serializeJsonField(payload.codex_refs ?? []),
     code_sha: toNullableString(payload.code_sha),
@@ -1584,8 +1727,8 @@ const opPostNode: Op = async (ctx, payload) => {
         : payload.metrics !== undefined
           ? serializeJsonField(payload.metrics)
           : null,
-    ...Object.fromEntries(NODE_ADMIN_COLUMNS.map((c) => [c, gate.fields[c] ?? null])),
-    [GATE_BY]: NODE_ADMIN_COLUMNS.some((c) => (gate.fields[c] ?? null) !== null) ? principal.handle : null,
+    ...Object.fromEntries(VERDICT_COLUMNS.map((c) => [c, gate.fields[c] ?? null])),
+    [GATE_BY]: VERDICT_COLUMNS.some((c) => (gate.fields[c] ?? null) !== null) ? principal.handle : null,
     id,
     author: isAdmin ? toNullableString(payload.author) : principal.handle,
     author_tier: isAdmin ? null : principal.role,
@@ -1626,14 +1769,27 @@ const opPostNode: Op = async (ctx, payload) => {
     .filter((c) => c !== "parent_id" || parents.given)
     .map((c) => `${c} = excluded.${c}`);
   updates.push("source_sha = COALESCE(excluded.source_sha, nodes.source_sha)", "updated_at = excluded.updated_at");
-  // A gate result belongs to what was scored: an author's change to it (allowed only while the
-  // trial is unverified and unleased) drops the result, so a new source cannot keep an old pass.
-  if (!isAdmin && changed.length > 0) updates.push(...GATE_STORED_COLUMNS.map((c) => `${c} = NULL`));
+  // A verdict belongs to what was scored: an author's change to it (allowed only while the
+  // trial is unverified and unleased) drops the verdict, so a new source cannot keep an old pass.
+  // The check is also in the write, against the row as stored, not only as read: a re-post
+  // that lands after another write changed the subject (source, lane or yardstick) keeps no
+  // verdict either, so a verdict is never carried onto a source it was not measured on.
+  if (!isAdmin) {
+    updates.push(changed.length > 0
+      ? SQL_CLEAR_VERDICT
+      : VERDICT_STORED_COLUMNS.map((c) => `${c} = CASE WHEN ${SQL_REPOST_SAME_SUBJECT} THEN nodes.${c} END`).join(", "));
+  }
   if (isAdmin) {
     // The same holds for a maintainer's re-post: with another source or lane (the lane picks the
-    // judge's kernel in A1 and A4) the trial keeps only the gate fields this post sends.
-    for (const c of GATE_STORED_COLUMNS) {
-      updates.push(`${c} = CASE WHEN ${SQL_REPOST_SAME_SUBJECT} THEN COALESCE(excluded.${c}, nodes.${c}) ELSE excluded.${c} END`);
+    // component the verifier swaps in) the trial keeps no earlier verdict. A post that carries
+    // any verdict field replaces the whole verdict (fields it leaves out are cleared), so no
+    // verdict is ever a merge of two records; one that carries none keeps the stored verdict on
+    // the same subject.
+    const verdictGiven = VERDICT_COLUMNS.some((c) => c in gate.fields);
+    for (const c of VERDICT_STORED_COLUMNS) {
+      updates.push(verdictGiven
+        ? `${c} = excluded.${c}`
+        : `${c} = CASE WHEN ${SQL_REPOST_SAME_SUBJECT} THEN nodes.${c} END`);
     }
     updates.push("author = COALESCE(excluded.author, nodes.author)");
     // So does a rerun's result: a replicated or disputed trial with another source or lane is
@@ -1681,11 +1837,11 @@ const opPostNode: Op = async (ctx, payload) => {
   // step flag the write changes is set from the rows as stored (see "Frontier steps").
   const writes: D1PreparedStatement[] = [upsert, stepSelfStmt(db, id)];
   if (isAdmin) {
-    // Before the upsert, against the row as stored: a maintainer's new source or lane ends an
-    // active lease, so its holder cannot post a result for the old source or lane on the new one,
-    // and removes the finished queue item of a replicated or disputed trial, whose review the
+    // Before the upsert, against the row as stored: a maintainer's new source, lane or yardstick
+    // ends an active lease, so its holder cannot post a result for the old subject on the new
+    // one, and removes the finished queue item of a replicated or disputed trial, whose review the
     // upsert takes back.
-    const newSubject = "(lane IS NOT ? OR (? IS NOT NULL AND source_sha IS NOT ?))";
+    const newSubject = "(lane IS NOT ? OR yardstick IS NOT ? OR (? IS NOT NULL AND source_sha IS NOT ?))";
     writes.unshift(
       db
         .prepare(
@@ -1693,13 +1849,13 @@ const opPostNode: Op = async (ctx, payload) => {
            WHERE node_id = ? AND status = 'leased'
              AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND ${newSubject})`
         )
-        .bind(now, id, id, lane, sourceSha, sourceSha),
+        .bind(now, id, id, lane, values.yardstick, sourceSha, sourceSha),
       db
         .prepare(
           `DELETE FROM verify_queue WHERE node_id = ? AND status = 'done'
              AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND state IN (${sqlList(REVIEW_RESULT_STATES)}) AND ${newSubject})`
         )
-        .bind(id, id, lane, sourceSha, sourceSha)
+        .bind(id, id, lane, values.yardstick, sourceSha, sourceSha)
     );
   }
   if (sourceSha && sourceBytes) {
@@ -1722,6 +1878,36 @@ const opPostNode: Op = async (ctx, payload) => {
            WHERE node_id = ? AND lane IS NOT (SELECT lane FROM nodes WHERE id = ?)`
         )
         .bind(id, now, id, id)
+    );
+  }
+  if (isAdmin && explicitVerified && !verified) {
+    // Taking an approval back through a re-post reopens the review: a trial with source that is
+    // unverified after this write gets its finished queue item back (an active lease stays).
+    writes.push(
+      db
+        .prepare(
+          `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
+           SELECT id, lane, 'queued', 'unverified', 0, ?, ? FROM nodes
+           WHERE id = ? AND source_sha IS NOT NULL AND state = 'unverified' AND verified = 0
+           ON CONFLICT(node_id) DO UPDATE SET status = 'queued', reason = excluded.reason, lane = excluded.lane,
+             result = NULL, result_json = NULL, verifier = NULL, lease_token_hash = NULL, leased_by = NULL,
+             lease_expires_at = NULL, updated_at = excluded.updated_at
+           WHERE verify_queue.status = 'done'`
+        )
+        .bind(now, now, id)
+    );
+  }
+  if (isAdmin && explicitVerified && verified) {
+    // A maintainer's approval ends the review: the queue item and any lease on it close in the
+    // same transaction, so the old holder cannot post a result afterwards.
+    writes.push(
+      db
+        .prepare(
+          `UPDATE verify_queue SET status = 'done', result = 'verified', lease_token_hash = NULL, leased_by = NULL,
+             lease_expires_at = NULL, updated_at = ?
+           WHERE node_id = ? AND status <> 'done' AND EXISTS (SELECT 1 FROM nodes WHERE id = ? AND verified = 1)`
+        )
+        .bind(now, id, id)
     );
   }
   writes.push(...settleStepsStmts(db));
@@ -1811,11 +1997,14 @@ const opListNodes: Op = async (ctx, args) => {
 
 const opFrontier: Op = async (ctx, args) => {
   const lane = toNullableString(args.lane);
-  const lanes = lane ? [lane] : (await laneStats(ctx.env.DB)).map((l) => l.lane);
+  // Only the posterior-frontier lanes have steps; every frontier passed the release's gates and
+  // carries a verified_speedup. A lane without a step is left out.
+  const algo: readonly string[] = REAL_GATE.algoLanes;
+  const lanes = lane ? (algo.includes(lane) ? [lane] : []) : [...algo];
   const frontier = await laneFrontiers(ctx.env.DB, lanes);
-  // Every frontier passed this real-posterior gate (REAL_GATE); a lane without such a trial is left out.
-  if (lane) return out(200, { frontier, real_gate: REAL_GATE.id });
-  return out(200, { frontier, count: Object.keys(frontier).length, real_gate: REAL_GATE.id });
+  const meta = { real_gate: REAL_GATE.id, yardstick: REAL_GATE.yardstick, score: "verified_speedup", step_margin: STEP_MARGIN };
+  if (lane) return out(200, { frontier, ...meta });
+  return out(200, { frontier, count: Object.keys(frontier).length, ...meta });
 };
 
 /**
@@ -1843,8 +2032,8 @@ const opLaneChart: Op = async (ctx, args) => {
   const [rows, stats] = await batchAll<Record<string, unknown>>(db, [
     db
       .prepare(
-        `SELECT id, trial_id, run_id, created_at, speedup, soft_min_eff, decision, state, verified, frontier_step,
-                author, author_tier, agent_model, substr(coalesce(hypothesis, title), 1, ?) AS title
+        `SELECT id, trial_id, run_id, created_at, claimed_speedup, verified_speedup, real_gate_by, soft_min_eff, decision,
+                state, verified, frontier_step, author, author_tier, agent_model, substr(coalesce(hypothesis, title), 1, ?) AS title
          FROM nodes INDEXED BY idx_nodes_lane_graded
          WHERE lane = ? AND yardstick = (SELECT l.yardstick FROM lane_stats AS l WHERE l.lane = ?)
            ${after ? "AND (created_at, id) > (?, ?)" : ""}
@@ -1858,12 +2047,17 @@ const opLaneChart: Op = async (ctx, args) => {
   return out(200, {
     lane,
     yardstick: (stats[0]?.yardstick as string | null | undefined) ?? null,
+    posterior_frontier: (REAL_GATE.algoLanes as readonly string[]).includes(lane),
+    step_base: STEP_BASE,
+    step_margin: STEP_MARGIN,
     points: rows.map((r) => ({
       id: r.id as string,
       trial_id: (r.trial_id as string | null) ?? null,
       run_id: r.run_id as string,
       created_at: r.created_at as string,
-      speedup: toFiniteNumber(r.speedup),
+      verified_speedup: toFiniteNumber(r.verified_speedup),
+      claimed_speedup: toFiniteNumber(r.claimed_speedup),
+      verdict: Boolean(r.real_gate_by) || r.state === "disputed",
       soft_min_eff: toFiniteNumber(r.soft_min_eff),
       decision: r.decision as string,
       state: (r.state as string | null) ?? (r.verified ? "verified" : "unverified"),
@@ -1948,14 +2142,21 @@ const opGetNode: Op = async (ctx, args) => {
  */
 const opOverview: Op = async (ctx) => {
   const db = ctx.env.DB;
-  const lanes = await laneStats(db);
-  const frontier = await laneFrontiers(db, lanes.map((l) => l.lane));
+  // Every v2 lane is listed, with or without trials, then any other lane that has trials.
+  const busy = await laneStats(db);
+  const v2: readonly string[] = REAL_GATE.allLanes;
+  const empty = (lane: string): LaneStat => ({ lane, trials: 0, kept: 0, runs: 0, latest_at: null, steps: 0 });
+  const lanes = [
+    ...v2.map((l) => busy.find((b) => b.lane === l) ?? empty(l)),
+    ...busy.filter((b) => !v2.includes(b.lane)),
+  ];
+  const frontier = await laneFrontiers(db, lanes.map((l) => l.lane).filter((l) => (REAL_GATE.algoLanes as readonly string[]).includes(l)));
   const [totalsRows, modelRows, ...stanRows] = await batchAll<Record<string, unknown>>(db, [
     // One row per lane plus a counter row; distinct models by skip scan (one index seek per
     // model, at most LIMITS.overviewModels).
     db.prepare(
       `SELECT COALESCE(SUM(trials), 0) AS trials, COALESCE(SUM(kept), 0) AS kept, COALESCE(SUM(runs), 0) AS runs,
-              MAX(latest_at) AS latest_at, COALESCE(SUM(MAX(steps - 1, 0)), 0) AS improvements,
+              MAX(latest_at) AS latest_at, COALESCE(SUM(steps), 0) AS improvements,
               (SELECT value FROM flywheel_counters WHERE name = 'contributors') AS contributors
        FROM lane_stats`
     ),
@@ -1974,6 +2175,9 @@ const opOverview: Op = async (ctx) => {
   const t = totalsRows[0] ?? {};
   return out(200, {
     real_gate: REAL_GATE.id,
+    yardstick: REAL_GATE.yardstick,
+    v2_lanes: [...REAL_GATE.allLanes],
+    v2_algo_lanes: [...REAL_GATE.algoLanes],
     totals: {
       trials: Number(t.trials ?? 0),
       kept: Number(t.kept ?? 0),
@@ -1988,6 +2192,8 @@ const opOverview: Op = async (ctx) => {
       const stan = stanByLane.get(l.lane);
       return {
         ...l,
+        status: (REAL_GATE.algoLanes as readonly string[]).includes(l.lane) ? "posterior"
+          : (REAL_GATE.allLanes as readonly string[]).includes(l.lane) ? "engine" : "retired",
         frontier: f,
         stan: stan
           ? {
@@ -2135,31 +2341,54 @@ const opSetNodeState: Op = async (ctx, args) => {
   }
 
   const now = nowIso();
-  await runBatch(db, [
+  // Sending a trial back for review (needs-replication, or a maintainer's unverified) invalidates
+  // its verdict: it is cleared with the state, and the settle below moves the frontier at once.
+  const invalidates = state === "needs-replication" || state === "unverified";
+  // The checks above ran on the row as read; the write repeats them against the row as stored,
+  // so a maintainer's approval (or a retraction) that lands in between is never undone by a
+  // flag: an author changes only their own trial, and a contributor's flag never moves a
+  // locked trial.
+  const guard = principal.role === "admin"
+    ? { sql: "", params: [] as unknown[] }
+    : node.author === principal.handle
+      ? { sql: " AND author = ?", params: [principal.handle] as unknown[] }
+      : { sql: ` AND (author IS NOT ? OR author IS NULL) AND state NOT IN (${placeholders(LOCKED_STATES.size)})`, params: [principal.handle, ...LOCKED_STATES] as unknown[] };
+  // The queue follows the state in the same transaction, and only when the state write landed
+  // (this request's state_at and state_by are on the row): a trial sent back for review (with
+  // source) is queued again and any lease on it ends, so an old holder cannot post a result for
+  // the cleared verdict; a locked one is closed.
+  const landed = "EXISTS (SELECT 1 FROM nodes AS w WHERE w.id = ? AND w.state = ? AND w.state_by = ? AND w.state_at = ?)";
+  const landedParams = [id, state, principal.handle, now];
+  const queueStmt = invalidates
+    ? db
+        .prepare(
+          `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
+           SELECT id, lane, 'queued', ?, 0, ?, ? FROM nodes WHERE id = ? AND source_sha IS NOT NULL AND ${landed}
+           ON CONFLICT(node_id) DO UPDATE SET status = 'queued', reason = excluded.reason, lane = excluded.lane,
+             result = NULL, result_json = NULL, verifier = NULL, lease_token_hash = NULL, leased_by = NULL,
+             lease_expires_at = NULL, updated_at = excluded.updated_at`
+        )
+        .bind(state, now, now, id, ...landedParams)
+    : LOCKED_STATES.has(state)
+      ? db
+          .prepare(
+            `UPDATE verify_queue SET status = 'done', result = ?, lease_token_hash = NULL, leased_by = NULL,
+               lease_expires_at = NULL, updated_at = ?
+             WHERE node_id = ? AND status <> 'done' AND ${landed}`
+          )
+          .bind(state, now, id, ...landedParams)
+      : null;
+  const [written] = await runBatch(db, [
     db
-      .prepare("UPDATE nodes SET state = ?, verified = ?, state_reason = ?, state_by = ?, state_at = ? WHERE id = ?")
-      .bind(state, state === "verified" ? 1 : 0, reason, principal.handle, now, id),
+      .prepare(`UPDATE nodes SET state = ?, verified = ?, state_reason = ?, state_by = ?, state_at = ?${invalidates ? `, ${SQL_CLEAR_VERDICT}` : ""}
+                WHERE id = ?${guard.sql} RETURNING id`)
+      .bind(state, state === "verified" ? 1 : 0, reason, principal.handle, now, id, ...guard.params),
+    ...(queueStmt ? [queueStmt] : []),
     ...settleStepsStmts(db),
   ]);
-
-  if (state === "needs-replication" && node.has_source) {
-    await db
-      .prepare(
-        `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
-         SELECT id, lane, 'queued', 'needs-replication', 0, ?, ? FROM nodes WHERE id = ?
-         ON CONFLICT(node_id) DO UPDATE SET status = 'queued', reason = excluded.reason, lane = excluded.lane,
-           lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = excluded.updated_at
-         WHERE verify_queue.status = 'done'`
-      )
-      .bind(now, now, id)
-      .run();
-  } else if (LOCKED_STATES.has(state)) {
-    await db
-      .prepare(
-        "UPDATE verify_queue SET status = 'done', result = ?, lease_token_hash = NULL, updated_at = ? WHERE node_id = ? AND status <> 'done'"
-      )
-      .bind(state, now, id)
-      .run();
+  if ((written?.results ?? []).length === 0) {
+    const current = await getNodeRow(db, id);
+    return out(409, { error: "state_locked", state: current?.state ?? null, detail: "the trial was reviewed or changed since it was read" });
   }
 
   const updated = await getNodeRow(db, id);
@@ -2516,8 +2745,8 @@ const opSearch: Op = async (ctx, args) => {
     const windowed = `(SELECT * FROM ${table}${lane ? " WHERE lane = ?" : ""} ORDER BY ${newest} LIMIT ?) AS ${table}`;
     const params: unknown[] = [patterns[0], ...(lane ? [lane] : []), LIMITS.searchWindow, ...patterns];
     const cols = table === "nodes"
-      ? "'node' AS kind, id, lane, title, author, decision, state, verified, soft_min_eff, speedup, yardstick, source_sha, NULL AS note_kind, created_at, created_at AS updated_at, coalesce(hypothesis, '') AS text"
-      : "'note' AS kind, id, lane, title, author, NULL AS decision, state, 0 AS verified, NULL AS soft_min_eff, NULL AS speedup, NULL AS yardstick, NULL AS source_sha, kind AS note_kind, created_at, updated_at, coalesce(body, '') AS text";
+      ? "'node' AS kind, id, lane, title, author, decision, state, verified, soft_min_eff, claimed_speedup, verified_speedup, yardstick, source_sha, NULL AS note_kind, created_at, created_at AS updated_at, coalesce(hypothesis, '') AS text"
+      : "'note' AS kind, id, lane, title, author, NULL AS decision, state, 0 AS verified, NULL AS soft_min_eff, NULL AS claimed_speedup, NULL AS verified_speedup, NULL AS yardstick, NULL AS source_sha, kind AS note_kind, created_at, updated_at, coalesce(body, '') AS text";
     return {
       sql: `SELECT ${cols}, (coalesce(title, '') LIKE ? ESCAPE '\\') AS title_hit FROM ${windowed} WHERE ${where.join(" AND ")}`,
       params,
@@ -2545,7 +2774,8 @@ const opSearch: Op = async (ctx, args) => {
         decision: r.decision as string,
         state: (r.state as string | null) ?? (r.verified ? "verified" : "unverified"),
         soft_min_eff: toFiniteNumber(r.soft_min_eff),
-        speedup: toFiniteNumber(r.speedup),
+        claimed_speedup: toFiniteNumber(r.claimed_speedup),
+        verified_speedup: toFiniteNumber(r.verified_speedup),
         yardstick: (r.yardstick as string | null) ?? null,
         has_source: Boolean(r.source_sha),
         created_at: r.created_at as string,
@@ -2609,7 +2839,8 @@ function queueNodeSummary(n: NodeRecord) {
     agent_model: n.agent_model,
     decision: n.decision,
     soft_min_eff: n.soft_min_eff,
-    speedup: n.speedup,
+    claimed_speedup: n.claimed_speedup,
+    verified_speedup: n.verified_speedup,
     yardstick: n.yardstick,
     dims: n.dims,
     state: n.state,
@@ -2637,7 +2868,7 @@ const opVerifyQueue: Op = async (ctx, args) => {
       `SELECT q.*, n.* , q.lane AS q_lane, q.created_at AS q_created_at, q.updated_at AS q_updated_at
        FROM verify_queue q JOIN nodes n ON n.id = q.node_id
        WHERE q.status IN (${placeholders(statuses.length)}) AND ${SQL_QUEUE_WORTH}${laneClause}
-       ORDER BY q.created_at ASC, q.node_id ASC LIMIT ?`
+       ORDER BY ${SQL_QUEUE_ORDER} LIMIT ?`
     )
     .bind(...params, limit)
     .all<NodeRow & QueueRow & { q_lane: string; q_created_at: string; q_updated_at: string }>();
@@ -2675,7 +2906,6 @@ const opVerifyClaim: Op = async (ctx, args) => {
   const pick: string[] = [
     "(q.status = 'queued' OR (q.status = 'leased' AND q.lease_expires_at <= ?))",
     "n.state NOT IN ('verified', 'retracted')",
-    "n.source_sha IS NOT NULL",
     SQL_QUEUE_WORTH,
   ];
   const pickParams: unknown[] = [now];
@@ -2691,20 +2921,24 @@ const opVerifyClaim: Op = async (ctx, args) => {
     pick.push("q.node_id = ?");
     pickParams.push(nodeId);
   }
-  // One statement: pick and lease atomically, so two verifiers never hold the same item.
+  // One statement: pick and lease atomically, so two verifiers never hold the same item. The
+  // lease records the subject it was taken on (source, lane, yardstick): the result is written
+  // only while the trial still has it.
+  const subject = (c: string) => `(SELECT s.${c} FROM nodes AS s WHERE s.id = verify_queue.node_id)`;
   const leased = await db
     .prepare(
       `UPDATE verify_queue SET status = 'leased', lease_token_hash = ?, leased_by = ?, lease_expires_at = ?,
-         attempts = attempts + 1, updated_at = ?
+         attempts = attempts + 1, updated_at = ?,
+         lease_source_sha = ${subject("source_sha")}, lease_lane = ${subject("lane")}, lease_yardstick = ${subject("yardstick")}
        WHERE node_id = (
          SELECT q.node_id FROM verify_queue q JOIN nodes n ON n.id = q.node_id
          WHERE ${pick.join(" AND ")}
-         ORDER BY q.created_at ASC, q.node_id ASC LIMIT 1)
+         ORDER BY ${SQL_QUEUE_ORDER} LIMIT 1)
        AND (status = 'queued' OR (status = 'leased' AND lease_expires_at <= ?))
-       RETURNING node_id, lane, lease_expires_at, attempts`
+       RETURNING node_id, lane, lease_expires_at, attempts, lease_source_sha, lease_yardstick`
     )
     .bind(leaseHash, principal.handle, expires, now, ...pickParams, now)
-    .first<{ node_id: string; lane: string; lease_expires_at: string; attempts: number }>();
+    .first<{ node_id: string; lane: string; lease_expires_at: string; attempts: number; lease_source_sha: string | null; lease_yardstick: string | null }>();
 
   if (!leased) {
     if (nodeId) {
@@ -2727,6 +2961,11 @@ const opVerifyClaim: Op = async (ctx, args) => {
       lease_token: leaseToken,
       lease_expires_at: leased.lease_expires_at,
       attempts: Number(leased.attempts),
+      source_sha256: leased.lease_source_sha ?? null,
+      yardstick: leased.lease_yardstick ?? null,
+      real_gate: REAL_GATE.id,
+      required_models: [...REAL_GATE.requiredModels],
+      invariance_required: (REAL_GATE.invarianceLanes as readonly string[]).includes(leased.lane),
     },
     node: row ? deserializeNode(row) : null,
   });
@@ -2744,61 +2983,97 @@ const opVerifyResult: Op = async (ctx, args) => {
   }
   const note = toNullableString(args.note);
   if (note && note.length > LIMITS.reasonChars) return out(400, { error: "field_too_long", field: "note", max: LIMITS.reasonChars });
+  // Compact summary metrics only: the full per-functional report stays with the verifier.
   const metricsJson = args.metrics === undefined || args.metrics === null ? null : JSON.stringify(args.metrics);
-  if (metricsJson && metricsJson.length > 8 * 1024) return out(413, { error: "payload_too_large", field: "metrics", max_bytes: 8192 });
-  // The verifier's real-posterior gate result (apin autoresearch verify-next): passed, total and
-  // gate id together. It replaces any earlier result, so a missing real_ess_per_cost clears it.
-  const gate = parseGateFields(args, true);
-  if ("status" in gate) return gate;
-  // Posted without one, a result leaves the stored gate result and its poster (real_gate_by) alone.
-  const gateSets: [string, unknown][] = gate.fields.real_gate !== undefined && gate.fields.real_gate !== null
-    ? [...NODE_ADMIN_COLUMNS.map((c): [string, unknown] => [c, gate.fields[c] ?? null]), [GATE_BY, principal.handle]]
-    : [];
+  if (metricsJson && utf8Length(metricsJson) > LIMITS.verifyMetricsBytes) {
+    return out(413, {
+      error: "payload_too_large", field: "metrics", max_bytes: LIMITS.verifyMetricsBytes,
+      detail: "send a compact summary; keep the per-functional report outside the Flywheel",
+    });
+  }
+  const sourceClaim = toNullableString(args.source_sha256)?.toLowerCase() ?? null;
+  if (sourceClaim !== null && !/^[0-9a-f]{64}$/.test(sourceClaim)) {
+    return out(400, { error: "invalid_source_sha256", detail: "source_sha256 must be 64 hex digits" });
+  }
+  const passed = args.passed === true;
+  // The verifier's verdict (apin autoresearch verify-next): one record that replaces any earlier
+  // one, so a field left out is cleared. A pass must carry every gate of the release as passed.
+  const verdict = parseVerdict(args, true);
+  if ("status" in verdict) return verdict;
 
   const nodeRow = await getNodeRow(db, nodeId);
   if (!nodeRow) return out(404, { error: "not_found" });
   if (principal.role !== "admin" && nodeRow.author === principal.handle) {
     return out(403, { error: "forbidden_self_verification" });
   }
+  if (passed) {
+    const inconsistent = passingVerdictRefusal(verdict.fields, nodeRow.lane);
+    if (inconsistent) return inconsistent;
+  }
+  const verdictGiven = VERDICT_COLUMNS.some((c) => (verdict.fields[c] ?? null) !== null);
+  const verdictSets: [string, unknown][] = [
+    ...VERDICT_COLUMNS.map((c): [string, unknown] => [c, verdict.fields[c] ?? null]),
+    [GATE_BY, verdictGiven ? principal.handle : null],
+  ];
 
-  const passed = args.passed === true;
   const now = nowIso();
   const leaseHash = await sha256Hex(leaseToken);
   const holderClause = principal.role === "admin" ? "" : " AND leased_by = ?";
   const holderParams = principal.role === "admin" ? [] : [principal.handle];
-  const leaseOk = `node_id = ? AND status = 'leased' AND lease_token_hash = ? AND lease_expires_at > ?${holderClause}`;
-  const leaseParams = [nodeId, leaseHash, now, ...holderParams];
+  // The lease, and the subject it was taken on: the trial still has the leased source, lane and
+  // yardstick (and the source the verifier names, when it names one).
+  const leaseOk = `node_id = ? AND status = 'leased' AND lease_token_hash = ? AND lease_expires_at > ?${holderClause}
+    AND EXISTS (SELECT 1 FROM nodes AS s WHERE s.id = verify_queue.node_id AND s.source_sha IS verify_queue.lease_source_sha
+      AND s.lane IS verify_queue.lease_lane AND s.yardstick IS verify_queue.lease_yardstick AND (? IS NULL OR s.source_sha IS ?))`;
+  const leaseParams = [nodeId, leaseHash, now, ...holderParams, sourceClaim, sourceClaim];
   const newState = passed ? "replicated" : "disputed";
   const reason = `independent rerun by ${principal.handle}: ${passed ? "pass" : "fail"}${note ? ` (${note})` : ""}`;
-  // One batch (one transaction in D1): the trial's reviewed state, its gate result and the queue
-  // result commit together, all guarded by the same lease check, so the trial is never unleased
-  // and still unverified in between (when its author could change it). A passing gate result
-  // marks the lane dirty (trigger of migration 0006) and the settle below moves the frontier.
+  // One batch (one transaction in D1): the trial's reviewed state, its verdict and the queue
+  // result commit together, all guarded by the same lease and subject check, so the trial is
+  // never unleased and still unverified in between (when its author could change it). A passing
+  // verdict marks the lane dirty (trigger of migration 0007) and the settle below moves the
+  // frontier.
   const [, done] = await runBatch(db, [
     db
       .prepare(
-        `UPDATE nodes SET state = ?, verified = 0, state_reason = ?, state_by = ?, state_at = ?${gateSets.map(([c]) => `, ${c} = ?`).join("")}
+        `UPDATE nodes SET state = ?, verified = 0, state_reason = ?, state_by = ?, state_at = ?${verdictSets.map(([c]) => `, ${c} = ?`).join("")}
          WHERE id = ? AND state IN (${placeholders(RESULT_WRITABLE_STATES.length)})
            AND EXISTS (SELECT 1 FROM verify_queue WHERE ${leaseOk})`
       )
       .bind(newState, reason.slice(0, LIMITS.reasonChars), principal.handle, now,
-        ...gateSets.map(([, v]) => v), nodeId, ...RESULT_WRITABLE_STATES, ...leaseParams),
+        ...verdictSets.map(([, v]) => v), nodeId, ...RESULT_WRITABLE_STATES, ...leaseParams),
     db
       .prepare(
         `UPDATE verify_queue SET status = 'done', result = ?, result_json = ?, verifier = ?,
            lease_token_hash = NULL, updated_at = ?
          WHERE ${leaseOk}
+           AND EXISTS (SELECT 1 FROM nodes AS w WHERE w.id = verify_queue.node_id AND w.state = ? AND w.state_by = ?
+             AND w.state_at = ? AND w.state_reason IS ?)
          RETURNING node_id`
       )
-      .bind(passed ? "pass" : "fail", metricsJson, principal.handle, now, ...leaseParams),
+      // Closed only when the guarded trial update above landed in this transaction, so a
+      // verifier never gets a pass acknowledged without its verdict on the trial.
+      .bind(passed ? "pass" : "fail", metricsJson, principal.handle, now, ...leaseParams,
+        newState, principal.handle, now, reason.slice(0, LIMITS.reasonChars)),
     ...settleStepsStmts(db),
   ]);
 
   if ((done?.results ?? []).length === 0) {
-    const item = await db.prepare("SELECT * FROM verify_queue WHERE node_id = ?").bind(nodeId).first<QueueRow>();
+    const item = await db.prepare("SELECT * FROM verify_queue WHERE node_id = ?").bind(nodeId).first<QueueRow & {
+      lease_source_sha: string | null; lease_lane: string | null; lease_yardstick: string | null;
+    }>();
     if (!item) return out(404, { error: "not_queued", node_id: nodeId });
     if (item.status !== "leased") return out(409, { error: "not_leased", status: item.status });
     if ((item.lease_expires_at ?? "") <= now) return out(409, { error: "lease_expired", lease_expires_at: item.lease_expires_at });
+    const current = await getNodeRow(db, nodeId);
+    if (current && (current.source_sha !== item.lease_source_sha || current.lane !== item.lease_lane
+        || (current.yardstick ?? null) !== (item.lease_yardstick ?? null)
+        || (sourceClaim !== null && current.source_sha !== sourceClaim))) {
+      return out(409, { error: "subject_changed", detail: "the trial's source, lane or yardstick is not the one leased or measured" });
+    }
+    if (current && !(RESULT_WRITABLE_STATES as readonly string[]).includes(current.state ?? "unverified")) {
+      return out(409, { error: "state_locked", state: current.state, detail: "the trial was reviewed or retracted while leased; nothing was recorded" });
+    }
     return out(409, { error: "stale_lease", detail: "lease token does not match the current lease" });
   }
 
@@ -2964,16 +3239,30 @@ const opAdminHandle: Op = async (ctx, args) => {
           `UPDATE verify_queue SET status = 'queued', result = NULL, result_json = NULL, verifier = NULL,
              lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = ?
            WHERE lower(verifier) = lower(?) OR lower(leased_by) = lower(?)
-             OR node_id IN (SELECT id FROM nodes WHERE lower(${GATE_BY}) = lower(?) AND verified = 0)`
+             OR node_id IN (SELECT id FROM nodes WHERE lower(${GATE_BY}) = lower(?))`
         )
         .bind(now, handle, handle, handle),
-      // The gate results the handle posted go, so a purged verifier cannot leave a frontier
-      // behind. Another handle's result stays (a maintainer's for a replacement source, say), and
-      // so does the result on a trial a maintainer verified since.
+      // A trial with source whose verdict the handle posted but that has no queue item (a
+      // maintainer's seeded verdict, say) gets one, so it can be verified again.
       db
         .prepare(
-          `UPDATE nodes SET ${GATE_STORED_COLUMNS.map((c) => `${c} = NULL`).join(", ")}
-           WHERE lower(${GATE_BY}) = lower(?) AND verified = 0`
+          `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
+           SELECT n.id, n.lane, 'queued', 'purge', 0, ?, ? FROM nodes AS n
+           WHERE lower(n.${GATE_BY}) = lower(?) AND n.source_sha IS NOT NULL AND n.state <> 'retracted'
+           ON CONFLICT(node_id) DO NOTHING`
+        )
+        .bind(now, now, handle),
+      // The verdicts the handle posted go (verified_speedup and every gate with them), so a
+      // purged verifier cannot leave a frontier behind, even on a trial a maintainer marked
+      // verified since without posting a verdict of their own (that keeps the verifier's name).
+      // Those trials are reviewed again: unverified, and queued above. Another handle's verdict
+      // stays (a maintainer's own verdict, say).
+      db
+        .prepare(
+          `UPDATE nodes SET ${SQL_CLEAR_VERDICT}, verified = 0,
+             state = CASE WHEN state IN ('verified', 'replicated', 'disputed', 'needs-replication') THEN 'unverified' ELSE state END,
+             state_reason = CASE WHEN state IN ('verified', 'replicated', 'disputed', 'needs-replication') THEN NULL ELSE state_reason END
+           WHERE lower(${GATE_BY}) = lower(?)`
         )
         .bind(handle),
       ...settleStepsStmts(db),
@@ -3017,37 +3306,78 @@ const opAdminVerifyNode: Op = async (ctx, payload) => {
   const existing = await getNodeRow(db, nodeId);
   if (!existing) return out(404, { error: "not_found" });
   const verified = payload.verified === false || payload.verified === 0 ? 0 : 1;
-  // A maintainer may set or clear any gate field; a field left out keeps its stored value.
-  const gate = parseGateFields(payload, false);
+  // A maintainer may set or clear any verdict field; a field left out keeps its stored value.
+  const gate = parseVerdict(payload, false);
   if ("status" in gate) return gate;
   const kept = existing as unknown as Record<string, unknown>;
-  const gateValues = NODE_ADMIN_COLUMNS.map((c) => (c in gate.fields ? gate.fields[c] : kept[c]) ?? null);
-  const merged = Object.fromEntries(NODE_ADMIN_COLUMNS.map((c, i) => [c, gateValues[i]]));
+  // A request that sends any verdict field replaces the whole verdict under the maintainer's
+  // name (fields it leaves out are cleared), so no verdict mixes evidence of two posters and a
+  // purge of either removes what it posted. A state-only request (no verdict field) keeps the
+  // stored verdict and its poster.
+  const verdictGiven = VERDICT_COLUMNS.some((c) => c in gate.fields);
+  const gateValues = VERDICT_COLUMNS.map((c) => (verdictGiven ? gate.fields[c] : kept[c]) ?? null);
+  const merged = Object.fromEntries(VERDICT_COLUMNS.map((c, i) => [c, gateValues[i]])) as Record<VerdictColumn, unknown>;
   if (typeof merged.real_stan_passed === "number" && typeof merged.real_stan_total === "number"
       && merged.real_stan_passed > merged.real_stan_total) {
     return out(400, { error: "invalid_real_gate", detail: "real_stan_passed must not exceed real_stan_total" });
   }
+  // The merged verdict must still be one record: its model list matches its count and gate.
+  if (merged.real_models_passed !== null) {
+    const models = parseModelList(merged.real_models_passed as string) ?? [];
+    const required: readonly string[] = REAL_GATE.requiredModels;
+    if ((typeof merged.real_stan_passed === "number" && models.length !== merged.real_stan_passed)
+        || (merged.real_gate === REAL_GATE.id && !models.every((m) => required.includes(m)))) {
+      return out(400, { error: "invalid_real_gate", detail: "real_models_passed must name exactly the real_stan_passed required models" });
+    }
+  }
   const state = verified ? "verified" : (existing.state === "verified" ? "unverified" : existing.state ?? "unverified");
   const handle = (ctx.principal as AuthPrincipal).handle;
-  // A gate field in the payload makes the stored result the maintainer's; clearing all four clears the name.
-  const gateBy = Object.keys(gate.fields).length === 0
+  const gateBy = !verdictGiven
     ? existing.real_gate_by ?? null
     : gateValues.some((v) => v !== null) ? handle : null;
   const now = nowIso();
-  await runBatch(db, [
+  // Guarded on what this request read: the subject (source, lane, yardstick), the state and the
+  // stored verdict. A write in between (a new source that cleared the verdict, a verifier's
+  // result, a purge) makes the update a no-op and the request 409, so a verdict read before it
+  // is never copied back onto a changed trial. The queue item closes in the same transaction,
+  // only when the update landed.
+  const guardCols = ["source_sha", "lane", "yardstick", "state", "verified", ...VERDICT_STORED_COLUMNS];
+  const [changed] = await runBatch(db, [
     db
       .prepare(
         `UPDATE nodes SET verified = ?, state = ?, state_by = ?, state_at = ?,
-           ${GATE_STORED_COLUMNS.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`
+           ${VERDICT_STORED_COLUMNS.map((c) => `${c} = ?`).join(", ")}
+         WHERE id = ? AND ${guardCols.map((c) => `${c} IS ?`).join(" AND ")}
+         RETURNING id`
       )
-      .bind(verified, state, handle, now, ...gateValues, gateBy, nodeId),
+      .bind(verified, state, handle, now, ...gateValues, gateBy, nodeId, ...guardCols.map((c) => kept[c] ?? null)),
+    // The queue follows in the same transaction, only when the update landed: an approval closes
+    // the item and any lease on it; taking an approval back (verified: false, the trial is
+    // unverified again) queues the trial with source for review again.
+    verified
+      ? db
+          .prepare(
+            `UPDATE verify_queue SET status = 'done', result = 'verified', lease_token_hash = NULL, leased_by = NULL,
+               lease_expires_at = NULL, updated_at = ?
+             WHERE node_id = ? AND status <> 'done'
+               AND EXISTS (SELECT 1 FROM nodes AS w WHERE w.id = verify_queue.node_id AND w.verified = 1
+                 AND w.state_by = ? AND w.state_at = ?)`
+          )
+          .bind(now, nodeId, handle, now)
+      : db
+          .prepare(
+            `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
+             SELECT id, lane, 'queued', 'unverified', 0, ?, ? FROM nodes AS w
+             WHERE w.id = ? AND w.source_sha IS NOT NULL AND w.state = 'unverified' AND w.state_by = ? AND w.state_at = ?
+             ON CONFLICT(node_id) DO UPDATE SET status = 'queued', reason = excluded.reason, lane = excluded.lane,
+               result = NULL, result_json = NULL, verifier = NULL, lease_token_hash = NULL, leased_by = NULL,
+               lease_expires_at = NULL, updated_at = excluded.updated_at`
+          )
+          .bind(now, now, nodeId, handle, now),
     ...settleStepsStmts(db),
   ]);
-  if (verified) {
-    await db
-      .prepare("UPDATE verify_queue SET status = 'done', result = 'verified', lease_token_hash = NULL, updated_at = ? WHERE node_id = ? AND status <> 'done'")
-      .bind(now, nodeId)
-      .run();
+  if ((changed?.results ?? []).length === 0) {
+    return out(409, { error: "subject_changed", detail: "the trial changed while this request ran (source, lane, yardstick, state or verdict); read it again" });
   }
   const updated = await getNodeRow(db, nodeId);
   return out(200, { ok: true, node: updated ? deserializeNode(updated) : null });
@@ -3078,6 +3408,15 @@ const opHealth: Op = async (ctx) => {
     nodes: Number(totals[0]?.n ?? 0),
     active_claims: await countActiveClaims(db),
     lanes: lanes.map((r) => String(r.lane)),
+    real_gate: REAL_GATE.id,
+    real_gate_required: REAL_GATE.required,
+    real_gate_models: [...REAL_GATE.requiredModels],
+    yardstick: REAL_GATE.yardstick,
+    step_margin: STEP_MARGIN,
+    step_base: STEP_BASE,
+    verifier_owned_scoring: true,
+    v2_lanes: [...REAL_GATE.allLanes],
+    v2_algo_lanes: [...REAL_GATE.algoLanes],
   });
 };
 
@@ -3122,16 +3461,16 @@ interface McpTool {
 }
 
 const str = { type: "string" };
-const LANE_PROP = { type: "string", description: "Lane id, e.g. A0, A1, A2, A3, A4." };
+const LANE_PROP = { type: "string", description: "Lane id: O, C1, C2, C3 or S." };
 
 const MCP_TOOLS: McpTool[] = [
   {
     name: "flywheel_frontier",
     description:
-      "Return each lane's frontier: the latest trial that moved it, among kept or verified graded trials that an independent verifier ran through the current real-posterior gate (real_gate) and that passed it on every required model, compared by speedup. A lane may have none.",
+      "Return each posterior lane's frontier (O, C1, C2, C3): the latest trial that moved it, among trials an independent verifier (or a maintainer) reran and found to pass every gate of the current release (real_gate: all required models, fresh-data SBC, and invariance on C2), compared by verified_speedup over Stan NUTS with a 1.20x margin. A lane may have none.",
     inputSchema: {
       type: "object",
-      properties: { lane: { type: "string", description: "Optional lane filter (e.g. A0, A1, A2, A3)." } },
+      properties: { lane: { type: "string", description: "Optional lane filter (O, C1, C2 or C3)." } },
       additionalProperties: false,
     },
     write: false,
@@ -3288,14 +3627,10 @@ const MCP_TOOLS: McpTool[] = [
         ratio_vs_incumbent: { type: "number" },
         short_horizon_eff: { type: "number" },
         long_horizon_eff: { type: "number" },
-        real_stan_passed: { type: "integer" },
-        real_stan_total: { type: "integer" },
-        real_ess_per_cost: { type: "number" },
-        real_gate: { type: "string", description: "Maintainers only: the real-posterior gate id of real_stan_*." },
         overhead_ratio: { type: "number" },
         b2_max: { type: "number" },
         dims: { type: "array", items: { type: "integer" } },
-        speedup: { type: ["number", "null"], exclusiveMinimum: 0, description: "Efficiency over the lane's starting code. Null when failed or exploratory." },
+        claimed_speedup: { type: ["number", "null"], exclusiveMinimum: 0, description: "Your own speed-up over Stan NUTS: a scheduling hint for verifiers, never a score. May be left out." },
         yardstick: { type: ["string", "null"], description: "Id of the grading setup. Null for an exploratory trial." },
         codex_refs: { type: "array", items: str },
         code_sha: str,
@@ -3366,15 +3701,23 @@ const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "flywheel_verify_result",
-    description: "Post the result of an independent rerun: passed=true sets the trial replicated, false sets it disputed. Add the real-posterior gate result (real_stan_passed, real_stan_total, real_gate) so the trial can be its lane's frontier.",
+    description: "Post the verdict of an independent rerun: passed=true sets the trial replicated, false sets it disputed. The verdict (verified_speedup, eval_digest, panel_version, sbc_passed, invariance_passed and the real-posterior gate fields) replaces any earlier one. A pass must carry every gate of the current release as passed.",
     inputSchema: {
       type: "object",
       required: ["node_id", "lease_token", "passed"],
       properties: {
         node_id: str, lease_token: str, passed: { type: "boolean" }, metrics: { type: "object" }, note: str,
+        source_sha256: { type: "string", description: "SHA-256 of the source you measured; the result is refused if the trial has another." },
+        verified_speedup: { type: "number", exclusiveMinimum: 0, description: "Measured efficiency over Stan NUTS (1.0): the official score." },
+        verified_ci_low: { type: "number", exclusiveMinimum: 0, description: "Paired bootstrap 2.5th percentile of speed-up over Stan NUTS (> 1.0 required for a frontier step)." },
+        eval_digest: { type: "string", description: "Your v2 release fingerprint (harness/v2_fingerprint.py)." },
+        panel_version: { type: "string", description: "The panel you ran (PanelSpec.panel_version)." },
+        sbc_passed: { type: "boolean", description: "Fresh-data SBC verdict." },
+        invariance_passed: { type: ["boolean", "null"], description: "Exact-draw invariance verdict (required on C2)." },
         real_stan_passed: { type: "integer", minimum: 0, maximum: REAL_GATE.maxModels, description: "Required models that passed the real-posterior gate." },
         real_stan_total: { type: "integer", minimum: 0, maximum: REAL_GATE.maxModels, description: "Required models of the gate." },
-        real_gate: { type: "string", description: "The gate id (autoresearch/real_gate.json). Send with real_stan_passed and real_stan_total." },
+        real_models_passed: { type: "array", items: str, description: "The required models that passed." },
+        real_gate: { type: "string", description: "The gate id (autoresearch/real_gate.json). Send with real_stan_passed, real_stan_total and real_models_passed." },
         real_ess_per_cost: { type: "number", minimum: 0 },
       },
       additionalProperties: false,

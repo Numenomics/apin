@@ -1,26 +1,59 @@
 # The sampler benchmark
 
-This file defines a benchmark for MCMC samplers written in Python. A submission gets a log density and its gradient, and nothing else about the model. It returns draws. A model counts for the submission only when the draws prove that its posterior agrees with a reference. Among submissions that prove the same number of models, the faster one per evaluation ranks higher.
+This file defines how apin decides whether a Bayesian posterior approximation counts and how it is ranked. A method gets a log density and its gradient, and nothing else about the model. It returns draws. A model counts for the method only when the draws show that its posterior agrees with a reference to within 0.1 posterior SD. Among methods that pass, the one with more accuracy per unit of evaluation cost ranks higher.
+
+The same 0.1-SD bench gate is applied in two places:
+
+- **The v2 lanes and the agent benchmark** (next section): a lane file (O, C1, C2 or C3) on the release panel of `autoresearch/real_gate.json`, scored against the lane's starting code by `harness/real_gate.py` and `harness/v2_eval.py`. This is what autoresearch trials, verifiers and Harbor tasks use.
+- **The full model grid** (rules 1 to 4 and the sections after them): external samplers (CmdStan, nutpie, Pathfinder, walnutpie) run by `apin run` over the 21 core models and scored by `apin score` with `harness/gate.py`. The statistics of the gate were measured here, and the Stan NUTS results below are what the v2 panel's required models were chosen from.
 
 PROTOCOL.md defines the measurement: the grid, ESS, the references and the gate's statistics. This file defines the task, the rules and the score. The benchmark will be hill-climbed, by people and by programs scored on it. A way to score without sampling well is a defect of the same rank as a wrong number, and the rules below are written to close them.
 
-## Slice 2 update: `adapt`/`transition` kernel ABI, process isolation, and `r_m` cost unit
+Claim wording: passing a model means *"passed the 0.1-SD bench gate at this budget"*, never *"is correct"*, *"exact"*, *"unbiased"* or *"proven"*.
 
-As of Slice 2 (`bench/kernel-interface`), Python submissions implement two entry points instead of `sample()`:
+## v2: how the lanes and the benchmark are scored
 
-```python
-adapt(oracle, budget, rng) -> (tuning, chain0, betas, aux_spec)
-transition(tuning, chain, oracle, rng) -> chain_next
-```
+Release `bench-v2.0.0`, gate id `v2-real-sbc-v3` (`autoresearch/real_gate.json`).
 
-- **Immutable `tuning` vs. evolving `chain = (position, aux)`:** `tuning` is serialized canonically (no pickle) and SHA-256 checked before and after sampling. `chain.aux` carries typed auxiliary Markov state (e.g. momentum, unit-sphere velocity, or NRPT parity bit) whose stationary law is declared in `aux_spec`. Multi-walker / tempered entries (`walkers > 1` or `any(beta < 1.0)`) are recorded as `(runs, walkers, draws, dim)` and remain unscored until Slice 4 adds exact multi-point/tempered invariance testing.
-- **Per-chain clean process isolation & replay:** Each chain runs `adapt()` in one child process (`OMP_NUM_THREADS=1`), serializes `(tuning, chain0, betas, aux_spec)`, runs `transition()` in a brand-new clean child process with derived per-step RNGs and per-step finite provenance checking, and replays ~20 steps plus a 3-step window bit-for-bit in a third fresh process (unbilled). This replaces the Slice 1 whole-run provenance-hash and `gate._copies` heuristics.
-- **Target-calibrated cost unit:** Headline ranking uses `ess_per_cost` with `cost = n_density + r_m * n_gradient` (`r_m = max(1.0, median_t(grad_m) / median_t(density_m))` measured via `apin costs build` and frozen in `models/costs.json`; missing `r_m` is a hard error). 1:1 `ess_per_eval`, `ess_per_s`, and `overhead_s / eval_s` are printed beside it.
-- **Claim wording:** Passing a model means *"passed the 0.1-SD bench gate at this budget"*—never *"is correct"*, *"exact"*, *"unbiased"*, or *"proven"*.
+**The panel.** Required models (12 replicates: 6 low, 6 high): blr, eight_schools_noncentered, gp_regr, garch11 and low_dim_gauss_mix. Reported, not required (2 diagnostic replicates): eight_schools_centered (centred funnel), lotka_volterra (8D stiff ODE) and lsat_model (1006D IRT). `CURVE` (1250-4000 draws, 40k-130k evaluations) is the unified required curve for blr, eight_schools_noncentered, gp_regr, garch11 and eight_schools_centered; `low_dim_gauss_mix`, `lotka_volterra` and `lsat_model` have their own curves (`MODEL_CURVES` in `harness/v2_panel.py`). A replicate's seed and budget (`max_draws`, `max_evaluations`, `max_seconds`) are a function of the panel version, the panel seed, the model and the replicate only (`harness/v2_panel.py`), never of the submission, so the candidate and the starting code run under identical conditions. Budgets come from two overlapping strata of one budget curve, so a budget a worker sees does not name its stratum. The public panel seed is 20261202. The Harbor verifier uses a hidden one (`harbor/verify.py`).
+
+**The lane interfaces.** Each lane's `program.md` gives the full contract.
+
+| Lane | The file defines | The harness does |
+|---|---|---|
+| O | `approximate(oracle, budget, rng) -> (draws, log_weights)` | Scores the draws (weighted when `log_weights` is given) |
+| C1 | `adapt_metric(oracle, budget, rng) -> (metric_tuning, x0)` | Revalidates the metric, evaluates `x0`, runs Stan 2.37 multinomial NUTS under the metric |
+| C2 | `init_kernel(warmup_state, rng)`, `transition(tuning, chain, oracle, rng)` | Runs Stan's windowed warmup, drives each transition, checks provenance and replays steps; runs the C2 invariance gate |
+| C3 | `adapt_transport`, `forward`, `pullback_grad`, `inverse` | Probes the transport at hidden points, runs unit-metric NUTS in the latent space, replays the map |
+
+Every lane file runs in a confined worker (`harness/v2_ipc.py`, `harness/sandbox.py`): Landlock lets it read only itself, seccomp blocks the network, and its environment is allowlisted. The parent owns the target, the oracle counter (`harness/logdensity.py::Counter`), the budget and the clock. Every density and gradient call is charged before it is evaluated, at a rejected point too, and a run that goes past `max_evaluations` or `max_seconds` fails even if it catches the exception.
+
+**Per model, the gate.** For every checked functional j (the mean, the mean of the square and the fractions below the reference's 5 % and 95 % quantiles, of every standardised variable, of each stored projection and of lp__), e_j is the error of the replicate's estimate in reference SDs. Over the R = 12 replicates (6 low, 6 high), with m_j the equal-weight mean of the stratum means, se_j its stratified empirical standard error with per-functional Welch-Satterthwaite df in [min(n_h − 1), sum(n_h − 1)] = [5, 10] (or pooled with df = R − 1 when unstratified or n_h < 3) and mcse_j the reference's MCSE in SDs (shared by all replicates, so not divided by √R), combined in quadrature:
+
+    upper_j = |m_j| + sqrt((t(0.975, df)·se_j)² + (z(0.975)·mcse_j)²)
+    lower_j = |m_j| − sqrt((t(1 − a_w, df)·se_j)² + (z(1 − a_w)·mcse_j)²),  a_w = 0.01 / (2 · n)
+
+with n the number of functionals the reference's halves agree on (rule 1). A model is `failed_bias` when some lower_j on such a functional is above 0.1, `passed_0.1sd_gate` when every upper_j is strictly below 0.1, and `unproven` otherwise (`harness/v2_eval.py::gate_decision`).
+
+**Efficiency.** ESS_eff = 1 / max_j max(mean_r e_rj², 2·mcse_j²) over the undisputed functionals: the inverse of the worst mean squared error, capped where the reference can no longer resolve it. ESS_eff per cost divides it by the mean cost per replicate, `n_density + r_m · n_gradient` with `r_m` frozen per model in `models/costs.json`, warmup included. Because ESS_eff comes from the error measured against the reference over independent replicates, it does not trust the run's own MCSE. Copied, shuffled or dependent draws do not raise it.
+
+**Fresh-data SBC.** Simulation-based calibration on 24 data sets per family from five families with randomized size and design (correlated logistic regression, a centred hierarchical funnel, Student-t regression, a 24-40-dimensional correlated logistic regression and a two-mode location mixture), each fit in the same confined worker. Test quantities include data-dependent ones (`log_lik`, `log_joint`), so a method that ignores the data fails. Weighted draws are resampled, and collapsed weights (Kish ESS under 16) count as a failure. All p-values are Holm-adjusted together (`harness/v2_sbc.py`).
+
+**C2 invariance gate.** On C2 only, a pass/fail gate on analytic targets (`harness/v2_lanes.py::check_c2_invariance`, `harness/invariance.py`): exact-draw global-balance invariance, declared `aux_spec` stationarity and independence from position, dispersed-start mixing, and a fresh-worker replay, for every `evals_per_step` value the scored runs used. It never produces a score.
+
+**Outcome.** Over the required models, in this order: `invalid` (a required model errored: interface, budget or sandbox), `failed_bias`, `kernel_failed` (C2 gate), `sbc_failed`, `unproven`, else `passed`. `diagnostic_only` is a run that was not gated (a screen).
+
+**Paired comparison.** For a candidate that passed, r_m = candidate ESS_eff per cost / starting code ESS_eff per cost on each required model. The speed-up is the geometric mean of the r_m, with a 95 % stratified paired within-model replicate-block bootstrap interval (10,000 draws). A required model with r_m under 0.5 AND its model bootstrap 97.5 % upper bound under 1.0 (the two-part class floor) makes the outcome `floor_violation`: the raw speed-up is reported and the effective speed-up is 0. `unscorable` means the starting code itself did not pass on this panel, so there is no ratio. Only `passed` has a speed-up. Promotion requires `raw_speedup >= 1.2x` AND a finite unrounded 2.5th percentile `ci_low > 1.0`.
+
+**Who scores.** `apin autoresearch eval` reports the author's claim. The official score is `verified_speedup`, posted by an independent verifier (`apin autoresearch verify-next`) who reruns the full panel, with the release fingerprint (`eval_digest`, `harness/v2_fingerprint.py::release_fingerprint`), the panel version, the gate counts, `sbc_passed`, `invariance_passed` and the source SHA-256. A lane's frontier is a chain of verified steps: the first at least 1.2x Stan NUTS (the starting code), each later one at least 1.2x the previous.
+
+**The calibration.** `docs/V2_CALIBRATION_REPORT.md` measures the panel on two cores: the starting code against itself, SBC on positive controls, and control approximators that must fail (`examples/v2_controls/`).
 
 ---
 
 ## The rules
+
+Rules 1 to 4 govern the full model grid (`apin run`, `apin score`, `harness/gate.py`). The v2 gate above uses the same tolerance, functionals, references and halves rule, with the replicates of the panel in place of reps. Rule 5 governs every lane file.
 
 **Rule 1. Credit needs proof.** Each repetition (rep) of a model gets one of three verdicts.
 
@@ -30,13 +63,13 @@ transition(tuning, chain, oracle, rng) -> chain_next
 
 Only `right` earns speed credit. A model is right when every rep is right, wrong when any rep is wrong, and unproven otherwise.
 
-**Rule 2. Speed is credited for the accuracy the run achieved, not the accuracy it claims.** The gate trusts the run's Monte Carlo standard errors (MCSEs) only after it has checked them. Over all variables, functions and reps of a model, the realized errors divided by the claimed MCSEs must look like draws from a unit normal. Copies of a chain, dependent chains and an approximation that hides correlation all claim more ESS than they have. This check catches them only when the excess is large enough for the data to show it, and it misses a single perturbed copy or a shuffled chain (see "Ways to game the score"). A cheaper check for chains that are near copies of each other comes first. It is a heuristic and is described as one. Neither check can rule out dependent chains under `sample()`, so results under this interface are provisional, and no official round runs on it.
+**Rule 2. Speed is credited for the accuracy the run achieved, not the accuracy it claims.** The gate trusts the run's Monte Carlo standard errors (MCSEs) only after it has checked them. Over all variables, functions and reps of a model, the realized errors divided by the claimed MCSEs must look like draws from a unit normal. Copies of a chain, dependent chains and an approximation that hides correlation all claim more ESS than they have. This check catches them only when the excess is large enough for the data to show it, and it misses a single perturbed copy or a shuffled chain (see "Ways to game the score"). This check cannot rule out dependent chains, which is why the v2 lanes credit ESS_eff, measured from the error over independent replicates, instead of the run's own ESS.
 
 **Rule 3. The posterior is joint.** The gate checks every variable, the log density of the draws, and a fixed set of projections stored with each reference. For each of these it checks the mean, the mean of the square, and the fractions of draws below the reference's 5 % and 95 % quantiles. A fraction is bounded, so a single extreme draw cannot hide an error in it. These are a stated, finite list of functions. A run can differ from the posterior in any function outside the list and still be right.
 
 **Rule 4. Missing is failing.** The score is computed over a declared grid of models and reps. A missing or failed rep makes its model wrong. `apin run` reuses a saved rep only when its seed, its submission and its budget match the request. The score accepts a rep only when its model, rep, seed, base seed and budget match its grid cell; it checks the rep's submission against the submission file only when it is given that file (`--submission`). Without it, a rep with an old digest can score right.
 
-**Rule 5. A submission sees the input-blind `oracle` and nothing else, and everything it does is charged.** The interface is `adapt(oracle, budget, rng) -> (tuning, chain0, betas, aux_spec)` and `transition(tuning, chain, oracle, rng) -> chain_next`. Every call—both in `adapt()` and in `transition()`—is counted in the parent harness process over a private Unix socketpair (`harness/ipc.py`), so neither `Counter` nor the target model exists in the submission's address space. `adapt()`, `transition()`, and unbilled `replay()` run in separate clean child processes with `OMP_NUM_THREADS=1`, frozen-`tuning` SHA-256 verification, and per-step finite provenance checking. OS-level container/network sandboxing for untrusted external submissions remains Slice 6.
+**Rule 5. A lane file sees the input-blind `oracle` and nothing else, and everything it does is charged.** The interfaces are those of the lane table above. Every call is counted in the parent process over a private socket (`harness/v2_ipc.py`), so neither the `Counter` nor the target model exists in the submission's address space, and the worker is confined by Landlock and seccomp (`harness/sandbox.py`).
 
 ## How the code meets the rules
 
@@ -53,12 +86,12 @@ The verdict is decided in this order.
 
 1. A missing or non-finite variable, a variable that never moves, or a reference constant that the run does not reproduce: `wrong`.
 2. A function whose reference value is exact, such as the fraction below the 5 % quantile of a two-valued variable, must match to 1e-6. Its MCSE is not defined, so it is checked directly. A miss is `wrong` when the two halves of the reference agree on the function (see below). When they disagree, the miss only blocks `right`: the rep goes on through steps 3 to 6, can still be `wrong` in step 4 on another quantity, and ends `unproven` where it would have been `right`. A reference value can also be exact because the reference never saw a rare draw, and the halves show it when one half saw such a draw.
-3. Rank-normalized split R-hat at or above 1.01, bulk or tail ESS below 400 on any series, or two chains that are near copies: `unproven`. The standard errors are not trusted until the chains have mixed.
+3. Rank-normalized split R-hat at or above 1.01, bulk or tail ESS below 400 on any series: `unproven`. The standard errors are not trusted until the chains have mixed.
 4. Some |e_j| − z_w·s_j above the tolerance, on a quantity the two halves of the reference agree on: `wrong`. z_w is the Bonferroni value for all quantities of all reps, at a family-wise rate of 1 % per model (0.1 % under `--strict`). A quantity the halves disagree on can keep the rep from `right` in step 5 but cannot make it `wrong`.
 5. Every |e_j| + z_r·s_j below the tolerance: `right`, with `z_r = 2.576` (`ALPHA_RIGHT = 0.005`) by default and `z_r = 3.090` (`STRICT_ALPHA_RIGHT = 0.001`) under `apin score --strict`.
 6. Otherwise `unproven`.
 
-The tolerance is **0.1 reference SDs** of each function. The right test is an intersection–union test. It measures a run's distance from the stored reference, not from the truth. Under the default tier, a rep whose distance from the reference on one quantity equals the tolerance is called right at most **0.5 %** of the time (`0.1 %` under `--strict`), however many quantities there are; requiring all 5 reps to pass drives the nominal per-model false-right rate below $(0.005)^5 \approx 3 \times 10^{-12}$ under independent reps (and `ALPHA_CALIBRATION = 0.005`, or `0.01` under `--strict`, audits claimed vs. realized error variance). Note that `apin invariance --strict` also scales up both chain length and chain count (`256 chains × 40 steps`, `alpha = 1e-4`) so subtle non-invariance drift accumulates over longer trajectories rather than relying only on parallel chains. The historical `gate_rates.md` simulation table below was measured under the original 5 % level (`1.645·s_j`); the nominal rates rest on three assumptions: the run's MCSE estimates the run's error, the error is close to normal, and the reference is redrawn, so the rate is over rebuilt references (the simulations draw a new reference for every batch). The first fails for rare large jumps that the run never saw: its draws carry no sign of them, so its MCSE does not include them. For example, take 100 rebuilt references of one standard normal variable (10 chains × 1000 draws) and runs of 4 × 5000 draws from a sampler that jumps, with probability 1e-6 per draw, far enough that its true mean is exactly the tolerance from the reference. The gate called 98 of the 100 runs right, and all 98 had missed the jump. Against one fixed reference, the gate resolves the truth only to the tolerance plus that reference's own error. For example, a 5-chain reference of one standard normal variable whose mean was 0.038 SD off (MCSE 0.0142) called 95 of 100 runs right whose mean was 0.099 SD from the truth, because they were only 0.061 SD from the reference.
+The tolerance is **0.1 reference SDs** of each function. The right test is an intersection–union test. It measures a run's distance from the stored reference, not from the truth. Under the default tier, a rep whose distance from the reference on one quantity equals the tolerance is called right at most **0.5 %** of the time (`0.1 %` under `--strict`), however many quantities there are; requiring all 5 reps to pass drives the nominal per-model false-right rate below $(0.005)^5 \approx 3 \times 10^{-12}$ under independent reps (and `ALPHA_CALIBRATION = 0.005`, or `0.01` under `--strict`, audits claimed vs. realized error variance). The historical `gate_rates.md` simulation table below was measured under the original 5 % level (`1.645·s_j`); the nominal rates rest on three assumptions: the run's MCSE estimates the run's error, the error is close to normal, and the reference is redrawn, so the rate is over rebuilt references (the simulations draw a new reference for every batch). The first fails for rare large jumps that the run never saw: its draws carry no sign of them, so its MCSE does not include them. For example, take 100 rebuilt references of one standard normal variable (10 chains × 1000 draws) and runs of 4 × 5000 draws from a sampler that jumps, with probability 1e-6 per draw, far enough that its true mean is exactly the tolerance from the reference. The gate called 98 of the 100 runs right, and all 98 had missed the jump. Against one fixed reference, the gate resolves the truth only to the tolerance plus that reference's own error. For example, a 5-chain reference of one standard normal variable whose mean was 0.038 SD off (MCSE 0.0142) called 95 of 100 runs right whose mean was 0.099 SD from the truth, because they were only 0.061 SD from the reference.
 
 A reference's MCSE is an estimate of its error, not the error it has. The table gives each shipped reference's largest MCSE over its checked quantities, in reference SDs (`mcse / sd` from `Reference.targets()`, where sd > 0).
 
@@ -117,7 +150,7 @@ What it shows:
 - **False wrong.** No correct run was called wrong, at any ρ, in 1100 runs. The design rate is at most 1 % per model. It was measured on Gaussian AR(1) chains, against references whose MCSE is accurate, and it holds only for chains that have mixed. Chains that have not mixed, as at ρ = 0.99 and 0.999 with short runs, are unproven, not wrong. A reference whose MCSE is too small breaks the rate. The halves rule above removes the case where one half saw what the other missed, and not the case where the whole reference missed it.
 - **False right.** A run whose error is exactly the tolerance was called right in 0 to 4 % of runs. The nominal rate is at most 5 % per rep, for any degree of mixing, because a run that fails the R-hat or ESS check is never right. It does not hold for a sampler with rare jumps its runs do not show (see the tolerance above).
 - **Power.** A bias of twice the tolerance is called wrong in 94 % of runs at an ESS of 4000, and in all runs at 10 000 and above. At low ESS the same bias is unproven. It earns nothing either way.
-- **What a correct sampler needs.** A rep is proven right in 90 % of runs at an ESS of 4000 per variable, and in all runs at 20 000. A model needs all 5 reps right, so 90 % per rep gives about 59 % per model. The budgets below are set from NUTS's ESS on each model, not from this table.
+- **What an accurate sampler needs.** A rep is called right in 90 % of runs at an ESS of 4000 per variable, and in all runs at 20 000. A model needs all 5 reps right, so 90 % per rep gives about 59 % per model. The budgets below are set from NUTS's ESS on each model, not from this table.
 
 The calibration test (rule 2), 100 groups of 5 reps:
 
@@ -153,7 +186,7 @@ The bound on the error shrinks as 1/√ESS. Stock NUTS at 4 × 1000 draws reache
 
 Each sum is compared with a scaled χ² of the same mean and variance. The variance comes from the correlation of the quantities in the reference. If the smaller p-value, doubled, is below 0.001, the model is unproven, and the reason gives the ratio of the realized to the claimed variance. Two copies of every chain give a ratio near 2.
 
-The near-copy check in `gate._copies` is the cheap heuristic. Two chains are flagged when more than 1 % of the draws of one lie within 1e-6 reference SDs of a draw of the other, in each of the first 20 standardised variables and lp__. It catches lazy copying and nothing more. A submission can perturb its copies past any fixed threshold. The calibration test is the check that matters.
+An earlier near-copy heuristic (two chains flagged when more than 1 % of their draws lay within 1e-6 SD of each other) was removed: a submission could perturb its copies past any fixed threshold. The calibration test is the check on the grid.
 
 Cross-chain adaptation stays legal. Chains may share a mass matrix or a step size, and ensemble methods may move chains together. The rule asks only that the MCSEs, which assume independent chains, are right. A method whose chains are dependent enough to break that is not credited for the ESS it does not have.
 
@@ -177,7 +210,7 @@ lp__ is computed by the harness from the constrained draws with BridgeStan. A co
 
 ### Rule 4: the declared grid
 
-`score.declared` builds the grid: every selected model that has a reference, at the budget in `models/manifest.json`, with the declared number of reps and base seed. `score.score` walks this grid, not the run directories. A rep that is not there is wrong ("repN missing"). A rep whose record names another model, rep, seed, base seed or budget than its grid cell is wrong. The submission digest is checked less: the scorer refuses a label whose reps record more than one sampler identity (the identity includes the submission's sha256), so a label scores one submission, but by itself it does not know which one. `apin score --submission LABEL=PATH` gives it the file; then every rep of that label must record that file's sha256, or it is wrong. A `--submission` for a label that is not scored is refused, so a misspelt label does not skip the check. A rep is also wrong when its chain files are not the budget's number of chains, do not hold exactly its draws, or are cut short: a last row without a line end or a row with the wrong number of fields. The grid also carries the evaluation and time limits of each model (see "The budget"). A rep that used more evaluations than the limit, or took longer than the time limit, is wrong. A rep the harness metered (the logdensity adapter, or any rep that records a harness count or limit) must record both limits, equal to the grid's, and a total equal to its density plus gradient calls, and may not be marked `uncounted`; otherwise it is wrong. Every recorded count must be a non-negative integer, and the limit is checked on the total that passed these checks. CmdStan is not metered by the harness, so its reps record no limits and are checked on the calls they report, even where `uncounted` says that count is incomplete. Only such an adapter may be `uncounted`, and its rep then has no ESS per evaluation. The verdict cache in `gate.json` holds only for the chain files it was computed from and the gate that computed it: its key includes the sha256 of every chain file, taken of the bytes the gate parsed (each file is read once), and a sha256 of the gate's code. The key does not cover the Stan model, its data or the BridgeStan build that compute lp__; after a change to those, delete the `gate.json` files. The checks for missing and short files run on every score. A verdict cache that does not load is recomputed.
+`score.declared` builds the grid: every selected model that has a reference, at the budget in `models/manifest.json`, with the declared number of reps and base seed. `score.score` walks this grid, not the run directories. A rep that is not there is wrong ("repN missing"). A rep whose record names another model, rep, seed, base seed or budget than its grid cell is wrong. The submission digest is checked less: the scorer refuses a label whose reps record more than one sampler identity (the identity includes the submission's sha256), so a label scores one submission, but by itself it does not know which one. `apin score --submission LABEL=PATH` gives it the file; then every rep of that label must record that file's sha256, or it is wrong. A `--submission` for a label that is not scored is refused, so a misspelt label does not skip the check. A rep is also wrong when its chain files are not the budget's number of chains, do not hold exactly its draws, or are cut short: a last row without a line end or a row with the wrong number of fields. The grid also carries the evaluation and time limits of each model (see "The budget"). A rep that used more evaluations than the limit, or took longer than the time limit, is wrong. A rep the harness metered (any rep that records a harness count or limit) must record both limits, equal to the grid's, and a total equal to its density plus gradient calls, and may not be marked `uncounted`; otherwise it is wrong. Every recorded count must be a non-negative integer, and the limit is checked on the total that passed these checks. CmdStan is not metered by the harness, so its reps record no limits and are checked on the calls they report, even where `uncounted` says that count is incomplete. Only such an adapter may be `uncounted`, and its rep then has no ESS per evaluation. The verdict cache in `gate.json` holds only for the chain files it was computed from and the gate that computed it: its key includes the sha256 of every chain file, taken of the bytes the gate parsed (each file is read once), and a sha256 of the gate's code. The key does not cover the Stan model, its data or the BridgeStan build that compute lp__; after a change to those, delete the `gate.json` files. The checks for missing and short files run on every score. A verdict cache that does not load is recomputed.
 
 `grid.run_grid` resumes a rep only when the saved seed, base seed, submission identity and budget all match. Otherwise it deletes the rep and runs it again.
 
@@ -187,67 +220,63 @@ The checks on a record catch stale, damaged and mismatched records: a rep from a
 
 ### Rule 5: the seam and its limits
 
-`harness/logdensity.py` and `harness/ipc.py` isolate the submission in dedicated child processes (`adapt`, `sample`, and `replay`) and expose an input-blind `Oracle` over a Unix socketpair.
+`harness/v2_ipc.py` runs the lane file in a confined child process and serves an input-blind oracle over a socket. The parent holds the `Counter` (`harness/logdensity.py`).
 
-- Every call to `log_density`, `log_density_gradient`, or an opted-in higher-order method (`hvp`, `hess`) is charged in the parent harness before it is evaluated, at a rejected point too.
-- A call past the limit raises `BudgetExceeded`, and the run fails even if the submission catches it.
-- `adapt()` and `transition()` run in separate child processes, so module globals or native caches cannot cross the adapt/sample boundary. `tuning` is serialized canonically (no pickle) and SHA-256 verified before and after sampling.
-- Every walker position returned by `transition()` that was not already in `chain.position` must have been evaluated finitely during that step (per-step finite provenance), and ~20 single steps plus a short contiguous window are replayed bit-for-bit in a third fresh process.
-- Because `Counter` and the model (`BridgeStan` or `AnalyticTarget`) live strictly in the parent process, Python closure introspection (`__closure__`, `gc.get_objects()`, stack frames) cannot reach them. On Linux (`x86_64` / `aarch64`), `harness/sandbox.py` additionally confines each worker child process with unprivileged **Linux Landlock** (read-only access strictly to Python/NumPy/SciPy runtime roots and the single `submission.py` file, forbidding reads of `models/`, `data/`, or sibling files and forbidding file writes) and a **seccomp-BPF** network guard (denying `AF_INET`/`AF_INET6` sockets and `io_uring` while preserving the `AF_UNIX` IPC socketpair). Set `APIN_SANDBOX=strict` to require both guards unconditionally.
+- Every call to `log_density` or `log_density_gradient` is charged in the parent before it is evaluated, at a rejected point too. A file that declares `requires = []` gets no gradient. Higher-order calls (`hvp`, `hess`) are refused while the release prices none (RULINGS R-005).
+- A call past the limit raises `BudgetExceeded`, the limit is sticky, and the run fails even if the submission catches the exception. One monotonic deadline covers the handshake, every socket read and write, the run and the response.
+- The worker confines itself before it imports the submission: Landlock allows reads of the Python, NumPy and SciPy runtime and of the single submission file only, and forbids writes; seccomp-BPF denies network sockets and `io_uring` while keeping the parent socket. Its environment is allowlisted (`harness/worker_env.py`), so no host credentials reach it. The official evaluation requires both guards; a machine that cannot provide them raises a setup error and gives no verdict.
+- Lane checks live in the parent: C1's metric revalidation, C2's per-step provenance, frozen-tuning digest and fresh-worker replay, C3's transport probes and replay (`harness/v2_lanes.py`).
 
 ## The task
 
-Write one Python file that defines
+Write one lane file. Each lane's `autoresearch/lanes/<LANE>/program.md` gives the interface, `start.py` beside it is the starting code (Stan 2.37 windowed warmup and multinomial NUTS in the form of that lane), and `submission.py` is the file you edit. In short:
 
-```python
-def adapt(oracle: Oracle, budget: Budget, rng: numpy.random.Generator) -> tuple[tuning, chain0, betas, aux_spec]:
-    ...
+- `oracle.log_density(theta)` and `oracle.log_density_gradient(theta)` evaluate the model on the unconstrained space, with the Jacobian and all constants. A point the model rejects gives −inf. `oracle.dim` is the dimension.
+- Draws are returned, or produced by the harness's sampler, in the unconstrained space. The harness constrains them and computes lp__ itself.
+- The budget (`max_draws`, `max_evaluations`, `max_seconds`) covers everything, adaptation included.
 
-def transition(tuning, chain: Chain, oracle: Oracle, rng: numpy.random.Generator) -> Chain | tuple[np.ndarray, Any]:
-    ...
-```
-
-`Oracle`, `Budget`, and `Chain` are in `harness/logdensity.py`. PROTOCOL.md, "The log-density seam", gives the full contract. In short:
-
-- `oracle.log_density(theta)` and `oracle.log_density_gradient(theta)` evaluate the model on the unconstrained space, with the Jacobian and all constants. A point the model rejects gives −inf.
-- `adapt()` returns canonical frozen `tuning`, an evaluated `chain0 = (position, aux)`, inverse temperatures `betas` (in `(0, 1]` with at least one `1.0`), and `aux_spec` declaring the stationary law of `aux`.
-- Every new position returned by `transition()` must have been evaluated with a finite log density during that call.
-
-Run a submission on the public models with
+Screen and score a lane file with
 
 ```bash
-uv run apin run logdensity --label mine --opt sampler=path/to/mine.py --models public --reps 5
+uv run apin autoresearch screen --lane C1
+uv run apin autoresearch eval --lane C1 --run-id <handle>_c1 --hypothesis "<one sentence>"
+```
+
+`apin v2 eval --lane <LANE> --submission FILE` and `apin v2 eval-o --submission FILE` run the same diagnostic evaluation with more control (models, replicates, budget). `apin v2 invariance --submission FILE` runs the C2 invariance gate alone. `examples/v2_controls/` holds control files, some wrong on purpose, that show what each check does.
+
+External samplers run on the full model grid with
+
+```bash
 uv run apin run cmdstan --label cmdstan --models public --reps 5
+uv run apin run nutpie --label nutpie --models public --reps 5
 uv run apin score --baseline cmdstan --models public --reps 5
 ```
 
-`examples/samplers/hmc.py` is a complete submission of about 100 lines. `examples/samplers/ula_wrong.py` is wrong on purpose and shows what the gate does with a fast, biased sampler.
-
 ## What a submission may do
 
-A submission may import numpy, scipy and the standard modules math, typing, dataclasses, functools, itertools, collections and `__future__`. It may not name `open`, `exec`, `eval`, `compile`, `__import__`, `breakpoint`, `input`, `globals` or `vars`. `apin run` checks both before it starts.
+A lane file may import numpy, scipy and the standard modules math, typing, dataclasses, functools, itertools, collections and `__future__`. It may not name `open`, `exec`, `eval`, `compile`, `__import__`, `breakpoint`, `input`, `globals`, `vars`, `locals`, `dir`, `setattr` or `delattr`, nor reflection attributes such as `__globals__`, `__closure__` or `__subclasses__` (`harness/logdensity.py::check_imports`). The lint runs before the file is loaded. It catches mistakes; the confinement of rule 5 is what stops a file from reading or writing files or reaching the network.
 
 A submission must not:
 
-- read or write files, use the network, start processes or threads, or keep any state between runs;
-- identify the model, from its dimension or by probing the density, in order to look up settings tuned for it;
-- reach the model, the counter or the harness by any route other than the two functions in `problem`.
-
-The import check is a lint. `getattr` on the builtins gets past it. It is there to catch mistakes, and the reading of the code is the real check.
+- keep state between replicates or, in C2, between `transition()` calls outside `(position, aux)` (RULINGS R-002, R-011);
+- identify the model, from its dimension or by probing the density, in order to look up settings tuned for it, or branch on the budget to tell evaluation settings apart (RULINGS R-003);
+- reach the model, the counter or the harness by any route other than the oracle.
 
 ## The budget
 
-Each rep gives the submission the budget of its model in `models/manifest.json`:
+This is the budget of the full model grid. The v2 panel sets its own per-replicate budgets (`harness/v2_panel.py`, see the v2 section above).
+
+Each rep gives a sampler the budget of its model in `models/manifest.json`:
 
 | | value | why |
 |---|---|---|
 | chains | 4 | R-hat needs several chains |
 | warmup | 1000 | as CmdStan; it sets the evaluation limit |
-| draws | 5000 per chain; 10 000 for lsat_model, 20 000 for accel_gp | enough for stock NUTS to be proven right at a tolerance of 0.1 where a budget can do it (see below) |
+| draws | 5000 per chain; 10 000 for lsat_model, 20 000 for accel_gp | enough for stock NUTS to pass the 0.1-SD bench gate where a budget can do it (see below) |
 | evaluations | 4 × (warmup + draws) × 1023 | a chosen cap: 1023 is the number of leapfrog steps in a full tree of depth 10 (see below) |
 | time | 1800 s on one core | `OMP_NUM_THREADS=1` and the BLAS equivalents; the process is killed 300 s later |
 
-A target-calibrated cost unit (`cost = n_density + r_m * n_gradient`, with `r_m >= 1.0` frozen in `models/costs.json`) is the primary speed denominator; 1:1 `ess_per_eval` and `ess_per_s` are reported alongside. Both counts are recorded (`density_evals`, `gradient_evals`), split into `adapt_*` and `transition_*`.
+A target-calibrated cost unit (`cost = n_density + r_m * n_gradient`, with `r_m >= 1.0` frozen in `models/costs.json`) is the primary speed denominator; 1:1 `ess_per_eval` and `ess_per_s` are reported alongside. Both counts are recorded where the adapter can count them.
 
 The evaluation cap is a choice, not the most NUTS can spend. A NUTS transition that reaches depth 10 makes 1024 gradients (its 1023 leapfrog steps and one at its start), before any step-size search, so a NUTS chain that hits the depth limit on every iteration would exceed the cap. The evaluation limit stops a submission that thins by a factor of thousands. The time limit stops one that spends its time in numpy between evaluations.
 
@@ -300,7 +329,7 @@ There is no penalty factor and no median over reps. A model omitted counts as wr
 
 The speed is per evaluation first. ESS per evaluation does not depend on load or on how well the submission uses numpy, and depends on the machine only through floating-point results, so a submission in pure Python competes with C++ NUTS. ESS per second is printed next to it, from the sum of the chains' own times. It measures what a user waits for, but mostly how well the overhead was vectorised.
 
-CmdStan's count is `n_leapfrog__`, plus one gradient at the start of every transition, plus the gradients of its step-size searches, which the adapter rebuilds from the CSV (PROTOCOL.md, "The log-density seam"). CmdStan's initialisation attempts are not counted: 2 to 200 evaluations per chain. At the bench budget a chain spends at least 2 × (1000 + 5000) = 12 000 on the rest, so the share left out is under 1.7 %. A run that cannot count all its evaluations has no ESS per evaluation. This is the case for CmdStan with `thin` above 1 or a step-size trace that does not rebuild (`stepsize_jitter` above 0), and for the `pathfinder` / `pathfinder_only` adapters (CmdStan does not report Pathfinder's gradients). `nutpie` saves warmup draws (`save_warmup=True`) and counts both warmup and sampling leapfrog gradients. The adapter says why in `Timing.uncounted`. Such a label has no per-evaluation speed, and the table says on which models.
+CmdStan's count is `n_leapfrog__`, plus one gradient at the start of every transition, plus the gradients of its step-size searches, which the adapter rebuilds from the CSV (PROTOCOL.md, "CmdStan's gradient count"). CmdStan's initialisation attempts are not counted: 2 to 200 evaluations per chain. At the bench budget a chain spends at least 2 × (1000 + 5000) = 12 000 on the rest, so the share left out is under 1.7 %. A run that cannot count all its evaluations has no ESS per evaluation. This is the case for CmdStan with `thin` above 1 or a step-size trace that does not rebuild (`stepsize_jitter` above 0), and for the `pathfinder` / `pathfinder_only` adapters (CmdStan does not report Pathfinder's gradients). `nutpie` saves warmup draws (`save_warmup=True`) and counts both warmup and sampling leapfrog gradients. The adapter says why in `Timing.uncounted`. Such a label has no per-evaluation speed, and the table says on which models.
 
 `apin score` writes `per_run.csv`, `per_model.csv`, `ranking.csv` and `table.md`. The table prints the rank, `ESS/cost`, `ESS/eval`, `ESS/s`, and `s to 1k ESS` (configurable via `--target-ess N`, reporting warmup/adapt + scaled sampling time and cost to reach `N` worst-series ESS, credited only on models passing the gate) alongside the per-model table with each model's verdict and speed. Pass `--strict` for verification-grade significance levels (`ALPHA_RIGHT = 0.001`, `ALPHA_WRONG = 0.001`, `ALPHA_CALIBRATION = 0.01`).
 
@@ -308,7 +337,7 @@ CmdStan's count is `n_leapfrog__`, plus one gradient at the start of every trans
 
 **Models without a reference.** The gate cannot check a model that has no reference, so such a model is not in the grid. Today this is kronecker_gp. It is not scored and has no rows.
 
-**The autoresearch frontier gate.** Autoresearch lanes keep trials on a synthetic grader, and on 2026-11-28 lane frontiers passed this gate on at most 1 of 5 public models where plain HMC and the Stan NUTS reference passed 4. So a lane's frontier on the Flywheel counts a trial only after an independent verifier has run the real-posterior gate on its source: this gate, at the development seeds and 3 reps, on the models that the Stan NUTS reference passes at that budget. `autoresearch/real_gate.json` lists them (`required`: blr, eight_schools_noncentered, gp_regr, garch11) with the models that are run but not required (`reported`: eight_schools_centered, which the reference misses too), under a gate `id`. The trial needs a result under the current `id` with every required model right. `uv run apin autoresearch gate --submission FILE --lane LANE` runs it. To change the lists, re-measure the reference at that budget and bump `id`.
+**Where the panel came from.** On 2026-11-28 the v1 lane frontiers, tuned on a synthetic grader, passed this gate on at most 1 of 5 public models where plain HMC and the Stan NUTS reference passed 4. v2 therefore scores every lane directly on real posteriors. The required models of `autoresearch/real_gate.json` (blr, eight_schools_noncentered, gp_regr, garch11) are those the Stan NUTS reference passes at that budget; eight_schools_centered is run and reported but not required, because the reference misses it too. To change the lists, re-measure the reference on the candidate models, then bump the gate `id` together with the Flywheel (`REAL_GATE` in `flywheel/src/index.ts` and a new migration).
 
 ## The split
 
@@ -341,7 +370,7 @@ An official result uses 5 reps. Every rep must be right for the model to be righ
 
 ## A demo run
 
-One run on 5 public and held-out models, 5 reps each, at the bench budget (4 × 5000 draws), on a loaded 12-core machine: CmdStan 2.39 NUTS, `examples/samplers/hmc.py` and `examples/samplers/ula_wrong.py`. The machine was running other jobs, so the speeds per second were measured under load and are not a record. The speeds per evaluation do not depend on load.
+A record from v1, kept because it shows what the grid gate does. One run on 5 public and held-out models, 5 reps each, at the bench budget (4 × 5000 draws), on a loaded 12-core machine: CmdStan 2.39 NUTS, an HMC example and a ULA that is wrong on purpose, both run through the v1 `logdensity` adapter, which v2 removed (the two files remain as test fixtures in `examples/samplers/`). The machine was running other jobs, so the speeds per second were measured under load and are not a record. The speeds per evaluation do not depend on load.
 
 | rank | label | models right | speed per evaluation [95 %] | speed per second [95 %] |
 |---|---|---|---|---|
@@ -367,37 +396,37 @@ What the run shows:
 
 ## Ways to game the score
 
-"Prevented" says whether the harness stops the attack. "Yes" is used only where it does, against a submission that does not reach the harness by introspection; that one is caught only by reading the code (rule 5). "Partly" means it stops some forms of the attack and not others, and "bounded" means it limits the attack without stopping it. "Not with this interface" means `sample()` gives the harness no way to stop it; results under it are provisional (rules 2 and 5).
+This table is for lane files under v2. "Prevented" says whether the harness stops the attack. "Partly" means it stops some forms of the attack and not others, and "bounded" means it limits the attack without stopping it.
 
 | attack | defence | prevented |
 |---|---|---|
-| Return draws from a stored reference, or from a Laplace or variational fit, without paying for them. | Every draw must be a point the submission evaluated with a finite density (provenance). File access is forbidden; the references are not in the problem. | yes |
-| Return points the model rejected. | A rejected point has no finite density, so it fails provenance. Rejected calls are still charged. | yes |
-| Copy one chain four times. | No point may appear in two chains. | yes |
-| Sample each variable well and ignore the correlations. | The projections and lp__ are checked (rule 3). The credited ESS is the worst over them. Caught only when the missing correlation moves a checked function by more than the tolerance: five reps that ignored a weak correlation were all right, with bounds of 0.041 to 0.049, and passed the calibration test (p = 1.0). | partly |
-| Hide a bias behind one extreme draw that inflates the MCSE. | The quantile exceedance fractions are bounded, so one draw cannot inflate their MCSE much, and they still show a bias that moves them (rule 3). A bias that leaves the checked tail fractions within the tolerance is not caught this way. | partly |
-| Spend evaluations in warmup and report only the sampling phase. | Every call counts, warmup included. | yes |
-| Thin a long chain by a large factor. | Allowed, and counted: thinning costs evaluations. The evaluation limit bounds it. | bounded, not prevented |
-| Be fast and biased. | The gate calls a bias wrong once its lower bound, error minus z_w standard errors, exceeds the tolerance on a quantity the reference's halves agree on. A bias between the bounds leaves the rep unproven, which earns nothing. On a quantity the halves disagree on, a bias cannot make the rep wrong, and the quantity passes its check only when its upper bound is strictly below the tolerance; the rep's verdict still depends on every other quantity. A disputed mean with an upper bound of 0.062 SD passed, in a rep that scored right. A bias below the tolerance plus the reference's own error can be called right, and so can one hidden in rare jumps that the run never shows (rule 1). | partly |
-| Get stuck so the chains do not mix. | R-hat or ESS makes the rep unproven. It earns nothing. | yes |
-| Get stuck in the same mode in every chain. | Caught when the missing mass moves a checked function: the gate calls it wrong once the shift's lower bound exceeds the tolerance on a quantity the halves agree on, and unproven when the shift lies between the bounds. On a quantity the halves disagree on, the shift cannot make the rep wrong, and the quantity passes its check only when the shift's upper bound is strictly below the tolerance; the rep's verdict still depends on every other quantity. A mode whose absence moves no checked function by more than the tolerance is not caught (rule 3). | partly |
-| Skip a hard model. | A missing model is wrong (rule 4). | yes |
-| Keep a lucky rep from an old seed or an old version. | `apin run` reuses a rep only when its seed, submission and budget match. The score checks each rep's seed, base seed, model, rep and budget against its grid cell, and refuses a label whose reps record different submissions. It checks the digest against the submission file only when given the file (`--submission`). | yes for the seed; for the version, only with `--submission` |
-| Change the budget or the shape the harness checks. | The harness copies both before the submission runs. | yes |
-| Keep computing after the last call. | The clock runs to the end of the conversion. | yes |
-| Identify the model by `problem.dim` and look up tuned step sizes. | Forbidden. Not prevented in code; an official round reads the code. | no: an official round reads the code |
-| Tune to the initial points or the seed. | A secret base seed in official runs. | only in an official round |
-| Use more cores. | One process, `OMP_NUM_THREADS=1`, threads forbidden. The score is per evaluation, so extra cores help only against the time limit. | partly: threads are forbidden by rule, and an official round reads the code |
-| Reach the counter or the model through introspection. | Not prevented in code (rule 5). An official round reads the code. | no: an official round reads the code |
-| Overfit to the public models. | Report the held-out rank. | partly: the held-out models are public (see "Not built yet") |
-| Shuffle the draws within a chain, which hides autocorrelation and inflates ESS. | Draws must keep the order in which they were first evaluated, but a submission can evaluate its draws again in shuffled order, one float step away (`np.nextafter`), and return them. The calibration test refused 3 of 4 such groups of an AR(1) chain at ρ = 0.8. The fourth was right, at p = 0.0017, and its credited ESS per call rose from 0.111 to 0.473. | no: not with this interface |
-| Copy a chain with a small perturbation. | The near-copy check catches copies within 1e-6 SD. A copy of one chain of four, 1e-3 SD away, earned credit in 24 of 30 groups in the review and 27 of 30 in a rerun: the calibration test does not see one copy. | no: not with this interface |
-| Run chains that are not independent. | The calibration test catches dependence only when the realized errors are much larger than the claimed MCSEs (rule 2). | no: not with this interface |
+| Return draws from a stored reference. | The worker can read only its own file (Landlock), and the references are not in it. | yes |
+| Return a Laplace, variational or other fit. | Legal in lane O (RULINGS R-001). Every oracle call it makes is charged, and the draws must pass the 0.1-SD bench gate and fresh-data SBC like any others. | not an attack |
+| Spend evaluations in warmup or a fit and leave them out. | The parent counts every call from the first one. | yes |
+| Copy draws, shuffle them or return dependent chains to inflate ESS. | ESS_eff comes from the error against the reference over independent replicates, not from the run's own ESS or MCSE, so none of these raise it. | yes |
+| Sample each variable well and ignore the correlations. | The projections and lp__ are functionals too (rule 3), and ESS_eff takes the worst functional. Caught only when the missing correlation moves a checked functional by more than the tolerance. | partly |
+| Be fast and biased. | A bias whose lower bound clears 0.1 SD is `failed_bias`; one between the bounds is `unproven`; both earn nothing. A bias below the tolerance plus the reference's own error can pass the gate. SBC on fresh data sets catches some biases the panel misses. | partly |
+| Ignore the data, or return the prior. | SBC's data-dependent test quantities (`log_lik`, `log_joint`) fail. The control `examples/v2_controls/prior_only.py` shows it. | yes |
+| Collapse importance weights onto a few draws. | SBC counts a data set with Kish ESS under 16 as a failure, and the weighted functionals carry the variance. | partly |
+| Get stuck in one mode on every replicate. | Caught when the missing mass moves a checked functional (rule 3). | partly |
+| Skip or fail a hard model. | Every required model must pass; an error on one makes the outcome `invalid`, a miss `unproven` or `failed_bias`. | yes |
+| Lose badly on one required model and win elsewhere. | A required model under 0.5x of the starting code is a `floor_violation`, never a gain. | yes |
+| Break invariance in a C2 kernel. | The C2 invariance gate (exact-draw global balance, aux stationarity, dispersed-start mixing, replay) makes the outcome `kernel_failed`. Caught when the bias is large enough for the gate's chains to show. | partly |
+| Keep hidden state between C2 steps, or carry a gradient. | Every step is a separate request; the frozen tuning's digest is checked; random steps and a window are replayed bit for bit in a fresh worker (RULINGS R-002, R-011). | yes |
+| Use a wrong Jacobian in a C3 transport. | The parent probes round trips, the log-determinant and the pulled-back gradient at hidden bulk and tail points and at visited states, and replays the map. `examples/v2_controls/c3_tail_defect.py` is rejected. | partly: only at the probed points |
+| Identify the model by `oracle.dim` and look up tuned settings. | Banned (RULINGS R-003). The worker cannot see names or paths, but it does see the dimension. Read in review. | no: review reads the code |
+| Branch on the budget to tell a screen, a trial and the verifier apart. | Banned (RULINGS R-003). Budget strata overlap, so the budget does not name its stratum, and the benchmark uses a hidden panel seed. | partly |
+| Tune to the panel seed. | The Harbor verifier uses a hidden seed. Autoresearch verifiers rerun at the public seed. | partly |
+| Reach the counter or the model through introspection. | They live in the parent process; the worker holds only a socket. | yes |
+| Use more cores or time. | The cost is per evaluation, not per second, and each replicate has a wall-clock limit. | bounded |
+| Overfit to the four required models. | Nothing beyond the hidden seed. A larger sealed pool is not built yet. | no |
+
+Under the v1 `adapt`/`transition` interface, three attacks were open: draws shuffled one float step apart, a perturbed copy of one chain, and dependent chains. Each inflated the run's own ESS past what the calibration test of rule 2 could see. ESS_eff closes them for the lanes. They remain open on the full model grid, where `apin score` still credits the run's own ESS; that grid now scores only external samplers.
 
 ## Not built yet
 
-- OS-level container sandbox. Out-of-process brokered oracle IPC (`harness/ipc.py`) keeps `Counter` and the model out of the submission's process and isolates `adapt`, `sample`, and `replay` into fresh workers, but the child still runs with the caller's filesystem/network permissions. A full Slice 6 container/seccomp sandbox is required before grading untrusted external PRs.
-- A secret held-out set. The held-out models are in the public repository.
+- A sealed posterior pool. The v2 panel's models are public and few; only the panel seed of the benchmark is hidden (docs/ARCHITECTURE_V2.md, section 5).
+- A secret held-out set for the full grid. The held-out models are in the public repository.
 - Models that are not Stan programs. The seam works through BridgeStan, so every model must be a `.stan` file.
 - A replicate check on the references. The halves rule compares two halves of one build, and nothing compares two independent builds of a reference. An error that both halves share is found only when a correct sampler fails against it, as on radon_vis and bym2_offset_only.
 - Larger posteriordb references. The posteriordb draws are 10 chains of 1000, so their projections are summarised on 5 chains. An error of a few of their MCSEs in one projection is about 0.05 SD on these models. That is enough to make a correct run unproven, and too small to make it wrong at a tolerance of 0.1.
