@@ -224,3 +224,25 @@ SBC, 24 data sets per family, family-wise alpha 0.01 (Holm), the two new familie
 | start.py (NUTS) | all p_adj = 1.0 | all p_adj = 1.0 | passed (212 s) |
 | prior_only.py | log_lik / log_joint mean u 1.00, p_adj 1.3e-49 | log_lik mean u 0.99; radius and coord_var also rejected | failed |
 | laplace_is.py | passed (min Kish ESS 62) | CollapsedWeights on dataset 7 (Kish ESS 4.6 < 16) | failed |
+
+## Addendum (2026-12-04): release `v2-real-sbc-v3` empirical verification and denominator freeze
+
+Following the 3-way council review (quadrature 0.1-SD bounds at `ALPHA_RIGHT = 0.025`, stratified equal-weight stratum mean/SE with per-functional Welch-Satterthwaite `df` in `[min(n_h - 1), sum(n_h - 1)]`, unified required budget curve `1250–4000` draws / `40k–130k` evals / `150–300` s, `reps = 12` on required models and `reported_reps = 2` diagnostic replicates on reported models, 2-process replicate parallelism, two-part 0.5x class floor, and strict paired bootstrap `ci_low > 1.0` promotion with `N_BOOT = 10,000`), every lane's starting code (`start.py`) was evaluated and frozen under the host FIFO lock on both the public panel (`seed = 20261202`, release digest `f6bab1f27fb3809c`) and the hidden Harbor panel (release digest `bb6c44c5dedbed6a`).
+
+Every lane's starting code **passed the 0.1-SD bench gate at this budget** on all 5 required models (40/40 model evaluations across 8 full panel runs), passed 5-family fresh-data SBC (8/8), and on C2 passed the 5-family invariance gate (2/2):
+
+| lane | panel | outcome | `blr` upper | `eight_schools_noncentered` upper | `gp_regr` upper | `garch11` upper | `low_dim_gauss_mix` upper | SBC | C2 inv | sum cand wall |
+|---|---|---|---|---|---|---|---|---|---|---|
+| O | public | passed | 0.0746 | 0.0652 | 0.0672 | 0.0862 | 0.0555 | pass | n/a | 859 s (~10.9 min total wall) |
+| O | hidden | passed | 0.0825 | 0.0864 | 0.0565 | 0.0825 | 0.0629 | pass | n/a | 881 s |
+| C1 | public | passed | 0.0786 | 0.0916 | 0.0640 | 0.0799 | 0.0542 | pass | n/a | 682 s |
+| C1 | hidden | passed | 0.0782 | 0.0841 | 0.0567 | 0.0759 | 0.0710 | pass | n/a | 710 s |
+| C2 | public | passed | 0.0757 | 0.0830 | 0.0646 | 0.0846 | 0.0690 | pass | pass | 861 s |
+| C2 | hidden | passed | 0.0691 | 0.0686 | 0.0661 | 0.0636 | 0.0777 | pass | pass | 812 s |
+| C3 | public | passed | 0.0707 | 0.0628 | 0.0624 | 0.0728 | 0.0606 | pass | n/a | 1325 s |
+| C3 | hidden | passed | 0.0711 | 0.0709 | 0.0708 | 0.0700 | 0.0590 | pass | n/a | 1408 s |
+
+Frozen records committed and verified with `scripts/freeze_harbor_references.py --check` (`every frozen record binds to this release`):
+- Public yardsticks: `autoresearch/lanes/{O,C1,C2,C3}/yardstick.json`
+- Hidden Harbor denominators: `harbor/tasks/{o-open-inference,c1-warmup-preconditioning,c2-transition-kernel,c3-nonlinear-transport}/tests/frozen_scores.json`
+- Density-only baselines (`start_density_only.py`) are intentionally left unfrozen pending separate density-only curve calibration.
