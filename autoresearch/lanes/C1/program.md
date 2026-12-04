@@ -4,13 +4,33 @@ Lane C1 changes one seam: how the sampler adapts its metric and step size. The s
 only this function (and optionally `requires`):
 
 ```python
-requires = ["grad"]            # or [] for density-only adaptation
+requires = ["grad"]            # or [], ["grad", "hvp"], ["hvp"]; see "The oracle" below
 
 def adapt_metric(oracle, budget, rng):
-    # oracle.dim, oracle.log_density(theta), oracle.log_density_gradient(theta)
+    # oracle.dim, oracle.log_density(theta), oracle.log_density_gradient(theta), oracle.hvp(theta, v),
+    # oracle.log_density_batch(thetas), oracle.log_density_gradient_batch(thetas)
     # budget.max_draws, budget.max_evaluations (the adaptation share), budget.max_seconds
     return metric_tuning, x0
 ```
+
+**The oracle** (rulings R-003 and R-005). Every method below is billed by the parent, from the
+first call:
+
+| call | returns | cost per call |
+|---|---|---|
+| `oracle.log_density(theta)` | `lp` | 1 |
+| `oracle.log_density_gradient(theta)` | `(lp, grad)`, `grad` of shape `(dim,)` | `r_grad` |
+| `oracle.hvp(theta, v)` | `(lp, H v)`, `H` the Hessian of the log density | `r_hvp` |
+| `oracle.log_density_batch(thetas)` | `lps` of shape `(B,)` | `B` |
+| `oracle.log_density_gradient_batch(thetas)` | `(lps, grads)` of shapes `(B,)`, `(B, dim)` | `B * r_grad` |
+
+- `requires` declares what you use: `[]` (density only), `["grad"]` (the default), `["grad", "hvp"]`
+  or `["hvp"]` (HVP without gradients). A call you did not declare raises a capability error.
+  `oracle.hess` is unpriced and always refused.
+- `thetas` is a finite `(B, dim)` array, `1 <= B <= 16384` and at most 1 MiB. A batch is
+  evaluated row by row, so it costs exactly what `B` scalar calls cost and gives bit-identical
+  values; it only saves round trips to the parent. When the budget runs out in the middle of a
+  batch, the call raises at that row and the rows before it stay billed.
 
 `metric_tuning` is one of:
 
@@ -38,7 +58,7 @@ unconstrained space. Defining `approximate`, `adapt`, `transition`, `init_kernel
    counter, with Track O's budget-safe schedule (no draw is padded and no trajectory is cut).
 
 The draws are scored exactly like Track O's: the same real-posterior panel, the same functionals
-and the same data-dependent 3-family SBC.
+and the same data-dependent 5-family SBC.
 
 ## Starting code
 
@@ -65,10 +85,12 @@ verdict).
 runs the same diagnostic with your choice of models and replicates.
 
 `eval` runs the official panel of `autoresearch/real_gate.json` (blr, eight_schools_noncentered,
-gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each), fresh-data SBC
+gp_regr, garch11 and low_dim_gauss_mix required at 12 replicates; eight_schools_centered,
+lotka_volterra and lsat_model reported at 2 diagnostic replicates), fresh-data SBC
 and the paired comparison with this lane's `start.py` on the same panel. Only outcome `passed`
 has a speed-up: every required model passed the 0.1-SD bench gate at this budget, SBC passed
-and no required model is under 0.5x of the starting code. A gain under 20% is noise. `--models`,
+and no required model breaks the two-part 0.5x class floor. Frontier promotion requires at least
+1.20x speed-up and a paired 95% lower CI bound `ci_low > 1.0`. `--models`,
 `--reps` and `--seed` make a run exploratory: never kept, no speed-up. The speed-up `eval`
 prints is your claim; an independent verifier (`apin autoresearch verify-next`) posts the
 official `verified_speedup`. See `auto-research.md` for the whole loop.

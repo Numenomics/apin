@@ -369,3 +369,51 @@ def test_reward_json_carries_the_outcome_code_and_the_partial_flag(tmp_path):
     rj = json.loads((tmp_path / "reward.json").read_text())
     assert mod.V2_OUTCOME_CODES[rj["outcome_code"] - 1] == "no_gain" and rj["partial"] == 1
     assert tuple(verify.OUTCOMES) == mod.V2_OUTCOME_CODES
+
+
+def test_harbor_classify_enforces_paired_ci_low_above_one(monkeypatch):
+    import importlib.util
+    from harness import v2_eval, v2_panel
+    from tests.v2_fakes import bind_everything, fake_report
+
+    spec = importlib.util.spec_from_file_location("apin_harbor_verify_ci", ROOT / "harbor" / "verify.py")
+    verify = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify)
+    bind_everything(monkeypatch)
+
+    panel = v2_panel.PanelSpec("v2-test", 7, required_models=("blr",), reported_models=(), reps=6)
+    start = fake_report("O", panel, 100.0, sha="start")
+    front = fake_report("O", panel, 80.0, sha="front")
+    cand = fake_report("O", panel, 50.0, sha="cand")
+
+    def _cmp(speedup: float, ci_low: float | None) -> v2_eval.PairedComparison:
+        return v2_eval.PairedComparison(
+            outcome="passed", reason="", raw_speedup=speedup, effective_speedup=speedup,
+            wall_speedup=1.0, per_model_ratio={"blr": speedup}, per_model_wall_ratio={"blr": 1.0},
+            floor_violated=[], class_floor=0.5, ci_low=ci_low, ci_high=speedup + 0.5, n_boot=1000,
+            promotes=bool(ci_low and ci_low > 1.0), baseline_outcome="passed",
+            candidate_outcome="passed", sbc_ok=True,
+        )
+
+    # 1. >= 1.20x vs start with ci_low <= 1.0 -> no_gain (not improved / solved).
+    monkeypatch.setattr(v2_eval, "compare_paired_reports", lambda base, c: _cmp(1.35, 0.98))
+    dens_same = {"start": {"report": start}, "reference": {"report": start}, "frontier": {"report": start}}
+    assert verify.classify(cand, dens_same)["outcome"] == "no_gain"
+
+    monkeypatch.setattr(v2_eval, "compare_paired_reports", lambda base, c: _cmp(1.35, None))
+    assert verify.classify(cand, dens_same)["outcome"] == "no_gain"
+
+    # 2. >= 1.20x vs start with ci_low > 1.0 (frontier == start) -> solved.
+    monkeypatch.setattr(v2_eval, "compare_paired_reports", lambda base, c: _cmp(1.35, 1.05))
+    assert verify.classify(cand, dens_same)["outcome"] == "solved"
+
+    # 3. Separate frontier: beats start with ci_low > 1.0, beats frontier point >= 1.20x,
+    #    but frontier ci_low <= 1.0 -> improved, not solved; with frontier ci_low > 1.0 -> solved.
+    dens_sep = {"start": {"report": start}, "reference": {"report": start}, "frontier": {"report": front}}
+    monkeypatch.setattr(v2_eval, "compare_paired_reports",
+                        lambda base, c: _cmp(2.0, 1.4) if base is start else _cmp(1.25, 0.99))
+    assert verify.classify(cand, dens_sep)["outcome"] == "improved"
+
+    monkeypatch.setattr(v2_eval, "compare_paired_reports",
+                        lambda base, c: _cmp(2.0, 1.4) if base is start else _cmp(1.25, 1.02))
+    assert verify.classify(cand, dens_sep)["outcome"] == "solved"

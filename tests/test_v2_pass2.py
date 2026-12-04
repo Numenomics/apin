@@ -121,9 +121,9 @@ def test_zero_empirical_variance_is_handled_without_nan():
 
 def test_shared_reference_mcse_does_not_shrink_with_more_replicates():
     for r in (3, 30, 300):
-        g = _gate(np.zeros((r, 1)), mcse=0.04)
-        # 2.576 * 0.04 = 0.103 >= 0.1 at every R: the reference's own error never averages away
-        assert g.worst_upper == pytest.approx(float(v2_eval.norm.ppf(0.995)) * 0.04)
+        g = _gate(np.zeros((r, 1)), mcse=0.055)
+        # 1.96 * 0.055 = 0.1078 >= 0.1 at every R: the reference's own error never averages away
+        assert g.worst_upper == pytest.approx(float(v2_eval.norm.ppf(1.0 - v2_eval.ALPHA_RIGHT)) * 0.055)
         assert g.status == "unproven"
 
 
@@ -321,7 +321,9 @@ def test_speedup_is_the_geometric_mean_of_ess_per_cost_ratios():
     import hashlib
 
     base.source_sha256 = hashlib.sha256((ROOT / "autoresearch" / "lanes" / "O" / "start.py").read_bytes()).hexdigest()
-    assert v2_eval.compare_paired_reports(base, cand, n_boot=0).promotes
+    # Promotion requires finite paired bootstrap ci_low > 1.0, so n_boot=0 never promotes.
+    assert not v2_eval.compare_paired_reports(base, cand, n_boot=0).promotes
+    assert v2_eval.compare_paired_reports(base, cand, n_boot=200).promotes
     # Incomplete or mismatched SBC evidence must never promote:
     for bad in (
         dict(full_sbc, source_sha256="other"),
@@ -332,7 +334,7 @@ def test_speedup_is_the_geometric_mean_of_ess_per_cost_ratios():
         dict(full_sbc, families={"correlated_logistic": full_sbc["families"]["correlated_logistic"]}),
     ):
         cand.sbc = bad
-        assert not v2_eval.compare_paired_reports(base, cand, n_boot=0).promotes
+        assert not v2_eval.compare_paired_reports(base, cand, n_boot=200).promotes
     assert cmp.ci_low == pytest.approx(cmp.raw_speedup) and cmp.ci_high == pytest.approx(cmp.raw_speedup)
 
 
@@ -500,8 +502,71 @@ def test_isolated_gated_run_and_paired_comparison_on_a_synthetic_target(tmp_path
     assert ex.ess_eff is not None and ex.ess_eff_per_cost == pytest.approx(ex.ess_eff / 2.0)
     cmp = v2_eval.compare_paired_reports(reports["exact"], reports["shifted"], n_boot=100)
     assert cmp.outcome == "failed_bias" and cmp.effective_speedup == 0.0
+    assert ex.per_replicate[0].oracle_roundtrips == 1
     with pytest.raises(ValueError, match="at least 3"):
         v2_eval.evaluate_target_o(tgt, _sub(tmp_path, EXACT, "e2.py"), plans=plans[:2], mode="gated")
+
+
+def test_stratified_quadrature_gate_and_two_part_floor_and_ci_promotion():
+    """v2-real-sbc-v3 rules: quadrature bound, Welch-Satterthwaite stratified df, two-part floor, ci_low > 1.0."""
+    import hashlib
+
+    # 1. Quadrature bound is strictly tighter than linear sum when both empirical SE and ref MCSE > 0.
+    e = np.array([[-0.03], [-0.03], [0.03], [0.03]] * 3)
+    strata = ["low", "high"] * 6
+    g = v2_eval.gate_decision(e, np.array([0.02]), np.array([False]), np.array([True]), ["f0"], strata=strata)
+    # Equal nonzero stratum variance with n_low = n_high = 6 -> Welch-Satterthwaite df = 10.
+    assert g.t_right == pytest.approx(float(v2_eval.student_t.ppf(1.0 - v2_eval.ALPHA_RIGHT, df=10.0)))
+    m, se_emp, df = v2_eval._stratified_mean_se(e, strata)
+    assert se_emp[0] > 0.0 and df[0] == pytest.approx(10.0)
+    expected_upper = float(np.abs(m[0]) + math.hypot(g.t_right * se_emp[0], g.z_right * 0.02))
+    assert g.worst_upper == pytest.approx(expected_upper)
+    assert g.worst_upper < float(np.abs(m[0]) + g.t_right * se_emp[0] + g.z_right * 0.02)
+    assert g.status == "passed_0.1sd_gate"
+
+    # 2. Two-part class floor: noisy r_m < 0.5 with model bootstrap CI upper >= 1.0 is NOT a floor violation.
+    # Build 12 replicates where candidate has 1 outlier replicate giving ratio < 0.5 overall, yet resamples
+    # without that outlier give ratio > 1.0 (so model_ci_high >= 1.0).
+    eb = np.full((12, 2), 0.02)
+    ec = np.full((12, 2), 0.02)
+    ec[0, 0] = 0.25  # 1/12 outlier raises cand MSE above 2x base MSE -> point ratio < 0.5, yet CI upper >= 1.0
+    base = _report({"a": eb, "b": eb}, cost={"a": 100.0, "b": 100.0})
+    cand = _report({"a": ec, "b": eb}, cost={"a": 100.0, "b": 20.0})
+    # Force statuses to passed so compare_paired_reports evaluates the floor rule directly.
+    for rep in (base, cand):
+        for t in rep.targets:
+            t.status = "passed_0.1sd_gate"
+    cmp_noisy = v2_eval.compare_paired_reports(base, cand, n_boot=1000)
+    assert cmp_noisy.per_model_ratio["a"] < 0.5
+    assert cmp_noisy.per_model_ci["a"][1] >= 1.0
+    assert not cmp_noisy.floor_violated and cmp_noisy.outcome == "passed"
+
+    # Consistent regression (r_m < 0.5 and model_ci_high < 1.0) DOES trigger floor_violation.
+    cand_bad = _report({"a": eb, "b": eb}, cost={"a": 250.0, "b": 10.0})
+    cmp_bad = v2_eval.compare_paired_reports(base, cand_bad, n_boot=500)
+    assert cmp_bad.per_model_ratio["a"] == pytest.approx(0.4)
+    assert cmp_bad.per_model_ci["a"][1] < 1.0
+    assert cmp_bad.floor_violated and cmp_bad.outcome == "floor_violation"
+
+    # 3. Promotion requires BOTH raw_speedup >= 1.20 AND finite ci_low > 1.0 (even when outcome == 'passed').
+    # Make cand 1.3x faster on average via a huge gain on one replicate of 'a', while half the replicates are slower.
+    eb2 = np.full((12, 2), 0.02)
+    ec2 = np.full((12, 2), 0.024)  # slightly worse on most reps
+    ec2[0, :] = 0.001
+    eb2[0, :] = 0.09  # huge base MSE on rep 0 -> point ratio > 1.3, but bootstrap resamples without rep 0 < 1.0
+    base2 = _report({"a": eb2, "b": eb}, cost={"a": 100.0, "b": 100.0})
+    cand2 = _report({"a": ec2, "b": eb}, cost={"a": 100.0, "b": 100.0})
+    for rep in (base2, cand2):
+        for t in rep.targets:
+            t.status = "passed_0.1sd_gate"
+    base2.source_sha256 = hashlib.sha256((ROOT / "autoresearch" / "lanes" / "O" / "start.py").read_bytes()).hexdigest()
+    cand2.source_sha256 = "abc"
+    cand2.sbc = _complete_sbc_dict("abc", "v2-test", 5, cand2.panel["sbc_datasets_per_family"])
+    cmp_uncertain = v2_eval.compare_paired_reports(base2, cand2, n_boot=1000)
+    assert cmp_uncertain.outcome == "passed"
+    assert cmp_uncertain.raw_speedup >= 1.2
+    assert cmp_uncertain.ci_low is not None and cmp_uncertain.ci_low <= 1.0
+    assert not cmp_uncertain.promotes and "not promotable" in cmp_uncertain.reason
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +691,7 @@ def test_controls_are_self_contained():
 
 
 @pytest.mark.slow
-def test_stan_nuts_passes_three_family_sbc():
+def test_stan_nuts_passes_five_family_sbc():
     rep = v2_sbc.run_sbc(O_START, n_per_family=12)
     assert rep.passed, rep.reason
     assert set(rep.families) == set(v2_sbc.FAMILIES)

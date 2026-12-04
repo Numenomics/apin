@@ -139,13 +139,14 @@ const STEP_BASE = 1.0;
 /**
  * The v2 release: the real-posterior gate a frontier step must have passed, the lanes and the
  * release-owned yardstick. `id`, `requiredModels` (`required` is its length), `algoLanes` and
- * `yardstick` must equal autoresearch/real_gate.json, and migration 0007 inlines them in
- * idx_nodes_eligible, its triggers and its BACKFILL block. A trial is a step only when an
+ * `yardstick` must equal autoresearch/real_gate.json, and the latest release migration (0008 for
+ * v2-real-sbc-v2; 0007 for v2-real-sbc-v1) inlines them in idx_nodes_eligible, its triggers and
+ * its BACKFILL block. A trial is a step only when an
  * independent verifier (or a maintainer) posted a verdict under this id on which every required
  * model passed (real_gate = id, real_stan_total = real_stan_passed = required, and
  * real_models_passed is exactly `requiredModels`), fresh-data SBC passed and, on C2, the
  * invariance gate passed. To bump the release, change it here, in real_gate.json and in a new
- * migration together (see 0007's header). `maxModels` bounds the real_stan_* counts.
+ * migration together (see 0007's header; 0008 is the worked example). `maxModels` bounds the real_stan_* counts.
  *   * algoLanes: the posterior-frontier lanes. Each has the active yardstick `yardstick`, set by
  *     the release, so its very first source-bearing trial can be leased by a verifier.
  *   * allLanes: the lanes that take new trials from contributors. S (engine and rewind) is never
@@ -153,14 +154,14 @@ const STEP_BASE = 1.0;
  *   * retiredLanes: the v1 lanes. Their trials stay as history; they never step and are never leased.
  */
 export const REAL_GATE = {
-  id: "v2-real-sbc-v1",
-  required: 4,
-  requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11"],
+  id: "v2-real-sbc-v3",
+  required: 5,
+  requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"],
   maxModels: 20,
   algoLanes: ["O", "C1", "C2", "C3"],
   allLanes: ["O", "C1", "C2", "C3", "S"],
   retiredLanes: ["A0", "A1", "A2", "A3", "A4", "S2", "S3"],
-  yardstick: "v2-real-sbc-v1",
+  yardstick: "v2-real-sbc-v3",
   invarianceLanes: ["C2"],
 } as const;
 const REAL_GATE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -223,6 +224,7 @@ export interface NodeRow {
   updated_at?: string | null;
   claimed_speedup?: number | null;
   verified_speedup?: number | null;
+  verified_ci_low?: number | null;
   eval_digest?: string | null;
   panel_version?: string | null;
   sbc_passed?: number | null;
@@ -275,6 +277,8 @@ export interface NodeRecord {
    * maintainer) measured it. Null until a verdict is posted.
    */
   verified_speedup: number | null;
+  /** Paired bootstrap 2.5th percentile of speed-up over Stan NUTS; > 1.0 required for a frontier step. */
+  verified_ci_low: number | null;
   /** The verifier's v2 release fingerprint (harness/v2_fingerprint.py). */
   eval_digest: string | null;
   /** The verifier's panel (PanelSpec.panel_version). */
@@ -855,6 +859,7 @@ function deserializeNode(row: NodeRow): NodeRecord {
     has_source: Boolean(row.source_sha),
     claimed_speedup: toFiniteNumber(row.claimed_speedup),
     verified_speedup: toFiniteNumber(row.verified_speedup),
+    verified_ci_low: toFiniteNumber(row.verified_ci_low),
     eval_digest: row.eval_digest ?? null,
     panel_version: row.panel_version ?? null,
     sbc_passed: toFiniteInt(row.sbc_passed),
@@ -889,7 +894,8 @@ const sqlIn = (xs: readonly string[]) => `(${sqlList(xs)})`;
  * replicated), not retracted or disputed, with a verdict under the current gate on which every
  * required model passed, fresh-data SBC passed and, on C2, invariance passed. `t` is a table alias
  * with its dot, or "" for the bare table. Must equal, term for term, the condition of
- * idx_nodes_eligible, the nodes_steps_dirty triggers and the BACKFILL block of migration 0007, or
+ * idx_nodes_eligible, the nodes_steps_dirty triggers and the BACKFILL block of the latest release
+ * migration (0008), or
  * the INDEXED BY clauses below fail.
  */
 /** The release's required models as the Worker stores a full pass: sorted JSON, no spaces. */
@@ -898,6 +904,7 @@ const sqlStepEligible = (t = "") =>
   `(${t}lane IN ${sqlIn(REAL_GATE.algoLanes)} AND ${t}yardstick = '${REAL_GATE.yardstick}'
     AND ${t}state NOT IN ${sqlIn(FRONTIER_EXCLUDED_STATES)} AND (${t}verified = 1 OR ${t}state = 'replicated')
     AND ${t}verified_speedup IS NOT NULL AND ${t}verified_speedup > 0
+    AND ${t}verified_ci_low IS NOT NULL AND ${t}verified_ci_low > 1.0
     AND ${t}real_gate = '${REAL_GATE.id}' AND ${t}real_stan_total = ${REAL_GATE.required} AND ${t}real_stan_passed = ${REAL_GATE.required}
     AND ${t}eval_digest IS NOT NULL AND ${t}panel_version IS NOT NULL
     AND ${t}real_models_passed = '${CANONICAL_MODELS}' AND ${t}sbc_passed = 1 AND (${t}lane <> 'C2' OR ${t}invariance_passed = 1))`;
@@ -907,9 +914,11 @@ function stepEligibleRow(r: NodeRow): boolean {
   const lanes: readonly string[] = REAL_GATE.algoLanes;
   const state = r.state ?? (r.verified ? "verified" : "unverified");
   const v = toFiniteNumber(r.verified_speedup);
+  const ciLow = toFiniteNumber(r.verified_ci_low);
   return lanes.includes(r.lane) && r.yardstick === REAL_GATE.yardstick
     && !FRONTIER_EXCLUDED_STATES.includes(state) && (Number(r.verified) === 1 || state === "replicated")
     && v !== null && v > 0
+    && ciLow !== null && ciLow > 1.0
     && r.real_gate === REAL_GATE.id && Number(r.real_stan_total) === REAL_GATE.required
     && Number(r.real_stan_passed) === REAL_GATE.required
     && r.eval_digest != null && r.panel_version != null && r.real_models_passed === CANONICAL_MODELS
@@ -1052,7 +1061,7 @@ function stepSelfStmt(db: D1DatabaseLike, id: string): D1PreparedStatement {
 /**
  * Puts back each dirty lane's release yardstick (SQL_LANE_YARDSTICK) where it differs, and then
  * counts the lane's graded trials on it again (lane_stats.standard). Reads no row when no lane is
- * dirty. Must equal the first recompute statement of migration 0007's BACKFILL block.
+ * dirty. Must equal the first recompute statement of the BACKFILL block of migrations 0007 and 0008.
  */
 const SQL_SETTLE_YARDSTICK = `UPDATE lane_stats SET yardstick = r.yardstick,
   standard = (SELECT COUNT(*) FROM nodes AS g INDEXED BY idx_nodes_lane_graded WHERE g.lane = r.lane AND g.yardstick = r.yardstick)
@@ -1066,7 +1075,7 @@ WHERE lane_stats.lane = r.lane AND lane_stats.yardstick IS NOT r.yardstick`;
  * first step-eligible trial after it whose verified_speedup clears the bar. It reads
  * idx_nodes_eligible forward from the step, so the searches together read each step-eligible
  * trial of the lane about once. A marked trial the walk skipped is cleared. Reads no row when no
- * lane is dirty. Must equal the second recompute statement of migration 0007's BACKFILL block.
+ * lane is dirty. Must equal the second recompute statement of the BACKFILL block of migrations 0007 and 0008.
  */
 const SQL_SETTLE_STEPS = `UPDATE nodes SET frontier_step = 1 - frontier_step WHERE id IN (
   WITH RECURSIVE walk(lane, created_at, id, bar) AS (
@@ -1390,7 +1399,7 @@ const NODE_DATA_COLUMNS = [
  * and a new source, a lane change, a needs-replication flag or a purge clears all of it.
  */
 const VERDICT_COLUMNS = [
-  "verified_speedup", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
+  "verified_speedup", "verified_ci_low", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
   "real_gate", "real_stan_passed", "real_stan_total", "real_models_passed", "real_ess_per_cost",
 ] as const;
 type VerdictColumn = (typeof VERDICT_COLUMNS)[number];
@@ -1424,9 +1433,11 @@ function parseVerdict(payload: Args, complete: boolean): { fields: Partial<Recor
   const badGate = (detail: string) => out(400, { error: "invalid_real_gate", detail });
   const fields: Partial<Record<VerdictColumn, unknown>> = {};
   for (const c of VERDICT_COLUMNS) if (payload[c] !== undefined) fields[c] = payload[c];
-  const v = fields.verified_speedup;
-  if (v !== undefined && v !== null && !(typeof v === "number" && Number.isFinite(v) && v > 0)) {
-    return bad("verified_speedup must be a number above 0, or null");
+  for (const c of ["verified_speedup", "verified_ci_low"] as const) {
+    const v = fields[c];
+    if (v !== undefined && v !== null && !(typeof v === "number" && Number.isFinite(v) && v > 0)) {
+      return bad(`${c} must be a number above 0, or null`);
+    }
   }
   for (const c of ["eval_digest", "panel_version"] as const) {
     const x = fields[c];
@@ -3698,6 +3709,7 @@ const MCP_TOOLS: McpTool[] = [
         node_id: str, lease_token: str, passed: { type: "boolean" }, metrics: { type: "object" }, note: str,
         source_sha256: { type: "string", description: "SHA-256 of the source you measured; the result is refused if the trial has another." },
         verified_speedup: { type: "number", exclusiveMinimum: 0, description: "Measured efficiency over Stan NUTS (1.0): the official score." },
+        verified_ci_low: { type: "number", exclusiveMinimum: 0, description: "Paired bootstrap 2.5th percentile of speed-up over Stan NUTS (> 1.0 required for a frontier step)." },
         eval_digest: { type: "string", description: "Your v2 release fingerprint (harness/v2_fingerprint.py)." },
         panel_version: { type: "string", description: "The panel you ran (PanelSpec.panel_version)." },
         sbc_passed: { type: "boolean", description: "Fresh-data SBC verdict." },

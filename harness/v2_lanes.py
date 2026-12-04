@@ -17,7 +17,9 @@
         init_kernel(warmup_state, rng) -> (kernel_tuning, chain0, betas, aux_spec)   (no oracle)
         transition(tuning, chain, oracle, rng) -> next chain
       The parent runs Stan's windowed warmup itself (billed on the replicate's Counter) and hands
-      init_kernel the result. Every cold walker (beta == 1) must start exactly at
+      init_kernel the result. For a density-only kernel (requires = [], read from the worker's
+      handshake before any oracle call) it runs parent_density_warmup instead, on a Counter that
+      refuses gradients, so the whole run (warmup, steps, replay, invariance gate) makes none. Every cold walker (beta == 1) must start exactly at
       warmup_state["x0"]. The parent then drives each transition over a parent-observed step
       boundary (one TAG_CMD_C2_STEP per step), checks every returned position's provenance,
       finiteness and aux, checks the kernel tuning's digest never changes, and finally replays
@@ -150,9 +152,10 @@ class _Run:
         self.deadline = time.monotonic() + float(budget.max_seconds)
         self.t0 = time.perf_counter()
         self.counter: Counter | None = None
-        self.requires: list[str] = []
+        self.requires: list[str] | None = None  # the worker's declared `requires`, once its handshake ran
         self.confinement: dict = {}
         self.diag: dict = {}
+        self.oracle_roundtrips: int = 0
 
     def new_counter(self, max_evaluations: int, caps: set[str]) -> Counter:
         remaining = self.deadline - time.monotonic()
@@ -180,8 +183,9 @@ class _Run:
         return v2_ipc.IsolatedApproxResult(
             draws=draws, weights=weights, log_weights=None, density_evals=c.density, gradient_evals=c.gradient,
             hvp_evals=c.hvp_calls, hess_evals=c.hess_calls, cost=float(cost), eval_s=float(c.eval_s),
-            candidate_wall_s=float(wall), overhead_ratio=float(overhead), requires=list(self.requires),
-            confinement=dict(self.confinement), lane=self.lane, diagnostics=self.diag)
+            candidate_wall_s=float(wall), overhead_ratio=float(overhead), requires=list(self.requires or []),
+            confinement=dict(self.confinement), lane=self.lane, diagnostics=self.diag,
+            oracle_roundtrips=int(self.oracle_roundtrips))
 
     def annotate(self, exc: BaseException) -> None:
         try:
@@ -189,7 +193,7 @@ class _Run:
                 "density_evals": self.counter.density if self.counter else 0,
                 "gradient_evals": self.counter.gradient if self.counter else 0,
                 "candidate_wall_s": time.perf_counter() - self.t0,
-                "lane": self.lane, "diagnostics": dict(self.diag),
+                "lane": self.lane, "diagnostics": dict(self.diag), "requires": None if self.requires is None else list(self.requires),
             }
         except Exception:
             pass
@@ -212,6 +216,7 @@ def _adapt_in_worker(run: _Run, mode: str, tag: int, sub: Path, seed: int, stric
         counter = run.new_counter(adapt_evals, s.caps)
         wb = v2_ipc.WorkerBudget(run.max_draws, adapt_evals, float(run.budget.max_seconds))
         tree = s.request_tree(tag, v2_ipc.encode_approximate_command(wb, seed), oracle=counter)
+        run.oracle_roundtrips += s.oracle_roundtrips
     run.check_live("adaptation")
     if not (isinstance(tree, dict) and set(tree) == {"tuning", "start"}):
         raise ContractError("adaptation reply must be {'tuning', 'start'}")
@@ -416,10 +421,23 @@ def verify_c3_draws(target: Any, sub: Path, dim: int, tuning: dict, thetas: np.n
 # C2: transition kernel
 # ---------------------------------------------------------------------------
 
+def _has_lane_kind(spec: Any) -> bool:
+    """Whether a (raw or normalized) aux_spec uses a lane-level law anywhere, including inside `product`."""
+    if isinstance(spec, str):
+        return spec in LANE_AUX_KINDS
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("kind") in LANE_AUX_KINDS:
+        return True
+    return spec.get("kind") == "product" and isinstance(spec.get("parts"), list) and any(
+        _has_lane_kind(p) for p in spec["parts"])
+
+
 def normalize_c2_aux_spec(raw: Any, dim: int) -> dict:
     """`aux_spec` of a C2 kernel: "none", "standard_normal", "unit_sphere", "rademacher",
     "uniform_01", or a dict in the harness vocabulary (logdensity.ALLOWED_AUX_KINDS: none, normal,
-    unit_sphere, uniform_discrete, product), validated against `dim`."""
+    unit_sphere, uniform_discrete, product), validated against `dim`. A `product`'s parts may use
+    the same shorthands and the lane-level laws (rademacher, uniform_01), at any depth."""
     if isinstance(raw, str):
         if raw not in AUX_SHORTHANDS:
             raise ContractError(f"unknown aux_spec {raw!r}; use one of {sorted(AUX_SHORTHANDS)} or a dict")
@@ -428,6 +446,10 @@ def normalize_c2_aux_spec(raw: Any, dim: int) -> dict:
         if set(raw) != {"kind"}:
             raise ContractError(f"aux_spec {raw['kind']!r} takes no parameters")
         return {"kind": str(raw["kind"])}
+    if isinstance(raw, dict) and raw.get("kind") == "product" and _has_lane_kind(raw):
+        if set(raw) != {"kind", "parts"}:
+            raise ContractError("product aux_spec takes only 'parts'")
+        return {"kind": "product", "parts": [normalize_c2_aux_spec(p, dim) for p in raw["parts"]]}
     spec = logdensity.normalize_aux_spec(raw)
     logdensity.validate_aux_spec(spec, dim)
     return spec
@@ -435,8 +457,16 @@ def normalize_c2_aux_spec(raw: Any, dim: int) -> dict:
 
 def validate_c2_aux(spec: dict, aux: Any, walkers: int, dim: int, is_1d: bool) -> None:
     """logdensity.validate_aux, plus the lane-level laws: a finite float array shaped like the
-    position, all +-1 (rademacher) or all strictly inside (0, 1) (uniform_01)."""
+    position, all +-1 (rademacher) or all strictly inside (0, 1) (uniform_01). A `product` that
+    holds a lane-level law is checked part by part."""
     kind = spec["kind"]
+    if kind == "product" and _has_lane_kind(spec):
+        parts = spec["parts"]
+        if not isinstance(aux, (list, tuple)) or len(aux) != len(parts):
+            raise ContractError(f"product aux must have {len(parts)} elements")
+        for sub_spec, sub_aux in zip(parts, aux):
+            validate_c2_aux(sub_spec, sub_aux, walkers, dim, is_1d)
+        return
     if kind not in LANE_AUX_KINDS:
         logdensity.validate_aux(spec, aux, walkers, dim, is_1d)
         return
@@ -454,23 +484,31 @@ def validate_c2_aux(spec: dict, aux: Any, walkers: int, dim: int, is_1d: bool) -
 
 
 def _gate_aux_spec(spec: dict) -> dict:
-    return {"kind": "normal"} if spec["kind"] in LANE_AUX_KINDS else spec
+    """The law the gate sees: each lane-level law (at any depth of a product) as a standard normal."""
+    if spec["kind"] in LANE_AUX_KINDS:
+        return {"kind": "normal"}
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        return {"kind": "product", "parts": [_gate_aux_spec(p) for p in spec["parts"]]}
+    return spec
 
 
 def _aux_to_kernel(spec: dict, z: Any) -> Any:
-    """The gate's normal z -> the kernel's aux (identity for harness-vocabulary laws)."""
+    """The gate's normal z -> the kernel's aux (identity for harness-vocabulary laws), part by
+    part inside a product."""
     from scipy.special import ndtr
 
     if spec["kind"] == "uniform_01":
         return ndtr(np.clip(np.asarray(z, dtype=np.float64), -8.0, 8.0))
     if spec["kind"] == "rademacher":
         return np.where(np.asarray(z, dtype=np.float64) >= 0.0, 1.0, -1.0)
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        return tuple(_aux_to_kernel(p, zi) for p, zi in zip(spec["parts"], z))
     return z
 
 
 def _aux_from_kernel(spec: dict, aux: Any, z_in: Any, rng: np.random.Generator | None = None) -> Any:
     """The kernel's aux -> the gate's normal z. rademacher reuses |z_in| (a fresh half-normal from
-    `rng` when there is no z_in yet, at init)."""
+    `rng` when there is no z_in yet, at init). A product maps each part with its own z_in part."""
     from scipy.special import ndtri
 
     if spec["kind"] == "uniform_01":
@@ -479,6 +517,9 @@ def _aux_from_kernel(spec: dict, aux: Any, z_in: Any, rng: np.random.Generator |
         s = np.asarray(aux, dtype=np.float64)
         mag = np.abs(np.asarray(z_in, dtype=np.float64)) if z_in is not None else np.abs(rng.standard_normal(s.shape))
         return s * mag
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        zs = z_in if z_in is not None else [None] * len(spec["parts"])
+        return tuple(_aux_from_kernel(p, a, zi, rng) for p, a, zi in zip(spec["parts"], aux, zs))
     return aux
 
 
@@ -491,6 +532,8 @@ def parent_aux(spec: dict, walkers: int, dim: int, is_1d: bool, rng: np.random.G
     if spec["kind"] in LANE_AUX_KINDS:
         shape = (dim,) if is_1d else (walkers, dim)
         return _aux_to_kernel(spec, rng.standard_normal(shape))
+    if spec["kind"] == "product" and _has_lane_kind(spec):
+        return tuple(parent_aux(p, walkers, dim, is_1d, rng) for p in spec["parts"])
     return invariance.sample_aux(spec, walkers, dim, is_1d, rng)
 
 
@@ -523,6 +566,106 @@ def parent_warmup(oracle: Any, *, num_warmup: int, warmup_limit: int, rng: np.ra
     meter = stan_warmup._Meter(oracle, warmup_limit)
     return stan_warmup.stan_warmup(meter, rng, num_warmup=max(1, int(num_warmup)), warmup_limit=int(warmup_limit),
                                    max_init=max_init, max_eps=max_eps)
+
+
+# Density-only warmup (requires = []): adaptive random-walk Metropolis on the log density alone.
+DENSITY_WARMUP_TARGET_ACCEPT = 0.234  # Roberts-Gelman-Gilks optimal RWM acceptance (0.44 in one dimension)
+DENSITY_WARMUP_TARGET_ACCEPT_1D = 0.44
+DENSITY_LOG_EPS_MIN, DENSITY_LOG_EPS_MAX = math.log(1e-8), math.log(1e3)  # keeps exp(log eps) finite
+
+
+def _rwm_scale0(dim: int) -> float:
+    return 2.38 / math.sqrt(max(1, int(dim)))
+
+
+def parent_density_warmup(oracle: Any, *, warmup_limit: int, rng: np.random.Generator) -> dict:
+    """The parent's warmup for a density-only C2 kernel: it calls only `oracle.log_density`.
+
+    Stan's random initialization (uniform(-2, 2), the last try the origin, at most
+    min(20, warmup_limit // 10) tries), then adaptive random-walk Metropolis with proposal
+    x + eps * sqrt(inv_m) * z, z ~ N(0, I), for every evaluation left in `warmup_limit` (one
+    evaluation per iteration). The diagonal `inv_m` uses Stan's windowed variance schedule and
+    regularization (stan_warmup._VarAdaptation) over those iterations; `eps` is tuned by Nesterov
+    dual averaging (Stan's gamma, kappa, t0) toward acceptance 0.234 (0.44 in one dimension) and
+    restarts at 2.38 / sqrt(dim) whenever a window closes. In the returned warmup summary `eps`
+    is that random-walk scale in units of sqrt(inv_m), not a leapfrog step size.
+
+    Returns the same keys as stan_warmup.stan_warmup (`g` is None), so warmup_state_from builds
+    the same warmup_state dict. Never makes more than `warmup_limit` evaluations."""
+    dim = int(oracle.dim)
+    limit = int(warmup_limit)
+    used = 0
+
+    def logp(x: np.ndarray) -> float:
+        nonlocal used
+        if used >= limit:
+            raise stan_warmup.BudgetPlanError(f"planned past {limit} evaluations")
+        used += 1
+        lp = float(oracle.log_density(x))
+        return lp if not math.isnan(lp) else -math.inf
+
+    max_init = min(stan_warmup.MAX_INIT_EVALS, max(1, limit // 10))
+    q = lp = None
+    n_random = max_init - 1 if max_init >= 2 else max_init
+    for _ in range(n_random):
+        x = rng.uniform(-stan_warmup.INIT_RADIUS, stan_warmup.INIT_RADIUS, size=dim)
+        v = logp(x)
+        if math.isfinite(v):
+            q, lp = x, v
+            break
+    if q is None and max_init >= 2:
+        x = np.zeros(dim, dtype=np.float64)
+        v = logp(x)
+        if math.isfinite(v):
+            q, lp = x, v
+    if q is None:
+        raise ValueError(f"no finite initial point in {max_init} evaluations")
+    init_calls = used
+    n_iter = max(0, limit - used)
+    target = DENSITY_WARMUP_TARGET_ACCEPT_1D if dim == 1 else DENSITY_WARMUP_TARGET_ACCEPT
+    var = stan_warmup._VarAdaptation(dim, n_iter)
+    inv_m = np.ones(dim, dtype=np.float64)
+    eps = _rwm_scale0(dim)
+    mu, count, s_bar, x_bar = math.log(eps), 0.0, 0.0, 0.0
+    for _ in range(n_iter):
+        y = q + eps * np.sqrt(inv_m) * rng.standard_normal(dim)
+        lpy = logp(y)
+        log_a = lpy - lp if math.isfinite(lpy) else -math.inf
+        accept_stat = 1.0 if log_a >= 0.0 else math.exp(log_a)
+        if rng.uniform() < accept_stat:
+            q, lp = y, lpy
+        # Nesterov dual averaging of log(eps) toward `target` (stan_warmup._StepsizeAdaptation's rule).
+        count += 1.0
+        eta = 1.0 / (count + stan_warmup.T0)
+        s_bar = (1.0 - eta) * s_bar + eta * (target - accept_stat)
+        log_eps = min(DENSITY_LOG_EPS_MAX, max(DENSITY_LOG_EPS_MIN, mu - s_bar * math.sqrt(count) / stan_warmup.GAMMA))
+        x_eta = count ** (-stan_warmup.KAPPA)
+        x_bar = (1.0 - x_eta) * x_bar + x_eta * log_eps
+        eps = math.exp(log_eps)
+        new_var = var.learn(q)
+        if new_var is not None:
+            inv_m = np.asarray(new_var, dtype=np.float64)
+            eps = _rwm_scale0(dim)
+            mu, count, s_bar, x_bar = math.log(eps), 0.0, 0.0, 0.0
+    if count > 0:
+        eps = math.exp(x_bar)
+    if not (math.isfinite(eps) and eps > 0.0):
+        eps = _rwm_scale0(dim)
+    window_mean = getattr(var, "last_window_mean", None)
+    return {"q": np.asarray(q, dtype=np.float64), "lp": float(lp), "g": None, "inv_m": inv_m, "eps": float(eps),
+            "init_calls": init_calls, "warmup_calls": used, "warmup_iterations": n_iter,
+            "windows": list(var.windows),
+            "window_mean": None if window_mean is None else np.asarray(window_mean, dtype=np.float64)}
+
+
+def lane_warmup(oracle: Any, caps: set[str], *, num_warmup: int, warmup_limit: int,
+                rng: np.random.Generator) -> dict:
+    """The parent's C2 warmup for a worker that declared `caps`: Stan's windowed NUTS warmup
+    (parent_warmup) for a gradient kernel, parent_density_warmup (log density only) for a
+    density-only kernel (requires = [])."""
+    if "density_only" in caps:
+        return parent_density_warmup(oracle, warmup_limit=warmup_limit, rng=rng)
+    return parent_warmup(oracle, num_warmup=num_warmup, warmup_limit=warmup_limit, rng=rng)
 
 
 @dataclass
@@ -562,12 +705,21 @@ def validate_c2_init(reply: Any, x0: np.ndarray, dim: int) -> C2Init:
     return C2Init(reply["tuning"], sha, pos2d, aux, is_1d, betas, spec, cold)
 
 
+def oracle_caps(caps: set[str]) -> set[str]:
+    """The capabilities a parent-owned C2 Counter needs for a worker authorized with `caps`:
+    "density_only" (refusing gradients in warmup, steps and replay) and "hvp" (when declared)."""
+    return set(caps) & {"density_only", "hvp"}
+
+
 class _CapOracle:
-    """An oracle that refuses gradients when the kernel declared density-only."""
+    """What a C2 step worker reaches: the declared capabilities only. Refuses gradients when the
+    kernel declared density-only and HVPs it did not declare. Batches reach _serve_op as rows of
+    these scalar methods, so they are refused and counted exactly like scalar calls."""
 
     def __init__(self, oracle: Any, caps: set[str]):
         self._o = oracle
         self._density_only = "density_only" in caps
+        self._hvp = "hvp" in caps
 
     @property
     def exceeded(self) -> str:
@@ -580,6 +732,11 @@ class _CapOracle:
         if self._density_only:
             raise CapabilityError("this kernel declared requires = [] (density only)")
         return self._o.log_density_gradient(theta)
+
+    def hvp(self, theta, v):
+        if not self._hvp:
+            raise CapabilityError("oracle.hvp is disabled; this kernel did not declare \"hvp\" in requires")
+        return self._o.hvp(theta, v)
 
 
 @dataclass
@@ -626,30 +783,35 @@ def run_c2(target: Any, submission: Path | str, budget: Any, *, seed: int, cost_
     try:
         if run.max_draws < 2:
             raise _too_small("transitions")
-        counter = run.new_counter(run.max_evals, set())
-        # Trusted warmup in the parent, billed on the replicate's Counter.
-        w = parent_warmup(counter, num_warmup=run.max_draws, warmup_limit=adapt_share(run.max_evals),
-                          rng=_rng(seed, "C2", 0))
-        rem = run.max_evals - counter.total_calls
-        n_steps = min(run.max_draws, rem // C2_MIN_EVALS_PER_STEP)
-        if n_steps < C2_REPLAY_RANDOM_STEPS:
-            raise ValueError(f"budget too small to run at least {C2_REPLAY_RANDOM_STEPS} transitions "
-                             "(the replay check needs them)")
-        # The steps to replay are fixed now, from OS entropy the worker never sees, so a kernel cannot
-        # tell which steps will be checked; only those steps' requests and results are kept.
-        replay_rng, entropy = hidden_rng()
-        rand, window = replay_plan(n_steps, replay_rng)
-        keep = set(rand) | set(window)
-        run.diag["replay_entropy"] = entropy
-        ws = warmup_state_from(w, per_step=evals_per_step(rem, n_steps))
-        run.diag.update(warmup_evals=counter.total_calls, window_closed=ws["window_closed"], n_steps=n_steps,
-                        eps=ws["eps"], evals_per_step=ws["evals_per_step"])
-        init_payload = v2_ipc.encode_tree({"warmup_state": ws, "seed": int(seed)})
-        step_seeds = np.random.SeedSequence([int(seed) & 0xFFFFFFFFFFFFFFFF, 0xC2, 1]).generate_state(n_steps, np.uint64)
         records: dict[int, StepRecord] = {}
+        # The worker's handshake (INIT, DECLARE) comes first, before any oracle call: its declared
+        # `requires` picks the parent's warmup and the Counter's capabilities. A density-only kernel
+        # (requires = []) gets a density-only warmup on a Counter that refuses gradients.
         with _session(run, "c2", sub, strict_sandbox) as s:
             run.requires, run.confinement = list(s.requires), dict(s.confinement)
             caps = set(s.caps)
+            counter = run.new_counter(run.max_evals, oracle_caps(caps))
+            # Trusted warmup in the parent, billed on the replicate's Counter.
+            w = lane_warmup(counter, caps, num_warmup=run.max_draws, warmup_limit=adapt_share(run.max_evals),
+                            rng=_rng(seed, "C2", 0))
+            rem = run.max_evals - counter.total_calls
+            n_steps = min(run.max_draws, rem // C2_MIN_EVALS_PER_STEP)
+            if n_steps < C2_REPLAY_RANDOM_STEPS:
+                raise ValueError(f"budget too small to run at least {C2_REPLAY_RANDOM_STEPS} transitions "
+                                 "(the replay check needs them)")
+            # The steps to replay are fixed now, from OS entropy the worker never sees, so a kernel cannot
+            # tell which steps will be checked; only those steps' requests and results are kept.
+            replay_rng, entropy = hidden_rng()
+            rand, window = replay_plan(n_steps, replay_rng)
+            keep = set(rand) | set(window)
+            run.diag["replay_entropy"] = entropy
+            ws = warmup_state_from(w, per_step=evals_per_step(rem, n_steps))
+            run.diag.update(warmup_evals=counter.total_calls, window_closed=ws["window_closed"], n_steps=n_steps,
+                            eps=ws["eps"], evals_per_step=ws["evals_per_step"])
+            if "density_only" in caps:
+                run.diag["warmup_kind"] = "density_only"  # random-walk warmup; eps is its proposal scale
+            init_payload = v2_ipc.encode_tree({"warmup_state": ws, "seed": int(seed)})
+            step_seeds = np.random.SeedSequence([int(seed) & 0xFFFFFFFFFFFFFFFF, 0xC2, 1]).generate_state(n_steps, np.uint64)
             reply = s.request_tree(v2_ipc.TAG_CMD_C2_INIT, init_payload)  # no oracle: zero calls
             init = validate_c2_init(reply, ws["x0"], run.dim)
             init_bytes = v2_ipc.encode_tree(reply)
@@ -671,6 +833,7 @@ def run_c2(target: Any, submission: Path | str, budget: Any, *, seed: int, cost_
                     records[t] = StepRecord(payload, int(step_seeds[t]), result, counter.step_counts())
                 pos, aux = pos_next, aux_next
                 draws[t] = pos[init.cold[0]]
+            run.oracle_roundtrips += s.oracle_roundtrips
         run.diag.update(walkers=int(init.pos2d.shape[0]), aux_kind=init.aux_spec["kind"], tuning_sha=init.tuning_sha)
         result = run.finish(draws)
         if replay:
@@ -702,7 +865,8 @@ def replay_c2(target: Any, sub: Path, dim: int, init_payload: bytes, init_bytes:
     bytes) and the same per-step oracle call counts. ContractError on any difference."""
     t0 = time.perf_counter()
     rand, window = plan
-    counter = Counter(target, max_evaluations=2**62, max_seconds=seconds, capabilities=set())
+    # The replay Counter grants what the scored run's Counter granted (density_only and/or hvp).
+    counter = Counter(target, max_evaluations=2**62, max_seconds=seconds, capabilities=oracle_caps(caps))
     with v2_ipc.LaneSession("c2", sub, dim, deadline=time.monotonic() + seconds, strict_sandbox=strict_sandbox,
                             after_candidate=True) as r:
         reply = r.request_tree(v2_ipc.TAG_CMD_C2_INIT, init_payload)
@@ -745,23 +909,46 @@ INVARIANCE_SECONDS = 900.0
 INVARIANCE_PER_STEP = (64,)  # evals_per_step values the standalone gate runs (gated eval adds the scored ones)
 INVARIANCE_DEFAULTS = {"dim": 6, "n_chains": 48, "k_steps": 16, "adapt_draws": 150, "alpha": 0.001,
                        "warm_evals": 20_000}
-INVARIANCE_FAMILIES = ("gaussian_illcond", "funnel", "banana", "student_t")
+INVARIANCE_FAMILIES = ("gaussian_illcond", "funnel", "banana", "student_t", "mixture_crossable")
+INVARIANCE_STUDENT_T_NU = 3.0
+# Every family has exact draws from pi^beta for every beta in (0, 1] (tempered walkers included),
+# except student_t: independent t_nu coordinates make pi^beta integrable only when
+# beta (nu + 1) > 1 (beta > 1/4 at nu = 3). A kernel whose ladder goes below that on student_t gets a
+# `skipped` student_t entry (passed, no run) only when that ladder is the one it declared on
+# gaussian_illcond at the same evals_per_step; the other four families have no such exemption.
+# v2_eval.lane_gate_binds rechecks both conditions from the entries' recorded betas.
 
 
 def invariance_targets(seed: int, dim: int = 6) -> list:
     from . import shapes
 
-    ss = np.random.SeedSequence([int(seed), 0x1A5]).generate_state(4, np.uint32).tolist()
+    ss = np.random.SeedSequence([int(seed), 0x1A5]).generate_state(5, np.uint32).tolist()
     return [shapes.IllCondGaussian(dim, int(ss[0]), rotated=True, kappa=100.0),
             shapes.NealsFunnel(dim, int(ss[1])),
             shapes.Banana(dim, int(ss[2])),
-            shapes.StudentT(dim, int(ss[3]), nu=3.0)]
+            shapes.StudentT(dim, int(ss[3]), nu=INVARIANCE_STUDENT_T_NU),
+            shapes.GaussianMixture(dim, int(ss[4]), rotated=True, separation=3.0)]
+
+
+def improper_student_t_skip_ok(entry: dict, reference: dict | None) -> bool:
+    """Whether a `skipped` gate entry is the one legitimate skip: student_t, a recorded ladder with
+    some beta at which pi^beta is improper, and the same ladder as the gaussian_illcond entry
+    (`reference`) at the same evals_per_step."""
+    from . import shapes
+
+    betas = entry.get("betas")
+    if not (entry.get("target") == "student_t" and isinstance(betas, list) and betas
+            and all(isinstance(b, float) and 0.0 < b <= 1.0 for b in betas)):
+        return False
+    if all(shapes.student_t_tempered_proper(b, INVARIANCE_STUDENT_T_NU) for b in betas):
+        return False
+    return reference is None or reference.get("betas") == betas
 
 
 def gate_config(seed: int, per_step_values: tuple[int, ...] | list[int], *, targets: list[str] | None = None,
                 **over: Any) -> dict:
     """The configuration a C2 gate ran with; v2_eval.lane_gate_binds compares it with the one a
-    promotion needs (default settings, all four families, every scored evals_per_step)."""
+    promotion needs (default settings, all INVARIANCE_FAMILIES, every scored evals_per_step)."""
     cfg = dict(INVARIANCE_DEFAULTS, **over)
     return {"seed": int(seed), "per_step_values": sorted({int(v) for v in per_step_values}),
             "targets": list(targets if targets is not None else INVARIANCE_FAMILIES), **cfg}
@@ -786,11 +973,12 @@ class C2InvarianceReport:
 
 
 class _Tally:
-    """Counts the oracle calls one gate step makes (replay compares them)."""
+    """Counts the oracle calls one gate step makes, as [density, gradient, hvp, hess] like
+    Counter.step_counts() (replay compares them). A batch arrives as rows, one count each."""
 
     def __init__(self, oracle: Any):
         self._o = oracle
-        self.counts = [0, 0]
+        self.counts = [0, 0, 0, 0]
 
     @property
     def exceeded(self) -> str:
@@ -804,10 +992,15 @@ class _Tally:
         self.counts[1] += 1
         return self._o.log_density_gradient(theta)
 
+    def hvp(self, theta, v):
+        self.counts[2] += 1
+        return self._o.hvp(theta, v)
+
 
 class _GateKernel:
     """(adapt, transition) callables for harness/invariance.py that drive the confined C2 worker:
-    adapt runs the parent's Stan warmup and the worker's zero-oracle init_kernel; transition is
+    adapt runs the parent's warmup (lane_warmup: Stan's, or density-only for requires = []) and the
+    worker's zero-oracle init_kernel; transition is
     one parent-observed step (frozen tuning, aux law, lane aux adapter). Every step's request,
     reply and oracle call counts are recorded for the fresh-worker replay."""
 
@@ -820,7 +1013,7 @@ class _GateKernel:
     def adapt(self, oracle, budget, rng):
         if self.init is not None:
             raise ContractError("the gate initializes each kernel once")
-        w = parent_warmup(oracle, num_warmup=int(budget.draws), warmup_limit=self.warm_evals, rng=rng)
+        w = lane_warmup(oracle, set(self.s.caps), num_warmup=int(budget.draws), warmup_limit=self.warm_evals, rng=rng)
         ws = warmup_state_from(w, per_step=self.per_step)
         self.init_payload = v2_ipc.encode_tree({"warmup_state": ws, "seed": int(rng.integers(0, 2**63))})
         reply = self.s.request_tree(v2_ipc.TAG_CMD_C2_INIT, self.init_payload)
@@ -874,7 +1067,8 @@ def replay_gate_steps(gk: _GateKernel, target: Any, sub: Path, *, rng: np.random
         twin.init = gk.init
         for i in rand + window:
             rec = gk.steps[i]
-            tally = _Tally(Counter(target, max_evaluations=2**62, max_seconds=seconds, capabilities=set()))
+            tally = _Tally(Counter(target, max_evaluations=2**62, max_seconds=seconds,
+                                   capabilities=oracle_caps(r.caps)))
             reply = r.request_tree(v2_ipc.TAG_CMD_C2_STEP, rec.payload, oracle=_CapOracle(tally, r.caps),
                                    clear_seen=False)
             if twin._check(reply) != rec.result:
@@ -898,7 +1092,7 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
     SetupError (this host) propagates."""
     import hashlib
 
-    from . import invariance
+    from . import invariance, shapes
     from .v2_eval import SYNTHETIC_COST_WEIGHTS
 
     sub = _preflight(submission, SYNTHETIC_COST_WEIGHTS, strict_sandbox)
@@ -913,15 +1107,20 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
                                                 adapt_draws=int(adapt_draws), alpha=float(alpha)))
     failures = []
     for per_step in values:
+        reference: dict | None = None  # the gaussian_illcond entry at this evals_per_step
         for k, tgt in enumerate(tgts):
             entry: dict = {"target": tgt.family, "rotated": tgt.rotated, "evals_per_step": per_step}
+            gk = None
             try:
                 with v2_ipc.LaneSession("c2", sub, tgt.dim, deadline=time.monotonic() + INVARIANCE_SECONDS,
                                         strict_sandbox=strict_sandbox) as s:
                     gk = _GateKernel(s, tgt.dim, INVARIANCE_DEFAULTS["warm_evals"], per_step)
+                    # A density-only kernel runs on Counters that refuse gradients (warmup included);
+                    # an HVP kernel gets "hvp" on the Counter as well.
                     res = invariance.check_target_invariance(tgt, (gk.adapt, gk.transition), seed=int(seed) + 7919 * k,
                                                              n_chains=n_chains, k_steps=k_steps,
-                                                             adapt_draws=adapt_draws, alpha=alpha)
+                                                             adapt_draws=adapt_draws, alpha=alpha,
+                                                             capabilities=oracle_caps(s.caps))
                 entry.update(passed=res.passed, invariance_ok=res.invariance_ok, aux_ok=res.aux_ok,
                              rank_ok=res.rank_ok, mixing_ok=res.mixing_ok, max_z=res.max_z,
                              z_threshold=res.z_threshold, mean_movement_sd=res.mean_movement_sd, reason=res.reason)
@@ -932,9 +1131,21 @@ def check_c2_invariance(submission: Path | str, *, seed: int = 20261202, dim: in
                                                         strict_sandbox=strict_sandbox)
             except SetupError:
                 raise
+            except shapes.ImproperTemperedTarget as exc:
+                # Raised only by the parent's own exact_tempered_draws, for betas it validated.
+                entry["betas"] = [float(b) for b in gk.init.betas] if gk is not None and gk.init is not None else None
+                if improper_student_t_skip_ok(entry, reference):
+                    entry.update(passed=True, skipped=True, reason=f"skipped: {exc}")
+                else:
+                    entry.update(passed=False, reason=f"{type(exc).__name__}: {exc} (a skip needs student_t and the "
+                                 "ladder declared on gaussian_illcond)", replay={"passed": False})
             except Exception as exc:
                 entry.update(passed=False, reason=f"{type(exc).__name__}: {exc}",
                              replay=entry.get("replay") or {"passed": False})
+            if "betas" not in entry and gk is not None and gk.init is not None:
+                entry["betas"] = [float(b) for b in gk.init.betas]
+            if tgt.family == "gaussian_illcond" and reference is None:
+                reference = entry
             rep.targets.append(entry)
             if not entry["passed"]:
                 failures.append(f"{tgt.family} (evals_per_step={per_step}): {entry['reason']}")

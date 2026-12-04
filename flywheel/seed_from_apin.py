@@ -2,8 +2,8 @@
 """Seed apin Flywheel D1 SQL (`flywheel/seed.sql`) from local autoresearch ledgers and
 real-Stan score CSVs.
 
-With --backfill-sql PATH it writes only the flag backfill of migration 0007 to PATH, to
-recompute the frontier step flags of a database (README.md, "Frontier steps").
+With --backfill-sql PATH it writes only the flag backfill of the latest release migration (0008) to
+PATH, to recompute the frontier step flags of a database (README.md, "Frontier steps").
 """
 
 from __future__ import annotations
@@ -18,18 +18,18 @@ from typing import Any
 
 KEPT_DECISIONS = {"keep", "keep_baseline", "keep_simpler"}
 
-# Migration 0007 (v2 lanes) holds the statements that set nodes.frontier_step from the rows (it
-# supersedes the blocks of 0005 and 0006). A step needs an independent verifier's v2 verdict:
-# verified_speedup, every required model, SBC and, on C2, invariance, under the current gate id.
+# Migration 0007 (v2 lanes), re-issued under release v2-real-sbc-v3 by 0009, holds the statements
+# that set nodes.frontier_step from the rows (it supersedes the blocks of 0005, 0006 and 0008). A step
+# needs an independent verifier's v2 verdict: verified_speedup, verified_ci_low > 1.0, every required model, SBC and, on C2, invariance, under the current gate id.
 # The Worker sets the flags on every write, but seed.sql writes rows directly, so it ends with the
 # same statements, read from the migration so they are kept in one place. A ledger's speed-up is
 # the author's claim (claimed_speedup), never a verified score, and seeded real_stan_* values
 # carry no gate id (nodes.real_gate), so a seeded trial is never a frontier step.
-FLAG_MIGRATION = Path(__file__).resolve().parent / "migrations" / "0007_v2_lanes.sql"
+FLAG_MIGRATION = Path(__file__).resolve().parent / "migrations" / "0009_release_v2_real_sbc_v3.sql"
 
 
 def flag_backfill_sql(migration: Path = FLAG_MIGRATION) -> str:
-    """The statements between BACKFILL BEGIN and BACKFILL END in migration 0007."""
+    """The statements between BACKFILL BEGIN and BACKFILL END in the latest release migration (0009)."""
     text = migration.read_text(encoding="utf-8")
     _, _, rest = text.partition("-- BACKFILL BEGIN")
     block, found, _ = rest.partition("-- BACKFILL END")
@@ -476,7 +476,7 @@ def generate_seed_artifacts(repo_root: Path, flywheel_dir: Path | None = None) -
 
 
 def write_backfill_sql(path: Path) -> Path:
-    """Write the BACKFILL block of migration 0007 as a standalone SQL file."""
+    """Write the BACKFILL block of the latest release migration (0008) as a standalone SQL file."""
     path.write_text(
         f"-- The BACKFILL block of flywheel/migrations/{FLAG_MIGRATION.name}. Safe to re-run.\n"
         + flag_backfill_sql()
@@ -492,11 +492,11 @@ def main(argv: list[str] | None = None) -> None:
         "--backfill-sql",
         type=Path,
         metavar="PATH",
-        help="write only the flag backfill of migration 0007 to PATH, and do not seed",
+        help="write only the flag backfill of the latest release migration (0008) to PATH, and do not seed",
     )
     args = parser.parse_args(argv)
     if args.backfill_sql:
-        print(f"Wrote the 0007 flag backfill to {write_backfill_sql(args.backfill_sql)}")
+        print(f"Wrote the 0008 flag backfill to {write_backfill_sql(args.backfill_sql)}")
         return
     flywheel_dir = Path(__file__).resolve().parent
     repo_root = flywheel_dir.parent

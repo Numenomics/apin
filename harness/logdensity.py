@@ -78,25 +78,54 @@ class Oracle:
     """Input-blind, explicitly metered target oracle.
 
     Exposes only `dim`, `block_shape` (None unless enabled), and plain bound-free callables
-    for `log_density`, `log_density_gradient`, `hvp`, and `hess`.
+    for `log_density`, `log_density_gradient`, `hvp`, `hess`, `log_density_batch` and
+    `log_density_gradient_batch`. Without explicit batch callables, a batch evaluates its rows
+    through the scalar callables (so it is billed as B scalar calls).
     """
 
-    __slots__ = ("dim", "block_shape", "log_density", "log_density_gradient", "hvp", "hess")
+    __slots__ = ("dim", "block_shape", "log_density", "log_density_gradient", "hvp", "hess",
+                 "log_density_batch", "log_density_gradient_batch")
 
     def __init__(self, dim: int, log_density: Callable, log_density_gradient: Callable,
-                 hvp: Callable, hess: Callable, block_shape: tuple[tuple[int, ...], ...] | None = None):
-        object.__setattr__(self, "dim", int(dim))
+                 hvp: Callable, hess: Callable, block_shape: tuple[tuple[int, ...], ...] | None = None,
+                 log_density_batch: Callable | None = None, log_density_gradient_batch: Callable | None = None):
+        d = int(dim)
+        if log_density_batch is None:
+            def log_density_batch(thetas) -> np.ndarray:
+                return np.array([float(log_density(r)) for r in batch_rows(thetas, d)], dtype=np.float64)
+        if log_density_gradient_batch is None:
+            def log_density_gradient_batch(thetas) -> tuple[np.ndarray, np.ndarray]:
+                return _stack_grads([log_density_gradient(r) for r in batch_rows(thetas, d)], d)
+        object.__setattr__(self, "dim", d)
         object.__setattr__(self, "block_shape", block_shape)
         object.__setattr__(self, "log_density", log_density)
         object.__setattr__(self, "log_density_gradient", log_density_gradient)
         object.__setattr__(self, "hvp", hvp)
         object.__setattr__(self, "hess", hess)
+        object.__setattr__(self, "log_density_batch", log_density_batch)
+        object.__setattr__(self, "log_density_gradient_batch", log_density_gradient_batch)
 
     def __setattr__(self, name, value):
         raise AttributeError("Oracle is immutable")
 
 
 _now = time.perf_counter  # the harness's clock; tests replace it
+
+
+def batch_rows(thetas: Any, dim: int) -> np.ndarray:
+    """A batch of points as a (B, dim) float64 copy: B >= 1 and every row finite (ValueError otherwise)."""
+    x = np.array(thetas, dtype=np.float64, copy=True)
+    if x.ndim != 2 or x.shape[1] != dim or x.shape[0] < 1:
+        raise ValueError(f"thetas must have shape (B >= 1, {dim}), got {x.shape}")
+    if not np.all(np.isfinite(x)):
+        raise ValueError("every row of a batch must be finite")
+    return x
+
+
+def _stack_grads(pairs: list, dim: int) -> tuple[np.ndarray, np.ndarray]:
+    lps = np.array([float(lp) for lp, _ in pairs], dtype=np.float64)
+    grads = np.array([np.asarray(g, dtype=np.float64) for _, g in pairs], dtype=np.float64).reshape(len(pairs), dim)
+    return lps, grads
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +411,8 @@ class Counter:
         _grad = self.log_density_gradient
         _hvp = self.hvp
         _hess = self.hess
+        _dens_b = self.log_density_batch
+        _grad_b = self.log_density_gradient_batch
 
         def log_density(theta) -> float:
             return _dens(theta)
@@ -395,7 +426,14 @@ class Counter:
         def hess(theta) -> tuple[float, np.ndarray, np.ndarray]:
             return _hess(theta)
 
-        return Oracle(self.dim, log_density, log_density_gradient, hvp, hess, self._block_shape)
+        def log_density_batch(thetas) -> np.ndarray:
+            return _dens_b(thetas)
+
+        def log_density_gradient_batch(thetas) -> tuple[np.ndarray, np.ndarray]:
+            return _grad_b(thetas)
+
+        return Oracle(self.dim, log_density, log_density_gradient, hvp, hess, self._block_shape,
+                      log_density_batch=log_density_batch, log_density_gradient_batch=log_density_gradient_batch)
 
     def _charge(self) -> None:
         if self.exceeded:
@@ -447,6 +485,19 @@ class Counter:
         lp = float(lp)
         self._record(x, lp)
         return lp, np.array(grad, dtype=np.float64)
+
+    def log_density_batch(self, thetas) -> np.ndarray:
+        """`log_density` at every row of `thetas` (B, dim): B billed density calls, each one charged
+        and checked before it runs. The first BudgetExceeded ends the batch (earlier rows stay billed)."""
+        rows = batch_rows(thetas, self.dim)
+        return np.array([self.log_density(r) for r in rows], dtype=np.float64)
+
+    def log_density_gradient_batch(self, thetas) -> tuple[np.ndarray, np.ndarray]:
+        """`log_density_gradient` at every row: ((B,), (B, dim)), billed as B gradient calls."""
+        if "density_only" in self.capabilities:
+            raise CapabilityError("oracle.log_density_gradient is disabled in Track L5 (density_only)")
+        rows = batch_rows(thetas, self.dim)
+        return _stack_grads([self.log_density_gradient(r) for r in rows], self.dim)
 
     def hvp(self, theta, v) -> tuple[float, np.ndarray]:
         if "hvp" not in self.capabilities:

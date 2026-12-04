@@ -66,8 +66,9 @@ ALLOWLIST = (
     "scripts/build_harbor_base.py",
 )
 POSTERIOR_LANES = ("O", "C1", "C2", "C3")
-# Copied for every posterior lane: its documents, its starting code and a frozen yardstick.
-LANE_FILES = ("program.md", "NEGATIVE_MEMORY.md", "start.py", "yardstick.json")
+# Copied for every posterior lane: its documents, its starting code and any frozen yardsticks.
+LANE_FILES = ("program.md", "NEGATIVE_MEMORY.md", "start.py", "start_density_only.py",
+              "yardstick.json", "yardstick_density_only.json")
 MODEL_META = ("manifest.json", "costs.json")
 # Never copied, even from inside an allowlisted directory.
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "runs", "archive", "incumbent.py", ".DS_Store")

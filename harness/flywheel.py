@@ -328,7 +328,7 @@ def purge_handle(handle: str, *, url: str | None = None, token: str | None = Non
 # The verdict a verifier (the lease holder) or a maintainer posts. Authors never send these: the
 # Flywheel refuses a trial post that carries any of them (403 verifier_owned_fields).
 VERIFIER_OWNED_FIELDS = (
-    "verified_speedup", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
+    "verified_speedup", "verified_ci_low", "eval_digest", "panel_version", "sbc_passed", "invariance_passed",
     "real_gate", "real_stan_passed", "real_stan_total", "real_models_passed", "real_ess_per_cost",
 )
 
@@ -358,11 +358,11 @@ def _verdict_payload(verdict: dict[str, Any], *, keep_none: bool) -> dict[str, A
         if key in ("sbc_passed", "invariance_passed"):
             if not isinstance(val, bool):
                 raise ValueError(f"{key} must be True or False, got {val!r}")
-        elif key in ("verified_speedup", "real_ess_per_cost"):
+        elif key in ("verified_speedup", "verified_ci_low", "real_ess_per_cost"):
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                 raise ValueError(f"{key} must be a finite number, got {val!r}")
             val = float(val)
-            if val < 0 or (key == "verified_speedup" and val == 0):
+            if val < 0 or (key in ("verified_speedup", "verified_ci_low") and val == 0):
                 raise ValueError(f"{key} must be above 0, got {val!r}")
         elif key in ("real_stan_passed", "real_stan_total"):
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:

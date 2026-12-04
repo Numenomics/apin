@@ -48,7 +48,7 @@
           <div>
             <h2 id="scoring">How a trial is scored</h2>
             <p>
-              A trial's official score is its verified speed-up over Stan NUTS, which an independent verifier measures on the release panel (<code>v2-real-sbc-v1</code>). The author's own number is only a hint for the verification queue, and a trial without a verdict shows as pending verification. A posterior lane's frontier moves only when a verified speed-up beats the latest step by 20% (the first step needs 1.20&times; Stan NUTS), and the trial passed the 0.1-SD bench gate at this budget on every required model, with fresh-data SBC and, on C2, exact-draw invariance.
+              A trial's official score is its verified speed-up over Stan NUTS, which an independent verifier measures on the release panel (<code>v2-real-sbc-v3</code>). The author's own number is only a hint for the verification queue, and a trial without a verdict shows as pending verification. A posterior lane's frontier moves only when a verified speed-up beats the latest step by 20% (the first step needs 1.20&times; Stan NUTS) with a paired bootstrap 95% lower bound above 1.0, and the trial passed the 0.1-SD bench gate at this budget on every required model, with fresh-data SBC and, on C2, exact-draw invariance.
             </p>
           </div>
         </div>

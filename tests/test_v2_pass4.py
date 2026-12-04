@@ -283,7 +283,7 @@ def test_harbor_passed_but_unbound_candidate_is_unproven(tmp_path, monkeypatch):
     """A passing comparison without a bound SBC report (or C2 gate) never earns a reward."""
     monkeypatch.setattr(v2_eval, "sbc_binds", lambda rep: False)
     monkeypatch.setattr(v2_eval, "lane_gate_binds", lambda rep: True)
-    monkeypatch.setattr(v2_eval, "baseline_is_lane_start", lambda rep: True)
+    monkeypatch.setattr(v2_eval, "baseline_is_lane_start", lambda rep, candidate=None: True)
     rc, d, r, _ = _grade(tmp_path, monkeypatch, "C2", 50.0, bind=False)
     assert d["outcome"] == "unproven" and r["reward"] == 0.0 and "SBC" in d["reason"]
 
@@ -493,7 +493,7 @@ def test_verify_next_promotes_with_every_verifier_owned_field(tmp_path, monkeypa
     assert posted["source_sha256"] == posted["expected_sha"]
     assert posted["verified_speedup"] == pytest.approx(2.0) and posted["eval_digest"] == FAKE_DIGEST
     assert posted["panel_version"] == gate["id"] and posted["real_gate"] == gate["id"]
-    assert posted["real_stan_passed"] == posted["real_stan_total"] == 4
+    assert posted["real_stan_passed"] == posted["real_stan_total"] == len(gate["required"])
     assert posted["real_models_passed"] == sorted(gate["required"])
     assert posted["sbc_passed"] is True and posted["invariance_passed"] is True
     assert posted["metrics"]["outcome"] == "passed" and posted["metrics"]["claimed_speedup"] == 1.7

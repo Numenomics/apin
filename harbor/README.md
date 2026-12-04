@@ -23,7 +23,7 @@ Each task's `instruction.md` tells the agent how to measure (`apin autoresearch 
 
 ## Scoring
 
-The verifier, `harbor/verify.py optimize --lane <LANE>`, runs the official v2 evaluation on the release panel (`autoresearch/real_gate.json`: blr, eight_schools_noncentered, gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each, 24 SBC data sets per family) at the hidden panel seed `HIDDEN_PANEL_SEED` in `harbor/verify.py`:
+The verifier, `harbor/verify.py optimize --lane <LANE>`, runs the official v2 evaluation on the release panel (`autoresearch/real_gate.json`: blr, eight_schools_noncentered, gp_regr, garch11 and low_dim_gauss_mix required at 12 replicates, eight_schools_centered, lotka_volterra and lsat_model reported at 2 diagnostic replicates, 24 SBC data sets per family across 5 families) at the hidden panel seed `HIDDEN_PANEL_SEED` in `harbor/verify.py`:
 
 1. The candidate runs the gated evaluation: every panel model in confined workers against its reference posterior, fresh-data SBC and, on C2, the invariance gate. Its outcome is `passed`, `failed_bias`, `unproven`, `sbc_failed`, `kernel_failed` or `invalid` (BENCH.md, "v2: how the lanes and the benchmark are scored").
 2. Only a candidate that passed is compared. Its paired ESS_eff-per-cost speed-up is computed against three denominators scored the same way on the same panel:
@@ -41,7 +41,7 @@ A denominator comes from `tests/frozen_scores.json` when its key (lane, release 
 | `invalid` | The candidate broke its interface, budget or sandbox (v2 `invalid` or `kernel_failed`), or the file is missing | 0 |
 | `failed_bias`, `sbc_failed`, `unproven` | The candidate's v2 outcome, or a comparison that is not promotable | 0 |
 | `unscorable` | The candidate passed, but the starting code did not pass on this panel, so there is no ratio | 0 |
-| `no_gain` | Passed, but the speed-up is under the promotion bar (1.2x), or a required model is under 0.5x of the starting code (the class floor; `floor_violated` is 1 and the raw speed-up is kept in `details.json`) | the raw speed-up when under the bar, 0 on a floor violation |
+| `no_gain` | Passed, but the speed-up is under the promotion bar (1.2x with paired bootstrap `ci_low > 1.0`), or a required model breaks the two-part 0.5x class floor (`floor_violated` is 1 and the raw speed-up is kept in `details.json`) | the raw speed-up when under the bar, 0 on a floor violation |
 | `improved` | Passed, speed-up at least 1.2x the starting code, below 1.2x the frontier | the raw speed-up |
 | `solved` | Passed and at least 1.2x the frontier | the raw speed-up |
 

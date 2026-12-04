@@ -287,22 +287,33 @@ def classify(candidate, dens: dict[str, dict], *, bar: float = PROMOTION_BAR) ->
         return {**out, "outcome": "unproven", "reward": 0.0, "reason": cmp.reason or "not promotable"}
     raw = float(cmp.raw_speedup)
 
-    def ratio(role: str) -> float | None:
-        """The candidate's speed-up over a denominator: the start comparison for a role that is
-        byte-identical to start, None for a role that is missing or did not pass."""
+    def ratio_cmp(role: str):
+        """The candidate's paired comparison against a denominator: the start comparison for a role
+        that is byte-identical to start, None for a role that is missing or did not pass."""
         rep = dens[role]["report"]
         if rep is None:
             return None
         if rep is start:
-            return raw
+            return cmp
         if rep.outcome != "passed":
             return None
-        return v2_eval.compare_paired_reports(rep, candidate).raw_speedup
+        return v2_eval.compare_paired_reports(rep, candidate)
 
-    out.update(effective_speedup=raw, ref_speedup=ratio("reference"), frontier_speedup=ratio("frontier"))
-    fsp = out["frontier_speedup"]
-    solved = fsp is not None and fsp >= bar
-    outcome = "solved" if solved else ("improved" if raw >= bar else "no_gain")
+    ref_cmp = ratio_cmp("reference")
+    front_cmp = ratio_cmp("frontier")
+    fsp = front_cmp.raw_speedup if front_cmp is not None else None
+    f_ci_low = front_cmp.ci_low if front_cmp is not None else None
+    out.update(
+        effective_speedup=raw,
+        ref_speedup=ref_cmp.raw_speedup if ref_cmp is not None else None,
+        frontier_speedup=fsp,
+        frontier_ci_low=f_ci_low,
+    )
+    start_ci_ok = cmp.ci_low is not None and math.isfinite(cmp.ci_low) and cmp.ci_low > 1.0
+    front_ci_ok = f_ci_low is not None and math.isfinite(f_ci_low) and f_ci_low > 1.0
+    solved = fsp is not None and fsp >= bar and front_ci_ok
+    improved = raw >= bar and start_ci_ok
+    outcome = "solved" if solved else ("improved" if improved else "no_gain")
     return {**out, "outcome": outcome, "reward": raw}
 
 

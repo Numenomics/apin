@@ -25,12 +25,13 @@ def _rows(statuses: dict[str, str], ess: float = 0.02) -> list[dict]:
 
 def test_the_shipped_gate_file_loads_and_matches_the_owner_decision():
     gate = real_gate.load()
-    assert gate["id"] == "v2-real-sbc-v1"
-    assert gate["required"] == ["blr", "eight_schools_noncentered", "gp_regr", "garch11"]
-    assert gate["reported"] == ["eight_schools_centered"] and gate["reps"] == 3
-    assert "2026-11-28" in gate["reference"] and "bump" in gate["reference"]
+    assert gate["id"] == "v2-real-sbc-v3"
+    assert gate["required"] == ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"]
+    assert gate["reported"] == ["eight_schools_centered", "lotka_volterra", "lsat_model"]
+    assert gate["reps"] == 12 and gate["reported_reps"] == 2
+    assert "2026-12-04" in gate["reference"] and "bump" in gate["reference"]
     # The v2 release fields survive load(): the Flywheel's REAL_GATE mirrors them.
-    assert gate["yardstick"] == "v2-real-sbc-v1"
+    assert gate["yardstick"] == "v2-real-sbc-v3"
     assert gate["lanes"] == ["O", "C1", "C2", "C3", "S"] and gate["algo_lanes"] == ["O", "C1", "C2", "C3"]
     assert gate["sbc_required"] is True and gate["c2_invariance_required"] is True
 
@@ -351,3 +352,60 @@ def test_a_failed_baseline_is_never_cached_and_a_cached_failure_is_ignored(monke
     cache.write_text(json.dumps(bad))
     rep, src = real_gate.baseline_report("C1", panel, **kw)
     assert src == "live" and len(calls) == 3
+
+
+def test_every_panel_model_is_shipped_with_reference_halves_and_cost():
+    """Offline Harbor stages only shipped data: every required and reported model must have
+    data_shipped, a reference posterior and its halves, and a cost price."""
+    root = Path(__file__).resolve().parents[1]
+    gate = real_gate.load()
+    manifest = {e["model"]: e for e in json.loads((root / "models" / "manifest.json").read_text())}
+    costs = json.loads((root / "models" / "costs.json").read_text())
+    for m in gate["required"] + gate["reported"]:
+        assert manifest[m]["data_shipped"] is True, m
+        assert (root / "models" / "reference" / f"{m}.json").is_file(), m
+        assert (root / "models" / "reference" / "halves" / f"{m}.json").is_file(), m
+        assert m in costs, m
+
+
+def test_official_panel_carries_the_per_model_curves():
+    from harness import v2_panel
+
+    gate = real_gate.load()
+    panel = real_gate.official_panel(gate)
+    assert panel.required_models == tuple(gate["required"]) == v2_panel.REQUIRED_MODELS
+    assert panel.reported_models == tuple(gate["reported"]) == v2_panel.REPORTED_MODELS
+    assert panel.curve_for("blr") is v2_panel.CURVE
+    assert panel.curve_for("low_dim_gauss_mix") is v2_panel.GAUSS_MIX_CURVE
+    assert panel.curve_for("lotka_volterra") is v2_panel.LOTKA_VOLTERRA_CURVE
+    assert panel.curve_for("lsat_model") is v2_panel.LSAT_CURVE
+    assert panel.curve_for("gp_regr") is v2_panel.CURVE
+    assert set(panel.to_dict()["model_curves"]) == {"low_dim_gauss_mix", "lotka_volterra", "lsat_model"}
+    assert panel.reps_for("blr") == 12 and panel.reps_for("lsat_model") == 2
+    # A partial panel keeps only its own models' curves, and the same budgets for them.
+    part = real_gate.official_panel(gate, models=["blr", "low_dim_gauss_mix"])
+    assert dict(part.model_curves) == {"low_dim_gauss_mix": v2_panel.GAUSS_MIX_CURVE}
+    assert v2_panel.replicate_schedule(part, "blr") == v2_panel.replicate_schedule(panel, "blr")
+
+
+def test_sbc_suite_has_high_dim_and_bimodal_families():
+    import numpy as np
+
+    from harness import v2_sbc
+
+    assert set(v2_sbc.FAMILIES) == {"correlated_logistic", "hierarchical_funnel", "student_t_regression",
+                                    "high_dim_logistic", "bimodal_mixture"}
+    dims = [v2_sbc.simulate_instance("high_dim_logistic", "v", 3, i).dim for i in range(6)]
+    assert all(24 <= d <= 40 for d in dims)
+    # The bimodal prior is symmetric: the true theta_0 falls on both sides across datasets.
+    t0 = [v2_sbc.simulate_instance("bimodal_mixture", "v", 3, i).theta_true[0] for i in range(24)]
+    assert min(t0) < -0.5 and max(t0) > 0.5
+    t = v2_sbc.simulate_instance("bimodal_mixture", "v", 3, 0)
+    x = np.zeros(t.dim)
+    x[0] = t.a
+    y = x.copy()
+    y[0] = -t.a
+    # Two modes of comparable height along theta_0 with a dip between them.
+    lp = [t.log_density(v) for v in (x, y)]
+    mid = t.log_density(np.zeros(t.dim))
+    assert abs(lp[0] - lp[1]) < 3.0 and mid < min(lp)

@@ -663,3 +663,115 @@ def test_null_chunks_are_sized_from_the_aux_state_as_declared(monkeypatch):
     invariance.calibrated_omnibus_threshold(tgt, {"kind": "unit_sphere", "dim": 512}, 2, False, [0], 48, 0.005, n_null=40)
     invariance._CALIBRATION_CACHE.clear()
     assert max(sizes) <= 200_000 and len(sizes) > 1
+
+
+# ---------------------------------------------------------------------------
+# Exact tempered draws: pi^beta for every family the C2 gate uses
+# ---------------------------------------------------------------------------
+
+def _stein_check(tgt, beta, n=100_000, seed=0):
+    """Stein's identity for p proportional to pi^beta, with h(x) = x - c:
+    E_p[beta * grad log pi(x) . (x - c)] = -dim. It uses only the target's own log_density_gradient,
+    in observed coordinates, so it checks the draws against beta * log_density directly."""
+    x = tgt.exact_tempered_draws(n, beta, np.random.default_rng(seed))
+    c = x.mean(axis=0)
+    g = np.array([tgt.log_density_gradient(xi)[1] for xi in x])
+    stat = beta * np.sum(g * (x - c), axis=1)
+    se = stat.std() / np.sqrt(n)
+    assert abs(stat.mean() + tgt.dim) < 5.0 * se + 1e-3 * tgt.dim, (tgt.family, beta, stat.mean(), se)
+
+
+@pytest.mark.parametrize("tgt,beta", [
+    (shapes.Banana(4, seed=3, rotated=True), 0.3),
+    (shapes.Banana(2, seed=4), 0.7),
+    (shapes.NealsFunnel(4, seed=5), 0.7),
+    (shapes.NealsFunnel(6, seed=6), 0.9),
+    (shapes.StudentT(4, seed=7, rotated=True, nu=3.0), 0.5),
+    (shapes.StudentT(3, seed=8, nu=1.5), 0.6),
+    (shapes.GaussianMixture(3, seed=9, rotated=True, separation=3.0), 0.4),
+    (shapes.IllCondGaussian(4, seed=10, rotated=True, kappa=100.0), 0.3),
+])
+def test_tempered_draws_satisfy_steins_identity_for_beta_log_density(tgt, beta):
+    _stein_check(tgt, beta, n=4_000)
+
+
+def test_tempered_banana_and_funnel_moments_match_their_closed_forms():
+    b = shapes.Banana(3, seed=1)
+    beta = 0.4
+    z = b.to_latent(b.exact_tempered_draws(200_000, beta, np.random.default_rng(1)))
+    assert abs(np.mean(z[:, 0] ** 2) / (b.s0 ** 2 / beta) - 1.0) < 0.02
+    assert abs(np.mean(z[:, 1]) - b.b * (b.s0 ** 2 / beta - b.s0 ** 2)) < 0.05
+    r1 = (z[:, 1] - b.b * (z[:, 0] ** 2 - b.s0 ** 2)) / b.s1
+    assert abs(np.var(r1) * beta - 1.0) < 0.02 and abs(np.var(z[:, 2]) * beta - 1.0) < 0.02
+
+    f = shapes.NealsFunnel(6, seed=2)
+    mu, sd = f.tempered_v_law(0.8)
+    assert mu == pytest.approx(0.2 * 5 * 9.0 / 1.6) and sd == pytest.approx(3.0 / np.sqrt(0.8))
+    z = f.to_latent(f.exact_tempered_draws(200_000, 0.8, np.random.default_rng(2)))
+    assert abs(z[:, 0].mean() - mu) < 0.05 and abs(z[:, 0].std() / sd - 1.0) < 0.02
+    u = z[:, 1:] * np.exp(-0.5 * z[:, :1])
+    assert abs(np.mean(u ** 2) * 0.8 - 1.0) < 0.02
+
+
+def test_tempered_funnel_v_marginal_matches_quadrature_of_beta_log_density():
+    """d = 2: integrate exp(beta * log pi(v, x)) over x numerically, against the sampler."""
+    from scipy.integrate import quad
+
+    f = shapes.NealsFunnel(2, seed=1)
+    beta = 0.5
+
+    def pv(v):
+        w = 12.0 * np.exp(0.5 * v) / np.sqrt(beta)  # x | v has sd exp(v/2) / sqrt(beta)
+        return quad(lambda x: np.exp(beta * f._latent_log_density_grad(np.array([v, x]))[0]), -w, w)[0]
+
+    grid = np.linspace(-15.0, 25.0, 161)
+    dens = np.array([pv(v) for v in grid])
+    dens /= np.trapezoid(dens, grid)
+    mean_q = np.trapezoid(grid * dens, grid)
+    z = f.to_latent(f.exact_tempered_draws(100_000, beta, np.random.default_rng(3)))
+    assert abs(z[:, 0].mean() - mean_q) < 0.06 and mean_q == pytest.approx(f.tempered_v_law(beta)[0], abs=0.02)
+
+
+def test_tempered_funnel_respects_the_density_cutoff():
+    """|v| > 40 has log density -inf, so pi^beta is truncated there; small beta piles mass at v = 40."""
+    f = shapes.NealsFunnel(6, seed=3)
+    x = f.exact_tempered_draws(500, 0.05, np.random.default_rng(4))
+    z = f.to_latent(x)
+    assert np.all(np.abs(z[:, 0]) <= 40.0 + 1e-6) and z[:, 0].min() > 30.0
+    assert all(np.isfinite(f.log_density(xi)) for xi in x[:50])
+
+
+def test_tempered_student_t_is_exact_where_proper_and_refused_where_improper():
+    from scipy.integrate import quad
+
+    t = shapes.StudentT(2, seed=1, nu=3.0)
+    for beta in (0.5, 0.8):
+        pdf = lambda u: np.exp(beta * t._latent_log_density_grad(np.array([u, 0.0]))[0])  # noqa: E731
+        p = quad(pdf, -np.inf, -1.0)[0] / quad(pdf, -np.inf, np.inf)[0]
+        z = t.to_latent(t.exact_tempered_draws(200_000, beta, np.random.default_rng(5)))
+        assert abs(np.mean(z[:, 0] < -1.0) - p) < 0.004
+    # pi^beta of t_3 coordinates is integrable iff beta (nu + 1) > 1, i.e. beta > 1/4
+    assert not t.tempered_proper(0.25) and t.tempered_proper(0.2501)
+    assert shapes.student_t_tempered_proper(0.5, 1.5) and not shapes.student_t_tempered_proper(0.4, 1.5)
+    for beta in (0.25, 0.1):
+        with pytest.raises(shapes.ImproperTemperedTarget):
+            t.exact_tempered_draws(10, beta, np.random.default_rng(0))
+    # light-tailed families are proper at every beta
+    for tgt in (shapes.Banana(3, 1), shapes.NealsFunnel(3, 1), shapes.IllCondGaussian(3, 1),
+                shapes.GaussianMixture(3, 1)):
+        assert tgt.tempered_proper(1e-3)
+        assert np.all(np.isfinite(tgt.exact_tempered_draws(20, 0.05, np.random.default_rng(1))))
+
+
+def test_gate_refuses_an_improper_ladder_instead_of_running_it():
+    t = shapes.StudentT(3, seed=1, nu=3.0)
+
+    def adapt(oracle, budget, rng):
+        x0 = np.zeros(3)
+        return {}, (np.stack([x0, x0]), None), [1.0, 0.2], "none"
+
+    def trans(tuning, chain, oracle, rng):
+        return chain.position, None
+
+    with pytest.raises(shapes.ImproperTemperedTarget):
+        invariance.check_target_invariance(t, (adapt, trans), n_chains=8, k_steps=2)

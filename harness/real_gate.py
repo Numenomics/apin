@@ -3,7 +3,7 @@
     load() -> dict                                  autoresearch/real_gate.json, checked
     official_panel(gate) -> PanelSpec                the panel every trial and verifier runs
     evaluate(submission, lane, panel) -> report       gated v2 evaluation with SBC (and C2 invariance)
-    baseline_report(lane, panel) -> (report, src)     the lane's start.py on the same panel
+    baseline_report(lane, panel) -> (report, src)     the lane's start.py (or start_density_only.py) on the same panel
     verdict(gate, panel, baseline, candidate) -> dict the gate summary, speed-up and Flywheel fields
     run(submission, lane) -> dict                     all of the above for one file (step 8)
     summarize(gate, rows, ...) -> dict                per-model verdicts and counts
@@ -18,6 +18,12 @@ the confined workers of harness/v2_eval.py. The speed-up is the paired ESS_eff-p
 against the lane's own starting code (autoresearch/lanes/<lane>/start.py) on the same panel
 (v2_eval.compare_paired_reports): a frozen `yardstick.json` when its release fingerprint matches,
 else a cached or live run of start.py.
+
+A density-only submission (`requires = []`) on lane O or C2 (v2_eval.DENSITY_ONLY_LANES) is
+paired instead with the lane's gradient-free baseline `start_density_only.py` (frozen record
+`yardstick_density_only.json`, its own cache key) and its trials carry the yardstick id
+`<yardstick>.density_only`: a density-only speed-up is never measured against, or ranked with,
+gradient-based Stan NUTS.
 
 A model that cannot be measured on this machine (missing data, reference, cost price, build or
 strict sandbox) raises SetupError: it says nothing about the submission, so a verifier posts
@@ -42,6 +48,8 @@ GATE_PATH = ROOT / "autoresearch" / "real_gate.json"
 DEFAULT_WORK = ROOT / "runs" / "real_gate"
 BASELINE_CACHE = ROOT / "build" / "v2_baselines"
 YARDSTICK_FILE = "yardstick.json"
+YARDSTICK_FILE_DENSITY_ONLY = "yardstick_density_only.json"
+DENSITY_ONLY_SUFFIX = ".density_only"  # yardstick id suffix of density-only trials (never mixed with grad ones)
 YARDSTICK_SCHEMA = "v2-yardstick-1"
 DEFAULT_PANEL_SEED = 20261202
 DEFAULT_SBC_DATASETS = 24
@@ -71,6 +79,9 @@ def load(path: Path = GATE_PATH) -> dict:
         raise ValueError(f"{path}: `required` must be non-empty and no model may be listed twice")
     if not isinstance(reps, int) or isinstance(reps, bool) or reps < 1:
         raise ValueError(f"{path}: `reps` must be a positive integer, got {reps!r}")
+    reported_reps = raw.get("reported_reps")
+    if reported_reps is not None and (not isinstance(reported_reps, int) or isinstance(reported_reps, bool) or reported_reps < 1):
+        raise ValueError(f"{path}: `reported_reps` must be a positive integer or null, got {reported_reps!r}")
     yardstick = raw.get("yardstick", gid)
     if not isinstance(yardstick, str) or not _ID.fullmatch(yardstick):
         raise ValueError(f"{path}: `yardstick` must be 1-64 letters, digits, `.`, `_` or `-`, got {yardstick!r}")
@@ -89,6 +100,7 @@ def load(path: Path = GATE_PATH) -> dict:
             raise ValueError(f"{path}: `{key}` must be true or false, got {val!r}")
         flags[key] = val
     return {"id": gid, "required": required, "reported": reported, "reps": reps,
+            "reported_reps": reported_reps,
             "reference": str(raw.get("reference") or ""), "yardstick": yardstick, "lanes": lanes,
             "algo_lanes": algo, "panel_seed": seed, "sbc_datasets_per_family": sbc_n, **flags}
 
@@ -105,7 +117,8 @@ def valid_label(label: str) -> bool:
 def official_panel(gate: dict | None = None, *, panel_seed: int | None = None, models: list[str] | None = None,
                    reps: int | None = None, sbc_datasets_per_family: int | None = None):
     """The release's PanelSpec: panel_version = the gate id, the gate's required and reported
-    models and reps, budgets and strata from harness/v2_panel.py. `panel_seed` overrides the public
+    models and reps, budgets, strata and per-model budget curves (v2_panel.MODEL_CURVES) from
+    harness/v2_panel.py. `panel_seed` overrides the public
     seed (the Harbor verifier's hidden seed); `models` / `reps` make a partial panel (never a
     frontier: `summarize` marks it partial)."""
     from . import v2_panel
@@ -118,21 +131,26 @@ def official_panel(gate: dict | None = None, *, panel_seed: int | None = None, m
         reported = [m for m in sel if m in gate["reported"]]
         if not required:
             required, reported = reported, []
+    rep_count = int(gate["reps"] if reps is None else reps)
+    rep_reported = gate.get("reported_reps") if reps is None else None
     return v2_panel.PanelSpec(
         panel_version=str(gate["id"]),
         panel_seed=int(gate.get("panel_seed", DEFAULT_PANEL_SEED) if panel_seed is None else panel_seed),
         required_models=tuple(required), reported_models=tuple(reported),
-        reps=int(gate["reps"] if reps is None else reps),
+        reps=rep_count,
+        reported_reps=int(rep_reported) if rep_reported is not None else None,
+        model_curves=v2_panel.official_model_curves(required + reported),
         sbc_datasets_per_family=int(sbc_datasets_per_family or gate.get("sbc_datasets_per_family",
                                                                          DEFAULT_SBC_DATASETS)))
 
 
 def is_official(gate: dict, panel) -> bool:
     """True when `panel` is the release's full panel: every required and reported model, the gate's
-    reps and its SBC datasets per family (any seed: the Harbor verifier uses a hidden one). Any
-    other panel is partial: never `ok`, never posted, never a verified speed-up."""
+    reps (and reported_reps) and its SBC datasets per family (any seed: the Harbor verifier uses a
+    hidden one). Any other panel is partial: never `ok`, never posted, never a verified speed-up."""
     full = set(gate["required"]) | set(gate["reported"])
     return (set(panel.models) == full and panel.reps == gate["reps"]
+            and panel.reported_reps == gate.get("reported_reps")
             and panel.sbc_datasets_per_family == int(gate.get("sbc_datasets_per_family", DEFAULT_SBC_DATASETS)))
 
 
@@ -153,21 +171,56 @@ def evaluate(submission: Path, lane: str, panel, *, use_queue: bool = True, stri
                                     use_queue=use_queue, strict_sandbox=strict_sandbox, job=f"{job}:{lane}")
 
 
-def start_file(lane: str, root: Path = ROOT) -> Path:
-    return Path(root) / "autoresearch" / "lanes" / lane / "start.py"
+def start_file(lane: str, root: Path = ROOT, *, density_only: bool = False) -> Path:
+    """The lane's starting code: start.py, or with `density_only` the gradient-free baseline
+    start_density_only.py (lanes O and C2, v2_eval.DENSITY_ONLY_LANES) that density-only
+    submissions (requires = []) are measured against."""
+    from . import v2_eval
+
+    return Path(root) / "autoresearch" / "lanes" / lane / v2_eval.start_name(
+        "density_only" if density_only else "grad")
+
+
+def yardstick_file(lane: str, root: Path = ROOT, *, density_only: bool = False) -> Path:
+    """The frozen baseline record of a lane and capability tier."""
+    return (Path(root) / "autoresearch" / "lanes" / lane
+            / (YARDSTICK_FILE_DENSITY_ONLY if density_only else YARDSTICK_FILE))
+
+
+def yardstick_id(gate: dict, tier: str = "grad") -> str:
+    """The yardstick a trial's speed-up is measured on: the release's, with DENSITY_ONLY_SUFFIX for
+    a density-only trial (paired with start_density_only.py), so the two are never compared."""
+    return str(gate["yardstick"]) + (DENSITY_ONLY_SUFFIX if tier == "density_only" else "")
+
+
+def submission_tier(submission: Path, lane: str) -> str:
+    """The capability tier a submission file declares (v2_eval.declared_requires, read statically);
+    "grad" when it cannot be read statically (the run's handshake then decides, see run())."""
+    from . import v2_eval
+
+    return v2_eval.capability_tier(v2_eval.declared_requires(submission) or ["grad"], lane)
+
+
+def _role(density_only: bool) -> str:
+    return "start_density_only" if density_only else "start"
 
 
 def yardstick_record(lane: str, panel, digest: str, report) -> dict:
-    """A frozen baseline: the lane's start.py report on `panel`, bound to the release digest."""
-    return {"schema": YARDSTICK_SCHEMA, "lane": lane, "role": "start", "eval_digest": digest,
-            "panel": panel.to_dict(), "start_sha256": report.source_sha256, "report": report.to_dict()}
+    """A frozen baseline: the lane's start.py (or start_density_only.py) report on `panel`, bound
+    to the release digest."""
+    from . import v2_eval
+
+    return {"schema": YARDSTICK_SCHEMA, "lane": lane, "role": _role(v2_eval.report_tier(report) == "density_only"),
+            "eval_digest": digest, "panel": panel.to_dict(), "start_sha256": report.source_sha256,
+            "report": report.to_dict()}
 
 
-def _usable(rec: Any, lane: str, panel, digest: str, start_sha: str):
+def _usable(rec: Any, lane: str, panel, digest: str, start_sha: str, density_only: bool = False):
     """The report of a frozen or cached baseline record when it binds to this release, else None."""
     from . import v2_eval
 
     if not (isinstance(rec, dict) and rec.get("schema") == YARDSTICK_SCHEMA and rec.get("lane") == lane
+            and rec.get("role", "start") == _role(density_only)
             and rec.get("eval_digest") == digest and rec.get("panel") == panel.to_dict()
             and rec.get("start_sha256") == start_sha and isinstance(rec.get("report"), dict)):
         return None
@@ -177,23 +230,29 @@ def _usable(rec: Any, lane: str, panel, digest: str, start_sha: str):
         return None
     if rep.lane != lane or rep.source_sha256 != start_sha or rep.mode != "gated" or rep.outcome != "passed":
         return None  # a start report that did not pass (a timeout, a host problem) is never reused
+    if (v2_eval.report_tier(rep) == "density_only") != bool(density_only):
+        return None
     return rep
 
 
 def baseline_report(lane: str, panel, *, digest: str | None = None, frozen: Path | None = None,
                     cache_dir: Path | None = BASELINE_CACHE, use_queue: bool = True, strict_sandbox: bool = True,
-                    root: Path = ROOT):
+                    root: Path = ROOT, density_only: bool = False):
     """(report, source) of the lane's starting code on `panel`; source is "frozen", "cached" or
     "live". A frozen record (default autoresearch/lanes/<lane>/yardstick.json) or a cached one is
     used only when its release digest, panel and start.py SHA-256 all match and its report
-    passed; otherwise start.py is scored live on the same panel, and cached only if it passed."""
-    start = start_file(lane, root)
+    passed; otherwise start.py is scored live on the same panel, and cached only if it passed.
+
+    `density_only` uses the lane's gradient-free baseline instead: start_density_only.py, its
+    frozen record yardstick_density_only.json and its own cache key, so the two never mix."""
+    start = start_file(lane, root, density_only=density_only)
     if not start.is_file():
-        raise SetupError(f"lane {lane} has no starting code at {start}")
+        raise SetupError(f"lane {lane} has no {'density-only ' if density_only else ''}starting code at {start}")
     start_sha = hashlib.sha256(start.read_bytes()).hexdigest()
     digest = digest or release_digest(panel)
-    frozen = Path(frozen) if frozen is not None else start.parent / YARDSTICK_FILE
-    cached = (Path(cache_dir) / f"{lane}-{digest[:16]}-{panel.panel_version}-{panel.panel_seed}.json"
+    frozen = Path(frozen) if frozen is not None else yardstick_file(lane, root, density_only=density_only)
+    tag = f"{lane}-density_only" if density_only else lane
+    cached = (Path(cache_dir) / f"{tag}-{digest[:16]}-{panel.panel_version}-{panel.panel_seed}.json"
               if cache_dir is not None else None)
     for path, source in ((frozen, "frozen"), (cached, "cached")):
         if path is None or not path.is_file():
@@ -202,11 +261,14 @@ def baseline_report(lane: str, panel, *, digest: str | None = None, frozen: Path
             rec = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        rep = _usable(rec, lane, panel, digest, start_sha)
+        rep = _usable(rec, lane, panel, digest, start_sha, density_only)
         if rep is not None:
             return rep, source
     rep = evaluate(start, lane, panel, use_queue=use_queue, strict_sandbox=strict_sandbox, job="baseline")
-    if cached is not None and rep.mode == "gated" and rep.source_sha256 == start_sha and rep.outcome == "passed":
+    from . import v2_eval
+
+    if (cached is not None and rep.mode == "gated" and rep.source_sha256 == start_sha and rep.outcome == "passed"
+            and (v2_eval.report_tier(rep) == "density_only") == bool(density_only)):
         tmp = None
         try:
             cached.parent.mkdir(parents=True, exist_ok=True)
@@ -254,16 +316,21 @@ def verdict(gate: dict, panel, baseline, candidate, *, digest: str, selected: li
         reason = (f"the starting code's report is {baseline.outcome}, not passed, on this panel: no speed-up "
                   f"is measured ({baseline.reason or 'see the baseline report'})")
     passed = (outcome == "passed" and sbc_ok and inv_ok is not False and res["ok"]
-              and v2_eval.baseline_is_lane_start(baseline) and cmp.raw_speedup is not None and cmp.raw_speedup > 0)
+              and v2_eval.baseline_is_lane_start(baseline, candidate=candidate) and cmp.raw_speedup is not None
+              and cmp.raw_speedup > 0)
     res.update(
         lane=candidate.lane, outcome=outcome, reason=reason, passed=bool(passed),
         raw_speedup=cmp.raw_speedup, effective_speedup=cmp.effective_speedup, wall_speedup=cmp.wall_speedup,
         ci_low=cmp.ci_low, ci_high=cmp.ci_high, floor_violated=cmp.floor_violated,
-        per_model_ratio=cmp.per_model_ratio, promotes=bool(passed and cmp.promotes),
+        per_model_ratio=cmp.per_model_ratio, per_model_ci=cmp.per_model_ci, promotes=bool(passed and cmp.promotes),
         verified_speedup=cmp.raw_speedup if passed else None,
+        verified_ci_low=(cmp.ci_low if (passed and cmp.ci_low is not None and math.isfinite(cmp.ci_low) and cmp.ci_low > 0)
+                         else None),
         eval_digest=digest, panel_version=panel.panel_version, sbc_passed=bool(sbc_ok),
         invariance_passed=inv_ok, source_sha256=candidate.source_sha256,
         candidate_outcome=candidate.outcome, baseline_outcome=baseline.outcome,
+        capability_tier=v2_eval.report_tier(candidate), requires=candidate.requires,
+        yardstick=yardstick_id(gate, v2_eval.report_tier(candidate)),
     )
     return res
 
@@ -299,13 +366,34 @@ def run(
     digest = release_digest(panel)
     log(f"[gate {gate['id']}] lane {lane}: {', '.join(panel.models)} x {panel.reps} reps, SBC "
         f"{panel.sbc_datasets_per_family}/family (release {digest[:16]})")
-    base, source = baseline_report(lane, panel, digest=digest, use_queue=use_queue)
-    log(f"[gate {gate['id']}] baseline autoresearch/lanes/{lane}/start.py: {source} ({base.outcome})")
-    if base.outcome != "passed" and is_official(gate, panel):
-        # The official panel: without a passing start report there is no verdict to give or post.
-        raise SetupError(f"autoresearch/lanes/{lane}/start.py did not pass on the official panel "
-                         f"({base.outcome}: {base.reason}); no speed-up can be measured here")
+    from . import v2_eval
+
+    # A density-only submission (requires = [] on lane O or C2) is measured against the lane's
+    # gradient-free start_density_only.py, never against Stan NUTS. The tier is read from the file
+    # first; the candidate's own handshake (its report's `requires`) is binding, and a baseline of
+    # the other tier is replaced before the verdict.
+    tier = submission_tier(submission, lane)
+
+    def fetch_baseline(t: str):
+        dens = t == "density_only"
+        name = v2_eval.start_name(t)
+        b, src = baseline_report(lane, panel, digest=digest, use_queue=use_queue, density_only=dens)
+        log(f"[gate {gate['id']}] baseline autoresearch/lanes/{lane}/{name}: {src} ({b.outcome})")
+        if b.outcome != "passed" and is_official(gate, panel):
+            # The official panel: without a passing start report there is no verdict to give or post.
+            raise SetupError(f"autoresearch/lanes/{lane}/{name} did not pass on the official panel "
+                             f"({b.outcome}: {b.reason}); no speed-up can be measured here")
+        return b, src
+
+    base, source = fetch_baseline(tier)
     cand = evaluate(submission, lane, panel, use_queue=use_queue)
+    if cand.requires is None:
+        # No replicate reached the worker's handshake (the file failed before it): the static
+        # declaration stands in, so the failed report pairs with the baseline already chosen.
+        cand.requires = v2_eval.declared_requires(submission)
+        cand.capability_tier = v2_eval.report_tier(cand)
+    if v2_eval.report_tier(cand) != v2_eval.report_tier(base):
+        base, source = fetch_baseline(v2_eval.report_tier(cand))
     selected = list(panel.models)
     full = list(gate["required"]) + list(gate["reported"])
     result = verdict(gate, panel, base, cand, digest=digest,
@@ -435,6 +523,7 @@ def flywheel_fields(
     result: dict,
     *,
     verified_speedup: float | None = None,
+    verified_ci_low: float | None = None,
     eval_digest: str | None = None,
     panel_version: str | None = None,
     sbc_passed: bool | None = None,
@@ -458,16 +547,17 @@ def flywheel_fields(
                     "real_gate": result["gate_id"], "real_models_passed": passed_models}
     if result.get("real_ess_per_cost") is not None:
         fields["real_ess_per_cost"] = float(result["real_ess_per_cost"])
-    given = {"verified_speedup": verified_speedup, "eval_digest": eval_digest, "panel_version": panel_version,
+    given = {"verified_speedup": verified_speedup, "verified_ci_low": verified_ci_low,
+             "eval_digest": eval_digest, "panel_version": panel_version,
              "sbc_passed": sbc_passed, "invariance_passed": invariance_passed}
     for key, val in given.items():
         val = result.get(key) if val is None else val
         if val is None:
             continue
-        if key == "verified_speedup":
+        if key in ("verified_speedup", "verified_ci_low"):
             num = float(val)
             if not math.isfinite(num) or num <= 0:
-                raise ValueError(f"verified_speedup must be a finite number above 0, got {val!r}")
+                raise ValueError(f"{key} must be a finite number above 0, got {val!r}")
             fields[key] = num
         elif key in ("sbc_passed", "invariance_passed"):
             if not isinstance(val, bool):

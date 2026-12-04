@@ -58,7 +58,7 @@ class ApproxBudget:
 
 # Explicit cost weights for synthetic fixtures (shapes, prior-simulated SBC targets) only. A Stan
 # target is priced with cost.weights_for(model); a missing Stan price is a SetupError.
-SYNTHETIC_COST_WEIGHTS: dict[str, float] = {"r_grad": 2.0}
+SYNTHETIC_COST_WEIGHTS: dict[str, float] = {"r_grad": 2.0, "r_hvp": 4.0}
 
 
 def normalize_weighted_draws(
@@ -399,12 +399,12 @@ def worst_functional(spec: FunctionalSpec, errors: np.ndarray) -> tuple[float, s
 # ---------------------------------------------------------------------------
 
 TOLERANCE_SD = 0.10  # the 0.1-SD bench gate; strict: an upper bound of exactly 0.10 is unproven
-ALPHA_RIGHT = 0.005  # one-sided level of the equivalence ("right") bound, per functional
+ALPHA_RIGHT = 0.025  # one-sided level of the equivalence ("right") bound, per functional (intersection-union)
 ALPHA_WRONG_FAMILY = 0.01  # family-wise level of the failure ("wrong") bound, split over functionals
 MIN_GATED_REPS = 3
-CLASS_FLOOR = 0.50  # a required model below 0.5x of the baseline breaks the class floor
-PROMOTION_BAR = 1.20  # AGENTS.md rule 7: a gain under 20% is noise
-N_BOOT = 1000
+CLASS_FLOOR = 0.50  # a required model below 0.5x of the baseline (and model CI upper < 1.0) breaks the class floor
+PROMOTION_BAR = 1.20  # AGENTS.md rule 7: a gain under 20% is noise (and paired bootstrap ci_low must exceed 1.0)
+N_BOOT = 10_000
 
 MODEL_STATUSES = ("passed_0.1sd_gate", "failed_bias", "unproven", "error", "diagnostic_only")
 OUTCOMES = ("passed", "floor_violation", "unproven", "failed_bias", "kernel_failed", "sbc_failed", "invalid",
@@ -412,6 +412,61 @@ OUTCOMES = ("passed", "floor_violation", "unproven", "failed_bias", "kernel_fail
 # Lanes whose gated verdict also needs a kernel gate: C2's exact-draw global-balance invariance on the
 # analytic shapes targets plus its own fresh-process replay (v2_lanes.check_c2_invariance).
 KERNEL_GATED_LANES = ("C2",)
+# Lanes with a density-only starting baseline (autoresearch/lanes/<lane>/start_density_only.py). A
+# submission of these lanes that declares `requires = []` is paired with that file, never with the
+# gradient-based start.py. On C1 and C3 the parent's own kernel uses gradients whatever the
+# submission declares, so every C1 / C3 submission is in the "grad" tier.
+DENSITY_ONLY_LANES = ("O", "C2")
+CAPABILITY_TIERS = ("grad", "density_only")
+
+
+def capability_tier(requires: list[str] | None, lane: str) -> str:
+    """"density_only" for a submission of a DENSITY_ONLY_LANES lane that declared no derivatives
+    (requires == []), else "grad". `requires` None (a report from before tiers were recorded, or a
+    submission whose handshake never ran) is "grad"."""
+    if requires is None or lane not in DENSITY_ONLY_LANES:
+        return "grad"
+    return "density_only" if len(requires) == 0 else "grad"
+
+
+def report_tier(rep: "V2EvalReport") -> str:
+    return capability_tier(rep.requires, rep.lane)
+
+
+def declared_requires(path: Path | str) -> list[str] | None:
+    """The `requires` a submission file declares, read statically (no code runs): the literal of a
+    top-level `requires = [...]` assignment, ["grad"] when there is none (v2_ipc._read_requires'
+    default), None when it is not a plain list or tuple of strings. The worker's handshake is the
+    binding declaration; this only lets a caller pick a baseline before the run."""
+    import ast
+
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return None
+    found: Any = ["grad"]
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else (
+            [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else [])
+        if any(isinstance(t, ast.Name) and t.id == "requires" for t in targets):
+            try:
+                found = ast.literal_eval(node.value)
+            except (ValueError, TypeError, SyntaxError):
+                return None
+    if isinstance(found, tuple):
+        found = list(found)
+    if not (isinstance(found, list) and all(isinstance(x, str) for x in found)):
+        return None
+    return found
+
+
+def requires_from_records(records: list["ReplicateRecord"]) -> list[str] | None:
+    """The one `requires` every replicate that got as far as the worker's handshake declared
+    (sorted), None when none did. ContractError when two replicates declared different lists."""
+    seen = {tuple(sorted(r.requires)) for r in records if r.requires is not None}
+    if len(seen) > 1:
+        raise ContractError(f"replicates declared different `requires`: {sorted(list(x) for x in seen)}")
+    return list(next(iter(seen))) if seen else None
 
 
 @dataclass
@@ -441,17 +496,64 @@ class GateDecision:
     worst_lower_functional: str = ""
 
 
+def _stratified_mean_se(e: np.ndarray, strata: list[str] | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Mean error, empirical SE, and Welch-Satterthwaite t-df across replicates.
+
+    When `strata` defines H >= 2 distinct budget strata each with at least 3 replicates, returns
+    the equal-weight mean of stratum means, the stratified SE sqrt(sum_h (1/H)^2 s_h^2 / n_h),
+    and per-functional Welch-Satterthwaite df in [min_h(n_h - 1), sum_h(n_h - 1)]. Otherwise
+    returns pooled mean, SE and df = R - 1 (broadcast to J)."""
+    r, j = e.shape
+    if strata is not None and len(strata) == r:
+        groups: dict[str, list[int]] = {}
+        for i, s in enumerate(strata):
+            groups.setdefault(str(s), []).append(i)
+        if len(groups) >= 2 and all(len(idx) >= 3 for idx in groups.values()):
+            h = len(groups)
+            means = []
+            var_terms = []
+            dfs = []
+            for idx in groups.values():
+                sub = e[idx]
+                const_h = np.ptp(sub, axis=0) == 0.0
+                mh = np.where(const_h, sub[0], np.mean(sub, axis=0))
+                vh = np.where(const_h, 0.0, np.var(sub, axis=0, ddof=1))
+                means.append(mh)
+                var_terms.append(vh / len(idx))
+                dfs.append(len(idx) - 1)
+            const_all = np.ptp(e, axis=0) == 0.0
+            m = np.where(const_all, e[0], np.mean(np.stack(means, axis=0), axis=0))
+            v_stack = np.stack(var_terms, axis=0)  # (H, J)
+            v_sum = np.sum(v_stack, axis=0)
+            se_emp = np.where(const_all, 0.0, np.sqrt(v_sum) / float(h))
+            df_arr = np.asarray(dfs, dtype=np.float64)[:, None]
+            denom = np.sum((v_stack * v_stack) / df_arr, axis=0)
+            df_min = float(min(dfs))
+            df_max = float(sum(dfs))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ws = np.where(denom > 0.0, (v_sum * v_sum) / np.where(denom > 0.0, denom, 1.0), df_max)
+            df_vec = np.clip(ws, df_min, df_max)
+            return m, se_emp, df_vec
+    # A constant column takes its stored value as the mean and exactly zero spread: np.mean of R
+    # equal floats can round (0.1 x 22 -> 0.10000000000000002) and flip a verdict at the boundary.
+    const = np.ptp(e, axis=0) == 0.0
+    m = np.where(const, e[0], np.mean(e, axis=0))
+    se_emp = np.where(const, 0.0, np.std(e, axis=0, ddof=1) / math.sqrt(r))
+    return m, se_emp, np.full(j, float(r - 1), dtype=np.float64)
+
+
 def gate_decision(errors: np.ndarray, ref_mcse_sd: np.ndarray, disputed: np.ndarray, positive_sd: np.ndarray,
                   names: list[str], *, tolerance_sd: float = TOLERANCE_SD, alpha_right: float = ALPHA_RIGHT,
-                  alpha_wrong_family: float = ALPHA_WRONG_FAMILY) -> GateDecision:
+                  alpha_wrong_family: float = ALPHA_WRONG_FAMILY, strata: list[str] | None = None) -> GateDecision:
     """failed_bias > unproven > passed_0.1sd_gate for one model (errors are decided by the caller).
 
     For each functional j with reference SD > 0, over R replicates:
-        m_j = mean(e_j),  se_emp_j = std(e_j, ddof=1) / sqrt(R),  mcse_j = ref_mcse_sd[j]
-    The reference MCSE is one number shared by every replicate (all replicates are compared with
-    the same reference), so it is NOT divided by sqrt(R).
-        upper_j = |m_j| + t(1 - a_r, R-1) * se_emp_j + z(1 - a_r) * mcse_j
-        lower_j = |m_j| - (t(1 - a_w, R-1) * se_emp_j + z(1 - a_w) * mcse_j)
+        m_j, se_emp_j, df_j from _stratified_mean_se(errors, strata) (equal-weight stratum mean,
+        stratified SE and Welch-Satterthwaite df in [min(n_h - 1), sum(n_h - 1)] when H >= 2 strata
+        each have n_h >= 3, else pooled mean/SE with df = R - 1); mcse_j = ref_mcse_sd[j] (shared
+        once, not / sqrt(R)).
+        upper_j = |m_j| + sqrt((t(1 - a_r, df_j) * se_emp_j)^2 + (z(1 - a_r) * mcse_j)^2)
+        lower_j = |m_j| - sqrt((t(1 - a_w, df_j) * se_emp_j)^2 + (z(1 - a_w) * mcse_j)^2)
     with a_w = alpha_wrong_family / (2 * max(1, n_pos_non_disputed)). A disputed functional (the
     reference's halves disagree) cannot fail the run, so it is left out of the wrong bound, but it
     must still be inside the tolerance to pass (it is in the right bound). failed_bias iff some
@@ -473,17 +575,15 @@ def gate_decision(errors: np.ndarray, ref_mcse_sd: np.ndarray, disputed: np.ndar
     wrong_mask = pos & ~disp
     n_wrong = int(wrong_mask.sum())
     a_w = alpha_wrong_family / (2.0 * max(1, n_wrong))
-    t_r = float(student_t.ppf(1.0 - alpha_right, df=r - 1))
+    m, se_emp, df = _stratified_mean_se(e, strata)
+    t_r_vec = np.asarray(student_t.ppf(1.0 - alpha_right, df=df), dtype=np.float64)
     z_r = float(norm.ppf(1.0 - alpha_right))
-    t_w = float(student_t.ppf(1.0 - a_w, df=r - 1))
+    t_w_vec = np.asarray(student_t.ppf(1.0 - a_w, df=df), dtype=np.float64)
     z_w = float(norm.ppf(1.0 - a_w))
-    # A constant column takes its stored value as the mean and exactly zero spread: np.mean of R
-    # equal floats can round (0.1 x 22 -> 0.10000000000000002) and flip a verdict at the boundary.
-    const = np.ptp(e, axis=0) == 0.0
-    m = np.where(const, e[0], np.mean(e, axis=0))
-    se_emp = np.where(const, 0.0, np.std(e, axis=0, ddof=1) / math.sqrt(r))
-    upper = np.abs(m) + t_r * se_emp + z_r * mc
-    lower = np.abs(m) - (t_w * se_emp + z_w * mc)
+    upper = np.abs(m) + np.hypot(t_r_vec * se_emp, z_r * mc)
+    lower = np.abs(m) - np.hypot(t_w_vec * se_emp, z_w * mc)
+    t_r = float(np.max(t_r_vec[pos])) if n_pos else (float(np.max(t_r_vec)) if j else float("nan"))
+    t_w = float(np.max(t_w_vec[wrong_mask])) if n_wrong else (float(np.max(t_w_vec)) if j else float("nan"))
     up_list = [float(upper[k]) if pos[k] else None for k in range(j)]
     lo_list = [float(lower[k]) if wrong_mask[k] else None for k in range(j)]
     out = GateDecision(status="unproven", reason="", reps=r, tolerance_sd=float(tolerance_sd),
@@ -571,6 +671,8 @@ class ReplicateRecord:
     worst_functional: str = ""
     error: str | None = None
     diagnostics: dict = field(default_factory=dict)  # lane-specific parent observations (C1-C3)
+    requires: list[str] | None = None  # what the worker declared at its handshake (None: never reached)
+    oracle_roundtrips: int = 0  # IPC oracle frames served (1 per scalar or batch request)
 
 
 @dataclass
@@ -662,7 +764,8 @@ def finalize_target(rep: TargetEvalReport, *, tolerance_sd: float = TOLERANCE_SD
         rep.below_reference_resolution = [False] * len(names)
     if rep.mode == "gated" and rep.status != "error":
         g = gate_decision(np.asarray(rep.replicate_errors, dtype=np.float64), mc, disp, pos, names,
-                          tolerance_sd=tolerance_sd, alpha_right=alpha_right, alpha_wrong_family=alpha_wrong_family)
+                          tolerance_sd=tolerance_sd, alpha_right=alpha_right, alpha_wrong_family=alpha_wrong_family,
+                          strata=[r.stratum for r in ok])
         from dataclasses import asdict
 
         rep.gate = asdict(g)
@@ -685,6 +788,10 @@ class V2EvalReport:
     sbc: dict | None = None  # v2_sbc.SBCReport as a dict, when run
     lane: str = "O"  # O, C1, C2 or C3 (harness/v2_lanes.py); every lane is scored the same way
     lane_gate: dict | None = None  # C2: v2_lanes.C2InvarianceReport as a dict (gated mode only)
+    # The submission's declared `requires` (the same on every replicate, requires_from_records) and
+    # its capability tier (capability_tier): "density_only" reports pair only with density-only ones.
+    requires: list[str] | None = None
+    capability_tier: str = "grad"
     note: str = ("Diagnostic mode: replicates measure cost and error. No gate pass, speed-up or floor "
                  "decision is made.")
 
@@ -793,6 +900,87 @@ def fixed_plans(model: str, budget: ApproxBudget, reps: int, panel_seed: int) ->
     return [ReplicatePlan(r, replicate_seed(panel_seed, model, r), "fixed", budget) for r in range(reps)]
 
 
+_PROC_TARGET_CACHE: dict[tuple[str, str, str], tuple[Any, FunctionalSpec]] = {}
+
+
+def _run_stan_replicate_proc(args: tuple) -> tuple[ReplicateRecord, np.ndarray | None]:
+    """Top-level picklable worker for process-isolated parallel StanTarget replicates.
+
+    BridgeStan libraries compiled without STAN_THREADS share a process-global autodiff arena, so
+    parallel replicates must run in separate OS processes (never threads)."""
+    from . import v2_lanes, v2_targets
+
+    (model_name, library_str, data_str, cost_weights, setup_wall_s, constrained_names,
+     submission_str, lane, plan_rep_id, plan_seed, plan_stratum, budget_dict, strict_sandbox) = args
+    key = (model_name, library_str, data_str)
+    cached = _PROC_TARGET_CACHE.get(key)
+    if cached is None:
+        # Use load_stan_target so APIN_PREBUILT_DIR and bundled libtbb preloading work identically.
+        build_dir = Path(library_str).parent.parent
+        tgt = v2_targets.load_stan_target(model_name, build_dir=build_dir, fetch=False)
+        spec = FunctionalSpec.from_reference(tgt.ref)
+        cached = (tgt, spec)
+        _PROC_TARGET_CACHE[key] = cached
+    tgt, spec = cached
+    b = ApproxBudget(max_draws=int(budget_dict["max_draws"]), max_evaluations=int(budget_dict["max_evaluations"]),
+                     max_seconds=float(budget_dict["max_seconds"]))
+    rec = ReplicateRecord(rep_id=int(plan_rep_id), seed=int(plan_seed),
+                          requested_budget=dict(budget_dict), stratum=str(plan_stratum))
+    try:
+        res = v2_lanes.run_lane(lane, tgt.sampling_target(), Path(submission_str), b, seed=int(plan_seed),
+                                cost_weights=tgt.cost_weights, strict_sandbox=bool(strict_sandbox))
+        rec.diagnostics = dict(res.diagnostics)
+        rec.requires = sorted(str(x) for x in res.requires)
+        rec.n_draws, rec.density_evals, rec.gradient_evals = res.n_draws, res.density_evals, res.gradient_evals
+        rec.oracle_roundtrips = int(getattr(res, "oracle_roundtrips", 0))
+        rec.cost, rec.candidate_wall_s, rec.overhead_ratio = res.cost, res.candidate_wall_s, res.overhead_ratio
+        t0 = time.perf_counter()
+        constrained = tgt.constrain_draws(res.draws)
+        lp = tgt.scoring_lp(res.draws) if spec.ref.has_lp else None
+        err = evaluate_functionals(spec, constrained, lp, res.weights)
+        rec.scoring_wall_s = time.perf_counter() - t0
+        rec.max_abs_err_sd, rec.worst_functional = worst_functional(spec, err)
+        return rec, err
+    except SetupError:
+        raise
+    except Exception as exc:
+        partial = getattr(exc, "v2_partial", None) or {}
+        rec.density_evals = int(partial.get("density_evals", rec.density_evals))
+        rec.gradient_evals = int(partial.get("gradient_evals", rec.gradient_evals))
+        if rec.candidate_wall_s is None and "candidate_wall_s" in partial:
+            rec.candidate_wall_s = float(partial["candidate_wall_s"])
+        if partial.get("diagnostics"):
+            rec.diagnostics = dict(partial["diagnostics"])
+        if isinstance(partial.get("requires"), list):
+            rec.requires = sorted(str(x) for x in partial["requires"])
+        rec.error = f"{type(exc).__name__}: {exc}"
+        return rec, None
+
+
+def _eval_workers(n_plans: int, target: Any) -> int:
+    """Replicate concurrency for real StanTarget runs (separate spawned processes).
+    Controlled by APIN_EVAL_WORKERS; defaults to min(2, cpu_count) for real StanTargets."""
+    import os
+    import sys
+
+    from . import v2_targets
+
+    if (n_plans < 2 or not isinstance(target, v2_targets.StanTarget)
+            or target.library is None or target.data_path is None):
+        return 1
+    # Under `python -I` (isolated mode), spawned children ignore PYTHONPATH and cannot import a
+    # checkout's `harness` unless it is installed in site-packages; stay single-process there.
+    if sys.flags.isolated:
+        return 1
+    raw = os.environ.get("APIN_EVAL_WORKERS")
+    if raw is not None and raw.strip():
+        try:
+            return max(1, min(n_plans, int(raw)))
+        except ValueError:
+            return 1
+    return max(1, min(2, n_plans, os.cpu_count() or 1))
+
+
 def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget | None = None, *,
                       reps: int | None = None, panel_seed: int = DEFAULT_PANEL_SEED, strict_sandbox: bool = True,
                       spec: FunctionalSpec | None = None, plans: list | None = None, mode: str = "diagnostic",
@@ -802,6 +990,9 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
     Either `plans` (from v2_panel.replicate_schedule) or `budget` + `reps`. The first failing
     replicate stops the model with status "error" (its partial diagnostics are kept). The plans,
     functionals and scoring never depend on the lane."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
     from . import v2_lanes
 
     if lane not in v2_lanes.LANES:
@@ -823,22 +1014,25 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
     records: list[ReplicateRecord] = []
     errors_ok: list[np.ndarray] = []
     status, reason = ("diagnostic_only" if mode == "diagnostic" else "pending"), ""
-    for plan in plans:
+
+    def _run_one(plan, tgt) -> tuple[ReplicateRecord, np.ndarray | None]:
         b = plan.budget
         rec = ReplicateRecord(rep_id=plan.rep_id, seed=plan.seed, requested_budget=_budget_dict(b), stratum=plan.stratum)
         try:
-            res = v2_lanes.run_lane(lane, target.sampling_target(), submission, b, seed=plan.seed,
-                                    cost_weights=target.cost_weights, strict_sandbox=strict_sandbox)
+            res = v2_lanes.run_lane(lane, tgt.sampling_target(), submission, b, seed=plan.seed,
+                                    cost_weights=tgt.cost_weights, strict_sandbox=strict_sandbox)
             rec.diagnostics = dict(res.diagnostics)
+            rec.requires = sorted(str(x) for x in res.requires)
             rec.n_draws, rec.density_evals, rec.gradient_evals = res.n_draws, res.density_evals, res.gradient_evals
+            rec.oracle_roundtrips = int(getattr(res, "oracle_roundtrips", 0))
             rec.cost, rec.candidate_wall_s, rec.overhead_ratio = res.cost, res.candidate_wall_s, res.overhead_ratio
             t0 = time.perf_counter()
-            constrained = target.constrain_draws(res.draws)
-            lp = target.scoring_lp(res.draws) if spec.ref.has_lp else None
+            constrained = tgt.constrain_draws(res.draws)
+            lp = tgt.scoring_lp(res.draws) if spec.ref.has_lp else None
             err = evaluate_functionals(spec, constrained, lp, res.weights)
             rec.scoring_wall_s = time.perf_counter() - t0
             rec.max_abs_err_sd, rec.worst_functional = worst_functional(spec, err)
-            errors_ok.append(err)
+            return rec, err
         except SetupError:
             raise
         except Exception as exc:
@@ -849,11 +1043,58 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
                 rec.candidate_wall_s = float(partial["candidate_wall_s"])
             if partial.get("diagnostics"):
                 rec.diagnostics = dict(partial["diagnostics"])
+            if isinstance(partial.get("requires"), list):
+                rec.requires = sorted(str(x) for x in partial["requires"])
             rec.error = f"{type(exc).__name__}: {exc}"
+            return rec, None
+
+    workers = _eval_workers(len(plans), target)
+    if workers <= 1:
+        for plan in plans:
+            rec, err = _run_one(plan, target)
             records.append(rec)
-            status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
-            break
-        records.append(rec)
+            if rec.error is not None:
+                status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
+                break
+            errors_ok.append(err)
+    else:
+        import os
+
+        sub_str = str(Path(submission).resolve())
+        lib_str = str(Path(target.library).resolve())
+        data_str = str(Path(target.data_path).resolve())
+        root_str = str(Path(__file__).resolve().parent.parent)
+        old_pp = os.environ.get("PYTHONPATH")
+        pp_parts = [p for p in (old_pp or "").split(os.pathsep) if p]
+        if root_str not in pp_parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join([root_str, *pp_parts])
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+                for start in range(0, len(plans), workers):
+                    batch = plans[start : start + workers]
+                    payloads = [
+                        (target.name, lib_str, data_str, target.cost_weights, target.setup_wall_s,
+                         target.constrained_names, sub_str, lane, p.rep_id, p.seed, p.stratum,
+                         _budget_dict(p.budget), strict_sandbox)
+                        for p in batch
+                    ]
+                    results = list(pool.map(_run_stan_replicate_proc, payloads))
+                    failed = False
+                    for plan, (rec, err) in zip(batch, results):
+                        records.append(rec)
+                        if rec.error is not None:
+                            status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
+                            failed = True
+                            break
+                        errors_ok.append(err)
+                    if failed:
+                        break
+        finally:
+            if old_pp is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = old_pp
 
     rep = TargetEvalReport(
         model=target.name, status=status, reason=reason, setup_wall_s=float(target.setup_wall_s),
@@ -884,10 +1125,11 @@ class PairedComparison:
     ci_low: float | None
     ci_high: float | None
     n_boot: int
-    promotes: bool  # passed, a passing SBC of the same source and panel, and raw_speedup >= PROMOTION_BAR
+    promotes: bool  # passed, SBC+gate+baseline bound, raw_speedup >= PROMOTION_BAR and finite ci_low > 1.0
     baseline_outcome: str
     candidate_outcome: str
     sbc_ok: bool = False  # the candidate carries a passing SBC report bound to its source and panel
+    per_model_ci: dict = field(default_factory=dict)  # {model: [ci_low, ci_high]} from paired bootstrap
 
     def to_dict(self) -> dict:
         from dataclasses import asdict
@@ -908,6 +1150,11 @@ def check_pairing(baseline: V2EvalReport, candidate: V2EvalReport) -> None:
     if baseline.lane != candidate.lane:
         raise ValueError(f"reports come from different lanes ({baseline.lane} vs {candidate.lane}): a speed-up is "
                          "measured against the candidate's own lane")
+    tb_, tc_ = report_tier(baseline), report_tier(candidate)
+    if tb_ != tc_:
+        raise ValueError(f"reports come from different capability tiers ({tb_} baseline vs {tc_} candidate): a "
+                         "density-only submission is measured only against a density-only baseline "
+                         "(start_density_only.py), a gradient one only against start.py")
     pb, pc = baseline.panel or {}, candidate.panel or {}
     if not pb or pb != pc:
         raise ValueError("reports come from different panels (panel spec, panel_version or panel_seed differ)")
@@ -944,8 +1191,10 @@ def check_pairing(baseline: V2EvalReport, candidate: V2EvalReport) -> None:
             continue
         if kb != kc:
             raise ValueError(f"{tb.model}: per-replicate seeds/budgets/strata differ")
-        if len(kb) != baseline.reps or [x[0] for x in kb] != list(range(baseline.reps)):
-            raise ValueError(f"{tb.model}: replicates are not the panel's full list 0..{baseline.reps - 1}")
+        expected_reps = (int(pb["reported_reps"])
+                         if (not tb.required and pb.get("reported_reps") is not None) else baseline.reps)
+        if len(kb) != expected_reps or [x[0] for x in kb] != list(range(expected_reps)):
+            raise ValueError(f"{tb.model}: replicates are not the panel's full list 0..{expected_reps - 1}")
         if len(tb.replicate_errors) != len(kb) or len(tc.replicate_errors) != len(kc):
             raise ValueError(f"{tb.model}: replicate errors do not cover every replicate")
 
@@ -968,29 +1217,54 @@ def _model_arrays(t: TargetEvalReport) -> tuple[np.ndarray, np.ndarray, np.ndarr
     return e, 2.0 * mc * mc, mask, costs
 
 
-def bootstrap_speedup(pairs: list[tuple[TargetEvalReport, TargetEvalReport]], *, n_boot: int = N_BOOT,
-                      seed: int = 0, paired: bool = True) -> np.ndarray:
-    """Bootstrap distribution of the geometric-mean ESS_eff-per-cost ratio.
+def _stratified_boot_indices(rng: np.random.Generator, strata: list[str], n_boot: int, r: int) -> np.ndarray:
+    """Stratified bootstrap indices (n_boot, r): resample within each stratum when >= 2 strata exist."""
+    if len(strata) == r:
+        groups: dict[str, list[int]] = {}
+        for i, s in enumerate(strata):
+            groups.setdefault(str(s), []).append(i)
+        if len(groups) >= 2:
+            parts = []
+            for idx_list in groups.values():
+                arr = np.asarray(idx_list, dtype=np.intp)
+                parts.append(arr[rng.integers(0, arr.size, size=(n_boot, arr.size))])
+            return np.concatenate(parts, axis=1)
+    return rng.integers(0, r, size=(n_boot, r))
 
-    Paired within-model replicate-block bootstrap: for each required model independently, draw R
-    replicate indices with replacement and apply the SAME indices to baseline and candidate (their
-    replicate r ran the same seed and budget), then recompute ESS_eff, mean cost and the ratio.
-    `paired=False` draws separate indices for each side (for comparison only)."""
+
+def bootstrap_model_ratios(pairs: list[tuple[TargetEvalReport, TargetEvalReport]], *, n_boot: int = N_BOOT,
+                           seed: int = 0, paired: bool = True) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Stratified paired within-model replicate-block bootstrap.
+
+    Returns (geomean_speedup[n_boot], {model: model_ratio[n_boot]}). Within each model and budget
+    stratum, replicate indices are drawn with replacement and shared across baseline and candidate
+    when `paired=True`, recomputing worst-functional ESS_eff, mean cost and the ratio."""
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0xB0075]))
     logs = np.zeros(n_boot)
+    per_model: dict[str, np.ndarray] = {}
     for tb, tc in pairs:
         eb, fb, mb, cb = _model_arrays(tb)
         ec, fc, mcand, cc = _model_arrays(tc)
         r = eb.shape[0]
         if r == 0 or ec.shape != eb.shape or cb.shape != (r,) or cc.shape != (r,):
             raise ValueError(f"{tb.model}: baseline and candidate replicate arrays do not match")
-        ib = rng.integers(0, r, size=(n_boot, r))
-        ic = ib if paired else rng.integers(0, r, size=(n_boot, r))
+        strata = [rec.stratum for rec in tb.ok_records()]
+        ib = _stratified_boot_indices(rng, strata, n_boot, r)
+        ic = ib if paired else _stratified_boot_indices(rng, strata, n_boot, r)
         sb = _ess_batch(eb[ib], fb, mb) / np.mean(cb[ib], axis=1)
         sc = _ess_batch(ec[ic], fc, mcand) / np.mean(cc[ic], axis=1)
         with np.errstate(divide="ignore", invalid="ignore"):
-            logs += np.log(sc / sb)
-    return np.exp(logs / max(1, len(pairs)))
+            ratio = sc / sb
+            per_model[tb.model] = ratio
+            logs += np.log(ratio)
+    return np.exp(logs / max(1, len(pairs))), per_model
+
+
+def bootstrap_speedup(pairs: list[tuple[TargetEvalReport, TargetEvalReport]], *, n_boot: int = N_BOOT,
+                      seed: int = 0, paired: bool = True) -> np.ndarray:
+    """Bootstrap distribution of the geometric-mean ESS_eff-per-cost ratio."""
+    dist, _ = bootstrap_model_ratios(pairs, n_boot=n_boot, seed=seed, paired=paired)
+    return dist
 
 
 def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n_boot: int = N_BOOT,
@@ -999,9 +1273,10 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
     """Speed-up of `candidate` over `baseline` on the same panel (check_pairing first).
 
     r_m = cand.ess_eff_per_cost / base.ess_eff_per_cost per required model; raw_speedup is their
-    geometric mean. A model under `class_floor` is a floor violation: raw_speedup is kept,
-    effective_speedup is 0.0. A candidate that did not pass the gate gets its own outcome and
-    effective_speedup 0.0. The 95% CI is the paired within-model replicate-block bootstrap."""
+    geometric mean. Two-part class floor: a required model violates the floor when r_m < class_floor
+    and its paired bootstrap 97.5% upper bound is below 1.0 (or when bootstrap is disabled).
+    Promotion requires outcome == 'passed', bound SBC/gate/baseline, raw_speedup >= promotion_bar,
+    and a finite unrounded 2.5th percentile ci_low > 1.0."""
     check_pairing(baseline, candidate)
     req = [(tb, tc) for tb, tc in zip(baseline.targets, candidate.targets) if tb.required]
     if not req:
@@ -1019,11 +1294,12 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
         else:
             wall[tb.model] = None
     raw = wall_sp = ci_lo = ci_hi = None
+    per_model_ci: dict[str, list[float] | None] = {}
     floor = False
+    floor_bad: list[str] = []
     if usable:
         vals = list(ratios.values())
         raw = math.exp(sum(math.log(v) if v > 0 else -math.inf for v in vals) / len(vals)) if all(v > 0 for v in vals) else 0.0
-        floor = any(v < class_floor for v in vals)
         if all(v is not None and v > 0 for v in wall.values()):
             wall_sp = math.exp(sum(math.log(v) for v in wall.values()) / len(wall))
         if n_boot > 0:
@@ -1031,10 +1307,19 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
 
             seed = boot_seed if boot_seed is not None else (int(baseline.panel_seed) ^ zlib.crc32(
                 str((baseline.panel or {}).get("panel_version", "")).encode("utf-8")))
-            dist = bootstrap_speedup(req, n_boot=n_boot, seed=seed, paired=True)
+            dist, model_dists = bootstrap_model_ratios(req, n_boot=n_boot, seed=seed, paired=True)
             dist = dist[np.isfinite(dist)]
             if dist.size:
                 ci_lo, ci_hi = float(np.percentile(dist, 2.5)), float(np.percentile(dist, 97.5))
+            for m, md in model_dists.items():
+                md = md[np.isfinite(md)]
+                per_model_ci[m] = ([float(np.percentile(md, 2.5)), float(np.percentile(md, 97.5))]
+                                   if md.size else None)
+        for m, v in ratios.items():
+            mci = per_model_ci.get(m)
+            if v < class_floor and (mci is None or mci[1] < 1.0):
+                floor_bad.append(m)
+        floor = bool(floor_bad)
     cand_out = candidate.outcome
     if baseline.outcome == "invalid":
         outcome, reason, eff = "invalid", f"baseline invalid: {baseline.reason}", 0.0
@@ -1045,39 +1330,54 @@ def compare_paired_reports(baseline: V2EvalReport, candidate: V2EvalReport, *, n
     elif not usable:
         outcome, reason, eff = "invalid", "a required model has no ESS_eff per cost", 0.0
     elif floor:
-        bad = [m for m, v in ratios.items() if v < class_floor]
-        outcome, reason, eff = "floor_violation", f"below the {class_floor}x class floor on {bad}", 0.0
+        outcome, reason, eff = "floor_violation", f"below the {class_floor}x class floor on {floor_bad}", 0.0
     else:
         outcome, reason, eff = "passed", "", raw
     sbc_ok = sbc_binds(candidate)
     gate_ok = lane_gate_binds(candidate)
-    base_ok = baseline_is_lane_start(baseline)
+    base_ok = baseline_is_lane_start(baseline, candidate=candidate)
+    ci_ok = ci_lo is not None and math.isfinite(ci_lo) and ci_lo > 1.0
     if outcome == "passed" and not sbc_ok:
         reason = "no passing SBC report bound to this source and panel: not promotable"
     elif outcome == "passed" and not gate_ok:
         reason = f"no passing {candidate.lane} kernel gate for this source and panel: not promotable"
     elif outcome == "passed" and not base_ok:
-        reason = (f"the baseline is not autoresearch/lanes/{baseline.lane}/start.py: the speed-up is reported "
-                  "but not promotable")
+        reason = (f"the baseline is not autoresearch/lanes/{baseline.lane}/{start_name(report_tier(candidate))}: "
+                  "the speed-up is reported but not promotable")
+    elif outcome == "passed" and raw is not None and raw >= promotion_bar and not ci_ok:
+        reason = f"paired bootstrap 95% lower bound {ci_lo} is not above 1.0: not promotable"
     return PairedComparison(
         outcome=outcome, reason=reason, raw_speedup=raw, effective_speedup=eff, wall_speedup=wall_sp,
         per_model_ratio=ratios, per_model_wall_ratio=wall, floor_violated=floor, class_floor=class_floor,
         ci_low=ci_lo, ci_high=ci_hi, n_boot=int(n_boot),
         promotes=bool(outcome == "passed" and sbc_ok and gate_ok and base_ok and raw is not None
-                      and raw >= promotion_bar),
+                      and raw >= promotion_bar and ci_ok),
         baseline_outcome=baseline.outcome, candidate_outcome=cand_out, sbc_ok=sbc_ok,
+        per_model_ci=per_model_ci,
     )
 
 
-def baseline_is_lane_start(rep: V2EvalReport) -> bool:
-    """True when `rep` scored the lane's own starting code (autoresearch/lanes/<lane>/start.py, read
-    by the verifier now): the denominator of a promotable speed-up."""
+def start_name(tier: str = "grad") -> str:
+    """The starting-code file of a capability tier: start.py, or start_density_only.py."""
+    if tier not in CAPABILITY_TIERS:
+        raise ValueError(f"unknown capability tier {tier!r}")
+    return "start_density_only.py" if tier == "density_only" else "start.py"
+
+
+def baseline_is_lane_start(rep: V2EvalReport, candidate: V2EvalReport | None = None) -> bool:
+    """True when `rep` scored the lane's own starting code of its capability tier, read by the
+    verifier now: autoresearch/lanes/<lane>/start.py for a gradient report, start_density_only.py
+    for a density-only one (report_tier). With `candidate`, the candidate's tier must also be the
+    baseline's: the denominator of a promotable speed-up."""
     import hashlib
 
     from .models import ROOT
 
+    tier = report_tier(rep)
+    if candidate is not None and report_tier(candidate) != tier:
+        return False
     try:
-        sha = hashlib.sha256((ROOT / "autoresearch" / "lanes" / rep.lane / "start.py").read_bytes()).hexdigest()
+        sha = hashlib.sha256((ROOT / "autoresearch" / "lanes" / rep.lane / start_name(tier)).read_bytes()).hexdigest()
     except OSError:
         return False
     return bool(rep.source_sha256) and rep.source_sha256 == sha
@@ -1096,9 +1396,11 @@ def scored_evals_per_step(rep: V2EvalReport) -> list[int]:
 
 def lane_gate_binds(rep: V2EvalReport) -> bool:
     """True when `rep`'s lane needs no kernel gate, or carries a passing one bound to it: the same
-    source bytes, strict confinement, the default gate settings at the panel seed, all four analytic
-    families for every evals_per_step value the scored replicates used, and each entry's own
-    fresh-worker replay (10 random + 5 consecutive steps)."""
+    source bytes, strict confinement, the default gate settings at the panel seed, every analytic
+    family (v2_lanes.INVARIANCE_FAMILIES) for every evals_per_step value the scored replicates
+    used, and each entry's own fresh-worker replay (10 random + 5 consecutive steps). The one entry
+    that may carry no run is a `skipped` student_t whose recorded ladder makes pi^beta improper
+    and equals the gaussian_illcond entry's ladder (v2_lanes.improper_student_t_skip_ok)."""
     if rep.lane not in KERNEL_GATED_LANES:
         return True
     from . import v2_lanes
@@ -1119,8 +1421,15 @@ def lane_gate_binds(rep: V2EvalReport) -> bool:
     got = {(e.get("target"), e.get("evals_per_step")) for e in entries}
     if got != want or len(entries) != len(want):
         return False
+    refs = {e.get("evals_per_step"): e for e in entries if e.get("target") == "gaussian_illcond"}
     for e in entries:
-        if not (e.get("passed") is True and _replay_plan_ok(e.get("replay") or {})):
+        if e.get("passed") is not True:
+            return False
+        if e.get("skipped") is True:
+            ref = refs.get(e.get("evals_per_step"))
+            if ref is None or ref.get("skipped") is True or not v2_lanes.improper_student_t_skip_ok(e, ref):
+                return False
+        elif not _replay_plan_ok(e.get("replay") or {}):
             return False
     return True
 
@@ -1369,9 +1678,12 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
             if panel is not None:
                 from .v2_panel import replicate_schedule
 
-                reports.append(evaluate_target_o(t, sub, plans=replicate_schedule(panel, t.name),
-                                                 strict_sandbox=strict_sandbox, spec=sp, mode=mode,
-                                                 required=t.name in panel.required_models, lane=lane))
+                is_req = t.name in panel.required_models
+                plans = replicate_schedule(panel, t.name)
+                rep_mode = mode if (is_req or len(plans) >= MIN_GATED_REPS) else "diagnostic"
+                reports.append(evaluate_target_o(t, sub, plans=plans,
+                                                 strict_sandbox=strict_sandbox, spec=sp, mode=rep_mode,
+                                                 required=is_req, lane=lane))
             else:
                 reports.append(evaluate_target_o(t, sub, budget, reps=reps, panel_seed=panel_seed,
                                                  strict_sandbox=strict_sandbox, spec=sp, mode=mode, lane=lane))
@@ -1392,6 +1704,7 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
             lane_gate = v2_lanes.check_c2_invariance(
                 sub, seed=int(panel.panel_seed if panel is not None else panel_seed), strict_sandbox=strict_sandbox,
                 per_step_values=sorted(scored | set(v2_lanes.INVARIANCE_PER_STEP)))
+    requires = requires_from_records([r for t in reports for r in t.per_replicate])
     outcome, reason = panel_outcome(reports, mode, None if sbc_report is None else sbc_report.passed,
                                     None if lane_gate is None else bool(lane_gate.passed))
     if outcome == "kernel_failed" and lane_gate is not None:
@@ -1404,6 +1717,7 @@ def _evaluate_track_o_snapshot(sub: Path, names: list[str], *, reps: int, budget
         targets=reports, reason=reason, mode=mode, panel=panel.to_dict() if panel is not None else None,
         sbc=sbc_report.to_dict() if sbc_report is not None else None, lane=lane,
         lane_gate=lane_gate.to_dict() if lane_gate is not None else None,
+        requires=requires, capability_tier=capability_tier(requires, lane),
         **({"note": GATED_NOTE} if mode == "gated" else {}),
     )
 

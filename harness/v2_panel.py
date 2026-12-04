@@ -32,8 +32,8 @@ import numpy as np
 
 from .v2_eval import ApproxBudget
 
-REQUIRED_MODELS = ("blr", "eight_schools_noncentered", "gp_regr", "garch11")
-REPORTED_MODELS = ("eight_schools_centered",)
+REQUIRED_MODELS = ("blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix")
+REPORTED_MODELS = ("eight_schools_centered", "lotka_volterra", "lsat_model")
 
 
 @dataclass(frozen=True)
@@ -93,11 +93,30 @@ def overlap(a: BudgetStratum, b: BudgetStratum) -> bool:
     return max(a.u_lo, b.u_lo) < min(a.u_hi, b.u_hi)
 
 
-# Calibration curve and strata (Pass 2). "high" reaches about 2x "low"; they share u in [0.35, 0.65].
-# Official values are chosen from docs/V2_CALIBRATION_REPORT.md.
-CURVE = BudgetCurve(draws=(500, 1600), evaluations=(16_000, 52_000), seconds=(60.0, 120.0))
+# Calibration curve and strata (v2-real-sbc-v3, 3-way council consensus). "high" reaches about
+# 2x "low"; they share u in [0.35, 0.65]. CURVE is the unified curve for blr,
+# eight_schools_noncentered, gp_regr, garch11 and eight_schools_centered (sized for per-replicate
+# error SD <= 0.036 across required models under R = 12 quadrature gating).
+CURVE = BudgetCurve(draws=(1250, 4000), evaluations=(40_000, 130_000), seconds=(150.0, 300.0))
 LOW = BudgetStratum("low", 0.0, 0.65)
 HIGH = BudgetStratum("high", 0.35, 1.0)
+
+# Per-model curves of the official panel (real_gate.official_panel). A model not listed uses CURVE.
+BLR_CURVE = CURVE
+GAUSS_MIX_CURVE = BudgetCurve(draws=(1600, 4000), evaluations=(40_000, 100_000), seconds=(240.0, 480.0))
+LOTKA_VOLTERRA_CURVE = BudgetCurve(draws=(1000, 1600), evaluations=(32_000, 52_000), seconds=(180.0, 300.0))
+LSAT_CURVE = BudgetCurve(draws=(800, 1200), evaluations=(20_000, 32_000), seconds=(180.0, 300.0))
+MODEL_CURVES: tuple[tuple[str, BudgetCurve], ...] = (
+    ("low_dim_gauss_mix", GAUSS_MIX_CURVE),
+    ("lotka_volterra", LOTKA_VOLTERRA_CURVE),
+    ("lsat_model", LSAT_CURVE),
+)
+
+
+def official_model_curves(models) -> tuple[tuple[str, BudgetCurve], ...]:
+    """MODEL_CURVES restricted to `models` (in MODEL_CURVES order), for a panel of those models."""
+    keep = set(models)
+    return tuple((m, c) for m, c in MODEL_CURVES if m in keep)
 
 
 @dataclass(frozen=True)
@@ -106,7 +125,7 @@ class PanelSpec:
     panel_seed: int
     required_models: tuple[str, ...] = REQUIRED_MODELS
     reported_models: tuple[str, ...] = REPORTED_MODELS
-    reps: int = 6
+    reps: int = 12
     budget_curve: BudgetCurve = CURVE
     budget_strata: tuple[BudgetStratum, ...] = (LOW, HIGH)
     bias_floor_models: tuple[str, ...] = ("blr",)
@@ -114,6 +133,8 @@ class PanelSpec:
     # Optional per-model curves: ((model, curve), ...). A model not listed uses budget_curve. The
     # strata (intervals of u) are the same for every model.
     model_curves: tuple[tuple[str, BudgetCurve], ...] = field(default=())
+    # Optional replicate count for reported (non-gated) models; None uses `reps`.
+    reported_reps: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.panel_version, str) or not self.panel_version:
@@ -122,6 +143,8 @@ class PanelSpec:
             raise ValueError("panel_seed must be in [0, 2**64)")
         if self.reps < 1:
             raise ValueError("reps must be >= 1")
+        if self.reported_reps is not None and self.reported_reps < 1:
+            raise ValueError("reported_reps must be >= 1")
         if not self.required_models:
             raise ValueError("a panel needs at least one required model")
         models = list(self.required_models) + list(self.reported_models)
@@ -140,6 +163,11 @@ class PanelSpec:
     def models(self) -> tuple[str, ...]:
         return tuple(self.required_models) + tuple(self.reported_models)
 
+    def reps_for(self, model: str) -> int:
+        if self.reported_reps is not None and model in self.reported_models:
+            return int(self.reported_reps)
+        return int(self.reps)
+
     def curve_for(self, model: str) -> BudgetCurve:
         for name, curve in self.model_curves:
             if name == model:
@@ -153,13 +181,16 @@ class PanelSpec:
         def c(x: BudgetCurve) -> dict:
             return {"draws": list(x.draws), "evaluations": list(x.evaluations), "seconds": list(x.seconds)}
 
-        return {"panel_version": self.panel_version, "panel_seed": int(self.panel_seed),
-                "required_models": list(self.required_models), "reported_models": list(self.reported_models),
-                "reps": int(self.reps), "budget_curve": c(self.budget_curve),
-                "budget_strata": [s(x) for x in self.budget_strata],
-                "bias_floor_models": list(self.bias_floor_models),
-                "sbc_datasets_per_family": int(self.sbc_datasets_per_family),
-                "model_curves": {m: c(x) for m, x in self.model_curves}}
+        out = {"panel_version": self.panel_version, "panel_seed": int(self.panel_seed),
+               "required_models": list(self.required_models), "reported_models": list(self.reported_models),
+               "reps": int(self.reps), "budget_curve": c(self.budget_curve),
+               "budget_strata": [s(x) for x in self.budget_strata],
+               "bias_floor_models": list(self.bias_floor_models),
+               "sbc_datasets_per_family": int(self.sbc_datasets_per_family),
+               "model_curves": {m: c(x) for m, x in self.model_curves}}
+        if self.reported_reps is not None:
+            out["reported_reps"] = int(self.reported_reps)
+        return out
 
 
 @dataclass(frozen=True)
@@ -190,7 +221,7 @@ def replicate_plan(panel: PanelSpec, model: str, rep: int) -> ReplicatePlan:
 
 def replicate_schedule(panel: PanelSpec, model: str) -> list[ReplicatePlan]:
     """One plan per replicate. It never takes a submission: baseline and candidate share it."""
-    return [replicate_plan(panel, model, r) for r in range(panel.reps)]
+    return [replicate_plan(panel, model, r) for r in range(panel.reps_for(model))]
 
 
 def max_budget(panel: PanelSpec, model: str) -> ApproxBudget:

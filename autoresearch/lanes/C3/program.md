@@ -4,7 +4,7 @@ Lane C3 changes one seam: a diffeomorphism `theta = T(z)` under which the parent
 in a latent space. The submission defines only:
 
 ```python
-requires = ["grad"]            # or [] for density-only adaptation
+requires = ["grad"]            # or [], ["grad", "hvp"], ["hvp"]; see "The oracle" below
 
 def adapt_transport(oracle, budget, rng):     # budget.max_evaluations is the adaptation share
     return transport_tuning, z0               # z0 is a LATENT point
@@ -13,6 +13,27 @@ def forward(tuning, z):        return theta, log_abs_det_J
 def pullback_grad(tuning, z, grad_theta):     return grad_z   # J^T grad_theta + grad_z log|det J|
 def inverse(tuning, theta):    return z
 ```
+
+**The oracle** (rulings R-003 and R-005). In `adapt_transport()`, every method below is billed by the parent, from the
+first call:
+
+| call | returns | cost per call |
+|---|---|---|
+| `oracle.log_density(theta)` | `lp` | 1 |
+| `oracle.log_density_gradient(theta)` | `(lp, grad)`, `grad` of shape `(dim,)` | `r_grad` |
+| `oracle.hvp(theta, v)` | `(lp, H v)`, `H` the Hessian of the log density | `r_hvp` |
+| `oracle.log_density_batch(thetas)` | `lps` of shape `(B,)` | `B` |
+| `oracle.log_density_gradient_batch(thetas)` | `(lps, grads)` of shapes `(B,)`, `(B, dim)` | `B * r_grad` |
+
+- `requires` declares what you use: `[]` (density only), `["grad"]` (the default), `["grad", "hvp"]`
+  or `["hvp"]` (HVP without gradients). A call you did not declare raises a capability error.
+  `oracle.hess` is unpriced and always refused.
+- `thetas` is a finite `(B, dim)` array, `1 <= B <= 16384` and at most 1 MiB. A batch is
+  evaluated row by row, so it costs exactly what `B` scalar calls cost and gives bit-identical
+  values; it only saves round trips to the parent. When the budget runs out in the middle of a
+  batch, the call raises at that row and the rows before it stay billed.
+- C3: only `adapt_transport()` gets the oracle. `forward`, `inverse` and `pullback_grad` run in a
+  worker with no oracle.
 
 `transport_tuning` must be a dict with a step size `"eps"` in `[1e-8, 10]` for the latent NUTS.
 Defining `approximate`, `adapt`, `transition`, `adapt_metric` or `init_kernel` is refused.
@@ -64,10 +85,12 @@ verdict).
 runs the same diagnostic with your choice of models and replicates.
 
 `eval` runs the official panel of `autoresearch/real_gate.json` (blr, eight_schools_noncentered,
-gp_regr and garch11 required, eight_schools_centered reported, 3 replicates each), fresh-data SBC
+gp_regr, garch11 and low_dim_gauss_mix required at 12 replicates; eight_schools_centered,
+lotka_volterra and lsat_model reported at 2 diagnostic replicates), fresh-data SBC
 and the paired comparison with this lane's `start.py` on the same panel. Only outcome `passed`
 has a speed-up: every required model passed the 0.1-SD bench gate at this budget, SBC passed
-and no required model is under 0.5x of the starting code. A gain under 20% is noise. `--models`,
+and no required model breaks the two-part 0.5x class floor. Frontier promotion requires at least
+1.20x speed-up and a paired 95% lower CI bound `ci_low > 1.0`. `--models`,
 `--reps` and `--seed` make a run exploratory: never kept, no speed-up. The speed-up `eval`
 prints is your claim; an independent verifier (`apin autoresearch verify-next`) posts the
 official `verified_speedup`. See `auto-research.md` for the whole loop.

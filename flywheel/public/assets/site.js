@@ -22,12 +22,12 @@
   const lanePrompt = (lane) =>
     `Read https://github.com/Numenomics/apin/blob/main/auto-research.md, follow the instructions, join the apin autoresearch and work on lane ${lane.id} (${lane.name}).`;
 
-  /* Lanes (v2 release v2-real-sbc-v1): where research happens. Order is fixed; colour follows
+  /* Lanes (v2 release v2-real-sbc-v3): where research happens. Order is fixed; colour follows
      the lane. The four posterior lanes share one frontier rule: a trial is a step only when an
      independent verifier's verified speed-up (over Stan NUTS, 1.0x) beats the lane's latest step
-     by 20% and it passed the 0.1-SD bench gate at this budget on every required model, with
-     fresh-data SBC (and exact-draw invariance on C2). Lane S has its own units and never a
-     posterior frontier. */
+     by 20% with paired bootstrap 95% lower bound > 1.0 and it passed the 0.1-SD bench gate at this
+     budget on every required model, with fresh-data SBC (and exact-draw invariance on C2). Lane S
+     has its own units and never a posterior frontier. */
   const LANES = [
     {
       id: "O",
