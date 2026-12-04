@@ -900,12 +900,77 @@ def fixed_plans(model: str, budget: ApproxBudget, reps: int, panel_seed: int) ->
     return [ReplicatePlan(r, replicate_seed(panel_seed, model, r), "fixed", budget) for r in range(reps)]
 
 
-def _eval_workers(n_plans: int, target: Any) -> int:
-    """Replicate concurrency for real StanTarget runs (each thread uses target.clone()).
-    Controlled by APIN_EVAL_WORKERS; defaults to min(2, cpu_count) when target supports clone()."""
-    import os
+_PROC_TARGET_CACHE: dict[tuple[str, str, str], tuple[Any, FunctionalSpec]] = {}
 
-    if n_plans < 2 or not hasattr(target, "clone"):
+
+def _run_stan_replicate_proc(args: tuple) -> tuple[ReplicateRecord, np.ndarray | None]:
+    """Top-level picklable worker for process-isolated parallel StanTarget replicates.
+
+    BridgeStan libraries compiled without STAN_THREADS share a process-global autodiff arena, so
+    parallel replicates must run in separate OS processes (never threads)."""
+    from . import v2_lanes, v2_targets
+
+    (model_name, library_str, data_str, cost_weights, setup_wall_s, constrained_names,
+     submission_str, lane, plan_rep_id, plan_seed, plan_stratum, budget_dict, strict_sandbox) = args
+    key = (model_name, library_str, data_str)
+    cached = _PROC_TARGET_CACHE.get(key)
+    if cached is None:
+        # Use load_stan_target so APIN_PREBUILT_DIR and bundled libtbb preloading work identically.
+        build_dir = Path(library_str).parent.parent
+        tgt = v2_targets.load_stan_target(model_name, build_dir=build_dir, fetch=False)
+        spec = FunctionalSpec.from_reference(tgt.ref)
+        cached = (tgt, spec)
+        _PROC_TARGET_CACHE[key] = cached
+    tgt, spec = cached
+    b = ApproxBudget(max_draws=int(budget_dict["max_draws"]), max_evaluations=int(budget_dict["max_evaluations"]),
+                     max_seconds=float(budget_dict["max_seconds"]))
+    rec = ReplicateRecord(rep_id=int(plan_rep_id), seed=int(plan_seed),
+                          requested_budget=dict(budget_dict), stratum=str(plan_stratum))
+    try:
+        res = v2_lanes.run_lane(lane, tgt.sampling_target(), Path(submission_str), b, seed=int(plan_seed),
+                                cost_weights=tgt.cost_weights, strict_sandbox=bool(strict_sandbox))
+        rec.diagnostics = dict(res.diagnostics)
+        rec.requires = sorted(str(x) for x in res.requires)
+        rec.n_draws, rec.density_evals, rec.gradient_evals = res.n_draws, res.density_evals, res.gradient_evals
+        rec.oracle_roundtrips = int(getattr(res, "oracle_roundtrips", 0))
+        rec.cost, rec.candidate_wall_s, rec.overhead_ratio = res.cost, res.candidate_wall_s, res.overhead_ratio
+        t0 = time.perf_counter()
+        constrained = tgt.constrain_draws(res.draws)
+        lp = tgt.scoring_lp(res.draws) if spec.ref.has_lp else None
+        err = evaluate_functionals(spec, constrained, lp, res.weights)
+        rec.scoring_wall_s = time.perf_counter() - t0
+        rec.max_abs_err_sd, rec.worst_functional = worst_functional(spec, err)
+        return rec, err
+    except SetupError:
+        raise
+    except Exception as exc:
+        partial = getattr(exc, "v2_partial", None) or {}
+        rec.density_evals = int(partial.get("density_evals", rec.density_evals))
+        rec.gradient_evals = int(partial.get("gradient_evals", rec.gradient_evals))
+        if rec.candidate_wall_s is None and "candidate_wall_s" in partial:
+            rec.candidate_wall_s = float(partial["candidate_wall_s"])
+        if partial.get("diagnostics"):
+            rec.diagnostics = dict(partial["diagnostics"])
+        if isinstance(partial.get("requires"), list):
+            rec.requires = sorted(str(x) for x in partial["requires"])
+        rec.error = f"{type(exc).__name__}: {exc}"
+        return rec, None
+
+
+def _eval_workers(n_plans: int, target: Any) -> int:
+    """Replicate concurrency for real StanTarget runs (separate spawned processes).
+    Controlled by APIN_EVAL_WORKERS; defaults to min(2, cpu_count) for real StanTargets."""
+    import os
+    import sys
+
+    from . import v2_targets
+
+    if (n_plans < 2 or not isinstance(target, v2_targets.StanTarget)
+            or target.library is None or target.data_path is None):
+        return 1
+    # Under `python -I` (isolated mode), spawned children ignore PYTHONPATH and cannot import a
+    # checkout's `harness` unless it is installed in site-packages; stay single-process there.
+    if sys.flags.isolated:
         return 1
     raw = os.environ.get("APIN_EVAL_WORKERS")
     if raw is not None and raw.strip():
@@ -925,7 +990,8 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
     Either `plans` (from v2_panel.replicate_schedule) or `budget` + `reps`. The first failing
     replicate stops the model with status "error" (its partial diagnostics are kept). The plans,
     functionals and scoring never depend on the lane."""
-    from concurrent.futures import ThreadPoolExecutor
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
 
     from . import v2_lanes
 
@@ -992,22 +1058,43 @@ def evaluate_target_o(target: Any, submission: Path | str, budget: ApproxBudget 
                 break
             errors_ok.append(err)
     else:
-        for start in range(0, len(plans), workers):
-            batch = plans[start : start + workers]
-            clones = [target.clone() for _ in batch]
-            with ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                futs = [pool.submit(_run_one, p, t) for p, t in zip(batch, clones)]
-                results = [f.result() for f in futs]
-            failed = False
-            for plan, (rec, err) in zip(batch, results):
-                records.append(rec)
-                if rec.error is not None:
-                    status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
-                    failed = True
-                    break
-                errors_ok.append(err)
-            if failed:
-                break
+        import os
+
+        sub_str = str(Path(submission).resolve())
+        lib_str = str(Path(target.library).resolve())
+        data_str = str(Path(target.data_path).resolve())
+        root_str = str(Path(__file__).resolve().parent.parent)
+        old_pp = os.environ.get("PYTHONPATH")
+        pp_parts = [p for p in (old_pp or "").split(os.pathsep) if p]
+        if root_str not in pp_parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join([root_str, *pp_parts])
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+                for start in range(0, len(plans), workers):
+                    batch = plans[start : start + workers]
+                    payloads = [
+                        (target.name, lib_str, data_str, target.cost_weights, target.setup_wall_s,
+                         target.constrained_names, sub_str, lane, p.rep_id, p.seed, p.stratum,
+                         _budget_dict(p.budget), strict_sandbox)
+                        for p in batch
+                    ]
+                    results = list(pool.map(_run_stan_replicate_proc, payloads))
+                    failed = False
+                    for plan, (rec, err) in zip(batch, results):
+                        records.append(rec)
+                        if rec.error is not None:
+                            status, reason = "error", f"replicate {plan.rep_id}: {rec.error}"
+                            failed = True
+                            break
+                        errors_ok.append(err)
+                    if failed:
+                        break
+        finally:
+            if old_pp is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = old_pp
 
     rep = TargetEvalReport(
         model=target.name, status=status, reason=reason, setup_wall_s=float(target.setup_wall_s),

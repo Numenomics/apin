@@ -72,16 +72,6 @@ class StanTarget:
     constrained_names: list[str] = field(default_factory=list)
     data_path: Path | None = None
 
-    def clone(self) -> "StanTarget":
-        """Fresh BridgeStan handle on the same compiled library (thread-safe per-replicate copy)."""
-        import bridgestan
-
-        dp = self.data_path if self.data_path is not None else self.model.data_file(fetch=False)
-        bs = bridgestan.StanModel(str(self.library), str(dp), warn=False, capture_stan_prints=True)
-        return StanTarget(name=self.name, model=self.model, bs=bs, ref=self.ref, cost_weights=self.cost_weights,
-                          library=self.library, setup_wall_s=self.setup_wall_s,
-                          constrained_names=self.constrained_names, data_path=dp)
-
     @property
     def dim(self) -> int:
         return int(self.bs.param_unc_num())
