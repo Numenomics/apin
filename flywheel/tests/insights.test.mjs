@@ -149,8 +149,8 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(res.status, 200);
 
-    // 7. S14: A verifier posts an SBC failure on C2, then an admin replaces it with an invariance failure.
-    // Negative memory MUST report invariance_failed (not superseded sbc_failed from verify_queue!).
+    // 7. S14: A verifier posts an SBC failure on C2, then an admin replaces it with an invariance failure
+    // using `verified: false` on the disputed trial -> MUST report invariance_failed (not superseded sbc_failed!).
     const verifierTok = await registerToken(env, "dave");
     await reqJson(env, "POST", "/api/admin/handles/dave/promote", {}, ADMIN);
     res = await reqJson(
@@ -189,18 +189,18 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
         ...GATE_PASS,
         sbc_passed: false,
         invariance_passed: true,
-        metrics: { outcome: "sbc_failed", reason: "old sbc failure" },
+        metrics: { outcome: "sbc_failed", tripped_models: ["old_sbc_model"], reason: "old sbc failure" },
       },
       bearer(verifierTok)
     );
     assert.equal(vFail.status, 200);
-    // Admin replaces verdict: SBC passed, invariance failed
+    // Same-admin replacement on a disputed trial with verified: false (S14)
     const admRepl = await reqJson(
       env,
       "POST",
       "/api/admin/nodes/C2%3Ar1%3Asuperseded_q/verify",
       {
-        verified: true,
+        verified: false,
         ...GATE_PASS,
         sbc_passed: true,
         invariance_passed: false,
@@ -209,22 +209,66 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(admRepl.status, 200, JSON.stringify(admRepl.json));
 
+    // 8. S16: Metrics-only failed rerun (no verdict columns, real_gate_by is NULL) must preserve SBC diagnostics!
+    res = await reqJson(
+      env,
+      "POST",
+      "/api/nodes",
+      {
+        id: "C1:r1:metrics_only_fail",
+        lane: "C1",
+        run_id: "r1",
+        trial_id: "metrics_only_fail",
+        title: "Metrics-only SBC rerun failure",
+        decision: "keep",
+        yardstick: Y,
+        claimed_speedup: 1.3,
+        source: 'requires = ["grad"]\n# metrics_only_fail\ndef adapt_metric(o,b,r): pass\n',
+      },
+      bearer(authorTok)
+    );
+    assert.equal(res.status, 201);
+    const leaseM = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { lane: "C1", node_id: "C1:r1:metrics_only_fail" },
+      bearer(verifierTok)
+    );
+    assert.equal(leaseM.status, 200);
+    const vFailM = await reqJson(
+      env,
+      "POST",
+      "/api/verify/C1%3Ar1%3Ametrics_only_fail/result",
+      {
+        lease_token: leaseM.json.lease.lease_token,
+        passed: false,
+        metrics: { outcome: "sbc_failed", failed_model: "bimodal_mixture", reason: "SBC failed on bimodal_mixture" },
+      },
+      bearer(verifierTok)
+    );
+    assert.equal(vFailM.status, 200);
+
     const allRes = await reqJson(env, "GET", "/api/negative-memory");
     assert.equal(allRes.status, 200);
-    assert.equal(allRes.json.entries.length, 5);
+    assert.equal(allRes.json.entries.length, 6);
     assert.deepEqual(allRes.json.summary_by_mode, {
       invariance_failed: 2,
       real_gate_failed: 1,
       discarded: 1,
       class_floor_broken: 1,
+      sbc_failed: 1,
     });
     assert.equal(allRes.json.refuted_hypotheses.length, 1);
     assert.equal(allRes.json.refuted_hypotheses[0].id, noteId);
 
     const byId = Object.fromEntries(allRes.json.entries.map((e) => [e.node_id, e]));
     assert.equal(byId["C2:r1:superseded_q"].failure_mode, "invariance_failed");
+    assert.deepEqual(byId["C2:r1:superseded_q"].tripped_models, []);
     assert.equal(byId["C2:r1:superseded_q"].diagnostic_metric.sbc_passed, true);
     assert.equal(byId["C2:r1:superseded_q"].diagnostic_metric.invariance_passed, false);
+    assert.equal(byId["C1:r1:metrics_only_fail"].failure_mode, "sbc_failed");
+    assert.deepEqual(byId["C1:r1:metrics_only_fail"].tripped_models, ["bimodal_mixture"]);
     assert.equal(byId["C2:r1:inv_fail"].failure_mode, "invariance_failed");
     assert.deepEqual(byId["C2:r1:inv_fail"].tripped_models, ["banana"]);
     assert.equal(byId["C1:r1:author_gate_fail"].failure_mode, "real_gate_failed");
@@ -403,13 +447,13 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
       ADMIN
     );
     assert.equal(vrSame.status, 200);
-    // Same admin edits ONLY verified_ci_low (same digest, same verified_speedup)
+    // Same admin edits ONLY verified_ci_low with verified: false on a replicated trial (S12)
     const editSame = await reqJson(
       env,
       "POST",
       "/api/admin/nodes/O%3Ap%3ASameAdmin/verify",
       {
-        verified: true,
+        verified: false,
         verified_speedup: 2.3,
         ...GATE_PASS,
         verified_ci_low: 1.25,
@@ -423,6 +467,41 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     assert.equal(ptSame.verified_ci_low, 1.25);
     assert.equal(ptSame.worst_model_ratio, null);
     assert.equal(ptSame.wall_speedup, null);
+
+    // S17: A concurrent 409-rejected admin replacement (even at the same millisecond!) must NEVER erase valid queue metrics!
+    const { injectAfter } = await import("./helpers.mjs");
+    const RealDate = globalThis.Date;
+    const fixedIso = "2026-12-05T12:00:00.000Z";
+    globalThis.Date = class FixedDate extends RealDate {
+      constructor(...args) {
+        super(...(args.length === 0 ? [fixedIso] : args));
+      }
+      static now() {
+        return new RealDate(fixedIso).getTime();
+      }
+    };
+    try {
+      injectAfter(env, /SELECT \* FROM nodes WHERE id = \?/, async () => {
+        // State-only approval lands before the replacement update in the exact same millisecond
+        const rApprove = await reqJson(env, "POST", "/api/admin/nodes/O%3Ap%3AA/verify", { verified: true }, ADMIN);
+        assert.equal(rApprove.status, 200);
+      });
+      const rConflict = await reqJson(
+        env,
+        "POST",
+        "/api/admin/nodes/O%3Ap%3AA/verify",
+        { verified: true, verified_speedup: 2.9, ...GATE_PASS, verified_ci_low: 1.9 },
+        ADMIN
+      );
+      assert.equal(rConflict.status, 409);
+    } finally {
+      globalThis.Date = RealDate;
+    }
+    const afterConflict = await reqJson(env, "GET", "/api/pareto?lane=O");
+    assert.equal(afterConflict.status, 200);
+    const ptAAfterConflict = afterConflict.json.lanes.O.frontier.find((p) => p.node_id === "O:p:A");
+    assert.equal(ptAAfterConflict.worst_model_ratio, 0.75);
+    assert.equal(ptAAfterConflict.wall_speedup, 1.8);
 
     // Verify MCP exposes both new tools
     const mcpList = await reqJson(env, "POST", "/api/mcp", {

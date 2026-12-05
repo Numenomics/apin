@@ -324,15 +324,15 @@ class _PrefixRenamer(ast.NodeTransformer):
         node = copy.copy(node)
         if not self._scope_stack and node.name in self.globals_to_rename:
             node.name = self._rename(node.name)
+        # Resolve class header (bases, keywords, decorators) in the enclosing scope (including outer class!).
         node.bases = [self.visit(b) for b in node.bases]
         node.keywords = [self.visit(k) for k in node.keywords]
         node.decorator_list = [self.visit(d) for d in node.decorator_list]
-        # Push a class-scope frame that grows sequentially as class attributes are bound:
-        # - direct expressions, method defaults/decorators/annotations, and outermost comprehension
-        #   iterables see `bound_in_class`;
-        # - method bodies, lambdas, and comprehension bodies skip `is_class_scope=True` frames.
+        # Nested class bodies do NOT inherit outer class-body scopes in Python (S7):
+        # drop any outer `is_class_scope=True` frames before pushing this class's own frame.
         bound_in_class: set[str] = set()
-        self._scope_stack.append((bound_in_class, True))
+        saved_stack = self._scope_stack
+        self._scope_stack = [*self._without_class_scopes(), (bound_in_class, True)]
         new_body: list[ast.stmt] = []
         for stmt in node.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -354,7 +354,7 @@ class _PrefixRenamer(ast.NodeTransformer):
                 new_body.append(stmt_copy)
             else:
                 new_body.append(self.visit(stmt))
-        self._scope_stack.pop()
+        self._scope_stack = saved_stack
         node.body = new_body
         return node
 
@@ -414,7 +414,13 @@ def compose_sources(
     seen_imports: set[str] = set()
     merged_imports: list[str] = []
     for imp in (
-        ["import math", "from dataclasses import dataclass", "from typing import Any", "import numpy as np"]
+        [
+            "import math",
+            "from dataclasses import dataclass",
+            "from typing import Any",
+            "import numpy as np",
+            "from scipy.special import ndtr as _compose_ndtr",
+        ]
         + c1_imports
         + c2_imports
         + c3_imports
@@ -627,8 +633,7 @@ def _compose_sample_aux(aux_spec, walkers: int, dim: int, is_1d: bool, rng):
         return np.where(rng.integers(0, 2, size=shape) == 0, -1.0, 1.0).astype(np.float64)
     if kind == "uniform_01":
         shape = (dim,) if is_1d else (walkers, dim)
-        z = np.clip(rng.standard_normal(shape), -8.0, 8.0) / math.sqrt(2.0)
-        return np.array([0.5 * (1.0 + math.erf(float(v))) for v in z.ravel()], dtype=np.float64).reshape(shape)
+        return np.asarray(_compose_ndtr(np.clip(rng.standard_normal(shape), -8.0, 8.0)), dtype=np.float64)
     if kind == "uniform_discrete":
         return int(rng.integers(0, int(spec["k"])))
     if kind == "product":

@@ -208,6 +208,9 @@ class Config:
     pi_copy = math
     # Class-body comprehension: outermost iter uses class attr, body uses module alias `math` (S7)
     comp_vals = [math.floor(3.7) + i for i in range(int(4 * math))]
+    class Inner:
+        # Nested class body skips outer class `Config.math` and resolves module `math` (S7)
+        pi_val = math.pi
     def get_eps(self, size=math):
         # Method default `size=math` reads class attr 0.25, while body `math.floor` reads module `math` (S7)
         return size + 0.0 * math.floor(1.5)
@@ -215,7 +218,7 @@ def adapt_metric(oracle, budget, rng):
     xs = np.zeros((2, oracle.dim), dtype=np.float64)
     lps, gs = oracle.log_density_gradient_batch(xs)
     _vals = [SCALE for SCALE in range(2)]
-    assert Config.comp_vals == [3]
+    assert Config.comp_vals == [3] and abs(Config.Inner.pi_val - math.pi) < 1e-12
     eps = Config().get_eps() + 0.0 * float(math.floor(lps[0]) + helper_mod.floor(lps[0]) + gs[0, 0])
     return {"eps": eps, "inv_m": np.ones(oracle.dim, dtype=np.float64)}, np.zeros(oracle.dim)
 """
@@ -236,7 +239,7 @@ def init_kernel(warmup_state, rng):
     )
 def transition(tuning, chain, oracle, rng):
     rad, u01 = chain.aux
-    assert np.all(np.abs(rad) == 1.0) and np.all((u01 > 0.0) & (u01 < 1.0))
+    assert np.all(np.abs(rad) == 1.0) and np.all((u01 >= 6.22e-16) & (u01 <= 1.0 - 6.22e-16))
     lps = oracle.log_density_batch(helper_mod.stack([chain.position[1]]))
     assert np.isfinite(lps[0])
     return chain.position, chain.aux

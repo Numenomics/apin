@@ -314,44 +314,48 @@ export const opAdminVerifyNode: Op = async (ctx, payload) => {
          RETURNING id`
       )
       .bind(verified, state, handle, now, ...gateValues, gateBy, nodeId, ...guardCols.map((c) => kept[c] ?? null)),
-    // The queue follows in the same transaction, only when the update landed:
-    //   - An approval with a replacement verdict (verdictGiven) closes the item and clears any
-    //     superseded verifier result_json/verifier even if status was already 'done', so stale
-    //     rerun diagnostics never mix with the replacement verdict (S12/S14).
-    //   - A state-only approval (!verdictGiven) preserves an already-done verifier result_json
+    // The queue follows in the same transaction, conditioned on `changes() > 0` so a 409-rejected
+    // optimistic update can NEVER touch or erase valid queue diagnostics even within the same ms (S17):
+    //   - Any committed verdict replacement (verdictGiven, regardless of verified=0/1) clears stale
+    //     verify_queue.result_json/verifier so superseded diagnostics never mix with the new verdict (S12/S14).
+    //   - A state-only approval (verified=1, !verdictGiven) preserves an already-done verifier result_json
     //     and only closes pending/leased queue items.
-    //   - Taking an approval back (verified: false) requeues the trial with source and clears
-    //     stale result_json/verifier.
+    //   - Taking an approval back (verified=0, state='unverified') requeues the trial and clears stale diagnostics.
     verified
       ? (verdictGiven
           ? db
               .prepare(
                 `UPDATE verify_queue SET status = 'done', result = 'verified', result_json = NULL, verifier = NULL,
                    lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = ?
-                 WHERE node_id = ?
-                   AND EXISTS (SELECT 1 FROM nodes AS w WHERE w.id = verify_queue.node_id AND w.verified = 1
-                     AND w.state_by = ? AND w.state_at = ?)`
+                 WHERE node_id = ? AND changes() > 0`
               )
-              .bind(now, nodeId, handle, now)
+              .bind(now, nodeId)
           : db
               .prepare(
                 `UPDATE verify_queue SET status = 'done', result = 'verified', lease_token_hash = NULL, leased_by = NULL,
                    lease_expires_at = NULL, updated_at = ?
-                 WHERE node_id = ? AND status <> 'done'
-                   AND EXISTS (SELECT 1 FROM nodes AS w WHERE w.id = verify_queue.node_id AND w.verified = 1
-                     AND w.state_by = ? AND w.state_at = ?)`
+                 WHERE node_id = ? AND status <> 'done' AND changes() > 0`
               )
-              .bind(now, nodeId, handle, now))
-      : db
-          .prepare(
-            `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
-             SELECT id, lane, 'queued', 'unverified', 0, ?, ? FROM nodes AS w
-             WHERE w.id = ? AND w.source_sha IS NOT NULL AND w.state = 'unverified' AND w.state_by = ? AND w.state_at = ?
-             ON CONFLICT(node_id) DO UPDATE SET status = 'queued', reason = excluded.reason, lane = excluded.lane,
-               result = NULL, result_json = NULL, verifier = NULL, lease_token_hash = NULL, leased_by = NULL,
-               lease_expires_at = NULL, updated_at = excluded.updated_at`
-          )
-          .bind(now, now, nodeId, handle, now),
+              .bind(now, nodeId))
+      : (state === "unverified"
+          ? db
+              .prepare(
+                `INSERT INTO verify_queue (node_id, lane, status, reason, attempts, created_at, updated_at)
+                 SELECT id, lane, 'queued', 'unverified', 0, ?, ? FROM nodes AS w
+                 WHERE w.id = ? AND w.source_sha IS NOT NULL AND w.state = 'unverified' AND changes() > 0
+                 ON CONFLICT(node_id) DO UPDATE SET status = 'queued', reason = excluded.reason, lane = excluded.lane,
+                   result = NULL, result_json = NULL, verifier = NULL, lease_token_hash = NULL, leased_by = NULL,
+                   lease_expires_at = NULL, updated_at = excluded.updated_at`
+              )
+              .bind(now, now, nodeId)
+          : (verdictGiven
+              ? db
+                  .prepare(
+                    `UPDATE verify_queue SET result_json = NULL, verifier = NULL, updated_at = ?
+                     WHERE node_id = ? AND changes() > 0`
+                  )
+                  .bind(now, nodeId)
+              : db.prepare("SELECT 1 WHERE 0"))),
     ...settleStepsStmts(db),
   ]);
   if ((changed?.results ?? []).length === 0) {

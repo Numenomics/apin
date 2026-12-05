@@ -246,8 +246,16 @@ export const opNegativeMemory: Op = async (ctx, args) => {
          LEFT JOIN verify_queue AS q
            ON q.node_id = n.id
           AND q.status = 'done'
-          AND n.real_gate_by IS NOT NULL
-          AND q.verifier = n.real_gate_by
+          AND (
+            (n.real_gate_by IS NOT NULL AND q.verifier = n.real_gate_by)
+            OR (
+              n.real_gate_by IS NULL
+              AND n.state = 'disputed'
+              AND q.result = 'fail'
+              AND q.verifier = n.state_by
+              AND q.updated_at = n.state_at
+            )
+          )
          WHERE ${laneSql}${failureWhere}
          ORDER BY n.created_at DESC, n.id DESC
          LIMIT ?`
