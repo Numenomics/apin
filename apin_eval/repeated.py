@@ -1,0 +1,971 @@
+"""Repeated(K) amortized & simulator-only SBI arena for apin v3 (V3_SPEC Section 3.4).
+
+Implements:
+- Both `log_p`-enabled generative families (amortized posterior inference) and
+  `simulator`-only generative families (`simulate(theta, rng)` without `log_density`, SBI)
+  on demonstrably informative observations.
+- Two-phase metered lifecycle:
+  * `train(family, train_budget, rng) -> FrozenArtifact` with verifier-controlled RNG
+    and explicit `artifact_provenance` (`"trained_under_meter"` vs `"supplied_artifact"`).
+  * `infer(artifact, y_obs, oracle, infer_budget, rng)` on fresh verifier-generated
+    `(theta*, y*)` draws.
+- Strictly proper scoring rules paired on identical `(theta*, y*)` draws:
+  * Exact weighted Energy Score (particle-duplication & weight-split invariant).
+  * Held-out `log q(theta* | y_obs)` when a normalized density is provided.
+- Diagnostics ONLY (never a pass/fail gate): Modrak data-dependent SBC + empirical
+  50% & 90% central coverage.
+- Total all-in wall time `T_train + K * T_infer` at fixed `K in {1, 10, 100, 1000}`
+  (never fragile break-even ratios).
+- Head-to-head methods + mandatory prior-only negative control.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Protocol, Sequence
+
+import numpy as np
+from scipy.optimize import minimize
+from scipy.spatial.distance import cdist
+from scipy.stats import kstest
+
+from .contracts import AccessContract, TaskContract, WorkloadSpec
+from .metrics import normalize_weights, weighted_quantile
+
+ArtifactProvenance = Literal["trained_under_meter", "inference_with_supplied_artifact"]
+DEFAULT_K_GRID: tuple[int, ...] = (1, 10, 100, 1000)
+
+
+# ---------------------------------------------------------------------------
+# Strictly proper scoring rules: weighted Energy Score & held-out log q
+# ---------------------------------------------------------------------------
+
+
+def weighted_energy_score(
+    draws: np.ndarray,
+    theta_true: np.ndarray,
+    log_weights: np.ndarray | None = None,
+) -> float:
+    """Exact weighted Energy Score ES(P, theta*) for empirical measure P = sum_i w_i delta_{x_i}.
+
+    ES(P, theta*) = sum_i w_i ||x_i - theta*||_2 - 0.5 * sum_{i,j} w_i w_j ||x_i - x_j||_2.
+
+    Strictly proper (Gneiting & Raftery 2007, beta=1), lower is better, and mathematically
+    invariant to duplicating particles and splitting their weights.
+    """
+    x = np.asarray(draws, dtype=np.float64)
+    y = np.asarray(theta_true, dtype=np.float64).reshape(1, -1)
+    if x.ndim != 2 or x.shape[0] < 1 or not np.all(np.isfinite(x)):
+        raise ValueError("draws must be a finite 2D array with >= 1 row")
+    if y.shape[1] != x.shape[1] or not np.all(np.isfinite(y)):
+        raise ValueError(f"theta_true must be finite with dim={x.shape[1]}")
+
+    w = normalize_weights(x.shape[0], log_weights)
+    d_true = np.linalg.norm(x - y, axis=1)
+    term1 = float(np.dot(w, d_true))
+
+    # Pairwise Euclidean distance matrix
+    d_pair = cdist(x, x, metric="euclidean")
+    term2 = 0.5 * float(w @ (d_pair @ w))
+    return float(term1 - term2)
+
+
+# ---------------------------------------------------------------------------
+# Generative family contracts (log_p-enabled & simulator-only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ObservationOracle:
+    """Metered log-density + gradient oracle for a single observation y_obs."""
+
+    dim: int
+    logp_grad: Callable[[np.ndarray], tuple[float, np.ndarray]]
+    log_joint: Callable[[np.ndarray], np.ndarray]
+
+    def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
+        return self.logp_grad(np.asarray(theta, dtype=np.float64))
+
+
+@dataclass(frozen=True)
+class GenerativeFamily:
+    """Generative family `(p(theta), simulate(theta -> y), optional oracle_for_y)`."""
+
+    family_id: str
+    theta_dim: int
+    obs_dim: int
+    access: AccessContract
+    sample_prior: Callable[[int, np.random.Generator], np.ndarray]
+    simulate: Callable[[np.ndarray, np.random.Generator], np.ndarray]
+    prior_log_density: Callable[[np.ndarray], float] | None = None
+    make_oracle: Callable[[np.ndarray], ObservationOracle] | None = None
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        if self.access == "simulator" and self.make_oracle is not None:
+            raise ValueError("simulator-only family must not expose make_oracle / log_density")
+        if self.access != "simulator" and self.make_oracle is None:
+            raise ValueError("log_p-enabled family must provide make_oracle")
+
+    @property
+    def has_log_density(self) -> bool:
+        return self.make_oracle is not None
+
+    def task_contract(self, k: int) -> TaskContract:
+        return TaskContract(output="distribution", access=self.access, workload=WorkloadSpec.repeated(k))
+
+
+def make_amortized_gaussian_linear_family(seed: int = 301) -> GenerativeFamily:
+    """log_p-enabled 4D Gaussian linear regression family with informative observations."""
+    rng_design = np.random.default_rng(seed)
+    theta_dim = 4
+    obs_dim = 20
+    X = rng_design.normal(0.0, 1.0, size=(obs_dim, theta_dim))
+    sigma = 0.45
+    inv_s2 = 1.0 / (sigma * sigma)
+    c_prior = -0.5 * theta_dim * math.log(2.0 * math.pi)
+    c_lik = -0.5 * obs_dim * math.log(2.0 * math.pi * sigma * sigma)
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.normal(0.0, 1.0, size=(n, theta_dim))
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        if th.ndim == 1:
+            return X @ th + rng.normal(0.0, sigma, size=obs_dim)
+        return th @ X.T + rng.normal(0.0, sigma, size=(th.shape[0], obs_dim))
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        return float(c_prior - 0.5 * np.dot(th, th))
+
+    def make_oracle(y_obs: np.ndarray) -> ObservationOracle:
+        y = np.asarray(y_obs, dtype=np.float64)
+
+        def logp_grad(th: np.ndarray) -> tuple[float, np.ndarray]:
+            resid = y - X @ th
+            lp = c_prior + c_lik - 0.5 * float(np.dot(th, th)) - 0.5 * inv_s2 * float(np.dot(resid, resid))
+            g = -th + inv_s2 * (X.T @ resid)
+            return float(lp), g
+
+        def log_joint(ths: np.ndarray) -> np.ndarray:
+            arr = np.asarray(ths, dtype=np.float64)
+            resid = y[None, :] - arr @ X.T
+            return c_prior + c_lik - 0.5 * np.sum(arr * arr, axis=1) - 0.5 * inv_s2 * np.sum(resid * resid, axis=1)
+
+        return ObservationOracle(dim=theta_dim, logp_grad=logp_grad, log_joint=log_joint)
+
+    return GenerativeFamily(
+        family_id="amortized_linear_4d",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="blackbox",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=make_oracle,
+        description="4D Gaussian linear regression with 20 informative observations (log_p enabled).",
+    )
+
+
+def make_amortized_nonlinear_harmonic_family() -> GenerativeFamily:
+    """log_p-enabled 3D nonlinear harmonic regression with quadratic coupling."""
+    theta_dim = 3
+    obs_dim = 24
+    t_grid = np.linspace(0.0, 2.0 * math.pi, obs_dim, endpoint=False)
+    sin_t = np.sin(t_grid)
+    cos_t = np.cos(t_grid)
+    sigma = 0.35
+    inv_s2 = 1.0 / (sigma * sigma)
+    c_prior = -0.5 * theta_dim * math.log(2.0 * math.pi)
+    c_lik = -0.5 * obs_dim * math.log(2.0 * math.pi * sigma * sigma)
+
+    def _mean(th: np.ndarray) -> np.ndarray:
+        if th.ndim == 1:
+            return th[0] + th[1] * sin_t + th[2] * cos_t + 0.15 * (th[0] * th[0])
+        return (
+            th[:, 0:1]
+            + th[:, 1:2] * sin_t[None, :]
+            + th[:, 2:3] * cos_t[None, :]
+            + 0.15 * (th[:, 0:1] ** 2)
+        )
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.normal(0.0, 1.0, size=(n, theta_dim))
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        mu = _mean(th)
+        return mu + rng.normal(0.0, sigma, size=mu.shape)
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        return float(c_prior - 0.5 * np.dot(th, th))
+
+    def make_oracle(y_obs: np.ndarray) -> ObservationOracle:
+        y = np.asarray(y_obs, dtype=np.float64)
+
+        def logp_grad(th: np.ndarray) -> tuple[float, np.ndarray]:
+            mu = _mean(th)
+            resid = y - mu
+            lp = c_prior + c_lik - 0.5 * float(np.dot(th, th)) - 0.5 * inv_s2 * float(np.dot(resid, resid))
+            g = np.empty(theta_dim, dtype=np.float64)
+            g[0] = -th[0] + inv_s2 * float(np.sum(resid) * (1.0 + 0.30 * th[0]))
+            g[1] = -th[1] + inv_s2 * float(np.dot(resid, sin_t))
+            g[2] = -th[2] + inv_s2 * float(np.dot(resid, cos_t))
+            return float(lp), g
+
+        def log_joint(ths: np.ndarray) -> np.ndarray:
+            arr = np.asarray(ths, dtype=np.float64)
+            resid = y[None, :] - _mean(arr)
+            return c_prior + c_lik - 0.5 * np.sum(arr * arr, axis=1) - 0.5 * inv_s2 * np.sum(resid * resid, axis=1)
+
+        return ObservationOracle(dim=theta_dim, logp_grad=logp_grad, log_joint=log_joint)
+
+    return GenerativeFamily(
+        family_id="amortized_harmonic_3d",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="blackbox",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=make_oracle,
+        description="3D nonlinear harmonic model with 24 informative observations (log_p enabled).",
+    )
+
+
+def make_sbi_nonlinear_summary_family(seed: int = 307) -> GenerativeFamily:
+    """Simulator-only 3D SBI family outputting summary statistics (NO log_density)."""
+    rng_a = np.random.default_rng(seed)
+    theta_dim = 3
+    obs_dim = 6
+    A = rng_a.normal(0.0, 0.9, size=(3, theta_dim)) + np.eye(theta_dim)
+    c_prior = -0.5 * theta_dim * math.log(2.0 * math.pi)
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.normal(0.0, 1.0, size=(n, theta_dim))
+
+    def _sim_one(th: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        # 16 noisy nonlinear draws -> 6D summary (mean and log-std per channel)
+        loc = A @ th + 0.15 * np.tanh(th)
+        scale = 0.25 + 0.15 * np.exp(0.35 * np.clip(th, -3.0, 3.0))
+        u = loc[None, :] + rng.normal(0.0, 1.0, size=(16, 3)) * scale[None, :]
+        return np.concatenate([np.mean(u, axis=0), np.log(np.std(u, axis=0) + 1e-4)])
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        if th.ndim == 1:
+            return _sim_one(th, rng)
+        return np.vstack([_sim_one(th[i], rng) for i in range(th.shape[0])])
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        return float(c_prior - 0.5 * np.dot(th, th))
+
+    return GenerativeFamily(
+        family_id="sbi_nonlinear_summary_3d",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="simulator",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=None,
+        description="3D simulator-only SBI family with heteroscedastic nonlinear summary statistics.",
+    )
+
+
+def make_sbi_ar1_trajectory_family() -> GenerativeFamily:
+    """Simulator-only 2D AR(1) stochastic-volatility trajectory SBI family (NO log_density)."""
+    theta_dim = 2
+    obs_dim = 5
+    prior_sd = 0.8
+    c_prior = -0.5 * theta_dim * math.log(2.0 * math.pi * prior_sd * prior_sd)
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.normal(0.0, prior_sd, size=(n, theta_dim))
+
+    def _sim_one(th: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        mu = float(th[0])
+        sigma = math.exp(float(np.clip(th[1], -2.5, 2.5)))
+        n_steps = 40
+        z = np.empty(n_steps, dtype=np.float64)
+        z[0] = mu + rng.normal(0.0, sigma)
+        eps = rng.normal(0.0, sigma, size=n_steps)
+        for t in range(1, n_steps):
+            z[t] = 0.55 * z[t - 1] + 0.45 * mu + eps[t]
+        sd_z = float(np.std(z))
+        return np.array(
+            [
+                float(np.mean(z)),
+                math.log(sd_z + 1e-4),
+                float(np.quantile(z, 0.10)),
+                float(np.quantile(z, 0.90)),
+                float(np.mean(np.abs(np.diff(z)))),
+            ],
+            dtype=np.float64,
+        )
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        if th.ndim == 1:
+            return _sim_one(th, rng)
+        return np.vstack([_sim_one(th[i], rng) for i in range(th.shape[0])])
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        return float(c_prior - 0.5 * np.dot(th, th) / (prior_sd * prior_sd))
+
+    return GenerativeFamily(
+        family_id="sbi_ar1_trajectory_2d",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="simulator",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=None,
+        description="2D simulator-only AR(1) trajectory SBI family (drift & log-scale).",
+    )
+
+
+def build_repeated_families() -> tuple[GenerativeFamily, ...]:
+    """Return the default 4-family repeated(K) panel (2 log_p + 2 simulator-only SBI)."""
+    return (
+        make_amortized_gaussian_linear_family(),
+        make_amortized_nonlinear_harmonic_family(),
+        make_sbi_nonlinear_summary_family(),
+        make_sbi_ar1_trajectory_family(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Two-phase lifecycle: train -> FrozenArtifact -> infer
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrozenArtifact:
+    """Frozen inference artifact produced by metered training or supplied externally."""
+
+    method_id: str
+    family_id: str
+    provenance: ArtifactProvenance
+    train_wall_seconds: float | None
+    train_simulations: int
+    payload: Any = None
+
+
+@dataclass(frozen=True)
+class RepeatedInferenceOutput:
+    """Posterior output for a single observation y_obs."""
+
+    draws: np.ndarray
+    log_weights: np.ndarray | None = None
+    log_q_fn: Callable[[np.ndarray], float] | None = None
+
+
+class RepeatedMethod(Protocol):
+    method_id: str
+
+    def train(
+        self,
+        family: GenerativeFamily,
+        train_budget: int,
+        rng: np.random.Generator,
+    ) -> tuple[Any, int]:
+        """Return (frozen_payload, n_simulations_used). Per-dataset solvers return (None, 0)."""
+        ...
+
+    def infer(
+        self,
+        artifact: FrozenArtifact,
+        family: GenerativeFamily,
+        y_obs: np.ndarray,
+        oracle: ObservationOracle | None,
+        infer_budget: int,
+        rng: np.random.Generator,
+    ) -> RepeatedInferenceOutput:
+        ...
+
+
+def meter_training(
+    method_cls: type[RepeatedMethod],
+    family: GenerativeFamily,
+    *,
+    train_budget: int,
+    seed: int,
+) -> tuple[RepeatedMethod, FrozenArtifact]:
+    """Construct a fresh method from a verifier-instantiated class and meter training."""
+    if not isinstance(method_cls, type):
+        raise TypeError(
+            "meter_training requires a concrete RepeatedMethod class (not an instance or closure) "
+            "so the verifier controls initial state; use wrap_supplied_artifact for caller-provided state"
+        )
+    rng = np.random.default_rng(seed)
+    t0 = time.perf_counter()
+    method = method_cls()
+    payload, n_sims = method.train(family, train_budget, rng)
+    wall = time.perf_counter() - t0
+    artifact = FrozenArtifact(
+        method_id=method.method_id,
+        family_id=family.family_id,
+        provenance="trained_under_meter",
+        train_wall_seconds=float(wall),
+        train_simulations=int(n_sims),
+        payload=payload,
+    )
+    return method, artifact
+
+
+def wrap_supplied_artifact(
+    method_id: str,
+    family_id: str,
+    payload: Any,
+) -> FrozenArtifact:
+    """Wrap caller-provided state as `inference_with_supplied_artifact` (cannot claim T_train=0)."""
+    return FrozenArtifact(
+        method_id=method_id,
+        family_id=family_id,
+        provenance="inference_with_supplied_artifact",
+        train_wall_seconds=None,
+        train_simulations=0,
+        payload=payload,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Concrete methods: Prior-only negative control, Per-dataset solver, Amortized NPE
+# ---------------------------------------------------------------------------
+
+
+class PriorOnlyNegativeControl:
+    """Mandatory negative control: ignores y_obs completely and draws from the prior."""
+
+    method_id = "prior_only_control"
+
+    def train(
+        self,
+        family: GenerativeFamily,
+        train_budget: int,
+        rng: np.random.Generator,
+    ) -> tuple[Any, int]:
+        return None, 0
+
+    def infer(
+        self,
+        artifact: FrozenArtifact,
+        family: GenerativeFamily,
+        y_obs: np.ndarray,
+        oracle: ObservationOracle | None,
+        infer_budget: int,
+        rng: np.random.Generator,
+    ) -> RepeatedInferenceOutput:
+        n_draws = max(64, min(infer_budget, 256))
+        draws = family.sample_prior(n_draws, rng)
+        return RepeatedInferenceOutput(
+            draws=draws,
+            log_weights=None,
+            log_q_fn=family.prior_log_density,
+        )
+
+
+def _mvn_logpdf_chol(theta: np.ndarray, mean: np.ndarray, chol: np.ndarray) -> float:
+    d = mean.size
+    diff = np.asarray(theta, dtype=np.float64) - mean
+    sol = np.linalg.solve(chol, diff)
+    log_det = 2.0 * float(np.sum(np.log(np.diag(chol))))
+    return -0.5 * (d * math.log(2.0 * math.pi) + log_det + float(np.dot(sol, sol)))
+
+
+class PerDatasetSolver:
+    """Ordinary per-dataset solver (T_train = 0).
+
+    - On `log_p`-enabled families: Laplace approximation + defensive importance weighting.
+    - On `simulator`-only families: local-linear regression ABC per observation.
+    """
+
+    method_id = "per_dataset_solver"
+
+    def train(
+        self,
+        family: GenerativeFamily,
+        train_budget: int,
+        rng: np.random.Generator,
+    ) -> tuple[Any, int]:
+        return None, 0
+
+    def infer(
+        self,
+        artifact: FrozenArtifact,
+        family: GenerativeFamily,
+        y_obs: np.ndarray,
+        oracle: ObservationOracle | None,
+        infer_budget: int,
+        rng: np.random.Generator,
+    ) -> RepeatedInferenceOutput:
+        n_draws = max(64, min(infer_budget, 256))
+        if oracle is not None:
+            return self._infer_laplace_is(oracle, n_draws, rng)
+        return self._infer_abc_regression(family, y_obs, n_draws, rng)
+
+    def _infer_laplace_is(
+        self,
+        oracle: ObservationOracle,
+        n_draws: int,
+        rng: np.random.Generator,
+    ) -> RepeatedInferenceOutput:
+        d = oracle.dim
+
+        def neg_lp_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+            lp, g = oracle.log_density_gradient(x)
+            if not (math.isfinite(lp) and np.all(np.isfinite(g))):
+                return 1e30, np.zeros(d, dtype=np.float64)
+            return -lp, -g
+
+        res = minimize(neg_lp_grad, np.zeros(d, dtype=np.float64), jac=True, method="L-BFGS-B", options={"maxiter": 60})
+        mode = np.asarray(res.x, dtype=np.float64)
+
+        eps = 1e-4
+        neg_hess = np.zeros((d, d), dtype=np.float64)
+        for j in range(d):
+            ej = np.zeros(d, dtype=np.float64)
+            ej[j] = eps
+            _, gp = oracle.log_density_gradient(mode + ej)
+            _, gm = oracle.log_density_gradient(mode - ej)
+            neg_hess[:, j] = -(gp - gm) / (2.0 * eps)
+        neg_hess = 0.5 * (neg_hess + neg_hess.T)
+        eigvals, eigvecs = np.linalg.eigh(neg_hess)
+        eigvals = np.maximum(eigvals, 1e-4)
+        cov = (eigvecs * (1.0 / eigvals)) @ eigvecs.T + 1e-6 * np.eye(d)
+        chol = np.linalg.cholesky(cov)
+
+        # Draw from slightly inflated Laplace proposal and importance-weight
+        prop_chol = chol * 1.15
+        draws = mode[None, :] + rng.standard_normal((n_draws, d)) @ prop_chol.T
+        lps = oracle.log_joint(draws)
+        diff = draws - mode[None, :]
+        sol = np.linalg.solve(prop_chol, diff.T)
+        log_det_p = 2.0 * float(np.sum(np.log(np.diag(prop_chol))))
+        log_q = -0.5 * (d * math.log(2.0 * math.pi) + log_det_p + np.sum(sol * sol, axis=0))
+        log_w = lps - log_q
+
+        return RepeatedInferenceOutput(
+            draws=draws,
+            log_weights=log_w,
+            # Importance-weighted particle forecast has no closed-form normalized density; omit log_q_fn
+            # so Energy Score and log score never evaluate mismatched forecasts.
+            log_q_fn=None,
+        )
+
+    def _infer_abc_regression(
+        self,
+        family: GenerativeFamily,
+        y_obs: np.ndarray,
+        n_draws: int,
+        rng: np.random.Generator,
+    ) -> RepeatedInferenceOutput:
+        # Per-dataset simulation-based local-linear ABC (expensive per dataset!)
+        n_sim = max(600, n_draws * 3)
+        thetas = family.sample_prior(n_sim, rng)
+        ys = family.simulate(thetas, rng)
+        y_scale = np.std(ys, axis=0) + 1e-4
+        dists = np.linalg.norm((ys - y_obs[None, :]) / y_scale[None, :], axis=1)
+        k_keep = max(48, min(n_draws, n_sim // 5))
+        idx = np.argpartition(dists, k_keep)[:k_keep]
+        th_acc = thetas[idx]
+        y_acc = ys[idx]
+        d_acc = dists[idx]
+        bw = float(np.max(d_acc)) + 1e-8
+        # Epanechnikov kernel weights
+        u = d_acc / bw
+        kw = np.maximum(1.0 - u * u, 1e-6)
+        kw /= np.sum(kw)
+
+        # Beaumont et al. (2002) local-linear regression adjustment
+        dy = (y_acc - y_obs[None, :]) / y_scale[None, :]
+        X_reg = np.column_stack([np.ones(k_keep), dy])
+        W = kw[:, None]
+        reg = 1e-3 * np.eye(X_reg.shape[1])
+        reg[0, 0] = 0.0
+        beta = np.linalg.solve((X_reg * W).T @ X_reg + reg, (X_reg * W).T @ th_acc)
+        adj_draws = th_acc - dy @ beta[1:]
+
+        return RepeatedInferenceOutput(
+            draws=adj_draws,
+            log_weights=np.log(kw),
+            # Weighted regression-adjusted ABC particles have no closed-form normalized density.
+            log_q_fn=None,
+        )
+
+
+def _poly_features(y_std: np.ndarray) -> np.ndarray:
+    """Quadratic polynomial basis [1, y, y^2] (plus pairwise terms when obs_dim <= 8)."""
+    n, d = y_std.shape
+    cols = [np.ones((n, 1), dtype=np.float64), y_std, y_std * y_std]
+    if d <= 8:
+        cross = [y_std[:, i : i + 1] * y_std[:, j : j + 1] for i in range(d) for j in range(i + 1, d)]
+        if cross:
+            cols.extend(cross)
+    return np.hstack(cols)
+
+
+class AmortizedNPESolver:
+    """Neural-free amortized conditional Gaussian density estimator (T_train > 0).
+
+    Fits a polynomial-basis ridge conditional mean + heteroscedastic residual covariance
+    once from prior-predictive simulations `(theta_s, y_s)`, then infers each new `y_obs`
+    in sub-millisecond wall time with exact normalized `log_q_fn`.
+    Works identically on both `log_p`-enabled and `simulator`-only SBI families.
+    """
+
+    method_id = "amortized_npe"
+
+    def train(
+        self,
+        family: GenerativeFamily,
+        train_budget: int,
+        rng: np.random.Generator,
+    ) -> tuple[dict[str, Any], int]:
+        n_sim = max(400, int(train_budget))
+        thetas = family.sample_prior(n_sim, rng)
+        ys = family.simulate(thetas, rng)
+
+        # Split 80/20 into regression fit and residual covariance calibration
+        n_fit = int(0.8 * n_sim)
+        y_mean = np.mean(ys[:n_fit], axis=0)
+        y_scale = np.std(ys[:n_fit], axis=0) + 1e-4
+        y_fit_std = (ys[:n_fit] - y_mean[None, :]) / y_scale[None, :]
+        y_cal_std = (ys[n_fit:] - y_mean[None, :]) / y_scale[None, :]
+
+        Phi_fit = _poly_features(y_fit_std)
+        Phi_cal = _poly_features(y_cal_std)
+        p = Phi_fit.shape[1]
+        reg = 1e-2 * np.eye(p, dtype=np.float64)
+        reg[0, 0] = 0.0
+        W_mean = np.linalg.solve(Phi_fit.T @ Phi_fit + reg, Phi_fit.T @ thetas[:n_fit])
+
+        # Calibration residuals -> base correlation matrix + heteroscedastic log-var ridge
+        resid_cal = thetas[n_fit:] - Phi_cal @ W_mean
+        base_cov = np.cov(resid_cal, rowvar=False, ddof=1)
+        if base_cov.ndim == 0:
+            base_cov = np.array([[float(base_cov)]], dtype=np.float64)
+        base_cov = base_cov + 1e-4 * np.eye(family.theta_dim)
+        base_sd = np.sqrt(np.diag(base_cov))
+        corr = base_cov / np.outer(base_sd, base_sd)
+        # Ensure SPD correlation
+        eigvals, eigvecs = np.linalg.eigh(corr)
+        eigvals = np.maximum(eigvals, 1e-3)
+        corr = (eigvecs * eigvals) @ eigvecs.T
+        corr_chol = np.linalg.cholesky(corr)
+
+        # Fit gentle heteroscedastic log-scale adjustment from standardized |resid|
+        log_r2 = np.log(resid_cal * resid_cal + 1e-4)
+        reg_v = 2.0 * np.eye(p, dtype=np.float64)
+        reg_v[0, 0] = 0.0
+        W_logv = np.linalg.solve(Phi_cal.T @ Phi_cal + reg_v, Phi_cal.T @ log_r2)
+        # Calibrate scalar variance multiplier so average predicted var matches empirical resid_cal var
+        pred_var_cal = np.exp(np.clip(Phi_cal @ W_logv, -8.0, 4.0))
+        emp_var = np.mean(resid_cal * resid_cal, axis=0)
+        var_scale = emp_var / np.maximum(np.mean(pred_var_cal, axis=0), 1e-6)
+
+        payload = {
+            "y_mean": y_mean,
+            "y_scale": y_scale,
+            "W_mean": W_mean,
+            "W_logv": W_logv,
+            "var_scale": var_scale,
+            "corr_chol": corr_chol,
+            "base_sd": base_sd,
+        }
+        return payload, n_sim
+
+    def infer(
+        self,
+        artifact: FrozenArtifact,
+        family: GenerativeFamily,
+        y_obs: np.ndarray,
+        oracle: ObservationOracle | None,
+        infer_budget: int,
+        rng: np.random.Generator,
+    ) -> RepeatedInferenceOutput:
+        p = artifact.payload
+        y_std = ((np.asarray(y_obs, dtype=np.float64) - p["y_mean"]) / p["y_scale"])[None, :]
+        phi = _poly_features(y_std)
+        mu = (phi @ p["W_mean"])[0]
+        pred_var = np.exp(np.clip((phi @ p["W_logv"])[0], -8.0, 4.0)) * p["var_scale"]
+        sd = np.clip(np.sqrt(pred_var), 0.2 * p["base_sd"], 3.0 * p["base_sd"])
+        chol = sd[:, None] * p["corr_chol"]
+
+        n_draws = max(64, min(infer_budget, 256))
+        draws = mu[None, :] + rng.standard_normal((n_draws, family.theta_dim)) @ chol.T
+        return RepeatedInferenceOutput(
+            draws=draws,
+            log_weights=None,
+            log_q_fn=lambda th: _mvn_logpdf_chol(th, mu, chol),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Paired evaluation & reporting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RepeatedMethodReport:
+    """Paired evaluation results for one method on one generative family."""
+
+    method_id: str
+    family_id: str
+    access: AccessContract
+    provenance: ArtifactProvenance
+    n_eval: int
+    train_wall_seconds: float | None
+    train_simulations: int
+    mean_infer_wall_seconds: float
+    total_wall_by_k: dict[int, float | None]  # K -> T_train + K * T_infer (None if supplied_artifact)
+    mean_energy_score: float
+    se_energy_score: float
+    energy_scores: tuple[float, ...]
+    mean_heldout_log_q: float | None
+    se_heldout_log_q: float | None
+    # Diagnostics only (never a pass/fail gate!)
+    diag_coverage_50: float
+    diag_coverage_90: float
+    diag_sbc_ks_stat: float
+    diag_sbc_ks_p: float
+    diag_sbc_quantity: str
+
+
+@dataclass(frozen=True)
+class RepeatedPairedDiff:
+    """Paired comparison on identical (theta*, y*) draws."""
+
+    family_id: str
+    method_a: str
+    method_b: str
+    n_eval: int
+    mean_es_diff: float  # ES(A) - ES(B); negative means A is better
+    se_es_diff: float
+    mean_log_q_diff: float | None  # log_q(A) - log_q(B); positive means A is better
+
+
+@dataclass(frozen=True)
+class RepeatedBenchmarkReport:
+    family_id: str
+    access: AccessContract
+    k_grid: tuple[int, ...]
+    n_eval: int
+    method_reports: tuple[RepeatedMethodReport, ...]
+    paired_diffs: tuple[RepeatedPairedDiff, ...]
+
+
+def evaluate_repeated_family(
+    family: GenerativeFamily,
+    methods_and_artifacts: Sequence[tuple[RepeatedMethod, FrozenArtifact]],
+    *,
+    n_eval: int = 40,
+    infer_budget: int = 200,
+    k_grid: Sequence[int] = DEFAULT_K_GRID,
+    seed: int = 202605,
+) -> RepeatedBenchmarkReport:
+    """Evaluate methods paired on identical fresh verifier-generated `(theta*, y*)` draws."""
+    if n_eval < 5:
+        raise ValueError(f"n_eval must be >= 5, got {n_eval}")
+    data_rng = np.random.default_rng(seed)
+    thetas_true = family.sample_prior(n_eval, data_rng)
+    ys_obs = family.simulate(thetas_true, data_rng)
+    oracles = [family.make_oracle(ys_obs[i]) if family.make_oracle is not None else None for i in range(n_eval)]
+
+    reports: list[RepeatedMethodReport] = []
+    for m_idx, (method, artifact) in enumerate(methods_and_artifacts):
+        if artifact.family_id != family.family_id:
+            raise ValueError(
+                f"artifact family_id={artifact.family_id!r} does not match family={family.family_id!r}"
+            )
+        infer_rng = np.random.default_rng(seed + 10_000 * (m_idx + 1))
+        rank_rng = np.random.default_rng(seed + 90_000 * (m_idx + 1))
+
+        es_list: list[float] = []
+        lq_list: list[float] = []
+        walls: list[float] = []
+        cov50_hits = 0
+        cov90_hits = 0
+        cov_total = 0
+        sbc_ranks: list[float] = []
+        sbc_qty_name = "log_joint" if family.has_log_density else "theta_l2_sq"
+
+        for i in range(n_eval):
+            t0 = time.perf_counter()
+            out = method.infer(artifact, family, ys_obs[i], oracles[i], infer_budget, infer_rng)
+            # Charge method-side density evaluation inside the inference clock so lazy work cannot escape.
+            lq_val = float(out.log_q_fn(thetas_true[i])) if out.log_q_fn is not None else None
+            walls.append(time.perf_counter() - t0)
+
+            es = weighted_energy_score(out.draws, thetas_true[i], out.log_weights)
+            es_list.append(es)
+
+            if lq_val is not None:
+                lq_list.append(lq_val)
+
+            # Diagnostics: empirical 50% and 90% central coverage across coordinates
+            w = normalize_weights(out.draws.shape[0], out.log_weights)
+            for j in range(family.theta_dim):
+                q05, q25, q75, q95 = weighted_quantile(out.draws[:, j], w, [0.05, 0.25, 0.75, 0.95])
+                th_j = float(thetas_true[i, j])
+                cov50_hits += int(q25 <= th_j <= q75)
+                cov90_hits += int(q05 <= th_j <= q95)
+                cov_total += 1
+
+            # Diagnostic: Modrak data-dependent SBC rank (log_joint if available, else ||theta||^2)
+            # Resample weighted draws to unweighted ranks
+            m_rank = min(64, out.draws.shape[0])
+            pos = (rank_rng.random() + np.arange(m_rank)) / m_rank
+            cdf = np.cumsum(w)
+            cdf[-1] = 1.0
+            r_idx = np.searchsorted(cdf, pos)
+            r_draws = out.draws[r_idx]
+            if oracles[i] is not None:
+                q_draws = oracles[i].log_joint(r_draws)
+                q_true = float(oracles[i].log_joint(thetas_true[i : i + 1])[0])
+            else:
+                q_draws = np.sum(r_draws * r_draws, axis=1)
+                q_true = float(np.dot(thetas_true[i], thetas_true[i]))
+            below = int(np.sum(q_draws < q_true))
+            ties = int(np.sum(q_draws == q_true))
+            r_val = below + (int(rank_rng.integers(0, ties + 1)) if ties > 0 else 0)
+            sbc_ranks.append((r_val + float(rank_rng.random())) / (m_rank + 1.0))
+
+        es_arr = np.asarray(es_list, dtype=np.float64)
+        # Account for any one-time first-call setup/compile overhead once per workload:
+        # steady_infer is the mean over calls 1..n_eval-1, setup_extra = max(0, walls[0] - steady_infer).
+        steady_infer = float(np.mean(walls[1:])) if len(walls) > 1 else float(walls[0])
+        setup_extra = max(0.0, float(walls[0]) - steady_infer)
+        mean_infer = float(np.mean(walls))
+        total_by_k: dict[int, float | None] = {}
+        for k in k_grid:
+            if artifact.provenance == "trained_under_meter" and artifact.train_wall_seconds is not None:
+                total_by_k[int(k)] = float(artifact.train_wall_seconds + setup_extra + k * steady_infer)
+            else:
+                total_by_k[int(k)] = None
+
+        if len(lq_list) == n_eval:
+            lq_arr = np.asarray(lq_list, dtype=np.float64)
+            mean_lq = float(np.mean(lq_arr))
+            se_lq = float(np.std(lq_arr, ddof=1) / math.sqrt(n_eval))
+        else:
+            mean_lq = None
+            se_lq = None
+
+        ks_res = kstest(np.asarray(sbc_ranks, dtype=np.float64), "uniform")
+        reports.append(
+            RepeatedMethodReport(
+                method_id=artifact.method_id,
+                family_id=family.family_id,
+                access=family.access,
+                provenance=artifact.provenance,
+                n_eval=n_eval,
+                train_wall_seconds=artifact.train_wall_seconds,
+                train_simulations=artifact.train_simulations,
+                mean_infer_wall_seconds=mean_infer,
+                total_wall_by_k=total_by_k,
+                mean_energy_score=float(np.mean(es_arr)),
+                se_energy_score=float(np.std(es_arr, ddof=1) / math.sqrt(n_eval)),
+                energy_scores=tuple(float(v) for v in es_arr),
+                mean_heldout_log_q=mean_lq,
+                se_heldout_log_q=se_lq,
+                diag_coverage_50=float(cov50_hits / max(1, cov_total)),
+                diag_coverage_90=float(cov90_hits / max(1, cov_total)),
+                diag_sbc_ks_stat=float(ks_res.statistic),
+                diag_sbc_ks_p=float(ks_res.pvalue),
+                diag_sbc_quantity=sbc_qty_name,
+            )
+        )
+
+    # Paired differences on identical (theta*, y*) draws
+    diffs: list[RepeatedPairedDiff] = []
+    for i in range(len(reports)):
+        for j in range(i + 1, len(reports)):
+            ra, rb = reports[i], reports[j]
+            d_es = np.asarray(ra.energy_scores) - np.asarray(rb.energy_scores)
+            lq_diff = (
+                float(ra.mean_heldout_log_q - rb.mean_heldout_log_q)
+                if (ra.mean_heldout_log_q is not None and rb.mean_heldout_log_q is not None)
+                else None
+            )
+            diffs.append(
+                RepeatedPairedDiff(
+                    family_id=family.family_id,
+                    method_a=ra.method_id,
+                    method_b=rb.method_id,
+                    n_eval=n_eval,
+                    mean_es_diff=float(np.mean(d_es)),
+                    se_es_diff=float(np.std(d_es, ddof=1) / math.sqrt(n_eval)),
+                    mean_log_q_diff=lq_diff,
+                )
+            )
+
+    return RepeatedBenchmarkReport(
+        family_id=family.family_id,
+        access=family.access,
+        k_grid=tuple(int(k) for k in k_grid),
+        n_eval=n_eval,
+        method_reports=tuple(reports),
+        paired_diffs=tuple(diffs),
+    )
+
+
+def format_repeated_report(report: RepeatedBenchmarkReport) -> str:
+    """Format a RepeatedBenchmarkReport into markdown tables."""
+    k_cols = " | ".join(f"T(K={k})" for k in report.k_grid)
+    lines = [
+        f"### Repeated(K) Arena — `{report.family_id}` (`access={report.access}`, `n_eval={report.n_eval}`)",
+        f"| Method | Provenance | Energy Score (↓) | Held-out log q (↑) | T_train (s) | T_infer (ms) | {k_cols} | [Diag] Cov50 / Cov90 | [Diag] SBC KS (p) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | "
+        + " | ".join(["---:"] * len(report.k_grid))
+        + " | --- | --- |",
+    ]
+    for r in report.method_reports:
+        lq_str = f"{r.mean_heldout_log_q:.3f} ± {r.se_heldout_log_q:.3f}" if r.mean_heldout_log_q is not None else "n/a"
+        tr_str = f"{r.train_wall_seconds:.4f}" if r.train_wall_seconds is not None else "supplied"
+        k_vals = " | ".join(
+            f"{r.total_wall_by_k[k]:.3f}s" if r.total_wall_by_k[k] is not None else "n/a"
+            for k in report.k_grid
+        )
+        lines.append(
+            f"| {r.method_id} | {r.provenance} | {r.mean_energy_score:.4f} ± {r.se_energy_score:.4f} | "
+            f"{lq_str} | {tr_str} | {1e3 * r.mean_infer_wall_seconds:.2f} | {k_vals} | "
+            f"{r.diag_coverage_50:.2f} / {r.diag_coverage_90:.2f} | "
+            f"{r.diag_sbc_ks_stat:.3f} ({r.diag_sbc_ks_p:.3f}) |"
+        )
+    return "\n".join(lines)
+
+
+__all__ = [
+    "AmortizedNPESolver",
+    "ArtifactProvenance",
+    "DEFAULT_K_GRID",
+    "FrozenArtifact",
+    "GenerativeFamily",
+    "ObservationOracle",
+    "PerDatasetSolver",
+    "PriorOnlyNegativeControl",
+    "RepeatedBenchmarkReport",
+    "RepeatedInferenceOutput",
+    "RepeatedMethod",
+    "RepeatedMethodReport",
+    "RepeatedPairedDiff",
+    "build_repeated_families",
+    "evaluate_repeated_family",
+    "format_repeated_report",
+    "make_amortized_gaussian_linear_family",
+    "make_amortized_nonlinear_harmonic_family",
+    "make_sbi_ar1_trajectory_family",
+    "make_sbi_nonlinear_summary_family",
+    "meter_training",
+    "weighted_energy_score",
+    "wrap_supplied_artifact",
+]
