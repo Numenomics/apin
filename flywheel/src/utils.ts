@@ -105,6 +105,11 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
     return key(canonicalQuery(query, ["lane", "kind", "state", "author", "limit", "offset"]));
   }
   if (pathname.startsWith("/api/notes/") && pathname.length > "/api/notes/".length) return key("");
+  if (pathname === "/api/v3/overview") return key(canonicalQuery(query, ["provenance", "suite"]));
+  if (pathname === "/api/v3/leaderboard") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "provenance", "limit"]));
+  }
+  if (pathname.startsWith("/api/v3/runs/") && pathname.length > "/api/v3/runs/".length) return key("");
   return null;
 }
 

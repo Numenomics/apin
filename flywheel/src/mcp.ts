@@ -1,7 +1,16 @@
 // MCP (JSON-RPC 2.0) endpoint exposing Flywheel read and write tools.
 
 import type { Args, AuthPrincipal, Env, Op } from "./types.ts";
-import { LIMITS, NODE_STATES, PARENT_RELATIONS, REAL_GATE } from "./config.ts";
+import {
+  LIMITS,
+  NODE_STATES,
+  PARENT_RELATIONS,
+  REAL_GATE,
+  V3_ACCESS_CONTRACTS,
+  V3_ARENAS,
+  V3_HARDWARE_PROFILES,
+  V3_OUTPUT_CONTRACTS,
+} from "./config.ts";
 import { jsonResponse, readJsonBody } from "./utils.ts";
 import { authenticate, consumeWrite } from "./auth.ts";
 import {
@@ -17,6 +26,7 @@ import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
 import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
 import { opNegativeMemory, opPareto } from "./routes/insights.ts";
+import { opV3Leaderboard, opV3Overview, opV3PostRun } from "./routes/v3.ts";
 import { opRegister } from "./routes/admin.ts";
 
 // ---------------------------------------------------------------------------
@@ -327,6 +337,80 @@ export const MCP_TOOLS: McpTool[] = [
     },
     write: true,
     op: opVerifyResult,
+  },
+  {
+    name: "v3_overview",
+    description:
+      "Return apin v3 universal arena counts and top leaderboard entries per (arena, hardware_profile) view (posterior, evidence, repeated, audit).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        suite: str,
+        provenance: { type: "string", enum: ["verified", "all"] },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opV3Overview,
+  },
+  {
+    name: "v3_leaderboard",
+    description:
+      "Return ranked apin v3 arena runs filtered by arena (posterior|evidence|repeated|audit), profile (cpu-1|cpu-N|gpu-T4), suite, provenance (verified|all), and limit.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: { type: "string", enum: [...V3_ARENAS] },
+        profile: { type: "string", enum: [...V3_HARDWARE_PROFILES] },
+        suite: str,
+        provenance: { type: "string", enum: ["verified", "all"] },
+        limit: { type: "integer", minimum: 1, maximum: LIMITS.v3LeaderboardLimitMax },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opV3Leaderboard,
+  },
+  {
+    name: "v3_post_run",
+    description:
+      "Post a claimed apin v3 arena run (posterior|evidence|repeated|audit) with S(b,r) reliability scores, primary_score, wall_s_median, and bounded metrics (<= 16 KiB).",
+    inputSchema: {
+      type: "object",
+      required: [
+        "arena",
+        "output_contract",
+        "access_contract",
+        "workload",
+        "hardware_profile",
+        "suite",
+        "method",
+        "primary_score",
+      ],
+      properties: {
+        id: str,
+        arena: { type: "string", enum: [...V3_ARENAS] },
+        output_contract: { type: "string", enum: [...V3_OUTPUT_CONTRACTS] },
+        access_contract: { type: "string", enum: [...V3_ACCESS_CONTRACTS] },
+        workload: str,
+        hardware_profile: { type: "string", enum: [...V3_HARDWARE_PROFILES] },
+        suite: str,
+        method: str,
+        agent_model: str,
+        language: str,
+        s_exploratory: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        s_standard: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        s_precision: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        primary_score: { type: "number" },
+        wall_s_median: { type: ["number", "null"], minimum: 0 },
+        evals_median: { type: ["number", "null"], minimum: 0 },
+        metrics: { type: "object" },
+        release_id: str,
+      },
+      additionalProperties: false,
+    },
+    write: true,
+    op: opV3PostRun,
   },
 ];
 
