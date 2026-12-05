@@ -827,6 +827,31 @@ def build_research_brief(
         else:
             lines.append("<untrusted_flywheel_data>")
             lines += _brief_notes(None if all_lanes else lane, flywheel_url, max_failures)
+            try:
+                nm = flywheel.get_negative_memory(
+                    lane=None if all_lanes else lane,
+                    limit=max_failures,
+                    url=flywheel_url,
+                )
+            except Exception:
+                nm = None
+            if isinstance(nm, dict) and nm.get("entries"):
+                lines.append("## Structured Negative Memory (Flywheel)")
+                summary = nm.get("summary_by_mode") or {}
+                if summary:
+                    lines.append("- Failure counts: " + ", ".join(f"{k}={v}" for k, v in sorted(summary.items())))
+                for e in (nm.get("entries") or [])[:max_failures]:
+                    tripped = e.get("tripped_models") or []
+                    t_s = f" tripped={','.join(_sanitize(str(m), 40) for m in tripped)}" if tripped else ""
+                    diag = e.get("diagnostic_metric") or {}
+                    reason = _sanitize(str(diag.get("reason") or ""), 120)
+                    r_s = f" — {reason}" if reason else ""
+                    lines.append(
+                        f"- [{_sanitize(str(e.get('lane') or ''), 8)}] "
+                        f"`{_sanitize(str(e.get('node_id') or ''), 80)}` "
+                        f"({_sanitize(str(e.get('failure_mode') or ''), 32)}){t_s}: "
+                        f"{_sanitize(str(e.get('title') or ''), 100)}{r_s}"
+                    )
             lines.append("</untrusted_flywheel_data>")
             lines.append("")
 

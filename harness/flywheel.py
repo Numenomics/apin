@@ -412,6 +412,31 @@ def get_frontier(
     return _request_json("GET", "/api/frontier", url=url, token=token, timeout=timeout)
 
 
+def get_negative_memory(
+    *,
+    lane: str | None = None,
+    failure_mode: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch structured cross-lane negative memory (failed trials & refuted hypotheses)."""
+    qs = _qs({"lane": lane, "failure_mode": failure_mode, "limit": int(limit), "offset": int(offset) or None})
+    return _request_json("GET", f"/api/negative-memory{qs}", url=read_url(url), token="", timeout=timeout)
+
+
+def get_pareto(
+    *,
+    lane: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch the multi-objective Pareto frontier per lane."""
+    qs = _qs({"lane": lane})
+    return _request_json("GET", f"/api/pareto{qs}", url=read_url(url), token="", timeout=timeout)
+
+
 def get_nodes(
     *,
     lane: str | None = None,
