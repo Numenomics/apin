@@ -323,7 +323,7 @@ def _is_compatible_contract(arena: str, output_contract: str, workload: str) -> 
 
 
 def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
-    """Validate a v3 run JSON payload before posting to Flywheel POST /api/v3/runs."""
+    """Validate a v3 submission JSON payload before posting to Flywheel POST /api/submissions."""
     errors: list[str] = []
     if not isinstance(payload, dict):
         return ["payload must be a JSON object"]
@@ -358,14 +358,26 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
             f"incompatible (arena, output_contract, workload): ({arena!r}, {output_contract!r}, {workload!r})"
         )
 
-    for req_str in ("suite", "method"):
+    for req_str in ("suite", "method", "method_summary"):
         val = payload.get(req_str)
         if not isinstance(val, str) or not val.strip():
             errors.append(f"{req_str} must be a non-empty string")
+    ms = payload.get("method_summary")
+    if isinstance(ms, str) and len(ms) > 600:
+        errors.append(f"method_summary exceeds 600 characters ({len(ms)})")
+    ds = payload.get("delta_summary")
+    if ds is not None and (not isinstance(ds, str) or len(ds) > 280):
+        errors.append("delta_summary must be a string <= 280 characters")
 
+    # Author-claimed hint (contributors) or verified score (baseline snapshots / admin)
     ps = payload.get("primary_score")
-    if isinstance(ps, bool) or not isinstance(ps, (int, float)) or not math.isfinite(float(ps)):
-        errors.append("primary_score must be a finite number")
+    claimed_ps = payload.get("claimed_primary_score")
+    if ps is not None:
+        if isinstance(ps, bool) or not isinstance(ps, (int, float)) or not math.isfinite(float(ps)):
+            errors.append("primary_score must be a finite number")
+    if claimed_ps is not None:
+        if isinstance(claimed_ps, bool) or not isinstance(claimed_ps, (int, float)) or not math.isfinite(float(claimed_ps)):
+            errors.append("claimed_primary_score must be a finite number")
 
     for unit_key in ("s_exploratory", "s_standard", "s_precision"):
         val = payload.get(unit_key)
@@ -373,34 +385,35 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not (0.0 <= float(val) <= 1.0):
                 errors.append(f"{unit_key} must be in [0, 1], got {val!r}")
 
-    if arena in ("optimum", "pde"):
+    if ps is not None and arena in ("posterior", "evidence", "optimum", "pde"):
         s_std = payload.get("s_standard")
         if s_std is None or isinstance(s_std, bool) or not isinstance(s_std, (int, float)) or not math.isfinite(float(s_std)) or not (0.0 <= float(s_std) <= 1.0):
-            errors.append(f"s_standard in [0, 1] is required for arena={arena!r}")
+            errors.append(f"s_standard in [0, 1] is required for verified arena={arena!r}")
         elif not isinstance(ps, bool) and isinstance(ps, (int, float)) and math.isfinite(float(ps)):
             if abs(float(ps) - float(s_std)) > 1e-12:
                 errors.append(f"primary_score ({ps}) must match s_standard ({s_std}) for arena={arena!r}")
 
-    for nonneg_key in ("wall_s_median", "evals_median"):
+    for nonneg_key in ("wall_s_median", "evals_median", "claimed_wall_s"):
         val = payload.get(nonneg_key)
         if val is not None:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
                 errors.append(f"{nonneg_key} must be a finite number >= 0, got {val!r}")
 
-    metrics = payload.get("metrics")
-    if metrics is not None:
-        if not isinstance(metrics, dict):
-            errors.append("metrics must be a JSON object")
-        else:
-            raw_bytes = len(flywheel.strict_json(metrics).encode("utf-8"))
-            if raw_bytes > V3_MAX_METRICS_BYTES:
-                errors.append(f"metrics exceeds {V3_MAX_METRICS_BYTES} bytes ({raw_bytes} bytes)")
+    for metrics_key in ("metrics", "claimed_metrics"):
+        metrics = payload.get(metrics_key)
+        if metrics is not None:
+            if not isinstance(metrics, dict):
+                errors.append(f"{metrics_key} must be a JSON object")
+            else:
+                raw_bytes = len(flywheel.strict_json(metrics).encode("utf-8"))
+                if raw_bytes > V3_MAX_METRICS_BYTES:
+                    errors.append(f"{metrics_key} exceeds {V3_MAX_METRICS_BYTES} bytes ({raw_bytes} bytes)")
 
     return errors
 
 
 def cmd_v3_publish(args: argparse.Namespace) -> int:
-    """Validate and post a v3 run JSON file to Flywheel POST /api/v3/runs."""
+    """Validate and post a v3 submission JSON file to Flywheel POST /api/submissions."""
     path: Path = args.file
     if not path.is_file():
         print(f"No such file: {path}", file=sys.stderr)
@@ -410,6 +423,26 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
     except json.JSONDecodeError as exc:
         print(f"Invalid JSON in {path}: {exc}", file=sys.stderr)
         return 2
+
+    if not isinstance(payload, dict):
+        print("Validation error: payload must be a JSON object", file=sys.stderr)
+        return 2
+
+    # Allow CLI overrides for two-level elevator pitches, parent lineage, and source/artifact refs.
+    if getattr(args, "summary", None):
+        payload["method_summary"] = args.summary
+    if getattr(args, "delta", None):
+        payload["delta_summary"] = args.delta
+    if getattr(args, "parent", None):
+        payload["parent_id"] = args.parent
+    if getattr(args, "artifact_ref", None):
+        payload["artifact_ref"] = args.artifact_ref
+    if getattr(args, "source", None):
+        src_path = Path(args.source)
+        if not src_path.is_file():
+            print(f"No such source file: {src_path}", file=sys.stderr)
+            return 2
+        payload["source"] = src_path.read_text(encoding="utf-8")
 
     errors = validate_v3_run_payload(payload)
     if errors:
@@ -431,26 +464,24 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        res = flywheel._request_json(
-            "POST",
-            "/api/v3/runs",
+        res = flywheel.post_submission(
             payload,
             url=args.url,
             token=token,
         )
     except flywheel.FlywheelError as exc:
-        print(f"Flywheel refused the v3 run: {exc}", file=sys.stderr)
+        print(f"Flywheel refused the v3 submission: {exc}", file=sys.stderr)
         return 1
 
     if args.json_output:
         print(json.dumps(res, indent=2))
     else:
-        run = (res or {}).get("run") or {}
+        sub = (res or {}).get("submission") or {}
         action = "Published" if (res or {}).get("created") else "Updated"
         print(
-            f"{action} v3 run {run.get('id')} "
-            f"[{run.get('arena')}/{run.get('hardware_profile')}/{run.get('suite')}] "
-            f"method={run.get('method')} primary_score={run.get('primary_score')} "
-            f"provenance={run.get('provenance')}"
+            f"{action} v3 submission {sub.get('id')} "
+            f"[{sub.get('arena')}/{sub.get('hardware_profile')}/{sub.get('suite')}] "
+            f"method={sub.get('method')} state={sub.get('state')} "
+            f"claimed={sub.get('claimed_primary_score')} verified={sub.get('primary_score')}"
         )
     return 0

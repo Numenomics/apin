@@ -108,6 +108,7 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
         "hardware_profile": "cpu-1",
         "suite": "core",
         "method": "defensive_is_bridge",
+        "method_summary": "Defensive mixture importance sampling with bridge estimator for log Z.",
         "s_exploratory": 1.0,
         "s_standard": 0.933,
         "s_precision": 0.767,
@@ -124,6 +125,27 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["dry_run"] is True
     assert dry_out["valid"] is True
+
+    # Missing method_summary is rejected unless supplied via --summary
+    no_summary = {k: v for k, v in valid_payload.items() if k != "method_summary"}
+    no_sum_file = tmp_path / "no_summary.json"
+    no_sum_file.write_text(json.dumps(no_summary), encoding="utf-8")
+    assert cli.main(["v3", "publish", "--file", str(no_sum_file), "--dry-run"]) == 2
+    assert "method_summary" in capsys.readouterr().err
+
+    # Supplying --summary, --delta, and --parent succeeds
+    rc_override = cli.main([
+        "v3", "publish",
+        "--file", str(no_sum_file),
+        "--summary", "Defensive Student-t bridge estimator for normalized log Z.",
+        "--delta", "Adds Student-t tails to prevent infinite importance weights.",
+        "--parent", "v3:cli:test0",
+        "--dry-run",
+    ])
+    assert rc_override == 0
+    override_out = json.loads(capsys.readouterr().out)
+    assert override_out["payload"]["delta_summary"].startswith("Adds Student-t")
+    assert override_out["payload"]["parent_id"] == "v3:cli:test0"
 
     # Invalid payload fails validation before any network call (including unhashable list/dict enums and incompatible contracts)
     bad_file = tmp_path / "bad.json"
@@ -143,8 +165,8 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
     assert rc_incompat == 2
     assert "incompatible (arena, output_contract, workload)" in capsys.readouterr().err
 
-    # Mocked HTTP publish
-    fake_resp = {"created": True, "run": {**valid_payload, "provenance": "claimed"}}
+    # Mocked HTTP publish posts to /api/submissions
+    fake_resp = {"ok": True, "created": True, "submission": {**valid_payload, "state": "claimed"}}
     with mock.patch.object(flywheel, "_request_json", return_value=fake_resp) as mocked:
         rc_pub = cli.main([
             "v3", "publish",
@@ -155,11 +177,12 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
     assert rc_pub == 0
     mocked.assert_called_once_with(
         "POST",
-        "/api/v3/runs",
+        "/api/submissions",
         valid_payload,
         url="https://example.test",
         token="apfw_test_token",
+        timeout=15.0,
     )
     pub_out = capsys.readouterr().out
-    assert "Published v3 run v3:cli:test1" in pub_out
-    assert "provenance=claimed" in pub_out
+    assert "Published v3 submission v3:cli:test1" in pub_out
+    assert "state=claimed" in pub_out

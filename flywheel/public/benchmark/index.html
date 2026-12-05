@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Benchmark | apin</title>
     <meta name="description" content="How much faster coding agents can make a Bayesian sampler. Five tasks, the same sealed container and hidden seeds for every model." />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke='%23161411' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .matrix th.config {
@@ -152,9 +153,11 @@
     <noscript><p class="wrap">This page needs JavaScript. The raw results are in <a href="/data/benchmark.json">benchmark.json</a>.</p></noscript>
     <main class="wrap">
       <header class="page-head">
-        <h1>Benchmark</h1>
+        <h1>Agent Benchmark</h1>
         <p class="lede">
-          The benchmark has five tasks. Each gives a coding agent a working sampler and asks for a faster one. Every model starts from the same code in the same sealed container, may work for up to 24 hours, and is graded on hidden seeds.
+          Sealed Harbor container tasks measuring how effectively coding agents accelerate Bayesian inference on hidden seeds.
+          <em>Note: the sweeps displayed below are archived v1 container results (<code>bench-v0.1.0</code>–<code>bench-v0.3.0</code>);
+          the four v2 posterior-lane tasks live in <code>harbor/tasks/</code> and v3 arena container sweeps are next.</em>
         </p>
         <p class="meta-line" id="meta">Loading results.</p>
       </header>

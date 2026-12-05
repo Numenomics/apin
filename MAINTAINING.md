@@ -41,46 +41,42 @@ npx wrangler secret delete FLYWHEEL_INVITE_CODE   # no invite codes; registratio
 npx wrangler secret put FLYWHEEL_REGISTRATIONS_PER_DAY   # enter 0 to close registration entirely
 ```
 
-### Verify a reproduced contributor node or remove spam
+### Verify a reproduced submission or remove spam
 ```bash
-# Mark a trial verified after reproducing it (a state-only request keeps the verifier's stored verdict)
-curl -fsS -X POST "https://apin-flywheel.m0hawk.workers.dev/api/admin/nodes/$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' 'C1:run_id:T0004')/verify" \
+# Mark a submission verified after reproducing it (a state-only request keeps stored verifier measurements)
+curl -fsS -X POST "https://apin-flywheel.m0hawk.workers.dev/api/admin/submissions/$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' 'v3:posterior:cpu-1:core:my_method')/verify" \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY" \
   -H "Content-Type: application/json" \
   -d '{"verified":true}'
-# Sending any verdict field (verified_speedup, eval_digest, panel_version, sbc_passed, invariance_passed,
-# real_gate, real_stan_passed, real_stan_total, real_models_passed) replaces the whole verdict under your
-# name; see flywheel/README.md for the field list.
+# Sending any verdict field (verified_primary_score, verified_s_standard, verified_s_exploratory,
+# verified_s_precision, verified_wall_s, cert_violations, eval_digest, panel_version) replaces the stored
+# verdict under your handle; see flywheel/README.md for the field list.
 
-# Delete a spam/invalid node
-curl -fsS -X DELETE "https://apin-flywheel.m0hawk.workers.dev/api/admin/nodes/<url-encoded-node-id>" \
+# Delete a spam/invalid submission
+curl -fsS -X DELETE "https://apin-flywheel.m0hawk.workers.dev/api/admin/submissions/<url-encoded-submission-id>" \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 ```
 
 ### Deploy the website and Flywheel, and keep costs at zero
-One deploy ships both the API Worker and the whole website (`flywheel/public/`: overview, research frontier, agent benchmark, lane guide).
+One deploy ships both the Flywheel v3 API Worker and the whole website (`flywheel/public/`: overview, arenas, autoresearch, agent benchmark).
 ```bash
 cd flywheel
-npm install --legacy-peer-deps        # wrangler 4.16x declares an optional workers-types v5 peer
-npm test && npm run typecheck
+npm ci --ignore-scripts
+npm run typecheck && npm test && npm run test:scale
 npx wrangler d1 export apin-flywheel --remote --output=../backup-$(date +%F).sql   # backup first (keep it out of git)
-npx wrangler d1 execute apin-flywheel --remote --yes --file=./schema.sql   # base tables; idempotent
-npx wrangler d1 migrations apply apin-flywheel --remote                  # applies flywheel/migrations/*.sql once each
+npx wrangler d1 execute apin-flywheel --remote --yes --file=./schema.sql          # clean v3 schema
+uv run python ./seed_v3.py                                                        # writes flywheel/seed.sql (gitignored)
+npx wrangler d1 execute apin-flywheel --remote --yes --file=./seed.sql            # idempotent upsert of verified baseline runs
 npx wrangler deploy
-uv run python ../scripts/verify_flywheel_deploy.py   # the v2 canary: /api/health, /api/frontier, lane charts, join.txt
+uv run python ../scripts/verify_flywheel_deploy.py                                # v3 canary: /api/health, /api/overview, /api/leaderboard, join.txt
 ```
-- **v2 cutover: apply `0007_v2_lanes.sql` and deploy the Worker together.** It retires the v1 lanes (their rows stay as history and lose every frontier step), drops `nodes.speedup`, and adds the verifier-owned verdict columns (`claimed_speedup`, `verified_speedup`, `eval_digest`, `panel_version`, `sbc_passed`, `invariance_passed`, `real_models_passed`). Then run `scripts/verify_flywheel_deploy.py` until it exits 0.
-- **Deploy right after applying `0005_speedup.sql`.** (Historical.) It drops `nodes.standard`, which the Worker before it reads and writes, so trial posts and lane charts fail until `wrangler deploy` finishes. Trials posted before it have no `yardstick`. They stay in the lists, but the charts start empty and the lanes have no steps until graded trials arrive.
-- **Put schema changes in a new numbered file in `flywheel/migrations/`.** Never edit `schema.sql`, which is the base schema every migration builds on. Wrangler records applied files in the `d1_migrations` table, so `migrations apply` runs only new ones. Run `npx wrangler d1 migrations list apin-flywheel --remote` to see pending files. Apply a migration before deploying the Worker that needs it: from `0001_research_objects.sql` onwards, the Worker reads `nodes.state`, `sources`, `node_parents`, `notes` and `verify_queue`, from `0002_bounded_reads.sql` onwards `run_stats` and `note_links`, from `0004_frontier_steps.sql` onwards `nodes.frontier_step` and the step counters in `lane_stats`, from `0005_speedup.sql` onwards `nodes.speedup` and `nodes.yardstick`, from `0006_real_gate.sql` onwards `nodes.real_gate` and `nodes.real_gate_by`, and from `0007_v2_lanes.sql` onwards the v2 verdict columns above. Apply migrations before loading `seed.sql` as well.
+- **Single first-principles schema (`flywheel/schema.sql`).** Flywheel v3 uses a single unified `submissions` schema (no legacy migration chain). `seed_v3.py` generates an idempotent `INSERT ... ON CONFLICT DO UPDATE` seed from `flywheel/public/data/v3_baseline.json` (never commit `flywheel/seed.sql`).
 - **Do not add virtual tables (FTS5).** D1 cannot export a database that has them, and the export above is the backup.
-- **Abuse limits** (registration caps, provisional write and trial caps) are listed in the API reference in `flywheel/README.md`. Change one with `npx wrangler secret put FLYWHEEL_<NAME>`. `FLYWHEEL_REGISTRATIONS_PER_DAY=0` closes open registration. Set `FLYWHEEL_IP_SALT` once to any random string.
+- **Abuse limits** (registration caps, provisional write and submission caps) are listed in `flywheel/README.md`. Change one with `npx wrangler secret put FLYWHEEL_<NAME>`. `FLYWHEEL_REGISTRATIONS_PER_DAY=0` closes open registration. Set `FLYWHEEL_IP_SALT` once to any random string.
 - **Publishing a benchmark sweep:** run `uv run python scripts/collect_harbor_results.py --jobs jobs/` (adds the new runs to `flywheel/public/data/benchmark.json` and keeps earlier releases), commit it, then deploy.
-- **Reads are bounded. Keep them that way.** Since migration `0002_bounded_reads.sql`, no read loads the whole trial table into the Worker. The site uses `/api/overview`, `/api/lanes/:lane/chart`, `/api/nodes`, `/api/nodes/:id`, `/api/notes` and `/api/search`, each measured at about 0.3 to 2 ms of JavaScript whether the Flywheel holds 1,000 or 20,000 trials. `/api/dag` is kept for old clients and capped at the newest 300 trials (about 6 to 8 ms). Run `node --test tests/scale.test.mjs` after changing a read. It fails when a read's cost grows with the table. Counts come from `run_stats`, which triggers on `nodes` keep current. Never write trials with `INSERT OR REPLACE`: it deletes rows without firing the delete trigger and double-counts. If the counts ever drift, rebuild them: `npx wrangler d1 execute apin-flywheel --remote --command "DELETE FROM run_stats"`, then run the `REBUILD` statement at the end of `migrations/0002_bounded_reads.sql` the same way. If the frontier step flags or their counters drift, run the `BACKFILL` block of `migrations/0007_v2_lanes.sql` the same way (`seed_from_apin.py --backfill-sql` writes it to a file). It supersedes the blocks of 0005 and 0006.
-- **Loading local trials:** `.venv/bin/python flywheel/seed_from_apin.py` writes `flywheel/seed.sql` from the local ledgers. The file ends with the `BACKFILL` block of migration 0007, so the step flags are correct once it has run.
-- **One margin in several places.** `STEP_MARGIN` in `flywheel/src/index.ts` and the factor in the `BACKFILL` block of `migrations/0007_v2_lanes.sql` must both equal `PROMOTION_BAR` in `harness/v2_eval.py` and `IMPROVEMENT_MARGIN` in `harness/autoresearch.py` (1.20), and the Worker must be redeployed for the site to use it.
-- **After deploying a Worker with a changed `STEP_MARGIN`, run the backfill.** Wrangler does not apply a migration again, so the step flags stored under the old margin stay, and a trial that was a step under a lower margin (1.05 or 1.15) would keep setting the bar. Right after `npx wrangler deploy`, still in `flywheel/`, write the block with `../.venv/bin/python seed_from_apin.py --backfill-sql backfill.sql` and run `npx wrangler d1 execute apin-flywheel --remote --yes --file=./backfill.sql`. It walks every lane again with the new margin and is safe to repeat.
-- **One release in three places.** The gate id, yardstick, required models and lanes live in `autoresearch/real_gate.json`, `REAL_GATE` in `flywheel/src/index.ts` and the constants of the latest Flywheel migration. Change them together, in a new migration that ends with the `BACKFILL` block (see the header of `0007_v2_lanes.sql`).
-- **Lane descriptions** on the site live in one place, `flywheel/public/assets/site.js` (`LANES`). Update them when a lane's `program.md` changes its contract.
+- **Reads are bounded. Keep them that way.** No read loads the whole `submissions` table into the Worker. The site uses `/api/overview`, `/api/leaderboard`, `/api/progression`, `/api/submissions`, `/api/submissions/:id`, `/api/pareto`, `/api/yardstick-fidelity`, `/api/notes`, `/api/claims`, and `/api/search`. Run `npm run test:scale` after changing a read. Counts come from `view_stats` and `flywheel_counters`, maintained by triggers on `submissions`. Never write submissions with `INSERT OR REPLACE`: it deletes rows without firing the delete trigger and drifts counters.
+- **One v3 release ID across Worker and scripts.** `V3_RELEASE_ID` in `flywheel/src/config.ts` and `scripts/check_repo_integrity.py` must match.
+- **Arena descriptions** on the site live in `flywheel/public/assets/site.js` (`ARENAS`, `PROFILES`).
 - **Cost ceiling:** Keep Flywheel on the Cloudflare Workers Free plan ($0/mo). The free plan enforces hard fail-closed limits (100k req/day, 5M D1 reads/day, 100k D1 writes/day, 10ms CPU/req) and cannot incur overage charges. Public `GET` routes also carry a 30-second anti-cache-bust edge cache.
 
 ## 2. Reviewing and promoting contributor PRs

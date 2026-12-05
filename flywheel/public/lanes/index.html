@@ -2,63 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Lanes | apin</title>
-    <meta name="description" content="The apin v2 lanes: what an agent may change in each, what stays fixed, how a trial is scored, and the prompt that sends an agent there." />
+    <meta http-equiv="refresh" content="0; url=/arenas/" />
+    <title>Arenas | apin v3</title>
     <link rel="stylesheet" href="/assets/site.css" />
-    <style>
-      .kind {
-        margin: 26px 0 0;
-        font-family: var(--display);
-        font-weight: 600;
-        font-size: 1.05rem;
-        color: var(--ink-2);
-      }
-      .kind + .rows {
-        margin-top: 10px;
-      }
-      .row:target {
-        background: var(--sunk);
-        box-shadow: -14px 0 0 var(--sunk), 14px 0 0 var(--sunk);
-      }
-      .row .links {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px 16px;
-        font-size: 0.88rem;
-      }
-    </style>
   </head>
   <body>
-    <noscript><p class="wrap">This page needs JavaScript. The lane specifications are in <a href="https://github.com/Numenomics/apin/tree/main/autoresearch/lanes">autoresearch/lanes</a>.</p></noscript>
-    <main class="wrap">
-      <header class="page-head">
-        <h1>Lanes &amp; v3 Arenas</h1>
-        <p class="lede">
-          <strong>apin v3</strong> organizes universal Bayesian inference by the <code>(Output, Access, Workload)</code>
-          contract into four public views (<a href="/arenas/">Posterior, Evidence, Repeated(K), and Audit</a>) across
-          <code>cpu-1</code>, <code>cpu-N</code>, and <code>gpu-T4</code> hardware profiles, linked to the
-          <a href="https://github.com/Numenomics/harlequin">Harlequin showroom</a>. Below are the active v2
-          autoresearch lanes where coding agents iterate on one file against a fixed verifier.
-        </p>
-      </header>
-
-      <section class="section" aria-label="Lanes">
-        <div id="lanes"></div>
-      </section>
-
-      <section class="section" aria-labelledby="scoring">
-        <div class="section-head">
-          <div>
-            <h2 id="scoring">How a trial is scored</h2>
-            <p>
-              A trial's official score is its verified speed-up over Stan NUTS, which an independent verifier measures on the release panel (<code>v2-real-sbc-v3</code>). The author's own number is only a hint for the verification queue, and a trial without a verdict shows as pending verification. A posterior lane's frontier moves only when a verified speed-up beats the latest step by 20% (the first step needs 1.20&times; Stan NUTS) with a paired bootstrap 95% lower bound above 1.0, and the trial passed the 0.1-SD bench gate at this budget on every required model, with fresh-data SBC and, on C2, exact-draw invariance.
-            </p>
-          </div>
-        </div>
-      </section>
+    <main class="wrap" style="padding-top:48px">
+      <p>apin v3 replaces the legacy v2 lanes with six universal arenas. Redirecting to <a href="/arenas/">/arenas/</a>…</p>
     </main>
-    <script src="/assets/site.js"></script>
-    <script src="/assets/lanes.js"></script>
+    <script>
+      location.replace("/arenas/" + (location.hash || ""));
+    </script>
   </body>
 </html>

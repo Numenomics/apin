@@ -57,6 +57,8 @@ def test_access_multifidelity_contract_and_payload_validation() -> None:
         "hardware_profile": "cpu-1",
         "suite": "sciml_frontier",
         "method": "multifidelity_delayed_acceptance",
+        "method_summary": "Two-stage delayed-acceptance MCMC using a coarse-mesh PDE surrogate to screen fine-mesh proposals.",
+        "s_standard": 0.85,
         "primary_score": 0.85,
     }
     assert validate_v3_run_payload(payload) == []

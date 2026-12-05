@@ -47,9 +47,20 @@
     return index.get(rel).get(configKey + "||" + taskId) || [];
   }
   /* A task mirrors a lane, so it is shown under the lane's name. */
+  const ARCHIVE_LANES = {
+    O: "Open inference",
+    C1: "Warmup & preconditioning",
+    C2: "Transition kernel",
+    C3: "Nonlinear transport",
+    A0: "Ground-up sampler",
+    A1: "Preconditioning",
+    A2: "Funnel dynamics",
+    A3: "Integrator & trajectory",
+    A4: "Nonlinear transport",
+  };
   const meta = (rel, taskId) => {
     const m = (rel.task_meta || {})[taskId] || {};
-    return { id: taskId, ...m, title: m.lane ? apin.laneName(m.lane) : m.title || taskId };
+    return { id: taskId, ...m, title: (m.lane && ARCHIVE_LANES[m.lane]) || m.title || taskId };
   };
   const cellOf = (row, taskId) => (row.tasks || {})[taskId] || null;
   /* none: never attempted. unfinished: every attempt was cut off. invalid: no attempt passed

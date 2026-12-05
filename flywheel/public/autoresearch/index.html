@@ -3,11 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Autoresearch | apin</title>
-    <meta name="description" content="Autoresearch trials on apin by lane, with each trial and the best speed-up so far." />
+    <title>Autoresearch | apin v3</title>
+    <meta
+      name="description"
+      content="apin v3 autoresearch DAG: frontier progression, elevator pitches, DuoDiscover yardstick fidelity, negative memory, hypotheses, and active claims."
+    />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke='%23161411' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
-      /* This page is a chart with a side rail, so it uses more of a wide screen than the others. */
       .wrap.wide,
       .masthead .wrap,
       .site-foot .wrap {
@@ -27,71 +30,80 @@
         gap: 2px;
         font-family: var(--sans);
         font-variant-numeric: lining-nums tabular-nums;
-        font-size: 0.98rem;
+        font-size: 0.96rem;
         color: var(--ink-2);
       }
       .counts b {
         color: var(--ink);
         font-weight: 700;
       }
+      .view-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px 18px;
+        border-bottom: 1px solid var(--ink);
+        padding-bottom: 10px;
+      }
       .tabs {
         display: flex;
-        gap: 4px;
-        overflow-x: auto;
-        border-bottom: 1px solid var(--ink);
-        scrollbar-width: thin;
+        flex-wrap: wrap;
+        gap: 6px;
       }
       .tabs button {
         appearance: none;
-        flex: none;
-        border: 0;
-        border-bottom: 3px solid transparent;
-        background: transparent;
-        padding: 10px 14px 8px;
-        font: 500 0.95rem/1.2 var(--sans);
+        border: 1px solid var(--rule-2);
+        background: var(--panel);
         color: var(--ink-2);
+        padding: 6px 13px;
+        border-radius: var(--r);
+        font: 600 0.9rem var(--sans);
         cursor: pointer;
-        text-align: left;
-      }
-      .tabs button b {
-        font-family: var(--mono);
-        font-weight: 500;
-        font-size: 0.84rem;
-        margin-right: 7px;
-        color: var(--ink-3);
-      }
-      .tabs button:hover {
-        color: var(--ink);
       }
       .tabs button[aria-selected="true"] {
-        color: var(--ink);
-        border-bottom-color: var(--ink);
+        background: var(--ink);
+        color: var(--paper);
+        border-color: var(--ink);
       }
-      .tabs button[aria-selected="true"] b {
+      .view-selects {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+        font-family: var(--sans);
+        font-size: 0.9rem;
+      }
+      .view-selects select {
+        background: var(--panel);
         color: var(--ink);
+        border: 1px solid var(--rule-2);
+        border-radius: var(--r);
+        padding: 5px 10px;
+        font-size: 0.9rem;
       }
       .board {
         display: grid;
-        grid-template-columns: 300px minmax(0, 1fr);
+        grid-template-columns: 320px minmax(0, 1fr);
         gap: 36px;
         padding: 26px 0 40px;
         align-items: start;
       }
       .rail {
         display: grid;
-        gap: 26px;
+        gap: 24px;
         min-width: 0;
       }
       .rail h2 {
-        font: 700 0.78rem/1 var(--sans);
+        font: 700 0.76rem/1 var(--sans);
         letter-spacing: 0.08em;
         text-transform: uppercase;
         color: var(--ink-3);
-        margin-bottom: 10px;
+        margin-bottom: 8px;
       }
       .best .value {
         font-family: var(--display);
-        font-size: 2.6rem;
+        font-size: 2.4rem;
         font-weight: 700;
         line-height: 1;
         font-variant-numeric: lining-nums tabular-nums;
@@ -99,13 +111,19 @@
       .best .over {
         margin-top: 4px;
         font-family: var(--sans);
-        font-size: 0.86rem;
+        font-size: 0.84rem;
         color: var(--ink-3);
+      }
+      .best .pitch {
+        margin-top: 10px;
+        font-size: 0.92rem;
+        line-height: 1.42;
+        color: var(--ink-2);
       }
       .best .who {
         margin-top: 8px;
         font-family: var(--sans);
-        font-size: 0.92rem;
+        font-size: 0.9rem;
         color: var(--ink-2);
       }
       .best button,
@@ -119,8 +137,19 @@
         cursor: pointer;
         text-align: left;
       }
-      .best button:hover {
+      .best button:hover,
+      .ranks button:hover {
         text-decoration: underline;
+      }
+      .fidelity-box {
+        padding: 12px 14px;
+        border: 1px solid var(--rule);
+        border-radius: var(--r);
+        background: var(--panel);
+        display: grid;
+        gap: 4px;
+        font-family: var(--sans);
+        font-size: 0.88rem;
       }
       .ranks {
         list-style: none;
@@ -137,96 +166,33 @@
         align-items: baseline;
         padding: 8px 0;
         border-bottom: 1px solid var(--rule);
-        font-size: 0.93rem;
+        font-size: 0.92rem;
       }
       .ranks .n {
         color: var(--ink-3);
         font-size: 0.82rem;
       }
-      .ranks .name {
-        min-width: 0;
-        overflow-wrap: anywhere;
-      }
-      .ranks .name i {
-        display: inline-block;
-        width: 9px;
-        height: 9px;
-        border-radius: 50%;
-        margin-right: 7px;
-      }
-      .ranks .sub {
-        display: block;
-        font-size: 0.8rem;
-        color: var(--ink-3);
-      }
       .ranks .val {
         font-family: var(--mono);
         font-size: 0.84rem;
       }
-      .chart-head {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px 18px;
-        margin-bottom: 6px;
-        min-height: 32px;
-      }
-      /* Trials that did not set a new best are drawn on the canvas, under the SVG. */
-      #plot-box {
-        position: relative;
-      }
-      #plot-dots {
-        position: absolute;
-        left: 0;
-        top: 0;
-      }
-      #plot {
-        position: relative;
-      }
-      #plot .dot,
-      #plot-box.on-dot {
+      #plot .dot {
         cursor: pointer;
       }
-      #plot .dot:focus-visible {
-        outline: none;
-      }
-      #plot .dot:hover .mark,
-      #plot .dot:focus-visible .mark {
-        stroke: var(--ink);
-        stroke-width: 1.5;
-        fill-opacity: 1;
-      }
       #plot .label {
-        font-size: 11.5px;
-        fill: var(--ink-3);
+        font-size: 11px;
+        fill: var(--ink-2);
       }
       #plot .end {
         font-size: 13px;
         font-weight: 700;
         fill: var(--ink);
       }
-      #plot .ref {
-        stroke: var(--ink-3);
-        stroke-width: 1;
-        stroke-dasharray: 3 4;
-      }
-      #plot .ref-label {
-        font-size: 11.5px;
-      }
       .reading {
         margin-top: 8px;
         max-width: 92ch;
         font-size: 0.88rem;
         color: var(--ink-3);
-      }
-      table.data .mark-step {
-        display: inline-block;
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: var(--ink);
-        margin-right: 6px;
       }
       .check {
         display: inline-flex;
@@ -253,60 +219,75 @@
     </style>
   </head>
   <body>
-    <noscript><p class="wrap">This page needs JavaScript. The same data is served as JSON at <a href="/api/overview">/api/overview</a>.</p></noscript>
+    <noscript>
+      <p class="wrap">
+        This page needs JavaScript. Live JSON lives at <a href="/api/overview">/api/overview</a>.
+      </p>
+    </noscript>
     <main class="wrap wide">
       <header class="page-head tight">
-        <h1>Autoresearch</h1>
-        <ul class="counts" id="counts" aria-live="polite"><li>Loading trials.</li></ul>
+        <div>
+          <h1>Autoresearch DAG</h1>
+          <p class="lede">
+            Track verified frontier steps, read overall method pitches and ancestor deltas, monitor DuoDiscover yardstick
+            fidelity, and inspect dead ends before starting a new branch.
+          </p>
+        </div>
+        <ul class="counts" id="counts" aria-live="polite"><li>Loading Flywheel…</li></ul>
       </header>
 
-      <div class="tabs" role="tablist" aria-label="Lane" id="tabs"></div>
+      <div class="view-bar">
+        <div class="tabs" role="tablist" aria-label="Arena" id="arena-tabs"></div>
+        <div class="view-selects">
+          <label for="v-profile">Profile: <select id="v-profile"></select></label>
+          <label for="v-suite">Suite: <select id="v-suite"></select></label>
+        </div>
+      </div>
 
       <div class="board">
         <aside class="rail">
           <section>
-            <h2>Send an agent to this lane</h2>
+            <h2>Send an agent to this view</h2>
             <div id="prompt"></div>
           </section>
           <section class="best" aria-live="polite">
-            <h2>Best so far</h2>
+            <h2>Current frontier leader</h2>
             <div id="best"></div>
           </section>
           <section>
-            <h2>Contributors</h2>
+            <h2>DuoDiscover yardstick fidelity</h2>
+            <div class="fidelity-box" id="fidelity">Loading…</div>
+          </section>
+          <section>
+            <h2>Contributors in this view</h2>
             <ol class="ranks" id="ranks"></ol>
           </section>
         </aside>
 
         <figure class="figure">
-          <div class="chart-head">
-            <div class="legend" id="legend"></div>
-            <div class="filters">
-              <label class="sr-only" for="f-agent">Agent</label>
-              <select id="f-agent"><option value="">All agents</option></select>
-            </div>
+          <div id="plot-box">
+            <svg class="chart" id="plot" role="group" aria-label="Frontier progression for this view"></svg>
           </div>
-          <div id="plot-box"><canvas id="plot-dots" aria-hidden="true"></canvas><svg class="chart" id="plot" role="group" aria-label="Trials in this lane and the best speed-up so far"></svg></div>
           <figcaption class="reading" id="reading"></figcaption>
         </figure>
       </div>
 
-      <section class="section" aria-labelledby="trials-h">
+      <section class="section" aria-labelledby="ledger-h">
         <div class="section-head">
           <div>
-            <h2 id="trials-h">Trials</h2>
+            <h2 id="ledger-h">Research Record</h2>
             <p id="list-count"></p>
           </div>
           <div class="filters">
-            <div class="seg" role="group" aria-label="Show">
-              <button type="button" data-kind="trial" aria-pressed="true">Trials</button>
-              <button type="button" data-kind="note" aria-pressed="false">Notes</button>
+            <div class="seg" role="group" aria-label="Record tab">
+              <button type="button" data-tab="submissions" aria-pressed="true">Submissions</button>
+              <button type="button" data-tab="notes" aria-pressed="false">Notes</button>
+              <button type="button" data-tab="memory" aria-pressed="false">Negative Memory</button>
+              <button type="button" data-tab="claims" aria-pressed="false">Active Claims</button>
             </div>
-            <label class="check" id="f-step-label"><input type="checkbox" id="f-step" /> Improvements only</label>
-            <label class="sr-only" for="f-lane">Lane</label>
-            <select id="f-lane"><option value="">All lanes</option></select>
+            <label class="check" id="f-step-wrap"><input type="checkbox" id="f-step" /> Frontier steps only</label>
             <label class="sr-only" for="f-q">Search</label>
-            <input id="f-q" type="search" placeholder="Search" />
+            <input id="f-q" type="search" placeholder="Search pitches, deltas, methods…" />
           </div>
         </div>
         <div class="table-scroll"><table class="data" id="list"></table></div>

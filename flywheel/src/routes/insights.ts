@@ -1,492 +1,549 @@
-// Structured cross-lane negative memory and multi-objective Pareto frontier endpoints.
+// v3 analytical intelligence routes:
+//   - GET /api/pareto             (arena-specific multi-objective Pareto frontier)
+//   - GET /api/negative-memory    (structured v3 dead ends & refuted hypotheses)
+//   - GET /api/yardstick-fidelity (DuoDiscover noise-filtered exact Kendall's tau)
 
-import type { NodeRecord, NodeRow, NoteRow, Op } from "../types.ts";
-import { FRONTIER_EXCLUDED_STATES, LIMITS, REAL_GATE } from "../config.ts";
+import type { D1PreparedStatement, NoteRow, Op, SubmissionRecord, SubmissionRow } from "../types.ts";
 import {
-  badIdentifier,
+  ACCESS_CONTRACTS,
+  ARENAS,
+  type Arena,
+  FAILURE_MODES,
+  type FailureMode,
+  HARDWARE_PROFILES,
+  ID_RULE,
+  LIMITS,
+  SIMPLE_ID_RE,
+  V3_RELEASE_ID,
+} from "../config.ts";
+import {
   clampLimit,
   clampOffset,
   nextOffset,
   out,
   parseJsonSafe,
   toFiniteNumber,
+  toNullableBoolInt,
   toNullableString,
 } from "../utils.ts";
-import { deserializeNode, sqlIn, sqlStepEligible } from "../db.ts";
+import {
+  aggregateFidelityReports,
+  ARENA_SET,
+  batchAll,
+  computeYardstickFidelity,
+  deserializeSubmission,
+  FAILURE_MODE_SET,
+  type FidelityObservation,
+} from "../db.ts";
 
-export type FailureMode =
-  | "invariance_failed"
-  | "sbc_failed"
-  | "class_floor_broken"
-  | "real_gate_failed"
-  | "disputed"
-  | "retracted"
-  | "discarded";
+const PROFILE_SET = new Set<string>(HARDWARE_PROFILES);
+const ACCESS_SET = new Set<string>(ACCESS_CONTRACTS);
 
-const FAILED_EXACT_DECISIONS = ["fail", "crash", "error", "reject"] as const;
+// ---------------------------------------------------------------------------
+// Arena-aware multi-objective Pareto frontier
+// ---------------------------------------------------------------------------
 
-interface NodeWithVerifierRow extends NodeRow {
-  vq_result?: string | null;
-  vq_result_json?: string | null;
-  vq_verifier?: string | null;
+interface ObjectiveSpec {
+  key: string;
+  direction: "max" | "min";
+  get: (s: SubmissionRecord) => number | null;
 }
 
-export interface NegativeMemoryEntry {
-  node_id: string;
-  lane: string;
-  parent_id: string | null;
-  title: string | null;
-  hypothesis: string | null;
-  codex_refs: string[];
-  failure_mode: FailureMode;
-  tripped_models: string[];
-  diagnostic_metric: {
-    claimed_speedup: number | null;
-    verified_speedup: number | null;
-    verified_ci_low: number | null;
-    real_stan_passed: number | null;
-    real_stan_total: number | null;
-    sbc_passed: boolean | null;
-    invariance_passed: boolean | null;
-    worst_model_ratio: number | null;
-    reason: string | null;
-  };
-  state: string;
-  decision: string;
-  created_at: string;
-}
-
-function extractWorstModelRatio(metrics: Record<string, unknown> | null): number | null {
-  if (!metrics) return null;
-  const direct = toFiniteNumber(metrics.worst_model_ratio ?? metrics.min_model_ratio);
-  if (direct !== null && direct > 0) return direct;
-  const byModel = metrics.per_model_ratio ?? metrics.by_model_ratio ?? metrics.model_ratios ?? metrics.by_model;
-  if (byModel && typeof byModel === "object" && !Array.isArray(byModel)) {
-    let minVal: number | null = null;
-    for (const v of Object.values(byModel as Record<string, unknown>)) {
-      const n =
-        typeof v === "number"
-          ? toFiniteNumber(v)
-          : v && typeof v === "object"
-            ? toFiniteNumber((v as Record<string, unknown>).ratio ?? (v as Record<string, unknown>).speedup)
-            : null;
-      if (n !== null && n > 0 && (minVal === null || n < minVal)) minVal = n;
-    }
-    return minVal;
-  }
-  return null;
-}
-
-function extractWallSpeedup(metrics: Record<string, unknown> | null): number | null {
-  if (!metrics) return null;
-  const ws = toFiniteNumber(metrics.wall_speedup);
-  return ws !== null && ws > 0 ? ws : null;
-}
-
-function extractReason(
-  verifierMetrics: Record<string, unknown> | null,
-  authorMetrics: Record<string, unknown> | null,
-  stateReason: string | null
-): string | null {
-  const vReason = verifierMetrics
-    ? toNullableString(
-        verifierMetrics.reason ?? verifierMetrics.failure_reason ?? verifierMetrics.outcome_reason ?? verifierMetrics.error
-      )
-    : null;
-  if (vReason) return vReason;
-  if (stateReason) return stateReason;
-  const aReason = authorMetrics
-    ? toNullableString(
-        authorMetrics.reason ?? authorMetrics.failure_reason ?? authorMetrics.outcome_reason ?? authorMetrics.error
-      )
-    : null;
-  return aReason ?? null;
-}
-
-function collectTrippedModels(
-  node: NodeRecord,
-  verifierMetrics: Record<string, unknown> | null,
-  authorMetrics: Record<string, unknown> | null
-): string[] {
-  const tripped: string[] = [];
-  const add = (m: unknown) => {
-    if (typeof m === "string" && m.trim() && !tripped.includes(m.trim())) tripped.push(m.trim());
-  };
-
-  for (const src of [verifierMetrics, authorMetrics]) {
-    if (!src) continue;
-    const explicit = src.tripped_models ?? src.failed_models ?? src.floor_violated_models;
-    if (Array.isArray(explicit)) explicit.forEach(add);
-    add(src.tripped_model ?? src.failed_model);
-    if (tripped.length > 0) break;
-  }
-
-  if (
-    tripped.length === 0 &&
-    node.real_gate === REAL_GATE.id &&
-    Array.isArray(node.real_models_passed) &&
-    node.real_stan_total !== null &&
-    node.real_stan_passed !== null &&
-    node.real_stan_passed < node.real_stan_total
-  ) {
-    const passedSet = new Set(node.real_models_passed);
-    for (const m of REAL_GATE.requiredModels) {
-      if (!passedSet.has(m)) add(m);
-    }
-  }
-
-  return tripped;
-}
-
-function mapExplicitOutcome(outcomeLower: string): FailureMode | null {
-  if (outcomeLower === "kernel_failed" || outcomeLower === "invariance_failed") return "invariance_failed";
-  if (outcomeLower === "sbc_failed") return "sbc_failed";
-  if (outcomeLower === "floor_violation" || outcomeLower.includes("class_floor")) return "class_floor_broken";
-  if (outcomeLower === "failed_bias" || outcomeLower === "unproven" || outcomeLower === "real_gate_failed") {
-    return "real_gate_failed";
-  }
-  if (
-    outcomeLower === "invalid" ||
-    outcomeLower === "crash" ||
-    outcomeLower === "error" ||
-    outcomeLower === "timeout" ||
-    outcomeLower === "budget_exceeded"
-  ) {
-    return "discarded";
-  }
-  return null;
-}
-
-function classifyFailure(
-  node: NodeRecord,
-  verifierMetrics: Record<string, unknown> | null
-): { mode: FailureMode; tripped: string[]; reason: string | null } {
-  const authorMetrics = node.metrics;
-  const primary = verifierMetrics ?? authorMetrics;
-  const reason = extractReason(verifierMetrics, authorMetrics, node.state_reason);
-  const tripped = collectTrippedModels(node, verifierMetrics, authorMetrics);
-
-  const reasonLower = (reason ?? "").toLowerCase();
-  const verifierOutcome = String(verifierMetrics?.outcome ?? "").toLowerCase();
-  const authorOutcome = String(authorMetrics?.outcome ?? "").toLowerCase();
-  const decisionLower = String(node.decision ?? "").toLowerCase();
-
-  // 1. Independent verifier outcome & verdict columns take precedence when present.
-  const mappedVerifierOutcome = mapExplicitOutcome(verifierOutcome);
-  if (mappedVerifierOutcome) return { mode: mappedVerifierOutcome, tripped, reason };
-  if (node.invariance_passed === 0) return { mode: "invariance_failed", tripped, reason };
-  if (node.sbc_passed === 0) return { mode: "sbc_failed", tripped, reason };
-  if (verifierMetrics?.class_floor_broken === true || verifierMetrics?.floor_violated === true) {
-    return { mode: "class_floor_broken", tripped, reason };
-  }
-  if (
-    node.real_stan_total !== null &&
-    node.real_stan_total > 0 &&
-    node.real_stan_passed !== null &&
-    node.real_stan_passed < node.real_stan_total
-  ) {
-    return { mode: "real_gate_failed", tripped, reason };
-  }
-
-  // 2. Author trial_payload() explicit outcome BEFORE boolean fallback flags (S2).
-  const mappedAuthorOutcome = mapExplicitOutcome(authorOutcome);
-  if (mappedAuthorOutcome) return { mode: mappedAuthorOutcome, tripped, reason };
-
-  // 3. Fallback flags & decision / state when no explicit outcome was recorded.
-  if (
-    primary?.class_floor_broken === true ||
-    primary?.floor_violated === true ||
-    reasonLower.includes("class floor") ||
-    reasonLower.includes("class_floor")
-  ) {
-    return { mode: "class_floor_broken", tripped, reason };
-  }
-  if (primary?.invariance_passed === false) return { mode: "invariance_failed", tripped, reason };
-  if (primary?.sbc_passed === false) return { mode: "sbc_failed", tripped, reason };
-  if (decisionLower === "discard_gate") return { mode: "real_gate_failed", tripped, reason };
-  if (node.state === "retracted") return { mode: "retracted", tripped, reason };
-  if (node.state === "disputed") return { mode: "disputed", tripped, reason };
-  return { mode: "discarded", tripped, reason };
-}
-
-/**
- * GET /api/negative-memory
- *
- * Structured cross-lane negative memory derived from failed/discarded/disputed/retracted trials
- * (including `discard_gate`, `discard_invalid`, `discard_no_gain`, `discard_error`), failed
- * verifier gates, and refuted hypothesis notes. Reads are bounded to LIMITS.searchWindow rows.
- */
-export const opNegativeMemory: Op = async (ctx, args) => {
-  const bad = badIdentifier(args, [], ["lane"]);
-  if (bad) return bad;
-  const db = ctx.env.DB;
-  const lane = toNullableString(args.lane);
-  const modeFilter = toNullableString(args.failure_mode);
-  const limit = clampLimit(args.limit, 50, LIMITS.nodesLimitMax);
-  const offset = clampOffset(args.offset);
-  const window = LIMITS.searchWindow;
-
-  const laneSql = lane ? "n.lane = ? AND " : "";
-  const laneParams = lane ? [lane] : [];
-
-  const failureWhere = `(
-    n.decision LIKE 'discard%'
-    OR n.decision IN ${sqlIn(FAILED_EXACT_DECISIONS)}
-    OR n.state IN ${sqlIn(FRONTIER_EXCLUDED_STATES)}
-    OR n.sbc_passed = 0
-    OR n.invariance_passed = 0
-    OR (n.real_stan_total IS NOT NULL AND n.real_stan_total > 0 AND n.real_stan_passed IS NOT NULL AND n.real_stan_passed < n.real_stan_total)
-  )`;
-
-  const [nodeRes, noteRes] = await Promise.all([
-    db
-      .prepare(
-        `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json, q.verifier AS vq_verifier
-         FROM nodes AS n
-         LEFT JOIN verify_queue AS q
-           ON q.node_id = n.id
-          AND q.status = 'done'
-          AND (
-            (n.real_gate_by IS NOT NULL AND q.verifier = n.real_gate_by)
-            OR (
-              n.real_gate_by IS NULL
-              AND n.state = 'disputed'
-              AND q.result = 'fail'
-              AND q.verifier = n.state_by
-              AND q.updated_at = n.state_at
-            )
-          )
-         WHERE ${laneSql}${failureWhere}
-         ORDER BY n.created_at DESC, n.id DESC
-         LIMIT ?`
-      )
-      .bind(...laneParams, window)
-      .all<NodeWithVerifierRow>(),
-    db
-      .prepare(
-        `SELECT * FROM notes
-         WHERE kind = 'hypothesis' AND state = 'refuted'${lane ? " AND lane = ?" : ""}
-         ORDER BY updated_at DESC, id DESC
-         LIMIT 50`
-      )
-      .bind(...laneParams)
-      .all<NoteRow>(),
-  ]);
-
-  const allEntries: NegativeMemoryEntry[] = [];
-  const summaryByMode: Record<string, number> = {};
-
-  for (const row of nodeRes.results ?? []) {
-    const node = deserializeNode(row);
-    const verifierMetrics = parseJsonSafe<Record<string, unknown> | null>(row.vq_result_json, null);
-    const { mode, tripped, reason } = classifyFailure(node, verifierMetrics);
-    summaryByMode[mode] = (summaryByMode[mode] ?? 0) + 1;
-    if (modeFilter && mode !== modeFilter) continue;
-    allEntries.push({
-      node_id: node.id,
-      lane: node.lane,
-      parent_id: node.parent_id,
-      title: node.title,
-      hypothesis: node.hypothesis,
-      codex_refs: node.codex_refs,
-      failure_mode: mode,
-      tripped_models: tripped,
-      diagnostic_metric: {
-        claimed_speedup: node.claimed_speedup,
-        verified_speedup: node.verified_speedup,
-        verified_ci_low: node.verified_ci_low,
-        real_stan_passed: node.real_stan_passed,
-        real_stan_total: node.real_stan_total,
-        sbc_passed: node.sbc_passed === null ? null : Boolean(node.sbc_passed),
-        invariance_passed: node.invariance_passed === null ? null : Boolean(node.invariance_passed),
-        worst_model_ratio: extractWorstModelRatio(verifierMetrics ?? node.metrics),
-        reason,
-      },
-      state: node.state,
-      decision: node.decision,
-      created_at: node.created_at,
-    });
-  }
-
-  const page = allEntries.slice(offset, offset + limit);
-  const refutedHypotheses = (noteRes.results ?? []).map((r) => ({
-    id: r.id,
-    lane: r.lane ?? null,
-    title: r.title,
-    body: r.body ?? null,
-    state_reason: r.state_reason ?? null,
-    node_ids: parseJsonSafe<string[]>(r.node_ids, []),
-    updated_at: r.updated_at,
-  }));
-
-  return out(200, {
-    lane,
-    release: REAL_GATE.id,
-    entries: page,
-    refuted_hypotheses: refutedHypotheses,
-    summary_by_mode: summaryByMode,
-    total_in_window: allEntries.length,
-    window,
-    limit,
-    offset,
-    next_offset: nextOffset(offset, limit, page.length, allEntries.length),
-  });
+const ARENA_OBJECTIVES: Record<Arena, ObjectiveSpec[]> = {
+  posterior: [
+    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
+    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
+  evidence: [
+    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
+    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
+  optimum: [
+    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
+    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
+  pde: [
+    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
+    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
+  repeated: [
+    { key: "primary_score", direction: "min", get: (s) => s.primary_score ?? s.claimed_primary_score },
+    { key: "t_train_s", direction: "min", get: (s) => s.t_train_s },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
+  audit: [
+    { key: "tpr_held_out", direction: "max", get: (s) => s.tpr_held_out ?? s.primary_score ?? s.claimed_primary_score },
+    { key: "tpr_seen", direction: "max", get: (s) => s.tpr_seen },
+    { key: "fpr_ucb_95", direction: "min", get: (s) => s.fpr_ucb_95 },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
 };
 
-// ---------------------------------------------------------------------------
-// Multi-objective Pareto frontier
-// ---------------------------------------------------------------------------
-
-export interface ParetoPoint {
-  node_id: string;
-  lane: string;
-  title: string | null;
-  author: string | null;
-  agent_model: string | null;
-  state: string;
-  frontier_step: boolean;
-  verified_speedup: number;
-  verified_ci_low: number | null;
-  worst_model_ratio: number | null;
-  wall_speedup: number | null;
-  sbc_passed: boolean | null;
-  invariance_passed: boolean | null;
-  created_at: string;
-}
-
-/**
- * True iff `a` Pareto-dominates `b`: for every objective present on `b`, `a` has a value >= `b`,
- * and `a` is strictly greater on at least one objective.
- */
-function dominates(a: ParetoPoint, b: ParetoPoint): boolean {
-  const dims: readonly (keyof Pick<
-    ParetoPoint,
-    "verified_speedup" | "verified_ci_low" | "worst_model_ratio" | "wall_speedup"
-  >)[] = ["verified_speedup", "verified_ci_low", "worst_model_ratio", "wall_speedup"];
-
+function dominates(a: SubmissionRecord, b: SubmissionRecord, specs: ObjectiveSpec[]): boolean {
   let strictlyBetter = false;
-  for (const d of dims) {
-    const va = a[d];
-    const vb = b[d];
+  for (const spec of specs) {
+    const va = spec.get(a);
+    const vb = spec.get(b);
     if (vb === null) {
       if (va !== null) strictlyBetter = true;
       continue;
     }
-    if (va === null || va < vb) return false;
-    if (va > vb) strictlyBetter = true;
+    if (va === null) return false;
+    if (spec.direction === "max") {
+      if (va < vb) return false;
+      if (va > vb) strictlyBetter = true;
+    } else {
+      if (va > vb) return false;
+      if (va < vb) strictlyBetter = true;
+    }
   }
   return strictlyBetter;
 }
 
-export function computeParetoFrontier(points: ParetoPoint[]): {
-  frontier: ParetoPoint[];
-  dominated_count: number;
-} {
-  const frontier: ParetoPoint[] = [];
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i];
+export function computePareto(
+  records: SubmissionRecord[],
+  arena: Arena
+): { frontier: SubmissionRecord[]; dominated_count: number; objectives: string[] } {
+  const specs = ARENA_OBJECTIVES[arena];
+  const frontier: SubmissionRecord[] = [];
+  for (let i = 0; i < records.length; i += 1) {
+    const p = records[i];
     let dominated = false;
-    for (let j = 0; j < points.length; j++) {
-      if (i !== j && dominates(points[j], p)) {
+    for (let j = 0; j < records.length; j += 1) {
+      if (i !== j && dominates(records[j], p, specs)) {
         dominated = true;
         break;
       }
     }
     if (!dominated) frontier.push(p);
   }
-  frontier.sort((a, b) => b.verified_speedup - a.verified_speedup || a.node_id.localeCompare(b.node_id));
-  return { frontier, dominated_count: points.length - frontier.length };
+  return {
+    frontier,
+    dominated_count: records.length - frontier.length,
+    objectives: specs.map((s) => `${s.direction}(${s.key})`),
+  };
 }
 
 /**
  * GET /api/pareto
- *
- * Multi-objective Pareto frontier over gate-eligible verified passing trials on the active release.
- * Shares `sqlStepEligible("n.")` with the frontier so incomplete/failing verdicts (missing models,
- * missing eval_digest/panel_version, failed SBC/invariance, or verified_ci_low <= 1.0) are excluded.
- * Secondary objectives (`worst_model_ratio`, `wall_speedup`) are read strictly from verifier-owned
- * `verify_queue.result_json`, never from author-submitted `nodes.metrics_json`.
+ * Multi-objective Pareto frontier strictly per `(arena, hardware_profile, suite)`.
  */
-export const opPareto: Op = async (ctx, args) => {
-  const bad = badIdentifier(args, [], ["lane"]);
-  if (bad) return bad;
-  const db = ctx.env.DB;
-  const lane = toNullableString(args.lane);
-  const lanes = lane ? [lane] : [...REAL_GATE.algoLanes];
-  const window = LIMITS.searchWindow;
-
-  const laneSql = lane ? "n.lane = ? AND " : "";
-  const params: unknown[] = lane ? [lane, window] : [window];
-
-  const res = await db
-    .prepare(
-      `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json, q.verifier AS vq_verifier
-       FROM nodes AS n
-       LEFT JOIN verify_queue AS q
-         ON q.node_id = n.id
-        AND q.status = 'done'
-        AND q.result = 'pass'
-        AND n.real_gate_by IS NOT NULL
-        AND q.verifier = n.real_gate_by
-       WHERE ${laneSql}${sqlStepEligible("n.")}
-       ORDER BY n.verified_speedup DESC, n.created_at DESC, n.id DESC
-       LIMIT ?`
-    )
-    .bind(...params)
-    .all<NodeWithVerifierRow>();
-
-  const byLane = new Map<string, ParetoPoint[]>();
-  for (const l of lanes) byLane.set(l, []);
-
-  for (const row of res.results ?? []) {
-    const node = deserializeNode(row);
-    if (node.verified_speedup === null) continue;
-    // Use verify_queue.result_json only when it belongs to the current verdict (S12)
-    let verifierMetrics = parseJsonSafe<Record<string, unknown> | null>(row.vq_result_json, null);
-    if (verifierMetrics) {
-      const mDigest = toNullableString(verifierMetrics.eval_digest);
-      const mSpeedup = toFiniteNumber(verifierMetrics.raw_speedup);
-      if (
-        (mDigest !== null && node.eval_digest !== null && mDigest !== node.eval_digest) ||
-        (mSpeedup !== null && Math.abs(mSpeedup - node.verified_speedup) > 1e-4 * Math.max(1, Math.abs(node.verified_speedup)))
-      ) {
-        verifierMetrics = null;
-      }
-    }
-    const pt: ParetoPoint = {
-      node_id: node.id,
-      lane: node.lane,
-      title: node.title,
-      author: node.author,
-      agent_model: node.agent_model,
-      state: node.state,
-      frontier_step: node.frontier_step,
-      verified_speedup: node.verified_speedup,
-      verified_ci_low: node.verified_ci_low,
-      worst_model_ratio: extractWorstModelRatio(verifierMetrics),
-      wall_speedup: extractWallSpeedup(verifierMetrics),
-      sbc_passed: node.sbc_passed === null ? null : Boolean(node.sbc_passed),
-      invariance_passed: node.invariance_passed === null ? null : Boolean(node.invariance_passed),
-      created_at: node.created_at,
-    };
-    const arr = byLane.get(node.lane) ?? [];
-    arr.push(pt);
-    byLane.set(node.lane, arr);
+export const opPareto: Op = async ({ env }, args) => {
+  const db = env.DB;
+  const arenaRaw = toNullableString(args.arena);
+  const arena = arenaRaw && arenaRaw !== "all" ? (arenaRaw as Arena) : null;
+  if (arena && !ARENA_SET.has(arena)) {
+    return out(400, { error: "invalid_arena", allowed: [...ARENAS] });
+  }
+  const profileRaw = toNullableString(args.profile ?? args.hardware_profile);
+  const profile = profileRaw && profileRaw !== "all" ? profileRaw : null;
+  if (profile && !PROFILE_SET.has(profile)) {
+    return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
+  }
+  const suiteRaw = toNullableString(args.suite);
+  const suite = suiteRaw && suiteRaw !== "all" ? suiteRaw : null;
+  if (suite && !SIMPLE_ID_RE.test(suite)) {
+    return out(400, { error: "invalid_identifier", field: "suite", rule: ID_RULE });
+  }
+  const accessRaw = toNullableString(args.access_contract ?? args.access);
+  const access = accessRaw && accessRaw !== "all" ? accessRaw : null;
+  if (access && !ACCESS_SET.has(access)) {
+    return out(400, { error: "invalid_access_contract", allowed: [...ACCESS_CONTRACTS] });
   }
 
-  const outLanes: Record<
-    string,
-    { frontier: ParetoPoint[]; dominated_count: number; total_considered: number }
-  > = {};
-  for (const [l, pts] of byLane.entries()) {
-    const { frontier, dominated_count } = computeParetoFrontier(pts);
-    outLanes[l] = { frontier, dominated_count, total_considered: pts.length };
+  const certifiedFilter = toNullableBoolInt(args.certified);
+  const provenance = toNullableString(args.provenance) ?? "verified";
+  if (provenance !== "verified" && provenance !== "all") {
+    return out(400, { error: "invalid_provenance", allowed: ["verified", "all"] });
+  }
+
+  const buildViewParetoQuery = (a: Arena, p: string, s: string): D1PreparedStatement => {
+    const where: string[] = [
+      "arena = ?",
+      "hardware_profile = ?",
+      "suite = ?",
+      provenance === "verified" ? "state = 'verified'" : "state NOT IN ('retracted', 'disputed')",
+      provenance === "verified" ? "primary_score IS NOT NULL" : "(primary_score IS NOT NULL OR claimed_primary_score IS NOT NULL)",
+      "role <> 'negative_control'",
+    ];
+    const params: unknown[] = [a, p, s];
+    if (access) {
+      where.push("access_contract = ?");
+      params.push(access);
+    }
+    if (certifiedFilter !== null) {
+      where.push("certified = ?");
+      params.push(certifiedFilter);
+    }
+    // Index-backed ordering (zero temp B-tree sort):
+    //   - verified: uses idx_submissions_board_desc / idx_submissions_board_asc directly
+    //   - all: uses idx_submissions_progression (backwards scan on created_at DESC, id DESC) to bound candidates
+    const orderClause =
+      provenance === "verified"
+        ? a === "repeated"
+          ? "ORDER BY primary_score ASC, wall_s_median ASC"
+          : "ORDER BY primary_score DESC, s_precision DESC, s_exploratory DESC, wall_s_median ASC"
+        : "ORDER BY created_at DESC, id DESC";
+    return db
+      .prepare(
+        `SELECT * FROM submissions
+         WHERE ${where.join(" AND ")}
+         ${orderClause}
+         LIMIT ?`
+      )
+      .bind(...params, LIMITS.paretoWindow + 1);
+  };
+
+  let targetViews: Array<{ arena: Arena; hardware_profile: string; suite: string }>;
+  if (arena && profile && suite) {
+    targetViews = [{ arena: arena as Arena, hardware_profile: profile, suite }];
+  } else {
+    const vw: string[] = ["total_submissions > 0"];
+    const vp: unknown[] = [];
+    if (arena) {
+      vw.push("arena = ?");
+      vp.push(arena);
+    }
+    if (profile) {
+      vw.push("hardware_profile = ?");
+      vp.push(profile);
+    }
+    if (suite) {
+      vw.push("suite = ?");
+      vp.push(suite);
+    }
+    const viewRes = await db
+      .prepare(
+        `SELECT arena, hardware_profile, suite FROM view_stats
+         WHERE ${vw.join(" AND ")}
+         ORDER BY arena ASC, hardware_profile ASC, suite ASC
+         LIMIT ?`
+      )
+      .bind(...vp, LIMITS.overviewViewsMax)
+      .all<{ arena: Arena; hardware_profile: string; suite: string }>();
+    targetViews = viewRes.results ?? [];
+  }
+
+  const rowBatches = targetViews.length
+    ? await batchAll<SubmissionRow>(
+        db,
+        targetViews.map((v) => buildViewParetoQuery(v.arena, v.hardware_profile, v.suite))
+      )
+    : [];
+
+  const views = [];
+  for (let i = 0; i < targetViews.length; i += 1) {
+    const v = targetViews[i];
+    const rawRows = rowBatches[i] ?? [];
+    if (rawRows.length === 0) continue;
+    const truncated = rawRows.length > LIMITS.paretoWindow;
+    const rows = (truncated ? rawRows.slice(0, LIMITS.paretoWindow) : rawRows).map((r) => deserializeSubmission(r));
+    const { frontier, dominated_count, objectives } = computePareto(rows, v.arena);
+    views.push({
+      arena: v.arena,
+      hardware_profile: v.hardware_profile,
+      suite: v.suite,
+      objectives,
+      total_considered: rows.length,
+      truncated,
+      window_cap: LIMITS.paretoWindow,
+      dominated_count,
+      frontier,
+    });
   }
 
   return out(200, {
-    release: REAL_GATE.id,
-    ci_low_threshold: 1.0,
-    objectives: ["verified_speedup", "verified_ci_low", "worst_model_ratio", "wall_speedup"],
-    lanes: outLanes,
+    release_id: V3_RELEASE_ID,
+    views,
+  });
+};
+
+// ---------------------------------------------------------------------------
+// Structured v3 Negative Memory
+// ---------------------------------------------------------------------------
+
+function extractFailureReason(sub: SubmissionRecord): { reason: string | null; source: "verifier" | "author" | null } {
+  const stateReason = toNullableString(sub.state_reason);
+  if (stateReason) {
+    if (sub.state_reason_source === "author" || sub.state_reason_source === "verifier") {
+      return { reason: stateReason, source: sub.state_reason_source };
+    }
+    const byAuthor = Boolean(sub.state_by && sub.state_by.toLowerCase() === sub.author.toLowerCase() && sub.state === "retracted");
+    return { reason: stateReason, source: byAuthor ? "author" : "verifier" };
+  }
+  const verifierMetricReason =
+    typeof sub.metrics?.error === "string" ? toNullableString(sub.metrics.error) : null;
+  if (verifierMetricReason) return { reason: verifierMetricReason, source: "verifier" };
+  const authorReason =
+    typeof sub.claimed_metrics?.error === "string" ? toNullableString(sub.claimed_metrics.error) : null;
+  if (authorReason) return { reason: authorReason, source: "author" };
+  return { reason: null, source: null };
+}
+
+function inferFailureMode(sub: SubmissionRecord, reasonText: string | null): FailureMode | null {
+  if (sub.failure_mode && FAILURE_MODE_SET.has(sub.failure_mode)) return sub.failure_mode;
+  if (sub.state === "retracted") return "retracted";
+  if (sub.cert_violations !== null && sub.cert_violations > 0) return "cert_violation";
+  if (sub.arena === "audit" && sub.fpr_ucb_95 !== null && sub.fpr_ucb_95 > 0.05) return "fpr_exceeded";
+  if (sub.decision === "discard_invalid") return "invalid";
+  if (sub.state === "disputed") return "disputed";
+  const reason = (reasonText ?? "").toLowerCase();
+  if (reason.includes("oom") || reason.includes("out of memory")) return "oom";
+  if (reason.includes("timeout")) return "timeout";
+  if (reason.includes("mode") || reason.includes("collapse")) return "mode_collapse";
+  if (reason.includes("fp64")) return "fp64_diff_failed";
+  if (reason.includes("boundary")) return "boundary_failed";
+  return null;
+}
+
+/**
+ * GET /api/negative-memory
+ * Structured dead-end memory across failed/disputed/retracted/discarded v3 submissions + refuted hypotheses.
+ */
+export const opNegativeMemory: Op = async ({ env }, args) => {
+  const db = env.DB;
+  const arenaRaw = toNullableString(args.arena);
+  const arena = arenaRaw && arenaRaw !== "all" ? arenaRaw : null;
+  if (arena && !ARENA_SET.has(arena)) {
+    return out(400, { error: "invalid_arena", allowed: [...ARENAS] });
+  }
+  const profileRaw = toNullableString(args.profile ?? args.hardware_profile);
+  const profile = profileRaw && profileRaw !== "all" ? profileRaw : null;
+  if (profile && !PROFILE_SET.has(profile)) {
+    return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
+  }
+  const suiteRaw = toNullableString(args.suite);
+  const suite = suiteRaw && suiteRaw !== "all" ? suiteRaw : null;
+  const modeFilter = toNullableString(args.failure_mode);
+  if (modeFilter && !FAILURE_MODE_SET.has(modeFilter)) {
+    return out(400, { error: "invalid_failure_mode", allowed: [...FAILURE_MODES] });
+  }
+
+  const limit = clampLimit(args.limit, 50, LIMITS.submissionsLimitMax);
+  const offset = clampOffset(args.offset);
+
+  const subWhere = [
+    `(state IN ('disputed', 'retracted')
+      OR decision IN ('discard_failed', 'discard_invalid', 'discard_no_gain')
+      OR failure_mode IS NOT NULL
+      OR (cert_violations IS NOT NULL AND cert_violations > 0))`,
+  ];
+  const subParams: unknown[] = [];
+  if (arena) {
+    subWhere.push("arena = ?");
+    subParams.push(arena);
+  }
+  if (profile) {
+    subWhere.push("hardware_profile = ?");
+    subParams.push(profile);
+  }
+  if (suite) {
+    subWhere.push("suite = ?");
+    subParams.push(suite);
+  }
+
+  const noteWhere = ["kind = 'hypothesis'", "state = 'refuted'"];
+  const noteParams: unknown[] = [];
+  if (arena) {
+    noteWhere.push("arena = ?");
+    noteParams.push(arena);
+  }
+  if (profile) {
+    noteWhere.push("hardware_profile = ?");
+    noteParams.push(profile);
+  }
+  if (suite) {
+    noteWhere.push("suite = ?");
+    noteParams.push(suite);
+  }
+
+  const [subRows, noteRows] = await batchAll<Record<string, unknown>>(db, [
+    db
+      .prepare(
+        `SELECT * FROM submissions
+         WHERE ${subWhere.join(" AND ")}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`
+      )
+      .bind(...subParams, LIMITS.searchWindow),
+    db
+      .prepare(
+        `SELECT * FROM notes
+         WHERE ${noteWhere.join(" AND ")}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 50`
+      )
+      .bind(...noteParams),
+  ]);
+
+  const summaryByMode: Record<string, number> = {};
+  const entries: Record<string, unknown>[] = [];
+
+  for (const row of subRows as unknown as SubmissionRow[]) {
+    const sub = deserializeSubmission(row);
+    const { reason, source: reasonSource } = extractFailureReason(sub);
+    const mode = inferFailureMode(sub, reason);
+    const modeKey = mode ?? "unspecified";
+    summaryByMode[modeKey] = (summaryByMode[modeKey] ?? 0) + 1;
+    if (modeFilter && mode !== modeFilter) continue;
+    entries.push({
+      submission_id: sub.id,
+      arena: sub.arena,
+      hardware_profile: sub.hardware_profile,
+      suite: sub.suite,
+      method: sub.method,
+      method_family: sub.method_family,
+      role: sub.role,
+      method_summary: sub.method_summary,
+      delta_summary: sub.delta_summary,
+      hypothesis: sub.hypothesis,
+      failure_mode: mode,
+      state: sub.state,
+      decision: sub.decision,
+      reason,
+      reason_source: reasonSource,
+      claimed_primary_score: sub.claimed_primary_score,
+      primary_score: sub.primary_score,
+      cert_violations: sub.cert_violations,
+      fpr_ucb_95: sub.fpr_ucb_95,
+      codex_refs: sub.codex_refs,
+      author: sub.author,
+      created_at: sub.created_at,
+    });
+  }
+
+  const page = entries.slice(offset, offset + limit);
+  const refutedHypotheses = (noteRows as unknown as NoteRow[]).map((r) => ({
+    id: r.id,
+    arena: r.arena ?? null,
+    hardware_profile: r.hardware_profile ?? null,
+    suite: r.suite ?? null,
+    title: r.title,
+    body: r.body ?? null,
+    state_reason: r.state_reason ?? null,
+    submission_ids: parseJsonSafe<string[]>(r.submission_ids, []),
+    author: r.author,
+    updated_at: r.updated_at,
+  }));
+
+  return out(200, {
+    release_id: V3_RELEASE_ID,
+    filters: { arena, hardware_profile: profile, suite, failure_mode: modeFilter },
+    entries: page,
+    refuted_hypotheses: refutedHypotheses,
+    summary_by_mode: summaryByMode,
+    total_in_window: entries.length,
+    window: LIMITS.searchWindow,
+    limit,
+    offset,
+    next_offset: nextOffset(offset, limit, page.length, entries.length),
+  });
+};
+
+// ---------------------------------------------------------------------------
+// DuoDiscover Two-Loop Yardstick Fidelity (noise-filtered Kendall's tau)
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /api/yardstick-fidelity
+ * Measures whether author-side claimed scores track independent verifier-owned scores,
+ * filtering out pairs inside the quadrature noise floor `2 * sqrt(se_i^2 + se_j^2)`.
+ */
+export const opYardstickFidelity: Op = async ({ env }, args) => {
+  const db = env.DB;
+  const arenaRaw = toNullableString(args.arena);
+  const arena = arenaRaw && arenaRaw !== "all" ? arenaRaw : null;
+  if (arena && !ARENA_SET.has(arena)) {
+    return out(400, { error: "invalid_arena", allowed: [...ARENAS] });
+  }
+  const profileRaw = toNullableString(args.profile ?? args.hardware_profile);
+  const profile = profileRaw && profileRaw !== "all" ? profileRaw : null;
+  if (profile && !PROFILE_SET.has(profile)) {
+    return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
+  }
+  const suiteRaw = toNullableString(args.suite);
+  const suite = suiteRaw && suiteRaw !== "all" ? suiteRaw : null;
+
+  const where = [
+    "state = 'verified'",
+    "claimed_primary_score IS NOT NULL",
+    "primary_score IS NOT NULL",
+  ];
+  const params: unknown[] = [];
+  if (arena) {
+    where.push("arena = ?");
+    params.push(arena);
+  }
+  if (profile) {
+    where.push("hardware_profile = ?");
+    params.push(profile);
+  }
+  if (suite) {
+    where.push("suite = ?");
+    params.push(suite);
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT id, arena, hardware_profile, suite, claimed_primary_score, primary_score, score_se
+       FROM submissions
+       WHERE ${where.join(" AND ")}
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`
+    )
+    .bind(...params, LIMITS.yardstickWindow)
+    .all<{
+      id: string;
+      arena: Arena;
+      hardware_profile: string;
+      suite: string;
+      claimed_primary_score: number;
+      primary_score: number;
+      score_se: number | null;
+    }>();
+
+  const rows = res.results ?? [];
+  const byView = new Map<string, { arena: Arena; hardware_profile: string; suite: string; obs: FidelityObservation[] }>();
+
+  for (const r of rows) {
+    const obs: FidelityObservation = {
+      id: r.id,
+      claimed_score: Number(r.claimed_primary_score),
+      verified_score: Number(r.primary_score),
+      score_se: toFiniteNumber(r.score_se) ?? 0,
+    };
+    const key = `${r.arena}::${r.hardware_profile}::${r.suite}`;
+    const bucket = byView.get(key) ?? {
+      arena: r.arena,
+      hardware_profile: r.hardware_profile,
+      suite: r.suite,
+      obs: [],
+    };
+    bucket.obs.push(obs);
+    byView.set(key, bucket);
+  }
+
+  const views = [...byView.values()]
+    .sort((a, b) =>
+      a.arena.localeCompare(b.arena) ||
+      a.hardware_profile.localeCompare(b.hardware_profile) ||
+      a.suite.localeCompare(b.suite)
+    )
+    .map((v) => ({
+      arena: v.arena,
+      hardware_profile: v.hardware_profile,
+      suite: v.suite,
+      ...computeYardstickFidelity(v.obs),
+    }));
+
+  return out(200, {
+    release_id: V3_RELEASE_ID,
+    filters: { arena, hardware_profile: profile, suite },
+    overall: aggregateFidelityReports(views),
+    views,
   });
 };

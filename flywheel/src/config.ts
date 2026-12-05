@@ -1,157 +1,173 @@
-// Flywheel configuration, limits, release-gate constants and validation rules.
-
-/**
- * Abuse and size limits. Counts can be overridden per deployment with the
- * `FLYWHEEL_*` variables in `Env` (wrangler `[vars]` or `wrangler secret put`).
- */
-export const LIMITS = {
-  registrationsPerIpPerDay: 5,
-  registrationsPerDay: 200,
-  provisionalHourlyWrites: 60,
-  provisionalDailyWrites: 300,
-  invitedHourlyWrites: 60,
-  promotedHourlyWrites: 120,
-  registerBodyBytes: 2 * 1024,
-  smallBodyBytes: 8 * 1024,
-  noteBodyBytes: 32 * 1024,
-  verifyResultBodyBytes: 32 * 1024,
-  /** The compact metrics a verify result may store (the full per-functional report stays outside). */
-  verifyMetricsBytes: 8 * 1024,
-  nodeBodyBytes: 384 * 1024,
-  nodeMetaBytes: 32 * 1024,
-  sourceBytes: 256 * 1024,
-  titleChars: 500,
-  hypothesisChars: 8000,
-  shortFieldChars: 200,
-  noteTitleChars: 200,
-  noteBodyChars: 16000,
-  reasonChars: 1000,
-  maxParents: 16,
-  maxNoteLinks: 32,
-  leaseMinutesDefault: 120,
-  leaseMinutesMax: 480,
-  searchLimitMax: 50,
-  notesLimitMax: 100,
-  queueLimitMax: 100,
-  queryChars: 200,
-  // Bounded reads (see "Bounded reads" below).
-  nodesLimitDefault: 50,
-  nodesLimitMax: 200,
-  runsLimitDefault: 24,
-  runsLimitMax: 60,
-  runNodes: 150,
-  dagNodes: 300,
-  alignmentPoints: 300,
-  overviewLanes: 32,
-  overviewModels: 100,
-  overviewClaims: 100,
-  claimsList: 200,
-  nodeChildren: 200,
-  nodeNotes: 20,
-  // D1 rows read per request (the free plan's daily read quota).
-  countCap: 1000,
-  searchWindow: 2000,
-  searchOffsetMax: 500,
-  provisionalTrialsPerDay: 100,
-  provisionalTrialsPerDayGlobal: 1000,
-  chartPoints: 1000,
-  chartTitleChars: 140,
-  yardstickChars: 120,
-  // v3 arena limits
-  v3RunBodyBytes: 32 * 1024,
-  v3MetricsBytes: 16 * 1024,
-  v3LeaderboardLimitDefault: 50,
-  v3LeaderboardLimitMax: 200,
-  v3OverviewTopPerView: 5,
-} as const;
+// apin Flywheel v3 configuration, limits, contracts, and ranking metadata.
 
 export const V3_RELEASE_ID = "v3-arena-v1";
-export const V3_ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"] as const;
-export const V3_OUTPUT_CONTRACTS = ["distribution", "queries", "evidence", "audit", "optimum", "pde_solution"] as const;
-export const V3_ACCESS_CONTRACTS = ["blackbox", "whitebox", "simulator", "multifidelity"] as const;
-export const V3_HARDWARE_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"] as const;
-export const V3_PROVENANCE = ["claimed", "verified"] as const;
-export const V3_WORKLOAD_RE = /^(?:single|repeated\([1-9]\d{0,6}\))$/;
 
-/**
- * A trial moves the frontier when its verified_speedup is at least this many times the bar: 1.0
- * (Stan NUTS) for a lane's first step, then the latest step's verified_speedup. A difference under
- * 20% is noise. Not exported: workerd refuses a module that exports a bare number.
- */
-export const STEP_MARGIN = 1.20;
-/**
- * The factor every comparison uses: STEP_MARGIN less a rounding allowance, so 3.264 over 2.72
- * counts (2.72 * 1.2 is 3.2640000000000002 in floats). It is written as this literal here, in
- * the BACKFILL block of migration 0007 and in the tests' reference walk, and always multiplied
- * with the bar once, so that all of them draw the line at the same number.
- */
-export const STEP_FACTOR = 1.199999999999;
-/** The bar of a lane's first step: Stan NUTS, the v2 baseline every verified_speedup is relative to. */
-export const STEP_BASE = 1.0;
+export const ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"] as const;
+export type Arena = (typeof ARENAS)[number];
 
-/**
- * The v2 release: the real-posterior gate a frontier step must have passed, the lanes and the
- * release-owned yardstick. `id`, `requiredModels` (`required` is its length), `algoLanes` and
- * `yardstick` must equal autoresearch/real_gate.json, and the latest release migration (0008 for
- * v2-real-sbc-v2; 0007 for v2-real-sbc-v1) inlines them in idx_nodes_eligible, its triggers and
- * its BACKFILL block. A trial is a step only when an
- * independent verifier (or a maintainer) posted a verdict under this id on which every required
- * model passed (real_gate = id, real_stan_total = real_stan_passed = required, and
- * real_models_passed is exactly `requiredModels`), fresh-data SBC passed and, on C2, the
- * invariance gate passed. To bump the release, change it here, in real_gate.json and in a new
- * migration together (see 0007's header; 0008 is the worked example). `maxModels` bounds the real_stan_* counts.
- *   * algoLanes: the posterior-frontier lanes. Each has the active yardstick `yardstick`, set by
- *     the release, so its very first source-bearing trial can be leased by a verifier.
- *   * allLanes: the lanes that take new trials from contributors. S (engine and rewind) is never
- *     on the posterior frontier.
- *   * retiredLanes: the v1 lanes. Their trials stay as history; they never step and are never leased.
- */
-export const REAL_GATE = {
-  id: "v2-real-sbc-v3",
-  required: 5,
-  requiredModels: ["blr", "eight_schools_noncentered", "gp_regr", "garch11", "low_dim_gauss_mix"],
-  maxModels: 20,
-  algoLanes: ["O", "C1", "C2", "C3"],
-  allLanes: ["O", "C1", "C2", "C3", "S"],
-  retiredLanes: ["A0", "A1", "A2", "A3", "A4", "S2", "S3"],
-  yardstick: "v2-real-sbc-v3",
-  invarianceLanes: ["C2"],
-} as const;
-export const REAL_GATE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+export const OUTPUT_CONTRACTS = [
+  "distribution",
+  "queries",
+  "evidence",
+  "audit",
+  "optimum",
+  "pde_solution",
+] as const;
+export type OutputContract = (typeof OUTPUT_CONTRACTS)[number];
 
+export const ACCESS_CONTRACTS = ["blackbox", "whitebox", "simulator", "multifidelity"] as const;
+export type AccessContract = (typeof ACCESS_CONTRACTS)[number];
 
-export const CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
-};
+export const HARDWARE_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"] as const;
+export type HardwareProfile = (typeof HARDWARE_PROFILES)[number];
 
-export const KEPT_DECISIONS = new Set(["keep", "keep_baseline", "keep_simpler"]);
-export const VALID_CLAIM_PATCH_STATUSES = new Set(["done", "abandoned"]);
-export const VALID_ROLES = new Set(["contributor", "admin", "provisional"]);
-export const NODE_STATES = new Set([
-  "unverified",
-  "needs-replication",
-  "replicated",
+export const SUBMISSION_ROLES = ["contender", "baseline", "negative_control"] as const;
+export type SubmissionRole = (typeof SUBMISSION_ROLES)[number];
+
+export const PRECISIONS = ["fp32", "fp64", "mixed"] as const;
+export const TIMING_MODES = ["cold", "warm"] as const;
+export const TRAINING_PROVENANCES = ["verifier_metered", "supplied_artifact"] as const;
+
+export const SUBMISSION_STATES = [
+  "claimed",
+  "needs-verification",
   "verified",
   "disputed",
   "retracted",
-]);
-/** States a contributor may set on someone else's trial (with a reason). */
-export const FLAG_STATES = new Set(["needs-replication", "disputed"]);
-/** States only a maintainer may move a trial out of. */
-export const LOCKED_STATES = new Set(["verified", "retracted"]);
-/** Trials in these states never define a lane's frontier. */
-export const FRONTIER_EXCLUDED_STATES = ["retracted", "disputed"];
-/** Node states a verification result may overwrite. */
-export const RESULT_WRITABLE_STATES = ["unverified", "needs-replication", "replicated", "disputed"];
-/** The states a verification result sets: a review of the trial's source in its lane. */
-export const REVIEW_RESULT_STATES = ["replicated", "disputed"];
+] as const;
+export type SubmissionState = (typeof SUBMISSION_STATES)[number];
+
+/** States a contributor may set on someone else's submission (with a reason). */
+export const FLAG_STATES = new Set<string>(["needs-verification", "disputed"]);
+/** States only a maintainer may move a submission out of. */
+export const LOCKED_STATES = new Set<string>(["verified", "retracted"]);
+/** States a verifier lease result may overwrite. */
+export const RESULT_WRITABLE_STATES = ["claimed", "needs-verification", "disputed"] as const;
+
+export const DECISIONS = [
+  "submitted",
+  "keep",
+  "keep_baseline",
+  "keep_simpler",
+  "discard_no_gain",
+  "discard_failed",
+  "discard_invalid",
+  "exploratory",
+] as const;
+
+export const FAILURE_MODES = [
+  "mode_collapse",
+  "timeout",
+  "oom",
+  "cert_violation",
+  "fp64_diff_failed",
+  "fpr_exceeded",
+  "below_prior_control",
+  "boundary_failed",
+  "accuracy_failed",
+  "invalid",
+  "disputed",
+  "retracted",
+] as const;
+export type FailureMode = (typeof FAILURE_MODES)[number];
+
 export const PARENT_RELATIONS = new Set(["incumbent", "combines", "fork"]);
+export const VALID_CLAIM_PATCH_STATUSES = new Set(["done", "abandoned"]);
+export const VALID_ROLES = new Set(["contributor", "admin", "provisional"]);
 export const NOTE_STATES: Record<string, string[]> = {
-  hypothesis: ["open", "supported", "refuted", "needs-replication"],
+  hypothesis: ["open", "supported", "refuted", "needs-verification"],
   insight: ["open", "superseded", "retracted"],
 };
+
+export const ARENA_RANKING: Record<
+  Arena,
+  {
+    direction: "asc" | "desc";
+    metric: string;
+    unitScore: boolean;
+    usesRungs: boolean;
+    stepMinAbsDelta: number;
+    stepMinRelImprovement: number;
+  }
+> = {
+  posterior: {
+    direction: "desc",
+    metric: "S(b, Standard) weighted avg",
+    unitScore: true,
+    usesRungs: true,
+    stepMinAbsDelta: 0.02,
+    stepMinRelImprovement: 0,
+  },
+  evidence: {
+    direction: "desc",
+    metric: "S(b, Standard <=0.2 nats) weighted avg",
+    unitScore: true,
+    usesRungs: true,
+    stepMinAbsDelta: 0.02,
+    stepMinRelImprovement: 0,
+  },
+  repeated: {
+    direction: "asc",
+    metric: "Energy Score (lower is better)",
+    unitScore: false,
+    usesRungs: false,
+    stepMinAbsDelta: 0,
+    stepMinRelImprovement: 0.05,
+  },
+  audit: {
+    direction: "desc",
+    metric: "Sensitivity (TPR Overall)",
+    unitScore: true,
+    usesRungs: false,
+    stepMinAbsDelta: 0.02,
+    stepMinRelImprovement: 0,
+  },
+  optimum: {
+    direction: "desc",
+    metric: "S(b, Standard <=1e-3 gap) weighted avg",
+    unitScore: true,
+    usesRungs: true,
+    stepMinAbsDelta: 0.02,
+    stepMinRelImprovement: 0,
+  },
+  pde: {
+    direction: "desc",
+    metric: "S(b, Standard <=2e-2 rel L2) weighted avg",
+    unitScore: true,
+    usesRungs: true,
+    stepMinAbsDelta: 0.02,
+    stepMinRelImprovement: 0,
+  },
+};
+
+export function isCompatibleContract(arena: string, outputContract: string, workload: string): boolean {
+  if (arena === "posterior") {
+    return (outputContract === "distribution" || outputContract === "queries") && workload === "single";
+  }
+  if (arena === "evidence") {
+    return outputContract === "evidence" && workload === "single";
+  }
+  if (arena === "repeated") {
+    return outputContract === "distribution" && workload.startsWith("repeated(");
+  }
+  if (arena === "audit") {
+    return outputContract === "audit" && workload === "single";
+  }
+  if (arena === "optimum") {
+    return outputContract === "optimum" && workload === "single";
+  }
+  if (arena === "pde") {
+    return outputContract === "pde_solution" && workload === "single";
+  }
+  return false;
+}
+
+export const WORKLOAD_RE = /^(?:single|repeated\([1-9]\d{0,6}\))$/;
+export const ID_RE = /^(?=.*[A-Za-z0-9])[A-Za-z0-9_.:/-]{1,200}$/;
+export const SIMPLE_ID_RE = /^(?=.*[A-Za-z0-9])[A-Za-z0-9_.:-]{1,200}$/;
+export const ID_RULE = "letters, digits and _.:- only, at least one letter or digit, at most 200 characters";
+export const HANDLE_RULE = "2-40 chars matching ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$";
+
 export const RESERVED_HANDLES = new Set([
   "admin",
   "root",
@@ -166,13 +182,95 @@ export const RESERVED_HANDLES = new Set([
   "null",
   "undefined",
 ]);
-export const HANDLE_RULE = "2-40 chars matching ^[a-zA-Z0-9][a-zA-Z0-9_.-]+$";
-/** Identifiers reach shells and file paths on clients: letters, digits and `_.:-` only. */
-export const ID_RE = /^(?=.*[A-Za-z0-9])[A-Za-z0-9_.:-]{1,200}$/;
-export const LANE_RE = /^[A-Za-z0-9]{1,8}$/;
-export const ID_RULE = "letters, digits and _.:- only, at least one letter or digit, at most 200 characters";
-export const LANE_RULE = "letters and digits only, at most 8 characters";
 
+export const VERIFIER_OWNED_FIELDS = [
+  "primary_score",
+  "s_exploratory",
+  "s_standard",
+  "s_precision",
+  "score_se",
+  "n_replicates",
+  "wall_s_median",
+  "evals_median",
+  "t_train_s",
+  "t_infer_s",
+  "tpr_seen",
+  "tpr_held_out",
+  "fpr_ucb_95",
+  "cert_violations",
+  "metrics",
+  "metrics_json",
+  "eval_digest",
+  "verified_by",
+  "verified_at",
+  "frontier_step",
+] as const;
+
+export const LIMITS = {
+  registrationsPerIpPerDay: 5,
+  registrationsPerDay: 200,
+  provisionalHourlyWrites: 60,
+  provisionalDailyWrites: 300,
+  provisionalSubmissionsPerDay: 100,
+  provisionalSubmissionsPerDayGlobal: 1000,
+  invitedHourlyWrites: 60,
+  promotedHourlyWrites: 120,
+
+  registerBodyBytes: 2 * 1024,
+  smallBodyBytes: 8 * 1024,
+  noteBodyBytes: 32 * 1024,
+  verifyResultBodyBytes: 32 * 1024,
+  submissionBodyBytes: 384 * 1024,
+  submissionMetaBytes: 48 * 1024,
+  sourceBytes: 256 * 1024,
+  metricsBytes: 16 * 1024,
+
+  methodSummaryChars: 600,
+  deltaSummaryChars: 280,
+  hypothesisChars: 8000,
+  shortFieldChars: 200,
+  artifactRefChars: 500,
+  noteTitleChars: 200,
+  noteBodyChars: 16000,
+  reasonChars: 1000,
+  queryChars: 200,
+
+  maxParents: 16,
+  maxLineageDepth: 32,
+  maxNoteLinks: 32,
+  maxCodexRefs: 16,
+
+  leaseMinutesDefault: 120,
+  leaseMinutesMax: 480,
+
+  leaderboardLimitDefault: 50,
+  leaderboardLimitMax: 200,
+  submissionsLimitDefault: 50,
+  submissionsLimitMax: 200,
+  progressionLimitDefault: 1000,
+  progressionLimitMax: 1000,
+  overviewTopPerView: 5,
+  overviewViewsMax: 64,
+  overviewClaims: 100,
+  claimsList: 200,
+  childrenLimit: 200,
+  notesLimitDefault: 50,
+  notesLimitMax: 100,
+  submissionNotesLimit: 20,
+  queueLimitDefault: 50,
+  queueLimitMax: 100,
+  searchLimitMax: 50,
+  searchOffsetMax: 500,
+  searchWindow: 2000,
+  paretoWindow: 1000,
+  yardstickWindow: 500,
+  countCap: 1000,
+} as const;
+
+export const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+};
 
 export const PUBLIC_READ_CACHE_SECONDS = 30;
-

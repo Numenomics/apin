@@ -1,37 +1,38 @@
-// MCP (JSON-RPC 2.0) endpoint exposing Flywheel read and write tools.
+// MCP (JSON-RPC 2.0) endpoint exposing the unified apin Flywheel v3 read and write tools.
 
 import type { Args, AuthPrincipal, Env, Op } from "./types.ts";
 import {
+  ACCESS_CONTRACTS,
+  ARENAS,
+  DECISIONS,
+  FAILURE_MODES,
+  HARDWARE_PROFILES,
   LIMITS,
-  NODE_STATES,
+  OUTPUT_CONTRACTS,
   PARENT_RELATIONS,
-  REAL_GATE,
-  V3_ACCESS_CONTRACTS,
-  V3_ARENAS,
-  V3_HARDWARE_PROFILES,
-  V3_OUTPUT_CONTRACTS,
+  PRECISIONS,
+  SUBMISSION_ROLES,
+  SUBMISSION_STATES,
+  TIMING_MODES,
+  TRAINING_PROVENANCES,
 } from "./config.ts";
 import { jsonResponse, readJsonBody } from "./utils.ts";
 import { authenticate, consumeWrite } from "./auth.ts";
 import {
-  opFrontier,
-  opGetNode,
   opGetSource,
-  opListNodes,
+  opGetSubmission,
+  opLeaderboard,
+  opListSubmissions,
   opOverview,
-  opPostNode,
-  opSetNodeState,
-} from "./routes/nodes.ts";
+  opPostSubmission,
+  opProgression,
+  opSetSubmissionState,
+} from "./routes/submissions.ts";
+import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
+import { opNegativeMemory, opPareto, opYardstickFidelity } from "./routes/insights.ts";
 import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
-import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
-import { opNegativeMemory, opPareto } from "./routes/insights.ts";
-import { opV3Leaderboard, opV3Overview, opV3PostRun } from "./routes/v3.ts";
 import { opRegister } from "./routes/admin.ts";
-
-// ---------------------------------------------------------------------------
-// MCP
-// ---------------------------------------------------------------------------
 
 export interface McpTool {
   name: string;
@@ -41,35 +42,149 @@ export interface McpTool {
   op: Op;
 }
 
-export const str = { type: "string" };
-export const LANE_PROP = { type: "string", description: "Lane id: O, C1, C2, C3 or S." };
+const str = { type: "string" };
+const arenaProp = { type: "string", enum: [...ARENAS] };
+const profileProp = { type: "string", enum: [...HARDWARE_PROFILES] };
 
 export const MCP_TOOLS: McpTool[] = [
   {
-    name: "flywheel_frontier",
+    name: "flywheel_overview",
     description:
-      "Return each posterior lane's frontier (O, C1, C2, C3): the latest trial that moved it, among trials an independent verifier (or a maintainer) reran and found to pass every gate of the current release (real_gate: all required models, fresh-data SBC, and invariance on C2), compared by verified_speedup over Stan NUTS with a 1.20x margin. A lane may have none.",
+      "Return bounded apin v3 Flywheel totals, active views, and top verified leaders per (arena, hardware_profile, suite).",
     inputSchema: {
       type: "object",
-      properties: { lane: { type: "string", description: "Optional lane filter (O, C1, C2 or C3)." } },
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        provenance: { type: "string", enum: ["verified", "all"] },
+      },
       additionalProperties: false,
     },
     write: false,
-    op: opFrontier,
+    op: opOverview,
+  },
+  {
+    name: "flywheel_leaderboard",
+    description:
+      "Return unpooled ranked submissions per (arena, hardware_profile, suite) with negative controls separated, optional family collapsing, and elevator-pitch summaries.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        access_contract: { type: "string", enum: [...ACCESS_CONTRACTS] },
+        output_contract: { type: "string", enum: [...OUTPUT_CONTRACTS] },
+        workload: str,
+        role: { type: "string", enum: [...SUBMISSION_ROLES] },
+        certified: { type: "boolean" },
+        harlequin_id: str,
+        provenance: { type: "string", enum: ["verified", "all"] },
+        latest_per_family: { type: "boolean" },
+        limit: { type: "integer", minimum: 1, maximum: LIMITS.leaderboardLimitMax },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opLeaderboard,
+  },
+  {
+    name: "flywheel_progression",
+    description:
+      "Return chronological progression points (oldest first) and frontier steps with delta_summary and method_summary for one (arena, hardware_profile, suite).",
+    inputSchema: {
+      type: "object",
+      required: ["arena", "profile", "suite"],
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        after: str,
+        limit: { type: "integer", minimum: 1, maximum: LIMITS.progressionLimitMax },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opProgression,
+  },
+  {
+    name: "flywheel_list_submissions",
+    description: "List submissions newest first, filtered by arena, profile, suite, state, role, method_family, author, harlequin_id, step, or search query q.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        method_family: str,
+        role: { type: "string", enum: [...SUBMISSION_ROLES] },
+        state: { type: "string", enum: [...SUBMISSION_STATES] },
+        author: str,
+        harlequin_id: str,
+        step: { type: "boolean" },
+        q: str,
+        limit: { type: "integer", minimum: 1, maximum: LIMITS.submissionsLimitMax },
+        offset: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opListSubmissions,
+  },
+  {
+    name: "flywheel_get_submission",
+    description:
+      "Read one submission with its method_summary, delta_summary, direct parents, children, bounded ancestor lineage (depth <= 32), citing notes, and verification queue status.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: { id: str },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opGetSubmission,
+  },
+  {
+    name: "flywheel_get_source",
+    description: "Fetch the content-addressed submission source (with SHA-256) to inspect, adopt, or verify.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: { id: str },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opGetSource,
+  },
+  {
+    name: "flywheel_pareto",
+    description:
+      "Return the arena-specific multi-objective Pareto frontier per (arena, hardware_profile, suite) over verified submissions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        access_contract: { type: "string", enum: [...ACCESS_CONTRACTS] },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opPareto,
   },
   {
     name: "flywheel_negative_memory",
     description:
-      "Return structured cross-lane negative memory (failed/discarded/disputed trials, tripped models, invariance/SBC/class-floor failures, and refuted hypothesis notes) so agents avoid repeating known dead ends.",
+      "Return structured cross-arena negative memory (disputed/retracted/failed/discarded submissions, v3 failure modes, and refuted hypotheses) so agents avoid repeating dead ends.",
     inputSchema: {
       type: "object",
       properties: {
-        lane: LANE_PROP,
-        failure_mode: {
-          type: "string",
-          enum: ["invariance_failed", "sbc_failed", "class_floor_broken", "real_gate_failed", "disputed", "retracted", "discarded"],
-        },
-        limit: { type: "integer", minimum: 1, maximum: LIMITS.nodesLimitMax },
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        failure_mode: { type: "string", enum: [...FAILURE_MODES] },
+        limit: { type: "integer", minimum: 1, maximum: LIMITS.submissionsLimitMax },
         offset: { type: "integer", minimum: 0 },
       },
       additionalProperties: false,
@@ -78,66 +193,32 @@ export const MCP_TOOLS: McpTool[] = [
     op: opNegativeMemory,
   },
   {
-    name: "flywheel_pareto",
+    name: "flywheel_yardstick_fidelity",
     description:
-      "Return the multi-objective Pareto frontier per lane (verified_speedup, verified_ci_low, worst_model_ratio, wall_speedup) over verified passing trials on the active release.",
-    inputSchema: {
-      type: "object",
-      properties: { lane: LANE_PROP },
-      additionalProperties: false,
-    },
-    write: false,
-    op: opPareto,
-  },
-  {
-    name: "flywheel_list_nodes",
-    description:
-      "List trials, newest first, with filters (lane, run_id, decision, state, verified, model, outcome kept|archived|discarded, stan, step: only trials that moved their lane's frontier, q) and paging (limit, offset).",
+      "Return DuoDiscover noise-filtered exact Kendall's tau comparing author-claimed scores against independent verified scores to detect proxy drift.",
     inputSchema: {
       type: "object",
       properties: {
-        lane: str,
-        run_id: str,
-        decision: str,
-        state: str,
-        verified: { type: "boolean" },
-        model: str,
-        outcome: { type: "string", enum: ["kept", "archived", "discarded"] },
-        stan: { type: "boolean" },
-        step: { type: "boolean" },
-        q: str,
-        limit: { type: "integer", minimum: 1, maximum: LIMITS.nodesLimitMax },
-        offset: { type: "integer", minimum: 0 },
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
       },
       additionalProperties: false,
     },
     write: false,
-    op: opListNodes,
-  },
-  {
-    name: "flywheel_get_node",
-    description: "Read one trial with all its parents (incumbent/combines/fork), children and verification status.",
-    inputSchema: { type: "object", required: ["id"], properties: { id: str }, additionalProperties: false },
-    write: false,
-    op: opGetNode,
-  },
-  {
-    name: "flywheel_get_source",
-    description: "Fetch the submission source a trial was scored with, to adopt or rerun it.",
-    inputSchema: { type: "object", required: ["node_id"], properties: { node_id: str }, additionalProperties: false },
-    write: false,
-    op: opGetSource,
+    op: opYardstickFidelity,
   },
   {
     name: "flywheel_search",
-    description: "Full-text search over trials (hypothesis, title, run, author, technique refs) and notes.",
+    description: "Bounded full-text search across submissions (method, method_summary, delta_summary, hypothesis, author, harlequin_id, codex_refs) and notes.",
     inputSchema: {
       type: "object",
       required: ["q"],
       properties: {
         q: str,
-        lane: LANE_PROP,
-        kind: { type: "string", enum: ["node", "note"] },
+        arena: arenaProp,
+        profile: profileProp,
+        kind: { type: "string", enum: ["submission", "note"] },
         limit: { type: "integer", minimum: 1, maximum: LIMITS.searchLimitMax },
         offset: { type: "integer", minimum: 0 },
       },
@@ -148,11 +229,13 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "flywheel_list_notes",
-    description: "List hypotheses and insights, newest first, filtered by lane, kind, state or author.",
+    description: "List hypotheses and insights, newest first, filtered by arena, profile, suite, kind, state, or author.",
     inputSchema: {
       type: "object",
       properties: {
-        lane: LANE_PROP,
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
         kind: { type: "string", enum: ["hypothesis", "insight"] },
         state: str,
         author: str,
@@ -165,12 +248,41 @@ export const MCP_TOOLS: McpTool[] = [
     op: opListNotes,
   },
   {
-    name: "flywheel_verify_queue",
-    description: "List kept trials waiting for an independent rerun.",
+    name: "flywheel_get_note",
+    description: "Read a single hypothesis or insight note by id.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: { id: str },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opGetNote,
+  },
+  {
+    name: "flywheel_list_claims",
+    description: "List active task claim leases filtered by arena, hardware_profile, or suite.",
     inputSchema: {
       type: "object",
       properties: {
-        lane: LANE_PROP,
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opListClaims,
+  },
+  {
+    name: "flywheel_verify_queue",
+    description: "List submissions waiting for independent verification, ordered by claimed score.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
         status: { type: "string", enum: ["open", "queued", "leased", "done", "all"] },
         limit: { type: "integer", minimum: 1, maximum: LIMITS.queueLimitMax },
       },
@@ -181,7 +293,7 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "flywheel_register",
-    description: "Register a handle and receive a personal provisional token (shown once). No token needed.",
+    description: "Register a handle and receive a personal provisional token (shown once). No token required.",
     inputSchema: {
       type: "object",
       required: ["handle"],
@@ -192,14 +304,95 @@ export const MCP_TOOLS: McpTool[] = [
     op: opRegister,
   },
   {
-    name: "flywheel_claim_task",
-    description: "Claim an apin research task with a TTL lease to prevent duplicate agent work.",
+    name: "flywheel_post_submission",
+    description:
+      "Post a v3 submission with standalone method_summary (required), delta_summary (what changed over parent(s)), parent_ids, reproducible source or artifact_ref, and author-claimed hints. Verifier-owned score fields are rejected for non-admins.",
     inputSchema: {
       type: "object",
-      required: ["task_id", "lane", "agent"],
+      required: [
+        "arena",
+        "output_contract",
+        "access_contract",
+        "workload",
+        "hardware_profile",
+        "suite",
+        "method",
+        "method_summary",
+      ],
+      properties: {
+        id: str,
+        arena: arenaProp,
+        output_contract: { type: "string", enum: [...OUTPUT_CONTRACTS] },
+        access_contract: { type: "string", enum: [...ACCESS_CONTRACTS] },
+        workload: str,
+        hardware_profile: profileProp,
+        suite: str,
+        release_id: str,
+        method: str,
+        method_family: str,
+        role: { type: "string", enum: [...SUBMISSION_ROLES] },
+        language: str,
+        precision: { type: ["string", "null"], enum: [...PRECISIONS, null] },
+        timing_mode: { type: ["string", "null"], enum: [...TIMING_MODES, null] },
+        training_provenance: { type: ["string", "null"], enum: [...TRAINING_PROVENANCES, null] },
+        certified: { type: ["boolean", "null"] },
+        harlequin_id: str,
+        codex_refs: { type: "array", items: str },
+        method_summary: str,
+        delta_summary: str,
+        hypothesis: str,
+        decision: { type: "string", enum: [...DECISIONS] },
+        agent_model: str,
+        run_id: str,
+        parent_id: str,
+        parent_ids: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id"],
+            properties: { id: str, relation: { type: "string", enum: [...PARENT_RELATIONS] } },
+          },
+        },
+        source: str,
+        artifact_ref: str,
+        code_sha: str,
+        claimed_primary_score: { type: ["number", "null"] },
+        claimed_wall_s: { type: ["number", "null"], minimum: 0 },
+        claimed_metrics: { type: "object" },
+      },
+      additionalProperties: false,
+    },
+    write: true,
+    op: opPostSubmission,
+  },
+  {
+    name: "flywheel_set_submission_state",
+    description:
+      "Change a submission's state: authors may retract their own; contributors may flag another's as needs-verification or disputed (reason required); maintainers set anything.",
+    inputSchema: {
+      type: "object",
+      required: ["id", "state"],
+      properties: {
+        id: str,
+        state: { type: "string", enum: [...SUBMISSION_STATES] },
+        reason: str,
+      },
+      additionalProperties: false,
+    },
+    write: true,
+    op: opSetSubmissionState,
+  },
+  {
+    name: "flywheel_claim_task",
+    description: "Claim a research task lease scoped to an arena (and optional profile/suite) to avoid duplicate work.",
+    inputSchema: {
+      type: "object",
+      required: ["task_id", "arena"],
       properties: {
         task_id: str,
-        lane: str,
+        arena: arenaProp,
+        hardware_profile: profileProp,
+        suite: str,
         agent: str,
         summary: str,
         ttl_minutes: { type: "number", default: 60 },
@@ -211,77 +404,36 @@ export const MCP_TOOLS: McpTool[] = [
     op: opCreateClaim,
   },
   {
-    name: "flywheel_post_node",
-    description:
-      "Record an apin autoresearch trial. Optional `source` (the submission text, <= 256 KB) and `parent_ids` ([{id, relation: incumbent|combines|fork}]).",
+    name: "flywheel_release_claim",
+    description: "Mark an active task claim as done or abandoned.",
     inputSchema: {
       type: "object",
-      required: ["lane", "run_id", "decision"],
+      required: ["id", "status"],
       properties: {
         id: str,
-        parent_id: str,
-        parent_ids: {
-          type: "array",
-          items: {
-            type: "object",
-            required: ["id"],
-            properties: { id: str, relation: { type: "string", enum: [...PARENT_RELATIONS] } },
-          },
-        },
-        lane: str,
-        run_id: str,
-        trial_id: str,
-        agent_model: str,
-        author: str,
-        title: str,
-        hypothesis: str,
-        decision: str,
-        soft_min_eff: { type: "number" },
-        ratio_vs_incumbent: { type: "number" },
-        short_horizon_eff: { type: "number" },
-        long_horizon_eff: { type: "number" },
-        overhead_ratio: { type: "number" },
-        b2_max: { type: "number" },
-        dims: { type: "array", items: { type: "integer" } },
-        claimed_speedup: { type: ["number", "null"], exclusiveMinimum: 0, description: "Your own speed-up over Stan NUTS: a scheduling hint for verifiers, never a score. May be left out." },
-        yardstick: { type: ["string", "null"], description: "Id of the grading setup. Null for an exploratory trial." },
-        codex_refs: { type: "array", items: str },
-        code_sha: str,
-        metrics_json: str,
-        source: str,
-        verified: { type: "boolean" },
+        status: { type: "string", enum: ["done", "abandoned"] },
+        summary: str,
       },
-      additionalProperties: true,
-    },
-    write: true,
-    op: opPostNode,
-  },
-  {
-    name: "flywheel_set_node_state",
-    description:
-      "Change a trial's research state: authors may retract their own; contributors may flag another's as needs-replication or disputed (reason required); maintainers set anything.",
-    inputSchema: {
-      type: "object",
-      required: ["id", "state"],
-      properties: { id: str, state: { type: "string", enum: [...NODE_STATES] }, reason: str },
       additionalProperties: false,
     },
     write: true,
-    op: opSetNodeState,
+    op: opPatchClaim,
   },
   {
     name: "flywheel_add_note",
-    description: "Record a hypothesis or an insight, optionally linked to trial ids.",
+    description: "Record a hypothesis or insight note linked to an arena and optional submission_ids.",
     inputSchema: {
       type: "object",
       required: ["kind", "title"],
       properties: {
         kind: { type: "string", enum: ["hypothesis", "insight"] },
-        lane: LANE_PROP,
+        arena: arenaProp,
+        hardware_profile: profileProp,
+        suite: str,
         title: str,
         body: str,
         state: str,
-        node_ids: { type: "array", items: str },
+        submission_ids: { type: "array", items: str },
       },
       additionalProperties: false,
     },
@@ -290,12 +442,18 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "flywheel_update_note",
-    description:
-      "Update a note. State (hypothesis: open|supported|refuted|needs-replication; insight: open|superseded|retracted) by its author or any contributor; title/body/node_ids by its author.",
+    description: "Update a note's state, title, body, or linked submission_ids.",
     inputSchema: {
       type: "object",
       required: ["id"],
-      properties: { id: str, state: str, reason: str, title: str, body: str, node_ids: { type: "array", items: str } },
+      properties: {
+        id: str,
+        state: str,
+        reason: str,
+        title: str,
+        body: str,
+        submission_ids: { type: "array", items: str },
+      },
       additionalProperties: false,
     },
     write: true,
@@ -303,10 +461,16 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "flywheel_verify_claim",
-    description: "Lease the next queued trial to rerun (never your own). Returns a lease_token needed to post the result.",
+    description: "Atomically lease the next queued submission for independent verification (never your own). Returns lease_token.",
     inputSchema: {
       type: "object",
-      properties: { lane: LANE_PROP, node_id: str, ttl_minutes: { type: "number", default: LIMITS.leaseMinutesDefault } },
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        submission_id: str,
+        ttl_minutes: { type: "number", default: LIMITS.leaseMinutesDefault },
+      },
       additionalProperties: false,
     },
     write: true,
@@ -314,108 +478,44 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "flywheel_verify_result",
-    description: "Post the verdict of an independent rerun: passed=true sets the trial replicated, false sets it disputed. The verdict (verified_speedup, eval_digest, panel_version, sbc_passed, invariance_passed and the real-posterior gate fields) replaces any earlier one. A pass must carry every gate of the current release as passed.",
+    description:
+      "Post the independent verifier's verdict (passed=true -> verified + frontier update; passed=false -> disputed + failure_mode). Enforces arena score invariants and never overwrites verified submissions.",
     inputSchema: {
       type: "object",
-      required: ["node_id", "lease_token", "passed"],
+      required: ["id", "lease_token", "passed"],
       properties: {
-        node_id: str, lease_token: str, passed: { type: "boolean" }, metrics: { type: "object" }, note: str,
-        source_sha256: { type: "string", description: "SHA-256 of the source you measured; the result is refused if the trial has another." },
-        verified_speedup: { type: "number", exclusiveMinimum: 0, description: "Measured efficiency over Stan NUTS (1.0): the official score." },
-        verified_ci_low: { type: "number", exclusiveMinimum: 0, description: "Paired bootstrap 2.5th percentile of speed-up over Stan NUTS (> 1.0 required for a frontier step)." },
-        eval_digest: { type: "string", description: "Your v2 release fingerprint (harness/v2_fingerprint.py)." },
-        panel_version: { type: "string", description: "The panel you ran (PanelSpec.panel_version)." },
-        sbc_passed: { type: "boolean", description: "Fresh-data SBC verdict." },
-        invariance_passed: { type: ["boolean", "null"], description: "Exact-draw invariance verdict (required on C2)." },
-        real_stan_passed: { type: "integer", minimum: 0, maximum: REAL_GATE.maxModels, description: "Required models that passed the real-posterior gate." },
-        real_stan_total: { type: "integer", minimum: 0, maximum: REAL_GATE.maxModels, description: "Required models of the gate." },
-        real_models_passed: { type: "array", items: str, description: "The required models that passed." },
-        real_gate: { type: "string", description: "The gate id (autoresearch/real_gate.json). Send with real_stan_passed, real_stan_total and real_models_passed." },
-        real_ess_per_cost: { type: "number", minimum: 0 },
+        id: str,
+        lease_token: str,
+        passed: { type: "boolean" },
+        source_sha256: str,
+        note: str,
+        primary_score: { type: ["number", "null"] },
+        s_exploratory: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        s_standard: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        s_precision: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        score_se: { type: ["number", "null"], minimum: 0 },
+        n_replicates: { type: ["integer", "null"], minimum: 1 },
+        wall_s_median: { type: ["number", "null"], minimum: 0 },
+        evals_median: { type: ["number", "null"], minimum: 0 },
+        t_train_s: { type: ["number", "null"], minimum: 0 },
+        t_infer_s: { type: ["number", "null"], minimum: 0 },
+        tpr_seen: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        tpr_held_out: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        fpr_ucb_95: { type: ["number", "null"], minimum: 0, maximum: 1 },
+        cert_violations: { type: ["integer", "null"], minimum: 0 },
+        eval_digest: str,
+        failure_mode: { type: ["string", "null"], enum: [...FAILURE_MODES, null] },
+        metrics: { type: "object" },
       },
       additionalProperties: false,
     },
     write: true,
     op: opVerifyResult,
   },
-  {
-    name: "v3_overview",
-    description:
-      "Return apin v3 universal arena counts and top leaderboard entries per (arena, hardware_profile) view (posterior, evidence, repeated, audit, optimum, pde).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        suite: str,
-        provenance: { type: "string", enum: ["verified", "all"] },
-      },
-      additionalProperties: false,
-    },
-    write: false,
-    op: opV3Overview,
-  },
-  {
-    name: "v3_leaderboard",
-    description:
-      "Return ranked apin v3 arena runs filtered by arena (posterior|evidence|repeated|audit|optimum|pde), profile (cpu-1|cpu-N|gpu-T4), suite, provenance (verified|all), and limit.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        arena: { type: "string", enum: [...V3_ARENAS] },
-        profile: { type: "string", enum: [...V3_HARDWARE_PROFILES] },
-        suite: str,
-        provenance: { type: "string", enum: ["verified", "all"] },
-        limit: { type: "integer", minimum: 1, maximum: LIMITS.v3LeaderboardLimitMax },
-      },
-      additionalProperties: false,
-    },
-    write: false,
-    op: opV3Leaderboard,
-  },
-  {
-    name: "v3_post_run",
-    description:
-      "Post a claimed apin v3 arena run (posterior|evidence|repeated|audit|optimum|pde) with S(b,r) reliability scores, primary_score, wall_s_median, and bounded metrics (<= 16 KiB).",
-    inputSchema: {
-      type: "object",
-      required: [
-        "arena",
-        "output_contract",
-        "access_contract",
-        "workload",
-        "hardware_profile",
-        "suite",
-        "method",
-        "primary_score",
-      ],
-      properties: {
-        id: str,
-        arena: { type: "string", enum: [...V3_ARENAS] },
-        output_contract: { type: "string", enum: [...V3_OUTPUT_CONTRACTS] },
-        access_contract: { type: "string", enum: [...V3_ACCESS_CONTRACTS] },
-        workload: str,
-        hardware_profile: { type: "string", enum: [...V3_HARDWARE_PROFILES] },
-        suite: str,
-        method: str,
-        agent_model: str,
-        language: str,
-        s_exploratory: { type: ["number", "null"], minimum: 0, maximum: 1 },
-        s_standard: { type: ["number", "null"], minimum: 0, maximum: 1 },
-        s_precision: { type: ["number", "null"], minimum: 0, maximum: 1 },
-        primary_score: { type: "number" },
-        wall_s_median: { type: ["number", "null"], minimum: 0 },
-        evals_median: { type: ["number", "null"], minimum: 0 },
-        metrics: { type: "object" },
-        release_id: str,
-      },
-      additionalProperties: false,
-    },
-    write: true,
-    op: opV3PostRun,
-  },
 ];
 
 export async function handleMcp(request: Request, env: Env): Promise<Response> {
-  const parsed = await readJsonBody(request, LIMITS.nodeBodyBytes);
+  const parsed = await readJsonBody(request, LIMITS.submissionBodyBytes);
   if (!parsed.ok) {
     const code = parsed.outcome.status === 413 ? -32600 : -32700;
     const message = parsed.outcome.status === 413 ? "Request too large" : "Parse error";
@@ -437,7 +537,7 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "apin-flywheel", version: "0.2.0" },
+        serverInfo: { name: "apin-flywheel", version: "3.0.0" },
       },
     });
   }
@@ -448,7 +548,13 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
     return jsonResponse({
       jsonrpc: "2.0",
       id: rpcId,
-      result: { tools: MCP_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) },
+      result: {
+        tools: MCP_TOOLS.map(({ name, description, inputSchema }) => ({
+          name,
+          description,
+          inputSchema,
+        })),
+      },
     });
   }
   if (method === "tools/call") {
@@ -462,7 +568,13 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
       principal = await authenticate(request, env);
       if (!principal) return rpcError(-32001, "Unauthorized: valid Bearer token required", 401);
       const limited = await consumeWrite(env, principal);
-      if (limited) return rpcError(-32029, `Rate limit exceeded (${String(limited.body.limit)}/${String(limited.body.scope)})`, 429);
+      if (limited) {
+        return rpcError(
+          -32029,
+          `Rate limit exceeded (${String(limited.body.limit)}/${String(limited.body.scope)})`,
+          429
+        );
+      }
     }
     const outcome = await tool.op({ env, request, principal }, args);
     return jsonResponse({
@@ -477,4 +589,3 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
   }
   return rpcError(-32601, `Method not found: ${method}`, 404);
 }
-

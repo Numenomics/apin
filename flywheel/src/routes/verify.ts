@@ -1,48 +1,42 @@
-// Verification queue: listing, lease claim and verdict submission.
+// Independent v3 verification queue: listing, atomic subject-bound leases, and verdict posting.
 
-import type { AuthPrincipal, NodeRecord, NodeRow, Op, Outcome, QueueRow } from "../types.ts";
-import { LIMITS, REAL_GATE, RESULT_WRITABLE_STATES, REVIEW_RESULT_STATES } from "../config.ts";
+import type { AuthPrincipal, Op, Outcome, QueueRow, SubmissionRow } from "../types.ts";
 import {
-  badIdentifier,
-  changesOf,
+  ARENAS,
+  HARDWARE_PROFILES,
+  LIMITS,
+  RESULT_WRITABLE_STATES,
+  V3_RELEASE_ID,
+} from "../config.ts";
+import {
   clampLimit,
-  clampOffset,
-  nextOffset,
   nowIso,
   out,
   parseJsonSafe,
   placeholders,
   randomToken,
   sha256Hex,
-  toFiniteInt,
   toNullableString,
-  tooLongField,
-  utf8Length,
 } from "../utils.ts";
 import {
-  deserializeNode,
-  GATE_BY,
-  getNodeRow,
-  parseVerdict,
-  passingVerdictRefusal,
+  ARENA_SET,
+  deserializeSubmission,
+  getSubmissionRow,
+  recomputeViewFrontier,
   runBatch,
-  settleStepsStmts,
-  SQL_QUEUE_ORDER,
-  SQL_QUEUE_WORTH,
-  stepSelfStmt,
-  VERDICT_COLUMNS,
-  VERDICT_STORED_COLUMNS,
+  validateGpuT4Verification,
+  validateVerifiedScores,
 } from "../db.ts";
 
-// ---------------------------------------------------------------------------
-// Verification queue
-// ---------------------------------------------------------------------------
+const PROFILE_SET = new Set<string>(HARDWARE_PROFILES);
 
 export function publicQueueFields(row: QueueRow) {
   const now = nowIso();
   return {
-    node_id: row.node_id,
-    lane: row.lane,
+    submission_id: row.submission_id,
+    arena: row.arena,
+    hardware_profile: row.hardware_profile,
+    suite: row.suite,
     status: row.status,
     available: row.status === "queued" || (row.status === "leased" && (row.lease_expires_at ?? "") <= now),
     reason: row.reason ?? null,
@@ -57,74 +51,116 @@ export function publicQueueFields(row: QueueRow) {
   };
 }
 
-export function queueNodeSummary(n: NodeRecord) {
-  return {
-    id: n.id,
-    lane: n.lane,
-    run_id: n.run_id,
-    trial_id: n.trial_id,
-    title: n.title,
-    author: n.author,
-    author_tier: n.author_tier,
-    agent_model: n.agent_model,
-    decision: n.decision,
-    soft_min_eff: n.soft_min_eff,
-    claimed_speedup: n.claimed_speedup,
-    verified_speedup: n.verified_speedup,
-    yardstick: n.yardstick,
-    dims: n.dims,
-    state: n.state,
-    has_source: n.has_source,
-    code_sha: n.code_sha,
-  };
+function verifierTierRefusal(principal: AuthPrincipal): Outcome | null {
+  return principal.role === "provisional"
+    ? out(403, {
+        error: "forbidden_tier",
+        detail: "verification requires a contributor token (invite code or maintainer promotion)",
+      })
+    : null;
 }
 
-export const opVerifyQueue: Op = async (ctx, args) => {
+/**
+ * GET /api/verify/queue
+ * Lists submissions awaiting independent verification, prioritized by claimed score (best first).
+ */
+export const opVerifyQueue: Op = async ({ env }, args) => {
   const status = toNullableString(args.status) ?? "open";
-  const statuses = status === "open" ? ["queued", "leased"] : status === "all" ? ["queued", "leased", "done"] : [status];
+  const statuses =
+    status === "open"
+      ? ["queued", "leased"]
+      : status === "all"
+        ? ["queued", "leased", "done"]
+        : [status];
   if (!statuses.every((s) => ["queued", "leased", "done"].includes(s))) {
     return out(400, { error: "invalid_status", allowed: ["open", "queued", "leased", "done", "all"] });
   }
-  const lane = toNullableString(args.lane);
-  const limit = clampLimit(args.limit, 50, LIMITS.queueLimitMax);
-  const params: unknown[] = [...statuses];
-  let laneClause = "";
-  if (lane) {
-    laneClause = " AND q.lane = ?";
-    params.push(lane);
+
+  const arena = toNullableString(args.arena);
+  if (arena && !ARENA_SET.has(arena)) {
+    return out(400, { error: "invalid_arena", allowed: [...ARENAS] });
   }
-  const res = await ctx.env.DB
+  const profile = toNullableString(args.profile ?? args.hardware_profile);
+  if (profile && !PROFILE_SET.has(profile)) {
+    return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
+  }
+  const suite = toNullableString(args.suite);
+  const limit = clampLimit(args.limit, LIMITS.queueLimitDefault, LIMITS.queueLimitMax);
+
+  const where = [
+    `q.status IN (${placeholders(statuses.length)})`,
+    "s.state NOT IN ('verified', 'retracted')",
+    "s.decision <> 'exploratory'",
+  ];
+  const params: unknown[] = [...statuses];
+  if (arena) {
+    where.push("s.arena = ?");
+    params.push(arena);
+  }
+  if (profile) {
+    where.push("s.hardware_profile = ?");
+    params.push(profile);
+  }
+  if (suite) {
+    where.push("s.suite = ?");
+    params.push(suite);
+  }
+
+  const res = await env.DB
     .prepare(
-      `SELECT q.*, n.* , q.lane AS q_lane, q.created_at AS q_created_at, q.updated_at AS q_updated_at
-       FROM verify_queue q JOIN nodes n ON n.id = q.node_id
-       WHERE q.status IN (${placeholders(statuses.length)}) AND ${SQL_QUEUE_WORTH}${laneClause}
-       ORDER BY ${SQL_QUEUE_ORDER} LIMIT ?`
+      `SELECT q.*, s.*, q.created_at AS q_created_at, q.updated_at AS q_updated_at
+       FROM verify_queue q
+       JOIN submissions s ON s.id = q.submission_id
+       WHERE ${where.join(" AND ")}
+       ORDER BY (s.claimed_primary_score IS NULL) ASC,
+                CASE WHEN s.arena = 'repeated' THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
+                q.created_at ASC
+       LIMIT ?`
     )
     .bind(...params, limit)
-    .all<NodeRow & QueueRow & { q_lane: string; q_created_at: string; q_updated_at: string }>();
+    .all<SubmissionRow & QueueRow & { q_created_at: string; q_updated_at: string }>();
+
   const items = (res.results ?? []).map((r) => ({
-    ...publicQueueFields({ ...r, lane: r.q_lane, created_at: r.q_created_at, updated_at: r.q_updated_at }),
-    node: queueNodeSummary(deserializeNode(r)),
+    ...publicQueueFields({ ...r, created_at: r.q_created_at, updated_at: r.q_updated_at }),
+    submission: deserializeSubmission(r),
   }));
   return out(200, { items, count: items.length });
 };
 
-/** Verification needs a contributor (invited or promoted) or maintainer token. */
-export function verifierTierRefusal(principal: AuthPrincipal): Outcome | null {
-  return principal.role === "provisional"
-    ? out(403, { error: "forbidden_tier", detail: "verification needs a contributor token (invite code or maintainer promotion)" })
-    : null;
-}
-
-export const opVerifyClaim: Op = async (ctx, args) => {
-  const db = ctx.env.DB;
-  const principal = ctx.principal as AuthPrincipal;
-  const refused = verifierTierRefusal(principal);
+/**
+ * POST /api/verify/claim
+ * Atomically leases the next available submission (never your own unless admin), bound to its
+ * current `(source_sha, artifact_ref)` so the author cannot swap code mid-verification.
+ */
+export const opVerifyClaim: Op = async ({ env, principal }, args) => {
+  const db = env.DB;
+  const p = principal as AuthPrincipal;
+  const refused = verifierTierRefusal(p);
   if (refused) return refused;
-  const lane = toNullableString(args.lane);
-  const nodeId = toNullableString(args.node_id);
+
+  // Reject legacy v2 lane-based verify-next clients before touching the queue so they never strand a v3 lease.
+  if (toNullableString(args.lane) !== null || toNullableString(args.api_version) === "v2") {
+    return out(400, {
+      error: "v2_client_retired",
+      detail: "Flywheel v3 leases by arena/profile/suite; legacy v2 lane verify-next clients are retired",
+    });
+  }
+
+  const arena = toNullableString(args.arena);
+  if (arena && !ARENA_SET.has(arena)) {
+    return out(400, { error: "invalid_arena", allowed: [...ARENAS] });
+  }
+  const profile = toNullableString(args.profile ?? args.hardware_profile);
+  if (profile && !PROFILE_SET.has(profile)) {
+    return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
+  }
+  const suite = toNullableString(args.suite);
+  const submissionId = toNullableString(args.submission_id ?? args.id);
+
   const ttlRaw = args.ttl_minutes === undefined ? LIMITS.leaseMinutesDefault : Number(args.ttl_minutes);
-  if (!Number.isFinite(ttlRaw) || ttlRaw <= 0) return out(400, { error: "invalid_ttl_minutes" });
+  if (!Number.isFinite(ttlRaw) || ttlRaw <= 0) {
+    return out(400, { error: "invalid_ttl_minutes" });
+  }
   const ttl = Math.min(ttlRaw, LIMITS.leaseMinutesMax);
 
   const nowMs = Date.now();
@@ -135,179 +171,319 @@ export const opVerifyClaim: Op = async (ctx, args) => {
 
   const pick: string[] = [
     "(q.status = 'queued' OR (q.status = 'leased' AND q.lease_expires_at <= ?))",
-    "n.state NOT IN ('verified', 'retracted')",
-    SQL_QUEUE_WORTH,
+    "s.state NOT IN ('verified', 'retracted')",
+    "s.decision <> 'exploratory'",
+    "(s.source_sha IS NOT NULL OR s.artifact_ref IS NOT NULL)",
   ];
   const pickParams: unknown[] = [now];
-  if (principal.role !== "admin") {
-    pick.push("n.author IS NOT ?");
-    pickParams.push(principal.handle);
+  if (p.role !== "admin") {
+    pick.push("lower(s.author) <> lower(?)");
+    pickParams.push(p.handle);
   }
-  if (lane) {
-    pick.push("q.lane = ?");
-    pickParams.push(lane);
+  if (arena) {
+    pick.push("s.arena = ?");
+    pickParams.push(arena);
   }
-  if (nodeId) {
-    pick.push("q.node_id = ?");
-    pickParams.push(nodeId);
+  if (profile) {
+    pick.push("s.hardware_profile = ?");
+    pickParams.push(profile);
   }
-  // One statement: pick and lease atomically, so two verifiers never hold the same item. The
-  // lease records the subject it was taken on (source, lane, yardstick): the result is written
-  // only while the trial still has it.
-  const subject = (c: string) => `(SELECT s.${c} FROM nodes AS s WHERE s.id = verify_queue.node_id)`;
+  if (suite) {
+    pick.push("s.suite = ?");
+    pickParams.push(suite);
+  }
+  if (submissionId) {
+    pick.push("q.submission_id = ?");
+    pickParams.push(submissionId);
+  }
+
   const leased = await db
     .prepare(
-      `UPDATE verify_queue SET status = 'leased', lease_token_hash = ?, leased_by = ?, lease_expires_at = ?,
-         attempts = attempts + 1, updated_at = ?,
-         lease_source_sha = ${subject("source_sha")}, lease_lane = ${subject("lane")}, lease_yardstick = ${subject("yardstick")}
-       WHERE node_id = (
-         SELECT q.node_id FROM verify_queue q JOIN nodes n ON n.id = q.node_id
+      `UPDATE verify_queue
+       SET status = 'leased',
+           lease_token_hash = ?,
+           leased_by = ?,
+           lease_expires_at = ?,
+           attempts = attempts + 1,
+           updated_at = ?,
+           arena = (SELECT s.arena FROM submissions s WHERE s.id = verify_queue.submission_id),
+           hardware_profile = (SELECT s.hardware_profile FROM submissions s WHERE s.id = verify_queue.submission_id),
+           suite = (SELECT s.suite FROM submissions s WHERE s.id = verify_queue.submission_id),
+           lease_arena = (SELECT s.arena FROM submissions s WHERE s.id = verify_queue.submission_id),
+           lease_hardware_profile = (SELECT s.hardware_profile FROM submissions s WHERE s.id = verify_queue.submission_id),
+           lease_suite = (SELECT s.suite FROM submissions s WHERE s.id = verify_queue.submission_id),
+           lease_source_sha = (SELECT s.source_sha FROM submissions s WHERE s.id = verify_queue.submission_id),
+           lease_artifact_ref = (SELECT s.artifact_ref FROM submissions s WHERE s.id = verify_queue.submission_id)
+       WHERE submission_id = (
+         SELECT q.submission_id
+         FROM verify_queue q
+         JOIN submissions s ON s.id = q.submission_id
          WHERE ${pick.join(" AND ")}
-         ORDER BY ${SQL_QUEUE_ORDER} LIMIT 1)
+         ORDER BY (s.claimed_primary_score IS NULL) ASC,
+                  CASE WHEN s.arena = 'repeated' THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
+                  q.created_at ASC
+         LIMIT 1
+       )
        AND (status = 'queued' OR (status = 'leased' AND lease_expires_at <= ?))
-       RETURNING node_id, lane, lease_expires_at, attempts, lease_source_sha, lease_yardstick`
+       RETURNING submission_id, lease_arena, lease_hardware_profile, lease_suite, lease_expires_at, attempts, lease_source_sha, lease_artifact_ref`
     )
-    .bind(leaseHash, principal.handle, expires, now, ...pickParams, now)
-    .first<{ node_id: string; lane: string; lease_expires_at: string; attempts: number; lease_source_sha: string | null; lease_yardstick: string | null }>();
+    .bind(leaseHash, p.handle, expires, now, ...pickParams, now)
+    .first<{
+      submission_id: string;
+      lease_arena: string;
+      lease_hardware_profile: string;
+      lease_suite: string;
+      lease_expires_at: string;
+      attempts: number;
+      lease_source_sha: string | null;
+      lease_artifact_ref: string | null;
+    }>();
 
   if (!leased) {
-    if (nodeId) {
-      const item = await db.prepare("SELECT * FROM verify_queue WHERE node_id = ?").bind(nodeId).first<QueueRow>();
-      if (!item) return out(404, { error: "not_queued", node_id: nodeId });
-      const node = await getNodeRow(db, nodeId);
-      if (node && principal.role !== "admin" && node.author === principal.handle) {
+    if (submissionId) {
+      const item = await db
+        .prepare("SELECT * FROM verify_queue WHERE submission_id = ?")
+        .bind(submissionId)
+        .first<QueueRow>();
+      if (!item) return out(404, { error: "not_queued", submission_id: submissionId });
+      const sub = await getSubmissionRow(db, submissionId);
+      if (sub && p.role !== "admin" && sub.author.toLowerCase() === p.handle.toLowerCase()) {
         return out(403, { error: "forbidden_self_verification" });
+      }
+      if (sub && (sub.state === "verified" || sub.state === "retracted")) {
+        return out(409, { error: "state_locked", state: sub.state });
       }
       return out(409, { error: "not_available", status: item.status, lease_expires_at: item.lease_expires_at });
     }
-    return out(404, { error: "queue_empty", lane });
+    return out(404, { error: "queue_empty", arena, hardware_profile: profile, suite });
   }
-  const row = await getNodeRow(db, leased.node_id);
+
+  const row = await getSubmissionRow(db, leased.submission_id);
   return out(200, {
     ok: true,
     lease: {
-      node_id: leased.node_id,
-      lane: leased.lane,
+      submission_id: leased.submission_id,
+      arena: leased.lease_arena,
+      hardware_profile: leased.lease_hardware_profile,
+      suite: leased.lease_suite,
+      release_id: V3_RELEASE_ID,
       lease_token: leaseToken,
       lease_expires_at: leased.lease_expires_at,
       attempts: Number(leased.attempts),
       source_sha256: leased.lease_source_sha ?? null,
-      yardstick: leased.lease_yardstick ?? null,
-      real_gate: REAL_GATE.id,
-      required_models: [...REAL_GATE.requiredModels],
-      invariance_required: (REAL_GATE.invarianceLanes as readonly string[]).includes(leased.lane),
+      artifact_ref: leased.lease_artifact_ref ?? null,
     },
-    node: row ? deserializeNode(row) : null,
+    submission: row ? deserializeSubmission(row) : null,
   });
 };
 
-export const opVerifyResult: Op = async (ctx, args) => {
-  const db = ctx.env.DB;
-  const principal = ctx.principal as AuthPrincipal;
-  const refused = verifierTierRefusal(principal);
+/**
+ * POST /api/verify/:id/result
+ * Posts an independent verification verdict (`passed: true | false`) guarded by lease token,
+ * lease expiry, subject immutability (`source_sha`, `artifact_ref`), and non-verified state.
+ * Never overwrites an already-verified or retracted submission!
+ */
+export const opVerifyResult: Op = async ({ env, principal }, args) => {
+  const db = env.DB;
+  const p = principal as AuthPrincipal;
+  const refused = verifierTierRefusal(p);
   if (refused) return refused;
-  const nodeId = toNullableString(args.node_id);
-  const leaseToken = toNullableString(args.lease_token);
-  if (!nodeId || !leaseToken || typeof args.passed !== "boolean") {
-    return out(400, { error: "missing_required_fields", required: ["node_id", "lease_token", "passed (boolean)"] });
-  }
-  const note = toNullableString(args.note);
-  if (note && note.length > LIMITS.reasonChars) return out(400, { error: "field_too_long", field: "note", max: LIMITS.reasonChars });
-  // Compact summary metrics only: the full per-functional report stays with the verifier.
-  const metricsJson = args.metrics === undefined || args.metrics === null ? null : JSON.stringify(args.metrics);
-  if (metricsJson && utf8Length(metricsJson) > LIMITS.verifyMetricsBytes) {
-    return out(413, {
-      error: "payload_too_large", field: "metrics", max_bytes: LIMITS.verifyMetricsBytes,
-      detail: "send a compact summary; keep the per-functional report outside the Flywheel",
+
+  // Reject legacy v2 lane-based verify-next clients before touching the queue so they never strand a v3 lease.
+  if (toNullableString(args.lane) !== null || toNullableString(args.api_version) === "v2") {
+    return out(400, {
+      error: "v2_client_retired",
+      detail: "Flywheel v3 leases by arena/profile/suite; legacy v2 lane verify-next clients are retired",
     });
   }
+
+  const submissionId = toNullableString(args.id ?? args.submission_id);
+  const leaseToken = toNullableString(args.lease_token);
+  if (!submissionId || !leaseToken || typeof args.passed !== "boolean") {
+    return out(400, {
+      error: "missing_required_fields",
+      required: ["id", "lease_token", "passed (boolean)"],
+    });
+  }
+
+  const note = toNullableString(args.note);
+  if (note && note.length > LIMITS.reasonChars) {
+    return out(400, { error: "field_too_long", field: "note", max: LIMITS.reasonChars });
+  }
+
   const sourceClaim = toNullableString(args.source_sha256)?.toLowerCase() ?? null;
   if (sourceClaim !== null && !/^[0-9a-f]{64}$/.test(sourceClaim)) {
     return out(400, { error: "invalid_source_sha256", detail: "source_sha256 must be 64 hex digits" });
   }
-  const passed = args.passed === true;
-  // The verifier's verdict (apin autoresearch verify-next): one record that replaces any earlier
-  // one, so a field left out is cleared. A pass must carry every gate of the release as passed.
-  const verdict = parseVerdict(args, true);
-  if ("status" in verdict) return verdict;
 
-  const nodeRow = await getNodeRow(db, nodeId);
-  if (!nodeRow) return out(404, { error: "not_found" });
-  if (principal.role !== "admin" && nodeRow.author === principal.handle) {
+  const existing = await getSubmissionRow(db, submissionId);
+  if (!existing) return out(404, { error: "not_found", id: submissionId });
+
+  if (p.role !== "admin" && existing.author.toLowerCase() === p.handle.toLowerCase()) {
     return out(403, { error: "forbidden_self_verification" });
   }
-  if (passed) {
-    const inconsistent = passingVerdictRefusal(verdict.fields, nodeRow.lane);
-    if (inconsistent) return inconsistent;
+  if (existing.state === "verified" || existing.state === "retracted") {
+    return out(409, {
+      error: "state_locked",
+      state: existing.state,
+      detail: "verified or retracted submissions cannot be overwritten by a verifier result",
+    });
   }
-  const verdictGiven = VERDICT_COLUMNS.some((c) => (verdict.fields[c] ?? null) !== null);
-  const verdictSets: [string, unknown][] = [
-    ...VERDICT_COLUMNS.map((c): [string, unknown] => [c, verdict.fields[c] ?? null]),
-    [GATE_BY, verdictGiven ? principal.handle : null],
-  ];
+
+  const passed = args.passed === true;
+  const scoreCheck = validateVerifiedScores(existing.arena, args, passed);
+  if (!scoreCheck.ok) return scoreCheck.outcome;
+  const vf = scoreCheck.fields;
+
+  // Enforce verifier-confirmed cold timing & FP64 diff parity on the CURRENT verdict (never reusing stale metrics!)
+  const currentVerdictMetrics = vf.metrics_provided ? vf.metrics_json : null;
+  const effectiveMetrics = vf.metrics_provided ? vf.metrics_json : existing.metrics_json;
+  let verifiedTimingMode = existing.timing_mode;
+  if (passed) {
+    const gpuCheck = validateGpuT4Verification(existing.hardware_profile, args, currentVerdictMetrics);
+    if (!gpuCheck.ok) return gpuCheck.outcome;
+    if (gpuCheck.timing_mode) verifiedTimingMode = gpuCheck.timing_mode;
+  }
 
   const now = nowIso();
   const leaseHash = await sha256Hex(leaseToken);
-  const holderClause = principal.role === "admin" ? "" : " AND leased_by = ?";
-  const holderParams = principal.role === "admin" ? [] : [principal.handle];
-  // The lease, and the subject it was taken on: the trial still has the leased source, lane and
-  // yardstick (and the source the verifier names, when it names one).
-  const leaseOk = `node_id = ? AND status = 'leased' AND lease_token_hash = ? AND lease_expires_at > ?${holderClause}
-    AND EXISTS (SELECT 1 FROM nodes AS s WHERE s.id = verify_queue.node_id AND s.source_sha IS verify_queue.lease_source_sha
-      AND s.lane IS verify_queue.lease_lane AND s.yardstick IS verify_queue.lease_yardstick AND (? IS NULL OR s.source_sha IS ?))`;
-  const leaseParams = [nodeId, leaseHash, now, ...holderParams, sourceClaim, sourceClaim];
-  const newState = passed ? "replicated" : "disputed";
-  const reason = `independent rerun by ${principal.handle}: ${passed ? "pass" : "fail"}${note ? ` (${note})` : ""}`;
-  // One batch (one transaction in D1): the trial's reviewed state, its verdict and the queue
-  // result commit together, all guarded by the same lease and subject check, so the trial is
-  // never unleased and still unverified in between (when its author could change it). A passing
-  // verdict marks the lane dirty (trigger of migration 0007) and the settle below moves the
-  // frontier.
+  const holderClause = p.role === "admin" ? "" : " AND lower(leased_by) = lower(?)";
+  const holderParams = p.role === "admin" ? [] : [p.handle];
+
+  const leaseOk = `submission_id = ? AND status = 'leased' AND lease_token_hash = ? AND lease_expires_at > ?${holderClause}
+    AND EXISTS (
+      SELECT 1 FROM submissions s
+      WHERE s.id = verify_queue.submission_id
+        AND s.arena IS verify_queue.lease_arena
+        AND s.hardware_profile IS verify_queue.lease_hardware_profile
+        AND s.suite IS verify_queue.lease_suite
+        AND s.arena = ?
+        AND s.hardware_profile = ?
+        AND s.suite = ?
+        AND s.source_sha IS verify_queue.lease_source_sha
+        AND s.artifact_ref IS verify_queue.lease_artifact_ref
+        AND (? IS NULL OR s.source_sha IS ?)
+    )`;
+  const leaseParams = [
+    submissionId,
+    leaseHash,
+    now,
+    ...holderParams,
+    existing.arena,
+    existing.hardware_profile,
+    existing.suite,
+    sourceClaim,
+    sourceClaim,
+  ];
+
+  const newState = passed ? "verified" : "disputed";
+  const failureMode = passed ? null : (vf.failure_mode ?? "disputed");
+  const reason = `independent verification by ${p.handle}: ${passed ? "pass" : "fail"}${note ? ` (${note})` : ""}`.slice(
+    0,
+    LIMITS.reasonChars
+  );
+
   const [, done] = await runBatch(db, [
     db
       .prepare(
-        `UPDATE nodes SET state = ?, verified = 0, state_reason = ?, state_by = ?, state_at = ?${verdictSets.map(([c]) => `, ${c} = ?`).join("")}
-         WHERE id = ? AND state IN (${placeholders(RESULT_WRITABLE_STATES.length)})
+        `UPDATE submissions
+         SET state = ?, state_reason = ?, state_reason_source = 'verifier', state_by = ?, state_at = ?,
+             verified_by = ?, verified_at = ?,
+             primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
+             score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
+             t_train_s = ?, t_infer_s = ?, tpr_seen = ?, tpr_held_out = ?, fpr_ucb_95 = ?,
+             cert_violations = ?, metrics_json = ?, eval_digest = ?, failure_mode = ?,
+             timing_mode = ?, updated_at = ?
+         WHERE id = ?
+           AND state IN (${placeholders(RESULT_WRITABLE_STATES.length)})
            AND EXISTS (SELECT 1 FROM verify_queue WHERE ${leaseOk})`
       )
-      .bind(newState, reason.slice(0, LIMITS.reasonChars), principal.handle, now,
-        ...verdictSets.map(([, v]) => v), nodeId, ...RESULT_WRITABLE_STATES, ...leaseParams),
+      .bind(
+        newState,
+        reason,
+        p.handle,
+        now,
+        passed ? p.handle : null,
+        passed ? now : null,
+        passed ? vf.primary_score : null,
+        vf.s_exploratory,
+        vf.s_standard,
+        vf.s_precision,
+        vf.score_se,
+        vf.n_replicates,
+        vf.wall_s_median,
+        vf.evals_median,
+        vf.t_train_s,
+        vf.t_infer_s,
+        vf.tpr_seen,
+        vf.tpr_held_out,
+        vf.fpr_ucb_95,
+        vf.cert_violations,
+        effectiveMetrics,
+        vf.eval_digest,
+        failureMode,
+        verifiedTimingMode,
+        now,
+        submissionId,
+        ...RESULT_WRITABLE_STATES,
+        ...leaseParams
+      ),
     db
       .prepare(
-        `UPDATE verify_queue SET status = 'done', result = ?, result_json = ?, verifier = ?,
-           lease_token_hash = NULL, updated_at = ?
+        `UPDATE verify_queue
+         SET status = 'done', result = ?, result_json = ?, verifier = ?,
+             lease_token_hash = NULL, updated_at = ?
          WHERE ${leaseOk}
-           AND EXISTS (SELECT 1 FROM nodes AS w WHERE w.id = verify_queue.node_id AND w.state = ? AND w.state_by = ?
-             AND w.state_at = ? AND w.state_reason IS ?)
-         RETURNING node_id`
+           AND EXISTS (
+             SELECT 1 FROM submissions w
+             WHERE w.id = verify_queue.submission_id
+               AND w.state = ? AND w.state_by = ? AND w.state_at = ?
+           )
+         RETURNING submission_id`
       )
-      // Closed only when the guarded trial update above landed in this transaction, so a
-      // verifier never gets a pass acknowledged without its verdict on the trial.
-      .bind(passed ? "pass" : "fail", metricsJson, principal.handle, now, ...leaseParams,
-        newState, principal.handle, now, reason.slice(0, LIMITS.reasonChars)),
-    ...settleStepsStmts(db),
+      .bind(
+        passed ? "pass" : "fail",
+        vf.metrics_json,
+        p.handle,
+        now,
+        ...leaseParams,
+        newState,
+        p.handle,
+        now
+      ),
   ]);
 
   if ((done?.results ?? []).length === 0) {
-    const item = await db.prepare("SELECT * FROM verify_queue WHERE node_id = ?").bind(nodeId).first<QueueRow & {
-      lease_source_sha: string | null; lease_lane: string | null; lease_yardstick: string | null;
-    }>();
-    if (!item) return out(404, { error: "not_queued", node_id: nodeId });
+    const item = await db
+      .prepare("SELECT * FROM verify_queue WHERE submission_id = ?")
+      .bind(submissionId)
+      .first<QueueRow>();
+    if (!item) return out(404, { error: "not_queued", submission_id: submissionId });
     if (item.status !== "leased") return out(409, { error: "not_leased", status: item.status });
-    if ((item.lease_expires_at ?? "") <= now) return out(409, { error: "lease_expired", lease_expires_at: item.lease_expires_at });
-    const current = await getNodeRow(db, nodeId);
-    if (current && (current.source_sha !== item.lease_source_sha || current.lane !== item.lease_lane
-        || (current.yardstick ?? null) !== (item.lease_yardstick ?? null)
-        || (sourceClaim !== null && current.source_sha !== sourceClaim))) {
-      return out(409, { error: "subject_changed", detail: "the trial's source, lane or yardstick is not the one leased or measured" });
+    if ((item.lease_expires_at ?? "") <= now) {
+      return out(409, { error: "lease_expired", lease_expires_at: item.lease_expires_at });
     }
-    if (current && !(RESULT_WRITABLE_STATES as readonly string[]).includes(current.state ?? "unverified")) {
-      return out(409, { error: "state_locked", state: current.state, detail: "the trial was reviewed or retracted while leased; nothing was recorded" });
+    const curr = await getSubmissionRow(db, submissionId);
+    if (
+      curr &&
+      (curr.source_sha !== item.lease_source_sha ||
+        curr.artifact_ref !== item.lease_artifact_ref ||
+        (sourceClaim !== null && curr.source_sha !== sourceClaim))
+    ) {
+      return out(409, { error: "subject_changed", detail: "submission artifact changed after lease" });
+    }
+    if (curr && !(RESULT_WRITABLE_STATES as readonly string[]).includes(curr.state)) {
+      return out(409, { error: "state_locked", state: curr.state });
     }
     return out(409, { error: "stale_lease", detail: "lease token does not match the current lease" });
   }
 
-  const updated = await getNodeRow(db, nodeId);
-  return out(200, { ok: true, node_id: nodeId, result: passed ? "pass" : "fail", node: updated ? deserializeNode(updated) : null });
+  await recomputeViewFrontier(db, existing.arena, existing.hardware_profile, existing.suite);
+  const updated = await getSubmissionRow(db, submissionId);
+  return out(200, {
+    ok: true,
+    submission_id: submissionId,
+    result: passed ? "pass" : "fail",
+    submission: deserializeSubmission(updated as SubmissionRow),
+  });
 };
-

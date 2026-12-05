@@ -1,14 +1,11 @@
 /**
- * apin Flywheel Worker: research DAG, claim ledger, verification queue, dashboard API and MCP server.
- *
- * Domain modules:
- *   - types.ts / config.ts / utils.ts / auth.ts / db.ts
- *   - routes/{nodes,claims,notes,verify,admin}.ts
- *   - mcp.ts
+ * apin Flywheel v3 Worker: unified research DAG, 6 universal arenas, verifier-owned scoring,
+ * two-level elevator pitches, negative memory, Pareto frontiers, DuoDiscover yardstick fidelity,
+ * claim ledger, MCP server, and static editorial website.
  */
 
 import type { Args, AuthPrincipal, Env, ExecutionContextLike, Op } from "./types.ts";
-import { CORS_HEADERS, LIMITS, PUBLIC_READ_CACHE_SECONDS, REAL_GATE } from "./config.ts";
+import { CORS_HEADERS, LIMITS, PUBLIC_READ_CACHE_SECONDS } from "./config.ts";
 import {
   canonicalPublicCacheKey,
   getEdgeCache,
@@ -18,111 +15,92 @@ import {
 } from "./utils.ts";
 import { authenticate, consumeWrite } from "./auth.ts";
 import {
-  opDag,
-  opFrontier,
-  opGetNode,
   opGetSource,
-  opLaneChart,
-  opListNodes,
+  opGetSubmission,
+  opLeaderboard,
+  opListSubmissions,
   opOverview,
-  opPostNode,
-  opRuns,
-  opSetNodeState,
-} from "./routes/nodes.ts";
+  opPostSubmission,
+  opProgression,
+  opSetSubmissionState,
+} from "./routes/submissions.ts";
+import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
+import { opNegativeMemory, opPareto, opYardstickFidelity } from "./routes/insights.ts";
 import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
-import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
-import { opNegativeMemory, opPareto } from "./routes/insights.ts";
-import { opV3GetRun, opV3Leaderboard, opV3Overview, opV3PostRun, opV3VerifyRun } from "./routes/v3.ts";
 import {
-  opAdminDeleteNode,
+  opAdminDeleteSubmission,
   opAdminHandle,
   opAdminListKeys,
   opAdminMintKey,
   opAdminRevokeKey,
-  opAdminVerifyNode,
+  opAdminVerifySubmission,
   opHealth,
   opRegister,
 } from "./routes/admin.ts";
 import { handleMcp } from "./mcp.ts";
 
-export { LIMITS, REAL_GATE };
 export type {
-  AlignmentPoint,
   ApiKeyRow,
-  AuthPrincipal,
   AssetsBindingLike,
+  AuthPrincipal,
   CacheLike,
   ClaimRow,
   D1DatabaseLike,
   D1PreparedStatement,
   D1Result,
-  DagEdge,
   Env,
   ExecutionContextLike,
-  NodeRecord,
-  NodeRow,
+  LineageEntry,
+  NoteRow,
+  QueueRow,
+  SubmissionRecord,
+  SubmissionRow,
+  ViewStatRow,
 } from "./types.ts";
-
-// ---------------------------------------------------------------------------
-// REST router
-// ---------------------------------------------------------------------------
 
 type Access = "public" | "write" | "admin";
 
 interface Route {
   method: string;
   pattern: RegExp;
-  /** Names for the pattern's capture groups, merged into the op's args. */
   params?: string[];
   access: Access;
-  /** Max request body in bytes; absent means the route takes no body (args come from the query). */
   body?: number;
   allowEmptyBody?: boolean;
   op: Op;
 }
 
 const ROUTES: Route[] = [
+  // Public reads
   { method: "GET", pattern: /^\/api\/health$/, access: "public", op: opHealth },
-  { method: "GET", pattern: /^\/api\/dag$/, access: "public", op: opDag },
-  { method: "GET", pattern: /^\/api\/frontier$/, access: "public", op: opFrontier },
+  { method: "GET", pattern: /^\/api\/overview$/, access: "public", op: opOverview },
+  { method: "GET", pattern: /^\/api\/leaderboard$/, access: "public", op: opLeaderboard },
+  { method: "GET", pattern: /^\/api\/progression$/, access: "public", op: opProgression },
+  { method: "GET", pattern: /^\/api\/submissions$/, access: "public", op: opListSubmissions },
+  { method: "GET", pattern: /^\/api\/submissions\/([^/]+)\/source$/, params: ["id"], access: "public", op: opGetSource },
+  { method: "GET", pattern: /^\/api\/submissions\/([^/]+)$/, params: ["id"], access: "public", op: opGetSubmission },
   { method: "GET", pattern: /^\/api\/pareto$/, access: "public", op: opPareto },
   { method: "GET", pattern: /^\/api\/negative-memory$/, access: "public", op: opNegativeMemory },
-  { method: "GET", pattern: /^\/api\/overview$/, access: "public", op: opOverview },
-  { method: "GET", pattern: /^\/api\/runs$/, access: "public", op: opRuns },
-  { method: "GET", pattern: /^\/api\/lanes\/([^/]+)\/chart$/, params: ["lane"], access: "public", op: opLaneChart },
-  { method: "GET", pattern: /^\/api\/nodes$/, access: "public", op: opListNodes },
-  { method: "GET", pattern: /^\/api\/nodes\/([^/]+)\/source$/, params: ["node_id"], access: "public", op: opGetSource },
-  { method: "GET", pattern: /^\/api\/nodes\/([^/]+)$/, params: ["id"], access: "public", op: opGetNode },
+  { method: "GET", pattern: /^\/api\/yardstick-fidelity$/, access: "public", op: opYardstickFidelity },
   { method: "GET", pattern: /^\/api\/claims$/, access: "public", op: opListClaims },
-  { method: "GET", pattern: /^\/api\/search$/, access: "public", op: opSearch },
   { method: "GET", pattern: /^\/api\/notes$/, access: "public", op: opListNotes },
   { method: "GET", pattern: /^\/api\/notes\/([^/]+)$/, params: ["id"], access: "public", op: opGetNote },
+  { method: "GET", pattern: /^\/api\/search$/, access: "public", op: opSearch },
   { method: "GET", pattern: /^\/api\/verify\/queue$/, access: "public", op: opVerifyQueue },
-  { method: "GET", pattern: /^\/api\/v3\/overview$/, access: "public", op: opV3Overview },
-  { method: "GET", pattern: /^\/api\/v3\/leaderboard$/, access: "public", op: opV3Leaderboard },
-  { method: "GET", pattern: /^\/api\/v3\/runs\/([^/]+)$/, params: ["id"], access: "public", op: opV3GetRun },
+
+  // Open self-registration
   { method: "POST", pattern: /^\/api\/register$/, access: "public", body: LIMITS.registerBodyBytes, op: opRegister },
 
-  { method: "POST", pattern: /^\/api\/v3\/runs$/, access: "write", body: LIMITS.v3RunBodyBytes, op: opV3PostRun },
+  // Authenticated writes
+  { method: "POST", pattern: /^\/api\/submissions$/, access: "write", body: LIMITS.submissionBodyBytes, op: opPostSubmission },
   {
     method: "POST",
-    pattern: /^\/api\/v3\/runs\/([^/]+)\/verify$/,
-    params: ["id"],
-    access: "write",
-    body: LIMITS.v3RunBodyBytes,
-    allowEmptyBody: true,
-    op: opV3VerifyRun,
-  },
-
-  { method: "POST", pattern: /^\/api\/nodes$/, access: "write", body: LIMITS.nodeBodyBytes, op: opPostNode },
-  {
-    method: "POST",
-    pattern: /^\/api\/nodes\/([^/]+)\/state$/,
+    pattern: /^\/api\/submissions\/([^/]+)\/state$/,
     params: ["id"],
     access: "write",
     body: LIMITS.smallBodyBytes,
-    op: opSetNodeState,
+    op: opSetSubmissionState,
   },
   { method: "POST", pattern: /^\/api\/claims$/, access: "write", body: LIMITS.smallBodyBytes, op: opCreateClaim },
   {
@@ -153,12 +131,13 @@ const ROUTES: Route[] = [
   {
     method: "POST",
     pattern: /^\/api\/verify\/([^/]+)\/result$/,
-    params: ["node_id"],
+    params: ["id"],
     access: "write",
     body: LIMITS.verifyResultBodyBytes,
     op: opVerifyResult,
   },
 
+  // Maintainer routes
   { method: "GET", pattern: /^\/api\/admin\/keys$/, access: "admin", op: opAdminListKeys },
   { method: "POST", pattern: /^\/api\/admin\/keys$/, access: "admin", body: LIMITS.smallBodyBytes, op: opAdminMintKey },
   { method: "DELETE", pattern: /^\/api\/admin\/keys\/([^/]+)$/, params: ["id"], access: "admin", op: opAdminRevokeKey },
@@ -173,14 +152,20 @@ const ROUTES: Route[] = [
   },
   {
     method: "POST",
-    pattern: /^\/api\/admin\/nodes\/([^/]+)\/verify$/,
+    pattern: /^\/api\/admin\/submissions\/([^/]+)\/verify$/,
     params: ["id"],
     access: "admin",
-    body: LIMITS.smallBodyBytes,
+    body: LIMITS.verifyResultBodyBytes,
     allowEmptyBody: true,
-    op: opAdminVerifyNode,
+    op: opAdminVerifySubmission,
   },
-  { method: "DELETE", pattern: /^\/api\/admin\/nodes\/([^/]+)$/, params: ["id"], access: "admin", op: opAdminDeleteNode },
+  {
+    method: "DELETE",
+    pattern: /^\/api\/admin\/submissions\/([^/]+)$/,
+    params: ["id"],
+    access: "admin",
+    op: opAdminDeleteSubmission,
+  },
 ];
 
 function safeDecode(raw: string): string | null {
@@ -210,13 +195,13 @@ async function dispatch(
       pathArgs[(route.params as string[])[i]] = decoded;
     }
 
-    // Cheap checks first: declared body size, then auth, then the write budget, then the body.
     if (route.body !== undefined) {
       const declared = request.headers.get("Content-Length");
       if (declared !== null && Number(declared) > route.body) {
         return jsonResponse({ error: "payload_too_large", max_bytes: route.body }, 413);
       }
     }
+
     let principal: AuthPrincipal | null = null;
     if (route.access !== "public") {
       principal = await authenticate(request, env);
@@ -238,6 +223,7 @@ async function dispatch(
     } else {
       args = query;
     }
+
     const outcome = await route.op({ env, request, principal }, { ...args, ...pathArgs });
     return jsonResponse(outcome.body, outcome.status);
   }
@@ -279,11 +265,8 @@ export async function handleRequest(
     const cachedResp = new Response(resp.body, { status: resp.status, headers });
     if (edgeCache) {
       const putPromise = edgeCache.put(cacheKey, cachedResp.clone());
-      if (ctx) {
-        ctx.waitUntil(putPromise);
-      } else {
-        putPromise.catch(() => {});
-      }
+      if (ctx) ctx.waitUntil(putPromise);
+      else putPromise.catch(() => {});
     }
     return cachedResp;
   };

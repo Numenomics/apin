@@ -70,6 +70,7 @@ def test_v3_publish_payload_validation_optimum_and_pde():
         "hardware_profile": "cpu-1",
         "suite": "nonconvex_certified",
         "method": "annealed_tunneling_opt",
+        "method_summary": "Simulated annealing with mode-tunneling jumps and local L-BFGS polish.",
         "primary_score": 1.0,
         "s_exploratory": 1.0,
         "s_standard": 1.0,
@@ -85,6 +86,7 @@ def test_v3_publish_payload_validation_optimum_and_pde():
         "hardware_profile": "cpu-1",
         "suite": "highd_forward",
         "method": "low_rank_spectral_pde",
+        "method_summary": "Low-rank spectral collocation solver for separable high-D elliptic/parabolic PDEs.",
         "primary_score": 1.0,
         "s_standard": 1.0,
     }

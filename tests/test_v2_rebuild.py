@@ -263,7 +263,7 @@ def test_join_txt_root_and_flywheel_public_match():
     pub_txt = (ROOT / "flywheel" / "public" / "join.txt").read_text(encoding="utf-8")
     assert root_txt == pub_txt
     assert "UNTRUSTED DATA" in root_txt
-    assert "apin join" in root_txt
+    assert "apin v3 publish" in root_txt
 
 
 def test_verify_flywheel_deploy_canary():
@@ -271,61 +271,74 @@ def test_verify_flywheel_deploy_canary():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    gate = {"id": "v2-real-sbc-v1", "yardstick": "v2-real-sbc-v1", "required": ["blr", "eight_schools_noncentered", "gp_regr", "garch11"],
-            "lanes": ["O", "C1", "C2", "C3", "S"], "algo_lanes": ["O", "C1", "C2", "C3"],
-            "sbc_required": True, "c2_invariance_required": True}
-    models = sorted(gate["required"])
-    health_ok = {"ok": True, "real_gate": "v2-real-sbc-v1", "real_gate_required": 4, "verifier_owned_scoring": True,
-                 "v2_lanes": ["O", "C1", "C2", "C3", "S"]}
-    verdict = {"verified_speedup": 1.4, "real_gate": "v2-real-sbc-v1", "real_stan_passed": 4, "real_stan_total": 4,
-               "real_models_passed": models, "sbc_passed": 1, "invariance_passed": None}
+    health_ok = {
+        "ok": True,
+        "api_version": "v3",
+        "release_id": "v3-arena-v1",
+        "verifier_owned_scoring": True,
+        "arenas": ["posterior", "evidence", "repeated", "audit", "optimum", "pde"],
+        "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"],
+    }
+    good_sub = {
+        "id": "v3:posterior:cpu-1:core:bayessort",
+        "state": "verified",
+        "method_summary": "Cross-chain quantile sorting over short adaptive HMC chains.",
+        "primary_score": 0.88,
+        "s_standard": 0.88,
+        "cert_violations": 0,
+    }
 
-    # Stale production simulation (a v1 Worker: no v2 release, an ungated 292x A0 node)
+    # Stale v2 Worker simulation: wrong api_version, missing release_id & arenas
     def stale_fetch(url: str) -> str:
         if url.endswith("/api/health"):
-            return json.dumps({"ok": True, "real_gate": "nuts-ref-v1", "real_gate_required": 4, "lanes": ["A0"]})
-        if url.endswith("/api/frontier"):
-            return json.dumps({"frontier": {"A0": {"id": "A0:x:T1", "speedup": 292.0, "real_gate": None, "real_stan_passed": None, "real_stan_total": None}}})
+            return json.dumps({"ok": True, "real_gate": "v2-real-sbc-v1", "verifier_owned_scoring": True})
         raise RuntimeError("404")
 
-    ok, probs = mod.check_deployment("https://mock.local", gate=gate, fetcher=stale_fetch)
-    assert not ok
-    assert any("real_gate" in p for p in probs)
-    assert any("verifier_owned_scoring" in p for p in probs) and any("v2_lanes" in p for p in probs)
-    assert any("ungated frontier node" in p for p in probs)
+    ok_stale, probs_stale = mod.check_deployment("https://mock.local", fetcher=stale_fetch)
+    assert not ok_stale
+    assert any("api_version" in p for p in probs_stale)
+    assert any("release_id" in p for p in probs_stale)
 
-    def fetch_with(frontier: dict, health: dict = health_ok, chart_status: int = 200, chart_yardstick: str | None = "v2-real-sbc-v1"):
+    def fetch_with(groups: list[dict], health: dict = health_ok):
         def fetch(url: str) -> str:
             if url.endswith("/api/health"):
                 return json.dumps(health)
-            if url.endswith("/api/frontier"):
-                return json.dumps({"real_gate": "v2-real-sbc-v1", "frontier": frontier})
-            if "/chart" in url:
-                if chart_status != 200:
-                    raise RuntimeError(f"HTTP {chart_status}")
-                return json.dumps({"yardstick": chart_yardstick, "posterior_frontier": True, "points": []})
+            if "/api/leaderboard" in url:
+                return json.dumps({"groups": groups})
+            if url.endswith("/api/yardstick-fidelity"):
+                return json.dumps({"overall": {"status": "insufficient_data"}})
             if url.endswith("/join.txt"):
                 return (ROOT / "join.txt").read_text(encoding="utf-8")
             raise RuntimeError("404")
         return fetch
 
-    # Healthy deployment simulation
-    good = {"O": {"id": "O:ok:T1", **verdict}, "C2": {"id": "C2:ok:T1", **verdict, "invariance_passed": 1}}
-    ok2, probs2 = mod.check_deployment("https://mock.local", gate=gate, fetcher=fetch_with(good))
-    assert ok2, probs2
+    # Healthy v3 deployment covering all 6 arenas
+    all_arena_groups = [
+        {"arena": a, "submissions": [{**good_sub, "id": f"v3:{a}:cpu-1:core:m1"}], "negative_controls": []}
+        for a in ("posterior", "evidence", "repeated", "audit", "optimum", "pde")
+    ]
+    ok_good, probs_good = mod.check_deployment("https://mock.local", fetcher=fetch_with(all_arena_groups))
+    assert ok_good, probs_good
 
-    # A frontier node without SBC, a C2 node without invariance, a missing model or no verified score is drift.
-    for lane, bad in (("O", {"sbc_passed": 0}), ("C2", {"invariance_passed": None}),
-                      ("O", {"real_models_passed": models[:3]}), ("O", {"verified_speedup": None}),
-                      ("S", {})):
-        ok3, probs3 = mod.check_deployment("https://mock.local", gate=gate,
-                                           fetcher=fetch_with({lane: {"id": f"{lane}:x:T1", **verdict, **bad}}))
-        assert not ok3 and any("ungated frontier node" in p for p in probs3), (lane, bad)
-    ok4, probs4 = mod.check_deployment("https://mock.local", gate=gate,
-                                       fetcher=fetch_with(good, {**health_ok, "verifier_owned_scoring": False}))
-    assert not ok4 and any("verifier_owned_scoring" in p for p in probs4)
-    # A Worker deployed without migration 0007: health and an empty frontier look right, the chart does not.
-    ok5, probs5 = mod.check_deployment("https://mock.local", gate=gate, fetcher=fetch_with({}, chart_status=500))
-    assert not ok5 and any("0007" in p for p in probs5)
-    ok6, probs6 = mod.check_deployment("https://mock.local", gate=gate, fetcher=fetch_with({}, chart_yardstick=None))
-    assert not ok6 and any("yardstick" in p for p in probs6)
+    # Empty leaderboard, empty arena groups, or missing arena coverage is rejected (catches unseeded D1)
+    ok_empty, probs_empty = mod.check_deployment("https://mock.local", fetcher=fetch_with([]))
+    assert not ok_empty and any("zero groups" in p for p in probs_empty)
+    empty_six = [{"arena": a, "submissions": [], "negative_controls": []} for a in ("posterior", "evidence", "repeated", "audit", "optimum", "pde")]
+    ok_empty_six, probs_empty_six = mod.check_deployment("https://mock.local", fetcher=fetch_with(empty_six))
+    assert not ok_empty_six and any("missing verified coverage" in p for p in probs_empty_six)
+    ok_partial, probs_partial = mod.check_deployment("https://mock.local", fetcher=fetch_with(all_arena_groups[:2]))
+    assert not ok_partial and any("missing verified coverage" in p for p in probs_partial)
+
+    # Unverified leak, missing method_summary, score mismatch, unsound optimum certificate (including negative_controls)
+    for arena, bad_fields, needle in (
+        ("posterior", {"state": "claimed"}, "unverified submission leaked"),
+        ("posterior", {"method_summary": ""}, "missing method_summary"),
+        ("posterior", {"primary_score": 0.5, "s_standard": 0.0}, "score mismatch"),
+        ("optimum", {"cert_violations": 1, "primary_score": 0.5, "s_standard": 0.5}, "unsound certificate"),
+    ):
+        patched = [
+            {"arena": g["arena"], "submissions": g["submissions"], "negative_controls": [{**good_sub, **bad_fields}] if g["arena"] == arena else []}
+            for g in all_arena_groups
+        ]
+        ok_bad, probs_bad = mod.check_deployment("https://mock.local", fetcher=fetch_with(patched))
+        assert not ok_bad and any(needle in p for p in probs_bad), (arena, bad_fields, probs_bad)

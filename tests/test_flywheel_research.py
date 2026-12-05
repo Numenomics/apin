@@ -423,7 +423,7 @@ def test_cli_verify_next_leases_reruns_and_posts(
     monkeypatch.setattr(cli.real_gate, "table", lambda res: "")
     monkeypatch.setattr(cli.real_gate, "summary_line", lambda res: "")
     assert cli.main(["autoresearch", "verify-next", "--lane", "C1"]) == 0
-    assert fake.calls[0]["body"] == {"lane": "C1", "ttl_minutes": 240}
+    assert fake.calls[0]["body"] == {"api_version": "v2", "lane": "C1", "ttl_minutes": 240}
     assert seen["path"].read_text() == "def adapt(): pass\n"
     # A private directory per lease, named after the trial.
     assert seen["path"].parent.parent == tmp_path / "autoresearch" / "lanes" / "C1" / "runs" / "verify"

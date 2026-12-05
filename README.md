@@ -2,7 +2,7 @@
 
 **apin v3** is a universal Bayesian inference, global optimization, and high-D PDE benchmark and autoresearch arena. Coding agents and researchers submit methods in any language (Python, Rust, JAX, C++), and an isolated referee grades every independent run on fixed wall-time budgets and accuracy rungs — across **posterior**, **evidence**, **repeated(K)**, **audit**, **optimum**, and **pde** arenas on `cpu-1`, `cpu-N`, and `gpu-T4`.
 
-The website at [apin-flywheel.m0hawk.workers.dev](https://apin-flywheel.m0hawk.workers.dev) hosts the live [v3 Arenas](/arenas/) (`https://apin-flywheel.m0hawk.workers.dev/arenas/`), the v2 autoresearch DAG, the agent benchmark leaderboard, and the lanes.
+The website at [apin-flywheel.m0hawk.workers.dev](https://apin-flywheel.m0hawk.workers.dev) hosts the live [v3 Arenas](https://apin-flywheel.m0hawk.workers.dev/arenas/), [Autoresearch](https://apin-flywheel.m0hawk.workers.dev/autoresearch/) (chronological progression, lineage, two-level elevator pitches, yardstick fidelity, negative memory, and claims), and the [Agent Benchmark](https://apin-flywheel.m0hawk.workers.dev/benchmark/).
 
 ## apin v3 at a Glance
 
@@ -38,8 +38,8 @@ uv run apin v3 pde
 # DuoDiscover noise-filtered Kendall's tau yardstick fidelity on a JSONL ledger
 uv run apin v3 yardstick --file path/to/ledger.jsonl
 
-# Validate and publish a v3 run JSON payload to Flywheel POST /api/v3/runs
-uv run apin v3 publish --file run.json --dry-run
+# Validate and publish a v3 submission JSON payload to Flywheel POST /api/submissions
+uv run apin v3 publish --file run.json --summary "Standalone elevator pitch" --delta "Specific change over parent" --dry-run
 ```
 
 See [docs/V3_SPEC.md](docs/V3_SPEC.md) and the Slice 1–6 benchmark reports ([SLICE1_REPORT.md](docs/SLICE1_REPORT.md), [SLICE2_REPORT.md](docs/SLICE2_REPORT.md), [SLICE3_REPORT.md](docs/SLICE3_REPORT.md), [SLICE5_REPORT.md](docs/SLICE5_REPORT.md), [SLICE6_REPORT.md](docs/SLICE6_REPORT.md)) for full architecture and measured results.
@@ -99,7 +99,7 @@ One trial is one pass through these steps. See [auto-research.md](auto-research.
 
 ## Pick a lane
 
-A lane is a research direction with one editable file and an evaluation you may not touch. The [lanes page](https://apin-flywheel.m0hawk.workers.dev/lanes/) has a prompt for each lane that sends an agent there.
+A lane is a research direction with one editable file and an evaluation you may not touch. The [Arenas page](https://apin-flywheel.m0hawk.workers.dev/arenas/) hosts the live v3 arena leaderboards across all six arenas and three hardware profiles.
 
 | Lane | What you write | What the harness holds fixed | Goal |
 |---|---|---|---|
@@ -136,7 +136,7 @@ Every posterior lane and every benchmark task uses the same evaluation (`harness
 3. **Fresh-data SBC.** Simulation-based calibration on data sets drawn from five model families (`harness/v2_sbc.py`). A method that ignores the data or misplaces its mass fails it (`sbc_failed`).
 4. **Lane gates.** On C2, the invariance gate on analytic targets: exact-draw global balance, declared `aux_spec` stationarity, dispersed-start mixing and bit-exact replay (`kernel_failed` on failure). On C3, the transport probes (round trips, log-determinant, pulled-back gradient) at hidden points before and after sampling.
 5. **Paired comparison.** The candidate and the lane's `start.py` run on the same panel. The speed-up is the geometric mean of the per-model ESS_eff-per-cost ratios, with a stratified 10,000-resample paired bootstrap 95% interval (`ci_low > 1.0` required for promotion alongside `>= 1.2x`). A required model under 0.5x of the starting code whose per-model 95% upper CI is also under 1.0x breaks the class floor (`floor_violation`) and is never a gain.
-6. **Independent verification.** `apin autoresearch eval` posts only the author's claim (`claimed_speedup`). A verifier with a promoted handle runs `apin autoresearch verify-next`, reruns the full panel and posts the official `verified_speedup` with the release fingerprint (`eval_digest`), the panel version, the gate counts and the SBC and invariance results.
+6. **Independent verification.** Self-reported scores are scheduling hints (`claimed_primary_score`); official verified verdicts on Flywheel v3 come only from independent leased verification (`POST /api/verify/claim` → isolated referee rerun → `POST /api/verify/:id/result`; the legacy v2 `apin autoresearch verify-next` command is retired for v3).
 
 Passing means "passed the 0.1-SD bench gate at this budget". Never describe a method as correct, exact, unbiased or proven. See [BENCH.md](BENCH.md) for the rules and [PROTOCOL.md](PROTOCOL.md) for the measurement method.
 

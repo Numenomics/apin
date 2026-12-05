@@ -133,9 +133,9 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
 
     if not offline:
         try:
-            health = flywheel._request_json("GET", "/api/health", url=url, token="", timeout=5.0)
-            gate_id = (health or {}).get("real_gate") if isinstance(health, dict) else None
-            add("flywheel_health", bool(health), f"reachable ({url}), gate={gate_id or 'unknown'}", severity="warn")
+            health = flywheel.get_health(url=url, timeout=5.0)
+            rel_id = (health or {}).get("release_id") or (health or {}).get("real_gate") if isinstance(health, dict) else None
+            add("flywheel_health", bool(health), f"reachable ({url}), release={rel_id or 'unknown'}", severity="warn")
         except Exception as exc:
             add("flywheel_health", False, f"unreachable ({url}): {exc}", severity="warn")
 

@@ -37,18 +37,13 @@ def test_the_shipped_gate_file_loads_and_matches_the_owner_decision():
 
 
 def test_the_flywheel_worker_names_the_same_release():
-    """REAL_GATE in flywheel/src/config.ts (re-exported by index.ts) must equal autoresearch/real_gate.json."""
-    gate = real_gate.load()
-    fw_src = Path(__file__).resolve().parents[1] / "flywheel" / "src"
-    cfg = fw_src / "config.ts"
-    src = (cfg if cfg.is_file() else fw_src / "index.ts").read_text(encoding="utf-8")
-    block = src[src.index("export const REAL_GATE"):]
-    block = block[: block.index("as const")]
-    assert f'id: "{gate["id"]}"' in block and f'yardstick: "{gate["yardstick"]}"' in block
-    assert f"required: {len(gate['required'])}," in block
-    assert "requiredModels: [" + ", ".join(f'"{m}"' for m in gate["required"]) + "]" in block
-    assert "algoLanes: [" + ", ".join(f'"{m}"' for m in gate["algo_lanes"]) + "]" in block
-    assert "allLanes: [" + ", ".join(f'"{m}"' for m in gate["lanes"]) + "]" in block
+    """V3_RELEASE_ID, ARENAS, and PROFILES in flywheel/src/config.ts match the v3 release spec."""
+    fw_cfg = (Path(__file__).resolve().parents[1] / "flywheel" / "src" / "config.ts").read_text(encoding="utf-8")
+    assert 'export const V3_RELEASE_ID = "v3-arena-v1"' in fw_cfg
+    for arena in ("posterior", "evidence", "repeated", "audit", "optimum", "pde"):
+        assert f'"{arena}"' in fw_cfg
+    for profile in ("cpu-1", "cpu-N", "gpu-T4"):
+        assert f'"{profile}"' in fw_cfg
 
 
 @pytest.mark.parametrize("bad", [

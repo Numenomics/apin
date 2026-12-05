@@ -1266,3 +1266,196 @@ table.data .sub {
     scroll-behavior: auto !important;
   }
 }
+
+
+/* ---------- v3 elevator pitches, lineage, badges & exclusions ---------- */
+
+.pitch-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--rule-2);
+  border-left: 3px solid var(--ink);
+  border-radius: var(--r);
+  background: var(--panel);
+}
+
+.pitch-block {
+  display: grid;
+  gap: 3px;
+}
+
+.pitch-label {
+  font-family: var(--sans);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.pitch-text {
+  font-size: 0.98rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.pitch-inline {
+  font-family: var(--serif);
+  font-size: 0.88rem;
+  line-height: 1.35;
+  color: var(--ink-2);
+  max-width: 58ch;
+  white-space: normal;
+}
+
+.badge-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid var(--rule-2);
+  border-radius: var(--r);
+  background: var(--sunk);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  line-height: 1.45;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.pill.good {
+  border-color: color-mix(in srgb, var(--good-mark) 45%, var(--rule));
+  color: var(--good);
+  background: color-mix(in srgb, var(--good-mark) 8%, var(--panel));
+}
+
+.pill.warn {
+  border-color: color-mix(in srgb, var(--warn-mark) 45%, var(--rule));
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn-mark) 8%, var(--panel));
+}
+
+.pill.bad {
+  border-color: color-mix(in srgb, var(--bad-mark) 45%, var(--rule));
+  color: var(--bad);
+  background: color-mix(in srgb, var(--bad-mark) 8%, var(--panel));
+}
+
+.exclusion-note {
+  padding: 10px 14px;
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--warn-mark);
+  border-radius: var(--r);
+  background: var(--panel);
+  font-family: var(--sans);
+  font-size: 0.86rem;
+  color: var(--ink-2);
+}
+
+.lineage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-left: 2px solid var(--rule-2);
+  display: grid;
+  gap: 10px;
+}
+
+.lineage-item {
+  position: relative;
+  padding-left: 16px;
+  display: grid;
+  gap: 2px;
+}
+
+.lineage-item::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 7px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--paper);
+  border: 2px solid var(--ink-3);
+}
+
+.lineage-item.is-current::before {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.lineage-item button {
+  appearance: none;
+  border: 0;
+  background: none;
+  padding: 0;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.lineage-item button:hover {
+  text-decoration: underline;
+}
+
+.lineage-meta {
+  font-family: var(--sans);
+  font-size: 0.78rem;
+  color: var(--ink-3);
+}
+
+.lineage-delta {
+  font-size: 0.88rem;
+  color: var(--ink-2);
+}
+
+.controls-band {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--rule-2);
+}
+
+.controls-band h3 {
+  font-family: var(--sans);
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  margin-bottom: 10px;
+}
+
+.suite-group {
+  margin-bottom: 28px;
+}
+
+.suite-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+}
+
+.suite-group-head h3 {
+  font-size: 1.18rem;
+}
+
+.drawer-section {
+  display: grid;
+  gap: 8px;
+}

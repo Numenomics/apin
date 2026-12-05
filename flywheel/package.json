@@ -1,11 +1,11 @@
 {
   "name": "apin-flywheel",
-  "version": "0.1.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "Lightweight self-hosted Cloudflare Workers + D1 research DAG, claim ledger, dashboard, and MCP server for apin.",
+  "description": "Self-hosted Cloudflare Workers + D1 apin v3 research DAG, universal arena leaderboards, verification queue, and MCP server.",
   "scripts": {
-    "test": "node --test tests/core.test.mjs tests/registration.test.mjs tests/trials.test.mjs tests/notes_mcp.test.mjs tests/verify.test.mjs tests/reads.test.mjs tests/reviews.test.mjs tests/v2_frontier.test.mjs tests/insights.test.mjs tests/v3_arenas.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/submissions.test.mjs tests/verify_and_insights.test.mjs",
     "test:scale": "node --test tests/scale.test.mjs",
     "typecheck": "tsc --noEmit",
     "dev": "wrangler dev",

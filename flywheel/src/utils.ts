@@ -1,25 +1,17 @@
-// Pure helpers, validation utilities and JSON request/response formatting.
+// Pure helpers, validation utilities, edge-cache canonicalization, and JSON I/O.
 
 import type { Args, CacheLike, D1Result, Env, EnvNumber, Outcome } from "./types.ts";
-import { CORS_HEADERS, ID_RE, ID_RULE, LANE_RE, LANE_RULE } from "./config.ts";
+import { CORS_HEADERS, ID_RULE, SIMPLE_ID_RE } from "./config.ts";
 
-/** 400 for the first present field that is not a safe identifier (lane fields use the lane rule). */
-export function badIdentifier(args: Args, idFields: string[], laneFields: string[] = []): Outcome | null {
-  for (const f of laneFields) {
-    const v = toNullableString(args[f]);
-    if (v !== null && !LANE_RE.test(v)) return out(400, { error: "invalid_identifier", field: f, rule: LANE_RULE });
-  }
+export function badIdentifier(args: Args, idFields: string[]): Outcome | null {
   for (const f of idFields) {
     const v = toNullableString(args[f]);
-    if (v !== null && !ID_RE.test(v)) return out(400, { error: "invalid_identifier", field: f, rule: ID_RULE });
+    if (v !== null && !SIMPLE_ID_RE.test(v)) {
+      return out(400, { error: "invalid_identifier", field: f, rule: ID_RULE });
+    }
   }
   return null;
 }
-
-
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
 
 export function jsonResponse(
   body: unknown,
@@ -60,10 +52,6 @@ export function getEdgeCache(env: Env): CacheLike | null {
   return globalCaches?.default ?? null;
 }
 
-/**
- * The effective query arguments: one value per name, the last occurrence winning. The
- * router and the cache key both use this, so a repeated parameter cannot make them disagree.
- */
 export function queryArgs(url: URL): Record<string, string> {
   return Object.fromEntries(url.searchParams.entries());
 }
@@ -82,34 +70,49 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
   const { origin, pathname } = url;
   const key = (qs: string) => new Request(`${origin}${pathname}${qs}`, { method: "GET" });
   if (pathname === "/api/health") return key("");
-  if (pathname === "/api/frontier") return key(canonicalQuery(query, ["lane"]));
-  if (pathname === "/api/pareto") return key(canonicalQuery(query, ["lane"]));
+  if (pathname === "/api/overview") return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "provenance"]));
+  if (pathname === "/api/leaderboard") {
+    return key(
+      canonicalQuery(query, [
+        "arena", "profile", "hardware_profile", "suite", "access", "access_contract",
+        "output", "output_contract", "workload", "role", "certified", "harlequin_id",
+        "provenance", "latest_per_family", "limit",
+      ])
+    );
+  }
+  if (pathname === "/api/progression") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "after", "limit"]));
+  }
+  if (pathname === "/api/submissions") {
+    return key(
+      canonicalQuery(query, [
+        "arena", "profile", "hardware_profile", "suite", "method_family", "role",
+        "state", "author", "harlequin_id", "step", "q", "limit", "offset",
+      ])
+    );
+  }
+  if (pathname.startsWith("/api/submissions/") && pathname.length > "/api/submissions/".length) {
+    return key("");
+  }
+  if (pathname === "/api/pareto") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "access_contract"]));
+  }
   if (pathname === "/api/negative-memory") {
-    return key(canonicalQuery(query, ["lane", "failure_mode", "limit", "offset"]));
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "failure_mode", "limit", "offset"]));
   }
-  if (pathname === "/api/dag") return key(canonicalQuery(query, ["lane"]));
-  if (pathname === "/api/claims") return key(canonicalQuery(query, ["lane"]));
-  if (pathname === "/api/overview") return key("");
-  if (pathname === "/api/runs") return key(canonicalQuery(query, ["lane", "limit", "offset"]));
-  if (pathname === "/api/nodes") {
-    return key(canonicalQuery(query, [
-      "lane", "run_id", "decision", "verified", "state", "model", "outcome", "stan", "step", "q", "limit", "offset",
-    ]));
+  if (pathname === "/api/yardstick-fidelity") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite"]));
   }
-  if (/^\/api\/lanes\/[^/]+\/chart$/.test(pathname)) return key(canonicalQuery(query, ["after", "limit"]));
-  if (pathname.startsWith("/api/nodes/") && pathname.length > "/api/nodes/".length) return key("");
-  if (pathname === "/api/search") {
-    return key(canonicalQuery(query, ["q", "lane", "kind", "limit", "offset"]));
+  if (pathname === "/api/claims") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite"]));
   }
   if (pathname === "/api/notes") {
-    return key(canonicalQuery(query, ["lane", "kind", "state", "author", "limit", "offset"]));
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "kind", "state", "author", "limit", "offset"]));
   }
   if (pathname.startsWith("/api/notes/") && pathname.length > "/api/notes/".length) return key("");
-  if (pathname === "/api/v3/overview") return key(canonicalQuery(query, ["provenance", "suite"]));
-  if (pathname === "/api/v3/leaderboard") {
-    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "provenance", "limit"]));
+  if (pathname === "/api/search") {
+    return key(canonicalQuery(query, ["q", "arena", "profile", "hardware_profile", "kind", "limit", "offset"]));
   }
-  if (pathname.startsWith("/api/v3/runs/") && pathname.length > "/api/v3/runs/".length) return key("");
   return null;
 }
 
@@ -136,7 +139,7 @@ export async function sha256Hex(input: string | Uint8Array<ArrayBuffer>): Promis
   return bytesToHex(new Uint8Array(digest));
 }
 
-export function randomToken(prefix: string, bytes = 30): string {
+export function randomToken(prefix: string, bytes = 24): string {
   const buf = new Uint8Array(bytes);
   crypto.getRandomValues(buf);
   return `${prefix}${bytesToHex(buf)}`;
@@ -163,7 +166,7 @@ export function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T
 }
 
 export function toFiniteNumber(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
 }
@@ -181,6 +184,13 @@ export function toNullableString(value: unknown): string | null {
 
 export function toBool(value: unknown): boolean {
   return value === true || value === 1 || value === "1" || value === "true";
+}
+
+export function toNullableBoolInt(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (value === true || value === 1 || value === "1" || value === "true") return 1;
+  if (value === false || value === 0 || value === "0" || value === "false") return 0;
+  return null;
 }
 
 export function serializeJsonField(value: unknown): string | null {
@@ -207,14 +217,18 @@ export function clampOffset(raw: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, OFFSET_MAX) : 0;
 }
 
-/** The next page's offset, or null when this is the last page or the next one is past the cap. */
-export function nextOffset(offset: number, limit: number, returned: number, total: number | null, cap = OFFSET_MAX): number | null {
+export function nextOffset(
+  offset: number,
+  limit: number,
+  returned: number,
+  total: number | null,
+  cap = OFFSET_MAX
+): number | null {
   const next = offset + limit;
   if (returned < limit || next > cap) return null;
   return total !== null && next >= total ? null : next;
 }
 
-/** Returns the first field whose string value exceeds its cap, or null. */
 export function tooLongField(args: Args, caps: Record<string, number>): { field: string; max: number } | null {
   for (const [field, max] of Object.entries(caps)) {
     const val = args[field];
@@ -230,7 +244,6 @@ export function placeholders(n: number): string {
 export function changesOf(res: D1Result): number {
   return Number((res.meta as { changes?: number } | undefined)?.changes ?? 0);
 }
-
 
 export type BodyResult = { ok: true; value: Args } | { ok: false; outcome: Outcome };
 
@@ -274,4 +287,3 @@ export async function readJsonBody(request: Request, maxBytes: number, allowEmpt
   }
   return { ok: false, outcome: out(400, { error: "invalid_json" }) };
 }
-
