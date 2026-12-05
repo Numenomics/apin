@@ -12,7 +12,7 @@ import {
   toFiniteNumber,
   toNullableString,
 } from "../utils.ts";
-import { deserializeNode, sqlIn } from "../db.ts";
+import { deserializeNode, sqlIn, sqlStepEligible } from "../db.ts";
 
 export type FailureMode =
   | "invariance_failed"
@@ -23,7 +23,12 @@ export type FailureMode =
   | "retracted"
   | "discarded";
 
-const FAILED_DECISIONS = ["discard", "fail", "crash", "error", "reject"] as const;
+const FAILED_EXACT_DECISIONS = ["fail", "crash", "error", "reject"] as const;
+
+interface NodeWithVerifierRow extends NodeRow {
+  vq_result?: string | null;
+  vq_result_json?: string | null;
+}
 
 export interface NegativeMemoryEntry {
   node_id: string;
@@ -54,7 +59,7 @@ function extractWorstModelRatio(metrics: Record<string, unknown> | null): number
   if (!metrics) return null;
   const direct = toFiniteNumber(metrics.worst_model_ratio ?? metrics.min_model_ratio);
   if (direct !== null && direct > 0) return direct;
-  const byModel = metrics.by_model_ratio ?? metrics.model_ratios ?? metrics.by_model;
+  const byModel = metrics.per_model_ratio ?? metrics.by_model_ratio ?? metrics.model_ratios ?? metrics.by_model;
   if (byModel && typeof byModel === "object" && !Array.isArray(byModel)) {
     let minVal: number | null = null;
     for (const v of Object.values(byModel as Record<string, unknown>)) {
@@ -71,25 +76,44 @@ function extractWorstModelRatio(metrics: Record<string, unknown> | null): number
   return null;
 }
 
-function extractReason(metrics: Record<string, unknown> | null, stateReason: string | null): string | null {
-  const mReason = metrics ? toNullableString(metrics.reason ?? metrics.failure_reason ?? metrics.outcome_reason) : null;
-  return mReason ?? stateReason ?? null;
+function extractWallSpeedup(metrics: Record<string, unknown> | null): number | null {
+  if (!metrics) return null;
+  const ws = toFiniteNumber(metrics.wall_speedup);
+  return ws !== null && ws > 0 ? ws : null;
 }
 
-function classifyFailure(node: NodeRecord): { mode: FailureMode; tripped: string[]; reason: string | null } {
-  const metrics = node.metrics;
-  const reason = extractReason(metrics, node.state_reason);
-  const tripped: string[] = [];
+function extractReason(
+  verifierMetrics: Record<string, unknown> | null,
+  authorMetrics: Record<string, unknown> | null,
+  stateReason: string | null
+): string | null {
+  const vReason = verifierMetrics
+    ? toNullableString(verifierMetrics.reason ?? verifierMetrics.failure_reason ?? verifierMetrics.outcome_reason)
+    : null;
+  if (vReason) return vReason;
+  if (stateReason) return stateReason;
+  const aReason = authorMetrics
+    ? toNullableString(authorMetrics.reason ?? authorMetrics.failure_reason ?? authorMetrics.outcome_reason)
+    : null;
+  return aReason ?? null;
+}
 
-  if (metrics) {
-    const explicit = metrics.tripped_models ?? metrics.failed_models;
-    if (Array.isArray(explicit)) {
-      for (const item of explicit) {
-        if (typeof item === "string" && item.trim()) tripped.push(item.trim());
-      }
-    }
-    const single = toNullableString(metrics.tripped_model ?? metrics.failed_model);
-    if (single && !tripped.includes(single)) tripped.push(single);
+function collectTrippedModels(
+  node: NodeRecord,
+  verifierMetrics: Record<string, unknown> | null,
+  authorMetrics: Record<string, unknown> | null
+): string[] {
+  const tripped: string[] = [];
+  const add = (m: unknown) => {
+    if (typeof m === "string" && m.trim() && !tripped.includes(m.trim())) tripped.push(m.trim());
+  };
+
+  for (const src of [verifierMetrics, authorMetrics]) {
+    if (!src) continue;
+    const explicit = src.tripped_models ?? src.failed_models;
+    if (Array.isArray(explicit)) explicit.forEach(add);
+    add(src.tripped_model ?? src.failed_model);
+    if (tripped.length > 0) break;
   }
 
   if (
@@ -102,13 +126,37 @@ function classifyFailure(node: NodeRecord): { mode: FailureMode; tripped: string
   ) {
     const passedSet = new Set(node.real_models_passed);
     for (const m of REAL_GATE.requiredModels) {
-      if (!passedSet.has(m)) tripped.push(m);
+      if (!passedSet.has(m)) add(m);
     }
   }
 
-  const reasonLower = (reason ?? "").toLowerCase();
-  const outcomeLower = String(metrics?.outcome ?? "").toLowerCase();
+  if (tripped.length === 0) {
+    const src = verifierMetrics ?? authorMetrics;
+    const byModel = src?.per_model_ratio ?? src?.by_model_ratio ?? src?.by_model;
+    if (byModel && typeof byModel === "object" && !Array.isArray(byModel)) {
+      for (const [m, v] of Object.entries(byModel as Record<string, unknown>)) {
+        const n = typeof v === "number" ? toFiniteNumber(v) : null;
+        if (n !== null && n > 0 && n < 0.5) add(m);
+      }
+    }
+  }
+  return tripped;
+}
 
+function classifyFailure(
+  node: NodeRecord,
+  verifierMetrics: Record<string, unknown> | null
+): { mode: FailureMode; tripped: string[]; reason: string | null } {
+  const authorMetrics = node.metrics;
+  const primary = verifierMetrics ?? authorMetrics;
+  const reason = extractReason(verifierMetrics, authorMetrics, node.state_reason);
+  const tripped = collectTrippedModels(node, verifierMetrics, authorMetrics);
+
+  const reasonLower = (reason ?? "").toLowerCase();
+  const outcomeLower = String(primary?.outcome ?? authorMetrics?.outcome ?? "").toLowerCase();
+  const decisionLower = String(node.decision ?? "").toLowerCase();
+
+  // 1. Independent verifier verdict columns take precedence when present.
   if (node.invariance_passed === 0) {
     return { mode: "invariance_failed", tripped, reason };
   }
@@ -116,7 +164,9 @@ function classifyFailure(node: NodeRecord): { mode: FailureMode; tripped: string
     return { mode: "sbc_failed", tripped, reason };
   }
   if (
-    metrics?.class_floor_broken === true ||
+    primary?.class_floor_broken === true ||
+    primary?.floor_violated === true ||
+    outcomeLower === "floor_violation" ||
     outcomeLower.includes("class_floor") ||
     reasonLower.includes("class floor") ||
     reasonLower.includes("class_floor")
@@ -128,6 +178,21 @@ function classifyFailure(node: NodeRecord): { mode: FailureMode; tripped: string
     node.real_stan_total > 0 &&
     node.real_stan_passed !== null &&
     node.real_stan_passed < node.real_stan_total
+  ) {
+    return { mode: "real_gate_failed", tripped, reason };
+  }
+
+  // 2. Fallback to trial outcome / decision before independent review (actual trial_payload() records).
+  if (outcomeLower === "kernel_failed" || primary?.invariance_passed === false) {
+    return { mode: "invariance_failed", tripped, reason };
+  }
+  if (outcomeLower === "sbc_failed" || primary?.sbc_passed === false) {
+    return { mode: "sbc_failed", tripped, reason };
+  }
+  if (
+    outcomeLower === "failed_bias" ||
+    outcomeLower === "unproven" ||
+    decisionLower === "discard_gate"
   ) {
     return { mode: "real_gate_failed", tripped, reason };
   }
@@ -143,9 +208,9 @@ function classifyFailure(node: NodeRecord): { mode: FailureMode; tripped: string
 /**
  * GET /api/negative-memory
  *
- * Structured cross-lane negative memory automatically derived from failed/discarded/disputed/
- * retracted trials, failed verifier gates (invariance, SBC, real-posterior gate, class floor)
- * and refuted hypothesis notes. Reads are bounded to LIMITS.searchWindow rows.
+ * Structured cross-lane negative memory derived from failed/discarded/disputed/retracted trials
+ * (including `discard_gate`, `discard_invalid`, `discard_no_gain`, `discard_error`), failed
+ * verifier gates, and refuted hypothesis notes. Reads are bounded to LIMITS.searchWindow rows.
  */
 export const opNegativeMemory: Op = async (ctx, args) => {
   const bad = badIdentifier(args, [], ["lane"]);
@@ -157,27 +222,30 @@ export const opNegativeMemory: Op = async (ctx, args) => {
   const offset = clampOffset(args.offset);
   const window = LIMITS.searchWindow;
 
-  const laneSql = lane ? "lane = ? AND " : "";
+  const laneSql = lane ? "n.lane = ? AND " : "";
   const laneParams = lane ? [lane] : [];
 
   const failureWhere = `(
-    decision IN ${sqlIn(FAILED_DECISIONS)}
-    OR state IN ${sqlIn(FRONTIER_EXCLUDED_STATES)}
-    OR sbc_passed = 0
-    OR invariance_passed = 0
-    OR (real_stan_total IS NOT NULL AND real_stan_total > 0 AND real_stan_passed IS NOT NULL AND real_stan_passed < real_stan_total)
+    n.decision LIKE 'discard%'
+    OR n.decision IN ${sqlIn(FAILED_EXACT_DECISIONS)}
+    OR n.state IN ${sqlIn(FRONTIER_EXCLUDED_STATES)}
+    OR n.sbc_passed = 0
+    OR n.invariance_passed = 0
+    OR (n.real_stan_total IS NOT NULL AND n.real_stan_total > 0 AND n.real_stan_passed IS NOT NULL AND n.real_stan_passed < n.real_stan_total)
   )`;
 
   const [nodeRes, noteRes] = await Promise.all([
     db
       .prepare(
-        `SELECT * FROM nodes
+        `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json
+         FROM nodes AS n
+         LEFT JOIN verify_queue AS q ON q.node_id = n.id AND q.status = 'done'
          WHERE ${laneSql}${failureWhere}
-         ORDER BY created_at DESC, id DESC
+         ORDER BY n.created_at DESC, n.id DESC
          LIMIT ?`
       )
       .bind(...laneParams, window)
-      .all<NodeRow>(),
+      .all<NodeWithVerifierRow>(),
     db
       .prepare(
         `SELECT * FROM notes
@@ -194,7 +262,8 @@ export const opNegativeMemory: Op = async (ctx, args) => {
 
   for (const row of nodeRes.results ?? []) {
     const node = deserializeNode(row);
-    const { mode, tripped, reason } = classifyFailure(node);
+    const verifierMetrics = parseJsonSafe<Record<string, unknown> | null>(row.vq_result_json, null);
+    const { mode, tripped, reason } = classifyFailure(node, verifierMetrics);
     summaryByMode[mode] = (summaryByMode[mode] ?? 0) + 1;
     if (modeFilter && mode !== modeFilter) continue;
     allEntries.push({
@@ -214,7 +283,7 @@ export const opNegativeMemory: Op = async (ctx, args) => {
         real_stan_total: node.real_stan_total,
         sbc_passed: node.sbc_passed === null ? null : Boolean(node.sbc_passed),
         invariance_passed: node.invariance_passed === null ? null : Boolean(node.invariance_passed),
-        worst_model_ratio: extractWorstModelRatio(node.metrics),
+        worst_model_ratio: extractWorstModelRatio(verifierMetrics ?? node.metrics),
         reason,
       },
       state: node.state,
@@ -269,15 +338,6 @@ export interface ParetoPoint {
   created_at: string;
 }
 
-function wallSpeedupOf(node: NodeRecord): number | null {
-  const fromMetrics = node.metrics ? toFiniteNumber(node.metrics.wall_speedup) : null;
-  if (fromMetrics !== null && fromMetrics > 0) return fromMetrics;
-  if (node.overhead_ratio !== null && node.overhead_ratio > 0) {
-    return 1 / node.overhead_ratio;
-  }
-  return null;
-}
-
 /**
  * True iff `a` Pareto-dominates `b`: for every objective present on `b`, `a` has a value >= `b`,
  * and `a` is strictly greater on at least one objective.
@@ -325,8 +385,11 @@ export function computeParetoFrontier(points: ParetoPoint[]): {
 /**
  * GET /api/pareto
  *
- * Multi-objective Pareto frontier over verified passing trials on the active release
- * (objectives: verified_speedup, verified_ci_low, worst_model_ratio, wall_speedup).
+ * Multi-objective Pareto frontier over gate-eligible verified passing trials on the active release.
+ * Shares `sqlStepEligible("n.")` with the frontier so incomplete/failing verdicts (missing models,
+ * missing eval_digest/panel_version, failed SBC/invariance, or verified_ci_low <= 1.0) are excluded.
+ * Secondary objectives (`worst_model_ratio`, `wall_speedup`) are read strictly from verifier-owned
+ * `verify_queue.result_json`, never from author-submitted `nodes.metrics_json`.
  */
 export const opPareto: Op = async (ctx, args) => {
   const bad = badIdentifier(args, [], ["lane"]);
@@ -336,23 +399,20 @@ export const opPareto: Op = async (ctx, args) => {
   const lanes = lane ? [lane] : [...REAL_GATE.algoLanes];
   const window = LIMITS.searchWindow;
 
-  const laneSql = lane ? "lane = ? AND " : `lane IN ${sqlIn(REAL_GATE.algoLanes)} AND `;
-  const params: unknown[] = lane ? [lane, REAL_GATE.yardstick, window] : [REAL_GATE.yardstick, window];
+  const laneSql = lane ? "n.lane = ? AND " : "";
+  const params: unknown[] = lane ? [lane, window] : [window];
 
   const res = await db
     .prepare(
-      `SELECT * FROM nodes
-       WHERE ${laneSql}yardstick = ?
-         AND state NOT IN ${sqlIn(FRONTIER_EXCLUDED_STATES)}
-         AND (verified = 1 OR state = 'replicated')
-         AND verified_speedup IS NOT NULL AND verified_speedup > 0
-         AND (sbc_passed IS NULL OR sbc_passed = 1)
-         AND (lane <> 'C2' OR invariance_passed IS NULL OR invariance_passed = 1)
-       ORDER BY verified_speedup DESC, created_at DESC, id DESC
+      `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json
+       FROM nodes AS n
+       LEFT JOIN verify_queue AS q ON q.node_id = n.id AND q.status = 'done' AND q.result = 'pass'
+       WHERE ${laneSql}${sqlStepEligible("n.")}
+       ORDER BY n.verified_speedup DESC, n.created_at DESC, n.id DESC
        LIMIT ?`
     )
     .bind(...params)
-    .all<NodeRow>();
+    .all<NodeWithVerifierRow>();
 
   const byLane = new Map<string, ParetoPoint[]>();
   for (const l of lanes) byLane.set(l, []);
@@ -360,6 +420,8 @@ export const opPareto: Op = async (ctx, args) => {
   for (const row of res.results ?? []) {
     const node = deserializeNode(row);
     if (node.verified_speedup === null) continue;
+    // Read secondary objectives strictly from verifier-owned verify_queue.result_json
+    const verifierMetrics = parseJsonSafe<Record<string, unknown> | null>(row.vq_result_json, null);
     const pt: ParetoPoint = {
       node_id: node.id,
       lane: node.lane,
@@ -370,8 +432,8 @@ export const opPareto: Op = async (ctx, args) => {
       frontier_step: node.frontier_step,
       verified_speedup: node.verified_speedup,
       verified_ci_low: node.verified_ci_low,
-      worst_model_ratio: extractWorstModelRatio(node.metrics),
-      wall_speedup: wallSpeedupOf(node),
+      worst_model_ratio: extractWorstModelRatio(verifierMetrics),
+      wall_speedup: extractWallSpeedup(verifierMetrics),
       sbc_passed: node.sbc_passed === null ? null : Boolean(node.sbc_passed),
       invariance_passed: node.invariance_passed === null ? null : Boolean(node.invariance_passed),
       created_at: node.created_at,
@@ -392,6 +454,7 @@ export const opPareto: Op = async (ctx, args) => {
 
   return out(200, {
     release: REAL_GATE.id,
+    ci_low_threshold: 1.0,
     objectives: ["verified_speedup", "verified_ci_low", "worst_model_ratio", "wall_speedup"],
     lanes: outLanes,
   });

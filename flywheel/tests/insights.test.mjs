@@ -4,14 +4,16 @@ import {
   ADMIN,
   GATE_PASS,
   Y,
+  bearer,
   makeEnv,
+  registerToken,
   reqJson,
   trial,
   verifiedTrial,
 } from "./helpers.mjs";
 
 describe("structured negative memory and multi-objective Pareto frontier", () => {
-  it("GET /api/negative-memory classifies invariance, SBC, real-gate, class-floor and refuted-hypothesis failures", async () => {
+  it("GET /api/negative-memory captures discard_gate/discard_invalid/discard_no_gain author posts and verifier failures", async () => {
     const { env } = makeEnv({ apiKey: "root-admin-secret" });
 
     // 1. Passing trial (should NOT appear in negative memory)
@@ -28,7 +30,7 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(res.status, 201);
 
-    // 2. Invariance failure on C2
+    // 2. Verifier-confirmed invariance failure on C2
     res = await reqJson(
       env,
       "POST",
@@ -37,7 +39,7 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
         ...trial("C2:r1:inv_fail", {
           title: "Broken nonreversible momentum flip",
           hypothesis: "Skip detailed-balance momentum reversal on boundary.",
-          decision: "discard",
+          decision: "discard_gate",
           codex_refs: ["mams-microcanonical"],
           metrics: { reason: "exact-draw global balance failed on banana", tripped_model: "banana" },
         }),
@@ -52,50 +54,70 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(res.status, 201);
 
-    // 3. Real-posterior gate failure with missing models inferred automatically
+    // 3. Author-posted discard_gate (before independent review, as `apin autoresearch eval` posts it)
+    const authorTok = await registerToken(env, "alice");
     res = await reqJson(
       env,
       "POST",
       "/api/nodes",
       {
-        ...trial("C1:r1:gate_fail", {
-          title: "Aggressive shrinkage window",
-          decision: "discard",
-          metrics: { reason: "0.1-SD gate missed on garch11 and gp_regr" },
-        }),
-        sbc_passed: true,
-        real_gate: GATE_PASS.real_gate,
-        real_stan_passed: 3,
-        real_stan_total: 5,
-        real_models_passed: ["blr", "eight_schools_noncentered", "low_dim_gauss_mix"],
+        id: "C1:r1:author_gate_fail",
+        lane: "C1",
+        run_id: "r1",
+        trial_id: "author_gate_fail",
+        title: "Aggressive shrinkage window",
+        decision: "discard_gate",
+        yardstick: Y,
+        metrics: { outcome: "failed_bias", reason: "0.1-SD gate missed on garch11", failed_model: "garch11" },
       },
-      ADMIN
+      bearer(authorTok)
     );
     assert.equal(res.status, 201);
 
-    // 4. Class-floor failure on O
+    // 4. Author-posted discard_invalid without outcome
     res = await reqJson(
       env,
       "POST",
       "/api/nodes",
       {
-        ...trial("O:r1:floor_fail", {
-          title: "Unregularized dense Hessian",
-          decision: "discard",
-          metrics: {
-            outcome: "class_floor",
-            class_floor_broken: true,
-            worst_model_ratio: 0.31,
-            tripped_model: "eight_schools_noncentered",
-            reason: "class floor broken on eight_schools_noncentered (0.31x)",
-          },
-        }),
+        id: "O:r1:author_invalid",
+        lane: "O",
+        run_id: "r1",
+        trial_id: "author_invalid",
+        title: "NaN step size crash",
+        decision: "discard_invalid",
+        yardstick: Y,
+        metrics: { reason: "NaN in leapfrog" },
       },
-      ADMIN
+      bearer(authorTok)
     );
     assert.equal(res.status, 201);
 
-    // 5. Refuted hypothesis note on C2
+    // 5. Author-posted discard_no_gain with floor_violation
+    res = await reqJson(
+      env,
+      "POST",
+      "/api/nodes",
+      {
+        id: "O:r1:floor_fail",
+        lane: "O",
+        run_id: "r1",
+        trial_id: "floor_fail",
+        title: "Unregularized dense Hessian",
+        decision: "discard_no_gain",
+        yardstick: Y,
+        metrics: {
+          outcome: "floor_violation",
+          floor_violated: true,
+          by_model: { blr: 1.9, eight_schools_noncentered: 0.31 },
+          reason: "class floor broken on eight_schools_noncentered (0.31x)",
+        },
+      },
+      bearer(authorTok)
+    );
+    assert.equal(res.status, 201);
+
+    // 6. Refuted hypothesis note on C2
     res = await reqJson(
       env,
       "POST",
@@ -120,13 +142,13 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(res.status, 200);
 
-    // Query all lanes
     const allRes = await reqJson(env, "GET", "/api/negative-memory");
     assert.equal(allRes.status, 200);
-    assert.equal(allRes.json.entries.length, 3);
+    assert.equal(allRes.json.entries.length, 4);
     assert.deepEqual(allRes.json.summary_by_mode, {
       invariance_failed: 1,
       real_gate_failed: 1,
+      discarded: 1,
       class_floor_broken: 1,
     });
     assert.equal(allRes.json.refuted_hypotheses.length, 1);
@@ -135,89 +157,131 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     const byId = Object.fromEntries(allRes.json.entries.map((e) => [e.node_id, e]));
     assert.equal(byId["C2:r1:inv_fail"].failure_mode, "invariance_failed");
     assert.deepEqual(byId["C2:r1:inv_fail"].tripped_models, ["banana"]);
-    assert.equal(byId["C1:r1:gate_fail"].failure_mode, "real_gate_failed");
-    assert.deepEqual(byId["C1:r1:gate_fail"].tripped_models.sort(), ["garch11", "gp_regr"]);
+    assert.equal(byId["C1:r1:author_gate_fail"].failure_mode, "real_gate_failed");
+    assert.deepEqual(byId["C1:r1:author_gate_fail"].tripped_models, ["garch11"]);
+    assert.equal(byId["O:r1:author_invalid"].failure_mode, "discarded");
     assert.equal(byId["O:r1:floor_fail"].failure_mode, "class_floor_broken");
+    assert.deepEqual(byId["O:r1:floor_fail"].tripped_models, ["eight_schools_noncentered"]);
     assert.equal(byId["O:r1:floor_fail"].diagnostic_metric.worst_model_ratio, 0.31);
 
-    // Lane filter + failure_mode filter
     const c2Res = await reqJson(env, "GET", "/api/negative-memory?lane=C2&failure_mode=invariance_failed");
     assert.equal(c2Res.status, 200);
     assert.equal(c2Res.json.entries.length, 1);
     assert.equal(c2Res.json.entries[0].node_id, "C2:r1:inv_fail");
   });
 
-  it("GET /api/pareto returns the non-dominated multi-objective frontier per lane", async () => {
+  it("GET /api/pareto enforces full release-gate eligibility and reads secondary objectives only from verifier results", async () => {
     const { env } = makeEnv({ apiKey: "root-admin-secret" });
+    const authorTok = await registerToken(env, "bob");
+    const verifierTok = await registerToken(env, "carol");
+    // Promote carol to contributor so she can lease & verify
+    const prom = await reqJson(env, "POST", "/api/admin/handles/carol/promote", {}, ADMIN);
+    assert.equal(prom.status, 200, JSON.stringify(prom.json));
 
-    // A: fast speedup, moderate worst-model ratio, moderate wall speedup -> Pareto optimal
-    await reqJson(
+    async function postAndVerify(id, title, authorMetrics, verifierMetrics, verifiedSpeedup, ciLow) {
+      const p = await reqJson(
+        env,
+        "POST",
+        "/api/nodes",
+        {
+          id,
+          lane: "O",
+          run_id: "p",
+          trial_id: id.split(":")[2],
+          title,
+          decision: "keep",
+          yardstick: Y,
+          claimed_speedup: verifiedSpeedup,
+          source: `requires = ["grad"]\n# ${id}\ndef approximate(o, b, r): pass\n`,
+          metrics: authorMetrics,
+        },
+        bearer(authorTok)
+      );
+      assert.equal(p.status, 201, JSON.stringify(p.json));
+      const claim = await reqJson(env, "POST", "/api/verify/claim", { lane: "O", node_id: id }, bearer(verifierTok));
+      assert.equal(claim.status, 200, JSON.stringify(claim.json));
+      const ver = await reqJson(
+        env,
+        "POST",
+        `/api/verify/${encodeURIComponent(id)}/result`,
+        {
+          lease_token: claim.json.lease.lease_token,
+          passed: true,
+          verified_speedup: verifiedSpeedup,
+          ...GATE_PASS,
+          verified_ci_low: ciLow,
+          metrics: verifierMetrics,
+        },
+        bearer(verifierTok)
+      );
+      assert.equal(ver.status, 200, JSON.stringify(ver.json));
+    }
+
+    // A: fast speedup, moderate verifier worst_model_ratio & wall_speedup -> Pareto optimal
+    await postAndVerify(
+      "O:p:A",
+      "Fast high-variance kernel",
+      { worst_model_ratio: 99.0, wall_speedup: 99.0 }, // spoofed author metrics (must be ignored!)
+      { worst_model_ratio: 0.75, wall_speedup: 1.8 },
+      2.2,
+      1.4
+    );
+
+    // B: lower speedup, stronger verifier worst_model_ratio & tighter CI -> Pareto optimal
+    await postAndVerify(
+      "O:p:B",
+      "Robust balanced warmup",
+      {},
+      { worst_model_ratio: 1.35, wall_speedup: 1.5 },
+      1.6,
+      1.5
+    );
+
+    // C: strictly dominated by A on all verifier objectives (even with spoofed author metrics)
+    await postAndVerify(
+      "O:p:C",
+      "Dominated candidate",
+      { worst_model_ratio: 50.0, wall_speedup: 50.0 },
+      { worst_model_ratio: 0.6, wall_speedup: 1.2 },
+      1.4,
+      1.1
+    );
+
+    // D: incomplete admin verdict (only 1 of 5 required models passed) -> MUST be excluded!
+    const inc = await reqJson(
       env,
       "POST",
       "/api/nodes",
-      verifiedTrial("O:p:A", {
-        title: "Fast high-variance kernel",
-        verified_speedup: 2.2,
-        verified_ci_low: 1.4,
-        overhead_ratio: 1.0,
-        metrics: { worst_model_ratio: 0.75, wall_speedup: 1.8 },
+      verifiedTrial("O:p:D_incomplete", {
+        title: "Incomplete 1-of-5 verdict",
+        verified_speedup: 9.0,
+        verified_ci_low: 5.0,
+        real_stan_passed: 1,
+        real_stan_total: 5,
+        real_models_passed: ["blr"],
       }),
       ADMIN
     );
+    assert.equal(inc.status, 201);
 
-    // B: lower speedup, stronger worst-model ratio & tighter CI -> Pareto optimal (trade-off!)
-    await reqJson(
+    // E: ci_low <= 1.0 -> MUST be excluded!
+    const lowCi = await reqJson(
       env,
       "POST",
       "/api/nodes",
-      verifiedTrial("O:p:B", {
-        title: "Robust balanced warmup",
-        verified_speedup: 1.6,
-        verified_ci_low: 1.5,
-        metrics: { worst_model_ratio: 1.35, wall_speedup: 1.5 },
+      verifiedTrial("O:p:E_low_ci", {
+        title: "Noisy verdict ci_low <= 1.0",
+        verified_speedup: 8.0,
+        verified_ci_low: 0.95,
       }),
       ADMIN
     );
-
-    // C: strictly dominated by A on all objectives
-    await reqJson(
-      env,
-      "POST",
-      "/api/nodes",
-      verifiedTrial("O:p:C", {
-        title: "Dominated candidate",
-        verified_speedup: 1.4,
-        verified_ci_low: 1.1,
-        metrics: { worst_model_ratio: 0.6, wall_speedup: 1.2 },
-      }),
-      ADMIN
-    );
-
-    // D: disputed trial (must be excluded from Pareto)
-    await reqJson(
-      env,
-      "POST",
-      "/api/nodes",
-      verifiedTrial("O:p:D", {
-        title: "Disputed high speedup",
-        verified_speedup: 9.9,
-        verified_ci_low: 8.0,
-        metrics: { worst_model_ratio: 5.0, wall_speedup: 9.0 },
-      }),
-      ADMIN
-    );
-    const dispRes = await reqJson(
-      env,
-      "POST",
-      "/api/nodes/O:p:D/state",
-      { state: "disputed", reason: "Failed independent check" },
-      ADMIN
-    );
-    assert.equal(dispRes.status, 200);
+    assert.equal(lowCi.status, 201);
 
     const res = await reqJson(env, "GET", "/api/pareto?lane=O");
     assert.equal(res.status, 200);
     assert.equal(res.json.release, Y);
+    assert.equal(res.json.ci_low_threshold, 1.0);
     const laneO = res.json.lanes.O;
     assert.equal(laneO.total_considered, 3);
     assert.equal(laneO.dominated_count, 1);
@@ -225,6 +289,10 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
       laneO.frontier.map((p) => p.node_id),
       ["O:p:A", "O:p:B"]
     );
+    // Confirm verifier metrics (0.75, 1.8) were used rather than spoofed author metrics (99.0, 99.0)
+    const ptA = laneO.frontier.find((p) => p.node_id === "O:p:A");
+    assert.equal(ptA.worst_model_ratio, 0.75);
+    assert.equal(ptA.wall_speedup, 1.8);
 
     // Verify MCP exposes both new tools
     const mcpList = await reqJson(env, "POST", "/api/mcp", {

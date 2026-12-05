@@ -2,9 +2,9 @@
 
 Composes any combination of C1, C2, and C3 lane submission files into a single,
 self-contained, lint-clean Track O submission (`approximate(oracle, budget, rng)`).
-Uses static AST renaming (no `exec`, `eval`, or `compile`) so the composed file
-passes `harness.logdensity.lint_source()` and runs inside the Landlock/seccomp
-worker sandbox.
+Uses static AST renaming with proper lexical scoping and namespaced imports (no `exec`,
+`eval`, or `compile`) so the composed file passes `harness.logdensity.check_imports()`
+and runs inside the Landlock/seccomp worker sandbox.
 """
 
 from __future__ import annotations
@@ -48,27 +48,60 @@ def _extract_requires(source: str) -> list[str]:
     return ["grad"]
 
 
-def _split_imports_and_body(source: str) -> tuple[list[str], list[ast.stmt]]:
-    """Separate imports (and __future__ imports) from module body statements."""
+def _split_imports_and_body(source: str, prefix: str) -> tuple[list[str], list[ast.stmt], set[str]]:
+    """Separate imports from body, namespacing imported aliases with `prefix` to prevent collisions."""
     tree = ast.parse(source)
     imports: list[str] = []
     body: list[ast.stmt] = []
+    imported_names: set[str] = set()
+
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and node.module == "__future__":
             continue
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            imports.append(ast.unparse(node))
+        if isinstance(node, ast.Import):
+            new_aliases: list[ast.alias] = []
+            for a in node.names:
+                bound = a.asname or a.name.split(".")[0]
+                if "." in a.name and a.asname is None:
+                    # `import a.b` binds `a`; keep module import unaliased only for dotted root
+                    imports.append(ast.unparse(ast.Import(names=[ast.alias(name=a.name, asname=None)])))
+                else:
+                    imported_names.add(bound)
+                    new_aliases.append(ast.alias(name=a.name, asname=f"{prefix}{bound}"))
+            if new_aliases:
+                imports.append(ast.unparse(ast.Import(names=new_aliases)))
+        elif isinstance(node, ast.ImportFrom):
+            new_aliases = []
+            for a in node.names:
+                if a.name == "*":
+                    imports.append(ast.unparse(node))
+                    new_aliases = []
+                    break
+                bound = a.asname or a.name
+                imported_names.add(bound)
+                new_aliases.append(ast.alias(name=a.name, asname=f"{prefix}{bound}"))
+            if new_aliases:
+                imports.append(
+                    ast.unparse(ast.ImportFrom(module=node.module, names=new_aliases, level=node.level))
+                )
         elif (
             isinstance(node, ast.Expr)
             and isinstance(node.value, ast.Constant)
             and isinstance(node.value.value, str)
             and not body
         ):
-            # Drop top-level module docstring
             continue
         else:
             body.append(node)
-    return imports, body
+    return imports, body, imported_names
+
+
+def _store_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for n in ast.walk(target):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            names.add(n.id)
+    return names
 
 
 def _top_level_names(stmts: list[ast.stmt]) -> set[str]:
@@ -78,16 +111,86 @@ def _top_level_names(stmts: list[ast.stmt]) -> set[str]:
             names.add(stmt.name)
         elif isinstance(stmt, ast.Assign):
             for tgt in stmt.targets:
-                for n in ast.walk(tgt):
-                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-                        names.add(n.id)
+                names.update(_store_names(tgt))
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             names.add(stmt.target.id)
     return names
 
 
+def _collect_scope_locals(stmts: list[ast.stmt], args: ast.arguments | None = None) -> set[str]:
+    """Collect local variable bindings in the immediate lexical scope without crossing nested scopes."""
+    locs: set[str] = set()
+    declared_global: set[str] = set()
+    declared_nonlocal: set[str] = set()
+
+    if args is not None:
+        for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+            locs.add(a.arg)
+        if args.vararg:
+            locs.add(args.vararg.arg)
+        if args.kwarg:
+            locs.add(args.kwarg.arg)
+
+    def walk_same_scope(node: ast.AST) -> None:
+        if isinstance(node, ast.Global):
+            declared_global.update(node.names)
+            return
+        if isinstance(node, ast.Nonlocal):
+            declared_nonlocal.update(node.names)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            locs.add(node.name)
+            # Default values & decorators evaluate in enclosing scope, body in nested scope
+            for d in node.decorator_list:
+                walk_same_scope(d)
+            for d in node.args.defaults:
+                walk_same_scope(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    walk_same_scope(d)
+            return
+        if isinstance(node, ast.ClassDef):
+            locs.add(node.name)
+            for b in node.bases:
+                walk_same_scope(b)
+            for d in node.decorator_list:
+                walk_same_scope(d)
+            return
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                walk_same_scope(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    walk_same_scope(d)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Only the outermost generator's iter is evaluated in the enclosing scope
+            if node.generators:
+                walk_same_scope(node.generators[0].iter)
+            return
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            locs.add(node.name)
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                locs.add(a.asname or a.name.split(".")[0])
+            return
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name != "*":
+                    locs.add(a.asname or a.name)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            locs.add(node.id)
+        for child in ast.iter_child_nodes(node):
+            walk_same_scope(child)
+
+    for s in stmts:
+        walk_same_scope(s)
+    return locs - declared_global - declared_nonlocal
+
+
 class _PrefixRenamer(ast.NodeTransformer):
-    """Rename module-global bindings to `<prefix><name>` while leaving local variables intact."""
+    """Rename module-global & imported bindings to `<prefix><name>` with full lexical scoping."""
 
     def __init__(self, prefix: str, globals_to_rename: set[str]):
         self.prefix = prefix
@@ -99,54 +202,6 @@ class _PrefixRenamer(ast.NodeTransformer):
 
     def _rename(self, name: str) -> str:
         return f"{self.prefix}{name}"
-
-    def _collect_locals(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-        locs: set[str] = set()
-        args = node.args
-        for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
-            locs.add(a.arg)
-        if args.vararg:
-            locs.add(args.vararg.arg)
-        if args.kwarg:
-            locs.add(args.kwarg.arg)
-        declared_global: set[str] = set()
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Global):
-                declared_global.update(sub.names)
-        for sub in node.body:
-            for inner in ast.walk(sub):
-                if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Store):
-                    if inner.id not in declared_global:
-                        locs.add(inner.id)
-                elif isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    locs.add(inner.name)
-        return locs - declared_global
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
-        node = copy.copy(node)
-        if not self._scope_stack and node.name in self.globals_to_rename:
-            node.name = self._rename(node.name)
-        node.decorator_list = [self.visit(d) for d in node.decorator_list]
-        node.args = self._visit_args(node.args)
-        if node.returns is not None:
-            node.returns = self.visit(node.returns)
-        self._scope_stack.append(self._collect_locals(node))
-        node.body = [self.visit(s) for s in node.body]
-        self._scope_stack.pop()
-        return node
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
-        node = copy.copy(node)
-        if not self._scope_stack and node.name in self.globals_to_rename:
-            node.name = self._rename(node.name)
-        node.decorator_list = [self.visit(d) for d in node.decorator_list]
-        node.args = self._visit_args(node.args)
-        if node.returns is not None:
-            node.returns = self.visit(node.returns)
-        self._scope_stack.append(self._collect_locals(node))
-        node.body = [self.visit(s) for s in node.body]
-        self._scope_stack.pop()
-        return node
 
     def _visit_args(self, args: ast.arguments) -> ast.arguments:
         args = copy.copy(args)
@@ -161,6 +216,99 @@ class _PrefixRenamer(ast.NodeTransformer):
             args.kwarg.annotation = self.visit(args.kwarg.annotation)
         return args
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.AST:
+        node = copy.copy(node)
+        if not self._scope_stack and node.name in self.globals_to_rename:
+            node.name = self._rename(node.name)
+        node.decorator_list = [self.visit(d) for d in node.decorator_list]
+        node.args = self._visit_args(node.args)
+        if node.returns is not None:
+            node.returns = self.visit(node.returns)
+        self._scope_stack.append(_collect_scope_locals(node.body, node.args))
+        node.body = [self.visit(s) for s in node.body]
+        self._scope_stack.pop()
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
+        node = copy.copy(node)
+        if not self._scope_stack and node.name in self.globals_to_rename:
+            node.name = self._rename(node.name)
+        node.decorator_list = [self.visit(d) for d in node.decorator_list]
+        node.args = self._visit_args(node.args)
+        if node.returns is not None:
+            node.returns = self.visit(node.returns)
+        self._scope_stack.append(_collect_scope_locals(node.body, node.args))
+        node.body = [self.visit(s) for s in node.body]
+        self._scope_stack.pop()
+        return node
+
+    def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
+        node = copy.copy(node)
+        node.args = self._visit_args(node.args)
+        self._scope_stack.append(_collect_scope_locals([], node.args))
+        node.body = self.visit(node.body)
+        self._scope_stack.pop()
+        return node
+
+    def _visit_comprehension(self, node: ast.AST, generators: list[ast.comprehension], visit_elts) -> ast.AST:
+        # Per Python lexical scoping: outermost generator iter is evaluated in enclosing scope,
+        # while targets, ifs, inner iters and element expressions run in the comprehension scope.
+        comp_scope: set[str] = set()
+        new_gens: list[ast.comprehension] = []
+        for idx, gen in enumerate(generators):
+            new_gen = copy.copy(gen)
+            if idx == 0:
+                new_gen.iter = self.visit(gen.iter)
+                self._scope_stack.append(comp_scope)
+            else:
+                new_gen.iter = self.visit(gen.iter)
+            comp_scope.update(_store_names(gen.target))
+            new_gen.target = self.visit(gen.target)
+            new_gen.ifs = [self.visit(cond) for cond in gen.ifs]
+            new_gens.append(new_gen)
+        if not generators:
+            self._scope_stack.append(comp_scope)
+        visit_elts(new_gens)
+        self._scope_stack.pop()
+        return node
+
+    def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+        node = copy.copy(node)
+
+        def _finish(gens: list[ast.comprehension]) -> None:
+            node.generators = gens
+            node.elt = self.visit(node.elt)
+
+        return self._visit_comprehension(node, node.generators, _finish)
+
+    def visit_SetComp(self, node: ast.SetComp) -> ast.AST:
+        node = copy.copy(node)
+
+        def _finish(gens: list[ast.comprehension]) -> None:
+            node.generators = gens
+            node.elt = self.visit(node.elt)
+
+        return self._visit_comprehension(node, node.generators, _finish)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
+        node = copy.copy(node)
+
+        def _finish(gens: list[ast.comprehension]) -> None:
+            node.generators = gens
+            node.elt = self.visit(node.elt)
+
+        return self._visit_comprehension(node, node.generators, _finish)
+
+    def visit_DictComp(self, node: ast.DictComp) -> ast.AST:
+        node = copy.copy(node)
+
+        def _finish(gens: list[ast.comprehension]) -> None:
+            node.generators = gens
+            node.key = self.visit(node.key)
+            node.value = self.visit(node.value)
+
+        return self._visit_comprehension(node, node.generators, _finish)
+
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
         node = copy.copy(node)
         if not self._scope_stack and node.name in self.globals_to_rename:
@@ -168,8 +316,6 @@ class _PrefixRenamer(ast.NodeTransformer):
         node.bases = [self.visit(b) for b in node.bases]
         node.keywords = [self.visit(k) for k in node.keywords]
         node.decorator_list = [self.visit(d) for d in node.decorator_list]
-        # Inside class body, method names are attributes, not global renames; push empty scope so
-        # nested FunctionDefs are not renamed while references to module globals ARE renamed.
         self._scope_stack.append(set())
         node.body = [self.visit(s) for s in node.body]
         self._scope_stack.pop()
@@ -185,11 +331,10 @@ class _PrefixRenamer(ast.NodeTransformer):
 
 
 def _namespace_source(source: str, prefix: str) -> tuple[list[str], str]:
-    imports, body = _split_imports_and_body(source)
-    top_names = _top_level_names(body) - {"requires"}
+    imports, body, imported_names = _split_imports_and_body(source, prefix)
+    top_names = (_top_level_names(body) | imported_names) - {"requires"}
     filtered_body: list[ast.stmt] = []
     for stmt in body:
-        # Drop `requires = ...` from component slices (merged at top of composed file)
         if (
             isinstance(stmt, ast.Assign)
             and len(stmt.targets) == 1
@@ -231,7 +376,12 @@ def compose_sources(
 
     seen_imports: set[str] = set()
     merged_imports: list[str] = []
-    for imp in ["import math", "from dataclasses import dataclass", "import numpy as np"] + c1_imports + c2_imports + c3_imports:
+    for imp in (
+        ["import math", "from dataclasses import dataclass", "from typing import Any", "import numpy as np"]
+        + c1_imports
+        + c2_imports
+        + c3_imports
+    ):
         if imp not in seen_imports:
             seen_imports.add(imp)
             merged_imports.append(imp)
@@ -284,7 +434,7 @@ class _ComposeChain:
 
 
 class _ComposeMeterOracle:
-    """Metered view over the parent oracle that counts calls and forwards dimension/gradient API."""
+    """Metered view over the parent oracle supporting scalar and batch density/gradient APIs."""
 
     def __init__(self, base, limit: int):
         self._base = base
@@ -305,9 +455,32 @@ class _ComposeMeterOracle:
         self._consume(1)
         return self._base.log_density_gradient(x)
 
+    def log_density_batch(self, xs):
+        arr = np.asarray(xs, dtype=np.float64)
+        n = int(arr.shape[0])
+        self._consume(n)
+        if hasattr(self._base, "log_density_batch"):
+            return np.asarray(self._base.log_density_batch(arr), dtype=np.float64)
+        return np.array([float(self._base.log_density(arr[i])) for i in range(n)], dtype=np.float64)
+
+    def log_density_gradient_batch(self, xs):
+        arr = np.asarray(xs, dtype=np.float64)
+        n = int(arr.shape[0])
+        self._consume(n)
+        if hasattr(self._base, "log_density_gradient_batch"):
+            lps, gs = self._base.log_density_gradient_batch(arr)
+            return np.asarray(lps, dtype=np.float64), np.asarray(gs, dtype=np.float64)
+        lps = np.empty(n, dtype=np.float64)
+        gs = np.empty((n, self.dim), dtype=np.float64)
+        for i in range(n):
+            lp, g = self._base.log_density_gradient(arr[i])
+            lps[i] = float(lp)
+            gs[i] = np.asarray(g, dtype=np.float64)
+        return lps, gs
+
 
 class _ComposeTransportOracle:
-    """Pullback oracle in latent z-space for a C3 diffeomorphism."""
+    """Pullback oracle in latent z-space for a C3 diffeomorphism (scalar and batch)."""
 
     def __init__(self, base, tuning):
         self._base = base
@@ -324,6 +497,99 @@ class _ComposeTransportOracle:
         lp, g_theta = self._base.log_density_gradient(theta)
         g_z = _c3_pullback_grad(self._tuning, z, g_theta)
         return float(lp) + float(log_det), np.asarray(g_z, dtype=np.float64)
+
+    def log_density_batch(self, zs):
+        arr = np.asarray(zs, dtype=np.float64)
+        n = int(arr.shape[0])
+        thetas = np.empty((n, self.dim), dtype=np.float64)
+        ldjs = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            th, ldj = _c3_forward(self._tuning, arr[i])
+            thetas[i] = np.asarray(th, dtype=np.float64)
+            ldjs[i] = float(ldj)
+        return np.asarray(self._base.log_density_batch(thetas), dtype=np.float64) + ldjs
+
+    def log_density_gradient_batch(self, zs):
+        arr = np.asarray(zs, dtype=np.float64)
+        n = int(arr.shape[0])
+        thetas = np.empty((n, self.dim), dtype=np.float64)
+        ldjs = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            th, ldj = _c3_forward(self._tuning, arr[i])
+            thetas[i] = np.asarray(th, dtype=np.float64)
+            ldjs[i] = float(ldj)
+        lps, g_thetas = self._base.log_density_gradient_batch(thetas)
+        g_zs = np.empty((n, self.dim), dtype=np.float64)
+        for i in range(n):
+            g_zs[i] = np.asarray(_c3_pullback_grad(self._tuning, arr[i], g_thetas[i]), dtype=np.float64)
+        return np.asarray(lps, dtype=np.float64) + ldjs, g_zs
+
+
+def _compose_extract_diag_inv_m(metric: dict, dim: int) -> np.ndarray:
+    """Validate C1 metric dict and extract diagonal inv_m, rejecting unsupported dense/low-rank metrics."""
+    if not isinstance(metric, dict) or "eps" not in metric:
+        raise ValueError("C1 adapt_metric must return a dict containing 'eps'")
+    if "inv_m_chol" in metric:
+        raise ValueError(
+            "Composed C1->C2 driver does not support dense 'inv_m_chol' C1 metrics "
+            "(C2 warmup_state only accepts diagonal 'inv_m')."
+        )
+    if "inv_m_diag" in metric:
+        if metric.get("low_rank_u") is not None or metric.get("low_rank_eigs") is not None:
+            raise ValueError(
+                "Composed C1->C2 driver does not support low-rank C1 metrics "
+                "(C2 warmup_state only accepts diagonal 'inv_m')."
+            )
+        inv_m = np.asarray(metric["inv_m_diag"], dtype=np.float64)
+    elif "inv_m" in metric:
+        inv_m = np.asarray(metric["inv_m"], dtype=np.float64)
+    else:
+        raise ValueError("C1 metric dict must contain 'inv_m' or diagonal 'inv_m_diag'")
+    if inv_m.shape != (dim,) or not np.all(np.isfinite(inv_m)) or not np.all(inv_m > 0.0):
+        raise ValueError(f"C1 diagonal inv_m must be finite positive shape ({dim},)")
+    return inv_m
+
+
+def _compose_sample_aux(aux_spec, walkers: int, dim: int, is_1d: bool, rng):
+    """Draw stationary initial aux matching C2 aux_spec when init_kernel returned aux=None."""
+    if aux_spec is None or aux_spec == "none":
+        return None
+    if isinstance(aux_spec, str):
+        if aux_spec in ("standard_normal", "normal", "normal_momentum"):
+            spec = {"kind": "normal"}
+        elif aux_spec == "unit_sphere":
+            spec = {"kind": "unit_sphere"}
+        else:
+            raise ValueError(f"unsupported aux_spec string: {aux_spec!r}")
+    elif isinstance(aux_spec, dict):
+        spec = aux_spec
+    else:
+        raise ValueError(f"unsupported aux_spec type: {type(aux_spec).__name__}")
+
+    kind = spec.get("kind", "none")
+    if kind == "none":
+        return None
+    if kind == "normal":
+        shape = (dim,) if is_1d else (walkers, dim)
+        mean = np.asarray(spec.get("mean", 0.0), dtype=np.float64)
+        if "diag" in spec:
+            return mean + rng.standard_normal(shape) * np.sqrt(np.asarray(spec["diag"], dtype=np.float64))
+        if "cov" in spec:
+            chol = np.linalg.cholesky(np.asarray(spec["cov"], dtype=np.float64))
+            return mean + (rng.standard_normal(shape) @ chol.T)
+        return mean + rng.standard_normal(shape)
+    if kind == "unit_sphere":
+        d = int(spec.get("dim", dim))
+        shape = (d,) if is_1d else (walkers, d)
+        z = rng.standard_normal(shape)
+        norms = np.linalg.norm(z, axis=-1, keepdims=True)
+        norms = np.where(norms == 0.0, 1.0, norms)
+        return z / norms
+    if kind == "uniform_discrete":
+        return int(rng.integers(0, int(spec["k"])))
+    if kind == "product":
+        return tuple(_compose_sample_aux(sub, walkers, dim, is_1d, rng) for sub in spec["parts"])
+    raise ValueError(f"unsupported aux_spec kind: {kind!r}")
 
 
 def _compose_choose_per_step(rem_evals: int, max_draws: int) -> tuple[int, int]:
@@ -343,6 +609,7 @@ def approximate(oracle, budget, rng):
     """Run optional C3 transport -> C1 warmup -> C2 transition kernel inside `budget`."""
     total_evals = int(budget.max_evaluations)
     max_draws = int(budget.max_draws)
+    dim = int(oracle.dim)
     warmup_evals = max(16, int(total_evals * _COMPOSE_WARMUP_FRACTION))
     warmup_evals = min(warmup_evals, max(16, total_evals - max(32, total_evals // 4)))
 
@@ -369,18 +636,38 @@ def approximate(oracle, budget, rng):
     )
     c1_meter = _ComposeMeterOracle(work_oracle, c1_evals)
     metric, x0 = _c1_adapt_metric(c1_meter, c1_budget, rng)
+    inv_m = _compose_extract_diag_inv_m(metric, dim)
+    x0_arr = np.asarray(x0, dtype=np.float64)
+    mean_arr = np.asarray(metric["mean"], dtype=np.float64) if "mean" in metric else x0_arr.copy()
 
     rem_evals = max(4, total_evals - meter.calls_used)
     n_draws, per_step = _compose_choose_per_step(rem_evals, max_draws)
     warmup_state = {
+        "x0": x0_arr,
         "eps": float(metric["eps"]),
-        "inv_m": np.asarray(metric["inv_m"], dtype=np.float64),
-        "x0": np.asarray(x0, dtype=np.float64),
+        "inv_m": inv_m,
+        "mean": mean_arr,
+        "sd": np.sqrt(inv_m),
+        "window_closed": bool(metric.get("window_closed", "mean" in metric)),
+        "adapt_evals": int(c1_meter.calls_used),
         "evals_per_step": int(per_step),
     }
-    kernel_tuning, state0, _weights, _aux_spec = _c2_init_kernel(warmup_state, rng)
+    kernel_tuning, state0, betas, aux_spec = _c2_init_kernel(warmup_state, rng)
     pos, aux = state0
     pos = np.asarray(pos, dtype=np.float64)
+    is_1d = pos.ndim == 1
+    if not is_1d and (pos.ndim != 2 or pos.shape[1] != dim):
+        raise ValueError(f"C2 init_kernel returned invalid position shape {pos.shape} for dim={dim}")
+    n_walkers = 1 if is_1d else int(pos.shape[0])
+    betas_list = [float(b) for b in betas]
+    if len(betas_list) != n_walkers:
+        raise ValueError(f"C2 betas length {len(betas_list)} != walkers {n_walkers}")
+    cold_indices = [i for i, b in enumerate(betas_list) if abs(b - 1.0) <= 1e-12]
+    if not cold_indices:
+        raise ValueError(f"C2 betas must include at least one cold walker (beta == 1.0), got {betas_list}")
+    cold_idx = cold_indices[0]
+    if aux is None:
+        aux = _compose_sample_aux(aux_spec, n_walkers, dim, is_1d, rng)
 
     draws = []
     for _ in range(n_draws):
@@ -395,11 +682,12 @@ def approximate(oracle, budget, rng):
             break
         pos = np.asarray(next_pos, dtype=np.float64)
         aux = next_aux
+        cold_pos = pos if is_1d else pos[cold_idx]
         if _COMPOSE_HAS_C3 and c3_tuning is not None:
-            theta, _lj = _c3_forward(c3_tuning, pos)
+            theta, _lj = _c3_forward(c3_tuning, cold_pos)
             draws.append(np.asarray(theta, dtype=np.float64, copy=True))
         else:
-            draws.append(np.array(pos, dtype=np.float64, copy=True))
+            draws.append(np.array(cold_pos, dtype=np.float64, copy=True))
 
     if len(draws) < 2:
         raise RuntimeError("composed sampler produced fewer than 2 draws")

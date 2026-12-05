@@ -507,8 +507,19 @@ def rerun_for_verification(
     fields = real_gate.flywheel_fields(res)
     if not passed:
         fields.pop("verified_speedup", None)
+    per_model_ratio = res.get("per_model_ratio") if isinstance(res.get("per_model_ratio"), dict) else {}
+    req_models = set(real_gate.load().get("required") or [])
+    req_ratios = [
+        float(v)
+        for m, v in per_model_ratio.items()
+        if (not req_models or m in req_models) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0
+    ]
+    worst_model_ratio = _sig(min(req_ratios)) if req_ratios else None
     metrics = {**real_gate.metrics_summary(res), "outcome": res.get("outcome"),
                "raw_speedup": _sig(res.get("raw_speedup")), "effective_speedup": _sig(res.get("effective_speedup")),
+               "wall_speedup": _sig(res.get("wall_speedup")),
+               "worst_model_ratio": worst_model_ratio,
+               "per_model_ratio": {str(k): _sig(v) for k, v in per_model_ratio.items() if _sig(v) is not None},
                "ci_low": _sig(res.get("ci_low")), "ci_high": _sig(res.get("ci_high")),
                "floor_violated": bool(res.get("floor_violated")), "claimed_speedup": claimed_speedup,
                "baseline_source": res.get("baseline_source")}
@@ -842,15 +853,15 @@ def build_research_brief(
                     lines.append("- Failure counts: " + ", ".join(f"{k}={v}" for k, v in sorted(summary.items())))
                 for e in (nm.get("entries") or [])[:max_failures]:
                     tripped = e.get("tripped_models") or []
-                    t_s = f" tripped={','.join(_sanitize(str(m), 40) for m in tripped)}" if tripped else ""
+                    t_s = f" tripped={','.join(_sanitize_untrusted(m, 40) for m in tripped)}" if tripped else ""
                     diag = e.get("diagnostic_metric") or {}
-                    reason = _sanitize(str(diag.get("reason") or ""), 120)
+                    reason = _sanitize_untrusted(diag.get("reason") or "", 120)
                     r_s = f" — {reason}" if reason else ""
                     lines.append(
-                        f"- [{_sanitize(str(e.get('lane') or ''), 8)}] "
-                        f"`{_sanitize(str(e.get('node_id') or ''), 80)}` "
-                        f"({_sanitize(str(e.get('failure_mode') or ''), 32)}){t_s}: "
-                        f"{_sanitize(str(e.get('title') or ''), 100)}{r_s}"
+                        f"- [{_sanitize_untrusted(e.get('lane') or '', 8)}] "
+                        f"`{_safe_id_token(e.get('node_id') or '')}` "
+                        f"({_sanitize_untrusted(e.get('failure_mode') or '', 32)}){t_s}: "
+                        f"{_sanitize_untrusted(e.get('title') or '', 100)}{r_s}"
                     )
             lines.append("</untrusted_flywheel_data>")
             lines.append("")

@@ -37,7 +37,12 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
     make_bin = shutil.which("make")
     prebuilt = stan_library.resolve_prebuilt_dir()
     if prebuilt is not None:
-        add("bridgestan_runtime", True, f"prebuilt libraries at {prebuilt}")
+        try:
+            manifest = stan_library.prebuilt_manifest(prebuilt)
+            n_models = len(manifest.get("models") or {}) if isinstance(manifest, dict) else 0
+            add("bridgestan_runtime", True, f"prebuilt libraries at {prebuilt} ({n_models} models)")
+        except Exception as exc:
+            add("bridgestan_runtime", False, f"invalid APIN_PREBUILT_DIR ({prebuilt}): {exc}")
     else:
         from importlib.metadata import PackageNotFoundError, version as pkg_version
 

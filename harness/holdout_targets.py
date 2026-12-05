@@ -115,13 +115,15 @@ class HighDimAnisotropicGaussian(HoldoutTarget):
 
 
 class HighDimFunnel(HoldoutTarget):
-    """Neal's hierarchical funnel in D dimensions: v ~ N(0, sigma_v^2), x_i | v ~ N(0, exp(v))."""
+    """Neal's hierarchical funnel in D dimensions: v ~ N(mu_v, sigma_v^2), x_i | v ~ N(0, exp(v))."""
 
-    def __init__(self, dim: int = 50, *, sigma_v: float = 2.0, seed: int = 0):
+    def __init__(self, dim: int = 50, *, sigma_v: float | None = None, mu_v: float | None = None, seed: int = 0):
         if dim < 2:
             raise ValueError("HighDimFunnel requires dim >= 2")
         self.dim = int(dim)
-        self.sigma_v = float(sigma_v)
+        rng = np.random.default_rng(seed)
+        self.sigma_v = float(sigma_v) if sigma_v is not None else float(rng.uniform(1.6, 2.4))
+        self.mu_v = float(mu_v) if mu_v is not None else float(rng.uniform(-0.4, 0.4))
         self.family = "high_dim_funnel"
         self.name = f"holdout_funnel_d{self.dim}"
         self._seed = int(seed)
@@ -134,31 +136,33 @@ class HighDimFunnel(HoldoutTarget):
         sv2 = self.sigma_v * self.sigma_v
         if v < -40.0 or v > 40.0:
             return float("-inf"), np.full(self.dim, np.nan)
+        dv = v - self.mu_v
         inv_exp_v = math.exp(-v)
         u2 = float(np.dot(u, u))
         lp = (
-            -0.5 * (v * v) / sv2
+            -0.5 * (dv * dv) / sv2
             - math.log(self.sigma_v)
             - 0.5 * m * v
             - 0.5 * u2 * inv_exp_v
             - 0.5 * self.dim * math.log(2.0 * math.pi)
         )
         grad = np.empty(self.dim, dtype=np.float64)
-        grad[0] = -v / sv2 - 0.5 * m + 0.5 * u2 * inv_exp_v
+        grad[0] = -dv / sv2 - 0.5 * m + 0.5 * u2 * inv_exp_v
         grad[1:] = -u * inv_exp_v
         return float(lp), grad
 
     def exact_draws(self, n: int, rng: np.random.Generator) -> np.ndarray:
-        v = rng.normal(0.0, self.sigma_v, size=(n, 1))
+        v = rng.normal(self.mu_v, self.sigma_v, size=(n, 1))
         u = rng.standard_normal((n, self.dim - 1)) * np.exp(0.5 * v)
         return np.hstack([v, u])
 
     def reference_moments(self) -> dict[str, np.ndarray]:
         mean = np.zeros(self.dim, dtype=np.float64)
+        mean[0] = self.mu_v
         sd = np.empty(self.dim, dtype=np.float64)
         sd[0] = self.sigma_v
-        # E[u_i^2] = E[exp(v)] = exp(0.5 * sigma_v^2)
-        sd[1:] = math.exp(0.25 * self.sigma_v * self.sigma_v)
+        # E[u_i^2] = E[exp(v)] = exp(mu_v + 0.5 * sigma_v^2)
+        sd[1:] = math.exp(0.5 * self.mu_v + 0.25 * self.sigma_v * self.sigma_v)
         return {"mean": mean, "sd": sd}
 
 
@@ -265,7 +269,7 @@ def generate_holdout_suite(seed: int | None = None, *, high_dim: int = 200) -> l
     sub_seeds = [int(x) for x in rng.integers(1, 2**31 - 1, size=4)]
     return [
         HighDimAnisotropicGaussian(dim=int(high_dim), cond=1e4, seed=sub_seeds[0]),
-        HighDimFunnel(dim=max(10, min(64, int(high_dim // 4))), sigma_v=2.0, seed=sub_seeds[1]),
+        HighDimFunnel(dim=max(10, min(64, int(high_dim // 4))), seed=sub_seeds[1]),
         HeavyTailStudentT(dim=max(10, min(40, int(high_dim // 5))), nu=4.0, seed=sub_seeds[2]),
         SeparatedMultimodalMixture(dim=max(8, min(24, int(high_dim // 10))), n_modes=3, separation=5.0, seed=sub_seeds[3]),
     ]

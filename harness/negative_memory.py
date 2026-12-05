@@ -57,7 +57,39 @@ def local_negative_memory_notes(lane: str, *, root: Path = ROOT) -> str | None:
     return text or None
 
 
-def local_ledger_failures(lane: str, *, run_id: str | None = None, root: Path = ROOT, limit: int = 50) -> list[dict[str, Any]]:
+def _normalize_failure_mode(decision: str, outcome: str, row: dict[str, Any]) -> str:
+    """Map raw ledger outcomes/decisions onto the canonical CLI/Flywheel failure modes."""
+    d = decision.strip().lower()
+    o = outcome.strip().lower()
+    reason = str(row.get("reason") or row.get("error") or "").lower()
+    if o in ("kernel_failed", "invariance_failed") or row.get("invariance_passed") is False:
+        return "invariance_failed"
+    if o == "sbc_failed" or row.get("sbc_passed") is False:
+        return "sbc_failed"
+    if (
+        o in ("floor_violation", "class_floor_broken")
+        or row.get("floor_violated") is True
+        or "class floor" in reason
+        or "class_floor" in reason
+    ):
+        return "class_floor_broken"
+    if o in ("failed_bias", "unproven", "real_gate_failed") or d == "discard_gate":
+        return "real_gate_failed"
+    if d == "retracted":
+        return "retracted"
+    if d == "disputed":
+        return "disputed"
+    return "discarded"
+
+
+def local_ledger_failures(
+    lane: str,
+    *,
+    run_id: str | None = None,
+    failure_mode: str | None = None,
+    root: Path = ROOT,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
     """Extract failed/discarded trials from local run ledgers under autoresearch/lanes/<lane>/runs/."""
     runs_dir = root / "autoresearch" / "lanes" / lane / "runs"
     if not runs_dir.is_dir():
@@ -82,7 +114,12 @@ def local_ledger_failures(lane: str, *, run_id: str | None = None, root: Path = 
                 continue
             decision = str(row.get("decision") or "").lower()
             outcome = str(row.get("outcome") or "").lower()
-            if decision not in ("discard", "fail", "crash", "error", "reject") and outcome in ("", "passed", "ok"):
+            is_failed_decision = decision.startswith("discard") or decision in ("fail", "crash", "error", "reject")
+            is_failed_outcome = outcome not in ("", "passed", "ok", "diagnostic_only")
+            if not is_failed_decision and not is_failed_outcome:
+                continue
+            mode = _normalize_failure_mode(decision, outcome, row)
+            if failure_mode and mode != failure_mode:
                 continue
             entries.append(
                 {
@@ -93,7 +130,7 @@ def local_ledger_failures(lane: str, *, run_id: str | None = None, root: Path = 
                     "parent_id": row.get("parent_id"),
                     "title": row.get("title") or row.get("trial_id"),
                     "hypothesis": row.get("hypothesis"),
-                    "failure_mode": outcome or decision or "discarded",
+                    "failure_mode": mode,
                     "tripped_models": list(row.get("tripped_models") or []),
                     "diagnostic_metric": {
                         "claimed_speedup": row.get("speedup") or row.get("claimed_speedup"),
@@ -144,10 +181,9 @@ def collect_negative_memory(
         note = local_negative_memory_notes(ln, root=root)
         if note:
             curated_notes[ln] = note
-        local_entries.extend(local_ledger_failures(ln, root=root, limit=limit))
-
-    if failure_mode:
-        local_entries = [e for e in local_entries if e.get("failure_mode") == failure_mode]
+        local_entries.extend(
+            local_ledger_failures(ln, failure_mode=failure_mode, root=root, limit=limit)
+        )
 
     # Deduplicate by node_id, preferring Flywheel entries (which carry verifier verdicts)
     seen = {e.get("node_id") for e in remote_entries if e.get("node_id")}
