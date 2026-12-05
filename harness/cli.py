@@ -718,7 +718,7 @@ def _main(argv: list[str] | None = None) -> int:
     vin.add_argument("--dim", type=int, default=6)
     vin.add_argument("--json", action="store_true", dest="json_output")
 
-    v3p = sub.add_parser("v3", help="apin v3 universal arena tools: slice0, arenas, yardstick, publish")
+    v3p = sub.add_parser("v3", help="apin v3 universal arena tools: slice0, arenas, sciml, yardstick, publish")
     v3_sub = v3p.add_subparsers(dest="v3_cmd", required=True)
     v3s0 = v3_sub.add_parser("slice0", help="run the Slice 0 acceptance proof and S(b, r) scorecard")
     v3s0.add_argument("--no-stan", action="store_true", help="skip the BridgeStan case (fast offline exact-truth proof)")
@@ -730,6 +730,14 @@ def _main(argv: list[str] | None = None) -> int:
     v3ar.add_argument("--evidence-reps", type=int, default=5, help="replicates per evidence case (default: 5)")
     v3ar.add_argument("--repeated-eval", type=int, default=40, help="held-out datasets per repeated family (default: 40)")
     v3ar.add_argument("--audit-clean", type=int, default=150, help="clean null datasets for audit FPR UCB (default: 150)")
+
+    v3sci = v3_sub.add_parser("sciml", help="run Slice 5 SciML ODE/PDE Frontier suite and multi-fidelity benchmarks")
+    v3sci.add_argument("--draws", type=int, default=120, help="posterior draws per contender run (default: 120)")
+    v3sci.add_argument("--warmup", type=int, default=40, help="warmup steps per contender run (default: 40)")
+    v3sci.add_argument("--straggler-proposals", type=int, default=64, help="proposals for straggler survivorship demo (default: 64)")
+    v3sci.add_argument("--no-jax", action="store_true", help="skip optional JAX+Diffrax FP64 parity and JIT/vmap checks")
+    v3sci.add_argument("--seed", type=int, default=20260505, help="base RNG seed")
+    v3sci.add_argument("--write-report", type=Path, default=None, help="optional markdown report output path")
 
     v3yd = v3_sub.add_parser("yardstick", help="compute DuoDiscover noise-filtered Kendall's tau FidelityReport on a JSONL ledger")
     v3yd.add_argument("--file", type=Path, required=True, help="path to JSONL ledger file")
@@ -864,6 +872,8 @@ def _main(argv: list[str] | None = None) -> int:
             return _v3_ops.cmd_v3_slice0(a)
         if a.v3_cmd == "arenas":
             return _v3_ops.cmd_v3_arenas(a, root=ROOT)
+        if a.v3_cmd == "sciml":
+            return _v3_ops.cmd_v3_sciml(a, root=ROOT)
         if a.v3_cmd == "yardstick":
             return _v3_ops.cmd_v3_yardstick(a)
         if a.v3_cmd == "publish":

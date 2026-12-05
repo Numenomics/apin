@@ -11,9 +11,23 @@
 from .bayessort import run_bayessort
 from .nonlinear_annealing import run_nonlinear_annealing
 from .pathfinder_warp import run_pathfinder_warp
+from .sciml_contenders import (
+    SciMLSamplerResult,
+    StragglerBiasReport,
+    demonstrate_straggler_survivorship_bias,
+    run_euclidean_hmc_fine,
+    run_multifidelity_delayed_acceptance,
+    run_pcn_function_space,
+)
 
 __all__ = [
+    "SciMLSamplerResult",
+    "StragglerBiasReport",
+    "demonstrate_straggler_survivorship_bias",
     "run_bayessort",
+    "run_euclidean_hmc_fine",
+    "run_multifidelity_delayed_acceptance",
     "run_nonlinear_annealing",
     "run_pathfinder_warp",
+    "run_pcn_function_space",
 ]

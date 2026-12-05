@@ -117,6 +117,22 @@ describe("apin v3 arenas (migration 0010, REST API, MCP, static assets)", () => 
     assert.equal(badScore.status, 400);
     assert.equal(badScore.json.error, "invalid_score_range");
 
+    // Slice 5: multifidelity access contract persists through SQLite storage (migration 0011)
+    const mfOk = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs",
+      sampleRun({
+        id: "v3:test:mf1",
+        access_contract: "multifidelity",
+        suite: "sciml_frontier",
+        method: "multifidelity_delayed_acceptance",
+      }),
+      { Authorization: `Bearer ${aliceToken}` }
+    );
+    assert.equal(mfOk.status, 201);
+    assert.equal(mfOk.json.run.access_contract, "multifidelity");
+
     // Incompatible (arena, output_contract, workload) rejected (S4)
     const badContract = await reqJson(
       env,
