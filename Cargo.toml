@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/apin-broker",
+    "crates/apin-native-example",
+]
+
+[workspace.package]
+edition = "2021"
+license = "BSD-3-Clause"
+version = "0.1.0"
