@@ -95,8 +95,8 @@ def test_rewind_auarc_and_rewind_calibration(tmp_path):
     rep_ref = rewind.evaluate_suite(mode="reference", out_dir=tmp_path / "rewind")
 
     # Every base fixture MUST fail its hidden check, and every reference fix MUST pass!
-    assert rep_base["total"] == 3
+    assert rep_base["total"] == 6
     assert rep_base["passed"] == 0, rep_base["results"]
-    assert rep_ref["total"] == 3
-    assert rep_ref["passed"] == 3, rep_ref["results"]
+    assert rep_ref["total"] == 6
+    assert rep_ref["passed"] == 6, rep_ref["results"]
     assert rep_ref["auarc"] == 1.0

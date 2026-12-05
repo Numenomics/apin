@@ -37,9 +37,11 @@ def test_the_shipped_gate_file_loads_and_matches_the_owner_decision():
 
 
 def test_the_flywheel_worker_names_the_same_release():
-    """REAL_GATE in flywheel/src/index.ts must equal autoresearch/real_gate.json (id, models, lanes)."""
+    """REAL_GATE in flywheel/src/config.ts (re-exported by index.ts) must equal autoresearch/real_gate.json."""
     gate = real_gate.load()
-    src = (Path(__file__).resolve().parents[1] / "flywheel" / "src" / "index.ts").read_text(encoding="utf-8")
+    fw_src = Path(__file__).resolve().parents[1] / "flywheel" / "src"
+    cfg = fw_src / "config.ts"
+    src = (cfg if cfg.is_file() else fw_src / "index.ts").read_text(encoding="utf-8")
     block = src[src.index("export const REAL_GATE"):]
     block = block[: block.index("as const")]
     assert f'id: "{gate["id"]}"' in block and f'yardstick: "{gate["yardstick"]}"' in block

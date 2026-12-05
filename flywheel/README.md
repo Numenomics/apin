@@ -60,7 +60,7 @@ Refresh `seed.sql` from local runs at any time:
   ```
 - **Worker and MCP unit tests** (runs against in-memory `node:sqlite`, no live Cloudflare login):
   ```bash
-  node --test flywheel/tests/worker.test.mjs
+  cd flywheel && npm test
   ```
 - **Python client and seeder tests**:
   ```bash

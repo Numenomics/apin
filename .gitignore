@@ -12,6 +12,7 @@ autoresearch/lanes/*/archive/
 autoresearch/lanes/*/incumbent.py
 .apin_eval_queue.lock
 .apin_eval_queue.json
+.wrangler/
 flywheel/.wrangler/
 flywheel/node_modules/
 flywheel/seed.sql

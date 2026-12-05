@@ -34,7 +34,7 @@ _METRIC_KEYS = (
     "loc", "magic_constants", "wall_s", "queue_wait_s", "archive_cells", "tier0_ok", "tier1_ok", "exploratory",
     "best_speedup", "best_trial", "eval_digest", "panel_version", "outcome", "effective_speedup", "ci_low",
     "ci_high", "by_model", "sbc_passed", "invariance_passed", "required_passed", "required_total",
-    "baseline_source", "models", "reps", "panel_seed", "class_floor", "error",
+    "baseline_source", "models", "reps", "panel_seed", "class_floor", "floor_violated_models", "error",
 )
 
 
@@ -410,6 +410,31 @@ def get_frontier(
 ) -> dict[str, Any] | None:
     """Fetch the current frontier per lane. Returns None if Flywheel is unconfigured."""
     return _request_json("GET", "/api/frontier", url=url, token=token, timeout=timeout)
+
+
+def get_negative_memory(
+    *,
+    lane: str | None = None,
+    failure_mode: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch structured cross-lane negative memory (failed trials & refuted hypotheses)."""
+    qs = _qs({"lane": lane, "failure_mode": failure_mode, "limit": int(limit), "offset": int(offset) or None})
+    return _request_json("GET", f"/api/negative-memory{qs}", url=read_url(url), token="", timeout=timeout)
+
+
+def get_pareto(
+    *,
+    lane: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch the multi-objective Pareto frontier per lane."""
+    qs = _qs({"lane": lane})
+    return _request_json("GET", f"/api/pareto{qs}", url=read_url(url), token="", timeout=timeout)
 
 
 def get_nodes(

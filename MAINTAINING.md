@@ -62,7 +62,7 @@ One deploy ships both the API Worker and the whole website (`flywheel/public/`: 
 ```bash
 cd flywheel
 npm install --legacy-peer-deps        # wrangler 4.16x declares an optional workers-types v5 peer
-node --test tests/worker.test.mjs && npx tsc --noEmit
+npm test && npm run typecheck
 npx wrangler d1 export apin-flywheel --remote --output=../backup-$(date +%F).sql   # backup first (keep it out of git)
 npx wrangler d1 execute apin-flywheel --remote --yes --file=./schema.sql   # base tables; idempotent
 npx wrangler d1 migrations apply apin-flywheel --remote                  # applies flywheel/migrations/*.sql once each

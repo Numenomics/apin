@@ -2,7 +2,7 @@
 
 > Produced by the 3-way Architecture Council (**Gemini 4 Neon**, **Claude Fable 5.2**, **GPT-6.2 Astra**) after auditing the November 2026 autoresearch campaigns, live Flywheel state (`apin-flywheel.m0hawk.workers.dev`), Harbor `bench-v0.4.0`, and `lefttosolve.com`.
 >
-> **Status (bench-v2.0.0):** the cutover is done. Sections 1 and 2 are the post-mortem of v1: the lanes `A0`–`A4`, `S2`, `S3`, the tracks `L1`–`L5` and the modules they name (`harness/grade.py`, `judge.py`, `tracks.py`, `ipc.py`) were deleted and are cited only as history. Section 5 lists what v2 ships. The implementation plan is [V2_REBUILD_PLAN.md](V2_REBUILD_PLAN.md).
+> **Status (bench-v2.0.0):** the cutover is done. Sections 1 and 2 are the post-mortem of v1: the lanes `A0`–`A4`, `S2`, `S3`, the tracks `L1`–`L5` and the modules they name (`harness/grade.py`, `judge.py`, `tracks.py`, `ipc.py`) were deleted and are cited only as history. Section 5 lists what v2 ships. The implementation plan is [archive/V2_REBUILD_PLAN.md](archive/V2_REBUILD_PLAN.md).
 
 ## 1. Post-Mortem: Six Systemic Failures Found
 

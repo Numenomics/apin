@@ -18,6 +18,9 @@ from . import (
     autoresearch, cost, flywheel, grid, models, queue, real_gate, records, reference, rewind, sampler, score,
     screen, systems_lanes, v2_eval,
 )
+from .cli_ops import doctor as _doctor_ops
+from .cli_ops import insights as _insights_ops
+from .cli_ops import v2_ops as _v2_ops
 from .models import ROOT
 
 
@@ -410,193 +413,27 @@ def _ar_gate(a: argparse.Namespace) -> int:
     return 0 if res.get("passed") else 1
 
 
-def _o_budget(a: argparse.Namespace) -> v2_eval.ApproxBudget:
-    d = v2_eval.DEFAULT_O_BUDGET
-    return v2_eval.ApproxBudget(
-        max_draws=a.max_draws if a.max_draws is not None else d.max_draws,
-        max_evaluations=a.max_evals if a.max_evals is not None else d.max_evaluations,
-        max_seconds=a.max_seconds if a.max_seconds is not None else d.max_seconds,
-    )
-
-
-def _given(a: argparse.Namespace, flags: dict[str, str]) -> list[str]:
-    """The flags of `flags` that were given (None or False means not given)."""
-    return [flag for dest, flag in flags.items() if getattr(a, dest, None) is not None
-            and getattr(a, dest, None) is not False]  # 0 is a given value
-
-
-def _output_alias_error(a: argparse.Namespace) -> str | None:
-    """--json-out naming the file stdout already writes to would interleave two documents."""
-    if not getattr(a, "json_out", None):
-        return None
-    try:
-        target, out = os.stat(a.json_out), os.fstat(sys.stdout.fileno())
-    except (OSError, ValueError, AttributeError):
-        return None  # the file does not exist yet, or stdout is not a file: no alias
-    if (target.st_dev, target.st_ino) == (out.st_dev, out.st_ino):
-        return f"--json-out {a.json_out} is the file stdout is redirected to; use one or the other"
-    return None
-
-
-@contextlib.contextmanager
-def _stdout_to_stderr():
-    """While trusted setup runs (BridgeStan downloads, model builds), anything written to fd 1 by
-    this process or its children goes to stderr, so stdout carries only the report."""
-    try:
-        sys.stdout.flush()
-        saved = fcntl.fcntl(1, fcntl.F_DUPFD_CLOEXEC, 3)  # never lands on a closed fd 0-2
-        try:
-            os.fstat(2)
-            os.dup2(2, 1)
-        except OSError:  # stderr closed: discard setup output rather than leave it on stdout
-            null = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(null, 1)
-            os.close(null)
-    except (OSError, ValueError, AttributeError):
-        yield
-        return
-    try:
-        yield
-    finally:
-        try:
-            sys.stdout.flush()
-        except Exception:
-            pass
-        os.dup2(saved, 1)
-        os.close(saved)
-
-
-def _track_o_arg_error(a: argparse.Namespace, model_names: list[str]) -> str | None:
-    """The first unusable Track O argument, or None. Checked before any setup or lock."""
-    b = _o_budget(a)
-    if not model_names:
-        return "--models names no model"
-    if a.reps is None:
-        a.reps = 2
-    if a.reps < 1:
-        return f"--reps must be >= 1 (got {a.reps})"
-    if not 2 <= b.max_draws < 2**64:
-        return f"--max-draws must be in [2, 2**64) (got {b.max_draws})"
-    if not 1 <= b.max_evaluations < 2**64:
-        return f"--max-evals must be in [1, 2**64) (got {b.max_evaluations})"
-    if not (math.isfinite(b.max_seconds) and 0 < b.max_seconds <= v2_eval.MAX_SECONDS):
-        return f"--max-seconds must be in (0, {v2_eval.MAX_SECONDS:g}] (got {b.max_seconds})"
-    if not (0 <= a.seed < 2**64):
-        return f"--seed must be in [0, 2**64) (got {a.seed})"
-    return None
-
-
-def _run_track_o(a: argparse.Namespace, sub_path: Path, title: str, lane: str = "O") -> int:
-    """Shared v2 lane CLI body (O, C1, C2, C3): 0 diagnostic completed, 1 candidate invalid,
-    2 SetupError or bad arguments."""
-    raw = ",".join(v2_eval.DEFAULT_O_MODELS) if a.models is None else a.models
-    model_names = [m.strip() for m in raw.split(",") if m.strip()]
-    err = _track_o_arg_error(a, model_names) or _output_alias_error(a)
-    if err:
-        _err(f"[{title}] ARGUMENT ERROR (no candidate verdict): {err}")
-        return 2
-    try:
-        with _stdout_to_stderr():
-            rep = _track_o_evaluate(a, sub_path, title, model_names, lane)
-    except real_gate.SetupError as exc:
-        _err(f"[{title}] SETUP ERROR (no candidate verdict): {exc}")
-        return 2
-    return _emit_report(a, title, rep.to_dict(), lambda: v2_eval.format_track_o_report(rep, title=title),
-                        0 if rep.outcome == "diagnostic_only" else 1)
-
-
-def _track_o_evaluate(a: argparse.Namespace, sub_path: Path, title: str, model_names: list[str], lane: str = "O"):
-    if title.startswith("apin screen "):
-        return screen.run_track_o_screen(sub_path, models=model_names, reps=a.reps, budget=_o_budget(a),
-                                         seed=a.seed, lane=lane)
-    return v2_eval.evaluate_lane_v2(lane, sub_path, model_names, reps=a.reps, budget=_o_budget(a), panel_seed=a.seed)
+_o_budget = _v2_ops.o_budget
+_given = _v2_ops.given
+_output_alias_error = _v2_ops.output_alias_error
+_stdout_to_stderr = _v2_ops.stdout_to_stderr
+_track_o_arg_error = _v2_ops.track_o_arg_error
+_run_track_o = _v2_ops.run_track_o
+_track_o_evaluate = _v2_ops.track_o_evaluate
+_emit_report = _v2_ops.emit_report
+_run_v2_invariance = _v2_ops.run_v2_invariance
+_ar_eval_s = _v2_ops.ar_eval_s
+_add_track_o_args = _v2_ops.add_track_o_args
+_discard_stream = _v2_ops.discard_stream
+_err = _v2_ops.err
 
 
 def _run_v2_calibrate(a: argparse.Namespace) -> int:
-    """`apin v2 calibrate`: scripts/calibrate_v2_panel.py (0 written, 2 SetupError)."""
-    import importlib.util
-
-    path = Path(__file__).resolve().parent.parent / "scripts" / "calibrate_v2_panel.py"
-    spec = importlib.util.spec_from_file_location("calibrate_v2_panel", path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod  # dataclasses look the module up there
-    spec.loader.exec_module(mod)
-    argv = ["--profile", a.profile]
-    if a.report:
-        argv += ["--report", str(a.report)]
-    if a.json_out:
-        argv += ["--json-out", str(a.json_out)]
-    if a.no_queue:
-        argv.append("--no-queue")
-    return mod.main(argv)
-
-
-def _emit_report(a: argparse.Namespace, title: str, data: dict, text, code: int) -> int:
-    """Write the report (--json-out file, then --json or text on stdout) and return `code`, or 2
-    when any of it cannot be written: an output failure says nothing about the submission. A
-    failed stdout is pointed at /dev/null, so Python's exit-time flush cannot fail again (exit 120)."""
-    try:
-        doc = json.dumps(screen._clip_strings(data), indent=1, allow_nan=False, default=str)
-        if getattr(a, "json_out", None):
-            Path(a.json_out).parent.mkdir(parents=True, exist_ok=True)
-            Path(a.json_out).write_text(doc + "\n")
-        sys.stdout.write((doc if getattr(a, "json_output", False) else text()) + "\n")
-        sys.stdout.flush()
-    except Exception as exc:
-        _discard_stream(sys.stdout)
-        _err(f"[{title}] OUTPUT ERROR: the report could not be written: {type(exc).__name__}: {exc}")
-        return 2
-    return code
+    return _v2_ops.run_v2_calibrate(a, root=ROOT)
 
 
 def _ar_screen(a: argparse.Namespace) -> int:
-    """Fast diagnostic screen of a posterior lane file: isolated, on Stan models, under the host lock."""
-    if a.lane not in screen.TRACK_O_LANES:
-        _err(f"[apin screen] ARGUMENT ERROR (no candidate verdict): lane must be one of {', '.join(screen.TRACK_O_LANES)}")
-        return 2
-    sub_path = a.submission or (ROOT / "autoresearch" / "lanes" / a.lane / "submission.py")
-    return _run_track_o(a, Path(sub_path), f"apin screen {a.lane}", a.lane)
-
-
-def _run_v2_invariance(a: argparse.Namespace) -> int:
-    """`apin v2 invariance`: the C2 gate alone (v2_lanes.check_c2_invariance); pass/fail only."""
-    from . import v2_lanes
-
-    try:
-        rep = v2_lanes.check_c2_invariance(a.submission, seed=a.seed, dim=a.dim)
-    except real_gate.SetupError as exc:
-        _err(f"[apin v2 invariance] SETUP ERROR (no candidate verdict): {exc}")
-        return 2
-    if a.json_output:
-        print(json.dumps(rep.to_dict(), default=str))
-    else:
-        for t in rep.targets:
-            print(f"{'PASS' if t.get('passed') else 'FAIL':4s} {str(t.get('target')):20s} "
-                  f"per_step={t.get('evals_per_step')} {screen._clip(t.get('reason') or '', 200)}")
-        print(f"C2 invariance gate: {'PASSED' if rep.passed else 'FAILED'} {screen._clip(rep.reason, 400)}")
-    return 0 if rep.passed else 1
-
-
-def _ar_eval_s(a: argparse.Namespace) -> int:
-    """`apin autoresearch eval-s engine|rewind`: lane S (outside the posterior frontier)."""
-    if a.s_part == "engine":
-        row = systems_lanes.evaluate_engine_trial(
-            a.upstream, a.hypothesis, allowed_paths=a.allowed_paths, clean_build_cmd=a.clean_build_cmd,
-            test_cmd=a.test_cmd, run_id=a.run_id, dry_run=a.dry_run)
-        print(f"{row['trial_id']} [S:engine:{a.upstream}] decision={row['decision']} paths_ok={row.get('paths_ok')} "
-              f"wall={row['wall_s']}s" + (f" ({row['reason']})" if row.get("reason") else ""))
-        return 0 if row["decision"] in ("dry_run_ok", "keep") else 1
-    custom = dict(x.split("=", 1) for x in a.submission)
-    try:
-        rep = rewind.evaluate_suite({k: Path(v) for k, v in custom.items()} if custom else None,
-                                    mode=a.mode, tasks_path=a.tasks, run_id=a.run_id, out_dir=a.out)
-    except real_gate.SetupError as exc:
-        _err(f"[apin eval-s rewind] SETUP ERROR (no verdict): {exc}")
-        return 2
-    print(f"[S:rewind:{a.mode}] passed={rep['passed']}/{rep['total']} pass_rate={rep['pass_rate']} auarc={rep['auarc']}")
-    for r in rep["results"]:
-        print(f"  {'PASS' if r['passed'] else 'FAIL'} {r['task_id']:32s} ({screen._clip(r['reason'], 200)})")
-    return 0 if (rep["passed"] == rep["total"] if a.mode == "reference" else True) else 1
+    return _v2_ops.ar_screen(a, root=ROOT)
 
 
 def _cmd_join(a: argparse.Namespace) -> int:
@@ -631,17 +468,6 @@ def _cmd_join(a: argparse.Namespace) -> int:
     return 0
 
 
-def _add_track_o_args(p: argparse.ArgumentParser, models_default: str | None) -> None:
-    g = p.add_argument_group("Track O (lane O / v2 eval-o only)")
-    g.add_argument("--models", default=models_default,
-                   help=f"comma-separated Stan models (default: {','.join(v2_eval.DEFAULT_O_MODELS)})")
-    g.add_argument("--reps", type=int, help="isolated replicates per model (default: 2)")
-    g.add_argument("--max-evals", type=int, dest="max_evals", help="max oracle evaluations per replicate")
-    g.add_argument("--max-draws", type=int, dest="max_draws", help="max returned draws per replicate")
-    g.add_argument("--max-seconds", type=float, dest="max_seconds", help="wall-clock seconds per replicate")
-    g.add_argument("--json-out", type=Path, dest="json_out", help="write the full report as JSON to this path")
-
-
 def main(argv: list[str] | None = None) -> int:
     """The CLI. A stdout or stderr that cannot take more output (a full disk or /dev/full) is
     pointed at /dev/null afterwards, so Python's exit-time flush cannot replace the exit code
@@ -660,29 +486,16 @@ def _settle_streams() -> None:
             _discard_stream(stream)
 
 
-def _discard_stream(stream) -> None:
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, stream.fileno())
-        os.close(devnull)
-    except (OSError, ValueError, AttributeError):
-        pass
-
-
-def _err(message: str) -> None:
-    """A diagnostic line on stderr that can never raise (and so never change the exit code)."""
-    try:
-        print(message, file=sys.stderr, flush=True)
-    except Exception:
-        _discard_stream(sys.stderr)
-
-
 def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="apin")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="list samplers and models")
     sub.add_parser("fetch-data", help="download and verify any model data not shipped in data/")
+
+    doc = sub.add_parser("doctor", help="check Python/BridgeStan/sandbox/manifest/Flywheel readiness")
+    doc.add_argument("--offline", action="store_true", help="skip live Flywheel health check")
+    doc.add_argument("--json", action="store_true", dest="json_output")
 
     jn = sub.add_parser("join", help="one-command agent onboarding: register (optional), print sanitized lane brief, show quickstart")
     jn.add_argument("--lane", default="O", help="lane to join (O, C1, C2, C3, S, or all; default: O)")
@@ -922,6 +735,29 @@ def _main(argv: list[str] | None = None) -> int:
     sr.add_argument("--run-id", default="calibration")
     sr.add_argument("--out", type=Path)
 
+    amem = ar_sub.add_parser("memory", help="structured cross-lane negative memory (Flywheel + local ledgers + lane notes)")
+    amem.add_argument("--lane", help="optional lane filter (O, C1, C2, C3, S)")
+    amem.add_argument("--failure-mode", dest="failure_mode",
+                      choices=("invariance_failed", "sbc_failed", "class_floor_broken", "real_gate_failed", "disputed", "retracted", "discarded"))
+    amem.add_argument("--limit", type=int, default=30)
+    amem.add_argument("--offline", action="store_true", help="skip Flywheel query and read local records only")
+    amem.add_argument("--out", type=Path, help="optional path to write a compact JSONL negative-memory mirror")
+    amem.add_argument("--json", action="store_true", dest="json_output")
+
+    apar = ar_sub.add_parser("pareto", help="multi-objective Pareto frontier per lane from Flywheel")
+    apar.add_argument("--lane", help="optional lane filter (O, C1, C2, C3)")
+    apar.add_argument("--json", action="store_true", dest="json_output")
+
+    acmp = ar_sub.add_parser("compose", help="compose C1 + C2 (+ optional C3) files into a Track O submission")
+    acmp.add_argument("--c1", type=Path, help="path to C1 warmup submission (default: C1/start.py)")
+    acmp.add_argument("--c2", type=Path, help="path to C2 kernel submission (default: C2/start.py)")
+    acmp.add_argument("--c3", type=Path, help="optional path to C3 transport submission")
+    acmp.add_argument("--warmup-fraction", type=float, default=0.50, dest="warmup_fraction")
+    acmp.add_argument("--out", type=Path, help="output path for composed Track O submission")
+    acmp.add_argument("--ablation-dir", type=Path, dest="ablation_dir",
+                      help="write full ablation matrix of composed variants into this directory")
+    acmp.add_argument("--json", action="store_true", dest="json_output")
+
     a = ap.parse_args(argv)
     if a.cmd == "list":
         print("samplers:", ", ".join(sorted(sampler.registry())))
@@ -934,6 +770,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "join":
         return _cmd_join(a)
+    if a.cmd == "doctor":
+        return _doctor_ops.cmd_doctor(a, root=ROOT)
     if a.cmd == "fetch-data":
         for m in models.load().values():
             print(f"{m.name}: {m.data_file()}")
@@ -1009,6 +847,12 @@ def _main(argv: list[str] | None = None) -> int:
             return handlers[a.ar_cmd](a)
         if a.ar_cmd == "eval-s":
             return _ar_eval_s(a)
+        if a.ar_cmd == "memory":
+            return _insights_ops.cmd_ar_memory(a, root=ROOT)
+        if a.ar_cmd == "pareto":
+            return _insights_ops.cmd_ar_pareto(a)
+        if a.ar_cmd == "compose":
+            return _insights_ops.cmd_ar_compose(a, root=ROOT)
         try:
             row = autoresearch.evaluate_lane_trial(
                 a.lane, a.hypothesis, models=_split_ids(a.models) or None, reps=a.reps, panel_seed=a.seed,
