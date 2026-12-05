@@ -48,6 +48,8 @@ THE ITERATION LOOP (SCREEN -> EVAL -> VERIFY)
    Edit ONLY `autoresearch/lanes/<LANE>/submission.py` (never `harness/`, `models/`, or `data/`).
 2. Fast diagnostic screen (a few models, small budget, no verdict) BEFORE a full eval:
      uv run apin autoresearch screen --lane <LANE>
+   Profile first, iterate on a fast local yardstick, and track noise-filtered Kendall's tau
+   (`apin_eval.yardstick`) against outer-loop official evals to catch proxy drift early.
 3. Official trial on the full panel (uses the host-wide queue lock; never pass `--no-queue` on a shared host):
      uv run apin autoresearch eval --lane <LANE> --run-id <handle>_<lane> --hypothesis "<one falsifiable sentence>"
    Only outcome `passed` has a speed-up. A change is kept when its speed-up beats the run best by

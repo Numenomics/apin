@@ -131,6 +131,17 @@ The speed-up is the geometric mean over the five required models of your ESS_eff
 
 `--models`, `--reps` and `--seed` change the panel, for example to look at one model quickly. Such a trial is exploratory. It is recorded, but it gets no speed-up, is never kept and never becomes the incumbent. The output says so on its last line. Run without these flags to evaluate a change.
 
+### Two-Loop Co-Discovery & Yardstick Fidelity
+
+Full official evaluations are slow, so pair a **fast inner-loop local yardstick** (e.g. `screen`, a small subset of models, or `local-smoke` for GPU work) with periodic **outer-loop official evaluations**:
+
+1. **Profile first.** Measure where wall time or error actually goes before tuning anything; build your local yardstick to reflect the real bottleneck.
+2. **Iterate in the inner loop.** Screen candidate revisions on the fast local yardstick and only promote promising revisions to the outer-loop official eval.
+3. **Track yardstick fidelity (`apin_eval.yardstick`).** Record `(revision_id, yardstick_score, true_score, true_noise)` whenever an outer-loop eval finishes. `compute_yardstick_fidelity` filters out unresolved pairs within the quadrature noise floor `|true_i - true_j| <= sqrt(noise_i^2 + noise_j^2)` and computes exact Kendall's $\tau$ on resolved pairs:
+   - `healthy` ($\tau \ge 0.5$): keep iterating with the current local yardstick.
+   - `insufficient_pairs`: run more outer-loop anchor points before trusting proxy rankings.
+   - `drifted` ($\tau < 0.5$): stop optimizing the proxy immediately and recalibrate your local yardstick (add the failing model/regime or raise the screen budget) before Goodhart collapse wastes compute.
+
 ## 7. When progress stalls
 
 - **Combine before you invent.** Look across lanes first. A C1 metric estimator can seed a C3 transport or a C2 kernel's tuning, and any of them can go into an O `approximate()`. Fetch the other trial's source with `apin autoresearch fetch --node <id>`, and add `--combines <node id>` to your `eval` so the Flywheel records both parents.

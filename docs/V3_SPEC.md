@@ -116,7 +116,8 @@ Three hardware profiles, **never pooled**. All user-facing primary metrics use *
    - Port 2–3 contrasting `harlequin` contenders (`102_bayessort`, `04_beating_pathfinder`, `06_nonlinear_annealing`) plus a native Rust worker to prove multi-paradigm, multi-language execution.
 3. **Slice 2 — First Real `gpu-T4` (16 GB) Colab End-to-End Run:**
    - Short Colab `T4` spike validating cold-cache timing, FP64 diff validation, device sync, balanced A/B ordering, and external host scoring.
-   - Ship 2–3 GPU-scale real posteriors fitting in 16 GB VRAM + paired BlackJAX baseline + 1 GPU-parallel contender.
+   - Ship 2–3 GPU-scale real posteriors fitting in 16 GB VRAM + paired JAX/BlackJAX baseline + 1 GPU-parallel contender.
+   - Ship optional `stanli` NUTS peer baseline adapter (`apin_eval/baselines/stanli.py`) and DuoDiscover two-loop yardstick-fidelity tracker (`apin_eval/yardstick.py`, noise-filtered Kendall's $\tau$ against outer-loop official evals).
 4. **Slice 3 — `evidence`, `repeated` (Amortized/SBI), `audit` & `harlequin` Showroom:**
    - Add `evidence` (analytical + cross-algorithm-verified `log Z` cases), `repeated(K)` (Energy Score / held-out `log q` + prior-only negative control), and `audit` (seeded fault generator + multi-sampler clean nulls + *"short NUTS + two-sample test"* baseline + `108_bayes_afl`-style contender).
    - Freeze `harlequin/shared/` and refresh `harlequin/README.md` as the curated 108-idea showroom linking graduated ideas to verified `apin` records.
