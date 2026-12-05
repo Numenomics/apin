@@ -1,0 +1,694 @@
+"""Per-run reliability scorer S(b, r) with reference-resolution exclusions and paired uncertainty.
+
+Implements V3_SPEC Section 3.1:
+  S(b, r) = sum_m w_m * P(one independent run on case m completes within budget b and meets rung r)
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Sequence
+
+import numpy as np
+
+from .contracts import (
+    DEFAULT_BUDGETS,
+    DEFAULT_RUNGS,
+    BudgetSpec,
+    CaseRungExclusion,
+    RungSpec,
+    RunSubmission,
+    TaskContract,
+)
+from .metrics import CoordinateRef, FunctionalErrors, GeometryQuery, evaluate_functionals
+from .mmd import MMDCalibration
+
+
+@dataclass(frozen=True)
+class CaseSpec:
+    """Benchmark case definition for the v3 referee."""
+
+    case_id: str
+    contract: TaskContract
+    weight: float
+    coord_refs: tuple[CoordinateRef, ...]
+    queries: tuple[GeometryQuery, ...] = ()
+    mmd_calibration: MMDCalibration | None = None
+
+    def __post_init__(self) -> None:
+        if self.weight <= 0 or not math.isfinite(self.weight):
+            raise ValueError(f"case weight must be positive finite, got {self.weight}")
+
+
+@dataclass(frozen=True)
+class EvaluatedRun:
+    """Per-run evaluation record for one independent RunSubmission."""
+
+    case_id: str
+    method_id: str
+    run_id: int
+    status: str
+    wall_seconds: float
+    functionals: FunctionalErrors | None
+    mmd: float | None
+    mmd_gated: bool
+    mmd_threshold: float | None
+    passes: dict[tuple[str, str], bool]
+    mmd_replicates: tuple[float, ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ContinuousErrorSummary:
+    """Continuous per-run error distribution summary for one (method, case)."""
+
+    n_runs: int
+    n_ok: int
+    median_wall_s: float
+    p90_wall_s: float
+    median_mean_err: float
+    p90_mean_err: float
+    median_spread_err: float
+    p90_spread_err: float
+    median_tail_err: float
+    p90_tail_err: float
+    median_query_err: float
+    p90_query_err: float
+    median_mmd: float | None
+    p90_mmd: float | None
+
+
+@dataclass(frozen=True)
+class PairedCell:
+    """Paired difference S_A(b, r) - S_B(b, r) with run-level and shared-reference uncertainty."""
+
+    budget: str
+    rung: str
+    score_a: float
+    score_b: float
+    delta: float
+    run_se: float
+    ref_se: float
+    total_se: float
+
+
+@dataclass(frozen=True)
+class ScorecardReport:
+    """Complete budget x rung scorecard, exclusions, continuous summaries, and rankings."""
+
+    methods: tuple[str, ...]
+    cases: tuple[CaseSpec, ...]
+    budgets: tuple[BudgetSpec, ...]
+    rungs: tuple[RungSpec, ...]
+    eligible_cases_by_rung: dict[str, tuple[str, ...]]
+    exclusions: tuple[CaseRungExclusion, ...]
+    evaluated_runs: tuple[EvaluatedRun, ...]
+    # (method_id, budget_name, rung_name) -> S(b, r) or None if no eligible cases
+    scores: dict[tuple[str, str, str], float | None]
+    # (method_id, case_id, budget_name, rung_name) -> pass rate in [0, 1]
+    case_pass_rates: dict[tuple[str, str, str, str], float]
+    # (method_id, rung_name) -> budget-weighted average S(b, r) or None
+    weighted_avg_by_rung: dict[tuple[str, str], float | None]
+    # rung_name -> ordered list of (method_id, weighted_avg)
+    rankings_by_rung: dict[str, tuple[tuple[str, float], ...]]
+    # (method_id, case_id) -> continuous error summary
+    error_summaries: dict[tuple[str, str], ContinuousErrorSummary]
+
+
+def check_case_rung_eligibility(case: CaseSpec, rung: RungSpec) -> CaseRungExclusion | None:
+    """Return a CaseRungExclusion if the case's reference cannot resolve `rung`, else None."""
+    ratio = rung.min_ref_resolution_ratio
+    max_mean_mcse = max((c.mean_mcse for c in case.coord_refs), default=0.0)
+    max_spread_mcse = max((c.spread_mcse for c in case.coord_refs), default=0.0)
+    max_tail_mcse = max((c.tail_mcse for c in case.coord_refs), default=0.0)
+    max_query_mcse = max((q.mcse for q in case.queries), default=0.0)
+
+    checks = [
+        ("mean_mcse", max_mean_mcse, rung.max_mean_err),
+        ("spread_mcse", max_spread_mcse, rung.max_spread_err),
+        ("tail_mcse", max_tail_mcse, rung.max_tail_err),
+        ("query_mcse", max_query_mcse, rung.max_query_err),
+    ]
+    mmd_cal = case.mmd_calibration
+    if case.contract.earns_joint_score and rung.use_mmd_gate and mmd_cal is not None and mmd_cal.status == "active":
+        mmd_limit = rung.max_mmd if rung.max_mmd is not None else mmd_cal.threshold
+        checks.append(("mmd_mcse", mmd_cal.mmd_mcse, mmd_limit))
+    failed: dict[str, float] = {}
+    reasons: list[str] = []
+    for label, mcse, tol in checks:
+        if mcse * ratio > tol:
+            failed[label] = mcse
+            failed[f"{label}_limit"] = tol / ratio
+            reasons.append(f"{label}={mcse:.4g} > tol/{ratio:g}={tol / ratio:.4g}")
+
+    if reasons:
+        return CaseRungExclusion(
+            case_id=case.case_id,
+            rung=rung.name,
+            reason="reference MCSE cannot resolve rung: " + "; ".join(reasons),
+            details=failed,
+        )
+    return None
+
+
+def _run_meets_rung(
+    functionals: FunctionalErrors,
+    mmd: float | None,
+    mmd_cal: MMDCalibration | None,
+    earns_joint: bool,
+    rung: RungSpec,
+) -> bool:
+    if functionals.max_mean_err > rung.max_mean_err:
+        return False
+    if functionals.max_spread_err > rung.max_spread_err:
+        return False
+    if functionals.max_tail_err > rung.max_tail_err:
+        return False
+    if functionals.max_query_err > rung.max_query_err:
+        return False
+    if earns_joint and rung.use_mmd_gate and mmd_cal is not None and mmd_cal.status == "active":
+        mmd_limit = rung.max_mmd if rung.max_mmd is not None else mmd_cal.threshold
+        if mmd is None or not math.isfinite(mmd) or mmd > mmd_limit:
+            return False
+    return True
+
+
+def evaluate_run(
+    case: CaseSpec,
+    submission: RunSubmission,
+    budgets: Sequence[BudgetSpec],
+    rungs: Sequence[RungSpec],
+) -> EvaluatedRun:
+    """Evaluate a single independent run on its own against all (budget, rung) pairs."""
+    all_fail = {(b.name, r.name): False for b in budgets for r in rungs}
+    mmd_cal = case.mmd_calibration
+    mmd_gated = bool(case.contract.earns_joint_score and mmd_cal is not None and mmd_cal.status == "active")
+    mmd_threshold = mmd_cal.threshold if mmd_cal is not None else None
+
+    if submission.status != "ok" or not math.isfinite(submission.wall_seconds) or submission.wall_seconds < 0.0:
+        return EvaluatedRun(
+            case_id=case.case_id,
+            method_id=submission.method_id,
+            run_id=submission.run_id,
+            status=submission.status,
+            wall_seconds=submission.wall_seconds,
+            functionals=None,
+            mmd=None,
+            mmd_gated=mmd_gated,
+            mmd_threshold=mmd_threshold,
+            passes=all_fail,
+            error=submission.error or f"run status={submission.status}",
+        )
+
+    if case.contract.output == "queries":
+        # Direct query output: competes on declared queries only, never earns a joint score.
+        if not submission.queries:
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=False,
+                mmd_threshold=None,
+                passes=all_fail,
+                error="missing queries dict",
+            )
+        q_signed: dict[str, float] = {}
+        q_err: dict[str, float] = {}
+        for q in case.queries:
+            if q.name not in submission.queries:
+                q_signed[q.name] = math.inf
+                q_err[q.name] = math.inf
+            else:
+                val = float(submission.queries[q.name])
+                s_err = math.inf if not math.isfinite(val) else (val - q.target) / q.scale
+                q_signed[q.name] = s_err
+                q_err[q.name] = abs(s_err)
+        funcs = FunctionalErrors(
+            max_mean_err=0.0,
+            max_spread_err=0.0,
+            max_tail_err=0.0,
+            max_query_err=max(q_err.values(), default=0.0),
+            query_err=q_err,
+            query_signed=q_signed,
+        )
+        mmd_val = None
+        mmd_reps: tuple[float, ...] = ()
+    else:
+        if submission.draws is None:
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=mmd_gated,
+                mmd_threshold=mmd_threshold,
+                passes=all_fail,
+                error="missing draws array",
+            )
+        try:
+            funcs = evaluate_functionals(
+                submission.draws,
+                submission.log_weights,
+                case.coord_refs,
+                queries=case.queries,
+                lp=submission.lp,
+            )
+            if case.contract.earns_joint_score and mmd_cal is not None:
+                mmd_val, mmd_reps = mmd_cal.score_with_replicates(submission.draws, submission.log_weights)
+            else:
+                mmd_val, mmd_reps = None, ()
+        except (ValueError, FloatingPointError) as exc:
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=mmd_gated,
+                mmd_threshold=mmd_threshold,
+                passes=all_fail,
+                error=str(exc),
+            )
+
+    passes: dict[tuple[str, str], bool] = {}
+    for rung in rungs:
+        acc_ok = _run_meets_rung(funcs, mmd_val, mmd_cal, case.contract.earns_joint_score, rung)
+        for budget in budgets:
+            passes[(budget.name, rung.name)] = bool(acc_ok and submission.wall_seconds <= budget.max_seconds)
+
+    return EvaluatedRun(
+        case_id=case.case_id,
+        method_id=submission.method_id,
+        run_id=submission.run_id,
+        status="ok",
+        wall_seconds=submission.wall_seconds,
+        functionals=funcs,
+        mmd=mmd_val,
+        mmd_gated=mmd_gated,
+        mmd_threshold=mmd_threshold,
+        passes=passes,
+        mmd_replicates=mmd_reps,
+    )
+
+
+def _summarize_runs(runs: Sequence[EvaluatedRun]) -> ContinuousErrorSummary:
+    ok_runs = [r for r in runs if r.functionals is not None]
+    walls = np.array([r.wall_seconds for r in runs], dtype=np.float64) if runs else np.array([math.nan])
+
+    def _med_p90(vals: list[float]) -> tuple[float, float]:
+        if not vals:
+            return math.inf, math.inf
+        arr = np.asarray(vals, dtype=np.float64)
+        method = "higher" if np.any(np.isinf(arr)) else "linear"
+        return float(np.quantile(arr, 0.50, method=method)), float(np.quantile(arr, 0.90, method=method))
+
+    mean_m, mean_90 = _med_p90([r.functionals.max_mean_err for r in ok_runs if r.functionals is not None])
+    sp_m, sp_90 = _med_p90([r.functionals.max_spread_err for r in ok_runs if r.functionals is not None])
+    tail_m, tail_90 = _med_p90([r.functionals.max_tail_err for r in ok_runs if r.functionals is not None])
+    q_m, q_90 = _med_p90([r.functionals.max_query_err for r in ok_runs if r.functionals is not None])
+    mmds = [r.mmd for r in ok_runs if r.mmd is not None]
+    mmd_m, mmd_90 = (_med_p90(mmds) if mmds else (None, None))
+
+    return ContinuousErrorSummary(
+        n_runs=len(runs),
+        n_ok=len(ok_runs),
+        median_wall_s=float(np.median(walls)),
+        p90_wall_s=float(np.quantile(walls, 0.90)),
+        median_mean_err=mean_m,
+        p90_mean_err=mean_90,
+        median_spread_err=sp_m,
+        p90_spread_err=sp_90,
+        median_tail_err=tail_m,
+        p90_tail_err=tail_90,
+        median_query_err=q_m,
+        p90_query_err=q_90,
+        median_mmd=mmd_m,
+        p90_mmd=mmd_90,
+    )
+
+
+def score_benchmark(
+    cases: Sequence[CaseSpec],
+    submissions: Sequence[RunSubmission],
+    *,
+    budgets: Sequence[BudgetSpec] = DEFAULT_BUDGETS,
+    rungs: Sequence[RungSpec] = DEFAULT_RUNGS,
+) -> ScorecardReport:
+    """Score independent runs across all cases, budgets, and rungs."""
+    if not cases:
+        raise ValueError("at least one CaseSpec is required")
+    case_map = {c.case_id: c for c in cases}
+    if len(case_map) != len(cases):
+        raise ValueError("duplicate case_id in cases")
+
+    # 1. Reference-resolution eligibility check (uniformly applied across all methods)
+    exclusions: list[CaseRungExclusion] = []
+    eligible_by_rung: dict[str, tuple[str, ...]] = {}
+    for rung in rungs:
+        elig: list[str] = []
+        for case in cases:
+            excl = check_case_rung_eligibility(case, rung)
+            if excl is not None:
+                exclusions.append(excl)
+            else:
+                elig.append(case.case_id)
+        eligible_by_rung[rung.name] = tuple(elig)
+
+    # 2. Evaluate each independent run on its own
+    methods = tuple(dict.fromkeys(s.method_id for s in submissions))
+    eval_runs: list[EvaluatedRun] = []
+    grouped: dict[tuple[str, str], list[EvaluatedRun]] = {}
+    for sub in submissions:
+        if sub.case_id not in case_map:
+            raise KeyError(f"submission references unknown case_id {sub.case_id!r}")
+        ev = evaluate_run(case_map[sub.case_id], sub, budgets, rungs)
+        eval_runs.append(ev)
+        grouped.setdefault((sub.method_id, sub.case_id), []).append(ev)
+
+    # 3. Per-case pass rates (missing cases for a method cleanly contribute 0.0)
+    case_pass_rates: dict[tuple[str, str, str, str], float] = {}
+    error_summaries: dict[tuple[str, str], ContinuousErrorSummary] = {}
+    for m in methods:
+        for c in cases:
+            runs = grouped.get((m, c.case_id), [])
+            error_summaries[(m, c.case_id)] = _summarize_runs(runs)
+            for b in budgets:
+                for r in rungs:
+                    rate = float(np.mean([ev.passes[(b.name, r.name)] for ev in runs])) if runs else 0.0
+                    case_pass_rates[(m, c.case_id, b.name, r.name)] = rate
+
+    # 4. Aggregate S(b, r) over eligible cases for each rung
+    scores: dict[tuple[str, str, str], float | None] = {}
+    for r in rungs:
+        elig_ids = eligible_by_rung[r.name]
+        if not elig_ids:
+            for m in methods:
+                for b in budgets:
+                    scores[(m, b.name, r.name)] = None
+            continue
+        w_total = sum(case_map[cid].weight for cid in elig_ids)
+        norm_w = {cid: case_map[cid].weight / w_total for cid in elig_ids}
+        for m in methods:
+            for b in budgets:
+                scores[(m, b.name, r.name)] = sum(
+                    norm_w[cid] * case_pass_rates[(m, cid, b.name, r.name)] for cid in elig_ids
+                )
+
+    # 5. Weighted average across fixed budgets within each rung + ranking
+    b_total = sum(b.weight for b in budgets)
+    weighted_avg: dict[tuple[str, str], float | None] = {}
+    rankings: dict[str, tuple[tuple[str, float], ...]] = {}
+    for r in rungs:
+        ranked: list[tuple[str, float]] = []
+        for m in methods:
+            vals = [scores[(m, b.name, r.name)] for b in budgets]
+            if any(v is None for v in vals):
+                weighted_avg[(m, r.name)] = None
+            else:
+                avg = sum(b.weight * float(v) for b, v in zip(budgets, vals)) / b_total
+                weighted_avg[(m, r.name)] = avg
+                ranked.append((m, avg))
+        ranked.sort(key=lambda kv: (-kv[1], kv[0]))
+        rankings[r.name] = tuple(ranked)
+
+    return ScorecardReport(
+        methods=methods,
+        cases=tuple(cases),
+        budgets=tuple(budgets),
+        rungs=tuple(rungs),
+        eligible_cases_by_rung=eligible_by_rung,
+        exclusions=tuple(exclusions),
+        evaluated_runs=tuple(eval_runs),
+        scores=scores,
+        case_pass_rates=case_pass_rates,
+        weighted_avg_by_rung=weighted_avg,
+        rankings_by_rung=rankings,
+        error_summaries=error_summaries,
+    )
+
+
+def _perturbed_pass(
+    ev: EvaluatedRun,
+    case: CaseSpec,
+    budget: BudgetSpec,
+    rung: RungSpec,
+    eps_mean: dict[str, float],
+    eps_spread: dict[str, float],
+    eps_tail: dict[str, tuple[float, float]],
+    eps_query: dict[str, float],
+    mmd_rep_idx: int | None,
+) -> bool:
+    """Re-evaluate pass/fail for one run under a shared reference replicate."""
+    if ev.functionals is None or ev.wall_seconds > budget.max_seconds:
+        return False
+    f = ev.functionals
+    for c in case.coord_refs:
+        if c.name in f.coord_mean_signed:
+            if abs(f.coord_mean_signed[c.name] - eps_mean[c.name]) > rung.max_mean_err:
+                return False
+        if c.name in f.coord_spread_signed:
+            if abs(f.coord_spread_signed[c.name] - eps_spread[c.name]) > rung.max_spread_err:
+                return False
+        if c.name in f.coord_tail_signed:
+            t05, t95 = f.coord_tail_signed[c.name]
+            e05, e95 = eps_tail[c.name]
+            if max(abs(t05 - e05), abs(t95 - e95)) > rung.max_tail_err:
+                return False
+    for q in case.queries:
+        if q.name in f.query_signed:
+            if abs(f.query_signed[q.name] - eps_query[q.name]) > rung.max_query_err:
+                return False
+    if case.contract.earns_joint_score and rung.use_mmd_gate and case.mmd_calibration is not None:
+        if case.mmd_calibration.status == "active":
+            limit = rung.max_mmd if rung.max_mmd is not None else case.mmd_calibration.threshold
+            mmd_val = (
+                ev.mmd_replicates[mmd_rep_idx]
+                if (mmd_rep_idx is not None and mmd_rep_idx < len(ev.mmd_replicates))
+                else ev.mmd
+            )
+            if mmd_val is None or not math.isfinite(mmd_val) or mmd_val > limit:
+                return False
+    return True
+
+
+def compare_methods_paired(
+    report: ScorecardReport,
+    method_a: str,
+    method_b: str,
+    *,
+    n_ref_draws: int = 200,
+    paired_runs: bool = False,
+    seed: int = 0,
+) -> list[PairedCell]:
+    """Compare two methods jointly propagating shared reference uncertainty across cases.
+
+    Defaults to `paired_runs=False` (independent run-level Bernoulli variance across runs);
+    set `paired_runs=True` only when run IDs represent genuinely matched pairs.
+    Active MMD gates are evaluated on shared reference bootstrap replicates so candidate
+    MMDs can move independently or in opposite directions on each reference replicate.
+    """
+    case_map = {c.case_id: c for c in report.cases}
+    by_mc: dict[tuple[str, str], list[EvaluatedRun]] = {}
+    for ev in report.evaluated_runs:
+        by_mc.setdefault((ev.method_id, ev.case_id), []).append(ev)
+
+    rng = np.random.default_rng(seed)
+    # Pre-draw shared reference perturbations/replicates per case so both methods see identical references.
+    ref_shifts: dict[
+        str,
+        list[tuple[dict[str, float], dict[str, float], dict[str, tuple[float, float]], dict[str, float], int | None]],
+    ] = {}
+    for c in report.cases:
+        n_mmd_reps = (
+            len(c.mmd_calibration.ref_rep_self_terms)
+            if (
+                c.contract.earns_joint_score
+                and c.mmd_calibration is not None
+                and c.mmd_calibration.status == "active"
+                and c.mmd_calibration.ref_rep_self_terms is not None
+            )
+            else 0
+        )
+        has_mcse = (
+            any(cr.mean_mcse > 0 or cr.spread_mcse > 0 or cr.tail_mcse > 0 for cr in c.coord_refs)
+            or any(q.mcse > 0 for q in c.queries)
+            or n_mmd_reps > 0
+        )
+        if not has_mcse:
+            ref_shifts[c.case_id] = []
+            continue
+        draws_c = []
+        for t in range(n_ref_draws):
+            em = {cr.name: float(rng.normal(0.0, cr.mean_mcse)) if cr.mean_mcse > 0 else 0.0 for cr in c.coord_refs}
+            es = {cr.name: float(rng.normal(0.0, cr.spread_mcse)) if cr.spread_mcse > 0 else 0.0 for cr in c.coord_refs}
+            et = {
+                cr.name: (
+                    float(rng.normal(0.0, cr.tail_mcse)) if cr.tail_mcse > 0 else 0.0,
+                    float(rng.normal(0.0, cr.tail_mcse)) if cr.tail_mcse > 0 else 0.0,
+                )
+                for cr in c.coord_refs
+            }
+            eq = {q.name: float(rng.normal(0.0, q.mcse)) if q.mcse > 0 else 0.0 for q in c.queries}
+            rep_idx = int(rng.integers(0, n_mmd_reps)) if n_mmd_reps > 0 else None
+            draws_c.append((em, es, et, eq, rep_idx))
+        ref_shifts[c.case_id] = draws_c
+
+    cells: list[PairedCell] = []
+    for r in report.rungs:
+        elig = report.eligible_cases_by_rung[r.name]
+        if not elig:
+            continue
+        w_total = sum(case_map[cid].weight for cid in elig)
+        norm_w = {cid: case_map[cid].weight / w_total for cid in elig}
+        for b in report.budgets:
+            sa = float(report.scores[(method_a, b.name, r.name)] or 0.0)
+            sb = float(report.scores[(method_b, b.name, r.name)] or 0.0)
+            delta = sa - sb
+
+            # Run-level variance across cases (matched by run_id when paired_runs=True)
+            var_run = 0.0
+            for cid in elig:
+                w = norm_w[cid]
+                ra = by_mc.get((method_a, cid), [])
+                rb = by_mc.get((method_b, cid), [])
+                map_a = {ev.run_id: ev for ev in ra}
+                map_b = {ev.run_id: ev for ev in rb}
+                if (
+                    paired_runs
+                    and ra
+                    and rb
+                    and len(map_a) == len(ra)
+                    and len(map_b) == len(rb)
+                    and map_a.keys() == map_b.keys()
+                ):
+                    diffs = np.array(
+                        [
+                            float(map_a[rid].passes[(b.name, r.name)]) - float(map_b[rid].passes[(b.name, r.name)])
+                            for rid in sorted(map_a)
+                        ],
+                        dtype=np.float64,
+                    )
+                    v_case = float(np.var(diffs, ddof=1) / len(diffs)) if len(diffs) > 1 else 0.0
+                else:
+                    pa = report.case_pass_rates[(method_a, cid, b.name, r.name)]
+                    pb = report.case_pass_rates[(method_b, cid, b.name, r.name)]
+                    va = pa * (1.0 - pa) / len(ra) if ra else 0.0
+                    vb = pb * (1.0 - pb) / len(rb) if rb else 0.0
+                    v_case = va + vb
+                var_run += (w * w) * v_case
+            run_se = math.sqrt(max(0.0, var_run))
+
+            # Shared reference uncertainty propagated jointly to A and B
+            any_noisy = any(ref_shifts[cid] for cid in elig)
+            if not any_noisy:
+                ref_se = 0.0
+            else:
+                deltas = np.empty(n_ref_draws, dtype=np.float64)
+                for t in range(n_ref_draws):
+                    da_t = 0.0
+                    db_t = 0.0
+                    for cid in elig:
+                        w = norm_w[cid]
+                        if not ref_shifts[cid]:
+                            da_t += w * report.case_pass_rates[(method_a, cid, b.name, r.name)]
+                            db_t += w * report.case_pass_rates[(method_b, cid, b.name, r.name)]
+                            continue
+                        em, es, et, eq, emmd = ref_shifts[cid][t]
+                        case = case_map[cid]
+                        ra = by_mc.get((method_a, cid), [])
+                        rb = by_mc.get((method_b, cid), [])
+                        pa_t = (
+                            float(np.mean([_perturbed_pass(ev, case, b, r, em, es, et, eq, emmd) for ev in ra]))
+                            if ra
+                            else 0.0
+                        )
+                        pb_t = (
+                            float(np.mean([_perturbed_pass(ev, case, b, r, em, es, et, eq, emmd) for ev in rb]))
+                            if rb
+                            else 0.0
+                        )
+                        da_t += w * pa_t
+                        db_t += w * pb_t
+                    deltas[t] = da_t - db_t
+                ref_se = float(np.std(deltas, ddof=1)) if n_ref_draws > 1 else 0.0
+
+            cells.append(
+                PairedCell(
+                    budget=b.name,
+                    rung=r.name,
+                    score_a=sa,
+                    score_b=sb,
+                    delta=delta,
+                    run_se=run_se,
+                    ref_se=ref_se,
+                    total_se=math.hypot(run_se, ref_se),
+                )
+            )
+    return cells
+
+
+def format_scorecard(report: ScorecardReport) -> str:
+    """Render a clean Markdown budget x rung scorecard table, exclusions, and error summaries."""
+    lines: list[str] = []
+    lines.append("### S(b, r) Per-Run Reliability Table")
+    header = ["Method", "Rung"] + [f"{b.name} ({b.max_seconds:g}s)" for b in report.budgets] + ["Weighted Avg"]
+    lines.append("| " + " | ".join(header) + " |")
+    lines.append("| " + " | ".join(["---"] * len(header)) + " |")
+
+    for r in report.rungs:
+        ranked = [m for m, _ in report.rankings_by_rung[r.name]] or list(report.methods)
+        for m in ranked:
+            cells = []
+            for b in report.budgets:
+                val = report.scores[(m, b.name, r.name)]
+                cells.append("n/a" if val is None else f"{val:.3f}")
+            avg = report.weighted_avg_by_rung[(m, r.name)]
+            avg_s = "n/a" if avg is None else f"{avg:.3f}"
+            lines.append("| " + " | ".join([m, r.name, *cells, avg_s]) + " |")
+
+    if report.exclusions:
+        lines.append("")
+        lines.append("### Reference-Resolution Exclusions")
+        for ex in report.exclusions:
+            lines.append(f"- `{ex.case_id}` excluded from **{ex.rung}**: {ex.reason}")
+
+    mmd_cases = [c for c in report.cases if c.mmd_calibration is not None]
+    if mmd_cases:
+        lines.append("")
+        lines.append("### asinh-MMD Calibration & Gate Status")
+        for c in mmd_cases:
+            cal = c.mmd_calibration
+            assert cal is not None
+            note = f" ({cal.calibration_note})" if cal.calibration_note else ""
+            lines.append(
+                f"- `{c.case_id}`: status=**{cal.status}**, defect=\"{cal.defect_description}\", "
+                f"threshold={cal.threshold:.4f}, power={cal.power:.2f}, mmd_mcse={cal.mmd_mcse:.4f}{note}"
+            )
+
+    lines.append("")
+    lines.append("### Continuous Per-Run Error Summaries (median / p90)")
+    lines.append("| Method | Case | OK/N | Wall (s) | Mean err | Spread err | Tail err | Query err | asinh-MMD |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for m in report.methods:
+        for c in report.cases:
+            s = report.error_summaries[(m, c.case_id)]
+            mmd_s = "n/a" if s.median_mmd is None else f"{s.median_mmd:.4f} / {s.p90_mmd:.4f}"
+            lines.append(
+                f"| {m} | {c.case_id} | {s.n_ok}/{s.n_runs} | "
+                f"{s.median_wall_s:.3f} / {s.p90_wall_s:.3f} | "
+                f"{s.median_mean_err:.3f} / {s.p90_mean_err:.3f} | "
+                f"{s.median_spread_err:.3f} / {s.p90_spread_err:.3f} | "
+                f"{s.median_tail_err:.3f} / {s.p90_tail_err:.3f} | "
+                f"{s.median_query_err:.3f} / {s.p90_query_err:.3f} | {mmd_s} |"
+            )
+    return "\n".join(lines)
