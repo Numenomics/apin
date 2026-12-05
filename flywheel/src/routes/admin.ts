@@ -299,6 +299,11 @@ export const opAdminVerifyNode: Op = async (ctx, payload) => {
     ? existing.real_gate_by ?? null
     : gateValues.some((v) => v !== null) ? handle : null;
   const now = nowIso();
+  // Preserve existing state_by/state_at when the request changes neither verified, state, nor verdict (S16).
+  const stateUnchanged =
+    !verdictGiven && verified === Number(existing.verified ?? 0) && state === (existing.state ?? "unverified");
+  const nextStateBy = stateUnchanged ? (existing.state_by ?? handle) : handle;
+  const nextStateAt = stateUnchanged ? (existing.state_at ?? now) : now;
   // Guarded on what this request read: the subject (source, lane, yardstick), the state and the
   // stored verdict. A write in between (a new source that cleared the verdict, a verifier's
   // result, a purge) makes the update a no-op and the request 409, so a verdict read before it
@@ -313,7 +318,7 @@ export const opAdminVerifyNode: Op = async (ctx, payload) => {
          WHERE id = ? AND ${guardCols.map((c) => `${c} IS ?`).join(" AND ")}
          RETURNING id`
       )
-      .bind(verified, state, handle, now, ...gateValues, gateBy, nodeId, ...guardCols.map((c) => kept[c] ?? null)),
+      .bind(verified, state, nextStateBy, nextStateAt, ...gateValues, gateBy, nodeId, ...guardCols.map((c) => kept[c] ?? null)),
     // The queue follows in the same transaction, conditioned on `changes() > 0` so a 409-rejected
     // optimistic update can NEVER touch or erase valid queue diagnostics even within the same ms (S17):
     //   - Any committed verdict replacement (verdictGiven, regardless of verified=0/1) clears stale

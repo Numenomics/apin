@@ -248,6 +248,15 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
       bearer(verifierTok)
     );
     assert.equal(vFailM.status, 200);
+    // S16: No-op `{ verified: false }` without verdict fields on a disputed metrics-only trial must preserve state_by/state_at & diagnostics!
+    const noopUnverify = await reqJson(
+      env,
+      "POST",
+      "/api/admin/nodes/C1%3Ar1%3Ametrics_only_fail/verify",
+      { verified: false },
+      ADMIN
+    );
+    assert.equal(noopUnverify.status, 200);
 
     const allRes = await reqJson(env, "GET", "/api/negative-memory");
     assert.equal(allRes.status, 200);

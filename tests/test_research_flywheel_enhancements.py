@@ -254,6 +254,20 @@ def transition(tuning, chain, oracle, rng):
     )
     assert sc_draws.shape == (20, 3) and np.allclose(sc_draws, 0.0)
 
+    # S18: deterministic extreme draws beyond +-8 must match v2_lanes.UNIFORM01_LO / UNIFORM01_HI exactly
+    class _ExtremeRng:
+        def standard_normal(self, shape):
+            arr = np.empty(shape, dtype=np.float64)
+            arr.flat[0] = -12.0
+            arr.flat[1] = 12.0
+            arr.flat[2:] = 0.0
+            return arr
+
+    u_ext = sc_ns["_compose_sample_aux"]("uniform_01", 1, 3, True, _ExtremeRng())
+    assert u_ext[0] == pytest.approx(v2_lanes.UNIFORM01_LO, rel=0, abs=1e-30)
+    assert u_ext[1] == pytest.approx(v2_lanes.UNIFORM01_HI, rel=0, abs=1e-30)
+    assert np.all((u_ext >= v2_lanes.UNIFORM01_LO) & (u_ext <= v2_lanes.UNIFORM01_HI))
+
     # 4. Dense C1 metric must fail cleanly with ValueError instead of KeyError (S6)
     c1_dense = """
 import numpy as np
