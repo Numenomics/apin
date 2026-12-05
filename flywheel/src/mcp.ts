@@ -341,7 +341,7 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "v3_overview",
     description:
-      "Return apin v3 universal arena counts and top leaderboard entries per (arena, hardware_profile) view (posterior, evidence, repeated, audit).",
+      "Return apin v3 universal arena counts and top leaderboard entries per (arena, hardware_profile) view (posterior, evidence, repeated, audit, optimum, pde).",
     inputSchema: {
       type: "object",
       properties: {
@@ -356,7 +356,7 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "v3_leaderboard",
     description:
-      "Return ranked apin v3 arena runs filtered by arena (posterior|evidence|repeated|audit), profile (cpu-1|cpu-N|gpu-T4), suite, provenance (verified|all), and limit.",
+      "Return ranked apin v3 arena runs filtered by arena (posterior|evidence|repeated|audit|optimum|pde), profile (cpu-1|cpu-N|gpu-T4), suite, provenance (verified|all), and limit.",
     inputSchema: {
       type: "object",
       properties: {
@@ -374,7 +374,7 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "v3_post_run",
     description:
-      "Post a claimed apin v3 arena run (posterior|evidence|repeated|audit) with S(b,r) reliability scores, primary_score, wall_s_median, and bounded metrics (<= 16 KiB).",
+      "Post a claimed apin v3 arena run (posterior|evidence|repeated|audit|optimum|pde) with S(b,r) reliability scores, primary_score, wall_s_median, and bounded metrics (<= 16 KiB).",
     inputSchema: {
       type: "object",
       required: [

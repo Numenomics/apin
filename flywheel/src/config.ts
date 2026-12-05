@@ -66,8 +66,8 @@ export const LIMITS = {
 } as const;
 
 export const V3_RELEASE_ID = "v3-arena-v1";
-export const V3_ARENAS = ["posterior", "evidence", "repeated", "audit"] as const;
-export const V3_OUTPUT_CONTRACTS = ["distribution", "queries", "evidence", "audit"] as const;
+export const V3_ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"] as const;
+export const V3_OUTPUT_CONTRACTS = ["distribution", "queries", "evidence", "audit", "optimum", "pde_solution"] as const;
 export const V3_ACCESS_CONTRACTS = ["blackbox", "whitebox", "simulator", "multifidelity"] as const;
 export const V3_HARDWARE_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"] as const;
 export const V3_PROVENANCE = ["claimed", "verified"] as const;

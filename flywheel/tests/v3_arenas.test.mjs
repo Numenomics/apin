@@ -133,6 +133,112 @@ describe("apin v3 arenas (migration 0010, REST API, MCP, static assets)", () => 
     assert.equal(mfOk.status, 201);
     assert.equal(mfOk.json.run.access_contract, "multifidelity");
 
+    // Slice 6: optimum and pde arenas + output contracts persist through migration 0012
+    const optOk = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs",
+      sampleRun({
+        id: "v3:test:opt1",
+        arena: "optimum",
+        output_contract: "optimum",
+        access_contract: "blackbox",
+        suite: "nonconvex_certified",
+        method: "annealed_tunneling_opt",
+        s_standard: 1.0,
+        primary_score: 1.0,
+      }),
+      { Authorization: `Bearer ${aliceToken}` }
+    );
+    assert.equal(optOk.status, 201);
+    assert.equal(optOk.json.run.arena, "optimum");
+    assert.equal(optOk.json.run.output_contract, "optimum");
+
+    const pdeOk = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs",
+      sampleRun({
+        id: "v3:test:pde1",
+        arena: "pde",
+        output_contract: "pde_solution",
+        access_contract: "whitebox",
+        suite: "highd_forward",
+        method: "low_rank_spectral_pde",
+        s_standard: 1.0,
+        primary_score: 1.0,
+      }),
+      { Authorization: `Bearer ${aliceToken}` }
+    );
+    assert.equal(pdeOk.status, 201);
+    assert.equal(pdeOk.json.run.arena, "pde");
+    assert.equal(pdeOk.json.run.output_contract, "pde_solution");
+
+    // S6: primary_score must equal s_standard in [0, 1] on optimum and pde
+    const inflatedOpt = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs",
+      sampleRun({
+        id: "v3:test:opt_bad",
+        arena: "optimum",
+        output_contract: "optimum",
+        s_standard: 0.5,
+        primary_score: 99.0,
+      }),
+      { Authorization: `Bearer ${aliceToken}` }
+    );
+    assert.equal(inflatedOpt.status, 400);
+    assert.equal(inflatedOpt.json.error, "invalid_primary_score");
+
+    const missingStdPde = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs",
+      sampleRun({
+        id: "v3:test:pde_bad",
+        arena: "pde",
+        output_contract: "pde_solution",
+        s_standard: null,
+        primary_score: 1.0,
+      }),
+      { Authorization: `Bearer ${aliceToken}` }
+    );
+    assert.equal(missingStdPde.status, 400);
+    assert.equal(missingStdPde.json.error, "invalid_primary_score");
+
+    // S6: verify path also rejects mismatched primary_score and derives primary_score from s_standard
+    const badVerifyOpt = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs/v3%3Atest%3Aopt1/verify",
+      { s_standard: 0.75, primary_score: 2.0 },
+      { Authorization: `Bearer ${bobToken}` }
+    );
+    assert.equal(badVerifyOpt.status, 400);
+    assert.equal(badVerifyOpt.json.error, "invalid_primary_score");
+
+    const okVerifyOpt = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs/v3%3Atest%3Aopt1/verify",
+      { s_standard: 0.75 },
+      { Authorization: `Bearer ${bobToken}` }
+    );
+    assert.equal(okVerifyOpt.status, 200);
+    assert.equal(okVerifyOpt.json.run.primary_score, 0.75);
+    assert.equal(okVerifyOpt.json.run.s_standard, 0.75);
+
+    const badOptContract = await reqJson(
+      env,
+      "POST",
+      "/api/v3/runs",
+      sampleRun({ arena: "optimum", output_contract: "pde_solution", workload: "single" }),
+      { Authorization: `Bearer ${aliceToken}` }
+    );
+    assert.equal(badOptContract.status, 400);
+    assert.equal(badOptContract.json.error, "incompatible_contract");
+
     // Incompatible (arena, output_contract, workload) rejected (S4)
     const badContract = await reqJson(
       env,
@@ -394,7 +500,7 @@ describe("apin v3 arenas (migration 0010, REST API, MCP, static assets)", () => 
 
     const arenas = new Set(baseline.runs.map((r) => r.arena));
     const profiles = new Set(baseline.runs.map((r) => r.hardware_profile));
-    for (const a of ["posterior", "evidence", "repeated", "audit"]) assert.ok(arenas.has(a));
+    for (const a of ["posterior", "evidence", "repeated", "audit", "optimum", "pde"]) assert.ok(arenas.has(a));
     for (const p of ["cpu-1", "cpu-N", "gpu-T4"]) assert.ok(profiles.has(p));
     for (const r of baseline.runs) {
       assert.equal(r.source, "baseline_snapshot");

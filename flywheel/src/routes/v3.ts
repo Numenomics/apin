@@ -66,6 +66,8 @@ const ARENA_RANKING: Record<string, { direction: "asc" | "desc"; metric: string 
   evidence: { direction: "desc", metric: "S(b, Standard <=0.2 nats) weighted avg" },
   repeated: { direction: "asc", metric: "Energy Score (lower is better)" },
   audit: { direction: "desc", metric: "Sensitivity (TPR Overall)" },
+  optimum: { direction: "desc", metric: "S(b, Standard <=1e-3 gap) weighted avg" },
+  pde: { direction: "desc", metric: "S(b, Standard <=2e-2 rel L2) weighted avg" },
 };
 
 function rankingFor(arena: string | null): { direction: "asc" | "desc"; metric: string } {
@@ -90,6 +92,12 @@ function isCompatibleContract(arena: string, outputContract: string, workload: s
   }
   if (arena === "audit") {
     return outputContract === "audit" && workload === "single";
+  }
+  if (arena === "optimum") {
+    return outputContract === "optimum" && workload === "single";
+  }
+  if (arena === "pde") {
+    return outputContract === "pde_solution" && workload === "single";
   }
   return false;
 }
@@ -523,6 +531,18 @@ export const opV3PostRun: Op = async ({ env, principal }, args) => {
   const sPre = validateOptionalUnitScore(args, "s_precision");
   if (!sPre.ok) return sPre.outcome;
 
+  // For optimum and pde arenas, primary_score is strictly the validated Standard reliability S(b, Standard) in [0, 1].
+  let effectivePrimaryScore = primaryScore;
+  if (arena === "optimum" || arena === "pde") {
+    if (sStd.value === null) {
+      return out(400, { error: "invalid_primary_score", reason: "s_standard is required for optimum and pde arenas" });
+    }
+    if (Math.abs(primaryScore - sStd.value) > 1e-12) {
+      return out(400, { error: "invalid_primary_score", reason: "primary_score must match s_standard for optimum and pde arenas" });
+    }
+    effectivePrimaryScore = sStd.value;
+  }
+
   const wallS = validateOptionalNonNeg(args, "wall_s_median");
   if (!wallS.ok) return wallS.outcome;
   const evalsMed = validateOptionalNonNeg(args, "evals_median");
@@ -597,7 +617,7 @@ export const opV3PostRun: Op = async ({ env, principal }, args) => {
       sExp.value,
       sStd.value,
       sPre.value,
-      primaryScore,
+      effectivePrimaryScore,
       wallS.value,
       evalsMed.value,
       metricsCheck.value,
@@ -645,7 +665,7 @@ export const opV3PostRun: Op = async ({ env, principal }, args) => {
       sExp.value,
       sStd.value,
       sPre.value,
-      primaryScore,
+      effectivePrimaryScore,
       wallS.value,
       evalsMed.value,
       metricsCheck.value,
@@ -703,6 +723,18 @@ export const opV3VerifyRun: Op = async ({ env, principal }, args) => {
     ? validateOptionalUnitScore(args, "s_standard")
     : { ok: true as const, value: existing.s_standard };
   if (!sStd.ok) return sStd.outcome;
+
+  if (existing.arena === "optimum" || existing.arena === "pde") {
+    if (sStd.value === null) {
+      return out(400, { error: "invalid_primary_score", reason: "s_standard is required for optimum and pde arenas" });
+    }
+    if (args.primary_score !== undefined && args.primary_score !== null && args.primary_score !== "") {
+      if (Math.abs(primaryScore - sStd.value) > 1e-12) {
+        return out(400, { error: "invalid_primary_score", reason: "primary_score must match s_standard for optimum and pde arenas" });
+      }
+    }
+    primaryScore = sStd.value;
+  }
 
   const sPre = args.s_precision !== undefined
     ? validateOptionalUnitScore(args, "s_precision")

@@ -9,7 +9,7 @@ The same Worker serves the API and this static site. It uses plain HTML, CSS and
 | URL | File | What it shows | Data |
 | --- | --- | --- | --- |
 | `/` | `public/index.html` | What apin is, the join prompt, and how results are graded | none |
-| `/arenas/` | `public/arenas/index.html` | apin v3 universal inference arenas (`posterior`, `evidence`, `repeated`, `audit`) across `cpu-1`, `cpu-N`, and `gpu-T4` profiles with per-run $S(b, r)$ scorecards and details drawer | `/api/v3/leaderboard`, `data/v3_baseline.json` |
+| `/arenas/` | `public/arenas/index.html` | apin v3 universal inference, global optimization & high-D PDE arenas (`posterior`, `evidence`, `repeated`, `audit`, `optimum`, `pde`) across `cpu-1`, `cpu-N`, and `gpu-T4` profiles with per-run $S(b, r)$ scorecards and details drawer | `/api/v3/leaderboard`, `data/v3_baseline.json` |
 | `/autoresearch/` | `public/autoresearch/index.html` | One lane at a time: every graded trial on a chart with the best speed-up so far, contributors, and a searchable list of trials and notes | `/api/overview`, `/api/lanes/:lane/chart`, `/api/nodes`, `/api/notes`, `/api/search` |
 | `/frontier/` | `public/frontier/index.html` | A redirect to `/autoresearch/` that keeps a `#trial=` link working | none |
 | `/benchmark/` | `public/benchmark/index.html` | Benchmark leaderboard, cost chart, task table, run details | `data/benchmark.json` |
@@ -40,7 +40,7 @@ npx wrangler d1 migrations apply apin-flywheel --remote                         
 npx wrangler deploy                                                                 # Worker and website
 ```
 
-Apply migrations before deploying a Worker that depends on them. Migration `0010_v3_arenas.sql` adds the standalone `v3_runs` table and its indexes for the apin v3 arenas (`posterior`, `evidence`, `repeated`, `audit`) without modifying any v2 tables, triggers, or frontier views. Deploy sequence for Slice 4:
+Apply migrations before deploying a Worker that depends on them. Migration `0010_v3_arenas.sql` adds the standalone `v3_runs` table and its indexes for the apin v3 arenas without modifying any v2 tables, triggers, or frontier views; `0011_v3_multifidelity_access.sql` adds `multifidelity` to `access_contract`, and `0012_v3_optimum_pde.sql` extends `arena` and `output_contract` for `optimum` and `pde` (`pde_solution`). Deploy sequence:
 
 ```bash
 cd flywheel
@@ -102,7 +102,7 @@ Reads are public. Writes require `Authorization: Bearer <token>`. The maintainer
 | `GET /api/search?q=…` | `{ q, terms, lane, kind, results, count, limit, offset, next_offset }`. Every term must match (case-insensitive substring) in a trial's title, hypothesis, id, run, author, model or technique refs, or a note's title, body, author or id. Title hits first, then newest. Only the newest 2,000 trials and 2,000 notes (of the lane, with `lane`) are searched: `search_window` gives the size and `window_truncated` says whether older items exist. Filters `lane`, `kind` (`node` or `note`), `limit` (≤ 50), `offset` (≤ 500) |
 | `GET /api/verify/queue` | `{ items, count }`, filters `lane`, `status` (`open` = queued + leased (default), `queued`, `leased`, `done`, `all`), `limit` (≤ 100) |
 | `GET /api/v3/overview` | apin v3 arena counts and top leaderboard entries per `(arena, hardware_profile)` view (`?suite=&provenance=verified\|all`) |
-| `GET /api/v3/leaderboard` | Ranked v3 runs (`?arena=posterior\|evidence\|repeated\|audit&profile=cpu-1\|cpu-N\|gpu-T4&suite=&provenance=verified\|all&limit=50`, max 200). Ranking: `primary_score DESC` for `posterior`/`evidence`/`audit`, and `primary_score ASC` (lower Energy Score is better) for `repeated` |
+| `GET /api/v3/leaderboard` | Ranked v3 runs (`?arena=posterior\|evidence\|repeated\|audit\|optimum\|pde&profile=cpu-1\|cpu-N\|gpu-T4&suite=&provenance=verified\|all&limit=50`, max 200). Ranking: `primary_score DESC` for `posterior`/`evidence`/`audit`/`optimum`/`pde`, and `primary_score ASC` (lower Energy Score is better) for `repeated` |
 | `GET /api/v3/runs/:id` | Full v3 run record including parsed `metrics` |
 
 ### Writes
