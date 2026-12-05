@@ -28,6 +28,7 @@ Instead of encoding one sampler's internals (`C1`–`C3`) or conflating orthogon
    - `blackbox`: parent-owned metered oracle (`log_density`, optional `grad`, optional `hvp`, and batched `*_batch`).
    - `whitebox`: pure target code/closure + observed data inside an isolated worker (native for GPU-fused JAX/PyTorch and compiler/structural methods); model identity and data are explicitly visible, while references, latent truths, verifier seeds, and scores stay strictly outside.
    - `simulator`: prior sampler + forward simulator `simulate(theta)` without `log_density` (likelihood-free SBI).
+   - `multifidelity` (`Access.MULTIFIDELITY`): parent-owned metered hierarchy of fidelity levels `log_density(theta, level)` / `log_density_gradient(theta, level)` tracking per-level call counts and **real end-to-end wall time** (never hardcoded cost multipliers for primary scoring).
 3. **Workload Size (how costs amortize):**
    - `single`: 1 dataset (zero amortization).
    - `repeated(K)`: stream of $K$ fresh datasets from a generative family ($K \in \{1, 10, 100, 1000\}$). Per-dataset solvers (zero train cost) compete directly against amortized solvers ($T_{\text{train}} + K \cdot T_{\text{infer}}$) on the exact same board!
@@ -121,3 +122,7 @@ Three hardware profiles, **never pooled**. All user-facing primary metrics use *
 4. **Slice 3 — `evidence`, `repeated` (Amortized/SBI), `audit` & `harlequin` Showroom:**
    - Add `evidence` (analytical + cross-algorithm-verified `log Z` cases), `repeated(K)` (Energy Score / held-out `log q` + prior-only negative control), and `audit` (seeded fault generator + multi-sampler clean nulls + *"short NUTS + two-sample test"* baseline + `108_bayes_afl`-style contender).
    - Freeze `harlequin/shared/` and refresh `harlequin/README.md` as the curated 108-idea showroom linking graduated ideas to verified `apin` records.
+5. **Slice 5 — SciML ODE/PDE Frontier Suite & `multifidelity` Oracle (`apin_eval/sciml_targets.py`, `apin_eval/contenders/sciml_contenders.py`):**
+   - Extend `Access` with `Access.MULTIFIDELITY` and `MeteredMultiFidelityOracle` (real wall-time metering per level).
+   - Ship 5 SciML Frontier targets with pure NumPy/SciPy FP64 and lazy JAX+Diffrax FP64 parity (`stiff_robertson`, `stiff_fhn_neuron`, `darcy_1d_nested` at `d in {32, 128, 512}`, `darcy_2d_mf` across `8x8/16x16/32x32`, and `robertson_mf` 3-level stiff ODE hierarchy).
+   - Ship 3 contrasting contenders (`euclidean_hmc_fine`, `pcn_function_space`, `multifidelity_delayed_acceptance`) plus the stiff-ODE straggler survivorship-bias proof.

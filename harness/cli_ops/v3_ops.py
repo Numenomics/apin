@@ -1,4 +1,4 @@
-"""CLI operations for `apin v3` (slice0, arenas, yardstick, publish)."""
+"""CLI operations for `apin v3` (slice0, arenas, sciml, yardstick, publish)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .. import flywheel
 
 V3_ARENAS = frozenset({"posterior", "evidence", "repeated", "audit"})
 V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries", "evidence", "audit"})
-V3_ACCESS_CONTRACTS = frozenset({"blackbox", "whitebox", "simulator"})
+V3_ACCESS_CONTRACTS = frozenset({"blackbox", "whitebox", "simulator", "multifidelity"})
 V3_HARDWARE_PROFILES = frozenset({"cpu-1", "cpu-N", "gpu-T4"})
 V3_WORKLOAD_RE = re.compile(r"^(?:single|repeated\([1-9]\d{0,6}\))$")
 V3_MAX_METRICS_BYTES = 16 * 1024
@@ -64,6 +64,25 @@ def _load_slice3_module(root: Path) -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def cmd_v3_sciml(args: argparse.Namespace, *, root: Path) -> int:
+    """Run the Slice 5 SciML ODE/PDE Frontier suite and multi-fidelity benchmarks."""
+    del root
+    from apin_eval.sciml_report import run_slice5_report
+
+    report = run_slice5_report(
+        n_draws=args.draws,
+        n_warmup=args.warmup,
+        n_straggler=args.straggler_proposals,
+        run_jax=not args.no_jax,
+        seed=args.seed,
+    )
+    print(report)
+    if args.write_report is not None:
+        args.write_report.write_text(report, encoding="utf-8")
+        print(f"\nWrote Slice 5 report to {args.write_report}")
+    return 0
 
 
 def cmd_v3_arenas(args: argparse.Namespace, *, root: Path) -> int:

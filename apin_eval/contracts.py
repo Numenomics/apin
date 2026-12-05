@@ -3,18 +3,35 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from enum import StrEnum
+import time
+from typing import Literal, Protocol, runtime_checkable
 
 import numpy as np
 
+
+class Access(StrEnum):
+    """Typed access contract enum extending (Output, Access, Workload)."""
+
+    BLACKBOX = "blackbox"
+    WHITEBOX = "whitebox"
+    SIMULATOR = "simulator"
+    MULTIFIDELITY = "multifidelity"
+
+
 OutputContract = Literal["distribution", "queries", "evidence", "audit"]
-AccessContract = Literal["blackbox", "whitebox", "simulator"]
+AccessContract = Literal["blackbox", "whitebox", "simulator", "multifidelity"]
 WorkloadKind = Literal["single", "repeated"]
 LeaderboardView = Literal["posterior", "evidence", "repeated", "audit"]
 RunStatus = Literal["ok", "timeout", "crash", "oom", "invalid"]
 
 VALID_OUTPUTS: tuple[OutputContract, ...] = ("distribution", "queries", "evidence", "audit")
-VALID_ACCESS: tuple[AccessContract, ...] = ("blackbox", "whitebox", "simulator")
+VALID_ACCESS: tuple[AccessContract, ...] = (
+    Access.BLACKBOX.value,
+    Access.WHITEBOX.value,
+    Access.SIMULATOR.value,
+    Access.MULTIFIDELITY.value,
+)
 
 
 @dataclass(frozen=True)
@@ -176,3 +193,115 @@ class CaseRungExclusion:
     rung: str
     reason: str
     details: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class LevelTelemetry:
+    """Per-level diagnostic call counts and real measured wall time."""
+
+    level: int
+    label: str
+    density_calls: int = 0
+    grad_calls: int = 0
+    wall_seconds: float = 0.0
+
+    @property
+    def total_calls(self) -> int:
+        return self.density_calls + self.grad_calls
+
+    @property
+    def mean_wall_ms(self) -> float:
+        return (1000.0 * self.wall_seconds / self.total_calls) if self.total_calls > 0 else 0.0
+
+
+@runtime_checkable
+class MultiFidelityTargetProtocol(Protocol):
+    """Protocol for targets exposing a hierarchy of fidelity levels `0 .. n_levels - 1`."""
+
+    case_id: str
+    dim: int
+    n_levels: int
+    level_labels: tuple[str, ...]
+
+    def log_density(self, theta: np.ndarray, level: int = -1) -> float: ...
+
+    def log_density_gradient(self, theta: np.ndarray, level: int = -1) -> tuple[float, np.ndarray]: ...
+
+
+class MeteredMultiFidelityOracle:
+    """Parent-owned metered `Access.MULTIFIDELITY` oracle.
+
+    Exposes per-level `log_density(theta, level)` and `log_density_gradient(theta, level)`
+    while tracking per-level call counts and **real end-to-end wall time** (never hardcoded
+    cost multipliers for primary scoring).
+    """
+
+    def __init__(self, target: MultiFidelityTargetProtocol) -> None:
+        self._target = target
+        self.case_id = target.case_id
+        self.dim = int(target.dim)
+        self.n_levels = int(target.n_levels)
+        self.level_labels = tuple(target.level_labels)
+        if self.n_levels < 2:
+            raise ValueError(f"multifidelity target requires n_levels >= 2, got {self.n_levels}")
+        if len(self.level_labels) != self.n_levels:
+            raise ValueError("level_labels length must match n_levels")
+        self.contract = TaskContract(output="distribution", access=Access.MULTIFIDELITY)
+        self._stats: list[LevelTelemetry] = [
+            LevelTelemetry(level=i, label=self.level_labels[i]) for i in range(self.n_levels)
+        ]
+
+    def _resolve_level(self, level: int) -> int:
+        idx = self.n_levels + level if level < 0 else level
+        if not (0 <= idx < self.n_levels):
+            raise ValueError(f"level {level} out of range for {self.n_levels} levels")
+        return idx
+
+    def log_density(self, theta: np.ndarray, level: int = -1) -> float:
+        idx = self._resolve_level(level)
+        t0 = time.perf_counter()
+        val = float(self._target.log_density(theta, level=idx))
+        dt = time.perf_counter() - t0
+        st = self._stats[idx]
+        st.density_calls += 1
+        st.wall_seconds += dt
+        return val
+
+    def log_density_gradient(self, theta: np.ndarray, level: int = -1) -> tuple[float, np.ndarray]:
+        idx = self._resolve_level(level)
+        t0 = time.perf_counter()
+        raw_val, raw_grad = self._target.log_density_gradient(theta, level=idx)
+        val = float(raw_val)
+        grad = np.asarray(raw_grad, dtype=np.float64)
+        dt = time.perf_counter() - t0
+        st = self._stats[idx]
+        st.grad_calls += 1
+        st.wall_seconds += dt
+        return val, grad
+
+    @property
+    def level_stats(self) -> tuple[LevelTelemetry, ...]:
+        return tuple(self._stats)
+
+    @property
+    def total_wall_seconds(self) -> float:
+        return sum(st.wall_seconds for st in self._stats)
+
+    @property
+    def fine_calls(self) -> int:
+        return self._stats[-1].total_calls
+
+    def oracle_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for st in self._stats:
+            counts[f"l{st.level}_density"] = st.density_calls
+            counts[f"l{st.level}_grad"] = st.grad_calls
+        return counts
+
+    def wall_seconds_by_level(self) -> dict[int, float]:
+        return {st.level: st.wall_seconds for st in self._stats}
+
+    def reset_telemetry(self) -> None:
+        self._stats = [
+            LevelTelemetry(level=i, label=self.level_labels[i]) for i in range(self.n_levels)
+        ]
