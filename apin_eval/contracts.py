@@ -10,6 +10,17 @@ from typing import Literal, Protocol, runtime_checkable
 import numpy as np
 
 
+class Output(StrEnum):
+    """Typed output contract enum for (Output, Access, Workload)."""
+
+    DISTRIBUTION = "distribution"
+    QUERIES = "queries"
+    EVIDENCE = "evidence"
+    AUDIT = "audit"
+    OPTIMUM = "optimum"
+    PDE_SOLUTION = "pde_solution"
+
+
 class Access(StrEnum):
     """Typed access contract enum extending (Output, Access, Workload)."""
 
@@ -19,13 +30,20 @@ class Access(StrEnum):
     MULTIFIDELITY = "multifidelity"
 
 
-OutputContract = Literal["distribution", "queries", "evidence", "audit"]
+OutputContract = Literal["distribution", "queries", "evidence", "audit", "optimum", "pde_solution"]
 AccessContract = Literal["blackbox", "whitebox", "simulator", "multifidelity"]
 WorkloadKind = Literal["single", "repeated"]
-LeaderboardView = Literal["posterior", "evidence", "repeated", "audit"]
+LeaderboardView = Literal["posterior", "evidence", "repeated", "audit", "optimum", "pde"]
 RunStatus = Literal["ok", "timeout", "crash", "oom", "invalid"]
 
-VALID_OUTPUTS: tuple[OutputContract, ...] = ("distribution", "queries", "evidence", "audit")
+VALID_OUTPUTS: tuple[OutputContract, ...] = (
+    Output.DISTRIBUTION.value,
+    Output.QUERIES.value,
+    Output.EVIDENCE.value,
+    Output.AUDIT.value,
+    Output.OPTIMUM.value,
+    Output.PDE_SOLUTION.value,
+)
 VALID_ACCESS: tuple[AccessContract, ...] = (
     Access.BLACKBOX.value,
     Access.WHITEBOX.value,
@@ -84,6 +102,10 @@ class TaskContract:
             return "evidence"
         if self.output == "audit":
             return "audit"
+        if self.output == "optimum":
+            return "optimum"
+        if self.output == "pde_solution":
+            return "pde"
         if self.workload.kind == "repeated":
             return "repeated"
         return "posterior"

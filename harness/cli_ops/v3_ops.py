@@ -1,4 +1,4 @@
-"""CLI operations for `apin v3` (slice0, arenas, sciml, yardstick, publish)."""
+"""CLI operations for `apin v3` (slice0, arenas, sciml, optimum, pde, yardstick, publish)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from typing import Any
 
 from .. import flywheel
 
-V3_ARENAS = frozenset({"posterior", "evidence", "repeated", "audit"})
-V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries", "evidence", "audit"})
+V3_ARENAS = frozenset({"posterior", "evidence", "repeated", "audit", "optimum", "pde"})
+V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries", "evidence", "audit", "optimum", "pde_solution"})
 V3_ACCESS_CONTRACTS = frozenset({"blackbox", "whitebox", "simulator", "multifidelity"})
 V3_HARDWARE_PROFILES = frozenset({"cpu-1", "cpu-N", "gpu-T4"})
 V3_WORKLOAD_RE = re.compile(r"^(?:single|repeated\([1-9]\d{0,6}\))$")
@@ -83,6 +83,109 @@ def cmd_v3_sciml(args: argparse.Namespace, *, root: Path) -> int:
         args.write_report.write_text(report, encoding="utf-8")
         print(f"\nWrote Slice 5 report to {args.write_report}")
     return 0
+
+
+def cmd_v3_optimum(args: argparse.Namespace) -> int:
+    """Run the Slice 6 Global Non-Convex & Certified Optimization (`optimum`) arena."""
+    if args.reps < 1:
+        print(f"error: --reps must be >= 1, got {args.reps}", file=sys.stderr)
+        return 2
+    from apin_eval.optimum import (
+        build_optimum_panel,
+        format_optimum_scorecard,
+        run_optimum_method,
+        score_optimum_benchmark,
+        solve_annealed_tunneling_opt,
+        solve_interval_bnb_certified,
+        solve_invalid_cert_control,
+        solve_multistart_lbfgs,
+        solve_single_start_lbfgs,
+    )
+
+    cases = build_optimum_panel()
+    methods = [
+        ("single_start_lbfgs", solve_single_start_lbfgs),
+        ("multistart_lbfgs", solve_multistart_lbfgs),
+        ("annealed_tunneling_opt", solve_annealed_tunneling_opt),
+        ("interval_bnb_certified", solve_interval_bnb_certified),
+        ("invalid_cert_control", solve_invalid_cert_control),
+    ]
+    subs = []
+    for method_id, fn in methods:
+        for case in cases:
+            subs.extend(run_optimum_method(case, method_id, fn, n_replicates=args.reps, seed=args.seed))
+    card = score_optimum_benchmark(cases, subs)
+    print(format_optimum_scorecard(card))
+    # Mandatory acceptance checks (require genuine evaluations, not crashes):
+    neg_ok = (
+        all(card.avg_s[("invalid_cert_control", r.name)] == 0.0 for r in card.rungs)
+        and card.total_cert_violations_by_method.get("invalid_cert_control", 0) == args.reps * len(cases)
+    )
+    bnb_poly = [
+        s for s in card.case_summaries
+        if s.method_id == "interval_bnb_certified" and s.case_id == "certified_poly_box_4d"
+    ]
+    cert_ok = (
+        card.total_cert_violations_by_method.get("interval_bnb_certified", 0) == 0
+        and len(bnb_poly) == 1
+        and bnb_poly[0].n_ok == args.reps
+        and bnb_poly[0].cert_runs == args.reps
+    )
+    return 0 if (neg_ok and cert_ok) else 1
+
+
+def cmd_v3_pde(args: argparse.Namespace) -> int:
+    """Run the Slice 6 High-D Forward PDE (`pde_solution`) arena."""
+    if args.reps < 1:
+        print(f"error: --reps must be >= 1, got {args.reps}", file=sys.stderr)
+        return 2
+    if args.interior < 1:
+        print(f"error: --interior must be >= 1, got {args.interior}", file=sys.stderr)
+        return 2
+    if args.boundary < 1:
+        print(f"error: --boundary must be >= 1, got {args.boundary}", file=sys.stderr)
+        return 2
+    from apin_eval.pde_solution import (
+        build_pde_panel,
+        format_pde_scorecard,
+        run_pde_method,
+        score_pde_benchmark,
+        solve_controlled_sde_pde,
+        solve_low_rank_spectral_pde,
+        solve_naive_mc_feynman_kac,
+        solve_trivial_zero_pde,
+    )
+
+    cases = build_pde_panel()
+    methods = [
+        ("naive_mc_feynman_kac", solve_naive_mc_feynman_kac),
+        ("controlled_sde_pde", solve_controlled_sde_pde),
+        ("low_rank_spectral_pde", solve_low_rank_spectral_pde),
+        ("trivial_zero_pde", solve_trivial_zero_pde),
+    ]
+    subs = []
+    for method_id, fn in methods:
+        for case in cases:
+            subs.extend(
+                run_pde_method(
+                    case,
+                    method_id,
+                    fn,
+                    n_replicates=args.reps,
+                    n_interior=args.interior,
+                    n_boundary=args.boundary,
+                    seed=args.seed,
+                )
+            )
+    card = score_pde_benchmark(cases, subs)
+    print(format_pde_scorecard(card))
+    neg_summaries = [s for s in card.case_summaries if s.method_id == "trivial_zero_pde"]
+    neg_ok = (
+        all(card.avg_s[("trivial_zero_pde", r.name)] == 0.0 for r in card.rungs)
+        and len(neg_summaries) == len(cases)
+        and all(s.n_ok == args.reps for s in neg_summaries)
+    )
+    return 0 if neg_ok else 1
 
 
 def cmd_v3_arenas(args: argparse.Namespace, *, root: Path) -> int:
@@ -212,6 +315,10 @@ def _is_compatible_contract(arena: str, output_contract: str, workload: str) -> 
         return output_contract == "distribution" and workload.startswith("repeated(")
     if arena == "audit":
         return output_contract == "audit" and workload == "single"
+    if arena == "optimum":
+        return output_contract == "optimum" and workload == "single"
+    if arena == "pde":
+        return output_contract == "pde_solution" and workload == "single"
     return False
 
 
@@ -265,6 +372,14 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
         if val is not None:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not (0.0 <= float(val) <= 1.0):
                 errors.append(f"{unit_key} must be in [0, 1], got {val!r}")
+
+    if arena in ("optimum", "pde"):
+        s_std = payload.get("s_standard")
+        if s_std is None or isinstance(s_std, bool) or not isinstance(s_std, (int, float)) or not math.isfinite(float(s_std)) or not (0.0 <= float(s_std) <= 1.0):
+            errors.append(f"s_standard in [0, 1] is required for arena={arena!r}")
+        elif not isinstance(ps, bool) and isinstance(ps, (int, float)) and math.isfinite(float(ps)):
+            if abs(float(ps) - float(s_std)) > 1e-12:
+                errors.append(f"primary_score ({ps}) must match s_standard ({s_std}) for arena={arena!r}")
 
     for nonneg_key in ("wall_s_median", "evals_median"):
         val = payload.get(nonneg_key)

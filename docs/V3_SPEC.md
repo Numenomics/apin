@@ -24,6 +24,8 @@ Instead of encoding one sampler's internals (`C1`–`C3`) or conflating orthogon
    - `queries`: direct expectations `{query_id: estimate}` (e.g., INLA, quadrature) — competes on declared queries only, never earns a joint-distribution score.
    - `evidence`: marginal likelihood `log_Z_hat` on a fully normalized target (`propto=False, jacobian=True` on unconstrained coordinates).
    - `audit`: failure detection `(flag, severity_score)` on candidate posterior draws.
+   - `optimum` (`Output.OPTIMUM`): hard non-convex, multimodal, deceptive-basin, and certified-global optimization `(theta_hat, optional f_lb)`. Referee always re-evaluates `f(theta_hat)` itself, enforces exact box bounds, and fails any unsound lower-bound certificate (`f_lb > cert_upper_limit`, zero slack).
+   - `pde_solution` (`Output.PDE_SOLUTION`): high-dimensional forward PDE solver callable `u_hat(X_eval, t_eval)` evaluated by the referee on fresh verifier-owned held-out interior and boundary/terminal points against exact closed-form solutions.
 2. **Access Contract (what the method sees):**
    - `blackbox`: parent-owned metered oracle (`log_density`, optional `grad`, optional `hvp`, and batched `*_batch`).
    - `whitebox`: pure target code/closure + observed data inside an isolated worker (native for GPU-fused JAX/PyTorch and compiler/structural methods); model identity and data are explicitly visible, while references, latent truths, verifier seeds, and scores stay strictly outside.
@@ -33,7 +35,7 @@ Instead of encoding one sampler's internals (`C1`–`C3`) or conflating orthogon
    - `single`: 1 dataset (zero amortization).
    - `repeated(K)`: stream of $K$ fresh datasets from a generative family ($K \in \{1, 10, 100, 1000\}$). Per-dataset solvers (zero train cost) compete directly against amortized solvers ($T_{\text{train}} + K \cdot T_{\text{infer}}$) on the exact same board!
 
-For readability, public leaderboards project this model into **four clean views**: **`posterior`** (`distribution` / `queries`, `single`), **`evidence`** (`evidence`, `single`), **`repeated`** (`distribution`, `repeated(K)` — covering amortized & SBI), and **`audit`** (`audit`). Component ablations (swapping only a warmup metric, kernel, or bijection) and upstream C++ compiler patches live as optional diagnostic/tooling harnesses, not top-level arenas.
+For readability, public leaderboards project this model into **six clean views**: **`posterior`** (`distribution` / `queries`, `single`), **`evidence`** (`evidence`, `single`), **`repeated`** (`distribution`, `repeated(K)` — covering amortized & SBI), **`audit`** (`audit`), **`optimum`** (`optimum`, `single`), and **`pde`** (`pde_solution`, `single`). Component ablations (swapping only a warmup metric, kernel, or bijection) and upstream C++ compiler patches live as optional diagnostic/tooling harnesses, not top-level arenas.
 
 ---
 
@@ -126,3 +128,7 @@ Three hardware profiles, **never pooled**. All user-facing primary metrics use *
    - Extend `Access` with `Access.MULTIFIDELITY` and `MeteredMultiFidelityOracle` (real wall-time metering per level).
    - Ship 5 SciML Frontier targets with pure NumPy/SciPy FP64 and lazy JAX+Diffrax FP64 parity (`stiff_robertson`, `stiff_fhn_neuron`, `darcy_1d_nested` at `d in {32, 128, 512}`, `darcy_2d_mf` across `8x8/16x16/32x32`, and `robertson_mf` 3-level stiff ODE hierarchy).
    - Ship 3 contrasting contenders (`euclidean_hmc_fine`, `pcn_function_space`, `multifidelity_delayed_acceptance`) plus the stiff-ODE straggler survivorship-bias proof.
+6. **Slice 6 — Global Non-Convex & Certified Optimization (`optimum`) + High-D Forward PDE (`pde_solution`) (`apin_eval/optimum.py`, `apin_eval/pde_solution.py`):**
+   - Extend `Output` with `Output.OPTIMUM` (`optimum` view) and `Output.PDE_SOLUTION` (`pde` view) across `apin_eval/contracts.py`, Flywheel migration `0012_v3_optimum_pde.sql`, `/arenas/`, and `apin v3 optimum` / `apin v3 pde`.
+   - `optimum` panel: `multimodal_rastrigin_10d`, `asymmetric_double_well_8d`, `stiff_rosenbrock_valley_10d`, and `certified_poly_box_4d` with referee re-evaluation, zero-tolerance lower-bound certificate verification, contrasting solvers (`single_start_lbfgs`, `multistart_lbfgs`, `annealed_tunneling_opt`, `interval_bnb_certified`), and mandatory negative control `invalid_cert_control`.
+   - `pde_solution` panel: 12D–20D exact closed-form PDEs (`hjb_lqg_12d`, `fokker_planck_ou_16d`, `black_scholes_basket_20d`) evaluated on fresh verifier-drawn held-out interior + boundary points, contrasting solvers (`naive_mc_feynman_kac`, `controlled_sde_pde`, `low_rank_spectral_pde`), and mandatory negative control `trivial_zero_pde`.

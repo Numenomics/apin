@@ -6,19 +6,111 @@
   "reports": [
     "docs/SLICE1_REPORT.md",
     "docs/SLICE2_REPORT.md",
-    "docs/SLICE3_REPORT.md"
+    "docs/SLICE3_REPORT.md",
+    "docs/SLICE5_REPORT.md",
+    "docs/SLICE6_REPORT.md"
   ],
   "arenas": [
     "posterior",
     "evidence",
     "repeated",
-    "audit"
+    "audit",
+    "optimum",
+    "pde"
   ],
   "hardware_profiles": [
     "cpu-1",
     "cpu-N",
     "gpu-T4"
   ],
+  "sciml_diagnostics": {
+    "report": "docs/SLICE5_REPORT.md",
+    "note": "Measured SciML ODE/PDE scaling, multi-fidelity real wall-time speedups, and straggler bias diagnostics (not ranked S(b, r) rows).",
+    "darcy_1d_nested": [
+      {
+        "dim": 32,
+        "method": "pcn_function_space",
+        "accept_rate": 0.467,
+        "sensor_rmse": 0.00475,
+        "wall_s": 0.008,
+        "fine_calls": 161
+      },
+      {
+        "dim": 128,
+        "method": "pcn_function_space",
+        "accept_rate": 0.492,
+        "sensor_rmse": 0.00508,
+        "wall_s": 0.009,
+        "fine_calls": 161
+      },
+      {
+        "dim": 512,
+        "method": "pcn_function_space",
+        "accept_rate": 0.508,
+        "sensor_rmse": 0.00501,
+        "wall_s": 0.021,
+        "fine_calls": 161
+      },
+      {
+        "dim": 32,
+        "method": "euclidean_hmc_fine",
+        "accept_rate": 0.833,
+        "sensor_rmse": 0.00538,
+        "wall_s": 0.063,
+        "fine_calls": 481
+      },
+      {
+        "dim": 128,
+        "method": "euclidean_hmc_fine",
+        "accept_rate": 0.742,
+        "sensor_rmse": 0.005,
+        "wall_s": 0.052,
+        "fine_calls": 481
+      },
+      {
+        "dim": 512,
+        "method": "euclidean_hmc_fine",
+        "accept_rate": 0.758,
+        "sensor_rmse": 0.00507,
+        "wall_s": 0.129,
+        "fine_calls": 481
+      }
+    ],
+    "multifidelity_da": [
+      {
+        "target": "darcy_2d_mf",
+        "method": "pcn_function_space",
+        "wall_s": 5.225,
+        "speedup_vs_fine": 1.0,
+        "fine_calls": 161,
+        "coarse_calls": 0
+      },
+      {
+        "target": "darcy_2d_mf",
+        "method": "multifidelity_delayed_acceptance",
+        "wall_s": 2.967,
+        "speedup_vs_fine": 1.76,
+        "fine_calls": 88,
+        "coarse_calls": 161
+      },
+      {
+        "target": "robertson_mf",
+        "method": "euclidean_rwm_fine",
+        "wall_s": 3.603,
+        "speedup_vs_fine": 1.0,
+        "fine_calls": 161,
+        "coarse_calls": 0
+      },
+      {
+        "target": "robertson_mf",
+        "method": "multifidelity_delayed_acceptance",
+        "wall_s": 2.241,
+        "speedup_vs_fine": 1.61,
+        "fine_calls": 83,
+        "coarse_calls": 161
+      }
+    ]
+  },
   "runs": [
     {
       "id": "snap:posterior:cpu-1:core_frontier:native_rust_hmc",
@@ -2029,6 +2121,780 @@
             "tpr": 0.444
           }
         }
+      }
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:annealed_tunneling_opt",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "annealed_tunneling_opt",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 1.0,
+      "primary_score": 1.0,
+      "wall_s_median": 0.0576,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#1",
+        "note": "Parallel annealed exploration + coordinate/global tunneling + L-BFGS-B polish (#40/#37/#102); solves all 4 non-convex cases to <=1e-6 gap.",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.4,
+          "b_high": 1.5
+        },
+        "cert_violations": 0,
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          }
+        },
+        "cases": [
+          {
+            "case": "multimodal_rastrigin_10d",
+            "med_gap": 0.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0469,
+            "evals": 2660
+          },
+          {
+            "case": "asymmetric_double_well_8d",
+            "med_gap": 0.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0355,
+            "evals": 2125
+          },
+          {
+            "case": "stiff_rosenbrock_valley_10d",
+            "med_gap": 3.98e-16,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0827,
+            "evals": 3128
+          },
+          {
+            "case": "certified_poly_box_4d",
+            "med_gap": 0.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0683,
+            "evals": 1812
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:multistart_lbfgs",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "multistart_lbfgs",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 0.633,
+      "s_standard": 0.633,
+      "s_precision": 0.633,
+      "primary_score": 0.633,
+      "wall_s_median": 0.0263,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#1",
+        "note": "20-start L-BFGS-B baseline; trapped on multimodal_rastrigin_10d (med gap 30.84).",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.4,
+          "b_high": 1.5
+        },
+        "cert_violations": 0,
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.6,
+            "b_std": 0.65,
+            "b_high": 0.65,
+            "weighted_avg": 0.633
+          },
+          "Standard": {
+            "b_fast": 0.6,
+            "b_std": 0.65,
+            "b_high": 0.65,
+            "weighted_avg": 0.633
+          },
+          "Precision": {
+            "b_fast": 0.6,
+            "b_std": 0.65,
+            "b_high": 0.65,
+            "weighted_avg": 0.633
+          }
+        },
+        "cases": [
+          {
+            "case": "multimodal_rastrigin_10d",
+            "med_gap": 30.84,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0231,
+            "evals": 387
+          },
+          {
+            "case": "asymmetric_double_well_8d",
+            "med_gap": 0.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0069,
+            "evals": 66
+          },
+          {
+            "case": "stiff_rosenbrock_valley_10d",
+            "med_gap": 1.62e-16,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0888,
+            "evals": 1703
+          },
+          {
+            "case": "certified_poly_box_4d",
+            "med_gap": 0.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0295,
+            "evals": 443
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:interval_bnb_certified",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "interval_bnb_certified",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 0.567,
+      "s_standard": 0.567,
+      "s_precision": 0.567,
+      "primary_score": 0.567,
+      "wall_s_median": 0.0328,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#1",
+        "note": "Sound IEEE-754 interval branch-and-bound (#51): 0 certificate violations and 5.269e-02 certified duality gap on certified_poly_box_4d.",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.4,
+          "b_high": 1.5
+        },
+        "cert_violations": 0,
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.4,
+            "b_std": 0.65,
+            "b_high": 0.65,
+            "weighted_avg": 0.567
+          },
+          "Standard": {
+            "b_fast": 0.4,
+            "b_std": 0.65,
+            "b_high": 0.65,
+            "weighted_avg": 0.567
+          },
+          "Precision": {
+            "b_fast": 0.4,
+            "b_std": 0.65,
+            "b_high": 0.65,
+            "weighted_avg": 0.567
+          }
+        },
+        "cases": [
+          {
+            "case": "multimodal_rastrigin_10d",
+            "med_gap": 32.83,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0122,
+            "evals": 231
+          },
+          {
+            "case": "asymmetric_double_well_8d",
+            "med_gap": 0.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.004,
+            "evals": 40
+          },
+          {
+            "case": "stiff_rosenbrock_valley_10d",
+            "med_gap": 2.501e-16,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0534,
+            "evals": 1002
+          },
+          {
+            "case": "certified_poly_box_4d",
+            "med_gap": 0.0,
+            "duality_gap": 0.05269,
+            "cert_violations": 0,
+            "wall_s": 0.2413,
+            "evals": 1287
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:single_start_lbfgs",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "single_start_lbfgs",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 0.25,
+      "s_standard": 0.25,
+      "s_precision": 0.25,
+      "primary_score": 0.25,
+      "wall_s_median": 0.0013,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#1",
+        "note": "Single random-start L-BFGS-B baseline; trapped in local basins on Rastrigin (74.62), double-well (3.00), and Rosenbrock (3.99).",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.4,
+          "b_high": 1.5
+        },
+        "cert_violations": 0,
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.25,
+            "b_std": 0.25,
+            "b_high": 0.25,
+            "weighted_avg": 0.25
+          },
+          "Standard": {
+            "b_fast": 0.25,
+            "b_std": 0.25,
+            "b_high": 0.25,
+            "weighted_avg": 0.25
+          },
+          "Precision": {
+            "b_fast": 0.25,
+            "b_std": 0.25,
+            "b_high": 0.25,
+            "weighted_avg": 0.25
+          }
+        },
+        "cases": [
+          {
+            "case": "multimodal_rastrigin_10d",
+            "med_gap": 74.62,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0011,
+            "evals": 19
+          },
+          {
+            "case": "asymmetric_double_well_8d",
+            "med_gap": 3.0,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0003,
+            "evals": 3
+          },
+          {
+            "case": "stiff_rosenbrock_valley_10d",
+            "med_gap": 3.987,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0055,
+            "evals": 82
+          },
+          {
+            "case": "certified_poly_box_4d",
+            "med_gap": 8.882e-16,
+            "duality_gap": null,
+            "cert_violations": 0,
+            "wall_s": 0.0015,
+            "evals": 20
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:invalid_cert_control",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "invalid_cert_control",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "negative-control",
+      "language": "Python",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0067,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#1",
+        "note": "Mandatory negative control returning unsound lower bound f_lb > f*; 20/20 violations, scores 0.000 on every rung.",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.4,
+          "b_high": 1.5
+        },
+        "cert_violations": 20,
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "multimodal_rastrigin_10d",
+            "med_gap": null,
+            "duality_gap": null,
+            "cert_violations": 5,
+            "wall_s": 0.0071,
+            "evals": 75
+          },
+          {
+            "case": "asymmetric_double_well_8d",
+            "med_gap": null,
+            "duality_gap": null,
+            "cert_violations": 5,
+            "wall_s": 0.0016,
+            "evals": 13
+          },
+          {
+            "case": "stiff_rosenbrock_valley_10d",
+            "med_gap": null,
+            "duality_gap": null,
+            "cert_violations": 5,
+            "wall_s": 0.06,
+            "evals": 344
+          },
+          {
+            "case": "certified_poly_box_4d",
+            "med_gap": null,
+            "duality_gap": null,
+            "cert_violations": 5,
+            "wall_s": 0.0063,
+            "evals": 85
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:low_rank_spectral_pde",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "low_rank_spectral_pde",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 1.0,
+      "primary_score": 1.0,
+      "wall_s_median": 0.0016,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#2",
+        "note": "Low-rank separable/active-subspace spectral solver (#25/#89): <=1.2e-4 held-out rel L2 across 12D-20D in 1.4-4.5 ms with 0 SDE paths.",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.5,
+          "b_high": 2.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          }
+        },
+        "cases": [
+          {
+            "case": "hjb_lqg_12d",
+            "dim": 12,
+            "med_rel_l2": 6.9265e-11,
+            "bdry_rel_l2": 1.289e-14,
+            "wall_s": 0.0016,
+            "sde_paths": 0
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "dim": 16,
+            "med_rel_l2": 3.1808e-12,
+            "bdry_rel_l2": 1.6249e-16,
+            "wall_s": 0.0045,
+            "sde_paths": 0
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "dim": 20,
+            "med_rel_l2": 0.00012158,
+            "bdry_rel_l2": 1.3469e-17,
+            "wall_s": 0.0014,
+            "sde_paths": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:controlled_sde_pde",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "controlled_sde_pde",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 1.0,
+      "primary_score": 1.0,
+      "wall_s_median": 0.0106,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#2",
+        "note": "Girsanov importance-tilted & control-variate Feynman-Kac SDE solver (#28/#80): passes Precision (<=5e-3) on all 3 12D-20D PDEs.",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.5,
+          "b_high": 2.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          }
+        },
+        "cases": [
+          {
+            "case": "hjb_lqg_12d",
+            "dim": 12,
+            "med_rel_l2": 3.2419e-16,
+            "bdry_rel_l2": 0.0,
+            "wall_s": 0.0106,
+            "sde_paths": 12288
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "dim": 16,
+            "med_rel_l2": 2.1228e-13,
+            "bdry_rel_l2": 9.0717e-17,
+            "wall_s": 0.0194,
+            "sde_paths": 12288
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "dim": 20,
+            "med_rel_l2": 0.00073004,
+            "bdry_rel_l2": 1.3469e-17,
+            "wall_s": 0.0057,
+            "sde_paths": 12288
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:naive_mc_feynman_kac",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "naive_mc_feynman_kac",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "Python",
+      "s_exploratory": 0.833,
+      "s_standard": 0.333,
+      "s_precision": 0.0,
+      "primary_score": 0.333,
+      "wall_s_median": 0.0073,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#2",
+        "note": "Crude Monte Carlo Feynman-Kac baseline; high variance on 12D HJB and 16D Fokker-Planck (0.000 on Precision).",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.5,
+          "b_high": 2.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.833,
+            "b_std": 0.833,
+            "b_high": 0.833,
+            "weighted_avg": 0.833
+          },
+          "Standard": {
+            "b_fast": 0.333,
+            "b_std": 0.333,
+            "b_high": 0.333,
+            "weighted_avg": 0.333
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "hjb_lqg_12d",
+            "dim": 12,
+            "med_rel_l2": 0.032571,
+            "bdry_rel_l2": 0.0,
+            "wall_s": 0.0073,
+            "sde_paths": 4608
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "dim": 16,
+            "med_rel_l2": 0.10713,
+            "bdry_rel_l2": 8.5208e-17,
+            "wall_s": 0.013,
+            "sde_paths": 4608
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "dim": 20,
+            "med_rel_l2": 0.010195,
+            "bdry_rel_l2": 4.6073e-17,
+            "wall_s": 0.0019,
+            "sde_paths": 4608
+          }
+        ]
+      }
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:trivial_zero_pde",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "trivial_zero_pde",
+      "author": "apin-slice6",
+      "author_tier": "admin",
+      "agent_model": "negative-control",
+      "language": "Python",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-slice6",
+      "verified_at": "2026-12-05T00:00:00Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-05T00:00:00Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "report": "docs/SLICE6_REPORT.md#2",
+        "note": "Mandatory negative control returning constant 0.0; rel L2 = 1.000 on every case, scores 0.000 on every rung.",
+        "budgets_s": {
+          "b_fast": 0.1,
+          "b_std": 0.5,
+          "b_high": 2.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "hjb_lqg_12d",
+            "dim": 12,
+            "med_rel_l2": 1.0,
+            "bdry_rel_l2": 1.0,
+            "wall_s": 0.0,
+            "sde_paths": 0
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "dim": 16,
+            "med_rel_l2": 1.0,
+            "bdry_rel_l2": 1.0,
+            "wall_s": 0.0,
+            "sde_paths": 0
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "dim": 20,
+            "med_rel_l2": 1.0,
+            "bdry_rel_l2": 1.0,
+            "wall_s": 0.0,
+            "sde_paths": 0
+          }
+        ]
       }
     }
   ]

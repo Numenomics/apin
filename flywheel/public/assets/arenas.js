@@ -1,4 +1,4 @@
-/* apin v3 Arenas page: posterior, evidence, repeated(K), and audit leaderboards.
+/* apin v3 Arenas page: posterior, evidence, repeated(K), audit, optimum, and pde leaderboards.
    Loads live /api/v3/leaderboard rows and merges cleanly with /data/v3_baseline.json
    (labeling snapshot entries as baseline_snapshot). */
 (function () {
@@ -30,6 +30,18 @@
       id: "audit",
       label: "Audit",
       desc: "Posterior failure detection over seen & held-out fault families with multi-sampler clean nulls. Ranked by overall sensitivity (TPR) alongside 95% Clopper-Pearson FPR UCB.",
+      direction: "desc",
+    },
+    {
+      id: "optimum",
+      label: "Optimum",
+      desc: "Hard non-convex, multimodal, deceptive-basin & certified-global optimization. Referee re-evaluates f(theta_hat), enforces box bounds, and fails any unsound lower-bound certificate (f_lb > f*).",
+      direction: "desc",
+    },
+    {
+      id: "pde",
+      label: "PDE (High-D)",
+      desc: "High-dimensional forward PDEs (12D-20D HJB, Fokker-Planck, Black-Scholes) with exact closed-form solutions. Evaluated on fresh verifier-owned held-out interior + boundary points.",
       direction: "desc",
     },
   ];
@@ -72,7 +84,7 @@
         : status("warn", "claimed");
     const snap =
       run.source === "baseline_snapshot"
-        ? '<span class="badge-snap" title="Measured in Slice 1-3 reports">baseline_snapshot</span>'
+        ? '<span class="badge-snap" title="Measured in Slice 1-6 reports">baseline_snapshot</span>'
         : "";
     return badge + snap;
   }
@@ -178,8 +190,7 @@
     }
 
     if (Array.isArray(m.cases) && m.cases.length > 0) {
-      const isEvidence = run.arena === "evidence";
-      if (isEvidence) {
+      if (run.arena === "evidence") {
         const rows = m.cases
           .map(
             (c) =>
@@ -189,6 +200,26 @@
         html +=
           `<div class="drawer-section"><h4>Per-Case Evidence Error (nats)</h4>` +
           `<table class="data"><thead><tr><th>Case</th><th class="num">Med Abs Err</th><th class="num">RMSE</th><th class="num">Med Wall</th><th class="num">Grads</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      } else if (run.arena === "optimum") {
+        const rows = m.cases
+          .map(
+            (c) =>
+              `<tr><td class="mono">${esc(c.case)}</td><td class="num">${isNum(c.med_gap) ? Number(c.med_gap).toExponential(2) : "n/a"}</td><td class="num">${isNum(c.duality_gap) ? Number(c.duality_gap).toExponential(2) : "—"}</td><td class="num">${fmt.int(c.cert_violations ?? 0)}</td><td class="num">${fmtWall(c.wall_s)}</td><td class="num">${fmt.int(c.evals)}</td></tr>`
+          )
+          .join("");
+        html +=
+          `<div class="drawer-section"><h4>Per-Case Optimality &amp; Certified Duality Gap</h4>` +
+          `<table class="data"><thead><tr><th>Case</th><th class="num">Med Gap</th><th class="num">Duality Gap</th><th class="num">Cert Viol</th><th class="num">Med Wall</th><th class="num">Evals</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      } else if (run.arena === "pde") {
+        const rows = m.cases
+          .map(
+            (c) =>
+              `<tr><td class="mono">${esc(c.case)}</td><td class="num">${fmt.int(c.dim)}</td><td class="num">${isNum(c.med_rel_l2) ? Number(c.med_rel_l2).toExponential(2) : "n/a"}</td><td class="num">${isNum(c.bdry_rel_l2) ? Number(c.bdry_rel_l2).toExponential(2) : "n/a"}</td><td class="num">${fmtWall(c.wall_s)}</td><td class="num">${fmt.int(c.sde_paths)}</td></tr>`
+          )
+          .join("");
+        html +=
+          `<div class="drawer-section"><h4>Per-Case Held-Out Relative L2 Error</h4>` +
+          `<table class="data"><thead><tr><th>Case</th><th class="num">Dim</th><th class="num">Med Rel L2</th><th class="num">Bdry Rel L2</th><th class="num">Med Wall</th><th class="num">SDE Paths</th></tr></thead><tbody>${rows}</tbody></table></div>`;
       } else {
         const rows = m.cases
           .map(
