@@ -25,7 +25,7 @@ requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["harness"]
+packages = ["harness", "apin_eval"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
