@@ -1,0 +1,13 @@
+[package]
+name = "apin-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin Rust hot-loop oracle broker for apin v3 (BridgeStan C ABI, cpu-N parallel batching, multi-language AF_UNIX IPC)"
+
+[dependencies]
+libc = "0.2"
+libloading = "0.8"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

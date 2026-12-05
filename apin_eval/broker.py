@@ -1,0 +1,364 @@
+"""Python bridge for the Rust `apin-broker` hot-loop oracle server and native workers.
+
+Drives `crates/apin-broker` (direct BridgeStan C ABI + `cpu-1` / `cpu-N` parallel batching)
+and supports launching both:
+- OS-confined Python workers (`apin_eval.v3_worker`, NO `ALLOWED_IMPORTS` AST blocking)
+- Native compiled executables (e.g. `apin-native-example` Rust HMC worker)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class BrokerResult:
+    status: str
+    error: str | None
+    dim: int
+    n_draws: int
+    draws: np.ndarray | None
+    log_weights: np.ndarray | None
+    n_density: int
+    n_grad: int
+    n_hvp: int
+    batch_calls: int
+    oracle_roundtrips: int
+    wall_seconds: float
+    eval_seconds: float
+    parallel_mode: str
+    requires: list[str] = field(default_factory=list)
+    budget_exceeded: bool = False
+
+    @property
+    def oracle_counts(self) -> dict[str, int]:
+        return {
+            "n_density": self.n_density,
+            "n_grad": self.n_grad,
+            "n_hvp": self.n_hvp,
+            "batch_calls": self.batch_calls,
+            "oracle_roundtrips": self.oracle_roundtrips,
+        }
+
+
+def _find_binary(name: str, *, build_if_missing: bool = True, release: bool = True) -> Path:
+    profile = "release" if release else "debug"
+    cand = ROOT / "target" / profile / name
+    if cand.is_file():
+        return cand
+    alt = ROOT / "target" / ("debug" if release else "release") / name
+    if alt.is_file():
+        return alt
+    if not build_if_missing:
+        raise FileNotFoundError(
+            f"{name} binary not found at {cand}; build with `cargo build --release --workspace`"
+        )
+    cmd = ["cargo", "build", "--workspace"]
+    if release:
+        cmd.append("--release")
+    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if res.returncode != 0 or not cand.is_file():
+        raise RuntimeError(f"failed to build {name}:\n{res.stderr[-2000:]}")
+    return cand
+
+
+def broker_binary(*, build_if_missing: bool = True, release: bool = True) -> Path:
+    return _find_binary("apin-broker", build_if_missing=build_if_missing, release=release)
+
+
+def native_example_binary(*, build_if_missing: bool = True, release: bool = True) -> Path:
+    return _find_binary("apin-native-example", build_if_missing=build_if_missing, release=release)
+
+
+def run_broker_worker(
+    *,
+    worker_cmd: Sequence[str],
+    so_path: Path | str | None = None,
+    data_path: Path | str | None = None,
+    synthetic: str | None = None,
+    workers: int = 1,
+    max_draws: int = 2000,
+    max_evaluations: int = 100_000,
+    max_seconds: float = 30.0,
+    seed: int = 42,
+    require_confinement: bool = True,
+    cwd: Path | str | None = None,
+    env: dict[str, str] | None = None,
+    pin_cpus: bool = False,
+    build_if_missing: bool = True,
+) -> BrokerResult:
+    """Run any worker (Python or native executable) under `apin-broker`."""
+    if (so_path is None) == (synthetic is None):
+        raise ValueError("must provide exactly one of `so_path` or `synthetic`")
+
+    bin_path = broker_binary(build_if_missing=build_if_missing)
+    with tempfile.TemporaryDirectory(prefix="apin_broker_") as tmp:
+        out_dir = Path(tmp)
+        cmd: list[str] = [str(bin_path), "run"]
+        if so_path is not None:
+            cmd.extend(["--so", str(Path(so_path).resolve())])
+            if data_path is not None:
+                cmd.extend(["--data", str(Path(data_path).resolve())])
+        else:
+            cmd.extend(["--synthetic", str(synthetic)])
+
+        cmd.extend(
+            [
+                "--workers",
+                str(int(workers)),
+                "--max-draws",
+                str(int(max_draws)),
+                "--max-evals",
+                str(int(max_evaluations)),
+                "--max-seconds",
+                f"{float(max_seconds):.6f}",
+                "--seed",
+                str(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                "--require-confinement",
+                "1" if require_confinement else "0",
+                "--cwd",
+                str(Path(cwd).resolve() if cwd is not None else ROOT),
+                "--out-dir",
+                str(out_dir),
+                "--",
+                *[str(a) for a in worker_cmd],
+            ]
+        )
+
+        preexec = None
+        if pin_cpus:
+            if not hasattr(os, "sched_setaffinity"):
+                raise RuntimeError("CPU affinity pinning requested (pin_cpus=True) but os.sched_setaffinity is unavailable")
+            avail = sorted(os.sched_getaffinity(0))
+            need = max(1, int(workers))
+            if len(avail) < need:
+                raise RuntimeError(
+                    f"requested cpu-{need} affinity pinning, but only {len(avail)} CPUs are available in affinity mask"
+                )
+            cpu_subset = set(avail[:need])
+            preexec = lambda _s=cpu_subset: os.sched_setaffinity(0, _s)  # noqa: E731
+
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            preexec_fn=preexec,
+            capture_output=True,
+            text=True,
+            timeout=max(10.0, float(max_seconds) + 15.0),
+        )
+        res_json = out_dir / "result.json"
+        if not res_json.is_file():
+            raise RuntimeError(
+                f"apin-broker failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        meta = json.loads(res_json.read_text(encoding="utf-8"))
+        dim = int(meta["dim"])
+        n_draws = int(meta["n_draws"])
+
+        draws: np.ndarray | None = None
+        draws_path = out_dir / "draws.bin"
+        if draws_path.is_file() and n_draws > 0:
+            draws = np.frombuffer(draws_path.read_bytes(), dtype="<f8").reshape(n_draws, dim).astype(
+                np.float64, copy=True
+            )
+
+        log_weights: np.ndarray | None = None
+        lw_path = out_dir / "log_weights.bin"
+        if lw_path.is_file() and meta.get("has_log_weights"):
+            log_weights = np.frombuffer(lw_path.read_bytes(), dtype="<f8").astype(np.float64, copy=True)
+
+        return BrokerResult(
+            status=str(meta["status"]),
+            error=meta.get("error"),
+            dim=dim,
+            n_draws=n_draws,
+            draws=draws,
+            log_weights=log_weights,
+            n_density=int(meta["n_density"]),
+            n_grad=int(meta["n_grad"]),
+            n_hvp=int(meta["n_hvp"]),
+            batch_calls=int(meta["batch_calls"]),
+            oracle_roundtrips=int(meta["oracle_roundtrips"]),
+            wall_seconds=float(meta["wall_seconds"]),
+            eval_seconds=float(meta["eval_seconds"]),
+            parallel_mode=str(meta["parallel_mode"]),
+            requires=list(meta.get("requires", [])),
+            budget_exceeded=bool(meta.get("budget_exceeded", False)),
+        )
+
+
+def run_python_submission_via_broker(
+    submission_path: Path | str,
+    *,
+    so_path: Path | str | None = None,
+    data_path: Path | str | None = None,
+    synthetic: str | None = None,
+    workers: int = 1,
+    max_draws: int = 2000,
+    max_evaluations: int = 100_000,
+    max_seconds: float = 30.0,
+    seed: int = 42,
+    strict_sandbox: bool = True,
+    pin_cpus: bool = False,
+) -> BrokerResult:
+    """Run a Python submission under `apin-broker` with OS confinement and NO AST import blocking."""
+    sub = Path(submission_path).resolve()
+    worker_script = (Path(__file__).resolve().parent / "v3_worker.py").resolve()
+    # Launch v3_worker.py directly (not `-m apin_eval.v3_worker`) so apin_eval/__init__.py
+    # does not import NumPy/OpenBLAS threads before `unshare(CLONE_NEWUSER)` runs.
+    worker_cmd = [
+        sys.executable,
+        str(worker_script),
+        "{fd}",
+        "1" if strict_sandbox else "0",
+        "{dim}",
+        str(sub),
+    ]
+    from harness import worker_env
+
+    return run_broker_worker(
+        worker_cmd=worker_cmd,
+        so_path=so_path,
+        data_path=data_path,
+        synthetic=synthetic,
+        workers=workers,
+        max_draws=max_draws,
+        max_evaluations=max_evaluations,
+        max_seconds=max_seconds,
+        seed=seed,
+        require_confinement=strict_sandbox,
+        env=worker_env.sanitized_worker_env(),
+        pin_cpus=pin_cpus,
+    )
+
+
+def run_native_executable_via_broker(
+    executable_path: Path | str,
+    extra_args: Sequence[str] = ("{fd}", "{dim}"),
+    *,
+    so_path: Path | str | None = None,
+    data_path: Path | str | None = None,
+    synthetic: str | None = None,
+    workers: int = 1,
+    max_draws: int = 800,
+    max_evaluations: int = 20_000,
+    max_seconds: float = 30.0,
+    seed: int = 42,
+    strict_sandbox: bool = True,
+    pin_cpus: bool = False,
+) -> BrokerResult:
+    """Run any native compiled binary under `apin-broker` via the trusted OS-confinement launcher."""
+    from harness import worker_env
+
+    exe = Path(executable_path).resolve()
+    launcher = (Path(__file__).resolve().parent / "v3_worker.py").resolve()
+    worker_cmd = [
+        sys.executable,
+        str(launcher),
+        "--exec",
+        "{fd}",
+        "1" if strict_sandbox else "0",
+        "{dim}",
+        str(exe),
+        *[str(a) for a in extra_args],
+    ]
+    return run_broker_worker(
+        worker_cmd=worker_cmd,
+        so_path=so_path,
+        data_path=data_path,
+        synthetic=synthetic,
+        workers=workers,
+        max_draws=max_draws,
+        max_evaluations=max_evaluations,
+        max_seconds=max_seconds,
+        seed=seed,
+        require_confinement=strict_sandbox,
+        env=worker_env.sanitized_worker_env(),
+        pin_cpus=pin_cpus,
+    )
+
+
+def run_native_rust_example_via_broker(
+    *,
+    so_path: Path | str | None = None,
+    data_path: Path | str | None = None,
+    synthetic: str | None = None,
+    workers: int = 1,
+    max_draws: int = 800,
+    max_evaluations: int = 20_000,
+    max_seconds: float = 30.0,
+    seed: int = 42,
+    strict_sandbox: bool = True,
+    pin_cpus: bool = False,
+) -> BrokerResult:
+    """Run the shipped native Rust HMC worker (`apin-native-example`) under OS confinement."""
+    exe = native_example_binary(build_if_missing=True)
+    return run_native_executable_via_broker(
+        exe,
+        ("{fd}", "{dim}"),
+        so_path=so_path,
+        data_path=data_path,
+        synthetic=synthetic,
+        workers=workers,
+        max_draws=max_draws,
+        max_evaluations=max_evaluations,
+        max_seconds=max_seconds,
+        seed=seed,
+        strict_sandbox=strict_sandbox,
+        pin_cpus=pin_cpus,
+    )
+
+
+def bench_bridgestan_parallel(
+    so_path: Path | str,
+    data_path: Path | str | None = None,
+    *,
+    workers: int = 8,
+    batch_size: int = 256,
+    iters: int = 50,
+    check_parity: bool = True,
+) -> dict[str, Any]:
+    """Run `apin-broker bench` on a real BridgeStan `.so` to measure cpu-1 vs cpu-N speedup & bit-exact parity."""
+    bin_path = broker_binary(build_if_missing=True)
+    cmd = [
+        str(bin_path),
+        "bench",
+        "--so",
+        str(Path(so_path).resolve()),
+        "--workers",
+        str(int(workers)),
+        "--batch-size",
+        str(int(batch_size)),
+        "--iters",
+        str(int(iters)),
+    ]
+    if data_path is not None:
+        cmd.extend(["--data", str(Path(data_path).resolve())])
+    if check_parity:
+        cmd.append("--check-parity")
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
+
+
+__all__ = [
+    "BrokerResult",
+    "bench_bridgestan_parallel",
+    "broker_binary",
+    "native_example_binary",
+    "run_broker_worker",
+    "run_native_executable_via_broker",
+    "run_native_rust_example_via_broker",
+    "run_python_submission_via_broker",
+]

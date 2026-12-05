@@ -26,6 +26,8 @@ jobs:
         run: uv run python scripts/check_repo_integrity.py
       - name: Run fast unit tests
         run: uv run pytest -m "not slow"
+      - name: Run Rust broker workspace tests
+        run: cargo test --workspace
       - name: Typecheck and test Flywheel Worker
         run: |
           cd flywheel
