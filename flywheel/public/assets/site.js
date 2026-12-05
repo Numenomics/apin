@@ -10,7 +10,6 @@
     { id: "home", href: "/", label: "Overview" },
     { id: "arenas", href: "/arenas/", label: "Arenas" },
     { id: "autoresearch", href: "/autoresearch/", label: "Autoresearch" },
-    { id: "benchmark", href: "/benchmark/", label: "Benchmark" },
   ];
 
   /* Single canonical prompt handed to a coding agent (matches README.md & /join.txt). */

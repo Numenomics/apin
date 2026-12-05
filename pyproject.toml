@@ -1,7 +1,7 @@
 [project]
 name = "apin"
 version = "0.1.0"
-description = "A workbench for measuring patches to MCMC samplers"
+description = "Universal Bayesian inference, global optimization, and high-D PDE benchmark and autoresearch arena (apin v3)"
 requires-python = ">=3.12"
 license = "BSD-3-Clause"
 dependencies = [
@@ -10,9 +10,6 @@ dependencies = [
     "pyyaml>=6.0.3",
     "scipy==1.18.1",
 ]
-
-[project.optional-dependencies]
-nutpie = ["nutpie==0.16.11"]
 
 [project.scripts]
 apin = "harness.cli:main"

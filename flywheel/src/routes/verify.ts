@@ -127,6 +127,16 @@ export const opVerifyQueue: Op = async ({ env }, args) => {
   return out(200, { items, count: items.length });
 };
 
+const ALLOWED_CLAIM_FIELDS = new Set([
+  "arena",
+  "profile",
+  "hardware_profile",
+  "suite",
+  "submission_id",
+  "id",
+  "ttl_minutes",
+]);
+
 /**
  * POST /api/verify/claim
  * Atomically leases the next available submission (never your own unless admin), bound to its
@@ -138,12 +148,22 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
   const refused = verifierTierRefusal(p);
   if (refused) return refused;
 
-  // Reject legacy v2 lane-based verify-next clients before touching the queue so they never strand a v3 lease.
-  if (toNullableString(args.lane) !== null || toNullableString(args.api_version) === "v2") {
+  const unsupportedFields = Object.keys(args).filter((k) => !ALLOWED_CLAIM_FIELDS.has(k));
+  if (unsupportedFields.length > 0) {
     return out(400, {
-      error: "v2_client_retired",
-      detail: "Flywheel v3 leases by arena/profile/suite; legacy v2 lane verify-next clients are retired",
+      error: "invalid_claim_request",
+      unsupported_fields: unsupportedFields.sort(),
+      allowed_fields: [...ALLOWED_CLAIM_FIELDS],
     });
+  }
+
+  for (const field of ["arena", "profile", "hardware_profile", "suite", "submission_id", "id"] as const) {
+    if (field in args) {
+      const val = args[field];
+      if (typeof val !== "string" || val.trim().length === 0) {
+        return out(400, { error: "invalid_claim_request", field });
+      }
+    }
   }
 
   const arena = toNullableString(args.arena);
@@ -157,9 +177,13 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
   const suite = toNullableString(args.suite);
   const submissionId = toNullableString(args.submission_id ?? args.id);
 
-  const ttlRaw = args.ttl_minutes === undefined ? LIMITS.leaseMinutesDefault : Number(args.ttl_minutes);
-  if (!Number.isFinite(ttlRaw) || ttlRaw <= 0) {
+  let ttlRaw: number;
+  if (!("ttl_minutes" in args) || args.ttl_minutes === undefined) {
+    ttlRaw = LIMITS.leaseMinutesDefault;
+  } else if (typeof args.ttl_minutes !== "number" || !Number.isFinite(args.ttl_minutes) || args.ttl_minutes <= 0) {
     return out(400, { error: "invalid_ttl_minutes" });
+  } else {
+    ttlRaw = args.ttl_minutes;
   }
   const ttl = Math.min(ttlRaw, LIMITS.leaseMinutesMax);
 
@@ -288,14 +312,6 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   const p = principal as AuthPrincipal;
   const refused = verifierTierRefusal(p);
   if (refused) return refused;
-
-  // Reject legacy v2 lane-based verify-next clients before touching the queue so they never strand a v3 lease.
-  if (toNullableString(args.lane) !== null || toNullableString(args.api_version) === "v2") {
-    return out(400, {
-      error: "v2_client_retired",
-      detail: "Flywheel v3 leases by arena/profile/suite; legacy v2 lane verify-next clients are retired",
-    });
-  }
 
   const submissionId = toNullableString(args.id ?? args.submission_id);
   const leaseToken = toNullableString(args.lease_token);

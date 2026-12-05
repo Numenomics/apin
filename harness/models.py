@@ -33,8 +33,8 @@ class Model:
     reference: str = "none"  # "posteriordb", "local" or "none" (harness/reference.py)
     reference_stan: str | None = None  # a local reference is built from this file under models/ if set
     reference_settings: dict = field(default_factory=dict, hash=False)  # over reference.LOCAL for this model
-    bench: str = ""  # "public" or "held-out" (BENCH.md)
-    chains: int = 4  # the benchmark budget of one rep (BENCH.md, "The budget")
+    bench: str = ""  # "public" or "held-out"
+    chains: int = 4  # default chain budget per replicate
     warmup: int = 1000
     draws: int = 1000  # per chain; raised per model where NUTS cannot be proven right with fewer
 

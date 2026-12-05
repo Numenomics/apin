@@ -157,9 +157,15 @@ def test_generative_sbc_passes_calibrated_and_catches_prior_only():
 
 def test_rust_broker_runs_native_rust_hmc_worker():
     """True multi-language end-to-end test: Rust broker serving OS-confined native Rust HMC worker."""
-    from harness.v2_ipc import _probe_strict_sandbox
+    import os
+    import sys
 
-    strict_ok = _probe_strict_sandbox().get("active") is True
+    from harness.sandbox import probe_strict_sandbox
+
+    probe = probe_strict_sandbox()
+    strict_ok = probe.get("active") is True
+    if os.environ.get("CI") and sys.platform.startswith("linux"):
+        assert strict_ok, f"strict OS confinement must be active in Linux CI: {probe}"
     res = run_native_rust_example_via_broker(
         synthetic="gaussian:4",
         workers=2,
@@ -232,10 +238,16 @@ def approximate(oracle, budget, rng):
         encoding="utf-8",
     )
 
-    # Try strict sandbox first; if host disables unprivileged userns, verify unconfined fallback
-    from harness.v2_ipc import _probe_strict_sandbox
+    # Require strict OS confinement in CI (where userns is enabled); allow fallback only on local hosts without userns
+    import os
+    import sys
 
-    strict_ok = _probe_strict_sandbox().get("active") is True
+    from harness.sandbox import probe_strict_sandbox
+
+    probe = probe_strict_sandbox()
+    strict_ok = probe.get("active") is True
+    if os.environ.get("CI") and sys.platform.startswith("linux"):
+        assert strict_ok, f"strict OS confinement must be active in Linux CI: {probe}"
     res = run_python_submission_via_broker(
         sub,
         synthetic="bimodal2d",
@@ -315,7 +327,7 @@ def test_three_harlequin_contenders_on_core_and_frontier():
 @pytest.mark.slow
 def test_bridgestan_cpu1_vs_cpu8_bit_exact_parity():
     """Real BridgeStan integration test: cpu-1 vs cpu-8 must be bit-exact (max diff == 0.0)."""
-    from harness.v2_targets import load_stan_target
+    from harness.stan_targets import load_stan_target
 
     st = load_stan_target("eight_schools_noncentered")
     bench = bench_bridgestan_parallel(

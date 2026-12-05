@@ -1,9 +1,9 @@
-schema_version: 1
+schema_version: 2
 description: >
-  Machine-readable Codex index for Numenomics/apin.
+  Machine-readable Codex index for Numenomics/apin v3.
   Tier 1 repositories live in .gitmodules under upstream/.
   Tier 2 repositories stay out of .gitmodules and are shallow-cloned on demand
-  into gitignored .codex_cache/ by exact commit SHA via `apin codex sync`.
+  into gitignored .codex_cache/ by exact commit SHA.
   Tier 3 repositories are license-quarantined (never cloned; paper-only).
 
 repositories:
@@ -116,7 +116,7 @@ repositories:
     checkout: upstream/emcee
     commit: PIN_AT_SLICE_5
     axes: [5, 6]
-    role: Canonical affine-invariant ensemble baseline for lane O (open inference)
+    role: Canonical affine-invariant ensemble baseline for posterior inference
 
   - id: posterior
     tier: 1
@@ -265,7 +265,7 @@ cards:
   - id: fisher-low-rank
     card: cards/fisher-low-rank.md
     axis: 1
-    lanes: [C1, O]
+    arenas: [posterior]
     phase: adapt
     requires: [grad]
     state_schema:
@@ -274,7 +274,7 @@ cards:
     invariance_obligations:
       kernel_class: reversible
       must_freeze_after_adapt: true
-      key_risk: Neck-dominated Fisher scaling on funnels; unscreened low-rank harm (apin W-63)
+      key_risk: Neck-dominated Fisher scaling on funnels; unscreened low-rank harm on multiscale posteriors
     cost:
       extra_evals_per_step: 0
       overhead_order: O(d * k)
@@ -284,13 +284,13 @@ cards:
       path: src/adapt_strategy/low_rank.rs
       symbol: LowRankMassMatrixStrategy
     reuse_policy: direct_port_with_attribution
-    evidence: [REPORT.md#W-62..W-66, arXiv:2603.18845]
+    evidence: [arXiv:2603.18845]
     test_ids: [tier0_gaussian_rot, tier1_e1_lowrank_21, tier2_funnel_neck]
 
   - id: walnuts-drghmc
     card: cards/walnuts-drghmc.md
     axis: 3
-    lanes: [C2, O]
+    arenas: [posterior]
     phase: transition
     requires: [grad]
     state_schema:
@@ -309,13 +309,13 @@ cards:
       path: drghmc/
       symbol: drghmc_step
     reuse_policy: direct_port_with_attribution
-    evidence: [REPORT.md#walnutpie, arXiv:2506.18746]
+    evidence: [arXiv:2506.18746]
     test_ids: [tier0_funnel_smoke, tier2_funnel_neck_invariance, tier2_rosenbrock]
 
   - id: mpart-monotone-transport
     card: cards/mpart-monotone-transport.md
     axis: 2
-    lanes: [C3, O]
+    arenas: [posterior, evidence]
     phase: adapt
     requires: [grad]
     state_schema:
@@ -324,7 +324,7 @@ cards:
     invariance_obligations:
       kernel_class: reversible
       must_freeze_after_adapt: true
-      key_risk: Unbounded polynomial tails blow up log-det Jacobian; linearized-Hermite tails mandatory; missing Jacobian fails invariance
+      key_risk: Unbounded polynomial tails blow up log-det Jacobian; linearized-Hermite tails mandatory; missing Jacobian fails SBC and accuracy rungs
     cost:
       extra_evals_per_step: 0
       overhead_order: O(d * p_basis)
@@ -340,7 +340,7 @@ cards:
   - id: mams-microcanonical
     card: cards/mams-microcanonical.md
     axis: 4
-    lanes: [C2, O]
+    arenas: [posterior]
     phase: transition
     requires: [grad]
     state_schema:
@@ -349,7 +349,7 @@ cards:
     invariance_obligations:
       kernel_class: nonreversible_lifted
       must_freeze_after_adapt: true
-      key_risk: Unadjusted MCLMC fails the C2 invariance gate; MAMS requires exact MH step on joint (position, unit_sphere) law
+      key_risk: Unadjusted MCLMC retains O(h^2) bias at Precision rungs; MAMS requires exact MH step on joint (position, unit_sphere) law
     cost:
       extra_evals_per_step: 1_grad_per_step
       overhead_order: O(d)
@@ -365,7 +365,7 @@ cards:
   - id: surrogate-and-ess
     card: cards/surrogate-and-ess.md
     axis: 4
-    lanes: [C2, O]
+    arenas: [posterior]
     phase: both
     requires: [density_only_or_grad]
     state_schema:
@@ -390,7 +390,7 @@ cards:
   - id: nrpt-deo-tempering
     card: cards/nrpt-deo-tempering.md
     axis: 6
-    lanes: [O]
+    arenas: [posterior, evidence]
     phase: both
     requires: [grad]
     state_schema:
@@ -399,7 +399,7 @@ cards:
     invariance_obligations:
       kernel_class: nonreversible_lifted
       must_freeze_after_adapt: true
-      key_risk: DEO swap parity bit must live in chain.aux (not mutable globals); requires marginal/joint stationarity test
+      key_risk: DEO swap parity bit must live in chain state (not mutable globals); requires marginal/joint stationarity and multimodal weight recovery
     cost:
       extra_evals_per_step: K_walkers_x_local
       overhead_order: O(K * d)
@@ -415,7 +415,7 @@ cards:
   - id: pdmp-boomerang-zigzag
     card: cards/pdmp-boomerang-zigzag.md
     axis: 3
-    lanes: [C2, O]
+    arenas: [posterior]
     phase: both
     requires: [grad]
     state_schema:

@@ -1,6 +1,6 @@
 # Card: `nrpt-deo-tempering` — Non-Reversible Parallel Tempering (DEO + $\Lambda$ Ladder)
 
-- **Axis / Lanes / Phase:** Axis 6 (Multimodality & Global Mixing) · Lane `O` (open inference) · Phase `both`
+- **Axis / Arenas / Phase:** Axis 6 (Multimodality & Global Mixing) · Arenas `posterior`, `evidence` · Phase `both`
 - **Requires:** `["grad"]` (or `["density_only"]`) + K-point `betas` · **Aux state:** `uniform_discrete_2` (parity bit $s \in \{0, 1\}$)
 - **Source & Licence:** `Estep-Bingham-Lab/nrpt` (Apache-2.0 — `clean_room_from_paper`); Syed et al. (2022, JRSS-B). *(Do NOT clone AGPL `Pigeons.jl`.)*
 

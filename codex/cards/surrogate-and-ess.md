@@ -1,6 +1,6 @@
 # Card: `surrogate-and-ess` — Surrogate-Trajectory HMC & Transport Elliptical Slice
 
-- **Axis / Lanes / Phase:** Axes 4 & 5 (Phase-Space Dynamics / Gradient-Free) · Lanes `C2`, `O` · Phase `both`
+- **Axis / Arenas / Phase:** Axes 4 & 5 (Phase-Space Dynamics / Gradient-Free) · Arenas `posterior` · Phase `both`
 - **Requires:** `["grad"]` (Surrogate HMC) or `["density_only"]` (Elliptical Slice) · **Aux state:** `none`
 - **Source & Licence:** `blackjax` (`blackjax/mcmc/elliptical_slice.py`, Apache-2.0 — `clean_room_from_paper`); Rasmussen (2003); Murray et al. (2010); Cabezas & Nemeth (2023)
 
@@ -8,8 +8,8 @@
 
 Replaces classical Split HMC (which suffers from period-$\pi$ resonance and stiff residual forces on heavy tails) with two exact mechanisms that exploit a fitted Gaussian or transport surrogate without corrupting the target:
 
-1. **Surrogate-Trajectory HMC (Rasmussen 2003 / Delayed Acceptance, lane C2):** Fit a fast surrogate $\hat{U}(x)$ (Gaussian from Pathfinder/Fisher or degree-2 `MParT` map) during `adapt()` and freeze it. In `transition()`, integrate a long HMC trajectory entirely on the **cheap surrogate $\hat{U}$** (zero true target gradient calls along the trajectory!), then perform **one exact Metropolis-Hastings step** on the true Hamiltonian $H(x, p) = U(x) + K(p)$ at the endpoint—paying only **1 true density evaluation** (`n_density = 1, n_gradient = 0` inside `transition`!).
-2. **Transport Elliptical Slice Sampling (lane O, density-only):** Fit a Gaussian/triangular map $T$ in `adapt()` (from density-only optimization or warm-start draws), then run exact **Elliptical Slice Sampling** on the residual $\log \pi(T^{-1}(z)) + \log|\det J| - \log \mathcal{N}(z; 0, I)$—zero step-size tuning and exact invariance.
+1. **Surrogate-Trajectory HMC (Rasmussen 2003 / Delayed Acceptance):** Fit a fast surrogate $\hat{U}(x)$ (Gaussian from Pathfinder/Fisher or degree-2 `MParT` map) during `adapt()` and freeze it. In `transition()`, integrate a long HMC trajectory entirely on the **cheap surrogate $\hat{U}$** (zero true target gradient calls along the trajectory!), then perform **one exact Metropolis-Hastings step** on the true Hamiltonian $H(x, p) = U(x) + K(p)$ at the endpoint—paying only **1 true density evaluation** (`n_density = 1, n_gradient = 0` inside `transition`!).
+2. **Transport Elliptical Slice Sampling (density-only):** Fit a Gaussian/triangular map $T$ in `adapt()` (from density-only optimization or warm-start draws), then run exact **Elliptical Slice Sampling** on the residual $\log \pi(T^{-1}(z)) + \log|\det J| - \log \mathcal{N}(z; 0, I)$—zero step-size tuning and exact invariance.
 
 ## Invariance & Failure Modes
 

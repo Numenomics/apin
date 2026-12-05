@@ -1,6 +1,6 @@
 """Zero-dependency Linux kernel sandboxing for untrusted submission workers.
 
-Installs two unprivileged OS-level confinement layers inside `harness.v2_ipc` worker
+Installs two unprivileged OS-level confinement layers inside isolated worker
 processes immediately before importing untrusted submission code:
   1. Linux Landlock (syscalls 444/445/446): restricts filesystem reads strictly to
      the Python runtime/site-packages and the single submission file (blocking reads
@@ -296,3 +296,54 @@ def confine_worker(submission_path: Path, *, mode: str | None = None) -> dict:
         "active": bool(landlock_abi is not None and network_ok),
         "errors": errors,
     }
+
+
+def _preflight_probe_main() -> None:
+    """Child process entrypoint for `probe_strict_sandbox`."""
+    import json
+
+    from . import ns
+
+    try:
+        ns.enter_private_namespaces()
+        r = confine_worker(Path(__file__), mode="strict")
+        ns.limit_file_size()
+        ns.limit_address_space()
+        out = {
+            "active": r.get("active") is True and os.getpid() == 1,
+            "landlock_abi": r.get("landlock_abi"),
+            "network_guard": r.get("network_guard"),
+            "pid_namespace": os.getpid() == 1,
+        }
+    except BaseException as exc:
+        out = {"active": False, "error": f"{type(exc).__name__}: {exc}"}
+    print(json.dumps(out), flush=True)
+
+
+def probe_strict_sandbox() -> dict:
+    """Run namespace + strict Landlock/seccomp confinement in a throwaway child and report status."""
+    import json
+    import subprocess
+
+    from . import ns, worker_env
+
+    root = Path(__file__).resolve().parent.parent
+    code = "from harness import sandbox; sandbox._preflight_probe_main()"
+    try:
+        r = subprocess.run(
+            [ns.python_executable(), "-c", code],
+            cwd=root,
+            env=worker_env.sanitized_worker_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"active": False, "error": f"{type(exc).__name__}: {exc}"}
+    if r.returncode != 0:
+        return {"active": False, "error": (r.stderr or "")[-1500:]}
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"active": False, "error": f"unreadable probe output: {r.stdout[-500:]!r}"}

@@ -213,7 +213,7 @@ def build_stan_case(
     seed: int = 2027,
 ) -> tuple[Any, CaseSpec]:
     """Build Case 2: real shipped Stan posterior via BridgeStan + shipped reference."""
-    from harness.v2_targets import load_stan_target
+    from harness.stan_targets import load_stan_target
 
     stan_target = load_stan_target(model_name)
     raw = _load_posteriordb_draws(model_name, stan_target.ref.names)

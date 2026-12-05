@@ -728,7 +728,7 @@ def _wrap_stan_panel_case(
     eval_n_draws: int = 800,
     seed: int = 2027,
 ) -> PanelCase:
-    from harness import gate
+    from harness import reference
 
     stan_target, case = build_stan_case(
         model_name,
@@ -739,7 +739,7 @@ def _wrap_stan_panel_case(
     # Verify reference halves agreement on certified quantities (V3_SPEC Section 3.2):
     # `load_stan_target` validates reference halves; check that split-half disagreement
     # does not dispute any certified coordinate mean/sd/quantile used by this case.
-    disputed_mask = gate.disputed(stan_target.ref)
+    disputed_mask = reference.disputed(stan_target.ref)
     if np.any(disputed_mask):
         bad_idx = np.flatnonzero(np.any(disputed_mask, axis=1))
         bad_names = [stan_target.ref.series[int(i)] for i in bad_idx[:5]]

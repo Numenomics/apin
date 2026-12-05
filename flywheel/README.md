@@ -11,8 +11,6 @@ Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.
 | `/` | `public/index.html` | apin v3 overview, 6 arena cards, live stats, and interactive mode-hopping vs. per-run $S(b, r)$ browser demo | `/api/overview`, `data/v3_baseline.json` |
 | `/arenas/` | `public/arenas/index.html` | Strictly unpooled per-`(arena, hardware_profile, suite)` leaderboards for `posterior`, `evidence`, `repeated`, `audit`, `optimum`, and `pde` with inline elevator pitches, Pareto / $K$-crossover / TPR-vs-FPR charts, separated negative controls, SciML diagnostics, and ancestor lineage drawer | `/api/leaderboard`, `/api/submissions/:id`, `data/v3_baseline.json` |
 | `/autoresearch/` | `public/autoresearch/index.html` | Chronological frontier progression charts labeled by `delta_summary`, frontier leader card with standalone `method_summary`, DuoDiscover yardstick fidelity widget, searchable submissions, notes, negative memory, and active claims | `/api/overview`, `/api/progression`, `/api/submissions`, `/api/notes`, `/api/negative-memory`, `/api/claims`, `/api/yardstick-fidelity` |
-| `/benchmark/` | `public/benchmark/index.html` | Sealed Harbor agent benchmark leaderboard (currently archived v1 sweeps) | `data/benchmark.json` |
-| `/lanes/`, `/frontier/` | Redirects to `/arenas/` and `/autoresearch/` | Legacy bookmark preservation | none |
 
 ## Deploy (Cloudflare Free Plan)
 

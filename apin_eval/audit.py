@@ -33,7 +33,134 @@ from .contenders.nonlinear_annealing import run_nonlinear_annealing
 from .contracts import TaskContract, WorkloadSpec
 from .metrics import normalize_weights
 from .mmd import AsinhTransform, median_bandwidths, weighted_mmd
-from harness.v2_nuts import nuts_metric_transition
+
+
+class _NutsPoint:
+    __slots__ = ("q", "p", "lp", "g")
+
+    def __init__(self, q: np.ndarray, p: np.ndarray, lp: float, g: np.ndarray):
+        self.q = q
+        self.p = p
+        self.lp = lp
+        self.g = g
+
+
+def _nuts_log_sum_exp(a: float, b: float) -> float:
+    if a == -math.inf:
+        return b
+    if b == -math.inf:
+        return a
+    m = max(a, b)
+    return m + math.log(math.exp(a - m) + math.exp(b - m))
+
+
+def _nuts_uturn_ok(ps_minus: np.ndarray, ps_plus: np.ndarray, rho: np.ndarray) -> bool:
+    return float(np.dot(ps_plus, rho)) > 0.0 and float(np.dot(ps_minus, rho)) > 0.0
+
+
+def nuts_metric_transition(
+    tuning: dict[str, object],
+    chain: object,
+    oracle: object,
+    rng: np.random.Generator,
+    *,
+    max_depth: int = 10,
+) -> tuple[np.ndarray, None]:
+    """Multinomial diagonal-metric NUTS transition used by clean-null generators and audit reruns."""
+    x = np.asarray(getattr(chain, "position"), dtype=np.float64)
+    lp0, g0_raw = getattr(oracle, "log_density_gradient")(x)
+    lp0 = float(lp0)
+    g0 = np.asarray(g0_raw, dtype=np.float64)
+    if not (math.isfinite(lp0) and bool(np.all(np.isfinite(g0)))):
+        return x, None
+    eps = float(tuning["eps"])  # type: ignore[arg-type]
+    inv_m = np.asarray(tuning["inv_m"], dtype=np.float64)
+    p0 = rng.standard_normal(inv_m.size) / np.sqrt(inv_m)
+
+    def kinetic(mom: np.ndarray) -> float:
+        return 0.5 * float(np.sum(inv_m * mom * mom))
+
+    z0 = _NutsPoint(x, p0, lp0, g0)
+    h0 = -lp0 + kinetic(p0)
+    if not math.isfinite(h0):
+        return x, None
+
+    def hamiltonian(pt: _NutsPoint) -> float:
+        if not (math.isfinite(pt.lp) and bool(np.all(np.isfinite(pt.g)))):
+            return math.inf
+        h = -pt.lp + kinetic(pt.p)
+        return math.inf if math.isnan(h) else h
+
+    def leapfrog(pt: _NutsPoint, step: float) -> _NutsPoint:
+        p = pt.p + 0.5 * step * pt.g
+        q = pt.q + step * (inv_m * p)
+        if not np.all(np.isfinite(q)):
+            return _NutsPoint(q, p, -math.inf, np.full_like(q, math.nan))
+        lpi, gi_raw = getattr(oracle, "log_density_gradient")(q)
+        lpi = float(lpi)
+        gi = np.asarray(gi_raw, dtype=np.float64)
+        if math.isfinite(lpi) and bool(np.all(np.isfinite(gi))):
+            p = p + 0.5 * step * gi
+        return _NutsPoint(q, p, lpi, gi)
+
+    cur_z = z0
+
+    def build_tree(depth: int, sign: float):
+        nonlocal cur_z
+        if depth == 0:
+            cur_z = leapfrog(cur_z, sign * eps)
+            h = hamiltonian(cur_z)
+            divergent = (h - h0) > 1000.0 or not math.isfinite(h)
+            lsw = (h0 - h) if math.isfinite(h) else -math.inf
+            ps = (inv_m * cur_z.p) if not divergent else np.zeros_like(cur_z.p)
+            return (not divergent, cur_z, ps, ps, cur_z.p.copy(), cur_z.p, cur_z.p, lsw)
+        ok, z_prop, ps_beg, ps_init_end, rho_init, p_beg, p_init_end, lsw_init = build_tree(depth - 1, sign)
+        if not ok:
+            return False, None, None, None, None, None, None, -math.inf
+        ok, z_prop_final, ps_final_beg, ps_end, rho_final, p_final_beg, p_end, lsw_final = build_tree(depth - 1, sign)
+        if not ok:
+            return False, None, None, None, None, None, None, -math.inf
+        lsw_sub = _nuts_log_sum_exp(lsw_init, lsw_final)
+        if lsw_final > lsw_sub or rng.uniform() < math.exp(lsw_final - lsw_sub):
+            z_prop = z_prop_final
+        rho_sub = rho_init + rho_final
+        persist = _nuts_uturn_ok(ps_beg, ps_end, rho_sub)
+        persist = persist and _nuts_uturn_ok(ps_beg, ps_final_beg, rho_init + p_final_beg)
+        persist = persist and _nuts_uturn_ok(ps_init_end, ps_end, rho_final + p_init_end)
+        return persist, z_prop, ps_beg, ps_end, rho_sub, p_beg, p_end, lsw_sub
+
+    z_fwd = z_bck = z_sample = z0
+    ps0 = inv_m * z0.p
+    p_fwd_fwd = p_fwd_bck = p_bck_fwd = p_bck_bck = z0.p
+    ps_fwd_fwd = ps_fwd_bck = ps_bck_fwd = ps_bck_bck = ps0
+    rho = z0.p.copy()
+    lsw = 0.0
+
+    for depth in range(max_depth):
+        if bool(rng.uniform() > 0.5):
+            cur_z = z_fwd
+            rho_bck = rho
+            p_bck_fwd, ps_bck_fwd = p_fwd_fwd, ps_fwd_fwd
+            ok, z_prop, ps_fwd_bck, ps_fwd_fwd, rho_fwd, p_fwd_bck, p_fwd_fwd, lsw_sub = build_tree(depth, 1.0)
+            z_fwd = cur_z
+        else:
+            cur_z = z_bck
+            rho_fwd = rho
+            p_fwd_bck, ps_fwd_bck = p_bck_bck, ps_bck_bck
+            ok, z_prop, ps_bck_fwd, ps_bck_bck, rho_bck, p_bck_fwd, p_bck_bck, lsw_sub = build_tree(depth, -1.0)
+            z_bck = cur_z
+        if not ok:
+            break
+        if lsw_sub > lsw or rng.uniform() < math.exp(lsw_sub - lsw):
+            z_sample = z_prop
+        lsw = _nuts_log_sum_exp(lsw, lsw_sub)
+        rho = rho_bck + rho_fwd
+        persist = _nuts_uturn_ok(ps_bck_bck, ps_fwd_fwd, rho)
+        persist = persist and _nuts_uturn_ok(ps_bck_bck, ps_fwd_bck, rho_bck + p_fwd_bck)
+        persist = persist and _nuts_uturn_ok(ps_bck_fwd, ps_fwd_fwd, rho_fwd + p_bck_fwd)
+        if not persist:
+            break
+    return z_sample.q, None
 
 AUDIT_CONTRACT = TaskContract(output="audit", access="blackbox", workload=WorkloadSpec.single())
 
@@ -693,7 +820,7 @@ class HMCSMCMMDBaselineAuditor:
         oracle: MeteredAuditOracle,
         rng: np.random.Generator,
     ) -> float:
-        # Short independent dispersed multi-chain NUTS rerun using harness.v2_nuts.nuts_metric_transition
+        # Short independent dispersed multi-chain NUTS rerun
         d = oracle.dim
         tuning = {"kind": "diag", "eps": 0.25, "inv_m": np.ones(d, dtype=np.float64)}
         ref_chunks: list[np.ndarray] = []

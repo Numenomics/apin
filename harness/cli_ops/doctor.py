@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .. import flywheel, models, real_gate, sandbox, stan_library
+from .. import flywheel, models, sandbox, stan_library
 
 
 def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
@@ -42,17 +42,16 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
             runtime_libs = manifest.get("runtime") or {}
             missing_rt = [lib for lib in runtime_libs if not (prebuilt / lib).is_file()]
             pb_models = manifest.get("models") or {}
-            req_models = list(real_gate.load().get("required") or [])
-            missing_models = [
-                m for m in req_models
-                if m not in pb_models or not (prebuilt / str(pb_models[m].get("file") or "")).is_file()
+            missing_so = [
+                m for m, info in pb_models.items()
+                if not (prebuilt / str((info or {}).get("file") or "")).is_file()
             ]
-            if missing_rt or missing_models or not pb_models:
+            if missing_rt or missing_so or not pb_models:
                 parts = []
                 if missing_rt:
                     parts.append(f"missing runtime libs: {', '.join(missing_rt)}")
-                if missing_models:
-                    parts.append(f"missing required models: {', '.join(missing_models)}")
+                if missing_so:
+                    parts.append(f"missing prebuilt models: {', '.join(missing_so)}")
                 if not pb_models:
                     parts.append("manifest lists 0 models")
                 add("bridgestan_runtime", False, f"incomplete APIN_PREBUILT_DIR ({prebuilt}): {'; '.join(parts)}")
@@ -127,15 +126,21 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
         add(
             "flywheel_identity",
             False,
-            f"not registered (run `uv run apin autoresearch register --handle <you>`); url={url}",
+            f"not registered (run `uv run apin register --handle <you>`); url={url}",
             severity="warn",
         )
 
     if not offline:
         try:
             health = flywheel.get_health(url=url, timeout=5.0)
-            rel_id = (health or {}).get("release_id") or (health or {}).get("real_gate") if isinstance(health, dict) else None
-            add("flywheel_health", bool(health), f"reachable ({url}), release={rel_id or 'unknown'}", severity="warn")
+            rel_id = (health or {}).get("release_id") if isinstance(health, dict) else None
+            api_ver = (health or {}).get("api_version") if isinstance(health, dict) else None
+            add(
+                "flywheel_health",
+                bool(health),
+                f"reachable ({url}), api={api_ver or 'unknown'}, release={rel_id or 'unknown'}",
+                severity="warn",
+            )
         except Exception as exc:
             add("flywheel_health", False, f"unreachable ({url}): {exc}", severity="warn")
 
@@ -157,6 +162,8 @@ def cmd_doctor(a: argparse.Namespace, *, root: Path) -> int:
     for c in diag["checks"]:
         tag = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}[c["status"]]
         print(f"[{tag}] {c['name']:20s} {c['detail']}")
-    print(f"\nDoctor summary: {'READY' if diag['ok'] else 'NEEDS ATTENTION'} "
-          f"(failed={diag['failed']}, warnings={diag['warnings']})")
+    print(
+        f"\nDoctor summary: {'READY' if diag['ok'] else 'NEEDS ATTENTION'} "
+        f"(failed={diag['failed']}, warnings={diag['warnings']})"
+    )
     return 0 if diag["ok"] else 1
