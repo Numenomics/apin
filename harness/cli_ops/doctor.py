@@ -32,23 +32,46 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
         f"Python {platform.python_version()}, NumPy {numpy.__version__}, SciPy {scipy.__version__}",
     )
 
-    # 2. C++ compiler & BridgeStan
+    # 2. C++ compiler & BridgeStan (read-only probe; never triggers network download)
     cxx = shutil.which(os.environ.get("CXX") or "g++") or shutil.which("clang++")
     make_bin = shutil.which("make")
     prebuilt = stan_library.resolve_prebuilt_dir()
     if prebuilt is not None:
         add("bridgestan_runtime", True, f"prebuilt libraries at {prebuilt}")
     else:
+        from importlib.metadata import PackageNotFoundError, version as pkg_version
+
         try:
-            tree = stan_library.tree()
-            bs_ok = tree.is_dir() and cxx is not None and make_bin is not None
+            bs_ver = pkg_version("bridgestan")
+        except PackageNotFoundError:
+            bs_ver = None
+        candidates: list[Path] = []
+        if os.environ.get("BRIDGESTAN"):
+            candidates.append(Path(os.environ["BRIDGESTAN"]).expanduser())
+        if bs_ver:
+            candidates.append(Path.home() / ".bridgestan" / f"bridgestan-{bs_ver}")
+        found_tree = next((p.resolve() for p in candidates if (p / "Makefile").is_file()), None)
+        toolchain_ok = cxx is not None and make_bin is not None
+        if found_tree is not None and toolchain_ok:
             add(
                 "bridgestan_runtime",
-                bs_ok,
-                f"tree={tree}, cxx={cxx or 'MISSING'}, make={make_bin or 'MISSING'}",
+                True,
+                f"tree={found_tree}, cxx={cxx}, make={make_bin}",
             )
-        except Exception as exc:
-            add("bridgestan_runtime", False, f"BridgeStan unavailable: {exc}", severity="warn")
+        elif bs_ver is not None and toolchain_ok:
+            add(
+                "bridgestan_runtime",
+                False,
+                f"bridgestan {bs_ver} not cached yet (downloads on first model build); cxx={cxx}, make={make_bin}",
+                severity="warn",
+            )
+        else:
+            add(
+                "bridgestan_runtime",
+                False,
+                f"bridgestan={bs_ver or 'MISSING'}, cxx={cxx or 'MISSING'}, make={make_bin or 'MISSING'}",
+                severity="warn",
+            )
 
     # 3. OS-level worker confinement (Landlock + seccomp)
     mode = sandbox.sandbox_mode()
