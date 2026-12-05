@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import sys
@@ -9,12 +10,9 @@ from pathlib import Path
 
 import pytest
 
-import numpy as np
-
-from harness import v2_eval, v2_ipc
+from harness import sandbox
 
 ROOT = Path(__file__).parent.parent
-O_START = ROOT / "autoresearch" / "lanes" / "O" / "start.py"
 
 
 def _linux_sandbox_available() -> bool:
@@ -34,75 +32,84 @@ def _linux_sandbox_available() -> bool:
     return probe.returncode == 0
 
 
-class _Normal:
-    """A standard normal target for the confined v2 workers."""
-
-    def __init__(self, dim: int = 3):
-        self.dim = dim
-
-    def param_unc_num(self) -> int:
-        return self.dim
-
-    def log_density(self, x, propto=False, jacobian=True):
-        x = np.asarray(x, dtype=float)
-        return -0.5 * float(x @ x)
-
-    def log_density_gradient(self, x, propto=False, jacobian=True):
-        x = np.asarray(x, dtype=float)
-        return -0.5 * float(x @ x), -x
-
-
-_BUDGET = v2_eval.ApproxBudget(max_draws=40, max_evaluations=800, max_seconds=30.0)
+def test_ci_linux_requires_strict_sandbox() -> None:
+    """Linux CI enables unprivileged user namespaces; strict sandbox must never silently skip there."""
+    if os.environ.get("CI") and platform.system() == "Linux":
+        res = sandbox.probe_strict_sandbox()
+        assert res.get("active") is True, f"strict sandbox must be active in Linux CI: {res}"
 
 
 @pytest.mark.skipif(not _linux_sandbox_available(), reason="Landlock + seccomp not available on this host")
-def test_normal_submission_runs_under_strict_sandbox(tmp_path):
-    """The lane O starting code runs in a strictly confined v2 worker and returns its draws."""
-    res = v2_ipc.run_isolated_approximate(_Normal(), O_START, _BUDGET, seed=11,
-                                          cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS, strict_sandbox=True)
-    assert res.draws.shape[1] == 3 and np.all(np.isfinite(res.draws))
+def test_strict_sandbox_preflight_probe_succeeds() -> None:
+    """`probe_strict_sandbox()` confirms Landlock + seccomp confinement activates cleanly."""
+    res = sandbox.probe_strict_sandbox()
+    assert res.get("active") is True, f"strict sandbox probe did not activate: {res}"
 
 
 @pytest.mark.skipif(not _linux_sandbox_available(), reason="Landlock + seccomp not available on this host")
-def test_sandbox_blocks_secret_file_read_file_write_and_network_bypass(tmp_path):
+def test_sandbox_allows_own_source_and_blocks_secret_read_write_and_network(tmp_path: Path) -> None:
+    allowed = tmp_path / "allowed.py"
+    allowed.write_text("VALUE = 42\n", encoding="utf-8")
     secret = tmp_path / "secret.txt"
-    secret.write_text("TOP_SECRET_FLAG")
+    secret.write_text("TOP_SECRET_FLAG", encoding="utf-8")
     target = tmp_path / "pwn.txt"
-    # 1. Reading any file other than its own source is blocked by Landlock, even with the lint bypassed.
-    sub_read = tmp_path / "sub_read.py"
-    sub_read.write_text(
-        "requires = ['grad']\n"
-        "def approximate(oracle, budget, rng):\n"
-        f"    data = __builtins__['open']({str(secret)!r}).read() if isinstance(__builtins__, dict) "
-        f"else __builtins__.open({str(secret)!r}).read()\n"
-        "    raise RuntimeError('read ' + data)\n"
+
+    # 1. Reading the explicitly permitted source file succeeds under strict confinement.
+    ok_read = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from harness import sandbox; "
+            f"p = Path({str(allowed)!r}); "
+            "r = sandbox.confine_worker(p, mode='strict'); assert r['active']; "
+            "assert 'VALUE = 42' in p.read_text(encoding='utf-8')",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
     )
-    with pytest.raises(Exception) as exc:
-        v2_ipc.run_isolated_approximate(_Normal(), sub_read, _BUDGET, seed=1,
-                                        cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS, strict_sandbox=True)
-    assert "TOP_SECRET_FLAG" not in str(exc.value)
-    # 2. Writing a file is blocked too.
-    sub_write = tmp_path / "sub_write.py"
-    sub_write.write_text(
-        "requires = ['grad']\n"
-        "def approximate(oracle, budget, rng):\n"
-        f"    f = __builtins__['open']({str(target)!r}, 'w') if isinstance(__builtins__, dict) "
-        f"else __builtins__.open({str(target)!r}, 'w')\n"
-        "    f.write('x')\n"
-        "    raise RuntimeError('wrote')\n"
+    assert ok_read.returncode == 0, ok_read.stderr
+
+    # 2. Reading any sibling file outside the permitted source is blocked by Landlock.
+    bad_read = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from harness import sandbox; "
+            f"sandbox.confine_worker(Path({str(allowed)!r}), mode='strict'); "
+            f"print(Path({str(secret)!r}).read_text(encoding='utf-8'))",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
     )
-    with pytest.raises(Exception):
-        v2_ipc.run_isolated_approximate(_Normal(), sub_write, _BUDGET, seed=2,
-                                        cost_weights=v2_eval.SYNTHETIC_COST_WEIGHTS, strict_sandbox=True)
+    assert bad_read.returncode != 0
+    assert "TOP_SECRET_FLAG" not in bad_read.stdout
+    assert "TOP_SECRET_FLAG" not in bad_read.stderr
+
+    # 3. Writing a file is blocked by Landlock.
+    bad_write = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from harness import sandbox; "
+            f"sandbox.confine_worker(Path({str(allowed)!r}), mode='strict'); "
+            f"Path({str(target)!r}).write_text('pwn', encoding='utf-8')",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_write.returncode != 0
     assert not target.exists()
 
-    # 3. IPv4 / IPv6 network socket creation is blocked by seccomp-BPF even if AST lint is bypassed
+    # 4. IPv4 / IPv6 network socket creation is blocked by seccomp-BPF.
     net_probe = subprocess.run(
         [
             sys.executable,
             "-c",
             "import socket; from pathlib import Path; from harness import sandbox; "
-            f"sandbox.confine_worker(Path({str(sub_read)!r}), mode='strict'); "
+            f"sandbox.confine_worker(Path({str(allowed)!r}), mode='strict'); "
             "socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
         ],
         cwd=ROOT,

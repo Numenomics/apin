@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import re
 import sys
 from dataclasses import asdict
@@ -458,10 +459,15 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
     if not token:
         print(
             "No Flywheel token found (APIN_FLYWHEEL_TOKEN or .apin/flywheel_token). "
-            "Run `uv run apin autoresearch register --handle <you>` once, or pass --token.",
+            "Run `uv run apin register --handle <you>` once, or pass --token.",
             file=sys.stderr,
         )
         return 1
+
+    if not payload.get("agent_model"):
+        resolved_model = (os.environ.get("APIN_AGENT_MODEL") or "").strip() or flywheel.read_identity(token).get("model")
+        if resolved_model:
+            payload["agent_model"] = str(resolved_model)
 
     try:
         res = flywheel.post_submission(

@@ -49,15 +49,13 @@ from apin_eval.sbc import run_generative_sbc
 from apin_eval.scorer import format_scorecard, score_benchmark
 from apin_eval.slice0 import run_invocation_safe, run_single_chain_hmc
 from harness import stan_library
-from harness.v2_eval import ApproxBudget
-from harness.v2_ipc import _probe_strict_sandbox, run_isolated_approximate
-from harness.v2_targets import load_stan_target
+from harness.sandbox import probe_strict_sandbox
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _bench_ipc_path(stan_target, so_path: Path, batch_size: int, n_calls: int, workers: int, use_broker: bool) -> dict:
-    strict_ok = _probe_strict_sandbox().get("active") is True
+def _bench_ipc_path(stan_target, so_path: Path, batch_size: int, n_calls: int, workers: int) -> dict:
+    strict_ok = probe_strict_sandbox().get("active") is True
     with tempfile.TemporaryDirectory(prefix="slice1_ipc_") as tmp:
         sub = Path(tmp) / "micro_worker.py"
         if batch_size == 1:
@@ -89,43 +87,25 @@ def approximate(oracle, budget, rng):
             )
 
         total_evals = batch_size * n_calls
-        if use_broker:
-            res = run_python_submission_via_broker(
-                sub,
-                so_path=so_path,
-                data_path=stan_target.data_path,
-                workers=workers,
-                max_draws=16,
-                max_evaluations=total_evals + 100,
-                max_seconds=30.0,
-                seed=42,
-                strict_sandbox=strict_ok,
-            )
-            assert res.status == "ok", f"broker microbench failed: {res.error}"
-            return {
-                "wall_s": res.wall_seconds,
-                "eval_s": res.eval_seconds,
-                "us_per_eval_e2e": (res.wall_seconds / total_evals) * 1e6,
-                "us_per_eval_oracle": (res.eval_seconds / total_evals) * 1e6,
-                "parallel_mode": res.parallel_mode,
-            }
-        else:
-            budget = ApproxBudget(max_draws=16, max_evaluations=total_evals + 100, max_seconds=30.0)
-            res = run_isolated_approximate(
-                stan_target.sampling_target(),
-                sub,
-                budget,
-                seed=42,
-                cost_weights=stan_target.cost_weights,
-                strict_sandbox=strict_ok,
-            )
-            return {
-                "wall_s": res.candidate_wall_s,
-                "eval_s": res.eval_s,
-                "us_per_eval_e2e": (res.candidate_wall_s / total_evals) * 1e6,
-                "us_per_eval_oracle": (res.eval_s / total_evals) * 1e6,
-                "parallel_mode": "python_serial",
-            }
+        res = run_python_submission_via_broker(
+            sub,
+            so_path=so_path,
+            data_path=stan_target.data_path,
+            workers=workers,
+            max_draws=16,
+            max_evaluations=total_evals + 100,
+            max_seconds=30.0,
+            seed=42,
+            strict_sandbox=strict_ok,
+        )
+        assert res.status == "ok", f"broker microbench failed: {res.error}"
+        return {
+            "wall_s": res.wall_seconds,
+            "eval_s": res.eval_seconds,
+            "us_per_eval_e2e": (res.wall_seconds / total_evals) * 1e6,
+            "us_per_eval_oracle": (res.eval_seconds / total_evals) * 1e6,
+            "parallel_mode": res.parallel_mode,
+        }
 
 
 def _write_standalone_hmc_submission(path: Path) -> None:
@@ -284,7 +264,7 @@ def _run_broker_scorecard(
     seed_base: int,
 ) -> tuple[list[RunSubmission], object]:
     """Run interleaved OS-confined `apin-broker` runs for baseline + native Rust + batched SMC."""
-    probe = _probe_strict_sandbox()
+    probe = probe_strict_sandbox()
     if probe.get("active") is not True:
         raise RuntimeError(f"strict Landlock+seccomp confinement required for Slice 1 broker scorecard: {probe}")
     subs: list[RunSubmission] = []
@@ -443,12 +423,10 @@ def main() -> None:
     print("Process-pool:", bench_pp)
     print("STAN_THREADS:", bench_th)
 
-    print("\n=== 3. End-to-End IPC Microbenchmark (Python v2_ipc vs Rust apin-broker) ===")
-    ipc_v2_b1 = _bench_ipc_path(st_es, st_es.library, batch_size=1, n_calls=1500, workers=1, use_broker=False)
-    ipc_rs_b1 = _bench_ipc_path(st_es, so_es_th, batch_size=1, n_calls=1500, workers=1, use_broker=True)
-    ipc_v2_b256 = _bench_ipc_path(st_es, st_es.library, batch_size=256, n_calls=20, workers=1, use_broker=False)
-    ipc_rs1_b256 = _bench_ipc_path(st_es, so_es_th, batch_size=256, n_calls=20, workers=1, use_broker=True)
-    ipc_rs8_b256 = _bench_ipc_path(st_es, so_es_th, batch_size=256, n_calls=20, workers=8, use_broker=True)
+    print("\n=== 3. End-to-End IPC Microbenchmark (Rust apin-broker) ===")
+    ipc_rs_b1 = _bench_ipc_path(st_es, so_es_th, batch_size=1, n_calls=1500, workers=1)
+    ipc_rs1_b256 = _bench_ipc_path(st_es, so_es_th, batch_size=256, n_calls=20, workers=1)
+    ipc_rs8_b256 = _bench_ipc_path(st_es, so_es_th, batch_size=256, n_calls=20, workers=8)
 
     print("\n=== 4. End-to-End OS-Confined apin-broker Scorecards (cpu-1 vs cpu-8, interleaved) ===")
     budgets = (
@@ -501,13 +479,11 @@ Target: `eight_schools_noncentered` (`dim = 10`, `B = 256`, `40` iterations = `1
 | Default cached `.so` | `False` | `process_pool` (safe fallback) | `{bench_pp['serial_us_per_eval']:.3f}` | `{bench_pp['parallel_us_per_eval']:.3f}` | `{bench_pp['speedup']:.2f}×` | `{bench_pp['bit_exact']}` (`{bench_pp['max_lp_diff']:.1e}`, `{bench_pp['max_grad_diff']:.1e}`) |
 | Threaded `.so` (`STAN_THREADS=true`) | `True` | `stan_threads` (Rayon) | `{bench_th['serial_us_per_eval']:.3f}` | `{bench_th['parallel_us_per_eval']:.3f}` | **`{bench_th['speedup']:.2f}×`** | **`{bench_th['bit_exact']}`** (`{bench_th['max_lp_diff']:.1e}`, `{bench_th['max_grad_diff']:.1e}`) |
 
-## 2. End-to-End IPC Microbenchmark: Python `v2_ipc` vs Rust `apin-broker` (`eight_schools_noncentered`)
+## 2. End-to-End IPC Microbenchmark: Rust `apin-broker` (`eight_schools_noncentered`)
 
 | Path | Batch `B` | Workers | End-to-End Wall (s) | Oracle Time (s) | E2E µs/eval | Oracle µs/eval |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Python `v2_ipc` | `1` | `1` | `{ipc_v2_b1['wall_s']:.4f}` | `{ipc_v2_b1['eval_s']:.4f}` | `{ipc_v2_b1['us_per_eval_e2e']:.2f}` | `{ipc_v2_b1['us_per_eval_oracle']:.2f}` |
 | Rust `apin-broker` (`v3_worker`) | `1` | `1` | `{ipc_rs_b1['wall_s']:.4f}` | `{ipc_rs_b1['eval_s']:.4f}` | **`{ipc_rs_b1['us_per_eval_e2e']:.2f}`** | **`{ipc_rs_b1['us_per_eval_oracle']:.2f}`** |
-| Python `v2_ipc` | `256` | `1` | `{ipc_v2_b256['wall_s']:.4f}` | `{ipc_v2_b256['eval_s']:.4f}` | `{ipc_v2_b256['us_per_eval_e2e']:.2f}` | `{ipc_v2_b256['us_per_eval_oracle']:.2f}` |
 | Rust `apin-broker` (`cpu-1`) | `256` | `1` | `{ipc_rs1_b256['wall_s']:.4f}` | `{ipc_rs1_b256['eval_s']:.4f}` | `{ipc_rs1_b256['us_per_eval_e2e']:.2f}` | `{ipc_rs1_b256['us_per_eval_oracle']:.2f}` |
 | Rust `apin-broker` (`cpu-8`, `STAN_THREADS=true`) | `256` | `8` | `{ipc_rs8_b256['wall_s']:.4f}` | `{ipc_rs8_b256['eval_s']:.4f}` | **`{ipc_rs8_b256['us_per_eval_e2e']:.2f}`** | **`{ipc_rs8_b256['us_per_eval_oracle']:.2f}`** |
 

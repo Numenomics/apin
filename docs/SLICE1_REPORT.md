@@ -11,7 +11,7 @@ Target: `eight_schools_noncentered` (`dim = 10`, `B = 256`, `40` iterations = `1
 | Default cached `.so` | `False` | `process_pool` (safe fallback) | `0.972` | `18.429` | `0.05×` | `True` (`0.0e+00`, `0.0e+00`) |
 | Threaded `.so` (`STAN_THREADS=true`) | `True` | `stan_threads` (Rayon) | `0.940` | `1.477` | **`0.64×`** | **`True`** (`0.0e+00`, `0.0e+00`) |
 
-## 2. End-to-End IPC Microbenchmark: Python `v2_ipc` vs Rust `apin-broker` (`eight_schools_noncentered`)
+## 2. End-to-End IPC Microbenchmark: Python `v2_ipc` (historical, rev `6cbf536`) vs Rust `apin-broker` (`eight_schools_noncentered`)
 
 | Path | Batch `B` | Workers | End-to-End Wall (s) | Oracle Time (s) | E2E µs/eval | Oracle µs/eval |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

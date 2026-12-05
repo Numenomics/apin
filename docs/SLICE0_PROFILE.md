@@ -1,5 +1,7 @@
 # Slice 0 CPU Execution Profile (`eight_schools_noncentered`)
 
+> **Historical baseline note:** Measured at pre-cleanup revision `6cbf536` (before the legacy Python `v2_ipc` harness and `scripts/profile_slice0.py` were retired in favor of Rust `crates/apin-broker`). Preserved as the empirical motivation for Slice 1.
+
 Measured with `uv run python scripts/profile_slice0.py` on `eight_schools_noncentered` (`dim = 10`, cached BridgeStan `.so`, `setup_wall_s = 0.043s`), comparing matched in-process execution against real end-to-end worker runs through `harness.v2_ipc.run_isolated_approximate` (worker launch -> handshake -> framed oracle calls -> draw receipt).
 
 - **Environment:** Python `3.13.16`, `Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.44`, `24` logical CPUs, `bridgestan==2.9.0`, `numpy==2.5.5`, `scipy==1.18.1`.

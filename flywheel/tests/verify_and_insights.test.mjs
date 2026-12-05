@@ -21,6 +21,36 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     assert.equal(selfClaim.status, 403);
     assert.equal(selfClaim.json.error, "forbidden_self_verification");
 
+    // Unsupported, blank/null selector, or non-numeric ttl_minutes must be rejected BEFORE mutating verify_queue
+    const badClaim = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { lane: "O", node_id: "O:r1:T1" },
+      bearer(bobTok)
+    );
+    assert.equal(badClaim.status, 400);
+    assert.equal(badClaim.json.error, "invalid_claim_request");
+    assert.deepEqual(badClaim.json.unsupported_fields, ["lane", "node_id"]);
+
+    const nullSelector = await reqJson(env, "POST", "/api/verify/claim", { submission_id: null }, bearer(bobTok));
+    assert.equal(nullSelector.status, 400);
+    assert.equal(nullSelector.json.error, "invalid_claim_request");
+
+    const blankSelector = await reqJson(env, "POST", "/api/verify/claim", { submission_id: "   " }, bearer(bobTok));
+    assert.equal(blankSelector.status, 400);
+    assert.equal(blankSelector.json.error, "invalid_claim_request");
+
+    const boolTtl = await reqJson(env, "POST", "/api/verify/claim", { ttl_minutes: true }, bearer(bobTok));
+    assert.equal(boolTtl.status, 400);
+    assert.equal(boolTtl.json.error, "invalid_ttl_minutes");
+
+    const qAfterBad = await reqJson(env, "GET", "/api/verify/queue?status=queued");
+    assert.equal(qAfterBad.status, 200);
+    assert.equal(qAfterBad.json.items.length, 1);
+    assert.equal(qAfterBad.json.items[0].status, "queued");
+    assert.equal(qAfterBad.json.items[0].submission_id, "sub:v:1");
+
     // Bob claims lease atomically and posts passing verdict
     const lease = await reqJson(env, "POST", "/api/verify/claim", { arena: "posterior" }, bearer(bobTok));
     assert.equal(lease.status, 200);
@@ -100,11 +130,6 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     );
     assert.equal(badState.status, 400);
     assert.equal(badState.json.error, "use_verify_endpoint");
-
-    // S12: Legacy v2 lane claim is refused cleanly without stranding a v3 lease
-    const v2Claim = await reqJson(env, "POST", "/api/verify/claim", { lane: "C1" }, bearer(bobTok));
-    assert.equal(v2Claim.status, 400);
-    assert.equal(v2Claim.json.error, "v2_client_retired");
 
     // S2: gpu-T4 verification requires verifier-confirmed cold timing + FP64 diff parity on both leased & admin paths
     await reqJson(

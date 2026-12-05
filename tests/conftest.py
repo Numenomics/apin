@@ -7,7 +7,7 @@ import pytest
 def _no_real_flywheel_credentials(monkeypatch, tmp_path):
     """Keep every test off the live Flywheel.
 
-    A machine that has run `apin autoresearch register` holds a real token in the user's
+    A machine that has run `apin register` holds a real token in the user's
     config directory (or in the environment). Without this, any test that scores a trial
     would post it to the shared record. Tests that need a token set their own.
     """

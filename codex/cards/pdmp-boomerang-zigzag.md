@@ -1,7 +1,7 @@
 # Technique Card: `pdmp-boomerang-zigzag`
 
 - **Axis:** 3 (Non-Reversible Continuous-Time PDMP Dynamics)
-- **Lanes:** `C2`, `O` | **Phase:** `adapt` + `transition` | **Requires:** `grad`
+- **Arenas:** `posterior` | **Phase:** `adapt` + `transition` | **Requires:** `grad`
 - **Source:** `mschauer/ZigZagBoomerang.jl` (`src/boomerang.jl`, MIT, SHA `691afe2200fa99d762b58f5c5fd7894cc9342294`)
 - **References:** Bierkens, Grazzi, Kamatani, Roberts & Schauer (ICML 2020, *The Boomerang Sampler*); Bierkens, Fearnhead & Roberts (2019, *Zig-Zag*); Corbella, Spencer & Roberts (2022, *Automatic Zig-Zag*); Sutton & Fearnhead (2023, *Concave-Convex PDMP*).
 
@@ -15,8 +15,8 @@ Piecewise Deterministic Markov Processes (PDMPs) evolve $(x_t, v_t)$ along deter
 - Classical PDMPs assume an analytic Poisson upper bound $\bar{\lambda}(t) \ge \lambda(t)$ for exact thinning. On a black-box `oracle.log_density_gradient`, you must either:
   - Build a tight local/automatic upper bound (Corbella–Spencer–Roberts local optimization / Brent / secant bound over short horizon $\Delta t$, retrying on bound violation with exact restart), **or**
   - Use a **Metropolis-adjusted discrete-time Boomerang / randomized-orbit HMC** step (exact elliptical flow + MH/delayed-rejection reflection) that guarantees exact global balance with zero thinning-bound risk!
-- Carry the velocity $v$ in `chain.aux` and declare its exact stationary law in `aux_spec`. Note: `invariance.py` checks **global balance** ($\pi \otimes \text{aux\_law}$ stationarity), so exact non-reversible PDMPs pass without needing detailed balance!
+- Carry the velocity $v$ in explicit chain state and preserve its stationary law on the joint space $\pi \otimes \text{aux\_law}$, since non-reversible PDMPs satisfy global balance rather than detailed balance.
 
 ## Known Failure Modes & Validation
-- **Bound violation bias:** If numerical thinning underestimates $\bar{\lambda}(t)$, `invariance.py` catches the drift immediately (`max_z` / `b2_max` — route unadjusted approximate PDMPs to lane O only, where they are judged by their results (R-006)).
+- **Bound violation bias:** If numerical thinning underestimates $\bar{\lambda}(t)$, systematic drift fails `apin_eval/sbc.py` and the `Standard` / `Precision` accuracy rungs in `apin_eval/scorer.py`.
 - **Zero-refreshment reducibility:** BPS without occasional velocity refreshment can be reducible on spherical targets — include nonzero refreshment rate $\lambda_{\text{ref}} > 0$.

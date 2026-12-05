@@ -20,7 +20,7 @@ Each upstream is a git submodule at `upstream/<name>/` with build notes in `upst
 | walnutpie | C++ sampler (CMake) | flatironinstitute/walnutpie | sims1253/walnutpie | exp/safe-adapt-defaults | 43b6435cef883b04af29be4031fb7d36bfcc024b | MIT | [walnutpie.md](walnutpie.md) |
 | posteriordb | models, data, reference posteriors | stan-dev/posteriordb | none | master | 28f8d3d6e975315f42aa274a8399f21e07a43b30 | BSD-3-Clause; per-model `licence` field (all 21 core models: BSD3); data files carry no licence field | [posteriordb.md](posteriordb.md) |
 
-nutpie is a Python dependency (the `nutpie` extra in `pyproject.toml`, MIT), not a submodule, because apin carries no patch to it.
+Note: nutpie is not installed by default in apin v3 (no submodule carried).
 
 Note 1. The math pin e355b14 and the cmdstan pin 6380837 are the commits the campaign measured. Their fork branches (math `gathered-pcm`, cmdstan `nindan/mixed-build-guard`) were rebased later, so neither commit is on a branch now. GitHub keeps unreferenced commits only for a while. The owner should push a tag for each pin to the fork (for example `apin/math-w133` and `apin/cmdstan-w133`) so that `git submodule update` keeps working.
 
@@ -36,7 +36,7 @@ Note 2. Dropped from the old repository: tinystan (pinned at db27f82, never used
 - abandoned: closed without merging and not replaced.
 - unverified: upstream closed the related issue or pull request as completed, but nobody has confirmed that the closing change covers this patch.
 
-The record column points at the measurement under `results/records/`. "PR body" means the fork pull request holds the only evidence. "worklog W-n" means the measurement is in the archived worklog only (see ARCHIVE.md).
+The record column cites historical pre-v3 campaign records preserved in Git history at revision `6cbf536` (`results/records/`, `REPORT.md`, `ARCHIVE.md`). "PR body" means the fork pull request holds the only evidence.
 
 ## Patches
 
@@ -173,7 +173,7 @@ The eigenvector adjoint bug (fork math#1, found in W-40) is not fixed upstream. 
 
 1. Read why #3367 was closed and decide whether a new pull request or an issue is the right form.
 2. Rebase `eigen-cluster-aware-adjoint` on current develop and rerun the unit tests and the stan-math checklist (`make test-headers`, cpplint, doxygen, the targeted rev tests).
-3. Rerun the W-40 evidence on the rebased branch: the finite-difference check and the kronecker_gp cross-build divergence (see `results/records/cluster_adjoint_w40.md`).
+3. Rerun the W-40 evidence on the rebased branch: the finite-difference check and the kronecker_gp cross-build divergence (see `git show 6cbf536:results/records/cluster_adjoint_w40.md`).
 4. Write the pull request or issue in their own words, disclose the AI assistance as the Stan policy requires, and send it personally.
 
 ## Unverified

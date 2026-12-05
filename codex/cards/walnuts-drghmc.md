@@ -1,6 +1,6 @@
 # Card: `walnuts-drghmc` — Within-Orbit Adaptive & Delayed-Rejection HMC
 
-- **Axis / Lanes / Phase:** Axis 3 (Multiscale / Funnel Dynamics) · Lanes `C2`, `O` · Phase `transition`
+- **Axis / Arenas / Phase:** Axis 3 (Multiscale / Funnel Dynamics) · Arenas `posterior` · Phase `transition`
 - **Requires:** `["grad"]` · **Aux state:** `none` (WALNUTS / DR-HMC) or `normal_momentum` (DRGHMC)
 - **Source & Licence:** `walnutpie` / `bob-carpenter/walnuts` / `giladturok/drghmc` / `flatironinstitute/bayes-kit` (all MIT — `direct_port_with_attribution`)
 

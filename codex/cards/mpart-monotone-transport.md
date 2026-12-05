@@ -1,6 +1,6 @@
 # Card: `mpart-monotone-transport` — Monotone Linearized-Hermite Transport Maps
 
-- **Axis / Lanes / Phase:** Axis 2 (Nonlinear Geometry Neutralization) · Lanes `C3`, `O` · Phase `adapt`
+- **Axis / Arenas / Phase:** Axis 2 (Nonlinear Geometry Neutralization) · Arenas `posterior`, `evidence` · Phase `adapt`
 - **Requires:** `["grad"]` · **Aux state:** `none`
 - **Source & Licence:** `MeasureTransport/MParT` (BSD-3-Clause — `direct_port_with_attribution`); `flowjax` (MIT) for spline alternative
 

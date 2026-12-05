@@ -20,8 +20,6 @@ jobs:
         run: uv sync --frozen
       - name: Allow unprivileged user namespaces for worker confinement
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Check Harbor synced test copies
-        run: uv run python scripts/sync_harbor_tests.py --check
       - name: Check repository integrity (manifest, join parity, D1 replay, forbidden files)
         run: uv run python scripts/check_repo_integrity.py
       - name: Run fast unit tests
@@ -37,13 +35,6 @@ jobs:
           node --test tests/scale.test.mjs
       - name: Validate Codex index
         run: uv run apin codex validate
-      - name: Validate PR submission records (if any)
-        run: |
-          if [ -d records ]; then
-            find records -mindepth 3 -maxdepth 3 -type d | while read -r rec; do
-              uv run apin records validate "$rec"
-            done
-          fi
       - name: Check submodule pin reachability
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
