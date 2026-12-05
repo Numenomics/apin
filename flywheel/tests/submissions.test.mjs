@@ -354,4 +354,356 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(repLb.json.submissions[0].method, "amortized_npe");
     assert.equal(repLb.json.submissions[1].method, "slow_baseline");
   });
+
+  it("initializes frontier bar from baselines, allows >=20% wall-time speedups at 1.000, hides 0.000 leaders, tracks claimed_count, excludes snap:* from contributors, and redirects legacy paths", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    // 1. Baseline-initialized frontier bar on ASC arena (repeated):
+    // Stronger baseline (0.12) prevents a weaker contender (0.25) from getting frontier_step=true.
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "snap:repeated:cpu-1:amortized:per_dataset",
+        arena: "repeated",
+        output_contract: "distribution",
+        workload: "repeated(1000)",
+        suite: "amortized",
+        method: "per_dataset_solver",
+        role: "baseline",
+        author: "apin-baseline",
+        state: "verified",
+        primary_score: 0.12,
+        wall_s_median: 1.0,
+        created_at: "2026-12-01T00:00:00Z",
+      }),
+      ADMIN
+    );
+    const weakerRep = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "snap:repeated:cpu-1:amortized:weak_npe",
+        arena: "repeated",
+        output_contract: "distribution",
+        workload: "repeated(1000)",
+        suite: "amortized",
+        method: "amortized_npe",
+        role: "contender",
+        author: "apin-baseline",
+        state: "verified",
+        primary_score: 0.25,
+        wall_s_median: 0.05,
+        created_at: "2026-12-01T00:01:00Z",
+      }),
+      ADMIN
+    );
+    assert.equal(weakerRep.status, 201);
+    assert.equal(weakerRep.json.submission.frontier_step, false);
+
+    // 2. First saturation (0.99 -> 1.00) and saturated 1.000 wall-time speedup (>=20% faster) advance frontier on optimum:
+    const nearSat = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:opt:near",
+        arena: "optimum",
+        output_contract: "optimum",
+        suite: "nonconvex_certified",
+        method: "opt_v0",
+        role: "contender",
+        state: "verified",
+        s_standard: 0.99,
+        primary_score: 0.99,
+        wall_s_median: 1.0,
+        created_at: "2026-12-01T00:00:00Z",
+      }),
+      ADMIN
+    );
+    assert.equal(nearSat.status, 201);
+    assert.equal(nearSat.json.submission.frontier_step, true);
+
+    const firstSat = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:opt:base",
+        arena: "optimum",
+        output_contract: "optimum",
+        suite: "nonconvex_certified",
+        method: "opt_v1",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 0.8,
+        created_at: "2026-12-01T00:00:30Z",
+      }),
+      ADMIN
+    );
+    assert.equal(firstSat.status, 201);
+    assert.equal(firstSat.json.submission.frontier_step, true);
+
+    const tinySpeedup = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:opt:marginal",
+        arena: "optimum",
+        output_contract: "optimum",
+        suite: "nonconvex_certified",
+        method: "opt_v2",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 0.72, // only 10% faster (<20%)
+        created_at: "2026-12-01T00:01:00Z",
+      }),
+      ADMIN
+    );
+    assert.equal(tinySpeedup.json.submission.frontier_step, false);
+
+    const bigSpeedup = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:opt:fast",
+        arena: "optimum",
+        output_contract: "optimum",
+        suite: "nonconvex_certified",
+        method: "opt_v3",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 0.4, // 50% faster (>=20%)
+        created_at: "2026-12-01T00:02:00Z",
+      }),
+      ADMIN
+    );
+    assert.equal(bigSpeedup.json.submission.frontier_step, true);
+
+    // 3. All-zero verified submissions on desc arena must NOT be crowned leader in /api/overview:
+    const gpuPost = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "snap:posterior:gpu-T4:gpu_t4:zero_run",
+        arena: "posterior",
+        hardware_profile: "gpu-T4",
+        suite: "gpu_t4",
+        method: "zero_contender",
+        role: "contender",
+        author: "apin-baseline",
+        state: "verified",
+        timing_mode: "cold",
+        s_standard: 0.0,
+        primary_score: 0.0,
+        wall_s_median: 5.0,
+        metrics: { timing_mode: "cold", fp64_diff_passed: true },
+      }),
+      ADMIN
+    );
+    assert.equal(gpuPost.status, 201, JSON.stringify(gpuPost.json));
+    const ov = await reqJson(env, "GET", "/api/overview");
+    assert.equal(ov.status, 200);
+    const gpuView = ov.json.views.find(
+      (v) => v.arena === "posterior" && v.hardware_profile === "gpu-T4" && v.suite === "gpu_t4"
+    );
+    assert.ok(gpuView);
+    assert.equal(gpuView.leader, null);
+
+    // 4. snap:* baseline rows do not inflate contributors; non-admin cannot post role='baseline';
+    // real contributor submission increments contributors and claimed-only suites stay visible in grouped leaderboard:
+    const aliceTok = await mintKey(env, "alice");
+    const baselineAttempt = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:posterior:alice:fakebase",
+        arena: "posterior",
+        hardware_profile: "cpu-1",
+        suite: "frontier",
+        method: "alice_fake_sota",
+        role: "baseline",
+        claimed_primary_score: 0.99,
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(baselineAttempt.status, 403);
+    assert.equal(baselineAttempt.json.error, "admin_only_role");
+
+    const ovBefore = await reqJson(env, "GET", "/api/overview");
+    const contributorsBefore = ovBefore.json.totals.contributors;
+    const claimed = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:posterior:alice:1",
+        arena: "posterior",
+        hardware_profile: "cpu-1",
+        suite: "frontier",
+        method: "alice_smc",
+        claimed_primary_score: 0.72,
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(claimed.status, 201);
+    const ovAfter = await reqJson(env, "GET", "/api/overview");
+    assert.equal(ovAfter.json.totals.contributors, contributorsBefore + 1);
+
+    const lbSingle = await reqJson(env, "GET", "/api/leaderboard?arena=posterior&profile=cpu-1&suite=frontier");
+    assert.equal(lbSingle.status, 200);
+    assert.equal(lbSingle.json.claimed_count, 1);
+
+    const lbGrouped = await reqJson(env, "GET", "/api/leaderboard?arena=posterior&profile=cpu-1");
+    assert.equal(lbGrouped.status, 200);
+    assert.equal(lbGrouped.json.claimed_count, 1);
+    const claimedOnlyGroup = lbGrouped.json.groups.find((g) => g.suite === "frontier");
+    assert.ok(claimedOnlyGroup);
+    assert.equal(claimedOnlyGroup.claimed_count, 1);
+
+    // 5. Simultaneous created_at batch awards at most one frontier_step (best performer, independent of alphabetical ID)
+    const simA = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:pde:a_slow",
+        arena: "pde",
+        output_contract: "pde_solution",
+        suite: "highd_forward",
+        method: "a_slow_pde",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 0.064,
+        created_at: "2026-12-05T00:00:00Z",
+      }),
+      ADMIN
+    );
+    assert.equal(simA.status, 201);
+    const simB = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:pde:b_fast",
+        arena: "pde",
+        output_contract: "pde_solution",
+        suite: "highd_forward",
+        method: "b_fast_pde",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 0.0045,
+        created_at: "2026-12-05T00:00:00Z",
+      }),
+      ADMIN
+    );
+    assert.equal(simB.status, 201);
+    const pdeProg = await reqJson(env, "GET", "/api/progression?arena=pde&profile=cpu-1&suite=highd_forward");
+    assert.equal(pdeProg.status, 200);
+    assert.equal(pdeProg.json.steps, 1);
+    const pdeStepIds = pdeProg.json.points.filter((p) => p.step).map((p) => p.id);
+    assert.deepEqual(pdeStepIds, ["sub:pde:b_fast"]);
+
+    // 5b. Simultaneous batch never lets a higher-precision non-qualifying run suppress a qualifying speedup,
+    // and POST /api/admin/recompute-frontiers recomputes all views canonically.
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:ev:base100",
+        arena: "evidence",
+        output_contract: "evidence",
+        suite: "core",
+        method: "ev_base",
+        role: "baseline",
+        state: "verified",
+        s_standard: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 1.0,
+        created_at: "2026-12-01T00:00:00Z",
+      }),
+      ADMIN
+    );
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:ev:hi_prec_slow",
+        arena: "evidence",
+        output_contract: "evidence",
+        suite: "core",
+        method: "ev_slow",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        s_precision: 1.0,
+        primary_score: 1.0,
+        wall_s_median: 0.9, // only 10% faster -> does not qualify
+        created_at: "2026-12-02T00:00:00Z",
+      }),
+      ADMIN
+    );
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:ev:lo_prec_fast",
+        arena: "evidence",
+        output_contract: "evidence",
+        suite: "core",
+        method: "ev_fast",
+        role: "contender",
+        state: "verified",
+        s_standard: 1.0,
+        s_precision: 0.5,
+        primary_score: 1.0,
+        wall_s_median: 0.5, // 50% faster -> qualifies!
+        created_at: "2026-12-02T00:00:00Z",
+      }),
+      ADMIN
+    );
+    const evProg = await reqJson(env, "GET", "/api/progression?arena=evidence&profile=cpu-1&suite=core");
+    assert.deepEqual(
+      evProg.json.points.filter((p) => p.step).map((p) => p.id),
+      ["sub:ev:lo_prec_fast"]
+    );
+    const recomp = await reqJson(env, "POST", "/api/admin/recompute-frontiers", {}, ADMIN);
+    assert.equal(recomp.status, 200);
+    assert.equal(recomp.json.ok, true);
+    assert.ok(recomp.json.recomputed_views >= 4);
+
+    // 6. Legacy redirects return 302 to new paths and preserve deep-link query strings
+    for (const [oldPath, target] of [
+      ["/lanes", "/arenas/"],
+      ["/lanes/", "/arenas/"],
+      ["/benchmark?arena=posterior&profile=cpu-1&suite=core", "/arenas/?arena=posterior&profile=cpu-1&suite=core"],
+      ["/benchmark/", "/arenas/"],
+      ["/frontier?arena=optimum&profile=cpu-1&suite=nonconvex_certified", "/autoresearch/?arena=optimum&profile=cpu-1&suite=nonconvex_certified"],
+      ["/frontier/", "/autoresearch/"],
+    ]) {
+      const res = await reqJson(env, "GET", oldPath);
+      assert.equal(res.status, 302);
+      const loc = new URL(res.headers.get("location"));
+      assert.equal(`${loc.pathname}${loc.search}`, target);
+    }
+  });
 });

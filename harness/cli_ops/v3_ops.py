@@ -215,6 +215,8 @@ def _extract_observation(row: dict[str, Any], line_no: int) -> Any:
     )
     yard = row.get("yardstick_score")
     if yard is None:
+        yard = row.get("claimed_primary_score")
+    if yard is None:
         yard = row.get("claimed_speedup")
     if yard is None:
         yard = row.get("ratio_vs_incumbent")
@@ -222,6 +224,8 @@ def _extract_observation(row: dict[str, Any], line_no: int) -> Any:
         yard = row.get("soft_min_eff")
 
     true_val = row.get("true_score")
+    if true_val is None:
+        true_val = row.get("primary_score")
     if true_val is None:
         true_val = row.get("verified_speedup")
     if true_val is None:
@@ -231,6 +235,8 @@ def _extract_observation(row: dict[str, Any], line_no: int) -> Any:
         return None
 
     noise = row.get("true_noise")
+    if noise is None:
+        noise = row.get("score_se")
     if noise is None:
         ci_low = row.get("verified_ci_low") or row.get("ci_low")
         ci_high = row.get("ci_high")

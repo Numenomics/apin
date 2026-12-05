@@ -1,4 +1,4 @@
-/* apin v3 Arenas page: strictly unpooled per-(arena, hardware_profile, suite) leaderboards,
+/* apin Arenas page: strictly unpooled per-(arena, hardware_profile, suite) leaderboards,
    two-level inline elevator pitches, arena-specific SVG charts, separated negative controls,
    SciML multi-fidelity diagnostics, URL hash deep-linking, and live API + snapshot fallback. */
 (function () {
@@ -30,6 +30,7 @@
     latestPerFamily: true,
     certifiedOnly: false,
     liveGroups: [],
+    claimedCount: 0,
     paretoIds: new Set(),
     paretoLoaded: false,
     snapshotRuns: [],
@@ -45,12 +46,13 @@
   /* ---------- URL hash state (#arena=optimum&profile=cpu-1&suite=nonconvex_certified&sub=...) ---------- */
 
   function parseHash() {
-    const raw = (location.hash || "").replace(/^#/, "");
-    const params = new URLSearchParams(raw);
-    const a = params.get("arena");
-    const p = params.get("profile");
-    const s = params.get("suite");
-    const sub = params.get("sub");
+    const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+    const searchParams = new URLSearchParams(location.search || "");
+    const get = (k) => hashParams.get(k) || searchParams.get(k);
+    const a = get("arena");
+    const p = get("profile");
+    const s = get("suite");
+    const sub = get("sub");
     if (a && ARENAS.some((x) => x.id === a)) state.arena = a;
     if (p && PROFILES.some((x) => x.id === p)) state.profile = p;
     if (s) state.suite = s;
@@ -117,13 +119,24 @@
     for (const r of combinedForView()) {
       if (r.suite) set.add(r.suite);
     }
+    if (state.liveAvailable) {
+      for (const g of state.liveGroups) {
+        if (g.arena === state.arena && g.hardware_profile === state.profile && g.suite && (g.claimed_count || 0) > 0) {
+          set.add(g.suite);
+        }
+      }
+    }
     return [...set].sort();
   }
 
   function ensureValidSuite() {
     const suites = availableSuites();
+    if (!state.liveLoaded && state.suite) {
+      // Preserve an explicit deep-linked suite until live data finishes loading.
+      return;
+    }
     if (!suites.length) {
-      state.suite = "all";
+      if (state.liveLoaded) state.suite = "all";
       return;
     }
     if (!state.suite || (state.suite !== "all" && !suites.includes(state.suite))) {
@@ -215,7 +228,7 @@
       return;
     }
     $("#chart-title").textContent = "Reliability vs. End-to-End Wall Time (Pareto Frontier)";
-    $("#chart-sub").textContent = "Upper-left is better (higher S(b, Standard), lower median wall time). Ringed points lie on the nondominated Pareto frontier.";
+    $("#chart-sub").textContent = "Upper-left is better (higher S(b, Standard), lower median wall time). Ringed points are Pareto-nondominated across Standard, Precision, and wall time.";
 
     const pad = { l: 50, r: 24, t: 22, b: 42 };
     const walls = valid.map((r) => Number(r.wall_s_median ?? r.claimed_wall_s));
@@ -294,7 +307,13 @@
     const spots = apin.placeLabels(pts, { x0: pad.l, x1: W - 6, y0: pad.t, y1: H - pad.b - 4 });
     pts.forEach((p, idx) => {
       const color = p.r.role === "baseline" ? "var(--ink-3)" : apin.arenaMeta(state.arena).color;
-      const g = svg("g", { transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, style: "cursor:pointer" });
+      const g = svg("g", {
+        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`,
+        style: "cursor:pointer",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `${p.r.method}: S(b, Std) ${fmt.score(p.score)}, wall ${fmt.wall(p.wall)}`,
+      });
       g.appendChild(svg("circle", { r: 12, fill: "transparent" }));
       if (p.isPareto) {
         g.appendChild(svg("circle", { r: 9.5, fill: "none", stroke: color, "stroke-width": 1.3, opacity: 0.55 }));
@@ -317,9 +336,16 @@
           `<span class="k">S(b, Std)</span> ${fmt.score(p.score)} · <span class="k">Wall</span> ${fmt.wall(p.wall)}<br>` +
           esc(p.r.method_summary || "")
       );
-      g.addEventListener("click", () => {
+      const openPt = () => {
         syncHash(p.r.id);
         openSubmissionDrawer(p.r);
+      };
+      g.addEventListener("click", openPt);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openPt();
+        }
       });
       el.appendChild(g);
       if (spots[idx]) {
@@ -418,15 +444,28 @@
     const spots = apin.placeLabels(pts, { x0: pad.l, x1: W - 6, y0: pad.t, y1: H - pad.b - 4 });
     pts.forEach((p, idx) => {
       const color = p.r.role === "baseline" ? "var(--ink-3)" : apin.arenaMeta(state.arena).color;
-      const g = svg("g", { transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, style: "cursor:pointer" });
+      const g = svg("g", {
+        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`,
+        style: "cursor:pointer",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `${p.r.method}: held-out TPR ${p.tpr.toFixed(3)}, FPR UCB ${p.fpr.toFixed(3)}`,
+      });
       g.appendChild(svg("circle", { r: 6, fill: color, stroke: "var(--paper)", "stroke-width": 1.2 }));
       tip.bind(
         g,
         `<b>${esc(p.r.method)}</b><br><span class="k">Held-out TPR</span> ${p.tpr.toFixed(3)} · <span class="k">FPR 95% UCB</span> ≤${p.fpr.toFixed(3)}<br>${esc(p.r.method_summary || "")}`
       );
-      g.addEventListener("click", () => {
+      const openAuditPt = () => {
         syncHash(p.r.id);
         openSubmissionDrawer(p.r);
+      };
+      g.addEventListener("click", openAuditPt);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openAuditPt();
+        }
       });
       el.appendChild(g);
       if (spots[idx]) el.appendChild(svg("text", { class: "direct", x: spots[idx].x, y: spots[idx].y, "text-anchor": spots[idx].anchor }, p.label));
@@ -529,15 +568,29 @@
 
     $("#cert-filter-wrap").hidden = state.arena !== "optimum";
     $("#arena-desc").textContent = apin.arenaMeta(state.arena).desc;
+    const sDesc = state.suite && state.suite !== "all" ? apin.suiteDesc(state.arena, state.suite) : "";
+    $("#suite-desc").textContent = sDesc ? `Suite ${state.suite}: ${sDesc}` : "";
+
+    const badge = $("#claimed-badge");
+    const suiteClaimed =
+      state.suite && state.suite !== "all"
+        ? (state.liveGroups.find((g) => g.suite === state.suite)?.claimed_count ?? 0)
+        : state.claimedCount;
+    if (suiteClaimed > 0 && !state.includeClaimed) {
+      badge.textContent = `${fmt.int(suiteClaimed)} awaiting verification`;
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
 
     const cliCmd =
       state.arena === "optimum"
-        ? "uv run apin v3 optimum\nuv run apin v3 publish --file run.json --summary \"...\" --delta \"...\""
+        ? "uv run apin optimum\nuv run apin publish --file run.json --summary \"...\" --delta \"...\""
         : state.arena === "pde"
-          ? "uv run apin v3 pde\nuv run apin v3 publish --file run.json --summary \"...\" --delta \"...\""
+          ? "uv run apin pde\nuv run apin publish --file run.json --summary \"...\" --delta \"...\""
           : state.arena === "posterior"
-            ? "uv run apin v3 slice0 --no-stan\nuv run apin v3 publish --file run.json --summary \"...\" --delta \"...\""
-            : `uv run apin v3 arenas --arena ${state.arena}\nuv run apin v3 publish --file run.json --summary "..." --delta "..."`;
+            ? "uv run apin slice0 --no-stan\nuv run apin publish --file run.json --summary \"...\" --delta \"...\""
+            : `uv run apin arenas --arena ${state.arena}\nuv run apin publish --file run.json --summary "..." --delta "..."`;
     $("#arena-cli").innerHTML = cmd(cliCmd);
   }
 
@@ -556,8 +609,15 @@
     const totalControls = groups.reduce((a, g) => a + g.controls.length, 0);
     $("#arena-count").textContent = `${totalRanked} ranked${totalControls ? ` · ${totalControls} negative control${totalControls === 1 ? "" : "s"}` : ""}`;
 
-    // Populate chart items (single concrete suite, or first group)
+    // Populate chart items (single concrete suite, or show a note when viewing separate tables)
     state.chartItems = groups.length === 1 ? groups[0].ranked : [];
+    const chartNote = $("#chart-note");
+    if (groups.length > 1) {
+      chartNote.textContent = "Select a single suite above to compare methods on the Pareto tradeoff chart.";
+      chartNote.hidden = false;
+    } else {
+      chartNote.hidden = true;
+    }
     if (state.redrawChart) state.redrawChart();
 
     if (!groups.length || (totalRanked === 0 && totalControls === 0)) {
@@ -691,8 +751,9 @@
       state.liveGroups = Array.isArray(res.groups)
         ? res.groups
         : res.submissions
-          ? [{ arena: state.arena, hardware_profile: state.profile, suite: state.suite, submissions: res.submissions, negative_controls: res.negative_controls || [] }]
+          ? [{ arena: state.arena, hardware_profile: state.profile, suite: state.suite, claimed_count: res.claimed_count ?? 0, submissions: res.submissions, negative_controls: res.negative_controls || [] }]
           : [];
+      state.claimedCount = Number(res.claimed_count ?? 0);
       state.liveAvailable = true;
       state.liveLoaded = true;
       $("#source-status").textContent = "Live Flywheel API";
@@ -736,6 +797,7 @@
   $("#suite-filter").addEventListener("change", (e) => {
     state.suite = e.target.value;
     syncHash();
+    renderTabsAndControls();
     renderBoards();
     fetchPareto();
   });

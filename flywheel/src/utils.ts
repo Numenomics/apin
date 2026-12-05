@@ -95,7 +95,7 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
     return key("");
   }
   if (pathname === "/api/pareto") {
-    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "access_contract"]));
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "access", "access_contract", "provenance", "certified"]));
   }
   if (pathname === "/api/negative-memory") {
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "failure_mode", "limit", "offset"]));

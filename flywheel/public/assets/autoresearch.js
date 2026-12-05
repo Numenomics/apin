@@ -1,6 +1,6 @@
-/* apin v3 Autoresearch page: chronological frontier progression per (arena, profile, suite),
-   two-level elevator pitches (overall method pitch on frontier card + delta_summary labels on steps),
-   DuoDiscover yardstick fidelity readout, searchable submissions, notes, negative memory, and active claims. */
+/* apin Autoresearch page: chronological frontier progression per (arena, profile, suite)
+   with SOTA horizontal dotted reference lines (Stan, stanli, nutpie, walnutpie, SciPy, etc.),
+   two-level elevator pitches, DuoDiscover yardstick fidelity, negative memory, and active claims. */
 (function () {
   "use strict";
 
@@ -44,12 +44,44 @@
     return str.length > n ? str.slice(0, n - 1).trimEnd() + "…" : str;
   };
 
+  function resolveSub(id) {
+    if (!id) return null;
+    return (
+      state.points.find((p) => p.id === id) ||
+      state.rows.find((r) => r.id === id) ||
+      state.offlineSnapshot.find((r) => r.id === id) ||
+      id
+    );
+  }
+
+  function compareLeaderboard(a, b, direction) {
+    const d = direction === "asc" ? a.primary_score - b.primary_score : b.primary_score - a.primary_score;
+    if (Math.abs(d) > 1e-12) return d;
+    if (direction === "desc") {
+      const pa = isNum(a.s_precision) ? a.s_precision : -1;
+      const pb = isNum(b.s_precision) ? b.s_precision : -1;
+      if (Math.abs(pa - pb) > 1e-12) return pb - pa;
+      const ea = isNum(a.s_exploratory) ? a.s_exploratory : -1;
+      const eb = isNum(b.s_exploratory) ? b.s_exploratory : -1;
+      if (Math.abs(ea - eb) > 1e-12) return eb - ea;
+    }
+    const wa = isNum(a.wall_s_median) && a.wall_s_median > 0 ? a.wall_s_median : Infinity;
+    const wb = isNum(b.wall_s_median) && b.wall_s_median > 0 ? b.wall_s_median : Infinity;
+    if (Math.abs(wa - wb) > 1e-12) return wa - wb;
+    const ca = String(a.created_at || "");
+    const cb = String(b.created_at || "");
+    if (ca !== cb) return ca < cb ? 1 : -1;
+    return String(b.id || "").localeCompare(String(a.id || ""));
+  }
+
   function parseHash() {
-    const params = new URLSearchParams((location.hash || "").replace(/^#/, ""));
-    if (params.get("arena") && ARENAS.some((a) => a.id === params.get("arena"))) state.arena = params.get("arena");
-    if (params.get("profile") && PROFILES.some((p) => p.id === params.get("profile"))) state.profile = params.get("profile");
-    if (params.get("suite")) state.suite = params.get("suite");
-    return params.get("sub") || params.get("trial");
+    const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+    const searchParams = new URLSearchParams(location.search || "");
+    const get = (k) => hashParams.get(k) || searchParams.get(k);
+    if (get("arena") && ARENAS.some((a) => a.id === get("arena"))) state.arena = get("arena");
+    if (get("profile") && PROFILES.some((p) => p.id === get("profile"))) state.profile = get("profile");
+    if (get("suite")) state.suite = get("suite");
+    return get("sub") || get("trial");
   }
 
   function syncHash(subId) {
@@ -76,9 +108,13 @@
 
   function renderHeaderAndSelectors() {
     const t = (state.overview && state.overview.totals) || {};
+    const contribStr =
+      Number(t.contributors ?? 0) > 0
+        ? `<b>${fmt.int(t.contributors)}</b> contributors`
+        : "<b>open</b> for community runs";
     $("#counts").innerHTML =
-      `<li><b>${fmt.int(t.submissions ?? state.offlineSnapshot.length)}</b> submissions · <b>${fmt.int(t.verified ?? state.offlineSnapshot.length)}</b> verified</li>` +
-      `<li><b>${fmt.int(t.frontier_steps ?? 0)}</b> frontier steps · <b>${fmt.int(t.contributors ?? 0)}</b> contributors</li>`;
+      `<li><b>${fmt.int(t.submissions ?? state.offlineSnapshot.length)}</b> runs · <b>${fmt.int(t.verified ?? state.offlineSnapshot.length)}</b> verified</li>` +
+      `<li><b>${fmt.int(t.frontier_steps ?? 0)}</b> frontier steps · ${contribStr}</li>`;
 
     $("#arena-tabs").innerHTML = ARENAS.map(
       (a) => `<button type="button" role="tab" aria-selected="${a.id === state.arena}" data-arena="${a.id}">${esc(a.label)}</button>`
@@ -98,28 +134,50 @@
     if (!suites.length) state.suite = "core";
   }
 
+  /* Deduplicate verified role="baseline" rows per method_family (keeping the strongest score per family)
+     to draw as horizontal SOTA dotted reference lines on the progression plot. */
+  function sotaBaselines(points, direction) {
+    const byFamily = new Map();
+    for (const p of points) {
+      if (p.role !== "baseline" || p.state !== "verified" || !isNum(p.primary_score)) continue;
+      const fam = p.method_family || p.method;
+      const prev = byFamily.get(fam);
+      if (!prev || compareLeaderboard(p, prev, direction) < 0) byFamily.set(fam, p);
+    }
+    return [...byFamily.values()].sort((a, b) => compareLeaderboard(a, b, direction));
+  }
+
   /* ---------- side rail ---------- */
 
   function renderRail() {
     $("#prompt").innerHTML = cmd(apin.arenaPrompt(state.arena, state.profile, state.suite), { prose: true, multi: true });
 
     const meta = apin.arenaMeta(state.arena);
-    const verifiedPts = state.points.filter((p) => p.state === "verified" && p.role !== "negative_control" && isNum(p.primary_score));
+    const digits = state.arena === "repeated" ? 4 : 3;
+    const baselines = sotaBaselines(state.points, meta.direction);
+    const bestBaseline = baselines[0] || null;
     const steps = state.points.filter((p) => p.step);
-    const best = steps.length
-      ? steps[steps.length - 1]
-      : [...verifiedPts].sort((a, b) =>
-          meta.direction === "asc" ? a.primary_score - b.primary_score : b.primary_score - a.primary_score
-        )[0];
+    const eligibleLeaders = state.points.filter(
+      (p) =>
+        p.state === "verified" &&
+        p.role !== "negative_control" &&
+        isNum(p.primary_score) &&
+        (meta.direction === "asc" || p.primary_score > 0)
+    );
+    const best = [...eligibleLeaders].sort((a, b) => compareLeaderboard(a, b, meta.direction))[0] || null;
 
     if (!best) {
       $("#best").innerHTML =
         `<p class="caption">No verified frontier yet for <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite)}</code>. Post a reproducible submission and have an independent verifier grade it.</p>`;
     } else {
-      const digits = state.arena === "repeated" ? 4 : 3;
+      const sotaNote =
+        bestBaseline && bestBaseline.id !== best.id
+          ? `<div class="over" style="margin-top:6px">Best SOTA baseline: <strong>${esc(bestBaseline.method)}</strong> (${fmt.score(bestBaseline.primary_score, digits)})</div>`
+          : "";
       $("#best").innerHTML =
         `<div class="value">${fmt.score(best.primary_score, digits)}</div>` +
-        `<div class="over">${esc(meta.metric)} · verified on ${esc(state.profile)}</div>` +
+        `<div class="over">${esc(meta.metric)} · verified on ${esc(state.profile)}${best.role === "baseline" ? " (SOTA baseline)" : ""}</div>` +
+        sotaNote +
         `<p class="pitch">${esc(best.method_summary || "No overall method pitch recorded.")}</p>` +
         `<div class="who"><button type="button" data-open-sub="${esc(best.id)}"><strong>${esc(best.method)}</strong></button> by ${esc(best.author)}` +
         `${best.agent_model && best.agent_model !== best.author ? ` (${esc(best.agent_model)})` : ""}<br>${esc(fmt.day(best.created_at))} · ${steps.length} frontier step${steps.length === 1 ? "" : "s"}</div>`;
@@ -162,7 +220,6 @@
       }
       return b.count - a.count;
     });
-    const digits = state.arena === "repeated" ? 4 : 3;
     $("#ranks").innerHTML = ranked.length
       ? ranked
           .slice(0, 10)
@@ -177,40 +234,74 @@
       : '<li><span></span><span class="sub">No submissions in this view yet.</span><span></span></li>';
   }
 
-  /* ---------- progression chart ---------- */
+  /* ---------- progression chart (with SOTA dotted reference lines) ---------- */
+
+  function renderPlotLegend(meta, hasBaselines, hasControls) {
+    const leg = $("#plot-legend");
+    if (!leg) return;
+    const items = [
+      `<span><svg viewBox="0 0 16 12" aria-hidden="true"><circle cx="8" cy="6" r="5.5" fill="${meta.color}" fill-opacity="0.18"/><circle cx="8" cy="6" r="3.4" fill="${meta.color}"/></svg>Frontier step</span>`,
+      `<span><svg viewBox="0 0 16 12" aria-hidden="true"><circle cx="8" cy="6" r="3" fill="var(--ink-3)" fill-opacity="0.65"/></svg>Contender run</span>`,
+    ];
+    if (hasBaselines) {
+      items.push(
+        `<span><svg viewBox="0 0 16 12" aria-hidden="true"><line x1="1" y1="6" x2="15" y2="6" stroke="var(--ink-2)" stroke-width="1.4" stroke-dasharray="3 3"/></svg>SOTA baseline</span>`
+      );
+    }
+    if (hasControls) {
+      items.push(
+        `<span><svg viewBox="0 0 16 12" aria-hidden="true"><circle cx="8" cy="6" r="3" fill="var(--warn-mark)" fill-opacity="0.75"/></svg>Negative control</span>`
+      );
+    }
+    items.push(
+      `<span><svg viewBox="0 0 16 12" aria-hidden="true"><line x1="5" y1="2" x2="5" y2="10" stroke="var(--ink-3)" stroke-width="1.8"/><line x1="11" y1="2" x2="11" y2="10" stroke="var(--bad-mark)" stroke-width="1.8"/></svg>Pending / disputed</span>`
+    );
+    leg.innerHTML = items.join("");
+  }
 
   function renderPlot(width) {
     const el = $("#plot");
     el.innerHTML = "";
-    const pts = state.points;
+    const allPts = state.points;
     const W = width;
     const H = W < 620 ? 310 : Math.round(Math.min(480, Math.max(340, W * 0.42)));
     el.setAttribute("viewBox", `0 0 ${W} ${H}`);
     el.setAttribute("height", H);
 
-    if (!pts.length) {
+    const meta = apin.arenaMeta(state.arena);
+    const baselines = sotaBaselines(allPts, meta.direction);
+    const pts = allPts.filter((p) => p.role !== "baseline");
+    const hasControls = pts.some((p) => p.role === "negative_control");
+    renderPlotLegend(meta, baselines.length > 0, hasControls);
+
+    if (!pts.length && !baselines.length) {
       el.appendChild(svg("text", { x: W / 2, y: H / 2, "text-anchor": "middle" }, "No submissions yet in this (arena, profile, suite)."));
-      $("#reading").textContent = "Post a submission with apin v3 publish to start tracking progression.";
+      $("#reading").textContent = "Post a submission with apin publish to start tracking progression.";
       return;
     }
 
-    const meta = apin.arenaMeta(state.arena);
     const digits = state.arena === "repeated" ? 4 : 3;
     const pad = { l: 58, r: 76, t: 28, b: 42 };
-    const scoredPts = pts.filter((p) => p.state === "verified" && isNum(p.primary_score));
+    const scoredContenders = pts.filter((p) => p.state === "verified" && isNum(p.primary_score));
     const steps = pts.filter((p) => p.step && isNum(p.primary_score));
 
     let yMin = 0;
     let yMax = 1;
     if (meta.direction === "asc") {
-      const vals = scoredPts.map((p) => p.primary_score);
+      const vals = scoredContenders
+        .map((p) => p.primary_score)
+        .concat(baselines.map((b) => b.primary_score));
       yMin = vals.length ? Math.max(0, Math.min(...vals) * 0.85) : 0;
       yMax = vals.length ? Math.max(...vals) * 1.15 : 1;
       if (yMax <= yMin) yMax = yMin + 1;
     }
 
-    const n = pts.length;
-    const sx = (i) => pad.l + (n > 1 ? i / (n - 1) : 0.5) * (W - pad.l - pad.r);
+    const distinctTimestamps = [...new Set(pts.map((p) => p.created_at || p.id))];
+    const multiBatch = distinctTimestamps.length > 1;
+    const tsIndex = new Map(distinctTimestamps.map((ts, idx) => [ts, idx]));
+    const nSlots = multiBatch ? distinctTimestamps.length : pts.length;
+    const slotX = (slot) => pad.l + (nSlots > 1 ? slot / (nSlots - 1) : 0.5) * (W - pad.l - pad.r);
+    const ptX = (p, i) => slotX(multiBatch ? tsIndex.get(p.created_at || p.id) : i);
     const sy = (v) => {
       const t = (v - yMin) / Math.max(1e-9, yMax - yMin);
       return meta.direction === "asc"
@@ -219,21 +310,93 @@
     };
     const floor = H - pad.b - 2;
 
+    const ySpan = yMax - yMin;
+    const tickDec = ySpan < 0.25 ? 3 : 2;
     for (let k = 0; k <= 4; k += 1) {
-      const v = yMin + (k / 4) * (yMax - yMin);
+      const v = yMin + (k / 4) * ySpan;
       el.appendChild(svg("line", { class: "grid", x1: pad.l, x2: W - pad.r, y1: sy(v), y2: sy(v) }));
-      el.appendChild(svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, v.toFixed(digits === 4 ? 2 : 2)));
+      el.appendChild(svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, v.toFixed(tickDec)));
     }
+    const xAxisLabel =
+      pts.length > 1 && !multiBatch
+        ? "Initial benchmark snapshot (simultaneous batch)"
+        : "Contender submission order (chronological)";
     el.appendChild(svg("line", { class: "axis", x1: pad.l, x2: W - pad.r, y1: H - pad.b, y2: H - pad.b }));
-    el.appendChild(svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, "Submission order (chronological)"));
+    el.appendChild(svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, xAxisLabel));
     el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, `${meta.metric}${meta.direction === "asc" ? " (top = lower/better)" : ""}`));
+
+    // Horizontal SOTA dotted reference lines (verified role="baseline" rows in this exact view)
+    // Baselines are sorted best-first (top-to-bottom in SVG y), so nudging collisions downward preserves order.
+    let lastRefLabelY = pad.t - 4;
+    const seenLineYs = new Set();
+    for (const b of baselines) {
+      const y = sy(b.primary_score);
+      const yKey = y.toFixed(1);
+      const isTiedLine = seenLineYs.has(yKey);
+      seenLineYs.add(yKey);
+      const gRef = svg("g", {
+        class: "ref-line",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `SOTA baseline ${b.method}: ${fmt.score(b.primary_score, digits)}`,
+      });
+      let ly = y - 5;
+      if (ly < pad.t + 10) ly = y + 13;
+      if (ly < lastRefLabelY + 13) ly = lastRefLabelY + 13;
+      ly = Math.min(ly, floor - 4);
+      lastRefLabelY = ly;
+
+      const labelText = `${b.method} (${fmt.score(b.primary_score, digits)})`;
+      const labelW = Math.min(W - pad.l - pad.r, Math.max(120, labelText.length * 6.8 + 12));
+      if (!isTiedLine) {
+        gRef.appendChild(svg("rect", { x: pad.l, y: y - 5, width: Math.max(10, W - pad.l - pad.r), height: 10, fill: "transparent" }));
+        gRef.appendChild(svg("line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y }));
+      }
+      // Dedicated hit box around each baseline's label so tied baselines have distinct click/hover targets
+      gRef.appendChild(svg("rect", { x: W - pad.r - labelW, y: ly - 10, width: labelW, height: 13, fill: "transparent" }));
+      gRef.appendChild(
+        svg(
+          "text",
+          { class: "ref-label", x: W - pad.r - 4, y: ly, "text-anchor": "end" },
+          labelText
+        )
+      );
+      const refTip =
+        `<b>${esc(b.method)}</b> · SOTA baseline<br>` +
+        `<span class="k">Verified</span> ${fmt.score(b.primary_score, digits)}` +
+        (isNum(b.wall_s_median) ? ` · <span class="k">Wall</span> ${fmt.wall(b.wall_s_median)}` : "") +
+        `<br><span class="k">Summary</span> ${esc(clip(b.method_summary, 160))}`;
+      tip.bind(gRef, refTip);
+      const openRef = () => {
+        syncHash(b.id);
+        openSubmissionDrawer(b);
+      };
+      gRef.addEventListener("click", openRef);
+      gRef.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openRef();
+        }
+      });
+      el.appendChild(gRef);
+    }
+
+    if (!pts.length) {
+      el.appendChild(
+        svg(
+          "text",
+          { x: (pad.l + W - pad.r) / 2, y: H / 2, "text-anchor": "middle", fill: "var(--ink-3)", "font-size": "12" },
+          "No contender submissions yet — dotted lines show verified SOTA baselines"
+        )
+      );
+    }
 
     // Stepped frontier line
     if (steps.length) {
       const idxById = new Map(pts.map((p, i) => [p.id, i]));
       let d = "";
       steps.forEach((p, k) => {
-        const x = sx(idxById.get(p.id));
+        const x = ptX(p, idxById.get(p.id));
         const y = sy(p.primary_score);
         d += k ? `H${x.toFixed(1)}V${y.toFixed(1)}` : `M${x.toFixed(1)} ${y.toFixed(1)}`;
       });
@@ -245,10 +408,15 @@
 
     let lastLabelX = -Infinity;
     pts.forEach((p, i) => {
-      const x = sx(i);
+      const x = ptX(p, i);
       const isVerified = p.state === "verified" && isNum(p.primary_score);
       const y = isVerified ? sy(p.primary_score) : floor - 3;
-      const g = svg("g", { class: "dot", tabindex: 0, role: "button", "aria-label": `${p.method} by ${p.author}` });
+      const g = svg("g", {
+        class: "dot",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `${p.method} by ${p.author}: ${isVerified ? fmt.score(p.primary_score, digits) : p.state}`,
+      });
 
       if (!isVerified) {
         const stroke = p.state === "disputed" ? "var(--bad-mark)" : "var(--ink-3)";
@@ -259,7 +427,19 @@
         if (x - lastLabelX >= 64) {
           lastLabelX = x;
           const lbl = clip(p.delta_summary || p.method, 26);
-          el.appendChild(svg("text", { class: "label", x: x + 7, y: y - 8 }, lbl));
+          const nearRight = x > W - pad.r - 150;
+          el.appendChild(
+            svg(
+              "text",
+              {
+                class: "label",
+                x: nearRight ? x - 10 : x + 7,
+                y: y - 8,
+                "text-anchor": nearRight ? "end" : "start",
+              },
+              lbl
+            )
+          );
         }
       } else {
         const fill = p.role === "negative_control" ? "var(--warn-mark)" : "var(--ink-3)";
@@ -272,19 +452,29 @@
         (p.delta_summary ? `<span class="k">Delta</span> ${esc(clip(p.delta_summary, 140))}<br>` : "") +
         `<span class="k">Overall</span> ${esc(clip(p.method_summary, 160))}`;
       tip.bind(g, pitchTip);
-      g.addEventListener("click", () => {
+      const openDot = () => {
         syncHash(p.id);
-        openSubmissionDrawer(p.id);
+        openSubmissionDrawer(p);
+      };
+      g.addEventListener("click", openDot);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openDot();
+        }
       });
       el.appendChild(g);
     });
 
     const pending = pts.filter((p) => p.state === "claimed" || p.state === "needs-verification").length;
     const disputed = pts.filter((p) => p.state === "disputed").length;
+    const desc = apin.suiteDesc(state.arena, state.suite);
+    const sDesc = desc ? `${desc} ` : "";
     $("#reading").textContent =
-      `${fmt.int(pts.length)} submissions (${fmt.int(scoredPts.length)} verified, ${fmt.int(steps.length)} frontier steps` +
-      `${pending ? `, ${fmt.int(pending)} awaiting verification` : ""}${disputed ? `, ${fmt.int(disputed)} disputed` : ""}). ` +
-      `Frontier steps are labeled with their ancestor delta_summary; hover any point for both overall and delta pitches.`;
+      `${sDesc}${fmt.int(pts.length)} contender/control run${pts.length === 1 ? "" : "s"} (${fmt.int(scoredContenders.length)} verified, ${fmt.int(steps.length)} frontier steps` +
+      `${pending ? `, ${fmt.int(pending)} awaiting verification` : ""}${disputed ? `, ${fmt.int(disputed)} disputed` : ""})` +
+      `${baselines.length ? ` · ${baselines.length} verified SOTA dotted baseline${baselines.length === 1 ? "" : "s"}` : ""}. ` +
+      `Hover or click any point or dotted reference line for its pitch and full scorecard.`;
   }
 
   /* ---------- bottom record ledger (Submissions / Notes / Negative Memory / Active Claims) ---------- */
@@ -470,9 +660,56 @@
       state.pointsTruncated = truncated;
     } catch {
       if (vseq !== state.viewSeq) return;
-      state.points = state.offlineSnapshot
+      const meta = apin.arenaMeta(state.arena);
+      const raw = state.offlineSnapshot
         .filter((r) => r.arena === state.arena && r.hardware_profile === state.profile && r.suite === state.suite)
         .map((r) => ({ ...r, step: Boolean(r.frontier_step) }));
+      // Compute offline frontier_step identically to db.ts when snapshot rows omit frontier_step
+      if (raw.length && !raw.some((r) => r.step)) {
+        const validBase = raw.filter(
+          (r) =>
+            r.state === "verified" &&
+            r.role === "baseline" &&
+            isNum(r.primary_score) &&
+            (state.arena !== "optimum" || !r.cert_violations)
+        );
+        let bar = null;
+        let satWall = null;
+        const unitScore = state.arena !== "repeated";
+        for (const b of validBase) {
+          const s = Number(b.primary_score);
+          const w = isNum(b.wall_s_median) && b.wall_s_median > 0 ? Number(b.wall_s_median) : null;
+          if (meta.direction === "desc") {
+            if (bar === null || s > bar) {
+              bar = s;
+              satWall = unitScore && s >= 1 - 1e-12 ? w : null;
+            } else if (unitScore && s >= 1 - 1e-12 && w !== null && (satWall === null || w < satWall)) {
+              satWall = w;
+            }
+          } else if (bar === null || s < bar) {
+            bar = s;
+          }
+        }
+        const contenders = raw.filter(
+          (r) =>
+            r.state === "verified" &&
+            r.role === "contender" &&
+            isNum(r.primary_score) &&
+            (state.arena !== "optimum" || !r.cert_violations)
+        );
+        const qualifying = contenders.filter((c) => {
+          const s = Number(c.primary_score);
+          const w = isNum(c.wall_s_median) && c.wall_s_median > 0 ? Number(c.wall_s_median) : null;
+          if (meta.direction === "asc") return bar === null || (s <= bar * 0.95 + 1e-12 && s < bar);
+          if (bar === null) return s > 0;
+          if (s >= bar + 0.02 - 1e-12) return true;
+          if (unitScore && bar < 1 - 1e-12 && s >= 1 - 1e-12) return true;
+          return unitScore && bar >= 1 - 1e-12 && s >= 1 - 1e-12 && w !== null && (satWall === null || w <= satWall * 0.8 + 1e-12);
+        });
+        qualifying.sort((a, b) => compareLeaderboard(a, b, meta.direction));
+        if (qualifying[0]) qualifying[0].step = true;
+      }
+      state.points = raw;
       state.pointsTruncated = false;
     }
 
@@ -506,7 +743,7 @@
     if (subHit) {
       const id = subHit.getAttribute("data-open-sub");
       syncHash(id);
-      openSubmissionDrawer(id);
+      openSubmissionDrawer(resolveSub(id));
     }
   });
 
@@ -517,7 +754,7 @@
     e.preventDefault();
     const id = hit.getAttribute("data-open-sub");
     syncHash(id);
-    openSubmissionDrawer(id);
+    openSubmissionDrawer(resolveSub(id));
   });
 
   $("#v-profile").addEventListener("change", (e) => {
@@ -545,7 +782,7 @@
     if (prev !== next) {
       await loadView();
     }
-    if (subId) openSubmissionDrawer(subId);
+    if (subId) openSubmissionDrawer(resolveSub(subId));
   });
 
   async function init() {
@@ -563,7 +800,7 @@
     }
     state.redraw = apin.watchWidth($("#plot-box"), renderPlot);
     await loadView();
-    if (initialSub) openSubmissionDrawer(initialSub);
+    if (initialSub) openSubmissionDrawer(resolveSub(initialSub));
   }
 
   init();

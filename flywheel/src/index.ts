@@ -33,6 +33,7 @@ import {
   opAdminHandle,
   opAdminListKeys,
   opAdminMintKey,
+  opAdminRecomputeFrontiers,
   opAdminRevokeKey,
   opAdminVerifySubmission,
   opHealth,
@@ -166,6 +167,12 @@ const ROUTES: Route[] = [
     access: "admin",
     op: opAdminDeleteSubmission,
   },
+  {
+    method: "POST",
+    pattern: /^\/api\/admin\/recompute-frontiers$/,
+    access: "admin",
+    op: opAdminRecomputeFrontiers,
+  },
 ];
 
 function safeDecode(raw: string): string | null {
@@ -238,6 +245,18 @@ export async function handleRequest(
   const url = new URL(request.url);
   const { pathname } = url;
   const method = request.method.toUpperCase();
+
+  const LEGACY_REDIRECTS: Record<string, string> = {
+    "/lanes": "/arenas/",
+    "/lanes/": "/arenas/",
+    "/benchmark": "/arenas/",
+    "/benchmark/": "/arenas/",
+    "/frontier": "/autoresearch/",
+    "/frontier/": "/autoresearch/",
+  };
+  if (pathname in LEGACY_REDIRECTS) {
+    return Response.redirect(new URL(`${LEGACY_REDIRECTS[pathname]}${url.search}`, url.origin).toString(), 302);
+  }
 
   if (!pathname.startsWith("/api/")) {
     if (env.ASSETS) return env.ASSETS.fetch(request);

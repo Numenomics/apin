@@ -186,3 +186,34 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
     pub_out = capsys.readouterr().out
     assert "Published v3 submission v3:cli:test1" in pub_out
     assert "state=claimed" in pub_out
+
+
+def test_cli_top_level_aliases_and_yardstick_v3_fields(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Top-level `apin yardstick` and `apin publish` work without `v3` prefix and accept Flywheel score fields."""
+    ys_file = tmp_path / "flywheel_pairs.jsonl"
+    rows = [
+        {"id": "sub:1", "claimed_primary_score": 0.25, "primary_score": 0.24, "score_se": 0.02},
+        {"id": "sub:2", "claimed_primary_score": 0.45, "primary_score": 0.48, "score_se": 0.02},
+        {"id": "sub:3", "claimed_primary_score": 0.65, "primary_score": 0.67, "score_se": 0.02},
+        {"id": "sub:4", "claimed_primary_score": 0.85, "primary_score": 0.86, "score_se": 0.02},
+    ]
+    ys_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rc = cli.main(["yardstick", "--file", str(ys_file), "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "healthy"
+    assert out["kendall_tau"] == pytest.approx(1.0)
+    assert out["n_resolved_pairs"] == 6
+
+    for subcmd in ("arenas", "slice0", "yardstick", "publish", "leaderboard", "negative-memory", "claims"):
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main([subcmd, "--help"])
+        assert excinfo.value.code == 0
+        capsys.readouterr()
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--help"])
+    assert excinfo.value.code == 0
+    top_help = capsys.readouterr().out
+    assert "v3" not in top_help.split()

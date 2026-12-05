@@ -172,6 +172,12 @@ export const opOverview: Op = async ({ env }, args) => {
   const topResults = await batchAll<SubmissionRow>(db, topStmts);
   const formattedViews = views.map((v, idx) => {
     const top = (topResults[idx] ?? []).map((r, i) => deserializeSubmission(r, i + 1));
+    const rank = rankingFor(v.arena);
+    const first = top[0] ?? null;
+    const leader =
+      first && (rank.direction === "asc" || (first.primary_score !== null && first.primary_score > 0))
+        ? first
+        : null;
     return {
       arena: v.arena,
       hardware_profile: v.hardware_profile,
@@ -181,8 +187,8 @@ export const opOverview: Op = async ({ env }, args) => {
       claimed_submissions: Number(v.claimed_submissions),
       frontier_steps: Number(v.frontier_steps),
       latest_at: v.latest_at ?? null,
-      ranking: rankingFor(v.arena),
-      leader: top[0] ?? null,
+      ranking: rank,
+      leader,
       top,
     };
   });
@@ -339,9 +345,16 @@ export const opLeaderboard: Op = async ({ env }, args) => {
     const stmts: D1PreparedStatement[] = [];
     if (q.primary) stmts.push(q.primary);
     if (q.controls) stmts.push(q.controls);
-    const resBatches = await batchAll<SubmissionRow>(db, stmts);
-    const primaryRows = q.primary ? (resBatches[0] ?? []) : [];
-    const controlRows = q.controls ? (resBatches[q.primary ? 1 : 0] ?? []) : [];
+    const statIdx = stmts.length;
+    stmts.push(
+      db
+        .prepare("SELECT claimed_submissions FROM view_stats WHERE arena = ? AND hardware_profile = ? AND suite = ?")
+        .bind(arena, profile, suite)
+    );
+    const resBatches = await batchAll<Record<string, unknown>>(db, stmts);
+    const primaryRows = q.primary ? ((resBatches[0] ?? []) as unknown as SubmissionRow[]) : [];
+    const controlRows = q.controls ? ((resBatches[q.primary ? 1 : 0] ?? []) as unknown as SubmissionRow[]) : [];
+    const claimedCount = Number((resBatches[statIdx]?.[0]?.claimed_submissions as number | undefined) ?? 0);
     const { submissions, negative_controls } = formatGroupRows(primaryRows, controlRows);
     return out(200, {
       release_id: V3_RELEASE_ID,
@@ -360,6 +373,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
       },
       ranking: rankingFor(arena),
       count: submissions.length,
+      claimed_count: claimedCount,
       limit,
       submissions,
       negative_controls,
@@ -383,13 +397,13 @@ export const opLeaderboard: Op = async ({ env }, args) => {
   }
   const viewRes = await db
     .prepare(
-      `SELECT arena, hardware_profile, suite FROM view_stats
+      `SELECT arena, hardware_profile, suite, claimed_submissions FROM view_stats
        WHERE ${vw.join(" AND ")}
        ORDER BY arena ASC, hardware_profile ASC, suite ASC
        LIMIT ?`
     )
     .bind(...vp, LIMITS.overviewViewsMax)
-    .all<{ arena: Arena; hardware_profile: string; suite: string }>();
+    .all<{ arena: Arena; hardware_profile: string; suite: string; claimed_submissions: number }>();
 
   const targetViews = viewRes.results ?? [];
   const allStmts: D1PreparedStatement[] = [];
@@ -411,13 +425,16 @@ export const opLeaderboard: Op = async ({ env }, args) => {
 
   const groups: Record<string, unknown>[] = [];
   let totalCount = 0;
+  let totalClaimed = 0;
   for (let i = 0; i < targetViews.length; i += 1) {
     const v = targetViews[i];
     const slot = viewSlots[i];
     const primaryRows = slot.primaryIdx !== null ? (rowBatches[slot.primaryIdx] ?? []) : [];
     const controlRows = slot.controlIdx !== null ? (rowBatches[slot.controlIdx] ?? []) : [];
     const { submissions, negative_controls } = formatGroupRows(primaryRows, controlRows);
-    if (submissions.length === 0 && negative_controls.length === 0) continue;
+    const viewClaimed = Number(v.claimed_submissions ?? 0);
+    totalClaimed += viewClaimed;
+    if (submissions.length === 0 && negative_controls.length === 0 && viewClaimed === 0) continue;
     totalCount += submissions.length;
     groups.push({
       arena: v.arena,
@@ -425,6 +442,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
       suite: v.suite,
       ranking: rankingFor(v.arena),
       count: submissions.length,
+      claimed_count: viewClaimed,
       submissions,
       negative_controls,
     });
@@ -447,6 +465,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
     },
     ranking: arena ? rankingFor(arena) : { direction: "per_view", metric: "ranked strictly per (arena, hardware_profile, suite)" },
     count: totalCount,
+    claimed_count: totalClaimed,
     limit,
     groups,
   });
@@ -900,6 +919,12 @@ export const opPostSubmission: Op = async (ctx, args) => {
 
   const role = toNullableString(args.role) ?? "contender";
   if (!ROLE_SET.has(role)) return out(400, { error: "invalid_role", allowed: [...SUBMISSION_ROLES] });
+  if (!isAdmin && role === "baseline") {
+    return out(403, {
+      error: "admin_only_role",
+      detail: "only maintainers may designate role='baseline' SOTA reference lines; submit as 'contender' or 'negative_control'",
+    });
+  }
 
   const decision = toNullableString(args.decision) ?? "submitted";
   if (!DECISION_SET.has(decision)) return out(400, { error: "invalid_decision", allowed: [...DECISIONS] });

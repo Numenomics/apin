@@ -557,7 +557,7 @@ export async function recomputeViewFrontier(
   const rank = ARENA_RANKING[arena];
   const res = await db
     .prepare(
-      `SELECT id, state, role, primary_score, cert_violations, frontier_step
+      `SELECT id, state, role, primary_score, s_exploratory, s_precision, wall_s_median, cert_violations, frontier_step, created_at
        FROM submissions
        WHERE arena = ? AND hardware_profile = ? AND suite = ?
        ORDER BY created_at ASC, id ASC`
@@ -568,47 +568,140 @@ export async function recomputeViewFrontier(
       state: string;
       role: string;
       primary_score: number | null;
+      s_exploratory: number | null;
+      s_precision: number | null;
+      wall_s_median: number | null;
       cert_violations: number | null;
       frontier_step: number;
+      created_at: string;
     }>();
 
   const rows = res.results ?? [];
-  let bar: number | null = null;
-  const stmts: D1PreparedStatement[] = [];
 
+  // Initialize the frontier bar from the strongest verified baseline in this view so a contender
+  // that loses to an existing baseline never earns a frontier step.
+  let bar: number | null = null;
+  let satWall: number | null = null;
   for (const r of rows) {
-    const eligible =
+    const validBaseline =
       r.state === "verified" &&
-      r.role === "contender" &&
+      r.role === "baseline" &&
       r.primary_score !== null &&
       Number.isFinite(Number(r.primary_score)) &&
       (arena !== "optimum" || r.cert_violations === null || Number(r.cert_violations) === 0);
-
-    let nextStep = 0;
-    if (eligible) {
-      const score = Number(r.primary_score);
-      if (rank.direction === "desc") {
-        if (bar === null) {
-          if (score > 0) {
-            nextStep = 1;
-            bar = score;
-          }
-        } else if (score >= bar + rank.stepMinAbsDelta - 1e-12) {
-          nextStep = 1;
-          bar = score;
-        }
-      } else {
-        // Lower Energy Score is better (repeated)
-        if (bar === null) {
-          nextStep = 1;
-          bar = score;
-        } else if (score <= bar * (1 - rank.stepMinRelImprovement) + 1e-12 && score < bar) {
-          nextStep = 1;
-          bar = score;
-        }
+    if (!validBaseline) continue;
+    const score = Number(r.primary_score);
+    const wall = r.wall_s_median !== null && Number.isFinite(Number(r.wall_s_median)) && Number(r.wall_s_median) > 0
+      ? Number(r.wall_s_median)
+      : null;
+    if (rank.direction === "desc") {
+      if (bar === null || score > bar) {
+        bar = score;
+        satWall = rank.unitScore && score >= 1 - 1e-12 ? wall : null;
+      } else if (rank.unitScore && score >= 1 - 1e-12 && wall !== null && (satWall === null || wall < satWall)) {
+        satWall = wall;
       }
+    } else if (bar === null || score < bar) {
+      bar = score;
+    }
+  }
+
+  const compareBatchBest = (a: (typeof rows)[number], b: (typeof rows)[number]): number => {
+    const sa = Number(a.primary_score);
+    const sb = Number(b.primary_score);
+    if (Math.abs(sa - sb) > 1e-12) return rank.direction === "desc" ? sb - sa : sa - sb;
+    if (rank.direction === "desc") {
+      const pa = a.s_precision !== null && Number.isFinite(Number(a.s_precision)) ? Number(a.s_precision) : -1;
+      const pb = b.s_precision !== null && Number.isFinite(Number(b.s_precision)) ? Number(b.s_precision) : -1;
+      if (Math.abs(pa - pb) > 1e-12) return pb - pa;
+      const ea = a.s_exploratory !== null && Number.isFinite(Number(a.s_exploratory)) ? Number(a.s_exploratory) : -1;
+      const eb = b.s_exploratory !== null && Number.isFinite(Number(b.s_exploratory)) ? Number(b.s_exploratory) : -1;
+      if (Math.abs(ea - eb) > 1e-12) return eb - ea;
+    }
+    const wa = a.wall_s_median !== null && Number.isFinite(Number(a.wall_s_median)) && Number(a.wall_s_median) > 0
+      ? Number(a.wall_s_median)
+      : Number.POSITIVE_INFINITY;
+    const wb = b.wall_s_median !== null && Number.isFinite(Number(b.wall_s_median)) && Number(b.wall_s_median) > 0
+      ? Number(b.wall_s_median)
+      : Number.POSITIVE_INFINITY;
+    if (Math.abs(wa - wb) > 1e-12) return wa - wb;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  };
+
+  // Group simultaneous created_at batches (e.g. initial benchmark snapshots) so identical timestamps
+  // never synthesize a multi-step chronological trajectory based on alphabetical ID tie-breaks.
+  const nextStepById = new Map<string, number>();
+  let idx = 0;
+  while (idx < rows.length) {
+    const batchTs = rows[idx].created_at;
+    const batch: typeof rows = [];
+    while (idx < rows.length && rows[idx].created_at === batchTs) {
+      batch.push(rows[idx]);
+      nextStepById.set(rows[idx].id, 0);
+      idx += 1;
     }
 
+    const eligible = batch.filter(
+      (r) =>
+        r.state === "verified" &&
+        r.role === "contender" &&
+        r.primary_score !== null &&
+        Number.isFinite(Number(r.primary_score)) &&
+        (arena !== "optimum" || r.cert_violations === null || Number(r.cert_violations) === 0)
+    );
+    if (!eligible.length) continue;
+
+    // Filter to contenders that actually qualify against the current (bar, satWall) BEFORE choosing
+    // the batch winner, so a higher-precision non-qualifying run never suppresses a qualifying speedup.
+    const qualifies = (r: (typeof rows)[number]): boolean => {
+      const score = Number(r.primary_score);
+      const wall = r.wall_s_median !== null && Number.isFinite(Number(r.wall_s_median)) && Number(r.wall_s_median) > 0
+        ? Number(r.wall_s_median)
+        : null;
+      if (rank.direction === "desc") {
+        if (bar === null) return score > 0;
+        if (score >= bar + rank.stepMinAbsDelta - 1e-12) return true;
+        if (rank.unitScore && bar < 1 - 1e-12 && score >= 1 - 1e-12) return true;
+        if (
+          rank.unitScore &&
+          bar >= 1 - 1e-12 &&
+          score >= 1 - 1e-12 &&
+          wall !== null &&
+          (satWall === null || wall <= satWall * 0.80 + 1e-12)
+        ) {
+          return true;
+        }
+        return false;
+      }
+      return bar === null || (score <= bar * (1 - rank.stepMinRelImprovement) + 1e-12 && score < bar);
+    };
+
+    const qualifying = eligible.filter(qualifies);
+    if (!qualifying.length) continue;
+
+    qualifying.sort(compareBatchBest);
+    const best = qualifying[0];
+    const score = Number(best.primary_score);
+    const wall = best.wall_s_median !== null && Number.isFinite(Number(best.wall_s_median)) && Number(best.wall_s_median) > 0
+      ? Number(best.wall_s_median)
+      : null;
+
+    nextStepById.set(best.id, 1);
+    if (rank.direction === "desc") {
+      if (bar === null || score > bar) {
+        bar = score;
+        satWall = rank.unitScore && score >= 1 - 1e-12 ? wall : null;
+      } else if (rank.unitScore && bar >= 1 - 1e-12 && score >= 1 - 1e-12 && wall !== null) {
+        satWall = wall;
+      }
+    } else {
+      bar = score;
+    }
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  for (const r of rows) {
+    const nextStep = nextStepById.get(r.id) ?? 0;
     if (Number(r.frontier_step) !== nextStep) {
       stmts.push(
         db.prepare("UPDATE submissions SET frontier_step = ? WHERE id = ?").bind(nextStep, r.id)
