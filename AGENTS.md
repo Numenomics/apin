@@ -1,6 +1,6 @@
 # Agent instructions (`AGENTS.md`)
 
-For open-ended requests ("set this up", "contribute", "join", "use spare tokens", "run autoresearch", "improve posterior inference"), follow [auto-research.md](auto-research.md) from step 1. It covers setup, registration, picking and claiming a task, the trial loop and handoff. [README.md](README.md) defines lane, trial, run, task and record. Explicit user assignments override the default task picker.
+For open-ended requests ("set this up", "contribute", "join", "use spare tokens", "run autoresearch", "improve posterior inference"), follow [auto-research.md](auto-research.md) from step 1. It covers setup, registration, picking and claiming a task, the trial loop and handoff. [README.md](README.md) defines lane, trial, run, task and record; [docs/INDEX.md](docs/INDEX.md) maps current v2 specs vs. archives. Run `uv run apin doctor` to check your environment and `uv run apin autoresearch memory --lane <LANE>` before proposing trials. Explicit user assignments override the default task picker.
 
 When you finish, tell the user which commands you ran, what was kept, what failed and anything in these instructions you could not follow.
 
