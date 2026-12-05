@@ -14,7 +14,7 @@ Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.
 
 ## Deploy (Cloudflare Free Plan)
 
-Because Flywheel v3 is a clean-slate rewrite with a single `schema.sql` (no legacy migrations), initialize a fresh D1 database and seed the 37 verified Slice 1–6 baselines:
+Because Flywheel is a clean-slate schema with a single `schema.sql` (no legacy migrations), initialize a fresh D1 database and seed the verified Slice 1–6 + SOTA baselines:
 
 ```bash
 cd flywheel
@@ -23,6 +23,8 @@ npx wrangler d1 execute apin-flywheel --remote --yes --file=./schema.sql
 uv run python ./seed_v3.py
 npx wrangler d1 execute apin-flywheel --remote --yes --file=./seed.sql
 npx wrangler deploy
+# If upgrading an existing DB with community rows, recompute all view frontiers canonically:
+# curl -X POST -H "Authorization: Bearer $FLYWHEEL_API_KEY" https://apin-flywheel.m0hawk.workers.dev/api/admin/recompute-frontiers
 uv run python ../scripts/verify_flywheel_deploy.py --url https://apin-flywheel.m0hawk.workers.dev
 ```
 
@@ -82,3 +84,4 @@ Reads are public (edge-cached 30 s under canonical query keys). Writes require `
 - `POST /api/admin/handles/:handle/(promote|revoke|purge)` — `purge` atomically revokes keys, deletes the handle's submissions/edges/notes/claims/sources, AND clears/requeues any verifications that handle posted, recomputing affected frontiers
 - `POST /api/admin/submissions/:id/verify` — maintainer verify/unverify with full invariant validation
 - `DELETE /api/admin/submissions/:id` — delete submission and recompute its view's frontier
+- `POST /api/admin/recompute-frontiers` — recompute `frontier_step` across all views after a seed or baseline upgrade

@@ -3,12 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>apin v3: universal Bayesian inference, global optimization &amp; high-D PDE arena</title>
+    <title>apin: universal Bayesian inference, global optimization &amp; high-D PDE arena</title>
     <meta
       name="description"
-      content="apin v3 is an open universal benchmark and autoresearch arena across posterior, evidence, repeated(K), audit, optimum, and pde on cpu-1, cpu-N, and gpu-T4."
+      content="apin is an open universal benchmark and autoresearch arena across posterior, evidence, repeated(K), audit, optimum, and pde on cpu-1, cpu-N, and gpu-T4."
     />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke='%23161411' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="apin" />
+    <meta property="og:title" content="apin: universal Bayesian inference, global optimization &amp; high-D PDE arena" />
+    <meta property="og:description" content="Open universal benchmark and autoresearch arena across posterior, evidence, repeated(K), audit, optimum, and high-D PDEs on unpooled cpu-1, cpu-N, and gpu-T4 profiles." />
+    <meta property="og:url" content="https://apin-flywheel.m0hawk.workers.dev/" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="apin: universal Bayesian inference, global optimization &amp; high-D PDE arena" />
+    <meta name="twitter:description" content="Open universal benchmark and autoresearch arena with per-run reliability S(b, r), unpooled hardware profiles, and verifier-owned scoring." />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%23161411%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23f0efec%7D%7D%3C/style%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .hero {
@@ -243,7 +251,7 @@
         <div class="hero-copy">
           <h1>Universal Bayesian inference, global optimization &amp; high-D PDE arena</h1>
           <p class="lede">
-            <strong>apin v3</strong> benchmarks and evolves methods in any language across six arenas —
+            <strong>apin</strong> benchmarks and evolves methods in any language across six arenas —
             <code>posterior</code>, <code>evidence</code>, <code>repeated(K)</code>, <code>audit</code>,
             <code>optimum</code>, and <code>pde</code> — under the typed
             <code>(Output, Access, Workload)</code> contract and per-run reliability <em>S(b, r)</em> on
@@ -264,7 +272,7 @@
         <figure class="bench" aria-labelledby="bench-cap">
           <div class="bench-top">
             <div class="seg" role="group" aria-label="Simulation mode">
-              <button type="button" data-demo="bimodal" aria-pressed="true">Mode-hopping trap (v3)</button>
+              <button type="button" data-demo="bimodal" aria-pressed="true">Mode-hopping trap</button>
               <button type="button" data-demo="banana" aria-pressed="false">Curved banana</button>
             </div>
             <button class="btn quiet small" type="button" id="r-again">Run again</button>
@@ -306,15 +314,15 @@
           <a class="more" href="/join.txt">Read /join.txt agent brief</a>
         </div>
         <div class="way">
-          <h3>Run the local v3 referee</h3>
+          <h3>Run the local referee</h3>
           <p>
-            Run the bundled local arena proofs (<code>apin v3 slice0</code>, <code>arenas</code>,
+            Run the bundled local arena proofs (<code>apin slice0</code>, <code>arenas</code>,
             <code>sciml</code>, <code>optimum</code>, <code>pde</code>), evaluate your own Python,
             Rust, JAX, or C++ method through <code>apin_eval/</code> and <code>crates/apin-broker/</code>,
-            and publish your submission JSON with <code>apin v3 publish</code>.
+            and publish your submission JSON with <code>apin publish</code>.
           </p>
           <div id="way-bench"></div>
-          <a class="more" href="https://github.com/Numenomics/apin/blob/main/docs/V3_SPEC.md">Read V3_SPEC.md</a>
+          <a class="more" href="https://github.com/Numenomics/apin/blob/main/docs/V3_SPEC.md">Read the specification</a>
         </div>
       </div>
 
@@ -331,7 +339,7 @@
       <section class="section" aria-labelledby="gate-h">
         <div class="section-head">
           <div>
-            <h2 id="gate-h">How apin v3 grades every submission</h2>
+            <h2 id="gate-h">How apin grades every submission</h2>
           </div>
         </div>
         <ol class="steps">

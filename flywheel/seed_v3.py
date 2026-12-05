@@ -38,8 +38,9 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
     ]
 
     runs = payload.get("runs") or []
-    # Track best verified contender score per (arena, hardware_profile, suite) so initial frontier_step is accurate.
+    # Pre-pass: initialize frontier bar from strongest verified baseline in each view, matching db.ts.
     best_by_view: dict[tuple[str, str, str], float] = {}
+    sat_wall_by_view: dict[tuple[str, str, str], float] = {}
 
     for r in runs:
         arena = str(r["arena"])
@@ -48,25 +49,129 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         role = str(r.get("role") or "contender")
         state = str(r.get("state") or "verified")
         ps = r.get("primary_score")
+        wall = r.get("wall_s_median")
         cert_viol = r.get("cert_violations")
-
-        frontier_step = 0
-        if state == "verified" and role == "contender" and isinstance(ps, (int, float)):
-            if arena != "optimum" or not cert_viol:
-                key = (arena, profile, suite)
-                prev = best_by_view.get(key)
-                if arena == "repeated":
-                    if prev is None or (ps <= prev * 0.95 + 1e-12 and ps < prev):
-                        frontier_step = 1
-                        best_by_view[key] = float(ps)
+        if state != "verified" or role != "baseline" or not isinstance(ps, (int, float)):
+            continue
+        if arena == "optimum" and cert_viol:
+            continue
+        key = (arena, profile, suite)
+        prev = best_by_view.get(key)
+        unit_score = arena != "repeated"
+        wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else None
+        if arena == "repeated":
+            if prev is None or float(ps) < prev:
+                best_by_view[key] = float(ps)
+        else:
+            if prev is None or float(ps) > prev:
+                best_by_view[key] = float(ps)
+                if unit_score and float(ps) >= 1.0 - 1e-12 and wall_f is not None:
+                    sat_wall_by_view[key] = wall_f
                 else:
-                    if prev is None:
-                        if ps > 0:
-                            frontier_step = 1
-                            best_by_view[key] = float(ps)
-                    elif ps >= prev + 0.02 - 1e-12:
-                        frontier_step = 1
-                        best_by_view[key] = float(ps)
+                    sat_wall_by_view.pop(key, None)
+            elif unit_score and float(ps) >= 1.0 - 1e-12 and wall_f is not None:
+                prev_w = sat_wall_by_view.get(key)
+                if prev_w is None or wall_f < prev_w:
+                    sat_wall_by_view[key] = wall_f
+
+    # Walk per-(arena, hardware_profile, suite) chronologically, grouping simultaneous created_at
+    # batches so snapshot imports never synthesize multi-step sequences from alphabetical IDs.
+    default_ts = str(payload.get("generated_at") or "2026-12-05T00:00:00Z")
+    frontier_by_id: dict[str, int] = {str(r["id"]): 0 for r in runs}
+    by_view: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for r in runs:
+        key = (str(r["arena"]), str(r["hardware_profile"]), str(r["suite"]))
+        by_view.setdefault(key, []).append(r)
+
+    def _batch_rank_key(arena: str, r: dict[str, Any]) -> tuple[Any, ...]:
+        ps = float(r["primary_score"])
+        wall = r.get("wall_s_median")
+        wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else float("inf")
+        if arena == "repeated":
+            return (ps, wall_f, str(r["id"]))
+        prec = r.get("s_precision")
+        expl = r.get("s_exploratory")
+        prec_f = float(prec) if isinstance(prec, (int, float)) else -1.0
+        expl_f = float(expl) if isinstance(expl, (int, float)) else -1.0
+        return (-ps, -prec_f, -expl_f, wall_f, str(r["id"]))
+
+    for key, view_runs in by_view.items():
+        arena = key[0]
+        unit_score = arena != "repeated"
+        by_ts: dict[str, list[dict[str, Any]]] = {}
+        for r in view_runs:
+            ts = str(r.get("created_at") or default_ts)
+            by_ts.setdefault(ts, []).append(r)
+        for ts in sorted(by_ts.keys()):
+            eligible = [
+                r
+                for r in by_ts[ts]
+                if str(r.get("state") or "verified") == "verified"
+                and str(r.get("role") or "contender") == "contender"
+                and isinstance(r.get("primary_score"), (int, float))
+                and (arena != "optimum" or not r.get("cert_violations"))
+            ]
+            if not eligible:
+                continue
+            prev = best_by_view.get(key)
+
+            def _qualifies(cand: dict[str, Any]) -> bool:
+                cps = float(cand["primary_score"])
+                cw = cand.get("wall_s_median")
+                cw_f = float(cw) if isinstance(cw, (int, float)) and cw > 0 else None
+                if arena == "repeated":
+                    return prev is None or (cps <= prev * 0.95 + 1e-12 and cps < prev)
+                if prev is None:
+                    return cps > 0
+                if cps >= prev + 0.02 - 1e-12:
+                    return True
+                if unit_score and prev < 1.0 - 1e-12 and cps >= 1.0 - 1e-12:
+                    return True
+                if (
+                    unit_score
+                    and prev >= 1.0 - 1e-12
+                    and cps >= 1.0 - 1e-12
+                    and cw_f is not None
+                    and (key not in sat_wall_by_view or cw_f <= sat_wall_by_view[key] * 0.80 + 1e-12)
+                ):
+                    return True
+                return False
+
+            qualifying = [r for r in eligible if _qualifies(r)]
+            if not qualifying:
+                continue
+            qualifying.sort(key=lambda x: _batch_rank_key(arena, x))
+            best = qualifying[0]
+            ps = float(best["primary_score"])
+            wall = best.get("wall_s_median")
+            wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else None
+            frontier_by_id[str(best["id"])] = 1
+            if arena == "repeated":
+                best_by_view[key] = ps
+            else:
+                if prev is None or ps > prev:
+                    best_by_view[key] = ps
+                    if unit_score and ps >= 1.0 - 1e-12 and wall_f is not None:
+                        sat_wall_by_view[key] = wall_f
+                    else:
+                        sat_wall_by_view.pop(key, None)
+                elif unit_score and prev >= 1.0 - 1e-12 and ps >= 1.0 - 1e-12 and wall_f is not None:
+                    sat_wall_by_view[key] = wall_f
+
+    ordered_runs = sorted(
+        runs,
+        key=lambda r: (str(r.get("created_at") or default_ts), str(r["id"])),
+    )
+
+    for r in ordered_runs:
+        arena = str(r["arena"])
+        profile = str(r["hardware_profile"])
+        suite = str(r["suite"])
+        role = str(r.get("role") or "contender")
+        state = str(r.get("state") or "verified")
+        ps = r.get("primary_score")
+        cert_viol = r.get("cert_violations")
+        frontier_step = frontier_by_id.get(str(r["id"]), 0)
 
         cols = [
             "id", "arena", "output_contract", "access_contract", "workload",
@@ -107,8 +212,8 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             r.get("eval_digest"), r.get("failure_mode"),
             state, r.get("state_reason"), r.get("verified_by"), r.get("verified_at"),
             r.get("verified_by"), r.get("verified_at"), frontier_step,
-            r.get("created_at") or payload.get("generated_at") or "2026-12-05T00:00:00Z",
-            r.get("verified_at") or r.get("created_at") or "2026-12-05T00:00:00Z",
+            r.get("created_at") or default_ts,
+            r.get("verified_at") or r.get("created_at") or default_ts,
         ]
         # Use INSERT ... ON CONFLICT(id) DO UPDATE (never INSERT OR REPLACE!) so triggers stay accurate.
         update_cols = [c for c in cols if c != "id"]
@@ -118,6 +223,40 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             f"ON CONFLICT(id) DO UPDATE SET {update_sql};"
         )
 
+    # Clear stale frontier_step flags on pre-existing non-snapshot rows that no longer beat
+    # the strongest verified baseline in their view (trg_submissions_au updates view_stats).
+    lines.append("")
+    lines.append(
+        "UPDATE submissions SET frontier_step = 0 "
+        "WHERE id NOT LIKE 'snap:%' AND frontier_step = 1 AND EXISTS ("
+        "SELECT 1 FROM submissions b "
+        "WHERE b.arena = submissions.arena "
+        "AND b.hardware_profile = submissions.hardware_profile "
+        "AND b.suite = submissions.suite "
+        "AND b.state = 'verified' AND b.role = 'baseline' "
+        "AND b.primary_score IS NOT NULL "
+        "AND (b.arena <> 'optimum' OR COALESCE(b.cert_violations, 0) = 0) "
+        "AND ("
+        "(submissions.arena = 'repeated' AND ("
+        "submissions.primary_score IS NULL "
+        "OR submissions.primary_score >= b.primary_score "
+        "OR submissions.primary_score > b.primary_score * 0.95 + 1e-12"
+        ")) OR ("
+        "submissions.arena <> 'repeated' AND ("
+        "submissions.primary_score IS NULL "
+        "OR ("
+        "submissions.primary_score < b.primary_score + 0.02 - 1e-12 "
+        "AND NOT (b.primary_score < 1.0 - 1e-12 AND submissions.primary_score >= 1.0 - 1e-12) "
+        "AND NOT ("
+        "b.primary_score >= 1.0 - 1e-12 AND submissions.primary_score >= 1.0 - 1e-12 "
+        "AND submissions.wall_s_median IS NOT NULL AND submissions.wall_s_median > 0 "
+        "AND (b.wall_s_median IS NULL OR b.wall_s_median <= 0 OR submissions.wall_s_median <= b.wall_s_median * 0.80 + 1e-12)"
+        ")"
+        ")"
+        "))"
+        ")"
+        ");"
+    )
     lines.append("")
     return "\n".join(lines)
 

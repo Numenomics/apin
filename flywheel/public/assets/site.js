@@ -1,4 +1,4 @@
-/* apin v3 site: shared chrome, vocabulary, API client, and unified submission drawer.
+/* apin site: shared chrome, vocabulary, API client, and unified submission drawer.
    Every page loads this first, then calls apin.mount("<page id>"). */
 (function () {
   "use strict";
@@ -14,10 +14,24 @@
 
   /* Single canonical prompt handed to a coding agent (matches README.md & /join.txt). */
   const JOIN_PROMPT =
-    "Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, join the apin v3 autoresearch and start contributing.";
+    "Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, join the apin autoresearch and start contributing.";
 
   const arenaPrompt = (arena, profile, suite) =>
-    `Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, and work on the apin v3 ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
+    `Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, and work on the apin ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
+
+  const SUITE_DESC = {
+    "posterior/core": "Shipped Stan core models (eight_schools_noncentered, blr) with BridgeStan / stanli / walnutpie reference baselines.",
+    "posterior/core_frontier": "OS-confined real Stan pair (eight_schools_noncentered + centered funnel eight_schools_centered) behind apin-broker.",
+    "posterior/frontier": "Exact-truth multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal funnel targets with calibrated asinh-MMD.",
+    "posterior/gpu": "White-box 64D JAX/GPU targets on ephemeral Colab T4 with cold-cache compilation timing and FP64 parity checks.",
+    "evidence/core": "Exact normalized log Z across Gaussian, bimodal mixture, and heavy-tailed Student-t targets with mandatory shifted-log-Z negative control.",
+    "repeated/amortized": "Amortized posterior estimation across K=1,000 fresh datasets (all-in T_train + K * T_infer wall clock).",
+    "repeated/sbi": "Simulator-only likelihood-free inference across K=1,000 fresh datasets with mandatory prior-only negative control.",
+    "audit/diagnostics": "Posterior failure detection over seen and held-out fault families against multi-sampler clean nulls.",
+    "optimum/nonconvex_certified": "Hard non-convex multimodal / deceptive-basin optimization plus IEEE-754 certified lower-bound box problems.",
+    "pde/highd_forward": "12D-20D forward PDEs (HJB, Fokker-Planck, Black-Scholes) with exact closed-form solutions on fresh held-out points.",
+  };
+  const suiteDesc = (arena, suite) => SUITE_DESC[`${arena}/${suite}`] || SUITE_DESC[suite] || "";
 
   const ARENAS = [
     {
@@ -370,7 +384,7 @@
     let html = "";
 
     if (Array.isArray(m.exclusions) && m.exclusions.length > 0) {
-      html += `<div class="exclusion-note"><strong>Reference-resolution exclusions (V3_SPEC §3.1):</strong> ${m.exclusions.map((x) => esc(x)).join(" · ")}</div>`;
+      html += `<div class="exclusion-note"><strong>Reference-resolution exclusions (§3.1):</strong> ${m.exclusions.map((x) => esc(x)).join(" · ")}</div>`;
     }
 
     if (m.matrix && typeof m.matrix === "object") {
@@ -686,8 +700,8 @@
     const foot = document.createElement("footer");
     foot.className = "site-foot";
     foot.innerHTML =
-      '<div class="wrap"><span>apin v3 is BSD-3-Clause. Scores report per-run reliability S(b, r) under stated budgets, contracts, and hardware profiles.</span>' +
-      `<nav aria-label="Project links"><a href="${REPO}">Repository</a><a href="${REPO}/blob/main/docs/V3_SPEC.md">v3 Spec</a>` +
+      '<div class="wrap"><span>apin is BSD-3-Clause. Scores report per-run reliability S(b, r) under stated budgets, contracts, and hardware profiles.</span>' +
+      `<nav aria-label="Project links"><a href="${REPO}">Repository</a><a href="${REPO}/blob/main/docs/V3_SPEC.md">Specification</a>` +
       `<a href="${HARLEQUIN_REPO}">Harlequin Showroom</a><a href="${REPO}/blob/main/flywheel/README.md">API</a></nav></div>`;
     document.body.append(foot);
 
@@ -711,6 +725,8 @@
     arenaPrompt,
     ARENAS,
     PROFILES,
+    SUITE_DESC,
+    suiteDesc,
     STATES,
     ROLES,
     RELATIONS,

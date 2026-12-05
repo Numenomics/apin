@@ -247,7 +247,8 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys (key_hash);
 CREATE INDEX IF NOT EXISTS idx_api_keys_handle_lower ON api_keys (lower(handle));
 
 -- Triggers keeping view_stats and flywheel_counters strictly accurate without full-table scans
-CREATE TRIGGER IF NOT EXISTS trg_submissions_ai AFTER INSERT ON submissions BEGIN
+DROP TRIGGER IF EXISTS trg_submissions_ai;
+CREATE TRIGGER trg_submissions_ai AFTER INSERT ON submissions BEGIN
   INSERT INTO view_stats (arena, hardware_profile, suite, total_submissions, verified_submissions, claimed_submissions, frontier_steps, latest_at)
   VALUES (
     NEW.arena, NEW.hardware_profile, NEW.suite,
@@ -267,7 +268,11 @@ CREATE TRIGGER IF NOT EXISTS trg_submissions_ai AFTER INSERT ON submissions BEGI
   UPDATE flywheel_counters SET value = value + 1 WHERE name = 'submissions';
   UPDATE flywheel_counters SET value = value + 1
   WHERE name = 'contributors'
-    AND NOT EXISTS (SELECT 1 FROM submissions WHERE lower(author) = lower(NEW.author) AND id <> NEW.id);
+    AND NEW.id NOT LIKE 'snap:%'
+    AND NOT EXISTS (
+      SELECT 1 FROM submissions
+      WHERE lower(author) = lower(NEW.author) AND id <> NEW.id AND id NOT LIKE 'snap:%'
+    );
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_submissions_au AFTER UPDATE OF arena, hardware_profile, suite, state, frontier_step, created_at ON submissions BEGIN
@@ -297,7 +302,8 @@ CREATE TRIGGER IF NOT EXISTS trg_submissions_au AFTER UPDATE OF arena, hardware_
     latest_at = CASE WHEN view_stats.latest_at IS NULL OR excluded.latest_at > view_stats.latest_at THEN excluded.latest_at ELSE view_stats.latest_at END;
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_submissions_ad AFTER DELETE ON submissions BEGIN
+DROP TRIGGER IF EXISTS trg_submissions_ad;
+CREATE TRIGGER trg_submissions_ad AFTER DELETE ON submissions BEGIN
   UPDATE view_stats SET
     total_submissions = MAX(0, total_submissions - 1),
     verified_submissions = MAX(0, verified_submissions - CASE WHEN OLD.state = 'verified' THEN 1 ELSE 0 END),
@@ -311,7 +317,11 @@ CREATE TRIGGER IF NOT EXISTS trg_submissions_ad AFTER DELETE ON submissions BEGI
   UPDATE flywheel_counters SET value = MAX(0, value - 1) WHERE name = 'submissions';
   UPDATE flywheel_counters SET value = MAX(0, value - 1)
   WHERE name = 'contributors'
-    AND NOT EXISTS (SELECT 1 FROM submissions WHERE lower(author) = lower(OLD.author));
+    AND OLD.id NOT LIKE 'snap:%'
+    AND NOT EXISTS (
+      SELECT 1 FROM submissions
+      WHERE lower(author) = lower(OLD.author) AND id NOT LIKE 'snap:%'
+    );
 END;
 
 -- Enforce DAG acyclicity atomically on every parent-edge write (aborts entire transaction on cycle)
@@ -327,3 +337,8 @@ CREATE TRIGGER IF NOT EXISTS trg_submission_parents_no_cycle BEFORE INSERT ON su
        SELECT 1 FROM anc WHERE nid = NEW.child
      );
 END;
+
+-- Recompute non-snapshot contributor count idempotently on schema upgrade
+UPDATE flywheel_counters
+SET value = (SELECT COUNT(DISTINCT lower(author)) FROM submissions WHERE id NOT LIKE 'snap:%')
+WHERE name = 'contributors';

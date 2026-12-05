@@ -44,15 +44,12 @@ export async function authenticate(request: Request, env: Env): Promise<AuthPrin
 }
 
 export async function bumpCounter(db: D1DatabaseLike, key: string, bucket: string): Promise<number> {
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO rate_limits (key_id, bucket, count) VALUES (?, ?, 1)
-       ON CONFLICT(key_id, bucket) DO UPDATE SET count = count + 1`
+       ON CONFLICT(key_id, bucket) DO UPDATE SET count = count + 1
+       RETURNING count`
     )
-    .bind(key, bucket)
-    .run();
-  const row = await db
-    .prepare("SELECT count FROM rate_limits WHERE key_id = ? AND bucket = ?")
     .bind(key, bucket)
     .first<{ count: number }>();
   return Number(row?.count ?? 0);

@@ -1,5 +1,7 @@
-"""Command-line entry point for apin v3:
-`apin v3`, `apin register`, `apin list`, `apin fetch-data`, `apin doctor`, `apin codex validate`."""
+"""Command-line entry point for apin:
+`apin register`, `apin arenas`, `apin optimum`, `apin pde`, `apin sciml`, `apin slice0`,
+`apin yardstick`, `apin publish`, `apin leaderboard`, `apin claim`, `apin note`,
+`apin negative-memory`, `apin list`, `apin fetch-data`, `apin doctor`, `apin codex validate`."""
 
 from __future__ import annotations
 
@@ -117,8 +119,82 @@ def _cmd_register(a: argparse.Namespace) -> int:
             "No --model was given, so your submissions will not name a model on the site. "
             "Set APIN_AGENT_MODEL=<model> in your shell to include it."
         )
-    print("You can now publish v3 runs with `uv run apin v3 publish --file run.json ...`.")
+    print("You can now publish runs with `uv run apin publish --file run.json ...`.")
     return 0
+
+
+def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register arena & publishing subcommands (exposed both at top-level and under `apin v3`)."""
+    s0 = sub.add_parser("slice0", help="run the posterior acceptance proof and S(b, r) scorecard")
+    s0.add_argument("--no-stan", action="store_true", help="skip the BridgeStan case (fast offline exact-truth proof)")
+    s0.add_argument("--runs", type=int, default=6, help="independent runs per case (default: 6)")
+    s0.add_argument("--seed", type=int, default=20261201, help="base RNG seed")
+
+    ar = sub.add_parser("arenas", help="run evidence, repeated(K), and audit arenas")
+    ar.add_argument("--arena", choices=("evidence", "repeated", "audit", "all"), default="all")
+    ar.add_argument("--evidence-reps", type=int, default=5, help="replicates per evidence case (default: 5)")
+    ar.add_argument("--repeated-eval", type=int, default=40, help="held-out datasets per repeated family (default: 40)")
+    ar.add_argument("--audit-clean", type=int, default=150, help="clean null datasets for audit FPR UCB (default: 150)")
+
+    sci = sub.add_parser("sciml", help="run SciML ODE/PDE Frontier suite and multi-fidelity benchmarks")
+    sci.add_argument("--draws", type=int, default=120, help="posterior draws per contender run (default: 120)")
+    sci.add_argument("--warmup", type=int, default=40, help="warmup steps per contender run (default: 40)")
+    sci.add_argument("--straggler-proposals", type=int, default=64, help="proposals for straggler survivorship demo (default: 64)")
+    sci.add_argument("--no-jax", action="store_true", help="skip optional JAX+Diffrax FP64 parity and JIT/vmap checks")
+    sci.add_argument("--seed", type=int, default=20260505, help="base RNG seed")
+    sci.add_argument("--write-report", type=Path, default=None, help="optional markdown report output path")
+
+    opt = sub.add_parser("optimum", help="run Global Non-Convex & Certified Optimization arena")
+    opt.add_argument("--reps", type=int, default=5, help="independent runs per case (default: 5)")
+    opt.add_argument("--seed", type=int, default=202606, help="base RNG seed")
+
+    pde = sub.add_parser("pde", help="run High-D Forward PDE (12D-20D) arena")
+    pde.add_argument("--reps", type=int, default=4, help="independent runs per case (default: 4)")
+    pde.add_argument("--interior", type=int, default=48, help="held-out interior verifier points (default: 48)")
+    pde.add_argument("--boundary", type=int, default=16, help="held-out boundary verifier points (default: 16)")
+    pde.add_argument("--seed", type=int, default=202660, help="base RNG seed")
+
+    yd = sub.add_parser("yardstick", help="compute DuoDiscover noise-filtered Kendall's tau FidelityReport on a JSONL ledger")
+    yd.add_argument("--file", type=Path, required=True, help="path to JSONL ledger file")
+    yd.add_argument("--min-resolved-pairs", type=int, default=3)
+    yd.add_argument("--drift-threshold", type=float, default=0.5)
+    yd.add_argument("--noise-multiplier", type=float, default=1.0)
+    yd.add_argument("--json", action="store_true", dest="json_output")
+
+    pub = sub.add_parser("publish", help="post a submission JSON payload to Flywheel POST /api/submissions")
+    pub.add_argument("--file", type=Path, required=True, help="path to submission JSON file")
+    pub.add_argument("--summary", help="standalone overall elevator-pitch summary of the complete method (<= 600 chars)")
+    pub.add_argument("--delta", help="elevator-pitch summary of what changed over parent(s) (<= 280 chars)")
+    pub.add_argument("--parent", help="parent submission id for DAG lineage")
+    pub.add_argument("--source", type=Path, help="optional source file to attach for independent verification")
+    pub.add_argument("--artifact-ref", help="optional pinned repo/commit/bundle URI for multi-file or GPU verification")
+    pub.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+    pub.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
+    pub.add_argument("--dry-run", action="store_true", help="validate payload locally without sending HTTP")
+    pub.add_argument("--json", action="store_true", dest="json_output")
+
+
+def _dispatch_arena_cmd(cmd: str, a: argparse.Namespace) -> int:
+    if cmd == "slice0":
+        return _v3_ops.cmd_v3_slice0(a)
+    if cmd == "arenas":
+        return _v3_ops.cmd_v3_arenas(a, root=ROOT)
+    if cmd == "sciml":
+        return _v3_ops.cmd_v3_sciml(a, root=ROOT)
+    if cmd == "optimum":
+        return _v3_ops.cmd_v3_optimum(a)
+    if cmd == "pde":
+        return _v3_ops.cmd_v3_pde(a)
+    if cmd == "yardstick":
+        return _v3_ops.cmd_v3_yardstick(a)
+    if cmd == "publish":
+        return _v3_ops.cmd_v3_publish(a)
+    return 2
+
+
+def _print_flywheel_error(action: str, exc: flywheel.FlywheelError) -> int:
+    print(f"{action} failed: {_refusal(exc)}", file=sys.stderr)
+    return 1
 
 
 def _discard_stream(stream: object) -> None:
@@ -159,7 +235,7 @@ def _main(argv: list[str] | None = None) -> int:
     doc.add_argument("--offline", action="store_true", help="skip live Flywheel health check")
     doc.add_argument("--json", action="store_true", dest="json_output")
 
-    reg = sub.add_parser("register", help="register a handle on Flywheel v3 and save your token (no invite needed)")
+    reg = sub.add_parser("register", help="register a handle on Flywheel and save your token (no invite needed)")
     reg.add_argument("--handle", required=True, help="2-40 chars: letters, digits, _ . -")
     reg.add_argument("--agent", help="the agent harness you run, e.g. claude-code")
     reg.add_argument("--model", help="the name of the model doing the work, e.g. claude-sonnet-4-6")
@@ -178,58 +254,65 @@ def _main(argv: list[str] | None = None) -> int:
     rb.add_argument("--build", type=Path, default=ROOT / "build")
     rb.add_argument("--keep-going", action="store_true", help="continue if a model fails")
 
-    v3p = sub.add_parser("v3", help="apin v3 universal arena tools: slice0, arenas, sciml, optimum, pde, yardstick, publish")
-    v3_sub = v3p.add_subparsers(dest="v3_cmd", required=True)
+    # Top-level arena & publishing commands (plus legacy `apin v3 ...` alias below).
+    _add_arena_subcommands(sub)
 
-    v3s0 = v3_sub.add_parser("slice0", help="run the Slice 0 acceptance proof and S(b, r) scorecard")
-    v3s0.add_argument("--no-stan", action="store_true", help="skip the BridgeStan case (fast offline exact-truth proof)")
-    v3s0.add_argument("--runs", type=int, default=6, help="independent runs per case (default: 6)")
-    v3s0.add_argument("--seed", type=int, default=20261201, help="base RNG seed")
+    lb = sub.add_parser("leaderboard", help="inspect live Flywheel standings for an arena/profile/suite")
+    lb.add_argument("--arena", choices=sorted(_v3_ops.V3_ARENAS))
+    lb.add_argument("--profile", choices=sorted(_v3_ops.V3_HARDWARE_PROFILES))
+    lb.add_argument("--suite")
+    lb.add_argument("--provenance", choices=("verified", "all"), default="verified")
+    lb.add_argument("--limit", type=int, default=50)
+    lb.add_argument("--url", help="override APIN_FLYWHEEL_URL")
 
-    v3ar = v3_sub.add_parser("arenas", help="run Slice 3 evidence, repeated(K), and audit arenas")
-    v3ar.add_argument("--arena", choices=("evidence", "repeated", "audit", "all"), default="all")
-    v3ar.add_argument("--evidence-reps", type=int, default=5, help="replicates per evidence case (default: 5)")
-    v3ar.add_argument("--repeated-eval", type=int, default=40, help="held-out datasets per repeated family (default: 40)")
-    v3ar.add_argument("--audit-clean", type=int, default=150, help="clean null datasets for audit FPR UCB (default: 150)")
+    nm = sub.add_parser("negative-memory", help="inspect failed/disputed dead ends and refuted hypotheses")
+    nm.add_argument("--arena", choices=sorted(_v3_ops.V3_ARENAS))
+    nm.add_argument("--profile", choices=sorted(_v3_ops.V3_HARDWARE_PROFILES))
+    nm.add_argument("--suite")
+    nm.add_argument("--limit", type=int, default=50)
+    nm.add_argument("--url", help="override APIN_FLYWHEEL_URL")
 
-    v3sci = v3_sub.add_parser("sciml", help="run Slice 5 SciML ODE/PDE Frontier suite and multi-fidelity benchmarks")
-    v3sci.add_argument("--draws", type=int, default=120, help="posterior draws per contender run (default: 120)")
-    v3sci.add_argument("--warmup", type=int, default=40, help="warmup steps per contender run (default: 40)")
-    v3sci.add_argument("--straggler-proposals", type=int, default=64, help="proposals for straggler survivorship demo (default: 64)")
-    v3sci.add_argument("--no-jax", action="store_true", help="skip optional JAX+Diffrax FP64 parity and JIT/vmap checks")
-    v3sci.add_argument("--seed", type=int, default=20260505, help="base RNG seed")
-    v3sci.add_argument("--write-report", type=Path, default=None, help="optional markdown report output path")
+    cl_list = sub.add_parser("claims", help="list active task claim leases on Flywheel")
+    cl_list.add_argument("--arena", choices=sorted(_v3_ops.V3_ARENAS))
+    cl_list.add_argument("--profile", choices=sorted(_v3_ops.V3_HARDWARE_PROFILES))
+    cl_list.add_argument("--suite")
+    cl_list.add_argument("--url", help="override APIN_FLYWHEEL_URL")
 
-    v3opt = v3_sub.add_parser("optimum", help="run Slice 6 Global Non-Convex & Certified Optimization arena")
-    v3opt.add_argument("--reps", type=int, default=5, help="independent runs per case (default: 5)")
-    v3opt.add_argument("--seed", type=int, default=202606, help="base RNG seed")
+    cl = sub.add_parser("claim", help="claim a task lease on Flywheel before starting a branch")
+    cl.add_argument("--task", required=True, help="task identifier, e.g. posterior:funnel-precond")
+    cl.add_argument("--arena", required=True, choices=sorted(_v3_ops.V3_ARENAS))
+    cl.add_argument("--profile", default="cpu-1", choices=sorted(_v3_ops.V3_HARDWARE_PROFILES))
+    cl.add_argument("--suite")
+    cl.add_argument("--summary", default="")
+    cl.add_argument("--ttl-minutes", type=int, default=60)
+    cl.add_argument("--force", action="store_true")
+    cl.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+    cl.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
 
-    v3pde = v3_sub.add_parser("pde", help="run Slice 6 High-D Forward PDE (12D-20D) arena")
-    v3pde.add_argument("--reps", type=int, default=4, help="independent runs per case (default: 4)")
-    v3pde.add_argument("--interior", type=int, default=48, help="held-out interior verifier points (default: 48)")
-    v3pde.add_argument("--boundary", type=int, default=16, help="held-out boundary verifier points (default: 16)")
-    v3pde.add_argument("--seed", type=int, default=202660, help="base RNG seed")
+    rel = sub.add_parser("release", help="mark an active task claim done or abandoned")
+    rel.add_argument("--claim", required=True, help="claim ID returned by `apin claim`")
+    rel.add_argument("--status", choices=("done", "abandoned"), default="done")
+    rel.add_argument("--summary")
+    rel.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+    rel.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
 
-    v3yd = v3_sub.add_parser("yardstick", help="compute DuoDiscover noise-filtered Kendall's tau FidelityReport on a JSONL ledger")
-    v3yd.add_argument("--file", type=Path, required=True, help="path to JSONL ledger file")
-    v3yd.add_argument("--min-resolved-pairs", type=int, default=3)
-    v3yd.add_argument("--drift-threshold", type=float, default=0.5)
-    v3yd.add_argument("--noise-multiplier", type=float, default=1.0)
-    v3yd.add_argument("--json", action="store_true", dest="json_output")
+    nt = sub.add_parser("note", help="record a hypothesis or insight on Flywheel")
+    nt.add_argument("--kind", required=True, choices=("hypothesis", "insight"))
+    nt.add_argument("--title", required=True)
+    nt.add_argument("--arena", choices=sorted(_v3_ops.V3_ARENAS))
+    nt.add_argument("--profile", choices=sorted(_v3_ops.V3_HARDWARE_PROFILES))
+    nt.add_argument("--suite")
+    nt.add_argument("--body")
+    nt.add_argument("--submissions", help="comma-separated submission IDs cited by this note")
+    nt.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+    nt.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
 
-    v3pub = v3_sub.add_parser("publish", help="post a v3 submission JSON payload to Flywheel POST /api/submissions")
-    v3pub.add_argument("--file", type=Path, required=True, help="path to v3 submission JSON file")
-    v3pub.add_argument("--summary", help="standalone overall elevator-pitch summary of the complete method (<= 600 chars)")
-    v3pub.add_argument("--delta", help="elevator-pitch summary of what changed over parent(s) (<= 280 chars)")
-    v3pub.add_argument("--parent", help="parent submission id for DAG lineage")
-    v3pub.add_argument("--source", type=Path, help="optional source file to attach for independent verification")
-    v3pub.add_argument("--artifact-ref", help="optional pinned repo/commit/bundle URI for multi-file or GPU verification")
-    v3pub.add_argument("--url", help="override APIN_FLYWHEEL_URL")
-    v3pub.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
-    v3pub.add_argument("--dry-run", action="store_true", help="validate payload locally without sending HTTP")
-    v3pub.add_argument("--json", action="store_true", dest="json_output")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Backward-compatible legacy `apin v3 <subcommand>` alias without exposing `v3` in `--help`.
+    if raw_argv and raw_argv[0] == "v3":
+        raw_argv = raw_argv[1:] if len(raw_argv) > 1 else ["--help"]
 
-    a = ap.parse_args(argv)
+    a = ap.parse_args(raw_argv)
     if a.cmd == "list":
         for m in models.load().values():
             ref_ok = reference.path(m.name).is_file()
@@ -263,22 +346,84 @@ def _main(argv: list[str] | None = None) -> int:
                 failed.append(m.name)
                 print(f"{m.name}: FAILED: {exc}", file=sys.stderr)
         return 1 if failed else 0
-    if a.cmd == "v3":
-        if a.v3_cmd == "slice0":
-            return _v3_ops.cmd_v3_slice0(a)
-        if a.v3_cmd == "arenas":
-            return _v3_ops.cmd_v3_arenas(a, root=ROOT)
-        if a.v3_cmd == "sciml":
-            return _v3_ops.cmd_v3_sciml(a, root=ROOT)
-        if a.v3_cmd == "optimum":
-            return _v3_ops.cmd_v3_optimum(a)
-        if a.v3_cmd == "pde":
-            return _v3_ops.cmd_v3_pde(a)
-        if a.v3_cmd == "yardstick":
-            return _v3_ops.cmd_v3_yardstick(a)
-        if a.v3_cmd == "publish":
-            return _v3_ops.cmd_v3_publish(a)
-        return 2
+    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "publish"):
+        return _dispatch_arena_cmd(a.cmd, a)
+    if a.cmd == "leaderboard":
+        try:
+            res = flywheel.get_leaderboard(
+                arena=a.arena, profile=a.profile, suite=a.suite, provenance=a.provenance, limit=a.limit, url=a.url
+            )
+        except flywheel.FlywheelError as exc:
+            return _print_flywheel_error("leaderboard", exc)
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "negative-memory":
+        try:
+            res = flywheel.get_negative_memory(
+                arena=a.arena, profile=a.profile, suite=a.suite, limit=a.limit, url=a.url
+            )
+        except flywheel.FlywheelError as exc:
+            return _print_flywheel_error("negative-memory", exc)
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "claims":
+        try:
+            res = flywheel.get_claims(arena=a.arena, profile=a.profile, suite=a.suite, url=a.url)
+        except flywheel.FlywheelError as exc:
+            return _print_flywheel_error("claims", exc)
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "claim":
+        try:
+            res = flywheel.claim_task(
+                a.task,
+                a.arena,
+                hardware_profile=a.profile,
+                suite=a.suite,
+                summary=a.summary,
+                ttl_minutes=a.ttl_minutes,
+                force=a.force,
+                url=a.url,
+                token=a.token,
+            )
+        except flywheel.FlywheelError as exc:
+            return _print_flywheel_error("claim", exc)
+        if res is None:
+            print("No Flywheel token configured. Run `uv run apin register --handle <you>` first.", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "release":
+        try:
+            res = flywheel.release_claim(a.claim, status=a.status, summary=a.summary, url=a.url, token=a.token)
+        except flywheel.FlywheelError as exc:
+            return _print_flywheel_error("release", exc)
+        if res is None:
+            print("No Flywheel token configured. Run `uv run apin register --handle <you>` first.", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "note":
+        sub_ids = [s.strip() for s in a.submissions.split(",") if s.strip()] if a.submissions else None
+        try:
+            res = flywheel.add_note(
+                a.kind,
+                a.title,
+                arena=a.arena,
+                hardware_profile=a.profile,
+                suite=a.suite,
+                body=a.body,
+                submission_ids=sub_ids,
+                url=a.url,
+                token=a.token,
+            )
+        except flywheel.FlywheelError as exc:
+            return _print_flywheel_error("note", exc)
+        if res is None:
+            print("No Flywheel token configured. Run `uv run apin register --handle <you>` first.", file=sys.stderr)
+            return 1
+        print(json.dumps(res, indent=2))
+        return 0
     return 2
 
 

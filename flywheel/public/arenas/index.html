@@ -3,12 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Arenas | apin v3</title>
+    <title>Arenas | apin</title>
     <meta
       name="description"
-      content="apin v3 unpooled leaderboards across posterior, evidence, repeated(K), audit, optimum, and pde on cpu-1, cpu-N, and gpu-T4 with elevator pitches, Pareto charts, and SciML diagnostics."
+      content="apin unpooled leaderboards across posterior, evidence, repeated(K), audit, optimum, and pde on cpu-1, cpu-N, and gpu-T4 with elevator pitches, Pareto charts, and SciML diagnostics."
     />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke='%23161411' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="apin" />
+    <meta property="og:title" content="Arenas | apin" />
+    <meta property="og:description" content="Unpooled leaderboards across posterior, evidence, repeated(K), audit, optimum, and high-D PDEs on cpu-1, cpu-N, and gpu-T4." />
+    <meta property="og:url" content="https://apin-flywheel.m0hawk.workers.dev/arenas/" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Arenas | apin" />
+    <meta name="twitter:description" content="Unpooled leaderboards across posterior, evidence, repeated(K), audit, optimum, and high-D PDEs on cpu-1, cpu-N, and gpu-T4." />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%23161411%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23f0efec%7D%7D%3C/style%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .arena-controls {
@@ -135,7 +143,7 @@
   <body>
     <noscript>
       <p class="wrap">
-        This page needs JavaScript. See the v3 specification at
+        This page needs JavaScript. See the specification at
         <a href="https://github.com/Numenomics/apin/blob/main/docs/V3_SPEC.md">docs/V3_SPEC.md</a>.
       </p>
     </noscript>
@@ -175,6 +183,7 @@
             <input type="checkbox" id="prov-toggle" />
             Include claimed
           </label>
+          <span id="claimed-badge" class="pill warn" hidden></span>
           <label for="family-toggle">
             <input type="checkbox" id="family-toggle" checked />
             Best per method family
@@ -187,9 +196,14 @@
         </div>
 
         <div class="arena-meta">
-          <div id="arena-desc"></div>
+          <div>
+            <div id="arena-desc"></div>
+            <div id="suite-desc" class="sub" style="margin-top:4px"></div>
+          </div>
           <div id="arena-count" class="mono"></div>
         </div>
+
+        <p id="chart-note" class="sub" hidden style="margin-bottom:14px"></p>
 
         <div class="chart-panel" id="chart-panel" hidden>
           <div class="chart-panel-head">

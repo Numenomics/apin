@@ -1,5 +1,5 @@
 /* Overview page: live Flywheel stats, 6 arena cards, join prompt, and two-mode interactive
-   browser demo contrasting the v3 mode-hopping trap (pooled vs per-run S(b, r)) with a curved banana. */
+   browser demo contrasting the mode-hopping trap (pooled vs per-run S(b, r)) with a curved banana. */
 (function () {
   "use strict";
   const { $, esc, fmt, status, cmd, ARENAS } = apin;
@@ -7,7 +7,7 @@
   apin.mount("home");
 
   $("#join-prompt").innerHTML = cmd(apin.JOIN_PROMPT, { prose: true });
-  $("#way-bench").innerHTML = cmd("uv run apin v3 slice0 --no-stan\nuv run apin v3 arenas --arena all");
+  $("#way-bench").innerHTML = cmd("uv run apin slice0 --no-stan\nuv run apin arenas --arena all");
 
   $("#arena-cards").innerHTML = ARENAS.map(
     (a) =>
@@ -23,10 +23,12 @@
       const ov = await apin.api.overview();
       const t = ov.totals || {};
       $("#live-stats").innerHTML =
-        `<span><b>${fmt.int(t.verified)}</b> verified submissions</span>` +
-        `<span><b>${fmt.int((ov.views || []).length)}</b> active (arena, profile, suite) views</span>` +
+        `<span><b>${fmt.int(t.verified)}</b> verified runs</span>` +
+        `<span><b>${fmt.int((ov.views || []).length)}</b> active views</span>` +
         `<span><b>${fmt.int(t.frontier_steps)}</b> frontier steps</span>` +
-        `<span><b>${fmt.int(t.contributors)}</b> contributors</span>`;
+        (Number(t.contributors) > 0
+          ? `<span><b>${fmt.int(t.contributors)}</b> contributors</span>`
+          : `<span><b>open</b> for community submissions</span>`);
     } catch {
       try {
         const snap = await apin.getJSON("/data/v3_baseline.json");
@@ -177,7 +179,7 @@
       $("#d-k3").textContent = "Worst run err";
       $("#d-k4").textContent = "Per-run S(b, Std)";
       $("#bench-cap").textContent =
-        "Four independent single-mode runs on a 50/50 separated mixture (two left, two right). Replicate-averaging pools them and looks near-exact, while apin v3 scores every independent run on its own and catches all four failures (S = 0.000).";
+        "Four independent single-mode runs on a 50/50 separated mixture (two left, two right). Replicate-averaging pools them and looks near-exact, while apin scores every independent run on its own and catches all four failures (S = 0.000).";
       run = {
         steps: 0,
         done: false,

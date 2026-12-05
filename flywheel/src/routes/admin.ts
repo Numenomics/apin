@@ -421,6 +421,20 @@ export const opAdminDeleteSubmission: Op = async (ctx, args) => {
   return out(200, { ok: true, deleted: id });
 };
 
+export const opAdminRecomputeFrontiers: Op = async (ctx) => {
+  const db = ctx.env.DB;
+  const viewsRes = await db
+    .prepare("SELECT DISTINCT arena, hardware_profile, suite FROM submissions ORDER BY arena, hardware_profile, suite")
+    .all<{ arena: string; hardware_profile: string; suite: string }>();
+  const views = viewsRes.results ?? [];
+  for (const v of views) {
+    if ((ARENAS as readonly string[]).includes(v.arena)) {
+      await recomputeViewFrontier(db, v.arena as (typeof ARENAS)[number], v.hardware_profile, v.suite);
+    }
+  }
+  return out(200, { ok: true, recomputed_views: views.length });
+};
+
 /**
  * GET /api/health
  */
