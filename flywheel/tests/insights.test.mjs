@@ -149,11 +149,71 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(res.status, 200);
 
+    // 7. S14: A verifier posts an SBC failure on C2, then an admin replaces it with an invariance failure.
+    // Negative memory MUST report invariance_failed (not superseded sbc_failed from verify_queue!).
+    const verifierTok = await registerToken(env, "dave");
+    await reqJson(env, "POST", "/api/admin/handles/dave/promote", {}, ADMIN);
+    res = await reqJson(
+      env,
+      "POST",
+      "/api/nodes",
+      {
+        id: "C2:r1:superseded_q",
+        lane: "C2",
+        run_id: "r1",
+        trial_id: "superseded_q",
+        title: "Superseded SBC->Invariance verdict",
+        decision: "keep",
+        yardstick: Y,
+        claimed_speedup: 1.5,
+        source: 'requires = ["grad"]\n# superseded_q\ndef init_kernel(w,r): pass\n',
+      },
+      bearer(authorTok)
+    );
+    assert.equal(res.status, 201);
+    const lease = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { lane: "C2", node_id: "C2:r1:superseded_q" },
+      bearer(verifierTok)
+    );
+    assert.equal(lease.status, 200);
+    const vFail = await reqJson(
+      env,
+      "POST",
+      "/api/verify/C2%3Ar1%3Asuperseded_q/result",
+      {
+        lease_token: lease.json.lease.lease_token,
+        passed: false,
+        ...GATE_PASS,
+        sbc_passed: false,
+        invariance_passed: true,
+        metrics: { outcome: "sbc_failed", reason: "old sbc failure" },
+      },
+      bearer(verifierTok)
+    );
+    assert.equal(vFail.status, 200);
+    // Admin replaces verdict: SBC passed, invariance failed
+    const admRepl = await reqJson(
+      env,
+      "POST",
+      "/api/admin/nodes/C2%3Ar1%3Asuperseded_q/verify",
+      {
+        verified: true,
+        ...GATE_PASS,
+        sbc_passed: true,
+        invariance_passed: false,
+      },
+      ADMIN
+    );
+    assert.equal(admRepl.status, 200, JSON.stringify(admRepl.json));
+
     const allRes = await reqJson(env, "GET", "/api/negative-memory");
     assert.equal(allRes.status, 200);
-    assert.equal(allRes.json.entries.length, 4);
+    assert.equal(allRes.json.entries.length, 5);
     assert.deepEqual(allRes.json.summary_by_mode, {
-      invariance_failed: 1,
+      invariance_failed: 2,
       real_gate_failed: 1,
       discarded: 1,
       class_floor_broken: 1,
@@ -162,6 +222,9 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     assert.equal(allRes.json.refuted_hypotheses[0].id, noteId);
 
     const byId = Object.fromEntries(allRes.json.entries.map((e) => [e.node_id, e]));
+    assert.equal(byId["C2:r1:superseded_q"].failure_mode, "invariance_failed");
+    assert.equal(byId["C2:r1:superseded_q"].diagnostic_metric.sbc_passed, true);
+    assert.equal(byId["C2:r1:superseded_q"].diagnostic_metric.invariance_passed, false);
     assert.equal(byId["C2:r1:inv_fail"].failure_mode, "invariance_failed");
     assert.deepEqual(byId["C2:r1:inv_fail"].tripped_models, ["banana"]);
     assert.equal(byId["C1:r1:author_gate_fail"].failure_mode, "real_gate_failed");
@@ -174,8 +237,8 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
 
     const c2Res = await reqJson(env, "GET", "/api/negative-memory?lane=C2&failure_mode=invariance_failed");
     assert.equal(c2Res.status, 200);
-    assert.equal(c2Res.json.entries.length, 1);
-    assert.equal(c2Res.json.entries[0].node_id, "C2:r1:inv_fail");
+    assert.equal(c2Res.json.entries.length, 2);
+    assert.deepEqual(c2Res.json.entries.map((e) => e.node_id).sort(), ["C2:r1:inv_fail", "C2:r1:superseded_q"]);
   });
 
   it("GET /api/pareto enforces full release-gate eligibility and reads secondary objectives only from verifier results", async () => {
@@ -302,27 +365,64 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     assert.equal(ptA.worst_model_ratio, 0.75);
     assert.equal(ptA.wall_speedup, 1.8);
 
-    // S12: If an admin replaces O:p:A's verdict (new eval_digest & verified_speedup), stale queue metrics must NOT attach!
-    const repl = await reqJson(
+    // S12: If the SAME admin replaces a verdict and changes ONLY verified_ci_low (keeping eval_digest
+    // and verified_speedup identical!), stale queue wall_speedup/worst_model_ratio must STILL be cleared!
+    // First post & verify O:p:SameAdmin using ADMIN as the verifier so q.verifier === "admin" === real_gate_by.
+    const pSame = await reqJson(
       env,
       "POST",
-      "/api/admin/nodes/O:p:A/verify",
+      "/api/nodes",
       {
-        verified: true,
-        verified_speedup: 2.5,
+        id: "O:p:SameAdmin",
+        lane: "O",
+        run_id: "p",
+        trial_id: "SameAdmin",
+        title: "Admin-verified then CI-edited",
+        decision: "keep",
+        yardstick: Y,
+        claimed_speedup: 2.3,
+        source: 'requires = ["grad"]\n# SameAdmin\ndef approximate(o, b, r): pass\n',
+      },
+      bearer(authorTok)
+    );
+    assert.equal(pSame.status, 201);
+    const clSame = await reqJson(env, "POST", "/api/verify/claim", { lane: "O", node_id: "O:p:SameAdmin" }, ADMIN);
+    assert.equal(clSame.status, 200);
+    const vrSame = await reqJson(
+      env,
+      "POST",
+      "/api/verify/O%3Ap%3ASameAdmin/result",
+      {
+        lease_token: clSame.json.lease.lease_token,
+        passed: true,
+        verified_speedup: 2.3,
         ...GATE_PASS,
-        eval_digest: "v2fp-replacement-digest",
-        verified_ci_low: 1.6,
+        verified_ci_low: 1.5,
+        metrics: { worst_model_ratio: 1.2, wall_speedup: 1.9, eval_digest: GATE_PASS.eval_digest, raw_speedup: 2.3 },
       },
       ADMIN
     );
-    assert.equal(repl.status, 200, JSON.stringify(repl.json));
-    const afterRepl = await reqJson(env, "GET", "/api/pareto?lane=O");
-    assert.equal(afterRepl.status, 200);
-    const ptAAfter = afterRepl.json.lanes.O.frontier.find((p) => p.node_id === "O:p:A");
-    assert.equal(ptAAfter.verified_speedup, 2.5);
-    assert.equal(ptAAfter.worst_model_ratio, null);
-    assert.equal(ptAAfter.wall_speedup, null);
+    assert.equal(vrSame.status, 200);
+    // Same admin edits ONLY verified_ci_low (same digest, same verified_speedup)
+    const editSame = await reqJson(
+      env,
+      "POST",
+      "/api/admin/nodes/O%3Ap%3ASameAdmin/verify",
+      {
+        verified: true,
+        verified_speedup: 2.3,
+        ...GATE_PASS,
+        verified_ci_low: 1.25,
+      },
+      ADMIN
+    );
+    assert.equal(editSame.status, 200);
+    const afterSame = await reqJson(env, "GET", "/api/pareto?lane=O");
+    assert.equal(afterSame.status, 200);
+    const ptSame = afterSame.json.lanes.O.frontier.find((p) => p.node_id === "O:p:SameAdmin");
+    assert.equal(ptSame.verified_ci_low, 1.25);
+    assert.equal(ptSame.worst_model_ratio, null);
+    assert.equal(ptSame.wall_speedup, null);
 
     // Verify MCP exposes both new tools
     const mcpList = await reqJson(env, "POST", "/api/mcp", {

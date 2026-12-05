@@ -196,7 +196,7 @@ def test_cross_lane_compose_contracts_multiwalker_and_scoping(tmp_path, capsys):
         )
         assert lift_draws.ndim == 2 and lift_draws.shape[1] == 3 and lift_draws.shape[0] >= 5
 
-    # 3. Lexical scoping (comprehension + class attribute matching import name) & full warmup_state + batch oracle (S5, S6, S7)
+    # 3. Lexical scoping: comprehension + class attr matching import + method default + class-body comp (S5, S6, S7, S15)
     c1_scoped = """
 import math
 import math as helper_mod
@@ -206,11 +206,17 @@ SCALE = 0.25
 class Config:
     math = 0.25
     pi_copy = math
+    # Class-body comprehension: outermost iter uses class attr, body uses module alias `math` (S7)
+    comp_vals = [math.floor(3.7) + i for i in range(int(4 * math))]
+    def get_eps(self, size=math):
+        # Method default `size=math` reads class attr 0.25, while body `math.floor` reads module `math` (S7)
+        return size + 0.0 * math.floor(1.5)
 def adapt_metric(oracle, budget, rng):
     xs = np.zeros((2, oracle.dim), dtype=np.float64)
     lps, gs = oracle.log_density_gradient_batch(xs)
     _vals = [SCALE for SCALE in range(2)]
-    eps = Config.math + 0.0 * float(math.floor(lps[0]) + helper_mod.floor(lps[0]) + gs[0, 0])
+    assert Config.comp_vals == [3]
+    eps = Config().get_eps() + 0.0 * float(math.floor(lps[0]) + helper_mod.floor(lps[0]) + gs[0, 0])
     return {"eps": eps, "inv_m": np.ones(oracle.dim, dtype=np.float64)}, np.zeros(oracle.dim)
 """
     c2_scoped = """
@@ -327,6 +333,63 @@ def test_rerun_for_verification_emits_wall_speedup_and_worst_model_ratio(tmp_pat
     assert out["metrics"]["worst_model_ratio"] == 0.45
     assert out["metrics"]["floor_violated_models"] == []
     assert out["metrics"]["eval_digest"] == "abc123"
+
+    # S13: Author-side evaluate_lane_trial + trial_payload() must publish floor_violated_models
+    def fake_floor_runner(sub, lane, **kw):
+        return {
+            "passed": False,
+            "outcome": "floor_violation",
+            "partial": False,
+            "raw_speedup": 1.4,
+            "effective_speedup": 1.4,
+            "wall_speedup": 1.2,
+            "ci_low": 1.1,
+            "ci_high": 1.7,
+            "floor_violated": True,
+            "reason": "class floor violated on garch11",
+            "per_model_ratio": {
+                "blr": 2.0,
+                "eight_schools_noncentered": 0.45,  # ci_high >= 1.0 -> NOT violated
+                "gp_regr": 1.5,
+                "garch11": 0.32,  # ci_high < 1.0 -> violated!
+                "low_dim_gauss_mix": 1.8,
+            },
+            "per_model_ci": {
+                "eight_schools_noncentered": [0.25, 1.12],
+                "garch11": [0.20, 0.48],
+            },
+            "eval_digest": "abc123",
+            "panel_version": "v2-panel-1",
+            "sbc_passed": True,
+            "invariance_passed": None,
+            "gate_id": "v2-real-sbc-v3",
+            "ok": False,
+            "required_total": 5,
+            "required_passed": 5,
+            "models": [
+                {"model": m, "required": True, "passed": True, "status": "right"}
+                for m in ("blr", "eight_schools_noncentered", "garch11", "gp_regr", "low_dim_gauss_mix")
+            ],
+            "source_sha256": "deadbeef",
+        }
+
+    ar_dir = tmp_path / "ar"
+    (ar_dir / "lanes" / "O").mkdir(parents=True)
+    sub_o = ar_dir / "lanes" / "O" / "submission.py"
+    sub_o.write_text('requires = ["grad"]\ndef approximate(o, b, r): pass\n', encoding="utf-8")
+    row = autoresearch.evaluate_lane_trial(
+        "O",
+        "test floor payload",
+        run_id="r_floor",
+        submission_path=sub_o,
+        autoresearch_dir=ar_dir,
+        use_queue=False,
+        gate_runner=fake_floor_runner,
+    )
+    assert row["floor_violated_models"] == ["garch11"]
+    payload = flywheel.trial_payload(row, run_id="r_floor", lane="O")
+    metrics_decoded = json.loads(payload["metrics_json"])
+    assert metrics_decoded["floor_violated_models"] == ["garch11"]
 
 
 @pytest.mark.parametrize(

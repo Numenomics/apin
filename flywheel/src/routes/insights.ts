@@ -241,9 +241,13 @@ export const opNegativeMemory: Op = async (ctx, args) => {
   const [nodeRes, noteRes] = await Promise.all([
     db
       .prepare(
-        `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json
+        `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json, q.verifier AS vq_verifier
          FROM nodes AS n
-         LEFT JOIN verify_queue AS q ON q.node_id = n.id AND q.status = 'done'
+         LEFT JOIN verify_queue AS q
+           ON q.node_id = n.id
+          AND q.status = 'done'
+          AND n.real_gate_by IS NOT NULL
+          AND q.verifier = n.real_gate_by
          WHERE ${laneSql}${failureWhere}
          ORDER BY n.created_at DESC, n.id DESC
          LIMIT ?`

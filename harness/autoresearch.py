@@ -420,6 +420,7 @@ def evaluate_lane_trial(
     }
     if floor:
         row["class_floor"] = floor
+        row["floor_violated_models"] = _floor_violated_models(res)
     if decision in flywheel.KEPT_DECISIONS:
         row["best_speedup_after"] = max(row["speedup"] or 0.0, best or 0.0)
     if decision in ("discard_gate", "discard_invalid", "discard_error"):
@@ -474,6 +475,25 @@ def trial_report(row: dict, run_id: str) -> list[str]:
     return lines
 
 
+def _floor_violated_models(res: dict) -> list[str]:
+    """Required models meeting BOTH class-floor conditions (ratio < 0.5 and bootstrap upper < 1.0)."""
+    per_model_ratio = res.get("per_model_ratio") if isinstance(res.get("per_model_ratio"), dict) else {}
+    per_model_ci = res.get("per_model_ci") if isinstance(res.get("per_model_ci"), dict) else {}
+    req_models = set(real_gate.load().get("required") or [])
+    return sorted(
+        str(m)
+        for m, v in per_model_ratio.items()
+        if (not req_models or m in req_models)
+        and isinstance(v, (int, float))
+        and math.isfinite(float(v))
+        and float(v) < 0.5
+        and isinstance(per_model_ci.get(m), (list, tuple))
+        and len(per_model_ci[m]) >= 2
+        and isinstance(per_model_ci[m][1], (int, float))
+        and float(per_model_ci[m][1]) < 1.0
+    )
+
+
 def rerun_for_verification(
     source_path: Path,
     lane: str,
@@ -508,7 +528,6 @@ def rerun_for_verification(
     if not passed:
         fields.pop("verified_speedup", None)
     per_model_ratio = res.get("per_model_ratio") if isinstance(res.get("per_model_ratio"), dict) else {}
-    per_model_ci = res.get("per_model_ci") if isinstance(res.get("per_model_ci"), dict) else {}
     req_models = set(real_gate.load().get("required") or [])
     req_ratios = [
         float(v)
@@ -516,18 +535,7 @@ def rerun_for_verification(
         if (not req_models or m in req_models) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0
     ]
     worst_model_ratio = _sig(min(req_ratios)) if req_ratios else None
-    floor_violated_models = sorted(
-        str(m)
-        for m, v in per_model_ratio.items()
-        if (not req_models or m in req_models)
-        and isinstance(v, (int, float))
-        and math.isfinite(float(v))
-        and float(v) < 0.5
-        and isinstance(per_model_ci.get(m), (list, tuple))
-        and len(per_model_ci[m]) >= 2
-        and isinstance(per_model_ci[m][1], (int, float))
-        and float(per_model_ci[m][1]) < 1.0
-    )
+    floor_violated_models = _floor_violated_models(res)
     metrics = {**real_gate.metrics_summary(res), "outcome": res.get("outcome"),
                "eval_digest": res.get("eval_digest"),
                "raw_speedup": _sig(res.get("raw_speedup")), "effective_speedup": _sig(res.get("effective_speedup")),

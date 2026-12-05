@@ -195,10 +195,15 @@ class _PrefixRenamer(ast.NodeTransformer):
     def __init__(self, prefix: str, globals_to_rename: set[str]):
         self.prefix = prefix
         self.globals_to_rename = globals_to_rename
-        self._scope_stack: list[set[str]] = []
+        # Each frame is (names, is_class_scope). Nested functions, lambdas, and comprehension
+        # bodies skip class-scope frames per Python's lexical scoping rules (S7).
+        self._scope_stack: list[tuple[set[str], bool]] = []
 
     def _is_shadowed(self, name: str) -> bool:
-        return any(name in scope for scope in self._scope_stack)
+        return any(name in names for names, _is_cls in self._scope_stack)
+
+    def _without_class_scopes(self) -> list[tuple[set[str], bool]]:
+        return [(names, False) for names, is_cls in self._scope_stack if not is_cls]
 
     def _rename(self, name: str) -> str:
         return f"{self.prefix}{name}"
@@ -220,13 +225,16 @@ class _PrefixRenamer(ast.NodeTransformer):
         node = copy.copy(node)
         if not self._scope_stack and node.name in self.globals_to_rename:
             node.name = self._rename(node.name)
+        # Decorators, defaults, and annotations evaluate in the enclosing scope (including class scope!).
         node.decorator_list = [self.visit(d) for d in node.decorator_list]
         node.args = self._visit_args(node.args)
         if node.returns is not None:
             node.returns = self.visit(node.returns)
-        self._scope_stack.append(_collect_scope_locals(node.body, node.args))
+        # Function body skips any enclosing class-body scopes per Python scoping rules.
+        saved_stack = self._scope_stack
+        self._scope_stack = [*self._without_class_scopes(), (_collect_scope_locals(node.body, node.args), False)]
         node.body = [self.visit(s) for s in node.body]
-        self._scope_stack.pop()
+        self._scope_stack = saved_stack
         return node
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AST:
@@ -237,29 +245,32 @@ class _PrefixRenamer(ast.NodeTransformer):
         node.args = self._visit_args(node.args)
         if node.returns is not None:
             node.returns = self.visit(node.returns)
-        self._scope_stack.append(_collect_scope_locals(node.body, node.args))
+        saved_stack = self._scope_stack
+        self._scope_stack = [*self._without_class_scopes(), (_collect_scope_locals(node.body, node.args), False)]
         node.body = [self.visit(s) for s in node.body]
-        self._scope_stack.pop()
+        self._scope_stack = saved_stack
         return node
 
     def visit_Lambda(self, node: ast.Lambda) -> ast.AST:
         node = copy.copy(node)
         node.args = self._visit_args(node.args)
-        self._scope_stack.append(_collect_scope_locals([], node.args))
+        saved_stack = self._scope_stack
+        self._scope_stack = [*self._without_class_scopes(), (_collect_scope_locals([], node.args), False)]
         node.body = self.visit(node.body)
-        self._scope_stack.pop()
+        self._scope_stack = saved_stack
         return node
 
     def _visit_comprehension(self, node: ast.AST, generators: list[ast.comprehension], visit_elts) -> ast.AST:
-        # Per Python lexical scoping: outermost generator iter is evaluated in enclosing scope,
-        # while targets, ifs, inner iters and element expressions run in the comprehension scope.
+        # Per Python lexical scoping: outermost generator iter is evaluated in enclosing scope
+        # (including class scope!), while comprehension body & inner generators skip class scopes.
         comp_scope: set[str] = set()
         new_gens: list[ast.comprehension] = []
+        saved_stack = self._scope_stack
         for idx, gen in enumerate(generators):
             new_gen = copy.copy(gen)
             if idx == 0:
                 new_gen.iter = self.visit(gen.iter)
-                self._scope_stack.append(comp_scope)
+                self._scope_stack = [*self._without_class_scopes(), (comp_scope, False)]
             else:
                 new_gen.iter = self.visit(gen.iter)
             comp_scope.update(_store_names(gen.target))
@@ -267,9 +278,9 @@ class _PrefixRenamer(ast.NodeTransformer):
             new_gen.ifs = [self.visit(cond) for cond in gen.ifs]
             new_gens.append(new_gen)
         if not generators:
-            self._scope_stack.append(comp_scope)
+            self._scope_stack = [*self._without_class_scopes(), (comp_scope, False)]
         visit_elts(new_gens)
-        self._scope_stack.pop()
+        self._scope_stack = saved_stack
         return node
 
     def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
@@ -316,39 +327,34 @@ class _PrefixRenamer(ast.NodeTransformer):
         node.bases = [self.visit(b) for b in node.bases]
         node.keywords = [self.visit(k) for k in node.keywords]
         node.decorator_list = [self.visit(d) for d in node.decorator_list]
-        # In Python, class-body targets bind class attributes (not module globals), while RHS
-        # expressions and method bodies resolve module globals (unless bound earlier in the class).
+        # Push a class-scope frame that grows sequentially as class attributes are bound:
+        # - direct expressions, method defaults/decorators/annotations, and outermost comprehension
+        #   iterables see `bound_in_class`;
+        # - method bodies, lambdas, and comprehension bodies skip `is_class_scope=True` frames.
         bound_in_class: set[str] = set()
+        self._scope_stack.append((bound_in_class, True))
         new_body: list[ast.stmt] = []
         for stmt in node.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                # Method/nested-class body resolves module globals, NOT class-body locals
-                self._scope_stack.append(set())
                 new_body.append(self.visit(stmt))
-                self._scope_stack.pop()
                 bound_in_class.add(stmt.name)
             elif isinstance(stmt, ast.Assign):
                 stmt_copy = copy.copy(stmt)
-                self._scope_stack.append(set(bound_in_class))
                 stmt_copy.value = self.visit(stmt.value)
-                self._scope_stack.pop()
                 for tgt in stmt.targets:
                     bound_in_class.update(_store_names(tgt))
                 new_body.append(stmt_copy)
             elif isinstance(stmt, ast.AnnAssign):
                 stmt_copy = copy.copy(stmt)
-                self._scope_stack.append(set(bound_in_class))
                 stmt_copy.annotation = self.visit(stmt.annotation)
                 if stmt.value is not None:
                     stmt_copy.value = self.visit(stmt.value)
-                self._scope_stack.pop()
                 if isinstance(stmt.target, ast.Name):
                     bound_in_class.add(stmt.target.id)
                 new_body.append(stmt_copy)
             else:
-                self._scope_stack.append(set(bound_in_class))
                 new_body.append(self.visit(stmt))
-                self._scope_stack.pop()
+        self._scope_stack.pop()
         node.body = new_body
         return node
 
@@ -621,7 +627,8 @@ def _compose_sample_aux(aux_spec, walkers: int, dim: int, is_1d: bool, rng):
         return np.where(rng.integers(0, 2, size=shape) == 0, -1.0, 1.0).astype(np.float64)
     if kind == "uniform_01":
         shape = (dim,) if is_1d else (walkers, dim)
-        return rng.uniform(1e-12, 1.0 - 1e-12, size=shape).astype(np.float64)
+        z = np.clip(rng.standard_normal(shape), -8.0, 8.0) / math.sqrt(2.0)
+        return np.array([0.5 * (1.0 + math.erf(float(v))) for v in z.ravel()], dtype=np.float64).reshape(shape)
     if kind == "uniform_discrete":
         return int(rng.integers(0, int(spec["k"])))
     if kind == "product":
