@@ -363,6 +363,9 @@ describe("apin Flywheel Worker", () => {
       "flywheel_verify_claim",
       "flywheel_verify_queue",
       "flywheel_verify_result",
+      "v3_leaderboard",
+      "v3_overview",
+      "v3_post_run",
     ]);
 
     // MCP write tool without bearer token -> 401

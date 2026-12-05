@@ -1,0 +1,322 @@
+"""CLI operations for `apin v3` (slice0, arenas, yardstick, publish)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import math
+import re
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from .. import flywheel
+
+V3_ARENAS = frozenset({"posterior", "evidence", "repeated", "audit"})
+V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries", "evidence", "audit"})
+V3_ACCESS_CONTRACTS = frozenset({"blackbox", "whitebox", "simulator"})
+V3_HARDWARE_PROFILES = frozenset({"cpu-1", "cpu-N", "gpu-T4"})
+V3_WORKLOAD_RE = re.compile(r"^(?:single|repeated\([1-9]\d{0,6}\))$")
+V3_MAX_METRICS_BYTES = 16 * 1024
+
+
+def cmd_v3_slice0(args: argparse.Namespace) -> int:
+    """Run the apin v3 Slice 0 acceptance proof and print the S(b, r) scorecard."""
+    from apin_eval.scorer import compare_methods_paired, format_scorecard
+    from apin_eval.slice0 import run_slice0
+
+    report, proof = run_slice0(
+        include_stan=not args.no_stan,
+        n_runs=args.runs,
+        seed=args.seed,
+    )
+    print(format_scorecard(report))
+    print()
+    print("### Mandatory Acceptance Test: Mode-Hopping Solver (Pooled vs Per-Run)")
+    pf = proof.pooled_functionals
+    print(
+        f"Pooled across {proof.n_runs} runs: mean_err={pf.max_mean_err:.4f}, "
+        f"spread_err={pf.max_spread_err:.4f}, tail_err={pf.max_tail_err:.4f}, "
+        f"query_err={pf.max_query_err:.4f}, mmd={proof.pooled_mmd:.4f} "
+        f"(passes Standard={proof.pooled_passes_standard}, Precision={proof.pooled_passes_precision})"
+    )
+    per_run = {f"{b}/{r}": round(v, 3) for (b, r), v in proof.per_run_scores.items()}
+    print("Per-run S(b, r):", per_run)
+    print()
+    print("### Paired Comparison: tempered_smc vs single_chain_hmc")
+    for cell in compare_methods_paired(report, "tempered_smc", "single_chain_hmc"):
+        print(
+            f"  {cell.budget:6s} | {cell.rung:11s} | "
+            f"A={cell.score_a:.3f} B={cell.score_b:.3f} delta={cell.delta:+.3f} "
+            f"(run_se={cell.run_se:.3f}, ref_se={cell.ref_se:.3f}, total_se={cell.total_se:.3f})"
+        )
+    all_zero = all(v == 0.0 for v in proof.per_run_scores.values())
+    return 0 if all_zero else 1
+
+
+def _load_slice3_module(root: Path) -> Any:
+    script_path = root / "scripts" / "run_slice3_arenas.py"
+    spec = importlib.util.spec_from_file_location("_apin_slice3_arenas", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def cmd_v3_arenas(args: argparse.Namespace, *, root: Path) -> int:
+    """Run Slice 3 evidence / repeated(K) / audit arenas."""
+    mod = _load_slice3_module(root)
+    sections: list[str] = []
+    arena = args.arena
+    if arena in ("evidence", "all"):
+        sections.append("## `evidence` Arena\n\n" + mod.run_evidence_arena(n_replicates=args.evidence_reps))
+    if arena in ("repeated", "all"):
+        sections.append("## `repeated(K)` Arena\n\n" + mod.run_repeated_arena(n_eval=args.repeated_eval))
+    if arena in ("audit", "all"):
+        sections.append("## `audit` Arena\n\n" + mod.run_audit_arena(n_eval_clean=args.audit_clean))
+    print("\n\n---\n\n".join(sections))
+    return 0
+
+
+def _extract_observation(row: dict[str, Any], line_no: int) -> Any:
+    from apin_eval.yardstick import FidelityObservation
+
+    rev_id = (
+        row.get("revision_id")
+        or row.get("trial_id")
+        or row.get("id")
+        or f"line-{line_no}"
+    )
+    yard = row.get("yardstick_score")
+    if yard is None:
+        yard = row.get("claimed_speedup")
+    if yard is None:
+        yard = row.get("ratio_vs_incumbent")
+    if yard is None:
+        yard = row.get("soft_min_eff")
+
+    true_val = row.get("true_score")
+    if true_val is None:
+        true_val = row.get("verified_speedup")
+    if true_val is None:
+        true_val = row.get("effective_speedup")
+
+    if yard is None or true_val is None:
+        return None
+
+    noise = row.get("true_noise")
+    if noise is None:
+        ci_low = row.get("verified_ci_low") or row.get("ci_low")
+        ci_high = row.get("ci_high")
+        if isinstance(ci_low, (int, float)) and isinstance(ci_high, (int, float)) and ci_high >= ci_low:
+            noise = (float(ci_high) - float(ci_low)) / (2.0 * 1.96)
+        else:
+            noise = 0.0
+
+    return FidelityObservation(
+        revision_id=str(rev_id),
+        yardstick_score=float(yard),
+        true_score=float(true_val),
+        true_noise=max(0.0, float(noise)),
+    )
+
+
+def cmd_v3_yardstick(args: argparse.Namespace) -> int:
+    """Compute DuoDiscover noise-filtered Kendall's tau FidelityReport on a JSONL ledger."""
+    from apin_eval.yardstick import compute_yardstick_fidelity
+
+    path: Path = args.file
+    if not path.is_file():
+        print(f"No such ledger file: {path}", file=sys.stderr)
+        return 2
+
+    observations = []
+    skipped = 0
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            print(f"{path}:{line_no}: invalid JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(row, dict):
+            skipped += 1
+            continue
+        try:
+            obs = _extract_observation(row, line_no)
+        except ValueError as exc:
+            print(f"{path}:{line_no}: invalid observation: {exc}", file=sys.stderr)
+            return 2
+        if obs is None:
+            skipped += 1
+        else:
+            observations.append(obs)
+
+    report = compute_yardstick_fidelity(
+        observations,
+        min_resolved_pairs=args.min_resolved_pairs,
+        drift_threshold=args.drift_threshold,
+        noise_multiplier=args.noise_multiplier,
+    )
+    if args.json_output:
+        payload = asdict(report)
+        payload["n_observations"] = len(observations)
+        payload["n_skipped"] = skipped
+        print(json.dumps(payload, indent=2))
+    else:
+        tau_s = "n/a" if report.kendall_tau is None else f"{report.kendall_tau:+.4f}"
+        print(f"Yardstick fidelity: status={report.status}  kendall_tau={tau_s}")
+        print(
+            f"  observations={len(observations)} (skipped={skipped})  "
+            f"resolved_pairs={report.n_resolved_pairs}/{report.n_total_pairs}  "
+            f"concordant={report.concordant}  discordant={report.discordant}  "
+            f"tied={report.tied_yardstick}"
+        )
+        print(
+            f"  thresholds: min_resolved_pairs={report.min_resolved_pairs}  "
+            f"drift_threshold={report.drift_threshold}  noise_multiplier={report.noise_multiplier}"
+        )
+    return 1 if report.status == "drifted" else 0
+
+
+def _is_compatible_contract(arena: str, output_contract: str, workload: str) -> bool:
+    if arena == "posterior":
+        return output_contract in ("distribution", "queries") and workload == "single"
+    if arena == "evidence":
+        return output_contract == "evidence" and workload == "single"
+    if arena == "repeated":
+        return output_contract == "distribution" and workload.startswith("repeated(")
+    if arena == "audit":
+        return output_contract == "audit" and workload == "single"
+    return False
+
+
+def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
+    """Validate a v3 run JSON payload before posting to Flywheel POST /api/v3/runs."""
+    errors: list[str] = []
+    if not isinstance(payload, dict):
+        return ["payload must be a JSON object"]
+
+    arena = payload.get("arena")
+    output_contract = payload.get("output_contract")
+    access_contract = payload.get("access_contract")
+    workload = payload.get("workload")
+    hardware_profile = payload.get("hardware_profile")
+
+    if not isinstance(arena, str) or arena not in V3_ARENAS:
+        errors.append(f"arena must be one of {sorted(V3_ARENAS)}, got {arena!r}")
+    if not isinstance(output_contract, str) or output_contract not in V3_OUTPUT_CONTRACTS:
+        errors.append(f"output_contract must be one of {sorted(V3_OUTPUT_CONTRACTS)}, got {output_contract!r}")
+    if not isinstance(access_contract, str) or access_contract not in V3_ACCESS_CONTRACTS:
+        errors.append(f"access_contract must be one of {sorted(V3_ACCESS_CONTRACTS)}, got {access_contract!r}")
+    if not isinstance(workload, str) or not V3_WORKLOAD_RE.match(workload):
+        errors.append(f"workload must be 'single' or 'repeated(K)', got {workload!r}")
+    if not isinstance(hardware_profile, str) or hardware_profile not in V3_HARDWARE_PROFILES:
+        errors.append(f"hardware_profile must be one of {sorted(V3_HARDWARE_PROFILES)}, got {hardware_profile!r}")
+
+    if (
+        isinstance(arena, str)
+        and arena in V3_ARENAS
+        and isinstance(output_contract, str)
+        and output_contract in V3_OUTPUT_CONTRACTS
+        and isinstance(workload, str)
+        and V3_WORKLOAD_RE.match(workload)
+        and not _is_compatible_contract(arena, output_contract, workload)
+    ):
+        errors.append(
+            f"incompatible (arena, output_contract, workload): ({arena!r}, {output_contract!r}, {workload!r})"
+        )
+
+    for req_str in ("suite", "method"):
+        val = payload.get(req_str)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"{req_str} must be a non-empty string")
+
+    ps = payload.get("primary_score")
+    if isinstance(ps, bool) or not isinstance(ps, (int, float)) or not math.isfinite(float(ps)):
+        errors.append("primary_score must be a finite number")
+
+    for unit_key in ("s_exploratory", "s_standard", "s_precision"):
+        val = payload.get(unit_key)
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not (0.0 <= float(val) <= 1.0):
+                errors.append(f"{unit_key} must be in [0, 1], got {val!r}")
+
+    for nonneg_key in ("wall_s_median", "evals_median"):
+        val = payload.get(nonneg_key)
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0.0:
+                errors.append(f"{nonneg_key} must be a finite number >= 0, got {val!r}")
+
+    metrics = payload.get("metrics")
+    if metrics is not None:
+        if not isinstance(metrics, dict):
+            errors.append("metrics must be a JSON object")
+        else:
+            raw_bytes = len(flywheel.strict_json(metrics).encode("utf-8"))
+            if raw_bytes > V3_MAX_METRICS_BYTES:
+                errors.append(f"metrics exceeds {V3_MAX_METRICS_BYTES} bytes ({raw_bytes} bytes)")
+
+    return errors
+
+
+def cmd_v3_publish(args: argparse.Namespace) -> int:
+    """Validate and post a v3 run JSON file to Flywheel POST /api/v3/runs."""
+    path: Path = args.file
+    if not path.is_file():
+        print(f"No such file: {path}", file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        print(f"Invalid JSON in {path}: {exc}", file=sys.stderr)
+        return 2
+
+    errors = validate_v3_run_payload(payload)
+    if errors:
+        for err in errors:
+            print(f"Validation error: {err}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "valid": True, "payload": payload}, indent=2))
+        return 0
+
+    token = args.token if args.token is not None else flywheel._resolve_token()
+    if not token:
+        print(
+            "No Flywheel token found (APIN_FLYWHEEL_TOKEN or .apin/flywheel_token). "
+            "Run `uv run apin autoresearch register --handle <you>` once, or pass --token.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        res = flywheel._request_json(
+            "POST",
+            "/api/v3/runs",
+            payload,
+            url=args.url,
+            token=token,
+        )
+    except flywheel.FlywheelError as exc:
+        print(f"Flywheel refused the v3 run: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json_output:
+        print(json.dumps(res, indent=2))
+    else:
+        run = (res or {}).get("run") or {}
+        action = "Published" if (res or {}).get("created") else "Updated"
+        print(
+            f"{action} v3 run {run.get('id')} "
+            f"[{run.get('arena')}/{run.get('hardware_profile')}/{run.get('suite')}] "
+            f"method={run.get('method')} primary_score={run.get('primary_score')} "
+            f"provenance={run.get('provenance')}"
+        )
+    return 0

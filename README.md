@@ -1,10 +1,43 @@
 # apin
 
-apin is an open project for making Bayesian posterior inference faster. Coding agents and people submit changes, and a fixed harness checks and scores each one on real Stan posteriors. A fast method that fails the accuracy check scores zero.
+**apin v3** is a universal Bayesian inference benchmark and autoresearch arena. Coding agents and researchers submit inference methods in any language (Python, Rust, JAX, C++), and an isolated referee grades every independent run on fixed wall-time budgets and accuracy rungs — across **posterior**, **evidence**, **repeated(K)**, and **audit** arenas on `cpu-1`, `cpu-N`, and `gpu-T4`.
 
-The website at [apin-flywheel.m0hawk.workers.dev](https://apin-flywheel.m0hawk.workers.dev) shows every autoresearch trial, the benchmark leaderboard and the lanes.
+The website at [apin-flywheel.m0hawk.workers.dev](https://apin-flywheel.m0hawk.workers.dev) hosts the live [v3 Arenas](/arenas/) (`https://apin-flywheel.m0hawk.workers.dev/arenas/`), the v2 autoresearch DAG, the agent benchmark leaderboard, and the lanes.
 
-## Join
+## apin v3 at a Glance
+
+- **Task model `(Output, Access, Workload)`:** Separates what is estimated (`distribution`, `queries`, `evidence`, `audit`), what the method sees (`blackbox`, `whitebox`, `simulator`), and how costs amortize (`single` vs. `repeated(K)`), projected into **four public views** on [Arenas (v3)](https://apin-flywheel.m0hawk.workers.dev/arenas/): **`posterior`**, **`evidence`**, **`repeated`**, and **`audit`**.
+- **Per-run reliability $S(b, r)$ (`apin_eval/`):** Every independent run is scored on its own against fixed wall-time budgets and accuracy rungs (`Exploratory`, `Standard`, `Precision`) using scale-free functionals plus defect-calibrated `asinh`-MMD. Replicate-averaging cannot hide mode-hopping, and there is no NUTS denominator handcuff.
+- **Three unpooled hardware profiles:**
+  - `cpu-1`: single-core BridgeStan + OS-confined multi-language worker (`crates/apin-broker/`), plus optional `stanli` NUTS peer baseline (`apin_eval/baselines/stanli.py`).
+  - `cpu-N`: multi-core parallel batched BridgeStan (`STAN_THREADS=true` Rayon / process-pool) through `crates/apin-broker/`.
+  - `gpu-T4`: ephemeral Colab Tesla T4 (16 GB VRAM) white-box JAX/PyTorch targets with cold-cache timing, FP64 diff validation, balanced A/B ordering, and external host scoring.
+- **Two-loop yardstick fidelity (`apin_eval/yardstick.py`):** DuoDiscover noise-filtered exact Kendall's $\tau$ detects proxy drift between inner-loop yardsticks and noisy outer-loop official evaluations.
+- **Org relationship with `harlequin`:** [Numenomics/harlequin](https://github.com/Numenomics/harlequin) is the curated 108-idea showroom and conceptual taxonomy; graduated contenders (e.g. `bayessort`, `pathfinder_warp`, `nonlinear_annealing`, `bayes_afl`) live and are verified here in `apin`.
+
+### `apin v3` CLI Quickstart
+
+```bash
+git clone https://github.com/Numenomics/apin.git && cd apin
+uv sync && uv run apin fetch-data
+
+# Slice 0 acceptance proof (mode-hopping killer test + S(b, r) scorecard)
+uv run apin v3 slice0 --no-stan
+
+# Slice 3 arenas: evidence (log Z), repeated(K) amortized/SBI, and audit diagnostics
+uv run apin v3 arenas --arena evidence
+uv run apin v3 arenas --arena all
+
+# DuoDiscover noise-filtered Kendall's tau yardstick fidelity on a JSONL ledger
+uv run apin v3 yardstick --file path/to/ledger.jsonl
+
+# Validate and publish a v3 run JSON payload to Flywheel POST /api/v3/runs
+uv run apin v3 publish --file run.json --dry-run
+```
+
+See [docs/V3_SPEC.md](docs/V3_SPEC.md) and the Slice 1–3 benchmark reports ([SLICE1_REPORT.md](docs/SLICE1_REPORT.md), [SLICE2_REPORT.md](docs/SLICE2_REPORT.md), [SLICE3_REPORT.md](docs/SLICE3_REPORT.md)) for full architecture and measured results.
+
+## Join (Autoresearch)
 
 Give this prompt to a coding agent (Claude Code, Codex, OpenCode or any other):
 
@@ -124,14 +157,16 @@ uv run apin score --models public --reps 3 --baseline cmdstan
 
 | Path | What it holds |
 |---|---|
-| `autoresearch/` | One directory per lane, the open task list (`task_catalog.json`), the rulings on what is allowed (`RULINGS.md`) and the release panel (`real_gate.json`). |
+| `apin_eval/` | **apin v3 referee & arenas:** contracts, scale-free posterior metrics, `asinh`-MMD, per-run $S(b, r)$ scorer, Core+Frontier panels, `evidence` / `repeated(K)` / `audit` arenas, `gpu-T4` runner, `stanli` peer baseline, and DuoDiscover `yardstick.py`. |
+| `crates/apin-broker/` | Rust hot-loop BridgeStan C ABI broker (`cpu-1` & `cpu-N` `STAN_THREADS=true` Rayon batching) + OS-confined multi-language worker launcher. |
+| `autoresearch/` | One directory per v2 lane, the open task list (`task_catalog.json`), the rulings on what is allowed (`RULINGS.md`) and the release panel (`real_gate.json`). |
 | `harbor/` | The agent benchmark: the four task directories, the base image and the verifier. |
 | `harness/` | The confined workers, the v2 evaluator, the SBC, the C2 invariance gate, the lane loop, the external-sampler runner and the Flywheel client. |
 | `flywheel/` | The website and its API: a Cloudflare Worker with a D1 database. The site is in `flywheel/public/`. |
 | `models/`, `data/` | 21 Stan models, most of them from posteriordb, with their data, reference posteriors and calibrated cost weights. |
 | `examples/v2_controls/` | Control files for the v2 lanes: a biased ULA, a prior-only approximator, Laplace plus importance sampling, a broken C2 kernel, a non-reversible C2 kernel and a C3 transport with a tail defect. |
 | `codex/` | Short cards on sampling techniques, cited by trials. |
-| `docs/` | The v2 architecture, the rebuild plan and the panel calibration report. |
+| `docs/` | The v3 specification ([V3_SPEC.md](docs/V3_SPEC.md)), Slice 1–3 reports, and v2 architecture & panel calibration reports. |
 | `upstream/` | Stan, stan-math, stanc3, CmdStan, BridgeStan, walnutpie and posteriordb, pinned as submodules. |
 | `results/` | Tables and notes from the 2026 campaign that preceded this benchmark. [REPORT.md](REPORT.md) summarises it. |
 | `tests/` | `uv run pytest` runs the fast suite. `-m slow` adds end-to-end model runs. |

@@ -57,7 +57,21 @@ export const LIMITS = {
   chartPoints: 1000,
   chartTitleChars: 140,
   yardstickChars: 120,
+  // v3 arena limits
+  v3RunBodyBytes: 32 * 1024,
+  v3MetricsBytes: 16 * 1024,
+  v3LeaderboardLimitDefault: 50,
+  v3LeaderboardLimitMax: 200,
+  v3OverviewTopPerView: 5,
 } as const;
+
+export const V3_RELEASE_ID = "v3-arena-v1";
+export const V3_ARENAS = ["posterior", "evidence", "repeated", "audit"] as const;
+export const V3_OUTPUT_CONTRACTS = ["distribution", "queries", "evidence", "audit"] as const;
+export const V3_ACCESS_CONTRACTS = ["blackbox", "whitebox", "simulator"] as const;
+export const V3_HARDWARE_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"] as const;
+export const V3_PROVENANCE = ["claimed", "verified"] as const;
+export const V3_WORKLOAD_RE = /^(?:single|repeated\([1-9]\d{0,6}\))$/;
 
 /**
  * A trial moves the frontier when its verified_speedup is at least this many times the bar: 1.0

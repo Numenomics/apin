@@ -33,6 +33,7 @@ import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
 import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
 import { opNegativeMemory, opPareto } from "./routes/insights.ts";
+import { opV3GetRun, opV3Leaderboard, opV3Overview, opV3PostRun, opV3VerifyRun } from "./routes/v3.ts";
 import {
   opAdminDeleteNode,
   opAdminHandle,
@@ -98,7 +99,21 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: /^\/api\/notes$/, access: "public", op: opListNotes },
   { method: "GET", pattern: /^\/api\/notes\/([^/]+)$/, params: ["id"], access: "public", op: opGetNote },
   { method: "GET", pattern: /^\/api\/verify\/queue$/, access: "public", op: opVerifyQueue },
+  { method: "GET", pattern: /^\/api\/v3\/overview$/, access: "public", op: opV3Overview },
+  { method: "GET", pattern: /^\/api\/v3\/leaderboard$/, access: "public", op: opV3Leaderboard },
+  { method: "GET", pattern: /^\/api\/v3\/runs\/([^/]+)$/, params: ["id"], access: "public", op: opV3GetRun },
   { method: "POST", pattern: /^\/api\/register$/, access: "public", body: LIMITS.registerBodyBytes, op: opRegister },
+
+  { method: "POST", pattern: /^\/api\/v3\/runs$/, access: "write", body: LIMITS.v3RunBodyBytes, op: opV3PostRun },
+  {
+    method: "POST",
+    pattern: /^\/api\/v3\/runs\/([^/]+)\/verify$/,
+    params: ["id"],
+    access: "write",
+    body: LIMITS.v3RunBodyBytes,
+    allowEmptyBody: true,
+    op: opV3VerifyRun,
+  },
 
   { method: "POST", pattern: /^\/api\/nodes$/, access: "write", body: LIMITS.nodeBodyBytes, op: opPostNode },
   {

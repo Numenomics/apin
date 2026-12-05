@@ -21,6 +21,7 @@ from . import (
 from .cli_ops import doctor as _doctor_ops
 from .cli_ops import insights as _insights_ops
 from .cli_ops import v2_ops as _v2_ops
+from .cli_ops import v3_ops as _v3_ops
 from .models import ROOT
 
 
@@ -717,6 +718,33 @@ def _main(argv: list[str] | None = None) -> int:
     vin.add_argument("--dim", type=int, default=6)
     vin.add_argument("--json", action="store_true", dest="json_output")
 
+    v3p = sub.add_parser("v3", help="apin v3 universal arena tools: slice0, arenas, yardstick, publish")
+    v3_sub = v3p.add_subparsers(dest="v3_cmd", required=True)
+    v3s0 = v3_sub.add_parser("slice0", help="run the Slice 0 acceptance proof and S(b, r) scorecard")
+    v3s0.add_argument("--no-stan", action="store_true", help="skip the BridgeStan case (fast offline exact-truth proof)")
+    v3s0.add_argument("--runs", type=int, default=6, help="independent runs per case (default: 6)")
+    v3s0.add_argument("--seed", type=int, default=20261201, help="base RNG seed")
+
+    v3ar = v3_sub.add_parser("arenas", help="run Slice 3 evidence, repeated(K), and audit arenas")
+    v3ar.add_argument("--arena", choices=("evidence", "repeated", "audit", "all"), default="all")
+    v3ar.add_argument("--evidence-reps", type=int, default=5, help="replicates per evidence case (default: 5)")
+    v3ar.add_argument("--repeated-eval", type=int, default=40, help="held-out datasets per repeated family (default: 40)")
+    v3ar.add_argument("--audit-clean", type=int, default=150, help="clean null datasets for audit FPR UCB (default: 150)")
+
+    v3yd = v3_sub.add_parser("yardstick", help="compute DuoDiscover noise-filtered Kendall's tau FidelityReport on a JSONL ledger")
+    v3yd.add_argument("--file", type=Path, required=True, help="path to JSONL ledger file")
+    v3yd.add_argument("--min-resolved-pairs", type=int, default=3)
+    v3yd.add_argument("--drift-threshold", type=float, default=0.5)
+    v3yd.add_argument("--noise-multiplier", type=float, default=1.0)
+    v3yd.add_argument("--json", action="store_true", dest="json_output")
+
+    v3pub = v3_sub.add_parser("publish", help="post a v3 run JSON payload to Flywheel POST /api/v3/runs")
+    v3pub.add_argument("--file", type=Path, required=True, help="path to v3 run JSON file")
+    v3pub.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+    v3pub.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
+    v3pub.add_argument("--dry-run", action="store_true", help="validate payload locally without sending HTTP")
+    v3pub.add_argument("--json", action="store_true", dest="json_output")
+
     aes = ar_sub.add_parser("eval-s", help="lane S (systems): an engine patch or the rewind suite")
     aes_sub = aes.add_subparsers(dest="s_part", required=True)
     se = aes_sub.add_parser("engine", help="evaluate an upstream gradient/compiler speed patch")
@@ -830,6 +858,16 @@ def _main(argv: list[str] | None = None) -> int:
             return _run_v2_calibrate(a)
         if a.v2_cmd == "invariance":
             return _run_v2_invariance(a)
+        return 2
+    if a.cmd == "v3":
+        if a.v3_cmd == "slice0":
+            return _v3_ops.cmd_v3_slice0(a)
+        if a.v3_cmd == "arenas":
+            return _v3_ops.cmd_v3_arenas(a, root=ROOT)
+        if a.v3_cmd == "yardstick":
+            return _v3_ops.cmd_v3_yardstick(a)
+        if a.v3_cmd == "publish":
+            return _v3_ops.cmd_v3_publish(a)
         return 2
     if a.cmd == "autoresearch":
         if a.ar_cmd == "brief":

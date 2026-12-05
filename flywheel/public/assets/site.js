@@ -8,6 +8,7 @@
 
   const NAV = [
     { id: "home", href: "/", label: "Overview" },
+    { id: "arenas", href: "/arenas/", label: "Arenas (v3)" },
     { id: "autoresearch", href: "/autoresearch/", label: "Autoresearch" },
     { id: "benchmark", href: "/benchmark/", label: "Benchmark" },
     { id: "lanes", href: "/lanes/", label: "Lanes" },
@@ -398,6 +399,9 @@
       const res = await getJSON("/api/nodes/" + encodeURIComponent(id));
       return { node: fullNode(res.node), parents: res.parents || [], children: res.children || [], notes: res.notes || [] };
     },
+    v3Overview: (params = {}) => getJSON("/api/v3/overview" + query(params)),
+    v3Leaderboard: (params = {}) => getJSON("/api/v3/leaderboard" + query(params)),
+    v3Run: (id) => getJSON("/api/v3/runs/" + encodeURIComponent(id)),
   };
 
   /* Redraw a chart whenever its container changes width, so SVG text keeps its size. */
