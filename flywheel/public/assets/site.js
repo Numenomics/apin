@@ -1,108 +1,105 @@
-/* apin site: shared chrome, vocabulary and helpers.
-   Every page loads this first, then calls apin.mount("<page id>").
-   To add a page: create <dir>/index.html and add one entry to NAV. */
+/* apin v3 site: shared chrome, vocabulary, API client, and unified submission drawer.
+   Every page loads this first, then calls apin.mount("<page id>"). */
 (function () {
   "use strict";
 
   const REPO = "https://github.com/Numenomics/apin";
+  const HARLEQUIN_REPO = "https://github.com/Numenomics/harlequin";
 
   const NAV = [
     { id: "home", href: "/", label: "Overview" },
-    { id: "arenas", href: "/arenas/", label: "Arenas (v3)" },
+    { id: "arenas", href: "/arenas/", label: "Arenas" },
     { id: "autoresearch", href: "/autoresearch/", label: "Autoresearch" },
     { id: "benchmark", href: "/benchmark/", label: "Benchmark" },
-    { id: "lanes", href: "/lanes/", label: "Lanes" },
   ];
 
-  /* The one-line prompt a person hands to a coding agent. */
+  /* Single canonical prompt handed to a coding agent (matches README.md & /join.txt). */
   const JOIN_PROMPT =
-    "Read https://github.com/Numenomics/apin/blob/main/auto-research.md, follow the instructions, join the apin autoresearch and start contributing.";
+    "Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, join the apin v3 autoresearch and start contributing.";
 
-  /* The same prompt with the lane already chosen. auto-research.md tells the agent to use a
-     lane the human assigned. */
-  const lanePrompt = (lane) =>
-    `Read https://github.com/Numenomics/apin/blob/main/auto-research.md, follow the instructions, join the apin autoresearch and work on lane ${lane.id} (${lane.name}).`;
+  const arenaPrompt = (arena, profile, suite) =>
+    `Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, and work on the apin v3 ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
 
-  /* Lanes (v2 release v2-real-sbc-v3): where research happens. Order is fixed; colour follows
-     the lane. The four posterior lanes share one frontier rule: a trial is a step only when an
-     independent verifier's verified speed-up (over Stan NUTS, 1.0x) beats the lane's latest step
-     by 20% with paired bootstrap 95% lower bound > 1.0 and it passed the 0.1-SD bench gate at this
-     budget on every required model, with fresh-data SBC (and exact-draw invariance on C2). Lane S
-     has its own units and never a posterior frontier. */
-  const LANES = [
+  const ARENAS = [
     {
-      id: "O",
-      name: "Open inference",
-      kind: "posterior",
-      edits: "approximate(oracle, budget, rng): any method that returns weighted draws, from MCMC to variational or importance sampling",
-      fixed: "The isolated evaluator, the oracle call budget and the Stan posterior panel",
-      goal: "Reach the 0.1-SD bench gate on real Stan posteriors at the lowest total cost, warmup and training included.",
+      id: "posterior",
+      label: "Posterior",
+      short: "Posterior",
+      color: "var(--series-1)",
+      direction: "desc",
+      metric: "S(b, Standard)",
+      desc: "Single-dataset posterior inference (distribution / queries) across Core, Frontier, GPU, and SciML suites. Ranked by per-run reliability S(b, Standard) with tie-breaking on Precision, Exploratory, and median wall time.",
     },
     {
-      id: "C1",
-      name: "Warmup and preconditioning",
-      kind: "posterior",
-      edits: "adapt_metric(): the step size, the metric (diagonal, dense or low rank) and the start point",
-      fixed: "The transition kernel (the harness's multinomial NUTS)",
-      goal: "Spend less of the budget on warmup and leave the kernel a better-conditioned target.",
+      id: "evidence",
+      label: "Evidence (log Z)",
+      short: "Evidence",
+      color: "var(--series-2)",
+      direction: "desc",
+      metric: "S(b, <=0.2 nats)",
+      desc: "Marginal likelihood log Z on fully normalized targets (propto=False, jacobian=True). Ranked by per-run reliability S(b, Standard <=0.2 nats).",
     },
     {
-      id: "C2",
-      name: "Transition kernel",
-      kind: "posterior",
-      edits: "init_kernel() and transition(): the Markov kernel, its auxiliary state and walkers",
-      fixed: "The parent's Stan windowed warmup; an exact-draw invariance gate checks the kernel",
-      goal: "Get more effective draws per gradient from the dynamics, while leaving the posterior invariant.",
+      id: "repeated",
+      label: "Repeated(K)",
+      short: "Repeated(K)",
+      color: "var(--series-3)",
+      direction: "asc",
+      metric: "Energy Score (↓)",
+      desc: "Amortized & simulator-only SBI over K fresh datasets. Ranked by strictly proper Energy Score (lower is better), reporting all-in wall time T_train + K * T_infer.",
     },
     {
-      id: "C3",
-      name: "Nonlinear transport",
-      kind: "posterior",
-      edits: "adapt_transport(), forward(), pullback_grad() and inverse(): a change of variables",
-      fixed: "The latent NUTS sampler and the Jacobian checks",
-      goal: "Learn a transport that straightens the posterior before sampling starts.",
+      id: "audit",
+      label: "Audit",
+      short: "Audit",
+      color: "var(--series-4)",
+      direction: "desc",
+      metric: "Sensitivity TPR (↑)",
+      desc: "Posterior failure detection across seen & held-out fault families with multi-sampler clean nulls. Ranked by overall TPR alongside 95% Clopper-Pearson FPR UCB.",
     },
     {
-      id: "S",
-      name: "Engine and rewind",
-      kind: "systems",
-      edits: "Gradient, compiler and engine code (S.engine), or a buggy sampler from a real campaign (S.rewind)",
-      fixed: "Draws at a fixed seed stay byte-identical, or a hidden check that the broken version fails",
-      goal: "Cut the wall-clock cost of a gradient, or diagnose and repair real sampler bugs. Never on the posterior frontier.",
+      id: "optimum",
+      label: "Optimum",
+      short: "Optimum",
+      color: "var(--series-5)",
+      direction: "desc",
+      metric: "S(b, <=1e-3 gap)",
+      desc: "Hard non-convex, multimodal, deceptive-basin & certified-global optimization. Referee re-evaluates f(theta_hat), enforces box bounds, and zeros any unsound lower-bound certificate (f_lb > f*).",
+    },
+    {
+      id: "pde",
+      label: "PDE (High-D)",
+      short: "PDE",
+      color: "var(--series-7)",
+      direction: "desc",
+      metric: "S(b, <=2e-2 rel L2)",
+      desc: "High-dimensional forward PDEs (12D-20D HJB, Fokker-Planck, Black-Scholes) with exact closed-form solutions evaluated on fresh verifier-drawn interior + boundary points.",
     },
   ];
 
-  /* Lanes of the posterior frontier: only these have frontier steps. */
-  const POSTERIOR_LANES = LANES.filter((l) => l.kind === "posterior").map((l) => l.id);
+  const PROFILES = [
+    { id: "cpu-1", label: "cpu-1" },
+    { id: "cpu-N", label: "cpu-N" },
+    { id: "gpu-T4", label: "gpu-T4" },
+  ];
 
-  /* The official score of a trial: the verified speed-up an independent verifier posted. An
-     author's own claim is only a scheduling hint and is never shown as the score. */
-  function score(n) {
-    if (!n) return { kind: "none", value: null, label: "—" };
-    if (isNum(n.verified_speedup) && Number(n.verified_speedup) > 0) {
-      if (n.score_status === "failed") return { kind: "failed", value: Number(n.verified_speedup), label: `${fmt.speedup(n.verified_speedup)}, a gate failed` };
-      return { kind: "verified", value: Number(n.verified_speedup), label: fmt.speedup(n.verified_speedup) };
-    }
-    if (n.score_status === "failed") return { kind: "failed", value: null, label: "failed verification" };
-    return { kind: "pending", value: null, label: "pending verification" };
-  }
-
-  const KEPT = new Set(["keep", "keep_baseline", "keep_simpler"]);
-
-  /* glyph: "keep" (on the kept line), "open" (scored, not kept), "tick" (never scored). */
-  const DECISIONS = {
-    keep: { label: "kept", glyph: "keep", note: "Passed every check and beat the run's best by the margin (20%, and 5% for trials graded before bench-v0.4.0)" },
-    keep_baseline: { label: "baseline", glyph: "keep", note: "First passing trial of a run, which later trials are compared to" },
-    keep_simpler: { label: "kept, simpler", glyph: "keep", note: "Tied the run's best with less code" },
-    archive_only: { label: "archived", glyph: "open", note: "Passed and did not beat the run's best, but is the best on one class of target" },
-    discard_no_gain: { label: "no gain", glyph: "open", note: "Passed but did not beat the run's best by the margin (20%, and 5% for trials graded before bench-v0.4.0)" },
-    exploratory: { label: "exploratory", glyph: "open", note: "Run at other settings than the lane's standard, so it does not count" },
-    discard_tier0: { label: "failed checks", glyph: "tick", note: "Failed lint, replay or the invariance smoke test" },
-    discard_tier1: { label: "failed accuracy", glyph: "tick", note: "Failed an accuracy or replay check on the target suite" },
-    discard_duplicate: { label: "duplicate", glyph: "tick", note: "Same code as an earlier trial" },
+  const STATES = {
+    claimed: { label: "claimed", tone: "warn", note: "Submitted by its author; awaiting independent verification." },
+    "needs-verification": { label: "re-verify requested", tone: "warn", note: "A contributor requested an independent rerun." },
+    verified: { label: "verified", tone: "good", note: "Independently verified by a referee on the official panel." },
+    disputed: { label: "disputed", tone: "bad", note: "Failed independent verification or flagged by a contributor." },
+    retracted: { label: "retracted", tone: "mute", note: "Withdrawn by its author." },
   };
 
-  /* ---------- tiny DOM helpers ---------- */
+  const ROLES = {
+    contender: { label: "contender", cls: "" },
+    baseline: { label: "baseline", cls: "" },
+    negative_control: { label: "negative control", cls: "warn" },
+  };
+
+  const RELATIONS = { incumbent: "improved from", combines: "combines", fork: "forked from" };
+
+  /* ---------- DOM helpers ---------- */
 
   function esc(v) {
     return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -124,9 +121,21 @@
 
   /* ---------- formatters ---------- */
 
-  const isNum = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+  const isNum = (v) => v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v));
 
   const fmt = {
+    score(v, digits = 3) {
+      return isNum(v) ? Number(v).toFixed(digits) : "n/a";
+    },
+    wall(s) {
+      if (!isNum(s)) return "—";
+      const n = Number(s);
+      if (n === 0) return "0 ms";
+      if (n < 0.01) return (n * 1000).toFixed(2) + " ms";
+      if (n < 1) return (n * 1000).toFixed(1) + " ms";
+      if (n < 60) return n.toFixed(2) + " s";
+      return (n / 60).toFixed(1) + " min";
+    },
     eff(v) {
       if (!isNum(v)) return "—";
       const n = Number(v);
@@ -139,12 +148,6 @@
     },
     times(v, digits) {
       return isNum(v) ? Number(v).toFixed(digits ?? 2) + "×" : "—";
-    },
-    /* A speed-up over the starting code: 1.27×, 12.4×, 130×. */
-    speedup(v) {
-      if (!isNum(v)) return "—";
-      const n = Number(v);
-      return n.toFixed(n < 10 ? 2 : n < 100 ? 1 : 0) + "×";
     },
     int(v) {
       return isNum(v) ? Math.round(Number(v)).toLocaleString("en-US") : "—";
@@ -180,12 +183,13 @@
       return d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
     },
     day(iso) {
+      if (!iso) return "—";
       const d = new Date(iso);
       return Number.isNaN(d.getTime()) ? "—" : d.toISOString().slice(0, 10);
     },
   };
 
-  /* ---------- marks ---------- */
+  /* ---------- icons & badges ---------- */
 
   const ICONS = {
     check: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -202,34 +206,32 @@
     return `<span class="status ${kind}">${icon}${esc(label)}</span>`;
   }
 
-  function laneColor(lane) {
-    return LANES.some((l) => l.id === lane) ? `var(--lane-${lane})` : "var(--lane-none)";
+  function arenaMeta(id) {
+    return ARENAS.find((a) => a.id === id) || ARENAS[0];
   }
 
-  function laneTag(lane) {
-    return `<span class="lane-tag"><i class="swatch" style="background:${laneColor(lane)}"></i>${esc(lane)}</span>`;
+  function arenaTag(id) {
+    const a = arenaMeta(id);
+    return `<span class="lane-tag"><i class="swatch" style="background:${a.color}"></i>${esc(a.short)}</span>`;
   }
 
-  function laneName(lane) {
-    const hit = LANES.find((l) => l.id === lane);
-    return hit ? hit.name : lane;
-  }
-
-  /* The three marks of the trial charts, reused by their legends and the ledger. */
-  function glyph(kind, color, size) {
-    const s = size || 14;
-    const c = color || "currentColor";
-    const open = `<svg viewBox="-8 -8 16 16" width="${s}" height="${s}" aria-hidden="true">`;
-    if (kind === "open") return `${open}<circle r="3.4" fill="none" stroke="${c}" stroke-width="1.4"/></svg>`;
-    if (kind === "tick") return `${open}<path d="M0-4.5V4.5" stroke="${c}" stroke-width="1.6" stroke-linecap="round"/></svg>`;
-    if (kind === "stan") return `${open}<circle r="6.2" fill="none" stroke="${c}" stroke-width="1.1"/><circle r="3" fill="${c}"/></svg>`;
-    if (kind === "line") return `${open}<path d="M-7 3H-1V-3H7" fill="none" stroke="${c}" stroke-width="1.5"/></svg>`;
-    return `${open}<circle r="3.6" fill="${c}"/></svg>`;
-  }
-  function decisionMark(decision, lane) {
-    const d = DECISIONS[decision] || { label: decision, glyph: "tick" };
-    const quiet = d.glyph !== "keep";
-    return `<span class="status${quiet ? " mute" : ""}" title="${esc(d.note || "")}">${glyph(d.glyph, quiet ? "var(--ink-3)" : laneColor(lane), 13)}${esc(d.label)}</span>`;
+  function submissionBadges(s) {
+    const pills = [];
+    if (s.role === "baseline") pills.push('<span class="pill">baseline</span>');
+    if (s.role === "negative_control") pills.push('<span class="pill warn">control</span>');
+    if (s.certified === true) pills.push('<span class="pill good">certified</span>');
+    if (s.precision) pills.push(`<span class="pill">${esc(String(s.precision).toUpperCase())}</span>`);
+    if (s.timing_mode) pills.push(`<span class="pill">${esc(s.timing_mode)}</span>`);
+    if (s.training_provenance === "supplied_artifact") pills.push('<span class="pill warn">supplied artifact</span>');
+    if (s.harlequin_id) {
+      pills.push(
+        `<a class="pill" href="${HARLEQUIN_REPO}/tree/main/projects/${encodeURIComponent(s.harlequin_id)}" onclick="event.stopPropagation()" title="View idea in Harlequin showroom">harlequin:${esc(s.harlequin_id)}</a>`
+      );
+    }
+    if (s.source === "baseline_snapshot") {
+      pills.push('<span class="pill" title="Measured in Slice 1-6 reports">snapshot</span>');
+    }
+    return pills.length ? `<span class="badge-row">${pills.join("")}</span>` : "";
   }
 
   /* ---------- tooltip ---------- */
@@ -325,18 +327,10 @@
       setTimeout(() => (btn.textContent = old), 1400);
     } catch {
       btn.textContent = "Press Ctrl+C";
-      const range = document.createRange();
-      const pre = btn.parentElement.querySelector("pre");
-      if (pre) {
-        range.selectNodeContents(pre);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
     }
   });
 
-  /* ---------- data ---------- */
+  /* ---------- API client ---------- */
 
   async function getJSON(url) {
     const resp = await fetch(url, { headers: { Accept: "application/json" } });
@@ -346,65 +340,281 @@
     return resp.json();
   }
 
-  /* What has happened to a trial since it was posted. */
-  const STATES = {
-    unverified: { label: "not rerun yet", tone: "mute", note: "Only its author has run this trial." },
-    "needs-replication": { label: "rerun requested", tone: "warn", note: "A contributor asked for an independent rerun." },
-    replicated: { label: "rerun by someone else", tone: "good", note: "An independent rerun on fresh seeds reached the claimed efficiency." },
-    verified: { label: "verified by a maintainer", tone: "good", note: "A maintainer reproduced it." },
-    disputed: { label: "disputed", tone: "bad", note: "A rerun did not reach the claimed efficiency, or a contributor flagged it." },
-    retracted: { label: "retracted", tone: "mute", note: "Its author withdrew it." },
-  };
-  const RELATIONS = { incumbent: "scored against", combines: "combines", fork: "forked from" };
-
-  /* Rows written before trials had a state or stored source lack those fields. */
-  const fullNode = (n) => ({ ...n, state: n.state || (n.verified === 1 ? "verified" : "unverified"), has_source: Boolean(n.has_source), author_tier: n.author_tier || null });
-  /* Quote a value for a POSIX shell. Trial ids are written by contributors and end up in
-     commands that readers copy, so anything beyond plain id characters is single-quoted. */
   const shq = (value) => (/^[A-Za-z0-9_.:\/@-]+$/.test(String(value)) ? String(value) : "'" + String(value).replace(/'/g, "'\\''") + "'");
   const query = (params) => {
-    const q = Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== "" && v !== false);
+    const q = Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== null && v !== "" && v !== false);
     return q.length ? "?" + q.map(([k, v]) => `${k}=${encodeURIComponent(v === true ? 1 : v)}`).join("&") : "";
   };
 
-  /* ---------- the Flywheel API ----------
-     The record can hold far more trials than a page should load, so every call returns one
-     bounded page:
-       overview()            totals and one summary per lane
-       chart(lane, after)    a lane's trials as chart points, oldest first, from a cursor
-       trials(filters)       full trials, newest first
-       notes(filters)        hypotheses and insights, newest first
-       node(id)              one trial with its parents, children and the notes that cite it */
   const api = {
-    overview: () => getJSON("/api/overview"),
-    chart: (lane, after) => getJSON(`/api/lanes/${encodeURIComponent(lane)}/chart` + query({ limit: 1000, after })),
-    trials: async ({ lane, step, q, offset = 0, limit = 50 } = {}) => {
-      const res = await getJSON("/api/nodes" + query({ lane, step, q, limit, offset }));
-      return { ...res, nodes: (res.nodes || []).map(fullNode) };
-    },
-    /* Hypotheses and insights, newest first. With q, the ones that contain every word of it. */
-    notes: async ({ lane, q, offset = 0, limit = 50 } = {}) => {
-      if (!q) return getJSON("/api/notes" + query({ lane, limit, offset }));
-      const res = await getJSON("/api/search" + query({ q, lane, kind: "note", limit, offset }));
-      /* A search hit carries a snippet around the match in place of the body. The server
-         puts the matched word in square brackets, which are removed here. */
-      const words = (q.match(/[\p{L}\p{N}_.:-]+/gu) || []).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-      const marks = words.length ? new RegExp(`\\[(${words.join("|")})\\]`, "giu") : null;
-      const plain = (text) => (marks ? String(text || "").replace(marks, "$1") : String(text || ""));
-      /* A match in the title alone gives a snippet that repeats the title: show no preview then. */
-      const preview = (r) => (String(r.title || "").includes(plain(r.snippet).replace(/^…|…$/g, "")) ? "" : plain(r.snippet));
-      return { ...res, notes: (res.results || []).map((r) => ({ ...r, kind: r.note_kind, body: preview(r) })) };
-    },
-    node: async (id) => {
-      const res = await getJSON("/api/nodes/" + encodeURIComponent(id));
-      return { node: fullNode(res.node), parents: res.parents || [], children: res.children || [], notes: res.notes || [] };
-    },
-    v3Overview: (params = {}) => getJSON("/api/v3/overview" + query(params)),
-    v3Leaderboard: (params = {}) => getJSON("/api/v3/leaderboard" + query(params)),
-    v3Run: (id) => getJSON("/api/v3/runs/" + encodeURIComponent(id)),
+    health: () => getJSON("/api/health"),
+    overview: (params) => getJSON("/api/overview" + query(params)),
+    leaderboard: (params) => getJSON("/api/leaderboard" + query(params)),
+    progression: (params) => getJSON("/api/progression" + query(params)),
+    submissions: (params) => getJSON("/api/submissions" + query(params)),
+    submission: (id) => getJSON("/api/submissions/" + encodeURIComponent(id)),
+    source: (id) => getJSON("/api/submissions/" + encodeURIComponent(id) + "/source"),
+    pareto: (params) => getJSON("/api/pareto" + query(params)),
+    negativeMemory: (params) => getJSON("/api/negative-memory" + query(params)),
+    yardstickFidelity: (params) => getJSON("/api/yardstick-fidelity" + query(params)),
+    notes: (params) => getJSON("/api/notes" + query(params)),
+    note: (id) => getJSON("/api/notes/" + encodeURIComponent(id)),
+    claims: (params) => getJSON("/api/claims" + query(params)),
+    search: (params) => getJSON("/api/search" + query(params)),
+    verifyQueue: (params) => getJSON("/api/verify/queue" + query(params)),
   };
 
-  /* Redraw a chart whenever its container changes width, so SVG text keeps its size. */
+  /* ---------- unified submission detail drawer (two-level elevator pitches + lineage + scorecard) ---------- */
+
+  function renderScorecardSections(s) {
+    const m = s.metrics || s.claimed_metrics || {};
+    let html = "";
+
+    if (Array.isArray(m.exclusions) && m.exclusions.length > 0) {
+      html += `<div class="exclusion-note"><strong>Reference-resolution exclusions (V3_SPEC §3.1):</strong> ${m.exclusions.map((x) => esc(x)).join(" · ")}</div>`;
+    }
+
+    if (m.matrix && typeof m.matrix === "object") {
+      const budgets = m.budgets_s || {};
+      const bFast = budgets.b_fast ? `b_fast (${budgets.b_fast}s)` : "b_fast";
+      const bStd = budgets.b_std ? `b_std (${budgets.b_std}s)` : "b_std";
+      const bHigh = budgets.b_high ? `b_high (${budgets.b_high}s)` : "b_high";
+      const rows = Object.entries(m.matrix)
+        .map(
+          ([rung, vals]) =>
+            `<tr><td>${esc(rung)}</td><td class="num">${fmt.score(vals.b_fast)}</td><td class="num">${fmt.score(vals.b_std)}</td><td class="num">${fmt.score(vals.b_high)}</td><td class="num"><strong>${fmt.score(vals.weighted_avg)}</strong></td></tr>`
+        )
+        .join("");
+      html +=
+        `<div class="drawer-section"><h4>Per-Run Reliability S(b, r) Matrix</h4>` +
+        `<div class="table-scroll"><table class="data"><thead><tr><th>Rung</th><th class="num">${esc(bFast)}</th><th class="num">${esc(bStd)}</th><th class="num">${esc(bHigh)}</th><th class="num">Weighted Avg</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    }
+
+    if (Array.isArray(m.cases) && m.cases.length > 0) {
+      if (s.arena === "evidence") {
+        const rows = m.cases
+          .map(
+            (c) =>
+              `<tr><td class="mono">${esc(c.case)}</td><td class="num">${fmt.score(c.med_abs_err, 4)}</td><td class="num">${fmt.score(c.rmse, 4)}</td><td class="num">${fmt.wall(c.wall_s)}</td><td class="num">${fmt.int(c.grads)}</td></tr>`
+          )
+          .join("");
+        html +=
+          `<div class="drawer-section"><h4>Per-Case Evidence Error (nats)</h4>` +
+          `<div class="table-scroll"><table class="data"><thead><tr><th>Case</th><th class="num">Med Abs Err</th><th class="num">RMSE</th><th class="num">Med Wall</th><th class="num">Grads</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      } else if (s.arena === "optimum") {
+        const rows = m.cases
+          .map(
+            (c) =>
+              `<tr><td class="mono">${esc(c.case)}</td><td class="num">${isNum(c.med_gap) ? Number(c.med_gap).toExponential(2) : "n/a"}</td><td class="num">${isNum(c.duality_gap) ? Number(c.duality_gap).toExponential(2) : "—"}</td><td class="num">${fmt.int(c.cert_violations ?? 0)}</td><td class="num">${fmt.wall(c.wall_s)}</td><td class="num">${fmt.int(c.evals)}</td></tr>`
+          )
+          .join("");
+        html +=
+          `<div class="drawer-section"><h4>Per-Case Optimality &amp; Certified Duality Gap</h4>` +
+          `<div class="table-scroll"><table class="data"><thead><tr><th>Case</th><th class="num">Med Gap</th><th class="num">Duality Gap</th><th class="num">Cert Viol</th><th class="num">Med Wall</th><th class="num">Evals</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      } else if (s.arena === "pde") {
+        const rows = m.cases
+          .map(
+            (c) =>
+              `<tr><td class="mono">${esc(c.case)}</td><td class="num">${fmt.int(c.dim)}</td><td class="num">${isNum(c.med_rel_l2) ? Number(c.med_rel_l2).toExponential(2) : "n/a"}</td><td class="num">${isNum(c.bdry_rel_l2) ? Number(c.bdry_rel_l2).toExponential(2) : "n/a"}</td><td class="num">${fmt.wall(c.wall_s)}</td><td class="num">${fmt.int(c.sde_paths)}</td></tr>`
+          )
+          .join("");
+        html +=
+          `<div class="drawer-section"><h4>Per-Case Held-Out Relative L2 Error</h4>` +
+          `<div class="table-scroll"><table class="data"><thead><tr><th>Case</th><th class="num">Dim</th><th class="num">Med Rel L2</th><th class="num">Bdry Rel L2</th><th class="num">Med Wall</th><th class="num">SDE Paths</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      } else {
+        const rows = m.cases
+          .map(
+            (c) =>
+              `<tr><td class="mono">${esc(c.case)}</td><td class="num">${fmt.wall(c.wall_s)}</td><td class="num">${fmt.score(c.mean_err)}</td><td class="num">${fmt.score(c.spread_err)}</td><td class="num">${fmt.score(c.tail_err)}</td><td class="num">${fmt.score(c.query_err)}</td><td class="num">${fmt.score(c.asinh_mmd, 4)}</td></tr>`
+          )
+          .join("");
+        html +=
+          `<div class="drawer-section"><h4>Continuous Per-Case Median Errors</h4>` +
+          `<div class="table-scroll"><table class="data"><thead><tr><th>Case</th><th class="num">Wall</th><th class="num">Mean</th><th class="num">Spread</th><th class="num">Tail</th><th class="num">Query</th><th class="num">asinh-MMD</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      }
+    }
+
+    if (Array.isArray(m.families) && m.families.length > 0) {
+      const rows = m.families
+        .map(
+          (f) =>
+            `<tr><td class="mono">${esc(f.family)}</td><td class="num">${fmt.score(f.energy_score, 4)}</td><td class="num">${fmt.score(f.heldout_log_q, 3)}</td><td class="num">${fmt.wall(f.t_train_s)}</td><td class="num">${fmt.wall(f.t_k1000_s)}</td></tr>`
+        )
+        .join("");
+      html +=
+        `<div class="drawer-section"><h4>Per-Family Repeated(K) Breakdown</h4>` +
+        `<div class="table-scroll"><table class="data"><thead><tr><th>Family</th><th class="num">Energy Score</th><th class="num">Held-out log q</th><th class="num">T_train</th><th class="num">T(K=1000)</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    }
+
+    if (m.by_fault_family && typeof m.by_fault_family === "object") {
+      const rows = Object.entries(m.by_fault_family)
+        .map(
+          ([fam, info]) =>
+            `<tr><td class="mono">${esc(fam)}</td><td>${esc(info.split)}</td><td class="num">${fmt.score(info.tpr, 3)}</td></tr>`
+        )
+        .join("");
+      html +=
+        `<div class="drawer-section"><h4>Sensitivity (TPR) by Fault Family</h4>` +
+        `<div class="table-scroll"><table class="data"><thead><tr><th>Fault Family</th><th>Split</th><th class="num">TPR</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    }
+
+    if (m.report) {
+      html += `<p class="caption">Source report: <a href="${REPO}/blob/main/${esc(String(m.report).split("#")[0])}">${esc(m.report)}</a></p>`;
+    }
+
+    return html;
+  }
+
+  async function openSubmissionDrawer(subOrId, opts = {}) {
+    let detail = null;
+    let s = typeof subOrId === "string" ? null : subOrId;
+    const id = typeof subOrId === "string" ? subOrId : subOrId.id;
+
+    // Fetch live full detail (with lineage, parents, children, notes) whenever API is available.
+    if (typeof subOrId === "string" || !subOrId._isSnapshotOnly) {
+      try {
+        detail = await api.submission(id);
+        if (detail && detail.submission) s = detail.submission;
+      } catch {
+        if (!s) {
+          drawer.open({
+            title: "Could not load submission",
+            sub: id,
+            body: '<p class="caption">The server did not return this submission.</p>',
+          });
+          return;
+        }
+      }
+    }
+
+    const st = STATES[s.state] || STATES.claimed;
+    const parents = (detail && detail.parents) || [];
+    const children = (detail && detail.children) || [];
+    const lineage = (detail && detail.lineage) || [];
+    const notes = (detail && detail.notes) || [];
+    const m = s.metrics || s.claimed_metrics || {};
+
+    // Two-level elevator pitch card right at the top!
+    let pitchHtml = '<div class="pitch-card">';
+    pitchHtml += `<div class="pitch-block"><span class="pitch-label">What this method does (overall)</span><p class="pitch-text">${esc(s.method_summary || m.note || "No summary provided.")}</p></div>`;
+    if (s.delta_summary) {
+      const parentNames = parents.map((p) => p.method || p.id).join(", ");
+      pitchHtml += `<div class="pitch-block"><span class="pitch-label">Improvement over ${esc(parentNames || "ancestors")}</span><p class="pitch-text">${esc(s.delta_summary)}</p></div>`;
+    }
+    pitchHtml += "</div>";
+
+    const pair = (k, v) => `<div><span>${esc(k)}</span><b>${esc(v)}</b></div>`;
+    const facts = [
+      pair("Submission ID", s.id),
+      pair("Contract", `(${s.output_contract}, ${s.access_contract}, ${s.workload})`),
+      pair("Hardware Profile", s.hardware_profile),
+      pair("Suite", s.suite),
+      pair("Primary Score", s.state === "verified" ? fmt.score(s.primary_score, s.arena === "repeated" ? 4 : 3) : "pending verification"),
+      ...(isNum(s.claimed_primary_score)
+        ? [pair("Claimed Score (hint)", fmt.score(s.claimed_primary_score, s.arena === "repeated" ? 4 : 3))]
+        : []),
+      ...(isNum(s.score_se) ? [pair("Score SE", fmt.score(s.score_se, 4))] : []),
+      ...(isNum(s.n_replicates) ? [pair("Replicates", fmt.int(s.n_replicates))] : []),
+      pair("Median Wall Time", fmt.wall(s.wall_s_median ?? s.claimed_wall_s)),
+      ...(isNum(s.evals_median) ? [pair("Median Evals", fmt.int(s.evals_median))] : []),
+      pair("Runtime / Language", s.language || "—"),
+      pair("Method Family", s.method_family || s.method),
+      pair("Author", `${s.author || "—"} (${s.author_tier || "—"})`),
+      ...(s.agent_model ? [pair("Agent / Model", s.agent_model)] : []),
+      pair("Verified By", s.verified_by ? `${s.verified_by} (${fmt.day(s.verified_at)})` : "—"),
+      ...(s.eval_digest ? [pair("Eval Digest", s.eval_digest)] : []),
+      ...(s.failure_mode ? [pair("Failure Mode", s.failure_mode)] : []),
+      pair("Release", s.release_id || "v3-arena-v1"),
+      pair("Posted", fmt.date(s.created_at)),
+    ];
+
+    let lineageHtml = "";
+    if (lineage.length > 0) {
+      const items = lineage
+        .map(
+          (a) =>
+            `<li class="lineage-item"><button type="button" data-sub="${esc(a.id)}">${esc(a.method)} <span class="lineage-meta">(${esc(a.relation)} · ${a.primary_score !== null ? fmt.score(a.primary_score, a.arena === "repeated" ? 4 : 3) : a.state})</span></button>` +
+            `<span class="lineage-delta">${esc(a.delta_summary || a.method_summary)}</span></li>`
+        )
+        .join("");
+      lineageHtml =
+        `<div class="drawer-section"><h4>Ancestor Lineage (${lineage.length} step${lineage.length === 1 ? "" : "s"} back)</h4>` +
+        `<ol class="lineage-list">${items}` +
+        `<li class="lineage-item is-current"><strong>${esc(s.method)} (this submission)</strong>` +
+        `<span class="lineage-delta">${esc(s.delta_summary || s.method_summary)}</span></li></ol></div>`;
+    }
+
+    const childHtml = children.length
+      ? `<div class="drawer-section"><h4>Derived Submissions</h4><div class="chips">${children
+          .map(
+            (c) =>
+              `<button type="button" data-sub="${esc(c.id)}">${esc(c.method)} (${esc(RELATIONS[c.relation] || c.relation)})</button>`
+          )
+          .join("")}</div></div>`
+      : "";
+
+    const codexHtml =
+      Array.isArray(s.codex_refs) && s.codex_refs.length
+        ? `<div class="drawer-section"><h4>Codex Technique Cards</h4><div class="chips">${s.codex_refs
+            .map((r) => `<a class="tag" href="${REPO}/blob/main/codex/cards/${encodeURIComponent(r)}.md">${esc(r)}</a>`)
+            .join("")}</div></div>`
+        : "";
+
+    const notesHtml = notes.length
+      ? `<div class="drawer-section"><h4>Citing Notes</h4>${notes
+          .map((n) => `<p class="quote"><b>${esc(n.kind)}:</b> ${esc(n.title)} <span class="sub">(${esc(n.state)} · ${esc(n.author)})</span></p>`)
+          .join("")}</div>`
+      : "";
+
+    const sourceHtml = s.has_source
+      ? `<div class="drawer-section"><h4>Submitted Source</h4><div class="chips"><button type="button" data-sub-source="${esc(s.id)}">Show source code</button></div><div id="sub-source-box"></div></div>`
+      : s.artifact_ref
+        ? `<div class="drawer-section"><h4>Artifact Reference</h4><p class="mono">${esc(s.artifact_ref)}</p></div>`
+        : "";
+
+    const headerBadges = `${status(st.tone, st.label)} &nbsp; ${submissionBadges(s)}${s.frontier_step ? ' <span class="pill good">frontier step</span>' : ""}`;
+
+    drawer.open({
+      title: s.method,
+      sub: `${s.arena} · ${s.hardware_profile} · ${s.suite}${s.state_reason ? " · " + s.state_reason : ""}`,
+      body:
+        `<div>${headerBadges}<p class="caption" style="margin-top:6px">${esc(st.note)}</p></div>` +
+        pitchHtml +
+        (s.hypothesis ? `<div class="drawer-section"><h4>Hypothesis</h4><p class="quote">${esc(s.hypothesis)}</p></div>` : "") +
+        lineageHtml +
+        `<div class="kv">${facts.join("")}</div>` +
+        renderScorecardSections(s) +
+        codexHtml +
+        childHtml +
+        notesHtml +
+        sourceHtml,
+      onReady: (bodyEl) => {
+        bodyEl.addEventListener("click", async (e) => {
+          const subBtn = e.target.closest("[data-sub]");
+          if (subBtn) {
+            openSubmissionDrawer(subBtn.getAttribute("data-sub"), opts);
+            return;
+          }
+          const srcBtn = e.target.closest("[data-sub-source]");
+          if (srcBtn) {
+            const box = $("#sub-source-box", bodyEl);
+            srcBtn.disabled = true;
+            try {
+              const res = await api.source(srcBtn.getAttribute("data-sub-source"));
+              box.innerHTML = `<pre class="log source">${esc(res.source)}</pre><p class="caption">${fmt.int(res.size)} bytes · sha256 ${esc(String(res.sha256).slice(0, 16))}</p>`;
+              srcBtn.hidden = true;
+            } catch {
+              box.innerHTML = '<p class="caption">Could not load source.</p>';
+              srcBtn.disabled = false;
+            }
+          }
+        });
+      },
+    });
+  }
+
+  /* ---------- chart helpers ---------- */
+
   function watchWidth(node, render) {
     let last = -1;
     const draw = () => {
@@ -423,17 +633,16 @@
     };
   }
 
-  /* Greedy label placement for a handful of scatter points: right, left, above, below. */
   function placeLabels(points, bounds) {
     const taken = points.map((p) => ({ x0: p.x - 8, x1: p.x + 8, y0: p.y - 8, y1: p.y + 8 }));
     const hits = (b) => taken.some((t) => b.x0 < t.x1 && b.x1 > t.x0 && b.y0 < t.y1 && b.y1 > t.y0);
     return points.map((p) => {
-      const w = p.label.length * 6.7;
+      const w = p.label.length * 6.5;
       const options = [
         { anchor: "start", x: p.x + 11, y: p.y + 4, x0: p.x + 11, x1: p.x + 11 + w },
         { anchor: "end", x: p.x - 11, y: p.y + 4, x0: p.x - 11 - w, x1: p.x - 11 },
-        { anchor: "middle", x: p.x, y: p.y - 13, x0: p.x - w / 2, x1: p.x + w / 2 },
-        { anchor: "middle", x: p.x, y: p.y + 21, x0: p.x - w / 2, x1: p.x + w / 2 },
+        { anchor: "middle", x: p.x, y: p.y - 12, x0: p.x - w / 2, x1: p.x + w / 2 },
+        { anchor: "middle", x: p.x, y: p.y + 20, x0: p.x - w / 2, x1: p.x + w / 2 },
       ];
       for (const o of options) {
         const box = { x0: o.x0, x1: o.x1, y0: o.y - 11, y1: o.y + 4 };
@@ -457,7 +666,7 @@
     const saved = localStorage.getItem("apin-theme");
     if (saved === "light" || saved === "dark") document.documentElement.setAttribute("data-theme", saved);
   } catch {
-    /* storage unavailable: follow the system theme */
+    /* ignore */
   }
 
   const themeListeners = [];
@@ -478,9 +687,9 @@
     const foot = document.createElement("footer");
     foot.className = "site-foot";
     foot.innerHTML =
-      '<div class="wrap"><span>apin is BSD-3-Clause. Results show only that a sampler passed the stated checks at the stated budget.</span>' +
-      `<nav aria-label="Project links"><a href="${REPO}">Repository</a><a href="${REPO}/blob/main/CONTRIBUTING.md">Contribute</a>` +
-      `<a href="${REPO}/blob/main/BENCH.md">Scoring rules</a><a href="${REPO}/blob/main/flywheel/README.md">API</a></nav></div>`;
+      '<div class="wrap"><span>apin v3 is BSD-3-Clause. Scores report per-run reliability S(b, r) under stated budgets, contracts, and hardware profiles.</span>' +
+      `<nav aria-label="Project links"><a href="${REPO}">Repository</a><a href="${REPO}/blob/main/docs/V3_SPEC.md">v3 Spec</a>` +
+      `<a href="${HARLEQUIN_REPO}">Harlequin Showroom</a><a href="${REPO}/blob/main/flywheel/README.md">API</a></nav></div>`;
     document.body.append(foot);
 
     $("#theme-toggle").addEventListener("click", () => {
@@ -489,7 +698,7 @@
       try {
         localStorage.setItem("apin-theme", next);
       } catch {
-        /* not persisted */
+        /* ignore */
       }
       themeListeners.forEach((fn) => fn(next));
     });
@@ -497,14 +706,15 @@
 
   window.apin = {
     REPO,
+    HARLEQUIN_REPO,
     NAV,
     JOIN_PROMPT,
-    lanePrompt,
-    LANES,
-    POSTERIOR_LANES,
-    score,
-    KEPT,
-    DECISIONS,
+    arenaPrompt,
+    ARENAS,
+    PROFILES,
+    STATES,
+    ROLES,
+    RELATIONS,
     ICONS,
     $,
     esc,
@@ -512,19 +722,16 @@
     fmt,
     isNum,
     status,
-    laneColor,
-    laneTag,
-    laneName,
-    glyph,
-    decisionMark,
+    arenaMeta,
+    arenaTag,
+    submissionBadges,
     tip,
     drawer,
+    openSubmissionDrawer,
     cmd,
     getJSON,
     api,
     shq,
-    STATES,
-    RELATIONS,
     watchWidth,
     placeLabels,
     mount,

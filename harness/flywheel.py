@@ -638,8 +638,8 @@ def verify_claim(
     token: str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
-    """Lease the next queued trial (never your own). The response's ``lease.lease_token`` posts the result."""
-    payload: dict[str, Any] = {}
+    """Legacy v2 lease helper (marked api_version='v2' so Flywheel v3 refuses it cleanly without stranding a lease)."""
+    payload: dict[str, Any] = {"api_version": "v2"}
     if lane:
         payload["lane"] = lane
     if node_id:
@@ -890,3 +890,151 @@ def post_trial_row(
         if exc.status is not None and 400 <= exc.status < 500:
             print(f"Flywheel did not accept trial {payload.get('id')}: {exc}", file=sys.stderr)
         return None
+
+
+# ---------------------------------------------------------------------------
+# apin v3 unified Flywheel API (/api/submissions, /api/leaderboard, /api/verify, etc.)
+# ---------------------------------------------------------------------------
+
+
+def get_health(*, url: str | None = None, timeout: float = 5.0) -> dict[str, Any] | None:
+    """Fetch Flywheel v3 health metadata (`/api/health`)."""
+    return _request_json("GET", "/api/health", url=read_url(url), token="", timeout=timeout)
+
+
+def get_v3_overview(
+    *,
+    arena: str | None = None,
+    profile: str | None = None,
+    provenance: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch bounded v3 overview totals and top verified leaders per (arena, profile, suite)."""
+    qs = _qs({"arena": arena, "profile": profile, "provenance": provenance})
+    return _request_json("GET", f"/api/overview{qs}", url=read_url(url), token="", timeout=timeout)
+
+
+def get_leaderboard(
+    *,
+    arena: str | None = None,
+    profile: str | None = None,
+    suite: str | None = None,
+    access_contract: str | None = None,
+    output_contract: str | None = None,
+    workload: str | None = None,
+    role: str | None = None,
+    certified: bool | None = None,
+    harlequin_id: str | None = None,
+    provenance: str | None = None,
+    latest_per_family: bool | None = None,
+    limit: int = 50,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch strictly unpooled per-(arena, hardware_profile, suite) leaderboard."""
+    qs = _qs({
+        "arena": arena,
+        "profile": profile,
+        "suite": suite,
+        "access_contract": access_contract,
+        "output_contract": output_contract,
+        "workload": workload,
+        "role": role,
+        "certified": "1" if certified is True else ("0" if certified is False else None),
+        "harlequin_id": harlequin_id,
+        "provenance": provenance,
+        "latest_per_family": "1" if latest_per_family else None,
+        "limit": int(limit),
+    })
+    return _request_json("GET", f"/api/leaderboard{qs}", url=read_url(url), token="", timeout=timeout)
+
+
+def get_submission(submission_id: str, *, url: str | None = None, timeout: float = 10.0) -> dict[str, Any] | None:
+    """Fetch one v3 submission with parents, children, ancestor lineage, citing notes, and verification status."""
+    return _request_json("GET", f"/api/submissions/{_q(submission_id)}", url=read_url(url), token="", timeout=timeout)
+
+
+def get_submission_source(submission_id: str, *, url: str | None = None, timeout: float = 20.0) -> dict[str, Any] | None:
+    """Fetch content-addressed submission source with SHA-256."""
+    return _request_json("GET", f"/api/submissions/{_q(submission_id)}/source", url=read_url(url), token="", timeout=timeout)
+
+
+def post_submission(
+    payload: dict[str, Any],
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any] | None:
+    """Post a v3 submission (with `method_summary`, optional `delta_summary`, `source`, `parent_ids`)."""
+    return _request_json("POST", "/api/submissions", payload, url=url, token=token, timeout=timeout)
+
+
+def set_submission_state(
+    submission_id: str,
+    state: str,
+    reason: str | None = None,
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Retract own submission or flag another's as needs-verification/disputed."""
+    body: dict[str, Any] = {"state": state}
+    if reason:
+        body["reason"] = reason
+    return _request_json("POST", f"/api/submissions/{_q(submission_id)}/state", body, url=url, token=token, timeout=timeout)
+
+
+def verify_v3_claim(
+    *,
+    arena: str | None = None,
+    profile: str | None = None,
+    suite: str | None = None,
+    submission_id: str | None = None,
+    ttl_minutes: int | None = None,
+    url: str | None = None,
+    token: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Atomically lease the next queued v3 submission for independent verification."""
+    body: dict[str, Any] = {}
+    for k, v in (
+        ("arena", arena),
+        ("profile", profile),
+        ("suite", suite),
+        ("submission_id", submission_id),
+        ("ttl_minutes", ttl_minutes),
+    ):
+        if v is not None:
+            body[k] = v
+    return _request_json("POST", "/api/verify/claim", body, url=url, token=token, timeout=timeout)
+
+
+def verify_v3_result(
+    submission_id: str,
+    lease_token: str,
+    passed: bool,
+    *,
+    url: str | None = None,
+    token: str | None = None,
+    timeout: float = 15.0,
+    **verdict: Any,
+) -> dict[str, Any] | None:
+    """Post an independent verification verdict (`passed=True` -> verified; `passed=False` -> disputed)."""
+    body: dict[str, Any] = {"lease_token": lease_token, "passed": bool(passed), **verdict}
+    return _request_json("POST", f"/api/verify/{_q(submission_id)}/result", body, url=url, token=token, timeout=timeout)
+
+
+def get_yardstick_fidelity(
+    *,
+    arena: str | None = None,
+    profile: str | None = None,
+    suite: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch DuoDiscover noise-filtered Kendall's tau comparing claimed vs verified scores."""
+    qs = _qs({"arena": arena, "profile": profile, "suite": suite})
+    return _request_json("GET", f"/api/yardstick-fidelity{qs}", url=read_url(url), token="", timeout=timeout)

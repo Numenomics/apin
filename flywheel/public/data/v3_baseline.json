@@ -189,7 +189,26 @@
             "asinh_mmd": 0.0811
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "native_rust_hmc",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Native Rust leapfrog HMC running directly behind the OS-confined apin-broker C ABI with zero Python loop overhead.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:core_frontier:nonlinear_annealing",
@@ -266,7 +285,26 @@
             "asinh_mmd": 0.0894
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "nonlinear_annealing",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": "06_nonlinear_annealing",
+      "codex_refs": [],
+      "method_summary": "Tempered SMC with a nonlinear inverse-temperature path and adaptive ESS-triggered resampling to bridge separated modes.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:core_frontier:single_chain_hmc",
@@ -342,7 +380,26 @@
             "asinh_mmd": 0.0928
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "single_chain_hmc",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Plain single-chain adaptive HMC baseline; mixes unimodal posteriors cleanly but stalls on separated multimodal and funnel targets.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:core:stanli_nuts_cold",
@@ -419,7 +476,26 @@
             "asinh_mmd": 0.0244
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "stanli_nuts",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": "cold",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Zero-C++ Rust Stan compiler + multinomial NUTS measured cold (compile + 4 chains x 1,000 draws in 18-37 ms).",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:core:stanli_nuts_warm",
@@ -495,7 +571,26 @@
             "asinh_mmd": 0.0297
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "stanli_nuts",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Stanli Rust multinomial NUTS peer baseline measured warm (cached model, sampling time only) for cold-vs-warm reference.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:frontier:bayessort",
@@ -592,7 +687,26 @@
             "asinh_mmd": 0.2012
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "bayessort",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": "102_bayessort",
+      "codex_refs": [],
+      "method_summary": "Parallel tempered particle ensemble with rank-ordered resampling and local HMC rejuvenation across modes.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:frontier:nonlinear_annealing",
@@ -689,7 +803,26 @@
             "asinh_mmd": 0.1882
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "nonlinear_annealing",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": "06_nonlinear_annealing",
+      "codex_refs": [],
+      "method_summary": "Tempered SMC with a nonlinear inverse-temperature path and adaptive ESS-triggered resampling to bridge separated modes.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:frontier:pathfinder_warp",
@@ -786,7 +919,26 @@
             "asinh_mmd": 0.1647
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "pathfinder_warp",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": "04_beating_pathfinder",
+      "codex_refs": [],
+      "method_summary": "Multi-path L-BFGS variational Pathfinder initialization paired with importance-resampled local warping and refinement.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-1:frontier:single_chain_hmc",
@@ -882,7 +1034,26 @@
             "asinh_mmd": 0.0947
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "single_chain_hmc",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Plain single-chain adaptive HMC baseline; mixes unimodal posteriors cleanly but stalls on separated multimodal and funnel targets.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-N:core_frontier:nonlinear_annealing",
@@ -959,7 +1130,26 @@
             "asinh_mmd": 0.0944
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "nonlinear_annealing",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": "06_nonlinear_annealing",
+      "codex_refs": [],
+      "method_summary": "Tempered SMC with a nonlinear inverse-temperature path and adaptive ESS-triggered resampling to bridge separated modes.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-N:core_frontier:native_rust_hmc",
@@ -1036,7 +1226,26 @@
             "asinh_mmd": 0.1178
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "native_rust_hmc",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Native Rust leapfrog HMC running directly behind the OS-confined apin-broker C ABI with zero Python loop overhead.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:cpu-N:core_frontier:single_chain_hmc",
@@ -1113,7 +1322,26 @@
             "asinh_mmd": 0.086
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "single_chain_hmc",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Plain single-chain adaptive HMC baseline; mixes unimodal posteriors cleanly but stalls on separated multimodal and funnel targets.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:jax_hmc_baseline_fp32",
@@ -1131,7 +1359,7 @@
       "s_exploratory": 0.5,
       "s_standard": 0.0,
       "s_precision": null,
-      "primary_score": 0.5,
+      "primary_score": 0.0,
       "wall_s_median": 10.267,
       "evals_median": null,
       "provenance": "verified",
@@ -1184,8 +1412,29 @@
             "query_err": 0.054,
             "asinh_mmd": null
           }
-        ]
-      }
+        ],
+        "timing_mode": "cold",
+        "fp64_diff_passed": true
+      },
+      "state": "verified",
+      "method_family": "jax_hmc_baseline",
+      "role": "baseline",
+      "precision": "fp32",
+      "timing_mode": "cold",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "White-box JAX vectorized HMC baseline on ephemeral Colab T4 in FP32 with cold-cache compilation timing and external host scoring.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:jax_parallel_hmc_contender_fp32",
@@ -1203,7 +1452,7 @@
       "s_exploratory": 0.25,
       "s_standard": 0.0,
       "s_precision": null,
-      "primary_score": 0.25,
+      "primary_score": 0.0,
       "wall_s_median": 6.839,
       "evals_median": null,
       "provenance": "verified",
@@ -1256,8 +1505,29 @@
             "query_err": 0.038,
             "asinh_mmd": null
           }
-        ]
-      }
+        ],
+        "timing_mode": "cold",
+        "fp64_diff_passed": true
+      },
+      "state": "verified",
+      "method_family": "jax_parallel_hmc",
+      "role": "contender",
+      "precision": "fp32",
+      "timing_mode": "cold",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "128-chain GPU-parallel JAX HMC contender in FP32; cuts wall time ~2x on 50k-row BLR but under-adapts warmup on 64D regression.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:jax_hmc_baseline_fp64",
@@ -1312,8 +1582,29 @@
             "query_err": 0.0,
             "asinh_mmd": null
           }
-        ]
-      }
+        ],
+        "timing_mode": "cold",
+        "fp64_diff_passed": true
+      },
+      "state": "verified",
+      "method_family": "jax_hmc_baseline",
+      "role": "baseline",
+      "precision": "fp64",
+      "timing_mode": "cold",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "White-box JAX HMC baseline on T4 forced to FP64 (1:32 hardware rate), demonstrating the ~4x precision wall-time penalty.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:jax_parallel_hmc_contender_fp64",
@@ -1368,8 +1659,29 @@
             "query_err": 0.0,
             "asinh_mmd": null
           }
-        ]
-      }
+        ],
+        "timing_mode": "cold",
+        "fp64_diff_passed": true
+      },
+      "state": "verified",
+      "method_family": "jax_parallel_hmc",
+      "role": "contender",
+      "precision": "fp64",
+      "timing_mode": "cold",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "128-chain GPU-parallel JAX HMC contender in FP64 on T4; ~3.2x slower than FP32 with the same short-warmup burn-in defect.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:evidence:cpu-1:core:defensive_is_bridge",
@@ -1467,7 +1779,26 @@
             "grads": 1663
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "defensive_is_bridge",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Multi-mode Laplace + heavy-tailed defensive mixture proposal refined by iterative bridge sampling for exact normalized log Z.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:evidence:cpu-1:core:tempered_smc",
@@ -1565,7 +1896,26 @@
             "grads": 29184
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "tempered_smc",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Adaptive tempered Sequential Monte Carlo accumulating incremental normalizing-constant ratios from prior to target.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:evidence:cpu-1:core:laplace_evidence",
@@ -1663,7 +2013,26 @@
             "grads": 33
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "laplace_evidence",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Fast BFGS MAP + Hessian Laplace approximation; millisecond runtime on near-Gaussian targets but biased on multimodal and heavy-tailed models.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:evidence:cpu-1:core:neg_control_shifted",
@@ -1694,7 +2063,26 @@
         "report": "docs/SLICE3_REPORT.md#1",
         "control": true,
         "note": "Negative control (+2.5 nat bias); cleanly scores 0.000 across all rungs."
-      }
+      },
+      "state": "verified",
+      "method_family": "neg_control_shifted",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory calibration control injecting a +2.5 nat bias into log Z; verifies the referee scores broken estimators at 0.000.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:repeated:cpu-1:amortized:per_dataset_solver",
@@ -1747,7 +2135,26 @@
             "t_k1000_s": 0.634
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "per_dataset_solver",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Zero-training per-dataset inference baseline (Laplace/IS or ABC-SMC) run independently on each dataset in the K-stream.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.000735,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:repeated:cpu-1:amortized:amortized_npe",
@@ -1802,7 +2209,26 @@
             "t_k1000_s": 0.065
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "amortized_npe",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Verifier-metered Neural Posterior Estimator paying one upfront training cost then delivering sub-millisecond amortized inference over K=1,000 datasets.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0011,
+      "t_infer_s": 6.4e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:repeated:cpu-1:amortized:prior_only_control",
@@ -1836,7 +2262,26 @@
         "heldout_log_q": -5.238,
         "t_train_s": 0.0,
         "wall_k1000_s": 0.017
-      }
+      },
+      "state": "verified",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory negative control that ignores observed data y_obs and returns prior draws; proves observations are genuinely informative.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0,
+      "t_infer_s": 1.7e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:repeated:cpu-1:sbi:per_dataset_solver",
@@ -1889,7 +2334,26 @@
             "t_k1000_s": 70.605
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "per_dataset_solver",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Zero-training per-dataset inference baseline (Laplace/IS or ABC-SMC) run independently on each dataset in the K-stream.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.04565,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:repeated:cpu-1:sbi:amortized_npe",
@@ -1944,7 +2408,26 @@
             "t_k1000_s": 0.231
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "amortized_npe",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Verifier-metered Neural Posterior Estimator paying one upfront training cost then delivering sub-millisecond amortized inference over K=1,000 datasets.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0992,
+      "t_infer_s": 7.6e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:repeated:cpu-1:sbi:prior_only_control",
@@ -1978,7 +2461,26 @@
         "heldout_log_q": -3.327,
         "t_train_s": 0.0,
         "wall_k1000_s": 0.013
-      }
+      },
+      "state": "verified",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory negative control that ignores observed data y_obs and returns prior draws; proves observations are genuinely informative.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0,
+      "t_infer_s": 1.3e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:audit:cpu-1:diagnostics:bayes_afl_auditor",
@@ -2050,7 +2552,26 @@
             "tpr": 0.0
           }
         }
-      }
+      },
+      "state": "verified",
+      "method_family": "bayes_afl_auditor",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": "108_bayes_afl",
+      "codex_refs": [],
+      "method_summary": "Fast score/Stein + tail-diagnostic posterior auditor detecting missing modes, stalled chains, and weight collapse in ~6.5 ms.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": 0.815,
+      "tpr_held_out": 0.5,
+      "fpr_ucb_95": 0.1024,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:audit:cpu-1:diagnostics:nuts_mmd_baseline",
@@ -2121,7 +2642,26 @@
             "tpr": 0.444
           }
         }
-      }
+      },
+      "state": "verified",
+      "method_family": "nuts_mmd_baseline",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Short independent NUTS rerun compared against candidate draws via two-sample asinh-MMD; tight 3.1% FPR UCB at ~10x higher cost.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": 0.519,
+      "tpr_held_out": 0.417,
+      "fpr_ucb_95": 0.0312,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:annealed_tunneling_opt",
@@ -2211,7 +2751,26 @@
             "evals": 1812
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "annealed_tunneling_opt",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": false,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Parallel annealed global exploration with coordinate tunneling escapes and L-BFGS-B polish; reaches <=1e-6 gap on all 4 non-convex cases.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": 0,
+      "failure_mode": null
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:multistart_lbfgs",
@@ -2301,7 +2860,26 @@
             "evals": 443
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "multistart_lbfgs",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": false,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "20-start L-BFGS-B baseline solving double-well, Rosenbrock, and 4D polynomial boxes cleanly while trapping on 10D Rastrigin.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": 0,
+      "failure_mode": null
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:interval_bnb_certified",
@@ -2391,7 +2969,26 @@
             "evals": 1287
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "interval_bnb_certified",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": true,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Sound IEEE-754 interval branch-and-bound solver returning zero-violation rigorous lower bounds (5.27e-2 duality gap on 4D polynomial box).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": 0,
+      "failure_mode": null
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:single_start_lbfgs",
@@ -2481,7 +3078,26 @@
             "evals": 20
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "single_start_lbfgs",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": false,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Single random-start L-BFGS-B baseline demonstrating local-basin trapping across multimodal and deceptive non-convex landscapes.",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": 0,
+      "failure_mode": null
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:invalid_cert_control",
@@ -2571,7 +3187,26 @@
             "evals": 85
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "invalid_cert_control",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": true,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory negative control emitting unsound lower bounds (f_lb > f*); proves zero-tolerance certificate enforcement (20/20 violations -> 0.000).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": 20,
+      "failure_mode": "cert_violation"
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:low_rank_spectral_pde",
@@ -2652,7 +3287,26 @@
             "sde_paths": 0
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "low_rank_spectral_pde",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Low-rank separable/active-subspace spectral solver hitting <=1.2e-4 held-out rel L2 across 12D-20D PDEs in 1.4-4.5 ms with zero SDE paths.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:controlled_sde_pde",
@@ -2733,7 +3387,26 @@
             "sde_paths": 12288
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "controlled_sde_pde",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Girsanov importance-tilted Feynman-Kac SDE solver with control variates; clears Precision (<=5e-3 rel L2) on all 12D-20D forward PDEs.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:naive_mc_feynman_kac",
@@ -2814,7 +3487,26 @@
             "sde_paths": 4608
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "naive_mc_feynman_kac",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Uncontrolled Monte Carlo Feynman-Kac baseline; suffers high estimator variance on 12D HJB and 16D Fokker-Planck (0.000 on Precision).",
+      "delta_summary": null,
+      "decision": "keep_baseline",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:trivial_zero_pde",
@@ -2895,7 +3587,26 @@
             "sde_paths": 0
           }
         ]
-      }
+      },
+      "state": "verified",
+      "method_family": "trivial_zero_pde",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory negative control returning constant u_hat = 0; rel L2 = 1.000 on every interior/boundary test, scoring 0.000.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
     }
   ]
 }

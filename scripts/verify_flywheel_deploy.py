@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Post-deploy canary for the apin Flywheel Worker.
+"""Post-deploy canary for the apin Flywheel v3 Worker.
 
-Verifies that a live Flywheel deployment is NOT suffering from migration/deploy drift:
-  1. `/api/health` advertises the v2 release of `autoresearch/real_gate.json`: `real_gate` (the
-     `id`), `real_gate_required` (`len(required)`), `verifier_owned_scoring == true` and
-     `v2_lanes == ["O", "C1", "C2", "C3", "S"]` (the `lanes` of the release).
-  2. `/api/frontier` advertises the same `real_gate` and only posterior lanes, and each posterior
-     lane's chart (`/api/lanes/<lane>/chart`, which reads the columns of migration 0007) answers
-     with the release yardstick, even on an empty database.
-  3. Every node returned in `/api/frontier` carries an independent verifier's passing v2 verdict:
-     `verified_speedup > 0`, `real_gate == id`, every required model passed (counts and the exact
-     `real_models_passed` list), `sbc_passed`, and `invariance_passed` on C2.
-  4. `/join.txt` is reachable and contains the prompt-injection trust boundary.
+Verifies that a live Flywheel v3 deployment is healthy and uncorrupted:
+  1. `/api/health` advertises `api_version == "v3"`, `release_id == "v3-arena-v1"`,
+     `verifier_owned_scoring == true`, all 6 arenas, and all 3 hardware profiles.
+  2. `/api/overview` and `/api/leaderboard?provenance=verified` return valid unpooled views
+     and zero unverified/claimed entries leak into verified leaderboards.
+  3. Every verified submission carries a non-empty `method_summary` elevator pitch and
+     obeys arena score invariants (`primary_score == s_standard` on runged arenas;
+     zero score when `cert_violations > 0` on `optimum`).
+  4. `/api/yardstick-fidelity` answers cleanly.
+  5. `/join.txt` is reachable and contains the prompt-injection trust boundary.
 
 Usage:
     uv run python scripts/verify_flywheel_deploy.py
@@ -24,28 +23,19 @@ import argparse
 import json
 import subprocess
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from harness import real_gate  # noqa: E402
+EXPECTED_RELEASE = "v3-arena-v1"
+EXPECTED_ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"]
+EXPECTED_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"]
+RUNGED_ARENAS = {"posterior", "evidence", "optimum", "pde"}
 
 
 def _fetch_text(url: str) -> str:
     return subprocess.check_output(["curl", "-fsSL", "--max-time", "15", url], text=True)
 
 
-def check_deployment(base_url: str, *, gate: dict | None = None, fetcher=_fetch_text) -> tuple[bool, list[str]]:
-    """Return `(ok, problems)` for a live Flywheel base URL."""
-    gate = gate or real_gate.load()
-    want_id = gate["id"]
-    want_req = len(gate["required"])
-    want_models = sorted(gate["required"])
-    want_lanes = list(gate.get("lanes") or ["O", "C1", "C2", "C3", "S"])
-    want_algo = set(gate.get("algo_lanes") or ["O", "C1", "C2", "C3"])
-    want_yardstick = gate.get("yardstick") or want_id
+def check_deployment(base_url: str, *, fetcher=_fetch_text) -> tuple[bool, list[str]]:
+    """Return `(ok, problems)` for a live Flywheel v3 base URL."""
     base = base_url.rstrip("/")
     problems: list[str] = []
 
@@ -56,61 +46,57 @@ def check_deployment(base_url: str, *, gate: dict | None = None, fetcher=_fetch_
 
     if not health.get("ok"):
         problems.append(f"/api/health returned ok={health.get('ok')!r}")
-    if health.get("real_gate") != want_id:
-        problems.append(
-            f"/api/health real_gate={health.get('real_gate')!r}, expected {want_id!r} "
-            "(Worker deploy or migration 0007..0009_release_v2_real_sbc_v3.sql is stale)"
-        )
-    if health.get("real_gate_required") != want_req:
-        problems.append(f"/api/health real_gate_required={health.get('real_gate_required')!r}, expected {want_req}")
+    if health.get("api_version") != "v3":
+        problems.append(f"/api/health api_version={health.get('api_version')!r}, expected 'v3'")
+    if health.get("release_id") != EXPECTED_RELEASE:
+        problems.append(f"/api/health release_id={health.get('release_id')!r}, expected {EXPECTED_RELEASE!r}")
     if health.get("verifier_owned_scoring") is not True:
-        problems.append(f"/api/health verifier_owned_scoring={health.get('verifier_owned_scoring')!r}, expected True "
-                        "(the Worker still takes the score from authors)")
-    if health.get("v2_lanes") != want_lanes:
-        problems.append(f"/api/health v2_lanes={health.get('v2_lanes')!r}, expected {want_lanes!r}")
+        problems.append(f"/api/health verifier_owned_scoring={health.get('verifier_owned_scoring')!r}, expected True")
+    if health.get("arenas") != EXPECTED_ARENAS:
+        problems.append(f"/api/health arenas={health.get('arenas')!r}, expected {EXPECTED_ARENAS!r}")
+    if health.get("hardware_profiles") != EXPECTED_PROFILES:
+        problems.append(f"/api/health hardware_profiles={health.get('hardware_profiles')!r}, expected {EXPECTED_PROFILES!r}")
 
     try:
-        fr = json.loads(fetcher(f"{base}/api/frontier"))
+        lb = json.loads(fetcher(f"{base}/api/leaderboard?provenance=verified"))
     except Exception as exc:
-        problems.append(f"/api/frontier failed: {exc}")
-        return False, problems
+        problems.append(f"/api/leaderboard failed: {exc}")
+        lb = {}
 
-    if fr.get("real_gate") != want_id:
-        problems.append(f"/api/frontier real_gate={fr.get('real_gate')!r}, expected {want_id!r}")
+    groups = lb.get("groups") or []
+    if not groups:
+        problems.append("/api/leaderboard?provenance=verified returned zero groups (empty or unseeded D1 database)")
 
-    for lane, node in sorted((fr.get("frontier") or {}).items()):
-        if not isinstance(node, dict):
-            continue
-        nid = node.get("id", "?")
-        why = []
-        if lane not in want_algo:
-            why.append("not a posterior lane")
-        vs = node.get("verified_speedup")
-        if not isinstance(vs, (int, float)) or isinstance(vs, bool) or not vs > 0:
-            why.append(f"verified_speedup={vs!r}")
-        if node.get("real_gate") != want_id or node.get("real_stan_passed") != want_req or node.get("real_stan_total") != want_req:
-            why.append(f"real_gate={node.get('real_gate')!r}, passed={node.get('real_stan_passed')}/{node.get('real_stan_total')}")
-        if sorted(node.get("real_models_passed") or []) != want_models:
-            why.append(f"real_models_passed={node.get('real_models_passed')!r}")
-        if node.get("sbc_passed") not in (1, True) and gate.get("sbc_required", True):
-            why.append(f"sbc_passed={node.get('sbc_passed')!r}")
-        if lane == "C2" and node.get("invariance_passed") not in (1, True) and gate.get("c2_invariance_required", True):
-            why.append(f"invariance_passed={node.get('invariance_passed')!r}")
-        if why:
-            problems.append(f"ungated frontier node in lane {lane}: {nid} ({'; '.join(why)})")
+    seen_arenas: set[str] = set()
+    for grp in groups:
+        arena = grp.get("arena")
+        all_rows = list(grp.get("submissions") or []) + list(grp.get("negative_controls") or [])
+        for sub in all_rows:
+            sid = sub.get("id", "?")
+            if sub.get("state") != "verified":
+                problems.append(f"unverified submission leaked into verified leaderboard: {sid} (state={sub.get('state')!r})")
+            elif arena:
+                seen_arenas.add(str(arena))
+            if not (sub.get("method_summary") or "").strip():
+                problems.append(f"verified submission missing method_summary: {sid}")
+            ps = sub.get("primary_score")
+            if arena in RUNGED_ARENAS:
+                s_std = sub.get("s_standard")
+                if ps is None or s_std is None or abs(float(ps) - float(s_std)) > 1e-9:
+                    problems.append(f"score mismatch on {sid}: primary_score={ps!r} != s_standard={s_std!r}")
+            if arena == "optimum" and (sub.get("cert_violations") or 0) > 0 and (ps or 0) > 0:
+                problems.append(f"unsound certificate scored > 0 on {sid}")
 
-    # A route that reads the columns of migration 0007 and the release yardstick it stores: a
-    # Worker deployed without the migration answers health and an empty frontier, but not this.
-    for lane in sorted(want_algo):
-        try:
-            chart = json.loads(fetcher(f"{base}/api/lanes/{lane}/chart?limit=1"))
-        except Exception as exc:
-            problems.append(f"/api/lanes/{lane}/chart failed: {exc} (migration 0007_v2_lanes.sql missing?)")
-            continue
-        if chart.get("yardstick") != want_yardstick or chart.get("posterior_frontier") is not True:
-            problems.append(f"/api/lanes/{lane}/chart yardstick={chart.get('yardstick')!r}, "
-                            f"posterior_frontier={chart.get('posterior_frontier')!r}; expected {want_yardstick!r}, True "
-                            "(migration 0007..0009_release_v2_real_sbc_v3.sql missing, or its lane_stats seed lost)")
+    missing_arenas = [a for a in EXPECTED_ARENAS if a not in seen_arenas]
+    if groups and missing_arenas:
+        problems.append(f"/api/leaderboard missing verified coverage for arenas: {missing_arenas}")
+
+    try:
+        fid = json.loads(fetcher(f"{base}/api/yardstick-fidelity"))
+        if "overall" not in fid:
+            problems.append("/api/yardstick-fidelity missing 'overall' report")
+    except Exception as exc:
+        problems.append(f"/api/yardstick-fidelity failed: {exc}")
 
     try:
         jt = fetcher(f"{base}/join.txt")
@@ -128,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     ok, problems = check_deployment(a.url)
     if ok:
-        print(f"OK: {a.url} serves the v2 release of local real_gate.json and has zero ungated frontier entries.")
+        print(f"OK: {a.url} serves apin Flywheel v3 ({EXPECTED_RELEASE}) cleanly.")
         return 0
     print(f"DEPLOY DRIFT DETECTED on {a.url}:", file=sys.stderr)
     for p in problems:

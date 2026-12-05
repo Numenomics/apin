@@ -1,101 +1,119 @@
-// Authentication, role resolution and per-token rate limiting.
+// Bearer token authentication and fixed-window rate limiting.
 
 import type { ApiKeyRow, AuthPrincipal, D1DatabaseLike, Env, Outcome, Role } from "./types.ts";
 import { LIMITS } from "./config.ts";
-import { envLimit, out, sha256Hex, timingSafeEqual, toBool, utcDay } from "./utils.ts";
+import { envLimit, out, sha256Hex, timingSafeEqual, utcDay } from "./utils.ts";
 
-// ---------------------------------------------------------------------------
-// Auth, rate limits and request bodies
-// ---------------------------------------------------------------------------
-
-export function roleOf(raw: string): Role {
-  if (raw === "admin") return "admin";
-  if (raw === "provisional") return "provisional";
-  return "contributor";
+export function bearerToken(request: Request): string | null {
+  const header = request.headers.get("Authorization") ?? "";
+  if (!header.toLowerCase().startsWith("bearer ")) return null;
+  const token = header.slice(7).trim();
+  return token.length > 0 ? token : null;
 }
 
 export async function authenticate(request: Request, env: Env): Promise<AuthPrincipal | null> {
-  const configuredKey = env.FLYWHEEL_API_KEY?.trim();
-  const authHeader = request.headers.get("Authorization") ?? "";
-  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const rootKey = env.FLYWHEEL_API_KEY?.trim();
+  const token = bearerToken(request);
 
-  if (configuredKey && token.length > 0 && timingSafeEqual(token, configuredKey)) {
-    return { role: "admin", keyId: "root-admin", handle: "admin", hourlyLimit: Number.POSITIVE_INFINITY };
-  }
-
-  if (token.length > 0) {
-    const keyHash = await sha256Hex(token);
-    const row = await env.DB.prepare(
-      "SELECT id, handle, role, hourly_limit FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL LIMIT 1"
-    )
-      .bind(keyHash)
-      .first<ApiKeyRow>();
-    if (row) {
-      const role = roleOf(row.role);
-      const limit = Number.isFinite(Number(row.hourly_limit)) && Number(row.hourly_limit) > 0
-        ? Math.trunc(Number(row.hourly_limit))
-        : 120;
-      return {
-        role,
-        keyId: row.id,
-        handle: row.handle,
-        hourlyLimit: role === "admin" ? Number.POSITIVE_INFINITY : limit,
-      };
+  if (!token) {
+    if (!rootKey && env.FLYWHEEL_DEV_OPEN_ADMIN === "1") {
+      return { role: "admin", keyId: "local-dev", handle: "local-dev", hourlyLimit: 10_000 };
     }
+    return null;
   }
 
-  // Fail closed: without FLYWHEEL_API_KEY nobody is maintainer, unless local development
-  // opts in explicitly with FLYWHEEL_DEV_OPEN_ADMIN=1 (never set it on a deployed Worker).
-  if (!configuredKey && toBool(String(env.FLYWHEEL_DEV_OPEN_ADMIN ?? "").trim().toLowerCase())) {
-    return { role: "admin", keyId: "local-dev", handle: "admin", hourlyLimit: Number.POSITIVE_INFINITY };
+  if (rootKey && timingSafeEqual(token, rootKey)) {
+    return { role: "admin", keyId: "root", handle: "maintainer", hourlyLimit: 10_000 };
   }
-  return null;
+
+  const hash = await sha256Hex(token);
+  const row = await env.DB
+    .prepare("SELECT * FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL")
+    .bind(hash)
+    .first<ApiKeyRow>();
+  if (!row) return null;
+
+  const role: Role =
+    row.role === "admin" ? "admin" : row.role === "provisional" ? "provisional" : "contributor";
+  return {
+    role,
+    keyId: row.id,
+    handle: row.handle,
+    hourlyLimit: Math.max(1, Number(row.hourly_limit) || LIMITS.invitedHourlyWrites),
+  };
 }
 
 export async function bumpCounter(db: D1DatabaseLike, key: string, bucket: string): Promise<number> {
-  const row = await db
+  await db
     .prepare(
-      "INSERT INTO rate_limits (key_id, bucket, count) VALUES (?, ?, 1) ON CONFLICT(key_id, bucket) DO UPDATE SET count = count + 1 RETURNING count"
+      `INSERT INTO rate_limits (key_id, bucket, count) VALUES (?, ?, 1)
+       ON CONFLICT(key_id, bucket) DO UPDATE SET count = count + 1`
     )
     .bind(key, bucket)
+    .run();
+  const row = await db
+    .prepare("SELECT count FROM rate_limits WHERE key_id = ? AND bucket = ?")
+    .bind(key, bucket)
     .first<{ count: number }>();
-  return Number(row?.count ?? 1);
+  return Number(row?.count ?? 0);
 }
 
-/** Consumes one write from the token's hourly bucket and, for provisional tokens, its daily bucket. */
 export async function consumeWrite(env: Env, principal: AuthPrincipal): Promise<Outcome | null> {
-  if (principal.role === "admin" || !Number.isFinite(principal.hourlyLimit)) return null;
-  const hourBucket = new Date().toISOString().slice(0, 13); // UTC hour YYYY-MM-DDTHH
+  if (principal.role === "admin") return null;
+  const now = new Date();
+  const hourBucket = now.toISOString().slice(0, 13);
   const hourly = await bumpCounter(env.DB, principal.keyId, hourBucket);
   if (hourly > principal.hourlyLimit) {
-    return out(429, { error: "rate_limit_exceeded", scope: "hourly", limit: principal.hourlyLimit, count: hourly });
+    return out(429, {
+      error: "rate_limited",
+      scope: "hourly",
+      limit: principal.hourlyLimit,
+      retry_after: "next UTC hour",
+    });
   }
   if (principal.role === "provisional") {
     const dailyLimit = envLimit(env.FLYWHEEL_PROVISIONAL_DAILY_WRITES, LIMITS.provisionalDailyWrites);
     const daily = await bumpCounter(env.DB, `day:${principal.keyId}`, utcDay());
     if (daily > dailyLimit) {
-      return out(429, { error: "rate_limit_exceeded", scope: "daily", limit: dailyLimit, count: daily });
+      return out(429, {
+        error: "rate_limited",
+        scope: "daily",
+        limit: dailyLimit,
+        retry_after: "tomorrow (UTC)",
+      });
     }
   }
   return null;
 }
 
-/**
- * New-trial budget for provisional tokens: per token and across all provisional tokens.
- * Every trial is read by /api/dag, so this bounds how fast open registration can grow it.
- */
-export async function consumeProvisionalTrial(env: Env, principal: AuthPrincipal): Promise<Outcome | null> {
+export async function consumeProvisionalSubmission(env: Env, principal: AuthPrincipal): Promise<Outcome | null> {
+  if (principal.role !== "provisional") return null;
   const day = utcDay();
-  const perToken = envLimit(env.FLYWHEEL_PROVISIONAL_TRIALS_PER_DAY, LIMITS.provisionalTrialsPerDay);
-  const mine = await bumpCounter(env.DB, `trials:${principal.keyId}`, day);
-  if (mine > perToken) {
-    return out(429, { error: "rate_limit_exceeded", scope: "provisional_trials_daily", limit: perToken, count: mine });
+  const perKeyLimit = envLimit(
+    env.FLYWHEEL_PROVISIONAL_SUBMISSIONS_PER_DAY,
+    LIMITS.provisionalSubmissionsPerDay
+  );
+  const perKey = await bumpCounter(env.DB, `sub-day:${principal.keyId}`, day);
+  if (perKey > perKeyLimit) {
+    return out(429, {
+      error: "rate_limited",
+      scope: "provisional_submissions_daily",
+      limit: perKeyLimit,
+      retry_after: "tomorrow (UTC)",
+    });
   }
-  const globalCap = envLimit(env.FLYWHEEL_PROVISIONAL_TRIALS_PER_DAY_GLOBAL, LIMITS.provisionalTrialsPerDayGlobal);
-  const all = await bumpCounter(env.DB, "trials:provisional", day);
-  if (all > globalCap) {
-    return out(429, { error: "rate_limit_exceeded", scope: "provisional_trials_global_daily", limit: globalCap });
+  const globalLimit = envLimit(
+    env.FLYWHEEL_PROVISIONAL_SUBMISSIONS_PER_DAY_GLOBAL,
+    LIMITS.provisionalSubmissionsPerDayGlobal
+  );
+  const globalCount = await bumpCounter(env.DB, "sub-day-global", day);
+  if (globalCount > globalLimit) {
+    return out(429, {
+      error: "rate_limited",
+      scope: "provisional_submissions_global_daily",
+      limit: globalLimit,
+      retry_after: "tomorrow (UTC)",
+    });
   }
   return null;
 }
-

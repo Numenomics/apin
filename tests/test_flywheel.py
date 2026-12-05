@@ -15,9 +15,9 @@ from harness import flywheel
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def _load_seed_module():
+def _load_seed_v3_module():
     spec = importlib.util.spec_from_file_location(
-        "seed_from_apin", REPO_ROOT / "flywheel" / "seed_from_apin.py"
+        "seed_v3", REPO_ROOT / "flywheel" / "seed_v3.py"
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
@@ -212,187 +212,96 @@ def test_sync_ledger_links_incumbent_lineage(monkeypatch: pytest.MonkeyPatch, tm
     assert posted_nodes[2]["long_horizon_eff"] == 0.0006
 
 
-def test_seed_from_apin_generates_valid_sql(tmp_path: Path) -> None:
-    seed_mod = _load_seed_module()
+def test_seed_v3_generates_idempotent_sql_matching_schema(tmp_path: Path) -> None:
+    seed_mod = _load_seed_v3_module()
+    baseline_path = REPO_ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    out_sql = tmp_path / "seed.sql"
 
-    # Build a synthetic mini-repo
-    run_dir = tmp_path / "autoresearch" / "lanes" / "A1" / "runs" / "glm53_a1_1h"
-    run_dir.mkdir(parents=True)
-    ledger_rows = [
-        {
-            "trial_id": "T0001",
-            "timestamp": "2026-11-21T12:00:00+00:00",
-            "lane": "A1",
-            "candidate_sha": "sha_base",
-            "dim": 6,
-            "hypothesis": "Baseline A1",
-            "codex_refs": ["fisher-low-rank"],
-            "soft_min_eff": 0.0004,
-            "ratio_vs_incumbent": 1.0,
-            "overhead_ratio": 3.5,
-            "b2_max": 0.1,
-            "decision": "keep_baseline",
-        },
-        {
-            "trial_id": "T0002",
-            "timestamp": "2026-11-21T12:05:00+00:00",
-            "lane": "A1",
-            "candidate_sha": "sha_keep",
-            "dims": [6, 20],
-            "hypothesis": "Improved A1 with 'quoted' note",
-            "codex_refs": ["fisher-low-rank"],
-            "soft_min_eff": 0.0011,
-            "speedup": 1.27,
-            "yardstick": "A1:judge-1:r8",
-            "ratio_vs_incumbent": 2.75,
-            "overhead_ratio": 5.1,
-            "b2_max": 0.12,
-            "decision": "keep",
-        },
-        {
-            "trial_id": "T0003",
-            "timestamp": "2026-11-21T12:10:00+00:00",
-            "lane": "A1",
-            "candidate_sha": "sha_arch",
-            "dim": 16,
-            "hypothesis": "Archive check",
-            "soft_min_eff": 0.0009,
-            "ratio_vs_incumbent": 0.82,
-            "decision": "archive_only",
-        },
-    ]
-    (run_dir / "ledger.jsonl").write_text(
-        "\n".join(json.dumps(r) for r in ledger_rows) + "\n", encoding="utf-8"
-    )
+    rc = seed_mod.main(["--input", str(baseline_path), "--out", str(out_sql)])
+    assert rc == 0
+    sql = out_sql.read_text(encoding="utf-8")
+    assert "ON CONFLICT(id) DO UPDATE" in sql
+    assert "INSERT OR REPLACE" not in sql
 
-    scores_dir = tmp_path / "scores" / "multilane_1h_all"
-    scores_dir.mkdir(parents=True)
-    (scores_dir / "per_model.csv").write_text(
-        "label,model,status,reason,calibration,calibration_p,ess_per_cost,ess_per_eval,ess_per_s,cost_to_gate,overhead_ratio\n"
-        "a1_glm53_1h,blr,right,,0.9,1.0,0.02,0.04,400,1000,5.1\n"
-        "a1_glm53_1h,gp_regr,right,,0.8,0.9,0.04,0.08,700,800,4.9\n"
-        "a1_glm53_1h,eight_schools_centered,unproven,R-hat,nan,nan,nan,nan,nan,nan,6.0\n",
-        encoding="utf-8",
-    )
-
-    out_dir = tmp_path / "flywheel"
-    summary = seed_mod.generate_seed_artifacts(tmp_path, out_dir)
-    assert summary["nodes"] == 3
-    assert summary["edges"] == 2
-    assert summary["lanes"] == ["A1"]
-    # The site reads the live API only: no offline snapshot is written any more.
-    assert sorted(p.name for p in out_dir.iterdir()) == ["seed.sql"]
-
-    # Verify generated seed.sql executes cleanly against flywheel/schema.sql + migrations in sqlite3
     schema_sql = (REPO_ROOT / "flywheel" / "schema.sql").read_text(encoding="utf-8")
-    seed_sql = (out_dir / "seed.sql").read_text(encoding="utf-8")
     conn = sqlite3.connect(":memory:")
     conn.executescript(schema_sql)
-    for mig in sorted((REPO_ROOT / "flywheel" / "migrations").glob("*.sql")):
-        conn.executescript(mig.read_text(encoding="utf-8"))
-    conn.executescript(seed_sql)
-    # A trial disputed on the live Flywheel stays disputed when the seed is re-applied.
-    conn.execute("UPDATE nodes SET state = 'disputed' WHERE id = 'A1:glm53_a1_1h:T0003'")
-    # Re-run to verify idempotency
-    conn.executescript(seed_sql)
-    count = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-    assert count == 3
-    verified_row = conn.execute(
-        "SELECT id, real_stan_passed, real_stan_total, verified FROM nodes WHERE verified = 1"
-    ).fetchone()
-    assert verified_row == ("A1:glm53_a1_1h:T0002", 2, 3, 1)
-    states = dict(conn.execute("SELECT id, state FROM nodes").fetchall())
-    assert states["A1:glm53_a1_1h:T0002"] == "verified"
-    assert states["A1:glm53_a1_1h:T0003"] == "disputed"
-    assert conn.execute("SELECT COUNT(*) FROM node_parents").fetchone()[0] == 2
-    # Re-applying the seed upserts in place, so the trigger-kept run counters stay exact.
-    assert conn.execute("SELECT lane, run_id, trials, kept, archived FROM run_stats").fetchall() == [
-        ("A1", "glm53_a1_1h", 3, 2, 1)
-    ]
-    # seed.sql ends with migration 0007's backfill. The ledger's speed-up is only the author's claim
-    # (claimed_speedup), lane A1 is retired in v2 and its yardstick is not the release's, and the
-    # seeded real-Stan score carries no gate id: no frontier step anywhere.
-    flags = conn.execute(
-        "SELECT id, yardstick IS NOT NULL, frontier_step, claimed_speedup, verified_speedup FROM nodes ORDER BY id"
-    ).fetchall()
-    assert flags == [
-        ("A1:glm53_a1_1h:T0001", 0, 0, None, None),
-        ("A1:glm53_a1_1h:T0002", 1, 0, 1.27, None),
-        ("A1:glm53_a1_1h:T0003", 0, 0, None, None),
-    ]
-    assert conn.execute("SELECT real_gate FROM nodes WHERE real_gate IS NOT NULL").fetchall() == []
-    assert conn.execute("SELECT standard, steps, yardstick FROM lane_stats WHERE lane = 'A1'").fetchone() == (0, 0, None)
-    # On a v2 posterior lane, with an independent verifier's passing verdict under the current
-    # gate (every required model, SBC), the same backfill makes it the step. One model short is not.
-    gate = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())
-    required = sorted(gate["required"])
-    for models, steps in ((required[:-1], []), (required, [("A1:glm53_a1_1h:T0002",)])):
-        conn.execute(
-            "UPDATE nodes SET lane = 'O', yardstick = ?, state = 'replicated', verified_speedup = 1.27,"
-            " verified_ci_low = 1.05, real_gate = ?,"
-            " real_stan_passed = ?, real_stan_total = ?, real_models_passed = ?, sbc_passed = 1, real_gate_by = 'verifier',"
-            " eval_digest = 'v2fp-0123456789abcdef', panel_version = 'v2-panel-1'"
-            " WHERE id = 'A1:glm53_a1_1h:T0002'",
-            (gate["yardstick"], gate["id"], len(models), len(required), json.dumps(models, separators=(",", ":"))),
-        )
-        conn.executescript(seed_mod.flag_backfill_sql())
-        assert conn.execute("SELECT id FROM nodes WHERE frontier_step = 1").fetchall() == steps
-    assert conn.execute("SELECT standard, steps, yardstick FROM lane_stats WHERE lane = 'O'").fetchone() == (1, 1, gate["yardstick"])
-    assert seed_mod.flag_backfill_sql() in seed_sql
-    conn.close()
+    # Apply twice to verify full idempotency and trigger counter accuracy.
+    conn.executescript(sql)
+    conn.executescript(sql)
 
-
-def test_seed_from_apin_writes_the_flag_backfill_for_the_rollout_repair(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """--backfill-sql writes the BACKFILL block alone. It recomputes the step flags of trials
-    written without them, with the 20% margin, and it is idempotent."""
-    seed_mod = _load_seed_module()
-    out = tmp_path / "backfill.sql"
-    seed_mod.main(["--backfill-sql", str(out)])
-    assert str(out) in capsys.readouterr().out
-    sql = out.read_text(encoding="utf-8")
-    assert seed_mod.flag_backfill_sql() in sql
-    assert "ALTER TABLE" not in sql and "CREATE TRIGGER" not in sql
-
-    conn = sqlite3.connect(":memory:")
-    conn.executescript((REPO_ROOT / "flywheel" / "schema.sql").read_text(encoding="utf-8"))
-    for mig in sorted((REPO_ROOT / "flywheel" / "migrations").glob("*.sql")):
-        conn.executescript(mig.read_text(encoding="utf-8"))
-    # Trials written straight into the table: no step flag set. Each O trial with a speed-up carries
-    # a verifier's passing verdict under the current gate, except O:r:T6 (an older gate id) and
-    # O:r:T7 (SBC failed). The walk starts at Stan NUTS (1.0): a step needs 1.20x the bar.
-    # Lane S and the retired lane A1 never have steps.
-    gate = json.loads((REPO_ROOT / "autoresearch" / "real_gate.json").read_text())
-    y, gid, models = gate["yardstick"], gate["id"], json.dumps(sorted(gate["required"]), separators=(",", ":"))
-    n = len(gate["required"])
-    rows = [
-        ("O:r:T1", "O", 1.0, 0.95, y, "2026-01-01T00:01:00Z", gid, 1),
-        ("O:r:T2", "O", 1.2, 1.05, y, "2026-01-01T00:02:00Z", gid, 1),
-        ("O:r:T3", "O", 1.43, 1.15, y, "2026-01-01T00:03:00Z", gid, 1),
-        ("O:r:T4", "O", 9.0, 2.0, None, "2026-01-01T00:04:00Z", gid, 1),
-        ("O:r:T5", "O", None, None, y, "2026-01-01T00:05:00Z", gid, 1),
-        ("O:r:T6", "O", 2.0, 1.2, y, "2026-01-01T00:06:00Z", "older-gate", 1),
-        ("O:r:T7", "O", 2.0, 1.2, y, "2026-01-01T00:07:00Z", gid, 0),
-        ("O:r:T8", "O", 1.44, 1.10, y, "2026-01-01T00:08:00Z", gid, 1),
-        ("O:r:T9", "O", 2.5, 0.99, y, "2026-01-01T00:09:00Z", gid, 1),
-        ("S:r:T1", "S", 5.0, 2.0, y, "2026-01-01T00:01:00Z", gid, 1),
-        ("A1:r:T1", "A1", 5.0, 2.0, y, "2026-01-01T00:01:00Z", gid, 1),
-    ]
-    conn.executemany(
-        "INSERT INTO nodes (id, lane, run_id, decision, verified_speedup, verified_ci_low, yardstick, created_at, real_gate,"
-        " real_stan_passed, real_stan_total, real_models_passed, sbc_passed, state, real_gate_by, eval_digest, panel_version)"
-        f" VALUES (?, ?, 'r', 'keep', ?, ?, ?, ?, ?, {n}, {n}, '{models}', ?, 'replicated', 'verifier', 'v2fp-0', 'v2-panel-1')",
-        rows,
+    expected_n = len(baseline["runs"])
+    assert conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0] == expected_n
+    assert conn.execute("SELECT SUM(total_submissions), SUM(verified_submissions) FROM view_stats").fetchone() == (
+        expected_n,
+        expected_n,
     )
-    assert conn.execute("SELECT SUM(frontier_step) FROM nodes").fetchone() == (0,)
-    for _ in range(2):
-        conn.executescript(sql)
-        steps = [r[0] for r in conn.execute("SELECT id FROM nodes WHERE frontier_step = 1 ORDER BY id")]
-        assert steps == ["O:r:T2", "O:r:T8"]
-        stats = conn.execute("SELECT lane, yardstick, standard, steps, steps_dirty FROM lane_stats WHERE lane IN ('A1', 'O', 'S') ORDER BY lane").fetchall()
-        assert stats == [("A1", None, 0, 0, 0), ("O", y, 8, 2, 0), ("S", None, 0, 0, 0)]
+    assert conn.execute("SELECT value FROM flywheel_counters WHERE name = 'submissions'").fetchone()[0] == expected_n
+    # Every seeded submission must carry a non-empty standalone method_summary.
+    missing_pitch = conn.execute(
+        "SELECT id FROM submissions WHERE method_summary IS NULL OR TRIM(method_summary) = ''"
+    ).fetchall()
+    assert missing_pitch == []
+    # Every seeded runged submission must obey primary_score == s_standard.
+    mismatches = conn.execute(
+        "SELECT id FROM submissions WHERE arena IN ('posterior','evidence','optimum','pde') "
+        "AND (primary_score IS NULL OR s_standard IS NULL OR ABS(primary_score - s_standard) > 1e-9)"
+    ).fetchall()
+    assert mismatches == []
+    # Frontier steps should be computed for at least one verified contender view.
+    steps = conn.execute("SELECT COUNT(*) FROM submissions WHERE frontier_step = 1").fetchone()[0]
+    assert steps >= 5
     conn.close()
+
+
+def test_v3_flywheel_client_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APIN_FLYWHEEL_URL", "https://flywheel.example.dev")
+    monkeypatch.setenv("APIN_FLYWHEEL_TOKEN", "apfw_v3_tok")
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_urlopen(req, timeout=10.0):
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        calls.append({
+            "method": req.get_method(),
+            "url": req.full_url,
+            "auth": req.get_header("Authorization"),
+            "body": body,
+        })
+        return _FakeResponse({"ok": True, "echo": body})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    flywheel.get_v3_overview()
+    flywheel.get_leaderboard(arena="posterior", profile="cpu-1", suite="core", provenance="verified", latest_per_family=True)
+    flywheel.get_submission("v3:posterior:cpu-1:core:bayessort")
+    flywheel.get_yardstick_fidelity(arena="posterior")
+    flywheel.post_submission({
+        "arena": "posterior",
+        "output_contract": "distribution",
+        "access_contract": "blackbox",
+        "workload": "single",
+        "hardware_profile": "cpu-1",
+        "suite": "core",
+        "method": "demo",
+        "method_summary": "Standalone pitch.",
+        "delta_summary": "Adds preconditioning over parent.",
+    })
+    flywheel.verify_v3_claim(arena="posterior", profile="cpu-1")
+    flywheel.verify_v3_result("v3:sub:1", "lease_1", True, primary_score=0.85, s_standard=0.85)
+
+    assert [c["method"] for c in calls] == ["GET", "GET", "GET", "GET", "POST", "POST", "POST"]
+    assert calls[0]["url"] == "https://flywheel.example.dev/api/overview"
+    assert "arena=posterior" in calls[1]["url"] and "latest_per_family=1" in calls[1]["url"]
+    assert calls[2]["url"].endswith("/api/submissions/v3%3Aposterior%3Acpu-1%3Acore%3Abayessort")
+    assert calls[3]["url"].endswith("/api/yardstick-fidelity?arena=posterior")
+    assert calls[4]["url"].endswith("/api/submissions")
+    assert calls[4]["body"]["delta_summary"] == "Adds preconditioning over parent."
+    assert calls[5]["url"].endswith("/api/verify/claim")
+    assert calls[6]["url"].endswith("/api/verify/v3%3Asub%3A1/result")
+    assert calls[6]["body"]["passed"] is True
+    assert calls[6]["body"]["s_standard"] == 0.85
 
 
 def test_token_only_defaults_to_public_url_and_post_trial_row(monkeypatch: pytest.MonkeyPatch) -> None:

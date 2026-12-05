@@ -328,7 +328,15 @@ def _ar_verify_next(a: argparse.Namespace) -> int:
         print(f"Could not lease a trial: {_refusal(exc)}", file=sys.stderr)
         return 1
     lease, node = res.get("lease") or {}, res.get("node") or {}
-    node_id = str(lease.get("node_id"))
+    raw_node_id = lease.get("node_id")
+    if not raw_node_id:
+        print(
+            "Flywheel returned a v3 submission lease rather than a legacy v2 node lease; "
+            "`apin autoresearch verify-next` is retired for Flywheel v3 (see join.txt).",
+            file=sys.stderr,
+        )
+        return 1
+    node_id = str(raw_node_id)
     try:
         lane = _local_lane(lease.get("lane") or node.get("lane"))
     except ValueError as exc:
@@ -756,8 +764,13 @@ def _main(argv: list[str] | None = None) -> int:
     v3yd.add_argument("--noise-multiplier", type=float, default=1.0)
     v3yd.add_argument("--json", action="store_true", dest="json_output")
 
-    v3pub = v3_sub.add_parser("publish", help="post a v3 run JSON payload to Flywheel POST /api/v3/runs")
-    v3pub.add_argument("--file", type=Path, required=True, help="path to v3 run JSON file")
+    v3pub = v3_sub.add_parser("publish", help="post a v3 submission JSON payload to Flywheel POST /api/submissions")
+    v3pub.add_argument("--file", type=Path, required=True, help="path to v3 submission JSON file")
+    v3pub.add_argument("--summary", help="standalone overall elevator-pitch summary of the complete method (<= 600 chars)")
+    v3pub.add_argument("--delta", help="elevator-pitch summary of what changed over parent(s) (<= 280 chars)")
+    v3pub.add_argument("--parent", help="parent submission id for DAG lineage")
+    v3pub.add_argument("--source", type=Path, help="optional source file to attach for independent verification")
+    v3pub.add_argument("--artifact-ref", help="optional pinned repo/commit/bundle URI for multi-file or GPU verification")
     v3pub.add_argument("--url", help="override APIN_FLYWHEEL_URL")
     v3pub.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
     v3pub.add_argument("--dry-run", action="store_true", help="validate payload locally without sending HTTP")
