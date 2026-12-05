@@ -508,6 +508,7 @@ def rerun_for_verification(
     if not passed:
         fields.pop("verified_speedup", None)
     per_model_ratio = res.get("per_model_ratio") if isinstance(res.get("per_model_ratio"), dict) else {}
+    per_model_ci = res.get("per_model_ci") if isinstance(res.get("per_model_ci"), dict) else {}
     req_models = set(real_gate.load().get("required") or [])
     req_ratios = [
         float(v)
@@ -515,13 +516,28 @@ def rerun_for_verification(
         if (not req_models or m in req_models) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0
     ]
     worst_model_ratio = _sig(min(req_ratios)) if req_ratios else None
+    floor_violated_models = sorted(
+        str(m)
+        for m, v in per_model_ratio.items()
+        if (not req_models or m in req_models)
+        and isinstance(v, (int, float))
+        and math.isfinite(float(v))
+        and float(v) < 0.5
+        and isinstance(per_model_ci.get(m), (list, tuple))
+        and len(per_model_ci[m]) >= 2
+        and isinstance(per_model_ci[m][1], (int, float))
+        and float(per_model_ci[m][1]) < 1.0
+    )
     metrics = {**real_gate.metrics_summary(res), "outcome": res.get("outcome"),
+               "eval_digest": res.get("eval_digest"),
                "raw_speedup": _sig(res.get("raw_speedup")), "effective_speedup": _sig(res.get("effective_speedup")),
                "wall_speedup": _sig(res.get("wall_speedup")),
                "worst_model_ratio": worst_model_ratio,
                "per_model_ratio": {str(k): _sig(v) for k, v in per_model_ratio.items() if _sig(v) is not None},
                "ci_low": _sig(res.get("ci_low")), "ci_high": _sig(res.get("ci_high")),
-               "floor_violated": bool(res.get("floor_violated")), "claimed_speedup": claimed_speedup,
+               "floor_violated": bool(res.get("floor_violated")),
+               "floor_violated_models": floor_violated_models,
+               "claimed_speedup": claimed_speedup,
                "baseline_source": res.get("baseline_source")}
     sp = res.get("raw_speedup")
     reason = (f"passed: {sp:.4g}x the starting code on the official panel; every required model passed the 0.1-SD "

@@ -54,7 +54,7 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     );
     assert.equal(res.status, 201);
 
-    // 3. Author-posted discard_gate (before independent review, as `apin autoresearch eval` posts it)
+    // 3. Author-posted discard_gate with outcome=failed_bias + sbc_passed=false + error fallback (S2)
     const authorTok = await registerToken(env, "alice");
     res = await reqJson(
       env,
@@ -68,7 +68,13 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
         title: "Aggressive shrinkage window",
         decision: "discard_gate",
         yardstick: Y,
-        metrics: { outcome: "failed_bias", reason: "0.1-SD gate missed on garch11", failed_model: "garch11" },
+        metrics: {
+          outcome: "failed_bias",
+          sbc_passed: false,
+          error: "0.1-SD gate missed on garch11",
+          failed_model: "garch11",
+          by_model: { blr: 0.42 }, // below 0.5x without class-floor violation must NOT be marked tripped (S13)
+        },
       },
       bearer(authorTok)
     );
@@ -109,7 +115,8 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
         metrics: {
           outcome: "floor_violation",
           floor_violated: true,
-          by_model: { blr: 1.9, eight_schools_noncentered: 0.31 },
+          floor_violated_models: ["eight_schools_noncentered"],
+          by_model: { blr: 1.9, garch11: 0.45, eight_schools_noncentered: 0.31 },
           reason: "class floor broken on eight_schools_noncentered (0.31x)",
         },
       },
@@ -158,6 +165,7 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     assert.equal(byId["C2:r1:inv_fail"].failure_mode, "invariance_failed");
     assert.deepEqual(byId["C2:r1:inv_fail"].tripped_models, ["banana"]);
     assert.equal(byId["C1:r1:author_gate_fail"].failure_mode, "real_gate_failed");
+    assert.equal(byId["C1:r1:author_gate_fail"].diagnostic_metric.reason, "0.1-SD gate missed on garch11");
     assert.deepEqual(byId["C1:r1:author_gate_fail"].tripped_models, ["garch11"]);
     assert.equal(byId["O:r1:author_invalid"].failure_mode, "discarded");
     assert.equal(byId["O:r1:floor_fail"].failure_mode, "class_floor_broken");
@@ -293,6 +301,28 @@ describe("structured negative memory and multi-objective Pareto frontier", () =>
     const ptA = laneO.frontier.find((p) => p.node_id === "O:p:A");
     assert.equal(ptA.worst_model_ratio, 0.75);
     assert.equal(ptA.wall_speedup, 1.8);
+
+    // S12: If an admin replaces O:p:A's verdict (new eval_digest & verified_speedup), stale queue metrics must NOT attach!
+    const repl = await reqJson(
+      env,
+      "POST",
+      "/api/admin/nodes/O:p:A/verify",
+      {
+        verified: true,
+        verified_speedup: 2.5,
+        ...GATE_PASS,
+        eval_digest: "v2fp-replacement-digest",
+        verified_ci_low: 1.6,
+      },
+      ADMIN
+    );
+    assert.equal(repl.status, 200, JSON.stringify(repl.json));
+    const afterRepl = await reqJson(env, "GET", "/api/pareto?lane=O");
+    assert.equal(afterRepl.status, 200);
+    const ptAAfter = afterRepl.json.lanes.O.frontier.find((p) => p.node_id === "O:p:A");
+    assert.equal(ptAAfter.verified_speedup, 2.5);
+    assert.equal(ptAAfter.worst_model_ratio, null);
+    assert.equal(ptAAfter.wall_speedup, null);
 
     // Verify MCP exposes both new tools
     const mcpList = await reqJson(env, "POST", "/api/mcp", {

@@ -58,22 +58,30 @@ def local_negative_memory_notes(lane: str, *, root: Path = ROOT) -> str | None:
 
 
 def _normalize_failure_mode(decision: str, outcome: str, row: dict[str, Any]) -> str:
-    """Map raw ledger outcomes/decisions onto the canonical CLI/Flywheel failure modes."""
+    """Map raw ledger outcomes/decisions onto the canonical CLI/Flywheel failure modes.
+
+    Explicit outcomes are mapped before consulting fallback boolean flags (S8).
+    """
     d = decision.strip().lower()
     o = outcome.strip().lower()
     reason = str(row.get("reason") or row.get("error") or "").lower()
-    if o in ("kernel_failed", "invariance_failed") or row.get("invariance_passed") is False:
+    if o in ("kernel_failed", "invariance_failed"):
         return "invariance_failed"
-    if o == "sbc_failed" or row.get("sbc_passed") is False:
+    if o == "sbc_failed":
         return "sbc_failed"
-    if (
-        o in ("floor_violation", "class_floor_broken")
-        or row.get("floor_violated") is True
-        or "class floor" in reason
-        or "class_floor" in reason
-    ):
+    if o in ("floor_violation", "class_floor_broken"):
         return "class_floor_broken"
-    if o in ("failed_bias", "unproven", "real_gate_failed") or d == "discard_gate":
+    if o in ("failed_bias", "unproven", "real_gate_failed"):
+        return "real_gate_failed"
+    if o in ("invalid", "crash", "error", "timeout", "budget_exceeded"):
+        return "discarded"
+    if row.get("invariance_passed") is False:
+        return "invariance_failed"
+    if row.get("sbc_passed") is False:
+        return "sbc_failed"
+    if row.get("floor_violated") is True or "class floor" in reason or "class_floor" in reason:
+        return "class_floor_broken"
+    if d == "discard_gate":
         return "real_gate_failed"
     if d == "retracted":
         return "retracted"

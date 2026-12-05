@@ -316,9 +316,40 @@ class _PrefixRenamer(ast.NodeTransformer):
         node.bases = [self.visit(b) for b in node.bases]
         node.keywords = [self.visit(k) for k in node.keywords]
         node.decorator_list = [self.visit(d) for d in node.decorator_list]
-        self._scope_stack.append(set())
-        node.body = [self.visit(s) for s in node.body]
-        self._scope_stack.pop()
+        # In Python, class-body targets bind class attributes (not module globals), while RHS
+        # expressions and method bodies resolve module globals (unless bound earlier in the class).
+        bound_in_class: set[str] = set()
+        new_body: list[ast.stmt] = []
+        for stmt in node.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Method/nested-class body resolves module globals, NOT class-body locals
+                self._scope_stack.append(set())
+                new_body.append(self.visit(stmt))
+                self._scope_stack.pop()
+                bound_in_class.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                stmt_copy = copy.copy(stmt)
+                self._scope_stack.append(set(bound_in_class))
+                stmt_copy.value = self.visit(stmt.value)
+                self._scope_stack.pop()
+                for tgt in stmt.targets:
+                    bound_in_class.update(_store_names(tgt))
+                new_body.append(stmt_copy)
+            elif isinstance(stmt, ast.AnnAssign):
+                stmt_copy = copy.copy(stmt)
+                self._scope_stack.append(set(bound_in_class))
+                stmt_copy.annotation = self.visit(stmt.annotation)
+                if stmt.value is not None:
+                    stmt_copy.value = self.visit(stmt.value)
+                self._scope_stack.pop()
+                if isinstance(stmt.target, ast.Name):
+                    bound_in_class.add(stmt.target.id)
+                new_body.append(stmt_copy)
+            else:
+                self._scope_stack.append(set(bound_in_class))
+                new_body.append(self.visit(stmt))
+                self._scope_stack.pop()
+        node.body = new_body
         return node
 
     def visit_Global(self, node: ast.Global) -> ast.AST:
@@ -551,14 +582,14 @@ def _compose_extract_diag_inv_m(metric: dict, dim: int) -> np.ndarray:
 
 
 def _compose_sample_aux(aux_spec, walkers: int, dim: int, is_1d: bool, rng):
-    """Draw stationary initial aux matching C2 aux_spec when init_kernel returned aux=None."""
+    """Draw stationary initial aux from the full C2 aux_spec grammar (including rademacher & uniform_01)."""
     if aux_spec is None or aux_spec == "none":
         return None
     if isinstance(aux_spec, str):
         if aux_spec in ("standard_normal", "normal", "normal_momentum"):
             spec = {"kind": "normal"}
-        elif aux_spec == "unit_sphere":
-            spec = {"kind": "unit_sphere"}
+        elif aux_spec in ("unit_sphere", "rademacher", "uniform_01"):
+            spec = {"kind": aux_spec}
         else:
             raise ValueError(f"unsupported aux_spec string: {aux_spec!r}")
     elif isinstance(aux_spec, dict):
@@ -585,6 +616,12 @@ def _compose_sample_aux(aux_spec, walkers: int, dim: int, is_1d: bool, rng):
         norms = np.linalg.norm(z, axis=-1, keepdims=True)
         norms = np.where(norms == 0.0, 1.0, norms)
         return z / norms
+    if kind == "rademacher":
+        shape = (dim,) if is_1d else (walkers, dim)
+        return np.where(rng.integers(0, 2, size=shape) == 0, -1.0, 1.0).astype(np.float64)
+    if kind == "uniform_01":
+        shape = (dim,) if is_1d else (walkers, dim)
+        return rng.uniform(1e-12, 1.0 - 1e-12, size=shape).astype(np.float64)
     if kind == "uniform_discrete":
         return int(rng.integers(0, int(spec["k"])))
     if kind == "product":
@@ -662,12 +699,12 @@ def approximate(oracle, budget, rng):
     betas_list = [float(b) for b in betas]
     if len(betas_list) != n_walkers:
         raise ValueError(f"C2 betas length {len(betas_list)} != walkers {n_walkers}")
-    cold_indices = [i for i, b in enumerate(betas_list) if abs(b - 1.0) <= 1e-12]
+    cold_indices = [i for i, b in enumerate(betas_list) if b == 1.0]
     if not cold_indices:
         raise ValueError(f"C2 betas must include at least one cold walker (beta == 1.0), got {betas_list}")
     cold_idx = cold_indices[0]
-    if aux is None:
-        aux = _compose_sample_aux(aux_spec, n_walkers, dim, is_1d, rng)
+    # Always draw fresh stationary aux from the declared aux_spec (S5).
+    aux = _compose_sample_aux(aux_spec, n_walkers, dim, is_1d, rng)
 
     draws = []
     for _ in range(n_draws):

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .. import flywheel, models, sandbox, stan_library
+from .. import flywheel, models, real_gate, sandbox, stan_library
 
 
 def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
@@ -39,8 +39,25 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
     if prebuilt is not None:
         try:
             manifest = stan_library.prebuilt_manifest(prebuilt)
-            n_models = len(manifest.get("models") or {}) if isinstance(manifest, dict) else 0
-            add("bridgestan_runtime", True, f"prebuilt libraries at {prebuilt} ({n_models} models)")
+            runtime_libs = manifest.get("runtime") or {}
+            missing_rt = [lib for lib in runtime_libs if not (prebuilt / lib).is_file()]
+            pb_models = manifest.get("models") or {}
+            req_models = list(real_gate.load().get("required") or [])
+            missing_models = [
+                m for m in req_models
+                if m not in pb_models or not (prebuilt / str(pb_models[m].get("file") or "")).is_file()
+            ]
+            if missing_rt or missing_models or not pb_models:
+                parts = []
+                if missing_rt:
+                    parts.append(f"missing runtime libs: {', '.join(missing_rt)}")
+                if missing_models:
+                    parts.append(f"missing required models: {', '.join(missing_models)}")
+                if not pb_models:
+                    parts.append("manifest lists 0 models")
+                add("bridgestan_runtime", False, f"incomplete APIN_PREBUILT_DIR ({prebuilt}): {'; '.join(parts)}")
+            else:
+                add("bridgestan_runtime", True, f"prebuilt libraries at {prebuilt} ({len(pb_models)} models)")
         except Exception as exc:
             add("bridgestan_runtime", False, f"invalid APIN_PREBUILT_DIR ({prebuilt}): {exc}")
     else:

@@ -28,6 +28,7 @@ const FAILED_EXACT_DECISIONS = ["fail", "crash", "error", "reject"] as const;
 interface NodeWithVerifierRow extends NodeRow {
   vq_result?: string | null;
   vq_result_json?: string | null;
+  vq_verifier?: string | null;
 }
 
 export interface NegativeMemoryEntry {
@@ -88,12 +89,16 @@ function extractReason(
   stateReason: string | null
 ): string | null {
   const vReason = verifierMetrics
-    ? toNullableString(verifierMetrics.reason ?? verifierMetrics.failure_reason ?? verifierMetrics.outcome_reason)
+    ? toNullableString(
+        verifierMetrics.reason ?? verifierMetrics.failure_reason ?? verifierMetrics.outcome_reason ?? verifierMetrics.error
+      )
     : null;
   if (vReason) return vReason;
   if (stateReason) return stateReason;
   const aReason = authorMetrics
-    ? toNullableString(authorMetrics.reason ?? authorMetrics.failure_reason ?? authorMetrics.outcome_reason)
+    ? toNullableString(
+        authorMetrics.reason ?? authorMetrics.failure_reason ?? authorMetrics.outcome_reason ?? authorMetrics.error
+      )
     : null;
   return aReason ?? null;
 }
@@ -110,7 +115,7 @@ function collectTrippedModels(
 
   for (const src of [verifierMetrics, authorMetrics]) {
     if (!src) continue;
-    const explicit = src.tripped_models ?? src.failed_models;
+    const explicit = src.tripped_models ?? src.failed_models ?? src.floor_violated_models;
     if (Array.isArray(explicit)) explicit.forEach(add);
     add(src.tripped_model ?? src.failed_model);
     if (tripped.length > 0) break;
@@ -130,17 +135,26 @@ function collectTrippedModels(
     }
   }
 
-  if (tripped.length === 0) {
-    const src = verifierMetrics ?? authorMetrics;
-    const byModel = src?.per_model_ratio ?? src?.by_model_ratio ?? src?.by_model;
-    if (byModel && typeof byModel === "object" && !Array.isArray(byModel)) {
-      for (const [m, v] of Object.entries(byModel as Record<string, unknown>)) {
-        const n = typeof v === "number" ? toFiniteNumber(v) : null;
-        if (n !== null && n > 0 && n < 0.5) add(m);
-      }
-    }
-  }
   return tripped;
+}
+
+function mapExplicitOutcome(outcomeLower: string): FailureMode | null {
+  if (outcomeLower === "kernel_failed" || outcomeLower === "invariance_failed") return "invariance_failed";
+  if (outcomeLower === "sbc_failed") return "sbc_failed";
+  if (outcomeLower === "floor_violation" || outcomeLower.includes("class_floor")) return "class_floor_broken";
+  if (outcomeLower === "failed_bias" || outcomeLower === "unproven" || outcomeLower === "real_gate_failed") {
+    return "real_gate_failed";
+  }
+  if (
+    outcomeLower === "invalid" ||
+    outcomeLower === "crash" ||
+    outcomeLower === "error" ||
+    outcomeLower === "timeout" ||
+    outcomeLower === "budget_exceeded"
+  ) {
+    return "discarded";
+  }
+  return null;
 }
 
 function classifyFailure(
@@ -153,24 +167,16 @@ function classifyFailure(
   const tripped = collectTrippedModels(node, verifierMetrics, authorMetrics);
 
   const reasonLower = (reason ?? "").toLowerCase();
-  const outcomeLower = String(primary?.outcome ?? authorMetrics?.outcome ?? "").toLowerCase();
+  const verifierOutcome = String(verifierMetrics?.outcome ?? "").toLowerCase();
+  const authorOutcome = String(authorMetrics?.outcome ?? "").toLowerCase();
   const decisionLower = String(node.decision ?? "").toLowerCase();
 
-  // 1. Independent verifier verdict columns take precedence when present.
-  if (node.invariance_passed === 0) {
-    return { mode: "invariance_failed", tripped, reason };
-  }
-  if (node.sbc_passed === 0) {
-    return { mode: "sbc_failed", tripped, reason };
-  }
-  if (
-    primary?.class_floor_broken === true ||
-    primary?.floor_violated === true ||
-    outcomeLower === "floor_violation" ||
-    outcomeLower.includes("class_floor") ||
-    reasonLower.includes("class floor") ||
-    reasonLower.includes("class_floor")
-  ) {
+  // 1. Independent verifier outcome & verdict columns take precedence when present.
+  const mappedVerifierOutcome = mapExplicitOutcome(verifierOutcome);
+  if (mappedVerifierOutcome) return { mode: mappedVerifierOutcome, tripped, reason };
+  if (node.invariance_passed === 0) return { mode: "invariance_failed", tripped, reason };
+  if (node.sbc_passed === 0) return { mode: "sbc_failed", tripped, reason };
+  if (verifierMetrics?.class_floor_broken === true || verifierMetrics?.floor_violated === true) {
     return { mode: "class_floor_broken", tripped, reason };
   }
   if (
@@ -182,26 +188,24 @@ function classifyFailure(
     return { mode: "real_gate_failed", tripped, reason };
   }
 
-  // 2. Fallback to trial outcome / decision before independent review (actual trial_payload() records).
-  if (outcomeLower === "kernel_failed" || primary?.invariance_passed === false) {
-    return { mode: "invariance_failed", tripped, reason };
-  }
-  if (outcomeLower === "sbc_failed" || primary?.sbc_passed === false) {
-    return { mode: "sbc_failed", tripped, reason };
-  }
+  // 2. Author trial_payload() explicit outcome BEFORE boolean fallback flags (S2).
+  const mappedAuthorOutcome = mapExplicitOutcome(authorOutcome);
+  if (mappedAuthorOutcome) return { mode: mappedAuthorOutcome, tripped, reason };
+
+  // 3. Fallback flags & decision / state when no explicit outcome was recorded.
   if (
-    outcomeLower === "failed_bias" ||
-    outcomeLower === "unproven" ||
-    decisionLower === "discard_gate"
+    primary?.class_floor_broken === true ||
+    primary?.floor_violated === true ||
+    reasonLower.includes("class floor") ||
+    reasonLower.includes("class_floor")
   ) {
-    return { mode: "real_gate_failed", tripped, reason };
+    return { mode: "class_floor_broken", tripped, reason };
   }
-  if (node.state === "retracted") {
-    return { mode: "retracted", tripped, reason };
-  }
-  if (node.state === "disputed") {
-    return { mode: "disputed", tripped, reason };
-  }
+  if (primary?.invariance_passed === false) return { mode: "invariance_failed", tripped, reason };
+  if (primary?.sbc_passed === false) return { mode: "sbc_failed", tripped, reason };
+  if (decisionLower === "discard_gate") return { mode: "real_gate_failed", tripped, reason };
+  if (node.state === "retracted") return { mode: "retracted", tripped, reason };
+  if (node.state === "disputed") return { mode: "disputed", tripped, reason };
   return { mode: "discarded", tripped, reason };
 }
 
@@ -404,9 +408,14 @@ export const opPareto: Op = async (ctx, args) => {
 
   const res = await db
     .prepare(
-      `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json
+      `SELECT n.*, q.result AS vq_result, q.result_json AS vq_result_json, q.verifier AS vq_verifier
        FROM nodes AS n
-       LEFT JOIN verify_queue AS q ON q.node_id = n.id AND q.status = 'done' AND q.result = 'pass'
+       LEFT JOIN verify_queue AS q
+         ON q.node_id = n.id
+        AND q.status = 'done'
+        AND q.result = 'pass'
+        AND n.real_gate_by IS NOT NULL
+        AND q.verifier = n.real_gate_by
        WHERE ${laneSql}${sqlStepEligible("n.")}
        ORDER BY n.verified_speedup DESC, n.created_at DESC, n.id DESC
        LIMIT ?`
@@ -420,8 +429,18 @@ export const opPareto: Op = async (ctx, args) => {
   for (const row of res.results ?? []) {
     const node = deserializeNode(row);
     if (node.verified_speedup === null) continue;
-    // Read secondary objectives strictly from verifier-owned verify_queue.result_json
-    const verifierMetrics = parseJsonSafe<Record<string, unknown> | null>(row.vq_result_json, null);
+    // Use verify_queue.result_json only when it belongs to the current verdict (S12)
+    let verifierMetrics = parseJsonSafe<Record<string, unknown> | null>(row.vq_result_json, null);
+    if (verifierMetrics) {
+      const mDigest = toNullableString(verifierMetrics.eval_digest);
+      const mSpeedup = toFiniteNumber(verifierMetrics.raw_speedup);
+      if (
+        (mDigest !== null && node.eval_digest !== null && mDigest !== node.eval_digest) ||
+        (mSpeedup !== null && Math.abs(mSpeedup - node.verified_speedup) > 1e-4 * Math.max(1, Math.abs(node.verified_speedup)))
+      ) {
+        verifierMetrics = null;
+      }
+    }
     const pt: ParetoPoint = {
       node_id: node.id,
       lane: node.lane,

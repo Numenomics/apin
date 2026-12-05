@@ -36,7 +36,7 @@ def test_apin_doctor_cli_json_and_invalid_prebuilt_dir(capsys, monkeypatch, tmp_
     names = {c["name"] for c in out["checks"]}
     assert {"python_numerics", "model_manifest", "worker_sandbox"} <= names
 
-    # Invalid APIN_PREBUILT_DIR must fail the bridgestan_runtime check (S9)
+    # Invalid APIN_PREBUILT_DIR (missing dir OR valid manifest with 0 models & missing runtime) must fail (S9)
     monkeypatch.setenv("APIN_PREBUILT_DIR", str(tmp_path / "does_not_exist"))
     rc_bad = cli.main(["doctor", "--offline", "--json"])
     assert rc_bad == 1
@@ -44,6 +44,25 @@ def test_apin_doctor_cli_json_and_invalid_prebuilt_dir(capsys, monkeypatch, tmp_
     assert out_bad["ok"] is False
     bs = next(c for c in out_bad["checks"] if c["name"] == "bridgestan_runtime")
     assert bs["status"] == "fail"
+
+    empty_pb = tmp_path / "empty_prebuilt"
+    empty_pb.mkdir()
+    (empty_pb / "manifest.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "bridgestan": {"package": "2.9.0", "tree": {}},
+            "runtime": {"libtbb.so.2": "0" * 64},
+            "models": {},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("APIN_PREBUILT_DIR", str(empty_pb))
+    rc_empty = cli.main(["doctor", "--offline", "--json"])
+    assert rc_empty == 1
+    out_empty = json.loads(capsys.readouterr().out)
+    assert out_empty["ok"] is False
+    bs_empty = next(c for c in out_empty["checks"] if c["name"] == "bridgestan_runtime")
+    assert bs_empty["status"] == "fail"
 
 
 def test_negative_memory_local_filtering_and_brief_sanitization(tmp_path, capsys, monkeypatch):
@@ -59,9 +78,10 @@ def test_negative_memory_local_filtering_and_brief_sanitization(tmp_path, capsys
     (run_dir / "ledger.jsonl").write_text(
         "\n".join([
             json.dumps({"trial_id": "T0001", "decision": "keep", "outcome": "passed", "speedup": 1.3}),
-            json.dumps({"trial_id": "T0002", "decision": "discard_invalid", "title": "NaN crash", "reason": "NaN"}),
+            json.dumps({"trial_id": "T0002", "decision": "discard_invalid", "outcome": "invalid", "sbc_passed": False, "title": "NaN crash", "reason": "NaN"}),
             json.dumps({"trial_id": "T0003", "decision": "discard_no_gain", "outcome": "floor_violation", "title": "Collapsed"}),
             json.dumps({"trial_id": "T0004", "decision": "discard_gate", "outcome": "kernel_failed", "title": "ULA", "tripped_models": ["banana"]}),
+            json.dumps({"trial_id": "T0005", "decision": "discard_gate", "outcome": "failed_bias", "sbc_passed": False, "title": "Bias"}),
         ]) + "\n",
         encoding="utf-8",
     )
@@ -72,6 +92,7 @@ def test_negative_memory_local_filtering_and_brief_sanitization(tmp_path, capsys
         "C2:r1:T0002": "discarded",
         "C2:r1:T0003": "class_floor_broken",
         "C2:r1:T0004": "invariance_failed",
+        "C2:r1:T0005": "real_gate_failed",
     }
 
     # Filter before limit must find the matching entry even with limit=1 (S8)
@@ -162,17 +183,34 @@ def test_cross_lane_compose_contracts_multiwalker_and_scoping(tmp_path, capsys):
     )
     assert pt_draws.ndim == 2 and pt_draws.shape[1] == 3 and pt_draws.shape[0] >= 5
 
-    # 3. Lexical scoping (comprehension shadowing global + aliased imports) & full warmup_state + batch oracle (S6, S7)
+    # 2b. Lifted guided walk with nested product aux_spec (rademacher + uniform_01) must draw fresh stationary aux (S5)
+    c2_lifted = ROOT / "examples" / "v2_controls" / "c2_lifted_guided_walk.py"
+    if c2_lifted.is_file():
+        lift_code, _ = compose.compose_files(compose.ComposeSpec(c1_path=c1, c2_path=c2_lifted))
+        lift_ns: dict = {}
+        exec(compile(lift_code, "<composed_lifted>", "exec"), lift_ns)
+        lift_draws, _ = lift_ns["approximate"](
+            GaussTarget(),
+            SimpleNamespace(max_evaluations=1000, max_draws=25, max_seconds=10.0),
+            np.random.default_rng(13),
+        )
+        assert lift_draws.ndim == 2 and lift_draws.shape[1] == 3 and lift_draws.shape[0] >= 5
+
+    # 3. Lexical scoping (comprehension + class attribute matching import name) & full warmup_state + batch oracle (S5, S6, S7)
     c1_scoped = """
+import math
 import math as helper_mod
 import numpy as np
 requires = ["grad"]
 SCALE = 0.25
+class Config:
+    math = 0.25
+    pi_copy = math
 def adapt_metric(oracle, budget, rng):
     xs = np.zeros((2, oracle.dim), dtype=np.float64)
     lps, gs = oracle.log_density_gradient_batch(xs)
     _vals = [SCALE for SCALE in range(2)]
-    eps = SCALE + 0.0 * float(helper_mod.floor(lps[0]) + gs[0, 0])
+    eps = Config.math + 0.0 * float(math.floor(lps[0]) + helper_mod.floor(lps[0]) + gs[0, 0])
     return {"eps": eps, "inv_m": np.ones(oracle.dim, dtype=np.float64)}, np.zeros(oracle.dim)
 """
     c2_scoped = """
@@ -182,10 +220,18 @@ requires = ["grad"]
 def init_kernel(warmup_state, rng):
     for key in ("x0", "eps", "inv_m", "mean", "sd", "window_closed", "adapt_evals", "evals_per_step"):
         assert key in warmup_state, f"missing {key}"
-    return {"eps": warmup_state["eps"]}, (warmup_state["x0"].copy(), None), [1.0], "standard_normal"
+    # Near-1 hot walker at index 0 MUST NOT beat exact cold walker beta == 1.0 at index 1 (S5)
+    pos = np.stack([np.full(warmup_state["x0"].size, 999.0), warmup_state["x0"].copy()])
+    return (
+        {"eps": warmup_state["eps"]},
+        (pos, (np.zeros_like(pos), np.ones_like(pos))),
+        [0.9999999999999, 1.0],
+        {"kind": "product", "parts": ["rademacher", "uniform_01"]},
+    )
 def transition(tuning, chain, oracle, rng):
-    assert chain.aux is not None and chain.aux.shape == chain.position.shape
-    lps = oracle.log_density_batch(helper_mod.stack([chain.position]))
+    rad, u01 = chain.aux
+    assert np.all(np.abs(rad) == 1.0) and np.all((u01 > 0.0) & (u01 < 1.0))
+    lps = oracle.log_density_batch(helper_mod.stack([chain.position[1]]))
     assert np.isfinite(lps[0])
     return chain.position, chain.aux
 """
@@ -197,7 +243,7 @@ def transition(tuning, chain, oracle, rng):
         SimpleNamespace(max_evaluations=300, max_draws=20, max_seconds=10.0),
         np.random.default_rng(11),
     )
-    assert sc_draws.shape == (20, 3)
+    assert sc_draws.shape == (20, 3) and np.allclose(sc_draws, 0.0)
 
     # 4. Dense C1 metric must fail cleanly with ValueError instead of KeyError (S6)
     c1_dense = """
@@ -255,10 +301,10 @@ def test_rerun_for_verification_emits_wall_speedup_and_worst_model_ratio(tmp_pat
                 "blr": 2.1,
                 "eight_schools_noncentered": 1.4,
                 "gp_regr": 1.9,
-                "garch11": 1.25,
+                "garch11": 0.45,  # below 0.5x but ci_high >= 1.0 -> NOT a class-floor violation (S13)
                 "low_dim_gauss_mix": 2.0,
             },
-            "per_model_ci": {},
+            "per_model_ci": {"garch11": [0.3, 1.15]},
             "verified_speedup": 1.8,
             "verified_ci_low": 1.35,
             "eval_digest": "abc123",
@@ -278,7 +324,9 @@ def test_rerun_for_verification_emits_wall_speedup_and_worst_model_ratio(tmp_pat
 
     out = autoresearch.rerun_for_verification(cand, "O", work_dir=tmp_path / "w", gate_runner=fake_runner)
     assert out["metrics"]["wall_speedup"] == 1.55
-    assert out["metrics"]["worst_model_ratio"] == 1.25
+    assert out["metrics"]["worst_model_ratio"] == 0.45
+    assert out["metrics"]["floor_violated_models"] == []
+    assert out["metrics"]["eval_digest"] == "abc123"
 
 
 @pytest.mark.parametrize(
