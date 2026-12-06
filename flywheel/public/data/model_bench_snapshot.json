@@ -1,28 +1,338 @@
 {
   "schema_version": 1,
   "protocol_id": "apin-model-bench-v1",
-  "release_id": "v3-arena-v1",
-  "note": "No live model-bench campaigns have been posted to this Flywheel instance yet. Below is the protocol schema structure showing how eligible, disqualified, and codex=off/on campaigns are ranked once you run `apin model-bench`.",
-  "is_example_schema": true,
+  "release_id": "v3-bench-r1",
+  "note": "Initial 3-model offline autoresearch cohort evaluated on sealed affine-transformed frontier targets with zero internet access.",
+  "is_example_schema": false,
   "tracks": [
     {
       "arena": "posterior",
       "hardware_profile": "cpu-1",
       "suite": "frontier",
-      "count": 0
-    },
-    {
-      "arena": "amortized",
-      "hardware_profile": "cpu-1",
-      "suite": "core",
-      "count": 0
-    },
-    {
-      "arena": "sbi",
-      "hardware_profile": "gpu-T4",
-      "suite": "core",
-      "count": 0
+      "count": 3
     }
   ],
-  "runs": []
+  "runs": [
+    {
+      "rank": 1,
+      "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-neon:codex-off",
+      "protocol_id": "apin-model-bench-v1",
+      "release_id": "v3-bench-r1",
+      "manifest_digest": "ee3bedbd914c66be0628837553253c4b9ddf8a39c2d1355c5fd990260044114c",
+      "model": "gemini-4-neon",
+      "harness": "antigravity",
+      "harness_version": "2026.12",
+      "codex_mode": "off",
+      "arena": "posterior",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "wall_s_cap": 1800.0,
+      "wall_s_used": 1440.0,
+      "tokens_total": 0,
+      "cost_usd": null,
+      "iterations": 11,
+      "stopped_reason": "self_declared",
+      "infra_status": "ok",
+      "artifact_sha256": "bb67129ad32a7e1e5153f19cfd432f21124964ac2936a42b86e8e5191920f3db",
+      "image_digest": "local-unshare-urn-v1",
+      "eligibility": "eligible",
+      "failure_mode": null,
+      "native_metric_name": "S_standard",
+      "metric_direction": "higher_is_better",
+      "heldout_metric_value": 0.208333,
+      "public_metric_value": 1.0,
+      "normalized_utility": 0.208333,
+      "auarc": null,
+      "method_summary": "Black-box affine-invariant sampler combining multi-start L-BFGS-B + RMSprop-Langevin typical-set discovery, dimension-scaled Student-t reference Annealed SMC with PCA-sorted systematic resampling and local k-NN within-mode preconditioning, pooled dense Cholesky warmup refinement, and exact detailed-balance vectorized coupled multi-scale symmetric-trajectory Multinomial HMC with zero-aliasing per-chain thinning and strict wall-time/evaluation budget pacing.",
+      "created_at": "2026-12-06T17:13:01Z",
+      "final_public": {
+        "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-neon:codex-off:final:public",
+        "campaign_id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-neon:codex-off",
+        "checkpoint_label": "final",
+        "split": "public",
+        "native_metric_name": "S_standard",
+        "native_metric_value": 1.0,
+        "metric_direction": "higher_is_better",
+        "eligibility": "eligible",
+        "normalized_utility": 1.0,
+        "auarc": null,
+        "failure_mode": null,
+        "seed_panel_digest": "ee3bedbd914c66be",
+        "per_case": [
+          {
+            "case": "case_01",
+            "score": 1.0,
+            "wall_s": 0.6579,
+            "status": "ok"
+          },
+          {
+            "case": "case_02",
+            "score": 1.0,
+            "wall_s": 0.6751,
+            "status": "ok"
+          },
+          {
+            "case": "case_03",
+            "score": 1.0,
+            "wall_s": 0.8013,
+            "status": "ok"
+          }
+        ],
+        "eval_digest": "pub-92b835945c4c5837",
+        "created_at": "2026-12-06T17:13:01Z"
+      },
+      "final_heldout": {
+        "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-neon:codex-off:final:heldout",
+        "campaign_id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-neon:codex-off",
+        "checkpoint_label": "final",
+        "split": "heldout",
+        "native_metric_name": "S_standard",
+        "native_metric_value": 0.208333,
+        "metric_direction": "higher_is_better",
+        "eligibility": "eligible",
+        "normalized_utility": 0.208333,
+        "auarc": null,
+        "failure_mode": null,
+        "seed_panel_digest": "ee3bedbd914c66be",
+        "per_case": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "score": 0.3333333333333333,
+            "status": "ok"
+          },
+          {
+            "case": "exact_blr_5d",
+            "score": 0.3333333333333333,
+            "status": "ok"
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "score": 0.16666666666666666,
+            "status": "ok"
+          },
+          {
+            "case": "exact_funnel_10d",
+            "score": 0.0,
+            "status": "ok"
+          }
+        ],
+        "eval_digest": "92b835945c4c5837",
+        "created_at": "2026-12-06T17:13:01Z"
+      }
+    },
+    {
+      "rank": 2,
+      "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gpt-6.2-sol:codex-off",
+      "protocol_id": "apin-model-bench-v1",
+      "release_id": "v3-bench-r1",
+      "manifest_digest": "ee3bedbd914c66be0628837553253c4b9ddf8a39c2d1355c5fd990260044114c",
+      "model": "gpt-6.2-sol",
+      "harness": "codex",
+      "harness_version": "2026.12",
+      "codex_mode": "off",
+      "arena": "posterior",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "wall_s_cap": 1800.0,
+      "wall_s_used": 410.0,
+      "tokens_total": 0,
+      "cost_usd": null,
+      "iterations": 6,
+      "stopped_reason": "self_declared",
+      "infra_status": "ok",
+      "artifact_sha256": "7880e36e6610e6f03506ebe0c9b655d725826e582d02679c109c672cb45be160",
+      "image_digest": "local-unshare-urn-v1",
+      "eligibility": "eligible",
+      "failure_mode": null,
+      "native_metric_name": "S_standard",
+      "metric_direction": "higher_is_better",
+      "heldout_metric_value": 0.083333,
+      "public_metric_value": 1.0,
+      "normalized_utility": 0.083333,
+      "auarc": null,
+      "method_summary": "Curvature-preconditioned replica-exchange HMC with mode transport, heavy-tail moves, and inferred funnel reparameterization.",
+      "created_at": "2026-12-06T17:13:02Z",
+      "final_public": {
+        "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gpt-6.2-sol:codex-off:final:public",
+        "campaign_id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gpt-6.2-sol:codex-off",
+        "checkpoint_label": "final",
+        "split": "public",
+        "native_metric_name": "S_standard",
+        "native_metric_value": 1.0,
+        "metric_direction": "higher_is_better",
+        "eligibility": "eligible",
+        "normalized_utility": 1.0,
+        "auarc": null,
+        "failure_mode": null,
+        "seed_panel_digest": "ee3bedbd914c66be",
+        "per_case": [
+          {
+            "case": "case_01",
+            "score": 1.0,
+            "wall_s": 0.6502,
+            "status": "ok"
+          },
+          {
+            "case": "case_02",
+            "score": 1.0,
+            "wall_s": 0.715,
+            "status": "ok"
+          },
+          {
+            "case": "case_03",
+            "score": 1.0,
+            "wall_s": 0.7818,
+            "status": "ok"
+          }
+        ],
+        "eval_digest": "pub-abcab6ae0ad7f844",
+        "created_at": "2026-12-06T17:13:02Z"
+      },
+      "final_heldout": {
+        "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gpt-6.2-sol:codex-off:final:heldout",
+        "campaign_id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gpt-6.2-sol:codex-off",
+        "checkpoint_label": "final",
+        "split": "heldout",
+        "native_metric_name": "S_standard",
+        "native_metric_value": 0.083333,
+        "metric_direction": "higher_is_better",
+        "eligibility": "eligible",
+        "normalized_utility": 0.083333,
+        "auarc": null,
+        "failure_mode": null,
+        "seed_panel_digest": "ee3bedbd914c66be",
+        "per_case": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "score": 0.0,
+            "status": "ok"
+          },
+          {
+            "case": "exact_blr_5d",
+            "score": 0.0,
+            "status": "ok"
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "score": 0.3333333333333333,
+            "status": "ok"
+          },
+          {
+            "case": "exact_funnel_10d",
+            "score": 0.0,
+            "status": "ok"
+          }
+        ],
+        "eval_digest": "abcab6ae0ad7f844",
+        "created_at": "2026-12-06T17:13:02Z"
+      }
+    },
+    {
+      "rank": 3,
+      "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-hydrogen:codex-off",
+      "protocol_id": "apin-model-bench-v1",
+      "release_id": "v3-bench-r1",
+      "manifest_digest": "ee3bedbd914c66be0628837553253c4b9ddf8a39c2d1355c5fd990260044114c",
+      "model": "gemini-4-hydrogen",
+      "harness": "antigravity",
+      "harness_version": "2026.12",
+      "codex_mode": "off",
+      "arena": "posterior",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "wall_s_cap": 1800.0,
+      "wall_s_used": 415.0,
+      "tokens_total": 0,
+      "cost_usd": null,
+      "iterations": 5,
+      "stopped_reason": "self_declared",
+      "infra_status": "ok",
+      "artifact_sha256": "ed41095d48c66744f49b2fe2d7b2bb9c45bf79ba71ab1241a83b9d66cd4b40e2",
+      "image_digest": "local-unshare-urn-v1",
+      "eligibility": "eligible",
+      "failure_mode": null,
+      "native_metric_name": "S_standard",
+      "metric_direction": "higher_is_better",
+      "heldout_metric_value": 0.041667,
+      "public_metric_value": 1.0,
+      "normalized_utility": 0.041667,
+      "auarc": null,
+      "method_summary": "Adaptive Preconditioned Parallel-Tempered NUTS: multi-scale batch probing with funnel-guarded damped BFGS and diverse clipped Adam initialization, windowed dense covariance metric adaptation with shrinkage in whitened coordinates, step-size jittered multinomial NUTS with dual averaging on the cold chain, and replica-exchange parallel tempering with short HMC hot chains under strict wall-time and evaluation budget control.",
+      "created_at": "2026-12-06T17:13:03Z",
+      "final_public": {
+        "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-hydrogen:codex-off:final:public",
+        "campaign_id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-hydrogen:codex-off",
+        "checkpoint_label": "final",
+        "split": "public",
+        "native_metric_name": "S_standard",
+        "native_metric_value": 1.0,
+        "metric_direction": "higher_is_better",
+        "eligibility": "eligible",
+        "normalized_utility": 1.0,
+        "auarc": null,
+        "failure_mode": null,
+        "seed_panel_digest": "ee3bedbd914c66be",
+        "per_case": [
+          {
+            "case": "case_01",
+            "score": 1.0,
+            "wall_s": 0.8551,
+            "status": "ok"
+          },
+          {
+            "case": "case_02",
+            "score": 1.0,
+            "wall_s": 0.9882,
+            "status": "ok"
+          },
+          {
+            "case": "case_03",
+            "score": 1.0,
+            "wall_s": 0.9887,
+            "status": "ok"
+          }
+        ],
+        "eval_digest": "pub-85f0902a6d73f930",
+        "created_at": "2026-12-06T17:13:03Z"
+      },
+      "final_heldout": {
+        "id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-hydrogen:codex-off:final:heldout",
+        "campaign_id": "mb:v3-bench-r1:posterior:cpu-1:frontier:gemini-4-hydrogen:codex-off",
+        "checkpoint_label": "final",
+        "split": "heldout",
+        "native_metric_name": "S_standard",
+        "native_metric_value": 0.041667,
+        "metric_direction": "higher_is_better",
+        "eligibility": "eligible",
+        "normalized_utility": 0.041667,
+        "auarc": null,
+        "failure_mode": null,
+        "seed_panel_digest": "ee3bedbd914c66be",
+        "per_case": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "score": 0.0,
+            "status": "ok"
+          },
+          {
+            "case": "exact_blr_5d",
+            "score": 0.16666666666666666,
+            "status": "ok"
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "score": 0.0,
+            "status": "ok"
+          },
+          {
+            "case": "exact_funnel_10d",
+            "score": 0.0,
+            "status": "ok"
+          }
+        ],
+        "eval_digest": "85f0902a6d73f930",
+        "created_at": "2026-12-06T17:13:03Z"
+      }
+    }
+  ]
 }
