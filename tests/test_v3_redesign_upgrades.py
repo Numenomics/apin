@@ -1488,31 +1488,33 @@ def test_round3_s3_s4_s5_s8_hardening(tmp_path: Path) -> None:
     _safe_chmod_no_symlink_follow(reg, 0o600)
     assert stat.S_IMODE(reg.stat().st_mode) == 0o600
 
-    # S4a: Malformed `iterations` (list) in FINAL_SUBMISSION.json -> infra_miss (not uncaught TypeError)
-    bad_iter_agent = (
-        "import json\n"
-        "from pathlib import Path\n"
-        "Path('FINAL_SUBMISSION.json').write_text("
-        "json.dumps({'submission_path': 'submission.py', 'iterations': []}), encoding='utf-8')\n"
-    )
-    bad_iter_res = run_offline_campaign(
-        lane="posterior/cpu-1/frontier",
-        release_id="r-s4-baditer",
-        model="baditer-model",
-        agent_cmd=[sys.executable, "-c", bad_iter_agent],
-        n_holdout_replicates=1,
-    )
-    assert bad_iter_res["campaign"]["infra_status"] == "infra_error"
-    for ev in bad_iter_res["evals"]:
-        assert ev["eligibility"] == "infra_miss"
-        assert ev["native_metric_value"] is None
+    # S4a: Malformed `iterations` (list OR explicit JSON null) in FINAL_SUBMISSION.json -> infra_miss
+    for bad_iter_val in ([], None):
+        bad_iter_agent = (
+            "import json\n"
+            "from pathlib import Path\n"
+            f"Path('FINAL_SUBMISSION.json').write_text("
+            f"json.dumps({{'submission_path': 'submission.py', 'iterations': {bad_iter_val!r}}}), encoding='utf-8')\n"
+        )
+        bad_iter_res = run_offline_campaign(
+            lane="posterior/cpu-1/frontier",
+            release_id="r-s4-baditer",
+            model="baditer-model",
+            agent_cmd=[sys.executable, "-c", bad_iter_agent],
+            n_holdout_replicates=1,
+        )
+        assert bad_iter_res["campaign"]["infra_status"] == "infra_error"
+        for ev in bad_iter_res["evals"]:
+            assert ev["eligibility"] == "infra_miss"
+            assert ev["native_metric_value"] is None
 
-    # S4b: Nonzero exit even with FINAL_SUBMISSION.json naming starter -> stopped_reason=error, infra_miss
+    # S4b: Nonzero exit even with FINAL_SUBMISSION.json naming starter (and even after hitting eval_cap) -> infra_miss
     nz_manifest_agent = (
-        "import json, sys\n"
+        "import json, subprocess, sys\n"
         "from pathlib import Path\n"
         "Path('FINAL_SUBMISSION.json').write_text("
         "json.dumps({'submission_path': 'submission.py', 'iterations': 2}), encoding='utf-8')\n"
+        "subprocess.run([sys.executable, 'public_eval/run_eval.py', 'submission.py'], check=False)\n"
         "sys.exit(2)\n"
     )
     nz_res = run_offline_campaign(
@@ -1520,9 +1522,10 @@ def test_round3_s3_s4_s5_s8_hardening(tmp_path: Path) -> None:
         release_id="r-s4-nz",
         model="nz-model",
         agent_cmd=[sys.executable, "-c", nz_manifest_agent],
+        eval_cap=0,
         n_holdout_replicates=1,
     )
-    assert nz_res["campaign"]["stopped_reason"] == "error"
+    assert nz_res["campaign"]["stopped_reason"] == "eval_cap"
     assert nz_res["campaign"]["infra_status"] == "infra_error"
     assert nz_res["meta"]["public_to_heldout_gap"] is None
     for ev in nz_res["evals"]:

@@ -1379,13 +1379,15 @@ def _capture_workspace_submission(ws_path: Path) -> tuple[Path, bytes, str, int]
         if not isinstance(final_meta, dict):
             raise ValueError("FINAL_SUBMISSION.json must contain a JSON object")
         sub_rel = str(final_meta.get("submission_path") or "submission.py")
-        raw_iter = final_meta.get("iterations", 1)
-        if raw_iter is None:
-            iterations = 1
-        elif isinstance(raw_iter, bool) or not isinstance(raw_iter, int) or raw_iter < 0:
-            raise ValueError(f"FINAL_SUBMISSION.json iterations must be a non-negative integer, got {raw_iter!r}")
-        else:
+        if "iterations" in final_meta:
+            raw_iter = final_meta["iterations"]
+            if isinstance(raw_iter, bool) or not isinstance(raw_iter, int) or raw_iter < 0:
+                raise ValueError(
+                    f"FINAL_SUBMISSION.json iterations must be a non-negative integer, got {raw_iter!r}"
+                )
             iterations = raw_iter
+        else:
+            iterations = 1
     else:
         sub_rel = "submission.py"
 
@@ -2338,7 +2340,12 @@ def run_offline_campaign(
         is_agent_infra_error = (
             not evaluate_starter_directly
             and not is_tampered
-            and (stopped_reason == "error" or submission_missing_or_invalid)
+            and not over_budget
+            and (
+                stopped_reason == "error"
+                or agent_error_reason is not None
+                or submission_missing_or_invalid
+            )
         )
 
         codex_mode_str = "on" if include_codex else "off"
