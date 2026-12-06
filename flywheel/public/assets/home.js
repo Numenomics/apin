@@ -11,7 +11,7 @@
 
   $("#arena-cards").innerHTML = ARENAS.map(
     (a) =>
-      `<a class="arena-card" href="/arenas/#arena=${encodeURIComponent(a.id)}">` +
+      `<a class="arena-card" href="/benchmarks/#arena=${encodeURIComponent(a.id)}">` +
       `<h3><i class="swatch" style="background:${a.color}"></i>${esc(a.label)}</h3>` +
       `<p>${esc(a.desc)}</p>` +
       `<span class="mono">Primary: ${esc(a.metric)}</span></a>`
@@ -179,7 +179,7 @@
       $("#d-k3").textContent = "Worst run err";
       $("#d-k4").textContent = "Per-run S(b, Std)";
       $("#bench-cap").textContent =
-        "Four independent single-mode runs on a 50/50 separated mixture (two left, two right). Replicate-averaging pools them and looks near-exact, while apin scores every independent run on its own and catches all four failures (S = 0.000).";
+        "Four independent chains run on a 50/50 bimodal target: two get stuck in the left mode and two in the right. Averaging across runs hides the mistake and looks accurate, while apin grades each run alone and catches all four failures (0.000).";
       run = {
         steps: 0,
         done: false,

@@ -1,0 +1,283 @@
+{
+  "schema_version": "v3.2-colab-cpu-nutpie",
+  "generated_at": "2026-12-06T13:36:03Z",
+  "cpu": {
+    "machine": "x86_64",
+    "processor": "x86_64",
+    "cpu_count": 2,
+    "python": "3.13.18"
+  },
+  "runs": [
+    {
+      "id": "snap:posterior:cpu-1:core:nutpie_nuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "nutpie_nuts",
+      "method_family": "nutpie_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.944444,
+      "s_standard": 0.777778,
+      "s_precision": 0.0,
+      "primary_score": 0.777778,
+      "wall_s_median": 0.4253,
+      "state": "verified",
+      "method_summary": "Nutpie 0.16.11 Rust NUTS sampler (4 chains x 400+400, cores=1) via blackbox logp_grad callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.833333,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 0.944444
+          },
+          "Standard": {
+            "b_fast": 0.666667,
+            "b_std": 0.833333,
+            "b_high": 0.833333,
+            "weighted_avg": 0.777778
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.4826,
+            "mean_err": 0.0994,
+            "spread_err": 0.0616,
+            "tail_err": 0.0214,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0409
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.3528,
+            "mean_err": 0.0583,
+            "spread_err": 0.0464,
+            "tail_err": 0.0221,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0335
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:34:45Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:nutpie_nuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "nutpie_nuts",
+      "method_family": "nutpie_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.296296,
+      "s_standard": 0.148148,
+      "s_precision": 0.0,
+      "primary_score": 0.148148,
+      "wall_s_median": 1.8516,
+      "state": "verified",
+      "method_summary": "Nutpie 0.16.11 Rust NUTS sampler (4 chains x 400+400, cores=1) via blackbox logp_grad callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.166667,
+            "b_std": 0.277778,
+            "b_high": 0.444444,
+            "weighted_avg": 0.296296
+          },
+          "Standard": {
+            "b_fast": 0.055556,
+            "b_std": 0.111111,
+            "b_high": 0.277778,
+            "weighted_avg": 0.148148
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 1.6881,
+            "mean_err": 0.4833,
+            "spread_err": 0.1334,
+            "tail_err": 0.0446,
+            "query_err": 0.25,
+            "asinh_mmd": 0.2733
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 2.1713,
+            "mean_err": 0.4362,
+            "spread_err": 0.5557,
+            "tail_err": 0.175,
+            "query_err": 0.3,
+            "asinh_mmd": 0.2178
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.4539,
+            "mean_err": 0.0228,
+            "spread_err": 0.0658,
+            "tail_err": 0.018,
+            "query_err": 0.0156,
+            "asinh_mmd": 0.0376
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.8569,
+            "mean_err": 0.5196,
+            "spread_err": 0.9009,
+            "tail_err": 0.2586,
+            "query_err": null,
+            "asinh_mmd": 0.1691
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 12.8041,
+            "mean_err": 0.0596,
+            "spread_err": 0.0774,
+            "tail_err": 0.0219,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0417
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 4.7937,
+            "mean_err": 0.0971,
+            "spread_err": 0.2793,
+            "tail_err": 0.0217,
+            "query_err": 0.0581,
+            "asinh_mmd": 0.0384
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:35:57Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:nutpie_nuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "nutpie_nuts",
+      "method_family": "nutpie_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.888889,
+      "s_standard": 0.777778,
+      "s_precision": 0.0,
+      "primary_score": 0.777778,
+      "wall_s_median": 0.87,
+      "state": "verified",
+      "method_summary": "Nutpie 0.16.11 Rust NUTS sampler (4 chains x 400+400, cores=2) via blackbox logp_grad callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.666667,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 0.888889
+          },
+          "Standard": {
+            "b_fast": 0.666667,
+            "b_std": 0.833333,
+            "b_high": 0.833333,
+            "weighted_avg": 0.777778
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 1.0058,
+            "mean_err": 0.0994,
+            "spread_err": 0.0616,
+            "tail_err": 0.0214,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0409
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.7242,
+            "mean_err": 0.0583,
+            "spread_err": 0.0464,
+            "tail_err": 0.0221,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0335
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:36:03Z"
+    }
+  ]
+}

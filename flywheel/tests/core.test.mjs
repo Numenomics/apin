@@ -19,9 +19,9 @@ describe("Flywheel v3 core: health, auth, registration, rate caps & full purge/p
     assert.equal(cors.status, 204);
     assert.equal(cors.headers.get("Access-Control-Allow-Origin"), "*");
 
-    const asset = await reqJson(env, "GET", "/arenas/");
+    const asset = await reqJson(env, "GET", "/benchmarks/");
     assert.equal(asset.status, 200);
-    assert.equal(asset.json, "STATIC:/arenas/");
+    assert.equal(asset.json, "STATIC:/benchmarks/");
   });
 
   it("supports open provisional registration, invite-code contributor registration, and provisional submission caps", async () => {

@@ -1,0 +1,569 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+
+import { ADMIN, ADMIN_KEY, PUBLIC_DIR, bearer, makeEnv, mintKey, reqJson } from "./helpers.mjs";
+
+function sampleCampaign(overrides = {}) {
+  return {
+    id: "mb:test:1",
+    protocol_id: "apin-model-bench-v1",
+    release_id: "v3-arena-v1",
+    manifest_digest: "sha256:manifest-001",
+    model: "claude-sonnet-4",
+    harness: "claude-code",
+    harness_version: "1.2.0",
+    codex_mode: "off",
+    arena: "posterior",
+    hardware_profile: "cpu-1",
+    suite: "frontier",
+    wall_s_cap: 7200,
+    wall_s_used: 1800,
+    tokens_total: 420000,
+    cost_usd: 2.45,
+    iterations: 18,
+    stopped_reason: "self_declared",
+    infra_status: "ok",
+    artifact_sha256: "sha256:artifact-001",
+    image_digest: "sha256:image-001",
+    created_at: "2026-12-06T10:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
+  it("enforces admin/verifier auth and validates disqualified normalized_utility", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "alice");
+
+    const unauth = await reqJson(env, "POST", "/api/model-bench", { campaign: sampleCampaign(), evals: [] });
+    assert.equal(unauth.status, 401);
+
+    const contrib = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      { campaign: sampleCampaign(), evals: [] },
+      bearer(aliceTok)
+    );
+    assert.equal(contrib.status, 403);
+
+    // Disqualified eval must not carry a non-null normalized_utility
+    const badDisq = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({ id: "mb:bad:disq" }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.0,
+            metric_direction: "higher_is_better",
+            eligibility: "disqualified",
+            normalized_utility: 0.5,
+            eval_digest: "sha256:eval-bad",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(badDisq.status, 400);
+    assert.equal(badDisq.json.error, "disqualified_utility_must_be_null");
+  });
+
+  it("ranks eligible lower_is_better runs ASC and strictly places disqualified 0.0 and infra_miss runs LAST", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    // Eligible run B (Energy Score 0.28, faster wall)
+    const r1 = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:rep:mid",
+          model: "model-b",
+          arena: "repeated",
+          suite: "amortized",
+          wall_s_used: 1200,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "public",
+            native_metric_name: "Energy Score",
+            native_metric_value: 0.24,
+            metric_direction: "lower_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.72,
+            eval_digest: "sha256:pub-mid",
+          },
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "Energy Score",
+            native_metric_value: 0.28,
+            metric_direction: "lower_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.68,
+            eval_digest: "sha256:held-mid",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(r1.status, 201, JSON.stringify(r1.json));
+
+    // Eligible run A (Energy Score 0.14 — best!)
+    const r2 = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:rep:best",
+          model: "model-a",
+          arena: "repeated",
+          suite: "amortized",
+          wall_s_used: 1800,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "Energy Score",
+            native_metric_value: 0.14,
+            metric_direction: "lower_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.91,
+            eval_digest: "sha256:held-best",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(r2.status, 201);
+
+    // Disqualified run with raw native_metric_value = 0.0 (MUST NOT beat valid 0.14 / 0.28!)
+    const r3 = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:rep:disq0",
+          model: "model-cheater",
+          arena: "repeated",
+          suite: "amortized",
+          wall_s_used: 300,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "Energy Score",
+            native_metric_value: 0.0,
+            metric_direction: "lower_is_better",
+            eligibility: "disqualified",
+            normalized_utility: null,
+            failure_mode: "invariance_failed",
+            eval_digest: "sha256:held-disq",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(r3.status, 201);
+
+    // Infra-miss run (ranks after disqualified)
+    const r4 = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:rep:infra",
+          model: "model-crashed",
+          arena: "repeated",
+          suite: "amortized",
+          wall_s_used: 90,
+          stopped_reason: "error",
+          infra_status: "infra_error",
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "Energy Score",
+            native_metric_value: null,
+            metric_direction: "lower_is_better",
+            eligibility: "infra_miss",
+            normalized_utility: null,
+            failure_mode: "container_oom",
+            eval_digest: "sha256:held-infra",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(r4.status, 201);
+
+    const list = await reqJson(
+      env,
+      "GET",
+      "/api/model-bench?arena=repeated&hardware_profile=cpu-1&suite=amortized"
+    );
+    assert.equal(list.status, 200);
+    assert.equal(list.json.ranking_mode, "native_lower_is_better");
+    assert.deepEqual(
+      list.json.runs.map((x) => x.id),
+      ["mb:rep:best", "mb:rep:mid", "mb:rep:disq0", "mb:rep:infra"]
+    );
+    assert.deepEqual(
+      list.json.runs.map((x) => x.rank),
+      [1, 2, null, null]
+    );
+    assert.equal(list.json.runs[1].public_to_heldout_gap, 0.04);
+  });
+
+  it("ranks higher_is_better runs DESC with wall_s_used ASC tie-break, filters by codex_mode, and serves detail checkpoints", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:post:slow-tie",
+          model: "model-slow",
+          codex_mode: "off",
+          wall_s_used: 3600,
+        }),
+        evals: [
+          {
+            checkpoint_label: "1800s",
+            split: "public",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.6,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.6,
+            eval_digest: "sha256:p1",
+          },
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.85,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.85,
+            auarc: 0.74,
+            per_case: [{ case: "case_01", score: 1.0, wall_s: 0.12, status: "pass" }],
+            eval_digest: "sha256:h1",
+          },
+        ],
+      },
+      ADMIN
+    );
+
+    await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:post:fast-tie",
+          model: "model-fast",
+          codex_mode: "off",
+          wall_s_used: 900,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.85,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.85,
+            eval_digest: "sha256:h2",
+          },
+        ],
+      },
+      ADMIN
+    );
+
+    await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:post:codex-on",
+          model: "model-codex",
+          codex_mode: "on",
+          wall_s_used: 1500,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.92,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.92,
+            eval_digest: "sha256:h3",
+          },
+        ],
+      },
+      ADMIN
+    );
+
+    const offOnly = await reqJson(env, "GET", "/api/model-bench?arena=posterior&codex_mode=off");
+    assert.equal(offOnly.status, 200);
+    assert.deepEqual(
+      offOnly.json.runs.map((x) => x.id),
+      ["mb:post:fast-tie", "mb:post:slow-tie"]
+    );
+
+    const detail = await reqJson(env, "GET", "/api/model-bench/mb:post:slow-tie");
+    assert.equal(detail.status, 200);
+    assert.equal(detail.json.campaign.id, "mb:post:slow-tie");
+    assert.equal(detail.json.evals.length, 2);
+    assert.equal(detail.json.final_heldout.auarc, 0.74);
+    assert.equal(detail.json.final_heldout.per_case[0].case, "case_01");
+  });
+
+  it("redirects /arenas* and /autoresearch* cleanly to /benchmarks/ while preserving query params", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    const r1 = await reqJson(env, "GET", "/arenas?arena=posterior&suite=frontier&sub=sub:1");
+    assert.equal(r1.status, 302);
+    const l1 = new URL(r1.headers.get("location"));
+    assert.equal(l1.pathname, "/benchmarks/");
+    assert.equal(l1.searchParams.get("arena"), "posterior");
+    assert.equal(l1.searchParams.get("sub"), "sub:1");
+
+    const r2 = await reqJson(env, "GET", "/autoresearch?arena=posterior&suite=frontier");
+    assert.equal(r2.status, 302);
+    const l2 = new URL(r2.headers.get("location"));
+    assert.equal(l2.pathname, "/benchmarks/");
+    assert.equal(l2.hash, "#subtab=progression");
+
+    // Repeated query params are preserved verbatim
+    const repRes = await reqJson(env, "GET", "/arenas?tag=alpha&tag=beta&arena=posterior");
+    assert.equal(repRes.status, 302);
+    const repLoc = new URL(repRes.headers.get("location"));
+    assert.equal(repLoc.pathname, "/benchmarks/");
+    assert.deepEqual(repLoc.searchParams.getAll("tag"), ["alpha", "beta"]);
+    assert.equal(repLoc.searchParams.get("arena"), "posterior");
+  });
+
+  it("handles >105 campaigns + 200 newer infra-miss rows with limit=1 without D1 bind limits and ranks before limit", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    // Wrap prepare/bind to enforce D1's 100-parameter bind limit
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (sql) => {
+      const stmt = origPrepare(sql);
+      const wrap = (s) => ({
+        ...s,
+        bind(...values) {
+          assert.ok(values.length <= 100, `D1 100-param bind limit exceeded: ${values.length}`);
+          return wrap(s.bind(...values));
+        },
+      });
+      return wrap(stmt);
+    };
+
+    // Insert 110 older eligible campaigns
+    for (let i = 0; i < 110; i += 1) {
+      const score = i === 42 ? 0.99 : 0.4 + (i % 50) * 0.01;
+      const res = await reqJson(
+        env,
+        "POST",
+        "/api/model-bench",
+        {
+          campaign: sampleCampaign({
+            id: `mb:scale:elig:${i}`,
+            model: `model-${i}`,
+            wall_s_used: 1000 + i,
+            created_at: `2026-12-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+          }),
+          evals: [
+            {
+              checkpoint_label: "final",
+              split: "heldout",
+              native_metric_name: "S(b, Standard)",
+              native_metric_value: score,
+              metric_direction: "higher_is_better",
+              eligibility: "eligible",
+              normalized_utility: score,
+              eval_digest: `sha256:scale-elig-${i}`,
+            },
+          ],
+        },
+        ADMIN
+      );
+      assert.equal(res.status, 201);
+    }
+
+    // Insert 200 newer infra_miss campaigns
+    for (let i = 0; i < 200; i += 1) {
+      const res = await reqJson(
+        env,
+        "POST",
+        "/api/model-bench",
+        {
+          campaign: sampleCampaign({
+            id: `mb:scale:infra:${i}`,
+            model: `infra-${i}`,
+            wall_s_used: 10,
+            stopped_reason: "error",
+            infra_status: "infra_error",
+            created_at: `2026-12-06T12:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+          }),
+          evals: [
+            {
+              checkpoint_label: "final",
+              split: "heldout",
+              native_metric_name: "S(b, Standard)",
+              native_metric_value: null,
+              metric_direction: "higher_is_better",
+              eligibility: "infra_miss",
+              normalized_utility: null,
+              failure_mode: "timeout",
+              eval_digest: `sha256:scale-infra-${i}`,
+            },
+          ],
+        },
+        ADMIN
+      );
+      assert.equal(res.status, 201);
+    }
+
+    // limit=1 must return the true eligible leader (mb:scale:elig:42) and never exceed 100 bound params
+    const top1 = await reqJson(env, "GET", "/api/model-bench?arena=posterior&limit=1");
+    assert.equal(top1.status, 200);
+    assert.equal(top1.json.runs.length, 1);
+    assert.equal(top1.json.runs[0].id, "mb:scale:elig:42");
+    assert.equal(top1.json.runs[0].rank, 1);
+
+    // limit=150 (>100) must also succeed without hitting D1 bind limits
+    const top150 = await reqJson(env, "GET", "/api/model-bench?arena=posterior&limit=150");
+    assert.equal(top150.status, 200);
+    assert.equal(top150.json.runs.length, 150);
+    assert.equal(top150.json.runs[0].id, "mb:scale:elig:42");
+  });
+
+  it("rejects incompatible metric_direction, null score on eligible, and malformed per_case with 400", async () => {
+    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY });
+
+    // 1. Incompatible metric_direction (posterior is higher_is_better, not lower_is_better)
+    const badDir = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({ id: "mb:bad:dir", arena: "posterior" }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.8,
+            metric_direction: "lower_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.8,
+            eval_digest: "sha256:bad-dir",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(badDir.status, 400);
+    assert.equal(badDir.json.error, "incompatible_metric_direction");
+
+    // 2. Null native_metric_value on eligible eval
+    const badScore = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({ id: "mb:bad:score" }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: null,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.5,
+            eval_digest: "sha256:bad-score",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(badScore.status, 400);
+    assert.equal(badScore.json.error, "eligible_requires_native_metric_value");
+
+    // 3. per_case: [null]
+    const badPerCase = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({ id: "mb:bad:percase" }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.7,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.7,
+            per_case: [null],
+            eval_digest: "sha256:bad-percase",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(badPerCase.status, 400);
+    assert.equal(badPerCase.json.error, "invalid_per_case");
+
+    // 4. Even if legacy/corrupt DB rows exist with null score or incompatible direction, GET never assigns numeric rank
+    sqlite.exec(`
+      INSERT INTO model_bench_campaigns (
+        id, protocol_id, release_id, manifest_digest, model, harness, codex_mode,
+        arena, hardware_profile, suite, wall_s_cap, wall_s_used, tokens_total,
+        iterations, stopped_reason, infra_status, created_at
+      ) VALUES (
+        'mb:corrupt:1', 'apin-model-bench-v1', 'v3-arena-v1', 'sha256:m', 'bad-model', 'h', 'off',
+        'posterior', 'cpu-1', 'frontier', 7200, 100, 1000, 1, 'self_declared', 'ok', '2026-12-06T00:00:00Z'
+      );
+      INSERT INTO model_bench_evals (
+        id, campaign_id, checkpoint_label, split, native_metric_name, native_metric_value,
+        metric_direction, eligibility, normalized_utility, eval_digest, created_at
+      ) VALUES (
+        'mb:corrupt:1:e1', 'mb:corrupt:1', 'final', 'heldout', 'S(b, Standard)', NULL,
+        'higher_is_better', 'eligible', NULL, 'sha256:e', '2026-12-06T00:00:00Z'
+      );
+    `);
+    const list = await reqJson(env, "GET", "/api/model-bench?arena=posterior");
+    assert.equal(list.status, 200);
+    const corruptRow = list.json.runs.find((r) => r.id === "mb:corrupt:1");
+    assert.ok(corruptRow);
+    assert.equal(corruptRow.rank, null);
+  });
+});

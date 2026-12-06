@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "protocol_id": "apin-model-bench-v1",
+  "release_id": "v3-arena-v1",
+  "note": "No live model-bench campaigns have been posted to this Flywheel instance yet. Below is the protocol schema structure showing how eligible, disqualified, and codex=off/on campaigns are ranked once you run `apin model-bench`.",
+  "is_example_schema": true,
+  "tracks": [
+    { "arena": "posterior", "hardware_profile": "cpu-1", "suite": "frontier", "count": 0 },
+    { "arena": "repeated", "hardware_profile": "cpu-1", "suite": "amortized", "count": 0 }
+  ],
+  "runs": []
+}

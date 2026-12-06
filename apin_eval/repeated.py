@@ -715,6 +715,18 @@ class AmortizedNPESolver:
 
 
 @dataclass(frozen=True)
+class LocalStratumReport:
+    """Per-stratum local Energy Score and coverage diagnostics (Paper 12, likelihood-free safe)."""
+
+    stratum_name: str
+    n_obs: int
+    mean_energy_score: float
+    se_energy_score: float
+    diag_coverage_50: float
+    diag_coverage_90: float
+
+
+@dataclass(frozen=True)
 class RepeatedMethodReport:
     """Paired evaluation results for one method on one generative family."""
 
@@ -738,6 +750,9 @@ class RepeatedMethodReport:
     diag_sbc_ks_stat: float
     diag_sbc_ks_p: float
     diag_sbc_quantity: str
+    # Paper 12: preregistered held-out observation strata (bulk vs tail_rare), likelihood-free safe
+    local_strata: tuple[LocalStratumReport, ...] = ()
+    worst_stratum_energy_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -763,6 +778,29 @@ class RepeatedBenchmarkReport:
     paired_diffs: tuple[RepeatedPairedDiff, ...]
 
 
+def _assign_observation_strata(ys_obs: np.ndarray, *, tail_quantile: float = 0.75) -> dict[str, np.ndarray]:
+    """Preregistered likelihood-free observation strata (`bulk` vs `tail_rare`).
+
+    Uses only the standardized L2 norm of held-out observations `y_obs` (zero reliance on
+    `log_density`), preserving the strict simulator-only contract for SBI entrants while
+    exposing Paper 12's Global SBC Illusion on rare/extreme informative observations.
+    """
+    y = np.asarray(ys_obs, dtype=np.float64)
+    y_mean = np.mean(y, axis=0, keepdims=True)
+    y_std = np.std(y, axis=0, keepdims=True) + 1e-8
+    norms = np.linalg.norm((y - y_mean) / y_std, axis=1)
+    thr = float(np.quantile(norms, tail_quantile))
+    tail_mask = norms > thr
+    # Guarantee at least 1 observation in tail_rare when n_eval >= 5 and norms vary
+    if not np.any(tail_mask) and y.shape[0] >= 2:
+        tail_mask[int(np.argmax(norms))] = True
+    bulk_mask = ~tail_mask
+    if not np.any(bulk_mask) and y.shape[0] >= 2:
+        bulk_mask[int(np.argmin(norms))] = True
+        tail_mask = ~bulk_mask
+    return {"bulk": bulk_mask, "tail_rare": tail_mask}
+
+
 def evaluate_repeated_family(
     family: GenerativeFamily,
     methods_and_artifacts: Sequence[tuple[RepeatedMethod, FrozenArtifact]],
@@ -779,6 +817,7 @@ def evaluate_repeated_family(
     thetas_true = family.sample_prior(n_eval, data_rng)
     ys_obs = family.simulate(thetas_true, data_rng)
     oracles = [family.make_oracle(ys_obs[i]) if family.make_oracle is not None else None for i in range(n_eval)]
+    strata_masks = _assign_observation_strata(ys_obs)
 
     reports: list[RepeatedMethodReport] = []
     for m_idx, (method, artifact) in enumerate(methods_and_artifacts):
@@ -795,6 +834,8 @@ def evaluate_repeated_family(
         cov50_hits = 0
         cov90_hits = 0
         cov_total = 0
+        obs_cov50: list[float] = []
+        obs_cov90: list[float] = []
         sbc_ranks: list[float] = []
         sbc_qty_name = "log_joint" if family.has_log_density else "theta_l2_sq"
 
@@ -813,12 +854,20 @@ def evaluate_repeated_family(
 
             # Diagnostics: empirical 50% and 90% central coverage across coordinates
             w = normalize_weights(out.draws.shape[0], out.log_weights)
+            c50_i = 0
+            c90_i = 0
             for j in range(family.theta_dim):
                 q05, q25, q75, q95 = weighted_quantile(out.draws[:, j], w, [0.05, 0.25, 0.75, 0.95])
                 th_j = float(thetas_true[i, j])
-                cov50_hits += int(q25 <= th_j <= q75)
-                cov90_hits += int(q05 <= th_j <= q95)
+                hit50 = int(q25 <= th_j <= q75)
+                hit90 = int(q05 <= th_j <= q95)
+                c50_i += hit50
+                c90_i += hit90
+                cov50_hits += hit50
+                cov90_hits += hit90
                 cov_total += 1
+            obs_cov50.append(c50_i / max(1, family.theta_dim))
+            obs_cov90.append(c90_i / max(1, family.theta_dim))
 
             # Diagnostic: Modrak data-dependent SBC rank (log_joint if available, else ||theta||^2)
             # Resample weighted draws to unweighted ranks
@@ -860,6 +909,27 @@ def evaluate_repeated_family(
             mean_lq = None
             se_lq = None
 
+        obs_cov50_arr = np.asarray(obs_cov50, dtype=np.float64)
+        obs_cov90_arr = np.asarray(obs_cov90, dtype=np.float64)
+        local_strata_list: list[LocalStratumReport] = []
+        for s_name, s_mask in strata_masks.items():
+            idx_s = np.flatnonzero(s_mask)
+            if idx_s.size == 0:
+                continue
+            es_s = es_arr[idx_s]
+            se_s = float(np.std(es_s, ddof=1) / math.sqrt(idx_s.size)) if idx_s.size > 1 else math.nan
+            local_strata_list.append(
+                LocalStratumReport(
+                    stratum_name=s_name,
+                    n_obs=int(idx_s.size),
+                    mean_energy_score=float(np.mean(es_s)),
+                    se_energy_score=se_s,
+                    diag_coverage_50=float(np.mean(obs_cov50_arr[idx_s])),
+                    diag_coverage_90=float(np.mean(obs_cov90_arr[idx_s])),
+                )
+            )
+        worst_stratum_es = max((st.mean_energy_score for st in local_strata_list), default=None)
+
         ks_res = kstest(np.asarray(sbc_ranks, dtype=np.float64), "uniform")
         reports.append(
             RepeatedMethodReport(
@@ -882,6 +952,8 @@ def evaluate_repeated_family(
                 diag_sbc_ks_stat=float(ks_res.statistic),
                 diag_sbc_ks_p=float(ks_res.pvalue),
                 diag_sbc_quantity=sbc_qty_name,
+                local_strata=tuple(local_strata_list),
+                worst_stratum_energy_score=worst_stratum_es,
             )
         )
 
@@ -950,6 +1022,7 @@ __all__ = [
     "DEFAULT_K_GRID",
     "FrozenArtifact",
     "GenerativeFamily",
+    "LocalStratumReport",
     "ObservationOracle",
     "PerDatasetSolver",
     "PriorOnlyNegativeControl",

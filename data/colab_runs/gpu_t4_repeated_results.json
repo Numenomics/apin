@@ -1,0 +1,108 @@
+{
+  "schema_version": "v3.2-colab-gpu-t4-repeated",
+  "generated_at": "2026-12-06T13:35:57Z",
+  "gpu": {
+    "jax_devices": [
+      "cuda:0"
+    ],
+    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+  },
+  "runs": [
+    {
+      "id": "snap:repeated:gpu-T4:amortized:per_dataset_hmc_t4",
+      "arena": "repeated",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated",
+      "hardware_profile": "gpu-T4",
+      "suite": "amortized",
+      "method": "per_dataset_hmc_t4",
+      "method_family": "per_dataset_hmc_t4",
+      "role": "baseline",
+      "training_provenance": "per_dataset",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.002,
+      "primary_score": 0.1358,
+      "wall_s_median": 0.002,
+      "state": "verified",
+      "method_summary": "Per-dataset MCMC baseline evaluated across K repeated observations on Colab Tesla T4.",
+      "metrics": {
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "t_train_s": 0.0,
+            "t_infer_s": 0.00171,
+            "mean_energy_score": 0.1582,
+            "mean_heldout_log_q": null,
+            "diag_coverage_90": 0.9167,
+            "total_time_k100_s": 0.1696
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "t_train_s": 0.0,
+            "t_infer_s": 0.0023,
+            "mean_energy_score": 0.1134,
+            "mean_heldout_log_q": null,
+            "diag_coverage_90": 0.8778,
+            "total_time_k100_s": 0.2315
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:35:17Z"
+    },
+    {
+      "id": "snap:repeated:gpu-T4:amortized:aegis_amortized_exact",
+      "arena": "repeated",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "repeated",
+      "hardware_profile": "gpu-T4",
+      "suite": "amortized",
+      "method": "aegis_amortized_exact",
+      "method_family": "aegis_amortized_exact",
+      "role": "contender",
+      "training_provenance": "trained_under_meter",
+      "t_train_s": 15.9409,
+      "t_infer_s": 0.14525,
+      "primary_score": 0.13785,
+      "wall_s_median": 0.14525,
+      "state": "verified",
+      "method_summary": "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU with self-healing importance sampling.",
+      "metrics": {
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "t_train_s": 14.618,
+            "t_infer_s": 0.08182,
+            "mean_energy_score": 0.1596,
+            "mean_heldout_log_q": 2.5463,
+            "diag_coverage_90": 0.875,
+            "total_time_k100_s": 20.1601
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "t_train_s": 17.2638,
+            "t_infer_s": 0.20869,
+            "mean_energy_score": 0.1161,
+            "mean_heldout_log_q": 2.4853,
+            "diag_coverage_90": 0.8556,
+            "total_time_k100_s": 26.7936
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:35:57Z"
+    }
+  ]
+}

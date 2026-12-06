@@ -342,3 +342,55 @@ END;
 UPDATE flywheel_counters
 SET value = (SELECT COUNT(DISTINCT lower(author)) FROM submissions WHERE id NOT LIKE 'snap:%')
 WHERE name = 'contributors';
+
+-- Offline Model Autoresearch Benchmark (normalized campaigns + checkpoint/split evals)
+CREATE TABLE IF NOT EXISTS model_bench_campaigns (
+  id TEXT PRIMARY KEY,
+  protocol_id TEXT NOT NULL,
+  release_id TEXT NOT NULL,
+  manifest_digest TEXT NOT NULL,
+  model TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  harness_version TEXT,
+  codex_mode TEXT NOT NULL CHECK (codex_mode IN ('off', 'on')),
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'repeated', 'audit', 'optimum', 'pde')),
+  hardware_profile TEXT NOT NULL CHECK (hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
+  suite TEXT NOT NULL,
+  wall_s_cap REAL NOT NULL,
+  wall_s_used REAL NOT NULL,
+  tokens_total INTEGER NOT NULL,
+  cost_usd REAL,
+  iterations INTEGER NOT NULL,
+  stopped_reason TEXT NOT NULL CHECK (stopped_reason IN ('self_declared', 'wall_cap', 'token_cap', 'eval_cap', 'error')),
+  infra_status TEXT NOT NULL DEFAULT 'ok' CHECK (infra_status IN ('ok', 'infra_error')),
+  artifact_sha256 TEXT,
+  image_digest TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_bench_evals (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES model_bench_campaigns(id) ON DELETE CASCADE,
+  checkpoint_label TEXT NOT NULL,
+  split TEXT NOT NULL CHECK (split IN ('public', 'heldout')),
+  native_metric_name TEXT NOT NULL,
+  native_metric_value REAL,
+  metric_direction TEXT NOT NULL CHECK (metric_direction IN ('higher_is_better', 'lower_is_better')),
+  eligibility TEXT NOT NULL CHECK (eligibility IN ('eligible', 'disqualified', 'infra_miss')),
+  normalized_utility REAL CHECK (normalized_utility IS NULL OR (normalized_utility >= 0.0 AND normalized_utility <= 1.0)),
+  auarc REAL,
+  failure_mode TEXT,
+  seed_panel_digest TEXT,
+  per_case_json TEXT,
+  eval_digest TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_bench_campaigns_board
+  ON model_bench_campaigns (arena, hardware_profile, suite, codex_mode, protocol_id, release_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_model_bench_evals_campaign
+  ON model_bench_evals (campaign_id, split, checkpoint_label, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_model_bench_evals_final
+  ON model_bench_evals (split, checkpoint_label, campaign_id);

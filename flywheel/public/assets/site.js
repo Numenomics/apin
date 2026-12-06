@@ -7,9 +7,9 @@
   const HARLEQUIN_REPO = "https://github.com/Numenomics/harlequin";
 
   const NAV = [
-    { id: "home", href: "/", label: "Overview" },
-    { id: "arenas", href: "/arenas/", label: "Arenas" },
-    { id: "autoresearch", href: "/autoresearch/", label: "Autoresearch" },
+    { id: "home", href: "/", label: "Overview", title: "What apin measures and how it works" },
+    { id: "benchmarks", href: "/benchmarks/", label: "Benchmarks", title: "Compare methods" },
+    { id: "models", href: "/models/", label: "Models", title: "Compare coding agents" },
   ];
 
   /* Single canonical prompt handed to a coding agent (matches README.md & /join.txt). */
@@ -21,7 +21,6 @@
 
   const SUITE_DESC = {
     "posterior/core": "Shipped Stan core models (eight_schools_noncentered, blr) with BridgeStan / stanli / walnutpie reference baselines.",
-    "posterior/core_frontier": "OS-confined real Stan pair (eight_schools_noncentered + centered funnel eight_schools_centered) behind apin-broker.",
     "posterior/frontier": "Exact-truth multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal funnel targets with calibrated asinh-MMD.",
     "posterior/gpu": "White-box 64D JAX/GPU targets on ephemeral Colab T4 with cold-cache compilation timing and FP64 parity checks.",
     "evidence/core": "Exact normalized log Z across Gaussian, bimodal mixture, and heavy-tailed Student-t targets with mandatory shifted-log-Z negative control.",
@@ -242,7 +241,7 @@
       );
     }
     if (s.source === "baseline_snapshot") {
-      pills.push('<span class="pill" title="Measured in Slice 1-6 reports">snapshot</span>');
+      pills.push('<span class="pill" title="Measured in baseline snapshot">snapshot</span>');
     }
     return pills.length ? `<span class="badge-row">${pills.join("")}</span>` : "";
   }
@@ -375,6 +374,8 @@
     claims: (params) => getJSON("/api/claims" + query(params)),
     search: (params) => getJSON("/api/search" + query(params)),
     verifyQueue: (params) => getJSON("/api/verify/queue" + query(params)),
+    modelBench: (params) => getJSON("/api/model-bench" + query(params)),
+    modelBenchDetail: (id) => getJSON("/api/model-bench/" + encodeURIComponent(id)),
   };
 
   /* ---------- unified submission detail drawer (two-level elevator pitches + lineage + scorecard) ---------- */
@@ -690,9 +691,10 @@
     head.innerHTML =
       `<div class="wrap"><a class="wordmark" href="/" aria-label="apin, overview">${ICONS.mark}<span>apin</span></a>` +
       '<nav class="site-nav" aria-label="Site">' +
-      NAV.filter((n) => n.id !== "home")
-        .map((n) => `<a href="${n.href}"${n.id === pageId ? ' aria-current="page"' : ""}>${esc(n.label)}</a>`)
-        .join("") +
+      NAV.map(
+        (n) =>
+          `<a href="${n.href}"${n.id === pageId ? ' aria-current="page"' : ""}${n.title ? ` title="${esc(n.title)}"` : ""}>${esc(n.label)}</a>`
+      ).join("") +
       `<a class="push" href="${REPO}">GitHub</a></nav>` +
       `<button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch between light and dark">${ICONS.sun}</button></div>`;
     document.body.prepend(head);

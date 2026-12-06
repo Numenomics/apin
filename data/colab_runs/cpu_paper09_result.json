@@ -1,0 +1,31 @@
+{
+  "id": "snap:optimum:cpu-1:nonconvex_certified:stein_sos_moments",
+  "arena": "optimum",
+  "output_contract": "optimum",
+  "access_contract": "whitebox",
+  "workload": "single",
+  "hardware_profile": "cpu-1",
+  "suite": "nonconvex_certified",
+  "method": "stein_sos_moments",
+  "method_family": "stein_sos_moments",
+  "role": "contender",
+  "language": "Python",
+  "certified": true,
+  "cert_violations": 0,
+  "s_exploratory": 0.0,
+  "s_standard": 0.0,
+  "s_precision": 0.0,
+  "primary_score": 0.0,
+  "wall_s_median": 0.0614,
+  "state": "verified",
+  "method_summary": "Paper 09: Stein-constrained Lasserre Moment-SOS SDP hierarchy + a posteriori dual certificates.",
+  "metrics": {
+    "paper": "09",
+    "cases": [
+      "rotated_rastrigin_20d",
+      "rotated_ackley_20d",
+      "certified_poly_box_4d"
+    ]
+  },
+  "created_at": "2026-12-06T13:49:22Z"
+}

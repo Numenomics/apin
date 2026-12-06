@@ -304,6 +304,48 @@ export interface ViewStatRow {
   latest_at: string | null;
 }
 
+export interface ModelBenchCampaignRow {
+  id: string;
+  protocol_id: string;
+  release_id: string;
+  manifest_digest: string;
+  model: string;
+  harness: string;
+  harness_version: string | null;
+  codex_mode: "off" | "on";
+  arena: Arena;
+  hardware_profile: HardwareProfile;
+  suite: string;
+  wall_s_cap: number;
+  wall_s_used: number;
+  tokens_total: number;
+  cost_usd: number | null;
+  iterations: number;
+  stopped_reason: "self_declared" | "wall_cap" | "token_cap" | "eval_cap" | "error";
+  infra_status: "ok" | "infra_error";
+  artifact_sha256: string | null;
+  image_digest: string | null;
+  created_at: string;
+}
+
+export interface ModelBenchEvalRow {
+  id: string;
+  campaign_id: string;
+  checkpoint_label: string;
+  split: "public" | "heldout";
+  native_metric_name: string;
+  native_metric_value: number | null;
+  metric_direction: "higher_is_better" | "lower_is_better";
+  eligibility: "eligible" | "disqualified" | "infra_miss";
+  normalized_utility: number | null;
+  auarc: number | null;
+  failure_mode: string | null;
+  seed_panel_digest: string | null;
+  per_case_json: string | null;
+  eval_digest: string;
+  created_at: string;
+}
+
 export type Args = Record<string, unknown>;
 
 export interface Outcome {

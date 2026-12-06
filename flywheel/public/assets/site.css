@@ -1268,7 +1268,7 @@ table.data .sub {
 }
 
 
-/* ---------- v3 elevator pitches, lineage, badges & exclusions ---------- */
+/* ---------- elevator pitches, lineage, badges & exclusions ---------- */
 
 .pitch-card {
   display: grid;
@@ -1458,4 +1458,148 @@ table.data .sub {
 .drawer-section {
   display: grid;
   gap: 8px;
+}
+
+/* ---------- track pills & unified sub-tabs ---------- */
+
+.track-bar {
+  display: grid;
+  gap: 12px;
+  padding: 14px 0 16px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.track-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  align-items: center;
+}
+
+.track-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--rule-2);
+  background: var(--panel);
+  color: var(--ink-2);
+  padding: 6px 12px;
+  border-radius: var(--r);
+  font: 600 0.86rem/1.1 var(--sans);
+  cursor: pointer;
+}
+
+.track-pill:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.track-pill[aria-selected="true"],
+.track-pill.active {
+  background: var(--ink);
+  color: var(--paper);
+  border-color: var(--ink);
+}
+
+.track-pill .count-chip {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  opacity: 0.72;
+}
+
+.track-pill.unpopulated {
+  border-style: dotted;
+  color: var(--ink-3);
+}
+
+.suite-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--sans);
+  font-size: 0.86rem;
+  color: var(--ink-2);
+}
+
+.suite-pill {
+  appearance: none;
+  border: 1px solid var(--rule-2);
+  background: transparent;
+  color: var(--ink-2);
+  padding: 4px 10px;
+  border-radius: var(--r);
+  font: 600 0.82rem/1.1 var(--sans);
+  cursor: pointer;
+}
+
+.suite-pill[aria-pressed="true"],
+.suite-pill.active {
+  background: var(--sunk);
+  color: var(--ink);
+  border-color: var(--ink);
+}
+
+.subtab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  border-bottom: 1px solid var(--ink);
+  margin: 18px 0 20px;
+}
+
+.subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.subtab-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 10px 14px;
+  font: 600 0.94rem/1 var(--sans);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+
+.subtab-btn:hover {
+  color: var(--ink);
+}
+
+.subtab-btn[aria-selected="true"] {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.track-drawer-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-family: var(--sans);
+  font-size: 0.84rem;
+  color: var(--ink-2);
+}
+
+.track-drawer-panel {
+  padding: 12px 14px;
+  border: 1px dashed var(--rule-2);
+  border-radius: var(--r);
+  background: var(--sunk);
+  display: grid;
+  gap: 10px;
+}
+
+.track-drawer-panel h4 {
+  font-family: var(--sans);
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink-2);
 }

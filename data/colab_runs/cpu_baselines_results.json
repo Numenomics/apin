@@ -1,0 +1,1852 @@
+{
+  "schema_version": "v3.2-colab-cpu-baselines",
+  "generated_at": "2026-12-06T13:30:51Z",
+  "cpu": {
+    "machine": "x86_64",
+    "processor": "x86_64",
+    "cpu_count": 2,
+    "python": "3.13.18"
+  },
+  "runs": [
+    {
+      "id": "snap:posterior:cpu-1:core:cmdstan_nuts_cold",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "cmdstan_nuts_cold",
+      "method_family": "cmdstan_nuts",
+      "role": "baseline",
+      "language": "C++",
+      "timing_mode": "cold",
+      "s_exploratory": 0.177778,
+      "s_standard": 0.133333,
+      "s_precision": null,
+      "primary_score": 0.133333,
+      "wall_s_median": 11.4833,
+      "state": "verified",
+      "method_summary": "CmdStan 2.40.0 NUTS (cold, 1 vCPU, 4 chains x 400+400) on shipped Stan core models on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.533333,
+            "weighted_avg": 0.177778
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.4,
+            "weighted_avg": 0.133333
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "blr",
+            "ok": "3/3",
+            "wall_s": 11.19,
+            "mean_err": 0.0449,
+            "spread_err": 0.0366,
+            "tail_err": 0.0225,
+            "query_err": 0.0211,
+            "asinh_mmd": null
+          },
+          {
+            "case": "eight_schools_noncentered",
+            "ok": "3/3",
+            "wall_s": 11.4833,
+            "mean_err": 0.0423,
+            "spread_err": 0.0554,
+            "tail_err": 0.015,
+            "query_err": 0.0211,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gp_regr",
+            "ok": "3/3",
+            "wall_s": 21.2055,
+            "mean_err": 0.0381,
+            "spread_err": 0.063,
+            "tail_err": 0.0125,
+            "query_err": 0.0267,
+            "asinh_mmd": null
+          },
+          {
+            "case": "garch11",
+            "ok": "3/3",
+            "wall_s": 10.8762,
+            "mean_err": 0.0402,
+            "spread_err": 0.0364,
+            "tail_err": 0.01,
+            "query_err": 0.0439,
+            "asinh_mmd": null
+          },
+          {
+            "case": "low_dim_gauss_mix",
+            "ok": "3/3",
+            "wall_s": 23.6548,
+            "mean_err": 0.0491,
+            "spread_err": 0.0728,
+            "tail_err": 0.0131,
+            "query_err": 0.0217,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "cmdstan",
+          "access_contract": "whitebox",
+          "timing_policy": "cold",
+          "package_version": "unknown",
+          "git_sha": null,
+          "cpu_cores_pinned": 1,
+          "hardware_profile": "cpu-1",
+          "parent_clock_used": true,
+          "extra": {
+            "stan_threads": "false"
+          }
+        }
+      },
+      "created_at": "2026-12-06T13:19:21Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:cmdstan_nuts_warm",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "cmdstan_nuts_warm",
+      "method_family": "cmdstan_nuts",
+      "role": "baseline",
+      "language": "C++",
+      "timing_mode": "warm",
+      "s_exploratory": 0.777778,
+      "s_standard": 0.577778,
+      "s_precision": null,
+      "primary_score": 0.577778,
+      "wall_s_median": 0.2499,
+      "state": "verified",
+      "method_summary": "CmdStan 2.40.0 NUTS (warm, 1 vCPU, 4 chains x 400+400) on shipped Stan core models on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.733333,
+            "b_std": 0.733333,
+            "b_high": 0.866667,
+            "weighted_avg": 0.777778
+          },
+          "Standard": {
+            "b_fast": 0.533333,
+            "b_std": 0.533333,
+            "b_high": 0.666667,
+            "weighted_avg": 0.577778
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "blr",
+            "ok": "3/3",
+            "wall_s": 0.2499,
+            "mean_err": 0.0449,
+            "spread_err": 0.0366,
+            "tail_err": 0.0225,
+            "query_err": 0.0211,
+            "asinh_mmd": null
+          },
+          {
+            "case": "eight_schools_noncentered",
+            "ok": "3/3",
+            "wall_s": 0.1114,
+            "mean_err": 0.0423,
+            "spread_err": 0.0554,
+            "tail_err": 0.015,
+            "query_err": 0.0211,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gp_regr",
+            "ok": "3/3",
+            "wall_s": 0.1449,
+            "mean_err": 0.0381,
+            "spread_err": 0.063,
+            "tail_err": 0.0125,
+            "query_err": 0.0267,
+            "asinh_mmd": null
+          },
+          {
+            "case": "garch11",
+            "ok": "3/3",
+            "wall_s": 0.7379,
+            "mean_err": 0.0402,
+            "spread_err": 0.0364,
+            "tail_err": 0.01,
+            "query_err": 0.0439,
+            "asinh_mmd": null
+          },
+          {
+            "case": "low_dim_gauss_mix",
+            "ok": "3/3",
+            "wall_s": 7.423,
+            "mean_err": 0.0491,
+            "spread_err": 0.0728,
+            "tail_err": 0.0131,
+            "query_err": 0.0217,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "cmdstan",
+          "access_contract": "whitebox",
+          "timing_policy": "warm",
+          "package_version": "unknown",
+          "git_sha": null,
+          "cpu_cores_pinned": 1,
+          "hardware_profile": "cpu-1",
+          "parent_clock_used": true,
+          "extra": {
+            "stan_threads": "false"
+          }
+        }
+      },
+      "created_at": "2026-12-06T13:23:07Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:stanli_nuts_cold",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "stanli_nuts_cold",
+      "method_family": "stanli_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "cold",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": null,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Stanli 0.34.0 Rust Stan compiler + multinomial NUTS (cold, 1 vCPU, 4 chains x 400+400) on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "blr",
+            "ok": "0/3",
+            "wall_s": 0.1071,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "eight_schools_noncentered",
+            "ok": "0/3",
+            "wall_s": 0.1384,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gp_regr",
+            "ok": "0/3",
+            "wall_s": 0.1314,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "garch11",
+            "ok": "0/3",
+            "wall_s": 0.1397,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "low_dim_gauss_mix",
+            "ok": "0/3",
+            "wall_s": 0.1444,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "stanli",
+          "access_contract": "whitebox",
+          "timing_policy": "cold",
+          "package_version": "unknown",
+          "git_sha": null,
+          "cpu_cores_pinned": 1,
+          "hardware_profile": "cpu-1",
+          "parent_clock_used": true
+        }
+      },
+      "created_at": "2026-12-06T13:23:09Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:stanli_nuts_warm",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "stanli_nuts_warm",
+      "method_family": "stanli_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.888889,
+      "s_standard": 0.644444,
+      "s_precision": null,
+      "primary_score": 0.644444,
+      "wall_s_median": 0.144,
+      "state": "verified",
+      "method_summary": "Stanli 0.34.0 Rust Stan compiler + multinomial NUTS (warm, 1 vCPU, 4 chains x 400+400) on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.8,
+            "b_std": 0.933333,
+            "b_high": 0.933333,
+            "weighted_avg": 0.888889
+          },
+          "Standard": {
+            "b_fast": 0.6,
+            "b_std": 0.666667,
+            "b_high": 0.666667,
+            "weighted_avg": 0.644444
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "blr",
+            "ok": "3/3",
+            "wall_s": 0.1112,
+            "mean_err": 0.0495,
+            "spread_err": 0.0603,
+            "tail_err": 0.0138,
+            "query_err": 0.0499,
+            "asinh_mmd": null
+          },
+          {
+            "case": "eight_schools_noncentered",
+            "ok": "3/3",
+            "wall_s": 0.068,
+            "mean_err": 0.0576,
+            "spread_err": 0.0514,
+            "tail_err": 0.0137,
+            "query_err": 0.0045,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gp_regr",
+            "ok": "3/3",
+            "wall_s": 0.1299,
+            "mean_err": 0.0525,
+            "spread_err": 0.0713,
+            "tail_err": 0.0125,
+            "query_err": 0.0296,
+            "asinh_mmd": null
+          },
+          {
+            "case": "garch11",
+            "ok": "3/3",
+            "wall_s": 0.8145,
+            "mean_err": 0.0496,
+            "spread_err": 0.0483,
+            "tail_err": 0.0156,
+            "query_err": 0.0591,
+            "asinh_mmd": null
+          },
+          {
+            "case": "low_dim_gauss_mix",
+            "ok": "3/3",
+            "wall_s": 1.8027,
+            "mean_err": 0.0426,
+            "spread_err": 0.0353,
+            "tail_err": 0.0112,
+            "query_err": 0.055,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "stanli",
+          "access_contract": "whitebox",
+          "timing_policy": "warm",
+          "package_version": "0.34.0",
+          "git_sha": null,
+          "cpu_cores_pinned": 1,
+          "hardware_profile": "cpu-1",
+          "parent_clock_used": true
+        }
+      },
+      "created_at": "2026-12-06T13:23:18Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:nutpie_nuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "nutpie_nuts",
+      "method_family": "nutpie_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Nutpie 0.16.11 Rust NUTS sampler (4 chains x 400+400, cores=1) via blackbox logp_grad callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {}
+      },
+      "created_at": "2026-12-06T13:23:18Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:walnutpie_walnuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "walnutpie_walnuts",
+      "method_family": "walnutpie_walnuts",
+      "role": "baseline",
+      "language": "C++",
+      "timing_mode": "warm",
+      "s_exploratory": 0.444444,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.8474,
+      "state": "verified",
+      "method_summary": "Walnutpie 0.0.3 adaptive-micro-step WALNUTS sampler (4 chains x 300+300, cores=1) via blackbox callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.333333,
+            "b_std": 0.5,
+            "b_high": 0.5,
+            "weighted_avg": 0.444444
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.9295,
+            "mean_err": 0.133,
+            "spread_err": 0.2011,
+            "tail_err": 0.0572,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0795
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.7653,
+            "mean_err": 0.1198,
+            "spread_err": 0.0849,
+            "tail_err": 0.0376,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0555
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "walnutpie",
+          "access_contract": "blackbox",
+          "timing_policy": "warm",
+          "package_version": "0.0.3",
+          "git_sha": null,
+          "cpu_cores_pinned": 1,
+          "hardware_profile": "cpu-1",
+          "parent_clock_used": true,
+          "extra": {
+            "stan_threads": "false"
+          }
+        }
+      },
+      "created_at": "2026-12-06T13:23:24Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:single_chain_hmc",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "single_chain_hmc",
+      "method_family": "single_chain_hmc",
+      "role": "baseline",
+      "language": "Python",
+      "timing_mode": null,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Single-chain adaptive HMC baseline on exact-truth core posteriors on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:23:24Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:nutpie_nuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "nutpie_nuts",
+      "method_family": "nutpie_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Nutpie 0.16.11 Rust NUTS sampler (4 chains x 400+400, cores=1) via blackbox logp_grad callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {}
+      },
+      "created_at": "2026-12-06T13:23:41Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:walnutpie_walnuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "walnutpie_walnuts",
+      "method_family": "walnutpie_walnuts",
+      "role": "baseline",
+      "language": "C++",
+      "timing_mode": "warm",
+      "s_exploratory": 0.166667,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 2.1459,
+      "state": "verified",
+      "method_summary": "Walnutpie 0.0.3 adaptive-micro-step WALNUTS sampler (4 chains x 300+300, cores=1) via blackbox callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.222222,
+            "b_high": 0.277778,
+            "weighted_avg": 0.166667
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 1.4279,
+            "mean_err": 0.4436,
+            "spread_err": 0.1296,
+            "tail_err": 0.064,
+            "query_err": 0.2176,
+            "asinh_mmd": 0.2414
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 1.7182,
+            "mean_err": 0.1669,
+            "spread_err": 0.0724,
+            "tail_err": 0.0181,
+            "query_err": 0.1,
+            "asinh_mmd": 0.077
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 1.6092,
+            "mean_err": 0.0313,
+            "spread_err": 0.13,
+            "tail_err": 0.0289,
+            "query_err": 0.0208,
+            "asinh_mmd": 0.0471
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 2.1657,
+            "mean_err": 0.3677,
+            "spread_err": 0.7044,
+            "tail_err": 0.0869,
+            "query_err": 0.1465,
+            "asinh_mmd": 0.1217
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 4.9318,
+            "mean_err": 1.0302,
+            "spread_err": 0.4688,
+            "tail_err": 0.2519,
+            "query_err": 0.0,
+            "asinh_mmd": 0.2019
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 5.05,
+            "mean_err": 0.2571,
+            "spread_err": 0.2495,
+            "tail_err": 0.0291,
+            "query_err": 0.1575,
+            "asinh_mmd": 0.0844
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "walnutpie",
+          "access_contract": "blackbox",
+          "timing_policy": "warm",
+          "package_version": "0.0.3",
+          "git_sha": null,
+          "cpu_cores_pinned": 1,
+          "hardware_profile": "cpu-1",
+          "parent_clock_used": true,
+          "extra": {
+            "stan_threads": "false"
+          }
+        }
+      },
+      "created_at": "2026-12-06T13:24:32Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:single_chain_hmc",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "single_chain_hmc",
+      "method_family": "single_chain_hmc",
+      "role": "baseline",
+      "language": "Python",
+      "timing_mode": null,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Single-chain adaptive HMC baseline on exact-truth frontier posteriors on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:24:32Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:bayessort",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "bayessort",
+      "method_family": "bayessort",
+      "role": "contender",
+      "language": "Python",
+      "timing_mode": null,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Parallel tempered particle ensemble with rank-ordered resampling and local HMC rejuvenation across modes.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:24:32Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:pathfinder_warp",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "pathfinder_warp",
+      "method_family": "pathfinder_warp",
+      "role": "contender",
+      "language": "Python",
+      "timing_mode": null,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Multi-path L-BFGS variational Pathfinder initialization paired with importance-resampled local warping.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:24:32Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:nonlinear_annealing",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "nonlinear_annealing",
+      "method_family": "nonlinear_annealing",
+      "role": "contender",
+      "language": "Python",
+      "timing_mode": null,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Tempered SMC with nonlinear inverse-temperature path and adaptive ESS-triggered resampling.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:24:32Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:cmdstan_nuts_warm",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "cmdstan_nuts_warm",
+      "method_family": "cmdstan_nuts",
+      "role": "baseline",
+      "language": "C++",
+      "timing_mode": "warm",
+      "s_exploratory": 0.777778,
+      "s_standard": 0.577778,
+      "s_precision": null,
+      "primary_score": 0.577778,
+      "wall_s_median": 0.1666,
+      "state": "verified",
+      "method_summary": "CmdStan 2.40.0 NUTS (warm, 2 vCPU, 4 chains x 400+400) on shipped Stan core models on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.733333,
+            "b_std": 0.733333,
+            "b_high": 0.866667,
+            "weighted_avg": 0.777778
+          },
+          "Standard": {
+            "b_fast": 0.533333,
+            "b_std": 0.533333,
+            "b_high": 0.666667,
+            "weighted_avg": 0.577778
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "blr",
+            "ok": "3/3",
+            "wall_s": 0.1666,
+            "mean_err": 0.0449,
+            "spread_err": 0.0366,
+            "tail_err": 0.0225,
+            "query_err": 0.0211,
+            "asinh_mmd": null
+          },
+          {
+            "case": "eight_schools_noncentered",
+            "ok": "3/3",
+            "wall_s": 0.1405,
+            "mean_err": 0.0423,
+            "spread_err": 0.0554,
+            "tail_err": 0.015,
+            "query_err": 0.0211,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gp_regr",
+            "ok": "3/3",
+            "wall_s": 0.1286,
+            "mean_err": 0.0381,
+            "spread_err": 0.063,
+            "tail_err": 0.0125,
+            "query_err": 0.0267,
+            "asinh_mmd": null
+          },
+          {
+            "case": "garch11",
+            "ok": "3/3",
+            "wall_s": 0.6314,
+            "mean_err": 0.0402,
+            "spread_err": 0.0364,
+            "tail_err": 0.01,
+            "query_err": 0.0439,
+            "asinh_mmd": null
+          },
+          {
+            "case": "low_dim_gauss_mix",
+            "ok": "3/3",
+            "wall_s": 5.0794,
+            "mean_err": 0.0491,
+            "spread_err": 0.0728,
+            "tail_err": 0.0131,
+            "query_err": 0.0217,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "cmdstan",
+          "access_contract": "whitebox",
+          "timing_policy": "warm",
+          "package_version": "unknown",
+          "git_sha": null,
+          "cpu_cores_pinned": 2,
+          "hardware_profile": "cpu-N",
+          "parent_clock_used": true,
+          "extra": {
+            "stan_threads": "true"
+          }
+        }
+      },
+      "created_at": "2026-12-06T13:30:35Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:stanli_nuts_warm",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "stanli_nuts_warm",
+      "method_family": "stanli_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.888889,
+      "s_standard": 0.644444,
+      "s_precision": null,
+      "primary_score": 0.644444,
+      "wall_s_median": 0.1336,
+      "state": "verified",
+      "method_summary": "Stanli 0.34.0 Rust Stan compiler + multinomial NUTS (warm, 2 vCPU, 4 chains x 400+400) on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.8,
+            "b_std": 0.933333,
+            "b_high": 0.933333,
+            "weighted_avg": 0.888889
+          },
+          "Standard": {
+            "b_fast": 0.6,
+            "b_std": 0.666667,
+            "b_high": 0.666667,
+            "weighted_avg": 0.644444
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "blr",
+            "ok": "3/3",
+            "wall_s": 0.1051,
+            "mean_err": 0.0495,
+            "spread_err": 0.0603,
+            "tail_err": 0.0138,
+            "query_err": 0.0499,
+            "asinh_mmd": null
+          },
+          {
+            "case": "eight_schools_noncentered",
+            "ok": "3/3",
+            "wall_s": 0.0715,
+            "mean_err": 0.0576,
+            "spread_err": 0.0514,
+            "tail_err": 0.0137,
+            "query_err": 0.0045,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gp_regr",
+            "ok": "3/3",
+            "wall_s": 0.1286,
+            "mean_err": 0.0525,
+            "spread_err": 0.0713,
+            "tail_err": 0.0125,
+            "query_err": 0.0296,
+            "asinh_mmd": null
+          },
+          {
+            "case": "garch11",
+            "ok": "3/3",
+            "wall_s": 0.8116,
+            "mean_err": 0.0496,
+            "spread_err": 0.0483,
+            "tail_err": 0.0156,
+            "query_err": 0.0591,
+            "asinh_mmd": null
+          },
+          {
+            "case": "low_dim_gauss_mix",
+            "ok": "3/3",
+            "wall_s": 1.844,
+            "mean_err": 0.0426,
+            "spread_err": 0.0353,
+            "tail_err": 0.0112,
+            "query_err": 0.055,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "stanli",
+          "access_contract": "whitebox",
+          "timing_policy": "warm",
+          "package_version": "0.34.0",
+          "git_sha": null,
+          "cpu_cores_pinned": 2,
+          "hardware_profile": "cpu-N",
+          "parent_clock_used": true
+        }
+      },
+      "created_at": "2026-12-06T13:30:44Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:nutpie_nuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "nutpie_nuts",
+      "method_family": "nutpie_nuts",
+      "role": "baseline",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Nutpie 0.16.11 Rust NUTS sampler (4 chains x 400+400, cores=2) via blackbox logp_grad callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "0/3",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {}
+      },
+      "created_at": "2026-12-06T13:30:44Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:walnutpie_walnuts",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "walnutpie_walnuts",
+      "method_family": "walnutpie_walnuts",
+      "role": "baseline",
+      "language": "C++",
+      "timing_mode": "warm",
+      "s_exploratory": 0.555556,
+      "s_standard": 0.166667,
+      "s_precision": 0.0,
+      "primary_score": 0.166667,
+      "wall_s_median": 0.9437,
+      "state": "verified",
+      "method_summary": "Walnutpie 0.0.3 adaptive-micro-step WALNUTS sampler (4 chains x 300+300, cores=2) via blackbox callback on Colab CPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.333333,
+            "b_std": 0.666667,
+            "b_high": 0.666667,
+            "weighted_avg": 0.555556
+          },
+          "Standard": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.9287,
+            "mean_err": 0.1322,
+            "spread_err": 0.1104,
+            "tail_err": 0.0302,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0845
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.9588,
+            "mean_err": 0.0978,
+            "spread_err": 0.0719,
+            "tail_err": 0.0268,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0488
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "protocol": {
+          "adapter": "walnutpie",
+          "access_contract": "blackbox",
+          "timing_policy": "warm",
+          "package_version": "0.0.3",
+          "git_sha": null,
+          "cpu_cores_pinned": 2,
+          "hardware_profile": "cpu-N",
+          "parent_clock_used": true,
+          "extra": {
+            "stan_threads": "false"
+          }
+        }
+      },
+      "created_at": "2026-12-06T13:30:51Z"
+    }
+  ]
+}

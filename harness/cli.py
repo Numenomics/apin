@@ -307,6 +307,25 @@ def _main(argv: list[str] | None = None) -> int:
     nt.add_argument("--url", help="override APIN_FLYWHEEL_URL")
     nt.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
 
+    bb = sub.add_parser("bench-bundle", help="build a stripped offline model-bench workspace bundle")
+    bb.add_argument("--lane", default="posterior/cpu-1/frontier", help="target lane (default: posterior/cpu-1/frontier)")
+    bb.add_argument("--release", required=True, help="release identifier, e.g. v3-bench-r1")
+    bb.add_argument("--out", type=Path, required=True, help="output directory for the stripped workspace")
+    bb.add_argument("--codex", choices=("off", "on"), default="off", help="include stripped technique cards (default: off)")
+
+    mb = sub.add_parser("model-bench", help="run an offline model autoresearch campaign and score on sealed holdout")
+    mb.add_argument("--model", required=True, help="pinned model identifier")
+    mb.add_argument("--lane", default="posterior/cpu-1/frontier", help="target lane (default: posterior/cpu-1/frontier)")
+    mb.add_argument("--release", default="v3-bench-r1", help="release identifier (default: v3-bench-r1)")
+    mb.add_argument("--harness", default="custom", help="agent harness name")
+    mb.add_argument("--codex", choices=("off", "on"), default="off", help="include stripped codex cards (default: off)")
+    mb.add_argument("--wall-cap", type=float, default=300.0, help="wall-time cap in seconds (default: 300)")
+    mb.add_argument("--token-cap", type=int, default=None, help="optional hard token cap")
+    mb.add_argument("--eval-cap", type=int, default=200, help="public_eval invocation cap (default: 200)")
+    mb.add_argument("--replicates", type=int, default=2, help="held-out referee replicates per case (default: 2)")
+    mb.add_argument("--agent-cmd", nargs="+", default=None, help="optional command to launch the offline agent inside workspace")
+    mb.add_argument("--out-json", type=Path, default=None, help="optional path to write campaign + eval JSON payload")
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Backward-compatible legacy `apin v3 <subcommand>` alias without exposing `v3` in `--help`.
     if raw_argv and raw_argv[0] == "v3":
@@ -422,6 +441,50 @@ def _main(argv: list[str] | None = None) -> int:
         if res is None:
             print("No Flywheel token configured. Run `uv run apin register --handle <you>` first.", file=sys.stderr)
             return 1
+        print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "bench-bundle":
+        from . import model_bench
+
+        info = model_bench.build_bench_bundle(
+            a.lane,
+            a.release,
+            a.out,
+            include_codex=(a.codex == "on"),
+        )
+        print(
+            json.dumps(
+                {
+                    "lane": info.lane,
+                    "release_id": info.release_id,
+                    "out_dir": str(info.out_dir),
+                    "bundle_digest": info.bundle_digest,
+                    "public_case_ids": list(info.public_case_ids),
+                    "include_codex": info.include_codex,
+                    "files": list(info.files),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if a.cmd == "model-bench":
+        from . import model_bench
+
+        res = model_bench.run_offline_campaign(
+            lane=a.lane,
+            release_id=a.release,
+            model=a.model,
+            harness=a.harness,
+            agent_cmd=a.agent_cmd,
+            include_codex=(a.codex == "on"),
+            wall_cap_seconds=a.wall_cap,
+            token_cap=a.token_cap,
+            eval_cap=a.eval_cap,
+            n_holdout_replicates=a.replicates,
+        )
+        if a.out_json is not None:
+            a.out_json.parent.mkdir(parents=True, exist_ok=True)
+            a.out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(json.dumps(res, indent=2))
         return 0
     return 2

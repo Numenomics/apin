@@ -1,0 +1,919 @@
+"""Unit tests for the apin eval suite redesign, peer baselines, and offline model-bench."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import math
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from apin_eval.baselines import BaselineProtocolMetadata
+from apin_eval.baselines.cmdstan import cmdstan_version_and_sha, discover_cmdstan_path
+from apin_eval.baselines.nutpie_adapter import run_nutpie_blackbox, run_nutpie_whitebox_stan
+from apin_eval.baselines.stanli import run_stanli_baseline
+from apin_eval.baselines.walnutpie_adapter import run_walnutpie_baseline, walnutpie_fork_sha
+from apin_eval.contracts import DEFAULT_BUDGETS, DEFAULT_RUNGS, RunSubmission
+from apin_eval.diagnostics import (
+    compute_hurwitz_psis_diagnostics,
+    compute_straggler_telemetry,
+    preserve_chain_identity,
+    rank_normalized_split_rhat,
+)
+from apin_eval.manifests import (
+    V2_MANIFESTS,
+    IllConditionedGaussian100DTarget,
+    StudentTMixture10DTarget,
+    build_core_v2_manifest,
+    build_frontier_v2_manifest,
+    build_highd_forward_v2_manifest,
+    build_optimum_v2_manifest,
+    get_v2_manifest,
+    make_coupled_hjb_lqg_16d,
+    make_rotated_ackley_20d,
+    make_rotated_rastrigin_20d,
+)
+from apin_eval.panels import ExactCorrelatedGaussianTarget, build_exact_corr_gauss_case
+from apin_eval.repeated import (
+    AmortizedNPESolver,
+    PerDatasetSolver,
+    PriorOnlyNegativeControl,
+    evaluate_repeated_family,
+    make_amortized_gaussian_linear_family,
+    make_sbi_ar1_trajectory_family,
+    meter_training,
+)
+from apin_eval.scorer import score_benchmark
+from harness.model_bench import (
+    FORBIDDEN_BUNDLE_PATTERNS,
+    AffineTransformedOracle,
+    OfflineInferenceProxy,
+    UnconstrainedAffineTransform,
+    build_bench_bundle,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# 1. Papers 02 & 11: Uncapped Split-Rhat with Chain Identity
+# ---------------------------------------------------------------------------
+
+
+def test_uncapped_split_rhat_distinct_constant_chains_returns_inf() -> None:
+    # 4 chains, 20 draws, 2 dims: dim 0 stuck at distinct constants, dim 1 normal
+    rng = np.random.default_rng(7)
+    chains = rng.standard_normal((4, 20, 2))
+    for c in range(4):
+        chains[c, :, 0] = float(c) * 1.5
+    res = rank_normalized_split_rhat(chains)
+    assert math.isinf(res.rhat_per_dim[0])
+    assert res.status_per_dim[0] == "divergent_constant_chains"
+    assert res.status_per_dim[1] == "ok"
+    assert math.isfinite(res.rhat_per_dim[1])
+    assert math.isinf(res.max_rhat)
+    assert res.status == "divergent_constant_chains"
+
+
+def test_uncapped_split_rhat_identical_constant_chains_never_one() -> None:
+    chains = np.full((4, 24, 2), 3.14159, dtype=np.float64)
+    res = rank_normalized_split_rhat(chains)
+    assert res.status == "undefined_identical_constants"
+    assert all(st == "undefined_identical_constants" for st in res.status_per_dim)
+    assert all(math.isnan(v) for v in res.rhat_per_dim)
+    assert math.isnan(res.max_rhat)
+
+
+def test_uncapped_split_rhat_normal_chains_and_identity() -> None:
+    rng = np.random.default_rng(42)
+    chains = rng.standard_normal((4, 200, 3))
+    flat, preserved = preserve_chain_identity(chains)
+    assert flat.shape == (800, 3)
+    assert preserved is not None and preserved.shape == (4, 200, 3)
+
+    res = rank_normalized_split_rhat(preserved)
+    assert res.status == "ok"
+    assert all(0.95 <= v <= 1.05 for v in res.rhat_per_dim)
+    assert 0.95 <= res.max_rhat <= 1.05
+
+
+# ---------------------------------------------------------------------------
+# 2. Paper 11: Straggler Prefix-Survival Telemetry
+# ---------------------------------------------------------------------------
+
+
+def test_straggler_prefix_survival_telemetry() -> None:
+    clean = compute_straggler_telemetry(
+        scheduled_count=4,
+        completed_count=4,
+        timed_out_count=0,
+        committed_steps=[500, 500, 500, 500],
+        target_steps_per_unit=500,
+    )
+    assert clean.prefix_survival_rate == pytest.approx(1.0)
+    assert clean.completion_rate == pytest.approx(1.0)
+    assert clean.straggler_bias_flag is False
+
+    biased = compute_straggler_telemetry(
+        scheduled_count=4,
+        completed_count=2,
+        timed_out_count=2,
+        committed_steps=[500, 500, 100],  # 4th unit dropped completely -> padded with 0
+        target_steps_per_unit=500,
+    )
+    # Expected: (1.0 + 1.0 + 0.2 + 0.0) / 4 = 0.55
+    assert biased.prefix_survival_rate == pytest.approx(0.55)
+    assert biased.completion_rate == pytest.approx(0.5)
+    assert biased.straggler_bias_flag is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Paper 14: Side-by-Side Hurwitz-Zeta PSIS Diagnostics (Metadata Only)
+# ---------------------------------------------------------------------------
+
+
+def test_hurwitz_psis_diagnostics_constant_and_heavy_tail() -> None:
+    const_lw = np.zeros(200, dtype=np.float64)
+    d_const = compute_hurwitz_psis_diagnostics(const_lw)
+    assert d_const.k_hat == 0.0
+    assert d_const.k_hat_2nd == 0.0
+    assert d_const.k_hat_safe == 0.0
+    assert d_const.reliability_tier == "good"
+    assert d_const.diagnostic_only is True
+
+    # Heavy-tailed importance weights (log-weights from exponential with large scale -> Pareto tail)
+    rng = np.random.default_rng(123)
+    heavy_lw = rng.exponential(scale=1.2, size=1000)
+    d_heavy = compute_hurwitz_psis_diagnostics(heavy_lw)
+    assert d_heavy.diagnostic_only is True
+    assert d_heavy.k_hat > 0.4
+    assert d_heavy.k_hat_2nd == pytest.approx(d_heavy.k_hat_gmr + 0.5 * d_heavy.tail_drift, rel=1e-12, abs=1e-12)
+    assert d_heavy.k_hat_safe > d_heavy.k_hat_2nd
+    assert d_heavy.se_k > 0.0
+    assert d_heavy.reliability_tier in ("warn_infinite_var", "fail")
+    assert d_heavy.reliability_tier != "ok"
+
+
+# ---------------------------------------------------------------------------
+# 4. Paper 12: Local Strata Diagnostics in repeated(K) (log_p + SBI)
+# ---------------------------------------------------------------------------
+
+
+def test_repeated_local_strata_diagnostics_amortized_and_sbi() -> None:
+    for fam in (make_amortized_gaussian_linear_family(), make_sbi_ar1_trajectory_family()):
+        m_prior, a_prior = meter_training(PriorOnlyNegativeControl, fam, train_budget=10, seed=1)
+        m_npe, a_npe = meter_training(AmortizedNPESolver, fam, train_budget=500, seed=2)
+        rep = evaluate_repeated_family(fam, [(m_prior, a_prior), (m_npe, a_npe)], n_eval=20, infer_budget=80, seed=99)
+
+        for mr in rep.method_reports:
+            names = {s.stratum_name for s in mr.local_strata}
+            assert names == {"bulk", "tail_rare"}
+            assert sum(s.n_obs for s in mr.local_strata) == 20
+            assert mr.worst_stratum_energy_score is not None
+            for s in mr.local_strata:
+                assert math.isfinite(s.mean_energy_score)
+                assert 0.0 <= s.diag_coverage_50 <= 1.0
+                assert 0.0 <= s.diag_coverage_90 <= 1.0
+
+        # Ensure SBI family still has zero log_density access
+        if fam.access == "simulator":
+            assert not fam.has_log_density
+
+
+# ---------------------------------------------------------------------------
+# 5. Versioned v2 Manifests & New v2 Targets
+# ---------------------------------------------------------------------------
+
+
+def test_v2_manifests_deterministic_digest_and_targets() -> None:
+    assert set(V2_MANIFESTS.keys()) == {"core_v2", "frontier_v2", "optimum_v2", "highd_forward_v2"}
+    assert build_core_v2_manifest().manifest_digest == get_v2_manifest("core_v2").manifest_digest
+    assert build_frontier_v2_manifest().manifest_digest == get_v2_manifest("frontier_v2").manifest_digest
+    assert build_optimum_v2_manifest().manifest_digest == get_v2_manifest("optimum_v2").manifest_digest
+    assert build_highd_forward_v2_manifest().manifest_digest == get_v2_manifest("highd_forward_v2").manifest_digest
+    assert len(get_v2_manifest("core_v2").manifest_digest) == 64
+
+    # Check IllConditionedGaussian100DTarget & StudentTMixture10DTarget grad accuracy
+    for target in (IllConditionedGaussian100DTarget(dim=20, cond_number=1e3), StudentTMixture10DTarget(dim=10)):
+        rng = np.random.default_rng(5)
+        x = rng.standard_normal(target.dim)
+        lp, g = target.log_density_gradient(x)
+        eps = 1e-6
+        fd = np.zeros_like(x)
+        for j in range(target.dim):
+            dx = np.zeros_like(x)
+            dx[j] = eps
+            fd[j] = (target.log_density(x + dx) - target.log_density(x - dx)) / (2.0 * eps)
+        np.testing.assert_allclose(g, fd, rtol=1e-5, atol=1e-5)
+
+    # Check optimum_v2 exact optima
+    for ocase in (make_rotated_rastrigin_20d(), make_rotated_ackley_20d()):
+        f_at_star, _ = ocase.value_grad(ocase.x_star)
+        assert abs(f_at_star - ocase.f_star) < 1e-10
+
+    # Check coupled HJB 16D matches boundary condition at t = T
+    pde_case = make_coupled_hjb_lqg_16d()
+    rng = np.random.default_rng(8)
+    pts = rng.uniform(-1.0, 1.0, size=(12, pde_case.dim))
+    u_T = pde_case.exact_fn(pts, np.full(12, pde_case.t_horizon))
+    g_T = pde_case.boundary_fn(pts)
+    np.testing.assert_allclose(u_T, g_T, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 6. Verifier-Owned Replicate Denominators in scorer.py
+# ---------------------------------------------------------------------------
+
+
+def test_verifier_owned_replicate_denominators_penalize_missing_rows() -> None:
+    pcase = build_exact_corr_gauss_case(dim=4, eval_n_draws=400, n_calib_runs=10, seed=500)
+    rng = np.random.default_rng(501)
+    # Only 3 of 5 scheduled replicates returned (2 timed out / OOM'd and dropped)
+    subs = [
+        RunSubmission(
+            case_id=pcase.case_id,
+            method_id="partial_method",
+            run_id=i,
+            wall_seconds=0.05,
+            status="ok",
+            draws=pcase.target.sample_exact(rng, 2000),
+        )
+        for i in range(3)
+    ]
+
+    rep_untracked = score_benchmark([pcase.case_spec], subs, budgets=DEFAULT_BUDGETS, rungs=DEFAULT_RUNGS)
+    rep_enforced = score_benchmark(
+        [pcase.case_spec],
+        subs,
+        budgets=DEFAULT_BUDGETS,
+        rungs=DEFAULT_RUNGS,
+        expected_replicates=5,
+    )
+
+    untracked_rate = rep_untracked.case_pass_rates[("partial_method", pcase.case_id, "b_fast", "Exploratory")]
+    enforced_rate = rep_enforced.case_pass_rates[("partial_method", pcase.case_id, "b_fast", "Exploratory")]
+    assert untracked_rate == pytest.approx(1.0)
+    assert enforced_rate == pytest.approx(3.0 / 5.0)
+    missing_runs = [ev for ev in rep_enforced.evaluated_runs if ev.status == "missing"]
+    assert len(missing_runs) == 2
+    assert rep_enforced.error_summaries[("partial_method", pcase.case_id)].n_runs == 5
+
+
+# ---------------------------------------------------------------------------
+# 7. Unconstrained Affine Transform Density / Grad / HVP / Inverse-Map Parity
+# ---------------------------------------------------------------------------
+
+
+def test_unconstrained_affine_transform_parity() -> None:
+    target = ExactCorrelatedGaussianTarget(dim=6, rho=0.8)
+    tr = UnconstrainedAffineTransform.from_seed(dim=6, seed=2026)
+    oracle = AffineTransformedOracle(target, tr)
+
+    rng = np.random.default_rng(99)
+    z = rng.standard_normal(6)
+    u = tr.z_to_u(z)
+
+    # 1. Density parity: log p_z(z) == log p_u(A z + b) + log|det A|
+    lp_z, grad_z = oracle.log_density_gradient(z)
+    lp_u = target.log_density(u)
+    assert lp_z == pytest.approx(lp_u + tr.log_abs_det_A, rel=1e-12, abs=1e-12)
+
+    # 2. Gradient parity against finite differences in z-space
+    eps = 1e-6
+    fd_grad = np.zeros(6, dtype=np.float64)
+    for j in range(6):
+        dz = np.zeros(6, dtype=np.float64)
+        dz[j] = eps
+        fd_grad[j] = (oracle.log_density(z + dz) - oracle.log_density(z - dz)) / (2.0 * eps)
+    np.testing.assert_allclose(grad_z, fd_grad, rtol=1e-6, atol=1e-6)
+
+    # 3. HVP parity against exact transformed Hessian (-A^T Prec A v)
+    v = rng.standard_normal(6)
+    hvp_z = oracle.hvp(z, v)
+    expected_hvp = -(tr.A.T @ target.prec @ tr.A) @ v
+    np.testing.assert_allclose(hvp_z, expected_hvp, rtol=1e-5, atol=1e-5)
+
+    # 4. Inverse-map posterior mean & covariance parity
+    u_exact = target.sample_exact(rng, 25_000)
+    z_exact = tr.u_to_z(u_exact)
+    u_roundtrip = oracle.map_draws_to_u(z_exact)
+    np.testing.assert_allclose(u_roundtrip, u_exact, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.mean(u_roundtrip, axis=0), target.mean, atol=0.05)
+    np.testing.assert_allclose(np.cov(u_roundtrip, rowvar=False), target.cov, atol=0.12)
+
+
+# ---------------------------------------------------------------------------
+# 8. build_bench_bundle Leak Test & Public Eval Execution
+# ---------------------------------------------------------------------------
+
+
+def test_build_bench_bundle_no_leaks_and_runs_starter(tmp_path: Path) -> None:
+    out_dir = tmp_path / "bundle_off"
+    info = build_bench_bundle("posterior/cpu-1/frontier", "v3-test-r1", out_dir, include_codex=False)
+    assert info.bundle_digest and len(info.bundle_digest) == 64
+    assert "program.md" in info.files
+    assert "submission.py" in info.files
+    assert "public_eval/run_eval.py" in info.files
+    assert "public_eval/cases.json" in info.files
+    for rel in info.files:
+        for pat in FORBIDDEN_BUNDLE_PATTERNS:
+            assert pat not in rel
+
+    # Starter submission runs cleanly under read-only public_eval
+    res = subprocess.run(
+        [sys.executable, str(out_dir / "public_eval" / "run_eval.py"), str(out_dir / "submission.py")],
+        cwd=out_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    parsed = json.loads(res.stdout)
+    assert 0.0 <= parsed["public_score"] <= 1.0
+    assert [c["case_id"] for c in parsed["cases"]] == ["case_01", "case_02", "case_03"]
+
+
+# ---------------------------------------------------------------------------
+# 9. OfflineInferenceProxy Allowlist Rejection & Token Accounting Test
+# ---------------------------------------------------------------------------
+
+
+def test_offline_inference_proxy_allowlist_and_accounting() -> None:
+    class _MockUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "id": "mock-1",
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
+    u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    u_thread.start()
+    u_host, u_port = upstream.server_address[:2]
+
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://{u_host}:{u_port}",
+            pinned_model_id="pinned-model-v1",
+            max_tokens=50,
+        ) as proxy:
+            base = proxy.listen_url
+
+            # 1. Allowed POST with pinned model succeeds and accounts 50 tokens
+            req_ok = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({"model": "pinned-model-v1", "messages": []}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                assert resp.status == 200
+            assert proxy.stats.requests_allowed == 1
+            assert proxy.stats.total_tokens == 50
+
+            # 2. Second allowed POST hits max_tokens=50 cap -> HTTP 429
+            with pytest.raises(urllib.error.HTTPError) as exc_cap:
+                urllib.request.urlopen(req_ok, timeout=5)
+            assert exc_cap.value.code == 429
+
+            # 3. Non-allowlisted path -> HTTP 403
+            req_bad_path = urllib.request.Request(
+                f"{base}/v1/files",
+                data=json.dumps({"model": "pinned-model-v1"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_path:
+                urllib.request.urlopen(req_bad_path, timeout=5)
+            assert exc_path.value.code == 403
+
+            # 4. GET request -> HTTP 403
+            with pytest.raises(urllib.error.HTTPError) as exc_get:
+                urllib.request.urlopen(f"{base}/v1/chat/completions", timeout=5)
+            assert exc_get.value.code == 403
+
+        # 5. Mismatched model ID -> HTTP 403 (fresh proxy without cap hit)
+        with OfflineInferenceProxy(
+            upstream_url=f"http://{u_host}:{u_port}",
+            pinned_model_id="pinned-model-v1",
+        ) as proxy2:
+            req_bad_model = urllib.request.Request(
+                f"{proxy2.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "other-model"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_model:
+                urllib.request.urlopen(req_bad_model, timeout=5)
+            assert exc_model.value.code == 403
+            assert proxy2.stats.requests_blocked == 1
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        u_thread.join(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# 10. Peer Baseline Adapters Protocol Metadata Tests
+# ---------------------------------------------------------------------------
+
+
+def test_peer_baseline_adapters_protocol_metadata(tmp_path: Path) -> None:
+    # CmdStan discovery & version/SHA helper
+    _ = discover_cmdstan_path()
+    ver, _sha = cmdstan_version_and_sha()
+    assert isinstance(ver, str)
+
+    # Walnutpie fork SHA discovery
+    wp_sha = walnutpie_fork_sha()
+    assert wp_sha is None or len(wp_sha) >= 7
+
+    # Mock stanli warm + cpu-N
+    class _MockFit:
+        divergences = [0, 0]
+        max_treedepth_hits = [0, 0]
+
+        def stan_variables(self) -> dict[str, np.ndarray]:
+            return {"x": np.zeros((20, 2), dtype=np.float64)}
+
+    class _MockModel:
+        def sample(self, **_kw: object) -> _MockFit:
+            return _MockFit()
+
+    mock_stanli = SimpleNamespace(__version__="0.34.0", Model=lambda **_kw: _MockModel())
+    sub_s, met_s = run_stanli_baseline(
+        case_id="blr",
+        stan_file=tmp_path / "m.stan",
+        param_names=["x.1", "x.2"],
+        timing_policy="warm",
+        cpu_cores_pinned=4,
+        precompiled_model=_MockModel(),
+        stanli_module=mock_stanli,
+    )
+    assert sub_s.status == "ok"
+    assert met_s.protocol is not None
+    assert met_s.protocol.access_contract == "whitebox"
+    assert met_s.protocol.timing_policy == "warm"
+    assert met_s.protocol.hardware_profile == "cpu-N"
+    assert met_s.protocol.cpu_cores_pinned == 4
+
+    # Mock nutpie blackbox (real nutpie.compiled_pyfunc.from_pyfunc) vs whitebox (compile_stan_model)
+    mock_nutpie = SimpleNamespace(
+        __version__="0.16.11",
+        compiled_pyfunc=SimpleNamespace(
+            from_pyfunc=lambda ndim, make_logp_func, make_expand_func, types, shapes, names, make_initial_point_fn=None: (
+                "compiled",
+                ndim,
+                names,
+            )
+        ),
+        compile_stan_model=lambda code: SimpleNamespace(with_data=lambda **kw: ("stan_compiled", kw)),
+        sample=lambda compiled, **kw: np.zeros((40, 3), dtype=np.float64),
+    )
+    sub_nb, met_nb = run_nutpie_blackbox(
+        case_id="exact_test",
+        dim=3,
+        logp_grad=lambda x: (0.0, np.zeros_like(x)),
+        cpu_cores_pinned=1,
+        nutpie_module=mock_nutpie,
+    )
+    assert sub_nb.status == "ok"
+    assert met_nb.protocol.access_contract == "blackbox"
+    assert met_nb.protocol.hardware_profile == "cpu-1"
+
+    stan_f = tmp_path / "dummy.stan"
+    stan_f.write_text("parameters { vector[3] x; } model { x ~ std_normal(); }", encoding="utf-8")
+    sub_nw, met_nw = run_nutpie_whitebox_stan(
+        case_id="dummy_stan",
+        stan_file=stan_f,
+        param_names=["x.1", "x.2", "x.3"],
+        cpu_cores_pinned=4,
+        nutpie_module=mock_nutpie,
+    )
+    assert sub_nw.status == "ok"
+    assert met_nw.protocol.access_contract == "whitebox"
+    assert met_nw.protocol.hardware_profile == "cpu-N"
+
+    # Mock walnutpie blackbox + cpu-N using real walnuts_pyfunc API returning list[ndarray]
+    mock_wp = SimpleNamespace(
+        __version__="0.0.2",
+        walnuts_pyfunc=lambda logp, *, num_params, num_chains, **kw: [
+            np.zeros((10, num_params), dtype=np.float64) for _ in range(num_chains)
+        ],
+    )
+    sub_w, met_w = run_walnutpie_baseline(
+        case_id="exact_test",
+        dim=3,
+        access_contract="blackbox",
+        logp_grad=lambda x: (0.0, np.zeros_like(x)),
+        cpu_cores_pinned=4,
+        walnutpie_module=mock_wp,
+    )
+    assert sub_w.status == "ok"
+    assert met_w.protocol.access_contract == "blackbox"
+    assert met_w.protocol.hardware_profile == "cpu-N"
+    assert isinstance(met_w.protocol, BaselineProtocolMetadata)
+
+
+# ---------------------------------------------------------------------------
+# 11. Colab Runner & CLI Smoke Tests
+# ---------------------------------------------------------------------------
+
+
+def test_colab_runner_list_and_dry_run() -> None:
+    script = ROOT / "scripts" / "run_colab_baselines.py"
+    res = subprocess.run(
+        [sys.executable, str(script), "--list"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert set(data["v2_manifests"].keys()) == {"core_v2", "frontier_v2", "optimum_v2", "highd_forward_v2"}
+    assert len(data["paper_contenders"]) == 14
+
+    res_dry = subprocess.run(
+        [sys.executable, str(script), "--mode", "both", "--baselines", "cmdstan,stanli", "--papers", "01,11", "--dry-run"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res_dry.returncode == 0, res_dry.stderr
+    dry_data = json.loads(res_dry.stdout)
+    assert len(dry_data["runs"]) == 4
+    # Paper 11 without --gpu T4 must be skipped with requires_gpu_flag
+    p11 = [r for r in dry_data["runs"] if r["id"].startswith("paper:11:")][0]
+    assert p11["state"] == "skipped_requires_gpu_flag"
+
+
+# ---------------------------------------------------------------------------
+# 12. P0/P1 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_split_rhat_scale_invariance_1e_minus_200() -> None:
+    rng = np.random.default_rng(77)
+    base = rng.standard_normal((4, 80, 2))
+    tiny_dec = base * 1e-200
+    tiny_bin = base * (2.0 ** -664)
+
+    res_base = rank_normalized_split_rhat(base)
+    res_dec = rank_normalized_split_rhat(tiny_dec)
+    res_bin = rank_normalized_split_rhat(tiny_bin)
+
+    assert res_base.status == "ok"
+    assert res_dec.status == "ok"
+    assert res_bin.status == "ok"
+    assert math.isfinite(res_dec.max_rhat)
+    assert math.isfinite(res_bin.max_rhat)
+    assert res_dec.max_rhat == pytest.approx(res_base.max_rhat, rel=1e-4, abs=1e-4)
+    for v_b, v_d, v_bin in zip(res_base.rhat_per_dim, res_dec.rhat_per_dim, res_bin.rhat_per_dim):
+        assert v_d == pytest.approx(v_b, rel=1e-4, abs=1e-4)
+        assert v_bin == pytest.approx(v_b, rel=1e-12, abs=1e-12)
+
+
+def test_hurwitz_psis_paper14_thresholds_and_moment_drift() -> None:
+    # Construct weights with k_hat in [0.5, 0.7) -> MUST be warn_infinite_var or fail, NEVER "ok"
+    rng = np.random.default_rng(2026)
+    mod_heavy_lw = rng.exponential(scale=0.55, size=2000)
+    diag = compute_hurwitz_psis_diagnostics(mod_heavy_lw, alpha=0.05)
+    assert diag.k_hat >= 0.45
+    assert diag.k_hat_2nd == pytest.approx(diag.k_hat_gmr + 0.5 * diag.tail_drift, rel=1e-12, abs=1e-12)
+    expected_safe = diag.k_hat_gmr + max(0.0, 0.5 * diag.tail_drift) + 1.6448536269514722 * diag.se_k
+    assert diag.k_hat_safe == pytest.approx(expected_safe, rel=1e-6, abs=1e-6)
+    assert diag.reliability_tier in ("warn_infinite_var", "fail")
+    assert diag.reliability_tier != "ok"
+
+
+def test_straggler_telemetry_half_planned_steps_reports_0_5() -> None:
+    tel = compute_straggler_telemetry(
+        scheduled_count=4,
+        completed_count=4,
+        timed_out_count=0,
+        committed_steps=[50, 50, 50, 50],
+        planned_steps_per_unit=100,
+    )
+    assert tel.prefix_survival_rate == pytest.approx(0.5)
+    assert tel.straggler_bias_flag is True
+
+    # Omitting planned_steps_per_unit when scheduled_count > 0 must raise ValueError
+    with pytest.raises(ValueError, match="planned_steps_per_unit"):
+        compute_straggler_telemetry(
+            scheduled_count=4,
+            completed_count=4,
+            timed_out_count=0,
+            committed_steps=[50, 50, 50, 50],
+        )
+
+
+def test_scorer_rejects_duplicate_run_ids() -> None:
+    pcase = build_exact_corr_gauss_case(dim=4, eval_n_draws=400, n_calib_runs=10, seed=600)
+    rng = np.random.default_rng(601)
+    draws = pcase.target.sample_exact(rng, 1000)
+    dup_subs = [
+        RunSubmission(
+            case_id=pcase.case_id,
+            method_id="dup_method",
+            run_id=0,
+            wall_seconds=0.05,
+            status="ok",
+            draws=draws,
+        ),
+        RunSubmission(
+            case_id=pcase.case_id,
+            method_id="dup_method",
+            run_id=0,
+            wall_seconds=0.05,
+            status="ok",
+            draws=draws,
+        ),
+    ]
+    with pytest.raises(ValueError, match="duplicate run_id"):
+        score_benchmark(
+            [pcase.case_spec],
+            dup_subs,
+            budgets=DEFAULT_BUDGETS,
+            rungs=DEFAULT_RUNGS,
+            expected_replicates=2,
+        )
+
+
+def test_repeated_singleton_stratum_se_is_nan() -> None:
+    fam = make_amortized_gaussian_linear_family()
+    m_prior, a_prior = meter_training(PriorOnlyNegativeControl, fam, train_budget=10, seed=1)
+    # n_eval=5 with tail_quantile=0.75 yields a singleton (n_obs=1) tail_rare stratum
+    rep = evaluate_repeated_family(fam, [(m_prior, a_prior)], n_eval=5, infer_budget=64, seed=11)
+    mr = rep.method_reports[0]
+    singletons = [s for s in mr.local_strata if s.n_obs == 1]
+    assert len(singletons) >= 1
+    for s in singletons:
+        assert math.isnan(s.se_energy_score)
+
+
+def test_affine_transform_rejects_singular_and_inconsistent_inputs() -> None:
+    # Singular matrix (rank 1 in 2D)
+    with pytest.raises(ValueError, match="nonsingular"):
+        UnconstrainedAffineTransform(
+            A=np.array([[1.0, 2.0], [2.0, 4.0]], dtype=np.float64),
+            b=np.zeros(2, dtype=np.float64),
+        )
+
+    # Inconsistent A_inv
+    with pytest.raises(ValueError, match="inconsistent"):
+        UnconstrainedAffineTransform(
+            A=np.eye(2, dtype=np.float64) * 2.0,
+            b=np.zeros(2, dtype=np.float64),
+            A_inv=np.eye(2, dtype=np.float64),
+            log_abs_det_A=math.log(4.0),
+        )
+
+    # Inconsistent log_abs_det_A
+    with pytest.raises(ValueError, match="inconsistent"):
+        UnconstrainedAffineTransform(
+            A=np.eye(2, dtype=np.float64) * 2.0,
+            b=np.zeros(2, dtype=np.float64),
+            A_inv=np.eye(2, dtype=np.float64) * 0.5,
+            log_abs_det_A=0.0,
+        )
+
+    # Auto-computed A_inv and log_abs_det_A when omitted
+    tr = UnconstrainedAffineTransform(
+        A=np.array([[2.0, 0.0], [0.0, 3.0]], dtype=np.float64),
+        b=np.array([1.0, -1.0], dtype=np.float64),
+    )
+    assert tr.log_abs_det_A == pytest.approx(math.log(6.0))
+    np.testing.assert_allclose(tr.A @ tr.A_inv, np.eye(2), atol=1e-12)
+
+
+def test_proxy_rejects_path_prefix_tricks_redirects_and_missing_usage() -> None:
+    class _TrickyUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            mode = payload.get("test_mode", "ok")
+            if mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9/evil")
+                self.end_headers()
+                return
+            if mode == "no_usage":
+                body = json.dumps({"id": "no-usage"}).encode("utf-8")
+            else:
+                body = json.dumps({"id": "ok", "usage": {"total_tokens": 10}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrickyUpstream)
+    u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    u_thread.start()
+    u_host, u_port = upstream.server_address[:2]
+
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://{u_host}:{u_port}",
+            pinned_model_id="pinned-v1",
+            max_tokens=100,
+        ) as proxy:
+            base = proxy.listen_url
+
+            # 1. Path prefix trick (/v1/chat/completions_evil and /v1/chat/completions/extra) -> 403
+            for bad_path in ("/v1/chat/completions_evil", "/v1/chat/completions/extra", "/v1/chat/completions/../files"):
+                req = urllib.request.Request(
+                    f"{base}{bad_path}",
+                    data=json.dumps({"model": "pinned-v1"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with pytest.raises(urllib.error.HTTPError) as exc:
+                    urllib.request.urlopen(req, timeout=5)
+                assert exc.value.code == 403
+
+            # 2. Upstream HTTP 302 redirect -> 403
+            req_redir = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({"model": "pinned-v1", "test_mode": "redirect"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_r:
+                urllib.request.urlopen(req_redir, timeout=5)
+            assert exc_r.value.code == 403
+
+            # 3. Missing usage under active token cap -> 502
+            req_no_usage = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({"model": "pinned-v1", "test_mode": "no_usage"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_u:
+                urllib.request.urlopen(req_no_usage, timeout=5)
+            assert exc_u.value.code == 502
+            assert proxy.stats.requests_allowed == 0
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        u_thread.join(timeout=2.0)
+
+
+def test_model_bench_safe_overwrite_symlink_rejection_and_fail_closed_isolation(tmp_path: Path) -> None:
+    from harness.model_bench import _capture_workspace_submission, run_offline_campaign
+
+    # 1. build_bench_bundle refuses to delete existing dir unless overwrite=True
+    out_dir = tmp_path / "existing_ws"
+    out_dir.mkdir()
+    (out_dir / "keep.txt").write_text("important", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        build_bench_bundle("posterior/cpu-1/frontier", "r-safe", out_dir)
+    assert (out_dir / "keep.txt").is_file()
+
+    # 2. _capture_workspace_submission rejects symlinks escaping workspace
+    ws_dir = tmp_path / "ws_sym"
+    build_bench_bundle("posterior/cpu-1/frontier", "r-sym", ws_dir)
+    secret = tmp_path / "outside_secret.py"
+    secret.write_text("def approximate(o, b, r): return None, None\n", encoding="utf-8")
+    escape_link = ws_dir / "escape.py"
+    escape_link.symlink_to(secret)
+    (ws_dir / "FINAL_SUBMISSION.json").write_text(
+        json.dumps({"submission_path": "escape.py"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        _capture_workspace_submission(ws_dir)
+
+    # 3. run_offline_campaign fails closed when use_unshare_net=False without allow_insecure_local_smoke=True
+    with pytest.raises(RuntimeError, match="allow_insecure_local_smoke"):
+        run_offline_campaign(
+            lane="posterior/cpu-1/frontier",
+            release_id="r-iso",
+            model="test-model",
+            agent_cmd=[sys.executable, "-c", "pass"],
+            use_unshare_net=False,
+            allow_insecure_local_smoke=False,
+        )
+
+
+def test_colab_runner_help_runs_standalone_outside_checkout(tmp_path: Path) -> None:
+    src = ROOT / "scripts" / "run_colab_baselines.py"
+    standalone = tmp_path / "run_colab_baselines.py"
+    standalone.write_bytes(src.read_bytes())
+
+    res = subprocess.run(
+        [sys.executable, str(standalone), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "--bootstrap-repo" in res.stdout
+    assert "--papers-tar" in res.stdout
+
+
+def test_cmdstan_discovers_lowercase_makefile() -> None:
+    upstream_cmdstan = ROOT / "upstream" / "cmdstan"
+    if (upstream_cmdstan / "makefile").is_file():
+        found = discover_cmdstan_path(upstream_cmdstan)
+        assert found == upstream_cmdstan.resolve()
+
+
+def test_sealed_pipe_oracle_hides_target_and_uses_parent_clock(tmp_path: Path) -> None:
+    from harness.model_bench import _PublicEvalCapGate, _run_sealed_oracle_worker
+
+    # 1. Sealed pipe oracle hides _target/_transform and measures parent monotonic clock
+    target = ExactCorrelatedGaussianTarget(dim=3, rho=0.5)
+    tr = UnconstrainedAffineTransform.from_seed(dim=3, seed=42)
+    oracle = AffineTransformedOracle(target, tr)
+
+    sub_file = tmp_path / "submission.py"
+    sub_file.write_text(
+        "import time, numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    assert not hasattr(oracle, '_target')\n"
+        "    assert not hasattr(oracle, '_transform')\n"
+        "    lp, g = oracle.log_density_gradient(np.zeros(oracle.dim))\n"
+        "    assert np.isfinite(lp) and g.shape == (oracle.dim,)\n"
+        "    time.sleep(0.05)\n"
+        "    return rng.standard_normal((20, oracle.dim)), None\n",
+        encoding="utf-8",
+    )
+    out_npz = tmp_path / "draws.npz"
+    status, wall_s, u_draws, lw, err = _run_sealed_oracle_worker(
+        oracle=oracle,
+        sub_file=sub_file,
+        rep_seed=7,
+        out_npz=out_npz,
+        worker_tmp=tmp_path,
+        timeout_s=10.0,
+        use_unshare_net=False,
+    )
+    assert status == "ok", err
+    assert wall_s >= 0.05
+    assert u_draws is not None and u_draws.shape == (20, 3)
+    assert lw is None
+    assert oracle.n_grad >= 1
+
+    # 2. Host-owned public_eval cap gate enforces max_evals outside sandbox
+    ws = tmp_path / "ws_gate"
+    build_bench_bundle("posterior/cpu-1/frontier", "r-gate", ws)
+    gate = _PublicEvalCapGate(max_evals=1, socket_path=tmp_path / "gate.sock")
+    sock_p = gate.start()
+    try:
+        (ws / "public_eval" / ".gate_sock").write_text(str(sock_p), encoding="utf-8")
+        r1 = subprocess.run(
+            [sys.executable, str(ws / "public_eval" / "run_eval.py"), str(ws / "submission.py")],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert r1.returncode == 0, r1.stderr
+        r2 = subprocess.run(
+            [sys.executable, str(ws / "public_eval" / "run_eval.py"), str(ws / "submission.py")],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert r2.returncode != 0
+        assert "blocked by host cap gate" in r2.stderr
+        assert gate.calls_used == 1
+        assert gate.calls_denied == 1
+    finally:
+        gate.stop()

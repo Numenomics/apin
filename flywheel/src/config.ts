@@ -28,6 +28,30 @@ export const PRECISIONS = ["fp32", "fp64", "mixed"] as const;
 export const TIMING_MODES = ["cold", "warm"] as const;
 export const TRAINING_PROVENANCES = ["verifier_metered", "supplied_artifact"] as const;
 
+export const MODEL_BENCH_CODEX_MODES = ["off", "on"] as const;
+export type ModelBenchCodexMode = (typeof MODEL_BENCH_CODEX_MODES)[number];
+
+export const MODEL_BENCH_STOPPED_REASONS = [
+  "self_declared",
+  "wall_cap",
+  "token_cap",
+  "eval_cap",
+  "error",
+] as const;
+export type ModelBenchStoppedReason = (typeof MODEL_BENCH_STOPPED_REASONS)[number];
+
+export const MODEL_BENCH_INFRA_STATUSES = ["ok", "infra_error"] as const;
+export type ModelBenchInfraStatus = (typeof MODEL_BENCH_INFRA_STATUSES)[number];
+
+export const MODEL_BENCH_SPLITS = ["public", "heldout"] as const;
+export type ModelBenchSplit = (typeof MODEL_BENCH_SPLITS)[number];
+
+export const MODEL_BENCH_DIRECTIONS = ["higher_is_better", "lower_is_better"] as const;
+export type ModelBenchDirection = (typeof MODEL_BENCH_DIRECTIONS)[number];
+
+export const MODEL_BENCH_ELIGIBILITIES = ["eligible", "disqualified", "infra_miss"] as const;
+export type ModelBenchEligibility = (typeof MODEL_BENCH_ELIGIBILITIES)[number];
+
 export const SUBMISSION_STATES = [
   "claimed",
   "needs-verification",

@@ -1,5 +1,5 @@
 /**
- * apin Flywheel v3 Worker: unified research DAG, 6 universal arenas, verifier-owned scoring,
+ * apin Flywheel Worker: unified research DAG, 6 universal arenas, verifier-owned scoring,
  * two-level elevator pitches, negative memory, Pareto frontiers, DuoDiscover yardstick fidelity,
  * claim ledger, MCP server, and static editorial website.
  */
@@ -40,6 +40,7 @@ import {
   opRegister,
 } from "./routes/admin.ts";
 import { handleMcp } from "./mcp.ts";
+import { opGetModelBench, opListModelBench, opPostModelBench } from "./routes/model_bench.ts";
 
 export type {
   ApiKeyRow,
@@ -89,6 +90,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: /^\/api\/notes\/([^/]+)$/, params: ["id"], access: "public", op: opGetNote },
   { method: "GET", pattern: /^\/api\/search$/, access: "public", op: opSearch },
   { method: "GET", pattern: /^\/api\/verify\/queue$/, access: "public", op: opVerifyQueue },
+  { method: "GET", pattern: /^\/api\/model-bench$/, access: "public", op: opListModelBench },
+  { method: "GET", pattern: /^\/api\/model-bench\/([^/]+)$/, params: ["id"], access: "public", op: opGetModelBench },
 
   // Open self-registration
   { method: "POST", pattern: /^\/api\/register$/, access: "public", body: LIMITS.registerBodyBytes, op: opRegister },
@@ -173,6 +176,13 @@ const ROUTES: Route[] = [
     access: "admin",
     op: opAdminRecomputeFrontiers,
   },
+  {
+    method: "POST",
+    pattern: /^\/api\/model-bench$/,
+    access: "admin",
+    body: LIMITS.submissionBodyBytes,
+    op: opPostModelBench,
+  },
 ];
 
 function safeDecode(raw: string): string | null {
@@ -246,16 +256,12 @@ export async function handleRequest(
   const { pathname } = url;
   const method = request.method.toUpperCase();
 
-  const LEGACY_REDIRECTS: Record<string, string> = {
-    "/lanes": "/arenas/",
-    "/lanes/": "/arenas/",
-    "/benchmark": "/arenas/",
-    "/benchmark/": "/arenas/",
-    "/frontier": "/autoresearch/",
-    "/frontier/": "/autoresearch/",
-  };
-  if (pathname in LEGACY_REDIRECTS) {
-    return Response.redirect(new URL(`${LEGACY_REDIRECTS[pathname]}${url.search}`, url.origin).toString(), 302);
+  if (pathname === "/arenas" || pathname.startsWith("/arenas/")) {
+    return Response.redirect(`${url.origin}/benchmarks/${url.search || ""}${url.hash || ""}`, 302);
+  }
+  if (pathname === "/autoresearch" || pathname.startsWith("/autoresearch/")) {
+    const hash = url.hash || "#subtab=progression";
+    return Response.redirect(`${url.origin}/benchmarks/${url.search || ""}${hash}`, 302);
   }
 
   if (!pathname.startsWith("/api/")) {

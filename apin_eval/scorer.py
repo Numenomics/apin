@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
@@ -114,6 +114,8 @@ class ScorecardReport:
     rankings_by_rung: dict[str, tuple[tuple[str, float], ...]]
     # (method_id, case_id) -> continuous error summary
     error_summaries: dict[tuple[str, str], ContinuousErrorSummary]
+    # case_id -> verifier-owned replicate denominator when enforced
+    expected_replicates_by_case: dict[str, int] = field(default_factory=dict)
 
 
 def check_case_rung_eligibility(case: CaseSpec, rung: RungSpec) -> CaseRungExclusion | None:
@@ -319,11 +321,12 @@ def _summarize_runs(runs: Sequence[EvaluatedRun]) -> ContinuousErrorSummary:
     mmds = [r.mmd for r in ok_runs if r.mmd is not None]
     mmd_m, mmd_90 = (_med_p90(mmds) if mmds else (None, None))
 
+    wall_method = "higher" if np.any(np.isinf(walls)) else "linear"
     return ContinuousErrorSummary(
         n_runs=len(runs),
         n_ok=len(ok_runs),
-        median_wall_s=float(np.median(walls)),
-        p90_wall_s=float(np.quantile(walls, 0.90)),
+        median_wall_s=float(np.quantile(walls, 0.50, method=wall_method)),
+        p90_wall_s=float(np.quantile(walls, 0.90, method=wall_method)),
         median_mean_err=mean_m,
         p90_mean_err=mean_90,
         median_spread_err=sp_m,
@@ -343,13 +346,34 @@ def score_benchmark(
     *,
     budgets: Sequence[BudgetSpec] = DEFAULT_BUDGETS,
     rungs: Sequence[RungSpec] = DEFAULT_RUNGS,
+    expected_replicates: int | Mapping[str, int] | None = None,
 ) -> ScorecardReport:
-    """Score independent runs across all cases, budgets, and rungs."""
+    """Score independent runs across all cases, budgets, and rungs.
+
+    When `expected_replicates` is provided (either an `int` applied to every case or a
+    `Mapping[case_id, int]`), enforces verifier-owned replicate denominators: any missing
+    scheduled replicate (e.g. from timeout/OOM/crash that dropped a row) is recorded as an
+    explicit failure verdict (`0.0`) rather than silently averaging only returned rows.
+    """
     if not cases:
         raise ValueError("at least one CaseSpec is required")
     case_map = {c.case_id: c for c in cases}
     if len(case_map) != len(cases):
         raise ValueError("duplicate case_id in cases")
+
+    expected_by_case: dict[str, int] = {}
+    if expected_replicates is not None:
+        if isinstance(expected_replicates, int):
+            if expected_replicates < 1:
+                raise ValueError(f"expected_replicates must be >= 1, got {expected_replicates}")
+            expected_by_case = {c.case_id: int(expected_replicates) for c in cases}
+        else:
+            for c in cases:
+                n_exp = int(expected_replicates.get(c.case_id, 0))
+                if n_exp < 0:
+                    raise ValueError(f"expected_replicates[{c.case_id!r}] must be >= 0, got {n_exp}")
+                if n_exp > 0:
+                    expected_by_case[c.case_id] = n_exp
 
     # 1. Reference-resolution eligibility check (uniformly applied across all methods)
     exclusions: list[CaseRungExclusion] = []
@@ -364,16 +388,61 @@ def score_benchmark(
                 elig.append(case.case_id)
         eligible_by_rung[rung.name] = tuple(elig)
 
-    # 2. Evaluate each independent run on its own
+    # 2. Evaluate each independent run on its own (reject duplicate run_ids per method & case)
     methods = tuple(dict.fromkeys(s.method_id for s in submissions))
     eval_runs: list[EvaluatedRun] = []
     grouped: dict[tuple[str, str], list[EvaluatedRun]] = {}
+    seen_run_keys: set[tuple[str, str, int]] = set()
     for sub in submissions:
         if sub.case_id not in case_map:
             raise KeyError(f"submission references unknown case_id {sub.case_id!r}")
+        run_key = (sub.method_id, sub.case_id, int(sub.run_id))
+        if run_key in seen_run_keys:
+            raise ValueError(
+                f"duplicate run_id {sub.run_id} for method={sub.method_id!r}, case={sub.case_id!r}; "
+                "each independent replicate must have a unique run_id"
+            )
+        seen_run_keys.add(run_key)
         ev = evaluate_run(case_map[sub.case_id], sub, budgets, rungs)
         eval_runs.append(ev)
         grouped.setdefault((sub.method_id, sub.case_id), []).append(ev)
+
+    # 2b. Enforce verifier-owned replicate denominators by recording explicit failure
+    #     verdicts (0.0 on all budgets & rungs) for any missing scheduled replicates.
+    all_fail = {(b.name, r.name): False for b in budgets for r in rungs}
+    if expected_by_case:
+        for m in methods:
+            for c in cases:
+                n_exp = expected_by_case.get(c.case_id, 0)
+                if n_exp <= 0:
+                    continue
+                runs = grouped.setdefault((m, c.case_id), [])
+                missing = n_exp - len(runs)
+                if missing > 0:
+                    seen_ids = {ev.run_id for ev in runs}
+                    next_id = 0
+                    mmd_cal = c.mmd_calibration
+                    mmd_gated = bool(c.contract.earns_joint_score and mmd_cal is not None and mmd_cal.status == "active")
+                    mmd_threshold = mmd_cal.threshold if mmd_cal is not None else None
+                    for _ in range(missing):
+                        while next_id in seen_ids:
+                            next_id += 1
+                        seen_ids.add(next_id)
+                        miss_ev = EvaluatedRun(
+                            case_id=c.case_id,
+                            method_id=m,
+                            run_id=next_id,
+                            status="missing",
+                            wall_seconds=math.inf,
+                            functionals=None,
+                            mmd=None,
+                            mmd_gated=mmd_gated,
+                            mmd_threshold=mmd_threshold,
+                            passes=dict(all_fail),
+                            error="missing scheduled replicate (verifier-owned denominator penalty)",
+                        )
+                        eval_runs.append(miss_ev)
+                        runs.append(miss_ev)
 
     # 3. Per-case pass rates (missing cases for a method cleanly contribute 0.0)
     case_pass_rates: dict[tuple[str, str, str, str], float] = {}
@@ -382,9 +451,14 @@ def score_benchmark(
         for c in cases:
             runs = grouped.get((m, c.case_id), [])
             error_summaries[(m, c.case_id)] = _summarize_runs(runs)
+            denom = max(len(runs), expected_by_case.get(c.case_id, 0))
             for b in budgets:
                 for r in rungs:
-                    rate = float(np.mean([ev.passes[(b.name, r.name)] for ev in runs])) if runs else 0.0
+                    if denom > 0 and runs:
+                        n_pass = sum(1 for ev in runs if ev.passes[(b.name, r.name)])
+                        rate = float(n_pass / denom)
+                    else:
+                        rate = 0.0
                     case_pass_rates[(m, c.case_id, b.name, r.name)] = rate
 
     # 4. Aggregate S(b, r) over eligible cases for each rung
@@ -434,6 +508,7 @@ def score_benchmark(
         weighted_avg_by_rung=weighted_avg,
         rankings_by_rung=rankings,
         error_summaries=error_summaries,
+        expected_replicates_by_case=expected_by_case,
     )
 
 
