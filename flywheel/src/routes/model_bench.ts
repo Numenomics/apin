@@ -285,7 +285,27 @@ export const opListModelBench: Op = async ({ env }, args) => {
     LIMIT ?
   `;
 
-  const [joinedRows, trackRows] = await batchAll<Record<string, unknown>>(env.DB, [
+  const cohortSql = `
+    WITH ranked_evals AS (
+      SELECT
+        campaign_id, split, native_metric_value, metric_direction, eligibility,
+        ROW_NUMBER() OVER (PARTITION BY campaign_id, split ORDER BY created_at DESC, id DESC) AS rn
+      FROM model_bench_evals
+      WHERE checkpoint_label = 'final' AND split = 'heldout'
+    )
+    SELECT
+      COUNT(DISTINCT c.protocol_id) AS n_proto,
+      COUNT(DISTINCT c.release_id) AS n_rel
+    FROM model_bench_campaigns c
+    INNER JOIN ranked_evals h ON h.campaign_id = c.id AND h.rn = 1
+    ${whereSql ? `${whereSql} AND` : "WHERE"}
+      c.infra_status != 'infra_error'
+      AND h.eligibility = 'eligible'
+      AND h.native_metric_value IS NOT NULL
+      AND (h.metric_direction IS NULL OR h.metric_direction = ${ARENA_DIR_CASE})
+  `;
+
+  const [joinedRows, trackRows, cohortRows] = await batchAll<Record<string, unknown>>(env.DB, [
     env.DB.prepare(listSql).bind(...params, limit),
     env.DB.prepare(
       `SELECT arena, hardware_profile, suite, COUNT(*) AS count
@@ -293,6 +313,7 @@ export const opListModelBench: Op = async ({ env }, args) => {
        GROUP BY arena, hardware_profile, suite
        ORDER BY arena ASC, hardware_profile ASC, suite ASC`
     ),
+    env.DB.prepare(cohortSql).bind(...params),
   ]);
 
   const uniformDirection: "higher_is_better" | "lower_is_better" | null =
@@ -317,20 +338,25 @@ export const opListModelBench: Op = async ({ env }, args) => {
     const heldDir = held?.metric_direction ?? expectedDir;
     const heldVal = toFiniteNumber(held?.native_metric_value);
     const isRankable = isEligible && heldVal !== null && heldDir === expectedDir;
+    const pubEligibility = pub?.eligibility ?? null;
     const pubVal = toFiniteNumber(pub?.native_metric_value);
     const pubName = pub?.native_metric_name ?? null;
     const heldName = held?.native_metric_name ?? null;
     const sameMetric = Boolean(
       pubName && heldName && pubName === heldName && (pub?.metric_direction ?? expectedDir) === heldDir
     );
+    const bothEligible = isEligible && pubEligibility === "eligible";
     const gap =
-      heldVal !== null && pubVal !== null && sameMetric ? Number((heldVal - pubVal).toFixed(6)) : null;
+      bothEligible && heldVal !== null && pubVal !== null && sameMetric
+        ? Number((heldVal - pubVal).toFixed(6))
+        : null;
 
     return {
       campaign,
       held,
       pub,
       effEligibility,
+      pubEligibility,
       isEligible,
       heldDir,
       heldVal,
@@ -341,26 +367,33 @@ export const opListModelBench: Op = async ({ env }, args) => {
     };
   });
 
-  const eligibleProtocols = new Set<string>();
-  const eligibleReleases = new Set<string>();
-  for (const item of prepared) {
-    if (item.isRankable) {
-      eligibleProtocols.add(item.campaign.protocol_id);
-      eligibleReleases.add(item.campaign.release_id);
-    }
-  }
-  const comparableCohort =
-    explicitCohort && eligibleProtocols.size <= 1 && eligibleReleases.size <= 1;
+  const cohortRow = cohortRows[0] ?? {};
+  const nProto = Number(cohortRow.n_proto ?? 0);
+  const nRel = Number(cohortRow.n_rel ?? 0);
+  const comparableCohort = explicitCohort && nProto <= 1 && nRel <= 1;
 
   let rankCounter = 0;
   const runs = prepared.map((item) => {
-    const { campaign, held, pub, effEligibility, isEligible, heldDir, heldVal, isRankable, pubVal, pubName, gap } =
-      item;
+    const {
+      campaign,
+      held,
+      pub,
+      effEligibility,
+      pubEligibility,
+      isEligible,
+      heldDir,
+      heldVal,
+      isRankable,
+      pubVal,
+      pubName,
+      gap,
+    } = item;
 
     return {
       rank: comparableCohort && isRankable ? ++rankCounter : null,
       ...deserializeCampaign(campaign),
       eligibility: effEligibility,
+      public_eligibility: pubEligibility,
       native_metric_name: held?.native_metric_name ?? pub?.native_metric_name ?? rankingFor(campaign.arena).metric,
       public_metric_name: pubName,
       metric_direction: heldDir,

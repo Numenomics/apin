@@ -12,6 +12,7 @@
     trackKey: "all",
     codexMode: "all",
     protocolId: "all",
+    allProtocols: [],
     tracks: [],
     runs: [],
     liveAvailable: false,
@@ -56,7 +57,10 @@
     const pubStr = isNum(pubVal) ? formatMetric(pubVal, pubDir, pubName) : "—";
     const heldStr = isNum(heldVal) ? formatMetric(heldVal, heldDir, heldName) : "—";
 
+    const pubElig = r.public_eligibility ?? r.final_public?.eligibility ?? null;
+    const bothEligible = r.eligibility === "eligible" && pubElig === "eligible";
     const sameMetric =
+      bothEligible &&
       isNum(pubVal) &&
       isNum(heldVal) &&
       Boolean(pubName) &&
@@ -100,9 +104,27 @@
     el.innerHTML = pills.join("");
   }
 
+  function mergeProtocols(runs) {
+    const set = new Set(state.allProtocols);
+    for (const r of runs || []) {
+      if (r && r.protocol_id) set.add(r.protocol_id);
+    }
+    if (state.protocolId && state.protocolId !== "all") {
+      set.add(state.protocolId);
+    }
+    state.allProtocols = [...set].sort();
+  }
+
   function renderProtocolFilter() {
     const sel = $("#f-protocol");
-    const ids = [...new Set(state.runs.map((r) => r.protocol_id).filter(Boolean))].sort();
+    const idSet = new Set(state.allProtocols);
+    for (const r of state.runs) {
+      if (r && r.protocol_id) idSet.add(r.protocol_id);
+    }
+    if (state.protocolId && state.protocolId !== "all") {
+      idSet.add(state.protocolId);
+    }
+    const ids = [...idSet].sort();
     const cur = state.protocolId;
     sel.innerHTML =
       '<option value="all">All protocols</option>' +
@@ -266,6 +288,7 @@
       state.liveAvailable = true;
       state.tracks = res.tracks || [];
       state.runs = res.runs || [];
+      mergeProtocols(state.runs);
       state.snapshotNote =
         state.runs.length === 0
           ? "No offline model-bench campaigns have been recorded yet. Use `uv run apin model-bench` to run an isolated agent campaign and publish its verified result."
@@ -278,7 +301,9 @@
         const snap = await apin.getJSON("/data/model_bench_snapshot.json");
         if (seq !== state.seq) return;
         state.tracks = snap.tracks || [];
-        let runs = Array.isArray(snap.runs) ? snap.runs.slice() : [];
+        const rawSnapRuns = Array.isArray(snap.runs) ? snap.runs.slice() : [];
+        mergeProtocols(rawSnapRuns);
+        let runs = rawSnapRuns;
         if (state.trackKey !== "all") {
           const [arena, hardware_profile, suite] = state.trackKey.split("/");
           runs = runs.filter(

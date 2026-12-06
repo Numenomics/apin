@@ -514,6 +514,16 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
     assert.equal(mixedProto.json.runs.length, 3);
     assert.ok(mixedProto.json.runs.every((r) => r.rank === null));
 
+    // S7: Mixed protocol_id with limit=1 must STILL emit rank: null (cohort check runs BEFORE LIMIT)
+    const mixedProtoLimit1 = await reqJson(
+      env,
+      "GET",
+      "/api/model-bench?arena=posterior&hardware_profile=cpu-1&suite=frontier&limit=1"
+    );
+    assert.equal(mixedProtoLimit1.status, 200);
+    assert.equal(mixedProtoLimit1.json.runs.length, 1);
+    assert.equal(mixedProtoLimit1.json.runs[0].rank, null);
+
     // Explicit track + single protocol_id & release_id -> numeric ranks 1, 2
     const singleCohort = await reqJson(
       env,

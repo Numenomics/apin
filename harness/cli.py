@@ -546,6 +546,7 @@ def _main(argv: list[str] | None = None) -> int:
                 proxy=proxy,
                 allow_insecure_local_smoke=a.allow_insecure_local_smoke,
                 n_holdout_replicates=a.replicates,
+                smoke_starter=bool(a.smoke_starter),
             )
         finally:
             if proxy is not None:

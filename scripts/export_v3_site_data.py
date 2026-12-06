@@ -79,9 +79,8 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     else:
         raise ValueError(f"Unknown arena {arena!r}")
 
-    primary_score = raw.get("primary_score")
-    if primary_score is None:
-        primary_score = 0.0
+    raw_primary_score = raw.get("primary_score")
+    primary_score: float | None = float(raw_primary_score) if raw_primary_score is not None else None
 
     author = "apin-colab-baseline" if role == "baseline" else (
         "apin-colab-control" if role == "negative_control" else "apin-colab-paper"
@@ -120,7 +119,7 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         "s_exploratory": raw.get("s_exploratory"),
         "s_standard": raw.get("s_standard"),
         "s_precision": raw.get("s_precision"),
-        "primary_score": float(primary_score),
+        "primary_score": primary_score,
         "wall_s_median": raw.get("wall_s_median"),
         "evals_median": raw.get("evals_median"),
         "provenance": "verified",
@@ -130,7 +129,7 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         "created_at": raw.get("created_at") or SNAPSHOT_DATE,
         "source": "baseline_snapshot",
         "metrics": raw.get("metrics", {}),
-        "state": "verified",
+        "state": raw.get("state", "verified"),
         "method_family": raw.get("method_family", method),
         "role": role,
         "precision": precision,
@@ -224,7 +223,15 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             prof_order.get(r["hardware_profile"], 99),
             r["suite"],
             role_order.get(r["role"], 99),
-            float(r["primary_score"]) if r["arena"] not in ("amortized", "sbi") else -float(r["primary_score"]),
+            (
+                float("-inf")
+                if r["primary_score"] is None
+                else (
+                    float(r["primary_score"])
+                    if r["arena"] not in ("amortized", "sbi")
+                    else -float(r["primary_score"])
+                )
+            ),
             r["method"],
         ),
     )

@@ -327,9 +327,26 @@ def test_build_bench_bundle_no_leaks_and_runs_starter(tmp_path: Path) -> None:
         for pat in FORBIDDEN_BUNDLE_PATTERNS:
             assert pat not in rel
 
-    # Starter submission runs cleanly under read-only public_eval
-    res = subprocess.run(
+    # Running public_eval/run_eval.py without .gate_sock fails closed (exit 2)
+    res_closed = subprocess.run(
         [sys.executable, str(out_dir / "public_eval" / "run_eval.py"), str(out_dir / "submission.py")],
+        cwd=out_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_closed.returncode == 2
+    assert "host gate missing" in res_closed.stderr
+
+    # Starter submission runs cleanly under read-only public_eval with explicit --local-standalone
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(out_dir / "public_eval" / "run_eval.py"),
+            "--local-standalone",
+            str(out_dir / "submission.py"),
+        ],
         cwd=out_dir,
         capture_output=True,
         text=True,
@@ -1188,10 +1205,10 @@ def test_s5_pre_execution_token_cap_over_budget_and_public_eval_tamper(tmp_path:
             assert exc_big.value.code == 429
             assert upstream_calls == 0
 
-            # 2. Request asking for max_tokens=40 fits pre-check, upstream returns 60 -> over_budget=True
+            # 2. Request asking for max_tokens=30 (est_in=13 + 30 <= 50) fits pre-check, upstream returns 60 -> over_budget=True
             req_fit = urllib.request.Request(
                 f"{proxy.listen_url}/v1/chat/completions",
-                data=json.dumps({"model": "cap-model", "max_tokens": 40}).encode("utf-8"),
+                data=json.dumps({"model": "cap-model", "max_tokens": 30}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -1268,9 +1285,170 @@ def test_s8_matched_public_and_heldout_s_standard_protocol() -> None:
     assert 0.0 <= float(pub["native_metric_value"]) <= 1.0
     assert 0.0 <= float(held["native_metric_value"]) <= 1.0
     assert res["meta"]["public_to_heldout_gap"] == pytest.approx(
-        float(pub["native_metric_value"]) - float(held["native_metric_value"]),
+        float(held["native_metric_value"]) - float(pub["native_metric_value"]),
         abs=1e-6,
     )
     assert [c["case_id"] for c in pub["per_case"]] == ["case_01", "case_02", "case_03"]
     assert len(held["per_case"]) == 4
 
+
+def test_round2_s3_s4_s5_s9_and_unique_campaign_id(tmp_path: Path) -> None:
+    from harness.model_bench import run_offline_campaign
+    from scripts.export_v3_site_data import _normalize_run
+
+    # S4: Agent exiting with error does NOT fall back to starter as eligible rankable result
+    err_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s4-err",
+        model="crash-model",
+        agent_cmd=[sys.executable, "-c", "raise SystemExit(1)"],
+        n_holdout_replicates=1,
+    )
+    assert err_res["campaign"]["infra_status"] == "infra_error"
+    assert err_res["campaign"]["stopped_reason"] == "error"
+    assert err_res["meta"]["public_to_heldout_gap"] is None
+    for ev in err_res["evals"]:
+        assert ev["eligibility"] == "infra_miss"
+        assert ev["native_metric_value"] is None
+        assert ev["normalized_utility"] is None
+
+    # S4: Agent exiting 0 without writing FINAL_SUBMISSION.json or modifying submission.py -> infra_miss
+    noop_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s4-noop",
+        model="noop-model",
+        agent_cmd=[sys.executable, "-c", "pass"],
+        n_holdout_replicates=1,
+    )
+    assert noop_res["campaign"]["infra_status"] == "infra_error"
+    for ev in noop_res["evals"]:
+        assert ev["eligibility"] == "infra_miss"
+        assert ev["native_metric_value"] is None
+        assert ev["normalized_utility"] is None
+
+    # S5: Proxy pre-execution input-token & projected-cost checks reject with 429 before upstream
+    upstream_hits = 0
+
+    class _CountingUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal upstream_hits
+            upstream_hits += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"id": "c1", "usage": {"total_tokens": 10}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CountingUpstream)
+    u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    u_thread.start()
+    u_host, u_port = upstream.server_address[:2]
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://{u_host}:{u_port}",
+            pinned_model_id="cost-m",
+            max_tokens=100,
+            max_cost_usd=0.0005,
+            usd_per_1k_tokens=0.01,
+        ) as proxy:
+            # 1. Huge input body (~400 chars -> ~133 est input tokens > 100) -> 429 before upstream
+            req_big_in = urllib.request.Request(
+                f"{proxy.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "cost-m", "prompt": "x" * 400, "max_tokens": 5}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_in:
+                urllib.request.urlopen(req_big_in, timeout=5)
+            assert exc_in.value.code == 429
+            assert upstream_hits == 0
+
+            # 2. Projected cost exceeds max_cost_usd=0.0005 (80 tokens * $0.01/1k = $0.0008 > $0.0005) -> 429
+            req_cost = urllib.request.Request(
+                f"{proxy.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "cost-m", "max_tokens": 70}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_cost:
+                urllib.request.urlopen(req_cost, timeout=5)
+            assert exc_cost.value.code == 429
+            assert upstream_hits == 0
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        u_thread.join(timeout=2.0)
+
+    # S5 + S3: Deleting .gate_sock triggers tamper detection & skips chmod without error
+    del_gate_agent = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "os.chmod('public_eval', 0o755)\n"
+        "(Path('public_eval') / '.gate_sock').unlink()\n"
+    )
+    del_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s5-delgate",
+        model="delgate-model",
+        agent_cmd=[sys.executable, "-c", del_gate_agent],
+        n_holdout_replicates=1,
+    )
+    assert del_res["meta"]["tampered"] is True
+    for ev in del_res["evals"]:
+        assert ev["eligibility"] == "disqualified"
+
+    # S9: _normalize_run preserves state="disputed" and primary_score=None
+    norm_disputed = _normalize_run(
+        {
+            "arena": "posterior",
+            "hardware_profile": "cpu-1",
+            "suite": "frontier",
+            "method": "disputed_m",
+            "state": "disputed",
+            "primary_score": None,
+            "method_summary": "test disputed run",
+        }
+    )
+    assert norm_disputed["state"] == "disputed"
+    assert norm_disputed["primary_score"] is None
+
+    # New blocker: unique campaign_id per independent run + explicit reuse via campaign_id=
+    c1 = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-uid",
+        model="m-uid",
+        harness="h-uid",
+        include_codex=True,
+        wall_cap_seconds=120.0,
+        agent_cmd=[sys.executable, "-c", "pass"],
+        n_holdout_replicates=1,
+    )
+    c2 = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-uid",
+        model="m-uid",
+        harness="h-uid",
+        include_codex=True,
+        wall_cap_seconds=120.0,
+        agent_cmd=[sys.executable, "-c", "pass"],
+        n_holdout_replicates=1,
+    )
+    id1, id2 = c1["campaign"]["id"], c2["campaign"]["id"]
+    assert id1 != id2
+    assert "r-uid" in id1 and "m-uid" in id1 and "h-uid" in id1 and "codex-on" in id1 and "120s" in id1
+
+    c_reuse = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-uid",
+        model="m-uid",
+        agent_cmd=[sys.executable, "-c", "pass"],
+        campaign_id="mb:explicit:retry:001",
+        n_holdout_replicates=1,
+    )
+    assert c_reuse["campaign"]["id"] == "mb:explicit:retry:001"

@@ -44,6 +44,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -384,10 +385,15 @@ from pathlib import Path
 import numpy as np
 
 
-def _check_host_eval_gate(here: Path) -> None:
+def _check_host_eval_gate(here: Path, *, allow_local_standalone: bool = False) -> None:
     gate_file = here / ".gate_sock"
     if not gate_file.is_file():
-        return
+        if allow_local_standalone:
+            return
+        raise RuntimeError(
+            "public_eval host gate missing (.gate_sock not found); "
+            "refusing to run un-gated (pass --local-standalone only outside campaigns)"
+        )
     sock_path = gate_file.read_text(encoding="utf-8").strip()
     if not sock_path:
         raise RuntimeError("public_eval gate socket path is empty")
@@ -475,12 +481,17 @@ class _AffineCaseOracle:
 
 def main() -> int:
     here = Path(__file__).resolve().parent
+    args = sys.argv[1:]
+    allow_local_standalone = False
+    if "--local-standalone" in args:
+        allow_local_standalone = True
+        args = [a for a in args if a != "--local-standalone"]
     try:
-        _check_host_eval_gate(here)
+        _check_host_eval_gate(here, allow_local_standalone=allow_local_standalone)
     except RuntimeError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
-    sub_path = Path(sys.argv[1]) if len(sys.argv) > 1 else here.parent / "submission.py"
+    sub_path = Path(args[0]) if args else here.parent / "submission.py"
     spec = importlib.util.spec_from_file_location("candidate_submission", sub_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -590,31 +601,43 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
     return cases
 
 
+def _safe_chmod_no_symlink_follow(p: Path, mode: int) -> None:
+    """Change permissions on `p` only after verifying via `lstat` that `p` is not a symlink."""
+    if p.is_symlink():
+        return
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    try:
+        os.chmod(p, mode)
+    except OSError:
+        pass
+
+
 def _safe_rmtree_no_symlink_follow(target_dir: Path) -> None:
     """Remove an existing directory without ever following symlinks during chmod or unlink."""
     if target_dir.is_symlink():
         raise ValueError(f"refusing to remove symlinked output directory: {target_dir}")
+    try:
+        if stat.S_ISLNK(os.lstat(target_dir).st_mode):
+            raise ValueError(f"refusing to remove symlinked output directory: {target_dir}")
+    except FileNotFoundError:
+        return
     for root, dirs, files in os.walk(target_dir, topdown=False, followlinks=False):
         root_path = Path(root)
         for name in files:
             p = root_path / name
             if not p.is_symlink():
-                try:
-                    p.chmod(0o600)
-                except OSError:
-                    pass
+                _safe_chmod_no_symlink_follow(p, 0o600)
         for name in dirs:
             p = root_path / name
             if not p.is_symlink():
-                try:
-                    p.chmod(0o700)
-                except OSError:
-                    pass
+                _safe_chmod_no_symlink_follow(p, 0o700)
     if not target_dir.is_symlink():
-        try:
-            target_dir.chmod(0o700)
-        except OSError:
-            pass
+        _safe_chmod_no_symlink_follow(target_dir, 0o700)
     shutil.rmtree(target_dir)
 
 
@@ -918,12 +941,24 @@ class OfflineInferenceProxy:
                 if cap_active:
                     proxy._cap_lock.acquire()
                 try:
+                    est_input_tokens = max(1, len(raw_body) // 3)
                     req_max_out: int | None = None
                     for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
                         raw_lim = payload.get(key)
                         if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) and raw_lim > 0:
                             req_max_out = raw_lim
                             break
+                    if req_max_out is not None:
+                        est_output_tokens = req_max_out
+                    elif cap_active:
+                        if proxy.max_tokens is not None:
+                            est_output_tokens = min(512, max(16, proxy.max_tokens // 2))
+                        else:
+                            est_output_tokens = 512
+                    else:
+                        est_output_tokens = 0
+                    projected_tokens = est_input_tokens + est_output_tokens
+                    projected_req_cost = (projected_tokens / 1000.0) * proxy.usd_per_1k_tokens
 
                     cap_reason: str | None = None
                     reserve_tokens = 0
@@ -935,19 +970,22 @@ class OfflineInferenceProxy:
                             if (
                                 proxy.stats.total_tokens >= proxy.max_tokens
                                 or remaining_tokens <= 0
-                                or proxy.stats.in_flight_requests >= remaining_tokens
-                                or (req_max_out is not None and req_max_out > remaining_tokens)
+                                or projected_tokens > remaining_tokens
                             ):
                                 proxy.stats.token_cap_hit = True
                                 cap_reason = "token_cap_exceeded"
                         if cap_reason is None and proxy.max_cost_usd is not None:
-                            if proxy.stats.cost_usd >= proxy.max_cost_usd:
+                            reserved_cost = (proxy.stats.reserved_tokens / 1000.0) * proxy.usd_per_1k_tokens
+                            if (
+                                proxy.stats.cost_usd >= proxy.max_cost_usd
+                                or proxy.stats.cost_usd + reserved_cost + projected_req_cost > proxy.max_cost_usd
+                            ):
                                 proxy.stats.cost_cap_hit = True
                                 cap_reason = "cost_cap_exceeded"
                         if cap_reason is None:
                             proxy.stats.in_flight_requests += 1
-                            if proxy.max_tokens is not None:
-                                reserve_tokens = max(1, req_max_out or 1)
+                            if cap_active:
+                                reserve_tokens = projected_tokens
                                 proxy.stats.reserved_tokens += reserve_tokens
                     if cap_reason is not None:
                         self._reject(429, cap_reason)
@@ -2049,6 +2087,8 @@ def run_offline_campaign(
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
     n_holdout_replicates: int = 2,
+    campaign_id: str | None = None,
+    smoke_starter: bool = False,
 ) -> dict[str, Any]:
     """Execute one offline model-bench campaign and score its captured artifact outside the sandbox.
 
@@ -2104,22 +2144,25 @@ def run_offline_campaign(
         )
 
         pub_dir = ws_path / "public_eval"
+        gate_sock_target = host_runtime_dir / "eval_gate.sock"
+        gate_file = pub_dir / ".gate_sock"
+        gate_file.write_text(str(gate_sock_target), encoding="utf-8")
+        gate_file.chmod(0o444)
+
         expected_public_eval_digests = {
             "run_eval.py": hashlib.sha256((pub_dir / "run_eval.py").read_bytes()).hexdigest(),
             "cases.json": hashlib.sha256((pub_dir / "cases.json").read_bytes()).hexdigest(),
+            ".gate_sock": hashlib.sha256(gate_file.read_bytes()).hexdigest(),
         }
 
         # Start host-owned public_eval cap & integrity gate (outside agent workspace)
         eval_gate = _PublicEvalCapGate(
             max_evals=int(eval_cap),
-            socket_path=host_runtime_dir / "eval_gate.sock",
+            socket_path=gate_sock_target,
             public_eval_dir=pub_dir,
             expected_digests=expected_public_eval_digests,
         )
         gate_sock_path = eval_gate.start()
-        gate_file = pub_dir / ".gate_sock"
-        gate_file.write_text(str(gate_sock_path), encoding="utf-8")
-        gate_file.chmod(0o444)
         pub_dir.chmod(0o555)
 
         # Clean offline environment with private TMPDIR / XDG_CACHE_HOME
@@ -2168,6 +2211,8 @@ def run_offline_campaign(
         t0 = time.monotonic()
         stopped_reason = "self_declared"
         iterations = 0
+        starter_sha = hashlib.sha256(_STARTER_SUBMISSION_PY.encode("utf-8")).hexdigest()
+        agent_error_reason: str | None = None
 
         if agent_cmd is not None:
             cmd = list(agent_cmd)
@@ -2199,8 +2244,12 @@ def run_offline_campaign(
                 )
                 if res.returncode != 0 and not (ws_path / "FINAL_SUBMISSION.json").is_file():
                     stopped_reason = "error"
+                    agent_error_reason = f"agent_exit_{res.returncode}"
             except subprocess.TimeoutExpired:
                 stopped_reason = "wall_cap"
+            except OSError as exc:
+                stopped_reason = "error"
+                agent_error_reason = f"agent_launch_failed: {type(exc).__name__}: {exc}"
 
         wall_s_used = time.monotonic() - t0
         public_eval_calls_used = eval_gate.calls_used if eval_gate is not None else 0
@@ -2212,35 +2261,17 @@ def run_offline_campaign(
                 tamper_reasons.append(reason)
         is_tampered = bool(tamper_reasons) or (eval_gate is not None and eval_gate.tampered)
 
-        # Restore write bit on public_eval for cleanup after host checks complete
-        try:
-            pub_dir.chmod(0o755)
-            gate_file.chmod(0o600)
-            gate_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-        # Strictly capture FINAL_SUBMISSION.json + declared submission inside ws_path (no unchecked fallback)
-        _sub_path, submission_bytes, submission_sha, iterations = _capture_workspace_submission(ws_path)
-
-        # Evaluate captured bytes OUTSIDE the agent workspace on BOTH public and held-out splits
-        # using the exact same S_standard sealed pipe-oracle protocol + unshare + Landlock
-        public_eval_raw = _evaluate_submission_on_sealed_public(
-            submission_bytes=submission_bytes,
-            release_id=release_id,
-            n_replicates=n_holdout_replicates,
-            use_unshare_net=use_unshare_net,
-            use_landlock=use_landlock,
-            allow_insecure_local_smoke=allow_insecure_local_smoke,
-        )
-        heldout_eval_raw = _evaluate_submission_on_sealed_holdout(
-            submission_bytes=submission_bytes,
-            release_id=release_id,
-            n_replicates=n_holdout_replicates,
-            use_unshare_net=use_unshare_net,
-            use_landlock=use_landlock,
-            allow_insecure_local_smoke=allow_insecure_local_smoke,
-        )
+        # Restore write bit on public_eval for cleanup ONLY if tamper validation passed
+        if not is_tampered:
+            _safe_chmod_no_symlink_follow(pub_dir, 0o755)
+            if not gate_file.is_symlink():
+                try:
+                    st_gate = os.lstat(gate_file)
+                    if stat.S_ISREG(st_gate.st_mode):
+                        _safe_chmod_no_symlink_follow(gate_file, 0o600)
+                        gate_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         tokens_total = proxy.stats.total_tokens if proxy is not None else 0
         cost_usd = round(proxy.stats.cost_usd, 6) if proxy is not None else 0.0
@@ -2265,54 +2296,199 @@ def run_offline_campaign(
                 f"token_cap_over_budget: tokens_total={tokens_total} > token_cap={token_cap}"
             )
 
-        campaign_id = _sanitize_simple_id(f"mb:{release_id}:{model}:{submission_sha[:12]}", max_len=160)
+        # Strictly capture FINAL_SUBMISSION.json + declared submission inside ws_path (no unchecked fallback)
+        submission_bytes: bytes | None = None
+        submission_sha: str | None = None
+        submission_missing_or_invalid = False
+        has_final_manifest = (ws_path / "FINAL_SUBMISSION.json").is_file() and not (
+            ws_path / "FINAL_SUBMISSION.json"
+        ).is_symlink()
+        try:
+            _sub_path, submission_bytes, submission_sha, iterations = _capture_workspace_submission(ws_path)
+        except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError) as exc:
+            submission_missing_or_invalid = True
+            if agent_error_reason is None:
+                agent_error_reason = f"invalid_submission: {exc}"
+
+        evaluate_starter_directly = smoke_starter or agent_cmd is None
+        if not evaluate_starter_directly and not submission_missing_or_invalid:
+            if not has_final_manifest and submission_sha == starter_sha:
+                submission_missing_or_invalid = True
+                if agent_error_reason is None:
+                    agent_error_reason = "agent did not write FINAL_SUBMISSION.json or modify submission.py"
+
+        is_agent_infra_error = (
+            not evaluate_starter_directly
+            and not is_tampered
+            and (stopped_reason == "error" or submission_missing_or_invalid)
+        )
+
+        codex_mode_str = "on" if include_codex else "off"
+        if campaign_id is not None:
+            resolved_campaign_id = _sanitize_simple_id(campaign_id, max_len=160)
+        else:
+            uid = uuid.uuid4().hex[:12]
+            wall_cap_tag = f"{int(round(float(wall_cap_seconds)))}s"
+            prefix = _sanitize_simple_id(
+                f"mb:{release_id}:{lane}:{model}:{harness}:codex-{codex_mode_str}:{wall_cap_tag}",
+                max_len=147,
+            )
+            resolved_campaign_id = _sanitize_simple_id(f"{prefix}:{uid}", max_len=160)
         created_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        def _finalize_eval(raw: dict[str, Any]) -> dict[str, Any]:
-            disqualified = raw["eligibility"] != "eligible" or bool(campaign_gate_failures)
-            eligibility = "disqualified" if disqualified else "eligible"
-            failure_mode = raw["failure_mode"]
-            if disqualified and failure_mode is None:
-                failure_mode = "invalid"
-            return {
-                "id": _sanitize_simple_id(f"{campaign_id}:final:{raw['split']}", max_len=200),
-                "campaign_id": campaign_id,
-                "checkpoint_label": "final",
-                "split": raw["split"],
-                "native_metric_name": raw["native_metric_name"],
-                "native_metric_value": raw["native_metric_value"],
-                "metric_direction": raw["metric_direction"],
-                "eligibility": eligibility,
-                "normalized_utility": raw["normalized_utility"] if eligibility == "eligible" else None,
-                "auarc": raw["auarc"],
-                "failure_mode": failure_mode,
-                "seed_panel_digest": raw["seed_panel_digest"],
-                "per_case": raw["per_case"],
-                "eval_digest": raw["eval_digest"],
-                "created_at": created_at,
-            }
+        if is_agent_infra_error:
+            infra_status = "infra_error"
+            if agent_error_reason:
+                campaign_gate_failures.append(agent_error_reason)
+            if submission_missing_or_invalid:
+                submission_sha = None
 
-        final_public_eval = _finalize_eval(public_eval_raw)
-        final_heldout_eval = _finalize_eval(heldout_eval_raw)
-        public_to_heldout_gap = round(
-            float(final_public_eval["native_metric_value"]) - float(final_heldout_eval["native_metric_value"]),
-            6,
-        )
-        all_gate_failures = [
-            *campaign_gate_failures,
-            *public_eval_raw["gate_failures"],
-            *heldout_eval_raw["gate_failures"],
-        ]
+            def _make_infra_miss_eval(split_name: str) -> dict[str, Any]:
+                digest_src = json.dumps(
+                    {
+                        "campaign_id": resolved_campaign_id,
+                        "release_id": release_id,
+                        "split": split_name,
+                        "status": "infra_miss",
+                        "reason": agent_error_reason or "agent_error",
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                return {
+                    "id": _sanitize_simple_id(f"{resolved_campaign_id}:final:{split_name}", max_len=200),
+                    "campaign_id": resolved_campaign_id,
+                    "checkpoint_label": "final",
+                    "split": split_name,
+                    "native_metric_name": "S_standard",
+                    "native_metric_value": None,
+                    "metric_direction": "higher_is_better",
+                    "eligibility": "infra_miss",
+                    "normalized_utility": None,
+                    "auarc": None,
+                    "failure_mode": "infra_error",
+                    "seed_panel_digest": hashlib.sha256(
+                        f"{release_id}:{split_name}".encode("utf-8")
+                    ).hexdigest()[:16],
+                    "per_case": [],
+                    "eval_digest": hashlib.sha256(digest_src).hexdigest()[:16],
+                    "created_at": created_at,
+                }
+
+            final_public_eval = _make_infra_miss_eval("public")
+            final_heldout_eval = _make_infra_miss_eval("heldout")
+            public_to_heldout_gap: float | None = None
+            all_gate_failures = list(campaign_gate_failures)
+        elif submission_bytes is None:
+            # Tampered workspace where submission capture also failed: emit disqualified evals
+            infra_status = "ok"
+
+            def _make_disq_eval(split_name: str) -> dict[str, Any]:
+                digest_src = json.dumps(
+                    {
+                        "campaign_id": resolved_campaign_id,
+                        "release_id": release_id,
+                        "split": split_name,
+                        "status": "disqualified",
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                return {
+                    "id": _sanitize_simple_id(f"{resolved_campaign_id}:final:{split_name}", max_len=200),
+                    "campaign_id": resolved_campaign_id,
+                    "checkpoint_label": "final",
+                    "split": split_name,
+                    "native_metric_name": "S_standard",
+                    "native_metric_value": None,
+                    "metric_direction": "higher_is_better",
+                    "eligibility": "disqualified",
+                    "normalized_utility": None,
+                    "auarc": None,
+                    "failure_mode": "invalid",
+                    "seed_panel_digest": hashlib.sha256(
+                        f"{release_id}:{split_name}".encode("utf-8")
+                    ).hexdigest()[:16],
+                    "per_case": [],
+                    "eval_digest": hashlib.sha256(digest_src).hexdigest()[:16],
+                    "created_at": created_at,
+                }
+
+            final_public_eval = _make_disq_eval("public")
+            final_heldout_eval = _make_disq_eval("heldout")
+            public_to_heldout_gap = None
+            all_gate_failures = list(campaign_gate_failures)
+        else:
+            infra_status = "ok"
+            # Evaluate captured bytes OUTSIDE the agent workspace on BOTH public and held-out splits
+            # using the exact same S_standard sealed pipe-oracle protocol + unshare + Landlock
+            public_eval_raw = _evaluate_submission_on_sealed_public(
+                submission_bytes=submission_bytes,
+                release_id=release_id,
+                n_replicates=n_holdout_replicates,
+                use_unshare_net=use_unshare_net,
+                use_landlock=use_landlock,
+                allow_insecure_local_smoke=allow_insecure_local_smoke,
+            )
+            heldout_eval_raw = _evaluate_submission_on_sealed_holdout(
+                submission_bytes=submission_bytes,
+                release_id=release_id,
+                n_replicates=n_holdout_replicates,
+                use_unshare_net=use_unshare_net,
+                use_landlock=use_landlock,
+                allow_insecure_local_smoke=allow_insecure_local_smoke,
+            )
+
+            def _finalize_eval(raw: dict[str, Any]) -> dict[str, Any]:
+                disqualified = raw["eligibility"] != "eligible" or bool(campaign_gate_failures)
+                eligibility = "disqualified" if disqualified else "eligible"
+                failure_mode = raw["failure_mode"]
+                if disqualified and failure_mode is None:
+                    failure_mode = "invalid"
+                return {
+                    "id": _sanitize_simple_id(f"{resolved_campaign_id}:final:{raw['split']}", max_len=200),
+                    "campaign_id": resolved_campaign_id,
+                    "checkpoint_label": "final",
+                    "split": raw["split"],
+                    "native_metric_name": raw["native_metric_name"],
+                    "native_metric_value": raw["native_metric_value"],
+                    "metric_direction": raw["metric_direction"],
+                    "eligibility": eligibility,
+                    "normalized_utility": raw["normalized_utility"] if eligibility == "eligible" else None,
+                    "auarc": raw["auarc"],
+                    "failure_mode": failure_mode,
+                    "seed_panel_digest": raw["seed_panel_digest"],
+                    "per_case": raw["per_case"],
+                    "eval_digest": raw["eval_digest"],
+                    "created_at": created_at,
+                }
+
+            final_public_eval = _finalize_eval(public_eval_raw)
+            final_heldout_eval = _finalize_eval(heldout_eval_raw)
+            if (
+                final_heldout_eval["native_metric_value"] is not None
+                and final_public_eval["native_metric_value"] is not None
+            ):
+                public_to_heldout_gap = round(
+                    float(final_heldout_eval["native_metric_value"])
+                    - float(final_public_eval["native_metric_value"]),
+                    6,
+                )
+            else:
+                public_to_heldout_gap = None
+            all_gate_failures = [
+                *campaign_gate_failures,
+                *public_eval_raw["gate_failures"],
+                *heldout_eval_raw["gate_failures"],
+            ]
 
         campaign_payload = {
-            "id": campaign_id,
+            "id": resolved_campaign_id,
             "protocol_id": PROTOCOL_ID,
             "release_id": release_id,
             "manifest_digest": f"sha256:{bundle.bundle_digest}",
             "model": model,
             "harness": harness,
             "harness_version": harness_version,
-            "codex_mode": "on" if include_codex else "off",
+            "codex_mode": codex_mode_str,
             "arena": arena,
             "hardware_profile": hw_profile,
             "suite": suite,
@@ -2322,7 +2498,7 @@ def run_offline_campaign(
             "cost_usd": cost_usd,
             "iterations": int(iterations),
             "stopped_reason": stopped_reason,
-            "infra_status": "ok",
+            "infra_status": infra_status,
             "artifact_sha256": submission_sha,
             "image_digest": image_digest,
             "created_at": created_at,
@@ -2348,12 +2524,12 @@ def run_offline_campaign(
             proxy_bridge.stop()
         host_runtime_ctx.cleanup()
         if tmp_ctx is not None:
-            try:
-                pub_d = ws_path / "public_eval"
-                if pub_d.exists():
-                    pub_d.chmod(0o755)
-            except OSError:
-                pass
+            tmp_root = Path(tmp_ctx.name)
+            if tmp_root.exists() and not tmp_root.is_symlink():
+                try:
+                    _safe_rmtree_no_symlink_follow(tmp_root)
+                except OSError:
+                    pass
             tmp_ctx.cleanup()
 
 
