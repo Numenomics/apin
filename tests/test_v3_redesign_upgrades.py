@@ -2331,3 +2331,76 @@ def test_sol_r1_s8_seed_sql_includes_budget_tier_and_continuation_turns() -> Non
     )
     assert "budget_tier, continuation_turns" in sql
     assert "'quick', 4" in sql
+
+
+def test_sol_r2_s3_missing_manifest_no_regression_recovery_and_s5_eval_cap_before_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3: removing manifest on normal exit does NOT restore earlier snapshot.
+    S5: eval_cap=0 sets stopped_reason='eval_cap' in both single-turn and multi-turn without intermediate eval."""
+    import harness.model_bench as mb
+
+    # S3: Turn 1 writes valid manifest + improved submission; Turn 2 modifies submission & deletes manifest cleanly
+    rm_manifest_agent = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        "if turn == 1:\n"
+        "    Path('submission.py').write_text(\n"
+        "        Path('submission.py').read_text(encoding='utf-8') + '\\n# turn 1\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8'\n"
+        "    )\n"
+        "else:\n"
+        "    Path('submission.py').write_text(\n"
+        "        Path('submission.py').read_text(encoding='utf-8') + '\\n# turn 2 modified\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    (Path('FINAL_SUBMISSION.json')).unlink(missing_ok=True)\n"
+    )
+    res_s3 = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s3-rmmanifest",
+        model="s3-rm-model",
+        agent_cmd=[sys.executable, "-c", rm_manifest_agent],
+        max_continuation_turns=2,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=120.0,
+        n_holdout_replicates=1,
+    )
+    assert res_s3["meta"]["best_snapshot_used"] is False
+
+    # S5: eval_cap=0 must set stopped_reason='eval_cap' in BOTH single-turn and multi-turn without intermediate scoring
+    orig_eval = mb._evaluate_captured_submission_split
+    eval_splits: list[str] = []
+
+    def _spy_eval(*args: object, **kwargs: object) -> dict:
+        eval_splits.append(str(kwargs.get("split", "")))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mb, "_evaluate_captured_submission_split", _spy_eval)
+
+    ok_agent = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+    )
+    for max_turns in (1, 3):
+        eval_splits.clear()
+        res_s5 = mb.run_offline_campaign(
+            lane="posterior/cpu-1/frontier",
+            release_id=f"r-s5-evalcap-{max_turns}",
+            model="s5-evalcap-model",
+            agent_cmd=[sys.executable, "-c", ok_agent],
+            eval_cap=0,
+            max_continuation_turns=max_turns,
+            min_budget_utilization=0.99 if max_turns > 1 else 0.0,
+            wall_cap_seconds=60.0,
+            n_holdout_replicates=1,
+        )
+        assert res_s5["campaign"]["stopped_reason"] == "eval_cap"
+        # Zero intermediate public scoring calls when eval_cap is already exhausted
+        assert eval_splits == [], eval_splits

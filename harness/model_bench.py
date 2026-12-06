@@ -3561,6 +3561,12 @@ def run_offline_campaign(
                     stopped_reason = "token_cap"
                     break
 
+                if eval_gate is not None and (
+                    eval_gate.calls_used >= eval_gate.max_evals or eval_gate.calls_denied > 0
+                ):
+                    stopped_reason = "eval_cap"
+                    break
+
                 if eff_max_turns <= 1:
                     break
 
@@ -3726,7 +3732,8 @@ def run_offline_campaign(
             and best_submission_sha is not None
         ):
             final_regressed = (
-                not submission_missing_or_invalid
+                has_final_manifest
+                and not submission_missing_or_invalid
                 and submission_sha is not None
                 and submission_sha != best_submission_sha
                 and (
