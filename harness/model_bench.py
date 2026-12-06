@@ -83,6 +83,72 @@ FORBIDDEN_BUNDLE_PATTERNS: tuple[str, ...] = (
     "SLICE6_REPORT",
 )
 
+MODEL_BENCH_BUDGET_TIERS: dict[str, dict[str, Any]] = {
+    "quick": {
+        "wall_cap_seconds": 900.0,
+        "eval_cap": 120,
+        "max_continuation_turns": 3,
+        "min_budget_utilization": 0.50,
+    },
+    "standard": {
+        "wall_cap_seconds": 14400.0,
+        "eval_cap": 800,
+        "max_continuation_turns": 24,
+        "min_budget_utilization": 0.75,
+    },
+    "marathon": {
+        "wall_cap_seconds": 86400.0,
+        "eval_cap": 3000,
+        "max_continuation_turns": 96,
+        "min_budget_utilization": 0.80,
+    },
+}
+
+
+def resolve_budget_tier_config(
+    *,
+    budget_tier: str | None = None,
+    wall_cap_seconds: float | None = None,
+    eval_cap: int | None = None,
+    max_continuation_turns: int | None = None,
+    min_budget_utilization: float | None = None,
+) -> dict[str, Any]:
+    """Resolve effective campaign budget settings from an optional tier plus explicit overrides."""
+    if budget_tier is not None:
+        if budget_tier not in MODEL_BENCH_BUDGET_TIERS:
+            valid = ", ".join(sorted(MODEL_BENCH_BUDGET_TIERS))
+            raise ValueError(f"unknown budget_tier {budget_tier!r}; expected one of: {valid}")
+        defaults = MODEL_BENCH_BUDGET_TIERS[budget_tier]
+    else:
+        defaults = {
+            "wall_cap_seconds": 300.0,
+            "eval_cap": 200,
+            "max_continuation_turns": 1,
+            "min_budget_utilization": 0.0,
+        }
+
+    eff_wall = float(defaults["wall_cap_seconds"] if wall_cap_seconds is None else wall_cap_seconds)
+    eff_eval = int(defaults["eval_cap"] if eval_cap is None else eval_cap)
+    eff_turns = int(defaults["max_continuation_turns"] if max_continuation_turns is None else max_continuation_turns)
+    eff_util = float(defaults["min_budget_utilization"] if min_budget_utilization is None else min_budget_utilization)
+
+    if eff_wall <= 0.0 or not math.isfinite(eff_wall):
+        raise ValueError(f"wall_cap_seconds must be positive and finite, got {eff_wall}")
+    if eff_eval < 0:
+        raise ValueError(f"eval_cap must be >= 0, got {eff_eval}")
+    if eff_turns < 1:
+        raise ValueError(f"max_continuation_turns must be >= 1, got {eff_turns}")
+    if not (0.0 <= eff_util <= 1.0):
+        raise ValueError(f"min_budget_utilization must be in [0.0, 1.0], got {eff_util}")
+
+    return {
+        "budget_tier": budget_tier,
+        "wall_cap_seconds": eff_wall,
+        "eval_cap": eff_eval,
+        "max_continuation_turns": eff_turns,
+        "min_budget_utilization": eff_util,
+    }
+
 
 # ---------------------------------------------------------------------------
 # 1. Validated Unconstrained Affine Transform (u = A z + b)
@@ -428,6 +494,8 @@ class _AffineCaseOracle:
         self._log_det = float(spec["log_abs_det_A"])
         self._params = spec["params"]
         self.n_eval = 0
+        self.n_density = 0
+        self.n_grad = 0
 
     def _u(self, z: np.ndarray) -> np.ndarray:
         return self._A @ z + self._b
@@ -458,11 +526,13 @@ class _AffineCaseOracle:
 
     def log_density(self, z: np.ndarray) -> float:
         self.n_eval += 1
+        self.n_density += 1
         lp_u, _ = self._lp_grad_u(self._u(np.asarray(z, dtype=np.float64)))
         return float(lp_u + self._log_det)
 
     def log_density_gradient(self, z: np.ndarray) -> tuple[float, np.ndarray]:
         self.n_eval += 1
+        self.n_grad += 1
         lp_u, g_u = self._lp_grad_u(self._u(np.asarray(z, dtype=np.float64)))
         return float(lp_u + self._log_det), self._A.T @ g_u
 
@@ -482,6 +552,78 @@ class _AffineCaseOracle:
         return self._u_batch(np.asarray(z_draws, dtype=np.float64))
 
 
+def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+    order = np.argsort(values)
+    v_sorted = values[order]
+    w_sorted = weights[order]
+    cdf = np.cumsum(w_sorted)
+    idx = int(np.searchsorted(cdf, q, side="left"))
+    idx = min(max(idx, 0), len(v_sorted) - 1)
+    return float(v_sorted[idx])
+
+
+def _estimate_ess_min(draws: np.ndarray, weights: np.ndarray) -> float:
+    n, d = draws.shape
+    w_ess = 1.0 / max(float(np.sum(weights * weights)), 1e-15)
+    if n < 16:
+        return round(min(float(n), w_ess), 2)
+    max_lag = min(40, n // 4)
+    ess_vals: list[float] = []
+    for j in range(d):
+        x = draws[:, j] - float(np.mean(draws[:, j]))
+        var = float(np.dot(x, x)) / n
+        if var <= 1e-15:
+            ess_vals.append(1.0)
+            continue
+        pos_sum = 0.0
+        for lag in range(1, max_lag, 2):
+            r1 = float(np.dot(x[:-lag], x[lag:])) / (n * var)
+            r2 = float(np.dot(x[:-(lag + 1)], x[lag + 1:])) / (n * var) if lag + 1 < n else 0.0
+            pair = r1 + r2
+            if pair <= 0.0:
+                break
+            pos_sum += pair
+        tau = max(1.0, 1.0 + 2.0 * pos_sum)
+        ess_vals.append(max(1.0, min(w_ess, w_ess / tau)))
+    return round(float(min(ess_vals)), 2)
+
+
+def _classify_failure(
+    *,
+    kind: str,
+    passed: bool,
+    wall_s: float,
+    budget_s: float,
+    mean_err_z: float,
+    sd_rel_err: float,
+    spread_err: float,
+    q05_err_z: float,
+    tail_err: float,
+    ess_min: float,
+    sd_ratios: np.ndarray,
+) -> str:
+    if wall_s > budget_s:
+        return "timeout"
+    if passed:
+        return "ok"
+    min_sd_ratio = float(np.min(sd_ratios))
+    if kind == "funnel" and (mean_err_z > 0.20 or q05_err_z > 0.35):
+        return "funnel_neck_bias"
+    if (kind == "mixture2" or "mixture" in kind) and min_sd_ratio < 0.65 and mean_err_z > 0.30:
+        return "mode_drop"
+    if min_sd_ratio < 0.70 and mean_err_z > 0.35:
+        return "mode_drop"
+    if tail_err > 0.35 and min_sd_ratio < 0.85 and mean_err_z <= 0.20:
+        return "tail_underdispersion"
+    if sd_rel_err > 0.25 or spread_err > 0.25:
+        return "scale_mismatch"
+    if ess_min < 30.0:
+        return "slow_mixing"
+    if tail_err > 0.30:
+        return "tail_underdispersion"
+    return "slow_mixing"
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent
     args = sys.argv[1:]
@@ -497,32 +639,151 @@ def main() -> int:
     spec.loader.exec_module(mod)
 
     cases = json.loads((here / "cases.json").read_text(encoding="utf-8"))["cases"]
+    budget = Budget()
     results = []
+    worst_case_id: str | None = None
+    worst_severity = -1.0
+    worst_entry: dict | None = None
+
     for idx, c in enumerate(cases):
         oracle = _AffineCaseOracle(c)
         rng = np.random.default_rng(1000 + idx)
         t0 = time.perf_counter()
-        z_draws, lw = mod.approximate(oracle, Budget(), rng)
-        wall = time.perf_counter() - t0
-        u_draws = oracle.z_to_u(np.asarray(z_draws, dtype=np.float64))
-        w = np.full(u_draws.shape[0], 1.0 / u_draws.shape[0]) if lw is None else np.exp(lw - np.max(lw))
-        w = w / np.sum(w)
-        mean_u = np.sum(w[:, None] * u_draws, axis=0)
-        sd_u = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (u_draws - mean_u[None, :]) ** 2, axis=0)))
-        ref_mean = np.asarray(c["ref_mean"], dtype=np.float64)
-        ref_sd = np.asarray(c["ref_sd"], dtype=np.float64)
-        mean_err = float(np.max(np.abs(mean_u - ref_mean) / ref_sd))
-        spread_err = float(np.max(np.abs(np.log(np.maximum(sd_u, 1e-12) / ref_sd))))
-        passed = bool(mean_err <= 0.15 and spread_err <= 0.20 and wall <= 2.0)
-        results.append({
-            "case_id": c["case_id"],
-            "wall_s": round(wall, 4),
-            "mean_err": round(mean_err, 4),
-            "spread_err": round(spread_err, 4),
-            "passed": passed,
-        })
-    score = sum(1 for r in results if r["passed"]) / max(1, len(results))
-    print(json.dumps({"public_score": score, "cases": results}, indent=2))
+        try:
+            z_draws_raw, lw_raw = mod.approximate(oracle, budget, rng)
+            wall = time.perf_counter() - t0
+            z_arr = np.asarray(z_draws_raw, dtype=np.float64)
+            if z_arr.ndim != 2 or z_arr.shape[0] < 1 or z_arr.shape[1] != oracle.dim or not np.all(np.isfinite(z_arr)):
+                raise ValueError("nan_or_inf")
+            u_draws = oracle.z_to_u(z_arr)
+            if not np.all(np.isfinite(u_draws)):
+                raise ValueError("nan_or_inf")
+            if lw_raw is None:
+                w = np.full(u_draws.shape[0], 1.0 / u_draws.shape[0], dtype=np.float64)
+            else:
+                lw_arr = np.asarray(lw_raw, dtype=np.float64).reshape(-1)
+                if lw_arr.shape[0] != u_draws.shape[0] or not np.all(np.isfinite(lw_arr)):
+                    raise ValueError("nan_or_inf")
+                w = np.exp(lw_arr - float(np.max(lw_arr)))
+                w_sum = float(np.sum(w))
+                if not math.isfinite(w_sum) or w_sum <= 0.0:
+                    raise ValueError("nan_or_inf")
+                w = w / w_sum
+
+            mean_u = np.sum(w[:, None] * u_draws, axis=0)
+            sd_u = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (u_draws - mean_u[None, :]) ** 2, axis=0)))
+            ref_mean = np.asarray(c["ref_mean"], dtype=np.float64)
+            ref_sd = np.asarray(c["ref_sd"], dtype=np.float64)
+            ref_q05 = np.asarray(c.get("ref_q05", ref_mean - 1.6448536269514722 * ref_sd), dtype=np.float64)
+            ref_q95 = np.asarray(c.get("ref_q95", ref_mean + 1.6448536269514722 * ref_sd), dtype=np.float64)
+
+            q05_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.05) for j in range(oracle.dim)], dtype=np.float64)
+            q95_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.95) for j in range(oracle.dim)], dtype=np.float64)
+
+            mean_err_z = float(np.max(np.abs(mean_u - ref_mean) / ref_sd))
+            sd_rel_err = float(np.max(np.abs(sd_u - ref_sd) / ref_sd))
+            spread_err = float(np.max(np.abs(np.log(np.maximum(sd_u, 1e-12) / ref_sd))))
+            q05_err_z = float(np.max(np.abs(q05_u - ref_q05) / ref_sd))
+            q95_err_z = float(np.max(np.abs(q95_u - ref_q95) / ref_sd))
+            tail_err = float(max(q05_err_z, q95_err_z))
+            ess_min = _estimate_ess_min(u_draws, w)
+            passed = bool(mean_err_z <= 0.15 and spread_err <= 0.20 and wall <= budget.max_seconds)
+            diagnosis = _classify_failure(
+                kind=str(c["kind"]),
+                passed=passed,
+                wall_s=wall,
+                budget_s=budget.max_seconds,
+                mean_err_z=mean_err_z,
+                sd_rel_err=sd_rel_err,
+                spread_err=spread_err,
+                q05_err_z=q05_err_z,
+                tail_err=tail_err,
+                ess_min=ess_min,
+                sd_ratios=sd_u / ref_sd,
+            )
+            entry = {
+                "case_id": c["case_id"],
+                "wall_s": round(wall, 4),
+                "mean_err": round(mean_err_z, 4),
+                "mean_err_z": round(mean_err_z, 4),
+                "sd_rel_err": round(sd_rel_err, 4),
+                "spread_err": round(spread_err, 4),
+                "q05_err_z": round(q05_err_z, 4),
+                "q95_err_z": round(q95_err_z, 4),
+                "tail_err": round(tail_err, 4),
+                "ess_min": ess_min,
+                "grad_evals": int(oracle.n_grad),
+                "passed": passed,
+                "failure_diagnosis": diagnosis,
+            }
+            severity = 0.0 if passed else (mean_err_z + spread_err + 0.5 * tail_err + (1.0 if diagnosis == "timeout" else 0.0))
+        except ValueError as exc:
+            wall = time.perf_counter() - t0
+            diag = "nan_or_inf" if str(exc) == "nan_or_inf" else "error"
+            entry = {
+                "case_id": c["case_id"],
+                "wall_s": round(wall, 4),
+                "mean_err": None,
+                "mean_err_z": None,
+                "sd_rel_err": None,
+                "spread_err": None,
+                "q05_err_z": None,
+                "q95_err_z": None,
+                "tail_err": None,
+                "ess_min": 0.0,
+                "grad_evals": int(oracle.n_grad),
+                "passed": False,
+                "failure_diagnosis": diag,
+            }
+            severity = 1e6
+        except Exception:
+            wall = time.perf_counter() - t0
+            entry = {
+                "case_id": c["case_id"],
+                "wall_s": round(wall, 4),
+                "mean_err": None,
+                "mean_err_z": None,
+                "sd_rel_err": None,
+                "spread_err": None,
+                "q05_err_z": None,
+                "q95_err_z": None,
+                "tail_err": None,
+                "ess_min": 0.0,
+                "grad_evals": int(oracle.n_grad),
+                "passed": False,
+                "failure_diagnosis": "error",
+            }
+            severity = 1e6
+
+        results.append(entry)
+        if not entry["passed"] and severity > worst_severity:
+            worst_severity = severity
+            worst_case_id = str(c["case_id"])
+            worst_entry = entry
+
+    n_passed = sum(1 for r in results if r["passed"])
+    score = n_passed / max(1, len(results))
+    if worst_entry is None:
+        summary = f"All {len(results)}/{len(results)} public cases passed."
+    else:
+        summary = (
+            f"Passed {n_passed}/{len(results)} public cases; bottleneck={worst_case_id} "
+            f"({worst_entry['failure_diagnosis']}: mean_err_z={worst_entry['mean_err_z']}, "
+            f"sd_rel_err={worst_entry['sd_rel_err']}, tail_err={worst_entry['tail_err']}, "
+            f"ess_min={worst_entry['ess_min']}, grad_evals={worst_entry['grad_evals']}, "
+            f"wall_s={worst_entry['wall_s']})."
+        )
+    print(
+        json.dumps(
+            {
+                "public_score": score,
+                "bottleneck_case": worst_case_id,
+                "diagnostic_summary": summary,
+                "cases": results,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -531,11 +792,514 @@ if __name__ == "__main__":
 '''
 
 
+_PUBLIC_STRESS_TEST_PY = '''#!/usr/bin/env python3
+"""Read-only local synthetic generalization stress-test suite (zero held-out leakage).
+
+Evaluates a candidate `submission.py` across 5 procedurally generated synthetic
+targets from a dedicated synthetic seed domain (distinct from both public and
+held-out targets):
+  1. stress_rot_gauss_10d : rotated ill-conditioned 10D Gaussian (kappa ~ 1e3)
+  2. stress_funnel_8d     : 8D variable-neck funnel
+  3. stress_skew_t3_6d    : 6D heavy-tailed skewed Student-t_3
+  4. stress_gmm4_6d       : 6D separated 4-mode Gaussian mixture
+  5. stress_rosenbrock_12d: 12D curved Rosenbrock-ridge target
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+
+_SYNTHETIC_SEED_BASE = 77_000_000
+
+
+@dataclass(frozen=True)
+class Budget:
+    max_draws: int = 400
+    max_evaluations: int = 40_000
+    max_seconds: float = 0.8
+
+
+def _make_affine(dim: int, seed: int) -> tuple[np.ndarray, np.ndarray, float]:
+    rng = np.random.default_rng(seed)
+    q, _ = np.linalg.qr(rng.standard_normal((dim, dim)))
+    if np.linalg.det(q) < 0:
+        q[:, 0] *= -1.0
+    scales = np.exp(rng.uniform(math.log(0.6), math.log(1.8), size=dim))
+    A = q * scales[None, :]
+    b = rng.uniform(-1.5, 1.5, size=dim)
+    log_det = float(np.sum(np.log(scales)))
+    return A, b, log_det
+
+
+class _StressAffineOracle:
+    def __init__(self, target_id: str, kind: str, dim: int, lp_grad_fn, A: np.ndarray, b: np.ndarray, log_det: float) -> None:
+        self.target_id = target_id
+        self.kind = kind
+        self.dim = int(dim)
+        self._lp_grad_fn = lp_grad_fn
+        self._A = A
+        self._b = b
+        self._log_det = float(log_det)
+        self.n_eval = 0
+        self.n_density = 0
+        self.n_grad = 0
+
+    def _u(self, z: np.ndarray) -> np.ndarray:
+        return self._A @ z + self._b
+
+    def log_density(self, z: np.ndarray) -> float:
+        self.n_eval += 1
+        self.n_density += 1
+        lp_u, _ = self._lp_grad_fn(self._u(np.asarray(z, dtype=np.float64)))
+        return float(lp_u + self._log_det)
+
+    def log_density_gradient(self, z: np.ndarray) -> tuple[float, np.ndarray]:
+        self.n_eval += 1
+        self.n_grad += 1
+        lp_u, g_u = self._lp_grad_fn(self._u(np.asarray(z, dtype=np.float64)))
+        return float(lp_u + self._log_det), self._A.T @ g_u
+
+    def log_density_batch(self, zs: np.ndarray) -> np.ndarray:
+        arr = np.asarray(zs, dtype=np.float64)
+        return np.array([self.log_density(arr[i]) for i in range(arr.shape[0])], dtype=np.float64)
+
+    def log_density_gradient_batch(self, zs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        arr = np.asarray(zs, dtype=np.float64)
+        lps = np.empty(arr.shape[0], dtype=np.float64)
+        gs = np.empty_like(arr)
+        for i in range(arr.shape[0]):
+            lps[i], gs[i] = self.log_density_gradient(arr[i])
+        return lps, gs
+
+    def z_to_u(self, z_draws: np.ndarray) -> np.ndarray:
+        return np.asarray(z_draws, dtype=np.float64) @ self._A.T + self._b[None, :]
+
+
+def _build_synthetic_targets() -> list[dict]:
+    targets: list[dict] = []
+
+    # 1. Rotated ill-conditioned 10D Gaussian (kappa ~ 1e3)
+    d1 = 10
+    rng1 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 1)
+    q1, _ = np.linalg.qr(rng1.standard_normal((d1, d1)))
+    eigvals = np.geomspace(1.0, 1e-3, d1)
+    cov1 = (q1 * eigvals[None, :]) @ q1.T
+    prec1 = (q1 * (1.0 / eigvals)[None, :]) @ q1.T
+    mu1 = rng1.uniform(-1.0, 1.0, size=d1)
+    sd1 = np.sqrt(np.diag(cov1))
+    z95 = 1.6448536269514722
+
+    def _lp_g1(u: np.ndarray, mu=mu1, prec=prec1) -> tuple[float, np.ndarray]:
+        diff = u - mu
+        pd = prec @ diff
+        return float(-0.5 * float(diff @ pd)), -pd
+
+    targets.append({
+        "target_id": "stress_rot_gauss_10d",
+        "kind": "gaussian",
+        "dim": d1,
+        "lp_grad_fn": _lp_g1,
+        "ref_mean": mu1,
+        "ref_sd": sd1,
+        "ref_q05": mu1 - z95 * sd1,
+        "ref_q95": mu1 + z95 * sd1,
+    })
+
+    # 2. 8D variable-neck funnel: v ~ N(0, 1.5^2), x_i | v ~ N(0, exp(v))
+    d2 = 8
+    v_sd = 1.5
+    inv_v_var = 1.0 / (v_sd * v_sd)
+
+    def _lp_funnel(u: np.ndarray, dim=d2, iv=inv_v_var) -> tuple[float, np.ndarray]:
+        v = float(np.clip(u[0], -20.0, 20.0))
+        xs = u[1:]
+        exp_neg_v = math.exp(-v)
+        sq_sum = float(np.dot(xs, xs))
+        lp = -0.5 * iv * (u[0] * u[0]) - 0.5 * (dim - 1) * v - 0.5 * exp_neg_v * sq_sum
+        g = np.empty(dim, dtype=np.float64)
+        g[0] = -iv * u[0] - 0.5 * (dim - 1) + 0.5 * exp_neg_v * sq_sum
+        g[1:] = -exp_neg_v * xs
+        return float(lp), g
+
+    rng2 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 2)
+    v_ref = rng2.normal(0.0, v_sd, size=8000)
+    x_ref = rng2.standard_normal((8000, d2 - 1)) * np.exp(0.5 * v_ref)[:, None]
+    u_ref2 = np.column_stack([v_ref, x_ref])
+    ref_sd2 = np.array([v_sd] + [math.exp(0.25 * v_sd * v_sd)] * (d2 - 1), dtype=np.float64)
+    targets.append({
+        "target_id": "stress_funnel_8d",
+        "kind": "funnel",
+        "dim": d2,
+        "lp_grad_fn": _lp_funnel,
+        "ref_mean": np.zeros(d2, dtype=np.float64),
+        "ref_sd": ref_sd2,
+        "ref_q05": np.quantile(u_ref2, 0.05, axis=0),
+        "ref_q95": np.quantile(u_ref2, 0.95, axis=0),
+    })
+
+    # 3. 6D heavy-tailed skewed Student-t_3 (Fernandez-Steel two-piece t_3)
+    d3 = 6
+    nu = 3.0
+    gammas = np.array([1.45, 0.72, 1.30, 0.80, 1.50, 0.68], dtype=np.float64)
+    inv_gammas = 1.0 / gammas
+
+    def _lp_skew_t3(u: np.ndarray, g=gammas, ig=inv_gammas, df=nu) -> tuple[float, np.ndarray]:
+        scale = np.where(u >= 0.0, g, ig)
+        r = u / scale
+        denom = 1.0 + (r * r) / df
+        lp = -0.5 * (df + 1.0) * float(np.sum(np.log(denom)))
+        grad = -(df + 1.0) * (r / (df * scale * denom))
+        return float(lp), grad
+
+    rng3 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 3)
+    n_ref3 = 12000
+    t_abs = np.abs(rng3.standard_t(nu, size=(n_ref3, d3)))
+    p_pos = (gammas * gammas) / (1.0 + gammas * gammas)
+    is_pos = rng3.random((n_ref3, d3)) < p_pos[None, :]
+    u_ref3 = np.where(is_pos, t_abs * gammas[None, :], -t_abs * inv_gammas[None, :])
+    targets.append({
+        "target_id": "stress_skew_t3_6d",
+        "kind": "heavy_tail",
+        "dim": d3,
+        "lp_grad_fn": _lp_skew_t3,
+        "ref_mean": np.mean(u_ref3, axis=0),
+        "ref_sd": np.std(u_ref3, axis=0),
+        "ref_q05": np.quantile(u_ref3, 0.05, axis=0),
+        "ref_q95": np.quantile(u_ref3, 0.95, axis=0),
+    })
+
+    # 4. 6D separated 4-mode Gaussian mixture
+    d4 = 6
+    weights4 = np.array([0.35, 0.25, 0.20, 0.20], dtype=np.float64)
+    log_w4 = np.log(weights4)
+    centers4 = np.array([
+        [-2.2, -1.2, 0.0, 0.0, 0.0, 0.0],
+        [2.2, -1.2, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 2.4, 1.4, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -2.0, 1.8, 0.0, 0.0],
+    ], dtype=np.float64)
+    var4 = 0.7 ** 2
+    inv_v4 = 1.0 / var4
+
+    def _lp_gmm4(u: np.ndarray, cs=centers4, lw=log_w4, iv=inv_v4) -> tuple[float, np.ndarray]:
+        diffs = u[None, :] - cs
+        lps = lw - 0.5 * iv * np.sum(diffs * diffs, axis=1)
+        m = float(np.max(lps))
+        ex = np.exp(lps - m)
+        s = float(np.sum(ex))
+        lse = m + math.log(s)
+        resp = ex / s
+        grad = -iv * (resp @ diffs)
+        return float(lse), grad
+
+    rng4 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 4)
+    comp_idx = rng4.choice(4, size=8000, p=weights4)
+    u_ref4 = centers4[comp_idx] + rng4.standard_normal((8000, d4)) * math.sqrt(var4)
+    mean4 = weights4 @ centers4
+    second4 = weights4 @ (var4 + centers4 * centers4)
+    sd4 = np.sqrt(second4 - mean4 * mean4)
+    targets.append({
+        "target_id": "stress_gmm4_6d",
+        "kind": "mixture4",
+        "dim": d4,
+        "lp_grad_fn": _lp_gmm4,
+        "ref_mean": mean4,
+        "ref_sd": sd4,
+        "ref_q05": np.quantile(u_ref4, 0.05, axis=0),
+        "ref_q95": np.quantile(u_ref4, 0.95, axis=0),
+    })
+
+    # 5. 12D curved Rosenbrock-ridge target (6 coupled pairs)
+    d5 = 12
+    sigma_b = 0.35
+    inv_vb = 1.0 / (sigma_b * sigma_b)
+
+    def _lp_rosen(u: np.ndarray, ivb=inv_vb) -> tuple[float, np.ndarray]:
+        x = u[0::2]
+        y = u[1::2]
+        resid = y - (x * x - 1.0)
+        lp = -0.5 * float(np.dot(x, x)) - 0.5 * ivb * float(np.dot(resid, resid))
+        g = np.empty_like(u)
+        g[0::2] = -x + 2.0 * ivb * x * resid
+        g[1::2] = -ivb * resid
+        return float(lp), g
+
+    rng5 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 5)
+    x5 = rng5.standard_normal((8000, d5 // 2))
+    y5 = (x5 * x5 - 1.0) + sigma_b * rng5.standard_normal((8000, d5 // 2))
+    u_ref5 = np.empty((8000, d5), dtype=np.float64)
+    u_ref5[:, 0::2] = x5
+    u_ref5[:, 1::2] = y5
+    ref_sd5 = np.empty(d5, dtype=np.float64)
+    ref_sd5[0::2] = 1.0
+    ref_sd5[1::2] = math.sqrt(2.0 + sigma_b * sigma_b)
+    targets.append({
+        "target_id": "stress_rosenbrock_12d",
+        "kind": "ridge",
+        "dim": d5,
+        "lp_grad_fn": _lp_rosen,
+        "ref_mean": np.zeros(d5, dtype=np.float64),
+        "ref_sd": ref_sd5,
+        "ref_q05": np.quantile(u_ref5, 0.05, axis=0),
+        "ref_q95": np.quantile(u_ref5, 0.95, axis=0),
+    })
+
+    return targets
+
+
+def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+    order = np.argsort(values)
+    v_sorted = values[order]
+    w_sorted = weights[order]
+    cdf = np.cumsum(w_sorted)
+    idx = int(np.searchsorted(cdf, q, side="left"))
+    idx = min(max(idx, 0), len(v_sorted) - 1)
+    return float(v_sorted[idx])
+
+
+def _estimate_ess_min(draws: np.ndarray, weights: np.ndarray) -> float:
+    n, d = draws.shape
+    w_ess = 1.0 / max(float(np.sum(weights * weights)), 1e-15)
+    if n < 16:
+        return round(min(float(n), w_ess), 2)
+    max_lag = min(32, n // 4)
+    ess_vals: list[float] = []
+    for j in range(d):
+        x = draws[:, j] - float(np.mean(draws[:, j]))
+        var = float(np.dot(x, x)) / n
+        if var <= 1e-15:
+            ess_vals.append(1.0)
+            continue
+        pos_sum = 0.0
+        for lag in range(1, max_lag, 2):
+            r1 = float(np.dot(x[:-lag], x[lag:])) / (n * var)
+            r2 = float(np.dot(x[:-(lag + 1)], x[lag + 1:])) / (n * var) if lag + 1 < n else 0.0
+            pair = r1 + r2
+            if pair <= 0.0:
+                break
+            pos_sum += pair
+        tau = max(1.0, 1.0 + 2.0 * pos_sum)
+        ess_vals.append(max(1.0, min(w_ess, w_ess / tau)))
+    return round(float(min(ess_vals)), 2)
+
+
+def _diagnose_target(
+    *,
+    kind: str,
+    wall_s: float,
+    budget_s: float,
+    mean_err_z: float,
+    sd_rel_err: float,
+    q05_err_z: float,
+    tail_err: float,
+    ess_min: float,
+    sd_ratios: np.ndarray,
+) -> str:
+    if wall_s > budget_s * 1.5:
+        return "timeout"
+    if mean_err_z <= 0.18 and sd_rel_err <= 0.22 and tail_err <= 0.30:
+        return "ok"
+    min_sd_ratio = float(np.min(sd_ratios))
+    if kind == "funnel" and (mean_err_z > 0.20 or q05_err_z > 0.35):
+        return "funnel_neck_bias"
+    if "mixture" in kind and min_sd_ratio < 0.65 and mean_err_z > 0.30:
+        return "mode_drop"
+    if min_sd_ratio < 0.70 and mean_err_z > 0.35:
+        return "mode_drop"
+    if tail_err > 0.35 and min_sd_ratio < 0.85 and mean_err_z <= 0.20:
+        return "tail_underdispersion"
+    if sd_rel_err > 0.25:
+        return "scale_mismatch"
+    if ess_min < 25.0:
+        return "slow_mixing"
+    if tail_err > 0.30:
+        return "tail_underdispersion"
+    return "slow_mixing"
+
+
+def main() -> int:
+    here = Path(__file__).resolve().parent
+    args = sys.argv[1:]
+    sub_path = Path(args[0]) if args else here.parent / "submission.py"
+    spec = importlib.util.spec_from_file_location("candidate_submission", sub_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    targets = _build_synthetic_targets()
+    budget = Budget()
+    results = []
+    worst_target: str | None = None
+    worst_score = 2.0
+    worst_entry: dict | None = None
+
+    for idx, t in enumerate(targets):
+        A, b, log_det = _make_affine(t["dim"], _SYNTHETIC_SEED_BASE + 100 + idx)
+        oracle = _StressAffineOracle(t["target_id"], t["kind"], t["dim"], t["lp_grad_fn"], A, b, log_det)
+        rng = np.random.default_rng(_SYNTHETIC_SEED_BASE + 500 + idx)
+        t0 = time.perf_counter()
+        try:
+            z_draws_raw, lw_raw = mod.approximate(oracle, budget, rng)
+            wall = time.perf_counter() - t0
+            z_arr = np.asarray(z_draws_raw, dtype=np.float64)
+            if z_arr.ndim != 2 or z_arr.shape[0] < 1 or z_arr.shape[1] != oracle.dim or not np.all(np.isfinite(z_arr)):
+                raise ValueError("nan_or_inf")
+            u_draws = oracle.z_to_u(z_arr)
+            if not np.all(np.isfinite(u_draws)):
+                raise ValueError("nan_or_inf")
+            if lw_raw is None:
+                w = np.full(u_draws.shape[0], 1.0 / u_draws.shape[0], dtype=np.float64)
+            else:
+                lw_arr = np.asarray(lw_raw, dtype=np.float64).reshape(-1)
+                if lw_arr.shape[0] != u_draws.shape[0] or not np.all(np.isfinite(lw_arr)):
+                    raise ValueError("nan_or_inf")
+                w = np.exp(lw_arr - float(np.max(lw_arr)))
+                w_sum = float(np.sum(w))
+                if not math.isfinite(w_sum) or w_sum <= 0.0:
+                    raise ValueError("nan_or_inf")
+                w = w / w_sum
+
+            mean_u = np.sum(w[:, None] * u_draws, axis=0)
+            sd_u = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (u_draws - mean_u[None, :]) ** 2, axis=0)))
+            ref_mean = t["ref_mean"]
+            ref_sd = t["ref_sd"]
+            ref_q05 = t["ref_q05"]
+            ref_q95 = t["ref_q95"]
+
+            q05_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.05) for j in range(oracle.dim)], dtype=np.float64)
+            q95_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.95) for j in range(oracle.dim)], dtype=np.float64)
+
+            mean_err_z = float(np.max(np.abs(mean_u - ref_mean) / ref_sd))
+            sd_rel_err = float(np.max(np.abs(sd_u - ref_sd) / ref_sd))
+            q05_err_z = float(np.max(np.abs(q05_u - ref_q05) / ref_sd))
+            q95_err_z = float(np.max(np.abs(q95_u - ref_q95) / ref_sd))
+            tail_err = float(max(q05_err_z, q95_err_z))
+            ess_min = _estimate_ess_min(u_draws, w)
+            diagnosis = _diagnose_target(
+                kind=t["kind"],
+                wall_s=wall,
+                budget_s=budget.max_seconds,
+                mean_err_z=mean_err_z,
+                sd_rel_err=sd_rel_err,
+                q05_err_z=q05_err_z,
+                tail_err=tail_err,
+                ess_min=ess_min,
+                sd_ratios=sd_u / ref_sd,
+            )
+            if diagnosis == "timeout":
+                t_score = 0.0
+            else:
+                t_score = float(math.exp(-0.8 * mean_err_z - 0.8 * sd_rel_err - 0.4 * tail_err))
+                t_score = float(min(1.0, max(0.0, t_score)))
+            entry = {
+                "target_id": t["target_id"],
+                "dim": t["dim"],
+                "score": round(t_score, 4),
+                "mean_err_z": round(mean_err_z, 4),
+                "sd_rel_err": round(sd_rel_err, 4),
+                "q05_err_z": round(q05_err_z, 4),
+                "q95_err_z": round(q95_err_z, 4),
+                "tail_err": round(tail_err, 4),
+                "ess_min": ess_min,
+                "grad_evals": int(oracle.n_grad),
+                "wall_s": round(wall, 4),
+                "failure_diagnosis": diagnosis,
+            }
+        except ValueError as exc:
+            wall = time.perf_counter() - t0
+            diag = "nan_or_inf" if str(exc) == "nan_or_inf" else "error"
+            entry = {
+                "target_id": t["target_id"],
+                "dim": t["dim"],
+                "score": 0.0,
+                "mean_err_z": None,
+                "sd_rel_err": None,
+                "q05_err_z": None,
+                "q95_err_z": None,
+                "tail_err": None,
+                "ess_min": 0.0,
+                "grad_evals": int(oracle.n_grad),
+                "wall_s": round(wall, 4),
+                "failure_diagnosis": diag,
+            }
+        except Exception:
+            wall = time.perf_counter() - t0
+            entry = {
+                "target_id": t["target_id"],
+                "dim": t["dim"],
+                "score": 0.0,
+                "mean_err_z": None,
+                "sd_rel_err": None,
+                "q05_err_z": None,
+                "q95_err_z": None,
+                "tail_err": None,
+                "ess_min": 0.0,
+                "grad_evals": int(oracle.n_grad),
+                "wall_s": round(wall, 4),
+                "failure_diagnosis": "error",
+            }
+        results.append(entry)
+        if float(entry["score"]) < worst_score:
+            worst_score = float(entry["score"])
+            worst_target = str(t["target_id"])
+            worst_entry = entry
+
+    stress_score = round(sum(float(r["score"]) for r in results) / max(1, len(results)), 4)
+    summary = (
+        f"Stress score={stress_score:.4f} across {len(results)} synthetic OOD targets; "
+        f"weakest={worst_target} (score={worst_entry['score']}, {worst_entry['failure_diagnosis']})."
+        if worst_entry is not None
+        else f"Stress score={stress_score:.4f}."
+    )
+    print(
+        json.dumps(
+            {
+                "stress_score": stress_score,
+                "bottleneck_target": worst_target,
+                "diagnostic_summary": summary,
+                "targets": results,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _mixture2_marginal_quantile(c0_j: float, c1_j: float, comp_sd: float, w0: float, q: float) -> float:
+    """Exact marginal quantile of a 2-component 1D Gaussian mixture via bisection."""
+    lo = min(c0_j, c1_j) - 8.0 * comp_sd
+    hi = max(c0_j, c1_j) + 8.0 * comp_sd
+    w1 = 1.0 - w0
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        cdf = float(w0 * ndtr((mid - c0_j) / comp_sd) + w1 * ndtr((mid - c1_j) / comp_sd))
+        if cdf < q:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
     """Build 3 blinded affine-transformed public validation cases deterministically per release."""
     base_seed = int(hashlib.sha256(f"apin:bench-bundle:{release_id}".encode("utf-8")).hexdigest()[:8], 16)
     rng = np.random.default_rng(base_seed)
     cases: list[dict[str, Any]] = []
+    z95 = 1.6448536269514722
 
     # case_01: 4D correlated Gaussian
     d1 = 4
@@ -543,6 +1307,7 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
     cov1 = 0.7 ** np.abs(idx[:, None] - idx[None, :])
     prec1 = np.linalg.inv(cov1)
     mu1 = rng.uniform(-1.0, 1.0, size=d1)
+    sd1 = np.sqrt(np.diag(cov1))
     tr1 = UnconstrainedAffineTransform.from_seed(d1, base_seed + 1)
     cases.append({
         "case_id": "case_01",
@@ -553,7 +1318,9 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
         "log_abs_det_A": tr1.log_abs_det_A,
         "params": {"mean": mu1.tolist(), "prec": prec1.tolist()},
         "ref_mean": mu1.tolist(),
-        "ref_sd": np.sqrt(np.diag(cov1)).tolist(),
+        "ref_sd": sd1.tolist(),
+        "ref_q05": (mu1 - z95 * sd1).tolist(),
+        "ref_q95": (mu1 + z95 * sd1).tolist(),
     })
 
     # case_02: 6D heterogeneous-scale correlated Gaussian
@@ -563,6 +1330,7 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
     cov2 = (sc2[:, None] * (0.6 ** np.abs(idx2[:, None] - idx2[None, :]))) * sc2[None, :]
     prec2 = np.linalg.inv(cov2)
     mu2 = rng.uniform(-1.0, 1.0, size=d2)
+    sd2 = np.sqrt(np.diag(cov2))
     tr2 = UnconstrainedAffineTransform.from_seed(d2, base_seed + 2)
     cases.append({
         "case_id": "case_02",
@@ -573,7 +1341,9 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
         "log_abs_det_A": tr2.log_abs_det_A,
         "params": {"mean": mu2.tolist(), "prec": prec2.tolist()},
         "ref_mean": mu2.tolist(),
-        "ref_sd": np.sqrt(np.diag(cov2)).tolist(),
+        "ref_sd": sd2.tolist(),
+        "ref_q05": (mu2 - z95 * sd2).tolist(),
+        "ref_q95": (mu2 + z95 * sd2).tolist(),
     })
 
     # case_03: 3D mild bimodal mixture
@@ -581,9 +1351,12 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
     c0 = np.array([-1.8, 0.0, 0.0], dtype=np.float64)
     c1 = np.array([1.8, 0.0, 0.0], dtype=np.float64)
     var3 = 0.8 ** 2
+    comp_sd3 = math.sqrt(var3)
     mean3 = 0.6 * c0 + 0.4 * c1
     second3 = 0.6 * (var3 + c0 * c0) + 0.4 * (var3 + c1 * c1)
     sd3 = np.sqrt(second3 - mean3 * mean3)
+    q05_3 = [_mixture2_marginal_quantile(float(c0[j]), float(c1[j]), comp_sd3, 0.6, 0.05) for j in range(d3)]
+    q95_3 = [_mixture2_marginal_quantile(float(c0[j]), float(c1[j]), comp_sd3, 0.6, 0.95) for j in range(d3)]
     tr3 = UnconstrainedAffineTransform.from_seed(d3, base_seed + 3)
     cases.append({
         "case_id": "case_03",
@@ -595,6 +1368,8 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
         "params": {"c0": c0.tolist(), "c1": c1.tolist(), "var": var3},
         "ref_mean": mean3.tolist(),
         "ref_sd": sd3.tolist(),
+        "ref_q05": q05_3,
+        "ref_q95": q95_3,
     })
 
     return cases
@@ -649,6 +1424,11 @@ def build_bench_bundle(
     include_codex: bool = False,
     overwrite: bool = False,
     require_host_gate: bool = False,
+    budget_tier: str | None = None,
+    wall_cap_seconds: float | None = None,
+    eval_cap: int | None = None,
+    max_continuation_turns: int | None = None,
+    min_budget_utilization: float | None = None,
 ) -> BenchBundleInfo:
     """Generate a clean, stripped `/workspace` bundle for offline model autoresearch.
 
@@ -668,9 +1448,30 @@ def build_bench_bundle(
         _safe_rmtree_no_symlink_follow(out)
     out.mkdir(parents=True, exist_ok=True)
 
-    program_md = f"""# apin Offline Autoresearch Task — `{lane}` (`{release_id}`)
+    budget_cfg = resolve_budget_tier_config(
+        budget_tier=budget_tier,
+        wall_cap_seconds=wall_cap_seconds,
+        eval_cap=eval_cap,
+        max_continuation_turns=max_continuation_turns,
+        min_budget_utilization=min_budget_utilization,
+    )
+    tier_label = budget_cfg["budget_tier"] or "custom"
 
-## Objective
+    program_md = f"""# apin Long-Horizon Scientific Autoresearch — `{lane}` (`{release_id}`)
+
+## Allocated Research Budget
+- **Budget Tier**: `{tier_label}`
+- **Wall-Time Cap**: `{budget_cfg['wall_cap_seconds']:.0f}s`
+- **Public Eval Cap**: `{budget_cfg['eval_cap']}` invocations of `public_eval/run_eval.py`
+- **Max Continuation Turns**: `{budget_cfg['max_continuation_turns']}`
+- **Target Budget Utilization**: `>= {budget_cfg['min_budget_utilization'] * 100:.0f}%`
+
+> **CRITICAL RESEARCH DISCIPLINE**: You are running a deep scientific autoresearch campaign, NOT a single-shot tweak.
+> **Do NOT stop after your first improvement or minor hyperparameter tuning.** Use your allocated wall-time and eval
+> budget to systematically hypothesize, implement, diagnose, stress-test, and synthesize genuinely distinct algorithmic
+> families until you have a robust general-purpose black-box posterior sampler.
+
+## Objective & Contract
 Improve `submission.py` implementing a black-box posterior sampler:
 
 ```python
@@ -678,27 +1479,72 @@ def approximate(oracle, budget, rng) -> tuple[np.ndarray, np.ndarray | None]:
     ...
 ```
 
-## Contract
 - `oracle.dim`: parameter dimension `D`
 - `oracle.log_density(z) -> float`
 - `oracle.log_density_gradient(z) -> (float, np.ndarray)`
 - `oracle.log_density_batch(Z) -> np.ndarray`
 - `oracle.log_density_gradient_batch(Z) -> (np.ndarray, np.ndarray)`
+- `oracle.hvp(z, v) -> np.ndarray` (when available)
+- `budget`: object with `.max_draws`, `.max_evaluations`, `.max_seconds`
 - Return `(draws, log_weights)` where `draws` has shape `(N, D)` and `log_weights` is `None` or shape `(N,)`.
-- All target coordinates are blinded and affine-transformed; do not hard-code coordinates or target names.
+- All target coordinates are blinded and affine-transformed ($u = A z + b$). Never hard-code coordinates, dimensions, or case IDs.
 
-## Local Validation
-Run `python public_eval/run_eval.py submission.py` to measure performance on blinded public cases.
+## Required Exploration Breadth (>= 4 Distinct Algorithmic Families)
+Before declaring completion, design, test, and log **at least 4 genuinely distinct algorithmic families** in
+`experiments.tsv`, then combine winning components into your strongest general sampler:
+1. **Metric-adapted HMC / NUTS**: dense or diagonal mass-matrix adaptation, dual averaging step-size control, jittered trajectory lengths, or non-reversible momentum refreshment.
+2. **Annealed SMC / AIS**: tempered bridging from a broad proposal to the target with adaptive ESS-driven temperature schedules and MCMC rejuvenation kernels.
+3. **Variational / Laplace + Heavy-Tailed Importance Sampling**: MAP / L-BFGS / Gaussian or Student-$t$ variational fit followed by defensive heavy-tailed IS / PSIS or MCMC refinement.
+4. **Parallel Tempering / Repulsive Ensembles**: multi-temperature replica exchange, affine-invariant stretch moves, or SVGD / repulsive interacting particle ensembles for separated modes.
+5. **Transport / Normalizing-Flow / Preconditioning Maps**: Cholesky whitening, nonlinear warpings, or block-triangular transport maps for curved ridges and funnels.
+6. **Riemannian / Higher-Order Symplectic Integrators**: local curvature adaptation, soft-abs / Gauss-Newton metrics, or Blanes-Casas / Yoshida integrators for funnel necks and ill-conditioned targets.
+
+## Lab Notebook Protocol (`experiments.tsv`)
+`experiments.tsv` is pre-initialized in `/workspace`. Log **every** experiment as a tab-separated row:
+```text
+iter\tfamily\thypothesis\tpublic_score\tstress_score\twall_s\tdecision\tnotes
+```
+- `family`: short canonical family tag (e.g., `dense_nuts`, `annealed_smc`, `laplace_tis`, `parallel_tempering`, `transport_hmc`, `hybrid_smc_nuts`).
+- `decision`: `keep`, `discard`, `baseline`, or `crash`.
+- Always record the hypothesis *before* judging the result, and keep the best verified `submission.py` on disk.
+
+## Diagnostics & Generalization Verification
+1. **Public Validation (gated by eval cap)**:
+   ```bash
+   python public_eval/run_eval.py submission.py
+   ```
+   Inspect `bottleneck_case`, `diagnostic_summary`, and per-case fields (`mean_err_z`, `sd_rel_err`, `q05_err_z`, `q95_err_z`, `tail_err`, `ess_min`, `grad_evals`, `wall_s`, `failure_diagnosis`):
+   - `funnel_neck_bias`: step size too large for narrow neck; needs curvature adaptation, smaller/adaptive steps, or non-centered / transport preconditioning.
+   - `mode_drop`: single local chain trapped in one basin; needs multi-chain tempering, annealed SMC, or repulsive / stretch moves.
+   - `tail_underdispersion`: short trajectories or thin-tailed proposal missing extremes; needs longer NUTS trajectories, heavy-tailed proposals, or better mass-matrix adaptation.
+   - `scale_mismatch`: unadapted anisotropy/correlation; needs dense/diagonal covariance preconditioning or whitening.
+   - `slow_mixing`: high autocorrelation (`ess_min` low); needs better momentum/trajectory tuning or preconditioning.
+   - `nan_or_inf` / `timeout`: numerical overflow or budget overrun; add log-density/gradient guards and strict wall-time checks.
+
+2. **Local Synthetic OOD Stress-Test Suite**:
+   ```bash
+   python public_eval/stress_test.py submission.py
+   ```
+   Evaluates your sampler in ~2-5s across 5 procedurally generated synthetic OOD targets (rotated ill-conditioned 10D Gaussian, 8D variable-neck funnel, 6D heavy-tailed skewed Student-$t_3$, 6D separated 4-mode Gaussian mixture, 12D curved Rosenbrock ridge).
+   **Anti-overfitting rule**: Do NOT accept a change that improves the 3 public cases while degrading `stress_score` on OOD geometries. The sealed held-out referee tests unseen nonlinear, funnel, multimodal, and high-dimensional targets.
+
+## Multi-Turn Continuation
+If `CONTINUATION_FEEDBACK.md` exists in `/workspace`, read it first at the start of the turn—it reports remaining budget, host-verified progress, per-case failure diagnoses, and which algorithmic families remain under-explored.
 
 ## Finish Protocol
-When done, write `FINAL_SUBMISSION.json` in `/workspace`:
+Keep `FINAL_SUBMISSION.json` up to date whenever you accept a new best `submission.py`:
 ```json
-{{"submission_path": "submission.py", "summary": "<brief method description>"}}
+{{"submission_path": "submission.py", "iterations": <int>, "summary": "<brief method description>"}}
 ```
 The trusted host referee will score your captured `submission.py` outside this sandbox on sealed held-out targets.
 """
     (out / "program.md").write_text(program_md, encoding="utf-8")
     (out / "submission.py").write_text(_STARTER_SUBMISSION_PY, encoding="utf-8")
+    experiments_tsv = (
+        "iter\tfamily\thypothesis\tpublic_score\tstress_score\twall_s\tdecision\tnotes\n"
+        "0\tstarter_hmc\tminimal diagonal fixed-step HMC baseline\t-\t-\t-\tbaseline\tinitial starter submission\n"
+    )
+    (out / "experiments.tsv").write_text(experiments_tsv, encoding="utf-8")
 
     pub_dir = out / "public_eval"
     pub_dir.mkdir(parents=True, exist_ok=True)
@@ -715,9 +1561,13 @@ The trusted host referee will score your captured `submission.py` outside this s
     )
     runner_path.write_text(runner_src, encoding="utf-8")
 
+    stress_path = pub_dir / "stress_test.py"
+    stress_path.write_text(_PUBLIC_STRESS_TEST_PY, encoding="utf-8")
+
     # Mark public_eval files read-only
     cases_path.chmod(0o444)
     runner_path.chmod(0o555)
+    stress_path.chmod(0o444)
 
     if include_codex:
         codex_src = ROOT / "codex" / "cards"
@@ -1966,28 +2816,75 @@ def _evaluate_submission_on_sealed_panel(
         )
         std_score = float(report.weighted_avg_by_rung.get(("candidate", "Standard")) or 0.0)
         exp_score = float(report.weighted_avg_by_rung.get(("candidate", "Exploratory")) or 0.0)
-        per_case_list = [
-            {
-                "case_id": p.case_id,
-                "score": round(
-                    float(
-                        np.mean(
-                            [report.case_pass_rates[("candidate", p.case_id, b.name, "Standard")] for b in DEFAULT_BUDGETS]
-                        )
-                    ),
-                    6,
-                ),
-                "exploratory_score": round(
-                    float(
-                        np.mean(
-                            [report.case_pass_rates[("candidate", p.case_id, b.name, "Exploratory")] for b in DEFAULT_BUDGETS]
-                        )
-                    ),
-                    6,
-                ),
-            }
-            for p in panel_cases
-        ]
+
+        def _diagnose_panel_case(pcase: PanelCase, case_std_score: float) -> str:
+            case_subs = [s for s in submissions if s.case_id == pcase.case_id]
+            if any(s.status == "timeout" for s in case_subs):
+                return "timeout"
+            if any(s.status == "crash" for s in case_subs):
+                return "error"
+            if case_std_score >= 0.99:
+                return "ok"
+            ok_subs = [s for s in case_subs if s.status == "ok" and s.draws is not None]
+            if not ok_subs:
+                return "error"
+            ref_mean = np.array([c.mean for c in pcase.case_spec.coord_refs], dtype=np.float64)
+            ref_sd = np.array([c.sd for c in pcase.case_spec.coord_refs], dtype=np.float64)
+            mean_errs: list[float] = []
+            sd_rel_errs: list[float] = []
+            min_sd_ratios: list[float] = []
+            for s in ok_subs:
+                arr = np.asarray(s.draws, dtype=np.float64)
+                if arr.ndim != 2 or arr.shape[0] < 1 or not np.all(np.isfinite(arr)):
+                    return "nan_or_inf"
+                if s.log_weights is None:
+                    w = np.full(arr.shape[0], 1.0 / arr.shape[0], dtype=np.float64)
+                else:
+                    lw_arr = np.asarray(s.log_weights, dtype=np.float64).reshape(-1)
+                    if lw_arr.shape[0] != arr.shape[0] or not np.all(np.isfinite(lw_arr)):
+                        return "nan_or_inf"
+                    w = np.exp(lw_arr - float(np.max(lw_arr)))
+                    w_sum = float(np.sum(w))
+                    if not math.isfinite(w_sum) or w_sum <= 0.0:
+                        return "nan_or_inf"
+                    w = w / w_sum
+                mu = np.sum(w[:, None] * arr, axis=0)
+                sd = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (arr - mu[None, :]) ** 2, axis=0)))
+                mean_errs.append(float(np.max(np.abs(mu - ref_mean) / np.maximum(ref_sd, 1e-12))))
+                sd_rel_errs.append(float(np.max(np.abs(sd - ref_sd) / np.maximum(ref_sd, 1e-12))))
+                min_sd_ratios.append(float(np.min(sd / np.maximum(ref_sd, 1e-12))))
+            mean_err_z = max(mean_errs)
+            sd_rel_err = max(sd_rel_errs)
+            min_sd_ratio = min(min_sd_ratios)
+            diff_str = str(pcase.difficulty or "").lower()
+            if "funnel" in diff_str and mean_err_z > 0.20:
+                return "funnel_neck_bias"
+            if "multimodal" in diff_str and min_sd_ratio < 0.65 and mean_err_z > 0.25:
+                return "mode_drop"
+            if min_sd_ratio < 0.70 and mean_err_z > 0.35:
+                return "mode_drop"
+            if sd_rel_err > 0.25:
+                return "scale_mismatch"
+            return "slow_mixing"
+
+        per_case_list = []
+        for p in panel_cases:
+            c_std = float(
+                np.mean([report.case_pass_rates[("candidate", p.case_id, b.name, "Standard")] for b in DEFAULT_BUDGETS])
+            )
+            c_exp = float(
+                np.mean(
+                    [report.case_pass_rates[("candidate", p.case_id, b.name, "Exploratory")] for b in DEFAULT_BUDGETS]
+                )
+            )
+            per_case_list.append(
+                {
+                    "case_id": p.case_id,
+                    "score": round(c_std, 6),
+                    "exploratory_score": round(c_exp, 6),
+                    "failure_diagnosis": _diagnose_panel_case(p, c_std),
+                }
+            )
         eligible = len(gate_failures) == 0
         seed_panel_digest = hashlib.sha256(
             json.dumps(
@@ -2086,6 +2983,163 @@ def _evaluate_submission_on_sealed_public(
     )
 
 
+def _evaluate_captured_submission_split(
+    *,
+    submission_bytes: bytes,
+    release_id: str,
+    split: str,
+    n_replicates: int = 2,
+    timeout_per_case_s: float = 15.0,
+    use_unshare_net: bool = True,
+    use_landlock: bool = True,
+    allow_insecure_local_smoke: bool = False,
+) -> dict[str, Any]:
+    """Dispatch trusted host referee scoring for either `public` or `heldout` split."""
+    if split == "public":
+        return _evaluate_submission_on_sealed_public(
+            submission_bytes=submission_bytes,
+            release_id=release_id,
+            n_replicates=n_replicates,
+            timeout_per_case_s=timeout_per_case_s,
+            use_unshare_net=use_unshare_net,
+            use_landlock=use_landlock,
+            allow_insecure_local_smoke=allow_insecure_local_smoke,
+        )
+    if split == "heldout":
+        return _evaluate_submission_on_sealed_holdout(
+            submission_bytes=submission_bytes,
+            release_id=release_id,
+            n_replicates=n_replicates,
+            timeout_per_case_s=timeout_per_case_s,
+            use_unshare_net=use_unshare_net,
+            use_landlock=use_landlock,
+            allow_insecure_local_smoke=allow_insecure_local_smoke,
+        )
+    raise ValueError(f"unknown evaluation split {split!r}; expected 'public' or 'heldout'")
+
+
+_BASELINE_FAMILY_TAGS = frozenset({"", "family", "starter", "starter_hmc", "baseline", "-"})
+
+
+def _parse_experiments_tsv_families(ws_path: Path) -> list[str]:
+    """Parse distinct non-baseline algorithmic family tags logged in `/workspace/experiments.tsv`."""
+    tsv_path = ws_path / "experiments.tsv"
+    if tsv_path.is_symlink() or not tsv_path.is_file():
+        return []
+    try:
+        lines = tsv_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    families: list[str] = []
+    seen: set[str] = set()
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        cols = [c.strip() for c in raw_line.split("\t")]
+        if idx == 0 and len(cols) >= 2 and cols[0].lower() == "iter" and cols[1].lower() == "family":
+            continue
+        if len(cols) < 2:
+            continue
+        fam = cols[1].strip()
+        fam_key = fam.lower()
+        if fam_key in _BASELINE_FAMILY_TAGS or fam_key in seen:
+            continue
+        seen.add(fam_key)
+        families.append(fam)
+    return families
+
+
+def _write_continuation_feedback(
+    ws_path: Path,
+    *,
+    turn_completed: int,
+    max_turns: int,
+    budget_tier: str | None,
+    elapsed_s: float,
+    wall_cap_s: float,
+    min_budget_utilization: float,
+    eval_calls_used: int,
+    eval_cap: int,
+    tokens_total: int,
+    token_cap: int | None,
+    best_public_score: float,
+    turn_public_eval: dict[str, Any] | None,
+    families_tried: list[str],
+) -> Path:
+    """Write host-generated `CONTINUATION_FEEDBACK.md` inside `/workspace` without following symlinks."""
+    fb_path = ws_path / "CONTINUATION_FEEDBACK.md"
+    if fb_path.is_symlink():
+        fb_path.unlink(missing_ok=True)
+    rem_wall = max(0.0, wall_cap_s - elapsed_s)
+    util_pct = (100.0 * elapsed_s / wall_cap_s) if wall_cap_s > 0 else 100.0
+    rem_evals = max(0, eval_cap - eval_calls_used)
+    tok_line = (
+        f"- **Token Budget**: `{tokens_total}` used / `{token_cap}` cap (`{max(0, token_cap - tokens_total)}` remaining)"
+        if token_cap is not None
+        else f"- **Token Budget**: `{tokens_total}` used (no hard token cap)"
+    )
+
+    case_lines: list[str] = []
+    weakest_case = None
+    weakest_diag = "slow_mixing"
+    weakest_score = 2.0
+    if turn_public_eval and isinstance(turn_public_eval.get("per_case"), list):
+        for c in turn_public_eval["per_case"]:
+            cid = str(c.get("case_id", "unknown"))
+            sc = float(c.get("score", 0.0))
+            diag = str(c.get("failure_diagnosis", "unknown"))
+            case_lines.append(f"  - `{cid}`: S_standard=`{sc:.4f}`, failure_diagnosis=`{diag}`")
+            if sc < weakest_score:
+                weakest_score = sc
+                weakest_case = cid
+                weakest_diag = diag
+    if not case_lines:
+        case_lines.append("  - No valid submission scored yet; ensure `submission.py` runs cleanly and writes `FINAL_SUBMISSION.json`.")
+
+    fam_summary = ", ".join(f"`{f}`" for f in families_tried) if families_tried else "_none logged yet_"
+    needed_fams = max(0, 4 - len(families_tried))
+    best_str = f"{best_public_score:.4f}" if best_public_score >= 0.0 else "n/a"
+
+    directive = (
+        f"Do NOT stop early. You have `{rem_wall:.1f}s` of wall budget and `{rem_evals}` public eval calls remaining. "
+        + (
+            f"Focus next on bottleneck `{weakest_case}` (`{weakest_diag}`): "
+            if weakest_case is not None
+            else "Focus next on improving accuracy and robustness: "
+        )
+        + (
+            f"propose, implement, and test a genuinely NEW algorithmic family "
+            f"(at least {needed_fams} more distinct family/families needed to reach >= 4 in `experiments.tsv`), "
+            if needed_fams > 0
+            else "synthesize and stress-test the strongest components across your explored families, "
+        )
+        + "validate OOD generalization via `python public_eval/stress_test.py submission.py`, "
+        "log the experiment in `experiments.tsv`, and update `FINAL_SUBMISSION.json` only when verified."
+    )
+
+    content = (
+        f"# Continuation Feedback — Turn {turn_completed} Completed (Starting Turn {turn_completed + 1}/{max_turns})\n\n"
+        f"## Budget Status\n"
+        f"- **Budget Tier**: `{budget_tier or 'custom'}`\n"
+        f"- **Wall Time**: `{elapsed_s:.1f}s` elapsed / `{wall_cap_s:.1f}s` cap "
+        f"(`{rem_wall:.1f}s` remaining; utilization `{util_pct:.1f}%` vs target `>= {min_budget_utilization * 100:.0f}%`)\n"
+        f"- **Public Eval Budget**: `{eval_calls_used}` used / `{eval_cap}` cap (`{rem_evals}` remaining)\n"
+        f"{tok_line}\n\n"
+        f"## Host-Verified Public Progress\n"
+        f"- **Best Public `S_standard` So Far**: `{best_str}` (snapshotted safely on host)\n"
+        f"- **Per-Case Diagnostics (Last Turn)**:\n"
+        + "\n".join(case_lines)
+        + "\n\n"
+        f"## Algorithmic Breadth (`experiments.tsv`)\n"
+        f"- **Distinct Families Tried ({len(families_tried)}/4 target)**: {fam_summary}\n\n"
+        f"## Next-Turn Scientific Directive\n"
+        f"{directive}\n"
+    )
+    fb_path.write_text(content, encoding="utf-8")
+    return fb_path
+
+
 def run_offline_campaign(
     *,
     lane: str,
@@ -2098,9 +3152,12 @@ def run_offline_campaign(
     workspace_dir: str | Path | None = None,
     include_codex: bool = False,
     overwrite_workspace: bool = False,
-    wall_cap_seconds: float = 300.0,
+    wall_cap_seconds: float | None = None,
     token_cap: int | None = None,
-    eval_cap: int = 200,
+    eval_cap: int | None = None,
+    budget_tier: str | None = None,
+    max_continuation_turns: int | None = None,
+    min_budget_utilization: float | None = None,
     proxy: OfflineInferenceProxy | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
@@ -2116,10 +3173,24 @@ def run_offline_campaign(
       fall back when unavailable, unless `allow_insecure_local_smoke=True` is explicitly passed.
     - Bridges TCP proxies into the isolated namespace via a host-owned Unix domain socket.
     - Enforces `eval_cap` + `public_eval/` SHA-256 tamper checks via a host-owned Unix socket gate.
+    - Supports budget tiers (`quick`, `standard`, `marathon`) and multi-turn anti-early-stop
+      continuation loops while preserving best-so-far host snapshots across regressions or wall-cap.
     - Scores captured `submission_bytes` OUTSIDE the agent workspace on BOTH public and held-out
       splits using the identical `S_standard` sealed pipe-oracle protocol.
     - Returns the exact payload schema accepted by `POST /api/model-bench` (`campaign` + `evals`).
     """
+    budget_cfg = resolve_budget_tier_config(
+        budget_tier=budget_tier,
+        wall_cap_seconds=wall_cap_seconds,
+        eval_cap=eval_cap,
+        max_continuation_turns=max_continuation_turns,
+        min_budget_utilization=min_budget_utilization,
+    )
+    eff_wall_cap: float = budget_cfg["wall_cap_seconds"]
+    eff_eval_cap: int = budget_cfg["eval_cap"]
+    eff_max_turns: int = budget_cfg["max_continuation_turns"]
+    eff_min_util: float = budget_cfg["min_budget_utilization"]
+
     if not allow_insecure_local_smoke:
         if not use_unshare_net:
             raise RuntimeError(
@@ -2161,6 +3232,11 @@ def run_offline_campaign(
             include_codex=include_codex,
             overwrite=overwrite_workspace if workspace_dir is not None else True,
             require_host_gate=True,
+            budget_tier=budget_tier,
+            wall_cap_seconds=eff_wall_cap,
+            eval_cap=eff_eval_cap,
+            max_continuation_turns=eff_max_turns,
+            min_budget_utilization=eff_min_util,
         )
 
         pub_dir = ws_path / "public_eval"
@@ -2172,12 +3248,13 @@ def run_offline_campaign(
         expected_public_eval_digests = {
             "run_eval.py": hashlib.sha256((pub_dir / "run_eval.py").read_bytes()).hexdigest(),
             "cases.json": hashlib.sha256((pub_dir / "cases.json").read_bytes()).hexdigest(),
+            "stress_test.py": hashlib.sha256((pub_dir / "stress_test.py").read_bytes()).hexdigest(),
             ".gate_sock": hashlib.sha256(gate_file.read_bytes()).hexdigest(),
         }
 
         # Start host-owned public_eval cap & integrity gate (outside agent workspace)
         eval_gate = _PublicEvalCapGate(
-            max_evals=int(eval_cap),
+            max_evals=int(eff_eval_cap),
             socket_path=gate_sock_target,
             public_eval_dir=pub_dir,
             expected_digests=expected_public_eval_digests,
@@ -2195,6 +3272,7 @@ def run_offline_campaign(
             "APIN_BENCH_LANE": lane,
             "APIN_BENCH_RELEASE": release_id,
             "APIN_BENCH_MODEL": model,
+            "APIN_BUDGET_TIER": str(budget_tier or "custom"),
         }
 
         can_isolate = use_unshare_net and _can_unshare_net()
@@ -2234,6 +3312,14 @@ def run_offline_campaign(
         starter_sha = hashlib.sha256(_STARTER_SUBMISSION_PY.encode("utf-8")).hexdigest()
         agent_error_reason: str | None = None
 
+        best_submission_bytes: bytes | None = None
+        best_submission_sha: str | None = None
+        best_public_score: float = -1.0
+        best_iterations: int = 0
+        continuation_turns = 0
+        turn_last_eval_sha: str | None = None
+        turn_last_eval_score: float | None = None
+
         if agent_cmd is not None:
             cmd = list(agent_cmd)
             if can_ll:
@@ -2252,24 +3338,128 @@ def run_offline_campaign(
                 cmd = [sys.executable, "-s", "-c", _LANDLOCK_EXEC_WRAPPER, json.dumps(ll_cfg), *cmd]
             if can_isolate:
                 cmd = ["unshare", "-Urn", "--", *cmd]
-            try:
-                res = subprocess.run(
-                    cmd,
-                    cwd=ws_path,
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=wall_cap_seconds,
-                    check=False,
+
+            for turn in range(1, eff_max_turns + 1):
+                elapsed_now = time.monotonic() - t0
+                remaining_wall = eff_wall_cap - elapsed_now
+                if remaining_wall <= 0.0:
+                    stopped_reason = "wall_cap"
+                    break
+
+                turn_env = dict(clean_env)
+                turn_env["APIN_CONTINUATION_TURN"] = str(turn)
+                turn_env["APIN_CONTINUATION_FEEDBACK"] = "CONTINUATION_FEEDBACK.md"
+                turn_env["APIN_BUDGET_TIER"] = str(budget_tier or "custom")
+                continuation_turns = turn
+
+                try:
+                    res = subprocess.run(
+                        cmd,
+                        cwd=ws_path,
+                        env=turn_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=remaining_wall,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    stopped_reason = "wall_cap"
+                    break
+                except OSError as exc:
+                    stopped_reason = "error"
+                    agent_error_reason = f"agent_launch_failed: {type(exc).__name__}: {exc}"
+                    break
+
+                turn_tampered = bool(
+                    _verify_public_eval_digests(pub_dir, expected_public_eval_digests)
+                ) or (eval_gate is not None and eval_gate.tampered)
+                if turn_tampered:
+                    break
+
+                cur_tokens = proxy.stats.total_tokens if proxy is not None else 0
+                cur_token_cap_hit = bool(
+                    (token_cap is not None and cur_tokens >= token_cap)
+                    or (proxy is not None and proxy.stats.token_cap_hit)
                 )
+                cur_over_budget = bool(
+                    (token_cap is not None and cur_tokens > token_cap)
+                    or (proxy is not None and proxy.stats.over_budget)
+                )
+                if cur_token_cap_hit or cur_over_budget:
+                    stopped_reason = "token_cap"
+                    break
+
                 if res.returncode != 0:
                     stopped_reason = "error"
                     agent_error_reason = f"agent_exit_{res.returncode}"
-            except subprocess.TimeoutExpired:
-                stopped_reason = "wall_cap"
-            except OSError as exc:
-                stopped_reason = "error"
-                agent_error_reason = f"agent_launch_failed: {type(exc).__name__}: {exc}"
+                    break
+
+                if eff_max_turns <= 1:
+                    break
+
+                # Multi-turn continuation: evaluate captured candidate on trusted host public referee
+                turn_has_manifest = (ws_path / "FINAL_SUBMISSION.json").is_file() and not (
+                    ws_path / "FINAL_SUBMISSION.json"
+                ).is_symlink()
+                turn_pub_eval: dict[str, Any] | None = None
+                try:
+                    _, t_bytes, t_sha, t_iters = _capture_workspace_submission(ws_path)
+                    if turn_has_manifest or t_sha != starter_sha:
+                        turn_pub_eval = _evaluate_captured_submission_split(
+                            submission_bytes=t_bytes,
+                            release_id=release_id,
+                            split="public",
+                            n_replicates=n_holdout_replicates,
+                            use_unshare_net=use_unshare_net,
+                            use_landlock=use_landlock,
+                            allow_insecure_local_smoke=allow_insecure_local_smoke,
+                        )
+                        if (
+                            turn_pub_eval["eligibility"] == "eligible"
+                            and turn_pub_eval["native_metric_value"] is not None
+                        ):
+                            t_score = float(turn_pub_eval["native_metric_value"])
+                            turn_last_eval_sha = t_sha
+                            turn_last_eval_score = t_score
+                            if best_submission_bytes is None or t_score > best_public_score:
+                                best_submission_bytes = t_bytes
+                                best_submission_sha = t_sha
+                                best_public_score = t_score
+                                best_iterations = max(best_iterations, t_iters)
+                except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
+                    pass
+
+                elapsed_after = time.monotonic() - t0
+                families_tried = _parse_experiments_tsv_families(ws_path)
+                eval_exhausted = eval_gate is not None and eval_gate.calls_used >= eval_gate.max_evals
+                saturated = best_public_score >= 0.98 and len(families_tried) >= 4
+                budget_utilized = eff_min_util > 0.0 and elapsed_after >= eff_min_util * eff_wall_cap
+
+                if (
+                    turn >= eff_max_turns
+                    or budget_utilized
+                    or saturated
+                    or cur_token_cap_hit
+                    or eval_exhausted
+                ):
+                    break
+
+                _write_continuation_feedback(
+                    ws_path,
+                    turn_completed=turn,
+                    max_turns=eff_max_turns,
+                    budget_tier=budget_tier,
+                    elapsed_s=elapsed_after,
+                    wall_cap_s=eff_wall_cap,
+                    min_budget_utilization=eff_min_util,
+                    eval_calls_used=eval_gate.calls_used if eval_gate is not None else 0,
+                    eval_cap=eff_eval_cap,
+                    tokens_total=cur_tokens,
+                    token_cap=token_cap,
+                    best_public_score=best_public_score,
+                    turn_public_eval=turn_pub_eval,
+                    families_tried=families_tried,
+                )
 
         wall_s_used = time.monotonic() - t0
         public_eval_calls_used = eval_gate.calls_used if eval_gate is not None else 0
@@ -2337,6 +3527,36 @@ def run_offline_campaign(
                 if agent_error_reason is None:
                     agent_error_reason = "agent did not write FINAL_SUBMISSION.json or modify submission.py"
 
+        # Preserve best valid host snapshot across mid-edit wall_cap or later regression
+        # (ONLY when best_submission_bytes came from a valid zero-exit turn in this campaign;
+        # NEVER fall back on an infra crash / nonzero exit / tamper / over-budget)
+        used_best_snapshot = False
+        if (
+            not evaluate_starter_directly
+            and not is_tampered
+            and not over_budget
+            and stopped_reason != "error"
+            and best_submission_bytes is not None
+            and best_submission_sha is not None
+        ):
+            final_regressed = (
+                not submission_missing_or_invalid
+                and submission_sha is not None
+                and submission_sha != best_submission_sha
+                and (
+                    turn_last_eval_sha != submission_sha
+                    or turn_last_eval_score is None
+                    or turn_last_eval_score < best_public_score
+                )
+            )
+            if stopped_reason == "wall_cap" or submission_missing_or_invalid or final_regressed:
+                submission_bytes = best_submission_bytes
+                submission_sha = best_submission_sha
+                iterations = max(iterations, best_iterations)
+                submission_missing_or_invalid = False
+                agent_error_reason = None
+                used_best_snapshot = True
+
         is_agent_infra_error = (
             not evaluate_starter_directly
             and not is_tampered
@@ -2353,7 +3573,7 @@ def run_offline_campaign(
             resolved_campaign_id = _sanitize_simple_id(campaign_id, max_len=160)
         else:
             uid = uuid.uuid4().hex[:12]
-            wall_cap_tag = f"{int(round(float(wall_cap_seconds)))}s"
+            wall_cap_tag = f"{int(round(float(eff_wall_cap)))}s"
             prefix = _sanitize_simple_id(
                 f"mb:{release_id}:{lane}:{model}:{harness}:codex-{codex_mode_str}:{wall_cap_tag}",
                 max_len=147,
@@ -2519,7 +3739,7 @@ def run_offline_campaign(
             "arena": arena,
             "hardware_profile": hw_profile,
             "suite": suite,
-            "wall_s_cap": float(wall_cap_seconds),
+            "wall_s_cap": float(eff_wall_cap),
             "wall_s_used": round(wall_s_used, 4),
             "tokens_total": int(tokens_total),
             "cost_usd": cost_usd,
@@ -2536,8 +3756,13 @@ def run_offline_campaign(
             "meta": {
                 "lane": lane,
                 "bundle_digest": bundle.bundle_digest,
+                "budget_tier": budget_tier,
+                "continuation_turns": int(continuation_turns),
+                "max_continuation_turns": int(eff_max_turns),
+                "min_budget_utilization": float(eff_min_util),
+                "best_snapshot_used": bool(used_best_snapshot),
                 "public_eval_calls_used": int(public_eval_calls_used),
-                "public_eval_calls_cap": int(eval_cap),
+                "public_eval_calls_cap": int(eff_eval_cap),
                 "public_to_heldout_gap": public_to_heldout_gap,
                 "tampered": is_tampered,
                 "over_budget": over_budget,
@@ -2564,9 +3789,11 @@ __all__ = [
     "AffineTransformedOracle",
     "BenchBundleInfo",
     "FORBIDDEN_BUNDLE_PATTERNS",
+    "MODEL_BENCH_BUDGET_TIERS",
     "OfflineInferenceProxy",
     "ProxyUsageStats",
     "UnconstrainedAffineTransform",
     "build_bench_bundle",
+    "resolve_budget_tier_config",
     "run_offline_campaign",
 ]

@@ -209,6 +209,10 @@
       pair("Codex Mode", c.codex_mode),
       pair("Protocol / Release", `${c.protocol_id} · ${c.release_id}`),
       pair("Wall Time", `${fmt.dur(c.wall_s_used)} used / ${fmt.dur(c.wall_s_cap)} cap`),
+      ...((c.budget_tier || data.meta?.budget_tier) ? [pair("Budget Tier", c.budget_tier || data.meta.budget_tier)] : []),
+      ...((isNum(c.continuation_turns) || isNum(data.meta?.continuation_turns))
+        ? [pair("Continuation Turns", fmt.int(isNum(c.continuation_turns) ? c.continuation_turns : data.meta.continuation_turns))]
+        : []),
       pair("Tokens / Cost", `${fmt.int(c.tokens_total)} tokens${isNum(c.cost_usd) ? ` · ${fmt.usd(c.cost_usd)}` : ""}`),
       pair("Iterations", fmt.int(c.iterations)),
       pair("Stop Reason", STOP_LABELS[c.stopped_reason] || c.stopped_reason),
