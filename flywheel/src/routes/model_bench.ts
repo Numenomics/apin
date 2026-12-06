@@ -302,8 +302,11 @@ export const opListModelBench: Op = async ({ env }, args) => {
         ? (joinedRows[0].min_dir as "higher_is_better" | "lower_is_better")
         : null;
 
-  let rankCounter = 0;
-  const runs = joinedRows.map((row) => {
+  const explicitCohort = Boolean(
+    arena && arena !== "all" && profile && profile !== "all" && suite && suite !== "all"
+  );
+
+  const prepared = joinedRows.map((row) => {
     const campaign = rowSlice(row, "c_") as unknown as ModelBenchCampaignRow;
     const held = row.h_id ? (rowSlice(row, "h_") as unknown as ModelBenchEvalRow) : null;
     const pub = row.p_id ? (rowSlice(row, "p_") as unknown as ModelBenchEvalRow) : null;
@@ -315,13 +318,51 @@ export const opListModelBench: Op = async ({ env }, args) => {
     const heldVal = toFiniteNumber(held?.native_metric_value);
     const isRankable = isEligible && heldVal !== null && heldDir === expectedDir;
     const pubVal = toFiniteNumber(pub?.native_metric_value);
-    const gap = heldVal !== null && pubVal !== null ? Number((heldVal - pubVal).toFixed(6)) : null;
+    const pubName = pub?.native_metric_name ?? null;
+    const heldName = held?.native_metric_name ?? null;
+    const sameMetric = Boolean(
+      pubName && heldName && pubName === heldName && (pub?.metric_direction ?? expectedDir) === heldDir
+    );
+    const gap =
+      heldVal !== null && pubVal !== null && sameMetric ? Number((heldVal - pubVal).toFixed(6)) : null;
 
     return {
-      rank: isRankable ? ++rankCounter : null,
+      campaign,
+      held,
+      pub,
+      effEligibility,
+      isEligible,
+      heldDir,
+      heldVal,
+      isRankable,
+      pubVal,
+      pubName,
+      gap,
+    };
+  });
+
+  const eligibleProtocols = new Set<string>();
+  const eligibleReleases = new Set<string>();
+  for (const item of prepared) {
+    if (item.isRankable) {
+      eligibleProtocols.add(item.campaign.protocol_id);
+      eligibleReleases.add(item.campaign.release_id);
+    }
+  }
+  const comparableCohort =
+    explicitCohort && eligibleProtocols.size <= 1 && eligibleReleases.size <= 1;
+
+  let rankCounter = 0;
+  const runs = prepared.map((item) => {
+    const { campaign, held, pub, effEligibility, isEligible, heldDir, heldVal, isRankable, pubVal, pubName, gap } =
+      item;
+
+    return {
+      rank: comparableCohort && isRankable ? ++rankCounter : null,
       ...deserializeCampaign(campaign),
       eligibility: effEligibility,
       native_metric_name: held?.native_metric_name ?? pub?.native_metric_name ?? rankingFor(campaign.arena).metric,
+      public_metric_name: pubName,
       metric_direction: heldDir,
       heldout_metric_value: heldVal,
       public_metric_value: pubVal,
@@ -619,11 +660,32 @@ export const opPostModelBench: Op = async ({ env }, args) => {
   const stmts: D1PreparedStatement[] = [
     env.DB
       .prepare(
-        `INSERT OR REPLACE INTO model_bench_campaigns (
+        `INSERT INTO model_bench_campaigns (
           id, protocol_id, release_id, manifest_digest, model, harness, harness_version,
           codex_mode, arena, hardware_profile, suite, wall_s_cap, wall_s_used, tokens_total,
           cost_usd, iterations, stopped_reason, infra_status, artifact_sha256, image_digest, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          protocol_id = excluded.protocol_id,
+          release_id = excluded.release_id,
+          manifest_digest = excluded.manifest_digest,
+          model = excluded.model,
+          harness = excluded.harness,
+          harness_version = excluded.harness_version,
+          codex_mode = excluded.codex_mode,
+          arena = excluded.arena,
+          hardware_profile = excluded.hardware_profile,
+          suite = excluded.suite,
+          wall_s_cap = excluded.wall_s_cap,
+          wall_s_used = excluded.wall_s_used,
+          tokens_total = excluded.tokens_total,
+          cost_usd = excluded.cost_usd,
+          iterations = excluded.iterations,
+          stopped_reason = excluded.stopped_reason,
+          infra_status = excluded.infra_status,
+          artifact_sha256 = excluded.artifact_sha256,
+          image_digest = excluded.image_digest,
+          created_at = excluded.created_at`
       )
       .bind(
         id,

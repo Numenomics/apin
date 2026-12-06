@@ -43,17 +43,43 @@
     return fmt.score(val, digits);
   }
 
-  function formatGap(pubVal, heldVal, dir) {
-    if (!isNum(pubVal) || !isNum(heldVal)) return '<span class="sub">—</span>';
-    const diff = Number(heldVal) - Number(pubVal);
-    const digits = dir === "lower_is_better" ? 4 : 3;
-    const sign = diff > 0 ? "+" : "";
-    // For higher_is_better, heldout < public (negative diff) means generalization drop.
-    // For lower_is_better, heldout > public (positive diff) means generalization drop.
-    const worse = dir === "lower_is_better" ? diff > 0.005 : diff < -0.005;
-    const better = dir === "lower_is_better" ? diff < -0.005 : diff > 0.005;
-    const cls = worse ? "gap-neg" : better ? "gap-pos" : "";
-    return `<span class="mono ${cls}" title="Public ${fmt.score(pubVal, digits)} to Held-out ${fmt.score(heldVal, digits)}">${sign}${diff.toFixed(digits)}</span>`;
+  function formatPublicVsHeldout(r) {
+    const dir = r.metric_direction || "higher_is_better";
+    const pubVal = r.public_metric_value;
+    const heldVal = r.heldout_metric_value;
+    if (!isNum(pubVal) && !isNum(heldVal)) return '<span class="sub">—</span>';
+
+    const pubName = r.public_metric_name || r.final_public?.native_metric_name || null;
+    const heldName = r.final_heldout?.native_metric_name || r.native_metric_name || null;
+    const pubDir = r.final_public?.metric_direction || dir;
+    const heldDir = r.final_heldout?.metric_direction || dir;
+    const pubStr = isNum(pubVal) ? formatMetric(pubVal, pubDir, pubName) : "—";
+    const heldStr = isNum(heldVal) ? formatMetric(heldVal, heldDir, heldName) : "—";
+
+    const sameMetric =
+      isNum(pubVal) &&
+      isNum(heldVal) &&
+      Boolean(pubName) &&
+      Boolean(heldName) &&
+      pubName === heldName &&
+      pubDir === heldDir;
+
+    if (sameMetric) {
+      const diff = Number(heldVal) - Number(pubVal);
+      const digits = dir === "lower_is_better" ? 4 : 3;
+      const sign = diff > 0 ? "+" : "";
+      // For higher_is_better, heldout < public (negative diff) means generalization drop.
+      // For lower_is_better, heldout > public (positive diff) means generalization drop.
+      const worse = dir === "lower_is_better" ? diff > 0.005 : diff < -0.005;
+      const better = dir === "lower_is_better" ? diff < -0.005 : diff > 0.005;
+      const cls = worse ? "gap-neg" : better ? "gap-pos" : "";
+      return (
+        `<span class="mono" title="Public ${esc(pubStr)} vs Held-out ${esc(heldStr)} (${esc(heldName)})">${esc(pubStr)} → ${esc(heldStr)}</span> ` +
+        `<span class="mono sub ${cls}">(${sign}${diff.toFixed(digits)})</span>`
+      );
+    }
+
+    return `<span class="mono" title="Public (${esc(pubName || "n/a")}) / Held-out (${esc(heldName || "n/a")})">${esc(pubStr)} / ${esc(heldStr)}</span>`;
   }
 
   function renderTracks() {
@@ -121,7 +147,7 @@
             `<td><span class="pill${r.codex_mode === "on" ? " good" : ""}">${esc(r.codex_mode)}</span></td>` +
             `<td>${status(elMeta.tone, elMeta.label)}${r.failure_mode ? `<div class="sub">${esc(r.failure_mode)}</div>` : ""}</td>` +
             `<td class="num"><strong>${esc(heldStr)}</strong> <span class="sub" title="${esc(r.native_metric_name || "")}">${dirArrow(dir)}</span></td>` +
-            `<td class="num">${formatGap(r.public_metric_value, r.heldout_metric_value, dir)}</td>` +
+            `<td class="num">${formatPublicVsHeldout(r)}</td>` +
             `<td class="num mono">${isNum(r.auarc) ? fmt.score(r.auarc, 3) : "—"}</td>` +
             `<td class="num mono">${esc(tokCost)}</td>` +
             `<td class="num mono">${esc(wallStr)}</td>` +
@@ -250,10 +276,38 @@
       state.liveAvailable = false;
       try {
         const snap = await apin.getJSON("/data/model_bench_snapshot.json");
+        if (seq !== state.seq) return;
         state.tracks = snap.tracks || [];
-        state.runs = snap.runs || [];
+        let runs = Array.isArray(snap.runs) ? snap.runs.slice() : [];
+        if (state.trackKey !== "all") {
+          const [arena, hardware_profile, suite] = state.trackKey.split("/");
+          runs = runs.filter(
+            (r) => r.arena === arena && r.hardware_profile === hardware_profile && r.suite === suite
+          );
+        }
+        if (state.codexMode !== "all") {
+          runs = runs.filter((r) => r.codex_mode === state.codexMode);
+        }
+        if (state.protocolId !== "all") {
+          runs = runs.filter((r) => r.protocol_id === state.protocolId);
+        }
+        const eligibleRuns = runs.filter(
+          (r) => r.eligibility === "eligible" && isNum(r.heldout_metric_value)
+        );
+        const protoSet = new Set(eligibleRuns.map((r) => r.protocol_id).filter(Boolean));
+        const relSet = new Set(eligibleRuns.map((r) => r.release_id).filter(Boolean));
+        const comparableCohort = state.trackKey !== "all" && protoSet.size <= 1 && relSet.size <= 1;
+        let rankCounter = 0;
+        state.runs = runs.map((r) => {
+          const isRankable = r.eligibility === "eligible" && isNum(r.heldout_metric_value);
+          return {
+            ...r,
+            rank: comparableCohort && isRankable ? ++rankCounter : null,
+          };
+        });
         state.snapshotNote = snap.note || "Offline snapshot mode.";
       } catch {
+        if (seq !== state.seq) return;
         state.tracks = [];
         state.runs = [];
         state.snapshotNote = "Offline snapshot mode (start the Flywheel Worker for live model-bench campaigns).";
@@ -297,8 +351,8 @@
   });
 
   $("#mb-cli").innerHTML = cmd(
-    "uv run apin bench-bundle --lane posterior/cpu-1/frontier --release v3-arena-v1\n" +
-      "uv run apin model-bench --model claude-sonnet-4 --harness claude-code --lane posterior/cpu-1/frontier --codex off --wall-cap 7200"
+    "uv run apin bench-bundle --lane posterior/cpu-1/frontier --release v3-arena-v1 --out ./bench_ws\n" +
+      "uv run apin model-bench --model claude-sonnet-4 --harness claude-code --lane posterior/cpu-1/frontier --codex off --wall-cap 7200 --upstream-url <api-url> --agent-cmd <cmd>"
   );
 
   loadData();

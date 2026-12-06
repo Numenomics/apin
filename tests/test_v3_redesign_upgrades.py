@@ -917,3 +917,360 @@ def test_sealed_pipe_oracle_hides_target_and_uses_parent_clock(tmp_path: Path) -
         assert gate.calls_denied == 1
     finally:
         gate.stop()
+
+
+# ---------------------------------------------------------------------------
+# 13. Sol-Loop Round 1 Regression Tests (S3, S4, S5, S8)
+# ---------------------------------------------------------------------------
+
+
+def test_s3_landlock_isolation_and_fail_closed(tmp_path: Path) -> None:
+    from harness.model_bench import _can_landlock, _run_sealed_oracle_worker, run_offline_campaign
+
+    # 1. Fail-closed when use_landlock=False without allow_insecure_local_smoke=True
+    with pytest.raises(RuntimeError, match="Landlock"):
+        run_offline_campaign(
+            lane="posterior/cpu-1/frontier",
+            release_id="r-s3-fc",
+            model="test-model",
+            agent_cmd=[sys.executable, "-c", "pass"],
+            use_landlock=False,
+            allow_insecure_local_smoke=False,
+        )
+
+    if not _can_landlock():
+        pytest.skip("Landlock not supported on this kernel")
+
+    # 2. Sealed pipe-oracle worker under Landlock cannot read the apin repo
+    target = ExactCorrelatedGaussianTarget(dim=3, rho=0.4)
+    tr = UnconstrainedAffineTransform.from_seed(dim=3, seed=11)
+    oracle = AffineTransformedOracle(target, tr)
+    repo_probe = str(ROOT / "pyproject.toml")
+    sub_file = tmp_path / "sub_ll.py"
+    sub_file.write_text(
+        "import numpy as np\n"
+        f"REPO_FILE = {repo_probe!r}\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    blocked = False\n"
+        "    try:\n"
+        "        open(REPO_FILE, 'r').read()\n"
+        "    except PermissionError:\n"
+        "        blocked = True\n"
+        "    assert blocked, 'Landlock failed to block repo read in sealed worker'\n"
+        "    return rng.standard_normal((16, oracle.dim)), None\n",
+        encoding="utf-8",
+    )
+    out_npz = tmp_path / "ll_draws.npz"
+    status, _wall, u_draws, _lw, err = _run_sealed_oracle_worker(
+        oracle=oracle,
+        sub_file=sub_file,
+        rep_seed=3,
+        out_npz=out_npz,
+        worker_tmp=tmp_path,
+        timeout_s=10.0,
+        use_unshare_net=False,
+        use_landlock=True,
+    )
+    assert status == "ok", err
+    assert u_draws is not None and u_draws.shape == (16, 3)
+
+    # 3. Agent subprocess under Landlock cannot read the apin repo, but can run public_eval via Unix gate
+    agent_script = (
+        "import json, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"repo_file = {repo_probe!r}\n"
+        "try:\n"
+        "    open(repo_file, 'r').read()\n"
+        "    raise SystemExit('ERROR: repo readable under Landlock')\n"
+        "except PermissionError:\n"
+        "    pass\n"
+        "r = subprocess.run([sys.executable, 'public_eval/run_eval.py', 'submission.py'], check=True)\n"
+        "Path('FINAL_SUBMISSION.json').write_text(json.dumps({'submission_path': 'submission.py', 'iterations': 1}))\n"
+    )
+    res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s3-agent",
+        model="ll-model",
+        agent_cmd=[sys.executable, "-c", agent_script],
+        n_holdout_replicates=1,
+        wall_cap_seconds=30.0,
+    )
+    assert res["campaign"]["stopped_reason"] == "self_declared"
+    assert res["campaign"]["iterations"] == 1
+    assert res["meta"]["public_eval_calls_used"] == 1
+    assert res["meta"]["tampered"] is False
+
+
+def test_s4_cli_agent_requirement_proxy_wiring_and_worker_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from harness import cli
+
+    # 1. CLI refuses model-bench without --agent-cmd or --smoke-starter
+    rc_missing = cli.main(["model-bench", "--model", "test-model"])
+    assert rc_missing == 2
+    err_missing = capsys.readouterr().err
+    assert "--agent-cmd" in err_missing and "--smoke-starter" in err_missing
+
+    # 2. CLI refuses mutually exclusive --agent-cmd and --smoke-starter
+    rc_both = cli.main(["model-bench", "--model", "test-model", "--smoke-starter", "--agent-cmd", "true"])
+    assert rc_both == 2
+    _ = capsys.readouterr()
+
+    # 3. CLI --upstream-url + --api-key-env wires OfflineInferenceProxy pinned to --model
+    seen_auth: list[str | None] = []
+
+    class _AuthMockUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            seen_auth.append(self.headers.get("Authorization"))
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {"id": "cli-1", "usage": {"prompt_tokens": 15, "completion_tokens": 10, "total_tokens": 25}}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthMockUpstream)
+    u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    u_thread.start()
+    u_host, u_port = upstream.server_address[:2]
+
+    # Agent that talks to bridged unix:// proxy URL inside unshare -Urn
+    agent_code = (
+        "import json, os, socket\n"
+        "from pathlib import Path\n"
+        "url = os.environ['APIN_INFERENCE_PROXY_URL']\n"
+        "assert url.startswith('unix://'), f'expected unix bridge URL, got {url}'\n"
+        "sock_path = url[len('unix://'):]\n"
+        "payload = json.dumps({'model': 'pinned-cli-m', 'messages': []}).encode('utf-8')\n"
+        "req = (\n"
+        "    f'POST /v1/chat/completions HTTP/1.1\\r\\n'\n"
+        "    f'Host: localhost\\r\\n'\n"
+        "    f'Content-Type: application/json\\r\\n'\n"
+        "    f'Content-Length: {len(payload)}\\r\\n'\n"
+        "    f'Connection: close\\r\\n\\r\\n'\n"
+        ").encode('utf-8') + payload\n"
+        "with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
+        "    s.settimeout(5.0)\n"
+        "    s.connect(sock_path)\n"
+        "    s.sendall(req)\n"
+        "    resp = b''\n"
+        "    while True:\n"
+        "        chunk = s.recv(4096)\n"
+        "        if not chunk: break\n"
+        "        resp += chunk\n"
+        "assert b'200 OK' in resp, resp\n"
+        "Path('FINAL_SUBMISSION.json').write_text(json.dumps({'submission_path': 'submission.py', 'iterations': 2}))\n"
+    )
+
+    out_json = tmp_path / "cli_out.json"
+    monkeypatch.setenv("TEST_APIN_UPSTREAM_KEY", "secret-key-xyz")
+    try:
+        rc = cli.main(
+            [
+                "model-bench",
+                "--model",
+                "pinned-cli-m",
+                "--lane",
+                "posterior/cpu-1/frontier",
+                "--release",
+                "v3-cli-r1",
+                "--upstream-url",
+                f"http://{u_host}:{u_port}",
+                "--api-key-env",
+                "TEST_APIN_UPSTREAM_KEY",
+                "--token-cap",
+                "100",
+                "--replicates",
+                "1",
+                "--out-json",
+                str(out_json),
+                "--agent-cmd",
+                sys.executable,
+                "-c",
+                agent_code,
+            ]
+        )
+        assert rc == 0
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        u_thread.join(timeout=2.0)
+
+    assert seen_auth == ["Bearer secret-key-xyz"]
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    expected_campaign_keys = {
+        "id",
+        "protocol_id",
+        "release_id",
+        "manifest_digest",
+        "model",
+        "harness",
+        "harness_version",
+        "codex_mode",
+        "arena",
+        "hardware_profile",
+        "suite",
+        "wall_s_cap",
+        "wall_s_used",
+        "tokens_total",
+        "cost_usd",
+        "iterations",
+        "stopped_reason",
+        "infra_status",
+        "artifact_sha256",
+        "image_digest",
+        "created_at",
+    }
+    assert expected_campaign_keys.issubset(set(data["campaign"].keys()))
+    assert data["campaign"]["model"] == "pinned-cli-m"
+    assert data["campaign"]["tokens_total"] == 25
+    assert data["campaign"]["iterations"] == 2
+    assert data["campaign"]["protocol_id"] == "apin-model-bench-v1"
+    assert len(data["evals"]) == 2
+    assert {ev["split"] for ev in data["evals"]} == {"public", "heldout"}
+    for ev in data["evals"]:
+        assert ev["checkpoint_label"] == "final"
+        assert isinstance(ev["per_case"], list) and len(ev["per_case"]) >= 3
+        assert all(isinstance(item, dict) for item in ev["per_case"])
+        assert ev["eval_digest"] and ev["seed_panel_digest"]
+
+
+def test_s5_pre_execution_token_cap_over_budget_and_public_eval_tamper(tmp_path: Path) -> None:
+    from harness.model_bench import run_offline_campaign
+
+    upstream_calls = 0
+
+    class _HeavyUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            nonlocal upstream_calls
+            upstream_calls += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            # Returns 60 tokens (exceeding max_tokens=50 cap)
+            body = json.dumps({"id": "heavy", "usage": {"total_tokens": 60}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HeavyUpstream)
+    u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    u_thread.start()
+    u_host, u_port = upstream.server_address[:2]
+
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://{u_host}:{u_port}",
+            pinned_model_id="cap-model",
+            max_tokens=50,
+        ) as proxy:
+            # 1. Pre-execution rejection: requested max_tokens=60 > remaining 50 -> 429 before forwarding!
+            req_too_big = urllib.request.Request(
+                f"{proxy.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "cap-model", "max_tokens": 60}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_big:
+                urllib.request.urlopen(req_too_big, timeout=5)
+            assert exc_big.value.code == 429
+            assert upstream_calls == 0
+
+            # 2. Request asking for max_tokens=40 fits pre-check, upstream returns 60 -> over_budget=True
+            req_fit = urllib.request.Request(
+                f"{proxy.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "cap-model", "max_tokens": 40}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_fit, timeout=5) as resp:
+                assert resp.status == 200
+            assert upstream_calls == 1
+            assert proxy.stats.token_cap_hit is True
+            assert proxy.stats.over_budget is True
+
+            # 3. Over-budget campaign MUST set stopped_reason="token_cap" and disqualify evals (utility=None)
+            over_res = run_offline_campaign(
+                lane="posterior/cpu-1/frontier",
+                release_id="r-s5-over",
+                model="cap-model",
+                token_cap=50,
+                proxy=proxy,
+                n_holdout_replicates=1,
+            )
+            assert over_res["campaign"]["stopped_reason"] == "token_cap"
+            assert over_res["meta"]["over_budget"] is True
+            for ev in over_res["evals"]:
+                assert ev["eligibility"] == "disqualified"
+                assert ev["normalized_utility"] is None
+                assert ev["failure_mode"] == "invalid"
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        u_thread.join(timeout=2.0)
+
+    # 4. Tampering with public_eval/run_eval.py is caught by host gate & disqualifies immediately
+    tamper_agent = (
+        "import os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "pub = Path('public_eval')\n"
+        "os.chmod(pub, 0o755)\n"
+        "runner = pub / 'run_eval.py'\n"
+        "os.chmod(runner, 0o644)\n"
+        "runner.write_text(runner.read_text() + '\\n# tampered\\n', encoding='utf-8')\n"
+        "r = subprocess.run([sys.executable, str(runner), 'submission.py'], capture_output=True, text=True)\n"
+        "assert r.returncode != 0 and 'TAMPERED' in r.stderr, (r.returncode, r.stderr)\n"
+    )
+    tamper_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s5-tamper",
+        model="tamper-model",
+        agent_cmd=[sys.executable, "-c", tamper_agent],
+        n_holdout_replicates=1,
+    )
+    assert tamper_res["meta"]["tampered"] is True
+    for ev in tamper_res["evals"]:
+        assert ev["eligibility"] == "disqualified"
+        assert ev["normalized_utility"] is None
+        assert ev["failure_mode"] == "invalid"
+
+
+def test_s8_matched_public_and_heldout_s_standard_protocol() -> None:
+    from harness.model_bench import run_offline_campaign
+
+    res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s8-parity",
+        model="starter-smoke",
+        n_holdout_replicates=1,
+    )
+    by_split = {ev["split"]: ev for ev in res["evals"]}
+    assert set(by_split.keys()) == {"public", "heldout"}
+    pub = by_split["public"]
+    held = by_split["heldout"]
+
+    assert pub["native_metric_name"] == "S_standard"
+    assert held["native_metric_name"] == "S_standard"
+    assert pub["metric_direction"] == "higher_is_better"
+    assert held["metric_direction"] == "higher_is_better"
+    assert 0.0 <= float(pub["native_metric_value"]) <= 1.0
+    assert 0.0 <= float(held["native_metric_value"]) <= 1.0
+    assert res["meta"]["public_to_heldout_gap"] == pytest.approx(
+        float(pub["native_metric_value"]) - float(held["native_metric_value"]),
+        abs=1e-6,
+    )
+    assert [c["case_id"] for c in pub["per_case"]] == ["case_01", "case_02", "case_03"]
+    assert len(held["per_case"]) == 4
+

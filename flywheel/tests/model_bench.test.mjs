@@ -392,29 +392,142 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
     assert.equal(detail.json.final_heldout.per_case[0].case, "case_01");
   });
 
-  it("redirects /arenas* and /autoresearch* cleanly to /benchmarks/ while preserving query params", async () => {
+  it("preserves prior checkpoint evals when reposting a campaign with a new checkpoint (no ON DELETE CASCADE wipe)", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
-    const r1 = await reqJson(env, "GET", "/arenas?arena=posterior&suite=frontier&sub=sub:1");
-    assert.equal(r1.status, 302);
-    const l1 = new URL(r1.headers.get("location"));
-    assert.equal(l1.pathname, "/benchmarks/");
-    assert.equal(l1.searchParams.get("arena"), "posterior");
-    assert.equal(l1.searchParams.get("sub"), "sub:1");
+    const r1 = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:repost:ckpt",
+          iterations: 5,
+          wall_s_used: 600,
+        }),
+        evals: [
+          {
+            id: "mb:repost:ckpt:eval:600s",
+            checkpoint_label: "600s",
+            split: "public",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.55,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.55,
+            eval_digest: "sha256:ckpt-1",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(r1.status, 201);
 
-    const r2 = await reqJson(env, "GET", "/autoresearch?arena=posterior&suite=frontier");
-    assert.equal(r2.status, 302);
-    const l2 = new URL(r2.headers.get("location"));
-    assert.equal(l2.pathname, "/benchmarks/");
-    assert.equal(l2.hash, "#subtab=progression");
+    const r2 = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:repost:ckpt",
+          iterations: 12,
+          wall_s_used: 1500,
+        }),
+        evals: [
+          {
+            id: "mb:repost:ckpt:eval:final",
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S(b, Standard)",
+            native_metric_value: 0.82,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.82,
+            eval_digest: "sha256:ckpt-2",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(r2.status, 201);
 
-    // Repeated query params are preserved verbatim
-    const repRes = await reqJson(env, "GET", "/arenas?tag=alpha&tag=beta&arena=posterior");
-    assert.equal(repRes.status, 302);
-    const repLoc = new URL(repRes.headers.get("location"));
-    assert.equal(repLoc.pathname, "/benchmarks/");
-    assert.deepEqual(repLoc.searchParams.getAll("tag"), ["alpha", "beta"]);
-    assert.equal(repLoc.searchParams.get("arena"), "posterior");
+    const detail = await reqJson(env, "GET", "/api/model-bench/mb:repost:ckpt");
+    assert.equal(detail.status, 200);
+    assert.equal(detail.json.campaign.iterations, 12);
+    assert.equal(detail.json.evals.length, 2);
+    assert.deepEqual(
+      detail.json.evals.map((e) => e.checkpoint_label).sort(),
+      ["600s", "final"]
+    );
+    assert.equal(detail.json.final_heldout.native_metric_value, 0.82);
+  });
+
+  it("emits rank: null for unnarrowed or mixed-cohort queries and numeric ranks only for a single comparable cohort", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    const seed = async (id, overrides, score) => {
+      const res = await reqJson(
+        env,
+        "POST",
+        "/api/model-bench",
+        {
+          campaign: sampleCampaign({ id, ...overrides }),
+          evals: [
+            {
+              checkpoint_label: "final",
+              split: "heldout",
+              native_metric_name: "S(b, Standard)",
+              native_metric_value: score,
+              metric_direction: "higher_is_better",
+              eligibility: "eligible",
+              normalized_utility: score,
+              eval_digest: `sha256:${id}`,
+            },
+          ],
+        },
+        ADMIN
+      );
+      assert.equal(res.status, 201);
+    };
+
+    await seed("mb:cohort:p1:a", { protocol_id: "proto-v1", release_id: "v3-arena-v1", model: "m-a" }, 0.9);
+    await seed("mb:cohort:p1:b", { protocol_id: "proto-v1", release_id: "v3-arena-v1", model: "m-b" }, 0.7);
+    await seed("mb:cohort:p2:c", { protocol_id: "proto-v2", release_id: "v3-arena-v1", model: "m-c" }, 0.95);
+
+    // All-tracks query -> rank must be null for every row
+    const allTracks = await reqJson(env, "GET", "/api/model-bench");
+    assert.equal(allTracks.status, 200);
+    assert.ok(allTracks.json.runs.every((r) => r.rank === null));
+
+    // Partial track filter (missing suite) -> rank must be null
+    const partialTrack = await reqJson(env, "GET", "/api/model-bench?arena=posterior&hardware_profile=cpu-1");
+    assert.equal(partialTrack.status, 200);
+    assert.ok(partialTrack.json.runs.every((r) => r.rank === null));
+
+    // Explicit track but mixed protocol_id across eligible rows -> rank must be null
+    const mixedProto = await reqJson(
+      env,
+      "GET",
+      "/api/model-bench?arena=posterior&hardware_profile=cpu-1&suite=frontier"
+    );
+    assert.equal(mixedProto.status, 200);
+    assert.equal(mixedProto.json.runs.length, 3);
+    assert.ok(mixedProto.json.runs.every((r) => r.rank === null));
+
+    // Explicit track + single protocol_id & release_id -> numeric ranks 1, 2
+    const singleCohort = await reqJson(
+      env,
+      "GET",
+      "/api/model-bench?arena=posterior&hardware_profile=cpu-1&suite=frontier&protocol_id=proto-v1"
+    );
+    assert.equal(singleCohort.status, 200);
+    assert.deepEqual(
+      singleCohort.json.runs.map((r) => [r.id, r.rank]),
+      [
+        ["mb:cohort:p1:a", 1],
+        ["mb:cohort:p1:b", 2],
+      ]
+    );
   });
 
   it("handles >105 campaigns + 200 newer infra-miss rows with limit=1 without D1 bind limits and ranks before limit", async () => {
@@ -501,7 +614,11 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
     }
 
     // limit=1 must return the true eligible leader (mb:scale:elig:42) and never exceed 100 bound params
-    const top1 = await reqJson(env, "GET", "/api/model-bench?arena=posterior&limit=1");
+    const top1 = await reqJson(
+      env,
+      "GET",
+      "/api/model-bench?arena=posterior&hardware_profile=cpu-1&suite=frontier&limit=1"
+    );
     assert.equal(top1.status, 200);
     assert.equal(top1.json.runs.length, 1);
     assert.equal(top1.json.runs[0].id, "mb:scale:elig:42");

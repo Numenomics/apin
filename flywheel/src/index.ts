@@ -256,14 +256,6 @@ export async function handleRequest(
   const { pathname } = url;
   const method = request.method.toUpperCase();
 
-  if (pathname === "/arenas" || pathname.startsWith("/arenas/")) {
-    return Response.redirect(`${url.origin}/benchmarks/${url.search || ""}${url.hash || ""}`, 302);
-  }
-  if (pathname === "/autoresearch" || pathname.startsWith("/autoresearch/")) {
-    const hash = url.hash || "#subtab=progression";
-    return Response.redirect(`${url.origin}/benchmarks/${url.search || ""}${hash}`, 302);
-  }
-
   if (!pathname.startsWith("/api/")) {
     if (env.ASSETS) return env.ASSETS.fetch(request);
     return jsonResponse({ error: "not_found", path: pathname }, 404);

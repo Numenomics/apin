@@ -26,6 +26,7 @@
   const SUITE_PRIORITY = [
     "frontier",
     "core",
+    "stan_core",
     "nonconvex_certified",
     "highd_forward",
     "amortized",
@@ -554,16 +555,35 @@
 
   function renderRepeatedCrossoverChart(el, W, H, items) {
     const series = [];
+    const ks = [1, 10, 100, 1000];
+    const readFamilyWall = (f, k) => {
+      const byK = f && f.total_wall_by_k && f.total_wall_by_k[String(k)];
+      if (isNum(byK)) return Number(byK);
+      const flat = f && f[`t_k${k}_s`];
+      if (isNum(flat)) return Number(flat);
+      if (k === 1000 && f && isNum(f.total_time_k1000_s)) return Number(f.total_time_k1000_s);
+      if (f && isNum(f.t_infer_s)) return Number(f.t_train_s || 0) + k * Number(f.t_infer_s);
+      return null;
+    };
     for (const r of items) {
-      const fams = (r.metrics && r.metrics.families) || [];
-      if (!fams.length) continue;
-      const avg = (k) => fams.reduce((a, f) => a + Number(f[k] || 0), 0) / fams.length;
-      const pts = [
-        { k: 1, t: avg("t_k1_s") },
-        { k: 10, t: avg("t_k10_s") },
-        { k: 100, t: avg("t_k100_s") },
-        { k: 1000, t: avg("t_k1000_s") },
-      ].filter((p) => p.t > 0);
+      const m = r.metrics || {};
+      const fams = Array.isArray(m.families) ? m.families : [];
+      const pts = [];
+      for (const k of ks) {
+        let t = null;
+        const topByK = m.total_wall_by_k && m.total_wall_by_k[String(k)];
+        if (isNum(topByK)) {
+          t = Number(topByK);
+        } else if (isNum(m[`t_k${k}_s`])) {
+          t = Number(m[`t_k${k}_s`]);
+        } else if (fams.length) {
+          const vals = fams.map((f) => readFamilyWall(f, k)).filter((v) => v !== null && v > 0);
+          if (vals.length) t = vals.reduce((a, b) => a + b, 0) / vals.length;
+        } else if (isNum(r.t_infer_s)) {
+          t = Number(r.t_train_s || 0) + k * Number(r.t_infer_s);
+        }
+        if (t !== null && t > 0) pts.push({ k, t });
+      }
       if (pts.length >= 2) series.push({ r, pts });
     }
     if (!series.length) {

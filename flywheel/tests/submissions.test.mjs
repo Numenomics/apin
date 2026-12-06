@@ -376,7 +376,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(repLb.json.submissions[1].method, "slow_baseline");
   });
 
-  it("initializes frontier bar from baselines, allows >=20% wall-time speedups at 1.000, hides 0.000 leaders, tracks claimed_count, excludes snap:* from contributors, and redirects /arenas & /autoresearch", async () => {
+  it("initializes frontier bar from baselines, allows >=20% wall-time speedups at 1.000, hides 0.000 leaders, tracks claimed_count, and excludes snap:* from contributors", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
     // 1. Baseline-initialized frontier bar on ASC arena (sbi):
@@ -713,19 +713,5 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(recomp.status, 200);
     assert.equal(recomp.json.ok, true);
     assert.ok(recomp.json.recomputed_views >= 4);
-
-    // 6. Simple 302 redirects from /arenas* and /autoresearch* to /benchmarks/
-    for (const [oldPath, expectedPath, expectedHash] of [
-      ["/arenas", "/benchmarks/", ""],
-      ["/arenas/?arena=posterior&profile=cpu-1&suite=core", "/benchmarks/?arena=posterior&profile=cpu-1&suite=core", ""],
-      ["/autoresearch", "/benchmarks/", "#subtab=progression"],
-      ["/autoresearch/?arena=posterior&profile=cpu-1&suite=frontier", "/benchmarks/?arena=posterior&profile=cpu-1&suite=frontier", "#subtab=progression"],
-    ]) {
-      const res = await reqJson(env, "GET", oldPath);
-      assert.equal(res.status, 302);
-      const loc = new URL(res.headers.get("location"));
-      assert.equal(`${loc.pathname}${loc.search}`, expectedPath);
-      assert.equal(loc.hash, expectedHash);
-    }
   });
 });

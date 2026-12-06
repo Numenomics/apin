@@ -11,7 +11,6 @@ All numbers are loaded deterministically from the verified Google Colab run arti
   - `cpu_papers_part2_results.json` (Evidence + Papers 05/06, Audit + Papers 03/14, Optimum v2, PDE v2)
   - `cpu_paper09_result.json` (Paper 09 stein_sos_moments on Optimum v2)
   - `gpu_t4_posterior_results.json` (Tesla T4: blackjax_nuts_t4, jax_hmc_baseline_fp32, Papers 02 & 11)
-  - `gpu_t4_repeated_results.json` (Tesla T4: per_dataset_hmc_t4, Paper 12 aegis_amortized_exact)
   - `gpu_t4_sbi_results.json` (Tesla T4: BayesFlow 2.0, sbi NPE, Paper 12 Aegis-ABI, Prior-only on SBI & Amortized)
   - `cpu_numenomics_rust_results.json` (Compiled Rust `numenomics` engine: NUTS, Papers 01/04/08/10 on CPU-1 & CPU-N)
 
@@ -41,6 +40,12 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     method = raw["method"]
     role = raw.get("role", "contender")
     run_id = raw.get("id") or f"snap:{arena}:{profile}:{suite}:{method}"
+
+    if arena == "posterior" and suite == "core" and (
+        method.startswith("stanli_") or method.startswith("cmdstan_")
+    ):
+        suite = "stan_core"
+        run_id = f"snap:posterior:{profile}:stan_core:{method}"
 
     if arena == "repeated":
         if suite == "sbi" or raw.get("access_contract") == "simulator":
@@ -194,7 +199,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     )
     ingest("cpu_paper09_result.json")
 
-    # 4. GPU T4 posterior (blackjax_nuts_t4, jax_hmc_baseline_fp32, Papers 02 & 11) + repeated (Paper 12)
+    # 4. GPU T4 posterior (blackjax_nuts_t4, jax_hmc_baseline_fp32, Papers 02 & 11) + SBI & Amortized
     ingest(
         "gpu_t4_posterior_results.json",
         skip_ids={
@@ -202,7 +207,6 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             "snap:repeated:gpu-T4:amortized:aegis_amortized_exact",
         },
     )
-    ingest("gpu_t4_repeated_results.json")
     ingest("cpu_sbi_results.json")
     ingest("gpu_t4_sbi_results.json")
 
@@ -243,7 +247,6 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             "data/colab_runs/cpu_papers_part1_extracted.json",
             "data/colab_runs/cpu_papers_part2_results.json",
             "data/colab_runs/gpu_t4_posterior_results.json",
-            "data/colab_runs/gpu_t4_repeated_results.json",
             "data/colab_runs/cpu_sbi_results.json",
             "data/colab_runs/gpu_t4_sbi_results.json",
             "data/colab_runs/cpu_numenomics_rust_results.json",

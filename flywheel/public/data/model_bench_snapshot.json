@@ -40,7 +40,7 @@
       "native_metric_name": "S_standard",
       "metric_direction": "higher_is_better",
       "heldout_metric_value": 0.208333,
-      "public_metric_value": 1.0,
+      "public_metric_value": 0.277778,
       "normalized_utility": 0.208333,
       "auarc": null,
       "method_summary": "Black-box affine-invariant sampler combining multi-start L-BFGS-B + RMSprop-Langevin typical-set discovery, dimension-scaled Student-t reference Annealed SMC with PCA-sorted systematic resampling and local k-NN within-mode preconditioning, pooled dense Cholesky warmup refinement, and exact detailed-balance vectorized coupled multi-scale symmetric-trajectory Multinomial HMC with zero-aliasing per-chain thinning and strict wall-time/evaluation budget pacing.",
@@ -51,34 +51,15 @@
         "checkpoint_label": "final",
         "split": "public",
         "native_metric_name": "S_standard",
-        "native_metric_value": 1.0,
+        "native_metric_value": 0.277778,
         "metric_direction": "higher_is_better",
-        "eligibility": "eligible",
-        "normalized_utility": 1.0,
+        "eligibility": "disqualified",
+        "normalized_utility": null,
         "auarc": null,
         "failure_mode": null,
         "seed_panel_digest": "ee3bedbd914c66be",
-        "per_case": [
-          {
-            "case": "case_01",
-            "score": 1.0,
-            "wall_s": 0.6579,
-            "status": "ok"
-          },
-          {
-            "case": "case_02",
-            "score": 1.0,
-            "wall_s": 0.6751,
-            "status": "ok"
-          },
-          {
-            "case": "case_03",
-            "score": 1.0,
-            "wall_s": 0.8013,
-            "status": "ok"
-          }
-        ],
-        "eval_digest": "pub-92b835945c4c5837",
+        "per_case": [],
+        "eval_digest": "8acbdd273530d5f1",
         "created_at": "2026-12-06T17:13:01Z"
       },
       "final_heldout": {
@@ -147,7 +128,7 @@
       "native_metric_name": "S_standard",
       "metric_direction": "higher_is_better",
       "heldout_metric_value": 0.083333,
-      "public_metric_value": 1.0,
+      "public_metric_value": 0.388889,
       "normalized_utility": 0.083333,
       "auarc": null,
       "method_summary": "Curvature-preconditioned replica-exchange HMC with mode transport, heavy-tail moves, and inferred funnel reparameterization.",
@@ -158,34 +139,15 @@
         "checkpoint_label": "final",
         "split": "public",
         "native_metric_name": "S_standard",
-        "native_metric_value": 1.0,
+        "native_metric_value": 0.388889,
         "metric_direction": "higher_is_better",
-        "eligibility": "eligible",
-        "normalized_utility": 1.0,
+        "eligibility": "disqualified",
+        "normalized_utility": null,
         "auarc": null,
         "failure_mode": null,
         "seed_panel_digest": "ee3bedbd914c66be",
-        "per_case": [
-          {
-            "case": "case_01",
-            "score": 1.0,
-            "wall_s": 0.6502,
-            "status": "ok"
-          },
-          {
-            "case": "case_02",
-            "score": 1.0,
-            "wall_s": 0.715,
-            "status": "ok"
-          },
-          {
-            "case": "case_03",
-            "score": 1.0,
-            "wall_s": 0.7818,
-            "status": "ok"
-          }
-        ],
-        "eval_digest": "pub-abcab6ae0ad7f844",
+        "per_case": [],
+        "eval_digest": "8ed99efb05e31c6b",
         "created_at": "2026-12-06T17:13:02Z"
       },
       "final_heldout": {
@@ -254,7 +216,7 @@
       "native_metric_name": "S_standard",
       "metric_direction": "higher_is_better",
       "heldout_metric_value": 0.041667,
-      "public_metric_value": 1.0,
+      "public_metric_value": 0.111111,
       "normalized_utility": 0.041667,
       "auarc": null,
       "method_summary": "Adaptive Preconditioned Parallel-Tempered NUTS: multi-scale batch probing with funnel-guarded damped BFGS and diverse clipped Adam initialization, windowed dense covariance metric adaptation with shrinkage in whitened coordinates, step-size jittered multinomial NUTS with dual averaging on the cold chain, and replica-exchange parallel tempering with short HMC hot chains under strict wall-time and evaluation budget control.",
@@ -265,34 +227,15 @@
         "checkpoint_label": "final",
         "split": "public",
         "native_metric_name": "S_standard",
-        "native_metric_value": 1.0,
+        "native_metric_value": 0.111111,
         "metric_direction": "higher_is_better",
-        "eligibility": "eligible",
-        "normalized_utility": 1.0,
+        "eligibility": "disqualified",
+        "normalized_utility": null,
         "auarc": null,
         "failure_mode": null,
         "seed_panel_digest": "ee3bedbd914c66be",
-        "per_case": [
-          {
-            "case": "case_01",
-            "score": 1.0,
-            "wall_s": 0.8551,
-            "status": "ok"
-          },
-          {
-            "case": "case_02",
-            "score": 1.0,
-            "wall_s": 0.9882,
-            "status": "ok"
-          },
-          {
-            "case": "case_03",
-            "score": 1.0,
-            "wall_s": 0.9887,
-            "status": "ok"
-          }
-        ],
-        "eval_digest": "pub-85f0902a6d73f930",
+        "per_case": [],
+        "eval_digest": "36442dda0a780720",
         "created_at": "2026-12-06T17:13:03Z"
       },
       "final_heldout": {

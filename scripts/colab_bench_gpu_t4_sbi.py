@@ -468,12 +468,18 @@ def main() -> int:
                     fam_reports.append({"family": fam.family_id, "error": f"{type(exc).__name__}: {exc}"})
 
             es_vals = [f["mean_energy_score"] for f in fam_reports if "mean_energy_score" in f]
-            if not es_vals:
-                continue
-            t_train_mean = round(float(np.mean(t_trains)), 4)
-            t_infer_med = round(float(np.median(t_infers)), 6)
-            wall_k1000 = round(float(t_train_mean + 1000.0 * t_infer_med), 4)
-            primary_es = round(float(np.mean(es_vals)), 6)
+            failed_families = [f["family"] for f in fam_reports if "error" in f]
+            panel_complete = len(es_vals) == len(families) and not failed_families
+            t_train_mean = round(float(np.mean(t_trains)), 4) if t_trains else None
+            t_infer_med = round(float(np.median(t_infers)), 6) if t_infers else None
+            wall_k1000 = (
+                round(float(t_train_mean + 1000.0 * t_infer_med), 4)
+                if t_train_mean is not None and t_infer_med is not None
+                else None
+            )
+            primary_es = round(float(np.mean(es_vals)), 6) if panel_complete and es_vals else None
+            run_state = "verified" if panel_complete else "disputed"
+            failure_mode = None if panel_complete else "incomplete_panel"
             access_contract = "simulator" if arena_name == "sbi" else (
                 "whitebox" if method_id == "aegis_amortized_exact" else default_access
             )
@@ -495,7 +501,8 @@ def main() -> int:
                     "t_infer_s": t_infer_med,
                     "primary_score": primary_es,
                     "wall_s_median": t_infer_med,
-                    "state": "verified",
+                    "state": run_state,
+                    "failure_mode": failure_mode,
                     "method_summary": summary,
                     "metrics": {
                         "n_sim": int(args.n_sim),

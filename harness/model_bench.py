@@ -30,6 +30,7 @@ import http.server
 import json
 import math
 import os
+import re
 import select
 import shutil
 import socket
@@ -48,15 +49,24 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import numpy as np
+from scipy.special import ndtr
 
-from apin_eval.contracts import DEFAULT_BUDGETS, DEFAULT_RUNGS, RunSubmission
+from apin_eval.contracts import DEFAULT_BUDGETS, DEFAULT_RUNGS, RunSubmission, TaskContract, WorkloadSpec
+from apin_eval.metrics import CoordinateRef
+from apin_eval.mmd import calibrate_mmd
 from apin_eval.panels import (
+    PanelCase,
     build_exact_blr_case,
     build_exact_corr_gauss_case,
     build_exact_funnel_10d_case,
     build_exact_multimodal_4d_case,
 )
-from apin_eval.scorer import score_benchmark
+from apin_eval.scorer import CaseSpec, score_benchmark
+
+from . import sandbox
+
+PROTOCOL_ID = "apin-model-bench-v1"
+_SIMPLE_ID_INVALID_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -737,10 +747,14 @@ class ProxyUsageStats:
     requests_allowed: int = 0
     requests_blocked: int = 0
     in_flight_requests: int = 0
+    reserved_tokens: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     cost_usd: float = 0.0
+    token_cap_hit: bool = False
+    cost_cap_hit: bool = False
+    over_budget: bool = False
     blocked_reasons: list[str] = field(default_factory=list)
 
 
@@ -904,14 +918,37 @@ class OfflineInferenceProxy:
                 if cap_active:
                     proxy._cap_lock.acquire()
                 try:
+                    req_max_out: int | None = None
+                    for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                        raw_lim = payload.get(key)
+                        if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) and raw_lim > 0:
+                            req_max_out = raw_lim
+                            break
+
                     cap_reason: str | None = None
+                    reserve_tokens = 0
                     with proxy._lock:
-                        if proxy.max_tokens is not None and proxy.stats.total_tokens >= proxy.max_tokens:
-                            cap_reason = "token_cap_exceeded"
-                        elif proxy.max_cost_usd is not None and proxy.stats.cost_usd >= proxy.max_cost_usd:
-                            cap_reason = "cost_cap_exceeded"
-                        else:
+                        if proxy.max_tokens is not None:
+                            remaining_tokens = (
+                                proxy.max_tokens - proxy.stats.total_tokens - proxy.stats.reserved_tokens
+                            )
+                            if (
+                                proxy.stats.total_tokens >= proxy.max_tokens
+                                or remaining_tokens <= 0
+                                or proxy.stats.in_flight_requests >= remaining_tokens
+                                or (req_max_out is not None and req_max_out > remaining_tokens)
+                            ):
+                                proxy.stats.token_cap_hit = True
+                                cap_reason = "token_cap_exceeded"
+                        if cap_reason is None and proxy.max_cost_usd is not None:
+                            if proxy.stats.cost_usd >= proxy.max_cost_usd:
+                                proxy.stats.cost_cap_hit = True
+                                cap_reason = "cost_cap_exceeded"
+                        if cap_reason is None:
                             proxy.stats.in_flight_requests += 1
+                            if proxy.max_tokens is not None:
+                                reserve_tokens = max(1, req_max_out or 1)
+                                proxy.stats.reserved_tokens += reserve_tokens
                     if cap_reason is not None:
                         self._reject(429, cap_reason)
                         return
@@ -972,6 +1009,16 @@ class OfflineInferenceProxy:
                             proxy.stats.completion_tokens += c_tok
                             proxy.stats.total_tokens += tot_tok
                             proxy.stats.cost_usd += (tot_tok / 1000.0) * proxy.usd_per_1k_tokens
+                            if proxy.max_tokens is not None:
+                                if proxy.stats.total_tokens >= proxy.max_tokens:
+                                    proxy.stats.token_cap_hit = True
+                                if proxy.stats.total_tokens > proxy.max_tokens:
+                                    proxy.stats.over_budget = True
+                            if proxy.max_cost_usd is not None:
+                                if proxy.stats.cost_usd >= proxy.max_cost_usd:
+                                    proxy.stats.cost_cap_hit = True
+                                if proxy.stats.cost_usd > proxy.max_cost_usd:
+                                    proxy.stats.over_budget = True
 
                         self.send_response(status)
                         self.send_header("Content-Type", "application/json")
@@ -981,6 +1028,8 @@ class OfflineInferenceProxy:
                     finally:
                         with proxy._lock:
                             proxy.stats.in_flight_requests = max(0, proxy.stats.in_flight_requests - 1)
+                            if reserve_tokens:
+                                proxy.stats.reserved_tokens = max(0, proxy.stats.reserved_tokens - reserve_tokens)
                 finally:
                     if cap_active:
                         proxy._cap_lock.release()
@@ -1040,6 +1089,42 @@ def _can_unshare_net() -> bool:
         return False
 
 
+def _can_landlock() -> bool:
+    """Return True if Linux Landlock filesystem confinement is supported on this host."""
+    return sandbox.landlock_abi_version() is not None
+
+
+def _sanitize_simple_id(raw: str, *, max_len: int = 180) -> str:
+    """Sanitize a string to satisfy Flywheel SIMPLE_ID_RE (`/^(?=.*[A-Za-z0-9])[A-Za-z0-9_.:-]{1,200}$/`)."""
+    cleaned = _SIMPLE_ID_INVALID_RE.sub("_", str(raw))[:max_len]
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        cleaned = "mb_0"
+    return cleaned
+
+
+def _verify_public_eval_digests(pub_dir: Path, expected_digests: dict[str, str]) -> list[str]:
+    """Verify host-trusted SHA-256 digests for `public_eval` files without following symlinks."""
+    reasons: list[str] = []
+    if pub_dir.is_symlink() or not pub_dir.is_dir():
+        return ["public_eval directory missing or symlinked"]
+    for rel_name, expected_sha in expected_digests.items():
+        target = pub_dir / rel_name
+        if target.is_symlink():
+            reasons.append(f"public_eval/{rel_name} replaced with symlink")
+            continue
+        if not target.is_file():
+            reasons.append(f"public_eval/{rel_name} missing")
+            continue
+        try:
+            actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError as exc:
+            reasons.append(f"public_eval/{rel_name} unreadable: {exc}")
+            continue
+        if actual_sha != expected_sha:
+            reasons.append(f"public_eval/{rel_name} SHA-256 mismatch")
+    return reasons
+
+
 def _scrubbed_env(
     *,
     home_dir: Path,
@@ -1064,15 +1149,26 @@ def _scrubbed_env(
 
 
 class _PublicEvalCapGate:
-    """Host-owned Unix domain socket gate enforcing `max_public_evals` outside the sandbox."""
+    """Host-owned Unix domain socket gate enforcing `max_public_evals` and file integrity outside the sandbox."""
 
-    def __init__(self, max_evals: int, socket_path: Path) -> None:
+    def __init__(
+        self,
+        max_evals: int,
+        socket_path: Path,
+        *,
+        public_eval_dir: Path | None = None,
+        expected_digests: dict[str, str] | None = None,
+    ) -> None:
         if max_evals < 0:
             raise ValueError(f"max_evals must be >= 0, got {max_evals}")
         self.max_evals = int(max_evals)
         self.socket_path = Path(socket_path)
+        self.public_eval_dir = Path(public_eval_dir) if public_eval_dir is not None else None
+        self.expected_digests = dict(expected_digests) if expected_digests is not None else None
         self.calls_used = 0
         self.calls_denied = 0
+        self.tampered = False
+        self.tamper_reasons: list[str] = []
         self._lock = threading.Lock()
         self._server: socketserver.UnixStreamServer | None = None
         self._thread: threading.Thread | None = None
@@ -1086,6 +1182,16 @@ class _PublicEvalCapGate:
             def handle(self) -> None:
                 _ = self.rfile.readline(256)
                 with gate._lock:
+                    if gate.public_eval_dir is not None and gate.expected_digests:
+                        bad = _verify_public_eval_digests(gate.public_eval_dir, gate.expected_digests)
+                        if bad:
+                            gate.tampered = True
+                            for reason in bad:
+                                if reason not in gate.tamper_reasons:
+                                    gate.tamper_reasons.append(reason)
+                            gate.calls_denied += 1
+                            self.wfile.write(b"TAMPERED\n")
+                            return
                     if gate.calls_used < gate.max_evals:
                         gate.calls_used += 1
                         reply = b"ALLOW\n"
@@ -1234,12 +1340,48 @@ def _capture_workspace_submission(ws_path: Path) -> tuple[Path, bytes, str, int]
     return sub_path, submission_bytes, submission_sha, iterations
 
 
+_LANDLOCK_EXEC_WRAPPER = """
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+cfg = json.loads(sys.argv[1])
+cmd = sys.argv[2:]
+if not cmd:
+    raise SystemExit("missing agent command")
+
+repo_root = cfg.get("repo_root")
+if repo_root and repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+from harness import sandbox
+
+read_roots = sandbox.default_read_roots(Path(cfg["workspace"]))
+for extra in cfg.get("read_roots") or []:
+    if extra and extra not in read_roots:
+        read_roots.append(extra)
+resolved_bin = shutil.which(cmd[0])
+if resolved_bin:
+    real_bin = os.path.realpath(resolved_bin)
+    if os.path.isfile(real_bin) and real_bin not in read_roots:
+        read_roots.append(real_bin)
+write_roots = list(cfg.get("write_roots") or [])
+if "/dev/null" not in write_roots:
+    write_roots.append("/dev/null")
+
+sandbox.install_landlock(read_roots, write_roots=write_roots)
+os.execvp(cmd[0], cmd)
+"""
+
+
 _SEALED_WORKER_CODE = """
 import importlib.util
 import json
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 import numpy as np
 
 @dataclass(frozen=True)
@@ -1296,6 +1438,20 @@ def main() -> int:
     dim = int(sys.argv[4])
     rep_seed = int(sys.argv[5])
     out_npz = sys.argv[6]
+    use_landlock = sys.argv[7] == "1"
+    worker_tmp = sys.argv[8]
+    repo_root = sys.argv[9]
+
+    if use_landlock:
+        if repo_root and repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from harness import sandbox
+        read_roots = sandbox.default_read_roots(Path(sub_file))
+        sandbox.install_landlock(read_roots, write_roots=["/dev/null", worker_tmp])
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p) != os.path.realpath(repo_root)]
+        for mod_name in list(sys.modules):
+            if mod_name == "harness" or mod_name.startswith("harness."):
+                sys.modules.pop(mod_name, None)
 
     with os.fdopen(c2p_w, "w", encoding="utf-8", buffering=1) as req_fh, os.fdopen(p2c_r, "r", encoding="utf-8", buffering=1) as resp_fh:
         oracle = _SealedPipeOracle(dim, req_fh, resp_fh)
@@ -1327,12 +1483,27 @@ def _run_sealed_oracle_worker(
     worker_tmp: Path,
     timeout_s: float,
     use_unshare_net: bool,
+    use_landlock: bool = True,
+    allow_insecure_local_smoke: bool = False,
 ) -> tuple[str, float, np.ndarray | None, np.ndarray | None, str | None]:
-    """Run candidate `submission.py` in a scrubbed child worker talking to a parent-held sealed oracle.
+    """Run candidate `submission.py` in a scrubbed, Landlock-confined child worker talking to a parent-held sealed oracle.
 
     Wall-clock time is measured strictly by the parent using `time.monotonic()`.
     Target parameters and affine transform matrices NEVER enter the worker process.
     """
+    can_unshare = use_unshare_net and _can_unshare_net()
+    if use_unshare_net and not can_unshare and not allow_insecure_local_smoke:
+        raise RuntimeError(
+            "unshare -Urn network isolation unavailable for sealed referee worker "
+            "(pass allow_insecure_local_smoke=True only for local smoke tests)"
+        )
+    can_ll = use_landlock and _can_landlock()
+    if use_landlock and not can_ll and not allow_insecure_local_smoke:
+        raise RuntimeError(
+            "Linux Landlock filesystem confinement unavailable for sealed referee worker "
+            "(pass allow_insecure_local_smoke=True only for local smoke tests)"
+        )
+
     p2c_r, p2c_w = os.pipe()
     c2p_r, c2p_w = os.pipe()
     os.set_inheritable(p2c_r, True)
@@ -1352,8 +1523,11 @@ def _run_sealed_oracle_worker(
         str(oracle.dim),
         str(rep_seed),
         str(out_npz),
+        "1" if can_ll else "0",
+        str(worker_tmp),
+        str(ROOT),
     ]
-    if use_unshare_net and _can_unshare_net():
+    if can_unshare:
         cmd = ["unshare", "-Urn", "--", *cmd]
 
     t_start = time.monotonic()
@@ -1463,26 +1637,219 @@ def _run_sealed_oracle_worker(
             proc.communicate()
 
 
-def _evaluate_submission_on_sealed_holdout(
-    *,
-    submission_bytes: bytes,
-    release_id: str,
-    n_replicates: int = 2,
-    timeout_per_case_s: float = 15.0,
-    use_unshare_net: bool = True,
-) -> dict[str, Any]:
-    """Evaluate a captured `submission.py` OUTSIDE the agent sandbox in a scrubbed worker
-    using a parent-held sealed pipe oracle and parent-measured `time.monotonic()` wall clock.
-    """
+class _ExactGaussianPublicTarget:
+    """Exact-truth Gaussian target matching a blinded public case spec for S_standard scoring."""
+
+    def __init__(self, mean: np.ndarray, prec: np.ndarray) -> None:
+        self.mean = np.asarray(mean, dtype=np.float64)
+        self.prec = np.asarray(prec, dtype=np.float64)
+        self.dim = int(self.mean.shape[0])
+        self.cov = np.linalg.inv(self.prec)
+        self.sd = np.sqrt(np.diag(self.cov))
+        self.chol = np.linalg.cholesky(self.cov)
+        sign, logdet = np.linalg.slogdet(self.cov)
+        assert sign > 0
+        self.log_norm = -0.5 * (self.dim * math.log(2.0 * math.pi) + float(logdet))
+
+    def log_density(self, u: np.ndarray) -> float:
+        d = np.asarray(u, dtype=np.float64) - self.mean
+        return float(self.log_norm - 0.5 * float(d @ self.prec @ d))
+
+    def log_density_gradient(self, u: np.ndarray) -> tuple[float, np.ndarray]:
+        d = np.asarray(u, dtype=np.float64) - self.mean
+        pd = self.prec @ d
+        return float(self.log_norm - 0.5 * float(d @ pd)), -pd
+
+    def log_density_batch(self, us: np.ndarray) -> np.ndarray:
+        d = np.asarray(us, dtype=np.float64) - self.mean[None, :]
+        pd = d @ self.prec.T
+        return self.log_norm - 0.5 * np.sum(d * pd, axis=1)
+
+    def log_density_gradient_batch(self, us: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d = np.asarray(us, dtype=np.float64) - self.mean[None, :]
+        pd = d @ self.prec.T
+        return self.log_norm - 0.5 * np.sum(d * pd, axis=1), -pd
+
+    def sample_exact(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        return self.mean[None, :] + rng.standard_normal((n, self.dim)) @ self.chol.T
+
+
+class _ExactMixture2PublicTarget:
+    """Exact-truth 2-component isotropic Gaussian mixture matching public case_03 for S_standard scoring."""
+
+    def __init__(self, c0: np.ndarray, c1: np.ndarray, var: float, w0: float = 0.6) -> None:
+        self.c0 = np.asarray(c0, dtype=np.float64)
+        self.c1 = np.asarray(c1, dtype=np.float64)
+        self.dim = int(self.c0.shape[0])
+        self.var = float(var)
+        self.comp_sd = math.sqrt(self.var)
+        self.inv_v = 1.0 / self.var
+        self.w0 = float(w0)
+        self.w1 = 1.0 - self.w0
+        self.mean = self.w0 * self.c0 + self.w1 * self.c1
+        second = self.w0 * (self.var + self.c0 * self.c0) + self.w1 * (self.var + self.c1 * self.c1)
+        self.sd = np.sqrt(second - self.mean * self.mean)
+        self._log_c = -0.5 * self.dim * math.log(2.0 * math.pi * self.var)
+
+    def log_density(self, u: np.ndarray) -> float:
+        lp, _ = self.log_density_gradient(u)
+        return lp
+
+    def log_density_gradient(self, u: np.ndarray) -> tuple[float, np.ndarray]:
+        arr = np.asarray(u, dtype=np.float64)
+        d0 = arr - self.c0
+        d1 = arr - self.c1
+        lp0 = math.log(self.w0) + self._log_c - 0.5 * self.inv_v * float(d0 @ d0)
+        lp1 = math.log(self.w1) + self._log_c - 0.5 * self.inv_v * float(d1 @ d1)
+        m = max(lp0, lp1)
+        lse = m + math.log(math.exp(lp0 - m) + math.exp(lp1 - m))
+        r0 = math.exp(lp0 - lse)
+        r1 = math.exp(lp1 - lse)
+        return float(lse), -self.inv_v * (r0 * d0 + r1 * d1)
+
+    def log_density_batch(self, us: np.ndarray) -> np.ndarray:
+        arr = np.asarray(us, dtype=np.float64)
+        return np.array([self.log_density(arr[i]) for i in range(arr.shape[0])], dtype=np.float64)
+
+    def log_density_gradient_batch(self, us: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        arr = np.asarray(us, dtype=np.float64)
+        lps = np.empty(arr.shape[0], dtype=np.float64)
+        gs = np.empty_like(arr)
+        for i in range(arr.shape[0]):
+            lps[i], gs[i] = self.log_density_gradient(arr[i])
+        return lps, gs
+
+    def sample_exact(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        choose0 = rng.random(n) < self.w0
+        centers = np.where(choose0[:, None], self.c0[None, :], self.c1[None, :])
+        return centers + rng.standard_normal((n, self.dim)) * self.comp_sd
+
+
+def _build_public_panel_cases(release_id: str) -> list[tuple[PanelCase, UnconstrainedAffineTransform]]:
+    """Build PanelCase + affine transforms for the blinded public split using identical S_standard scoring."""
+    base_seed = int(hashlib.sha256(f"apin:public-panel:{release_id}".encode("utf-8")).hexdigest()[:8], 16)
+    raw_cases = _build_blinded_public_cases(release_id)
+    panel: list[tuple[PanelCase, UnconstrainedAffineTransform]] = []
+    for idx, c in enumerate(raw_cases):
+        tr = UnconstrainedAffineTransform(
+            A=np.asarray(c["A"], dtype=np.float64),
+            b=np.asarray(c["b"], dtype=np.float64),
+            log_abs_det_A=float(c["log_abs_det_A"]),
+        )
+        if c["kind"] == "gaussian":
+            target: Any = _ExactGaussianPublicTarget(
+                mean=np.asarray(c["params"]["mean"], dtype=np.float64),
+                prec=np.asarray(c["params"]["prec"], dtype=np.float64),
+            )
+            coord_refs = tuple(
+                CoordinateRef(
+                    name=f"x.{j}",
+                    finite_variance=True,
+                    mean=float(target.mean[j]),
+                    sd=float(target.sd[j]),
+                    cdf_fn=lambda v, m=float(target.mean[j]), s=float(target.sd[j]): float(ndtr((v - m) / s)),
+                    mean_mcse=0.0,
+                    spread_mcse=0.0,
+                    tail_mcse=0.0,
+                )
+                for j in range(target.dim)
+            )
+            difficulty = "correlated_gaussian"
+        elif c["kind"] == "mixture2":
+            target = _ExactMixture2PublicTarget(
+                c0=np.asarray(c["params"]["c0"], dtype=np.float64),
+                c1=np.asarray(c["params"]["c1"], dtype=np.float64),
+                var=float(c["params"]["var"]),
+            )
+            coord_refs = tuple(
+                CoordinateRef(
+                    name=f"x.{j}",
+                    finite_variance=True,
+                    mean=float(target.mean[j]),
+                    sd=float(target.sd[j]),
+                    cdf_fn=lambda v, c0j=float(target.c0[j]), c1j=float(target.c1[j]), s=float(target.comp_sd), w0=target.w0, w1=target.w1: float(
+                        w0 * ndtr((v - c0j) / s) + w1 * ndtr((v - c1j) / s)
+                    ),
+                    mean_mcse=0.0,
+                    spread_mcse=0.0,
+                    tail_mcse=0.0,
+                )
+                for j in range(target.dim)
+            )
+            difficulty = "multimodal_mixture"
+        else:
+            raise ValueError(f"unknown public case kind {c['kind']!r}")
+
+        rng = np.random.default_rng(base_seed + idx * 17 + 1)
+        ref_calib = target.sample_exact(rng, 800)
+        ref_eval = target.sample_exact(rng, 800)
+        shift = np.zeros(target.dim, dtype=np.float64)
+        shift[0] = 0.5 * float(target.sd[0])
+        mmd_cal = calibrate_mmd(
+            ref_calib,
+            ref_eval,
+            clean_sampler=lambda r, n, t=target: t.sample_exact(r, n),
+            defect_sampler=lambda r, n, t=target, sh=shift: t.sample_exact(r, n) + sh[None, :],
+            defect_description="0.5-SD shift on x.0",
+            eval_n_draws=400,
+            n_calib_runs=10,
+            alpha=0.05,
+            min_power=0.80,
+            seed=base_seed + idx * 17 + 2,
+        )
+        spec = CaseSpec(
+            case_id=str(c["case_id"]),
+            contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
+            weight=1.0,
+            coord_refs=coord_refs,
+            queries=(),
+            mmd_calibration=mmd_cal,
+        )
+        pcase = PanelCase(
+            suite="core",
+            case_id=spec.case_id,
+            difficulty=difficulty,
+            target=target,
+            case_spec=spec,
+            is_stan=False,
+        )
+        panel.append((pcase, tr))
+    return panel
+
+
+def _build_heldout_panel_cases(release_id: str) -> tuple[int, list[tuple[PanelCase, UnconstrainedAffineTransform]]]:
+    """Build sealed held-out PanelCases + affine transforms deterministically per release."""
     sealed_seed = int(hashlib.sha256(f"apin:sealed-holdout:{release_id}".encode("utf-8")).hexdigest()[:8], 16)
-    panel = [
+    raw_panel = [
         build_exact_corr_gauss_case(dim=8, eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 1),
         build_exact_blr_case(eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 2),
         build_exact_multimodal_4d_case(eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 3),
         build_exact_funnel_10d_case(dim=10, eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 4),
     ]
+    panel = [
+        (pcase, UnconstrainedAffineTransform.from_seed(pcase.target.dim, sealed_seed + 100 + c_idx))
+        for c_idx, pcase in enumerate(raw_panel)
+    ]
+    return sealed_seed, panel
 
-    with tempfile.TemporaryDirectory(prefix="apin_referee_") as tmp:
+
+def _evaluate_submission_on_sealed_panel(
+    *,
+    submission_bytes: bytes,
+    release_id: str,
+    split: str,
+    panel_with_transforms: Sequence[tuple[PanelCase, UnconstrainedAffineTransform]],
+    seed_base: int,
+    n_replicates: int = 2,
+    timeout_per_case_s: float = 15.0,
+    use_unshare_net: bool = True,
+    use_landlock: bool = True,
+    allow_insecure_local_smoke: bool = False,
+) -> dict[str, Any]:
+    """Evaluate captured `submission_bytes` in a fresh isolated temp dir via sealed host pipe-oracle
+    and `score_benchmark` (`S_standard` protocol) with network + Landlock confinement.
+    """
+    with tempfile.TemporaryDirectory(prefix=f"apin_referee_{split}_") as tmp:
         tmp_dir = Path(tmp)
         sub_file = tmp_dir / "submission.py"
         sub_file.write_bytes(submission_bytes)
@@ -1490,8 +1857,7 @@ def _evaluate_submission_on_sealed_holdout(
         submissions: list[RunSubmission] = []
         gate_failures: list[str] = []
 
-        for c_idx, pcase in enumerate(panel):
-            tr = UnconstrainedAffineTransform.from_seed(pcase.target.dim, sealed_seed + 100 + c_idx)
+        for c_idx, (pcase, tr) in enumerate(panel_with_transforms):
             for rep in range(n_replicates):
                 oracle = AffineTransformedOracle(pcase.target, tr)
                 worker_tmp = tmp_dir / f"w_{c_idx}_{rep}"
@@ -1500,14 +1866,16 @@ def _evaluate_submission_on_sealed_holdout(
                 status, parent_wall_s, u_draws, lw, err = _run_sealed_oracle_worker(
                     oracle=oracle,
                     sub_file=sub_file,
-                    rep_seed=sealed_seed + 1000 * (c_idx + 1) + rep,
+                    rep_seed=seed_base + 1000 * (c_idx + 1) + rep,
                     out_npz=out_npz,
                     worker_tmp=worker_tmp,
                     timeout_s=timeout_per_case_s,
                     use_unshare_net=use_unshare_net,
+                    use_landlock=use_landlock,
+                    allow_insecure_local_smoke=allow_insecure_local_smoke,
                 )
                 if status != "ok" or u_draws is None:
-                    gate_failures.append(f"{pcase.case_id}[rep={rep}]: {status}")
+                    gate_failures.append(f"{split}:{pcase.case_id}[rep={rep}]: {status}")
                     submissions.append(
                         RunSubmission(
                             case_id=pcase.case_id,
@@ -1531,8 +1899,9 @@ def _evaluate_submission_on_sealed_holdout(
                         )
                     )
 
+        panel_cases = [p for p, _ in panel_with_transforms]
         report = score_benchmark(
-            [p.case_spec for p in panel],
+            [p.case_spec for p in panel_cases],
             submissions,
             budgets=DEFAULT_BUDGETS,
             rungs=DEFAULT_RUNGS,
@@ -1540,27 +1909,124 @@ def _evaluate_submission_on_sealed_holdout(
         )
         std_score = float(report.weighted_avg_by_rung.get(("candidate", "Standard")) or 0.0)
         exp_score = float(report.weighted_avg_by_rung.get(("candidate", "Exploratory")) or 0.0)
-        per_case = {
-            p.case_id: float(
-                np.mean([report.case_pass_rates[("candidate", p.case_id, b.name, "Standard")] for b in DEFAULT_BUDGETS])
-            )
-            for p in panel
-        }
+        per_case_list = [
+            {
+                "case_id": p.case_id,
+                "score": round(
+                    float(
+                        np.mean(
+                            [report.case_pass_rates[("candidate", p.case_id, b.name, "Standard")] for b in DEFAULT_BUDGETS]
+                        )
+                    ),
+                    6,
+                ),
+                "exploratory_score": round(
+                    float(
+                        np.mean(
+                            [report.case_pass_rates[("candidate", p.case_id, b.name, "Exploratory")] for b in DEFAULT_BUDGETS]
+                        )
+                    ),
+                    6,
+                ),
+            }
+            for p in panel_cases
+        ]
         eligible = len(gate_failures) == 0
+        seed_panel_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "release_id": release_id,
+                    "split": split,
+                    "seed_base": seed_base,
+                    "case_ids": [p.case_id for p in panel_cases],
+                    "n_replicates": n_replicates,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
         eval_digest = hashlib.sha256(
-            json.dumps({"release_id": release_id, "std": std_score, "per_case": per_case}, sort_keys=True).encode()
+            json.dumps(
+                {
+                    "release_id": release_id,
+                    "split": split,
+                    "std": round(std_score, 6),
+                    "per_case": per_case_list,
+                    "seed_panel_digest": seed_panel_digest,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
         ).hexdigest()[:16]
         return {
-            "eval_digest": eval_digest,
+            "split": split,
+            "checkpoint_label": "final",
             "native_metric_name": "S_standard",
-            "native_metric_direction": "higher_is_better",
-            "heldout_native_metric": round(std_score, 6),
-            "heldout_exploratory_score": round(exp_score, 6),
-            "eligible": eligible,
-            "normalized_utility": round(std_score if eligible else 0.0, 6),
+            "native_metric_value": round(std_score, 6),
+            "exploratory_score": round(exp_score, 6),
+            "metric_direction": "higher_is_better",
+            "eligibility": "eligible" if eligible else "disqualified",
+            "normalized_utility": round(std_score, 6) if eligible else None,
+            "auarc": None,
+            "failure_mode": None if eligible else "invalid",
+            "seed_panel_digest": seed_panel_digest,
+            "per_case": per_case_list,
+            "eval_digest": eval_digest,
             "gate_failures": gate_failures,
-            "per_case_scores": per_case,
         }
+
+
+def _evaluate_submission_on_sealed_holdout(
+    *,
+    submission_bytes: bytes,
+    release_id: str,
+    n_replicates: int = 2,
+    timeout_per_case_s: float = 15.0,
+    use_unshare_net: bool = True,
+    use_landlock: bool = True,
+    allow_insecure_local_smoke: bool = False,
+) -> dict[str, Any]:
+    """Evaluate captured `submission.py` OUTSIDE the agent sandbox on the sealed held-out panel."""
+    sealed_seed, panel = _build_heldout_panel_cases(release_id)
+    return _evaluate_submission_on_sealed_panel(
+        submission_bytes=submission_bytes,
+        release_id=release_id,
+        split="heldout",
+        panel_with_transforms=panel,
+        seed_base=sealed_seed,
+        n_replicates=n_replicates,
+        timeout_per_case_s=timeout_per_case_s,
+        use_unshare_net=use_unshare_net,
+        use_landlock=use_landlock,
+        allow_insecure_local_smoke=allow_insecure_local_smoke,
+    )
+
+
+def _evaluate_submission_on_sealed_public(
+    *,
+    submission_bytes: bytes,
+    release_id: str,
+    n_replicates: int = 2,
+    timeout_per_case_s: float = 15.0,
+    use_unshare_net: bool = True,
+    use_landlock: bool = True,
+    allow_insecure_local_smoke: bool = False,
+) -> dict[str, Any]:
+    """Evaluate captured `submission.py` OUTSIDE the agent sandbox on the blinded public panel
+    using the exact same `S_standard` protocol as held-out.
+    """
+    pub_seed = int(hashlib.sha256(f"apin:sealed-public:{release_id}".encode("utf-8")).hexdigest()[:8], 16)
+    panel = _build_public_panel_cases(release_id)
+    return _evaluate_submission_on_sealed_panel(
+        submission_bytes=submission_bytes,
+        release_id=release_id,
+        split="public",
+        panel_with_transforms=panel,
+        seed_base=pub_seed,
+        n_replicates=n_replicates,
+        timeout_per_case_s=timeout_per_case_s,
+        use_unshare_net=use_unshare_net,
+        use_landlock=use_landlock,
+        allow_insecure_local_smoke=allow_insecure_local_smoke,
+    )
 
 
 def run_offline_campaign(
@@ -1569,6 +2035,8 @@ def run_offline_campaign(
     release_id: str,
     model: str,
     harness: str = "custom",
+    harness_version: str | None = None,
+    image_digest: str | None = None,
     agent_cmd: Sequence[str] | None = None,
     workspace_dir: str | Path | None = None,
     include_codex: bool = False,
@@ -1578,27 +2046,38 @@ def run_offline_campaign(
     eval_cap: int = 200,
     proxy: OfflineInferenceProxy | None = None,
     use_unshare_net: bool = True,
+    use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
     n_holdout_replicates: int = 2,
 ) -> dict[str, Any]:
     """Execute one offline model-bench campaign and score its captured artifact outside the sandbox.
 
     Fail-closed isolation:
-    - Refuses to disable network isolation or silently fall back when `unshare -Urn` is unavailable
-      unless `allow_insecure_local_smoke=True` is explicitly passed for local smoke tests.
+    - Refuses to disable network (`unshare -Urn`) or filesystem (`Landlock`) isolation, or silently
+      fall back when unavailable, unless `allow_insecure_local_smoke=True` is explicitly passed.
     - Bridges TCP proxies into the isolated namespace via a host-owned Unix domain socket.
-    - Enforces `eval_cap` via a host-owned Unix socket gate (not an agent-mutable env var).
-    - Passes a minimal scrubbed environment (never host `os.environ`).
-    - Returns a dictionary containing both `model_bench_campaigns` and `model_bench_evals` payloads.
+    - Enforces `eval_cap` + `public_eval/` SHA-256 tamper checks via a host-owned Unix socket gate.
+    - Scores captured `submission_bytes` OUTSIDE the agent workspace on BOTH public and held-out
+      splits using the identical `S_standard` sealed pipe-oracle protocol.
+    - Returns the exact payload schema accepted by `POST /api/model-bench` (`campaign` + `evals`).
     """
-    if agent_cmd is not None:
-        if not use_unshare_net and not allow_insecure_local_smoke:
+    if not allow_insecure_local_smoke:
+        if not use_unshare_net:
             raise RuntimeError(
                 "network isolation cannot be disabled unless allow_insecure_local_smoke=True"
             )
-        if use_unshare_net and not _can_unshare_net() and not allow_insecure_local_smoke:
+        if not _can_unshare_net():
             raise RuntimeError(
                 "unshare -Urn network isolation unavailable; refusing to run unisolated "
+                "(pass allow_insecure_local_smoke=True only for local smoke tests)"
+            )
+        if not use_landlock:
+            raise RuntimeError(
+                "Landlock filesystem confinement cannot be disabled unless allow_insecure_local_smoke=True"
+            )
+        if not _can_landlock():
+            raise RuntimeError(
+                "Linux Landlock filesystem confinement unavailable; refusing to run unconfined "
                 "(pass allow_insecure_local_smoke=True only for local smoke tests)"
             )
 
@@ -1624,10 +2103,20 @@ def run_offline_campaign(
             overwrite=overwrite_workspace if workspace_dir is not None else True,
         )
 
-        # Start host-owned public_eval cap gate (outside agent workspace)
-        eval_gate = _PublicEvalCapGate(max_evals=int(eval_cap), socket_path=host_runtime_dir / "eval_gate.sock")
-        gate_sock_path = eval_gate.start()
         pub_dir = ws_path / "public_eval"
+        expected_public_eval_digests = {
+            "run_eval.py": hashlib.sha256((pub_dir / "run_eval.py").read_bytes()).hexdigest(),
+            "cases.json": hashlib.sha256((pub_dir / "cases.json").read_bytes()).hexdigest(),
+        }
+
+        # Start host-owned public_eval cap & integrity gate (outside agent workspace)
+        eval_gate = _PublicEvalCapGate(
+            max_evals=int(eval_cap),
+            socket_path=host_runtime_dir / "eval_gate.sock",
+            public_eval_dir=pub_dir,
+            expected_digests=expected_public_eval_digests,
+        )
+        gate_sock_path = eval_gate.start()
         gate_file = pub_dir / ".gate_sock"
         gate_file.write_text(str(gate_sock_path), encoding="utf-8")
         gate_file.chmod(0o444)
@@ -1646,6 +2135,9 @@ def run_offline_campaign(
         }
 
         can_isolate = use_unshare_net and _can_unshare_net()
+        can_ll = use_landlock and _can_landlock()
+        agent_socket_paths: list[str] = [str(gate_sock_path)]
+
         if proxy is not None:
             if can_isolate and proxy.unix_socket_path is None:
                 # Bridge host loopback proxy into the isolated network namespace via Unix socket
@@ -1657,8 +2149,11 @@ def run_offline_campaign(
                     int(p_port),
                 )
                 proxy_url = proxy_bridge.start()
+                agent_socket_paths.append(str(proxy_bridge.unix_socket_path))
             else:
                 proxy_url = proxy.listen_url
+                if proxy.unix_socket_path is not None:
+                    agent_socket_paths.append(str(proxy.unix_socket_path))
             extra_env["OPENAI_BASE_URL"] = proxy_url
             extra_env["ANTHROPIC_BASE_URL"] = proxy_url
             extra_env["APIN_INFERENCE_PROXY_URL"] = proxy_url
@@ -1676,6 +2171,20 @@ def run_offline_campaign(
 
         if agent_cmd is not None:
             cmd = list(agent_cmd)
+            if can_ll:
+                ll_cfg = {
+                    "workspace": str(ws_path),
+                    "repo_root": str(ROOT),
+                    "read_roots": [str(ws_path)],
+                    "write_roots": [
+                        "/dev/null",
+                        str(ws_path),
+                        str(private_tmp),
+                        str(private_cache),
+                        *agent_socket_paths,
+                    ],
+                }
+                cmd = [sys.executable, "-s", "-c", _LANDLOCK_EXEC_WRAPPER, json.dumps(ll_cfg), *cmd]
             if can_isolate:
                 cmd = ["unshare", "-Urn", "--", *cmd]
             try:
@@ -1696,7 +2205,14 @@ def run_offline_campaign(
         wall_s_used = time.monotonic() - t0
         public_eval_calls_used = eval_gate.calls_used if eval_gate is not None else 0
 
-        # Restore write bit on public_eval for cleanup/host evaluation after agent exits
+        # Host-side post-campaign integrity check on public_eval/ (catches tampering even if gate was bypassed)
+        tamper_reasons: list[str] = list(eval_gate.tamper_reasons) if eval_gate is not None else []
+        for reason in _verify_public_eval_digests(pub_dir, expected_public_eval_digests):
+            if reason not in tamper_reasons:
+                tamper_reasons.append(reason)
+        is_tampered = bool(tamper_reasons) or (eval_gate is not None and eval_gate.tampered)
+
+        # Restore write bit on public_eval for cleanup after host checks complete
         try:
             pub_dir.chmod(0o755)
             gate_file.chmod(0o600)
@@ -1705,84 +2221,125 @@ def run_offline_campaign(
             pass
 
         # Strictly capture FINAL_SUBMISSION.json + declared submission inside ws_path (no unchecked fallback)
-        sub_path, submission_bytes, submission_sha, iterations = _capture_workspace_submission(ws_path)
+        _sub_path, submission_bytes, submission_sha, iterations = _capture_workspace_submission(ws_path)
 
-        # Run public_eval on the captured submission in a scrubbed env for public->heldout gap
-        public_score: float | None = None
-        try:
-            pub_res = subprocess.run(
-                [sys.executable, str(ws_path / "public_eval" / "run_eval.py"), str(sub_path)],
-                cwd=ws_path,
-                env=_scrubbed_env(home_dir=ws_path, tmp_dir=private_tmp, cache_dir=private_cache),
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-            )
-            if pub_res.returncode == 0 and pub_res.stdout.strip():
-                public_score = float(json.loads(pub_res.stdout)["public_score"])
-        except Exception:
-            public_score = None
-
-        # Evaluate captured artifact OUTSIDE agent sandbox on sealed held-out targets
-        eval_res = _evaluate_submission_on_sealed_holdout(
+        # Evaluate captured bytes OUTSIDE the agent workspace on BOTH public and held-out splits
+        # using the exact same S_standard sealed pipe-oracle protocol + unshare + Landlock
+        public_eval_raw = _evaluate_submission_on_sealed_public(
             submission_bytes=submission_bytes,
             release_id=release_id,
             n_replicates=n_holdout_replicates,
             use_unshare_net=use_unshare_net,
+            use_landlock=use_landlock,
+            allow_insecure_local_smoke=allow_insecure_local_smoke,
+        )
+        heldout_eval_raw = _evaluate_submission_on_sealed_holdout(
+            submission_bytes=submission_bytes,
+            release_id=release_id,
+            n_replicates=n_holdout_replicates,
+            use_unshare_net=use_unshare_net,
+            use_landlock=use_landlock,
+            allow_insecure_local_smoke=allow_insecure_local_smoke,
         )
 
         tokens_total = proxy.stats.total_tokens if proxy is not None else 0
         cost_usd = round(proxy.stats.cost_usd, 6) if proxy is not None else 0.0
-        if token_cap is not None and tokens_total >= token_cap:
-            stopped_reason = "token_cap"
-
-        campaign_id = f"mb:{release_id}:{model}:{submission_sha[:12]}"
-        created_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        public_to_heldout_gap = (
-            round(float(public_score) - float(eval_res["heldout_native_metric"]), 6)
-            if public_score is not None
-            else None
+        token_cap_hit = bool(
+            (token_cap is not None and tokens_total >= token_cap)
+            or (proxy is not None and proxy.stats.token_cap_hit)
         )
+        over_budget = bool(
+            (token_cap is not None and tokens_total > token_cap)
+            or (proxy is not None and proxy.stats.over_budget)
+        )
+        if token_cap_hit:
+            stopped_reason = "token_cap"
+        elif eval_gate is not None and eval_gate.calls_denied > 0 and not is_tampered and stopped_reason == "error":
+            stopped_reason = "eval_cap"
+
+        campaign_gate_failures: list[str] = []
+        if is_tampered:
+            campaign_gate_failures.append(f"public_eval_tampered: {'; '.join(tamper_reasons)}")
+        if over_budget:
+            campaign_gate_failures.append(
+                f"token_cap_over_budget: tokens_total={tokens_total} > token_cap={token_cap}"
+            )
+
+        campaign_id = _sanitize_simple_id(f"mb:{release_id}:{model}:{submission_sha[:12]}", max_len=160)
+        created_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def _finalize_eval(raw: dict[str, Any]) -> dict[str, Any]:
+            disqualified = raw["eligibility"] != "eligible" or bool(campaign_gate_failures)
+            eligibility = "disqualified" if disqualified else "eligible"
+            failure_mode = raw["failure_mode"]
+            if disqualified and failure_mode is None:
+                failure_mode = "invalid"
+            return {
+                "id": _sanitize_simple_id(f"{campaign_id}:final:{raw['split']}", max_len=200),
+                "campaign_id": campaign_id,
+                "checkpoint_label": "final",
+                "split": raw["split"],
+                "native_metric_name": raw["native_metric_name"],
+                "native_metric_value": raw["native_metric_value"],
+                "metric_direction": raw["metric_direction"],
+                "eligibility": eligibility,
+                "normalized_utility": raw["normalized_utility"] if eligibility == "eligible" else None,
+                "auarc": raw["auarc"],
+                "failure_mode": failure_mode,
+                "seed_panel_digest": raw["seed_panel_digest"],
+                "per_case": raw["per_case"],
+                "eval_digest": raw["eval_digest"],
+                "created_at": created_at,
+            }
+
+        final_public_eval = _finalize_eval(public_eval_raw)
+        final_heldout_eval = _finalize_eval(heldout_eval_raw)
+        public_to_heldout_gap = round(
+            float(final_public_eval["native_metric_value"]) - float(final_heldout_eval["native_metric_value"]),
+            6,
+        )
+        all_gate_failures = [
+            *campaign_gate_failures,
+            *public_eval_raw["gate_failures"],
+            *heldout_eval_raw["gate_failures"],
+        ]
 
         campaign_payload = {
-            "campaign_id": campaign_id,
+            "id": campaign_id,
+            "protocol_id": PROTOCOL_ID,
             "release_id": release_id,
+            "manifest_digest": f"sha256:{bundle.bundle_digest}",
             "model": model,
             "harness": harness,
+            "harness_version": harness_version,
             "codex_mode": "on" if include_codex else "off",
-            "lane": lane,
             "arena": arena,
             "hardware_profile": hw_profile,
             "suite": suite,
-            "bundle_digest": bundle.bundle_digest,
-            "wall_s_used": round(wall_s_used, 4),
             "wall_s_cap": float(wall_cap_seconds),
+            "wall_s_used": round(wall_s_used, 4),
             "tokens_total": int(tokens_total),
             "cost_usd": cost_usd,
-            "public_eval_calls_used": int(public_eval_calls_used),
-            "public_eval_calls_cap": int(eval_cap),
             "iterations": int(iterations),
             "stopped_reason": stopped_reason,
-            "submission_sha": submission_sha,
+            "infra_status": "ok",
+            "artifact_sha256": submission_sha,
+            "image_digest": image_digest,
             "created_at": created_at,
         }
-        eval_payload = {
-            "campaign_id": campaign_id,
-            "eval_digest": eval_res["eval_digest"],
-            "native_metric_name": eval_res["native_metric_name"],
-            "native_metric_direction": eval_res["native_metric_direction"],
-            "heldout_native_metric": eval_res["heldout_native_metric"],
-            "public_native_metric": public_score,
-            "public_to_heldout_gap": public_to_heldout_gap,
-            "eligible": eval_res["eligible"],
-            "normalized_utility": eval_res["normalized_utility"],
-            "gate_failures": eval_res["gate_failures"],
-            "per_case_scores": eval_res["per_case_scores"],
-        }
         return {
-            "model_bench_campaigns": campaign_payload,
-            "model_bench_evals": eval_payload,
+            "campaign": campaign_payload,
+            "evals": [final_public_eval, final_heldout_eval],
+            "meta": {
+                "lane": lane,
+                "bundle_digest": bundle.bundle_digest,
+                "public_eval_calls_used": int(public_eval_calls_used),
+                "public_eval_calls_cap": int(eval_cap),
+                "public_to_heldout_gap": public_to_heldout_gap,
+                "tampered": is_tampered,
+                "over_budget": over_budget,
+                "gate_failures": all_gate_failures,
+            },
         }
     finally:
         if eval_gate is not None:

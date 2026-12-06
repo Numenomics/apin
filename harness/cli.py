@@ -323,7 +323,32 @@ def _main(argv: list[str] | None = None) -> int:
     mb.add_argument("--token-cap", type=int, default=None, help="optional hard token cap")
     mb.add_argument("--eval-cap", type=int, default=200, help="public_eval invocation cap (default: 200)")
     mb.add_argument("--replicates", type=int, default=2, help="held-out referee replicates per case (default: 2)")
-    mb.add_argument("--agent-cmd", nargs="+", default=None, help="optional command to launch the offline agent inside workspace")
+    mb.add_argument(
+        "--agent-cmd",
+        nargs=argparse.REMAINDER,
+        default=None,
+        help="command to launch the offline agent inside workspace (consumes remaining args; place last)",
+    )
+    mb.add_argument(
+        "--smoke-starter",
+        action="store_true",
+        help="explicitly evaluate the starter submission without launching an agent (smoke test only)",
+    )
+    mb.add_argument(
+        "--upstream-url",
+        default=None,
+        help="optional upstream model API base URL fronted by OfflineInferenceProxy pinned to --model",
+    )
+    mb.add_argument(
+        "--api-key-env",
+        default=None,
+        help="environment variable name holding the upstream API key (sent as Authorization: Bearer <key>)",
+    )
+    mb.add_argument(
+        "--allow-insecure-local-smoke",
+        action="store_true",
+        help="allow running without unshare/Landlock isolation for local smoke tests only",
+    )
     mb.add_argument("--out-json", type=Path, default=None, help="optional path to write campaign + eval JSON payload")
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -470,18 +495,61 @@ def _main(argv: list[str] | None = None) -> int:
     if a.cmd == "model-bench":
         from . import model_bench
 
-        res = model_bench.run_offline_campaign(
-            lane=a.lane,
-            release_id=a.release,
-            model=a.model,
-            harness=a.harness,
-            agent_cmd=a.agent_cmd,
-            include_codex=(a.codex == "on"),
-            wall_cap_seconds=a.wall_cap,
-            token_cap=a.token_cap,
-            eval_cap=a.eval_cap,
-            n_holdout_replicates=a.replicates,
-        )
+        agent_cmd = list(a.agent_cmd) if a.agent_cmd else None
+        if agent_cmd and agent_cmd[0] == "--":
+            agent_cmd = agent_cmd[1:] or None
+
+        if not agent_cmd and not a.smoke_starter:
+            print(
+                "error: --agent-cmd is required for `apin model-bench` "
+                "(pass --smoke-starter explicitly to evaluate the starter baseline without an agent)",
+                file=sys.stderr,
+            )
+            return 2
+        if agent_cmd and a.smoke_starter:
+            print(
+                "error: --agent-cmd and --smoke-starter are mutually exclusive",
+                file=sys.stderr,
+            )
+            return 2
+
+        proxy: model_bench.OfflineInferenceProxy | None = None
+        if a.upstream_url:
+            api_key_header: tuple[str, str] | None = None
+            if a.api_key_env:
+                api_key = os.environ.get(a.api_key_env)
+                if not api_key:
+                    print(
+                        f"error: --api-key-env variable {a.api_key_env!r} is not set or empty",
+                        file=sys.stderr,
+                    )
+                    return 2
+                api_key_header = ("Authorization", f"Bearer {api_key}")
+            proxy = model_bench.OfflineInferenceProxy(
+                upstream_url=a.upstream_url,
+                pinned_model_id=a.model,
+                api_key_header=api_key_header,
+                max_tokens=a.token_cap,
+            )
+            proxy.start()
+        try:
+            res = model_bench.run_offline_campaign(
+                lane=a.lane,
+                release_id=a.release,
+                model=a.model,
+                harness=a.harness,
+                agent_cmd=agent_cmd,
+                include_codex=(a.codex == "on"),
+                wall_cap_seconds=a.wall_cap,
+                token_cap=a.token_cap,
+                eval_cap=a.eval_cap,
+                proxy=proxy,
+                allow_insecure_local_smoke=a.allow_insecure_local_smoke,
+                n_holdout_replicates=a.replicates,
+            )
+        finally:
+            if proxy is not None:
+                proxy.stop()
         if a.out_json is not None:
             a.out_json.parent.mkdir(parents=True, exist_ok=True)
             a.out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")

@@ -20,7 +20,8 @@
     `Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, and work on the apin ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
 
   const SUITE_DESC = {
-    "posterior/core": "Shipped Stan core models (eight_schools_noncentered, blr) with BridgeStan / stanli / walnutpie reference baselines.",
+    "posterior/core": "Exact-truth core posterior panel (exact_corr_gauss_8d, exact_blr_5d) with nutpie, walnutpie, and compiled Rust baselines.",
+    "posterior/stan_core": "5-model shipped Stan core panel (blr, eight_schools_noncentered, gp_regr, garch11, low_dim_gauss_mix) with CmdStan and stanli NUTS baselines.",
     "posterior/frontier": "Exact-truth multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal funnel targets with calibrated asinh-MMD.",
     "posterior/gpu": "White-box 64D JAX/GPU targets on ephemeral Colab T4 with cold-cache compilation timing and FP64 parity checks.",
     "evidence/core": "Exact normalized log Z across Gaussian, bimodal mixture, and heavy-tailed Student-t targets with mandatory shifted-log-Z negative control.",

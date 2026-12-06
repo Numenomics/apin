@@ -124,6 +124,18 @@ def default_read_roots(submission_path: Path) -> list[str]:
     return roots
 
 
+def landlock_abi_version() -> int | None:
+    """Return the Linux Landlock ABI version (>= 1) if supported, else None."""
+    if platform.system() != "Linux":
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        abi = int(libc.syscall(_LANDLOCK_CREATE_RULESET, ctypes.c_void_p(0), 0, _LANDLOCK_CREATE_RULESET_VERSION))
+        return abi if abi >= 1 else None
+    except Exception:
+        return None
+
+
 def install_landlock(read_roots: Iterable[str], write_roots: Iterable[str] = ("/dev/null",)) -> int:
     """Install an unprivileged Linux Landlock filesystem confinement ruleset. Returns ABI version."""
     if platform.system() != "Linux":
