@@ -744,4 +744,72 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
     assert.ok(corruptRow);
     assert.equal(corruptRow.rank, null);
   });
+
+  it("persists and returns budget_tier and continuation_turns across POST, GET list, and GET detail (S8)", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    const created = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:s8:tier-roundtrip",
+          budget_tier: "marathon",
+          continuation_turns: 7,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S_standard",
+            native_metric_value: 0.84,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.84,
+            eval_digest: "sha256:s8-held",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+
+    const detail = await reqJson(env, "GET", "/api/model-bench/mb:s8:tier-roundtrip");
+    assert.equal(detail.status, 200);
+    assert.equal(detail.json.campaign.budget_tier, "marathon");
+    assert.equal(detail.json.campaign.continuation_turns, 7);
+
+    const list = await reqJson(env, "GET", "/api/model-bench?arena=posterior");
+    assert.equal(list.status, 200);
+    const row = list.json.runs.find((r) => r.id === "mb:s8:tier-roundtrip");
+    assert.ok(row);
+    assert.equal(row.budget_tier, "marathon");
+    assert.equal(row.continuation_turns, 7);
+
+    // Defaults when omitted: budget_tier=null, continuation_turns=1
+    const defaulted = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      { campaign: sampleCampaign({ id: "mb:s8:default" }), evals: [] },
+      ADMIN
+    );
+    assert.equal(defaulted.status, 201);
+    const defDetail = await reqJson(env, "GET", "/api/model-bench/mb:s8:default");
+    assert.equal(defDetail.status, 200);
+    assert.equal(defDetail.json.campaign.budget_tier, null);
+    assert.equal(defDetail.json.campaign.continuation_turns, 1);
+
+    // Validation rejects negative / non-integer continuation_turns
+    const badTurns = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      { campaign: sampleCampaign({ id: "mb:s8:bad-turns", continuation_turns: -2 }), evals: [] },
+      ADMIN
+    );
+    assert.equal(badTurns.status, 400);
+    assert.equal(badTurns.json.field, "continuation_turns");
+  });
 });

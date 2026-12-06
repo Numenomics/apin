@@ -1638,6 +1638,7 @@ def test_long_horizon_public_eval_diagnostics_and_stress_test(tmp_path: Path) ->
         "funnel_neck_bias",
         "mode_drop",
         "tail_underdispersion",
+        "tail_overdispersion",
         "scale_mismatch",
         "slow_mixing",
         "nan_or_inf",
@@ -1882,7 +1883,451 @@ def test_long_horizon_budget_tiers_cli_and_overrides(tmp_path: Path) -> None:
     assert rc_run == 0
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload["campaign"]["wall_s_cap"] == 45.0
+    assert payload["campaign"]["budget_tier"] == "quick"
+    assert payload["campaign"]["continuation_turns"] == 0
     assert payload["meta"]["budget_tier"] == "quick"
     assert payload["meta"]["public_eval_calls_cap"] == 17
     assert payload["meta"]["max_continuation_turns"] == 2
     assert payload["meta"]["min_budget_utilization"] == pytest.approx(0.6)
+
+
+def test_sol_r1_s1_continuation_io_symlink_fifo_safe(tmp_path: Path) -> None:
+    """S1: Continuation file I/O rejects symlinks/FIFOs and atomically replaces CONTINUATION_FEEDBACK.md."""
+    import os
+    import stat
+
+    from harness.model_bench import _parse_experiments_tsv_families, _write_continuation_feedback
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("DO_NOT_TOUCH", encoding="utf-8")
+
+    # 1. Symlink at experiments.tsv -> ignored (never followed)
+    (ws / "experiments.tsv").symlink_to(outside)
+    assert _parse_experiments_tsv_families(ws) == []
+    (ws / "experiments.tsv").unlink()
+
+    # 2. FIFO at experiments.tsv -> non-blocking & rejected as non-regular file
+    os.mkfifo(ws / "experiments.tsv")
+    assert _parse_experiments_tsv_families(ws) == []
+    (ws / "experiments.tsv").unlink()
+
+    # 3. Regular experiments.tsv -> parses families and enforces 512 KiB read bound
+    big_padding = "\n".join(f"{i}\tfam_pad_{i}\t0.5" for i in range(40000))
+    (ws / "experiments.tsv").write_text(
+        "iter\tfamily\tscore\n1\tnuts_dual_avg\t0.8\n" + big_padding + "\n99999\tshould_be_truncated_family\t0.9\n",
+        encoding="utf-8",
+    )
+    fams = _parse_experiments_tsv_families(ws)
+    assert "nuts_dual_avg" in fams
+    assert "should_be_truncated_family" not in fams
+
+    # 4. Pre-existing symlink at CONTINUATION_FEEDBACK.md -> atomically replaced, outside target untouched
+    fb_path = ws / "CONTINUATION_FEEDBACK.md"
+    fb_path.symlink_to(outside)
+    _write_continuation_feedback(
+        ws,
+        turn_completed=1,
+        max_turns=3,
+        budget_tier="quick",
+        elapsed_s=10.0,
+        wall_cap_s=100.0,
+        min_budget_utilization=0.5,
+        eval_calls_used=1,
+        eval_cap=10,
+        tokens_total=100,
+        token_cap=1000,
+        best_public_score=0.5,
+        turn_public_eval=None,
+        families_tried=["nuts_dual_avg"],
+    )
+    assert outside.read_text(encoding="utf-8") == "DO_NOT_TOUCH"
+    st_fb = os.lstat(fb_path)
+    assert stat.S_ISREG(st_fb.st_mode) and not stat.S_ISLNK(st_fb.st_mode)
+    assert "Continuation Feedback" in fb_path.read_text(encoding="utf-8")
+
+    # 5. Pre-existing FIFO at CONTINUATION_FEEDBACK.md -> atomically replaced without blocking
+    fb_path.unlink()
+    os.mkfifo(fb_path)
+    _write_continuation_feedback(
+        ws,
+        turn_completed=2,
+        max_turns=3,
+        budget_tier="quick",
+        elapsed_s=20.0,
+        wall_cap_s=100.0,
+        min_budget_utilization=0.5,
+        eval_calls_used=2,
+        eval_cap=10,
+        tokens_total=200,
+        token_cap=1000,
+        best_public_score=0.6,
+        turn_public_eval=None,
+        families_tried=["nuts_dual_avg"],
+    )
+    st_fb2 = os.lstat(fb_path)
+    assert stat.S_ISREG(st_fb2.st_mode) and not stat.S_ISFIFO(st_fb2.st_mode)
+
+
+def test_sol_r1_s2_crashed_campaign_at_exact_token_cap_is_infra_miss(tmp_path: Path) -> None:
+    """S2: Nonzero exit at exact token_cap MUST yield infra_miss and NEVER score starter or recover snapshot."""
+    import http.server
+    import threading
+    import urllib.request
+
+    from harness.model_bench import OfflineInferenceProxy, run_offline_campaign
+
+    class _ExactCapUpstream(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-exact",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 30, "total_tokens": 50},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ExactCapUpstream)
+    up_port = up_srv.server_address[1]
+    up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thread.start()
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            pinned_model_id="test",
+            max_tokens=50,
+        ) as proxy:
+            # Consume exactly 50 tokens (token_cap_hit=True, over_budget=False)
+            req = urllib.request.Request(
+                f"{proxy.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "test", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+            assert proxy.stats.token_cap_hit is True
+            assert proxy.stats.over_budget is False
+
+            # Agent writes valid manifest & submission, then crashes (exit 2) at exact token_cap
+            crash_agent = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "Path('FINAL_SUBMISSION.json').write_text("
+                "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+                "sys.exit(2)\n"
+            )
+            res = run_offline_campaign(
+                lane="posterior/cpu-1/frontier",
+                release_id="r-s2-crash-cap",
+                model="s2-model",
+                agent_cmd=[sys.executable, "-c", crash_agent],
+                token_cap=50,
+                proxy=proxy,
+                n_holdout_replicates=1,
+                allow_insecure_local_smoke=True,
+                use_unshare_net=False,
+                use_landlock=False,
+            )
+            assert res["campaign"]["infra_status"] == "infra_error"
+            assert res["meta"]["best_snapshot_used"] is False
+            for ev in res["evals"]:
+                assert ev["eligibility"] == "infra_miss"
+                assert ev["native_metric_value"] is None
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
+
+
+def test_sol_r1_s3_normal_exit_malformed_manifest_not_masked_by_snapshot(tmp_path: Path) -> None:
+    """S3: Normal-exit malformed FINAL_SUBMISSION.json after turn 1 snapshot MUST produce infra_miss."""
+    from harness.model_bench import run_offline_campaign
+
+    agent_script = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        "if turn == 1:\n"
+        "    Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+        "else:\n"
+        "    Path('FINAL_SUBMISSION.json').write_text('{not valid json!!!', encoding='utf-8')\n"
+    )
+    res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s3-malformed",
+        model="s3-model",
+        agent_cmd=[sys.executable, "-c", agent_script],
+        wall_cap_seconds=120.0,
+        eval_cap=20,
+        max_continuation_turns=2,
+        min_budget_utilization=0.9,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res["campaign"]["continuation_turns"] == 2
+    assert res["campaign"]["stopped_reason"] != "wall_cap"
+    assert res["meta"]["best_snapshot_used"] is False
+    assert res["campaign"]["infra_status"] == "infra_error"
+    for ev in res["evals"]:
+        assert ev["eligibility"] == "infra_miss"
+        assert ev["native_metric_value"] is None
+
+
+def test_sol_r1_s4_turn_boundary_tamper_persists_if_file_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: Turn-boundary tamper detection cannot be erased by restoring the file before finalization."""
+    import harness.model_bench as mb
+
+    orig_verify = mb._verify_public_eval_digests
+    call_count = 0
+
+    def _flaky_tamper_then_restored(pub_dir: Path, expected: dict[str, str]) -> list[str]:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ["digest_mismatch:cases.json"]
+        return orig_verify(pub_dir, expected)
+
+    monkeypatch.setattr(mb, "_verify_public_eval_digests", _flaky_tamper_then_restored)
+
+    ok_agent = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+    )
+    res = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s4-tamper-persist",
+        model="s4-model",
+        agent_cmd=[sys.executable, "-c", ok_agent],
+        max_continuation_turns=2,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert call_count >= 2
+    assert res["meta"]["tampered"] is True
+    assert any("digest_mismatch:cases.json" in f for f in res["meta"]["gate_failures"])
+    for ev in res["evals"]:
+        assert ev["eligibility"] == "disqualified"
+        assert ev["normalized_utility"] is None
+
+
+def test_sol_r1_s5_eval_cap_stops_continuation_and_deadline_bounds_scoring(tmp_path: Path) -> None:
+    """S5: Eval exhaustion ends continuation with stopped_reason='eval_cap' and wall_cap skips scoring."""
+    from harness.model_bench import run_offline_campaign
+
+    agent_eval_cap = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+    )
+    res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s5-evalcap",
+        model="s5-model",
+        agent_cmd=[sys.executable, "-c", agent_eval_cap],
+        wall_cap_seconds=120.0,
+        eval_cap=0,
+        max_continuation_turns=3,
+        min_budget_utilization=0.9,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res["campaign"]["stopped_reason"] == "eval_cap"
+    assert res["campaign"]["continuation_turns"] == 1
+
+
+def test_sol_r1_s6_stress_targets_finite_difference_gradients_and_skew_t3_sd(tmp_path: Path) -> None:
+    """S6: All 5 stress targets match central finite differences (including funnel at v=±21) & exact skew-t3 SD."""
+    import importlib.util
+    import math
+
+    from harness.model_bench import build_bench_bundle
+
+    ws = tmp_path / "bundle_s6"
+    build_bench_bundle("posterior/cpu-1/frontier", "r-s6", ws, overwrite=True)
+    stress_path = ws / "public_eval" / "stress_test.py"
+    spec = importlib.util.spec_from_file_location("stress_test_s6", stress_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    targets = mod._build_synthetic_targets()
+    assert len(targets) == 5
+
+    rng = np.random.default_rng(42)
+    eps = 1e-6
+    for t in targets:
+        fn = t["lp_grad_fn"]
+        dim = t["dim"]
+        points = [rng.normal(0.0, 0.7, size=dim)]
+        if t["target_id"] == "stress_funnel_8d":
+            p_pos = np.array([21.0, 0.3, -0.4, 0.2, 0.5, -0.1, 0.2, -0.3], dtype=np.float64)
+            p_neg = np.array([-21.0, 0.001, -0.002, 0.001, 0.0, 0.002, -0.001, 0.001], dtype=np.float64)
+            points.extend([p_pos, p_neg])
+        for u in points:
+            _, grad = fn(u)
+            fd = np.zeros(dim, dtype=np.float64)
+            for j in range(dim):
+                du = np.zeros(dim, dtype=np.float64)
+                du[j] = eps
+                lp_p, _ = fn(u + du)
+                lp_m, _ = fn(u - du)
+                fd[j] = (lp_p - lp_m) / (2.0 * eps)
+            assert np.allclose(grad, fd, rtol=1e-4, atol=1e-5), (
+                f"FD mismatch on {t['target_id']} at u={u}: grad={grad}, fd={fd}"
+            )
+
+    # Check skew-t3 analytic mean/sd match exact formula
+    skew_t = next(t for t in targets if t["target_id"] == "stress_skew_t3_6d")
+    gammas = np.array([1.45, 0.72, 1.30, 0.80, 1.50, 0.68], dtype=np.float64)
+    m1 = 2.0 * math.sqrt(3.0) / math.pi
+    m2 = 3.0
+    exp_mean = m1 * (gammas - 1.0 / gammas)
+    exp_sd = np.sqrt(m2 * (gammas**2 + 1.0 / (gammas**2) - 1.0) - exp_mean**2)
+    assert np.allclose(skew_t["ref_mean"], exp_mean, rtol=1e-12, atol=1e-12)
+    assert np.allclose(skew_t["ref_sd"], exp_sd, rtol=1e-12, atol=1e-12)
+
+
+def test_sol_r1_s7_tail_direction_and_non_finite_json_guard(tmp_path: Path) -> None:
+    """S7: Tail diagnostics distinguish overdispersion vs underdispersion (even when pass=True) & guard overflow."""
+    import importlib.util
+    import subprocess
+
+    from harness.model_bench import build_bench_bundle
+
+    ws = tmp_path / "bundle_s7"
+    build_bench_bundle("posterior/cpu-1/frontier", "r-s7", ws, overwrite=True)
+
+    # 1. Unit check _classify_failure & _diagnose_target signed tail direction
+    run_eval_path = ws / "public_eval" / "run_eval.py"
+    spec_re = importlib.util.spec_from_file_location("run_eval_s7", run_eval_path)
+    assert spec_re is not None and spec_re.loader is not None
+    re_mod = importlib.util.module_from_spec(spec_re)
+    sys.modules[spec_re.name] = re_mod
+    spec_re.loader.exec_module(re_mod)
+
+    # Mean/SD pass (passed=True), but tails are overextended (+0.5) -> tail_overdispersion
+    assert (
+        re_mod._classify_failure(
+            kind="gaussian",
+            passed=True,
+            wall_s=0.1,
+            budget_s=0.8,
+            mean_err_z=0.02,
+            sd_rel_err=0.05,
+            spread_err=0.05,
+            q05_err_z=0.50,
+            tail_err=0.50,
+            worst_tail_signed=0.50,
+            ess_min=100.0,
+            sd_ratios=np.array([1.02]),
+        )
+        == "tail_overdispersion"
+    )
+    # Mean/SD pass (passed=True), but tails are narrow (-0.5) -> tail_underdispersion
+    assert (
+        re_mod._classify_failure(
+            kind="gaussian",
+            passed=True,
+            wall_s=0.1,
+            budget_s=0.8,
+            mean_err_z=0.02,
+            sd_rel_err=0.05,
+            spread_err=0.05,
+            q05_err_z=0.50,
+            tail_err=0.50,
+            worst_tail_signed=-0.50,
+            ess_min=100.0,
+            sd_ratios=np.array([0.98]),
+        )
+        == "tail_underdispersion"
+    )
+
+    # 2. Variance overflow (finite 1e200 draws -> squared diff overflows to inf) emits valid strict JSON with nan_or_inf
+    overflow_sub = ws / "overflow_sub.py"
+    overflow_sub.write_text(
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    z = np.full((32, oracle.dim), 1e200, dtype=np.float64)\n"
+        "    z[::2] = -1e200\n"
+        "    return z, None\n",
+        encoding="utf-8",
+    )
+
+    def _reject_nan_const(tok: str) -> None:
+        raise ValueError(f"invalid JSON constant: {tok}")
+
+    for script_name, list_key in (("run_eval.py", "cases"), ("stress_test.py", "targets")):
+        proc = subprocess.run(
+            [sys.executable, str(ws / "public_eval" / script_name), str(overflow_sub)],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout, parse_constant=_reject_nan_const)
+        assert len(parsed[list_key]) >= 1
+        for item in parsed[list_key]:
+            assert item["failure_diagnosis"] == "nan_or_inf"
+            assert item["mean_err_z"] is None
+            assert item["sd_rel_err"] is None
+
+
+def test_sol_r1_s8_seed_sql_includes_budget_tier_and_continuation_turns() -> None:
+    """S8: flywheel/seed_v3.py emits budget_tier and continuation_turns in model_bench_campaigns SQL."""
+    from flywheel.seed_v3 import generate_model_bench_seed_sql
+
+    sql = generate_model_bench_seed_sql(
+        {
+            "runs": [
+                {
+                    "id": "mb:seed:s8",
+                    "protocol_id": "apin-model-bench-v1",
+                    "release_id": "v3-arena-v1",
+                    "manifest_digest": "sha256:abc",
+                    "model": "test-model",
+                    "harness": "custom",
+                    "codex_mode": "off",
+                    "arena": "posterior",
+                    "hardware_profile": "cpu-1",
+                    "suite": "frontier",
+                    "wall_s_cap": 900.0,
+                    "wall_s_used": 120.0,
+                    "tokens_total": 1000,
+                    "iterations": 3,
+                    "budget_tier": "quick",
+                    "continuation_turns": 4,
+                    "stopped_reason": "self_declared",
+                    "infra_status": "ok",
+                    "created_at": "2026-12-06T00:00:00Z",
+                }
+            ]
+        }
+    )
+    assert "budget_tier, continuation_turns" in sql
+    assert "'quick', 4" in sql

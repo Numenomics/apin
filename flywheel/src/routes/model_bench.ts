@@ -95,6 +95,8 @@ function deserializeCampaign(row: ModelBenchCampaignRow): Record<string, unknown
     tokens_total: Number(row.tokens_total),
     cost_usd: toFiniteNumber(row.cost_usd),
     iterations: Number(row.iterations),
+    budget_tier: row.budget_tier ?? null,
+    continuation_turns: Number(row.continuation_turns ?? 1),
     stopped_reason: row.stopped_reason,
     infra_status: row.infra_status,
     artifact_sha256: row.artifact_sha256 ?? null,
@@ -207,6 +209,8 @@ export const opListModelBench: Op = async ({ env }, args) => {
         c.tokens_total AS c_tokens_total,
         c.cost_usd AS c_cost_usd,
         c.iterations AS c_iterations,
+        c.budget_tier AS c_budget_tier,
+        c.continuation_turns AS c_continuation_turns,
         c.stopped_reason AS c_stopped_reason,
         c.infra_status AS c_infra_status,
         c.artifact_sha256 AS c_artifact_sha256,
@@ -539,6 +543,29 @@ export const opPostModelBench: Op = async ({ env }, args) => {
     return out(400, { error: "invalid_field", field: "iterations", detail: "must be a non-negative integer" });
   }
 
+  const rawMeta =
+    args.meta && typeof args.meta === "object" && !Array.isArray(args.meta)
+      ? (args.meta as Record<string, unknown>)
+      : null;
+  const budgetTier = toNullableString(rawCampaign.budget_tier ?? rawMeta?.budget_tier);
+  if (budgetTier !== null && !SIMPLE_ID_RE.test(budgetTier)) {
+    return out(400, { error: "invalid_identifier", field: "budget_tier", rule: ID_RULE });
+  }
+
+  const rawContinuationTurns = rawCampaign.continuation_turns ?? rawMeta?.continuation_turns;
+  let continuationTurns = 1;
+  if (rawContinuationTurns !== undefined && rawContinuationTurns !== null && rawContinuationTurns !== "") {
+    const parsedTurns = toFiniteNumber(rawContinuationTurns);
+    if (parsedTurns === null || parsedTurns < 0 || !Number.isInteger(parsedTurns)) {
+      return out(400, {
+        error: "invalid_field",
+        field: "continuation_turns",
+        detail: "must be a non-negative integer",
+      });
+    }
+    continuationTurns = parsedTurns;
+  }
+
   const stoppedReason = toNullableString(rawCampaign.stopped_reason);
   if (!stoppedReason || !STOPPED_SET.has(stoppedReason)) {
     return out(400, { error: "invalid_stopped_reason", allowed: [...MODEL_BENCH_STOPPED_REASONS] });
@@ -696,8 +723,9 @@ export const opPostModelBench: Op = async ({ env }, args) => {
         `INSERT INTO model_bench_campaigns (
           id, protocol_id, release_id, manifest_digest, model, harness, harness_version,
           codex_mode, arena, hardware_profile, suite, wall_s_cap, wall_s_used, tokens_total,
-          cost_usd, iterations, stopped_reason, infra_status, artifact_sha256, image_digest, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          cost_usd, iterations, budget_tier, continuation_turns, stopped_reason, infra_status,
+          artifact_sha256, image_digest, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           protocol_id = excluded.protocol_id,
           release_id = excluded.release_id,
@@ -714,6 +742,8 @@ export const opPostModelBench: Op = async ({ env }, args) => {
           tokens_total = excluded.tokens_total,
           cost_usd = excluded.cost_usd,
           iterations = excluded.iterations,
+          budget_tier = excluded.budget_tier,
+          continuation_turns = excluded.continuation_turns,
           stopped_reason = excluded.stopped_reason,
           infra_status = excluded.infra_status,
           artifact_sha256 = excluded.artifact_sha256,
@@ -737,6 +767,8 @@ export const opPostModelBench: Op = async ({ env }, args) => {
         tokensTotal,
         costUsd,
         iterations,
+        budgetTier,
+        continuationTurns,
         stoppedReason,
         infraStatus,
         artifactSha,

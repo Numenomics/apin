@@ -275,6 +275,7 @@ def generate_model_bench_seed_sql(mb_payload: dict[str, Any]) -> str:
         "model", "harness", "harness_version", "codex_mode",
         "arena", "hardware_profile", "suite",
         "wall_s_cap", "wall_s_used", "tokens_total", "cost_usd", "iterations",
+        "budget_tier", "continuation_turns",
         "stopped_reason", "infra_status", "artifact_sha256", "image_digest", "created_at",
     ]
     camp_update = ", ".join(f"{c} = excluded.{c}" for c in camp_cols if c != "id")
@@ -292,6 +293,7 @@ def generate_model_bench_seed_sql(mb_payload: dict[str, Any]) -> str:
             r["model"], r["harness"], r.get("harness_version"), r["codex_mode"],
             r["arena"], r["hardware_profile"], r["suite"],
             r["wall_s_cap"], r["wall_s_used"], r.get("tokens_total", 0), r.get("cost_usd"), r["iterations"],
+            r.get("budget_tier"), r.get("continuation_turns", 1),
             r["stopped_reason"], r.get("infra_status", "ok"), r.get("artifact_sha256"), r.get("image_digest"),
             r["created_at"],
         ]

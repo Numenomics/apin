@@ -572,6 +572,8 @@ def _estimate_ess_min(draws: np.ndarray, weights: np.ndarray) -> float:
     for j in range(d):
         x = draws[:, j] - float(np.mean(draws[:, j]))
         var = float(np.dot(x, x)) / n
+        if not math.isfinite(var):
+            return float("nan")
         if var <= 1e-15:
             ess_vals.append(1.0)
             continue
@@ -580,6 +582,8 @@ def _estimate_ess_min(draws: np.ndarray, weights: np.ndarray) -> float:
             r1 = float(np.dot(x[:-lag], x[lag:])) / (n * var)
             r2 = float(np.dot(x[:-(lag + 1)], x[lag + 1:])) / (n * var) if lag + 1 < n else 0.0
             pair = r1 + r2
+            if not math.isfinite(pair):
+                return float("nan")
             if pair <= 0.0:
                 break
             pos_sum += pair
@@ -599,28 +603,36 @@ def _classify_failure(
     spread_err: float,
     q05_err_z: float,
     tail_err: float,
+    worst_tail_signed: float,
     ess_min: float,
     sd_ratios: np.ndarray,
 ) -> str:
     if wall_s > budget_s:
         return "timeout"
+    tail_diag = "tail_overdispersion" if worst_tail_signed > 0.0 else "tail_underdispersion"
     if passed:
+        if tail_err > 0.30:
+            return tail_diag
         return "ok"
     min_sd_ratio = float(np.min(sd_ratios))
+    max_sd_ratio = float(np.max(sd_ratios))
     if kind == "funnel" and (mean_err_z > 0.20 or q05_err_z > 0.35):
         return "funnel_neck_bias"
     if (kind == "mixture2" or "mixture" in kind) and min_sd_ratio < 0.65 and mean_err_z > 0.30:
         return "mode_drop"
     if min_sd_ratio < 0.70 and mean_err_z > 0.35:
         return "mode_drop"
-    if tail_err > 0.35 and min_sd_ratio < 0.85 and mean_err_z <= 0.20:
-        return "tail_underdispersion"
+    if tail_err > 0.35 and mean_err_z <= 0.20:
+        if worst_tail_signed < 0.0 and min_sd_ratio < 0.85:
+            return "tail_underdispersion"
+        if worst_tail_signed > 0.0 and max_sd_ratio > 1.15:
+            return "tail_overdispersion"
     if sd_rel_err > 0.25 or spread_err > 0.25:
         return "scale_mismatch"
     if ess_min < 30.0:
         return "slow_mixing"
     if tail_err > 0.30:
-        return "tail_underdispersion"
+        return tail_diag
     return "slow_mixing"
 
 
@@ -680,13 +692,30 @@ def main() -> int:
             q05_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.05) for j in range(oracle.dim)], dtype=np.float64)
             q95_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.95) for j in range(oracle.dim)], dtype=np.float64)
 
+            if not (
+                np.all(np.isfinite(mean_u))
+                and np.all(np.isfinite(sd_u))
+                and np.all(np.isfinite(q05_u))
+                and np.all(np.isfinite(q95_u))
+            ):
+                raise ValueError("nan_or_inf")
+
             mean_err_z = float(np.max(np.abs(mean_u - ref_mean) / ref_sd))
             sd_rel_err = float(np.max(np.abs(sd_u - ref_sd) / ref_sd))
             spread_err = float(np.max(np.abs(np.log(np.maximum(sd_u, 1e-12) / ref_sd))))
-            q05_err_z = float(np.max(np.abs(q05_u - ref_q05) / ref_sd))
-            q95_err_z = float(np.max(np.abs(q95_u - ref_q95) / ref_sd))
+            q05_signed = (ref_q05 - q05_u) / ref_sd
+            q95_signed = (q95_u - ref_q95) / ref_sd
+            q05_err_z = float(np.max(np.abs(q05_signed)))
+            q95_err_z = float(np.max(np.abs(q95_signed)))
             tail_err = float(max(q05_err_z, q95_err_z))
+            all_tail_signed = np.concatenate([q05_signed, q95_signed])
+            worst_tail_signed = float(all_tail_signed[int(np.argmax(np.abs(all_tail_signed)))])
             ess_min = _estimate_ess_min(u_draws, w)
+            if not all(
+                math.isfinite(v)
+                for v in (mean_err_z, sd_rel_err, spread_err, q05_err_z, q95_err_z, tail_err, worst_tail_signed, ess_min)
+            ):
+                raise ValueError("nan_or_inf")
             passed = bool(mean_err_z <= 0.15 and spread_err <= 0.20 and wall <= budget.max_seconds)
             diagnosis = _classify_failure(
                 kind=str(c["kind"]),
@@ -698,6 +727,7 @@ def main() -> int:
                 spread_err=spread_err,
                 q05_err_z=q05_err_z,
                 tail_err=tail_err,
+                worst_tail_signed=worst_tail_signed,
                 ess_min=ess_min,
                 sd_ratios=sd_u / ref_sd,
             )
@@ -782,6 +812,7 @@ def main() -> int:
                 "cases": results,
             },
             indent=2,
+            allow_nan=False,
         )
     )
     return 0
@@ -914,25 +945,28 @@ def _build_synthetic_targets() -> list[dict]:
         "ref_q95": mu1 + z95 * sd1,
     })
 
-    # 2. 8D variable-neck funnel: v ~ N(0, 1.5^2), x_i | v ~ N(0, exp(v))
+    # 2. 8D variable-neck funnel: v ~ N(0, 1.5^2), x_i | v ~ N(0, exp(clip(v, -20, 20)))
     d2 = 8
     v_sd = 1.5
     inv_v_var = 1.0 / (v_sd * v_sd)
 
     def _lp_funnel(u: np.ndarray, dim=d2, iv=inv_v_var) -> tuple[float, np.ndarray]:
-        v = float(np.clip(u[0], -20.0, 20.0))
+        u0 = float(u[0])
+        v = float(np.clip(u0, -20.0, 20.0))
+        dv_du0 = 1.0 if -20.0 < u0 < 20.0 else 0.0
         xs = u[1:]
         exp_neg_v = math.exp(-v)
         sq_sum = float(np.dot(xs, xs))
-        lp = -0.5 * iv * (u[0] * u[0]) - 0.5 * (dim - 1) * v - 0.5 * exp_neg_v * sq_sum
+        lp = -0.5 * iv * (u0 * u0) - 0.5 * (dim - 1) * v - 0.5 * exp_neg_v * sq_sum
         g = np.empty(dim, dtype=np.float64)
-        g[0] = -iv * u[0] - 0.5 * (dim - 1) + 0.5 * exp_neg_v * sq_sum
+        g[0] = -iv * u0 + dv_du0 * (-0.5 * (dim - 1) + 0.5 * exp_neg_v * sq_sum)
         g[1:] = -exp_neg_v * xs
         return float(lp), g
 
     rng2 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 2)
     v_ref = rng2.normal(0.0, v_sd, size=8000)
-    x_ref = rng2.standard_normal((8000, d2 - 1)) * np.exp(0.5 * v_ref)[:, None]
+    v_ref_clamped = np.clip(v_ref, -20.0, 20.0)
+    x_ref = rng2.standard_normal((8000, d2 - 1)) * np.exp(0.5 * v_ref_clamped)[:, None]
     u_ref2 = np.column_stack([v_ref, x_ref])
     ref_sd2 = np.array([v_sd] + [math.exp(0.25 * v_sd * v_sd)] * (d2 - 1), dtype=np.float64)
     targets.append({
@@ -960,8 +994,15 @@ def _build_synthetic_targets() -> list[dict]:
         grad = -(df + 1.0) * (r / (df * scale * denom))
         return float(lp), grad
 
+    # Exact analytic moments for Fernandez-Steel two-piece Student-t_3:
+    # M1 = E[|T_3|] = 2 * sqrt(3) / pi, M2 = E[T_3^2] = nu / (nu - 2) = 3.0
+    m1_t3 = 2.0 * math.sqrt(nu) / math.pi
+    m2_t3 = nu / (nu - 2.0)
+    ref_mean3 = m1_t3 * (gammas - inv_gammas)
+    ref_var3 = m2_t3 * (gammas * gammas + inv_gammas * inv_gammas - 1.0) - ref_mean3 * ref_mean3
+    ref_sd3 = np.sqrt(ref_var3)
     rng3 = np.random.default_rng(_SYNTHETIC_SEED_BASE + 3)
-    n_ref3 = 12000
+    n_ref3 = 60000
     t_abs = np.abs(rng3.standard_t(nu, size=(n_ref3, d3)))
     p_pos = (gammas * gammas) / (1.0 + gammas * gammas)
     is_pos = rng3.random((n_ref3, d3)) < p_pos[None, :]
@@ -971,8 +1012,8 @@ def _build_synthetic_targets() -> list[dict]:
         "kind": "heavy_tail",
         "dim": d3,
         "lp_grad_fn": _lp_skew_t3,
-        "ref_mean": np.mean(u_ref3, axis=0),
-        "ref_sd": np.std(u_ref3, axis=0),
+        "ref_mean": ref_mean3,
+        "ref_sd": ref_sd3,
         "ref_q05": np.quantile(u_ref3, 0.05, axis=0),
         "ref_q95": np.quantile(u_ref3, 0.95, axis=0),
     })
@@ -1076,6 +1117,8 @@ def _estimate_ess_min(draws: np.ndarray, weights: np.ndarray) -> float:
     for j in range(d):
         x = draws[:, j] - float(np.mean(draws[:, j]))
         var = float(np.dot(x, x)) / n
+        if not math.isfinite(var):
+            return float("nan")
         if var <= 1e-15:
             ess_vals.append(1.0)
             continue
@@ -1084,6 +1127,8 @@ def _estimate_ess_min(draws: np.ndarray, weights: np.ndarray) -> float:
             r1 = float(np.dot(x[:-lag], x[lag:])) / (n * var)
             r2 = float(np.dot(x[:-(lag + 1)], x[lag + 1:])) / (n * var) if lag + 1 < n else 0.0
             pair = r1 + r2
+            if not math.isfinite(pair):
+                return float("nan")
             if pair <= 0.0:
                 break
             pos_sum += pair
@@ -1101,6 +1146,7 @@ def _diagnose_target(
     sd_rel_err: float,
     q05_err_z: float,
     tail_err: float,
+    worst_tail_signed: float,
     ess_min: float,
     sd_ratios: np.ndarray,
 ) -> str:
@@ -1108,21 +1154,26 @@ def _diagnose_target(
         return "timeout"
     if mean_err_z <= 0.18 and sd_rel_err <= 0.22 and tail_err <= 0.30:
         return "ok"
+    tail_diag = "tail_overdispersion" if worst_tail_signed > 0.0 else "tail_underdispersion"
     min_sd_ratio = float(np.min(sd_ratios))
+    max_sd_ratio = float(np.max(sd_ratios))
     if kind == "funnel" and (mean_err_z > 0.20 or q05_err_z > 0.35):
         return "funnel_neck_bias"
     if "mixture" in kind and min_sd_ratio < 0.65 and mean_err_z > 0.30:
         return "mode_drop"
     if min_sd_ratio < 0.70 and mean_err_z > 0.35:
         return "mode_drop"
-    if tail_err > 0.35 and min_sd_ratio < 0.85 and mean_err_z <= 0.20:
-        return "tail_underdispersion"
+    if tail_err > 0.35 and mean_err_z <= 0.20:
+        if worst_tail_signed < 0.0 and min_sd_ratio < 0.85:
+            return "tail_underdispersion"
+        if worst_tail_signed > 0.0 and max_sd_ratio > 1.15:
+            return "tail_overdispersion"
     if sd_rel_err > 0.25:
         return "scale_mismatch"
     if ess_min < 25.0:
         return "slow_mixing"
     if tail_err > 0.30:
-        return "tail_underdispersion"
+        return tail_diag
     return "slow_mixing"
 
 
@@ -1178,12 +1229,29 @@ def main() -> int:
             q05_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.05) for j in range(oracle.dim)], dtype=np.float64)
             q95_u = np.array([_weighted_quantile(u_draws[:, j], w, 0.95) for j in range(oracle.dim)], dtype=np.float64)
 
+            if not (
+                np.all(np.isfinite(mean_u))
+                and np.all(np.isfinite(sd_u))
+                and np.all(np.isfinite(q05_u))
+                and np.all(np.isfinite(q95_u))
+            ):
+                raise ValueError("nan_or_inf")
+
             mean_err_z = float(np.max(np.abs(mean_u - ref_mean) / ref_sd))
             sd_rel_err = float(np.max(np.abs(sd_u - ref_sd) / ref_sd))
-            q05_err_z = float(np.max(np.abs(q05_u - ref_q05) / ref_sd))
-            q95_err_z = float(np.max(np.abs(q95_u - ref_q95) / ref_sd))
+            q05_signed = (ref_q05 - q05_u) / ref_sd
+            q95_signed = (q95_u - ref_q95) / ref_sd
+            q05_err_z = float(np.max(np.abs(q05_signed)))
+            q95_err_z = float(np.max(np.abs(q95_signed)))
             tail_err = float(max(q05_err_z, q95_err_z))
+            all_tail_signed = np.concatenate([q05_signed, q95_signed])
+            worst_tail_signed = float(all_tail_signed[int(np.argmax(np.abs(all_tail_signed)))])
             ess_min = _estimate_ess_min(u_draws, w)
+            if not all(
+                math.isfinite(v)
+                for v in (mean_err_z, sd_rel_err, q05_err_z, q95_err_z, tail_err, worst_tail_signed, ess_min)
+            ):
+                raise ValueError("nan_or_inf")
             diagnosis = _diagnose_target(
                 kind=t["kind"],
                 wall_s=wall,
@@ -1192,6 +1260,7 @@ def main() -> int:
                 sd_rel_err=sd_rel_err,
                 q05_err_z=q05_err_z,
                 tail_err=tail_err,
+                worst_tail_signed=worst_tail_signed,
                 ess_min=ess_min,
                 sd_ratios=sd_u / ref_sd,
             )
@@ -1269,6 +1338,7 @@ def main() -> int:
                 "targets": results,
             },
             indent=2,
+            allow_nan=False,
         )
     )
     return 0
@@ -2749,6 +2819,7 @@ def _evaluate_submission_on_sealed_panel(
     seed_base: int,
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
+    deadline_monotonic: float | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
@@ -2766,6 +2837,24 @@ def _evaluate_submission_on_sealed_panel(
 
         for c_idx, (pcase, tr) in enumerate(panel_with_transforms):
             for rep in range(n_replicates):
+                if deadline_monotonic is not None:
+                    rem_s = deadline_monotonic - time.monotonic()
+                    if rem_s <= 0.05:
+                        gate_failures.append(f"{split}:{pcase.case_id}[rep={rep}]: timeout")
+                        submissions.append(
+                            RunSubmission(
+                                case_id=pcase.case_id,
+                                method_id="candidate",
+                                run_id=rep,
+                                wall_seconds=0.0,
+                                status="timeout",
+                                error="campaign_deadline_exceeded",
+                            )
+                        )
+                        continue
+                    eff_timeout_s = min(timeout_per_case_s, rem_s)
+                else:
+                    eff_timeout_s = timeout_per_case_s
                 oracle = AffineTransformedOracle(pcase.target, tr)
                 worker_tmp = tmp_dir / f"w_{c_idx}_{rep}"
                 worker_tmp.mkdir(parents=True, exist_ok=True)
@@ -2776,7 +2865,7 @@ def _evaluate_submission_on_sealed_panel(
                     rep_seed=seed_base + 1000 * (c_idx + 1) + rep,
                     out_npz=out_npz,
                     worker_tmp=worker_tmp,
-                    timeout_s=timeout_per_case_s,
+                    timeout_s=eff_timeout_s,
                     use_unshare_net=use_unshare_net,
                     use_landlock=use_landlock,
                     allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -2850,6 +2939,8 @@ def _evaluate_submission_on_sealed_panel(
                     w = w / w_sum
                 mu = np.sum(w[:, None] * arr, axis=0)
                 sd = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (arr - mu[None, :]) ** 2, axis=0)))
+                if not (np.all(np.isfinite(mu)) and np.all(np.isfinite(sd))):
+                    return "nan_or_inf"
                 mean_errs.append(float(np.max(np.abs(mu - ref_mean) / np.maximum(ref_sd, 1e-12))))
                 sd_rel_errs.append(float(np.max(np.abs(sd - ref_sd) / np.maximum(ref_sd, 1e-12))))
                 min_sd_ratios.append(float(np.min(sd / np.maximum(ref_sd, 1e-12))))
@@ -2934,6 +3025,7 @@ def _evaluate_submission_on_sealed_holdout(
     release_id: str,
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
+    deadline_monotonic: float | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
@@ -2948,6 +3040,7 @@ def _evaluate_submission_on_sealed_holdout(
         seed_base=sealed_seed,
         n_replicates=n_replicates,
         timeout_per_case_s=timeout_per_case_s,
+        deadline_monotonic=deadline_monotonic,
         use_unshare_net=use_unshare_net,
         use_landlock=use_landlock,
         allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -2960,6 +3053,7 @@ def _evaluate_submission_on_sealed_public(
     release_id: str,
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
+    deadline_monotonic: float | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
@@ -2977,6 +3071,7 @@ def _evaluate_submission_on_sealed_public(
         seed_base=pub_seed,
         n_replicates=n_replicates,
         timeout_per_case_s=timeout_per_case_s,
+        deadline_monotonic=deadline_monotonic,
         use_unshare_net=use_unshare_net,
         use_landlock=use_landlock,
         allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -2990,6 +3085,7 @@ def _evaluate_captured_submission_split(
     split: str,
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
+    deadline_monotonic: float | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
@@ -3001,6 +3097,7 @@ def _evaluate_captured_submission_split(
             release_id=release_id,
             n_replicates=n_replicates,
             timeout_per_case_s=timeout_per_case_s,
+            deadline_monotonic=deadline_monotonic,
             use_unshare_net=use_unshare_net,
             use_landlock=use_landlock,
             allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -3011,6 +3108,7 @@ def _evaluate_captured_submission_split(
             release_id=release_id,
             n_replicates=n_replicates,
             timeout_per_case_s=timeout_per_case_s,
+            deadline_monotonic=deadline_monotonic,
             use_unshare_net=use_unshare_net,
             use_landlock=use_landlock,
             allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -3019,17 +3117,47 @@ def _evaluate_captured_submission_split(
 
 
 _BASELINE_FAMILY_TAGS = frozenset({"", "family", "starter", "starter_hmc", "baseline", "-"})
+_MAX_EXPERIMENTS_TSV_BYTES = 512 * 1024
 
 
 def _parse_experiments_tsv_families(ws_path: Path) -> list[str]:
-    """Parse distinct non-baseline algorithmic family tags logged in `/workspace/experiments.tsv`."""
-    tsv_path = ws_path / "experiments.tsv"
-    if tsv_path.is_symlink() or not tsv_path.is_file():
-        return []
+    """Parse distinct non-baseline algorithmic family tags logged in `/workspace/experiments.tsv`.
+
+    Reads strictly via a workspace directory fd with O_NOFOLLOW | O_NONBLOCK, fstat regular-file
+    verification, and a 512 KiB bound so symlinks or FIFOs cannot be followed or block the host.
+    """
     try:
-        lines = tsv_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        dir_fd = os.open(ws_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:
         return []
+    raw_text = ""
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open("experiments.tsv", open_flags, dir_fd=dir_fd)
+        except OSError:
+            return []
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return []
+            chunks: list[bytes] = []
+            remaining = _MAX_EXPERIMENTS_TSV_BYTES
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw_text = b"".join(chunks).decode("utf-8", errors="ignore")
+        except OSError:
+            return []
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+    lines = raw_text.splitlines()
     families: list[str] = []
     seen: set[str] = set()
     for idx, raw_line in enumerate(lines):
@@ -3067,10 +3195,13 @@ def _write_continuation_feedback(
     turn_public_eval: dict[str, Any] | None,
     families_tried: list[str],
 ) -> Path:
-    """Write host-generated `CONTINUATION_FEEDBACK.md` inside `/workspace` without following symlinks."""
+    """Atomically write host-generated `CONTINUATION_FEEDBACK.md` inside `/workspace` via dir_fd.
+
+    Creates a fresh regular temp file with O_CREAT | O_EXCL | O_NOFOLLOW and atomically replaces
+    `CONTINUATION_FEEDBACK.md` with `os.replace(..., src_dir_fd=dir_fd, dst_dir_fd=dir_fd)` so
+    no pre-existing symlink or FIFO at `CONTINUATION_FEEDBACK.md` is ever opened or followed.
+    """
     fb_path = ws_path / "CONTINUATION_FEEDBACK.md"
-    if fb_path.is_symlink():
-        fb_path.unlink(missing_ok=True)
     rem_wall = max(0.0, wall_cap_s - elapsed_s)
     util_pct = (100.0 * elapsed_s / wall_cap_s) if wall_cap_s > 0 else 100.0
     rem_evals = max(0, eval_cap - eval_calls_used)
@@ -3136,7 +3267,33 @@ def _write_continuation_feedback(
         f"## Next-Turn Scientific Directive\n"
         f"{directive}\n"
     )
-    fb_path.write_text(content, encoding="utf-8")
+    data = content.encode("utf-8")
+    dir_fd = os.open(ws_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    tmp_name = f".continuation_feedback.{uuid.uuid4().hex[:12]}.tmp"
+    created_tmp = False
+    try:
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, tmp_flags, 0o644, dir_fd=dir_fd)
+        created_tmp = True
+        try:
+            mv = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, mv[written:])
+                if n <= 0:
+                    raise OSError("short write creating continuation feedback")
+                written += n
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, "CONTINUATION_FEEDBACK.md", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_tmp = False
+    finally:
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
     return fb_path
 
 
@@ -3307,10 +3464,13 @@ def run_offline_campaign(
         )
 
         t0 = time.monotonic()
+        campaign_deadline = t0 + eff_wall_cap
         stopped_reason = "self_declared"
         iterations = 0
         starter_sha = hashlib.sha256(_STARTER_SUBMISSION_PY.encode("utf-8")).hexdigest()
         agent_error_reason: str | None = None
+        agent_exit_or_launch_failed = False
+        observed_tamper_reasons: list[str] = []
 
         best_submission_bytes: bytes | None = None
         best_submission_sha: str | None = None
@@ -3340,8 +3500,7 @@ def run_offline_campaign(
                 cmd = ["unshare", "-Urn", "--", *cmd]
 
             for turn in range(1, eff_max_turns + 1):
-                elapsed_now = time.monotonic() - t0
-                remaining_wall = eff_wall_cap - elapsed_now
+                remaining_wall = campaign_deadline - time.monotonic()
                 if remaining_wall <= 0.0:
                     stopped_reason = "wall_cap"
                     break
@@ -3366,14 +3525,27 @@ def run_offline_campaign(
                     stopped_reason = "wall_cap"
                     break
                 except OSError as exc:
+                    agent_exit_or_launch_failed = True
                     stopped_reason = "error"
                     agent_error_reason = f"agent_launch_failed: {type(exc).__name__}: {exc}"
                     break
 
-                turn_tampered = bool(
-                    _verify_public_eval_digests(pub_dir, expected_public_eval_digests)
-                ) or (eval_gate is not None and eval_gate.tampered)
+                turn_digest_reasons = _verify_public_eval_digests(pub_dir, expected_public_eval_digests)
+                for reason in turn_digest_reasons:
+                    if reason not in observed_tamper_reasons:
+                        observed_tamper_reasons.append(reason)
+                if eval_gate is not None:
+                    for reason in eval_gate.tamper_reasons:
+                        if reason not in observed_tamper_reasons:
+                            observed_tamper_reasons.append(reason)
+                turn_tampered = bool(observed_tamper_reasons) or (eval_gate is not None and eval_gate.tampered)
                 if turn_tampered:
+                    break
+
+                if res.returncode != 0:
+                    agent_exit_or_launch_failed = True
+                    stopped_reason = "error"
+                    agent_error_reason = f"agent_exit_{res.returncode}"
                     break
 
                 cur_tokens = proxy.stats.total_tokens if proxy is not None else 0
@@ -3389,12 +3561,12 @@ def run_offline_campaign(
                     stopped_reason = "token_cap"
                     break
 
-                if res.returncode != 0:
-                    stopped_reason = "error"
-                    agent_error_reason = f"agent_exit_{res.returncode}"
+                if eff_max_turns <= 1:
                     break
 
-                if eff_max_turns <= 1:
+                remaining_s = max(0.0, campaign_deadline - time.monotonic())
+                if remaining_s <= 0.1:
+                    stopped_reason = "wall_cap"
                     break
 
                 # Multi-turn continuation: evaluate captured candidate on trusted host public referee
@@ -3410,6 +3582,8 @@ def run_offline_campaign(
                             release_id=release_id,
                             split="public",
                             n_replicates=n_holdout_replicates,
+                            timeout_per_case_s=min(15.0, remaining_s),
+                            deadline_monotonic=campaign_deadline,
                             use_unshare_net=use_unshare_net,
                             use_landlock=use_landlock,
                             allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -3429,9 +3603,16 @@ def run_offline_campaign(
                 except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
                     pass
 
-                elapsed_after = time.monotonic() - t0
+                now_after = time.monotonic()
+                elapsed_after = now_after - t0
+                if now_after >= campaign_deadline:
+                    stopped_reason = "wall_cap"
+                    break
                 families_tried = _parse_experiments_tsv_families(ws_path)
                 eval_exhausted = eval_gate is not None and eval_gate.calls_used >= eval_gate.max_evals
+                if eval_exhausted:
+                    stopped_reason = "eval_cap"
+                    break
                 saturated = best_public_score >= 0.98 and len(families_tried) >= 4
                 budget_utilized = eff_min_util > 0.0 and elapsed_after >= eff_min_util * eff_wall_cap
 
@@ -3440,7 +3621,6 @@ def run_offline_campaign(
                     or budget_utilized
                     or saturated
                     or cur_token_cap_hit
-                    or eval_exhausted
                 ):
                     break
 
@@ -3464,8 +3644,13 @@ def run_offline_campaign(
         wall_s_used = time.monotonic() - t0
         public_eval_calls_used = eval_gate.calls_used if eval_gate is not None else 0
 
-        # Host-side post-campaign integrity check on public_eval/ (catches tampering even if gate was bypassed)
-        tamper_reasons: list[str] = list(eval_gate.tamper_reasons) if eval_gate is not None else []
+        # Host-side post-campaign integrity check on public_eval/ (catches tampering even if gate was bypassed
+        # or if a file was tampered during an earlier turn and later restored)
+        tamper_reasons: list[str] = list(observed_tamper_reasons)
+        if eval_gate is not None:
+            for reason in eval_gate.tamper_reasons:
+                if reason not in tamper_reasons:
+                    tamper_reasons.append(reason)
         for reason in _verify_public_eval_digests(pub_dir, expected_public_eval_digests):
             if reason not in tamper_reasons:
                 tamper_reasons.append(reason)
@@ -3527,14 +3712,15 @@ def run_offline_campaign(
                 if agent_error_reason is None:
                     agent_error_reason = "agent did not write FINAL_SUBMISSION.json or modify submission.py"
 
-        # Preserve best valid host snapshot across mid-edit wall_cap or later regression
+        # Preserve best valid host snapshot across mid-edit wall_cap or later clean regression
         # (ONLY when best_submission_bytes came from a valid zero-exit turn in this campaign;
-        # NEVER fall back on an infra crash / nonzero exit / tamper / over-budget)
+        # NEVER fall back on an infra crash / nonzero exit / tamper / over-budget / normal-exit malformed manifest)
         used_best_snapshot = False
         if (
             not evaluate_starter_directly
             and not is_tampered
             and not over_budget
+            and not agent_exit_or_launch_failed
             and stopped_reason != "error"
             and best_submission_bytes is not None
             and best_submission_sha is not None
@@ -3549,7 +3735,7 @@ def run_offline_campaign(
                     or turn_last_eval_score < best_public_score
                 )
             )
-            if stopped_reason == "wall_cap" or submission_missing_or_invalid or final_regressed:
+            if stopped_reason == "wall_cap" or final_regressed:
                 submission_bytes = best_submission_bytes
                 submission_sha = best_submission_sha
                 iterations = max(iterations, best_iterations)
@@ -3562,7 +3748,8 @@ def run_offline_campaign(
             and not is_tampered
             and not over_budget
             and (
-                stopped_reason == "error"
+                agent_exit_or_launch_failed
+                or stopped_reason == "error"
                 or agent_error_reason is not None
                 or submission_missing_or_invalid
             )
@@ -3744,6 +3931,8 @@ def run_offline_campaign(
             "tokens_total": int(tokens_total),
             "cost_usd": cost_usd,
             "iterations": int(iterations),
+            "budget_tier": budget_tier,
+            "continuation_turns": int(continuation_turns),
             "stopped_reason": stopped_reason,
             "infra_status": infra_status,
             "artifact_sha256": submission_sha,
