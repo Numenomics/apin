@@ -385,14 +385,17 @@ from pathlib import Path
 import numpy as np
 
 
-def _check_host_eval_gate(here: Path, *, allow_local_standalone: bool = False) -> None:
+_REQUIRE_HOST_GATE = __REQUIRE_HOST_GATE__
+
+
+def _check_host_eval_gate(here: Path) -> None:
     gate_file = here / ".gate_sock"
     if not gate_file.is_file():
-        if allow_local_standalone:
+        if not _REQUIRE_HOST_GATE:
             return
         raise RuntimeError(
             "public_eval host gate missing (.gate_sock not found); "
-            "refusing to run un-gated (pass --local-standalone only outside campaigns)"
+            "refusing to run un-gated inside a campaign"
         )
     sock_path = gate_file.read_text(encoding="utf-8").strip()
     if not sock_path:
@@ -482,12 +485,8 @@ class _AffineCaseOracle:
 def main() -> int:
     here = Path(__file__).resolve().parent
     args = sys.argv[1:]
-    allow_local_standalone = False
-    if "--local-standalone" in args:
-        allow_local_standalone = True
-        args = [a for a in args if a != "--local-standalone"]
     try:
-        _check_host_eval_gate(here, allow_local_standalone=allow_local_standalone)
+        _check_host_eval_gate(here)
     except RuntimeError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
@@ -602,19 +601,20 @@ def _build_blinded_public_cases(release_id: str) -> list[dict[str, Any]]:
 
 
 def _safe_chmod_no_symlink_follow(p: Path, mode: int) -> None:
-    """Change permissions on `p` only after verifying via `lstat` that `p` is not a symlink."""
-    if p.is_symlink():
-        return
+    """Atomically change permissions on `p` via O_NOFOLLOW fd + fchmod (zero symlink TOCTOU)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        st = os.lstat(p)
+        fd = os.open(p, flags)
     except OSError:
         return
-    if stat.S_ISLNK(st.st_mode):
-        return
     try:
-        os.chmod(p, mode)
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            os.fchmod(fd, mode)
     except OSError:
         pass
+    finally:
+        os.close(fd)
 
 
 def _safe_rmtree_no_symlink_follow(target_dir: Path) -> None:
@@ -648,6 +648,7 @@ def build_bench_bundle(
     *,
     include_codex: bool = False,
     overwrite: bool = False,
+    require_host_gate: bool = False,
 ) -> BenchBundleInfo:
     """Generate a clean, stripped `/workspace` bundle for offline model autoresearch.
 
@@ -708,7 +709,11 @@ The trusted host referee will score your captured `submission.py` outside this s
         encoding="utf-8",
     )
     runner_path = pub_dir / "run_eval.py"
-    runner_path.write_text(_PUBLIC_EVAL_RUNNER_PY, encoding="utf-8")
+    runner_src = _PUBLIC_EVAL_RUNNER_PY.replace(
+        "__REQUIRE_HOST_GATE__",
+        "True" if require_host_gate else "False",
+    )
+    runner_path.write_text(runner_src, encoding="utf-8")
 
     # Mark public_eval files read-only
     cases_path.chmod(0o444)
@@ -992,11 +997,17 @@ class OfflineInferenceProxy:
                         return
 
                     try:
+                        forward_body = raw_body
+                        if cap_active and req_max_out is None and est_output_tokens > 0:
+                            enforced_payload = dict(payload)
+                            limit_field = "max_output_tokens" if rel_path == "/v1/responses" else "max_tokens"
+                            enforced_payload[limit_field] = est_output_tokens
+                            forward_body = json.dumps(enforced_payload).encode("utf-8")
                         target_url = f"{proxy.upstream_url}{rel_path}"
                         headers = {"Content-Type": "application/json"}
                         if proxy.api_key_header is not None:
                             headers[proxy.api_key_header[0]] = proxy.api_key_header[1]
-                        req = urllib.request.Request(target_url, data=raw_body, headers=headers, method="POST")
+                        req = urllib.request.Request(target_url, data=forward_body, headers=headers, method="POST")
                         try:
                             with proxy._opener.open(req, timeout=proxy.timeout_seconds) as resp:
                                 resp_bytes = resp.read()
@@ -1368,7 +1379,13 @@ def _capture_workspace_submission(ws_path: Path) -> tuple[Path, bytes, str, int]
         if not isinstance(final_meta, dict):
             raise ValueError("FINAL_SUBMISSION.json must contain a JSON object")
         sub_rel = str(final_meta.get("submission_path") or "submission.py")
-        iterations = int(final_meta.get("iterations") or 1)
+        raw_iter = final_meta.get("iterations", 1)
+        if raw_iter is None:
+            iterations = 1
+        elif isinstance(raw_iter, bool) or not isinstance(raw_iter, int) or raw_iter < 0:
+            raise ValueError(f"FINAL_SUBMISSION.json iterations must be a non-negative integer, got {raw_iter!r}")
+        else:
+            iterations = raw_iter
     else:
         sub_rel = "submission.py"
 
@@ -2141,6 +2158,7 @@ def run_offline_campaign(
             ws_path,
             include_codex=include_codex,
             overwrite=overwrite_workspace if workspace_dir is not None else True,
+            require_host_gate=True,
         )
 
         pub_dir = ws_path / "public_eval"
@@ -2242,7 +2260,7 @@ def run_offline_campaign(
                     timeout=wall_cap_seconds,
                     check=False,
                 )
-                if res.returncode != 0 and not (ws_path / "FINAL_SUBMISSION.json").is_file():
+                if res.returncode != 0:
                     stopped_reason = "error"
                     agent_error_reason = f"agent_exit_{res.returncode}"
             except subprocess.TimeoutExpired:
@@ -2464,7 +2482,9 @@ def run_offline_campaign(
             final_public_eval = _finalize_eval(public_eval_raw)
             final_heldout_eval = _finalize_eval(heldout_eval_raw)
             if (
-                final_heldout_eval["native_metric_value"] is not None
+                final_heldout_eval["eligibility"] == "eligible"
+                and final_public_eval["eligibility"] == "eligible"
+                and final_heldout_eval["native_metric_value"] is not None
                 and final_public_eval["native_metric_value"] is not None
             ):
                 public_to_heldout_gap = round(

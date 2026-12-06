@@ -327,24 +327,11 @@ def test_build_bench_bundle_no_leaks_and_runs_starter(tmp_path: Path) -> None:
         for pat in FORBIDDEN_BUNDLE_PATTERNS:
             assert pat not in rel
 
-    # Running public_eval/run_eval.py without .gate_sock fails closed (exit 2)
-    res_closed = subprocess.run(
-        [sys.executable, str(out_dir / "public_eval" / "run_eval.py"), str(out_dir / "submission.py")],
-        cwd=out_dir,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert res_closed.returncode == 2
-    assert "host gate missing" in res_closed.stderr
-
-    # Starter submission runs cleanly under read-only public_eval with explicit --local-standalone
+    # Standalone build_bench_bundle defaults to require_host_gate=False and runs cleanly
     res = subprocess.run(
         [
             sys.executable,
             str(out_dir / "public_eval" / "run_eval.py"),
-            "--local-standalone",
             str(out_dir / "submission.py"),
         ],
         cwd=out_dir,
@@ -357,6 +344,32 @@ def test_build_bench_bundle_no_leaks_and_runs_starter(tmp_path: Path) -> None:
     parsed = json.loads(res.stdout)
     assert 0.0 <= parsed["public_score"] <= 1.0
     assert [c["case_id"] for c in parsed["cases"]] == ["case_01", "case_02", "case_03"]
+
+    # Campaign bundle (require_host_gate=True) fails closed without .gate_sock with NO bypass flag
+    gated_dir = tmp_path / "bundle_gated"
+    build_bench_bundle(
+        "posterior/cpu-1/frontier",
+        "v3-test-r1",
+        gated_dir,
+        include_codex=False,
+        require_host_gate=True,
+    )
+    for extra_args in ([], ["--local-standalone"]):
+        res_closed = subprocess.run(
+            [
+                sys.executable,
+                str(gated_dir / "public_eval" / "run_eval.py"),
+                *extra_args,
+                str(gated_dir / "submission.py"),
+            ],
+            cwd=gated_dir,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert res_closed.returncode == 2
+        assert "host gate missing" in res_closed.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -1452,3 +1465,114 @@ def test_round2_s3_s4_s5_s9_and_unique_campaign_id(tmp_path: Path) -> None:
         n_holdout_replicates=1,
     )
     assert c_reuse["campaign"]["id"] == "mb:explicit:retry:001"
+
+
+def test_round3_s3_s4_s5_s8_hardening(tmp_path: Path) -> None:
+    import stat
+
+    from harness.model_bench import _safe_chmod_no_symlink_follow, run_offline_campaign
+
+    # S3: atomic O_NOFOLLOW + fchmod never modifies symlink targets
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("keep", encoding="utf-8")
+    outside.chmod(0o400)
+    link_path = tmp_path / "evil_link"
+    link_path.symlink_to(outside)
+    _safe_chmod_no_symlink_follow(link_path, 0o777)
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o400
+
+    # Regular file IS updated cleanly via fchmod
+    reg = tmp_path / "regular.txt"
+    reg.write_text("ok", encoding="utf-8")
+    reg.chmod(0o444)
+    _safe_chmod_no_symlink_follow(reg, 0o600)
+    assert stat.S_IMODE(reg.stat().st_mode) == 0o600
+
+    # S4a: Malformed `iterations` (list) in FINAL_SUBMISSION.json -> infra_miss (not uncaught TypeError)
+    bad_iter_agent = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': []}), encoding='utf-8')\n"
+    )
+    bad_iter_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s4-baditer",
+        model="baditer-model",
+        agent_cmd=[sys.executable, "-c", bad_iter_agent],
+        n_holdout_replicates=1,
+    )
+    assert bad_iter_res["campaign"]["infra_status"] == "infra_error"
+    for ev in bad_iter_res["evals"]:
+        assert ev["eligibility"] == "infra_miss"
+        assert ev["native_metric_value"] is None
+
+    # S4b: Nonzero exit even with FINAL_SUBMISSION.json naming starter -> stopped_reason=error, infra_miss
+    nz_manifest_agent = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 2}), encoding='utf-8')\n"
+        "sys.exit(2)\n"
+    )
+    nz_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s4-nz",
+        model="nz-model",
+        agent_cmd=[sys.executable, "-c", nz_manifest_agent],
+        n_holdout_replicates=1,
+    )
+    assert nz_res["campaign"]["stopped_reason"] == "error"
+    assert nz_res["campaign"]["infra_status"] == "infra_error"
+    assert nz_res["meta"]["public_to_heldout_gap"] is None
+    for ev in nz_res["evals"]:
+        assert ev["eligibility"] == "infra_miss"
+        assert ev["native_metric_value"] is None
+
+    # S5: Proxy forwards injected max_tokens / max_output_tokens upstream when omitted under an active cap
+    seen_payloads: list[tuple[str, dict]] = []
+
+    class _InspectUpstream(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_payloads.append((self.path, json.loads(raw.decode("utf-8"))))
+            body = json.dumps({"id": "ok", "usage": {"total_tokens": 10}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _InspectUpstream)
+    u_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    u_thread.start()
+    u_host, u_port = upstream.server_address[:2]
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://{u_host}:{u_port}",
+            pinned_model_id="cap-m",
+            max_tokens=200,
+        ) as proxy:
+            for path in ("/v1/chat/completions", "/v1/responses"):
+                req = urllib.request.Request(
+                    f"{proxy.listen_url}{path}",
+                    data=json.dumps({"model": "cap-m", "messages": []}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    assert resp.status == 200
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        u_thread.join(timeout=2.0)
+
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0][0] == "/v1/chat/completions"
+    assert seen_payloads[0][1].get("max_tokens") == 100
+    assert seen_payloads[1][0] == "/v1/responses"
+    assert seen_payloads[1][1].get("max_output_tokens") == 100
