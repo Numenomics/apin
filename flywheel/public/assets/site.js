@@ -24,8 +24,8 @@
     "posterior/frontier": "Exact-truth multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal funnel targets with calibrated asinh-MMD.",
     "posterior/gpu": "White-box 64D JAX/GPU targets on ephemeral Colab T4 with cold-cache compilation timing and FP64 parity checks.",
     "evidence/core": "Exact normalized log Z across Gaussian, bimodal mixture, and heavy-tailed Student-t targets with mandatory shifted-log-Z negative control.",
-    "repeated/amortized": "Amortized posterior estimation across K=1,000 fresh datasets (all-in T_train + K * T_infer wall clock).",
-    "repeated/sbi": "Simulator-only likelihood-free inference across K=1,000 fresh datasets with mandatory prior-only negative control.",
+    "amortized/core": "Amortized posterior estimation with tractable likelihood across K=1,000 fresh datasets (all-in T_train + K * T_infer wall clock).",
+    "sbi/core": "Simulator-only likelihood-free inference (sbibm: Two Moons, SLCP, Bernoulli GLM, Stochastic SIR) across K fresh datasets with mandatory prior-only negative control.",
     "audit/diagnostics": "Posterior failure detection over seen and held-out fault families against multi-sampler clean nulls.",
     "optimum/nonconvex_certified": "Hard non-convex multimodal / deceptive-basin optimization plus IEEE-754 certified lower-bound box problems.",
     "pde/highd_forward": "12D-20D forward PDEs (HJB, Fokker-Planck, Black-Scholes) with exact closed-form solutions on fresh held-out points.",
@@ -52,13 +52,22 @@
       desc: "Marginal likelihood log Z on fully normalized targets (propto=False, jacobian=True). Ranked by per-run reliability S(b, Standard <=0.2 nats).",
     },
     {
-      id: "repeated",
-      label: "Repeated(K)",
-      short: "Repeated(K)",
+      id: "amortized",
+      label: "Amortized",
+      short: "Amortized",
       color: "var(--series-3)",
       direction: "asc",
       metric: "Energy Score (↓)",
-      desc: "Amortized & simulator-only SBI over K fresh datasets. Ranked by strictly proper Energy Score (lower is better), reporting all-in wall time T_train + K * T_infer.",
+      desc: "Amortized posterior inference with tractable likelihood over K fresh datasets. Ranked by strictly proper Energy Score (lower is better), reporting all-in wall time T_train + K * T_infer.",
+    },
+    {
+      id: "sbi",
+      label: "SBI",
+      short: "SBI",
+      color: "var(--series-6)",
+      direction: "asc",
+      metric: "Energy Score (↓)",
+      desc: "Simulator-only likelihood-free inference (Two Moons, SLCP, Bernoulli GLM, Stochastic SIR) under fixed simulation budget N_sim. Ranked by weighted Energy Score (↓) with Paper 12 local strata and Modrak SBC diagnostics.",
     },
     {
       id: "audit",
@@ -523,9 +532,9 @@
       pair("Contract", `(${s.output_contract}, ${s.access_contract}, ${s.workload})`),
       pair("Hardware Profile", s.hardware_profile),
       pair("Suite", s.suite),
-      pair("Primary Score", s.state === "verified" ? fmt.score(s.primary_score, s.arena === "repeated" ? 4 : 3) : "pending verification"),
+      pair("Primary Score", s.state === "verified" ? fmt.score(s.primary_score, s.arena === "amortized" || s.arena === "sbi" ? 4 : 3) : "pending verification"),
       ...(isNum(s.claimed_primary_score)
-        ? [pair("Claimed Score (hint)", fmt.score(s.claimed_primary_score, s.arena === "repeated" ? 4 : 3))]
+        ? [pair("Claimed Score (hint)", fmt.score(s.claimed_primary_score, s.arena === "amortized" || s.arena === "sbi" ? 4 : 3))]
         : []),
       ...(isNum(s.score_se) ? [pair("Score SE", fmt.score(s.score_se, 4))] : []),
       ...(isNum(s.n_replicates) ? [pair("Replicates", fmt.int(s.n_replicates))] : []),
@@ -547,7 +556,7 @@
       const items = lineage
         .map(
           (a) =>
-            `<li class="lineage-item"><button type="button" data-sub="${esc(a.id)}">${esc(a.method)} <span class="lineage-meta">(${esc(a.relation)} · ${a.primary_score !== null ? fmt.score(a.primary_score, a.arena === "repeated" ? 4 : 3) : a.state})</span></button>` +
+            `<li class="lineage-item"><button type="button" data-sub="${esc(a.id)}">${esc(a.method)} <span class="lineage-meta">(${esc(a.relation)} · ${a.primary_score !== null ? fmt.score(a.primary_score, a.arena === "amortized" || a.arena === "sbi" ? 4 : 3) : a.state})</span></button>` +
             `<span class="lineage-delta">${esc(a.delta_summary || a.method_summary)}</span></li>`
         )
         .join("");

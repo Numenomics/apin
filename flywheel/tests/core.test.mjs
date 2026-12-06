@@ -12,7 +12,7 @@ describe("Flywheel v3 core: health, auth, registration, rate caps & full purge/p
     assert.equal(health.json.api_version, "v3");
     assert.equal(health.json.release_id, V3_RELEASE_ID);
     assert.equal(health.json.verifier_owned_scoring, true);
-    assert.deepEqual(health.json.arenas, ["posterior", "evidence", "repeated", "audit", "optimum", "pde"]);
+    assert.deepEqual(health.json.arenas, ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"]);
     assert.deepEqual(health.json.hardware_profiles, ["cpu-1", "cpu-N", "gpu-T4"]);
 
     const cors = await reqJson(env, "OPTIONS", "/api/leaderboard");

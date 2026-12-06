@@ -895,11 +895,12 @@ export const opPostSubmission: Op = async (ctx, args) => {
   if (!hardwareProfile || !PROFILE_SET.has(hardwareProfile)) {
     return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
   }
-  if (!isCompatibleContract(arena, outputContract, workload)) {
+  if (!isCompatibleContract(arena, outputContract, workload, accessContract)) {
     return out(400, {
       error: "incompatible_contract",
       arena,
       output_contract: outputContract,
+      access_contract: accessContract,
       workload,
     });
   }

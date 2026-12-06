@@ -1,7 +1,7 @@
-"""Protocol-tagged peer baseline adapters (`cmdstan`, `stanli`, `nutpie`, `walnutpie`).
+"""Protocol-tagged peer baseline adapters (`cmdstan`, `stanli`, `nutpie`, `walnutpie`, `bayesflow`, `sbi`).
 
 Every adapter records explicit apples-to-apples protocol metadata:
-- `access_contract`: strictly `"blackbox"` or `"whitebox"`
+- `access_contract`: strictly `"blackbox"`, `"whitebox"`, or `"simulator"`
 - `timing_policy`: `"cold"` (parent clock started BEFORE subprocess launch / import) or `"warm"`
 - `package_version` and/or `git_sha` (exact submodule commit for vendored forks)
 - `cpu_cores_pinned`: integer core count (`1` for `cpu-1`, `N` for `cpu-N`)
@@ -90,10 +90,35 @@ def cpu_pin_env(cpu_cores_pinned: int, *, stan_threads: bool = False) -> dict[st
     return env
 
 
+from .bayesflow_adapter import (
+    BayesFlowArchitecture,
+    BayesFlowBaselineAdapter,
+    BayesFlowInferenceResult,
+    BayesFlowUnavailableError,
+    is_bayesflow_available,
+)
+from .sbi_npe_adapter import (
+    SBIMethodKind,
+    SBINPEBaselineAdapter,
+    SBINPEInferenceResult,
+    SBIUnavailableError,
+    is_sbi_available,
+)
+
 __all__ = [
     "BaselineProtocolMetadata",
+    "BayesFlowArchitecture",
+    "BayesFlowBaselineAdapter",
+    "BayesFlowInferenceResult",
+    "BayesFlowUnavailableError",
     "ROOT",
+    "SBIMethodKind",
+    "SBINPEBaselineAdapter",
+    "SBINPEInferenceResult",
+    "SBIUnavailableError",
     "TimingPolicy",
     "cpu_pin_env",
+    "is_bayesflow_available",
+    "is_sbi_available",
     "read_git_sha",
 ]

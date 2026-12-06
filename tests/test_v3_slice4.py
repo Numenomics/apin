@@ -41,7 +41,8 @@ def test_v3_baseline_json_schema_and_numeric_sanity() -> None:
     arenas = {r["arena"] for r in runs}
     profiles = {r["hardware_profile"] for r in runs}
     methods = {r["method"] for r in runs}
-    assert arenas == {"posterior", "evidence", "repeated", "audit", "optimum", "pde"}
+    assert set(data["arenas"]) == {"posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"}
+    assert {"posterior", "evidence", "amortized", "audit", "optimum", "pde"}.issubset(arenas)
     assert profiles == {"cpu-1", "cpu-N", "gpu-T4"}
     assert {"bayessort", "pathfinder_warp", "nonlinear_annealing", "stanli_nuts_cold", "bayes_afl_auditor"} <= methods
 

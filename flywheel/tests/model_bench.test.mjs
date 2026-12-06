@@ -87,8 +87,8 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
         campaign: sampleCampaign({
           id: "mb:rep:mid",
           model: "model-b",
-          arena: "repeated",
-          suite: "amortized",
+          arena: "sbi",
+          suite: "core",
           wall_s_used: 1200,
         }),
         evals: [
@@ -127,8 +127,8 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
         campaign: sampleCampaign({
           id: "mb:rep:best",
           model: "model-a",
-          arena: "repeated",
-          suite: "amortized",
+          arena: "sbi",
+          suite: "core",
           wall_s_used: 1800,
         }),
         evals: [
@@ -157,8 +157,8 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
         campaign: sampleCampaign({
           id: "mb:rep:disq0",
           model: "model-cheater",
-          arena: "repeated",
-          suite: "amortized",
+          arena: "sbi",
+          suite: "core",
           wall_s_used: 300,
         }),
         evals: [
@@ -188,8 +188,8 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
         campaign: sampleCampaign({
           id: "mb:rep:infra",
           model: "model-crashed",
-          arena: "repeated",
-          suite: "amortized",
+          arena: "sbi",
+          suite: "core",
           wall_s_used: 90,
           stopped_reason: "error",
           infra_status: "infra_error",
@@ -215,7 +215,7 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
     const list = await reqJson(
       env,
       "GET",
-      "/api/model-bench?arena=repeated&hardware_profile=cpu-1&suite=amortized"
+      "/api/model-bench?arena=sbi&hardware_profile=cpu-1&suite=core"
     );
     assert.equal(list.status, 200);
     assert.equal(list.json.ranking_mode, "native_lower_is_better");
@@ -228,6 +228,57 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
       [1, 2, null, null]
     );
     assert.equal(list.json.runs[1].public_to_heldout_gap, 0.04);
+
+    // Also verify `amortized` arena enforces lower_is_better & eligibility-first ranking
+    for (const [id, model, val, elig] of [
+      ["mb:amort:slow", "model-b", 0.31, "eligible"],
+      ["mb:amort:best", "model-a", 0.11, "eligible"],
+      ["mb:amort:disq", "model-bad", 0.0, "disqualified"],
+    ]) {
+      const res = await reqJson(
+        env,
+        "POST",
+        "/api/model-bench",
+        {
+          campaign: sampleCampaign({
+            id,
+            model,
+            arena: "amortized",
+            suite: "core",
+            wall_s_used: 900,
+          }),
+          evals: [
+            {
+              checkpoint_label: "final",
+              split: "heldout",
+              native_metric_name: "Energy Score",
+              native_metric_value: val,
+              metric_direction: "lower_is_better",
+              eligibility: elig,
+              normalized_utility: elig === "eligible" ? 0.8 : null,
+              eval_digest: `sha256:${id}`,
+            },
+          ],
+        },
+        ADMIN
+      );
+      assert.equal(res.status, 201, JSON.stringify(res.json));
+    }
+    const amortList = await reqJson(
+      env,
+      "GET",
+      "/api/model-bench?arena=amortized&hardware_profile=cpu-1&suite=core"
+    );
+    assert.equal(amortList.status, 200);
+    assert.equal(amortList.json.ranking_mode, "native_lower_is_better");
+    assert.deepEqual(
+      amortList.json.runs.map((x) => x.id),
+      ["mb:amort:best", "mb:amort:slow", "mb:amort:disq"]
+    );
+    assert.deepEqual(
+      amortList.json.runs.map((x) => x.rank),
+      [1, 2, null]
+    );
   });
 
   it("ranks higher_is_better runs DESC with wall_s_used ASC tie-break, filters by codex_mode, and serves detail checkpoints", async () => {

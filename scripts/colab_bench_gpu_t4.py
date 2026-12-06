@@ -45,15 +45,15 @@ from apin_eval.gpu_targets import (
     build_gpu_t4_targets,
     make_jax_log_density,
 )
-from apin_eval.repeated import (
+from apin_eval.sbi import (
     AmortizedNPESolver,
     FrozenArtifact,
     GenerativeFamily,
     ObservationOracle,
     PerDatasetSolver,
     RepeatedInferenceOutput,
-    build_repeated_families,
-    evaluate_repeated_family,
+    build_amortized_families,
+    evaluate_amortized_family,
     meter_training,
 )
 from apin_eval.scorer import score_benchmark
@@ -599,8 +599,8 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
-def run_gpu_repeated(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
-    families = [f for f in build_repeated_families() if f.make_oracle is not None]
+def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
+    families = list(build_amortized_families())
     methods = [
         (
             "per_dataset_hmc_t4",
@@ -620,21 +620,21 @@ def run_gpu_repeated(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
 
     results = []
     for method_id, cls, role, access, summary in methods:
-        print(f"\n=== GPU T4 repeated/amortized: {method_id} ===", flush=True)
+        print(f"\n=== GPU T4 amortized/core: {method_id} ===", flush=True)
         fam_reports = []
         t_trains = []
         t_infers = []
         for f_idx, fam in enumerate(families):
             try:
                 m_inst, artifact = meter_training(cls, fam, train_budget=1200, seed=9000 + f_idx)
-                bench_rep = evaluate_repeated_family(
+                bench_rep = evaluate_amortized_family(
                     fam,
                     [(m_inst, artifact)],
                     n_eval=30,
                     infer_budget=256,
                     seed=9500 + f_idx,
                 )
-                rep = bench_rep.reports[0]
+                rep = bench_rep.method_reports[0]
                 fam_reports.append(
                     {
                         "family": fam.family_id,
@@ -659,13 +659,13 @@ def run_gpu_repeated(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
         primary_es = round(float(np.mean(es_vals)), 6) if es_vals else 0.0
         results.append(
             {
-                "id": f"snap:repeated:gpu-T4:amortized:{method_id}",
-                "arena": "repeated",
+                "id": f"snap:amortized:gpu-T4:core:{method_id}",
+                "arena": "amortized",
                 "output_contract": "distribution",
                 "access_contract": access,
-                "workload": "repeated",
+                "workload": "repeated(100)",
                 "hardware_profile": "gpu-T4",
-                "suite": "amortized",
+                "suite": "core",
                 "method": method_id,
                 "method_family": method_id,
                 "role": role,
@@ -691,7 +691,7 @@ def main() -> int:
     print("GPU telemetry:", json.dumps(gpu_meta), flush=True)
     runs = []
     runs.extend(run_gpu_posterior(gpu_meta))
-    runs.extend(run_gpu_repeated(gpu_meta))
+    runs.extend(run_gpu_amortized(gpu_meta))
     bundle = {
         "schema_version": "v3.2-colab-gpu-t4",
         "generated_at": _utc_now(),

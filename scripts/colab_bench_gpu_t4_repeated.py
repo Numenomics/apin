@@ -21,14 +21,14 @@ PAPERS_ROOT = Path("/content/apin_work/papers")
 OUT_JSON = Path("/content/gpu_t4_repeated_results.json")
 sys.path.insert(0, str(APIN_ROOT))
 
-from apin_eval.repeated import (
+from apin_eval.sbi import (
     FrozenArtifact,
     GenerativeFamily,
     ObservationOracle,
     PerDatasetSolver,
     RepeatedInferenceOutput,
-    build_repeated_families,
-    evaluate_repeated_family,
+    build_amortized_families,
+    evaluate_amortized_family,
     meter_training,
 )
 
@@ -149,19 +149,19 @@ class AegisAmortizedExactSolver:
 
 def main() -> int:
     gpu_meta = _gpu_info()
-    families = [f for f in build_repeated_families() if f.make_oracle is not None]
+    families = list(build_amortized_families())
     methods = [
         ("per_dataset_hmc_t4", PerDatasetSolver, "baseline", "blackbox", "Per-dataset MCMC baseline evaluated across K repeated observations on Colab Tesla T4."),
         ("aegis_amortized_exact", AegisAmortizedExactSolver, "contender", "whitebox", "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU with self-healing importance sampling."),
     ]
     results = []
     for method_id, cls, role, access, summary in methods:
-        print(f"\n=== GPU T4 repeated/amortized: {method_id} ===", flush=True)
+        print(f"\n=== GPU T4 amortized/core: {method_id} ===", flush=True)
         fam_reports = []
         t_trains, t_infers = [], []
         for f_idx, fam in enumerate(families):
             m_inst, artifact = meter_training(cls, fam, train_budget=1200, seed=9000 + f_idx)
-            bench_rep = evaluate_repeated_family(fam, [(m_inst, artifact)], n_eval=30, infer_budget=256, seed=9500 + f_idx)
+            bench_rep = evaluate_amortized_family(fam, [(m_inst, artifact)], n_eval=30, infer_budget=256, seed=9500 + f_idx)
             rep = bench_rep.method_reports[0]
             fam_reports.append(
                 {
@@ -183,13 +183,13 @@ def main() -> int:
         primary_es = round(float(np.mean([f["mean_energy_score"] for f in fam_reports])), 6)
         results.append(
             {
-                "id": f"snap:repeated:gpu-T4:amortized:{method_id}",
-                "arena": "repeated",
+                "id": f"snap:amortized:gpu-T4:core:{method_id}",
+                "arena": "amortized",
                 "output_contract": "distribution",
                 "access_contract": access,
-                "workload": "repeated",
+                "workload": "repeated(100)",
                 "hardware_profile": "gpu-T4",
-                "suite": "amortized",
+                "suite": "core",
                 "method": method_id,
                 "method_family": method_id,
                 "role": role,

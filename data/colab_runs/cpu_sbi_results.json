@@ -1,0 +1,219 @@
+{
+  "schema_version": "v3.3-cpu-sbi",
+  "generated_at": "2026-12-06T14:59:25Z",
+  "runs": [
+    {
+      "id": "snap:sbi:cpu-1:core:per_dataset_abc",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "per_dataset_abc",
+      "method_family": "per_dataset_abc",
+      "role": "baseline",
+      "language": "python",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.000897,
+      "primary_score": 0.884005,
+      "wall_s_median": 0.000897,
+      "state": "verified",
+      "method_summary": "Per-dataset local-linear regression ABC baseline on 4 sbibm stochastic simulators (cpu-1).",
+      "metrics": {
+        "n_sim": 2000,
+        "wall_k1000_s": 0.897,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.000221,
+            "mean_energy_score": 0.28581,
+            "worst_stratum_energy_score": 0.30656,
+            "diag_coverage_90": 0.9792,
+            "diag_sbc_ks_stat": 0.2647,
+            "total_time_k1000_s": 0.2144
+          },
+          {
+            "family": "slcp",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.000267,
+            "mean_energy_score": 2.32063,
+            "worst_stratum_energy_score": 3.13183,
+            "diag_coverage_90": 0.775,
+            "diag_sbc_ks_stat": 0.3222,
+            "total_time_k1000_s": 0.2644
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.001528,
+            "mean_energy_score": 0.88736,
+            "worst_stratum_energy_score": 1.01775,
+            "diag_coverage_90": 0.8792,
+            "diag_sbc_ks_stat": 0.2649,
+            "total_time_k1000_s": 1.4938
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.008698,
+            "mean_energy_score": 0.04222,
+            "worst_stratum_energy_score": 0.04516,
+            "diag_coverage_90": 0.8958,
+            "diag_sbc_ks_stat": 0.2169,
+            "total_time_k1000_s": 8.714
+          }
+        ]
+      },
+      "created_at": "2026-12-06T14:59:25Z"
+    },
+    {
+      "id": "snap:sbi:cpu-1:core:amortized_npe",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "amortized_npe",
+      "method_family": "amortized_npe",
+      "role": "contender",
+      "language": "python",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 0.0072,
+      "t_infer_s": 7.6e-05,
+      "primary_score": 0.885368,
+      "wall_s_median": 7.6e-05,
+      "state": "verified",
+      "method_summary": "Amortized polynomial-ridge conditional Gaussian NPE trained under fixed N_sim=2,000 meter (cpu-1).",
+      "metrics": {
+        "n_sim": 2000,
+        "wall_k1000_s": 0.0832,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 2000,
+            "t_train_s": 0.0006,
+            "t_infer_s": 6.2e-05,
+            "mean_energy_score": 0.3254,
+            "worst_stratum_energy_score": 0.33652,
+            "diag_coverage_90": 0.9583,
+            "diag_sbc_ks_stat": 0.3988,
+            "total_time_k1000_s": 0.0618
+          },
+          {
+            "family": "slcp",
+            "n_sim": 2000,
+            "t_train_s": 0.0017,
+            "t_infer_s": 0.0001,
+            "mean_energy_score": 2.2578,
+            "worst_stratum_energy_score": 2.36564,
+            "diag_coverage_90": 0.9,
+            "diag_sbc_ks_stat": 0.3038,
+            "total_time_k1000_s": 0.1005
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 2000,
+            "t_train_s": 0.0063,
+            "t_infer_s": 9e-05,
+            "mean_energy_score": 0.88682,
+            "worst_stratum_energy_score": 1.1036,
+            "diag_coverage_90": 0.8958,
+            "diag_sbc_ks_stat": 0.2456,
+            "total_time_k1000_s": 0.0957
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 2000,
+            "t_train_s": 0.0199,
+            "t_infer_s": 6.2e-05,
+            "mean_energy_score": 0.07145,
+            "worst_stratum_energy_score": 0.09664,
+            "diag_coverage_90": 0.9583,
+            "diag_sbc_ks_stat": 0.2026,
+            "total_time_k1000_s": 0.08
+          }
+        ]
+      },
+      "created_at": "2026-12-06T14:59:25Z"
+    },
+    {
+      "id": "snap:sbi:cpu-1:core:prior_only_control",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "prior_only_control",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "language": "python",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 0.0,
+      "t_infer_s": 2e-05,
+      "primary_score": 1.446828,
+      "wall_s_median": 2e-05,
+      "state": "verified",
+      "method_summary": "Mandatory prior-only negative control ignoring observations y_obs.",
+      "metrics": {
+        "n_sim": 2000,
+        "wall_k1000_s": 0.02,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 1.4e-05,
+            "mean_energy_score": 0.56074,
+            "worst_stratum_energy_score": 0.76269,
+            "diag_coverage_90": 0.875,
+            "diag_sbc_ks_stat": 0.1435,
+            "total_time_k1000_s": 0.0133
+          },
+          {
+            "family": "slcp",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 1.6e-05,
+            "mean_energy_score": 2.61419,
+            "worst_stratum_energy_score": 2.91424,
+            "diag_coverage_90": 0.9083,
+            "diag_sbc_ks_stat": 0.1276,
+            "total_time_k1000_s": 0.0161
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 4e-05,
+            "mean_energy_score": 2.51439,
+            "worst_stratum_energy_score": 2.9107,
+            "diag_coverage_90": 0.9042,
+            "diag_sbc_ks_stat": 0.1531,
+            "total_time_k1000_s": 0.0391
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 2.3e-05,
+            "mean_energy_score": 0.09799,
+            "worst_stratum_energy_score": 0.1253,
+            "diag_coverage_90": 0.8958,
+            "diag_sbc_ks_stat": 0.1399,
+            "total_time_k1000_s": 0.0226
+          }
+        ]
+      },
+      "created_at": "2026-12-06T14:59:25Z"
+    }
+  ]
+}

@@ -113,7 +113,7 @@ export const opVerifyQueue: Op = async ({ env }, args) => {
        JOIN submissions s ON s.id = q.submission_id
        WHERE ${where.join(" AND ")}
        ORDER BY (s.claimed_primary_score IS NULL) ASC,
-                CASE WHEN s.arena = 'repeated' THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
+                CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
                 q.created_at ASC
        LIMIT ?`
     )
@@ -244,7 +244,7 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
          JOIN submissions s ON s.id = q.submission_id
          WHERE ${pick.join(" AND ")}
          ORDER BY (s.claimed_primary_score IS NULL) ASC,
-                  CASE WHEN s.arena = 'repeated' THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
+                  CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
                   q.created_at ASC
          LIMIT 1
        )

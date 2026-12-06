@@ -130,10 +130,10 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     s0.add_argument("--runs", type=int, default=6, help="independent runs per case (default: 6)")
     s0.add_argument("--seed", type=int, default=20261201, help="base RNG seed")
 
-    ar = sub.add_parser("arenas", help="run evidence, repeated(K), and audit arenas")
-    ar.add_argument("--arena", choices=("evidence", "repeated", "audit", "all"), default="all")
+    ar = sub.add_parser("arenas", help="run evidence, amortized, sbi, and audit arenas")
+    ar.add_argument("--arena", choices=("evidence", "amortized", "sbi", "audit", "all"), default="all")
     ar.add_argument("--evidence-reps", type=int, default=5, help="replicates per evidence case (default: 5)")
-    ar.add_argument("--repeated-eval", type=int, default=40, help="held-out datasets per repeated family (default: 40)")
+    ar.add_argument("--sbi-eval", type=int, default=40, help="held-out datasets per amortized/sbi family (default: 40)")
     ar.add_argument("--audit-clean", type=int, default=150, help="clean null datasets for audit FPR UCB (default: 150)")
 
     sci = sub.add_parser("sciml", help="run SciML ODE/PDE Frontier suite and multi-fidelity benchmarks")

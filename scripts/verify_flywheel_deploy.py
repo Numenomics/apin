@@ -25,7 +25,7 @@ import subprocess
 import sys
 
 EXPECTED_RELEASE = "v3-arena-v1"
-EXPECTED_ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"]
+EXPECTED_ARENAS = ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"]
 EXPECTED_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"]
 RUNGED_ARENAS = {"posterior", "evidence", "optimum", "pde"}
 

@@ -416,7 +416,7 @@
     el.setAttribute("viewBox", `0 0 ${W} ${H}`);
     el.setAttribute("height", H);
 
-    if (state.arena === "repeated") {
+    if (state.arena === "amortized" || state.arena === "sbi") {
       renderRepeatedCrossoverChart(el, W, H, items);
       return;
     }
@@ -669,7 +669,7 @@
   }
 
   function tableHeadHtml() {
-    if (state.arena === "repeated") {
+    if (state.arena === "amortized" || state.arena === "sbi") {
       return '<thead><tr><th class="num">#</th><th>Method &amp; Pitch</th><th class="num">Energy Score (↓)</th><th class="num">Held-out log q (↑)</th><th class="num">T_train</th><th class="num">T(K=1000)</th><th>Runtime</th><th>State</th></tr></thead>';
     }
     if (state.arena === "audit") {
@@ -691,7 +691,7 @@
     const prim = r.state === "verified" ? r.primary_score : r.claimed_primary_score;
     const wall = r.wall_s_median ?? r.claimed_wall_s;
 
-    if (state.arena === "repeated") {
+    if (state.arena === "amortized" || state.arena === "sbi") {
       return (
         `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
         `<td class="num">${esc(rankLabel)}</td>` +
@@ -961,7 +961,7 @@
 
   function renderProgressionRail() {
     const meta = apin.arenaMeta(state.arena);
-    const digits = state.arena === "repeated" ? 4 : 3;
+    const digits = state.arena === "amortized" || state.arena === "sbi" ? 4 : 3;
     const baselines = sotaBaselines(state.points, meta.direction);
     const bestBaseline = baselines[0] || null;
     const steps = state.points.filter((p) => p.step);
@@ -1068,7 +1068,7 @@
       return;
     }
 
-    const digits = state.arena === "repeated" ? 4 : 3;
+    const digits = state.arena === "amortized" || state.arena === "sbi" ? 4 : 3;
     const pad = { l: 58, r: 76, t: 28, b: 42 };
     const scoredContenders = pts.filter((p) => p.state === "verified" && isNum(p.primary_score));
     const steps = pts.filter((p) => p.step && isNum(p.primary_score));
@@ -1260,7 +1260,7 @@
       state.progNextOffset = null;
     }
 
-    const digits = state.arena === "repeated" ? 4 : 3;
+    const digits = state.arena === "amortized" || state.arena === "sbi" ? 4 : 3;
     $("#prog-list-count").textContent = `${fmt.int(state.progRows.length)} submission${state.progRows.length === 1 ? "" : "s"}.`;
     if (!state.progRows.length) {
       $("#prog-list").innerHTML = '<tbody><tr><td class="empty">No matching submissions.</td></tr></tbody>';

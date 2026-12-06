@@ -9,12 +9,16 @@
     "data/colab_runs/cpu_papers_part1_extracted.json",
     "data/colab_runs/cpu_papers_part2_results.json",
     "data/colab_runs/gpu_t4_posterior_results.json",
-    "data/colab_runs/gpu_t4_repeated_results.json"
+    "data/colab_runs/gpu_t4_repeated_results.json",
+    "data/colab_runs/cpu_sbi_results.json",
+    "data/colab_runs/gpu_t4_sbi_results.json",
+    "data/colab_runs/cpu_numenomics_rust_results.json"
   ],
   "arenas": [
     "posterior",
     "evidence",
-    "repeated",
+    "amortized",
+    "sbi",
     "audit",
     "optimum",
     "pde"
@@ -993,6 +997,234 @@
       "failure_mode": null
     },
     {
+      "id": "snap:posterior:cpu-1:core:numenomics_coalescence_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_coalescence_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.166667,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.03245,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:07Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:07Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.0157,
+            "mean_err": 0.1955,
+            "spread_err": 0.0945,
+            "tail_err": 0.0521,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0705
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.04533,
+            "mean_err": 7.0425,
+            "spread_err": 2.2598,
+            "tail_err": 0.05,
+            "query_err": 0.0,
+            "asinh_mmd": 0.5945
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03245,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "coalescence_rate": 0.984375,
+            "median_tau": 67,
+            "n_replicates": 64
+          },
+          "exact_blr_5d": {
+            "coalescence_rate": 0.0,
+            "median_tau": null,
+            "n_replicates": 64
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_coalescence_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 10 (Rust): Coalescence Unbiased HMC (64 single-thread L-lag coupled HMC + two-scale reflection-maximal MALA chains).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_levy_curl_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_levy_curl_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.01737,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:08Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:08Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.02074,
+            "mean_err": 0.6496,
+            "spread_err": 0.6115,
+            "tail_err": 0.3283,
+            "query_err": 0.0,
+            "asinh_mmd": 0.293
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.00969,
+            "mean_err": 1.0723,
+            "spread_err": 0.5766,
+            "tail_err": 0.6156,
+            "query_err": 0.0,
+            "asinh_mmd": 0.4809
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.01737,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "ess_is": 4.227070573477631,
+            "tail_index": "Finite(2.2998292530407816)"
+          },
+          "exact_blr_5d": {
+            "ess_is": 5.225277880043382,
+            "tail_index": "Finite(5.917129451212929)"
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_levy_curl_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 04 (Rust): Levy-Curl Transport (Pilot -> Frozen Plan -> Production antithetic stable bridges + curl gauge).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
       "id": "snap:posterior:cpu-1:core:single_pass_genbayes",
       "arena": "posterior",
       "output_contract": "distribution",
@@ -1013,9 +1245,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:07Z",
+      "verified_at": "2026-12-06T14:00:09Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:07Z",
+      "created_at": "2026-12-06T14:00:09Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "13",
@@ -1031,6 +1263,108 @@
       "harlequin_id": null,
       "codex_refs": [],
       "method_summary": "Paper 13: Single-pass calibrated generalized Bayes via MBAR path-sandwich bridges + PSIS smoothing on Colab CPU.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_nuts_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_nuts_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.833333,
+      "s_standard": 0.611111,
+      "s_precision": 0.0,
+      "primary_score": 0.611111,
+      "wall_s_median": 1.14068,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:10Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:10Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.5,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 0.833333
+          },
+          "Standard": {
+            "b_fast": 0.5,
+            "b_std": 0.666667,
+            "b_high": 0.666667,
+            "weighted_avg": 0.611111
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 1.78623,
+            "mean_err": 0.1157,
+            "spread_err": 0.0407,
+            "tail_err": 0.0164,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0383
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.70639,
+            "mean_err": 0.0585,
+            "spread_err": 0.0385,
+            "tail_err": 0.0111,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0263
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "ffi_ctypes_callback",
+        "ffi_build_s": 212.293
+      },
+      "state": "verified",
+      "method_family": "numenomics_nuts_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Numenomics Rust multinomial NUTS (4 chains x 400+400) via libnumenomics_ffi.so ctypes C-ABI blackbox callbacks directly into apin_eval targets.",
       "delta_summary": null,
       "decision": "submitted",
       "t_train_s": null,
@@ -1062,9 +1396,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:08Z",
+      "verified_at": "2026-12-06T14:00:11Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:08Z",
+      "created_at": "2026-12-06T14:00:11Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "08",
@@ -1080,6 +1414,349 @@
       "harlequin_id": null,
       "codex_refs": [],
       "method_summary": "Paper 08: Automatic latent-block Schur marginalization + defensive Student-t quadrature + PSIS polish on Colab CPU (S_std=0.750 in 1.23s; beats CmdStan and Stanli warm on core).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_nuts_native_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_nuts_native_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 1.0,
+      "s_standard": 0.833333,
+      "s_precision": 0.0,
+      "primary_score": 0.833333,
+      "wall_s_median": 0.03805,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:12Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:12Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 0.833333,
+            "b_std": 0.833333,
+            "b_high": 0.833333,
+            "weighted_avg": 0.833333
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.05558,
+            "mean_err": 0.0605,
+            "spread_err": 0.0555,
+            "tail_err": 0.0194,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0433
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.02672,
+            "mean_err": 0.075,
+            "spread_err": 0.0261,
+            "tail_err": 0.012,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0305
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03805,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "max_rhat": 1.0061655069278854,
+            "min_ess_bulk": 319.5096655097149,
+            "n_divergent": 0
+          },
+          "exact_blr_5d": {
+            "max_rhat": 1.0036141598681632,
+            "min_ess_bulk": 1105.8007418483858,
+            "n_divergent": 0
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_nuts_native_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Numenomics compiled Rust multinomial NUTS (4 chains x 400+400, single-thread native Rust).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_jet_sheaf_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_jet_sheaf_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 0.166667,
+      "primary_score": 1.0,
+      "wall_s_median": 0.0059,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:13Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:13Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.00726,
+            "mean_err": 0.0339,
+            "spread_err": 0.04,
+            "tail_err": 0.0116,
+            "query_err": 0.0,
+            "asinh_mmd": 0.025
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.00465,
+            "mean_err": 0.0398,
+            "spread_err": 0.0319,
+            "tail_err": 0.0103,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0298
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.0059,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "ess_is": 1359.0043995027308,
+            "n_charts": 4,
+            "tail_index": "Finite(0.10414775388529728)"
+          },
+          "exact_blr_5d": {
+            "ess_is": 1477.9514111867168,
+            "n_charts": 1,
+            "tail_index": "Finite(-1.622350600084666)"
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_jet_sheaf_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 01 (Rust): Jet-Sheaf Atlas (multi-start blackbox charts + FD 4th-order radial Taylor collapse + HzPsis).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_polished_inla_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_polished_inla_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 0.0,
+      "primary_score": 1.0,
+      "wall_s_median": 0.00456,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:14Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:14Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.00437,
+            "mean_err": 0.0508,
+            "spread_err": 0.0435,
+            "tail_err": 0.0155,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0341
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.00474,
+            "mean_err": 0.0677,
+            "spread_err": 0.0353,
+            "tail_err": 0.0109,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0254
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.00456,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "ess_is": 886.9114994060488,
+            "tail_index": "Finite(-0.046785660794311866)"
+          },
+          "exact_blr_5d": {
+            "ess_is": 1035.5881455330266,
+            "tail_index": "Finite(-0.7326285942139081)"
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_polished_inla_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 08 (Rust): Polished Black-Box INLA (faer Cholesky Schur marginalization + defensive Student-t + HzPsis IMH polish).",
       "delta_summary": null,
       "decision": "submitted",
       "t_train_s": null,
@@ -1111,9 +1788,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:09Z",
+      "verified_at": "2026-12-06T14:00:15Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:09Z",
+      "created_at": "2026-12-06T14:00:15Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -1251,9 +1928,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:10Z",
+      "verified_at": "2026-12-06T14:00:16Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:10Z",
+      "created_at": "2026-12-06T14:00:16Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -1404,9 +2081,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:11Z",
+      "verified_at": "2026-12-06T14:00:17Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:11Z",
+      "created_at": "2026-12-06T14:00:17Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -1544,9 +2221,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:12Z",
+      "verified_at": "2026-12-06T14:00:18Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:12Z",
+      "created_at": "2026-12-06T14:00:18Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "04",
@@ -1578,6 +2255,482 @@
       "failure_mode": null
     },
     {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_levy_curl_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_levy_curl_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.02134,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:19Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:19Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 0.02265,
+            "mean_err": 0.9257,
+            "spread_err": 1.2731,
+            "tail_err": 0.4556,
+            "query_err": 0.465,
+            "asinh_mmd": 0.5421
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.0208,
+            "mean_err": 0.8795,
+            "spread_err": 1.0673,
+            "tail_err": 0.5053,
+            "query_err": 0.365,
+            "asinh_mmd": 0.3647
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.00848,
+            "mean_err": 0.0361,
+            "spread_err": 0.2486,
+            "tail_err": 0.0691,
+            "query_err": 0.0413,
+            "asinh_mmd": 0.0903
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.01196,
+            "mean_err": 0.2575,
+            "spread_err": 1.8186,
+            "tail_err": 0.3368,
+            "query_err": null,
+            "asinh_mmd": 0.2232
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 0.63558,
+            "mean_err": 1.1582,
+            "spread_err": null,
+            "tail_err": 0.8266,
+            "query_err": 0.0,
+            "asinh_mmd": 0.5119
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.02163,
+            "mean_err": 0.7523,
+            "spread_err": 0.816,
+            "tail_err": 0.3429,
+            "query_err": 0.4325,
+            "asinh_mmd": 0.339
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.02134,
+        "sample_diagnostics": {
+          "exact_bimodal_2d": {
+            "ess_is": 23.305774066278417,
+            "tail_index": "Finite(0.8077688985138736)"
+          },
+          "exact_multimodal_4d": {
+            "ess_is": 104.96496540538593,
+            "tail_index": "Finite(0.09249452946943999)"
+          },
+          "exact_student_t_4d": {
+            "ess_is": 337.9198178334135,
+            "tail_index": "Finite(0.1168056059290222)"
+          },
+          "exact_funnel_10d": {
+            "ess_is": 7.725060880984183,
+            "tail_index": "Finite(3.250419447593505)"
+          },
+          "ill_cond_gaussian_100d": {
+            "ess_is": 1.0,
+            "tail_index": "Finite(55.27439100587109)"
+          },
+          "student_t_mix_10d": {
+            "ess_is": 3.7270805603328734,
+            "tail_index": "Finite(0.8421858397074248)"
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_levy_curl_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 04 (Rust): Levy-Curl Transport (Pilot -> Frozen Plan -> Production antithetic stable bridges + curl gauge).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_polished_inla_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_polished_inla_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.00544,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:20Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:20Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 4e-05,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.00446,
+            "mean_err": 0.9802,
+            "spread_err": 1.3028,
+            "tail_err": 0.5272,
+            "query_err": 0.55,
+            "asinh_mmd": 0.3602
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.00341,
+            "mean_err": 0.0727,
+            "spread_err": 0.5713,
+            "tail_err": 0.1389,
+            "query_err": 0.05,
+            "asinh_mmd": 0.1373
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.00737,
+            "mean_err": 11.9327,
+            "spread_err": 22.6723,
+            "tail_err": 0.95,
+            "query_err": 16.8915,
+            "asinh_mmd": 0.5878
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 0.10315,
+            "mean_err": 1.2927,
+            "spread_err": 0.5601,
+            "tail_err": 0.2922,
+            "query_err": 0.0,
+            "asinh_mmd": 0.2995
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.00391,
+            "mean_err": 0.8898,
+            "spread_err": 1.1588,
+            "tail_err": 0.5516,
+            "query_err": 0.55,
+            "asinh_mmd": 0.2781
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.00544,
+        "sample_diagnostics": {
+          "exact_multimodal_4d": {
+            "ess_is": 1061.4690855100125,
+            "tail_index": "Finite(-0.7260893288551095)"
+          },
+          "exact_student_t_4d": {
+            "ess_is": 190.55257944208645,
+            "tail_index": "Finite(0.6239748104011247)"
+          },
+          "exact_funnel_10d": {
+            "ess_is": 1.263418066930969,
+            "tail_index": "Finite(2.375270029711587)"
+          },
+          "ill_cond_gaussian_100d": {
+            "ess_is": 13.611483308474849,
+            "tail_index": "Finite(1.0127822552956274)"
+          },
+          "student_t_mix_10d": {
+            "ess_is": 3.666472301338575,
+            "tail_index": "Finite(0.6998758921580267)"
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_polished_inla_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 08 (Rust): Polished Black-Box INLA (faer Cholesky Schur marginalization + defensive Student-t + HzPsis IMH polish).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_nuts_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_nuts_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.111111,
+      "s_standard": 0.055556,
+      "s_precision": 0.0,
+      "primary_score": 0.055556,
+      "wall_s_median": 3.87451,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:21Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:21Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.055556,
+            "b_std": 0.111111,
+            "b_high": 0.166667,
+            "weighted_avg": 0.111111
+          },
+          "Standard": {
+            "b_fast": 0.055556,
+            "b_std": 0.055556,
+            "b_high": 0.055556,
+            "weighted_avg": 0.055556
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 2.6333,
+            "mean_err": 0.4929,
+            "spread_err": 0.1396,
+            "tail_err": 0.0587,
+            "query_err": 0.25,
+            "asinh_mmd": 0.2764
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 3.36659,
+            "mean_err": 0.4242,
+            "spread_err": 0.6172,
+            "tail_err": 0.193,
+            "query_err": 0.2,
+            "asinh_mmd": 0.17
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.85375,
+            "mean_err": 0.0142,
+            "spread_err": 0.1567,
+            "tail_err": 0.0192,
+            "query_err": 0.0175,
+            "asinh_mmd": 0.0423
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 3.94411,
+            "mean_err": 0.2354,
+            "spread_err": 0.3917,
+            "tail_err": 0.1244,
+            "query_err": 0.3327,
+            "asinh_mmd": 0.0774
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 36.62011,
+            "mean_err": 0.0636,
+            "spread_err": 0.0665,
+            "tail_err": 0.0223,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0423
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 7.12439,
+            "mean_err": 0.1395,
+            "spread_err": 0.1649,
+            "tail_err": 0.0157,
+            "query_err": 0.0969,
+            "asinh_mmd": 0.0628
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "ffi_ctypes_callback",
+        "ffi_build_s": 212.293
+      },
+      "state": "verified",
+      "method_family": "numenomics_nuts_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Numenomics Rust multinomial NUTS (4 chains x 400+400) via libnumenomics_ffi.so ctypes C-ABI blackbox callbacks directly into apin_eval targets.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
       "id": "snap:posterior:cpu-1:frontier:compiler_reparam_hmc",
       "arena": "posterior",
       "output_contract": "distribution",
@@ -1598,9 +2751,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:13Z",
+      "verified_at": "2026-12-06T14:00:22Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:13Z",
+      "created_at": "2026-12-06T14:00:22Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "07",
@@ -1617,6 +2770,356 @@
       "harlequin_id": null,
       "codex_refs": [],
       "method_summary": "Paper 07: White-box jaxpr compiler-pass reparameterization + triangular flattening bijection + BlackJAX NUTS on Colab CPU.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_nuts_native_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_nuts_native_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.444444,
+      "s_standard": 0.166667,
+      "s_precision": 0.0,
+      "primary_score": 0.166667,
+      "wall_s_median": 0.03673,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:23Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:23Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.388889,
+            "b_std": 0.388889,
+            "b_high": 0.555556,
+            "weighted_avg": 0.444444
+          },
+          "Standard": {
+            "b_fast": 0.111111,
+            "b_std": 0.111111,
+            "b_high": 0.277778,
+            "weighted_avg": 0.166667
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 0.02858,
+            "mean_err": 0.4865,
+            "spread_err": 0.1377,
+            "tail_err": 0.045,
+            "query_err": 0.25,
+            "asinh_mmd": 0.275
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.02284,
+            "mean_err": 0.4397,
+            "spread_err": 0.7295,
+            "tail_err": 0.1929,
+            "query_err": 0.3,
+            "asinh_mmd": 0.2139
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.03152,
+            "mean_err": 0.0249,
+            "spread_err": 0.1295,
+            "tail_err": 0.0148,
+            "query_err": 0.0156,
+            "asinh_mmd": 0.0289
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.07501,
+            "mean_err": 0.4484,
+            "spread_err": 0.7881,
+            "tail_err": 0.2383,
+            "query_err": null,
+            "asinh_mmd": 0.1443
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 14.23042,
+            "mean_err": 0.057,
+            "spread_err": 0.0486,
+            "tail_err": 0.0194,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0427
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.04495,
+            "mean_err": 0.1163,
+            "spread_err": 0.1325,
+            "tail_err": 0.0192,
+            "query_err": 0.0563,
+            "asinh_mmd": 0.0469
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03673,
+        "sample_diagnostics": {
+          "exact_bimodal_2d": {
+            "max_rhat": 1.5338248101527197,
+            "min_ess_bulk": 7.194922908159679,
+            "n_divergent": 0
+          },
+          "exact_multimodal_4d": {
+            "max_rhat": 1.52778259470222,
+            "min_ess_bulk": 7.1938128308384535,
+            "n_divergent": 0
+          },
+          "exact_student_t_4d": {
+            "max_rhat": 1.0039036991470982,
+            "min_ess_bulk": 958.7574677309171,
+            "n_divergent": 0
+          },
+          "exact_funnel_10d": {
+            "max_rhat": 1.1126165773586134,
+            "min_ess_bulk": 30.753415200740978,
+            "n_divergent": 0
+          },
+          "ill_cond_gaussian_100d": {
+            "max_rhat": 1.0066821949799656,
+            "min_ess_bulk": 757.1579805697926,
+            "n_divergent": 0
+          },
+          "student_t_mix_10d": {
+            "max_rhat": 1.0471258244690258,
+            "min_ess_bulk": 68.3876159096725,
+            "n_divergent": 0
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_nuts_native_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Numenomics compiled Rust multinomial NUTS (4 chains x 400+400, single-thread native Rust).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_jet_sheaf_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_jet_sheaf_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.222222,
+      "s_standard": 0.222222,
+      "s_precision": 0.133333,
+      "primary_score": 0.222222,
+      "wall_s_median": 0.0098,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:24Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:24Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.222222,
+            "b_std": 0.222222,
+            "b_high": 0.222222,
+            "weighted_avg": 0.222222
+          },
+          "Standard": {
+            "b_fast": 0.222222,
+            "b_std": 0.222222,
+            "b_high": 0.222222,
+            "weighted_avg": 0.222222
+          },
+          "Precision": {
+            "b_fast": 0.133333,
+            "b_std": 0.133333,
+            "b_high": 0.133333,
+            "weighted_avg": 0.133333
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 0.01291,
+            "mean_err": 0.0219,
+            "spread_err": 0.006,
+            "tail_err": 0.0099,
+            "query_err": 0.0092,
+            "asinh_mmd": 0.0203
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.0147,
+            "mean_err": 0.4506,
+            "spread_err": 0.6948,
+            "tail_err": 0.1894,
+            "query_err": 0.2,
+            "asinh_mmd": 0.1702
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.00307,
+            "mean_err": 0.0322,
+            "spread_err": 0.2214,
+            "tail_err": 0.0774,
+            "query_err": 0.05,
+            "asinh_mmd": 0.1017
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.0035,
+            "mean_err": 13.3779,
+            "spread_err": null,
+            "tail_err": 0.95,
+            "query_err": 49.3009,
+            "asinh_mmd": 0.6024
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 0.18216,
+            "mean_err": 0.6547,
+            "spread_err": 5.4819,
+            "tail_err": 0.6546,
+            "query_err": 0.0,
+            "asinh_mmd": 0.4229
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.00802,
+            "mean_err": 0.313,
+            "spread_err": 0.85,
+            "tail_err": 0.1378,
+            "query_err": 0.1058,
+            "asinh_mmd": 0.1617
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.0098,
+        "sample_diagnostics": {
+          "exact_bimodal_2d": {
+            "ess_is": 1475.1613614620435,
+            "n_charts": 3,
+            "tail_index": "Finite(-1.4848971743152346)"
+          },
+          "exact_multimodal_4d": {
+            "ess_is": 1486.2770886024964,
+            "n_charts": 2,
+            "tail_index": "Finite(-1.3367468865465701)"
+          },
+          "exact_student_t_4d": {
+            "ess_is": 54.06906983755044,
+            "n_charts": 1,
+            "tail_index": "Finite(0.6727662853193309)"
+          },
+          "exact_funnel_10d": {
+            "ess_is": 1.0,
+            "n_charts": 1,
+            "tail_index": "Finite(0.04595260666028707)"
+          },
+          "ill_cond_gaussian_100d": {
+            "ess_is": 1.0013537222168796,
+            "n_charts": 2,
+            "tail_index": "Finite(4.535423505017572)"
+          },
+          "student_t_mix_10d": {
+            "ess_is": 22.62246692726917,
+            "n_charts": 3,
+            "tail_index": "Finite(1.1768427657078409)"
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_jet_sheaf_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 01 (Rust): Jet-Sheaf Atlas (multi-start blackbox charts + FD 4th-order radial Taylor collapse + HzPsis).",
       "delta_summary": null,
       "decision": "submitted",
       "t_train_s": null,
@@ -1648,9 +3151,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:14Z",
+      "verified_at": "2026-12-06T14:00:25Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:14Z",
+      "created_at": "2026-12-06T14:00:25Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "01",
@@ -1702,9 +3205,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:15Z",
+      "verified_at": "2026-12-06T14:00:26Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:15Z",
+      "created_at": "2026-12-06T14:00:26Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -1842,9 +3345,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:16Z",
+      "verified_at": "2026-12-06T14:00:27Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:16Z",
+      "created_at": "2026-12-06T14:00:27Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -1982,9 +3485,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:17Z",
+      "verified_at": "2026-12-06T14:00:28Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:17Z",
+      "created_at": "2026-12-06T14:00:28Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2122,9 +3625,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:18Z",
+      "verified_at": "2026-12-06T14:00:29Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:18Z",
+      "created_at": "2026-12-06T14:00:29Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2235,9 +3738,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:19Z",
+      "verified_at": "2026-12-06T14:00:30Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:19Z",
+      "created_at": "2026-12-06T14:00:30Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2378,9 +3881,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:20Z",
+      "verified_at": "2026-12-06T14:00:31Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:20Z",
+      "created_at": "2026-12-06T14:00:31Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2518,9 +4021,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:21Z",
+      "verified_at": "2026-12-06T14:00:32Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:21Z",
+      "created_at": "2026-12-06T14:00:32Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2618,9 +4121,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:22Z",
+      "verified_at": "2026-12-06T14:00:33Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:22Z",
+      "created_at": "2026-12-06T14:00:33Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "10",
@@ -2695,6 +4198,236 @@
       "failure_mode": null
     },
     {
+      "id": "snap:posterior:cpu-N:core:numenomics_coalescence_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "numenomics_coalescence_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 0.166667,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0296,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:34Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:34Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.01478,
+            "mean_err": 0.1955,
+            "spread_err": 0.0945,
+            "tail_err": 0.0521,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0705
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.04195,
+            "mean_err": 7.0425,
+            "spread_err": 2.2598,
+            "tail_err": 0.05,
+            "query_err": 0.0,
+            "asinh_mmd": 0.5945
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.0296,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "coalescence_rate": 0.984375,
+            "median_tau": 67,
+            "n_replicates": 64
+          },
+          "exact_blr_5d": {
+            "coalescence_rate": 0.0,
+            "median_tau": null,
+            "n_replicates": 64
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_coalescence_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 10 (Rust): Coalescence Unbiased HMC (64 parallel rayon L-lag coupled HMC + two-scale reflection-maximal MALA chains).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:numenomics_nuts_native_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "numenomics_nuts_native_rust",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "Rust",
+      "s_exploratory": 1.0,
+      "s_standard": 0.833333,
+      "s_precision": 0.0,
+      "primary_score": 0.833333,
+      "wall_s_median": 0.03984,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:35Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:35Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 0.833333,
+            "b_std": 0.833333,
+            "b_high": 0.833333,
+            "weighted_avg": 0.833333
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.05243,
+            "mean_err": 0.0605,
+            "spread_err": 0.0555,
+            "tail_err": 0.0194,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0433
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.02563,
+            "mean_err": 0.075,
+            "spread_err": 0.0261,
+            "tail_err": 0.012,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0305
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03984,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "max_rhat": 1.0061655069278854,
+            "min_ess_bulk": 319.5096655097149,
+            "n_divergent": 0
+          },
+          "exact_blr_5d": {
+            "max_rhat": 1.0036141598681632,
+            "min_ess_bulk": 1105.8007418483858,
+            "n_divergent": 0
+          }
+        }
+      },
+      "state": "verified",
+      "method_family": "numenomics_nuts_native_rust",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": "warm",
+      "training_provenance": null,
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Numenomics compiled Rust multinomial NUTS (4 chains x 400+400, parallel rayon native Rust).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": null,
+      "t_infer_s": null,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
       "id": "snap:posterior:gpu-T4:gpu:blackjax_nuts_t4",
       "arena": "posterior",
       "output_contract": "distribution",
@@ -2715,9 +4448,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:23Z",
+      "verified_at": "2026-12-06T14:00:36Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:23Z",
+      "created_at": "2026-12-06T14:00:36Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2825,9 +4558,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:24Z",
+      "verified_at": "2026-12-06T14:00:37Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:24Z",
+      "created_at": "2026-12-06T14:00:37Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -2935,9 +4668,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:25Z",
+      "verified_at": "2026-12-06T14:00:38Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:25Z",
+      "created_at": "2026-12-06T14:00:38Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -3045,9 +4778,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:26Z",
+      "verified_at": "2026-12-06T14:00:39Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:26Z",
+      "created_at": "2026-12-06T14:00:39Z",
       "source": "baseline_snapshot",
       "metrics": {
         "budgets_s": {
@@ -3155,9 +4888,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:27Z",
+      "verified_at": "2026-12-06T14:00:40Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:27Z",
+      "created_at": "2026-12-06T14:00:40Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3208,9 +4941,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:28Z",
+      "verified_at": "2026-12-06T14:00:41Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:28Z",
+      "created_at": "2026-12-06T14:00:41Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3261,9 +4994,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:29Z",
+      "verified_at": "2026-12-06T14:00:42Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:29Z",
+      "created_at": "2026-12-06T14:00:42Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3314,9 +5047,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:30Z",
+      "verified_at": "2026-12-06T14:00:43Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:30Z",
+      "created_at": "2026-12-06T14:00:43Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3367,9 +5100,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:31Z",
+      "verified_at": "2026-12-06T14:00:44Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:31Z",
+      "created_at": "2026-12-06T14:00:44Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3420,9 +5153,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:32Z",
+      "verified_at": "2026-12-06T14:00:45Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:32Z",
+      "created_at": "2026-12-06T14:00:45Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3453,13 +5186,13 @@
       "failure_mode": null
     },
     {
-      "id": "snap:repeated:gpu-T4:amortized:per_dataset_hmc_t4",
-      "arena": "repeated",
+      "id": "snap:core:gpu-T4:core:per_dataset_hmc_t4",
+      "arena": "amortized",
       "output_contract": "distribution",
       "access_contract": "blackbox",
       "workload": "repeated(100)",
       "hardware_profile": "gpu-T4",
-      "suite": "amortized",
+      "suite": "core",
       "method": "per_dataset_hmc_t4",
       "author": "apin-colab-baseline",
       "author_tier": "admin",
@@ -3473,9 +5206,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:33Z",
+      "verified_at": "2026-12-06T14:00:46Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:33Z",
+      "created_at": "2026-12-06T14:00:46Z",
       "source": "baseline_snapshot",
       "metrics": {
         "families": [
@@ -3526,13 +5259,412 @@
       "failure_mode": null
     },
     {
-      "id": "snap:repeated:gpu-T4:amortized:aegis_amortized_exact",
-      "arena": "repeated",
+      "id": "snap:amortized:gpu-T4:core:sbi_npe_nsf",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "sbi_npe_nsf",
+      "author": "apin-colab-baseline",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "pytorch",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.132175,
+      "wall_s_median": 0.023517,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:47Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:47Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 344.5359,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 10000,
+            "t_train_s": 274.0061,
+            "t_infer_s": 0.023377,
+            "mean_energy_score": 0.14389,
+            "se_energy_score": 0.00943,
+            "worst_stratum_energy_score": 0.16187,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.1379,
+                "diag_coverage_50": 0.5833,
+                "diag_coverage_90": 0.9083
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.16187,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.825
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5625,
+            "diag_coverage_90": 0.8875,
+            "diag_sbc_ks_stat": 0.1861,
+            "diag_sbc_ks_p": 0.1098,
+            "total_wall_by_k": {
+              "1": 274.0295,
+              "10": 274.24,
+              "100": 276.3456,
+              "1000": 297.4009
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 10000,
+            "t_train_s": 368.0318,
+            "t_infer_s": 0.023658,
+            "mean_energy_score": 0.12046,
+            "se_energy_score": 0.01016,
+            "worst_stratum_energy_score": 0.14741,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.11147,
+                "diag_coverage_50": 0.4778,
+                "diag_coverage_90": 0.8778
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.14741,
+                "diag_coverage_50": 0.3667,
+                "diag_coverage_90": 0.8333
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.45,
+            "diag_coverage_90": 0.8667,
+            "diag_sbc_ks_stat": 0.1942,
+            "diag_sbc_ks_p": 0.0852,
+            "total_wall_by_k": {
+              "1": 368.0555,
+              "10": 368.2687,
+              "100": 370.4013,
+              "1000": 391.7267
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "sbi_npe_nsf",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Official peer baseline: sbi NPE (PyTorch Neural Spline Flow) trained under fixed N_sim meter.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 321.0189,
+      "t_infer_s": 0.023517,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:amortized:gpu-T4:core:bayesflow2_coupling_flow",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "bayesflow2_coupling_flow",
+      "author": "apin-colab-baseline",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "jax/keras3",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.127475,
+      "wall_s_median": 0.167245,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:48Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:48Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 213.43,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 10000,
+            "t_train_s": 44.9193,
+            "t_infer_s": 0.158252,
+            "mean_energy_score": 0.13708,
+            "se_energy_score": 0.00844,
+            "worst_stratum_energy_score": 0.14161,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.13557,
+                "diag_coverage_50": 0.6,
+                "diag_coverage_90": 0.9167
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.14161,
+                "diag_coverage_50": 0.45,
+                "diag_coverage_90": 0.925
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5625,
+            "diag_coverage_90": 0.9187,
+            "diag_sbc_ks_stat": 0.1486,
+            "diag_sbc_ks_p": 0.3088,
+            "total_wall_by_k": {
+              "1": 46.6212,
+              "10": 47.6893,
+              "100": 58.3697,
+              "1000": 165.1736
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 10000,
+            "t_train_s": 47.4506,
+            "t_infer_s": 0.176239,
+            "mean_energy_score": 0.11787,
+            "se_energy_score": 0.00875,
+            "worst_stratum_energy_score": 0.14357,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.10931,
+                "diag_coverage_50": 0.4333,
+                "diag_coverage_90": 0.9
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.14357,
+                "diag_coverage_50": 0.4,
+                "diag_coverage_90": 0.8333
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.425,
+            "diag_coverage_90": 0.8833,
+            "diag_sbc_ks_stat": 0.205,
+            "diag_sbc_ks_p": 0.0596,
+            "total_wall_by_k": {
+              "1": 49.3131,
+              "10": 50.5101,
+              "100": 62.4803,
+              "1000": 182.1814
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "bayesflow2_coupling_flow",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Official peer baseline: BayesFlow 2.0 CouplingFlow (Keras 3 + JAX backend) trained under fixed N_sim meter.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 46.185,
+      "t_infer_s": 0.167245,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:amortized:gpu-T4:core:aegis_amortized_exact",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "aegis_amortized_exact",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "jax",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.93904,
+      "wall_s_median": 0.125938,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:49Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:49Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 176.585,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 10000,
+            "t_train_s": 49.4242,
+            "t_infer_s": 0.107947,
+            "mean_energy_score": 1.09241,
+            "se_energy_score": 0.09282,
+            "worst_stratum_energy_score": 1.75851,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.87038,
+                "diag_coverage_50": 0.0167,
+                "diag_coverage_90": 0.025
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 1.75851,
+                "diag_coverage_50": 0.025,
+                "diag_coverage_90": 0.05
+              }
+            ],
+            "mean_heldout_log_q": 26.0239,
+            "diag_coverage_50": 0.0187,
+            "diag_coverage_90": 0.0312,
+            "diag_sbc_ks_stat": 0.9601,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 53.5589,
+              "10": 53.6012,
+              "100": 54.0241,
+              "1000": 58.2535
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 10000,
+            "t_train_s": 51.8698,
+            "t_infer_s": 0.14393,
+            "mean_energy_score": 0.78567,
+            "se_energy_score": 0.07269,
+            "worst_stratum_energy_score": 1.16309,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.65986,
+                "diag_coverage_50": 0.0778,
+                "diag_coverage_90": 0.1556
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 1.16309,
+                "diag_coverage_50": 0.0333,
+                "diag_coverage_90": 0.1
+              }
+            ],
+            "mean_heldout_log_q": 4.9615,
+            "diag_coverage_50": 0.0667,
+            "diag_coverage_90": 0.1417,
+            "diag_sbc_ks_stat": 0.9103,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 57.4136,
+              "10": 57.4629,
+              "100": 57.9551,
+              "1000": 62.8778
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "aegis_amortized_exact",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU (strict simulator-only on SBI, self-healing IS on Amortized).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 50.647,
+      "t_infer_s": 0.125938,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:core:gpu-T4:core:aegis_amortized_exact",
+      "arena": "amortized",
       "output_contract": "distribution",
       "access_contract": "whitebox",
       "workload": "repeated(100)",
       "hardware_profile": "gpu-T4",
-      "suite": "amortized",
+      "suite": "core",
       "method": "aegis_amortized_exact",
       "author": "apin-colab-paper",
       "author_tier": "admin",
@@ -3546,9 +5678,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:34Z",
+      "verified_at": "2026-12-06T14:00:50Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:34Z",
+      "created_at": "2026-12-06T14:00:50Z",
       "source": "baseline_snapshot",
       "metrics": {
         "families": [
@@ -3599,6 +5731,1244 @@
       "failure_mode": null
     },
     {
+      "id": "snap:amortized:gpu-T4:core:prior_only_control",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "prior_only_control",
+      "author": "apin-colab-control",
+      "author_tier": "admin",
+      "agent_model": "negative-control",
+      "language": "python",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 1.253085,
+      "wall_s_median": 4e-05,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:51Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:51Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 0.04,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 4.7e-05,
+            "mean_energy_score": 1.36525,
+            "se_energy_score": 0.08009,
+            "worst_stratum_energy_score": 2.07213,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 1.12962,
+                "diag_coverage_50": 0.6333,
+                "diag_coverage_90": 0.95
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.07213,
+                "diag_coverage_50": 0.25,
+                "diag_coverage_90": 0.725
+              }
+            ],
+            "mean_heldout_log_q": -5.7807,
+            "diag_coverage_50": 0.5375,
+            "diag_coverage_90": 0.8938,
+            "diag_sbc_ks_stat": 0.974,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0005,
+              "100": 0.0047,
+              "1000": 0.0467
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 3.3e-05,
+            "mean_energy_score": 1.14092,
+            "se_energy_score": 0.06471,
+            "worst_stratum_energy_score": 1.65687,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.96894,
+                "diag_coverage_50": 0.5333,
+                "diag_coverage_90": 0.9667
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 1.65687,
+                "diag_coverage_50": 0.2333,
+                "diag_coverage_90": 0.8333
+              }
+            ],
+            "mean_heldout_log_q": -4.2461,
+            "diag_coverage_50": 0.4583,
+            "diag_coverage_90": 0.9333,
+            "diag_sbc_ks_stat": 0.9828,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0003,
+              "100": 0.0033,
+              "1000": 0.0328
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory prior-only negative control ignoring observations y_obs.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0,
+      "t_infer_s": 4e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:cpu-1:core:per_dataset_abc",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "per_dataset_abc",
+      "author": "apin-colab-baseline",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "python",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.884005,
+      "wall_s_median": 0.000897,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:52Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:52Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 2000,
+        "wall_k1000_s": 0.897,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.000221,
+            "mean_energy_score": 0.28581,
+            "worst_stratum_energy_score": 0.30656,
+            "diag_coverage_90": 0.9792,
+            "diag_sbc_ks_stat": 0.2647,
+            "total_time_k1000_s": 0.2144
+          },
+          {
+            "family": "slcp",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.000267,
+            "mean_energy_score": 2.32063,
+            "worst_stratum_energy_score": 3.13183,
+            "diag_coverage_90": 0.775,
+            "diag_sbc_ks_stat": 0.3222,
+            "total_time_k1000_s": 0.2644
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.001528,
+            "mean_energy_score": 0.88736,
+            "worst_stratum_energy_score": 1.01775,
+            "diag_coverage_90": 0.8792,
+            "diag_sbc_ks_stat": 0.2649,
+            "total_time_k1000_s": 1.4938
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.008698,
+            "mean_energy_score": 0.04222,
+            "worst_stratum_energy_score": 0.04516,
+            "diag_coverage_90": 0.8958,
+            "diag_sbc_ks_stat": 0.2169,
+            "total_time_k1000_s": 8.714
+          }
+        ]
+      },
+      "state": "verified",
+      "method_family": "per_dataset_abc",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Per-dataset local-linear regression ABC baseline on 4 sbibm stochastic simulators (cpu-1).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.000897,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:cpu-1:core:amortized_npe",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "amortized_npe",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "python",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.885368,
+      "wall_s_median": 7.6e-05,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:53Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:53Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 2000,
+        "wall_k1000_s": 0.0832,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 2000,
+            "t_train_s": 0.0006,
+            "t_infer_s": 6.2e-05,
+            "mean_energy_score": 0.3254,
+            "worst_stratum_energy_score": 0.33652,
+            "diag_coverage_90": 0.9583,
+            "diag_sbc_ks_stat": 0.3988,
+            "total_time_k1000_s": 0.0618
+          },
+          {
+            "family": "slcp",
+            "n_sim": 2000,
+            "t_train_s": 0.0017,
+            "t_infer_s": 0.0001,
+            "mean_energy_score": 2.2578,
+            "worst_stratum_energy_score": 2.36564,
+            "diag_coverage_90": 0.9,
+            "diag_sbc_ks_stat": 0.3038,
+            "total_time_k1000_s": 0.1005
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 2000,
+            "t_train_s": 0.0063,
+            "t_infer_s": 9e-05,
+            "mean_energy_score": 0.88682,
+            "worst_stratum_energy_score": 1.1036,
+            "diag_coverage_90": 0.8958,
+            "diag_sbc_ks_stat": 0.2456,
+            "total_time_k1000_s": 0.0957
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 2000,
+            "t_train_s": 0.0199,
+            "t_infer_s": 6.2e-05,
+            "mean_energy_score": 0.07145,
+            "worst_stratum_energy_score": 0.09664,
+            "diag_coverage_90": 0.9583,
+            "diag_sbc_ks_stat": 0.2026,
+            "total_time_k1000_s": 0.08
+          }
+        ]
+      },
+      "state": "verified",
+      "method_family": "amortized_npe",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Amortized polynomial-ridge conditional Gaussian NPE trained under fixed N_sim=2,000 meter (cpu-1).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0072,
+      "t_infer_s": 7.6e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:cpu-1:core:prior_only_control",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "prior_only_control",
+      "author": "apin-colab-control",
+      "author_tier": "admin",
+      "agent_model": "negative-control",
+      "language": "python",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 1.446828,
+      "wall_s_median": 2e-05,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:54Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:54Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 2000,
+        "wall_k1000_s": 0.02,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 1.4e-05,
+            "mean_energy_score": 0.56074,
+            "worst_stratum_energy_score": 0.76269,
+            "diag_coverage_90": 0.875,
+            "diag_sbc_ks_stat": 0.1435,
+            "total_time_k1000_s": 0.0133
+          },
+          {
+            "family": "slcp",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 1.6e-05,
+            "mean_energy_score": 2.61419,
+            "worst_stratum_energy_score": 2.91424,
+            "diag_coverage_90": 0.9083,
+            "diag_sbc_ks_stat": 0.1276,
+            "total_time_k1000_s": 0.0161
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 4e-05,
+            "mean_energy_score": 2.51439,
+            "worst_stratum_energy_score": 2.9107,
+            "diag_coverage_90": 0.9042,
+            "diag_sbc_ks_stat": 0.1531,
+            "total_time_k1000_s": 0.0391
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 2.3e-05,
+            "mean_energy_score": 0.09799,
+            "worst_stratum_energy_score": 0.1253,
+            "diag_coverage_90": 0.8958,
+            "diag_sbc_ks_stat": 0.1399,
+            "total_time_k1000_s": 0.0226
+          }
+        ]
+      },
+      "state": "verified",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory prior-only negative control ignoring observations y_obs.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0,
+      "t_infer_s": 2e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:bayesflow2_coupling_flow",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "bayesflow2_coupling_flow",
+      "author": "apin-colab-baseline",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "jax/keras3",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.738483,
+      "wall_s_median": 0.175168,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:55Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:55Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 219.1499,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 10000,
+            "t_train_s": 43.6926,
+            "t_infer_s": 0.174985,
+            "mean_energy_score": 0.23844,
+            "se_energy_score": 0.02567,
+            "worst_stratum_energy_score": 0.26932,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.22814,
+                "diag_coverage_50": 0.4167,
+                "diag_coverage_90": 0.9333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.26932,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.95
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.4375,
+            "diag_coverage_90": 0.9375,
+            "diag_sbc_ks_stat": 0.0863,
+            "diag_sbc_ks_p": 0.9017,
+            "total_wall_by_k": {
+              "1": 45.9768,
+              "10": 47.0649,
+              "100": 57.9463,
+              "1000": 166.7598
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 10000,
+            "t_train_s": 45.3716,
+            "t_infer_s": 0.184108,
+            "mean_energy_score": 1.92826,
+            "se_energy_score": 0.11954,
+            "worst_stratum_energy_score": 2.74328,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 1.65659,
+                "diag_coverage_50": 0.3733,
+                "diag_coverage_90": 0.94
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.74328,
+                "diag_coverage_50": 0.18,
+                "diag_coverage_90": 0.84
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.325,
+            "diag_coverage_90": 0.915,
+            "diag_sbc_ks_stat": 0.1495,
+            "diag_sbc_ks_p": 0.3018,
+            "total_wall_by_k": {
+              "1": 48.2413,
+              "10": 49.2785,
+              "100": 59.6507,
+              "1000": 163.372
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 10000,
+            "t_train_s": 43.988,
+            "t_infer_s": 0.17535,
+            "mean_energy_score": 0.75374,
+            "se_energy_score": 0.04039,
+            "worst_stratum_energy_score": 0.83374,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.72707,
+                "diag_coverage_50": 0.5233,
+                "diag_coverage_90": 0.8833
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.83374,
+                "diag_coverage_50": 0.44,
+                "diag_coverage_90": 0.89
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5025,
+            "diag_coverage_90": 0.885,
+            "diag_sbc_ks_stat": 0.1985,
+            "diag_sbc_ks_p": 0.0741,
+            "total_wall_by_k": {
+              "1": 46.2338,
+              "10": 47.3342,
+              "100": 58.3378,
+              "1000": 168.3745
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 10000,
+            "t_train_s": 42.8754,
+            "t_infer_s": 0.119495,
+            "mean_energy_score": 0.03349,
+            "se_energy_score": 0.00434,
+            "worst_stratum_energy_score": 0.03737,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.03737,
+                "diag_coverage_50": 0.5667,
+                "diag_coverage_90": 0.9667
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.02182,
+                "diag_coverage_50": 0.55,
+                "diag_coverage_90": 1.0
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5625,
+            "diag_coverage_90": 0.975,
+            "diag_sbc_ks_stat": 0.0793,
+            "diag_sbc_ks_p": 0.9458,
+            "total_wall_by_k": {
+              "1": 43.0994,
+              "10": 44.1507,
+              "100": 54.6643,
+              "1000": 159.7999
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "bayesflow2_coupling_flow",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Official peer baseline: BayesFlow 2.0 CouplingFlow (Keras 3 + JAX backend) trained under fixed N_sim meter.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 43.9819,
+      "t_infer_s": 0.175168,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:sbi_npe_nsf",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "sbi_npe_nsf",
+      "author": "apin-colab-baseline",
+      "author_tier": "admin",
+      "agent_model": "baseline",
+      "language": "pytorch",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 0.727708,
+      "wall_s_median": 0.024281,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:56Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:56Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 432.1499,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 10000,
+            "t_train_s": 412.3191,
+            "t_infer_s": 0.024599,
+            "mean_energy_score": 0.23617,
+            "se_energy_score": 0.02565,
+            "worst_stratum_energy_score": 0.26966,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.225,
+                "diag_coverage_50": 0.5167,
+                "diag_coverage_90": 0.85
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.26966,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.9
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5125,
+            "diag_coverage_90": 0.8625,
+            "diag_sbc_ks_stat": 0.0926,
+            "diag_sbc_ks_p": 0.8518,
+            "total_wall_by_k": {
+              "1": 412.4024,
+              "10": 412.6102,
+              "100": 414.6886,
+              "1000": 435.4718
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 10000,
+            "t_train_s": 404.6503,
+            "t_infer_s": 0.023962,
+            "mean_energy_score": 1.88745,
+            "se_energy_score": 0.1201,
+            "worst_stratum_energy_score": 2.74619,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 1.60121,
+                "diag_coverage_50": 0.62,
+                "diag_coverage_90": 0.94
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.74619,
+                "diag_coverage_50": 0.48,
+                "diag_coverage_90": 0.8
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.585,
+            "diag_coverage_90": 0.905,
+            "diag_sbc_ks_stat": 0.2166,
+            "diag_sbc_ks_p": 0.0397,
+            "total_wall_by_k": {
+              "1": 404.6747,
+              "10": 404.8902,
+              "100": 407.0458,
+              "1000": 428.602
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 10000,
+            "t_train_s": 408.1972,
+            "t_infer_s": 0.0298,
+            "mean_energy_score": 0.75926,
+            "se_energy_score": 0.04104,
+            "worst_stratum_energy_score": 0.8738,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.72108,
+                "diag_coverage_50": 0.54,
+                "diag_coverage_90": 0.8967
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.8738,
+                "diag_coverage_50": 0.4,
+                "diag_coverage_90": 0.8
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.505,
+            "diag_coverage_90": 0.8725,
+            "diag_sbc_ks_stat": 0.1759,
+            "diag_sbc_ks_p": 0.1491,
+            "total_wall_by_k": {
+              "1": 408.2275,
+              "10": 408.4956,
+              "100": 411.1765,
+              "1000": 437.9861
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 10000,
+            "t_train_s": 406.3092,
+            "t_infer_s": 0.023368,
+            "mean_energy_score": 0.02795,
+            "se_energy_score": 0.00394,
+            "worst_stratum_energy_score": 0.03283,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.03283,
+                "diag_coverage_50": 0.4833,
+                "diag_coverage_90": 0.9333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.01332,
+                "diag_coverage_50": 0.3,
+                "diag_coverage_90": 1.0
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.4375,
+            "diag_coverage_90": 0.95,
+            "diag_sbc_ks_stat": 0.1795,
+            "diag_sbc_ks_p": 0.1339,
+            "total_wall_by_k": {
+              "1": 406.3326,
+              "10": 406.5431,
+              "100": 408.6476,
+              "1000": 429.6931
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "sbi_npe_nsf",
+      "role": "baseline",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Official peer baseline: sbi NPE (PyTorch Neural Spline Flow) trained under fixed N_sim meter.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 407.8689,
+      "t_infer_s": 0.024281,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:aegis_amortized_exact",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "aegis_amortized_exact",
+      "author": "apin-colab-paper",
+      "author_tier": "admin",
+      "agent_model": "paper-contender",
+      "language": "jax",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 1.628085,
+      "wall_s_median": 0.099756,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:57Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:57Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 148.3775,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 10000,
+            "t_train_s": 50.718,
+            "t_infer_s": 0.101688,
+            "mean_energy_score": 0.62281,
+            "se_energy_score": 0.0614,
+            "worst_stratum_energy_score": 0.8331,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.55272,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.0333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.8331,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.0
+              }
+            ],
+            "mean_heldout_log_q": 13.1794,
+            "diag_coverage_50": 0.0,
+            "diag_coverage_90": 0.025,
+            "diag_sbc_ks_stat": 0.5739,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 54.6203,
+              "10": 54.6585,
+              "100": 55.0397,
+              "1000": 58.8518
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 10000,
+            "t_train_s": 48.9506,
+            "t_infer_s": 0.110574,
+            "mean_energy_score": 3.41325,
+            "se_energy_score": 0.19057,
+            "worst_stratum_energy_score": 4.67523,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.99259,
+                "diag_coverage_50": 0.0267,
+                "diag_coverage_90": 0.06
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 4.67523,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.1
+              }
+            ],
+            "mean_heldout_log_q": 33.3513,
+            "diag_coverage_50": 0.02,
+            "diag_coverage_90": 0.07,
+            "diag_sbc_ks_stat": 0.7984,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 53.2094,
+              "10": 53.2473,
+              "100": 53.6261,
+              "1000": 57.414
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 10000,
+            "t_train_s": 48.114,
+            "t_infer_s": 0.097507,
+            "mean_energy_score": 2.29998,
+            "se_energy_score": 0.13517,
+            "worst_stratum_energy_score": 2.71904,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.1603,
+                "diag_coverage_50": 0.1033,
+                "diag_coverage_90": 0.2233
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.71904,
+                "diag_coverage_50": 0.08,
+                "diag_coverage_90": 0.14
+              }
+            ],
+            "mean_heldout_log_q": 55.0573,
+            "diag_coverage_50": 0.0975,
+            "diag_coverage_90": 0.2025,
+            "diag_sbc_ks_stat": 0.8555,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 51.8518,
+              "10": 51.8893,
+              "100": 52.2643,
+              "1000": 56.0144
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 10000,
+            "t_train_s": 46.7032,
+            "t_infer_s": 0.097824,
+            "mean_energy_score": 0.1763,
+            "se_energy_score": 0.01908,
+            "worst_stratum_energy_score": 0.20081,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.16813,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.05
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.20081,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.0
+              }
+            ],
+            "mean_heldout_log_q": 20.1779,
+            "diag_coverage_50": 0.0,
+            "diag_coverage_90": 0.0375,
+            "diag_sbc_ks_stat": 0.5349,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 50.451,
+              "10": 50.4891,
+              "100": 50.8701,
+              "1000": 54.68
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "aegis_amortized_exact",
+      "role": "contender",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU (strict simulator-only on SBI, self-healing IS on Amortized).",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 48.6215,
+      "t_infer_s": 0.099756,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:prior_only_control",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "prior_only_control",
+      "author": "apin-colab-control",
+      "author_tier": "admin",
+      "agent_model": "negative-control",
+      "language": "python",
+      "s_exploratory": null,
+      "s_standard": null,
+      "s_precision": null,
+      "primary_score": 1.369325,
+      "wall_s_median": 6.2e-05,
+      "evals_median": null,
+      "provenance": "verified",
+      "verified_by": "apin-colab",
+      "verified_at": "2026-12-06T14:00:58Z",
+      "release_id": "v3-arena-v1",
+      "created_at": "2026-12-06T14:00:58Z",
+      "source": "baseline_snapshot",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 0.062,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 3.8e-05,
+            "mean_energy_score": 0.53057,
+            "se_energy_score": 0.02766,
+            "worst_stratum_energy_score": 0.73839,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.4613,
+                "diag_coverage_50": 0.6167,
+                "diag_coverage_90": 0.9333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.73839,
+                "diag_coverage_50": 0.15,
+                "diag_coverage_90": 0.7
+              }
+            ],
+            "mean_heldout_log_q": -1.3863,
+            "diag_coverage_50": 0.5,
+            "diag_coverage_90": 0.875,
+            "diag_sbc_ks_stat": 0.1172,
+            "diag_sbc_ks_p": 0.6008,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0004,
+              "100": 0.0037,
+              "1000": 0.0365
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 4.7e-05,
+            "mean_energy_score": 2.56262,
+            "se_energy_score": 0.10034,
+            "worst_stratum_energy_score": 3.25199,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.33284,
+                "diag_coverage_50": 0.56,
+                "diag_coverage_90": 0.9733
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 3.25199,
+                "diag_coverage_50": 0.3,
+                "diag_coverage_90": 0.8
+              }
+            ],
+            "mean_heldout_log_q": -8.9588,
+            "diag_coverage_50": 0.495,
+            "diag_coverage_90": 0.93,
+            "diag_sbc_ks_stat": 0.1795,
+            "diag_sbc_ks_p": 0.1342,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0005,
+              "100": 0.0047,
+              "1000": 0.046
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.000127,
+            "mean_energy_score": 2.27357,
+            "se_energy_score": 0.11028,
+            "worst_stratum_energy_score": 2.70589,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.12947,
+                "diag_coverage_50": 0.55,
+                "diag_coverage_90": 0.9633
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.70589,
+                "diag_coverage_50": 0.38,
+                "diag_coverage_90": 0.85
+              }
+            ],
+            "mean_heldout_log_q": -12.3027,
+            "diag_coverage_50": 0.5075,
+            "diag_coverage_90": 0.935,
+            "diag_sbc_ks_stat": 0.209,
+            "diag_sbc_ks_p": 0.052,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0013,
+              "100": 0.0126,
+              "1000": 0.1263
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 7.7e-05,
+            "mean_energy_score": 0.11054,
+            "se_energy_score": 0.00969,
+            "worst_stratum_energy_score": 0.11245,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.10991,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.8833
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.11245,
+                "diag_coverage_50": 0.4,
+                "diag_coverage_90": 0.85
+              }
+            ],
+            "mean_heldout_log_q": 2.3734,
+            "diag_coverage_50": 0.475,
+            "diag_coverage_90": 0.875,
+            "diag_sbc_ks_stat": 0.087,
+            "diag_sbc_ks_p": 0.8969,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0008,
+              "100": 0.0077,
+              "1000": 0.076
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "state": "verified",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "precision": null,
+      "timing_mode": null,
+      "training_provenance": "verifier_metered",
+      "certified": null,
+      "harlequin_id": null,
+      "codex_refs": [],
+      "method_summary": "Mandatory prior-only negative control ignoring observations y_obs.",
+      "delta_summary": null,
+      "decision": "submitted",
+      "t_train_s": 0.0,
+      "t_infer_s": 6.2e-05,
+      "tpr_seen": null,
+      "tpr_held_out": null,
+      "fpr_ucb_95": null,
+      "cert_violations": null,
+      "failure_mode": null
+    },
+    {
       "id": "snap:audit:cpu-1:diagnostics:nuts_mmd_baseline",
       "arena": "audit",
       "output_contract": "audit",
@@ -3619,9 +6989,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:35Z",
+      "verified_at": "2026-12-06T14:00:59Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:35Z",
+      "created_at": "2026-12-06T14:00:59Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3673,9 +7043,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:36Z",
+      "verified_at": "2026-12-06T14:01:00Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:36Z",
+      "created_at": "2026-12-06T14:01:00Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3727,9 +7097,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:37Z",
+      "verified_at": "2026-12-06T14:01:01Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:37Z",
+      "created_at": "2026-12-06T14:01:01Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3781,9 +7151,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:38Z",
+      "verified_at": "2026-12-06T14:01:02Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:38Z",
+      "created_at": "2026-12-06T14:01:02Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3839,9 +7209,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:39Z",
+      "verified_at": "2026-12-06T14:01:03Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:39Z",
+      "created_at": "2026-12-06T14:01:03Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -3897,9 +7267,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:40Z",
+      "verified_at": "2026-12-06T14:01:04Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:40Z",
+      "created_at": "2026-12-06T14:01:04Z",
       "source": "baseline_snapshot",
       "metrics": {
         "paper": "09",
@@ -3950,9 +7320,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:41Z",
+      "verified_at": "2026-12-06T14:01:05Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:41Z",
+      "created_at": "2026-12-06T14:01:05Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -4008,9 +7378,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:42Z",
+      "verified_at": "2026-12-06T14:01:06Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:42Z",
+      "created_at": "2026-12-06T14:01:06Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -4066,9 +7436,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:43Z",
+      "verified_at": "2026-12-06T14:01:07Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:43Z",
+      "created_at": "2026-12-06T14:01:07Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -4124,9 +7494,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:44Z",
+      "verified_at": "2026-12-06T14:01:08Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:44Z",
+      "created_at": "2026-12-06T14:01:08Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -4183,9 +7553,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:45Z",
+      "verified_at": "2026-12-06T14:01:09Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:45Z",
+      "created_at": "2026-12-06T14:01:09Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -4242,9 +7612,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:46Z",
+      "verified_at": "2026-12-06T14:01:10Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:46Z",
+      "created_at": "2026-12-06T14:01:10Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {
@@ -4301,9 +7671,9 @@
       "evals_median": null,
       "provenance": "verified",
       "verified_by": "apin-colab",
-      "verified_at": "2026-12-06T14:00:47Z",
+      "verified_at": "2026-12-06T14:01:11Z",
       "release_id": "v3-arena-v1",
-      "created_at": "2026-12-06T14:00:47Z",
+      "created_at": "2026-12-06T14:01:11Z",
       "source": "baseline_snapshot",
       "metrics": {
         "cpu": {

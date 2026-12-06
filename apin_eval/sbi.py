@@ -1,21 +1,26 @@
-"""Repeated(K) amortized & simulator-only SBI arena for apin v3 (V3_SPEC Section 3.4).
+"""First-class SBI (simulator-only, likelihood-free) & Amortized (tractable likelihood) arenas for apin v3.
 
-Implements:
-- Both `log_p`-enabled generative families (amortized posterior inference) and
-  `simulator`-only generative families (`simulate(theta, rng)` without `log_density`, SBI)
-  on demonstrably informative observations.
+Cleanly separates:
+- **`sbi` arena** (`access="simulator"`, `has_log_density == False`):
+  Strictly likelihood-free `sbibm`-grade stochastic simulators (`two_moons`, `slcp`,
+  `bernoulli_glm`, `stochastic_sir`) + legacy summary/AR(1) simulators.
+  Exposes ONLY `sample_prior` and `simulate(theta, rng)` — never `make_oracle` / `log_density`.
+- **`amortized` arena** (`access="blackbox"` / `"whitebox"`, `has_log_density == True`):
+  Tractable-likelihood generative families evaluated across repeated $K$ observations
+  (`amortized_linear_4d`, `amortized_harmonic_3d`).
+
+Shared evaluation engine for both arenas:
 - Two-phase metered lifecycle:
   * `train(family, train_budget, rng) -> FrozenArtifact` with verifier-controlled RNG
-    and explicit `artifact_provenance` (`"trained_under_meter"` vs `"supplied_artifact"`).
-  * `infer(artifact, y_obs, oracle, infer_budget, rng)` on fresh verifier-generated
+    and explicit `artifact_provenance` (`"trained_under_meter"` vs `"inference_with_supplied_artifact"`).
+  * `infer(artifact, family, y_obs, oracle, infer_budget, rng)` on fresh verifier-generated
     `(theta*, y*)` draws.
 - Strictly proper scoring rules paired on identical `(theta*, y*)` draws:
-  * Exact weighted Energy Score (particle-duplication & weight-split invariant).
+  * Exact weighted Energy Score (lower is better, particle-duplication & weight-split invariant).
   * Held-out `log q(theta* | y_obs)` when a normalized density is provided.
-- Diagnostics ONLY (never a pass/fail gate): Modrak data-dependent SBC + empirical
-  50% & 90% central coverage.
-- Total all-in wall time `T_train + K * T_infer` at fixed `K in {1, 10, 100, 1000}`
-  (never fragile break-even ratios).
+- Paper 12 local strata (`bulk` vs `tail_rare`) Energy Score & coverage diagnostics (likelihood-free safe).
+- Diagnostics ONLY (never a pass/fail gate): Modrak Global SBC + empirical 50% & 90% central coverage.
+- Total all-in wall time `T_train + K * T_infer` at fixed `K in {1, 10, 100, 1000}` and fixed `N_sim`.
 - Head-to-head methods + mandatory prior-only negative control.
 """
 
@@ -23,7 +28,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Literal, Protocol, Sequence
 
 import numpy as np
@@ -66,14 +71,13 @@ def weighted_energy_score(
     d_true = np.linalg.norm(x - y, axis=1)
     term1 = float(np.dot(w, d_true))
 
-    # Pairwise Euclidean distance matrix
     d_pair = cdist(x, x, metric="euclidean")
     term2 = 0.5 * float(w @ (d_pair @ w))
     return float(term1 - term2)
 
 
 # ---------------------------------------------------------------------------
-# Generative family contracts (log_p-enabled & simulator-only)
+# Generative family contracts (log_p-enabled amortized & simulator-only SBI)
 # ---------------------------------------------------------------------------
 
 
@@ -113,8 +117,17 @@ class GenerativeFamily:
     def has_log_density(self) -> bool:
         return self.make_oracle is not None
 
+    @property
+    def arena(self) -> Literal["sbi", "amortized"]:
+        return "sbi" if self.access == "simulator" else "amortized"
+
     def task_contract(self, k: int) -> TaskContract:
         return TaskContract(output="distribution", access=self.access, workload=WorkloadSpec.repeated(k))
+
+
+# ---------------------------------------------------------------------------
+# Tractable-likelihood Amortized families (`arena = "amortized"`)
+# ---------------------------------------------------------------------------
 
 
 def make_amortized_gaussian_linear_family(seed: int = 301) -> GenerativeFamily:
@@ -237,6 +250,241 @@ def make_amortized_nonlinear_harmonic_family() -> GenerativeFamily:
     )
 
 
+# ---------------------------------------------------------------------------
+# sbibm-Grade Simulator-Only SBI Families (`arena = "sbi"`, NO log_density!)
+# ---------------------------------------------------------------------------
+
+
+def make_two_moons_family() -> GenerativeFamily:
+    """`sbibm` Two Moons 2D crescent bimodal simulator (Greenberg et al. 2019; Lueckmann et al. 2021).
+
+    Strictly likelihood-free (`access="simulator"`, `make_oracle=None`).
+    Prior: Uniform([-1, 1]^2). Observation: 2D shifted crescent.
+    """
+    theta_dim = 2
+    obs_dim = 2
+    log_prior_const = -theta_dim * math.log(2.0)
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.uniform(-1.0, 1.0, size=(n, theta_dim))
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        single = th.ndim == 1
+        arr = th.reshape(1, theta_dim) if single else th
+        n = arr.shape[0]
+        a = rng.uniform(-0.5 * math.pi, 0.5 * math.pi, size=n)
+        r = rng.normal(0.1, 0.01, size=n)
+        p0 = r * np.cos(a) + 0.25
+        p1 = r * np.sin(a)
+        x0 = p0 - np.abs(arr[:, 0] + arr[:, 1]) * inv_sqrt2
+        x1 = p1 + (-arr[:, 0] + arr[:, 1]) * inv_sqrt2
+        out = np.column_stack([x0, x1])
+        return out[0] if single else out
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        if np.all((th >= -1.0) & (th <= 1.0)):
+            return float(log_prior_const)
+        return -1e9
+
+    return GenerativeFamily(
+        family_id="two_moons",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="simulator",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=None,
+        description="sbibm Two Moons: 2D crescent bimodal posterior simulator (strictly likelihood-free).",
+    )
+
+
+def make_slcp_family() -> GenerativeFamily:
+    """`sbibm` SLCP (Simple Likelihood Complex Posterior, Papamakarios et al. 2019).
+
+    Strictly likelihood-free (`access="simulator"`, `make_oracle=None`).
+    Prior: Uniform([-3, 3]^5). Observation: 4 i.i.d. 2D draws -> 8D vector with 4-mode symmetry.
+    """
+    theta_dim = 5
+    obs_dim = 8
+    log_prior_const = -theta_dim * math.log(6.0)
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.uniform(-3.0, 3.0, size=(n, theta_dim))
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        single = th.ndim == 1
+        arr = th.reshape(1, theta_dim) if single else th
+        n = arr.shape[0]
+        m0 = arr[:, 0:1]
+        m1 = arr[:, 1:2]
+        s1 = (arr[:, 2] * arr[:, 2] + 1e-4)[:, None]
+        s2 = (arr[:, 3] * arr[:, 3] + 1e-4)[:, None]
+        rho = np.tanh(arr[:, 4])[:, None]
+        eps = rng.normal(0.0, 1.0, size=(n, 4, 2))
+        z0 = m0 + s1 * eps[:, :, 0]
+        z1 = m1 + (rho * s2) * eps[:, :, 0] + (s2 * np.sqrt(np.maximum(1.0 - rho * rho, 1e-8))) * eps[:, :, 1]
+        out = np.empty((n, obs_dim), dtype=np.float64)
+        out[:, 0::2] = z0
+        out[:, 1::2] = z1
+        return out[0] if single else out
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        if np.all((th >= -3.0) & (th <= 3.0)):
+            return float(log_prior_const)
+        return -1e9
+
+    return GenerativeFamily(
+        family_id="slcp",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="simulator",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=None,
+        description="sbibm SLCP: 5D parameters -> 8D observations with 4-mode posterior symmetry (likelihood-free).",
+    )
+
+
+def make_bernoulli_glm_family(seed: int = 411) -> GenerativeFamily:
+    """`sbibm` Bernoulli GLM simulator (`theta_dim=10, obs_dim=10`, Lueckmann et al. 2021).
+
+    Strictly likelihood-free (`access="simulator"`, `make_oracle=None`).
+    Prior: intercept N(0, 2^2) + 9D smooth temporal filter prior.
+    Observation: 10D sufficient statistics from T=100 Bernoulli trials.
+    """
+    theta_dim = 10
+    obs_dim = 10
+    n_trials = 100
+    rng_design = np.random.default_rng(seed)
+    X = rng_design.normal(0.0, 1.0, size=(n_trials, theta_dim - 1))
+
+    # Smooth temporal precision for filter weights theta[1:10]
+    m = theta_dim - 1
+    F = np.eye(m, dtype=np.float64)
+    for i in range(1, m):
+        F[i, i - 1] = -1.0
+    Q_filter = F.T @ F + 0.25 * np.eye(m, dtype=np.float64)
+    cov_filter = np.linalg.inv(Q_filter)
+
+    prior_cov = np.zeros((theta_dim, theta_dim), dtype=np.float64)
+    prior_cov[0, 0] = 4.0
+    prior_cov[1:, 1:] = cov_filter
+    prior_chol = np.linalg.cholesky(prior_cov)
+    prior_log_det = 2.0 * float(np.sum(np.log(np.diag(prior_chol))))
+    c_prior = -0.5 * (theta_dim * math.log(2.0 * math.pi) + prior_log_det)
+    inv_sqrt_t = 1.0 / math.sqrt(float(n_trials))
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return rng.standard_normal((n, theta_dim)) @ prior_chol.T
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        single = th.ndim == 1
+        arr = th.reshape(1, theta_dim) if single else th
+        eta = arr[:, 0:1] + arr[:, 1:] @ X.T
+        prob = 1.0 / (1.0 + np.exp(-np.clip(eta, -30.0, 30.0)))
+        spikes = (rng.random(prob.shape) < prob).astype(np.float64)
+        s0 = np.sum(spikes, axis=1, keepdims=True) * inv_sqrt_t
+        s_filter = ((spikes - 0.5) @ X) * inv_sqrt_t
+        out = np.hstack([s0, s_filter])
+        return out[0] if single else out
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        sol = np.linalg.solve(prior_chol, th)
+        return float(c_prior - 0.5 * float(np.dot(sol, sol)))
+
+    return GenerativeFamily(
+        family_id="bernoulli_glm",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="simulator",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=None,
+        description="sbibm Bernoulli GLM: 10D intercept+filter parameters -> 10D trial sufficient statistics (likelihood-free).",
+    )
+
+
+def make_stochastic_sir_family() -> GenerativeFamily:
+    """`sbibm`-grade Stochastic SIR epidemic simulator (`theta_dim=2, obs_dim=10`).
+
+    Strictly likelihood-free (`access="simulator"`, `make_oracle=None`).
+    Parameters: infection & recovery rates `(beta, gamma)` with LogNormal priors.
+    Simulator: vectorized tau-leaping stochastic compartmental epidemic over 160 days,
+    emitting 10 noisy Binomial prevalence observations across the epidemic curve.
+    """
+    theta_dim = 2
+    obs_dim = 10
+    pop_n = 1000
+    i0 = 10
+    s0 = pop_n - i0
+    n_steps = 160
+    obs_steps = set(range(16, n_steps + 1, 16))  # 10 evenly spaced time points
+    mu_log = np.array([math.log(0.4), math.log(0.125)], dtype=np.float64)
+    sd_log = np.array([0.5, 0.2], dtype=np.float64)
+    c_lognorm = -0.5 * theta_dim * math.log(2.0 * math.pi) - float(np.sum(np.log(sd_log)))
+
+    def sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return np.exp(mu_log[None, :] + rng.standard_normal((n, theta_dim)) * sd_log[None, :])
+
+    def simulate(theta: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        th = np.asarray(theta, dtype=np.float64)
+        single = th.ndim == 1
+        arr = th.reshape(1, theta_dim) if single else th
+        n = arr.shape[0]
+        beta = np.clip(arr[:, 0], 1e-4, 10.0)
+        gamma = np.clip(arr[:, 1], 1e-4, 5.0)
+
+        S = np.full(n, s0, dtype=np.int64)
+        I = np.full(n, i0, dtype=np.int64)
+        out = np.empty((n, obs_dim), dtype=np.float64)
+        col = 0
+        inv_n = 1.0 / float(pop_n)
+
+        for step in range(1, n_steps + 1):
+            lam_inf = np.clip(beta * S * I * inv_n, 0.0, 1e6)
+            lam_rec = np.clip(gamma * I, 0.0, 1e6)
+            d_inf = np.minimum(S, rng.poisson(lam_inf))
+            d_rec = np.minimum(I, rng.poisson(lam_rec))
+            S = S - d_inf
+            I = I + d_inf - d_rec
+            if step in obs_steps:
+                prev = np.clip(I * inv_n, 0.0, 1.0)
+                out[:, col] = rng.binomial(pop_n, prev) * inv_n
+                col += 1
+
+        return out[0] if single else out
+
+    def prior_log_density(theta: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        if np.any(th <= 0.0):
+            return -1e9
+        log_th = np.log(th)
+        z = (log_th - mu_log) / sd_log
+        return float(c_lognorm - float(np.sum(log_th)) - 0.5 * float(np.dot(z, z)))
+
+    return GenerativeFamily(
+        family_id="stochastic_sir",
+        theta_dim=theta_dim,
+        obs_dim=obs_dim,
+        access="simulator",
+        sample_prior=sample_prior,
+        simulate=simulate,
+        prior_log_density=prior_log_density,
+        make_oracle=None,
+        description="sbibm Stochastic SIR: 2D (beta, gamma) -> 10D noisy tau-leaping epidemic prevalence curve (likelihood-free).",
+    )
+
+
 def make_sbi_nonlinear_summary_family(seed: int = 307) -> GenerativeFamily:
     """Simulator-only 3D SBI family outputting summary statistics (NO log_density)."""
     rng_a = np.random.default_rng(seed)
@@ -249,7 +497,6 @@ def make_sbi_nonlinear_summary_family(seed: int = 307) -> GenerativeFamily:
         return rng.normal(0.0, 1.0, size=(n, theta_dim))
 
     def _sim_one(th: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-        # 16 noisy nonlinear draws -> 6D summary (mean and log-std per channel)
         loc = A @ th + 0.15 * np.tanh(th)
         scale = 0.25 + 0.15 * np.exp(0.35 * np.clip(th, -3.0, 3.0))
         u = loc[None, :] + rng.normal(0.0, 1.0, size=(16, 3)) * scale[None, :]
@@ -332,13 +579,24 @@ def make_sbi_ar1_trajectory_family() -> GenerativeFamily:
     )
 
 
-def build_repeated_families() -> tuple[GenerativeFamily, ...]:
-    """Return the default 4-family repeated(K) panel (2 log_p + 2 simulator-only SBI)."""
+def build_sbi_families(*, include_legacy: bool = False) -> tuple[GenerativeFamily, ...]:
+    """Return the first-class `sbi` arena panel (4 `sbibm`-grade stochastic simulators)."""
+    core = (
+        make_two_moons_family(),
+        make_slcp_family(),
+        make_bernoulli_glm_family(),
+        make_stochastic_sir_family(),
+    )
+    if include_legacy:
+        return core + (make_sbi_nonlinear_summary_family(), make_sbi_ar1_trajectory_family())
+    return core
+
+
+def build_amortized_families() -> tuple[GenerativeFamily, ...]:
+    """Return the first-class `amortized` arena panel (tractable-likelihood repeated-K families)."""
     return (
         make_amortized_gaussian_linear_family(),
         make_amortized_nonlinear_harmonic_family(),
-        make_sbi_nonlinear_summary_family(),
-        make_sbi_ar1_trajectory_family(),
     )
 
 
@@ -484,8 +742,8 @@ def _mvn_logpdf_chol(theta: np.ndarray, mean: np.ndarray, chol: np.ndarray) -> f
 class PerDatasetSolver:
     """Ordinary per-dataset solver (T_train = 0).
 
-    - On `log_p`-enabled families: Laplace approximation + defensive importance weighting.
-    - On `simulator`-only families: local-linear regression ABC per observation.
+    - On `amortized` (`log_p`-enabled) families: Laplace approximation + defensive importance weighting.
+    - On `sbi` (`simulator`-only) families: local-linear regression ABC per observation.
     """
 
     method_id = "per_dataset_solver"
@@ -543,7 +801,6 @@ class PerDatasetSolver:
         cov = (eigvecs * (1.0 / eigvals)) @ eigvecs.T + 1e-6 * np.eye(d)
         chol = np.linalg.cholesky(cov)
 
-        # Draw from slightly inflated Laplace proposal and importance-weight
         prop_chol = chol * 1.15
         draws = mode[None, :] + rng.standard_normal((n_draws, d)) @ prop_chol.T
         lps = oracle.log_joint(draws)
@@ -556,8 +813,6 @@ class PerDatasetSolver:
         return RepeatedInferenceOutput(
             draws=draws,
             log_weights=log_w,
-            # Importance-weighted particle forecast has no closed-form normalized density; omit log_q_fn
-            # so Energy Score and log score never evaluate mismatched forecasts.
             log_q_fn=None,
         )
 
@@ -568,7 +823,6 @@ class PerDatasetSolver:
         n_draws: int,
         rng: np.random.Generator,
     ) -> RepeatedInferenceOutput:
-        # Per-dataset simulation-based local-linear ABC (expensive per dataset!)
         n_sim = max(600, n_draws * 3)
         thetas = family.sample_prior(n_sim, rng)
         ys = family.simulate(thetas, rng)
@@ -580,12 +834,10 @@ class PerDatasetSolver:
         y_acc = ys[idx]
         d_acc = dists[idx]
         bw = float(np.max(d_acc)) + 1e-8
-        # Epanechnikov kernel weights
         u = d_acc / bw
         kw = np.maximum(1.0 - u * u, 1e-6)
         kw /= np.sum(kw)
 
-        # Beaumont et al. (2002) local-linear regression adjustment
         dy = (y_acc - y_obs[None, :]) / y_scale[None, :]
         X_reg = np.column_stack([np.ones(k_keep), dy])
         W = kw[:, None]
@@ -597,7 +849,6 @@ class PerDatasetSolver:
         return RepeatedInferenceOutput(
             draws=adj_draws,
             log_weights=np.log(kw),
-            # Weighted regression-adjusted ABC particles have no closed-form normalized density.
             log_q_fn=None,
         )
 
@@ -619,7 +870,7 @@ class AmortizedNPESolver:
     Fits a polynomial-basis ridge conditional mean + heteroscedastic residual covariance
     once from prior-predictive simulations `(theta_s, y_s)`, then infers each new `y_obs`
     in sub-millisecond wall time with exact normalized `log_q_fn`.
-    Works identically on both `log_p`-enabled and `simulator`-only SBI families.
+    Works identically on both `amortized` and `sbi` families.
     """
 
     method_id = "amortized_npe"
@@ -634,7 +885,6 @@ class AmortizedNPESolver:
         thetas = family.sample_prior(n_sim, rng)
         ys = family.simulate(thetas, rng)
 
-        # Split 80/20 into regression fit and residual covariance calibration
         n_fit = int(0.8 * n_sim)
         y_mean = np.mean(ys[:n_fit], axis=0)
         y_scale = np.std(ys[:n_fit], axis=0) + 1e-4
@@ -648,7 +898,6 @@ class AmortizedNPESolver:
         reg[0, 0] = 0.0
         W_mean = np.linalg.solve(Phi_fit.T @ Phi_fit + reg, Phi_fit.T @ thetas[:n_fit])
 
-        # Calibration residuals -> base correlation matrix + heteroscedastic log-var ridge
         resid_cal = thetas[n_fit:] - Phi_cal @ W_mean
         base_cov = np.cov(resid_cal, rowvar=False, ddof=1)
         if base_cov.ndim == 0:
@@ -656,18 +905,15 @@ class AmortizedNPESolver:
         base_cov = base_cov + 1e-4 * np.eye(family.theta_dim)
         base_sd = np.sqrt(np.diag(base_cov))
         corr = base_cov / np.outer(base_sd, base_sd)
-        # Ensure SPD correlation
         eigvals, eigvecs = np.linalg.eigh(corr)
         eigvals = np.maximum(eigvals, 1e-3)
         corr = (eigvecs * eigvals) @ eigvecs.T
         corr_chol = np.linalg.cholesky(corr)
 
-        # Fit gentle heteroscedastic log-scale adjustment from standardized |resid|
         log_r2 = np.log(resid_cal * resid_cal + 1e-4)
         reg_v = 2.0 * np.eye(p, dtype=np.float64)
         reg_v[0, 0] = 0.0
         W_logv = np.linalg.solve(Phi_cal.T @ Phi_cal + reg_v, Phi_cal.T @ log_r2)
-        # Calibrate scalar variance multiplier so average predicted var matches empirical resid_cal var
         pred_var_cal = np.exp(np.clip(Phi_cal @ W_logv, -8.0, 4.0))
         emp_var = np.mean(resid_cal * resid_cal, axis=0)
         var_scale = emp_var / np.maximum(np.mean(pred_var_cal, axis=0), 1e-6)
@@ -777,6 +1023,10 @@ class RepeatedBenchmarkReport:
     method_reports: tuple[RepeatedMethodReport, ...]
     paired_diffs: tuple[RepeatedPairedDiff, ...]
 
+    @property
+    def arena(self) -> Literal["sbi", "amortized"]:
+        return "sbi" if self.access == "simulator" else "amortized"
+
 
 def _assign_observation_strata(ys_obs: np.ndarray, *, tail_quantile: float = 0.75) -> dict[str, np.ndarray]:
     """Preregistered likelihood-free observation strata (`bulk` vs `tail_rare`).
@@ -791,7 +1041,6 @@ def _assign_observation_strata(ys_obs: np.ndarray, *, tail_quantile: float = 0.7
     norms = np.linalg.norm((y - y_mean) / y_std, axis=1)
     thr = float(np.quantile(norms, tail_quantile))
     tail_mask = norms > thr
-    # Guarantee at least 1 observation in tail_rare when n_eval >= 5 and norms vary
     if not np.any(tail_mask) and y.shape[0] >= 2:
         tail_mask[int(np.argmax(norms))] = True
     bulk_mask = ~tail_mask
@@ -842,7 +1091,6 @@ def evaluate_repeated_family(
         for i in range(n_eval):
             t0 = time.perf_counter()
             out = method.infer(artifact, family, ys_obs[i], oracles[i], infer_budget, infer_rng)
-            # Charge method-side density evaluation inside the inference clock so lazy work cannot escape.
             lq_val = float(out.log_q_fn(thetas_true[i])) if out.log_q_fn is not None else None
             walls.append(time.perf_counter() - t0)
 
@@ -852,7 +1100,6 @@ def evaluate_repeated_family(
             if lq_val is not None:
                 lq_list.append(lq_val)
 
-            # Diagnostics: empirical 50% and 90% central coverage across coordinates
             w = normalize_weights(out.draws.shape[0], out.log_weights)
             c50_i = 0
             c90_i = 0
@@ -869,8 +1116,6 @@ def evaluate_repeated_family(
             obs_cov50.append(c50_i / max(1, family.theta_dim))
             obs_cov90.append(c90_i / max(1, family.theta_dim))
 
-            # Diagnostic: Modrak data-dependent SBC rank (log_joint if available, else ||theta||^2)
-            # Resample weighted draws to unweighted ranks
             m_rank = min(64, out.draws.shape[0])
             pos = (rank_rng.random() + np.arange(m_rank)) / m_rank
             cdf = np.cumsum(w)
@@ -889,8 +1134,6 @@ def evaluate_repeated_family(
             sbc_ranks.append((r_val + float(rank_rng.random())) / (m_rank + 1.0))
 
         es_arr = np.asarray(es_list, dtype=np.float64)
-        # Account for any one-time first-call setup/compile overhead once per workload:
-        # steady_infer is the mean over calls 1..n_eval-1, setup_extra = max(0, walls[0] - steady_infer).
         steady_infer = float(np.mean(walls[1:])) if len(walls) > 1 else float(walls[0])
         setup_extra = max(0.0, float(walls[0]) - steady_infer)
         mean_infer = float(np.mean(walls))
@@ -957,7 +1200,6 @@ def evaluate_repeated_family(
             )
         )
 
-    # Paired differences on identical (theta*, y*) draws
     diffs: list[RepeatedPairedDiff] = []
     for i in range(len(reports)):
         for j in range(i + 1, len(reports)):
@@ -990,18 +1232,70 @@ def evaluate_repeated_family(
     )
 
 
-def format_repeated_report(report: RepeatedBenchmarkReport) -> str:
-    """Format a RepeatedBenchmarkReport into markdown tables."""
+def evaluate_sbi_family(
+    family: GenerativeFamily,
+    methods_and_artifacts: Sequence[tuple[RepeatedMethod, FrozenArtifact]],
+    *,
+    n_eval: int = 40,
+    infer_budget: int = 200,
+    k_grid: Sequence[int] = DEFAULT_K_GRID,
+    seed: int = 202605,
+) -> RepeatedBenchmarkReport:
+    """Strictly likelihood-free SBI arena evaluation (`access="simulator"`, `has_log_density == False`)."""
+    if family.access != "simulator" or family.has_log_density:
+        raise ValueError(
+            f"evaluate_sbi_family requires a simulator-only family without log_density, got "
+            f"family_id={family.family_id!r}, access={family.access!r}, has_log_density={family.has_log_density}"
+        )
+    return evaluate_repeated_family(
+        family,
+        methods_and_artifacts,
+        n_eval=n_eval,
+        infer_budget=infer_budget,
+        k_grid=k_grid,
+        seed=seed,
+    )
+
+
+def evaluate_amortized_family(
+    family: GenerativeFamily,
+    methods_and_artifacts: Sequence[tuple[RepeatedMethod, FrozenArtifact]],
+    *,
+    n_eval: int = 40,
+    infer_budget: int = 200,
+    k_grid: Sequence[int] = DEFAULT_K_GRID,
+    seed: int = 202605,
+) -> RepeatedBenchmarkReport:
+    """Tractable-likelihood Amortized arena evaluation (`has_log_density == True`)."""
+    if family.access == "simulator" or not family.has_log_density:
+        raise ValueError(
+            f"evaluate_amortized_family requires a tractable-likelihood family, got "
+            f"family_id={family.family_id!r}, access={family.access!r}, has_log_density={family.has_log_density}"
+        )
+    return evaluate_repeated_family(
+        family,
+        methods_and_artifacts,
+        n_eval=n_eval,
+        infer_budget=infer_budget,
+        k_grid=k_grid,
+        seed=seed,
+    )
+
+
+def format_sbi_report(report: RepeatedBenchmarkReport) -> str:
+    """Format an SBI or Amortized RepeatedBenchmarkReport into markdown tables."""
+    arena_label = "SBI Arena" if report.access == "simulator" else "Amortized Arena"
     k_cols = " | ".join(f"T(K={k})" for k in report.k_grid)
     lines = [
-        f"### Repeated(K) Arena — `{report.family_id}` (`access={report.access}`, `n_eval={report.n_eval}`)",
-        f"| Method | Provenance | Energy Score (↓) | Held-out log q (↑) | T_train (s) | T_infer (ms) | {k_cols} | [Diag] Cov50 / Cov90 | [Diag] SBC KS (p) |",
-        "| --- | --- | ---: | ---: | ---: | ---: | "
+        f"### {arena_label} — `{report.family_id}` (`access={report.access}`, `n_eval={report.n_eval}`)",
+        f"| Method | Provenance | Energy Score (↓) | Worst Stratum ES (↓) | Held-out log q (↑) | T_train (s) | N_sim | T_infer (ms) | {k_cols} | [Diag] Cov50 / Cov90 | [Diag] SBC KS (p) |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | "
         + " | ".join(["---:"] * len(report.k_grid))
         + " | --- | --- |",
     ]
     for r in report.method_reports:
         lq_str = f"{r.mean_heldout_log_q:.3f} ± {r.se_heldout_log_q:.3f}" if r.mean_heldout_log_q is not None else "n/a"
+        ws_str = f"{r.worst_stratum_energy_score:.4f}" if r.worst_stratum_energy_score is not None else "n/a"
         tr_str = f"{r.train_wall_seconds:.4f}" if r.train_wall_seconds is not None else "supplied"
         k_vals = " | ".join(
             f"{r.total_wall_by_k[k]:.3f}s" if r.total_wall_by_k[k] is not None else "n/a"
@@ -1009,11 +1303,14 @@ def format_repeated_report(report: RepeatedBenchmarkReport) -> str:
         )
         lines.append(
             f"| {r.method_id} | {r.provenance} | {r.mean_energy_score:.4f} ± {r.se_energy_score:.4f} | "
-            f"{lq_str} | {tr_str} | {1e3 * r.mean_infer_wall_seconds:.2f} | {k_vals} | "
+            f"{ws_str} | {lq_str} | {tr_str} | {r.train_simulations} | {1e3 * r.mean_infer_wall_seconds:.2f} | {k_vals} | "
             f"{r.diag_coverage_50:.2f} / {r.diag_coverage_90:.2f} | "
             f"{r.diag_sbc_ks_stat:.3f} ({r.diag_sbc_ks_p:.3f}) |"
         )
     return "\n".join(lines)
+
+
+format_amortized_report = format_sbi_report
 
 
 __all__ = [
@@ -1031,13 +1328,21 @@ __all__ = [
     "RepeatedMethod",
     "RepeatedMethodReport",
     "RepeatedPairedDiff",
-    "build_repeated_families",
+    "build_amortized_families",
+    "build_sbi_families",
+    "evaluate_amortized_family",
     "evaluate_repeated_family",
-    "format_repeated_report",
+    "evaluate_sbi_family",
+    "format_amortized_report",
+    "format_sbi_report",
     "make_amortized_gaussian_linear_family",
     "make_amortized_nonlinear_harmonic_family",
+    "make_bernoulli_glm_family",
     "make_sbi_ar1_trajectory_family",
     "make_sbi_nonlinear_summary_family",
+    "make_slcp_family",
+    "make_stochastic_sir_family",
+    "make_two_moons_family",
     "meter_training",
     "weighted_energy_score",
     "wrap_supplied_artifact",

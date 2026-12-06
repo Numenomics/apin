@@ -2,7 +2,7 @@
 
 export const V3_RELEASE_ID = "v3-arena-v1";
 
-export const ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"] as const;
+export const ARENAS = ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"] as const;
 export type Arena = (typeof ARENAS)[number];
 
 export const OUTPUT_CONTRACTS = [
@@ -130,7 +130,15 @@ export const ARENA_RANKING: Record<
     stepMinAbsDelta: 0.02,
     stepMinRelImprovement: 0,
   },
-  repeated: {
+  amortized: {
+    direction: "asc",
+    metric: "Energy Score (lower is better)",
+    unitScore: false,
+    usesRungs: false,
+    stepMinAbsDelta: 0,
+    stepMinRelImprovement: 0.05,
+  },
+  sbi: {
     direction: "asc",
     metric: "Energy Score (lower is better)",
     unitScore: false,
@@ -164,15 +172,31 @@ export const ARENA_RANKING: Record<
   },
 };
 
-export function isCompatibleContract(arena: string, outputContract: string, workload: string): boolean {
+export function isCompatibleContract(
+  arena: string,
+  outputContract: string,
+  workload: string,
+  accessContract?: string
+): boolean {
   if (arena === "posterior") {
     return (outputContract === "distribution" || outputContract === "queries") && workload === "single";
   }
   if (arena === "evidence") {
     return outputContract === "evidence" && workload === "single";
   }
-  if (arena === "repeated") {
-    return outputContract === "distribution" && workload.startsWith("repeated(");
+  if (arena === "amortized") {
+    return (
+      outputContract === "distribution" &&
+      workload.startsWith("repeated(") &&
+      (accessContract === undefined || accessContract !== "simulator")
+    );
+  }
+  if (arena === "sbi") {
+    return (
+      outputContract === "distribution" &&
+      workload.startsWith("repeated(") &&
+      (accessContract === undefined || accessContract === "simulator")
+    );
   }
   if (arena === "audit") {
     return outputContract === "audit" && workload === "single";

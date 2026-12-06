@@ -42,7 +42,7 @@ from apin_eval.manifests import (
     make_rotated_rastrigin_20d,
 )
 from apin_eval.panels import ExactCorrelatedGaussianTarget, build_exact_corr_gauss_case
-from apin_eval.repeated import (
+from apin_eval.sbi import (
     AmortizedNPESolver,
     PerDatasetSolver,
     PriorOnlyNegativeControl,

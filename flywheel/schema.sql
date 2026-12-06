@@ -1,10 +1,10 @@
 -- apin Flywheel v3 D1 SQLite schema (clean-slate first-principles design).
--- Unified Research DAG + 6 Universal Arenas + Verifier-Owned Scoring + Bounded Reads.
+-- Unified Research DAG + 7 Universal Arenas + Verifier-Owned Scoring + Bounded Reads.
 
 CREATE TABLE IF NOT EXISTS submissions (
   id TEXT PRIMARY KEY,
-  -- Typed (Output, Access, Workload) task contract projected into 6 arenas x 3 unpooled hardware profiles
-  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'repeated', 'audit', 'optimum', 'pde')),
+  -- Typed (Output, Access, Workload) task contract projected into 7 arenas x 3 unpooled hardware profiles
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
   output_contract TEXT NOT NULL CHECK (output_contract IN ('distribution', 'queries', 'evidence', 'audit', 'optimum', 'pde_solution')),
   access_contract TEXT NOT NULL CHECK (access_contract IN ('blackbox', 'whitebox', 'simulator', 'multifidelity')),
   workload TEXT NOT NULL,
@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS verify_queue (
 CREATE TABLE IF NOT EXISTS claims (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
-  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'repeated', 'audit', 'optimum', 'pde')),
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
   hardware_profile TEXT CHECK (hardware_profile IS NULL OR hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
   suite TEXT,
   agent TEXT NOT NULL,
@@ -142,7 +142,7 @@ CREATE TABLE IF NOT EXISTS claims (
 CREATE TABLE IF NOT EXISTS notes (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('hypothesis', 'insight')),
-  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'evidence', 'repeated', 'audit', 'optimum', 'pde')),
+  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
   hardware_profile TEXT CHECK (hardware_profile IS NULL OR hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
   suite TEXT,
   title TEXT NOT NULL,
@@ -353,7 +353,7 @@ CREATE TABLE IF NOT EXISTS model_bench_campaigns (
   harness TEXT NOT NULL,
   harness_version TEXT,
   codex_mode TEXT NOT NULL CHECK (codex_mode IN ('off', 'on')),
-  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'repeated', 'audit', 'optimum', 'pde')),
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
   hardware_profile TEXT NOT NULL CHECK (hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
   suite TEXT NOT NULL,
   wall_s_cap REAL NOT NULL,

@@ -15,7 +15,7 @@ from typing import Any
 
 from .. import flywheel
 
-V3_ARENAS = frozenset({"posterior", "evidence", "repeated", "audit", "optimum", "pde"})
+V3_ARENAS = frozenset({"posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"})
 V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries", "evidence", "audit", "optimum", "pde_solution"})
 V3_ACCESS_CONTRACTS = frozenset({"blackbox", "whitebox", "simulator", "multifidelity"})
 V3_HARDWARE_PROFILES = frozenset({"cpu-1", "cpu-N", "gpu-T4"})
@@ -190,14 +190,17 @@ def cmd_v3_pde(args: argparse.Namespace) -> int:
 
 
 def cmd_v3_arenas(args: argparse.Namespace, *, root: Path) -> int:
-    """Run Slice 3 evidence / repeated(K) / audit arenas."""
+    """Run Slice 3 evidence / amortized / sbi / audit arenas."""
     mod = _load_slice3_module(root)
     sections: list[str] = []
     arena = args.arena
+    n_eval = getattr(args, "sbi_eval", 40)
     if arena in ("evidence", "all"):
         sections.append("## `evidence` Arena\n\n" + mod.run_evidence_arena(n_replicates=args.evidence_reps))
-    if arena in ("repeated", "all"):
-        sections.append("## `repeated(K)` Arena\n\n" + mod.run_repeated_arena(n_eval=args.repeated_eval))
+    if arena in ("amortized", "all"):
+        sections.append("## `amortized` Arena\n\n" + mod.run_amortized_arena(n_eval=n_eval))
+    if arena in ("sbi", "all"):
+        sections.append("## `sbi` Arena\n\n" + mod.run_sbi_arena(n_eval=n_eval))
     if arena in ("audit", "all"):
         sections.append("## `audit` Arena\n\n" + mod.run_audit_arena(n_eval_clean=args.audit_clean))
     print("\n\n---\n\n".join(sections))
@@ -313,13 +316,28 @@ def cmd_v3_yardstick(args: argparse.Namespace) -> int:
     return 1 if report.status == "drifted" else 0
 
 
-def _is_compatible_contract(arena: str, output_contract: str, workload: str) -> bool:
+def _is_compatible_contract(
+    arena: str,
+    output_contract: str,
+    workload: str,
+    access_contract: str | None = None,
+) -> bool:
     if arena == "posterior":
         return output_contract in ("distribution", "queries") and workload == "single"
     if arena == "evidence":
         return output_contract == "evidence" and workload == "single"
-    if arena == "repeated":
-        return output_contract == "distribution" and workload.startswith("repeated(")
+    if arena == "amortized":
+        return (
+            output_contract == "distribution"
+            and workload.startswith("repeated(")
+            and (access_contract is None or access_contract != "simulator")
+        )
+    if arena == "sbi":
+        return (
+            output_contract == "distribution"
+            and workload.startswith("repeated(")
+            and (access_contract is None or access_contract == "simulator")
+        )
     if arena == "audit":
         return output_contract == "audit" and workload == "single"
     if arena == "optimum":
@@ -359,7 +377,7 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
         and output_contract in V3_OUTPUT_CONTRACTS
         and isinstance(workload, str)
         and V3_WORKLOAD_RE.match(workload)
-        and not _is_compatible_contract(arena, output_contract, workload)
+        and not _is_compatible_contract(arena, output_contract, workload, access_contract if isinstance(access_contract, str) else None)
     ):
         errors.append(
             f"incompatible (arena, output_contract, workload): ({arena!r}, {output_contract!r}, {workload!r})"

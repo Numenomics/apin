@@ -57,9 +57,9 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             continue
         key = (arena, profile, suite)
         prev = best_by_view.get(key)
-        unit_score = arena != "repeated"
+        unit_score = arena not in ("amortized", "sbi")
         wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else None
-        if arena == "repeated":
+        if arena in ("amortized", "sbi"):
             if prev is None or float(ps) < prev:
                 best_by_view[key] = float(ps)
         else:
@@ -87,7 +87,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         ps = float(r["primary_score"])
         wall = r.get("wall_s_median")
         wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else float("inf")
-        if arena == "repeated":
+        if arena in ("amortized", "sbi"):
             return (ps, wall_f, str(r["id"]))
         prec = r.get("s_precision")
         expl = r.get("s_exploratory")
@@ -97,7 +97,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
 
     for key, view_runs in by_view.items():
         arena = key[0]
-        unit_score = arena != "repeated"
+        unit_score = arena not in ("amortized", "sbi")
         by_ts: dict[str, list[dict[str, Any]]] = {}
         for r in view_runs:
             ts = str(r.get("created_at") or default_ts)
@@ -119,7 +119,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
                 cps = float(cand["primary_score"])
                 cw = cand.get("wall_s_median")
                 cw_f = float(cw) if isinstance(cw, (int, float)) and cw > 0 else None
-                if arena == "repeated":
+                if arena in ("amortized", "sbi"):
                     return prev is None or (cps <= prev * 0.95 + 1e-12 and cps < prev)
                 if prev is None:
                     return cps > 0
@@ -146,7 +146,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             wall = best.get("wall_s_median")
             wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else None
             frontier_by_id[str(best["id"])] = 1
-            if arena == "repeated":
+            if arena in ("amortized", "sbi"):
                 best_by_view[key] = ps
             else:
                 if prev is None or ps > prev:
@@ -237,12 +237,12 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         "AND b.primary_score IS NOT NULL "
         "AND (b.arena <> 'optimum' OR COALESCE(b.cert_violations, 0) = 0) "
         "AND ("
-        "(submissions.arena = 'repeated' AND ("
+        "(submissions.arena IN ('amortized', 'sbi') AND ("
         "submissions.primary_score IS NULL "
         "OR submissions.primary_score >= b.primary_score "
         "OR submissions.primary_score > b.primary_score * 0.95 + 1e-12"
         ")) OR ("
-        "submissions.arena <> 'repeated' AND ("
+        "submissions.arena NOT IN ('amortized', 'sbi') AND ("
         "submissions.primary_score IS NULL "
         "OR ("
         "submissions.primary_score < b.primary_score + 0.02 - 1e-12 "

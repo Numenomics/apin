@@ -452,7 +452,8 @@ def test_v3_baseline_snapshot_includes_slices_1_through_6():
     data = json.loads(snap_path.read_text(encoding="utf-8"))
     arenas = {r["arena"] for r in data["runs"]}
     suites = {r["suite"] for r in data["runs"]}
-    assert {"posterior", "evidence", "repeated", "audit", "optimum", "pde"}.issubset(arenas)
+    assert set(data["arenas"]) == {"posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"}
+    assert {"posterior", "evidence", "amortized", "audit", "optimum", "pde"}.issubset(arenas)
     assert "nonconvex_certified" in suites
     assert "highd_forward" in suites
     assert "sciml_diagnostics" in data

@@ -467,7 +467,7 @@ export function validateVerifiedScores(
     if (primaryScore !== null && (primaryScore < 0 || primaryScore > 1)) {
       return { ok: false, outcome: out(400, { error: "invalid_score_range", field: "primary_score", range: [0, 1] }) };
     }
-  } else if (arena === "repeated") {
+  } else if (arena === "amortized" || arena === "sbi") {
     if (requirePassing && primaryScore === null) {
       return { ok: false, outcome: out(400, { error: "missing_primary_score", detail: "primary_score (Energy Score >= 0) is required" }) };
     }

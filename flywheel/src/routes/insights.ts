@@ -70,7 +70,12 @@ const ARENA_OBJECTIVES: Record<Arena, ObjectiveSpec[]> = {
     { key: "s_precision", direction: "max", get: (s) => s.s_precision },
     { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
   ],
-  repeated: [
+  amortized: [
+    { key: "primary_score", direction: "min", get: (s) => s.primary_score ?? s.claimed_primary_score },
+    { key: "t_train_s", direction: "min", get: (s) => s.t_train_s },
+    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
+  ],
+  sbi: [
     { key: "primary_score", direction: "min", get: (s) => s.primary_score ?? s.claimed_primary_score },
     { key: "t_train_s", direction: "min", get: (s) => s.t_train_s },
     { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
@@ -184,7 +189,7 @@ export const opPareto: Op = async ({ env }, args) => {
     //   - all: uses idx_submissions_progression (backwards scan on created_at DESC, id DESC) to bound candidates
     const orderClause =
       provenance === "verified"
-        ? a === "repeated"
+        ? a === "amortized" || a === "sbi"
           ? "ORDER BY primary_score ASC, wall_s_median ASC"
           : "ORDER BY primary_score DESC, s_precision DESC, s_exploratory DESC, wall_s_median ASC"
         : "ORDER BY created_at DESC, id DESC";

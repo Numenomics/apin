@@ -12,6 +12,8 @@ All numbers are loaded deterministically from the verified Google Colab run arti
   - `cpu_paper09_result.json` (Paper 09 stein_sos_moments on Optimum v2)
   - `gpu_t4_posterior_results.json` (Tesla T4: blackjax_nuts_t4, jax_hmc_baseline_fp32, Papers 02 & 11)
   - `gpu_t4_repeated_results.json` (Tesla T4: per_dataset_hmc_t4, Paper 12 aegis_amortized_exact)
+  - `gpu_t4_sbi_results.json` (Tesla T4: BayesFlow 2.0, sbi NPE, Paper 12 Aegis-ABI, Prior-only on SBI & Amortized)
+  - `cpu_numenomics_rust_results.json` (Compiled Rust `numenomics` engine: NUTS, Papers 01/04/08/10 on CPU-1 & CPU-N)
 
 Usage:
     uv run python scripts/export_v3_site_data.py
@@ -38,6 +40,17 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     suite = raw["suite"]
     method = raw["method"]
     role = raw.get("role", "contender")
+    run_id = raw.get("id") or f"snap:{arena}:{profile}:{suite}:{method}"
+
+    if arena == "repeated":
+        if suite == "sbi" or raw.get("access_contract") == "simulator":
+            arena = "sbi"
+            suite = "core"
+            run_id = run_id.replace("snap:repeated:", "snap:sbi:").replace(":sbi:", ":core:")
+        else:
+            arena = "amortized"
+            suite = "core"
+            run_id = run_id.replace("snap:repeated:", "snap:amortized:").replace(":amortized:", ":core:")
 
     # Enforce strict _is_compatible_contract mappings from harness.cli_ops.v3_ops
     if arena == "posterior":
@@ -46,9 +59,9 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     elif arena == "evidence":
         output_contract = "evidence"
         workload = "single"
-    elif arena == "repeated":
+    elif arena in ("amortized", "sbi"):
         output_contract = "distribution"
-        workload = "repeated(100)"
+        workload = raw.get("workload") if str(raw.get("workload", "")).startswith("repeated(") else "repeated(100)"
     elif arena == "audit":
         output_contract = "audit"
         workload = "single"
@@ -87,7 +100,7 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         training_provenance = None
 
     return {
-        "id": raw.get("id") or f"snap:{arena}:{profile}:{suite}:{method}",
+        "id": run_id,
         "arena": arena,
         "output_contract": output_contract,
         "access_contract": raw.get("access_contract", "blackbox"),
@@ -155,7 +168,8 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             rid = r.get("id") or f"snap:{r['arena']}:{r['hardware_profile']}:{r['suite']}:{r['method']}"
             if skip_ids and rid in skip_ids:
                 continue
-            by_id[rid] = _normalize_run(r)
+            norm = _normalize_run(r)
+            by_id[norm["id"]] = norm
 
     # 1. CPU SOTA peer baselines (base run, then patch, then nutpie)
     ingest("cpu_baselines_results.json")
@@ -189,9 +203,14 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         },
     )
     ingest("gpu_t4_repeated_results.json")
+    ingest("cpu_sbi_results.json")
+    ingest("gpu_t4_sbi_results.json")
+
+    # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
+    ingest("cpu_numenomics_rust_results.json")
 
     # Deterministic ordering: arena, hardware_profile, suite, role priority, ascending score for contenders
-    arena_order = {"posterior": 0, "evidence": 1, "repeated": 2, "audit": 3, "optimum": 4, "pde": 5}
+    arena_order = {"posterior": 0, "evidence": 1, "amortized": 2, "sbi": 3, "audit": 4, "optimum": 5, "pde": 6}
     prof_order = {"cpu-1": 0, "cpu-N": 1, "gpu-T4": 2}
     role_order = {"baseline": 0, "contender": 1, "negative_control": 2}
     runs = sorted(
@@ -201,7 +220,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             prof_order.get(r["hardware_profile"], 99),
             r["suite"],
             role_order.get(r["role"], 99),
-            float(r["primary_score"]) if r["arena"] != "repeated" else -float(r["primary_score"]),
+            float(r["primary_score"]) if r["arena"] not in ("amortized", "sbi") else -float(r["primary_score"]),
             r["method"],
         ),
     )
@@ -225,8 +244,11 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             "data/colab_runs/cpu_papers_part2_results.json",
             "data/colab_runs/gpu_t4_posterior_results.json",
             "data/colab_runs/gpu_t4_repeated_results.json",
+            "data/colab_runs/cpu_sbi_results.json",
+            "data/colab_runs/gpu_t4_sbi_results.json",
+            "data/colab_runs/cpu_numenomics_rust_results.json",
         ],
-        "arenas": ["posterior", "evidence", "repeated", "audit", "optimum", "pde"],
+        "arenas": ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"],
         "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"],
         "sciml_diagnostics": {
             "report": "docs/SLICE5_REPORT.md",

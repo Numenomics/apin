@@ -85,22 +85,41 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(badOpt.status, 400);
     assert.equal(badOpt.json.error, "unsound_certificate_score");
 
-    // Repeated(K) with incompatible workload rejected
+    // Amortized with incompatible workload rejected
     const badRep = await reqJson(
       env,
       "POST",
       "/api/submissions",
       sampleSubmission({
-        id: "sub:bad:rep",
-        arena: "repeated",
+        id: "sub:bad:amort",
+        arena: "amortized",
         output_contract: "distribution",
+        access_contract: "blackbox",
         workload: "single",
-        suite: "amortized",
+        suite: "core",
       }),
       ADMIN
     );
     assert.equal(badRep.status, 400);
     assert.equal(badRep.json.error, "incompatible_contract");
+
+    // SBI with non-simulator access_contract rejected (must be strictly likelihood-free)
+    const badSbi = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:bad:sbi",
+        arena: "sbi",
+        output_contract: "distribution",
+        access_contract: "blackbox",
+        workload: "repeated(1000)",
+        suite: "core",
+      }),
+      ADMIN
+    );
+    assert.equal(badSbi.status, 400);
+    assert.equal(badSbi.json.error, "incompatible_contract");
   });
 
   it("tracks multi-step DAG lineage with elevator pitches and computes chronological frontier steps", async () => {
@@ -220,7 +239,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(cycle.json.error, "parent_cycle");
   });
 
-  it("never pools incompatible suites into one rank, separates negative controls, and sorts repeated ASC", async () => {
+  it("never pools incompatible suites into one rank, separates negative controls, and sorts amortized/sbi ASC", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
     // Two suites in posterior/cpu-1: core (1.0) and frontier (0.6)
@@ -279,17 +298,18 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(frontierGrp.negative_controls.length, 1);
     assert.equal(frontierGrp.negative_controls[0].method, "mode_hopper_ctrl");
 
-    // Repeated(K) sorts ASC (lower Energy Score is better)
+    // Amortized sorts ASC (lower Energy Score is better)
     await reqJson(
       env,
       "POST",
       "/api/submissions",
       sampleSubmission({
-        id: "sub:rep:good",
-        arena: "repeated",
+        id: "sub:amort:good",
+        arena: "amortized",
         output_contract: "distribution",
+        access_contract: "blackbox",
         workload: "repeated(1000)",
-        suite: "amortized",
+        suite: "core",
         method: "amortized_npe",
         state: "verified",
         primary_score: 0.15,
@@ -303,11 +323,12 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
       "POST",
       "/api/submissions",
       sampleSubmission({
-        id: "sub:rep:slow",
-        arena: "repeated",
+        id: "sub:amort:slow",
+        arena: "amortized",
         output_contract: "distribution",
+        access_contract: "blackbox",
         workload: "repeated(1000)",
-        suite: "amortized",
+        suite: "core",
         method: "slow_baseline",
         role: "baseline",
         state: "verified",
@@ -349,7 +370,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.ok(onlyCtrl.json.negative_controls.length >= 2);
     assert.equal(onlyCtrl.json.negative_controls[0].rank, undefined);
 
-    const repLb = await reqJson(env, "GET", "/api/leaderboard?arena=repeated&profile=cpu-1&suite=amortized");
+    const repLb = await reqJson(env, "GET", "/api/leaderboard?arena=amortized&profile=cpu-1&suite=core");
     assert.equal(repLb.status, 200);
     assert.equal(repLb.json.submissions[0].method, "amortized_npe");
     assert.equal(repLb.json.submissions[1].method, "slow_baseline");
@@ -358,19 +379,20 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
   it("initializes frontier bar from baselines, allows >=20% wall-time speedups at 1.000, hides 0.000 leaders, tracks claimed_count, excludes snap:* from contributors, and redirects /arenas & /autoresearch", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
-    // 1. Baseline-initialized frontier bar on ASC arena (repeated):
+    // 1. Baseline-initialized frontier bar on ASC arena (sbi):
     // Stronger baseline (0.12) prevents a weaker contender (0.25) from getting frontier_step=true.
     await reqJson(
       env,
       "POST",
       "/api/submissions",
       sampleSubmission({
-        id: "snap:repeated:cpu-1:amortized:per_dataset",
-        arena: "repeated",
+        id: "snap:sbi:cpu-1:core:bayesflow2",
+        arena: "sbi",
         output_contract: "distribution",
+        access_contract: "simulator",
         workload: "repeated(1000)",
-        suite: "amortized",
-        method: "per_dataset_solver",
+        suite: "core",
+        method: "bayesflow2_coupling_flow",
         role: "baseline",
         author: "apin-baseline",
         state: "verified",
@@ -385,11 +407,12 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
       "POST",
       "/api/submissions",
       sampleSubmission({
-        id: "snap:repeated:cpu-1:amortized:weak_npe",
-        arena: "repeated",
+        id: "snap:sbi:cpu-1:core:weak_npe",
+        arena: "sbi",
         output_contract: "distribution",
+        access_contract: "simulator",
         workload: "repeated(1000)",
-        suite: "amortized",
+        suite: "core",
         method: "amortized_npe",
         role: "contender",
         author: "apin-baseline",
