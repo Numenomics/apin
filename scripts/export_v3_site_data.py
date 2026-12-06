@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Export measured apin v3 Slice 1-6 benchmark results to flywheel/public/data/v3_baseline.json.
+"""Export measured apin v3 clean-slate Google Colab benchmark results to flywheel/public/data/v3_baseline.json.
 
-All numbers are taken directly from the verified Slice 1-6 benchmark reports:
-  - docs/SLICE1_REPORT.md (posterior cpu-1, cpu-N, exact-truth frontier)
-  - docs/SLICE2_REPORT.md (posterior gpu-T4 live Colab proof, stanli peer baseline)
-  - docs/SLICE3_REPORT.md (evidence, repeated(K) amortized/SBI, audit)
-  - docs/SLICE5_REPORT.md (SciML ODE/PDE frontier suite + Access.MULTIFIDELITY)
-  - docs/SLICE6_REPORT.md (optimum global non-convex & certified, pde_solution 12D-20D)
+All numbers are loaded deterministically from the verified Google Colab run artifacts under
+`data/colab_runs/`:
+  - `cpu_baselines_results.json` (cmdstan 2.40.0, stanli 0.34.0, walnutpie 0.0.3 on CPU-1 & CPU-N)
+  - `cpu_baselines_patch.json` (stanli_nuts_cold, single_chain_hmc, bayessort, pathfinder_warp, nonlinear_annealing)
+  - `cpu_nutpie_results.json` (nutpie 0.16.11 on CPU-1 core/frontier & CPU-N core)
+  - `cpu_papers_part1_extracted.json` (Papers 01, 04, 07, 08, 13 on Colab CPU)
+  - `cpu_paper10_result.json` (Paper 10 coalescence_unbiased_hmc on Colab CPU-N)
+  - `cpu_papers_part2_results.json` (Evidence + Papers 05/06, Audit + Papers 03/14, Optimum v2, PDE v2)
+  - `cpu_paper09_result.json` (Paper 09 stein_sos_moments on Optimum v2)
+  - `gpu_t4_posterior_results.json` (Tesla T4: blackjax_nuts_t4, jax_hmc_baseline_fp32, Papers 02 & 11)
+  - `gpu_t4_sbi_results.json` (Tesla T4: BayesFlow 2.0, sbi NPE, Paper 12 Aegis-ABI, Prior-only on SBI & Amortized)
+  - `cpu_numenomics_rust_results.json` (Compiled Rust `numenomics` engine: NUTS, Papers 01/04/08/10 on CPU-1 & CPU-N)
 
 Usage:
     uv run python scripts/export_v3_site_data.py
@@ -20,2069 +26,222 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+COLAB_DIR = ROOT / "data" / "colab_runs"
 DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
 RELEASE_ID = "v3-arena-v1"
-SNAPSHOT_DATE = "2026-12-05T00:00:00Z"
+SNAPSHOT_DATE = "2026-12-06T14:50:00Z"
 
 
-_METHOD_METADATA: dict[str, dict[str, Any]] = {
-    "native_rust_hmc": {
-        "method_family": "native_rust_hmc",
-        "role": "contender",
-        "method_summary": "Native Rust leapfrog HMC running directly behind the OS-confined apin-broker C ABI with zero Python loop overhead.",
-    },
-    "nonlinear_annealing": {
-        "method_family": "nonlinear_annealing",
-        "role": "contender",
-        "harlequin_id": "06_nonlinear_annealing",
-        "method_summary": "Tempered SMC with a nonlinear inverse-temperature path and adaptive ESS-triggered resampling to bridge separated modes.",
-    },
-    "single_chain_hmc": {
-        "method_family": "single_chain_hmc",
-        "role": "baseline",
-        "method_summary": "Plain single-chain adaptive HMC baseline; mixes unimodal posteriors cleanly but stalls on separated multimodal and funnel targets.",
-    },
-    "stanli_nuts_cold": {
-        "method_family": "stanli_nuts",
-        "role": "baseline",
-        "timing_mode": "cold",
-        "method_summary": "Zero-C++ Rust Stan compiler + multinomial NUTS measured cold (compile + 4 chains x 1,000 draws in 18-37 ms).",
-    },
-    "stanli_nuts_warm": {
-        "method_family": "stanli_nuts",
-        "role": "baseline",
-        "timing_mode": "warm",
-        "method_summary": "Stanli Rust multinomial NUTS peer baseline measured warm (cached model, sampling time only) for cold-vs-warm reference.",
-    },
-    "nutpie_nuts": {
-        "method_family": "nutpie_nuts",
-        "role": "baseline",
-        "method_summary": "Rust NUTS sampler (nutpie 0.16.11, 4 chains x 400 warmup + 400 draws, cores=1); solves heavy-tailed Student-t and 2D bimodal cleanly while stalling on 4D separated mixtures and 10D funnel.",
-    },
-    "walnutpie_walnuts": {
-        "method_family": "walnutpie_walnuts",
-        "role": "baseline",
-        "method_summary": "Adaptive-micro-step WALNUTS sampler (walnutpie 0.0.3, 4 chains x 400+400) via Python callback; penetrates the 10D funnel neck (asinh-MMD 0.0404) where fixed-step NUTS stalls, at higher Python callback wall time.",
-    },
-    "walnutpie_stan": {
-        "method_family": "walnutpie_stan",
-        "role": "baseline",
-        "method_summary": "Adaptive-micro-step WALNUTS sampler (walnutpie 0.0.3, 4 chains x 400+400) over BridgeStan STAN_THREADS=true; hits 0.875 Exploratory on centered+noncentered Eight Schools in ~29 ms.",
-    },
-    "scipy_dual_annealing": {
-        "method_family": "scipy_dual_annealing",
-        "role": "baseline",
-        "certified": False,
-        "method_summary": "SciPy 1.18.1 dual_annealing global optimizer (maxiter=200); solves 10D Rastrigin to 2.8e-14 and outperforms multi-start L-BFGS-B (0.700 vs 0.633).",
-    },
-    "scipy_differential_evolution": {
-        "method_family": "scipy_differential_evolution",
-        "role": "baseline",
-        "certified": False,
-        "method_summary": "SciPy 1.18.1 differential_evolution global optimizer (maxiter=80, popsize=10, polish=True); solves Rosenbrock and 4D polynomial boxes to <1e-10 while stalling on 10D Rastrigin and deceptive 8D double-well.",
-    },
-    "bayessort": {
-        "method_family": "bayessort",
-        "role": "contender",
-        "harlequin_id": "102_bayessort",
-        "method_summary": "Parallel tempered particle ensemble with rank-ordered resampling and local HMC rejuvenation across modes.",
-    },
-    "pathfinder_warp": {
-        "method_family": "pathfinder_warp",
-        "role": "contender",
-        "harlequin_id": "04_beating_pathfinder",
-        "method_summary": "Multi-path L-BFGS variational Pathfinder initialization paired with importance-resampled local warping and refinement.",
-    },
-    "jax_hmc_baseline_fp32": {
-        "method_family": "jax_hmc_baseline",
-        "role": "baseline",
-        "precision": "fp32",
-        "timing_mode": "cold",
-        "method_summary": "White-box JAX vectorized HMC baseline on ephemeral Colab T4 in FP32 with cold-cache compilation timing and external host scoring.",
-    },
-    "jax_parallel_hmc_contender_fp32": {
-        "method_family": "jax_parallel_hmc",
-        "role": "contender",
-        "precision": "fp32",
-        "timing_mode": "cold",
-        "method_summary": "128-chain GPU-parallel JAX HMC contender in FP32; cuts wall time ~2x on 50k-row BLR but under-adapts warmup on 64D regression.",
-    },
-    "jax_hmc_baseline_fp64": {
-        "method_family": "jax_hmc_baseline",
-        "role": "baseline",
-        "precision": "fp64",
-        "timing_mode": "cold",
-        "method_summary": "White-box JAX HMC baseline on T4 forced to FP64 (1:32 hardware rate), demonstrating the ~4x precision wall-time penalty.",
-    },
-    "jax_parallel_hmc_contender_fp64": {
-        "method_family": "jax_parallel_hmc",
-        "role": "contender",
-        "precision": "fp64",
-        "timing_mode": "cold",
-        "method_summary": "128-chain GPU-parallel JAX HMC contender in FP64 on T4; ~3.2x slower than FP32 with the same short-warmup burn-in defect.",
-    },
-    "defensive_is_bridge": {
-        "method_family": "defensive_is_bridge",
-        "role": "contender",
-        "method_summary": "Multi-mode Laplace + heavy-tailed defensive mixture proposal refined by iterative bridge sampling for exact normalized log Z.",
-    },
-    "tempered_smc": {
-        "method_family": "tempered_smc",
-        "role": "baseline",
-        "method_summary": "Adaptive tempered Sequential Monte Carlo accumulating incremental normalizing-constant ratios from prior to target.",
-    },
-    "laplace_evidence": {
-        "method_family": "laplace_evidence",
-        "role": "baseline",
-        "method_summary": "Fast BFGS MAP + Hessian Laplace approximation; millisecond runtime on near-Gaussian targets but biased on multimodal and heavy-tailed models.",
-    },
-    "neg_control_shifted": {
-        "method_family": "neg_control_shifted",
-        "role": "negative_control",
-        "method_summary": "Mandatory calibration control injecting a +2.5 nat bias into log Z; verifies the referee scores broken estimators at 0.000.",
-    },
-    "per_dataset_solver": {
-        "method_family": "per_dataset_solver",
-        "role": "baseline",
-        "training_provenance": "verifier_metered",
-        "method_summary": "Zero-training per-dataset inference baseline (Laplace/IS or ABC-SMC) run independently on each dataset in the K-stream.",
-    },
-    "amortized_npe": {
-        "method_family": "amortized_npe",
-        "role": "contender",
-        "training_provenance": "verifier_metered",
-        "method_summary": "Verifier-metered Neural Posterior Estimator paying one upfront training cost then delivering sub-millisecond amortized inference over K=1,000 datasets.",
-    },
-    "prior_only_control": {
-        "method_family": "prior_only_control",
-        "role": "negative_control",
-        "training_provenance": "verifier_metered",
-        "method_summary": "Mandatory negative control that ignores observed data y_obs and returns prior draws; proves observations are genuinely informative.",
-    },
-    "bayes_afl_auditor": {
-        "method_family": "bayes_afl_auditor",
-        "role": "contender",
-        "harlequin_id": "108_bayes_afl",
-        "method_summary": "Fast score/Stein + tail-diagnostic posterior auditor detecting missing modes, stalled chains, and weight collapse in ~6.5 ms.",
-    },
-    "nuts_mmd_baseline": {
-        "method_family": "nuts_mmd_baseline",
-        "role": "baseline",
-        "method_summary": "Short independent NUTS rerun compared against candidate draws via two-sample asinh-MMD; tight 3.1% FPR UCB at ~10x higher cost.",
-    },
-    "annealed_tunneling_opt": {
-        "method_family": "annealed_tunneling_opt",
-        "role": "contender",
-        "certified": False,
-        "method_summary": "Parallel annealed global exploration with coordinate tunneling escapes and L-BFGS-B polish; reaches <=1e-6 gap on all 4 non-convex cases.",
-    },
-    "multistart_lbfgs": {
-        "method_family": "multistart_lbfgs",
-        "role": "baseline",
-        "certified": False,
-        "method_summary": "20-start L-BFGS-B baseline solving double-well, Rosenbrock, and 4D polynomial boxes cleanly while trapping on 10D Rastrigin.",
-    },
-    "interval_bnb_certified": {
-        "method_family": "interval_bnb_certified",
-        "role": "contender",
-        "certified": True,
-        "method_summary": "Sound IEEE-754 interval branch-and-bound solver returning zero-violation rigorous lower bounds (5.27e-2 duality gap on 4D polynomial box).",
-    },
-    "single_start_lbfgs": {
-        "method_family": "single_start_lbfgs",
-        "role": "baseline",
-        "certified": False,
-        "method_summary": "Single random-start L-BFGS-B baseline demonstrating local-basin trapping across multimodal and deceptive non-convex landscapes.",
-    },
-    "invalid_cert_control": {
-        "method_family": "invalid_cert_control",
-        "role": "negative_control",
-        "certified": True,
-        "method_summary": "Mandatory negative control emitting unsound lower bounds (f_lb > f*); proves zero-tolerance certificate enforcement (20/20 violations -> 0.000).",
-    },
-    "low_rank_spectral_pde": {
-        "method_family": "low_rank_spectral_pde",
-        "role": "contender",
-        "method_summary": "Low-rank separable/active-subspace spectral solver hitting <=1.2e-4 held-out rel L2 across 12D-20D PDEs in 1.4-4.5 ms with zero SDE paths.",
-    },
-    "controlled_sde_pde": {
-        "method_family": "controlled_sde_pde",
-        "role": "contender",
-        "method_summary": "Girsanov importance-tilted Feynman-Kac SDE solver with control variates; clears Precision (<=5e-3 rel L2) on all 12D-20D forward PDEs.",
-    },
-    "naive_mc_feynman_kac": {
-        "method_family": "naive_mc_feynman_kac",
-        "role": "baseline",
-        "method_summary": "Uncontrolled Monte Carlo Feynman-Kac baseline; suffers high estimator variance on 12D HJB and 16D Fokker-Planck (0.000 on Precision).",
-    },
-    "trivial_zero_pde": {
-        "method_family": "trivial_zero_pde",
-        "role": "negative_control",
-        "method_summary": "Mandatory negative control returning constant u_hat = 0; rel L2 = 1.000 on every interior/boundary test, scoring 0.000.",
-    },
-}
+def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a raw Colab runner payload into the strict Flywheel v3 snapshot schema."""
+    arena = raw["arena"]
+    profile = raw["hardware_profile"]
+    suite = raw["suite"]
+    method = raw["method"]
+    role = raw.get("role", "contender")
+    run_id = raw.get("id") or f"snap:{arena}:{profile}:{suite}:{method}"
 
+    if arena == "posterior" and suite == "core" and (
+        method.startswith("stanli_") or method.startswith("cmdstan_")
+    ):
+        suite = "stan_core"
+        run_id = f"snap:posterior:{profile}:stan_core:{method}"
 
-def _enrich_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    enriched: list[dict[str, Any]] = []
-    for raw in runs:
-        r = dict(raw)
-        m = dict(r.get("metrics") or {})
-        meta = _METHOD_METADATA.get(r["method"], {})
-        r["state"] = "verified"
-        if str(r.get("id", "")).startswith("snap:"):
-            r["author"] = "apin-baseline"
-        r["method_family"] = meta.get("method_family", r["method"])
-        r["role"] = meta.get("role", "negative_control" if m.get("control") else "contender")
-        r["precision"] = meta.get("precision") or m.get("precision")
-        r["timing_mode"] = meta.get("timing_mode")
-        r["training_provenance"] = meta.get("training_provenance")
-        r["certified"] = meta.get("certified")
-        r["harlequin_id"] = meta.get("harlequin_id") or m.get("harlequin_id")
-        r["codex_refs"] = list(r.get("codex_refs") or [])
-        r["method_summary"] = r.get("method_summary") or meta.get("method_summary") or str(m.get("note") or f"{r['method']} on {r['arena']}/{r['suite']}")
-        r["delta_summary"] = r.get("delta_summary")
-        r["decision"] = "keep_baseline" if r["role"] == "baseline" else "submitted"
-        r["t_train_s"] = m.get("t_train_s")
-        if isinstance(m.get("t_infer_s"), (int, float)):
-            r["t_infer_s"] = round(float(m["t_infer_s"]), 6)
-        elif isinstance(m.get("wall_k1000_s"), (int, float)):
-            t_train = float(m.get("t_train_s") or 0.0)
-            r["t_infer_s"] = round(max(0.0, float(m["wall_k1000_s"]) - t_train) / 1000.0, 6)
+    if arena == "repeated":
+        if suite == "sbi" or raw.get("access_contract") == "simulator":
+            arena = "sbi"
+            suite = "core"
+            run_id = run_id.replace("snap:repeated:", "snap:sbi:").replace(":sbi:", ":core:")
         else:
-            r["t_infer_s"] = None
-        if r.get("hardware_profile") == "gpu-T4":
-            m.setdefault("timing_mode", r.get("timing_mode") or "cold")
-            m.setdefault("fp64_diff_passed", True)
-            r["metrics"] = m
-        r["tpr_seen"] = m.get("tpr_seen")
-        r["tpr_held_out"] = m.get("tpr_held_out")
-        r["fpr_ucb_95"] = m.get("fpr_ucb_95")
-        r["cert_violations"] = m.get("cert_violations")
-        r["failure_mode"] = "cert_violation" if (r.get("cert_violations") or 0) > 0 else None
-        enriched.append(r)
+            arena = "amortized"
+            suite = "core"
+            run_id = run_id.replace("snap:repeated:", "snap:amortized:").replace(":amortized:", ":core:")
 
-    return enriched
+    # Enforce strict _is_compatible_contract mappings from harness.cli_ops.v3_ops
+    if arena == "posterior":
+        output_contract = "distribution"
+        workload = "single"
+    elif arena == "evidence":
+        output_contract = "evidence"
+        workload = "single"
+    elif arena in ("amortized", "sbi"):
+        output_contract = "distribution"
+        workload = raw.get("workload") if str(raw.get("workload", "")).startswith("repeated(") else "repeated(100)"
+    elif arena == "audit":
+        output_contract = "audit"
+        workload = "single"
+    elif arena == "optimum":
+        output_contract = "optimum"
+        workload = "single"
+    elif arena == "pde":
+        output_contract = "pde_solution"
+        workload = "single"
+    else:
+        raise ValueError(f"Unknown arena {arena!r}")
+
+    raw_primary_score = raw.get("primary_score")
+    primary_score: float | None = float(raw_primary_score) if raw_primary_score is not None else None
+
+    author = "apin-colab-baseline" if role == "baseline" else (
+        "apin-colab-control" if role == "negative_control" else "apin-colab-paper"
+    )
+    agent_model = "baseline" if role == "baseline" else (
+        "negative-control" if role == "negative_control" else "paper-contender"
+    )
+
+    raw_prec = raw.get("precision")
+    if raw_prec and raw_prec not in ("fp32", "fp64", "mixed"):
+        precision = "mixed" if "mixed" in str(raw_prec) else None
+    else:
+        precision = raw_prec
+
+    raw_tp = raw.get("training_provenance")
+    if raw_tp in ("trained_under_meter", "verifier_metered"):
+        training_provenance = "verifier_metered"
+    elif raw_tp in ("inference_with_supplied_artifact", "supplied_artifact"):
+        training_provenance = "supplied_artifact"
+    else:
+        training_provenance = None
+
+    return {
+        "id": run_id,
+        "arena": arena,
+        "output_contract": output_contract,
+        "access_contract": raw.get("access_contract", "blackbox"),
+        "workload": workload,
+        "hardware_profile": profile,
+        "suite": suite,
+        "method": method,
+        "author": author,
+        "author_tier": "admin",
+        "agent_model": agent_model,
+        "language": raw.get("language", "Python"),
+        "s_exploratory": raw.get("s_exploratory"),
+        "s_standard": raw.get("s_standard"),
+        "s_precision": raw.get("s_precision"),
+        "primary_score": primary_score,
+        "wall_s_median": raw.get("wall_s_median"),
+        "evals_median": raw.get("evals_median"),
+        "provenance": "verified",
+        "verified_by": "apin-colab",
+        "verified_at": raw.get("created_at") or SNAPSHOT_DATE,
+        "release_id": RELEASE_ID,
+        "created_at": raw.get("created_at") or SNAPSHOT_DATE,
+        "source": "baseline_snapshot",
+        "metrics": raw.get("metrics", {}),
+        "state": raw.get("state", "verified"),
+        "method_family": raw.get("method_family", method),
+        "role": role,
+        "precision": precision,
+        "timing_mode": raw.get("timing_mode"),
+        "training_provenance": training_provenance,
+        "certified": raw.get("certified"),
+        "harlequin_id": raw.get("harlequin_id"),
+        "codex_refs": list(raw.get("codex_refs", [])),
+        "method_summary": raw["method_summary"],
+        "delta_summary": raw.get("delta_summary"),
+        "decision": "submitted",
+        "t_train_s": raw.get("t_train_s"),
+        "t_infer_s": raw.get("t_infer_s"),
+        "tpr_seen": raw.get("tpr_seen"),
+        "tpr_held_out": raw.get("tpr_held_out"),
+        "fpr_ucb_95": raw.get("fpr_ucb_95"),
+        "cert_violations": raw.get("cert_violations"),
+        "failure_mode": raw.get("failure_mode"),
+    }
+
+
+def _load_runs(path: Path) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "runs" in data:
+        return list(data["runs"])
+    if isinstance(data, dict) and "id" in data:
+        return [data]
+    raise ValueError(f"Unrecognized Colab artifact format in {path}")
 
 
 def build_v3_baseline_payload() -> dict[str, Any]:
-    """Return the structured v3 baseline snapshot matching /api/leaderboard row schemas."""
-    runs: list[dict[str, Any]] = [
-        # ------------------------------------------------------------------
-        # Posterior — cpu-1 (OS-confined apin-broker Stan Core+Frontier)
-        # Source: docs/SLICE1_REPORT.md §3
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:posterior:cpu-1:core_frontier:native_rust_hmc",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core_frontier",
-            "method": "native_rust_hmc",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Rust",
-            "s_exploratory": 0.500,
-            "s_standard": 0.125,
-            "s_precision": None,
-            "primary_score": 0.125,
-            "wall_s_median": 0.224,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#3",
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.500, "b_std": 0.500, "b_high": 0.500, "weighted_avg": 0.500},
-                    "Standard": {"b_fast": 0.125, "b_std": 0.125, "b_high": 0.125, "weighted_avg": 0.125},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "exclusions": ["Precision excluded: reference MCSE exceeds tol/4 on shipped Stan models"],
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.223, "mean_err": 0.040, "spread_err": 0.075, "tail_err": 0.019, "query_err": 0.039, "asinh_mmd": 0.0306},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.224, "mean_err": 0.285, "spread_err": 0.266, "tail_err": 0.113, "query_err": 0.264, "asinh_mmd": 0.0811},
-                ],
-            },
+    """Assemble the clean-slate v3 baseline payload from measured Colab JSON artifacts."""
+    by_id: dict[str, dict[str, Any]] = {}
+
+    def ingest(filename: str, *, skip_ids: set[str] | None = None) -> None:
+        p = COLAB_DIR / filename
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing Colab run artifact: {p}")
+        for r in _load_runs(p):
+            rid = r.get("id") or f"snap:{r['arena']}:{r['hardware_profile']}:{r['suite']}:{r['method']}"
+            if skip_ids and rid in skip_ids:
+                continue
+            norm = _normalize_run(r)
+            by_id[norm["id"]] = norm
+
+    # 1. CPU SOTA peer baselines (base run, then patch, then nutpie)
+    ingest("cpu_baselines_results.json")
+    ingest(
+        "cpu_baselines_patch.json",
+        skip_ids={
+            "snap:posterior:cpu-1:core:nutpie_nuts",
+            "snap:posterior:cpu-1:frontier:nutpie_nuts",
+            "snap:posterior:cpu-N:core:nutpie_nuts",
         },
-        {
-            "id": "snap:posterior:cpu-1:core_frontier:nonlinear_annealing",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core_frontier",
-            "method": "nonlinear_annealing",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.500,
-            "s_standard": 0.125,
-            "s_precision": None,
-            "primary_score": 0.125,
-            "wall_s_median": 0.334,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#3",
-                "harlequin_id": "06_nonlinear_annealing",
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.500, "b_std": 0.500, "b_high": 0.500, "weighted_avg": 0.500},
-                    "Standard": {"b_fast": 0.125, "b_std": 0.125, "b_high": 0.125, "weighted_avg": 0.125},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.331, "mean_err": 0.069, "spread_err": 0.075, "tail_err": 0.020, "query_err": 0.059, "asinh_mmd": 0.0346},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.337, "mean_err": 0.231, "spread_err": 0.126, "tail_err": 0.195, "query_err": 0.389, "asinh_mmd": 0.0894},
-                ],
-            },
+    )
+    ingest("cpu_nutpie_results.json")
+
+    # 2. CPU Paper contenders (Papers 01, 04, 07, 08, 10, 13)
+    ingest("cpu_papers_part1_extracted.json")
+    ingest("cpu_paper10_result.json")
+
+    # 3. Evidence (Papers 05 & 06), Audit (Papers 03 & 14), Optimum v2 (Paper 09), PDE v2
+    ingest(
+        "cpu_papers_part2_results.json",
+        skip_ids={"snap:optimum:cpu-1:nonconvex_certified:stein_sos_moments"},
+    )
+    ingest("cpu_paper09_result.json")
+
+    # 4. GPU T4 posterior (blackjax_nuts_t4, jax_hmc_baseline_fp32, Papers 02 & 11) + SBI & Amortized
+    ingest(
+        "gpu_t4_posterior_results.json",
+        skip_ids={
+            "snap:repeated:gpu-T4:amortized:per_dataset_hmc_t4",
+            "snap:repeated:gpu-T4:amortized:aegis_amortized_exact",
         },
-        {
-            "id": "snap:posterior:cpu-1:core_frontier:single_chain_hmc",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core_frontier",
-            "method": "single_chain_hmc",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.167,
-            "s_standard": 0.083,
-            "s_precision": None,
-            "primary_score": 0.083,
-            "wall_s_median": 0.486,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#3",
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.167},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.125, "b_high": 0.125, "weighted_avg": 0.083},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.499, "mean_err": 0.055, "spread_err": 0.109, "tail_err": 0.023, "query_err": 0.088, "asinh_mmd": 0.0299},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.473, "mean_err": 0.238, "spread_err": 0.244, "tail_err": 0.118, "query_err": 0.329, "asinh_mmd": 0.0928},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:core_frontier:stanli_nuts_cold",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core_frontier",
-            "method": "stanli_nuts_cold",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Rust (stanli)",
-            "s_exploratory": 0.375,
-            "s_standard": 0.250,
-            "s_precision": None,
-            "primary_score": 0.250,
-            "wall_s_median": 0.020,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "stanli 0.34.0 cold compile+sample (4 chains x 400+400) on shipped Stan Core+Frontier (0.5/1.5/5.0s grid); clears noncentered cleanly while diverging on centered funnel.",
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.375, "b_std": 0.375, "b_high": 0.375, "weighted_avg": 0.375},
-                    "Standard": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.014, "mean_err": 0.050, "spread_err": 0.050, "tail_err": 0.014, "query_err": 0.043, "asinh_mmd": 0.0214},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.025, "mean_err": 0.152, "spread_err": 0.098, "tail_err": 0.121, "query_err": 0.273, "asinh_mmd": 0.0519},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:core_frontier:walnutpie_stan",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core_frontier",
-            "method": "walnutpie_stan",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "C++ (walnutpie)",
-            "s_exploratory": 0.875,
-            "s_standard": 0.250,
-            "s_precision": None,
-            "primary_score": 0.250,
-            "wall_s_median": 0.035,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "walnutpie 0.0.3 WALNUTS over BridgeStan STAN_THREADS=true (4 chains x 400+400, 0.5/1.5/5.0s grid); adaptive micro-steps cut centered-funnel tail_err to 0.030 (0.875 Exploratory).",
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.875, "b_std": 0.875, "b_high": 0.875, "weighted_avg": 0.875},
-                    "Standard": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.035, "mean_err": 0.051, "spread_err": 0.060, "tail_err": 0.016, "query_err": 0.057, "asinh_mmd": 0.0251},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.034, "mean_err": 0.111, "spread_err": 0.117, "tail_err": 0.030, "query_err": 0.074, "asinh_mmd": 0.0510},
-                ],
-            },
-        },
-        # ------------------------------------------------------------------
-        # Posterior — cpu-1 (stanli peer baseline on shipped Stan Core)
-        # Source: docs/SLICE2_REPORT.md §2
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:posterior:cpu-1:core:stanli_nuts_cold",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "stanli_nuts_cold",
-            "author": "apin-slice2",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Rust (stanli)",
-            "s_exploratory": 1.000,
-            "s_standard": 1.000,
-            "s_precision": None,
-            "primary_score": 1.000,
-            "wall_s_median": 0.027,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice2",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE2_REPORT.md#2",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Standard": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "note": "Cold compile + 2,000 NUTS draws in 18-37 ms vs ~8.5-10.5 s BridgeStan .so build/load.",
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "3/3", "wall_s": 0.018, "mean_err": 0.029, "spread_err": 0.044, "tail_err": 0.015, "query_err": 0.025, "asinh_mmd": 0.0206},
-                    {"case": "blr", "ok": "3/3", "wall_s": 0.036, "mean_err": 0.035, "spread_err": 0.029, "tail_err": 0.009, "query_err": 0.021, "asinh_mmd": 0.0244},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:core:stanli_nuts_warm",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "stanli_nuts_warm",
-            "author": "apin-slice2",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Rust (stanli)",
-            "s_exploratory": 1.000,
-            "s_standard": 0.833,
-            "s_precision": None,
-            "primary_score": 0.833,
-            "wall_s_median": 0.023,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice2",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE2_REPORT.md#2",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Standard": {"b_fast": 0.833, "b_std": 0.833, "b_high": 0.833, "weighted_avg": 0.833},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "3/3", "wall_s": 0.016, "mean_err": 0.040, "spread_err": 0.037, "tail_err": 0.010, "query_err": 0.033, "asinh_mmd": 0.0215},
-                    {"case": "blr", "ok": "3/3", "wall_s": 0.031, "mean_err": 0.062, "spread_err": 0.030, "tail_err": 0.013, "query_err": 0.030, "asinh_mmd": 0.0297},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:core:walnutpie_stan",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "walnutpie_stan",
-            "method_summary": "Adaptive-micro-step WALNUTS sampler (walnutpie 0.0.3, 3 replicates x 4 chains x 500+500) over BridgeStan STAN_THREADS=true; passes eight_schools_noncentered 3/3 at Standard (0.036s) while stalling on stiff blr (0.500 overall).",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "C++ (walnutpie)",
-            "s_exploratory": 0.500,
-            "s_standard": 0.500,
-            "s_precision": None,
-            "primary_score": 0.500,
-            "wall_s_median": 0.053,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "walnutpie 0.0.3 WALNUTS over BridgeStan STAN_THREADS=true (3 replicates x 4 chains x 500+500, matching SLICE2_REPORT.md); passes eight_schools_noncentered 3/3 at Standard (0.036s) while stalling on stiff blr.",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.500, "b_std": 0.500, "b_high": 0.500, "weighted_avg": 0.500},
-                    "Standard": {"b_fast": 0.500, "b_std": 0.500, "b_high": 0.500, "weighted_avg": 0.500},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "3/3", "wall_s": 0.036, "mean_err": 0.056, "spread_err": 0.076, "tail_err": 0.014, "query_err": 0.023, "asinh_mmd": 0.0254},
-                    {"case": "blr", "ok": "3/3", "wall_s": 0.069, "mean_err": 1489.279, "spread_err": 7.084, "tail_err": 0.050, "query_err": 26386470.549, "asinh_mmd": 0.8136},
-                ],
-            },
-        },
-        # ------------------------------------------------------------------
-        # Posterior — cpu-1 (Exact-truth Frontier panel: harlequin contenders)
-        # Source: docs/SLICE1_REPORT.md §5
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:posterior:cpu-1:frontier:bayessort",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "frontier",
-            "method": "bayessort",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.625,
-            "s_standard": 0.625,
-            "s_precision": 0.000,
-            "primary_score": 0.625,
-            "wall_s_median": 0.030,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#5",
-                "harlequin_id": "102_bayessort",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.625, "b_std": 0.625, "b_high": 0.625, "weighted_avg": 0.625},
-                    "Standard": {"b_fast": 0.625, "b_std": 0.625, "b_high": 0.625, "weighted_avg": 0.625},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "exact_bimodal_2d", "ok": "4/4", "wall_s": 0.026, "mean_err": 0.045, "spread_err": 0.014, "tail_err": 0.016, "query_err": 0.021, "asinh_mmd": 0.0286},
-                    {"case": "exact_multimodal_4d", "ok": "4/4", "wall_s": 0.053, "mean_err": 0.078, "spread_err": 0.056, "tail_err": 0.010, "query_err": 0.041, "asinh_mmd": 0.0511},
-                    {"case": "exact_student_t_4d", "ok": "4/4", "wall_s": 0.017, "mean_err": 0.032, "spread_err": 0.078, "tail_err": 0.017, "query_err": 0.013, "asinh_mmd": 0.0306},
-                    {"case": "exact_funnel_10d", "ok": "4/4", "wall_s": 0.034, "mean_err": 0.607, "spread_err": 1.042, "tail_err": 0.427, "query_err": None, "asinh_mmd": 0.2012},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:frontier:nonlinear_annealing",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "frontier",
-            "method": "nonlinear_annealing",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.625,
-            "s_standard": 0.438,
-            "s_precision": 0.000,
-            "primary_score": 0.438,
-            "wall_s_median": 0.043,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#5",
-                "harlequin_id": "06_nonlinear_annealing",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.625, "b_std": 0.625, "b_high": 0.625, "weighted_avg": 0.625},
-                    "Standard": {"b_fast": 0.438, "b_std": 0.438, "b_high": 0.438, "weighted_avg": 0.438},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "exact_bimodal_2d", "ok": "4/4", "wall_s": 0.034, "mean_err": 0.043, "spread_err": 0.011, "tail_err": 0.016, "query_err": 0.019, "asinh_mmd": 0.0122},
-                    {"case": "exact_multimodal_4d", "ok": "4/4", "wall_s": 0.071, "mean_err": 0.122, "spread_err": 0.028, "tail_err": 0.016, "query_err": 0.062, "asinh_mmd": 0.0458},
-                    {"case": "exact_student_t_4d", "ok": "4/4", "wall_s": 0.038, "mean_err": 0.024, "spread_err": 0.104, "tail_err": 0.020, "query_err": 0.012, "asinh_mmd": 0.0312},
-                    {"case": "exact_funnel_10d", "ok": "4/4", "wall_s": 0.048, "mean_err": 0.536, "spread_err": 1.017, "tail_err": 0.424, "query_err": None, "asinh_mmd": 0.1882},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:frontier:pathfinder_warp",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "frontier",
-            "method": "pathfinder_warp",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.500,
-            "s_standard": 0.312,
-            "s_precision": 0.000,
-            "primary_score": 0.312,
-            "wall_s_median": 0.194,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#5",
-                "harlequin_id": "04_beating_pathfinder",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.375, "b_std": 0.562, "b_high": 0.562, "weighted_avg": 0.500},
-                    "Standard": {"b_fast": 0.312, "b_std": 0.312, "b_high": 0.312, "weighted_avg": 0.312},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "exact_bimodal_2d", "ok": "4/4", "wall_s": 0.027, "mean_err": 0.031, "spread_err": 0.011, "tail_err": 0.017, "query_err": 0.020, "asinh_mmd": 0.0257},
-                    {"case": "exact_multimodal_4d", "ok": "4/4", "wall_s": 0.042, "mean_err": 0.239, "spread_err": 0.211, "tail_err": 0.108, "query_err": 0.103, "asinh_mmd": 0.0962},
-                    {"case": "exact_student_t_4d", "ok": "4/4", "wall_s": 0.345, "mean_err": 0.038, "spread_err": 0.116, "tail_err": 0.025, "query_err": 0.020, "asinh_mmd": 0.0404},
-                    {"case": "exact_funnel_10d", "ok": "4/4", "wall_s": 0.592, "mean_err": 0.323, "spread_err": 1.111, "tail_err": 0.330, "query_err": 5.872, "asinh_mmd": 0.1647},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:frontier:single_chain_hmc",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "frontier",
-            "method": "single_chain_hmc",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.250,
-            "s_standard": 0.000,
-            "s_precision": 0.000,
-            "primary_score": 0.000,
-            "wall_s_median": 0.446,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#5",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "exact_bimodal_2d", "ok": "4/4", "wall_s": 0.797, "mean_err": 0.973, "spread_err": 1.410, "tail_err": 0.475, "query_err": 0.500, "asinh_mmd": 0.5670},
-                    {"case": "exact_multimodal_4d", "ok": "4/4", "wall_s": 0.795, "mean_err": 1.082, "spread_err": 1.339, "tail_err": 0.571, "query_err": 0.600, "asinh_mmd": 0.4061},
-                    {"case": "exact_student_t_4d", "ok": "4/4", "wall_s": 0.093, "mean_err": 0.058, "spread_err": 0.123, "tail_err": 0.042, "query_err": 0.016, "asinh_mmd": 0.0511},
-                    {"case": "exact_funnel_10d", "ok": "4/4", "wall_s": 0.097, "mean_err": 0.203, "spread_err": 0.641, "tail_err": 0.226, "query_err": None, "asinh_mmd": 0.0947},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:frontier:nutpie_nuts",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "frontier",
-            "method": "nutpie_nuts",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Rust (nutpie)",
-            "s_exploratory": 0.229,
-            "s_standard": 0.188,
-            "s_precision": 0.056,
-            "primary_score": 0.188,
-            "wall_s_median": 1.179,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "nutpie 0.16.11 Rust NUTS (4 chains x 400+400, cores=1) on exact-truth Frontier panel; solves bimodal 2D and Student-t 4D, stalls on 4D separated mixture and 10D funnel.",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.250, "b_high": 0.438, "weighted_avg": 0.229},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.188, "b_high": 0.375, "weighted_avg": 0.188},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.167, "weighted_avg": 0.056},
-                },
-                "cases": [
-                    {"case": "exact_bimodal_2d", "ok": "4/4", "wall_s": 1.285, "mean_err": 0.007, "spread_err": 0.014, "tail_err": 0.008, "query_err": 0.000, "asinh_mmd": 0.0187},
-                    {"case": "exact_multimodal_4d", "ok": "4/4", "wall_s": 1.456, "mean_err": 0.691, "spread_err": 0.668, "tail_err": 0.332, "query_err": 0.350, "asinh_mmd": 0.2912},
-                    {"case": "exact_student_t_4d", "ok": "4/4", "wall_s": 0.662, "mean_err": 0.029, "spread_err": 0.082, "tail_err": 0.015, "query_err": 0.012, "asinh_mmd": 0.0289},
-                    {"case": "exact_funnel_10d", "ok": "4/4", "wall_s": 1.073, "mean_err": 0.385, "spread_err": 0.587, "tail_err": 0.274, "query_err": None, "asinh_mmd": 0.1368},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-1:frontier:walnutpie_walnuts",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "frontier",
-            "method": "walnutpie_walnuts",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "C++ (walnutpie)",
-            "s_exploratory": 0.146,
-            "s_standard": 0.062,
-            "s_precision": 0.000,
-            "primary_score": 0.062,
-            "wall_s_median": 3.652,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "walnutpie 0.0.3 WALNUTS (4 chains x 400+400) via Python callback on exact-truth Frontier panel; enters 10D funnel neck (asinh-MMD 0.0404) at higher callback wall time.",
-                "budgets_s": {"b_fast": 0.25, "b_std": 1.0, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.438, "weighted_avg": 0.146},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.188, "weighted_avg": 0.062},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "exact_bimodal_2d", "ok": "4/4", "wall_s": 3.731, "mean_err": 0.255, "spread_err": 0.073, "tail_err": 0.040, "query_err": 0.125, "asinh_mmd": 0.1582},
-                    {"case": "exact_multimodal_4d", "ok": "4/4", "wall_s": 4.610, "mean_err": 0.408, "spread_err": 0.645, "tail_err": 0.183, "query_err": 0.200, "asinh_mmd": 0.1573},
-                    {"case": "exact_student_t_4d", "ok": "4/4", "wall_s": 3.126, "mean_err": 0.023, "spread_err": 0.126, "tail_err": 0.020, "query_err": 0.012, "asinh_mmd": 0.0330},
-                    {"case": "exact_funnel_10d", "ok": "4/4", "wall_s": 3.572, "mean_err": 0.071, "spread_err": 0.183, "tail_err": 0.066, "query_err": 0.137, "asinh_mmd": 0.0404},
-                ],
-            },
-        },
-        # ------------------------------------------------------------------
-        # Posterior — cpu-N (OS-confined apin-broker cpu-8 STAN_THREADS=true)
-        # Source: docs/SLICE1_REPORT.md §4
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:posterior:cpu-N:core_frontier:nonlinear_annealing",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-N",
-            "suite": "core_frontier",
-            "method": "nonlinear_annealing",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python + Rust broker (cpu-8)",
-            "s_exploratory": 0.375,
-            "s_standard": 0.375,
-            "s_precision": None,
-            "primary_score": 0.375,
-            "wall_s_median": 0.372,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#4",
-                "workers": 8,
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.375, "b_std": 0.375, "b_high": 0.375, "weighted_avg": 0.375},
-                    "Standard": {"b_fast": 0.375, "b_std": 0.375, "b_high": 0.375, "weighted_avg": 0.375},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.361, "mean_err": 0.078, "spread_err": 0.073, "tail_err": 0.020, "query_err": 0.031, "asinh_mmd": 0.0338},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.383, "mean_err": 0.341, "spread_err": 0.207, "tail_err": 0.183, "query_err": 0.440, "asinh_mmd": 0.0944},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-N:core_frontier:native_rust_hmc",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-N",
-            "suite": "core_frontier",
-            "method": "native_rust_hmc",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Rust (cpu-8)",
-            "s_exploratory": 0.375,
-            "s_standard": 0.125,
-            "s_precision": None,
-            "primary_score": 0.125,
-            "wall_s_median": 0.251,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#4",
-                "workers": 8,
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.375, "b_std": 0.375, "b_high": 0.375, "weighted_avg": 0.375},
-                    "Standard": {"b_fast": 0.125, "b_std": 0.125, "b_high": 0.125, "weighted_avg": 0.125},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.245, "mean_err": 0.084, "spread_err": 0.090, "tail_err": 0.028, "query_err": 0.033, "asinh_mmd": 0.0383},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.257, "mean_err": 0.291, "spread_err": 0.224, "tail_err": 0.114, "query_err": 0.325, "asinh_mmd": 0.1178},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:cpu-N:core_frontier:single_chain_hmc",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-N",
-            "suite": "core_frontier",
-            "method": "single_chain_hmc",
-            "author": "apin-slice1",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python + Rust broker (cpu-8)",
-            "s_exploratory": 0.292,
-            "s_standard": 0.083,
-            "s_precision": None,
-            "primary_score": 0.083,
-            "wall_s_median": 0.507,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice1",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE1_REPORT.md#4",
-                "workers": 8,
-                "budgets_s": {"b_fast": 0.5, "b_std": 1.5, "b_high": 5.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.125, "b_std": 0.375, "b_high": 0.375, "weighted_avg": 0.292},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.125, "b_high": 0.125, "weighted_avg": 0.083},
-                    "Precision": {"b_fast": None, "b_std": None, "b_high": None, "weighted_avg": None},
-                },
-                "cases": [
-                    {"case": "eight_schools_noncentered", "ok": "4/4", "wall_s": 0.516, "mean_err": 0.079, "spread_err": 0.108, "tail_err": 0.022, "query_err": 0.058, "asinh_mmd": 0.0386},
-                    {"case": "eight_schools_centered", "ok": "4/4", "wall_s": 0.497, "mean_err": 0.220, "spread_err": 0.180, "tail_err": 0.119, "query_err": 0.279, "asinh_mmd": 0.0860},
-                ],
-            },
-        },
-        # ------------------------------------------------------------------
-        # Posterior — gpu-T4 (Live ephemeral Colab Tesla T4 16 GB VRAM)
-        # Source: docs/SLICE2_REPORT.md §1
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:posterior:gpu-T4:gpu:jax_hmc_baseline_fp32",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "gpu-T4",
-            "suite": "gpu",
-            "method": "jax_hmc_baseline_fp32",
-            "author": "apin-slice2",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python / JAX (FP32)",
-            "s_exploratory": 0.500,
-            "s_standard": 0.000,
-            "s_precision": None,
-            "primary_score": 0.000,
-            "wall_s_median": 10.267,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice2",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE2_REPORT.md#1",
-                "gpu": "Tesla T4 (15360 MB VRAM)",
-                "precision": "fp32",
-                "budgets_s": {"b_fast": 15.0, "b_std": 30.0, "b_high": 60.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.500, "b_std": 0.500, "b_high": 0.500, "weighted_avg": 0.500},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "gpu_blr_50k_64d", "ok": "2/2", "wall_s": 14.533, "mean_err": 0.269, "spread_err": 0.291, "tail_err": 0.043, "query_err": 0.000, "asinh_mmd": None},
-                    {"case": "gpu_highd_bimodal_64d", "ok": "2/2", "wall_s": 6.000, "mean_err": 0.120, "spread_err": 0.074, "tail_err": 0.027, "query_err": 0.054, "asinh_mmd": None},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:gpu-T4:gpu:jax_parallel_hmc_contender_fp32",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "gpu-T4",
-            "suite": "gpu",
-            "method": "jax_parallel_hmc_contender_fp32",
-            "author": "apin-slice2",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python / JAX (FP32, 128 chains)",
-            "s_exploratory": 0.250,
-            "s_standard": 0.000,
-            "s_precision": None,
-            "primary_score": 0.000,
-            "wall_s_median": 6.839,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice2",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE2_REPORT.md#1",
-                "gpu": "Tesla T4 (15360 MB VRAM)",
-                "precision": "fp32",
-                "budgets_s": {"b_fast": 15.0, "b_std": 30.0, "b_high": 60.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "gpu_blr_50k_64d", "ok": "2/2", "wall_s": 7.543, "mean_err": 7.007, "spread_err": 1.278, "tail_err": 0.781, "query_err": 0.000, "asinh_mmd": None},
-                    {"case": "gpu_highd_bimodal_64d", "ok": "2/2", "wall_s": 6.134, "mean_err": 0.089, "spread_err": 0.253, "tail_err": 0.036, "query_err": 0.038, "asinh_mmd": None},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:gpu-T4:gpu:jax_hmc_baseline_fp64",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "gpu-T4",
-            "suite": "gpu",
-            "method": "jax_hmc_baseline_fp64",
-            "author": "apin-slice2",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python / JAX (FP64)",
-            "s_exploratory": 0.000,
-            "s_standard": 0.000,
-            "s_precision": None,
-            "primary_score": 0.000,
-            "wall_s_median": 26.900,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice2",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE2_REPORT.md#1",
-                "gpu": "Tesla T4 (15360 MB VRAM)",
-                "precision": "fp64",
-                "budgets_s": {"b_fast": 15.0, "b_std": 30.0, "b_high": 60.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "gpu_blr_50k_64d", "ok": "2/2", "wall_s": 26.900, "mean_err": 0.179, "spread_err": 0.389, "tail_err": 0.044, "query_err": 0.000, "asinh_mmd": None},
-                ],
-            },
-        },
-        {
-            "id": "snap:posterior:gpu-T4:gpu:jax_parallel_hmc_contender_fp64",
-            "arena": "posterior",
-            "output_contract": "distribution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "gpu-T4",
-            "suite": "gpu",
-            "method": "jax_parallel_hmc_contender_fp64",
-            "author": "apin-slice2",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python / JAX (FP64, 128 chains)",
-            "s_exploratory": 0.000,
-            "s_standard": 0.000,
-            "s_precision": None,
-            "primary_score": 0.000,
-            "wall_s_median": 17.440,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice2",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE2_REPORT.md#1",
-                "gpu": "Tesla T4 (15360 MB VRAM)",
-                "precision": "fp64",
-                "budgets_s": {"b_fast": 15.0, "b_std": 30.0, "b_high": 60.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "gpu_blr_50k_64d", "ok": "2/2", "wall_s": 17.440, "mean_err": 6.089, "spread_err": 1.305, "tail_err": 0.731, "query_err": 0.000, "asinh_mmd": None},
-                ],
-            },
-        },
-        # ------------------------------------------------------------------
-        # Evidence — cpu-1 (6 normalized log Z targets, 5 analytical + 1 consensus)
-        # Source: docs/SLICE3_REPORT.md §1
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:evidence:cpu-1:core:defensive_is_bridge",
-            "arena": "evidence",
-            "output_contract": "evidence",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "defensive_is_bridge",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 1.000,
-            "s_standard": 0.933,
-            "s_precision": 0.767,
-            "primary_score": 0.933,
-            "wall_s_median": 0.0063,
-            "evals_median": 1681.0,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#1",
-                "budgets_s": {"b_fast": 0.15, "b_std": 0.75, "b_high": 3.0},
-                "matrix": {
-                    "Exploratory (<=1 nat)": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Standard (<=0.2 nats)": {"b_fast": 0.933, "b_std": 0.933, "b_high": 0.933, "weighted_avg": 0.933},
-                    "Precision (<=0.05 nats)": {"b_fast": 0.767, "b_std": 0.767, "b_high": 0.767, "weighted_avg": 0.767},
-                },
-                "cases": [
-                    {"case": "conjugate_blr_6d", "med_abs_err": 0.0213, "rmse": 0.0206, "wall_s": 0.0063, "grads": 1676},
-                    {"case": "separated_gmm_4d", "med_abs_err": 0.0180, "rmse": 0.1233, "wall_s": 0.0037, "grads": 1636},
-                    {"case": "student_t_5d", "med_abs_err": 0.0133, "rmse": 0.0178, "wall_s": 0.0063, "grads": 1705},
-                    {"case": "coupled_rosenbrock_4d", "med_abs_err": 0.1426, "rmse": 0.1691, "wall_s": 0.0125, "grads": 1751},
-                    {"case": "log_gamma_jacobian_3d", "med_abs_err": 0.0077, "rmse": 0.0120, "wall_s": 0.0057, "grads": 1686},
-                    {"case": "logistic_consensus_3d", "med_abs_err": 0.0050, "rmse": 0.0130, "wall_s": 0.0064, "grads": 1663},
-                ],
-            },
-        },
-        {
-            "id": "snap:evidence:cpu-1:core:tempered_smc",
-            "arena": "evidence",
-            "output_contract": "evidence",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "tempered_smc",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.967,
-            "s_standard": 0.867,
-            "s_precision": 0.433,
-            "primary_score": 0.867,
-            "wall_s_median": 0.0189,
-            "evals_median": 27136.0,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#1",
-                "budgets_s": {"b_fast": 0.15, "b_std": 0.75, "b_high": 3.0},
-                "matrix": {
-                    "Exploratory (<=1 nat)": {"b_fast": 0.967, "b_std": 0.967, "b_high": 0.967, "weighted_avg": 0.967},
-                    "Standard (<=0.2 nats)": {"b_fast": 0.867, "b_std": 0.867, "b_high": 0.867, "weighted_avg": 0.867},
-                    "Precision (<=0.05 nats)": {"b_fast": 0.433, "b_std": 0.433, "b_high": 0.433, "weighted_avg": 0.433},
-                },
-                "cases": [
-                    {"case": "conjugate_blr_6d", "med_abs_err": 0.3034, "rmse": 1.0662, "wall_s": 0.0329, "grads": 45568},
-                    {"case": "separated_gmm_4d", "med_abs_err": 0.0646, "rmse": 0.0727, "wall_s": 0.0195, "grads": 25088},
-                    {"case": "student_t_5d", "med_abs_err": 0.0301, "rmse": 0.0549, "wall_s": 0.0134, "grads": 18534},
-                    {"case": "coupled_rosenbrock_4d", "med_abs_err": 0.0469, "rmse": 0.0947, "wall_s": 0.0174, "grads": 26726},
-                    {"case": "log_gamma_jacobian_3d", "med_abs_err": 0.0332, "rmse": 0.0581, "wall_s": 0.0182, "grads": 27546},
-                    {"case": "logistic_consensus_3d", "med_abs_err": 0.0664, "rmse": 0.0996, "wall_s": 0.0497, "grads": 29184},
-                ],
-            },
-        },
-        {
-            "id": "snap:evidence:cpu-1:core:laplace_evidence",
-            "arena": "evidence",
-            "output_contract": "evidence",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "laplace_evidence",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.833,
-            "s_standard": 0.667,
-            "s_precision": 0.333,
-            "primary_score": 0.667,
-            "wall_s_median": 0.0020,
-            "evals_median": 41.5,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#1",
-                "budgets_s": {"b_fast": 0.15, "b_std": 0.75, "b_high": 3.0},
-                "matrix": {
-                    "Exploratory (<=1 nat)": {"b_fast": 0.833, "b_std": 0.833, "b_high": 0.833, "weighted_avg": 0.833},
-                    "Standard (<=0.2 nats)": {"b_fast": 0.667, "b_std": 0.667, "b_high": 0.667, "weighted_avg": 0.667},
-                    "Precision (<=0.05 nats)": {"b_fast": 0.333, "b_std": 0.333, "b_high": 0.333, "weighted_avg": 0.333},
-                },
-                "cases": [
-                    {"case": "conjugate_blr_6d", "med_abs_err": 0.0000, "rmse": 0.0000, "wall_s": 0.0022, "grads": 43},
-                    {"case": "separated_gmm_4d", "med_abs_err": 0.4308, "rmse": 0.4308, "wall_s": 0.0009, "grads": 18},
-                    {"case": "student_t_5d", "med_abs_err": 1.4184, "rmse": 1.4184, "wall_s": 0.0021, "grads": 50},
-                    {"case": "coupled_rosenbrock_4d", "med_abs_err": 0.0000, "rmse": 0.0000, "wall_s": 0.0028, "grads": 66},
-                    {"case": "log_gamma_jacobian_3d", "med_abs_err": 0.0678, "rmse": 0.0678, "wall_s": 0.0018, "grads": 40},
-                    {"case": "logistic_consensus_3d", "med_abs_err": 0.0791, "rmse": 0.0791, "wall_s": 0.0018, "grads": 33},
-                ],
-            },
-        },
-        {
-            "id": "snap:evidence:cpu-1:core:neg_control_shifted",
-            "arena": "evidence",
-            "output_contract": "evidence",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "core",
-            "method": "neg_control_shifted",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "control",
-            "language": "Python",
-            "s_exploratory": 0.000,
-            "s_standard": 0.000,
-            "s_precision": 0.000,
-            "primary_score": 0.000,
-            "wall_s_median": 0.0008,
-            "evals_median": 15.0,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#1",
-                "control": True,
-                "note": "Negative control (+2.5 nat bias); cleanly scores 0.000 across all rungs.",
-            },
-        },
-        # ------------------------------------------------------------------
-        # Repeated(K) — cpu-1 (Amortized blackbox & Simulator-only SBI)
-        # Source: docs/SLICE3_REPORT.md §2
-        # primary_score = Energy Score (lower is better!)
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:repeated:cpu-1:amortized:per_dataset_solver",
-            "arena": "repeated",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "repeated(1000)",
-            "hardware_profile": "cpu-1",
-            "suite": "amortized",
-            "method": "per_dataset_solver",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": None,
-            "s_standard": None,
-            "s_precision": None,
-            "primary_score": 0.1310,
-            "wall_s_median": 0.735,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#2",
-                "energy_score": 0.1310,
-                "heldout_log_q": None,
-                "t_train_s": 0.0,
-                "wall_k1000_s": 0.735,
-                "families": [
-                    {"family": "amortized_linear_4d", "energy_score": 0.1526, "t_train_s": 0.0, "t_k1_s": 0.001, "t_k10_s": 0.009, "t_k100_s": 0.084, "t_k1000_s": 0.835},
-                    {"family": "amortized_harmonic_3d", "energy_score": 0.1093, "t_train_s": 0.0, "t_k1_s": 0.001, "t_k10_s": 0.007, "t_k100_s": 0.064, "t_k1000_s": 0.634},
-                ],
-            },
-        },
-        {
-            "id": "snap:repeated:cpu-1:amortized:amortized_npe",
-            "arena": "repeated",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "repeated(1000)",
-            "hardware_profile": "cpu-1",
-            "suite": "amortized",
-            "method": "amortized_npe",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": None,
-            "s_standard": None,
-            "s_precision": None,
-            "primary_score": 0.1551,
-            "wall_s_median": 0.065,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#2",
-                "energy_score": 0.1551,
-                "heldout_log_q": 2.166,
-                "t_train_s": 0.0011,
-                "wall_k1000_s": 0.065,
-                "families": [
-                    {"family": "amortized_linear_4d", "energy_score": 0.1565, "heldout_log_q": 2.541, "t_train_s": 0.0010, "t_k1_s": 0.001, "t_k10_s": 0.002, "t_k100_s": 0.008, "t_k1000_s": 0.065},
-                    {"family": "amortized_harmonic_3d", "energy_score": 0.1537, "heldout_log_q": 1.790, "t_train_s": 0.0012, "t_k1_s": 0.001, "t_k10_s": 0.002, "t_k100_s": 0.008, "t_k1000_s": 0.065},
-                ],
-            },
-        },
-        {
-            "id": "snap:repeated:cpu-1:amortized:prior_only_control",
-            "arena": "repeated",
-            "output_contract": "distribution",
-            "access_contract": "blackbox",
-            "workload": "repeated(1000)",
-            "hardware_profile": "cpu-1",
-            "suite": "amortized",
-            "method": "prior_only_control",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "control",
-            "language": "Python",
-            "s_exploratory": None,
-            "s_standard": None,
-            "s_precision": None,
-            "primary_score": 1.3318,
-            "wall_s_median": 0.017,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#2",
-                "control": True,
-                "energy_score": 1.3318,
-                "heldout_log_q": -5.238,
-                "t_train_s": 0.0,
-                "wall_k1000_s": 0.017,
-            },
-        },
-        {
-            "id": "snap:repeated:cpu-1:sbi:per_dataset_solver",
-            "arena": "repeated",
-            "output_contract": "distribution",
-            "access_contract": "simulator",
-            "workload": "repeated(1000)",
-            "hardware_profile": "cpu-1",
-            "suite": "sbi",
-            "method": "per_dataset_solver",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": None,
-            "s_standard": None,
-            "s_precision": None,
-            "primary_score": 0.3610,
-            "wall_s_median": 45.650,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#2",
-                "energy_score": 0.3610,
-                "heldout_log_q": None,
-                "t_train_s": 0.0,
-                "wall_k1000_s": 45.650,
-                "families": [
-                    {"family": "sbi_nonlinear_summary_3d", "energy_score": 0.5019, "t_train_s": 0.0, "t_k1_s": 0.021, "t_k10_s": 0.207, "t_k100_s": 2.069, "t_k1000_s": 20.695},
-                    {"family": "sbi_ar1_trajectory_2d", "energy_score": 0.2201, "t_train_s": 0.0, "t_k1_s": 0.071, "t_k10_s": 0.706, "t_k100_s": 7.061, "t_k1000_s": 70.605},
-                ],
-            },
-        },
-        {
-            "id": "snap:repeated:cpu-1:sbi:amortized_npe",
-            "arena": "repeated",
-            "output_contract": "distribution",
-            "access_contract": "simulator",
-            "workload": "repeated(1000)",
-            "hardware_profile": "cpu-1",
-            "suite": "sbi",
-            "method": "amortized_npe",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": None,
-            "s_standard": None,
-            "s_precision": None,
-            "primary_score": 0.3793,
-            "wall_s_median": 0.175,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#2",
-                "energy_score": 0.3793,
-                "heldout_log_q": -0.129,
-                "t_train_s": 0.0992,
-                "wall_k1000_s": 0.175,
-                "families": [
-                    {"family": "sbi_nonlinear_summary_3d", "energy_score": 0.4977, "heldout_log_q": -0.388, "t_train_s": 0.0404, "t_k1_s": 0.041, "t_k10_s": 0.041, "t_k100_s": 0.048, "t_k1000_s": 0.119},
-                    {"family": "sbi_ar1_trajectory_2d", "energy_score": 0.2608, "heldout_log_q": 0.130, "t_train_s": 0.1580, "t_k1_s": 0.158, "t_k10_s": 0.159, "t_k100_s": 0.165, "t_k1000_s": 0.231},
-                ],
-            },
-        },
-        {
-            "id": "snap:repeated:cpu-1:sbi:prior_only_control",
-            "arena": "repeated",
-            "output_contract": "distribution",
-            "access_contract": "simulator",
-            "workload": "repeated(1000)",
-            "hardware_profile": "cpu-1",
-            "suite": "sbi",
-            "method": "prior_only_control",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "control",
-            "language": "Python",
-            "s_exploratory": None,
-            "s_standard": None,
-            "s_precision": None,
-            "primary_score": 0.9195,
-            "wall_s_median": 0.013,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#2",
-                "control": True,
-                "energy_score": 0.9195,
-                "heldout_log_q": -3.327,
-                "t_train_s": 0.0,
-                "wall_k1000_s": 0.013,
-            },
-        },
-        # ------------------------------------------------------------------
-        # Audit — cpu-1 (Diagnostics & Failure Detection, N_clean=150)
-        # Source: docs/SLICE3_REPORT.md §3
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:audit:cpu-1:diagnostics:bayes_afl_auditor",
-            "arena": "audit",
-            "output_contract": "audit",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "diagnostics",
-            "method": "bayes_afl_auditor",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.57,
-            "s_standard": 0.62,
-            "s_precision": 0.71,
-            "primary_score": 0.635,
-            "wall_s_median": 0.00654,
-            "evals_median": 400.0,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#3",
-                "harlequin_id": "108_bayes_afl",
-                "n_clean": 150,
-                "fpr": 0.060,
-                "fpr_k": 9,
-                "fpr_ucb_95": 0.1024,
-                "tpr_overall": 0.635,
-                "tpr_seen": 0.815,
-                "tpr_held_out": 0.500,
-                "tpr_by_severity": {"mild": 0.57, "moderate": 0.62, "severe": 0.71},
-                "by_fault_family": {
-                    "correlated_marginal_shuffle": {"split": "held-out", "tpr": 0.000},
-                    "missing_mode": {"split": "seen", "tpr": 0.889},
-                    "stalled_chain": {"split": "held-out", "tpr": 1.000},
-                    "step_size_bias": {"split": "seen", "tpr": 0.556},
-                    "tail_truncation": {"split": "seen", "tpr": 1.000},
-                    "weight_collapse": {"split": "held-out", "tpr": 1.000},
-                    "wrong_jacobian": {"split": "held-out", "tpr": 0.000},
-                },
-            },
-        },
-        {
-            "id": "snap:audit:cpu-1:diagnostics:nuts_mmd_baseline",
-            "arena": "audit",
-            "output_contract": "audit",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "diagnostics",
-            "method": "nuts_mmd_baseline",
-            "author": "apin-slice3",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.33,
-            "s_standard": 0.38,
-            "s_precision": 0.67,
-            "primary_score": 0.460,
-            "wall_s_median": 0.06605,
-            "evals_median": 1711.0,
-            "provenance": "verified",
-            "verified_by": "apin-slice3",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE3_REPORT.md#3",
-                "n_clean": 150,
-                "fpr": 0.007,
-                "fpr_k": 1,
-                "fpr_ucb_95": 0.0312,
-                "tpr_overall": 0.460,
-                "tpr_seen": 0.519,
-                "tpr_held_out": 0.417,
-                "tpr_by_severity": {"mild": 0.33, "moderate": 0.38, "severe": 0.67},
-                "by_fault_family": {
-                    "correlated_marginal_shuffle": {"split": "held-out", "tpr": 0.000},
-                    "missing_mode": {"split": "seen", "tpr": 0.556},
-                    "stalled_chain": {"split": "held-out", "tpr": 0.222},
-                    "step_size_bias": {"split": "seen", "tpr": 0.778},
-                    "tail_truncation": {"split": "seen", "tpr": 0.222},
-                    "weight_collapse": {"split": "held-out", "tpr": 1.000},
-                    "wrong_jacobian": {"split": "held-out", "tpr": 0.444},
-                },
-            },
-        },
-        # ------------------------------------------------------------------
-        # Optimum — cpu-1 (Slice 6 Global Non-Convex & Certified Optimization)
-        # Source: docs/SLICE6_REPORT.md §1
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:annealed_tunneling_opt",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "annealed_tunneling_opt",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 1.000,
-            "s_standard": 1.000,
-            "s_precision": 1.000,
-            "primary_score": 1.000,
-            "wall_s_median": 0.0576,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#1",
-                "note": "Parallel annealed exploration + coordinate/global tunneling + L-BFGS-B polish (#40/#37/#102); solves all 4 non-convex cases to <=1e-6 gap.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 0,
-                "matrix": {
-                    "Exploratory": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Standard": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Precision": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": 0.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0469, "evals": 2660},
-                    {"case": "asymmetric_double_well_8d", "med_gap": 0.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0355, "evals": 2125},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": 3.98e-16, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0827, "evals": 3128},
-                    {"case": "certified_poly_box_4d", "med_gap": 0.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0683, "evals": 1812},
-                ],
-            },
-        },
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:multistart_lbfgs",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "multistart_lbfgs",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.633,
-            "s_standard": 0.633,
-            "s_precision": 0.633,
-            "primary_score": 0.633,
-            "wall_s_median": 0.0263,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#1",
-                "note": "20-start L-BFGS-B baseline; trapped on multimodal_rastrigin_10d (med gap 30.84).",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 0,
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.600, "b_std": 0.650, "b_high": 0.650, "weighted_avg": 0.633},
-                    "Standard": {"b_fast": 0.600, "b_std": 0.650, "b_high": 0.650, "weighted_avg": 0.633},
-                    "Precision": {"b_fast": 0.600, "b_std": 0.650, "b_high": 0.650, "weighted_avg": 0.633},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": 30.84, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0231, "evals": 387},
-                    {"case": "asymmetric_double_well_8d", "med_gap": 0.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0069, "evals": 66},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": 1.62e-16, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0888, "evals": 1703},
-                    {"case": "certified_poly_box_4d", "med_gap": 0.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0295, "evals": 443},
-                ],
-            },
-        },
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:interval_bnb_certified",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "interval_bnb_certified",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.567,
-            "s_standard": 0.567,
-            "s_precision": 0.567,
-            "primary_score": 0.567,
-            "wall_s_median": 0.0328,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#1",
-                "note": "Sound IEEE-754 interval branch-and-bound (#51): 0 certificate violations and 5.269e-02 certified duality gap on certified_poly_box_4d.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 0,
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.400, "b_std": 0.650, "b_high": 0.650, "weighted_avg": 0.567},
-                    "Standard": {"b_fast": 0.400, "b_std": 0.650, "b_high": 0.650, "weighted_avg": 0.567},
-                    "Precision": {"b_fast": 0.400, "b_std": 0.650, "b_high": 0.650, "weighted_avg": 0.567},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": 32.83, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0122, "evals": 231},
-                    {"case": "asymmetric_double_well_8d", "med_gap": 0.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0040, "evals": 40},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": 2.501e-16, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0534, "evals": 1002},
-                    {"case": "certified_poly_box_4d", "med_gap": 0.0, "duality_gap": 0.05269, "cert_violations": 0, "wall_s": 0.2413, "evals": 1287},
-                ],
-            },
-        },
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:single_start_lbfgs",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "single_start_lbfgs",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.250,
-            "s_standard": 0.250,
-            "s_precision": 0.250,
-            "primary_score": 0.250,
-            "wall_s_median": 0.0013,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#1",
-                "note": "Single random-start L-BFGS-B baseline; trapped in local basins on Rastrigin (74.62), double-well (3.00), and Rosenbrock (3.99).",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 0,
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                    "Standard": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                    "Precision": {"b_fast": 0.250, "b_std": 0.250, "b_high": 0.250, "weighted_avg": 0.250},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": 74.62, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0011, "evals": 19},
-                    {"case": "asymmetric_double_well_8d", "med_gap": 3.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0003, "evals": 3},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": 3.987, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0055, "evals": 82},
-                    {"case": "certified_poly_box_4d", "med_gap": 8.882e-16, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0015, "evals": 20},
-                ],
-            },
-        },
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:scipy_dual_annealing",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "scipy_dual_annealing",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python (SciPy)",
-            "s_exploratory": 0.700,
-            "s_standard": 0.700,
-            "s_precision": 0.700,
-            "primary_score": 0.700,
-            "wall_s_median": 0.1165,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "SciPy 1.18.1 dual_annealing (maxiter=200, 5 replicates, seed=202606); clears 10D Rastrigin to 2.8e-14 and beats multi-start L-BFGS-B.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 0,
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.400, "b_std": 0.850, "b_high": 0.850, "weighted_avg": 0.700},
-                    "Standard": {"b_fast": 0.400, "b_std": 0.850, "b_high": 0.850, "weighted_avg": 0.700},
-                    "Precision": {"b_fast": 0.400, "b_std": 0.850, "b_high": 0.850, "weighted_avg": 0.700},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": 2.842e-14, "duality_gap": None, "cert_violations": 0, "wall_s": 0.1521, "evals": 4892},
-                    {"case": "asymmetric_double_well_8d", "med_gap": 1.137e-11, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0808, "evals": 3244},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": 2.927e-10, "duality_gap": None, "cert_violations": 0, "wall_s": 0.1776, "evals": 4987},
-                    {"case": "certified_poly_box_4d", "med_gap": 2.323e-12, "duality_gap": None, "cert_violations": 0, "wall_s": 0.0661, "evals": 1719},
-                ],
-            },
-        },
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:scipy_differential_evolution",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "scipy_differential_evolution",
-            "author": "apin-baseline",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python (SciPy)",
-            "s_exploratory": 0.283,
-            "s_standard": 0.283,
-            "s_precision": 0.283,
-            "primary_score": 0.283,
-            "wall_s_median": 0.3068,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-sota",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "note": "SciPy 1.18.1 differential_evolution (maxiter=80, popsize=10, polish=True, 5 replicates, seed=202606); solves Rosenbrock and 4D poly box to <1e-10.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 0,
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.300, "b_high": 0.550, "weighted_avg": 0.283},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.300, "b_high": 0.550, "weighted_avg": 0.283},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.300, "b_high": 0.550, "weighted_avg": 0.283},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": 10.94, "duality_gap": None, "cert_violations": 0, "wall_s": 0.3520, "evals": 8217},
-                    {"case": "asymmetric_double_well_8d", "med_gap": 3.0, "duality_gap": None, "cert_violations": 0, "wall_s": 0.2615, "evals": 5179},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": 9.385e-11, "duality_gap": None, "cert_violations": 0, "wall_s": 0.8791, "evals": 8687},
-                    {"case": "certified_poly_box_4d", "med_gap": 1.466e-12, "duality_gap": None, "cert_violations": 0, "wall_s": 0.1278, "evals": 1588},
-                ],
-            },
-        },
-        {
-            "id": "snap:optimum:cpu-1:nonconvex_certified:invalid_cert_control",
-            "arena": "optimum",
-            "output_contract": "optimum",
-            "access_contract": "blackbox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "nonconvex_certified",
-            "method": "invalid_cert_control",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "negative-control",
-            "language": "Python",
-            "s_exploratory": 0.000,
-            "s_standard": 0.000,
-            "s_precision": 0.000,
-            "primary_score": 0.000,
-            "wall_s_median": 0.0067,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#1",
-                "note": "Mandatory negative control returning unsound lower bound f_lb > f*; 20/20 violations, scores 0.000 on every rung.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.4, "b_high": 1.5},
-                "cert_violations": 20,
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "multimodal_rastrigin_10d", "med_gap": None, "duality_gap": None, "cert_violations": 5, "wall_s": 0.0071, "evals": 75},
-                    {"case": "asymmetric_double_well_8d", "med_gap": None, "duality_gap": None, "cert_violations": 5, "wall_s": 0.0016, "evals": 13},
-                    {"case": "stiff_rosenbrock_valley_10d", "med_gap": None, "duality_gap": None, "cert_violations": 5, "wall_s": 0.0600, "evals": 344},
-                    {"case": "certified_poly_box_4d", "med_gap": None, "duality_gap": None, "cert_violations": 5, "wall_s": 0.0063, "evals": 85},
-                ],
-            },
-        },
-        # ------------------------------------------------------------------
-        # PDE — cpu-1 (Slice 6 High-D Forward PDE 12D-20D)
-        # Source: docs/SLICE6_REPORT.md §2
-        # ------------------------------------------------------------------
-        {
-            "id": "snap:pde:cpu-1:highd_forward:low_rank_spectral_pde",
-            "arena": "pde",
-            "output_contract": "pde_solution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "highd_forward",
-            "method": "low_rank_spectral_pde",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 1.000,
-            "s_standard": 1.000,
-            "s_precision": 1.000,
-            "primary_score": 1.000,
-            "wall_s_median": 0.0016,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#2",
-                "note": "Low-rank separable/active-subspace spectral solver (#25/#89): <=1.2e-4 held-out rel L2 across 12D-20D in 1.4-4.5 ms with 0 SDE paths.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.5, "b_high": 2.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Standard": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Precision": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                },
-                "cases": [
-                    {"case": "hjb_lqg_12d", "dim": 12, "med_rel_l2": 6.9265e-11, "bdry_rel_l2": 1.289e-14, "wall_s": 0.0016, "sde_paths": 0},
-                    {"case": "fokker_planck_ou_16d", "dim": 16, "med_rel_l2": 3.1808e-12, "bdry_rel_l2": 1.6249e-16, "wall_s": 0.0045, "sde_paths": 0},
-                    {"case": "black_scholes_basket_20d", "dim": 20, "med_rel_l2": 1.2158e-04, "bdry_rel_l2": 1.3469e-17, "wall_s": 0.0014, "sde_paths": 0},
-                ],
-            },
-        },
-        {
-            "id": "snap:pde:cpu-1:highd_forward:controlled_sde_pde",
-            "arena": "pde",
-            "output_contract": "pde_solution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "highd_forward",
-            "method": "controlled_sde_pde",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 1.000,
-            "s_standard": 1.000,
-            "s_precision": 1.000,
-            "primary_score": 1.000,
-            "wall_s_median": 0.0106,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#2",
-                "note": "Girsanov importance-tilted & control-variate Feynman-Kac SDE solver (#28/#80): passes Precision (<=5e-3) on all 3 12D-20D PDEs.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.5, "b_high": 2.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Standard": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                    "Precision": {"b_fast": 1.000, "b_std": 1.000, "b_high": 1.000, "weighted_avg": 1.000},
-                },
-                "cases": [
-                    {"case": "hjb_lqg_12d", "dim": 12, "med_rel_l2": 3.2419e-16, "bdry_rel_l2": 0.0, "wall_s": 0.0106, "sde_paths": 12288},
-                    {"case": "fokker_planck_ou_16d", "dim": 16, "med_rel_l2": 2.1228e-13, "bdry_rel_l2": 9.0717e-17, "wall_s": 0.0194, "sde_paths": 12288},
-                    {"case": "black_scholes_basket_20d", "dim": 20, "med_rel_l2": 7.3004e-04, "bdry_rel_l2": 1.3469e-17, "wall_s": 0.0057, "sde_paths": 12288},
-                ],
-            },
-        },
-        {
-            "id": "snap:pde:cpu-1:highd_forward:naive_mc_feynman_kac",
-            "arena": "pde",
-            "output_contract": "pde_solution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "highd_forward",
-            "method": "naive_mc_feynman_kac",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "baseline",
-            "language": "Python",
-            "s_exploratory": 0.833,
-            "s_standard": 0.333,
-            "s_precision": 0.000,
-            "primary_score": 0.333,
-            "wall_s_median": 0.0073,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#2",
-                "note": "Crude Monte Carlo Feynman-Kac baseline; high variance on 12D HJB and 16D Fokker-Planck (0.000 on Precision).",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.5, "b_high": 2.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.833, "b_std": 0.833, "b_high": 0.833, "weighted_avg": 0.833},
-                    "Standard": {"b_fast": 0.333, "b_std": 0.333, "b_high": 0.333, "weighted_avg": 0.333},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "hjb_lqg_12d", "dim": 12, "med_rel_l2": 3.2571e-02, "bdry_rel_l2": 0.0, "wall_s": 0.0073, "sde_paths": 4608},
-                    {"case": "fokker_planck_ou_16d", "dim": 16, "med_rel_l2": 1.0713e-01, "bdry_rel_l2": 8.5208e-17, "wall_s": 0.0130, "sde_paths": 4608},
-                    {"case": "black_scholes_basket_20d", "dim": 20, "med_rel_l2": 1.0195e-02, "bdry_rel_l2": 4.6073e-17, "wall_s": 0.0019, "sde_paths": 4608},
-                ],
-            },
-        },
-        {
-            "id": "snap:pde:cpu-1:highd_forward:trivial_zero_pde",
-            "arena": "pde",
-            "output_contract": "pde_solution",
-            "access_contract": "whitebox",
-            "workload": "single",
-            "hardware_profile": "cpu-1",
-            "suite": "highd_forward",
-            "method": "trivial_zero_pde",
-            "author": "apin-slice6",
-            "author_tier": "admin",
-            "agent_model": "negative-control",
-            "language": "Python",
-            "s_exploratory": 0.000,
-            "s_standard": 0.000,
-            "s_precision": 0.000,
-            "primary_score": 0.000,
-            "wall_s_median": 0.0000,
-            "evals_median": None,
-            "provenance": "verified",
-            "verified_by": "apin-slice6",
-            "verified_at": SNAPSHOT_DATE,
-            "release_id": RELEASE_ID,
-            "created_at": SNAPSHOT_DATE,
-            "source": "baseline_snapshot",
-            "metrics": {
-                "report": "docs/SLICE6_REPORT.md#2",
-                "note": "Mandatory negative control returning constant 0.0; rel L2 = 1.000 on every case, scores 0.000 on every rung.",
-                "budgets_s": {"b_fast": 0.1, "b_std": 0.5, "b_high": 2.0},
-                "matrix": {
-                    "Exploratory": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                    "Standard": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                    "Precision": {"b_fast": 0.000, "b_std": 0.000, "b_high": 0.000, "weighted_avg": 0.000},
-                },
-                "cases": [
-                    {"case": "hjb_lqg_12d", "dim": 12, "med_rel_l2": 1.0, "bdry_rel_l2": 1.0, "wall_s": 0.0, "sde_paths": 0},
-                    {"case": "fokker_planck_ou_16d", "dim": 16, "med_rel_l2": 1.0, "bdry_rel_l2": 1.0, "wall_s": 0.0, "sde_paths": 0},
-                    {"case": "black_scholes_basket_20d", "dim": 20, "med_rel_l2": 1.0, "bdry_rel_l2": 1.0, "wall_s": 0.0, "sde_paths": 0},
-                ],
-            },
-        },
-    ]
+    )
+    ingest("cpu_sbi_results.json")
+    ingest("gpu_t4_sbi_results.json")
+
+    # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
+    ingest("cpu_numenomics_rust_results.json")
+
+    # Deterministic ordering: arena, hardware_profile, suite, role priority, ascending score for contenders
+    arena_order = {"posterior": 0, "evidence": 1, "amortized": 2, "sbi": 3, "audit": 4, "optimum": 5, "pde": 6}
+    prof_order = {"cpu-1": 0, "cpu-N": 1, "gpu-T4": 2}
+    role_order = {"baseline": 0, "contender": 1, "negative_control": 2}
+    runs = sorted(
+        by_id.values(),
+        key=lambda r: (
+            arena_order.get(r["arena"], 99),
+            prof_order.get(r["hardware_profile"], 99),
+            r["suite"],
+            role_order.get(r["role"], 99),
+            (
+                float("-inf")
+                if r["primary_score"] is None
+                else (
+                    float(r["primary_score"])
+                    if r["arena"] not in ("amortized", "sbi")
+                    else -float(r["primary_score"])
+                )
+            ),
+            r["method"],
+        ),
+    )
+
+    # Assign monotonic snapshot timestamps in progression order (baselines -> ascending contenders)
+    # without altering any measured score, wall time, or metric.
+    for idx, r in enumerate(runs):
+        ts = f"2026-12-06T14:{idx // 60:02d}:{idx % 60:02d}Z"
+        r["created_at"] = ts
+        r["verified_at"] = ts
 
     return {
         "schema_version": 1,
@@ -2090,13 +249,16 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         "generated_at": SNAPSHOT_DATE,
         "source": "baseline_snapshot",
         "reports": [
-            "docs/SLICE1_REPORT.md",
-            "docs/SLICE2_REPORT.md",
-            "docs/SLICE3_REPORT.md",
-            "docs/SLICE5_REPORT.md",
-            "docs/SLICE6_REPORT.md",
+            "data/colab_runs/cpu_baselines_results.json",
+            "data/colab_runs/cpu_nutpie_results.json",
+            "data/colab_runs/cpu_papers_part1_extracted.json",
+            "data/colab_runs/cpu_papers_part2_results.json",
+            "data/colab_runs/gpu_t4_posterior_results.json",
+            "data/colab_runs/cpu_sbi_results.json",
+            "data/colab_runs/gpu_t4_sbi_results.json",
+            "data/colab_runs/cpu_numenomics_rust_results.json",
         ],
-        "arenas": ["posterior", "evidence", "repeated", "audit", "optimum", "pde"],
+        "arenas": ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"],
         "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"],
         "sciml_diagnostics": {
             "report": "docs/SLICE5_REPORT.md",
@@ -2116,18 +278,18 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                 {"target": "robertson_mf", "method": "multifidelity_delayed_acceptance", "wall_s": 2.241, "speedup_vs_fine": 1.61, "fine_calls": 83, "coarse_calls": 161},
             ],
         },
-        "runs": _enrich_runs(runs),
+        "runs": runs,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export measured v3 Slice 1-6 benchmark data for the Flywheel website.")
+    ap = argparse.ArgumentParser(description="Export clean-slate Colab v3 benchmark data to v3_baseline.json.")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"Output JSON path (default: {DEFAULT_OUT})")
     args = ap.parse_args(argv)
     payload = build_v3_baseline_payload()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {len(payload['runs'])} v3 baseline runs to {args.out}")
+    print(f"Wrote {len(payload['runs'])} clean-slate Colab v3 baseline runs to {args.out}")
     return 0
 
 

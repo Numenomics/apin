@@ -1,0 +1,344 @@
+"""CmdStan whitebox CPU peer baseline adapter (`cpu-1` & `cpu-N` with `STAN_THREADS=true`).
+
+Cleanly discovers CmdStan from:
+1. Explicit `cmdstan_path` argument
+2. `$CMDSTAN` environment variable
+3. Vendored submodule `upstream/cmdstan`
+4. Optional `cmdstanpy.cmdstan_path()`
+
+Records explicit `BaselineProtocolMetadata` (`access_contract="whitebox"`,
+`timing_policy="cold"|"warm"`, `git_sha`, `cpu_cores_pinned`, and parent-clock timing
+starting at subprocess launch for cold runs).
+"""
+
+from __future__ import annotations
+
+import csv
+import importlib
+import os
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+from ..contracts import RunSubmission
+from . import BaselineProtocolMetadata, ROOT, TimingPolicy, cpu_pin_env, read_git_sha
+
+DEFAULT_UPSTREAM_CMDSTAN = ROOT / "upstream" / "cmdstan"
+
+
+class CmdStanUnavailableError(RuntimeError):
+    """Raised when neither `upstream/cmdstan` nor `cmdstanpy` is available."""
+
+
+def _has_cmdstan_makefile(path: Path) -> bool:
+    return (path / "makefile").is_file() or (path / "Makefile").is_file()
+
+
+def discover_cmdstan_path(cmdstan_path: str | Path | None = None) -> Path | None:
+    """Locate a valid CmdStan installation directory (containing `makefile` or `Makefile`)."""
+    candidates: list[Path] = []
+    if cmdstan_path is not None:
+        candidates.append(Path(cmdstan_path).expanduser())
+    env_p = os.environ.get("CMDSTAN", "").strip()
+    if env_p:
+        candidates.append(Path(env_p).expanduser())
+    candidates.append(DEFAULT_UPSTREAM_CMDSTAN)
+
+    for cand in candidates:
+        if _has_cmdstan_makefile(cand):
+            return cand.resolve()
+
+    try:
+        cmdstanpy = importlib.import_module("cmdstanpy")
+        p = Path(cmdstanpy.cmdstan_path())
+        if _has_cmdstan_makefile(p):
+            return p.resolve()
+    except Exception:
+        pass
+    return None
+
+
+def is_cmdstan_available(cmdstan_path: str | Path | None = None) -> bool:
+    """Return True if a usable CmdStan tree (with `bin/stanc` or `cmdstanpy`) is found."""
+    root = discover_cmdstan_path(cmdstan_path)
+    if root is None:
+        return False
+    return (root / "bin" / "stanc").is_file() or (root / "bin" / "stanc.exe").is_file()
+
+
+def cmdstan_version_and_sha(cmdstan_path: str | Path | None = None) -> tuple[str, str | None]:
+    """Return `(version_str, git_sha)` for the discovered CmdStan installation."""
+    root = discover_cmdstan_path(cmdstan_path)
+    if root is None:
+        return "unavailable", None
+    sha = read_git_sha(root)
+    ver = "unknown"
+    makefile = root / "makefile"
+    if not makefile.is_file():
+        makefile = root / "Makefile"
+    if makefile.is_file():
+        try:
+            for line in makefile.read_text(encoding="utf-8", errors="ignore").splitlines()[:80]:
+                if line.startswith("CMDSTAN_VERSION"):
+                    parts = line.split(":=")
+                    if len(parts) == 2:
+                        ver = parts[1].strip()
+                        break
+        except OSError:
+            pass
+    return ver, sha
+
+
+@dataclass(frozen=True)
+class CmdStanRunMetrics:
+    """Timing, diagnostic, and protocol metadata for one CmdStan NUTS run."""
+
+    case_id: str
+    compile_seconds: float
+    sample_seconds: float
+    total_seconds: float
+    n_chains: int
+    n_draws: int
+    divergences: int
+    protocol: BaselineProtocolMetadata
+
+
+def _parse_cmdstan_csv(
+    csv_paths: Sequence[Path],
+    param_names: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, int]:
+    """Parse CmdStan output CSV files into `(draws, lp, divergences)`."""
+    all_rows: list[list[float]] = []
+    header: list[str] | None = None
+    divergences = 0
+
+    for path in csv_paths:
+        with path.open("r", encoding="utf-8") as fh:
+            reader = csv.reader(line for line in fh if line and not line.startswith("#"))
+            file_header = next(reader, None)
+            if file_header is None:
+                continue
+            if header is None:
+                header = file_header
+            for row in reader:
+                if len(row) != len(header):
+                    continue
+                vals = [float(v) for v in row]
+                all_rows.append(vals)
+
+    if not header or not all_rows:
+        raise RuntimeError("CmdStan produced no posterior draw rows")
+
+    mat = np.asarray(all_rows, dtype=np.float64)
+    col_idx = {name: i for i, name in enumerate(header)}
+
+    if "divergent__" in col_idx:
+        divergences = int(np.sum(mat[:, col_idx["divergent__"]] > 0.5))
+
+    lp = mat[:, col_idx["lp__"]].copy() if "lp__" in col_idx else None
+
+    if param_names is not None:
+        missing = [p for p in param_names if p not in col_idx]
+        if missing:
+            raise KeyError(f"parameters {missing} not found in CmdStan CSV header")
+        draws = np.column_stack([mat[:, col_idx[p]] for p in param_names])
+    else:
+        keep = [i for i, h in enumerate(header) if not h.endswith("__")]
+        draws = mat[:, keep]
+
+    return draws, lp, divergences
+
+
+def run_cmdstan_baseline(
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | None = None,
+    param_names: Sequence[str] | None = None,
+    run_id: int = 0,
+    method_id: str | None = None,
+    chains: int = 4,
+    warmup: int = 500,
+    samples: int = 500,
+    seed: int = 1,
+    timing_policy: TimingPolicy = "cold",
+    cpu_cores_pinned: int = 1,
+    cmdstan_path: str | Path | None = None,
+    prebuilt_binary: str | Path | None = None,
+    timeout_seconds: float = 300.0,
+) -> tuple[RunSubmission, CmdStanRunMetrics]:
+    """Run CmdStan HMC-NUTS as a whitebox CPU baseline (`cpu-1` or `cpu-N` with `STAN_THREADS=true`).
+
+    Parent wall-clock timer starts immediately before subprocess launch for `timing_policy="cold"`.
+    """
+    hw_profile = "cpu-1" if cpu_cores_pinned == 1 else f"cpu-N"
+    resolved_method = method_id or f"cmdstan_nuts_{timing_policy}"
+    ver, sha = cmdstan_version_and_sha(cmdstan_path)
+    stan_threads = cpu_cores_pinned > 1
+    protocol = BaselineProtocolMetadata(
+        adapter="cmdstan",
+        access_contract="whitebox",
+        timing_policy=timing_policy,
+        package_version=ver,
+        git_sha=sha,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile=hw_profile,
+        parent_clock_used=True,
+        extra=(("stan_threads", "true" if stan_threads else "false"),),
+    )
+
+    root = discover_cmdstan_path(cmdstan_path)
+    if root is None and prebuilt_binary is None:
+        raise CmdStanUnavailableError(
+            "CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`."
+        )
+
+    env = os.environ.copy()
+    env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=stan_threads))
+
+    t_parent_0 = time.perf_counter()
+    compile_s = 0.0
+    sample_s = 0.0
+    try:
+        with tempfile.TemporaryDirectory(prefix="apin_cmdstan_") as tmp:
+            tmp_dir = Path(tmp)
+            if prebuilt_binary is not None and timing_policy == "warm":
+                exe_path = Path(prebuilt_binary).resolve()
+            else:
+                assert root is not None
+                stan_src = Path(stan_file).resolve()
+                local_stan = tmp_dir / stan_src.name
+                local_stan.write_bytes(stan_src.read_bytes())
+                exe_path = local_stan.with_suffix("")
+                t_c0 = time.perf_counter()
+                make_cmd = ["make", "-C", str(root), str(exe_path)]
+                if stan_threads:
+                    make_cmd.append("STAN_THREADS=true")
+                res_build = subprocess.run(
+                    make_cmd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                compile_s = time.perf_counter() - t_c0
+                if res_build.returncode != 0 or not exe_path.is_file():
+                    raise RuntimeError(f"CmdStan build failed: {res_build.stderr[-800:]}")
+
+            t_s0 = time.perf_counter()
+            out_prefix = tmp_dir / "draws.csv"
+            run_cmd = [
+                str(exe_path),
+                "sample",
+                f"num_chains={int(chains)}",
+                f"num_warmup={int(warmup)}",
+                f"num_samples={int(samples)}",
+                "random",
+                f"seed={int(seed)}",
+                "output",
+                f"file={out_prefix}",
+            ]
+            if stan_threads:
+                run_cmd.append(f"num_threads={int(cpu_cores_pinned)}")
+            if data_file is not None:
+                run_cmd.extend(["data", f"file={Path(data_file).resolve()}"])
+
+            res_run = subprocess.run(
+                run_cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            sample_s = time.perf_counter() - t_s0
+            if res_run.returncode != 0:
+                raise RuntimeError(f"CmdStan sample failed: {res_run.stderr[-800:]}")
+
+            csv_files = sorted(tmp_dir.glob("draws*.csv"))
+            draws, lp, divergences = _parse_cmdstan_csv(csv_files, param_names=param_names)
+            total_s = time.perf_counter() - t_parent_0
+            wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
+
+            sub = RunSubmission(
+                case_id=case_id,
+                method_id=resolved_method,
+                run_id=int(run_id),
+                wall_seconds=float(wall_s),
+                status="ok",
+                draws=draws,
+                log_weights=None,
+                lp=lp,
+            )
+            metrics = CmdStanRunMetrics(
+                case_id=case_id,
+                compile_seconds=float(compile_s),
+                sample_seconds=float(sample_s),
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=int(draws.shape[0]),
+                divergences=divergences,
+                protocol=protocol,
+            )
+            return sub, metrics
+    except subprocess.TimeoutExpired:
+        total_s = time.perf_counter() - t_parent_0
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=resolved_method,
+                run_id=int(run_id),
+                wall_seconds=float(total_s),
+                status="timeout",
+                error=f"CmdStan timed out after {timeout_seconds}s",
+            ),
+            CmdStanRunMetrics(
+                case_id=case_id,
+                compile_seconds=float(compile_s),
+                sample_seconds=float(sample_s),
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=0,
+                divergences=0,
+                protocol=protocol,
+            ),
+        )
+    except Exception as exc:
+        total_s = time.perf_counter() - t_parent_0
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=resolved_method,
+                run_id=int(run_id),
+                wall_seconds=float(total_s),
+                status="crash",
+                error=f"{type(exc).__name__}: {exc}",
+            ),
+            CmdStanRunMetrics(
+                case_id=case_id,
+                compile_seconds=float(compile_s),
+                sample_seconds=float(sample_s),
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=0,
+                divergences=0,
+                protocol=protocol,
+            ),
+        )
+
+
+__all__ = [
+    "CmdStanRunMetrics",
+    "CmdStanUnavailableError",
+    "DEFAULT_UPSTREAM_CMDSTAN",
+    "cmdstan_version_and_sha",
+    "discover_cmdstan_path",
+    "is_cmdstan_available",
+    "run_cmdstan_baseline",
+]

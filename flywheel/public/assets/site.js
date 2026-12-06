@@ -7,9 +7,9 @@
   const HARLEQUIN_REPO = "https://github.com/Numenomics/harlequin";
 
   const NAV = [
-    { id: "home", href: "/", label: "Overview" },
-    { id: "arenas", href: "/arenas/", label: "Arenas" },
-    { id: "autoresearch", href: "/autoresearch/", label: "Autoresearch" },
+    { id: "home", href: "/", label: "Overview", title: "What apin measures and how it works" },
+    { id: "benchmarks", href: "/benchmarks/", label: "Benchmarks", title: "Compare methods" },
+    { id: "models", href: "/models/", label: "Models", title: "Compare coding agents" },
   ];
 
   /* Single canonical prompt handed to a coding agent (matches README.md & /join.txt). */
@@ -20,13 +20,13 @@
     `Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, and work on the apin ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
 
   const SUITE_DESC = {
-    "posterior/core": "Shipped Stan core models (eight_schools_noncentered, blr) with BridgeStan / stanli / walnutpie reference baselines.",
-    "posterior/core_frontier": "OS-confined real Stan pair (eight_schools_noncentered + centered funnel eight_schools_centered) behind apin-broker.",
+    "posterior/core": "Exact-truth core posterior panel (exact_corr_gauss_8d, exact_blr_5d) with nutpie, walnutpie, and compiled Rust baselines.",
+    "posterior/stan_core": "5-model shipped Stan core panel (blr, eight_schools_noncentered, gp_regr, garch11, low_dim_gauss_mix) with CmdStan and stanli NUTS baselines.",
     "posterior/frontier": "Exact-truth multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal funnel targets with calibrated asinh-MMD.",
     "posterior/gpu": "White-box 64D JAX/GPU targets on ephemeral Colab T4 with cold-cache compilation timing and FP64 parity checks.",
     "evidence/core": "Exact normalized log Z across Gaussian, bimodal mixture, and heavy-tailed Student-t targets with mandatory shifted-log-Z negative control.",
-    "repeated/amortized": "Amortized posterior estimation across K=1,000 fresh datasets (all-in T_train + K * T_infer wall clock).",
-    "repeated/sbi": "Simulator-only likelihood-free inference across K=1,000 fresh datasets with mandatory prior-only negative control.",
+    "amortized/core": "Amortized posterior estimation with tractable likelihood across K=1,000 fresh datasets (all-in T_train + K * T_infer wall clock).",
+    "sbi/core": "Simulator-only likelihood-free inference (sbibm: Two Moons, SLCP, Bernoulli GLM, Stochastic SIR) across K fresh datasets with mandatory prior-only negative control.",
     "audit/diagnostics": "Posterior failure detection over seen and held-out fault families against multi-sampler clean nulls.",
     "optimum/nonconvex_certified": "Hard non-convex multimodal / deceptive-basin optimization plus IEEE-754 certified lower-bound box problems.",
     "pde/highd_forward": "12D-20D forward PDEs (HJB, Fokker-Planck, Black-Scholes) with exact closed-form solutions on fresh held-out points.",
@@ -53,13 +53,22 @@
       desc: "Marginal likelihood log Z on fully normalized targets (propto=False, jacobian=True). Ranked by per-run reliability S(b, Standard <=0.2 nats).",
     },
     {
-      id: "repeated",
-      label: "Repeated(K)",
-      short: "Repeated(K)",
+      id: "amortized",
+      label: "Amortized",
+      short: "Amortized",
       color: "var(--series-3)",
       direction: "asc",
       metric: "Energy Score (↓)",
-      desc: "Amortized & simulator-only SBI over K fresh datasets. Ranked by strictly proper Energy Score (lower is better), reporting all-in wall time T_train + K * T_infer.",
+      desc: "Amortized posterior inference with tractable likelihood over K fresh datasets. Ranked by strictly proper Energy Score (lower is better), reporting all-in wall time T_train + K * T_infer.",
+    },
+    {
+      id: "sbi",
+      label: "SBI",
+      short: "SBI",
+      color: "var(--series-6)",
+      direction: "asc",
+      metric: "Energy Score (↓)",
+      desc: "Simulator-only likelihood-free inference (Two Moons, SLCP, Bernoulli GLM, Stochastic SIR) under fixed simulation budget N_sim. Ranked by weighted Energy Score (↓) with Paper 12 local strata and Modrak SBC diagnostics.",
     },
     {
       id: "audit",
@@ -242,7 +251,7 @@
       );
     }
     if (s.source === "baseline_snapshot") {
-      pills.push('<span class="pill" title="Measured in Slice 1-6 reports">snapshot</span>');
+      pills.push('<span class="pill" title="Measured in baseline snapshot">snapshot</span>');
     }
     return pills.length ? `<span class="badge-row">${pills.join("")}</span>` : "";
   }
@@ -375,6 +384,8 @@
     claims: (params) => getJSON("/api/claims" + query(params)),
     search: (params) => getJSON("/api/search" + query(params)),
     verifyQueue: (params) => getJSON("/api/verify/queue" + query(params)),
+    modelBench: (params) => getJSON("/api/model-bench" + query(params)),
+    modelBenchDetail: (id) => getJSON("/api/model-bench/" + encodeURIComponent(id)),
   };
 
   /* ---------- unified submission detail drawer (two-level elevator pitches + lineage + scorecard) ---------- */
@@ -522,9 +533,9 @@
       pair("Contract", `(${s.output_contract}, ${s.access_contract}, ${s.workload})`),
       pair("Hardware Profile", s.hardware_profile),
       pair("Suite", s.suite),
-      pair("Primary Score", s.state === "verified" ? fmt.score(s.primary_score, s.arena === "repeated" ? 4 : 3) : "pending verification"),
+      pair("Primary Score", s.state === "verified" ? fmt.score(s.primary_score, s.arena === "amortized" || s.arena === "sbi" ? 4 : 3) : "pending verification"),
       ...(isNum(s.claimed_primary_score)
-        ? [pair("Claimed Score (hint)", fmt.score(s.claimed_primary_score, s.arena === "repeated" ? 4 : 3))]
+        ? [pair("Claimed Score (hint)", fmt.score(s.claimed_primary_score, s.arena === "amortized" || s.arena === "sbi" ? 4 : 3))]
         : []),
       ...(isNum(s.score_se) ? [pair("Score SE", fmt.score(s.score_se, 4))] : []),
       ...(isNum(s.n_replicates) ? [pair("Replicates", fmt.int(s.n_replicates))] : []),
@@ -546,7 +557,7 @@
       const items = lineage
         .map(
           (a) =>
-            `<li class="lineage-item"><button type="button" data-sub="${esc(a.id)}">${esc(a.method)} <span class="lineage-meta">(${esc(a.relation)} · ${a.primary_score !== null ? fmt.score(a.primary_score, a.arena === "repeated" ? 4 : 3) : a.state})</span></button>` +
+            `<li class="lineage-item"><button type="button" data-sub="${esc(a.id)}">${esc(a.method)} <span class="lineage-meta">(${esc(a.relation)} · ${a.primary_score !== null ? fmt.score(a.primary_score, a.arena === "amortized" || a.arena === "sbi" ? 4 : 3) : a.state})</span></button>` +
             `<span class="lineage-delta">${esc(a.delta_summary || a.method_summary)}</span></li>`
         )
         .join("");
@@ -690,9 +701,10 @@
     head.innerHTML =
       `<div class="wrap"><a class="wordmark" href="/" aria-label="apin, overview">${ICONS.mark}<span>apin</span></a>` +
       '<nav class="site-nav" aria-label="Site">' +
-      NAV.filter((n) => n.id !== "home")
-        .map((n) => `<a href="${n.href}"${n.id === pageId ? ' aria-current="page"' : ""}>${esc(n.label)}</a>`)
-        .join("") +
+      NAV.map(
+        (n) =>
+          `<a href="${n.href}"${n.id === pageId ? ' aria-current="page"' : ""}${n.title ? ` title="${esc(n.title)}"` : ""}>${esc(n.label)}</a>`
+      ).join("") +
       `<a class="push" href="${REPO}">GitHub</a></nav>` +
       `<button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch between light and dark">${ICONS.sun}</button></div>`;
     document.body.prepend(head);

@@ -2,7 +2,7 @@
 
 export const V3_RELEASE_ID = "v3-arena-v1";
 
-export const ARENAS = ["posterior", "evidence", "repeated", "audit", "optimum", "pde"] as const;
+export const ARENAS = ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"] as const;
 export type Arena = (typeof ARENAS)[number];
 
 export const OUTPUT_CONTRACTS = [
@@ -27,6 +27,30 @@ export type SubmissionRole = (typeof SUBMISSION_ROLES)[number];
 export const PRECISIONS = ["fp32", "fp64", "mixed"] as const;
 export const TIMING_MODES = ["cold", "warm"] as const;
 export const TRAINING_PROVENANCES = ["verifier_metered", "supplied_artifact"] as const;
+
+export const MODEL_BENCH_CODEX_MODES = ["off", "on"] as const;
+export type ModelBenchCodexMode = (typeof MODEL_BENCH_CODEX_MODES)[number];
+
+export const MODEL_BENCH_STOPPED_REASONS = [
+  "self_declared",
+  "wall_cap",
+  "token_cap",
+  "eval_cap",
+  "error",
+] as const;
+export type ModelBenchStoppedReason = (typeof MODEL_BENCH_STOPPED_REASONS)[number];
+
+export const MODEL_BENCH_INFRA_STATUSES = ["ok", "infra_error"] as const;
+export type ModelBenchInfraStatus = (typeof MODEL_BENCH_INFRA_STATUSES)[number];
+
+export const MODEL_BENCH_SPLITS = ["public", "heldout"] as const;
+export type ModelBenchSplit = (typeof MODEL_BENCH_SPLITS)[number];
+
+export const MODEL_BENCH_DIRECTIONS = ["higher_is_better", "lower_is_better"] as const;
+export type ModelBenchDirection = (typeof MODEL_BENCH_DIRECTIONS)[number];
+
+export const MODEL_BENCH_ELIGIBILITIES = ["eligible", "disqualified", "infra_miss"] as const;
+export type ModelBenchEligibility = (typeof MODEL_BENCH_ELIGIBILITIES)[number];
 
 export const SUBMISSION_STATES = [
   "claimed",
@@ -106,7 +130,15 @@ export const ARENA_RANKING: Record<
     stepMinAbsDelta: 0.02,
     stepMinRelImprovement: 0,
   },
-  repeated: {
+  amortized: {
+    direction: "asc",
+    metric: "Energy Score (lower is better)",
+    unitScore: false,
+    usesRungs: false,
+    stepMinAbsDelta: 0,
+    stepMinRelImprovement: 0.05,
+  },
+  sbi: {
     direction: "asc",
     metric: "Energy Score (lower is better)",
     unitScore: false,
@@ -140,15 +172,31 @@ export const ARENA_RANKING: Record<
   },
 };
 
-export function isCompatibleContract(arena: string, outputContract: string, workload: string): boolean {
+export function isCompatibleContract(
+  arena: string,
+  outputContract: string,
+  workload: string,
+  accessContract?: string
+): boolean {
   if (arena === "posterior") {
     return (outputContract === "distribution" || outputContract === "queries") && workload === "single";
   }
   if (arena === "evidence") {
     return outputContract === "evidence" && workload === "single";
   }
-  if (arena === "repeated") {
-    return outputContract === "distribution" && workload.startsWith("repeated(");
+  if (arena === "amortized") {
+    return (
+      outputContract === "distribution" &&
+      workload.startsWith("repeated(") &&
+      (accessContract === undefined || accessContract !== "simulator")
+    );
+  }
+  if (arena === "sbi") {
+    return (
+      outputContract === "distribution" &&
+      workload.startsWith("repeated(") &&
+      (accessContract === undefined || accessContract === "simulator")
+    );
   }
   if (arena === "audit") {
     return outputContract === "audit" && workload === "single";

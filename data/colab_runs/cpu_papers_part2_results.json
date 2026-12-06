@@ -1,0 +1,632 @@
+{
+  "schema_version": "v3.2-colab-cpu-papers-part2",
+  "generated_at": "2026-12-06T13:48:52Z",
+  "cpu": {
+    "machine": "x86_64",
+    "processor": "x86_64",
+    "cpu_count": 2,
+    "python": "3.13.18"
+  },
+  "runs": [
+    {
+      "id": "snap:evidence:cpu-1:core:laplace_evidence",
+      "arena": "evidence",
+      "output_contract": "evidence",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "laplace_evidence",
+      "method_family": "laplace_evidence",
+      "role": "baseline",
+      "language": "Python",
+      "s_exploratory": 0.8,
+      "s_standard": 0.6,
+      "s_precision": 0.4,
+      "primary_score": 0.6,
+      "wall_s_median": 0.0059,
+      "state": "verified",
+      "method_summary": "Laplace Gaussian approximation around multi-start L-BFGS-B MAP mode.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:48:23Z"
+    },
+    {
+      "id": "snap:evidence:cpu-1:core:defensive_is_bridge",
+      "arena": "evidence",
+      "output_contract": "evidence",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "defensive_is_bridge",
+      "method_family": "defensive_is_bridge",
+      "role": "baseline",
+      "language": "Python",
+      "s_exploratory": 1.0,
+      "s_standard": 0.933333,
+      "s_precision": 0.8,
+      "primary_score": 0.933333,
+      "wall_s_median": 0.0185,
+      "state": "verified",
+      "method_summary": "Defensive mixture importance sampling + Meng-Wong bridge estimator.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:48:23Z"
+    },
+    {
+      "id": "snap:evidence:cpu-1:core:tempered_smc",
+      "arena": "evidence",
+      "output_contract": "evidence",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "tempered_smc",
+      "method_family": "tempered_smc",
+      "role": "contender",
+      "language": "Python",
+      "s_exploratory": 0.866667,
+      "s_standard": 0.666667,
+      "s_precision": 0.2,
+      "primary_score": 0.666667,
+      "wall_s_median": 0.0654,
+      "state": "verified",
+      "method_summary": "Adaptive tempered SMC marginal likelihood estimator across annealing ladder.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:48:23Z"
+    },
+    {
+      "id": "snap:evidence:cpu-1:core:crown_os_star",
+      "arena": "evidence",
+      "output_contract": "evidence",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "crown_os_star",
+      "method_family": "crown_os_star",
+      "role": "contender",
+      "language": "Python",
+      "s_exploratory": 1.0,
+      "s_standard": 0.466667,
+      "s_precision": 0.4,
+      "primary_score": 0.466667,
+      "wall_s_median": 0.0396,
+      "state": "verified",
+      "method_summary": "Paper 05: CROWN tilted-Gaussian box mass enclosure + OS* importance evidence estimator.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:48:23Z"
+    },
+    {
+      "id": "snap:evidence:cpu-1:core:fep_model_graph",
+      "arena": "evidence",
+      "output_contract": "evidence",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "fep_model_graph",
+      "method_family": "fep_model_graph",
+      "role": "contender",
+      "language": "Python",
+      "s_exploratory": 0.933333,
+      "s_standard": 0.6,
+      "s_precision": 0.133333,
+      "primary_score": 0.6,
+      "wall_s_median": 0.0582,
+      "state": "verified",
+      "method_summary": "Paper 06: FEP Warp-III bridge sampling + cycle-closure evidence estimator.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:48:23Z"
+    },
+    {
+      "id": "snap:evidence:cpu-1:core:neg_control_shifted",
+      "arena": "evidence",
+      "output_contract": "evidence",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "neg_control_shifted",
+      "method_family": "neg_control_shifted",
+      "role": "negative_control",
+      "language": "Python",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0021,
+      "state": "verified",
+      "method_summary": "Negative control: deliberately biased evidence estimator (must score 0.000).",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        }
+      },
+      "created_at": "2026-12-06T13:48:23Z"
+    },
+    {
+      "id": "snap:audit:cpu-1:diagnostics:nuts_mmd_baseline",
+      "arena": "audit",
+      "output_contract": "diagnostic",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "diagnostics",
+      "method": "nuts_mmd_baseline",
+      "method_family": "nuts_mmd_baseline",
+      "role": "baseline",
+      "language": "Python",
+      "primary_score": 0.625,
+      "tpr_seen": 0.722222,
+      "tpr_held_out": 0.625,
+      "fpr_ucb_95": 0.117346,
+      "wall_s_median": 0.2326,
+      "state": "verified",
+      "method_summary": "Short independent NUTS rerun + two-sample asinh-MMD audit baseline.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "n_eval_candidates": 66
+      },
+      "created_at": "2026-12-06T13:48:44Z"
+    },
+    {
+      "id": "snap:audit:cpu-1:diagnostics:bayes_afl_auditor",
+      "arena": "audit",
+      "output_contract": "diagnostic",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "diagnostics",
+      "method": "bayes_afl_auditor",
+      "method_family": "bayes_afl_auditor",
+      "role": "contender",
+      "language": "Python",
+      "primary_score": 0.5,
+      "tpr_seen": 0.833333,
+      "tpr_held_out": 0.5,
+      "fpr_ucb_95": 0.341807,
+      "wall_s_median": 0.0154,
+      "state": "verified",
+      "method_summary": "Paper 03: Coverage-guided Bayes-AFL + IMQ-KSD / multi-scale diagnostic auditor.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "n_eval_candidates": 66
+      },
+      "created_at": "2026-12-06T13:48:45Z"
+    },
+    {
+      "id": "snap:audit:cpu-1:diagnostics:psis_hurwitz_auditor",
+      "arena": "audit",
+      "output_contract": "diagnostic",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "diagnostics",
+      "method": "psis_hurwitz_auditor",
+      "method_family": "psis_hurwitz_auditor",
+      "role": "contender",
+      "language": "Python",
+      "primary_score": 0.458333,
+      "tpr_seen": 0.333333,
+      "tpr_held_out": 0.458333,
+      "fpr_ucb_95": 0.239801,
+      "wall_s_median": 0.0015,
+      "state": "verified",
+      "method_summary": "Paper 14: Hurwitz-zeta phase transitions & second-order debiased PSIS (k_hat_2nd, k_hat_safe) auditor.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "n_eval_candidates": 66
+      },
+      "created_at": "2026-12-06T13:48:45Z"
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:single_start_lbfgs",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "single_start_lbfgs",
+      "method_family": "single_start_lbfgs",
+      "role": "baseline",
+      "language": "Python",
+      "certified": false,
+      "cert_violations": 0,
+      "s_exploratory": 0.333333,
+      "s_standard": 0.333333,
+      "s_precision": 0.333333,
+      "primary_score": 0.333333,
+      "wall_s_median": 0.0039,
+      "state": "verified",
+      "method_summary": "Single-start L-BFGS-B local optimizer baseline on de-saturated v2 landscapes.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "rotated_rastrigin_20d",
+          "rotated_ackley_20d",
+          "certified_poly_box_4d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:51Z"
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:multistart_lbfgs",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "multistart_lbfgs",
+      "method_family": "multistart_lbfgs",
+      "role": "baseline",
+      "language": "Python",
+      "certified": false,
+      "cert_violations": 0,
+      "s_exploratory": 0.333333,
+      "s_standard": 0.333333,
+      "s_precision": 0.333333,
+      "primary_score": 0.333333,
+      "wall_s_median": 0.062,
+      "state": "verified",
+      "method_summary": "Multi-start L-BFGS-B global optimizer baseline on de-saturated v2 landscapes.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "rotated_rastrigin_20d",
+          "rotated_ackley_20d",
+          "certified_poly_box_4d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:51Z"
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:annealed_tunneling_opt",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "annealed_tunneling_opt",
+      "method_family": "annealed_tunneling_opt",
+      "role": "contender",
+      "language": "Python",
+      "certified": false,
+      "cert_violations": 0,
+      "s_exploratory": 0.222222,
+      "s_standard": 0.222222,
+      "s_precision": 0.222222,
+      "primary_score": 0.222222,
+      "wall_s_median": 0.25,
+      "state": "verified",
+      "method_summary": "Simulated annealing + basin tunneling optimizer on de-saturated v2 landscapes.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "rotated_rastrigin_20d",
+          "rotated_ackley_20d",
+          "certified_poly_box_4d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:51Z"
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:interval_bnb_certified",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "interval_bnb_certified",
+      "method_family": "interval_bnb_certified",
+      "role": "contender",
+      "language": "Python",
+      "certified": true,
+      "cert_violations": 0,
+      "s_exploratory": 0.111111,
+      "s_standard": 0.111111,
+      "s_precision": 0.111111,
+      "primary_score": 0.111111,
+      "wall_s_median": 0.0405,
+      "state": "verified",
+      "method_summary": "Interval branch-and-bound certified global optimizer with zero-slack lower bounds.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "rotated_rastrigin_20d",
+          "rotated_ackley_20d",
+          "certified_poly_box_4d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:51Z"
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:stein_sos_moments",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "stein_sos_moments",
+      "method_family": "stein_sos_moments",
+      "role": "contender",
+      "language": "Python",
+      "certified": true,
+      "cert_violations": 0,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Paper 09: Stein-constrained Lasserre Moment-SOS SDP hierarchy + a posteriori dual certificates.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "rotated_rastrigin_20d",
+          "rotated_ackley_20d",
+          "certified_poly_box_4d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:51Z"
+    },
+    {
+      "id": "snap:optimum:cpu-1:nonconvex_certified:invalid_cert_control",
+      "arena": "optimum",
+      "output_contract": "optimum",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "method": "invalid_cert_control",
+      "method_family": "invalid_cert_control",
+      "role": "negative_control",
+      "language": "Python",
+      "certified": true,
+      "cert_violations": 9,
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0243,
+      "state": "verified",
+      "method_summary": "Negative control: invalid lower-bound certificate (zero-tolerance -> 0.000).",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "rotated_rastrigin_20d",
+          "rotated_ackley_20d",
+          "certified_poly_box_4d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:51Z"
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:naive_mc_feynman_kac",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "naive_mc_feynman_kac",
+      "method_family": "naive_mc_feynman_kac",
+      "role": "baseline",
+      "language": "Python",
+      "s_exploratory": 0.666667,
+      "s_standard": 0.166667,
+      "s_precision": 0.0,
+      "primary_score": 0.166667,
+      "wall_s_median": 0.0222,
+      "state": "verified",
+      "method_summary": "Plain Monte Carlo Feynman-Kac PDE solver baseline on 16D-20D targets.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "coupled_hjb_lqg_16d",
+          "hjb_lqg_12d",
+          "fokker_planck_ou_16d",
+          "black_scholes_basket_20d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:52Z"
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:controlled_sde_pde",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "controlled_sde_pde",
+      "method_family": "controlled_sde_pde",
+      "role": "contender",
+      "language": "Python",
+      "s_exploratory": 0.916667,
+      "s_standard": 0.916667,
+      "s_precision": 0.666667,
+      "primary_score": 0.916667,
+      "wall_s_median": 0.0309,
+      "state": "verified",
+      "method_summary": "Importance-controlled SDE / BSDE variance-reduced high-D PDE solver.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "coupled_hjb_lqg_16d",
+          "hjb_lqg_12d",
+          "fokker_planck_ou_16d",
+          "black_scholes_basket_20d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:52Z"
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:low_rank_spectral_pde",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "low_rank_spectral_pde",
+      "method_family": "low_rank_spectral_pde",
+      "role": "contender",
+      "language": "Python",
+      "s_exploratory": 0.75,
+      "s_standard": 0.75,
+      "s_precision": 0.75,
+      "primary_score": 0.75,
+      "wall_s_median": 0.0079,
+      "state": "verified",
+      "method_summary": "Low-rank spectral / eigenbasis PDE solver on 16D-20D coupled targets.",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "coupled_hjb_lqg_16d",
+          "hjb_lqg_12d",
+          "fokker_planck_ou_16d",
+          "black_scholes_basket_20d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:52Z"
+    },
+    {
+      "id": "snap:pde:cpu-1:highd_forward:trivial_zero_pde",
+      "arena": "pde",
+      "output_contract": "pde_solution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "highd_forward",
+      "method": "trivial_zero_pde",
+      "method_family": "trivial_zero_pde",
+      "role": "negative_control",
+      "language": "Python",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0,
+      "state": "verified",
+      "method_summary": "Negative control: constant zero prediction (must score 0.000).",
+      "metrics": {
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "cases": [
+          "coupled_hjb_lqg_16d",
+          "hjb_lqg_12d",
+          "fokker_planck_ou_16d",
+          "black_scholes_basket_20d"
+        ]
+      },
+      "created_at": "2026-12-06T13:48:52Z"
+    }
+  ]
+}

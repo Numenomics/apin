@@ -1,0 +1,1585 @@
+/* apin Benchmarks page: populated Track Pills, Suite Pills, Open Tracks drawer,
+   and 3 sub-tabs (Standings & Pareto, Frontier Progression, Research Log & Dead Ends). */
+(function () {
+  "use strict";
+
+  const {
+    $,
+    esc,
+    fmt,
+    svg,
+    isNum,
+    status,
+    tip,
+    cmd,
+    api,
+    ARENAS,
+    PROFILES,
+    STATES,
+    submissionBadges,
+    openSubmissionDrawer,
+  } = apin;
+
+  apin.mount("benchmarks");
+
+  const VALID_SUBTABS = new Set(["standings", "progression", "log"]);
+  const SUITE_PRIORITY = [
+    "frontier",
+    "core",
+    "stan_core",
+    "nonconvex_certified",
+    "highd_forward",
+    "amortized",
+    "sbi",
+    "diagnostics",
+    "gpu",
+  ];
+
+  const state = {
+    overview: null,
+    arena: "posterior",
+    profile: "cpu-1",
+    suite: "",
+    subtab: "standings",
+    // Standings filters
+    access: "all",
+    includeClaimed: false,
+    latestPerFamily: true,
+    certifiedOnly: false,
+    liveGroups: [],
+    claimedCount: 0,
+    paretoIds: new Set(),
+    paretoLoaded: false,
+    liveLoaded: false,
+    liveAvailable: false,
+    // Progression state
+    points: [],
+    fidelity: null,
+    progRows: [],
+    progNextOffset: null,
+    // Log state
+    logTab: "memory",
+    logRows: [],
+    logNextOffset: null,
+    // Snapshot fallback + SciML
+    snapshotRuns: [],
+    sciml: null,
+    // Sequence guards & redraw hooks
+    fetchSeq: 0,
+    paretoSeq: 0,
+    progSeq: 0,
+    progListSeq: 0,
+    logSeq: 0,
+    redrawStandings: null,
+    redrawProgression: null,
+    chartItems: [],
+  };
+
+  const clip = (s, n) => {
+    const str = String(s || "");
+    return str.length > n ? str.slice(0, n - 1).trimEnd() + "…" : str;
+  };
+
+  const viewKey = (a, p, s) => `${a}/${p}/${s}`;
+
+  function prettySuite(s) {
+    if (!s) return "";
+    return s.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  function profileLabel(p) {
+    if (p === "cpu-1") return "CPU-1";
+    if (p === "cpu-N") return "CPU-N";
+    if (p === "gpu-T4") return "GPU-T4";
+    return p;
+  }
+
+  /* ---------- URL state (hash-over-query precedence + back/forward) ---------- */
+
+  const MANAGED_HASH_KEYS = new Set(["arena", "profile", "hardware_profile", "suite", "subtab", "sub"]);
+
+  function parseUrl() {
+    const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+    const searchParams = new URLSearchParams(location.search || "");
+    const get = (k) => hashParams.get(k) || searchParams.get(k);
+
+    const a = get("arena");
+    const p = get("profile") || get("hardware_profile");
+    const s = get("suite");
+    const st = get("subtab");
+    const sub = get("sub");
+
+    state.arena = a && ARENAS.some((x) => x.id === a) ? a : "posterior";
+    state.profile = p && PROFILES.some((x) => x.id === p) ? p : "cpu-1";
+    state.suite = s || "";
+    state.subtab = st && VALID_SUBTABS.has(st) ? st : "standings";
+    return sub;
+  }
+
+  function syncUrl(subId, push = false) {
+    const rawHash = (location.hash || "").replace(/^#/, "");
+    const extraHash = new URLSearchParams(rawHash);
+    for (const key of MANAGED_HASH_KEYS) extraHash.delete(key);
+
+    const searchParams = new URLSearchParams(location.search || "");
+    const p = new URLSearchParams();
+    p.set("arena", state.arena);
+    p.set("profile", state.profile);
+    if (state.suite) p.set("suite", state.suite);
+    if (state.subtab && (state.subtab !== "standings" || searchParams.has("subtab"))) {
+      p.set("subtab", state.subtab);
+    }
+    if (subId) p.set("sub", subId);
+    for (const [k, v] of extraHash.entries()) {
+      p.append(k, v);
+    }
+    const nextHash = "#" + p.toString();
+    const target = location.pathname + (location.search || "") + nextHash;
+    if (push && location.hash !== nextHash) {
+      history.pushState(null, "", target);
+    } else {
+      history.replaceState(null, "", target);
+    }
+  }
+
+  /* ---------- Populated / Open track discovery ---------- */
+
+  function allKnownViews() {
+    const map = new Map();
+    const add = (arena, profile, suite, count) => {
+      if (!arena || !profile || !suite) return;
+      const k = viewKey(arena, profile, suite);
+      const prev = map.get(k);
+      if (!prev) map.set(k, { arena, hardware_profile: profile, suite, count: count || 0 });
+      else prev.count = Math.max(prev.count, count || 0);
+    };
+
+    if (state.overview && Array.isArray(state.overview.views)) {
+      for (const v of state.overview.views) {
+        add(v.arena, v.hardware_profile, v.suite, Number(v.total_submissions ?? v.verified_submissions ?? 0));
+      }
+    } else {
+      const counts = new Map();
+      for (const r of state.snapshotRuns) {
+        const k = viewKey(r.arena, r.hardware_profile, r.suite);
+        counts.set(k, (counts.get(k) || 0) + 1);
+      }
+      for (const [k, c] of counts.entries()) {
+        const [a, p, s] = k.split("/");
+        add(a, p, s, c);
+      }
+    }
+    return [...map.values()];
+  }
+
+  function buildTrackCatalog() {
+    const views = allKnownViews();
+    const activeByTrack = new Map();
+
+    for (const v of views) {
+      const tk = `${v.arena}::${v.hardware_profile}`;
+      const list = activeByTrack.get(tk) || [];
+      list.push(v);
+      activeByTrack.set(tk, list);
+    }
+
+    const activeTracks = [];
+    const unpopulatedTracks = [];
+    for (const a of ARENAS) {
+      for (const p of PROFILES) {
+        const tk = `${a.id}::${p.id}`;
+        const list = activeByTrack.get(tk);
+        if (list && list.length > 0) {
+          list.sort((x, y) => {
+            const ix = SUITE_PRIORITY.indexOf(x.suite);
+            const iy = SUITE_PRIORITY.indexOf(y.suite);
+            if (ix !== -1 || iy !== -1) return (ix === -1 ? 999 : ix) - (iy === -1 ? 999 : iy);
+            return x.suite.localeCompare(y.suite);
+          });
+          const total = list.reduce((sum, x) => sum + x.count, 0);
+          activeTracks.push({ arena: a.id, hardware_profile: p.id, suites: list.map((x) => x.suite), count: total });
+        } else {
+          unpopulatedTracks.push({ arena: a.id, hardware_profile: p.id });
+        }
+      }
+    }
+
+    return { activeTracks, unpopulatedTracks };
+  }
+
+  function ensureValidSuite(catalog) {
+    const track = catalog.activeTracks.find(
+      (t) => t.arena === state.arena && t.hardware_profile === state.profile
+    );
+    if (track && track.suites.length) {
+      if (!state.suite || (state.suite !== "all" && !track.suites.includes(state.suite))) {
+        state.suite = track.suites[0];
+      }
+    } else if (!state.suite) {
+      state.suite = "core";
+    }
+  }
+
+  /* ---------- Track selector & chrome rendering ---------- */
+
+  function renderHeaderAndTracks() {
+    const t = (state.overview && state.overview.totals) || {};
+    const contribStr =
+      Number(t.contributors ?? 0) > 0
+        ? `<b>${fmt.int(t.contributors)}</b> contributors`
+        : "<b>open</b> for community runs";
+    $("#counts").innerHTML =
+      `<li><b>${fmt.int(t.submissions ?? state.snapshotRuns.length)}</b> runs · <b>${fmt.int(t.verified ?? state.snapshotRuns.length)}</b> verified</li>` +
+      `<li><b>${fmt.int(t.frontier_steps ?? 0)}</b> frontier steps · ${contribStr}</li>`;
+
+    const catalog = buildTrackCatalog();
+    ensureValidSuite(catalog);
+
+    // Populated track pills
+    const pillsEl = $("#track-pills");
+    pillsEl.innerHTML = catalog.activeTracks
+      .map((tr) => {
+        const meta = apin.arenaMeta(tr.arena);
+        const selected = tr.arena === state.arena && tr.hardware_profile === state.profile;
+        return (
+          `<button type="button" class="track-pill" role="tab" aria-selected="${selected}" ` +
+          `data-track-arena="${esc(tr.arena)}" data-track-profile="${esc(tr.hardware_profile)}">` +
+          `<i class="swatch" style="background:${meta.color}"></i>` +
+          `<span>${esc(meta.short)} · ${esc(profileLabel(tr.hardware_profile))}</span>` +
+          `<span class="count-chip">${fmt.int(tr.count)}</span></button>`
+        );
+      })
+      .join("");
+
+    // Suite pills (only shown when selected active track has >1 suite)
+    const activeTrack = catalog.activeTracks.find(
+      (tr) => tr.arena === state.arena && tr.hardware_profile === state.profile
+    );
+    const suiteBar = $("#suite-pills");
+    if (activeTrack && activeTrack.suites.length > 1) {
+      suiteBar.hidden = false;
+      suiteBar.innerHTML =
+        `<span>Suite:</span>` +
+        activeTrack.suites
+          .map(
+            (s) =>
+              `<button type="button" class="suite-pill" aria-pressed="${s === state.suite}" data-suite="${esc(s)}">${esc(prettySuite(s))}</button>`
+          )
+          .join("");
+    } else {
+      suiteBar.hidden = true;
+      suiteBar.innerHTML = "";
+    }
+
+    // Open tracks drawer
+    const unpopBtn = $("#toggle-unpopulated");
+    unpopBtn.textContent = `Open tracks (${catalog.unpopulatedTracks.length})`;
+    unpopBtn.hidden = catalog.unpopulatedTracks.length === 0;
+    $("#unpopulated-pills").innerHTML = catalog.unpopulatedTracks
+      .map((u) => {
+        const meta = apin.arenaMeta(u.arena);
+        const sel = u.arena === state.arena && u.hardware_profile === state.profile;
+        return (
+          `<button type="button" class="track-pill unpopulated" aria-selected="${sel}" ` +
+          `data-track-arena="${esc(u.arena)}" data-track-profile="${esc(u.hardware_profile)}">` +
+          `<i class="swatch" style="background:${meta.color}"></i>` +
+          `<span>${esc(meta.short)} · ${esc(profileLabel(u.hardware_profile))}</span></button>`
+        );
+      })
+      .join("");
+
+    // Sub-tabs active state
+    document.querySelectorAll("[data-subtab]").forEach((b) => {
+      b.setAttribute("aria-selected", String(b.getAttribute("data-subtab") === state.subtab));
+    });
+    $("#panel-standings").hidden = state.subtab !== "standings";
+    $("#panel-progression").hidden = state.subtab !== "progression";
+    $("#panel-log").hidden = state.subtab !== "log";
+
+    // Track & suite descriptions
+    $("#arena-desc").textContent = apin.arenaMeta(state.arena).desc;
+    const sDesc = state.suite && state.suite !== "all" ? apin.suiteDesc(state.arena, state.suite) : "";
+    $("#suite-desc").textContent = sDesc ? `Suite ${state.suite}: ${sDesc}` : "";
+    $("#cert-filter-wrap").hidden = state.arena !== "optimum";
+
+    // Single clean Dispatch CTA in Research Log tab
+    $("#dispatch-prompt").innerHTML = cmd(apin.arenaPrompt(state.arena, state.profile, state.suite), { prose: true });
+    const cliCmd =
+      state.arena === "optimum"
+        ? 'uv run apin optimum\nuv run apin publish --file run.json --summary "..." --delta "..."'
+        : state.arena === "pde"
+          ? 'uv run apin pde\nuv run apin publish --file run.json --summary "..." --delta "..."'
+          : state.arena === "posterior"
+            ? 'uv run apin slice0 --no-stan\nuv run apin publish --file run.json --summary "..." --delta "..."'
+            : `uv run apin arenas --arena ${state.arena}\nuv run apin publish --file run.json --summary "..." --delta "..."`;
+    $("#dispatch-cli").innerHTML = cmd(cliCmd);
+  }
+
+  /* ---------- SUBTAB 1: Standings & Pareto ---------- */
+
+  function compareSubs(a, b, arenaId) {
+    const meta = apin.arenaMeta(arenaId);
+    const va = a.state === "verified" ? 0 : 1;
+    const vb = b.state === "verified" ? 0 : 1;
+    if (va !== vb) return va - vb;
+
+    const dir = meta.direction === "asc" ? 1 : -1;
+    const sa = isNum(a.primary_score) ? Number(a.primary_score) : isNum(a.claimed_primary_score) ? Number(a.claimed_primary_score) : dir * 1e9;
+    const sb = isNum(b.primary_score) ? Number(b.primary_score) : isNum(b.claimed_primary_score) ? Number(b.claimed_primary_score) : dir * 1e9;
+    if (sa !== sb) return (sa - sb) * dir;
+
+    if (meta.direction === "desc") {
+      const pa = isNum(a.s_precision) ? Number(a.s_precision) : -1;
+      const pb = isNum(b.s_precision) ? Number(b.s_precision) : -1;
+      if (pa !== pb) return pb - pa;
+      const ea = isNum(a.s_exploratory) ? Number(a.s_exploratory) : -1;
+      const eb = isNum(b.s_exploratory) ? Number(b.s_exploratory) : -1;
+      if (ea !== eb) return eb - ea;
+    }
+
+    const wa = isNum(a.wall_s_median) ? Number(a.wall_s_median) : isNum(a.claimed_wall_s) ? Number(a.claimed_wall_s) : 1e9;
+    const wb = isNum(b.wall_s_median) ? Number(b.wall_s_median) : isNum(b.claimed_wall_s) ? Number(b.claimed_wall_s) : 1e9;
+    if (wa !== wb) return wa - wb;
+    return String(a.method || "").localeCompare(String(b.method || ""));
+  }
+
+  function combinedForView() {
+    if (!state.liveLoaded) return [];
+    if (state.liveAvailable) {
+      const rows = [];
+      for (const g of state.liveGroups) {
+        if (g.arena !== state.arena || g.hardware_profile !== state.profile) continue;
+        for (const r of (g.submissions || []).concat(g.negative_controls || [])) {
+          rows.push({ ...r, source: r.id.startsWith("snap:") ? "baseline_snapshot" : "live_api", _isSnapshotOnly: false });
+        }
+      }
+      return rows;
+    }
+    return state.snapshotRuns
+      .filter((r) => r.arena === state.arena && r.hardware_profile === state.profile)
+      .map((r) => ({ ...r, source: "baseline_snapshot", _isSnapshotOnly: true }));
+  }
+
+  function buildUnpooledSuiteGroups() {
+    const all = combinedForView().filter((r) => {
+      if (state.access !== "all" && r.access_contract !== state.access) return false;
+      if (!state.includeClaimed && r.state !== "verified") return false;
+      if (state.arena === "optimum" && state.certifiedOnly && r.certified !== true) return false;
+      if (state.suite && state.suite !== "all" && r.suite !== state.suite) return false;
+      return true;
+    });
+
+    const map = new Map();
+    for (const r of all) {
+      const list = map.get(r.suite) || [];
+      list.push(r);
+      map.set(r.suite, list);
+    }
+
+    const groups = [];
+    for (const [suite, items] of [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const sorted = [...items].sort((a, b) => compareSubs(a, b, state.arena));
+      const controls = sorted.filter((r) => r.role === "negative_control");
+      let ranked = sorted.filter((r) => r.role !== "negative_control");
+      if (state.latestPerFamily) {
+        const seen = new Map();
+        const collapsed = [];
+        for (const r of ranked) {
+          const fam = r.method_family || r.method;
+          if (!seen.has(fam)) {
+            const copy = { ...r, _familyCount: 1 };
+            seen.set(fam, copy);
+            collapsed.push(copy);
+          } else {
+            seen.get(fam)._familyCount += 1;
+          }
+        }
+        ranked = collapsed;
+      }
+      groups.push({ suite, ranked, controls });
+    }
+    return groups;
+  }
+
+  function renderStandingsChart(width) {
+    const panel = $("#chart-panel");
+    const el = $("#arena-chart");
+    el.innerHTML = "";
+    const items = state.chartItems;
+    if (!items.length || width <= 0 || state.subtab !== "standings") {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+
+    const W = width;
+    const H = W < 560 ? 250 : 285;
+    el.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    el.setAttribute("height", H);
+
+    if (state.arena === "amortized" || state.arena === "sbi") {
+      renderRepeatedCrossoverChart(el, W, H, items);
+      return;
+    }
+    if (state.arena === "audit") {
+      renderAuditScatterChart(el, W, H, items);
+      return;
+    }
+    renderReliabilityWallChart(el, W, H, items);
+  }
+
+  function renderReliabilityWallChart(el, W, H, items) {
+    const valid = items.filter(
+      (r) =>
+        isNum(r.wall_s_median ?? r.claimed_wall_s) &&
+        Number(r.wall_s_median ?? r.claimed_wall_s) > 0 &&
+        (isNum(r.primary_score) || isNum(r.claimed_primary_score))
+    );
+    if (!valid.length) {
+      $("#chart-panel").hidden = true;
+      return;
+    }
+    $("#chart-title").textContent = "Reliability vs. Wall Time (Pareto Frontier)";
+    $("#chart-sub").textContent = "Upper-left is better (higher S(b, Standard), lower median wall time). Ringed points are Pareto-nondominated.";
+
+    const pad = { l: 50, r: 24, t: 22, b: 42 };
+    const walls = valid.map((r) => Number(r.wall_s_median ?? r.claimed_wall_s));
+    const minW = Math.min(...walls) * 0.6;
+    const maxW = Math.max(...walls) * 1.6;
+    const sx = (w) => pad.l + ((Math.log10(w) - Math.log10(minW)) / Math.max(1e-6, Math.log10(maxW) - Math.log10(minW))) * (W - pad.l - pad.r);
+    const sy = (s) => H - pad.b - Math.max(0, Math.min(1, s)) * (H - pad.t - pad.b);
+
+    for (const v of [0, 0.25, 0.5, 0.75, 1.0]) {
+      el.appendChild(svg("line", { class: v === 0 ? "axis" : "grid", x1: pad.l, x2: W - pad.r, y1: sy(v), y2: sy(v) }));
+      el.appendChild(svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, v.toFixed(2)));
+    }
+    for (let k = Math.floor(Math.log10(minW)); k <= Math.ceil(Math.log10(maxW)); k += 1) {
+      const w = 10 ** k;
+      if (w < minW || w > maxW) continue;
+      el.appendChild(svg("line", { class: "grid", x1: sx(w), x2: sx(w), y1: pad.t, y2: H - pad.b }));
+      el.appendChild(svg("text", { x: sx(w), y: H - pad.b + 16, "text-anchor": "middle" }, fmt.wall(w)));
+    }
+    el.appendChild(svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, "Median end-to-end wall time (log scale)"));
+    el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, "S(b, Standard)"));
+
+    const pts = valid.map((r) => {
+      const score = isNum(r.primary_score) ? Number(r.primary_score) : Number(r.claimed_primary_score ?? 0);
+      const wall = Number(r.wall_s_median ?? r.claimed_wall_s);
+      return { r, wall, x: sx(wall), y: sy(score), label: r.method, score, isPareto: false };
+    });
+
+    if (state.liveAvailable) {
+      if (state.paretoLoaded) {
+        for (const p of pts) p.isPareto = state.paretoIds.has(p.r.id);
+      }
+    } else {
+      for (let i = 0; i < pts.length; i += 1) {
+        const a = pts[i];
+        let dom = false;
+        for (let j = 0; j < pts.length; j += 1) {
+          if (i === j) continue;
+          const b = pts[j];
+          if (b.score >= a.score && b.wall <= a.wall && (b.score > a.score || b.wall < a.wall)) {
+            dom = true;
+            break;
+          }
+        }
+        a.isPareto = !dom;
+      }
+    }
+
+    const frontierPts = pts.filter((p) => p.isPareto).sort((a, b) => a.wall - b.wall || b.score - a.score);
+    if (frontierPts.length >= 2 && state.suite !== "all") {
+      const d = frontierPts.map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+      el.appendChild(
+        svg("path", {
+          d,
+          fill: "none",
+          stroke: apin.arenaMeta(state.arena).color,
+          "stroke-width": 1.5,
+          "stroke-dasharray": "4,3",
+          opacity: 0.75,
+        })
+      );
+    }
+
+    const spots = apin.placeLabels(pts, { x0: pad.l, x1: W - 6, y0: pad.t, y1: H - pad.b - 4 });
+    pts.forEach((p, idx) => {
+      const color = p.r.role === "baseline" ? "var(--ink-3)" : apin.arenaMeta(state.arena).color;
+      const g = svg("g", {
+        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`,
+        style: "cursor:pointer",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `${p.r.method}: S(b, Std) ${fmt.score(p.score)}, wall ${fmt.wall(p.wall)}`,
+      });
+      g.appendChild(svg("circle", { r: 12, fill: "transparent" }));
+      if (p.isPareto) {
+        g.appendChild(svg("circle", { r: 9.5, fill: "none", stroke: color, "stroke-width": 1.3, opacity: 0.55 }));
+      }
+      if (p.r.certified === true) {
+        g.appendChild(svg("path", { d: "M0-6.5L6.5 0 0 6.5-6.5 0z", fill: color, stroke: "var(--paper)", "stroke-width": 1.2 }));
+      } else {
+        g.appendChild(
+          svg("circle", {
+            r: p.r.role === "baseline" ? 4.5 : 5.5,
+            fill: p.r.state === "verified" ? color : "var(--paper)",
+            stroke: p.r.state === "verified" ? "var(--paper)" : color,
+            "stroke-width": 1.5,
+          })
+        );
+      }
+      tip.bind(
+        g,
+        `<b>${esc(p.r.method)}</b> · ${esc(p.r.suite)}${p.isPareto ? ' · <span style="color:var(--good)">Pareto frontier</span>' : ""}<br>` +
+          `<span class="k">S(b, Std)</span> ${fmt.score(p.score)} · <span class="k">Wall</span> ${fmt.wall(p.wall)}<br>` +
+          esc(p.r.method_summary || "")
+      );
+      const openPt = () => {
+        syncUrl(p.r.id, true);
+        openSubmissionDrawer(p.r);
+      };
+      g.addEventListener("click", openPt);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openPt();
+        }
+      });
+      el.appendChild(g);
+      if (spots[idx]) {
+        el.appendChild(svg("text", { class: "direct", x: spots[idx].x, y: spots[idx].y, "text-anchor": spots[idx].anchor }, p.label));
+      }
+    });
+  }
+
+  function renderRepeatedCrossoverChart(el, W, H, items) {
+    const series = [];
+    const ks = [1, 10, 100, 1000];
+    const readFamilyWall = (f, k) => {
+      const byK = f && f.total_wall_by_k && f.total_wall_by_k[String(k)];
+      if (isNum(byK)) return Number(byK);
+      const flat = f && f[`t_k${k}_s`];
+      if (isNum(flat)) return Number(flat);
+      if (k === 1000 && f && isNum(f.total_time_k1000_s)) return Number(f.total_time_k1000_s);
+      if (f && isNum(f.t_infer_s)) return Number(f.t_train_s || 0) + k * Number(f.t_infer_s);
+      return null;
+    };
+    for (const r of items) {
+      const m = r.metrics || {};
+      const fams = Array.isArray(m.families) ? m.families : [];
+      const pts = [];
+      for (const k of ks) {
+        let t = null;
+        const topByK = m.total_wall_by_k && m.total_wall_by_k[String(k)];
+        if (isNum(topByK)) {
+          t = Number(topByK);
+        } else if (isNum(m[`t_k${k}_s`])) {
+          t = Number(m[`t_k${k}_s`]);
+        } else if (fams.length) {
+          const vals = fams.map((f) => readFamilyWall(f, k)).filter((v) => v !== null && v > 0);
+          if (vals.length) t = vals.reduce((a, b) => a + b, 0) / vals.length;
+        } else if (isNum(r.t_infer_s)) {
+          t = Number(r.t_train_s || 0) + k * Number(r.t_infer_s);
+        }
+        if (t !== null && t > 0) pts.push({ k, t });
+      }
+      if (pts.length >= 2) series.push({ r, pts });
+    }
+    if (!series.length) {
+      $("#chart-panel").hidden = true;
+      return;
+    }
+    $("#chart-title").textContent = "Amortization Crossover: All-In Wall Time vs. Stream Size K";
+    $("#chart-sub").textContent = "Lower is faster: T_train + K * T_infer across K = 1, 10, 100, 1,000 datasets";
+
+    const pad = { l: 60, r: 120, t: 22, b: 42 };
+    const allT = series.flatMap((s) => s.pts.map((p) => p.t));
+    const minT = Math.min(...allT) * 0.6;
+    const maxT = Math.max(...allT) * 1.6;
+    const sx = (k) => pad.l + (Math.log10(k) / 3) * (W - pad.l - pad.r);
+    const sy = (t) => H - pad.b - ((Math.log10(t) - Math.log10(minT)) / Math.max(1e-6, Math.log10(maxT) - Math.log10(minT))) * (H - pad.t - pad.b);
+
+    for (let p = Math.floor(Math.log10(minT)); p <= Math.ceil(Math.log10(maxT)); p += 1) {
+      const v = 10 ** p;
+      if (v < minT || v > maxT) continue;
+      el.appendChild(svg("line", { class: "grid", x1: pad.l, x2: W - pad.r, y1: sy(v), y2: sy(v) }));
+      el.appendChild(svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, fmt.wall(v)));
+    }
+    for (const k of [1, 10, 100, 1000]) {
+      el.appendChild(svg("line", { class: "grid", x1: sx(k), x2: sx(k), y1: pad.t, y2: H - pad.b }));
+      el.appendChild(svg("text", { x: sx(k), y: H - pad.b + 16, "text-anchor": "middle" }, "K=" + k));
+    }
+    el.appendChild(svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, "Number of fresh datasets K (log scale)"));
+    el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, "All-in wall time"));
+
+    series.forEach((s, idx) => {
+      const color = `var(--series-${(idx % 6) + 1})`;
+      const d = s.pts.map((p, i) => `${i ? "L" : "M"}${sx(p.k).toFixed(1)} ${sy(p.t).toFixed(1)}`).join(" ");
+      el.appendChild(svg("path", { d, fill: "none", stroke: color, "stroke-width": 2 }));
+      s.pts.forEach((p) => {
+        const dot = svg("circle", { cx: sx(p.k), cy: sy(p.t), r: 4, fill: color, stroke: "var(--paper)", "stroke-width": 1 });
+        tip.bind(dot, `<b>${esc(s.r.method)}</b> (K=${p.k})<br><span class="k">Total wall</span> ${fmt.wall(p.t)} · <span class="k">Energy Score</span> ${fmt.score(s.r.primary_score, 4)}`);
+        el.appendChild(dot);
+      });
+      const last = s.pts[s.pts.length - 1];
+      el.appendChild(svg("text", { class: "direct", x: sx(last.k) + 8, y: sy(last.t) + 4, fill: color }, s.r.method));
+    });
+  }
+
+  function renderAuditScatterChart(el, W, H, items) {
+    const valid = items.filter((r) => isNum(r.fpr_ucb_95 ?? (r.metrics && r.metrics.fpr_ucb_95)));
+    if (!valid.length) {
+      $("#chart-panel").hidden = true;
+      return;
+    }
+    $("#chart-title").textContent = "Held-Out Fault Sensitivity (TPR) vs. 95% FPR Upper Bound";
+    $("#chart-sub").textContent = "Upper-left is better (high held-out TPR, low 95% Clopper-Pearson FPR UCB)";
+
+    const pad = { l: 50, r: 24, t: 22, b: 42 };
+    const maxFpr = Math.max(0.12, ...valid.map((r) => Number(r.fpr_ucb_95 ?? r.metrics.fpr_ucb_95) * 1.15));
+    const sx = (f) => pad.l + (f / maxFpr) * (W - pad.l - pad.r);
+    const sy = (t) => H - pad.b - Math.max(0, Math.min(1, t)) * (H - pad.t - pad.b);
+
+    for (const v of [0, 0.25, 0.5, 0.75, 1.0]) {
+      el.appendChild(svg("line", { class: v === 0 ? "axis" : "grid", x1: pad.l, x2: W - pad.r, y1: sy(v), y2: sy(v) }));
+      el.appendChild(svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, v.toFixed(2)));
+    }
+    if (0.02 < maxFpr) {
+      el.appendChild(svg("line", { x1: sx(0.02), x2: sx(0.02), y1: pad.t, y2: H - pad.b, stroke: "var(--warn-mark)", "stroke-dasharray": "4 4" }));
+      el.appendChild(svg("text", { x: sx(0.02) + 4, y: pad.t + 12, fill: "var(--warn)", "font-size": "11" }, "2% FPR target"));
+    }
+    el.appendChild(svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, "95% Clopper-Pearson FPR Upper Confidence Bound"));
+    el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, "Held-out TPR"));
+
+    const pts = valid.map((r) => {
+      const fpr = Number(r.fpr_ucb_95 ?? r.metrics.fpr_ucb_95);
+      const tpr = Number(r.tpr_held_out ?? (r.metrics && r.metrics.tpr_held_out) ?? r.primary_score ?? 0);
+      return { r, x: sx(fpr), y: sy(tpr), label: r.method, fpr, tpr };
+    });
+    const spots = apin.placeLabels(pts, { x0: pad.l, x1: W - 6, y0: pad.t, y1: H - pad.b - 4 });
+    pts.forEach((p, idx) => {
+      const color = p.r.role === "baseline" ? "var(--ink-3)" : apin.arenaMeta(state.arena).color;
+      const g = svg("g", {
+        transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`,
+        style: "cursor:pointer",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `${p.r.method}: held-out TPR ${p.tpr.toFixed(3)}, FPR UCB ${p.fpr.toFixed(3)}`,
+      });
+      g.appendChild(svg("circle", { r: 6, fill: color, stroke: "var(--paper)", "stroke-width": 1.2 }));
+      tip.bind(
+        g,
+        `<b>${esc(p.r.method)}</b><br><span class="k">Held-out TPR</span> ${p.tpr.toFixed(3)} · <span class="k">FPR 95% UCB</span> ≤${p.fpr.toFixed(3)}<br>${esc(p.r.method_summary || "")}`
+      );
+      const openAuditPt = () => {
+        syncUrl(p.r.id, true);
+        openSubmissionDrawer(p.r);
+      };
+      g.addEventListener("click", openAuditPt);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openAuditPt();
+        }
+      });
+      el.appendChild(g);
+      if (spots[idx]) el.appendChild(svg("text", { class: "direct", x: spots[idx].x, y: spots[idx].y, "text-anchor": spots[idx].anchor }, p.label));
+    });
+  }
+
+  function tableHeadHtml() {
+    if (state.arena === "amortized" || state.arena === "sbi") {
+      return '<thead><tr><th class="num">#</th><th>Method &amp; Pitch</th><th class="num">Energy Score (↓)</th><th class="num">Held-out log q (↑)</th><th class="num">T_train</th><th class="num">T(K=1000)</th><th>Runtime</th><th>State</th></tr></thead>';
+    }
+    if (state.arena === "audit") {
+      return '<thead><tr><th class="num">#</th><th>Auditor &amp; Pitch</th><th class="num">TPR Overall (↑)</th><th class="num">Seen / Held-Out</th><th class="num">FPR (95% UCB)</th><th class="num">Wall</th><th>Runtime</th><th>State</th></tr></thead>';
+    }
+    return '<thead><tr><th class="num">#</th><th>Method &amp; Pitch</th><th class="num">Exploratory</th><th class="num">Standard</th><th class="num">Precision</th><th class="num">Primary</th><th class="num">Wall</th><th>Runtime</th><th>State</th></tr></thead>';
+  }
+
+  function rowHtml(r, rankLabel) {
+    const m = r.metrics || r.claimed_metrics || {};
+    const st = STATES[r.state] || STATES.claimed;
+    const famTag = r._familyCount > 1 ? `<span class="pill" title="${r._familyCount} iterations in family">${r._familyCount} runs</span>` : "";
+    const methodHtml =
+      `<div class="method-cell">` +
+      `<div class="method-top"><span class="method-name">${esc(r.method)}</span>${submissionBadges(r)}${famTag}</div>` +
+      `<div class="pitch-inline">${esc(r.method_summary || m.note || "")}</div>` +
+      `<span class="method-sub">${esc(r.access_contract)} · ${esc(r.output_contract)} · ${esc(r.workload)}</span></div>`;
+
+    const prim = r.state === "verified" ? r.primary_score : r.claimed_primary_score;
+    const wall = r.wall_s_median ?? r.claimed_wall_s;
+
+    if (state.arena === "amortized" || state.arena === "sbi") {
+      return (
+        `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
+        `<td class="num">${esc(rankLabel)}</td>` +
+        `<td>${methodHtml}</td>` +
+        `<td class="num"><strong>${fmt.score(prim, 4)}</strong></td>` +
+        `<td class="num">${fmt.score(m.heldout_log_q, 3)}</td>` +
+        `<td class="num">${fmt.wall(r.t_train_s ?? m.t_train_s)}</td>` +
+        `<td class="num">${fmt.wall(m.wall_k1000_s ?? wall)}</td>` +
+        `<td>${esc(r.language || "—")}</td>` +
+        `<td>${status(st.tone, st.label)}</td></tr>`
+      );
+    }
+    if (state.arena === "audit") {
+      const seen = r.tpr_seen ?? m.tpr_seen;
+      const held = r.tpr_held_out ?? m.tpr_held_out;
+      const seenHeld = isNum(seen) && isNum(held) ? `${Number(seen).toFixed(3)} / ${Number(held).toFixed(3)}` : "—";
+      const fpr = m.fpr;
+      const ucb = r.fpr_ucb_95 ?? m.fpr_ucb_95;
+      const fprStr = isNum(fpr) && isNum(ucb) ? `${Number(fpr).toFixed(3)} (≤${Number(ucb).toFixed(3)})` : isNum(ucb) ? `≤${Number(ucb).toFixed(3)}` : "—";
+      return (
+        `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
+        `<td class="num">${esc(rankLabel)}</td>` +
+        `<td>${methodHtml}</td>` +
+        `<td class="num"><strong>${fmt.score(prim, 3)}</strong></td>` +
+        `<td class="num">${esc(seenHeld)}</td>` +
+        `<td class="num">${esc(fprStr)}</td>` +
+        `<td class="num">${fmt.wall(wall)}</td>` +
+        `<td>${esc(r.language || "—")}</td>` +
+        `<td>${status(st.tone, st.label)}</td></tr>`
+      );
+    }
+    return (
+      `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
+      `<td class="num">${esc(rankLabel)}</td>` +
+      `<td>${methodHtml}</td>` +
+      `<td class="num">${fmt.score(r.s_exploratory)}</td>` +
+      `<td class="num">${fmt.score(r.s_standard)}</td>` +
+      `<td class="num">${fmt.score(r.s_precision)}</td>` +
+      `<td class="num"><strong>${fmt.score(prim)}</strong></td>` +
+      `<td class="num">${fmt.wall(wall)}</td>` +
+      `<td>${esc(r.language || "—")}</td>` +
+      `<td>${status(st.tone, st.label)}</td></tr>`
+    );
+  }
+
+  function renderBoards() {
+    const root = $("#boards-root");
+    const badge = $("#claimed-badge");
+    const suiteClaimed =
+      state.suite && state.suite !== "all"
+        ? (state.liveGroups.find((g) => g.suite === state.suite)?.claimed_count ?? 0)
+        : state.claimedCount;
+    if (suiteClaimed > 0 && !state.includeClaimed) {
+      badge.textContent = `${fmt.int(suiteClaimed)} awaiting verification`;
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+
+    if (!state.liveLoaded) {
+      $("#arena-count").textContent = "Loading…";
+      state.chartItems = [];
+      if (state.redrawStandings) state.redrawStandings();
+      root.innerHTML = `<p class="empty-state">Loading standings for <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite)}</code>…</p>`;
+      return;
+    }
+
+    const groups = buildUnpooledSuiteGroups();
+    const totalRanked = groups.reduce((a, g) => a + g.ranked.length, 0);
+    const totalControls = groups.reduce((a, g) => a + g.controls.length, 0);
+    $("#arena-count").textContent = `${totalRanked} ranked${totalControls ? ` · ${totalControls} negative control${totalControls === 1 ? "" : "s"}` : ""}`;
+
+    state.chartItems = groups.length === 1 ? groups[0].ranked : [];
+    const chartNote = $("#chart-note");
+    if (groups.length > 1) {
+      chartNote.textContent = "Select a single suite above to compare methods on the Pareto chart.";
+      chartNote.hidden = false;
+    } else {
+      chartNote.hidden = true;
+    }
+    if (state.redrawStandings) state.redrawStandings();
+
+    if (!groups.length || (totalRanked === 0 && totalControls === 0)) {
+      root.innerHTML = `<p class="empty-state">No verified submissions yet for <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite)}</code>. Switch to Research Log &amp; Dead Ends to dispatch an agent or publish the first run.</p>`;
+      return;
+    }
+
+    const rowLookup = new Map();
+    groups.forEach((g) => {
+      g.ranked.forEach((r) => rowLookup.set(r.id, r));
+      g.controls.forEach((r) => rowLookup.set(r.id, r));
+    });
+
+    root.innerHTML = groups
+      .map((g) => {
+        const head =
+          groups.length > 1
+            ? `<div class="suite-group-head"><h3>Suite: <code>${esc(g.suite)}</code></h3><span class="sub">${g.ranked.length} ranked on ${esc(state.profile)}</span></div>`
+            : "";
+        const mainTable = g.ranked.length
+          ? `<div class="table-scroll"><table class="data">${tableHeadHtml()}<tbody>${g.ranked.map((r, i) => rowHtml(r, i + 1)).join("")}</tbody></table></div>`
+          : '<p class="empty-state">No contenders or baselines in this suite match the filter.</p>';
+        const controlBand = g.controls.length
+          ? `<div class="controls-band"><h3>Calibration &amp; Negative Controls (must score 0 / lose to prove referee soundness)</h3>` +
+            `<div class="table-scroll"><table class="data">${tableHeadHtml()}<tbody>${g.controls.map((r) => rowHtml(r, "ctrl")).join("")}</tbody></table></div></div>`
+          : "";
+        return `<div class="suite-group">${head}${mainTable}${controlBand}</div>`;
+      })
+      .join("");
+
+    root.querySelectorAll("tr[data-open-sub]").forEach((tr) => {
+      const open = () => {
+        const id = tr.getAttribute("data-open-sub");
+        const r = rowLookup.get(id);
+        if (r) {
+          syncUrl(r.id, true);
+          openSubmissionDrawer(r);
+        }
+      };
+      tr.addEventListener("click", open);
+      tr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          open();
+        }
+      });
+    });
+  }
+
+  function renderSciML() {
+    const sec = $("#sciml-section");
+    if (state.arena !== "posterior" || !state.sciml) {
+      sec.hidden = true;
+      return;
+    }
+    sec.hidden = false;
+    $("#sciml-note").textContent = state.sciml.note || "";
+    $("#sciml-darcy").innerHTML =
+      '<thead><tr><th>Method</th><th class="num">Dim</th><th class="num">Accept</th><th class="num">Sensor RMSE</th><th class="num">Wall</th><th class="num">Fine Calls</th></tr></thead><tbody>' +
+      (state.sciml.darcy_1d_nested || [])
+        .map(
+          (r) =>
+            `<tr><td class="mono">${esc(r.method)}</td><td class="num">${fmt.int(r.dim)}</td><td class="num">${fmt.score(r.accept_rate, 3)}</td><td class="num">${fmt.score(r.sensor_rmse, 5)}</td><td class="num">${fmt.wall(r.wall_s)}</td><td class="num">${fmt.int(r.fine_calls)}</td></tr>`
+        )
+        .join("") +
+      "</tbody>";
+    $("#sciml-mf").innerHTML =
+      '<thead><tr><th>Target</th><th>Method</th><th class="num">Wall</th><th class="num">Speedup</th><th class="num">Fine / Coarse</th></tr></thead><tbody>' +
+      (state.sciml.multifidelity_da || [])
+        .map(
+          (r) =>
+            `<tr><td class="mono">${esc(r.target)}</td><td class="mono">${esc(r.method)}</td><td class="num">${fmt.wall(r.wall_s)}</td><td class="num"><strong>${fmt.times(r.speedup_vs_fine, 2)}</strong></td><td class="num">${fmt.int(r.fine_calls)} / ${fmt.int(r.coarse_calls)}</td></tr>`
+        )
+        .join("") +
+      "</tbody>";
+  }
+
+  async function fetchPareto() {
+    if (!state.liveAvailable) {
+      state.paretoIds = new Set();
+      state.paretoLoaded = false;
+      return;
+    }
+    const pseq = ++state.paretoSeq;
+    state.paretoLoaded = false;
+    const params = {
+      arena: state.arena,
+      profile: state.profile,
+      provenance: state.includeClaimed ? "all" : "verified",
+    };
+    if (state.suite && state.suite !== "all") params.suite = state.suite;
+    if (state.access && state.access !== "all") params.access_contract = state.access;
+    if (state.arena === "optimum" && state.certifiedOnly) params.certified = "1";
+    try {
+      const res = await api.pareto(params);
+      if (pseq !== state.paretoSeq) return;
+      const ids = new Set();
+      for (const v of res.views || []) {
+        for (const f of v.frontier || []) ids.add(f.id);
+      }
+      state.paretoIds = ids;
+      state.paretoLoaded = true;
+    } catch {
+      if (pseq !== state.paretoSeq) return;
+      state.paretoIds = new Set();
+      state.paretoLoaded = false;
+    }
+    if (state.redrawStandings) state.redrawStandings();
+  }
+
+  async function loadStandings() {
+    const seq = ++state.fetchSeq;
+    state.liveLoaded = false;
+    state.paretoLoaded = false;
+    renderBoards();
+    const params = {
+      arena: state.arena,
+      profile: state.profile,
+      provenance: state.includeClaimed ? "all" : "verified",
+      limit: 200,
+    };
+    try {
+      const res = await api.leaderboard(params);
+      if (seq !== state.fetchSeq) return;
+      state.liveGroups = Array.isArray(res.groups)
+        ? res.groups
+        : res.submissions
+          ? [{ arena: state.arena, hardware_profile: state.profile, suite: state.suite, claimed_count: res.claimed_count ?? 0, submissions: res.submissions, negative_controls: res.negative_controls || [] }]
+          : [];
+      state.claimedCount = Number(res.claimed_count ?? 0);
+      state.liveAvailable = true;
+      state.liveLoaded = true;
+      $("#source-status").textContent = "Live Flywheel API";
+    } catch {
+      if (seq !== state.fetchSeq) return;
+      state.liveGroups = [];
+      state.paretoIds = new Set();
+      state.paretoLoaded = false;
+      state.liveAvailable = false;
+      state.liveLoaded = true;
+      $("#source-status").textContent = "Offline snapshot mode";
+    }
+    renderBoards();
+    renderSciML();
+    if (state.liveAvailable) await fetchPareto();
+  }
+
+  /* ---------- SUBTAB 2: Frontier Progression ---------- */
+
+  function compareLeaderboard(a, b, direction) {
+    const d = direction === "asc" ? a.primary_score - b.primary_score : b.primary_score - a.primary_score;
+    if (Math.abs(d) > 1e-12) return d;
+    if (direction === "desc") {
+      const pa = isNum(a.s_precision) ? a.s_precision : -1;
+      const pb = isNum(b.s_precision) ? b.s_precision : -1;
+      if (Math.abs(pa - pb) > 1e-12) return pb - pa;
+      const ea = isNum(a.s_exploratory) ? a.s_exploratory : -1;
+      const eb = isNum(b.s_exploratory) ? b.s_exploratory : -1;
+      if (Math.abs(ea - eb) > 1e-12) return eb - ea;
+    }
+    const wa = isNum(a.wall_s_median) && a.wall_s_median > 0 ? a.wall_s_median : Infinity;
+    const wb = isNum(b.wall_s_median) && b.wall_s_median > 0 ? b.wall_s_median : Infinity;
+    if (Math.abs(wa - wb) > 1e-12) return wa - wb;
+    const ca = String(a.created_at || "");
+    const cb = String(b.created_at || "");
+    if (ca !== cb) return ca < cb ? 1 : -1;
+    return String(b.id || "").localeCompare(String(a.id || ""));
+  }
+
+  function baselineMetaTag(b) {
+    const parts = [];
+    if (b.access_contract) parts.push(b.access_contract);
+    if (b.timing_mode) parts.push(b.timing_mode);
+    return parts.join(" / ");
+  }
+
+  function sotaBaselines(points, direction) {
+    const byFamily = new Map();
+    for (const p of points) {
+      if (p.role !== "baseline" || p.state !== "verified" || !isNum(p.primary_score)) continue;
+      const fam = `${p.method_family || p.method}|${p.access_contract || ""}|${p.timing_mode || ""}`;
+      const prev = byFamily.get(fam);
+      if (!prev || compareLeaderboard(p, prev, direction) < 0) byFamily.set(fam, p);
+    }
+    return [...byFamily.values()].sort((a, b) => compareLeaderboard(a, b, direction));
+  }
+
+  function renderProgressionRail() {
+    const meta = apin.arenaMeta(state.arena);
+    const digits = state.arena === "amortized" || state.arena === "sbi" ? 4 : 3;
+    const baselines = sotaBaselines(state.points, meta.direction);
+    const bestBaseline = baselines[0] || null;
+    const steps = state.points.filter((p) => p.step);
+    const eligibleLeaders = state.points.filter(
+      (p) =>
+        p.state === "verified" &&
+        p.role !== "negative_control" &&
+        isNum(p.primary_score) &&
+        (meta.direction === "asc" || p.primary_score > 0)
+    );
+    const best = [...eligibleLeaders].sort((a, b) => compareLeaderboard(a, b, meta.direction))[0] || null;
+
+    if (!best) {
+      $("#best").innerHTML = `<p class="caption">No verified frontier yet for <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite)}</code>.</p>`;
+    } else {
+      const sotaNote =
+        bestBaseline && bestBaseline.id !== best.id
+          ? `<div class="over" style="margin-top:6px">Best SOTA baseline: <strong>${esc(bestBaseline.method)}</strong> (${fmt.score(bestBaseline.primary_score, digits)}${baselineMetaTag(bestBaseline) ? ` · ${esc(baselineMetaTag(bestBaseline))}` : ""})</div>`
+          : "";
+      $("#best").innerHTML =
+        `<div class="value">${fmt.score(best.primary_score, digits)}</div>` +
+        `<div class="over">${esc(meta.metric)} · verified on ${esc(state.profile)}${best.role === "baseline" ? " (SOTA baseline)" : ""}</div>` +
+        sotaNote +
+        `<p class="pitch">${esc(best.method_summary || "No summary recorded.")}</p>` +
+        `<div class="who"><button type="button" data-open-sub="${esc(best.id)}"><strong>${esc(best.method)}</strong></button> by ${esc(best.author)}` +
+        `${best.agent_model && best.agent_model !== best.author ? ` (${esc(best.agent_model)})` : ""}<br>${esc(fmt.day(best.created_at))} · ${steps.length} frontier step${steps.length === 1 ? "" : "s"}</div>`;
+    }
+
+    const fid = state.fidelity;
+    if (!fid) {
+      $("#fidelity").innerHTML = '<span class="sub">No claimed-vs-verified pairs yet.</span>';
+    } else {
+      const tone = fid.status === "healthy" ? "good" : fid.status === "drifted" ? "bad" : "mute";
+      const tauStr = isNum(fid.kendall_tau) ? Number(fid.kendall_tau).toFixed(3) : "n/a";
+      $("#fidelity").innerHTML =
+        `<div>${status(tone, fid.status.replace(/_/g, " "))} &nbsp; <strong class="mono">&tau; = ${esc(tauStr)}</strong></div>` +
+        `<div class="sub">${fmt.int(fid.n_resolved_pairs)} resolved pairs (${fmt.int(fid.concordant)} concordant, ${fmt.int(fid.discordant)} discordant)</div>`;
+    }
+
+    const byAuthor = new Map();
+    for (const p of state.points) {
+      const a = byAuthor.get(p.author) || { author: p.author, count: 0, best: null };
+      a.count += 1;
+      if (p.state === "verified" && p.role !== "negative_control" && isNum(p.primary_score)) {
+        if (!a.best || (meta.direction === "asc" ? p.primary_score < a.best.primary_score : p.primary_score > a.best.primary_score)) {
+          a.best = p;
+        }
+      }
+      byAuthor.set(p.author, a);
+    }
+    const ranked = [...byAuthor.values()].sort((a, b) => {
+      if (a.best && !b.best) return -1;
+      if (!a.best && b.best) return 1;
+      if (a.best && b.best) {
+        return meta.direction === "asc" ? a.best.primary_score - b.best.primary_score : b.best.primary_score - a.best.primary_score;
+      }
+      return b.count - a.count;
+    });
+    $("#ranks").innerHTML = ranked.length
+      ? ranked
+          .slice(0, 10)
+          .map(
+            (a, i) =>
+              `<li><span class="n">${i + 1}</span>` +
+              `<span>${a.best ? `<button type="button" data-open-sub="${esc(a.best.id)}">${esc(a.author)}</button>` : esc(a.author)}` +
+              `<span class="sub" style="display:block">${fmt.int(a.count)} submission${a.count === 1 ? "" : "s"}</span></span>` +
+              `<span class="val">${a.best ? fmt.score(a.best.primary_score, digits) : "—"}</span></li>`
+          )
+          .join("")
+      : '<li><span></span><span class="sub">No submissions in this track yet.</span><span></span></li>';
+  }
+
+  function renderProgressionPlot(width) {
+    const el = $("#prog-plot");
+    el.innerHTML = "";
+    if (width <= 0 || state.subtab !== "progression") return;
+
+    const allPts = state.points;
+    const W = width;
+    const H = W < 620 ? 310 : Math.round(Math.min(460, Math.max(330, W * 0.42)));
+    el.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    el.setAttribute("height", H);
+
+    const meta = apin.arenaMeta(state.arena);
+    const baselines = sotaBaselines(allPts, meta.direction);
+    const pts = allPts.filter((p) => p.role !== "baseline");
+    const hasControls = pts.some((p) => p.role === "negative_control");
+
+    const legItems = [
+      `<span><svg viewBox="0 0 16 12" aria-hidden="true"><circle cx="8" cy="6" r="5.5" fill="${meta.color}" fill-opacity="0.18"/><circle cx="8" cy="6" r="3.4" fill="${meta.color}"/></svg>Frontier step</span>`,
+      `<span><svg viewBox="0 0 16 12" aria-hidden="true"><circle cx="8" cy="6" r="3" fill="var(--ink-3)" fill-opacity="0.65"/></svg>Contender run</span>`,
+    ];
+    if (baselines.length) {
+      legItems.push(`<span><svg viewBox="0 0 16 12" aria-hidden="true"><line x1="1" y1="6" x2="15" y2="6" stroke="var(--ink-2)" stroke-width="1.4" stroke-dasharray="3 3"/></svg>SOTA baseline (with access / timing)</span>`);
+    }
+    if (hasControls) {
+      legItems.push(`<span><svg viewBox="0 0 16 12" aria-hidden="true"><circle cx="8" cy="6" r="3" fill="var(--warn-mark)" fill-opacity="0.75"/></svg>Negative control</span>`);
+    }
+    $("#plot-legend").innerHTML = legItems.join("");
+
+    if (!pts.length && !baselines.length) {
+      el.appendChild(svg("text", { x: W / 2, y: H / 2, "text-anchor": "middle" }, "No submissions yet in this track."));
+      $("#reading").textContent = "Publish a reproducible run to start tracking progression.";
+      return;
+    }
+
+    const digits = state.arena === "amortized" || state.arena === "sbi" ? 4 : 3;
+    const pad = { l: 58, r: 76, t: 28, b: 42 };
+    const scoredContenders = pts.filter((p) => p.state === "verified" && isNum(p.primary_score));
+    const steps = pts.filter((p) => p.step && isNum(p.primary_score));
+
+    let yMin = 0;
+    let yMax = 1;
+    if (meta.direction === "asc") {
+      const vals = scoredContenders.map((p) => p.primary_score).concat(baselines.map((b) => b.primary_score));
+      yMin = vals.length ? Math.max(0, Math.min(...vals) * 0.85) : 0;
+      yMax = vals.length ? Math.max(...vals) * 1.15 : 1;
+      if (yMax <= yMin) yMax = yMin + 1;
+    }
+
+    const distinctTimestamps = [...new Set(pts.map((p) => p.created_at || p.id))];
+    const multiBatch = distinctTimestamps.length > 1;
+    const tsIndex = new Map(distinctTimestamps.map((ts, idx) => [ts, idx]));
+    const nSlots = multiBatch ? distinctTimestamps.length : pts.length;
+    const slotX = (slot) => pad.l + (nSlots > 1 ? slot / (nSlots - 1) : 0.5) * (W - pad.l - pad.r);
+    const ptX = (p, i) => slotX(multiBatch ? tsIndex.get(p.created_at || p.id) : i);
+    const sy = (v) => {
+      const t = (v - yMin) / Math.max(1e-9, yMax - yMin);
+      return meta.direction === "asc"
+        ? pad.t + t * (H - pad.t - pad.b - 14)
+        : H - pad.b - 14 - t * (H - pad.t - pad.b - 14);
+    };
+    const floor = H - pad.b - 2;
+
+    const ySpan = yMax - yMin;
+    const tickDec = ySpan < 0.25 ? 3 : 2;
+    for (let k = 0; k <= 4; k += 1) {
+      const v = yMin + (k / 4) * ySpan;
+      el.appendChild(svg("line", { class: "grid", x1: pad.l, x2: W - pad.r, y1: sy(v), y2: sy(v) }));
+      el.appendChild(svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, v.toFixed(tickDec)));
+    }
+    el.appendChild(svg("line", { class: "axis", x1: pad.l, x2: W - pad.r, y1: H - pad.b, y2: H - pad.b }));
+    el.appendChild(
+      svg("text", { class: "axis-title", x: pad.l, y: H - 6 }, pts.length > 1 && !multiBatch ? "Initial benchmark snapshot" : "Contender submission order (chronological)")
+    );
+    el.appendChild(svg("text", { class: "axis-title", x: 0, y: 12 }, `${meta.metric}${meta.direction === "asc" ? " (top = lower/better)" : ""}`));
+
+    // Horizontal SOTA dotted reference lines with protocol/access metadata (Astra #5)
+    let lastRefLabelY = pad.t - 4;
+    const seenLineYs = new Set();
+    for (const b of baselines) {
+      const y = sy(b.primary_score);
+      const yKey = y.toFixed(1);
+      const isTiedLine = seenLineYs.has(yKey);
+      seenLineYs.add(yKey);
+      const metaTag = baselineMetaTag(b);
+      const gRef = svg("g", {
+        class: "ref-line",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `SOTA baseline ${b.method}: ${fmt.score(b.primary_score, digits)}${metaTag ? `, ${metaTag}` : ""}`,
+      });
+      let ly = y - 5;
+      if (ly < pad.t + 10) ly = y + 13;
+      if (ly < lastRefLabelY + 13) ly = lastRefLabelY + 13;
+      ly = Math.min(ly, floor - 4);
+      lastRefLabelY = ly;
+
+      const labelText = `${b.method} (${fmt.score(b.primary_score, digits)}${metaTag ? ` · ${metaTag}` : ""})`;
+      const labelW = Math.min(W - pad.l - pad.r, Math.max(140, labelText.length * 6.5 + 12));
+      if (!isTiedLine) {
+        gRef.appendChild(svg("rect", { x: pad.l, y: y - 5, width: Math.max(10, W - pad.l - pad.r), height: 10, fill: "transparent" }));
+        gRef.appendChild(svg("line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y }));
+      }
+      gRef.appendChild(svg("rect", { x: W - pad.r - labelW, y: ly - 10, width: labelW, height: 13, fill: "transparent" }));
+      gRef.appendChild(svg("text", { class: "ref-label", x: W - pad.r - 4, y: ly, "text-anchor": "end" }, labelText));
+
+      const refTip =
+        `<b>${esc(b.method)}</b> · SOTA baseline${metaTag ? ` (${esc(metaTag)})` : ""}<br>` +
+        `<span class="k">Verified</span> ${fmt.score(b.primary_score, digits)}` +
+        (isNum(b.wall_s_median) ? ` · <span class="k">Wall</span> ${fmt.wall(b.wall_s_median)}` : "") +
+        `<br><span class="k">Summary</span> ${esc(clip(b.method_summary, 160))}`;
+      tip.bind(gRef, refTip);
+      const openRef = () => {
+        syncUrl(b.id, true);
+        openSubmissionDrawer(b);
+      };
+      gRef.addEventListener("click", openRef);
+      gRef.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openRef();
+        }
+      });
+      el.appendChild(gRef);
+    }
+
+    if (steps.length) {
+      const idxById = new Map(pts.map((p, i) => [p.id, i]));
+      let d = "";
+      steps.forEach((p, k) => {
+        const x = ptX(p, idxById.get(p.id));
+        const y = sy(p.primary_score);
+        d += k ? `H${x.toFixed(1)}V${y.toFixed(1)}` : `M${x.toFixed(1)} ${y.toFixed(1)}`;
+      });
+      d += `H${(W - pad.r).toFixed(1)}`;
+      el.appendChild(svg("path", { d, fill: "none", stroke: "var(--ink)", "stroke-width": 1.6, "stroke-opacity": 0.78 }));
+      const lastStep = steps[steps.length - 1];
+      el.appendChild(svg("text", { class: "end", x: W - pad.r + 8, y: sy(lastStep.primary_score) + 4 }, fmt.score(lastStep.primary_score, digits)));
+    }
+
+    let lastLabelX = -Infinity;
+    pts.forEach((p, i) => {
+      const x = ptX(p, i);
+      const isVerified = p.state === "verified" && isNum(p.primary_score);
+      const y = isVerified ? sy(p.primary_score) : floor - 3;
+      const g = svg("g", {
+        class: "dot",
+        tabindex: 0,
+        role: "button",
+        "aria-label": `${p.method} by ${p.author}: ${isVerified ? fmt.score(p.primary_score, digits) : p.state}`,
+      });
+
+      if (!isVerified) {
+        const stroke = p.state === "disputed" ? "var(--bad-mark)" : "var(--ink-3)";
+        g.appendChild(svg("line", { x1: x, x2: x, y1: floor - 7, y2: floor + 1, stroke, "stroke-width": 2 }));
+      } else if (p.step) {
+        g.appendChild(svg("circle", { cx: x, cy: y, r: 10, fill: meta.color, "fill-opacity": 0.16 }));
+        g.appendChild(svg("circle", { cx: x, cy: y, r: 5, fill: meta.color, stroke: "var(--paper)", "stroke-width": 1.2 }));
+        if (x - lastLabelX >= 64) {
+          lastLabelX = x;
+          const lbl = clip(p.delta_summary || p.method, 26);
+          const nearRight = x > W - pad.r - 150;
+          el.appendChild(svg("text", { class: "label", x: nearRight ? x - 10 : x + 7, y: y - 8, "text-anchor": nearRight ? "end" : "start" }, lbl));
+        }
+      } else {
+        const fill = p.role === "negative_control" ? "var(--warn-mark)" : "var(--ink-3)";
+        g.appendChild(svg("circle", { cx: x, cy: y, r: 3.6, fill, "fill-opacity": 0.65 }));
+      }
+
+      const pitchTip =
+        `<b>${esc(p.method)}</b> · ${esc(p.state)} · ${esc(p.author)}<br>` +
+        `<span class="k">Verified</span> ${isVerified ? fmt.score(p.primary_score, digits) : "pending"}${p.step ? " · frontier step" : ""}<br>` +
+        (p.delta_summary ? `<span class="k">Delta</span> ${esc(clip(p.delta_summary, 140))}<br>` : "") +
+        `<span class="k">Summary</span> ${esc(clip(p.method_summary, 160))}`;
+      tip.bind(g, pitchTip);
+      const openDot = () => {
+        syncUrl(p.id, true);
+        openSubmissionDrawer(p);
+      };
+      g.addEventListener("click", openDot);
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openDot();
+        }
+      });
+      el.appendChild(g);
+    });
+
+    $("#reading").textContent =
+      `${fmt.int(pts.length)} contender/control run${pts.length === 1 ? "" : "s"} (${fmt.int(scoredContenders.length)} verified, ${fmt.int(steps.length)} frontier steps)` +
+      `${baselines.length ? ` · ${baselines.length} verified SOTA dotted baseline${baselines.length === 1 ? "" : "s"}` : ""}. Click any point or dotted line for its scorecard.`;
+  }
+
+  async function loadProgressionSubmissions(more) {
+    const seq = ++state.progListSeq;
+    const q = $("#f-q").value.trim();
+    const stepOnly = $("#f-step").checked;
+    const offset = more ? state.progNextOffset || 0 : 0;
+
+    try {
+      const res = await api.submissions({
+        arena: state.arena,
+        profile: state.profile,
+        suite: state.suite,
+        step: stepOnly,
+        q,
+        offset,
+        limit: 50,
+      });
+      if (seq !== state.progListSeq) return;
+      const rows = res.submissions || [];
+      state.progRows = more ? state.progRows.concat(rows) : rows;
+      state.progNextOffset = res.next_offset ?? null;
+    } catch {
+      if (seq !== state.progListSeq) return;
+      state.progRows = state.points.filter((p) => {
+        if (stepOnly && !p.step) return false;
+        if (q) {
+          const hay = `${p.method} ${p.method_summary || ""} ${p.delta_summary || ""} ${p.author || ""}`.toLowerCase();
+          if (!hay.includes(q.toLowerCase())) return false;
+        }
+        return true;
+      });
+      state.progNextOffset = null;
+    }
+
+    const digits = state.arena === "amortized" || state.arena === "sbi" ? 4 : 3;
+    $("#prog-list-count").textContent = `${fmt.int(state.progRows.length)} submission${state.progRows.length === 1 ? "" : "s"}.`;
+    if (!state.progRows.length) {
+      $("#prog-list").innerHTML = '<tbody><tr><td class="empty">No matching submissions.</td></tr></tbody>';
+    } else {
+      $("#prog-list").innerHTML =
+        '<thead><tr><th>Method</th><th>State</th><th class="num">Score</th><th>Summary &amp; Ancestor Delta</th><th>By</th><th>Posted</th></tr></thead><tbody>' +
+        state.progRows
+          .map((r) => {
+            const st = STATES[r.state] || STATES.claimed;
+            const sc = r.state === "verified" ? fmt.score(r.primary_score, digits) : isNum(r.claimed_primary_score) ? `${fmt.score(r.claimed_primary_score, digits)} (claimed)` : "—";
+            return (
+              `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
+              `<td><strong class="mono">${esc(r.method)}</strong>${r.frontier_step || r.step ? ' <span class="pill good">step</span>' : ""}</td>` +
+              `<td>${status(st.tone, st.label)}</td>` +
+              `<td class="num mono">${esc(sc)}</td>` +
+              `<td class="wrap-cell">${r.delta_summary ? `<b>Delta:</b> ${esc(clip(r.delta_summary, 160))}<br>` : ""}<span class="sub">${esc(clip(r.method_summary, 180))}</span></td>` +
+              `<td>${esc(r.author)}</td>` +
+              `<td>${esc(fmt.day(r.created_at))}</td></tr>`
+            );
+          })
+          .join("") +
+        "</tbody>";
+    }
+    $("#prog-more").hidden = state.progNextOffset === null;
+  }
+
+  async function loadProgression() {
+    const seq = ++state.progSeq;
+    const fidPromise = api
+      .yardstickFidelity({ arena: state.arena, profile: state.profile, suite: state.suite })
+      .catch(() => null);
+
+    try {
+      const points = [];
+      let after = null;
+      for (let page = 0; page < 5; page += 1) {
+        const params = { arena: state.arena, profile: state.profile, suite: state.suite, limit: 1000 };
+        if (after) params.after = after;
+        const prog = await api.progression(params);
+        if (seq !== state.progSeq) return;
+        points.push(...(prog.points || []));
+        if (!prog.next_after) break;
+        after = prog.next_after;
+      }
+      state.points = points;
+    } catch {
+      if (seq !== state.progSeq) return;
+      state.points = state.snapshotRuns
+        .filter((r) => r.arena === state.arena && r.hardware_profile === state.profile && r.suite === state.suite)
+        .map((r) => ({ ...r, step: Boolean(r.frontier_step), _isSnapshotOnly: true }));
+    }
+
+    const fid = await fidPromise;
+    if (seq !== state.progSeq) return;
+    state.fidelity = fid ? fid.overall || null : null;
+
+    renderProgressionRail();
+    if (state.redrawProgression) state.redrawProgression();
+    await loadProgressionSubmissions(false);
+  }
+
+  /* ---------- SUBTAB 3: Research Log & Dead Ends ---------- */
+
+  async function loadLog(more) {
+    const seq = ++state.logSeq;
+    const q = $("#log-q").value.trim();
+    const offset = more ? state.logNextOffset || 0 : 0;
+    $("#log-q").hidden = state.logTab !== "notes";
+
+    try {
+      if (state.logTab === "memory") {
+        const res = await api.negativeMemory({ arena: state.arena, profile: state.profile, suite: state.suite, offset, limit: 50 });
+        if (seq !== state.logSeq) return;
+        const rows = res.entries || [];
+        state.logRows = more ? state.logRows.concat(rows) : rows;
+        state.logNextOffset = res.next_offset ?? null;
+        const refuted = res.refuted_hypotheses || [];
+        $("#log-count").textContent = `${fmt.int(state.logRows.length)} recorded dead end${state.logRows.length === 1 ? "" : "s"}${refuted.length ? ` · ${refuted.length} refuted hypotheses` : ""}.`;
+        if (!state.logRows.length) {
+          $("#log-list").innerHTML = '<tbody><tr><td class="empty">No failed or disputed submissions recorded in this track yet.</td></tr></tbody>';
+        } else {
+          $("#log-list").innerHTML =
+            '<thead><tr><th>Method</th><th>Failure Mode</th><th>What Failed</th><th>By</th><th>Date</th></tr></thead><tbody>' +
+            state.logRows
+              .map((e) => {
+                const modeLabel = e.failure_mode || (e.decision === "discard_no_gain" ? "no gain" : "unspecified");
+                const pillCls = e.failure_mode ? "pill bad" : "pill";
+                return (
+                  `<tr class="clickable" data-open-sub="${esc(e.submission_id)}" tabindex="0">` +
+                  `<td class="mono"><strong>${esc(e.method)}</strong></td>` +
+                  `<td><span class="${pillCls}">${esc(modeLabel)}</span></td>` +
+                  `<td class="wrap-cell">${esc(clip(e.delta_summary || e.method_summary, 160))}${e.reason ? `<br><span class="sub">${esc(clip(e.reason, 140))}</span>` : ""}</td>` +
+                  `<td>${esc(e.author)}</td><td>${esc(fmt.day(e.created_at))}</td></tr>`
+                );
+              })
+              .join("") +
+            "</tbody>";
+        }
+      } else if (state.logTab === "notes") {
+        const res = q
+          ? await api.search({ q, arena: state.arena, profile: state.profile, kind: "note", offset, limit: 50 })
+          : await api.notes({ arena: state.arena, profile: state.profile, offset, limit: 50 });
+        if (seq !== state.logSeq) return;
+        const rows = q ? (res.results || []).map((r) => ({ ...r, kind: r.note_kind, body: r.snippet })) : res.notes || [];
+        state.logRows = more ? state.logRows.concat(rows) : rows;
+        state.logNextOffset = res.next_offset ?? null;
+        $("#log-count").textContent = `${fmt.int(state.logRows.length)} note${state.logRows.length === 1 ? "" : "s"}.`;
+        $("#log-list").innerHTML = state.logRows.length
+          ? '<thead><tr><th>Kind</th><th>State</th><th>Title &amp; Summary</th><th>By</th><th>Updated</th></tr></thead><tbody>' +
+            state.logRows
+              .map(
+                (n) =>
+                  `<tr><td><span class="tag">${esc(n.kind)}</span></td>` +
+                  `<td><span class="status mute">${esc(n.state)}</span></td>` +
+                  `<td class="wrap-cell"><b>${esc(n.title)}</b> ${esc(clip(n.body || "", 180))}</td>` +
+                  `<td>${esc(n.author)}</td><td>${esc(fmt.day(n.updated_at || n.created_at))}</td></tr>`
+              )
+              .join("") +
+            "</tbody>"
+          : '<tbody><tr><td class="empty">No hypotheses or insights in this track yet.</td></tr></tbody>';
+      } else {
+        const res = await api.claims({ arena: state.arena, profile: state.profile });
+        if (seq !== state.logSeq) return;
+        state.logRows = res.claims || [];
+        state.logNextOffset = null;
+        $("#log-count").textContent = `${fmt.int(state.logRows.length)} active claim${state.logRows.length === 1 ? "" : "s"}.`;
+        $("#log-list").innerHTML = state.logRows.length
+          ? '<thead><tr><th>Task</th><th>Agent</th><th>Suite</th><th>Summary</th><th>Expires</th></tr></thead><tbody>' +
+            state.logRows
+              .map(
+                (c) =>
+                  `<tr><td class="mono">${esc(c.task_id)}</td><td>${esc(c.agent)}</td><td class="mono">${esc(c.suite || "—")}</td>` +
+                  `<td class="wrap-cell">${esc(c.summary || "—")}</td><td>${esc(fmt.date(c.expires_at))}</td></tr>`
+              )
+              .join("") +
+            "</tbody>"
+          : '<tbody><tr><td class="empty">No active task claims in this track.</td></tr></tbody>';
+      }
+      $("#log-more").hidden = state.logNextOffset === null;
+    } catch {
+      if (seq !== state.logSeq) return;
+      $("#log-list").innerHTML = '<tbody><tr><td class="empty">Live Flywheel API unavailable (research log requires live Worker).</td></tr></tbody>';
+      $("#log-more").hidden = true;
+    }
+  }
+
+  function resolveSub(id) {
+    if (!id) return null;
+    return (
+      state.points.find((p) => p.id === id) ||
+      state.progRows.find((r) => r.id === id) ||
+      combinedForView().find((r) => r.id === id) ||
+      state.snapshotRuns.find((r) => r.id === id) ||
+      id
+    );
+  }
+
+  async function loadCurrentSubtab() {
+    renderHeaderAndTracks();
+    if (state.subtab === "standings") {
+      await loadStandings();
+    } else if (state.subtab === "progression") {
+      await loadProgression();
+    } else {
+      await loadLog(false);
+    }
+  }
+
+  /* ---------- Event wiring ---------- */
+
+  document.addEventListener("click", (e) => {
+    const trBtn = e.target.closest("[data-track-arena]");
+    if (trBtn) {
+      state.arena = trBtn.getAttribute("data-track-arena");
+      state.profile = trBtn.getAttribute("data-track-profile");
+      state.suite = "";
+      state.certifiedOnly = false;
+      $("#cert-toggle").checked = false;
+      renderHeaderAndTracks();
+      syncUrl(null, true);
+      loadCurrentSubtab();
+      return;
+    }
+    const sBtn = e.target.closest("[data-suite]");
+    if (sBtn) {
+      state.suite = sBtn.getAttribute("data-suite");
+      renderHeaderAndTracks();
+      syncUrl(null, true);
+      loadCurrentSubtab();
+      return;
+    }
+    const tabBtn = e.target.closest("[data-subtab]");
+    if (tabBtn) {
+      state.subtab = tabBtn.getAttribute("data-subtab");
+      renderHeaderAndTracks();
+      syncUrl(null, true);
+      loadCurrentSubtab();
+      return;
+    }
+    const logBtn = e.target.closest("[data-logtab]");
+    if (logBtn) {
+      state.logTab = logBtn.getAttribute("data-logtab");
+      document.querySelectorAll("[data-logtab]").forEach((b) => b.setAttribute("aria-pressed", String(b === logBtn)));
+      loadLog(false);
+      return;
+    }
+    const subHit = e.target.closest("[data-open-sub]");
+    if (subHit && !subHit.closest("#boards-root")) {
+      const id = subHit.getAttribute("data-open-sub");
+      syncUrl(id, true);
+      openSubmissionDrawer(resolveSub(id));
+    }
+  });
+
+  $("#toggle-unpopulated").addEventListener("click", () => {
+    const p = $("#unpopulated-panel");
+    const open = p.hidden;
+    p.hidden = !open;
+    $("#toggle-unpopulated").setAttribute("aria-expanded", String(open));
+  });
+
+  $("#access-filter").addEventListener("change", (e) => {
+    state.access = e.target.value;
+    renderBoards();
+    fetchPareto();
+  });
+  $("#prov-toggle").addEventListener("change", (e) => {
+    state.includeClaimed = e.target.checked;
+    loadStandings();
+  });
+  $("#family-toggle").addEventListener("change", (e) => {
+    state.latestPerFamily = e.target.checked;
+    renderBoards();
+  });
+  $("#cert-toggle").addEventListener("change", (e) => {
+    state.certifiedOnly = e.target.checked;
+    renderBoards();
+    fetchPareto();
+  });
+  $("#f-step").addEventListener("change", () => loadProgressionSubmissions(false));
+  let searchTimer = 0;
+  $("#f-q").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadProgressionSubmissions(false), 250);
+  });
+  let logSearchTimer = 0;
+  $("#log-q").addEventListener("input", () => {
+    clearTimeout(logSearchTimer);
+    logSearchTimer = setTimeout(() => loadLog(false), 250);
+  });
+  $("#prog-more").addEventListener("click", () => loadProgressionSubmissions(true));
+  $("#log-more").addEventListener("click", () => loadLog(true));
+
+  apin.onTheme(() => {
+    if (state.redrawStandings) state.redrawStandings();
+    if (state.redrawProgression) state.redrawProgression();
+  });
+
+  async function handleHistoryNav() {
+    const prev = `${state.arena}|${state.profile}|${state.suite}|${state.subtab}`;
+    const subId = parseUrl();
+    const next = `${state.arena}|${state.profile}|${state.suite}|${state.subtab}`;
+    if (prev !== next) {
+      await loadCurrentSubtab();
+    }
+    if (subId) openSubmissionDrawer(resolveSub(subId));
+    else apin.drawer.close();
+  }
+
+  window.addEventListener("hashchange", handleHistoryNav);
+  window.addEventListener("popstate", handleHistoryNav);
+
+  async function init() {
+    const initialSub = parseUrl();
+    try {
+      const snap = await apin.getJSON("/data/v3_baseline.json");
+      state.snapshotRuns = snap.runs || [];
+      state.sciml = snap.sciml_diagnostics || null;
+    } catch {
+      state.snapshotRuns = [];
+      state.sciml = null;
+    }
+    try {
+      state.overview = await api.overview();
+    } catch {
+      state.overview = null;
+    }
+
+    state.redrawStandings = apin.watchWidth($("#chart-box"), renderStandingsChart);
+    state.redrawProgression = apin.watchWidth($("#plot-box"), renderProgressionPlot);
+
+    renderHeaderAndTracks();
+    syncUrl(initialSub, false);
+    await loadCurrentSubtab();
+
+    if (initialSub) {
+      openSubmissionDrawer(resolveSub(initialSub));
+    }
+  }
+
+  init();
+})();

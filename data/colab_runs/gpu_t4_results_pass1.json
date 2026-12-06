@@ -1,0 +1,436 @@
+{
+  "schema_version": "v3.2-colab-gpu-t4",
+  "generated_at": "2026-12-06T13:23:00Z",
+  "gpu": {
+    "jax_devices": [
+      "cuda:0"
+    ],
+    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+  },
+  "runs": [
+    {
+      "id": "snap:posterior:gpu-T4:gpu:blackjax_nuts_t4",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "blackjax_nuts_t4",
+      "method_family": "blackjax_nuts_t4",
+      "role": "baseline",
+      "precision": "fp32",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_blr_50k_64d",
+            "ok": "0/2",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_hier_500g_20k",
+            "ok": "0/2",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_highd_bimodal_64d",
+            "ok": "0/2",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:14:52Z"
+    },
+    {
+      "id": "snap:posterior:gpu-T4:gpu:jax_hmc_baseline_fp32",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "jax_hmc_baseline_fp32",
+      "method_family": "jax_hmc_baseline_fp32",
+      "role": "baseline",
+      "precision": "fp32",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": null,
+      "state": "verified",
+      "method_summary": "Window-adapted JAX/BlackJAX HMC (10 leapfrog steps, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_blr_50k_64d",
+            "ok": "0/2",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_hier_500g_20k",
+            "ok": "0/2",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_highd_bimodal_64d",
+            "ok": "0/2",
+            "wall_s": 0.0,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:14:52Z"
+    },
+    {
+      "id": "snap:posterior:gpu-T4:gpu:spatial_jit_km_hmc",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "spatial_jit_km_hmc",
+      "method_family": "spatial_jit_km_hmc",
+      "role": "contender",
+      "precision": "mixed_bf16_fp64",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 60.9617,
+      "state": "verified",
+      "method_summary": "Paper 02: Reversible Spatial-JIT Krylov-Magnus + bf16-force / fp64-state HMC on Colab Tesla T4 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_blr_50k_64d",
+            "ok": "2/2",
+            "wall_s": 97.8246,
+            "mean_err": 0.0682,
+            "spread_err": 0.0778,
+            "tail_err": 0.0236,
+            "query_err": 0.0,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_hier_500g_20k",
+            "ok": "2/2",
+            "wall_s": 60.9617,
+            "mean_err": 197.5823,
+            "spread_err": 2.4775,
+            "tail_err": 0.95,
+            "query_err": 0.0,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_highd_bimodal_64d",
+            "ok": "2/2",
+            "wall_s": 33.2857,
+            "mean_err": 0.2475,
+            "spread_err": 0.0658,
+            "tail_err": 0.0271,
+            "query_err": 0.1308,
+            "asinh_mmd": null
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:21:17Z"
+    },
+    {
+      "id": "snap:posterior:gpu-T4:gpu:speculative_parallel_hmc",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "speculative_parallel_hmc",
+      "method_family": "speculative_parallel_hmc",
+      "role": "contender",
+      "precision": "fp64",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 5.8551,
+      "state": "verified",
+      "method_summary": "Paper 11: Speculative parallel-in-time exact HMC (K=8 subsampled draft + batched T4 verify) on Colab Tesla T4 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_blr_50k_64d",
+            "ok": "2/2",
+            "wall_s": 6.9562,
+            "mean_err": 13.2558,
+            "spread_err": 0.9117,
+            "tail_err": 0.95,
+            "query_err": 0.0,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_hier_500g_20k",
+            "ok": "2/2",
+            "wall_s": 5.8551,
+            "mean_err": 124.9676,
+            "spread_err": 2.7069,
+            "tail_err": 0.95,
+            "query_err": 0.0,
+            "asinh_mmd": null
+          },
+          {
+            "case": "gpu_highd_bimodal_64d",
+            "ok": "2/2",
+            "wall_s": 0.3226,
+            "mean_err": 0.1228,
+            "spread_err": 0.3559,
+            "tail_err": 0.0406,
+            "query_err": 0.1051,
+            "asinh_mmd": null
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:23:00Z"
+    },
+    {
+      "id": "snap:repeated:gpu-T4:amortized:per_dataset_hmc_t4",
+      "arena": "repeated",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated",
+      "hardware_profile": "gpu-T4",
+      "suite": "amortized",
+      "method": "per_dataset_hmc_t4",
+      "method_family": "per_dataset_hmc_t4",
+      "role": "baseline",
+      "training_provenance": "per_dataset",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0,
+      "state": "verified",
+      "method_summary": "Per-dataset MCMC baseline evaluated across K repeated observations on Colab Tesla T4.",
+      "metrics": {
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "error": "evaluate_repeated_family() takes 2 positional arguments but 3 positional arguments (and 3 keyword-only arguments) were given"
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "error": "evaluate_repeated_family() takes 2 positional arguments but 3 positional arguments (and 3 keyword-only arguments) were given"
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:23:00Z"
+    },
+    {
+      "id": "snap:repeated:gpu-T4:amortized:aegis_amortized_exact",
+      "arena": "repeated",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "repeated",
+      "hardware_profile": "gpu-T4",
+      "suite": "amortized",
+      "method": "aegis_amortized_exact",
+      "method_family": "aegis_amortized_exact",
+      "role": "contender",
+      "training_provenance": "trained_under_meter",
+      "t_train_s": 0.0,
+      "t_infer_s": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0,
+      "state": "verified",
+      "method_summary": "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU with self-healing importance sampling.",
+      "metrics": {
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "error": "'GenerativeFamily' object has no attribute 'y_dim'"
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "error": "'GenerativeFamily' object has no attribute 'y_dim'"
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T13:23:00Z"
+    }
+  ]
+}

@@ -17,6 +17,7 @@ from typing import Any
 
 FLYWHEEL_DIR = Path(__file__).resolve().parent
 DEFAULT_IN = FLYWHEEL_DIR / "public" / "data" / "v3_baseline.json"
+DEFAULT_MODEL_BENCH_IN = FLYWHEEL_DIR / "public" / "data" / "model_bench_snapshot.json"
 DEFAULT_OUT = FLYWHEEL_DIR / "seed.sql"
 
 
@@ -57,9 +58,9 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             continue
         key = (arena, profile, suite)
         prev = best_by_view.get(key)
-        unit_score = arena != "repeated"
+        unit_score = arena not in ("amortized", "sbi")
         wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else None
-        if arena == "repeated":
+        if arena in ("amortized", "sbi"):
             if prev is None or float(ps) < prev:
                 best_by_view[key] = float(ps)
         else:
@@ -87,7 +88,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         ps = float(r["primary_score"])
         wall = r.get("wall_s_median")
         wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else float("inf")
-        if arena == "repeated":
+        if arena in ("amortized", "sbi"):
             return (ps, wall_f, str(r["id"]))
         prec = r.get("s_precision")
         expl = r.get("s_exploratory")
@@ -97,7 +98,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
 
     for key, view_runs in by_view.items():
         arena = key[0]
-        unit_score = arena != "repeated"
+        unit_score = arena not in ("amortized", "sbi")
         by_ts: dict[str, list[dict[str, Any]]] = {}
         for r in view_runs:
             ts = str(r.get("created_at") or default_ts)
@@ -119,7 +120,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
                 cps = float(cand["primary_score"])
                 cw = cand.get("wall_s_median")
                 cw_f = float(cw) if isinstance(cw, (int, float)) and cw > 0 else None
-                if arena == "repeated":
+                if arena in ("amortized", "sbi"):
                     return prev is None or (cps <= prev * 0.95 + 1e-12 and cps < prev)
                 if prev is None:
                     return cps > 0
@@ -146,7 +147,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             wall = best.get("wall_s_median")
             wall_f = float(wall) if isinstance(wall, (int, float)) and wall > 0 else None
             frontier_by_id[str(best["id"])] = 1
-            if arena == "repeated":
+            if arena in ("amortized", "sbi"):
                 best_by_view[key] = ps
             else:
                 if prev is None or ps > prev:
@@ -237,12 +238,12 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         "AND b.primary_score IS NOT NULL "
         "AND (b.arena <> 'optimum' OR COALESCE(b.cert_violations, 0) = 0) "
         "AND ("
-        "(submissions.arena = 'repeated' AND ("
+        "(submissions.arena IN ('amortized', 'sbi') AND ("
         "submissions.primary_score IS NULL "
         "OR submissions.primary_score >= b.primary_score "
         "OR submissions.primary_score > b.primary_score * 0.95 + 1e-12"
         ")) OR ("
-        "submissions.arena <> 'repeated' AND ("
+        "submissions.arena NOT IN ('amortized', 'sbi') AND ("
         "submissions.primary_score IS NULL "
         "OR ("
         "submissions.primary_score < b.primary_score + 0.02 - 1e-12 "
@@ -261,15 +262,81 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def generate_model_bench_seed_sql(mb_payload: dict[str, Any]) -> str:
+    """Emit idempotent UPSERT statements for model_bench_campaigns and model_bench_evals."""
+    runs = mb_payload.get("runs") or []
+    if not runs:
+        return ""
+    lines: list[str] = [
+        "-- Offline Model Autoresearch Benchmark campaigns & evals (from public/data/model_bench_snapshot.json).",
+    ]
+    camp_cols = [
+        "id", "protocol_id", "release_id", "manifest_digest",
+        "model", "harness", "harness_version", "codex_mode",
+        "arena", "hardware_profile", "suite",
+        "wall_s_cap", "wall_s_used", "tokens_total", "cost_usd", "iterations",
+        "stopped_reason", "infra_status", "artifact_sha256", "image_digest", "created_at",
+    ]
+    camp_update = ", ".join(f"{c} = excluded.{c}" for c in camp_cols if c != "id")
+    eval_cols = [
+        "id", "campaign_id", "checkpoint_label", "split",
+        "native_metric_name", "native_metric_value", "metric_direction",
+        "eligibility", "normalized_utility", "auarc", "failure_mode",
+        "seed_panel_digest", "per_case_json", "eval_digest", "created_at",
+    ]
+    eval_update = ", ".join(f"{c} = excluded.{c}" for c in eval_cols if c != "id")
+
+    for r in runs:
+        camp_vals = [
+            r["id"], r["protocol_id"], r["release_id"], r["manifest_digest"],
+            r["model"], r["harness"], r.get("harness_version"), r["codex_mode"],
+            r["arena"], r["hardware_profile"], r["suite"],
+            r["wall_s_cap"], r["wall_s_used"], r.get("tokens_total", 0), r.get("cost_usd"), r["iterations"],
+            r["stopped_reason"], r.get("infra_status", "ok"), r.get("artifact_sha256"), r.get("image_digest"),
+            r["created_at"],
+        ]
+        lines.append(
+            f"INSERT INTO model_bench_campaigns ({', '.join(camp_cols)}) VALUES ({', '.join(_sql_val(v) for v in camp_vals)}) "
+            f"ON CONFLICT(id) DO UPDATE SET {camp_update};"
+        )
+        for ev_key in ("final_public", "final_heldout"):
+            ev = r.get(ev_key)
+            if not isinstance(ev, dict):
+                continue
+            per_case_json = (
+                json.dumps(ev["per_case"], separators=(",", ":"))
+                if ev.get("per_case") is not None
+                else ev.get("per_case_json")
+            )
+            ev_vals = [
+                ev["id"], ev["campaign_id"], ev["checkpoint_label"], ev["split"],
+                ev["native_metric_name"], ev.get("native_metric_value"), ev["metric_direction"],
+                ev["eligibility"], ev.get("normalized_utility"), ev.get("auarc"), ev.get("failure_mode"),
+                ev.get("seed_panel_digest"), per_case_json, ev["eval_digest"], ev["created_at"],
+            ]
+            lines.append(
+                f"INSERT INTO model_bench_evals ({', '.join(eval_cols)}) VALUES ({', '.join(_sql_val(v) for v in ev_vals)}) "
+                f"ON CONFLICT(id) DO UPDATE SET {eval_update};"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--input", type=Path, default=DEFAULT_IN)
+    ap.add_argument("--model-bench-input", type=Path, default=DEFAULT_MODEL_BENCH_IN)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--stdout", action="store_true")
     args = ap.parse_args(argv)
 
     payload = json.loads(args.input.read_text(encoding="utf-8"))
     sql = generate_seed_sql(payload)
+    if args.model_bench_input and args.model_bench_input.is_file():
+        mb_payload = json.loads(args.model_bench_input.read_text(encoding="utf-8"))
+        mb_sql = generate_model_bench_seed_sql(mb_payload)
+        if mb_sql:
+            sql = sql + "\n" + mb_sql
     if args.stdout:
         sys.stdout.write(sql)
     else:

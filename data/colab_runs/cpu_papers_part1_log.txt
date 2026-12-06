@@ -1,0 +1,1186 @@
+Duration: 19m21s
+Command exited with code 1.
+
+Command output:
+[colab] Uploaded 'apin/scripts/colab_bench_cpu_papers.py' to '/content/colab_bench_cpu_papers.py'
+
+=== Paper 01: jet_sheaf_atlas (posterior/cpu-1/frontier) ===
+  exact_bimodal_2d rep=0: ok=True wall=37.01s
+  exact_bimodal_2d rep=1: ok=True wall=0.21s
+  exact_multimodal_4d rep=0: ok=True wall=22.07s
+  exact_multimodal_4d rep=1: ok=True wall=0.17s
+  exact_student_t_4d rep=0: ok=True wall=20.76s
+  exact_student_t_4d rep=1: ok=True wall=0.41s
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/lax_numpy.py", line 3429, in clip
+    arr = ufuncs.minimum(max, arr)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/ufunc_api.py", line 183, in __call__
+    return call(*args)
+jax._src.source_info_util.JaxStackTraceBeforeTransformation: TypeError: select cases must have the same shapes, got [(10,), ()].
+
+The preceding stack trace is the source of the JAX operation that, once transformed by JAX, triggered the following exception.
+
+--------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 338, in run_posterior_papers
+    draws_raw, lw_raw, _, _ = p01.run_auto_atlas(
+                              ~~~~~~~~~~~~~~~~~~^
+        lp_fn,
+        ^^^^^^
+    ...<5 lines>...
+        n_radial_pairs=2,
+        ^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 3479, in run_auto_atlas
+    atlas = plan_atlas(
+        log_prob_fn, mus, Ls, k_plan,
+        n_pilot_rays=n_pilot_rays, n_radial_pairs=n_radial_pairs,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1565, in plan_atlas
+    _, lw_curv, _, diag_curv = execute_frozen_atlas(
+                               ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+        ^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1718, in execute_frozen_atlas
+    return _execute_frozen_curved_atlas(
+        log_prob_fn,
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2488, in _execute_frozen_curved_atlas
+    thetas_all, lp_pou_all, lq_all = batch_fn(
+                                     ~~~~~~~~^
+        ray_keys,
+        ^^^^^^^^^
+    ...<17 lines>...
+        atlas.curved_c_max,
+        ^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2217, in _batch
+    return jax.vmap(
+           ~~~~~~~~~
+    ...<23 lines>...
+        )
+        ~
+    )(ray_keys, raw_zs, k_indices)
+    ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2218, in <lambda>
+    lambda rk, rz, ki: sample_and_logq_curved_ray(
+                       ~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        rk,
+        ^^^
+    ...<20 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2028, in sample_and_logq_curved_ray
+    s_loc, tau, eps, delta = fit_curved_ray_sas_t(
+                             ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<15 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1972, in fit_curved_ray_sas_t
+    s1, _ = _damped_halley_step(s0, max_step=3.0)
+            ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1962, in _damped_halley_step
+    h0, (h1, h2, h3, h4) = _scalar_jet4(h_ku, s_clamped)
+                           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 149, in _scalar_jet4
+    h0, (h1, h2, h3, h4) = jet(fn, (s_cur,), ((one, zero, zero, zero),))
+                           ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 164, in jet
+    out_primals, out_terms = jet_fun(jet_subtrace(f), order).call_wrapped(primals, series)
+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 153, in flatten_fun_output
+    ans = f(*args)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1953, in h_ku
+    theta, ld_psi = psi_forward(z, mu_k, Q_k, log_s_k, A_k, C_k, W_k, c_max=c_max)
+                    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1876, in psi_forward
+    log_scale = jnp.clip(log_s + alpha, -CURVED_LOG_SCALE_CLIP, CURVED_LOG_SCALE_CLIP)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 265, in cache_miss
+    executable, pgle_profiler, const_args) = _run_python_pjit(
+                                             ~~~~~~~~~~~~~~~~^
+        p, args_flat, fun, args, kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 144, in _run_python_pjit
+    out_flat = jit_p.bind(*args_flat, **p.params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 748, in _pjit_jet_rule
+    jaxpr_jet, out_tree_def = _jet_jaxpr(params['jaxpr'], order,
+                              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+                                         primals_and_series_avals, in_tree_def)
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 739, in _jet_jaxpr
+    jaxpr_jet, _, consts = pe.trace_to_jaxpr_dynamic(
+                           ~~~~~~~~~~~~~~~~~~~~~~~~~^
+        f_jet, primals_and_series_avals)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/profiler.py", line 420, in wrapper
+    return func(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2152, in trace_to_jaxpr_dynamic
+    ans = fun.call_wrapped(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 197, in traceable
+    primals_out, series_out = f(primals_in, series_in)
+                              ~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 349, in jaxpr_as_fun
+    return eval_jaxpr(closed_jaxpr, closed_jaxpr.consts, *args)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 814, in eval_jaxpr
+    ans = eqn.primitive.bind(*map(read, eqn.invars), **bind_params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 706, in _lax_min_taylor_rule
+    primal_out = lax.select(xgy, x, y)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 3137, in select
+    return select_n_p.bind(pred, on_false, on_true)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1747, in process_primitive
+    return self.default_process_primitive(
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        primitive, jaxpr_tracers, params, source_info)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1762, in default_process_primitive
+    out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
+                      ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1578, in _cached_abstract_eval
+    return primitive.abstract_eval(*avals, **params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 779, in abstract_eval_
+    return abstract_eval(*args, **kwargs), no_effects
+           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 208, in standard_abstract_eval
+    out_shape, out_dtype, out_sharding = call_shape_dtype_sharding_rule(
+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        prim, shape_rule, dtype_rule, sharding_rule, ur_rule, False,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        *avals, **kwargs)
+        ^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 118, in call_shape_dtype_sharding_rule
+    out_shapes = shape_rule(*avals, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 8180, in _select_shape_rule
+    raise TypeError(msg.format(", ".join([str(c.shape) for c in cases])))
+TypeError: select cases must have the same shapes, got [(10,), ()].
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/lax_numpy.py", line 3429, in clip
+    arr = ufuncs.minimum(max, arr)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/ufunc_api.py", line 183, in __call__
+    return call(*args)
+jax._src.source_info_util.JaxStackTraceBeforeTransformation: TypeError: select cases must have the same shapes, got [(10,), ()].
+
+The preceding stack trace is the source of the JAX operation that, once transformed by JAX, triggered the following exception.
+
+--------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 338, in run_posterior_papers
+    draws_raw, lw_raw, _, _ = p01.run_auto_atlas(
+                              ~~~~~~~~~~~~~~~~~~^
+        lp_fn,
+        ^^^^^^
+    ...<5 lines>...
+        n_radial_pairs=2,
+        ^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 3479, in run_auto_atlas
+    atlas = plan_atlas(
+        log_prob_fn, mus, Ls, k_plan,
+        n_pilot_rays=n_pilot_rays, n_radial_pairs=n_radial_pairs,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1565, in plan_atlas
+    _, lw_curv, _, diag_curv = execute_frozen_atlas(
+                               ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+        ^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1718, in execute_frozen_atlas
+    return _execute_frozen_curved_atlas(
+        log_prob_fn,
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2488, in _execute_frozen_curved_atlas
+    thetas_all, lp_pou_all, lq_all = batch_fn(
+                                     ~~~~~~~~^
+        ray_keys,
+        ^^^^^^^^^
+    ...<17 lines>...
+        atlas.curved_c_max,
+        ^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2217, in _batch
+    return jax.vmap(
+           ~~~~~~~~~
+    ...<23 lines>...
+        )
+        ~
+    )(ray_keys, raw_zs, k_indices)
+    ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2218, in <lambda>
+    lambda rk, rz, ki: sample_and_logq_curved_ray(
+                       ~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        rk,
+        ^^^
+    ...<20 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2028, in sample_and_logq_curved_ray
+    s_loc, tau, eps, delta = fit_curved_ray_sas_t(
+                             ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<15 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1972, in fit_curved_ray_sas_t
+    s1, _ = _damped_halley_step(s0, max_step=3.0)
+            ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1962, in _damped_halley_step
+    h0, (h1, h2, h3, h4) = _scalar_jet4(h_ku, s_clamped)
+                           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 149, in _scalar_jet4
+    h0, (h1, h2, h3, h4) = jet(fn, (s_cur,), ((one, zero, zero, zero),))
+                           ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 164, in jet
+    out_primals, out_terms = jet_fun(jet_subtrace(f), order).call_wrapped(primals, series)
+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 153, in flatten_fun_output
+    ans = f(*args)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1953, in h_ku
+    theta, ld_psi = psi_forward(z, mu_k, Q_k, log_s_k, A_k, C_k, W_k, c_max=c_max)
+                    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1876, in psi_forward
+    log_scale = jnp.clip(log_s + alpha, -CURVED_LOG_SCALE_CLIP, CURVED_LOG_SCALE_CLIP)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 265, in cache_miss
+    executable, pgle_profiler, const_args) = _run_python_pjit(
+                                             ~~~~~~~~~~~~~~~~^
+        p, args_flat, fun, args, kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 144, in _run_python_pjit
+    out_flat = jit_p.bind(*args_flat, **p.params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 748, in _pjit_jet_rule
+    jaxpr_jet, out_tree_def = _jet_jaxpr(params['jaxpr'], order,
+                              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+                                         primals_and_series_avals, in_tree_def)
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 739, in _jet_jaxpr
+    jaxpr_jet, _, consts = pe.trace_to_jaxpr_dynamic(
+                           ~~~~~~~~~~~~~~~~~~~~~~~~~^
+        f_jet, primals_and_series_avals)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/profiler.py", line 420, in wrapper
+    return func(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2152, in trace_to_jaxpr_dynamic
+    ans = fun.call_wrapped(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 197, in traceable
+    primals_out, series_out = f(primals_in, series_in)
+                              ~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 349, in jaxpr_as_fun
+    return eval_jaxpr(closed_jaxpr, closed_jaxpr.consts, *args)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 814, in eval_jaxpr
+    ans = eqn.primitive.bind(*map(read, eqn.invars), **bind_params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 706, in _lax_min_taylor_rule
+    primal_out = lax.select(xgy, x, y)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 3137, in select
+    return select_n_p.bind(pred, on_false, on_true)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1747, in process_primitive
+    return self.default_process_primitive(
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        primitive, jaxpr_tracers, params, source_info)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1762, in default_process_primitive
+    out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
+                      ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1578, in _cached_abstract_eval
+    return primitive.abstract_eval(*avals, **params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 779, in abstract_eval_
+    return abstract_eval(*args, **kwargs), no_effects
+           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 208, in standard_abstract_eval
+    out_shape, out_dtype, out_sharding = call_shape_dtype_sharding_rule(
+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        prim, shape_rule, dtype_rule, sharding_rule, ur_rule, False,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        *avals, **kwargs)
+        ^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 118, in call_shape_dtype_sharding_rule
+    out_shapes = shape_rule(*avals, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 8180, in _select_shape_rule
+    raise TypeError(msg.format(", ".join([str(c.shape) for c in cases])))
+TypeError: select cases must have the same shapes, got [(10,), ()].
+  ill_cond_gaussian_100d rep=0: ok=True wall=27.11s
+  ill_cond_gaussian_100d rep=1: ok=True wall=3.08s
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/lax_numpy.py", line 3429, in clip
+    arr = ufuncs.minimum(max, arr)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/ufunc_api.py", line 183, in __call__
+    return call(*args)
+jax._src.source_info_util.JaxStackTraceBeforeTransformation: TypeError: select cases must have the same shapes, got [(10,), ()].
+
+The preceding stack trace is the source of the JAX operation that, once transformed by JAX, triggered the following exception.
+
+--------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 338, in run_posterior_papers
+    draws_raw, lw_raw, _, _ = p01.run_auto_atlas(
+                              ~~~~~~~~~~~~~~~~~~^
+        lp_fn,
+        ^^^^^^
+    ...<5 lines>...
+        n_radial_pairs=2,
+        ^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 3479, in run_auto_atlas
+    atlas = plan_atlas(
+        log_prob_fn, mus, Ls, k_plan,
+        n_pilot_rays=n_pilot_rays, n_radial_pairs=n_radial_pairs,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1565, in plan_atlas
+    _, lw_curv, _, diag_curv = execute_frozen_atlas(
+                               ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+        ^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1718, in execute_frozen_atlas
+    return _execute_frozen_curved_atlas(
+        log_prob_fn,
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2488, in _execute_frozen_curved_atlas
+    thetas_all, lp_pou_all, lq_all = batch_fn(
+                                     ~~~~~~~~^
+        ray_keys,
+        ^^^^^^^^^
+    ...<17 lines>...
+        atlas.curved_c_max,
+        ^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2217, in _batch
+    return jax.vmap(
+           ~~~~~~~~~
+    ...<23 lines>...
+        )
+        ~
+    )(ray_keys, raw_zs, k_indices)
+    ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2218, in <lambda>
+    lambda rk, rz, ki: sample_and_logq_curved_ray(
+                       ~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        rk,
+        ^^^
+    ...<20 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2028, in sample_and_logq_curved_ray
+    s_loc, tau, eps, delta = fit_curved_ray_sas_t(
+                             ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<15 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1972, in fit_curved_ray_sas_t
+    s1, _ = _damped_halley_step(s0, max_step=3.0)
+            ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1962, in _damped_halley_step
+    h0, (h1, h2, h3, h4) = _scalar_jet4(h_ku, s_clamped)
+                           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 149, in _scalar_jet4
+    h0, (h1, h2, h3, h4) = jet(fn, (s_cur,), ((one, zero, zero, zero),))
+                           ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 164, in jet
+    out_primals, out_terms = jet_fun(jet_subtrace(f), order).call_wrapped(primals, series)
+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 153, in flatten_fun_output
+    ans = f(*args)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1953, in h_ku
+    theta, ld_psi = psi_forward(z, mu_k, Q_k, log_s_k, A_k, C_k, W_k, c_max=c_max)
+                    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1876, in psi_forward
+    log_scale = jnp.clip(log_s + alpha, -CURVED_LOG_SCALE_CLIP, CURVED_LOG_SCALE_CLIP)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 265, in cache_miss
+    executable, pgle_profiler, const_args) = _run_python_pjit(
+                                             ~~~~~~~~~~~~~~~~^
+        p, args_flat, fun, args, kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 144, in _run_python_pjit
+    out_flat = jit_p.bind(*args_flat, **p.params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 748, in _pjit_jet_rule
+    jaxpr_jet, out_tree_def = _jet_jaxpr(params['jaxpr'], order,
+                              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+                                         primals_and_series_avals, in_tree_def)
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 739, in _jet_jaxpr
+    jaxpr_jet, _, consts = pe.trace_to_jaxpr_dynamic(
+                           ~~~~~~~~~~~~~~~~~~~~~~~~~^
+        f_jet, primals_and_series_avals)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/profiler.py", line 420, in wrapper
+    return func(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2152, in trace_to_jaxpr_dynamic
+    ans = fun.call_wrapped(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 197, in traceable
+    primals_out, series_out = f(primals_in, series_in)
+                              ~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 349, in jaxpr_as_fun
+    return eval_jaxpr(closed_jaxpr, closed_jaxpr.consts, *args)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 814, in eval_jaxpr
+    ans = eqn.primitive.bind(*map(read, eqn.invars), **bind_params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 706, in _lax_min_taylor_rule
+    primal_out = lax.select(xgy, x, y)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 3137, in select
+    return select_n_p.bind(pred, on_false, on_true)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1747, in process_primitive
+    return self.default_process_primitive(
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        primitive, jaxpr_tracers, params, source_info)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1762, in default_process_primitive
+    out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
+                      ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1578, in _cached_abstract_eval
+    return primitive.abstract_eval(*avals, **params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 779, in abstract_eval_
+    return abstract_eval(*args, **kwargs), no_effects
+           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 208, in standard_abstract_eval
+    out_shape, out_dtype, out_sharding = call_shape_dtype_sharding_rule(
+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        prim, shape_rule, dtype_rule, sharding_rule, ur_rule, False,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        *avals, **kwargs)
+        ^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 118, in call_shape_dtype_sharding_rule
+    out_shapes = shape_rule(*avals, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 8180, in _select_shape_rule
+    raise TypeError(msg.format(", ".join([str(c.shape) for c in cases])))
+TypeError: select cases must have the same shapes, got [(10,), ()].
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/lax_numpy.py", line 3429, in clip
+    arr = ufuncs.minimum(max, arr)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/numpy/ufunc_api.py", line 183, in __call__
+    return call(*args)
+jax._src.source_info_util.JaxStackTraceBeforeTransformation: TypeError: select cases must have the same shapes, got [(10,), ()].
+
+The preceding stack trace is the source of the JAX operation that, once transformed by JAX, triggered the following exception.
+
+--------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 338, in run_posterior_papers
+    draws_raw, lw_raw, _, _ = p01.run_auto_atlas(
+                              ~~~~~~~~~~~~~~~~~~^
+        lp_fn,
+        ^^^^^^
+    ...<5 lines>...
+        n_radial_pairs=2,
+        ^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 3479, in run_auto_atlas
+    atlas = plan_atlas(
+        log_prob_fn, mus, Ls, k_plan,
+        n_pilot_rays=n_pilot_rays, n_radial_pairs=n_radial_pairs,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1565, in plan_atlas
+    _, lw_curv, _, diag_curv = execute_frozen_atlas(
+                               ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+        ^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1718, in execute_frozen_atlas
+    return _execute_frozen_curved_atlas(
+        log_prob_fn,
+    ...<5 lines>...
+        use_rqmc=use_rqmc,
+    )
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2488, in _execute_frozen_curved_atlas
+    thetas_all, lp_pou_all, lq_all = batch_fn(
+                                     ~~~~~~~~^
+        ray_keys,
+        ^^^^^^^^^
+    ...<17 lines>...
+        atlas.curved_c_max,
+        ^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2217, in _batch
+    return jax.vmap(
+           ~~~~~~~~~
+    ...<23 lines>...
+        )
+        ~
+    )(ray_keys, raw_zs, k_indices)
+    ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2218, in <lambda>
+    lambda rk, rz, ki: sample_and_logq_curved_ray(
+                       ~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        rk,
+        ^^^
+    ...<20 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 2028, in sample_and_logq_curved_ray
+    s_loc, tau, eps, delta = fit_curved_ray_sas_t(
+                             ~~~~~~~~~~~~~~~~~~~~^
+        log_prob_fn,
+        ^^^^^^^^^^^^
+    ...<15 lines>...
+        single_chart=single_chart,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1972, in fit_curved_ray_sas_t
+    s1, _ = _damped_halley_step(s0, max_step=3.0)
+            ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1962, in _damped_halley_step
+    h0, (h1, h2, h3, h4) = _scalar_jet4(h_ku, s_clamped)
+                           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 149, in _scalar_jet4
+    h0, (h1, h2, h3, h4) = jet(fn, (s_cur,), ((one, zero, zero, zero),))
+                           ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 164, in jet
+    out_primals, out_terms = jet_fun(jet_subtrace(f), order).call_wrapped(primals, series)
+                             ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 153, in flatten_fun_output
+    ans = f(*args)
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1953, in h_ku
+    theta, ld_psi = psi_forward(z, mu_k, Q_k, log_s_k, A_k, C_k, W_k, c_max=c_max)
+                    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/content/apin_work/papers/01-jet-sheaf-atlas/code/python/jet_sheaf_atlas.py", line 1876, in psi_forward
+    log_scale = jnp.clip(log_s + alpha, -CURVED_LOG_SCALE_CLIP, CURVED_LOG_SCALE_CLIP)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 265, in cache_miss
+    executable, pgle_profiler, const_args) = _run_python_pjit(
+                                             ~~~~~~~~~~~~~~~~^
+        p, args_flat, fun, args, kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 144, in _run_python_pjit
+    out_flat = jit_p.bind(*args_flat, **p.params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 748, in _pjit_jet_rule
+    jaxpr_jet, out_tree_def = _jet_jaxpr(params['jaxpr'], order,
+                              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+                                         primals_and_series_avals, in_tree_def)
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 739, in _jet_jaxpr
+    jaxpr_jet, _, consts = pe.trace_to_jaxpr_dynamic(
+                           ~~~~~~~~~~~~~~~~~~~~~~~~~^
+        f_jet, primals_and_series_avals)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/profiler.py", line 420, in wrapper
+    return func(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2152, in trace_to_jaxpr_dynamic
+    ans = fun.call_wrapped(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 197, in traceable
+    primals_out, series_out = f(primals_in, series_in)
+                              ~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 178, in jet_fun
+    out_primals, out_terms = f(tag, order, primals, series)
+                             ~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 189, in jet_subtrace
+    ans = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 349, in jaxpr_as_fun
+    return eval_jaxpr(closed_jaxpr, closed_jaxpr.consts, *args)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 814, in eval_jaxpr
+    ans = eqn.primitive.bind(*map(read, eqn.invars), **bind_params)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 263, in process_primitive
+    primal_out, terms_out = rule(primals_in, series_in, **params)
+                            ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/experimental/jet.py", line 706, in _lax_min_taylor_rule
+    primal_out = lax.select(xgy, x, y)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 3137, in select
+    return select_n_p.bind(pred, on_false, on_true)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 724, in bind
+    return self.bind_with_trace(prev_trace, args, avals, params)
+           ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 732, in bind_with_trace
+    return trace.process_primitive(self, args, params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1747, in process_primitive
+    return self.default_process_primitive(
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        primitive, jaxpr_tracers, params, source_info)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1762, in default_process_primitive
+    out_avals, effs = _cached_abstract_eval(primitive, *avals, **params)
+                      ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 1578, in _cached_abstract_eval
+    return primitive.abstract_eval(*avals, **params)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/core.py", line 779, in abstract_eval_
+    return abstract_eval(*args, **kwargs), no_effects
+           ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 208, in standard_abstract_eval
+    out_shape, out_dtype, out_sharding = call_shape_dtype_sharding_rule(
+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        prim, shape_rule, dtype_rule, sharding_rule, ur_rule, False,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        *avals, **kwargs)
+        ^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/utils.py", line 118, in call_shape_dtype_sharding_rule
+    out_shapes = shape_rule(*avals, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/lax/lax.py", line 8180, in _select_shape_rule
+    raise TypeError(msg.format(", ".join([str(c.shape) for c in cases])))
+TypeError: select cases must have the same shapes, got [(10,), ()].
+  => Paper 01 S_std=0.25 wall=11.9203s
+
+=== Paper 04: levy_curl_transport (posterior/cpu-1/frontier) ===
+  exact_bimodal_2d rep=0: ok=True wall=38.81s
+  exact_bimodal_2d rep=1: ok=True wall=0.90s
+  exact_multimodal_4d rep=0: ok=True wall=34.41s
+  exact_multimodal_4d rep=1: ok=True wall=0.99s
+  exact_student_t_4d rep=0: ok=True wall=25.07s
+  exact_student_t_4d rep=1: ok=True wall=1.12s
+  exact_funnel_10d rep=0: ok=True wall=40.06s
+  exact_funnel_10d rep=1: ok=True wall=1.41s
+  ill_cond_gaussian_100d rep=0: ok=True wall=46.71s
+  ill_cond_gaussian_100d rep=1: ok=True wall=7.65s
+  student_t_mix_10d rep=0: ok=True wall=32.17s
+  student_t_mix_10d rep=1: ok=True wall=1.31s
+  => Paper 04 S_std=0.0 wall=16.3575s
+
+=== Paper 07: compiler_reparam_hmc (posterior/cpu-1/frontier) ===
+  exact_bimodal_2d rep=0: ok=True wall=14.78s
+  exact_bimodal_2d rep=1: ok=True wall=15.35s
+  exact_multimodal_4d rep=0: ok=True wall=15.22s
+  exact_multimodal_4d rep=1: ok=True wall=12.43s
+  exact_student_t_4d rep=0: ok=True wall=11.11s
+  exact_student_t_4d rep=1: ok=True wall=13.01s
+  exact_funnel_10d rep=0: ok=True wall=23.13s
+  exact_funnel_10d rep=1: ok=True wall=19.57s
+  ill_cond_gaussian_100d rep=0: ok=True wall=12.94s
+  ill_cond_gaussian_100d rep=1: ok=True wall=13.41s
+  student_t_mix_10d rep=0: ok=True wall=15.03s
+  student_t_mix_10d rep=1: ok=True wall=13.59s
+  => Paper 07 S_std=0.111111 wall=14.1833s
+
+=== Paper 08: polished_blackbox_inla (posterior/cpu-1/core) ===
+  exact_corr_gauss_8d rep=0: ok=True wall=2.01s
+  exact_corr_gauss_8d rep=1: ok=True wall=1.34s
+  exact_blr_5d rep=0: ok=True wall=1.13s
+  exact_blr_5d rep=1: ok=True wall=0.77s
+  => Paper 08 S_std=0.75 wall=1.2347s
+
+=== Paper 10: coalescence_unbiased_hmc (posterior/cpu-N/core) ===
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 551, in run_posterior_papers
+    draws_j = jax.jit(jax.vmap(run_p10_chain))(jax.random.split(k_draw, n_chains_p10))
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/tmp/ipykernel_1769/369980861.py", line 543, in run_p10_chain
+    x0 = pilot.mu + pilot.L @ jax.random.normal(ki, (dim,), dtype=jnp.float64)
+         ^^^^^^^^
+AttributeError: 'PilotParams' object has no attribute 'mu'
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 551, in run_posterior_papers
+    draws_j = jax.jit(jax.vmap(run_p10_chain))(jax.random.split(k_draw, n_chains_p10))
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/tmp/ipykernel_1769/369980861.py", line 543, in run_p10_chain
+    x0 = pilot.mu + pilot.L @ jax.random.normal(ki, (dim,), dtype=jnp.float64)
+         ^^^^^^^^
+AttributeError: 'PilotParams' object has no attribute 'mu'
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 551, in run_posterior_papers
+    draws_j = jax.jit(jax.vmap(run_p10_chain))(jax.random.split(k_draw, n_chains_p10))
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/tmp/ipykernel_1769/369980861.py", line 543, in run_p10_chain
+    x0 = pilot.mu + pilot.L @ jax.random.normal(ki, (dim,), dtype=jnp.float64)
+         ^^^^^^^^
+AttributeError: 'PilotParams' object has no attribute 'mu'
+  => Paper 10 S_std=0.0 wall=Nones
+
+=== Paper 13: single_pass_genbayes (posterior/cpu-1/core) ===
+Traceback (most recent call last):
+  File "/tmp/ipykernel_1769/369980861.py", line 551, in run_posterior_papers
+    draws_j = jax.jit(jax.vmap(run_p10_chain))(jax.random.split(k_draw, n_chains_p10))
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 263, in cache_miss
+    p, args_flat = _infer_params(fun, jit_info, args, kwargs)
+                   ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 645, in _infer_params
+    p = _trace_for_jit(fun, ji, ctx_mesh, dbg_fn(), avals, args, kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/pjit.py", line 549, in _trace_for_jit
+    jaxpr, out_avals = pe.trace_to_jaxpr(fun, avals_ft, dbg)
+                       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/partial_eval.py", line 2093, in trace_to_jaxpr_nocache
+    ans_pytree = fun(*args, **kwargs)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/traceback_util.py", line 194, in reraise_with_filtered_traceback
+    return fun(*args, **kwargs)  # pyrefly: ignore[not-callable]
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/api.py", line 1239, in vmap_f
+    out_flat, inferred_out_axes = batching.batch(
+                                  ~~~~~~~~~~~~~~~
+    ...<2 lines>...
+        sum_match=sum_match
+        ~~~~~~~~~~~~~~~~~~~
+    ).call_wrapped(*args_flat)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/linear_util.py", line 212, in call_wrapped
+    return self.f_transformed(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 327, in _batch_outer
+    outs, out_dim_srcs, trace = f(tag, in_dims, *in_vals)
+                                ~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 346, in _batch_inner
+    outs = f(*in_tracers)
+  File "/usr/local/lib/python3.13/dist-packages/jax/_src/interpreters/batching.py", line 122, in flatten_fun_for_vmap
+    ans = f(*py_args, **py_kwargs)
+  File "/tmp/ipykernel_1769/369980861.py", line 543, in run_p10_chain
+    x0 = pilot.mu + pilot.L @ jax.random.normal(ki, (dim,), dtype=jnp.float64)
+         ^^^^^^^^
+AttributeError: 'PilotParams' object has no attribute 'mu'
+  exact_corr_gauss_8d rep=0: ok=True wall=16.14s
+  exact_corr_gauss_8d rep=1: ok=True wall=13.89s
+  exact_blr_5d rep=0: ok=True wall=14.29s
+  exact_blr_5d rep=1: ok=True wall=12.90s
+  => Paper 13 S_std=0.083333 wall=14.0916s
+
+=== Evidence Arena: baselines + Paper 05 + Paper 06 ===
+  evidence/laplace_evidence: S_std=0.6000 S_exp=0.8000 wall=0.0058s
+  evidence/defensive_is_bridge: S_std=0.8889 S_exp=0.9556 wall=0.0205s
+  evidence/tempered_smc: S_std=0.6667 S_exp=0.8667 wall=0.0699s
+  evidence/crown_os_star: S_std=0.0000 S_exp=0.0000 wall=Nones
+  evidence/fep_model_graph: S_std=0.0000 S_exp=0.0000 wall=Nones
+  evidence/neg_control_shifted: S_std=0.0000 S_exp=0.0000 wall=0.0019s
+
+=== Audit Arena: baseline + Paper 03 + Paper 14 ===
+---------------------------------------------------------------------------TypeError                                 Traceback (most recent call last)/tmp/ipykernel_1769/369980861.py in <cell line: 0>()
+   1105 
+   1106 if __name__ == "__main__":
+-> 1107     raise SystemExit(main())
+/tmp/ipykernel_1769/369980861.py in main()
+   1090     runs.extend(run_posterior_papers())
+   1091     runs.extend(run_evidence_papers())
+-> 1092     runs.extend(run_audit_papers())
+   1093     runs.extend(run_optimum_v2_and_paper09())
+   1094     runs.extend(run_pde_v2())
+/tmp/ipykernel_1769/369980861.py in run_audit_papers()
+    882 
+    883     targets = build_audit_targets()
+--> 884     cal_cands, _, _ = build_audit_dataset(
+    885         targets,
+    886         fault_families=CALIBRATION_FAULT_FAMILIES,
+TypeError: build_audit_dataset() got an unexpected keyword argument 'n_clean_per_target'

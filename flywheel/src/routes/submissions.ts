@@ -511,7 +511,8 @@ export const opProgression: Op = async ({ env }, args) => {
       .bind(arena, profile, suite),
     env.DB
       .prepare(
-        `SELECT id, method, method_family, role, author, author_tier, agent_model, decision, state,
+        `SELECT id, method, method_family, role, access_contract, timing_mode, precision, language,
+                author, author_tier, agent_model, decision, state,
                 primary_score, claimed_primary_score, s_exploratory, s_standard, s_precision,
                 wall_s_median, frontier_step, delta_summary, method_summary, created_at
          FROM submissions
@@ -544,6 +545,10 @@ export const opProgression: Op = async ({ env }, args) => {
       method: String(r.method),
       method_family: String(r.method_family),
       role: String(r.role),
+      access_contract: (r.access_contract as string | null) ?? null,
+      timing_mode: (r.timing_mode as string | null) ?? null,
+      precision: (r.precision as string | null) ?? null,
+      language: (r.language as string | null) ?? null,
       author: String(r.author),
       author_tier: String(r.author_tier),
       agent_model: (r.agent_model as string | null) ?? null,
@@ -890,11 +895,12 @@ export const opPostSubmission: Op = async (ctx, args) => {
   if (!hardwareProfile || !PROFILE_SET.has(hardwareProfile)) {
     return out(400, { error: "invalid_hardware_profile", allowed: [...HARDWARE_PROFILES] });
   }
-  if (!isCompatibleContract(arena, outputContract, workload)) {
+  if (!isCompatibleContract(arena, outputContract, workload, accessContract)) {
     return out(400, {
       error: "incompatible_contract",
       arena,
       output_contract: outputContract,
+      access_contract: accessContract,
       workload,
     });
   }

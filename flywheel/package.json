@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Self-hosted Cloudflare Workers + D1 apin v3 research DAG, universal arena leaderboards, verification queue, and MCP server.",
   "scripts": {
-    "test": "node --test tests/core.test.mjs tests/submissions.test.mjs tests/verify_and_insights.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/submissions.test.mjs tests/verify_and_insights.test.mjs tests/model_bench.test.mjs",
     "test:scale": "node --test tests/scale.test.mjs",
     "typecheck": "tsc --noEmit",
     "dev": "wrangler dev",

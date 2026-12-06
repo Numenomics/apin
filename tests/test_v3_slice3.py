@@ -43,13 +43,13 @@ from apin_eval.evidence import (
     run_evidence_method,
     score_evidence_benchmark,
 )
-from apin_eval.repeated import (
+from apin_eval.sbi import (
     AmortizedNPESolver,
     GenerativeFamily,
     PerDatasetSolver,
     PriorOnlyNegativeControl,
     evaluate_repeated_family,
-    format_repeated_report,
+    format_sbi_report,
     make_amortized_gaussian_linear_family,
     make_sbi_ar1_trajectory_family,
     make_sbi_nonlinear_summary_family,
@@ -263,7 +263,7 @@ def test_repeated_amortized_and_sbi_beats_prior_only_and_tracks_provenance() -> 
         assert by_id["per_dataset_solver"].total_wall_by_k[1000] is not None
         assert by_id["amortized_npe"].total_wall_by_k[1000] < by_id["per_dataset_solver"].total_wall_by_k[1000]
 
-        md = format_repeated_report(report)
+        md = format_sbi_report(report)
         assert "Energy Score" in md
         assert "[Diag] Cov50 / Cov90" in md
 

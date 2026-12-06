@@ -120,7 +120,7 @@ def check_v3_release_parity() -> list[str]:
     cfg_src = cfg_path.read_text(encoding="utf-8")
     if f'V3_RELEASE_ID = "{release_id}"' not in cfg_src:
         problems.append(f'flywheel/src/config.ts V3_RELEASE_ID does not match v3_baseline.json ("{release_id}")')
-    for arena in ("posterior", "evidence", "repeated", "audit", "optimum", "pde"):
+    for arena in ("posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"):
         if f'"{arena}"' not in cfg_src:
             problems.append(f'flywheel/src/config.ts missing arena "{arena}"')
     return problems

@@ -1,0 +1,1454 @@
+{
+  "schema_version": "v3.3-colab-cpu-numenomics-rust",
+  "generated_at": "2026-12-06T15:55:33Z",
+  "total_script_s": 992.8,
+  "cpu": {
+    "machine": "x86_64",
+    "processor": "x86_64",
+    "cpu_count": 2,
+    "python": "3.13.18"
+  },
+  "build": {
+    "numenomics_commit": "25a97641dbbe3826e677f03f380d088729199629",
+    "clone_s": 3.432,
+    "ffi_build_s": 212.293,
+    "driver_build_s": 33.593,
+    "total_compile_s": 245.886,
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo_version": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "installed_now": true,
+    "toolchain_install_s": 20.642
+  },
+  "runs": [
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_nuts_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_nuts_rust",
+      "method_family": "numenomics_nuts_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.833333,
+      "s_standard": 0.611111,
+      "s_precision": 0.0,
+      "primary_score": 0.611111,
+      "wall_s_median": 1.14068,
+      "state": "verified",
+      "method_summary": "Numenomics Rust multinomial NUTS (4 chains x 400+400) via libnumenomics_ffi.so ctypes C-ABI blackbox callbacks directly into apin_eval targets.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.5,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 0.833333
+          },
+          "Standard": {
+            "b_fast": 0.5,
+            "b_std": 0.666667,
+            "b_high": 0.666667,
+            "weighted_avg": 0.611111
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 1.78623,
+            "mean_err": 0.1157,
+            "spread_err": 0.0407,
+            "tail_err": 0.0164,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0383
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.70639,
+            "mean_err": 0.0585,
+            "spread_err": 0.0385,
+            "tail_err": 0.0111,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0263
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "ffi_ctypes_callback",
+        "ffi_build_s": 212.293
+      },
+      "created_at": "2026-12-06T15:44:32Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_nuts_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_nuts_rust",
+      "method_family": "numenomics_nuts_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.111111,
+      "s_standard": 0.055556,
+      "s_precision": 0.0,
+      "primary_score": 0.055556,
+      "wall_s_median": 3.87451,
+      "state": "verified",
+      "method_summary": "Numenomics Rust multinomial NUTS (4 chains x 400+400) via libnumenomics_ffi.so ctypes C-ABI blackbox callbacks directly into apin_eval targets.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.055556,
+            "b_std": 0.111111,
+            "b_high": 0.166667,
+            "weighted_avg": 0.111111
+          },
+          "Standard": {
+            "b_fast": 0.055556,
+            "b_std": 0.055556,
+            "b_high": 0.055556,
+            "weighted_avg": 0.055556
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 2.6333,
+            "mean_err": 0.4929,
+            "spread_err": 0.1396,
+            "tail_err": 0.0587,
+            "query_err": 0.25,
+            "asinh_mmd": 0.2764
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 3.36659,
+            "mean_err": 0.4242,
+            "spread_err": 0.6172,
+            "tail_err": 0.193,
+            "query_err": 0.2,
+            "asinh_mmd": 0.17
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.85375,
+            "mean_err": 0.0142,
+            "spread_err": 0.1567,
+            "tail_err": 0.0192,
+            "query_err": 0.0175,
+            "asinh_mmd": 0.0423
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 3.94411,
+            "mean_err": 0.2354,
+            "spread_err": 0.3917,
+            "tail_err": 0.1244,
+            "query_err": 0.3327,
+            "asinh_mmd": 0.0774
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 36.62011,
+            "mean_err": 0.0636,
+            "spread_err": 0.0665,
+            "tail_err": 0.0223,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0423
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 7.12439,
+            "mean_err": 0.1395,
+            "spread_err": 0.1649,
+            "tail_err": 0.0157,
+            "query_err": 0.0969,
+            "asinh_mmd": 0.0628
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "ffi_ctypes_callback",
+        "ffi_build_s": 212.293
+      },
+      "created_at": "2026-12-06T15:47:29Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_nuts_native_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_nuts_native_rust",
+      "method_family": "numenomics_nuts_native_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 1.0,
+      "s_standard": 0.833333,
+      "s_precision": 0.0,
+      "primary_score": 0.833333,
+      "wall_s_median": 0.03805,
+      "state": "verified",
+      "method_summary": "Numenomics compiled Rust multinomial NUTS (4 chains x 400+400, single-thread native Rust).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 0.833333,
+            "b_std": 0.833333,
+            "b_high": 0.833333,
+            "weighted_avg": 0.833333
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.05558,
+            "mean_err": 0.0605,
+            "spread_err": 0.0555,
+            "tail_err": 0.0194,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0433
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.02672,
+            "mean_err": 0.075,
+            "spread_err": 0.0261,
+            "tail_err": 0.012,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0305
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03805,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "max_rhat": 1.0061655069278854,
+            "min_ess_bulk": 319.5096655097149,
+            "n_divergent": 0
+          },
+          "exact_blr_5d": {
+            "max_rhat": 1.0036141598681632,
+            "min_ess_bulk": 1105.8007418483858,
+            "n_divergent": 0
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:47:31Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_nuts_native_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_nuts_native_rust",
+      "method_family": "numenomics_nuts_native_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.444444,
+      "s_standard": 0.166667,
+      "s_precision": 0.0,
+      "primary_score": 0.166667,
+      "wall_s_median": 0.03673,
+      "state": "verified",
+      "method_summary": "Numenomics compiled Rust multinomial NUTS (4 chains x 400+400, single-thread native Rust).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.388889,
+            "b_std": 0.388889,
+            "b_high": 0.555556,
+            "weighted_avg": 0.444444
+          },
+          "Standard": {
+            "b_fast": 0.111111,
+            "b_std": 0.111111,
+            "b_high": 0.277778,
+            "weighted_avg": 0.166667
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 0.02858,
+            "mean_err": 0.4865,
+            "spread_err": 0.1377,
+            "tail_err": 0.045,
+            "query_err": 0.25,
+            "asinh_mmd": 0.275
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.02284,
+            "mean_err": 0.4397,
+            "spread_err": 0.7295,
+            "tail_err": 0.1929,
+            "query_err": 0.3,
+            "asinh_mmd": 0.2139
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.03152,
+            "mean_err": 0.0249,
+            "spread_err": 0.1295,
+            "tail_err": 0.0148,
+            "query_err": 0.0156,
+            "asinh_mmd": 0.0289
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.07501,
+            "mean_err": 0.4484,
+            "spread_err": 0.7881,
+            "tail_err": 0.2383,
+            "query_err": null,
+            "asinh_mmd": 0.1443
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 14.23042,
+            "mean_err": 0.057,
+            "spread_err": 0.0486,
+            "tail_err": 0.0194,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0427
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.04495,
+            "mean_err": 0.1163,
+            "spread_err": 0.1325,
+            "tail_err": 0.0192,
+            "query_err": 0.0563,
+            "asinh_mmd": 0.0469
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03673,
+        "sample_diagnostics": {
+          "exact_bimodal_2d": {
+            "max_rhat": 1.5338248101527197,
+            "min_ess_bulk": 7.194922908159679,
+            "n_divergent": 0
+          },
+          "exact_multimodal_4d": {
+            "max_rhat": 1.52778259470222,
+            "min_ess_bulk": 7.1938128308384535,
+            "n_divergent": 0
+          },
+          "exact_student_t_4d": {
+            "max_rhat": 1.0039036991470982,
+            "min_ess_bulk": 958.7574677309171,
+            "n_divergent": 0
+          },
+          "exact_funnel_10d": {
+            "max_rhat": 1.1126165773586134,
+            "min_ess_bulk": 30.753415200740978,
+            "n_divergent": 0
+          },
+          "ill_cond_gaussian_100d": {
+            "max_rhat": 1.0066821949799656,
+            "min_ess_bulk": 757.1579805697926,
+            "n_divergent": 0
+          },
+          "student_t_mix_10d": {
+            "max_rhat": 1.0471258244690258,
+            "min_ess_bulk": 68.3876159096725,
+            "n_divergent": 0
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:24Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:numenomics_nuts_native_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "numenomics_nuts_native_rust",
+      "method_family": "numenomics_nuts_native_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 1.0,
+      "s_standard": 0.833333,
+      "s_precision": 0.0,
+      "primary_score": 0.833333,
+      "wall_s_median": 0.03984,
+      "state": "verified",
+      "method_summary": "Numenomics compiled Rust multinomial NUTS (4 chains x 400+400, parallel rayon native Rust).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 0.833333,
+            "b_std": 0.833333,
+            "b_high": 0.833333,
+            "weighted_avg": 0.833333
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.05243,
+            "mean_err": 0.0605,
+            "spread_err": 0.0555,
+            "tail_err": 0.0194,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0433
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.02563,
+            "mean_err": 0.075,
+            "spread_err": 0.0261,
+            "tail_err": 0.012,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0305
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03984,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "max_rhat": 1.0061655069278854,
+            "min_ess_bulk": 319.5096655097149,
+            "n_divergent": 0
+          },
+          "exact_blr_5d": {
+            "max_rhat": 1.0036141598681632,
+            "min_ess_bulk": 1105.8007418483858,
+            "n_divergent": 0
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:26Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_jet_sheaf_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_jet_sheaf_rust",
+      "method_family": "numenomics_jet_sheaf_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.222222,
+      "s_standard": 0.222222,
+      "s_precision": 0.133333,
+      "primary_score": 0.222222,
+      "wall_s_median": 0.0098,
+      "state": "verified",
+      "method_summary": "Paper 01 (Rust): Jet-Sheaf Atlas (multi-start blackbox charts + FD 4th-order radial Taylor collapse + HzPsis).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.222222,
+            "b_std": 0.222222,
+            "b_high": 0.222222,
+            "weighted_avg": 0.222222
+          },
+          "Standard": {
+            "b_fast": 0.222222,
+            "b_std": 0.222222,
+            "b_high": 0.222222,
+            "weighted_avg": 0.222222
+          },
+          "Precision": {
+            "b_fast": 0.133333,
+            "b_std": 0.133333,
+            "b_high": 0.133333,
+            "weighted_avg": 0.133333
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 0.01291,
+            "mean_err": 0.0219,
+            "spread_err": 0.006,
+            "tail_err": 0.0099,
+            "query_err": 0.0092,
+            "asinh_mmd": 0.0203
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.0147,
+            "mean_err": 0.4506,
+            "spread_err": 0.6948,
+            "tail_err": 0.1894,
+            "query_err": 0.2,
+            "asinh_mmd": 0.1702
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.00307,
+            "mean_err": 0.0322,
+            "spread_err": 0.2214,
+            "tail_err": 0.0774,
+            "query_err": 0.05,
+            "asinh_mmd": 0.1017
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.0035,
+            "mean_err": 13.3779,
+            "spread_err": null,
+            "tail_err": 0.95,
+            "query_err": 49.3009,
+            "asinh_mmd": 0.6024
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 0.18216,
+            "mean_err": 0.6547,
+            "spread_err": 5.4819,
+            "tail_err": 0.6546,
+            "query_err": 0.0,
+            "asinh_mmd": 0.4229
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.00802,
+            "mean_err": 0.313,
+            "spread_err": 0.85,
+            "tail_err": 0.1378,
+            "query_err": 0.1058,
+            "asinh_mmd": 0.1617
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.0098,
+        "sample_diagnostics": {
+          "exact_bimodal_2d": {
+            "ess_is": 1475.1613614620435,
+            "n_charts": 3,
+            "tail_index": "Finite(-1.4848971743152346)"
+          },
+          "exact_multimodal_4d": {
+            "ess_is": 1486.2770886024964,
+            "n_charts": 2,
+            "tail_index": "Finite(-1.3367468865465701)"
+          },
+          "exact_student_t_4d": {
+            "ess_is": 54.06906983755044,
+            "n_charts": 1,
+            "tail_index": "Finite(0.6727662853193309)"
+          },
+          "exact_funnel_10d": {
+            "ess_is": 1.0,
+            "n_charts": 1,
+            "tail_index": "Finite(0.04595260666028707)"
+          },
+          "ill_cond_gaussian_100d": {
+            "ess_is": 1.0013537222168796,
+            "n_charts": 2,
+            "tail_index": "Finite(4.535423505017572)"
+          },
+          "student_t_mix_10d": {
+            "ess_is": 22.62246692726917,
+            "n_charts": 3,
+            "tail_index": "Finite(1.1768427657078409)"
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:34Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_jet_sheaf_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_jet_sheaf_rust",
+      "method_family": "numenomics_jet_sheaf_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 0.166667,
+      "primary_score": 1.0,
+      "wall_s_median": 0.0059,
+      "state": "verified",
+      "method_summary": "Paper 01 (Rust): Jet-Sheaf Atlas (multi-start blackbox charts + FD 4th-order radial Taylor collapse + HzPsis).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.00726,
+            "mean_err": 0.0339,
+            "spread_err": 0.04,
+            "tail_err": 0.0116,
+            "query_err": 0.0,
+            "asinh_mmd": 0.025
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.00465,
+            "mean_err": 0.0398,
+            "spread_err": 0.0319,
+            "tail_err": 0.0103,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0298
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.0059,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "ess_is": 1359.0043995027308,
+            "n_charts": 4,
+            "tail_index": "Finite(0.10414775388529728)"
+          },
+          "exact_blr_5d": {
+            "ess_is": 1477.9514111867168,
+            "n_charts": 1,
+            "tail_index": "Finite(-1.622350600084666)"
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:35Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_levy_curl_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_levy_curl_rust",
+      "method_family": "numenomics_levy_curl_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.02134,
+      "state": "verified",
+      "method_summary": "Paper 04 (Rust): Levy-Curl Transport (Pilot -> Frozen Plan -> Production antithetic stable bridges + curl gauge).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "3/3",
+            "wall_s": 0.02265,
+            "mean_err": 0.9257,
+            "spread_err": 1.2731,
+            "tail_err": 0.4556,
+            "query_err": 0.465,
+            "asinh_mmd": 0.5421
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.0208,
+            "mean_err": 0.8795,
+            "spread_err": 1.0673,
+            "tail_err": 0.5053,
+            "query_err": 0.365,
+            "asinh_mmd": 0.3647
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.00848,
+            "mean_err": 0.0361,
+            "spread_err": 0.2486,
+            "tail_err": 0.0691,
+            "query_err": 0.0413,
+            "asinh_mmd": 0.0903
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.01196,
+            "mean_err": 0.2575,
+            "spread_err": 1.8186,
+            "tail_err": 0.3368,
+            "query_err": null,
+            "asinh_mmd": 0.2232
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 0.63558,
+            "mean_err": 1.1582,
+            "spread_err": null,
+            "tail_err": 0.8266,
+            "query_err": 0.0,
+            "asinh_mmd": 0.5119
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.02163,
+            "mean_err": 0.7523,
+            "spread_err": 0.816,
+            "tail_err": 0.3429,
+            "query_err": 0.4325,
+            "asinh_mmd": 0.339
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.02134,
+        "sample_diagnostics": {
+          "exact_bimodal_2d": {
+            "ess_is": 23.305774066278417,
+            "tail_index": "Finite(0.8077688985138736)"
+          },
+          "exact_multimodal_4d": {
+            "ess_is": 104.96496540538593,
+            "tail_index": "Finite(0.09249452946943999)"
+          },
+          "exact_student_t_4d": {
+            "ess_is": 337.9198178334135,
+            "tail_index": "Finite(0.1168056059290222)"
+          },
+          "exact_funnel_10d": {
+            "ess_is": 7.725060880984183,
+            "tail_index": "Finite(3.250419447593505)"
+          },
+          "ill_cond_gaussian_100d": {
+            "ess_is": 1.0,
+            "tail_index": "Finite(55.27439100587109)"
+          },
+          "student_t_mix_10d": {
+            "ess_is": 3.7270805603328734,
+            "tail_index": "Finite(0.8421858397074248)"
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:40Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_levy_curl_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_levy_curl_rust",
+      "method_family": "numenomics_levy_curl_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.01737,
+      "state": "verified",
+      "method_summary": "Paper 04 (Rust): Levy-Curl Transport (Pilot -> Frozen Plan -> Production antithetic stable bridges + curl gauge).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.02074,
+            "mean_err": 0.6496,
+            "spread_err": 0.6115,
+            "tail_err": 0.3283,
+            "query_err": 0.0,
+            "asinh_mmd": 0.293
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.00969,
+            "mean_err": 1.0723,
+            "spread_err": 0.5766,
+            "tail_err": 0.6156,
+            "query_err": 0.0,
+            "asinh_mmd": 0.4809
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.01737,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "ess_is": 4.227070573477631,
+            "tail_index": "Finite(2.2998292530407816)"
+          },
+          "exact_blr_5d": {
+            "ess_is": 5.225277880043382,
+            "tail_index": "Finite(5.917129451212929)"
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:41Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_polished_inla_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_polished_inla_rust",
+      "method_family": "numenomics_polished_inla_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 0.0,
+      "primary_score": 1.0,
+      "wall_s_median": 0.00456,
+      "state": "verified",
+      "method_summary": "Paper 08 (Rust): Polished Black-Box INLA (faer Cholesky Schur marginalization + defensive Student-t + HzPsis IMH polish).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.00437,
+            "mean_err": 0.0508,
+            "spread_err": 0.0435,
+            "tail_err": 0.0155,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0341
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.00474,
+            "mean_err": 0.0677,
+            "spread_err": 0.0353,
+            "tail_err": 0.0109,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0254
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.00456,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "ess_is": 886.9114994060488,
+            "tail_index": "Finite(-0.046785660794311866)"
+          },
+          "exact_blr_5d": {
+            "ess_is": 1035.5881455330266,
+            "tail_index": "Finite(-0.7326285942139081)"
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:42Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:frontier:numenomics_polished_inla_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "method": "numenomics_polished_inla_rust",
+      "method_family": "numenomics_polished_inla_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.0,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.00544,
+      "state": "verified",
+      "method_summary": "Paper 08 (Rust): Polished Black-Box INLA (faer Cholesky Schur marginalization + defensive Student-t + HzPsis IMH polish).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_bimodal_2d",
+            "ok": "0/3",
+            "wall_s": 4e-05,
+            "mean_err": null,
+            "spread_err": null,
+            "tail_err": null,
+            "query_err": null,
+            "asinh_mmd": null
+          },
+          {
+            "case": "exact_multimodal_4d",
+            "ok": "3/3",
+            "wall_s": 0.00446,
+            "mean_err": 0.9802,
+            "spread_err": 1.3028,
+            "tail_err": 0.5272,
+            "query_err": 0.55,
+            "asinh_mmd": 0.3602
+          },
+          {
+            "case": "exact_student_t_4d",
+            "ok": "3/3",
+            "wall_s": 0.00341,
+            "mean_err": 0.0727,
+            "spread_err": 0.5713,
+            "tail_err": 0.1389,
+            "query_err": 0.05,
+            "asinh_mmd": 0.1373
+          },
+          {
+            "case": "exact_funnel_10d",
+            "ok": "3/3",
+            "wall_s": 0.00737,
+            "mean_err": 11.9327,
+            "spread_err": 22.6723,
+            "tail_err": 0.95,
+            "query_err": 16.8915,
+            "asinh_mmd": 0.5878
+          },
+          {
+            "case": "ill_cond_gaussian_100d",
+            "ok": "3/3",
+            "wall_s": 0.10315,
+            "mean_err": 1.2927,
+            "spread_err": 0.5601,
+            "tail_err": 0.2922,
+            "query_err": 0.0,
+            "asinh_mmd": 0.2995
+          },
+          {
+            "case": "student_t_mix_10d",
+            "ok": "3/3",
+            "wall_s": 0.00391,
+            "mean_err": 0.8898,
+            "spread_err": 1.1588,
+            "tail_err": 0.5516,
+            "query_err": 0.55,
+            "asinh_mmd": 0.2781
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.00544,
+        "sample_diagnostics": {
+          "exact_multimodal_4d": {
+            "ess_is": 1061.4690855100125,
+            "tail_index": "Finite(-0.7260893288551095)"
+          },
+          "exact_student_t_4d": {
+            "ess_is": 190.55257944208645,
+            "tail_index": "Finite(0.6239748104011247)"
+          },
+          "exact_funnel_10d": {
+            "ess_is": 1.263418066930969,
+            "tail_index": "Finite(2.375270029711587)"
+          },
+          "ill_cond_gaussian_100d": {
+            "ess_is": 13.611483308474849,
+            "tail_index": "Finite(1.0127822552956274)"
+          },
+          "student_t_mix_10d": {
+            "ess_is": 3.666472301338575,
+            "tail_index": "Finite(0.6998758921580267)"
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:48:48Z"
+    },
+    {
+      "id": "snap:posterior:cpu-N:core:numenomics_coalescence_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-N",
+      "suite": "core",
+      "method": "numenomics_coalescence_rust",
+      "method_family": "numenomics_coalescence_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.166667,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.0296,
+      "state": "verified",
+      "method_summary": "Paper 10 (Rust): Coalescence Unbiased HMC (64 parallel rayon L-lag coupled HMC + two-scale reflection-maximal MALA chains).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.01478,
+            "mean_err": 0.1955,
+            "spread_err": 0.0945,
+            "tail_err": 0.0521,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0705
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.04195,
+            "mean_err": 7.0425,
+            "spread_err": 2.2598,
+            "tail_err": 0.05,
+            "query_err": 0.0,
+            "asinh_mmd": 0.5945
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.0296,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "coalescence_rate": 0.984375,
+            "median_tau": 67,
+            "n_replicates": 64
+          },
+          "exact_blr_5d": {
+            "coalescence_rate": 0.0,
+            "median_tau": null,
+            "n_replicates": 64
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:52:08Z"
+    },
+    {
+      "id": "snap:posterior:cpu-1:core:numenomics_coalescence_rust",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "single",
+      "hardware_profile": "cpu-1",
+      "suite": "core",
+      "method": "numenomics_coalescence_rust",
+      "method_family": "numenomics_coalescence_rust",
+      "role": "contender",
+      "language": "Rust",
+      "timing_mode": "warm",
+      "s_exploratory": 0.166667,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "primary_score": 0.0,
+      "wall_s_median": 0.03245,
+      "state": "verified",
+      "method_summary": "Paper 10 (Rust): Coalescence Unbiased HMC (64 single-thread L-lag coupled HMC + two-scale reflection-maximal MALA chains).",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 1.0,
+          "b_std": 5.0,
+          "b_high": 15.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.166667,
+            "b_std": 0.166667,
+            "b_high": 0.166667,
+            "weighted_avg": 0.166667
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "exact_corr_gauss_8d",
+            "ok": "3/3",
+            "wall_s": 0.0157,
+            "mean_err": 0.1955,
+            "spread_err": 0.0945,
+            "tail_err": 0.0521,
+            "query_err": 0.0,
+            "asinh_mmd": 0.0705
+          },
+          {
+            "case": "exact_blr_5d",
+            "ok": "3/3",
+            "wall_s": 0.04533,
+            "mean_err": 7.0425,
+            "spread_err": 2.2598,
+            "tail_err": 0.05,
+            "query_err": 0.0,
+            "asinh_mmd": 0.5945
+          }
+        ],
+        "cpu": {
+          "machine": "x86_64",
+          "processor": "x86_64",
+          "cpu_count": 2,
+          "python": "3.13.18"
+        },
+        "execution_mode": "native_compiled_rust",
+        "driver_build_s": 33.593,
+        "rust_wall_s_median": 0.03245,
+        "sample_diagnostics": {
+          "exact_corr_gauss_8d": {
+            "coalescence_rate": 0.984375,
+            "median_tau": 67,
+            "n_replicates": 64
+          },
+          "exact_blr_5d": {
+            "coalescence_rate": 0.0,
+            "median_tau": null,
+            "n_replicates": 64
+          }
+        }
+      },
+      "created_at": "2026-12-06T15:55:33Z"
+    }
+  ]
+}

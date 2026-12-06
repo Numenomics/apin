@@ -55,9 +55,13 @@ def test_task_contracts_and_views():
     c_ev = TaskContract("evidence", "blackbox", WorkloadSpec.single())
     assert c_ev.leaderboard_view == "evidence"
 
-    c_rep = TaskContract("distribution", "simulator", WorkloadSpec.repeated(100))
-    assert c_rep.leaderboard_view == "repeated"
-    assert c_rep.workload.label == "repeated(100)"
+    c_sbi = TaskContract("distribution", "simulator", WorkloadSpec.repeated(100))
+    assert c_sbi.leaderboard_view == "sbi"
+    assert c_sbi.workload.label == "repeated(100)"
+
+    c_amort = TaskContract("distribution", "blackbox", WorkloadSpec.repeated(100))
+    assert c_amort.leaderboard_view == "amortized"
+    assert c_amort.workload.label == "repeated(100)"
 
     c_aud = TaskContract("audit", "blackbox", WorkloadSpec.single())
     assert c_aud.leaderboard_view == "audit"

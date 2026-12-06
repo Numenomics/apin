@@ -19,15 +19,15 @@ function seedMany(sqlite, count) {
   for (let i = 0; i < count; i += 1) {
     const arena = ARENAS[i % ARENAS.length];
     const profile = HARDWARE_PROFILES[i % HARDWARE_PROFILES.length];
-    const suite = arena === "repeated" ? "amortized" : "frontier";
+    const suite = arena === "amortized" || arena === "sbi" ? "core" : "frontier";
     const output =
-      arena === "posterior" || arena === "repeated"
+      arena === "posterior" || arena === "amortized" || arena === "sbi"
         ? "distribution"
         : arena === "pde"
           ? "pde_solution"
           : arena;
-    const workload = arena === "repeated" ? "repeated(1000)" : "single";
-    const score = arena === "repeated" ? Number((1.0 - (i % 50) * 0.015).toFixed(4)) : Number(((i % 100) / 100).toFixed(3));
+    const workload = arena === "amortized" || arena === "sbi" ? "repeated(1000)" : "single";
+    const score = arena === "amortized" || arena === "sbi" ? Number((1.0 - (i % 50) * 0.015).toFixed(4)) : Number(((i % 100) / 100).toFixed(3));
     const ts = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
     stmt.run(
       `scale:${i}`,
@@ -44,9 +44,9 @@ function seedMany(sqlite, count) {
       `author_${i % 40}`,
       score,
       score,
-      arena === "repeated" ? null : score,
-      arena === "repeated" ? null : score,
-      arena === "repeated" ? null : score * 0.5,
+      arena === "amortized" || arena === "sbi" ? null : score,
+      arena === "amortized" || arena === "sbi" ? null : score,
+      arena === "amortized" || arena === "sbi" ? null : score * 0.5,
       0.01 + (i % 50) * 0.005,
       ts,
       i % 100 === 0 ? 1 : 0,

@@ -33,7 +33,7 @@ class Access(StrEnum):
 OutputContract = Literal["distribution", "queries", "evidence", "audit", "optimum", "pde_solution"]
 AccessContract = Literal["blackbox", "whitebox", "simulator", "multifidelity"]
 WorkloadKind = Literal["single", "repeated"]
-LeaderboardView = Literal["posterior", "evidence", "repeated", "audit", "optimum", "pde"]
+LeaderboardView = Literal["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"]
 RunStatus = Literal["ok", "timeout", "crash", "oom", "invalid"]
 
 VALID_OUTPUTS: tuple[OutputContract, ...] = (
@@ -107,7 +107,11 @@ class TaskContract:
         if self.output == "pde_solution":
             return "pde"
         if self.workload.kind == "repeated":
-            return "repeated"
+            if self.access == "simulator":
+                return "sbi"
+            return "amortized"
+        if self.access == "simulator":
+            return "sbi"
         return "posterior"
 
     @property

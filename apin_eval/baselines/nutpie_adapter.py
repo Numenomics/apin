@@ -1,0 +1,382 @@
+"""Protocol-tagged `nutpie` peer baseline adapter (blackbox callback + whitebox BridgeStan).
+
+Supports two explicitly separated access contracts:
+- `access_contract="blackbox"`: wraps a `log_density_gradient(theta)` callback via
+  `nutpie.CompiledModel` / `nutpie.sample` (exact-truth / brokered targets).
+- `access_contract="whitebox"`: compiles a Stan model via BridgeStan (`nutpie.from_stan_model`).
+
+Supports `cpu-1` (`cores=1`) and `cpu-N` (`cores=cpu_cores_pinned`), plus `cold` and `warm`
+timing policies with accurate `BaselineProtocolMetadata`.
+"""
+
+from __future__ import annotations
+
+import importlib
+import inspect
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+from ..contracts import AccessContract, RunSubmission
+from . import BaselineProtocolMetadata, TimingPolicy
+
+
+class NutpieUnavailableError(RuntimeError):
+    """Raised when `nutpie` is not installed in the current Python environment."""
+
+
+def is_nutpie_available() -> bool:
+    try:
+        importlib.import_module("nutpie")
+        return True
+    except ImportError:
+        return False
+
+
+def _import_nutpie() -> Any:
+    try:
+        return importlib.import_module("nutpie")
+    except ImportError as exc:
+        raise NutpieUnavailableError(
+            "optional peer baseline `nutpie` is not installed; run with `uv run --with nutpie ...`"
+        ) from exc
+
+
+@dataclass(frozen=True)
+class NutpieRunMetrics:
+    """Timing, diagnostic, and protocol metadata for one `nutpie` NUTS run."""
+
+    case_id: str
+    compile_seconds: float
+    sample_seconds: float
+    total_seconds: float
+    n_chains: int
+    n_draws: int
+    divergences: int
+    protocol: BaselineProtocolMetadata
+
+
+def _extract_draws_from_trace(trace: Any, dim: int, param_names: Sequence[str] | None = None) -> np.ndarray:
+    """Extract `(n_total, dim)` float64 draws from a nutpie InferenceData or ndarray."""
+    if isinstance(trace, np.ndarray):
+        arr = np.asarray(trace, dtype=np.float64)
+        return arr.reshape(-1, dim)
+    post = getattr(trace, "posterior", None)
+    if post is None:
+        raise ValueError("nutpie trace missing `posterior` group")
+    if param_names is not None:
+        cols = [np.asarray(post[name].values, dtype=np.float64).reshape(-1) for name in param_names]
+        return np.column_stack(cols)
+    if "x" in post:
+        arr = np.asarray(post["x"].values, dtype=np.float64)
+        return arr.reshape(-1, dim)
+    # Concatenate all posterior data_vars
+    parts = [np.asarray(post[k].values, dtype=np.float64).reshape(-1, 1) if post[k].ndim <= 2 else np.asarray(post[k].values, dtype=np.float64).reshape(-1, int(np.prod(post[k].shape[2:]))) for k in post.data_vars]
+    return np.hstack(parts)
+
+
+def _compile_nutpie_pyfunc(
+    nutpie: Any,
+    *,
+    dim: int,
+    logp_grad: Callable[[np.ndarray], tuple[float, np.ndarray]],
+) -> Any:
+    """Compile a blackbox `logp_grad` callback via real `nutpie.compiled_pyfunc.from_pyfunc`."""
+    from_pyfunc = None
+    compiled_pyfunc_mod = getattr(nutpie, "compiled_pyfunc", None)
+    if compiled_pyfunc_mod is not None and hasattr(compiled_pyfunc_mod, "from_pyfunc"):
+        from_pyfunc = compiled_pyfunc_mod.from_pyfunc
+    else:
+        try:
+            mod = importlib.import_module("nutpie.compiled_pyfunc")
+            from_pyfunc = getattr(mod, "from_pyfunc", None)
+        except ImportError:
+            from_pyfunc = None
+
+    if from_pyfunc is None:
+        raise RuntimeError(
+            "nutpie.compiled_pyfunc.from_pyfunc is unavailable in this nutpie build"
+        )
+
+    def _make_logp_func():
+        def _logp(x: np.ndarray, **_unused: Any) -> tuple[float, np.ndarray]:
+            lp, g = logp_grad(np.asarray(x, dtype=np.float64))
+            return float(lp), np.asarray(g, dtype=np.float64)
+
+        return _logp
+
+    def _make_expand_func(*_unused: Any):
+        def _expand(x: np.ndarray, **_kw: Any) -> dict[str, np.ndarray]:
+            return {"x": np.asarray(x, dtype=np.float64).copy()}
+
+        return _expand
+
+    def _make_initial_point_fn(*_unused: Any):
+        def _init(seed: int | None = None) -> np.ndarray:
+            rng = np.random.default_rng(seed)
+            return rng.normal(0.0, 0.5, size=int(dim)).astype(np.float64)
+
+        return _init
+
+    sig = inspect.signature(from_pyfunc)
+    params = sig.parameters
+    kwargs: dict[str, Any] = {}
+    if "ndim" in params:
+        kwargs["ndim"] = int(dim)
+    if "make_logp_func" in params:
+        kwargs["make_logp_func"] = _make_logp_func
+    if "make_expand_func" in params:
+        kwargs["make_expand_func"] = _make_expand_func
+    if "expanded_dtypes" in params:
+        kwargs["expanded_dtypes"] = [np.float64]
+    elif "types" in params:
+        kwargs["types"] = [np.float64]
+    if "expanded_shapes" in params:
+        kwargs["expanded_shapes"] = [(int(dim),)]
+    elif "shapes" in params:
+        kwargs["shapes"] = [(int(dim),)]
+    if "expanded_names" in params:
+        kwargs["expanded_names"] = ["x"]
+    elif "names" in params:
+        kwargs["names"] = ["x"]
+    if "make_initial_point_fn" in params:
+        kwargs["make_initial_point_fn"] = _make_initial_point_fn
+    if "coords" in params:
+        kwargs["coords"] = {}
+    if "dims" in params:
+        kwargs["dims"] = {"x": ()}
+    return from_pyfunc(**kwargs)
+
+
+def run_nutpie_blackbox(
+    *,
+    case_id: str,
+    dim: int,
+    logp_grad: Callable[[np.ndarray], tuple[float, np.ndarray]],
+    run_id: int = 0,
+    method_id: str = "nutpie_nuts_blackbox",
+    chains: int = 4,
+    tune: int = 400,
+    draws: int = 400,
+    seed: int = 1,
+    timing_policy: TimingPolicy = "cold",
+    cpu_cores_pinned: int = 1,
+    nutpie_module: Any | None = None,
+) -> tuple[RunSubmission, NutpieRunMetrics]:
+    """Run `nutpie` in strictly labeled `access_contract="blackbox"` callback mode."""
+    hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
+    t_total_0 = time.perf_counter()
+    nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
+    ver = str(getattr(nutpie, "__version__", "unknown"))
+    protocol = BaselineProtocolMetadata(
+        adapter="nutpie",
+        access_contract="blackbox",
+        timing_policy=timing_policy,
+        package_version=ver,
+        git_sha=None,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile=hw_profile,
+        parent_clock_used=True,
+        extra=(("mode", "blackbox_callback"),),
+    )
+
+    try:
+        t_c0 = time.perf_counter()
+        compiled = _compile_nutpie_pyfunc(nutpie, dim=int(dim), logp_grad=logp_grad)
+        compile_s = time.perf_counter() - t_c0
+
+        t_s0 = time.perf_counter()
+        trace = nutpie.sample(
+            compiled,
+            chains=int(chains),
+            tune=int(tune),
+            draws=int(draws),
+            cores=int(cpu_cores_pinned),
+            seed=int(seed),
+            progress_bar=False,
+        )
+        sample_s = time.perf_counter() - t_s0
+        mat = _extract_draws_from_trace(trace, dim=int(dim))
+        total_s = time.perf_counter() - t_total_0
+        wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
+
+        divergences = 0
+        stats = getattr(trace, "sample_stats", None)
+        if stats is not None and "diverging" in stats:
+            divergences = int(np.sum(np.asarray(stats["diverging"].values) > 0))
+
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=method_id,
+                run_id=int(run_id),
+                wall_seconds=float(wall_s),
+                status="ok",
+                draws=mat,
+                log_weights=None,
+                lp=None,
+            ),
+            NutpieRunMetrics(
+                case_id=case_id,
+                compile_seconds=float(compile_s),
+                sample_seconds=float(sample_s),
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=int(mat.shape[0]),
+                divergences=divergences,
+                protocol=protocol,
+            ),
+        )
+    except Exception as exc:
+        total_s = time.perf_counter() - t_total_0
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=method_id,
+                run_id=int(run_id),
+                wall_seconds=float(total_s),
+                status="crash",
+                error=f"{type(exc).__name__}: {exc}",
+            ),
+            NutpieRunMetrics(
+                case_id=case_id,
+                compile_seconds=0.0,
+                sample_seconds=0.0,
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=0,
+                divergences=0,
+                protocol=protocol,
+            ),
+        )
+
+
+def run_nutpie_whitebox_stan(
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | None = None,
+    param_names: Sequence[str] | None = None,
+    run_id: int = 0,
+    method_id: str = "nutpie_nuts_whitebox",
+    chains: int = 4,
+    tune: int = 400,
+    draws: int = 400,
+    seed: int = 1,
+    timing_policy: TimingPolicy = "cold",
+    cpu_cores_pinned: int = 1,
+    precompiled_model: Any | None = None,
+    nutpie_module: Any | None = None,
+) -> tuple[RunSubmission, NutpieRunMetrics]:
+    """Run `nutpie` in strictly labeled `access_contract="whitebox"` BridgeStan mode."""
+    hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
+    t_total_0 = time.perf_counter()
+    nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
+    ver = str(getattr(nutpie, "__version__", "unknown"))
+    protocol = BaselineProtocolMetadata(
+        adapter="nutpie",
+        access_contract="whitebox",
+        timing_policy=timing_policy,
+        package_version=ver,
+        git_sha=None,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile=hw_profile,
+        parent_clock_used=True,
+        extra=(("mode", "whitebox_bridgestan"),),
+    )
+
+    try:
+        if precompiled_model is not None and timing_policy == "warm":
+            compiled = precompiled_model
+            compile_s = 0.0
+        else:
+            t_c0 = time.perf_counter()
+            code = Path(stan_file).read_text(encoding="utf-8")
+            compiled = nutpie.compile_stan_model(code=code)
+            if data_file is not None:
+                data_path = Path(data_file).resolve()
+                data_obj = json.loads(data_path.read_text(encoding="utf-8"))
+                if isinstance(data_obj, dict):
+                    compiled = compiled.with_data(**data_obj)
+                else:
+                    compiled = compiled.with_data(str(data_path))
+            compile_s = time.perf_counter() - t_c0
+
+        t_s0 = time.perf_counter()
+        trace = nutpie.sample(
+            compiled,
+            chains=int(chains),
+            tune=int(tune),
+            draws=int(draws),
+            cores=int(cpu_cores_pinned),
+            seed=int(seed),
+            progress_bar=False,
+        )
+        sample_s = time.perf_counter() - t_s0
+        dim_guess = len(param_names) if param_names is not None else 1
+        mat = _extract_draws_from_trace(trace, dim=dim_guess, param_names=param_names)
+        total_s = time.perf_counter() - t_total_0
+        wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
+
+        divergences = 0
+        stats = getattr(trace, "sample_stats", None)
+        if stats is not None and "diverging" in stats:
+            divergences = int(np.sum(np.asarray(stats["diverging"].values) > 0))
+
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=method_id,
+                run_id=int(run_id),
+                wall_seconds=float(wall_s),
+                status="ok",
+                draws=mat,
+                log_weights=None,
+                lp=None,
+            ),
+            NutpieRunMetrics(
+                case_id=case_id,
+                compile_seconds=float(compile_s),
+                sample_seconds=float(sample_s),
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=int(mat.shape[0]),
+                divergences=divergences,
+                protocol=protocol,
+            ),
+        )
+    except Exception as exc:
+        total_s = time.perf_counter() - t_total_0
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=method_id,
+                run_id=int(run_id),
+                wall_seconds=float(total_s),
+                status="crash",
+                error=f"{type(exc).__name__}: {exc}",
+            ),
+            NutpieRunMetrics(
+                case_id=case_id,
+                compile_seconds=0.0,
+                sample_seconds=0.0,
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=0,
+                divergences=0,
+                protocol=protocol,
+            ),
+        )
+
+
+__all__ = [
+    "NutpieRunMetrics",
+    "NutpieUnavailableError",
+    "is_nutpie_available",
+    "run_nutpie_blackbox",
+    "run_nutpie_whitebox_stan",
+]

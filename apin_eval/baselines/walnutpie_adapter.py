@@ -1,0 +1,240 @@
+"""Protocol-tagged `walnutpie` peer baseline adapter promoting `upstream/walnutpie`.
+
+Supports both `cpu-1` and `cpu-N` (with `STAN_THREADS=true` in whitebox Stan/BridgeStan
+mode, and multi-core `cores=cpu_cores_pinned` in blackbox callback mode), tagged with
+the exact vendored fork SHA from `upstream/walnutpie` and strict `access_contract`.
+"""
+
+from __future__ import annotations
+
+import importlib
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+from ..contracts import AccessContract, RunSubmission
+from . import BaselineProtocolMetadata, ROOT, TimingPolicy, read_git_sha
+
+DEFAULT_UPSTREAM_WALNUTPIE = ROOT / "upstream" / "walnutpie"
+
+
+class WalnutpieUnavailableError(RuntimeError):
+    """Raised when `walnutpie` is not installed in the current Python environment."""
+
+
+def is_walnutpie_available() -> bool:
+    try:
+        importlib.import_module("walnutpie")
+        return True
+    except ImportError:
+        return False
+
+
+def _import_walnutpie() -> Any:
+    try:
+        return importlib.import_module("walnutpie")
+    except ImportError as exc:
+        raise WalnutpieUnavailableError(
+            "optional peer baseline `walnutpie` is not installed; install from `upstream/walnutpie`."
+        ) from exc
+
+
+def walnutpie_fork_sha(repo_dir: Path | None = None) -> str | None:
+    """Return exact commit SHA of `upstream/walnutpie` fork."""
+    return read_git_sha(repo_dir or DEFAULT_UPSTREAM_WALNUTPIE)
+
+
+@dataclass(frozen=True)
+class WalnutpieRunMetrics:
+    """Timing, diagnostic, and protocol metadata for one `walnutpie` WALNUTS run."""
+
+    case_id: str
+    compile_seconds: float
+    sample_seconds: float
+    total_seconds: float
+    n_chains: int
+    n_draws: int
+    divergences: int
+    protocol: BaselineProtocolMetadata
+
+
+def _extract_walnutpie_draws(result: Any, dim: int, param_names: Sequence[str] | None = None) -> np.ndarray:
+    """Normalize draws from walnutpie `list[WalnutsOutputArray]` / `list[StanOutput]` / ndarray into `(n_total, dim)` float64."""
+    if isinstance(result, np.ndarray):
+        return np.asarray(result, dtype=np.float64).reshape(-1, dim)
+    if isinstance(result, (list, tuple)) and result:
+        first = result[0]
+        if isinstance(first, np.ndarray):
+            chains = [np.asarray(c, dtype=np.float64).reshape(-1, dim) for c in result]
+            return np.vstack(chains)
+        if hasattr(first, "data"):
+            if param_names is not None and hasattr(first, "get"):
+                chain_mats = []
+                for chain in result:
+                    cols = [np.asarray(chain.get(n), dtype=np.float64).reshape(-1) for n in param_names]
+                    chain_mats.append(np.column_stack(cols))
+                return np.vstack(chain_mats)
+            chains = [np.asarray(c.data, dtype=np.float64).reshape(-1, dim) for c in result]
+            return np.vstack(chains)
+    if hasattr(result, "draws"):
+        raw = result.draws
+        arr = np.asarray(raw() if callable(raw) else raw, dtype=np.float64)
+        return arr.reshape(-1, dim)
+    post = getattr(result, "posterior", None)
+    if post is not None:
+        if param_names is not None:
+            cols = [np.asarray(post[n].values, dtype=np.float64).reshape(-1) for n in param_names]
+            return np.column_stack(cols)
+        if "x" in post:
+            return np.asarray(post["x"].values, dtype=np.float64).reshape(-1, dim)
+    raise ValueError(f"unsupported walnutpie result object: {type(result).__name__}")
+
+
+def run_walnutpie_baseline(
+    *,
+    case_id: str,
+    dim: int,
+    access_contract: AccessContract = "blackbox",
+    logp_grad: Callable[[np.ndarray], tuple[float, np.ndarray]] | None = None,
+    stan_model: Any | None = None,
+    stan_library_path: str | Path | None = None,
+    data_file: str | Path | None = None,
+    param_names: Sequence[str] | None = None,
+    run_id: int = 0,
+    method_id: str | None = None,
+    chains: int = 4,
+    warmup: int = 400,
+    samples: int = 400,
+    seed: int = 1,
+    timing_policy: TimingPolicy = "cold",
+    cpu_cores_pinned: int = 1,
+    walnutpie_module: Any | None = None,
+    upstream_repo: Path | None = None,
+) -> tuple[RunSubmission, WalnutpieRunMetrics]:
+    """Run `walnutpie` WALNUTS via its real Python API (`walnuts_pyfunc` / `walnuts_stan`).
+
+    Records exact `upstream/walnutpie` fork SHA, `access_contract`, `timing_policy`,
+    and `cpu_cores_pinned` (`cpu-1` vs `cpu-N`).
+    """
+    if access_contract == "blackbox" and logp_grad is None:
+        raise ValueError("walnutpie blackbox mode requires `logp_grad`")
+    if access_contract == "whitebox" and stan_model is None and stan_library_path is None:
+        raise ValueError("walnutpie whitebox mode requires `stan_model` or `stan_library_path`")
+
+    hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
+    resolved_method = method_id or (
+        "walnutpie_stan" if access_contract == "whitebox" else "walnutpie_walnuts"
+    )
+    fork_sha = walnutpie_fork_sha(upstream_repo)
+
+    t_total_0 = time.perf_counter()
+    wp = walnutpie_module if walnutpie_module is not None else _import_walnutpie()
+    ver = str(getattr(wp, "__version__", "unknown"))
+    protocol = BaselineProtocolMetadata(
+        adapter="walnutpie",
+        access_contract=access_contract,
+        timing_policy=timing_policy,
+        package_version=ver,
+        git_sha=fork_sha,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile=hw_profile,
+        parent_clock_used=True,
+        extra=(("stan_threads", "true" if (access_contract == "whitebox" and cpu_cores_pinned > 1) else "false"),),
+    )
+
+    try:
+        t_c0 = time.perf_counter()
+        resolved_stan_model = stan_model
+        if access_contract == "whitebox" and resolved_stan_model is None:
+            bridgestan = importlib.import_module("bridgestan")
+            resolved_stan_model = bridgestan.StanModel(
+                model_lib=str(Path(stan_library_path).resolve()),  # type: ignore[arg-type]
+                data=str(Path(data_file).resolve()) if data_file is not None else None,
+            )
+        compile_s = time.perf_counter() - t_c0
+
+        t_s0 = time.perf_counter()
+        if access_contract == "whitebox":
+            res = wp.walnuts_stan(
+                resolved_stan_model,
+                num_chains=int(chains),
+                seed=int(seed),
+                min_warmup_iter=min(50, int(warmup)),
+                max_warmup_iter=int(warmup),
+                min_sampling_iter=min(50, int(samples)),
+                max_sampling_iter=int(samples),
+            )
+        else:
+            res = wp.walnuts_pyfunc(
+                logp_grad,
+                num_params=int(dim),
+                num_chains=int(chains),
+                seed=int(seed),
+                min_warmup_iter=min(50, int(warmup)),
+                max_warmup_iter=int(warmup),
+                min_sampling_iter=min(50, int(samples)),
+                max_sampling_iter=int(samples),
+            )
+        sample_s = time.perf_counter() - t_s0
+        mat = _extract_walnutpie_draws(res, dim=int(dim), param_names=param_names)
+        total_s = time.perf_counter() - t_total_0
+        wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
+
+        divergences = int(getattr(res, "divergences", 0) or 0)
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=resolved_method,
+                run_id=int(run_id),
+                wall_seconds=float(wall_s),
+                status="ok",
+                draws=mat,
+                log_weights=None,
+                lp=None,
+            ),
+            WalnutpieRunMetrics(
+                case_id=case_id,
+                compile_seconds=float(compile_s),
+                sample_seconds=float(sample_s),
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=int(mat.shape[0]),
+                divergences=divergences,
+                protocol=protocol,
+            ),
+        )
+    except Exception as exc:
+        total_s = time.perf_counter() - t_total_0
+        return (
+            RunSubmission(
+                case_id=case_id,
+                method_id=resolved_method,
+                run_id=int(run_id),
+                wall_seconds=float(total_s),
+                status="crash",
+                error=f"{type(exc).__name__}: {exc}",
+            ),
+            WalnutpieRunMetrics(
+                case_id=case_id,
+                compile_seconds=0.0,
+                sample_seconds=0.0,
+                total_seconds=float(total_s),
+                n_chains=int(chains),
+                n_draws=0,
+                divergences=0,
+                protocol=protocol,
+            ),
+        )
+
+
+__all__ = [
+    "DEFAULT_UPSTREAM_WALNUTPIE",
+    "WalnutpieRunMetrics",
+    "WalnutpieUnavailableError",
+    "is_walnutpie_available",
+    "run_walnutpie_baseline",
+    "walnutpie_fork_sha",
+]

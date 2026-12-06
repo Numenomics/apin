@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Models | apin</title>
+    <meta
+      name="description"
+      content="Compare frontier LLMs and coding agents on offline, network-isolated apin autoresearch campaigns scored on sealed held-out targets."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="apin" />
+    <meta property="og:title" content="Models | apin" />
+    <meta property="og:description" content="Offline model autoresearch leaderboard comparing coding agents on sealed held-out targets." />
+    <meta property="og:url" content="https://apin-flywheel.m0hawk.workers.dev/models/" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%23161411%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23f0efec%7D%7D%3C/style%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/assets/site.css" />
+    <style>
+      .wrap.wide,
+      .masthead .wrap,
+      .site-foot .wrap {
+        max-width: 1440px;
+      }
+      .page-head.tight {
+        padding: 38px 0 20px;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: end;
+        gap: 12px 32px;
+      }
+      .protocol-strip {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+        margin: 0 0 24px;
+      }
+      .protocol-card {
+        padding: 14px 16px;
+        border: 1px solid var(--rule);
+        border-radius: var(--r);
+        background: var(--panel);
+        display: grid;
+        gap: 6px;
+      }
+      .protocol-card h3 {
+        font-family: var(--sans);
+        font-size: 0.88rem;
+        font-weight: 700;
+        color: var(--ink);
+      }
+      .protocol-card p {
+        font-size: 0.88rem;
+        color: var(--ink-2);
+        line-height: 1.4;
+      }
+      .filter-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px 18px;
+        margin: 16px 0;
+        font-family: var(--sans);
+        font-size: 0.9rem;
+        color: var(--ink-2);
+      }
+      .filter-row label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .filter-row select {
+        background: var(--panel);
+        color: var(--ink);
+        border: 1px solid var(--rule-2);
+        border-radius: var(--r);
+        padding: 5px 10px;
+        font-size: 0.88rem;
+      }
+      .model-cell {
+        display: grid;
+        gap: 3px;
+        min-width: 210px;
+      }
+      .model-name {
+        font-family: var(--mono);
+        font-weight: 700;
+        font-size: 0.9rem;
+      }
+      .model-sub {
+        font-family: var(--sans);
+        font-size: 0.8rem;
+        color: var(--ink-3);
+      }
+      .gap-pos {
+        color: var(--good);
+      }
+      .gap-neg {
+        color: var(--bad);
+      }
+      .banner-note {
+        margin-bottom: 16px;
+        padding: 12px 16px;
+        border: 1px solid var(--rule-2);
+        border-left: 3px solid var(--ink);
+        border-radius: var(--r);
+        background: var(--panel);
+        font-family: var(--sans);
+        font-size: 0.9rem;
+        color: var(--ink-2);
+      }
+      .empty-state {
+        padding: 32px 16px;
+        text-align: center;
+        color: var(--ink-3);
+      }
+      @media (max-width: 920px) {
+        .protocol-strip {
+          grid-template-columns: 1fr;
+        }
+        .page-head.tight {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <noscript>
+      <p class="wrap">
+        This page needs JavaScript. Live JSON lives at <a href="/api/model-bench">/api/model-bench</a>.
+      </p>
+    </noscript>
+    <main class="wrap wide">
+      <header class="page-head tight">
+        <div>
+          <h1>Models</h1>
+          <p class="lede">
+            Compare coding agents on offline autoresearch campaigns. Each model receives the same target-blind bundle
+            with no internet access, iterates until it stops or hits a cap, and gets scored by the host referee on
+            sealed held-out targets.
+          </p>
+        </div>
+        <div id="models-source" class="sub" style="font-family:var(--sans)">Loading…</div>
+      </header>
+
+      <div class="protocol-strip">
+        <div class="protocol-card">
+          <h3>Network-isolated sandbox</h3>
+          <p>
+            Agents run inside an isolated network namespace with no DNS or web access. Only the host LLM proxy is
+            reachable, logging tokens and cost directly.
+          </p>
+        </div>
+        <div class="protocol-card">
+          <h3>Sealed held-out referee</h3>
+          <p>
+            Public validation uses blinded target IDs and randomized affine transforms. Official ranks come from
+            held-out targets scored outside the container.
+          </p>
+        </div>
+        <div class="protocol-card">
+          <h3>Strict eligibility ranking</h3>
+          <p>
+            Eligible runs always rank ahead of disqualified and infrastructure-error runs. Lower-is-better metrics sort
+            ascending so a disqualified 0.0 never beats a valid run.
+          </p>
+        </div>
+      </div>
+
+      <section class="track-bar" aria-label="Model benchmark track selector">
+        <div class="track-pills" role="tablist" aria-label="Tracks" id="model-tracks"></div>
+      </section>
+
+      <div class="filter-row">
+        <label for="f-codex">
+          Codex:
+          <select id="f-codex">
+            <option value="all">All (off &amp; on)</option>
+            <option value="off">off (zero-hint)</option>
+            <option value="on">on (technique cards)</option>
+          </select>
+        </label>
+        <label for="f-protocol">
+          Protocol:
+          <select id="f-protocol">
+            <option value="all">All protocols</option>
+          </select>
+        </label>
+        <span id="models-count" class="mono" style="margin-left:auto;font-size:0.86rem"></span>
+      </div>
+
+      <div class="banner-note" id="models-banner" hidden></div>
+
+      <div class="table-scroll">
+        <table class="data" id="models-table">
+          <tbody><tr><td class="empty-state">Loading model benchmark runs…</td></tr></tbody>
+        </table>
+      </div>
+
+      <section class="section" aria-labelledby="run-mb-h">
+        <div class="section-head">
+          <div>
+            <h2 id="run-mb-h">Run an offline model campaign</h2>
+            <p>
+              Generate a stripped lane bundle, run your coding agent inside the offline sandbox, and post the verified
+              campaign record with an admin or verifier key.
+            </p>
+          </div>
+        </div>
+        <div id="mb-cli"></div>
+      </section>
+    </main>
+    <script src="/assets/site.js"></script>
+    <script src="/assets/models.js"></script>
+  </body>
+</html>

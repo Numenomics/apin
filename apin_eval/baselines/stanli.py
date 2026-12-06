@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +21,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ..contracts import RunSubmission
+from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
 
 
 class StanliUnavailableError(RuntimeError):
@@ -54,6 +59,7 @@ class StanliRunMetrics:
     divergences: int
     max_treedepth_hits: int
     stanli_version: str
+    protocol: BaselineProtocolMetadata | None = None
 
 
 def _lookup_stan_param(stan_vars: Mapping[str, np.ndarray], param_name: str) -> np.ndarray:
@@ -133,6 +139,207 @@ def extract_aligned_draws(
     return draws, lp, names
 
 
+def _run_stanli_cold_subprocess(
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | Mapping[str, Any] | None,
+    param_names: Sequence[str] | None,
+    run_id: int,
+    method_id: str,
+    chains: int,
+    warmup: int,
+    samples: int,
+    seed: int,
+    delta: float,
+    max_depth: int,
+    cpu_cores_pinned: int,
+    timeout_seconds: float,
+) -> tuple[RunSubmission, StanliRunMetrics]:
+    """Launch a fresh Python subprocess so the parent clock starts BEFORE `import stanli`."""
+    hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
+    env = os.environ.copy()
+    env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=(cpu_cores_pinned > 1)))
+
+    with tempfile.TemporaryDirectory(prefix="apin_stanli_cold_") as tmp:
+        tmp_dir = Path(tmp)
+        out_npz = tmp_dir / "out.npz"
+        out_meta = tmp_dir / "meta.json"
+        data_arg_path: str | None = None
+        if isinstance(data_file, Mapping):
+            df = tmp_dir / "data.json"
+            df.write_text(json.dumps(dict(data_file)), encoding="utf-8")
+            data_arg_path = str(df)
+        elif data_file is not None:
+            data_arg_path = str(Path(data_file).resolve())
+
+        cfg = {
+            "stan_file": str(Path(stan_file).resolve()),
+            "data_file": data_arg_path,
+            "param_names": list(param_names) if param_names is not None else None,
+            "chains": int(chains),
+            "warmup": int(warmup),
+            "samples": int(samples),
+            "seed": int(seed),
+            "delta": float(delta),
+            "max_depth": int(max_depth),
+            "out_npz": str(out_npz),
+            "out_meta": str(out_meta),
+        }
+        cfg_path = tmp_dir / "cfg.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+        child_code = (
+            "import json, time, numpy as np\n"
+            "from pathlib import Path\n"
+            "from apin_eval.baselines.stanli import _import_stanli, extract_aligned_draws\n"
+            "cfg = json.loads(Path(__import__('sys').argv[1]).read_text())\n"
+            "stanli = _import_stanli()\n"
+            "t_c0 = time.perf_counter()\n"
+            "model = stanli.Model(stan_file=cfg['stan_file'], data=cfg['data_file'], seed=cfg['seed'])\n"
+            "compile_s = time.perf_counter() - t_c0\n"
+            "t_s0 = time.perf_counter()\n"
+            "fit = model.sample(chains=cfg['chains'], warmup=cfg['warmup'], samples=cfg['samples'], "
+            "seed=cfg['seed'], delta=cfg['delta'], max_depth=cfg['max_depth'], show_messages=False)\n"
+            "sample_s = time.perf_counter() - t_s0\n"
+            "draws, lp, _ = extract_aligned_draws(fit, param_names=cfg['param_names'])\n"
+            "raw_div = getattr(fit, 'divergences', 0)\n"
+            "raw_td = getattr(fit, 'max_treedepth_hits', 0)\n"
+            "save_kw = {'draws': draws}\n"
+            "if lp is not None:\n"
+            "    save_kw['lp'] = lp\n"
+            "np.savez(cfg['out_npz'], **save_kw)\n"
+            "Path(cfg['out_meta']).write_text(json.dumps({\n"
+            "    'compile_seconds': compile_s,\n"
+            "    'sample_seconds': sample_s,\n"
+            "    'divergences': int(np.sum(raw_div)) if raw_div is not None else 0,\n"
+            "    'max_treedepth_hits': int(np.sum(raw_td)) if raw_td is not None else 0,\n"
+            "    'stanli_version': str(getattr(stanli, '__version__', 'unknown')),\n"
+            "}))\n"
+        )
+
+        # Parent wall-clock timer starts BEFORE subprocess launch & BEFORE `import stanli`.
+        t_parent_0 = time.perf_counter()
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", child_code, str(cfg_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            parent_wall = time.perf_counter() - t_parent_0
+            if res.returncode != 0 or not out_meta.is_file() or not out_npz.is_file():
+                proto = BaselineProtocolMetadata(
+                    adapter="stanli",
+                    access_contract="whitebox",
+                    timing_policy="cold",
+                    package_version="unknown",
+                    git_sha=None,
+                    cpu_cores_pinned=int(cpu_cores_pinned),
+                    hardware_profile=hw_profile,
+                    parent_clock_used=True,
+                )
+                return (
+                    RunSubmission(
+                        case_id=case_id,
+                        method_id=method_id,
+                        run_id=int(run_id),
+                        wall_seconds=float(parent_wall),
+                        status="crash",
+                        error=f"stanli subprocess failed (rc={res.returncode}): {res.stderr[-600:]}",
+                    ),
+                    StanliRunMetrics(
+                        case_id=case_id,
+                        compile_seconds=0.0,
+                        sample_seconds=0.0,
+                        total_seconds=float(parent_wall),
+                        n_chains=int(chains),
+                        n_draws=0,
+                        divergences=0,
+                        max_treedepth_hits=0,
+                        stanli_version="unknown",
+                        protocol=proto,
+                    ),
+                )
+            meta = json.loads(out_meta.read_text(encoding="utf-8"))
+            npz = np.load(out_npz)
+            draws = np.asarray(npz["draws"], dtype=np.float64)
+            lp = np.asarray(npz["lp"], dtype=np.float64) if "lp" in npz else None
+            # Stop parent clock only after draws sit in host memory.
+            parent_wall = time.perf_counter() - t_parent_0
+            ver = str(meta.get("stanli_version", "unknown"))
+            proto = BaselineProtocolMetadata(
+                adapter="stanli",
+                access_contract="whitebox",
+                timing_policy="cold",
+                package_version=ver,
+                git_sha=None,
+                cpu_cores_pinned=int(cpu_cores_pinned),
+                hardware_profile=hw_profile,
+                parent_clock_used=True,
+            )
+            return (
+                RunSubmission(
+                    case_id=case_id,
+                    method_id=method_id,
+                    run_id=int(run_id),
+                    wall_seconds=float(parent_wall),
+                    status="ok",
+                    draws=draws,
+                    log_weights=None,
+                    lp=lp,
+                ),
+                StanliRunMetrics(
+                    case_id=case_id,
+                    compile_seconds=float(meta["compile_seconds"]),
+                    sample_seconds=float(meta["sample_seconds"]),
+                    total_seconds=float(parent_wall),
+                    n_chains=int(chains),
+                    n_draws=int(draws.shape[0]),
+                    divergences=int(meta["divergences"]),
+                    max_treedepth_hits=int(meta["max_treedepth_hits"]),
+                    stanli_version=ver,
+                    protocol=proto,
+                ),
+            )
+        except subprocess.TimeoutExpired:
+            parent_wall = time.perf_counter() - t_parent_0
+            proto = BaselineProtocolMetadata(
+                adapter="stanli",
+                access_contract="whitebox",
+                timing_policy="cold",
+                package_version="unknown",
+                git_sha=None,
+                cpu_cores_pinned=int(cpu_cores_pinned),
+                hardware_profile=hw_profile,
+                parent_clock_used=True,
+            )
+            return (
+                RunSubmission(
+                    case_id=case_id,
+                    method_id=method_id,
+                    run_id=int(run_id),
+                    wall_seconds=float(parent_wall),
+                    status="timeout",
+                    error=f"stanli cold subprocess timed out after {timeout_seconds}s",
+                ),
+                StanliRunMetrics(
+                    case_id=case_id,
+                    compile_seconds=0.0,
+                    sample_seconds=0.0,
+                    total_seconds=float(parent_wall),
+                    n_chains=int(chains),
+                    n_draws=0,
+                    divergences=0,
+                    max_treedepth_hits=0,
+                    stanli_version="unknown",
+                    protocol=proto,
+                ),
+            )
+
+
 def run_stanli_baseline(
     *,
     case_id: str,
@@ -149,20 +356,63 @@ def run_stanli_baseline(
     max_depth: int = 10,
     precompiled_model: Any | None = None,
     charge_compile_in_wall: bool = True,
+    timing_policy: TimingPolicy | None = None,
+    cpu_cores_pinned: int = 1,
+    cold_subprocess: bool = False,
+    timeout_seconds: float = 180.0,
     stanli_module: Any | None = None,
 ) -> tuple[RunSubmission, StanliRunMetrics]:
     """Run `stanli` NUTS on a Stan model and return `(RunSubmission, StanliRunMetrics)`.
 
-    - If `precompiled_model` is None, builds `stanli.Model(...)` and measures cold
-      compile/load time separately from sampling time.
-    - `charge_compile_in_wall=True` (default) charges cold end-to-end compile+sample
-      wall time in `RunSubmission.wall_seconds` per V3_SPEC end-to-end wall-time policy;
-      set `False` for warm-only diagnostic comparisons.
+    - Supports both `timing_policy="cold"` and `timing_policy="warm"` plus `cpu_cores_pinned`
+      (`cpu-1` vs `cpu-N`).
+    - When `cold_subprocess=True` (and `stanli_module` is None and `precompiled_model` is None),
+      launches a fresh subprocess with the parent clock starting BEFORE `import stanli`.
+    - For in-process cold runs (`stanli_module` not injected), starts the wall timer BEFORE
+      importing `stanli` so import overhead is included in `total_seconds`.
     """
+    resolved_policy: TimingPolicy = (
+        timing_policy
+        if timing_policy is not None
+        else ("cold" if (charge_compile_in_wall and precompiled_model is None) else "warm")
+    )
+    if resolved_policy == "warm":
+        charge_compile_in_wall = False
+
+    if cold_subprocess and resolved_policy == "cold" and stanli_module is None and precompiled_model is None:
+        return _run_stanli_cold_subprocess(
+            case_id=case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            param_names=param_names,
+            run_id=run_id,
+            method_id=method_id,
+            chains=chains,
+            warmup=warmup,
+            samples=samples,
+            seed=seed,
+            delta=delta,
+            max_depth=max_depth,
+            cpu_cores_pinned=cpu_cores_pinned,
+            timeout_seconds=timeout_seconds,
+        )
+
+    hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
+    # Start parent wall clock BEFORE importing stanli for cold runs!
+    t_total_0 = time.perf_counter()
     stanli = stanli_module if stanli_module is not None else _import_stanli()
     stanli_ver = str(getattr(stanli, "__version__", "unknown"))
+    protocol = BaselineProtocolMetadata(
+        adapter="stanli",
+        access_contract="whitebox",
+        timing_policy=resolved_policy,
+        package_version=stanli_ver,
+        git_sha=None,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile=hw_profile,
+        parent_clock_used=True,
+    )
 
-    t_total_0 = time.perf_counter()
     try:
         if precompiled_model is not None:
             model = precompiled_model
@@ -217,6 +467,7 @@ def run_stanli_baseline(
             divergences=divergences,
             max_treedepth_hits=max_td,
             stanli_version=stanli_ver,
+            protocol=protocol,
         )
         return sub, metrics
     except Exception as exc:
@@ -239,5 +490,6 @@ def run_stanli_baseline(
             divergences=0,
             max_treedepth_hits=0,
             stanli_version=stanli_ver,
+            protocol=protocol,
         )
         return sub, metrics

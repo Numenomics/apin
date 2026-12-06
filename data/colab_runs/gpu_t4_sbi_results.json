@@ -1,0 +1,1176 @@
+{
+  "schema_version": "v3.3-colab-gpu-t4-sbi",
+  "generated_at": "2026-12-06T15:56:06Z",
+  "n_sim": 10000,
+  "n_eval": 40,
+  "gpu": {
+    "jax_devices": [
+      "cuda:0"
+    ],
+    "torch_cuda": true,
+    "torch_device": "Tesla T4",
+    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+  },
+  "runs": [
+    {
+      "id": "snap:sbi:gpu-T4:core:prior_only_control",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "prior_only_control",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "language": "python",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 0.0,
+      "t_infer_s": 6.2e-05,
+      "primary_score": 1.369325,
+      "wall_s_median": 6.2e-05,
+      "state": "verified",
+      "method_summary": "Mandatory prior-only negative control ignoring observations y_obs.",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 0.062,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 3.8e-05,
+            "mean_energy_score": 0.53057,
+            "se_energy_score": 0.02766,
+            "worst_stratum_energy_score": 0.73839,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.4613,
+                "diag_coverage_50": 0.6167,
+                "diag_coverage_90": 0.9333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.73839,
+                "diag_coverage_50": 0.15,
+                "diag_coverage_90": 0.7
+              }
+            ],
+            "mean_heldout_log_q": -1.3863,
+            "diag_coverage_50": 0.5,
+            "diag_coverage_90": 0.875,
+            "diag_sbc_ks_stat": 0.1172,
+            "diag_sbc_ks_p": 0.6008,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0004,
+              "100": 0.0037,
+              "1000": 0.0365
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 4.7e-05,
+            "mean_energy_score": 2.56262,
+            "se_energy_score": 0.10034,
+            "worst_stratum_energy_score": 3.25199,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.33284,
+                "diag_coverage_50": 0.56,
+                "diag_coverage_90": 0.9733
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 3.25199,
+                "diag_coverage_50": 0.3,
+                "diag_coverage_90": 0.8
+              }
+            ],
+            "mean_heldout_log_q": -8.9588,
+            "diag_coverage_50": 0.495,
+            "diag_coverage_90": 0.93,
+            "diag_sbc_ks_stat": 0.1795,
+            "diag_sbc_ks_p": 0.1342,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0005,
+              "100": 0.0047,
+              "1000": 0.046
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 0.000127,
+            "mean_energy_score": 2.27357,
+            "se_energy_score": 0.11028,
+            "worst_stratum_energy_score": 2.70589,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.12947,
+                "diag_coverage_50": 0.55,
+                "diag_coverage_90": 0.9633
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.70589,
+                "diag_coverage_50": 0.38,
+                "diag_coverage_90": 0.85
+              }
+            ],
+            "mean_heldout_log_q": -12.3027,
+            "diag_coverage_50": 0.5075,
+            "diag_coverage_90": 0.935,
+            "diag_sbc_ks_stat": 0.209,
+            "diag_sbc_ks_p": 0.052,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0013,
+              "100": 0.0126,
+              "1000": 0.1263
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 7.7e-05,
+            "mean_energy_score": 0.11054,
+            "se_energy_score": 0.00969,
+            "worst_stratum_energy_score": 0.11245,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.10991,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.8833
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.11245,
+                "diag_coverage_50": 0.4,
+                "diag_coverage_90": 0.85
+              }
+            ],
+            "mean_heldout_log_q": 2.3734,
+            "diag_coverage_50": 0.475,
+            "diag_coverage_90": 0.875,
+            "diag_sbc_ks_stat": 0.087,
+            "diag_sbc_ks_p": 0.8969,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0008,
+              "100": 0.0077,
+              "1000": 0.076
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:07:35Z"
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:aegis_amortized_exact",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "aegis_amortized_exact",
+      "method_family": "aegis_amortized_exact",
+      "role": "contender",
+      "language": "jax",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 48.6215,
+      "t_infer_s": 0.099756,
+      "primary_score": 1.628085,
+      "wall_s_median": 0.099756,
+      "state": "verified",
+      "method_summary": "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU (strict simulator-only on SBI, self-healing IS on Amortized).",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 148.3775,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 10000,
+            "t_train_s": 50.718,
+            "t_infer_s": 0.101688,
+            "mean_energy_score": 0.62281,
+            "se_energy_score": 0.0614,
+            "worst_stratum_energy_score": 0.8331,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.55272,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.0333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.8331,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.0
+              }
+            ],
+            "mean_heldout_log_q": 13.1794,
+            "diag_coverage_50": 0.0,
+            "diag_coverage_90": 0.025,
+            "diag_sbc_ks_stat": 0.5739,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 54.6203,
+              "10": 54.6585,
+              "100": 55.0397,
+              "1000": 58.8518
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 10000,
+            "t_train_s": 48.9506,
+            "t_infer_s": 0.110574,
+            "mean_energy_score": 3.41325,
+            "se_energy_score": 0.19057,
+            "worst_stratum_energy_score": 4.67523,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.99259,
+                "diag_coverage_50": 0.0267,
+                "diag_coverage_90": 0.06
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 4.67523,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.1
+              }
+            ],
+            "mean_heldout_log_q": 33.3513,
+            "diag_coverage_50": 0.02,
+            "diag_coverage_90": 0.07,
+            "diag_sbc_ks_stat": 0.7984,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 53.2094,
+              "10": 53.2473,
+              "100": 53.6261,
+              "1000": 57.414
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 10000,
+            "t_train_s": 48.114,
+            "t_infer_s": 0.097507,
+            "mean_energy_score": 2.29998,
+            "se_energy_score": 0.13517,
+            "worst_stratum_energy_score": 2.71904,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 2.1603,
+                "diag_coverage_50": 0.1033,
+                "diag_coverage_90": 0.2233
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.71904,
+                "diag_coverage_50": 0.08,
+                "diag_coverage_90": 0.14
+              }
+            ],
+            "mean_heldout_log_q": 55.0573,
+            "diag_coverage_50": 0.0975,
+            "diag_coverage_90": 0.2025,
+            "diag_sbc_ks_stat": 0.8555,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 51.8518,
+              "10": 51.8893,
+              "100": 52.2643,
+              "1000": 56.0144
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 10000,
+            "t_train_s": 46.7032,
+            "t_infer_s": 0.097824,
+            "mean_energy_score": 0.1763,
+            "se_energy_score": 0.01908,
+            "worst_stratum_energy_score": 0.20081,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.16813,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.05
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.20081,
+                "diag_coverage_50": 0.0,
+                "diag_coverage_90": 0.0
+              }
+            ],
+            "mean_heldout_log_q": 20.1779,
+            "diag_coverage_50": 0.0,
+            "diag_coverage_90": 0.0375,
+            "diag_sbc_ks_stat": 0.5349,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 50.451,
+              "10": 50.4891,
+              "100": 50.8701,
+              "1000": 54.68
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:11:06Z"
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:bayesflow2_coupling_flow",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "bayesflow2_coupling_flow",
+      "method_family": "bayesflow2_coupling_flow",
+      "role": "baseline",
+      "language": "jax/keras3",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 43.9819,
+      "t_infer_s": 0.175168,
+      "primary_score": 0.738483,
+      "wall_s_median": 0.175168,
+      "state": "verified",
+      "method_summary": "Official peer baseline: BayesFlow 2.0 CouplingFlow (Keras 3 + JAX backend) trained under fixed N_sim meter.",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 219.1499,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 10000,
+            "t_train_s": 43.6926,
+            "t_infer_s": 0.174985,
+            "mean_energy_score": 0.23844,
+            "se_energy_score": 0.02567,
+            "worst_stratum_energy_score": 0.26932,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.22814,
+                "diag_coverage_50": 0.4167,
+                "diag_coverage_90": 0.9333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.26932,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.95
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.4375,
+            "diag_coverage_90": 0.9375,
+            "diag_sbc_ks_stat": 0.0863,
+            "diag_sbc_ks_p": 0.9017,
+            "total_wall_by_k": {
+              "1": 45.9768,
+              "10": 47.0649,
+              "100": 57.9463,
+              "1000": 166.7598
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 10000,
+            "t_train_s": 45.3716,
+            "t_infer_s": 0.184108,
+            "mean_energy_score": 1.92826,
+            "se_energy_score": 0.11954,
+            "worst_stratum_energy_score": 2.74328,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 1.65659,
+                "diag_coverage_50": 0.3733,
+                "diag_coverage_90": 0.94
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.74328,
+                "diag_coverage_50": 0.18,
+                "diag_coverage_90": 0.84
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.325,
+            "diag_coverage_90": 0.915,
+            "diag_sbc_ks_stat": 0.1495,
+            "diag_sbc_ks_p": 0.3018,
+            "total_wall_by_k": {
+              "1": 48.2413,
+              "10": 49.2785,
+              "100": 59.6507,
+              "1000": 163.372
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 10000,
+            "t_train_s": 43.988,
+            "t_infer_s": 0.17535,
+            "mean_energy_score": 0.75374,
+            "se_energy_score": 0.04039,
+            "worst_stratum_energy_score": 0.83374,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.72707,
+                "diag_coverage_50": 0.5233,
+                "diag_coverage_90": 0.8833
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.83374,
+                "diag_coverage_50": 0.44,
+                "diag_coverage_90": 0.89
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5025,
+            "diag_coverage_90": 0.885,
+            "diag_sbc_ks_stat": 0.1985,
+            "diag_sbc_ks_p": 0.0741,
+            "total_wall_by_k": {
+              "1": 46.2338,
+              "10": 47.3342,
+              "100": 58.3378,
+              "1000": 168.3745
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 10000,
+            "t_train_s": 42.8754,
+            "t_infer_s": 0.119495,
+            "mean_energy_score": 0.03349,
+            "se_energy_score": 0.00434,
+            "worst_stratum_energy_score": 0.03737,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.03737,
+                "diag_coverage_50": 0.5667,
+                "diag_coverage_90": 0.9667
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.02182,
+                "diag_coverage_50": 0.55,
+                "diag_coverage_90": 1.0
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5625,
+            "diag_coverage_90": 0.975,
+            "diag_sbc_ks_stat": 0.0793,
+            "diag_sbc_ks_p": 0.9458,
+            "total_wall_by_k": {
+              "1": 43.0994,
+              "10": 44.1507,
+              "100": 54.6643,
+              "1000": 159.7999
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:14:29Z"
+    },
+    {
+      "id": "snap:sbi:gpu-T4:core:sbi_npe_nsf",
+      "arena": "sbi",
+      "output_contract": "distribution",
+      "access_contract": "simulator",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "sbi_npe_nsf",
+      "method_family": "sbi_npe_nsf",
+      "role": "baseline",
+      "language": "pytorch",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 407.8689,
+      "t_infer_s": 0.024281,
+      "primary_score": 0.727708,
+      "wall_s_median": 0.024281,
+      "state": "verified",
+      "method_summary": "Official peer baseline: sbi NPE (PyTorch Neural Spline Flow) trained under fixed N_sim meter.",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 432.1499,
+        "families": [
+          {
+            "family": "two_moons",
+            "n_sim": 10000,
+            "t_train_s": 412.3191,
+            "t_infer_s": 0.024599,
+            "mean_energy_score": 0.23617,
+            "se_energy_score": 0.02565,
+            "worst_stratum_energy_score": 0.26966,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.225,
+                "diag_coverage_50": 0.5167,
+                "diag_coverage_90": 0.85
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.26966,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.9
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5125,
+            "diag_coverage_90": 0.8625,
+            "diag_sbc_ks_stat": 0.0926,
+            "diag_sbc_ks_p": 0.8518,
+            "total_wall_by_k": {
+              "1": 412.4024,
+              "10": 412.6102,
+              "100": 414.6886,
+              "1000": 435.4718
+            }
+          },
+          {
+            "family": "slcp",
+            "n_sim": 10000,
+            "t_train_s": 404.6503,
+            "t_infer_s": 0.023962,
+            "mean_energy_score": 1.88745,
+            "se_energy_score": 0.1201,
+            "worst_stratum_energy_score": 2.74619,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 1.60121,
+                "diag_coverage_50": 0.62,
+                "diag_coverage_90": 0.94
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.74619,
+                "diag_coverage_50": 0.48,
+                "diag_coverage_90": 0.8
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.585,
+            "diag_coverage_90": 0.905,
+            "diag_sbc_ks_stat": 0.2166,
+            "diag_sbc_ks_p": 0.0397,
+            "total_wall_by_k": {
+              "1": 404.6747,
+              "10": 404.8902,
+              "100": 407.0458,
+              "1000": 428.602
+            }
+          },
+          {
+            "family": "bernoulli_glm",
+            "n_sim": 10000,
+            "t_train_s": 408.1972,
+            "t_infer_s": 0.0298,
+            "mean_energy_score": 0.75926,
+            "se_energy_score": 0.04104,
+            "worst_stratum_energy_score": 0.8738,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.72108,
+                "diag_coverage_50": 0.54,
+                "diag_coverage_90": 0.8967
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.8738,
+                "diag_coverage_50": 0.4,
+                "diag_coverage_90": 0.8
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.505,
+            "diag_coverage_90": 0.8725,
+            "diag_sbc_ks_stat": 0.1759,
+            "diag_sbc_ks_p": 0.1491,
+            "total_wall_by_k": {
+              "1": 408.2275,
+              "10": 408.4956,
+              "100": 411.1765,
+              "1000": 437.9861
+            }
+          },
+          {
+            "family": "stochastic_sir",
+            "n_sim": 10000,
+            "t_train_s": 406.3092,
+            "t_infer_s": 0.023368,
+            "mean_energy_score": 0.02795,
+            "se_energy_score": 0.00394,
+            "worst_stratum_energy_score": 0.03283,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.03283,
+                "diag_coverage_50": 0.4833,
+                "diag_coverage_90": 0.9333
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.01332,
+                "diag_coverage_50": 0.3,
+                "diag_coverage_90": 1.0
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.4375,
+            "diag_coverage_90": 0.95,
+            "diag_sbc_ks_stat": 0.1795,
+            "diag_sbc_ks_p": 0.1339,
+            "total_wall_by_k": {
+              "1": 406.3326,
+              "10": 406.5431,
+              "100": 408.6476,
+              "1000": 429.6931
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:41:44Z"
+    },
+    {
+      "id": "snap:amortized:gpu-T4:core:prior_only_control",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "prior_only_control",
+      "method_family": "prior_only_control",
+      "role": "negative_control",
+      "language": "python",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 0.0,
+      "t_infer_s": 4e-05,
+      "primary_score": 1.253085,
+      "wall_s_median": 4e-05,
+      "state": "verified",
+      "method_summary": "Mandatory prior-only negative control ignoring observations y_obs.",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 0.04,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 4.7e-05,
+            "mean_energy_score": 1.36525,
+            "se_energy_score": 0.08009,
+            "worst_stratum_energy_score": 2.07213,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 1.12962,
+                "diag_coverage_50": 0.6333,
+                "diag_coverage_90": 0.95
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 2.07213,
+                "diag_coverage_50": 0.25,
+                "diag_coverage_90": 0.725
+              }
+            ],
+            "mean_heldout_log_q": -5.7807,
+            "diag_coverage_50": 0.5375,
+            "diag_coverage_90": 0.8938,
+            "diag_sbc_ks_stat": 0.974,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0005,
+              "100": 0.0047,
+              "1000": 0.0467
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 0,
+            "t_train_s": 0.0,
+            "t_infer_s": 3.3e-05,
+            "mean_energy_score": 1.14092,
+            "se_energy_score": 0.06471,
+            "worst_stratum_energy_score": 1.65687,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.96894,
+                "diag_coverage_50": 0.5333,
+                "diag_coverage_90": 0.9667
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 1.65687,
+                "diag_coverage_50": 0.2333,
+                "diag_coverage_90": 0.8333
+              }
+            ],
+            "mean_heldout_log_q": -4.2461,
+            "diag_coverage_50": 0.4583,
+            "diag_coverage_90": 0.9333,
+            "diag_sbc_ks_stat": 0.9828,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 0.0001,
+              "10": 0.0003,
+              "100": 0.0033,
+              "1000": 0.0328
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:41:44Z"
+    },
+    {
+      "id": "snap:amortized:gpu-T4:core:aegis_amortized_exact",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "aegis_amortized_exact",
+      "method_family": "aegis_amortized_exact",
+      "role": "contender",
+      "language": "jax",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 50.647,
+      "t_infer_s": 0.125938,
+      "primary_score": 0.93904,
+      "wall_s_median": 0.125938,
+      "state": "verified",
+      "method_summary": "Paper 12: AEGIS RealNVP + Student-t base trained on T4 GPU (strict simulator-only on SBI, self-healing IS on Amortized).",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 176.585,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 10000,
+            "t_train_s": 49.4242,
+            "t_infer_s": 0.107947,
+            "mean_energy_score": 1.09241,
+            "se_energy_score": 0.09282,
+            "worst_stratum_energy_score": 1.75851,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.87038,
+                "diag_coverage_50": 0.0167,
+                "diag_coverage_90": 0.025
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 1.75851,
+                "diag_coverage_50": 0.025,
+                "diag_coverage_90": 0.05
+              }
+            ],
+            "mean_heldout_log_q": 26.0239,
+            "diag_coverage_50": 0.0187,
+            "diag_coverage_90": 0.0312,
+            "diag_sbc_ks_stat": 0.9601,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 53.5589,
+              "10": 53.6012,
+              "100": 54.0241,
+              "1000": 58.2535
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 10000,
+            "t_train_s": 51.8698,
+            "t_infer_s": 0.14393,
+            "mean_energy_score": 0.78567,
+            "se_energy_score": 0.07269,
+            "worst_stratum_energy_score": 1.16309,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.65986,
+                "diag_coverage_50": 0.0778,
+                "diag_coverage_90": 0.1556
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 1.16309,
+                "diag_coverage_50": 0.0333,
+                "diag_coverage_90": 0.1
+              }
+            ],
+            "mean_heldout_log_q": 4.9615,
+            "diag_coverage_50": 0.0667,
+            "diag_coverage_90": 0.1417,
+            "diag_sbc_ks_stat": 0.9103,
+            "diag_sbc_ks_p": 0.0,
+            "total_wall_by_k": {
+              "1": 57.4136,
+              "10": 57.4629,
+              "100": 57.9551,
+              "1000": 62.8778
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:43:36Z"
+    },
+    {
+      "id": "snap:amortized:gpu-T4:core:bayesflow2_coupling_flow",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "bayesflow2_coupling_flow",
+      "method_family": "bayesflow2_coupling_flow",
+      "role": "baseline",
+      "language": "jax/keras3",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 46.185,
+      "t_infer_s": 0.167245,
+      "primary_score": 0.127475,
+      "wall_s_median": 0.167245,
+      "state": "verified",
+      "method_summary": "Official peer baseline: BayesFlow 2.0 CouplingFlow (Keras 3 + JAX backend) trained under fixed N_sim meter.",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 213.43,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 10000,
+            "t_train_s": 44.9193,
+            "t_infer_s": 0.158252,
+            "mean_energy_score": 0.13708,
+            "se_energy_score": 0.00844,
+            "worst_stratum_energy_score": 0.14161,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.13557,
+                "diag_coverage_50": 0.6,
+                "diag_coverage_90": 0.9167
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.14161,
+                "diag_coverage_50": 0.45,
+                "diag_coverage_90": 0.925
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5625,
+            "diag_coverage_90": 0.9187,
+            "diag_sbc_ks_stat": 0.1486,
+            "diag_sbc_ks_p": 0.3088,
+            "total_wall_by_k": {
+              "1": 46.6212,
+              "10": 47.6893,
+              "100": 58.3697,
+              "1000": 165.1736
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 10000,
+            "t_train_s": 47.4506,
+            "t_infer_s": 0.176239,
+            "mean_energy_score": 0.11787,
+            "se_energy_score": 0.00875,
+            "worst_stratum_energy_score": 0.14357,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.10931,
+                "diag_coverage_50": 0.4333,
+                "diag_coverage_90": 0.9
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.14357,
+                "diag_coverage_50": 0.4,
+                "diag_coverage_90": 0.8333
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.425,
+            "diag_coverage_90": 0.8833,
+            "diag_sbc_ks_stat": 0.205,
+            "diag_sbc_ks_p": 0.0596,
+            "total_wall_by_k": {
+              "1": 49.3131,
+              "10": 50.5101,
+              "100": 62.4803,
+              "1000": 182.1814
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:45:22Z"
+    },
+    {
+      "id": "snap:amortized:gpu-T4:core:sbi_npe_nsf",
+      "arena": "amortized",
+      "output_contract": "distribution",
+      "access_contract": "blackbox",
+      "workload": "repeated(1000)",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "method": "sbi_npe_nsf",
+      "method_family": "sbi_npe_nsf",
+      "role": "baseline",
+      "language": "pytorch",
+      "training_provenance": "verifier_metered",
+      "t_train_s": 321.0189,
+      "t_infer_s": 0.023517,
+      "primary_score": 0.132175,
+      "wall_s_median": 0.023517,
+      "state": "verified",
+      "method_summary": "Official peer baseline: sbi NPE (PyTorch Neural Spline Flow) trained under fixed N_sim meter.",
+      "metrics": {
+        "n_sim": 10000,
+        "n_eval": 40,
+        "n_draws": 256,
+        "wall_k1000_s": 344.5359,
+        "families": [
+          {
+            "family": "amortized_linear_4d",
+            "n_sim": 10000,
+            "t_train_s": 274.0061,
+            "t_infer_s": 0.023377,
+            "mean_energy_score": 0.14389,
+            "se_energy_score": 0.00943,
+            "worst_stratum_energy_score": 0.16187,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.1379,
+                "diag_coverage_50": 0.5833,
+                "diag_coverage_90": 0.9083
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.16187,
+                "diag_coverage_50": 0.5,
+                "diag_coverage_90": 0.825
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.5625,
+            "diag_coverage_90": 0.8875,
+            "diag_sbc_ks_stat": 0.1861,
+            "diag_sbc_ks_p": 0.1098,
+            "total_wall_by_k": {
+              "1": 274.0295,
+              "10": 274.24,
+              "100": 276.3456,
+              "1000": 297.4009
+            }
+          },
+          {
+            "family": "amortized_harmonic_3d",
+            "n_sim": 10000,
+            "t_train_s": 368.0318,
+            "t_infer_s": 0.023658,
+            "mean_energy_score": 0.12046,
+            "se_energy_score": 0.01016,
+            "worst_stratum_energy_score": 0.14741,
+            "local_strata": [
+              {
+                "stratum": "bulk",
+                "n_obs": 30,
+                "mean_energy_score": 0.11147,
+                "diag_coverage_50": 0.4778,
+                "diag_coverage_90": 0.8778
+              },
+              {
+                "stratum": "tail_rare",
+                "n_obs": 10,
+                "mean_energy_score": 0.14741,
+                "diag_coverage_50": 0.3667,
+                "diag_coverage_90": 0.8333
+              }
+            ],
+            "mean_heldout_log_q": null,
+            "diag_coverage_50": 0.45,
+            "diag_coverage_90": 0.8667,
+            "diag_sbc_ks_stat": 0.1942,
+            "diag_sbc_ks_p": 0.0852,
+            "total_wall_by_k": {
+              "1": 368.0555,
+              "10": 368.2687,
+              "100": 370.4013,
+              "1000": 391.7267
+            }
+          }
+        ],
+        "gpu": {
+          "jax_devices": [
+            "cuda:0"
+          ],
+          "torch_cuda": true,
+          "torch_device": "Tesla T4",
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-06T15:56:06Z"
+    }
+  ]
+}

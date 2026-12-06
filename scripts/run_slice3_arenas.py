@@ -40,13 +40,16 @@ from apin_eval.evidence import (
     run_evidence_method,
     score_evidence_benchmark,
 )
-from apin_eval.repeated import (
+from apin_eval.sbi import (
     AmortizedNPESolver,
     PerDatasetSolver,
     PriorOnlyNegativeControl,
-    build_repeated_families,
-    evaluate_repeated_family,
-    format_repeated_report,
+    build_amortized_families,
+    build_sbi_families,
+    evaluate_amortized_family,
+    evaluate_sbi_family,
+    format_amortized_report,
+    format_sbi_report,
     meter_training,
 )
 
@@ -116,15 +119,15 @@ def run_evidence_arena(n_replicates: int = 5) -> str:
     return "\n".join(out)
 
 
-def run_repeated_arena(train_budget: int = 1200, n_eval: int = 40) -> str:
-    families = build_repeated_families()
+def run_amortized_arena(train_budget: int = 1200, n_eval: int = 40) -> str:
+    families = build_amortized_families()
     sections: list[str] = []
     for f_idx, fam in enumerate(families):
         prior_ctrl, art_prior = meter_training(PriorOnlyNegativeControl, fam, train_budget=0, seed=100 + f_idx)
         per_ds, art_per = meter_training(PerDatasetSolver, fam, train_budget=0, seed=200 + f_idx)
         amort, art_amort = meter_training(AmortizedNPESolver, fam, train_budget=train_budget, seed=300 + f_idx)
 
-        rep = evaluate_repeated_family(
+        rep = evaluate_amortized_family(
             fam,
             [
                 (prior_ctrl, art_prior),
@@ -135,7 +138,30 @@ def run_repeated_arena(train_budget: int = 1200, n_eval: int = 40) -> str:
             infer_budget=180,
             seed=5000 + f_idx * 100,
         )
-        sections.append(format_repeated_report(rep))
+        sections.append(format_amortized_report(rep))
+    return "\n\n".join(sections)
+
+
+def run_sbi_arena(train_budget: int = 1200, n_eval: int = 40) -> str:
+    families = build_sbi_families()
+    sections: list[str] = []
+    for f_idx, fam in enumerate(families):
+        prior_ctrl, art_prior = meter_training(PriorOnlyNegativeControl, fam, train_budget=0, seed=1100 + f_idx)
+        per_ds, art_per = meter_training(PerDatasetSolver, fam, train_budget=0, seed=1200 + f_idx)
+        amort, art_amort = meter_training(AmortizedNPESolver, fam, train_budget=train_budget, seed=1300 + f_idx)
+
+        rep = evaluate_sbi_family(
+            fam,
+            [
+                (prior_ctrl, art_prior),
+                (per_ds, art_per),
+                (amort, art_amort),
+            ],
+            n_eval=n_eval,
+            infer_budget=180,
+            seed=6000 + f_idx * 100,
+        )
+        sections.append(format_sbi_report(rep))
     return "\n\n".join(sections)
 
 
@@ -186,24 +212,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run apin v3 Slice 3 arenas end-to-end.")
     parser.add_argument("--write-report", type=Path, default=None, help="Optional markdown report path.")
     parser.add_argument("--evidence-reps", type=int, default=5)
-    parser.add_argument("--repeated-eval", type=int, default=40)
+    parser.add_argument("--sbi-eval", type=int, default=40)
     parser.add_argument("--audit-clean", type=int, default=150)
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     ev_md = run_evidence_arena(n_replicates=args.evidence_reps)
     t1 = time.perf_counter()
-    rep_md = run_repeated_arena(n_eval=args.repeated_eval)
+    amort_md = run_amortized_arena(n_eval=args.sbi_eval)
     t2 = time.perf_counter()
-    aud_md = run_audit_arena(n_eval_clean=args.audit_clean)
+    sbi_md = run_sbi_arena(n_eval=args.sbi_eval)
     t3 = time.perf_counter()
+    aud_md = run_audit_arena(n_eval_clean=args.audit_clean)
+    t4 = time.perf_counter()
 
     full_md = "\n".join(
         [
-            "# Slice 3 Report — `evidence`, `repeated(K)` (Amortized & SBI), and `audit` Arenas",
+            "# Slice 3 Report — `evidence`, `amortized`, `sbi`, and `audit` Arenas",
             "",
             f"Executed end-to-end via `uv run python scripts/run_slice3_arenas.py` "
-            f"(evidence: `{t1 - t0:.2f}s`, repeated: `{t2 - t1:.2f}s`, audit: `{t3 - t2:.2f}s`, total: `{t3 - t0:.2f}s`).",
+            f"(evidence: `{t1 - t0:.2f}s`, amortized: `{t2 - t1:.2f}s`, sbi: `{t3 - t2:.2f}s`, audit: `{t4 - t3:.2f}s`, total: `{t4 - t0:.2f}s`).",
             "",
             "---",
             "",
@@ -213,13 +241,19 @@ def main() -> None:
             "",
             "---",
             "",
-            "## 2. `repeated(K)` Arena (Amortized Posterior Inference & Simulator-Only SBI)",
+            "## 2. `amortized` Arena (Tractable-Likelihood Repeated-K Posterior Inference)",
             "",
-            rep_md,
+            amort_md,
             "",
             "---",
             "",
-            "## 3. `audit` Arena (Posterior Diagnostics & Failure Detection)",
+            "## 3. `sbi` Arena (Simulator-Only Likelihood-Free Inference)",
+            "",
+            sbi_md,
+            "",
+            "---",
+            "",
+            "## 4. `audit` Arena (Posterior Diagnostics & Failure Detection)",
             "",
             aud_md,
             "",
