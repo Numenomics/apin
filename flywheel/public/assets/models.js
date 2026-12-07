@@ -209,6 +209,10 @@
       pair("Codex Mode", c.codex_mode),
       pair("Protocol / Release", `${c.protocol_id} · ${c.release_id}`),
       pair("Wall Time", `${fmt.dur(c.wall_s_used)} used / ${fmt.dur(c.wall_s_cap)} cap`),
+      ...((c.budget_tier || data.meta?.budget_tier) ? [pair("Budget Tier", c.budget_tier || data.meta.budget_tier)] : []),
+      ...((isNum(c.continuation_turns) || isNum(data.meta?.continuation_turns))
+        ? [pair("Continuation Turns", fmt.int(isNum(c.continuation_turns) ? c.continuation_turns : data.meta.continuation_turns))]
+        : []),
       pair("Tokens / Cost", `${fmt.int(c.tokens_total)} tokens${isNum(c.cost_usd) ? ` · ${fmt.usd(c.cost_usd)}` : ""}`),
       pair("Iterations", fmt.int(c.iterations)),
       pair("Stop Reason", STOP_LABELS[c.stopped_reason] || c.stopped_reason),
@@ -248,10 +252,10 @@
       const caseRows = cases
         .map(
           (cs) =>
-            `<tr><td class="mono">${esc(cs.case || cs.id || "—")}</td>` +
+            `<tr><td class="mono">${esc(cs.case_id || cs.case || cs.id || "—")}</td>` +
             `<td class="num mono">${isNum(cs.score) ? fmt.score(cs.score, 4) : "—"}</td>` +
             `<td class="num mono">${isNum(cs.wall_s) ? fmt.wall(cs.wall_s) : "—"}</td>` +
-            `<td class="sub">${esc(cs.status || cs.failure_mode || "ok")}</td></tr>`
+            `<td class="sub">${esc(cs.failure_diagnosis || cs.status || cs.failure_mode || "ok")}</td></tr>`
         )
         .join("");
       perCaseHtml =

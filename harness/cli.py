@@ -312,6 +312,11 @@ def _main(argv: list[str] | None = None) -> int:
     bb.add_argument("--release", required=True, help="release identifier, e.g. v3-bench-r1")
     bb.add_argument("--out", type=Path, required=True, help="output directory for the stripped workspace")
     bb.add_argument("--codex", choices=("off", "on"), default="off", help="include stripped technique cards (default: off)")
+    bb.add_argument("--tier", choices=("quick", "standard", "marathon"), default=None, help="optional long-horizon budget tier (quick|standard|marathon)")
+    bb.add_argument("--wall-cap", "--wall-cap-s", dest="wall_cap", type=float, default=None, help="override wall-time cap in seconds")
+    bb.add_argument("--eval-cap", type=int, default=None, help="override public_eval invocation cap")
+    bb.add_argument("--max-continuation-turns", type=int, default=None, help="override max continuation turns")
+    bb.add_argument("--min-budget-utilization", type=float, default=None, help="override minimum wall-time budget utilization fraction (0.0-1.0)")
 
     mb = sub.add_parser("model-bench", help="run an offline model autoresearch campaign and score on sealed holdout")
     mb.add_argument("--model", required=True, help="pinned model identifier")
@@ -319,9 +324,12 @@ def _main(argv: list[str] | None = None) -> int:
     mb.add_argument("--release", default="v3-bench-r1", help="release identifier (default: v3-bench-r1)")
     mb.add_argument("--harness", default="custom", help="agent harness name")
     mb.add_argument("--codex", choices=("off", "on"), default="off", help="include stripped codex cards (default: off)")
-    mb.add_argument("--wall-cap", type=float, default=300.0, help="wall-time cap in seconds (default: 300)")
+    mb.add_argument("--tier", choices=("quick", "standard", "marathon"), default=None, help="budget tier (quick|standard|marathon); explicit caps override tier defaults")
+    mb.add_argument("--wall-cap", "--wall-cap-s", dest="wall_cap", type=float, default=None, help="wall-time cap in seconds (overrides tier default; default 300 without tier)")
     mb.add_argument("--token-cap", type=int, default=None, help="optional hard token cap")
-    mb.add_argument("--eval-cap", type=int, default=200, help="public_eval invocation cap (default: 200)")
+    mb.add_argument("--eval-cap", type=int, default=None, help="public_eval invocation cap (overrides tier default; default 200 without tier)")
+    mb.add_argument("--max-continuation-turns", type=int, default=None, help="max anti-early-stop continuation turns (overrides tier default; default 1 without tier)")
+    mb.add_argument("--min-budget-utilization", type=float, default=None, help="minimum wall-time utilization fraction before stopping (0.0-1.0)")
     mb.add_argument("--replicates", type=int, default=2, help="held-out referee replicates per case (default: 2)")
     mb.add_argument(
         "--agent-cmd",
@@ -355,6 +363,12 @@ def _main(argv: list[str] | None = None) -> int:
     # Backward-compatible legacy `apin v3 <subcommand>` alias without exposing `v3` in `--help`.
     if raw_argv and raw_argv[0] == "v3":
         raw_argv = raw_argv[1:] if len(raw_argv) > 1 else ["--help"]
+    # Support both `apin model-bench <flags>` and `apin model-bench run|export-bundle <flags>`.
+    if len(raw_argv) >= 2 and raw_argv[0] == "model-bench":
+        if raw_argv[1] == "run":
+            raw_argv = ["model-bench", *raw_argv[2:]]
+        elif raw_argv[1] == "export-bundle":
+            raw_argv = ["bench-bundle", *raw_argv[2:]]
 
     a = ap.parse_args(raw_argv)
     if a.cmd == "list":
@@ -476,6 +490,11 @@ def _main(argv: list[str] | None = None) -> int:
             a.release,
             a.out,
             include_codex=(a.codex == "on"),
+            budget_tier=a.tier,
+            wall_cap_seconds=a.wall_cap,
+            eval_cap=a.eval_cap,
+            max_continuation_turns=a.max_continuation_turns,
+            min_budget_utilization=a.min_budget_utilization,
         )
         print(
             json.dumps(
@@ -486,6 +505,7 @@ def _main(argv: list[str] | None = None) -> int:
                     "bundle_digest": info.bundle_digest,
                     "public_case_ids": list(info.public_case_ids),
                     "include_codex": info.include_codex,
+                    "budget_tier": a.tier,
                     "files": list(info.files),
                 },
                 indent=2,
@@ -540,9 +560,12 @@ def _main(argv: list[str] | None = None) -> int:
                 harness=a.harness,
                 agent_cmd=agent_cmd,
                 include_codex=(a.codex == "on"),
+                budget_tier=a.tier,
                 wall_cap_seconds=a.wall_cap,
                 token_cap=a.token_cap,
                 eval_cap=a.eval_cap,
+                max_continuation_turns=a.max_continuation_turns,
+                min_budget_utilization=a.min_budget_utilization,
                 proxy=proxy,
                 allow_insecure_local_smoke=a.allow_insecure_local_smoke,
                 n_holdout_replicates=a.replicates,

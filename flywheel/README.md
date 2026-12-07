@@ -8,18 +8,21 @@ Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.
 
 | URL | File | What it shows | Data |
 | --- | --- | --- | --- |
-| `/` | `public/index.html` | apin v3 overview, 6 arena cards, live stats, and interactive mode-hopping vs. per-run $S(b, r)$ browser demo | `/api/overview`, `data/v3_baseline.json` |
-| `/arenas/` | `public/arenas/index.html` | Strictly unpooled per-`(arena, hardware_profile, suite)` leaderboards for `posterior`, `evidence`, `repeated`, `audit`, `optimum`, and `pde` with inline elevator pitches, Pareto / $K$-crossover / TPR-vs-FPR charts, separated negative controls, SciML diagnostics, and ancestor lineage drawer | `/api/leaderboard`, `/api/submissions/:id`, `data/v3_baseline.json` |
-| `/autoresearch/` | `public/autoresearch/index.html` | Chronological frontier progression charts labeled by `delta_summary`, frontier leader card with standalone `method_summary`, DuoDiscover yardstick fidelity widget, searchable submissions, notes, negative memory, and active claims | `/api/overview`, `/api/progression`, `/api/submissions`, `/api/notes`, `/api/negative-memory`, `/api/claims`, `/api/yardstick-fidelity` |
+| `/` | `public/index.html` | Plain-English apin v3 overview, 7 arena cards, live stats, and interactive mode-hopping vs. per-run $S(b, r)$ browser demo | `/api/overview`, `data/v3_baseline.json` |
+| `/benchmarks/` | `public/benchmarks/index.html` | Unified strictly unpooled leaderboards & chronological autoresearch progression for `posterior`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, and `pde` | `/api/leaderboard`, `/api/progression`, `/api/submissions/:id`, `data/v3_baseline.json` |
+| `/models/` | `public/models/index.html` | Offline Model Autoresearch Benchmark leaderboard with budget tiers, continuation turns, and public-vs-held-out campaign drawers | `/api/model-bench`, `data/model_bench_snapshot.json` |
 
 ## Deploy (Cloudflare Free Plan)
 
-Because Flywheel is a clean-slate schema with a single `schema.sql` (no legacy migrations), initialize a fresh D1 database and seed the verified Slice 1–6 + SOTA baselines:
+Initialize a fresh D1 database with `schema.sql` (or apply incremental SQL migrations in `migrations/` when upgrading an existing v3 database) and seed the verified Slice 1–6 + SOTA baselines:
 
 ```bash
 cd flywheel
 npm ci --ignore-scripts
+# Fresh database:
 npx wrangler d1 execute apin-flywheel --remote --yes --file=./schema.sql
+# Existing v3 database upgrading model_bench_campaigns with budget_tier & continuation_turns:
+# npx wrangler d1 execute apin-flywheel --remote --yes --file=./migrations/0002_model_bench_budget_tier.sql
 uv run python ./seed_v3.py
 npx wrangler d1 execute apin-flywheel --remote --yes --file=./seed.sql
 npx wrangler deploy

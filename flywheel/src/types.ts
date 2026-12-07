@@ -321,6 +321,8 @@ export interface ModelBenchCampaignRow {
   tokens_total: number;
   cost_usd: number | null;
   iterations: number;
+  budget_tier: string | null;
+  continuation_turns: number;
   stopped_reason: "self_declared" | "wall_cap" | "token_cap" | "eval_cap" | "error";
   infra_status: "ok" | "infra_error";
   artifact_sha256: string | null;

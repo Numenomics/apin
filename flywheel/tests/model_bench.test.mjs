@@ -744,4 +744,169 @@ describe("Offline Model Autoresearch Benchmark (/api/model-bench)", () => {
     assert.ok(corruptRow);
     assert.equal(corruptRow.rank, null);
   });
+
+  it("persists and returns budget_tier and continuation_turns across POST, GET list, and GET detail (S8)", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    const created = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:s8:tier-roundtrip",
+          budget_tier: "marathon",
+          continuation_turns: 7,
+        }),
+        evals: [
+          {
+            checkpoint_label: "final",
+            split: "heldout",
+            native_metric_name: "S_standard",
+            native_metric_value: 0.84,
+            metric_direction: "higher_is_better",
+            eligibility: "eligible",
+            normalized_utility: 0.84,
+            eval_digest: "sha256:s8-held",
+          },
+        ],
+      },
+      ADMIN
+    );
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+
+    const detail = await reqJson(env, "GET", "/api/model-bench/mb:s8:tier-roundtrip");
+    assert.equal(detail.status, 200);
+    assert.equal(detail.json.campaign.budget_tier, "marathon");
+    assert.equal(detail.json.campaign.continuation_turns, 7);
+
+    const list = await reqJson(env, "GET", "/api/model-bench?arena=posterior");
+    assert.equal(list.status, 200);
+    const row = list.json.runs.find((r) => r.id === "mb:s8:tier-roundtrip");
+    assert.ok(row);
+    assert.equal(row.budget_tier, "marathon");
+    assert.equal(row.continuation_turns, 7);
+
+    // Defaults when omitted: budget_tier=null, continuation_turns=1
+    const defaulted = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      { campaign: sampleCampaign({ id: "mb:s8:default" }), evals: [] },
+      ADMIN
+    );
+    assert.equal(defaulted.status, 201);
+    const defDetail = await reqJson(env, "GET", "/api/model-bench/mb:s8:default");
+    assert.equal(defDetail.status, 200);
+    assert.equal(defDetail.json.campaign.budget_tier, null);
+    assert.equal(defDetail.json.campaign.continuation_turns, 1);
+
+    // Validation rejects negative / non-integer continuation_turns
+    const badTurns = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      { campaign: sampleCampaign({ id: "mb:s8:bad-turns", continuation_turns: -2 }), evals: [] },
+      ADMIN
+    );
+    assert.equal(badTurns.status, 400);
+    assert.equal(badTurns.json.field, "continuation_turns");
+  });
+
+  it("upgrades an existing v3 model_bench_campaigns table via migrations/0002_model_bench_budget_tier.sql (S8)", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const migSql = fs.readFileSync(
+      path.join(dir, "..", "migrations", "0002_model_bench_budget_tier.sql"),
+      "utf8"
+    );
+
+    const { sqlite, env } = makeEnv({ apiKey: ADMIN_KEY });
+    // Recreate model_bench_campaigns in its pre-upgrade v3 shape (without budget_tier/continuation_turns)
+    sqlite.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE model_bench_evals;
+      DROP TABLE model_bench_campaigns;
+      CREATE TABLE model_bench_campaigns (
+        id TEXT PRIMARY KEY,
+        protocol_id TEXT NOT NULL,
+        release_id TEXT NOT NULL,
+        manifest_digest TEXT NOT NULL,
+        model TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        harness_version TEXT,
+        codex_mode TEXT NOT NULL CHECK (codex_mode IN ('on', 'off')),
+        arena TEXT NOT NULL,
+        hardware_profile TEXT NOT NULL,
+        suite TEXT NOT NULL,
+        wall_s_cap REAL NOT NULL,
+        wall_s_used REAL NOT NULL,
+        tokens_total INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL,
+        iterations INTEGER NOT NULL DEFAULT 0,
+        stopped_reason TEXT NOT NULL,
+        infra_status TEXT NOT NULL DEFAULT 'ok',
+        artifact_sha256 TEXT,
+        image_digest TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE model_bench_evals (
+        id TEXT PRIMARY KEY,
+        campaign_id TEXT NOT NULL REFERENCES model_bench_campaigns(id) ON DELETE CASCADE,
+        checkpoint_label TEXT NOT NULL,
+        split TEXT NOT NULL,
+        native_metric_name TEXT NOT NULL,
+        native_metric_value REAL,
+        metric_direction TEXT NOT NULL,
+        eligibility TEXT NOT NULL,
+        normalized_utility REAL,
+        auarc REAL,
+        failure_mode TEXT,
+        seed_panel_digest TEXT,
+        per_case_json TEXT NOT NULL DEFAULT '[]',
+        eval_digest TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO model_bench_campaigns (
+        id, protocol_id, release_id, manifest_digest, model, harness, codex_mode,
+        arena, hardware_profile, suite, wall_s_cap, wall_s_used, tokens_total,
+        iterations, stopped_reason, infra_status, created_at
+      ) VALUES (
+        'mb:legacy:pre-0002', 'apin-model-bench-v1', 'v3-bench-r1', 'sha256:leg',
+        'legacy-model', 'custom', 'off', 'posterior', 'cpu-1', 'frontier',
+        900.0, 120.0, 100, 3, 'self_declared', 'ok', '2026-12-06T00:00:00Z'
+      );
+      PRAGMA foreign_keys = ON;
+    `);
+
+    // Apply migration SQL cleanly
+    sqlite.exec(migSql);
+
+    // Existing row gets budget_tier=null, continuation_turns=1 and list/detail queries succeed
+    const listRes = await reqJson(env, "GET", "/api/model-bench?arena=posterior");
+    assert.equal(listRes.status, 200, JSON.stringify(listRes.json));
+    const legacyRow = listRes.json.runs.find((r) => r.id === "mb:legacy:pre-0002");
+    assert.ok(legacyRow);
+    assert.equal(legacyRow.budget_tier, null);
+    assert.equal(legacyRow.continuation_turns, 1);
+
+    // New campaign with explicit budget_tier & continuation_turns posts cleanly
+    const postRes = await reqJson(
+      env,
+      "POST",
+      "/api/model-bench",
+      {
+        campaign: sampleCampaign({
+          id: "mb:post-0002:new",
+          budget_tier: "standard",
+          continuation_turns: 4,
+        }),
+        evals: [],
+      },
+      ADMIN
+    );
+    assert.equal(postRes.status, 201, JSON.stringify(postRes.json));
+  });
 });

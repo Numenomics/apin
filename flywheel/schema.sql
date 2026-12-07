@@ -361,6 +361,8 @@ CREATE TABLE IF NOT EXISTS model_bench_campaigns (
   tokens_total INTEGER NOT NULL,
   cost_usd REAL,
   iterations INTEGER NOT NULL,
+  budget_tier TEXT,
+  continuation_turns INTEGER NOT NULL DEFAULT 1,
   stopped_reason TEXT NOT NULL CHECK (stopped_reason IN ('self_declared', 'wall_cap', 'token_cap', 'eval_cap', 'error')),
   infra_status TEXT NOT NULL DEFAULT 'ok' CHECK (infra_status IN ('ok', 'infra_error')),
   artifact_sha256 TEXT,

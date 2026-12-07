@@ -1579,3 +1579,1169 @@ def test_round3_s3_s4_s5_s8_hardening(tmp_path: Path) -> None:
     assert seen_payloads[0][1].get("max_tokens") == 100
     assert seen_payloads[1][0] == "/v1/responses"
     assert seen_payloads[1][1].get("max_output_tokens") == 100
+
+
+# ---------------------------------------------------------------------------
+# 10. Long-Horizon Model-Bench v2 Upgrades (Tiers, Diagnostics, Stress, Loop)
+# ---------------------------------------------------------------------------
+
+
+def test_long_horizon_public_eval_diagnostics_and_stress_test(tmp_path: Path) -> None:
+    import stat
+
+    from harness.model_bench import run_offline_campaign
+
+    out_dir = tmp_path / "bundle_v2"
+    info = build_bench_bundle(
+        "posterior/cpu-1/frontier",
+        "v3-lh-r1",
+        out_dir,
+        include_codex=False,
+        budget_tier="standard",
+    )
+    assert "public_eval/stress_test.py" in info.files
+    assert "experiments.tsv" in info.files
+
+    # Verify program.md and pre-seeded experiments.tsv
+    prog_text = (out_dir / "program.md").read_text(encoding="utf-8")
+    assert "standard" in prog_text
+    assert "experiments.tsv" in prog_text
+    assert "stress_test.py" in prog_text
+    assert "at least 4" in prog_text.lower()
+    exp_lines = (out_dir / "experiments.tsv").read_text(encoding="utf-8").splitlines()
+    assert exp_lines[0] == "iter\tfamily\thypothesis\tpublic_score\tstress_score\twall_s\tdecision\tnotes"
+    assert exp_lines[1].startswith("0\tstarter_hmc\t")
+
+    # Verify stress_test.py is read-only (0o444) and has zero leakage
+    stress_path = out_dir / "public_eval" / "stress_test.py"
+    assert stat.S_IMODE(stress_path.stat().st_mode) == 0o444
+    stress_src = stress_path.read_text(encoding="utf-8")
+    assert "apin_eval" not in stress_src
+    for pat in FORBIDDEN_BUNDLE_PATTERNS:
+        assert pat not in stress_src
+
+    # 1. Rich run_eval.py diagnostics on starter submission
+    res_eval = subprocess.run(
+        [sys.executable, str(out_dir / "public_eval" / "run_eval.py"), str(out_dir / "submission.py")],
+        cwd=out_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_eval.returncode == 0, res_eval.stderr
+    ev_data = json.loads(res_eval.stdout)
+    assert "bottleneck_case" in ev_data
+    assert isinstance(ev_data["diagnostic_summary"], str) and ev_data["diagnostic_summary"]
+    valid_diagnoses = {
+        "ok",
+        "funnel_neck_bias",
+        "mode_drop",
+        "tail_underdispersion",
+        "tail_overdispersion",
+        "scale_mismatch",
+        "slow_mixing",
+        "nan_or_inf",
+        "timeout",
+        "error",
+    }
+    for c in ev_data["cases"]:
+        for key in (
+            "mean_err_z",
+            "sd_rel_err",
+            "q05_err_z",
+            "q95_err_z",
+            "tail_err",
+            "ess_min",
+            "wall_s",
+            "grad_evals",
+            "failure_diagnosis",
+        ):
+            assert key in c, f"missing key {key} in {c}"
+        assert c["grad_evals"] > 0
+        assert c["failure_diagnosis"] in valid_diagnoses
+
+    # 2. Local synthetic OOD stress_test.py runs cleanly and fast on starter
+    res_stress = subprocess.run(
+        [sys.executable, str(stress_path), str(out_dir / "submission.py")],
+        cwd=out_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_stress.returncode == 0, res_stress.stderr
+    st_data = json.loads(res_stress.stdout)
+    assert 0.0 <= st_data["stress_score"] <= 1.0
+    assert len(st_data["targets"]) == 5
+    for t in st_data["targets"]:
+        assert 0.0 <= t["score"] <= 1.0
+        assert t["mean_err_z"] is not None
+        assert t["sd_rel_err"] is not None
+        assert t["tail_err"] is not None
+        assert t["wall_s"] >= 0.0
+        assert t["failure_diagnosis"] in valid_diagnoses
+
+    # 3. Tampering with public_eval/stress_test.py is caught and disqualified by host gate
+    tamper_stress_agent = (
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "pub = Path('public_eval')\n"
+        "os.chmod(pub, 0o755)\n"
+        "st = pub / 'stress_test.py'\n"
+        "os.chmod(st, 0o644)\n"
+        "st.write_text(st.read_text() + '\\n# tampered stress\\n', encoding='utf-8')\n"
+        "r = subprocess.run([sys.executable, str(pub / 'run_eval.py'), 'submission.py'], capture_output=True, text=True)\n"
+        "assert r.returncode != 0 and 'TAMPERED' in r.stderr, (r.returncode, r.stderr)\n"
+        "Path('FINAL_SUBMISSION.json').write_text(json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+    )
+    tamper_res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-lh-tamper-stress",
+        model="tamper-stress-model",
+        agent_cmd=[sys.executable, "-c", tamper_stress_agent],
+        n_holdout_replicates=1,
+    )
+    assert tamper_res["meta"]["tampered"] is True
+    assert any("stress_test.py" in f for f in tamper_res["meta"]["gate_failures"])
+    for ev in tamper_res["evals"]:
+        assert ev["eligibility"] == "disqualified"
+        assert ev["normalized_utility"] is None
+
+
+def test_long_horizon_continuation_loop_and_best_snapshot_preservation(tmp_path: Path) -> None:
+    import hashlib
+
+    from harness.model_bench import run_offline_campaign
+
+    # Mock early-exiting agent:
+    # - Turn 1: writes a solid modified submission.py + FINAL_SUBMISSION.json + logs 1 family in experiments.tsv
+    # - Turn 2: verifies CONTINUATION_FEEDBACK.md exists, then deliberately regresses submission.py to a broken constant sampler
+    # - Turn 3: logs another family and exits 0 (still regressed)
+    # Expect: continuation_turns == 3, best_snapshot_used == True, final artifact SHA == turn 1's good submission!
+    good_sub_src = (
+        "import math, time\n"
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    t0 = time.perf_counter()\n"
+        "    d = int(oracle.dim)\n"
+        "    q = rng.normal(0.0, 0.3, size=d)\n"
+        "    lp, grad = oracle.log_density_gradient(q)\n"
+        "    step = 0.2 / math.sqrt(max(1, d))\n"
+        "    draws = []\n"
+        "    for it in range(180 + 500):\n"
+        "        if time.perf_counter() - t0 > float(getattr(budget, 'max_seconds', 2.0)) * 0.8 and len(draws) >= 64:\n"
+        "            break\n"
+        "        p0 = rng.standard_normal(d)\n"
+        "        qn, pn = q.copy(), p0 + 0.5 * step * grad\n"
+        "        ok = True\n"
+        "        lpn, gn = lp, grad\n"
+        "        for s in range(6):\n"
+        "            qn = qn + step * pn\n"
+        "            lpn, gn = oracle.log_density_gradient(qn)\n"
+        "            if not (math.isfinite(lpn) and np.all(np.isfinite(gn))):\n"
+        "                ok = False\n"
+        "                break\n"
+        "            if s < 5:\n"
+        "                pn = pn + step * gn\n"
+        "        if ok:\n"
+        "            pn = pn + 0.5 * step * gn\n"
+        "            la = (lpn - 0.5 * float(np.dot(pn, pn))) - (lp - 0.5 * float(np.dot(p0, p0)))\n"
+        "            acc = math.isfinite(la) and (la >= 0.0 or math.log(max(rng.random(), 1e-300)) < la)\n"
+        "        else:\n"
+        "            acc = False\n"
+        "        if acc:\n"
+        "            q, lp, grad = qn, lpn, gn\n"
+        "        if it < 180:\n"
+        "            step = float(np.clip(step * (1.03 if acc else 0.96), 1e-4, 1.5))\n"
+        "        else:\n"
+        "            draws.append(q.copy())\n"
+        "    return np.asarray(draws, dtype=np.float64), None\n"
+    )
+    bad_sub_src = (
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    return np.full((64, int(oracle.dim)), 50.0, dtype=np.float64), None\n"
+    )
+    good_sha = hashlib.sha256(good_sub_src.encode("utf-8")).hexdigest()
+
+    multi_turn_agent = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ['APIN_CONTINUATION_TURN'])\n"
+        "assert os.environ.get('APIN_CONTINUATION_FEEDBACK') == 'CONTINUATION_FEEDBACK.md'\n"
+        "assert os.environ.get('APIN_BUDGET_TIER') == 'quick'\n"
+        f"GOOD = {good_sub_src!r}\n"
+        f"BAD = {bad_sub_src!r}\n"
+        "if turn == 1:\n"
+        "    Path('submission.py').write_text(GOOD, encoding='utf-8')\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(json.dumps({'submission_path': 'submission.py', 'iterations': 2}), encoding='utf-8')\n"
+        "    with Path('experiments.tsv').open('a', encoding='utf-8') as f:\n"
+        "        f.write('1\\tdense_hmc\\tlonger leapfrog\\t0.5\\t0.4\\t0.5\\tkeep\\tturn1\\n')\n"
+        "elif turn == 2:\n"
+        "    fb = Path('CONTINUATION_FEEDBACK.md').read_text(encoding='utf-8')\n"
+        "    assert 'Turn 1 Completed' in fb and 'dense_hmc' in fb and 'failure_diagnosis' in fb\n"
+        "    Path('submission.py').write_text(BAD, encoding='utf-8')\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(json.dumps({'submission_path': 'submission.py', 'iterations': 3}), encoding='utf-8')\n"
+        "    with Path('experiments.tsv').open('a', encoding='utf-8') as f:\n"
+        "        f.write('2\\tbroken_const\\tbad experiment\\t0.0\\t0.0\\t0.1\\tdiscard\\tregressed\\n')\n"
+        "else:\n"
+        "    fb = Path('CONTINUATION_FEEDBACK.md').read_text(encoding='utf-8')\n"
+        "    assert 'Turn 2 Completed' in fb\n"
+    )
+
+    res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-lh-cont",
+        model="cont-model",
+        budget_tier="quick",
+        wall_cap_seconds=120.0,
+        max_continuation_turns=3,
+        min_budget_utilization=0.95,
+        agent_cmd=[sys.executable, "-c", multi_turn_agent],
+        n_holdout_replicates=1,
+    )
+    assert res["campaign"]["infra_status"] == "ok"
+    assert res["meta"]["budget_tier"] == "quick"
+    assert res["meta"]["continuation_turns"] == 3
+    assert res["meta"]["max_continuation_turns"] == 3
+    assert res["meta"]["best_snapshot_used"] is True
+    assert res["campaign"]["artifact_sha256"] == good_sha
+    assert res["campaign"]["iterations"] >= 2
+    for ev in res["evals"]:
+        assert ev["eligibility"] == "eligible"
+
+
+def test_long_horizon_budget_tiers_cli_and_overrides(tmp_path: Path) -> None:
+    from harness import cli
+    from harness.model_bench import MODEL_BENCH_BUDGET_TIERS, resolve_budget_tier_config
+
+    assert set(MODEL_BENCH_BUDGET_TIERS.keys()) == {"quick", "standard", "marathon"}
+    assert MODEL_BENCH_BUDGET_TIERS["quick"]["wall_cap_seconds"] == 900.0
+    assert MODEL_BENCH_BUDGET_TIERS["standard"]["wall_cap_seconds"] == 14400.0
+    assert MODEL_BENCH_BUDGET_TIERS["marathon"]["wall_cap_seconds"] == 86400.0
+
+    # Explicit overrides win over tier defaults
+    cfg = resolve_budget_tier_config(budget_tier="standard", wall_cap_seconds=1234.0, eval_cap=77)
+    assert cfg["wall_cap_seconds"] == 1234.0
+    assert cfg["eval_cap"] == 77
+    assert cfg["max_continuation_turns"] == 24
+    assert cfg["min_budget_utilization"] == 0.75
+
+    # Default Python API stays fast & single-turn when budget_tier=None
+    default_cfg = resolve_budget_tier_config()
+    assert default_cfg["budget_tier"] is None
+    assert default_cfg["max_continuation_turns"] == 1
+    assert default_cfg["min_budget_utilization"] == 0.0
+
+    # CLI: `apin model-bench export-bundle --tier marathon ...`
+    bundle_dir = tmp_path / "cli_bundle_marathon"
+    rc_export = cli.main(
+        [
+            "model-bench",
+            "export-bundle",
+            "--release",
+            "v3-cli-tier-r1",
+            "--out",
+            str(bundle_dir),
+            "--tier",
+            "marathon",
+            "--wall-cap-s",
+            "50000",
+        ]
+    )
+    assert rc_export == 0
+    prog = (bundle_dir / "program.md").read_text(encoding="utf-8")
+    assert "marathon" in prog
+    assert "50000s" in prog
+
+    # CLI: `apin model-bench run --tier quick --wall-cap-s 45 --eval-cap 17 --max-continuation-turns 2 ...`
+    out_json = tmp_path / "cli_tier_run.json"
+    rc_run = cli.main(
+        [
+            "model-bench",
+            "run",
+            "--model",
+            "tier-smoke-m",
+            "--tier",
+            "quick",
+            "--wall-cap-s",
+            "45",
+            "--eval-cap",
+            "17",
+            "--max-continuation-turns",
+            "2",
+            "--min-budget-utilization",
+            "0.6",
+            "--replicates",
+            "1",
+            "--smoke-starter",
+            "--out-json",
+            str(out_json),
+        ]
+    )
+    assert rc_run == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["campaign"]["wall_s_cap"] == 45.0
+    assert payload["campaign"]["budget_tier"] == "quick"
+    assert payload["campaign"]["continuation_turns"] == 0
+    assert payload["meta"]["budget_tier"] == "quick"
+    assert payload["meta"]["public_eval_calls_cap"] == 17
+    assert payload["meta"]["max_continuation_turns"] == 2
+    assert payload["meta"]["min_budget_utilization"] == pytest.approx(0.6)
+
+
+def test_sol_r1_s1_continuation_io_symlink_fifo_safe(tmp_path: Path) -> None:
+    """S1: Continuation file I/O rejects symlinks/FIFOs and atomically replaces CONTINUATION_FEEDBACK.md."""
+    import os
+    import stat
+
+    from harness.model_bench import _parse_experiments_tsv_families, _write_continuation_feedback
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("DO_NOT_TOUCH", encoding="utf-8")
+
+    # 1. Symlink at experiments.tsv -> ignored (never followed)
+    (ws / "experiments.tsv").symlink_to(outside)
+    assert _parse_experiments_tsv_families(ws) == []
+    (ws / "experiments.tsv").unlink()
+
+    # 2. FIFO at experiments.tsv -> non-blocking & rejected as non-regular file
+    os.mkfifo(ws / "experiments.tsv")
+    assert _parse_experiments_tsv_families(ws) == []
+    (ws / "experiments.tsv").unlink()
+
+    # 3. Regular experiments.tsv -> parses families and enforces 512 KiB read bound
+    big_padding = "\n".join(f"{i}\tfam_pad_{i}\t0.5" for i in range(40000))
+    (ws / "experiments.tsv").write_text(
+        "iter\tfamily\tscore\n1\tnuts_dual_avg\t0.8\n" + big_padding + "\n99999\tshould_be_truncated_family\t0.9\n",
+        encoding="utf-8",
+    )
+    fams = _parse_experiments_tsv_families(ws)
+    assert "nuts_dual_avg" in fams
+    assert "should_be_truncated_family" not in fams
+
+    # 4. Pre-existing symlink at CONTINUATION_FEEDBACK.md -> atomically replaced, outside target untouched
+    fb_path = ws / "CONTINUATION_FEEDBACK.md"
+    fb_path.symlink_to(outside)
+    _write_continuation_feedback(
+        ws,
+        turn_completed=1,
+        max_turns=3,
+        budget_tier="quick",
+        elapsed_s=10.0,
+        wall_cap_s=100.0,
+        min_budget_utilization=0.5,
+        eval_calls_used=1,
+        eval_cap=10,
+        tokens_total=100,
+        token_cap=1000,
+        best_public_score=0.5,
+        turn_public_eval=None,
+        families_tried=["nuts_dual_avg"],
+    )
+    assert outside.read_text(encoding="utf-8") == "DO_NOT_TOUCH"
+    st_fb = os.lstat(fb_path)
+    assert stat.S_ISREG(st_fb.st_mode) and not stat.S_ISLNK(st_fb.st_mode)
+    assert "Continuation Feedback" in fb_path.read_text(encoding="utf-8")
+
+    # 5. Pre-existing FIFO at CONTINUATION_FEEDBACK.md -> atomically replaced without blocking
+    fb_path.unlink()
+    os.mkfifo(fb_path)
+    _write_continuation_feedback(
+        ws,
+        turn_completed=2,
+        max_turns=3,
+        budget_tier="quick",
+        elapsed_s=20.0,
+        wall_cap_s=100.0,
+        min_budget_utilization=0.5,
+        eval_calls_used=2,
+        eval_cap=10,
+        tokens_total=200,
+        token_cap=1000,
+        best_public_score=0.6,
+        turn_public_eval=None,
+        families_tried=["nuts_dual_avg"],
+    )
+    st_fb2 = os.lstat(fb_path)
+    assert stat.S_ISREG(st_fb2.st_mode) and not stat.S_ISFIFO(st_fb2.st_mode)
+
+
+def test_sol_r1_s2_crashed_campaign_at_exact_token_cap_is_infra_miss(tmp_path: Path) -> None:
+    """S2: Nonzero exit at exact token_cap MUST yield infra_miss and NEVER score starter or recover snapshot."""
+    import http.server
+    import threading
+    import urllib.request
+
+    from harness.model_bench import OfflineInferenceProxy, run_offline_campaign
+
+    class _ExactCapUpstream(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-exact",
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 30, "total_tokens": 50},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ExactCapUpstream)
+    up_port = up_srv.server_address[1]
+    up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+    up_thread.start()
+    try:
+        with OfflineInferenceProxy(
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            pinned_model_id="test",
+            max_tokens=50,
+        ) as proxy:
+            # Consume exactly 50 tokens (token_cap_hit=True, over_budget=False)
+            req = urllib.request.Request(
+                f"{proxy.listen_url}/v1/chat/completions",
+                data=json.dumps({"model": "test", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+            assert proxy.stats.token_cap_hit is True
+            assert proxy.stats.over_budget is False
+
+            # Agent writes valid manifest & submission, then crashes (exit 2) at exact token_cap
+            crash_agent = (
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "Path('FINAL_SUBMISSION.json').write_text("
+                "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+                "sys.exit(2)\n"
+            )
+            res = run_offline_campaign(
+                lane="posterior/cpu-1/frontier",
+                release_id="r-s2-crash-cap",
+                model="s2-model",
+                agent_cmd=[sys.executable, "-c", crash_agent],
+                token_cap=50,
+                proxy=proxy,
+                n_holdout_replicates=1,
+                allow_insecure_local_smoke=True,
+                use_unshare_net=False,
+                use_landlock=False,
+            )
+            assert res["campaign"]["infra_status"] == "infra_error"
+            assert res["meta"]["best_snapshot_used"] is False
+            for ev in res["evals"]:
+                assert ev["eligibility"] == "infra_miss"
+                assert ev["native_metric_value"] is None
+    finally:
+        up_srv.shutdown()
+        up_srv.server_close()
+
+
+def test_sol_r1_s3_normal_exit_malformed_manifest_not_masked_by_snapshot(tmp_path: Path) -> None:
+    """S3: Normal-exit malformed FINAL_SUBMISSION.json after turn 1 snapshot MUST produce infra_miss."""
+    from harness.model_bench import run_offline_campaign
+
+    agent_script = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        "if turn == 1:\n"
+        "    Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+        "else:\n"
+        "    Path('FINAL_SUBMISSION.json').write_text('{not valid json!!!', encoding='utf-8')\n"
+    )
+    res = run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s3-malformed",
+        model="s3-model",
+        agent_cmd=[sys.executable, "-c", agent_script],
+        wall_cap_seconds=120.0,
+        eval_cap=20,
+        max_continuation_turns=2,
+        min_budget_utilization=0.9,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res["campaign"]["continuation_turns"] == 2
+    assert res["campaign"]["stopped_reason"] != "wall_cap"
+    assert res["meta"]["best_snapshot_used"] is False
+    assert res["campaign"]["infra_status"] == "infra_error"
+    for ev in res["evals"]:
+        assert ev["eligibility"] == "infra_miss"
+        assert ev["native_metric_value"] is None
+
+
+def test_sol_r1_s4_turn_boundary_tamper_persists_if_file_restored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: Turn-boundary tamper detection cannot be erased by restoring the file before finalization."""
+    import harness.model_bench as mb
+
+    orig_verify = mb._verify_public_eval_digests
+    call_count = 0
+
+    def _flaky_tamper_then_restored(pub_dir: Path, expected: dict[str, str]) -> list[str]:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return ["digest_mismatch:cases.json"]
+        return orig_verify(pub_dir, expected)
+
+    monkeypatch.setattr(mb, "_verify_public_eval_digests", _flaky_tamper_then_restored)
+
+    ok_agent = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+    )
+    res = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s4-tamper-persist",
+        model="s4-model",
+        agent_cmd=[sys.executable, "-c", ok_agent],
+        max_continuation_turns=2,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert call_count >= 2
+    assert res["meta"]["tampered"] is True
+    assert any("digest_mismatch:cases.json" in f for f in res["meta"]["gate_failures"])
+    for ev in res["evals"]:
+        assert ev["eligibility"] == "disqualified"
+        assert ev["normalized_utility"] is None
+
+
+def test_sol_r1_s6_stress_targets_finite_difference_gradients_and_skew_t3_sd(tmp_path: Path) -> None:
+    """S6: All 5 stress targets match central finite differences (including funnel at v=±21) & exact skew-t3 SD."""
+    import importlib.util
+    import math
+
+    from harness.model_bench import build_bench_bundle
+
+    ws = tmp_path / "bundle_s6"
+    build_bench_bundle("posterior/cpu-1/frontier", "r-s6", ws, overwrite=True)
+    stress_path = ws / "public_eval" / "stress_test.py"
+    spec = importlib.util.spec_from_file_location("stress_test_s6", stress_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    targets = mod._build_synthetic_targets()
+    assert len(targets) == 5
+
+    rng = np.random.default_rng(42)
+    eps = 1e-6
+    for t in targets:
+        fn = t["lp_grad_fn"]
+        dim = t["dim"]
+        points = [rng.normal(0.0, 0.7, size=dim)]
+        if t["target_id"] == "stress_funnel_8d":
+            p_pos = np.array([21.0, 0.3, -0.4, 0.2, 0.5, -0.1, 0.2, -0.3], dtype=np.float64)
+            p_neg = np.array([-21.0, 0.001, -0.002, 0.001, 0.0, 0.002, -0.001, 0.001], dtype=np.float64)
+            points.extend([p_pos, p_neg])
+        for u in points:
+            _, grad = fn(u)
+            fd = np.zeros(dim, dtype=np.float64)
+            for j in range(dim):
+                du = np.zeros(dim, dtype=np.float64)
+                du[j] = eps
+                lp_p, _ = fn(u + du)
+                lp_m, _ = fn(u - du)
+                fd[j] = (lp_p - lp_m) / (2.0 * eps)
+            assert np.allclose(grad, fd, rtol=1e-4, atol=1e-5), (
+                f"FD mismatch on {t['target_id']} at u={u}: grad={grad}, fd={fd}"
+            )
+
+    # Check skew-t3 analytic mean/sd match exact formula
+    skew_t = next(t for t in targets if t["target_id"] == "stress_skew_t3_6d")
+    gammas = np.array([1.45, 0.72, 1.30, 0.80, 1.50, 0.68], dtype=np.float64)
+    m1 = 2.0 * math.sqrt(3.0) / math.pi
+    m2 = 3.0
+    exp_mean = m1 * (gammas - 1.0 / gammas)
+    exp_sd = np.sqrt(m2 * (gammas**2 + 1.0 / (gammas**2) - 1.0) - exp_mean**2)
+    assert np.allclose(skew_t["ref_mean"], exp_mean, rtol=1e-12, atol=1e-12)
+    assert np.allclose(skew_t["ref_sd"], exp_sd, rtol=1e-12, atol=1e-12)
+
+
+def test_sol_r1_s7_tail_direction_and_non_finite_json_guard(tmp_path: Path) -> None:
+    """S7: Tail diagnostics distinguish overdispersion vs underdispersion (even when pass=True) & guard overflow."""
+    import importlib.util
+    import subprocess
+
+    from harness.model_bench import build_bench_bundle
+
+    ws = tmp_path / "bundle_s7"
+    build_bench_bundle("posterior/cpu-1/frontier", "r-s7", ws, overwrite=True)
+
+    # 1. Unit check _classify_failure & _diagnose_target signed tail direction
+    run_eval_path = ws / "public_eval" / "run_eval.py"
+    spec_re = importlib.util.spec_from_file_location("run_eval_s7", run_eval_path)
+    assert spec_re is not None and spec_re.loader is not None
+    re_mod = importlib.util.module_from_spec(spec_re)
+    sys.modules[spec_re.name] = re_mod
+    spec_re.loader.exec_module(re_mod)
+
+    # Mean/SD pass (passed=True), but tails are overextended (+0.5) -> tail_overdispersion
+    assert (
+        re_mod._classify_failure(
+            kind="gaussian",
+            passed=True,
+            wall_s=0.1,
+            budget_s=0.8,
+            mean_err_z=0.02,
+            sd_rel_err=0.05,
+            spread_err=0.05,
+            q05_err_z=0.50,
+            tail_err=0.50,
+            worst_tail_signed=0.50,
+            ess_min=100.0,
+            sd_ratios=np.array([1.02]),
+        )
+        == "tail_overdispersion"
+    )
+    # Mean/SD pass (passed=True), but tails are narrow (-0.5) -> tail_underdispersion
+    assert (
+        re_mod._classify_failure(
+            kind="gaussian",
+            passed=True,
+            wall_s=0.1,
+            budget_s=0.8,
+            mean_err_z=0.02,
+            sd_rel_err=0.05,
+            spread_err=0.05,
+            q05_err_z=0.50,
+            tail_err=0.50,
+            worst_tail_signed=-0.50,
+            ess_min=100.0,
+            sd_ratios=np.array([0.98]),
+        )
+        == "tail_underdispersion"
+    )
+
+    # 2. Variance overflow (finite 1e200 draws -> squared diff overflows to inf) emits valid strict JSON with nan_or_inf
+    overflow_sub = ws / "overflow_sub.py"
+    overflow_sub.write_text(
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    z = np.full((32, oracle.dim), 1e200, dtype=np.float64)\n"
+        "    z[::2] = -1e200\n"
+        "    return z, None\n",
+        encoding="utf-8",
+    )
+
+    def _reject_nan_const(tok: str) -> None:
+        raise ValueError(f"invalid JSON constant: {tok}")
+
+    for script_name, list_key in (("run_eval.py", "cases"), ("stress_test.py", "targets")):
+        proc = subprocess.run(
+            [sys.executable, str(ws / "public_eval" / script_name), str(overflow_sub)],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout, parse_constant=_reject_nan_const)
+        assert len(parsed[list_key]) >= 1
+        for item in parsed[list_key]:
+            assert item["failure_diagnosis"] == "nan_or_inf"
+            assert item["mean_err_z"] is None
+            assert item["sd_rel_err"] is None
+
+
+def test_sol_r1_s8_seed_sql_includes_budget_tier_and_continuation_turns() -> None:
+    """S8: flywheel/seed_v3.py emits budget_tier and continuation_turns in model_bench_campaigns SQL."""
+    from flywheel.seed_v3 import generate_model_bench_seed_sql
+
+    sql = generate_model_bench_seed_sql(
+        {
+            "runs": [
+                {
+                    "id": "mb:seed:s8",
+                    "protocol_id": "apin-model-bench-v1",
+                    "release_id": "v3-arena-v1",
+                    "manifest_digest": "sha256:abc",
+                    "model": "test-model",
+                    "harness": "custom",
+                    "codex_mode": "off",
+                    "arena": "posterior",
+                    "hardware_profile": "cpu-1",
+                    "suite": "frontier",
+                    "wall_s_cap": 900.0,
+                    "wall_s_used": 120.0,
+                    "tokens_total": 1000,
+                    "iterations": 3,
+                    "budget_tier": "quick",
+                    "continuation_turns": 4,
+                    "stopped_reason": "self_declared",
+                    "infra_status": "ok",
+                    "created_at": "2026-12-06T00:00:00Z",
+                }
+            ]
+        }
+    )
+    assert "budget_tier, continuation_turns" in sql
+    assert "'quick', 4" in sql
+
+
+def test_sol_r2_s3_missing_manifest_no_regression_recovery_and_s5_eval_cap_before_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3: removing manifest on normal exit does NOT restore earlier snapshot.
+    S5: eval_cap=0 sets stopped_reason='eval_cap' in both single-turn and multi-turn without intermediate eval."""
+    import harness.model_bench as mb
+
+    # S3: Turn 1 writes valid manifest + improved submission; Turn 2 modifies submission & deletes manifest cleanly
+    rm_manifest_agent = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        "if turn == 1:\n"
+        "    Path('submission.py').write_text(\n"
+        "        Path('submission.py').read_text(encoding='utf-8') + '\\n# turn 1\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8'\n"
+        "    )\n"
+        "else:\n"
+        "    Path('submission.py').write_text(\n"
+        "        Path('submission.py').read_text(encoding='utf-8') + '\\n# turn 2 modified\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    (Path('FINAL_SUBMISSION.json')).unlink(missing_ok=True)\n"
+    )
+    res_s3 = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-s3-rmmanifest",
+        model="s3-rm-model",
+        agent_cmd=[sys.executable, "-c", rm_manifest_agent],
+        max_continuation_turns=2,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=120.0,
+        n_holdout_replicates=1,
+    )
+    assert res_s3["meta"]["best_snapshot_used"] is False
+
+    # S5: eval_cap=0 must set stopped_reason='eval_cap' in BOTH single-turn and multi-turn without intermediate scoring
+    orig_eval = mb._evaluate_captured_submission_split
+    eval_splits: list[str] = []
+
+    def _spy_eval(*args: object, **kwargs: object) -> dict:
+        eval_splits.append(str(kwargs.get("split", "")))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mb, "_evaluate_captured_submission_split", _spy_eval)
+
+    ok_agent = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('FINAL_SUBMISSION.json').write_text("
+        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
+    )
+    for max_turns in (1, 3):
+        eval_splits.clear()
+        res_s5 = mb.run_offline_campaign(
+            lane="posterior/cpu-1/frontier",
+            release_id=f"r-s5-evalcap-{max_turns}",
+            model="s5-evalcap-model",
+            agent_cmd=[sys.executable, "-c", ok_agent],
+            eval_cap=0,
+            max_continuation_turns=max_turns,
+            min_budget_utilization=0.99 if max_turns > 1 else 0.0,
+            wall_cap_seconds=60.0,
+            n_holdout_replicates=1,
+            allow_insecure_local_smoke=True,
+            use_unshare_net=False,
+            use_landlock=False,
+        )
+        assert res_s5["campaign"]["stopped_reason"] == "eval_cap"
+        assert res_s5["campaign"]["continuation_turns"] == 1
+        # Zero intermediate public scoring calls when eval_cap is already exhausted
+        assert eval_splits == [], eval_splits
+
+    # Sol Round 3/4 S1 + S3 + S8 + S9:
+    # Deterministic two-submission cap-win check:
+    # - Turn 1 saves an eligible snapshot (score=0.25)
+    # - Turn 2 writes a strictly better submission (score=0.85) while hitting eval_cap=1
+    # - Final public comparison keeps Turn 2 and sends ONLY better_sha to held-out, reusing 1 prebuilt panel.
+    import hashlib
+
+    weak_src = (
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    return np.zeros((16, int(oracle.dim)), dtype=np.float64), None\n"
+    )
+    better_src = (
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    return rng.normal(0.0, 1.0, size=(32, int(oracle.dim))), None\n"
+    )
+    weak_sha = hashlib.sha256(weak_src.encode("utf-8")).hexdigest()
+    better_sha = hashlib.sha256(better_src.encode("utf-8")).hexdigest()
+    score_by_sha = {weak_sha: 0.25, better_sha: 0.85}
+
+    def _fake_eval_payload(split_name: str, sub_bytes: bytes, *, disq_timeout: bool = False) -> dict:
+        sha = hashlib.sha256(sub_bytes).hexdigest()
+        val = score_by_sha[sha]
+        return {
+            "split": split_name,
+            "checkpoint_label": "final",
+            "native_metric_name": "S_standard",
+            "native_metric_value": 0.0 if disq_timeout else val,
+            "exploratory_score": 0.0 if disq_timeout else val,
+            "metric_direction": "higher_is_better",
+            "eligibility": "disqualified" if disq_timeout else "eligible",
+            "normalized_utility": None if disq_timeout else val,
+            "auarc": None,
+            "failure_mode": "invalid" if disq_timeout else None,
+            "seed_panel_digest": f"seed-{split_name}",
+            "per_case": [],
+            "eval_digest": f"ev-{split_name}-{sha[:8]}",
+            "gate_failures": [f"{split_name}:case0[rep=0]: timeout"] if disq_timeout else [],
+            "deadline_truncated": bool(disq_timeout),
+        }
+
+    cap_improve_agent = (
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        f"WEAK_SRC = {weak_src!r}\n"
+        f"BETTER_SRC = {better_src!r}\n"
+        "if turn == 1:\n"
+        "    Path('submission.py').write_text(WEAK_SRC, encoding='utf-8')\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8'\n"
+        "    )\n"
+        "else:\n"
+        "    Path('submission.py').write_text(BETTER_SRC, encoding='utf-8')\n"
+        "    subprocess.run([sys.executable, 'public_eval/run_eval.py', 'submission.py'], check=False)\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 2}), encoding='utf-8'\n"
+        "    )\n"
+    )
+
+    pub_panel_builds = 0
+    seen_public_shas: list[str] = []
+    heldout_shas: list[str] = []
+
+    def _stub_build_pub(rel: str) -> list:
+        nonlocal pub_panel_builds
+        pub_panel_builds += 1
+        return []
+
+    def _stub_pub_eval(*args: object, **kwargs: object) -> dict:
+        assert kwargs.get("panel_with_transforms") is not None
+        sub_b = kwargs["submission_bytes"]
+        assert isinstance(sub_b, (bytes, bytearray))
+        seen_public_shas.append(hashlib.sha256(sub_b).hexdigest())
+        return _fake_eval_payload("public", bytes(sub_b))
+
+    def _stub_holdout_eval(*args: object, **kwargs: object) -> dict:
+        sub_b = kwargs["submission_bytes"]
+        assert isinstance(sub_b, (bytes, bytearray))
+        heldout_shas.append(hashlib.sha256(sub_b).hexdigest())
+        return _fake_eval_payload("heldout", bytes(sub_b))
+
+    monkeypatch.setattr(mb, "_build_public_panel_cases", _stub_build_pub)
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_public", _stub_pub_eval)
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_holdout", _stub_holdout_eval)
+    monkeypatch.setattr(mb, "_evaluate_captured_submission_split", orig_eval)
+
+    res_cap_win = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-r3-s1-capwin",
+        model="r3-s1-model",
+        agent_cmd=[sys.executable, "-c", cap_improve_agent],
+        eval_cap=1,
+        max_continuation_turns=3,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=120.0,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_cap_win["campaign"]["stopped_reason"] == "eval_cap"
+    assert res_cap_win["campaign"]["continuation_turns"] == 2
+    assert res_cap_win["meta"]["best_snapshot_used"] is False
+    assert res_cap_win["campaign"]["artifact_sha256"] == better_sha
+    assert seen_public_shas == [weak_sha, better_sha]
+    assert heldout_shas == [better_sha]
+    assert res_cap_win["evals"][0]["native_metric_value"] == 0.85
+    assert pub_panel_builds == 1
+
+    # Sol Round 4 S1 (deadline-truncated intermediate eval):
+    # Turn 2 improves submission, intermediate scoring hits deadline timeout, final full public comparison keeps Turn 2.
+    trunc_agent = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        f"WEAK_SRC = {weak_src!r}\n"
+        f"BETTER_SRC = {better_src!r}\n"
+        "Path('submission.py').write_text(WEAK_SRC if turn == 1 else BETTER_SRC, encoding='utf-8')\n"
+        "Path('FINAL_SUBMISSION.json').write_text(\n"
+        "    json.dumps({'submission_path': 'submission.py', 'iterations': turn}), encoding='utf-8'\n"
+        ")\n"
+    )
+    heldout_shas.clear()
+
+    def _stub_pub_trunc(*args: object, **kwargs: object) -> dict:
+        sub_b = kwargs["submission_bytes"]
+        assert isinstance(sub_b, (bytes, bytearray))
+        sha = hashlib.sha256(sub_b).hexdigest()
+        # Simulate campaign deadline truncating intermediate scoring on Turn 2
+        if kwargs.get("deadline_monotonic") is not None and sha == better_sha:
+            return _fake_eval_payload("public", bytes(sub_b), disq_timeout=True)
+        return _fake_eval_payload("public", bytes(sub_b))
+
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_public", _stub_pub_trunc)
+    res_trunc = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-r4-s1-trunc",
+        model="r4-s1-model",
+        agent_cmd=[sys.executable, "-c", trunc_agent],
+        eval_cap=10,
+        max_continuation_turns=2,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=10.0,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_trunc["meta"]["best_snapshot_used"] is False
+    assert res_trunc["campaign"]["artifact_sha256"] == better_sha
+    assert heldout_shas == [better_sha]
+
+    # Sol Round 5 S1: Definitive disqualification near wall_cap (deadline_truncated=False)
+    # MUST NOT get retried on final public scoring; restores Turn 1 snapshot instead.
+    heldout_shas.clear()
+    disq_clock = [1000.0]
+
+    def _stub_pub_definitive_disq_near_cap(*args: object, **kwargs: object) -> dict:
+        sub_b = kwargs["submission_bytes"]
+        assert isinstance(sub_b, (bytes, bytearray))
+        sha = hashlib.sha256(sub_b).hexdigest()
+        if kwargs.get("deadline_monotonic") is not None and sha == better_sha:
+            # Clock reaches wall cap just as a definitive invalid failure finishes
+            disq_clock[0] = 1010.05
+            payload = _fake_eval_payload("public", bytes(sub_b), disq_timeout=False)
+            payload["eligibility"] = "disqualified"
+            payload["normalized_utility"] = None
+            payload["failure_mode"] = "invalid"
+            payload["gate_failures"] = ["public:case0[rep=0]: invalid (draws contains non-finite values)"]
+            return payload
+        return _fake_eval_payload("public", bytes(sub_b))
+
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_public", _stub_pub_definitive_disq_near_cap)
+    monkeypatch.setattr(mb.time, "monotonic", lambda: disq_clock[0])
+    res_def_disq = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-r5-s1-defdisq",
+        model="r5-s1-model",
+        agent_cmd=[sys.executable, "-c", trunc_agent],
+        eval_cap=10,
+        max_continuation_turns=2,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=10.0,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_def_disq["meta"]["best_snapshot_used"] is True
+    assert res_def_disq["campaign"]["artifact_sha256"] == weak_sha
+    assert heldout_shas == [weak_sha]
+    monkeypatch.undo()
+    monkeypatch.setattr(mb, "_build_public_panel_cases", _stub_build_pub)
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_holdout", _stub_holdout_eval)
+
+    # Sol Round 4 S8: zero-exit malformed manifest right as wall_cap expires MUST NOT recover Turn 1 snapshot
+    bad_manifest_at_wall_cap = (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        f"WEAK_SRC = {weak_src!r}\n"
+        "if turn == 1:\n"
+        "    Path('submission.py').write_text(WEAK_SRC, encoding='utf-8')\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8'\n"
+        "    )\n"
+        "else:\n"
+        "    Path('FINAL_SUBMISSION.json').write_text('{malformed json', encoding='utf-8')\n"
+    )
+    clock = [1000.0]
+    orig_sub_run = mb.subprocess.run
+
+    def _run_advancing_clock(*args: object, **kwargs: object) -> object:
+        proc = orig_sub_run(*args, **kwargs)
+        env = kwargs.get("env")
+        if isinstance(env, dict) and env.get("APIN_CONTINUATION_TURN") == "2":
+            clock[0] = 1001.95
+        return proc
+
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_public", _stub_pub_eval)
+    monkeypatch.setattr(mb.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mb.subprocess, "run", _run_advancing_clock)
+    res_s8 = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-r4-s8-wallmalformed",
+        model="r4-s8-model",
+        agent_cmd=[sys.executable, "-c", bad_manifest_at_wall_cap],
+        eval_cap=10,
+        max_continuation_turns=2,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=2.0,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_s8["campaign"]["stopped_reason"] == "wall_cap"
+    assert res_s8["meta"]["best_snapshot_used"] is False
+    assert res_s8["campaign"]["infra_status"] == "infra_error"
+
+
+def test_sol_r3_s2_nan_invalid_s4_funnel_diag_and_s5_neg_inf_log_weights(tmp_path: Path) -> None:
+    """S2: all-NaN draws disqualify panel eval. S4: biased funnel diagnoses funnel_neck_bias.
+    S5: run_eval.py and stress_test.py accept -inf log_weights when >=1 weight is finite."""
+    import subprocess
+
+    from apin_eval.panels import build_exact_funnel_10d_case
+    import harness.model_bench as mb
+
+    funnel_case = build_exact_funnel_10d_case(dim=10, eval_n_draws=200, n_calib_runs=4, seed=4242)
+    funnel_tr = mb.UnconstrainedAffineTransform.from_seed(funnel_case.target.dim, 4343)
+
+    # S2: All-NaN draws must mark panel disqualified (never eligible)
+    nan_sub = (
+        b"import numpy as np\n"
+        b"def approximate(oracle, budget, rng):\n"
+        b"    return np.full((32, int(oracle.dim)), np.nan, dtype=np.float64), None\n"
+    )
+    res_nan = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=nan_sub,
+        release_id="r-r3-s2",
+        split="heldout",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_nan["eligibility"] == "disqualified"
+    assert res_nan["normalized_utility"] is None
+    assert res_nan["deadline_truncated"] is False
+    assert any("invalid" in g for g in res_nan["gate_failures"])
+    assert res_nan["per_case"][0]["failure_diagnosis"] == "nan_or_inf"
+
+    # Real evaluator deadline_truncated flag: skipped due to expired deadline -> True
+    res_expired = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=nan_sub,
+        release_id="r-r5-s1-expired",
+        split="public",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        deadline_monotonic=0.0,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_expired["eligibility"] == "disqualified"
+    assert res_expired["deadline_truncated"] is True
+
+    # Wrong draw column count must return disqualified (invalid) rather than raising in affine transform
+    bad_shape_sub = (
+        b"import numpy as np\n"
+        b"def approximate(oracle, budget, rng):\n"
+        b"    return np.zeros((32, int(oracle.dim) + 1), dtype=np.float64), None\n"
+    )
+    res_bad_shape = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=bad_shape_sub,
+        release_id="r-r6-s1-badshape",
+        split="public",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_bad_shape["eligibility"] == "disqualified"
+    assert res_bad_shape["deadline_truncated"] is False
+    assert any("invalid z_draws shape" in g for g in res_bad_shape["gate_failures"])
+    assert res_bad_shape["per_case"][0]["failure_diagnosis"] == "error"
+
+    # S4: Strongly biased funnel draws (missing neck) must diagnose funnel_neck_bias, not slow_mixing
+    biased_funnel_sub = (
+        b"import numpy as np\n"
+        b"def approximate(oracle, budget, rng):\n"
+        b"    z = rng.normal(2.5, 0.2, size=(200, int(oracle.dim)))\n"
+        b"    return z, None\n"
+    )
+    res_funnel = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=biased_funnel_sub,
+        release_id="r-r3-s4",
+        split="heldout",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_funnel["eligibility"] == "eligible"
+    assert res_funnel["per_case"][0]["failure_diagnosis"] == "funnel_neck_bias"
+
+    # S5: -inf log_weights with >=1 finite weight must be accepted by both run_eval.py and stress_test.py
+    ws = tmp_path / "bundle_r3_s5"
+    mb.build_bench_bundle("posterior/cpu-1/frontier", "r-r3-s5", ws, overwrite=True)
+    weighted_sub = ws / "weighted_neginf_sub.py"
+    weighted_sub.write_text(
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    z = rng.normal(0.0, 1.0, size=(64, int(oracle.dim)))\n"
+        "    lw = np.zeros(64, dtype=np.float64)\n"
+        "    lw[:8] = -np.inf\n"
+        "    return z, lw\n",
+        encoding="utf-8",
+    )
+    for script_name, list_key in (("run_eval.py", "cases"), ("stress_test.py", "targets")):
+        proc = subprocess.run(
+            [sys.executable, str(ws / "public_eval" / script_name), str(weighted_sub)],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert len(parsed[list_key]) >= 1
+        for item in parsed[list_key]:
+            assert item["failure_diagnosis"] != "nan_or_inf", (script_name, item)
+            assert item["mean_err_z"] is not None
