@@ -3680,8 +3680,22 @@ def run_offline_campaign(
                                 best_public_eval_raw = turn_pub_eval
                                 best_iterations = max(best_iterations, t_iters)
                         else:
-                            turn_last_eval_sha = t_sha
-                            turn_last_eval_score = None
+                            eval_truncated_by_deadline = (
+                                time.monotonic() >= campaign_deadline - 0.1
+                                or (
+                                    remaining_s < 15.0
+                                    and any(
+                                        ": timeout" in g
+                                        for g in turn_pub_eval.get("gate_failures", ())
+                                    )
+                                )
+                            )
+                            if eval_truncated_by_deadline:
+                                turn_last_eval_sha = None
+                                turn_last_eval_score = None
+                            else:
+                                turn_last_eval_sha = t_sha
+                                turn_last_eval_score = None
                 except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
                     pass
 
@@ -3811,10 +3825,6 @@ def run_offline_campaign(
             and best_submission_bytes is not None
             and best_submission_sha is not None
         ):
-            wall_cap_interrupted = timed_out_mid_turn or (
-                stopped_reason == "wall_cap"
-                and (submission_missing_or_invalid or not has_final_manifest)
-            )
             valid_changed_final = (
                 has_final_manifest
                 and not submission_missing_or_invalid
@@ -3829,7 +3839,7 @@ def run_offline_campaign(
                     or turn_last_eval_score < best_public_score
                 )
             )
-            if wall_cap_interrupted or final_regressed:
+            if timed_out_mid_turn or final_regressed:
                 submission_bytes = best_submission_bytes
                 submission_sha = best_submission_sha
                 iterations = max(iterations, best_iterations)
@@ -3964,22 +3974,12 @@ def run_offline_campaign(
                 )
                 if not cand_eligible or float(public_eval_raw["native_metric_value"]) < best_public_score:
                     assert best_submission_bytes is not None and best_submission_sha is not None
+                    assert best_public_eval_raw is not None
                     submission_bytes = best_submission_bytes
                     submission_sha = best_submission_sha
                     iterations = max(iterations, best_iterations)
                     used_best_snapshot = True
-                    if best_public_eval_raw is not None:
-                        public_eval_raw = best_public_eval_raw
-                    else:
-                        public_eval_raw = _evaluate_submission_on_sealed_public(
-                            submission_bytes=submission_bytes,
-                            release_id=release_id,
-                            n_replicates=n_holdout_replicates,
-                            panel_with_transforms=public_panel,
-                            use_unshare_net=use_unshare_net,
-                            use_landlock=use_landlock,
-                            allow_insecure_local_smoke=allow_insecure_local_smoke,
-                        )
+                    public_eval_raw = best_public_eval_raw
             heldout_eval_raw = _evaluate_submission_on_sealed_holdout(
                 submission_bytes=submission_bytes,
                 release_id=release_id,
