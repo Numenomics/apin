@@ -30,6 +30,13 @@ import numpy as np
 from scipy.optimize import minimize
 
 from .contracts import Access, BudgetSpec, Output, RunStatus, TaskContract, WorkloadSpec
+from .open_ended import (
+    OpenEndedBenchmarkSummary,
+    OpenEndedConfig,
+    OpenEndedRunScore,
+    aggregate_open_ended,
+    score_open_ended_run,
+)
 
 OPTIMUM_CONTRACT = TaskContract(
     output=Output.OPTIMUM.value,
@@ -217,6 +224,7 @@ class OptimumScorecard:
     case_summaries: tuple[OptimumCaseSummary, ...]
     evaluated_runs: tuple[EvaluatedOptimumRun, ...]
     total_cert_violations_by_method: dict[str, int]
+    open_ended: OpenEndedBenchmarkSummary | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -970,6 +978,38 @@ def score_optimum_benchmark(
                 )
             )
 
+    std_tol = next((r.max_gap for r in rungs if r.name == "Standard"), rungs[len(rungs) // 2].max_gap)
+    ref_budget_s = next((b.max_seconds for b in budgets if b.name == "b_std"), float(np.median([b.max_seconds for b in budgets])))
+    oe_cfg = OpenEndedConfig(reference_budget_s=max(ref_budget_s, 1e-3))
+    open_runs: list[OpenEndedRunScore] = []
+    for ev, sub in zip(evaluated_all, submissions):
+        cert_valid_arg: bool | None = (ev.cert_valid if ev.has_cert else None)
+        dual_ratio = (
+            (ev.certified_duality_gap / max(std_tol, 1e-12))
+            if (ev.has_cert and ev.cert_valid and ev.certified_duality_gap is not None)
+            else None
+        )
+        open_runs.append(
+            score_open_ended_run(
+                case_id=ev.case_id,
+                method_id=ev.method_id,
+                run_id=ev.run_id,
+                status=ev.status,
+                wall_seconds=ev.wall_seconds,
+                normalized_error=(ev.optimality_gap / max(std_tol, 1e-12)) if math.isfinite(ev.optimality_gap) else None,
+                n_grad=sub.oracle_counts.get("n_eval"),
+                cert_valid=cert_valid_arg,
+                cert_width_ratio=dual_ratio,
+                config=oe_cfg,
+            )
+        )
+    oe_summary = aggregate_open_ended(
+        methods,
+        {c.case_id: c.weight for c in cases},
+        open_runs,
+        config=oe_cfg,
+    )
+
     return OptimumScorecard(
         budgets=tuple(budgets),
         rungs=tuple(rungs),
@@ -979,6 +1019,7 @@ def score_optimum_benchmark(
         case_summaries=tuple(summaries),
         evaluated_runs=tuple(evaluated_all),
         total_cert_violations_by_method=total_violations,
+        open_ended=oe_summary,
     )
 
 

@@ -14,14 +14,17 @@ All scores are computed via real `apin_eval` scorers (`score_benchmark`, `evalua
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -33,11 +36,26 @@ OUT_JSON = Path(os.environ.get("OUT_JSON", "/content/gpu_t4_results.json"))
 
 sys.path.insert(0, str(APIN_ROOT))
 
-import jax
-import jax.numpy as jnp
-import blackjax
+# Lazy-import JAX / BlackJAX ONLY inside worker subprocesses so the parent coordinator
+# never preallocates 75% of T4 GPU VRAM before launching isolated cold workers.
+jax: Any = None
+jnp: Any = None
+blackjax: Any = None
+
+
+def _ensure_jax_imports() -> None:
+    global jax, jnp, blackjax
+    if jax is None:
+        import jax as _jax
+        import jax.numpy as _jnp
+        import blackjax as _blackjax
+
+        jax = _jax
+        jnp = _jnp
+        blackjax = _blackjax
 
 from apin_eval.contracts import BudgetSpec, DEFAULT_RUNGS, RunSubmission
+from apin_eval.gpu_t4 import run_cold_subprocess
 from apin_eval.gpu_targets import (
     GPUHighDBimodalTarget,
     GPUHierarchicalRegressionTarget,
@@ -57,6 +75,7 @@ from apin_eval.sbi import (
     meter_training,
 )
 from apin_eval.scorer import score_benchmark
+from apin_eval.stationarity import StationarityReport, run_verifier_invariance_gate
 
 GPU_T4_BUDGETS: tuple[BudgetSpec, ...] = (
     BudgetSpec(name="b_fast", max_seconds=15.0, weight=1.0),
@@ -139,7 +158,15 @@ def _make_subsampled_surrogate(target: Any, lp_fp64):
     return surr_lp, jax.grad(surr_lp)
 
 
-def _run_blackjax_nuts_t4(target: Any, seed: int, n_chains: int = 4, n_warmup: int = 250, n_samples: int = 400):
+def _run_blackjax_nuts_t4(
+    target: Any,
+    seed: int,
+    n_chains: int = 4,
+    n_warmup: int = 250,
+    n_samples: int = 400,
+    *,
+    measure_warm: bool = False,
+):
     lp_fn = make_jax_log_density(target, dtype="float32")
     dim = target.dim
 
@@ -165,17 +192,30 @@ def _run_blackjax_nuts_t4(target: Any, seed: int, n_chains: int = 4, n_warmup: i
     kw_arr = jax.random.split(k_warm, n_chains)
     ks_arr = jax.random.split(k_samp, n_chains)
 
-    # Warm JIT compile once (warm timing policy)
-    _ = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
-
-    t0 = time.perf_counter()
+    # Execute strictly ONCE for cold timing so the parent timer is never charged for a second run.
+    t_cold0 = time.perf_counter()
     draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
-    wall_s = time.perf_counter() - t0
-    arr = np.asarray(draws, dtype=np.float64).reshape(-1, dim)
-    return arr, wall_s
+    cold_wall_s = time.perf_counter() - t_cold0
+
+    warm_wall_s: float | None = None
+    if measure_warm:
+        t_warm0 = time.perf_counter()
+        draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
+        warm_wall_s = time.perf_counter() - t_warm0
+    chains = np.asarray(draws, dtype=np.float64)
+    arr = chains.reshape(-1, dim)
+    return arr, chains, cold_wall_s, warm_wall_s
 
 
-def _run_jax_hmc_fp32(target: Any, seed: int, n_chains: int = 4, n_warmup: int = 250, n_samples: int = 400):
+def _run_jax_hmc_fp32(
+    target: Any,
+    seed: int,
+    n_chains: int = 4,
+    n_warmup: int = 250,
+    n_samples: int = 400,
+    *,
+    measure_warm: bool = False,
+):
     lp_fn = make_jax_log_density(target, dtype="float32")
     dim = target.dim
 
@@ -201,16 +241,22 @@ def _run_jax_hmc_fp32(target: Any, seed: int, n_chains: int = 4, n_warmup: int =
     kw_arr = jax.random.split(k_warm, n_chains)
     ks_arr = jax.random.split(k_samp, n_chains)
 
-    _ = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
-
-    t0 = time.perf_counter()
+    t_cold0 = time.perf_counter()
     draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
-    wall_s = time.perf_counter() - t0
-    arr = np.asarray(draws, dtype=np.float64).reshape(-1, dim)
-    return arr, wall_s
+    cold_wall_s = time.perf_counter() - t_cold0
+
+    warm_wall_s: float | None = None
+    if measure_warm:
+        t_warm0 = time.perf_counter()
+        draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
+        warm_wall_s = time.perf_counter() - t_warm0
+    chains = np.asarray(draws, dtype=np.float64)
+    arr = chains.reshape(-1, dim)
+    return arr, chains, cold_wall_s, warm_wall_s
 
 
-def _run_paper02_spatial_jit_km(target: Any, seed: int, n_chains: int = 4, n_steps: int = 300):
+def _adapt_paper02_plan(target: Any, seed: int, n_chains: int = 4):
+    """Shared deterministic Paper 02 warmup plan used identically by scored runs and verifier invariance gate."""
     p02_dir = str(PAPERS_ROOT / "02-spatial-jit-km" / "code" / "python")
     if p02_dir not in sys.path:
         sys.path.insert(0, p02_dir)
@@ -225,8 +271,6 @@ def _run_paper02_spatial_jit_km(target: Any, seed: int, n_chains: int = 4, n_ste
     k_init, k_plan, k_exec = jax.random.split(key, 3)
     init_scale = 2.0 if isinstance(target, GPUHighDBimodalTarget) else 0.1
     q_init = init_scale * jax.random.normal(k_init, (n_chains, dim), dtype=jnp.float64)
-
-    t0 = time.perf_counter()
     dyn_plan, q_warm, _ = p02.warmup_chees_jit_km(
         q_init,
         lp_fp64,
@@ -241,6 +285,21 @@ def _run_paper02_spatial_jit_km(target: Any, seed: int, n_chains: int = 4, n_ste
         krylov_m=6,
         k_cap=8,
     )
+    return p02, lp_fp64, lp_bf16, dyn_plan, q_warm, k_exec
+
+
+def _run_paper02_spatial_jit_km(
+    target: Any,
+    seed: int,
+    n_chains: int = 4,
+    n_steps: int = 300,
+    *,
+    measure_warm: bool = False,
+):
+    del n_steps, measure_warm
+    dim = target.dim
+    t0 = time.perf_counter()
+    p02, lp_fp64, lp_bf16, dyn_plan, q_warm, k_exec = _adapt_paper02_plan(target, seed, n_chains=n_chains)
     res = p02.execute_dynamic_jit_km(
         q_warm,
         lp_fp64,
@@ -252,12 +311,31 @@ def _run_paper02_spatial_jit_km(target: Any, seed: int, n_chains: int = 4, n_ste
     )
     draws_j = res["draws"] if isinstance(res, dict) else res[0]
     draws_j.block_until_ready()
-    wall_s = time.perf_counter() - t0
-    arr = np.asarray(draws_j, dtype=np.float64).reshape(-1, dim)
-    return arr, wall_s
+    cold_wall_s = time.perf_counter() - t0
+    raw = np.asarray(draws_j, dtype=np.float64)
+    # Paper 02 `execute_dynamic_jit_km` returns (n_steps, n_chains, dim); transpose to (n_chains, n_steps, dim)
+    if raw.ndim == 3:
+        if raw.shape[1] != n_chains or raw.shape[2] != dim:
+            raise ValueError(
+                f"unexpected Paper 02 draw shape {raw.shape}; expected (n_steps, n_chains={n_chains}, dim={dim})"
+            )
+        chains = np.transpose(raw, (1, 0, 2))
+    else:
+        chains = None
+    arr = chains.reshape(-1, dim) if chains is not None else raw.reshape(-1, dim)
+    return arr, chains, cold_wall_s, None
 
 
-def _run_paper11_speculative_hmc(target: Any, seed: int, n_chains: int = 4, n_warmup: int = 200, n_samples: int = 400):
+def _run_paper11_speculative_hmc(
+    target: Any,
+    seed: int,
+    n_chains: int = 4,
+    n_warmup: int = 200,
+    n_samples: int = 400,
+    *,
+    measure_warm: bool = False,
+):
+    del measure_warm
     p11_dir = str(PAPERS_ROOT / "11-speculative-parallel-hmc" / "code" / "python")
     if p11_dir not in sys.path:
         sys.path.insert(0, p11_dir)
@@ -274,47 +352,90 @@ def _run_paper11_speculative_hmc(target: Any, seed: int, n_chains: int = 4, n_wa
     init_scale = 2.0 if isinstance(target, GPUHighDBimodalTarget) else 0.1
     init_pos = init_scale * jax.random.normal(k_init, (n_chains, dim), dtype=jnp.float64)
 
-    # Quick BlackJAX warmup on surrogate to get tuned step_size & inv_mass_diag
-    warmup = blackjax.window_adaptation(blackjax.hmc, surr_lp, num_integration_steps=8)
-    (st0, params), _ = warmup.run(k_warm, init_pos[0], num_steps=n_warmup)
-    eps = float(params["step_size"])
-    inv_mass = jnp.asarray(params["inverse_mass_matrix"], dtype=jnp.float64)
-    if inv_mass.ndim == 2:
-        inv_mass = jnp.diag(inv_mass)
+    def _run_full_speculative(kw, ke, ki):
+        # Include adaptation + sampling in BOTH cold and warm repeats so warm workload matches BlackJAX timers
+        warmup = blackjax.window_adaptation(blackjax.hmc, surr_lp, num_integration_steps=8)
+        (st0, params), _ = warmup.run(kw, init_pos[0], num_steps=n_warmup)
+        eps = float(params["step_size"])
+        inv_mass = jnp.asarray(params["inverse_mass_matrix"], dtype=jnp.float64)
+        if inv_mass.ndim == 2:
+            inv_mass = jnp.diag(inv_mass)
 
-    spec_fn = p11.make_speculative_linear_hmc(
-        log_prob=lp_fp64,
-        surr_lp=surr_lp,
-        surr_grad=surr_grad,
-        inv_mass_diag=inv_mass,
-        eps=eps,
-        L_draft=8,
-        K=8,
-        n_total=n_samples + 100,
-        n_warmup=100,
-        log_prob_batch=lp_batch,
-    )
+        spec_fn = p11.make_speculative_linear_hmc(
+            log_prob=lp_fp64,
+            surr_lp=surr_lp,
+            surr_grad=surr_grad,
+            inv_mass_diag=inv_mass,
+            eps=eps,
+            L_draft=8,
+            K=8,
+            n_total=n_samples + 100,
+            n_warmup=100,
+            log_prob_batch=lp_batch,
+        )
 
-    # Warm compile
-    k_chains = jax.random.split(k_exec, n_chains)
-    start_q = jnp.tile(st0.position[None, :], (n_chains, 1)) + 0.05 * jax.random.normal(k_init, (n_chains, dim))
-    if isinstance(target, GPUHighDBimodalTarget):
-        start_q = init_pos
+        k_chains = jax.random.split(ke, n_chains)
+        start_q = jnp.tile(st0.position[None, :], (n_chains, 1)) + 0.05 * jax.random.normal(ki, (n_chains, dim))
+        if isinstance(target, GPUHighDBimodalTarget):
+            start_q = init_pos
 
-    def run_all(qs, ks):
         outs = []
         for i in range(n_chains):
-            out = spec_fn(qs[i], ks[i])
+            out = spec_fn(start_q[i], k_chains[i])
             samples = out[0] if isinstance(out, tuple) else out["samples"]
             outs.append(samples[100:])
         return jnp.stack(outs, axis=0)
 
-    _ = run_all(start_q, k_chains).block_until_ready()
-    t0 = time.perf_counter()
-    draws = run_all(start_q, k_chains).block_until_ready()
-    wall_s = time.perf_counter() - t0
-    arr = np.asarray(draws, dtype=np.float64).reshape(-1, dim)
-    return arr, wall_s
+    t_cold0 = time.perf_counter()
+    draws = _run_full_speculative(k_warm, k_exec, k_init).block_until_ready()
+    cold_wall_s = time.perf_counter() - t_cold0
+    chains = np.asarray(draws, dtype=np.float64)
+    arr = chains.reshape(-1, dim)
+    # Paper 11 compiles a specialized sampler per adapted (eps, inv_mass_diag), so warm
+    # adaptation+sampling cannot reuse a single compiled executable apples-to-apples with
+    # BlackJAX; report warm_wall_seconds=None rather than mixing recompilation into warm time.
+    return arr, chains, cold_wall_s, None
+
+
+def _run_paper02_invariance_gate(target: GPUHighDBimodalTarget, seed: int) -> StationarityReport:
+    """Verifier-owned exact-start stationarity + reversibility gate on the EXACT frozen plan for `seed`."""
+    p02, lp_fp64, lp_bf16, dyn_plan, _, _ = _adapt_paper02_plan(target, seed, n_chains=4)
+
+    def _advance(x0: np.ndarray, n_steps: int, r: np.random.Generator) -> np.ndarray:
+        k_step = jax.random.PRNGKey(int(r.integers(0, 2**31 - 1)))
+        res = p02.execute_dynamic_jit_km(
+            jnp.asarray(x0, dtype=jnp.float64),
+            lp_fp64,
+            lp_bf16,
+            dyn_plan,
+            k_step,
+            n_steps=int(n_steps),
+            use_vmap=True,
+        )
+        draws_j = res["draws"] if isinstance(res, dict) else res[0]
+        draws_j.block_until_ready()
+        raw = np.asarray(draws_j, dtype=np.float64)
+        return raw[-1] if raw.ndim == 3 else raw
+
+    return run_verifier_invariance_gate(
+        case_id=target.case_id,
+        exact_sampler=target.sample_exact,
+        kernel_advance=_advance,
+        require_reversibility=True,
+        n_particles=64,
+        n_steps_stationarity=15,
+        n_steps_reversibility=1,
+        seed=seed + 7777,
+    )
+
+
+_RHAT_STATUS_SEVERITY = {
+    "ok": 0,
+    "insufficient_draws": 1,
+    "undefined_identical_constants": 2,
+    "divergent_constant_chains": 3,
+    "non_finite": 4,
+}
 
 
 def _scorecard_to_payload(
@@ -328,8 +449,16 @@ def _scorecard_to_payload(
     cases: list[Any],
     subs: list[RunSubmission],
     gpu_meta: dict[str, Any],
+    verifier_stationarity_reports: dict[tuple[str, str] | tuple[str, str, int], StationarityReport] | None = None,
 ) -> dict[str, Any]:
-    rep = score_benchmark(cases, subs, budgets=GPU_T4_BUDGETS, rungs=DEFAULT_RUNGS, expected_replicates=2)
+    rep = score_benchmark(
+        cases,
+        subs,
+        budgets=GPU_T4_BUDGETS,
+        rungs=DEFAULT_RUNGS,
+        expected_replicates=2,
+        verifier_stationarity_reports=verifier_stationarity_reports,
+    )
     matrix: dict[str, dict[str, float | None]] = {}
     for rung in DEFAULT_RUNGS:
         row: dict[str, float | None] = {}
@@ -344,9 +473,32 @@ def _scorecard_to_payload(
     wall_med = round(float(np.median(walls)), 4) if walls else None
 
     case_rows = []
+    evals_by_case: dict[str, list[Any]] = {}
+    for ev in rep.evaluated_runs:
+        if ev.method_id == method_id:
+            evals_by_case.setdefault(ev.case_id, []).append(ev)
     for (m_id, cid), cs in rep.error_summaries.items():
         if m_id != method_id:
             continue
+        evs = evals_by_case.get(cid, [])
+        ess_b = [e.min_ess_bulk for e in evs if e.min_ess_bulk is not None and math.isfinite(e.min_ess_bulk)]
+        ess_t = [e.min_ess_tail for e in evs if e.min_ess_tail is not None and math.isfinite(e.min_ess_tail)]
+        rhats_finite = [e.max_split_rhat for e in evs if e.max_split_rhat is not None and math.isfinite(e.max_split_rhat)]
+        has_nonfinite_rhat = any(e.max_split_rhat is not None and not math.isfinite(e.max_split_rhat) for e in evs)
+        has_failed_rep = any(e.status != "ok" for e in evs)
+        rhat_statuses = [e.split_rhat_status for e in evs if e.split_rhat_status is not None]
+        if (has_nonfinite_rhat or has_failed_rep) and not any(_RHAT_STATUS_SEVERITY.get(s, 5) > 0 for s in rhat_statuses):
+            rhat_statuses.append("non_finite")
+        worst_rhat_status = (
+            max(rhat_statuses, key=lambda s: _RHAT_STATUS_SEVERITY.get(s, 5))
+            if rhat_statuses
+            else None
+        )
+        max_rhat_out = (
+            round(float(np.max(rhats_finite)), 4)
+            if (rhats_finite and not has_nonfinite_rhat and not has_failed_rep and worst_rhat_status in (None, "ok"))
+            else None
+        )
         case_rows.append(
             {
                 "case": cid,
@@ -357,12 +509,29 @@ def _scorecard_to_payload(
                 "tail_err": round(float(cs.median_tail_err), 4) if math.isfinite(cs.median_tail_err) else None,
                 "query_err": round(float(cs.median_query_err), 4) if math.isfinite(cs.median_query_err) else None,
                 "asinh_mmd": round(float(cs.median_mmd), 4) if (cs.median_mmd is not None and math.isfinite(cs.median_mmd)) else None,
+                "min_ess_bulk": round(float(np.median(ess_b)), 2) if ess_b else None,
+                "min_ess_tail": round(float(np.median(ess_t)), 2) if ess_t else None,
+                "max_split_rhat": max_rhat_out,
+                "split_rhat_status": worst_rhat_status,
             }
         )
 
     s_exp = matrix["Exploratory"]["weighted_avg"]
     s_std = matrix["Standard"]["weighted_avg"]
     s_prec = matrix["Precision"]["weighted_avg"]
+    open_score = (
+        round(float(rep.open_ended.method_open_score[method_id]), 6)
+        if (rep.open_ended is not None and method_id in rep.open_ended.method_open_score)
+        else None
+    )
+    warm_open = (
+        round(float(rep.open_ended.method_warm_open_score[method_id]), 6)
+        if (
+            rep.open_ended is not None
+            and rep.open_ended.method_warm_open_score.get(method_id) is not None
+        )
+        else None
+    )
     return {
         "id": f"snap:posterior:gpu-T4:gpu:{method_id}",
         "arena": "posterior",
@@ -379,6 +548,8 @@ def _scorecard_to_payload(
         "s_exploratory": s_exp,
         "s_standard": s_std,
         "s_precision": s_prec,
+        "open_ended_score": open_score,
+        "warm_open_ended_score": warm_open,
         "primary_score": s_std if s_std is not None else 0.0,
         "wall_s_median": wall_med,
         "state": "verified",
@@ -501,72 +672,296 @@ class AegisAmortizedExactSolver:
         return RepeatedInferenceOutput(draws=draws, log_weights=log_weights, log_q_fn=log_q_fn)
 
 
+_POSTERIOR_RUNNER_FNS = {
+    "blackjax_nuts_t4": _run_blackjax_nuts_t4,
+    "jax_hmc_baseline_fp32": _run_jax_hmc_fp32,
+    "spatial_jit_km_hmc": _run_paper02_spatial_jit_km,
+    "speculative_parallel_hmc": _run_paper11_speculative_hmc,
+}
+
+
+def _execute_cold_worker_mode(worker_req_path: Path) -> int:
+    """Execute one isolated cold-cache posterior worker replicate (strictly 1 execution for cold timing)."""
+    _ensure_jax_imports()
+    req = json.loads(worker_req_path.read_text(encoding="utf-8"))
+    mode = str(req.get("mode", "posterior"))
+    if mode == "invariance_gate":
+        case_idx = int(req["case_idx"])
+        seed = int(req["seed"])
+        out_meta = Path(req["out_meta"])
+        targets = build_gpu_t4_targets(scale="t4")
+        tgt = targets[case_idx]
+        assert isinstance(tgt, GPUHighDBimodalTarget)
+        st = _run_paper02_invariance_gate(tgt, seed=seed)
+        out_meta.write_text(
+            json.dumps(
+                {
+                    "case_id": st.case_id,
+                    "n_particles": st.n_particles,
+                    "n_steps": st.n_steps,
+                    "energy_distance": st.energy_distance if math.isfinite(st.energy_distance) else None,
+                    "p_value": st.p_value,
+                    "alpha": st.alpha,
+                    "passed": st.passed,
+                    "transform": st.transform,
+                    "mean_shift_sd": st.mean_shift_sd if math.isfinite(st.mean_shift_sd) else None,
+                    "reversibility_energy_distance": (
+                        st.reversibility_energy_distance
+                        if (st.reversibility_energy_distance is not None and math.isfinite(st.reversibility_energy_distance))
+                        else None
+                    ),
+                    "reversibility_p_value": st.reversibility_p_value,
+                    "reversibility_passed": st.reversibility_passed,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return 0
+
+    method_id = str(req["method_id"])
+    case_idx = int(req["case_idx"])
+    seed = int(req["seed"])
+    out_npz = Path(req["out_npz"])
+    out_meta = Path(req["out_meta"])
+    measure_warm = bool(req.get("measure_warm", False))
+
+    targets = build_gpu_t4_targets(scale="t4")
+    tgt = targets[case_idx]
+    fn = _POSTERIOR_RUNNER_FNS[method_id]
+    draws, chains, inner_cold_s, warm_wall_s = fn(tgt, seed, measure_warm=measure_warm)
+    if not measure_warm:
+        save_kwargs: dict[str, Any] = {"draws": np.asarray(draws, dtype=np.float64)}
+        if chains is not None:
+            save_kwargs["chains"] = np.asarray(chains, dtype=np.float64)
+        np.savez_compressed(out_npz, **save_kwargs)
+    out_meta.write_text(
+        json.dumps(
+            {
+                "inner_cold_s": float(inner_cold_s),
+                "warm_wall_s": float(warm_wall_s) if warm_wall_s is not None else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return 0
+
+
 def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
     targets = build_gpu_t4_targets(scale="t4")
-    case_specs = [t.build_case_spec() for t in targets]
+    base_case_specs = [t.build_case_spec() for t in targets]
     n_reps = 2
 
+    # Every replicate executes inside a fresh isolated cold-cache subprocess via `run_cold_subprocess`
+    # so `wall_seconds` is parent-measured cold-cache wall time (matching the Slice 2 verifier).
     runners = [
         (
             "blackjax_nuts_t4",
             "baseline",
             "fp32",
-            "warm",
+            "cold",
             "whitebox",
             "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
-            _run_blackjax_nuts_t4,
+            False,
         ),
         (
             "jax_hmc_baseline_fp32",
             "baseline",
             "fp32",
-            "warm",
+            "cold",
             "whitebox",
             "Window-adapted JAX/BlackJAX HMC (10 leapfrog steps, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
-            _run_jax_hmc_fp32,
+            False,
         ),
         (
             "spatial_jit_km_hmc",
             "contender",
             "mixed_bf16_fp64",
-            "warm",
+            "cold",
             "whitebox",
             "Paper 02: Reversible Spatial-JIT Krylov-Magnus + bf16-force / fp64-state HMC on Colab Tesla T4 GPU.",
-            _run_paper02_spatial_jit_km,
+            True,
         ),
         (
             "speculative_parallel_hmc",
             "contender",
             "fp64",
-            "warm",
+            "cold",
             "whitebox",
             "Paper 11: Speculative parallel-in-time exact HMC (K=8 subsampled draft + batched T4 verify) on Colab Tesla T4 GPU.",
-            _run_paper11_speculative_hmc,
+            False,
         ),
     ]
 
     results = []
-    for method_id, role, prec, tmode, access, summary, fn in runners:
+    for method_id, role, prec, tmode, access, summary, require_invariance in runners:
         print(f"\n=== GPU T4 posterior: {method_id} ===", flush=True)
         subs: list[RunSubmission] = []
-        for c_idx, tgt in enumerate(targets):
+        verifier_reports: dict[tuple[str, str] | tuple[str, str, int], StationarityReport] = {}
+        method_case_specs = []
+        supports_dynamic_warm = method_id in {"blackjax_nuts_t4", "jax_hmc_baseline_fp32"}
+        for c_idx, (tgt, spec) in enumerate(zip(targets, base_case_specs)):
+            if require_invariance and isinstance(tgt, GPUHighDBimodalTarget):
+                method_case_specs.append(replace(spec, require_stationarity=True, require_reversibility=True))
+            else:
+                method_case_specs.append(spec)
             for rep in range(n_reps):
                 seed = 7000 + c_idx * 100 + rep
                 try:
-                    draws, wall_s = fn(tgt, seed)
-                    ok = np.all(np.isfinite(draws)) and draws.shape[1] == tgt.dim
-                    subs.append(
-                        RunSubmission(
-                            method_id=method_id,
-                            case_id=tgt.case_id,
-                            run_id=rep,
-                            status="ok" if ok else "error",
-                            wall_seconds=float(wall_s),
-                            draws=draws if ok else None,
-                            error=None if ok else "non-finite draws",
+                    with tempfile.TemporaryDirectory(prefix=f"apin_t4_{method_id}_") as td:
+                        td_p = Path(td)
+                        req_p = td_p / "req.json"
+                        npz_p = td_p / "out.npz"
+                        meta_p = td_p / "meta.json"
+                        req_p.write_text(
+                            json.dumps(
+                                {
+                                    "method_id": method_id,
+                                    "case_idx": c_idx,
+                                    "seed": seed,
+                                    "out_npz": str(npz_p),
+                                    "out_meta": str(meta_p),
+                                    "measure_warm": False,
+                                }
+                            ),
+                            encoding="utf-8",
                         )
-                    )
-                    print(f"  {tgt.case_id} rep={rep}: ok={ok} wall={wall_s:.2f}s shape={draws.shape}", flush=True)
+                        c_res = run_cold_subprocess(
+                            [sys.executable, str(Path(__file__).resolve()), "--worker-json", str(req_p)],
+                            timeout_s=180.0,
+                        )
+                        if require_invariance and isinstance(tgt, GPUHighDBimodalTarget):
+                            # Run the verifier invariance gate in its own child subprocess AFTER the cold worker
+                            # so the parent never allocates GPU VRAM and gate exceptions stay contained per replicate.
+                            g_req_p = td_p / "gate_req.json"
+                            g_meta_p = td_p / "gate_meta.json"
+                            g_req_p.write_text(
+                                json.dumps(
+                                    {
+                                        "mode": "invariance_gate",
+                                        "case_idx": c_idx,
+                                        "seed": seed,
+                                        "out_meta": str(g_meta_p),
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            g_res = run_cold_subprocess(
+                                [sys.executable, str(Path(__file__).resolve()), "--worker-json", str(g_req_p)],
+                                timeout_s=180.0,
+                            )
+                            if not g_res.timed_out and g_res.returncode == 0 and g_meta_p.is_file():
+                                gd = json.loads(g_meta_p.read_text(encoding="utf-8"))
+                                verifier_reports[(method_id, tgt.case_id, rep)] = StationarityReport(
+                                    case_id=str(gd["case_id"]),
+                                    n_particles=int(gd["n_particles"]),
+                                    n_steps=int(gd["n_steps"]),
+                                    energy_distance=float(gd["energy_distance"]) if gd["energy_distance"] is not None else math.inf,
+                                    p_value=float(gd["p_value"]),
+                                    alpha=float(gd["alpha"]),
+                                    passed=bool(gd["passed"]),
+                                    transform=str(gd["transform"]),
+                                    mean_shift_sd=float(gd["mean_shift_sd"]) if gd["mean_shift_sd"] is not None else math.inf,
+                                    reversibility_energy_distance=(
+                                        float(gd["reversibility_energy_distance"])
+                                        if gd["reversibility_energy_distance"] is not None
+                                        else None
+                                    ),
+                                    reversibility_p_value=(
+                                        float(gd["reversibility_p_value"])
+                                        if gd["reversibility_p_value"] is not None
+                                        else None
+                                    ),
+                                    reversibility_passed=(
+                                        bool(gd["reversibility_passed"])
+                                        if gd["reversibility_passed"] is not None
+                                        else None
+                                    ),
+                                    verifier_generated=True,
+                                )
+                            else:
+                                verifier_reports[(method_id, tgt.case_id, rep)] = StationarityReport(
+                                    case_id=tgt.case_id,
+                                    n_particles=64,
+                                    n_steps=15,
+                                    energy_distance=math.inf,
+                                    p_value=0.0,
+                                    alpha=0.01,
+                                    passed=False,
+                                    transform="asinh_mad",
+                                    mean_shift_sd=math.inf,
+                                    reversibility_passed=False,
+                                    verifier_generated=True,
+                                )
+                        if c_res.timed_out or c_res.returncode != 0 or not npz_p.is_file():
+                            status = "timeout" if c_res.timed_out else "crash"
+                            subs.append(
+                                RunSubmission(
+                                    method_id=method_id,
+                                    case_id=tgt.case_id,
+                                    run_id=rep,
+                                    status=status,
+                                    wall_seconds=float(c_res.wall_seconds),
+                                    draws=None,
+                                    error=(c_res.stderr or f"worker rc={c_res.returncode}")[-400:],
+                                )
+                            )
+                            print(f"  {tgt.case_id} rep={rep}: {status} wall={c_res.wall_seconds:.2f}s", flush=True)
+                            continue
+                        npz = np.load(npz_p)
+                        draws = np.asarray(npz["draws"], dtype=np.float64)
+                        chains = np.asarray(npz["chains"], dtype=np.float64) if "chains" in npz else None
+                        warm_wall_s: float | None = None
+                        if supports_dynamic_warm:
+                            # Collect warm measurement in a separate subprocess call so cold parent wall time
+                            # is never charged for the second repeat.
+                            w_req_p = td_p / "warm_req.json"
+                            w_meta_p = td_p / "warm_meta.json"
+                            w_req_p.write_text(
+                                json.dumps(
+                                    {
+                                        "method_id": method_id,
+                                        "case_idx": c_idx,
+                                        "seed": seed,
+                                        "out_npz": str(td_p / "unused.npz"),
+                                        "out_meta": str(w_meta_p),
+                                        "measure_warm": True,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            w_res = run_cold_subprocess(
+                                [sys.executable, str(Path(__file__).resolve()), "--worker-json", str(w_req_p)],
+                                timeout_s=180.0,
+                            )
+                            if not w_res.timed_out and w_res.returncode == 0 and w_meta_p.is_file():
+                                w_meta = json.loads(w_meta_p.read_text(encoding="utf-8"))
+                                warm_wall_s = w_meta.get("warm_wall_s")
+                        ok = np.all(np.isfinite(draws)) and draws.shape[1] == tgt.dim
+                        chains_ok = (
+                            ok
+                            and chains is not None
+                            and chains.ndim == 3
+                            and chains.shape[2] == tgt.dim
+                            and np.all(np.isfinite(chains))
+                        )
+                        subs.append(
+                            RunSubmission(
+                                method_id=method_id,
+                                case_id=tgt.case_id,
+                                run_id=rep,
+                                status="ok" if ok else "error",
+                                wall_seconds=float(c_res.wall_seconds),
+                                warm_wall_seconds=float(warm_wall_s) if warm_wall_s is not None else None,
+                                draws=draws if ok else None,
+                                chains=chains if chains_ok else None,
+                                error=None if ok else "non-finite draws",
+                            )
+                        )
+                        warm_lbl = f" warm={warm_wall_s:.2f}s" if warm_wall_s is not None else ""
+                        print(
+                            f"  {tgt.case_id} rep={rep}: ok={ok} cold={c_res.wall_seconds:.2f}s{warm_lbl} shape={draws.shape}",
+                            flush=True,
+                        )
                 except Exception as exc:
                     traceback.print_exc()
                     subs.append(
@@ -589,9 +984,10 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
             timing_mode=tmode,
             access_contract=access,
             method_summary=summary,
-            cases=case_specs,
+            cases=method_case_specs,
             subs=subs,
             gpu_meta=gpu_meta,
+            verifier_stationarity_reports=verifier_reports or None,
         )
         print(f"  => {method_id}: S_std={payload['s_standard']}, S_exp={payload['s_exploratory']}, wall={payload['wall_s_median']}s", flush=True)
         results.append(payload)
@@ -600,6 +996,7 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
+    _ensure_jax_imports()
     families = list(build_amortized_families())
     methods = [
         (
@@ -643,6 +1040,12 @@ def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
                         "mean_energy_score": round(float(rep.mean_energy_score), 4),
                         "mean_heldout_log_q": round(float(rep.mean_heldout_log_q), 4) if rep.mean_heldout_log_q is not None else None,
                         "diag_coverage_90": round(float(rep.diag_coverage_90), 4),
+                        "beats_prior_control": rep.beats_prior_control,
+                        "eligible_for_ranking": bool(rep.eligible_for_ranking),
+                        "es_skill": round(float(rep.es_skill), 5) if rep.es_skill is not None else None,
+                        "open_ended_log_skill": (
+                            round(float(rep.open_ended_log_skill), 5) if rep.open_ended_log_skill is not None else None
+                        ),
                         "total_time_k100_s": round(float(rep.total_wall_by_k.get(100) or 0.0), 4),
                     }
                 )
@@ -656,7 +1059,25 @@ def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
         t_train_tot = round(float(np.mean(t_trains)), 4) if t_trains else 0.0
         t_infer_med = round(float(np.median(t_infers)), 5) if t_infers else 0.0
         es_vals = [f["mean_energy_score"] for f in fam_reports if "mean_energy_score" in f]
-        primary_es = round(float(np.mean(es_vals)), 6) if es_vals else 0.0
+        failed_families = [f["family"] for f in fam_reports if "error" in f]
+        panel_complete = len(es_vals) == len(families) and not failed_families
+        gate_passed = (
+            True
+            if role == "negative_control"
+            else all(bool(f.get("eligible_for_ranking", False)) for f in fam_reports)
+        )
+        if not panel_complete:
+            primary_es = None
+            run_state = "disputed"
+            failure_mode = "incomplete_panel"
+        elif not gate_passed:
+            primary_es = None
+            run_state = "disputed"
+            failure_mode = "failed_prior_control_gate"
+        else:
+            primary_es = round(float(np.mean(es_vals)), 6) if es_vals else None
+            run_state = "verified"
+            failure_mode = None
         results.append(
             {
                 "id": f"snap:amortized:gpu-T4:core:{method_id}",
@@ -674,7 +1095,8 @@ def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
                 "t_infer_s": t_infer_med,
                 "primary_score": primary_es,
                 "wall_s_median": t_infer_med,
-                "state": "verified",
+                "state": run_state,
+                "failure_mode": failure_mode,
                 "method_summary": summary,
                 "metrics": {
                     "families": fam_reports,
@@ -687,6 +1109,11 @@ def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Colab GPU T4 benchmark runner.")
+    parser.add_argument("--worker-json", type=Path, default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker_json is not None:
+        return _execute_cold_worker_mode(args.worker_json)
     gpu_meta = _gpu_info()
     print("GPU telemetry:", json.dumps(gpu_meta), flush=True)
     runs = []

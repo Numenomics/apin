@@ -311,6 +311,12 @@ def _summarize_family_report(fam_id: str, rep: Any, artifact: Any) -> dict[str, 
         "diag_coverage_90": round(float(rep.diag_coverage_90), 4),
         "diag_sbc_ks_stat": round(float(rep.diag_sbc_ks_stat), 4),
         "diag_sbc_ks_p": round(float(rep.diag_sbc_ks_p), 4),
+        "beats_prior_control": rep.beats_prior_control,
+        "eligible_for_ranking": bool(rep.eligible_for_ranking),
+        "es_skill": round(float(rep.es_skill), 5) if rep.es_skill is not None else None,
+        "open_ended_log_skill": (
+            round(float(rep.open_ended_log_skill), 5) if rep.open_ended_log_skill is not None else None
+        ),
         "total_wall_by_k": {
             str(k): (round(float(v), 4) if v is not None else None)
             for k, v in rep.total_wall_by_k.items()
@@ -470,6 +476,11 @@ def main() -> int:
             es_vals = [f["mean_energy_score"] for f in fam_reports if "mean_energy_score" in f]
             failed_families = [f["family"] for f in fam_reports if "error" in f]
             panel_complete = len(es_vals) == len(families) and not failed_families
+            gate_passed = (
+                True
+                if role == "negative_control"
+                else all(bool(f.get("eligible_for_ranking", False)) for f in fam_reports)
+            )
             t_train_mean = round(float(np.mean(t_trains)), 4) if t_trains else None
             t_infer_med = round(float(np.median(t_infers)), 6) if t_infers else None
             wall_k1000 = (
@@ -477,9 +488,18 @@ def main() -> int:
                 if t_train_mean is not None and t_infer_med is not None
                 else None
             )
-            primary_es = round(float(np.mean(es_vals)), 6) if panel_complete and es_vals else None
-            run_state = "verified" if panel_complete else "disputed"
-            failure_mode = None if panel_complete else "incomplete_panel"
+            if not panel_complete:
+                primary_es = None
+                run_state = "disputed"
+                failure_mode = "incomplete_panel"
+            elif not gate_passed:
+                primary_es = None
+                run_state = "disputed"
+                failure_mode = "failed_prior_control_gate"
+            else:
+                primary_es = round(float(np.mean(es_vals)), 6) if es_vals else None
+                run_state = "verified"
+                failure_mode = None
             access_contract = "simulator" if arena_name == "sbi" else (
                 "whitebox" if method_id == "aegis_amortized_exact" else default_access
             )

@@ -357,6 +357,11 @@ def _main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="allow running without unshare/Landlock isolation for local smoke tests only",
     )
+    mb.add_argument(
+        "--evaluate-holdout-auarc-checkpoints",
+        action="store_true",
+        help="evaluate distinct multi-turn incumbent snapshots on the sealed holdout panel for heldout AUARC",
+    )
     mb.add_argument("--out-json", type=Path, default=None, help="optional path to write campaign + eval JSON payload")
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -570,6 +575,7 @@ def _main(argv: list[str] | None = None) -> int:
                 allow_insecure_local_smoke=a.allow_insecure_local_smoke,
                 n_holdout_replicates=a.replicates,
                 smoke_starter=bool(a.smoke_starter),
+                evaluate_holdout_auarc_checkpoints=bool(a.evaluate_holdout_auarc_checkpoints),
             )
         finally:
             if proxy is not None:

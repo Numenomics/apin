@@ -18,13 +18,20 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import gammaln, logsumexp
 
 from .contracts import BudgetSpec, RunStatus, TaskContract, WorkloadSpec
+from .open_ended import (
+    OpenEndedBenchmarkSummary,
+    OpenEndedConfig,
+    OpenEndedRunScore,
+    aggregate_open_ended,
+    score_open_ended_run,
+)
 
 EVIDENCE_CONTRACT = TaskContract(output="evidence", access="blackbox", workload=WorkloadSpec.single())
 
@@ -134,6 +141,9 @@ class EvidenceSubmission:
     status: RunStatus = "ok"
     oracle_counts: dict[str, int] = field(default_factory=dict)
     error: str | None = None
+    log_z_lb: float | None = None
+    log_z_ub: float | None = None
+    warm_wall_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -532,8 +542,126 @@ def make_logistic_regression_consensus_case(
     return certified_case, cons
 
 
-def build_evidence_panel(*, include_consensus_case: bool = False) -> tuple[EvidenceCase, ...]:
-    """Return the default 5-case analytical evidence panel (optionally +1 consensus-certified case)."""
+def make_highd_multimodal_t_evidence_case(dim: int = 12, nu: float = 3.5, true_log_z: float = -2.15) -> EvidenceCase:
+    """12D asymmetric 2-mode heavy-tailed Student-t mixture with exact analytical log Z."""
+    w1, w2 = 0.40, 0.60
+    mu1 = np.zeros(dim, dtype=np.float64)
+    mu2 = np.zeros(dim, dtype=np.float64)
+    mu1[:3] = -2.8
+    mu2[:3] = 2.8
+    idx = np.arange(dim)
+    cov = 0.5 ** np.abs(idx[:, None] - idx[None, :])
+    chol = np.linalg.cholesky(cov)
+    inv_cov = np.linalg.inv(cov)
+    log_det = 2.0 * float(np.sum(np.log(np.diag(chol))))
+    base_norm = (
+        float(gammaln(0.5 * (nu + dim)) - gammaln(0.5 * nu))
+        - 0.5 * dim * math.log(nu * math.pi)
+        - 0.5 * log_det
+    )
+    lc1 = true_log_z + math.log(w1) + base_norm
+    lc2 = true_log_z + math.log(w2) + base_norm
+
+    def logp_grad_batch(xs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d1 = xs - mu1[None, :]
+        d2 = xs - mu2[None, :]
+        z1 = d1 @ inv_cov
+        z2 = d2 @ inv_cov
+        q1 = np.sum(d1 * z1, axis=1)
+        q2 = np.sum(d2 * z2, axis=1)
+        lp1 = lc1 - 0.5 * (nu + dim) * np.log1p(q1 / nu)
+        lp2 = lc2 - 0.5 * (nu + dim) * np.log1p(q2 / nu)
+        m = np.maximum(lp1, lp2)
+        lp = m + np.log(np.exp(lp1 - m) + np.exp(lp2 - m))
+        r1 = np.exp(lp1 - lp)[:, None]
+        r2 = np.exp(lp2 - lp)[:, None]
+        g1 = -((nu + dim) / (nu + q1))[:, None] * z1
+        g2 = -((nu + dim) / (nu + q2))[:, None] * z2
+        return lp, r1 * g1 + r2 * g2
+
+    def logp_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+        lp, g = logp_grad_batch(x[None, :])
+        return float(lp[0]), g[0]
+
+    return EvidenceCase(
+        case_id=f"multimodal_student_t_{dim}d",
+        dim=dim,
+        true_log_z=true_log_z,
+        logp_grad=logp_grad,
+        logp_grad_batch=logp_grad_batch,
+        propto=False,
+        jacobian=True,
+        description=f"{dim}D separated 2-mode correlated Student-t (nu={nu}) with exact log Z.",
+    )
+
+
+def make_model_family_graph_evidence_cases(
+    *,
+    n_models: int = 4,
+    dim: int = 6,
+    n_obs: int = 48,
+    seed: int = 202606,
+) -> tuple[EvidenceCase, ...]:
+    """4-model nested/overlapping Bayesian linear regression family for cycle-closure evidence (Paper 06).
+
+    Every model shares the same dataset `y` and has exact analytical marginal likelihood `log p(y | M_k)`
+    so Bayes factors `log Z_j - log Z_i` satisfy exact cycle closure around every loop.
+    """
+    rng = np.random.default_rng(seed)
+    X_full = rng.normal(0.0, 1.0, size=(n_obs, dim))
+    theta_true = np.linspace(0.6, -0.4, dim)
+    sigma = 0.85
+    y = X_full @ theta_true + rng.normal(0.0, sigma, size=n_obs)
+
+    taus = (0.6, 1.2, 2.0, 3.0)[:n_models]
+    cases: list[EvidenceCase] = []
+    for k, tau in enumerate(taus):
+        active_dim = max(3, dim - (n_models - 1 - k))
+        X_k = X_full[:, :active_dim]
+        cov_y = (sigma * sigma) * np.eye(n_obs) + (tau * tau) * (X_k @ X_k.T)
+        chol_y = np.linalg.cholesky(cov_y)
+        alpha_y = np.linalg.solve(chol_y, y)
+        log_det_y = 2.0 * float(np.sum(np.log(np.diag(chol_y))))
+        true_log_z = -0.5 * (n_obs * math.log(2.0 * math.pi) + log_det_y + float(alpha_y @ alpha_y))
+
+        inv_s2 = 1.0 / (sigma * sigma)
+        inv_t2 = 1.0 / (tau * tau)
+        c_tot = (
+            -0.5 * active_dim * math.log(2.0 * math.pi * tau * tau)
+            - 0.5 * n_obs * math.log(2.0 * math.pi * sigma * sigma)
+        )
+
+        def _make_fns(Xk: np.ndarray, inv_t: float, c0: float):
+            def logp_grad_batch(xs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                resid = y[None, :] - xs @ Xk.T
+                lp = c0 - 0.5 * inv_t * np.sum(xs * xs, axis=1) - 0.5 * inv_s2 * np.sum(resid * resid, axis=1)
+                g = -inv_t * xs + inv_s2 * (resid @ Xk)
+                return lp, g
+
+            def logp_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
+                lp, g = logp_grad_batch(x[None, :])
+                return float(lp[0]), g[0]
+
+            return logp_grad, logp_grad_batch
+
+        lpg, lpgb = _make_fns(X_k, inv_t2, c_tot)
+        cases.append(
+            EvidenceCase(
+                case_id=f"model_graph_m{k}_{active_dim}d",
+                dim=active_dim,
+                true_log_z=true_log_z,
+                logp_grad=lpg,
+                logp_grad_batch=lpgb,
+                propto=False,
+                jacobian=True,
+                description=f"Model M{k} (d={active_dim}, tau={tau}) in shared-data FEP cycle-closure family.",
+            )
+        )
+    return tuple(cases)
+
+
+def build_evidence_panel(*, include_consensus_case: bool = False, include_frontier_cases: bool = False) -> tuple[EvidenceCase, ...]:
+    """Return the default 5-case analytical evidence panel (optionally +consensus and +frontier/graph cases)."""
     base: list[EvidenceCase] = [
         make_conjugate_blr_case(),
         make_separated_gmm_case(),
@@ -544,6 +672,9 @@ def build_evidence_panel(*, include_consensus_case: bool = False) -> tuple[Evide
     if include_consensus_case:
         cert_case, _ = make_logistic_regression_consensus_case()
         base.append(cert_case)
+    if include_frontier_cases:
+        base.append(make_highd_multimodal_t_evidence_case())
+        base.extend(make_model_family_graph_evidence_cases())
     return tuple(base)
 
 
@@ -861,7 +992,43 @@ def estimate_negative_control_shifted_evidence(
     return float(log_z + additive_shift), None
 
 
-EvidenceMethodFn = Callable[[MeteredEvidenceOracle, np.random.Generator], tuple[float, float | None]]
+EvidenceMethodReturn = (
+    tuple[float, float | None]
+    | tuple[float, float | None, float | None, float | None]
+    | dict[str, Any]
+)
+EvidenceMethodFn = Callable[[MeteredEvidenceOracle, np.random.Generator], EvidenceMethodReturn]
+
+
+def _unpack_evidence_method_return(
+    raw: EvidenceMethodReturn,
+) -> tuple[float, float | None, float | None, float | None]:
+    """Accept 2-tuple `(log_z_hat, mcse)`, 4-tuple `(log_z_hat, mcse, lb, ub)`, or dict.
+
+    Never trusts method-reported `warm_wall_seconds`; warm timing is measured only by the
+    verifier via `measure_warm_repeat=True`.
+    """
+    if isinstance(raw, dict):
+        log_z_hat = float(raw["log_z_hat"])
+        mcse = None if raw.get("mcse") is None else float(raw["mcse"])
+        log_z_lb = None if raw.get("log_z_lb") is None else float(raw["log_z_lb"])
+        log_z_ub = None if raw.get("log_z_ub") is None else float(raw["log_z_ub"])
+        return log_z_hat, mcse, log_z_lb, log_z_ub
+    if isinstance(raw, tuple):
+        if len(raw) == 2:
+            log_z_hat, mcse = raw
+            return float(log_z_hat), (None if mcse is None else float(mcse)), None, None
+        if len(raw) == 4:
+            log_z_hat, mcse, lb, ub = raw
+            return (
+                float(log_z_hat),
+                None if mcse is None else float(mcse),
+                None if lb is None else float(lb),
+                None if ub is None else float(ub),
+            )
+    raise TypeError(
+        "evidence method must return (log_z_hat, mcse), (log_z_hat, mcse, log_z_lb, log_z_ub), or dict"
+    )
 
 
 def run_evidence_method(
@@ -871,14 +1038,31 @@ def run_evidence_method(
     *,
     run_id: int,
     seed: int,
+    measure_warm_repeat: bool = False,
 ) -> EvidenceSubmission:
     """Execute one independent evidence run under the metered oracle."""
     oracle = MeteredEvidenceOracle(case)
     rng = np.random.default_rng(seed)
     t0 = time.perf_counter()
     try:
-        log_z_hat, mcse = method_fn(oracle, rng)
+        raw = method_fn(oracle, rng)
         wall = time.perf_counter() - t0
+        log_z_hat, mcse, log_z_lb, log_z_ub = _unpack_evidence_method_return(raw)
+        warm_wall: float | None = None
+        if measure_warm_repeat and math.isfinite(log_z_hat):
+            # Validate warm repeat independently; a warm failure or non-finite result never
+            # corrupts the valid cold run or awards unearned warm speed credit.
+            try:
+                warm_oracle = MeteredEvidenceOracle(case)
+                warm_rng = np.random.default_rng(seed + 1_000_003)
+                tw0 = time.perf_counter()
+                warm_raw = method_fn(warm_oracle, warm_rng)
+                cand_warm_wall = time.perf_counter() - tw0
+                warm_hat, _, _, _ = _unpack_evidence_method_return(warm_raw)
+                if math.isfinite(warm_hat) and math.isfinite(cand_warm_wall) and cand_warm_wall >= 0.0:
+                    warm_wall = float(cand_warm_wall)
+            except Exception:
+                warm_wall = None
         if not math.isfinite(log_z_hat):
             return EvidenceSubmission(
                 case_id=case.case_id,
@@ -890,6 +1074,9 @@ def run_evidence_method(
                 status="invalid",
                 oracle_counts=oracle.counts,
                 error="non-finite log_z_hat",
+                log_z_lb=log_z_lb,
+                log_z_ub=log_z_ub,
+                warm_wall_seconds=None,
             )
         return EvidenceSubmission(
             case_id=case.case_id,
@@ -900,6 +1087,9 @@ def run_evidence_method(
             mcse=mcse,
             status="ok",
             oracle_counts=oracle.counts,
+            log_z_lb=log_z_lb,
+            log_z_ub=log_z_ub,
+            warm_wall_seconds=warm_wall,
         )
     except Exception as exc:
         wall = time.perf_counter() - t0
@@ -949,6 +1139,27 @@ class EvidenceScorecard:
     avg_s: dict[tuple[str, str], float]  # (method_id, rung_name) -> weighted avg S(b, r)
     case_summaries: tuple[EvidenceCaseSummary, ...]
     excluded_case_rungs: tuple[tuple[str, str, str], ...] = field(default_factory=tuple)
+    cert_violations_by_method: dict[str, int] = field(default_factory=dict)
+    open_ended: OpenEndedBenchmarkSummary | None = None
+
+
+def _evidence_cert_status(sub: EvidenceSubmission, case: EvidenceCase) -> tuple[bool | None, float | None]:
+    """Zero-slack certified evidence enclosure check [log_z_lb, log_z_ub] (Papers 05 & 09).
+
+    Only evaluates soundness and tightness on exact analytical references (`reference_source == "analytical"`
+    and `reference_mcse == 0.0`) so noisy consensus references never cause false violations or unearned cert bits.
+    """
+    if sub.log_z_lb is None and sub.log_z_ub is None:
+        return None, None
+    if case.reference_source != "analytical" or case.reference_mcse > 0.0:
+        return None, None
+    if sub.log_z_lb is None or sub.log_z_ub is None:
+        return False, None
+    lb = float(sub.log_z_lb)
+    ub = float(sub.log_z_ub)
+    if not (math.isfinite(lb) and math.isfinite(ub) and lb <= case.true_log_z <= ub):
+        return False, None
+    return True, float(ub - lb)
 
 
 def score_evidence_benchmark(
@@ -1007,6 +1218,7 @@ def score_evidence_benchmark(
                         for s in runs
                         if s.status == "ok"
                         and math.isfinite(s.log_z_hat)
+                        and _evidence_cert_status(s, c)[0] is not False
                         and s.wall_seconds <= b.max_seconds
                         and abs(s.log_z_hat - c.true_log_z) <= r.max_abs_err
                     )
@@ -1070,6 +1282,53 @@ def score_evidence_benchmark(
                 )
             )
 
+    std_rung = next((r for r in rungs if r.name == "Standard"), rungs[len(rungs) // 2])
+    std_tol = std_rung.max_abs_err
+    ref_budget_s = next((b.max_seconds for b in budgets if b.name == "b_std"), float(np.median([b.max_seconds for b in budgets])))
+    oe_cfg = OpenEndedConfig(reference_budget_s=max(ref_budget_s, 1e-3))
+    std_elig_cases = eligible_cases_by_rung[std_rung.name]
+    std_elig_ids = {c.case_id for c in std_elig_cases}
+    open_runs: list[OpenEndedRunScore] = []
+    cert_violations: dict[str, int] = {m: 0 for m in methods}
+    for sub in submissions:
+        c = case_map[sub.case_id]
+        cert_valid, cert_width = _evidence_cert_status(sub, c)
+        if cert_valid is False:
+            cert_violations[sub.method_id] += 1
+        if sub.case_id not in std_elig_ids:
+            continue
+        norm_err = (
+            abs(sub.log_z_hat - c.true_log_z) / max(std_tol, 1e-12)
+            if (sub.status == "ok" and math.isfinite(sub.log_z_hat))
+            else None
+        )
+        open_runs.append(
+            score_open_ended_run(
+                case_id=sub.case_id,
+                method_id=sub.method_id,
+                run_id=sub.run_id,
+                status=sub.status,
+                wall_seconds=sub.wall_seconds,
+                normalized_error=norm_err,
+                ref_mcse_ratio=c.reference_mcse / max(std_tol, 1e-12),
+                warm_wall_seconds=sub.warm_wall_seconds,
+                n_grad=sub.oracle_counts.get("n_grad"),
+                cert_valid=cert_valid,
+                cert_width_ratio=(cert_width / max(std_tol, 1e-12)) if cert_width is not None else None,
+                config=oe_cfg,
+            )
+        )
+    oe_summary: OpenEndedBenchmarkSummary | None = (
+        aggregate_open_ended(
+            methods,
+            {c.case_id: c.weight for c in std_elig_cases},
+            open_runs,
+            config=oe_cfg,
+        )
+        if std_elig_cases
+        else None
+    )
+
     return EvidenceScorecard(
         budgets=tuple(budgets),
         rungs=tuple(rungs),
@@ -1078,6 +1337,8 @@ def score_evidence_benchmark(
         avg_s=avg_s,
         case_summaries=tuple(summaries),
         excluded_case_rungs=tuple(excluded),
+        cert_violations_by_method=cert_violations,
+        open_ended=oe_summary,
     )
 
 
@@ -1125,6 +1386,263 @@ def format_evidence_scorecard(card: EvidenceScorecard) -> str:
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class EvidenceGraphEdgeSubmission:
+    """Pairwise Bayes-factor estimate `delta_log_z_hat ≈ log Z(dst) - log Z(src)` (Paper 06)."""
+
+    method_id: str
+    src_case_id: str
+    dst_case_id: str
+    delta_log_z_hat: float
+    run_id: int = 0
+    wall_seconds: float = 0.0
+    mcse: float | None = None
+    status: Literal["ok", "timeout", "crash", "invalid"] = "ok"
+
+
+@dataclass(frozen=True)
+class EvidenceGraphCycleReport:
+    """Cycle-closure holonomy residual around a closed model-comparison cycle."""
+
+    method_id: str
+    run_id: int
+    cycle: tuple[str, ...]
+    holonomy_residual: float
+
+
+@dataclass(frozen=True)
+class EvidenceGraphScorecard:
+    """Graph-level Bayes-factor accuracy and cycle-closure holonomy scorecard (Paper 06)."""
+
+    methods: tuple[str, ...]
+    edge_rmse_by_method: dict[str, float]
+    max_edge_abs_err_by_method: dict[str, float]
+    mean_cycle_residual_by_method: dict[str, float | None]
+    max_cycle_residual_by_method: dict[str, float | None]
+    cycle_reports: tuple[EvidenceGraphCycleReport, ...]
+    open_ended: OpenEndedBenchmarkSummary
+
+
+def _enumerate_distinct_simple_cycles(
+    nodes: Sequence[str],
+    undirected_edges: set[tuple[str, str]],
+) -> list[tuple[str, ...]]:
+    """Enumerate all distinct simple cycles of length >= 3 up to cyclic shift and reversal."""
+    idx_of = {n: i for i, n in enumerate(nodes)}
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for u, v in undirected_edges:
+        if u != v and u in adj and v in adj:
+            adj[u].append(v)
+            adj[v].append(u)
+    for n in adj:
+        adj[n].sort(key=lambda x: idx_of[x])
+
+    seen: set[tuple[str, ...]] = set()
+    result: list[tuple[str, ...]] = []
+    for start in nodes:
+        s_idx = idx_of[start]
+
+        def _dfs(path: list[str], visited: set[str]) -> None:
+            cur = path[-1]
+            for nxt in adj[cur]:
+                if nxt == start and len(path) >= 3:
+                    # Canonical orientation: start is smallest node index; enforce idx(path[1]) < idx(path[-1])
+                    if idx_of[path[1]] < idx_of[path[-1]]:
+                        cyc = tuple(path)
+                        if cyc not in seen:
+                            seen.add(cyc)
+                            result.append(cyc)
+                elif idx_of[nxt] > s_idx and nxt not in visited:
+                    visited.add(nxt)
+                    path.append(nxt)
+                    _dfs(path, visited)
+                    path.pop()
+                    visited.remove(nxt)
+
+        _dfs([start], {start})
+    return result
+
+
+def score_evidence_graph_edges(
+    cases: Sequence[EvidenceCase],
+    edge_submissions: Sequence[EvidenceGraphEdgeSubmission],
+    *,
+    expected_edges: Sequence[tuple[str, str]] | None = None,
+    expected_replicates: int = 1,
+    cycles: Sequence[Sequence[str]] | None = None,
+    std_edge_tol: float = 0.25,
+    std_cycle_tol: float = 0.25,
+    reference_budget_s: float = 2.0,
+) -> EvidenceGraphScorecard:
+    """Score pairwise Bayes-factor edge estimates and cycle-closure holonomy residuals.
+
+    Declares the full expected edge set (defaulting to all unordered pairs of `cases`) and
+    expected replicates so incomplete submissions cannot shrink their scoring denominator.
+    Enumerates every distinct simple cycle up to cyclic shift and reversal, and scores BOTH
+    pairwise edge accuracy AND cycle-closure holonomy residuals inside `open_ended`.
+    """
+    case_map = {c.case_id: c for c in cases}
+    case_ids = [c.case_id for c in cases]
+    idx_of = {cid: i for i, cid in enumerate(case_ids)}
+    methods = tuple(dict.fromkeys(e.method_id for e in edge_submissions))
+    for e in edge_submissions:
+        if e.src_case_id not in case_map or e.dst_case_id not in case_map:
+            raise ValueError(f"edge references unknown case_id: ({e.src_case_id!r}, {e.dst_case_id!r})")
+
+    # Canonical expected unordered edges (u, v) with idx(u) < idx(v)
+    if expected_edges is not None:
+        canon_edges = [
+            (u, v) if idx_of[u] < idx_of[v] else (v, u)
+            for u, v in expected_edges
+            if u in case_map and v in case_map and u != v
+        ]
+        canon_edges = list(dict.fromkeys(canon_edges))
+    else:
+        canon_edges = [
+            (case_ids[i], case_ids[j])
+            for i in range(len(case_ids))
+            for j in range(i + 1, len(case_ids))
+        ]
+    if not canon_edges:
+        raise ValueError("evidence graph requires at least one expected edge")
+
+    # Enumerate ALL distinct simple cycles (length >= 3) on the expected graph up to reversal
+    if cycles is not None:
+        cycle_list = [tuple(c) for c in cycles if len(c) >= 3]
+    else:
+        cycle_list = _enumerate_distinct_simple_cycles(case_ids, set(canon_edges))
+
+    n_exp = max(1, int(expected_replicates))
+    oe_cfg = OpenEndedConfig(reference_budget_s=max(float(reference_budget_s), 1e-3))
+    edge_rmse: dict[str, float] = {}
+    max_edge_err: dict[str, float] = {}
+    mean_cyc: dict[str, float | None] = {}
+    max_cyc: dict[str, float | None] = {}
+    cyc_reports: list[EvidenceGraphCycleReport] = []
+    open_runs: list[OpenEndedRunScore] = []
+
+    item_weights: dict[str, float] = {}
+    item_expected_reps: dict[str, int] = {}
+    for u, v in canon_edges:
+        ekey = f"edge:{u}->{v}"
+        item_weights[ekey] = 1.0
+        item_expected_reps[ekey] = n_exp
+    for cyc in cycle_list:
+        ckey = f"cycle:{'->'.join(cyc)}"
+        item_weights[ckey] = 1.0
+        item_expected_reps[ckey] = n_exp
+
+    by_method: dict[str, list[EvidenceGraphEdgeSubmission]] = {m: [] for m in methods}
+    for e in edge_submissions:
+        by_method[e.method_id].append(e)
+
+    for m in methods:
+        subs_m = by_method[m]
+        sq_errs: list[float] = []
+        abs_errs: list[float] = []
+        by_run: dict[int, dict[tuple[str, str], float]] = {}
+        by_run_wall: dict[int, float] = {}
+        seen_edge_keys: set[tuple[int, str]] = set()
+        for e in subs_m:
+            u, v = (e.src_case_id, e.dst_case_id) if idx_of[e.src_case_id] < idx_of[e.dst_case_id] else (e.dst_case_id, e.src_case_id)
+            ekey = f"edge:{u}->{v}"
+            if ekey not in item_weights:
+                continue
+            dedup_key = (int(e.run_id), ekey)
+            if dedup_key in seen_edge_keys:
+                raise ValueError(
+                    f"duplicate canonical edge {ekey!r} for method={m!r}, run_id={e.run_id}; "
+                    "each replicate must submit at most one record per canonical edge"
+                )
+            seen_edge_keys.add(dedup_key)
+            true_delta = case_map[e.dst_case_id].true_log_z - case_map[e.src_case_id].true_log_z
+            wall_valid = math.isfinite(e.wall_seconds) and e.wall_seconds >= 0.0
+            edge_ok = e.status == "ok" and math.isfinite(e.delta_log_z_hat) and wall_valid
+            if edge_ok:
+                err = abs(float(e.delta_log_z_hat) - true_delta)
+                sq_errs.append(err * err)
+                abs_errs.append(err)
+                by_run.setdefault(int(e.run_id), {})[(e.src_case_id, e.dst_case_id)] = float(e.delta_log_z_hat)
+                by_run_wall[int(e.run_id)] = max(by_run_wall.get(int(e.run_id), 0.0), float(e.wall_seconds))
+                norm_err: float | None = err / max(std_edge_tol, 1e-12)
+                eff_status = "ok"
+            else:
+                norm_err = None
+                eff_status = "invalid" if (e.status == "ok") else e.status
+            open_runs.append(
+                score_open_ended_run(
+                    case_id=ekey,
+                    method_id=m,
+                    run_id=int(e.run_id),
+                    status=eff_status,
+                    wall_seconds=e.wall_seconds,
+                    normalized_error=norm_err,
+                    config=oe_cfg,
+                )
+            )
+        edge_rmse[m] = float(math.sqrt(float(np.mean(sq_errs)))) if sq_errs else math.nan
+        max_edge_err[m] = float(max(abs_errs)) if abs_errs else math.nan
+
+        residuals_m: list[float] = []
+        for run_id, edge_vals in sorted(by_run.items()):
+            run_wall = by_run_wall.get(run_id, 0.0)
+            for cyc in cycle_list:
+                ckey = f"cycle:{'->'.join(cyc)}"
+                total = 0.0
+                complete = True
+                for idx in range(len(cyc)):
+                    u = cyc[idx]
+                    v = cyc[(idx + 1) % len(cyc)]
+                    if (u, v) in edge_vals:
+                        total += edge_vals[(u, v)]
+                    elif (v, u) in edge_vals:
+                        total -= edge_vals[(v, u)]
+                    else:
+                        complete = False
+                        break
+                if complete:
+                    res = abs(float(total))
+                    residuals_m.append(res)
+                    cyc_reports.append(
+                        EvidenceGraphCycleReport(
+                            method_id=m,
+                            run_id=run_id,
+                            cycle=cyc,
+                            holonomy_residual=res,
+                        )
+                    )
+                    open_runs.append(
+                        score_open_ended_run(
+                            case_id=ckey,
+                            method_id=m,
+                            run_id=run_id,
+                            status="ok",
+                            wall_seconds=run_wall,
+                            normalized_error=res / max(std_cycle_tol, 1e-12),
+                            config=oe_cfg,
+                        )
+                    )
+        mean_cyc[m] = float(np.mean(residuals_m)) if residuals_m else None
+        max_cyc[m] = float(max(residuals_m)) if residuals_m else None
+
+    oe = aggregate_open_ended(
+        methods,
+        item_weights,
+        open_runs,
+        expected_replicates=item_expected_reps,
+        config=oe_cfg,
+    )
+    return EvidenceGraphScorecard(
+        methods=methods,
+        edge_rmse_by_method=edge_rmse,
+        max_edge_abs_err_by_method=max_edge_err,
+        mean_cycle_residual_by_method=mean_cyc,
+        max_cycle_residual_by_method=max_cyc,
+        cycle_reports=tuple(cyc_reports),
+        open_ended=oe,
+    )
+
+
 __all__ = [
     "DEFAULT_EVIDENCE_BUDGETS",
     "DEFAULT_EVIDENCE_RUNGS",
@@ -1132,7 +1650,11 @@ __all__ = [
     "EvidenceCase",
     "EvidenceCaseSummary",
     "EvidenceConsensusReport",
+    "EvidenceGraphCycleReport",
+    "EvidenceGraphEdgeSubmission",
+    "EvidenceGraphScorecard",
     "EvidenceMethodFn",
+    "EvidenceMethodReturn",
     "EvidenceRung",
     "EvidenceScorecard",
     "EvidenceSubmission",
@@ -1147,10 +1669,13 @@ __all__ = [
     "format_evidence_scorecard",
     "make_conjugate_blr_case",
     "make_coupled_rosenbrock_case",
+    "make_highd_multimodal_t_evidence_case",
     "make_log_gamma_jacobian_case",
     "make_logistic_regression_consensus_case",
+    "make_model_family_graph_evidence_cases",
     "make_separated_gmm_case",
     "make_student_t_case",
     "run_evidence_method",
     "score_evidence_benchmark",
+    "score_evidence_graph_edges",
 ]

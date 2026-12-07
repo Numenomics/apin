@@ -559,7 +559,9 @@ def build_colab_t4_worker_script(
                 draws_dev, acc_rate = run_baseline(q0, k_run)
 
             jax.block_until_ready((draws_dev, acc_rate))
-            draws_host = np.asarray(draws_dev).reshape(-1, dim)
+            # jax.lax.scan returns (n_samples, n_chains, dim); preserve (n_chains, n_samples, dim)
+            chains_host = np.transpose(np.asarray(draws_dev), (1, 0, 2))
+            draws_host = chains_host.reshape(-1, dim)
 
         elif method == "jax_parallel_hmc_contender":
             n_chains, n_warmup, n_samples = 128, 60, 16
@@ -580,13 +582,14 @@ def build_colab_t4_worker_script(
             q0 = init_scale * jax.random.normal(k_init, (n_chains, dim), dtype=dt)
             draws_dev, acc_rate = run_parallel(q0, k_run)
             jax.block_until_ready((draws_dev, acc_rate))
-            draws_host = np.asarray(draws_dev).reshape(-1, dim)
+            chains_host = np.transpose(np.asarray(draws_dev), (1, 0, 2))
+            draws_host = chains_host.reshape(-1, dim)
         else:
             raise ValueError(f"unknown method: {method}")
 
         worker_s = time.perf_counter() - t_start
-        # Transfer complete draw array in its original dtype (no stride subsampling or precision cast).
-        np.savez_compressed(out_npz, draws=draws_host)
+        # Transfer complete 3D chain array (n_chains, n_samples, dim) preserving chain identity & dtype.
+        np.savez_compressed(out_npz, draws=draws_host, chains=chains_host)
         print(json.dumps({
             "worker_seconds": worker_s,
             "accept_rate": float(np.asarray(acc_rate)),
@@ -714,14 +717,23 @@ def build_colab_t4_worker_script(
             draws_b64 = None
             draws_shape = None
             draws_dtype = None
+            chains_shape = None
             meta = {{}}
             if rc == 0 and not timed_out and out_npz.is_file():
                 lines = [ln for ln in out.strip().splitlines() if ln.strip()]
                 meta = json.loads(lines[-1])
-                draws_arr = np.load(out_npz)["draws"]
-                draws_b64 = base64.b64encode(draws_arr.tobytes()).decode("ascii")
-                draws_shape = list(draws_arr.shape)
-                draws_dtype = str(draws_arr.dtype)
+                npz_data = np.load(out_npz)
+                if "chains" in npz_data:
+                    chains_arr = npz_data["chains"]
+                    draws_b64 = base64.b64encode(chains_arr.tobytes()).decode("ascii")
+                    chains_shape = list(chains_arr.shape)
+                    draws_shape = [int(chains_arr.shape[0] * chains_arr.shape[1]), int(chains_arr.shape[2])]
+                    draws_dtype = str(chains_arr.dtype)
+                else:
+                    draws_arr = npz_data["draws"]
+                    draws_b64 = base64.b64encode(draws_arr.tobytes()).decode("ascii")
+                    draws_shape = list(draws_arr.shape)
+                    draws_dtype = str(draws_arr.dtype)
             else:
                 print(f"[T4] WARN rc={{rc}} timed_out={{timed_out}} stderr={{err[-300:]}}", flush=True)
 
@@ -744,6 +756,7 @@ def build_colab_t4_worker_script(
                 "stderr_tail": err[-500:] if err else "",
                 "draws_b64": draws_b64,
                 "draws_shape": draws_shape,
+                "chains_shape": chains_shape,
                 "draws_dtype": draws_dtype,
             }})
 
@@ -853,10 +866,15 @@ def score_colab_bundle(
             err = f"FP64 diff validation missing or failed for ({cid}, {prec})"
 
         draws = None
-        if outcome == "ok" and rec.get("draws_b64") and rec.get("draws_shape"):
+        chains = None
+        if outcome == "ok" and rec.get("draws_b64") and (rec.get("chains_shape") or rec.get("draws_shape")):
             raw = base64.b64decode(rec["draws_b64"])
             dt_np = np.dtype(rec.get("draws_dtype") or "float32")
-            draws = np.frombuffer(raw, dtype=dt_np).reshape(tuple(rec["draws_shape"])).astype(np.float64)
+            if rec.get("chains_shape") and len(rec["chains_shape"]) == 3:
+                chains = np.frombuffer(raw, dtype=dt_np).reshape(tuple(rec["chains_shape"])).astype(np.float64)
+                draws = chains.reshape(-1, chains.shape[2])
+            else:
+                draws = np.frombuffer(raw, dtype=dt_np).reshape(tuple(rec["draws_shape"])).astype(np.float64)
 
         method_label = f"{rec['method_id']}_{prec}"
         worker_results.append(
@@ -874,6 +892,7 @@ def score_colab_bundle(
                 outcome=outcome,
                 telemetry=telemetry,
                 draws=draws,
+                chains=chains,
                 error=err,
             )
         )
@@ -882,6 +901,7 @@ def score_colab_bundle(
     submissions = [s for r in worker_results if (s := worker_result_to_submission(r)) is not None]
     report = score_benchmark(cases, submissions, budgets=budgets, rungs=DEFAULT_RUNGS)
     scorecard_md = format_scorecard(report)
+    ev_by_key = {(ev.method_id, ev.case_id, ev.run_id): ev for ev in report.evaluated_runs}
 
     return {
         "mode": "colab-t4",
@@ -914,11 +934,40 @@ def score_colab_bundle(
                 "worker_seconds": r.worker_compile_and_run_seconds,
                 "outcome": r.outcome,
                 "error": r.error,
+                "min_ess_bulk": (
+                    float(ev.min_ess_bulk)
+                    if (
+                        (ev := ev_by_key.get((r.method_id, r.case_id, r.run_id))) is not None
+                        and ev.min_ess_bulk is not None
+                        and math.isfinite(ev.min_ess_bulk)
+                    )
+                    else None
+                ),
+                "min_ess_tail": (
+                    float(ev.min_ess_tail)
+                    if (
+                        (ev := ev_by_key.get((r.method_id, r.case_id, r.run_id))) is not None
+                        and ev.min_ess_tail is not None
+                        and math.isfinite(ev.min_ess_tail)
+                    )
+                    else None
+                ),
+                "max_split_rhat": (
+                    float(ev.max_split_rhat)
+                    if (
+                        (ev := ev_by_key.get((r.method_id, r.case_id, r.run_id))) is not None
+                        and ev.max_split_rhat is not None
+                        and math.isfinite(ev.max_split_rhat)
+                    )
+                    else None
+                ),
+                "split_rhat_status": getattr(ev_by_key.get((r.method_id, r.case_id, r.run_id)), "split_rhat_status", None),
             }
             for r, rec in zip(worker_results, [x for x in bundle.get("records", ()) if x["case_id"] in target_by_id])
         ],
         "scorecard_md": scorecard_md,
         "scores": {f"{m}|{b}|{r}": v for (m, b, r), v in report.scores.items()},
+        "open_ended_rankings": list(report.open_ended.rankings) if report.open_ended is not None else [],
     }
 
 

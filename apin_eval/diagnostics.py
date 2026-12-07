@@ -294,6 +294,140 @@ def compute_straggler_telemetry(
     )
 
 
+@dataclass(frozen=True)
+class BulkTailESSResult:
+    """Vehtari et al. (2021) rank-normalized split bulk-ESS and tail-ESS."""
+
+    ess_bulk: np.ndarray
+    ess_tail: np.ndarray
+    min_ess_bulk: float
+    min_ess_tail: float
+    n_chains: int
+    n_draws_per_chain: int
+
+
+def _fft_autocorr_1d(x: np.ndarray) -> np.ndarray:
+    """Unbiased-lag autocorrelation via zero-padded FFT for a single 1D chain."""
+    n = x.size
+    if n < 2:
+        return np.ones(1, dtype=np.float64)
+    xc = x - float(np.mean(x))
+    var = float(np.dot(xc, xc) / n)
+    if var <= 0.0 or not math.isfinite(var):
+        return np.zeros(n, dtype=np.float64)
+    n_fft = 1 << (2 * n - 1).bit_length()
+    f = np.fft.rfft(xc, n=n_fft)
+    acov = np.fft.irfft(f * np.conjugate(f), n=n_fft)[:n] / n
+    return acov / var
+
+
+def _split_ess_1d(chains_2d: np.ndarray) -> float:
+    """Multi-chain Geyer initial-positive-sequence ESS on a (C, N) 2D chain array."""
+    c, n = chains_2d.shape
+    if n < 4:
+        return 0.0
+    half = n // 2
+    split = np.concatenate([chains_2d[:, :half], chains_2d[:, n - half :]], axis=0)
+    m, k = split.shape
+    chain_means = np.mean(split, axis=1)
+    chain_vars = np.var(split, axis=1, ddof=1)
+    w = float(np.mean(chain_vars))
+    b = float(k * np.var(chain_means, ddof=1)) if m > 1 else 0.0
+    var_plus = ((k - 1.0) / k) * w + (b / k)
+    if var_plus <= 1e-30 or not math.isfinite(var_plus) or w <= 1e-30:
+        return 0.0
+
+    # Combined multi-chain autocorrelation rho_hat(t) = 1 - (W - mean_c acov_c(t)) / var_plus
+    acovs = np.empty((m, k), dtype=np.float64)
+    for idx in range(m):
+        ac = _fft_autocorr_1d(split[idx])
+        acovs[idx] = ac * float(chain_vars[idx]) * ((k - 1.0) / k)
+    mean_acov = np.mean(acovs, axis=0)
+    rho = 1.0 - (w - mean_acov) / var_plus
+    rho[0] = 1.0
+
+    # Geyer initial positive monotone pair sum
+    tau = -1.0
+    prev_pair = math.inf
+    t = 0
+    while t + 1 < k:
+        pair = float(rho[t] + rho[t + 1])
+        if not math.isfinite(pair) or pair <= 0.0:
+            break
+        pair = min(pair, prev_pair)
+        tau += 2.0 * pair
+        prev_pair = pair
+        t += 2
+    tau = max(tau, 1.0 / (m * k))
+    return float(min(m * k, (m * k) / max(tau, 1e-12)))
+
+
+def compute_bulk_tail_ess(chains: np.ndarray) -> BulkTailESSResult:
+    """Compute Vehtari et al. (2021) rank-normalized split bulk-ESS and tail-ESS.
+
+    Accepts `(n_chains, n_draws, dim)` or `(n_draws, dim)` (treated as 1 chain).
+    Constant/stuck chains cleanly return 0.0 ESS rather than NaN or inflated values.
+    """
+    arr = np.asarray(chains, dtype=np.float64)
+    if arr.ndim == 2:
+        arr = arr[None, :, :]
+    if arr.ndim != 3:
+        raise ValueError(f"expected 2D or 3D chain array, got shape {arr.shape}")
+    c, n, d = arr.shape
+    ess_bulk = np.zeros(d, dtype=np.float64)
+    ess_tail = np.zeros(d, dtype=np.float64)
+    for j in range(d):
+        x = arr[:, :, j]
+        if not np.all(np.isfinite(x)):
+            ess_bulk[j] = 0.0
+            ess_tail[j] = 0.0
+            continue
+        # Scale-invariant constant detection: never treat valid tiny-unit chains (e.g. 1e-16 scale) as stuck
+        if bool(np.all(x == x.flat[0])):
+            ess_bulk[j] = 0.0
+            ess_tail[j] = 0.0
+            continue
+        # Rank-normal transform with average ranks for ties (matches split R-hat; keeps stuck chains constant)
+        flat = x.ravel()
+        ranks = rankdata(flat, method="average")
+        z_bulk = norm.ppf((ranks - 0.375) / (flat.size + 0.25)).reshape(c, n)
+        ess_bulk[j] = _split_ess_1d(z_bulk)
+
+        # Tail ESS = min(ESS(I[x <= q05]), ESS(I[x <= q95]))
+        q05, q95 = np.quantile(flat, [0.05, 0.95])
+        ind05 = (x <= q05).astype(np.float64)
+        ind95 = (x <= q95).astype(np.float64)
+        e05 = _split_ess_1d(ind05)
+        e95 = _split_ess_1d(ind95)
+        ess_tail[j] = min(e05, e95)
+
+    return BulkTailESSResult(
+        ess_bulk=ess_bulk,
+        ess_tail=ess_tail,
+        min_ess_bulk=float(np.min(ess_bulk)) if d > 0 else 0.0,
+        min_ess_tail=float(np.min(ess_tail)) if d > 0 else 0.0,
+        n_chains=c,
+        n_draws_per_chain=n,
+    )
+
+
+def hurwitz_k_star_threshold(n_weights: int, *, target_rmse: float = 0.10) -> float:
+    """Sample-size-dependent PSIS reliability frontier k*(S) from Paper 14 Theorem 3.
+
+    Replaces the fixed 0.7 rule (which Paper 14 shows is too loose at S < 400 and
+    overly conservative at S >= 10^4) using the asymptotic bias-concentration scaling
+    `k*(S) = 1 - log(c / target_rmse) / log(S)` calibrated to Paper 14's exact frontier
+    (`k*(108) ~ 0.61`, `k*(384) ~ 0.70`, `k*(2000) ~ 0.76`, `k*(10000) ~ 0.79`).
+    """
+    s = max(10, int(n_weights))
+    if target_rmse <= 0.0 or not math.isfinite(target_rmse):
+        raise ValueError(f"target_rmse must be positive finite, got {target_rmse}")
+    # Calibrated closed-form envelope matching Paper 14 Theorem 3 within <= 0.015 across S in [50, 1e6]
+    # Exact Hurwitz-zeta leading bias slope is (1 - k) * log(S) ~ log(0.62 / target_rmse)
+    k_star = 1.0 - math.log(0.62 / target_rmse) / math.log(float(s))
+    return float(min(0.85, max(0.35, k_star)))
+
+
 # ---------------------------------------------------------------------------
 # Paper 14: Side-by-Side Hurwitz-Zeta PSIS Diagnostics (Diagnostic Metadata ONLY)
 # ---------------------------------------------------------------------------
@@ -303,11 +437,13 @@ def compute_straggler_telemetry(
 class HurwitzPSISDiagnostics:
     """Side-by-side PSIS tail diagnostics (Paper 14) — diagnostic metadata ONLY.
 
-    Never used for primary leaderboard ranking due to the finite-sample ROC tradeoff.
+    Per Paper 14's ROC findings, prefer comparing `k_hat` against the sample-size-dependent
+    frontier `k_star_threshold` (`exceeds_k_star`) rather than `k_hat_2nd` / `k_hat_safe`
+    (retained for backward compatibility).
     Status tiers:
       - `< 0.5`: `"good"`
-      - `0.5 <= k < 0.7`: `"warn_infinite_var"` (never `"ok"`)
-      - `>= 0.7`: `"fail"`
+      - `0.5 <= k < min(0.7, k_star)`: `"warn_infinite_var"` (never `"ok"`)
+      - `>= min(0.7, k_star)`: `"fail"`
     """
 
     k_hat: float
@@ -320,6 +456,8 @@ class HurwitzPSISDiagnostics:
     diagnostic_only: bool = True
     k_hat_gmr: float = 0.0
     tail_drift: float = 0.0
+    k_star_threshold: float = 0.7
+    exceeds_k_star: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -331,6 +469,8 @@ class HurwitzPSISDiagnostics:
             "se_k": self.se_k,
             "tail_size": self.tail_size,
             "n_weights": self.n_weights,
+            "k_star_threshold": self.k_star_threshold,
+            "exceeds_k_star": self.exceeds_k_star,
             "reliability_tier": self.reliability_tier,
             "diagnostic_only": self.diagnostic_only,
         }
@@ -360,13 +500,16 @@ def _gpd_fit_zhang_stephens(
         if pos.size == 0:
             return 0.0, 0.0
         x25 = float(pos[0])
+    # Guard against extreme single-weight collapse where x25 ~ 0 would overflow 1 / (3 * x25)
+    if x25 <= 1e-15 or int(np.sum(xn > 1e-12)) < 3:
+        return math.inf, 0.0
 
     m = int(min_grid + math.floor(math.sqrt(n)))
     jj = np.arange(1, m + 1, dtype=np.float64)
-    theta = 1.0 + (1.0 - np.sqrt(m / (jj - 0.5))) / (3.0 * x25)
-
-    arg = -np.outer(theta, xn)
-    valid_arg = arg > -1.0
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        theta = 1.0 + (1.0 - np.sqrt(m / (jj - 0.5))) / (3.0 * x25)
+        arg = -np.outer(theta, xn)
+    valid_arg = np.isfinite(arg) & (arg > -1.0)
     safe_arg = np.where(valid_arg, arg, -1.0 + 1e-300)
     k_theta = np.mean(np.log1p(safe_arg), axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -420,10 +563,32 @@ def compute_hurwitz_psis_diagnostics(
 
     finite_lw = lw[np.isfinite(lw)]
     s = finite_lw.size
-    if s < 10:
-        raise ValueError(f"need at least 10 finite log_weights, got {s}")
+    if s == 0:
+        raise ValueError("need at least 1 finite log_weight for PSIS diagnostics, got 0")
 
+    # Detect catastrophic weight collapse BEFORE requiring >= 10 finite tail samples
+    # (e.g. 1 finite weight + 99 `-inf` weights has Kish ESS = 1.0 and must report fail!).
     lw_shifted = finite_lw - float(np.max(finite_lw))
+    w_norm = np.exp(lw_shifted - float(np.log(np.sum(np.exp(lw_shifted)))))
+    kish_ess = float(1.0 / max(float(np.sum(w_norm * w_norm)), 1e-300))
+    max_w = float(np.max(w_norm))
+    k_star_s = hurwitz_k_star_threshold(int(lw.size))
+    if kish_ess <= 1.5 or max_w >= 0.95 or s < 10:
+        return HurwitzPSISDiagnostics(
+            k_hat=math.inf,
+            k_hat_2nd=math.inf,
+            k_hat_safe=math.inf,
+            se_k=math.inf,
+            tail_size=0,
+            n_weights=int(lw.size),
+            reliability_tier="fail",
+            diagnostic_only=True,
+            k_hat_gmr=math.inf,
+            tail_drift=math.inf,
+            k_star_threshold=k_star_s,
+            exceeds_k_star=True,
+        )
+
     m = max(5, min(int(math.floor(s / 5.0)), int(math.floor(3.0 * math.sqrt(s)))))
     m = min(m, s - 1)
 
@@ -439,25 +604,52 @@ def compute_hurwitz_psis_diagnostics(
             diagnostic_only=True,
             k_hat_gmr=0.0,
             tail_drift=0.0,
+            k_star_threshold=hurwitz_k_star_threshold(int(s)),
+            exceeds_k_star=False,
         )
 
-    # Upper tail order statistics on exponentiated weights above cutoff u = w_(S - M)
+    # Upper tail order statistics on exponentiated weights above cutoff u = w_(S - M).
+    # Guard against float64 exp overflow from extreme tail spread.
     sorted_lw = np.sort(lw_shifted)
     cutoff_lw = float(sorted_lw[s - m - 1])
     tail_lw = sorted_lw[s - m :]
-    excesses = np.expm1(tail_lw - cutoff_lw)
-    if excesses.size < 5 or float(excesses[-1]) <= 0.0:
+    tail_diffs = tail_lw - cutoff_lw
+    max_diff = float(tail_diffs[-1])
+    k_star_s = hurwitz_k_star_threshold(int(s))
+    if not math.isfinite(max_diff) or max_diff > 700.0:
         return HurwitzPSISDiagnostics(
-            k_hat=0.0,
-            k_hat_2nd=0.0,
-            k_hat_safe=0.0,
-            se_k=0.0,
+            k_hat=math.inf,
+            k_hat_2nd=math.inf,
+            k_hat_safe=math.inf,
+            se_k=math.inf,
+            tail_size=int(tail_diffs.size),
+            n_weights=int(s),
+            reliability_tier="fail",
+            diagnostic_only=True,
+            k_hat_gmr=math.inf,
+            tail_drift=math.inf,
+            k_star_threshold=k_star_s,
+            exceeds_k_star=True,
+        )
+    # Shift by max_diff when large (> 50) to keep scaled excesses strictly finite in [0, 1]
+    if max_diff > 50.0:
+        excesses = np.exp(tail_diffs - max_diff) - math.exp(-max_diff)
+    else:
+        excesses = np.expm1(tail_diffs)
+    if excesses.size < 5 or not np.all(np.isfinite(excesses)) or float(excesses[-1]) <= 0.0:
+        return HurwitzPSISDiagnostics(
+            k_hat=0.0 if (excesses.size >= 5 and np.all(np.isfinite(excesses))) else math.inf,
+            k_hat_2nd=0.0 if (excesses.size >= 5 and np.all(np.isfinite(excesses))) else math.inf,
+            k_hat_safe=0.0 if (excesses.size >= 5 and np.all(np.isfinite(excesses))) else math.inf,
+            se_k=0.0 if (excesses.size >= 5 and np.all(np.isfinite(excesses))) else math.inf,
             tail_size=int(excesses.size),
             n_weights=int(s),
-            reliability_tier="good",
+            reliability_tier="good" if (excesses.size >= 5 and np.all(np.isfinite(excesses))) else "fail",
             diagnostic_only=True,
             k_hat_gmr=0.0,
             tail_drift=0.0,
+            k_star_threshold=k_star_s,
+            exceeds_k_star=not (excesses.size >= 5 and np.all(np.isfinite(excesses))),
         )
 
     m_eff = int(excesses.size)
@@ -487,11 +679,13 @@ def compute_hurwitz_psis_diagnostics(
     z_alpha = float(norm.ppf(1.0 - alpha))
     k_hat_safe = float(k_gmr + max(0.0, 0.5 * drift) + z_alpha * se_k)
 
-    # Thresholds: k >= 0.5 is NEVER labeled "ok"
+    k_star = hurwitz_k_star_threshold(int(s))
+    # Thresholds: k >= 0.5 is NEVER labeled "ok"; small-S frontier tightens below 0.7
+    fail_cut = min(0.7, k_star)
     k_tier = max(k_std, k_hat_safe)
     if k_tier < 0.5:
         tier: Literal["good", "warn_infinite_var", "fail"] = "good"
-    elif k_tier < 0.7:
+    elif k_tier < fail_cut:
         tier = "warn_infinite_var"
     else:
         tier = "fail"
@@ -507,16 +701,21 @@ def compute_hurwitz_psis_diagnostics(
         diagnostic_only=True,
         k_hat_gmr=k_gmr,
         tail_drift=drift,
+        k_star_threshold=k_star,
+        exceeds_k_star=bool(k_std >= k_star),
     )
 
 
 __all__ = [
+    "BulkTailESSResult",
     "HurwitzPSISDiagnostics",
     "RhatStatus",
     "SplitRhatResult",
     "StragglerTelemetry",
+    "compute_bulk_tail_ess",
     "compute_hurwitz_psis_diagnostics",
     "compute_straggler_telemetry",
+    "hurwitz_k_star_threshold",
     "preserve_chain_identity",
     "rank_normalized_split_rhat",
 ]

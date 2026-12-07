@@ -209,6 +209,9 @@ class RunSubmission:
     queries: dict[str, float] | None = None
     oracle_counts: dict[str, int] = field(default_factory=dict)
     error: str | None = None
+    warm_wall_seconds: float | None = None
+    chains: np.ndarray | None = None
+    stationarity_report: Any = None
 
 
 @dataclass(frozen=True)

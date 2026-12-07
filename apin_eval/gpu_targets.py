@@ -21,10 +21,11 @@ from typing import Any, Callable, Literal
 
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import expit, logsumexp, ndtr
+from scipy.special import expit, gammaln, logsumexp, ndtr
 
 from .contracts import TaskContract, WorkloadSpec
 from .metrics import CoordinateRef, GeometryQuery, mode_occupancy_query
+from .mmd import MMDCalibration, calibrate_mmd
 from .scorer import CaseSpec
 
 TargetScale = Literal["t4", "smoke"]
@@ -127,15 +128,137 @@ class GPULogisticRegressionTarget:
         self._map_cache = (b, cov)
         return b, cov
 
-    def build_case_spec(self, *, weight: float = 1.0) -> CaseSpec:
-        mean, cov = self.laplace_reference()
-        sd = np.sqrt(np.maximum(np.diag(cov), 1e-12))
-        # Conservative Laplace approximation uncertainty floor: excludes Precision (tol/4=0.0075)
-        # while keeping Exploratory and Standard honestly resolvable until gold IS/MCMC draws are frozen.
-        approx_mcse = max(0.024, 20.0 * self.dim / self.n_obs)
+    def _draw_is_weighted(
+        self,
+        *,
+        n_draws: int,
+        df: float,
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Draw an independent Student-t importance sample `(draws, normalized_weights)`."""
+        mean_map, cov_map = self.laplace_reference()
+        chol = np.linalg.cholesky(cov_map + 1e-12 * np.eye(self.dim))
+        sign, logdet = np.linalg.slogdet(cov_map + 1e-12 * np.eye(self.dim))
+        assert sign > 0
 
-        def _make_cdf(mu_j: float, sd_j: float) -> Callable[[float], float]:
-            return lambda v, m=mu_j, s=sd_j: float(ndtr((v - m) / s))
+        z = rng.standard_normal((n_draws, self.dim))
+        chi = rng.chisquare(df, size=n_draws) / df
+        scale = 1.0
+        draws = mean_map[None, :] + (z @ chol.T) * (scale / np.sqrt(chi)[:, None])
+
+        # Vectorized FP64 target log-density in moderate chunks for bounded peak memory
+        inv_var = 1.0 / (self.prior_sd**2)
+        log_p = np.empty(n_draws, dtype=np.float64)
+        chunk = 512
+        for start in range(0, n_draws, chunk):
+            b_chunk = draws[start : start + chunk]  # (C, D)
+            eta = self.X @ b_chunk.T  # (N, C)
+            ll = np.sum(self.y[:, None] * eta - np.logaddexp(0.0, eta), axis=0)
+            lp = -0.5 * np.sum(b_chunk * b_chunk, axis=1) * inv_var
+            log_p[start : start + chunk] = ll + lp
+
+        # Exact multivariate Student-t proposal log-density
+        diff = (draws - mean_map[None, :]) / scale
+        sol = np.linalg.solve(chol, diff.T)  # (D, n_draws)
+        quad = np.sum(sol * sol, axis=0)
+        log_q = (
+            float(gammaln(0.5 * (df + self.dim)) - gammaln(0.5 * df))
+            - 0.5 * self.dim * math.log(df * math.pi)
+            - 0.5 * float(logdet)
+            - self.dim * math.log(scale)
+            - 0.5 * (df + self.dim) * np.log1p(quad / df)
+        )
+
+        log_w = log_p - log_q
+        log_w_norm = log_w - float(logsumexp(log_w))
+        w = np.exp(log_w_norm)
+        return draws, w
+
+    def _sample_independent_is_pool(
+        self,
+        *,
+        n_out: int,
+        rng: np.random.Generator,
+        df: float = 100.0,
+    ) -> np.ndarray:
+        """Draw `n_out` systematic-resampled posterior draws from an independent IS sample."""
+        n_prop = max(int(math.ceil(1.25 * int(n_out))), 160)
+        draws, w = self._draw_is_weighted(n_draws=n_prop, df=df, rng=rng)
+        u0 = (rng.random() + np.arange(n_out)) / n_out
+        cdf = np.cumsum(w)
+        cdf[-1] = 1.0
+        return draws[np.searchsorted(cdf, u0)]
+
+    def is_reference(self, *, n_draws: int = 2560, df: float = 100.0) -> dict[str, Any]:
+        """Exact defensive Student-t importance-sampled posterior reference around Newton MAP.
+
+        Replaces the overly loose hardcoded Laplace uncertainty floor (which accidentally
+        excluded both Exploratory and Standard rungs) with genuine Kish-ESS MCSEs.
+        """
+        cache_key = (int(n_draws), float(df))
+        if getattr(self, "_is_ref_cache_key", None) == cache_key and getattr(self, "_is_ref_cache", None) is not None:
+            return self._is_ref_cache
+
+        rng = np.random.default_rng(self.seed + 7771)
+        draws, w = self._draw_is_weighted(n_draws=n_draws, df=df, rng=rng)
+        ess = float(1.0 / np.sum(w * w))
+
+        mean = np.sum(w[:, None] * draws, axis=0)
+        centered = draws - mean[None, :]
+        var = np.sum(w[:, None] * (centered * centered), axis=0)
+        sd = np.sqrt(np.maximum(var, 1e-12))
+
+        # Genuine empirical Kish-ESS MCSEs in standardized units
+        mean_mcse = float(1.0 / math.sqrt(max(ess, 1.0)))
+        spread_mcse = float(1.0 / math.sqrt(max(2.0 * ess, 1.0)))
+        tail_mcse = float(math.sqrt(0.05 * 0.95 / max(ess, 1.0)))
+
+        # Systematic resample for diagnostics
+        u0 = (rng.random() + np.arange(min(1024, n_draws))) / min(1024, n_draws)
+        cdf = np.cumsum(w)
+        cdf[-1] = 1.0
+        resamp = draws[np.searchsorted(cdf, u0)]
+
+        out = {
+            "mean": mean,
+            "sd": sd,
+            "draws": draws,
+            "weights": w,
+            "resamp": resamp,
+            "ess": ess,
+            "mean_mcse": mean_mcse,
+            "spread_mcse": spread_mcse,
+            "tail_mcse": tail_mcse,
+        }
+        self._is_ref_cache_key = cache_key
+        self._is_ref_cache = out
+        return out
+
+    def build_case_spec(self, *, weight: float = 1.0, include_mmd: bool = True) -> CaseSpec:
+        ref = self.is_reference(n_draws=2560)
+        mean = ref["mean"]
+        sd = ref["sd"]
+        mean_mcse = float(ref["mean_mcse"])
+        spread_mcse = float(ref["spread_mcse"])
+        tail_mcse = float(ref["tail_mcse"])
+        draws = ref["draws"]
+        w = ref["weights"]
+
+        # Exact weighted empirical CDF per coordinate from IS reference
+        cdfs = []
+        for j in range(self.dim):
+            order = np.argsort(draws[:, j])
+            xs = draws[order, j]
+            cs = np.cumsum(w[order])
+            cs[-1] = 1.0
+            cdfs.append((xs, cs))
+
+        def _make_cdf(xs: np.ndarray, cs: np.ndarray) -> Callable[[float], float]:
+            def _cdf(v: float) -> float:
+                idx = int(np.searchsorted(xs, v, side="right")) - 1
+                return 0.0 if idx < 0 else float(cs[idx])
+
+            return _cdf
 
         coord_refs = tuple(
             CoordinateRef(
@@ -143,20 +266,50 @@ class GPULogisticRegressionTarget:
                 finite_variance=True,
                 mean=float(mean[j]),
                 sd=float(sd[j]),
-                cdf_fn=_make_cdf(float(mean[j]), float(sd[j])),
-                mean_mcse=approx_mcse,
-                spread_mcse=approx_mcse,
-                tail_mcse=approx_mcse * 0.5,
+                cdf_fn=_make_cdf(cdfs[j][0], cdfs[j][1]),
+                mean_mcse=mean_mcse,
+                spread_mcse=spread_mcse,
+                tail_mcse=tail_mcse,
             )
             for j in range(self.dim)
         )
+
+        mmd_cal: MMDCalibration | None = None
+        if include_mmd:
+            # Independent disjoint IS pools for ref_calib, ref_eval, and every clean/defect run
+            # so calibration never resamples from the same finite pool containing ref_eval.
+            calib_rng = np.random.default_rng(self.seed + 7772)
+            eval_rng = np.random.default_rng(self.seed + 7773)
+            ref_calib = self._sample_independent_is_pool(n_out=160, rng=calib_rng)
+            ref_eval = self._sample_independent_is_pool(n_out=160, rng=eval_rng)
+            shift_vec = 0.5 * sd
+
+            def _clean(r: np.random.Generator, n: int) -> np.ndarray:
+                return self._sample_independent_is_pool(n_out=n, rng=r)
+
+            def _defect(r: np.random.Generator, n: int) -> np.ndarray:
+                return self._sample_independent_is_pool(n_out=n, rng=r) + shift_vec[None, :]
+
+            mmd_cal = calibrate_mmd(
+                ref_calib,
+                ref_eval,
+                clean_sampler=_clean,
+                defect_sampler=_defect,
+                defect_description="0.5-SD global mean shift on correlated logistic posterior",
+                eval_n_draws=128,
+                n_calib_runs=8,
+                alpha=0.05,
+                min_power=0.80,
+                seed=self.seed + 501,
+            )
+
         return CaseSpec(
             case_id=self.case_id,
             contract=TaskContract(output="distribution", access="whitebox", workload=WorkloadSpec.single()),
             weight=weight,
             coord_refs=coord_refs,
             queries=(),
-            mmd_calibration=None,
+            mmd_calibration=mmd_cal,
         )
 
     def probe_pairs(self) -> tuple[ProbePair, ...]:
@@ -345,39 +498,316 @@ class GPUHierarchicalRegressionTarget:
         self._map_cache = (mode, diag_sd)
         return mode, diag_sd
 
-    def build_case_spec(self, *, weight: float = 1.0) -> CaseSpec:
-        mean, sd = self.laplace_reference()
+    def _marginal_proposal_and_eval(self) -> tuple[Callable[[np.ndarray], tuple[float, np.ndarray, np.ndarray]], np.ndarray, np.ndarray, float]:
+        """Cache exact 7D marginal sufficient statistics, MAP, and Laplace proposal."""
+        if getattr(self, "_marg_prop_cache", None) is not None:
+            return self._marg_prop_cache
+
+        n_global = 3 + self.n_features
+        n_g = np.bincount(self.group_idx, minlength=self.n_groups).astype(np.float64)
+        sum_y_g = np.bincount(self.group_idx, weights=self.y, minlength=self.n_groups)
+        sum_X_g = np.zeros((self.n_groups, self.n_features), dtype=np.float64)
+        for p_idx in range(self.n_features):
+            sum_X_g[:, p_idx] = np.bincount(self.group_idx, weights=self.X[:, p_idx], minlength=self.n_groups)
+        A = np.column_stack([np.ones(self.n_obs, dtype=np.float64), self.X])
+        G_AA = A.T @ A  # (P+1, P+1)
+        g_Ay = A.T @ self.y  # (P+1,)
+        y_sq = float(np.dot(self.y, self.y))
+
+        def _marginal_lp_and_cond(phi: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+            mu0 = float(phi[0])
+            log_tau = float(phi[1])
+            log_sigma = float(phi[2])
+            beta = phi[3:]
+            if abs(log_tau) > 20.0 or abs(log_sigma) > 20.0:
+                return -math.inf, np.zeros(self.n_groups), np.ones(self.n_groups)
+            tau = math.exp(log_tau)
+            inv_s2 = math.exp(-2.0 * log_sigma)
+            u = np.concatenate([[mu0], beta])
+            rss0 = max(0.0, y_sq - 2.0 * float(np.dot(g_Ay, u)) + float(u @ G_AA @ u))
+            s_g = sum_y_g - n_g * mu0 - sum_X_g @ beta
+            prec_g = 1.0 + (tau * tau) * inv_s2 * n_g
+            var_g = 1.0 / prec_g
+            mean_g = (tau * inv_s2 * s_g) * var_g
+            ll_marg = (
+                -self.n_obs * log_sigma
+                - 0.5 * inv_s2 * rss0
+                + 0.5 * float(np.sum(prec_g * (mean_g * mean_g) - np.log(prec_g)))
+            )
+            lp_prior = (
+                -0.5 * (mu0 / 2.0) ** 2
+                - 0.5 * ((log_tau + 0.5) / 0.7) ** 2
+                - 0.5 * (log_sigma / 0.7) ** 2
+                - 0.5 * float(np.dot(beta, beta)) / (1.5**2)
+            )
+            return float(ll_marg + lp_prior), mean_g, var_g
+
+        mode_full, _ = self.laplace_reference()
+        res = minimize(
+            lambda ph: -_marginal_lp_and_cond(ph)[0],
+            mode_full[:n_global].copy(),
+            method="BFGS",
+            options={"gtol": 1e-7, "maxiter": 200},
+        )
+        phi_map = res.x
+        eps = 1e-4
+        h_marg = np.zeros((n_global, n_global), dtype=np.float64)
+        f0 = _marginal_lp_and_cond(phi_map)[0]
+        for i in range(n_global):
+            ei = np.zeros(n_global)
+            ei[i] = eps
+            fp = _marginal_lp_and_cond(phi_map + ei)[0]
+            fm = _marginal_lp_and_cond(phi_map - ei)[0]
+            h_marg[i, i] = -(fp - 2.0 * f0 + fm) / (eps * eps)
+            for j in range(i + 1, n_global):
+                ej = np.zeros(n_global)
+                ej[j] = eps
+                fpp = _marginal_lp_and_cond(phi_map + ei + ej)[0]
+                fpm = _marginal_lp_and_cond(phi_map + ei - ej)[0]
+                fmp = _marginal_lp_and_cond(phi_map - ei + ej)[0]
+                fmm = _marginal_lp_and_cond(phi_map - ei - ej)[0]
+                hij = -(fpp - fpm - fmp + fmm) / (4.0 * eps * eps)
+                h_marg[i, j] = hij
+                h_marg[j, i] = hij
+        eigvals, eigvecs = np.linalg.eigh(0.5 * (h_marg + h_marg.T))
+        eigvals = np.maximum(eigvals, 1e-6)
+        cov_phi = (eigvecs / eigvals[None, :]) @ eigvecs.T
+        chol_phi = np.linalg.cholesky(cov_phi + 1e-12 * np.eye(n_global))
+        _, logdet_phi = np.linalg.slogdet(cov_phi + 1e-12 * np.eye(n_global))
+        suff = (n_g, sum_y_g, sum_X_g, G_AA, g_Ay, y_sq)
+        self._marg_prop_cache = (_marginal_lp_and_cond, phi_map, chol_phi, float(logdet_phi), suff)
+        return self._marg_prop_cache
+
+    def _draw_marginal_is(
+        self,
+        *,
+        n_draws: int,
+        df: float,
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Draw independent Rao-Blackwellized IS sample `(phi_draws, w, cond_means, cond_vars)` vectorized."""
+        _, phi_map, chol_phi, logdet_phi, suff = self._marginal_proposal_and_eval()
+        n_g, sum_y_g, sum_X_g, G_AA, g_Ay, y_sq = suff
+        n_global = 3 + self.n_features
+        z_raw = rng.standard_normal((n_draws, n_global))
+        chi = rng.chisquare(df, size=n_draws) / df
+        scale = 1.08
+        phi_draws = phi_map[None, :] + (z_raw @ chol_phi.T) * (scale / np.sqrt(chi)[:, None])
+
+        mu0 = phi_draws[:, 0]
+        log_tau = phi_draws[:, 1]
+        log_sigma = phi_draws[:, 2]
+        beta = phi_draws[:, 3:]
+        valid = (np.abs(log_tau) <= 20.0) & (np.abs(log_sigma) <= 20.0)
+        lt_safe = np.where(valid, log_tau, 0.0)
+        ls_safe = np.where(valid, log_sigma, 0.0)
+        tau = np.exp(lt_safe)
+        inv_s2 = np.exp(-2.0 * ls_safe)
+        u = np.column_stack([mu0, beta])
+        quad_u = np.einsum("si,ij,sj->s", u, G_AA, u)
+        rss0 = np.maximum(0.0, y_sq - 2.0 * (u @ g_Ay) + quad_u)
+        s_g = sum_y_g[None, :] - mu0[:, None] * n_g[None, :] - beta @ sum_X_g.T
+        prec_g = 1.0 + ((tau * tau) * inv_s2)[:, None] * n_g[None, :]
+        cond_vars = 1.0 / prec_g
+        cond_means = ((tau * inv_s2)[:, None] * s_g) * cond_vars
+        ll_marg = (
+            -self.n_obs * ls_safe
+            - 0.5 * inv_s2 * rss0
+            + 0.5 * np.sum(prec_g * (cond_means * cond_means) - np.log(prec_g), axis=1)
+        )
+        lp_prior = (
+            -0.5 * (mu0 / 2.0) ** 2
+            - 0.5 * ((lt_safe + 0.5) / 0.7) ** 2
+            - 0.5 * (ls_safe / 0.7) ** 2
+            - 0.5 * np.sum(beta * beta, axis=1) / (1.5**2)
+        )
+        log_p = np.where(valid, ll_marg + lp_prior, -math.inf)
+        cond_means = np.where(valid[:, None], cond_means, 0.0)
+        cond_vars = np.where(valid[:, None], cond_vars, 1.0)
+
+        diff = (phi_draws - phi_map[None, :]) / scale
+        sol = np.linalg.solve(chol_phi, diff.T)
+        quad = np.sum(sol * sol, axis=0)
+        log_q = (
+            float(gammaln(0.5 * (df + n_global)) - gammaln(0.5 * df))
+            - 0.5 * n_global * math.log(df * math.pi)
+            - 0.5 * logdet_phi
+            - n_global * math.log(scale)
+            - 0.5 * (df + n_global) * np.log1p(quad / df)
+        )
+
+        log_w = log_p - log_q
+        log_w_norm = log_w - float(logsumexp(log_w))
+        w = np.exp(log_w_norm)
+        return phi_draws, w, cond_means, cond_vars
+
+    def _sample_independent_hier_pool(
+        self,
+        *,
+        n_out: int,
+        rng: np.random.Generator,
+        df: float = 10.0,
+    ) -> np.ndarray:
+        """Draw `n_out` full-dim posterior draws from an independent Rao-Blackwellized IS run."""
+        n_prop = max(int(math.ceil(1.25 * int(n_out))), 200)
+        phi_draws, w, cond_means, cond_vars = self._draw_marginal_is(n_draws=n_prop, df=df, rng=rng)
+        u0 = (rng.random() + np.arange(n_out)) / n_out
+        cdf = np.cumsum(w)
+        cdf[-1] = 1.0
+        idx_pool = np.searchsorted(cdf, u0)
+        z_samp = cond_means[idx_pool] + np.sqrt(cond_vars[idx_pool]) * rng.standard_normal((n_out, self.n_groups))
+        return np.hstack([phi_draws[idx_pool], z_samp])
+
+    def marginal_is_reference(self, *, n_draws: int = 2500, df: float = 10.0) -> dict[str, Any]:
+        """Exact Rao-Blackwellized IS reference by analytically integrating out all G group effects z_g.
+
+        Given global parameters phi = (mu0, log_tau, log_sigma, beta), z_0..z_{G-1} are conditionally
+        independent Gaussians. Integrating z out in closed form via per-group sufficient statistics
+        reduces the 507D target to an exact 7D marginal posterior, achieving high Kish-ESS in < 50ms
+        with genuine MCSEs that cleanly resolve Exploratory and Standard rungs.
+        """
+        cache_key = (int(n_draws), float(df))
+        if getattr(self, "_is_ref_cache_key", None) == cache_key and getattr(self, "_is_ref_cache", None) is not None:
+            return self._is_ref_cache
+
+        rng = np.random.default_rng(self.seed + 8881)
+        phi_draws, w, cond_means, cond_vars = self._draw_marginal_is(n_draws=n_draws, df=df, rng=rng)
+        ess = float(1.0 / np.sum(w * w))
+
+        # Exact posterior mean & SD for global params (IS) + Rao-Blackwellized z_g moments
+        mean_phi = np.sum(w[:, None] * phi_draws, axis=0)
+        var_phi = np.sum(w[:, None] * ((phi_draws - mean_phi[None, :]) ** 2), axis=0)
+
+        mean_z = np.sum(w[:, None] * cond_means, axis=0)
+        var_z = np.sum(w[:, None] * (cond_vars + (cond_means - mean_z[None, :]) ** 2), axis=0)
+
+        mean_all = np.concatenate([mean_phi, mean_z])
+        sd_all = np.sqrt(np.maximum(np.concatenate([var_phi, var_z]), 1e-12))
+
+        mean_mcse = float(1.0 / math.sqrt(max(ess, 1.0)))
+        spread_mcse = float(1.0 / math.sqrt(max(2.0 * ess, 1.0)))
+        tail_mcse = float(math.sqrt(0.05 * 0.95 / max(ess, 1.0)))
+
+        # Draw exact full-dim resampled pool for diagnostics
+        n_pool = 512
+        u0 = (rng.random() + np.arange(n_pool)) / n_pool
+        cdf = np.cumsum(w)
+        cdf[-1] = 1.0
+        idx_pool = np.searchsorted(cdf, u0)
+        z_samp = cond_means[idx_pool] + np.sqrt(cond_vars[idx_pool]) * rng.standard_normal((n_pool, self.n_groups))
+        pool_full = np.hstack([phi_draws[idx_pool], z_samp])
+
+        out = {
+            "mean": mean_all,
+            "sd": sd_all,
+            "phi_draws": phi_draws,
+            "cond_means": cond_means,
+            "cond_sds": np.sqrt(np.maximum(cond_vars, 1e-18)),
+            "weights": w,
+            "pool": pool_full,
+            "ess": ess,
+            "mean_mcse": mean_mcse,
+            "spread_mcse": spread_mcse,
+            "tail_mcse": tail_mcse,
+        }
+        self._is_ref_cache_key = cache_key
+        self._is_ref_cache = out
+        return out
+
+    def build_case_spec(self, *, weight: float = 1.0, include_mmd: bool = True) -> CaseSpec:
+        ref = self.marginal_is_reference(n_draws=2500)
+        mean = ref["mean"]
+        sd = ref["sd"]
+        mean_mcse = float(ref["mean_mcse"])
+        spread_mcse = float(ref["spread_mcse"])
+        tail_mcse = float(ref["tail_mcse"])
+        phi_draws = ref["phi_draws"]
+        cond_means = ref["cond_means"]
+        cond_sds = ref["cond_sds"]
+        w = ref["weights"]
+        n_global = 3 + self.n_features
         names = (
             ["mu0", "log_tau", "log_sigma"]
             + [f"beta.{j}" for j in range(self.n_features)]
             + [f"z.{g}" for g in range(self.n_groups)]
         )
-        # Conservative Laplace approximation uncertainty floor: excludes Precision until gold draws are frozen.
-        approx_mcse = max(0.03, 15.0 / self.n_groups)
 
-        def _make_cdf(mu_j: float, sd_j: float) -> Callable[[float], float]:
-            return lambda v, m=mu_j, s=sd_j: float(ndtr((v - m) / s))
+        # Exact weighted empirical CDF for global parameters phi, and exact Rao-Blackwellized
+        # conditional-Gaussian mixture CDF sum_s w_s * Phi((v - m_{s,g}) / s_{s,g}) for z_g.
+        def _make_emp_cdf(vals: np.ndarray, weights: np.ndarray) -> Callable[[float], float]:
+            order = np.argsort(vals)
+            xs = vals[order]
+            cs = np.cumsum(weights[order])
+            cs[-1] = 1.0
 
-        coord_refs = tuple(
-            CoordinateRef(
-                name=names[j],
-                finite_variance=True,
-                mean=float(mean[j]),
-                sd=float(sd[j]),
-                cdf_fn=_make_cdf(float(mean[j]), float(sd[j])),
-                mean_mcse=approx_mcse,
-                spread_mcse=approx_mcse,
-                tail_mcse=approx_mcse * 0.5,
+            def _cdf(v: float) -> float:
+                idx = int(np.searchsorted(xs, v, side="right")) - 1
+                return 0.0 if idx < 0 else float(cs[idx])
+
+            return _cdf
+
+        def _make_rb_mix_cdf(ms: np.ndarray, sds: np.ndarray, weights: np.ndarray) -> Callable[[float], float]:
+            def _cdf(v: float) -> float:
+                return float(np.dot(weights, ndtr((v - ms) / sds)))
+
+            return _cdf
+
+        coord_refs_list: list[CoordinateRef] = []
+        for j in range(self.dim):
+            if j < n_global:
+                cdf_fn = _make_emp_cdf(phi_draws[:, j], w)
+            else:
+                g = j - n_global
+                cdf_fn = _make_rb_mix_cdf(cond_means[:, g], cond_sds[:, g], w)
+            coord_refs_list.append(
+                CoordinateRef(
+                    name=names[j],
+                    finite_variance=True,
+                    mean=float(mean[j]),
+                    sd=float(sd[j]),
+                    cdf_fn=cdf_fn,
+                    mean_mcse=mean_mcse,
+                    spread_mcse=spread_mcse,
+                    tail_mcse=tail_mcse,
+                )
             )
-            for j in range(self.dim)
-        )
+        coord_refs = tuple(coord_refs_list)
+
+        mmd_cal: MMDCalibration | None = None
+        if include_mmd:
+            # Disjoint independent IS pools for ref_calib, ref_eval, and every calibration draw
+            calib_rng = np.random.default_rng(self.seed + 8882)
+            eval_rng = np.random.default_rng(self.seed + 8883)
+            ref_calib = self._sample_independent_hier_pool(n_out=160, rng=calib_rng)
+            ref_eval = self._sample_independent_hier_pool(n_out=160, rng=eval_rng)
+            shift_vec = 0.5 * sd
+
+            def _clean(r: np.random.Generator, n: int) -> np.ndarray:
+                return self._sample_independent_hier_pool(n_out=n, rng=r)
+
+            def _defect(r: np.random.Generator, n: int) -> np.ndarray:
+                return self._sample_independent_hier_pool(n_out=n, rng=r) + shift_vec[None, :]
+
+            mmd_cal = calibrate_mmd(
+                ref_calib,
+                ref_eval,
+                clean_sampler=_clean,
+                defect_sampler=_defect,
+                defect_description="0.5-SD global shift on hierarchical posterior",
+                eval_n_draws=128,
+                n_calib_runs=8,
+                alpha=0.05,
+                min_power=0.80,
+                seed=self.seed + 502,
+            )
+
         return CaseSpec(
             case_id=self.case_id,
             contract=TaskContract(output="distribution", access="whitebox", workload=WorkloadSpec.single()),
             weight=weight,
             coord_refs=coord_refs,
             queries=(),
-            mmd_calibration=None,
+            mmd_calibration=mmd_cal,
         )
 
     def probe_pairs(self) -> tuple[ProbePair, ...]:
@@ -481,7 +911,17 @@ class GPUHighDBimodalTarget:
         w1 = math.exp(lp1 - lse)
         return lse - math.log(2.0), -(w0 * pd0 + w1 * pd1)
 
-    def build_case_spec(self, *, weight: float = 1.0) -> CaseSpec:
+    def sample_exact(self, rng: np.random.Generator, n: int, *, p0: float = 0.5) -> np.ndarray:
+        """Exact i.i.d. draws from the 2-mode correlated high-D Gaussian mixture."""
+        comp = rng.random(n) >= p0
+        chol = getattr(self, "_chol_cache", None)
+        if chol is None:
+            chol = np.linalg.cholesky(self.cov)
+            self._chol_cache = chol
+        z = rng.standard_normal((n, self.dim)) @ chol.T
+        return z + self.centers[comp.astype(int)]
+
+    def build_case_spec(self, *, weight: float = 1.0, include_mmd: bool = True) -> CaseSpec:
         def _make_cdf(c_j: float) -> Callable[[float], float]:
             return lambda v, c=c_j: 0.5 * float(ndtr(v + c)) + 0.5 * float(ndtr(v - c))
 
@@ -531,13 +971,32 @@ class GPUHighDBimodalTarget:
             mode_occupancy_query("mode_0_mass", self.centers, mode_index=0, target_mass=0.5, mcse=0.0),
             mode_occupancy_query("mode_1_mass", self.centers, mode_index=1, target_mass=0.5, mcse=0.0),
         ) + corr_query
+
+        mmd_cal: MMDCalibration | None = None
+        if include_mmd:
+            rng = np.random.default_rng(self.seed + 503)
+            ref_calib = self.sample_exact(rng, 400, p0=0.5)
+            ref_eval = self.sample_exact(rng, 400, p0=0.5)
+            mmd_cal = calibrate_mmd(
+                ref_calib,
+                ref_eval,
+                clean_sampler=lambda r, n: self.sample_exact(r, n, p0=0.5),
+                defect_sampler=lambda r, n: self.sample_exact(r, n, p0=0.65),
+                defect_description="15pp mode-mass shift (0.65/0.35 instead of 0.50/0.50) in high-D",
+                eval_n_draws=300,
+                n_calib_runs=10,
+                alpha=0.05,
+                min_power=0.80,
+                seed=self.seed + 504,
+            )
+
         return CaseSpec(
             case_id=self.case_id,
             contract=TaskContract(output="distribution", access="whitebox", workload=WorkloadSpec.single()),
             weight=weight,
             coord_refs=coord_refs,
             queries=queries,
-            mmd_calibration=None,
+            mmd_calibration=mmd_cal,
         )
 
     def probe_pairs(self) -> tuple[ProbePair, ...]:
@@ -681,3 +1140,23 @@ def make_jax_log_density(
         return log_density_bimodal
 
     raise TypeError(f"unsupported GPU target type: {type(target)!r}")
+
+
+def make_jaxpr(
+    target: GPUTarget,
+    *,
+    dtype: str = "float64",
+    accum_dtype: str | None = None,
+) -> Any:
+    """Expose the traced white-box `ClosedJaxpr` computation graph for `target`.
+
+    Enables genuine compiler-pass reparameterization (Paper 07) and backward linear
+    bound propagation / CROWN-OS* (Paper 05) without breaking the opaque callable path.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    fn = make_jax_log_density(target, dtype=dtype, accum_dtype=accum_dtype)
+    dt = jnp.float64 if dtype == "float64" else jnp.float32
+    x0 = jnp.zeros((target.dim,), dtype=dt)
+    return jax.make_jaxpr(fn)(x0)
