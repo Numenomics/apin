@@ -2623,9 +2623,30 @@ def _run_sealed_oracle_worker(
         if proc.returncode != 0 or not out_npz.is_file():
             return "crash", parent_wall_s, None, None, (stderr or "")[-400:]
 
-        npz = np.load(out_npz)
-        z_draws = np.asarray(npz["z_draws"], dtype=np.float64)
-        lw = np.asarray(npz["lw"], dtype=np.float64) if "lw" in npz else None
+        try:
+            with np.load(out_npz) as npz:
+                if "z_draws" not in npz:
+                    return "invalid", parent_wall_s, None, None, "missing z_draws in worker output"
+                z_draws = np.asarray(npz["z_draws"], dtype=np.float64)
+                lw = np.asarray(npz["lw"], dtype=np.float64) if "lw" in npz else None
+        except (OSError, ValueError, KeyError) as exc:
+            return "invalid", parent_wall_s, None, None, f"unreadable worker draws: {exc}"
+        if z_draws.ndim != 2 or z_draws.shape[0] < 1 or z_draws.shape[1] != oracle.dim:
+            return (
+                "invalid",
+                parent_wall_s,
+                None,
+                None,
+                f"invalid z_draws shape {z_draws.shape}, expected (N>=1, {oracle.dim})",
+            )
+        if lw is not None and lw.shape != (z_draws.shape[0],):
+            return (
+                "invalid",
+                parent_wall_s,
+                None,
+                None,
+                f"invalid log_weights shape {lw.shape}, expected ({z_draws.shape[0]},)",
+            )
         u_draws = oracle.map_draws_to_u(z_draws)
         return "ok", parent_wall_s, u_draws, lw, None
     finally:
@@ -2906,7 +2927,8 @@ def _evaluate_submission_on_sealed_panel(
                         deadline_truncated = True
                     else:
                         has_definitive_failure = True
-                    gate_failures.append(f"{split}:{pcase.case_id}[rep={rep}]: {status}")
+                    detail = f"{status} ({err})" if status == "invalid" and err else status
+                    gate_failures.append(f"{split}:{pcase.case_id}[rep={rep}]: {detail}")
                     submissions.append(
                         RunSubmission(
                             case_id=pcase.case_id,
@@ -2943,9 +2965,11 @@ def _evaluate_submission_on_sealed_panel(
         for ev in report.evaluated_runs:
             if ev.status == "invalid":
                 has_definitive_failure = True
-                gate_failures.append(
-                    f"{split}:{ev.case_id}[rep={ev.run_id}]: invalid ({ev.error or 'invalid output'})"
-                )
+                prefix = f"{split}:{ev.case_id}[rep={ev.run_id}]: "
+                if not any(g.startswith(prefix) for g in gate_failures):
+                    gate_failures.append(
+                        f"{prefix}invalid ({ev.error or 'invalid output'})"
+                    )
 
         def _diagnose_panel_case(pcase: PanelCase, case_std_score: float) -> str:
             case_evals = [ev for ev in report.evaluated_runs if ev.case_id == pcase.case_id]
@@ -3662,8 +3686,13 @@ def run_offline_campaign(
                     ws_path / "FINAL_SUBMISSION.json"
                 ).is_symlink()
                 turn_pub_eval: dict[str, Any] | None = None
+                captured_turn: tuple[Path, bytes, str, int] | None = None
                 try:
-                    _, t_bytes, t_sha, t_iters = _capture_workspace_submission(ws_path)
+                    captured_turn = _capture_workspace_submission(ws_path)
+                except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
+                    captured_turn = None
+                if captured_turn is not None:
+                    _, t_bytes, t_sha, t_iters = captured_turn
                     if turn_has_manifest or t_sha != starter_sha:
                         turn_pub_eval = _evaluate_captured_submission_split(
                             submission_bytes=t_bytes,
@@ -3697,8 +3726,6 @@ def run_offline_campaign(
                             else:
                                 turn_last_eval_sha = t_sha
                                 turn_last_eval_score = None
-                except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
-                    pass
 
                 now_after = time.monotonic()
                 elapsed_after = now_after - t0

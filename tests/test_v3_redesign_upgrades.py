@@ -2674,6 +2674,28 @@ def test_sol_r3_s2_nan_invalid_s4_funnel_diag_and_s5_neg_inf_log_weights(tmp_pat
     assert res_expired["eligibility"] == "disqualified"
     assert res_expired["deadline_truncated"] is True
 
+    # Wrong draw column count must return disqualified (invalid) rather than raising in affine transform
+    bad_shape_sub = (
+        b"import numpy as np\n"
+        b"def approximate(oracle, budget, rng):\n"
+        b"    return np.zeros((32, int(oracle.dim) + 1), dtype=np.float64), None\n"
+    )
+    res_bad_shape = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=bad_shape_sub,
+        release_id="r-r6-s1-badshape",
+        split="public",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_bad_shape["eligibility"] == "disqualified"
+    assert res_bad_shape["deadline_truncated"] is False
+    assert any("invalid z_draws shape" in g for g in res_bad_shape["gate_failures"])
+    assert res_bad_shape["per_case"][0]["failure_diagnosis"] == "error"
+
     # S4: Strongly biased funnel draws (missing neck) must diagnose funnel_neck_bias, not slow_mixing
     biased_funnel_sub = (
         b"import numpy as np\n"
