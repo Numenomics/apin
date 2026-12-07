@@ -105,6 +105,8 @@ class GenerativeFamily:
     simulate: Callable[[np.ndarray, np.random.Generator], np.ndarray]
     prior_log_density: Callable[[np.ndarray], float] | None = None
     make_oracle: Callable[[np.ndarray], ObservationOracle] | None = None
+    likelihood_log_density: Callable[[np.ndarray, np.ndarray], float] | None = None
+    prior_full_support: bool = False
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -170,6 +172,11 @@ def make_amortized_gaussian_linear_family(seed: int = 301) -> GenerativeFamily:
 
         return ObservationOracle(dim=theta_dim, logp_grad=logp_grad, log_joint=log_joint)
 
+    def likelihood_log_density(theta: np.ndarray, y_obs: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        resid = np.asarray(y_obs, dtype=np.float64) - X @ th
+        return float(c_lik - 0.5 * inv_s2 * float(np.dot(resid, resid)))
+
     return GenerativeFamily(
         family_id="amortized_linear_4d",
         theta_dim=theta_dim,
@@ -179,6 +186,8 @@ def make_amortized_gaussian_linear_family(seed: int = 301) -> GenerativeFamily:
         simulate=simulate,
         prior_log_density=prior_log_density,
         make_oracle=make_oracle,
+        likelihood_log_density=likelihood_log_density,
+        prior_full_support=True,
         description="4D Gaussian linear regression with 20 informative observations (log_p enabled).",
     )
 
@@ -237,6 +246,11 @@ def make_amortized_nonlinear_harmonic_family() -> GenerativeFamily:
 
         return ObservationOracle(dim=theta_dim, logp_grad=logp_grad, log_joint=log_joint)
 
+    def likelihood_log_density(theta: np.ndarray, y_obs: np.ndarray) -> float:
+        th = np.asarray(theta, dtype=np.float64)
+        resid = np.asarray(y_obs, dtype=np.float64) - _mean(th)
+        return float(c_lik - 0.5 * inv_s2 * float(np.dot(resid, resid)))
+
     return GenerativeFamily(
         family_id="amortized_harmonic_3d",
         theta_dim=theta_dim,
@@ -246,6 +260,8 @@ def make_amortized_nonlinear_harmonic_family() -> GenerativeFamily:
         simulate=simulate,
         prior_log_density=prior_log_density,
         make_oracle=make_oracle,
+        likelihood_log_density=likelihood_log_density,
+        prior_full_support=True,
         description="3D nonlinear harmonic model with 24 informative observations (log_p enabled).",
     )
 
@@ -621,9 +637,11 @@ class FrozenArtifact:
 class RepeatedInferenceOutput:
     """Posterior output for a single observation y_obs."""
 
-    draws: np.ndarray
+    draws: np.ndarray | None = None
     log_weights: np.ndarray | None = None
     log_q_fn: Callable[[np.ndarray], float] | None = None
+    refused: bool = False
+    refusal_reason: str | None = None
 
 
 class RepeatedMethod(Protocol):
@@ -999,6 +1017,13 @@ class RepeatedMethodReport:
     # Paper 12: preregistered held-out observation strata (bulk vs tail_rare), likelihood-free safe
     local_strata: tuple[LocalStratumReport, ...] = ()
     worst_stratum_energy_score: float | None = None
+    # Mandatory prior-only control gate + unbounded log-skill score + local-vs-global SBC gap
+    beats_prior_control: bool | None = None
+    es_skill: float | None = None
+    open_ended_log_skill: float | None = None
+    local_sbc_illusion_gap: float | None = None
+    refusal_rate: float = 0.0
+    eligible_for_ranking: bool = False
 
 
 @dataclass(frozen=True)
@@ -1086,25 +1111,41 @@ def evaluate_repeated_family(
         obs_cov50: list[float] = []
         obs_cov90: list[float] = []
         sbc_ranks: list[float] = []
+        n_refused = 0
         sbc_qty_name = "log_joint" if family.has_log_density else "theta_l2_sq"
 
         for i in range(n_eval):
             t0 = time.perf_counter()
             out = method.infer(artifact, family, ys_obs[i], oracles[i], infer_budget, infer_rng)
-            lq_val = float(out.log_q_fn(thetas_true[i])) if out.log_q_fn is not None else None
-            walls.append(time.perf_counter() - t0)
+            if out.refused:
+                n_refused += 1
+                walls.append(time.perf_counter() - t0)
+                # Score in-distribution refusals with an uninformative prior fallback draw so
+                # methods cannot cherry-pick easy observations while avoiding crashes on draws=None.
+                eff_draws = family.sample_prior(max(64, min(infer_budget, 256)), infer_rng)
+                eff_lw = None
+                lq_val = None
+            else:
+                if out.draws is None:
+                    raise ValueError(
+                        f"method={artifact.method_id!r} returned draws=None without refused=True on obs {i}"
+                    )
+                lq_val = float(out.log_q_fn(thetas_true[i])) if out.log_q_fn is not None else None
+                walls.append(time.perf_counter() - t0)
+                eff_draws = out.draws
+                eff_lw = out.log_weights
 
-            es = weighted_energy_score(out.draws, thetas_true[i], out.log_weights)
+            es = weighted_energy_score(eff_draws, thetas_true[i], eff_lw)
             es_list.append(es)
 
             if lq_val is not None:
                 lq_list.append(lq_val)
 
-            w = normalize_weights(out.draws.shape[0], out.log_weights)
+            w = normalize_weights(eff_draws.shape[0], eff_lw)
             c50_i = 0
             c90_i = 0
             for j in range(family.theta_dim):
-                q05, q25, q75, q95 = weighted_quantile(out.draws[:, j], w, [0.05, 0.25, 0.75, 0.95])
+                q05, q25, q75, q95 = weighted_quantile(eff_draws[:, j], w, [0.05, 0.25, 0.75, 0.95])
                 th_j = float(thetas_true[i, j])
                 hit50 = int(q25 <= th_j <= q75)
                 hit90 = int(q05 <= th_j <= q95)
@@ -1116,12 +1157,12 @@ def evaluate_repeated_family(
             obs_cov50.append(c50_i / max(1, family.theta_dim))
             obs_cov90.append(c90_i / max(1, family.theta_dim))
 
-            m_rank = min(64, out.draws.shape[0])
+            m_rank = min(64, eff_draws.shape[0])
             pos = (rank_rng.random() + np.arange(m_rank)) / m_rank
             cdf = np.cumsum(w)
             cdf[-1] = 1.0
             r_idx = np.searchsorted(cdf, pos)
-            r_draws = out.draws[r_idx]
+            r_draws = eff_draws[r_idx]
             if oracles[i] is not None:
                 q_draws = oracles[i].log_joint(r_draws)
                 q_true = float(oracles[i].log_joint(thetas_true[i : i + 1])[0])
@@ -1172,6 +1213,9 @@ def evaluate_repeated_family(
                 )
             )
         worst_stratum_es = max((st.mean_energy_score for st in local_strata_list), default=None)
+        global_cov90 = float(cov90_hits / max(1, cov_total))
+        worst_local_cov90_err = max((abs(st.diag_coverage_90 - 0.90) for st in local_strata_list), default=0.0)
+        local_sbc_gap = float(max(0.0, worst_local_cov90_err - abs(global_cov90 - 0.90)))
 
         ks_res = kstest(np.asarray(sbc_ranks, dtype=np.float64), "uniform")
         reports.append(
@@ -1191,14 +1235,89 @@ def evaluate_repeated_family(
                 mean_heldout_log_q=mean_lq,
                 se_heldout_log_q=se_lq,
                 diag_coverage_50=float(cov50_hits / max(1, cov_total)),
-                diag_coverage_90=float(cov90_hits / max(1, cov_total)),
+                diag_coverage_90=global_cov90,
                 diag_sbc_ks_stat=float(ks_res.statistic),
                 diag_sbc_ks_p=float(ks_res.pvalue),
                 diag_sbc_quantity=sbc_qty_name,
                 local_strata=tuple(local_strata_list),
                 worst_stratum_energy_score=worst_stratum_es,
+                local_sbc_illusion_gap=local_sbc_gap,
+                refusal_rate=float(n_refused / max(1, n_eval)),
             )
         )
+
+    # Mandatory verifier-owned prior-only control gate + unbounded open-ended Energy Score log-skill.
+    # ALWAYS compute `prior_es` using the verifier's own trusted PriorOnlyNegativeControl on the
+    # exact paired `(thetas_true, ys_obs)` — NEVER trust a caller-supplied method named
+    # `"prior_only_control"` to define the baseline threshold!
+    ctrl = PriorOnlyNegativeControl()
+    ctrl_art = FrozenArtifact(
+        method_id=ctrl.method_id,
+        family_id=family.family_id,
+        provenance="trained_under_meter",
+        train_wall_seconds=0.0,
+        train_simulations=0,
+        payload=None,
+    )
+    ctrl_rng = np.random.default_rng(seed + 777_777)
+    ctrl_es_vals = []
+    for i in range(n_eval):
+        ctrl_out = ctrl.infer(ctrl_art, family, ys_obs[i], oracles[i], infer_budget, ctrl_rng)
+        assert ctrl_out.draws is not None
+        ctrl_es_vals.append(weighted_energy_score(ctrl_out.draws, thetas_true[i], ctrl_out.log_weights))
+    prior_es = float(np.mean(ctrl_es_vals))
+
+    updated_reports: list[RepeatedMethodReport] = []
+    valid_prior_baseline = bool(math.isfinite(prior_es) and prior_es > 0.0)
+    for rep in reports:
+        if valid_prior_baseline:
+            ratio = rep.mean_energy_score / prior_es
+            skill: float | None = float(1.0 - ratio)
+            log_skill: float | None = float(-math.log10(max(ratio, 1e-6)))
+            beats: bool | None = bool(rep.mean_energy_score < prior_es)
+            eligible = bool(
+                rep.method_id != "prior_only_control"
+                and beats
+                and rep.refusal_rate < 1.0
+                and math.isfinite(rep.mean_energy_score)
+            )
+        else:
+            skill = None
+            log_skill = None
+            beats = False
+            eligible = False
+        updated_reports.append(
+            RepeatedMethodReport(
+                method_id=rep.method_id,
+                family_id=rep.family_id,
+                access=rep.access,
+                provenance=rep.provenance,
+                n_eval=rep.n_eval,
+                train_wall_seconds=rep.train_wall_seconds,
+                train_simulations=rep.train_simulations,
+                mean_infer_wall_seconds=rep.mean_infer_wall_seconds,
+                total_wall_by_k=rep.total_wall_by_k,
+                mean_energy_score=rep.mean_energy_score,
+                se_energy_score=rep.se_energy_score,
+                energy_scores=rep.energy_scores,
+                mean_heldout_log_q=rep.mean_heldout_log_q,
+                se_heldout_log_q=rep.se_heldout_log_q,
+                diag_coverage_50=rep.diag_coverage_50,
+                diag_coverage_90=rep.diag_coverage_90,
+                diag_sbc_ks_stat=rep.diag_sbc_ks_stat,
+                diag_sbc_ks_p=rep.diag_sbc_ks_p,
+                diag_sbc_quantity=rep.diag_sbc_quantity,
+                local_strata=rep.local_strata,
+                worst_stratum_energy_score=rep.worst_stratum_energy_score,
+                beats_prior_control=beats,
+                es_skill=skill,
+                open_ended_log_skill=log_skill,
+                local_sbc_illusion_gap=rep.local_sbc_illusion_gap,
+                refusal_rate=rep.refusal_rate,
+                eligible_for_ranking=eligible,
+            )
+        )
+    reports = updated_reports
 
     diffs: list[RepeatedPairedDiff] = []
     for i in range(len(reports)):
@@ -1282,6 +1401,242 @@ def evaluate_amortized_family(
     )
 
 
+@dataclass(frozen=True)
+class PriorShiftOODReport:
+    """Zero-retrain prior-shift & OOD refusal evaluation (Paper 12 Aegis-ABI)."""
+
+    method_id: str
+    family_id: str
+    n_eval: int
+    prior_shift_mean_es: float | None
+    prior_shift_refusal_rate: float
+    ood_mean_es_non_refused: float | None
+    ood_refusal_rate: float
+    ood_silent_failure_rate: float
+
+
+def _build_prior_shifted_family(
+    family: GenerativeFamily,
+    *,
+    scale: float,
+    offset: float,
+) -> GenerativeFamily:
+    """Construct a GenerativeFamily with affine-shifted prior `theta = scale * theta0 + offset`.
+
+    Updates `sample_prior`, `prior_log_density` (exact Jacobian `-d * log(scale)`), and
+    `make_oracle` (exact shifted log-joint + gradient) so zero-retrain importance-reweighting
+    methods receive the true shifted target rather than the stale training prior.
+    """
+    if scale <= 0.0 or not math.isfinite(scale):
+        raise ValueError(f"prior_shift_scale must be positive finite, got {scale}")
+    dim = family.theta_dim
+    log_jac = dim * math.log(scale)
+    base_prior_lp = family.prior_log_density
+
+    def shifted_sample_prior(n: int, rng: np.random.Generator) -> np.ndarray:
+        return scale * family.sample_prior(n, rng) + offset
+
+    shifted_prior_lp: Callable[[np.ndarray], float] | None = None
+    if base_prior_lp is not None:
+
+        def _sp_lp(theta: np.ndarray) -> float:
+            th = np.asarray(theta, dtype=np.float64)
+            return float(base_prior_lp((th - offset) / scale) - log_jac)
+
+        shifted_prior_lp = _sp_lp
+
+    shifted_make_oracle: Callable[[np.ndarray], ObservationOracle] | None = None
+    if family.make_oracle is not None:
+        if base_prior_lp is None or shifted_prior_lp is None:
+            raise ValueError(
+                f"cannot construct prior-shifted oracle for tractable family {family.family_id!r} "
+                "without prior_log_density"
+            )
+        lik_lp = family.likelihood_log_density
+        if lik_lp is not None:
+            # Build exact shifted joint directly from shifted prior + likelihood primitive so
+            # disjoint support shifts (e.g. Uniform[0,1] -> Uniform[1,2]) remain exact!
+            def _make_shifted_oracle_from_lik(y_obs: np.ndarray) -> ObservationOracle:
+                y = np.asarray(y_obs, dtype=np.float64)
+
+                def _joint_scalar(x: np.ndarray) -> float:
+                    lp_p = shifted_prior_lp(x)
+                    if not math.isfinite(lp_p):
+                        return -math.inf
+                    lp_l = float(lik_lp(x, y))
+                    return float(lp_p + lp_l) if math.isfinite(lp_l) else -math.inf
+
+                def logp_grad(th: np.ndarray) -> tuple[float, np.ndarray]:
+                    x = np.asarray(th, dtype=np.float64)
+                    lp0 = _joint_scalar(x)
+                    if not math.isfinite(lp0):
+                        return -math.inf, np.zeros(dim, dtype=np.float64)
+                    eps = 1e-6
+                    g = np.empty(dim, dtype=np.float64)
+                    for j in range(dim):
+                        xp = x.copy()
+                        xm = x.copy()
+                        xp[j] += eps
+                        xm[j] -= eps
+                        lpp = _joint_scalar(xp)
+                        lpm = _joint_scalar(xm)
+                        if math.isfinite(lpp) and math.isfinite(lpm):
+                            g[j] = (lpp - lpm) / (2.0 * eps)
+                        else:
+                            g[j] = 0.0
+                    return lp0, g
+
+                def log_joint(thetas: np.ndarray) -> np.ndarray:
+                    xs = np.atleast_2d(np.asarray(thetas, dtype=np.float64))
+                    return np.array([_joint_scalar(row) for row in xs], dtype=np.float64)
+
+                return ObservationOracle(dim=dim, logp_grad=logp_grad, log_joint=log_joint)
+
+            shifted_make_oracle = _make_shifted_oracle_from_lik
+        else:
+            # Ratio reweighting is only sound when full R^d support containment is known explicitly
+            # (`prior_full_support=True`); otherwise require `likelihood_log_density` rather than a
+            # Monte Carlo support probe that can miss tiny boundary shifts.
+            if not family.prior_full_support:
+                raise ValueError(
+                    f"family {family.family_id!r} cannot construct a shifted oracle without "
+                    "`likelihood_log_density` unless `prior_full_support=True`"
+                )
+            base_make_oracle = family.make_oracle
+
+            def _make_shifted_oracle_ratio(y_obs: np.ndarray) -> ObservationOracle:
+                base_oracle = base_make_oracle(y_obs)
+
+                def _delta_lp(th: np.ndarray) -> float:
+                    lp_new = shifted_prior_lp(th)
+                    if not math.isfinite(lp_new):
+                        return -math.inf
+                    lp_old = base_prior_lp(th)
+                    if not math.isfinite(lp_old):
+                        return -math.inf
+                    return float(lp_new - lp_old)
+
+                def logp_grad(th: np.ndarray) -> tuple[float, np.ndarray]:
+                    x = np.asarray(th, dtype=np.float64)
+                    lp0, g0 = base_oracle.logp_grad(x)
+                    d_lp = _delta_lp(x)
+                    if not math.isfinite(d_lp):
+                        return -math.inf, np.zeros_like(g0)
+                    eps = 1e-6
+                    dg = np.empty_like(g0)
+                    for j in range(dim):
+                        xp = x.copy()
+                        xm = x.copy()
+                        xp[j] += eps
+                        xm[j] -= eps
+                        dg[j] = (_delta_lp(xp) - _delta_lp(xm)) / (2.0 * eps)
+                    return float(lp0 + d_lp), g0 + dg
+
+                def log_joint(thetas: np.ndarray) -> np.ndarray:
+                    xs = np.atleast_2d(np.asarray(thetas, dtype=np.float64))
+                    base_vals = base_oracle.log_joint(xs)
+                    deltas = np.array([_delta_lp(row) for row in xs], dtype=np.float64)
+                    return base_vals + deltas
+
+                return ObservationOracle(dim=base_oracle.dim, logp_grad=logp_grad, log_joint=log_joint)
+
+            shifted_make_oracle = _make_shifted_oracle_ratio
+
+    return GenerativeFamily(
+        family_id=family.family_id,
+        theta_dim=family.theta_dim,
+        obs_dim=family.obs_dim,
+        access=family.access,
+        sample_prior=shifted_sample_prior,
+        simulate=family.simulate,
+        prior_log_density=shifted_prior_lp,
+        make_oracle=shifted_make_oracle,
+        description=f"{family.description} [prior-shifted: scale={scale}, offset={offset}]",
+    )
+
+
+def evaluate_prior_shift_and_ood(
+    family: GenerativeFamily,
+    method: RepeatedMethod,
+    artifact: FrozenArtifact,
+    *,
+    prior_shift_scale: float = 0.5,
+    prior_shift_offset: float = 0.75,
+    ood_obs_shift_sd: float = 6.0,
+    n_eval: int = 24,
+    infer_budget: int = 200,
+    seed: int = 202612,
+) -> PriorShiftOODReport:
+    """Test a frozen artifact under (1) zero-retrain prior shift and (2) OOD misspecified y_obs.
+
+    Exposes Paper 12's failure modes: narrow amortized flows silently fail under shifted priors
+    or OOD observations instead of either reweighting cleanly or refusing (`out.refused=True`).
+    """
+    if artifact.family_id != family.family_id:
+        raise ValueError(f"artifact family_id={artifact.family_id!r} != {family.family_id!r}")
+    rng = np.random.default_rng(seed)
+    infer_rng = np.random.default_rng(seed + 4242)
+
+    # 1. Zero-retrain prior shift: sample theta* from shifted/narrowed prior, pass shifted family & oracle
+    shifted_family = _build_prior_shifted_family(
+        family,
+        scale=prior_shift_scale,
+        offset=prior_shift_offset,
+    )
+    shifted_theta = shifted_family.sample_prior(n_eval, rng)
+    ys_shift = shifted_family.simulate(shifted_theta, rng)
+    shift_es: list[float] = []
+    shift_refused = 0
+    for i in range(n_eval):
+        oracle = shifted_family.make_oracle(ys_shift[i]) if shifted_family.make_oracle is not None else None
+        out = method.infer(artifact, shifted_family, ys_shift[i], oracle, infer_budget, infer_rng)
+        if out.refused:
+            shift_refused += 1
+            continue
+        if out.draws is None:
+            raise ValueError(
+                f"method={artifact.method_id!r} returned draws=None without refused=True on prior-shift obs {i}"
+            )
+        shift_es.append(weighted_energy_score(out.draws, shifted_theta[i], out.log_weights))
+
+    # 2. OOD misspecified observations: corrupt y_obs by ood_obs_shift_sd * std(y)
+    thetas_ood = family.sample_prior(n_eval, rng)
+    ys_clean = family.simulate(thetas_ood, rng)
+    y_sd = np.std(ys_clean, axis=0) + 1e-6
+    ys_ood = ys_clean + ood_obs_shift_sd * y_sd[None, :]
+    ood_es_non_ref: list[float] = []
+    ood_refused = 0
+    ood_silent_fail = 0
+    # Prior baseline energy score on clean draws sets scale for detecting silent OOD failure
+    prior_draws = family.sample_prior(256, rng)
+    for i in range(n_eval):
+        oracle = family.make_oracle(ys_ood[i]) if family.make_oracle is not None else None
+        out = method.infer(artifact, family, ys_ood[i], oracle, infer_budget, infer_rng)
+        if out.refused:
+            ood_refused += 1
+            continue
+        if out.draws is None:
+            raise ValueError(
+                f"method={artifact.method_id!r} returned draws=None without refused=True on OOD obs {i}"
+            )
+        es = weighted_energy_score(out.draws, thetas_ood[i], out.log_weights)
+        ood_es_non_ref.append(es)
+        prior_es_i = weighted_energy_score(prior_draws, thetas_ood[i])
+        if es > 1.5 * prior_es_i:
+            ood_silent_fail += 1
+
+    return PriorShiftOODReport(
+        method_id=artifact.method_id,
+        family_id=family.family_id,
+        n_eval=n_eval,
+        prior_shift_mean_es=float(np.mean(shift_es)) if shift_es else None,
+        prior_shift_refusal_rate=float(shift_refused / max(1, n_eval)),
+        ood_mean_es_non_refused=float(np.mean(ood_es_non_ref)) if ood_es_non_ref else None,
+        ood_refusal_rate=float(ood_refused / max(1, n_eval)),
+        ood_silent_failure_rate=float(ood_silent_fail / max(1, n_eval)),
+    )
+
+
 def format_sbi_report(report: RepeatedBenchmarkReport) -> str:
     """Format an SBI or Amortized RepeatedBenchmarkReport into markdown tables."""
     arena_label = "SBI Arena" if report.access == "simulator" else "Amortized Arena"
@@ -1323,6 +1678,7 @@ __all__ = [
     "ObservationOracle",
     "PerDatasetSolver",
     "PriorOnlyNegativeControl",
+    "PriorShiftOODReport",
     "RepeatedBenchmarkReport",
     "RepeatedInferenceOutput",
     "RepeatedMethod",
@@ -1331,6 +1687,7 @@ __all__ = [
     "build_amortized_families",
     "build_sbi_families",
     "evaluate_amortized_family",
+    "evaluate_prior_shift_and_ood",
     "evaluate_repeated_family",
     "evaluate_sbi_family",
     "format_amortized_report",

@@ -594,6 +594,8 @@ class GPUWorkerResult:
     log_weights: np.ndarray | None = None
     probe_evals: tuple[dict[str, Any], ...] = ()
     error: str | None = None
+    chains: np.ndarray | None = None
+    warm_wall_seconds: float | None = None
 
 
 def worker_result_to_submission(result: GPUWorkerResult) -> RunSubmission | None:
@@ -622,4 +624,6 @@ def worker_result_to_submission(result: GPUWorkerResult) -> RunSubmission | None
         draws=result.draws if status == "ok" else None,
         log_weights=result.log_weights if status == "ok" else None,
         error=result.error,
+        chains=result.chains if status == "ok" else None,
+        warm_wall_seconds=result.warm_wall_seconds,
     )

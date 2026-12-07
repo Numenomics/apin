@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -2859,17 +2860,163 @@ def _build_public_panel_cases(release_id: str) -> list[tuple[PanelCase, Unconstr
     return panel
 
 
-def _build_heldout_panel_cases(release_id: str) -> tuple[int, list[tuple[PanelCase, UnconstrainedAffineTransform]]]:
-    """Build sealed held-out PanelCases + affine transforms deterministically per release."""
-    sealed_seed = int(hashlib.sha256(f"apin:sealed-holdout:{release_id}".encode("utf-8")).hexdigest()[:8], 16)
+def compute_auarc(
+    checkpoints: Sequence[tuple[float, float]],
+    *,
+    baseline_score: float = 0.0,
+) -> float | None:
+    """Compute exact right-continuous step-function Area Under the AutoResearch Curve (AUARC) over [0, 1].
+
+    Each checkpoint is `(time_frac, score)`. Integrates the running-best frontier starting from
+    `(0.0, baseline_score)` with zero retroactive credit before the first improvement.
+    Returns None when no finite checkpoints exist.
+    """
+    if not checkpoints:
+        return None
+    pts = sorted((max(0.0, min(1.0, float(t))), float(s)) for t, s in checkpoints if math.isfinite(s))
+    if not pts:
+        return None
+    cur_t = 0.0
+    running_best = float(baseline_score)
+    area = 0.0
+    for t, s in pts:
+        if t > cur_t:
+            area += running_best * (t - cur_t)
+            cur_t = t
+        if s > running_best:
+            running_best = s
+    if cur_t < 1.0:
+        area += running_best * (1.0 - cur_t)
+    return float(area)
+
+
+def _is_better_incumbent(
+    cand_std: float,
+    cand_open: float | None,
+    best_std: float,
+    best_open: float,
+) -> bool:
+    """Shared ranking rule: primary `S_standard`, tie-broken by unbounded `open_ended_score`."""
+    if cand_std > best_std:
+        return True
+    if cand_std < best_std:
+        return False
+    eff_open = float(cand_open) if (cand_open is not None and math.isfinite(float(cand_open))) else cand_std
+    return eff_open > best_open
+
+
+HELDOUT_PANEL_VERSION = "v3.1-rosenbrock10d"
+
+
+def _load_or_create_persisted_release_salt(release_id: str) -> str:
+    """Load or atomically create a verifier-owned per-release 256-bit secret salt outside `/workspace`.
+
+    Uses race-free atomic per-release file creation (`O_CREAT | O_EXCL` temp file + `os.link`)
+    so simultaneous first campaigns for the same `release_id` always agree on the winning salt
+    without lost updates or partial reads.
+    """
+    state_root = Path(os.environ.get("APIN_VERIFIER_STATE_DIR", str(Path.home() / ".apin"))) / "holdout_salts"
+    state_root.mkdir(parents=True, exist_ok=True)
+    rel_hash = hashlib.sha256(release_id.encode("utf-8")).hexdigest()[:32]
+    salt_path = state_root / f"release_{rel_hash}.salt"
+
+    def _read_existing() -> str | None:
+        if salt_path.is_file() and not salt_path.is_symlink():
+            try:
+                val = salt_path.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+            except OSError:
+                return None
+        return None
+
+    existing = _read_existing()
+    if existing is not None:
+        return existing
+
+    new_salt = secrets.token_hex(32)
+    tmp_path = state_root / f".release_{rel_hash}.{os.getpid()}.{uuid.uuid4().hex[:10]}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, (new_salt + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.link(tmp_path, salt_path)
+        return new_salt
+    except FileExistsError:
+        winner = _read_existing()
+        if winner is None:
+            raise OSError(f"failed to read winning persisted salt at {salt_path}")
+        return winner
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _resolve_holdout_salt(
+    holdout_salt: str | None = None,
+    *,
+    release_id: str | None = None,
+    ephemeral: bool = False,
+) -> str:
+    """Resolve verifier secret salt for sealed holdout runs.
+
+    Priority:
+      1. Explicit `holdout_salt` argument
+      2. `APIN_SEALED_HOLDOUT_SALT` environment variable
+      3. If `ephemeral=True` (local smoke runs): fresh 256-bit CSPRNG salt
+      4. If `release_id` is given: verifier-persisted per-release secret salt (`~/.apin/verifier_holdout_salts.json`, mode 0600)
+      5. Otherwise: fresh 256-bit CSPRNG salt
+    """
+    if holdout_salt is not None and holdout_salt != "":
+        return holdout_salt
+    env_salt = os.environ.get("APIN_SEALED_HOLDOUT_SALT", "")
+    if env_salt:
+        return env_salt
+    if not ephemeral and release_id:
+        return _load_or_create_persisted_release_salt(release_id)
+    return secrets.token_hex(32)
+
+
+def _derive_keyed_u32(domain: str, release_id: str, split: str, key_material: str, *parts: object) -> int:
+    """Derive an independent 32-bit seed via domain-separated SHA-256."""
+    payload = ":".join([domain, split, release_id, key_material, *(str(p) for p in parts)])
+    return int(hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8], 16)
+
+
+def _build_heldout_panel_cases(
+    release_id: str,
+    *,
+    holdout_salt: str | None = None,
+) -> tuple[int, list[tuple[PanelCase, UnconstrainedAffineTransform]]]:
+    """Build sealed held-out PanelCases + affine transforms.
+
+    Uses a verifier-owned secret salt (`holdout_salt`, `APIN_SEALED_HOLDOUT_SALT`, or a fresh
+    256-bit CSPRNG salt) so the held-out seed cannot be reconstructed from the public `release_id`
+    alone, and includes genuinely unseen curved geometry (`coupled_rosenbrock_10d`).
+    """
+    from apin_eval.manifests import build_coupled_rosenbrock_10d_case
+
+    salt = _resolve_holdout_salt(holdout_salt, release_id=release_id)
+    sealed_seed = _derive_keyed_u32("apin:panel", release_id, "heldout", salt)
     raw_panel = [
-        build_exact_corr_gauss_case(dim=8, eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 1),
-        build_exact_blr_case(eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 2),
-        build_exact_multimodal_4d_case(eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 3),
-        build_exact_funnel_10d_case(dim=10, eval_n_draws=400, n_calib_runs=10, seed=sealed_seed + 4),
+        build_exact_blr_case(eval_n_draws=400, n_calib_runs=10, seed=_derive_keyed_u32("apin:case", release_id, "heldout", salt, 1)),
+        build_exact_multimodal_4d_case(eval_n_draws=400, n_calib_runs=10, seed=_derive_keyed_u32("apin:case", release_id, "heldout", salt, 2)),
+        build_exact_funnel_10d_case(dim=10, eval_n_draws=400, n_calib_runs=10, seed=_derive_keyed_u32("apin:case", release_id, "heldout", salt, 3)),
+        build_coupled_rosenbrock_10d_case(dim=10, eval_n_draws=400, n_calib_runs=10, seed=_derive_keyed_u32("apin:case", release_id, "heldout", salt, 4)),
     ]
     panel = [
-        (pcase, UnconstrainedAffineTransform.from_seed(pcase.target.dim, sealed_seed + 100 + c_idx))
+        (
+            pcase,
+            UnconstrainedAffineTransform.from_seed(
+                pcase.target.dim,
+                _derive_keyed_u32("apin:transform", release_id, "heldout", salt, c_idx),
+            ),
+        )
         for c_idx, pcase in enumerate(raw_panel)
     ]
     return sealed_seed, panel
@@ -2882,6 +3029,7 @@ def _evaluate_submission_on_sealed_panel(
     split: str,
     panel_with_transforms: Sequence[tuple[PanelCase, UnconstrainedAffineTransform]],
     seed_base: int,
+    seed_key: str | None = None,
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
     deadline_monotonic: float | None = None,
@@ -2892,6 +3040,7 @@ def _evaluate_submission_on_sealed_panel(
     """Evaluate captured `submission_bytes` in a fresh isolated temp dir via sealed host pipe-oracle
     and `score_benchmark` (`S_standard` protocol) with network + Landlock confinement.
     """
+    key_material = seed_key if seed_key is not None else f"seed_base:{seed_base}"
     with tempfile.TemporaryDirectory(prefix=f"apin_referee_{split}_") as tmp:
         tmp_dir = Path(tmp)
         sub_file = tmp_dir / "submission.py"
@@ -2929,10 +3078,11 @@ def _evaluate_submission_on_sealed_panel(
                 worker_tmp = tmp_dir / f"w_{c_idx}_{rep}"
                 worker_tmp.mkdir(parents=True, exist_ok=True)
                 out_npz = worker_tmp / "draws.npz"
+                worker_seed = _derive_keyed_u32("apin:worker", release_id, split, key_material, c_idx, rep)
                 status, parent_wall_s, u_draws, lw, err = _run_sealed_oracle_worker(
                     oracle=oracle,
                     sub_file=sub_file,
-                    rep_seed=seed_base + 1000 * (c_idx + 1) + rep,
+                    rep_seed=worker_seed,
                     out_npz=out_npz,
                     worker_tmp=worker_tmp,
                     timeout_s=eff_timeout_s,
@@ -3067,6 +3217,11 @@ def _evaluate_submission_on_sealed_panel(
                 return "scale_mismatch"
             return "slow_mixing"
 
+        oe_score = (
+            float(report.open_ended.method_open_score.get("candidate", -6.0))
+            if report.open_ended is not None
+            else None
+        )
         per_case_list = []
         for p in panel_cases:
             c_std = float(
@@ -3077,21 +3232,31 @@ def _evaluate_submission_on_sealed_panel(
                     [report.case_pass_rates[("candidate", p.case_id, b.name, "Exploratory")] for b in DEFAULT_BUDGETS]
                 )
             )
+            c_oe = (
+                round(report.open_ended.case_summaries[("candidate", p.case_id)].mean_open_score, 6)
+                if (report.open_ended is not None and ("candidate", p.case_id) in report.open_ended.case_summaries)
+                else None
+            )
             per_case_list.append(
                 {
                     "case_id": p.case_id,
                     "score": round(c_std, 6),
                     "exploratory_score": round(c_exp, 6),
+                    "open_ended_score": c_oe,
                     "failure_diagnosis": _diagnose_panel_case(p, c_std),
                 }
             )
         eligible = len(gate_failures) == 0
+        key_commitment = hashlib.sha256(
+            f"apin:panel-commit:{split}:{release_id}:{key_material}".encode("utf-8")
+        ).hexdigest()
         seed_panel_digest = hashlib.sha256(
             json.dumps(
                 {
                     "release_id": release_id,
                     "split": split,
-                    "seed_base": seed_base,
+                    "panel_version": HELDOUT_PANEL_VERSION if split == "heldout" else "public-v1",
+                    "key_commitment": key_commitment,
                     "case_ids": [p.case_id for p in panel_cases],
                     "n_replicates": n_replicates,
                 },
@@ -3116,6 +3281,7 @@ def _evaluate_submission_on_sealed_panel(
             "native_metric_name": "S_standard",
             "native_metric_value": round(std_score, 6),
             "exploratory_score": round(exp_score, 6),
+            "open_ended_score": round(oe_score, 6) if oe_score is not None else None,
             "metric_direction": "higher_is_better",
             "eligibility": "eligible" if eligible else "disqualified",
             "normalized_utility": round(std_score, 6) if eligible else None,
@@ -3136,18 +3302,26 @@ def _evaluate_submission_on_sealed_holdout(
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
     deadline_monotonic: float | None = None,
+    panel_with_transforms: Sequence[tuple[PanelCase, UnconstrainedAffineTransform]] | None = None,
+    holdout_salt: str | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
 ) -> dict[str, Any]:
     """Evaluate captured `submission.py` OUTSIDE the agent sandbox on the sealed held-out panel."""
-    sealed_seed, panel = _build_heldout_panel_cases(release_id)
+    salt = _resolve_holdout_salt(holdout_salt, release_id=release_id, ephemeral=allow_insecure_local_smoke)
+    if panel_with_transforms is not None:
+        sealed_seed = _derive_keyed_u32("apin:panel", release_id, "heldout", salt)
+        panel = list(panel_with_transforms)
+    else:
+        sealed_seed, panel = _build_heldout_panel_cases(release_id, holdout_salt=salt)
     return _evaluate_submission_on_sealed_panel(
         submission_bytes=submission_bytes,
         release_id=release_id,
         split="heldout",
         panel_with_transforms=panel,
         seed_base=sealed_seed,
+        seed_key=salt,
         n_replicates=n_replicates,
         timeout_per_case_s=timeout_per_case_s,
         deadline_monotonic=deadline_monotonic,
@@ -3309,6 +3483,7 @@ def _write_continuation_feedback(
     tokens_total: int,
     token_cap: int | None,
     best_public_score: float,
+    best_public_open_score: float | None = None,
     turn_public_eval: dict[str, Any] | None,
     families_tried: list[str],
 ) -> Path:
@@ -3336,8 +3511,10 @@ def _write_continuation_feedback(
         for c in turn_public_eval["per_case"]:
             cid = str(c.get("case_id", "unknown"))
             sc = float(c.get("score", 0.0))
+            oe = c.get("open_ended_score")
+            oe_str = f", open_ended=`{float(oe):.4f}`" if (oe is not None and math.isfinite(float(oe))) else ""
             diag = str(c.get("failure_diagnosis", "unknown"))
-            case_lines.append(f"  - `{cid}`: S_standard=`{sc:.4f}`, failure_diagnosis=`{diag}`")
+            case_lines.append(f"  - `{cid}`: S_standard=`{sc:.4f}`{oe_str}, failure_diagnosis=`{diag}`")
             if sc < weakest_score:
                 weakest_score = sc
                 weakest_case = cid
@@ -3348,6 +3525,11 @@ def _write_continuation_feedback(
     fam_summary = ", ".join(f"`{f}`" for f in families_tried) if families_tried else "_none logged yet_"
     needed_fams = max(0, 4 - len(families_tried))
     best_str = f"{best_public_score:.4f}" if best_public_score >= 0.0 else "n/a"
+    best_oe_str = (
+        f"{best_public_open_score:.4f}"
+        if (best_public_open_score is not None and math.isfinite(best_public_open_score))
+        else "n/a"
+    )
 
     directive = (
         f"Do NOT stop early. You have `{rem_wall:.1f}s` of wall budget and `{rem_evals}` public eval calls remaining. "
@@ -3376,6 +3558,7 @@ def _write_continuation_feedback(
         f"{tok_line}\n\n"
         f"## Host-Verified Public Progress\n"
         f"- **Best Public `S_standard` So Far**: `{best_str}` (snapshotted safely on host)\n"
+        f"- **Best Public `open_ended_score` So Far**: `{best_oe_str}` (unbounded accuracy + speed; keep improving even after `S_standard=1.0`)\n"
         f"- **Per-Case Diagnostics (Last Turn)**:\n"
         + "\n".join(case_lines)
         + "\n\n"
@@ -3439,6 +3622,7 @@ def run_offline_campaign(
     n_holdout_replicates: int = 2,
     campaign_id: str | None = None,
     smoke_starter: bool = False,
+    evaluate_holdout_auarc_checkpoints: bool = False,
 ) -> dict[str, Any]:
     """Execute one offline model-bench campaign and score its captured artifact outside the sandbox.
 
@@ -3588,6 +3772,9 @@ def run_offline_campaign(
         campaign_deadline = t0 + eff_wall_cap
         stopped_reason = "self_declared"
         iterations = 0
+        best_public_open_score: float = -math.inf
+        public_auarc_checkpoints: list[tuple[float, float]] = []
+        incumbent_snapshots: list[tuple[float, str, bytes]] = []
         starter_sha = hashlib.sha256(_STARTER_SUBMISSION_PY.encode("utf-8")).hexdigest()
         agent_error_reason: str | None = None
         agent_exit_or_launch_failed = False
@@ -3602,6 +3789,7 @@ def run_offline_campaign(
         continuation_turns = 0
         turn_last_eval_sha: str | None = None
         turn_last_eval_score: float | None = None
+        turn_last_eval_open_score: float | None = None
 
         if agent_cmd is not None:
             cmd = list(agent_cmd)
@@ -3729,21 +3917,36 @@ def run_offline_campaign(
                             and turn_pub_eval["native_metric_value"] is not None
                         ):
                             t_score = float(turn_pub_eval["native_metric_value"])
+                            t_open = float(
+                                turn_pub_eval.get("open_ended_score")
+                                if turn_pub_eval.get("open_ended_score") is not None
+                                else t_score
+                            )
                             turn_last_eval_sha = t_sha
                             turn_last_eval_score = t_score
-                            if best_submission_bytes is None or t_score > best_public_score:
+                            turn_last_eval_open_score = t_open
+                            improved = best_submission_bytes is None or _is_better_incumbent(
+                                t_score, t_open, best_public_score, best_public_open_score
+                            )
+                            frac = min(1.0, max(0.0, (time.monotonic() - t0) / max(eff_wall_cap, 1e-6)))
+                            if improved:
                                 best_submission_bytes = t_bytes
                                 best_submission_sha = t_sha
                                 best_public_score = t_score
+                                best_public_open_score = t_open
                                 best_public_eval_raw = turn_pub_eval
                                 best_iterations = max(best_iterations, t_iters)
+                                incumbent_snapshots.append((frac, t_sha, t_bytes))
+                            public_auarc_checkpoints.append((frac, best_public_score))
                         else:
                             if turn_pub_eval.get("deadline_truncated"):
                                 turn_last_eval_sha = None
                                 turn_last_eval_score = None
+                                turn_last_eval_open_score = None
                             else:
                                 turn_last_eval_sha = t_sha
                                 turn_last_eval_score = None
+                                turn_last_eval_open_score = None
 
                 now_after = time.monotonic()
                 elapsed_after = now_after - t0
@@ -3755,13 +3958,13 @@ def run_offline_campaign(
                 if eval_exhausted:
                     stopped_reason = "eval_cap"
                     break
-                saturated = best_public_score >= 0.98 and len(families_tried) >= 4
+                # Open-ended continuation: never stop early at a hardcoded score ceiling;
+                # keep improving accuracy/speed until turn cap, budget utilization, or token cap.
                 budget_utilized = eff_min_util > 0.0 and elapsed_after >= eff_min_util * eff_wall_cap
 
                 if (
                     turn >= eff_max_turns
                     or budget_utilized
-                    or saturated
                     or cur_token_cap_hit
                 ):
                     break
@@ -3779,6 +3982,7 @@ def run_offline_campaign(
                     tokens_total=cur_tokens,
                     token_cap=token_cap,
                     best_public_score=best_public_score,
+                    best_public_open_score=best_public_open_score,
                     turn_public_eval=turn_pub_eval,
                     families_tried=families_tried,
                 )
@@ -3882,7 +4086,12 @@ def run_offline_campaign(
                 and turn_last_eval_sha == submission_sha
                 and (
                     turn_last_eval_score is None
-                    or turn_last_eval_score < best_public_score
+                    or not _is_better_incumbent(
+                        turn_last_eval_score,
+                        turn_last_eval_open_score,
+                        best_public_score,
+                        best_public_open_score,
+                    )
                 )
             )
             if timed_out_mid_turn or final_regressed:
@@ -4018,7 +4227,13 @@ def run_offline_campaign(
                     public_eval_raw["eligibility"] == "eligible"
                     and public_eval_raw["native_metric_value"] is not None
                 )
-                if not cand_eligible or float(public_eval_raw["native_metric_value"]) < best_public_score:
+                cand_better = cand_eligible and _is_better_incumbent(
+                    float(public_eval_raw["native_metric_value"]),
+                    public_eval_raw.get("open_ended_score"),
+                    best_public_score,
+                    best_public_open_score,
+                )
+                if not cand_better:
                     assert best_submission_bytes is not None and best_submission_sha is not None
                     assert best_public_eval_raw is not None
                     submission_bytes = best_submission_bytes
@@ -4026,14 +4241,81 @@ def run_offline_campaign(
                     iterations = max(iterations, best_iterations)
                     used_best_snapshot = True
                     public_eval_raw = best_public_eval_raw
+                else:
+                    final_frac = min(1.0, max(0.0, wall_s_used / max(eff_wall_cap, 1e-6)))
+                    assert submission_sha is not None
+                    incumbent_snapshots.append((final_frac, submission_sha, submission_bytes))
+                    public_auarc_checkpoints.append((final_frac, float(public_eval_raw["native_metric_value"])))
+
+            # Record eligible final-only submissions (e.g. single-turn campaigns) at their
+            # availability time so both public and opt-in heldout AUARC are always populated.
+            if (
+                public_eval_raw["eligibility"] == "eligible"
+                and public_eval_raw["native_metric_value"] is not None
+                and submission_sha is not None
+                and not any(s_sha == submission_sha for _, s_sha, _ in incumbent_snapshots)
+            ):
+                final_frac = min(1.0, max(0.0, wall_s_used / max(eff_wall_cap, 1e-6)))
+                incumbent_snapshots.append((final_frac, submission_sha, submission_bytes))
+                public_auarc_checkpoints.append((final_frac, float(public_eval_raw["native_metric_value"])))
+
+            is_smoke_run = bool(allow_insecure_local_smoke or smoke_starter)
+            campaign_holdout_salt = _resolve_holdout_salt(release_id=release_id, ephemeral=is_smoke_run)
+            heldout_panel: list[tuple[PanelCase, UnconstrainedAffineTransform]] | None = None
+            if evaluate_holdout_auarc_checkpoints and incumbent_snapshots:
+                _, heldout_panel = _build_heldout_panel_cases(release_id, holdout_salt=campaign_holdout_salt)
             heldout_eval_raw = _evaluate_submission_on_sealed_holdout(
                 submission_bytes=submission_bytes,
                 release_id=release_id,
                 n_replicates=n_holdout_replicates,
+                panel_with_transforms=heldout_panel,
+                holdout_salt=campaign_holdout_salt,
                 use_unshare_net=use_unshare_net,
                 use_landlock=use_landlock,
                 allow_insecure_local_smoke=allow_insecure_local_smoke,
             )
+
+            # Optional post-campaign sealed-holdout AUARC across distinct multi-turn incumbent
+            # snapshots (opt-in via `evaluate_holdout_auarc_checkpoints=True` so default campaigns
+            # keep the single-final-submission heldout contract while never putting public scores
+            # into `heldout["auarc"]`).
+            heldout_campaign_auarc: float | None = None
+            if evaluate_holdout_auarc_checkpoints and incumbent_snapshots:
+                heldout_scores_by_sha: dict[str, float] = {}
+                if submission_sha is not None:
+                    heldout_scores_by_sha[submission_sha] = (
+                        float(heldout_eval_raw["native_metric_value"])
+                        if (
+                            heldout_eval_raw["eligibility"] == "eligible"
+                            and heldout_eval_raw["native_metric_value"] is not None
+                        )
+                        else 0.0
+                    )
+                heldout_auarc_checkpoints: list[tuple[float, float]] = []
+                for snap_frac, snap_sha, snap_bytes in incumbent_snapshots:
+                    if snap_sha not in heldout_scores_by_sha:
+                        snap_eval = _evaluate_submission_on_sealed_holdout(
+                            submission_bytes=snap_bytes,
+                            release_id=release_id,
+                            n_replicates=n_holdout_replicates,
+                            panel_with_transforms=heldout_panel,
+                            holdout_salt=campaign_holdout_salt,
+                            use_unshare_net=use_unshare_net,
+                            use_landlock=use_landlock,
+                            allow_insecure_local_smoke=allow_insecure_local_smoke,
+                        )
+                        heldout_scores_by_sha[snap_sha] = (
+                            float(snap_eval["native_metric_value"])
+                            if (
+                                snap_eval["eligibility"] == "eligible"
+                                and snap_eval["native_metric_value"] is not None
+                            )
+                            else 0.0
+                        )
+                    heldout_auarc_checkpoints.append((snap_frac, heldout_scores_by_sha[snap_sha]))
+                heldout_campaign_auarc = compute_auarc(heldout_auarc_checkpoints, baseline_score=0.0)
+
+            public_campaign_auarc = compute_auarc(public_auarc_checkpoints, baseline_score=0.0)
 
             def _finalize_eval(raw: dict[str, Any]) -> dict[str, Any]:
                 disqualified = raw["eligibility"] != "eligible" or bool(campaign_gate_failures)
@@ -4041,6 +4323,12 @@ def run_offline_campaign(
                 failure_mode = raw["failure_mode"]
                 if disqualified and failure_mode is None:
                     failure_mode = "invalid"
+                auarc_val = raw["auarc"]
+                if auarc_val is None and eligibility == "eligible":
+                    if raw["split"] == "heldout" and heldout_campaign_auarc is not None:
+                        auarc_val = round(heldout_campaign_auarc, 6)
+                    elif raw["split"] == "public" and public_campaign_auarc is not None:
+                        auarc_val = round(public_campaign_auarc, 6)
                 return {
                     "id": _sanitize_simple_id(f"{resolved_campaign_id}:final:{raw['split']}", max_len=200),
                     "campaign_id": resolved_campaign_id,
@@ -4048,10 +4336,11 @@ def run_offline_campaign(
                     "split": raw["split"],
                     "native_metric_name": raw["native_metric_name"],
                     "native_metric_value": raw["native_metric_value"],
+                    "open_ended_score": raw.get("open_ended_score"),
                     "metric_direction": raw["metric_direction"],
                     "eligibility": eligibility,
                     "normalized_utility": raw["normalized_utility"] if eligibility == "eligible" else None,
-                    "auarc": raw["auarc"],
+                    "auarc": auarc_val,
                     "failure_mode": failure_mode,
                     "seed_panel_digest": raw["seed_panel_digest"],
                     "per_case": raw["per_case"],
@@ -4110,6 +4399,7 @@ def run_offline_campaign(
             "evals": [final_public_eval, final_heldout_eval],
             "meta": {
                 "lane": lane,
+                "heldout_panel_version": HELDOUT_PANEL_VERSION,
                 "bundle_digest": bundle.bundle_digest,
                 "budget_tier": budget_tier,
                 "continuation_turns": int(continuation_turns),

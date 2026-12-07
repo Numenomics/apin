@@ -27,7 +27,7 @@ from scipy.special import gammaln, logsumexp, ndtr
 from scipy.stats import t as student_t_dist
 
 from .contracts import BudgetSpec, DEFAULT_BUDGETS, DEFAULT_RUNGS, TaskContract, WorkloadSpec
-from .metrics import CoordinateRef, mode_occupancy_query
+from .metrics import CoordinateRef, GeometryQuery, mode_occupancy_query
 from .mmd import calibrate_mmd
 from .optimum import OptimumCase, OptimumRung
 from .panels import (
@@ -761,6 +761,324 @@ def build_frontier_v2_panel(
     return _normalize_panel_weights(cases)
 
 
+class StiffOscillator16DTarget:
+    """16D rotated multi-scale stiff harmonic oscillator (kappa = 1e6, Paper 02).
+
+    Tests whether samplers handle extreme condition numbers (1e6) in rotated coordinates
+    where diagonal-mass HMC/NUTS hit tree-depth limits while dense preconditioning or
+    Krylov-Magnus integrators mix cleanly.
+    """
+
+    def __init__(self, dim: int = 16, cond: float = 1e6, seed: int = 202602) -> None:
+        self.dim = int(dim)
+        self.cond = float(cond)
+        self.seed = int(seed)
+        rng = np.random.default_rng(self.seed)
+        q_mat, _ = np.linalg.qr(rng.standard_normal((self.dim, self.dim)))
+        # Exact log-spaced eigenvalues spanning [1.0, cond]
+        eigs = np.geomspace(1.0, self.cond, self.dim)
+        self.eigvals = eigs
+        self.q_mat = q_mat
+        self.prec = (q_mat * eigs[None, :]) @ q_mat.T
+        self.prec = 0.5 * (self.prec + self.prec.T)
+        self.cov = (q_mat * (1.0 / eigs)[None, :]) @ q_mat.T
+        self.cov = 0.5 * (self.cov + self.cov.T)
+        self.chol = (q_mat * (1.0 / np.sqrt(eigs))[None, :])
+        self.sd = np.sqrt(np.diag(self.cov))
+        self.log_norm = -0.5 * (self.dim * math.log(2.0 * math.pi) - float(np.sum(np.log(eigs))))
+
+    def log_density(self, theta: np.ndarray) -> float:
+        x = np.asarray(theta, dtype=np.float64)
+        return float(self.log_norm - 0.5 * float(x @ self.prec @ x))
+
+    def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
+        x = np.asarray(theta, dtype=np.float64)
+        px = self.prec @ x
+        return float(self.log_norm - 0.5 * float(x @ px)), -px
+
+    def log_density_batch(self, thetas: np.ndarray) -> np.ndarray:
+        x = np.asarray(thetas, dtype=np.float64)
+        px = x @ self.prec.T
+        return self.log_norm - 0.5 * np.sum(x * px, axis=1)
+
+    def log_density_gradient_batch(self, thetas: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        x = np.asarray(thetas, dtype=np.float64)
+        px = x @ self.prec.T
+        return self.log_norm - 0.5 * np.sum(x * px, axis=1), -px
+
+    def sample_exact(
+        self,
+        rng: np.random.Generator,
+        n: int,
+        *,
+        shift_sd: float = 0.0,
+        collapse_stiff_k: int = 0,
+        diagonal_only: bool = False,
+    ) -> np.ndarray:
+        if diagonal_only:
+            draws = rng.standard_normal((n, self.dim)) * self.sd[None, :]
+        else:
+            z = rng.standard_normal((n, self.dim))
+            if collapse_stiff_k > 0:
+                z[:, -int(collapse_stiff_k) :] = 0.0
+            draws = z @ self.chol.T
+        if shift_sd != 0.0:
+            draws = draws + shift_sd * self.sd[None, :]
+        return draws
+
+
+def _make_eigen_log_sd_query(name: str, eigvec: np.ndarray, true_sd: float) -> GeometryQuery:
+    """GeometryQuery checking log-SD along a rotated eigenvector (`scale=2.4` matches Standard 0.12 log-SD)."""
+    v = np.asarray(eigvec, dtype=np.float64)
+    target_log_sd = math.log(float(true_sd))
+
+    def _eval(draws: np.ndarray, weights: np.ndarray, _lp: np.ndarray | None) -> float:
+        proj = draws @ v
+        mean_p = float(np.dot(weights, proj))
+        var_p = float(np.dot(weights, (proj - mean_p) ** 2))
+        if not math.isfinite(var_p) or var_p <= 0.0:
+            return -math.inf
+        return 0.5 * math.log(var_p)
+
+    return GeometryQuery(
+        name=name,
+        evaluator=_eval,
+        target=target_log_sd,
+        mcse=0.0,
+        scale=2.4,
+        kind="eigen_log_sd",
+    )
+
+
+def build_stiff_oscillator_16d_case(
+    *,
+    dim: int = 16,
+    cond: float = 1e6,
+    weight: float = 1.0,
+    eval_n_draws: int = 500,
+    n_calib_runs: int = 14,
+    seed: int = 3350,
+) -> PanelCase:
+    """Build exact-truth 16D rotated stiff oscillator (kappa=1e6) PanelCase."""
+    target = StiffOscillator16DTarget(dim=dim, cond=cond, seed=seed)
+    coord_refs = tuple(
+        CoordinateRef(
+            name=f"x.{j}",
+            finite_variance=True,
+            mean=0.0,
+            sd=float(target.sd[j]),
+            cdf_fn=lambda v, s=float(target.sd[j]): float(ndtr(v / s)),
+            mean_mcse=0.0,
+            spread_mcse=0.0,
+            tail_mcse=0.0,
+        )
+        for j in range(dim)
+    )
+    # Explicit eigen-projection log-SD queries so stiff-mode collapse or diagonal-only
+    # covariance fails Standard/Exploratory even when 1D coordinate marginals look fine.
+    queries = (
+        _make_eigen_log_sd_query(
+            "stiffest_eig_log_sd",
+            target.q_mat[:, -1],
+            1.0 / math.sqrt(float(target.eigvals[-1])),
+        ),
+        _make_eigen_log_sd_query(
+            "second_stiffest_eig_log_sd",
+            target.q_mat[:, -2],
+            1.0 / math.sqrt(float(target.eigvals[-2])),
+        ),
+        _make_eigen_log_sd_query(
+            "softest_eig_log_sd",
+            target.q_mat[:, 0],
+            1.0 / math.sqrt(float(target.eigvals[0])),
+        ),
+    )
+    rng = np.random.default_rng(seed + 1)
+    mmd_cal = calibrate_mmd(
+        target.sample_exact(rng, 700),
+        target.sample_exact(rng, 700),
+        clean_sampler=lambda r, n: target.sample_exact(r, n),
+        defect_sampler=lambda r, n: target.sample_exact(r, n, diagonal_only=True),
+        defect_description="diagonal-only covariance (destroys rotated stiff eigenstructure while matching 1D marginals)",
+        eval_n_draws=eval_n_draws,
+        n_calib_runs=n_calib_runs,
+        alpha=0.05,
+        min_power=0.80,
+        seed=seed + 2,
+    )
+    spec = CaseSpec(
+        case_id=f"stiff_oscillator_{dim}d",
+        contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
+        weight=weight,
+        coord_refs=coord_refs,
+        queries=queries,
+        mmd_calibration=mmd_cal,
+    )
+    return PanelCase(
+        suite="open_ended_frontier",
+        case_id=spec.case_id,
+        difficulty="extreme_stiff_oscillator_1e6",
+        target=target,
+        case_spec=spec,
+        is_stan=False,
+    )
+
+
+class CoupledRosenbrock10DTarget:
+    """10D coupled autoregressive Rosenbrock-banana (5 curved pairs, Papers 01 & 10).
+
+    Exact generative structure: for pair k=0..4,
+        x_{2k}   ~ N(0, s_even^2)
+        x_{2k+1} | x_{2k} ~ N(b * (x_{2k}^2 - s_even^2), s_odd^2)
+    so exact i.i.d. draws, moments, and CDFs are known analytically while curved ridges defeat
+    affine/straight-ray proposals and unpreconditioned MCMC.
+    """
+
+    def __init__(self, dim: int = 10, s_even: float = 1.25, s_odd: float = 0.25, b: float = 0.75) -> None:
+        if dim % 2 != 0 or dim < 2:
+            raise ValueError(f"CoupledRosenbrock requires even dim >= 2, got {dim}")
+        self.dim = int(dim)
+        self.s_even = float(s_even)
+        self.s_odd = float(s_odd)
+        self.b = float(b)
+        self.inv_ve = 1.0 / (self.s_even**2)
+        self.inv_vo = 1.0 / (self.s_odd**2)
+        n_pairs = self.dim // 2
+        self.log_norm = -0.5 * n_pairs * (
+            math.log(2.0 * math.pi * self.s_even**2) + math.log(2.0 * math.pi * self.s_odd**2)
+        )
+        # Exact moments: E[x_even]=0, Var[x_even]=s_e^2; E[x_odd]=0, Var[x_odd]=s_o^2 + 2*b^2*s_e^4
+        self.sd_odd = math.sqrt(self.s_odd**2 + 2.0 * (self.b**2) * (self.s_even**4))
+
+    def log_density_gradient_batch(self, thetas: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        x = np.atleast_2d(np.asarray(thetas, dtype=np.float64))
+        xe = x[:, 0::2]
+        xo = x[:, 1::2]
+        r = xo - self.b * (xe * xe - self.s_even**2)
+        lp = self.log_norm - 0.5 * np.sum(self.inv_ve * xe * xe + self.inv_vo * r * r, axis=1)
+        g = np.empty_like(x)
+        g[:, 0::2] = -self.inv_ve * xe + self.inv_vo * r * (2.0 * self.b * xe)
+        g[:, 1::2] = -self.inv_vo * r
+        return lp, g
+
+    def log_density_batch(self, thetas: np.ndarray) -> np.ndarray:
+        lp, _ = self.log_density_gradient_batch(thetas)
+        return lp
+
+    def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
+        lp, g = self.log_density_gradient_batch(np.asarray(theta, dtype=np.float64)[None, :])
+        return float(lp[0]), g[0]
+
+    def log_density(self, theta: np.ndarray) -> float:
+        lp, _ = self.log_density_gradient(theta)
+        return lp
+
+    def sample_exact(self, rng: np.random.Generator, n: int, *, flatten_b: float | None = None) -> np.ndarray:
+        b_use = self.b if flatten_b is None else float(flatten_b)
+        n_pairs = self.dim // 2
+        xe = rng.normal(0.0, self.s_even, size=(n, n_pairs))
+        xo = b_use * (xe * xe - self.s_even**2) + rng.normal(0.0, self.s_odd, size=(n, n_pairs))
+        out = np.empty((n, self.dim), dtype=np.float64)
+        out[:, 0::2] = xe
+        out[:, 1::2] = xo
+        return out
+
+
+def build_coupled_rosenbrock_10d_case(
+    *,
+    dim: int = 10,
+    weight: float = 1.0,
+    eval_n_draws: int = 500,
+    n_calib_runs: int = 14,
+    seed: int = 3360,
+) -> PanelCase:
+    """Build exact-truth 10D coupled Rosenbrock-banana PanelCase."""
+    target = CoupledRosenbrock10DTarget(dim=dim)
+    ref_rng = np.random.default_rng(seed + 999)
+    exact_ref = target.sample_exact(ref_rng, 40_000)
+
+    coord_refs: list[CoordinateRef] = []
+    for j in range(dim):
+        if j % 2 == 0:
+            coord_refs.append(
+                CoordinateRef(
+                    name=f"x.{j}",
+                    finite_variance=True,
+                    mean=0.0,
+                    sd=target.s_even,
+                    cdf_fn=lambda v, s=target.s_even: float(ndtr(v / s)),
+                    mean_mcse=0.0,
+                    spread_mcse=0.0,
+                    tail_mcse=0.0,
+                )
+            )
+        else:
+            coord_refs.append(
+                CoordinateRef(
+                    name=f"x.{j}",
+                    finite_variance=True,
+                    mean=0.0,
+                    sd=target.sd_odd,
+                    ref_draws=exact_ref[:, j],
+                    mean_mcse=0.0,
+                    spread_mcse=0.0,
+                    tail_mcse=0.0,
+                )
+            )
+
+    rng = np.random.default_rng(seed + 1)
+    mmd_cal = calibrate_mmd(
+        target.sample_exact(rng, 700),
+        target.sample_exact(rng, 700),
+        clean_sampler=lambda r, n: target.sample_exact(r, n),
+        defect_sampler=lambda r, n: target.sample_exact(r, n, flatten_b=0.25),
+        defect_description="flattened banana curvature (b=0.25 instead of 0.75)",
+        eval_n_draws=eval_n_draws,
+        n_calib_runs=n_calib_runs,
+        alpha=0.05,
+        min_power=0.80,
+        seed=seed + 2,
+    )
+    spec = CaseSpec(
+        case_id=f"coupled_rosenbrock_{dim}d",
+        contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
+        weight=weight,
+        coord_refs=tuple(coord_refs),
+        queries=(),
+        mmd_calibration=mmd_cal,
+    )
+    return PanelCase(
+        suite="open_ended_frontier",
+        case_id=spec.case_id,
+        difficulty="curved_rosenbrock_valley",
+        target=target,
+        case_spec=spec,
+        is_stan=False,
+    )
+
+
+def build_open_ended_frontier_panel(
+    *,
+    eval_n_draws: int = 500,
+    n_calib_runs: int = 12,
+    seed: int = 3400,
+) -> tuple[PanelCase, ...]:
+    """Expanded non-saturating posterior frontier adding 16D stiff oscillator & 10D Rosenbrock."""
+    from .panels import _normalize_panel_weights
+
+    cases: list[PanelCase] = list(
+        build_frontier_v2_panel(
+            include_stiff_ode=False,
+            eval_n_draws=eval_n_draws,
+            n_calib_runs=n_calib_runs,
+            seed=seed,
+        )
+    )
+    cases.append(build_stiff_oscillator_16d_case(eval_n_draws=eval_n_draws, n_calib_runs=n_calib_runs, seed=seed + 60))
+    cases.append(build_coupled_rosenbrock_10d_case(eval_n_draws=eval_n_draws, n_calib_runs=n_calib_runs, seed=seed + 70))
+    return _normalize_panel_weights(cases)
+
+
 def get_v2_manifest(suite_id: str) -> SuiteManifest:
     if suite_id not in V2_MANIFESTS:
         raise KeyError(f"unknown v2 suite_id {suite_id!r}; expected one of {sorted(V2_MANIFESTS)}")
@@ -772,6 +1090,7 @@ def list_v2_manifests() -> tuple[SuiteManifest, ...]:
 
 
 __all__ = [
+    "CoupledRosenbrock10DTarget",
     "CORE_STAN_MODELS",
     "CORE_V2_BUDGETS",
     "FRONTIER_V2_BUDGETS",
@@ -781,18 +1100,22 @@ __all__ = [
     "OPTIMUM_V2_RUNGS",
     "PDE_V2_BUDGETS",
     "PDE_V2_RUNGS",
+    "StiffOscillator16DTarget",
     "StudentTMixture10DTarget",
     "SuiteManifest",
     "V2SuiteId",
     "V2_MANIFESTS",
     "build_core_v2_manifest",
     "build_core_v2_panel",
+    "build_coupled_rosenbrock_10d_case",
     "build_frontier_v2_manifest",
     "build_frontier_v2_panel",
     "build_highd_forward_v2_manifest",
     "build_ill_cond_gaussian_100d_case",
+    "build_open_ended_frontier_panel",
     "build_optimum_v2_cases",
     "build_optimum_v2_manifest",
+    "build_stiff_oscillator_16d_case",
     "build_stiff_robertson_panel_case",
     "build_student_t_mix_10d_case",
     "compute_manifest_digest",

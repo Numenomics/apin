@@ -30,6 +30,13 @@ from scipy.integrate import solve_ivp
 from scipy.special import logsumexp, ndtr
 
 from .contracts import Access, BudgetSpec, Output, RunStatus, TaskContract, WorkloadSpec
+from .open_ended import (
+    OpenEndedBenchmarkSummary,
+    OpenEndedConfig,
+    OpenEndedRunScore,
+    aggregate_open_ended,
+    score_open_ended_run,
+)
 
 PDE_CONTRACT = TaskContract(
     output=Output.PDE_SOLUTION.value,
@@ -37,7 +44,7 @@ PDE_CONTRACT = TaskContract(
     workload=WorkloadSpec.single(),
 )
 
-PDEKind = Literal["hjb", "fokker_planck_log", "black_scholes"]
+PDEKind = Literal["hjb", "fokker_planck_log", "black_scholes", "nonlinear_reaction_diffusion"]
 
 
 @dataclass(frozen=True)
@@ -113,7 +120,11 @@ class MeteredPDEOracle:
         self.domain_lo = np.array(case.domain_lo, dtype=np.float64, copy=True)
         self.domain_hi = np.array(case.domain_hi, dtype=np.float64, copy=True)
         self.pde_params = {
-            k: (np.array(v, dtype=np.float64, copy=True) if isinstance(v, np.ndarray) else float(v))
+            k: (
+                np.array(v, dtype=np.float64, copy=True)
+                if isinstance(v, np.ndarray)
+                else (v if callable(v) else float(v))
+            )
             for k, v in case.pde_params.items()
         }
         self.n_bdry_evals = 0
@@ -181,6 +192,7 @@ class PDEScorecard:
     s_table: dict[tuple[str, str, str], float]
     avg_s: dict[tuple[str, str], float]
     case_summaries: tuple[PDECaseSummary, ...]
+    open_ended: OpenEndedBenchmarkSummary | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -368,13 +380,79 @@ def make_black_scholes_basket_20d() -> PDECase:
     )
 
 
-def build_pde_panel() -> tuple[PDECase, ...]:
-    """Return the 3-case Slice 6 High-D Forward PDE panel (12D-20D)."""
-    return (
+def make_nonlinear_reaction_diffusion_16d() -> PDECase:
+    """16D non-separable nonlinear Allen-Cahn-type PDE with exact manufactured truth.
+
+    Solves d_t u + nu * Delta u + u - u^3 = f(x, t) on [-1, 1]^16 x [0, 0.5], terminal u(x, T) = g(x),
+    where u*(x, t) = exp(-0.4 * (T - t)) * sum_{k=0}^{7} w_k * cos(x_{2k} + 0.5 * x_{2k+1}) * sin(0.7 * x_{2k} - x_{2k+1}).
+    No closed-form Cole-Hopf or Gaussian shortcut applies, preventing trivial 1.000 saturation.
+    """
+    dim = 16
+    t_horizon = 0.5
+    nu = 0.15
+    w = np.linspace(0.35, 0.12, dim // 2, dtype=np.float64)
+    lo = np.full(dim, -1.0, dtype=np.float64)
+    hi = np.full(dim, 1.0, dtype=np.float64)
+
+    def exact_u(x: np.ndarray, t: np.ndarray) -> np.ndarray:
+        arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+        tv = np.asarray(t, dtype=np.float64)
+        decay = np.exp(-0.4 * np.maximum(0.0, t_horizon - tv))
+        xe = arr[:, 0::2]
+        xo = arr[:, 1::2]
+        spatial = np.sum(w[None, :] * np.cos(xe + 0.5 * xo) * np.sin(0.7 * xe - xo), axis=1)
+        return decay * spatial
+
+    def g_terminal(x: np.ndarray) -> np.ndarray:
+        arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+        return exact_u(arr, np.full(len(arr), t_horizon, dtype=np.float64))
+
+    def forcing_f(x: np.ndarray, t: np.ndarray) -> np.ndarray:
+        """Exact PDE residual f(x, t) = d_t u* + nu * Delta u* + u* - (u*)^3."""
+        arr = np.atleast_2d(np.asarray(x, dtype=np.float64))
+        tv = np.asarray(t, dtype=np.float64)
+        decay = np.exp(-0.4 * np.maximum(0.0, t_horizon - tv))
+        xe = arr[:, 0::2]
+        xo = arr[:, 1::2]
+        a = xe + 0.5 * xo
+        b = 0.7 * xe - xo
+        ca, sa = np.cos(a), np.sin(a)
+        cb, sb = np.cos(b), np.sin(b)
+        # For term g(xe, xo) = cos(a) * sin(b):
+        # d^2 g / dxe^2 = (-1 - 0.49) cos(a) sin(b) - 2*0.7 sin(a) cos(b)
+        # d^2 g / dxo^2 = (-0.25 - 1.0) cos(a) sin(b) + 2*0.5 sin(a) cos(b)
+        # Delta_pair g  = -2.74 cos(a) sin(b) - 0.4 sin(a) cos(b)
+        spatial = np.sum(w[None, :] * ca * sb, axis=1)
+        lap_spatial = np.sum(w[None, :] * (-2.74 * ca * sb - 0.4 * sa * cb), axis=1)
+        u = decay * spatial
+        du_dt = 0.4 * u
+        return du_dt + nu * decay * lap_spatial + u - (u**3)
+
+    return PDECase(
+        case_id="nonlinear_reaction_diffusion_16d",
+        kind="nonlinear_reaction_diffusion",
+        dim=dim,
+        t_horizon=t_horizon,
+        boundary_time=t_horizon,
+        domain_lo=lo,
+        domain_hi=hi,
+        boundary_fn=g_terminal,
+        exact_fn=exact_u,
+        pde_params={"nu": nu, "w": w, "forcing_fn": forcing_f},
+        description="16D non-separable nonlinear Allen-Cahn-type PDE with exact manufactured truth.",
+    )
+
+
+def build_pde_panel(*, include_nonlinear_frontier: bool = False) -> tuple[PDECase, ...]:
+    """Return the Slice 6 High-D Forward PDE panel (optionally +16D nonlinear Allen-Cahn)."""
+    base: list[PDECase] = [
         make_hjb_lqg_12d(),
         make_fokker_planck_ou_16d(),
         make_black_scholes_basket_20d(),
-    )
+    ]
+    if include_nonlinear_frontier:
+        base.append(make_nonlinear_reaction_diffusion_16d())
+    return tuple(base)
 
 
 # ---------------------------------------------------------------------------
@@ -1011,6 +1089,30 @@ def score_pde_benchmark(
                 )
             )
 
+    std_tol = next((r.max_rel_l2 for r in rungs if r.name == "Standard"), rungs[len(rungs) // 2].max_rel_l2)
+    ref_budget_s = next((b.max_seconds for b in budgets if b.name == "b_std"), float(np.median([b.max_seconds for b in budgets])))
+    oe_cfg = OpenEndedConfig(reference_budget_s=max(ref_budget_s, 1e-3))
+    open_runs: list[OpenEndedRunScore] = []
+    for sub in submissions:
+        open_runs.append(
+            score_open_ended_run(
+                case_id=sub.case_id,
+                method_id=sub.method_id,
+                run_id=sub.run_id,
+                status=sub.status,
+                wall_seconds=sub.wall_seconds,
+                normalized_error=(sub.rel_l2_err / max(std_tol, 1e-12)) if math.isfinite(sub.rel_l2_err) else None,
+                n_grad=sub.oracle_counts.get("n_bdry_evals"),
+                config=oe_cfg,
+            )
+        )
+    oe_summary = aggregate_open_ended(
+        methods,
+        {c.case_id: c.weight for c in cases},
+        open_runs,
+        config=oe_cfg,
+    )
+
     return PDEScorecard(
         budgets=tuple(budgets),
         rungs=tuple(rungs),
@@ -1018,6 +1120,7 @@ def score_pde_benchmark(
         s_table=s_table,
         avg_s=avg_s,
         case_summaries=tuple(summaries),
+        open_ended=oe_summary,
     )
 
 

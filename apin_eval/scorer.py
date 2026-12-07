@@ -21,8 +21,23 @@ from .contracts import (
     RunSubmission,
     TaskContract,
 )
+from .diagnostics import (
+    compute_bulk_tail_ess,
+    compute_hurwitz_psis_diagnostics,
+    rank_normalized_split_rhat,
+)
 from .metrics import CoordinateRef, FunctionalErrors, GeometryQuery, evaluate_functionals
 from .mmd import MMDCalibration
+from .stationarity import StationarityReport
+from .open_ended import (
+    DEFAULT_OPEN_ENDED_CONFIG,
+    OpenEndedBenchmarkSummary,
+    OpenEndedConfig,
+    OpenEndedRunScore,
+    aggregate_open_ended,
+    score_open_ended_run,
+    wilson_ci,
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +50,8 @@ class CaseSpec:
     coord_refs: tuple[CoordinateRef, ...]
     queries: tuple[GeometryQuery, ...] = ()
     mmd_calibration: MMDCalibration | None = None
+    require_stationarity: bool = False
+    require_reversibility: bool = False
 
     def __post_init__(self) -> None:
         if self.weight <= 0 or not math.isfinite(self.weight):
@@ -57,6 +74,14 @@ class EvaluatedRun:
     passes: dict[tuple[str, str], bool]
     mmd_replicates: tuple[float, ...] = ()
     error: str | None = None
+    warm_wall_seconds: float | None = None
+    n_grad: int | None = None
+    psis_k_hat: float | None = None
+    psis_exceeds_k_star: bool | None = None
+    min_ess_bulk: float | None = None
+    min_ess_tail: float | None = None
+    max_split_rhat: float | None = None
+    split_rhat_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +141,10 @@ class ScorecardReport:
     error_summaries: dict[tuple[str, str], ContinuousErrorSummary]
     # case_id -> verifier-owned replicate denominator when enforced
     expected_replicates_by_case: dict[str, int] = field(default_factory=dict)
+    # Non-saturating unbounded open-ended scoring summary (accuracy + speed bits)
+    open_ended: OpenEndedBenchmarkSummary | None = None
+    # (method_id, case_id, budget_name, rung_name) -> (wilson_low, wilson_high) 95% CI
+    case_pass_ci: dict[tuple[str, str, str, str], tuple[float, float]] = field(default_factory=dict)
 
 
 def check_case_rung_eligibility(case: CaseSpec, rung: RungSpec) -> CaseRungExclusion | None:
@@ -181,6 +210,8 @@ def evaluate_run(
     submission: RunSubmission,
     budgets: Sequence[BudgetSpec],
     rungs: Sequence[RungSpec],
+    *,
+    verifier_stationarity_report: StationarityReport | None = None,
 ) -> EvaluatedRun:
     """Evaluate a single independent run on its own against all (budget, rung) pairs."""
     all_fail = {(b.name, r.name): False for b in budgets for r in rungs}
@@ -202,6 +233,81 @@ def evaluate_run(
             passes=all_fail,
             error=submission.error or f"run status={submission.status}",
         )
+
+    # Exact-start stationarity & reversibility gate enforcement (Paper 02):
+    # - When a case requires stationarity/reversibility, ONLY accept a verifier-owned
+    #   `verifier_stationarity_report` (never trust caller-supplied submission attributes).
+    # - Any stationarity report must be a genuine verifier-generated `StationarityReport`
+    #   bound to `case.case_id`.
+    if case.require_stationarity or case.require_reversibility:
+        st_rep: object = verifier_stationarity_report
+        if st_rep is None:
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=mmd_gated,
+                mmd_threshold=mmd_threshold,
+                passes=all_fail,
+                warm_wall_seconds=submission.warm_wall_seconds,
+                error="missing required verifier stationarity/reversibility report",
+            )
+    else:
+        st_rep = verifier_stationarity_report if verifier_stationarity_report is not None else submission.stationarity_report
+
+    if st_rep is not None:
+        if not isinstance(st_rep, StationarityReport) or not st_rep.verifier_generated:
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=mmd_gated,
+                mmd_threshold=mmd_threshold,
+                passes=all_fail,
+                warm_wall_seconds=submission.warm_wall_seconds,
+                error="untrusted or malformed stationarity report (must be verifier-generated StationarityReport)",
+            )
+        if st_rep.case_id != case.case_id:
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=mmd_gated,
+                mmd_threshold=mmd_threshold,
+                passes=all_fail,
+                warm_wall_seconds=submission.warm_wall_seconds,
+                error=f"stationarity report case_id mismatch: {st_rep.case_id!r} != {case.case_id!r}",
+            )
+        if not st_rep.passed or (case.require_reversibility and st_rep.reversibility_passed is not True):
+            return EvaluatedRun(
+                case_id=case.case_id,
+                method_id=submission.method_id,
+                run_id=submission.run_id,
+                status="invalid",
+                wall_seconds=submission.wall_seconds,
+                functionals=None,
+                mmd=None,
+                mmd_gated=mmd_gated,
+                mmd_threshold=mmd_threshold,
+                passes=all_fail,
+                warm_wall_seconds=submission.warm_wall_seconds,
+                error=(
+                    f"failed exact-start stationarity/reversibility gate "
+                    f"(p={st_rep.p_value:.4g}, rev_passed={st_rep.reversibility_passed})"
+                ),
+            )
 
     if case.contract.output == "queries":
         # Direct query output: competes on declared queries only, never earns a joint score.
@@ -282,11 +388,51 @@ def evaluate_run(
                 error=str(exc),
             )
 
+    # Wire live run-level diagnostics (PSIS tail index + bulk/tail ESS + uncapped split-Rhat)
+    psis_k_hat: float | None = None
+    psis_exceeds: bool | None = None
+    if submission.log_weights is not None:
+        lw_arr = np.asarray(submission.log_weights, dtype=np.float64).ravel()
+        if lw_arr.size >= 10 and np.any(np.isfinite(lw_arr)) and not np.any(np.isnan(lw_arr)) and not np.any(np.isposinf(lw_arr)):
+            try:
+                pdiag = compute_hurwitz_psis_diagnostics(lw_arr)
+                psis_k_hat = float(pdiag.k_hat)
+                psis_exceeds = bool(pdiag.exceeds_k_star)
+            except ValueError:
+                pass
+
+    min_ess_bulk: float | None = None
+    min_ess_tail: float | None = None
+    max_split_rhat: float | None = None
+    split_rhat_status: str | None = None
+    chain_src = submission.chains if submission.chains is not None else None
+    if chain_src is not None:
+        ch_arr = np.asarray(chain_src, dtype=np.float64)
+        if ch_arr.ndim == 3 and ch_arr.shape[0] >= 1:
+            if ch_arr.shape[1] >= 4:
+                ess_res = compute_bulk_tail_ess(ch_arr)
+                min_ess_bulk = ess_res.min_ess_bulk
+                min_ess_tail = ess_res.min_ess_tail
+            if ch_arr.shape[0] >= 2 and ch_arr.shape[1] >= 4:
+                rh_res = rank_normalized_split_rhat(ch_arr)
+                max_split_rhat = rh_res.max_rhat
+                split_rhat_status = rh_res.status
+            elif not np.all(np.isfinite(ch_arr)):
+                max_split_rhat = None
+                split_rhat_status = "non_finite"
+            else:
+                max_split_rhat = None
+                split_rhat_status = "insufficient_draws"
+
     passes: dict[tuple[str, str], bool] = {}
     for rung in rungs:
         acc_ok = _run_meets_rung(funcs, mmd_val, mmd_cal, case.contract.earns_joint_score, rung)
         for budget in budgets:
             passes[(budget.name, rung.name)] = bool(acc_ok and submission.wall_seconds <= budget.max_seconds)
+
+    n_grad = submission.oracle_counts.get("n_grad")
+    if n_grad is None:
+        n_grad = submission.oracle_counts.get("grad_calls")
 
     return EvaluatedRun(
         case_id=case.case_id,
@@ -300,6 +446,14 @@ def evaluate_run(
         mmd_threshold=mmd_threshold,
         passes=passes,
         mmd_replicates=mmd_reps,
+        warm_wall_seconds=submission.warm_wall_seconds,
+        n_grad=int(n_grad) if n_grad is not None else None,
+        psis_k_hat=psis_k_hat,
+        psis_exceeds_k_star=psis_exceeds,
+        min_ess_bulk=min_ess_bulk,
+        min_ess_tail=min_ess_tail,
+        max_split_rhat=max_split_rhat,
+        split_rhat_status=split_rhat_status,
     )
 
 
@@ -347,6 +501,7 @@ def score_benchmark(
     budgets: Sequence[BudgetSpec] = DEFAULT_BUDGETS,
     rungs: Sequence[RungSpec] = DEFAULT_RUNGS,
     expected_replicates: int | Mapping[str, int] | None = None,
+    verifier_stationarity_reports: Mapping[tuple[str, str] | tuple[str, str, int], StationarityReport] | None = None,
 ) -> ScorecardReport:
     """Score independent runs across all cases, budgets, and rungs.
 
@@ -403,7 +558,18 @@ def score_benchmark(
                 "each independent replicate must have a unique run_id"
             )
         seen_run_keys.add(run_key)
-        ev = evaluate_run(case_map[sub.case_id], sub, budgets, rungs)
+        v_st: StationarityReport | None = None
+        if verifier_stationarity_reports is not None:
+            v_st = verifier_stationarity_reports.get((sub.method_id, sub.case_id, int(sub.run_id)))
+            if v_st is None:
+                v_st = verifier_stationarity_reports.get((sub.method_id, sub.case_id))
+        ev = evaluate_run(
+            case_map[sub.case_id],
+            sub,
+            budgets,
+            rungs,
+            verifier_stationarity_report=v_st,
+        )
         eval_runs.append(ev)
         grouped.setdefault((sub.method_id, sub.case_id), []).append(ev)
 
@@ -444,8 +610,9 @@ def score_benchmark(
                         eval_runs.append(miss_ev)
                         runs.append(miss_ev)
 
-    # 3. Per-case pass rates (missing cases for a method cleanly contribute 0.0)
+    # 3. Per-case pass rates & Wilson 95% CIs (missing cases for a method cleanly contribute 0.0)
     case_pass_rates: dict[tuple[str, str, str, str], float] = {}
+    case_pass_ci: dict[tuple[str, str, str, str], tuple[float, float]] = {}
     error_summaries: dict[tuple[str, str], ContinuousErrorSummary] = {}
     for m in methods:
         for c in cases:
@@ -457,9 +624,12 @@ def score_benchmark(
                     if denom > 0 and runs:
                         n_pass = sum(1 for ev in runs if ev.passes[(b.name, r.name)])
                         rate = float(n_pass / denom)
+                        ci = wilson_ci(n_pass, denom)
                     else:
                         rate = 0.0
+                        ci = (0.0, 1.0)
                     case_pass_rates[(m, c.case_id, b.name, r.name)] = rate
+                    case_pass_ci[(m, c.case_id, b.name, r.name)] = ci
 
     # 4. Aggregate S(b, r) over eligible cases for each rung
     scores: dict[tuple[str, str, str], float | None] = {}
@@ -495,6 +665,80 @@ def score_benchmark(
         ranked.sort(key=lambda kv: (-kv[1], kv[0]))
         rankings[r.name] = tuple(ranked)
 
+    # 6. Non-saturating unbounded open-ended summary (reuses exact Standard rung accuracy & eligibility policy;
+    #    never falls back to Standard-excluded cases when the Standard eligibility set is empty).
+    std_rung = next((r for r in rungs if r.name == "Standard"), rungs[len(rungs) // 2])
+    ref_budget_s = next((b.max_seconds for b in budgets if b.name == "b_std"), float(np.median([b.max_seconds for b in budgets])))
+    oe_cfg = OpenEndedConfig(reference_budget_s=max(ref_budget_s, 1e-3))
+    std_elig_ids = eligible_by_rung[std_rung.name]
+    if not std_elig_ids:
+        oe_summary: OpenEndedBenchmarkSummary | None = None
+    else:
+        oe_case_id_set = set(std_elig_ids)
+        open_runs: list[OpenEndedRunScore] = []
+        for ev in eval_runs:
+            if ev.case_id not in oe_case_id_set:
+                continue
+            case = case_map[ev.case_id]
+            mmd_cal = case.mmd_calibration
+            std_mmd_active = bool(
+                case.contract.earns_joint_score
+                and std_rung.use_mmd_gate
+                and mmd_cal is not None
+                and mmd_cal.status == "active"
+            )
+            std_mmd_limit = (
+                (std_rung.max_mmd if std_rung.max_mmd is not None else mmd_cal.threshold)
+                if (std_mmd_active and mmd_cal is not None)
+                else None
+            )
+            if ev.status == "ok" and ev.functionals is not None:
+                f = ev.functionals
+                ratios = [
+                    f.max_mean_err / max(std_rung.max_mean_err, 1e-12),
+                    f.max_spread_err / max(std_rung.max_spread_err, 1e-12),
+                    f.max_tail_err / max(std_rung.max_tail_err, 1e-12),
+                    f.max_query_err / max(std_rung.max_query_err, 1e-12),
+                ]
+                if std_mmd_active and std_mmd_limit is not None and std_mmd_limit > 0.0:
+                    ratios.append((ev.mmd / std_mmd_limit) if (ev.mmd is not None and math.isfinite(ev.mmd)) else math.inf)
+                norm_err: float | None = max(ratios)
+                cleared_std = _run_meets_rung(f, ev.mmd, mmd_cal, case.contract.earns_joint_score, std_rung)
+            else:
+                norm_err = None
+                cleared_std = False
+
+            max_mcse_ratio = max(
+                [
+                    max((cr.mean_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_mean_err, 1e-12),
+                    max((cr.spread_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_spread_err, 1e-12),
+                    max((cr.tail_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_tail_err, 1e-12),
+                    max((q.mcse for q in case.queries), default=0.0) / max(std_rung.max_query_err, 1e-12),
+                ]
+            )
+            open_runs.append(
+                score_open_ended_run(
+                    case_id=ev.case_id,
+                    method_id=ev.method_id,
+                    run_id=ev.run_id,
+                    status=ev.status,
+                    wall_seconds=ev.wall_seconds,
+                    normalized_error=norm_err,
+                    ref_mcse_ratio=max_mcse_ratio,
+                    warm_wall_seconds=ev.warm_wall_seconds,
+                    n_grad=ev.n_grad,
+                    cleared_standard_override=cleared_std,
+                    config=oe_cfg,
+                )
+            )
+        oe_summary = aggregate_open_ended(
+            methods,
+            {cid: case_map[cid].weight for cid in std_elig_ids},
+            open_runs,
+            expected_replicates={cid: expected_by_case[cid] for cid in std_elig_ids if cid in expected_by_case} or None,
+            config=oe_cfg,
+        )
+
     return ScorecardReport(
         methods=methods,
         cases=tuple(cases),
@@ -509,6 +753,8 @@ def score_benchmark(
         rankings_by_rung=rankings,
         error_summaries=error_summaries,
         expected_replicates_by_case=expected_by_case,
+        open_ended=oe_summary,
+        case_pass_ci=case_pass_ci,
     )
 
 
@@ -749,6 +995,20 @@ def format_scorecard(report: ScorecardReport) -> str:
                 f"- `{c.case_id}`: status=**{cal.status}**, defect=\"{cal.defect_description}\", "
                 f"threshold={cal.threshold:.4f}, power={cal.power:.2f}, mmd_mcse={cal.mmd_mcse:.4f}{note}"
             )
+
+    if report.open_ended is not None and report.open_ended.rankings:
+        lines.append("")
+        lines.append("### Open-Ended Continuous Ranking (Non-Saturating)")
+        lines.append("| Method | Open Score | p10 Open | Accuracy Bits | Speed Bits | Warm Open |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+        oe = report.open_ended
+        for m, sc in oe.rankings:
+            p10 = oe.method_p10_open_score.get(m, float("nan"))
+            ab = oe.method_accuracy_bits.get(m, float("nan"))
+            sb = oe.method_speed_bits.get(m, float("nan"))
+            ws = oe.method_warm_open_score.get(m)
+            ws_str = f"{ws:.3f}" if (ws is not None and math.isfinite(ws)) else "n/a"
+            lines.append(f"| {m} | {sc:.3f} | {p10:.3f} | {ab:.3f} | {sb:.3f} | {ws_str} |")
 
     lines.append("")
     lines.append("### Continuous Per-Run Error Summaries (median / p90)")
