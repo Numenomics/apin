@@ -45,6 +45,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -2623,14 +2625,30 @@ def _run_sealed_oracle_worker(
         if proc.returncode != 0 or not out_npz.is_file():
             return "crash", parent_wall_s, None, None, (stderr or "")[-400:]
 
+        loaded: Any = None
         try:
-            with np.load(out_npz) as npz:
-                if "z_draws" not in npz:
-                    return "invalid", parent_wall_s, None, None, "missing z_draws in worker output"
-                z_draws = np.asarray(npz["z_draws"], dtype=np.float64)
-                lw = np.asarray(npz["lw"], dtype=np.float64) if "lw" in npz else None
-        except (OSError, ValueError, KeyError) as exc:
+            loaded = np.load(out_npz)
+            if not isinstance(loaded, np.lib.npyio.NpzFile):
+                return "invalid", parent_wall_s, None, None, "worker output is not an NPZ archive"
+            if "z_draws" not in loaded:
+                return "invalid", parent_wall_s, None, None, "missing z_draws in worker output"
+            z_draws = np.asarray(loaded["z_draws"], dtype=np.float64)
+            lw = np.asarray(loaded["lw"], dtype=np.float64) if "lw" in loaded else None
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            EOFError,
+            TypeError,
+            NotImplementedError,
+            RuntimeError,
+            zipfile.BadZipFile,
+            zlib.error,
+        ) as exc:
             return "invalid", parent_wall_s, None, None, f"unreadable worker draws: {exc}"
+        finally:
+            if loaded is not None and hasattr(loaded, "close"):
+                loaded.close()
         if z_draws.ndim != 2 or z_draws.shape[0] < 1 or z_draws.shape[1] != oracle.dim:
             return (
                 "invalid",
