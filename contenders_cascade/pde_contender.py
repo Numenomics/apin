@@ -27,13 +27,18 @@ Dispatch is decided by probes of the boundary data, not by case identity:
 
 from __future__ import annotations
 
+import ctypes
+import json
 import math
+import weakref
 from typing import Any, Callable
 
 import numpy as np
-from scipy.linalg import expm
-from scipy.special import logsumexp, ndtr
-from scipy.stats import norm, qmc
+from scipy.linalg import cho_factor, cho_solve, expm
+from scipy.special import logsumexp, ndtr, ndtri
+from scipy.stats import qmc
+
+from contenders_cascade import _native
 
 __all__ = ["solve_cascade_pde"]
 
@@ -113,7 +118,7 @@ def _tau_of(oracle: Any, t: np.ndarray) -> np.ndarray:
 def _sobol_normals(d: int, n: int, rng: np.random.Generator) -> np.ndarray:
     m = int(math.ceil(math.log2(max(2, n))))
     u = qmc.Sobol(d, scramble=True, seed=rng).random_base2(m)[:n]
-    return norm.ppf(np.clip(u, 1e-12, 1.0 - 1e-12))
+    return ndtri(np.clip(u, 1e-12, 1.0 - 1e-12))
 
 
 # ---------------------------------------------------------------------------
@@ -248,16 +253,18 @@ def _fokker_planck(oracle: Any, rng: np.random.Generator) -> Evaluator:
             x = np.atleast_2d(np.asarray(x_eval, dtype=np.float64))
             tau = _tau_of(oracle, t_eval)
             uniq, inv = np.unique(tau, return_inverse=True)
-            means = np.empty((uniq.size, d))
-            covs = np.empty((uniq.size, d, d))
+            out = np.empty(len(x))
+            # one propagation + Cholesky factorization per distinct time, shared by its points
             for k, tk in enumerate(uniq):
+                rows = np.flatnonzero(inv == k)
                 ea, c_t = prop.at(float(tk))
-                means[k] = mu + ea @ (m0 - mu)
-                covs[k] = ea @ p0 @ ea.T + c_t
-            diff = x - means[inv]
-            sol = np.linalg.solve(covs[inv], diff[:, :, None])[:, :, 0]
-            _, ld = np.linalg.slogdet(2.0 * math.pi * covs[inv])
-            return log_mass - 0.5 * ld - 0.5 * np.sum(diff * sol, axis=1)
+                cov_k = ea @ p0 @ ea.T + c_t
+                fac = cho_factor(cov_k, lower=True, check_finite=False)
+                diff = x[rows] - (mu + ea @ (m0 - mu))
+                sol = cho_solve(fac, diff.T, check_finite=False).T
+                ld = d * math.log(2.0 * math.pi) + 2.0 * float(np.sum(np.log(np.diag(fac[0]))))
+                out[rows] = log_mass - 0.5 * ld - 0.5 * np.sum(diff * sol, axis=1)
+            return out
 
         return eval_gauss
 
@@ -265,6 +272,20 @@ def _fokker_planck(oracle: Any, rng: np.random.Generator) -> Evaluator:
     z_half = _sobol_normals(d, 1024, rng)
     z = np.vstack([z_half, -z_half])
     tr_a = float(np.trace(a_mat))
+    eye_d = np.eye(d)
+    shift_cache: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+
+    def shifts(tk: float) -> tuple[np.ndarray, np.ndarray]:
+        """(z L_t^T e^{-A t}^T, e^{-A t}^-T) per distinct time, reused across points and calls."""
+        hit = shift_cache.get(tk)
+        if hit is None:
+            ea, c_t = prop.at(tk)
+            chol = np.linalg.cholesky(c_t + 1e-14 * eye_d)
+            e_inv_t = np.linalg.inv(ea).T
+            hit = ((z @ chol.T) @ e_inv_t, e_inv_t)
+            if len(shift_cache) < 256:
+                shift_cache[tk] = hit
+        return hit
 
     def eval_fk(x_eval: np.ndarray, t_eval: np.ndarray) -> np.ndarray:
         x = np.atleast_2d(np.asarray(x_eval, dtype=np.float64))
@@ -274,10 +295,8 @@ def _fokker_planck(oracle: Any, rng: np.random.Generator) -> Evaluator:
             if tau[i] <= 1e-14:
                 out[i] = float(oracle.boundary_value(x[i : i + 1])[0])
                 continue
-            ea, c_t = prop.at(float(tau[i]))
-            chol = np.linalg.cholesky(c_t + 1e-14 * np.eye(d))
-            e_inv = np.linalg.inv(ea)
-            y = (x[i] - mu - z @ chol.T) @ e_inv.T + mu
+            zs, e_inv_t = shifts(float(tau[i]))
+            y = (x[i] - mu) @ e_inv_t - zs + mu
             oracle.record_sde_paths(len(y))
             lp0 = oracle.boundary_value(y)
             out[i] = tr_a * tau[i] + float(logsumexp(lp0)) - math.log(len(y))
@@ -345,6 +364,9 @@ def _linear_parabolic(oracle: Any, rng: np.random.Generator) -> Evaluator:
         # them is analytic, so no SDE paths are simulated or charged.
         phi = oracle.boundary_value(np.outer(grid, w))
         ds = grid[1] - grid[0]
+        # piecewise-linear profile coefficients: fixed once phi is tabulated
+        slope = np.diff(phi) / ds
+        icpt = phi[:-1] - slope * grid[:-1]
 
         def eval_ridge(x_eval: np.ndarray, t_eval: np.ndarray) -> np.ndarray:
             x = np.atleast_2d(np.asarray(x_eval, dtype=np.float64))
@@ -366,8 +388,6 @@ def _linear_parabolic(oracle: Any, rng: np.random.Generator) -> Evaluator:
                 # integral of phi_lin * pdf over each cell, closed form for linear phi
                 mom0 = np.diff(cdf, axis=1)
                 mom1 = m[:, None] * mom0 - s[:, None] * np.diff(pdf, axis=1)
-                slope = np.diff(phi) / ds
-                icpt = phi[:-1] - slope * grid[:-1]
                 ev = np.sum(icpt[None, :] * mom0 + slope[None, :] * mom1, axis=1)
                 out[idx] = np.exp(-r * tau[idx]) * ev
             return out
@@ -378,6 +398,10 @@ def _linear_parabolic(oracle: Any, rng: np.random.Generator) -> Evaluator:
     chol = np.linalg.cholesky(0.5 * (cov + cov.T) + 1e-14 * np.eye(d))
     z_half = _sobol_normals(d, 2048, rng)
     z = np.vstack([z_half, -z_half])
+    # Gaussian increments and the control-variate least-squares projector do not depend on
+    # the evaluation point: factor once (pinv == lstsq's minimum-norm solution operator).
+    dz = z @ chol.T
+    cv_pinv = np.linalg.pinv(dz - dz.mean(axis=0))
 
     def eval_qmc(x_eval: np.ndarray, t_eval: np.ndarray) -> np.ndarray:
         x = np.atleast_2d(np.asarray(x_eval, dtype=np.float64))
@@ -387,15 +411,12 @@ def _linear_parabolic(oracle: Any, rng: np.random.Generator) -> Evaluator:
             if tau[i] <= 1e-14:
                 out[i] = float(oracle.boundary_value(x[i : i + 1])[0])
                 continue
-            dz = z @ chol.T
             xt = x[i] + tau[i] * drift + math.sqrt(tau[i]) * dz
             oracle.record_sde_paths(len(xt))
             gv = oracle.boundary_value(xt)
             # control variate: linear functional of the Gaussian increment (known mean 0)
-            cv = dz
-            cvc = cv - cv.mean(axis=0)
-            beta, *_ = np.linalg.lstsq(cvc, gv - gv.mean(), rcond=None)
-            out[i] = math.exp(-r * tau[i]) * float(np.mean(gv - cv @ beta))
+            beta = cv_pinv @ (gv - gv.mean())
+            out[i] = math.exp(-r * tau[i]) * float(np.mean(gv - dz @ beta))
         return out
 
     return eval_qmc
@@ -406,8 +427,173 @@ def _linear_parabolic(oracle: Any, rng: np.random.Generator) -> Evaluator:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Native Rust path (`numenomics_pde_fit[_batch]` / `numenomics_pde_eval_batch`)
+# ---------------------------------------------------------------------------
+
+_RUST_KIND = {"hjb": "hjb", "fokker_planck_log": "fokker_planck", "black_scholes": "black_scholes"}
+# published coefficient name (lower-cased) -> `PdeParams` field; anything else is not an
+# operator coefficient (e.g. a strike) and stays out of the spec
+_RUST_PARAMS = ("diffusion_coeff", "quad_grad_coeff", "a", "sigma", "mu", "r", "drift", "cov")
+_RUST_N_QMC = 1024  # half-count of antithetic nodes (Rust doubles it for Black-Scholes)
+_RUST_QMC_METHODS = {"cole_hopf_qmc": 2, "feynman_kac_qmc": 2, "qmc_control_variate": 4}  # paths / n_qmc
+
+
+class _BoundaryCallback:
+    """`NumenomicsPdeBoundaryFn` around `oracle.boundary_value` (one point per call).
+
+    `-inf` (zero density, e.g. a compactly supported Fokker-Planck initial log-density) is
+    passed through unchanged. A domain error, NaN or `+inf` returns 1 (Rust sees NaN). Any other exception,
+    including `BaseException`, is stored, later calls return 2 at once, and `reraise`
+    raises it after the native call returns."""
+
+    def __init__(self, oracle: Any) -> None:
+        self.oracle = oracle
+        self.error: BaseException | None = None
+        self.fn = _native.PDE_BOUNDARY_FN(self._call)
+
+    def _call(self, x: Any, dim: int, out_val: Any, _ctx: Any) -> int:
+        if self.error is not None:
+            return 2
+        try:
+            v = float(np.asarray(self.oracle.boundary_value(np.ctypeslib.as_array(x, shape=(1, dim)).copy())).reshape(-1)[0])
+            if math.isnan(v) or v == math.inf:
+                return 1
+            out_val[0] = v  # -inf (zero density) is a valid log-boundary value
+            return 0
+        except (ValueError, ArithmeticError):
+            return 1
+        except BaseException as exc:  # noqa: BLE001 - re-raised by `reraise` after the native call
+            self.error = exc
+            return 2
+
+    def reraise(self) -> None:
+        if self.error is not None:
+            err, self.error = self.error, None
+            raise err
+
+
+class _BoundaryBatchCallback(_BoundaryCallback):
+    """`NumenomicsPdeBoundaryBatchFn` around `oracle.boundary_value` (one call per Rust batch).
+
+    `-inf` (zero density) is passed through; NaN and `+inf` are written as NaN and the batch
+    still returns 0. A domain error on the
+    whole batch falls back to one call per point (NaN for the offending points). Any other
+    exception, including `BaseException`, is stored and returns 2 (Rust then fills NaN), and
+    `reraise` raises it after the native call returns."""
+
+    def __init__(self, oracle: Any) -> None:
+        self.oracle = oracle
+        self.error = None
+        self.fn = _native.PDE_BOUNDARY_BATCH_FN(self._call_batch)
+
+    def _call_batch(self, xs: Any, n: int, dim: int, out_vals: Any, _ctx: Any) -> int:
+        if self.error is not None:
+            return 2
+        if n == 0:
+            return 0
+        try:
+            x = np.ctypeslib.as_array(xs, shape=(n, dim)).copy()
+            try:
+                v = self._eval(x)
+            except (ValueError, ArithmeticError):
+                v = np.full(n, np.nan)
+                for i in range(n):
+                    try:
+                        v[i] = self._eval(x[i : i + 1])[0]
+                    except (ValueError, ArithmeticError):
+                        pass
+            np.ctypeslib.as_array(out_vals, shape=(n,))[:] = np.where(np.isnan(v) | (v == np.inf), np.nan, v)
+            return 0
+        except BaseException as exc:  # noqa: BLE001 - re-raised by `reraise` after the native call
+            self.error = exc
+            return 2
+
+    def _eval(self, x: np.ndarray) -> np.ndarray:
+        return np.asarray(self.oracle.boundary_value(x), dtype=np.float64).reshape(x.shape[0])
+
+
+def _rust_spec(oracle: Any, rng: np.random.Generator) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    for key, val in oracle.pde_params.items():
+        name = str(key).lower()
+        if name in _RUST_PARAMS:
+            arr = np.asarray(val, dtype=np.float64)
+            params[name] = float(arr) if arr.ndim == 0 else arr.reshape(-1).tolist()
+    return {
+        "kind": _RUST_KIND[oracle.kind],
+        "dim": int(oracle.dim),
+        "domain_lo": np.asarray(oracle.domain_lo, dtype=np.float64).tolist(),
+        "domain_hi": np.asarray(oracle.domain_hi, dtype=np.float64).tolist(),
+        "t_horizon": float(oracle.t_horizon),
+        "boundary_time": float(oracle.boundary_time),
+        "params": params,
+        "seed": int(rng.integers(0, 2**63 - 1)),
+        "n_qmc": _RUST_N_QMC,
+    }
+
+
+def _free_solver(lib: ctypes.CDLL, handle: ctypes.c_void_p, _keepalive: _BoundaryCallback) -> None:
+    """Finalizer: frees the solver; holding the callback here keeps it alive until then."""
+    if handle.value:
+        lib.numenomics_pde_solver_free(handle)
+        handle.value = None
+
+
+def _rust_pde(lib: ctypes.CDLL, oracle: Any, rng: np.random.Generator) -> Evaluator:
+    # batched boundary callback (one Python crossing per Rust batch) when the library exports it
+    batched = _native.has_symbol(lib, "numenomics_pde_fit_batch")
+    cb = _BoundaryBatchCallback(oracle) if batched else _BoundaryCallback(oracle)
+    handle = ctypes.c_void_p()
+    summary_ptr = ctypes.c_void_p()
+    try:
+        _native.call(
+            lib, "numenomics_pde_fit_batch" if batched else "numenomics_pde_fit",
+            json.dumps(_rust_spec(oracle, rng)).encode(), cb.fn, None,
+            ctypes.byref(handle), ctypes.byref(summary_ptr),
+        )
+        summary = json.loads(_native.take_string(lib, summary_ptr) or "{}")
+        cb.reraise()
+    except BaseException:
+        _free_solver(lib, handle, cb)
+        raise
+    d = int(oracle.dim)
+    paths_per_point = _RUST_QMC_METHODS.get(str(summary.get("method")), 0) * _RUST_N_QMC
+
+    def evaluator(x_eval: np.ndarray, t_eval: np.ndarray) -> np.ndarray:
+        x = np.ascontiguousarray(np.atleast_2d(np.asarray(x_eval, dtype=np.float64)).reshape(-1, d))
+        n = x.shape[0]
+        t = np.ascontiguousarray(np.broadcast_to(np.asarray(t_eval, dtype=np.float64).reshape(-1), (n,)))
+        out = np.empty(n, dtype=np.float64)
+        if n == 0:
+            return out
+        dp = ctypes.POINTER(ctypes.c_double)
+        _native.call(
+            lib, "numenomics_pde_eval_batch", handle,
+            x.ctypes.data_as(dp), t.ctypes.data_as(dp), n, out.ctypes.data_as(dp),
+        )
+        cb.reraise()
+        if paths_per_point:
+            # QMC Feynman-Kac paths simulated inside Rust are charged like the NumPy path's
+            oracle.record_sde_paths(paths_per_point * int(np.count_nonzero(_tau_of(oracle, t) > 1e-14)))
+        return out
+
+    evaluator.native_summary = summary  # type: ignore[attr-defined]
+    # The solver calls `cb.fn` during evaluation: the finalizer owns both and frees the
+    # handle only once `evaluator` is collected, so the callback never dies first.
+    weakref.finalize(evaluator, _free_solver, lib, handle, cb)
+    return evaluator
+
+
 def solve_cascade_pde(oracle: Any, rng: np.random.Generator) -> Evaluator:
-    """Dispatch on the published operator kind; structure is detected by boundary probes."""
+    """Dispatch on the published operator kind; structure is detected by boundary probes.
+
+    Runs the Rust `CascadePdeSolver` through `libnumenomics_ffi.so` when it exports the PDE
+    symbols (``NUMENOMICS_NATIVE_PDE=auto|rust``), else the NumPy implementation below."""
+    if oracle.kind in _RUST_KIND:
+        lib = _native.native_lib("pde")
+        if lib is not None:
+            return _rust_pde(lib, oracle, rng)
     kind = oracle.kind
     if kind == "hjb":
         return _hjb(oracle, rng)

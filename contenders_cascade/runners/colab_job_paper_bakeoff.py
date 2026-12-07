@@ -21,7 +21,6 @@ from typing import Any
 
 import numpy as np
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/content/work"))
