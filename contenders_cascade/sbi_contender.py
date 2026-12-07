@@ -5,29 +5,25 @@ through ctypes; everything else is NumPy/SciPy.
 
 Training (metered, simulator only; ``train()`` is the only place anything is fitted)
     1. Draw ``N = train_budget`` prior-predictive pairs ``(theta_s, y_s)``.
-    2. Learn summary statistics by ridge regression of ``[theta, theta^2]``
-       (prior-standardized) on a fixed feature map of the standardized
-       observation: affine, signed-log1p and quadratic terms + random ReLU
-       features. The ridge strength is picked on a held-out split.
-    3. Index all summaries in a k-d tree.  Neighbourhood size ``k``, the summary
-       set and the local adjustment (linear / mean-shift / none) are chosen by
-       the mean energy score on held-out simulations (scored at their true
-       theta), with ONE batched k-d tree query per summary set.
-    4. Neural posterior on ``[standardized y, learned summaries]``:
-       * Rust ``CascadeSbiAuto`` (``CascadeMdn`` + ``CascadeFlow``, picked inside Rust by
-         validation NLL) via ``numenomics_sbi_auto_fit``; the returned opaque model handle is
-         frozen into the artifact and freed with ``numenomics_sbi_model_free`` when the
-         artifact is collected.
-       * If the loaded library does not export the handle API, a NumPy mixture-density
-         network (K = 8 vs K = 1 by held-out NLL) takes its place.
-    5. Bank, neural posterior and bank/neural blends compete on held-out energy score on
-       rows neither model trained on. No target-specific branches.
+    2. When the native Rust ``CascadeSbiAuto`` handle API is available and ``N >= 32``:
+       * If ``d_y <= 32``: fit ``CascadeSbiAuto`` (parallel 6-candidate Haar/axis-aligned
+         RQS flow + MDN pool combined by convex validation-NLL EM inside Rust, which
+         already standardizes ``y`` with ``signed_log1p`` and holds out its own 10%
+         validation split) directly on all finite raw ``(y_s, theta_s)`` pairs. Zero
+         simulations are wasted on external CV splits, and no leaky in-sample ridge
+         summaries or k-NN bank blending pollute the neural posterior.
+       * If ``d_y > 32``: compress observations to ``2 * d_theta`` learned ridge summaries
+         using leakage-free 5-fold out-of-fold predictions so every simulation trains
+         ``CascadeSbiAuto`` without in-sample ridge optimism.
+    3. Fallback (when native FFI is unavailable, ``NUMENOMICS_SBI_BACKEND=numpy``, or
+       ``N < 32``): learn ridge summaries, index them in a k-d tree, fit a NumPy MDN
+       (K = 8 vs K = 1 by held-out NLL), and select among bank, MDN, and blends on
+       held-out energy score.
 
 Inference per observation (frozen artifact; never fits or simulates)
-    * ``sbi`` (no oracle): bank posterior (k nearest simulations in summary space,
-      Epanechnikov weights, local adjustment; an adjusted draw outside the declared prior
-      support keeps its unadjusted value), the frozen neural posterior
-      (``numenomics_sbi_model_sample`` on the frozen handle), or their frozen blend.
+    * ``sbi`` (no oracle): frozen neural posterior (``numenomics_sbi_model_sample`` on
+      the frozen handle, with adaptive prior-support rejection sampling when
+      ``family.prior_log_density`` is declared), or bank/MDN fallback.
     * ``amortized`` (oracle given): the posterior above seeds a full-support defensive
       Student-t mixture, one batch of ``log_joint`` evaluations, self-normalized IS; high
       Pareto k-hat triggers Newton/Laplace refinement and then tempered SMC (MH moves,
@@ -64,6 +60,9 @@ _K_GRID = (32, 64, 128, 256, 512, 1024, 2048)
 _MAX_DRAWS = 256
 _CV_DRAWS = 128  # draws per held-out row while grid-searching the bank (inference keeps _MAX_DRAWS)
 _MIN_TRAIN = 12  # fewest finite simulations that support a ridge fit plus a held-out stage
+_MIN_RUST_DIRECT = 32  # fewest finite simulations to fit Rust CascadeSbiAuto directly on all rows
+_RAW_Y_MAX_DIM = 32  # fit Rust CascadeSbiAuto directly on raw y when d_y <= 32 (2*d_y <= 64 ctx)
+_SUPPORT_REJ_ROUNDS = 4  # adaptive prior-support rejection sampling rounds per observation
 _MIN_CV = 10  # fewest held-out rows per validation stage for model selection to be meaningful
 _SMC_MAX_STEPS = 200
 
@@ -129,8 +128,32 @@ class _FeatureMap:
         return np.hstack(cols)
 
 
+def _ridge_fit_lam(phi: np.ndarray, t: np.ndarray, lam_per_100: float) -> np.ndarray:
+    """Fit ridge regression coefficients at a fixed per-100-row regularization strength."""
+    mu = phi.mean(axis=0)
+    sd = phi.std(axis=0)
+    sd[0] = 1.0
+    mu[0] = 0.0
+    sd = np.where(sd > 1e-10, sd, 1.0)
+    a = (phi - mu) / sd
+    lam = lam_per_100 * phi.shape[0] / 100.0
+    g = a.T @ a
+    g[np.diag_indices_from(g)] += lam
+    coef = np.linalg.solve(g, a.T @ t) / sd[:, None]
+    coef[0] -= mu @ coef
+    return coef
+
+
 def _ridge_path(phi: np.ndarray, t: np.ndarray, phi_v: np.ndarray, t_v: np.ndarray) -> np.ndarray:
     """Ridge coefficients with the strength chosen on a validation split."""
+    coef, _ = _ridge_path_with_lam(phi, t, phi_v, t_v)
+    return coef
+
+
+def _ridge_path_with_lam(
+    phi: np.ndarray, t: np.ndarray, phi_v: np.ndarray, t_v: np.ndarray
+) -> tuple[np.ndarray, float]:
+    """Ridge coefficients and selected per-100-row regularization strength."""
     mu = phi.mean(axis=0)
     sd = phi.std(axis=0)
     sd[0] = 1.0
@@ -143,15 +166,39 @@ def _ridge_path(phi: np.ndarray, t: np.ndarray, phi_v: np.ndarray, t_v: np.ndarr
     evals, evecs = np.linalg.eigh(g)
     proj = evecs.T @ rhs
     av_v = av @ evecs
-    best = None
-    for lam in np.geomspace(1e-3, 1e3, 13) * phi.shape[0] / 100.0:
+    best: tuple[float, np.ndarray, float] | None = None
+    for lam_base in np.geomspace(1e-3, 1e3, 13):
+        lam = float(lam_base) * phi.shape[0] / 100.0
         pc = proj / (evals + lam)[:, None]
         err = float(np.mean((av_v @ pc - t_v) ** 2))
         if best is None or err < best[0]:
-            best = (err, pc)
+            best = (err, pc, float(lam_base))
+    assert best is not None
     coef = (evecs @ best[1]) / sd[:, None]
     coef[0] -= mu @ coef
-    return coef
+    return coef, best[2]
+
+
+def _ridge_oof(
+    phi: np.ndarray, targets: np.ndarray, rng: np.random.Generator, n_folds: int = 5
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Leakage-free K-fold out-of-fold ridge summaries, residual scales, and full-data weights."""
+    n = phi.shape[0]
+    perm = rng.permutation(n)
+    k = min(n_folds, max(2, n // 4))
+    folds = np.array_split(perm, k)
+    va0 = folds[0]
+    tr0 = np.concatenate(folds[1:])
+    _, lam_base = _ridge_path_with_lam(phi[tr0], targets[tr0], phi[va0], targets[va0])
+    oof = np.empty_like(targets)
+    for f_idx in range(k):
+        val_f = folds[f_idx]
+        tr_f = np.concatenate([folds[j] for j in range(k) if j != f_idx])
+        c_f = _ridge_fit_lam(phi[tr_f], targets[tr_f], lam_base)
+        oof[val_f] = phi[val_f] @ c_f
+    resid_sd = np.std(oof - targets, axis=0) + 1e-6
+    coef_full = _ridge_fit_lam(phi, targets, lam_base)
+    return oof / resid_sd, resid_sd, coef_full
 
 
 # ---------------------------------------------------------------------------
@@ -749,20 +796,41 @@ def _neural_draws(
 ) -> np.ndarray:
     """``(m, n, d_theta)`` neural-posterior draws in theta units, in-support draws first.
 
-    Samples ``2n`` per row (4n for the NumPy MDN, as before) and keeps in-support draws first;
-    out-of-support draws only pad when fewer than ``n`` fall inside."""
+    Uses adaptive prior-support rejection sampling when ``family.prior_log_density`` is
+    provided: draws an initial oversampled batch and only draws extra batches for rows
+    that still have fewer than ``n`` in-support samples (capped at ``_SUPPORT_REJ_ROUNDS``).
+    Out-of-support draws only pad when all rounds still yield fewer than ``n`` inside."""
     net = p["npe"]
     x = np.atleast_2d(x)
     if family.prior_log_density is None:
         z = net.sample_batch(x, n, rng)
         return p["t_loc"] + z * p["t_sd"]
+    m = x.shape[0]
     over = 2 if isinstance(net, _RustSbiModel) else 4
     th = p["t_loc"] + net.sample_batch(x, over * n, rng) * p["t_sd"]
-    out = np.empty((x.shape[0], n, th.shape[2]))
-    for r in range(x.shape[0]):
+    d = th.shape[2]
+    out = np.empty((m, n, d), dtype=np.float64)
+    for r in range(m):
         inside = _inside_support(family, th[r])
-        order = np.concatenate([np.flatnonzero(inside), np.flatnonzero(~inside)])
-        out[r] = th[r, order[:n]]
+        kept = [th[r, inside]] if inside.any() else []
+        n_kept = int(inside.sum())
+        fallback = th[r, ~inside] if (~inside).any() else np.empty((0, d), dtype=np.float64)
+        for _rd in range(1, _SUPPORT_REJ_ROUNDS):
+            if n_kept >= n:
+                break
+            extra = p["t_loc"] + net.sample_batch(x[r : r + 1], 4 * n, rng)[0] * p["t_sd"]
+            ins_e = _inside_support(family, extra)
+            if ins_e.any():
+                kept.append(extra[ins_e])
+                n_kept += int(ins_e.sum())
+            if fallback.shape[0] < n and (~ins_e).any():
+                fallback = np.vstack([fallback, extra[~ins_e]])
+        if n_kept >= n:
+            out[r] = np.vstack(kept)[:n]
+        elif kept:
+            out[r] = np.vstack([*kept, fallback])[:n]
+        else:
+            out[r] = fallback[:n]
     return out
 
 
@@ -837,11 +905,12 @@ class CascadeRepeatedSolver:
     def train(self, family: GenerativeFamily, train_budget: int, rng: np.random.Generator) -> tuple[dict[str, Any], int]:
         """Simulate exactly ``train_budget`` pairs (never more) and freeze the artifact.
 
-        Splits: ridge-train rows ``tr`` and held-out rows ``va``. When ``va`` supports two
-        validation stages of at least ``_MIN_CV`` rows each, the first (``cv``) selects the
-        bank configuration and compares it with the neural posterior, the disjoint second
-        (``es_rows``) is validation data for the neural fit. Otherwise model selection and the
-        neural fit are skipped (bank mode with defaults).
+        When the native Rust ``CascadeSbiAuto`` handle API is available and ``n_ok >= 32``,
+        100% of finite simulations go directly into Rust ``CascadeSbiAuto`` (which runs its
+        own 90/10 validation split and convex EM ensemble across 6 diverse flow/MDN models):
+        raw ``y`` when ``d_y <= 32``, or leakage-free 5-fold out-of-fold ridge summaries
+        when ``d_y > 32``. Otherwise falls back to the k-NN simulation bank + NumPy MDN
+        with held-out energy-score model selection.
         """
         n = int(train_budget)
         if n < _MIN_TRAIN:
@@ -853,6 +922,71 @@ class CascadeRepeatedSolver:
         n_ok = theta.shape[0]
         if n_ok < _MIN_TRAIN:
             raise ValueError(f"only {n_ok}/{n} finite simulations; need >= {_MIN_TRAIN}")
+
+        d_t = theta.shape[1]
+        d_y = y.shape[1]
+        choice = _sbi_backend_choice()
+        ffi = _sbi_ffi() if choice != "numpy" else None
+        if choice == "rust" and ffi is None:
+            raise RuntimeError(f"{SBI_BACKEND_ENV}=rust but libnumenomics_ffi.so lacks {_SBI_FIT_SYMBOLS}")
+
+        if ffi is not None and n_ok >= _MIN_RUST_DIRECT:
+            t0 = time.perf_counter()
+            if d_y <= _RAW_Y_MAX_DIM:
+                model = _RustSbiModel(ffi, y, theta, int(rng.integers(0, 2**63 - 1)))
+                fit_s = round(time.perf_counter() - t0, 2)
+                payload = {
+                    "mode": "npe",
+                    "input_mode": "raw_y",
+                    "backend": model.backend,
+                    "npe": model,
+                    "t_loc": np.zeros(d_t, dtype=np.float64),
+                    "t_sd": np.ones(d_t, dtype=np.float64),
+                    "npe_info": {
+                        "backend": model.backend,
+                        "fit_s": fit_s,
+                        "rust_summary": model.summary,
+                        "input": "raw_y",
+                    },
+                    "n_sim": n,
+                    "split": {"train": int(n_ok), "val": 0},
+                    "cv_es": None,
+                    "model_selection": "rust_auto_val_nll_em",
+                }
+                return payload, n
+
+            # High-dimensional observations (d_y > 32): leakage-free 5-fold OOF ridge summaries
+            t_loc = theta.mean(axis=0)
+            t_sd = theta.std(axis=0) + 1e-12
+            tz = (theta - t_loc) / t_sd
+            targets = np.hstack([tz, tz * tz])
+            fmap = _FeatureMap(y, rng, _N_FEAT)
+            phi = fmap(y)
+            summ_oof, resid_sd, coef = _ridge_oof(phi, targets, rng)
+            model = _RustSbiModel(ffi, summ_oof, theta, int(rng.integers(0, 2**63 - 1)))
+            fit_s = round(time.perf_counter() - t0, 2)
+            payload = {
+                "mode": "npe",
+                "input_mode": "summ_only",
+                "backend": model.backend,
+                "fmap": fmap,
+                "coef": coef,
+                "resid_sd": resid_sd,
+                "npe": model,
+                "t_loc": np.zeros(d_t, dtype=np.float64),
+                "t_sd": np.ones(d_t, dtype=np.float64),
+                "npe_info": {
+                    "backend": model.backend,
+                    "fit_s": fit_s,
+                    "rust_summary": model.summary,
+                    "input": "summ_oof",
+                },
+                "n_sim": n,
+                "split": {"train": int(n_ok), "val": 0},
+                "cv_es": None,
+                "model_selection": "rust_auto_val_nll_em",
+            }
+            return payload, n
 
         t_loc = theta.mean(axis=0)
         t_sd = theta.std(axis=0) + 1e-12
@@ -869,9 +1003,8 @@ class CascadeRepeatedSolver:
         # scale each summary by its residual spread so distances are in posterior-sd units
         resid_sd = np.std(summ_raw[va] - targets[va], axis=0) + 1e-6
         summ = summ_raw / resid_sd
-        d_t = theta.shape[1]
         trees = {"m": (cKDTree(summ[:, :d_t]), np.arange(d_t)), "m2": (cKDTree(summ), np.arange(2 * d_t))}
-        payload: dict[str, Any] = {
+        payload = {
             "fmap": fmap,
             "coef": coef,
             "resid_sd": resid_sd,
@@ -883,6 +1016,7 @@ class CascadeRepeatedSolver:
             "mean_unit": resid_sd[:d_t] * t_sd,
             "cols": "m2",
             "mode": "bank",
+            "backend": "numpy:bank",
             "n_sim": n,
             "split": {"train": int(tr.size), "val": int(n_val)},
         }
@@ -951,14 +1085,17 @@ class CascadeRepeatedSolver:
         winner = min((k for k, v in scores.items() if v is not None), key=lambda k: scores[k])  # type: ignore[arg-type,return-value]
         if winner == "npe":
             payload["mode"] = "npe"
+            payload["backend"] = npe_info["backend"]
         elif winner.startswith("blend_"):
             payload["mode"] = "blend"
             payload["blend"] = float(winner.split("_", 1)[1])
+            payload["backend"] = npe_info["backend"]
         else:
             # the bank won: release the native handle now instead of carrying it in the artifact
             if isinstance(npe, _RustSbiModel):
                 npe.free()
             payload["npe"] = None
+            payload["backend"] = "numpy:bank"
         payload["cv_es"] = scores
         payload["model_selection"] = "held-out energy score"
         return payload, n
@@ -978,35 +1115,44 @@ class CascadeRepeatedSolver:
         if n_out < 1:
             raise ValueError(f"infer_budget must be >= 1, got {infer_budget}")
         p = artifact.payload
-        y1 = np.asarray(y_obs, dtype=np.float64)
-        s_obs = (p["fmap"](y1) @ p["coef"])[0] / p["resid_sd"]
-        if p["mode"] in ("npe", "blend"):
-            # neural share alpha of the draws; a blend fills the rest from the bank posterior
-            alpha = 1.0 if p["mode"] == "npe" else float(p["blend"])
-            n_npe = round(alpha * n_out)
-            n_bank = n_out - n_npe
-            parts_x: list[np.ndarray] = []
-            parts_w: list[np.ndarray] = []
-            if n_npe > 0:
-                xin = np.concatenate([p["fmap"].standardize(y1)[0], s_obs])
-                th = _neural_draws(p, family, xin, n_npe, rng)[0]
-                parts_x.append(th)
-                parts_w.append(np.full(th.shape[0], (alpha if n_bank > 0 else 1.0) / th.shape[0]))
-            if n_bank > 0:
-                k = int(max(1, min(p["k"], p["theta"].shape[0] - 1)))
-                adj_b, raw_b, w_b = _local_posterior(p, s_obs, k, p["adjust"], p["cols"], max_draws=n_bank)
-                if p["adjust"] != "none":
-                    adj_b = _support_guard(family, adj_b, raw_b)
-                parts_x.append(adj_b)
-                parts_w.append(w_b * ((1.0 - alpha) if n_npe > 0 else 1.0))
-            adj = np.vstack(parts_x)
-            w = np.concatenate(parts_w)
-            w = w / w.sum()
+        y1 = np.asarray(y_obs, dtype=np.float64).reshape(-1)
+        input_mode = p.get("input_mode")
+        if input_mode == "raw_y" and p["mode"] == "npe":
+            adj = _neural_draws(p, family, y1, n_out, rng)[0]
+            w = np.full(adj.shape[0], 1.0 / adj.shape[0])
+        elif input_mode == "summ_only" and p["mode"] == "npe":
+            s_obs = (p["fmap"](y1) @ p["coef"])[0] / p["resid_sd"]
+            adj = _neural_draws(p, family, s_obs, n_out, rng)[0]
+            w = np.full(adj.shape[0], 1.0 / adj.shape[0])
         else:
-            k = int(max(1, min(p["k"], p["theta"].shape[0] - 1)))
-            adj, raw, w = _local_posterior(p, s_obs, k, p["adjust"], p["cols"], max_draws=n_out)
-            if p["adjust"] != "none":
-                adj = _support_guard(family, adj, raw)
+            s_obs = (p["fmap"](y1) @ p["coef"])[0] / p["resid_sd"]
+            if p["mode"] in ("npe", "blend"):
+                # neural share alpha of the draws; a blend fills the rest from the bank posterior
+                alpha = 1.0 if p["mode"] == "npe" else float(p["blend"])
+                n_npe = round(alpha * n_out)
+                n_bank = n_out - n_npe
+                parts_x: list[np.ndarray] = []
+                parts_w: list[np.ndarray] = []
+                if n_npe > 0:
+                    xin = np.concatenate([p["fmap"].standardize(y1)[0], s_obs])
+                    th = _neural_draws(p, family, xin, n_npe, rng)[0]
+                    parts_x.append(th)
+                    parts_w.append(np.full(th.shape[0], (alpha if n_bank > 0 else 1.0) / th.shape[0]))
+                if n_bank > 0:
+                    k = int(max(1, min(p["k"], p["theta"].shape[0] - 1)))
+                    adj_b, raw_b, w_b = _local_posterior(p, s_obs, k, p["adjust"], p["cols"], max_draws=n_bank)
+                    if p["adjust"] != "none":
+                        adj_b = _support_guard(family, adj_b, raw_b)
+                    parts_x.append(adj_b)
+                    parts_w.append(w_b * ((1.0 - alpha) if n_npe > 0 else 1.0))
+                adj = np.vstack(parts_x)
+                w = np.concatenate(parts_w)
+                w = w / w.sum()
+            else:
+                k = int(max(1, min(p["k"], p["theta"].shape[0] - 1)))
+                adj, raw, w = _local_posterior(p, s_obs, k, p["adjust"], p["cols"], max_draws=n_out)
+                if p["adjust"] != "none":
+                    adj = _support_guard(family, adj, raw)
         if oracle is None:
             return RepeatedInferenceOutput(draws=adj, log_weights=np.log(w), log_q_fn=None)
 

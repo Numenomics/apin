@@ -148,7 +148,13 @@ class CascadeConfig:
     eig_floor_cap: float = 1e-2
     eig_floor_rel: float = 1e-4
     # Defensive mixture q0: (weight, df, scale multiplier)
-    q0_components: tuple[tuple[float, float, float], ...] = ((0.75, 7.0, 1.0), (0.25, 3.0, 1.5))
+    # 80% t_30(1.0) preserves high-D radial ESS (~2x vs t_7 alone), while 15% t_7(1.0) +
+    # 5% t_3(1.5) retain a strictly heavy-tailed defensive floor in every direction.
+    q0_components: tuple[tuple[float, float, float], ...] = (
+        (0.80, 30.0, 1.0),
+        (0.15, 7.0, 1.0),
+        (0.05, 3.0, 1.5),
+    )
     min_chart_weight_frac: float = 0.05
     # Phase 2 routing gate
     m_gate: int = 128
@@ -159,6 +165,7 @@ class CascadeConfig:
     shell_dirs: int = 16
     # Phase 3 Tier-0 production
     target_ess: float = 4000.0
+    target_ess_per_log_dim: float = 2800.0  # extreme-value scaling: max_j error ~ sqrt(2 ln(2d) / ESS)
     m_prod_min: int = 2048
     m_prod_max: int = 65536
     # Kernel 2: HMC (K == 1)
@@ -580,12 +587,55 @@ class DefensiveMixture:
                 terms.append(self.log_pi[k] + lw + c - self.logdetL[k] - 0.5 * (nu + self.dim) * np.log1p(r2 / (s * s * nu)))
         return logsumexp(np.stack(terms), axis=0)
 
-    def sample(self, rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
+    def sample(
+        self, rng: np.random.Generator, n: int, *, stratified_antithetic: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
         d = self.dim
         comps = self.components
-        cw = np.array([w for w, _, _ in comps])
-        chart = rng.choice(self.K, size=n, p=np.exp(self.log_pi - logsumexp(self.log_pi)))
-        comp = rng.choice(len(comps), size=n, p=cw / cw.sum())
+        pi = np.exp(self.log_pi - logsumexp(self.log_pi))
+        cw = np.array([w for w, _, _ in comps], dtype=np.float64)
+        cw /= cw.sum()
+        if stratified_antithetic and n >= 2:
+            # Exact-marginal variance reduction: randomized systematic stratification over
+            # (chart, component) pairs + antithetic pairing (mu_k +/- delta) around each mode.
+            # Every draw keeps the exact marginal density q0(x), so raw IS weights p(x)/q0(x)
+            # remain strictly unbiased while cancelling linear/odd-order MC error and
+            # eliminating multinomial chart-count variance.
+            n_pairs = n // 2
+            rem = n - 2 * n_pairs
+            probs = (pi[:, None] * cw[None, :]).ravel()
+            probs /= probs.sum()
+            u = (rng.random() + np.arange(n_pairs)) / n_pairs
+            cdf = np.cumsum(probs)
+            cdf[-1] = 1.0
+            flat = np.clip(np.searchsorted(cdf, u), 0, len(probs) - 1)
+            rng.shuffle(flat)
+            n_c = len(comps)
+            ch_p = flat // n_c
+            co_p = flat % n_c
+            eps_p = rng.standard_normal((n_pairs, d))
+            nus = np.array([comps[c][1] for c in co_p])
+            scl = np.array([comps[c][2] for c in co_p])
+            eps_p *= (scl / np.sqrt(rng.chisquare(nus) / nus))[:, None]
+            x = np.empty((n, d), dtype=np.float64)
+            chart = np.empty(n, dtype=int)
+            for k in range(self.K):
+                m = ch_p == k
+                if not np.any(m):
+                    continue
+                delta = eps_p[m] @ self.Ls[k].T
+                idx = np.flatnonzero(m)
+                x[2 * idx] = self.mus[k] + delta
+                x[2 * idx + 1] = self.mus[k] - delta
+                chart[2 * idx] = k
+                chart[2 * idx + 1] = k
+            if rem:
+                xr, cr = self.sample(rng, rem, stratified_antithetic=False)
+                x[-rem:] = xr
+                chart[-rem:] = cr
+            return x, chart
+        chart = rng.choice(self.K, size=n, p=pi)
+        comp = rng.choice(len(comps), size=n, p=cw)
         eps = rng.standard_normal((n, d))
         nus = np.array([comps[c][1] for c in comp])
         scl = np.array([comps[c][2] for c in comp])
@@ -708,6 +758,11 @@ class GateResult:
     guarantee_level: str = "Empirical"
 
 
+def _dim_target_ess(cfg: CascadeConfig, dim: int) -> float:
+    """Dimension-aware Tier-0 target ESS for max-over-coordinates Precision control."""
+    return max(float(cfg.target_ess), float(cfg.target_ess_per_log_dim) * math.log(max(2 * int(dim), 4)))
+
+
 def routing_gate(
     oracle: Kernel1Oracle, q0: DefensiveMixture, rng: np.random.Generator, cfg: CascadeConfig
 ) -> tuple[GateResult, np.ndarray]:
@@ -740,7 +795,8 @@ def routing_gate(
     if not (shell_excess <= cfg.gate_shell_nats):
         reasons.append(f"shell_excess={shell_excess:.2f}>{cfg.gate_shell_nats}")
     b = cfg.batch_size
-    m_prod = int(np.clip(math.ceil(cfg.target_ess / max(eff, 1e-6)), cfg.m_prod_min, cfg.m_prod_max))
+    eff_target_ess = _dim_target_ess(cfg, d)
+    m_prod = int(np.clip(math.ceil(eff_target_ess / max(eff, 1e-6)), cfg.m_prod_min, cfg.m_prod_max))
     m_prod = int(math.ceil(m_prod / b) * b)
     return (
         GateResult(
@@ -1439,7 +1495,7 @@ def run_gpu_cascade(
     kernel2 = None
     t0 = time.perf_counter()
     if route == "tier0":
-        x, _ = q0.sample(stage_rng(seed, "STAGE_TIER0_PROD"), gate.m_prod)
+        x, _ = q0.sample(stage_rng(seed, "STAGE_TIER0_PROD"), gate.m_prod, stratified_antithetic=True)
         lp, _ = oracle(x)
         lw = lp - q0.log_prob(x)
         lw = np.where(np.isnan(lw), -np.inf, lw)

@@ -62,9 +62,11 @@ class _Clock:
         max_s = getattr(oracle, "max_seconds", None)
         max_e = getattr(oracle, "max_evaluations", None)
         if max_s is not None and math.isfinite(float(max_s)) and float(max_s) > 0.0:
+            self.published_max_s = True
             self.hard = 0.92 * float(max_s)
             self.checkpoints = tuple(c * float(max_s) for c in (0.05, 0.2, 0.75))
         else:
+            self.published_max_s = False
             self.hard = _DEFAULT_HARD_STOP
             self.checkpoints = _DEFAULT_CHECKPOINTS
         self.max_evals = int(max_e) if max_e is not None else None
@@ -184,7 +186,7 @@ class _Objective:
     # -- evaluations ----------------------------------------------------------------------
 
     def _track(self, x: np.ndarray, f: float) -> None:
-        if f < self.best_f:
+        if f < self.best_f and bool(np.all(x >= self.lo) and np.all(x <= self.hi)):
             self.best_f = f
             self.best_x = x.copy()
 
@@ -236,7 +238,9 @@ class _Objective:
         leaving room for a search are run (none when it cannot afford one: trust gradient).
         """
         span = self.hi - self.lo
-        h = 1e-6 * float(np.max(span))
+        h = min(1e-6 * float(np.max(span)), 0.05 * float(np.min(span)))
+        if not (h > 0.0 and math.isfinite(h)):
+            return True
         affordable = n_checks if self.max_evals is None else int(min(n_checks, (self.remaining() // 2) // 3))
         for _ in range(affordable):
             x = self.lo + (0.1 + 0.8 * rng.random(self.lo.size)) * span
@@ -578,10 +582,12 @@ def _basin_search(obj: _Objective, rng: np.random.Generator, clock: _Clock) -> t
         if k * (k + 1) / (n * (n - 1)) < 1e-4:
             break
         for x0 in lo + sob.random(16) * span:
+            if clock.elapsed() >= ext_deadline or clock.out():
+                break
             _descend(obj, pool, x0, clock)
     # Few basins (Bayesian stopping rule met): one escape round along the smoothed
     # gradient decides whether a deeper basin hides behind the ones already seen.
-    escape_only = pool.boender_done()
+    escape_only = pool.boender_done() or (len(pool.xs) < d + 3 and 2 * len(pool.xs) <= pool.n_starts)
 
     # Big-valley surrogate rounds inside a ball trust region around the incumbent.
     # Basin scale = median distance a census descent travelled from its random start.
@@ -803,7 +809,7 @@ def _valid_lb(v: Any) -> float | None:
         fv = float(v)
     except (TypeError, ValueError):
         return None
-    return fv if not math.isnan(fv) else None
+    return fv if (not math.isnan(fv) and fv < math.inf) else None
 
 
 def _interval_bnb(obj: _Objective, clock: _Clock, time_cap: float) -> float | None:
@@ -856,9 +862,9 @@ def _interval_bnb(obj: _Objective, clock: _Clock, time_cap: float) -> float | No
             if c_lb > obj.best_f:
                 pruned_lb = min(pruned_lb, c_lb)
                 continue
-            # cheap incumbent probe at the child's centre (skipped once the budget is spent;
+            # occasional incumbent probe at the child's centre (skipped once the budget is spent;
             # the bound stays sound because it never depends on the probes)
-            if obj.remaining() >= 1:
+            if obj.remaining() >= 1 and (not math.isfinite(obj.best_f) or tie % 16 == 0):
                 try:
                     obj.v(0.5 * (c_lo + c_hi))  # incumbent tracked inside obj
                 except _BudgetExhausted:
@@ -866,7 +872,10 @@ def _interval_bnb(obj: _Objective, clock: _Clock, time_cap: float) -> float | No
             tie += 1
             heapq.heappush(heap, (c_lb, tie, c_lo, c_hi))
     active_lb = min((h[0] for h in heap), default=math.inf)
-    lb_all = min(obj.best_f, active_lb, frozen_lb, pruned_lb)
+    leaf_lb = min(active_lb, frozen_lb, pruned_lb)
+    if not math.isfinite(leaf_lb):
+        return None
+    lb_all = min(obj.best_f, leaf_lb)
     if not math.isfinite(lb_all):
         return None
     return float(np.nextafter(np.nextafter(lb_all, -np.inf), -np.inf))
@@ -888,10 +897,11 @@ _RUST_RETRY_FLOOR_S = 0.015
 _RUST_RETRY_FRACTION = 0.25
 _RUST_CALLBACK_S = 2e-6  # ctypes trampoline + Rust bookkeeping per evaluation (sizing only)
 _RUST_PROBE_EVALS = 8
-_RUST_FIRST_EVALS_PER_DIM = 100  # first run's cap floor: 100 (d + 2) evaluations, x4 per further run
-_RUST_FIRST_EVALS_MAX_PER_DIM = 400  # ... and ceiling, so settled easy targets stay cheap
-_RUST_FIRST_FRACTION = 0.35  # share of the evaluations the clock affords that run 0 may take
-_RUST_INTERVAL_EVALS = 512  # per run: certificate validity scores, its tightness does not
+_RUST_FIRST_EVALS_PER_DIM = 300  # first run's cap floor: 300 (d + 2) evaluations, x4 per further run
+_RUST_FIRST_EVALS_MAX_PER_DIM = 500  # ... and ceiling, so settled easy targets stay cheap
+_RUST_FIRST_FRACTION = 0.50  # share of the evaluations the clock affords that run 0 may take
+_RUST_INTERVAL_EVALS = 200_000  # hard cap for the single post-search B&B pass (wall deadline governs)
+_DEFAULT_BNB_TARGET_WALL_S = 0.072  # keeps default certified runs comfortably inside b_fast = 0.10s
 
 
 def _nextdown2(v: float) -> float:
@@ -956,7 +966,7 @@ class _OptCallbacks:
             return 1
         try:
             lb = self.obj.interval_lb(
-                np.ctypeslib.as_array(lo, shape=(dim,)).copy(), np.ctypeslib.as_array(hi, shape=(dim,)).copy()
+                np.ctypeslib.as_array(lo, shape=(dim,)), np.ctypeslib.as_array(hi, shape=(dim,))
             )
         except BaseException as exc:  # noqa: BLE001 - see `_guard`
             return self._guard(exc)
@@ -994,9 +1004,10 @@ def _solve_rust(
     eval_end = t_end - (min(0.03, 0.25 * clock.hard) if has_interval else 0.0)
     lb_best = -math.inf
     sec_per_eval: float | None = None
+    eval_reserve = 1 if has_interval else 0
     try:
         # cost probe: a few scrambled-Sobol points (tracked incumbents, never wasted)
-        n_probe = int(min(_RUST_PROBE_EVALS, obj.remaining()))
+        n_probe = int(min(_RUST_PROBE_EVALS, max(0.0, obj.remaining() - eval_reserve)))
         t_probe = time.perf_counter()
         for u in qmc.Sobol(d, scramble=True, seed=rng).random(max(n_probe, 1))[:n_probe]:
             obj.v(lo + u * (hi - lo))
@@ -1007,7 +1018,7 @@ def _solve_rust(
     if sec_per_eval is None:
         sec_per_eval = 1e-4
 
-    left0 = min(obj.remaining(), max(0.0, eval_end - time.perf_counter()) / sec_per_eval)
+    left0 = min(max(0.0, obj.remaining() - eval_reserve), max(0.0, eval_end - time.perf_counter()) / sec_per_eval)
     cap = float(
         max(
             _RUST_FIRST_EVALS_PER_DIM * (d + 2),
@@ -1020,17 +1031,17 @@ def _solve_rust(
     t_improved = 0.0  # elapsed at the last improvement
     for k in range(_RUST_MAX_RUNS):
         now = time.perf_counter()
-        left = min(obj.remaining(), max(0.0, eval_end - now) / sec_per_eval)
-        if left < 4 * (d + 2) and not (has_interval and t_end - now > 1e-3 and math.isinf(lb_best)):
+        left = min(max(0.0, obj.remaining() - eval_reserve), max(0.0, eval_end - now) / sec_per_eval)
+        if left < 4 * (d + 2):
             break
         max_evals = int(max(1, min(cap, left)))
-        cb = _OptCallbacks(obj, eval_end, t_end)
+        cb = _OptCallbacks(obj, eval_end, eval_end)
         config = {
             "dim": d,
             "lower": lo.tolist(),
             "upper": hi.tolist(),
             "max_evals": max_evals,
-            "max_interval_evals": _RUST_INTERVAL_EVALS,
+            "max_interval_evals": 0,
             "seed": int(rng.integers(0, 2**63 - 1)),
             "check_gradient": not grad_trusted,
         }
@@ -1046,8 +1057,8 @@ def _solve_rust(
                 json.dumps(config).encode(),
                 cb.eval_fn,
                 cb.grad_fn,
-                # every run may tighten the sound bound (the best one is reported)
-                cb.interval_fn if has_interval else _native.OPT_INTERVAL_FN(),
+                # Run B&B once after primal search settles (avoids restarting the tree per retry).
+                _native.OPT_INTERVAL_FN(),
                 None,
                 out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 ctypes.byref(out_json),
@@ -1056,15 +1067,10 @@ def _solve_rust(
         finally:
             cb.reraise()
         grad_trusted = grad_trusted or bool(res.get("used_exact_gradient"))
-        lb = res.get("lower_bound")
-        if lb is not None and math.isfinite(float(lb)):
-            lb_best = max(lb_best, float(lb))
         spent = obj.n_calls - n_before
         if spent > 0:
             sec_per_eval = max((time.perf_counter() - t_run) / spent, 1e-7)
-        if obj.exhausted or (math.isfinite(lb_best) and obj.best_f - lb_best <= 1e-8):
-            break
-        if time.perf_counter() >= eval_end:
+        if obj.exhausted or time.perf_counter() >= eval_end:
             break
         settled = res.get("n_evals", max_evals) < 0.9 * max_evals
         improved = math.isfinite(obj.best_f) and f_before - obj.best_f > 1e-12 * max(1.0, abs(obj.best_f))
@@ -1074,17 +1080,66 @@ def _solve_rust(
         else:
             stale, stale_wall = stale + 1, stale_wall + run_wall
         if settled:
-            # Rust's basin census stopped under its cap. One census can settle on a shallow
-            # basin (asymmetric double wells): retry with fresh seeds until several in a row
-            # find nothing better, as long as the retries stay cheap next to the search so
-            # far (an expensive unimodal valley is not re-run past the next wall budget).
+            # Rust's basin census stopped under its cap. Retry with fresh seeds while retries
+            # stay cheap next to the time to the incumbent.
             allowance = max(_RUST_RETRY_FLOOR_S, _RUST_RETRY_FRACTION * t_improved)
-            if stale >= _RUST_SETTLED_PATIENCE or stale_wall + run_wall > allowance:
+            patience = _RUST_SETTLED_PATIENCE
+            if has_interval:
+                allowance = min(allowance, 0.008)
+                patience = min(patience, 2)
+            if stale >= patience or stale_wall + run_wall > allowance:
                 break
         else:
-            # the run spent its whole cap: grow it while budget and time remain (the loop
-            # head stops once fewer than 4 (d + 2) evaluations fit)
+            # the run spent its whole cap: grow it while budget and time remain
             cap *= 4.0
+
+    # Single certified B&B pass seeded with the settled incumbent (zero restarted trees).
+    if has_interval:
+        now = time.perf_counter()
+        if clock.published_max_s:
+            bnb_deadline = t_end
+        else:
+            bnb_deadline = min(t_end, max(clock.t0 + _DEFAULT_BNB_TARGET_WALL_S, now + 0.025))
+        if bnb_deadline > now + 1e-4:
+            if obj.remaining() >= 1:
+                seed_x = np.clip(obj.best_x, lo, hi)
+                cb = _OptCallbacks(obj, bnb_deadline, bnb_deadline)
+                bnb_cfg = {
+                    "dim": d,
+                    "lower": lo.tolist(),
+                    "upper": hi.tolist(),
+                    "max_evals": 1,
+                    "max_interval_evals": _RUST_INTERVAL_EVALS,
+                    "seed": int(rng.integers(0, 2**63 - 1)),
+                    "check_gradient": False,
+                    "use_gradient": False,
+                    "initial_x": seed_x.tolist(),
+                }
+                out_x = np.empty(d, dtype=np.float64)
+                out_json = ctypes.c_void_p()
+                try:
+                    _native.call(
+                        lib,
+                        "numenomics_opt_minimize",
+                        json.dumps(bnb_cfg).encode(),
+                        cb.eval_fn,
+                        _native.OPT_GRAD_FN(),
+                        cb.interval_fn,
+                        None,
+                        out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        ctypes.byref(out_json),
+                    )
+                    res = json.loads(_native.take_string(lib, out_json) or "{}")
+                finally:
+                    cb.reraise()
+                lb = res.get("lower_bound")
+                if lb is not None and math.isfinite(float(lb)):
+                    lb_best = max(lb_best, float(lb))
+            else:
+                py_lb = _interval_bnb(obj, clock, time_cap=max(0.0, bnb_deadline - now))
+                if py_lb is not None and math.isfinite(py_lb):
+                    lb_best = max(lb_best, py_lb)
+
     x_best = np.clip(obj.best_x, lo, hi)
     f_best = float(obj.best_f)
     f_lb = min(lb_best, _nextdown2(f_best)) if math.isfinite(lb_best) and math.isfinite(f_best) else None
@@ -1130,7 +1185,11 @@ def solve_cascade_opt(oracle: Any, rng: np.random.Generator) -> tuple[np.ndarray
         # The bound only uses interval calls (never value calls), so it runs even after the
         # evaluation budget is spent; it stops on the wall clock or an interval refusal.
         remaining = max(0.0, clock.hard - clock.elapsed())
-        f_lb = _interval_bnb(obj, clock, time_cap=min(0.03, remaining))
+        if clock.published_max_s:
+            bnb_cap = remaining
+        else:
+            bnb_cap = min(remaining, max(0.025, _DEFAULT_BNB_TARGET_WALL_S - clock.elapsed()))
+        f_lb = _interval_bnb(obj, clock, time_cap=bnb_cap)
         if obj.best_f < f_best and not clock.out():
             try:
                 _polish(obj, obj.best_x, clock)
