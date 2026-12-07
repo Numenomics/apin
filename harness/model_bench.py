@@ -2860,12 +2860,16 @@ def _evaluate_submission_on_sealed_panel(
 
         submissions: list[RunSubmission] = []
         gate_failures: list[str] = []
+        deadline_truncated = False
+        has_definitive_failure = False
 
         for c_idx, (pcase, tr) in enumerate(panel_with_transforms):
             for rep in range(n_replicates):
+                shortened_by_deadline = False
                 if deadline_monotonic is not None:
                     rem_s = deadline_monotonic - time.monotonic()
                     if rem_s <= 0.05:
+                        deadline_truncated = True
                         gate_failures.append(f"{split}:{pcase.case_id}[rep={rep}]: timeout")
                         submissions.append(
                             RunSubmission(
@@ -2878,6 +2882,7 @@ def _evaluate_submission_on_sealed_panel(
                             )
                         )
                         continue
+                    shortened_by_deadline = rem_s < timeout_per_case_s
                     eff_timeout_s = min(timeout_per_case_s, rem_s)
                 else:
                     eff_timeout_s = timeout_per_case_s
@@ -2897,6 +2902,10 @@ def _evaluate_submission_on_sealed_panel(
                     allow_insecure_local_smoke=allow_insecure_local_smoke,
                 )
                 if status != "ok" or u_draws is None:
+                    if status == "timeout" and shortened_by_deadline:
+                        deadline_truncated = True
+                    else:
+                        has_definitive_failure = True
                     gate_failures.append(f"{split}:{pcase.case_id}[rep={rep}]: {status}")
                     submissions.append(
                         RunSubmission(
@@ -2933,6 +2942,7 @@ def _evaluate_submission_on_sealed_panel(
         exp_score = float(report.weighted_avg_by_rung.get(("candidate", "Exploratory")) or 0.0)
         for ev in report.evaluated_runs:
             if ev.status == "invalid":
+                has_definitive_failure = True
                 gate_failures.append(
                     f"{split}:{ev.case_id}[rep={ev.run_id}]: invalid ({ev.error or 'invalid output'})"
                 )
@@ -3073,6 +3083,7 @@ def _evaluate_submission_on_sealed_panel(
             "per_case": per_case_list,
             "eval_digest": eval_digest,
             "gate_failures": gate_failures,
+            "deadline_truncated": bool(deadline_truncated and not has_definitive_failure),
         }
 
 
@@ -3659,7 +3670,7 @@ def run_offline_campaign(
                             release_id=release_id,
                             split="public",
                             n_replicates=n_holdout_replicates,
-                            timeout_per_case_s=min(15.0, remaining_s),
+                            timeout_per_case_s=15.0,
                             deadline_monotonic=campaign_deadline,
                             panel_with_transforms=public_panel,
                             use_unshare_net=use_unshare_net,
@@ -3680,17 +3691,7 @@ def run_offline_campaign(
                                 best_public_eval_raw = turn_pub_eval
                                 best_iterations = max(best_iterations, t_iters)
                         else:
-                            eval_truncated_by_deadline = (
-                                time.monotonic() >= campaign_deadline - 0.1
-                                or (
-                                    remaining_s < 15.0
-                                    and any(
-                                        ": timeout" in g
-                                        for g in turn_pub_eval.get("gate_failures", ())
-                                    )
-                                )
-                            )
-                            if eval_truncated_by_deadline:
+                            if turn_pub_eval.get("deadline_truncated"):
                                 turn_last_eval_sha = None
                                 turn_last_eval_score = None
                             else:

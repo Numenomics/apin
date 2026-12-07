@@ -2420,6 +2420,7 @@ def test_sol_r2_s3_missing_manifest_no_regression_recovery_and_s5_eval_cap_befor
             "per_case": [],
             "eval_digest": f"ev-{split_name}-{sha[:8]}",
             "gate_failures": [f"{split_name}:case0[rep=0]: timeout"] if disq_timeout else [],
+            "deadline_truncated": bool(disq_timeout),
         }
 
     cap_improve_agent = (
@@ -2534,6 +2535,49 @@ def test_sol_r2_s3_missing_manifest_no_regression_recovery_and_s5_eval_cap_befor
     assert res_trunc["campaign"]["artifact_sha256"] == better_sha
     assert heldout_shas == [better_sha]
 
+    # Sol Round 5 S1: Definitive disqualification near wall_cap (deadline_truncated=False)
+    # MUST NOT get retried on final public scoring; restores Turn 1 snapshot instead.
+    heldout_shas.clear()
+    disq_clock = [1000.0]
+
+    def _stub_pub_definitive_disq_near_cap(*args: object, **kwargs: object) -> dict:
+        sub_b = kwargs["submission_bytes"]
+        assert isinstance(sub_b, (bytes, bytearray))
+        sha = hashlib.sha256(sub_b).hexdigest()
+        if kwargs.get("deadline_monotonic") is not None and sha == better_sha:
+            # Clock reaches wall cap just as a definitive invalid failure finishes
+            disq_clock[0] = 1010.05
+            payload = _fake_eval_payload("public", bytes(sub_b), disq_timeout=False)
+            payload["eligibility"] = "disqualified"
+            payload["normalized_utility"] = None
+            payload["failure_mode"] = "invalid"
+            payload["gate_failures"] = ["public:case0[rep=0]: invalid (draws contains non-finite values)"]
+            return payload
+        return _fake_eval_payload("public", bytes(sub_b))
+
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_public", _stub_pub_definitive_disq_near_cap)
+    monkeypatch.setattr(mb.time, "monotonic", lambda: disq_clock[0])
+    res_def_disq = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-r5-s1-defdisq",
+        model="r5-s1-model",
+        agent_cmd=[sys.executable, "-c", trunc_agent],
+        eval_cap=10,
+        max_continuation_turns=2,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=10.0,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_def_disq["meta"]["best_snapshot_used"] is True
+    assert res_def_disq["campaign"]["artifact_sha256"] == weak_sha
+    assert heldout_shas == [weak_sha]
+    monkeypatch.undo()
+    monkeypatch.setattr(mb, "_build_public_panel_cases", _stub_build_pub)
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_holdout", _stub_holdout_eval)
+
     # Sol Round 4 S8: zero-exit malformed manifest right as wall_cap expires MUST NOT recover Turn 1 snapshot
     bad_manifest_at_wall_cap = (
         "import json, os\n"
@@ -2610,8 +2654,25 @@ def test_sol_r3_s2_nan_invalid_s4_funnel_diag_and_s5_neg_inf_log_weights(tmp_pat
     )
     assert res_nan["eligibility"] == "disqualified"
     assert res_nan["normalized_utility"] is None
+    assert res_nan["deadline_truncated"] is False
     assert any("invalid" in g for g in res_nan["gate_failures"])
     assert res_nan["per_case"][0]["failure_diagnosis"] == "nan_or_inf"
+
+    # Real evaluator deadline_truncated flag: skipped due to expired deadline -> True
+    res_expired = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=nan_sub,
+        release_id="r-r5-s1-expired",
+        split="public",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        deadline_monotonic=0.0,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_expired["eligibility"] == "disqualified"
+    assert res_expired["deadline_truncated"] is True
 
     # S4: Strongly biased funnel draws (missing neck) must diagnose funnel_neck_bias, not slow_mixing
     biased_funnel_sub = (
