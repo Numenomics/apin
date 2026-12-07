@@ -42,6 +42,8 @@ is below the conformal resolution `1 / (n_clean + 1)`).
 
 from __future__ import annotations
 
+import ctypes
+import json
 import math
 from typing import Any
 
@@ -52,8 +54,9 @@ from scipy.stats import chi2
 
 from apin_eval.audit import BayesAFLAuditor, MeteredAuditOracle, UnlabeledAuditInput
 from apin_eval.contenders.bayessort import estimate_pareto_k
+from contenders_cascade import _native
 
-__all__ = ["CascadeAuditor", "PROBE_NAMES"]
+__all__ = ["PROBE_NAMES", "CascadeAuditor"]
 
 PROBE_NAMES: tuple[str, ...] = ("weight_health", "near_duplicates", "ksd", "stein_moments", "basin_mass")
 # Natural-unit floors for the clean-null spread of each probe (probes that are exactly
@@ -130,10 +133,10 @@ def _probe_weight_health(n: int, log_weights: np.ndarray | None, w: np.ndarray) 
     return float(math.log10(1.0 / max(ess_frac, 1e-300)) + 4.0 * max(0.0, k_hat - 0.5))
 
 
-def _probe_near_duplicates(z: np.ndarray) -> float:
+def _probe_near_duplicates(z: np.ndarray, dist: np.ndarray | None = None) -> float:
     """-log10 Poisson tail of distinct-but-close pairs, plus a capped exact-repeat term."""
     n, d = z.shape
-    dist = pdist(z)
+    dist = pdist(z) if dist is None else dist
     distinct = dist[dist > 0.0]
     n_exact_pairs = dist.size - distinct.size
     evidence = 0.0
@@ -150,25 +153,36 @@ def _probe_near_duplicates(z: np.ndarray) -> float:
             log_p = -lam + c_eps * (1.0 + math.log(lam) - math.log(c_eps))
             evidence = max(0.0, -log_p / math.log(10.0))
     # exact repeats: fraction of states that are copies (resampling/rejection make some)
-    n_unique = np.unique(z, axis=0).shape[0]
+    # no zero pair distance means no exact repeats: skip the row sort
+    n_unique = n if n_exact_pairs == 0 else np.unique(z, axis=0).shape[0]
     repeat = math.log10(n / max(n_unique, 1))
     return float(min(evidence, 50.0) + 2.0 * repeat + 0.0 * n_exact_pairs)
 
 
-def _stein_kernel(z: np.ndarray, s: np.ndarray, c: float) -> np.ndarray:
+def _stein_parts(z: np.ndarray, s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Bandwidth-free pieces of the Langevin-Stein kernel: ``(r2, s.s', (s_i - s_j).(z_i - z_j))``.
+
+    Computed once per candidate and shared by every IMQ bandwidth; the cross term uses
+    BLAS products instead of an ``(n, n, d)`` difference tensor."""
+    zz = np.sum(z * z, axis=1)
+    zzt = z @ z.T
+    r2 = np.maximum(zz[:, None] + zz[None, :] - 2.0 * zzt, 0.0)
+    np.fill_diagonal(r2, 0.0)
+    sz = np.sum(s * z, axis=1)
+    sz_cross = s @ z.T  # [i, j] = s_i . z_j
+    s_diff = sz[:, None] + sz[None, :] - sz_cross - sz_cross.T
+    return r2, s @ s.T, s_diff
+
+
+def _stein_kernel(parts: tuple[np.ndarray, np.ndarray, np.ndarray], d: int, c: float) -> np.ndarray:
     """IMQ (c^2 + r^2)^(-1/2) Langevin-Stein kernel matrix."""
-    d = z.shape[1]
-    diff = z[:, None, :] - z[None, :, :]
-    r2 = np.sum(diff * diff, axis=2)
-    b = c * c + r2
-    ib = 1.0 / b
+    r2, s_dot, s_diff = parts
+    ib = 1.0 / (c * c + r2)
     k = np.sqrt(ib)
     k3 = k * ib
     k5 = k3 * ib
-    s_dot = s @ s.T
     # grad_x k = -(x - y) k^3 ; grad_y k = (x - y) k^3
     # s(x).grad_y k + s(y).grad_x k = (s(x) - s(y)).(x - y) k^3
-    s_diff = np.einsum("id,ijd->ij", s, diff) - np.einsum("jd,ijd->ij", s, diff)
     trace = d * k3 - 3.0 * r2 * k5
     return s_dot * k + s_diff * k3 + trace
 
@@ -216,9 +230,11 @@ def _pearson_z(stat: float, boot: np.ndarray) -> float:
     return float(-ndtri(math.exp(lsf))) if lsf > -700 else float(math.sqrt(-2.0 * lsf))
 
 
-def _probe_ksd(z: np.ndarray, s: np.ndarray, w: np.ndarray, rng: np.random.Generator, n_boot: int) -> float:
+def _probe_ksd(
+    z: np.ndarray, s: np.ndarray, w: np.ndarray, rng: np.random.Generator, n_boot: int, dist: np.ndarray | None = None
+) -> float:
     n, d = z.shape
-    same = squareform(pdist(z)) == 0.0  # exact repeats are one state: drop their pairs
+    same = squareform(pdist(z) if dist is None else dist) == 0.0  # exact repeats are one state: drop their pairs
     mask = ~same
     best = -math.inf
     # block multipliers long enough to span the chain's autocorrelation
@@ -227,12 +243,16 @@ def _probe_ksd(z: np.ndarray, s: np.ndarray, w: np.ndarray, rng: np.random.Gener
     block = min(block, max(1, n // 4))
     n_blocks = int(math.ceil(n / block))
     eps = rng.choice([-1.0, 1.0], size=(n_boot, n_blocks))
-    mult = np.repeat(eps, block, axis=1)[:, :n]
+    # The multiplier is constant on each block, so eps' (block-summed W K W) eps equals the
+    # row-wise quadratic form mult' (W K W) mult on an (n_blocks x n_blocks) matrix.
+    starts = np.arange(0, n, block)
+    parts = _stein_parts(z, s)
     for c in (0.5 * math.sqrt(d), math.sqrt(d), 2.0 * math.sqrt(d)):
-        k = _stein_kernel(z, s, c) * mask
+        k = _stein_kernel(parts, d, c) * mask
         wk = w[:, None] * k * w[None, :]
         stat = float(np.sum(wk))
-        boot = np.einsum("bi,ij,bj->b", mult, wk, mult)
+        b_mat = np.add.reduceat(np.add.reduceat(wk, starts, axis=0), starts, axis=1)
+        boot = np.sum((eps @ b_mat) * eps, axis=1)
         best = max(best, _pearson_z(stat, boot))
     return float(best if math.isfinite(best) else 0.0)
 
@@ -433,6 +453,7 @@ class CascadeAuditor(BayesAFLAuditor):
         self.n_scouts_ms = n_scouts
         self._med: np.ndarray | None = None
         self._spread: np.ndarray | None = None
+        self._calibration_json: bytes | None = None  # frozen Rust calibration (native path)
         self.threshold = 0.0
 
     # -- probes ------------------------------------------------------------
@@ -442,19 +463,79 @@ class CascadeAuditor(BayesAFLAuditor):
         oracle: MeteredAuditOracle,
         rng: np.random.Generator,
     ) -> np.ndarray:
+        """Raw 5-probe vector: Rust `numenomics_audit_probes[_batch]_json` when available, else NumPy."""
         x = np.asarray(candidate.draws, dtype=np.float64)
-        n, d = x.shape
+        n = x.shape[0]
         if n == 0 or _invalid_log_weights(n, candidate.log_weights) is not None or not np.all(np.isfinite(x)):
             # no valid sampler emits this: high-severity anomaly, without spending oracle calls
             return _ANOMALY_PROBES.copy()
-        w = _normalized_weights(n, candidate.log_weights)
-        p_weight = _probe_weight_health(n, candidate.log_weights, w)
+        lib = _native.native_lib("audit")
+        if lib is not None:
+            return self._native_probes(lib, x, candidate.log_weights, oracle, rng)
+        return self._python_probes(x, candidate.log_weights, oracle, rng)
+
+    def _native_probes(
+        self,
+        lib: ctypes.CDLL,
+        x: np.ndarray,
+        log_weights: np.ndarray | None,
+        oracle: MeteredAuditOracle,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        n, d = x.shape
+        x = np.ascontiguousarray(x)
+        # exact scores in one metered batch call (as the NumPy path); the census uses the callback
+        _, grads = oracle.log_density_gradient_batch(x)
+        scores = np.ascontiguousarray(np.where(np.isfinite(grads), grads, 0.0), dtype=np.float64).reshape(n, d)
+        lw = None if log_weights is None else np.ascontiguousarray(log_weights, dtype=np.float64).reshape(n)
+        config = {
+            "n_boot": int(self.n_boot),
+            "ascent_steps": int(self.ascent_steps),
+            "n_scouts": int(self.n_scouts_ms),
+            "seed": int(rng.integers(0, 2**63 - 1)),
+        }
+        # batched census (one Python crossing per Rust batch) when the library exports it
+        batched = _native.has_symbol(lib, "numenomics_audit_probes_batch_json")
+        cb: _AuditOracleCallback | _AuditOracleBatchCallback = (
+            _AuditOracleBatchCallback(oracle) if batched else _AuditOracleCallback(oracle)
+        )
+        out = ctypes.c_void_p()
+        try:
+            _native.call(
+                lib,
+                "numenomics_audit_probes_batch_json" if batched else "numenomics_audit_probes_json",
+                _dptr(x),
+                _dptr(scores),
+                None if lw is None else _dptr(lw),
+                n,
+                d,
+                cb.fn,
+                None,
+                json.dumps(config).encode(),
+                ctypes.byref(out),
+            )
+            payload = json.loads(_native.take_string(lib, out))
+        finally:
+            cb.reraise()  # a budget / interrupt raised inside the callback wins over everything
+        return np.array([float(payload[k]) for k in PROBE_NAMES], dtype=np.float64)
+
+    def _python_probes(
+        self,
+        x: np.ndarray,
+        log_weights: np.ndarray | None,
+        oracle: MeteredAuditOracle,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        n, d = x.shape
+        w = _normalized_weights(n, log_weights)
+        p_weight = _probe_weight_health(n, log_weights, w)
         z, w_mat = _whiten(x, w)
-        p_dup = _probe_near_duplicates(z)
+        dist = pdist(z)  # shared by the duplicate and KSD probes
+        p_dup = _probe_near_duplicates(z, dist)
         lps, grads = oracle.log_density_gradient_batch(x)
         grads = np.where(np.isfinite(grads), grads, 0.0)
         s = grads @ np.linalg.inv(w_mat)  # score in z: W^{-T} grad_x  (row form: g W^{-1})
-        p_ksd = _probe_ksd(z, s, w, rng, self.n_boot)
+        p_ksd = _probe_ksd(z, s, w, rng, self.n_boot, dist)
         p_mom = _probe_stein_moments(z, s, w)
         # A weighting concentrated on fewer rows than a covariance needs collapses the
         # weighted whitening; the basin census then takes its scout/merge metric from the
@@ -479,7 +560,20 @@ class CascadeAuditor(BayesAFLAuditor):
         return float(np.max((np.asarray(raw_probes) - self._med) / self._spread))
 
     def fit_calibration(self, clean_probe_matrix: np.ndarray, *, target_fpr: float = 0.01) -> float:
+        """Leave-one-out conformal threshold: Rust `numenomics_audit_calibrate_json` when available."""
         rows = np.atleast_2d(np.asarray(clean_probe_matrix, dtype=np.float64))
+        self._calibration_json = None
+        lib = _native.native_lib("audit")
+        if lib is not None:
+            out = ctypes.c_void_p()
+            _native.call(lib, "numenomics_audit_calibrate_json", _probes_json(rows), float(target_fpr), ctypes.byref(out))
+            text = _native.take_string(lib, out)
+            cal = json.loads(text)
+            self._calibration_json = text.encode()
+            self._med = np.asarray(cal["median"], dtype=np.float64)
+            self._spread = np.asarray(cal["spread"], dtype=np.float64)
+            self.threshold = float(cal["threshold"])
+            return self.threshold
         n = rows.shape[0]
         # leave-one-out clean scores: each clean row scored by a standardizer fitted without it
         loo = np.empty(n)
@@ -507,4 +601,138 @@ class CascadeAuditor(BayesAFLAuditor):
         oracle: MeteredAuditOracle,
         rng: np.random.Generator,
     ) -> float:
-        return self._combine(self.compute_probes(candidate, oracle, rng))
+        probes = self.compute_probes(candidate, oracle, rng)
+        lib = _native.native_lib("audit") if self._calibration_json is not None else None
+        if lib is None:
+            return self._combine(probes)
+        score = ctypes.c_double()
+        flagged = ctypes.c_int()
+        _native.call(
+            lib,
+            "numenomics_audit_score_json",
+            self._calibration_json,
+            _probes_json(probes),
+            ctypes.byref(score),
+            ctypes.byref(flagged),
+        )
+        return float(score.value)
+
+
+def _dptr(a: np.ndarray) -> Any:
+    return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+
+def _probes_json(rows: np.ndarray) -> bytes:
+    """Probe row(s) as JSON arrays (non-finite saturated: strict JSON has no NaN / inf)."""
+    clean = np.nan_to_num(np.asarray(rows, dtype=np.float64), nan=_ANOMALY_PROBE_VALUE, posinf=_ANOMALY_PROBE_VALUE, neginf=0.0)
+    return json.dumps(clean.tolist()).encode()
+
+
+# Exceptions a log-density raises outside its support / domain: the point is undefined (the
+# census skips it), the run goes on.
+_DOMAIN_ERRORS = (ValueError, ArithmeticError)
+_BUDGET_WORDS = ("budget", "exhaust", "evaluation limit", "eval limit", "limit reached")
+
+
+def _is_budget_error(exc: BaseException) -> bool:
+    return any(w in f"{type(exc).__name__} {exc}".lower() for w in _BUDGET_WORDS)
+
+
+class _AuditOracleCallback:
+    """`NumenomicsAuditOracleFn` around `oracle.log_density_gradient`.
+
+    Domain errors and non-finite output return 1 (undefined point). Any other exception,
+    budget exhaustion and `BaseException` (KeyboardInterrupt, SystemExit) is stored, every
+    later call returns 2 at once (Rust cannot be interrupted mid-census), and `reraise`
+    raises it after the native call returns."""
+
+    def __init__(self, oracle: MeteredAuditOracle) -> None:
+        self.oracle = oracle
+        self.error: BaseException | None = None
+        self.fn = _native.AUDIT_ORACLE_FN(self._call)
+
+    def _call(self, theta: Any, dim: int, out_lp: Any, out_grad: Any, _ctx: Any) -> int:
+        if self.error is not None:
+            return 2
+        try:
+            x = np.ctypeslib.as_array(theta, shape=(dim,)).copy()
+            lp, g = self.oracle.log_density_gradient(x)
+            lp = float(lp)
+            g = np.asarray(g, dtype=np.float64).reshape(-1)
+            if g.size != dim or not math.isfinite(lp) or not np.isfinite(g).all():
+                return 1
+            out_lp[0] = lp
+            ctypes.memmove(out_grad, np.ascontiguousarray(g).ctypes.data, dim * 8)
+            return 0
+        except _DOMAIN_ERRORS as exc:
+            if _is_budget_error(exc):
+                self.error = exc
+                return 2
+            return 1
+        except BaseException as exc:  # noqa: BLE001 - re-raised by `reraise` after the native call
+            self.error = exc
+            return 2
+
+    def reraise(self) -> None:
+        if self.error is not None:
+            err, self.error = self.error, None
+            raise err
+
+
+class _AuditOracleBatchCallback(_AuditOracleCallback):
+    """`NumenomicsAuditOracleBatchFn` around `oracle.log_density_gradient_batch`.
+
+    Rows outside the support (non-finite value or gradient) get ``-inf`` / zero gradient and
+    the batch still returns 0. A domain error on the whole batch falls back to one batch call
+    per row, so only the offending rows become ``-inf``. Budget, other exceptions and
+    `BaseException` are stored and return 2, as in the scalar callback."""
+
+    def __init__(self, oracle: MeteredAuditOracle) -> None:
+        self.oracle = oracle
+        self.error = None
+        self.fn = _native.AUDIT_ORACLE_BATCH_FN(self._call_batch)
+
+    def _call_batch(self, thetas: Any, n: int, dim: int, out_lps: Any, out_grads: Any, _ctx: Any) -> int:
+        if self.error is not None:
+            return 2
+        if n == 0:
+            return 0
+        try:
+            x = np.ctypeslib.as_array(thetas, shape=(n, dim)).copy()
+            lps_out = np.ctypeslib.as_array(out_lps, shape=(n,))
+            grads_out = np.ctypeslib.as_array(out_grads, shape=(n, dim))
+            try:
+                lps, gs = self._eval(x)
+            except _DOMAIN_ERRORS as exc:
+                if _is_budget_error(exc):
+                    raise
+                lps, gs = self._eval_rows(x)
+            ok = np.isfinite(lps) & np.isfinite(gs).all(axis=1)
+            lps_out[:] = np.where(ok, lps, -np.inf)
+            grads_out[:] = np.where(ok[:, None], gs, 0.0)
+            return 0
+        except _DOMAIN_ERRORS as exc:
+            # only a budget-worded domain error (or a malformed oracle output) reaches here
+            self.error = exc
+            return 2
+        except BaseException as exc:  # noqa: BLE001 - re-raised by `reraise` after the native call
+            self.error = exc
+            return 2
+
+    def _eval(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        n, dim = x.shape
+        lps, gs = self.oracle.log_density_gradient_batch(x)
+        return np.asarray(lps, dtype=np.float64).reshape(n), np.asarray(gs, dtype=np.float64).reshape(n, dim)
+
+    def _eval_rows(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lps = np.full(x.shape[0], -np.inf)
+        gs = np.zeros_like(x)
+        for i in range(x.shape[0]):
+            try:
+                lp_i, g_i = self._eval(x[i : i + 1])
+            except _DOMAIN_ERRORS as exc:
+                if _is_budget_error(exc):
+                    raise
+                continue
+            lps[i], gs[i] = lp_i[0], g_i[0]
+        return lps, gs

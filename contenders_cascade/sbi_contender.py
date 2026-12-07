@@ -1,52 +1,68 @@
 """Cascade repeated-inference solver for the ``sbi`` and ``amortized`` arenas.
 
-Training (metered, simulator only)
+Zero CUDA, zero PyTorch: the neural posterior runs in Rust (`libnumenomics_ffi.so`, CPU/Rayon)
+through ctypes; everything else is NumPy/SciPy.
+
+Training (metered, simulator only; ``train()`` is the only place anything is fitted)
     1. Draw ``N = train_budget`` prior-predictive pairs ``(theta_s, y_s)``.
     2. Learn summary statistics by ridge regression of ``[theta, theta^2]``
        (prior-standardized) on a fixed feature map of the standardized
-       observation: affine + quadratic terms + random ReLU features.  The
-       ridge strength is picked on a held-out split.  This is the
-       semi-automatic ABC construction: the summaries estimate posterior
-       first and second moments, so sign-symmetric parameters keep their
-       information through ``theta^2``.
-    3. Index all summaries in a k-d tree.  Neighbourhood size ``k`` and the
-       local-linear regression adjustment are chosen by the mean energy
-       score on held-out simulations (scored against their true theta).
+       observation: affine, signed-log1p and quadratic terms + random ReLU
+       features. The ridge strength is picked on a held-out split.
+    3. Index all summaries in a k-d tree.  Neighbourhood size ``k``, the summary
+       set and the local adjustment (linear / mean-shift / none) are chosen by
+       the mean energy score on held-out simulations (scored at their true
+       theta), with ONE batched k-d tree query per summary set.
+    4. Neural posterior on ``[standardized y, learned summaries]``:
+       * Rust ``CascadeSbiAuto`` (``CascadeMdn`` + ``CascadeFlow``, picked inside Rust by
+         validation NLL) via ``numenomics_sbi_auto_fit``; the returned opaque model handle is
+         frozen into the artifact and freed with ``numenomics_sbi_model_free`` when the
+         artifact is collected.
+       * If the loaded library does not export the handle API, a NumPy mixture-density
+         network (K = 8 vs K = 1 by held-out NLL) takes its place.
+    5. Bank, neural posterior and bank/neural blends compete on held-out energy score on
+       rows neither model trained on. No target-specific branches.
 
-Inference per observation (frozen artifact)
-    * ``sbi`` (no oracle): k nearest simulations in summary space,
-      Epanechnikov weights, weighted local-linear adjustment
-      ``theta_i - (s_i - s_obs) B``.  An adjusted draw that leaves the
-      declared prior support (``prior_log_density`` reports it as outside)
-      keeps its unadjusted value instead.  No clipping to sample extrema.
-    * ``amortized`` (oracle given): the local posterior above seeds a
-      full-support defensive proposal (Student-t df=5 around the local mean
-      and inflated covariance, plus a broad Student-t component), one batch
-      of ``log_joint`` evaluations, self-normalized IS.  When the Pareto k-hat
-      of the weights is >= 0.5 the solver refines with Newton/Laplace steps
-      on ``log_density_gradient`` and redoes the IS; if k-hat is still high
-      it falls back to a short tempered SMC with MALA moves.
-
-Backend: NumPy/SciPy only (CPU).  The same code runs unchanged on a Colab
-GPU runtime's host CPU; it does not use the GPU.
+Inference per observation (frozen artifact; never fits or simulates)
+    * ``sbi`` (no oracle): bank posterior (k nearest simulations in summary space,
+      Epanechnikov weights, local adjustment; an adjusted draw outside the declared prior
+      support keeps its unadjusted value), the frozen neural posterior
+      (``numenomics_sbi_model_sample`` on the frozen handle), or their frozen blend.
+    * ``amortized`` (oracle given): the posterior above seeds a full-support defensive
+      Student-t mixture, one batch of ``log_joint`` evaluations, self-normalized IS; high
+      Pareto k-hat triggers Newton/Laplace refinement and then tempered SMC (MH moves,
+      systematic resampling).
 """
 
 from __future__ import annotations
 
+import ctypes
+import json
 import math
+import os
+import time
+import weakref
 from typing import Any
 
 import numpy as np
 from scipy.linalg import solve_triangular
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
 from scipy.special import gammaln, logsumexp
 
 from apin_eval.contenders.bayessort import estimate_pareto_k
-from apin_eval.sbi import FrozenArtifact, GenerativeFamily, ObservationOracle, RepeatedInferenceOutput
+from apin_eval.sbi import (
+    FrozenArtifact,
+    GenerativeFamily,
+    ObservationOracle,
+    RepeatedInferenceOutput,
+)
+from contenders_cascade import _native
 
 _N_FEAT = 384
 _K_GRID = (32, 64, 128, 256, 512, 1024, 2048)
 _MAX_DRAWS = 256
+_CV_DRAWS = 128  # draws per held-out row while grid-searching the bank (inference keeps _MAX_DRAWS)
 _MIN_TRAIN = 12  # fewest finite simulations that support a ridge fit plus a held-out stage
 _MIN_CV = 10  # fewest held-out rows per validation stage for model selection to be meaningful
 _SMC_MAX_STEPS = 200
@@ -75,6 +91,14 @@ def _thin(adj: np.ndarray, raw: np.ndarray, w: np.ndarray, m: int) -> tuple[np.n
     return adj[pick], raw[pick], np.full(m, 1.0 / m)
 
 
+def _systematic(w: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Systematic resampling indices (lower variance than multinomial ``rng.choice``)."""
+    n = w.size
+    c = np.cumsum(w)
+    c[-1] = 1.0
+    return np.minimum(np.searchsorted(c, (rng.random() + np.arange(n)) / n), n - 1)
+
+
 # ---------------------------------------------------------------------------
 # Feature map and summary regression
 # ---------------------------------------------------------------------------
@@ -90,14 +114,17 @@ class _FeatureMap:
         self.w = rng.standard_normal((d, n_feat)) / math.sqrt(d)
         self.b = rng.uniform(-1.5, 1.5, size=n_feat)
         self.pairs = d <= 12
+        self.iu = np.triu_indices(d, k=1)
+
+    def standardize(self, y: np.ndarray) -> np.ndarray:
+        return np.clip((np.atleast_2d(y) - self.loc) / self.scale, -50.0, 50.0)
 
     def __call__(self, y: np.ndarray) -> np.ndarray:
-        u = (np.atleast_2d(y) - self.loc) / self.scale
-        u = np.clip(u, -50.0, 50.0)
-        cols = [np.ones((u.shape[0], 1)), u, u * u]
+        u = self.standardize(y)
+        # signed log1p compresses heavy right tails (counts, prevalences) without losing sign
+        cols = [np.ones((u.shape[0], 1)), u, np.sign(u) * np.log1p(np.abs(u)), u * u]
         if self.pairs:
-            iu = np.triu_indices(u.shape[1], k=1)
-            cols.append(u[:, iu[0]] * u[:, iu[1]])
+            cols.append(u[:, self.iu[0]] * u[:, self.iu[1]])
         cols.append(np.maximum(u @ self.w + self.b, 0.0))
         return np.hstack(cols)
 
@@ -115,13 +142,14 @@ def _ridge_path(phi: np.ndarray, t: np.ndarray, phi_v: np.ndarray, t_v: np.ndarr
     rhs = a.T @ t
     evals, evecs = np.linalg.eigh(g)
     proj = evecs.T @ rhs
+    av_v = av @ evecs
     best = None
     for lam in np.geomspace(1e-3, 1e3, 13) * phi.shape[0] / 100.0:
-        coef = evecs @ (proj / (evals + lam)[:, None])
-        err = float(np.mean((av @ coef - t_v) ** 2))
+        pc = proj / (evals + lam)[:, None]
+        err = float(np.mean((av_v @ pc - t_v) ** 2))
         if best is None or err < best[0]:
-            best = (err, coef)
-    coef = best[1] / sd[:, None]
+            best = (err, pc)
+    coef = (evecs @ best[1]) / sd[:, None]
     coef[0] -= mu @ coef
     return coef
 
@@ -133,30 +161,20 @@ def _ridge_path(phi: np.ndarray, t: np.ndarray, phi_v: np.ndarray, t_v: np.ndarr
 
 def _energy_score(x: np.ndarray, w: np.ndarray, th: np.ndarray) -> float:
     d_true = np.linalg.norm(x - th, axis=1)
-    diff = x[:, None, :] - x[None, :, :]
-    d_pair = np.sqrt(np.sum(diff * diff, axis=2))
-    return float(w @ d_true - 0.5 * w @ d_pair @ w)
+    return float(w @ d_true - 0.5 * w @ cdist(x, x) @ w)
 
 
-def _local_posterior(
+def _bank_from_neighbours(
     p: dict[str, Any],
     s_obs: np.ndarray,
-    k: int,
+    dist: np.ndarray,
+    idx: np.ndarray,
     adjust: str,
     cols: str,
-    exclude: int | None = None,
-    max_draws: int = _MAX_DRAWS,
+    max_draws: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (adjusted draws, unadjusted draws, normalized weights), at most ``max_draws`` rows."""
-    tree, sel = p["trees"][cols]
-    so = s_obs[sel]
-    kq = k + 1 if exclude is not None else k
-    dist, idx = tree.query(so, k=kq)
-    dist = np.atleast_1d(dist)
-    idx = np.atleast_1d(idx)
-    if exclude is not None:
-        keep = idx != exclude
-        dist, idx = dist[keep][:k], idx[keep][:k]
+    """(adjusted draws, unadjusted draws, normalized weights) from given k nearest neighbours."""
+    sel = p["trees"][cols][1]
     h = float(dist[-1]) * 1.0001 + 1e-12
     w = np.maximum(1.0 - (dist / h) ** 2, 1e-3)
     w /= w.sum()
@@ -164,15 +182,15 @@ def _local_posterior(
     if adjust == "resid":
         # posterior-mean shift: theta_i + m(y_obs) - m(y_i), m = learned E[theta | y]
         d_t = th.shape[1]
-        adj = th + (s_obs[:d_t] - p["summ"][idx][:, :d_t]) * p["mean_unit"]
+        adj = th + (s_obs[:d_t] - p["summ"][idx, :d_t]) * p["mean_unit"]
     elif adjust == "linear":
-        ds = p["summ"][idx][:, sel] - so
-        x = np.hstack([np.ones((k, 1)), ds])
-        xw = x * w[:, None]
-        reg = 1e-3 * np.eye(x.shape[1])
-        reg[0, 0] = 0.0
-        beta = np.linalg.solve(xw.T @ x + reg, xw.T @ th)
-        adj = th - ds @ beta[1:]
+        # weighted local-linear regression; the intercept is profiled out by weighted centring
+        ds = p["summ"][idx][:, sel] - s_obs[sel]
+        dsc = ds - w @ ds
+        thc = th - w @ th
+        dw = dsc * w[:, None]
+        beta = np.linalg.solve(dw.T @ dsc + 1e-3 * np.eye(ds.shape[1]), dw.T @ thc)
+        adj = th - ds @ beta
     else:
         adj = th
     if len(idx) > max_draws:
@@ -181,16 +199,43 @@ def _local_posterior(
     return adj, th, w
 
 
+def _local_posterior(
+    p: dict[str, Any], s_obs: np.ndarray, k: int, adjust: str, cols: str, max_draws: int = _MAX_DRAWS
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    tree, sel = p["trees"][cols]
+    dist, idx = tree.query(s_obs[sel], k=k)
+    return _bank_from_neighbours(p, s_obs, np.atleast_1d(dist), np.atleast_1d(idx), adjust, cols, max_draws)
+
+
+def _loo_neighbours(tree: cKDTree, q: np.ndarray, rows: np.ndarray, k_max: int) -> tuple[np.ndarray, np.ndarray]:
+    """One batched query for all held-out rows; drops each row's own index (leave-one-out)."""
+    dist, idx = tree.query(q, k=k_max + 1)
+    dist = dist.reshape(len(rows), -1)
+    idx = idx.reshape(len(rows), -1)
+    keep = idx != rows[:, None]
+    # every row keeps exactly k_max entries: drop self if present, else the farthest neighbour
+    keep[~np.any(~keep, axis=1), -1] = False
+    return dist[keep].reshape(len(rows), k_max), idx[keep].reshape(len(rows), k_max)
+
+
 def _support_guard(family: GenerativeFamily, adj: np.ndarray, raw: np.ndarray) -> np.ndarray:
     """Keep the unadjusted draw where the adjusted one leaves the declared prior support."""
     if family.prior_log_density is None:
         return adj
+    pld = family.prior_log_density
+    bad = np.fromiter((not (math.isfinite(v := pld(a)) and v > -1e8) for a in adj), dtype=bool, count=adj.shape[0])
+    if not bad.any():
+        return adj
     out = adj.copy()
-    for i in range(adj.shape[0]):
-        lp = family.prior_log_density(adj[i])
-        if not (math.isfinite(lp) and lp > -1e8):
-            out[i] = raw[i]
+    out[bad] = raw[bad]
     return out
+
+
+def _inside_support(family: GenerativeFamily, th: np.ndarray) -> np.ndarray:
+    pld = family.prior_log_density
+    if pld is None:
+        return np.ones(th.shape[0], dtype=bool)
+    return np.fromiter((pld(t) > -1e8 for t in th), dtype=bool, count=th.shape[0])
 
 
 # ---------------------------------------------------------------------------
@@ -199,23 +244,23 @@ def _support_guard(family: GenerativeFamily, adj: np.ndarray, raw: np.ndarray) -
 
 
 def _t_mixture(
-    centre: np.ndarray, chols: list[np.ndarray], mix: np.ndarray, n: int, rng: np.random.Generator, df: float = 5.0
+    centre: np.ndarray, ch: np.ndarray, scales: np.ndarray, mix: np.ndarray, n: int, rng: np.random.Generator, df: float = 5.0
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Draws and log-density of ``sum_c mix_c t_df(centre, (scales_c ch)(scales_c ch)^T)``.
+
+    The components share one Cholesky factor up to a scalar, so a single triangular solve
+    gives every component's Mahalanobis distance."""
     d = centre.size
-    comp = rng.choice(len(chols), size=n, p=mix)
+    comp = rng.choice(len(scales), size=n, p=mix)
     z = rng.standard_normal((n, d))
     g = rng.chisquare(df, size=n) / df
-    z = z / np.sqrt(g)[:, None]
-    x = np.empty((n, d))
-    for c, ch in enumerate(chols):
-        sel = comp == c
-        x[sel] = centre + z[sel] @ ch.T
-    log_q = np.empty((len(chols), n))
+    z = z * (scales[comp] / np.sqrt(g))[:, None]
+    x = centre + z @ ch.T
+    sol = solve_triangular(ch, (x - centre).T, lower=True, check_finite=False)
+    q0 = np.sum(sol * sol, axis=0)
     c0 = float(gammaln(0.5 * (df + d)) - gammaln(0.5 * df)) - 0.5 * d * math.log(df * math.pi)
-    for c, ch in enumerate(chols):
-        sol = np.linalg.solve(ch, (x - centre).T)
-        q = np.sum(sol * sol, axis=0)
-        log_q[c] = math.log(mix[c]) + c0 - float(np.sum(np.log(np.diag(ch)))) - 0.5 * (df + d) * np.log1p(q / df)
+    logdet = float(np.sum(np.log(np.diag(ch))))
+    log_q = np.log(mix)[:, None] + c0 - logdet - d * np.log(scales)[:, None] - 0.5 * (df + d) * np.log1p(q0[None, :] / (df * scales[:, None] ** 2))
     return x, logsumexp(log_q, axis=0)
 
 
@@ -231,11 +276,10 @@ def _is_round(
     oracle: ObservationOracle, mean: np.ndarray, cov: np.ndarray, n: int, rng: np.random.Generator
 ) -> tuple[np.ndarray, np.ndarray, float]:
     ch = _safe_chol(cov)
-    x, log_q = _t_mixture(mean, [ch * 1.2, ch * 3.0], np.array([0.85, 0.15]), n, rng)
+    x, log_q = _t_mixture(mean, ch, np.array([1.2, 3.0]), np.array([0.85, 0.15]), n, rng)
     lp = np.asarray(oracle.log_joint(x), dtype=np.float64)
     lw = np.where(np.isfinite(lp), lp - log_q, -np.inf)
-    k_hat = _pareto_k(lw)
-    return x, lw, k_hat
+    return x, lw, _pareto_k(lw)
 
 
 def _pareto_k(lw: np.ndarray) -> float:
@@ -294,16 +338,20 @@ def _smc(
     Returns ``None`` (caller falls back) when the reference population has zero target
     mass, i.e. no particle lands inside the oracle's support. The tempering schedule is
     clamped to ``beta <= 1`` and capped at ``_SMC_MAX_STEPS`` temperatures; a step whose
-    reweighting would leave zero mass keeps the previous valid population.
+    reweighting would leave zero mass keeps the previous valid population. Resampling is
+    systematic.
     """
     if n < 2:
         return None
     d = mean.size
     ch = _safe_chol(cov * 4.0)
+
+    def log_ref(z: np.ndarray) -> np.ndarray:
+        sol = solve_triangular(ch, (z - mean).T, lower=True, check_finite=False)
+        return -0.5 * np.sum(sol * sol, axis=0)
+
     x = mean + rng.standard_normal((n, d)) @ ch.T
-    sol = np.linalg.solve(ch, (x - mean).T)
-    log_ref = lambda z: -0.5 * np.sum(np.linalg.solve(ch, (z - mean).T) ** 2, axis=0)  # noqa: E731
-    lr = -0.5 * np.sum(sol * sol, axis=0)
+    lr = log_ref(x)
     lp = np.asarray(oracle.log_joint(x), dtype=np.float64)
     lp = np.where(np.isfinite(lp), lp, -np.inf)
     if not np.any(np.isfinite(lp)):
@@ -328,18 +376,20 @@ def _smc(
             nb = 1.0
         else:
             lo, hi = beta, 1.0
-            for _ in range(40):
+            for _ in range(30):
                 mid = 0.5 * (lo + hi)
                 if ess(mid) >= 0.5 * n:
                     lo = mid
                 else:
                     hi = mid
+                if hi - lo < 1e-6:
+                    break
             nb = min(1.0, max(lo, beta + 1e-4))
         wn = _normalized_weights(reweighted(nb))
         if wn is None:
             break  # zero mass at the next temperature: keep the current valid population
         beta = nb
-        idx = rng.choice(n, size=n, p=wn)
+        idx = _systematic(wn, rng)
         x, lp, lr = x[idx], lp[idx], lr[idx]
         lw = np.zeros(n)
         cov_m = np.cov(x, rowvar=False).reshape(d, d) + 1e-9 * np.eye(d)
@@ -362,109 +412,358 @@ def _smc(
 
 
 # ---------------------------------------------------------------------------
-# Gaussian neural posterior estimator (NumPy MLP, full precision Cholesky)
+# Fallback neural posterior: NumPy mixture density network (used only when the Rust
+# `CascadeSbiAuto` handle API is not exported by the loaded library)
 # ---------------------------------------------------------------------------
 
+_LOG_2PI = math.log(2.0 * math.pi)
+_LOGIT_CAP = 8.0  # mixture logits pass through cap * tanh(raw / cap): bounded, smooth temperature
+_NPE_TIME_CAP_S = 40.0  # wall cap per NumPy MDN fit (CPU)
 
-class _GaussNPE:
-    """q(theta | y) = N(mu(y), (L(y) L(y)^T)^-1), two tanh layers, Adam on the NLL."""
 
-    def __init__(self, d_in: int, d: int, rng: np.random.Generator, hidden: int = 128) -> None:
+class _MixtureNPE:
+    """q(theta | x) = sum_k pi_k(x) N(mu_k(x), (L_k(x) L_k(x)^T)^-1) on standardized theta.
+
+    Network: tanh input layer, ``n_res`` residual tanh blocks, linear head emitting per component
+    a mean, log-diagonal and strictly-lower Cholesky entries of the precision, plus K mixture
+    logits squashed by ``_LOGIT_CAP * tanh(. / _LOGIT_CAP)``. Inputs are z-scored with
+    training-set statistics; ``K = 1`` is the full-covariance Gaussian NPE.
+    """
+
+    def __init__(self, d_in: int, d: int, rng: np.random.Generator, *, n_comp: int = 8, hidden: int = 128, n_res: int = 2) -> None:
         self.d = d
+        self.k = int(n_comp)
         self.tril = np.tril_indices(d, k=-1)
-        d_out = 2 * d + len(self.tril[0])
-        self.params = [
-            rng.standard_normal((d_in, hidden)) / math.sqrt(d_in),
-            np.zeros(hidden),
-            rng.standard_normal((hidden, hidden)) / math.sqrt(hidden),
-            np.zeros(hidden),
-            rng.standard_normal((hidden, d_out)) * (0.01 / math.sqrt(hidden)),
-            np.zeros(d_out),
-        ]
+        self.per = 2 * d + len(self.tril[0])
+        d_out = self.k * self.per + self.k
+        params = [rng.standard_normal((d_in, hidden)) / math.sqrt(d_in), np.zeros(hidden)]
+        for _ in range(n_res):
+            params += [rng.standard_normal((hidden, hidden)) * (0.5 / math.sqrt(hidden)), np.zeros(hidden)]
+        w_out = rng.standard_normal((hidden, d_out)) * (0.01 / math.sqrt(hidden))
+        b_out = np.zeros(d_out)
+        if self.k > 1:
+            # break the component symmetry: spread initial means over the standardized prior
+            for c in range(self.k):
+                b_out[c * self.per : c * self.per + d] = rng.standard_normal(d)
+        params += [w_out, b_out]
+        self.params = params
+        self.n_res = n_res
+        self.x_loc = np.zeros(d_in)
+        self.x_sd = np.ones(d_in)
+        self.backend = "numpy"
 
-    def _forward(self, x: np.ndarray, params: list[np.ndarray] | None = None):
-        w1, b1, w2, b2, w3, b3 = self.params if params is None else params
-        h1 = np.tanh(x @ w1 + b1)
-        h2 = np.tanh(h1 @ w2 + b2)
-        return h1, h2, h2 @ w3 + b3
+    # -- forward -----------------------------------------------------------------------
+    def _forward(self, x: np.ndarray, params: list[np.ndarray] | None = None) -> tuple[list[np.ndarray], np.ndarray]:
+        p = self.params if params is None else params
+        xs = (x - self.x_loc) / self.x_sd
+        h = np.tanh(xs @ p[0] + p[1])
+        hs = [xs, h]
+        for r in range(self.n_res):
+            h = h + np.tanh(h @ p[2 + 2 * r] + p[3 + 2 * r])
+            hs.append(h)
+        return hs, h @ p[-2] + p[-1]
 
-    def _unpack(self, o: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        d = self.d
-        mu = o[:, :d]
-        a = np.clip(o[:, d : 2 * d], -9.0, 9.0)
-        lmat = np.zeros((o.shape[0], d, d))
-        lmat[:, self.tril[0], self.tril[1]] = o[:, 2 * d :]
+    def _unpack(self, o: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        b, d, k = o.shape[0], self.d, self.k
+        comp = o[:, : k * self.per].reshape(b, k, self.per)
+        mu = comp[:, :, :d]
+        a = 9.0 * np.tanh(comp[:, :, d : 2 * d] / 9.0)
+        lmat = np.zeros((b, k, d, d))
+        lmat[:, :, self.tril[0], self.tril[1]] = comp[:, :, 2 * d :]
         idx = np.arange(d)
-        lmat[:, idx, idx] = np.exp(a)
-        return mu, a, lmat
+        lmat[:, :, idx, idx] = np.exp(a)
+        raw = o[:, k * self.per :]
+        lg = _LOGIT_CAP * np.tanh(raw / _LOGIT_CAP)
+        log_pi = lg - logsumexp(lg, axis=1, keepdims=True)
+        return mu, a, lmat, log_pi, lg
 
-    def nll(self, x: np.ndarray, t: np.ndarray, params: list[np.ndarray] | None = None) -> float:
-        mu, a, lmat = self._unpack(self._forward(x, params)[2])
-        z = np.einsum("bij,bi->bj", lmat, t - mu)
-        return float(np.mean(-np.sum(a, axis=1) + 0.5 * np.sum(z * z, axis=1)))
+    def _log_terms(self, x: np.ndarray, t: np.ndarray, params: list[np.ndarray] | None = None):
+        hs, o = self._forward(x, params)
+        mu, a, lmat, log_pi, lg = self._unpack(o)
+        r = t[:, None, :] - mu
+        z = np.einsum("bkij,bki->bkj", lmat, r)
+        log_n = np.sum(a, axis=2) - 0.5 * np.sum(z * z, axis=2) - 0.5 * self.d * _LOG_2PI
+        ll = log_pi + log_n
+        return hs, o, mu, a, lmat, log_pi, lg, r, z, ll
 
-    def fit(self, x: np.ndarray, t: np.ndarray, xv: np.ndarray, tv: np.ndarray, rng: np.random.Generator, epochs: int = 80, lr: float = 2e-3, batch: int = 256) -> float:
+    def nll(self, x: np.ndarray, t: np.ndarray, params: list[np.ndarray] | None = None, chunk: int = 4096) -> float:
+        tot = 0.0
+        for i in range(0, x.shape[0], chunk):
+            ll = self._log_terms(x[i : i + chunk], t[i : i + chunk], params)[-1]
+            tot += float(np.sum(logsumexp(ll, axis=1)))
+        return -tot / max(1, x.shape[0])
+
+    def _grads(self, x: np.ndarray, t: np.ndarray) -> tuple[float, list[np.ndarray]]:
+        hs, _o, _mu, a, lmat, log_pi, lg, r, z, ll = self._log_terms(x, t)
+        b, d, k = x.shape[0], self.d, self.k
+        lse = logsumexp(ll, axis=1, keepdims=True)
+        gam = np.exp(ll - lse)  # responsibilities
+        pi = np.exp(log_pi)
+        lz = np.einsum("bkij,bkj->bki", lmat, z)
+        rz = r[:, :, :, None] * z[:, :, None, :]
+        idx = np.arange(d)
+        g_mu = -gam[:, :, None] * lz
+        g_a = -gam[:, :, None] * (1.0 - rz[:, :, idx, idx] * np.exp(a)) * (1.0 - (a / 9.0) ** 2)
+        g_off = gam[:, :, None] * rz[:, :, self.tril[0], self.tril[1]]
+        g_lg = -(gam - pi) * (1.0 - (lg / _LOGIT_CAP) ** 2)
+        g_o = np.concatenate([np.concatenate([g_mu, g_a, g_off], axis=2).reshape(b, k * self.per), g_lg], axis=1) / b
+        p = self.params
+        grads: list[np.ndarray] = [None] * len(p)  # type: ignore[list-item]
+        h_last = hs[-1]
+        grads[-2] = h_last.T @ g_o
+        grads[-1] = g_o.sum(0)
+        gh = g_o @ p[-2].T
+        for rr in reversed(range(self.n_res)):
+            h_in, h_out = hs[1 + rr], hs[2 + rr]
+            tr = h_out - h_in
+            g_pre = gh * (1.0 - tr * tr)
+            grads[2 + 2 * rr] = h_in.T @ g_pre
+            grads[3 + 2 * rr] = g_pre.sum(0)
+            gh = gh + g_pre @ p[2 + 2 * rr].T
+        h0 = hs[1]
+        g_pre0 = gh * (1.0 - h0 * h0)
+        grads[0] = hs[0].T @ g_pre0
+        grads[1] = g_pre0.sum(0)
+        return -float(np.mean(lse)), grads
+
+    # -- training ------------------------------------------------------------------------
+    def fit(
+        self,
+        x: np.ndarray,
+        t: np.ndarray,
+        xv: np.ndarray,
+        tv: np.ndarray,
+        rng: np.random.Generator,
+        *,
+        epochs: int = 80,
+        lr: float = 1e-3,
+        batch: int = 256,
+        patience: int = 40,
+        time_cap: float = _NPE_TIME_CAP_S,
+    ) -> float:
         if x.shape[0] == 0 or xv.shape[0] == 0:
             raise ValueError(f"NPE needs non-empty train and validation sets, got {x.shape[0]} / {xv.shape[0]}")
-        d = self.d
+        self.x_loc = x.mean(axis=0)
+        sd = x.std(axis=0)
+        self.x_sd = np.where(sd > 1e-8, sd, 1.0)
+        t_end = time.perf_counter() + time_cap
         m = [np.zeros_like(q) for q in self.params]
         v = [np.zeros_like(q) for q in self.params]
         step = 0
         best = (self.nll(xv, tv), [q.copy() for q in self.params])
-        patience = 0
+        stale = 0
         n = x.shape[0]
-        idx_d = np.arange(d)
-        for ep in range(epochs):
+        n_batches = max(1, -(-n // batch))
+        total = epochs * n_batches
+        warm = min(200, total // 20 + 1)
+        for _ep in range(epochs):
             perm = rng.permutation(n)
-            lr_ep = lr * (0.5 * (1.0 + math.cos(math.pi * ep / epochs)) * 0.9 + 0.1)
             for i in range(0, n, batch):
                 j = perm[i : i + batch]
-                xb, tb = x[j], t[j]
-                h1, h2, o = self._forward(xb)
-                mu, a, lmat = self._unpack(o)
-                r = tb - mu
-                z = np.einsum("bij,bi->bj", lmat, r)
-                g_mu = -np.einsum("bij,bj->bi", lmat, z)
-                g_l = r[:, :, None] * z[:, None, :]
-                g_a = -1.0 + g_l[:, idx_d, idx_d] * np.exp(a)
-                g_off = g_l[:, self.tril[0], self.tril[1]]
-                g_o = np.hstack([g_mu, g_a, g_off]) / xb.shape[0]
-                w1, b1, w2, b2, w3, b3 = self.params
-                gh2 = (g_o @ w3.T) * (1.0 - h2 * h2)
-                gh1 = (gh2 @ w2.T) * (1.0 - h1 * h1)
-                grads = [xb.T @ gh1, gh1.sum(0), h1.T @ gh2, gh2.sum(0), h2.T @ g_o, g_o.sum(0)]
+                _, grads = self._grads(x[j], t[j])
+                gn = math.sqrt(sum(float(np.sum(g * g)) for g in grads))
+                scale = 1.0 if not math.isfinite(gn) or gn <= 5.0 else 5.0 / gn
+                if not math.isfinite(gn):
+                    continue
                 step += 1
-                for k, (q, g) in enumerate(zip(self.params, grads)):
-                    g = np.clip(g, -10.0, 10.0)
-                    m[k] = 0.9 * m[k] + 0.1 * g
-                    v[k] = 0.999 * v[k] + 0.001 * g * g
-                    q -= lr_ep * (m[k] / (1 - 0.9**step)) / (np.sqrt(v[k] / (1 - 0.999**step)) + 1e-8)
+                frac = min(1.0, step / total)
+                lr_t = lr * min(1.0, step / warm) * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+                b1c, b2c = 1 - 0.9**step, 1 - 0.999**step
+                for q_i, (q, g) in enumerate(zip(self.params, grads)):
+                    g = g * scale
+                    m[q_i] = 0.9 * m[q_i] + 0.1 * g
+                    v[q_i] = 0.999 * v[q_i] + 0.001 * g * g
+                    q -= lr_t * (m[q_i] / b1c) / (np.sqrt(v[q_i] / b2c) + 1e-8)
             val = self.nll(xv, tv)
             if math.isfinite(val) and val < best[0] - 1e-4:
                 best = (val, [q.copy() for q in self.params])
-                patience = 0
+                stale = 0
             else:
-                patience += 1
-                if patience >= 12:
-                    break
+                stale += 1
+            if stale >= patience or time.perf_counter() > t_end:
+                break
         self.params = best[1]
         return best[0]
 
+    # -- sampling ------------------------------------------------------------------------
     def sample(self, x1: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
-        mu, _, lmat = self._unpack(self._forward(x1)[2])
-        eps = rng.standard_normal((self.d, n))
-        return mu[0] + solve_triangular(lmat[0].T, eps, lower=False).T
+        _, o = self._forward(x1)
+        mu, _, lmat, log_pi, _ = self._unpack(o)
+        pi = np.exp(log_pi[0] - logsumexp(log_pi[0]))
+        comp = rng.choice(self.k, size=n, p=pi / pi.sum())
+        out = np.empty((n, self.d))
+        for c in np.unique(comp):
+            sel = np.flatnonzero(comp == c)
+            eps = rng.standard_normal((self.d, sel.size))
+            out[sel] = mu[0, c] + solve_triangular(lmat[0, c].T, eps, lower=False).T
+        return out
+
+    def sample_batch(self, x: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+        """``(m, n, d)`` standardized-theta draws, one conditioning row at a time."""
+        x = np.atleast_2d(x)
+        return np.stack([self.sample(x[r : r + 1], n, rng) for r in range(x.shape[0])])
 
 
-def _npe_draws(p: dict[str, Any], family: GenerativeFamily, x1: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
-    """NPE draws in theta units, restricted to the declared prior support by rejection."""
-    z = p["npe"].sample(x1, 2 * n, rng)
-    th = p["t_loc"] + z * p["t_sd"]
+class _NPEEnsemble:
+    """Equal-weight mixture of independently trained ``_MixtureNPE`` members."""
+
+    def __init__(self, members: list[_MixtureNPE]) -> None:
+        self.members = members
+        self.d = members[0].d
+        self.k = members[0].k
+
+    def nll(self, x: np.ndarray, t: np.ndarray) -> float:
+        lls = []
+        for mem in self.members:
+            ll = mem._log_terms(x, t)[-1]
+            lls.append(logsumexp(ll, axis=1))
+        return -float(np.mean(logsumexp(np.stack(lls), axis=0) - math.log(len(self.members))))
+
+    def sample(self, x1: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+        which = rng.integers(0, len(self.members), size=n)
+        out = np.empty((n, self.d))
+        for i, mem in enumerate(self.members):
+            sel = np.flatnonzero(which == i)
+            if sel.size:
+                out[sel] = mem.sample(x1, sel.size, rng)
+        return out
+
+    def sample_batch(self, x: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+        """``(m, n, d)`` standardized-theta draws, one conditioning row at a time."""
+        x = np.atleast_2d(x)
+        return np.stack([self.sample(x[r : r + 1], n, rng) for r in range(x.shape[0])])
+
+
+# ---------------------------------------------------------------------------
+# Native Rust `CascadeSbiAuto` handle (stateful fit -> frozen model -> sample)
+# ---------------------------------------------------------------------------
+
+_SBI_FIT_SYMBOLS = ("numenomics_sbi_auto_fit", "numenomics_sbi_model_sample", "numenomics_sbi_model_free")
+_RUST_COMPONENTS = 8
+_RUST_FLOW_BLOCKS = 6  # Rust `CascadeSbiAutoConfig::default`
+_RUST_HIDDEN = 128  # same width as the NumPy fallback
+_RUST_MAX_EPOCHS = 200
+SBI_BACKEND_ENV = "NUMENOMICS_SBI_BACKEND"  # auto | rust | numpy
+
+
+class _SbiFFI:
+    """ctypes bindings for the stateful SBI handle API of `libnumenomics_ffi.so`."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        vp, sz, dp = ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_double)
+        self.lib = lib  # from `_native.load_cdll`: error / string-free signatures already bound
+        lib.numenomics_sbi_auto_fit.argtypes = [
+            dp, sz, sz, dp, sz,  # train_y, n_train, d_y, train_theta, d_theta
+            sz, sz, sz, sz, ctypes.c_uint64,  # n_components, n_flow_blocks, hidden_dim, max_epochs, seed
+            ctypes.POINTER(vp), ctypes.POINTER(vp), ctypes.POINTER(vp),  # out_model, out_summary_json, out_err
+        ]
+        lib.numenomics_sbi_auto_fit.restype = ctypes.c_int
+        lib.numenomics_sbi_model_sample.argtypes = [vp, dp, sz, sz, ctypes.c_uint64, dp, dp, ctypes.POINTER(vp)]
+        lib.numenomics_sbi_model_sample.restype = ctypes.c_int
+        lib.numenomics_sbi_model_free.argtypes = [vp]
+        lib.numenomics_sbi_model_free.restype = None
+
+    def error(self, err: ctypes.c_void_p, fn: str, rc: int) -> RuntimeError:
+        return RuntimeError(f"{fn} failed (rc={rc}): {_native.consume_error(self.lib, err)}")
+
+    def take_string(self, ptr: ctypes.c_void_p) -> str:
+        return _native.take_string(self.lib, ptr)
+
+
+_SBI_FFI_CACHE: list[_SbiFFI | None] = []
+
+
+def _sbi_ffi() -> _SbiFFI | None:
+    """Bindings when the loaded `libnumenomics_ffi.so` exports the handle API, else ``None``."""
+    if not _SBI_FFI_CACHE:
+        ffi = None
+        try:
+            path = _native.resolve_default_lib_path()
+            if path.is_file():
+                lib = _native.load_cdll(path)
+                if all(hasattr(lib, s) for s in _SBI_FIT_SYMBOLS):
+                    ffi = _SbiFFI(lib)
+        except Exception:  # noqa: BLE001 - missing / older library -> NumPy fallback
+            ffi = None
+        _SBI_FFI_CACHE.append(ffi)
+    return _SBI_FFI_CACHE[0]
+
+
+def _c_doubles(a: np.ndarray) -> Any:
+    return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+
+class _RustSbiModel:
+    """Frozen opaque `NumenomicsSbiModel` handle; freed exactly once when collected."""
+
+    backend = "rust:CascadeSbiAuto"
+
+    def __init__(self, ffi: _SbiFFI, x: np.ndarray, t: np.ndarray, seed: int) -> None:
+        x = np.ascontiguousarray(x, dtype=np.float64)
+        t = np.ascontiguousarray(t, dtype=np.float64)
+        self._ffi = ffi
+        self.d_in, self.d = x.shape[1], t.shape[1]
+        model, summ, err = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        rc = ffi.lib.numenomics_sbi_auto_fit(
+            _c_doubles(x), x.shape[0], self.d_in, _c_doubles(t), self.d,
+            _RUST_COMPONENTS, _RUST_FLOW_BLOCKS, _RUST_HIDDEN, _RUST_MAX_EPOCHS, ctypes.c_uint64(seed),
+            ctypes.byref(model), ctypes.byref(summ), ctypes.byref(err),
+        )
+        if rc != 0 or not model.value:
+            raise ffi.error(err, "numenomics_sbi_auto_fit", rc)
+        self._ptr = model
+        self._finalizer = weakref.finalize(self, ffi.lib.numenomics_sbi_model_free, ctypes.c_void_p(model.value))
+        text = ffi.take_string(summ)
+        try:
+            self.summary: dict[str, Any] = json.loads(text) if text else {}
+        except json.JSONDecodeError:
+            self.summary = {"raw": text}
+
+    def free(self) -> None:
+        self._finalizer()
+
+    def sample_batch(self, x: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
+        """``(m, n, d)`` standardized-theta draws for ``m`` conditioning rows (one native call)."""
+        if not self._finalizer.alive:
+            raise RuntimeError("SBI model handle already freed")
+        x = np.ascontiguousarray(np.atleast_2d(x), dtype=np.float64)
+        m = x.shape[0]
+        out = np.empty((m, n, self.d), dtype=np.float64)
+        err = ctypes.c_void_p()
+        rc = self._ffi.lib.numenomics_sbi_model_sample(
+            self._ptr, _c_doubles(x), m, n, ctypes.c_uint64(int(rng.integers(0, 2**63 - 1))),
+            _c_doubles(out), None, ctypes.byref(err),  # NULL out_log_q: densities unused
+        )
+        if rc != 0:
+            raise self._ffi.error(err, "numenomics_sbi_model_sample", rc)
+        return out
+
+
+def _sbi_backend_choice() -> str:
+    c = os.environ.get(SBI_BACKEND_ENV, "auto").strip().lower()
+    return c if c in ("auto", "rust", "numpy") else "auto"
+
+
+def _neural_draws(
+    p: dict[str, Any], family: GenerativeFamily, x: np.ndarray, n: int, rng: np.random.Generator
+) -> np.ndarray:
+    """``(m, n, d_theta)`` neural-posterior draws in theta units, in-support draws first.
+
+    Samples ``2n`` per row (4n for the NumPy MDN, as before) and keeps in-support draws first;
+    out-of-support draws only pad when fewer than ``n`` fall inside."""
+    net = p["npe"]
+    x = np.atleast_2d(x)
     if family.prior_log_density is None:
-        return th[:n]
-    inside = np.array([family.prior_log_density(t) > -1e8 for t in th])
-    order = np.concatenate([np.flatnonzero(inside), np.flatnonzero(~inside)])
-    return th[order[:n]]
+        z = net.sample_batch(x, n, rng)
+        return p["t_loc"] + z * p["t_sd"]
+    over = 2 if isinstance(net, _RustSbiModel) else 4
+    th = p["t_loc"] + net.sample_batch(x, over * n, rng) * p["t_sd"]
+    out = np.empty((x.shape[0], n, th.shape[2]))
+    for r in range(x.shape[0]):
+        inside = _inside_support(family, th[r])
+        order = np.concatenate([np.flatnonzero(inside), np.flatnonzero(~inside)])
+        out[r] = th[r, order[:n]]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -472,8 +771,66 @@ def _npe_draws(p: dict[str, Any], family: GenerativeFamily, x1: np.ndarray, n: i
 # ---------------------------------------------------------------------------
 
 
+_NPE_COMPONENTS = (8, 1)
+_BLEND_GRID = (0.25, 0.5, 0.75)  # neural share of a bank/neural blend, chosen on held-out energy score
+_NPE_ENSEMBLE_MIN_TRAIN = 2000  # train a second NumPy member only with enough simulations to vary
+
+
+def _select_numpy_npe(
+    xin: np.ndarray, tz: np.ndarray, tr: np.ndarray, es_rows: np.ndarray, cv: np.ndarray, d_t: int, rng: np.random.Generator
+) -> tuple[Any, dict[str, Any]]:
+    """NumPy fallback: fit K-component MDNs, pick by held-out NLL on ``cv``; optionally add a 2nd member."""
+    info: dict[str, Any] = {"backend": "numpy:mdn", "cv_nll": {}, "fit_s": {}}
+    best: tuple[float, int, Any] | None = None
+    for k in _NPE_COMPONENTS:
+        t0 = time.perf_counter()
+        net = _MixtureNPE(xin.shape[1], d_t, rng, n_comp=k)
+        net.fit(xin[tr], tz[tr], xin[es_rows], tz[es_rows], rng)
+        info["fit_s"][f"K{k}"] = round(time.perf_counter() - t0, 2)
+        val = net.nll(xin[cv], tz[cv])
+        info["cv_nll"][f"K{k}"] = val
+        if math.isfinite(val) and (best is None or val < best[0]):
+            best = (val, k, net)
+    if best is None:
+        raise RuntimeError("every NPE candidate produced a non-finite held-out NLL")
+    chosen: Any = best[2]
+    info["n_comp"] = best[1]
+    info["members"] = 1
+    if tr.size >= _NPE_ENSEMBLE_MIN_TRAIN:
+        t0 = time.perf_counter()
+        twin = _MixtureNPE(xin.shape[1], d_t, rng, n_comp=best[1])
+        twin.fit(xin[tr], tz[tr], xin[es_rows], tz[es_rows], rng)
+        info["fit_s"]["twin"] = round(time.perf_counter() - t0, 2)
+        ens = _NPEEnsemble([best[2], twin])
+        ens_val = ens.nll(xin[cv], tz[cv])
+        info["cv_nll"]["ensemble"] = ens_val
+        if math.isfinite(ens_val) and ens_val < best[0]:
+            chosen = ens
+            info["members"] = 2
+    return chosen, info
+
+
+def _fit_neural(
+    xin: np.ndarray, tz: np.ndarray, tr: np.ndarray, es_rows: np.ndarray, cv: np.ndarray, d_t: int, rng: np.random.Generator
+) -> tuple[Any, dict[str, Any]]:
+    """Rust `CascadeSbiAuto` on ``tr + es_rows`` (Rust holds out its own validation split);
+    NumPy MDN fallback when the handle API is missing or ``NUMENOMICS_SBI_BACKEND=numpy``.
+    ``cv`` is never seen by either fit."""
+    choice = _sbi_backend_choice()
+    ffi = _sbi_ffi() if choice != "numpy" else None
+    if ffi is not None:
+        fit_rows = np.concatenate([tr, es_rows])
+        t0 = time.perf_counter()
+        model = _RustSbiModel(ffi, xin[fit_rows], tz[fit_rows], int(rng.integers(0, 2**63 - 1)))
+        return model, {"backend": model.backend, "fit_s": round(time.perf_counter() - t0, 2), "rust_summary": model.summary}
+    if choice == "rust":
+        raise RuntimeError(f"{SBI_BACKEND_ENV}=rust but libnumenomics_ffi.so lacks {_SBI_FIT_SYMBOLS}")
+    return _select_numpy_npe(xin, tz, tr, es_rows, cv, d_t, rng)
+
+
 class CascadeRepeatedSolver:
-    """Learned-summary local-regression posterior; defensive IS when log p is available."""
+    """Learned-summary local-regression posterior + frozen neural posterior; defensive IS when
+    log p is available."""
 
     method_id = "cascade_repeated"
 
@@ -482,9 +839,9 @@ class CascadeRepeatedSolver:
 
         Splits: ridge-train rows ``tr`` and held-out rows ``va``. When ``va`` supports two
         validation stages of at least ``_MIN_CV`` rows each, the first (``cv``) selects the
-        bank configuration and compares it with NPE, the disjoint second (``es_rows``)
-        early-stops NPE. Otherwise model selection and NPE are skipped (bank mode with
-        defaults) rather than training on an empty validation set.
+        bank configuration and compares it with the neural posterior, the disjoint second
+        (``es_rows``) is validation data for the neural fit. Otherwise model selection and the
+        neural fit are skipped (bank mode with defaults).
         """
         n = int(train_budget)
         if n < _MIN_TRAIN:
@@ -530,7 +887,7 @@ class CascadeRepeatedSolver:
             "split": {"train": int(tr.size), "val": int(n_val)},
         }
 
-        # Two disjoint held-out stages: cv (model selection) and es_rows (NPE early stop).
+        # Two disjoint held-out stages: cv (model selection) and es_rows (neural validation).
         n_cv = min(150, n_val // 2)
         if n_cv < _MIN_CV or n_val - n_cv < _MIN_CV:
             payload["cv_es"] = None
@@ -539,17 +896,20 @@ class CascadeRepeatedSolver:
         cv, es_rows = va[:n_cv], va[n_cv:]
         payload["split"].update(cv=int(cv.size), npe_val=int(es_rows.size))
 
-        # choose k, summary set and the adjustment by held-out energy score
-        # (leave-one-out against the bank, scored at the held-out true theta)
+        # Bank grid: k x summary set x adjustment, leave-one-out against the bank and scored at
+        # the held-out true theta. One batched k-d tree query per summary set.
         best = None
+        k_ok = [k for k in _K_GRID if k <= n_ok // 4]
         for cols in ("m2", "m"):
-            for k in _K_GRID:
-                if k > n_ok // 4:
-                    continue
+            if not k_ok:
+                break
+            tree, sel = trees[cols]
+            dist_all, idx_all = _loo_neighbours(tree, summ[cv][:, sel], cv, max(k_ok))
+            for k in k_ok:
                 for adjust in ("linear", "resid", "none"):
                     es = 0.0
-                    for i in cv:
-                        adj, raw, w = _local_posterior(payload, summ[i], k, adjust, cols, exclude=int(i))
+                    for r, i in enumerate(cv):
+                        adj, raw, w = _bank_from_neighbours(payload, summ[i], dist_all[r, :k], idx_all[r, :k], adjust, cols, _CV_DRAWS)
                         if adjust != "none":
                             adj = _support_guard(family, adj, raw)
                         es += _energy_score(adj, w, theta[i])
@@ -559,21 +919,47 @@ class CascadeRepeatedSolver:
         if best is not None:
             payload["k"], payload["adjust"], payload["cols"] = best[1], best[2], best[3]
 
-        # Gaussian NPE on [standardized y, learned summaries]; early stopping on the
-        # validation rows not used for the CV comparison
-        u = np.clip((y - fmap.loc) / fmap.scale, -50.0, 50.0)
-        xin = np.hstack([u, summ])
-        npe = _GaussNPE(xin.shape[1], d_t, rng)
-        npe.fit(xin[tr], tz[tr], xin[es_rows], tz[es_rows], rng)
-        payload.update(npe=npe, t_loc=t_loc, t_sd=t_sd)
+        # Neural posterior on [standardized y, learned summaries], fitted once and frozen.
+        xin = np.hstack([fmap.standardize(y), summ])
+        npe, npe_info = _fit_neural(xin, tz, tr, es_rows, cv, d_t, rng)
+        payload.update(npe=npe, t_loc=t_loc, t_sd=t_sd, npe_info=npe_info)
+
+        # Held-out energy score of the neural posterior alone and of neural/bank blends
+        # (stacking) on ``cv`` rows that neither the bank (leave-one-out) nor the network saw.
+        th_cv = _neural_draws(payload, family, xin[cv], _MAX_DRAWS, rng)
+        w_npe = np.full(_MAX_DRAWS, 1.0 / _MAX_DRAWS)
         es_npe = 0.0
-        for i in cv:
-            th_i = _npe_draws(payload, family, xin[i : i + 1], _MAX_DRAWS, rng)
-            es_npe += _energy_score(th_i, np.full(th_i.shape[0], 1.0 / th_i.shape[0]), theta[i])
-        es_npe /= n_cv
-        if best is None or es_npe < best[0]:
+        es_bank = 0.0  # the selected bank re-scored at _MAX_DRAWS, like npe (no (M-1)/M bias)
+        es_blend = dict.fromkeys(_BLEND_GRID, 0.0)
+        if best is not None:
+            tree, sel = trees[payload["cols"]]
+            dist_b, idx_b = _loo_neighbours(tree, summ[cv][:, sel], cv, payload["k"])
+        for r, i in enumerate(cv):
+            th_i = th_cv[r]
+            es_npe += _energy_score(th_i, w_npe, theta[i])
+            if best is not None:
+                adj, raw, w_b = _bank_from_neighbours(payload, summ[i], dist_b[r], idx_b[r], payload["adjust"], payload["cols"], _MAX_DRAWS)
+                if payload["adjust"] != "none":
+                    adj = _support_guard(family, adj, raw)
+                es_bank += _energy_score(adj, w_b, theta[i])
+                both = np.vstack([adj, th_i])
+                for a in _BLEND_GRID:
+                    es_blend[a] += _energy_score(both, np.concatenate([(1.0 - a) * w_b, a * w_npe]), theta[i])
+        scores: dict[str, float | None] = {"bank": None if best is None else es_bank / n_cv, "npe": es_npe / n_cv}
+        if best is not None:
+            scores.update({f"blend_{a}": v / n_cv for a, v in es_blend.items()})
+        winner = min((k for k, v in scores.items() if v is not None), key=lambda k: scores[k])  # type: ignore[arg-type,return-value]
+        if winner == "npe":
             payload["mode"] = "npe"
-        payload["cv_es"] = {"bank": None if best is None else best[0], "npe": es_npe}
+        elif winner.startswith("blend_"):
+            payload["mode"] = "blend"
+            payload["blend"] = float(winner.split("_", 1)[1])
+        else:
+            # the bank won: release the native handle now instead of carrying it in the artifact
+            if isinstance(npe, _RustSbiModel):
+                npe.free()
+            payload["npe"] = None
+        payload["cv_es"] = scores
         payload["model_selection"] = "held-out energy score"
         return payload, n
 
@@ -586,17 +972,36 @@ class CascadeRepeatedSolver:
         infer_budget: int,
         rng: np.random.Generator,
     ) -> RepeatedInferenceOutput:
-        """At most ``min(infer_budget, _MAX_DRAWS)`` draws; no simulator calls at inference."""
+        """At most ``min(infer_budget, _MAX_DRAWS)`` draws; queries frozen state only (no fitting,
+        no simulator calls)."""
         n_out = int(min(int(infer_budget), _MAX_DRAWS))
         if n_out < 1:
             raise ValueError(f"infer_budget must be >= 1, got {infer_budget}")
         p = artifact.payload
         y1 = np.asarray(y_obs, dtype=np.float64)
         s_obs = (p["fmap"](y1) @ p["coef"])[0] / p["resid_sd"]
-        if p["mode"] == "npe":
-            u = np.clip((y1 - p["fmap"].loc) / p["fmap"].scale, -50.0, 50.0)
-            adj = _npe_draws(p, family, np.concatenate([u, s_obs])[None, :], n_out, rng)
-            w = np.full(adj.shape[0], 1.0 / adj.shape[0])
+        if p["mode"] in ("npe", "blend"):
+            # neural share alpha of the draws; a blend fills the rest from the bank posterior
+            alpha = 1.0 if p["mode"] == "npe" else float(p["blend"])
+            n_npe = round(alpha * n_out)
+            n_bank = n_out - n_npe
+            parts_x: list[np.ndarray] = []
+            parts_w: list[np.ndarray] = []
+            if n_npe > 0:
+                xin = np.concatenate([p["fmap"].standardize(y1)[0], s_obs])
+                th = _neural_draws(p, family, xin, n_npe, rng)[0]
+                parts_x.append(th)
+                parts_w.append(np.full(th.shape[0], (alpha if n_bank > 0 else 1.0) / th.shape[0]))
+            if n_bank > 0:
+                k = int(max(1, min(p["k"], p["theta"].shape[0] - 1)))
+                adj_b, raw_b, w_b = _local_posterior(p, s_obs, k, p["adjust"], p["cols"], max_draws=n_bank)
+                if p["adjust"] != "none":
+                    adj_b = _support_guard(family, adj_b, raw_b)
+                parts_x.append(adj_b)
+                parts_w.append(w_b * ((1.0 - alpha) if n_npe > 0 else 1.0))
+            adj = np.vstack(parts_x)
+            w = np.concatenate(parts_w)
+            w = w / w.sum()
         else:
             k = int(max(1, min(p["k"], p["theta"].shape[0] - 1)))
             adj, raw, w = _local_posterior(p, s_obs, k, p["adjust"], p["cols"], max_draws=n_out)

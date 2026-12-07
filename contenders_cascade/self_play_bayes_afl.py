@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import numpy as np
+from scipy.linalg import solve_triangular
 from scipy.optimize import minimize
 from scipy.special import gammaln, logsumexp
 
@@ -164,12 +165,33 @@ def overdispersed_inits(rng: np.random.Generator, n: int, dim: int, scale: float
 # ---------------------------------------------------------------------------
 
 
-def _mvt_logpdf(x: np.ndarray, mu: np.ndarray, chol: np.ndarray, df: float) -> np.ndarray:
-    d = x.shape[1]
-    u = np.linalg.solve(chol, (x - mu).T).T
-    r2 = np.sum(u * u, axis=1)
-    c = gammaln(0.5 * (df + d)) - gammaln(0.5 * df) - 0.5 * d * math.log(df * math.pi) - float(np.sum(np.log(np.diag(chol))))
-    return c - 0.5 * (df + d) * np.log1p(r2 / df)
+class _DefensiveMixture:
+    """log q for ``sum_k w_k t_df(mu_k, L_k L_k^T) + w_b N(mu_b, L_b L_b^T)``.
+
+    Normalizing constants and inverse Cholesky factors are computed once; every call is
+    one stacked ``(K, n, d)`` product instead of ``K + 1`` LU solves."""
+
+    def __init__(self, mus: np.ndarray, chols: list[np.ndarray], w_chart: float, df: float,
+                 broad_mu: np.ndarray, broad_chol: np.ndarray, w_broad: float) -> None:
+        d = mus.shape[1]
+        eye = np.eye(d)
+        self.mus = mus
+        self.df = df
+        self.inv_t = np.stack([solve_triangular(c, eye, lower=True, check_finite=False).T for c in chols])
+        c_t = gammaln(0.5 * (df + d)) - gammaln(0.5 * df) - 0.5 * d * math.log(df * math.pi)
+        self.c_k = np.array([math.log(w_chart) + c_t - float(np.sum(np.log(np.diag(c)))) for c in chols])
+        self.broad_mu = broad_mu
+        self.broad_inv_t = solve_triangular(broad_chol, eye, lower=True, check_finite=False).T
+        self.c_b = math.log(w_broad) - 0.5 * d * math.log(2 * math.pi) - float(np.sum(np.log(np.diag(broad_chol))))
+        self.d = d
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        u = (x[None, :, :] - self.mus[:, None, :]) @ self.inv_t  # (K, n, d)
+        r2 = np.sum(u * u, axis=2)
+        terms = self.c_k[:, None] - 0.5 * (self.df + self.d) * np.log1p(r2 / self.df)
+        ub = (x - self.broad_mu) @ self.broad_inv_t
+        tb = self.c_b - 0.5 * np.sum(ub * ub, axis=1)
+        return logsumexp(np.vstack([terms, tb[None, :]]), axis=0)
 
 
 @dataclass
@@ -244,14 +266,7 @@ class IndependentOracle:
         K = len(charts)
         w_chart = 0.75 / K
 
-        def logq(x: np.ndarray) -> np.ndarray:
-            terms = [math.log(w_chart) + _mvt_logpdf(x, mus[k], chols[k], 4.0) for k in range(K)]
-            u = np.linalg.solve(broad_chol, (x - broad_mu).T).T
-            terms.append(
-                math.log(0.25) - 0.5 * np.sum(u * u, 1) - 0.5 * d * math.log(2 * math.pi)
-                - float(np.sum(np.log(np.diag(broad_chol))))
-            )
-            return logsumexp(np.stack(terms), axis=0)
+        logq = _DefensiveMixture(mus, chols, w_chart, 4.0, broad_mu, broad_chol, 0.25)
 
         def sample_q(n: int) -> np.ndarray:
             which = rng.choice(K + 1, size=n, p=[w_chart] * K + [0.25])
@@ -281,9 +296,14 @@ class IndependentOracle:
         rw_scale = np.full(K, 2.38 / math.sqrt(d))
         for _ in range(self.max_temps):
             delta = np.where(np.isfinite(lp), lp - lq, -np.inf)
+            # -inf rows carry zero weight at every positive increment: the bisection only
+            # needs the finite ones (N stays the full population size)
+            delta_f = delta[np.isfinite(delta)]
 
-            def cess_of(db: float) -> float:
-                a = db * delta
+            def cess_of(db: float, delta_f: np.ndarray = delta_f) -> float:
+                if delta_f.size == 0:
+                    return math.nan  # zero mass: never meets the CESS target (as before)
+                a = db * delta_f
                 a = a - np.max(a)
                 w = np.exp(a)
                 return float(w.sum() ** 2 / (N * np.sum(w * w)))
@@ -295,6 +315,8 @@ class IndependentOracle:
                 for _ in range(40):
                     mid = 0.5 * (lo + hi)
                     lo, hi = (mid, hi) if cess_of(mid) >= self.cess else (lo, mid)
+                    if hi - lo <= 1e-12:
+                        break
                 nb = beta + max(lo, 1e-5)
             a = (nb - beta) * delta
             w = np.exp(a - logsumexp(a))

@@ -31,14 +31,16 @@ from typing import Any
 
 import numpy as np
 
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/content/work"))
 OUT_JSON = Path(os.environ.get("OUT_JSON", "/content/out.json"))
 DEMO_JSON = Path(os.environ.get("DEMO_JSON", "/content/demo_data.json"))
 N_SEEDS = int(os.environ.get("N_SEEDS", "5"))
-ES_MAX_EVALS = int(os.environ.get("ES_MAX_EVALS", "120000"))
+# 0 = uncapped (iteration-bounded): compiled-Stan arms then run natively through
+# `numenomics_run_cascade_stan`. A positive value is a hard cap, which `CascadeFFI` enforces
+# exactly through the metered BridgeStan adapter instead of the native entry point.
+ES_MAX_EVALS = int(os.environ.get("ES_MAX_EVALS", "0"))
 INSTALL_STAN_DEPS = os.environ.get("INSTALL_STAN_DEPS", "0") == "1"
 
 _HERE = Path(__file__).resolve()
@@ -249,38 +251,24 @@ class _EightSchoolsAnalyticOracle:
         return lp
 
 
-class _BridgeStanOracle:
-    """Wrapper around `bridgestan.StanModel` matching `CascadeFFI` oracle protocol."""
+class _StanLibraryTarget:
+    """Native-capable compiled-Stan target (the `harness.stan_targets.StanTarget` protocol).
 
-    def __init__(self, bs_model: Any, *, tmpdir: tempfile.TemporaryDirectory[str] | None = None) -> None:
+    Exposes the compiled model library and data path, so `CascadeFFI` runs uncapped requests
+    through `numenomics_run_cascade_stan` (no Python callbacks) and hard-capped ones through its
+    metered, domain-error-safe `_SafeStanOracle` adapter over `sampling_target()`. It has no
+    `log_density_gradient` of its own, so it is never wrapped as a Python density callback.
+    """
+
+    def __init__(self, bs_model: Any, data_path: Path, *, tmpdir: tempfile.TemporaryDirectory[str] | None = None) -> None:
         self._m = bs_model
         self._tmpdir = tmpdir
+        self.library = Path(bs_model.lib_path)
+        self.data_path = Path(data_path)
         self.dim = int(bs_model.param_unc_num())
 
-    def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
-        arr = np.ascontiguousarray(theta, dtype=np.float64)
-        zeros = np.zeros(self.dim, dtype=np.float64)
-        if not np.all(np.isfinite(arr)):
-            return -math.inf, zeros
-        try:
-            lp, grad = self._m.log_density_gradient(arr)
-        except (RuntimeError, ValueError, FloatingPointError, OverflowError):
-            return -math.inf, zeros
-        lp_f = float(lp)
-        g_arr = np.asarray(grad, dtype=np.float64)
-        if not math.isfinite(lp_f) or not np.all(np.isfinite(g_arr)):
-            return -math.inf, zeros
-        return lp_f, g_arr
-
-    def log_density(self, theta: np.ndarray) -> float:
-        arr = np.ascontiguousarray(theta, dtype=np.float64)
-        if not np.all(np.isfinite(arr)):
-            return -math.inf
-        try:
-            lp_f = float(self._m.log_density(arr))
-        except (RuntimeError, ValueError, FloatingPointError, OverflowError):
-            return -math.inf
-        return lp_f if math.isfinite(lp_f) else -math.inf
+    def sampling_target(self) -> Any:
+        return self._m
 
 
 def _copy_stan_to_tempdir(
@@ -317,7 +305,8 @@ def _load_eight_schools_oracle(
 
         tmpdir, tmp_stan, tmp_data = _copy_stan_to_tempdir(stan_file, data_file, stack=stack)
         m = bs.StanModel(str(tmp_stan), data=str(tmp_data))
-        return _BridgeStanOracle(m, tmpdir=None if stack is not None else tmpdir), "bridgestan", m
+        target = _StanLibraryTarget(m, tmp_data, tmpdir=None if stack is not None else tmpdir)
+        return target, "bridgestan_native_capable", m
     except Exception as exc:
         if tmpdir is not None and stack is None:
             tmpdir.cleanup()

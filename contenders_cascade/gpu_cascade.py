@@ -1,4 +1,19 @@
-"""Numenomics Cascade: lean JAX GPU-T4 path for `posterior/gpu-T4/gpu`.
+"""Numenomics Cascade: GPU-T4 path for `posterior/gpu-T4/gpu` (zero CUDA in this module).
+
+Backend order (``NUMENOMICS_GPU_BACKEND=auto|vulkan|jax``, default ``auto``):
+
+  1. Native vendor-neutral Vulkan: data-defined targets with an exact native form (isotropic-
+     prior Bayesian logistic regression) run in the Rust `VulkanCascadeEngine` through
+     `numenomics_run_vulkan_cascade_raw` (`_json` on older libraries; `wgpu` SHADER_F64; the
+     engine falls back to CPU FP64 itself). The device label is derived here from the run's
+     `backend_used` and the adapter probe: ``vulkan:gpu:<adapter>`` only for a hardware Vulkan
+     GPU that really executed the run, otherwise ``cpu:fp64`` (CpuReference),
+     ``vulkan:cpu:<adapter>`` (software Vulkan: llvmpipe/lavapipe/SwiftShader) or
+     ``mixed:vulkan+cpu:<adapter>``. ``vulkan`` (forced) raises unless a hardware Vulkan GPU
+     executed the run. The output is kept only if it passes the same PSIS/ESS gate as Tier-0.
+  2. JAX/XLA fallback for targets without a native form (`make_jax_log_density`), CPU only:
+     JAX is pinned to the CPU platform and a visible CUDA device makes the run raise
+     `UnsupportedTargetError` (zero-CUDA policy: this module never executes on CUDA).
 
 Implements CASCADE_DESIGN.md §2 item 1 (the "<= 2 XLA kernels" GPU path) as a sibling
 contender. It never edits or monkey-patches `apin_eval/`; it only imports the public
@@ -52,6 +67,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -1000,6 +1016,341 @@ def build_smc_kernel(lp_fn: Callable, q0: DefensiveMixture, betas: np.ndarray, c
 
 
 # ---------------------------------------------------------------------------
+# Native vendor-neutral Vulkan (`wgpu` SHADER_F64) path via `libnumenomics_ffi.so`
+# ---------------------------------------------------------------------------
+#
+# Zero-CUDA policy: this module never imports a CUDA runtime. The native path calls the Rust
+# `VulkanCascadeEngine` (Vulkan SHADER_F64, CPU FP64 fallback inside Rust) through ctypes.
+# JAX/XLA is kept only as the fallback for targets the native engine cannot express.
+
+GPU_BACKEND_ENV = "NUMENOMICS_GPU_BACKEND"  # auto | vulkan | jax
+_NATIVE_PARTICLES = 16_384
+
+
+class VulkanFFI:
+    """ctypes bridge to `numenomics_vulkan_probe_json` and the Vulkan cascade runners.
+
+    `run` prefers `numenomics_run_vulkan_cascade_raw` (draws and log-weights written straight
+    into preallocated NumPy buffers, only the small summary crosses as JSON) and falls back to
+    `numenomics_run_vulkan_cascade_json` on an older library without the raw symbol.
+    """
+
+    def __init__(self, lib_path: str | Path) -> None:
+        import ctypes
+
+        from contenders_cascade import _native
+
+        self._ct = ctypes
+        self._native = _native
+        lib = _native.load_cdll(lib_path)  # error / string-free signatures already bound
+        self.lib = lib
+        self.has_probe = hasattr(lib, "numenomics_vulkan_probe_json")
+        self.has_raw = hasattr(lib, "numenomics_run_vulkan_cascade_raw")
+        self.has_run = self.has_raw or hasattr(lib, "numenomics_run_vulkan_cascade_json")
+        pvp = ctypes.POINTER(ctypes.c_void_p)
+        dp, sz = ctypes.POINTER(ctypes.c_double), ctypes.c_size_t
+        if self.has_probe:
+            lib.numenomics_vulkan_probe_json.argtypes = [pvp, pvp]
+            lib.numenomics_vulkan_probe_json.restype = ctypes.c_int
+        if hasattr(lib, "numenomics_run_vulkan_cascade_json"):
+            lib.numenomics_run_vulkan_cascade_json.argtypes = [ctypes.c_char_p, pvp, pvp]
+            lib.numenomics_run_vulkan_cascade_json.restype = ctypes.c_int
+        if self.has_raw:
+            lib.numenomics_run_vulkan_cascade_raw.argtypes = [ctypes.c_char_p, dp, sz, dp, sz, pvp, pvp]
+            lib.numenomics_run_vulkan_cascade_raw.restype = ctypes.c_int
+
+    def _take_json(self, rc: int, out: Any, err: Any, fn: str) -> dict[str, Any]:
+        if rc != 0:
+            if out.value:
+                self._native.take_string(self.lib, out)
+            raise RuntimeError(f"{fn} failed (rc={rc}): {self._native.consume_error(self.lib, err)}")
+        text = self._native.take_string(self.lib, out)
+        return json.loads(text or "{}")
+
+    def probe(self) -> dict[str, Any]:
+        ct = self._ct
+        out, err = ct.c_void_p(), ct.c_void_p()
+        rc = self.lib.numenomics_vulkan_probe_json(ct.byref(out), ct.byref(err))
+        return self._take_json(rc, out, err, "numenomics_vulkan_probe_json")
+
+    def run(self, spec: dict[str, Any], n_particles: int, dim: int) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """``(draws (n, dim), log_weights (n,), summary)`` for one native Vulkan cascade run."""
+        ct = self._ct
+        spec_bytes = json.dumps(spec).encode("utf-8")
+        out, err = ct.c_void_p(), ct.c_void_p()
+        if not self.has_raw:
+            res = self._take_json(
+                self.lib.numenomics_run_vulkan_cascade_json(spec_bytes, ct.byref(out), ct.byref(err)),
+                out, err, "numenomics_run_vulkan_cascade_json",
+            )
+            draws = np.asarray(res.pop("draws"), dtype=np.float64).reshape(-1, dim)
+            lw = np.asarray(res.pop("log_weights"), dtype=np.float64)
+            return draws, lw, res
+        draws = np.empty((n_particles, dim), dtype=np.float64)
+        lw = np.empty(n_particles, dtype=np.float64)
+        dp = ct.POINTER(ct.c_double)
+        rc = self.lib.numenomics_run_vulkan_cascade_raw(
+            spec_bytes, draws.ctypes.data_as(dp), draws.size, lw.ctypes.data_as(dp), lw.size,
+            ct.byref(out), ct.byref(err),
+        )
+        summary = self._take_json(rc, out, err, "numenomics_run_vulkan_cascade_raw")
+        n = int(summary.get("n_draws", n_particles))
+        n = min(max(n, 0), n_particles)
+        return draws[:n], lw[:n], summary
+
+
+_VULKAN_CACHE: list[VulkanFFI | None] = []
+
+
+def get_vulkan_ffi() -> VulkanFFI | None:
+    """Cached bridge when `libnumenomics_ffi.so` loads and exports the probe and a run symbol."""
+    if _VULKAN_CACHE:
+        return _VULKAN_CACHE[0]
+    ffi: VulkanFFI | None = None
+    try:
+        from contenders_cascade._native import resolve_default_lib_path
+
+        path = resolve_default_lib_path()
+        if path.is_file():
+            cand = VulkanFFI(path)
+            ffi = cand if (cand.has_probe and cand.has_run) else None
+    except Exception:  # noqa: BLE001 - missing/old library; never cache failures
+        ffi = None
+    if ffi is not None:
+        _VULKAN_CACHE.append(ffi)
+    return ffi
+
+
+class UnsupportedTargetError(RuntimeError):
+    """The target has no native Vulkan implementation and no CUDA-free fallback can run it."""
+
+
+_CUDA_PLATFORMS = ("cuda", "gpu")  # "gpu" is the CUDA platform name in older JAX releases
+
+
+def _cuda_free_jax() -> Any:
+    """Import JAX pinned to the CPU platform; raise when any visible device is CUDA-backed.
+
+    Zero-CUDA policy: the platform pin is applied before JAX initializes a backend (the env
+    var before first import, the config flag otherwise). If another module already initialized
+    a CUDA backend, the pin cannot take effect and the run is reported unsupported.
+    """
+    if "jax" not in sys.modules:
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    import jax
+
+    try:
+        jax.config.update("jax_platforms", "cpu")
+    except Exception:  # noqa: BLE001, S110 - backend already initialized: the device check decides
+        pass
+    cuda = [str(dv) for dv in jax.devices() if str(dv.platform).lower() in _CUDA_PLATFORMS]
+    if cuda:
+        raise UnsupportedTargetError(
+            "unsupported: target has no native Vulkan implementation and the only JAX backend "
+            f"available is CUDA ({cuda}); gpu_cascade never executes on CUDA (zero-CUDA policy)"
+        )
+    return jax
+
+
+_SOFTWARE_VULKAN_MARKERS = ("llvmpipe", "lavapipe", "swiftshader", "software")
+_HARDWARE_DEVICE_TYPES = ("discretegpu", "integratedgpu", "virtualgpu")
+
+
+def classify_native_device(summary: dict[str, Any], probe: dict[str, Any] | None) -> tuple[str, bool]:
+    """``(device_label, hardware_vulkan_gpu)`` for one native run, derived honestly.
+
+    The run executed on a hardware Vulkan GPU only when its execution path (`backend_used`) is
+    pure Vulkan (contains ``vulkan``, no ``cpu``) AND the probed adapter is a hardware GPU (not
+    ``Cpu``/``Other``/``None`` and not a software rasterizer such as llvmpipe/lavapipe/
+    SwiftShader). The Rust ``device_label`` is not trusted: it says ``vulkan:gpu:`` for any
+    Vulkan adapter, software ones included.
+    """
+    path = str(summary.get("backend_used", "")).lower()
+    probe = probe or {}
+    name = str(probe.get("adapter_name") or "")
+    if not name:
+        label = str(summary.get("device_label", ""))
+        name = label.split(":", 2)[2] if label.count(":") >= 2 else "unknown"
+    if "vulkan" not in path:
+        return "cpu:fp64", False
+    if "cpu" in path:
+        return f"mixed:vulkan+cpu:{name}", False
+    dev_type = str(probe.get("device_type", "")).lower()
+    software = any(m in name.lower() or m in dev_type for m in _SOFTWARE_VULKAN_MARKERS)
+    if software or dev_type not in _HARDWARE_DEVICE_TYPES:
+        return f"vulkan:cpu:{name}", False
+    return f"vulkan:gpu:{name}", True
+
+
+def vulkan_probe() -> dict[str, Any] | None:
+    """`numenomics_vulkan_probe_json` report (with `device_label`), or None when unavailable."""
+    ffi = get_vulkan_ffi()
+    if ffi is None:
+        return None
+    try:
+        return ffi.probe()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _gpu_backend_choice() -> str:
+    choice = os.environ.get(GPU_BACKEND_ENV, "auto").strip().lower()
+    return choice if choice in ("auto", "vulkan", "jax") else "auto"
+
+
+def _blr_laplace(X: np.ndarray, y: np.ndarray, prior_prec: float) -> tuple[np.ndarray, np.ndarray]:
+    """FP64 Newton MAP + inverse Hessian for an isotropic-prior logistic regression."""
+    d = X.shape[1]
+    b = np.zeros(d)
+    for _ in range(30):
+        p = 1.0 / (1.0 + np.exp(-(X @ b)))
+        w = np.maximum(p * (1.0 - p), 1e-12)
+        g = X.T @ (y - p) - prior_prec * b
+        h = (X.T * w) @ X + prior_prec * np.eye(d)
+        step = np.linalg.solve(h, g)
+        b = b + step
+        if float(np.linalg.norm(step)) < 1e-11:
+            break
+    p = 1.0 / (1.0 + np.exp(-(X @ b)))
+    w = np.maximum(p * (1.0 - p), 1e-12)
+    return b, np.linalg.inv((X.T * w) @ X + prior_prec * np.eye(d))
+
+
+def _diag_chart_ess_fraction(cov: np.ndarray, sd: np.ndarray, seed: int, m: int = 2048) -> float:
+    """Pilot ESS/M of a diagonal Gaussian chart against the Laplace Gaussian (host NumPy, no
+    target evaluations). The native engine only accepts diagonal charts, so a strongly
+    correlated posterior is detected here instead of after a full native run."""
+    rng = stage_rng(seed, "STAGE_GATE_PILOT")
+    z = rng.standard_normal((m, sd.size))
+    x = z * sd
+    try:
+        ch = np.linalg.cholesky(0.5 * (cov + cov.T))
+    except np.linalg.LinAlgError:
+        return 0.0
+    from scipy.linalg import solve_triangular
+
+    u = solve_triangular(ch, x.T, lower=True, check_finite=False)
+    lw = -0.5 * np.sum(u * u, axis=0) - float(np.sum(np.log(np.diag(ch)))) + 0.5 * np.sum(z * z, axis=1) + float(np.sum(np.log(sd)))
+    return ess_from_log_weights(lw) / m
+
+
+def _is_exact_blr_target(target: Any) -> bool:
+    """Exact-class + contract check for the isotropic-prior logistic-regression target."""
+    try:
+        from apin_eval.gpu_targets import GPULogisticRegressionTarget
+    except Exception:  # noqa: BLE001 - no apin_eval: nothing maps natively
+        return False
+    if type(target) is not GPULogisticRegressionTarget:
+        return False
+    try:
+        X = np.asarray(target.X, dtype=np.float64)
+        y = np.asarray(target.y, dtype=np.float64)
+        prior_sd = float(target.prior_sd)
+        d = int(target.dim)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if X.ndim != 2 or X.shape[1] != d or y.shape != (X.shape[0],) or not np.all((y == 0.0) | (y == 1.0)):
+        return False
+    if not (math.isfinite(prior_sd) and prior_sd > 0.0 and np.all(np.isfinite(X))):
+        return False
+    return True
+
+
+def native_vulkan_spec(
+    target: Any, seed: int, n_particles: int = _NATIVE_PARTICLES, min_ess_frac: float = 0.15
+) -> dict[str, Any] | None:
+    """JSON spec for `numenomics_run_vulkan_cascade_json`, or None when the target has no exact
+    native form. Only data-defined targets map exactly (no Python callables cross the ABI).
+
+    Only `apin_eval.gpu_targets.GPULogisticRegressionTarget` maps (to
+    `BayesianLogisticRegression`), verified by exact class and finite data/prior shape
+    (zero target-evaluation fingerprinting); any other object, even one exposing `X`, `y`,
+    `prior_sd`, is unsupported (None).
+    """
+    if not _is_exact_blr_target(target):
+        return None
+    X = np.ascontiguousarray(target.X, dtype=np.float64)
+    y = np.ascontiguousarray(target.y, dtype=np.float64)
+    n_obs, d = X.shape
+    prec = 1.0 / float(target.prior_sd) ** 2
+    mu, cov = _blr_laplace(X, y, prec)
+    sd = np.sqrt(np.maximum(np.diag(cov), 1e-300))
+    cov_sym = 0.5 * (cov + cov.T)
+    chol: np.ndarray | None = None
+    try:
+        chol = np.linalg.cholesky(cov_sym)
+    except np.linalg.LinAlgError:
+        try:
+            jitter = 1e-10 * float(np.mean(np.diag(cov_sym)) + 1.0)
+            chol = np.linalg.cholesky(cov_sym + jitter * np.eye(d))
+        except np.linalg.LinAlgError:
+            chol = None
+    chart: dict[str, Any] = {"weight": 1.0, "center": mu.tolist(), "diag_scale": sd.tolist()}
+    if chol is not None and np.all(np.isfinite(chol)) and np.all(np.diag(chol) > 0.0):
+        chart["chol_lower"] = np.ascontiguousarray(np.tril(chol), dtype=np.float64).ravel().tolist()
+    elif _diag_chart_ess_fraction(cov, sd, seed) < min_ess_frac:
+        return None  # Cholesky failed and diagonal chart cannot cover posterior correlation
+    return {
+        "target": {"BayesianLogisticRegression": {
+            "x_flat": X.ravel().tolist(), "y": y.tolist(), "n_obs": int(n_obs), "dim": int(d), "prior_precision": prec,
+        }},
+        "proposal_charts": [chart],
+        "config": {
+            "n_particles": int(n_particles), "n_chains": 16, "n_hmc_steps": 0, "n_leapfrog": 8, "step_size": 0.15,
+            "seed": int(derive_stage_seed(seed, "STAGE_TIER0_PROD")), "prefer_vulkan": True, "adapter_index": None,
+        },
+    }
+
+
+def run_native_vulkan(target: Any, seed: int, cfg: CascadeConfig) -> tuple[np.ndarray | None, dict[str, Any]] | None:
+    """Native Rust Vulkan/FP64 defensive IS. Returns None (caller falls back) when the target is
+    not natively expressible, the library is missing, or the IS gate (PSIS k_hat, ESS) fails."""
+    ffi = get_vulkan_ffi()
+    if ffi is None:
+        return None
+    t_start = time.perf_counter()
+    spec = native_vulkan_spec(target, seed, min_ess_frac=cfg.gate_ess_frac_min)
+    if spec is None:
+        return None
+    d = int(spec["target"]["BayesianLogisticRegression"]["dim"])
+    draws, lw, res = ffi.run(spec, int(spec["config"]["n_particles"]), d)
+    try:
+        probe = ffi.probe()
+    except Exception:  # noqa: BLE001 - no adapter info: cannot verify hardware execution
+        probe = None
+    device_label, hw_gpu = classify_native_device(res, probe)
+    lw = np.where(np.isnan(lw), -np.inf, lw)
+    _, khat = psis(lw)
+    ess = ess_from_log_weights(lw)
+    gate_ok = bool(khat < cfg.gate_khat_max and ess >= cfg.gate_ess_frac_min * len(lw) and log_weight_error(lw, len(draws)) is None)
+    meta: dict[str, Any] = {
+        "method_id": METHOD_ID,
+        "backend": "native_vulkan",
+        "device_label": device_label,
+        "vulkan_hardware_gpu": hw_gpu,
+        "native_device_label_raw": res.get("device_label"),
+        "adapter_name": (probe or {}).get("adapter_name"),
+        "adapter_device_type": (probe or {}).get("device_type"),
+        "backend_used": res.get("backend_used"),
+        "route": "native_tier0",
+        "dtype": "float64",
+        "dim": d,
+        "n_draws": len(draws),
+        "log_Z_hat": _log_mean_exp(lw),
+        "prod_khat": float(khat),
+        "prod_ess": float(ess),
+        "native_elapsed_ms": float(res.get("elapsed_ms", 0.0)),
+        "native_abi": "raw" if ffi.has_raw else "json",
+        "native_gate_passed": gate_ok,
+        "diagnostic_status": "clean" if gate_ok else "flagged",
+        "log_weights": lw,
+        "wall_seconds": time.perf_counter() - t_start,
+    }
+    # On a failed gate the meta still comes back (draws=None) so the caller can report it.
+    return (draws, meta) if gate_ok else (None, meta)  # type: ignore[return-value]
+
+
+# ---------------------------------------------------------------------------
 # Public entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1024,13 +1375,38 @@ def run_gpu_cascade(
     cfg = replace(config or CascadeConfig(), **overrides)
     if dtype not in ("float64", "float32"):
         raise ValueError(f"dtype must be float64 or float32, got {dtype!r}")
+    backend = _gpu_backend_choice()
+    native_note: dict[str, Any] | None = None
+    if backend == "vulkan" and (lp_fn is not None or dtype != "float64" or cfg.force_route is not None):
+        raise RuntimeError(
+            f"{GPU_BACKEND_ENV}=vulkan requires float64, target-backed spec (lp_fn=None), "
+            f"and force_route=None (got dtype={dtype!r}, lp_fn={lp_fn is not None}, force_route={cfg.force_route!r})"
+        )
+    if lp_fn is None and dtype == "float64" and backend != "jax" and cfg.force_route is None:
+        try:
+            native = run_native_vulkan(target, seed, cfg)
+        except Exception as exc:  # noqa: BLE001 - reported in meta, JAX fallback below
+            native, native_note = None, {"native_error": f"{type(exc).__name__}: {exc}"}
+        if native is not None:
+            draws_n, meta_n = native
+            hw_gpu = bool(meta_n.get("vulkan_hardware_gpu"))
+            if draws_n is not None and (hw_gpu or backend == "auto"):
+                # auto keeps a gated CPU/software-Vulkan result, honestly labelled by
+                # `classify_native_device` (never vulkan:gpu:); forced vulkan needs hardware
+                meta_n["wall_seconds"] = time.perf_counter() - t_start
+                return draws_n, meta_n
+            native_note = {k: meta_n[k] for k in ("device_label", "backend_used", "prod_khat", "prod_ess", "native_gate_passed")}
+        if backend == "vulkan":
+            raise RuntimeError(
+                f"{GPU_BACKEND_ENV}=vulkan but no gated run executed on a hardware Vulkan GPU "
+                f"(CpuReference / software Vulkan / failed gate / unsupported target): {native_note}"
+            )
+    jax = _cuda_free_jax()  # zero-CUDA: CPU-only JAX, raises UnsupportedTargetError on CUDA
     if lp_fn is None:
         from apin_eval.gpu_targets import make_jax_log_density
 
         lp_fn = make_jax_log_density(target, dtype=dtype)
     elif dtype == "float64":
-        import jax
-
         jax.config.update("jax_enable_x64", True)
     d = int(dim if dim is not None else target.dim)
     np_dtype = np.float64 if dtype == "float64" else np.float32
@@ -1048,6 +1424,10 @@ def run_gpu_cascade(
     route = cfg.force_route or ("tier0" if gate.passed else ("hmc" if q0.K == 1 else "smc"))
     meta: dict[str, Any] = {
         "method_id": METHOD_ID,
+        "backend": "jax",
+        "jax_platform": "cpu",
+        "device_label": "cpu:jax",
+        "native_attempt": native_note,
         "route": route,
         "route_forced": cfg.force_route is not None,
         "dtype": dtype,
@@ -1267,6 +1647,15 @@ def make_worker_result(target: Any, seed: int, run_id: int, *, parent_wall_secon
     )
 
 
+def worker_devices(meta: dict[str, Any]) -> list[str]:
+    """Devices the run actually executed on: the honest native `device_label` (e.g.
+    ``vulkan:gpu:Tesla T4`` or ``cpu:fp64``) for the Rust path, else the CPU-only JAX devices."""
+    if meta.get("backend") == "native_vulkan":
+        return [str(meta.get("device_label", "cpu:fp64"))]
+    jax = _cuda_free_jax()
+    return [f"{dv.platform}:{getattr(dv, 'device_kind', dv)}" for dv in jax.devices()]
+
+
 def _json_meta(meta: dict[str, Any]) -> dict[str, Any]:
     out = {k: v for k, v in meta.items() if k != "log_weights"}
     return json.loads(json.dumps(out, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)))
@@ -1293,9 +1682,7 @@ def main(argv: list[str] | None = None) -> int:
     target = _build_target(a.case, a.scale)
     draws, meta = run_gpu_cascade(target, a.seed, a.dtype)
     err = _output_error(draws, meta)
-    import jax
-
-    devices = [f"{dv.platform}:{getattr(dv, 'device_kind', dv)}" for dv in jax.devices()]
+    devices = worker_devices(meta)
     if a.out:
         lw = meta["log_weights"]
         np.savez(a.out, draws=draws, log_weights=lw if lw is not None else np.zeros(0),

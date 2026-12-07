@@ -34,13 +34,17 @@ Pipeline (each stage stops as soon as its own evidence says the search is done):
 
 from __future__ import annotations
 
+import ctypes
 import heapq
+import json
 import math
 import time
 from typing import Any, Callable
 
 import numpy as np
 from scipy.stats import qmc
+
+from contenders_cascade import _native
 
 __all__ = ["solve_cascade_opt"]
 
@@ -109,7 +113,9 @@ class _Objective:
         # Set to False when the published gradient disagrees with central differences;
         # `vg` then returns a central-difference gradient built from `value` calls only.
         self.trust_gradient = True
-        self.fd_h = 1e-9 * float(np.max(hi - lo))
+        # ~eps^(1/3) of the box span: balances truncation against float64 cancellation in
+        # central differences (1e-9 lost ~7 significant digits to cancellation)
+        self.fd_h = 6e-6 * float(np.max(hi - lo))
         max_e = getattr(oracle, "max_evaluations", None)
         self.max_evals: int | None = None
         if max_e is not None:
@@ -141,6 +147,16 @@ class _Objective:
         return float(max(0, self.max_evals - self.used()))
 
     def _call(self, fn: Callable[..., Any], *args: Any) -> Any:
+        if self.max_evals is None and not self.exhausted:
+            # no published cap: skip the budget bookkeeping on the hot path
+            self.n_calls += 1
+            try:
+                return fn(*args)
+            except Exception as exc:
+                if _is_budget_error(exc):
+                    self.exhausted = True
+                    raise _BudgetExhausted(str(exc)) from exc
+                raise
         if self.remaining() < 1:
             self.exhausted = True
             raise _BudgetExhausted("published max_evaluations reached")
@@ -184,7 +200,7 @@ class _Objective:
         if not self.trust_gradient:
             return self._vg_fd(x)
         f, g = self._raw_vg(x)
-        if not math.isfinite(f) or not np.all(np.isfinite(g)):
+        if not math.isfinite(f) or not np.isfinite(g).all():
             return math.inf, np.zeros_like(x)
         return f, g
 
@@ -359,10 +375,12 @@ def _proj_lbfgs(
                 h_inv = np.eye(n) * (sy / yy)
             hy = h_inv @ y
             coef = (sy + float(y @ hy)) / (sy * sy)
-            u = coef * step - hy / sy
+            hy_s = hy / sy
+            u = coef * step - hy_s
             # rank-2 BFGS update: H += coef s s^T - (Hy s^T + s Hy^T) / sy
-            h_inv += np.outer(u, step)
-            h_inv -= np.outer(step, hy / sy)
+            # (broadcast outer products: np.outer's argument handling dominates at this size)
+            h_inv += u[:, None] * step
+            h_inv -= step[:, None] * hy_s
         if f - fn <= 1e-16 * max(1.0, abs(f)):
             stall += 1
             if stall >= 4:
@@ -595,7 +613,10 @@ def _basin_search(obj: _Objective, rng: np.random.Generator, clock: _Clock) -> t
         n_guided = len(cands)
         u = rng.standard_normal((n_round, d))
         u *= (rng.random((n_round, 1)) ** (1.0 / d)) / np.linalg.norm(u, axis=1, keepdims=True)
-        for k in range(n_round):
+        # a confirmation round (the previous round already failed to improve) only re-probes
+        # the guided candidates plus half the random restarts at the halved radius
+        n_rand = n_round if no_improve == 0 else n_round // 2
+        for k in range(n_rand):
             cands.append(np.clip(x_best + rho * u[k], lo, hi))
         improved = False
         for i_c, x0 in enumerate(cands):
@@ -684,7 +705,12 @@ def _cmaes_ipop(
     span = hi - lo
     lam0 = 4 + int(3 * math.log(n))
     restart = 0
+    # Checkpoints already behind us (spent by the basin search) are not CMA-ES progress
+    # checks: start at the first future one, or a polished incumbent would end the run on
+    # generation 1.
     checkpoint_idx = 0
+    while checkpoint_idx < len(clock.checkpoints) and clock.elapsed() >= clock.checkpoints[checkpoint_idx]:
+        checkpoint_idx += 1
     last_cp_best = obj.best_f
     while not clock.out():
         lam = lam0 * (2**restart)
@@ -705,6 +731,7 @@ def _cmaes_ipop(
         cov = np.eye(n)
         b_mat = np.eye(n)
         d_vec = np.ones(n)
+        c_inv_sqrt = np.eye(n)
         eigen_gen = 0
         gen = 0
         hist: list[float] = []
@@ -729,7 +756,6 @@ def _cmaes_ipop(
             y_sel = y[order[:mu]]
             old_mean = mean
             mean = mean + sigma * (w @ y_sel)
-            c_inv_sqrt = (b_mat / d_vec) @ b_mat.T
             ps = (1 - cs) * ps + math.sqrt(cs * (2 - cs) * mueff) * (c_inv_sqrt @ ((mean - old_mean) / sigma))
             hsig = float(np.linalg.norm(ps)) / math.sqrt(1 - (1 - cs) ** (2 * gen)) / chi_n < 1.4 + 2 / (n + 1)
             pc = (1 - cc) * pc + (math.sqrt(cc * (2 - cc) * mueff) * (mean - old_mean) / sigma if hsig else 0.0)
@@ -744,6 +770,7 @@ def _cmaes_ipop(
                 cov = np.triu(cov) + np.triu(cov, 1).T
                 ev, b_mat = np.linalg.eigh(cov)
                 d_vec = np.sqrt(np.maximum(ev, 1e-30))
+                c_inv_sqrt = (b_mat / d_vec) @ b_mat.T
             hist.append(run_best)
             # Wall checkpoints: stop when nothing improved since the previous checkpoint.
             while checkpoint_idx < len(clock.checkpoints) and clock.elapsed() >= clock.checkpoints[checkpoint_idx]:
@@ -850,12 +877,237 @@ def _interval_bnb(obj: _Objective, clock: _Clock, time_cap: float) -> float | No
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Native Rust path (`numenomics_opt_minimize`)
+# ---------------------------------------------------------------------------
+
+_RUST_MAX_RUNS = 48
+_RUST_SETTLED_PATIENCE = 6  # fresh-seed settled runs in a row without improvement before stopping
+# wall allowance for those retries: max(floor, fraction of the time to the last improvement)
+_RUST_RETRY_FLOOR_S = 0.015
+_RUST_RETRY_FRACTION = 0.25
+_RUST_CALLBACK_S = 2e-6  # ctypes trampoline + Rust bookkeeping per evaluation (sizing only)
+_RUST_PROBE_EVALS = 8
+_RUST_FIRST_EVALS_PER_DIM = 100  # first run's cap floor: 100 (d + 2) evaluations, x4 per further run
+_RUST_FIRST_EVALS_MAX_PER_DIM = 400  # ... and ceiling, so settled easy targets stay cheap
+_RUST_FIRST_FRACTION = 0.35  # share of the evaluations the clock affords that run 0 may take
+_RUST_INTERVAL_EVALS = 512  # per run: certificate validity scores, its tightness does not
+
+
+def _nextdown2(v: float) -> float:
+    return float(np.nextafter(np.nextafter(v, -np.inf), -np.inf))
+
+
+class _OptCallbacks:
+    """`NumenomicsOptEvalFn` / `GradFn` / `IntervalFn` routed through the `_Objective` gateway.
+
+    The gateway checks the published evaluation budget before every oracle call and tracks
+    the best feasible ``(x, f)``. Past ``eval_deadline`` (objective) or ``interval_deadline``
+    (interval bounds), after budget exhaustion, or after a stored exception, every call
+    returns non-zero at once: Rust reads +inf / "no bound", which never loosens soundness
+    (B&B keeps the parent box). Non-budget exceptions and `BaseException` are re-raised by
+    `reraise` once the native call returns."""
+
+    def __init__(self, obj: _Objective, eval_deadline: float, interval_deadline: float) -> None:
+        self.obj = obj
+        self.eval_deadline = eval_deadline
+        self.interval_deadline = interval_deadline
+        self.error: BaseException | None = None
+        self.eval_fn = _native.OPT_EVAL_FN(self._eval)
+        self.grad_fn = _native.OPT_GRAD_FN(self._grad)
+        self.interval_fn = _native.OPT_INTERVAL_FN(self._interval)
+
+    def _closed(self, deadline: float) -> bool:
+        return self.error is not None or time.perf_counter() >= deadline
+
+    def _guard(self, exc: BaseException) -> int:
+        if not isinstance(exc, _BudgetExhausted):
+            self.error = exc
+        return 1
+
+    def _eval(self, x: Any, dim: int, out_f: Any, _ctx: Any) -> int:
+        if self.obj.exhausted or self._closed(self.eval_deadline):
+            return 1
+        try:
+            f = self.obj.v(np.ctypeslib.as_array(x, shape=(dim,)).copy())
+        except BaseException as exc:  # noqa: BLE001 - see `_guard`
+            return self._guard(exc)
+        if not math.isfinite(f):
+            return 1
+        out_f[0] = f
+        return 0
+
+    def _grad(self, x: Any, dim: int, out_f: Any, out_grad: Any, _ctx: Any) -> int:
+        if self.obj.exhausted or self._closed(self.eval_deadline):
+            return 1
+        try:
+            f, g = self.obj._raw_vg(np.ctypeslib.as_array(x, shape=(dim,)).copy())
+            g = np.ascontiguousarray(g, dtype=np.float64).reshape(-1)
+        except BaseException as exc:  # noqa: BLE001 - see `_guard`
+            return self._guard(exc)
+        if not math.isfinite(f) or g.size != dim or not np.isfinite(g).all():
+            return 1
+        out_f[0] = f
+        ctypes.memmove(out_grad, g.ctypes.data, dim * 8)
+        return 0
+
+    def _interval(self, lo: Any, hi: Any, dim: int, out_lo: Any, out_hi: Any, _ctx: Any) -> int:
+        if self.obj.interval_exhausted or self._closed(self.interval_deadline):
+            return 1
+        try:
+            lb = self.obj.interval_lb(
+                np.ctypeslib.as_array(lo, shape=(dim,)).copy(), np.ctypeslib.as_array(hi, shape=(dim,)).copy()
+            )
+        except BaseException as exc:  # noqa: BLE001 - see `_guard`
+            return self._guard(exc)
+        if lb is None or math.isnan(lb):
+            return 1
+        out_lo[0] = lb
+        out_hi[0] = math.inf  # the oracle publishes no upper enclosure
+        return 0
+
+    def reraise(self) -> None:
+        if self.error is not None:
+            err, self.error = self.error, None
+            raise err
+
+
+def _solve_rust(
+    lib: ctypes.CDLL, oracle: Any, obj: _Objective, clock: _Clock, rng: np.random.Generator, has_interval: bool
+) -> tuple[np.ndarray, float, float | None]:
+    """Repeated `numenomics_opt_minimize` runs sized to the wall clock and the evaluation budget.
+
+    Rust has no wall clock and spends whatever cap it gets, while the referee scores wall
+    time. Runs therefore follow a geometric cap schedule (first cap ``0.35`` of the affordable
+    evaluations, clamped to ``[100, 400] (d + 2)``; x4 per run), clipped to what the measured
+    per-evaluation cost fits in the remaining time. A run that spends its cap grows the next
+    cap while budget and time remain; runs that settle under their cap are repeated with
+    fresh seeds until several in a row fail to improve or the retries outgrow a wall
+    allowance proportional to the time to the incumbent. Every run keeps the interval
+    callback so branch-and-bound can tighten the bound, and the gradient check runs only
+    until a run has trusted the exact gradient. The callbacks enforce the deadline exactly. Every run's lower bound is sound for the global minimum, so the reported bound
+    is the best of them, clipped to ``nextafter^2(f_best)``."""
+    lo, hi = obj.lo, obj.hi
+    d = lo.size
+    t_end = clock.t0 + clock.hard
+    # the certificate keeps a reserve the objective calls may not spend
+    eval_end = t_end - (min(0.03, 0.25 * clock.hard) if has_interval else 0.0)
+    lb_best = -math.inf
+    sec_per_eval: float | None = None
+    try:
+        # cost probe: a few scrambled-Sobol points (tracked incumbents, never wasted)
+        n_probe = int(min(_RUST_PROBE_EVALS, obj.remaining()))
+        t_probe = time.perf_counter()
+        for u in qmc.Sobol(d, scramble=True, seed=rng).random(max(n_probe, 1))[:n_probe]:
+            obj.v(lo + u * (hi - lo))
+        if n_probe:
+            sec_per_eval = (time.perf_counter() - t_probe) / n_probe + _RUST_CALLBACK_S
+    except _BudgetExhausted:
+        pass
+    if sec_per_eval is None:
+        sec_per_eval = 1e-4
+
+    left0 = min(obj.remaining(), max(0.0, eval_end - time.perf_counter()) / sec_per_eval)
+    cap = float(
+        max(
+            _RUST_FIRST_EVALS_PER_DIM * (d + 2),
+            min(_RUST_FIRST_FRACTION * left0, _RUST_FIRST_EVALS_MAX_PER_DIM * (d + 2)),
+        )
+    )
+    grad_trusted = False  # a run reported `used_exact_gradient`: later runs skip the check
+    stale = 0  # consecutive runs without improvement
+    stale_wall = 0.0  # wall spent on them
+    t_improved = 0.0  # elapsed at the last improvement
+    for k in range(_RUST_MAX_RUNS):
+        now = time.perf_counter()
+        left = min(obj.remaining(), max(0.0, eval_end - now) / sec_per_eval)
+        if left < 4 * (d + 2) and not (has_interval and t_end - now > 1e-3 and math.isinf(lb_best)):
+            break
+        max_evals = int(max(1, min(cap, left)))
+        cb = _OptCallbacks(obj, eval_end, t_end)
+        config = {
+            "dim": d,
+            "lower": lo.tolist(),
+            "upper": hi.tolist(),
+            "max_evals": max_evals,
+            "max_interval_evals": _RUST_INTERVAL_EVALS,
+            "seed": int(rng.integers(0, 2**63 - 1)),
+            "check_gradient": not grad_trusted,
+        }
+        f_before = obj.best_f
+        out_x = np.empty(d, dtype=np.float64)
+        out_json = ctypes.c_void_p()
+        n_before = obj.n_calls
+        t_run = time.perf_counter()
+        try:
+            _native.call(
+                lib,
+                "numenomics_opt_minimize",
+                json.dumps(config).encode(),
+                cb.eval_fn,
+                cb.grad_fn,
+                # every run may tighten the sound bound (the best one is reported)
+                cb.interval_fn if has_interval else _native.OPT_INTERVAL_FN(),
+                None,
+                out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_json),
+            )
+            res = json.loads(_native.take_string(lib, out_json) or "{}")
+        finally:
+            cb.reraise()
+        grad_trusted = grad_trusted or bool(res.get("used_exact_gradient"))
+        lb = res.get("lower_bound")
+        if lb is not None and math.isfinite(float(lb)):
+            lb_best = max(lb_best, float(lb))
+        spent = obj.n_calls - n_before
+        if spent > 0:
+            sec_per_eval = max((time.perf_counter() - t_run) / spent, 1e-7)
+        if obj.exhausted or (math.isfinite(lb_best) and obj.best_f - lb_best <= 1e-8):
+            break
+        if time.perf_counter() >= eval_end:
+            break
+        settled = res.get("n_evals", max_evals) < 0.9 * max_evals
+        improved = math.isfinite(obj.best_f) and f_before - obj.best_f > 1e-12 * max(1.0, abs(obj.best_f))
+        run_wall = time.perf_counter() - t_run
+        if improved:
+            stale, stale_wall, t_improved = 0, 0.0, clock.elapsed()
+        else:
+            stale, stale_wall = stale + 1, stale_wall + run_wall
+        if settled:
+            # Rust's basin census stopped under its cap. One census can settle on a shallow
+            # basin (asymmetric double wells): retry with fresh seeds until several in a row
+            # find nothing better, as long as the retries stay cheap next to the search so
+            # far (an expensive unimodal valley is not re-run past the next wall budget).
+            allowance = max(_RUST_RETRY_FLOOR_S, _RUST_RETRY_FRACTION * t_improved)
+            if stale >= _RUST_SETTLED_PATIENCE or stale_wall + run_wall > allowance:
+                break
+        else:
+            # the run spent its whole cap: grow it while budget and time remain (the loop
+            # head stops once fewer than 4 (d + 2) evaluations fit)
+            cap *= 4.0
+    x_best = np.clip(obj.best_x, lo, hi)
+    f_best = float(obj.best_f)
+    f_lb = min(lb_best, _nextdown2(f_best)) if math.isfinite(lb_best) and math.isfinite(f_best) else None
+    return x_best, f_best, f_lb
+
+
 def solve_cascade_opt(oracle: Any, rng: np.random.Generator) -> tuple[np.ndarray, float, float | None]:
-    """Cascade global optimizer with optional sound interval certificate."""
+    """Cascade global optimizer with optional sound interval certificate.
+
+    Runs Rust `cascade_minimize` through `libnumenomics_ffi.so` when it exports
+    `numenomics_opt_minimize` (``NUMENOMICS_NATIVE_OPT=auto|rust``), else the NumPy pipeline."""
     clock = _Clock(oracle)
     lo = np.asarray(oracle.bounds_lo, dtype=np.float64)
     hi = np.asarray(oracle.bounds_hi, dtype=np.float64)
     obj = _Objective(oracle, lo, hi)
+    has_interval = bool(getattr(oracle, "has_interval_oracle", False))
+    lib = _native.native_lib("opt")
+    if lib is not None:
+        return _solve_rust(lib, oracle, obj, clock, rng, has_interval)
+    # Reserve wall time for the certificate: the primal search otherwise runs to the hard
+    # stop and leaves the branch-and-bound only the root box on tight budgets.
+    bnb_reserve = min(0.03, 0.25 * clock.hard) if has_interval else 0.0
+    clock.hard -= bnb_reserve
 
     try:
         if obj.check_gradient(rng):
@@ -871,9 +1123,10 @@ def solve_cascade_opt(oracle: Any, rng: np.random.Generator) -> tuple[np.ndarray
         pass  # the published evaluation limit is reached: keep the incumbent
     x_best = np.clip(obj.best_x, lo, hi)
     f_best = obj.best_f
+    clock.hard += bnb_reserve
 
     f_lb: float | None = None
-    if getattr(oracle, "has_interval_oracle", False):
+    if has_interval:
         # The bound only uses interval calls (never value calls), so it runs even after the
         # evaluation budget is spent; it stops on the wall clock or an interval refusal.
         remaining = max(0.0, clock.hard - clock.elapsed())
