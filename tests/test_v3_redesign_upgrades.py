@@ -2130,34 +2130,6 @@ def test_sol_r1_s4_turn_boundary_tamper_persists_if_file_restored(
         assert ev["normalized_utility"] is None
 
 
-def test_sol_r1_s5_eval_cap_stops_continuation_and_deadline_bounds_scoring(tmp_path: Path) -> None:
-    """S5: Eval exhaustion ends continuation with stopped_reason='eval_cap' and wall_cap skips scoring."""
-    from harness.model_bench import run_offline_campaign
-
-    agent_eval_cap = (
-        "import json\n"
-        "from pathlib import Path\n"
-        "Path('FINAL_SUBMISSION.json').write_text("
-        "json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8')\n"
-    )
-    res = run_offline_campaign(
-        lane="posterior/cpu-1/frontier",
-        release_id="r-s5-evalcap",
-        model="s5-model",
-        agent_cmd=[sys.executable, "-c", agent_eval_cap],
-        wall_cap_seconds=120.0,
-        eval_cap=0,
-        max_continuation_turns=3,
-        min_budget_utilization=0.9,
-        n_holdout_replicates=1,
-        allow_insecure_local_smoke=True,
-        use_unshare_net=False,
-        use_landlock=False,
-    )
-    assert res["campaign"]["stopped_reason"] == "eval_cap"
-    assert res["campaign"]["continuation_turns"] == 1
-
-
 def test_sol_r1_s6_stress_targets_finite_difference_gradients_and_skew_t3_sd(tmp_path: Path) -> None:
     """S6: All 5 stress targets match central finite differences (including funnel at v=±21) & exact skew-t3 SD."""
     import importlib.util
@@ -2400,7 +2372,195 @@ def test_sol_r2_s3_missing_manifest_no_regression_recovery_and_s5_eval_cap_befor
             min_budget_utilization=0.99 if max_turns > 1 else 0.0,
             wall_cap_seconds=60.0,
             n_holdout_replicates=1,
+            allow_insecure_local_smoke=True,
+            use_unshare_net=False,
+            use_landlock=False,
         )
         assert res_s5["campaign"]["stopped_reason"] == "eval_cap"
+        assert res_s5["campaign"]["continuation_turns"] == 1
         # Zero intermediate public scoring calls when eval_cap is already exhausted
         assert eval_splits == [], eval_splits
+
+    # Sol Round 3 S1: Clean cap-reaching turn with a better submission preserves the improvement
+    # during final public comparison and sends ONLY the winner to held-out.
+    import hashlib
+
+    weak_src = (
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    return np.zeros((32, int(oracle.dim)), dtype=np.float64), None\n"
+    )
+    better_src = (
+        "import math, time\n"
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    t0 = time.perf_counter()\n"
+        "    d = int(oracle.dim)\n"
+        "    q = rng.normal(0.0, 0.3, size=d)\n"
+        "    lp, grad = oracle.log_density_gradient(q)\n"
+        "    step = 0.2 / math.sqrt(max(1, d))\n"
+        "    draws = []\n"
+        "    for it in range(600):\n"
+        "        if time.perf_counter() - t0 > float(getattr(budget, 'max_seconds', 2.0)) * 0.7 and len(draws) >= 64:\n"
+        "            break\n"
+        "        p = rng.normal(0.0, 1.0, size=d)\n"
+        "        q_new = q.copy()\n"
+        "        g_new = grad.copy()\n"
+        "        p_new = p + 0.5 * step * g_new\n"
+        "        for _ in range(5):\n"
+        "            q_new = q_new + step * p_new\n"
+        "            lp_new, g_new = oracle.log_density_gradient(q_new)\n"
+        "            p_new = p_new + step * g_new\n"
+        "        p_new = p_new - 0.5 * step * g_new\n"
+        "        log_alpha = (lp_new - 0.5 * float(np.dot(p_new, p_new))) - (lp - 0.5 * float(np.dot(p, p)))\n"
+        "        if np.isfinite(log_alpha) and math.log(max(float(rng.uniform()), 1e-300)) < min(0.0, log_alpha):\n"
+        "            q, lp, grad = q_new, lp_new, g_new\n"
+        "        if it >= 150:\n"
+        "            draws.append(q.copy())\n"
+        "    return np.asarray(draws or [q], dtype=np.float64), None\n"
+    )
+    better_sha = hashlib.sha256(better_src.encode("utf-8")).hexdigest()
+
+    cap_improve_agent = (
+        "import json, os, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "turn = int(os.environ.get('APIN_CONTINUATION_TURN', '1'))\n"
+        f"WEAK_SRC = {weak_src!r}\n"
+        f"BETTER_SRC = {better_src!r}\n"
+        "if turn == 1:\n"
+        "    Path('submission.py').write_text(WEAK_SRC, encoding='utf-8')\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 1}), encoding='utf-8'\n"
+        "    )\n"
+        "else:\n"
+        "    Path('submission.py').write_text(BETTER_SRC, encoding='utf-8')\n"
+        "    subprocess.run([sys.executable, 'public_eval/run_eval.py', 'submission.py'], check=False)\n"
+        "    Path('FINAL_SUBMISSION.json').write_text(\n"
+        "        json.dumps({'submission_path': 'submission.py', 'iterations': 2}), encoding='utf-8'\n"
+        "    )\n"
+    )
+    heldout_shas: list[str] = []
+    orig_holdout = mb._evaluate_submission_on_sealed_holdout
+
+    def _spy_holdout(*args: object, **kwargs: object) -> dict:
+        sub_b = kwargs.get("submission_bytes")
+        if isinstance(sub_b, (bytes, bytearray)):
+            heldout_shas.append(hashlib.sha256(sub_b).hexdigest())
+        return orig_holdout(*args, **kwargs)
+
+    monkeypatch.setattr(mb, "_evaluate_submission_on_sealed_holdout", _spy_holdout)
+    monkeypatch.setattr(mb, "_evaluate_captured_submission_split", orig_eval)
+    pub_panel_builds = 0
+    orig_build_pub = mb._build_public_panel_cases
+
+    def _spy_build_pub(rel: str) -> list:
+        nonlocal pub_panel_builds
+        pub_panel_builds += 1
+        return orig_build_pub(rel)
+
+    monkeypatch.setattr(mb, "_build_public_panel_cases", _spy_build_pub)
+
+    res_cap_win = mb.run_offline_campaign(
+        lane="posterior/cpu-1/frontier",
+        release_id="r-r3-s1-capwin",
+        model="r3-s1-model",
+        agent_cmd=[sys.executable, "-c", cap_improve_agent],
+        eval_cap=1,
+        max_continuation_turns=3,
+        min_budget_utilization=0.99,
+        wall_cap_seconds=120.0,
+        n_holdout_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_cap_win["campaign"]["stopped_reason"] == "eval_cap"
+    assert res_cap_win["campaign"]["continuation_turns"] == 2
+    assert res_cap_win["meta"]["best_snapshot_used"] is False
+    assert res_cap_win["campaign"]["artifact_sha256"] == better_sha
+    assert heldout_shas == [better_sha]
+    assert pub_panel_builds == 1
+
+
+def test_sol_r3_s2_nan_invalid_s4_funnel_diag_and_s5_neg_inf_log_weights(tmp_path: Path) -> None:
+    """S2: all-NaN draws disqualify panel eval. S4: biased funnel diagnoses funnel_neck_bias.
+    S5: run_eval.py and stress_test.py accept -inf log_weights when >=1 weight is finite."""
+    import subprocess
+
+    from apin_eval.panels import build_exact_funnel_10d_case
+    import harness.model_bench as mb
+
+    funnel_case = build_exact_funnel_10d_case(dim=10, eval_n_draws=200, n_calib_runs=4, seed=4242)
+    funnel_tr = mb.UnconstrainedAffineTransform.from_seed(funnel_case.target.dim, 4343)
+
+    # S2: All-NaN draws must mark panel disqualified (never eligible)
+    nan_sub = (
+        b"import numpy as np\n"
+        b"def approximate(oracle, budget, rng):\n"
+        b"    return np.full((32, int(oracle.dim)), np.nan, dtype=np.float64), None\n"
+    )
+    res_nan = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=nan_sub,
+        release_id="r-r3-s2",
+        split="heldout",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_nan["eligibility"] == "disqualified"
+    assert res_nan["normalized_utility"] is None
+    assert any("invalid" in g for g in res_nan["gate_failures"])
+    assert res_nan["per_case"][0]["failure_diagnosis"] == "nan_or_inf"
+
+    # S4: Strongly biased funnel draws (missing neck) must diagnose funnel_neck_bias, not slow_mixing
+    biased_funnel_sub = (
+        b"import numpy as np\n"
+        b"def approximate(oracle, budget, rng):\n"
+        b"    z = rng.normal(2.5, 0.2, size=(200, int(oracle.dim)))\n"
+        b"    return z, None\n"
+    )
+    res_funnel = mb._evaluate_submission_on_sealed_panel(
+        submission_bytes=biased_funnel_sub,
+        release_id="r-r3-s4",
+        split="heldout",
+        panel_with_transforms=[(funnel_case, funnel_tr)],
+        seed_base=4242,
+        n_replicates=1,
+        allow_insecure_local_smoke=True,
+        use_unshare_net=False,
+        use_landlock=False,
+    )
+    assert res_funnel["eligibility"] == "eligible"
+    assert res_funnel["per_case"][0]["failure_diagnosis"] == "funnel_neck_bias"
+
+    # S5: -inf log_weights with >=1 finite weight must be accepted by both run_eval.py and stress_test.py
+    ws = tmp_path / "bundle_r3_s5"
+    mb.build_bench_bundle("posterior/cpu-1/frontier", "r-r3-s5", ws, overwrite=True)
+    weighted_sub = ws / "weighted_neginf_sub.py"
+    weighted_sub.write_text(
+        "import numpy as np\n"
+        "def approximate(oracle, budget, rng):\n"
+        "    z = rng.normal(0.0, 1.0, size=(64, int(oracle.dim)))\n"
+        "    lw = np.zeros(64, dtype=np.float64)\n"
+        "    lw[:8] = -np.inf\n"
+        "    return z, lw\n",
+        encoding="utf-8",
+    )
+    for script_name, list_key in (("run_eval.py", "cases"), ("stress_test.py", "targets")):
+        proc = subprocess.run(
+            [sys.executable, str(ws / "public_eval" / script_name), str(weighted_sub)],
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert len(parsed[list_key]) >= 1
+        for item in parsed[list_key]:
+            assert item["failure_diagnosis"] != "nan_or_inf", (script_name, item)
+            assert item["mean_err_z"] is not None

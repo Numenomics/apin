@@ -665,22 +665,35 @@ def main() -> int:
             z_draws_raw, lw_raw = mod.approximate(oracle, budget, rng)
             wall = time.perf_counter() - t0
             z_arr = np.asarray(z_draws_raw, dtype=np.float64)
-            if z_arr.ndim != 2 or z_arr.shape[0] < 1 or z_arr.shape[1] != oracle.dim or not np.all(np.isfinite(z_arr)):
-                raise ValueError("nan_or_inf")
-            u_draws = oracle.z_to_u(z_arr)
-            if not np.all(np.isfinite(u_draws)):
+            if z_arr.ndim != 2 or z_arr.shape[0] < 1 or z_arr.shape[1] != oracle.dim:
                 raise ValueError("nan_or_inf")
             if lw_raw is None:
-                w = np.full(u_draws.shape[0], 1.0 / u_draws.shape[0], dtype=np.float64)
+                w = np.full(z_arr.shape[0], 1.0 / z_arr.shape[0], dtype=np.float64)
             else:
                 lw_arr = np.asarray(lw_raw, dtype=np.float64).reshape(-1)
-                if lw_arr.shape[0] != u_draws.shape[0] or not np.all(np.isfinite(lw_arr)):
+                if (
+                    lw_arr.shape[0] != z_arr.shape[0]
+                    or np.any(np.isnan(lw_arr))
+                    or np.any(np.isposinf(lw_arr))
+                ):
                     raise ValueError("nan_or_inf")
-                w = np.exp(lw_arr - float(np.max(lw_arr)))
+                max_lw = float(np.max(lw_arr))
+                if not math.isfinite(max_lw):
+                    raise ValueError("nan_or_inf")
+                w = np.exp(lw_arr - max_lw)
                 w_sum = float(np.sum(w))
                 if not math.isfinite(w_sum) or w_sum <= 0.0:
                     raise ValueError("nan_or_inf")
                 w = w / w_sum
+                keep = w > 0.0
+                if not np.all(keep):
+                    z_arr = z_arr[keep]
+                    w = w[keep]
+            if z_arr.shape[0] < 1 or not np.all(np.isfinite(z_arr)):
+                raise ValueError("nan_or_inf")
+            u_draws = oracle.z_to_u(z_arr)
+            if not np.all(np.isfinite(u_draws)):
+                raise ValueError("nan_or_inf")
 
             mean_u = np.sum(w[:, None] * u_draws, axis=0)
             sd_u = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (u_draws - mean_u[None, :]) ** 2, axis=0)))
@@ -1202,22 +1215,35 @@ def main() -> int:
             z_draws_raw, lw_raw = mod.approximate(oracle, budget, rng)
             wall = time.perf_counter() - t0
             z_arr = np.asarray(z_draws_raw, dtype=np.float64)
-            if z_arr.ndim != 2 or z_arr.shape[0] < 1 or z_arr.shape[1] != oracle.dim or not np.all(np.isfinite(z_arr)):
-                raise ValueError("nan_or_inf")
-            u_draws = oracle.z_to_u(z_arr)
-            if not np.all(np.isfinite(u_draws)):
+            if z_arr.ndim != 2 or z_arr.shape[0] < 1 or z_arr.shape[1] != oracle.dim:
                 raise ValueError("nan_or_inf")
             if lw_raw is None:
-                w = np.full(u_draws.shape[0], 1.0 / u_draws.shape[0], dtype=np.float64)
+                w = np.full(z_arr.shape[0], 1.0 / z_arr.shape[0], dtype=np.float64)
             else:
                 lw_arr = np.asarray(lw_raw, dtype=np.float64).reshape(-1)
-                if lw_arr.shape[0] != u_draws.shape[0] or not np.all(np.isfinite(lw_arr)):
+                if (
+                    lw_arr.shape[0] != z_arr.shape[0]
+                    or np.any(np.isnan(lw_arr))
+                    or np.any(np.isposinf(lw_arr))
+                ):
                     raise ValueError("nan_or_inf")
-                w = np.exp(lw_arr - float(np.max(lw_arr)))
+                max_lw = float(np.max(lw_arr))
+                if not math.isfinite(max_lw):
+                    raise ValueError("nan_or_inf")
+                w = np.exp(lw_arr - max_lw)
                 w_sum = float(np.sum(w))
                 if not math.isfinite(w_sum) or w_sum <= 0.0:
                     raise ValueError("nan_or_inf")
                 w = w / w_sum
+                keep = w > 0.0
+                if not np.all(keep):
+                    z_arr = z_arr[keep]
+                    w = w[keep]
+            if z_arr.shape[0] < 1 or not np.all(np.isfinite(z_arr)):
+                raise ValueError("nan_or_inf")
+            u_draws = oracle.z_to_u(z_arr)
+            if not np.all(np.isfinite(u_draws)):
+                raise ValueError("nan_or_inf")
 
             mean_u = np.sum(w[:, None] * u_draws, axis=0)
             sd_u = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (u_draws - mean_u[None, :]) ** 2, axis=0)))
@@ -2905,56 +2931,87 @@ def _evaluate_submission_on_sealed_panel(
         )
         std_score = float(report.weighted_avg_by_rung.get(("candidate", "Standard")) or 0.0)
         exp_score = float(report.weighted_avg_by_rung.get(("candidate", "Exploratory")) or 0.0)
+        for ev in report.evaluated_runs:
+            if ev.status == "invalid":
+                gate_failures.append(
+                    f"{split}:{ev.case_id}[rep={ev.run_id}]: invalid ({ev.error or 'invalid output'})"
+                )
 
         def _diagnose_panel_case(pcase: PanelCase, case_std_score: float) -> str:
-            case_subs = [s for s in submissions if s.case_id == pcase.case_id]
-            if any(s.status == "timeout" for s in case_subs):
+            case_evals = [ev for ev in report.evaluated_runs if ev.case_id == pcase.case_id]
+            if any(ev.status == "timeout" for ev in case_evals):
                 return "timeout"
-            if any(s.status == "crash" for s in case_subs):
+            if any(ev.status == "crash" for ev in case_evals):
+                return "error"
+            if any(ev.status == "invalid" for ev in case_evals):
+                invalid_errs = " ".join(
+                    str(ev.error or "").lower() for ev in case_evals if ev.status == "invalid"
+                )
+                if any(tok in invalid_errs for tok in ("non-finite", "nan", "inf", "finite")):
+                    return "nan_or_inf"
                 return "error"
             if case_std_score >= 0.99:
                 return "ok"
-            ok_subs = [s for s in case_subs if s.status == "ok" and s.draws is not None]
-            if not ok_subs:
+            ok_evals = [ev for ev in case_evals if ev.status == "ok" and ev.functionals is not None]
+            if not ok_evals:
                 return "error"
-            ref_mean = np.array([c.mean for c in pcase.case_spec.coord_refs], dtype=np.float64)
-            ref_sd = np.array([c.sd for c in pcase.case_spec.coord_refs], dtype=np.float64)
-            mean_errs: list[float] = []
-            sd_rel_errs: list[float] = []
-            min_sd_ratios: list[float] = []
-            for s in ok_subs:
-                arr = np.asarray(s.draws, dtype=np.float64)
-                if arr.ndim != 2 or arr.shape[0] < 1 or not np.all(np.isfinite(arr)):
-                    return "nan_or_inf"
-                if s.log_weights is None:
-                    w = np.full(arr.shape[0], 1.0 / arr.shape[0], dtype=np.float64)
-                else:
-                    lw_arr = np.asarray(s.log_weights, dtype=np.float64).reshape(-1)
-                    if lw_arr.shape[0] != arr.shape[0] or not np.all(np.isfinite(lw_arr)):
-                        return "nan_or_inf"
-                    w = np.exp(lw_arr - float(np.max(lw_arr)))
-                    w_sum = float(np.sum(w))
-                    if not math.isfinite(w_sum) or w_sum <= 0.0:
-                        return "nan_or_inf"
-                    w = w / w_sum
-                mu = np.sum(w[:, None] * arr, axis=0)
-                sd = np.sqrt(np.maximum(0.0, np.sum(w[:, None] * (arr - mu[None, :]) ** 2, axis=0)))
-                if not (np.all(np.isfinite(mu)) and np.all(np.isfinite(sd))):
-                    return "nan_or_inf"
-                mean_errs.append(float(np.max(np.abs(mu - ref_mean) / np.maximum(ref_sd, 1e-12))))
-                sd_rel_errs.append(float(np.max(np.abs(sd - ref_sd) / np.maximum(ref_sd, 1e-12))))
-                min_sd_ratios.append(float(np.min(sd / np.maximum(ref_sd, 1e-12))))
-            mean_err_z = max(mean_errs)
-            sd_rel_err = max(sd_rel_errs)
-            min_sd_ratio = min(min_sd_ratios)
+            if any(not math.isfinite(float(ev.functionals.max_mean_err)) for ev in ok_evals):
+                return "nan_or_inf"
+
+            mean_err_z = max(float(ev.functionals.max_mean_err) for ev in ok_evals)
+            spread_err = max(float(ev.functionals.max_spread_err) for ev in ok_evals)
+            signed_spreads = [
+                float(v)
+                for ev in ok_evals
+                for v in ev.functionals.coord_spread_signed.values()
+                if math.isfinite(float(v))
+            ]
+            has_collapsed_spread = any(
+                math.isinf(float(v))
+                for ev in ok_evals
+                for v in ev.functionals.coord_spread_signed.values()
+            )
+            min_sd_ratio = (
+                0.0
+                if has_collapsed_spread
+                else (math.exp(min(signed_spreads)) if signed_spreads else 1.0)
+            )
+            funnel_q_names = {
+                q.name
+                for q in pcase.case_spec.queries
+                if q.kind in ("funnel_neck", "funnel_neck_spread")
+            }
+            mode_q_names = {
+                q.name for q in pcase.case_spec.queries if q.kind == "mode_occupancy"
+            }
+            funnel_q_err = max(
+                (
+                    float(ev.functionals.query_err[qname])
+                    for ev in ok_evals
+                    for qname in funnel_q_names
+                    if qname in ev.functionals.query_err
+                ),
+                default=0.0,
+            )
+            mode_q_err = max(
+                (
+                    float(ev.functionals.query_err[qname])
+                    for ev in ok_evals
+                    for qname in mode_q_names
+                    if qname in ev.functionals.query_err
+                ),
+                default=0.0,
+            )
             diff_str = str(pcase.difficulty or "").lower()
-            if "funnel" in diff_str and mean_err_z > 0.20:
+            if "funnel" in diff_str and (mean_err_z > 0.20 or funnel_q_err > 0.05):
                 return "funnel_neck_bias"
-            if "multimodal" in diff_str and min_sd_ratio < 0.65 and mean_err_z > 0.25:
+            if "multimodal" in diff_str and (
+                (min_sd_ratio < 0.65 and mean_err_z > 0.25) or mode_q_err > 0.10
+            ):
                 return "mode_drop"
             if min_sd_ratio < 0.70 and mean_err_z > 0.35:
                 return "mode_drop"
-            if sd_rel_err > 0.25:
+            if not math.isfinite(spread_err) or spread_err > 0.25:
                 return "scale_mismatch"
             return "slow_mixing"
 
@@ -3054,6 +3111,7 @@ def _evaluate_submission_on_sealed_public(
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
     deadline_monotonic: float | None = None,
+    panel_with_transforms: Sequence[tuple[PanelCase, UnconstrainedAffineTransform]] | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
@@ -3062,7 +3120,11 @@ def _evaluate_submission_on_sealed_public(
     using the exact same `S_standard` protocol as held-out.
     """
     pub_seed = int(hashlib.sha256(f"apin:sealed-public:{release_id}".encode("utf-8")).hexdigest()[:8], 16)
-    panel = _build_public_panel_cases(release_id)
+    panel = (
+        list(panel_with_transforms)
+        if panel_with_transforms is not None
+        else _build_public_panel_cases(release_id)
+    )
     return _evaluate_submission_on_sealed_panel(
         submission_bytes=submission_bytes,
         release_id=release_id,
@@ -3086,6 +3148,7 @@ def _evaluate_captured_submission_split(
     n_replicates: int = 2,
     timeout_per_case_s: float = 15.0,
     deadline_monotonic: float | None = None,
+    panel_with_transforms: Sequence[tuple[PanelCase, UnconstrainedAffineTransform]] | None = None,
     use_unshare_net: bool = True,
     use_landlock: bool = True,
     allow_insecure_local_smoke: bool = False,
@@ -3098,6 +3161,7 @@ def _evaluate_captured_submission_split(
             n_replicates=n_replicates,
             timeout_per_case_s=timeout_per_case_s,
             deadline_monotonic=deadline_monotonic,
+            panel_with_transforms=panel_with_transforms,
             use_unshare_net=use_unshare_net,
             use_landlock=use_landlock,
             allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -3463,6 +3527,10 @@ def run_offline_campaign(
             extra=extra_env,
         )
 
+        # Prebuild the sealed public panel once before the campaign clock starts so
+        # intermediate and final scoring do not burn wall-cap seconds recalibrating MMD.
+        public_panel = _build_public_panel_cases(release_id)
+
         t0 = time.monotonic()
         campaign_deadline = t0 + eff_wall_cap
         stopped_reason = "self_declared"
@@ -3470,11 +3538,13 @@ def run_offline_campaign(
         starter_sha = hashlib.sha256(_STARTER_SUBMISSION_PY.encode("utf-8")).hexdigest()
         agent_error_reason: str | None = None
         agent_exit_or_launch_failed = False
+        timed_out_mid_turn = False
         observed_tamper_reasons: list[str] = []
 
         best_submission_bytes: bytes | None = None
         best_submission_sha: str | None = None
         best_public_score: float = -1.0
+        best_public_eval_raw: dict[str, Any] | None = None
         best_iterations: int = 0
         continuation_turns = 0
         turn_last_eval_sha: str | None = None
@@ -3522,6 +3592,7 @@ def run_offline_campaign(
                         check=False,
                     )
                 except subprocess.TimeoutExpired:
+                    timed_out_mid_turn = True
                     stopped_reason = "wall_cap"
                     break
                 except OSError as exc:
@@ -3590,6 +3661,7 @@ def run_offline_campaign(
                             n_replicates=n_holdout_replicates,
                             timeout_per_case_s=min(15.0, remaining_s),
                             deadline_monotonic=campaign_deadline,
+                            panel_with_transforms=public_panel,
                             use_unshare_net=use_unshare_net,
                             use_landlock=use_landlock,
                             allow_insecure_local_smoke=allow_insecure_local_smoke,
@@ -3605,7 +3677,11 @@ def run_offline_campaign(
                                 best_submission_bytes = t_bytes
                                 best_submission_sha = t_sha
                                 best_public_score = t_score
+                                best_public_eval_raw = turn_pub_eval
                                 best_iterations = max(best_iterations, t_iters)
+                        else:
+                            turn_last_eval_sha = t_sha
+                            turn_last_eval_score = None
                 except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
                     pass
 
@@ -3720,8 +3796,12 @@ def run_offline_campaign(
 
         # Preserve best valid host snapshot across mid-edit wall_cap or later clean regression
         # (ONLY when best_submission_bytes came from a valid zero-exit turn in this campaign;
-        # NEVER fall back on an infra crash / nonzero exit / tamper / over-budget / normal-exit malformed manifest)
+        # NEVER fall back on an infra crash / nonzero exit / tamper / over-budget / normal-exit malformed manifest).
+        # When a clean turn finishes with a new valid candidate that skipped intermediate scoring
+        # (e.g. due to eval_cap, token_cap, or post-turn wall_cap), defer comparison to final public
+        # scoring so genuine final-turn improvements are kept and only the winner goes to held-out.
         used_best_snapshot = False
+        compare_unscored_final_with_best = False
         if (
             not evaluate_starter_directly
             and not is_tampered
@@ -3731,24 +3811,33 @@ def run_offline_campaign(
             and best_submission_bytes is not None
             and best_submission_sha is not None
         ):
-            final_regressed = (
+            wall_cap_interrupted = timed_out_mid_turn or (
+                stopped_reason == "wall_cap"
+                and (submission_missing_or_invalid or not has_final_manifest)
+            )
+            valid_changed_final = (
                 has_final_manifest
                 and not submission_missing_or_invalid
                 and submission_sha is not None
                 and submission_sha != best_submission_sha
+            )
+            final_regressed = (
+                valid_changed_final
+                and turn_last_eval_sha == submission_sha
                 and (
-                    turn_last_eval_sha != submission_sha
-                    or turn_last_eval_score is None
+                    turn_last_eval_score is None
                     or turn_last_eval_score < best_public_score
                 )
             )
-            if stopped_reason == "wall_cap" or final_regressed:
+            if wall_cap_interrupted or final_regressed:
                 submission_bytes = best_submission_bytes
                 submission_sha = best_submission_sha
                 iterations = max(iterations, best_iterations)
                 submission_missing_or_invalid = False
                 agent_error_reason = None
                 used_best_snapshot = True
+            elif valid_changed_final and turn_last_eval_sha != submission_sha:
+                compare_unscored_final_with_best = True
 
         is_agent_infra_error = (
             not evaluate_starter_directly
@@ -3863,10 +3952,34 @@ def run_offline_campaign(
                 submission_bytes=submission_bytes,
                 release_id=release_id,
                 n_replicates=n_holdout_replicates,
+                panel_with_transforms=public_panel,
                 use_unshare_net=use_unshare_net,
                 use_landlock=use_landlock,
                 allow_insecure_local_smoke=allow_insecure_local_smoke,
             )
+            if compare_unscored_final_with_best:
+                cand_eligible = (
+                    public_eval_raw["eligibility"] == "eligible"
+                    and public_eval_raw["native_metric_value"] is not None
+                )
+                if not cand_eligible or float(public_eval_raw["native_metric_value"]) < best_public_score:
+                    assert best_submission_bytes is not None and best_submission_sha is not None
+                    submission_bytes = best_submission_bytes
+                    submission_sha = best_submission_sha
+                    iterations = max(iterations, best_iterations)
+                    used_best_snapshot = True
+                    if best_public_eval_raw is not None:
+                        public_eval_raw = best_public_eval_raw
+                    else:
+                        public_eval_raw = _evaluate_submission_on_sealed_public(
+                            submission_bytes=submission_bytes,
+                            release_id=release_id,
+                            n_replicates=n_holdout_replicates,
+                            panel_with_transforms=public_panel,
+                            use_unshare_net=use_unshare_net,
+                            use_landlock=use_landlock,
+                            allow_insecure_local_smoke=allow_insecure_local_smoke,
+                        )
             heldout_eval_raw = _evaluate_submission_on_sealed_holdout(
                 submission_bytes=submission_bytes,
                 release_id=release_id,

@@ -252,10 +252,10 @@
       const caseRows = cases
         .map(
           (cs) =>
-            `<tr><td class="mono">${esc(cs.case || cs.id || "—")}</td>` +
+            `<tr><td class="mono">${esc(cs.case_id || cs.case || cs.id || "—")}</td>` +
             `<td class="num mono">${isNum(cs.score) ? fmt.score(cs.score, 4) : "—"}</td>` +
             `<td class="num mono">${isNum(cs.wall_s) ? fmt.wall(cs.wall_s) : "—"}</td>` +
-            `<td class="sub">${esc(cs.status || cs.failure_mode || "ok")}</td></tr>`
+            `<td class="sub">${esc(cs.failure_diagnosis || cs.status || cs.failure_mode || "ok")}</td></tr>`
         )
         .join("");
       perCaseHtml =
