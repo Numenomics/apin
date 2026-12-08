@@ -54,6 +54,161 @@
         font-size: 0.9rem;
         color: var(--ink-2);
       }
+      .hand-off .cmd.wrap-text pre {
+        font-size: 0.88rem;
+        line-height: 1.45;
+      }
+      /* Featured round: the one place on this page where a score gets drawn large. */
+      .round {
+        display: grid;
+        grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+        gap: 28px 52px;
+        align-items: start;
+        padding: 30px 0 36px;
+        margin-bottom: 44px;
+        border-top: 1px solid var(--ink);
+        border-bottom: 1px solid var(--rule);
+      }
+      .round-copy {
+        display: grid;
+        gap: 14px;
+        min-width: 0;
+      }
+      .round-kicker {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 14px;
+        font-family: var(--sans);
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: var(--ink-2);
+      }
+      .round-kicker .lane-tag {
+        font-weight: 500;
+        color: var(--ink-2);
+      }
+      .round h2 {
+        font-size: clamp(1.7rem, 3vw, 2.3rem);
+        font-weight: 800;
+        letter-spacing: -0.018em;
+        line-height: 1.05;
+      }
+      .round-sub {
+        max-width: 60ch;
+        color: var(--ink-2);
+        font-size: 0.98rem;
+      }
+      .goal-fig {
+        margin: 10px 0 2px;
+        font-family: var(--sans);
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      .goal-row {
+        position: relative;
+        height: 50px;
+      }
+      .goal-row.under {
+        height: 40px;
+      }
+      .goal-mark {
+        position: absolute;
+        bottom: 7px;
+        display: grid;
+        gap: 1px;
+        padding: 0 7px;
+        white-space: nowrap;
+        line-height: 1.1;
+      }
+      .goal-row.under .goal-mark {
+        bottom: auto;
+        top: 7px;
+      }
+      .goal-mark.flip {
+        transform: translateX(-100%);
+        text-align: right;
+      }
+      .goal-mark b {
+        font-family: var(--display);
+        font-size: 1.62rem;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .goal-mark span {
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        color: var(--ink-2);
+      }
+      .goal-mark.small b {
+        font-family: var(--sans);
+        font-size: 0.92rem;
+        font-weight: 700;
+      }
+      .goal-zero {
+        position: absolute;
+        top: 7px;
+        left: 0;
+        font-size: 0.78rem;
+        color: var(--ink-3);
+      }
+      .goal-track {
+        position: relative;
+        height: 16px;
+        background: var(--sunk);
+        border-radius: 0 2px 2px 0;
+        box-shadow: inset 0 0 0 1px var(--rule);
+      }
+      .goal-track .fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        border-radius: 0 2px 2px 0;
+        background: var(--series-1);
+      }
+      .goal-track .tick {
+        position: absolute;
+        top: -7px;
+        bottom: -7px;
+        width: 0;
+        border-left: 2px solid var(--ink);
+      }
+      .goal-track .tick.base {
+        top: 0;
+        border-left: 2px solid var(--paper);
+        outline: 1px solid var(--ink-3);
+        outline-offset: -1px;
+      }
+      .goal-track .tick.bar {
+        border-left-style: dashed;
+      }
+      .round-line {
+        max-width: 62ch;
+        font-size: 1rem;
+        color: var(--ink-2);
+      }
+      .round-line b {
+        color: var(--ink);
+        font-weight: 600;
+      }
+      .round-side {
+        display: grid;
+        gap: 10px;
+        min-width: 0;
+      }
+      .round-side h3 {
+        font-family: var(--sans);
+        font-size: 0.9rem;
+        font-weight: 700;
+        letter-spacing: 0;
+        color: var(--ink-2);
+      }
+      .round-side table.data td a {
+        font-family: var(--mono);
+        font-weight: 600;
+        font-size: 0.84rem;
+      }
+      .round-side .caption {
+        margin-top: 0;
+      }
       .bench {
         margin: 0;
         display: grid;
@@ -223,6 +378,11 @@
           gap: 36px;
           padding: 40px 0 44px;
         }
+        .round {
+          grid-template-columns: 1fr;
+          padding: 24px 0 28px;
+          margin-bottom: 32px;
+        }
         .ways,
         .arena-grid {
           grid-template-columns: 1fr;
@@ -303,6 +463,32 @@
           </div>
           <figcaption class="caption" id="bench-cap"></figcaption>
         </figure>
+      </section>
+
+      <section class="round" id="featured-round" aria-labelledby="round-title">
+        <div class="round-copy">
+          <div class="round-kicker">
+            <span>Featured round</span>
+            <span id="round-view"></span>
+          </div>
+          <h2 id="round-title">Break 0.50 on Frontier Posteriors</h2>
+          <p class="round-sub" id="round-sub">
+            Single-core Bayesian samplers on multimodal, heavy-tailed Student-t, and 10D Neal's funnel targets under
+            fixed wall-time budgets.
+          </p>
+          <div class="goal-fig" id="round-goal"></div>
+          <p class="round-line" id="round-line">Loading the current leader…</p>
+          <p class="meta-line" id="round-stats"></p>
+          <div class="hero-actions">
+            <a class="btn" id="round-explore" href="/benchmarks/#arena=posterior&amp;profile=cpu-1&amp;suite=frontier">Explore Frontier track</a>
+            <a class="btn quiet" href="/docs/">API &amp; MCP docs</a>
+          </div>
+        </div>
+        <div class="round-side">
+          <h3 id="round-top-h">Top verified runs in this round</h3>
+          <div class="table-scroll"><table class="data" id="round-top" aria-labelledby="round-top-h"></table></div>
+          <p class="caption" id="round-source"></p>
+        </div>
       </section>
 
       <div class="ways">

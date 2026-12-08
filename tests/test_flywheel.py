@@ -352,3 +352,113 @@ def test_reference_summarise_round_trip() -> None:
     assert "lp__" in parsed["series"]
     assert set(halves.keys()) == {"mean", "mcse"}
     assert reference.disputed(ref).shape == (len(ref.series), len(reference.FUNCTIONS))
+
+
+def test_pick_task_and_colab_verify_worker_lease_to_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import hashlib
+
+    # 1. Offline fallback works cleanly
+    rc = cli.main(["pick-task", "--offline", "--arena", "posterior", "--profile", "cpu-1"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["source"] == "local_catalog_fallback"
+    assert out["recommended"]["id"] == "frontier-posterior-cpu1"
+    assert out["session_policy"]["default_minutes"] == 60
+
+    # 2. Live pick_task uses _qs + read_url without TypeError
+    seen_urls: list[str] = []
+
+    def fake_urlopen(req, timeout=10.0):
+        seen_urls.append(req.full_url)
+        return _FakeResponse({"recommended": {"source": "priority_track"}})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    res = flywheel.pick_task(arena="posterior", profile="cpu-1", url="https://flywheel.example.dev")
+    assert res == {"recommended": {"source": "priority_track"}}
+    assert seen_urls[-1] == "https://flywheel.example.dev/api/pick-task?arena=posterior&profile=cpu-1"
+
+    # 3. Lease-to-verdict boundary test on colab_verify_worker using real API response shapes
+    worker_mod = _load_module("colab_verify_worker", REPO_ROOT / "scripts" / "colab_verify_worker.py")
+    src_body = "def approximate(oracle, budget, rng):\n    return rng.normal(size=(4, oracle.dim)), None\n"
+    src_sha = hashlib.sha256(src_body.encode("utf-8")).hexdigest()
+
+    monkeypatch.setattr(
+        flywheel,
+        "verify_queue",
+        lambda **kw: {
+            "items": [
+                # Artifact-only job first — must be skipped before leasing!
+                {"submission_id": "sub:artifact:1", "available": True, "submission": {"source_sha": None, "language": "Python"}},
+                # Inline Python job — should be selected and leased
+                {"submission_id": "sub:test:1", "available": True, "submission": {"source_sha": src_sha, "language": "Python"}},
+            ],
+            "count": 2,
+        },
+    )
+    claimed_ids: list[str] = []
+
+    def fake_claim(**kw):
+        claimed_ids.append(kw["submission_id"])
+        return {
+            "ok": True,
+            "lease": {
+                "submission_id": kw["submission_id"],
+                "arena": "posterior",
+                "hardware_profile": "cpu-1",
+                "suite": "stan_core",
+                "lease_token": "lease-tok-123",
+                "source_sha256": src_sha,
+            },
+            "submission": {"id": kw["submission_id"], "method": "demo_sampler"},
+        }
+
+    monkeypatch.setattr(flywheel, "verify_v3_claim", fake_claim)
+    monkeypatch.setattr(
+        flywheel,
+        "get_submission_source",
+        lambda sub_id, **kw: {"submission_id": sub_id, "sha256": src_sha, "source": src_body},
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "_evaluate_stan_core_via_broker",
+        lambda **kw: {
+            "passed": True,
+            "primary_score": 0.625,
+            "s_exploratory": 0.75,
+            "s_standard": 0.625,
+            "s_precision": 0.25,
+            "wall_s_median": 0.42,
+            "n_replicates": 3,
+            "note": "Verified via OS-confined apin-broker.",
+        },
+    )
+    posted: list[dict[str, Any]] = []
+
+    def fake_verify_result(sub_id, lease_token, passed, **kw):
+        posted.append({"sub_id": sub_id, "lease_token": lease_token, "passed": passed, **kw})
+        return {"ok": True, "state": "verified"}
+
+    monkeypatch.setattr(flywheel, "verify_v3_result", fake_verify_result)
+
+    did_work = worker_mod.process_one_lease(
+        arena="posterior",
+        profile="cpu-1",
+        suite="stan_core",
+        n_replicates=3,
+        max_seconds=16.0,
+        url="https://flywheel.example.dev",
+        token="apfw_test",
+        dry_run=False,
+    )
+    assert did_work is True
+    assert claimed_ids == ["sub:test:1"]
+    assert len(posted) == 1
+    assert posted[0]["sub_id"] == "sub:test:1"
+    assert posted[0]["lease_token"] == "lease-tok-123"
+    assert posted[0]["passed"] is True
+    assert posted[0]["source_sha256"] == src_sha
+    assert posted[0]["note"] == "Verified via OS-confined apin-broker."
+    assert posted[0]["primary_score"] == 0.625

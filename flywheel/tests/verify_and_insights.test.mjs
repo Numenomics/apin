@@ -399,6 +399,9 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     assert.ok(names.includes("flywheel_get_submission"));
     assert.ok(names.includes("flywheel_yardstick_fidelity"));
     assert.ok(names.includes("flywheel_verify_result"));
+    assert.ok(names.includes("flywheel_featured"));
+    assert.ok(names.includes("flywheel_contributors"));
+    assert.ok(names.includes("flywheel_pick_task"));
 
     const call = await reqJson(env, "POST", "/api/mcp", {
       jsonrpc: "2.0",
@@ -409,5 +412,96 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     assert.equal(call.status, 200);
     assert.equal(call.json.result.isError, false);
     assert.equal(call.json.result.structuredContent.submission.id, "sub:search:1");
+  });
+
+  it("serves featured round, contributors/agent standings, handoff-first pick-task, and progression parents", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+
+    // Seed a verified parent and child submission in the featured round (posterior/cpu-1/frontier)
+    const p1 = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:feat:1",
+        method: "anneal_v1",
+        author: "alice",
+        agent_model: "claude-code/claude-fable-5-2",
+        state: "verified",
+        primary_score: 0.42,
+        s_standard: 0.42,
+        wall_s_median: 0.12,
+      }),
+      ADMIN
+    );
+    assert.equal(p1.status, 201);
+
+    const p2 = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:feat:2",
+        method: "anneal_v2",
+        author: "bob",
+        agent_model: "codex/gpt-6.1-sol",
+        parent_id: "sub:feat:1",
+        delta_summary: "Added adaptive temperature ladder over anneal_v1.",
+        state: "verified",
+        primary_score: 0.55,
+        s_standard: 0.55,
+        wall_s_median: 0.10,
+      }),
+      ADMIN
+    );
+    assert.equal(p2.status, 201);
+
+    // Featured round spotlight
+    const feat = await reqJson(env, "GET", "/api/featured");
+    assert.equal(feat.status, 200);
+    assert.equal(feat.json.round.arena, "posterior");
+    assert.equal(feat.json.round.suite, "frontier");
+    assert.equal(feat.json.leader.id, "sub:feat:2");
+    assert.equal(feat.json.top.length, 2);
+
+    // Progression includes DAG parents for "Passing the baton"
+    const prog = await reqJson(env, "GET", "/api/progression?arena=posterior&profile=cpu-1&suite=frontier");
+    assert.equal(prog.status, 200);
+    const pt2 = prog.json.points.find((p) => p.id === "sub:feat:2");
+    assert.deepEqual(pt2.parents, [{ parent: "sub:feat:1", relation: "incumbent" }]);
+
+    // Contributors & disclosed agent standings
+    const contrib = await reqJson(env, "GET", "/api/contributors?arena=posterior");
+    assert.equal(contrib.status, 200);
+    assert.ok(contrib.json.contributors.some((c) => c.handle === "bob" && c.verified_submissions === 1));
+    assert.ok(contrib.json.agents.some((a) => a.agent_model === "codex/gpt-6.1-sol" && a.verified === 1));
+
+    // Task picker returns priority track first when no handoffs exist
+    const ptNoHandoff = await reqJson(env, "GET", "/api/pick-task?arena=posterior&profile=cpu-1");
+    assert.equal(ptNoHandoff.status, 200);
+    assert.equal(ptNoHandoff.json.recommended.source, "priority_track");
+    assert.equal(ptNoHandoff.json.recommended.track.id, "frontier-posterior-cpu1");
+
+    // Once an open handoff note is posted, pick-task recommends the handoff first
+    await reqJson(
+      env,
+      "POST",
+      "/api/notes",
+      {
+        kind: "hypothesis",
+        arena: "posterior",
+        hardware_profile: "cpu-1",
+        suite: "frontier",
+        title: "Handoff: test tempered slice bridge on 10D Neal funnel",
+        body: "Promising prototype; needs 1s budget verification.",
+      },
+      bearer(aliceTok)
+    );
+    const ptWithHandoff = await reqJson(env, "GET", "/api/pick-task?arena=posterior&profile=cpu-1");
+    assert.equal(ptWithHandoff.status, 200);
+    assert.equal(ptWithHandoff.json.recommended.source, "handoff");
+    assert.ok(ptWithHandoff.json.recommended.handoff.title.includes("Handoff"));
+    assert.ok(ptWithHandoff.json.recommended.handoff.claim_task_id.startsWith("handoff:"));
   });
 });

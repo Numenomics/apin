@@ -718,3 +718,34 @@ def update_note(
     if submission_ids is not None:
         payload["submission_ids"] = list(submission_ids)
     return _request_json("PATCH", f"/api/notes/{_q(note_id)}", payload, url=url, token=token, timeout=timeout)
+
+
+def get_featured(*, url: str | None = None, timeout: float = 10.0) -> dict[str, Any] | None:
+    """Fetch the active Featured Round spotlight and top standings."""
+    return _request_json("GET", "/api/featured", url=read_url(url), token="", timeout=timeout)
+
+
+def get_contributors(
+    *,
+    arena: str | None = None,
+    profile: str | None = None,
+    suite: str | None = None,
+    limit: int = 50,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch community contributor and disclosed-agent standings."""
+    qs = _qs({"arena": arena, "profile": profile, "suite": suite, "limit": int(limit)})
+    return _request_json("GET", f"/api/contributors{qs}", url=read_url(url), token="", timeout=timeout)
+
+
+def pick_task(
+    *,
+    arena: str | None = None,
+    profile: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Fetch a handoff-first, overlap-aware task recommendation from Flywheel."""
+    qs = _qs({"arena": arena, "profile": profile})
+    return _request_json("GET", f"/api/pick-task{qs}", url=read_url(url), token="", timeout=timeout)

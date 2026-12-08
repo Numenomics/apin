@@ -25,7 +25,14 @@ import {
   opSetSubmissionState,
 } from "./routes/submissions.ts";
 import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
-import { opNegativeMemory, opPareto, opYardstickFidelity } from "./routes/insights.ts";
+import {
+  opContributors,
+  opFeatured,
+  opNegativeMemory,
+  opPareto,
+  opPickTask,
+  opYardstickFidelity,
+} from "./routes/insights.ts";
 import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
 import {
@@ -85,6 +92,9 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: /^\/api\/pareto$/, access: "public", op: opPareto },
   { method: "GET", pattern: /^\/api\/negative-memory$/, access: "public", op: opNegativeMemory },
   { method: "GET", pattern: /^\/api\/yardstick-fidelity$/, access: "public", op: opYardstickFidelity },
+  { method: "GET", pattern: /^\/api\/featured$/, access: "public", op: opFeatured },
+  { method: "GET", pattern: /^\/api\/contributors$/, access: "public", op: opContributors },
+  { method: "GET", pattern: /^\/api\/pick-task$/, access: "public", op: opPickTask },
   { method: "GET", pattern: /^\/api\/claims$/, access: "public", op: opListClaims },
   { method: "GET", pattern: /^\/api\/notes$/, access: "public", op: opListNotes },
   { method: "GET", pattern: /^\/api\/notes\/([^/]+)$/, params: ["id"], access: "public", op: opGetNote },

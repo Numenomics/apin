@@ -296,6 +296,259 @@
         color: var(--ink-2);
         margin-bottom: 10px;
       }
+      #quote-note {
+        margin: 0 0 24px;
+      }
+      /* Passing the baton: frontier legs, lineage highlight, and the inline hand-over card */
+      .baton-head {
+        display: grid;
+        gap: 4px;
+        margin-bottom: 12px;
+      }
+      .baton-head h3 {
+        font-size: 1.3rem;
+      }
+      .baton-head p {
+        max-width: 78ch;
+        font-size: 0.93rem;
+        color: var(--ink-2);
+      }
+      .legs {
+        list-style: none;
+        margin: 0 0 14px;
+        padding: 2px 2px 8px;
+        display: flex;
+        overflow-x: auto;
+        font-family: var(--sans);
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      .legs li {
+        position: relative;
+        flex: none;
+        padding-right: 22px;
+      }
+      /* the stretch of track between two legs */
+      .legs li + li::before {
+        content: "";
+        position: absolute;
+        left: -22px;
+        top: 50%;
+        width: 22px;
+        border-top: 1px solid var(--rule-2);
+      }
+      .legs li:last-child {
+        padding-right: 0;
+      }
+      .legs button {
+        appearance: none;
+        display: grid;
+        grid-template-columns: auto auto;
+        gap: 1px 10px;
+        align-items: baseline;
+        text-align: left;
+        padding: 7px 11px 8px;
+        border: 1px solid var(--rule-2);
+        border-radius: var(--r);
+        background: var(--panel);
+        color: var(--ink-2);
+        cursor: pointer;
+      }
+      .legs button:hover {
+        border-color: var(--ink);
+        color: var(--ink);
+      }
+      .legs button[aria-pressed="true"] {
+        background: var(--ink);
+        border-color: var(--ink);
+        color: var(--paper);
+      }
+      .legs .leg-n {
+        grid-column: 1 / -1;
+        font-size: 0.74rem;
+        opacity: 0.75;
+      }
+      .legs .leg-m {
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        font-weight: 600;
+        max-width: 22ch;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .legs .leg-v {
+        font-size: 0.86rem;
+        font-weight: 700;
+      }
+      .legs-empty {
+        margin: 0 0 14px;
+        font-family: var(--sans);
+        font-size: 0.86rem;
+        color: var(--ink-3);
+      }
+      #prog-plot .dot {
+        transition: opacity 0.15s ease;
+      }
+      #prog-plot.has-lineage .dot:not(.is-selected):not(.is-related) {
+        opacity: 0.26;
+      }
+      #prog-plot .sel-ring {
+        fill: none;
+        stroke: var(--ink);
+        stroke-width: 1.8;
+      }
+      #prog-plot .rel-ring {
+        fill: none;
+        stroke: var(--ink-2);
+        stroke-width: 1.2;
+      }
+      #prog-plot .edge {
+        fill: none;
+        stroke: var(--ink);
+        stroke-width: 1.5;
+      }
+      #prog-plot .edge.down {
+        stroke: var(--ink-2);
+        stroke-dasharray: 4 3;
+      }
+      #prog-plot .ref-line.is-related line,
+      #prog-plot .ref-line.is-selected line {
+        stroke: var(--ink);
+        stroke-width: 1.8;
+        opacity: 1;
+      }
+      .baton {
+        margin-top: 16px;
+        padding: 16px 18px 18px;
+        border: 1px solid var(--rule-2);
+        border-left: 3px solid var(--ink);
+        border-radius: var(--r);
+        background: var(--panel);
+        display: grid;
+        gap: 14px;
+      }
+      .baton.is-empty {
+        border-left-width: 1px;
+        border-style: dashed;
+        color: var(--ink-3);
+        font-size: 0.93rem;
+      }
+      .baton-top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 6px 18px;
+      }
+      .baton-top .who {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        min-width: 0;
+      }
+      .baton-top .method-name {
+        font-size: 1rem;
+        overflow-wrap: anywhere;
+      }
+      .baton-score {
+        font-family: var(--display);
+        font-size: 1.7rem;
+        font-weight: 700;
+        line-height: 1;
+        font-variant-numeric: lining-nums tabular-nums;
+      }
+      .baton-score small {
+        margin-left: 8px;
+        font-family: var(--sans);
+        font-size: 0.8rem;
+        font-weight: 500;
+        color: var(--ink-3);
+      }
+      .baton-grid {
+        margin: 0;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 14px 32px;
+      }
+      .baton-grid > div {
+        min-width: 0;
+      }
+      .baton-grid .full {
+        grid-column: 1 / -1;
+      }
+      .baton-grid dt {
+        font-family: var(--sans);
+        font-size: 0.8rem;
+        font-weight: 700;
+        color: var(--ink-3);
+        margin-bottom: 3px;
+      }
+      .baton-grid dd {
+        margin: 0;
+        font-size: 0.96rem;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+      }
+      .baton-grid dd.quiet {
+        color: var(--ink-3);
+      }
+      .baton-links {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        gap: 4px;
+        font-family: var(--sans);
+        font-size: 0.88rem;
+      }
+      .baton-links button {
+        appearance: none;
+        border: 0;
+        background: none;
+        padding: 0;
+        font: 600 0.84rem var(--mono);
+        color: var(--ink);
+        cursor: pointer;
+        text-decoration: underline;
+        text-decoration-color: var(--rule-2);
+        text-underline-offset: 0.18em;
+        text-align: left;
+      }
+      .baton-links button:hover {
+        text-decoration-color: currentColor;
+      }
+      .baton-links span {
+        color: var(--ink-3);
+      }
+      .baton-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .people-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 28px;
+        align-items: start;
+      }
+      .people-grid h3 {
+        font-size: 1.08rem;
+        margin-bottom: 10px;
+      }
+      .people-grid .handle {
+        font-family: var(--mono);
+        font-weight: 600;
+        font-size: 0.86rem;
+      }
+      .people-grid > div:last-child {
+        max-width: 720px;
+      }
+      @media (max-width: 700px) {
+        .baton-grid {
+          grid-template-columns: 1fr;
+        }
+      }
       @media (max-width: 1040px) {
         .prog-board {
           grid-template-columns: 1fr;
@@ -366,6 +619,29 @@
           <div id="suite-desc" class="sub" style="margin-top:4px"></div>
         </div>
       </div>
+
+      <aside class="callout" id="quote-note" aria-labelledby="quote-h">
+        <h2 id="quote-h">Read before quoting</h2>
+        <ul>
+          <li>
+            <b>One run, one budget, one view</b>
+            <code>S(b, Standard)</code> is the share of independent runs that each reach the Standard accuracy rung
+            inside a fixed wall-time budget. It is measured on one unpooled
+            <code>(arena, hardware_profile, suite)</code> view and is never averaged across views.
+          </li>
+          <li>
+            <b>Claimed is not verified</b>
+            A score marked <code>claimed</code> is reported by its author and has not been checked. It orders the
+            verification queue and nothing else. Only a score from an independent referee rerun is official.
+          </li>
+          <li>
+            <b>A high score is local</b>
+            A high score on one suite does not show that a method is correct in general, and it does not carry over
+            to another suite or hardware profile. Quote the rung, budget, hardware profile, and suite with the number.
+          </li>
+        </ul>
+        <p class="view-line" id="quote-view"></p>
+      </aside>
 
       <!-- SUBTAB 1: Standings & Pareto -->
       <section id="panel-standings" aria-label="Standings and Pareto">
@@ -448,13 +724,48 @@
           </aside>
 
           <figure class="figure">
+            <div class="baton-head">
+              <h3 id="baton-h">Passing the baton</h3>
+              <p>
+                Each frontier step takes the lead from the run before it. Select a step or any point to see what it
+                built on, what changed, and who carried it.
+              </p>
+            </div>
+            <ol class="legs" id="baton-legs" aria-label="Frontier steps in order"></ol>
             <div class="plot-legend" id="plot-legend"></div>
             <div id="plot-box">
               <svg class="chart" id="prog-plot" role="group" aria-label="Frontier progression for this track"></svg>
             </div>
             <figcaption class="reading" id="reading"></figcaption>
+            <div class="baton is-empty" id="baton" aria-live="polite" aria-labelledby="baton-h"></div>
           </figure>
         </div>
+
+        <section class="section" id="people-section" aria-labelledby="people-h">
+          <div class="section-head">
+            <div>
+              <h2 id="people-h">People &amp; agents moving the numbers</h2>
+              <p id="people-note">Who posted, verified, and advanced the frontier, and which agents they say they used.</p>
+            </div>
+            <div class="filters">
+              <div class="seg" role="group" aria-label="Contributor scope">
+                <button type="button" data-people-scope="view" aria-pressed="true">This view</button>
+                <button type="button" data-people-scope="all" aria-pressed="false">All tracks</button>
+              </div>
+            </div>
+          </div>
+          <div class="people-grid">
+            <div>
+              <h3 id="people-c-h">Community contributors</h3>
+              <div class="table-scroll"><table class="data" id="people-contributors" aria-labelledby="people-c-h"></table></div>
+            </div>
+            <div>
+              <h3 id="people-a-h">Disclosed agent standings</h3>
+              <div class="table-scroll"><table class="data" id="people-agents" aria-labelledby="people-a-h"></table></div>
+            </div>
+          </div>
+          <p class="caption" id="people-caption"></p>
+        </section>
 
         <section class="section" aria-labelledby="prog-list-h">
           <div class="section-head">

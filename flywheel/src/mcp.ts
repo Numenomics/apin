@@ -29,7 +29,14 @@ import {
   opSetSubmissionState,
 } from "./routes/submissions.ts";
 import { opVerifyClaim, opVerifyQueue, opVerifyResult } from "./routes/verify.ts";
-import { opNegativeMemory, opPareto, opYardstickFidelity } from "./routes/insights.ts";
+import {
+  opContributors,
+  opFeatured,
+  opNegativeMemory,
+  opPareto,
+  opPickTask,
+  opYardstickFidelity,
+} from "./routes/insights.ts";
 import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
 import { opRegister } from "./routes/admin.ts";
@@ -62,6 +69,50 @@ export const MCP_TOOLS: McpTool[] = [
     },
     write: false,
     op: opOverview,
+  },
+  {
+    name: "flywheel_featured",
+    description:
+      "Return the active Featured Round spotlight, live top-5 standings, baseline comparison, and active claim count.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    write: false,
+    op: opFeatured,
+  },
+  {
+    name: "flywheel_pick_task",
+    description:
+      "Handoff-first, overlap-aware task picker returning open handoffs, active claims, session budget rules, and prioritized bottleneck tracks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opPickTask,
+  },
+  {
+    name: "flywheel_contributors",
+    description:
+      "Return community contributor leaderboard (verified runs, frontier advances, lead minutes, negative memory) and disclosed agent/model standings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        suite: str,
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opContributors,
   },
   {
     name: "flywheel_leaderboard",

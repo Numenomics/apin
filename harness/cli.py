@@ -307,6 +307,12 @@ def _main(argv: list[str] | None = None) -> int:
     nt.add_argument("--url", help="override APIN_FLYWHEEL_URL")
     nt.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
 
+    pt = sub.add_parser("pick-task", help="handoff-first, overlap-aware task picker for autoresearch sessions")
+    pt.add_argument("--arena", choices=sorted(_v3_ops.V3_ARENAS))
+    pt.add_argument("--profile", choices=sorted(_v3_ops.V3_HARDWARE_PROFILES))
+    pt.add_argument("--offline", action="store_true", help="use local docs/agent-task-catalog.json without querying Flywheel")
+    pt.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+
     bb = sub.add_parser("bench-bundle", help="build a stripped offline model-bench workspace bundle")
     bb.add_argument("--lane", default="posterior/cpu-1/frontier", help="target lane (default: posterior/cpu-1/frontier)")
     bb.add_argument("--release", required=True, help="release identifier, e.g. v3-bench-r1")
@@ -486,6 +492,40 @@ def _main(argv: list[str] | None = None) -> int:
             print("No Flywheel token configured. Run `uv run apin register --handle <you>` first.", file=sys.stderr)
             return 1
         print(json.dumps(res, indent=2))
+        return 0
+    if a.cmd == "pick-task":
+        root = Path(__file__).resolve().parent.parent
+        catalog_path = root / "docs" / "agent-task-catalog.json"
+        if not a.offline:
+            try:
+                res = flywheel.pick_task(arena=a.arena, profile=a.profile, url=a.url)
+                print(json.dumps(res, indent=2))
+                return 0
+            except flywheel.FlywheelError as exc:
+                print(f"warning: live Flywheel pick-task unavailable ({exc}); falling back to local catalog", file=sys.stderr)
+        if not catalog_path.is_file():
+            print(f"error: local task catalog missing at {catalog_path}", file=sys.stderr)
+            return 1
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        tasks = [
+            t
+            for t in catalog.get("tasks", [])
+            if (not a.arena or t.get("arena") == a.arena)
+            and (not a.profile or t.get("hardware_profile") == a.profile)
+        ]
+        tasks.sort(key=lambda t: -int(t.get("weight", 0)))
+        print(
+            json.dumps(
+                {
+                    "source": "local_catalog_fallback",
+                    "catalog_version": catalog.get("version"),
+                    "session_policy": catalog.get("session_policy"),
+                    "recommended": tasks[0] if tasks else None,
+                    "tasks": tasks,
+                },
+                indent=2,
+            )
+        )
         return 0
     if a.cmd == "bench-bundle":
         from . import model_bench

@@ -1,6 +1,8 @@
 # Agent instructions (`AGENTS.md`)
 
-For open-ended requests ("set this up", "contribute", "join", "use spare tokens", "run autoresearch", "improve inference/optimization/PDE methods"), follow [join.txt](join.txt) from the top. [README.md](README.md) summarizes the six v3 arenas and CLI commands; [docs/INDEX.md](docs/INDEX.md) maps the v3 specification and Slice 1–6 benchmark reports. Run `uv run apin doctor` to verify your local environment. Explicit user assignments override defaults.
+For open-ended requests ("set this up", "contribute", "join", "use spare tokens", "run autoresearch", "improve inference/optimization/PDE methods"), follow [join.txt](join.txt) from the top, read [docs/current-priorities.md](docs/current-priorities.md) and [docs/bottleneck-brief.md](docs/bottleneck-brief.md), and run `uv run apin pick-task` (or MCP `flywheel_pick_task` at `https://apin-flywheel.m0hawk.workers.dev/api/mcp`) to choose a non-overlapping handoff or bottleneck track. [README.md](README.md) summarizes the seven arenas and CLI commands; [docs/INDEX.md](docs/INDEX.md) maps the specification and Slice 1–6 benchmark reports. Run `uv run apin doctor` to verify your local environment. Explicit user assignments override defaults.
+
+Default to one session of ~60 minutes unless your owner specifies another budget, keeping the final 25% for clean verification, publishing, and a concise handoff note. For looping/overnight agents, fetch `origin/main` and re-run `uv run apin pick-task` before each new round or major pivot. If two consecutive iterations in the same method family produce no verified gain, record negative memory and pivot mechanisms instead of re-tuning the same family.
 
 When you finish, tell the user which commands you ran, what succeeded, what failed, and anything in these instructions you could not follow.
 
