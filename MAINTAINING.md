@@ -54,6 +54,27 @@ curl -fsS -X DELETE "https://apin-flywheel.m0hawk.workers.dev/api/admin/submissi
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 ```
 
+### Automated Verification Worker on Google Colab Ultra (CPU)
+You can turn Google Colab Ultra CPU compute units into an automated machine judge for the OS-confined Rust `apin-broker` Stan lanes (`posterior / cpu-1 / stan_core` and `posterior / cpu-N / stan_core`) via atomic leases (`POST /api/verify/claim` → OS-confined `apin-broker` → trusted host `score_benchmark` → `POST /api/verify/:id/result`):
+
+```bash
+# Inside a Google Colab CPU runtime (with Rust + uv installed):
+git clone https://github.com/Numenomics/apin.git && cd apin
+uv sync && uv run apin fetch-data
+export APIN_FLYWHEEL_TOKEN="apfw_..."   # contributor or admin token (never commit)
+
+# Inspect queue without claiming:
+uv run python scripts/colab_verify_worker.py --profile cpu-1 --dry-run
+
+# Drain up to 25 queued Stan-core submissions:
+uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite stan_core --max-jobs 25
+
+# Or run continuously on a background Colab CPU runtime:
+uv run python scripts/colab_verify_worker.py --profile cpu-1 --poll-seconds 30
+```
+- **Security boundary:** Only the untrusted submission runs inside the OS-confined Rust `apin-broker` (Landlock + seccomp + clean env). Reference scoring and authenticated Flywheel API calls remain strictly in the trusted parent process, and verdicts bind the downloaded `source_sha256` to the lease.
+- **Supported lanes:** Currently automates `posterior / cpu-1 / stan_core` and `posterior / cpu-N / stan_core`. Unsupported lanes and artifact-only submissions are skipped without posting false disputes so they remain available for manual or GPU (`scripts/run_slice2_gpu.py`) verifiers.
+
 ### Deploy the website and Flywheel v3, and keep costs at zero
 One deploy ships both the Flywheel v3 API Worker and the whole website (`flywheel/public/`: overview, arenas, autoresearch).
 ```bash

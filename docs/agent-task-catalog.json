@@ -1,0 +1,107 @@
+{
+  "version": "v3-arena-v1",
+  "updated_at": "2026-12-08",
+  "session_policy": {
+    "default_minutes": 60,
+    "verification_reserve_pct": 25,
+    "hill_climb_stop_after_no_gain_rounds": 2,
+    "refresh_checkpoint": "Re-fetch main, live standings, and active claims at each new round or major pivot."
+  },
+  "featured_round": {
+    "id": "round-1-frontier-posterior",
+    "arena": "posterior",
+    "hardware_profile": "cpu-1",
+    "suite": "frontier",
+    "target_score": 0.5,
+    "current_leader": "nonlinear_annealing",
+    "current_score": 0.388889
+  },
+  "tasks": [
+    {
+      "id": "frontier-posterior-cpu1",
+      "arena": "posterior",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier",
+      "weight": 35,
+      "title": "Break 0.50 on Frontier Posteriors (multimodal, Student-t, 10D funnel)",
+      "current_leader": "nonlinear_annealing",
+      "current_score": 0.388889,
+      "target_score": 0.5,
+      "direction": "desc",
+      "repro_cmd": "uv run python scripts/run_slice1_bench.py",
+      "bottleneck": "Local gradient samplers collapse on separated modes and narrow 10D Neal funnel necks under single-run S(b, Standard) scoring.",
+      "existing_checks": [
+        "uv run python scripts/run_slice1_bench.py",
+        "uv run pytest -m 'not slow'"
+      ]
+    },
+    {
+      "id": "gpu-t4-cold-posterior",
+      "arena": "posterior",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "weight": 25,
+      "title": "First >0.0 verified score on cold-cache Colab T4",
+      "current_leader": null,
+      "current_score": 0.0,
+      "target_score": 0.25,
+      "direction": "desc",
+      "repro_cmd": "uv run python scripts/run_slice2_gpu.py --mode local-cpu",
+      "bottleneck": "Cold-cache import + XLA JIT overhead consumes budget and FP32 drift fails FP64 parity checks.",
+      "existing_checks": [
+        "uv run python scripts/run_slice2_gpu.py --mode local-cpu"
+      ]
+    },
+    {
+      "id": "nonconvex-certified-optimum",
+      "arena": "optimum",
+      "hardware_profile": "cpu-1",
+      "suite": "nonconvex_certified",
+      "weight": 20,
+      "title": "Beat multistart L-BFGS (0.333) on non-convex & certified optimization",
+      "current_leader": "multistart_lbfgs",
+      "current_score": 0.333333,
+      "target_score": 0.5,
+      "direction": "desc",
+      "repro_cmd": "uv run apin optimum",
+      "bottleneck": "Deceptive basins defeat local restarts; certified bounds must remain strictly sound (f_lb <= f*) or score 0.0.",
+      "existing_checks": [
+        "uv run apin optimum"
+      ]
+    },
+    {
+      "id": "audit-heldout-diagnostics",
+      "arena": "audit",
+      "hardware_profile": "cpu-1",
+      "suite": "diagnostics",
+      "weight": 10,
+      "title": "Beat nuts_mmd_baseline (0.625 TPR) on held-out posterior fault detection",
+      "current_leader": "nuts_mmd_baseline",
+      "current_score": 0.625,
+      "target_score": 0.7,
+      "direction": "desc",
+      "repro_cmd": "uv run apin arenas --arena audit",
+      "bottleneck": "Fast auditors miss held-out fault families while maintaining 95% Clopper-Pearson FPR UCB.",
+      "existing_checks": [
+        "uv run apin arenas --arena audit"
+      ]
+    },
+    {
+      "id": "sbi-gpu-energy-score",
+      "arena": "sbi",
+      "hardware_profile": "gpu-T4",
+      "suite": "core",
+      "weight": 10,
+      "title": "Beat sbi_npe_nsf (0.728 Energy Score) on simulator-only SBI",
+      "current_leader": "sbi_npe_nsf",
+      "current_score": 0.727708,
+      "target_score": 0.65,
+      "direction": "asc",
+      "repro_cmd": "uv run apin arenas --arena sbi",
+      "bottleneck": "Simulation efficiency under fixed N_sim on sbibm tasks; must beat prior-only negative control (1.369).",
+      "existing_checks": [
+        "uv run apin arenas --arena sbi"
+      ]
+    }
+  ]
+}

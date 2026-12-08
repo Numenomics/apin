@@ -1,4 +1,4 @@
-/* Overview page: live Flywheel stats, 6 arena cards, join prompt, and two-mode interactive
+/* Overview page: live Flywheel stats, featured round, 7 arena cards, join prompt, and two-mode interactive
    browser demo contrasting the mode-hopping trap (pooled vs per-run S(b, r)) with a curved banana. */
 (function () {
   "use strict";
@@ -37,9 +37,169 @@
         $("#live-stats").innerHTML =
           `<span><b>${fmt.int(runs.length)}</b> verified baseline runs</span>` +
           `<span><b>${fmt.int(views.size)}</b> active (arena, profile, suite) views</span>` +
-          `<span><b>6</b> arenas · <b>3</b> hardware profiles</span>`;
+          `<span><b>${ARENAS.length}</b> arenas · <b>3</b> hardware profiles</span>`;
       } catch {
-        $("#live-stats").textContent = "6 arenas · 3 unpooled hardware profiles · verifier-owned scoring";
+        $("#live-stats").textContent = "7 arenas · 3 unpooled hardware profiles · verifier-owned scoring";
+      }
+    }
+  })();
+
+  /* ---------- featured round (live /api/featured, then the static snapshot, then the fixed brief) ---------- */
+
+  const ROUND_DEFAULT = {
+    id: "round-1-frontier-posterior",
+    title: "Break 0.50 on Frontier Posteriors",
+    subtitle:
+      "Single-core Bayesian samplers on multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal's funnel targets under fixed wall-time budgets.",
+    arena: "posterior",
+    hardware_profile: "cpu-1",
+    suite: "frontier",
+    target_score: 0.5,
+    baseline_method: "nutpie_nuts",
+    metric: "S(b, Standard) weighted avg",
+  };
+
+  function roundFromSnapshot(snap) {
+    const R = ROUND_DEFAULT;
+    const num = (v, d) => (apin.isNum(v) ? Number(v) : d);
+    const rows = (snap.runs || []).filter(
+      (r) => r.arena === R.arena && r.hardware_profile === R.hardware_profile && r.suite === R.suite
+    );
+    const ranked = rows
+      .filter((r) => r.state === "verified" && apin.isNum(r.primary_score) && r.role !== "negative_control")
+      .sort(
+        (a, b) =>
+          b.primary_score - a.primary_score ||
+          num(b.s_precision, -1) - num(a.s_precision, -1) ||
+          num(b.s_exploratory, -1) - num(a.s_exploratory, -1) ||
+          num(a.wall_s_median, Infinity) - num(b.wall_s_median, Infinity)
+      );
+    if (!ranked.length) throw new Error("snapshot has no runs for the featured view");
+    return {
+      round: R,
+      ranking: { direction: "desc" },
+      stats: {
+        total_submissions: rows.length,
+        verified_submissions: rows.filter((r) => r.state === "verified").length,
+      },
+      leader: ranked[0],
+      baseline: ranked.find((r) => r.role === "baseline") || null,
+      top: ranked.slice(0, 5),
+      active_claims: null,
+    };
+  }
+
+  function renderRound(data, source) {
+    const round = { ...ROUND_DEFAULT, ...(data.round || {}) };
+    const meta = apin.arenaMeta(round.arena);
+    const asc = (data.ranking && data.ranking.direction) === "asc";
+    const digits = round.arena === "amortized" || round.arena === "sbi" ? 4 : 3;
+    const target = Number(round.target_score);
+    const leader = data.leader || null;
+    const baseline = data.baseline || null;
+    const hash = `arena=${encodeURIComponent(round.arena)}&profile=${encodeURIComponent(round.hardware_profile)}&suite=${encodeURIComponent(round.suite)}`;
+
+    $("#round-title").textContent = round.title;
+    $("#round-sub").textContent = round.subtitle;
+    $("#round-view").innerHTML =
+      `<span class="lane-tag"><i class="swatch" style="background:${meta.color}"></i>` +
+      `${esc(round.arena)} / ${esc(round.hardware_profile)} / ${esc(round.suite)}</span>`;
+    $("#round-explore").setAttribute("href", `/benchmarks/#${hash}`);
+
+    /* The bar: one ruler from 0, with the best baseline, the leader, and the target on it. */
+    const lead = leader && apin.isNum(leader.primary_score) ? Number(leader.primary_score) : null;
+    const base = baseline && apin.isNum(baseline.primary_score) ? Number(baseline.primary_score) : null;
+    const top = Math.max(target, lead ?? 0, base ?? 0);
+    const domain = top > 0 ? (top <= 0.8 ? top / 0.8 : Math.max(1, top)) : 1;
+    const pos = (v) => Math.max(0, Math.min(100, (v / domain) * 100));
+    const pct = (v) => pos(v).toFixed(2) + "%";
+    const mark = (v, cls, big, small, flip) =>
+      `<div class="goal-mark ${cls}${flip ? " flip" : ""}" style="left:${pct(v)}"><b>${esc(big)}</b><span>${esc(small)}</span></div>`;
+    const leadLeft = lead !== null && lead <= target;
+    const targetMark = mark(target, "", fmt.score(target, 2), "the bar", lead !== null && !leadLeft && pos(target) > 30);
+    const leadMark = lead === null ? "" : mark(lead, "", fmt.score(lead, digits), leader.method, leadLeft ? pos(lead) > 40 : false);
+    const baseShown = base !== null && (!leader || baseline.id !== leader.id);
+    $("#round-goal").innerHTML =
+      `<div class="goal-row">${leadMark}${targetMark}</div>` +
+      `<div class="goal-track">` +
+      (lead !== null ? `<i class="fill" style="width:${pct(lead)}"></i>` : "") +
+      (baseShown ? `<i class="tick base" style="left:${pct(base)}"></i>` : "") +
+      `<i class="tick bar" style="left:${pct(target)}"></i></div>` +
+      `<div class="goal-row under">` +
+      (!baseShown || pos(base) > 8 ? `<span class="goal-zero">0</span>` : "") +
+      (baseShown
+        ? `<div class="goal-mark small${pos(base) > 55 ? " flip" : ""}" style="left:${pct(base)}"><b>${fmt.score(base, digits)}</b><span>${esc(baseline.method)}, best baseline</span></div>`
+        : "") +
+      `</div>`;
+    $("#round-goal").setAttribute("role", "img");
+    $("#round-goal").setAttribute(
+      "aria-label",
+      `Target ${fmt.score(target, 2)}` +
+        (lead !== null ? `, leader ${leader.method} at ${fmt.score(lead, digits)}` : "") +
+        (baseShown ? `, best baseline ${baseline.method} at ${fmt.score(base, digits)}` : "")
+    );
+
+    if (lead === null) {
+      $("#round-line").innerHTML = `No verified run yet. The first run to reach <b>${fmt.score(target, 2)}</b> on ${esc(round.metric)} takes the round.`;
+    } else {
+      const cleared = asc ? lead <= target : lead >= target;
+      const gap = Math.abs(target - lead);
+      $("#round-line").innerHTML =
+        `<b>${esc(leader.method)}</b> leads at <b>${fmt.score(lead, digits)}</b> on ${esc(round.metric)}, ` +
+        (cleared ? `clearing the bar by ${fmt.score(gap, digits)}.` : `${fmt.score(gap, digits)} short of the bar.`) +
+        (baseShown ? ` The best baseline, ${esc(baseline.method)}, scores ${fmt.score(base, digits)}.` : "");
+    }
+
+    const st = data.stats || {};
+    const claims = Array.isArray(data.active_claims) ? data.active_claims : null;
+    const nClaims = apin.isNum(st.active_claims) ? Number(st.active_claims) : claims ? claims.length : null;
+    $("#round-stats").innerHTML =
+      (apin.isNum(st.verified_submissions) ? `<span><b>${fmt.int(st.verified_submissions)}</b> verified runs</span>` : "") +
+      (Number(st.claimed_submissions) > 0 ? `<span><b>${fmt.int(st.claimed_submissions)}</b> awaiting verification</span>` : "") +
+      (apin.isNum(st.frontier_steps) ? `<span><b>${fmt.int(st.frontier_steps)}</b> frontier steps</span>` : "") +
+      (nClaims === null
+        ? `<span>active claims need the live API</span>`
+        : `<span><b>${fmt.int(nClaims)}</b> active claim${nClaims === 1 ? "" : "s"}</span>`);
+
+    const rows = data.top || [];
+    $("#round-top").innerHTML = rows.length
+      ? `<thead><tr><th class="num">#</th><th>Method</th><th class="num">${asc ? "Score" : "S(b, Std)"}</th><th class="num">Wall</th></tr></thead><tbody>` +
+        rows
+          .map(
+            (r, i) =>
+              `<tr><td class="rank num">${i + 1}</td>` +
+              `<td><a href="/benchmarks/#${hash}&amp;sub=${encodeURIComponent(r.id)}">${esc(r.method)}</a>` +
+              `${r.role === "baseline" ? ' <span class="pill">baseline</span>' : ""}</td>` +
+              `<td class="num"><strong>${fmt.score(r.primary_score, digits)}</strong></td>` +
+              `<td class="num">${fmt.wall(r.wall_s_median)}</td></tr>`
+          )
+          .join("") +
+        "</tbody>"
+      : '<tbody><tr><td class="empty">No verified runs in this round yet.</td></tr></tbody>';
+
+    const inProgress =
+      claims && claims.length
+        ? ` In progress: ${claims
+            .slice(0, 3)
+            .map((c) => `${esc(c.task_id)} (${esc(c.agent)})`)
+            .join(", ")}${claims.length > 3 ? ", …" : ""}.`
+        : "";
+    $("#round-source").innerHTML =
+      (source === "live"
+        ? "Live from the Flywheel API. Scores are independently verified single-run reliability on this one view."
+        : "Offline snapshot of the verified baseline panel; live claims and frontier steps load with the Worker API.") + inProgress;
+  }
+
+  (async function loadRound() {
+    try {
+      renderRound(await apin.api.featured(), "live");
+    } catch {
+      try {
+        renderRound(roundFromSnapshot(await apin.getJSON("/data/v3_baseline.json")), "snapshot");
+      } catch {
+        renderRound({ round: ROUND_DEFAULT, leader: null, baseline: null, top: [], stats: {}, active_claims: null }, "snapshot");
+        $("#round-line").textContent = "Standings could not be loaded. Open the Frontier track for the current leader.";
+        $("#round-source").textContent = "";
       }
     }
   })();

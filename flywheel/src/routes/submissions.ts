@@ -529,6 +529,24 @@ export const opProgression: Op = async ({ env }, args) => {
   const nextAfter = hasMore && last ? `${String(last.created_at)}|${String(last.id)}` : null;
   const stat = (statRows[0] as unknown as ViewStatRow | undefined) ?? null;
 
+  // Bounded single-parameter lookup of direct DAG parents via json_each() (never hits D1's 100-param bind limit).
+  const parentsByChild = new Map<string, Array<{ parent: string; relation: string }>>();
+  if (slice.length > 0) {
+    const ids = slice.map((r) => String(r.id));
+    const parentRes = await env.DB
+      .prepare(
+        `SELECT child, parent, relation FROM submission_parents
+         WHERE child IN (SELECT value FROM json_each(?))`
+      )
+      .bind(JSON.stringify(ids))
+      .all<{ child: string; parent: string; relation: string }>();
+    for (const row of parentRes.results ?? []) {
+      const list = parentsByChild.get(row.child) ?? [];
+      list.push({ parent: row.parent, relation: row.relation });
+      parentsByChild.set(row.child, list);
+    }
+  }
+
   return out(200, {
     release_id: V3_RELEASE_ID,
     arena,
@@ -561,6 +579,7 @@ export const opProgression: Op = async ({ env }, args) => {
       s_precision: toFiniteNumber(r.s_precision),
       wall_s_median: toFiniteNumber(r.wall_s_median),
       step: Number(r.frontier_step) === 1,
+      parents: parentsByChild.get(String(r.id)) ?? [],
       delta_summary: (r.delta_summary as string | null) ?? null,
       method_summary: String(r.method_summary ?? ""),
       created_at: String(r.created_at),

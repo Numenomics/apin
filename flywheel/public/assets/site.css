@@ -1603,3 +1603,56 @@ table.data .sub {
   font-weight: 700;
   color: var(--ink-2);
 }
+
+/* ---------- callouts (things to read before acting on a number or an endpoint) ---------- */
+
+.callout {
+  display: grid;
+  gap: 12px;
+  padding: 16px 20px 18px;
+  border: 1px solid var(--rule-2);
+  border-left: 3px solid var(--ink);
+  border-radius: var(--r);
+  background: var(--panel);
+}
+
+.callout h2,
+.callout h3 {
+  font-size: 1.12rem;
+}
+
+.callout ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 32px;
+}
+
+.callout li {
+  font-size: 0.93rem;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.callout li b {
+  display: block;
+  margin-bottom: 2px;
+  font-family: var(--sans);
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.callout .view-line {
+  font-family: var(--sans);
+  font-size: 0.86rem;
+  color: var(--ink-3);
+}
+
+@media (max-width: 860px) {
+  .callout ul {
+    grid-template-columns: 1fr;
+  }
+}

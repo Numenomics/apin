@@ -77,6 +77,9 @@ describe("Flywheel v3 bounded-read scale check (5,000 submissions)", () => {
       ["/api/pareto", () => reqJson(env, "GET", "/api/pareto?arena=posterior&profile=cpu-1&suite=frontier")],
       ["/api/yardstick-fidelity", () => reqJson(env, "GET", "/api/yardstick-fidelity?arena=posterior&profile=cpu-1&suite=frontier")],
       ["/api/search", () => reqJson(env, "GET", "/api/search?q=elevator&arena=posterior")],
+      ["/api/featured", () => reqJson(env, "GET", "/api/featured")],
+      ["/api/contributors", () => reqJson(env, "GET", "/api/contributors?arena=posterior")],
+      ["/api/pick-task", () => reqJson(env, "GET", "/api/pick-task?arena=posterior&profile=cpu-1")],
     ];
 
     for (const [label, run] of checks) {

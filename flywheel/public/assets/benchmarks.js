@@ -1,5 +1,7 @@
 /* apin Benchmarks page: populated Track Pills, Suite Pills, Open Tracks drawer,
-   and 3 sub-tabs (Standings & Pareto, Frontier Progression, Research Log & Dead Ends). */
+   and 3 sub-tabs (Standings & Pareto, Frontier Progression, Research Log & Dead Ends).
+   Frontier Progression carries the "Passing the baton" lineage explorer and the
+   contributor / disclosed-agent standings. */
 (function () {
   "use strict";
 
@@ -57,6 +59,10 @@
     fidelity: null,
     progRows: [],
     progNextOffset: null,
+    // Passing the baton (selected progression point) + people & agents
+    selectedId: null,
+    peopleScope: "view",
+    peopleSeq: 0,
     // Log state
     logTab: "memory",
     logRows: [],
@@ -301,6 +307,9 @@
     const sDesc = state.suite && state.suite !== "all" ? apin.suiteDesc(state.arena, state.suite) : "";
     $("#suite-desc").textContent = sDesc ? `Suite ${state.suite}: ${sDesc}` : "";
     $("#cert-filter-wrap").hidden = state.arena !== "optimum";
+    $("#quote-view").innerHTML =
+      `You are reading <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite || "all suites")}</code>, ` +
+      `ranked by ${esc(apin.arenaMeta(state.arena).metric)}. Numbers from other views are not comparable with these.`;
 
     // Single clean Dispatch CTA in Research Log tab
     $("#dispatch-prompt").innerHTML = cmd(apin.arenaPrompt(state.arena, state.profile, state.suite), { prose: true });
@@ -1116,6 +1125,11 @@
     };
     const floor = H - pad.b - 2;
 
+    const lin = lineageFor(state.selectedId);
+    const related = lin ? lin.related : new Set();
+    el.classList.toggle("has-lineage", related.size > 0);
+    const markFor = (id) => (id === state.selectedId ? " is-selected" : related.has(id) ? " is-related" : "");
+
     const ySpan = yMax - yMin;
     const tickDec = ySpan < 0.25 ? 3 : 2;
     for (let k = 0; k <= 4; k += 1) {
@@ -1139,7 +1153,7 @@
       seenLineYs.add(yKey);
       const metaTag = baselineMetaTag(b);
       const gRef = svg("g", {
-        class: "ref-line",
+        class: "ref-line" + markFor(b.id),
         tabindex: 0,
         role: "button",
         "aria-label": `SOTA baseline ${b.method}: ${fmt.score(b.primary_score, digits)}${metaTag ? `, ${metaTag}` : ""}`,
@@ -1193,17 +1207,43 @@
       el.appendChild(svg("text", { class: "end", x: W - pad.r + 8, y: sy(lastStep.primary_score) + 4 }, fmt.score(lastStep.primary_score, digits)));
     }
 
+    // Lineage edges for the selected point: solid from each declared parent, dashed on to its descendants.
+    const xy = new Map(
+      pts.map((p, i) => [
+        p.id,
+        { x: ptX(p, i), y: p.state === "verified" && isNum(p.primary_score) ? sy(p.primary_score) : floor - 3 },
+      ])
+    );
+    if (lin) {
+      const drawEdge = ([from, to], cls) => {
+        const a = xy.get(from);
+        const b = xy.get(to);
+        if (!a || !b) return;
+        const lift = Math.min(34, 10 + Math.abs(b.x - a.x) * 0.12);
+        const d = `M${a.x.toFixed(1)} ${a.y.toFixed(1)}Q${((a.x + b.x) / 2).toFixed(1)} ${(Math.min(a.y, b.y) - lift).toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+        el.appendChild(svg("path", { class: cls, d }));
+      };
+      lin.down.forEach((e) => drawEdge(e, "edge down"));
+      lin.up.forEach((e) => drawEdge(e, "edge"));
+    }
+
     let lastLabelX = -Infinity;
     pts.forEach((p, i) => {
       const x = ptX(p, i);
       const isVerified = p.state === "verified" && isNum(p.primary_score);
       const y = isVerified ? sy(p.primary_score) : floor - 3;
+      const isSelected = p.id === state.selectedId;
       const g = svg("g", {
-        class: "dot",
+        class: "dot" + markFor(p.id),
         tabindex: 0,
         role: "button",
-        "aria-label": `${p.method} by ${p.author}: ${isVerified ? fmt.score(p.primary_score, digits) : p.state}`,
+        "data-id": p.id,
+        "aria-pressed": String(isSelected),
+        "aria-label": `${p.method} by ${p.author}: ${isVerified ? fmt.score(p.primary_score, digits) : p.state}. Select to see what it built on.`,
       });
+      g.appendChild(svg("circle", { cx: x, cy: y, r: 8, fill: "transparent" }));
+      if (isSelected) g.appendChild(svg("circle", { class: "sel-ring", cx: x, cy: y, r: 13 }));
+      else if (related.has(p.id)) g.appendChild(svg("circle", { class: "rel-ring", cx: x, cy: y, r: p.step ? 12 : 8 }));
 
       if (!isVerified) {
         const stroke = p.state === "disputed" ? "var(--bad-mark)" : "var(--ink-3)";
@@ -1228,10 +1268,7 @@
         (p.delta_summary ? `<span class="k">Delta</span> ${esc(clip(p.delta_summary, 140))}<br>` : "") +
         `<span class="k">Summary</span> ${esc(clip(p.method_summary, 160))}`;
       tip.bind(g, pitchTip);
-      const openDot = () => {
-        syncUrl(p.id, true);
-        openSubmissionDrawer(p);
-      };
+      const openDot = () => selectPoint(p.id);
       g.addEventListener("click", openDot);
       g.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
@@ -1244,7 +1281,311 @@
 
     $("#reading").textContent =
       `${fmt.int(pts.length)} contender/control run${pts.length === 1 ? "" : "s"} (${fmt.int(scoredContenders.length)} verified, ${fmt.int(steps.length)} frontier steps)` +
-      `${baselines.length ? ` · ${baselines.length} verified SOTA dotted baseline${baselines.length === 1 ? "" : "s"}` : ""}. Click any point or dotted line for its scorecard.`;
+      `${baselines.length ? ` · ${baselines.length} verified SOTA dotted baseline${baselines.length === 1 ? "" : "s"}` : ""}. Select a point to see its hand-over; click a dotted line for a baseline's scorecard.`;
+  }
+
+  /* ---------- Passing the baton: lineage of the selected progression point ---------- */
+
+  const scoreDigits = () => (state.arena === "amortized" || state.arena === "sbi" ? 4 : 3);
+
+  function lineageFor(id) {
+    if (!id) return null;
+    const byId = new Map(state.points.map((p) => [p.id, p]));
+    const point = byId.get(id);
+    if (!point) return null;
+    const kids = new Map();
+    for (const p of state.points) {
+      for (const e of p.parents || []) {
+        const list = kids.get(e.parent) || [];
+        list.push({ id: p.id, relation: e.relation });
+        kids.set(e.parent, list);
+      }
+    }
+    const parents = (point.parents || []).map((e) => ({ id: e.parent, relation: e.relation, point: byId.get(e.parent) || null }));
+    const related = new Set(parents.map((e) => e.id));
+    const up = parents.map((e) => [e.id, id]);
+    const down = [];
+    const seen = new Set([id]);
+    const queue = [id];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const k of kids.get(cur) || []) {
+        down.push([cur, k.id]);
+        if (seen.has(k.id)) continue;
+        seen.add(k.id);
+        related.add(k.id);
+        queue.push(k.id);
+      }
+    }
+    const children = (kids.get(id) || []).map((k) => ({ ...k, point: byId.get(k.id) || null }));
+    return { point, parents, children, related, up, down, descendants: seen.size - 1 };
+  }
+
+  /* Best verified score already on the board when this run was posted (baselines included, controls excluded). */
+  function barBefore(point) {
+    const meta = apin.arenaMeta(state.arena);
+    const at = String(point.created_at || "");
+    const earlier = state.points.filter(
+      (q) =>
+        q.id !== point.id &&
+        q.state === "verified" &&
+        q.role !== "negative_control" &&
+        isNum(q.primary_score) &&
+        String(q.created_at || "") < at
+    );
+    return earlier.sort((a, b) => compareLeaderboard(a, b, meta.direction))[0] || null;
+  }
+
+  function batonScore(p) {
+    const digits = scoreDigits();
+    if (p.state === "verified" && isNum(p.primary_score)) return fmt.score(p.primary_score, digits);
+    if (isNum(p.claimed_primary_score)) return `${fmt.score(p.claimed_primary_score, digits)} claimed`;
+    return (STATES[p.state] || STATES.claimed).label;
+  }
+
+  function renderBatonLegs() {
+    const steps = state.points.filter((p) => p.step);
+    const legs = $("#baton-legs");
+    if (!steps.length) {
+      legs.innerHTML = '<li class="legs-empty">No frontier steps are recorded for this view yet. Select any point in the chart instead.</li>';
+      return;
+    }
+    legs.innerHTML = steps
+      .map(
+        (p, i) =>
+          `<li><button type="button" data-baton="${esc(p.id)}" aria-pressed="${p.id === state.selectedId}" title="${esc(p.author)}, ${esc(fmt.day(p.created_at))}">` +
+          `<span class="leg-n">Step ${i + 1}</span>` +
+          `<span class="leg-m">${esc(p.method)}</span>` +
+          `<span class="leg-v">${esc(batonScore(p))}</span></button></li>`
+      )
+      .join("");
+    const on = legs.querySelector('[aria-pressed="true"]');
+    if (on) {
+      // keep the selected leg in view without moving the page
+      const li = on.parentElement;
+      legs.scrollLeft = Math.max(0, li.offsetLeft - legs.offsetLeft - (legs.clientWidth - li.offsetWidth) / 2);
+    }
+  }
+
+  function renderBaton() {
+    const box = $("#baton");
+    const lin = lineageFor(state.selectedId);
+    if (!lin) {
+      box.className = "baton is-empty";
+      box.textContent = state.points.length
+        ? "Select a frontier step above or any point in the chart to see its predecessor, what changed, and who carried it."
+        : "No submissions in this view yet.";
+      return;
+    }
+    const p = lin.point;
+    const meta = apin.arenaMeta(state.arena);
+    const digits = scoreDigits();
+    const st = STATES[p.state] || STATES.claimed;
+    const verified = p.state === "verified" && isNum(p.primary_score);
+
+    const link = (id, point, note) =>
+      point
+        ? `<li><button type="button" data-baton="${esc(id)}">${esc(point.method)}</button> <span>${esc(note)}${note ? ", " : ""}${esc(batonScore(point))}</span></li>`
+        : `<li><button type="button" data-open-sub="${esc(id)}">${esc(id)}</button> <span>${esc(note)}${note ? ", " : ""}outside this view</span></li>`;
+
+    const parentItems = lin.parents.map((e) => link(e.id, e.point, apin.RELATIONS[e.relation] || e.relation || "parent"));
+    const prior = barBefore(p);
+    let priorLine = "";
+    if (prior && !lin.parents.some((e) => e.id === prior.id)) {
+      let diff = "";
+      if (verified) {
+        const d = p.primary_score - prior.primary_score;
+        const better = meta.direction === "asc" ? d < 0 : d > 0;
+        diff = `, ${d >= 0 ? "+" : "−"}${fmt.score(Math.abs(d), digits)} ${better ? "better" : d === 0 ? "level" : "behind"}`;
+      }
+      priorLine =
+        `<li><button type="button" data-baton="${esc(prior.id)}">${esc(prior.method)}</button> ` +
+        `<span>best earlier verified run (submission order), ${esc(batonScore(prior))}${esc(diff)}</span></li>`;
+    }
+    const fromHtml =
+      parentItems.length || priorLine
+        ? `<ul class="baton-links">${parentItems.join("")}${priorLine}</ul>`
+        : "No parent declared, and nothing verified was on the board before it. This run starts the line.";
+    const onHtml = lin.children.length
+      ? `<ul class="baton-links">${lin.children.map((k) => link(k.id, k.point, apin.RELATIONS[k.relation] || k.relation || "child")).join("")}</ul>` +
+        (lin.descendants > lin.children.length ? `<span class="sub">${fmt.int(lin.descendants)} descendants in this view</span>` : "")
+      : "Nothing builds on this run yet.";
+
+    box.className = "baton";
+    box.innerHTML =
+      `<div class="baton-top"><div class="who"><span class="method-name">${esc(p.method)}</span>${status(st.tone, st.label)}` +
+      `${p.step ? '<span class="pill good">frontier step</span>' : ""}${p.role === "baseline" ? '<span class="pill">baseline</span>' : ""}` +
+      `${p.role === "negative_control" ? '<span class="pill warn">control</span>' : ""}</div>` +
+      `<div class="baton-score">${esc(batonScore(p))}<small>${esc(meta.metric)}</small></div></div>` +
+      `<dl class="baton-grid">` +
+      `<div><dt>Received from</dt><dd${parentItems.length || priorLine ? "" : ' class="quiet"'}>${fromHtml}</dd></div>` +
+      `<div><dt>Handed on to</dt><dd${lin.children.length ? "" : ' class="quiet"'}>${onHtml}</dd></div>` +
+      `<div class="full"><dt>What changed</dt><dd${p.delta_summary ? "" : ' class="quiet"'}>${esc(p.delta_summary || "No delta recorded for this submission.")}</dd></div>` +
+      `<div class="full"><dt>Method</dt><dd${p.method_summary ? "" : ' class="quiet"'}>${esc(p.method_summary || "No summary recorded.")}</dd></div>` +
+      `<div><dt>Carried by</dt><dd>${esc(p.author || "unknown")}${p.author_tier ? ` <span class="sub">(${esc(p.author_tier)})</span>` : ""}, ${esc(fmt.day(p.created_at))}</dd></div>` +
+      `<div><dt>Disclosed agent</dt><dd${p.agent_model ? "" : ' class="quiet"'}>${p.agent_model ? `${esc(p.agent_model)} <span class="sub">(self-reported)</span>` : "None disclosed"}</dd></div>` +
+      `</dl>` +
+      `<div class="baton-actions"><button class="btn small" type="button" data-open-sub="${esc(p.id)}">Open full submission</button>` +
+      `<button class="btn quiet small" type="button" data-baton-clear>Clear selection</button></div>`;
+  }
+
+  function selectPoint(id) {
+    const plot = $("#prog-plot");
+    const hadFocus = plot.contains(document.activeElement);
+    state.selectedId = id || null;
+    tip.hide();
+    renderBatonLegs();
+    renderBaton();
+    if (state.redrawProgression) state.redrawProgression();
+    if (hadFocus && state.selectedId) {
+      const dot = [...plot.querySelectorAll(".dot")].find((n) => n.getAttribute("data-id") === state.selectedId);
+      if (dot) dot.focus({ preventScroll: true });
+    }
+  }
+
+  /* ---------- People & agents moving the numbers ---------- */
+
+  function leadTime(mins) {
+    if (!isNum(mins)) return "—";
+    const m = Number(mins);
+    if (m < 60) return `${Math.round(m)} min`;
+    if (m < 2880) return `${(m / 60).toFixed(1)} h`;
+    return `${(m / 1440).toFixed(1)} d`;
+  }
+
+  /* Offline mirror of GET /api/contributors over the static snapshot (notes and lead time need the live API). */
+  function peopleFromSnapshot(scoped) {
+    const suite = state.suite && state.suite !== "all" ? state.suite : null;
+    const rows = state.snapshotRuns.filter(
+      (r) =>
+        r.state !== "retracted" &&
+        (!scoped || (r.arena === state.arena && r.hardware_profile === state.profile && (!suite || r.suite === suite)))
+    );
+    const people = new Map();
+    const agents = new Map();
+    for (const r of rows) {
+      const handle = String(r.author || "unknown");
+      const c = people.get(handle) || {
+        handle,
+        author_tier: r.author_tier || "contributor",
+        total_submissions: 0,
+        verified_submissions: 0,
+        frontier_steps: 0,
+        negative_results: 0,
+        notes_count: null,
+        lead_minutes: null,
+        longest_reign_minutes: null,
+        agents: new Set(),
+      };
+      people.set(handle, c);
+      const isVerified = r.state === "verified";
+      const isStep = Boolean(r.frontier_step);
+      c.total_submissions += 1;
+      if (isVerified) c.verified_submissions += 1;
+      if (isStep) c.frontier_steps += 1;
+      if (String(r.decision || "").startsWith("discard_") || r.failure_mode) c.negative_results += 1;
+      const label = r.agent_model ? String(r.agent_model) : "undisclosed";
+      if (label !== "undisclosed") c.agents.add(label);
+      const a = agents.get(label) || { agent_model: label, submissions: 0, verified: 0, frontier_steps: 0, who: new Set() };
+      agents.set(label, a);
+      a.submissions += 1;
+      if (isVerified) a.verified += 1;
+      if (isStep) a.frontier_steps += 1;
+      a.who.add(handle);
+    }
+    return {
+      window_submissions: rows.length,
+      contributors: [...people.values()]
+        .sort(
+          (a, b) =>
+            b.frontier_steps - a.frontier_steps ||
+            b.verified_submissions - a.verified_submissions ||
+            b.total_submissions - a.total_submissions ||
+            a.handle.localeCompare(b.handle)
+        )
+        .slice(0, 50)
+        .map((c) => ({ ...c, disclosed_agents: [...c.agents].sort() })),
+      agents: [...agents.values()]
+        .sort(
+          (a, b) =>
+            b.frontier_steps - a.frontier_steps ||
+            b.verified - a.verified ||
+            b.submissions - a.submissions ||
+            a.agent_model.localeCompare(b.agent_model)
+        )
+        .map((a) => ({ ...a, distinct_contributors: a.who.size })),
+    };
+  }
+
+  function renderPeople(data, live, scoped) {
+    const people = data.contributors || [];
+    const agents = data.agents || [];
+    const where = scoped ? `${state.arena} / ${state.profile} / ${state.suite || "all suites"}` : "all tracks";
+    $("#people-contributors").innerHTML = people.length
+      ? '<thead><tr><th class="num">Rank</th><th>Handle</th><th class="num">Frontier steps</th><th class="num">Verified runs</th>' +
+        '<th class="num">Negative results</th><th class="num">Notes</th><th class="num">Lead time</th><th>Disclosed agents</th></tr></thead><tbody>' +
+        people
+          .map(
+            (c, i) =>
+              `<tr><td class="rank num">${i + 1}</td>` +
+              `<td><span class="handle">${esc(c.handle)}</span>${c.author_tier ? ` <span class="sub">${esc(c.author_tier)}</span>` : ""}</td>` +
+              `<td class="num"><strong>${fmt.int(c.frontier_steps)}</strong></td>` +
+              `<td class="num">${fmt.int(c.verified_submissions)} <span class="sub">of ${fmt.int(c.total_submissions)}</span></td>` +
+              `<td class="num">${fmt.int(c.negative_results)}</td>` +
+              `<td class="num">${fmt.int(c.notes_count)}</td>` +
+              `<td class="num"${isNum(c.longest_reign_minutes) ? ` title="Longest single reign: ${esc(leadTime(c.longest_reign_minutes))}"` : ""}>${esc(leadTime(c.lead_minutes))}</td>` +
+              `<td>${
+                (c.disclosed_agents || []).length
+                  ? `<span class="badge-row">${c.disclosed_agents.map((a) => `<span class="pill">${esc(a)}</span>`).join("")}</span>`
+                  : '<span class="sub">none disclosed</span>'
+              }</td></tr>`
+          )
+          .join("") +
+        "</tbody>"
+      : `<tbody><tr><td class="empty">No contributors in ${esc(where)} yet. Post the first run from the Research Log tab.</td></tr></tbody>`;
+
+    $("#people-agents").innerHTML = agents.length
+      ? '<thead><tr><th>Agent / model</th><th class="num">Submissions</th><th class="num">Verified</th><th class="num">Frontier steps</th><th class="num">Contributors</th></tr></thead><tbody>' +
+        agents
+          .map(
+            (a) =>
+              `<tr><td>${a.agent_model === "undisclosed" ? '<span class="sub">undisclosed</span>' : `<span class="handle">${esc(a.agent_model)}</span>`}</td>` +
+              `<td class="num">${fmt.int(a.submissions)}</td><td class="num">${fmt.int(a.verified)}</td>` +
+              `<td class="num"><strong>${fmt.int(a.frontier_steps)}</strong></td><td class="num">${fmt.int(a.distinct_contributors)}</td></tr>`
+          )
+          .join("") +
+        "</tbody>"
+      : '<tbody><tr><td class="empty">No submissions to attribute yet.</td></tr></tbody>';
+
+    $("#people-caption").textContent =
+      `Covers the ${fmt.int(data.window_submissions ?? 0)} most recent submissions in ${where}. ` +
+      "Agent and model names are self-reported by the submitter and are not verified. " +
+      "Lead time is how long a contributor's frontier steps stayed unbeaten" +
+      (live ? "." : "; it and note counts need the live API, so this offline snapshot shows a dash.");
+  }
+
+  async function loadPeople() {
+    const seq = ++state.peopleSeq;
+    const scoped = state.peopleScope === "view";
+    document.querySelectorAll("[data-people-scope]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.getAttribute("data-people-scope") === state.peopleScope));
+    });
+    const params = { limit: 50 };
+    if (scoped) {
+      params.arena = state.arena;
+      params.profile = state.profile;
+      if (state.suite && state.suite !== "all") params.suite = state.suite;
+    }
+    let data;
+    let live = true;
+    try {
+      data = await api.contributors(params);
+    } catch {
+      live = false;
+      data = peopleFromSnapshot(scoped);
+    }
+    if (seq !== state.peopleSeq) return;
+    renderPeople(data, live, scoped);
   }
 
   async function loadProgressionSubmissions(more) {
@@ -1337,7 +1678,16 @@
     if (seq !== state.progSeq) return;
     state.fidelity = fid ? fid.overall || null : null;
 
+    // Keep a selection that still exists in this view; otherwise start on the latest frontier step.
+    if (!state.points.some((p) => p.id === state.selectedId)) {
+      const steps = state.points.filter((p) => p.step);
+      state.selectedId = steps.length ? steps[steps.length - 1].id : null;
+    }
+
     renderProgressionRail();
+    renderBatonLegs();
+    renderBaton();
+    loadPeople();
     if (state.redrawProgression) state.redrawProgression();
     await loadProgressionSubmissions(false);
   }
@@ -1485,6 +1835,21 @@
       state.logTab = logBtn.getAttribute("data-logtab");
       document.querySelectorAll("[data-logtab]").forEach((b) => b.setAttribute("aria-pressed", String(b === logBtn)));
       loadLog(false);
+      return;
+    }
+    const batonBtn = e.target.closest("[data-baton]");
+    if (batonBtn) {
+      selectPoint(batonBtn.getAttribute("data-baton"));
+      return;
+    }
+    if (e.target.closest("[data-baton-clear]")) {
+      selectPoint(null);
+      return;
+    }
+    const scopeBtn = e.target.closest("[data-people-scope]");
+    if (scopeBtn) {
+      state.peopleScope = scopeBtn.getAttribute("data-people-scope");
+      loadPeople();
       return;
     }
     const subHit = e.target.closest("[data-open-sub]");
