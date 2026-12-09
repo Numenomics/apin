@@ -52,22 +52,33 @@ class BrokerResult:
         }
 
 
+def _sources_mtime() -> float:
+    files = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *ROOT.glob("crates/*/Cargo.toml"), *ROOT.glob("crates/*/src/**/*.rs")]
+    return max((f.stat().st_mtime for f in files if f.is_file()), default=0.0)
+
+
 def _find_binary(name: str, *, build_if_missing: bool = True, release: bool = True) -> Path:
+    """Locate a workspace binary, (re)building it when missing or older than the crate sources."""
     profile = "release" if release else "debug"
     cand = ROOT / "target" / profile / name
-    if cand.is_file():
-        return cand
-    alt = ROOT / "target" / ("debug" if release else "release") / name
-    if alt.is_file():
-        return alt
     if not build_if_missing:
+        for c in (cand, ROOT / "target" / ("debug" if release else "release") / name):
+            if c.is_file():
+                return c
         raise FileNotFoundError(
             f"{name} binary not found at {cand}; build with `cargo build --release --workspace`"
         )
+    if cand.is_file() and cand.stat().st_mtime >= _sources_mtime():
+        return cand
     cmd = ["cargo", "build", "--workspace"]
     if release:
         cmd.append("--release")
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    try:
+        res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    except FileNotFoundError:  # no cargo on this host: use the prebuilt binary if there is one
+        if cand.is_file():
+            return cand
+        raise
     if res.returncode != 0 or not cand.is_file():
         raise RuntimeError(f"failed to build {name}:\n{res.stderr[-2000:]}")
     return cand
@@ -87,6 +98,8 @@ def run_broker_worker(
     so_path: Path | str | None = None,
     data_path: Path | str | None = None,
     synthetic: str | None = None,
+    affine_json: Path | str | None = None,
+    target_json: Path | str | None = None,
     workers: int = 1,
     max_draws: int = 2000,
     max_evaluations: int = 100_000,
@@ -98,7 +111,12 @@ def run_broker_worker(
     pin_cpus: bool = False,
     build_if_missing: bool = True,
 ) -> BrokerResult:
-    """Run any worker (Python or native executable) under `apin-broker`."""
+    """Run any worker (Python or native executable) under `apin-broker`.
+
+    `affine_json` (`{"A", "b", "log_abs_det_A"}`) wraps the target in the reparameterization
+    u = A z + b; `target_json` supplies parameters a built-in target cannot derive itself
+    (`ill_cond_gaussian_100d`). The broker reads both before spawning; the worker never sees them.
+    """
     if (so_path is None) == (synthetic is None):
         raise ValueError("must provide exactly one of `so_path` or `synthetic`")
 
@@ -112,6 +130,10 @@ def run_broker_worker(
                 cmd.extend(["--data", str(Path(data_path).resolve())])
         else:
             cmd.extend(["--synthetic", str(synthetic)])
+            if target_json is not None:
+                cmd.extend(["--target-json", str(Path(target_json).resolve())])
+        if affine_json is not None:
+            cmd.extend(["--affine-json", str(Path(affine_json).resolve())])
 
         cmd.extend(
             [
@@ -205,6 +227,8 @@ def run_python_submission_via_broker(
     so_path: Path | str | None = None,
     data_path: Path | str | None = None,
     synthetic: str | None = None,
+    affine_json: Path | str | None = None,
+    target_json: Path | str | None = None,
     workers: int = 1,
     max_draws: int = 2000,
     max_evaluations: int = 100_000,
@@ -233,6 +257,8 @@ def run_python_submission_via_broker(
         so_path=so_path,
         data_path=data_path,
         synthetic=synthetic,
+        affine_json=affine_json,
+        target_json=target_json,
         workers=workers,
         max_draws=max_draws,
         max_evaluations=max_evaluations,
@@ -251,6 +277,8 @@ def run_native_executable_via_broker(
     so_path: Path | str | None = None,
     data_path: Path | str | None = None,
     synthetic: str | None = None,
+    affine_json: Path | str | None = None,
+    target_json: Path | str | None = None,
     workers: int = 1,
     max_draws: int = 800,
     max_evaluations: int = 20_000,
@@ -279,6 +307,8 @@ def run_native_executable_via_broker(
         so_path=so_path,
         data_path=data_path,
         synthetic=synthetic,
+        affine_json=affine_json,
+        target_json=target_json,
         workers=workers,
         max_draws=max_draws,
         max_evaluations=max_evaluations,

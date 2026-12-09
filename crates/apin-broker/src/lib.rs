@@ -1,6 +1,7 @@
 //! `apin-broker` library: framed AF_UNIX oracle protocol, BridgeStan C ABI + parallel batching,
 //! and multi-language worker server.
 
+pub mod frontier;
 pub mod protocol;
 pub mod server;
 pub mod target;

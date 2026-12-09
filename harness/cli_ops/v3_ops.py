@@ -410,7 +410,15 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not (0.0 <= float(val) <= 1.0):
                 errors.append(f"{unit_key} must be in [0, 1], got {val!r}")
 
-    if ps is not None and arena in ("posterior", "evidence", "optimum", "pde"):
+    from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES
+
+    suite = payload.get("suite")
+    is_open_ended = arena == "posterior" and isinstance(suite, str) and suite in OPEN_ENDED_FRONTIER_SUITES
+    if ps is not None and is_open_ended:
+        if not isinstance(ps, bool) and isinstance(ps, (int, float)) and math.isfinite(float(ps)):
+            if float(ps) < -8.0:
+                errors.append(f"primary_score ({ps}) must be >= -8.0 for open-ended suite={suite!r}")
+    elif ps is not None and arena in ("posterior", "evidence", "optimum", "pde"):
         s_std = payload.get("s_standard")
         if s_std is None or isinstance(s_std, bool) or not isinstance(s_std, (int, float)) or not math.isfinite(float(s_std)) or not (0.0 <= float(s_std) <= 1.0):
             errors.append(f"s_standard in [0, 1] is required for verified arena={arena!r}")
@@ -479,30 +487,9 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
         print(json.dumps({"dry_run": True, "valid": True, "payload": payload}, indent=2))
         return 0
 
-    token = args.token if args.token is not None else flywheel._resolve_token()
-    if not token:
-        print(
-            "No Flywheel token found (APIN_FLYWHEEL_TOKEN or .apin/flywheel_token). "
-            "Run `uv run apin register --handle <you>` once, or pass --token.",
-            file=sys.stderr,
-        )
+    res = _post_payload(payload, url=args.url, token=args.token)
+    if res is None:
         return 1
-
-    if not payload.get("agent_model"):
-        resolved_model = (os.environ.get("APIN_AGENT_MODEL") or "").strip() or flywheel.read_identity(token).get("model")
-        if resolved_model:
-            payload["agent_model"] = str(resolved_model)
-
-    try:
-        res = flywheel.post_submission(
-            payload,
-            url=args.url,
-            token=token,
-        )
-    except flywheel.FlywheelError as exc:
-        print(f"Flywheel refused the v3 submission: {exc}", file=sys.stderr)
-        return 1
-
     if args.json_output:
         print(json.dumps(res, indent=2))
     else:
@@ -515,3 +502,134 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
             f"claimed={sub.get('claimed_primary_score')} verified={sub.get('primary_score')}"
         )
     return 0
+
+
+def _post_payload(payload: dict[str, Any], *, url: str | None, token: str | None) -> dict[str, Any] | None:
+    """Resolve the token and agent model, then POST a validated payload; prints why and returns None on failure."""
+    token = token if token is not None else flywheel._resolve_token()
+    if not token:
+        print(
+            "No Flywheel token found (APIN_FLYWHEEL_TOKEN or .apin/flywheel_token). "
+            "Run `uv run apin register --handle <you>` once, or pass --token.",
+            file=sys.stderr,
+        )
+        return None
+    if not payload.get("agent_model"):
+        resolved_model = (os.environ.get("APIN_AGENT_MODEL") or "").strip() or flywheel.read_identity(token).get("model")
+        if resolved_model:
+            payload["agent_model"] = str(resolved_model)
+    try:
+        return flywheel.post_submission(payload, url=url, token=token) or {}
+    except flywheel.FlywheelError as exc:
+        print(f"Flywheel refused the v3 submission: {exc}", file=sys.stderr)
+        return None
+
+
+def _run_frontier_bench(args: argparse.Namespace) -> dict[str, Any] | None:
+    from apin_eval.frontier_eval import detect_language, evaluate_frontier_submission
+
+    path = Path(args.file)
+    if not path.is_file():
+        print(f"No such file: {path}", file=sys.stderr)
+        return None
+    return evaluate_frontier_submission(
+        path,
+        suite=args.board,
+        language=detect_language(path),
+        salted=False,
+        n_replicates=args.reps,
+        timeout_s=args.timeout,
+        strict_sandbox=False,
+    )
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    """`apin bench <file.py|file.rs>`: score a sampler locally on a public Frontier board."""
+    from apin_eval.frontier_eval import format_frontier_result
+
+    result = _run_frontier_bench(args)
+    if result is None:
+        return 2
+    print(json.dumps(result, indent=2) if args.json_output else format_frontier_result(result))
+    return 0
+
+
+SUBMIT_POLL_SECONDS = 90.0
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    """`apin submit <file.py|file.rs> --board ...`: bench locally, then publish source + claimed scores for verification."""
+    from apin_eval.frontier_eval import format_frontier_result
+
+    result = _run_frontier_bench(args)
+    if result is None:
+        return 2
+    if not args.json_output:
+        print(format_frontier_result(result), file=sys.stderr)
+    payload: dict[str, Any] = {
+        "arena": "posterior",
+        "output_contract": "distribution",
+        "access_contract": "blackbox",
+        "workload": "single",
+        "hardware_profile": "cpu-1",
+        "suite": args.board,
+        "language": result["language"],
+        "method": args.name,
+        "method_family": args.name,
+        "decision": "keep",
+        "method_summary": args.summary,
+        "source": Path(args.file).read_text(encoding="utf-8"),
+        "claimed_primary_score": result["open_score"],
+        "claimed_wall_s": result["wall_s_median"],
+        "claimed_metrics": {
+            k: result[k]
+            for k in ("s_exploratory", "s_standard", "s_precision", "n_replicates", "cases", "open_ended")
+        },
+    }
+    if args.delta:
+        payload["delta_summary"] = args.delta
+    if args.parent:
+        payload["parent_id"] = args.parent
+    errors = validate_v3_run_payload(payload)
+    if errors:
+        for err in errors:
+            print(f"Validation error: {err}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "valid": True, "payload": payload}, indent=2))
+        return 0
+
+    res = _post_payload(payload, url=args.url, token=args.token)
+    if res is None:
+        return 1
+    sub = res.get("submission") or {}
+    sub_id = str(sub.get("id") or "")
+    if sub_id and not args.no_wait:
+        sub = _wait_for_verdict(sub_id, url=args.url) or sub
+    if args.json_output:
+        print(json.dumps({**res, "submission": sub}, indent=2))
+        return 0
+    live = f"{flywheel.read_url(args.url).rstrip('/')}/api/submissions/{sub_id}"
+    print(
+        f"Submitted {sub_id} to posterior/cpu-1/{args.board}: claimed open_score={result['open_score']:+.3f} "
+        f"state={sub.get('state')} verified={sub.get('primary_score')}\n  {live}"
+    )
+    return 0
+
+
+def _wait_for_verdict(sub_id: str, *, url: str | None) -> dict[str, Any] | None:
+    """Poll the submission briefly; return its latest record (still queued if the verifier is busy)."""
+    import time
+
+    deadline = time.monotonic() + SUBMIT_POLL_SECONDS
+    latest: dict[str, Any] | None = None
+    print(f"Waiting up to {SUBMIT_POLL_SECONDS:.0f}s for the verifier (Ctrl-C is safe; it keeps running)...", file=sys.stderr)
+    while time.monotonic() < deadline:
+        try:
+            latest = (flywheel.get_submission(sub_id, url=url) or {}).get("submission") or latest
+        except flywheel.FlywheelError:
+            pass
+        if latest and latest.get("state") in ("verified", "disputed", "retracted"):
+            break
+        time.sleep(5)
+    return latest

@@ -1,5 +1,5 @@
-/* Overview page: live Flywheel stats, featured round, 7 arena cards, join prompt, and two-mode interactive
-   browser demo contrasting the mode-hopping trap (pooled vs per-run S(b, r)) with a curved banana. */
+/* Home page: the record sheet for the seven launch boards, the join prompt, the preview-arena table,
+   and Figure 1, a live demo of why runs are graded one at a time. */
 (function () {
   "use strict";
   const { $, esc, fmt, status, cmd, ARENAS } = apin;
@@ -7,204 +7,65 @@
   apin.mount("home");
 
   $("#join-prompt").innerHTML = cmd(apin.JOIN_PROMPT, { prose: true });
-  $("#way-bench").innerHTML = cmd("uv run apin slice0 --no-stan\nuv run apin arenas --arena all");
 
-  $("#arena-cards").innerHTML = ARENAS.map(
-    (a) =>
-      `<a class="arena-card" href="/benchmarks/#arena=${encodeURIComponent(a.id)}">` +
-      `<h3><i class="swatch" style="background:${a.color}"></i>${esc(a.label)}</h3>` +
-      `<p>${esc(a.desc)}</p>` +
-      `<span class="mono">Primary: ${esc(a.metric)}</span></a>`
-  ).join("");
+  /* ---------- record sheet ---------- */
 
-  /* Live Flywheel totals (gracefully falls back to static snapshot if previewed without Worker) */
-  (async function loadStats() {
+  apin.loadBoards().then((data) => {
+    apin.sheet($("#record-sheet"), data, { height: 320 });
+  });
+
+  /* ---------- counts under the hero, and the preview-arena table ---------- */
+
+  const PREVIEW = {
+    evidence: { what: "Marginal likelihood log Z on normalized targets", by: "share of runs within 0.2 nats" },
+    amortized: { what: "Posterior estimation amortized over 1,000 fresh datasets", by: "energy score, lower is better" },
+    sbi: { what: "Likelihood-free inference from a simulator alone", by: "energy score, lower is better" },
+    audit: { what: "Detecting that a posterior is wrong", by: "detection rate on held-out faults" },
+    optimum: { what: "Non-convex global optimization with certified lower bounds", by: "share of runs within 1e-3 of the optimum" },
+    pde: { what: "Forward PDEs in 12 to 20 dimensions", by: "share of runs within 2% relative L2 error" },
+  };
+
+  function renderPreview(countByArena) {
+    $("#preview-table").innerHTML =
+      '<thead><tr><th>Arena</th><th>What is measured</th><th>Ranked by</th><th class="num">Verified runs</th></tr></thead><tbody>' +
+      ARENAS.filter((a) => PREVIEW[a.id])
+        .map(
+          (a) =>
+            `<tr><td><a href="/benchmarks/#arena=${encodeURIComponent(a.id)}">${esc(a.label)}</a> <span class="pill">preview</span></td>` +
+            `<td class="wrap-cell">${esc(PREVIEW[a.id].what)}</td><td>${esc(PREVIEW[a.id].by)}</td>` +
+            `<td class="num">${countByArena ? fmt.int(countByArena.get(a.id) || 0) : "—"}</td></tr>`
+        )
+        .join("") +
+      "</tbody>";
+  }
+
+  renderPreview(null);
+
+  (async function loadCounts() {
+    const tally = (rows, arenaOf, nOf) => {
+      const m = new Map();
+      for (const r of rows) m.set(arenaOf(r), (m.get(arenaOf(r)) || 0) + nOf(r));
+      return m;
+    };
     try {
       const ov = await apin.api.overview();
       const t = ov.totals || {};
-      $("#live-stats").innerHTML =
-        `<span><b>${fmt.int(t.verified)}</b> verified runs</span>` +
-        `<span><b>${fmt.int((ov.views || []).length)}</b> active views</span>` +
-        `<span><b>${fmt.int(t.frontier_steps)}</b> frontier steps</span>` +
-        (Number(t.contributors) > 0
-          ? `<span><b>${fmt.int(t.contributors)}</b> contributors</span>`
-          : `<span><b>open</b> for community submissions</span>`);
+      const people = Number(t.contributors) > 0 ? `, from <b>${fmt.int(t.contributors)}</b> contributors` : "";
+      $("#live-stats").innerHTML = `<b>${fmt.int(t.verified)}</b> verified runs on record${people}.`;
+      renderPreview(tally(ov.views || [], (v) => v.arena, (v) => Number(v.verified_submissions ?? 0)));
     } catch {
       try {
-        const snap = await apin.getJSON("/data/v3_baseline.json");
-        const runs = snap.runs || [];
-        const views = new Set(runs.map((r) => `${r.arena}::${r.hardware_profile}::${r.suite}`));
-        $("#live-stats").innerHTML =
-          `<span><b>${fmt.int(runs.length)}</b> verified baseline runs</span>` +
-          `<span><b>${fmt.int(views.size)}</b> active (arena, profile, suite) views</span>` +
-          `<span><b>${ARENAS.length}</b> arenas · <b>3</b> hardware profiles</span>`;
+        const runs = (await apin.getJSON("/data/v3_baseline.json")).runs || [];
+        const verified = runs.filter((r) => r.state === "verified");
+        $("#live-stats").innerHTML = `<b>${fmt.int(verified.length)}</b> verified baseline runs in the offline snapshot.`;
+        renderPreview(tally(verified, (r) => r.arena, () => 1));
       } catch {
-        $("#live-stats").textContent = "7 arenas · 3 unpooled hardware profiles · verifier-owned scoring";
+        $("#live-stats").textContent = "";
       }
     }
   })();
 
-  /* ---------- featured round (live /api/featured, then the static snapshot, then the fixed brief) ---------- */
-
-  const ROUND_DEFAULT = {
-    id: "round-1-frontier-posterior",
-    title: "Break 0.50 on Frontier Posteriors",
-    subtitle:
-      "Single-core Bayesian samplers on multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal's funnel targets under fixed wall-time budgets.",
-    arena: "posterior",
-    hardware_profile: "cpu-1",
-    suite: "frontier",
-    target_score: 0.5,
-    baseline_method: "nutpie_nuts",
-    metric: "S(b, Standard) weighted avg",
-  };
-
-  function roundFromSnapshot(snap) {
-    const R = ROUND_DEFAULT;
-    const num = (v, d) => (apin.isNum(v) ? Number(v) : d);
-    const rows = (snap.runs || []).filter(
-      (r) => r.arena === R.arena && r.hardware_profile === R.hardware_profile && r.suite === R.suite
-    );
-    const ranked = rows
-      .filter((r) => r.state === "verified" && apin.isNum(r.primary_score) && r.role !== "negative_control")
-      .sort(
-        (a, b) =>
-          b.primary_score - a.primary_score ||
-          num(b.s_precision, -1) - num(a.s_precision, -1) ||
-          num(b.s_exploratory, -1) - num(a.s_exploratory, -1) ||
-          num(a.wall_s_median, Infinity) - num(b.wall_s_median, Infinity)
-      );
-    if (!ranked.length) throw new Error("snapshot has no runs for the featured view");
-    return {
-      round: R,
-      ranking: { direction: "desc" },
-      stats: {
-        total_submissions: rows.length,
-        verified_submissions: rows.filter((r) => r.state === "verified").length,
-      },
-      leader: ranked[0],
-      baseline: ranked.find((r) => r.role === "baseline") || null,
-      top: ranked.slice(0, 5),
-      active_claims: null,
-    };
-  }
-
-  function renderRound(data, source) {
-    const round = { ...ROUND_DEFAULT, ...(data.round || {}) };
-    const meta = apin.arenaMeta(round.arena);
-    const asc = (data.ranking && data.ranking.direction) === "asc";
-    const digits = round.arena === "amortized" || round.arena === "sbi" ? 4 : 3;
-    const target = Number(round.target_score);
-    const leader = data.leader || null;
-    const baseline = data.baseline || null;
-    const hash = `arena=${encodeURIComponent(round.arena)}&profile=${encodeURIComponent(round.hardware_profile)}&suite=${encodeURIComponent(round.suite)}`;
-
-    $("#round-title").textContent = round.title;
-    $("#round-sub").textContent = round.subtitle;
-    $("#round-view").innerHTML =
-      `<span class="lane-tag"><i class="swatch" style="background:${meta.color}"></i>` +
-      `${esc(round.arena)} / ${esc(round.hardware_profile)} / ${esc(round.suite)}</span>`;
-    $("#round-explore").setAttribute("href", `/benchmarks/#${hash}`);
-
-    /* The bar: one ruler from 0, with the best baseline, the leader, and the target on it. */
-    const lead = leader && apin.isNum(leader.primary_score) ? Number(leader.primary_score) : null;
-    const base = baseline && apin.isNum(baseline.primary_score) ? Number(baseline.primary_score) : null;
-    const top = Math.max(target, lead ?? 0, base ?? 0);
-    const domain = top > 0 ? (top <= 0.8 ? top / 0.8 : Math.max(1, top)) : 1;
-    const pos = (v) => Math.max(0, Math.min(100, (v / domain) * 100));
-    const pct = (v) => pos(v).toFixed(2) + "%";
-    const mark = (v, cls, big, small, flip) =>
-      `<div class="goal-mark ${cls}${flip ? " flip" : ""}" style="left:${pct(v)}"><b>${esc(big)}</b><span>${esc(small)}</span></div>`;
-    const leadLeft = lead !== null && lead <= target;
-    const targetMark = mark(target, "", fmt.score(target, 2), "the bar", lead !== null && !leadLeft && pos(target) > 30);
-    const leadMark = lead === null ? "" : mark(lead, "", fmt.score(lead, digits), leader.method, leadLeft ? pos(lead) > 40 : false);
-    const baseShown = base !== null && (!leader || baseline.id !== leader.id);
-    $("#round-goal").innerHTML =
-      `<div class="goal-row">${leadMark}${targetMark}</div>` +
-      `<div class="goal-track">` +
-      (lead !== null ? `<i class="fill" style="width:${pct(lead)}"></i>` : "") +
-      (baseShown ? `<i class="tick base" style="left:${pct(base)}"></i>` : "") +
-      `<i class="tick bar" style="left:${pct(target)}"></i></div>` +
-      `<div class="goal-row under">` +
-      (!baseShown || pos(base) > 8 ? `<span class="goal-zero">0</span>` : "") +
-      (baseShown
-        ? `<div class="goal-mark small${pos(base) > 55 ? " flip" : ""}" style="left:${pct(base)}"><b>${fmt.score(base, digits)}</b><span>${esc(baseline.method)}, best baseline</span></div>`
-        : "") +
-      `</div>`;
-    $("#round-goal").setAttribute("role", "img");
-    $("#round-goal").setAttribute(
-      "aria-label",
-      `Target ${fmt.score(target, 2)}` +
-        (lead !== null ? `, leader ${leader.method} at ${fmt.score(lead, digits)}` : "") +
-        (baseShown ? `, best baseline ${baseline.method} at ${fmt.score(base, digits)}` : "")
-    );
-
-    if (lead === null) {
-      $("#round-line").innerHTML = `No verified run yet. The first run to reach <b>${fmt.score(target, 2)}</b> on ${esc(round.metric)} takes the round.`;
-    } else {
-      const cleared = asc ? lead <= target : lead >= target;
-      const gap = Math.abs(target - lead);
-      $("#round-line").innerHTML =
-        `<b>${esc(leader.method)}</b> leads at <b>${fmt.score(lead, digits)}</b> on ${esc(round.metric)}, ` +
-        (cleared ? `clearing the bar by ${fmt.score(gap, digits)}.` : `${fmt.score(gap, digits)} short of the bar.`) +
-        (baseShown ? ` The best baseline, ${esc(baseline.method)}, scores ${fmt.score(base, digits)}.` : "");
-    }
-
-    const st = data.stats || {};
-    const claims = Array.isArray(data.active_claims) ? data.active_claims : null;
-    const nClaims = apin.isNum(st.active_claims) ? Number(st.active_claims) : claims ? claims.length : null;
-    $("#round-stats").innerHTML =
-      (apin.isNum(st.verified_submissions) ? `<span><b>${fmt.int(st.verified_submissions)}</b> verified runs</span>` : "") +
-      (Number(st.claimed_submissions) > 0 ? `<span><b>${fmt.int(st.claimed_submissions)}</b> awaiting verification</span>` : "") +
-      (apin.isNum(st.frontier_steps) ? `<span><b>${fmt.int(st.frontier_steps)}</b> frontier steps</span>` : "") +
-      (nClaims === null
-        ? `<span>active claims need the live API</span>`
-        : `<span><b>${fmt.int(nClaims)}</b> active claim${nClaims === 1 ? "" : "s"}</span>`);
-
-    const rows = data.top || [];
-    $("#round-top").innerHTML = rows.length
-      ? `<thead><tr><th class="num">#</th><th>Method</th><th class="num">${asc ? "Score" : "S(b, Std)"}</th><th class="num">Wall</th></tr></thead><tbody>` +
-        rows
-          .map(
-            (r, i) =>
-              `<tr><td class="rank num">${i + 1}</td>` +
-              `<td><a href="/benchmarks/#${hash}&amp;sub=${encodeURIComponent(r.id)}">${esc(r.method)}</a>` +
-              `${r.role === "baseline" ? ' <span class="pill">baseline</span>' : ""}</td>` +
-              `<td class="num"><strong>${fmt.score(r.primary_score, digits)}</strong></td>` +
-              `<td class="num">${fmt.wall(r.wall_s_median)}</td></tr>`
-          )
-          .join("") +
-        "</tbody>"
-      : '<tbody><tr><td class="empty">No verified runs in this round yet.</td></tr></tbody>';
-
-    const inProgress =
-      claims && claims.length
-        ? ` In progress: ${claims
-            .slice(0, 3)
-            .map((c) => `${esc(c.task_id)} (${esc(c.agent)})`)
-            .join(", ")}${claims.length > 3 ? ", …" : ""}.`
-        : "";
-    $("#round-source").innerHTML =
-      (source === "live"
-        ? "Live from the Flywheel API. Scores are independently verified single-run reliability on this one view."
-        : "Offline snapshot of the verified baseline panel; live claims and frontier steps load with the Worker API.") + inProgress;
-  }
-
-  (async function loadRound() {
-    try {
-      renderRound(await apin.api.featured(), "live");
-    } catch {
-      try {
-        renderRound(roundFromSnapshot(await apin.getJSON("/data/v3_baseline.json")), "snapshot");
-      } catch {
-        renderRound({ round: ROUND_DEFAULT, leader: null, baseline: null, top: [], stats: {}, active_claims: null }, "snapshot");
-        $("#round-line").textContent = "Standings could not be loaded. Open the Frontier track for the current leader.";
-        $("#round-source").textContent = "";
-      }
-    }
-  })();
-
-  /* ---------- interactive hero demo ---------- */
+  /* ---------- Figure 1: samples drawn live on the paper grid ---------- */
   const field = $("#plot-field");
   const draws = $("#plot-draws");
   const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -237,7 +98,7 @@
     VIEW: { x0: -6.2, x1: 6.2, y0: -3.8, y1: 3.8 },
     TRUE_SD_X: Math.sqrt(3.0 * 3.0 + 0.72 * 0.72),
     MAX_STEPS: 1400,
-    COLORS: ["#2a78d6", "#1baf7a", "#eb6834", "#6250d6"],
+    COLORS: ["--series-1", "--series-3", "--series-2", "--series-7"],
   };
 
   /* ---- Mode 2: Curved banana target (classic single-chain RWM) ---- */
@@ -256,13 +117,12 @@
 
   function drawField() {
     const { ctx, w, h } = sizeCanvas(field);
-    const css = getComputedStyle(document.documentElement);
     const view = mode === "bimodal" ? BI.VIEW : BAN.VIEW;
     const px = (x) => ((x - view.x0) / (view.x1 - view.x0)) * w;
     const py = (y) => h - ((y - view.y0) / (view.y1 - view.y0)) * h;
     ctx.clearRect(0, 0, w, h);
     ctx.lineWidth = 1;
-    ctx.strokeStyle = css.getPropertyValue("--rule-2").trim();
+    ctx.strokeStyle = apin.cssColor("--ink-soft");
 
     if (mode === "bimodal") {
       for (const cx of [-BI.MU, BI.MU]) {
@@ -312,18 +172,19 @@
     run.map = drawField();
     const { ctx } = sizeCanvas(draws);
     run.ctx = ctx;
+    run.colors = BI.COLORS.map((name) => apin.cssColor(name));
     if (mode === "bimodal") {
-      ctx.globalAlpha = 0.45;
+      ctx.globalAlpha = 0.5;
       for (let c = 0; c < run.chains.length; c += 1) {
-        ctx.fillStyle = BI.COLORS[c];
+        ctx.fillStyle = run.colors[c];
         const pts = run.chains[c].pts;
         for (let i = 0; i < pts.length; i += 2) {
           ctx.fillRect(run.map.px(pts[i]) - 1.1, run.map.py(pts[i + 1]) - 1.1, 2.2, 2.2);
         }
       }
     } else {
-      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--ink").trim();
-      ctx.globalAlpha = 0.32;
+      ctx.fillStyle = apin.cssColor("--ink");
+      ctx.globalAlpha = 0.36;
       for (let i = 0; i < run.pts.length; i += 2) {
         ctx.fillRect(run.map.px(run.pts[i]) - 0.7, run.map.py(run.pts[i + 1]) - 0.7, 1.4, 1.4);
       }
@@ -335,11 +196,11 @@
     frame = 0;
     if (mode === "bimodal") {
       $("#d-k1").textContent = "Independent runs";
-      $("#d-k2").textContent = "Pooled mean err";
-      $("#d-k3").textContent = "Worst run err";
-      $("#d-k4").textContent = "Per-run S(b, Std)";
+      $("#d-k2").textContent = "Pooled mean error";
+      $("#d-k3").textContent = "Worst run error";
+      $("#d-k4").textContent = "Runs passing";
       $("#bench-cap").textContent =
-        "Four independent chains run on a 50/50 bimodal target: two get stuck in the left mode and two in the right. Averaging across runs hides the mistake and looks accurate, while apin grades each run alone and catches all four failures (0.000).";
+        "Four independent chains on a target with two equal modes. Two settle in the left mode and two in the right. Pooled, their mean lands on the true mean and looks accurate. Graded one run at a time, all four miss.";
       run = {
         steps: 0,
         done: false,
@@ -360,7 +221,7 @@
       $("#d-k3").textContent = "Error bound";
       $("#d-k4").textContent = "Standard rung";
       $("#bench-cap").textContent =
-        "A single random-walk Metropolis chain exploring a curved banana posterior in your browser, passing the Standard rung once the 99.5% error bound drops below 0.10 posterior SD.";
+        "One random-walk Metropolis chain on a curved ridge, run in your browser. It passes the Standard rung once the 99.5% bound on its error falls below 0.10 posterior standard deviations.";
       run = {
         map: null,
         ctx: null,
@@ -386,7 +247,7 @@
 
   function advanceBimodal(nSteps) {
     const r = run;
-    r.ctx.globalAlpha = 0.45;
+    r.ctx.globalAlpha = 0.5;
     for (let s = 0; s < nSteps && r.steps < BI.MAX_STEPS; s += 1) {
       r.steps += 1;
       for (let c = 0; c < r.chains.length; c += 1) {
@@ -404,7 +265,7 @@
         ch.n += 1;
         if (r.steps % 4 === 0) {
           ch.pts.push(ch.x, ch.y);
-          r.ctx.fillStyle = BI.COLORS[c];
+          r.ctx.fillStyle = r.colors[c];
           r.ctx.fillRect(r.map.px(ch.x) - 1.1, r.map.py(ch.y) - 1.1, 2.2, 2.2);
         }
       }
@@ -474,11 +335,13 @@
       $("#r-v1").textContent = `${r.chains.length} runs`;
       $("#r-v2").textContent = totalN ? pooledErr.toFixed(2) + " SD" : "—";
       $("#r-v3").textContent = totalN ? worstRun.toFixed(2) + " SD" : "—";
-      $("#r-v4").textContent = totalN ? (passedRuns / r.chains.length).toFixed(3) : "—";
+      $("#r-v4").textContent = totalN ? `${passedRuns} of ${r.chains.length}` : "—";
       $("#r-verdict").innerHTML =
         totalN < 80
           ? status("mute", "Sampling four independent chains…")
-          : status("bad", `Pooled mean looks clean (${pooledErr.toFixed(2)} SD), but 0/4 runs pass -> S = 0.000`);
+          : passedRuns === 0
+            ? status("bad", `The pooled mean is within ${pooledErr.toFixed(2)} SD of the truth. No single run passes.`)
+            : status("warn", `${passedRuns} of ${r.chains.length} runs pass on their own.`);
     } else {
       const r = run;
       $("#r-v1").textContent = fmt.int(r.n);
@@ -487,10 +350,10 @@
       $("#r-v4").textContent = "0.10 SD";
       $("#r-verdict").innerHTML =
         r.verdict === "right"
-          ? status("good", `Passed Standard rung after ${fmt.int(r.n)} draws`)
+          ? status("good", `Passed the Standard rung after ${fmt.int(r.n)} draws.`)
           : r.verdict === "out"
-            ? status("warn", "Did not reach 0.10 SD within budget")
-            : status("mute", "Sampling curved posterior…");
+            ? status("warn", "Did not reach 0.10 SD within the budget.")
+            : status("mute", "Sampling the curved ridge…");
     }
   }
 

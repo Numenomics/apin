@@ -22,6 +22,8 @@ use std::sync::Mutex;
 use libloading::{Library, Symbol};
 use rayon::prelude::*;
 
+pub use crate::frontier::{build_synthetic, AffineWrappedTarget, SYNTHETIC_NAMES};
+
 /// Unified parent-owned oracle backend.
 pub trait OracleTarget: Send + Sync {
     fn dim(&self) -> usize;

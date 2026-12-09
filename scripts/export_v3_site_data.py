@@ -47,6 +47,12 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         suite = "stan_core"
         run_id = f"snap:posterior:{profile}:stan_core:{method}"
 
+    if arena == "posterior" and profile == "cpu-1" and suite == "frontier":
+        # Legacy Frontier snapshots were scored on discrete S(b, Standard) in [0, 1];
+        # quarantine them out of the unbounded continuous open-score launch board.
+        suite = "frontier_legacy_rung"
+        run_id = f"snap:posterior:{profile}:frontier_legacy_rung:{method}"
+
     if arena == "repeated":
         if suite == "sbi" or raw.get("access_contract") == "simulator":
             arena = "sbi"

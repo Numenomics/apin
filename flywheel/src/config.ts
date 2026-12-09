@@ -329,18 +329,47 @@ export interface PriorityTrack {
   weight: number;
 }
 
+export interface FrontierBoard {
+  suite: string;
+  case_id: string;
+  label: string;
+  glyph: string;
+  is_generalist?: boolean;
+}
+
+export const FRONTIER_BOARDS: readonly FrontierBoard[] = [
+  { suite: "frontier_bimodal_2d", case_id: "exact_bimodal_2d", label: "Two modes, 2D", glyph: "bimodal" },
+  { suite: "frontier_multimodal_4d", case_id: "exact_multimodal_4d", label: "Three modes, 4D", glyph: "multimodal" },
+  { suite: "frontier_student_t_4d", case_id: "exact_student_t_4d", label: "Student-t, 4D", glyph: "student_t" },
+  { suite: "frontier_funnel_10d", case_id: "exact_funnel_10d", label: "Funnel, 10D", glyph: "funnel" },
+  { suite: "frontier_ill_cond_100d", case_id: "ill_cond_gaussian_100d", label: "Ill-cond, 100D", glyph: "ill_cond" },
+  { suite: "frontier_student_t_mix_10d", case_id: "student_t_mix_10d", label: "Student-t mix, 10D", glyph: "student_t_mix" },
+  { suite: "frontier", case_id: "all_six", label: "All six (Generalist)", glyph: "generalist", is_generalist: true },
+] as const;
+
+export const OPEN_ENDED_SUITES = new Set<string>(FRONTIER_BOARDS.map((b) => b.suite));
+
+export function isOpenEndedView(arena: string, suite: string): boolean {
+  return arena === "posterior" && OPEN_ENDED_SUITES.has(suite);
+}
+
+export const OPEN_ENDED_STEP_MIN_ABS_DELTA = 0.05;
+export const OPEN_ENDED_FAILURE_FLOOR = -8.0;
+
 export const FEATURED_ROUND = {
   id: "round-1-frontier-posterior",
-  title: "Break 0.50 on Frontier Posteriors",
+  title: "Frontier Posteriors — 6 Geometries + Generalist Crown",
   subtitle:
-    "Single-core Bayesian samplers on multimodal, heavy-tailed Student-t (nu=1.5), and 10D Neal's funnel targets under fixed wall-time budgets.",
+    "Single-core Bayesian samplers across 6 posterior geometries and the Generalist Crown under fixed wall-time budgets.",
   arena: "posterior" as Arena,
   hardware_profile: "cpu-1" as HardwareProfile,
   suite: "frontier",
   target_score: 0.5,
   baseline_method: "nutpie_nuts",
-  metric: "S(b, Standard) weighted avg",
-  repro_cmd: "uv run python scripts/run_slice1_bench.py",
+  metric: "Open-ended score (bits, unbounded)",
+  repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier",
+  open_ended: true,
+  boards: FRONTIER_BOARDS,
 } as const;
 
 export const PRIORITY_TRACKS: readonly PriorityTrack[] = [
@@ -349,65 +378,52 @@ export const PRIORITY_TRACKS: readonly PriorityTrack[] = [
     arena: "posterior",
     hardware_profile: "cpu-1",
     suite: "frontier",
-    title: "Frontier posteriors (multimodal, Student-t, 10D funnel)",
+    title: "Generalist Crown (all 6 Frontier geometries, cpu-1)",
     bottleneck:
-      "Current leader nonlinear_annealing sits at S(b, Standard)=0.389; local gradient samplers collapse on separated modes and narrow funnel necks.",
+      "Unbounded open-ended score across bimodal, multimodal, heavy-tailed Student-t, 10D funnel, 100D ill-conditioned Gaussian, and Student-t mixture.",
     target_score: 0.5,
     direction: "desc",
-    repro_cmd: "uv run python scripts/run_slice1_bench.py",
-    weight: 35,
+    repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier",
+    weight: 40,
   },
   {
-    id: "gpu-t4-cold-posterior",
+    id: "frontier-funnel-10d-cpu1",
     arena: "posterior",
-    hardware_profile: "gpu-T4",
-    suite: "gpu",
-    title: "First >0.0 verified score on cold-cache Colab T4",
+    hardware_profile: "cpu-1",
+    suite: "frontier_funnel_10d",
+    title: "10D Neal's Funnel (cpu-1)",
     bottleneck:
-      "All 4 baseline/contender JAX samplers currently score 0.0 under cold-cache import+JIT timing and FP64 diff parity on 64D GPU targets.",
-    target_score: 0.25,
+      "Extreme curvature variation between funnel neck and mouth stalls fixed-mass-matrix HMC and local proposals.",
+    target_score: 0.5,
     direction: "desc",
-    repro_cmd: "uv run python scripts/run_slice2_gpu.py --mode local-cpu",
+    repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier_funnel_10d",
     weight: 25,
   },
   {
-    id: "nonconvex-certified-optimum",
-    arena: "optimum",
+    id: "frontier-student-t-mix-10d-cpu1",
+    arena: "posterior",
     hardware_profile: "cpu-1",
-    suite: "nonconvex_certified",
-    title: "Beat multistart L-BFGS on non-convex & certified optimization",
+    suite: "frontier_student_t_mix_10d",
+    title: "10D Student-t Mixture (cpu-1)",
     bottleneck:
-      "multistart_lbfgs leads at 0.333 while tunneling (0.222) and certified branch-and-bound (0.111) trail on deceptive basins.",
+      "Separated heavy-tailed modes require both global mode-hopping and tail-preserving local exploration.",
     target_score: 0.5,
     direction: "desc",
-    repro_cmd: "uv run apin optimum",
+    repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier_student_t_mix_10d",
     weight: 20,
   },
   {
-    id: "audit-heldout-diagnostics",
-    arena: "audit",
+    id: "frontier-ill-cond-100d-cpu1",
+    arena: "posterior",
     hardware_profile: "cpu-1",
-    suite: "diagnostics",
-    title: "Beat nuts_mmd_baseline on held-out posterior fault detection",
+    suite: "frontier_ill_cond_100d",
+    title: "100D Ill-Conditioned Gaussian (cpu-1)",
     bottleneck:
-      "nuts_mmd_baseline leads at 0.625 TPR while fast auditors (bayes_afl 0.50, psis_hurwitz 0.458) miss held-out failure families.",
-    target_score: 0.7,
+      "High condition number in 100D demands accurate preconditioning within strict evaluation budgets.",
+    target_score: 0.5,
     direction: "desc",
-    repro_cmd: "uv run apin arenas --arena audit",
-    weight: 10,
-  },
-  {
-    id: "sbi-gpu-energy-score",
-    arena: "sbi",
-    hardware_profile: "gpu-T4",
-    suite: "core",
-    title: "Beat sbi_npe_nsf on simulator-only SBI (Energy Score)",
-    bottleneck:
-      "sbi_npe_nsf (0.728) and bayesflow2 (0.738) lead on sbibm tasks under fixed simulation budgets; new contenders must beat prior control (1.369) and 0.70.",
-    target_score: 0.65,
-    direction: "asc",
-    repro_cmd: "uv run apin arenas --arena sbi",
-    weight: 10,
+    repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier_ill_cond_100d",
+    weight: 15,
   },
 ] as const;
 

@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Automated Flywheel verification worker for Google Colab (Ultra CPU) or any trusted Linux host.
 
-Polls ``POST /api/verify/claim`` on Flywheel for supported OS-confined broker lanes
-(currently ``posterior / cpu-1 / stan_core`` and ``posterior / cpu-N / stan_core``),
-downloads the submission's content-addressed source, verifies its SHA-256 against the lease,
-runs ONLY the untrusted submission inside the OS-confined Rust ``apin-broker`` (Landlock +
-seccomp + stripped worker environment), scores the returned draws in this trusted parent
-process via ``apin_eval.scorer.score_benchmark``, and posts the verdict to
-``POST /api/verify/:id/result``.
+Polls ``POST /api/verify/claim`` on Flywheel for supported lanes, downloads the submission's
+content-addressed source, verifies its SHA-256 against the lease, scores it, and posts the
+verdict to ``POST /api/verify/:id/result``:
+
+- ``posterior / cpu-1 / frontier*`` (the 6 single-geometry Frontier boards and the ``frontier``
+  Generalist Crown): ``apin_eval.frontier_eval`` runs the submission in the sealed pipe-oracle
+  worker (network + Landlock confinement, one pinned CPU) against secret-salted affine
+  reparameterizations (``APIN_SEALED_HOLDOUT_SALT``), and posts the continuous ``open_score``
+  as ``primary_score``.
+- ``posterior / cpu-1|cpu-N / stan_core``: runs ONLY the untrusted submission inside the
+  OS-confined Rust ``apin-broker`` (Landlock + seccomp + stripped worker environment) and scores
+  the returned draws in this trusted parent process via ``apin_eval.scorer.score_benchmark``.
 
 Typical usage on a Google Colab Ultra CPU runtime:
 
     export APIN_FLYWHEEL_TOKEN="apfw_..."   # contributor or admin token (never commit)
-    uv run python scripts/colab_verify_worker.py --profile cpu-1 --max-jobs 20
+    uv run python scripts/colab_verify_worker.py --profile cpu-1 --max-jobs 20 --max-runtime-seconds 1800
+
+    # VPS daemon: drain every Frontier board, then stan_core, forever:
+    uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all
 
     # Dry-run queue inspection without claiming a lease:
     uv run python scripts/colab_verify_worker.py --profile cpu-1 --dry-run
@@ -36,15 +44,29 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES  # noqa: E402
 from harness import flywheel  # noqa: E402
 
 EVAL_DIGEST = "v3-arena-v1"
+FRONTIER_EVAL_DIGEST = "v3-frontier-open-v1"
+FRONTIER_LANES: tuple[tuple[str, str, str], ...] = tuple(
+    ("posterior", "cpu-1", suite) for suite in sorted(OPEN_ENDED_FRONTIER_SUITES)
+)
 SUPPORTED_LANES: frozenset[tuple[str, str, str]] = frozenset(
     {
+        *FRONTIER_LANES,
         ("posterior", "cpu-1", "stan_core"),
         ("posterior", "cpu-N", "stan_core"),
     }
 )
+
+
+def lanes_for(profile: str, suite: str) -> list[tuple[str, str, str]]:
+    """Lanes one worker drains, in order: Frontier boards first, then stan_core."""
+    if suite != "all":
+        return [("posterior", profile, suite)]
+    frontier = [lane for lane in FRONTIER_LANES if lane[1] == profile]
+    return frontier + [("posterior", profile, "stan_core")]
 
 
 def _detect_runtime_meta(profile: str) -> dict[str, Any]:
@@ -198,6 +220,51 @@ def _evaluate_stan_core_via_broker(
     }
 
 
+def _evaluate_frontier_sealed(
+    *,
+    source_code: str,
+    suite: str,
+    n_replicates: int,
+    max_seconds: float,
+    language: str = "python",
+) -> dict[str, Any] | None:
+    """Score a Frontier submission on secret-salted targets in the strict sealed worker.
+
+    Returns ``None`` when the host cannot provide network + Landlock confinement, so the lease is
+    left for a verifier that can rather than posting a false dispute.
+    """
+    from apin_eval.frontier_eval import evaluate_frontier_submission
+
+    try:
+        res = evaluate_frontier_submission(
+            source_code.encode("utf-8"),
+            suite=suite,
+            language=language,
+            salted=True,
+            n_replicates=n_replicates,
+            timeout_s=max_seconds,
+            strict_sandbox=True,
+            pin_cpus=True,
+        )
+    except RuntimeError as exc:
+        print(f"[verify] sealed sandbox unavailable: {exc} (skipping verdict)", file=sys.stderr, flush=True)
+        return None
+    if res["n_ok_runs"] == 0:
+        mode = "timeout" if any(str(c["diagnosis"]).startswith("timeout") for c in res["cases"]) else "invalid"
+        return {"passed": False, "failure_mode": mode, "note": f"All sealed runs failed: {res['cases'][0]['diagnosis']}"}
+    return {
+        "passed": True,
+        **{k: res[k] for k in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates")},
+        "metrics": {"cases": res["cases"], "open_ended": res["open_ended"]},
+        "eval_digest": FRONTIER_EVAL_DIGEST,
+        "note": (
+            f"Verified on salted posterior/cpu-1/{suite} in the sealed pipe-oracle worker "
+            f"({len(res['cases'])} cases x {n_replicates} reps, pinned cpu={res['pinned_cpu']}); "
+            f"primary_score = continuous open_score."
+        ),
+    }
+
+
 def process_one_lease(
     *,
     arena: str,
@@ -244,9 +311,11 @@ def process_one_lease(
         )
         return False
 
-    # Pre-select eligible inline-Python queued items BEFORE leasing so artifact-only or
-    # non-Python jobs are never leased and stranded until expiry. Try candidates in order,
-    # skipping self-verification (403) and concurrent claim conflicts (409).
+    # Pre-select eligible inline-source queued items BEFORE leasing so artifact-only or
+    # unsupported-language jobs are never leased and stranded until expiry (Frontier boards take
+    # Python or single-file Rust; stan_core takes Python). Try candidates in order, skipping
+    # self-verification (403) and concurrent claim conflicts (409).
+    languages = ("python", "rust") if suite in OPEN_ENDED_FRONTIER_SUITES else ("python",)
     queue = flywheel.verify_queue(
         arena=arena,
         profile=profile,
@@ -257,6 +326,7 @@ def process_one_lease(
     )
     items = (queue or {}).get("items", [])
     eligible_ids: list[str] = []
+    language_of: dict[str, str] = {}
     for item in items:
         if not item.get("available"):
             continue
@@ -264,9 +334,10 @@ def process_one_lease(
         if not sub_meta.get("source_sha"):
             continue
         lang = str(sub_meta.get("language") or "python").strip().lower()
-        if lang != "python":
+        if lang not in languages:
             continue
         eligible_ids.append(str(item["submission_id"]))
+        language_of[str(item["submission_id"])] = lang
 
     if not eligible_ids:
         return False
@@ -349,23 +420,35 @@ def process_one_lease(
         )
         return False
 
-    verdict = _evaluate_stan_core_via_broker(
-        source_code=source_body,
-        method_id=method_id,
-        profile=sub_profile,
-        n_replicates=n_replicates,
-        max_seconds=max_seconds,
-    )
+    if language_of.get(sub_id, "python") != "python" and sub_suite not in OPEN_ENDED_FRONTIER_SUITES:
+        print(f"[verify] skipping {language_of[sub_id]} submission {sub_id} on non-Frontier lane {sub_suite}", file=sys.stderr, flush=True)
+        return False
+    if sub_suite in OPEN_ENDED_FRONTIER_SUITES:
+        verdict = _evaluate_frontier_sealed(
+            source_code=source_body,
+            suite=sub_suite,
+            n_replicates=n_replicates,
+            max_seconds=max_seconds,
+            language=language_of.get(sub_id, "python"),
+        )
+    else:
+        verdict = _evaluate_stan_core_via_broker(
+            source_code=source_body,
+            method_id=method_id,
+            profile=sub_profile,
+            n_replicates=n_replicates,
+            max_seconds=max_seconds,
+        )
     if verdict is None:
         return False
 
     extra: dict[str, Any] = {
-        "eval_digest": EVAL_DIGEST,
+        "eval_digest": verdict.get("eval_digest") or EVAL_DIGEST,
         "source_sha256": actual_sha,
         "note": verdict.get("note") or f"Verified on {sub_profile}/{sub_suite}.",
     }
     if verdict.get("passed"):
-        for key in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates"):
+        for key in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates", "metrics"):
             if verdict.get(key) is not None:
                 extra[key] = verdict[key]
     else:
@@ -389,53 +472,68 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--arena", default="posterior", choices=("posterior",), help="Arena to verify (default: posterior)")
     ap.add_argument("--profile", default="cpu-1", choices=("cpu-1", "cpu-N"), help="Hardware profile (default: cpu-1)")
-    ap.add_argument("--suite", default="stan_core", choices=("stan_core",), help="Suite to verify (default: stan_core)")
-    ap.add_argument("--replicates", type=int, default=3, help="Replicates per Stan model (default: 3)")
-    ap.add_argument("--max-seconds", type=float, default=16.0, help="Per-run broker wall limit in seconds (default: 16.0 to cover 15s b_high budget)")
+    ap.add_argument(
+        "--suite",
+        default="all",
+        choices=("all", "stan_core", *sorted(OPEN_ENDED_FRONTIER_SUITES)),
+        help="Suite to verify; 'all' drains every Frontier board, then stan_core (default: all)",
+    )
+    ap.add_argument("--replicates", type=int, default=3, help="Replicates per case (default: 3)")
+    ap.add_argument("--max-seconds", type=float, default=16.0, help="Per-run wall limit in seconds (default: 16.0 to cover 15s b_high budget)")
     ap.add_argument("--poll-seconds", type=int, default=30, help="Sleep interval when queue is empty (default: 30)")
     ap.add_argument("--max-jobs", type=int, default=0, help="Stop after processing N jobs (0 = run until interrupted)")
+    ap.add_argument(
+        "--max-runtime-seconds",
+        type=float,
+        default=0.0,
+        help="Exit cleanly once this much wall time has passed (0 = unlimited, e.g. 1800 for a Colab batch)",
+    )
     ap.add_argument("--once", action="store_true", help="Check queue once and exit")
     ap.add_argument("--dry-run", action="store_true", help="Inspect queue without claiming leases")
     ap.add_argument("--url", help="Override APIN_FLYWHEEL_URL")
     ap.add_argument("--token", help="Override APIN_FLYWHEEL_TOKEN (must be contributor or admin)")
     args = ap.parse_args(argv)
 
+    lanes = [lane for lane in lanes_for(args.profile, args.suite) if lane in SUPPORTED_LANES]
+    if not lanes:
+        ap.error(f"no supported lane for --profile {args.profile} --suite {args.suite}")
+
+    def one_pass(dry_run: bool) -> bool:
+        """Try each lane in order; True as soon as one verdict is posted."""
+        for arena, profile, suite in lanes:
+            try:
+                if process_one_lease(
+                    arena=arena,
+                    profile=profile,
+                    suite=suite,
+                    n_replicates=args.replicates,
+                    max_seconds=args.max_seconds,
+                    url=args.url,
+                    token=args.token,
+                    dry_run=dry_run,
+                ):
+                    return True
+            except flywheel.FlywheelError as exc:
+                print(f"[verify] Flywheel API error on {arena}/{profile}/{suite}: {exc}", file=sys.stderr, flush=True)
+        return False
+
     if args.dry_run:
-        process_one_lease(
-            arena=args.arena,
-            profile=args.profile,
-            suite=args.suite,
-            n_replicates=args.replicates,
-            max_seconds=args.max_seconds,
-            url=args.url,
-            token=args.token,
-            dry_run=True,
-        )
+        one_pass(dry_run=True)
         return 0
 
+    started = time.monotonic()
     processed = 0
     while True:
-        try:
-            did_work = process_one_lease(
-                arena=args.arena,
-                profile=args.profile,
-                suite=args.suite,
-                n_replicates=args.replicates,
-                max_seconds=args.max_seconds,
-                url=args.url,
-                token=args.token,
-                dry_run=False,
-            )
-        except flywheel.FlywheelError as exc:
-            print(f"[verify] Flywheel API error: {exc}", file=sys.stderr, flush=True)
-            did_work = False
-
+        did_work = one_pass(dry_run=False)
         if did_work:
             processed += 1
             if args.max_jobs > 0 and processed >= args.max_jobs:
                 print(f"[verify] reached max-jobs={args.max_jobs}, exiting.", flush=True)
                 return 0
         if args.once:
+            return 0
+        if args.max_runtime_seconds > 0 and time.monotonic() - started >= args.max_runtime_seconds:
+            print(f"[verify] reached max-runtime-seconds={args.max_runtime_seconds:.0f} ({processed} jobs), exiting.", flush=True)
             return 0
         if not did_work:
             time.sleep(max(5, args.poll_seconds))

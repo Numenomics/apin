@@ -69,7 +69,7 @@ describe("Flywheel v3 core: health, auth, registration, rate caps & full purge/p
         env,
         "POST",
         "/api/submissions",
-        sampleSubmission({ id: `sub:cap:${i}` }),
+        sampleSubmission({ id: `sub:cap:${i}`, source: `def solve_cap_${i}():\n    return {'draws': [${i}]}\n` }),
         bearer(reg1.json.token)
       );
       assert.equal(r.status, 201);
@@ -119,7 +119,7 @@ describe("Flywheel v3 core: health, auth, registration, rate caps & full purge/p
       env,
       "POST",
       "/api/submissions",
-      sampleSubmission({ id: "sub:dana:1", method: "dana_method" }),
+      sampleSubmission({ id: "sub:dana:1", method: "dana_method", source: "def solve_dana():\n    return {'draws': [2]}\n" }),
       bearer(danaTok)
     );
     assert.equal(s2.status, 201);

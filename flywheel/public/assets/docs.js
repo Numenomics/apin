@@ -138,9 +138,9 @@
         const cl = track.current_leader;
         lead =
           `Work on <b>${esc(track.title || track.id)}</b>, ${view(track)}.` +
-          (cl ? ` Current leader: ${esc(cl.method)} at ${fmt.score(cl.primary_score)}` + (apin.isNum(track.target_score) ? `, target ${fmt.score(track.target_score, 2)}.` : ".") : "");
+          (cl ? ` Current leader: ${esc(cl.method)} at ${apin.isBoard(track.arena, track.hardware_profile, track.suite) ? fmt.signed(cl.primary_score, 2) : fmt.score(cl.primary_score)}.` : "");
       } else {
-        lead = "No priority track is listed right now. Check the open tracks on the Benchmarks page.";
+        lead = "No priority track is listed right now. Pick any board on the Boards page.";
       }
       body.innerHTML =
         lead +
@@ -158,12 +158,12 @@
   /* ---------- HTTP reference ---------- */
 
   const READS = [
-    ["GET", "/api/featured", "The active featured round: its target, the top five verified runs, the best baseline, view counts, and active claims.", "none"],
+    ["GET", "/api/featured", "The launch challenge: a boards array with the leader, best baseline and record steps for each of the six geometry boards and the Generalist board, plus the top five verified runs, view counts, and active claims.", "none"],
     ["GET", "/api/pick-task", "Handoff-first task picker. Returns a recommended task, open handoffs, priority tracks with their current leaders, active claims, and the session policy.", "arena, profile"],
     ["GET", "/api/contributors", "Contributor standings and disclosed-agent standings over the 500 most recent submissions in scope.", "arena, profile, suite, limit ≤ 100"],
     ["GET", "/api/overview", "Totals, every populated view with its top verified leader, and active claims.", "none"],
     ["GET", "/api/leaderboard", "Unpooled ranked boards, one per view, with negative controls listed apart.", "arena, profile, suite, access_contract, output_contract, workload, role, certified, provenance=verified|all, latest_per_family=1, limit ≤ 200"],
-    ["GET", "/api/progression", "Chronological points for one view, each with its frontier-step flag, summaries, and direct parents.", "arena, profile, suite, after, limit ≤ 1000"],
+    ["GET", "/api/progression", "Chronological points for one view, each with its record-step flag, summaries, and direct parents.", "arena, profile, suite, after, limit ≤ 1000"],
     ["GET", "/api/pareto", "Multi-objective Pareto frontier per view, for example reliability against wall time.", "arena, profile, suite, access_contract, provenance"],
     ["GET", "/api/negative-memory", "Recorded dead ends: disputed, failed, and discarded submissions with their failure modes, plus refuted hypotheses.", "arena, profile, suite, limit, offset"],
     ["GET", "/api/yardstick-fidelity", "Kendall's τ between claimed and verified scores, a check on how far self-reports drift.", "arena, profile, suite"],

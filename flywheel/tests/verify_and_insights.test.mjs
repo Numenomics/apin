@@ -96,7 +96,13 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     assert.equal(flagVerified.status, 409);
 
     // Failing verification sets state=disputed + failure_mode -> appears in /api/negative-memory!
-    await reqJson(env, "POST", "/api/submissions", sampleSubmission({ id: "sub:v:fail", method: "broken_hmc" }), bearer(aliceTok));
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({ id: "sub:v:fail", method: "broken_hmc", source: "def solve_broken():\n    return {'draws': [0]}\n" }),
+      bearer(aliceTok)
+    );
     const lease2 = await reqJson(env, "POST", "/api/verify/claim", { submission_id: "sub:v:fail" }, bearer(bobTok));
     const failRes = await reqJson(
       env,
@@ -233,6 +239,7 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
         id: "sub:nm:timeout",
         decision: "discard_failed",
         claimed_metrics: { error: "timeout after 10s" },
+        source: "def solve_timeout():\n    return {'draws': [1]}\n",
       }),
       bearer(aliceTok)
     );
@@ -243,6 +250,7 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
       sampleSubmission({
         id: "sub:nm:nogain",
         decision: "discard_no_gain",
+        source: "def solve_nogain():\n    return {'draws': [2]}\n",
       }),
       bearer(aliceTok)
     );
@@ -503,5 +511,280 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     assert.equal(ptWithHandoff.json.recommended.source, "handoff");
     assert.ok(ptWithHandoff.json.recommended.handoff.title.includes("Handoff"));
     assert.ok(ptWithHandoff.json.recommended.handoff.claim_task_id.startsWith("handoff:"));
+  });
+});
+
+describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /api/featured boards", () => {
+  it("accepts unbounded continuous primary_score on frontier boards via verify/claim + result while stan_core enforces s_standard parity", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const bobTok = await mintKey(env, "bob", "contributor");
+
+    // 1. Submit three contenders on frontier and verify with -0.45, +1.85, +4.20 (with s_standard badge)
+    const scores = [
+      { id: "sub:oe:1", score: -0.45, s_std: 0.12, src: "def s1(): return 1\n" },
+      { id: "sub:oe:2", score: 1.85, s_std: 0.78, src: "def s2(): return 2\n" },
+      { id: "sub:oe:3", score: 4.2, s_std: 0.99, src: "def s3(): return 3\n" },
+    ];
+    for (const item of scores) {
+      const sub = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({ id: item.id, suite: "frontier", source: item.src, claimed_primary_score: item.score }),
+        bearer(aliceTok)
+      );
+      assert.equal(sub.status, 201);
+      const claim = await reqJson(env, "POST", "/api/verify/claim", { submission_id: item.id }, bearer(bobTok));
+      assert.equal(claim.status, 200);
+      const res = await reqJson(
+        env,
+        "POST",
+        `/api/verify/${item.id}/result`,
+        {
+          lease_token: claim.json.lease.lease_token,
+          passed: true,
+          primary_score: item.score,
+          s_standard: item.s_std,
+          wall_s_median: 0.25,
+        },
+        bearer(bobTok)
+      );
+      assert.equal(res.status, 200, JSON.stringify(res.json));
+      assert.equal(res.json.submission.primary_score, item.score);
+      assert.equal(res.json.submission.s_standard, item.s_std);
+      assert.equal(res.json.submission.frontier_step, true);
+    }
+
+    // 2. Same unbounded flow works on frontier_funnel_10d, and rejects < -8.0
+    const fSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({ id: "sub:oe:funnel", suite: "frontier_funnel_10d", source: "def sf(): return 1\n" }),
+      bearer(aliceTok)
+    );
+    assert.equal(fSub.status, 201);
+    const fClaim = await reqJson(env, "POST", "/api/verify/claim", { submission_id: "sub:oe:funnel" }, bearer(bobTok));
+    assert.equal(fClaim.status, 200);
+
+    const tooLow = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:oe:funnel/result",
+      {
+        lease_token: fClaim.json.lease.lease_token,
+        passed: true,
+        primary_score: -8.5,
+      },
+      bearer(bobTok)
+    );
+    assert.equal(tooLow.status, 400);
+    assert.equal(tooLow.json.error, "invalid_score_range");
+
+    const fOk = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:oe:funnel/result",
+      {
+        lease_token: fClaim.json.lease.lease_token,
+        passed: true,
+        primary_score: 2.35,
+        s_standard: 0.85,
+      },
+      bearer(bobTok)
+    );
+    assert.equal(fOk.status, 200);
+    assert.equal(fOk.json.submission.primary_score, 2.35);
+
+    // 3. Runged stan_core still strictly rejects primary_score != s_standard
+    const scSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({ id: "sub:sc:1", suite: "stan_core", source: "def ssc(): return 1\n" }),
+      bearer(aliceTok)
+    );
+    assert.equal(scSub.status, 201);
+    const scClaim = await reqJson(env, "POST", "/api/verify/claim", { submission_id: "sub:sc:1" }, bearer(bobTok));
+    assert.equal(scClaim.status, 200);
+    const scBad = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:sc:1/result",
+      {
+        lease_token: scClaim.json.lease.lease_token,
+        passed: true,
+        primary_score: 1.85,
+        s_standard: 0.78,
+      },
+      bearer(bobTok)
+    );
+    assert.equal(scBad.status, 400);
+  });
+
+  it("ranks tied scores earliest-first (Hutter rule: created_at ASC, id ASC)", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    const first = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:tie:z_early",
+        method: "early_method",
+        author: "alice",
+        suite: "frontier",
+        state: "verified",
+        primary_score: 2.5,
+        s_standard: 0.9,
+        s_precision: 0.2,
+        s_exploratory: 0.8,
+        wall_s_median: 0.5,
+        created_at: "2026-12-01T00:00:00.000Z",
+      }),
+      ADMIN
+    );
+    assert.equal(first.status, 201);
+
+    const second = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:tie:a_late",
+        method: "late_method",
+        author: "bob",
+        suite: "frontier",
+        state: "verified",
+        primary_score: 2.5,
+        s_standard: 0.9,
+        s_precision: 1.0,
+        s_exploratory: 1.0,
+        wall_s_median: 0.01,
+        created_at: "2026-12-02T00:00:00.000Z",
+      }),
+      ADMIN
+    );
+    assert.equal(second.status, 201);
+
+    const lb = await reqJson(env, "GET", "/api/leaderboard?arena=posterior&profile=cpu-1&suite=frontier");
+    assert.equal(lb.status, 200);
+    assert.equal(lb.json.submissions[0].id, "sub:tie:z_early");
+    assert.equal(lb.json.submissions[1].id, "sub:tie:a_late");
+
+    const feat = await reqJson(env, "GET", "/api/featured");
+    assert.equal(feat.status, 200);
+    assert.equal(feat.json.leader.id, "sub:tie:z_early");
+    assert.equal(feat.json.boards.find((b) => b.suite === "frontier").leader.id, "sub:tie:z_early");
+  });
+
+  it("enforces 409 duplicate_source on identical source_sha within a board while allowing cross-board reuse", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const bobTok = await mintKey(env, "bob", "contributor");
+    const sharedCode = "def generalist_sampler(oracle, rng):\n    return {'draws': [1, 2, 3]}\n";
+
+    const first = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({ id: "sub:dup:1", suite: "frontier", source: sharedCode }),
+      bearer(aliceTok)
+    );
+    assert.equal(first.status, 201);
+
+    // Same board, different author, identical source -> 409 duplicate_source
+    const dup = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({ id: "sub:dup:2", suite: "frontier", source: sharedCode }),
+      bearer(bobTok)
+    );
+    assert.equal(dup.status, 409);
+    assert.equal(dup.json.error, "duplicate_source");
+    assert.equal(dup.json.existing_id, "sub:dup:1");
+    assert.equal(dup.json.existing_author, "alice");
+
+    // Different board (frontier_funnel_10d), identical source -> 201 allowed
+    const crossBoard = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({ id: "sub:dup:3", suite: "frontier_funnel_10d", source: sharedCode }),
+      bearer(bobTok)
+    );
+    assert.equal(crossBoard.status, 201);
+
+    // Moving sub:dup:3 onto frontier WITHOUT resending `source` must still trigger 409 duplicate_source
+    const moveBody = sampleSubmission({ id: "sub:dup:3", suite: "frontier" });
+    delete moveBody.source;
+    const moved = await reqJson(env, "POST", "/api/submissions", moveBody, bearer(bobTok));
+    assert.equal(moved.status, 409);
+    assert.equal(moved.json.error, "duplicate_source");
+    assert.equal(moved.json.existing_id, "sub:dup:1");
+  });
+
+  it("returns structured 7-entry boards array on GET /api/featured", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:fb:base",
+        method: "nutpie_nuts",
+        role: "baseline",
+        suite: "frontier_bimodal_2d",
+        state: "verified",
+        primary_score: -0.2,
+        s_standard: 0.4,
+        wall_s_median: 0.2,
+        created_at: "2026-12-01T00:00:00.000Z",
+      }),
+      ADMIN
+    );
+    await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:fb:step1",
+        method: "tempered_bridge",
+        suite: "frontier_bimodal_2d",
+        state: "verified",
+        primary_score: 1.4,
+        s_standard: 0.88,
+        wall_s_median: 0.15,
+        delta_summary: "Added tempered bridge across bimodal barrier.",
+        created_at: "2026-12-02T00:00:00.000Z",
+      }),
+      ADMIN
+    );
+
+    const feat = await reqJson(env, "GET", "/api/featured");
+    assert.equal(feat.status, 200);
+    assert.equal(feat.json.round.open_ended, true);
+    assert.ok(Array.isArray(feat.json.boards));
+    assert.equal(feat.json.boards.length, 7);
+
+    const bimodal = feat.json.boards.find((b) => b.suite === "frontier_bimodal_2d");
+    assert.ok(bimodal);
+    assert.equal(bimodal.case_id, "exact_bimodal_2d");
+    assert.equal(bimodal.open_ended, true);
+    assert.equal(bimodal.is_generalist, false);
+    assert.equal(bimodal.verified_count, 2);
+    assert.equal(bimodal.leader.id, "sub:fb:step1");
+    assert.equal(bimodal.leader.primary_score, 1.4);
+    assert.equal(bimodal.baseline.id, "sub:fb:base");
+    assert.equal(bimodal.steps.length, 1);
+    assert.equal(bimodal.steps[0].id, "sub:fb:step1");
+
+    const generalist = feat.json.boards.find((b) => b.suite === "frontier");
+    assert.ok(generalist);
+    assert.equal(generalist.case_id, "all_six");
+    assert.equal(generalist.is_generalist, true);
   });
 });

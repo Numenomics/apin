@@ -17,7 +17,10 @@ import {
   type Arena,
   FAILURE_MODES,
   ID_RULE,
+  isOpenEndedView,
   LIMITS,
+  OPEN_ENDED_FAILURE_FLOOR,
+  OPEN_ENDED_STEP_MIN_ABS_DELTA,
   PARENT_RELATIONS,
   SIMPLE_ID_RE,
 } from "./config.ts";
@@ -85,20 +88,27 @@ export function rankingFor(arena: string | null): { direction: "asc" | "desc"; m
   return { direction: "desc", metric: "primary_score" };
 }
 
-export function orderSqlFor(arena: string, includeClaimed = false): string {
+export function orderSqlFor(arena: string, includeClaimed = false, suite?: string): string {
   const dir = rankingFor(arena).direction;
+  const openEnded = suite ? isOpenEndedView(arena, suite) : false;
   if (includeClaimed) {
     // Verified rows always rank above claimed rows when both are shown.
     const verifiedFirst = "CASE WHEN state = 'verified' THEN 0 ELSE 1 END ASC";
-    if (dir === "asc") {
-      return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, 1e18) ASC, COALESCE(wall_s_median, claimed_wall_s, 1e18) ASC, created_at DESC, id DESC`;
+    if (openEnded) {
+      return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, -1e18) DESC, created_at ASC, id ASC`;
     }
-    return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, -1e18) DESC, COALESCE(s_precision, -1) DESC, COALESCE(s_exploratory, -1) DESC, COALESCE(wall_s_median, claimed_wall_s, 1e18) ASC, created_at DESC, id DESC`;
+    if (dir === "asc") {
+      return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, 1e18) ASC, COALESCE(wall_s_median, claimed_wall_s, 1e18) ASC, created_at ASC, id ASC`;
+    }
+    return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, -1e18) DESC, COALESCE(s_precision, -1) DESC, COALESCE(s_exploratory, -1) DESC, COALESCE(wall_s_median, claimed_wall_s, 1e18) ASC, created_at ASC, id ASC`;
+  }
+  if (openEnded) {
+    return "ORDER BY COALESCE(primary_score, -1e18) DESC, created_at ASC, id ASC";
   }
   if (dir === "asc") {
-    return "ORDER BY COALESCE(primary_score, 1e18) ASC, COALESCE(wall_s_median, 1e18) ASC, created_at DESC, id DESC";
+    return "ORDER BY COALESCE(primary_score, 1e18) ASC, COALESCE(wall_s_median, 1e18) ASC, created_at ASC, id ASC";
   }
-  return "ORDER BY COALESCE(primary_score, -1e18) DESC, COALESCE(s_precision, -1) DESC, COALESCE(s_exploratory, -1) DESC, COALESCE(wall_s_median, 1e18) ASC, created_at DESC, id DESC";
+  return "ORDER BY COALESCE(primary_score, -1e18) DESC, COALESCE(s_precision, -1) DESC, COALESCE(s_exploratory, -1) DESC, COALESCE(wall_s_median, 1e18) ASC, created_at ASC, id ASC";
 }
 
 export function deserializeSubmission(row: SubmissionRow, rank?: number): SubmissionRecord {
@@ -367,9 +377,11 @@ function optNonNegInt(args: Args, field: string, min = 0): { ok: true; value: nu
 export function validateVerifiedScores(
   arena: Arena,
   args: Args,
-  requirePassing: boolean
+  requirePassing: boolean,
+  suite?: string
 ): { ok: true; fields: VerifiedScoreFields } | { ok: false; outcome: Outcome } {
   const rank = ARENA_RANKING[arena];
+  const openEnded = Boolean(suite && isOpenEndedView(arena, suite));
 
   const sExp = optUnit(args, "s_exploratory");
   if (!sExp.ok) return sExp;
@@ -422,7 +434,27 @@ export function validateVerifiedScores(
   let primaryScore = rawPrimary;
 
   // Enforce arena-specific mathematical invariants (zero loopholes!)
-  if (rank.usesRungs) {
+  if (openEnded) {
+    if (requirePassing && primaryScore === null) {
+      return {
+        ok: false,
+        outcome: out(400, {
+          error: "missing_primary_score",
+          detail: "primary_score (unbounded open-ended score >= -8.0) is required for verified frontier submissions",
+        }),
+      };
+    }
+    if (primaryScore !== null && primaryScore < OPEN_ENDED_FAILURE_FLOOR) {
+      return {
+        ok: false,
+        outcome: out(400, {
+          error: "invalid_score_range",
+          field: "primary_score",
+          min: OPEN_ENDED_FAILURE_FLOOR,
+        }),
+      };
+    }
+  } else if (rank.usesRungs) {
     if (requirePassing && sStd.value === null) {
       return {
         ok: false,
@@ -555,6 +587,9 @@ export async function recomputeViewFrontier(
   suite: string
 ): Promise<void> {
   const rank = ARENA_RANKING[arena];
+  const openEnded = isOpenEndedView(arena, suite);
+  const unitScore = openEnded ? false : rank.unitScore;
+  const stepMinAbsDelta = openEnded ? OPEN_ENDED_STEP_MIN_ABS_DELTA : rank.stepMinAbsDelta;
   const res = await db
     .prepare(
       `SELECT id, state, role, primary_score, s_exploratory, s_precision, wall_s_median, cert_violations, frontier_step, created_at
@@ -597,8 +632,8 @@ export async function recomputeViewFrontier(
     if (rank.direction === "desc") {
       if (bar === null || score > bar) {
         bar = score;
-        satWall = rank.unitScore && score >= 1 - 1e-12 ? wall : null;
-      } else if (rank.unitScore && score >= 1 - 1e-12 && wall !== null && (satWall === null || wall < satWall)) {
+        satWall = unitScore && score >= 1 - 1e-12 ? wall : null;
+      } else if (unitScore && score >= 1 - 1e-12 && wall !== null && (satWall === null || wall < satWall)) {
         satWall = wall;
       }
     } else if (bar === null || score < bar) {
@@ -610,6 +645,9 @@ export async function recomputeViewFrontier(
     const sa = Number(a.primary_score);
     const sb = Number(b.primary_score);
     if (Math.abs(sa - sb) > 1e-12) return rank.direction === "desc" ? sb - sa : sa - sb;
+    if (openEnded) {
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    }
     if (rank.direction === "desc") {
       const pa = a.s_precision !== null && Number.isFinite(Number(a.s_precision)) ? Number(a.s_precision) : -1;
       const pb = b.s_precision !== null && Number.isFinite(Number(b.s_precision)) ? Number(b.s_precision) : -1;
@@ -659,11 +697,11 @@ export async function recomputeViewFrontier(
         ? Number(r.wall_s_median)
         : null;
       if (rank.direction === "desc") {
-        if (bar === null) return score > 0;
-        if (score >= bar + rank.stepMinAbsDelta - 1e-12) return true;
-        if (rank.unitScore && bar < 1 - 1e-12 && score >= 1 - 1e-12) return true;
+        if (bar === null) return openEnded ? score > OPEN_ENDED_FAILURE_FLOOR : score > 0;
+        if (score >= bar + stepMinAbsDelta - 1e-12) return true;
+        if (unitScore && bar < 1 - 1e-12 && score >= 1 - 1e-12) return true;
         if (
-          rank.unitScore &&
+          unitScore &&
           bar >= 1 - 1e-12 &&
           score >= 1 - 1e-12 &&
           wall !== null &&
@@ -690,8 +728,8 @@ export async function recomputeViewFrontier(
     if (rank.direction === "desc") {
       if (bar === null || score > bar) {
         bar = score;
-        satWall = rank.unitScore && score >= 1 - 1e-12 ? wall : null;
-      } else if (rank.unitScore && bar >= 1 - 1e-12 && score >= 1 - 1e-12 && wall !== null) {
+        satWall = unitScore && score >= 1 - 1e-12 ? wall : null;
+      } else if (unitScore && bar >= 1 - 1e-12 && score >= 1 - 1e-12 && wall !== null) {
         satWall = wall;
       }
     } else {

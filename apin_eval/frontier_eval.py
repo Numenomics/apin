@@ -1,0 +1,505 @@
+"""Continuous open-ended evaluation of a blackbox sampler on the canonical Frontier boards.
+
+One function, `evaluate_frontier_submission`, serves both callers:
+
+- `apin bench` (local, `salted=False`): public fixed affine reparameterizations and deterministic
+  seeds, so a contributor gets a reproducible score and a per-case failure diagnosis.
+- the verifier (`salted=True, strict_sandbox=True`): every target is wrapped in a secret-salted
+  affine reparameterization the submission never sees, so it cannot overfit public coordinates.
+
+A submission is a Python file (`approximate(oracle, budget, rng)`) or a single-file, std-only Rust
+program (`.rs`, compiled once with confined `rustc -O`; see `examples/starter_sampler.rs`). Both
+run under the OS-confined `apin-broker` AF_UNIX oracle (private namespaces, Landlock, seccomp).
+Either way target parameters and transforms stay in this process, the worker only sees z-space,
+and the parent alone measures wall time. The primary score is the unbounded continuous
+`open_score` (higher is better, failure floor -8.0).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import os
+import json
+import secrets
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .contracts import DEFAULT_RUNGS, BudgetSpec, RunSubmission
+from .panels import (
+    FRONTIER_BOARD_SPECS,
+    OPEN_ENDED_FRONTIER_SUITES,
+    PanelCase,
+    build_frontier_board_panel,
+)
+from .scorer import EvaluatedRun, ScorecardReport, score_benchmark
+
+FRONTIER_BUDGETS: tuple[BudgetSpec, ...] = (
+    BudgetSpec("b_fast", 1.0, 1.0),
+    BudgetSpec("b_std", 5.0, 1.0),
+    BudgetSpec("b_high", 15.0, 1.0),
+)
+FAILURE_FLOOR = -8.0
+PUBLIC_KEY = "public-frontier-v1"
+METHOD_ID = "candidate"
+LANGUAGES = ("python", "rust")
+RUSTC_TIMEOUT_S = 30.0
+DRAWS_PER_RUN = 600
+NATIVE_MAX_EVALUATIONS = 100_000
+
+# (status, wall_s, u-space draws, log_weights, error) for one (case, replicate) run.
+RunOutcome = tuple[str, float, "np.ndarray | None", "np.ndarray | None", "str | None"]
+
+
+def detect_language(submission: str | os.PathLike[str] | bytes, language: str | None = None) -> str:
+    """`language` if given, else `rust` for a `.rs` path and `python` otherwise (and for raw bytes)."""
+    lang = (language or "").strip().lower()
+    if not lang:
+        is_rs = not isinstance(submission, bytes) and Path(submission).suffix.lower() == ".rs"
+        lang = "rust" if is_rs else "python"
+    if lang not in LANGUAGES:
+        raise ValueError(f"unsupported submission language {language!r}; expected one of {LANGUAGES}")
+    return lang
+
+
+_RUSTC_SANDBOX_TRAMPOLINE = """
+import json, os, sys
+cfg = json.loads(sys.argv[1])
+if cfg["use_landlock"]:
+    sys.path.insert(0, cfg["repo_root"])
+    from harness import sandbox
+    sandbox.install_landlock(cfg["read_roots"], write_roots=cfg["write_roots"])
+os.execv(cfg["rustc"], cfg["argv"])
+"""
+
+
+def _resolve_rustc() -> tuple[str, Path | None] | None:
+    """Resolve the direct rustc binary (bypassing rustup wrapper) and its sysroot."""
+    which = shutil.which("rustc")
+    if which is None:
+        return None
+    try:
+        sr = subprocess.run(
+            [which, "--print", "sysroot"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        if sr.returncode == 0:
+            sysroot = Path(sr.stdout.strip()).resolve()
+            direct = sysroot / "bin" / "rustc"
+            if direct.is_file():
+                return str(direct), sysroot
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.realpath(which), None
+
+
+def _compile_rust(src: Path, out: Path, *, strict_sandbox: bool) -> str | None:
+    """Compile a single std-only `.rs` file inside a scrubbed, confined sandbox.
+
+    No `--extern`/`-L` flags are passed, so the file can use `std` only (no crates, no proc
+    macros). Secrets are stripped from the environment and Landlock restricts filesystem reads
+    to `src`, the rustc sysroot, and standard system libraries; with `strict_sandbox=True`
+    this fails closed (raising `RuntimeError`) if Landlock or `unshare -Urn` is unavailable.
+    """
+    resolved = _resolve_rustc()
+    if resolved is None:
+        return "rustc not found on PATH"
+    rustc_bin, sysroot = resolved
+    build_dir = out.parent.resolve()
+    src_real = src.resolve()
+    repo_root = str(Path(__file__).resolve().parent.parent)
+
+    from harness.model_bench import _can_landlock, _can_unshare_net
+
+    can_unshare = _can_unshare_net()
+    can_landlock = _can_landlock()
+    if strict_sandbox and not (can_unshare and can_landlock):
+        missing = [name for name, ok in (("unshare -Urn", can_unshare), ("Landlock", can_landlock)) if not ok]
+        raise RuntimeError(f"strict sandbox unavailable for rustc compilation ({', '.join(missing)})")
+
+    rustc_dir = str(Path(rustc_bin).parent)
+    scrubbed_env = {
+        "PATH": f"{rustc_dir}:/usr/bin:/bin",
+        "HOME": str(build_dir),
+        "TMPDIR": str(build_dir),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    rustc_argv = [
+        rustc_bin,
+        "--edition",
+        "2021",
+        "-O",
+        "-C",
+        "opt-level=3",
+        "-C",
+        "debuginfo=0",
+        "-o",
+        str(out.resolve()),
+        str(src_real),
+    ]
+
+    if can_landlock:
+        read_roots: list[str] = [str(src_real)]
+        if sysroot is not None:
+            read_roots.append(str(sysroot))
+        else:
+            read_roots.append(rustc_dir)
+        for p in ("/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"):
+            if os.path.exists(p):
+                read_roots.append(p)
+        cfg_json = json.dumps(
+            {
+                "use_landlock": True,
+                "repo_root": repo_root,
+                "read_roots": read_roots,
+                "write_roots": [str(build_dir), "/dev/null"],
+                "rustc": rustc_bin,
+                "argv": rustc_argv,
+            }
+        )
+        cmd = [sys.executable, "-S", "-c", _RUSTC_SANDBOX_TRAMPOLINE, cfg_json]
+    else:
+        cmd = rustc_argv
+
+    if can_unshare:
+        cmd = ["unshare", "-Urn", "--", *cmd]
+
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=build_dir,
+            env=scrubbed_env,
+            capture_output=True,
+            text=True,
+            timeout=RUSTC_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return f"rustc timed out after {RUSTC_TIMEOUT_S:.0f}s"
+    if res.returncode == 0 and out.is_file():
+        return None
+    lines = [ln.strip() for ln in res.stderr.splitlines() if ln.strip()]
+    first_error = next((ln for ln in lines if ln.startswith("error")), None)
+    return (first_error or (lines[-1] if lines else f"rustc exited {res.returncode}"))[:200]
+
+
+def _native_target_json(case: PanelCase) -> dict[str, Any] | None:
+    """Parameters `apin-broker` cannot regenerate itself (NumPy-seeded rotations), else None."""
+    if case.case_id == "ill_cond_gaussian_100d":
+        t = case.target
+        return {"mean": t.mean.tolist(), "prec": t.prec.tolist(), "log_norm": float(t.log_norm)}
+    return None
+
+
+def _broker_runner(
+    target_path_or_bin: Path, *, lang: str, timeout_s: float, strict_sandbox: bool
+) -> Callable[[PanelCase, Any, int, Path], RunOutcome]:
+    """Run a Python or compiled Rust worker under the OS-confined `apin-broker` (PID/net/Landlock/seccomp)."""
+    from .broker import run_native_executable_via_broker, run_python_submission_via_broker
+
+    def run(case: PanelCase, transform: Any, rep_seed: int, worker_tmp: Path) -> RunOutcome:
+        # Parent-only files: the broker reads them before spawning; Landlock hides them from the worker.
+        affine_path = worker_tmp / "affine.json"
+        affine_path.write_text(
+            json.dumps(
+                {"A": transform.A.tolist(), "b": transform.b.tolist(), "log_abs_det_A": float(transform.log_abs_det_A)}
+            )
+        )
+        target_path = None
+        params = _native_target_json(case)
+        if params is not None:
+            target_path = worker_tmp / "target.json"
+            target_path.write_text(json.dumps(params))
+        common = dict(
+            synthetic=case.case_id,
+            affine_json=affine_path,
+            target_json=target_path,
+            workers=1,
+            max_draws=DRAWS_PER_RUN,
+            max_evaluations=NATIVE_MAX_EVALUATIONS,
+            max_seconds=timeout_s,
+            seed=rep_seed,
+            strict_sandbox=strict_sandbox,
+        )
+        if lang == "rust":
+            res = run_native_executable_via_broker(target_path_or_bin, **common)
+        else:
+            res = run_python_submission_via_broker(target_path_or_bin, **common)
+        if res.status == "setup_error":
+            if strict_sandbox:
+                raise RuntimeError(f"strict sandbox unavailable for {lang} worker: {res.error}")
+            return "crash", res.wall_seconds, None, None, res.error
+        status = res.status if res.status in ("ok", "timeout", "crash", "invalid") else "crash"
+        draws_u = transform.z_to_u(res.draws) if res.draws is not None else None
+        return status, res.wall_seconds, draws_u, res.log_weights, res.error
+
+    return run
+
+
+@contextlib.contextmanager
+def _pinned_to_one_cpu(enabled: bool) -> Iterator[int | None]:
+    """Pin this process (and so every worker it spawns) to one CPU; no-op where unsupported."""
+    if not enabled or not hasattr(os, "sched_setaffinity"):
+        yield None
+        return
+    try:
+        before = os.sched_getaffinity(0)
+        cpu = min(before)
+        os.sched_setaffinity(0, {cpu})
+    except OSError:
+        yield None
+        return
+    try:
+        yield cpu
+    finally:
+        with contextlib.suppress(OSError):
+            os.sched_setaffinity(0, before)
+
+
+def _resolve_salt(salt: str | None) -> str:
+    return salt or os.environ.get("APIN_SEALED_HOLDOUT_SALT", "") or secrets.token_hex(32)
+
+
+def _diagnose(case: PanelCase, runs: list[EvaluatedRun]) -> str:
+    """Name the first reason a case fails the Standard rung ('ok' when every replicate clears it)."""
+    for status in ("timeout", "crash", "oom", "invalid", "missing"):
+        bad = [ev for ev in runs if ev.status == status]
+        if bad:
+            detail = (bad[0].error or "").strip().splitlines()
+            return f"{status}: {detail[-1][:160]}" if detail else status
+    ok = [ev for ev in runs if ev.functionals is not None]
+    if not ok:
+        return "error: no scored replicate"
+    if all(any(ev.passes.get((b.name, "Standard"), False) for b in FRONTIER_BUDGETS) for ev in ok):
+        return "ok"
+    if all(ev.wall_seconds > FRONTIER_BUDGETS[-1].max_seconds for ev in ok):
+        return "over_budget"
+    rung = next(r for r in DEFAULT_RUNGS if r.name == "Standard")
+    f = max((ev.functionals for ev in ok), key=lambda fn: fn.max_mean_err / rung.max_mean_err)
+    if not all(math.isfinite(v) for v in (f.max_mean_err, f.max_spread_err, f.max_tail_err)):
+        return "nan_or_inf"
+    query_kinds = {q.name: q.kind for q in case.case_spec.queries}
+    bad_queries = {
+        query_kinds.get(name, "query") for name, err in f.query_err.items() if err > rung.max_query_err
+    }
+    if "mode_occupancy" in bad_queries:
+        return "mode_drop"
+    if bad_queries & {"funnel_neck", "funnel_neck_spread"}:
+        return "funnel_neck_bias"
+    ratios = {
+        "mean_bias": f.max_mean_err / rung.max_mean_err,
+        "scale_mismatch": f.max_spread_err / rung.max_spread_err,
+        "tail_mismatch": f.max_tail_err / rung.max_tail_err,
+    }
+    worst = max(ratios, key=ratios.get)  # type: ignore[arg-type]
+    if ratios[worst] > 1.0:
+        return worst
+    if bad_queries:
+        return f"query_error:{min(bad_queries)}"
+    return "joint_mismatch (asinh-MMD gate)"
+
+
+def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: int) -> dict[str, Any]:
+    def rung(name: str) -> float:
+        val = report.weighted_avg_by_rung.get((METHOD_ID, name))
+        return round(float(val), 6) if val is not None else 0.0
+
+    oe = report.open_ended
+    open_score = float(oe.method_open_score.get(METHOD_ID, FAILURE_FLOOR)) if oe is not None else FAILURE_FLOOR
+    walls = [ev.wall_seconds for ev in report.evaluated_runs if math.isfinite(ev.wall_seconds)]
+    per_case = []
+    for case in cases:
+        runs = [ev for ev in report.evaluated_runs if ev.case_id == case.case_id]
+        summary = report.error_summaries.get((METHOD_ID, case.case_id))
+        oe_case = oe.case_summaries.get((METHOD_ID, case.case_id)) if oe is not None else None
+        case_walls = [ev.wall_seconds for ev in runs if math.isfinite(ev.wall_seconds)]
+
+        def num(v: float | None) -> float | None:
+            return round(float(v), 6) if v is not None and math.isfinite(float(v)) else None
+
+        per_case.append(
+            {
+                "case_id": case.case_id,
+                "open_score": num(oe_case.mean_open_score) if oe_case is not None else FAILURE_FLOOR,
+                "s_standard": round(
+                    float(
+                        np.mean(
+                            [report.case_pass_rates[(METHOD_ID, case.case_id, b.name, "Standard")] for b in FRONTIER_BUDGETS]
+                        )
+                    ),
+                    6,
+                ),
+                "wall_s": num(statistics.median(case_walls)) if case_walls else None,
+                "diagnosis": _diagnose(case, runs),
+                "mean_err": num(summary.median_mean_err) if summary else None,
+                "spread_err": num(summary.median_spread_err) if summary else None,
+                "tail_err": num(summary.median_tail_err) if summary else None,
+                "asinh_mmd": num(summary.median_mmd) if summary else None,
+            }
+        )
+    return {
+        "primary_score": round(open_score, 6),
+        "open_score": round(open_score, 6),
+        "s_exploratory": rung("Exploratory"),
+        "s_standard": rung("Standard"),
+        "s_precision": rung("Precision"),
+        "wall_s_median": round(float(statistics.median(walls)), 6) if walls else 0.0,
+        "n_replicates": int(n_replicates),
+        "n_ok_runs": sum(1 for ev in report.evaluated_runs if ev.status == "ok"),
+        "cases": per_case,
+        "open_ended": {
+            "accuracy_bits": round(float(oe.method_accuracy_bits.get(METHOD_ID, 0.0)), 6) if oe else None,
+            "speed_bits": round(float(oe.method_speed_bits.get(METHOD_ID, 0.0)), 6) if oe else None,
+            "p10_open_score": round(float(oe.method_p10_open_score.get(METHOD_ID, FAILURE_FLOOR)), 6) if oe else None,
+            "failure_floor": FAILURE_FLOOR,
+        },
+    }
+
+
+def evaluate_frontier_submission(
+    submission: str | os.PathLike[str] | bytes,
+    *,
+    suite: str = "frontier",
+    language: str | None = None,
+    salted: bool = False,
+    salt: str | None = None,
+    n_replicates: int = 3,
+    timeout_s: float = 15.0,
+    strict_sandbox: bool = True,
+    pin_cpus: bool = True,
+    panel_seed: int = 3200,
+) -> dict[str, Any]:
+    """Score a sampler on one Frontier board.
+
+    `submission` is a path or the source as bytes: a Python file defining
+    `approximate(oracle, budget, rng)`, or a std-only Rust program speaking the `apin-broker`
+    protocol. `language` (`python`/`rust`) defaults from the file extension (`python` for bytes).
+    A Rust file that fails to compile scores the failure floor with a `compile_error:` diagnosis.
+    With `strict_sandbox=True` the worker must get network (unshare) and Landlock confinement or
+    this raises; with `strict_sandbox=False` it uses whatever the host offers (local `apin bench`).
+    """
+    from harness.model_bench import (
+        UnconstrainedAffineTransform,
+        _derive_keyed_u32,
+    )
+
+    if suite not in OPEN_ENDED_FRONTIER_SUITES:
+        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
+    if n_replicates < 1:
+        raise ValueError("n_replicates must be >= 1")
+    lang = detect_language(submission, language)
+    source = submission if isinstance(submission, bytes) else Path(submission).read_bytes()
+    key = _resolve_salt(salt) if salted else PUBLIC_KEY
+    split = "sealed" if salted else "public"
+    cases = build_frontier_board_panel(suite, seed=panel_seed)
+
+    submissions: list[RunSubmission] = []
+    compile_error: str | None = None
+    with tempfile.TemporaryDirectory(prefix="apin_frontier_") as tmp, _pinned_to_one_cpu(pin_cpus) as cpu:
+        sub_file = Path(tmp) / ("submission.rs" if lang == "rust" else "submission.py")
+        sub_file.write_bytes(source)
+
+        run_one = _broker_runner(sub_file, lang="python", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
+        if lang == "rust":
+            build_dir = Path(tmp) / "build"
+            build_dir.mkdir()
+            bin_path = build_dir / "submission_bin"
+            compile_error = _compile_rust(sub_file, bin_path, strict_sandbox=strict_sandbox)
+            if compile_error is None:
+                run_one = _broker_runner(bin_path, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
+
+        for case in cases:
+            transform = UnconstrainedAffineTransform.from_seed(
+                case.target.dim, _derive_keyed_u32("apin:frontier-transform", suite, split, key, case.case_id)
+            )
+            for rep in range(n_replicates):
+                if compile_error is not None:
+                    outcome: RunOutcome = ("invalid", math.inf, None, None, f"compile_error: {compile_error}")
+                else:
+                    worker_tmp = Path(tmp) / f"{case.case_id}_{rep}"
+                    worker_tmp.mkdir()
+                    rep_seed = _derive_keyed_u32("apin:frontier-worker", suite, split, key, case.case_id, rep)
+                    outcome = run_one(case, transform, rep_seed, worker_tmp)
+                status, wall_s, draws, log_w, err = outcome
+                submissions.append(
+                    RunSubmission(
+                        case_id=case.case_id,
+                        method_id=METHOD_ID,
+                        run_id=rep,
+                        wall_seconds=wall_s,
+                        status=status,  # type: ignore[arg-type]
+                        draws=draws,
+                        log_weights=log_w,
+                        error=err,
+                    )
+                )
+
+    report = score_benchmark(
+        [c.case_spec for c in cases],
+        submissions,
+        budgets=FRONTIER_BUDGETS,
+        rungs=DEFAULT_RUNGS,
+        expected_replicates=n_replicates,
+    )
+    result = _summarize(report, cases, n_replicates)
+    if compile_error is not None:
+        for c in result["cases"]:
+            c["diagnosis"] = f"compile_error: {compile_error}"
+    result.update(
+        {
+            "suite": suite,
+            "label": FRONTIER_BOARD_SPECS[suite].label,
+            "language": lang,
+            "salted": bool(salted),
+            "pinned_cpu": cpu,
+        }
+    )
+    return result
+
+
+def format_frontier_result(result: dict[str, Any]) -> str:
+    """Render a crisp text table of a `evaluate_frontier_submission` result."""
+    lines = [
+        (
+            f"Board {result['suite']} ({result['label']})  {result.get('language', 'python')}  reps={result['n_replicates']}"
+            + ("  [salted]" if result.get("salted") else "  [public transforms]")
+        ),
+        f"  open_score = {result['open_score']:+.3f}   (primary, higher is better, floor {FAILURE_FLOOR:+.0f})",
+        (
+            f"  S(b, Standard) = {result['s_standard']:.3f}   Exploratory = {result['s_exploratory']:.3f}"
+            f"   Precision = {result['s_precision']:.3f}   median wall = {result['wall_s_median']:.2f}s"
+        ),
+        "",
+        f"  {'case':<24} {'open_score':>10} {'S_std':>6} {'wall_s':>7} {'mean_err':>9} {'spread':>7} {'tail':>6}  diagnosis",
+    ]
+
+    def fmt(v: float | None, spec: str) -> str:
+        return format(v, spec) if v is not None else "-"
+
+    for c in result["cases"]:
+        lines.append(
+            f"  {c['case_id']:<24} {fmt(c['open_score'], '+10.3f'):>10} {c['s_standard']:>6.2f} "
+            f"{fmt(c['wall_s'], '7.2f'):>7} {fmt(c['mean_err'], '9.3f'):>9} {fmt(c['spread_err'], '7.3f'):>7} "
+            f"{fmt(c['tail_err'], '6.3f'):>6}  {c['diagnosis']}"
+        )
+    return "\n".join(lines)
+
+
+__all__ = [
+    "FAILURE_FLOOR",
+    "FRONTIER_BUDGETS",
+    "LANGUAGES",
+    "detect_language",
+    "evaluate_frontier_submission",
+    "format_frontier_result",
+]

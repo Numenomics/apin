@@ -1,5 +1,5 @@
 """Command-line entry point for apin:
-`apin register`, `apin arenas`, `apin optimum`, `apin pde`, `apin sciml`, `apin slice0`,
+`apin bench`, `apin submit`, `apin register`, `apin arenas`, `apin optimum`, `apin pde`, `apin sciml`, `apin slice0`,
 `apin yardstick`, `apin publish`, `apin leaderboard`, `apin claim`, `apin note`,
 `apin negative-memory`, `apin list`, `apin fetch-data`, `apin doctor`, `apin codex validate`."""
 
@@ -123,6 +123,12 @@ def _cmd_register(a: argparse.Namespace) -> int:
     return 0
 
 
+def _frontier_suites() -> frozenset[str]:
+    from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES
+
+    return OPEN_ENDED_FRONTIER_SUITES
+
+
 def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register arena & publishing subcommands (exposed both at top-level and under `apin v3`)."""
     s0 = sub.add_parser("slice0", help="run the posterior acceptance proof and S(b, r) scorecard")
@@ -161,6 +167,29 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     yd.add_argument("--noise-multiplier", type=float, default=1.0)
     yd.add_argument("--json", action="store_true", dest="json_output")
 
+    boards = sorted(_frontier_suites())
+    bn = sub.add_parser("bench", help="score a sampler file locally on a public Frontier board (continuous open_score)")
+    bn.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
+    bn.add_argument("--board", default="frontier", choices=boards, help="Frontier board (default: frontier, all six)")
+    bn.add_argument("--reps", type=int, default=3, help="independent replicates per case (default: 3)")
+    bn.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
+    bn.add_argument("--json", action="store_true", dest="json_output")
+
+    sm = sub.add_parser("submit", help="bench a sampler locally, then publish it to Flywheel for sealed verification")
+    sm.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
+    sm.add_argument("--board", required=True, choices=boards, help="Frontier board to enter")
+    sm.add_argument("--name", required=True, help="method name (also used as method_family)")
+    sm.add_argument("--summary", required=True, help="elevator pitch of the complete method (<= 600 chars)")
+    sm.add_argument("--delta", help="what changed over the parent (<= 280 chars)")
+    sm.add_argument("--parent", help="parent submission id for DAG lineage")
+    sm.add_argument("--reps", type=int, default=3, help="local replicates per case (default: 3)")
+    sm.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
+    sm.add_argument("--no-wait", action="store_true", help="do not wait for the verifier verdict")
+    sm.add_argument("--dry-run", action="store_true", help="bench and validate, print the payload, send nothing")
+    sm.add_argument("--url", help="override APIN_FLYWHEEL_URL")
+    sm.add_argument("--token", help="override APIN_FLYWHEEL_TOKEN")
+    sm.add_argument("--json", action="store_true", dest="json_output")
+
     pub = sub.add_parser("publish", help="post a submission JSON payload to Flywheel POST /api/submissions")
     pub.add_argument("--file", type=Path, required=True, help="path to submission JSON file")
     pub.add_argument("--summary", help="standalone overall elevator-pitch summary of the complete method (<= 600 chars)")
@@ -189,6 +218,10 @@ def _dispatch_arena_cmd(cmd: str, a: argparse.Namespace) -> int:
         return _v3_ops.cmd_v3_yardstick(a)
     if cmd == "publish":
         return _v3_ops.cmd_v3_publish(a)
+    if cmd == "bench":
+        return _v3_ops.cmd_bench(a)
+    if cmd == "submit":
+        return _v3_ops.cmd_submit(a)
     return 2
 
 
@@ -415,7 +448,7 @@ def _main(argv: list[str] | None = None) -> int:
                 failed.append(m.name)
                 print(f"{m.name}: FAILED: {exc}", file=sys.stderr)
         return 1 if failed else 0
-    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "publish"):
+    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "publish", "bench", "submit"):
         return _dispatch_arena_cmd(a.cmd, a)
     if a.cmd == "leaderboard":
         try:
