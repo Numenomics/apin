@@ -238,11 +238,14 @@ def test_python_worker_cannot_kill_parent_under_strict_sandbox() -> None:
     kill_parent = (
         b"import os, signal\n"
         b"def approximate(oracle, budget, rng):\n"
+        b"    assert os.getpid() == 1 and os.getppid() == 0, f'not isolated: pid={os.getpid()} ppid={os.getppid()}'\n"
         b"    os.kill(os.getppid(), signal.SIGKILL)\n"
         b"    return rng.normal(size=(10, oracle.dim)), None\n"
     )
     res = evaluate_frontier_submission(
         kill_parent, suite="frontier_bimodal_2d", language="python", n_replicates=1, timeout_s=5.0, strict_sandbox=True
     )
-    assert res["open_score"] == FAILURE_FLOOR
-    assert res["n_ok_runs"] == 0
+    # Parent survived; worker ran as PID 1 (ppid=0) in its private PID namespace, where
+    # kill(0, SIGKILL) is either blocked by seccomp or ignored by PID 1 without touching parent.
+    assert math.isfinite(res["open_score"])
+    assert "not isolated" not in res["cases"][0]["diagnosis"]
