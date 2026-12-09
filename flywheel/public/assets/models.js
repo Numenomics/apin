@@ -97,7 +97,7 @@
       pills.push(
         `<button type="button" class="track-pill" role="tab" aria-selected="${state.trackKey === k}" data-mb-track="${esc(k)}">` +
           `<i class="swatch" style="background:${meta.color}"></i>` +
-          `<span>${esc(meta.short)} · ${esc(t.hardware_profile)} · ${esc(t.suite)}</span>` +
+          `<span>${esc(meta.short)} ${esc(t.hardware_profile)}, ${esc(t.suite)}</span>` +
           `<span class="count-chip">${fmt.int(t.count)}</span></button>`
       );
     }
@@ -145,13 +145,13 @@
 
     if (!state.runs.length) {
       tbl.innerHTML =
-        '<thead><tr><th class="num">#</th><th>Model &amp; Harness</th><th>Codex</th><th>Status</th><th class="num">Held-Out Metric</th><th class="num">Public → Held-Out</th><th class="num">AUARC</th><th class="num">Tokens / Cost</th><th class="num">Wall Time</th><th>Stop Reason</th></tr></thead>' +
+        '<thead><tr><th class="num">#</th><th>Model and harness</th><th>Codex</th><th>Status</th><th class="num">Held-out metric</th><th class="num">Public to held-out</th><th class="num">AUARC</th><th class="num">Tokens, cost</th><th class="num">Wall time</th><th>Stopped</th></tr></thead>' +
         '<tbody><tr><td colspan="10" class="empty-state">No model benchmark campaigns match this filter yet. Run <code>uv run apin model-bench</code> below to populate the board.</td></tr></tbody>';
       return;
     }
 
     tbl.innerHTML =
-      '<thead><tr><th class="num">#</th><th>Model &amp; Harness</th><th>Track</th><th>Codex</th><th>Status</th><th class="num">Held-Out Metric</th><th class="num">Public → Held-Out</th><th class="num">AUARC</th><th class="num">Tokens / Cost</th><th class="num">Wall Time</th><th>Stop Reason</th></tr></thead><tbody>' +
+      '<thead><tr><th class="num">#</th><th>Model and harness</th><th>Track</th><th>Codex</th><th>Status</th><th class="num">Held-out metric</th><th class="num">Public to held-out</th><th class="num">AUARC</th><th class="num">Tokens, cost</th><th class="num">Wall time</th><th>Stopped</th></tr></thead><tbody>' +
       state.runs
         .map((r) => {
           const elMeta = ELIGIBILITY_META[r.eligibility] || ELIGIBILITY_META.infra_miss;
@@ -164,15 +164,15 @@
             `<tr class="clickable" data-open-mb="${esc(r.id)}" tabindex="0">` +
             `<td class="num">${esc(rankCell)}</td>` +
             `<td><div class="model-cell"><span class="model-name">${esc(r.model)}</span>` +
-            `<span class="model-sub">${esc(r.harness)}${r.harness_version ? ` ${esc(r.harness_version)}` : ""} · ${fmt.int(r.iterations)} iter</span></div></td>` +
-            `<td class="mono" style="font-size:0.8rem">${esc(r.arena)}/${esc(r.hardware_profile)}/${esc(r.suite)}</td>` +
+            `<span class="model-sub">${esc(r.harness)}${r.harness_version ? ` ${esc(r.harness_version)}` : ""}, ${fmt.int(r.iterations)} iterations</span></div></td>` +
+            `<td>${esc(r.arena)} / ${esc(r.hardware_profile)} / ${esc(r.suite)}</td>` +
             `<td><span class="pill${r.codex_mode === "on" ? " good" : ""}">${esc(r.codex_mode)}</span></td>` +
             `<td>${status(elMeta.tone, elMeta.label)}${r.failure_mode ? `<div class="sub">${esc(r.failure_mode)}</div>` : ""}</td>` +
             `<td class="num"><strong>${esc(heldStr)}</strong> <span class="sub" title="${esc(r.native_metric_name || "")}">${dirArrow(dir)}</span></td>` +
             `<td class="num">${formatPublicVsHeldout(r)}</td>` +
-            `<td class="num mono">${isNum(r.auarc) ? fmt.score(r.auarc, 3) : "—"}</td>` +
-            `<td class="num mono">${esc(tokCost)}</td>` +
-            `<td class="num mono">${esc(wallStr)}</td>` +
+            `<td class="num">${isNum(r.auarc) ? fmt.score(r.auarc, 3) : "—"}</td>` +
+            `<td class="num">${esc(tokCost)}</td>` +
+            `<td class="num">${esc(wallStr)}</td>` +
             `<td><span class="tag">${esc(STOP_LABELS[r.stopped_reason] || r.stopped_reason)}</span></td></tr>`
           );
         })
@@ -207,13 +207,13 @@
       pair("Harness", `${c.harness}${c.harness_version ? ` (${c.harness_version})` : ""}`),
       pair("Track", `${c.arena} / ${c.hardware_profile} / ${c.suite}`),
       pair("Codex Mode", c.codex_mode),
-      pair("Protocol / Release", `${c.protocol_id} · ${c.release_id}`),
+      pair("Protocol, release", `${c.protocol_id}, ${c.release_id}`),
       pair("Wall Time", `${fmt.dur(c.wall_s_used)} used / ${fmt.dur(c.wall_s_cap)} cap`),
       ...((c.budget_tier || data.meta?.budget_tier) ? [pair("Budget Tier", c.budget_tier || data.meta.budget_tier)] : []),
       ...((isNum(c.continuation_turns) || isNum(data.meta?.continuation_turns))
         ? [pair("Continuation Turns", fmt.int(isNum(c.continuation_turns) ? c.continuation_turns : data.meta.continuation_turns))]
         : []),
-      pair("Tokens / Cost", `${fmt.int(c.tokens_total)} tokens${isNum(c.cost_usd) ? ` · ${fmt.usd(c.cost_usd)}` : ""}`),
+      pair("Tokens, cost", `${fmt.int(c.tokens_total)} tokens${isNum(c.cost_usd) ? `, ${fmt.usd(c.cost_usd)}` : ""}`),
       pair("Iterations", fmt.int(c.iterations)),
       pair("Stop Reason", STOP_LABELS[c.stopped_reason] || c.stopped_reason),
       pair("Infra Status", c.infra_status),
@@ -230,9 +230,9 @@
           `<tr><td class="mono">${esc(e.checkpoint_label)}</td>` +
           `<td><span class="tag">${esc(e.split)}</span></td>` +
           `<td>${status(em.tone, em.label)}</td>` +
-          `<td class="num mono"><strong>${esc(formatMetric(e.native_metric_value, e.metric_direction, e.native_metric_name))}</strong> ${dirArrow(e.metric_direction)}</td>` +
-          `<td class="num mono">${isNum(e.normalized_utility) ? fmt.score(e.normalized_utility, 3) : "—"}</td>` +
-          `<td class="num mono">${isNum(e.auarc) ? fmt.score(e.auarc, 3) : "—"}</td>` +
+          `<td class="num"><strong>${esc(formatMetric(e.native_metric_value, e.metric_direction, e.native_metric_name))}</strong> ${dirArrow(e.metric_direction)}</td>` +
+          `<td class="num">${isNum(e.normalized_utility) ? fmt.score(e.normalized_utility, 3) : "—"}</td>` +
+          `<td class="num">${isNum(e.auarc) ? fmt.score(e.auarc, 3) : "—"}</td>` +
           `<td class="sub">${esc(e.failure_mode || "—")}</td></tr>`
         );
       })
@@ -253,8 +253,8 @@
         .map(
           (cs) =>
             `<tr><td class="mono">${esc(cs.case_id || cs.case || cs.id || "—")}</td>` +
-            `<td class="num mono">${isNum(cs.score) ? fmt.score(cs.score, 4) : "—"}</td>` +
-            `<td class="num mono">${isNum(cs.wall_s) ? fmt.wall(cs.wall_s) : "—"}</td>` +
+            `<td class="num">${isNum(cs.score) ? fmt.score(cs.score, 4) : "—"}</td>` +
+            `<td class="num">${isNum(cs.wall_s) ? fmt.wall(cs.wall_s) : "—"}</td>` +
             `<td class="sub">${esc(cs.failure_diagnosis || cs.status || cs.failure_mode || "ok")}</td></tr>`
         )
         .join("");
@@ -265,7 +265,7 @@
 
     drawer.open({
       title: `${c.model} × ${c.harness}`,
-      sub: `${c.arena} · ${c.hardware_profile} · ${c.suite} · codex=${c.codex_mode}`,
+      sub: `${c.arena} / ${c.hardware_profile} / ${c.suite}, codex ${c.codex_mode}`,
       body:
         `<div>${status(elMeta.tone, elMeta.label)}</div>` +
         `<div class="kv">${facts.join("")}</div>` +
@@ -297,7 +297,7 @@
         state.runs.length === 0
           ? "No offline model-bench campaigns have been recorded yet. Use `uv run apin model-bench` to run an isolated agent campaign and publish its verified result."
           : "";
-      $("#models-source").textContent = "Live Flywheel API";
+      $("#models-source").textContent = "Live results";
     } catch {
       if (seq !== state.seq) return;
       state.liveAvailable = false;
@@ -334,14 +334,14 @@
             rank: comparableCohort && isRankable ? ++rankCounter : null,
           };
         });
-        state.snapshotNote = snap.note || "Offline snapshot mode.";
+        state.snapshotNote = snap.note || "Offline snapshot.";
       } catch {
         if (seq !== state.seq) return;
         state.tracks = [];
         state.runs = [];
-        state.snapshotNote = "Offline snapshot mode (start the Flywheel Worker for live model-bench campaigns).";
+        state.snapshotNote = "Offline snapshot. Live campaigns could not be loaded.";
       }
-      $("#models-source").textContent = "Offline snapshot mode";
+      $("#models-source").textContent = "Offline snapshot";
     }
 
     renderTracks();

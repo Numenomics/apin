@@ -12,6 +12,7 @@ import {
   FAILURE_MODES,
   type FailureMode,
   FEATURED_ROUND,
+  FRONTIER_BOARDS,
   HARDWARE_PROFILES,
   ID_RULE,
   LIMITS,
@@ -26,6 +27,7 @@ import {
   nowIso,
   out,
   parseJsonSafe,
+  placeholders,
   toFiniteNumber,
   toNullableBoolInt,
   toNullableString,
@@ -572,9 +574,55 @@ export const opFeatured: Op = async ({ env }) => {
   const now = nowIso();
   const { arena, hardware_profile: profile, suite } = FEATURED_ROUND;
   const ranking = ARENA_RANKING[arena];
-  const orderClause = orderSqlFor(arena);
+  const orderClause = orderSqlFor(arena, false, suite);
 
-  const [statRows, topRows, baselineRows, claimRows, claimCountRows] = await batchAll<Record<string, unknown>>(db, [
+  const boardSuites = FRONTIER_BOARDS.map((b) => b.suite);
+  const boardStmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `SELECT suite, verified_submissions
+         FROM view_stats
+         WHERE arena = ? AND hardware_profile = ? AND suite IN (${placeholders(boardSuites.length)})`
+      )
+      .bind(arena, profile, ...boardSuites),
+  ];
+  for (const b of FRONTIER_BOARDS) {
+    const boardOrderClause = orderSqlFor(arena, false, b.suite);
+    boardStmts.push(
+      db
+        .prepare(
+          `SELECT id, method, author, agent_model, primary_score, s_standard, wall_s_median, verified_at
+           FROM submissions
+           WHERE arena = ? AND hardware_profile = ? AND suite = ?
+             AND state = 'verified' AND primary_score IS NOT NULL AND role <> 'negative_control'
+           ${boardOrderClause}
+           LIMIT 1`
+        )
+        .bind(arena, profile, b.suite),
+      db
+        .prepare(
+          `SELECT id, method, primary_score, s_standard, wall_s_median
+           FROM submissions
+           WHERE arena = ? AND hardware_profile = ? AND suite = ?
+             AND state = 'verified' AND role = 'baseline' AND primary_score IS NOT NULL
+           ${boardOrderClause}
+           LIMIT 1`
+        )
+        .bind(arena, profile, b.suite),
+      db
+        .prepare(
+          `SELECT id, method, author, primary_score, s_standard, wall_s_median, created_at, verified_at, delta_summary
+           FROM submissions
+           WHERE arena = ? AND hardware_profile = ? AND suite = ?
+             AND state = 'verified' AND frontier_step = 1 AND primary_score IS NOT NULL
+           ORDER BY created_at ASC, id ASC
+           LIMIT 30`
+        )
+        .bind(arena, profile, b.suite)
+    );
+  }
+
+  const allRows = await batchAll<Record<string, unknown>>(db, [
     db
       .prepare("SELECT * FROM view_stats WHERE arena = ? AND hardware_profile = ? AND suite = ?")
       .bind(arena, profile, suite),
@@ -616,7 +664,62 @@ export const opFeatured: Op = async ({ env }) => {
            AND (suite IS NULL OR suite = ?)`
       )
       .bind(now, arena, profile, suite),
+    ...boardStmts,
   ]);
+
+  const [statRows, topRows, baselineRows, claimRows, claimCountRows, boardStatRows, ...perBoardRows] = allRows;
+
+  const verifiedCountBySuite = new Map<string, number>();
+  for (const r of boardStatRows) {
+    verifiedCountBySuite.set(String(r.suite), Number(r.verified_submissions ?? 0));
+  }
+
+  const boards = FRONTIER_BOARDS.map((b, idx) => {
+    const leaderRow = perBoardRows[idx * 3]?.[0] ?? null;
+    const baseRow = perBoardRows[idx * 3 + 1]?.[0] ?? null;
+    const stepRows = perBoardRows[idx * 3 + 2] ?? [];
+    return {
+      suite: b.suite,
+      case_id: b.case_id,
+      label: b.label,
+      glyph: b.glyph,
+      is_generalist: Boolean(b.is_generalist),
+      open_ended: true as const,
+      verified_count: verifiedCountBySuite.get(b.suite) ?? 0,
+      leader: leaderRow
+        ? {
+            id: String(leaderRow.id),
+            method: String(leaderRow.method),
+            author: String(leaderRow.author),
+            agent_model: (leaderRow.agent_model as string | null) ?? null,
+            primary_score: toFiniteNumber(leaderRow.primary_score),
+            s_standard: toFiniteNumber(leaderRow.s_standard),
+            wall_s_median: toFiniteNumber(leaderRow.wall_s_median),
+            verified_at: (leaderRow.verified_at as string | null) ?? null,
+          }
+        : null,
+      baseline: baseRow
+        ? {
+            id: String(baseRow.id),
+            method: String(baseRow.method),
+            primary_score: toFiniteNumber(baseRow.primary_score),
+            s_standard: toFiniteNumber(baseRow.s_standard),
+            wall_s_median: toFiniteNumber(baseRow.wall_s_median),
+          }
+        : null,
+      steps: stepRows.map((r) => ({
+        id: String(r.id),
+        method: String(r.method),
+        author: String(r.author),
+        primary_score: toFiniteNumber(r.primary_score),
+        s_standard: toFiniteNumber(r.s_standard),
+        wall_s_median: toFiniteNumber(r.wall_s_median),
+        created_at: String(r.created_at),
+        verified_at: (r.verified_at as string | null) ?? null,
+        delta_summary: (r.delta_summary as string | null) ?? null,
+      })),
+    };
+  });
 
   const stat = (statRows[0] as unknown as ViewStatRow | undefined) ?? null;
   const top = (topRows as unknown as SubmissionRow[]).map((r) => deserializeSubmission(r));
@@ -639,6 +742,7 @@ export const opFeatured: Op = async ({ env }) => {
     baseline,
     top,
     active_claims: claimRows,
+    boards,
   });
 };
 
@@ -974,7 +1078,7 @@ export const opPickTask: Op = async ({ env }, args) => {
   ];
 
   for (const t of candidateTracks) {
-    const orderClause = orderSqlFor(t.arena);
+    const orderClause = orderSqlFor(t.arena, false, t.suite);
     stmts.push(
       db
         .prepare(

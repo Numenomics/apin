@@ -48,13 +48,14 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
   it("enforces strict arena score invariants across all 6 arenas (including zero-tolerance optimum certificates)", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
-    // Posterior mismatch between primary_score and s_standard rejected
+    // Posterior mismatch between primary_score and s_standard rejected on runged suite
     const badPost = await reqJson(
       env,
       "POST",
       "/api/submissions",
       sampleSubmission({
         id: "sub:bad:post",
+        suite: "stan_core",
         state: "verified",
         s_exploratory: 0.5,
         s_standard: 0.0,

@@ -20,7 +20,9 @@ import {
   HARDWARE_PROFILES,
   ID_RULE,
   isCompatibleContract,
+  isOpenEndedView,
   LIMITS,
+  OPEN_ENDED_FAILURE_FLOOR,
   LOCKED_STATES,
   OUTPUT_CONTRACTS,
   PRECISIONS,
@@ -163,7 +165,7 @@ export const opOverview: Op = async ({ env }, args) => {
       .prepare(
         `SELECT * FROM submissions
          WHERE arena = ? AND hardware_profile = ? AND suite = ? AND role <> 'negative_control' ${stateSql}
-         ${orderSqlFor(v.arena, provenance === "all")}
+         ${orderSqlFor(v.arena, provenance === "all", v.suite)}
          LIMIT ?`
       )
       .bind(v.arena, v.hardware_profile, v.suite, LIMITS.overviewTopPerView);
@@ -175,7 +177,10 @@ export const opOverview: Op = async ({ env }, args) => {
     const rank = rankingFor(v.arena);
     const first = top[0] ?? null;
     const leader =
-      first && (rank.direction === "asc" || (first.primary_score !== null && first.primary_score > 0))
+      first &&
+      (rank.direction === "asc" ||
+        (first.primary_score !== null &&
+          (isOpenEndedView(v.arena, v.suite) ? first.primary_score > OPEN_ENDED_FAILURE_FLOOR : first.primary_score > 0)))
         ? first
         : null;
     return {
@@ -303,7 +308,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
       baseWhere.push("certified = ?");
       basePrm.push(certifiedFilter);
     }
-    const ord = orderSqlFor(a, provenance === "all");
+    const ord = orderSqlFor(a, provenance === "all", s);
 
     if (role === "negative_control") {
       // Negative controls are always returned unranked in `negative_controls`.
@@ -1045,7 +1050,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
       targetState = "verified";
     }
     const wantVerified = targetState === "verified";
-    verifiedScores = validateVerifiedScores(arena, args, wantVerified);
+    verifiedScores = validateVerifiedScores(arena, args, wantVerified, suite);
     if (!verifiedScores.ok) return verifiedScores.outcome;
     if (wantVerified) {
       const currentVerdictMetrics = verifiedScores.fields.metrics_provided ? verifiedScores.fields.metrics_json : null;
@@ -1064,6 +1069,28 @@ export const opPostSubmission: Op = async (ctx, args) => {
     }
     if (!isAdmin && existing.state !== "claimed") {
       return out(409, { error: "submission_locked", id, state: existing.state });
+    }
+  }
+
+  const effectiveSourceSha = sourceSha ?? existing?.source_sha ?? null;
+  if (!isAdmin && effectiveSourceSha) {
+    const dup = await db
+      .prepare(
+        `SELECT id, author FROM submissions
+         WHERE arena = ? AND hardware_profile = ? AND suite = ?
+           AND source_sha = ? AND state <> 'retracted' AND id <> ?
+         ORDER BY created_at ASC, id ASC
+         LIMIT 1`
+      )
+      .bind(arena, hardwareProfile, suite, effectiveSourceSha, id)
+      .first<{ id: string; author: string }>();
+    if (dup) {
+      return out(409, {
+        error: "duplicate_source",
+        detail: "identical source already submitted on this board (earliest submission holds credit)",
+        existing_id: dup.id,
+        existing_author: dup.author,
+      });
     }
   }
 
@@ -1124,7 +1151,6 @@ export const opPostSubmission: Op = async (ctx, args) => {
   const codeSha = toNullableString(args.code_sha);
 
   const vf = verifiedScores && verifiedScores.ok ? verifiedScores.fields : null;
-  const effectiveSourceSha = sourceSha ?? existing?.source_sha ?? null;
   const effectiveArtifactRef = artifactRef ?? existing?.artifact_ref ?? null;
   const effectiveClaimedMetrics = claimedMetricsCheck.provided
     ? claimedMetricsCheck.value

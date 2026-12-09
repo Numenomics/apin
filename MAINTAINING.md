@@ -54,26 +54,41 @@ curl -fsS -X DELETE "https://apin-flywheel.m0hawk.workers.dev/api/admin/submissi
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 ```
 
-### Automated Verification Worker on Google Colab Ultra (CPU)
-You can turn Google Colab Ultra CPU compute units into an automated machine judge for the OS-confined Rust `apin-broker` Stan lanes (`posterior / cpu-1 / stan_core` and `posterior / cpu-N / stan_core`) via atomic leases (`POST /api/verify/claim` → OS-confined `apin-broker` → trusted host `score_benchmark` → `POST /api/verify/:id/result`):
+### Automated Verification Worker: Linux VPS (Primary) + Colab Ultra (Overflow & Audits)
+Run `scripts/colab_verify_worker.py` continuously on your Linux VPS (e.g., Netcup 2-vCore Debian 13 with Landlock + unprivileged net namespaces active) to verify all 7 Frontier launch boards (`frontier` + 6 geometry boards) in <2–5 minutes via atomic leases (`POST /api/verify/claim` → salted Landlock + network-isolated referee → `POST /api/verify/:id/result`), with Colab Ultra as an overflow/batch fallback:
 
 ```bash
-# Inside a Google Colab CPU runtime (with Rust + uv installed):
-git clone https://github.com/Numenomics/apin.git && cd apin
-uv sync && uv run apin fetch-data
-export APIN_FLYWHEEL_TOKEN="apfw_..."   # contributor or admin token (never commit)
+# Primary 24/7 daemon on Linux VPS (user systemd unit; pin to core 1 + nice so interactive sessions stay smooth):
+mkdir -p ~/.config/systemd/user
+cat <<'EOF' > ~/.config/systemd/user/apin-judge.service
+[Unit]
+Description=apin Frontier verification worker
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/sandbox/apin
+EnvironmentFile=%h/.config/apin-judge.env
+Nice=5
+ExecStart=/usr/bin/taskset -c 1 %h/.local/bin/uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all --poll-seconds 10
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+# Put APIN_FLYWHEEL_TOKEN="apfw_..." and APIN_SEALED_HOLDOUT_SALT="<random-hex>" in ~/.config/apin-judge.env (chmod 600)
+systemctl --user daemon-reload && systemctl --user enable --now apin-judge.service
+
+# Overflow / scheduled batch on Google Colab Ultra (time-boxed so it never polls an empty queue forever):
+export APIN_FLYWHEEL_TOKEN="apfw_..."
+export APIN_SEALED_HOLDOUT_SALT="<same-verifier-salt>"
+uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all --max-runtime-seconds 1800
 
 # Inspect queue without claiming:
-uv run python scripts/colab_verify_worker.py --profile cpu-1 --dry-run
-
-# Drain up to 25 queued Stan-core submissions:
-uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite stan_core --max-jobs 25
-
-# Or run continuously on a background Colab CPU runtime:
-uv run python scripts/colab_verify_worker.py --profile cpu-1 --poll-seconds 30
+uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all --dry-run
 ```
-- **Security boundary:** Only the untrusted submission runs inside the OS-confined Rust `apin-broker` (Landlock + seccomp + clean env). Reference scoring and authenticated Flywheel API calls remain strictly in the trusted parent process, and verdicts bind the downloaded `source_sha256` to the lease.
-- **Supported lanes:** Currently automates `posterior / cpu-1 / stan_core` and `posterior / cpu-N / stan_core`. Unsupported lanes and artifact-only submissions are skipped without posting false disputes so they remain available for manual or GPU (`scripts/run_slice2_gpu.py`) verifiers.
+- **Security boundary:** Untrusted Frontier submissions run inside a scrubbed Landlock + `unshare -Urn` pipe-oracle child under verifier-salted random affine transforms (`APIN_SEALED_HOLDOUT_SALT`); `stan_core` submissions run inside the Rust `apin-broker` (Landlock + seccomp). Reference scoring and authenticated API calls stay strictly in the trusted parent process, and verdicts bind `source_sha256` to the lease.
+- **Supported lanes:** `--suite all` drains all 7 Frontier open-ended boards (`frontier`, `frontier_bimodal_2d`, `frontier_multimodal_4d`, `frontier_student_t_4d`, `frontier_funnel_10d`, `frontier_ill_cond_100d`, `frontier_student_t_mix_10d`) plus `stan_core` (`cpu-1` and `cpu-N`).
 
 ### Deploy the website and Flywheel v3, and keep costs at zero
 One deploy ships both the Flywheel v3 API Worker and the whole website (`flywheel/public/`: overview, arenas, autoresearch).

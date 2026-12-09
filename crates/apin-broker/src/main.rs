@@ -7,21 +7,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use apin_broker::protocol::bytes_from_f64_slice;
+use apin_broker::protocol::{bytes_from_f64_slice, f64_slice_from_bytes};
 use apin_broker::server::{run_worker_process, RunConfig};
 use apin_broker::target::{
-    run_eval_worker_main, BridgeStanTarget, OracleTarget, SyntheticBimodal2DTarget,
-    SyntheticGaussianTarget,
+    build_synthetic, run_eval_worker_main, AffineWrappedTarget, BridgeStanTarget, OracleTarget,
+    SYNTHETIC_NAMES,
 };
 
 fn usage() -> ! {
     eprintln!(
         "Usage:\n\
-         apin-broker run (--so PATH [--data PATH] | --synthetic gaussian:DIM | --synthetic bimodal2d)\n\
-             [--workers N] [--max-draws N] [--max-evals N] [--max-seconds F] [--seed N]\n\
+         apin-broker run TARGET [--max-draws N] [--max-evals N] [--max-seconds F] [--seed N]\n\
              [--require-confinement 0|1] [--cwd DIR] [--out-dir DIR] -- <worker-cmd> [args...]\n\
+         apin-broker eval TARGET --points FILE   (FILE: little-endian f64 rows; prints {{lp, grad}} JSON)\n\
+           TARGET = (--so PATH [--data PATH] | --synthetic NAME [--target-json PATH])\n\
+                    [--affine-json PATH] [--workers N]\n\
+           NAME   = gaussian:DIM | {names}\n\
          apin-broker bench --so PATH [--data PATH] [--workers N] [--batch-size B] [--iters K] [--check-parity]\n\
-         apin-broker --eval-worker --fd N --so PATH [--data PATH]"
+         apin-broker --eval-worker --fd N --so PATH [--data PATH]",
+        names = SYNTHETIC_NAMES.join(" | ")
     );
     std::process::exit(2);
 }
@@ -67,16 +71,65 @@ fn main() {
 
     match args[1].as_str() {
         "run" => cmd_run(&args[2..]),
+        "eval" => cmd_eval(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         _ => usage(),
     }
 }
 
+/// Oracle target selection shared by `run` and `eval`. The affine and target JSON files are read
+/// here, in the trusted parent, before any worker is spawned; the worker never sees them.
+#[derive(Default)]
+struct TargetArgs {
+    so: Option<PathBuf>,
+    data: Option<PathBuf>,
+    synthetic: Option<String>,
+    target_json: Option<PathBuf>,
+    affine_json: Option<PathBuf>,
+    workers: usize,
+}
+
+impl TargetArgs {
+    /// Consume `args[*i]` (and its value) if it is a target flag.
+    fn parse_flag(&mut self, args: &[String], i: &mut usize) -> bool {
+        match args[*i].as_str() {
+            "--so" => self.so = Some(PathBuf::from(next_arg(args, i, "--so"))),
+            "--data" => self.data = Some(PathBuf::from(next_arg(args, i, "--data"))),
+            "--synthetic" => self.synthetic = Some(next_arg(args, i, "--synthetic")),
+            "--target-json" => self.target_json = Some(PathBuf::from(next_arg(args, i, "--target-json"))),
+            "--affine-json" => self.affine_json = Some(PathBuf::from(next_arg(args, i, "--affine-json"))),
+            "--workers" => self.workers = next_arg(args, i, "--workers").parse().expect("invalid --workers"),
+            _ => return false,
+        }
+        true
+    }
+
+    fn load(&self, seed: u64) -> Result<Box<dyn OracleTarget>, String> {
+        let workers = self.workers.max(1);
+        let base: Box<dyn OracleTarget> = match (&self.so, &self.synthetic) {
+            (Some(so), None) => Box::new(
+                BridgeStanTarget::load(so, self.data.as_deref(), workers, (seed & 0xFFFF_FFFF) as u32)
+                    .map_err(|e| format!("BridgeStan load failed: {e}"))?,
+            ),
+            (None, Some(spec)) => build_synthetic(spec, workers, self.target_json.as_deref())?,
+            _ => return Err("pass exactly one of --so or --synthetic".to_string()),
+        };
+        match &self.affine_json {
+            Some(path) => Ok(Box::new(AffineWrappedTarget::from_json(base, path)?)),
+            None => Ok(base),
+        }
+    }
+}
+
+fn load_target_or_exit(t: &TargetArgs, seed: u64) -> Box<dyn OracleTarget> {
+    t.load(seed).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
+}
+
 fn cmd_run(args: &[String]) {
-    let mut so: Option<PathBuf> = None;
-    let mut data: Option<PathBuf> = None;
-    let mut synthetic: Option<String> = None;
-    let mut workers: usize = 1;
+    let mut tgt = TargetArgs { workers: 1, ..Default::default() };
     let mut max_draws: usize = 2000;
     let mut max_evals: u64 = 100_000;
     let mut max_seconds: f64 = 30.0;
@@ -92,11 +145,11 @@ fn cmd_run(args: &[String]) {
             worker_cmd = args[i + 1..].to_vec();
             break;
         }
+        if tgt.parse_flag(args, &mut i) {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
-            "--so" => so = Some(PathBuf::from(next_arg(args, &mut i, "--so"))),
-            "--data" => data = Some(PathBuf::from(next_arg(args, &mut i, "--data"))),
-            "--synthetic" => synthetic = Some(next_arg(args, &mut i, "--synthetic")),
-            "--workers" => workers = next_arg(args, &mut i, "--workers").parse().expect("invalid --workers"),
             "--max-draws" => max_draws = next_arg(args, &mut i, "--max-draws").parse().expect("invalid --max-draws"),
             "--max-evals" => max_evals = next_arg(args, &mut i, "--max-evals").parse().expect("invalid --max-evals"),
             "--max-seconds" => max_seconds = next_arg(args, &mut i, "--max-seconds").parse().expect("invalid --max-seconds"),
@@ -119,29 +172,7 @@ fn cmd_run(args: &[String]) {
         eprintln!("missing worker command after `--`");
         usage();
     }
-
-    let target: Box<dyn OracleTarget> = if let Some(so_path) = so {
-        match BridgeStanTarget::load(&so_path, data.as_deref(), workers, (seed & 0xFFFF_FFFF) as u32) {
-            Ok(t) => Box::new(t),
-            Err(e) => {
-                eprintln!("BridgeStan load failed: {e}");
-                std::process::exit(1);
-            }
-        }
-    } else if let Some(spec) = synthetic {
-        if spec == "bimodal2d" {
-            Box::new(SyntheticBimodal2DTarget::new(workers))
-        } else if let Some(dim_str) = spec.strip_prefix("gaussian:") {
-            let d: usize = dim_str.parse().expect("invalid gaussian:DIM");
-            Box::new(SyntheticGaussianTarget::new(d, workers))
-        } else {
-            eprintln!("unknown --synthetic target: {spec}");
-            std::process::exit(2);
-        }
-    } else {
-        eprintln!("must pass either --so or --synthetic");
-        usage();
-    };
+    let target = load_target_or_exit(&tgt, seed);
 
     let cfg = RunConfig {
         max_draws,
@@ -179,6 +210,39 @@ fn cmd_run(args: &[String]) {
     } else {
         println!("{}", serde_json::to_string_pretty(&res.summary).unwrap());
     }
+}
+
+/// Evaluate log density + gradient at the rows of a raw f64 file (parity checks against Python).
+fn cmd_eval(args: &[String]) {
+    let mut tgt = TargetArgs { workers: 1, ..Default::default() };
+    let mut points: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if !tgt.parse_flag(args, &mut i) {
+            match args[i].as_str() {
+                "--points" => points = Some(PathBuf::from(next_arg(args, &mut i, "--points"))),
+                other => {
+                    eprintln!("unknown eval flag: {other}");
+                    usage();
+                }
+            }
+        }
+        i += 1;
+    }
+    let target = load_target_or_exit(&tgt, 42);
+    let raw = fs::read(points.expect("--points required")).expect("read --points");
+    let d = target.dim();
+    if raw.len() % (8 * d) != 0 {
+        eprintln!("--points holds {} bytes, not a multiple of {d} f64 rows", raw.len());
+        std::process::exit(2);
+    }
+    let thetas = f64_slice_from_bytes(&raw);
+    let n_rows = thetas.len() / d;
+    let (lp, grad) = target.log_density_gradient_batch(&thetas, n_rows).unwrap_or_else(|e| {
+        eprintln!("eval error: {e}");
+        std::process::exit(1);
+    });
+    println!("{}", serde_json::json!({ "dim": d, "lp": lp, "grad": grad }));
 }
 
 fn cmd_bench(args: &[String]) {

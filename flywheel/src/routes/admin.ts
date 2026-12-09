@@ -337,7 +337,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
     return out(200, { ok: true, submission: deserializeSubmission(updated as SubmissionRow) });
   }
 
-  const scoreCheck = validateVerifiedScores(existing.arena, args, true);
+  const scoreCheck = validateVerifiedScores(existing.arena, args, true, existing.suite);
   if (!scoreCheck.ok) return scoreCheck.outcome;
   const vf = scoreCheck.fields;
 

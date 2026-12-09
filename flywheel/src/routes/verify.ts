@@ -347,7 +347,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   }
 
   const passed = args.passed === true;
-  const scoreCheck = validateVerifiedScores(existing.arena, args, passed);
+  const scoreCheck = validateVerifiedScores(existing.arena, args, passed, existing.suite);
   if (!scoreCheck.ok) return scoreCheck.outcome;
   const vf = scoreCheck.fields;
 

@@ -3,170 +3,145 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Benchmarks | apin</title>
+    <title>Boards | apin</title>
     <meta
       name="description"
-      content="Compare methods across populated apin benchmark tracks: standings and Pareto frontiers, chronological progression against SOTA baselines, and research dead ends."
+      content="One apin board at a time: verified standings, the record history with what each step changed, and the dead ends already tried."
     />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="apin" />
-    <meta property="og:title" content="Benchmarks | apin" />
-    <meta property="og:description" content="Unpooled benchmark tracks with standings, Pareto frontiers, chronological progression, and research logs." />
+    <meta property="og:title" content="Boards | apin" />
+    <meta property="og:description" content="Verified standings, record history and dead ends for each apin board." />
     <meta property="og:url" content="https://apin-flywheel.m0hawk.workers.dev/benchmarks/" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%23161411%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23f0efec%7D%7D%3C/style%3E%3Cpath d='M2 19 C 7 19 8.5 5 12 5 C 15.5 5 17 19 22 19' fill='none' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%2317264d%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23e4ede8%7D%7D%3C/style%3E%3Cg fill='none' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M3 18c4-9 14-9 18 0'/%3E%3Cpath d='M6.5 18c2.6-5.4 8.4-5.4 11 0'/%3E%3Cpath d='M10.2 18c1-1.6 2.6-1.6 3.6 0'/%3E%3C/g%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
-      .wrap.wide,
-      .masthead .wrap,
-      .site-foot .wrap {
-        max-width: 1440px;
+      .page-head.tight h1 {
+        margin-bottom: 12px;
       }
-      .page-head.tight {
-        padding: 38px 0 20px;
-        grid-template-columns: minmax(0, 1fr) auto;
-        align-items: end;
-        gap: 12px 32px;
+      .page-head .note {
+        margin-top: 6px;
       }
-      .counts {
-        list-style: none;
-        margin: 0;
-        padding: 0;
+      #board-sheet {
+        margin: 8px 0 6px;
+      }
+      /* Quote this number: one copyable sentence. */
+      .quote-bar {
         display: grid;
-        gap: 2px;
-        font-family: var(--sans);
-        font-variant-numeric: lining-nums tabular-nums;
-        font-size: 0.94rem;
-        color: var(--ink-2);
-      }
-      .counts b {
-        color: var(--ink);
-        font-weight: 700;
-      }
-      .filter-row {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 12px 18px;
-        margin-bottom: 16px;
-        font-family: var(--sans);
-        font-size: 0.9rem;
-        color: var(--ink-2);
-      }
-      .filter-row label {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-      }
-      .filter-row select {
-        background: var(--panel);
-        color: var(--ink);
-        border: 1px solid var(--rule-2);
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 6px 20px;
+        align-items: start;
+        margin: 0 0 26px;
+        padding: 14px 18px 14px;
+        background: var(--well);
         border-radius: var(--r);
-        padding: 5px 10px;
-        font-size: 0.88rem;
       }
-      .arena-meta {
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: space-between;
-        gap: 8px 16px;
-        margin-bottom: 14px;
-        font-size: 0.94rem;
-        color: var(--ink-2);
+      .quote-bar h2 {
+        grid-column: 1 / -1;
+        font-family: var(--sans);
+        font-size: 0.92rem;
+        font-weight: 700;
+        letter-spacing: 0;
+      }
+      .quote-bar .quote-text {
+        max-width: 96ch;
+        font-size: 1.04rem;
+        line-height: 1.42;
+        overflow-wrap: anywhere;
+        font-variant-numeric: lining-nums proportional-nums;
+      }
+      .quote-bar .caption {
+        grid-column: 1 / -1;
+        margin-top: 2px;
       }
       .chart-panel {
-        margin: 0 0 24px;
-        padding: 16px 18px 12px;
-        border: 1px solid var(--rule);
-        border-radius: var(--r);
-        background: var(--panel);
+        margin: 0 0 28px;
       }
       .chart-panel-head {
         display: flex;
         flex-wrap: wrap;
         align-items: baseline;
         justify-content: space-between;
-        gap: 8px 16px;
+        gap: 4px 16px;
+        margin-bottom: 8px;
+      }
+      .chart-panel-head h3,
+      .sciml-grid h3,
+      .people-grid h3,
+      .dispatch-box h3 {
+        font-size: 1.2rem;
         margin-bottom: 8px;
       }
       .chart-panel-head h3 {
-        font-size: 1.08rem;
+        margin-bottom: 0;
       }
       .method-cell {
         display: grid;
-        gap: 4px;
+        gap: 2px;
         min-width: 240px;
       }
       .method-top {
         display: flex;
         flex-wrap: wrap;
-        align-items: center;
+        align-items: baseline;
         gap: 6px;
       }
       .method-name {
         font-weight: 700;
-        font-family: var(--mono);
-        font-size: 0.9rem;
+        font-size: 0.98rem;
+        overflow-wrap: anywhere;
       }
       .method-sub {
-        font-size: 0.78rem;
-        color: var(--ink-3);
-        font-family: var(--mono);
-      }
-      .empty-state {
-        padding: 32px 16px;
-        text-align: center;
-        color: var(--ink-3);
-        border-bottom: 1px solid var(--rule);
+        font-size: 0.82rem;
+        color: var(--ink-soft);
       }
       .sciml-grid {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 24px;
+        gap: 28px 40px;
       }
       .prog-board {
         display: grid;
-        grid-template-columns: 310px minmax(0, 1fr);
-        gap: 32px;
+        grid-template-columns: 300px minmax(0, 1fr);
+        gap: 40px;
         padding: 8px 0 32px;
         align-items: start;
       }
       .rail {
         display: grid;
-        gap: 22px;
+        gap: 26px;
         min-width: 0;
       }
       .rail h3 {
-        font: 700 0.78rem/1.1 var(--sans);
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
-        color: var(--ink-3);
-        margin-bottom: 8px;
+        font: 700 0.92rem/1.2 var(--sans);
+        color: var(--ink);
+        margin-bottom: 6px;
       }
       .best .value {
         font-family: var(--display);
-        font-size: 2.35rem;
+        font-size: 3rem;
         font-weight: 700;
         line-height: 1;
+        letter-spacing: -0.01em;
         font-variant-numeric: lining-nums tabular-nums;
       }
       .best .over {
         margin-top: 4px;
         font-family: var(--sans);
-        font-size: 0.84rem;
-        color: var(--ink-3);
+        font-size: 0.88rem;
+        color: var(--ink-soft);
       }
       .best .pitch {
         margin-top: 10px;
-        font-size: 0.92rem;
+        font-size: 0.98rem;
         line-height: 1.42;
-        color: var(--ink-2);
+        color: var(--ink-soft);
       }
       .best .who {
         margin-top: 8px;
         font-family: var(--sans);
-        font-size: 0.88rem;
-        color: var(--ink-2);
+        font-size: 0.9rem;
+        color: var(--ink-soft);
       }
       .best button,
       .ranks button {
@@ -175,7 +150,7 @@
         background: none;
         padding: 0;
         font: inherit;
-        color: inherit;
+        color: var(--ink);
         cursor: pointer;
         text-align: left;
       }
@@ -184,20 +159,17 @@
         text-decoration: underline;
       }
       .fidelity-box {
-        padding: 12px 14px;
-        border: 1px solid var(--rule);
-        border-radius: var(--r);
-        background: var(--panel);
         display: grid;
         gap: 4px;
         font-family: var(--sans);
-        font-size: 0.88rem;
+        font-size: 0.9rem;
       }
       .ranks {
         list-style: none;
         margin: 0;
-        padding: 0;
-        border-top: 1px solid var(--rule-2);
+        padding: 4px 0;
+        border-top: 1.5px solid var(--ink);
+        border-bottom: 1.5px solid var(--ink);
         font-family: var(--sans);
         font-variant-numeric: lining-nums tabular-nums;
       }
@@ -206,60 +178,57 @@
         grid-template-columns: 22px minmax(0, 1fr) auto;
         gap: 8px;
         align-items: baseline;
-        padding: 7px 0;
-        border-bottom: 1px solid var(--rule);
-        font-size: 0.9rem;
+        padding: 5px 0;
+        font-size: 0.92rem;
       }
       .ranks .n {
-        color: var(--ink-3);
-        font-size: 0.82rem;
+        color: var(--ink-soft);
       }
       .ranks .val {
-        font-family: var(--mono);
-        font-size: 0.84rem;
+        font-weight: 700;
       }
       #prog-plot .dot,
       #prog-plot .ref-line {
         cursor: pointer;
       }
       #prog-plot .ref-line line {
-        stroke: var(--ink-3);
-        stroke-width: 1.3;
-        stroke-dasharray: 4 4;
-        opacity: 0.78;
+        stroke: var(--ink-soft);
+        stroke-width: 1.2;
+        stroke-dasharray: 1.5 3.5;
+        stroke-linecap: round;
       }
       #prog-plot .ref-line:hover line,
-      #prog-plot .ref-line:focus-visible line {
+      #prog-plot .ref-line:focus-visible line,
+      #prog-plot .ref-line.is-related line,
+      #prog-plot .ref-line.is-selected line {
         stroke: var(--ink);
         stroke-width: 1.8;
-        opacity: 1;
       }
       #prog-plot .ref-label {
-        font-family: var(--mono);
-        font-size: 10.5px;
-        fill: var(--ink-2);
+        font-size: 11px;
+        fill: var(--ink-soft);
         paint-order: stroke;
-        stroke: var(--paper);
+        stroke: var(--sheet);
         stroke-width: 3px;
         stroke-linejoin: round;
       }
       #prog-plot .label {
         font-size: 11px;
-        fill: var(--ink-2);
+        fill: var(--ink-soft);
       }
       #prog-plot .end {
-        font-size: 13px;
+        font-size: 14px;
         font-weight: 700;
         fill: var(--ink);
       }
       .plot-legend {
         display: flex;
         flex-wrap: wrap;
-        gap: 8px 18px;
+        gap: 6px 18px;
         margin-bottom: 8px;
         font-family: var(--sans);
-        font-size: 0.82rem;
-        color: var(--ink-2);
+        font-size: 0.86rem;
+        color: var(--ink-soft);
       }
       .plot-legend span {
         display: inline-flex;
@@ -274,117 +243,92 @@
       .reading {
         margin-top: 8px;
         max-width: 92ch;
-        font-size: 0.88rem;
-        color: var(--ink-3);
+        font-size: 0.9rem;
+        color: var(--ink-soft);
       }
       .dispatch-box {
-        margin-top: 28px;
-        padding: 20px 22px;
-        border: 1px solid var(--rule);
-        border-radius: var(--r);
-        background: var(--panel);
+        margin-top: 36px;
+        padding-top: 28px;
+        border-top: 1px solid var(--grid);
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 20px 28px;
-      }
-      .dispatch-box h3 {
-        font-size: 1.08rem;
-        margin-bottom: 6px;
+        gap: 24px 48px;
       }
       .dispatch-box p {
-        font-size: 0.9rem;
-        color: var(--ink-2);
+        font-size: 0.98rem;
+        color: var(--ink-soft);
         margin-bottom: 10px;
       }
-      #quote-note {
-        margin: 0 0 24px;
+      .more {
+        margin-top: 14px;
       }
-      /* Passing the baton: frontier legs, lineage highlight, and the inline hand-over card */
+      /* Record steps in order, the lineage highlight, and the detail of the selected run */
       .baton-head {
         display: grid;
         gap: 4px;
         margin-bottom: 12px;
       }
       .baton-head h3 {
-        font-size: 1.3rem;
+        font-size: 1.5rem;
+        font-weight: 500;
       }
       .baton-head p {
-        max-width: 78ch;
-        font-size: 0.93rem;
-        color: var(--ink-2);
+        max-width: 72ch;
+        font-size: 0.98rem;
+        color: var(--ink-soft);
       }
       .legs {
         list-style: none;
         margin: 0 0 14px;
         padding: 2px 2px 8px;
         display: flex;
+        gap: 4px 26px;
         overflow-x: auto;
         font-family: var(--sans);
         font-variant-numeric: lining-nums tabular-nums;
       }
       .legs li {
-        position: relative;
         flex: none;
-        padding-right: 22px;
-      }
-      /* the stretch of track between two legs */
-      .legs li + li::before {
-        content: "";
-        position: absolute;
-        left: -22px;
-        top: 50%;
-        width: 22px;
-        border-top: 1px solid var(--rule-2);
-      }
-      .legs li:last-child {
-        padding-right: 0;
       }
       .legs button {
         appearance: none;
         display: grid;
         grid-template-columns: auto auto;
-        gap: 1px 10px;
+        gap: 0 10px;
         align-items: baseline;
         text-align: left;
-        padding: 7px 11px 8px;
-        border: 1px solid var(--rule-2);
-        border-radius: var(--r);
-        background: var(--panel);
-        color: var(--ink-2);
+        padding: 2px 0 4px;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        background: none;
+        color: var(--ink-soft);
         cursor: pointer;
       }
       .legs button:hover {
-        border-color: var(--ink);
         color: var(--ink);
       }
       .legs button[aria-pressed="true"] {
-        background: var(--ink);
-        border-color: var(--ink);
-        color: var(--paper);
+        color: var(--ink);
+        border-bottom-color: var(--ink);
       }
       .legs .leg-n {
         grid-column: 1 / -1;
-        font-size: 0.74rem;
-        opacity: 0.75;
+        font-size: 0.8rem;
       }
       .legs .leg-m {
-        font-family: var(--mono);
-        font-size: 0.8rem;
-        font-weight: 600;
+        font-size: 0.92rem;
+        font-weight: 700;
         max-width: 22ch;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
       .legs .leg-v {
-        font-size: 0.86rem;
-        font-weight: 700;
+        font-size: 0.92rem;
       }
       .legs-empty {
-        margin: 0 0 14px;
-        font-family: var(--sans);
-        font-size: 0.86rem;
-        color: var(--ink-3);
+        font-size: 0.9rem;
+        color: var(--ink-soft);
       }
       #prog-plot .dot {
         transition: opacity 0.15s ease;
@@ -399,7 +343,7 @@
       }
       #prog-plot .rel-ring {
         fill: none;
-        stroke: var(--ink-2);
+        stroke: var(--ink-soft);
         stroke-width: 1.2;
       }
       #prog-plot .edge {
@@ -408,30 +352,21 @@
         stroke-width: 1.5;
       }
       #prog-plot .edge.down {
-        stroke: var(--ink-2);
+        stroke: var(--ink-soft);
         stroke-dasharray: 4 3;
       }
-      #prog-plot .ref-line.is-related line,
-      #prog-plot .ref-line.is-selected line {
-        stroke: var(--ink);
-        stroke-width: 1.8;
-        opacity: 1;
-      }
       .baton {
-        margin-top: 16px;
-        padding: 16px 18px 18px;
-        border: 1px solid var(--rule-2);
-        border-left: 3px solid var(--ink);
-        border-radius: var(--r);
-        background: var(--panel);
+        margin-top: 18px;
+        padding-top: 16px;
+        border-top: 1.5px solid var(--ink);
         display: grid;
         gap: 14px;
       }
       .baton.is-empty {
-        border-left-width: 1px;
-        border-style: dashed;
-        color: var(--ink-3);
-        font-size: 0.93rem;
+        border-top-color: var(--grid);
+        border-top-width: 1px;
+        color: var(--ink-soft);
+        font-style: italic;
       }
       .baton-top {
         display: flex;
@@ -443,17 +378,18 @@
       .baton-top .who {
         display: flex;
         flex-wrap: wrap;
-        align-items: center;
+        align-items: baseline;
         gap: 6px 10px;
         min-width: 0;
       }
       .baton-top .method-name {
-        font-size: 1rem;
-        overflow-wrap: anywhere;
+        font-family: var(--display);
+        font-size: 1.5rem;
+        font-weight: 500;
       }
       .baton-score {
         font-family: var(--display);
-        font-size: 1.7rem;
+        font-size: 2rem;
         font-weight: 700;
         line-height: 1;
         font-variant-numeric: lining-nums tabular-nums;
@@ -461,15 +397,15 @@
       .baton-score small {
         margin-left: 8px;
         font-family: var(--sans);
-        font-size: 0.8rem;
-        font-weight: 500;
-        color: var(--ink-3);
+        font-size: 0.86rem;
+        font-weight: 400;
+        color: var(--ink-soft);
       }
       .baton-grid {
         margin: 0;
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 14px 32px;
+        gap: 14px 40px;
       }
       .baton-grid > div {
         min-width: 0;
@@ -479,19 +415,19 @@
       }
       .baton-grid dt {
         font-family: var(--sans);
-        font-size: 0.8rem;
+        font-size: 0.88rem;
         font-weight: 700;
-        color: var(--ink-3);
-        margin-bottom: 3px;
+        margin-bottom: 2px;
       }
       .baton-grid dd {
         margin: 0;
-        font-size: 0.96rem;
+        max-width: 78ch;
+        font-size: 1rem;
         line-height: 1.45;
         overflow-wrap: anywhere;
       }
       .baton-grid dd.quiet {
-        color: var(--ink-3);
+        color: var(--ink-soft);
       }
       .baton-links {
         list-style: none;
@@ -500,18 +436,18 @@
         display: grid;
         gap: 4px;
         font-family: var(--sans);
-        font-size: 0.88rem;
+        font-size: 0.92rem;
       }
       .baton-links button {
         appearance: none;
         border: 0;
         background: none;
         padding: 0;
-        font: 600 0.84rem var(--mono);
+        font: 700 0.92rem var(--sans);
         color: var(--ink);
         cursor: pointer;
         text-decoration: underline;
-        text-decoration-color: var(--rule-2);
+        text-decoration-color: var(--line);
         text-underline-offset: 0.18em;
         text-align: left;
       }
@@ -519,7 +455,7 @@
         text-decoration-color: currentColor;
       }
       .baton-links span {
-        color: var(--ink-3);
+        color: var(--ink-soft);
       }
       .baton-actions {
         display: flex;
@@ -532,20 +468,15 @@
         gap: 28px;
         align-items: start;
       }
-      .people-grid h3 {
-        font-size: 1.08rem;
-        margin-bottom: 10px;
-      }
       .people-grid .handle {
-        font-family: var(--mono);
-        font-weight: 600;
-        font-size: 0.86rem;
+        font-weight: 700;
       }
       .people-grid > div:last-child {
         max-width: 720px;
       }
       @media (max-width: 700px) {
-        .baton-grid {
+        .baton-grid,
+        .quote-bar {
           grid-template-columns: 1fr;
         }
       }
@@ -565,11 +496,6 @@
           grid-template-columns: 1fr;
         }
       }
-      @media (max-width: 640px) {
-        .page-head.tight {
-          grid-template-columns: 1fr;
-        }
-      }
     </style>
   </head>
   <body>
@@ -580,71 +506,48 @@
       </p>
     </noscript>
     <main class="wrap wide">
-      <header class="page-head tight">
-        <div>
-          <h1>Benchmarks</h1>
-          <p class="lede">
-            Compare methods across populated tracks. Hardware profiles and test suites stay separate. Click any method
-            for its summary, ancestor lineage, and full budget-by-accuracy scorecard.
-          </p>
-        </div>
-        <ul class="counts" id="counts" aria-live="polite"><li>Loading Flywheel…</li></ul>
-      </header>
-
-      <section class="track-bar" aria-label="Track selector">
-        <div class="track-pills" role="tablist" aria-label="Populated tracks" id="track-pills"></div>
-        <div class="suite-pills" id="suite-pills" hidden></div>
+      <section class="track-bar" aria-label="Board picker">
+        <div class="track-pills" role="tablist" aria-label="Posterior tracks" id="track-pills"></div>
+        <div class="suite-pills" id="suite-pills" aria-label="Boards on this track" hidden></div>
         <div class="track-drawer-toggle">
-          <button class="btn quiet small" type="button" id="toggle-unpopulated" aria-expanded="false">Open tracks</button>
-          <span id="source-status" class="sub"></span>
+          <button class="linklike" type="button" id="toggle-unpopulated" aria-expanded="false" aria-controls="unpopulated-panel">Preview arenas</button>
+          <span id="source-status"></span>
         </div>
         <div class="track-drawer-panel" id="unpopulated-panel" hidden>
-          <h4>Open tracks (ready for first verified submissions)</h4>
+          <h4>Preview arenas. Baselines only, bounded metrics, not part of the launch challenge.</h4>
           <div class="track-pills" id="unpopulated-pills"></div>
         </div>
       </section>
 
-      <div class="subtab-bar">
-        <div class="subtabs" role="tablist" aria-label="Track view">
-          <button type="button" class="subtab-btn" role="tab" data-subtab="standings" aria-selected="true">Standings &amp; Pareto</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="progression" aria-selected="false">Frontier Progression</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="log" aria-selected="false">Research Log &amp; Dead Ends</button>
-        </div>
-        <div id="arena-count" class="mono" style="font-size:0.86rem;color:var(--ink-2)"></div>
-      </div>
-
-      <div class="arena-meta">
+      <header class="page-head tight">
         <div>
-          <div id="arena-desc"></div>
-          <div id="suite-desc" class="sub" style="margin-top:4px"></div>
+          <h1 id="track-title">Boards</h1>
+          <p class="lede plain" id="suite-desc" hidden></p>
+          <p class="note" id="arena-desc"></p>
         </div>
+        <ul class="counts" id="counts" aria-live="polite"><li>Loading…</li></ul>
+      </header>
+
+      <figure id="board-sheet" aria-label="All seven launch boards on one axis" hidden></figure>
+
+      <div class="subtab-bar">
+        <div class="subtabs" role="tablist" aria-label="Board view">
+          <button type="button" class="subtab-btn" role="tab" data-subtab="standings" aria-selected="true">Standings</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="progression" aria-selected="false">Record history</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="log" aria-selected="false">Dead ends</button>
+        </div>
+        <div id="arena-count" class="sub"></div>
       </div>
 
-      <aside class="callout" id="quote-note" aria-labelledby="quote-h">
-        <h2 id="quote-h">Read before quoting</h2>
-        <ul>
-          <li>
-            <b>One run, one budget, one view</b>
-            <code>S(b, Standard)</code> is the share of independent runs that each reach the Standard accuracy rung
-            inside a fixed wall-time budget. It is measured on one unpooled
-            <code>(arena, hardware_profile, suite)</code> view and is never averaged across views.
-          </li>
-          <li>
-            <b>Claimed is not verified</b>
-            A score marked <code>claimed</code> is reported by its author and has not been checked. It orders the
-            verification queue and nothing else. Only a score from an independent referee rerun is official.
-          </li>
-          <li>
-            <b>A high score is local</b>
-            A high score on one suite does not show that a method is correct in general, and it does not carry over
-            to another suite or hardware profile. Quote the rung, budget, hardware profile, and suite with the number.
-          </li>
-        </ul>
-        <p class="view-line" id="quote-view"></p>
+      <aside class="quote-bar" id="quote-note" aria-labelledby="quote-h">
+        <h2 id="quote-h">Quote this number</h2>
+        <p class="quote-text" id="quote-text"></p>
+        <button class="btn quiet small" type="button" id="quote-copy" data-copy="" hidden>Copy citation</button>
+        <p class="caption" id="quote-view"></p>
       </aside>
 
-      <!-- SUBTAB 1: Standings & Pareto -->
-      <section id="panel-standings" aria-label="Standings and Pareto">
+      <!-- VIEW 1: Standings -->
+      <section id="panel-standings" aria-label="Standings">
         <div class="filter-row">
           <label for="access-filter">
             Access:
@@ -660,7 +563,7 @@
             <input type="checkbox" id="prov-toggle" />
             Include claimed
           </label>
-          <span id="claimed-badge" class="pill warn" hidden></span>
+          <span id="claimed-badge" class="status warn" hidden></span>
           <label for="family-toggle">
             <input type="checkbox" id="family-toggle" checked />
             Best per method family
@@ -673,13 +576,13 @@
 
         <p id="chart-note" class="sub" hidden style="margin-bottom:14px"></p>
 
-        <div class="chart-panel" id="chart-panel" hidden>
+        <figure class="chart-panel" id="chart-panel" hidden>
           <div class="chart-panel-head">
-            <h3 id="chart-title">Pareto Tradeoff</h3>
+            <h3 id="chart-title">Score against wall time</h3>
             <span id="chart-sub" class="sub"></span>
           </div>
-          <div id="chart-box"><svg class="chart" id="arena-chart" role="img" aria-label="Track performance chart"></svg></div>
-        </div>
+          <div id="chart-box"><svg class="chart" id="arena-chart" role="img" aria-label="Methods on this board, score against wall time"></svg></div>
+        </figure>
 
         <div id="boards-root">
           <p class="empty-state">Loading standings…</p>
@@ -688,53 +591,53 @@
         <section class="section" id="sciml-section" hidden aria-labelledby="sciml-h">
           <div class="section-head">
             <div>
-              <h2 id="sciml-h">SciML ODE/PDE &amp; Multi-Fidelity Diagnostics</h2>
+              <h2 id="sciml-h">Differential-equation and multi-fidelity diagnostics</h2>
               <p id="sciml-note"></p>
             </div>
           </div>
           <div class="sciml-grid">
             <div>
-              <h3 style="font-size:1.08rem;margin-bottom:10px">Dimension-Independent Scaling (<code>darcy_1d_nested</code>)</h3>
+              <h3>Scaling with dimension (<code>darcy_1d_nested</code>)</h3>
               <div class="table-scroll"><table class="data" id="sciml-darcy"></table></div>
             </div>
             <div>
-              <h3 style="font-size:1.08rem;margin-bottom:10px">Multi-Fidelity Wall-Time Speedup (<code>Access.MULTIFIDELITY</code>)</h3>
+              <h3>Wall-time speedup from multi-fidelity access</h3>
               <div class="table-scroll"><table class="data" id="sciml-mf"></table></div>
             </div>
           </div>
         </section>
       </section>
 
-      <!-- SUBTAB 2: Frontier Progression -->
-      <section id="panel-progression" hidden aria-label="Frontier progression">
+      <!-- VIEW 2: Record history -->
+      <section id="panel-progression" hidden aria-label="Record history">
         <div class="prog-board">
           <aside class="rail">
             <section class="best" aria-live="polite">
-              <h3>Current frontier leader</h3>
+              <h3>Current record</h3>
               <div id="best"></div>
             </section>
             <section>
-              <h3>DuoDiscover yardstick fidelity</h3>
+              <h3>Claimed against verified</h3>
               <div class="fidelity-box" id="fidelity">Loading…</div>
             </section>
             <section>
-              <h3>Contributors in this track</h3>
+              <h3>Contributors on this board</h3>
               <ol class="ranks" id="ranks"></ol>
             </section>
           </aside>
 
           <figure class="figure">
             <div class="baton-head">
-              <h3 id="baton-h">Passing the baton</h3>
+              <h3 id="baton-h">How the record moved</h3>
               <p>
-                Each frontier step takes the lead from the run before it. Select a step or any point to see what it
-                built on, what changed, and who carried it.
+                Each record step takes the lead from the run before it. Select a step or any point to see what it
+                built on, what changed, and who posted it.
               </p>
             </div>
-            <ol class="legs" id="baton-legs" aria-label="Frontier steps in order"></ol>
+            <ol class="legs" id="baton-legs" aria-label="Record steps in order"></ol>
             <div class="plot-legend" id="plot-legend"></div>
             <div id="plot-box">
-              <svg class="chart" id="prog-plot" role="group" aria-label="Frontier progression for this track"></svg>
+              <svg class="chart" id="prog-plot" role="group" aria-label="Record history for this board"></svg>
             </div>
             <figcaption class="reading" id="reading"></figcaption>
             <div class="baton is-empty" id="baton" aria-live="polite" aria-labelledby="baton-h"></div>
@@ -744,23 +647,23 @@
         <section class="section" id="people-section" aria-labelledby="people-h">
           <div class="section-head">
             <div>
-              <h2 id="people-h">People &amp; agents moving the numbers</h2>
-              <p id="people-note">Who posted, verified, and advanced the frontier, and which agents they say they used.</p>
+              <h2 id="people-h">Who moved the record</h2>
+              <p id="people-note">Who posted and who set records, and which agents they say they used.</p>
             </div>
             <div class="filters">
               <div class="seg" role="group" aria-label="Contributor scope">
-                <button type="button" data-people-scope="view" aria-pressed="true">This view</button>
-                <button type="button" data-people-scope="all" aria-pressed="false">All tracks</button>
+                <button type="button" data-people-scope="view" aria-pressed="true">This board</button>
+                <button type="button" data-people-scope="all" aria-pressed="false">All boards</button>
               </div>
             </div>
           </div>
           <div class="people-grid">
             <div>
-              <h3 id="people-c-h">Community contributors</h3>
+              <h3 id="people-c-h">Contributors</h3>
               <div class="table-scroll"><table class="data" id="people-contributors" aria-labelledby="people-c-h"></table></div>
             </div>
             <div>
-              <h3 id="people-a-h">Disclosed agent standings</h3>
+              <h3 id="people-a-h">Agents, as disclosed</h3>
               <div class="table-scroll"><table class="data" id="people-agents" aria-labelledby="people-a-h"></table></div>
             </div>
           </div>
@@ -770,13 +673,13 @@
         <section class="section" aria-labelledby="prog-list-h">
           <div class="section-head">
             <div>
-              <h2 id="prog-list-h">Chronological submissions</h2>
+              <h2 id="prog-list-h">Every submission, in order</h2>
               <p id="prog-list-count"></p>
             </div>
             <div class="filters">
-              <label class="check"><input type="checkbox" id="f-step" /> Frontier steps only</label>
+              <label class="check"><input type="checkbox" id="f-step" /> Record steps only</label>
               <label class="sr-only" for="f-q">Search</label>
-              <input id="f-q" type="search" placeholder="Search pitches, deltas, methods…" />
+              <input id="f-q" type="search" placeholder="Search methods and summaries" />
             </div>
           </div>
           <div class="table-scroll"><table class="data" id="prog-list"></table></div>
@@ -784,21 +687,21 @@
         </section>
       </section>
 
-      <!-- SUBTAB 3: Research Log & Dead Ends -->
-      <section id="panel-log" hidden aria-label="Research log and dead ends">
+      <!-- VIEW 3: Dead ends -->
+      <section id="panel-log" hidden aria-label="Dead ends">
         <div class="section-head">
           <div>
-            <h2>Research log &amp; dead ends</h2>
+            <h2>Dead ends</h2>
             <p id="log-count"></p>
           </div>
           <div class="filters">
             <div class="seg" role="group" aria-label="Log category">
-              <button type="button" data-logtab="memory" aria-pressed="true">Negative Memory</button>
+              <button type="button" data-logtab="memory" aria-pressed="true">Failed attempts</button>
               <button type="button" data-logtab="notes" aria-pressed="false">Notes</button>
-              <button type="button" data-logtab="claims" aria-pressed="false">Active Claims</button>
+              <button type="button" data-logtab="claims" aria-pressed="false">In progress</button>
             </div>
             <label class="sr-only" for="log-q">Search notes</label>
-            <input id="log-q" type="search" placeholder="Search notes…" hidden />
+            <input id="log-q" type="search" placeholder="Search notes" hidden />
           </div>
         </div>
         <div class="table-scroll"><table class="data" id="log-list"></table></div>
@@ -806,13 +709,13 @@
 
         <div class="dispatch-box" aria-labelledby="dispatch-h">
           <div>
-            <h3 id="dispatch-h">Dispatch a coding agent to this track</h3>
-            <p>Give this prompt to a coding agent so it claims a task, checks dead ends first, and submits a reproducible run.</p>
+            <h3 id="dispatch-h">Send an agent to this board</h3>
+            <p>Paste this into a coding agent. It reads the dead ends first, then works for about an hour and submits.</p>
             <div id="dispatch-prompt"></div>
           </div>
           <div>
-            <h3>Run and publish locally</h3>
-            <p>Run the local referee on this track, then publish your JSON with a summary and ancestor delta.</p>
+            <h3>Run and submit by hand</h3>
+            <p>Score your method with the local referee, then submit it with a summary and what changed.</p>
             <div id="dispatch-cli"></div>
           </div>
         </div>

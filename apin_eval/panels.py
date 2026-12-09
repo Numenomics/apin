@@ -13,6 +13,7 @@ Implements V3_SPEC Section 3.2:
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Sequence
@@ -815,22 +816,7 @@ def build_frontier_panel(
     """Build the Frontier CPU panel (multimodal, heavy-tail nu=1.5, funnel, stiff ODE)."""
     cases: list[PanelCase] = []
     if include_exact:
-        bimodal_target, bimodal_spec = build_exact_bimodal_case(
-            weight=1.0,
-            eval_n_draws=600,
-            n_calib_runs=16,
-            seed=seed,
-        )
-        cases.append(
-            PanelCase(
-                suite="frontier",
-                case_id=bimodal_spec.case_id,
-                difficulty="separated_bimodal",
-                target=bimodal_target,
-                case_spec=bimodal_spec,
-                is_stan=False,
-            )
-        )
+        cases.append(_build_frontier_bimodal_case(seed=seed))
         cases.append(build_exact_multimodal_4d_case(seed=seed + 10))
         cases.append(build_exact_student_t_case(seed=seed + 20))
         cases.append(build_exact_funnel_10d_case(seed=seed + 30))
@@ -845,6 +831,95 @@ def build_frontier_panel(
                 )
             )
     return _normalize_panel_weights(cases)
+
+
+def _build_frontier_bimodal_case(*, seed: int) -> PanelCase:
+    bimodal_target, bimodal_spec = build_exact_bimodal_case(
+        weight=1.0,
+        eval_n_draws=600,
+        n_calib_runs=16,
+        seed=seed,
+    )
+    return PanelCase(
+        suite="frontier",
+        case_id=bimodal_spec.case_id,
+        difficulty="separated_bimodal",
+        target=bimodal_target,
+        case_spec=bimodal_spec,
+        is_stan=False,
+    )
+
+
+def _build_ill_cond_100d(*, seed: int) -> PanelCase:
+    from .manifests import (
+        build_ill_cond_gaussian_100d_case,  # manifests imports this module
+    )
+
+    return build_ill_cond_gaussian_100d_case(seed=seed)
+
+
+def _build_student_t_mix_10d(*, seed: int) -> PanelCase:
+    from .manifests import build_student_t_mix_10d_case  # manifests imports this module
+
+    return build_student_t_mix_10d_case(seed=seed)
+
+
+@dataclass(frozen=True)
+class FrontierBoardSpec:
+    """One launch Frontier board: a public suite name, its display label, and its exact-truth cases."""
+
+    suite: str
+    label: str
+    case_ids: tuple[str, ...]
+
+
+# Canonical 6-geometry Frontier: case_id -> (builder, seed offset from the panel seed).
+_FRONTIER_CASE_BUILDERS: dict[str, tuple[Callable[..., PanelCase], int]] = {
+    "exact_bimodal_2d": (_build_frontier_bimodal_case, 0),
+    "exact_multimodal_4d": (build_exact_multimodal_4d_case, 10),
+    "exact_student_t_4d": (build_exact_student_t_case, 20),
+    "exact_funnel_10d": (build_exact_funnel_10d_case, 30),
+    "ill_cond_gaussian_100d": (_build_ill_cond_100d, 40),
+    "student_t_mix_10d": (_build_student_t_mix_10d, 50),
+}
+FRONTIER_CASE_IDS: tuple[str, ...] = tuple(_FRONTIER_CASE_BUILDERS)
+
+FRONTIER_BOARD_SPECS: dict[str, FrontierBoardSpec] = {
+    spec.suite: spec
+    for spec in (
+        FrontierBoardSpec("frontier_bimodal_2d", "Two modes, 2D", ("exact_bimodal_2d",)),
+        FrontierBoardSpec("frontier_multimodal_4d", "Three modes, 4D", ("exact_multimodal_4d",)),
+        FrontierBoardSpec("frontier_student_t_4d", "Student-t, 4D", ("exact_student_t_4d",)),
+        FrontierBoardSpec("frontier_funnel_10d", "Funnel, 10D", ("exact_funnel_10d",)),
+        FrontierBoardSpec("frontier_ill_cond_100d", "Ill-cond, 100D", ("ill_cond_gaussian_100d",)),
+        FrontierBoardSpec("frontier_student_t_mix_10d", "Student-t mix, 10D", ("student_t_mix_10d",)),
+        FrontierBoardSpec("frontier", "All six (Generalist)", FRONTIER_CASE_IDS),
+    )
+}
+OPEN_ENDED_FRONTIER_SUITES: frozenset[str] = frozenset(FRONTIER_BOARD_SPECS)
+
+
+def build_frontier_board_panel(suite: str, seed: int = 3200) -> list[PanelCase]:
+    """Build the exact-truth cases of one Frontier board (1 case, or all 6 for `frontier`)."""
+    spec = FRONTIER_BOARD_SPECS.get(suite)
+    if spec is None:
+        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
+    return _normalize_panel_weights([_build_frontier_case(case_id, seed) for case_id in spec.case_ids])
+
+
+@functools.lru_cache(maxsize=32)
+def _build_frontier_case(case_id: str, panel_seed: int) -> PanelCase:
+    """Build (once per process) one canonical case; MMD calibration makes this take seconds."""
+    builder, offset = _FRONTIER_CASE_BUILDERS[case_id]
+    case = builder(seed=panel_seed + offset)
+    if case.case_id != case_id:
+        raise AssertionError(f"Frontier builder for {case_id!r} returned {case.case_id!r}")
+    return case
+
+
+def build_canonical_frontier_panel(seed: int = 3200) -> list[PanelCase]:
+    """All six canonical Frontier geometries with equal normalized weights (the Generalist Crown)."""
+    return build_frontier_board_panel("frontier", seed=seed)
 
 
 def _normalize_panel_weights(cases: list[PanelCase]) -> list[PanelCase]:
@@ -877,20 +952,26 @@ def _normalize_panel_weights(cases: list[PanelCase]) -> list[PanelCase]:
 
 __all__ = [
     "CORE_STAN_MODELS",
+    "FRONTIER_BOARD_SPECS",
+    "FRONTIER_CASE_IDS",
     "FRONTIER_STAN_MODELS",
+    "OPEN_ENDED_FRONTIER_SUITES",
     "ExactBimodalTarget",
     "ExactConjugateBLRTarget",
     "ExactCorrelatedGaussianTarget",
     "ExactFunnel10DTarget",
     "ExactHeavyTailStudentT",
     "ExactMultimodal4DTarget",
+    "FrontierBoardSpec",
     "PanelCase",
     "PanelSuite",
+    "build_canonical_frontier_panel",
     "build_core_panel",
     "build_exact_blr_case",
     "build_exact_corr_gauss_case",
     "build_exact_funnel_10d_case",
     "build_exact_multimodal_4d_case",
     "build_exact_student_t_case",
+    "build_frontier_board_panel",
     "build_frontier_panel",
 ]
