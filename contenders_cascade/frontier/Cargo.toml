@@ -1,0 +1,17 @@
+[package]
+name = "cascade-frontier"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Optional research build. Normal APIN installs do not need an engine checkout.
+[workspace]
+
+[dependencies]
+cascade-next = { path = "../../../numenomics/crates/cascade-next" }
+apin-broker = { path = "../../crates/apin-broker" }
+numenomics-vnext = { path = "../../../numenomics/crates/numenomics-vnext", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

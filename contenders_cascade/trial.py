@@ -1,0 +1,207 @@
+"""Paired local development trials on the public APIN Frontier panel."""
+
+import argparse
+import hashlib
+import json
+import math
+import platform
+import subprocess
+import tempfile
+from pathlib import Path
+
+from apin_eval import frontier_eval as frontier
+from apin_eval.broker import broker_binary
+from apin_eval.contracts import DEFAULT_RUNGS, RunSubmission
+from apin_eval.scorer import score_benchmark
+from harness.model_bench import UnconstrainedAffineTransform, _derive_keyed_u32
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT.parent / "numenomics"
+BASE = "5fbf5ffc6074a918881d050a51b5faf7e1d9ce2d"
+ARMS = ("v03", "identity", "quadratic")
+SUITE = "frontier"
+
+
+def revision(repo):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    if git("status", "--porcelain", "--ignore-submodules=all"):
+        raise ValueError(f"Commit changes in {repo.name} before measuring")
+    return git("rev-parse", "HEAD")
+
+
+def sources():
+    commits = {"engine": revision(ENGINE), "apin": revision(ROOT)}
+    # The compatibility crate still carries the old vNext name.
+    subprocess.run(
+        [
+            "git",
+            "diff",
+            "--exit-code",
+            "--quiet",
+            BASE,
+            "HEAD",
+            "--",
+            "crates/numenomics-vnext",
+            "crates/numenomics-core",
+            "crates/numenomics-ir",
+            "crates/numenomics-algo",
+            "crates/numenomics-diag",
+            "crates/numenomics-sbi",
+            "crates/numenomics-cert-pdmp",
+        ],
+        cwd=ENGINE,
+        check=True,
+    )
+    return commits
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build():
+    target = ROOT / "target" / "cascade"
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "--manifest-path",
+            "contenders_cascade/frontier/Cargo.toml",
+            "--target-dir",
+            target,
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    return {arm: target / "release" / arm for arm in ARMS}
+
+
+def schedule(cases, reps):
+    for index, case in enumerate(cases):
+        key = (SUITE, "public", frontier.PUBLIC_KEY, case.case_id)
+        transform = UnconstrainedAffineTransform.from_seed(
+            case.target.dim, _derive_keyed_u32("apin:frontier-transform", *key)
+        )
+        for rep in range(reps):
+            seed = _derive_keyed_u32("apin:frontier-worker", *key, rep)
+            offset = (index + rep) % len(ARMS)
+            for arm in ARMS[offset:] + ARMS[:offset]:
+                yield case, transform, rep, seed, arm
+
+
+def score(cases, submissions, reps):
+    report = score_benchmark(
+        [case.case_spec for case in cases],
+        submissions,
+        budgets=frontier.FRONTIER_BUDGETS,
+        rungs=DEFAULT_RUNGS,
+        expected_replicates=reps,
+    )
+    runs = []
+    metrics = {(s.case_id, s.run_id): s for s in report.open_ended.run_scores}
+    for run in report.evaluated_runs:
+        entry = metrics[run.case_id, run.run_id]
+        runs.append(
+            {
+                "case": run.case_id,
+                "rep": run.run_id,
+                "status": run.status,
+                "error": run.error,
+                "seconds": run.wall_seconds
+                if math.isfinite(run.wall_seconds)
+                else None,
+                "normalized_error": entry.normalized_error
+                if math.isfinite(entry.normalized_error)
+                else None,
+                "open_score": entry.open_score,
+                "standard": {
+                    b.name: bool(run.passes[b.name, "Standard"])
+                    for b in frontier.FRONTIER_BUDGETS
+                },
+            }
+        )
+    return {**frontier._summarize(report, cases, reps), "runs": runs}
+
+
+def trial(binaries, reps):
+    cases = frontier.build_frontier_board_panel(SUITE)
+    timeout = max(b.max_seconds for b in frontier.FRONTIER_BUDGETS)
+    workers = {
+        arm: frontier._broker_runner(
+            path, lang="rust", timeout_s=timeout, strict_sandbox=False
+        )
+        for arm, path in binaries.items()
+    }
+    submissions = {arm: [] for arm in ARMS}
+    order = []
+    with frontier._pinned_to_one_cpu(True) as cpu:
+        if cpu is None:
+            raise RuntimeError("cpu-1 requires CPU affinity")
+        for case, transform, rep, seed, arm in schedule(cases, reps):
+            with tempfile.TemporaryDirectory(prefix="apin_trial_") as tmp:
+                status, wall, draws, log_w, error = workers[arm](
+                    case, transform, seed, Path(tmp)
+                )
+            order.append([case.case_id, rep, seed, arm])
+            submissions[arm].append(
+                RunSubmission(
+                    case.case_id,
+                    frontier.METHOD_ID,
+                    rep,
+                    wall,
+                    status,
+                    draws,
+                    log_w,
+                    error=error,
+                )
+            )
+            print(case.case_id, rep, arm, status, error or "", flush=True)
+    return {
+        "cpu": cpu,
+        "order": order,
+        "arms": {arm: score(cases, submissions[arm], reps) for arm in ARMS},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--reps", type=int, default=3)
+    args = parser.parse_args()
+    if args.reps < 1 or args.output.exists():
+        parser.error("Choose positive repetitions and a new output file")
+    commits = sources()
+    binaries = build()
+    artifacts = {**binaries, "broker": broker_binary()}
+    hashes = {k: digest(v) for k, v in artifacts.items()}
+    result = trial(binaries, args.reps)
+    if sources() != commits or hashes != {k: digest(v) for k, v in artifacts.items()}:
+        raise RuntimeError("Sources or binaries changed during the trial")
+    result.update(
+        {
+            "kind": "local-development",
+            "suite": SUITE,
+            "hardware": "cpu-1",
+            "split": "public",
+            "platform": platform.platform(),
+            "revisions": commits,
+            "baseline": BASE,
+            "sha256": hashes,
+            "max_draws": frontier.DRAWS_PER_RUN,
+            "max_evaluations": frontier.NATIVE_MAX_EVALUATIONS,
+            "budgets_s": {b.name: b.max_seconds for b in frontier.FRONTIER_BUDGETS},
+            "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+        }
+    )
+    payload = json.dumps(result, indent=2, allow_nan=False)
+    args.output.parent.mkdir(exist_ok=True, parents=True)
+    with args.output.open("x") as f:
+        f.write(payload + "\n")
+
+
+if __name__ == "__main__":
+    main()

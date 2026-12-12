@@ -1,0 +1,36 @@
+# Local Cascade trials
+
+Run a full Rust sampler against APIN’s public single-core Frontier panel. The public competition still accepts self-contained source files. This command builds trusted local checkouts, uses the local broker settings and writes a development record. It has no Flywheel submission or sealed evaluation step.
+
+## Reproduce experiment 001
+
+Use sibling Git checkouts called `apin` and `numenomics` on Linux. Use [the engine experiment](https://github.com/Numenomics/numenomics/blob/09e2cb2/docs/CASCADE-NEXT.md) or a descendant that keeps the v0.3 crates intact. The comparison needs the history containing the [v0.3 baseline](https://github.com/Numenomics/numenomics/tree/cascade-v0.3). Run from a clean APIN checkout with uv and Rust.
+
+```bash
+uv run --frozen apin doctor
+uv run --frozen python -m contenders_cascade.trial runs/coordinates.json --reps 3
+```
+
+The runner builds all three workers from the [optional Cargo workspace](../contenders_cascade/frontier/Cargo.toml). Its lockfile pins the dependencies used in this experiment. Each executable sees only a dimension, seed, budget and brokered oracle in transformed coordinates. The runner uses APIN’s public Generalist transforms and seeds, rotates execution order and pins workers to one CPU. It records both Git revisions, binary hashes, execution order, per-run errors, Standard passes and open scores. The file is written only after scoring. Choose a new output path on each run.
+
+| Worker | What it measures |
+| --- | --- |
+| v03 | The v0.3 engine’s opaque target route with its default accuracy and APIN’s evaluation limit. Reject partial output. Select at most 600 evenly spaced draws. |
+| identity | A fixed-length vNext Metropolis chain in the supplied coordinates. |
+| quadratic | The same chain in coordinates estimated from gradients, including the cost of fitting the transform. |
+
+Only the identity and quadratic pair isolates the method change. Both provide exploratory trajectories. v0.3 also enforces its own completion conditions. A worker error appears as a crash in APIN, with the original reason in the record. A successful worker exit says nothing about accuracy. Check Standard separately at 1, 5 and 15 seconds. The 100,000-call ceiling and the single-core socket overhead can dominate these small synthetic problems. This protocol cannot measure graph simplification or predict native production throughput.
+
+## Run the next experiment
+
+1. Write down the hypothesis, expected failure cases, paired control and criterion for keeping the change. Use a parent commit and a new trial name. Keep the case definitions, scoring rules and v0.3 reference fixed.
+2. For a method, state the mathematical assumptions and give a counterexample or limiting case. For a speed change, check agreement with the reference on the same random streams before timing. Use the same binary on all six geometries.
+3. Inspect each case and seed. Record regressions, timeouts and failed ideas alongside the gains. After two failed attempts at one mechanism, switch hypotheses.
+4. Confirm promising results on independent models and external baselines at matched accuracy before changing production or writing up a result. Track method contributions and implementation gains separately.
+
+## Check the adapter
+
+```bash
+uv run --frozen python -m pytest -q tests/test_cascade_trial.py tests/test_frontier_eval.py
+cargo test --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --lib
+```
