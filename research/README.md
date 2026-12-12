@@ -1,8 +1,8 @@
-# Cascade research protocol 2
+# Cascade research protocol 3
 
 Use this study to decide which changes deserve independent validation. The public APIN competition has its own verifier and scoring rules. A development record never awards a leaderboard position.
 
-Protocol 2 keeps the original eight problems, seeds, metrics and limits. It compares transport to refresh and adds four stress cases and dense-metric CmdStan. To replay experiment 002, check out [protocol 1](https://github.com/Numenomics/apin/tree/b7f794f). The current review tool deliberately rejects a different protocol.
+Protocol 3 compares ensemble against guarded. It keeps all cases, metrics, seeds and thresholds of [protocol 2](https://github.com/Numenomics/apin/tree/48af1de/research), which compared transport against refresh, added four stress cases and included dense-metric CmdStan. To replay the first batch comparison use [the corrected driver](https://github.com/Numenomics/apin/tree/64c683f). To replay experiment 002, check out [protocol 1](https://github.com/Numenomics/apin/tree/b7f794f). The current review tool deliberately rejects a different protocol.
 
 ## What counts as a win?
 

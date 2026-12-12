@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from scipy.special import logsumexp
 
-from research.design import independent
+from research.design import DESIGN, independent
 from research.peers import N, cmdstan, prepare_blackjax, prepare_nutpie, rust
 from research.run import artifacts, sha
 
@@ -54,8 +54,8 @@ def run(folder, count):
         for m in (
             "iid",
             "v03",
-            "transport",
-            "refresh",
+            DESIGN["candidate"],
+            DESIGN["control"],
             "nutpie",
             "cmdstan",
             "blackjax",

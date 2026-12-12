@@ -11,7 +11,7 @@ PYTHONPATH=/content/apin OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREAD
   python -m research.schools.run --output /content/schools-results
 ```
 
-The runner pins itself to the first available CPU and rotates the starting method. Each of v03, refresh, transport, CmdStan diagonal and dense NUTS, and nutpie sees the same Stan model. BlackJAX is omitted because the shared adapter defines a separate density for the fixed-scale model.
+The runner pins itself to the first available CPU and rotates the starting method. Each of v03, guarded, ensemble, CmdStan diagonal and dense NUTS, and nutpie sees the same Stan model. BlackJAX is omitted because the shared adapter defines a separate density for the fixed-scale model.
 
 ## Model and reference
 

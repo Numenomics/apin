@@ -16,7 +16,7 @@ from research.design import DESIGN, ROOT, SIGMA, Y
 from research.schools.reference import CUTS, LIMITS, reference, score
 
 HERE = Path(__file__).resolve().parent
-RUST = ("v03", "refresh", "transport")
+RUST = ("v03", DESIGN["control"], DESIGN["candidate"])
 METHODS = RUST + ("cmdstan", "cmdstan_dense", "nutpie")
 
 

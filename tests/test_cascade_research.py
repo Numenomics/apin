@@ -39,18 +39,20 @@ def test_deadlines_and_failed_pairs():
         }
         for case, _, s, m in schedule([("correlated", {})])
     ]
-    first = next(r for r in rows if r["method"] == "transport")
+    first = next(r for r in rows if r["method"] == DESIGN["candidate"])
     first.update(status="timeout", seconds=15, errors={})
     slow = next(
-        r for r in rows if r["method"] == "refresh" and r["seed"] != first["seed"]
+        r
+        for r in rows
+        if r["method"] == DESIGN["control"] and r["seed"] != first["seed"]
     )
     slow["seconds"] = 2.0
     result = summarize(rows, names)
-    assert result["15"]["transport"]["pass"] == 2
-    assert result["15"]["transport"]["capped_seconds"] == pytest.approx(17 / 3)
-    at_one = paired(rows, "refresh", "transport", 1)
+    assert result["15"][DESIGN["candidate"]]["pass"] == 2
+    assert result["15"][DESIGN["candidate"]]["capped_seconds"] == pytest.approx(17 / 3)
+    at_one = paired(rows, DESIGN["control"], DESIGN["candidate"], 1)
     assert len(at_one["lost"]) == len(at_one["gained"]) == 1
-    assert paired(rows, "refresh", "transport", 15)["gained"] == []
+    assert paired(rows, DESIGN["control"], DESIGN["candidate"], 15)["gained"] == []
     with pytest.raises(ValueError, match="incomplete"):
         summarize(rows[:-1], names)
     with pytest.raises(ValueError, match="duplicate"):
@@ -102,7 +104,7 @@ def test_review_checks_saved_pairs_and_catches_changed_results(tmp_path):
         }
         for c, _, s, m in schedule(panel)
     ]
-    failure = next(row for row in rows if row["method"] == "transport")
+    failure = next(row for row in rows if row["method"] == DESIGN["candidate"])
     failure["errors"]["mean"] = 1.0
     raw = tmp_path / "records.jsonl"
     raw.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -111,9 +113,9 @@ def test_review_checks_saved_pairs_and_catches_changed_results(tmp_path):
         "records_sha256": sha(raw),
         "summary": summarize(rows, names),
         "paired": [
-            paired(rows, m, "transport", d)
+            paired(rows, m, DESIGN["candidate"], d)
             for m in DESIGN["methods"]
-            if m not in ("iid", "transport")
+            if m not in ("iid", DESIGN["candidate"])
             for d in DESIGN["deadlines"]
         ],
     }
