@@ -127,6 +127,46 @@ def score(cases, submissions, reps):
     return {**frontier._summarize(report, cases, reps), "runs": runs}
 
 
+def paired_standard(arms):
+    """Report each pass gained or lost on the same case, seed and deadline."""
+    expected = {
+        (case, rep)
+        for case in frontier.FRONTIER_BOARD_SPECS[SUITE].case_ids
+        for rep in range(arms["v03"]["n_replicates"])
+    }
+    by_arm = {}
+    for arm in ARMS:
+        runs = arms[arm]["runs"]
+        index = {(r["case"], r["rep"]): r["standard"] for r in runs}
+        if not expected or index.keys() != expected or len(runs) != len(expected):
+            raise ValueError(f"{arm} has missing, duplicate or unexpected runs")
+        by_arm[arm] = index
+    comparisons = []
+    for base, new in (
+        ("v03", "identity"),
+        ("v03", "quadratic"),
+        ("identity", "quadratic"),
+    ):
+        for budget in frontier.FRONTIER_BUDGETS:
+
+            def passes(arm, name=budget.name):
+                return {pair for pair, checks in by_arm[arm].items() if checks[name]}
+
+            old, current = passes(base), passes(new)
+            comparisons.append(
+                {
+                    "base": base,
+                    "candidate": new,
+                    "seconds": budget.max_seconds,
+                    "retained": len(old & current),
+                    "gained": sorted(current - old),
+                    "lost": sorted(old - current),
+                    "neither": len(expected - old - current),
+                }
+            )
+    return comparisons
+
+
 def trial(binaries, reps):
     cases = frontier.build_frontier_board_panel(SUITE)
     timeout = max(b.max_seconds for b in frontier.FRONTIER_BUDGETS)
@@ -179,6 +219,13 @@ def main():
     artifacts = {**binaries, "broker": broker_binary()}
     hashes = {k: digest(v) for k, v in artifacts.items()}
     result = trial(binaries, args.reps)
+    result["paired_standard"] = paired_standard(result["arms"])
+    for row in result["paired_standard"]:
+        print(
+            f"{row['candidate']} vs {row['base']} at {row['seconds']:g}s "
+            f"retained {row['retained']}, gained {len(row['gained'])}, "
+            f"lost {len(row['lost'])}, neither passed {row['neither']}"
+        )
     if sources() != commits or hashes != {k: digest(v) for k, v in artifacts.items()}:
         raise RuntimeError("Sources or binaries changed during the trial")
     result.update(

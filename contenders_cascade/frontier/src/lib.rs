@@ -87,6 +87,7 @@ impl cascade_next::Density for Oracle {
 
 pub enum Arm {
     V03,
+    Refresh,
     Next(cascade_next::Coordinates),
 }
 
@@ -130,6 +131,16 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
+        Arm::Refresh => match cascade_next::sample_refresh(
+            target.as_ref(),
+            dim,
+            limit,
+            contract.budget_evals,
+            contract.seed,
+        ) {
+            Ok(chain) => encode(&chain.draws, dim, limit),
+            Err(_) => Err("refresh trajectory failed"),
+        },
         Arm::Next(mode) => match cascade_next::sample(
             target.as_ref(),
             dim,

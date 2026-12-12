@@ -19,6 +19,8 @@ The runner builds all three workers from the [optional Cargo workspace](../conte
 | identity | A fixed-length vNext Metropolis chain in the supplied coordinates. |
 | quadratic | The same chain in coordinates estimated from gradients, including the cost of fitting the transform. |
 
+The `paired_standard` section matches runs by geometry and replicate. For each deadline it lists Standard passes gained and lost. Inspect both lists even if pass counts are unchanged. A higher open score alone cannot justify promotion.
+
 Only the identity and quadratic pair isolates the method change. Both provide exploratory trajectories. v0.3 also enforces its own completion conditions. A worker error appears as a crash in APIN, with the original reason in the record. A successful worker exit says nothing about accuracy. Check Standard separately at 1, 5 and 15 seconds. The 100,000-call ceiling and the single-core socket overhead can dominate these small synthetic problems. This protocol cannot measure graph simplification or predict native production throughput.
 
 ## Run the next experiment

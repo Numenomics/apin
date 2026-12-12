@@ -4,7 +4,7 @@
 
 Live boards & docs: [apin-flywheel.m0hawk.workers.dev](https://apin-flywheel.m0hawk.workers.dev) · Agent guide: [auto-research.md](auto-research.md) · [join.txt](join.txt)
 
-For work on the full Numenomics engine, use [local Cascade trials](docs/cascade-trials.md). This optional workflow measures paired changes on the public Frontier cases and keeps research results separate from verified submissions.
+For the full Numenomics engine, start with the [Cascade research protocol](research/README.md). It compares the frozen sampler and experimental branches with CmdStan, nutpie, BlackJAX and known reference draws. The [public-geometry trial](docs/cascade-trials.md) tests the broker separately.
 
 ## Active Challenge: Frontier Posteriors (`posterior / cpu-1`)
 

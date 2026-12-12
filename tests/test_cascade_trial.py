@@ -52,3 +52,34 @@ def test_failed_replicate_survives_scoring():
     assert failed["normalized_error"] is None
     assert not any(failed["standard"].values())
     json.dumps(result, allow_nan=False)
+
+
+def test_regressions_survive_equal_pass_counts_and_reordered_runs():
+    import pytest
+
+    cases = trial.frontier.FRONTIER_BOARD_SPECS["frontier"].case_ids
+    arms = {
+        arm: {
+            "n_replicates": 1,
+            "runs": [
+                {
+                    "case": case,
+                    "rep": 0,
+                    "standard": {
+                        b.name: case == cases[i]
+                        for b in trial.frontier.FRONTIER_BUDGETS
+                    },
+                }
+                for case in reversed(cases)
+            ],
+        }
+        for i, arm in enumerate(trial.ARMS)
+    }
+    arms["v03"]["runs"].reverse()
+    comparison = trial.paired_standard(arms)[0]
+    assert comparison["lost"] == [(cases[0], 0)]
+    assert comparison["gained"] == [(cases[1], 0)]
+    assert comparison["neither"] == len(cases) - 2
+    arms["identity"]["runs"].append(arms["identity"]["runs"][0])
+    with pytest.raises(ValueError, match="duplicate"):
+        trial.paired_standard(arms)

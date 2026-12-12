@@ -1,0 +1,50 @@
+# Cascade research protocol 1
+
+Use this study to decide which changes deserve independent validation. The public APIN competition has its own verifier and scoring rules. A development record never awards a leaderboard position.
+
+## What counts as a win?
+
+The unit is one problem, one seed and one deadline. [The design](protocol.json) fixes the three seeds, 600 retained draws, 1, 5 and 15 second deadlines, methods and tolerances. An independent draw generator serves as a reference check. It uses knowledge unavailable to competitors. Count a pass when a worker returns all 600 finite draws in time and every required error is within tolerance. Crashes, partial results and timeouts remain in the denominator. The capped time charges the deadline for every failure. This estimates the cost of the fixed sampling procedure. It cannot infer the earliest instant a chain reached an accuracy threshold.
+
+Match by problem and seed. Report the passes gained and lost at each deadline, together with error magnitudes, divergences when available and evaluation counts. Investigate execution failures before interpreting gains. A candidate that loses a control pass stays experimental. A candidate that keeps every pass and gains a pass or uses fewer oracle calls on a jointly successful problem can proceed to validation. A change to a component still needs comparison against v0.3 and external methods before deployment. An aggregate score never authorizes promotion.
+
+## Targets and estimands
+
+[The evaluator](design.py) knows how to transform the intended law to independent standard normal coordinates. It checks maximum absolute coordinate mean, standard deviation error, both tail probabilities beyond 1.5, absolute off-diagonal covariance and, for mixtures, mass on the negative side of the separating plane. Limits are 0.18, 0.18, 0.06, 0.21 and 0.08 respectively. These are development tolerances. Passing them cannot exclude every distributional error. Three seeds have little power to distinguish similar methods.
+
+- The Gaussian cases rotate and rescale 8 and 100 coordinates. The largest precision condition number is 10,000.
+- The Student law has five degrees of freedom. Conditional Student CDFs remove the shared random scale before the marginal and dependence checks.
+- The mixture has weights 0.3 and 0.7 with means eight standard deviations apart. The scorer also checks mode mass directly.
+- The funnel uses a centered model and an analytically noncentered representation. The reduction is supplied. The paired cases measure sensitivity to parameterization. Count the geometry once in generalization claims.
+- The banana bends a Gaussian by a quadratic shear. The reference map undoes it.
+- Eight Schools uses the published observations with a normal population prior and group scale fixed at five. Its analytic posterior follows from a precision solve. The original unknown-scale hierarchical problem remains outside this comparison.
+
+CmdStan runs its own NUTS executable. nutpie uses its Stan adapter. The Rust workers see the same [Stan density](posterior.stan) through APIN's BridgeStan broker. BlackJAX uses its own NUTS and window adaptation. Before each BlackJAX case, four reference points must match BridgeStan in gradient and log density up to a constant. The external engines run one chain with 400 warmup iterations. Cascade has a 100,000-call ceiling. v0.3 must complete its internal claims. The prototypes return finite trajectories with no such assurance.
+
+This is a single-core, precompiled development comparison. The clock includes sampling, adaptation, result extraction and, for Rust, broker calls and process startup. CmdStan starts a process per run. nutpie and BlackJAX are resident. Per-case BlackJAX compilation and checking are recorded separately. Shared compilation, package installation and independent scoring are excluded. Deadlines classify finished runs, with process timeouts for CmdStan and the broker. These costs differ materially. Do not equate this comparison with a pure algorithm speedup.
+
+## Reproduce on Colab
+
+From a trusted checkout use full published APIN and engine commit IDs. The driver installs the [Python environment](requirements.txt), builds CmdStan 2.40.0 and BridgeStan 2.9.0 from the same model, checks the v0.3 sources against the pinned commit, builds the workers, runs the panel and recomputes its summary. Only run trusted code. Colab may lack the kernel isolation required for official verification.
+
+```bash
+colab run --keep --timeout 1800 --session cascade-study scripts/colab_cascade.py "$APIN_COMMIT" "$ENGINE_COMMIT"
+colab download -s cascade-study /content/result.tar.gz result.tar.gz
+colab stop -s cascade-study
+```
+
+If the connection drops, check the session and result before retrying. Release the session on failure as well. In a prepared runtime the individual commands are:
+
+```bash
+python -m research.run /content runs/development
+python -m scripts.review_cascade runs/development
+python -m scripts.cascade_calibration /content runs/development/calibration.json
+```
+
+The [calibration check](../scripts/cascade_calibration.py) generates 16 independent two-dimensional normal prior and observation pairs. It records posterior ranks and central 90% interval coverage with the known conditional mean removed and restored. A separate prior importance sampler estimates the log marginal likelihood using 4,096 draws against the analytic answer. This is a check on the evidence measurement pipeline. Posterior-only methods earn no evidence credit.
+
+## Keep the splits independent
+
+Tune on development only. A separate evaluator reruns the locked artifacts with `--split validation` on new rotations and shifts. Reserve `--split holdout` for one frozen release. Both omit the three fixed problems. The evaluator generates a private seed, records its digest and saves the seed outside the report. Retain the seed separately on the evaluator side before releasing the runtime if replay is needed. The five randomized families test transfer to new instances of familiar problems. New model families require additional independent work. The runner provides split separation and record validation, not a secure boundary against an untrusted host.
+
+For each experiment keep the parent revision, mechanism, prediction, control, result, failure modes and next question. For mathematical changes, state assumptions and construct a counterexample before relying on them. For implementation work, check the output against a reference with matched random streams. Keep promising components even if their full sampler loses. After two failed rounds on one mechanism, record the result and change direction. Only reproducible improvements with a distinct contribution and independent evidence merit a paper.
