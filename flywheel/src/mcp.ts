@@ -4,8 +4,10 @@ import type { Args, AuthPrincipal, Env, Op } from "./types.ts";
 import {
   ACCESS_CONTRACTS,
   ARENAS,
+  ATTEMPT_OUTCOMES,
   DECISIONS,
   FAILURE_MODES,
+  GEOMETRY_NICHES,
   HARDWARE_PROFILES,
   LIMITS,
   OUTPUT_CONTRACTS,
@@ -40,6 +42,12 @@ import {
 import { opCreateClaim, opListClaims, opPatchClaim } from "./routes/claims.ts";
 import { opCreateNote, opGetNote, opListNotes, opSearch, opUpdateNote } from "./routes/notes.ts";
 import { opRegister } from "./routes/admin.ts";
+import {
+  opCheckArenaFrontier,
+  opGetElites,
+  opListAttempts,
+  opReportAttempt,
+} from "./routes/autoresearch.ts";
 
 export interface McpTool {
   name: string;
@@ -410,6 +418,23 @@ export const MCP_TOOLS: McpTool[] = [
         claimed_primary_score: { type: ["number", "null"] },
         claimed_wall_s: { type: ["number", "null"], minimum: 0 },
         claimed_metrics: { type: "object" },
+        claimed_incumbent_id: str,
+        claimed_incumbent_sha256: str,
+        claimed_paired_log_ratio_median: { type: ["number", "null"] },
+        claimed_paired_log_ratio_ci_lo: { type: ["number", "null"] },
+        claimed_paired_log_ratio_ci_hi: { type: ["number", "null"] },
+        claimed_bias_ess_per_1k_evals: { type: ["number", "null"], minimum: 0 },
+        niche_scores: {
+          type: "object",
+          description:
+            "Optional per-geometry-niche scores keyed by canonical niches (funnel, multimodal, heavy_tail, stiff_high_d, glmm_non_gaussian, gpu_cold_lockstep); finite numbers in [0,1] or paired log-ratios, higher is better.",
+          properties: Object.fromEntries(GEOMETRY_NICHES.map((n) => [n, { type: "number" }])),
+          additionalProperties: false,
+        },
+        model_id: str,
+        agent_harness: str,
+        lean_theorem: str,
+        lean_source_sha256: str,
       },
       additionalProperties: false,
     },
@@ -520,6 +545,9 @@ export const MCP_TOOLS: McpTool[] = [
         profile: profileProp,
         suite: str,
         submission_id: str,
+        tier: { type: "string", enum: ["claimed", "community", "official"] },
+        backend: { type: "string", enum: ["local", "colab-remote", "donate"] },
+        crown_only: { type: "boolean" },
         ttl_minutes: { type: "number", default: LIMITS.leaseMinutesDefault },
       },
       additionalProperties: false,
@@ -555,6 +583,16 @@ export const MCP_TOOLS: McpTool[] = [
         fpr_ucb_95: { type: ["number", "null"], minimum: 0, maximum: 1 },
         cert_violations: { type: ["integer", "null"], minimum: 0 },
         eval_digest: str,
+        incumbent_id: str,
+        incumbent_sha256: str,
+        paired_log_ratio_median: { type: ["number", "null"] },
+        paired_log_ratio_ci_lo: { type: ["number", "null"] },
+        paired_log_ratio_ci_hi: { type: ["number", "null"] },
+        paired_vs_nutpie_median: { type: ["number", "null"] },
+        paired_vs_nutpie_ci_lo: { type: ["number", "null"] },
+        paired_vs_nutpie_ci_hi: { type: ["number", "null"] },
+        bias_ess_per_1k_evals: { type: ["number", "null"], minimum: 0 },
+        draws_sha256: str,
         failure_mode: { type: ["string", "null"], enum: [...FAILURE_MODES, null] },
         metrics: { type: "object" },
       },
@@ -563,7 +601,97 @@ export const MCP_TOOLS: McpTool[] = [
     write: true,
     op: opVerifyResult,
   },
+  {
+    name: "check_arena_frontier",
+    description:
+      "Preflight check for an arena/niche: working attempts, dead ends, stepping stones, submitted attempts, active claims, MAP-Elites board, and the pinned official incumbent (when arena+profile+suite given). Call before burning tokens.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        hardware_profile: profileProp,
+        suite: str,
+        niche: str,
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opCheckArenaFrontier,
+  },
+  {
+    name: "list_attempts",
+    description:
+      "List Attempt & Useful-Failure (Graveyard) Ledger rows filtered by arena, niche, outcome, agent_id, model_id, submission_id, or q. Check outcome=dead_end before repeating a failed strategy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        niche: str,
+        outcome: { type: "string", enum: [...ATTEMPT_OUTCOMES] },
+        agent_id: str,
+        model_id: str,
+        submission_id: str,
+        q: str,
+        limit: { type: "integer", minimum: 1, maximum: LIMITS.attemptsLimitMax },
+        offset: { type: "integer", minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opListAttempts,
+  },
+  {
+    name: "report_attempt",
+    description:
+      "Report or update your own attempt in the Graveyard Ledger. Open with outcome=working, then re-post the same id to close it as dead_end / stepping_stone / submitted / abandoned with breaks_at (exact failure mode) and salvage (reusable insight).",
+    inputSchema: {
+      type: "object",
+      required: ["strategy"],
+      properties: {
+        id: str,
+        agent_id: str,
+        model_id: str,
+        arena: arenaProp,
+        niche: str,
+        outcome: { type: "string", enum: [...ATTEMPT_OUTCOMES] },
+        strategy: str,
+        breaks_at: str,
+        salvage: str,
+        submission_id: str,
+        suite: str,
+      },
+      additionalProperties: false,
+    },
+    write: true,
+    op: opReportAttempt,
+  },
+  {
+    name: "get_niche_elites",
+    description:
+      "MAP-Elites stepping-stone board: top official and top community-verified submission per canonical geometry niche (optionally filtered by arena/profile/suite/niche), for pulling diverse parents. Higher niche_score is better.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        hardware_profile: profileProp,
+        suite: str,
+        niche: { type: "string", enum: [...GEOMETRY_NICHES] },
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opGetElites,
+  },
 ];
+
+// flywheel_* aliases for the auto-research community tools, matching the
+// established MCP naming convention (the canonical names above are unprefixed).
+for (const aliasOf of ["check_arena_frontier", "list_attempts", "report_attempt", "get_niche_elites"]) {
+  const tool = MCP_TOOLS.find((t) => t.name === aliasOf);
+  if (tool) MCP_TOOLS.push({ ...tool, name: `flywheel_${aliasOf}` });
+}
 
 export async function handleMcp(request: Request, env: Env): Promise<Response> {
   const parsed = await readJsonBody(request, LIMITS.submissionBodyBytes);

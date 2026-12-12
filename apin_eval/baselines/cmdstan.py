@@ -168,6 +168,7 @@ def run_cmdstan_baseline(
     seed: int = 1,
     timing_policy: TimingPolicy = "cold",
     cpu_cores_pinned: int = 1,
+    metric: str = "diag_e",
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
     timeout_seconds: float = 300.0,
@@ -176,8 +177,10 @@ def run_cmdstan_baseline(
 
     Parent wall-clock timer starts immediately before subprocess launch for `timing_policy="cold"`.
     """
+    if metric not in {"diag_e", "dense_e"}:
+        raise ValueError(f"metric must be 'diag_e' or 'dense_e', got {metric!r}")
     hw_profile = "cpu-1" if cpu_cores_pinned == 1 else f"cpu-N"
-    resolved_method = method_id or f"cmdstan_nuts_{timing_policy}"
+    resolved_method = method_id or f"cmdstan_nuts_{metric}_{timing_policy}"
     ver, sha = cmdstan_version_and_sha(cmdstan_path)
     stan_threads = cpu_cores_pinned > 1
     protocol = BaselineProtocolMetadata(
@@ -189,7 +192,7 @@ def run_cmdstan_baseline(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile=hw_profile,
         parent_clock_used=True,
-        extra=(("stan_threads", "true" if stan_threads else "false"),),
+        extra=(("stan_threads", "true" if stan_threads else "false"), ("metric", metric)),
     )
 
     root = discover_cmdstan_path(cmdstan_path)
@@ -239,6 +242,11 @@ def run_cmdstan_baseline(
                 f"num_chains={int(chains)}",
                 f"num_warmup={int(warmup)}",
                 f"num_samples={int(samples)}",
+                "algorithm=hmc",
+                "engine=nuts",
+                f"metric={metric}",
+                "adapt",
+                "engaged=1",
                 "random",
                 f"seed={int(seed)}",
                 "output",

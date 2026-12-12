@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import flywheel, models, reference
 from .cli_ops import doctor as _doctor_ops
+from .cli_ops import spine_ops as _spine_ops
 from .cli_ops import v3_ops as _v3_ops
 from .models import ROOT
 
@@ -174,6 +175,7 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     bn.add_argument("--reps", type=int, default=3, help="independent replicates per case (default: 3)")
     bn.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
     bn.add_argument("--json", action="store_true", dest="json_output")
+    _spine_ops.add_bench_vs_arguments(bn)
 
     sm = sub.add_parser("submit", help="bench a sampler locally, then publish it to Flywheel for sealed verification")
     sm.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
@@ -202,6 +204,8 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     pub.add_argument("--dry-run", action="store_true", help="validate payload locally without sending HTTP")
     pub.add_argument("--json", action="store_true", dest="json_output")
 
+    _spine_ops.add_spine_subcommands(sub)
+
 
 def _dispatch_arena_cmd(cmd: str, a: argparse.Namespace) -> int:
     if cmd == "slice0":
@@ -219,7 +223,9 @@ def _dispatch_arena_cmd(cmd: str, a: argparse.Namespace) -> int:
     if cmd == "publish":
         return _v3_ops.cmd_v3_publish(a)
     if cmd == "bench":
-        return _v3_ops.cmd_bench(a)
+        return _spine_ops.cmd_bench_vs(a) if getattr(a, "vs", None) else _v3_ops.cmd_bench(a)
+    if cmd in _spine_ops.SPINE_CMDS:
+        return _spine_ops.dispatch_spine_cmd(cmd, a)
     if cmd == "submit":
         return _v3_ops.cmd_submit(a)
     return 2
@@ -448,7 +454,7 @@ def _main(argv: list[str] | None = None) -> int:
                 failed.append(m.name)
                 print(f"{m.name}: FAILED: {exc}", file=sys.stderr)
         return 1 if failed else 0
-    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "publish", "bench", "submit"):
+    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "publish", "bench", "submit", *_spine_ops.SPINE_CMDS):
         return _dispatch_arena_cmd(a.cmd, a)
     if a.cmd == "leaderboard":
         try:

@@ -40,6 +40,23 @@ class BrokerResult:
     parallel_mode: str
     requires: list[str] = field(default_factory=list)
     budget_exceeded: bool = False
+    n_chains: int = 1
+    draws_per_chain: int = 0
+    abstained: bool = False
+    abstain_reason: str | None = None
+    diagnostics_json: str | None = None
+
+    @property
+    def draws_chains(self) -> np.ndarray | None:
+        """Chain-major `(C, N, D)` view of `draws` (one chain for v1 results)."""
+        if self.draws is None:
+            return None
+        c = max(1, int(self.n_chains))
+        return self.draws.reshape(c, -1, self.dim)
+
+    @property
+    def diagnostics(self) -> dict[str, Any] | None:
+        return None if self.diagnostics_json is None else json.loads(self.diagnostics_json)
 
     @property
     def oracle_counts(self) -> dict[str, int]:
@@ -110,8 +127,17 @@ def run_broker_worker(
     env: dict[str, str] | None = None,
     pin_cpus: bool = False,
     build_if_missing: bool = True,
+    protocol_v2: bool = False,
+    n_chains: int = 1,
+    worker_cpu: int | None = None,
+    broker_cpu: int | None = None,
 ) -> BrokerResult:
     """Run any worker (Python or native executable) under `apin-broker`.
+
+    `protocol_v2=True` sends `TAG_CMD_APPROXIMATE_V2` (`--protocol-v2`): the worker may return
+    `(C, N, D)` multi-chain draws, abstain with a reason, and attach diagnostics JSON.
+    `worker_cpu` / `broker_cpu` pin the worker process and the broker's oracle thread to two
+    sibling logical CPUs (`--worker-cpu`, `--broker-cpu`); they replace `pin_cpus` affinity.
 
     `affine_json` (`{"A", "b", "log_abs_det_A"}`) wraps the target in the reparameterization
     u = A z + b; `target_json` supplies parameters a built-in target cannot derive itself
@@ -147,6 +173,10 @@ def run_broker_worker(
                 f"{float(max_seconds):.6f}",
                 "--seed",
                 str(int(seed) & 0xFFFFFFFFFFFFFFFF),
+                *(["--protocol-v2"] if protocol_v2 else []),
+                *(["--n-chains", str(int(n_chains))] if int(n_chains) != 1 else []),
+                *(["--worker-cpu", str(int(worker_cpu))] if worker_cpu is not None else []),
+                *(["--broker-cpu", str(int(broker_cpu))] if broker_cpu is not None else []),
                 "--require-confinement",
                 "1" if require_confinement else "0",
                 "--cwd",
@@ -158,7 +188,13 @@ def run_broker_worker(
             ]
         )
 
+        if int(n_chains) < 1:
+            raise ValueError("n_chains must be >= 1")
+        if int(n_chains) != 1 and not protocol_v2:
+            raise ValueError("n_chains > 1 needs protocol_v2=True")
         preexec = None
+        if pin_cpus and (worker_cpu is not None or broker_cpu is not None):
+            raise ValueError("use either pin_cpus or worker_cpu/broker_cpu, not both")
         if pin_cpus:
             if not hasattr(os, "sched_setaffinity"):
                 raise RuntimeError("CPU affinity pinning requested (pin_cpus=True) but os.sched_setaffinity is unavailable")
@@ -191,7 +227,7 @@ def run_broker_worker(
 
         draws: np.ndarray | None = None
         draws_path = out_dir / "draws.bin"
-        if draws_path.is_file() and n_draws > 0:
+        if draws_path.is_file() and n_draws > 0 and not meta.get("abstained", False):
             draws = np.frombuffer(draws_path.read_bytes(), dtype="<f8").reshape(n_draws, dim).astype(
                 np.float64, copy=True
             )
@@ -218,6 +254,11 @@ def run_broker_worker(
             parallel_mode=str(meta["parallel_mode"]),
             requires=list(meta.get("requires", [])),
             budget_exceeded=bool(meta.get("budget_exceeded", False)),
+            n_chains=int(meta.get("n_chains", 1) or 1),
+            draws_per_chain=int(meta.get("draws_per_chain", n_draws) or 0),
+            abstained=bool(meta.get("abstained", False)),
+            abstain_reason=meta.get("abstain_reason"),
+            diagnostics_json=meta.get("diagnostics_json"),
         )
 
 
@@ -236,6 +277,10 @@ def run_python_submission_via_broker(
     seed: int = 42,
     strict_sandbox: bool = True,
     pin_cpus: bool = False,
+    protocol_v2: bool = False,
+    n_chains: int = 1,
+    worker_cpu: int | None = None,
+    broker_cpu: int | None = None,
 ) -> BrokerResult:
     """Run a Python submission under `apin-broker` with OS confinement and NO AST import blocking."""
     sub = Path(submission_path).resolve()
@@ -267,6 +312,10 @@ def run_python_submission_via_broker(
         require_confinement=strict_sandbox,
         env=worker_env.sanitized_worker_env(),
         pin_cpus=pin_cpus,
+        protocol_v2=protocol_v2,
+        n_chains=n_chains,
+        worker_cpu=worker_cpu,
+        broker_cpu=broker_cpu,
     )
 
 
@@ -286,6 +335,10 @@ def run_native_executable_via_broker(
     seed: int = 42,
     strict_sandbox: bool = True,
     pin_cpus: bool = False,
+    protocol_v2: bool = False,
+    n_chains: int = 1,
+    worker_cpu: int | None = None,
+    broker_cpu: int | None = None,
 ) -> BrokerResult:
     """Run any native compiled binary under `apin-broker` via the trusted OS-confinement launcher."""
     from harness import worker_env
@@ -317,6 +370,10 @@ def run_native_executable_via_broker(
         require_confinement=strict_sandbox,
         env=worker_env.sanitized_worker_env(),
         pin_cpus=pin_cpus,
+        protocol_v2=protocol_v2,
+        n_chains=n_chains,
+        worker_cpu=worker_cpu,
+        broker_cpu=broker_cpu,
     )
 
 

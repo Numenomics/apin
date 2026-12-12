@@ -25,6 +25,8 @@ from .metrics import (
     GeometryQuery,
     coord_refs_from_stan_reference,
     evaluate_functionals,
+    funnel_deep_neck_joint_query,
+    funnel_neck_mass_query,
     funnel_neck_query,
     funnel_neck_spread_query,
     lp_mean_query,
@@ -34,6 +36,7 @@ from .metrics import (
     weighted_cdf,
     weighted_mean_sd,
     weighted_quantile,
+    weighted_spearman_corr,
 )
 from .mmd import AsinhTransform, MMDCalibration, calibrate_mmd, median_bandwidths, weighted_mmd
 from .scorer import (
@@ -44,6 +47,7 @@ from .scorer import (
     ScorecardReport,
     check_case_rung_eligibility,
     compare_methods_paired,
+    compute_replicate_bias_ess,
     evaluate_run,
     format_scorecard,
     score_benchmark,
@@ -484,12 +488,15 @@ __all__ = [
     "classify_gpu_run_outcome",
     "collect_gpu_telemetry",
     "compare_methods_paired",
+    "compute_replicate_bias_ess",
     "compute_yardstick_fidelity",
     "coord_refs_from_stan_reference",
     "demonstrate_straggler_survivorship_bias",
     "evaluate_functionals",
     "evaluate_run",
     "format_scorecard",
+    "funnel_deep_neck_joint_query",
+    "funnel_neck_mass_query",
     "funnel_neck_query",
     "funnel_neck_spread_query",
     "lp_mean_query",
@@ -546,5 +553,6 @@ __all__ = [
     "weighted_mean_sd",
     "weighted_mmd",
     "weighted_quantile",
+    "weighted_spearman_corr",
     "worker_result_to_submission",
 ]

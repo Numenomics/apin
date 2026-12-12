@@ -52,7 +52,8 @@ PUBLIC_KEY = "public-frontier-v1"
 METHOD_ID = "candidate"
 LANGUAGES = ("python", "rust")
 RUSTC_TIMEOUT_S = 30.0
-DRAWS_PER_RUN = 600
+MAX_DRAWS_PER_RUN = 8000
+DRAWS_PER_RUN = MAX_DRAWS_PER_RUN  # backwards-compatible alias
 NATIVE_MAX_EVALUATIONS = 100_000
 
 # (status, wall_s, u-space draws, log_weights, error) for one (case, replicate) run.
@@ -225,7 +226,7 @@ def _broker_runner(
             affine_json=affine_path,
             target_json=target_path,
             workers=1,
-            max_draws=DRAWS_PER_RUN,
+            max_draws=MAX_DRAWS_PER_RUN,
             max_evaluations=NATIVE_MAX_EVALUATIONS,
             max_seconds=timeout_s,
             seed=rep_seed,
@@ -301,6 +302,8 @@ def _diagnose(case: PanelCase, runs: list[EvaluatedRun]) -> str:
         "scale_mismatch": f.max_spread_err / rung.max_spread_err,
         "tail_mismatch": f.max_tail_err / rung.max_tail_err,
     }
+    if rung.max_cov_err is not None and case.case_spec.ref_corr is not None:
+        ratios["joint_covariance_mismatch"] = f.max_cov_err / rung.max_cov_err
     worst = max(ratios, key=ratios.get)  # type: ignore[arg-type]
     if ratios[worst] > 1.0:
         return worst
@@ -344,7 +347,9 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
                 "mean_err": num(summary.median_mean_err) if summary else None,
                 "spread_err": num(summary.median_spread_err) if summary else None,
                 "tail_err": num(summary.median_tail_err) if summary else None,
+                "cov_err": num(summary.median_cov_err) if summary else None,
                 "asinh_mmd": num(summary.median_mmd) if summary else None,
+                "bias_ess": num(summary.bias_ess) if summary else None,
             }
         )
     return {
@@ -353,6 +358,11 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
         "s_exploratory": rung("Exploratory"),
         "s_standard": rung("Standard"),
         "s_precision": rung("Precision"),
+        "bias_ess": (
+            round(float(report.method_bias_ess[METHOD_ID]), 6)
+            if METHOD_ID in report.method_bias_ess and math.isfinite(report.method_bias_ess[METHOD_ID])
+            else None
+        ),
         "wall_s_median": round(float(statistics.median(walls)), 6) if walls else 0.0,
         "n_replicates": int(n_replicates),
         "n_ok_runs": sum(1 for ev in report.evaluated_runs if ev.status == "ok"),
@@ -496,9 +506,11 @@ def format_frontier_result(result: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "DRAWS_PER_RUN",
     "FAILURE_FLOOR",
     "FRONTIER_BUDGETS",
     "LANGUAGES",
+    "MAX_DRAWS_PER_RUN",
     "detect_language",
     "evaluate_frontier_submission",
     "format_frontier_result",

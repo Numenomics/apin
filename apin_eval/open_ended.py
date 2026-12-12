@@ -108,6 +108,7 @@ class OpenEndedCaseSummary:
     standard_pass_ci_low: float
     standard_pass_ci_high: float
     median_n_grad_at_standard: float | None = None
+    bias_ess: float | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,7 @@ class OpenEndedBenchmarkSummary:
     method_cert_bits: dict[str, float]
     rankings: tuple[tuple[str, float], ...]
     warm_rankings: tuple[tuple[str, float], ...] = field(default_factory=tuple)
+    method_bias_ess: dict[str, float | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -321,6 +323,7 @@ def aggregate_open_ended(
     run_scores: Sequence[OpenEndedRunScore],
     *,
     expected_replicates: Mapping[str, int] | None = None,
+    case_bias_ess: Mapping[tuple[str, str], float] | None = None,
     config: OpenEndedConfig = DEFAULT_OPEN_ENDED_CONFIG,
 ) -> OpenEndedBenchmarkSummary:
     """Aggregate per-run open-ended scores into per-case and per-method summaries."""
@@ -357,6 +360,7 @@ def aggregate_open_ended(
                     standard_pass_ci_low=0.0,
                     standard_pass_ci_high=1.0,
                     median_n_grad_at_standard=None,
+                    bias_ess=(float(case_bias_ess[(m, cid)]) if (case_bias_ess and (m, cid) in case_bias_ess) else None),
                 )
                 continue
 
@@ -397,6 +401,7 @@ def aggregate_open_ended(
                 standard_pass_ci_low=ci_lo,
                 standard_pass_ci_high=ci_hi,
                 median_n_grad_at_standard=float(np.median(std_grads)) if std_grads else None,
+                bias_ess=(float(case_bias_ess[(m, cid)]) if (case_bias_ess and (m, cid) in case_bias_ess) else None),
             )
 
     m_open: dict[str, float] = {}
@@ -405,6 +410,7 @@ def aggregate_open_ended(
     m_acc: dict[str, float] = {}
     m_spd: dict[str, float] = {}
     m_crt: dict[str, float] = {}
+    m_bess: dict[str, float | None] = {}
 
     for m in methods:
         m_open[m] = float(sum(norm_w[cid] * case_summaries[(m, cid)].mean_open_score for cid in case_weights))
@@ -418,6 +424,15 @@ def aggregate_open_ended(
         m_acc[m] = float(sum(norm_w[cid] * case_summaries[(m, cid)].median_accuracy_bits for cid in case_weights))
         m_spd[m] = float(sum(norm_w[cid] * case_summaries[(m, cid)].median_speed_bits for cid in case_weights))
         m_crt[m] = float(sum(norm_w[cid] * case_summaries[(m, cid)].median_cert_bits for cid in case_weights))
+        if all(case_summaries[(m, cid)].bias_ess is not None for cid in case_weights):
+            b_vals = [(norm_w[cid], float(case_summaries[(m, cid)].bias_ess)) for cid in case_weights]  # type: ignore[arg-type]
+            if any(math.isnan(bv) or bv <= 0.0 for _, bv in b_vals):
+                m_bess[m] = 0.0
+            else:
+                inv_sum = sum(w / bv for w, bv in b_vals)
+                m_bess[m] = (1.0 / inv_sum) if inv_sum > 0.0 else math.inf
+        else:
+            m_bess[m] = None
 
     rankings = tuple(sorted(((m, m_open[m]) for m in methods), key=lambda kv: (-kv[1], kv[0])))
     warm_rankings = tuple(
@@ -436,4 +451,5 @@ def aggregate_open_ended(
         method_cert_bits=m_crt,
         rankings=rankings,
         warm_rankings=warm_rankings,
+        method_bias_ess=m_bess,
     )

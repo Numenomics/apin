@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/apin-broker",
+    "crates/apin-meter",
     "crates/apin-native-example",
 ]
 

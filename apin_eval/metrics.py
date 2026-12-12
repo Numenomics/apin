@@ -79,6 +79,57 @@ def weighted_cdf(values: np.ndarray, weights: np.ndarray | None, x: float) -> fl
     return float(np.sum(np.asarray(weights, dtype=np.float64)[v <= x]))
 
 
+def weighted_spearman_corr(draws: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+    """Weighted Spearman rank correlation matrix, invariant to particle duplication & weight splits.
+
+    Moment-safe for all distributions (including infinite variance/kurtosis) and strictly
+    invariant to monotone coordinate transforms. Constant coordinates receive 0 off-diagonal
+    correlation and 1 on the diagonal.
+    """
+    x = np.asarray(draws, dtype=np.float64)
+    if x.ndim != 2:
+        raise ValueError(f"draws must be 2D (N, D), got shape {x.shape}")
+    n, d = x.shape
+    if n <= 0:
+        raise ValueError(f"need at least 1 draw, got {n}")
+    w = np.full(n, 1.0 / n, dtype=np.float64) if weights is None else np.asarray(weights, dtype=np.float64)
+    if w.shape != (n,):
+        raise ValueError(f"weights shape {w.shape} does not match n={n}")
+    w_sum = float(np.sum(w))
+    if not (w_sum > 0.0 and math.isfinite(w_sum)):
+        raise ValueError("weights must have positive finite sum")
+    w = w / w_sum
+    if d == 0:
+        return np.empty((0, 0), dtype=np.float64)
+    if d == 1:
+        return np.ones((1, 1), dtype=np.float64)
+
+    u = np.empty((n, d), dtype=np.float64)
+    for j in range(d):
+        col = x[:, j]
+        order = np.argsort(col, kind="mergesort")
+        xs = col[order]
+        ws = w[order]
+        _, idx, inv = np.unique(xs, return_index=True, return_inverse=True)
+        uniq_w = np.add.reduceat(ws, idx)
+        cum_hi = np.cumsum(uniq_w)
+        cum_lo = cum_hi - uniq_w
+        mid_ranks = 0.5 * (cum_lo + cum_hi)
+        u[order, j] = mid_ranks[inv]
+
+    mean_u = np.sum(w[:, None] * u, axis=0)
+    du = u - mean_u[None, :]
+    var_u = np.sum(w[:, None] * (du * du), axis=0)
+    sd_u = np.sqrt(np.maximum(var_u, 0.0))
+    cov_u = (du * w[:, None]).T @ du
+    denom = np.outer(sd_u, sd_u)
+    safe_denom = np.where(denom > 0.0, denom, 1.0)
+    corr = np.where(denom > 0.0, cov_u / safe_denom, 0.0)
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+    return np.clip(corr, -1.0, 1.0)
+
+
 @dataclass(frozen=True)
 class CoordinateRef:
     """Reference target for one coordinate (exact analytical or high-ESS empirical)."""
@@ -159,6 +210,44 @@ def funnel_neck_query(
 
     def _eval(draws: np.ndarray, weights: np.ndarray, _lp: np.ndarray | None) -> float:
         mask = (draws[:, scale_idx] < scale_threshold) & (np.abs(draws[:, child_idx]) < child_abs_threshold)
+        return float(np.sum(weights[mask]))
+
+    return GeometryQuery(name=name, evaluator=_eval, target=float(target_prob), mcse=mcse, scale=1.0, kind="funnel_neck")
+
+
+def funnel_neck_mass_query(
+    name: str,
+    scale_idx: int,
+    scale_threshold: float,
+    target_prob: float,
+    mcse: float = 0.0,
+) -> GeometryQuery:
+    """Marginal funnel-neck mass P(x[:, scale_idx] < s_thr)."""
+
+    def _eval(draws: np.ndarray, weights: np.ndarray, _lp: np.ndarray | None) -> float:
+        mask = draws[:, scale_idx] < scale_threshold
+        return float(np.sum(weights[mask]))
+
+    return GeometryQuery(name=name, evaluator=_eval, target=float(target_prob), mcse=mcse, scale=1.0, kind="funnel_neck")
+
+
+def funnel_deep_neck_joint_query(
+    name: str,
+    scale_idx: int,
+    child_indices: Sequence[int],
+    scale_threshold: float,
+    child_abs_threshold: float,
+    target_prob: float,
+    mcse: float = 0.0,
+) -> GeometryQuery:
+    """Joint deep-neck probability P(x[:, scale_idx] < s_thr and max_{j in children} |x[:, j]| < c_thr)."""
+    c_idx = tuple(int(j) for j in child_indices)
+    if not c_idx:
+        raise ValueError("child_indices must be non-empty")
+
+    def _eval(draws: np.ndarray, weights: np.ndarray, _lp: np.ndarray | None) -> float:
+        child_linf = np.max(np.abs(draws[:, c_idx]), axis=1)
+        mask = (draws[:, scale_idx] < scale_threshold) & (child_linf < child_abs_threshold)
         return float(np.sum(weights[mask]))
 
     return GeometryQuery(name=name, evaluator=_eval, target=float(target_prob), mcse=mcse, scale=1.0, kind="funnel_neck")
@@ -253,6 +342,8 @@ class FunctionalErrors:
     coord_spread_signed: dict[str, float] = field(default_factory=dict)
     coord_tail_signed: dict[str, tuple[float, float]] = field(default_factory=dict)
     query_signed: dict[str, float] = field(default_factory=dict)
+    max_cov_err: float = 0.0
+    cov_diff: np.ndarray | None = None
 
 
 def evaluate_functionals(
@@ -261,6 +352,7 @@ def evaluate_functionals(
     coord_refs: Sequence[CoordinateRef],
     queries: Sequence[GeometryQuery] = (),
     lp: np.ndarray | None = None,
+    ref_corr: np.ndarray | None = None,
 ) -> FunctionalErrors:
     """Compute location, spread, tail, and geometry query errors for one independent run."""
     x = np.asarray(draws, dtype=np.float64)
@@ -346,6 +438,18 @@ def evaluate_functionals(
     query_signed: dict[str, float] = {q.name: q.signed_error(x, w, lp_arr) for q in queries}
     query_err: dict[str, float] = {k: abs(v) for k, v in query_signed.items()}
 
+    # 5. Joint off-diagonal Spearman rank correlation discrepancy (anti-comonotonic & moment-safe)
+    max_cov_err = 0.0
+    cov_diff: np.ndarray | None = None
+    if ref_corr is not None and d >= 2:
+        rc = np.asarray(ref_corr, dtype=np.float64)
+        if rc.shape != (d, d):
+            raise ValueError(f"ref_corr shape {rc.shape} does not match draws dim ({d}, {d})")
+        hat_corr = weighted_spearman_corr(x, w)
+        triu = np.triu_indices(d, k=1)
+        cov_diff = (hat_corr - rc)[triu]
+        max_cov_err = float(np.max(np.abs(cov_diff))) if np.all(np.isfinite(cov_diff)) else math.inf
+
     return FunctionalErrors(
         max_mean_err=max(coord_mean_err.values(), default=0.0),
         max_spread_err=max(coord_spread_err.values(), default=0.0),
@@ -359,6 +463,8 @@ def evaluate_functionals(
         coord_spread_signed=coord_spread_signed,
         coord_tail_signed=coord_tail_signed,
         query_signed=query_signed,
+        max_cov_err=max_cov_err,
+        cov_diff=cov_diff,
     )
 
 

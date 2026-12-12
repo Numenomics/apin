@@ -373,10 +373,141 @@ def run_nutpie_whitebox_stan(
         )
 
 
+@dataclass(frozen=True)
+class MeteredPeerRun:
+    """One metered peer run: the submission (draws `(C*N, D)`), chains view and meter counts."""
+
+    submission: RunSubmission
+    draws_chains: np.ndarray | None
+    param_names: tuple[str, ...]
+    oracle_counts: dict[str, int]
+    compile_seconds: float
+    sample_seconds: float
+    divergences: int
+    protocol: BaselineProtocolMetadata
+
+
+def _metered_run(
+    adapter: str,
+    peer: Any,
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | None,
+    meter_so: str | Path | None,
+    real_so: str | Path | None,
+    max_evals: int,
+    run_id: int,
+    method_id: str,
+    chains: int,
+    tune: int,
+    draws: int,
+    seed: int,
+    cpu_cores_pinned: int,
+    git_sha: str | None,
+    bridgestan_module: Any | None,
+) -> MeteredPeerRun:
+    from ._meter import run_metered_stan_peer
+
+    protocol = BaselineProtocolMetadata(
+        adapter=adapter,
+        access_contract="whitebox",
+        timing_policy="cold",
+        package_version=str(getattr(peer, "__version__", "unknown")),
+        git_sha=git_sha,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile="cpu-1" if int(cpu_cores_pinned) == 1 else "cpu-N",
+        parent_clock_used=True,
+        extra=(("mode", "metered_bridgestan_c_abi"), ("max_evals", str(int(max_evals)))),
+    )
+    t0 = time.perf_counter()
+    try:
+        res = run_metered_stan_peer(
+            peer,
+            stan_file=stan_file,
+            data_file=data_file,
+            meter_so=meter_so,
+            max_evals=max_evals,
+            chains=chains,
+            tune=tune,
+            draws=draws,
+            seed=seed,
+            cores=cpu_cores_pinned,
+            real_so=real_so,
+            bridgestan_module=bridgestan_module,
+        )
+    except Exception as exc:
+        wall = time.perf_counter() - t0
+        sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "crash", error=f"{type(exc).__name__}: {exc}")
+        return MeteredPeerRun(sub, None, (), {}, 0.0, 0.0, 0, protocol)
+    wall = time.perf_counter() - t0
+    x = np.asarray(res.draws, dtype=np.float64)
+    over = res.counts.get("budget_rejects", 0) > 0
+    sub = RunSubmission(
+        case_id=case_id,
+        method_id=method_id,
+        run_id=int(run_id),
+        wall_seconds=float(wall),
+        status="invalid" if over else "ok",
+        draws=x.reshape(-1, x.shape[-1]),
+        oracle_counts=dict(res.counts),
+        error="budget_exceeded: meter refused evaluations past max_evals" if over else None,
+        chains=x,
+    )
+    return MeteredPeerRun(sub, x, res.param_names, dict(res.counts), res.compile_seconds, res.sample_seconds, res.divergences, protocol)
+
+
+def run_nutpie_metered_stan(
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | None = None,
+    meter_so: str | Path | None = None,
+    real_so: str | Path | None = None,
+    max_evals: int = 1_000_000,
+    run_id: int = 0,
+    method_id: str = "nutpie_metered",
+    chains: int = 4,
+    tune: int = 400,
+    draws: int = 400,
+    seed: int = 1,
+    cpu_cores_pinned: int = 1,
+    nutpie_module: Any | None = None,
+    bridgestan_module: Any | None = None,
+) -> MeteredPeerRun:
+    """Run nutpie on a Stan bundle through `libapin_meter.so` (`StanLibrary` = the meter).
+
+    Every density/gradient call is counted in Rust by the meter and refused past `max_evals`;
+    sampling never calls back into Python, so the GIL is not on the hot path.
+    """
+    nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
+    return _metered_run(
+        "nutpie",
+        nutpie,
+        case_id=case_id,
+        stan_file=stan_file,
+        data_file=data_file,
+        meter_so=meter_so,
+        real_so=real_so,
+        max_evals=max_evals,
+        run_id=run_id,
+        method_id=method_id,
+        chains=chains,
+        tune=tune,
+        draws=draws,
+        seed=seed,
+        cpu_cores_pinned=cpu_cores_pinned,
+        git_sha=None,
+        bridgestan_module=bridgestan_module,
+    )
+
+
 __all__ = [
+    "MeteredPeerRun",
     "NutpieRunMetrics",
     "NutpieUnavailableError",
     "is_nutpie_available",
     "run_nutpie_blackbox",
+    "run_nutpie_metered_stan",
     "run_nutpie_whitebox_stan",
 ]

@@ -32,6 +32,8 @@ import {
   TIMING_MODES,
   TRAINING_PROVENANCES,
   V3_RELEASE_ID,
+  VERIFICATION_TIERS,
+  type VerificationTier,
   VERIFIER_OWNED_FIELDS,
   WORKLOAD_RE,
 } from "../config.ts";
@@ -71,8 +73,11 @@ import {
   runBatch,
   searchTerms,
   SUBMISSION_SEARCH_TEXT,
+  validateAutoresearchFields,
+  validateClaimedPairedFields,
   validateGpuT4Verification,
   validateMetricsJson,
+  validateVerifiedPairedFields,
   validateVerifiedScores,
 } from "../db.ts";
 import { publicQueueFields } from "./verify.ts";
@@ -86,6 +91,7 @@ const DECISION_SET = new Set<string>(DECISIONS);
 const PRECISION_SET = new Set<string>(PRECISIONS);
 const TIMING_SET = new Set<string>(TIMING_MODES);
 const TRAINING_SET = new Set<string>(TRAINING_PROVENANCES);
+const TIER_SET = new Set<string>(VERIFICATION_TIERS);
 
 function collapseByFamily(records: SubmissionRecord[]): SubmissionRecord[] {
   const seen = new Map<string, SubmissionRecord & { family_count?: number }>();
@@ -277,13 +283,28 @@ export const opLeaderboard: Op = async ({ env }, args) => {
   if (provenance !== "verified" && provenance !== "all") {
     return out(400, { error: "invalid_provenance", allowed: ["verified", "all"] });
   }
+  const tierRaw = toNullableString(args.verification_tier);
+  const verificationTier = tierRaw && tierRaw !== "all" ? (tierRaw as VerificationTier) : null;
+  if (verificationTier && !TIER_SET.has(verificationTier)) {
+    return out(400, { error: "invalid_verification_tier", allowed: [...VERIFICATION_TIERS] });
+  }
   const latestPerFamily = toBool(args.latest_per_family);
   const limit = clampLimit(args.limit, LIMITS.leaderboardLimitDefault, LIMITS.leaderboardLimitMax);
 
   const buildViewQueries = (a: string, p: string, s: string): { primary: D1PreparedStatement | null; controls: D1PreparedStatement | null } => {
     const baseWhere = ["arena = ?", "hardware_profile = ?", "suite = ?"];
     const basePrm: unknown[] = [a, p, s];
-    if (provenance === "verified") {
+    let includeClaimedOrder = provenance === "all";
+    if (verificationTier === "official") {
+      baseWhere.push("verification_tier = 'official'", "state = 'verified'");
+      includeClaimedOrder = false;
+    } else if (verificationTier === "community") {
+      baseWhere.push("verification_tier = 'community'", "state NOT IN ('retracted', 'disputed')");
+      includeClaimedOrder = true;
+    } else if (verificationTier === "claimed") {
+      baseWhere.push("verification_tier = 'claimed'", "state NOT IN ('retracted', 'disputed')");
+      includeClaimedOrder = true;
+    } else if (provenance === "verified") {
       baseWhere.push("state = 'verified'");
     } else {
       baseWhere.push("state NOT IN ('retracted', 'disputed')");
@@ -308,7 +329,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
       baseWhere.push("certified = ?");
       basePrm.push(certifiedFilter);
     }
-    const ord = orderSqlFor(a, provenance === "all", s);
+    const ord = orderSqlFor(a, includeClaimedOrder, s);
 
     if (role === "negative_control") {
       // Negative controls are always returned unranked in `negative_controls`.
@@ -374,6 +395,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
         certified: certifiedFilter === null ? null : certifiedFilter === 1,
         harlequin_id: harlequinId,
         provenance,
+        verification_tier: verificationTier,
         latest_per_family: latestPerFamily,
       },
       ranking: rankingFor(arena),
@@ -466,6 +488,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
       certified: certifiedFilter === null ? null : certifiedFilter === 1,
       harlequin_id: harlequinId,
       provenance,
+      verification_tier: verificationTier,
       latest_per_family: latestPerFamily,
     },
     ranking: arena ? rankingFor(arena) : { direction: "per_view", metric: "ranked strictly per (arena, hardware_profile, suite)" },
@@ -614,6 +637,11 @@ export const opListSubmissions: Op = async ({ env }, args) => {
   if (state && !STATE_SET.has(state)) {
     return out(400, { error: "invalid_state", allowed: [...SUBMISSION_STATES] });
   }
+  const tierRaw = toNullableString(args.verification_tier);
+  const verificationTier = tierRaw && tierRaw !== "all" ? tierRaw : null;
+  if (verificationTier && !TIER_SET.has(verificationTier)) {
+    return out(400, { error: "invalid_verification_tier", allowed: [...VERIFICATION_TIERS] });
+  }
   const role = toNullableString(args.role);
   if (role && !ROLE_SET.has(role)) {
     return out(400, { error: "invalid_role", allowed: [...SUBMISSION_ROLES] });
@@ -660,6 +688,10 @@ export const opListSubmissions: Op = async ({ env }, args) => {
   if (state) {
     extraWhere.push("state = ?");
     extraParams.push(state);
+  }
+  if (verificationTier) {
+    extraWhere.push("verification_tier = ?");
+    extraParams.push(verificationTier);
   }
   if (role) {
     extraWhere.push("role = ?");
@@ -889,6 +921,9 @@ export const opPostSubmission: Op = async (ctx, args) => {
     language: LIMITS.shortFieldChars,
     harlequin_id: LIMITS.shortFieldChars,
     agent_model: LIMITS.shortFieldChars,
+    model_id: LIMITS.modelIdChars,
+    agent_harness: LIMITS.agentHarnessChars,
+    lean_theorem: LIMITS.leanTheoremChars,
     run_id: LIMITS.shortFieldChars,
     artifact_ref: LIMITS.artifactRefChars,
     code_sha: 128,
@@ -1018,6 +1053,42 @@ export const opPostSubmission: Op = async (ctx, args) => {
   const claimedMetricsCheck = validateMetricsJson(args, "claimed_metrics", "claimed_metrics_json");
   if (!claimedMetricsCheck.ok) return claimedMetricsCheck.outcome;
 
+  const claimedPairedCheck = validateClaimedPairedFields(args, id);
+  if (!claimedPairedCheck.ok) return claimedPairedCheck.outcome;
+  const cp = claimedPairedCheck.fields;
+
+  const autoresearchCheck = validateAutoresearchFields(args);
+  if (!autoresearchCheck.ok) return autoresearchCheck.outcome;
+  const af = autoresearchCheck.fields;
+
+  // If claimed_incumbent_id is supplied, verify it exists and matches claimed_incumbent_sha256 (if provided).
+  if (cp.claimed_incumbent_id) {
+    const incRow = await db
+      .prepare("SELECT id, source_sha FROM submissions WHERE id = ?")
+      .bind(cp.claimed_incumbent_id)
+      .first<{ id: string; source_sha: string | null }>();
+    if (!incRow) {
+      return out(400, { error: "unknown_incumbent", claimed_incumbent_id: cp.claimed_incumbent_id });
+    }
+    if (cp.claimed_incumbent_sha256 && incRow.source_sha !== cp.claimed_incumbent_sha256) {
+      return out(400, {
+        error: "incumbent_sha256_mismatch",
+        claimed_incumbent_id: cp.claimed_incumbent_id,
+        expected_sha256: incRow.source_sha,
+        claimed_incumbent_sha256: cp.claimed_incumbent_sha256,
+      });
+    }
+  }
+
+  // Merge auto-incumbent parent edge with explicit parent_ids so DAG lineage & cycle checks stay unified.
+  const allParentEdges = [...parents.edges];
+  if (
+    cp.claimed_incumbent_id &&
+    !allParentEdges.some((e) => e.parent === cp.claimed_incumbent_id && e.relation === "incumbent")
+  ) {
+    allParentEdges.push({ parent: cp.claimed_incumbent_id, relation: "incumbent" });
+  }
+
   // Source upload (content-addressed)
   let sourceSha: string | null = null;
   let sourceBytes: Uint8Array<ArrayBuffer> | null = null;
@@ -1036,9 +1107,12 @@ export const opPostSubmission: Op = async (ctx, args) => {
 
   // Admin-only verified fields (for seeding & maintainer verification)
   let targetState: string = "claimed";
+  let targetVerificationTier: VerificationTier = "claimed";
   let verifiedBy: string | null = null;
   let verifiedAt: string | null = null;
+  let communityVerifiedAt: string | null = null;
   let verifiedScores: ReturnType<typeof validateVerifiedScores> | null = null;
+  let verifiedPaired: ReturnType<typeof validateVerifiedPairedFields> | null = null;
   let verifiedTimingMode: string | null = timingMode;
   if (isAdmin) {
     const reqState = toNullableString(args.state);
@@ -1049,8 +1123,21 @@ export const opPostSubmission: Op = async (ctx, args) => {
     } else if (reqProv === "verified") {
       targetState = "verified";
     }
+    const reqTier = toNullableString(args.verification_tier);
+    if (reqTier) {
+      if (!TIER_SET.has(reqTier)) {
+        return out(400, { error: "invalid_verification_tier", allowed: [...VERIFICATION_TIERS] });
+      }
+      targetVerificationTier = reqTier as VerificationTier;
+    } else if (targetState === "verified") {
+      targetVerificationTier = "official";
+    }
+    verifiedPaired = validateVerifiedPairedFields(args);
+    if (!verifiedPaired.ok) return verifiedPaired.outcome;
+
     const wantVerified = targetState === "verified";
-    verifiedScores = validateVerifiedScores(arena, args, wantVerified, suite);
+    const hasPaired = verifiedPaired.fields.paired_log_ratio_median !== null;
+    verifiedScores = validateVerifiedScores(arena, args, wantVerified, suite, hasPaired);
     if (!verifiedScores.ok) return verifiedScores.outcome;
     if (wantVerified) {
       const currentVerdictMetrics = verifiedScores.fields.metrics_provided ? verifiedScores.fields.metrics_json : null;
@@ -1059,6 +1146,12 @@ export const opPostSubmission: Op = async (ctx, args) => {
       if (gpuCheck.timing_mode) verifiedTimingMode = gpuCheck.timing_mode;
       verifiedBy = toNullableString(args.verified_by) ?? principal.handle;
       verifiedAt = toNullableString(args.verified_at) ?? nowIso();
+      if (!reqTier) targetVerificationTier = "official";
+    }
+    if (args.community_verified_at !== undefined) {
+      communityVerifiedAt = toNullableString(args.community_verified_at);
+    } else if (targetVerificationTier === "community") {
+      communityVerifiedAt = nowIso();
     }
   }
 
@@ -1067,8 +1160,8 @@ export const opPostSubmission: Op = async (ctx, args) => {
     if (!isAdmin && existing.author.toLowerCase() !== principal.handle.toLowerCase()) {
       return out(403, { error: "forbidden_submission_owner", id, owner: existing.author });
     }
-    if (!isAdmin && existing.state !== "claimed") {
-      return out(409, { error: "submission_locked", id, state: existing.state });
+    if (!isAdmin && (existing.state !== "claimed" || existing.verification_tier !== "claimed")) {
+      return out(409, { error: "submission_locked", id, state: existing.state, verification_tier: existing.verification_tier });
     }
   }
 
@@ -1094,9 +1187,9 @@ export const opPostSubmission: Op = async (ctx, args) => {
     }
   }
 
-  // Validate every declared parent exists and (on edits) introduces no cycle across full DAG reachability.
-  if (parents.given && parents.edges.length > 0) {
-    const parentIds = [...new Set(parents.edges.map((e) => e.parent))];
+  // Validate every declared parent (including claimed_incumbent_id) exists and introduces no cycle.
+  if (allParentEdges.length > 0) {
+    const parentIds = [...new Set(allParentEdges.map((e) => e.parent))];
     const foundRes = await db
       .prepare(`SELECT id FROM submissions WHERE id IN (${placeholders(parentIds.length)})`)
       .bind(...parentIds)
@@ -1150,7 +1243,28 @@ export const opPostSubmission: Op = async (ctx, args) => {
   const runId = toNullableString(args.run_id);
   const codeSha = toNullableString(args.code_sha);
 
+  // Optional auto-research community fields (additive; preserve existing on update when omitted).
+  const effectiveModelId = af.model_id_provided ? af.model_id : (existing?.model_id ?? null);
+  const effectiveAgentHarness = af.agent_harness_provided ? af.agent_harness : (existing?.agent_harness ?? null);
+  const effectiveNicheScoresJson = af.niche_scores_provided ? af.niche_scores_json : (existing?.niche_scores_json ?? null);
+  const effectiveLeanTheorem = af.lean_theorem_provided ? af.lean_theorem : (existing?.lean_theorem ?? null);
+  const effectiveLeanSha = af.lean_source_sha256_provided ? af.lean_source_sha256 : (existing?.lean_source_sha256 ?? null);
+  let effectiveLeanVerified = Number(existing?.lean_verified ?? 0) === 1 ? 1 : 0;
+  if (isAdmin && af.lean_verified_provided) {
+    effectiveLeanVerified = af.lean_verified ?? 0;
+  }
+  let effectiveLeanVerifiedAt: string | null = existing?.lean_verified_at ?? null;
+  let effectiveLeanVerifiedBy: string | null = existing?.lean_verified_by ?? null;
+  if (effectiveLeanVerified === 1) {
+    if (!effectiveLeanVerifiedAt) effectiveLeanVerifiedAt = now;
+    if (!effectiveLeanVerifiedBy) effectiveLeanVerifiedBy = principal.handle;
+  } else {
+    effectiveLeanVerifiedAt = null;
+    effectiveLeanVerifiedBy = null;
+  }
+
   const vf = verifiedScores && verifiedScores.ok ? verifiedScores.fields : null;
+  const vp = verifiedPaired && verifiedPaired.ok ? verifiedPaired.fields : null;
   const effectiveArtifactRef = artifactRef ?? existing?.artifact_ref ?? null;
   const effectiveClaimedMetrics = claimedMetricsCheck.provided
     ? claimedMetricsCheck.value
@@ -1175,7 +1289,12 @@ export const opPostSubmission: Op = async (ctx, args) => {
         .prepare(`DELETE FROM submission_parents WHERE child = ? AND ${rowCommittedGuard}`)
         .bind(id, id, writeNonce)
     );
-    for (const edge of parents.edges) {
+  }
+  if (parents.given || cp.claimed_incumbent_id) {
+    const edgesToInsert = parents.given
+      ? allParentEdges
+      : [{ parent: cp.claimed_incumbent_id as string, relation: "incumbent" }];
+    for (const edge of edgesToInsert) {
       // Acyclicity is also enforced atomically by trg_submission_parents_no_cycle (RAISE ABORT rolls back entire batch).
       dependentStmts.push(
         db
@@ -1233,10 +1352,14 @@ export const opPostSubmission: Op = async (ctx, args) => {
     if (existing) {
       const updateGuard = isAdmin
         ? ""
-        : ` AND state = 'claimed' AND lower(author) = lower(?)
+        : ` AND state = 'claimed' AND verification_tier = 'claimed' AND lower(author) = lower(?)
             AND NOT EXISTS (
               SELECT 1 FROM verify_queue
               WHERE submission_id = ? AND status = 'leased' AND lease_expires_at > ?
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM verify_leases
+              WHERE submission_id = ? AND status = 'active' AND expires_at > ?
             )`;
       const updateStmt = db
         .prepare(
@@ -1246,12 +1369,23 @@ export const opPostSubmission: Op = async (ctx, args) => {
              precision = ?, timing_mode = ?, training_provenance = ?, certified = ?,
              harlequin_id = ?, codex_refs = ?, method_summary = ?, delta_summary = ?,
              hypothesis = ?, decision = ?, author = ?, author_tier = ?, agent_model = ?, run_id = ?,
+             model_id = ?, agent_harness = ?,
              source_sha = ?, artifact_ref = ?, code_sha = ?,
+             niche_scores_json = ?, lean_theorem = ?, lean_source_sha256 = ?,
+             lean_verified = ?, lean_verified_at = ?, lean_verified_by = ?,
              claimed_primary_score = ?, claimed_wall_s = ?, claimed_metrics_json = ?,
+             claimed_incumbent_id = ?, claimed_incumbent_sha256 = ?,
+             claimed_paired_log_ratio_median = ?, claimed_paired_log_ratio_ci_lo = ?, claimed_paired_log_ratio_ci_hi = ?,
+             claimed_bias_ess_per_1k_evals = ?,
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
              t_train_s = ?, t_infer_s = ?, tpr_seen = ?, tpr_held_out = ?, fpr_ucb_95 = ?,
-             cert_violations = ?, metrics_json = ?, eval_digest = ?, failure_mode = ?,
+             cert_violations = ?, metrics_json = ?, eval_digest = ?,
+             incumbent_id = ?, incumbent_sha256 = ?,
+             paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
+             paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
+             bias_ess_per_1k_evals = ?, verification_tier = ?, community_verified_at = ?,
+             failure_mode = ?,
              state = ?, verified_by = ?, verified_at = ?, write_nonce = ?, updated_at = ?
            WHERE id = ?${updateGuard}`
         )
@@ -1261,8 +1395,14 @@ export const opPostSubmission: Op = async (ctx, args) => {
           precision, verifiedTimingMode, trainingProv, certified,
           harlequinId, JSON.stringify(codexRefs), methodSummary, deltaSummary,
           hypothesis, decision, author, authorTier, agentModel, runId,
+          effectiveModelId, effectiveAgentHarness,
           effectiveSourceSha, effectiveArtifactRef, codeSha,
+          effectiveNicheScoresJson, effectiveLeanTheorem, effectiveLeanSha,
+          effectiveLeanVerified, effectiveLeanVerifiedAt, effectiveLeanVerifiedBy,
           claimedPrimary, claimedWallS, effectiveClaimedMetrics,
+          cp.claimed_incumbent_id, cp.claimed_incumbent_sha256,
+          cp.claimed_paired_log_ratio_median, cp.claimed_paired_log_ratio_ci_lo, cp.claimed_paired_log_ratio_ci_hi,
+          cp.claimed_bias_ess_per_1k_evals,
           vf ? vf.primary_score : existing.primary_score,
           vf ? vf.s_exploratory : existing.s_exploratory,
           vf ? vf.s_standard : existing.s_standard,
@@ -1279,6 +1419,17 @@ export const opPostSubmission: Op = async (ctx, args) => {
           vf ? vf.cert_violations : existing.cert_violations,
           effectiveMetrics,
           vf ? vf.eval_digest : existing.eval_digest,
+          vp && vp.incumbent_id_provided ? vp.incumbent_id : existing.incumbent_id,
+          vp && vp.incumbent_sha256_provided ? vp.incumbent_sha256 : existing.incumbent_sha256,
+          vp && vp.paired_log_ratio_provided ? vp.paired_log_ratio_median : existing.paired_log_ratio_median,
+          vp && vp.paired_log_ratio_provided ? vp.paired_log_ratio_ci_lo : existing.paired_log_ratio_ci_lo,
+          vp && vp.paired_log_ratio_provided ? vp.paired_log_ratio_ci_hi : existing.paired_log_ratio_ci_hi,
+          vp && vp.paired_vs_nutpie_provided ? vp.paired_vs_nutpie_median : existing.paired_vs_nutpie_median,
+          vp && vp.paired_vs_nutpie_provided ? vp.paired_vs_nutpie_ci_lo : existing.paired_vs_nutpie_ci_lo,
+          vp && vp.paired_vs_nutpie_provided ? vp.paired_vs_nutpie_ci_hi : existing.paired_vs_nutpie_ci_hi,
+          vp && vp.bias_ess_provided ? vp.bias_ess_per_1k_evals : existing.bias_ess_per_1k_evals,
+          isAdmin ? targetVerificationTier : existing.verification_tier,
+          isAdmin ? (communityVerifiedAt ?? existing.community_verified_at) : existing.community_verified_at,
           vf ? vf.failure_mode : existing.failure_mode,
           isAdmin ? targetState : existing.state,
           isAdmin ? verifiedBy : existing.verified_by,
@@ -1286,7 +1437,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
           writeNonce,
           now,
           id,
-          ...(isAdmin ? [] : [principal.handle, id, now])
+          ...(isAdmin ? [] : [principal.handle, id, now, id, now])
         );
 
       // Commit guarded UPDATE + conditional parent/queue mutations atomically in a single D1 batch!
@@ -1307,14 +1458,25 @@ export const opPostSubmission: Op = async (ctx, args) => {
              precision, timing_mode, training_provenance, certified,
              harlequin_id, codex_refs, method_summary, delta_summary,
              hypothesis, decision, author, author_tier, agent_model, run_id,
+             model_id, agent_harness,
              source_sha, artifact_ref, code_sha,
+             niche_scores_json, lean_theorem, lean_source_sha256,
+             lean_verified, lean_verified_at, lean_verified_by,
              claimed_primary_score, claimed_wall_s, claimed_metrics_json,
+             claimed_incumbent_id, claimed_incumbent_sha256,
+             claimed_paired_log_ratio_median, claimed_paired_log_ratio_ci_lo, claimed_paired_log_ratio_ci_hi,
+             claimed_bias_ess_per_1k_evals,
              primary_score, s_exploratory, s_standard, s_precision,
              score_se, n_replicates, wall_s_median, evals_median,
              t_train_s, t_infer_s, tpr_seen, tpr_held_out, fpr_ucb_95,
-             cert_violations, metrics_json, eval_digest, failure_mode,
+             cert_violations, metrics_json, eval_digest,
+             incumbent_id, incumbent_sha256,
+             paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
+             paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
+             bias_ess_per_1k_evals, verification_tier, community_verified_at,
+             failure_mode,
              state, verified_by, verified_at, frontier_step, write_nonce, created_at, updated_at
-           ) VALUES (${placeholders(56)})`
+           ) VALUES (${placeholders(81)})`
         )
         .bind(
           id, arena, outputContract, accessContract, workload, hardwareProfile,
@@ -1322,8 +1484,14 @@ export const opPostSubmission: Op = async (ctx, args) => {
           precision, verifiedTimingMode, trainingProv, certified,
           harlequinId, JSON.stringify(codexRefs), methodSummary, deltaSummary,
           hypothesis, decision, author, authorTier, agentModel, runId,
+          effectiveModelId, effectiveAgentHarness,
           effectiveSourceSha, effectiveArtifactRef, codeSha,
+          effectiveNicheScoresJson, effectiveLeanTheorem, effectiveLeanSha,
+          effectiveLeanVerified, effectiveLeanVerifiedAt, effectiveLeanVerifiedBy,
           claimedPrimary, claimedWallS, effectiveClaimedMetrics,
+          cp.claimed_incumbent_id, cp.claimed_incumbent_sha256,
+          cp.claimed_paired_log_ratio_median, cp.claimed_paired_log_ratio_ci_lo, cp.claimed_paired_log_ratio_ci_hi,
+          cp.claimed_bias_ess_per_1k_evals,
           vf?.primary_score ?? null,
           vf?.s_exploratory ?? null,
           vf?.s_standard ?? null,
@@ -1340,6 +1508,17 @@ export const opPostSubmission: Op = async (ctx, args) => {
           vf?.cert_violations ?? null,
           vf?.metrics_json ?? null,
           vf?.eval_digest ?? null,
+          vp?.incumbent_id ?? null,
+          vp?.incumbent_sha256 ?? null,
+          vp?.paired_log_ratio_median ?? null,
+          vp?.paired_log_ratio_ci_lo ?? null,
+          vp?.paired_log_ratio_ci_hi ?? null,
+          vp?.paired_vs_nutpie_median ?? null,
+          vp?.paired_vs_nutpie_ci_lo ?? null,
+          vp?.paired_vs_nutpie_ci_hi ?? null,
+          vp?.bias_ess_per_1k_evals ?? null,
+          isAdmin ? targetVerificationTier : "claimed",
+          isAdmin ? communityVerifiedAt : null,
           vf?.failure_mode ?? null,
           targetState,
           verifiedBy,
@@ -1464,7 +1643,11 @@ export const opSetSubmissionState: Op = async ({ env, principal }, args) => {
       .prepare(
         `UPDATE submissions
          SET state = ?, state_reason = ?, state_reason_source = ?, state_by = ?, state_at = ?, failure_mode = ?, updated_at = ?
-             ${clearVerdict ? ", primary_score = NULL, s_exploratory = NULL, s_standard = NULL, s_precision = NULL, verified_by = NULL, verified_at = NULL, frontier_step = 0" : ""}
+             ${
+               clearVerdict
+                 ? ", primary_score = NULL, s_exploratory = NULL, s_standard = NULL, s_precision = NULL, verified_by = NULL, verified_at = NULL, verification_tier = 'claimed', community_verified_at = NULL, incumbent_id = NULL, incumbent_sha256 = NULL, paired_log_ratio_median = NULL, paired_log_ratio_ci_lo = NULL, paired_log_ratio_ci_hi = NULL, paired_vs_nutpie_median = NULL, paired_vs_nutpie_ci_lo = NULL, paired_vs_nutpie_ci_hi = NULL, bias_ess_per_1k_evals = NULL, frontier_step = 0"
+                 : ""
+             }
          WHERE id = ?${guardSql}
          RETURNING id`
       )
@@ -1473,6 +1656,7 @@ export const opSetSubmissionState: Op = async ({ env, principal }, args) => {
 
   if (clearVerdict && (existing.source_sha || existing.artifact_ref)) {
     stmts.push(
+      db.prepare("UPDATE verify_leases SET status = 'revoked' WHERE submission_id = ? AND status = 'active'").bind(id),
       db
         .prepare(
           `INSERT INTO verify_queue (submission_id, arena, hardware_profile, suite, status, reason, attempts, created_at, updated_at)
@@ -1491,6 +1675,7 @@ export const opSetSubmissionState: Op = async ({ env, principal }, args) => {
     );
   } else if (LOCKED_STATES.has(nextState)) {
     stmts.push(
+      db.prepare("UPDATE verify_leases SET status = 'revoked' WHERE submission_id = ? AND status = 'active'").bind(id),
       db
         .prepare(
           `UPDATE verify_queue

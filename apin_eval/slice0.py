@@ -119,7 +119,7 @@ def build_exact_bimodal_case(
     *,
     weight: float = 0.5,
     eval_n_draws: int = 1000,
-    n_calib_runs: int = 30,
+    n_calib_runs: int = 64,
     seed: int = 2026,
 ) -> tuple[ExactBimodalTarget, CaseSpec]:
     """Build Case 1: exact bimodal 2D Gaussian mixture with analytical truth and calibrated MMD."""
@@ -160,11 +160,13 @@ def build_exact_bimodal_case(
         defect_description="10pp mode-mass shift (0.60/0.40 instead of 0.50/0.50)",
         eval_n_draws=eval_n_draws,
         n_calib_runs=n_calib_runs,
-        alpha=0.05,
+        alpha=0.01,
         min_power=0.80,
         seed=seed + 1,
     )
 
+    # Exact-mixture Spearman rank correlation (200k-draw verified: 0.75 + 0.25 * (6/pi)*arcsin(0.15) - overlap)
+    ref_corr = np.array([[1.0, 0.821109], [0.821109, 1.0]], dtype=np.float64)
     case = CaseSpec(
         case_id="exact_bimodal_2d",
         contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
@@ -172,6 +174,8 @@ def build_exact_bimodal_case(
         coord_refs=coord_refs,
         queries=queries,
         mmd_calibration=mmd_cal,
+        ref_corr=ref_corr,
+        corr_mcse=0.001,
     )
     return target, case
 

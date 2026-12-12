@@ -52,6 +52,8 @@ class CaseSpec:
     mmd_calibration: MMDCalibration | None = None
     require_stationarity: bool = False
     require_reversibility: bool = False
+    ref_corr: np.ndarray | None = None
+    corr_mcse: float = 0.0
 
     def __post_init__(self) -> None:
         if self.weight <= 0 or not math.isfinite(self.weight):
@@ -102,6 +104,10 @@ class ContinuousErrorSummary:
     p90_query_err: float
     median_mmd: float | None
     p90_mmd: float | None
+    median_cov_err: float = 0.0
+    p90_cov_err: float = 0.0
+    bias_ess: float | None = None
+    worst_mse_functional: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +151,9 @@ class ScorecardReport:
     open_ended: OpenEndedBenchmarkSummary | None = None
     # (method_id, case_id, budget_name, rung_name) -> (wilson_low, wilson_high) 95% CI
     case_pass_ci: dict[tuple[str, str, str, str], tuple[float, float]] = field(default_factory=dict)
+    # Cross-replicate effective accuracy `bias_ess = 1 / max_f mse_f` per (method, case) & per method
+    case_bias_ess: dict[tuple[str, str], float] = field(default_factory=dict)
+    method_bias_ess: dict[str, float] = field(default_factory=dict)
 
 
 def check_case_rung_eligibility(case: CaseSpec, rung: RungSpec) -> CaseRungExclusion | None:
@@ -161,6 +170,8 @@ def check_case_rung_eligibility(case: CaseSpec, rung: RungSpec) -> CaseRungExclu
         ("tail_mcse", max_tail_mcse, rung.max_tail_err),
         ("query_mcse", max_query_mcse, rung.max_query_err),
     ]
+    if case.contract.earns_joint_score and case.ref_corr is not None and rung.max_cov_err is not None:
+        checks.append(("corr_mcse", case.corr_mcse, rung.max_cov_err))
     mmd_cal = case.mmd_calibration
     if case.contract.earns_joint_score and rung.use_mmd_gate and mmd_cal is not None and mmd_cal.status == "active":
         mmd_limit = rung.max_mmd if rung.max_mmd is not None else mmd_cal.threshold
@@ -197,6 +208,8 @@ def _run_meets_rung(
     if functionals.max_tail_err > rung.max_tail_err:
         return False
     if functionals.max_query_err > rung.max_query_err:
+        return False
+    if earns_joint and rung.max_cov_err is not None and functionals.max_cov_err > rung.max_cov_err:
         return False
     if earns_joint and rung.use_mmd_gate and mmd_cal is not None and mmd_cal.status == "active":
         mmd_limit = rung.max_mmd if rung.max_mmd is not None else mmd_cal.threshold
@@ -368,6 +381,7 @@ def evaluate_run(
                 case.coord_refs,
                 queries=case.queries,
                 lp=submission.lp,
+                ref_corr=case.ref_corr if case.contract.earns_joint_score else None,
             )
             if case.contract.earns_joint_score and mmd_cal is not None:
                 mmd_val, mmd_reps = mmd_cal.score_with_replicates(submission.draws, submission.log_weights)
@@ -457,7 +471,82 @@ def evaluate_run(
     )
 
 
-def _summarize_runs(runs: Sequence[EvaluatedRun]) -> ContinuousErrorSummary:
+def compute_replicate_bias_ess(
+    runs: Sequence[EvaluatedRun],
+    *,
+    expected_replicates: int = 0,
+) -> tuple[float, float, str | None]:
+    """Compute cross-replicate effective accuracy `bias_ess = 1 / max_f mse_f`.
+
+    Measures MSE = (1/R) sum_{r=1}^R (f_hat_r - f*)^2 across independent replicate runs
+    over all standardized coordinate means, spreads, tails (q05/q95), geometry queries,
+    and (when present) off-diagonal Spearman correlation discrepancies.
+    Any missing, failed, or non-finite replicate yields `bias_ess = 0.0, max_mse = inf`.
+    """
+    denom = max(len(runs), int(expected_replicates))
+    if denom <= 0 or len(runs) < denom:
+        return 0.0, math.inf, "missing_replicate"
+    for ev in runs:
+        if ev.status != "ok" or ev.functionals is None:
+            return 0.0, math.inf, f"failed_run:{ev.status}"
+
+    sq_sums: dict[str, float] = {}
+    cov_sq_sum: np.ndarray | None = None
+    for ev in runs:
+        f = ev.functionals
+        assert f is not None
+        for name, val in f.coord_mean_signed.items():
+            if not math.isfinite(val):
+                return 0.0, math.inf, f"mean:{name}"
+            key = f"mean:{name}"
+            sq_sums[key] = sq_sums.get(key, 0.0) + val * val
+        for name, val in f.coord_spread_signed.items():
+            if not math.isfinite(val):
+                return 0.0, math.inf, f"spread:{name}"
+            key = f"spread:{name}"
+            sq_sums[key] = sq_sums.get(key, 0.0) + val * val
+        for name, (t05, t95) in f.coord_tail_signed.items():
+            if not (math.isfinite(t05) and math.isfinite(t95)):
+                return 0.0, math.inf, f"tail:{name}"
+            k05 = f"tail_q05:{name}"
+            k95 = f"tail_q95:{name}"
+            sq_sums[k05] = sq_sums.get(k05, 0.0) + t05 * t05
+            sq_sums[k95] = sq_sums.get(k95, 0.0) + t95 * t95
+        for name, val in f.query_signed.items():
+            if not math.isfinite(val):
+                return 0.0, math.inf, f"query:{name}"
+            key = f"query:{name}"
+            sq_sums[key] = sq_sums.get(key, 0.0) + val * val
+        if f.cov_diff is not None and f.cov_diff.size > 0:
+            if not np.all(np.isfinite(f.cov_diff)):
+                return 0.0, math.inf, "cov:non_finite"
+            sq = np.square(f.cov_diff)
+            cov_sq_sum = sq.copy() if cov_sq_sum is None else (cov_sq_sum + sq)
+
+    max_mse = 0.0
+    worst_name: str | None = None
+    for key, total_sq in sq_sums.items():
+        mse = total_sq / float(denom)
+        if mse > max_mse:
+            max_mse = mse
+            worst_name = key
+    if cov_sq_sum is not None and cov_sq_sum.size > 0:
+        cov_mses = cov_sq_sum / float(denom)
+        cov_idx = int(np.argmax(cov_mses))
+        cov_max_mse = float(cov_mses[cov_idx])
+        if cov_max_mse > max_mse:
+            max_mse = cov_max_mse
+            worst_name = f"cov:pair_{cov_idx}"
+
+    if worst_name is None:
+        return math.inf, 0.0, None
+    if not math.isfinite(max_mse):
+        return 0.0, math.inf, worst_name
+    bias_ess = (1.0 / max_mse) if max_mse > 0.0 else math.inf
+    return float(bias_ess), float(max_mse), worst_name
+
+
+def _summarize_runs(runs: Sequence[EvaluatedRun], *, expected_replicates: int = 0) -> ContinuousErrorSummary:
     ok_runs = [r for r in runs if r.functionals is not None]
     walls = np.array([r.wall_seconds for r in runs], dtype=np.float64) if runs else np.array([math.nan])
 
@@ -472,8 +561,10 @@ def _summarize_runs(runs: Sequence[EvaluatedRun]) -> ContinuousErrorSummary:
     sp_m, sp_90 = _med_p90([r.functionals.max_spread_err for r in ok_runs if r.functionals is not None])
     tail_m, tail_90 = _med_p90([r.functionals.max_tail_err for r in ok_runs if r.functionals is not None])
     q_m, q_90 = _med_p90([r.functionals.max_query_err for r in ok_runs if r.functionals is not None])
+    cov_m, cov_90 = _med_p90([r.functionals.max_cov_err for r in ok_runs if r.functionals is not None])
     mmds = [r.mmd for r in ok_runs if r.mmd is not None]
     mmd_m, mmd_90 = (_med_p90(mmds) if mmds else (None, None))
+    bias_ess, _, worst_f = compute_replicate_bias_ess(runs, expected_replicates=expected_replicates)
 
     wall_method = "higher" if np.any(np.isinf(walls)) else "linear"
     return ContinuousErrorSummary(
@@ -491,6 +582,10 @@ def _summarize_runs(runs: Sequence[EvaluatedRun]) -> ContinuousErrorSummary:
         p90_query_err=q_90,
         median_mmd=mmd_m,
         p90_mmd=mmd_90,
+        median_cov_err=cov_m,
+        p90_cov_err=cov_90,
+        bias_ess=bias_ess,
+        worst_mse_functional=worst_f,
     )
 
 
@@ -610,15 +705,19 @@ def score_benchmark(
                         eval_runs.append(miss_ev)
                         runs.append(miss_ev)
 
-    # 3. Per-case pass rates & Wilson 95% CIs (missing cases for a method cleanly contribute 0.0)
+    # 3. Per-case pass rates, Wilson 95% CIs, & cross-replicate Bias-ESS
     case_pass_rates: dict[tuple[str, str, str, str], float] = {}
     case_pass_ci: dict[tuple[str, str, str, str], tuple[float, float]] = {}
     error_summaries: dict[tuple[str, str], ContinuousErrorSummary] = {}
+    case_bias_ess: dict[tuple[str, str], float] = {}
     for m in methods:
         for c in cases:
             runs = grouped.get((m, c.case_id), [])
-            error_summaries[(m, c.case_id)] = _summarize_runs(runs)
-            denom = max(len(runs), expected_by_case.get(c.case_id, 0))
+            n_exp = expected_by_case.get(c.case_id, 0)
+            summary = _summarize_runs(runs, expected_replicates=n_exp)
+            error_summaries[(m, c.case_id)] = summary
+            case_bias_ess[(m, c.case_id)] = float(summary.bias_ess) if summary.bias_ess is not None else 0.0
+            denom = max(len(runs), n_exp)
             for b in budgets:
                 for r in rungs:
                     if denom > 0 and runs:
@@ -630,6 +729,16 @@ def score_benchmark(
                         ci = (0.0, 1.0)
                     case_pass_rates[(m, c.case_id, b.name, r.name)] = rate
                     case_pass_ci[(m, c.case_id, b.name, r.name)] = ci
+
+    all_w_total = sum(c.weight for c in cases)
+    method_bias_ess: dict[str, float] = {}
+    for m in methods:
+        b_vals = [(c.weight / all_w_total, case_bias_ess[(m, c.case_id)]) for c in cases]
+        if any(math.isnan(bv) or bv <= 0.0 for _, bv in b_vals):
+            method_bias_ess[m] = 0.0
+        else:
+            inv_sum = sum(w / bv for w, bv in b_vals)
+            method_bias_ess[m] = (1.0 / inv_sum) if inv_sum > 0.0 else math.inf
 
     # 4. Aggregate S(b, r) over eligible cases for each rung
     scores: dict[tuple[str, str, str], float | None] = {}
@@ -700,6 +809,8 @@ def score_benchmark(
                     f.max_tail_err / max(std_rung.max_tail_err, 1e-12),
                     f.max_query_err / max(std_rung.max_query_err, 1e-12),
                 ]
+                if case.contract.earns_joint_score and case.ref_corr is not None and std_rung.max_cov_err is not None:
+                    ratios.append(f.max_cov_err / max(std_rung.max_cov_err, 1e-12))
                 if std_mmd_active and std_mmd_limit is not None and std_mmd_limit > 0.0:
                     ratios.append((ev.mmd / std_mmd_limit) if (ev.mmd is not None and math.isfinite(ev.mmd)) else math.inf)
                 norm_err: float | None = max(ratios)
@@ -708,14 +819,15 @@ def score_benchmark(
                 norm_err = None
                 cleared_std = False
 
-            max_mcse_ratio = max(
-                [
-                    max((cr.mean_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_mean_err, 1e-12),
-                    max((cr.spread_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_spread_err, 1e-12),
-                    max((cr.tail_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_tail_err, 1e-12),
-                    max((q.mcse for q in case.queries), default=0.0) / max(std_rung.max_query_err, 1e-12),
-                ]
-            )
+            mcse_ratios = [
+                max((cr.mean_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_mean_err, 1e-12),
+                max((cr.spread_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_spread_err, 1e-12),
+                max((cr.tail_mcse for cr in case.coord_refs), default=0.0) / max(std_rung.max_tail_err, 1e-12),
+                max((q.mcse for q in case.queries), default=0.0) / max(std_rung.max_query_err, 1e-12),
+            ]
+            if case.contract.earns_joint_score and case.ref_corr is not None and std_rung.max_cov_err is not None:
+                mcse_ratios.append(case.corr_mcse / max(std_rung.max_cov_err, 1e-12))
+            max_mcse_ratio = max(mcse_ratios)
             open_runs.append(
                 score_open_ended_run(
                     case_id=ev.case_id,
@@ -736,6 +848,7 @@ def score_benchmark(
             {cid: case_map[cid].weight for cid in std_elig_ids},
             open_runs,
             expected_replicates={cid: expected_by_case[cid] for cid in std_elig_ids if cid in expected_by_case} or None,
+            case_bias_ess=case_bias_ess,
             config=oe_cfg,
         )
 
@@ -755,6 +868,8 @@ def score_benchmark(
         expected_replicates_by_case=expected_by_case,
         open_ended=oe_summary,
         case_pass_ci=case_pass_ci,
+        case_bias_ess=case_bias_ess,
+        method_bias_ess=method_bias_ess,
     )
 
 
@@ -768,6 +883,7 @@ def _perturbed_pass(
     eps_tail: dict[str, tuple[float, float]],
     eps_query: dict[str, float],
     mmd_rep_idx: int | None,
+    eps_cov: float = 0.0,
 ) -> bool:
     """Re-evaluate pass/fail for one run under a shared reference replicate."""
     if ev.functionals is None or ev.wall_seconds > budget.max_seconds:
@@ -789,6 +905,12 @@ def _perturbed_pass(
         if q.name in f.query_signed:
             if abs(f.query_signed[q.name] - eps_query[q.name]) > rung.max_query_err:
                 return False
+    if case.contract.earns_joint_score and case.ref_corr is not None and rung.max_cov_err is not None:
+        if f.cov_diff is not None and f.cov_diff.size > 0:
+            if float(np.max(np.abs(f.cov_diff - eps_cov))) > rung.max_cov_err:
+                return False
+        elif abs(f.max_cov_err - eps_cov) > rung.max_cov_err:
+            return False
     if case.contract.earns_joint_score and rung.use_mmd_gate and case.mmd_calibration is not None:
         if case.mmd_calibration.status == "active":
             limit = rung.max_mmd if rung.max_mmd is not None else case.mmd_calibration.threshold
@@ -827,7 +949,7 @@ def compare_methods_paired(
     # Pre-draw shared reference perturbations/replicates per case so both methods see identical references.
     ref_shifts: dict[
         str,
-        list[tuple[dict[str, float], dict[str, float], dict[str, tuple[float, float]], dict[str, float], int | None]],
+        list[tuple[dict[str, float], dict[str, float], dict[str, tuple[float, float]], dict[str, float], int | None, float]],
     ] = {}
     for c in report.cases:
         n_mmd_reps = (
@@ -843,6 +965,7 @@ def compare_methods_paired(
         has_mcse = (
             any(cr.mean_mcse > 0 or cr.spread_mcse > 0 or cr.tail_mcse > 0 for cr in c.coord_refs)
             or any(q.mcse > 0 for q in c.queries)
+            or (c.contract.earns_joint_score and c.ref_corr is not None and c.corr_mcse > 0)
             or n_mmd_reps > 0
         )
         if not has_mcse:
@@ -861,7 +984,8 @@ def compare_methods_paired(
             }
             eq = {q.name: float(rng.normal(0.0, q.mcse)) if q.mcse > 0 else 0.0 for q in c.queries}
             rep_idx = int(rng.integers(0, n_mmd_reps)) if n_mmd_reps > 0 else None
-            draws_c.append((em, es, et, eq, rep_idx))
+            ecov = float(rng.normal(0.0, c.corr_mcse)) if (c.ref_corr is not None and c.corr_mcse > 0) else 0.0
+            draws_c.append((em, es, et, eq, rep_idx, ecov))
         ref_shifts[c.case_id] = draws_c
 
     cells: list[PairedCell] = []
@@ -924,17 +1048,17 @@ def compare_methods_paired(
                             da_t += w * report.case_pass_rates[(method_a, cid, b.name, r.name)]
                             db_t += w * report.case_pass_rates[(method_b, cid, b.name, r.name)]
                             continue
-                        em, es, et, eq, emmd = ref_shifts[cid][t]
+                        em, es, et, eq, emmd, ecov = ref_shifts[cid][t]
                         case = case_map[cid]
                         ra = by_mc.get((method_a, cid), [])
                         rb = by_mc.get((method_b, cid), [])
                         pa_t = (
-                            float(np.mean([_perturbed_pass(ev, case, b, r, em, es, et, eq, emmd) for ev in ra]))
+                            float(np.mean([_perturbed_pass(ev, case, b, r, em, es, et, eq, emmd, ecov) for ev in ra]))
                             if ra
                             else 0.0
                         )
                         pb_t = (
-                            float(np.mean([_perturbed_pass(ev, case, b, r, em, es, et, eq, emmd) for ev in rb]))
+                            float(np.mean([_perturbed_pass(ev, case, b, r, em, es, et, eq, emmd, ecov) for ev in rb]))
                             if rb
                             else 0.0
                         )
@@ -999,8 +1123,8 @@ def format_scorecard(report: ScorecardReport) -> str:
     if report.open_ended is not None and report.open_ended.rankings:
         lines.append("")
         lines.append("### Open-Ended Continuous Ranking (Non-Saturating)")
-        lines.append("| Method | Open Score | p10 Open | Accuracy Bits | Speed Bits | Warm Open |")
-        lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+        lines.append("| Method | Open Score | p10 Open | Accuracy Bits | Speed Bits | Warm Open | Bias-ESS |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         oe = report.open_ended
         for m, sc in oe.rankings:
             p10 = oe.method_p10_open_score.get(m, float("nan"))
@@ -1008,22 +1132,26 @@ def format_scorecard(report: ScorecardReport) -> str:
             sb = oe.method_speed_bits.get(m, float("nan"))
             ws = oe.method_warm_open_score.get(m)
             ws_str = f"{ws:.3f}" if (ws is not None and math.isfinite(ws)) else "n/a"
-            lines.append(f"| {m} | {sc:.3f} | {p10:.3f} | {ab:.3f} | {sb:.3f} | {ws_str} |")
+            be = report.method_bias_ess.get(m)
+            be_str = f"{be:.1f}" if (be is not None and math.isfinite(be)) else ("inf" if be == math.inf else "n/a")
+            lines.append(f"| {m} | {sc:.3f} | {p10:.3f} | {ab:.3f} | {sb:.3f} | {ws_str} | {be_str} |")
 
     lines.append("")
     lines.append("### Continuous Per-Run Error Summaries (median / p90)")
-    lines.append("| Method | Case | OK/N | Wall (s) | Mean err | Spread err | Tail err | Query err | asinh-MMD |")
-    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    lines.append("| Method | Case | OK/N | Wall (s) | Mean err | Spread err | Tail err | Query err | Cov err | asinh-MMD | Bias-ESS |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for m in report.methods:
         for c in report.cases:
             s = report.error_summaries[(m, c.case_id)]
             mmd_s = "n/a" if s.median_mmd is None else f"{s.median_mmd:.4f} / {s.p90_mmd:.4f}"
+            b_s = f"{s.bias_ess:.1f}" if (s.bias_ess is not None and math.isfinite(s.bias_ess)) else ("inf" if s.bias_ess == math.inf else "n/a")
             lines.append(
                 f"| {m} | {c.case_id} | {s.n_ok}/{s.n_runs} | "
                 f"{s.median_wall_s:.3f} / {s.p90_wall_s:.3f} | "
                 f"{s.median_mean_err:.3f} / {s.p90_mean_err:.3f} | "
                 f"{s.median_spread_err:.3f} / {s.p90_spread_err:.3f} | "
                 f"{s.median_tail_err:.3f} / {s.p90_tail_err:.3f} | "
-                f"{s.median_query_err:.3f} / {s.p90_query_err:.3f} | {mmd_s} |"
+                f"{s.median_query_err:.3f} / {s.p90_query_err:.3f} | "
+                f"{s.median_cov_err:.3f} / {s.p90_cov_err:.3f} | {mmd_s} | {b_s} |"
             )
     return "\n".join(lines)

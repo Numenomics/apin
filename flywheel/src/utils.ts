@@ -76,7 +76,7 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
       canonicalQuery(query, [
         "arena", "profile", "hardware_profile", "suite", "access", "access_contract",
         "output", "output_contract", "workload", "role", "certified", "harlequin_id",
-        "provenance", "latest_per_family", "limit",
+        "provenance", "verification_tier", "latest_per_family", "limit",
       ])
     );
   }
@@ -87,7 +87,7 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
     return key(
       canonicalQuery(query, [
         "arena", "profile", "hardware_profile", "suite", "method_family", "role",
-        "state", "author", "harlequin_id", "step", "q", "limit", "offset",
+        "state", "verification_tier", "author", "harlequin_id", "step", "q", "limit", "offset",
       ])
     );
   }
@@ -105,6 +105,19 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
   }
   if (pathname === "/api/claims") {
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite"]));
+  }
+  if (pathname === "/api/attempts") {
+    return key(
+      canonicalQuery(query, [
+        "arena", "niche", "outcome", "agent_id", "model_id", "submission_id", "q", "limit", "offset",
+      ])
+    );
+  }
+  if (pathname === "/api/elites") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "niche"]));
+  }
+  if (pathname === "/api/check-frontier") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "niche"]));
   }
   if (pathname === "/api/notes") {
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "kind", "state", "author", "limit", "offset"]));
@@ -156,6 +169,19 @@ export async function sha256Hex(input: string | Uint8Array<ArrayBuffer>): Promis
   const data = typeof input === "string" ? new TextEncoder().encode(input) : input;
   const digest = await crypto.subtle.digest("SHA-256", data);
   return bytesToHex(new Uint8Array(digest));
+}
+
+export async function hmacSha256Bytes(secret: string, message: string): Promise<Uint8Array> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return new Uint8Array(sig);
 }
 
 export function randomToken(prefix: string, bytes = 24): string {

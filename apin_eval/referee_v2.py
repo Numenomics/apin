@@ -1,0 +1,1084 @@
+"""apin Referee v2: empirical-null per-run rungs and split-reference secret-functional Bias-ESS.
+
+This module is additive. Legacy callers of `scorer.py` are unaffected.
+
+Two questions are answered separately:
+
+1. **Per-run rung (`iid@n`).** Would this single run be distinguishable from `n` exact
+   i.i.d. draws? Five vectorized statistics are computed in a frozen whitened-asinh space:
+
+   - `T1` location: L2 distance between whitened means of the run and `ref_eval`.
+   - `T2` copula: RMS off-diagonal Frobenius deviation of the weighted rank-Gaussian
+     (normal-score) correlation matrix from `ref_eval`'s.
+   - `T3` sliced W1: max over 64 HMAC-SHA256 secret directions of the 1D Wasserstein-1
+     distance to `ref_eval`'s projection.
+   - `T4` asinh-MMD^2: frozen-bandwidth random-Fourier-feature MMD^2 to `ref_eval`.
+   - `T5` domain: max standardized error over smooth mixture responsibilities
+     `r_j(x) = softmax(log pi_j + log p_j(x))`, radial masses in both the whitened-asinh space
+     and a robust linear (median / MAD / normal-score correlation) whitened space, and any
+     target-specific geometry indicators (for example funnel-neck masses).
+
+   A `NullCDFTable` holds, for each rung of the dyadic ladder
+   `(max(8, N//64), max(16, N//16), max(32, N//4), N)`, the empirical null of all five
+   statistics under exact draws (or a block bootstrap of a reference pool). A run passes
+   `iid@n` when every statistic is at or below its conformal `1 - alpha/5` quantile. By the
+   union bound and conformal rank validity, exact i.i.d. draws of size `n` pass `iid@n` with
+   probability at least `1 - alpha` in any dimension. The reported rung is capped:
+   `n_rel = min(n_rung, N_run) <= N`.
+
+2. **Cross-replicate Bias-ESS.** How many exact draws is one run worth on functionals the
+   method cannot see? 64 HMAC-SHA256 secret bounded functionals (32 halfspaces, 12 `tanh`
+   projections, 12 `tanh` pair products, 4 RBF bumps, 4 three-way sign-product parities)
+   are scored with the two laws of `pudding/lean/Cascade/RefereeRisk.lean`:
+
+   - `var_ref = Var_pi(f)` across individual reference draws (never across two halves).
+   - Split-reference unbiased MSE `mse_hat = mean_r (f_r - fA)(f_r - fB)`
+     (`split_ref_cross_unbiased`) and U-statistic squared bias
+     `b2_hat = sum_{r != s} (f_r - fA)(f_s - fB) / (R (R - 1))`
+     (`cross_replicate_ustat_eq_sq_bias`).
+
+   `bias_ess_f = var_ref / max(mse_hat, var_floor)` with `var_floor = var_ref / N`, so the
+   per-functional value is hard-capped at `N`. Exact draws of size `N` score about `N`;
+   a random single-mode hopper scores about 1.
+
+The secret key never leaves `RefereeSecret`: it refuses pickling and its `repr` shows only
+`seed_id`. Logs and JSON carry `seed_id` only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import math
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Mapping, Sequence
+
+import numpy as np
+from scipy.special import logsumexp, ndtri
+
+from .mmd import AsinhTransform
+
+ALPHA = 0.05
+STAT_NAMES: tuple[str, ...] = ("T1_location", "T2_copula", "T3_sliced_w1", "T4_mmd2", "T5_domain")
+N_STATS = len(STAT_NAMES)
+RUNG_NAMES: tuple[str, ...] = ("Exploratory", "Intermediate", "Standard", "Precision")
+N_SLICE_DIRECTIONS = 64
+N_QUANTILE_GRID = 256
+N_RFF_FEATURES = 384
+RFF_BANDWIDTH_MULTIPLIERS: tuple[float, ...] = (0.5, 1.0, 2.0)
+SECRET_FUNCTIONAL_LAYOUT: tuple[tuple[str, int], ...] = (
+    ("halfspace", 32),
+    ("tanh", 12),
+    ("tanh_pair", 12),
+    ("rbf", 4),
+    ("parity3", 4),
+)
+N_SECRET_FUNCTIONALS = sum(k for _, k in SECRET_FUNCTIONAL_LAYOUT)
+BIAS_ESS_SILENT_FLOOR = 2.0
+MIN_LADDER_N = 32
+
+Reliability = Literal["ok", "abstain", "silent_fail"]
+RELIABILITY_ORDER: dict[str, int] = {"ok": 0, "abstain": 1, "silent_fail": 2}
+
+NullSampler = Callable[[np.random.Generator, int], np.ndarray]
+ComponentLogJoint = Callable[[np.ndarray], np.ndarray]
+DomainIndicators = Callable[[np.ndarray], np.ndarray]
+
+
+# ---------------------------------------------------------------------------
+# Secret key handling
+# ---------------------------------------------------------------------------
+
+
+class RefereeSecret:
+    """HMAC-SHA256 key for secret directions and functionals. Never serialized."""
+
+    __slots__ = ("_key",)
+
+    def __init__(self, key: bytes | str) -> None:
+        raw = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+        if len(raw) < 16:
+            raise ValueError("referee secret key must be at least 16 bytes")
+        object.__setattr__(self, "_key", raw)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("RefereeSecret is immutable")
+
+    @property
+    def seed_id(self) -> str:
+        """Public 16-hex identifier of the key; safe to log."""
+        return hmac.new(self._key, b"apin-referee-v2:seed-id", hashlib.sha256).hexdigest()[:16]
+
+    def rng(self, label: str) -> np.random.Generator:
+        """Deterministic generator seeded by `HMAC-SHA256(key, label)`."""
+        digest = hmac.new(self._key, f"apin-referee-v2:{label}".encode("utf-8"), hashlib.sha256).digest()
+        return np.random.default_rng(np.random.SeedSequence(int.from_bytes(digest, "little")))
+
+    def __repr__(self) -> str:
+        return f"RefereeSecret(seed_id={self.seed_id!r})"
+
+    def __reduce__(self) -> Any:
+        raise TypeError("RefereeSecret must never be serialized; log seed_id only")
+
+    def __getstate__(self) -> Any:
+        raise TypeError("RefereeSecret must never be serialized; log seed_id only")
+
+
+# ---------------------------------------------------------------------------
+# Frozen whitened-asinh transform (fit on ref_calib ONLY)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WhitenedAsinhTransform:
+    """Frozen map `z = (asinh((x - m) / s) - c) @ W` with ZCA whitening `W` fit on `ref_calib`."""
+
+    asinh: AsinhTransform
+    center: np.ndarray
+    whitener: np.ndarray
+
+    @classmethod
+    def fit(cls, ref_calib: np.ndarray, *, rel_eig_floor: float = 1e-10) -> WhitenedAsinhTransform:
+        x = np.asarray(ref_calib, dtype=np.float64)
+        if x.ndim != 2 or x.shape[0] < x.shape[1] + 2:
+            raise ValueError(f"ref_calib must be (M, D) with M >= D + 2, got {x.shape}")
+        asinh = AsinhTransform.fit(x)
+        a = asinh.transform(x)
+        center = a.mean(axis=0)
+        cov = np.atleast_2d(np.cov(a, rowvar=False))
+        cov = 0.5 * (cov + cov.T)
+        evals, evecs = np.linalg.eigh(cov)
+        floor = max(float(np.max(evals)), 1e-300) * rel_eig_floor
+        inv_sqrt = 1.0 / np.sqrt(np.maximum(evals, floor))
+        whitener = (evecs * inv_sqrt[None, :]) @ evecs.T
+        return cls(asinh=asinh, center=center, whitener=whitener)
+
+    @property
+    def dim(self) -> int:
+        return int(self.center.shape[0])
+
+    def transform(self, x: np.ndarray) -> np.ndarray:
+        a = self.asinh.transform(np.asarray(x, dtype=np.float64))
+        return (a - self.center[None, :]) @ self.whitener
+
+
+# ---------------------------------------------------------------------------
+# Small vectorized helpers
+# ---------------------------------------------------------------------------
+
+
+def normalize_log_weights(log_weights: np.ndarray | None, n: int) -> np.ndarray | None:
+    """Self-normalized weights from log-weights, or None for equal weights."""
+    if log_weights is None:
+        return None
+    lw = np.asarray(log_weights, dtype=np.float64).reshape(-1)
+    if lw.shape != (n,):
+        raise ValueError(f"log_weights shape {lw.shape} != ({n},)")
+    if np.any(np.isnan(lw)) or np.any(np.isposinf(lw)):
+        raise ValueError("log_weights contain NaN or +inf")
+    if not np.any(np.isfinite(lw)):
+        raise ValueError("log_weights have no finite entries")
+    w = np.exp(lw - float(np.max(lw[np.isfinite(lw)])))
+    return w / float(np.sum(w))
+
+
+def _wmean(values: np.ndarray, w: np.ndarray | None) -> np.ndarray:
+    if w is None:
+        return values.mean(axis=0)
+    return w @ values
+
+
+def _normal_scores(z: np.ndarray, w: np.ndarray | None) -> np.ndarray:
+    """Per-column (weighted) mid-rank normal scores `Phi^{-1}(u)`."""
+    n, d = z.shape
+    if w is None:
+        order = np.argsort(z, axis=0)
+        ranks = np.empty_like(order)
+        np.put_along_axis(ranks, order, np.arange(n)[:, None], axis=0)
+        return ndtri((ranks + 0.5) / n)
+    out = np.empty_like(z)
+    for j in range(d):
+        order = np.argsort(z[:, j], kind="stable")
+        ws = w[order]
+        mid = np.cumsum(ws) - 0.5 * ws
+        out[order, j] = mid
+    u = np.clip(out, 0.5 / (4.0 * n), 1.0 - 0.5 / (4.0 * n))
+    return ndtri(u)
+
+
+def _weighted_corr(s: np.ndarray, w: np.ndarray | None) -> np.ndarray:
+    mu = _wmean(s, w)
+    c = s - mu[None, :]
+    if w is None:
+        cov = (c.T @ c) / s.shape[0]
+    else:
+        cov = (c * w[:, None]).T @ c
+    sd = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    denom = np.outer(sd, sd)
+    return np.where(denom > 0.0, cov / np.where(denom > 0.0, denom, 1.0), 0.0)
+
+
+def _quantiles_on_grid(proj: np.ndarray, w: np.ndarray | None, probs: np.ndarray) -> np.ndarray:
+    """(G, K) weighted quantiles of each column of `proj` at `probs` (lower inverse CDF)."""
+    n, k = proj.shape
+    if w is None:
+        idx = np.minimum((probs * n).astype(np.int64), n - 1)
+        return np.sort(proj, axis=0)[idx, :]
+    srt_idx = np.argsort(proj, axis=0)
+    srt = np.take_along_axis(proj, srt_idx, axis=0)
+    out = np.empty((len(probs), k), dtype=np.float64)
+    for j in range(k):
+        cw = np.cumsum(w[srt_idx[:, j]])
+        pos = np.minimum(np.searchsorted(cw, probs * cw[-1], side="right"), n - 1)
+        out[:, j] = srt[pos, j]
+    return out
+
+
+def _unit_rows(m: np.ndarray) -> np.ndarray:
+    return m / np.linalg.norm(m, axis=-1, keepdims=True)
+
+
+# ---------------------------------------------------------------------------
+# Secret bounded functionals (64)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SecretFunctionals:
+    """64 HMAC-derived bounded functionals on whitened space. Parameters are secret: no repr."""
+
+    seed_id: str
+    names: tuple[str, ...]
+    groups: tuple[str, ...]
+    _hs_dirs: np.ndarray = field(repr=False)
+    _hs_thr: np.ndarray = field(repr=False)
+    _tanh_dirs: np.ndarray = field(repr=False)
+    _tanh_off: np.ndarray = field(repr=False)
+    _tanh_scale: np.ndarray = field(repr=False)
+    _pair_idx: np.ndarray = field(repr=False)
+    _rbf_centers: np.ndarray = field(repr=False)
+    _rbf_h: np.ndarray = field(repr=False)
+    _parity_dirs: np.ndarray = field(repr=False)
+
+    @classmethod
+    def build(cls, secret: RefereeSecret, z_calib: np.ndarray, case_label: str) -> SecretFunctionals:
+        z = np.asarray(z_calib, dtype=np.float64)
+        m, d = z.shape
+        rng = secret.rng(f"functionals:{case_label}")
+        n_hs, n_tanh, n_pair, n_rbf, n_par = (k for _, k in SECRET_FUNCTIONAL_LAYOUT)
+        hs_dirs = _unit_rows(rng.standard_normal((n_hs, d)))
+        hs_levels = rng.uniform(0.1, 0.9, size=n_hs)
+        proj = z @ hs_dirs.T
+        hs_thr = np.array([np.quantile(proj[:, k], hs_levels[k]) for k in range(n_hs)])
+        tanh_dirs = _unit_rows(rng.standard_normal((n_tanh, d)))
+        tanh_off = rng.uniform(-1.0, 1.0, size=n_tanh)
+        tanh_scale = rng.uniform(0.5, 2.0, size=n_tanh)
+        pair_idx = np.array([rng.choice(n_tanh, size=2, replace=False) for _ in range(n_pair)], dtype=np.int64)
+        rbf_centers = z[rng.choice(m, size=n_rbf, replace=False)].copy()
+        rbf_h = math.sqrt(max(d, 1)) * rng.uniform(0.6, 1.2, size=n_rbf)
+        parity_dirs = _unit_rows(rng.standard_normal((n_par, 3, d)))
+        names: list[str] = []
+        groups: list[str] = []
+        for group, k in SECRET_FUNCTIONAL_LAYOUT:
+            names.extend(f"{group}_{i}" for i in range(k))
+            groups.extend([group] * k)
+        return cls(
+            seed_id=secret.seed_id,
+            names=tuple(names),
+            groups=tuple(groups),
+            _hs_dirs=hs_dirs,
+            _hs_thr=hs_thr,
+            _tanh_dirs=tanh_dirs,
+            _tanh_off=tanh_off,
+            _tanh_scale=tanh_scale,
+            _pair_idx=pair_idx,
+            _rbf_centers=rbf_centers,
+            _rbf_h=rbf_h,
+            _parity_dirs=parity_dirs,
+        )
+
+    def per_draw(self, z: np.ndarray) -> np.ndarray:
+        """(N, 64) bounded per-draw values."""
+        hs = (z @ self._hs_dirs.T > self._hs_thr[None, :]).astype(np.float64)
+        th = np.tanh((z @ self._tanh_dirs.T - self._tanh_off[None, :]) / self._tanh_scale[None, :])
+        pair = th[:, self._pair_idx[:, 0]] * th[:, self._pair_idx[:, 1]]
+        sq = np.sum(z * z, axis=1)[:, None] + np.sum(self._rbf_centers**2, axis=1)[None, :] - 2.0 * z @ self._rbf_centers.T
+        rbf = np.exp(-np.maximum(sq, 0.0) / (2.0 * self._rbf_h[None, :] ** 2))
+        pp = np.einsum("nd,kjd->nkj", z, self._parity_dirs)
+        par = (np.prod(pp, axis=2) > 0.0).astype(np.float64)
+        return np.hstack([hs, th, pair, rbf, par])
+
+    def means(self, z: np.ndarray, w: np.ndarray | None) -> np.ndarray:
+        return _wmean(self.per_draw(z), w)
+
+
+# ---------------------------------------------------------------------------
+# Null CDF table
+# ---------------------------------------------------------------------------
+
+
+def rung_ladder(n_draws: int) -> tuple[int, int, int, int]:
+    """Dyadic `iid@n` ladder `(max(8, N//64), max(16, N//16), max(32, N//4), N)`."""
+    n = int(n_draws)
+    if n < MIN_LADDER_N:
+        raise ValueError(f"N must be >= {MIN_LADDER_N} for the rung ladder, got {n}")
+    return (max(8, n // 64), max(16, n // 16), max(32, n // 4), n)
+
+
+def conformal_threshold(sorted_null: np.ndarray, level: float) -> float:
+    """Smallest order statistic `t` with `P(T_new > t) <= 1 - level` for an exchangeable new draw."""
+    b = len(sorted_null)
+    k = int(math.ceil((b + 1) * level))
+    if k > b:
+        return math.inf
+    return float(sorted_null[k - 1])
+
+
+@dataclass(frozen=True)
+class NullCDFTable:
+    """Empirical null of the five statistics at each rung of the ladder."""
+
+    ladder: tuple[int, ...]
+    alpha: float
+    null_stats: tuple[np.ndarray, ...]  # per rung: (B, N_STATS) column-sorted
+    thresholds: np.ndarray  # (L, N_STATS)
+
+    @property
+    def level(self) -> float:
+        return 1.0 - self.alpha / N_STATS
+
+    def pvalues(self, rung_idx: int, stats: np.ndarray) -> np.ndarray:
+        """Conformal p-values `(1 + #{null >= t}) / (B + 1)` per statistic."""
+        null = self.null_stats[rung_idx]
+        b = null.shape[0]
+        ge = np.array([b - np.searchsorted(null[:, k], stats[k], side="left") for k in range(N_STATS)])
+        return (1.0 + ge) / (b + 1.0)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "ladder": list(self.ladder),
+            "alpha": self.alpha,
+            "level": self.level,
+            "n_null": [int(s.shape[0]) for s in self.null_stats],
+            "thresholds": {
+                str(n): {name: float(self.thresholds[i, k]) for k, name in enumerate(STAT_NAMES)}
+                for i, n in enumerate(self.ladder)
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# Referee
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunVerdict:
+    """Per-run Referee v2 verdict. `functional_means` feed Bias-ESS and are never logged by name."""
+
+    status: Literal["ok", "abstain", "invalid"]
+    n_draws: int
+    stats: dict[str, float]
+    rung_passes: dict[str, bool]
+    n_rung: int
+    n_rel: int
+    rung: str | None
+    reliability: Reliability
+    reason: str | None = None
+    functional_means: np.ndarray | None = field(default=None, repr=False)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "n_draws": self.n_draws,
+            "stats": {k: (None if not math.isfinite(v) else v) for k, v in self.stats.items()},
+            "rung_passes": dict(self.rung_passes),
+            "n_rung": self.n_rung,
+            "n_rel": self.n_rel,
+            "rung": self.rung,
+            "reliability": self.reliability,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class BiasESSReport:
+    """Cross-replicate secret-functional Bias-ESS (split-reference unbiased MSE)."""
+
+    seed_id: str
+    n_replicates: int
+    n_cap: int
+    bias_ess: float  # min over functionals (worst case; the headline)
+    bias_ess_median: float
+    bias_ess_bias_only: float  # min_f var_ref / max(b2_hat, floor): squared-bias-only view
+    worst_group: str
+    group_min: dict[str, float]
+    mse_hat: np.ndarray = field(repr=False)
+    b2_hat: np.ndarray = field(repr=False)
+    var_ref: np.ndarray = field(repr=False)
+    bias_ess_f: np.ndarray = field(repr=False)
+    reliability: Reliability = "ok"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "seed_id": self.seed_id,
+            "n_replicates": self.n_replicates,
+            "n_cap": self.n_cap,
+            "bias_ess": self.bias_ess,
+            "bias_ess_median": self.bias_ess_median,
+            "bias_ess_bias_only": self.bias_ess_bias_only,
+            "worst_group": self.worst_group,
+            "group_min": dict(self.group_min),
+            "reliability": self.reliability,
+        }
+
+
+def split_reference_bias_ess(
+    f_hat: np.ndarray,
+    f_ref_a: np.ndarray,
+    f_ref_b: np.ndarray,
+    var_ref: np.ndarray,
+    n_cap: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(mse_hat, b2_hat, bias_ess_f)` per functional.
+
+    `mse_hat = mean_r (f_r - fA)(f_r - fB)` is unbiased for `E[(f_r - p)^2]` when the reference
+    halves are independent of the runs and of each other (`split_ref_cross_unbiased`).
+    `b2_hat = sum_{r != s} (f_r - fA)(f_s - fB) / (R (R - 1))` is unbiased for the squared bias
+    (`cross_replicate_ustat_eq_sq_bias`); it is NaN for fewer than two replicates.
+    """
+    f = np.asarray(f_hat, dtype=np.float64)
+    if f.ndim != 2:
+        raise ValueError(f"f_hat must be (R, F), got {f.shape}")
+    r = f.shape[0]
+    da = f - np.asarray(f_ref_a, dtype=np.float64)[None, :]
+    db = f - np.asarray(f_ref_b, dtype=np.float64)[None, :]
+    mse_hat = np.mean(da * db, axis=0)
+    if r >= 2:
+        b2_hat = (np.sum(da, axis=0) * np.sum(db, axis=0) - np.sum(da * db, axis=0)) / (r * (r - 1))
+    else:
+        b2_hat = np.full(f.shape[1], math.nan)
+    var = np.asarray(var_ref, dtype=np.float64)
+    var_floor = var / float(n_cap)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bias_ess_f = np.where(var > 0.0, var / np.maximum(mse_hat, var_floor), float(n_cap))
+    return mse_hat, b2_hat, np.minimum(bias_ess_f, float(n_cap))
+
+
+class RefereeV2:
+    """Frozen Referee v2 for one case. Build with `RefereeV2.build`."""
+
+    def __init__(
+        self,
+        *,
+        case_id: str,
+        n_draws: int,
+        transform: WhitenedAsinhTransform,
+        secret_functionals: SecretFunctionals,
+        slice_dirs: np.ndarray,
+        quantile_probs: np.ndarray,
+        ref_slice_quantiles: np.ndarray,
+        ref_mean_z: np.ndarray,
+        ref_corr: np.ndarray,
+        rff_omega: np.ndarray,
+        rff_phase: np.ndarray,
+        ref_rff_mean: np.ndarray,
+        component_log_joint: ComponentLogJoint | None,
+        domain_indicators: DomainIndicators | None,
+        radial_thresholds: np.ndarray,
+        linear_scale: np.ndarray,
+        linear_whitener: np.ndarray,
+        linear_radial_thresholds: np.ndarray,
+        ref_domain_mean: np.ndarray,
+        ref_domain_sd: np.ndarray,
+        domain_names: tuple[str, ...],
+        f_ref_a: np.ndarray,
+        f_ref_b: np.ndarray,
+        f_var_ref: np.ndarray,
+        alpha: float,
+    ) -> None:
+        self.case_id = case_id
+        self.n_draws = int(n_draws)
+        self.ladder = rung_ladder(n_draws)
+        self.transform = transform
+        self.functionals = secret_functionals
+        self._slice_dirs = slice_dirs
+        self._probs = quantile_probs
+        self._ref_q = ref_slice_quantiles
+        self._ref_mean_z = ref_mean_z
+        self._ref_corr = ref_corr
+        self._omega = rff_omega
+        self._phase = rff_phase
+        self._ref_rff = ref_rff_mean
+        self._component_log_joint = component_log_joint
+        self._domain_indicators = domain_indicators
+        self._radial_thr = radial_thresholds
+        self._lin_scale = linear_scale
+        self._lin_whitener = linear_whitener
+        self._lin_radial_thr = linear_radial_thresholds
+        self._ref_dom_mean = ref_domain_mean
+        self._ref_dom_sd = ref_domain_sd
+        self.domain_names = domain_names
+        self._f_ref_a = f_ref_a
+        self._f_ref_b = f_ref_b
+        self._f_var_ref = f_var_ref
+        self.alpha = float(alpha)
+        self.null: NullCDFTable | None = None
+
+    @property
+    def seed_id(self) -> str:
+        return self.functionals.seed_id
+
+    # ---- construction -----------------------------------------------------
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        case_id: str,
+        n_draws: int,
+        ref_calib: np.ndarray,
+        ref_eval: np.ndarray,
+        null_sampler: NullSampler,
+        secret: RefereeSecret,
+        component_log_joint: ComponentLogJoint | None = None,
+        domain_indicators: DomainIndicators | None = None,
+        domain_names: Sequence[str] = (),
+        n_null: int | Sequence[int] = 400,
+        alpha: float = ALPHA,
+        null_seed: int = 0,
+    ) -> RefereeV2:
+        """Freeze the transform on `ref_calib`, summarize `ref_eval`, and calibrate the null.
+
+        `ref_eval` is also split into the two independent Bias-ESS reference halves. It must be
+        independent of `ref_calib` and of every scored run.
+        """
+        calib = np.asarray(ref_calib, dtype=np.float64)
+        ev = np.asarray(ref_eval, dtype=np.float64)
+        if calib.ndim != 2 or ev.ndim != 2 or calib.shape[1] != ev.shape[1]:
+            raise ValueError(f"ref_calib {calib.shape} and ref_eval {ev.shape} must be (M, D) with equal D")
+        if ev.shape[0] < 64:
+            raise ValueError("ref_eval needs at least 64 draws")
+        transform = WhitenedAsinhTransform.fit(calib)
+        d = transform.dim
+        z_calib = transform.transform(calib)
+        z_eval = transform.transform(ev)
+
+        functionals = SecretFunctionals.build(secret, z_calib, case_id)
+        srng = secret.rng(f"slices:{case_id}")
+        slice_dirs = _unit_rows(srng.standard_normal((N_SLICE_DIRECTIONS, d))).T  # (D, K)
+        probs = (np.arange(N_QUANTILE_GRID) + 0.5) / N_QUANTILE_GRID
+        ref_q = _quantiles_on_grid(z_eval @ slice_dirs, None, probs)
+
+        # Frozen multi-bandwidth RFF features (bandwidth from ref_calib only)
+        sub = z_calib[: min(len(z_calib), 1000)]
+        sq = np.sum(sub * sub, axis=1)
+        d2 = np.maximum(sq[:, None] + sq[None, :] - 2.0 * sub @ sub.T, 0.0)
+        med = float(np.sqrt(np.median(d2[np.triu_indices(len(sub), k=1)])))
+        med = med if med > 0.0 and math.isfinite(med) else 1.0
+        rrng = secret.rng(f"rff:{case_id}")
+        per = N_RFF_FEATURES // len(RFF_BANDWIDTH_MULTIPLIERS)
+        omegas = [rrng.standard_normal((d, per)) / (mult * med) for mult in RFF_BANDWIDTH_MULTIPLIERS]
+        omega = np.hstack(omegas)
+        phase = rrng.uniform(0.0, 2.0 * math.pi, size=omega.shape[1])
+        ref_rff = _wmean(np.sqrt(2.0 / omega.shape[1]) * np.cos(z_eval @ omega + phase[None, :]), None)
+
+        radial = np.sqrt(np.sum(z_calib * z_calib, axis=1))
+        radial_thr = np.quantile(radial, [0.05, 0.5, 0.95])
+        # Robust linear whitening (median, MAD scale, normal-score correlation) for Mahalanobis-type
+        # radii: exact for Gaussians and finite for infinite-variance targets.
+        lin_scale = transform.asinh.scales.copy()
+        y_calib = (calib - transform.asinh.medians[None, :]) / lin_scale[None, :]
+        r_ns = np.atleast_2d(_weighted_corr(_normal_scores(y_calib, None), None))
+        ev_r, evec_r = np.linalg.eigh(0.5 * (r_ns + r_ns.T))
+        lin_whitener = (evec_r / np.sqrt(np.maximum(ev_r, 1e-6))[None, :]) @ evec_r.T
+        lin_radial = np.linalg.norm(y_calib @ lin_whitener, axis=1)
+        lin_thr = np.quantile(lin_radial, [0.05, 0.5, 0.95])
+
+        names = [f"radial_le_q{q:02d}" for q in (5, 50)] + ["radial_gt_q95"]
+        names += [f"linear_radial_le_q{q:02d}" for q in (5, 50)] + ["linear_radial_gt_q95"]
+        if component_log_joint is not None:
+            k = np.asarray(component_log_joint(ev[:2])).shape[1]
+            names += [f"responsibility_{j}" for j in range(k)]
+        if domain_indicators is not None:
+            k = np.asarray(domain_indicators(ev[:2])).shape[1]
+            dn = list(domain_names) if domain_names else [f"domain_{j}" for j in range(k)]
+            if len(dn) != k:
+                raise ValueError(f"domain_names has {len(dn)} entries, indicators return {k}")
+            names += dn
+
+        ref = cls(
+            case_id=case_id,
+            n_draws=n_draws,
+            transform=transform,
+            secret_functionals=functionals,
+            slice_dirs=slice_dirs,
+            quantile_probs=probs,
+            ref_slice_quantiles=ref_q,
+            ref_mean_z=z_eval.mean(axis=0),
+            ref_corr=_weighted_corr(_normal_scores(z_eval, None), None),
+            rff_omega=omega,
+            rff_phase=phase,
+            ref_rff_mean=ref_rff,
+            component_log_joint=component_log_joint,
+            domain_indicators=domain_indicators,
+            radial_thresholds=radial_thr,
+            linear_scale=lin_scale,
+            linear_whitener=lin_whitener,
+            linear_radial_thresholds=lin_thr,
+            ref_domain_mean=np.zeros(0),
+            ref_domain_sd=np.ones(0),
+            domain_names=tuple(names),
+            f_ref_a=np.zeros(0),
+            f_ref_b=np.zeros(0),
+            f_var_ref=np.zeros(0),
+            alpha=alpha,
+        )
+        dom_eval = ref._domain_per_draw(ev, z_eval)
+        ref._ref_dom_mean = dom_eval.mean(axis=0)
+        sd = dom_eval.std(axis=0, ddof=1)
+        ref._ref_dom_sd = np.where(sd > 1e-12, sd, 1.0)
+
+        f_eval = functionals.per_draw(z_eval)
+        half = f_eval.shape[0] // 2
+        ref._f_ref_a = f_eval[:half].mean(axis=0)
+        ref._f_ref_b = f_eval[half : 2 * half].mean(axis=0)
+        ref._f_var_ref = np.var(f_eval[: 2 * half], axis=0, ddof=1)
+
+        ref.null = ref.calibrate_null(null_sampler, n_null=n_null, seed=null_seed)
+        return ref
+
+    def calibrate_null(self, sampler: NullSampler, *, n_null: int | Sequence[int] = 400, seed: int = 0) -> NullCDFTable:
+        """Empirical null of all statistics for `iid@n` at each ladder rung."""
+        counts = [int(n_null)] * len(self.ladder) if isinstance(n_null, (int, np.integer)) else [int(b) for b in n_null]
+        if len(counts) != len(self.ladder) or min(counts) < 20:
+            raise ValueError(f"n_null must be an int or {len(self.ladder)} ints, each >= 20")
+        rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0x5EF2]))
+        level = 1.0 - self.alpha / N_STATS
+        tables: list[np.ndarray] = []
+        thr = np.empty((len(self.ladder), N_STATS))
+        for i, (n, b) in enumerate(zip(self.ladder, counts)):
+            stats = np.empty((b, N_STATS))
+            for rep in range(b):
+                x = np.asarray(sampler(rng, n), dtype=np.float64)
+                stats[rep] = self._stats(x, None)[0]
+            stats = np.sort(stats, axis=0)
+            tables.append(stats)
+            thr[i] = [conformal_threshold(stats[:, k], level) for k in range(N_STATS)]
+        return NullCDFTable(ladder=tuple(self.ladder), alpha=self.alpha, null_stats=tuple(tables), thresholds=thr)
+
+    # ---- statistics -------------------------------------------------------
+
+    def _domain_per_draw(self, x: np.ndarray, z: np.ndarray) -> np.ndarray:
+        r = np.sqrt(np.sum(z * z, axis=1))
+        y = (x - self.transform.asinh.medians[None, :]) / self._lin_scale[None, :]
+        r_lin = np.linalg.norm(y @ self._lin_whitener, axis=1)
+        cols = [
+            (r <= self._radial_thr[0]).astype(np.float64),
+            (r <= self._radial_thr[1]).astype(np.float64),
+            (r > self._radial_thr[2]).astype(np.float64),
+            (r_lin <= self._lin_radial_thr[0]).astype(np.float64),
+            (r_lin <= self._lin_radial_thr[1]).astype(np.float64),
+            (r_lin > self._lin_radial_thr[2]).astype(np.float64),
+        ]
+        parts = [np.column_stack(cols)]
+        if self._component_log_joint is not None:
+            lj = np.asarray(self._component_log_joint(x), dtype=np.float64)
+            parts.append(np.exp(lj - logsumexp(lj, axis=1, keepdims=True)))
+        if self._domain_indicators is not None:
+            parts.append(np.asarray(self._domain_indicators(x), dtype=np.float64))
+        return np.hstack(parts)
+
+    def _stats(self, x: np.ndarray, w: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+        """Return `(stats (5,), z)` for draws `x` with optional normalized weights."""
+        z = self.transform.transform(x)
+        d = z.shape[1]
+        t1 = float(np.linalg.norm(_wmean(z, w) - self._ref_mean_z))
+        if d >= 2:
+            c = _weighted_corr(_normal_scores(z, w), w)
+            iu = np.triu_indices(d, k=1)
+            t2 = float(np.sqrt(np.mean((c[iu] - self._ref_corr[iu]) ** 2)))
+        else:
+            t2 = 0.0
+        q = _quantiles_on_grid(z @ self._slice_dirs, w, self._probs)
+        t3 = float(np.max(np.mean(np.abs(q - self._ref_q), axis=0)))
+        phi = np.sqrt(2.0 / self._omega.shape[1]) * np.cos(z @ self._omega + self._phase[None, :])
+        t4 = float(np.sum((_wmean(phi, w) - self._ref_rff) ** 2))
+        dom = _wmean(self._domain_per_draw(x, z), w)
+        t5 = float(np.max(np.abs(dom - self._ref_dom_mean) / self._ref_dom_sd))
+        return np.array([t1, t2, t3, t4, t5]), z
+
+    # ---- scoring ----------------------------------------------------------
+
+    def evaluate_run(
+        self,
+        draws: np.ndarray | None,
+        log_weights: np.ndarray | None = None,
+        *,
+        abstain: bool = False,
+        abstain_reason: str | None = None,
+    ) -> RunVerdict:
+        """Score one run. `draws` may be `(N, D)` or chain-major `(C, N, D)`."""
+        assert self.null is not None, "null table not calibrated"
+        empty_stats = {k: math.nan for k in STAT_NAMES}
+        no_pass = {name: False for name in RUNG_NAMES}
+        if abstain:
+            return RunVerdict("abstain", 0, empty_stats, no_pass, 0, 0, None, "abstain", abstain_reason)
+        try:
+            if draws is None:
+                raise ValueError(abstain_reason or "run returned no draws")
+            x = np.asarray(draws, dtype=np.float64)
+            if x.ndim == 3:
+                x = x.reshape(-1, x.shape[-1])
+            if x.ndim != 2 or x.shape[1] != self.transform.dim:
+                raise ValueError(f"draws must be (N, {self.transform.dim}) or (C, N, {self.transform.dim}), got {x.shape}")
+            n_run = x.shape[0]
+            if n_run < 2:
+                raise ValueError("need at least 2 draws")
+            if n_run > self.n_draws:
+                raise ValueError(f"run returned {n_run} draws, over the N={self.n_draws} cap")
+            if not np.all(np.isfinite(x)):
+                raise ValueError("draws contain non-finite values")
+            w = normalize_log_weights(log_weights, n_run)
+            stats, z = self._stats(x, w)
+            f_means = self.functionals.means(z, w)
+        except (ValueError, FloatingPointError) as exc:
+            return RunVerdict("invalid", 0, empty_stats, no_pass, 0, 0, None, "silent_fail", str(exc))
+
+        passes: dict[str, bool] = {}
+        n_rung = 0
+        rung: str | None = None
+        still = True
+        for i, (n, name) in enumerate(zip(self.ladder, RUNG_NAMES)):
+            ok = still and bool(np.all(stats <= self.null.thresholds[i]))
+            passes[name] = ok
+            if ok:
+                n_rung, rung = n, name
+            still = ok
+        n_rel = min(n_rung, n_run, self.n_draws)
+        reliability: Reliability = "ok" if n_rung > 0 else "silent_fail"
+        return RunVerdict(
+            "ok",
+            n_run,
+            {k: float(v) for k, v in zip(STAT_NAMES, stats)},
+            passes,
+            n_rung,
+            n_rel,
+            rung,
+            reliability,
+            None,
+            f_means,
+        )
+
+    def bias_ess(self, verdicts: Sequence[RunVerdict]) -> BiasESSReport:
+        """Cross-replicate Bias-ESS over the 64 secret functionals.
+
+        Any abstained replicate makes the set `abstain`; any invalid replicate or a worst-case
+        Bias-ESS at or below `BIAS_ESS_SILENT_FLOOR` makes it `silent_fail`.
+        """
+        if not verdicts:
+            raise ValueError("need at least one replicate")
+        groups = self.functionals.groups
+        zeros = np.zeros(N_SECRET_FUNCTIONALS)
+        if any(v.status == "invalid" for v in verdicts):
+            return BiasESSReport(self.seed_id, len(verdicts), self.n_draws, 0.0, 0.0, 0.0, "invalid", {}, zeros, zeros, self._f_var_ref, zeros, "silent_fail")
+        if any(v.status == "abstain" for v in verdicts):
+            return BiasESSReport(self.seed_id, len(verdicts), self.n_draws, 0.0, 0.0, 0.0, "abstain", {}, zeros, zeros, self._f_var_ref, zeros, "abstain")
+        f_hat = np.vstack([v.functional_means for v in verdicts])  # type: ignore[list-item]
+        mse_hat, b2_hat, ess_f = split_reference_bias_ess(f_hat, self._f_ref_a, self._f_ref_b, self._f_var_ref, self.n_draws)
+        group_min = {g: float(np.min(ess_f[[i for i, gg in enumerate(groups) if gg == g]])) for g, _ in SECRET_FUNCTIONAL_LAYOUT}
+        worst = min(group_min, key=lambda g: group_min[g])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            floor = self._f_var_ref / float(self.n_draws)
+            b_only = np.where(
+                np.isfinite(b2_hat) & (self._f_var_ref > 0.0),
+                self._f_var_ref / np.maximum(np.nan_to_num(b2_hat, nan=0.0), floor),
+                float(self.n_draws),
+            )
+        bias_ess = float(np.min(ess_f))
+        per_run_fail = any(v.reliability != "ok" for v in verdicts)
+        reliability: Reliability = "silent_fail" if (per_run_fail or bias_ess <= BIAS_ESS_SILENT_FLOOR) else "ok"
+        return BiasESSReport(
+            seed_id=self.seed_id,
+            n_replicates=len(verdicts),
+            n_cap=self.n_draws,
+            bias_ess=bias_ess,
+            bias_ess_median=float(np.median(ess_f)),
+            bias_ess_bias_only=float(np.min(np.minimum(b_only, float(self.n_draws)))),
+            worst_group=worst,
+            group_min=group_min,
+            mse_hat=mse_hat,
+            b2_hat=b2_hat,
+            var_ref=self._f_var_ref.copy(),
+            bias_ess_f=ess_f,
+            reliability=reliability,
+        )
+
+    def summary_json(self) -> dict[str, Any]:
+        """Public, secret-free description (no directions, thresholds of functionals or key)."""
+        return {
+            "case_id": self.case_id,
+            "n_draws": self.n_draws,
+            "seed_id": self.seed_id,
+            "stats": list(STAT_NAMES),
+            "domain_functionals": list(self.domain_names),
+            "n_secret_functionals": N_SECRET_FUNCTIONALS,
+            "null": None if self.null is None else self.null.to_json(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Null samplers
+# ---------------------------------------------------------------------------
+
+
+def block_bootstrap_sampler(pool: np.ndarray, *, block_len: int | None = None) -> NullSampler:
+    """Moving-block bootstrap from a chain-ordered pool `(T, D)` or `(C, T, D)`.
+
+    Blocks never straddle chains. Use for references without an exact sampler.
+    """
+    arr = np.asarray(pool, dtype=np.float64)
+    if arr.ndim == 2:
+        arr = arr[None, :, :]
+    if arr.ndim != 3:
+        raise ValueError(f"pool must be (T, D) or (C, T, D), got {arr.shape}")
+    c, t, _ = arr.shape
+    bl = int(block_len) if block_len is not None else max(1, int(round(t ** (1.0 / 3.0))))
+    if bl > t:
+        raise ValueError(f"block_len {bl} exceeds chain length {t}")
+
+    def _sample(rng: np.random.Generator, n: int) -> np.ndarray:
+        n_blocks = -(-n // bl)
+        chains = rng.integers(0, c, size=n_blocks)
+        starts = rng.integers(0, t - bl + 1, size=n_blocks)
+        idx = starts[:, None] + np.arange(bl)[None, :]
+        out = arr[chains[:, None], idx].reshape(-1, arr.shape[2])
+        return out[:n]
+
+    return _sample
+
+
+# ---------------------------------------------------------------------------
+# Reliability ranking & Kaplan-Meier RMST
+# ---------------------------------------------------------------------------
+
+
+def aggregate_reliability(labels: Sequence[str]) -> Reliability:
+    """Worst label over replicates: silent_fail > abstain > ok."""
+    if not labels:
+        return "silent_fail"
+    worst = max(labels, key=lambda s: RELIABILITY_ORDER[s])
+    return worst  # type: ignore[return-value]
+
+
+def kaplan_meier_rmst(times: Sequence[float], events: Sequence[bool], tau: float) -> float:
+    """Restricted mean survival time `int_0^tau S(t) dt` of time-to-`n*` with right censoring.
+
+    `events[i]` is True when run `i` reached the target rung at `times[i]`, and False when it
+    was censored there (budget exhausted, abstained or failed). Lower RMST is faster.
+    """
+    t = np.asarray(times, dtype=np.float64)
+    e = np.asarray(events, dtype=bool)
+    if t.shape != e.shape or t.ndim != 1 or len(t) == 0:
+        raise ValueError("times and events must be equal-length non-empty 1D sequences")
+    if not (tau > 0 and math.isfinite(tau)):
+        raise ValueError("tau must be positive finite")
+    t = np.where(np.isfinite(t), t, math.inf)
+    order = np.lexsort((~e, t))  # events before censorings at tied times
+    t, e = t[order], e[order]
+    at_risk = len(t)
+    surv = 1.0
+    area = 0.0
+    prev = 0.0
+    i = 0
+    while i < len(t) and t[i] < tau:
+        ti = t[i]
+        d = 0
+        c = 0
+        while i < len(t) and t[i] == ti:
+            d += int(e[i])
+            c += int(not e[i])
+            i += 1
+        area += surv * (ti - prev)
+        prev = ti
+        if at_risk > 0 and d > 0:
+            surv *= 1.0 - d / at_risk
+        at_risk -= d + c
+    area += surv * (tau - prev)
+    return float(area)
+
+
+@dataclass(frozen=True)
+class MethodStanding:
+    method_id: str
+    reliability: Reliability
+    bias_ess: float
+    rmst: float
+
+
+def rank_methods(standings: Sequence[MethodStanding]) -> list[MethodStanding]:
+    """Strict order: reliability (ok > abstain > silent_fail), then lower RMST, then higher Bias-ESS."""
+    return sorted(standings, key=lambda s: (RELIABILITY_ORDER[s.reliability], s.rmst, -s.bias_ess, s.method_id))
+
+
+# ---------------------------------------------------------------------------
+# Adapters for the analytic targets
+# ---------------------------------------------------------------------------
+
+
+def gaussian_mixture_log_joint(centers: np.ndarray, log_weights: np.ndarray, cov: np.ndarray) -> ComponentLogJoint:
+    """`log pi_j + log N(x; mu_j, Sigma)` for a shared-covariance Gaussian mixture."""
+    mu = np.asarray(centers, dtype=np.float64)
+    lw = np.asarray(log_weights, dtype=np.float64)
+    prec = np.linalg.inv(np.asarray(cov, dtype=np.float64))
+    _, logdet = np.linalg.slogdet(cov)
+    d = mu.shape[1]
+    norm = -0.5 * (d * math.log(2.0 * math.pi) + logdet)
+
+    def _f(x: np.ndarray) -> np.ndarray:
+        diff = np.asarray(x, dtype=np.float64)[:, None, :] - mu[None, :, :]
+        q = np.einsum("nki,ij,nkj->nk", diff, prec, diff)
+        return lw[None, :] + norm - 0.5 * q
+
+    return _f
+
+
+def student_t_mixture_log_joint(centers: np.ndarray, log_weights: np.ndarray, scale: float, nu: float) -> ComponentLogJoint:
+    """`log pi_j + log t_nu(x; mu_j, scale^2 I)` for an isotropic multivariate-t mixture."""
+    from scipy.special import gammaln
+
+    mu = np.asarray(centers, dtype=np.float64)
+    lw = np.asarray(log_weights, dtype=np.float64)
+    d = mu.shape[1]
+    norm = float(gammaln(0.5 * (nu + d)) - gammaln(0.5 * nu)) - 0.5 * d * math.log(nu * math.pi * scale * scale)
+
+    def _f(x: np.ndarray) -> np.ndarray:
+        diff = np.asarray(x, dtype=np.float64)[:, None, :] - mu[None, :, :]
+        q = np.sum(diff * diff, axis=2) / (scale * scale)
+        return lw[None, :] + norm - 0.5 * (nu + d) * np.log1p(q / nu)
+
+    return _f
+
+
+def funnel_neck_indicators(v_thresholds: Sequence[float] = (-4.5, -3.0, -1.5)) -> tuple[DomainIndicators, tuple[str, ...]]:
+    """Funnel-neck masses `1{v < c}` on coordinate 0."""
+    thr = np.asarray(v_thresholds, dtype=np.float64)
+
+    def _f(x: np.ndarray) -> np.ndarray:
+        return (np.asarray(x)[:, :1] < thr[None, :]).astype(np.float64)
+
+    return _f, tuple(f"funnel_neck_v_lt_{c:g}" for c in thr)
+
+
+def target_domain_spec(target: Any) -> tuple[ComponentLogJoint | None, DomainIndicators | None, tuple[str, ...]]:
+    """Mixture responsibilities and geometry indicators for the built-in analytic targets."""
+    name = type(target).__name__
+    if name == "ExactBimodalTarget":
+        return gaussian_mixture_log_joint(target.centers, np.log([0.5, 0.5]), target.cov), None, ()
+    if name == "ExactMultimodal4DTarget":
+        return gaussian_mixture_log_joint(target.centers, target.log_weights, target.var * np.eye(target.dim)), None, ()
+    if name == "StudentTMixture10DTarget":
+        return student_t_mixture_log_joint(target.centers, target.log_weights, target.scale, target.nu), None, ()
+    if name == "ExactFunnel10DTarget":
+        fn, names = funnel_neck_indicators()
+        return None, fn, names
+    return None, None, ()
+
+
+def build_exact_referee(
+    case_id: str,
+    target: Any,
+    n_draws: int,
+    secret: RefereeSecret,
+    *,
+    seed: int = 0,
+    ref_calib_n: int | None = None,
+    ref_eval_n: int | None = None,
+    n_null: int | Sequence[int] = 400,
+    alpha: float = ALPHA,
+) -> RefereeV2:
+    """Referee for a target with `sample_exact(rng, n)`; nulls use fresh exact draws."""
+    d = int(getattr(target, "dim"))
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0xC0DE]))
+    m_cal = int(ref_calib_n or max(4000, 20 * d))
+    m_eval = int(ref_eval_n or max(8000, 4 * int(n_draws)))
+    ref_calib = target.sample_exact(rng, m_cal)
+    ref_eval = target.sample_exact(rng, m_eval)
+    comp, dom, names = target_domain_spec(target)
+    return RefereeV2.build(
+        case_id=case_id,
+        n_draws=n_draws,
+        ref_calib=ref_calib,
+        ref_eval=ref_eval,
+        null_sampler=lambda r, n: target.sample_exact(r, n),
+        secret=secret,
+        component_log_joint=comp,
+        domain_indicators=dom,
+        domain_names=names,
+        n_null=n_null,
+        alpha=alpha,
+        null_seed=seed + 1,
+    )
+
+
+def build_frontier_referee(case: Any, n_draws: int, secret: RefereeSecret, **kwargs: Any) -> RefereeV2:
+    """Referee v2 for one canonical Frontier `PanelCase` (exact-truth targets only)."""
+    target = case.target
+    if not hasattr(target, "sample_exact"):
+        raise ValueError(f"{case.case_id}: Referee v2 exact nulls need target.sample_exact")
+    return build_exact_referee(case.case_id, target, n_draws, secret, **kwargs)
+
+
+def evaluate_replicates(
+    referee: RefereeV2,
+    runs: Sequence[tuple[np.ndarray | None, np.ndarray | None] | Mapping[str, Any]],
+) -> tuple[list[RunVerdict], BiasESSReport]:
+    """Score replicate runs and their Bias-ESS. A mapping may carry `abstain`/`abstain_reason`."""
+    verdicts: list[RunVerdict] = []
+    for run in runs:
+        if isinstance(run, Mapping):
+            verdicts.append(
+                referee.evaluate_run(
+                    run.get("draws"),
+                    run.get("log_weights"),
+                    abstain=bool(run.get("abstain", False)),
+                    abstain_reason=run.get("abstain_reason"),
+                )
+            )
+        else:
+            draws, lw = run
+            verdicts.append(referee.evaluate_run(draws, lw))
+    return verdicts, referee.bias_ess(verdicts)
+
+
+__all__ = [
+    "ALPHA",
+    "BIAS_ESS_SILENT_FLOOR",
+    "N_SECRET_FUNCTIONALS",
+    "RUNG_NAMES",
+    "SECRET_FUNCTIONAL_LAYOUT",
+    "STAT_NAMES",
+    "BiasESSReport",
+    "MethodStanding",
+    "NullCDFTable",
+    "RefereeSecret",
+    "RefereeV2",
+    "RunVerdict",
+    "SecretFunctionals",
+    "WhitenedAsinhTransform",
+    "aggregate_reliability",
+    "block_bootstrap_sampler",
+    "build_exact_referee",
+    "build_frontier_referee",
+    "conformal_threshold",
+    "evaluate_replicates",
+    "funnel_neck_indicators",
+    "gaussian_mixture_log_joint",
+    "kaplan_meier_rmst",
+    "normalize_log_weights",
+    "rank_methods",
+    "rung_ladder",
+    "split_reference_bias_ess",
+    "student_t_mixture_log_joint",
+    "target_domain_spec",
+]

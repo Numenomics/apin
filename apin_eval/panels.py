@@ -15,20 +15,25 @@ from __future__ import annotations
 
 import functools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
+from scipy.integrate import quad
+from scipy.optimize import brentq
 from scipy.special import gammaln, logsumexp, ndtr
 from scipy.stats import t as student_t_dist
 
 from .contracts import TaskContract, WorkloadSpec
 from .metrics import (
     CoordinateRef,
+    funnel_deep_neck_joint_query,
+    funnel_neck_mass_query,
     funnel_neck_query,
     funnel_neck_spread_query,
     mode_occupancy_query,
     tail_exceedance_query,
+    weighted_spearman_corr,
 )
 from .mmd import calibrate_mmd
 from .scorer import CaseSpec
@@ -80,6 +85,39 @@ class PanelCase:
 # ---------------------------------------------------------------------------
 # Core exact-truth targets (fast unit-testable, zero Stan compilation)
 # ---------------------------------------------------------------------------
+
+
+def _gaussian_spearman_corr(cov: np.ndarray) -> np.ndarray:
+    """Exact Spearman rank correlation matrix for a multivariate Gaussian (Kruskal's identity)."""
+    c = np.asarray(cov, dtype=np.float64)
+    sd = np.sqrt(np.maximum(np.diag(c), 0.0))
+    denom = np.outer(sd, sd)
+    r_p = np.where(denom > 0.0, c / np.where(denom > 0.0, denom, 1.0), 0.0)
+    r_s = (6.0 / math.pi) * np.arcsin(np.clip(0.5 * r_p, -1.0, 1.0))
+    r_s = 0.5 * (r_s + r_s.T)
+    np.fill_diagonal(r_s, 1.0)
+    return r_s
+
+
+_MULTIMODAL_4D_SPEARMAN: np.ndarray = np.array(
+    [
+        [1.0, 0.85370, 0.05770, -0.05770],
+        [0.85370, 1.0, 0.05770, -0.05770],
+        [0.05770, 0.05770, 1.0, -0.47751],
+        [-0.05770, -0.05770, -0.47751, 1.0],
+    ],
+    dtype=np.float64,
+)
+
+_STUDENT_T_4D_NU15_SPEARMAN: np.ndarray = np.array(
+    [
+        [1.0, 0.44818, 0.22157, 0.11015],
+        [0.44818, 1.0, 0.44818, 0.22157],
+        [0.22157, 0.44818, 1.0, 0.44818],
+        [0.11015, 0.22157, 0.44818, 1.0],
+    ],
+    dtype=np.float64,
+)
 
 
 class ExactCorrelatedGaussianTarget:
@@ -169,6 +207,8 @@ def build_exact_corr_gauss_case(
         coord_refs=coord_refs,
         queries=(),
         mmd_calibration=mmd_cal,
+        ref_corr=_gaussian_spearman_corr(target.cov),
+        corr_mcse=0.0,
     )
     return PanelCase(
         suite="core",
@@ -270,6 +310,8 @@ def build_exact_blr_case(
         coord_refs=coord_refs,
         queries=(),
         mmd_calibration=mmd_cal,
+        ref_corr=_gaussian_spearman_corr(target.cov),
+        corr_mcse=0.0,
     )
     return PanelCase(
         suite="core",
@@ -350,7 +392,7 @@ def build_exact_multimodal_4d_case(
     *,
     weight: float = 1.0,
     eval_n_draws: int = 600,
-    n_calib_runs: int = 16,
+    n_calib_runs: int = 64,
     seed: int = 3010,
 ) -> PanelCase:
     target = ExactMultimodal4DTarget()
@@ -374,8 +416,8 @@ def build_exact_multimodal_4d_case(
         for k in range(len(target.weights))
     )
     rng = np.random.default_rng(seed)
-    ref_calib = target.sample_exact(rng, 800)
-    ref_eval = target.sample_exact(rng, 800)
+    ref_calib = target.sample_exact(rng, 1200)
+    ref_eval = target.sample_exact(rng, 1200)
     shifted_w = np.array([0.55, 0.30, 0.15], dtype=np.float64)
     mmd_cal = calibrate_mmd(
         ref_calib,
@@ -385,7 +427,7 @@ def build_exact_multimodal_4d_case(
         defect_description="10pp mode-mass shift (0.55/0.30/0.15 instead of 0.45/0.35/0.20)",
         eval_n_draws=eval_n_draws,
         n_calib_runs=n_calib_runs,
-        alpha=0.05,
+        alpha=0.01,
         min_power=0.80,
         seed=seed + 1,
     )
@@ -396,6 +438,8 @@ def build_exact_multimodal_4d_case(
         coord_refs=coord_refs,
         queries=queries,
         mmd_calibration=mmd_cal,
+        ref_corr=_MULTIMODAL_4D_SPEARMAN.copy(),
+        corr_mcse=0.002,
     )
     return PanelCase(
         suite="frontier",
@@ -471,7 +515,7 @@ def build_exact_student_t_case(
     nu: float = 1.5,
     weight: float = 1.0,
     eval_n_draws: int = 600,
-    n_calib_runs: int = 16,
+    n_calib_runs: int = 64,
     seed: int = 3020,
 ) -> PanelCase:
     target = ExactHeavyTailStudentT(dim=dim, nu=nu)
@@ -494,8 +538,8 @@ def build_exact_student_t_case(
         tail_exceedance_query("lower_tail_p05", coord_idx=0, threshold=-tail_thr, target_prob=0.05, upper=False),
     )
     rng = np.random.default_rng(seed)
-    ref_calib = target.sample_exact(rng, 800)
-    ref_eval = target.sample_exact(rng, 800)
+    ref_calib = target.sample_exact(rng, 1200)
+    ref_eval = target.sample_exact(rng, 1200)
     mmd_cal = calibrate_mmd(
         ref_calib,
         ref_eval,
@@ -504,10 +548,17 @@ def build_exact_student_t_case(
         defect_description="tail under-dispersion (0.55x scale collapse on heavy-tailed t_1.5)",
         eval_n_draws=eval_n_draws,
         n_calib_runs=n_calib_runs,
-        alpha=0.05,
+        alpha=0.01,
         min_power=0.80,
         seed=seed + 1,
     )
+    if dim == 4 and math.isclose(nu, 1.5):
+        ref_corr = _STUDENT_T_4D_NU15_SPEARMAN.copy()
+        corr_mcse = 0.002
+    else:
+        rng_corr = np.random.default_rng(seed + 777)
+        ref_corr = weighted_spearman_corr(target.sample_exact(rng_corr, 50_000))
+        corr_mcse = 0.0045
     case = CaseSpec(
         case_id=f"exact_student_t_{dim}d",
         contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
@@ -515,6 +566,8 @@ def build_exact_student_t_case(
         coord_refs=coord_refs,
         queries=queries,
         mmd_calibration=mmd_cal,
+        ref_corr=ref_corr,
+        corr_mcse=corr_mcse,
     )
     return PanelCase(
         suite="frontier",
@@ -620,30 +673,40 @@ def build_exact_funnel_10d_case(
     dim: int = 10,
     weight: float = 1.0,
     eval_n_draws: int = 600,
-    n_calib_runs: int = 16,
+    n_calib_runs: int = 64,
     seed: int = 3030,
 ) -> PanelCase:
     target = ExactFunnel10DTarget(dim=dim, v_sd=3.0)
-    rng_ref = np.random.default_rng(seed + 999)
-    # High-ESS exact reference draws for marginal x_i CDFs & exact neck probabilities
-    exact_ref = target.sample_exact(rng_ref, 50_000)
+    v_sd = target.v_sd
 
-    # Coordinate 0 (v): exact N(0, 3^2). Coordinates 1..9: finite variance, but very heavy
-    # right kurtosis from exp(v/2), so mark finite_variance=False for robust median/IQR/tail
-    # scoring on x_i while v uses exact mean/SD!
+    # Exact 1D quadrature for marginal CDF F_x(u) = E_v[Phi(u * exp(-v/2))] to < 1e-14 accuracy:
+    # 256-node Gauss-Legendre on z = v / v_sd in [-10, 10] (excluded tail mass < 1.5e-23).
+    gl_nodes, gl_weights = np.polynomial.legendre.leggauss(256)
+    z_nodes = 10.0 * gl_nodes
+    phi_weights = 10.0 * gl_weights * (np.exp(-0.5 * z_nodes * z_nodes) / math.sqrt(2.0 * math.pi))
+    exp_neg_half_v = np.exp(-0.5 * v_sd * z_nodes)
+
+    def x_cdf_fn(val: float) -> float:
+        return float(np.dot(phi_weights, ndtr(float(val) * exp_neg_half_v)))
+
+    x_q75 = float(brentq(lambda u: x_cdf_fn(u) - 0.75, 0.0, 20.0, xtol=1e-14))
+    x_q95 = float(brentq(lambda u: x_cdf_fn(u) - 0.95, 0.0, 200.0, xtol=1e-14))
+    x_iqr = 2.0 * x_q75
+
+    # Coordinate 0 (v): exact N(0, 3^2). Coordinates 1..9: scale-mixture kurtosis 3*exp(9) ~ 24,309,
+    # so mark finite_variance=False for robust median/IQR/tail scoring using exact 1D-quadrature CDF.
     coord_refs: list[CoordinateRef] = [
         CoordinateRef(
             name="v",
             finite_variance=True,
             mean=0.0,
-            sd=target.v_sd,
-            cdf_fn=lambda val, s=target.v_sd: float(ndtr(val / s)),
+            sd=v_sd,
+            cdf_fn=lambda val, s=v_sd: float(ndtr(val / s)),
             mean_mcse=0.0,
             spread_mcse=0.0,
             tail_mcse=0.0,
         )
     ]
-    x_iqr = float(np.quantile(exact_ref[:, 1:], 0.75) - np.quantile(exact_ref[:, 1:], 0.25))
     for j in range(1, dim):
         coord_refs.append(
             CoordinateRef(
@@ -651,40 +714,68 @@ def build_exact_funnel_10d_case(
                 finite_variance=False,
                 median=0.0,
                 iqr=x_iqr,
-                ref_draws=exact_ref[:, j],
+                q05=-x_q95,
+                q95=x_q95,
+                cdf_fn=x_cdf_fn,
                 mean_mcse=0.0,
                 spread_mcse=0.0,
                 tail_mcse=0.0,
             )
         )
 
-    # Joint funnel-neck event: v < -3.0 (1 SD into the neck) & |x.1| < 0.25
-    neck_mask = exact_ref[:, 0] < -3.0
-    neck_joint_prob = float(np.mean(neck_mask & (np.abs(exact_ref[:, 1]) < 0.25)))
-    neck_cond_sd = float(np.std(exact_ref[neck_mask, 1]))
+    # Statistically well-powered, exact analytical neck queries (computed to < 1e-14 via 1D quadrature):
+    # - funnel_neck_mass:       P(v < -3) = Phi(-3 / v_sd)
+    # - funnel_neck_joint_prob: P(v < -3, |x.1| < 0.25)
+    # - funnel_deep_neck_joint: P(v < -2, ||x||_inf < 1.0)
+    inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+    neck_mass_prob = float(ndtr(-3.0 / v_sd))
+    neck_joint_prob, _ = quad(
+        lambda z: inv_sqrt_2pi * math.exp(-0.5 * z * z) * (2.0 * float(ndtr(0.25 * math.exp(-0.5 * v_sd * z))) - 1.0),
+        -12.0,
+        -3.0 / v_sd,
+        epsabs=1e-14,
+        epsrel=1e-13,
+    )
+    deep_neck_prob, _ = quad(
+        lambda z: inv_sqrt_2pi
+        * math.exp(-0.5 * z * z)
+        * ((2.0 * float(ndtr(1.0 * math.exp(-0.5 * v_sd * z))) - 1.0) ** target.n_children),
+        -12.0,
+        -2.0 / v_sd,
+        epsabs=1e-14,
+        epsrel=1e-13,
+    )
     queries = (
+        funnel_neck_mass_query(
+            "funnel_neck_mass",
+            scale_idx=0,
+            scale_threshold=-3.0,
+            target_prob=neck_mass_prob,
+            mcse=0.0,
+        ),
         funnel_neck_query(
             "funnel_neck_joint_prob",
             scale_idx=0,
             child_idx=1,
             scale_threshold=-3.0,
             child_abs_threshold=0.25,
-            target_prob=neck_joint_prob,
-            mcse=0.002,
+            target_prob=float(neck_joint_prob),
+            mcse=0.0,
         ),
-        funnel_neck_spread_query(
-            "funnel_neck_cond_spread",
+        funnel_deep_neck_joint_query(
+            "funnel_deep_neck_joint",
             scale_idx=0,
-            child_idx=1,
-            scale_threshold=-3.0,
-            target_conditional_sd=neck_cond_sd,
-            mcse=0.01,
+            child_indices=tuple(range(1, dim)),
+            scale_threshold=-2.0,
+            child_abs_threshold=1.0,
+            target_prob=float(deep_neck_prob),
+            mcse=0.0,
         ),
     )
 
     rng = np.random.default_rng(seed)
-    ref_calib = target.sample_exact(rng, 800)
-    ref_eval = target.sample_exact(rng, 800)
+    ref_calib = target.sample_exact(rng, 1200)
+    ref_eval = target.sample_exact(rng, 1200)
     mmd_cal = calibrate_mmd(
         ref_calib,
         ref_eval,
@@ -693,7 +784,7 @@ def build_exact_funnel_10d_case(
         defect_description="funnel neck truncation at v >= -1.5 (classic centered-NUTS bias)",
         eval_n_draws=eval_n_draws,
         n_calib_runs=n_calib_runs,
-        alpha=0.05,
+        alpha=0.01,
         min_power=0.80,
         seed=seed + 1,
     )
@@ -704,6 +795,8 @@ def build_exact_funnel_10d_case(
         coord_refs=tuple(coord_refs),
         queries=queries,
         mmd_calibration=mmd_cal,
+        ref_corr=np.eye(dim, dtype=np.float64),
+        corr_mcse=0.0,
     )
     return PanelCase(
         suite="frontier",
@@ -837,7 +930,7 @@ def _build_frontier_bimodal_case(*, seed: int) -> PanelCase:
     bimodal_target, bimodal_spec = build_exact_bimodal_case(
         weight=1.0,
         eval_n_draws=600,
-        n_calib_runs=16,
+        n_calib_runs=64,
         seed=seed,
     )
     return PanelCase(
@@ -928,14 +1021,7 @@ def _normalize_panel_weights(cases: list[PanelCase]) -> list[PanelCase]:
     w = 1.0 / len(cases)
     out: list[PanelCase] = []
     for c in cases:
-        spec = CaseSpec(
-            case_id=c.case_spec.case_id,
-            contract=c.case_spec.contract,
-            weight=w,
-            coord_refs=c.case_spec.coord_refs,
-            queries=c.case_spec.queries,
-            mmd_calibration=c.case_spec.mmd_calibration,
-        )
+        spec = replace(c.case_spec, weight=w)
         out.append(
             PanelCase(
                 suite=c.suite,

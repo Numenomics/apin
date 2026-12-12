@@ -9,6 +9,11 @@ Per V3_SPEC Section 4.1:
   this worker is therefore 100% self-contained for the wire protocol.
 - Python submissions may freely import `numpy`, `scipy`, `jax`, `torch`, etc.
 
+Protocol: v1 (`TAG_CMD_APPROXIMATE`, `(draws, log_weights)` reply) and v2
+(`TAG_CMD_APPROXIMATE_V2`: `(C, N, D)` multi-chain draws, honest abstention via
+`raise Abstain(reason)` or `{"abstain": True, "reason": ...}`, and a `diagnostics` JSON blob).
+The codec lives in `harness/v2_ipc.py` (stdlib-only at import time).
+
 Usage:
     python apin_eval/v3_worker.py <fd> <strict:0|1> <dim> <submission_path>
 """
@@ -31,38 +36,43 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from harness import ns, sandbox
+from harness import v2_ipc as ipc
 
-_HDR = struct.Struct("<BI")
-_APPROX_CMD = struct.Struct("<QQdQ")
-_APPROX_HDR = struct.Struct("<III")
+_HDR = ipc.FRAME_HDR
+_APPROX_CMD = ipc.APPROX_CMD
+_APPROX_HDR = ipc.APPROX_HDR
 
-TAG_HANDSHAKE_READY = 2
-TAG_WORKER_CONFINED = 3
-TAG_CMD_QUIT = 5
-TAG_CMD_APPROXIMATE = 6
-TAG_OP_DENSITY = 10
-TAG_OP_GRAD = 11
-TAG_OP_HVP = 12
-TAG_OP_DENSITY_BATCH = 14
-TAG_OP_GRAD_BATCH = 15
-TAG_VAL_DENSITY = 20
-TAG_VAL_GRAD = 21
-TAG_VAL_HVP = 22
-TAG_VAL_DENSITY_BATCH = 24
-TAG_VAL_GRAD_BATCH = 25
-TAG_RESP_ERR = 31
-TAG_RESP_SETUP_ERR = 32
-TAG_RESP_APPROX_BIN = 33
-TAG_ERR_BUDGET = 40
-TAG_ERR_CAP = 41
-TAG_ERR_VALUE = 42
-TAG_ERR_RUNTIME = 43
+TAG_HANDSHAKE_READY = ipc.TAG_HANDSHAKE_READY
+TAG_WORKER_CONFINED = ipc.TAG_WORKER_CONFINED
+TAG_CMD_QUIT = ipc.TAG_CMD_QUIT
+TAG_CMD_APPROXIMATE = ipc.TAG_CMD_APPROXIMATE
+TAG_CMD_APPROXIMATE_V2 = ipc.TAG_CMD_APPROXIMATE_V2
+TAG_OP_DENSITY = ipc.TAG_OP_DENSITY
+TAG_OP_GRAD = ipc.TAG_OP_GRAD
+TAG_OP_HVP = ipc.TAG_OP_HVP
+TAG_OP_DENSITY_BATCH = ipc.TAG_OP_DENSITY_BATCH
+TAG_OP_GRAD_BATCH = ipc.TAG_OP_GRAD_BATCH
+TAG_VAL_DENSITY = ipc.TAG_VAL_DENSITY
+TAG_VAL_GRAD = ipc.TAG_VAL_GRAD
+TAG_VAL_HVP = ipc.TAG_VAL_HVP
+TAG_VAL_DENSITY_BATCH = ipc.TAG_VAL_DENSITY_BATCH
+TAG_VAL_GRAD_BATCH = ipc.TAG_VAL_GRAD_BATCH
+TAG_RESP_ERR = ipc.TAG_RESP_ERR
+TAG_RESP_SETUP_ERR = ipc.TAG_RESP_SETUP_ERR
+TAG_RESP_APPROX_BIN = ipc.TAG_RESP_APPROX_BIN
+TAG_RESP_APPROX_V2_BIN = ipc.TAG_RESP_APPROX_V2_BIN
+TAG_ERR_BUDGET = ipc.TAG_ERR_BUDGET
+TAG_ERR_CAP = ipc.TAG_ERR_CAP
+TAG_ERR_VALUE = ipc.TAG_ERR_VALUE
+TAG_ERR_RUNTIME = ipc.TAG_ERR_RUNTIME
+Abstain = ipc.Abstain
 
 
 class WorkerBudget(NamedTuple):
     max_draws: int
     max_evaluations: int
     max_seconds: float
+    n_chains: int = 1
 
 
 class BrokerOracleError(RuntimeError):
@@ -100,11 +110,9 @@ def _recv_frame(sock: socket.socket) -> tuple[int, bytes]:
     return tag, payload
 
 
-def _decode_approx_cmd(payload: bytes) -> tuple[WorkerBudget, int]:
-    if len(payload) != _APPROX_CMD.size:
-        raise ValueError(f"approximate command must be {_APPROX_CMD.size} bytes, got {len(payload)}")
-    max_draws, max_evals, max_seconds, seed = _APPROX_CMD.unpack(payload)
-    return WorkerBudget(int(max_draws), int(max_evals), float(max_seconds)), int(seed)
+def _decode_approx_cmd(payload: bytes, tag: int = TAG_CMD_APPROXIMATE) -> tuple[WorkerBudget, int]:
+    cmd = ipc.decode_approx_cmd(tag, payload)
+    return WorkerBudget(cmd.max_draws, cmd.max_evaluations, cmd.max_seconds, max(1, cmd.n_chains)), cmd.seed
 
 
 def _encode_approx_result(raw: Any, np: Any) -> bytes:
@@ -299,14 +307,23 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         tag, payload = _recv_frame(sock)
-        if tag != TAG_CMD_APPROXIMATE:
-            raise ValueError(f"expected TAG_CMD_APPROXIMATE, got {tag}")
-        budget, seed = _decode_approx_cmd(payload)
+        if tag not in (TAG_CMD_APPROXIMATE, TAG_CMD_APPROXIMATE_V2):
+            raise ValueError(f"expected TAG_CMD_APPROXIMATE or TAG_CMD_APPROXIMATE_V2, got {tag}")
+        version = 2 if tag == TAG_CMD_APPROXIMATE_V2 else 1
+        budget, seed = _decode_approx_cmd(payload, tag)
         oracle = V3RemoteOracle(sock, dim, np)
         rng = np.random.default_rng(seed)
-        raw_out = approx_fn(oracle, budget, rng)
-        bin_payload = _encode_approx_result(raw_out, np)
-        _send_frame(sock, TAG_RESP_APPROX_BIN, bin_payload)
+        try:
+            raw_out = approx_fn(oracle, budget, rng)
+        except Abstain as ab:
+            if version == 1:
+                raise
+            raw_out = {"abstain": True, "reason": ab.reason, "diagnostics": ab.diagnostics}
+        if version == 1 and isinstance(raw_out, tuple):
+            out_tag, bin_payload = TAG_RESP_APPROX_BIN, _encode_approx_result(raw_out, np)
+        else:
+            out_tag, bin_payload = ipc.encode_submission_output(raw_out, version=version, dim=dim)
+        _send_frame(sock, out_tag, bin_payload)
         try:
             qtag, _ = _recv_frame(sock)
             _ = qtag == TAG_CMD_QUIT

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Sequence
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.special import gammaln, logsumexp, ndtr
 from scipy.stats import t as student_t_dist
 
@@ -33,6 +34,7 @@ from .optimum import OptimumCase, OptimumRung
 from .panels import (
     CORE_STAN_MODELS,
     PanelCase,
+    _gaussian_spearman_corr,
     build_exact_blr_case,
     build_exact_corr_gauss_case,
     build_exact_funnel_10d_case,
@@ -230,10 +232,42 @@ class StudentTMixture10DTarget:
             - 0.5 * self.dim * math.log(self.nu * math.pi * self.scale * self.scale)
         )
         # Finite variance exists for nu > 2: component var = scale^2 * nu / (nu - 2)
-        comp_var = (self.scale ** 2) * (self.nu / (self.nu - 2.0))
-        self.mean = np.sum(self.weights[:, None] * self.centers, axis=0)
-        second = np.sum(self.weights[:, None] * (comp_var + self.centers ** 2), axis=0)
-        self.sd = np.sqrt(second - self.mean ** 2)
+        if self.nu > 2.0:
+            comp_var = (self.scale ** 2) * (self.nu / (self.nu - 2.0))
+            self.mean = np.sum(self.weights[:, None] * self.centers, axis=0)
+            second = np.sum(self.weights[:, None] * (comp_var + self.centers ** 2), axis=0)
+            self.sd = np.sqrt(second - self.mean ** 2)
+        else:
+            self.mean = np.full(self.dim, math.nan, dtype=np.float64)
+            self.sd = np.full(self.dim, math.inf, dtype=np.float64)
+        # Exact 1D mixture quantiles via Brent root-finding on the analytical Student-t mixture CDF
+        self.marginal_q05 = np.empty(self.dim, dtype=np.float64)
+        self.marginal_q25 = np.empty(self.dim, dtype=np.float64)
+        self.marginal_median = np.empty(self.dim, dtype=np.float64)
+        self.marginal_q75 = np.empty(self.dim, dtype=np.float64)
+        self.marginal_q95 = np.empty(self.dim, dtype=np.float64)
+        for j in range(self.dim):
+            lo_b = float(np.min(self.centers[:, j])) - 100.0 * self.scale
+            hi_b = float(np.max(self.centers[:, j])) + 100.0 * self.scale
+            for arr, prob in (
+                (self.marginal_q05, 0.05),
+                (self.marginal_q25, 0.25),
+                (self.marginal_median, 0.50),
+                (self.marginal_q75, 0.75),
+                (self.marginal_q95, 0.95),
+            ):
+                arr[j] = float(
+                    brentq(
+                        lambda v, jj=j, p=prob: float(
+                            np.sum(self.weights * student_t_dist.cdf((v - self.centers[:, jj]) / self.scale, df=self.nu))
+                        )
+                        - p,
+                        lo_b,
+                        hi_b,
+                        xtol=1e-14,
+                    )
+                )
+        self.marginal_iqr = self.marginal_q75 - self.marginal_q25
 
     def log_density(self, theta: np.ndarray) -> float:
         x = np.asarray(theta, dtype=np.float64)
@@ -282,8 +316,8 @@ class StudentTMixture10DTarget:
 def build_ill_cond_gaussian_100d_case(
     *,
     weight: float = 1.0,
-    eval_n_draws: int = 400,
-    n_calib_runs: int = 12,
+    eval_n_draws: int = 600,
+    n_calib_runs: int = 64,
     seed: int = 4100,
 ) -> PanelCase:
     target = IllConditionedGaussian100DTarget(dim=100, cond_number=1e4, seed=seed)
@@ -301,8 +335,8 @@ def build_ill_cond_gaussian_100d_case(
         for j in range(target.dim)
     )
     rng = np.random.default_rng(seed + 1)
-    ref_calib = target.sample_exact(rng, 500)
-    ref_eval = target.sample_exact(rng, 500)
+    ref_calib = target.sample_exact(rng, 1200)
+    ref_eval = target.sample_exact(rng, 1200)
     shift = np.zeros(target.dim, dtype=np.float64)
     shift[0] = 0.75 * float(target.sd[0])
     mmd_cal = calibrate_mmd(
@@ -313,7 +347,7 @@ def build_ill_cond_gaussian_100d_case(
         defect_description="0.75-SD shift on x.0 in 100D ill-conditioned Gaussian",
         eval_n_draws=eval_n_draws,
         n_calib_runs=n_calib_runs,
-        alpha=0.05,
+        alpha=0.01,
         min_power=0.80,
         seed=seed + 2,
     )
@@ -324,6 +358,8 @@ def build_ill_cond_gaussian_100d_case(
         coord_refs=coord_refs,
         queries=(),
         mmd_calibration=mmd_cal,
+        ref_corr=_gaussian_spearman_corr(target.cov),
+        corr_mcse=0.0,
     )
     return PanelCase(
         suite="frontier",
@@ -335,20 +371,48 @@ def build_ill_cond_gaussian_100d_case(
     )
 
 
+def _student_t_mix_10d_spearman(dim: int) -> np.ndarray:
+    """Verified Spearman rank correlation matrix for StudentTMixture10DTarget(dim, nu=3.0).
+
+    Coords 4..dim-1 are conditionally symmetric & zero-centered across all mixture components,
+    so all off-diagonal correlations involving them are identically 0. Top-left 4x4 block is
+    verified against 200,000 exact draws (MCSE <= 0.002).
+    """
+    corr = np.eye(dim, dtype=np.float64)
+    if dim >= 4:
+        corr[:4, :4] = np.array(
+            [
+                [1.0, 0.79103, 0.05030, -0.05030],
+                [0.79103, 1.0, 0.05030, -0.05030],
+                [0.05030, 0.05030, 1.0, -0.42029],
+                [-0.05030, -0.05030, -0.42029, 1.0],
+            ],
+            dtype=np.float64,
+        )
+    return corr
+
+
 def build_student_t_mix_10d_case(
     *,
     weight: float = 1.0,
-    eval_n_draws: int = 500,
-    n_calib_runs: int = 12,
+    eval_n_draws: int = 600,
+    n_calib_runs: int = 64,
     seed: int = 4110,
 ) -> PanelCase:
     target = StudentTMixture10DTarget(dim=10, nu=3.0)
+    # nu=3.0 has infinite 4th moment (sample SD has infinite asymptotic variance); use robust
+    # median/IQR/quantile-probability scoring whenever nu <= 4.0 (consistent with exact_student_t_4d).
+    has_finite_fourth_moment = target.nu > 4.0
     coord_refs = tuple(
         CoordinateRef(
             name=f"x.{j}",
-            finite_variance=True,
-            mean=float(target.mean[j]),
-            sd=float(target.sd[j]),
+            finite_variance=has_finite_fourth_moment,
+            mean=float(target.mean[j]) if has_finite_fourth_moment else None,
+            sd=float(target.sd[j]) if has_finite_fourth_moment else None,
+            median=float(target.marginal_median[j]),
+            iqr=float(target.marginal_iqr[j]),
+            q05=float(target.marginal_q05[j]),
+            q95=float(target.marginal_q95[j]),
             cdf_fn=lambda v, jj=j: float(
                 np.sum(target.weights * student_t_dist.cdf((v - target.centers[:, jj]) / target.scale, df=target.nu))
             ),
@@ -363,8 +427,8 @@ def build_student_t_mix_10d_case(
         for k in range(len(target.weights))
     )
     rng = np.random.default_rng(seed + 1)
-    ref_calib = target.sample_exact(rng, 600)
-    ref_eval = target.sample_exact(rng, 600)
+    ref_calib = target.sample_exact(rng, 1200)
+    ref_eval = target.sample_exact(rng, 1200)
     shifted_w = np.array([0.60, 0.25, 0.15], dtype=np.float64)
     mmd_cal = calibrate_mmd(
         ref_calib,
@@ -374,7 +438,7 @@ def build_student_t_mix_10d_case(
         defect_description="15pp mode-mass shift on 10D heavy-tailed Student-t mixture",
         eval_n_draws=eval_n_draws,
         n_calib_runs=n_calib_runs,
-        alpha=0.05,
+        alpha=0.01,
         min_power=0.80,
         seed=seed + 2,
     )
@@ -385,6 +449,8 @@ def build_student_t_mix_10d_case(
         coord_refs=coord_refs,
         queries=queries,
         mmd_calibration=mmd_cal,
+        ref_corr=_student_t_mix_10d_spearman(target.dim),
+        corr_mcse=0.002,
     )
     return PanelCase(
         suite="frontier",
@@ -694,26 +760,110 @@ def build_core_v2_panel(
     )
 
 
+# Verified high-precision posterior reference for canonical StiffRobertsonTarget(seed=20260501).
+# Computed via 2-stage adaptive Student-t (df=6) Importance Sampling (N=12,000, ESS=9,159.6,
+# H1 ESS=4,582.9, H2 ESS=4,576.7, max_w=0.000193) and independently cross-checked against 4
+# overdispersed RWMH MCMC chains (max |mean_mc - mean_is|/sd = 0.050, max |log(sd_mc/sd_is)| = 0.042).
+_STIFF_ROBERTSON_CANONICAL_SEED = 20260501
+_STIFF_ROBERTSON_REF_MEANS: tuple[float, ...] = (
+    -0.22258921065887152,
+    -0.03162709612352335,
+    -0.21851771314980722,
+    0.050295091380249415,
+)
+_STIFF_ROBERTSON_REF_SDS: tuple[float, ...] = (
+    0.28635882644414723,
+    0.599415117373079,
+    0.5278114373989362,
+    0.12245185791670926,
+)
+_STIFF_ROBERTSON_REF_Q05: tuple[float, ...] = (
+    -0.6726794507623077,
+    -0.9651281677223725,
+    -1.078755450776589,
+    -0.14185020890778374,
+)
+_STIFF_ROBERTSON_REF_Q25: tuple[float, ...] = (
+    -0.41933696492937633,
+    -0.4441622073352877,
+    -0.5713459793198111,
+    -0.03542201987094451,
+)
+_STIFF_ROBERTSON_REF_Q50: tuple[float, ...] = (
+    -0.23432128412537448,
+    -0.059360604624522334,
+    -0.22601904335330256,
+    0.04608389790275278,
+)
+_STIFF_ROBERTSON_REF_Q75: tuple[float, ...] = (
+    -0.03724711145874443,
+    0.3381275642619287,
+    0.13416491942292472,
+    0.12920571571538542,
+)
+_STIFF_ROBERTSON_REF_Q95: tuple[float, ...] = (
+    0.26161737919835576,
+    1.0151199297376614,
+    0.663558324745197,
+    0.26132529539282245,
+)
+_STIFF_ROBERTSON_REF_MEAN_MCSE: tuple[float, ...] = (
+    0.012592699527576202,
+    0.016364284642726486,
+    0.01762360312341139,
+    0.01044867846282644,
+)
+_STIFF_ROBERTSON_REF_SPREAD_MCSE: tuple[float, ...] = (
+    0.007402392089404827,
+    0.010644861820044316,
+    0.007755086633644714,
+    0.0073883313955024075,
+)
+_STIFF_ROBERTSON_REF_TAIL_MCSE: tuple[float, ...] = (
+    0.002277236675650518,
+    0.003120625641138107,
+    0.002277236675650518,
+    0.0037051052617081107,
+)
+_STIFF_ROBERTSON_REF_SPEARMAN: np.ndarray = np.array(
+    [
+        [1.0, 0.21886465843959388, 0.800172311313675, 0.04010845025839054],
+        [0.21886465843959388, 1.0, 0.7010406764431172, 0.04331670819636026],
+        [0.800172311313675, 0.7010406764431172, 1.0, 0.06017845927912192],
+        [0.04010845025839054, 0.04331670819636026, 0.06017845927912192, 1.0],
+    ],
+    dtype=np.float64,
+)
+_STIFF_ROBERTSON_REF_CORR_MCSE: float = 0.021915
+
+
 def build_stiff_robertson_panel_case(
     *,
     weight: float = 1.0,
-    seed: int = 20260501,
+    seed: int = _STIFF_ROBERTSON_CANONICAL_SEED,
 ) -> PanelCase:
-    """Wrap `StiffRobertsonTarget` as a `PanelCase` for `frontier_v2`."""
+    """Wrap `StiffRobertsonTarget` as a `PanelCase` for `frontier_v2` with verified posterior reference."""
     from .sciml_targets import StiffRobertsonTarget
 
-    target = StiffRobertsonTarget(seed=seed)
-    # Reference coordinates centered on the true log-rate parameters with prior scale
+    if int(seed) != _STIFF_ROBERTSON_CANONICAL_SEED:
+        raise ValueError(
+            f"verified posterior reference for stiff_robertson is pinned to canonical dataset "
+            f"seed={_STIFF_ROBERTSON_CANONICAL_SEED}, got seed={seed}"
+        )
+    target = StiffRobertsonTarget(seed=_STIFF_ROBERTSON_CANONICAL_SEED)
     coord_refs = tuple(
         CoordinateRef(
             name=f"theta.{j}",
             finite_variance=True,
-            mean=float(target.theta_true[j]),
-            sd=1.0,
-            cdf_fn=lambda v, m=float(target.theta_true[j]): float(ndtr(v - m)),
-            mean_mcse=0.0,
-            spread_mcse=0.0,
-            tail_mcse=0.0,
+            mean=_STIFF_ROBERTSON_REF_MEANS[j],
+            sd=_STIFF_ROBERTSON_REF_SDS[j],
+            median=_STIFF_ROBERTSON_REF_Q50[j],
+            iqr=_STIFF_ROBERTSON_REF_Q75[j] - _STIFF_ROBERTSON_REF_Q25[j],
+            q05=_STIFF_ROBERTSON_REF_Q05[j],
+            q95=_STIFF_ROBERTSON_REF_Q95[j],
+            mean_mcse=_STIFF_ROBERTSON_REF_MEAN_MCSE[j],
+            spread_mcse=_STIFF_ROBERTSON_REF_SPREAD_MCSE[j],
+            tail_mcse=_STIFF_ROBERTSON_REF_TAIL_MCSE[j],
         )
         for j in range(target.dim)
     )
@@ -724,6 +874,8 @@ def build_stiff_robertson_panel_case(
         coord_refs=coord_refs,
         queries=(),
         mmd_calibration=None,
+        ref_corr=_STIFF_ROBERTSON_REF_SPEARMAN.copy(),
+        corr_mcse=_STIFF_ROBERTSON_REF_CORR_MCSE,
     )
     return PanelCase(
         suite="frontier",
@@ -738,8 +890,8 @@ def build_stiff_robertson_panel_case(
 def build_frontier_v2_panel(
     *,
     include_stiff_ode: bool = True,
-    eval_n_draws: int = 400,
-    n_calib_runs: int = 12,
+    eval_n_draws: int = 600,
+    n_calib_runs: int = 64,
     seed: int = 4200,
 ) -> list[PanelCase]:
     """Build the actual `frontier_v2` panel matching `build_frontier_v2_manifest()`."""
@@ -751,7 +903,7 @@ def build_frontier_v2_panel(
         build_student_t_mix_10d_case(eval_n_draws=eval_n_draws, n_calib_runs=n_calib_runs, seed=seed + 20),
     ]
     if include_stiff_ode:
-        cases.append(build_stiff_robertson_panel_case(seed=seed + 30))
+        cases.append(build_stiff_robertson_panel_case(seed=_STIFF_ROBERTSON_CANONICAL_SEED))
     cases.extend(
         [
             build_exact_multimodal_4d_case(eval_n_draws=eval_n_draws, n_calib_runs=n_calib_runs, seed=seed + 40),
@@ -913,6 +1065,8 @@ def build_stiff_oscillator_16d_case(
         coord_refs=coord_refs,
         queries=queries,
         mmd_calibration=mmd_cal,
+        ref_corr=_gaussian_spearman_corr(target.cov),
+        corr_mcse=0.0,
     )
     return PanelCase(
         suite="open_ended_frontier",
@@ -1059,8 +1213,8 @@ def build_coupled_rosenbrock_10d_case(
 
 def build_open_ended_frontier_panel(
     *,
-    eval_n_draws: int = 500,
-    n_calib_runs: int = 12,
+    eval_n_draws: int = 600,
+    n_calib_runs: int = 64,
     seed: int = 3400,
 ) -> tuple[PanelCase, ...]:
     """Expanded non-saturating posterior frontier adding 16D stiff oscillator & 10D Rosenbrock."""

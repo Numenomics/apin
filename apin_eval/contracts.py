@@ -147,6 +147,7 @@ class RungSpec:
     max_mmd: float | None = None
     use_mmd_gate: bool = True
     min_ref_resolution_ratio: float = 4.0
+    max_cov_err: float | None = None
 
     def __post_init__(self) -> None:
         for attr in ("max_mean_err", "max_spread_err", "max_tail_err", "max_query_err", "min_ref_resolution_ratio"):
@@ -155,6 +156,8 @@ class RungSpec:
                 raise ValueError(f"{attr} must be positive finite, got {val}")
         if self.max_mmd is not None and (self.max_mmd <= 0 or not np.isfinite(self.max_mmd)):
             raise ValueError(f"max_mmd must be positive finite or None, got {self.max_mmd}")
+        if self.max_cov_err is not None and (self.max_cov_err <= 0 or not np.isfinite(self.max_cov_err)):
+            raise ValueError(f"max_cov_err must be positive finite or None, got {self.max_cov_err}")
 
 
 DEFAULT_RUNGS: tuple[RungSpec, ...] = (
@@ -166,6 +169,7 @@ DEFAULT_RUNGS: tuple[RungSpec, ...] = (
         max_query_err=0.10,
         use_mmd_gate=True,
         min_ref_resolution_ratio=4.0,
+        max_cov_err=0.35,
     ),
     RungSpec(
         name="Standard",
@@ -175,6 +179,7 @@ DEFAULT_RUNGS: tuple[RungSpec, ...] = (
         max_query_err=0.05,
         use_mmd_gate=True,
         min_ref_resolution_ratio=4.0,
+        max_cov_err=0.15,
     ),
     RungSpec(
         name="Precision",
@@ -184,6 +189,7 @@ DEFAULT_RUNGS: tuple[RungSpec, ...] = (
         max_query_err=0.02,
         use_mmd_gate=True,
         min_ref_resolution_ratio=4.0,
+        max_cov_err=0.06,
     ),
 )
 

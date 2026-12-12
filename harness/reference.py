@@ -383,15 +383,58 @@ def write(ref: Reference) -> Path:
     return path(ref.model)
 
 
-def disputed(ref: Reference) -> np.ndarray:
-    """(len(series), len(FUNCTIONS)) True where the two halves of the reference disagree."""
+DISPUTE_ALPHA = 0.01
+DISPUTE_METHODS = ("bh", "bonferroni")
+
+
+def split_half_pvalues(ref: Reference) -> np.ndarray:
+    """Two-sided normal p-values of the split-half differences, one per (series, FUNCTIONS) cell.
+
+    The difference of two independent half estimates has standard error
+    `sqrt(mcse_0^2 + mcse_1^2)`. Cells whose combined SE is zero get p = 0 when the halves differ
+    by more than `EXACT` (relative), else p = 1.
+    """
+    m = np.asarray(ref.halves["mean"], dtype=float)
+    s = np.asarray(ref.halves["mcse"], dtype=float)
+    diff = np.abs(m[0] - m[1])
+    se = np.sqrt(np.square(s[0]) + np.square(s[1]))
+    exact_slack = EXACT * np.maximum(1.0, np.abs(m).max(axis=0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = np.where(se > 0, diff / np.where(se > 0, se, 1.0), 0.0)
+    p = np.vectorize(math.erfc, otypes=[float])(z / math.sqrt(2.0))
+    return np.where(se > 0, p, np.where(diff > exact_slack, 0.0, 1.0))
+
+
+def disputed(ref: Reference, *, alpha: float = DISPUTE_ALPHA, method: str = "bh") -> np.ndarray:
+    """(len(series), len(FUNCTIONS)) True where the two halves of the reference disagree.
+
+    Each cell is tested with a two-sided z-test on the combined standard error
+    `sqrt(mcse_0^2 + mcse_1^2)`, and the family of all (series x FUNCTIONS) cells is controlled
+    at level `alpha`: Benjamini-Hochberg false discovery rate (`method="bh"`, default) or
+    Bonferroni family-wise error (`method="bonferroni"`).
+    """
+    if method not in DISPUTE_METHODS:
+        raise ValueError(f"method must be one of {DISPUTE_METHODS}, got {method!r}")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
     target, _, _ = ref.targets()
     if not ref.halves:
         return np.ones(target.shape, dtype=bool)
-    m, s = ref.halves["mean"], ref.halves["mcse"]
-    smaller = np.minimum(s[0], s[1])
-    slack = np.where(smaller > 0, SPLIT_Z * smaller, EXACT * np.maximum(1.0, np.abs(m).max(axis=0)))
-    return np.abs(m[0] - m[1]) > slack
+    p = split_half_pvalues(ref)
+    flat = p.ravel()
+    m_tests = flat.size
+    if m_tests == 0:
+        return np.zeros(p.shape, dtype=bool)
+    if method == "bonferroni":
+        return p <= alpha / m_tests
+    order = np.argsort(flat, kind="stable")
+    ranked = flat[order]
+    below = ranked <= alpha * np.arange(1, m_tests + 1) / m_tests
+    reject = np.zeros(m_tests, dtype=bool)
+    if np.any(below):
+        k = int(np.max(np.flatnonzero(below)))
+        reject[order[: k + 1]] = True
+    return reject.reshape(p.shape)
 
 
 def check_halves_present(ref: Reference, model_name: str) -> None:

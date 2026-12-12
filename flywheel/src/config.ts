@@ -61,6 +61,36 @@ export const SUBMISSION_STATES = [
 ] as const;
 export type SubmissionState = (typeof SUBMISSION_STATES)[number];
 
+/** Canonical Bayesian geometry niches for the MAP-Elites stepping-stone board. */
+export const GEOMETRY_NICHES = [
+  "funnel",
+  "multimodal",
+  "heavy_tail",
+  "stiff_high_d",
+  "glmm_non_gaussian",
+  "gpu_cold_lockstep",
+] as const;
+export type GeometryNiche = (typeof GEOMETRY_NICHES)[number];
+
+/** Outcomes for the shared Attempt & Useful-Failure ("Graveyard") Ledger. */
+export const ATTEMPT_OUTCOMES = [
+  "working",
+  "dead_end",
+  "stepping_stone",
+  "submitted",
+  "abandoned",
+] as const;
+export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
+
+export const VERIFICATION_TIERS = ["claimed", "community", "official"] as const;
+export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
+
+export const VERIFY_BACKENDS = ["local", "colab-remote", "donate"] as const;
+export type VerifyBackend = (typeof VERIFY_BACKENDS)[number];
+
+export const VERIFY_KINDS = ["challenger", "canary", "crown"] as const;
+export type VerifyKind = (typeof VERIFY_KINDS)[number];
+
 /** States a contributor may set on someone else's submission (with a reason). */
 export const FLAG_STATES = new Set<string>(["needs-verification", "disputed"]);
 /** States only a maintainer may move a submission out of. */
@@ -249,6 +279,20 @@ export const VERIFIER_OWNED_FIELDS = [
   "metrics",
   "metrics_json",
   "eval_digest",
+  "incumbent_id",
+  "incumbent_sha256",
+  "paired_log_ratio_median",
+  "paired_log_ratio_ci_lo",
+  "paired_log_ratio_ci_hi",
+  "paired_vs_nutpie_median",
+  "paired_vs_nutpie_ci_lo",
+  "paired_vs_nutpie_ci_hi",
+  "bias_ess_per_1k_evals",
+  "verification_tier",
+  "community_verified_at",
+  "lean_verified",
+  "lean_verified_at",
+  "lean_verified_by",
   "verified_by",
   "verified_at",
   "frontier_step",
@@ -314,6 +358,17 @@ export const LIMITS = {
   yardstickWindow: 500,
   contributorsWindow: 500,
   countCap: 1000,
+
+  attemptsLimitDefault: 50,
+  attemptsLimitMax: 200,
+  elitesWindow: 1000,
+  attemptStrategyChars: 1000,
+  attemptBreaksAtChars: 2000,
+  attemptSalvageChars: 2000,
+  leanTheoremChars: 500,
+  modelIdChars: 200,
+  agentHarnessChars: 200,
+  nicheChars: 200,
 } as const;
 
 export interface PriorityTrack {

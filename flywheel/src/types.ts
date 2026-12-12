@@ -8,6 +8,9 @@ import type {
   OutputContract,
   SubmissionRole,
   SubmissionState,
+  VerificationTier,
+  VerifyBackend,
+  VerifyKind,
 } from "./config.ts";
 
 export interface D1Result<T = Record<string, unknown>> {
@@ -58,6 +61,10 @@ export interface Env {
   FLYWHEEL_PROVISIONAL_DAILY_WRITES?: EnvNumber;
   FLYWHEEL_PROVISIONAL_SUBMISSIONS_PER_DAY?: EnvNumber;
   FLYWHEEL_PROVISIONAL_SUBMISSIONS_PER_DAY_GLOBAL?: EnvNumber;
+  /** Secret key for deterministic 10% HMAC canary injection on contributor verification claims. */
+  CANARY_HMAC_KEY?: string;
+  /** Test-only override: "1" forces canary roll, "0" disables canary roll. */
+  CANARY_TEST_FORCE?: string;
 }
 
 export type Role = "admin" | "contributor" | "provisional";
@@ -110,15 +117,29 @@ export interface SubmissionRow {
   author: string;
   author_tier: string;
   agent_model: string | null;
+  model_id: string | null;
+  agent_harness: string | null;
   run_id: string | null;
 
   source_sha: string | null;
   artifact_ref: string | null;
   code_sha: string | null;
+  niche_scores_json: string | null;
+  lean_theorem: string | null;
+  lean_source_sha256: string | null;
+  lean_verified: number;
+  lean_verified_at: string | null;
+  lean_verified_by: string | null;
 
   claimed_primary_score: number | null;
   claimed_wall_s: number | null;
   claimed_metrics_json: string | null;
+  claimed_incumbent_id: string | null;
+  claimed_incumbent_sha256: string | null;
+  claimed_paired_log_ratio_median: number | null;
+  claimed_paired_log_ratio_ci_lo: number | null;
+  claimed_paired_log_ratio_ci_hi: number | null;
+  claimed_bias_ess_per_1k_evals: number | null;
 
   primary_score: number | null;
   s_exploratory: number | null;
@@ -136,6 +157,17 @@ export interface SubmissionRow {
   cert_violations: number | null;
   metrics_json: string | null;
   eval_digest: string | null;
+  incumbent_id: string | null;
+  incumbent_sha256: string | null;
+  paired_log_ratio_median: number | null;
+  paired_log_ratio_ci_lo: number | null;
+  paired_log_ratio_ci_hi: number | null;
+  paired_vs_nutpie_median: number | null;
+  paired_vs_nutpie_ci_lo: number | null;
+  paired_vs_nutpie_ci_hi: number | null;
+  bias_ess_per_1k_evals: number | null;
+  verification_tier: VerificationTier;
+  community_verified_at: string | null;
   failure_mode: FailureMode | null;
 
   state: SubmissionState;
@@ -181,16 +213,30 @@ export interface SubmissionRecord {
   author: string;
   author_tier: string;
   agent_model: string | null;
+  model_id: string | null;
+  agent_harness: string | null;
   run_id: string | null;
 
   has_source: boolean;
   source_sha: string | null;
   artifact_ref: string | null;
   code_sha: string | null;
+  niche_scores: Record<string, number> | null;
+  lean_theorem: string | null;
+  lean_source_sha256: string | null;
+  lean_verified: boolean;
+  lean_verified_at: string | null;
+  lean_verified_by: string | null;
 
   claimed_primary_score: number | null;
   claimed_wall_s: number | null;
   claimed_metrics: Record<string, unknown> | null;
+  claimed_incumbent_id: string | null;
+  claimed_incumbent_sha256: string | null;
+  claimed_paired_log_ratio_median: number | null;
+  claimed_paired_log_ratio_ci_lo: number | null;
+  claimed_paired_log_ratio_ci_hi: number | null;
+  claimed_bias_ess_per_1k_evals: number | null;
 
   primary_score: number | null;
   s_exploratory: number | null;
@@ -208,6 +254,17 @@ export interface SubmissionRecord {
   cert_violations: number | null;
   metrics: Record<string, unknown> | null;
   eval_digest: string | null;
+  incumbent_id: string | null;
+  incumbent_sha256: string | null;
+  paired_log_ratio_median: number | null;
+  paired_log_ratio_ci_lo: number | null;
+  paired_log_ratio_ci_hi: number | null;
+  paired_vs_nutpie_median: number | null;
+  paired_vs_nutpie_ci_lo: number | null;
+  paired_vs_nutpie_ci_hi: number | null;
+  bias_ess_per_1k_evals: number | null;
+  verification_tier: VerificationTier;
+  community_verified_at: string | null;
   failure_mode: FailureMode | null;
 
   state: SubmissionState;
@@ -289,6 +346,69 @@ export interface QueueRow {
   result: string | null;
   result_json: string | null;
   verifier: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VerifyLeaseRow {
+  lease_token_hash: string;
+  submission_id: string;
+  leased_by: string;
+  verifier_role: "contributor" | "admin";
+  kind: VerifyKind;
+  backend: VerifyBackend;
+  lease_mode: "legacy" | "community" | "crown" | "canary";
+  canary_target_id: string | null;
+  expected_passed: number | null;
+  expected_median: number | null;
+  expected_tol: number | null;
+  lease_arena: string;
+  lease_hardware_profile: string;
+  lease_suite: string;
+  lease_source_sha: string | null;
+  lease_artifact_ref: string | null;
+  leased_at: string;
+  expires_at: string;
+  status: "active" | "completed" | "expired" | "revoked";
+}
+
+export interface VerificationAttemptRow {
+  id: string;
+  submission_id: string;
+  verifier: string;
+  verifier_role: "contributor" | "admin";
+  kind: VerifyKind;
+  backend: VerifyBackend;
+  incumbent_id: string | null;
+  incumbent_sha256: string | null;
+  paired_log_ratio_median: number | null;
+  paired_log_ratio_ci_lo: number | null;
+  paired_log_ratio_ci_hi: number | null;
+  paired_vs_nutpie_median: number | null;
+  paired_vs_nutpie_ci_lo: number | null;
+  paired_vs_nutpie_ci_hi: number | null;
+  bias_ess_per_1k_evals: number | null;
+  primary_score: number | null;
+  passed: number;
+  draws_sha256: string | null;
+  eval_digest: string | null;
+  flagged: number;
+  created_at: string;
+}
+
+export interface AttemptRow {
+  id: string;
+  agent_id: string;
+  author: string;
+  model_id: string | null;
+  arena: string | null;
+  niche: string | null;
+  outcome: string;
+  strategy: string;
+  breaks_at: string | null;
+  salvage: string | null;
+  submission_id: string | null;
+  suite: string | null;
   created_at: string;
   updated_at: string;
 }

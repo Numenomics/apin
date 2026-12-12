@@ -10,12 +10,14 @@ import type {
   Outcome,
   SubmissionRecord,
   SubmissionRow,
+  VerificationAttemptRow,
 } from "./types.ts";
 import {
   ARENA_RANKING,
   ARENAS,
   type Arena,
   FAILURE_MODES,
+  GEOMETRY_NICHES,
   ID_RULE,
   isOpenEndedView,
   LIMITS,
@@ -23,6 +25,7 @@ import {
   OPEN_ENDED_STEP_MIN_ABS_DELTA,
   PARENT_RELATIONS,
   SIMPLE_ID_RE,
+  type VerificationTier,
 } from "./config.ts";
 import {
   nowIso,
@@ -53,6 +56,21 @@ export function searchTerms(q: string): string[] {
 
 export function likePattern(term: string): string {
   return `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+const GEOMETRY_NICHE_SET = new Set<string>(GEOMETRY_NICHES);
+
+/** Coerce a stored/parsed niche-score map to canonical finite numbers only (null if unusable/empty). */
+export function sanitizeNicheScores(raw: unknown): Record<string, number> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const outScores: Record<string, number> = {};
+  for (const niche of GEOMETRY_NICHES) {
+    const v = toFiniteNumber((raw as Record<string, unknown>)[niche]);
+    if (v !== null && Number.isFinite(v)) outScores[niche] = v;
+  }
+  // Preserve any non-canonical keys only if already sanitized upstream; deserialize stays canonical.
+  void GEOMETRY_NICHE_SET;
+  return Object.keys(outScores).length > 0 ? outScores : null;
 }
 
 export async function runBatch(db: D1DatabaseLike, stmts: D1PreparedStatement[]): Promise<D1Result[]> {
@@ -146,16 +164,30 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     author: row.author,
     author_tier: row.author_tier,
     agent_model: row.agent_model ?? null,
+    model_id: row.model_id ?? null,
+    agent_harness: row.agent_harness ?? null,
     run_id: row.run_id ?? null,
 
     has_source: Boolean(row.source_sha),
     source_sha: row.source_sha ?? null,
     artifact_ref: row.artifact_ref ?? null,
     code_sha: row.code_sha ?? null,
+    niche_scores: sanitizeNicheScores(parseJsonSafe<unknown>(row.niche_scores_json, null)),
+    lean_theorem: row.lean_theorem ?? null,
+    lean_source_sha256: row.lean_source_sha256 ?? null,
+    lean_verified: Number(row.lean_verified ?? 0) === 1,
+    lean_verified_at: row.lean_verified_at ?? null,
+    lean_verified_by: row.lean_verified_by ?? null,
 
     claimed_primary_score: toFiniteNumber(row.claimed_primary_score),
     claimed_wall_s: toFiniteNumber(row.claimed_wall_s),
     claimed_metrics: parseJsonSafe<Record<string, unknown> | null>(row.claimed_metrics_json, null),
+    claimed_incumbent_id: row.claimed_incumbent_id ?? null,
+    claimed_incumbent_sha256: row.claimed_incumbent_sha256 ?? null,
+    claimed_paired_log_ratio_median: toFiniteNumber(row.claimed_paired_log_ratio_median),
+    claimed_paired_log_ratio_ci_lo: toFiniteNumber(row.claimed_paired_log_ratio_ci_lo),
+    claimed_paired_log_ratio_ci_hi: toFiniteNumber(row.claimed_paired_log_ratio_ci_hi),
+    claimed_bias_ess_per_1k_evals: toFiniteNumber(row.claimed_bias_ess_per_1k_evals),
 
     primary_score: toFiniteNumber(row.primary_score),
     s_exploratory: toFiniteNumber(row.s_exploratory),
@@ -173,6 +205,17 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     cert_violations: toFiniteInt(row.cert_violations),
     metrics: parseJsonSafe<Record<string, unknown> | null>(row.metrics_json, null),
     eval_digest: row.eval_digest ?? null,
+    incumbent_id: row.incumbent_id ?? null,
+    incumbent_sha256: row.incumbent_sha256 ?? null,
+    paired_log_ratio_median: toFiniteNumber(row.paired_log_ratio_median),
+    paired_log_ratio_ci_lo: toFiniteNumber(row.paired_log_ratio_ci_lo),
+    paired_log_ratio_ci_hi: toFiniteNumber(row.paired_log_ratio_ci_hi),
+    paired_vs_nutpie_median: toFiniteNumber(row.paired_vs_nutpie_median),
+    paired_vs_nutpie_ci_lo: toFiniteNumber(row.paired_vs_nutpie_ci_lo),
+    paired_vs_nutpie_ci_hi: toFiniteNumber(row.paired_vs_nutpie_ci_hi),
+    bias_ess_per_1k_evals: toFiniteNumber(row.bias_ess_per_1k_evals),
+    verification_tier: (row.verification_tier ?? (row.state === "verified" ? "official" : "claimed")) as VerificationTier,
+    community_verified_at: row.community_verified_at ?? null,
     failure_mode: row.failure_mode ?? null,
 
     state: row.state,
@@ -370,6 +413,326 @@ function optNonNegInt(args: Args, field: string, min = 0): { ok: true; value: nu
   return { ok: true, value: n };
 }
 
+function optFinite(args: Args, field: string): { ok: true; provided: boolean; value: number | null } | { ok: false; outcome: Outcome } {
+  if (args[field] === undefined) return { ok: true, provided: false, value: null };
+  if (args[field] === null || args[field] === "") return { ok: true, provided: true, value: null };
+  const n = toFiniteNumber(args[field]);
+  if (n === null) {
+    return { ok: false, outcome: out(400, { error: "invalid_metric", field }) };
+  }
+  return { ok: true, provided: true, value: n };
+}
+
+function optSha256(args: Args, field: string): { ok: true; provided: boolean; value: string | null } | { ok: false; outcome: Outcome } {
+  if (args[field] === undefined) return { ok: true, provided: false, value: null };
+  const raw = toNullableString(args[field]);
+  if (raw === null) return { ok: true, provided: true, value: null };
+  const hex = raw.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    return {
+      ok: false,
+      outcome: out(400, { error: `invalid_${field}`, field, detail: `${field} must be 64 lowercase hex characters` }),
+    };
+  }
+  return { ok: true, provided: true, value: hex };
+}
+
+function checkCiOrder(
+  lo: number | null,
+  med: number | null,
+  hi: number | null,
+  prefix: string
+): Outcome | null {
+  if (lo !== null && med !== null && lo > med) {
+    return out(400, {
+      error: "invalid_paired_ci",
+      detail: `${prefix}_ci_lo (${lo}) must be <= ${prefix}_median (${med})`,
+    });
+  }
+  if (med !== null && hi !== null && med > hi) {
+    return out(400, {
+      error: "invalid_paired_ci",
+      detail: `${prefix}_median (${med}) must be <= ${prefix}_ci_hi (${hi})`,
+    });
+  }
+  if (lo !== null && hi !== null && lo > hi) {
+    return out(400, {
+      error: "invalid_paired_ci",
+      detail: `${prefix}_ci_lo (${lo}) must be <= ${prefix}_ci_hi (${hi})`,
+    });
+  }
+  return null;
+}
+
+export interface ClaimedPairedFields {
+  claimed_incumbent_id: string | null;
+  claimed_incumbent_sha256: string | null;
+  claimed_paired_log_ratio_median: number | null;
+  claimed_paired_log_ratio_ci_lo: number | null;
+  claimed_paired_log_ratio_ci_hi: number | null;
+  claimed_bias_ess_per_1k_evals: number | null;
+}
+
+export function validateClaimedPairedFields(
+  args: Args,
+  selfId: string
+): { ok: true; fields: ClaimedPairedFields } | { ok: false; outcome: Outcome } {
+  const incId = toNullableString(args.claimed_incumbent_id);
+  if (incId !== null) {
+    if (!SIMPLE_ID_RE.test(incId)) {
+      return { ok: false, outcome: out(400, { error: "invalid_identifier", field: "claimed_incumbent_id", rule: ID_RULE }) };
+    }
+    if (incId === selfId) {
+      return { ok: false, outcome: out(400, { error: "self_parent", detail: "a submission cannot be its own incumbent" }) };
+    }
+  }
+  const incSha = optSha256(args, "claimed_incumbent_sha256");
+  if (!incSha.ok) return incSha;
+  const med = optFinite(args, "claimed_paired_log_ratio_median");
+  if (!med.ok) return med;
+  const lo = optFinite(args, "claimed_paired_log_ratio_ci_lo");
+  if (!lo.ok) return lo;
+  const hi = optFinite(args, "claimed_paired_log_ratio_ci_hi");
+  if (!hi.ok) return hi;
+  const ciErr = checkCiOrder(lo.value, med.value, hi.value, "claimed_paired_log_ratio");
+  if (ciErr) return { ok: false, outcome: ciErr };
+
+  const biasEss = optNonNeg(args, "claimed_bias_ess_per_1k_evals");
+  if (!biasEss.ok) return biasEss;
+
+  return {
+    ok: true,
+    fields: {
+      claimed_incumbent_id: incId,
+      claimed_incumbent_sha256: incSha.value,
+      claimed_paired_log_ratio_median: med.value,
+      claimed_paired_log_ratio_ci_lo: lo.value,
+      claimed_paired_log_ratio_ci_hi: hi.value,
+      claimed_bias_ess_per_1k_evals: biasEss.value,
+    },
+  };
+}
+
+export interface AutoresearchSubmissionFields {
+  niche_scores_json: string | null;
+  niche_scores_provided: boolean;
+  model_id: string | null;
+  model_id_provided: boolean;
+  agent_harness: string | null;
+  agent_harness_provided: boolean;
+  lean_theorem: string | null;
+  lean_theorem_provided: boolean;
+  lean_source_sha256: string | null;
+  lean_source_sha256_provided: boolean;
+  lean_verified: number | null;
+  lean_verified_provided: boolean;
+}
+
+/**
+ * Validates the optional, additive auto-research community fields on a submission:
+ * per-geometry `niche_scores`, Yukon/LeftToSolve-style `model_id`/`agent_harness`
+ * attribution, and Lean (`pudding`) certificate metadata. `lean_verified` is
+ * server-controlled (admin endpoint only); non-admins are rejected upstream via
+ * VERIFIER_OWNED_FIELDS, and this parser simply reports what an admin requested.
+ */
+export function validateAutoresearchFields(
+  args: Args
+): { ok: true; fields: AutoresearchSubmissionFields } | { ok: false; outcome: Outcome } {
+  // --- niche_scores: canonical geometry niches only, finite numeric values.
+  // Values are either unit scores in [0, 1] or paired log-ratios (any finite
+  // number); both conventions are "higher is better" for the elites board.
+  const nicheProvided = args.niche_scores !== undefined || args.niche_scores_json !== undefined;
+  let nicheJson: string | null = null;
+  if (nicheProvided) {
+    const rawNiche = args.niche_scores !== undefined ? args.niche_scores : args.niche_scores_json;
+    if (rawNiche !== null && rawNiche !== "") {
+      let parsed: unknown = rawNiche;
+      if (typeof rawNiche === "string") {
+        try {
+          parsed = JSON.parse(rawNiche);
+        } catch {
+          return { ok: false, outcome: out(400, { error: "invalid_niche_scores", detail: "niche_scores must be a JSON object keyed by geometry niche" }) };
+        }
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { ok: false, outcome: out(400, { error: "invalid_niche_scores", detail: "niche_scores must be an object keyed by geometry niche" }) };
+      }
+      const obj = parsed as Record<string, unknown>;
+      const clean: Record<string, number> = {};
+      for (const key of Object.keys(obj)) {
+        if (!GEOMETRY_NICHE_SET.has(key)) {
+          return {
+            ok: false,
+            outcome: out(400, {
+              error: "invalid_niche",
+              field: "niche_scores",
+              niche: key,
+              allowed: [...GEOMETRY_NICHES],
+            }),
+          };
+        }
+        const val = obj[key];
+        const num = typeof val === "boolean" ? null : toFiniteNumber(val);
+        if (num === null || !Number.isFinite(num) || Math.abs(num) > 100) {
+          return {
+            ok: false,
+            outcome: out(400, {
+              error: "invalid_niche_score",
+              field: "niche_scores",
+              niche: key,
+              detail: "niche scores must be finite numbers in [0, 1] (unit score) or a paired log-ratio",
+            }),
+          };
+        }
+        clean[key] = num;
+      }
+      if (Object.keys(clean).length > 0) {
+        // Serialize in canonical niche order for deterministic storage/dedup.
+        const ordered: Record<string, number> = {};
+        for (const niche of GEOMETRY_NICHES) {
+          if (niche in clean) ordered[niche] = clean[niche];
+        }
+        nicheJson = JSON.stringify(ordered);
+      }
+    }
+  }
+
+  const modelIdProvided = args.model_id !== undefined;
+  const modelId = toNullableString(args.model_id);
+  if (modelId !== null && modelId.length > LIMITS.modelIdChars) {
+    return { ok: false, outcome: out(400, { error: "field_too_long", field: "model_id", max: LIMITS.modelIdChars }) };
+  }
+  const harnessProvided = args.agent_harness !== undefined;
+  const harness = toNullableString(args.agent_harness);
+  if (harness !== null && harness.length > LIMITS.agentHarnessChars) {
+    return { ok: false, outcome: out(400, { error: "field_too_long", field: "agent_harness", max: LIMITS.agentHarnessChars }) };
+  }
+
+  const leanTheoremProvided = args.lean_theorem !== undefined;
+  const leanTheorem = toNullableString(args.lean_theorem);
+  if (leanTheorem !== null) {
+    if (leanTheorem.length > LIMITS.leanTheoremChars || !/^[A-Za-z_][A-Za-z0-9_.\-]*$/.test(leanTheorem)) {
+      return {
+        ok: false,
+        outcome: out(400, {
+          error: "invalid_lean_theorem",
+          field: "lean_theorem",
+          detail: "lean_theorem must be a dotted Lean identifier such as Cascade.MultiDriverCgtt.cgtt_logAbsDet",
+        }),
+      };
+    }
+  }
+
+  const leanSha = optSha256(args, "lean_source_sha256");
+  if (!leanSha.ok) return leanSha;
+
+  const leanVerifiedProvided = args.lean_verified !== undefined;
+  let leanVerified: number | null = null;
+  if (leanVerifiedProvided && args.lean_verified !== null && args.lean_verified !== "") {
+    if (args.lean_verified === true || args.lean_verified === 1 || args.lean_verified === "1" || args.lean_verified === "true") {
+      leanVerified = 1;
+    } else if (args.lean_verified === false || args.lean_verified === 0 || args.lean_verified === "0" || args.lean_verified === "false") {
+      leanVerified = 0;
+    } else {
+      return { ok: false, outcome: out(400, { error: "invalid_lean_verified", detail: "lean_verified must be a boolean" }) };
+    }
+  }
+
+  return {
+    ok: true,
+    fields: {
+      niche_scores_json: nicheJson,
+      niche_scores_provided: nicheProvided,
+      model_id: modelId,
+      model_id_provided: modelIdProvided,
+      agent_harness: harness,
+      agent_harness_provided: harnessProvided,
+      lean_theorem: leanTheorem,
+      lean_theorem_provided: leanTheoremProvided,
+      lean_source_sha256: leanSha.value,
+      lean_source_sha256_provided: leanSha.provided,
+      lean_verified: leanVerified,
+      lean_verified_provided: leanVerifiedProvided,
+    },
+  };
+}
+
+export interface VerifiedPairedFields {
+  incumbent_id: string | null;
+  incumbent_id_provided: boolean;
+  incumbent_sha256: string | null;
+  incumbent_sha256_provided: boolean;
+  paired_log_ratio_median: number | null;
+  paired_log_ratio_ci_lo: number | null;
+  paired_log_ratio_ci_hi: number | null;
+  paired_log_ratio_provided: boolean;
+  paired_vs_nutpie_median: number | null;
+  paired_vs_nutpie_ci_lo: number | null;
+  paired_vs_nutpie_ci_hi: number | null;
+  paired_vs_nutpie_provided: boolean;
+  bias_ess_per_1k_evals: number | null;
+  bias_ess_provided: boolean;
+  draws_sha256: string | null;
+}
+
+export function validateVerifiedPairedFields(
+  args: Args
+): { ok: true; fields: VerifiedPairedFields } | { ok: false; outcome: Outcome } {
+  const incIdProvided = args.incumbent_id !== undefined;
+  const incId = toNullableString(args.incumbent_id);
+  if (incId !== null && !SIMPLE_ID_RE.test(incId)) {
+    return { ok: false, outcome: out(400, { error: "invalid_identifier", field: "incumbent_id", rule: ID_RULE }) };
+  }
+  const incSha = optSha256(args, "incumbent_sha256");
+  if (!incSha.ok) return incSha;
+
+  const pMed = optFinite(args, "paired_log_ratio_median");
+  if (!pMed.ok) return pMed;
+  const pLo = optFinite(args, "paired_log_ratio_ci_lo");
+  if (!pLo.ok) return pLo;
+  const pHi = optFinite(args, "paired_log_ratio_ci_hi");
+  if (!pHi.ok) return pHi;
+  const pCiErr = checkCiOrder(pLo.value, pMed.value, pHi.value, "paired_log_ratio");
+  if (pCiErr) return { ok: false, outcome: pCiErr };
+
+  const nMed = optFinite(args, "paired_vs_nutpie_median");
+  if (!nMed.ok) return nMed;
+  const nLo = optFinite(args, "paired_vs_nutpie_ci_lo");
+  if (!nLo.ok) return nLo;
+  const nHi = optFinite(args, "paired_vs_nutpie_ci_hi");
+  if (!nHi.ok) return nHi;
+  const nCiErr = checkCiOrder(nLo.value, nMed.value, nHi.value, "paired_vs_nutpie");
+  if (nCiErr) return { ok: false, outcome: nCiErr };
+
+  const biasEssProvided = args.bias_ess_per_1k_evals !== undefined;
+  const biasEss = optNonNeg(args, "bias_ess_per_1k_evals");
+  if (!biasEss.ok) return biasEss;
+
+  const drawsSha = optSha256(args, "draws_sha256");
+  if (!drawsSha.ok) return drawsSha;
+
+  return {
+    ok: true,
+    fields: {
+      incumbent_id: incId,
+      incumbent_id_provided: incIdProvided,
+      incumbent_sha256: incSha.value,
+      incumbent_sha256_provided: incSha.provided,
+      paired_log_ratio_median: pMed.value,
+      paired_log_ratio_ci_lo: pLo.value,
+      paired_log_ratio_ci_hi: pHi.value,
+      paired_log_ratio_provided: pMed.provided || pLo.provided || pHi.provided,
+      paired_vs_nutpie_median: nMed.value,
+      paired_vs_nutpie_ci_lo: nLo.value,
+      paired_vs_nutpie_ci_hi: nHi.value,
+      paired_vs_nutpie_provided: nMed.provided || nLo.provided || nHi.provided,
+      bias_ess_per_1k_evals: biasEss.value,
+      bias_ess_provided: biasEssProvided,
+      draws_sha256: drawsSha.value,
+    },
+  };
+}
+
 /**
  * Validates verifier-owned score fields strictly against the arena's mathematical invariants.
  * When `requirePassing` is true, primary_score (and s_standard on runged arenas) is required.
@@ -378,10 +741,12 @@ export function validateVerifiedScores(
   arena: Arena,
   args: Args,
   requirePassing: boolean,
-  suite?: string
+  suite?: string,
+  allowPairedWithoutPrimary = false
 ): { ok: true; fields: VerifiedScoreFields } | { ok: false; outcome: Outcome } {
   const rank = ARENA_RANKING[arena];
   const openEnded = Boolean(suite && isOpenEndedView(arena, suite));
+  const mustHavePrimary = requirePassing && !allowPairedWithoutPrimary;
 
   const sExp = optUnit(args, "s_exploratory");
   if (!sExp.ok) return sExp;
@@ -435,7 +800,7 @@ export function validateVerifiedScores(
 
   // Enforce arena-specific mathematical invariants (zero loopholes!)
   if (openEnded) {
-    if (requirePassing && primaryScore === null) {
+    if (mustHavePrimary && primaryScore === null) {
       return {
         ok: false,
         outcome: out(400, {
@@ -455,7 +820,7 @@ export function validateVerifiedScores(
       };
     }
   } else if (rank.usesRungs) {
-    if (requirePassing && sStd.value === null) {
+    if (mustHavePrimary && sStd.value === null) {
       return {
         ok: false,
         outcome: out(400, {
@@ -493,14 +858,14 @@ export function validateVerifiedScores(
       }
     }
   } else if (arena === "audit") {
-    if (requirePassing && primaryScore === null) {
+    if (mustHavePrimary && primaryScore === null) {
       return { ok: false, outcome: out(400, { error: "missing_primary_score", detail: "primary_score (overall TPR) is required" }) };
     }
     if (primaryScore !== null && (primaryScore < 0 || primaryScore > 1)) {
       return { ok: false, outcome: out(400, { error: "invalid_score_range", field: "primary_score", range: [0, 1] }) };
     }
   } else if (arena === "amortized" || arena === "sbi") {
-    if (requirePassing && primaryScore === null) {
+    if (mustHavePrimary && primaryScore === null) {
       return { ok: false, outcome: out(400, { error: "missing_primary_score", detail: "primary_score (Energy Score >= 0) is required" }) };
     }
     if (primaryScore !== null && primaryScore < 0) {
@@ -592,7 +957,8 @@ export async function recomputeViewFrontier(
   const stepMinAbsDelta = openEnded ? OPEN_ENDED_STEP_MIN_ABS_DELTA : rank.stepMinAbsDelta;
   const res = await db
     .prepare(
-      `SELECT id, state, role, primary_score, s_exploratory, s_precision, wall_s_median, cert_violations, frontier_step, created_at
+      `SELECT id, state, verification_tier, role, primary_score, paired_log_ratio_ci_lo, paired_log_ratio_median,
+              s_exploratory, s_precision, wall_s_median, cert_violations, frontier_step, created_at
        FROM submissions
        WHERE arena = ? AND hardware_profile = ? AND suite = ?
        ORDER BY created_at ASC, id ASC`
@@ -601,8 +967,11 @@ export async function recomputeViewFrontier(
     .all<{
       id: string;
       state: string;
+      verification_tier: string;
       role: string;
       primary_score: number | null;
+      paired_log_ratio_ci_lo: number | null;
+      paired_log_ratio_median: number | null;
       s_exploratory: number | null;
       s_precision: number | null;
       wall_s_median: number | null;
@@ -613,13 +982,14 @@ export async function recomputeViewFrontier(
 
   const rows = res.results ?? [];
 
-  // Initialize the frontier bar from the strongest verified baseline in this view so a contender
+  // Initialize the frontier bar from the strongest officially verified baseline in this view so a contender
   // that loses to an existing baseline never earns a frontier step.
   let bar: number | null = null;
   let satWall: number | null = null;
   for (const r of rows) {
     const validBaseline =
       r.state === "verified" &&
+      r.verification_tier === "official" &&
       r.role === "baseline" &&
       r.primary_score !== null &&
       Number.isFinite(Number(r.primary_score)) &&
@@ -642,8 +1012,8 @@ export async function recomputeViewFrontier(
   }
 
   const compareBatchBest = (a: (typeof rows)[number], b: (typeof rows)[number]): number => {
-    const sa = Number(a.primary_score);
-    const sb = Number(b.primary_score);
+    const sa = a.primary_score !== null ? Number(a.primary_score) : Number(a.paired_log_ratio_median ?? 0);
+    const sb = b.primary_score !== null ? Number(b.primary_score) : Number(b.paired_log_ratio_median ?? 0);
     if (Math.abs(sa - sb) > 1e-12) return rank.direction === "desc" ? sb - sa : sa - sb;
     if (openEnded) {
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -682,9 +1052,10 @@ export async function recomputeViewFrontier(
     const eligible = batch.filter(
       (r) =>
         r.state === "verified" &&
+        r.verification_tier === "official" &&
         r.role === "contender" &&
-        r.primary_score !== null &&
-        Number.isFinite(Number(r.primary_score)) &&
+        ((r.primary_score !== null && Number.isFinite(Number(r.primary_score))) ||
+          (r.paired_log_ratio_ci_lo !== null && Number.isFinite(Number(r.paired_log_ratio_ci_lo)) && Number(r.paired_log_ratio_ci_lo) > 0)) &&
         (arena !== "optimum" || r.cert_violations === null || Number(r.cert_violations) === 0)
     );
     if (!eligible.length) continue;
@@ -692,6 +1063,9 @@ export async function recomputeViewFrontier(
     // Filter to contenders that actually qualify against the current (bar, satWall) BEFORE choosing
     // the batch winner, so a higher-precision non-qualifying run never suppresses a qualifying speedup.
     const qualifies = (r: (typeof rows)[number]): boolean => {
+      if (r.primary_score === null) {
+        return r.paired_log_ratio_ci_lo !== null && Number(r.paired_log_ratio_ci_lo) > 0;
+      }
       const score = Number(r.primary_score);
       const wall = r.wall_s_median !== null && Number.isFinite(Number(r.wall_s_median)) && Number(r.wall_s_median) > 0
         ? Number(r.wall_s_median)
@@ -719,21 +1093,22 @@ export async function recomputeViewFrontier(
 
     qualifying.sort(compareBatchBest);
     const best = qualifying[0];
-    const score = Number(best.primary_score);
-    const wall = best.wall_s_median !== null && Number.isFinite(Number(best.wall_s_median)) && Number(best.wall_s_median) > 0
-      ? Number(best.wall_s_median)
-      : null;
-
     nextStepById.set(best.id, 1);
-    if (rank.direction === "desc") {
-      if (bar === null || score > bar) {
+    if (best.primary_score !== null) {
+      const score = Number(best.primary_score);
+      const wall = best.wall_s_median !== null && Number.isFinite(Number(best.wall_s_median)) && Number(best.wall_s_median) > 0
+        ? Number(best.wall_s_median)
+        : null;
+      if (rank.direction === "desc") {
+        if (bar === null || score > bar) {
+          bar = score;
+          satWall = unitScore && score >= 1 - 1e-12 ? wall : null;
+        } else if (unitScore && bar >= 1 - 1e-12 && score >= 1 - 1e-12 && wall !== null) {
+          satWall = wall;
+        }
+      } else {
         bar = score;
-        satWall = unitScore && score >= 1 - 1e-12 ? wall : null;
-      } else if (unitScore && bar >= 1 - 1e-12 && score >= 1 - 1e-12 && wall !== null) {
-        satWall = wall;
       }
-    } else {
-      bar = score;
     }
   }
 
@@ -1002,4 +1377,334 @@ export async function countActiveClaims(db: D1DatabaseLike): Promise<number> {
     .bind(nowIso())
     .first<{ n: number }>();
   return Number(row?.n ?? 0);
+}
+
+// ---------------------------------------------------------------------------
+// 3-Tier Community Donor Quorum & Pooling
+// ---------------------------------------------------------------------------
+
+export interface QuorumResult {
+  status: "skipped" | "pending" | "community" | "disputed" | "disputed_fail";
+  attempts: number;
+  agreeing: number;
+}
+
+function medianOf(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function meanOf(values: number[]): number | null {
+  if (values.length === 0) return null;
+  let sum = 0;
+  for (const v of values) sum += v;
+  return sum / values.length;
+}
+
+function finiteValues(list: Array<number | null | undefined>): number[] {
+  const outNums: number[] = [];
+  for (const x of list) {
+    const n = toFiniteNumber(x);
+    if (n !== null) outNums.push(n);
+  }
+  return outNums;
+}
+
+export function passingAttemptsAgree(a: VerificationAttemptRow, b: VerificationAttemptRow): boolean {
+  if (Number(a.passed) !== 1 || Number(b.passed) !== 1) return false;
+
+  const aMed = toFiniteNumber(a.paired_log_ratio_median);
+  const bMed = toFiniteNumber(b.paired_log_ratio_median);
+  if (aMed !== null && bMed !== null) {
+    const aLo = toFiniteNumber(a.paired_log_ratio_ci_lo);
+    const aHi = toFiniteNumber(a.paired_log_ratio_ci_hi);
+    const bLo = toFiniteNumber(b.paired_log_ratio_ci_lo);
+    const bHi = toFiniteNumber(b.paired_log_ratio_ci_hi);
+    if (aLo !== null && aHi !== null && bLo !== null && bHi !== null) {
+      const overlap = Math.max(aLo, bLo) <= Math.min(aHi, bHi) + 1e-12;
+      const halfWidthSum = 0.5 * ((aHi - aLo) + (bHi - bLo));
+      const tol = Math.max(0.10, halfWidthSum);
+      return overlap && Math.abs(aMed - bMed) <= tol + 1e-12;
+    }
+    return Math.abs(aMed - bMed) <= 0.10 + 1e-12;
+  }
+
+  const aPrimary = toFiniteNumber(a.primary_score);
+  const bPrimary = toFiniteNumber(b.primary_score);
+  if (aPrimary !== null && bPrimary !== null) {
+    const denom = Math.max(Math.abs(aPrimary), Math.abs(bPrimary), 1e-9);
+    return Math.abs(aPrimary - bPrimary) / denom <= 0.10 + 1e-12;
+  }
+
+  if ((aMed !== null) !== (bMed !== null)) return false;
+  return true;
+}
+
+function findAgreeingPassingCluster(attempts: VerificationAttemptRow[]): VerificationAttemptRow[] {
+  const passing = attempts.filter((a) => Number(a.passed) === 1);
+  if (passing.length < 2) return [];
+
+  // Prefer the largest pairwise-agreeing clique (typically size 2 or 3).
+  if (passing.length >= 3) {
+    for (let i = 0; i < passing.length; i += 1) {
+      for (let j = i + 1; j < passing.length; j += 1) {
+        if (!passingAttemptsAgree(passing[i], passing[j])) continue;
+        const clique = [passing[i], passing[j]];
+        for (let k = j + 1; k < passing.length; k += 1) {
+          if (clique.every((m) => passingAttemptsAgree(m, passing[k]))) {
+            clique.push(passing[k]);
+          }
+        }
+        if (clique.length >= 3) return clique;
+      }
+    }
+  }
+
+  for (let i = 0; i < passing.length; i += 1) {
+    for (let j = i + 1; j < passing.length; j += 1) {
+      if (passingAttemptsAgree(passing[i], passing[j])) {
+        return [passing[i], passing[j]];
+      }
+    }
+  }
+  return [];
+}
+
+/**
+ * Recomputes the community verification quorum for one non-official submission from all
+ * unflagged contributor `challenger` rows in `verification_attempts`.
+ *
+ * Used both on forward verdict arrival (1st donor, 2nd donor, 3rd tie-breaker) and on
+ * rollback (canary trap key revocation or admin handle purge). Never sets `frontier_step = 1`
+ * or `verification_tier = 'official'`.
+ */
+export async function recomputeCommunityQuorum(
+  db: D1DatabaseLike,
+  submissionId: string,
+  now: string,
+  latestMeta?: {
+    failureMode?: string | null;
+    evalDigest?: string | null;
+    metricsJson?: string | null;
+    timingMode?: string | null;
+  }
+): Promise<QuorumResult> {
+  const existing = await getSubmissionRow(db, submissionId);
+  if (
+    !existing ||
+    existing.verification_tier === "official" ||
+    existing.state === "verified" ||
+    existing.state === "retracted"
+  ) {
+    return { status: "skipped", attempts: 0, agreeing: 0 };
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT * FROM verification_attempts
+       WHERE submission_id = ? AND verifier_role = 'contributor' AND kind = 'challenger' AND flagged = 0
+       ORDER BY created_at ASC, id ASC`
+    )
+    .bind(submissionId)
+    .all<VerificationAttemptRow>();
+  const attempts = res.results ?? [];
+  const n = attempts.length;
+
+  const activeLeasesRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM verify_leases
+       WHERE submission_id = ? AND verifier_role = 'contributor' AND kind = 'challenger'
+         AND status = 'active' AND expires_at > ?`
+    )
+    .bind(submissionId, now)
+    .first<{ cnt: number }>();
+  const activeCount = Number(activeLeasesRow?.cnt ?? 0);
+
+  if (n < 2) {
+    const queueStatus = activeCount + n >= 2 ? "leased" : "queued";
+    await runBatch(db, [
+      db
+        .prepare(
+          `UPDATE submissions
+           SET verification_tier = 'claimed', community_verified_at = NULL,
+               state = 'claimed', state_reason = NULL, state_reason_source = NULL,
+               state_by = NULL, state_at = NULL, failure_mode = NULL,
+               incumbent_id = NULL, incumbent_sha256 = NULL,
+               paired_log_ratio_median = NULL, paired_log_ratio_ci_lo = NULL, paired_log_ratio_ci_hi = NULL,
+               paired_vs_nutpie_median = NULL, paired_vs_nutpie_ci_lo = NULL, paired_vs_nutpie_ci_hi = NULL,
+               bias_ess_per_1k_evals = NULL, primary_score = NULL,
+               frontier_step = 0, updated_at = ?
+           WHERE id = ? AND verification_tier <> 'official' AND state NOT IN ('verified', 'retracted')`
+        )
+        .bind(now, submissionId),
+      db
+        .prepare(
+          `INSERT INTO verify_queue (submission_id, arena, hardware_profile, suite, status, reason, attempts, created_at, updated_at)
+           SELECT id, arena, hardware_profile, suite, ?, 'quorum_pending', ?, ?, ?
+           FROM submissions
+           WHERE id = ? AND (source_sha IS NOT NULL OR artifact_ref IS NOT NULL) AND decision <> 'exploratory'
+           ON CONFLICT(submission_id) DO UPDATE SET
+             status = excluded.status,
+             result = NULL,
+             verifier = NULL,
+             updated_at = excluded.updated_at`
+        )
+        .bind(queueStatus, n, now, now, submissionId),
+    ]);
+    return { status: "pending", attempts: n, agreeing: 0 };
+  }
+
+  const cluster = findAgreeingPassingCluster(attempts);
+  if (cluster.length >= 2) {
+    const pairedMed = medianOf(finiteValues(cluster.map((a) => a.paired_log_ratio_median)));
+    const pairedLoRaw = meanOf(finiteValues(cluster.map((a) => a.paired_log_ratio_ci_lo)));
+    const pairedHiRaw = meanOf(finiteValues(cluster.map((a) => a.paired_log_ratio_ci_hi)));
+    const pairedLo = pairedMed !== null && pairedLoRaw !== null ? Math.min(pairedLoRaw, pairedMed) : pairedLoRaw;
+    const pairedHi = pairedMed !== null && pairedHiRaw !== null ? Math.max(pairedHiRaw, pairedMed) : pairedHiRaw;
+
+    const nutMed = medianOf(finiteValues(cluster.map((a) => a.paired_vs_nutpie_median)));
+    const nutLoRaw = meanOf(finiteValues(cluster.map((a) => a.paired_vs_nutpie_ci_lo)));
+    const nutHiRaw = meanOf(finiteValues(cluster.map((a) => a.paired_vs_nutpie_ci_hi)));
+    const nutLo = nutMed !== null && nutLoRaw !== null ? Math.min(nutLoRaw, nutMed) : nutLoRaw;
+    const nutHi = nutMed !== null && nutHiRaw !== null ? Math.max(nutHiRaw, nutMed) : nutHiRaw;
+
+    const biasEss = medianOf(finiteValues(cluster.map((a) => a.bias_ess_per_1k_evals)));
+    const primaryScore = medianOf(finiteValues(cluster.map((a) => a.primary_score)));
+    const incId = cluster.find((a) => a.incumbent_id)?.incumbent_id ?? existing.claimed_incumbent_id ?? null;
+    const incSha = cluster.find((a) => a.incumbent_sha256)?.incumbent_sha256 ?? existing.claimed_incumbent_sha256 ?? null;
+    const evalDigest = latestMeta?.evalDigest ?? cluster[cluster.length - 1].eval_digest ?? existing.eval_digest ?? null;
+    const lastVerifier = cluster[cluster.length - 1].verifier;
+    const reason = `community quorum (${cluster.length}/${n} independent donors)`;
+
+    await runBatch(db, [
+      db
+        .prepare(
+          `UPDATE submissions
+           SET verification_tier = 'community',
+               community_verified_at = COALESCE(community_verified_at, ?),
+               state = 'claimed',
+               state_reason = ?, state_reason_source = 'verifier', state_by = ?, state_at = ?,
+               failure_mode = NULL,
+               incumbent_id = ?, incumbent_sha256 = ?,
+               paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
+               paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
+               bias_ess_per_1k_evals = ?, primary_score = ?,
+               eval_digest = ?, metrics_json = COALESCE(?, metrics_json),
+               timing_mode = COALESCE(?, timing_mode),
+               frontier_step = 0, updated_at = ?
+           WHERE id = ? AND verification_tier <> 'official' AND state NOT IN ('verified', 'retracted')`
+        )
+        .bind(
+          now,
+          reason,
+          lastVerifier,
+          now,
+          incId,
+          incSha,
+          pairedMed,
+          pairedLo,
+          pairedHi,
+          nutMed,
+          nutLo,
+          nutHi,
+          biasEss,
+          primaryScore,
+          evalDigest,
+          latestMeta?.metricsJson ?? null,
+          latestMeta?.timingMode ?? null,
+          now,
+          submissionId
+        ),
+      // Revoke remaining open contributor leases now that community quorum is reached.
+      db
+        .prepare(
+          `UPDATE verify_leases
+           SET status = 'revoked'
+           WHERE submission_id = ? AND verifier_role = 'contributor' AND status = 'active'`
+        )
+        .bind(submissionId),
+      // Keep verify_queue open ('queued') so an official admin (--crown-only) can claim it.
+      db
+        .prepare(
+          `UPDATE verify_queue
+           SET status = 'queued', result = 'community_pass', verifier = ?,
+               lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE submission_id = ? AND status <> 'done'`
+        )
+        .bind(lastVerifier, now, submissionId),
+    ]);
+    return { status: "community", attempts: n, agreeing: cluster.length };
+  }
+
+  const failCount = attempts.filter((a) => Number(a.passed) === 0).length;
+  const lastVerifier = attempts[attempts.length - 1].verifier;
+  if (failCount >= 2) {
+    const reason = `community quorum fail (${failCount}/${n} independent donors)`;
+    await runBatch(db, [
+      db
+        .prepare(
+          `UPDATE submissions
+           SET verification_tier = 'claimed', community_verified_at = NULL,
+               state = 'disputed', state_reason = ?, state_reason_source = 'verifier',
+               state_by = ?, state_at = ?, failure_mode = ?,
+               incumbent_id = NULL, incumbent_sha256 = NULL,
+               paired_log_ratio_median = NULL, paired_log_ratio_ci_lo = NULL, paired_log_ratio_ci_hi = NULL,
+               paired_vs_nutpie_median = NULL, paired_vs_nutpie_ci_lo = NULL, paired_vs_nutpie_ci_hi = NULL,
+               bias_ess_per_1k_evals = NULL, primary_score = NULL,
+               frontier_step = 0, updated_at = ?
+           WHERE id = ? AND verification_tier <> 'official' AND state NOT IN ('verified', 'retracted')`
+        )
+        .bind(reason, lastVerifier, now, latestMeta?.failureMode ?? "disputed", now, submissionId),
+      db
+        .prepare(
+          `UPDATE verify_leases
+           SET status = 'revoked'
+           WHERE submission_id = ? AND verifier_role = 'contributor' AND status = 'active'`
+        )
+        .bind(submissionId),
+      db
+        .prepare(
+          `UPDATE verify_queue
+           SET status = 'done', result = 'fail', verifier = ?,
+               lease_token_hash = NULL, leased_by = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE submission_id = ?`
+        )
+        .bind(lastVerifier, now, submissionId),
+    ]);
+    return { status: "disputed_fail", attempts: n, agreeing: 0 };
+  }
+
+  // Disagreement between donors (e.g. 1 pass vs 1 fail, or disjoint CIs):
+  // mark disputed so a 3rd tie-breaking donor can lease it (when n < 3).
+  const queueStatus = n >= 3 ? "done" : activeCount + n >= 3 ? "leased" : "queued";
+  const reason =
+    n >= 3
+      ? `donor disagreement unresolved after ${n} attempts`
+      : `donor disagreement (${n} attempts); awaiting tie-breaker`;
+  await runBatch(db, [
+    db
+      .prepare(
+        `UPDATE submissions
+         SET verification_tier = 'claimed', community_verified_at = NULL,
+             state = 'disputed', state_reason = ?, state_reason_source = 'verifier',
+             state_by = ?, state_at = ?, failure_mode = 'disputed',
+             incumbent_id = NULL, incumbent_sha256 = NULL,
+             paired_log_ratio_median = NULL, paired_log_ratio_ci_lo = NULL, paired_log_ratio_ci_hi = NULL,
+             paired_vs_nutpie_median = NULL, paired_vs_nutpie_ci_lo = NULL, paired_vs_nutpie_ci_hi = NULL,
+             bias_ess_per_1k_evals = NULL, primary_score = NULL,
+             frontier_step = 0, updated_at = ?
+         WHERE id = ? AND verification_tier <> 'official' AND state NOT IN ('verified', 'retracted')`
+      )
+      .bind(reason, lastVerifier, now, now, submissionId),
+    db
+      .prepare(
+        `UPDATE verify_queue
+         SET status = ?, result = 'disputed', verifier = ?, updated_at = ?
+         WHERE submission_id = ?`
+      )
+      .bind(queueStatus, lastVerifier, now, submissionId),
+  ]);
+  return { status: "disputed", attempts: n, agreeing: 0 };
 }

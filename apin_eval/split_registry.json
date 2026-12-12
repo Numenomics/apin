@@ -1,0 +1,367 @@
+{
+ "schema": "apin.split_registry.v1",
+ "splits": [
+  "dev",
+  "val",
+  "holdout"
+ ],
+ "grades": {
+  "A": "exact analytic truth",
+  "B": "independent reference with agreeing split halves",
+  "C": "quarantined: no usable reference or disputed split halves"
+ },
+ "rule": "every family_key maps to exactly one split (zero family leakage); grade C targets are never scored for crowns",
+ "targets": [
+  {
+   "target_id": "eight_schools_noncentered",
+   "source": "models/manifest.json",
+   "family_key": "eight_schools",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "blr",
+   "source": "models/manifest.json",
+   "family_key": "sblrc_linear_regression",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "kidscore_momiq",
+   "source": "models/manifest.json",
+   "family_key": "kidiq_regression",
+   "split": "val",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "lsat_model",
+   "source": "models/manifest.json",
+   "family_key": "lsat_irt",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "23 split-half cells disputed (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "logmesquite_logvash",
+   "source": "models/manifest.json",
+   "family_key": "mesquite_regression",
+   "split": "val",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "wells_dist100_model",
+   "source": "models/manifest.json",
+   "family_key": "wells_logistic",
+   "split": "holdout",
+   "reference_grade": "B",
+   "grade_note": "local reference; split halves agree (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "diamonds",
+   "source": "models/manifest.json",
+   "family_key": "diamonds_regression",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "radon_partially_pooled_noncentered",
+   "source": "models/manifest.json",
+   "family_key": "radon_hierarchical",
+   "split": "dev",
+   "reference_grade": "C",
+   "grade_note": "49 split-half cells disputed (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "radon_variable_intercept_slope_noncentered",
+   "source": "models/manifest.json",
+   "family_key": "radon_hierarchical",
+   "split": "dev",
+   "reference_grade": "C",
+   "grade_note": "23 split-half cells disputed (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "dogs_hierarchical",
+   "source": "models/manifest.json",
+   "family_key": "dogs_avoidance",
+   "split": "val",
+   "reference_grade": "B",
+   "grade_note": "local reference; split halves agree (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "pilots",
+   "source": "models/manifest.json",
+   "family_key": "pilots_hierarchical",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "local reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "hier_2pl",
+   "source": "models/manifest.json",
+   "family_key": "sat_2pl_irt",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "5 split-half cells disputed (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "gp_regr",
+   "source": "models/manifest.json",
+   "family_key": "gp_poisson_regression",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "kronecker_gp",
+   "source": "models/manifest.json",
+   "family_key": "gp_kronecker_grid",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "no reference posterior",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "accel_gp",
+   "source": "models/manifest.json",
+   "family_key": "gp_mcycle_accel",
+   "split": "val",
+   "reference_grade": "C",
+   "grade_note": "1 split-half cells disputed (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "bym2_offset_only",
+   "source": "models/manifest.json",
+   "family_key": "bym2_spatial_nyc",
+   "split": "dev",
+   "reference_grade": "C",
+   "grade_note": "20 split-half cells disputed (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "eight_schools_centered",
+   "source": "models/manifest.json",
+   "family_key": "eight_schools",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "garch11",
+   "source": "models/manifest.json",
+   "family_key": "garch_volatility",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "lotka_volterra",
+   "source": "models/manifest.json",
+   "family_key": "ode_lotka_volterra",
+   "split": "holdout",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "low_dim_gauss_mix",
+   "source": "models/manifest.json",
+   "family_key": "gaussian_mixture_lowdim",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "public"
+  },
+  {
+   "target_id": "arma11",
+   "source": "models/manifest.json",
+   "family_key": "arma_timeseries",
+   "split": "holdout",
+   "reference_grade": "B",
+   "grade_note": "posteriordb reference; split halves agree (BH, alpha=0.01)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "exact_bimodal_2d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_gaussian_mixture",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form mixture truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "exact_multimodal_4d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_gaussian_mixture",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form mixture truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "exact_student_t_4d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_student_t",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form multivariate-t truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "exact_funnel_10d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_neal_funnel",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form funnel truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "ill_cond_gaussian_100d",
+   "source": "apin_eval/manifests.py",
+   "family_key": "analytic_ill_cond_gaussian",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form Gaussian truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "student_t_mix_10d",
+   "source": "apin_eval/manifests.py",
+   "family_key": "analytic_student_t",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form t-mixture truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "research_cross",
+   "source": "research/cross",
+   "family_key": "research_rotated_counts",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "independent quadrature reference",
+   "bench": "public"
+  },
+  {
+   "target_id": "research_slices",
+   "source": "research/slices",
+   "family_key": "eight_schools",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "preregistered panel; shares eight-schools data family",
+   "bench": "public"
+  },
+  {
+   "target_id": "stiff_robertson",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_robertson_kinetics",
+   "split": "val",
+   "reference_grade": "B",
+   "grade_note": "pinned verified posterior reference (canonical seed)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "robertson_mf",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_robertson_kinetics",
+   "split": "val",
+   "reference_grade": "C",
+   "grade_note": "no frozen split-half posterior reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "stiff_fhn_neuron",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_fhn_neuron",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "no frozen split-half posterior reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "darcy_1d_nested_32",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_darcy_flow",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "no frozen split-half posterior reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "darcy_1d_nested_128",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_darcy_flow",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "no frozen split-half posterior reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "darcy_1d_nested_512",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_darcy_flow",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "no frozen split-half posterior reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "darcy_2d_mf",
+   "source": "apin_eval/sciml_targets.py",
+   "family_key": "sciml_darcy_flow",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "no frozen split-half posterior reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "gpu_blr_50k_64d",
+   "source": "apin_eval/gpu_targets.py",
+   "family_key": "gpu_logistic_regression",
+   "split": "val",
+   "reference_grade": "B",
+   "grade_note": "defensive Student-t IS reference around Newton MAP",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "gpu_hier_500g_20k",
+   "source": "apin_eval/gpu_targets.py",
+   "family_key": "gpu_hierarchical_regression",
+   "split": "holdout",
+   "reference_grade": "B",
+   "grade_note": "marginal IS reference",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "gpu_highd_bimodal_64d",
+   "source": "apin_eval/gpu_targets.py",
+   "family_key": "analytic_gaussian_mixture",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form mixture truth",
+   "bench": "public"
+  }
+ ]
+}

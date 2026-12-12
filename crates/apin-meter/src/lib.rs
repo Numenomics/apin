@@ -1,0 +1,1879 @@
+//! `apin-meter`: 22-symbol BridgeStan 2.9 C-ABI atomic metering and budget-enforcement proxy.
+//!
+//! Designed to be `dlopen`-ed transparently as a drop-in BridgeStan `.so` by `nutpie`,
+//! `walnutpie`, `numenomics-stan`, or any BridgeStan 2.9 caller while enforcing hard evaluation
+//! budgets, counting non-finite outputs, and serializing non-`STAN_THREADS=true` Stan models.
+
+#![allow(non_upper_case_globals)]
+#![allow(clippy::missing_safety_doc)]
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+// ---------------------------------------------------------------------------
+// BridgeStan 2.9.0 Version Globals (3 symbols)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub static bs_major_version: c_int = 2;
+
+#[no_mangle]
+pub static bs_minor_version: c_int = 9;
+
+#[no_mangle]
+pub static bs_patch_version: c_int = 0;
+
+// ---------------------------------------------------------------------------
+// Exported Atomic Counters & Control API
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub static BS_METER_CALLS_LOG_DENSITY: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_CALLS_LOG_DENSITY_GRADIENT: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_CALLS_LOG_DENSITY_HESSIAN: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_CALLS_LOG_DENSITY_HVP: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_CALLS_PARAM_CONSTRAIN: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_CALLS_PARAM_UNCONSTRAIN: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_NAN_INF_REJECTS: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_BUDGET_REJECTS: AtomicU64 = AtomicU64::new(0);
+
+static TOTAL_EVALS: AtomicU64 = AtomicU64::new(0);
+static MAX_EVALS: AtomicU64 = AtomicU64::new(0);
+static BUDGET_SET_BY_API: AtomicBool = AtomicBool::new(false);
+static PRINT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApinMeterCounts {
+    pub log_density: u64,
+    pub log_density_gradient: u64,
+    pub log_density_hessian: u64,
+    pub log_density_hvp: u64,
+    pub param_constrain: u64,
+    pub param_unconstrain: u64,
+    pub nan_inf_rejects: u64,
+    pub budget_rejects: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Underlying BridgeStan 2.9 Function Pointer Types
+// ---------------------------------------------------------------------------
+
+type BsModelConstructFn =
+    unsafe extern "C" fn(*const c_char, c_uint, *mut *mut c_char) -> *mut c_void;
+type BsModelDestructFn = unsafe extern "C" fn(*mut c_void);
+type BsFreeErrorMsgFn = unsafe extern "C" fn(*mut c_char);
+type BsNameFn = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type BsModelInfoFn = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type BsParamUncNumFn = unsafe extern "C" fn(*const c_void) -> c_int;
+type BsParamNumFn = unsafe extern "C" fn(*const c_void, bool, bool) -> c_int;
+type BsParamNamesFn = unsafe extern "C" fn(*const c_void, bool, bool) -> *const c_char;
+type BsParamUncNamesFn = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type BsLogDensityFn = unsafe extern "C" fn(
+    *const c_void,
+    bool,
+    bool,
+    *const c_double,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsLogDensityGradientFn = unsafe extern "C" fn(
+    *const c_void,
+    bool,
+    bool,
+    *const c_double,
+    *mut c_double,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsLogDensityHessianFn = unsafe extern "C" fn(
+    *const c_void,
+    bool,
+    bool,
+    *const c_double,
+    *mut c_double,
+    *mut c_double,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsLogDensityHvpFn = unsafe extern "C" fn(
+    *const c_void,
+    bool,
+    bool,
+    *const c_double,
+    *const c_double,
+    *mut c_double,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsParamConstrainFn = unsafe extern "C" fn(
+    *const c_void,
+    bool,
+    bool,
+    *const c_double,
+    *mut c_double,
+    *mut c_void,
+    *mut *mut c_char,
+) -> c_int;
+type BsParamUnconstrainFn = unsafe extern "C" fn(
+    *const c_void,
+    *const c_double,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsParamUnconstrainJsonFn = unsafe extern "C" fn(
+    *const c_void,
+    *const c_char,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsParamInitializeFn = unsafe extern "C" fn(
+    *const c_void,
+    *const c_char,
+    *mut c_void,
+    c_double,
+    c_int,
+    bool,
+    *mut c_double,
+    *mut *mut c_char,
+) -> c_int;
+type BsRngConstructFn = unsafe extern "C" fn(c_uint, *mut *mut c_char) -> *mut c_void;
+type BsRngDestructFn = unsafe extern "C" fn(*mut c_void);
+type BsSetPrintCallbackFn = unsafe extern "C" fn(*const c_void, *mut *mut c_char) -> c_int;
+
+struct RealLib {
+    handle: *mut c_void,
+    serial_lock: Mutex<()>,
+    bs_model_construct: BsModelConstructFn,
+    bs_model_destruct: BsModelDestructFn,
+    bs_free_error_msg: BsFreeErrorMsgFn,
+    bs_name: BsNameFn,
+    bs_model_info: BsModelInfoFn,
+    bs_param_unc_num: BsParamUncNumFn,
+    bs_param_num: BsParamNumFn,
+    bs_param_names: BsParamNamesFn,
+    bs_param_unc_names: BsParamUncNamesFn,
+    bs_log_density: BsLogDensityFn,
+    bs_log_density_gradient: BsLogDensityGradientFn,
+    bs_log_density_hessian: BsLogDensityHessianFn,
+    bs_log_density_hvp: BsLogDensityHvpFn,
+    bs_param_constrain: BsParamConstrainFn,
+    bs_param_unconstrain: BsParamUnconstrainFn,
+    bs_param_unconstrain_json: BsParamUnconstrainJsonFn,
+    bs_param_initialize: Option<BsParamInitializeFn>,
+    bs_rng_construct: BsRngConstructFn,
+    bs_rng_destruct: BsRngDestructFn,
+    bs_set_print_callback: Option<BsSetPrintCallbackFn>,
+}
+
+unsafe impl Send for RealLib {}
+unsafe impl Sync for RealLib {}
+
+impl Drop for RealLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                libc::dlclose(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+    // Clear any previous dlerror before dlsym.
+    let _ = libc::dlerror();
+    let ptr = libc::dlsym(handle, name.as_ptr() as *const c_char);
+    if ptr.is_null() {
+        let err_ptr = libc::dlerror();
+        let detail = if err_ptr.is_null() {
+            "symbol not found".to_string()
+        } else {
+            CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+        };
+        let sym_name = CStr::from_bytes_with_nul(name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "<invalid>".to_string());
+        return Err(format!("apin_meter: missing symbol {sym_name}: {detail}"));
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+impl RealLib {
+    fn load(path: &str) -> Result<Self, String> {
+        let c_path = CString::new(path)
+            .map_err(|_| "apin_meter: real_so_path contains interior NUL".to_string())?;
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let err_ptr = unsafe { libc::dlerror() };
+            let detail = if err_ptr.is_null() {
+                "unknown dlopen failure".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() }
+            };
+            return Err(format!("apin_meter: dlopen({path}) failed: {detail}"));
+        }
+
+        let init = (|| -> Result<Self, String> {
+            unsafe {
+                let bs_log_density_hvp =
+                    match load_sym::<BsLogDensityHvpFn>(handle, b"bs_log_density_hessian_vector_product\0") {
+                        Ok(f) => f,
+                        Err(_) => load_sym::<BsLogDensityHvpFn>(handle, b"bs_log_density_hvp\0")?,
+                    };
+                let bs_set_print_callback =
+                    load_sym::<BsSetPrintCallbackFn>(handle, b"bs_set_print_callback\0").ok();
+                let lib = Self {
+                    handle,
+                    serial_lock: Mutex::new(()),
+                    bs_model_construct: load_sym(handle, b"bs_model_construct\0")?,
+                    bs_model_destruct: load_sym(handle, b"bs_model_destruct\0")?,
+                    bs_free_error_msg: load_sym(handle, b"bs_free_error_msg\0")?,
+                    bs_name: load_sym(handle, b"bs_name\0")?,
+                    bs_model_info: load_sym(handle, b"bs_model_info\0")?,
+                    bs_param_unc_num: load_sym(handle, b"bs_param_unc_num\0")?,
+                    bs_param_num: load_sym(handle, b"bs_param_num\0")?,
+                    bs_param_names: load_sym(handle, b"bs_param_names\0")?,
+                    bs_param_unc_names: load_sym(handle, b"bs_param_unc_names\0")?,
+                    bs_log_density: load_sym(handle, b"bs_log_density\0")?,
+                    bs_log_density_gradient: load_sym(handle, b"bs_log_density_gradient\0")?,
+                    bs_log_density_hessian: load_sym(handle, b"bs_log_density_hessian\0")?,
+                    bs_log_density_hvp,
+                    bs_param_constrain: load_sym(handle, b"bs_param_constrain\0")?,
+                    bs_param_unconstrain: load_sym(handle, b"bs_param_unconstrain\0")?,
+                    bs_param_unconstrain_json: load_sym(handle, b"bs_param_unconstrain_json\0")?,
+                    bs_param_initialize: load_sym(handle, b"bs_param_initialize\0").ok(),
+                    bs_rng_construct: load_sym(handle, b"bs_rng_construct\0")?,
+                    bs_rng_destruct: load_sym(handle, b"bs_rng_destruct\0")?,
+                    bs_set_print_callback,
+                };
+                // Forward any print callback that was configured before this .so was loaded.
+                let cb = PRINT_CALLBACK.load(Ordering::Relaxed);
+                if cb != 0 {
+                    if let Some(f) = lib.bs_set_print_callback {
+                        let mut err: *mut c_char = ptr::null_mut();
+                        let _ = f(cb as *const c_void, &mut err as *mut *mut c_char);
+                        if !err.is_null() {
+                            (lib.bs_free_error_msg)(err);
+                        }
+                    }
+                }
+                Ok(lib)
+            }
+        })();
+
+        if init.is_err() {
+            unsafe {
+                libc::dlclose(handle);
+            }
+        }
+        init
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Registries (Library Cache, Active Models/RNGs, Error Ownership)
+// ---------------------------------------------------------------------------
+
+struct LibRegistry {
+    configured_path: Option<String>,
+    default_lib: Option<Arc<RealLib>>,
+    libs_by_path: Option<HashMap<String, Arc<RealLib>>>,
+}
+
+impl LibRegistry {
+    const fn new() -> Self {
+        Self {
+            configured_path: None,
+            default_lib: None,
+            libs_by_path: None,
+        }
+    }
+}
+
+static LIB_REGISTRY: Mutex<LibRegistry> = Mutex::new(LibRegistry::new());
+static ACTIVE_MODELS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static ACTIVE_RNGS: Mutex<Option<HashMap<usize, Arc<RealLib>>>> = Mutex::new(None);
+static PROXY_ERRORS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static REAL_ERRORS: Mutex<Option<HashMap<usize, Arc<RealLib>>>> = Mutex::new(None);
+
+fn get_or_load_lib(path: &str) -> Result<Arc<RealLib>, String> {
+    if path.is_empty() {
+        return Err("apin_meter: real_so_path must not be empty".to_string());
+    }
+    {
+        let reg = LIB_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lib) = reg.libs_by_path.as_ref().and_then(|m| m.get(path)) {
+            return Ok(Arc::clone(lib));
+        }
+    }
+    // Load outside the lock so dlopen doesn't block other lookups.
+    let loaded = Arc::new(RealLib::load(path)?);
+    let mut reg = LIB_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = Arc::clone(
+        reg.libs_by_path
+            .get_or_insert_with(HashMap::new)
+            .entry(path.to_string())
+            .or_insert_with(|| Arc::clone(&loaded)),
+    );
+    if reg.default_lib.is_none() {
+        reg.default_lib = Some(Arc::clone(&entry));
+    }
+    Ok(entry)
+}
+
+fn resolve_default_lib() -> Result<Arc<RealLib>, String> {
+    let configured = {
+        let reg = LIB_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref p) = reg.configured_path {
+            Some(p.clone())
+        } else if let Some(ref lib) = reg.default_lib {
+            return Ok(Arc::clone(lib));
+        } else {
+            None
+        }
+    };
+    if let Some(path) = configured {
+        return get_or_load_lib(&path);
+    }
+    match std::env::var("APIN_METER_REAL_SO") {
+        Ok(p) if !p.is_empty() => get_or_load_lib(&p),
+        _ => Err(
+            "apin_meter: no real BridgeStan .so configured (set APIN_METER_REAL_SO, call apin_meter_configure, or pass __apin_real_so envelope)"
+                .to_string(),
+        ),
+    }
+}
+
+struct MeteredModel {
+    real_model: *mut c_void,
+    lib: Arc<RealLib>,
+    dim: usize,
+    stan_threads: bool,
+}
+
+unsafe impl Send for MeteredModel {}
+unsafe impl Sync for MeteredModel {}
+
+/// Allocate a C-string via `libc::malloc` and track it in `PROXY_ERRORS` so
+/// `bs_free_error_msg` frees it with `libc::free` instead of calling the real `.so`.
+unsafe fn set_proxy_error(err_out: *mut *mut c_char, msg: &str) {
+    if err_out.is_null() {
+        return;
+    }
+    let clean: Vec<u8> = msg.bytes().map(|b| if b == 0 { b'?' } else { b }).collect();
+    let ptr = libc::malloc(clean.len() + 1) as *mut u8;
+    if ptr.is_null() {
+        *err_out = ptr::null_mut();
+        return;
+    }
+    if !clean.is_empty() {
+        ptr::copy_nonoverlapping(clean.as_ptr(), ptr, clean.len());
+    }
+    *ptr.add(clean.len()) = 0;
+    let c_ptr = ptr as *mut c_char;
+    {
+        let mut set = PROXY_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        set.get_or_insert_with(HashSet::new).insert(c_ptr as usize);
+    }
+    *err_out = c_ptr;
+}
+
+unsafe fn record_real_error(err_out: *mut *mut c_char, real_err: *mut c_char, lib: &Arc<RealLib>) {
+    if !real_err.is_null() {
+        let mut map = REAL_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_or_insert_with(HashMap::new)
+            .insert(real_err as usize, Arc::clone(lib));
+    }
+    if !err_out.is_null() {
+        *err_out = real_err;
+    } else if !real_err.is_null() {
+        (lib.bs_free_error_msg)(real_err);
+        let mut map = REAL_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut() {
+            m.remove(&(real_err as usize));
+        }
+    }
+}
+
+fn info_has_stan_threads_true(info: &str) -> bool {
+    info.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .any(|tok| tok == "STAN_THREADS=true")
+}
+
+fn try_reserve_eval_slot(error_msg: *mut *mut c_char) -> bool {
+    let budget = MAX_EVALS.load(Ordering::SeqCst);
+    if budget == 0 {
+        TOTAL_EVALS.fetch_add(1, Ordering::SeqCst);
+        return true;
+    }
+    let mut cur = TOTAL_EVALS.load(Ordering::SeqCst);
+    loop {
+        if cur >= budget {
+            BS_METER_BUDGET_REJECTS.fetch_add(1, Ordering::SeqCst);
+            unsafe {
+                set_proxy_error(error_msg, "apin_meter: evaluation budget exceeded");
+            }
+            return false;
+        }
+        match TOTAL_EVALS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn maybe_init_budget_from_env() -> Result<(), String> {
+    if BUDGET_SET_BY_API.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if let Ok(raw) = std::env::var("APIN_METER_MAX_EVALS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed: u64 = trimmed
+                .parse()
+                .map_err(|e| format!("apin_meter: invalid APIN_METER_MAX_EVALS '{raw}': {e}"))?;
+            MAX_EVALS.store(parsed, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+enum UnwrappedData {
+    PassThrough(*const c_char),
+    Enveloped {
+        real_so: String,
+        real_data: Option<CString>,
+    },
+}
+
+fn parse_envelope_value(val: &serde_json::Value) -> Result<Option<(String, Option<CString>)>, String> {
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
+    let Some(real_so_val) = obj.get("__apin_real_so") else {
+        return Ok(None);
+    };
+    let real_so = real_so_val
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "apin_meter: __apin_real_so must be a non-empty string".to_string())?
+        .to_string();
+
+    let real_data = match obj.get("__apin_real_data") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            if s.is_empty() {
+                None
+            } else {
+                Some(
+                    CString::new(s.as_str())
+                        .map_err(|_| "apin_meter: __apin_real_data contains interior NUL".to_string())?,
+                )
+            }
+        }
+        Some(other) => {
+            let serialized = other.to_string();
+            Some(
+                CString::new(serialized)
+                    .map_err(|_| "apin_meter: __apin_real_data contains interior NUL".to_string())?,
+            )
+        }
+    };
+    Ok(Some((real_so, real_data)))
+}
+
+unsafe fn unwrap_construct_data(data: *const c_char) -> Result<UnwrappedData, String> {
+    if data.is_null() {
+        return Ok(UnwrappedData::PassThrough(ptr::null()));
+    }
+    let s = CStr::from_ptr(data)
+        .to_str()
+        .map_err(|e| format!("apin_meter: data is not valid UTF-8: {e}"))?;
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(s) {
+        if let Some((real_so, real_data)) = parse_envelope_value(&val)? {
+            return Ok(UnwrappedData::Enveloped { real_so, real_data });
+        }
+        return Ok(UnwrappedData::PassThrough(data));
+    }
+
+    // Also support an envelope stored in a JSON file path.
+    if !s.trim_start().starts_with('{') && Path::new(s).is_file() {
+        if let Ok(contents) = std::fs::read_to_string(s) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&contents) {
+                if let Some((real_so, real_data)) = parse_envelope_value(&val)? {
+                    return Ok(UnwrappedData::Enveloped { real_so, real_data });
+                }
+            }
+        }
+    }
+
+    Ok(UnwrappedData::PassThrough(data))
+}
+
+unsafe fn slice_is_finite(ptr: *const c_double, len: usize) -> bool {
+    if ptr.is_null() {
+        return true;
+    }
+    std::slice::from_raw_parts(ptr, len)
+        .iter()
+        .all(|v| v.is_finite())
+}
+
+// ---------------------------------------------------------------------------
+// Explicit C Control API
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn apin_meter_configure(real_so_path: *const c_char, max_evals: u64) -> c_int {
+    if real_so_path.is_null() {
+        return -1;
+    }
+    let Ok(path) = CStr::from_ptr(real_so_path).to_str() else {
+        return -1;
+    };
+    let Ok(lib) = get_or_load_lib(path) else {
+        return -1;
+    };
+    {
+        let mut reg = LIB_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.configured_path = Some(path.to_string());
+        reg.default_lib = Some(lib);
+    }
+    MAX_EVALS.store(max_evals, Ordering::SeqCst);
+    BUDGET_SET_BY_API.store(true, Ordering::SeqCst);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn apin_meter_reset_counts() {
+    BS_METER_CALLS_LOG_DENSITY.store(0, Ordering::SeqCst);
+    BS_METER_CALLS_LOG_DENSITY_GRADIENT.store(0, Ordering::SeqCst);
+    BS_METER_CALLS_LOG_DENSITY_HESSIAN.store(0, Ordering::SeqCst);
+    BS_METER_CALLS_LOG_DENSITY_HVP.store(0, Ordering::SeqCst);
+    BS_METER_CALLS_PARAM_CONSTRAIN.store(0, Ordering::SeqCst);
+    BS_METER_CALLS_PARAM_UNCONSTRAIN.store(0, Ordering::SeqCst);
+    BS_METER_NAN_INF_REJECTS.store(0, Ordering::SeqCst);
+    BS_METER_BUDGET_REJECTS.store(0, Ordering::SeqCst);
+    TOTAL_EVALS.store(0, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn apin_meter_set_budget(max_evals: u64) {
+    MAX_EVALS.store(max_evals, Ordering::SeqCst);
+    BUDGET_SET_BY_API.store(true, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn apin_meter_get_counts(out: *mut ApinMeterCounts) {
+    if out.is_null() {
+        return;
+    }
+    *out = ApinMeterCounts {
+        log_density: BS_METER_CALLS_LOG_DENSITY.load(Ordering::SeqCst),
+        log_density_gradient: BS_METER_CALLS_LOG_DENSITY_GRADIENT.load(Ordering::SeqCst),
+        log_density_hessian: BS_METER_CALLS_LOG_DENSITY_HESSIAN.load(Ordering::SeqCst),
+        log_density_hvp: BS_METER_CALLS_LOG_DENSITY_HVP.load(Ordering::SeqCst),
+        param_constrain: BS_METER_CALLS_PARAM_CONSTRAIN.load(Ordering::SeqCst),
+        param_unconstrain: BS_METER_CALLS_PARAM_UNCONSTRAIN.load(Ordering::SeqCst),
+        nan_inf_rejects: BS_METER_NAN_INF_REJECTS.load(Ordering::SeqCst),
+        budget_rejects: BS_METER_BUDGET_REJECTS.load(Ordering::SeqCst),
+    };
+}
+
+fn forward_print_callback_to_lib(lib: &RealLib, callback: usize) {
+    if let Some(f) = lib.bs_set_print_callback {
+        let mut err: *mut c_char = ptr::null_mut();
+        let _ = unsafe { f(callback as *const c_void, &mut err as *mut *mut c_char) };
+        if !err.is_null() {
+            unsafe { (lib.bs_free_error_msg)(err) };
+        }
+    }
+}
+
+fn forward_print_callback_to_loaded(callback: usize) {
+    let libs: Vec<Arc<RealLib>> = {
+        let reg = LIB_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<Arc<RealLib>> = Vec::new();
+        if let Some(default) = reg.default_lib.as_ref() {
+            out.push(Arc::clone(default));
+        }
+        if let Some(map) = reg.libs_by_path.as_ref() {
+            for lib in map.values() {
+                if !out.iter().any(|p| Arc::ptr_eq(p, lib)) {
+                    out.push(Arc::clone(lib));
+                }
+            }
+        }
+        out
+    };
+    for lib in libs {
+        forward_print_callback_to_lib(&lib, callback);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BridgeStan 2.9 C-ABI Proxy Functions
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_set_print_callback(
+    callback: *const c_void,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    let cb = callback as usize;
+    PRINT_CALLBACK.store(cb, Ordering::SeqCst);
+    forward_print_callback_to_loaded(cb);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_model_construct(
+    data: *const c_char,
+    seed: c_uint,
+    error_msg: *mut *mut c_char,
+) -> *mut c_void {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if let Err(e) = maybe_init_budget_from_env() {
+        set_proxy_error(error_msg, &e);
+        return ptr::null_mut();
+    }
+
+    let unwrapped = match unwrap_construct_data(data) {
+        Ok(u) => u,
+        Err(e) => {
+            set_proxy_error(error_msg, &e);
+            return ptr::null_mut();
+        }
+    };
+
+    let (lib, forwarded_cstr, raw_data_ptr): (Arc<RealLib>, Option<CString>, *const c_char) =
+        match unwrapped {
+            UnwrappedData::Enveloped { real_so, real_data } => {
+                let lib = match get_or_load_lib(&real_so) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        set_proxy_error(error_msg, &e);
+                        return ptr::null_mut();
+                    }
+                };
+                let ptr = real_data.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+                (lib, real_data, ptr)
+            }
+            UnwrappedData::PassThrough(ptr) => {
+                let lib = match resolve_default_lib() {
+                    Ok(l) => l,
+                    Err(e) => {
+                        set_proxy_error(error_msg, &e);
+                        return ptr::null_mut();
+                    }
+                };
+                (lib, None, ptr)
+            }
+        };
+
+    let _keep_alive = &forwarded_cstr;
+    let _guard = lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let real_model = (lib.bs_model_construct)(raw_data_ptr, seed, &mut real_err);
+    if real_model.is_null() {
+        if !real_err.is_null() {
+            record_real_error(error_msg, real_err, &lib);
+        } else {
+            set_proxy_error(error_msg, "apin_meter: real bs_model_construct returned null");
+        }
+        return ptr::null_mut();
+    }
+
+    let dim = (lib.bs_param_unc_num)(real_model);
+    if dim <= 0 {
+        (lib.bs_model_destruct)(real_model);
+        set_proxy_error(error_msg, &format!("apin_meter: invalid bs_param_unc_num={dim}"));
+        return ptr::null_mut();
+    }
+
+    let info_ptr = (lib.bs_model_info)(real_model);
+    let stan_threads = if info_ptr.is_null() {
+        false
+    } else {
+        info_has_stan_threads_true(&CStr::from_ptr(info_ptr).to_string_lossy())
+    };
+    drop(_guard);
+
+    let boxed = Box::new(MeteredModel {
+        real_model,
+        lib,
+        dim: dim as usize,
+        stan_threads,
+    });
+    let raw = Box::into_raw(boxed) as *mut c_void;
+    {
+        let mut models = ACTIVE_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+        models.get_or_insert_with(HashSet::new).insert(raw as usize);
+    }
+    raw
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_model_destruct(model: *mut c_void) {
+    if model.is_null() {
+        return;
+    }
+    let known = {
+        let mut models = ACTIVE_MODELS.lock().unwrap_or_else(|e| e.into_inner());
+        models
+            .as_mut()
+            .map(|set| set.remove(&(model as usize)))
+            .unwrap_or(false)
+    };
+    if !known {
+        return;
+    }
+    let boxed = Box::from_raw(model as *mut MeteredModel);
+    if !boxed.real_model.is_null() {
+        let _guard = boxed
+            .lib
+            .serial_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (boxed.lib.bs_model_destruct)(boxed.real_model);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_free_error_msg(error_msg: *mut c_char) {
+    if error_msg.is_null() {
+        return;
+    }
+    let addr = error_msg as usize;
+    let is_proxy = {
+        let mut set = PROXY_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        set.as_mut().map(|s| s.remove(&addr)).unwrap_or(false)
+    };
+    if is_proxy {
+        libc::free(error_msg as *mut c_void);
+        return;
+    }
+    let real_lib = {
+        let mut map = REAL_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_mut().and_then(|m| m.remove(&addr))
+    };
+    if let Some(lib) = real_lib {
+        (lib.bs_free_error_msg)(error_msg);
+        return;
+    }
+    if let Ok(lib) = resolve_default_lib() {
+        (lib.bs_free_error_msg)(error_msg);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_name(model: *const c_void) -> *const c_char {
+    if model.is_null() {
+        return ptr::null();
+    }
+    let m = &*(model as *const MeteredModel);
+    let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (m.lib.bs_name)(m.real_model)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_model_info(model: *const c_void) -> *const c_char {
+    if model.is_null() {
+        return ptr::null();
+    }
+    let m = &*(model as *const MeteredModel);
+    let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (m.lib.bs_model_info)(m.real_model)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_unc_num(model: *const c_void) -> c_int {
+    if model.is_null() {
+        return -1;
+    }
+    let m = &*(model as *const MeteredModel);
+    let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (m.lib.bs_param_unc_num)(m.real_model)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_num(
+    model: *const c_void,
+    include_tp: bool,
+    include_gq: bool,
+) -> c_int {
+    if model.is_null() {
+        return -1;
+    }
+    let m = &*(model as *const MeteredModel);
+    let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (m.lib.bs_param_num)(m.real_model, include_tp, include_gq)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_names(
+    model: *const c_void,
+    include_tp: bool,
+    include_gq: bool,
+) -> *const c_char {
+    if model.is_null() {
+        return ptr::null();
+    }
+    let m = &*(model as *const MeteredModel);
+    let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (m.lib.bs_param_names)(m.real_model, include_tp, include_gq)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_unc_names(model: *const c_void) -> *const c_char {
+    if model.is_null() {
+        return ptr::null();
+    }
+    let m = &*(model as *const MeteredModel);
+    let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    (m.lib.bs_param_unc_names)(m.real_model)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density(
+    model: *const c_void,
+    propto: bool,
+    jacobian: bool,
+    theta: *const c_double,
+    lp: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    if !try_reserve_eval_slot(error_msg) {
+        return 1;
+    }
+    BS_METER_CALLS_LOG_DENSITY.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_log_density)(m.real_model, propto, jacobian, theta, lp, &mut real_err)
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+
+    let lp_finite = lp.is_null() || (*lp).is_finite();
+    if rc != 0 || !lp_finite {
+        BS_METER_NAN_INF_REJECTS.fetch_add(1, Ordering::SeqCst);
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density_gradient(
+    model: *const c_void,
+    propto: bool,
+    jacobian: bool,
+    theta: *const c_double,
+    lp: *mut c_double,
+    grad: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    if !try_reserve_eval_slot(error_msg) {
+        return 1;
+    }
+    BS_METER_CALLS_LOG_DENSITY_GRADIENT.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_log_density_gradient)(m.real_model, propto, jacobian, theta, lp, grad, &mut real_err)
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+
+    let lp_finite = lp.is_null() || (*lp).is_finite();
+    let grad_finite = slice_is_finite(grad, m.dim);
+    if rc != 0 || !lp_finite || !grad_finite {
+        BS_METER_NAN_INF_REJECTS.fetch_add(1, Ordering::SeqCst);
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density_hessian(
+    model: *const c_void,
+    propto: bool,
+    jacobian: bool,
+    theta: *const c_double,
+    lp: *mut c_double,
+    grad: *mut c_double,
+    hess: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    if !try_reserve_eval_slot(error_msg) {
+        return 1;
+    }
+    BS_METER_CALLS_LOG_DENSITY_HESSIAN.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_log_density_hessian)(
+            m.real_model,
+            propto,
+            jacobian,
+            theta,
+            lp,
+            grad,
+            hess,
+            &mut real_err,
+        )
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+
+    let lp_finite = lp.is_null() || (*lp).is_finite();
+    let grad_finite = slice_is_finite(grad, m.dim);
+    let hess_finite = slice_is_finite(hess, m.dim * m.dim);
+    if rc != 0 || !lp_finite || !grad_finite || !hess_finite {
+        BS_METER_NAN_INF_REJECTS.fetch_add(1, Ordering::SeqCst);
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density_hessian_vector_product(
+    model: *const c_void,
+    propto: bool,
+    jacobian: bool,
+    theta: *const c_double,
+    v: *const c_double,
+    lp: *mut c_double,
+    hvp: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    if !try_reserve_eval_slot(error_msg) {
+        return 1;
+    }
+    BS_METER_CALLS_LOG_DENSITY_HVP.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_log_density_hvp)(
+            m.real_model,
+            propto,
+            jacobian,
+            theta,
+            v,
+            lp,
+            hvp,
+            &mut real_err,
+        )
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+
+    let lp_finite = lp.is_null() || (*lp).is_finite();
+    let hvp_finite = slice_is_finite(hvp, m.dim);
+    if rc != 0 || !lp_finite || !hvp_finite {
+        BS_METER_NAN_INF_REJECTS.fetch_add(1, Ordering::SeqCst);
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density_hvp(
+    model: *const c_void,
+    propto: bool,
+    jacobian: bool,
+    theta: *const c_double,
+    v: *const c_double,
+    lp: *mut c_double,
+    hvp: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    bs_log_density_hessian_vector_product(model, propto, jacobian, theta, v, lp, hvp, error_msg)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_constrain(
+    model: *const c_void,
+    include_tp: bool,
+    include_gq: bool,
+    theta_unc: *const c_double,
+    theta: *mut c_double,
+    rng: *mut c_void,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    BS_METER_CALLS_PARAM_CONSTRAIN.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_param_constrain)(
+            m.real_model,
+            include_tp,
+            include_gq,
+            theta_unc,
+            theta,
+            rng,
+            &mut real_err,
+        )
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_unconstrain(
+    model: *const c_void,
+    theta: *const c_double,
+    theta_unc: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    BS_METER_CALLS_PARAM_UNCONSTRAIN.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_param_unconstrain)(m.real_model, theta, theta_unc, &mut real_err)
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_unconstrain_json(
+    model: *const c_void,
+    json: *const c_char,
+    theta_unc: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    BS_METER_CALLS_PARAM_UNCONSTRAIN.fetch_add(1, Ordering::SeqCst);
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        (m.lib.bs_param_unconstrain_json)(m.real_model, json, theta_unc, &mut real_err)
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_param_initialize(
+    model: *const c_void,
+    init_json: *const c_char,
+    rng: *mut c_void,
+    init_radius: c_double,
+    slen_chain: c_int,
+    include_tp: bool,
+    theta_unc: *mut c_double,
+    error_msg: *mut *mut c_char,
+) -> c_int {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    if model.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null model pointer");
+        return 1;
+    }
+    if rng.is_null() {
+        set_proxy_error(error_msg, "apin_meter: null rng pointer");
+        return 1;
+    }
+
+    let m = &*(model as *const MeteredModel);
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rc = {
+        let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(f) = m.lib.bs_param_initialize else {
+            set_proxy_error(error_msg, "apin_meter: real lib does not export bs_param_initialize");
+            return 1;
+        };
+        f(
+            m.real_model,
+            init_json,
+            rng,
+            init_radius,
+            slen_chain,
+            include_tp,
+            theta_unc,
+            &mut real_err,
+        )
+    };
+    record_real_error(error_msg, real_err, &m.lib);
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_rng_construct(
+    seed: c_uint,
+    error_msg: *mut *mut c_char,
+) -> *mut c_void {
+    if !error_msg.is_null() {
+        *error_msg = ptr::null_mut();
+    }
+    let lib = match resolve_default_lib() {
+        Ok(l) => l,
+        Err(e) => {
+            set_proxy_error(error_msg, &e);
+            return ptr::null_mut();
+        }
+    };
+    let _guard = lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut real_err: *mut c_char = ptr::null_mut();
+    let rng = (lib.bs_rng_construct)(seed, &mut real_err);
+    if rng.is_null() {
+        if !real_err.is_null() {
+            record_real_error(error_msg, real_err, &lib);
+        } else {
+            set_proxy_error(error_msg, "apin_meter: real bs_rng_construct returned null");
+        }
+        return ptr::null_mut();
+    }
+    drop(_guard);
+
+    let mut rngs = ACTIVE_RNGS.lock().unwrap_or_else(|e| e.into_inner());
+    rngs.get_or_insert_with(HashMap::new)
+        .insert(rng as usize, lib);
+    rng
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_rng_destruct(rng: *mut c_void) {
+    if rng.is_null() {
+        return;
+    }
+    let lib = {
+        let mut rngs = ACTIVE_RNGS.lock().unwrap_or_else(|e| e.into_inner());
+        rngs.as_mut().and_then(|m| m.remove(&(rng as usize)))
+    };
+    if let Some(lib) = lib {
+        let _guard = lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner());
+        (lib.bs_rng_destruct)(rng);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit & cdylib dlopen Integration Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::thread;
+
+    const MOCK_STAN_C: &str = r#"
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <unistd.h>
+
+int bs_major_version = 2;
+int bs_minor_version = 9;
+int bs_patch_version = 0;
+
+typedef struct {
+    unsigned int seed;
+    int threaded;
+    char data_copy[256];
+} mock_model;
+
+typedef struct {
+    unsigned int seed;
+} mock_rng;
+
+static atomic_int g_in_flight = 0;
+static atomic_int g_race_detected = 0;
+
+int mock_race_detected(void) {
+    return atomic_load(&g_race_detected);
+}
+
+void mock_reset_race(void) {
+    atomic_store(&g_in_flight, 0);
+    atomic_store(&g_race_detected, 0);
+}
+
+void* bs_model_construct(const char* data, unsigned int seed, char** err) {
+    if (data && strcmp(data, "FAIL_CONSTRUCT") == 0) {
+        if (err) {
+            *err = strdup("mock construct failed");
+        }
+        return NULL;
+    }
+    mock_model* m = (mock_model*)calloc(1, sizeof(mock_model));
+    m->seed = seed;
+    m->threaded = (data && strstr(data, "THREADED") != NULL) ? 1 : 0;
+    if (data) {
+        strncpy(m->data_copy, data, sizeof(m->data_copy) - 1);
+    }
+    return m;
+}
+
+void bs_model_destruct(void* m) {
+    free(m);
+}
+
+void bs_free_error_msg(char* err) {
+    free(err);
+}
+
+const char* bs_name(const void* m) {
+    const mock_model* mm = (const mock_model*)m;
+    return mm->data_copy[0] ? mm->data_copy : "mock_gaussian";
+}
+
+const char* bs_model_info(const void* m) {
+    const mock_model* mm = (const mock_model*)m;
+    if (mm->threaded) {
+        return "stan_version_major=2\nSTAN_THREADS=true\n";
+    }
+    return "stan_version_major=2\nSTAN_THREADS=false\n";
+}
+
+int bs_param_unc_num(const void* m) {
+    (void)m;
+    return 2;
+}
+
+int bs_param_num(const void* m, bool include_tp, bool include_gq) {
+    (void)m;
+    return 2 + (include_tp ? 1 : 0) + (include_gq ? 1 : 0);
+}
+
+const char* bs_param_names(const void* m, bool include_tp, bool include_gq) {
+    (void)m; (void)include_tp; (void)include_gq;
+    return "x,y";
+}
+
+const char* bs_param_unc_names(const void* m) {
+    (void)m;
+    return "x,y";
+}
+
+int bs_log_density(const void* m, bool propto, bool jacobian, const double* theta, double* lp, char** err) {
+    (void)m; (void)propto; (void)jacobian;
+    if (theta[0] > 900.0) {
+        if (err) *err = strdup("domain reject");
+        return 1;
+    }
+    *lp = -0.5 * (theta[0] * theta[0] + theta[1] * theta[1]);
+    return 0;
+}
+
+int bs_log_density_gradient(const void* m, bool propto, bool jacobian, const double* theta, double* lp, double* grad, char** err) {
+    (void)propto; (void)jacobian; (void)err;
+    const mock_model* mm = (const mock_model*)m;
+    if (!mm->threaded) {
+        int prev = atomic_fetch_add(&g_in_flight, 1);
+        if (prev > 0) {
+            atomic_store(&g_race_detected, 1);
+        }
+        usleep(500);
+        atomic_fetch_sub(&g_in_flight, 1);
+    }
+    *lp = -0.5 * (theta[0] * theta[0] + theta[1] * theta[1]);
+    grad[0] = -theta[0];
+    grad[1] = -theta[1];
+    return 0;
+}
+
+int bs_log_density_hessian(const void* m, bool propto, bool jacobian, const double* theta, double* lp, double* grad, double* hess, char** err) {
+    (void)m; (void)propto; (void)jacobian; (void)err;
+    *lp = -0.5 * (theta[0] * theta[0] + theta[1] * theta[1]);
+    grad[0] = -theta[0];
+    grad[1] = -theta[1];
+    hess[0] = -1.0; hess[1] = 0.0;
+    hess[2] = 0.0;  hess[3] = -1.0;
+    return 0;
+}
+
+int bs_log_density_hessian_vector_product(const void* m, bool propto, bool jacobian, const double* theta, const double* v, double* lp, double* hvp, char** err) {
+    (void)m; (void)propto; (void)jacobian; (void)err;
+    *lp = -0.5 * (theta[0] * theta[0] + theta[1] * theta[1]);
+    hvp[0] = -v[0];
+    hvp[1] = -v[1];
+    return 0;
+}
+
+int bs_param_constrain(const void* m, bool include_tp, bool include_gq, const double* theta_unc, double* theta, void* rng, char** err) {
+    (void)m; (void)include_tp; (void)include_gq; (void)rng; (void)err;
+    theta[0] = theta_unc[0];
+    theta[1] = theta_unc[1];
+    return 0;
+}
+
+int bs_param_unconstrain(const void* m, const double* theta, double* theta_unc, char** err) {
+    (void)m; (void)err;
+    theta_unc[0] = theta[0];
+    theta_unc[1] = theta[1];
+    return 0;
+}
+
+int bs_param_unconstrain_json(const void* m, const char* json, double* theta_unc, char** err) {
+    (void)m; (void)json; (void)err;
+    theta_unc[0] = 1.0;
+    theta_unc[1] = 2.0;
+    return 0;
+}
+
+void* bs_rng_construct(unsigned int seed, char** err) {
+    (void)err;
+    mock_rng* r = (mock_rng*)malloc(sizeof(mock_rng));
+    r->seed = seed;
+    return r;
+}
+
+void bs_rng_destruct(void* rng) {
+    free(rng);
+}
+"#;
+
+    static TEST_SERIALIZE: Mutex<()> = Mutex::new(());
+
+    fn compile_mock_so(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("apin_meter_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = dir.join(format!("{name}.c"));
+        let so_path = dir.join(format!("lib{name}.so"));
+        if !so_path.exists() {
+            std::fs::write(&c_path, MOCK_STAN_C).unwrap();
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+            let status = Command::new(&cc)
+                .args([
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    "-o",
+                    so_path.to_str().unwrap(),
+                    c_path.to_str().unwrap(),
+                    "-lm",
+                ])
+                .status()
+                .expect("failed to invoke C compiler for mock BridgeStan .so");
+            assert!(status.success(), "cc failed compiling mock BridgeStan .so");
+        }
+        so_path
+    }
+
+    fn find_target_profile_dir(exe: &Path) -> PathBuf {
+        let mut cur = exe.parent();
+        while let Some(p) = cur {
+            let name = p.file_name().and_then(|s| s.to_str());
+            if name == Some("debug") || name == Some("release") {
+                if p.parent().and_then(|s| s.file_name()).and_then(|s| s.to_str()) == Some("target") {
+                    return p.to_path_buf();
+                }
+            }
+            cur = p.parent();
+        }
+        exe.parent().unwrap().parent().unwrap().to_path_buf()
+    }
+
+    fn find_file_recursive(root: &Path, prefix: &str, suffix: &str) -> Option<PathBuf> {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with(prefix) && fname.ends_with(suffix) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn locate_or_build_cdylib() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let deps_dir = exe.parent().unwrap();
+        let profile_dir = find_target_profile_dir(&exe);
+
+        // Prefer an already-built cdylib anywhere under the target profile dir.
+        if let Some(prebuilt) = find_file_recursive(&profile_dir, "libapin_meter", ".so") {
+            // Avoid returning a stale tempdir copy from previous runs.
+            if !prebuilt.starts_with(std::env::temp_dir()) {
+                return prebuilt;
+            }
+        }
+        let legacy = deps_dir.parent().unwrap().join("libapin_meter.so");
+        if legacy.exists() {
+            return legacy;
+        }
+
+        // Build cdylib into a test tempdir using rlibs already compiled under the profile dir.
+        let out_dir = std::env::temp_dir().join(format!("apin_meter_cdylib_{}", std::process::id()));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out_so = out_dir.join("libapin_meter.so");
+        if out_so.exists() {
+            return out_so;
+        }
+
+        let libc_rlib = find_file_recursive(&profile_dir, "liblibc-", ".rlib").expect("libc rlib");
+        let serde_json_rlib =
+            find_file_recursive(&profile_dir, "libserde_json-", ".rlib").expect("serde_json rlib");
+
+        // Collect all rlib parent dirs for -L dependency= (transitive deps live in separate dirs).
+        let mut dep_dirs: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![profile_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.starts_with("lib") && fname.ends_with(".rlib") {
+                        if let Some(parent) = p.parent() {
+                            if !dep_dirs.iter().any(|d| d == parent) {
+                                dep_dirs.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !dep_dirs.iter().any(|d| d == deps_dir) {
+            dep_dirs.push(deps_dir.to_path_buf());
+        }
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let lib_rs = manifest_dir.join("src").join("lib.rs");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let mut cmd = Command::new(&rustc);
+        cmd.args(["--edition", "2021", "--crate-name", "apin_meter", "--crate-type", "cdylib"]);
+        for d in &dep_dirs {
+            cmd.arg("-L").arg(format!("dependency={}", d.display()));
+        }
+        cmd.args([
+            "--extern",
+            &format!("libc={}", libc_rlib.display()),
+            "--extern",
+            &format!("serde_json={}", serde_json_rlib.display()),
+            "-o",
+            out_so.to_str().unwrap(),
+            lib_rs.to_str().unwrap(),
+        ]);
+        let status = cmd.status().expect("failed to invoke rustc for cdylib");
+        assert!(status.success(), "rustc cdylib build failed");
+        out_so
+    }
+
+    #[test]
+    fn direct_api_counters_budget_nan_and_non_threaded_mutex() {
+        let _test_guard = TEST_SERIALIZE.lock().unwrap();
+        let mock_so = compile_mock_so("mock_stan_direct");
+        let so_c = CString::new(mock_so.to_str().unwrap()).unwrap();
+
+        apin_meter_reset_counts();
+        unsafe {
+            assert_eq!(apin_meter_configure(so_c.as_ptr(), 5), 0);
+        }
+
+        // Construct non-threaded model
+        let mut err: *mut c_char = ptr::null_mut();
+        let data_c = CString::new("NON_THREADED_MODEL").unwrap();
+        let model = unsafe { bs_model_construct(data_c.as_ptr(), 42, &mut err) };
+        assert!(!model.is_null());
+        assert!(err.is_null());
+        assert_eq!(unsafe { bs_param_unc_num(model) }, 2);
+        assert_eq!(unsafe { bs_param_num(model, true, true) }, 4);
+
+        // Multi-threaded access on non-STAN_THREADS model must serialize via Mutex!
+        // Use 4 calls (within budget=5) across 4 concurrent threads.
+        apin_meter_set_budget(8);
+        let model_addr = model as usize;
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                thread::spawn(move || {
+                    let m = model_addr as *const c_void;
+                    let theta = [i as f64 * 0.1, 0.2];
+                    let mut lp = 0.0;
+                    let mut grad = [0.0; 2];
+                    let mut e: *mut c_char = ptr::null_mut();
+                    let rc = unsafe {
+                        bs_log_density_gradient(
+                            m,
+                            true,
+                            true,
+                            theta.as_ptr(),
+                            &mut lp,
+                            grad.as_mut_ptr(),
+                            &mut e,
+                        )
+                    };
+                    assert_eq!(rc, 0);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Check mock race detector via dlsym
+        let h_mock = unsafe { libc::dlopen(so_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let race_fn: unsafe extern "C" fn() -> c_int =
+            unsafe { load_sym(h_mock, b"mock_race_detected\0").unwrap() };
+        assert_eq!(unsafe { race_fn() }, 0, "concurrent access entered non-STAN_THREADS model!");
+        unsafe { libc::dlclose(h_mock) };
+
+        // 7th call: NaN theta produces NaN lp -> nan_inf_rejects += 1
+        let nan_theta = [f64::NAN, 0.0];
+        let mut lp = 0.0;
+        let rc = unsafe {
+            bs_log_density(model, true, true, nan_theta.as_ptr(), &mut lp, &mut err)
+        };
+        assert_eq!(rc, 0);
+        assert!(lp.is_nan());
+
+        // 8th call: domain error (rc != 0) -> real error freed cleanly via bs_free_error_msg + nan_inf_rejects += 1
+        let bad_theta = [1000.0, 0.0];
+        let rc_err = unsafe {
+            bs_log_density(model, true, true, bad_theta.as_ptr(), &mut lp, &mut err)
+        };
+        assert_eq!(rc_err, 1);
+        assert!(!err.is_null());
+        unsafe { bs_free_error_msg(err) };
+
+        // 9th call: exceeds budget=8 -> returns 1 with proxy error message freed via bs_free_error_msg
+        let ok_theta = [0.5, -0.5];
+        let mut hvp = [0.0; 2];
+        let v = [1.0, 2.0];
+        let mut err2: *mut c_char = ptr::null_mut();
+        let rc_budget = unsafe {
+            bs_log_density_hvp(
+                model,
+                true,
+                true,
+                ok_theta.as_ptr(),
+                v.as_ptr(),
+                &mut lp,
+                hvp.as_mut_ptr(),
+                &mut err2,
+            )
+        };
+        assert_eq!(rc_budget, 1);
+        assert!(!err2.is_null());
+        let msg = unsafe { CStr::from_ptr(err2).to_string_lossy().into_owned() };
+        assert!(msg.contains("evaluation budget exceeded"), "got {msg}");
+        unsafe { bs_free_error_msg(err2) };
+
+        let mut counts = ApinMeterCounts::default();
+        unsafe { apin_meter_get_counts(&mut counts) };
+        assert_eq!(counts.log_density_gradient, 6);
+        assert_eq!(counts.log_density, 2);
+        assert_eq!(counts.log_density_hvp, 0);
+        assert_eq!(counts.nan_inf_rejects, 2);
+        assert_eq!(counts.budget_rejects, 1);
+
+        unsafe { bs_model_destruct(model) };
+    }
+
+    #[test]
+    fn cdylib_dlopen_21_symbols_and_envelope_unwrap() {
+        let _test_guard = TEST_SERIALIZE.lock().unwrap();
+        let mock_so = compile_mock_so("mock_stan_cdylib");
+        let meter_so = locate_or_build_cdylib();
+        let meter_c = CString::new(meter_so.to_str().unwrap()).unwrap();
+
+        let h = unsafe { libc::dlopen(meter_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!h.is_null(), "dlopen(libapin_meter.so) failed");
+
+        unsafe {
+            // Verify all 21+ BridgeStan 2.9 symbols resolve cleanly via dlsym
+            let maj: *const c_int = load_sym(h, b"bs_major_version\0").unwrap();
+            let min: *const c_int = load_sym(h, b"bs_minor_version\0").unwrap();
+            let pat: *const c_int = load_sym(h, b"bs_patch_version\0").unwrap();
+            assert_eq!((*maj, *min, *pat), (2, 9, 0));
+
+            let f_construct: BsModelConstructFn = load_sym(h, b"bs_model_construct\0").unwrap();
+            let f_destruct: BsModelDestructFn = load_sym(h, b"bs_model_destruct\0").unwrap();
+            let f_free_err: BsFreeErrorMsgFn = load_sym(h, b"bs_free_error_msg\0").unwrap();
+            let f_name: BsNameFn = load_sym(h, b"bs_name\0").unwrap();
+            let f_info: BsModelInfoFn = load_sym(h, b"bs_model_info\0").unwrap();
+            let f_unc_num: BsParamUncNumFn = load_sym(h, b"bs_param_unc_num\0").unwrap();
+            let f_num: BsParamNumFn = load_sym(h, b"bs_param_num\0").unwrap();
+            let f_names: BsParamNamesFn = load_sym(h, b"bs_param_names\0").unwrap();
+            let f_unc_names: BsParamUncNamesFn = load_sym(h, b"bs_param_unc_names\0").unwrap();
+            let f_ld: BsLogDensityFn = load_sym(h, b"bs_log_density\0").unwrap();
+            let f_ldg: BsLogDensityGradientFn = load_sym(h, b"bs_log_density_gradient\0").unwrap();
+            let f_ldh: BsLogDensityHessianFn = load_sym(h, b"bs_log_density_hessian\0").unwrap();
+            let f_ld_hvp_long: BsLogDensityHvpFn =
+                load_sym(h, b"bs_log_density_hessian_vector_product\0").unwrap();
+            let f_ld_hvp_short: BsLogDensityHvpFn = load_sym(h, b"bs_log_density_hvp\0").unwrap();
+            let f_constrain: BsParamConstrainFn = load_sym(h, b"bs_param_constrain\0").unwrap();
+            let f_unconstrain: BsParamUnconstrainFn = load_sym(h, b"bs_param_unconstrain\0").unwrap();
+            let f_unconstrain_json: BsParamUnconstrainJsonFn =
+                load_sym(h, b"bs_param_unconstrain_json\0").unwrap();
+            let f_rng_c: BsRngConstructFn = load_sym(h, b"bs_rng_construct\0").unwrap();
+            let f_rng_d: BsRngDestructFn = load_sym(h, b"bs_rng_destruct\0").unwrap();
+
+            let f_reset: unsafe extern "C" fn() = load_sym(h, b"apin_meter_reset_counts\0").unwrap();
+            let f_set_budget: unsafe extern "C" fn(u64) =
+                load_sym(h, b"apin_meter_set_budget\0").unwrap();
+            let f_get_counts: unsafe extern "C" fn(*mut ApinMeterCounts) =
+                load_sym(h, b"apin_meter_get_counts\0").unwrap();
+            let sym_ld_grad: *const AtomicU64 =
+                load_sym(h, b"BS_METER_CALLS_LOG_DENSITY_GRADIENT\0").unwrap();
+
+            f_reset();
+            f_set_budget(4);
+
+            // Use envelope JSON in `data` without calling apin_meter_configure!
+            let env_json = serde_json::json!({
+                "__apin_real_so": mock_so.to_str().unwrap(),
+                "__apin_real_data": "THREADED_ENVELOPE"
+            })
+            .to_string();
+            let env_c = CString::new(env_json).unwrap();
+            let mut err: *mut c_char = ptr::null_mut();
+            let m = f_construct(env_c.as_ptr(), 7, &mut err);
+            assert!(!m.is_null());
+            assert!(err.is_null());
+
+            // Verify unwrapped real_data reached mock bs_model_construct
+            assert_eq!(
+                CStr::from_ptr(f_name(m)).to_str().unwrap(),
+                "THREADED_ENVELOPE"
+            );
+            assert!(CStr::from_ptr(f_info(m))
+                .to_str()
+                .unwrap()
+                .contains("STAN_THREADS=true"));
+            assert_eq!(f_unc_num(m), 2);
+            assert_eq!(f_num(m, false, false), 2);
+            assert_eq!(CStr::from_ptr(f_names(m, true, true)).to_str().unwrap(), "x,y");
+            assert_eq!(CStr::from_ptr(f_unc_names(m)).to_str().unwrap(), "x,y");
+
+            // Exercise all 4 eval endpoints (4 total = exact budget) + constrain/unconstrain/rng
+            let theta = [1.0, -2.0];
+            let v = [0.5, -0.5];
+            let mut lp = 0.0;
+            let mut grad = [0.0; 2];
+            let mut hess = [0.0; 4];
+            let mut hvp = [0.0; 2];
+
+            assert_eq!(f_ld(m, true, true, theta.as_ptr(), &mut lp, &mut err), 0);
+            assert_eq!(
+                f_ldg(m, true, true, theta.as_ptr(), &mut lp, grad.as_mut_ptr(), &mut err),
+                0
+            );
+            assert_eq!(
+                f_ldh(
+                    m,
+                    true,
+                    true,
+                    theta.as_ptr(),
+                    &mut lp,
+                    grad.as_mut_ptr(),
+                    hess.as_mut_ptr(),
+                    &mut err
+                ),
+                0
+            );
+            assert_eq!(
+                f_ld_hvp_long(
+                    m,
+                    true,
+                    true,
+                    theta.as_ptr(),
+                    v.as_ptr(),
+                    &mut lp,
+                    hvp.as_mut_ptr(),
+                    &mut err
+                ),
+                0
+            );
+
+            // 5th eval via bs_log_density_hvp alias hits budget cutoff
+            let mut budget_err: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                f_ld_hvp_short(
+                    m,
+                    true,
+                    true,
+                    theta.as_ptr(),
+                    v.as_ptr(),
+                    &mut lp,
+                    hvp.as_mut_ptr(),
+                    &mut budget_err
+                ),
+                1
+            );
+            assert!(!budget_err.is_null());
+            f_free_err(budget_err);
+
+            // Constrain / unconstrain / rng do NOT consume eval budget
+            let rng = f_rng_c(99, &mut err);
+            assert!(!rng.is_null());
+            let mut out_c = [0.0; 2];
+            let mut out_u = [0.0; 2];
+            assert_eq!(
+                f_constrain(m, false, false, theta.as_ptr(), out_c.as_mut_ptr(), rng, &mut err),
+                0
+            );
+            assert_eq!(f_unconstrain(m, out_c.as_ptr(), out_u.as_mut_ptr(), &mut err), 0);
+            let j_c = CString::new("{}").unwrap();
+            assert_eq!(f_unconstrain_json(m, j_c.as_ptr(), out_u.as_mut_ptr(), &mut err), 0);
+            f_rng_d(rng);
+
+            let mut counts = ApinMeterCounts::default();
+            f_get_counts(&mut counts);
+            assert_eq!(counts.log_density, 1);
+            assert_eq!(counts.log_density_gradient, 1);
+            assert_eq!(counts.log_density_hessian, 1);
+            assert_eq!(counts.log_density_hvp, 1);
+            assert_eq!(counts.param_constrain, 1);
+            assert_eq!(counts.param_unconstrain, 2);
+            assert_eq!(counts.budget_rejects, 1);
+            assert_eq!((*sym_ld_grad).load(Ordering::SeqCst), 1);
+
+            f_destruct(m);
+            libc::dlclose(h);
+        }
+    }
+
+    #[test]
+    fn bs_set_print_callback_symbol_resolves_and_is_optional_on_real_lib() {
+        let _g = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+        let mock = compile_mock_so("mock_print_cb");
+        let meter = locate_or_build_cdylib();
+        let meter_c = CString::new(meter.to_str().unwrap()).unwrap();
+        let mock_c = CString::new(mock.to_str().unwrap()).unwrap();
+        unsafe {
+            let h = libc::dlopen(meter_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            assert!(!h.is_null(), "dlopen meter failed");
+            let _ = libc::dlerror();
+
+            let sym: *mut c_void =
+                libc::dlsym(h, b"bs_set_print_callback\0".as_ptr() as *const c_char);
+            assert!(!sym.is_null(), "bs_set_print_callback symbol missing from meter");
+
+            type SetPrintCb = unsafe extern "C" fn(*const c_void, *mut *mut c_char) -> c_int;
+            type Configure = unsafe extern "C" fn(*const c_char, u64) -> c_int;
+            type FreeErr = unsafe extern "C" fn(*mut c_char);
+            let f_set: SetPrintCb = std::mem::transmute(sym);
+            let f_cfg: Configure =
+                std::mem::transmute(libc::dlsym(h, b"apin_meter_configure\0".as_ptr() as *const c_char));
+            let f_free_err: FreeErr =
+                std::mem::transmute(libc::dlsym(h, b"bs_free_error_msg\0".as_ptr() as *const c_char));
+
+            // Can be called before any real lib is loaded.
+            let mut err: *mut c_char = ptr::null_mut();
+            let rc = f_set(ptr::null(), &mut err as *mut *mut c_char);
+            assert_eq!(rc, 0);
+            if !err.is_null() {
+                f_free_err(err);
+            }
+
+            // Mock lib does NOT export bs_set_print_callback; configure/load must still succeed.
+            let rc_cfg = f_cfg(mock_c.as_ptr(), 10);
+            assert_eq!(rc_cfg, 0, "configure should succeed even when real lib lacks bs_set_print_callback");
+
+            // Calling again after load should also succeed (forward is optional/no-op).
+            let mut err2: *mut c_char = ptr::null_mut();
+            let rc2 = f_set(ptr::null(), &mut err2 as *mut *mut c_char);
+            assert_eq!(rc2, 0);
+            if !err2.is_null() {
+                f_free_err(err2);
+            }
+
+            libc::dlclose(h);
+        }
+    }
+}

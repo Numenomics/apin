@@ -1,0 +1,847 @@
+"""Plan, shard, run and collect paired benchmark cells across Colab (or local) workers.
+
+A *plan* is a deterministic list of cells `(case_id, seed, method)`. Cells are grouped into
+blocks `(case_id, seed)`; every method of a block runs on the same salted bundle, the same VM
+and in a Latin-square rotated order, so paired method comparisons cancel VM speed and
+within-shard order effects. A shard holds whole blocks.
+
+Workers pin the sampler and the density broker to the two hyperthreads of one physical core
+(`cpu_pairs`) so concurrent cells on a VM do not share cores. Each shard runs a fixed
+calibration probe before and after its cells; a drift of more than 5% quarantines the shard
+(its cells still appear in `run.json`, but they are excluded from rankings).
+
+Colab sessions are always stopped by name (`colab stop -s <session>`); `--all` is never built.
+
+Bench scoring uses a *public* bench salt and referee key derived from the plan id. Bench
+results are reproducible but not sealed; sealed scoring is `harness.verify_driver`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shlex
+import subprocess
+import tempfile
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+PLAN_SCHEMA = "apin.run_plan.v1"
+SHARD_RESULT_SCHEMA = "apin.shard_result.v1"
+RUN_SCHEMA = "apin.run.v1"
+DRIFT_LIMIT = 0.05
+RUN_JSON_MAX_BYTES = 100_000
+DEFAULT_COLAB_BIN = Path.home() / ".local" / "bin" / "colab"
+BASELINE_METHODS: tuple[str, ...] = ("nutpie", "walnutpie", "pathfinder", "numpyro", "blackjax_smc")
+
+
+# ---------------------------------------------------------------------------
+# Colab session commands (stop by name only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ColabSession:
+    """Argv builders for one named Colab session. Never stops other sessions."""
+
+    name: str
+    config: Path | None = None
+    binary: Path = DEFAULT_COLAB_BIN
+
+    def __post_init__(self) -> None:
+        if not self.name or self.name.startswith("-") or any(c.isspace() for c in self.name):
+            raise ValueError(f"invalid Colab session name {self.name!r}")
+
+    def _base(self) -> list[str]:
+        return [str(self.binary)] + (["--config", str(self.config)] if self.config else [])
+
+    def new_cmd(self, *, high_mem: bool = True) -> list[str]:
+        return self._base() + ["new", "-s", self.name] + (["--high-mem"] if high_mem else [])
+
+    def exec_cmd(self, file: Path | str, *, timeout: float = 900.0) -> list[str]:
+        return self._base() + ["exec", "-s", self.name, "--timeout", f"{float(timeout):g}", "-f", str(file)]
+
+    def upload_cmd(self, local: Path | str, remote: str) -> list[str]:
+        return self._base() + ["upload", "-s", self.name, str(local), remote]
+
+    def download_cmd(self, remote: str, local: Path | str) -> list[str]:
+        return self._base() + ["download", "-s", self.name, remote, str(local)]
+
+    def stop_cmd(self) -> list[str]:
+        cmd = self._base() + ["stop", "-s", self.name]
+        assert "--all" not in cmd
+        return cmd
+
+
+def stop_session_cmd(session: str, *, config: Path | str | None = None, binary: Path | str = DEFAULT_COLAB_BIN) -> list[str]:
+    """`colab [--config C] stop -s <session>`; the only stop command this module builds."""
+    return ColabSession(session, Path(config) if config else None, Path(binary)).stop_cmd()
+
+
+def run_cmd(cmd: Sequence[str], *, timeout: float | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    if "--all" in cmd:
+        raise ValueError("refusing to run a Colab command with --all")
+    return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout, check=check)
+
+
+# ---------------------------------------------------------------------------
+# Plan / shard
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Cell:
+    cell_id: str
+    block: int
+    case_id: str
+    seed: int
+    method: str
+    order: int  # position of the method inside its block (Latin-square rotation)
+
+    def to_json(self) -> dict[str, Any]:
+        return {"cell_id": self.cell_id, "block": self.block, "case_id": self.case_id, "seed": self.seed, "method": self.method, "order": self.order}
+
+
+def latin_square_orders(n_methods: int, n_blocks: int) -> list[list[int]]:
+    """Method order per block: cyclic Latin-square rows, so each method holds each slot equally."""
+    if n_methods < 1:
+        raise ValueError("need at least one method")
+    return [[(b + j) % n_methods for j in range(n_methods)] for b in range(n_blocks)]
+
+
+def make_plan(
+    case_ids: Sequence[str],
+    methods: Sequence[str],
+    *,
+    n_seeds: int,
+    n_draws: int = 1000,
+    n_shards: int = 1,
+    base_seed: int = 0,
+    backend: str = "mirror",
+    budget: Mapping[str, Any] | None = None,
+    n_null: int = 200,
+    sandbox: str = "strict",
+) -> dict[str, Any]:
+    """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block."""
+    if len(set(methods)) != len(methods) or not methods:
+        raise ValueError("methods must be non-empty and unique")
+    if n_seeds < 1 or n_shards < 1:
+        raise ValueError("n_seeds and n_shards must be >= 1")
+    from .frontier_stan import FRONTIER_STAN_CASE_IDS
+
+    unknown = [c for c in case_ids if c not in FRONTIER_STAN_CASE_IDS]
+    if unknown:
+        raise ValueError(f"unknown Frontier cases {unknown}")
+    blocks = [(c, int(base_seed) + s) for s in range(int(n_seeds)) for c in case_ids]
+    orders = latin_square_orders(len(methods), len(blocks))
+    cells: list[Cell] = []
+    for bi, ((cid, seed), order) in enumerate(zip(blocks, orders, strict=True)):
+        for pos, mi in enumerate(order):
+            m = methods[mi]
+            cells.append(Cell(f"b{bi:04d}-m{mi}", bi, cid, seed, m, pos))
+    body = {
+        "schema": PLAN_SCHEMA,
+        "case_ids": list(case_ids),
+        "methods": list(methods),
+        "n_seeds": int(n_seeds),
+        "n_draws": int(n_draws),
+        "n_shards": int(n_shards),
+        "base_seed": int(base_seed),
+        "backend": backend,
+        "sandbox": sandbox,
+        "budget": dict(budget or {"max_evaluations": 200_000, "max_seconds": 120.0}),
+        "n_null": int(n_null),
+        "cells": [c.to_json() for c in cells],
+        "shards": {str(s): [b for b in range(len(blocks)) if b % n_shards == s] for s in range(n_shards)},
+    }
+    body["plan_id"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+    return body
+
+
+def shard_cells(plan: Mapping[str, Any], shard: int) -> list[Cell]:
+    blocks = set(plan["shards"][str(int(shard))])
+    cells = [Cell(**c) for c in plan["cells"] if c["block"] in blocks]
+    return sorted(cells, key=lambda c: (c.block, c.order))
+
+
+def write_shard(plan: Mapping[str, Any], shard: int, out: Path | str) -> Path:
+    """Shard file: the plan header plus only this shard's cells (what a worker uploads)."""
+    p = Path(out)
+    hdr = {k: v for k, v in plan.items() if k not in ("cells", "shards")}
+    p.write_text(json.dumps({**hdr, "shard": int(shard), "cells": [c.to_json() for c in shard_cells(plan, shard)]}, indent=1) + "\n", encoding="utf-8")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# CPU pinning and calibration drift
+# ---------------------------------------------------------------------------
+
+
+def _parse_cpu_list(text: str) -> list[int]:
+    out: list[int] = []
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            out.extend(range(int(lo), int(hi) + 1))
+        else:
+            out.append(int(part))
+    return out
+
+
+def cpu_pairs(sys_cpu: Path | str = "/sys/devices/system/cpu", allowed: Sequence[int] | None = None) -> list[tuple[int, int | None]]:
+    """`(worker_cpu, broker_cpu)` pairs, one per physical core, hyperthread siblings together.
+
+    Without SMT the remaining CPUs are paired with each other; an odd one out gets `None`.
+    """
+    root = Path(sys_cpu)
+    cpus = sorted(allowed if allowed is not None else (os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else range(os.cpu_count() or 1)))
+    allowed_set = set(cpus)
+    seen: set[int] = set()
+    pairs: list[tuple[int, int | None]] = []
+    singles: list[int] = []
+    for cpu in cpus:
+        if cpu in seen:
+            continue
+        f = root / f"cpu{cpu}" / "topology" / "thread_siblings_list"
+        sib = [c for c in (_parse_cpu_list(f.read_text()) if f.is_file() else [cpu]) if c in allowed_set and c not in seen]
+        if cpu not in sib:
+            sib = [cpu, *sib]
+        seen.update(sib)
+        if len(sib) >= 2:
+            pairs.append((sib[0], sib[1]))
+        else:
+            singles.append(cpu)
+    for i in range(0, len(singles) - 1, 2):
+        pairs.append((singles[i], singles[i + 1]))
+    if len(singles) % 2:
+        pairs.append((singles[-1], None))
+    return pairs
+
+
+def calibration_probe(reps: int = 9, inner: int = 160) -> float:
+    """Minimum seconds over `reps` of a fixed single-threaded workload (~60 ms), after one warm-up.
+
+    The minimum (not the median) is the least interference-sensitive estimate of machine speed.
+    """
+    rng = np.random.default_rng(1234)
+    a = rng.standard_normal((160, 160))
+    spd = a @ a.T + 160 * np.eye(160)
+    x = rng.standard_normal(1_000_000)
+
+    def _once() -> float:
+        t0 = time.perf_counter()
+        for _ in range(int(inner)):
+            np.linalg.cholesky(spd)
+        float(np.sum(np.log1p(np.exp(-np.abs(x)))))
+        return time.perf_counter() - t0
+
+    _once()
+    return float(min(_once() for _ in range(int(reps))))
+
+
+def calibration_drift(before: float, after: float) -> float:
+    if not (before > 0 and math.isfinite(before) and math.isfinite(after)):
+        return math.inf
+    return abs(after / before - 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Bench bundles and scoring (public bench salt: reproducible, not sealed)
+# ---------------------------------------------------------------------------
+
+
+def bench_salt(plan_id: str) -> str:
+    return hashlib.sha256(f"apin-bench-salt:{plan_id}".encode()).hexdigest()
+
+
+def bench_secret(plan_id: str) -> Any:
+    from .referee_v2 import RefereeSecret
+
+    return RefereeSecret(hashlib.sha256(f"apin-bench-referee:{plan_id}".encode()).digest())
+
+
+class RefereeCache:
+    """One exact Referee v2 per case (null calibration is the expensive part)."""
+
+    def __init__(self, plan: Mapping[str, Any], *, n_null: int | None = None) -> None:
+        self.plan = plan
+        self.n_null = int(plan["n_null"] if n_null is None else n_null)
+        self._refs: dict[str, Any] = {}
+
+    def get(self, case_id: str) -> Any:
+        if case_id not in self._refs:
+            from .frontier_stan import _canonical_target
+            from .referee_v2 import build_exact_referee
+
+            self._refs[case_id] = build_exact_referee(
+                case_id, _canonical_target(case_id), int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), seed=17, n_null=self.n_null
+            )
+        return self._refs[case_id]
+
+
+MethodRunner = Callable[[Cell, Mapping[str, Any], Path, tuple[int, int | None]], dict[str, Any]]
+
+
+def _unavailable(exc: BaseException) -> dict[str, Any]:
+    return {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:500]}
+
+
+def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus: tuple[int, int | None]) -> dict[str, Any]:
+    """Run one method on one bundle. Returns `status`, `draws` (z space, `(C, N, D)`), timings, counts."""
+    n = int(plan["n_draws"])
+    budget = plan["budget"]
+    stan_file, data_file = bundle_dir / "model.stan", bundle_dir / "data.json"
+    m = cell.method
+    if m.startswith("submission:"):
+        # Submissions always run in a scrubbed subprocess: no host secrets, pinned threads.
+        from harness.verify_driver import run_local_scrubbed
+        from harness.verify_runner import read_run
+
+        out = Path(tempfile.mkdtemp(prefix="apin-cell-"))
+        man = run_local_scrubbed(
+            bundle_dir,
+            Path(dict(plan.get("submission_paths") or {}).get(m, m.split(":", 1)[1])),
+            out,
+            case_id=cell.case_id,
+            seed=cell.seed,
+            n_draws=n,
+            max_evals=int(budget["max_evaluations"]),
+            max_seconds=float(budget["max_seconds"]),
+            backend=str(plan.get("backend", "mirror")),
+            n_chains=int(budget.get("n_chains", 1)),
+            worker_cpu=cpus[0],
+            broker_cpu=cpus[1],
+            sandbox=str(plan.get("sandbox", "strict")),
+        )
+        _, draws, lw = read_run(out)
+        return {
+            "status": man["status"],
+            "draws": draws,
+            "log_weights": lw,
+            "abstain": man["abstained"],
+            "abstain_reason": man["abstain_reason"],
+            "wall_seconds": man["wall_seconds"],
+            "evals": sum(int(v) for k, v in man["oracle_counts"].items() if k in ("n_density", "n_grad")),
+            "error": man["error"],
+        }
+    if m.startswith("native:"):
+        from .broker import run_native_executable_via_broker
+
+        exe = Path(m.split(":", 1)[1])
+        n_chains = int(budget.get("n_chains", 1))
+        max_draws = max(1, n // max(1, n_chains))
+        try:
+            # Compile the real bundle .so for the broker (STAN_THREADS=true for safety).
+            from .baselines._meter import compile_real_model
+
+            real_so = compile_real_model(stan_file)
+            r = run_native_executable_via_broker(
+                exe,
+                extra_args=("{fd}", "{dim}"),
+                so_path=real_so,
+                data_path=data_file,
+                workers=1,
+                max_draws=max_draws,
+                max_evaluations=int(budget["max_evaluations"]),
+                max_seconds=float(budget["max_seconds"]),
+                seed=cell.seed + 1,
+                strict_sandbox=False,
+                protocol_v2=True,
+                n_chains=n_chains,
+                worker_cpu=cpus[0],
+                broker_cpu=cpus[1],
+            )
+            return {
+                "status": r.status,
+                "draws": r.draws_chains,
+                "log_weights": r.log_weights,
+                "wall_seconds": r.wall_seconds,
+                "evals": int(r.n_density + r.n_grad),
+                "error": r.error,
+                "abstain": r.abstained,
+                "abstain_reason": r.abstain_reason,
+            }
+        except (ImportError, ModuleNotFoundError) as exc:
+            return _unavailable(exc)
+        except Exception as exc:
+            if type(exc).__name__.endswith("UnavailableError"):
+                return _unavailable(exc)
+            return {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
+    try:
+        if m in ("nutpie", "walnutpie"):
+            from .baselines import nutpie_adapter, walnutpie_adapter
+
+            fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
+            chains = 4
+            r = fn(case_id=cell.case_id, stan_file=stan_file, data_file=data_file, max_evals=int(budget["max_evaluations"]), chains=chains, draws=n // chains, tune=400, seed=cell.seed + 1, run_id=cell.seed)
+            sub = r.submission
+            return {"status": sub.status, "draws": r.draws_chains, "wall_seconds": sub.wall_seconds, "evals": int(sum(r.oracle_counts.get(k, 0) for k in ("log_density", "log_density_gradient"))), "error": sub.error}
+        if m in ("pathfinder", "cmdstan_pathfinder"):
+            from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
+
+            sub, _ = run_cmdstan_pathfinder(case_id=cell.case_id, stan_file=stan_file, data_file=data_file, num_draws=n, seed=cell.seed + 1, run_id=cell.seed)
+            return {"status": sub.status, "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "evals": 0, "error": sub.error}
+        if m in ("cmdstan_diag_e", "cmdstan_dense_e"):
+            from .baselines.cmdstan import run_cmdstan_baseline
+
+            metric = "dense_e" if m == "cmdstan_dense_e" else "diag_e"
+            chains = int(budget.get("n_chains", 4))
+            draws_per_chain = max(1, n // max(1, chains))
+            warmup = int(budget.get("warmup", 500))
+            sub, _metrics = run_cmdstan_baseline(
+                case_id=cell.case_id,
+                stan_file=stan_file,
+                data_file=data_file,
+                run_id=cell.seed,
+                method_id=m,
+                chains=chains,
+                warmup=warmup,
+                samples=draws_per_chain,
+                seed=cell.seed + 1,
+                metric=metric,
+            )
+            draws = None
+            if sub.draws is not None:
+                arr = np.asarray(sub.draws, dtype=np.float64)
+                if arr.ndim == 2 and chains > 0 and arr.shape[0] % chains == 0:
+                    draws = arr.reshape(chains, arr.shape[0] // chains, arr.shape[1])
+                elif arr.ndim == 2:
+                    draws = arr[None]
+                else:
+                    draws = arr
+            return {"status": sub.status, "draws": draws, "wall_seconds": sub.wall_seconds, "evals": 0, "error": sub.error}
+        if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
+            import bridgestan
+
+            from .baselines import _jax_lane
+            from .baselines.blackjax_smc_adapter import run_blackjax_smc
+            from .baselines.numpyro_adapter import run_numpyro_nuts
+
+            data = json.loads(data_file.read_text())
+            model = bridgestan.StanModel(str(bridgestan.compile_model(str(stan_file))), str(data_file), warn=False)
+            logp = _jax_lane.jax_bundle_logp(cell.case_id, data)
+            ref = _jax_lane.bridgestan_lp_grad(model)
+            if m == "numpyro":
+                r = run_numpyro_nuts(case_id=cell.case_id, logp=logp, dim=int(data["D"]), reference_lp_grad=ref, num_samples=n, seed=cell.seed + 1, run_id=cell.seed)
+            elif m == "blackjax_nuts":
+                from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
+
+                r = run_blackjax_nuts(case_id=cell.case_id, logp=logp, dim=int(data["D"]), reference_lp_grad=ref, num_samples=n, seed=cell.seed + 1, run_id=cell.seed)
+            else:
+                r = run_blackjax_smc(case_id=cell.case_id, logp=logp, dim=int(data["D"]), reference_lp_grad=ref, n_particles=n, seed=cell.seed + 1, run_id=cell.seed)
+            sub = r.submission
+            return {"status": sub.status, "draws": r.draws_chains, "log_weights": sub.log_weights, "wall_seconds": sub.wall_seconds, "jit_seconds": r.timing.jit_s, "evals": 0, "error": sub.error}
+    except (ImportError, ModuleNotFoundError) as exc:
+        return _unavailable(exc)
+    except Exception as exc:
+        if type(exc).__name__.endswith("UnavailableError"):
+            return _unavailable(exc)
+        return {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
+    raise ValueError(
+        f"unknown method {m!r}; expected submission:<path>, native:<path>, or one of "
+        f"{sorted(set(BASELINE_METHODS) | {'cmdstan_diag_e', 'cmdstan_dense_e', 'blackjax_nuts', 'cmdstan_pathfinder', 'native:<path>'})}"
+    )
+
+
+def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, Any]:
+    """Compact scored row: z draws mapped to the target space, then Referee v2."""
+    draws = raw.get("draws")
+    status = str(raw.get("status", "crash"))
+    row: dict[str, Any] = {
+        "status": status,
+        "wall_seconds": float(raw.get("wall_seconds") or 0.0),
+        "evals": int(raw.get("evals") or 0),
+        "error": (raw.get("error") or None) and str(raw["error"])[:200],
+    }
+    if "jit_seconds" in raw:
+        row["jit_seconds"] = float(raw["jit_seconds"])
+    if status == "unavailable":
+        row.update(verdict=None, functional_means=None)
+        return row
+    abstain = bool(raw.get("abstain", False)) or status == "abstain"
+    if draws is not None and not abstain and status == "ok":
+        x = np.asarray(draws, dtype=np.float64)
+        u = receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+        v = referee.evaluate_run(u, raw.get("log_weights"))
+    else:
+        v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=raw.get("abstain_reason") or (row["error"] or status))
+    row["verdict"] = {"status": v.status, "rung": v.rung, "n_rung": v.n_rung, "n_rel": v.n_rel, "reliability": v.reliability}
+    row["functional_means"] = None if v.functional_means is None else [float(f) for f in v.functional_means]
+    row["_verdict"] = v
+    return row
+
+
+def run_worker(
+    shard_doc: Mapping[str, Any],
+    work_dir: Path | str,
+    *,
+    method_runner: MethodRunner = run_method_cell,
+    probe: Callable[[], float] = calibration_probe,
+    pairs: Sequence[tuple[int, int | None]] | None = None,
+) -> dict[str, Any]:
+    """Execute one shard's cells in order and score them. Returns the shard-result document."""
+    from .frontier_stan import materialize_salted_frontier_bundle
+
+    wd = Path(work_dir)
+    wd.mkdir(parents=True, exist_ok=True)
+    cpus = list(pairs) if pairs is not None else cpu_pairs()
+    pair = cpus[0] if cpus else (0, None)
+    salt = bench_salt(shard_doc["plan_id"])
+    refs = RefereeCache(shard_doc)
+    before = probe()
+    rows: list[dict[str, Any]] = []
+    receipts: dict[int, Any] = {}
+    for c in (Cell(**d) for d in shard_doc["cells"]):
+        if c.block not in receipts:
+            receipts[c.block] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
+        rec = receipts[c.block]
+        raw = method_runner(c, shard_doc, rec.out_dir, pair)
+        row = score_cell(raw, rec, refs.get(c.case_id))
+        row.pop("_verdict", None)
+        rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
+    after = probe()
+    drift = calibration_drift(before, after)
+    return {
+        "schema": SHARD_RESULT_SCHEMA,
+        "plan_id": shard_doc["plan_id"],
+        "shard": int(shard_doc.get("shard", 0)),
+        "cpu_pair": list(pair),
+        "calibration": {"before_s": before, "after_s": after, "drift": drift, "limit": DRIFT_LIMIT},
+        "quarantined": bool(drift > DRIFT_LIMIT),
+        "runtime": _runtime_meta(),
+        "rows": rows,
+    }
+
+
+def _runtime_meta() -> dict[str, Any]:
+    import platform
+
+    return {"python": platform.python_version(), "machine": platform.machine(), "cpu_count": os.cpu_count(), "numpy": np.__version__}
+
+
+# ---------------------------------------------------------------------------
+# Collect
+# ---------------------------------------------------------------------------
+
+
+def _rmst_for(rows: Sequence[Mapping[str, Any]], tau: float) -> float:
+    from .referee_v2 import kaplan_meier_rmst
+
+    times = [float(r["wall_seconds"]) if r.get("verdict") and r["verdict"]["n_rung"] > 0 else tau for r in rows]
+    events = [bool(r.get("verdict") and r["verdict"]["n_rung"] > 0 and r["wall_seconds"] <= tau) for r in rows]
+    return kaplan_meier_rmst([min(t, tau) for t in times], events, tau)
+
+
+def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
+    from .referee_v2 import RunVerdict
+
+    v = row["verdict"]
+    fm = row.get("functional_means")
+    return RunVerdict(
+        v["status"] if "status" in v else ("ok" if fm is not None else "abstain"),
+        n_draws,
+        {},
+        {},
+        int(v["n_rung"]),
+        int(v["n_rel"]),
+        v["rung"],
+        v["reliability"],
+        None,
+        None if fm is None else np.asarray(fm, dtype=np.float64),
+    )
+
+
+def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]], *, include_quarantined: bool = False) -> dict[str, Any]:
+    """Merge shard results into a compact `run.json` document (< 100 KB).
+
+    Cells of drift-quarantined shards are listed but excluded from aggregates and rankings unless
+    `include_quarantined` (recorded in the document as `quarantine_policy`).
+    """
+    from .referee_v2 import MethodStanding, aggregate_reliability, rank_methods
+
+    for sr in shard_results:
+        if sr.get("plan_id") != plan["plan_id"]:
+            raise ValueError(f"shard result for plan {sr.get('plan_id')} does not match plan {plan['plan_id']}")
+    planned = {c["cell_id"] for c in plan["cells"]}
+    rows: list[dict[str, Any]] = []
+    quarantined_shards = []
+    for sr in shard_results:
+        if sr.get("quarantined"):
+            quarantined_shards.append(int(sr["shard"]))
+        for r in sr["rows"]:
+            rows.append({**r, "quarantined": bool(sr.get("quarantined"))})
+    seen = Counter(r["cell_id"] for r in rows)
+    dupes = sorted(k for k, v in seen.items() if v > 1)
+    if dupes:
+        raise ValueError(f"duplicate cells across shards: {dupes[:5]}")
+    missing = sorted(planned - set(seen))
+    tau = float(plan["budget"].get("max_seconds", 120.0))
+    refs = RefereeCache(plan, n_null=20)  # Bias-ESS needs the reference halves only, not null thresholds
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        if include_quarantined or not r["quarantined"]:
+            groups[(r["case_id"], r["method"])].append(r)
+    per_cell: dict[str, Any] = {}
+    for (cid, m), rs in sorted(groups.items()):
+        status = Counter(r["status"] for r in rs)
+        avail = [r for r in rs if r["status"] != "unavailable"]
+        if not avail:
+            per_cell.setdefault(cid, {})[m] = {"n": len(rs), "status": dict(status), "reliability": None}
+            continue
+        rels = [r["verdict"]["reliability"] for r in avail]
+        rel = aggregate_reliability(rels)
+        bias = None
+        if len(avail) >= 2:
+            rep = refs.get(cid).bias_ess([_verdict_from_row(r, int(plan["n_draws"])) for r in avail])
+            bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
+            rel = aggregate_reliability([rel, rep.reliability])
+        rung_counts = Counter(r["verdict"]["rung"] or "none" for r in avail)
+        per_cell.setdefault(cid, {})[m] = {
+            "n": len(rs),
+            "status": dict(status),
+            "reliability": rel,
+            "rungs": dict(rung_counts),
+            "median_n_rel": float(np.median([r["verdict"]["n_rel"] for r in avail])),
+            "median_wall_s": float(np.median([r["wall_seconds"] for r in avail])),
+            "median_evals": float(np.median([r["evals"] for r in avail])),
+            "rmst_s": _rmst_for(avail, tau),
+            "bias_ess": bias,
+        }
+    rankings = {}
+    for cid, ms in per_cell.items():
+        st = [
+            MethodStanding(m, v["reliability"], float((v.get("bias_ess") or {}).get("bias_ess", 0.0)), float(v["rmst_s"]))
+            for m, v in ms.items()
+            if v.get("reliability")
+        ]
+        rankings[cid] = [s.method_id for s in rank_methods(st)]
+    doc: dict[str, Any] = {
+        "schema": RUN_SCHEMA,
+        "plan_id": plan["plan_id"],
+        "n_draws": plan["n_draws"],
+        "methods": plan["methods"],
+        "case_ids": plan["case_ids"],
+        "n_cells_planned": len(planned),
+        "n_cells_collected": len(rows),
+        "missing_cells": missing[:50],
+        "n_missing": len(missing),
+        "quarantined_shards": sorted(quarantined_shards),
+        "quarantine_policy": "included" if include_quarantined else "excluded",
+        "drift_limit": DRIFT_LIMIT,
+        "shards": [{"shard": sr["shard"], "calibration": sr["calibration"], "cpu_pair": sr.get("cpu_pair"), "runtime": sr.get("runtime")} for sr in shard_results],
+        "per_case": per_cell,
+        "rankings": rankings,
+        "cells": [[r["cell_id"], r["status"], (r.get("verdict") or {}).get("rung"), (r.get("verdict") or {}).get("n_rel"), round(float(r["wall_seconds"]), 4), r["evals"], int(r["quarantined"])] for r in rows],
+        "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
+    }
+    return enforce_size(doc)
+
+
+def enforce_size(doc: dict[str, Any], limit: int = RUN_JSON_MAX_BYTES) -> dict[str, Any]:
+    """Drop per-cell rows, then shard runtime detail, until the document fits under `limit` bytes."""
+    if len(dump_run(doc)) <= limit:
+        return doc
+    doc = {**doc, "cells": [], "cells_truncated": True}
+    if len(dump_run(doc)) <= limit:
+        return doc
+    doc["shards"] = [{"shard": s["shard"], "calibration": s["calibration"]} for s in doc["shards"]]
+    if len(dump_run(doc)) > limit:
+        raise ValueError(f"run.json would exceed {limit} bytes even without per-cell rows")
+    return doc
+
+
+def dump_run(doc: Mapping[str, Any]) -> bytes:
+    return (json.dumps(doc, separators=(",", ":"), default=_json_default) + "\n").encode("utf-8")
+
+
+def _json_default(o: Any) -> Any:
+    if isinstance(o, np.generic):
+        return o.item()
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
+    raise TypeError(type(o).__name__)
+
+
+# ---------------------------------------------------------------------------
+# Remote (Colab) shard execution
+# ---------------------------------------------------------------------------
+
+
+REMOTE_ROOT = "/content/apin_run"
+# `colab upload` does not create parent directories: uploads land flat in /content and the
+# kernel moves them into REMOTE_ROOT.
+REMOTE_UPLOAD_PREFIX = "/content/apin_run_"
+
+
+def remote_worker_source(shard_name: str, out_name: str, submissions: Sequence[str] = ()) -> str:
+    """Kernel source for `colab exec`: unpack, run one shard with a scrubbed env, pack the result.
+
+    The source is linted by `harness.verify_policy` (no Drive, no userdata, no secret env names).
+    """
+    return (
+        "import os, shutil, subprocess, sys\n"
+        f"root = {REMOTE_ROOT!r}\n"
+        "os.makedirs(root, exist_ok=True)\n"
+        f"shutil.move({REMOTE_UPLOAD_PREFIX + shard_name!r}, root + '/{shard_name}')\n"
+        + "".join(f"shutil.move({REMOTE_UPLOAD_PREFIX + n!r}, root + '/{n}')\n" for n in submissions)
+        +
+        f"subprocess.run(['tar', 'xzf', {REMOTE_UPLOAD_PREFIX + 'apin.tgz'!r}, '-C', root], check=True)\n"
+        "from importlib import import_module\n"
+        "sys.path.insert(0, root + '/apin')\n"
+        "env = import_module('harness.verify_policy').scrubbed_env(threads=1)\n"
+        "env['PYTHONPATH'] = root + '/apin'\n"
+        f"cmd = [sys.executable, '-m', 'apin_eval.colab_orchestrator', 'worker', root + '/{shard_name}', '--out', root + '/{out_name}', '--work', root + '/work']\n"
+        "p = subprocess.run(cmd, env=env, cwd=root + '/apin', capture_output=True, text=True)\n"
+        "print(p.stdout[-4000:]); print(p.stderr[-4000:], file=sys.stderr)\n"
+        "print('WORKER_EXIT', p.returncode)\n"
+        f"shutil.copy(root + '/{out_name}', {REMOTE_UPLOAD_PREFIX + out_name!r})\n"
+    )
+
+
+@dataclass
+class RemoteShardRun:
+    session: ColabSession
+    shard_file: Path
+    apin_tgz: Path
+    result_path: Path
+    commands: list[list[str]] = field(default_factory=list)
+
+
+def run_shard_on_colab(session: ColabSession, shard_file: Path, apin_tgz: Path, result_path: Path, *, timeout: float = 900.0, create: bool = True, dry_run: bool = False) -> RemoteShardRun:
+    """Create the session, run one shard, download its result and always stop the named session."""
+    from harness.verify_policy import require_clean_source
+
+    run = RemoteShardRun(session, shard_file, apin_tgz, result_path)
+    doc = json.loads(Path(shard_file).read_text(encoding="utf-8"))
+    local_subs = sorted({c["method"] for c in doc["cells"] if c["method"].startswith("submission:")})
+    sub_names = [f"submission_{i:02d}.py" for i in range(len(local_subs))]
+    if local_subs:  # the VM sees submissions at REMOTE_ROOT/<name>; method ids stay unchanged
+        doc["submission_paths"] = {m: f"{REMOTE_ROOT}/{n}" for m, n in zip(local_subs, sub_names, strict=True)}
+        shard_file = Path(tempfile.mkdtemp(prefix="apin-shard-")) / Path(shard_file).name
+        shard_file.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8")
+    src = remote_worker_source(shard_file.name, "shard_result.json", sub_names)
+    require_clean_source(src, label="remote worker source")
+    src_file = Path(tempfile.mkdtemp(prefix="apin-colab-")) / "worker_exec.py"
+    src_file.write_text(src, encoding="utf-8")
+    steps = ([session.new_cmd()] if create else []) + [
+        session.upload_cmd(apin_tgz, f"{REMOTE_UPLOAD_PREFIX}apin.tgz"),
+        session.upload_cmd(shard_file, f"{REMOTE_UPLOAD_PREFIX}{shard_file.name}"),
+        *(session.upload_cmd(m.split(":", 1)[1], f"{REMOTE_UPLOAD_PREFIX}{n}") for m, n in zip(local_subs, sub_names, strict=True)),
+        session.exec_cmd(src_file, timeout=timeout),
+        session.download_cmd(f"{REMOTE_UPLOAD_PREFIX}shard_result.json", result_path),
+    ]
+    run.commands = steps + [session.stop_cmd()]
+    if dry_run:
+        return run
+    try:
+        for cmd in steps:
+            run_cmd(cmd, timeout=timeout + 120)
+    finally:
+        run_cmd(session.stop_cmd(), timeout=120, check=False)
+    return run
+
+
+SPINE_PACK: tuple[str, ...] = ("apin_eval", "harness", "models", "scripts", "tests", "pyproject.toml", "conftest.py")
+RUNNER_PACK: tuple[str, ...] = ("apin_eval", "harness", "pyproject.toml")
+
+
+def pack_apin(apin_root: Path | str, out: Path | str, *, keep: Sequence[str] = SPINE_PACK) -> Path:
+    """Tarball of the Python spine (no target/, no .git, no caches, no secrets files)."""
+    import tarfile
+
+    root = Path(apin_root).resolve()
+    skip_parts = {"__pycache__", ".pytest_cache", "target", ".git", "node_modules"}
+
+    def _filter(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        parts = set(Path(ti.name).parts)
+        if parts & skip_parts or Path(ti.name).name in (".env", "credentials.json"):
+            return None
+        return ti
+
+    out = Path(out)
+    with tarfile.open(out, "w:gz") as tf:
+        for k in keep:
+            p = root / k
+            if p.exists():
+                tf.add(p, arcname=f"apin/{k}", filter=_filter)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CLI (also used by the remote worker: `python -m apin_eval.colab_orchestrator worker ...`)
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m apin_eval.colab_orchestrator")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    w = sub.add_parser("worker", help="run one shard file and write a shard result")
+    w.add_argument("shard_file", type=Path)
+    w.add_argument("--out", type=Path, required=True)
+    w.add_argument("--work", type=Path, default=Path(tempfile.gettempdir()) / "apin-worker")
+    a = ap.parse_args(argv)
+    if a.cmd == "worker":
+        from harness.verify_policy import PolicyViolation, assert_env_scrubbed
+
+        try:
+            assert_env_scrubbed(os.environ)
+        except PolicyViolation as exc:
+            print(f"refusing to run: {exc}")
+            return 3
+        doc = json.loads(a.shard_file.read_text(encoding="utf-8"))
+        res = run_worker(doc, a.work)
+        a.out.write_bytes(dump_run(res))
+        print(json.dumps({"shard": res["shard"], "rows": len(res["rows"]), "drift": res["calibration"]["drift"], "quarantined": res["quarantined"]}))
+        return 0
+    return 2
+
+
+def shell_join(cmd: Sequence[str]) -> str:
+    return " ".join(shlex.quote(c) for c in cmd)
+
+
+__all__ = [
+    "BASELINE_METHODS",
+    "DRIFT_LIMIT",
+    "RUN_JSON_MAX_BYTES",
+    "Cell",
+    "ColabSession",
+    "RefereeCache",
+    "bench_salt",
+    "bench_secret",
+    "calibration_drift",
+    "calibration_probe",
+    "collect",
+    "cpu_pairs",
+    "dump_run",
+    "enforce_size",
+    "latin_square_orders",
+    "make_plan",
+    "pack_apin",
+    "remote_worker_source",
+    "run_cmd",
+    "run_method_cell",
+    "run_shard_on_colab",
+    "run_worker",
+    "score_cell",
+    "shard_cells",
+    "shell_join",
+    "stop_session_cmd",
+    "write_shard",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

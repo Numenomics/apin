@@ -1,0 +1,152 @@
+"""CmdStan multi-path Pathfinder peer adapter (`method=pathfinder num_paths=8`).
+
+Compiles the bundle's `model.stan` with CmdStan (`make`), runs
+`<exe> pathfinder num_paths=8 ... data file=<data.json> output file=<csv>`, and returns the
+PSIS-resampled Pathfinder draws as one equal-weight run. The parent clock starts before the
+compile for `timing_policy="cold"`.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import os
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+
+from ..contracts import RunSubmission
+from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
+from .cmdstan import CmdStanUnavailableError, cmdstan_version_and_sha, discover_cmdstan_path
+
+PATHFINDER_NUM_PATHS = 8
+_SKIP_COLUMNS = frozenset({"lp_approx__", "lp__", "path__"})
+
+
+@dataclass(frozen=True)
+class PathfinderRunMetrics:
+    case_id: str
+    compile_seconds: float
+    pathfinder_seconds: float
+    total_seconds: float
+    num_paths: int
+    n_draws: int
+    protocol: BaselineProtocolMetadata
+
+
+def parse_pathfinder_csv(text: str, param_names: Sequence[str] | None = None) -> tuple[np.ndarray, list[str], np.ndarray | None]:
+    """Parse a CmdStan Pathfinder CSV: `(draws, names, lp__ or None)`; comment lines are skipped."""
+    body = "\n".join(line for line in text.splitlines() if line and not line.startswith("#"))
+    rows = list(csv.reader(io.StringIO(body)))
+    if not rows:
+        raise ValueError("pathfinder CSV has no header")
+    header = [h.strip() for h in rows[0]]
+    data = np.array([[float(v) for v in r] for r in rows[1:] if r], dtype=np.float64)
+    if data.size == 0:
+        raise ValueError("pathfinder CSV has no draws")
+    if param_names is not None:
+        idx = [header.index(n) for n in param_names]
+    else:
+        idx = [i for i, h in enumerate(header) if h not in _SKIP_COLUMNS]
+    lp = data[:, header.index("lp__")] if "lp__" in header else None
+    return data[:, idx], [header[i] for i in idx], lp
+
+
+def run_cmdstan_pathfinder(
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | None = None,
+    param_names: Sequence[str] | None = None,
+    run_id: int = 0,
+    method_id: str = "cmdstan_pathfinder8",
+    num_paths: int = PATHFINDER_NUM_PATHS,
+    num_draws: int = 1000,
+    seed: int = 1,
+    timing_policy: TimingPolicy = "cold",
+    cpu_cores_pinned: int = 1,
+    cmdstan_path: str | Path | None = None,
+    prebuilt_binary: str | Path | None = None,
+    timeout_seconds: float = 300.0,
+) -> tuple[RunSubmission, PathfinderRunMetrics]:
+    """Run CmdStan multi-path Pathfinder as a whitebox peer."""
+    ver, sha = cmdstan_version_and_sha(cmdstan_path)
+    protocol = BaselineProtocolMetadata(
+        adapter="cmdstan_pathfinder",
+        access_contract="whitebox",
+        timing_policy=timing_policy,
+        package_version=ver,
+        git_sha=sha,
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile="cpu-1" if cpu_cores_pinned == 1 else "cpu-N",
+        parent_clock_used=True,
+        extra=(("num_paths", str(int(num_paths))),),
+    )
+    root = discover_cmdstan_path(cmdstan_path)
+    if root is None and prebuilt_binary is None:
+        raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN`.")
+    env = os.environ.copy()
+    env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=cpu_cores_pinned > 1))
+    t0 = time.perf_counter()
+    compile_s = 0.0
+    run_s = 0.0
+    try:
+        with tempfile.TemporaryDirectory(prefix="apin_pathfinder_") as tmp:
+            tdir = Path(tmp)
+            if prebuilt_binary is not None:
+                exe = Path(prebuilt_binary).resolve()
+            else:
+                assert root is not None
+                src = Path(stan_file).resolve()
+                local = tdir / src.name
+                local.write_bytes(src.read_bytes())
+                exe = local.with_suffix("")
+                tc = time.perf_counter()
+                cmd = ["make", "-C", str(root), str(exe)]
+                if cpu_cores_pinned > 1:
+                    cmd.append("STAN_THREADS=true")
+                build = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_seconds, check=False)
+                compile_s = time.perf_counter() - tc
+                if build.returncode != 0 or not exe.is_file():
+                    raise RuntimeError(f"CmdStan build failed: {build.stderr[-800:]}")
+            out = tdir / "pathfinder.csv"
+            run_cmd = [
+                str(exe),
+                "pathfinder",
+                f"num_paths={int(num_paths)}",
+                f"num_psis_draws={int(num_draws)}",
+                "random",
+                f"seed={int(seed)}",
+                "output",
+                f"file={out}",
+            ]
+            if cpu_cores_pinned > 1:
+                run_cmd.append(f"num_threads={int(cpu_cores_pinned)}")
+            if data_file is not None:
+                run_cmd.extend(["data", f"file={Path(data_file).resolve()}"])
+            tr = time.perf_counter()
+            res = subprocess.run(run_cmd, env=env, capture_output=True, text=True, timeout=timeout_seconds, check=False)
+            run_s = time.perf_counter() - tr
+            if res.returncode != 0:
+                raise RuntimeError(f"CmdStan pathfinder failed: {res.stderr[-800:]}")
+            draws, _, lp = parse_pathfinder_csv(out.read_text(encoding="utf-8"), param_names)
+        total = time.perf_counter() - t0
+        wall = total if timing_policy == "cold" else run_s
+        sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "ok", draws=draws, lp=lp)
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, int(num_paths), int(draws.shape[0]), protocol)
+    except subprocess.TimeoutExpired:
+        total = time.perf_counter() - t0
+        sub = RunSubmission(case_id, method_id, int(run_id), float(total), "timeout", error=f"pathfinder timed out after {timeout_seconds}s")
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, int(num_paths), 0, protocol)
+    except Exception as exc:
+        total = time.perf_counter() - t0
+        sub = RunSubmission(case_id, method_id, int(run_id), float(total), "crash", error=f"{type(exc).__name__}: {exc}")
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, int(num_paths), 0, protocol)
+
+
+__all__ = ["PATHFINDER_NUM_PATHS", "PathfinderRunMetrics", "parse_pathfinder_csv", "run_cmdstan_pathfinder"]

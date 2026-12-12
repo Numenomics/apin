@@ -1,0 +1,239 @@
+"""CLI ops for the evaluation spine: paired bench, sealed remote verify, plan/shard/collect.
+
+    apin bench FILE --vs nutpie --vs pathfinder    paired Referee v2 bench (Latin-square blocks)
+    apin verify-remote FILE --colab --session S    sealed verify on a named Colab VM, scored locally
+    apin verify-remote FILE [--crown-only]         same loop locally in scrubbed subprocesses
+    apin plan / shard / collect                    distributed paired benchmark bookkeeping
+    apin donate-compute --plan P --shard K         run one shard (on your Colab session or locally)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+SPINE_CMDS: tuple[str, ...] = ("verify-remote", "donate-compute", "plan", "shard", "collect")
+
+
+def add_bench_vs_arguments(bn: argparse.ArgumentParser) -> None:
+    bn.add_argument("--vs", action="append", default=[], metavar="METHOD", help="paired Referee v2 comparison against a baseline (nutpie, walnutpie, pathfinder, numpyro, blackjax_smc); repeatable")
+    bn.add_argument("--draws", type=int, default=1000, help="draws per run for --vs (default: 1000)")
+    bn.add_argument("--backend", choices=("mirror", "broker", "bridgestan"), default="mirror", help="density backend for the submission under --vs (default: mirror)")
+    bn.add_argument("--out", type=Path, default=None, help="write run.json here (--vs only)")
+
+
+def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from apin_eval.frontier_stan import FRONTIER_STAN_CASE_IDS
+
+    vr = sub.add_parser("verify-remote", help="sealed verification: salted bundles leave the host, scoring stays local")
+    vr.add_argument("file", type=Path, help="Python submission defining approximate(oracle, budget, rng)")
+    vr.add_argument("--colab", action="store_true", help="run the zero-secret runner on a named Colab session")
+    vr.add_argument("--session", default="apin-verify", help="Colab session name (stopped by name afterwards)")
+    vr.add_argument("--config", type=Path, default=None, help="Colab CLI session-state file")
+    vr.add_argument("--crown-only", action="store_true", help="only the crown tier (sealed holdout salt); default runs community then crown")
+    vr.add_argument("--cases", default=None, help="comma list of Frontier cases (default: crown cases)")
+    vr.add_argument("--reps", type=int, default=4)
+    vr.add_argument("--draws", type=int, default=1000)
+    vr.add_argument("--max-evals", type=int, default=200_000)
+    vr.add_argument("--max-seconds", type=float, default=120.0)
+    vr.add_argument("--backend", choices=("mirror", "broker", "bridgestan"), default="broker")
+    vr.add_argument("--n-null", type=int, default=400)
+    vr.add_argument("--out", type=Path, default=None, help="write the verify report JSON here")
+    vr.add_argument("--dry-run", action="store_true", help="print the Colab commands, run nothing remote")
+    vr.add_argument("--sandbox", choices=("strict", "process"), default=None, help="broker worker confinement; default strict locally, process with --colab (Colab kernels lack Landlock)")
+
+    pl = sub.add_parser("plan", help="write a Latin-square paired benchmark plan")
+    pl.add_argument("--methods", required=True, help="comma list: submission:<path> and/or baseline names")
+    pl.add_argument("--cases", default=",".join(FRONTIER_STAN_CASE_IDS))
+    pl.add_argument("--seeds", type=int, default=8)
+    pl.add_argument("--shards", type=int, default=1)
+    pl.add_argument("--draws", type=int, default=1000)
+    pl.add_argument("--backend", choices=("mirror", "broker", "bridgestan"), default="mirror")
+    pl.add_argument("--max-evals", type=int, default=200_000)
+    pl.add_argument("--max-seconds", type=float, default=120.0)
+    pl.add_argument("--n-null", type=int, default=200)
+    pl.add_argument("--sandbox", choices=("strict", "process"), default="strict")
+    pl.add_argument("--out", type=Path, required=True)
+
+    sh = sub.add_parser("shard", help="cut a plan into per-worker shard files")
+    sh.add_argument("plan", type=Path)
+    sh.add_argument("--shard", type=int, default=None, help="one shard index (default: all)")
+    sh.add_argument("--out-dir", type=Path, required=True)
+
+    co = sub.add_parser("collect", help="merge shard results into run.json (< 100 KB)")
+    co.add_argument("plan", type=Path)
+    co.add_argument("results", type=Path, nargs="+")
+    co.add_argument("--out", type=Path, required=True)
+    co.add_argument("--include-quarantined", action="store_true", help="aggregate cells of drift-quarantined shards too (recorded in run.json)")
+
+    dc = sub.add_parser("donate-compute", help="run one plan shard on your own Colab session (or locally)")
+    dc.add_argument("--plan", type=Path, required=True)
+    dc.add_argument("--shard", type=int, required=True)
+    dc.add_argument("--session", default=None, help="Colab session name; omit to run locally")
+    dc.add_argument("--config", type=Path, default=None)
+    dc.add_argument("--out", type=Path, required=True, help="shard result JSON")
+    dc.add_argument("--timeout", type=float, default=1800.0)
+    dc.add_argument("--dry-run", action="store_true")
+
+
+def _load(path: Path) -> dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def cmd_bench_vs(args: argparse.Namespace) -> int:
+    from apin_eval import colab_orchestrator as co
+    from apin_eval.panels import FRONTIER_BOARD_SPECS
+
+    sub = Path(args.file)
+    if not sub.is_file() or sub.suffix != ".py":
+        print("--vs needs a Python submission file", file=sys.stderr)
+        return 2
+    unknown = [m for m in args.vs if m not in co.BASELINE_METHODS]
+    if unknown:
+        print(f"unknown --vs methods {unknown}; expected {list(co.BASELINE_METHODS)}", file=sys.stderr)
+        return 2
+    plan = co.make_plan(
+        FRONTIER_BOARD_SPECS[args.board].case_ids,
+        [f"submission:{sub.resolve()}", *args.vs],
+        n_seeds=args.reps,
+        n_draws=args.draws,
+        backend=args.backend,
+        budget={"max_evaluations": 200_000, "max_seconds": float(args.timeout) * 8},
+    )
+    shard = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
+    res = co.run_worker(shard, Path(tempfile.mkdtemp(prefix="apin-bench-vs-")))
+    run = co.collect(plan, [res], include_quarantined=True)
+    if res["quarantined"]:
+        print(f"warning: calibration drift {res['calibration']['drift']:.1%} > {co.DRIFT_LIMIT:.0%}; timings are noisy (local bench keeps the cells)", file=sys.stderr)
+    if args.out:
+        Path(args.out).write_bytes(co.dump_run(run))
+    if args.json_output:
+        print(co.dump_run(run).decode())
+    else:
+        print(format_run_summary(run))
+    return 0
+
+
+def format_run_summary(run: dict[str, Any]) -> str:
+    lines = [f"plan {run['plan_id']}  N={run['n_draws']}  cells {run['n_cells_collected']}/{run['n_cells_planned']}  quarantined shards {run['quarantined_shards'] or 'none'}"]
+    for cid, ms in run["per_case"].items():
+        lines.append(f"\n{cid}  ranking: {' > '.join(_short(m) for m in run['rankings'].get(cid, []))}")
+        for m, v in ms.items():
+            if not v.get("reliability"):
+                lines.append(f"  {_short(m):<28} unavailable {v['status']}")
+                continue
+            be = (v.get("bias_ess") or {}).get("bias_ess")
+            lines.append(
+                f"  {_short(m):<28} {v['reliability']:<11} rungs {v['rungs']}  n_rel~{v['median_n_rel']:.0f}  "
+                f"bias_ess {'-' if be is None else f'{be:.1f}'}  rmst {v['rmst_s']:.2f}s  wall~{v['median_wall_s']:.2f}s"
+            )
+    return "\n".join(lines)
+
+
+def _short(method: str) -> str:
+    return "submission:" + Path(method.split(":", 1)[1]).name if method.startswith("submission:") else method
+
+
+def cmd_verify_remote(args: argparse.Namespace) -> int:
+    from .. import verify_driver as vd
+    from .. import verify_policy
+
+    cases = tuple(c for c in (args.cases.split(",") if args.cases else vd.CROWN_CASES) if c)
+    tiers = ("crown",) if args.crown_only else ("community", "crown")
+    reports: dict[str, Any] = {}
+    for tier in tiers:
+        try:
+            verify_policy.resolve_tier_salt(tier)
+        except verify_policy.PolicyViolation as exc:
+            print(f"{tier}: {exc}", file=sys.stderr)
+            return 2
+        sandbox = args.sandbox or ("process" if args.colab else "strict")
+        kw = dict(tier=tier, case_ids=cases, n_reps=args.reps, n_draws=args.draws, max_evals=args.max_evals, max_seconds=args.max_seconds, backend=args.backend, n_null=args.n_null, sandbox=sandbox)
+        if args.colab:
+            reports[tier] = vd.verify_remote_colab(args.file, session=f"{args.session}-{tier}", config=args.config, dry_run=args.dry_run, **kw)
+        else:
+            reports[tier] = vd.verify_local(args.file, **kw)
+    out = {"tiers": reports}
+    text = json.dumps(out, indent=1, default=str)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    print(text if args.dry_run else json.dumps({t: r.get("reliability") for t, r in reports.items()}))
+    return 0
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    from apin_eval import colab_orchestrator as co
+
+    plan = co.make_plan(
+        [c for c in args.cases.split(",") if c],
+        [m for m in args.methods.split(",") if m],
+        n_seeds=args.seeds,
+        n_draws=args.draws,
+        n_shards=args.shards,
+        backend=args.backend,
+        budget={"max_evaluations": args.max_evals, "max_seconds": args.max_seconds},
+        n_null=args.n_null,
+        sandbox=args.sandbox,
+    )
+    Path(args.out).write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
+    print(json.dumps({"plan_id": plan["plan_id"], "cells": len(plan["cells"]), "shards": plan["n_shards"]}))
+    return 0
+
+
+def cmd_shard(args: argparse.Namespace) -> int:
+    from apin_eval import colab_orchestrator as co
+
+    plan = _load(args.plan)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    idx = [args.shard] if args.shard is not None else list(range(int(plan["n_shards"])))
+    for k in idx:
+        p = co.write_shard(plan, k, args.out_dir / f"shard_{k:03d}.json")
+        print(p)
+    return 0
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    from apin_eval import colab_orchestrator as co
+
+    run = co.collect(_load(args.plan), [_load(p) for p in args.results], include_quarantined=args.include_quarantined)
+    data = co.dump_run(run)
+    Path(args.out).write_bytes(data)
+    print(json.dumps({"plan_id": run["plan_id"], "bytes": len(data), "missing": run["n_missing"], "quarantined_shards": run["quarantined_shards"]}))
+    return 0
+
+
+def cmd_donate_compute(args: argparse.Namespace) -> int:
+    from apin_eval import colab_orchestrator as co
+
+    plan = _load(args.plan)
+    wd = Path(tempfile.mkdtemp(prefix="apin-donate-"))
+    shard_file = co.write_shard(plan, args.shard, wd / f"shard_{args.shard:03d}.json")
+    if args.session is None:
+        res = co.run_worker(_load(shard_file), wd / "work")
+        Path(args.out).write_bytes(co.dump_run(res))
+        print(json.dumps({"shard": args.shard, "rows": len(res["rows"]), "quarantined": res["quarantined"]}))
+        return 0
+    sess = co.ColabSession(args.session, args.config)
+    tgz = co.pack_apin(Path(__file__).resolve().parents[2], wd / "apin.tgz")
+    run = co.run_shard_on_colab(sess, shard_file, tgz, Path(args.out), timeout=args.timeout, dry_run=args.dry_run)
+    if args.dry_run:
+        for c in run.commands:
+            print(co.shell_join(c))
+    return 0
+
+
+def dispatch_spine_cmd(cmd: str, args: argparse.Namespace) -> int:
+    return {
+        "verify-remote": cmd_verify_remote,
+        "plan": cmd_plan,
+        "shard": cmd_shard,
+        "collect": cmd_collect,
+        "donate-compute": cmd_donate_compute,
+    }[cmd](args)
+
+
+__all__ = ["SPINE_CMDS", "add_bench_vs_arguments", "add_spine_subcommands", "cmd_bench_vs", "dispatch_spine_cmd", "format_run_summary"]

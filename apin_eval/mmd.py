@@ -129,12 +129,14 @@ def _kernel_quadratic_form(
     inv_l = 1.0 / len(inv_2s2)
     total = 0.0
 
+    symmetric = (a is b) and (wa is wb)
     for i0 in range(0, n_a, block_size):
         i1 = min(n_a, i0 + block_size)
         ai = a[i0:i1]
         wai = wa[i0:i1]
         na = norm_a[i0:i1, None]
-        for j0 in range(0, n_b, block_size):
+        j_start = i0 if symmetric else 0
+        for j0 in range(j_start, n_b, block_size):
             j1 = min(n_b, j0 + block_size)
             bj = b[j0:j1]
             wbj = wb[j0:j1]
@@ -143,7 +145,11 @@ def _kernel_quadratic_form(
             for c in inv_2s2:
                 k_blk += np.exp(-c * d2)
             k_blk *= inv_l
-            total += float(wai @ (k_blk @ wbj))
+            blk_val = float(wai @ (k_blk @ wbj))
+            if symmetric and j0 > i0:
+                total += 2.0 * blk_val
+            else:
+                total += blk_val
     return total
 
 
@@ -292,7 +298,7 @@ def calibrate_mmd(
     *,
     defect_description: str,
     eval_n_draws: int,
-    n_calib_runs: int = 40,
+    n_calib_runs: int = 64,
     alpha: float = 0.05,
     min_power: float = 0.80,
     seed: int = 0,

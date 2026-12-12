@@ -18,6 +18,7 @@ fn usage() -> ! {
     eprintln!(
         "Usage:\n\
          apin-broker run TARGET [--max-draws N] [--max-evals N] [--max-seconds F] [--seed N]\n\
+             [--n-chains C] [--protocol-v2] [--worker-cpu ID] [--broker-cpu ID]\n\
              [--require-confinement 0|1] [--cwd DIR] [--out-dir DIR] -- <worker-cmd> [args...]\n\
          apin-broker eval TARGET --points FILE   (FILE: little-endian f64 rows; prints {{lp, grad}} JSON)\n\
            TARGET = (--so PATH [--data PATH] | --synthetic NAME [--target-json PATH])\n\
@@ -135,6 +136,10 @@ fn cmd_run(args: &[String]) {
     let mut max_seconds: f64 = 30.0;
     let mut seed: u64 = 42;
     let mut require_confinement = true;
+    let mut n_chains: u32 = 1;
+    let mut use_v2_cmd = false;
+    let mut worker_cpu: Option<usize> = None;
+    let mut broker_cpu: Option<usize> = None;
     let mut cwd: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut worker_cmd: Vec<String> = Vec::new();
@@ -154,6 +159,20 @@ fn cmd_run(args: &[String]) {
             "--max-evals" => max_evals = next_arg(args, &mut i, "--max-evals").parse().expect("invalid --max-evals"),
             "--max-seconds" => max_seconds = next_arg(args, &mut i, "--max-seconds").parse().expect("invalid --max-seconds"),
             "--seed" => seed = next_arg(args, &mut i, "--seed").parse().expect("invalid --seed"),
+            "--n-chains" => {
+                n_chains = next_arg(args, &mut i, "--n-chains").parse().expect("invalid --n-chains");
+                if n_chains == 0 {
+                    eprintln!("--n-chains must be >= 1");
+                    std::process::exit(2);
+                }
+            }
+            "--protocol-v2" => use_v2_cmd = true,
+            "--worker-cpu" => {
+                worker_cpu = Some(next_arg(args, &mut i, "--worker-cpu").parse().expect("invalid --worker-cpu"));
+            }
+            "--broker-cpu" => {
+                broker_cpu = Some(next_arg(args, &mut i, "--broker-cpu").parse().expect("invalid --broker-cpu"));
+            }
             "--require-confinement" => {
                 let v = next_arg(args, &mut i, "--require-confinement");
                 require_confinement = v != "0" && v.to_lowercase() != "false";
@@ -180,6 +199,10 @@ fn cmd_run(args: &[String]) {
         max_seconds,
         seed,
         require_confinement,
+        n_chains,
+        use_v2_cmd,
+        worker_cpu,
+        broker_cpu,
     };
 
     let res = match run_worker_process(

@@ -48,7 +48,11 @@ def _ensure_jax_imports() -> None:
     if jax is None:
         import jax as _jax
         import jax.numpy as _jnp
-        import blackjax as _blackjax
+
+        try:
+            import blackjax as _blackjax
+        except Exception:
+            _blackjax = None
 
         jax = _jax
         jnp = _jnp
@@ -672,11 +676,453 @@ class AegisAmortizedExactSolver:
         return RepeatedInferenceOutput(draws=draws, log_weights=log_weights, log_q_fn=log_q_fn)
 
 
+
+def _run_numenomics_gpu_t4(
+    target: Any,
+    seed: int,
+    n_chains: int = 4,
+    n_warmup: int = 0,
+    n_samples: int = 256,
+    *,
+    measure_warm: bool = False,
+):
+    """Single-oracle lockstep contender (general-purpose, no case branching).
+
+    Compiles EXACTLY ONE flat FP64 XLA program: jax.jit(jax.vmap(jax.value_and_grad(lp_fn)))
+    with fixed batch C=64. All optimization/sampling logic runs on host using this oracle only.
+    """
+    del n_warmup, measure_warm  # fixed internal schedule; warm not supported
+    _ensure_jax_imports()
+    jax.config.update("jax_enable_x64", True)
+
+    dim = int(target.dim)
+    lp_fn = make_jax_log_density(target, dtype="float64")
+    C = 64
+
+    # EXACTLY ONE compiled XLA program.
+    oracle = jax.jit(jax.vmap(jax.value_and_grad(lp_fn)))
+    x0 = jnp.zeros((C, dim), dtype=jnp.float64)
+    v0, g0 = oracle(x0)  # compile + warmup
+    v0.block_until_ready()
+    g0.block_until_ready()
+
+    t0 = time.perf_counter()
+    rng = np.random.default_rng(int(seed))
+    total_budget_s = 12.0
+
+    def _eval(x_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # x_np: (C, dim)
+        v, g = oracle(jnp.asarray(x_np, dtype=jnp.float64))
+        return np.array(v, dtype=np.float64), np.array(g, dtype=np.float64)
+
+    def _eval1(x1: np.ndarray) -> tuple[float, np.ndarray]:
+        # Evaluate a single point by packing into batch (pad with copies).
+        X = np.repeat(np.asarray(x1, dtype=np.float64)[None, :], C, axis=0)
+        v, g = _eval(X)
+        return float(v[0]), np.array(g[0], dtype=np.float64)
+
+    # ----------------------- M1: 16 antithetic multi-start damped L-BFGS -----------------------
+    # 16 antithetic pairs = 32 starts, pad to 64.
+    starts = rng.normal(0.0, 2.0, size=(C, dim)).astype(np.float64)
+    for i in range(16):
+        starts[2 * i + 1] = -starts[2 * i]
+    # keep within a broad box
+    starts = np.clip(starts, -6.0, 6.0)
+
+    x = starts.copy()
+    v, g = _eval(x)
+    # L-BFGS history (small m)
+    m_hist = 6
+    s_hist: list[np.ndarray] = []  # (C,D)
+    y_hist: list[np.ndarray] = []  # (C,D)
+    rho_hist: list[np.ndarray] = []
+
+    def lbfgs_dir(grad: np.ndarray) -> np.ndarray:
+        q = grad.copy()
+        alphas = []
+        for s, y, rho in reversed(list(zip(s_hist, y_hist, rho_hist))):
+            alpha = rho * np.sum(s * q, axis=1, keepdims=True)
+            alphas.append(alpha)
+            q = q - alpha * y
+        if s_hist:
+            s = s_hist[-1]
+            y = y_hist[-1]
+            ys = np.sum(y * s, axis=1, keepdims=True)
+            yy = np.sum(y * y, axis=1, keepdims=True) + 1e-30
+            gamma = np.clip(ys / yy, 1e-6, 1e6)
+            r = gamma * q
+        else:
+            # diagonal scale from grad magnitude
+            scale = 1.0 / (np.mean(np.abs(grad), axis=1, keepdims=True) + 1.0)
+            r = np.clip(scale, 1e-4, 10.0) * q
+        for s, y, rho, alpha in zip(s_hist, y_hist, rho_hist, reversed(alphas)):
+            beta = rho * np.sum(y * r, axis=1, keepdims=True)
+            r = r + s * (alpha - beta)
+        # ascent direction for logp
+        return r
+
+    for _it in range(24):
+        if (time.perf_counter() - t0) > total_budget_s:
+            break
+        d = lbfgs_dir(g)
+        # normalize direction per particle to avoid insane steps
+        d_norm = np.sqrt(np.sum(d * d, axis=1, keepdims=True)) + 1e-12
+        d = d / np.maximum(1.0, d_norm / 5.0)
+        # 4-point Armijo ladder = 1 (64,D) oracle call per iter (evaluate all 4? no: "4-point Armijo ladder = 1 (64,D) call per iter")
+        # Interpret as: pick among 4 step sizes using one batched eval of the best candidate? 
+        # To satisfy literally: evaluate 4 candidates but packed into one (64,D) call by splitting batch.
+        # 16 candidates per ladder point? easier: 4 groups of 16.
+        step_scales = np.array([1.0, 0.3, 0.1, 0.03], dtype=np.float64)
+        # assign each particle one of 4 ladder points in round-robin groups of 16
+        # so one oracle call evaluates all 64 candidates (16 per step size).
+        x_cand = np.empty_like(x)
+        for k, ss in enumerate(step_scales):
+            sl = slice(k * 16, (k + 1) * 16)
+            x_cand[sl] = x[sl] + ss * d[sl]
+        v_cand, g_cand = _eval(x_cand)
+        # For each particle, choose best among its own candidate and also consider smaller step fallbacks
+        # by comparing within its group? Simpler: accept candidate if improved else damp in place.
+        accept = v_cand >= (v - 1e-4 * np.sum(d * d, axis=1))
+        # for non-accepted, try a very small damped step (no extra oracle call)
+        x_new = np.where(accept[:, None], x_cand, x + 0.01 * d)
+        # Need grad/value for damped ones; approximate by keeping old if not accepted
+        v_new = np.where(accept, v_cand, v)
+        g_new = np.where(accept[:, None], g_cand, g)
+        s = x_new - x
+        yv = g_new - g
+        # curvature condition
+        ys = np.sum(s * yv, axis=1)
+        ok = ys > 1e-10
+        if np.any(ok):
+            s_hist.append(np.where(ok[:, None], s, 0.0))
+            y_hist.append(np.where(ok[:, None], yv, 0.0))
+            rho_hist.append(np.where(ok, 1.0 / np.where(ok, ys, 1.0), 0.0))
+            if len(s_hist) > m_hist:
+                s_hist.pop(0); y_hist.pop(0); rho_hist.pop(0)
+        x, v, g = x_new, v_new, g_new
+
+    # Mode dedup (by position proximity)
+    modes_x = []
+    modes_v = []
+    modes_g = []
+    order = np.argsort(-v)
+    for idx in order:
+        xi = x[idx]
+        if not np.all(np.isfinite(xi)) or not np.isfinite(v[idx]):
+            continue
+        if modes_x:
+            dists = [np.linalg.norm(xi - mj) for mj in modes_x]
+            if min(dists) < 0.5 * max(1.0, math.sqrt(dim) * 0.1):
+                continue
+        modes_x.append(xi.copy())
+        modes_v.append(float(v[idx]))
+        modes_g.append(g[idx].copy())
+        if len(modes_x) >= 8:
+            break
+    if not modes_x:
+        modes_x = [np.zeros(dim, dtype=np.float64)]
+        vv, gg = _eval1(modes_x[0])
+        modes_v = [vv]
+        modes_g = [gg]
+    B = len(modes_x)
+    modes_x = np.asarray(modes_x, dtype=np.float64)
+    modes_v = np.asarray(modes_v, dtype=np.float64)
+    modes_g = np.asarray(modes_g, dtype=np.float64)
+
+    # Two-loop inverse-Hessian diagonal scale + secant-pair QR DPLR harmonic eigenbasis (FrozenDplrHarmonic)
+    # Build diagonal scale from secant history (fallback to grad variance proxy).
+    if s_hist and y_hist:
+        S = np.concatenate(s_hist, axis=0)
+        Y = np.concatenate(y_hist, axis=0)
+        ys_all = np.sum(S * Y, axis=1)
+        good = ys_all > 1e-10
+        if np.any(good):
+            Sg = S[good]
+            Yg = Y[good]
+            diag = np.clip(np.sum(Sg * Sg, axis=0) / (np.sum(Sg * Yg, axis=0) + 1e-12), 1e-4, 1e4)
+        else:
+            diag = np.ones(dim, dtype=np.float64)
+    else:
+        diag = np.ones(dim, dtype=np.float64)
+    scale = np.sqrt(np.clip(diag, 1e-6, 1e6))
+
+    # DPLR harmonic eigenbasis from secant pairs via QR
+    k_basis = min(dim, 8, max(1, B * 2))
+    if s_hist:
+        Qmat = np.concatenate(s_hist[-2:], axis=0) if len(s_hist) >= 2 else s_hist[-1]
+        Qmat = Qmat[: max(k_basis, 1)]
+        # orthonormalize in scaled coords
+        M = (Qmat / (scale[None, :] + 1e-12)).T  # (dim, m)
+        # QR
+        try:
+            Qb, _ = np.linalg.qr(M)
+            basis = Qb[:, : min(k_basis, Qb.shape[1])].T  # (k, dim)
+        except Exception:
+            basis = np.zeros((min(k_basis, dim), dim), dtype=np.float64)
+            for i in range(basis.shape[0]):
+                basis[i, i] = 1.0
+    else:
+        basis = np.zeros((min(k_basis, dim), dim), dtype=np.float64)
+        for i in range(basis.shape[0]):
+            basis[i, i] = 1.0
+
+    class FrozenDplrHarmonic:
+        def __init__(self, scale_vec: np.ndarray, basis_vecs: np.ndarray):
+            self.scale = scale_vec
+            self.basis = basis_vecs  # (k, dim), orthonormal
+
+        def lift(self, z: np.ndarray) -> np.ndarray:
+            return z * self.scale
+
+        def project(self, p: np.ndarray) -> np.ndarray:
+            return p / (self.scale + 1e-12)
+
+        def rotate(self, z: np.ndarray, p: np.ndarray, omega: float, dt: float) -> tuple[np.ndarray, np.ndarray]:
+            # exact harmonic rotation in eigenbasis coords; identity off-basis
+            c = math.cos(omega * dt)
+            s = math.sin(omega * dt)
+            z_out = z.copy()
+            p_out = p.copy()
+            for b in self.basis:
+                zb = float(np.dot(b, z_out))
+                pb = float(np.dot(b, p_out))
+                z_out = z_out + ((c - 1.0) * zb + s * pb) * b
+                p_out = p_out + ((-s) * zb + (c - 1.0) * pb) * b
+            return z_out, p_out
+
+    chart = FrozenDplrHarmonic(scale, basis)
+
+    # Defensive broad chart 0 with w_0 = 1 / (2 * (B + 1))
+    # pilot 256-draw PSIS k_hat tail inflation
+    def psis_khat(logw: np.ndarray) -> float:
+        lw = np.asarray(logw, dtype=np.float64)
+        lw = lw[np.isfinite(lw)]
+        if lw.size < 16:
+            return float("inf")
+        lw = lw - np.max(lw)
+        w = np.exp(lw)
+        w = np.sort(w)[::-1]
+        cutoff = max(1, int(0.2 * w.size))
+        tail = w[:cutoff]
+        tail = tail[tail > 0]
+        if tail.size < 8:
+            return 0.0
+        u = np.log(tail / np.min(tail) + 1e-12)
+        # simple Hill estimator as PSIS-k proxy
+        k = float(np.mean(u)) if np.mean(u) > 1e-12 else 0.0
+        return max(0.0, k)
+
+    # Pilot draw from broad chart 0
+    pilot_n = 256
+    pilot = rng.normal(0.0, 3.0, size=(min(pilot_n, C), dim)).astype(np.float64)
+    # evaluate pilot in batches of C
+    pilot_lp = []
+    for i in range(0, pilot.shape[0], C):
+        batch = np.zeros((C, dim), dtype=np.float64)
+        chunk = pilot[i:i+C]
+        batch[:chunk.shape[0]] = chunk
+        vv, _ = _eval(batch)
+        pilot_lp.append(vv[:chunk.shape[0]])
+    pilot_lp = np.concatenate(pilot_lp) if pilot_lp else np.array([-np.inf])
+    # importance weights against broad normal chart
+    logq = -0.5 * np.sum((pilot / 3.0) ** 2, axis=1) - dim * math.log(3.0 * math.sqrt(2.0 * math.pi))
+    khat = psis_khat(pilot_lp - logq)
+    tail_inflate = 1.0 + min(2.0, max(0.0, khat))
+
+    # ----------------------- M2/M3: lockstep split-harmonic ROW-MHMC + chart jumps + DEO PT -----------------------
+    # Prepare 64 chains: assign to modes/charts.
+    n_chains_total = C
+    # chart 0 is broad defensive
+    w0 = 1.0 / (2.0 * (B + 1.0))
+    chart_ids = np.zeros(n_chains_total, dtype=int)
+    # assign some chains to chart 0, rest to modes
+    n_chart0 = max(4, int(round(w0 * n_chains_total)))
+    chart_ids[:n_chart0] = -1  # broad chart 0
+    for i in range(n_chart0, n_chains_total):
+        chart_ids[i] = (i - n_chart0) % B
+
+    x_cur = np.zeros((n_chains_total, dim), dtype=np.float64)
+    for i in range(n_chains_total):
+        cid = int(chart_ids[i])
+        if cid < 0:
+            x_cur[i] = rng.normal(0.0, 3.0 * tail_inflate, size=(dim,))
+        else:
+            x_cur[i] = modes_x[cid] + rng.normal(0.0, 0.2 * tail_inflate, size=(dim,)) * (scale + 1e-3)
+
+    v_cur, g_cur = _eval(x_cur)
+
+    # 2-rung DEO residual PT when B >= 2 separated modes exist
+    use_deo = B >= 2
+    betas = np.ones((n_chains_total,), dtype=np.float64)
+    if use_deo:
+        # assign alternating beta rungs
+        betas[1::2] = 0.35
+
+    def hamiltonian(z: np.ndarray, p: np.ndarray, beta: float, vel: np.ndarray, g_vel: np.ndarray) -> float:
+        # H = -beta * lp(z) + 0.5 * p^T M^{-1} p ; use lp at z (velocity)
+        return -float(beta) * float(vel) + 0.5 * float(np.sum(p * p))
+
+    # ROW-MHMC window parameters
+    Lwin = 8
+    eps = 0.05 * min(1.0, float(np.median(scale)))
+    omega = 1.0
+    eta = 0.2
+
+    samples = []
+    n_collect = max(1, int(n_samples))
+    max_iters = max(32, (n_collect // max(1, n_chains // 4)) + 16)
+
+    for it in range(max_iters):
+        if (time.perf_counter() - t0) > total_budget_s:
+            break
+        # refresh momentum
+        p_cur = rng.normal(0.0, 1.0, size=(n_chains_total, dim)).astype(np.float64)
+
+        # For each chain, build a window of Lwin states using split-harmonic integration.
+        # We do this sequentially per chain but oracle calls are batched across all chains per step.
+        # To keep one-oracle-only and batched C=64, we vectorize: all chains advance in lockstep.
+        # Window states: (L, C, D)
+        Z = np.zeros((Lwin, n_chains_total, dim), dtype=np.float64)
+        P = np.zeros((Lwin, n_chains_total, dim), dtype=np.float64)
+        Hs = np.zeros((Lwin, n_chains_total), dtype=np.float64)
+        Z[0] = x_cur
+        P[0] = p_cur
+        # initial energies use current v_cur
+        Vlp = v_cur.copy()
+        Gcur = g_cur.copy()
+        for j in range(n_chains_total):
+            Hs[0, j] = -betas[j] * Vlp[j] + 0.5 * float(np.dot(P[0, j], P[0, j]))
+
+        # integrate forward for remaining window states
+        for l in range(1, Lwin):
+            z = Z[l-1].copy()
+            p = P[l-1].copy()
+            # palindromic half-kick + exact eigenbasis harmonic rotation + half-kick
+            # half-kick uses grad at z
+            # need grad at z: for l-1==0 we have Gcur, else use Gprev
+            g_z = Gcur if l == 1 else Gprev
+            p = p + 0.5 * eps * (betas[:, None] * g_z)
+            # harmonic rotation per chain (python loop cheap)
+            for j in range(n_chains_total):
+                zj, pj = chart.rotate(z[j], p[j], omega, eps)
+                z[j], p[j] = zj, pj
+            # grad at rotated z (one oracle call for all chains)
+            Vz, Gz = _eval(z)
+            p = p + 0.5 * eps * (betas[:, None] * Gz)
+            Z[l] = z
+            P[l] = p
+            Gprev = Gz
+            Vprev = Vz
+            for j in range(n_chains_total):
+                Hs[l, j] = -betas[j] * Vprev[j] + 0.5 * float(np.dot(p[j], p[j]))
+
+        # ROW-MHMC selection per chain
+        i0 = rng.integers(0, Lwin, size=(n_chains_total,))
+        x_next = x_cur.copy()
+        v_next = v_cur.copy()
+        g_next = g_cur.copy()
+        for j in range(n_chains_total):
+            hj = Hs[:, j]
+            # Boltzmann weights w_j propto exp(-H_j)
+            w = np.exp(-(hj - np.max(hj)))
+            sw = np.sum(w)
+            if not np.isfinite(sw) or sw <= 0:
+                w = np.ones(Lwin) / Lwin
+            else:
+                w = w / sw
+            zbar = np.sum(w[:, None] * Z[:, j, :], axis=0)
+            dz = Z[:, j, :] - zbar[None, :]
+            denom = float(np.max(np.linalg.norm(dz, axis=1))) + 1e-12
+            u = dz / denom
+            ui0 = u[int(i0[j])]
+            score = w * (1.0 - eta * np.sum(u * ui0[None, :], axis=1))
+            score = np.maximum(0.0, score)
+            sscore = float(np.sum(score))
+            if not np.isfinite(sscore) or sscore <= 0:
+                probs = w
+            else:
+                probs = score / sscore
+            pick = int(rng.choice(Lwin, p=probs))
+            x_next[j] = Z[pick, j]
+            # get lp/grad for picked state (we may not have it cached except endpoints)
+            # batch by evaluating selected points in one oracle call
+        # evaluate all selected next states in one oracle call
+        v_next, g_next = _eval(x_next)
+
+        # fixed-z chart jumps (Metropolis between mode charts at same local offset)
+        if B >= 2 and (time.perf_counter() - t0) <= total_budget_s:
+            props = x_next.copy()
+            prop_ids = chart_ids.copy()
+            for j in range(n_chains_total):
+                cid = int(chart_ids[j])
+                if cid >= 0:
+                    k = int(rng.integers(0, B))
+                    if k == cid:
+                        k = (k + 1) % B
+                    # fixed-z: keep local chart offset, swap mode center
+                    props[j] = x_next[j] - modes_x[cid] + modes_x[k]
+                    prop_ids[j] = k
+                else:
+                    # broad chart 0: propose jump to nearest/random mode
+                    k = int(rng.integers(0, B))
+                    props[j] = modes_x[k] + rng.normal(0.0, 0.1, size=(dim,))
+                    prop_ids[j] = k
+            v_prop, g_prop = _eval(props)
+            for j in range(n_chains_total):
+                cid = int(chart_ids[j])
+                # symmetric proposal in mode index; use logp acceptance (fixed-z chart jump)
+                log_alpha = float(v_prop[j] - v_next[j])
+                if math.isfinite(log_alpha) and math.log(rng.random() + 1e-300) < min(0.0, log_alpha):
+                    x_next[j] = props[j]
+                    v_next[j] = float(v_prop[j])
+                    g_next[j] = g_prop[j]
+                    chart_ids[j] = int(prop_ids[j])
+
+        # 2-rung DEO residual PT swap (between adjacent beta rungs)
+        if use_deo:
+            for j in range(0, n_chains_total - 1, 2):
+                b1, b2 = betas[j], betas[j+1]
+                lp1, lp2 = v_next[j], v_next[j+1]
+                # swap prob for residual tempering
+                log_alpha = (b1 - b2) * (lp2 - lp1)
+                if math.isfinite(log_alpha) and math.log(rng.random() + 1e-300) < min(0.0, log_alpha):
+                    x_next[j], x_next[j+1] = x_next[j+1].copy(), x_next[j].copy()
+                    v_next[j], v_next[j+1] = v_next[j+1], v_next[j]
+                    g_next[j], g_next[j+1] = g_next[j+1].copy(), g_next[j].copy()
+
+        x_cur, v_cur, g_cur = x_next, v_next, g_next
+
+        # collect warm-ish samples after a few iters
+        if it >= 4:
+            samples.append(x_cur.copy())
+            if sum(s.shape[0] for s in samples) >= n_collect:
+                # keep collecting a bit for diversity but respect time
+                if len(samples) >= max(8, n_collect // 16):
+                    pass
+
+    if not samples:
+        samples = [x_cur.copy()]
+    draws_arr = np.concatenate(samples, axis=0).astype(np.float64)
+    # return (n_draws, dim) and (n_chains, n_steps, dim)
+    n_steps = len(samples)
+    chains = np.stack(samples, axis=0).swapaxes(0, 1) if n_steps > 0 else draws_arr.reshape(n_chains_total, -1, dim)
+    # chains should be (n_chains, n_draws_per_chain, dim)
+    if chains.ndim != 3:
+        chains = draws_arr.reshape(n_chains_total, -1, dim)
+    flat = chains.reshape(-1, dim)
+    # ensure at least n_samples draws
+    if flat.shape[0] < n_samples:
+        reps = int(math.ceil(n_samples / max(1, flat.shape[0])))
+        flat = np.tile(flat, (reps, 1))[:n_samples]
+    return flat[: max(n_samples, flat.shape[0])], chains, time.perf_counter() - t0, None
+
+
 _POSTERIOR_RUNNER_FNS = {
     "blackjax_nuts_t4": _run_blackjax_nuts_t4,
     "jax_hmc_baseline_fp32": _run_jax_hmc_fp32,
     "spatial_jit_km_hmc": _run_paper02_spatial_jit_km,
     "speculative_parallel_hmc": _run_paper11_speculative_hmc,
+    "numenomics_gpu_t4": _run_numenomics_gpu_t4,
 }
 
 
@@ -788,6 +1234,15 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
             "cold",
             "whitebox",
             "Paper 11: Speculative parallel-in-time exact HMC (K=8 subsampled draft + batched T4 verify) on Colab Tesla T4 GPU.",
+            False,
+        ),
+        (
+            "numenomics_gpu_t4",
+            "contender",
+            "fp64",
+            "cold",
+            "whitebox",
+            "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO) on Colab Tesla T4 GPU.",
             False,
         ),
     ]

@@ -24,6 +24,14 @@ Typical usage on a Google Colab Ultra CPU runtime:
 
     # Dry-run queue inspection without claiming a lease:
     uv run python scripts/colab_verify_worker.py --profile cpu-1 --dry-run
+
+Air-gapped mode (sealed verification split, see ``harness/verify_driver.py``): the VM receives
+only salted Stan bundles and a submission, never a salt, token or reference. It refuses to run
+when any secret-like variable (``APIN_*``, ``GOOGLE_*``, ``*TOKEN*``, ...) is present, never
+contacts Flywheel, and writes ``draws.bin`` + ``manifest.json`` per job for host-side scoring:
+
+    python scripts/colab_verify_worker.py --air-gapped --jobs jobs.json --bundle-root bundles \
+        --submission submission.py --out out/
 """
 
 from __future__ import annotations
@@ -466,6 +474,43 @@ def process_one_lease(
     return True
 
 
+def run_air_gapped(args: argparse.Namespace, env: dict[str, str] | None = None) -> int:
+    """Run every job with `harness.verify_runner`; refuse if the environment carries secrets."""
+    from harness import verify_policy
+    from harness.verify_runner import RunnerBudget, run_bundle
+
+    source_env = dict(os.environ) if env is None else env
+    try:
+        verify_policy.assert_env_scrubbed(source_env)
+    except verify_policy.PolicyViolation as exc:
+        print(f"[verify] air-gapped mode refuses to run: {exc}", file=sys.stderr, flush=True)
+        return 3
+    if args.url or args.token:
+        print("[verify] air-gapped mode takes no --url/--token", file=sys.stderr, flush=True)
+        return 3
+    missing = [n for n in ("jobs", "bundle_root", "submission", "out") if getattr(args, n) is None]
+    if missing:
+        print(f"[verify] air-gapped mode needs --{', --'.join(m.replace('_', '-') for m in missing)}", file=sys.stderr, flush=True)
+        return 2
+    jobs = json.loads(Path(args.jobs).read_text(encoding="utf-8"))
+    failed = 0
+    for j in jobs:
+        man = run_bundle(
+            Path(args.bundle_root) / j["bundle"],
+            args.submission,
+            Path(args.out) / j["out"],
+            case_id=j["case_id"],
+            budget=RunnerBudget(int(j["n_draws"]), int(j["max_evals"]), float(j["max_seconds"]), int(j.get("n_chains", 1))),
+            seed=int(j["seed"]),
+            backend=args.backend,
+            env=source_env,
+            sandbox=getattr(args, "sandbox", "strict"),
+        )
+        failed += man["status"] not in ("ok", "abstain")
+        print(f"[verify] {j['out']}: {man['status']} {man['n_chains']}x{man['draws_per_chain']}x{man['dim']} {man['wall_seconds']:.2f}s", flush=True)
+    return 0 if failed == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Automated OS-confined apin Flywheel verification worker (Colab CPU or Linux host)."
@@ -492,7 +537,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Inspect queue without claiming leases")
     ap.add_argument("--url", help="Override APIN_FLYWHEEL_URL")
     ap.add_argument("--token", help="Override APIN_FLYWHEEL_TOKEN (must be contributor or admin)")
+    ap.add_argument("--air-gapped", action="store_true", help="zero-secret runner mode: bundles in, draws out; no Flywheel")
+    ap.add_argument("--jobs", type=Path, help="air-gapped: JSON list of {bundle, out, case_id, seed, n_draws, max_evals, max_seconds}")
+    ap.add_argument("--bundle-root", type=Path, help="air-gapped: directory the job bundle paths are relative to")
+    ap.add_argument("--submission", type=Path, help="air-gapped: submission file")
+    ap.add_argument("--out", type=Path, help="air-gapped: output root")
+    ap.add_argument("--backend", default="broker", choices=("broker", "bridgestan", "mirror"), help="air-gapped density backend")
+    ap.add_argument("--sandbox", default="strict", choices=("strict", "process"), help="air-gapped broker confinement (process: no Landlock, e.g. Colab)")
     args = ap.parse_args(argv)
+    if args.air_gapped:
+        return run_air_gapped(args)
 
     lanes = [lane for lane in lanes_for(args.profile, args.suite) if lane in SUPPORTED_LANES]
     if not lanes:

@@ -20,6 +20,26 @@ pub struct RunConfig {
     pub max_seconds: f64,
     pub seed: u64,
     pub require_confinement: bool,
+    pub n_chains: u32,
+    pub use_v2_cmd: bool,
+    pub worker_cpu: Option<usize>,
+    pub broker_cpu: Option<usize>,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            max_draws: 2000,
+            max_evaluations: 100_000,
+            max_seconds: 30.0,
+            seed: 42,
+            require_confinement: true,
+            n_chains: 1,
+            use_v2_cmd: false,
+            worker_cpu: None,
+            broker_cpu: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,7 +48,12 @@ pub struct BrokerRunSummary {
     pub error: Option<String>,
     pub dim: usize,
     pub n_draws: usize,
+    pub n_chains: usize,
+    pub draws_per_chain: usize,
     pub has_log_weights: bool,
+    pub abstained: bool,
+    pub abstain_reason: Option<String>,
+    pub diagnostics_json: Option<String>,
     pub n_density: u64,
     pub n_grad: u64,
     pub n_hvp: u64,
@@ -45,6 +70,74 @@ pub struct BrokerRunResult {
     pub summary: BrokerRunSummary,
     pub draws: Option<Vec<f64>>,
     pub log_weights: Option<Vec<f64>>,
+    pub n_chains: usize,
+    pub draws_per_chain: usize,
+    pub abstained: bool,
+    pub abstain_reason: Option<String>,
+    pub diagnostics_json: Option<String>,
+}
+
+/// Pin the current OS thread to a single logical CPU on Linux; no-op elsewhere.
+///
+/// Async-signal-safe (zero heap allocations) so it can run inside `CommandExt::pre_exec`.
+pub fn pin_current_thread_to_cpu(cpu: usize) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        unsafe {
+            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut cpuset);
+            libc::CPU_SET(cpu, &mut cpuset);
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &cpuset) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpu;
+        Ok(())
+    }
+}
+
+struct CpuAffinityGuard {
+    #[cfg(target_os = "linux")]
+    prev: Option<libc::cpu_set_t>,
+}
+
+impl CpuAffinityGuard {
+    fn pin(cpu: usize) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut prev: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let saved = unsafe {
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut prev) == 0
+            };
+            pin_current_thread_to_cpu(cpu)?;
+            Ok(Self {
+                prev: if saved { Some(prev) } else { None },
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cpu;
+            Ok(Self {})
+        }
+    }
+}
+
+impl Drop for CpuAffinityGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(ref prev) = self.prev {
+            unsafe {
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), prev);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -163,7 +256,12 @@ pub fn serve_connection(
                 error: Some(err),
                 dim,
                 n_draws: 0,
+                n_chains: 0,
+                draws_per_chain: 0,
                 has_log_weights: false,
+                abstained: false,
+                abstain_reason: None,
+                diagnostics_json: None,
                 n_density: meter.map_or(0, |m| m.n_density),
                 n_grad: meter.map_or(0, |m| m.n_grad),
                 n_hvp: meter.map_or(0, |m| m.n_hvp),
@@ -177,6 +275,11 @@ pub fn serve_connection(
             },
             draws: None,
             log_weights: None,
+            n_chains: 0,
+            draws_per_chain: 0,
+            abstained: false,
+            abstain_reason: None,
+            diagnostics_json: None,
         }
     };
 
@@ -260,8 +363,21 @@ pub fn serve_connection(
         return make_err("timeout", "wall-clock deadline exceeded".to_string(), Some(&meter), requires);
     }
 
-    let cmd_payload = encode_approx_cmd(cfg.max_draws as u64, cfg.max_evaluations, rem_s, cfg.seed);
-    if let Err(e) = send_frame(stream, TAG_CMD_APPROXIMATE, &cmd_payload, Some(deadline)) {
+    let cmd_res = if cfg.use_v2_cmd {
+        let cmd_payload = encode_approx_cmd_v2(
+            cfg.max_draws as u64,
+            cfg.max_evaluations,
+            rem_s,
+            cfg.seed,
+            cfg.n_chains.max(1),
+            0,
+        );
+        send_frame(stream, TAG_CMD_APPROXIMATE_V2, &cmd_payload, Some(deadline))
+    } else {
+        let cmd_payload = encode_approx_cmd(cfg.max_draws as u64, cfg.max_evaluations, rem_s, cfg.seed);
+        send_frame(stream, TAG_CMD_APPROXIMATE, &cmd_payload, Some(deadline))
+    };
+    if let Err(e) = cmd_res {
         let st = if matches!(e, WireError::DeadlineHit) { "timeout" } else { "crash" };
         return make_err(st, format!("failed sending approximate command: {e}"), Some(&meter), requires);
     }
@@ -309,7 +425,12 @@ pub fn serve_connection(
                     error: None,
                     dim,
                     n_draws,
+                    n_chains: 1,
+                    draws_per_chain: n_draws,
                     has_log_weights: log_weights.is_some(),
+                    abstained: false,
+                    abstain_reason: None,
+                    diagnostics_json: None,
                     n_density: meter.n_density,
                     n_grad: meter.n_grad,
                     n_hvp: meter.n_hvp,
@@ -323,6 +444,67 @@ pub fn serve_connection(
                 },
                 draws: Some(draws),
                 log_weights,
+                n_chains: 1,
+                draws_per_chain: n_draws,
+                abstained: false,
+                abstain_reason: None,
+                diagnostics_json: None,
+            };
+        }
+        if tag == TAG_RESP_APPROX_V2_BIN {
+            if meter.exceeded {
+                let reason = meter
+                    .exceeded_reason
+                    .clone()
+                    .unwrap_or_else(|| "budget exceeded".to_string());
+                let st = if reason.contains("deadline") { "timeout" } else { "invalid" };
+                return make_err(st, reason, Some(&meter), requires);
+            }
+            let v2 = match decode_approx_v2_result(&payload, dim, cfg.max_draws) {
+                Ok(v) => v,
+                Err(msg) => return make_err("invalid", msg, Some(&meter), requires),
+            };
+            let _ = send_frame(stream, TAG_CMD_QUIT, &[], Some(Instant::now() + Duration::from_millis(100)));
+            let n_draws = if v2.abstained {
+                0
+            } else {
+                v2.n_chains * v2.draws_per_chain
+            };
+            let (draws, log_weights) = if v2.abstained {
+                (None, None)
+            } else {
+                (Some(v2.draws), v2.log_weights)
+            };
+            return BrokerRunResult {
+                summary: BrokerRunSummary {
+                    status: "ok".to_string(),
+                    error: None,
+                    dim,
+                    n_draws,
+                    n_chains: v2.n_chains,
+                    draws_per_chain: v2.draws_per_chain,
+                    has_log_weights: log_weights.is_some(),
+                    abstained: v2.abstained,
+                    abstain_reason: v2.abstain_reason.clone(),
+                    diagnostics_json: v2.diagnostics_json.clone(),
+                    n_density: meter.n_density,
+                    n_grad: meter.n_grad,
+                    n_hvp: meter.n_hvp,
+                    batch_calls: meter.batch_calls,
+                    oracle_roundtrips: meter.oracle_roundtrips,
+                    wall_seconds: t0.elapsed().as_secs_f64(),
+                    eval_seconds: meter.eval_ns as f64 * 1e-9,
+                    parallel_mode,
+                    requires,
+                    budget_exceeded: false,
+                },
+                draws,
+                log_weights,
+                n_chains: v2.n_chains,
+                draws_per_chain: v2.draws_per_chain,
+                abstained: v2.abstained,
+                abstain_reason: v2.abstain_reason,
+                diagnostics_json: v2.diagnostics_json,
             };
         }
 
@@ -620,11 +802,16 @@ pub fn run_worker_process(
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    // Place worker in its own session/process group for clean killpg cleanup.
+    // Place worker in its own session/process group for clean killpg cleanup,
+    // and optionally pin the worker process to `cfg.worker_cpu` after setsid().
+    let worker_cpu = cfg.worker_cpu;
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if let Some(w_cpu) = worker_cpu {
+                pin_current_thread_to_cpu(w_cpu)?;
             }
             Ok(())
         });
@@ -704,6 +891,27 @@ pub fn run_worker_process(
 
     // Parent closes its copy of child_fd immediately.
     unsafe { libc::close(child_fd) };
+
+    let _broker_pin_guard = match cfg.broker_cpu {
+        Some(b_cpu) => match CpuAffinityGuard::pin(b_cpu) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                unsafe {
+                    libc::close(parent_fd);
+                }
+                stop_stderr.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                return Err(format!("failed to pin broker to cpu {b_cpu}: {e}"));
+            }
+        },
+        None => None,
+    };
 
     let mut stream = unsafe { UnixStream::from_raw_fd(parent_fd) };
     let mut res = serve_connection(&mut stream, target, cfg);

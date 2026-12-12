@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS submissions (
   author TEXT NOT NULL,
   author_tier TEXT NOT NULL CHECK (author_tier IN ('provisional', 'contributor', 'admin')),
   agent_model TEXT,
+  model_id TEXT,
+  agent_harness TEXT,
   run_id TEXT,
 
   -- Reproducibility: inline source blob and/or pinned external artifact URI
@@ -44,10 +46,24 @@ CREATE TABLE IF NOT EXISTS submissions (
   artifact_ref TEXT,
   code_sha TEXT,
 
+  -- Auto-research community metadata (all optional/additive)
+  niche_scores_json TEXT,
+  lean_theorem TEXT,
+  lean_source_sha256 TEXT CHECK (lean_source_sha256 IS NULL OR length(lean_source_sha256) = 64),
+  lean_verified INTEGER NOT NULL DEFAULT 0 CHECK (lean_verified IN (0, 1)),
+  lean_verified_at TEXT,
+  lean_verified_by TEXT,
+
   -- Author-claimed scheduling hints (NEVER official; paired with verified score for DuoDiscover yardstick fidelity)
   claimed_primary_score REAL,
   claimed_wall_s REAL,
   claimed_metrics_json TEXT,
+  claimed_incumbent_id TEXT,
+  claimed_incumbent_sha256 TEXT CHECK (claimed_incumbent_sha256 IS NULL OR length(claimed_incumbent_sha256) = 64),
+  claimed_paired_log_ratio_median REAL,
+  claimed_paired_log_ratio_ci_lo REAL,
+  claimed_paired_log_ratio_ci_hi REAL,
+  claimed_bias_ess_per_1k_evals REAL CHECK (claimed_bias_ess_per_1k_evals IS NULL OR claimed_bias_ess_per_1k_evals >= 0),
 
   -- Verifier-owned official verdict (NULL until an independent verifier or maintainer posts a passing verdict)
   primary_score REAL,
@@ -66,6 +82,17 @@ CREATE TABLE IF NOT EXISTS submissions (
   cert_violations INTEGER,
   metrics_json TEXT,
   eval_digest TEXT,
+  incumbent_id TEXT,
+  incumbent_sha256 TEXT CHECK (incumbent_sha256 IS NULL OR length(incumbent_sha256) = 64),
+  paired_log_ratio_median REAL,
+  paired_log_ratio_ci_lo REAL,
+  paired_log_ratio_ci_hi REAL,
+  paired_vs_nutpie_median REAL,
+  paired_vs_nutpie_ci_lo REAL,
+  paired_vs_nutpie_ci_hi REAL,
+  bias_ess_per_1k_evals REAL CHECK (bias_ess_per_1k_evals IS NULL OR bias_ess_per_1k_evals >= 0),
+  verification_tier TEXT NOT NULL DEFAULT 'claimed' CHECK (verification_tier IN ('claimed', 'community', 'official')),
+  community_verified_at TEXT,
   failure_mode TEXT CHECK (failure_mode IS NULL OR failure_mode IN (
     'mode_collapse', 'timeout', 'oom', 'cert_violation', 'fp64_diff_failed',
     'fpr_exceeded', 'below_prior_control', 'boundary_failed', 'accuracy_failed',
@@ -126,6 +153,56 @@ CREATE TABLE IF NOT EXISTS verify_queue (
   updated_at TEXT NOT NULL
 );
 
+-- Concurrent verification leases (supports 2-donor parallel community quorum, 3rd tie-breaker,
+-- secret HMAC canary leases, and admin crown/official leases).
+CREATE TABLE IF NOT EXISTS verify_leases (
+  lease_token_hash TEXT PRIMARY KEY,
+  submission_id TEXT NOT NULL,
+  leased_by TEXT NOT NULL,
+  verifier_role TEXT NOT NULL CHECK (verifier_role IN ('contributor', 'admin')),
+  kind TEXT NOT NULL DEFAULT 'challenger' CHECK (kind IN ('challenger', 'canary', 'crown')),
+  backend TEXT NOT NULL DEFAULT 'local' CHECK (backend IN ('local', 'colab-remote', 'donate')),
+  lease_mode TEXT NOT NULL DEFAULT 'legacy' CHECK (lease_mode IN ('legacy', 'community', 'crown', 'canary')),
+  canary_target_id TEXT,
+  expected_passed INTEGER,
+  expected_median REAL,
+  expected_tol REAL,
+  lease_arena TEXT NOT NULL,
+  lease_hardware_profile TEXT NOT NULL,
+  lease_suite TEXT NOT NULL,
+  lease_source_sha TEXT,
+  lease_artifact_ref TEXT,
+  leased_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'expired', 'revoked'))
+);
+
+-- Immutable verification attempt ledger across community donors, secret canaries, and official admin verdicts.
+CREATE TABLE IF NOT EXISTS verification_attempts (
+  id TEXT PRIMARY KEY,
+  submission_id TEXT NOT NULL,
+  verifier TEXT NOT NULL,
+  verifier_role TEXT NOT NULL CHECK (verifier_role IN ('contributor', 'admin')),
+  kind TEXT NOT NULL CHECK (kind IN ('challenger', 'canary', 'crown')),
+  backend TEXT NOT NULL DEFAULT 'local' CHECK (backend IN ('local', 'colab-remote', 'donate')),
+  incumbent_id TEXT,
+  incumbent_sha256 TEXT,
+  paired_log_ratio_median REAL,
+  paired_log_ratio_ci_lo REAL,
+  paired_log_ratio_ci_hi REAL,
+  paired_vs_nutpie_median REAL,
+  paired_vs_nutpie_ci_lo REAL,
+  paired_vs_nutpie_ci_hi REAL,
+  bias_ess_per_1k_evals REAL,
+  primary_score REAL,
+  passed INTEGER NOT NULL,
+  draws_sha256 TEXT,
+  eval_digest TEXT,
+  flagged INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  UNIQUE (submission_id, verifier, kind)
+);
+
 CREATE TABLE IF NOT EXISTS claims (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
@@ -160,6 +237,26 @@ CREATE TABLE IF NOT EXISTS note_links (
   note_id TEXT NOT NULL,
   submission_id TEXT NOT NULL,
   PRIMARY KEY (note_id, submission_id)
+);
+
+-- Attempt & Useful-Failure ("Graveyard") Ledger: dedup working attempts and record dead ends
+-- before agents burn tokens repeating them. `agent_id` is the disclosed reporting agent;
+-- `author` is the authenticated handle that owns (and may update) the row.
+CREATE TABLE IF NOT EXISTS attempts (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  author TEXT NOT NULL,
+  model_id TEXT,
+  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
+  niche TEXT,
+  outcome TEXT NOT NULL DEFAULT 'working' CHECK (outcome IN ('working', 'dead_end', 'stepping_stone', 'submitted', 'abandoned')),
+  strategy TEXT NOT NULL,
+  breaks_at TEXT,
+  salvage TEXT,
+  submission_id TEXT,
+  suite TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -214,7 +311,10 @@ CREATE INDEX IF NOT EXISTS idx_submissions_progression
 
 CREATE INDEX IF NOT EXISTS idx_submissions_frontier_eligible
   ON submissions (arena, hardware_profile, suite, created_at ASC, id ASC)
-  WHERE state = 'verified' AND role = 'contender' AND primary_score IS NOT NULL;
+  WHERE state = 'verified' AND verification_tier = 'official' AND role = 'contender' AND primary_score IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_submissions_tier
+  ON submissions (verification_tier, arena, hardware_profile, suite, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_submissions_family
   ON submissions (arena, hardware_profile, suite, method_family, state);
@@ -238,11 +338,23 @@ CREATE INDEX IF NOT EXISTS idx_submissions_yardstick
 
 CREATE INDEX IF NOT EXISTS idx_submission_parents_parent ON submission_parents (parent, child);
 CREATE INDEX IF NOT EXISTS idx_verify_queue_open ON verify_queue (status, arena, hardware_profile, suite, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_verify_leases_sub_status ON verify_leases (submission_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_verify_leases_holder ON verify_leases (lower(leased_by), status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_verification_attempts_sub ON verification_attempts (submission_id, kind, verifier_role, flagged, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_verification_attempts_verifier ON verification_attempts (lower(verifier), flagged, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_claims_active ON claims (status, expires_at, arena);
 CREATE INDEX IF NOT EXISTS idx_claims_task_active ON claims (task_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes (updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_notes_arena ON notes (arena, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_note_links_sub ON note_links (submission_id, note_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_arena_outcome ON attempts (arena, outcome, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_attempts_niche_outcome ON attempts (niche, outcome, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_attempts_agent ON attempts (lower(agent_id), created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_attempts_submission ON attempts (submission_id, created_at DESC)
+  WHERE submission_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_submissions_lean_verified
+  ON submissions (lean_verified, arena, created_at DESC)
+  WHERE lean_verified = 1;
 CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys (key_hash);
 CREATE INDEX IF NOT EXISTS idx_api_keys_handle_lower ON api_keys (lower(handle));
 

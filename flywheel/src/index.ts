@@ -48,10 +48,19 @@ import {
 } from "./routes/admin.ts";
 import { handleMcp } from "./mcp.ts";
 import { opGetModelBench, opListModelBench, opPostModelBench } from "./routes/model_bench.ts";
+import {
+  JOIN_TEXT,
+  opAdminLeanVerify,
+  opCheckArenaFrontier,
+  opGetElites,
+  opListAttempts,
+  opReportAttempt,
+} from "./routes/autoresearch.ts";
 
 export type {
   ApiKeyRow,
   AssetsBindingLike,
+  AttemptRow,
   AuthPrincipal,
   CacheLike,
   ClaimRow,
@@ -102,6 +111,9 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: /^\/api\/verify\/queue$/, access: "public", op: opVerifyQueue },
   { method: "GET", pattern: /^\/api\/model-bench$/, access: "public", op: opListModelBench },
   { method: "GET", pattern: /^\/api\/model-bench\/([^/]+)$/, params: ["id"], access: "public", op: opGetModelBench },
+  { method: "GET", pattern: /^\/api\/attempts$/, access: "public", op: opListAttempts },
+  { method: "GET", pattern: /^\/api\/elites$/, access: "public", op: opGetElites },
+  { method: "GET", pattern: /^\/api\/check-frontier$/, access: "public", op: opCheckArenaFrontier },
 
   // Open self-registration
   { method: "POST", pattern: /^\/api\/register$/, access: "public", body: LIMITS.registerBodyBytes, op: opRegister },
@@ -116,6 +128,7 @@ const ROUTES: Route[] = [
     body: LIMITS.smallBodyBytes,
     op: opSetSubmissionState,
   },
+  { method: "POST", pattern: /^\/api\/attempts$/, access: "write", body: LIMITS.noteBodyBytes, op: opReportAttempt },
   { method: "POST", pattern: /^\/api\/claims$/, access: "write", body: LIMITS.smallBodyBytes, op: opCreateClaim },
   {
     method: "PATCH",
@@ -185,6 +198,20 @@ const ROUTES: Route[] = [
     pattern: /^\/api\/admin\/recompute-frontiers$/,
     access: "admin",
     op: opAdminRecomputeFrontiers,
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/admin\/lean-verify$/,
+    access: "admin",
+    body: LIMITS.smallBodyBytes,
+    op: opAdminLeanVerify,
+  },
+  {
+    method: "POST",
+    pattern: /^\/api\/admin\/verify$/,
+    access: "admin",
+    body: LIMITS.smallBodyBytes,
+    op: opAdminLeanVerify,
   },
   {
     method: "POST",
@@ -265,6 +292,21 @@ export async function handleRequest(
   const url = new URL(request.url);
   const { pathname } = url;
   const method = request.method.toUpperCase();
+
+  // One-click agent onboarding: plain text at /join.txt (and /api/join.txt alias),
+  // served before static assets so no public/join.txt file can shadow the guide.
+  if (pathname === "/join.txt" || pathname === "/api/join.txt") {
+    if (method !== "GET") {
+      return new Response("Method Not Allowed\n", {
+        status: 405,
+        headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS },
+      });
+    }
+    return new Response(JOIN_TEXT, {
+      status: 200,
+      headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS_HEADERS },
+    });
+  }
 
   if (!pathname.startsWith("/api/")) {
     if (env.ASSETS) return env.ASSETS.fetch(request);

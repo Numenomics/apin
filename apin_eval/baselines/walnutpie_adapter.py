@@ -230,11 +230,56 @@ def run_walnutpie_baseline(
         )
 
 
+def run_walnutpie_metered_stan(
+    *,
+    case_id: str,
+    stan_file: str | Path,
+    data_file: str | Path | None = None,
+    meter_so: str | Path | None = None,
+    real_so: str | Path | None = None,
+    max_evals: int = 1_000_000,
+    run_id: int = 0,
+    method_id: str = "walnutpie_metered",
+    chains: int = 4,
+    tune: int = 400,
+    draws: int = 400,
+    seed: int = 1,
+    cpu_cores_pinned: int = 1,
+    walnutpie_module: Any | None = None,
+    bridgestan_module: Any | None = None,
+    repo_dir: Path | None = None,
+) -> Any:
+    """Run walnutpie (WALNUTS) on a Stan bundle through `libapin_meter.so`; see `run_nutpie_metered_stan`."""
+    from .nutpie_adapter import _metered_run
+
+    walnutpie = walnutpie_module if walnutpie_module is not None else _import_walnutpie()
+    return _metered_run(
+        "walnutpie",
+        walnutpie,
+        case_id=case_id,
+        stan_file=stan_file,
+        data_file=data_file,
+        meter_so=meter_so,
+        real_so=real_so,
+        max_evals=max_evals,
+        run_id=run_id,
+        method_id=method_id,
+        chains=chains,
+        tune=tune,
+        draws=draws,
+        seed=seed,
+        cpu_cores_pinned=cpu_cores_pinned,
+        git_sha=walnutpie_fork_sha(repo_dir),
+        bridgestan_module=bridgestan_module,
+    )
+
+
 __all__ = [
     "DEFAULT_UPSTREAM_WALNUTPIE",
     "WalnutpieRunMetrics",
     "WalnutpieUnavailableError",
     "is_walnutpie_available",
     "run_walnutpie_baseline",
+    "run_walnutpie_metered_stan",
     "walnutpie_fork_sha",
 ]
