@@ -4,15 +4,54 @@ import argparse
 import hashlib
 import json
 import os
+import sys
+import tempfile
 import time
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 
-from research.design import DESIGN, cases, metrics
-from research.peers import rust
+from apin_eval.broker import run_broker_worker
+from harness.worker_env import sanitized_worker_env
+from research.design import DESIGN, ROOT, cases, metrics
 from research.run import artifacts, sha
+
+
+def trajectory(folder, data, seed, scalar):
+    # Both arms use the trusted native launcher and the sanitized environment.
+    # A parent process variable would be discarded when the broker starts.
+    top = ROOT.parent
+    binary = top / "target/cascade/release" / DESIGN["candidate"]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "data.json"
+        path.write_text(json.dumps(data))
+        out = run_broker_worker(
+            worker_cmd=[
+                sys.executable,
+                str(top / "apin_eval/v3_worker.py"),
+                "--exec",
+                "{fd}",
+                "0",
+                "{dim}",
+                str(binary),
+                "{fd}",
+                "{dim}",
+            ],
+            so_path=folder / "posterior_model.so",
+            data_path=path,
+            max_draws=DESIGN["draws"],
+            max_evaluations=DESIGN["evaluations_cascade"],
+            max_seconds=max(DESIGN["deadlines"]),
+            seed=seed,
+            require_confinement=False,
+            env=sanitized_worker_env(extra={"CASCADE_SCALAR": "1"} if scalar else {}),
+        )
+    return out.draws, {
+        "status": out.status,
+        "reason": out.error,
+        "oracle": out.oracle_counts,
+        "broker_seconds": out.wall_seconds,
+    }
 
 
 def run(folder, output):
@@ -32,12 +71,9 @@ def run(folder, output):
             for j, seed in enumerate(DESIGN["seeds"]):
                 pair = {"case": name, "seed": seed}
                 for scalar in (True, False) if (i + j) % 2 else (False, True):
-                    with patch.dict(
-                        os.environ, {"CASCADE_SCALAR": "1"} if scalar else {}
-                    ):
-                        t = time.perf_counter()
-                        x, extra = rust(folder, DESIGN["candidate"], data, seed)
-                        extra["seconds"] = time.perf_counter() - t
+                    t = time.perf_counter()
+                    x, extra = trajectory(folder, data, seed, scalar)
+                    extra["seconds"] = time.perf_counter() - t
                     if extra["status"] == "ok":
                         extra["errors"] = metrics(data, x)
                         extra["digest"] = hashlib.sha256(
