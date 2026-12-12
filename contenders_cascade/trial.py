@@ -108,6 +108,17 @@ def schedule(
                 yield case, transform, rep, seed, arm
 
 
+def archive_metrics(value):
+    """Retain infinite diagnostics on degenerate draws in strict JSON."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: archive_metrics(v) for key, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [archive_metrics(v) for v in value]
+    return value
+
+
 def score(cases, submissions, reps, *, breakdown=None):
     report = score_benchmark(
         [case.case_spec for case in cases],
@@ -144,7 +155,7 @@ def score(cases, submissions, reps, *, breakdown=None):
                 },
             }
         )
-    return {**frontier._summarize(report, cases, reps), "runs": runs}
+    return archive_metrics({**frontier._summarize(report, cases, reps), "runs": runs})
 
 
 def paired_standard(arms):

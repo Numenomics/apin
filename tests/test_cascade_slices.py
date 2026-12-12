@@ -50,3 +50,17 @@ def test_failed_rows_kept_and_fallback_cannot_drift():
             )
     with pytest.raises(ValueError, match="fallback stream"):
         verify(rows, ["c"], [1])
+
+
+def test_infinite_diagnostic_survives_strict_json():
+    import json
+
+    from contenders_cascade.trial import archive_metrics
+
+    original = {"ratios": [{"spread": float("inf"), "mean": 0.1}], "passed": False}
+    encoded = json.dumps(archive_metrics(original), allow_nan=False)
+    assert json.loads(encoded) == {
+        "ratios": [{"spread": "inf", "mean": 0.1}],
+        "passed": False,
+    }
+    assert original["ratios"][0]["spread"] == float("inf")
