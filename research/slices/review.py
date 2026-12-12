@@ -81,11 +81,25 @@ def verify(rows, cases, seeds, transfer=False):
                 if not 19976 <= calls <= 31976:
                     raise ValueError("fallback budget")
                 parent = index[r["case"], r["seed"], "pooled"]
-                if r["raw_sha256"] != parent.get("raw_sha256"):
-                    raise ValueError("fallback stream mismatch or missing parent")
+                if parent["status"] == "ok" and r["raw_sha256"] != parent.get(
+                    "raw_sha256"
+                ):
+                    raise ValueError("fallback stream mismatch")
             elif counts["batch_calls"] != 10 or not 1201 <= calls <= 13201:
                 raise ValueError("grid budget")
     return index
+
+
+def unverified_fallbacks(index):
+    """Keep a missing control as an explicit blocker, separate from unequal draws."""
+    return sorted(
+        [case, seed, method]
+        for (case, seed, method), row in index.items()
+        if method in ("coordinate", "oblique")
+        and row["status"] == "ok"
+        and row["oracle"]["batch_calls"] == 2497
+        and index[case, seed, "pooled"]["status"] != "ok"
+    )
 
 
 def passed(row, deadline):
@@ -146,8 +160,11 @@ def panel(folder):
 
             a, b = wins(control), wins("oblique")
             paired[control][str(t)] = {"gained": sorted(b - a), "lost": sorted(a - b)}
-    report = {"by_case": stats, "paired": paired}
+    missing = unverified_fallbacks(index)
+    report = {"by_case": stats, "paired": paired, "unverified_fallbacks": missing}
     blockers = []
+    if missing:
+        blockers.append(folder.name + " missing pooled replay control")
     if any(v["oblique"]["failures"] for v in stats.values()):
         blockers.append(folder.name + " execution failure")
     if transfer:
@@ -189,7 +206,7 @@ def review(base, validation):
     ):
         raise ValueError("incorrect Frontier schedule")
     pairs = trial.paired_standard(frontier["arms"])
-    if pairs != frontier["paired_standard"]:
+    if trial.archive_metrics(pairs) != frontier["paired_standard"]:
         raise ValueError("Frontier decisions changed")
     if any(r["status"] != "ok" for r in frontier["arms"]["oblique"]["runs"]):
         blockers.append("Frontier execution failure")

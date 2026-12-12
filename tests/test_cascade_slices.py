@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from research.schools.reference import LIMITS, reference
-from research.slices.review import verify
+from research.slices.review import unverified_fallbacks, verify
 from research.slices.run import METHODS, SECOND, jobs, physical_scores
 
 
@@ -50,6 +50,11 @@ def test_failed_rows_kept_and_fallback_cannot_drift():
             )
     with pytest.raises(ValueError, match="fallback stream"):
         verify(rows, ["c"], [1])
+    parent = next(r for r in rows if r["method"] == "pooled")
+    parent.update(status="timeout", accurate=False)
+    parent.pop("raw_sha256")
+    missing = unverified_fallbacks(verify(rows, ["c"], [1]))
+    assert missing == [["c", 1, "oblique"]]
 
 
 def test_infinite_diagnostic_survives_strict_json():
@@ -64,3 +69,13 @@ def test_infinite_diagnostic_survives_strict_json():
         "passed": False,
     }
     assert original["ratios"][0]["spread"] == float("inf")
+
+
+def test_frontier_pair_keys_round_trip():
+    import json
+
+    from contenders_cascade.trial import archive_metrics
+
+    pairs = [{"gained": [("example", 2)], "lost": []}]
+    assert archive_metrics(pairs) == json.loads(json.dumps(pairs))
+    assert archive_metrics(pairs) != [{"gained": [["example", 1]], "lost": []}]
