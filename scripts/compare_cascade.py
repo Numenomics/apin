@@ -165,7 +165,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "arms",
         nargs=2,
-        choices=["guarded", "mixture", "grid", "transport", "refresh", "v03"],
+        choices=[
+            "ensemble",
+            "guarded",
+            "mixture",
+            "grid",
+            "transport",
+            "refresh",
+            "v03",
+        ],
     )
     parser.add_argument(
         "--private-seed",

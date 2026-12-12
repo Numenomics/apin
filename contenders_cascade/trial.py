@@ -23,6 +23,7 @@ ARMS = ("v03", "identity", "quadratic")
 TRANSPORT_ARMS = ("v03", "refresh", "transport")
 EXTENSIONS = ("transport", "grid", "mixture")
 GUARDED = ("transport", "mixture", "guarded")
+ENSEMBLE = ("transport", "guarded", "ensemble")
 SUITE = "frontier"
 
 
@@ -134,7 +135,7 @@ def score(cases, submissions, reps):
 
 def paired_standard(arms):
     """Report each pass gained or lost on the same case, seed and deadline."""
-    if tuple(arms) not in (ARMS, TRANSPORT_ARMS, EXTENSIONS, GUARDED):
+    if tuple(arms) not in (ARMS, TRANSPORT_ARMS, EXTENSIONS, GUARDED, ENSEMBLE):
         raise ValueError("unexpected study arms or comparison order")
     expected = {
         (case, rep)
@@ -216,6 +217,11 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
+        "--ensemble",
+        action="store_true",
+        help="compare transport, guarded and ensemble",
+    )
+    group.add_argument(
         "--guarded", action="store_true", help="compare transport, mixture and guarded"
     )
     group.add_argument(
@@ -231,6 +237,8 @@ def main():
     arms = TRANSPORT_ARMS if args.transport else ARMS
     if args.guarded:
         arms = GUARDED
+    if args.ensemble:
+        arms = ENSEMBLE
     binaries = build(EXTENSIONS if args.extensions else arms)
     artifacts = {**binaries, "broker": broker_binary()}
     hashes = {k: digest(v) for k, v in artifacts.items()}

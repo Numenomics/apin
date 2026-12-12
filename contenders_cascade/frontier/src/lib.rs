@@ -104,6 +104,7 @@ pub enum Arm {
     Grid,
     Mixture,
     Guarded,
+    Ensemble,
     Next(cascade_next::Coordinates),
 }
 
@@ -147,7 +148,7 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
-        Arm::Guarded | Arm::Mixture | Arm::Grid | Arm::Transport => {
+        Arm::Ensemble | Arm::Guarded | Arm::Mixture | Arm::Grid | Arm::Transport => {
             use cascade_next::{sample_grid, sample_guarded, sample_mixture, sample_transport};
             let sampler: fn(
                 &Oracle,
@@ -157,6 +158,7 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
                 u64,
             )
                 -> Result<cascade_next::TransportRun, cascade_next::Failure> = match arm {
+                Arm::Ensemble => cascade_next::sample_ensemble,
                 Arm::Guarded => sample_guarded,
                 Arm::Mixture => sample_mixture,
                 Arm::Grid => sample_grid,

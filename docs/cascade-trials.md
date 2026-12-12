@@ -46,3 +46,16 @@ uv run --frozen python -m contenders_cascade.trial runs/transport.json --transpo
 ```
 
 This panel uses the existing APIN Standard criteria. Its results cannot be pooled with [the known-law study](../research/README.md), which has different error definitions and reference distributions.
+
+## Follow-up candidates
+
+The Frontier runner also accepts `--extensions` for transport, grid and mixture, `--guarded` for transport, mixture and guarded, and `--ensemble` for transport, guarded and ensemble. The three workers run in rotating order with common seeds. Use one option at a time.
+
+For a faster paired check on a prepared Colab CPU, compile the two named executables in the sibling workspace and prepare both the [known-law](../research/README.md) and [unknown-scale](../research/schools/README.md) models. Keep the latter in the `schools` subdirectory of the model directory. Use untouched cases for validation and keep the evaluator seed separate.
+
+```bash
+python -m scripts.compare_cascade /content runs/guarded transport guarded
+python -m scripts.compare_cascade /content runs/guarded-fresh transport guarded --private-seed /content/evaluator.seed
+```
+
+The [paired checker](../scripts/compare_cascade.py) includes hashes of the measured artifacts and per-run errors. The fresh run omits all fixed cases and both schools parameterizations. It tests different instances drawn from the existing problem families. The checker supplies a research comparison only. Re-run the full external panel on a frozen candidate before considering production use.
