@@ -148,7 +148,7 @@ if __name__ == "__main__":
     parser.add_argument("models", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument(
-        "arms", nargs=2, choices=["grid", "transport", "refresh", "v03"]
+        "arms", nargs=2, choices=["mixture", "grid", "transport", "refresh", "v03"]
     )
     args = parser.parse_args()
     if args.arms[0] == args.arms[1]:

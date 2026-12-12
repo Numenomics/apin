@@ -83,3 +83,28 @@ def test_regressions_survive_equal_pass_counts_and_reordered_runs():
     arms["identity"]["runs"].append(arms["identity"]["runs"][0])
     with pytest.raises(ValueError, match="duplicate"):
         trial.paired_standard(arms)
+
+
+def test_extensions_use_a_frozen_parent_and_paired_seeds():
+    cases = trial.frontier.FRONTIER_BOARD_SPECS["frontier"].case_ids
+    arms = {
+        arm: {
+            "n_replicates": 1,
+            "runs": [
+                {
+                    "case": case,
+                    "rep": 0,
+                    "standard": {
+                        b.name: arm != "grid" for b in trial.frontier.FRONTIER_BUDGETS
+                    },
+                }
+                for case in cases
+            ],
+        }
+        for arm in trial.EXTENSIONS
+    }
+    result = trial.paired_standard(arms)
+    assert result[0]["base"] == "transport"
+    assert result[0]["candidate"] == "grid"
+    assert len(result[0]["lost"]) == len(cases)
+    assert result[-1]["candidate"] == "mixture"

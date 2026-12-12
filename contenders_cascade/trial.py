@@ -21,6 +21,7 @@ ENGINE = ROOT.parent / "numenomics"
 BASE = "5fbf5ffc6074a918881d050a51b5faf7e1d9ce2d"
 ARMS = ("v03", "identity", "quadratic")
 TRANSPORT_ARMS = ("v03", "refresh", "transport")
+EXTENSIONS = ("transport", "grid", "mixture")
 SUITE = "frontier"
 
 
@@ -132,14 +133,14 @@ def score(cases, submissions, reps):
 
 def paired_standard(arms):
     """Report each pass gained or lost on the same case, seed and deadline."""
+    if tuple(arms) not in (ARMS, TRANSPORT_ARMS, EXTENSIONS):
+        raise ValueError("unexpected study arms or comparison order")
     expected = {
         (case, rep)
         for case in frontier.FRONTIER_BOARD_SPECS[SUITE].case_ids
-        for rep in range(arms["v03"]["n_replicates"])
+        for rep in range(next(iter(arms.values()))["n_replicates"])
     }
     by_arm = {}
-    if set(arms) not in (set(ARMS), set(TRANSPORT_ARMS)):
-        raise ValueError("unexpected study arms")
     for arm in arms:
         runs = arms[arm]["runs"]
         index = {(r["case"], r["rep"]): r["standard"] for r in runs}
@@ -212,14 +213,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument(
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--extensions", action="store_true", help="compare transport, grid and mixture"
+    )
+    group.add_argument(
         "--transport", action="store_true", help="compare v0.3, refresh and transport"
     )
     args = parser.parse_args()
     if args.reps < 1 or args.output.exists():
         parser.error("Choose positive repetitions and a new output file")
     commits = sources()
-    binaries = build(TRANSPORT_ARMS if args.transport else ARMS)
+    arms = TRANSPORT_ARMS if args.transport else ARMS
+    binaries = build(EXTENSIONS if args.extensions else arms)
     artifacts = {**binaries, "broker": broker_binary()}
     hashes = {k: digest(v) for k, v in artifacts.items()}
     result = trial(binaries, args.reps)
