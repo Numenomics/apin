@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import platform
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT.parent / "numenomics"
 BASE = "5fbf5ffc6074a918881d050a51b5faf7e1d9ce2d"
 ARMS = ("v03", "identity", "quadratic")
+TRANSPORT_ARMS = ("v03", "refresh", "transport")
 SUITE = "frontier"
 
 
@@ -61,7 +63,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build():
+def build(arms):
     target = ROOT / "target" / "cascade"
     subprocess.run(
         [
@@ -73,14 +75,15 @@ def build():
             "contenders_cascade/frontier/Cargo.toml",
             "--target-dir",
             target,
+            *(arg for arm in arms for arg in ("--bin", arm)),
         ],
         cwd=ROOT,
         check=True,
     )
-    return {arm: target / "release" / arm for arm in ARMS}
+    return {arm: target / "release" / arm for arm in arms}
 
 
-def schedule(cases, reps):
+def schedule(cases, reps, arms=ARMS):
     for index, case in enumerate(cases):
         key = (SUITE, "public", frontier.PUBLIC_KEY, case.case_id)
         transform = UnconstrainedAffineTransform.from_seed(
@@ -88,8 +91,8 @@ def schedule(cases, reps):
         )
         for rep in range(reps):
             seed = _derive_keyed_u32("apin:frontier-worker", *key, rep)
-            offset = (index + rep) % len(ARMS)
-            for arm in ARMS[offset:] + ARMS[:offset]:
+            offset = (index + rep) % len(arms)
+            for arm in arms[offset:] + arms[:offset]:
                 yield case, transform, rep, seed, arm
 
 
@@ -135,18 +138,16 @@ def paired_standard(arms):
         for rep in range(arms["v03"]["n_replicates"])
     }
     by_arm = {}
-    for arm in ARMS:
+    if set(arms) not in (set(ARMS), set(TRANSPORT_ARMS)):
+        raise ValueError("unexpected study arms")
+    for arm in arms:
         runs = arms[arm]["runs"]
         index = {(r["case"], r["rep"]): r["standard"] for r in runs}
         if not expected or index.keys() != expected or len(runs) != len(expected):
             raise ValueError(f"{arm} has missing, duplicate or unexpected runs")
         by_arm[arm] = index
     comparisons = []
-    for base, new in (
-        ("v03", "identity"),
-        ("v03", "quadratic"),
-        ("identity", "quadratic"),
-    ):
+    for base, new in itertools.combinations(arms, 2):
         for budget in frontier.FRONTIER_BUDGETS:
 
             def passes(arm, name=budget.name):
@@ -176,12 +177,12 @@ def trial(binaries, reps):
         )
         for arm, path in binaries.items()
     }
-    submissions = {arm: [] for arm in ARMS}
+    submissions = {arm: [] for arm in binaries}
     order = []
     with frontier._pinned_to_one_cpu(True) as cpu:
         if cpu is None:
             raise RuntimeError("cpu-1 requires CPU affinity")
-        for case, transform, rep, seed, arm in schedule(cases, reps):
+        for case, transform, rep, seed, arm in schedule(cases, reps, tuple(binaries)):
             with tempfile.TemporaryDirectory(prefix="apin_trial_") as tmp:
                 status, wall, draws, log_w, error = workers[arm](
                     case, transform, seed, Path(tmp)
@@ -203,7 +204,7 @@ def trial(binaries, reps):
     return {
         "cpu": cpu,
         "order": order,
-        "arms": {arm: score(cases, submissions[arm], reps) for arm in ARMS},
+        "arms": {arm: score(cases, submissions[arm], reps) for arm in binaries},
     }
 
 
@@ -211,11 +212,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--reps", type=int, default=3)
+    parser.add_argument(
+        "--transport", action="store_true", help="compare v0.3, refresh and transport"
+    )
     args = parser.parse_args()
     if args.reps < 1 or args.output.exists():
         parser.error("Choose positive repetitions and a new output file")
     commits = sources()
-    binaries = build()
+    binaries = build(TRANSPORT_ARMS if args.transport else ARMS)
     artifacts = {**binaries, "broker": broker_binary()}
     hashes = {k: digest(v) for k, v in artifacts.items()}
     result = trial(binaries, args.reps)

@@ -1,12 +1,15 @@
 {
-  "version": 1,
+  "version": 2,
   "hardware": "cpu-1",
   "seeds": [147, 369, 583],
   "deadlines": [1, 5, 15],
   "draws": 600,
   "warmup": 400,
   "evaluations_cascade": 100000,
-  "methods": ["iid", "cmdstan", "nutpie", "blackjax", "v03", "quadratic", "refresh"],
+  "methods": ["iid", "cmdstan", "cmdstan_dense", "nutpie", "blackjax", "v03", "refresh", "transport"],
+  "control": "refresh",
+  "candidate": "transport",
+  "fixed": ["centered_funnel", "noncentered_funnel", "eight_schools_fixed_tau"],
   "cases": {
     "correlated": [0, 8],
     "ill_conditioned": [0, 100],
@@ -15,7 +18,11 @@
     "centered_funnel": [3, 10],
     "noncentered_funnel": [0, 10],
     "banana": [4, 4],
-    "eight_schools_fixed_tau": [5, 9]
+    "eight_schools_fixed_tau": [5, 9],
+    "stretched_student": [1, 7],
+    "shifted_modes": [2, 6],
+    "rotated_hierarchy": [3, 8],
+    "stretched_curve": [4, 7]
   },
   "limits": {"mean": 0.18, "scale": 0.18, "tail": 0.06, "cross": 0.21, "mode": 0.08},
   "generation": 61423

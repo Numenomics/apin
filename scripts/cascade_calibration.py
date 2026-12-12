@@ -54,7 +54,7 @@ def run(folder, count):
         for m in (
             "iid",
             "v03",
-            "quadratic",
+            "transport",
             "refresh",
             "nutpie",
             "cmdstan",

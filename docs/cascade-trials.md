@@ -36,3 +36,13 @@ Only the identity and quadratic pair isolates the method change. Both provide ex
 uv run --frozen python -m pytest -q tests/test_cascade_trial.py tests/test_frontier_eval.py
 cargo test --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --lib
 ```
+
+## Compare transport on the public panel
+
+Use the same sibling checkouts and public seeds as above. The following command compares v0.3, refresh and transport in three rotating positions. The saved report includes each pair in the same order. No public leaderboard submission occurs.
+
+```bash
+uv run --frozen python -m contenders_cascade.trial runs/transport.json --transport --reps 3
+```
+
+This panel uses the existing APIN Standard criteria. Its results cannot be pooled with [the known-law study](../research/README.md), which has different error definitions and reference distributions.

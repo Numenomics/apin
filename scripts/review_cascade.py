@@ -36,16 +36,15 @@ def review(directory):
         raise ValueError("unknown split")
     cases = list(DESIGN["cases"])
     if split != "development":
-        cases = [
-            c for c in cases if "funnel" not in c and c != "eight_schools_fixed_tau"
-        ]
+        cases = [c for c in cases if c not in DESIGN["fixed"]]
     if cases != report["cases"]:
         raise ValueError("missing cases")
     rows = [json.loads(line) for line in records.read_text().splitlines()]
     totals = summarize(rows, cases)
     comparisons = [
-        paired(rows, m, "refresh", d)
-        for m in ("v03", "quadratic")
+        paired(rows, m, DESIGN["candidate"], d)
+        for m in DESIGN["methods"]
+        if m not in ("iid", DESIGN["candidate"])
         for d in DESIGN["deadlines"]
     ]
     # Pairs are tuples in memory and arrays after writing the JSON report.
@@ -56,31 +55,35 @@ def review(directory):
         raise ValueError("published summary does not reproduce")
     if any(r["status"] == "ok" and not r.get("draws_sha256") for r in rows):
         raise ValueError("missing draw digest")
-    controls = {p["seconds"]: p for p in comparisons if p["base"] == "quadratic"}
+    controls = {p["seconds"]: p for p in comparisons if p["base"] == DESIGN["control"]}
     # Require evidence of reduced broker work under matched accuracy. Failures
     # remain in reliability totals. Never use successful-only times for selection.
     costs = {}
     for c in cases:
-        for m in ("refresh", "quadratic"):
+        for m in (DESIGN["candidate"], DESIGN["control"]):
             group = [r for r in rows if r["case"] == c and r["method"] == m]
             if all(r["accurate"] for r in group):
                 costs.setdefault(c, {})[m] = median(
                     r["oracle"]["n_grad"] + r["oracle"]["n_density"] for r in group
                 )
     cheaper = [
-        c for c, p in costs.items() if len(p) == 2 and p["refresh"] < p["quadratic"]
+        c
+        for c, p in costs.items()
+        if len(p) == 2 and p[DESIGN["candidate"]] < p[DESIGN["control"]]
     ]
     failures = [
         (r["method"], r["case"], r["seed"]) for r in rows if r["status"] != "ok"
     ]
-    if any(m != "v03" for m, _, _ in failures):
+    if any(
+        m in (DESIGN["candidate"], DESIGN["control"], "iid") for m, _, _ in failures
+    ):
         decision = "investigate failures"
     elif any(p["lost"] for p in controls.values()):
         decision = "reject regression"
     elif cheaper or any(p["gained"] for p in controls.values()):
         decision = {
             "development": "request independent validation",
-            "validation": "review for frozen holdout",
+            "validation": "inspect generalization",
             "holdout": "review evidence",
         }[split]
     else:
@@ -88,6 +91,14 @@ def review(directory):
     return {
         "split": split,
         "decision": decision,
+        "release_blockers": {
+            "execution_failures": len(failures),
+            "lost_pairs": sum(len(p["lost"]) for p in comparisons),
+            "reference_misses": sum(
+                r["method"] == "iid" and not r["accurate"] for r in rows
+            ),
+            "scope": "single-chain research study only",
+        },
         "fewer_calls_same_passes": cheaper,
         "all_seed_median_calls": costs,
         "failures": failures,

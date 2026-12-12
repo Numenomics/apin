@@ -13,7 +13,7 @@ N, W = DESIGN["draws"], DESIGN["warmup"]
 LIMIT = max(DESIGN["deadlines"])
 
 
-def cmdstan(folder, data, seed):
+def cmdstan(folder, data, seed, *, dense=False):
     with tempfile.TemporaryDirectory() as tmp:
         csv = Path(tmp) / "draws.csv"
         model = Path(tmp) / "data.json"
@@ -27,6 +27,7 @@ def cmdstan(folder, data, seed):
             "delta=0.8",
             "algorithm=hmc",
             "engine=nuts",
+            "metric=dense_e" if dense else "metric=diag_e",
             "data",
             f"file={model}",
             "random",
@@ -41,7 +42,8 @@ def cmdstan(folder, data, seed):
         labels = lines[0].split(",")
         rows = np.loadtxt(lines[1:], delimiter=",")
         return rows[:, [labels.index(f"x.{i + 1}") for i in range(data["d"])]], {
-            "divergences": int(rows[:, labels.index("divergent__")].sum())
+            "divergences": int(rows[:, labels.index("divergent__")].sum()),
+            "sampling_steps": int(rows[:, labels.index("n_leapfrog__")].sum()),
         }
 
 
@@ -74,7 +76,11 @@ def prepare_nutpie(folder):
             target_accept=0.8,
         )
         draws = np.asarray(trace.posterior["x"].values).reshape(N, data["d"])
-        return draws, {"divergences": int(trace.sample_stats["diverging"].values.sum())}
+        stats = trace.sample_stats
+        extra = {"divergences": int(stats["diverging"].values.sum())}
+        if "n_steps" in stats:
+            extra["sampling_steps"] = int(stats["n_steps"].values.sum())
+        return draws, extra
 
     return sample
 
@@ -135,9 +141,7 @@ def prepare_blackjax(folder, data):
     jax.config.update("jax_enable_x64", True)
     logp = blackjax_density(data)
     check_density(folder, data, logp)
-    warm = blackjax.window_adaptation(
-        blackjax.nuts, logp, target_acceptance_rate=0.8
-    )
+    warm = blackjax.window_adaptation(blackjax.nuts, logp, target_acceptance_rate=0.8)
 
     def trajectory(key):
         a, b, c = jax.random.split(key, 3)
@@ -148,15 +152,22 @@ def prepare_blackjax(folder, data):
 
         def step(state, k):
             state, info = kernel.step(k, state)
-            return state, (state.position, info.is_divergent)
+            return state, (
+                state.position,
+                info.is_divergent,
+                info.num_integration_steps,
+            )
 
         return jax.lax.scan(step, state, jax.random.split(c, N))[1]
 
     compiled = jax.jit(trajectory).lower(jax.random.PRNGKey(0)).compile()
 
     def sample(data, seed):
-        x, div = compiled(jax.random.PRNGKey(seed))
-        return np.asarray(x), {"divergences": int(np.asarray(div).sum())}
+        x, div, steps = compiled(jax.random.PRNGKey(seed))
+        return np.asarray(x), {
+            "divergences": int(np.asarray(div).sum()),
+            "sampling_steps": int(np.asarray(steps).sum()),
+        }
 
     return sample
 

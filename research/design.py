@@ -28,6 +28,11 @@ def cases(seed):
         transform = rotation
         if name in ("correlated", "ill_conditioned"):
             transform = np.geomspace(1, 100 if d == 100 else 8, d)[:, None] * rotation
+        if name.startswith("stretched_"):
+            transform = np.geomspace(1, 4, d)[:, None] * rotation
+            center *= 3
+        if name == "shifted_modes":
+            center *= 4
         if kind == 5:
             center, transform = schools()
         if "funnel" in name:
@@ -39,7 +44,7 @@ def cases(seed):
                 "kind": kind,
                 "center": center.tolist(),
                 "transform": transform.tolist(),
-                "weight": 0.3,
+                "weight": 0.18 if name == "shifted_modes" else 0.3,
             },
         )
 

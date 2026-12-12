@@ -34,7 +34,8 @@ def artifacts(folder):
         top / "target/release/apin-broker",
     ]
     files += [
-        top / "target/cascade/release" / m for m in ("v03", "quadratic", "refresh")
+        top / "target/cascade/release" / m
+        for m in ("v03", DESIGN["control"], DESIGN["candidate"])
     ]
     if sha(folder / "posterior.stan") != sha(ROOT / "posterior.stan"):
         raise ValueError("Stan model differs from protocol")
@@ -135,7 +136,7 @@ def run(folder, output, split, private, cpu):
     panel = list(cases(generation))
     if split != "development":
         # The fixed cases reveal their parameters. Never count them as unseen.
-        panel = [(k, d) for k, d in panel if "funnel" not in k and d["kind"] != 5]
+        panel = [(k, d) for k, d in panel if k not in DESIGN["fixed"]]
     names = [k for k, _ in panel]
     output.mkdir(parents=True, exist_ok=False)
     report = {
@@ -179,8 +180,10 @@ def run(folder, output, split, private, cpu):
             try:
                 if method == "iid":
                     x, extra = independent(data, seed, N), {}
-                elif method == "cmdstan":
-                    x, extra = cmdstan(folder, data, seed)
+                elif method in ("cmdstan", "cmdstan_dense"):
+                    x, extra = cmdstan(
+                        folder, data, seed, dense=method == "cmdstan_dense"
+                    )
                 elif method == "blackjax":
                     x, extra = jax_sample(data, seed)
                 elif method == "nutpie":
@@ -220,8 +223,9 @@ def run(folder, output, split, private, cpu):
         raise ValueError("artifacts changed")
     summary = summarize(rows, names)
     comparisons = [
-        paired(rows, m, "refresh", d)
-        for m in ["v03", "quadratic"]
+        paired(rows, m, DESIGN["candidate"], d)
+        for m in DESIGN["methods"]
+        if m not in ("iid", DESIGN["candidate"])
         for d in DESIGN["deadlines"]
     ]
     result = {

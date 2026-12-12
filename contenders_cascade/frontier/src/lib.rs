@@ -27,10 +27,16 @@ impl Oracle {
         } else {
             (TAG_OP_GRAD, TAG_VAL_GRAD)
         };
+        let values = self.exchange(op, expected, x, 1 + grad.len());
+        grad.copy_from_slice(&values[1..]);
+        values[0]
+    }
+
+    fn exchange(&self, op: u8, expected: u8, x: &[f64], size: usize) -> Vec<f64> {
         let mut socket = self.socket.lock().unwrap();
         send_frame(&mut socket, op, &bytes_from_f64_slice(x), None).expect("send query");
         let (tag, payload) = recv_frame(&mut socket, None).expect("read reply");
-        if tag != expected || payload.len() != 8 * (1 + grad.len()) {
+        if tag != expected || payload.len() != 8 * size {
             let reason = if tag == TAG_ERR_BUDGET {
                 "oracle budget exhausted"
             } else {
@@ -40,9 +46,7 @@ impl Oracle {
             let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes(), None);
             std::process::exit(1);
         }
-        let values = f64_slice_from_bytes(&payload);
-        grad.copy_from_slice(&values[1..]);
-        values[0]
+        f64_slice_from_bytes(&payload)
     }
 }
 
@@ -83,11 +87,20 @@ impl cascade_next::Density for Oracle {
     fn evaluate(&self, x: &[f64], grad: Option<&mut [f64]>) -> f64 {
         self.query(x, grad.unwrap_or(&mut []))
     }
+
+    fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
+        if rows.is_empty() || std::env::var_os("CASCADE_SCALAR").is_some() {
+            return rows.iter().map(|x| self.query(x, &mut [])).collect();
+        }
+        let x = rows.concat();
+        self.exchange(TAG_OP_DENSITY_BATCH, TAG_VAL_DENSITY_BATCH, &x, rows.len())
+    }
 }
 
 pub enum Arm {
     V03,
     Refresh,
+    Transport,
     Next(cascade_next::Coordinates),
 }
 
@@ -131,6 +144,16 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
+        Arm::Transport => match cascade_next::sample_transport(
+            target.as_ref(),
+            dim,
+            limit,
+            contract.budget_evals,
+            contract.seed,
+        ) {
+            Ok(chain) => encode(&chain.draws, dim, limit),
+            Err(_) => Err("transport trajectory failed"),
+        },
         Arm::Refresh => match cascade_next::sample_refresh(
             target.as_ref(),
             dim,
