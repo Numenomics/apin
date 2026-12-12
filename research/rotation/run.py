@@ -78,12 +78,12 @@ def four_chain(folder):
             target_accept=0.8,
         )
         draws = np.asarray(trace.posterior["x"].values)
-        if draws.shape != (4, peers.N // 4, 10):
+        if draws.shape != (4, peers.N // 4, data["d"]):
             raise ValueError(f"unexpected chain shape {draws.shape}")
         info = {"divergences": int(trace.sample_stats["diverging"].values.sum())}
         if "n_steps" in trace.sample_stats:
             info["sampling_steps"] = int(trace.sample_stats["n_steps"].values.sum())
-        return draws.reshape(peers.N, 10), info
+        return draws.reshape(peers.N, data["d"]), info
 
     return sample
 

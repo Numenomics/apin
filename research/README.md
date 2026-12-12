@@ -102,3 +102,23 @@ peers/bin/python -m research.review_hmc /content/results11 /content/results13
 ```
 
 Each panel pins one available CPU. [The review](review_hmc.py) reads the original control files and the new records. It verifies pairing, decisions, scalar replays and per-model maxima. A scalar replay on the first seed of each original parameterization must match the batched unconstrained output bit for bit. Replays are excluded from the comparison. The movement diagnostic counts changes between successive retained positions of each chain. It cannot detect all mixing failures or measure effective sample size. A passed review permits further research only.
+
+## Discovering conditional structure from gradients
+
+[Experiment 014](slices/run.py) tests two new workers against the pooled HMC control. The coordinate worker looks for a scalar coordinate with Gaussian conditionals. The oblique worker can also propose directions from projected gradient differences. Both workers use the same guarded grid, Metropolis correction and HMC fallback. Every Rust worker sees only the oracle, including on the version with historical priors. All school effects are sampled and their reconstruction is charged inside the clock.
+
+The [Stan model](slices/posterior.stan) takes the same observations and two choices of priors. The usual μ and τ priors are Normal(0, 10) and half-Normal(5). The historical priors are Normal(0, 5) and half-Cauchy(5). The latter version asks whether the worker can rediscover the structure of the original ten-variable problem without a supplied reduction. This is a different task from executing a manually marginalized factor graph. The orthogonal maps hide the original parameterization. The two-scale development case combines the centered observations with a synthetic noncentered group under a separate scale and population mean. Its score requires both sets of marginal tests to pass. That test cannot verify independence between groups.
+
+Use the 013 Colab environment and the same prebuilt posteriorDB fixtures. Compile the new Stan source as both CmdStan and BridgeStan under `/content/slices`. Build the broker and release workers v03, robust, pooled, coordinate and oblique as in the other studies. Pin each command to one available CPU, with one BLAS thread, the active CmdStan directory and APIN on PYTHONPATH. From /content run
+
+```bash
+mkdir results14
+peers/bin/python -m research.slices.run /content results14/development development
+apin/.venv/bin/python -m research.slices.run /content results14/frontier.json frontier
+peers/bin/python -m research.slices.run /content results14/transfer transfer
+peers/bin/python -m research.slices.review results14 > results14/review.json
+```
+
+[The review](slices/review.py) checks complete pairing, raw draw hashes on HMC fallback, the pilot budget and every deadline against the preregistered rules. It retains all crashes. Marginal comparisons with nutpie and CmdStan use different warmup and execution paths. External divergences are recorded separately. Frontier uses the unchanged public referee and no private contest data.
+
+Only after an empty development blocker list, freeze sources and executables and generate an independent 32-byte key outside the results tree. Run `peers/bin/python -m research.slices.run /content results14/validation validation --private /content/secret14.bin` and repeat the review with `--validation`. Retain the key privately. The public output contains its digest, the case hashes and paired sampler seeds. Fresh transformations of familiar data are a check on coordinate sensitivity.

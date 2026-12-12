@@ -80,13 +80,14 @@ def prepare(folder):
     )
 
     def sample(method, data, seed, names):
-        if method == "nutpie":
+        if method in ("nutpie", "nutpie_four"):
+            chains = 4 if method == "nutpie_four" else 1
             fit = nutpie.sample(
                 model.with_data(seed=seed, **data),
-                chains=1,
+                chains=chains,
                 cores=1,
-                tune=peers.W,
-                draws=peers.N,
+                tune=750 if chains == 4 else peers.W,
+                draws=peers.N // chains,
                 seed=seed,
                 progress_bar=False,
                 save_warmup=False,

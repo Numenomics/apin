@@ -30,6 +30,7 @@ LOCAL_TAILS = ("v03", "guarded", "ensemble", "local_tails")
 SEARCH = ("v03", "local_tails", "random_ray", "guided")
 SCATTER = ("v03", "guided", "radii", "balanced")
 ROBUST = ("v03", "guided", "radii", "robust")
+SLICES = ("v03", "robust", "pooled", "coordinate", "oblique")
 SUITE = "frontier"
 
 
@@ -160,6 +161,7 @@ def paired_standard(arms):
         SEARCH,
         SCATTER,
         ROBUST,
+        SLICES,
     ):
         raise ValueError("unexpected study arms or comparison order")
     expected = {
