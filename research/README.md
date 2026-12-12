@@ -182,6 +182,7 @@ cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo
 With the same single-threaded numerical environment as 017, run from /content
 
 ```bash
+export MPLBACKEND=Agg
 mkdir results18
 peers/bin/python -m unittest -v research.warp.test_warp research.shell.test_shell research.cross.test_cross
 peers/bin/python -m research.cross.truncation > results18/bounds.json
