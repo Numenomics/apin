@@ -59,3 +59,7 @@ For each experiment keep the parent revision, mechanism, prediction, control, re
 ## Unknown-scale hierarchy
 
 The [separate Eight Schools test](schools/README.md) includes uncertainty in the population scale. It compares centered and noncentered fits on the same observations against two numerical integrations of the posterior. Its thresholds and results are separate from the known-law study.
+
+## Different tails at different peaks
+
+The [mixture study](tails/README.md) varies separation, component mass and the degrees of freedom of one component. It scores overlapping populations using their conditional probabilities and tests radial quantiles separately within each population. The study also checks inferred-scale Eight Schools and public Frontier before drawing fresh mixture instances.

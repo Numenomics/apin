@@ -26,6 +26,7 @@ GUARDED = ("transport", "mixture", "guarded")
 ENSEMBLE = ("transport", "guarded", "ensemble")
 CONTROL = ("guarded", "uncoupled", "ensemble")
 RANKED = ("guarded", "ensemble", "ranked")
+LOCAL_TAILS = ("v03", "guarded", "ensemble", "local_tails")
 SUITE = "frontier"
 
 
@@ -145,6 +146,7 @@ def paired_standard(arms):
         ENSEMBLE,
         CONTROL,
         RANKED,
+        LOCAL_TAILS,
     ):
         raise ValueError("unexpected study arms or comparison order")
     expected = {
@@ -227,6 +229,11 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
+        "--local-tails",
+        action="store_true",
+        help="compare shared and local radial powers",
+    )
+    group.add_argument(
         "--ranked", action="store_true", help="compare guarded, ensemble and ranked"
     )
     group.add_argument(
@@ -261,6 +268,8 @@ def main():
         arms = CONTROL
     if args.ranked:
         arms = RANKED
+    if args.local_tails:
+        arms = LOCAL_TAILS
     binaries = build(EXTENSIONS if args.extensions else arms)
     artifacts = {**binaries, "broker": broker_binary()}
     hashes = {k: digest(v) for k, v in artifacts.items()}
