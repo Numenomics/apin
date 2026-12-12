@@ -122,3 +122,21 @@ peers/bin/python -m research.slices.review results14 > results14/review.json
 [The review](slices/review.py) checks complete pairing, raw draw hashes on HMC fallback, the pilot budget and every deadline against the preregistered rules. It retains all crashes. Marginal comparisons with nutpie and CmdStan use different warmup and execution paths. External divergences are recorded separately. Frontier uses the unchanged public referee and no private contest data.
 
 Only after an empty development blocker list, freeze sources and executables and generate an independent 32-byte key outside the results tree. Run `peers/bin/python -m research.slices.run /content results14/validation validation --private /content/secret14.bin` and repeat the review with `--validation`. Retain the key privately. The public output contains its digest, the case hashes and paired sampler seeds. Fresh transformations of familiar data are a check on coordinate sensitivity.
+
+## Cross-family references and controls
+
+[Experiment 016](https://github.com/Numenomics/planning/tree/main/research/cascade-next/016) adds two synthetic hierarchies. Both have six random effects with one uncertain scale. The [Stan density](cross/posterior.stan) uses binomial logistic or Poisson log likelihoods. Compare samplers in the original coordinates and under a fixed dense rotation. Every worker must infer all seven coordinates. The [reference integration](cross/reference.py) and [truncation bounds](cross/truncation.py) use structure available only to the evaluator.
+
+For a replay use the 014 CPU environment with python-flint 0.9.0 added to the peers environment. Build v03, pooled and oblique from the 016 frozen sources, plus the release broker. Compile the new Stan source as both CmdStan and BridgeStan under /content/cross. Set PYTHONPATH to /content/apin and use one BLAS thread. From /content run
+
+```bash
+peers/bin/python -m unittest -v research.cross.test_cross
+peers/bin/python -m research.cross.truncation > bounds.json
+peers/bin/python -m research.cross.run prepare /content/cross /content/results16
+peers/bin/python -m research.cross.run run /content/cross /content/results16
+peers/bin/python -m research.cross.review /content/results16 > review.json
+```
+
+Stop on failure of either numerical reference or the independent box bound. The run stage recomputes the references and checks the BridgeStan gradients before timing. The [review](cross/review.py) checks complete pairing, draw hashes and all saved errors against the raw arrays. It requires the same versions of the numerical libraries for rotation regeneration. An infinite median is stored as the string `Infinity`. The tail entries measure absolute frequency error, so a chain that misses an entire 1% region has error 0.01 there. A mean over coordinates can mask a bad direction. Retain the component errors and inspect the covariance diagnostic too.
+
+The [tests](cross/test_cross.py) include a pathological sample with perfect marginal quantiles but almost identical marginal ranks. Neither the marginal score nor marginal tail frequencies alone establish joint accuracy. The box check covers probability and raw moments omitted by truncation, leaving the interior quadrature and interpolation under numerical checks only.
