@@ -1,6 +1,7 @@
 """Replay a pilot outside the benchmark and score its frozen radial proposal."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -71,7 +72,27 @@ def replay(binary, method, seed, model, data, x, lp):
     return result
 
 
-def run(folder, binary, output):
+def run(folder, binary, output, private=None, validation=None):
+    if (private is None) != (validation is None):
+        raise ValueError(
+            "use both the evaluator seed and a completed validation directory"
+        )
+    generation = reference.GENERATION
+    if private is not None:
+        manifest = json.loads((validation / "manifest.json").read_text())
+        summary = json.loads((validation / "summary.json").read_text())
+        if (
+            manifest["split"] != "validation"
+            or sha(validation / "manifest.json") != summary["manifest_sha256"]
+            or sha(validation / "records.jsonl") != summary["records_sha256"]
+            or sha(private) != manifest["reference"]["generation_sha256"]
+            or sha(folder / "posterior_model.so")
+            != manifest["source_sha256"]["posterior_model.so"]
+            or sha(Path(reference.__file__))
+            != manifest["source_sha256"]["research/tails/reference.py"]
+        ):
+            raise ValueError("validation artifacts do not match")
+        generation = int(private.read_text())
     if sha(folder / "posterior.stan") != sha(
         Path(__file__).with_name("posterior.stan")
     ):
@@ -85,7 +106,7 @@ def run(folder, binary, output):
     ]
     hashes = {p.name: sha(p) for p in files}
     rows = []
-    for i, (name, data) in enumerate(reference.cases(reference.GENERATION)):
+    for i, (name, data) in enumerate(reference.cases(generation)):
         model = reference.check_oracle(folder, data)
         x = reference.independent(data, 370001 + i, PROBES)
         _, lp, _ = reference.components(data, x)
@@ -102,7 +123,15 @@ def run(folder, binary, output):
         raise RuntimeError("changed artifacts")
     with output.open("x") as stream:
         json.dump(
-            {"sha256": hashes, "probes": PROBES, "records": rows},
+            {
+                "sha256": hashes,
+                "probes": PROBES,
+                "records": rows,
+                "split": "validation" if private else "development",
+                "generation_sha256": hashlib.sha256(
+                    str(generation).encode()
+                ).hexdigest(),
+            },
             stream,
             indent=2,
             allow_nan=False,
@@ -114,5 +143,13 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--private-seed", type=Path)
+    parser.add_argument("--validation", type=Path)
     args = parser.parse_args()
-    run(args.folder.resolve(), args.binary.resolve(), args.output)
+    run(
+        args.folder.resolve(),
+        args.binary.resolve(),
+        args.output,
+        args.private_seed,
+        args.validation,
+    )

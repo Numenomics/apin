@@ -61,3 +61,9 @@ cd /content/numenomics
 cargo build --locked -p cascade-next --features proposal-audit --example radial_audit
 /content/peers/bin/python -m research.tails.audit /content/tails target/debug/examples/radial_audit /content/study/audit.json
 ```
+
+## Exploratory Frontier reference check
+
+After freezing the methods and decision rule, estimate how much the public discrepancy can vary even for direct reference draws. Run `uv run --frozen python -m research.tails.frontier_reference /content/study/frontier-reference.json` from APIN. The evaluator generates 64 independent blocks of 600 samples using each available public reference generator. It scores them in the original coordinates with the same Standard criteria. No reference point is passed to any inference worker. The generator is privileged, so these counts are diagnostics only. They are excluded from the paired decision and from runtime comparisons.
+
+For a post-run diagnosis of an already scored validation split, use a distinct output file and add `--validation /content/study/validation --private-seed /content/valid.seed` to the audit command on the evaluator. The diagnostic checks the model, reference, seed and archived record hashes. Use no information from this replay to change a scored worker.
