@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 
@@ -16,9 +17,12 @@ from research.run import paired, sha
 from research.schools import reference
 
 
-def problems(folder):
-    for name, data in cases(DESIGN["generation"]):
-        yield folder, name, data, DESIGN["limits"], metrics
+def problems(folder, generation, validation):
+    for name, data in cases(generation):
+        if not validation or name not in DESIGN["fixed"]:
+            yield folder, name, data, metrics
+    if validation:
+        return
     ref = reference.reference()
 
     def school_errors(data, x):
@@ -30,7 +34,6 @@ def problems(folder):
             folder / "schools",
             "schools_" + label,
             data,
-            reference.LIMITS,
             school_errors,
         )
 
@@ -82,19 +85,29 @@ def summary(rows, names, arms):
             for d in DESIGN["deadlines"]
         ]
         for label, schools in (("known", False), ("schools", True))
+        if any(name.startswith("schools_") == schools for name in names)
     }
 
 
-def run(folder, output, arms):
+def run(folder, output, arms, private=None):
     cpu = min(os.sched_getaffinity(0))
     os.sched_setaffinity(0, {cpu})
     hashes = artifacts(folder, arms)
-    panel = list(problems(folder))
+    generation = DESIGN["generation"]
+    if private is not None:
+        if private.resolve().is_relative_to(output.resolve()):
+            raise ValueError("the evaluator seed must stay outside the report")
+        generation = secrets.randbits(128)
+        with os.fdopen(
+            os.open(private, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w"
+        ) as seed_file:
+            seed_file.write(str(generation))
+    panel = list(problems(folder, generation, private is not None))
     output.mkdir(parents=True, exist_ok=False)
     rows = []
     records = output / "records.jsonl"
     with records.open("x") as stream:
-        for i, (model, name, data, _, score) in enumerate(panel):
+        for i, (model, name, data, score) in enumerate(panel):
             for j, seed in enumerate(DESIGN["seeds"]):
                 for method in arms if (i + j) % 2 == 0 else arms[::-1]:
                     row = {"case": name, "seed": seed, "method": method}
@@ -132,6 +145,8 @@ def run(folder, output, arms):
         raise ValueError("changed artifacts")
     result = {
         "cpu": cpu,
+        "split": "validation" if private is not None else "development",
+        "generation_sha256": hashlib.sha256(str(generation).encode()).hexdigest(),
         "artifacts": hashes,
         "arms": arms,
         "records_sha256": sha(records),
@@ -148,9 +163,16 @@ if __name__ == "__main__":
     parser.add_argument("models", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument(
-        "arms", nargs=2, choices=["mixture", "grid", "transport", "refresh", "v03"]
+        "arms",
+        nargs=2,
+        choices=["guarded", "mixture", "grid", "transport", "refresh", "v03"],
+    )
+    parser.add_argument(
+        "--private-seed",
+        type=Path,
+        help="test new instances and save the evaluator seed outside the report",
     )
     args = parser.parse_args()
     if args.arms[0] == args.arms[1]:
         parser.error("choose distinct arms")
-    run(args.models.resolve(), args.output, args.arms)
+    run(args.models.resolve(), args.output, args.arms, args.private_seed)

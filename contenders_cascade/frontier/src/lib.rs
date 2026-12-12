@@ -103,6 +103,7 @@ pub enum Arm {
     Transport,
     Grid,
     Mixture,
+    Guarded,
     Next(cascade_next::Coordinates),
 }
 
@@ -146,36 +147,31 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
-        Arm::Mixture => match cascade_next::sample_mixture(
-            target.as_ref(),
-            dim,
-            limit,
-            contract.budget_evals,
-            contract.seed,
-        ) {
-            Ok(chain) => encode(&chain.draws, dim, limit),
-            Err(_) => Err("mixture trajectory failed"),
-        },
-        Arm::Grid => match cascade_next::sample_grid(
-            target.as_ref(),
-            dim,
-            limit,
-            contract.budget_evals,
-            contract.seed,
-        ) {
-            Ok(chain) => encode(&chain.draws, dim, limit),
-            Err(_) => Err("grid trajectory failed"),
-        },
-        Arm::Transport => match cascade_next::sample_transport(
-            target.as_ref(),
-            dim,
-            limit,
-            contract.budget_evals,
-            contract.seed,
-        ) {
-            Ok(chain) => encode(&chain.draws, dim, limit),
-            Err(_) => Err("transport trajectory failed"),
-        },
+        Arm::Guarded | Arm::Mixture | Arm::Grid | Arm::Transport => {
+            use cascade_next::{sample_grid, sample_guarded, sample_mixture, sample_transport};
+            let sampler: fn(
+                &Oracle,
+                usize,
+                usize,
+                usize,
+                u64,
+            )
+                -> Result<cascade_next::TransportRun, cascade_next::Failure> = match arm {
+                Arm::Guarded => sample_guarded,
+                Arm::Mixture => sample_mixture,
+                Arm::Grid => sample_grid,
+                _ => sample_transport,
+            };
+            sampler(
+                target.as_ref(),
+                dim,
+                limit,
+                contract.budget_evals,
+                contract.seed,
+            )
+            .map_err(|_| "transport trajectory failed")
+            .and_then(|chain| encode(&chain.draws, dim, limit))
+        }
         Arm::Refresh => match cascade_next::sample_refresh(
             target.as_ref(),
             dim,
