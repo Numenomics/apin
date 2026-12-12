@@ -88,3 +88,17 @@ Each public reference summarizes 10,000 retained draws. On the named parameters 
 [The rotation diagnostic](rotation/run.py) tests whether the useful structure in [the hierarchy](schools/README.md) survives a change of basis. Two dense orthogonal matrices and the identity apply to all ten parameters in each parameterization. Before sampling, BridgeStan checks the log ratios and chain rule against the original model at 16 points per case. Scoring takes place after mapping the draws back. Exact agreement of a worker's draw hash with the standalone quadratic chain tests whether the pilot supplied any change to the eventual draws.
 
 Use the experiment 011 runtime. Build `quadratic` alongside the four frozen workers. Compile [the rotated model](rotation/posterior.stan) in `/content/rotation` like the original in `/content/schools`. Then run `/content/peers/bin/python -m research.rotation.run /content /content/study/rotation`. The comparison includes CmdStan with both mass matrices and two nutpie configurations. The single chain uses 400 warmup iterations and 600 retained draws. Four chains on one core use 750 warmup iterations and 150 retained draws each, with the extra warmup included in the clock. Both use the same draws per scored run. These experiments reuse the observations and are development checks only.
+
+## Standalone HMC and shared adaptation
+
+[Experiment 013](hmc.py) uses the same opaque models and paired seeds as the rotation and transfer studies. The new workers run Hamiltonian trajectories with eight chains and a common metric (`pooled`), eight chains tuning individually (`separate`) or four longer chains with a common metric (`four`). No pilot or specialized fit runs first. The transfer panel also adds the standalone quadratic random walk. The 100,000-call broker ceiling remains fixed. For 600 draws the HMC designs actually spend 19,976 or 19,972 gradients including all warmup, rejected lanes and padding. Cost comparisons with external workers require a separate study.
+
+Build the three release binaries in the same target directory as the experiment 011 workers. Keep those controls intact. The runner checks the archived control hashes before scoring. The original Colab run used the 011 version of `research/tails/study.py` from commit ab8dd24 for both sampling and review. Restore that file in the disposable evaluation copy to use those original controls. For a fresh replication generate controls and HMC results with the same model binaries and sources. From the prepared runtime with APIN on PYTHONPATH and one BLAS thread, use
+
+```bash
+peers/bin/python -m research.hmc /content /content/results11 /content/results13 rotation
+peers/bin/python -m research.hmc /content /content/results11 /content/results13 transfer
+peers/bin/python -m research.review_hmc /content/results11 /content/results13
+```
+
+Each panel pins one available CPU. [The review](review_hmc.py) reads the original control files and the new records. It verifies pairing, decisions, scalar replays and per-model maxima. A scalar replay on the first seed of each original parameterization must match the batched unconstrained output bit for bit. Replays are excluded from the comparison. The movement diagnostic counts changes between successive retained positions of each chain. It cannot detect all mixing failures or measure effective sample size. A passed review permits further research only.

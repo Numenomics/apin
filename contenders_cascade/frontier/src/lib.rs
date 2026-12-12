@@ -10,6 +10,7 @@ use numenomics_vnext::types::ModelInput;
 use numenomics_vnext::{HardwareProfile, UserContract, infer};
 
 struct Oracle {
+    scalar_gradients: bool,
     dim: usize,
     socket: Mutex<UnixStream>,
 }
@@ -88,6 +89,31 @@ impl cascade_next::Density for Oracle {
         self.query(x, grad.unwrap_or(&mut []))
     }
 
+    fn gradients(&self, rows: &[Vec<f64>]) -> Vec<(f64, Vec<f64>)> {
+        if rows.is_empty() || self.scalar_gradients {
+            return rows
+                .iter()
+                .map(|x| {
+                    let mut grad = vec![0.; self.dim];
+                    (self.query(x, &mut grad), grad)
+                })
+                .collect();
+        }
+        let n = rows.len();
+        let reply = self.exchange(
+            TAG_OP_GRAD_BATCH,
+            TAG_VAL_GRAD_BATCH,
+            &rows.concat(),
+            n * (1 + self.dim),
+        );
+        let (values, gradients) = reply.split_at(n);
+        values
+            .iter()
+            .copied()
+            .zip(gradients.chunks_exact(self.dim).map(<[f64]>::to_vec))
+            .collect()
+    }
+
     fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
         if rows.is_empty() || std::env::var_os("CASCADE_SCALAR").is_some() {
             return rows.iter().map(|x| self.query(x, &mut [])).collect();
@@ -110,6 +136,7 @@ pub enum Arm {
     LocalTails,
     Search(cascade_next::Search),
     Scatter(cascade_next::Scatter),
+    Hmc(cascade_next::Adaptation),
     Next(cascade_next::Coordinates),
 }
 
@@ -149,10 +176,21 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         ..UserContract::default()
     };
     let target = Arc::new(Oracle {
+        scalar_gradients: args.next().as_deref() == Some("--scalar-gradients"),
         dim,
         socket: Mutex::new(socket),
     });
     let result = match arm {
+        Arm::Hmc(method) => cascade_next::sample_hmc(
+            target.as_ref(),
+            dim,
+            limit,
+            contract.budget_evals,
+            contract.seed,
+            method,
+        )
+        .map_err(|_| "HMC trajectory failed")
+        .and_then(|chain| encode(&chain.draws, dim, limit)),
         Arm::Scatter(method) => cascade_next::sample_scatter(
             target.as_ref(),
             dim,
@@ -267,9 +305,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_protocol_separates_values_from_gradients() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let oracle = Oracle {
+            scalar_gradients: false,
+            dim: 2,
+            socket: Mutex::new(socket),
+        };
+        let server = std::thread::spawn(move || {
+            let (tag, payload) = recv_frame(&mut peer, None).unwrap();
+            assert_eq!(tag, TAG_OP_GRAD_BATCH);
+            assert_eq!(f64_slice_from_bytes(&payload), [1., 2., 3., 4.]);
+            let vals = bytes_from_f64_slice(&[-2.5, -12.5, -1., -2., -3., -4.]);
+            send_frame(&mut peer, TAG_VAL_GRAD_BATCH, &vals, None).unwrap();
+        });
+        let result = cascade_next::Density::gradients(&oracle, &[vec![1., 2.], vec![3., 4.]]);
+        assert_eq!(
+            result,
+            vec![(-2.5, vec![-1., -2.]), (-12.5, vec![-3., -4.])]
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn requests_density_and_gradient_in_broker_coordinates() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let oracle = Oracle {
+            scalar_gradients: false,
             dim: 2,
             socket: Mutex::new(socket),
         };
