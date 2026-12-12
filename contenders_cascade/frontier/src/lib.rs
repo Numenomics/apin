@@ -101,6 +101,7 @@ pub enum Arm {
     V03,
     Refresh,
     Transport,
+    Grid,
     Next(cascade_next::Coordinates),
 }
 
@@ -144,6 +145,16 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
+        Arm::Grid => match cascade_next::sample_grid(
+            target.as_ref(),
+            dim,
+            limit,
+            contract.budget_evals,
+            contract.seed,
+        ) {
+            Ok(chain) => encode(&chain.draws, dim, limit),
+            Err(_) => Err("grid trajectory failed"),
+        },
         Arm::Transport => match cascade_next::sample_transport(
             target.as_ref(),
             dim,
