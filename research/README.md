@@ -140,3 +140,30 @@ peers/bin/python -m research.cross.review /content/results16 > review.json
 Stop on failure of either numerical reference or the independent box bound. The run stage recomputes the references and checks the BridgeStan gradients before timing. The [review](cross/review.py) checks complete pairing, draw hashes and all saved errors against the raw arrays. It requires the same versions of the numerical libraries for rotation regeneration. An infinite median is stored as the string `Infinity`. The tail entries measure absolute frequency error, so a chain that misses an entire 1% region has error 0.01 there. A mean over coordinates can mask a bad direction. Retain the component errors and inspect the covariance diagnostic too.
 
 The [tests](cross/test_cross.py) include a pathological sample with perfect marginal quantiles but almost identical marginal ranks. Neither the marginal score nor marginal tail frequencies alone establish joint accuracy. The box check covers probability and raw moments omitted by truncation, leaving the interior quadrature and interpolation under numerical checks only.
+
+## Frozen proposals and proposal controls
+
+[Experiment 017](https://github.com/Numenomics/planning/tree/main/research/cascade-next/017) uses the 016 logistic and Poisson families, 014 hierarchy development cases and public Frontier. All comparisons are development runs. The [runner](shell/run.py) interleaves workers on one core. The sampler sees only the broker. The [replay](shell/replay.py) and [review](shell/review.py) use the saved arrays after timing. No controls are applied to scored draws.
+
+For reproduction use the archived 017 setup with APIN 1138e7d and engine 2228861 as siblings under /content. Build the unchanged broker, v03, pooled, oblique and robust first. Prepare the Frontier environment with Python 3.13 and the two Stan models with the 016 environment. Keep those binaries. Overlay engine ee3525b and the APIN 017 worker and research sources, then build only the additional executables from /content/apin.
+
+```bash
+cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml \
+  --target-dir target/cascade --bin affine --bin shell --bin cloud --bin shell_audit
+```
+
+Use the environment in the [measurement script](https://github.com/Numenomics/planning/blob/main/research/cascade-next/017/provenance/measure.sh). From /content with a new output directory run
+
+```bash
+mkdir results17
+peers/bin/python -m unittest -v research.shell.test_shell research.cross.test_cross
+peers/bin/python -m research.cross.truncation > results17/bounds.json
+peers/bin/python -m research.shell.run /content /content/results17 cross
+peers/bin/python -m research.shell.run /content /content/results17 slices
+apin/.venv/bin/python -m research.shell.run /content /content/results17 frontier
+peers/bin/python -m research.shell.replay /content/cross /content/results17/cross
+peers/bin/python -m research.shell.replay /content/slices /content/results17/slices
+peers/bin/python -m research.shell.review /content/results17 > results17/review.json
+```
+
+For a score audit of the published records, verify `sha256sum -c SHA256SUMS` inside the 017 directory and unpack `tar xzf draws.tar.gz` there. Run the final review command with that directory as input, writing the report elsewhere. Use the original numerical versions to regenerate rotations. The review checks hashes, pairing and continuous scores for the two hierarchy panels. It reads the saved public referee decisions and checks their pairing and draw hashes. Reconstructing the proposal decisions separately requires the matching pilot, binaries, model libraries and source hashes at the recorded paths. Each replay makes 633 additional evaluator calls outside the timed trial. Report incomplete replays as failures. The stationary [finite-run identity](https://github.com/Numenomics/pudding/blob/a918d0c/CASCADE.md) explains why unit proposal subtraction can hurt even with matched marginal variances.

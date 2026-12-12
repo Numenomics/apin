@@ -137,6 +137,7 @@ pub enum Arm {
     Search(cascade_next::Search),
     Scatter(cascade_next::Scatter),
     Hmc(cascade_next::Adaptation),
+    Shell(cascade_next::ShellFit),
     Slices(cascade_next::SliceSearch),
     Next(cascade_next::Coordinates),
 }
@@ -182,6 +183,16 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
+        Arm::Shell(method) => cascade_next::sample_shell(
+            target.as_ref(),
+            dim,
+            limit,
+            contract.budget_evals,
+            contract.seed,
+            method,
+        )
+        .map_err(|_| "shell trajectory failed")
+        .and_then(|draws| encode(&draws, dim, limit)),
         Arm::Slices(method) => cascade_next::sample_slices(
             target.as_ref(),
             dim,
