@@ -14,11 +14,10 @@ import numpy as np
 from contenders_cascade import trial as t
 from research.tails.frontier_reference import components
 from research.tails.run import generation_seed
-from research.tails.study import SCATTER
+from research.tails.study import ROBUST, SCATTER
 
 CASE = "student_t_mix_10d"
 REPS = 32
-METHODS = SCATTER.rust[1:]
 
 
 def save(path, data):
@@ -27,15 +26,16 @@ def save(path, data):
         f.write("\n")
 
 
-def run(directory, private):
+def run(directory, private, study):
+    methods = study.rust[1:]
     directory.mkdir(exist_ok=True, parents=True)
     split = "public" if private is None else "validation"
     key = (
         t.frontier.PUBLIC_KEY
         if private is None
-        else str(generation_seed(directory, private, SCATTER))
+        else str(generation_seed(directory, private, study))
     )
-    binaries = {m: t.ROOT / "target/cascade/release" / m for m in SCATTER.rust}
+    binaries = {m: t.ROOT / "target/cascade/release" / m for m in study.rust}
     artifacts = {
         **binaries,
         "broker": t.broker_binary(build_if_missing=False),
@@ -63,7 +63,7 @@ def run(directory, private):
     cases = t.frontier.build_frontier_board_panel(t.SUITE)
     case = next(c for c in cases if c.case_id == CASE)
     start = 0
-    inputs = {m: [] for m in METHODS}
+    inputs = {m: [] for m in methods}
     order = []
     if private is None:
         cpu, initial, all_runs = t.collect(
@@ -81,18 +81,18 @@ def run(directory, private):
             ),
         )
         start = 3
-        order = [r for r in initial if r[0] == CASE and r[-1] in METHODS]
-        for m in METHODS:
+        order = [r for r in initial if r[0] == CASE and r[-1] in methods]
+        for m in methods:
             inputs[m] = [r for r in all_runs[m] if r.case_id == CASE]
     jobs = (
         job
-        for job in t.schedule([case], REPS, METHODS, split=split, key_material=key)
+        for job in t.schedule([case], REPS, methods, split=split, key_material=key)
         if job[2] >= start
     )
-    cpu, additional, extra = t.collect({m: binaries[m] for m in METHODS}, jobs)
+    cpu, additional, extra = t.collect({m: binaries[m] for m in methods}, jobs)
     order += additional
     arms = {}
-    for m in METHODS:
+    for m in methods:
         runs = inputs[m] + extra[m]
         arm = t.score([case], runs, REPS, breakdown=components)
         digests = {
@@ -120,8 +120,9 @@ def run(directory, private):
     )
 
 
-def compare(arms):
-    if tuple(arms) != METHODS:
+def compare(arms, study=SCATTER):
+    methods = study.rust[1:]
+    if tuple(arms) != methods:
         raise ValueError("unexpected workers")
     stats = {}
     failures = []
@@ -151,8 +152,8 @@ def compare(arms):
             "passes": sum(r["standard"]["b_high"] for r in rows),
             "median_error": median if math.isfinite(median) else None,
         }
-    candidate = stats[SCATTER.candidate]
-    for base in METHODS[:-1]:
+    candidate = stats[study.candidate]
+    for base in methods[:-1]:
         parent = stats[base]
         if (
             candidate["passes"] <= parent["passes"]
@@ -164,7 +165,8 @@ def compare(arms):
     return stats, failures
 
 
-def repeated_review(directory, front, split):
+def repeated_review(directory, front, split, study):
+    methods = study.rust[1:]
     record = json.loads((directory / f"student-{split}.json").read_text())
     if (
         record["split"] != split
@@ -176,8 +178,8 @@ def repeated_review(directory, front, split):
     if (record["transform_key_sha256"] == public_hash) != (split == "public"):
         raise ValueError("wrong transform key")
     jobs = record["order"]
-    if len(jobs) != len(METHODS) * REPS or {(case, i, m) for case, i, _, m in jobs} != {
-        (CASE, i, m) for m in METHODS for i in range(REPS)
+    if len(jobs) != len(methods) * REPS or {(case, i, m) for case, i, _, m in jobs} != {
+        (CASE, i, m) for m in methods for i in range(REPS)
     }:
         raise ValueError("bad schedule")
     seeds = {i: {seed for _, rep, seed, _ in jobs if i == rep} for i in range(REPS)}
@@ -187,7 +189,7 @@ def repeated_review(directory, front, split):
     ):
         raise ValueError("missing or reused seed")
     if split == "public":
-        for m in METHODS:
+        for m in methods:
             original = {
                 r["rep"]: r for r in front["arms"][m]["runs"] if r["case"] == CASE
             }
@@ -196,12 +198,13 @@ def repeated_review(directory, front, split):
                     r[k] != v for k, v in original[r["rep"]].items()
                 ):
                     raise ValueError("mismatch with main panel")
-    return compare(record["arms"])
+    return compare(record["arms"], study)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--private-seed", type=Path)
+    parser.add_argument("--robust", action="store_true")
     args = parser.parse_args()
-    run(args.directory, args.private_seed)
+    run(args.directory, args.private_seed, ROBUST if args.robust else SCATTER)

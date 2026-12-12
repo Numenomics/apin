@@ -9,7 +9,7 @@ from research.design import DESIGN, ROOT
 from research.run import sha
 from research.tails import reference
 from research.tails.run import schools, summarize
-from research.tails.study import LOCAL, SCATTER, SEARCH
+from research.tails.study import LOCAL, ROBUST, SCATTER, SEARCH
 
 
 def read_study(folder, panel, split, study):
@@ -77,7 +77,7 @@ def issues(panel, rows, pairs, study=LOCAL):
         raise ValueError("incomplete deadline comparisons")
     if any(p["lost"] for p in matched):
         reasons.append(f"{panel} lost a parent pass")
-    if panel == "tails" and study != SCATTER:
+    if panel == "tails" and study not in (SCATTER, ROBUST):
         final = next(p for p in matched if p["seconds"] == max(DESIGN["deadlines"]))
         if study == SEARCH:
             if not any(not name.startswith("single_") for name, _ in final["gained"]):
@@ -104,7 +104,8 @@ def issues(panel, rows, pairs, study=LOCAL):
 def review(directory, validation=False):
     front = json.loads((directory / "frontier.json").read_text())
     study = next(
-        (s for s in (SEARCH, SCATTER, LOCAL) if tuple(front["arms"]) == s.rust), LOCAL
+        (s for s in (SEARCH, SCATTER, ROBUST, LOCAL) if tuple(front["arms"]) == s.rust),
+        LOCAL,
     )
     if (front["kind"], front["hardware"], front["suite"], front["split"]) != (
         "local-development",
@@ -155,11 +156,11 @@ def review(directory, validation=False):
             d: {m: sum(counts.values()) for m, counts in by_method.items()}
             for d, by_method in summary["passes"].items()
         }
-    if study == SCATTER:
+    if study in (SCATTER, ROBUST):
         from research.tails.scatter import repeated_review
 
         for split in ["public", "validation"] if validation else ["public"]:
-            report, failures = repeated_review(directory, front, split)
+            report, failures = repeated_review(directory, front, split, study)
             reports["student_" + split] = report
             problems.extend(f"{split} / {s}" for s in failures)
     return {"passes": reports, "blockers": problems, "validation_checked": validation}

@@ -167,10 +167,11 @@ def test_search_needs_advantage_over_random_budget_control():
 
 def test_scatter_requires_both_repeated_improvements():
     from contenders_cascade import trial
-    from research.tails.scatter import CASE, METHODS, REPS, compare
-    from research.tails.study import SCATTER
+    from research.tails.scatter import CASE, REPS, compare
+    from research.tails.study import ROBUST, SCATTER
 
     assert SCATTER.rust == trial.SCATTER
+    assert ROBUST.rust == trial.ROBUST
 
     def row(i, error):
         return {
@@ -185,9 +186,14 @@ def test_scatter_requires_both_repeated_improvements():
 
     arms = {
         m: {"runs": [row(i, 0.7 if m == "balanced" else 1.4) for i in range(REPS)]}
-        for m in METHODS
+        for m in SCATTER.rust[1:]
     }
     assert not compare(arms)[1]
+    alternative = {**arms, "robust": arms["balanced"]}
+    del alternative["balanced"]
+    assert not compare(alternative, ROBUST)[1]
+    with pytest.raises(ValueError):
+        compare(alternative, SCATTER)
     arms["radii"]["runs"] = [row(i, 0.9) for i in range(REPS)]
     assert compare(arms)[1]
     arms["guided"]["runs"].pop()

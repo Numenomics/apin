@@ -94,3 +94,5 @@ uv run --frozen python -m research.tails.review /content/study
 ```
 
 Only after a clear review, rerun the scatter command with `--private-seed /content/repetitions.seed`. Repeat the tails panel with `--scatter`, a new output directory `/content/study/validation` and a separate `--private-seed /content/mixtures.seed`. Review again with `--validation`. Retain both seeds outside the artifacts. The transformed public problem remains a familiar target. The repeated trials are research diagnostics only.
+
+For [experiment 012](https://github.com/Numenomics/planning/tree/main/research/cascade-next/012), build the `robust` worker in place of `balanced`, using the frozen v0.3, guided and radii controls from 011. Append `--robust` to the repeated scatter command and replace `--scatter` with `--robust` on both ordinary panels. The review identifies the study from the arm list. Use fresh output directories and new private seeds only after a clear review.

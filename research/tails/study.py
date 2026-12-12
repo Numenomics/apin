@@ -66,3 +66,4 @@ SEARCH = Study(
 )
 
 SCATTER = Study(("v03", "guided", "radii", "balanced"), "guided", 1106271, search_cases)
+ROBUST = Study(("v03", "guided", "radii", "robust"), "guided", 1206271, search_cases)
