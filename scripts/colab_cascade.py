@@ -85,6 +85,11 @@ def main():
     )
     shutil.copyfile(root / "research/posterior.stan", base / "posterior.stan")
 
+    # Each experimental worker has a separate LTO link. Only build the
+    # workers named by the checked-out protocol, including the fixed baseline.
+    design = json.loads((root / "research/protocol.json").read_text())
+    workers = ("v03", design["control"], design["candidate"])
+
     def build_rust():
         call("cargo", "build", "--locked", "--release", "-p", "apin-broker", cwd=root)
         call(
@@ -96,6 +101,7 @@ def main():
             "contenders_cascade/frontier/Cargo.toml",
             "--target-dir",
             "target/cascade",
+            *(arg for worker in workers for arg in ("--bin", worker)),
             cwd=root,
         )
 
