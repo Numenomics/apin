@@ -11,7 +11,7 @@ import numpy as np
 from research.design import DESIGN
 from research.run import sha
 from research.tails import reference
-from research.tails.run import CANDIDATE, PARENT
+from research.tails.study import LOCAL, SEARCH
 
 PROBES = 1024
 
@@ -72,17 +72,20 @@ def replay(binary, method, seed, model, data, x, lp):
     return result
 
 
-def run(folder, binary, output, private=None, validation=None):
+def run(folder, binary, output, private=None, validation=None, study=LOCAL):
     if (private is None) != (validation is None):
         raise ValueError(
             "use both the evaluator seed and a completed validation directory"
         )
-    generation = reference.GENERATION
+    generation = study.generation
     if private is not None:
         manifest = json.loads((validation / "manifest.json").read_text())
         summary = json.loads((validation / "summary.json").read_text())
         if (
             manifest["split"] != "validation"
+            or tuple(manifest["methods"]) != ("iid",) + study.methods
+            or sha(Path(__file__).with_name("study.py"))
+            != manifest["source_sha256"]["research/tails/study.py"]
             or sha(validation / "manifest.json") != summary["manifest_sha256"]
             or sha(validation / "records.jsonl") != summary["records_sha256"]
             or sha(private) != manifest["reference"]["generation_sha256"]
@@ -100,18 +103,19 @@ def run(folder, binary, output, private=None, validation=None):
     files = [
         Path(__file__),
         Path(reference.__file__),
+        Path(__file__).with_name("study.py"),
         binary,
         folder / "posterior_model.so",
         folder / "posterior.stan",
     ]
     hashes = {p.name: sha(p) for p in files}
     rows = []
-    for i, (name, data) in enumerate(reference.cases(generation)):
+    for i, (name, data) in enumerate(study.cases(generation)):
         model = reference.check_oracle(folder, data)
         x = reference.independent(data, 370001 + i, PROBES)
         _, lp, _ = reference.components(data, x)
         for seed in DESIGN["seeds"]:
-            for method in (PARENT, CANDIDATE):
+            for method in study.rust[study.rust.index(study.parent) :]:
                 row = {"case": name, "seed": seed, "method": method}
                 try:
                     row.update(replay(binary, method, seed, model, data, x, lp))
@@ -145,6 +149,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--private-seed", type=Path)
     parser.add_argument("--validation", type=Path)
+    parser.add_argument("--search", action="store_true")
     args = parser.parse_args()
     run(
         args.folder.resolve(),
@@ -152,4 +157,5 @@ if __name__ == "__main__":
         args.output,
         args.private_seed,
         args.validation,
+        SEARCH if args.search else LOCAL,
     )

@@ -21,13 +21,10 @@ from research.design import DESIGN, ROOT, SIGMA, Y
 from research.run import paired, sha
 from research.schools import reference as schools
 from research.tails import reference as tails
-
-RUST = ("v03", "guarded", "ensemble", "local_tails")
-METHODS = RUST + ("cmdstan", "cmdstan_dense", "nutpie")
-PARENT, CANDIDATE = RUST[-2:]
+from research.tails.study import LOCAL, SEARCH
 
 
-def artifacts(folder, panel):
+def artifacts(folder, panel, study):
     top = ROOT.parent
     files = [
         ROOT / path
@@ -39,13 +36,14 @@ def artifacts(folder, panel):
             "requirements.txt",
             "tails/run.py",
             "tails/reference.py",
+            "tails/study.py",
             "schools/reference.py",
         )
     ]
     files += [
         top / "apin_eval/broker.py",
         top / "target/release/apin-broker",
-        *(top / "target/cascade/release" / name for name in RUST),
+        *(top / "target/cascade/release" / name for name in study.rust),
     ]
     if sha(folder / "posterior.stan") != sha(ROOT / panel / "posterior.stan"):
         raise ValueError("model differs from study")
@@ -55,7 +53,7 @@ def artifacts(folder, panel):
     return hashes
 
 
-def trial(folder, case, data, method, seed, nutpie, score):
+def trial(folder, case, data, method, seed, nutpie, score, study):
     row = {
         "case": case,
         "seed": seed,
@@ -65,7 +63,7 @@ def trial(folder, case, data, method, seed, nutpie, score):
     }
     start = perf_counter()
     try:
-        if method in RUST:
+        if method in study.rust:
             x, info = peers.rust(folder, method, data, seed)
         elif method == "iid":
             x, info = tails.independent(data, seed), {}
@@ -93,7 +91,7 @@ def trial(folder, case, data, method, seed, nutpie, score):
     return row
 
 
-def summarize(rows, cases, methods, limits):
+def summarize(rows, cases, methods, limits, study=LOCAL):
     keys = set(itertools.product(cases, DESIGN["seeds"], methods))
     for r in rows:
         key = r["case"], r["seed"], r["method"]
@@ -133,17 +131,17 @@ def summarize(rows, cases, methods, limits):
             for deadline in DESIGN["deadlines"]
         },
         "paired": [
-            paired(rows, m, CANDIDATE, d)
+            paired(rows, m, study.candidate, d)
             for m in methods
-            if m != CANDIDATE
+            if m != study.candidate
             for d in DESIGN["deadlines"]
         ],
     }
 
 
-def generation_seed(output, private):
+def generation_seed(output, private, study=LOCAL):
     if private is None:
-        return tails.GENERATION
+        return study.generation
     if private.resolve().is_relative_to(output.resolve()):
         raise ValueError("keep the instance seed outside the report")
     seed = secrets.randbits(128)
@@ -154,7 +152,7 @@ def generation_seed(output, private):
     return seed
 
 
-def run(folder, output, panel, private=None):
+def run(folder, output, panel, private=None, study=LOCAL):
     if private is not None and panel != "tails":
         raise ValueError("the fixed observations are development only")
     cpu = min(os.sched_getaffinity(0))
@@ -164,19 +162,19 @@ def run(folder, output, panel, private=None):
         < broker._sources_mtime()
     ):
         raise ValueError("stale broker")
-    hashes = artifacts(folder, panel)
+    hashes = artifacts(folder, panel, study)
     ref = {}
     if panel == "tails":
-        seed = generation_seed(output, private)
-        problems = list(tails.cases(seed))
-        methods = ("iid",) + METHODS
+        seed = generation_seed(output, private, study)
+        problems = list(study.cases(seed))
+        methods = ("iid",) + study.methods
         limits = tails.LIMITS
         score = tails.score
         for _, data in problems:
             tails.check_oracle(folder, data)
         ref["generation_sha256"] = hashlib.sha256(str(seed).encode()).hexdigest()
     else:
-        methods = METHODS
+        methods = study.methods
         problems = [
             (
                 name,
@@ -226,7 +224,7 @@ def run(folder, output, panel, private=None):
             for j, seed in enumerate(DESIGN["seeds"]):
                 offset = (i * len(DESIGN["seeds"]) + j) % len(methods)
                 for method in methods[offset:] + methods[:offset]:
-                    row = trial(folder, name, data, method, seed, nutpie, score)
+                    row = trial(folder, name, data, method, seed, nutpie, score, study)
                     print(json.dumps(row, allow_nan=False), file=stream, flush=True)
                     rows.append(row)
                     print(
@@ -238,9 +236,9 @@ def run(folder, output, panel, private=None):
                         round(row["seconds"], 3),
                         flush=True,
                     )
-    if hashes != artifacts(folder, panel):
+    if hashes != artifacts(folder, panel, study):
         raise RuntimeError("artifacts changed")
-    result = summarize(rows, manifest["cases"], methods, limits)
+    result = summarize(rows, manifest["cases"], methods, limits, study)
     result["manifest_sha256"] = sha(output / "manifest.json")
     result["records_sha256"] = sha(output / "records.jsonl")
     save("summary.json", result)
@@ -252,5 +250,12 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--private-seed", type=Path)
+    parser.add_argument("--search", action="store_true")
     args = parser.parse_args()
-    run(args.folder.resolve(), args.output, args.panel, args.private_seed)
+    run(
+        args.folder.resolve(),
+        args.output,
+        args.panel,
+        args.private_seed,
+        SEARCH if args.search else LOCAL,
+    )

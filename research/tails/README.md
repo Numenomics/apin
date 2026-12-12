@@ -1,6 +1,6 @@
-# Do the peaks need different tails?
+# Can a sampler find the peaks and fit their tails?
 
-This is a development study for [experiment 009](https://github.com/Numenomics/planning/tree/main/research/cascade-next/009). It tests a failure mode of the frozen radial mixture in Cascade vNext. It is separate from the public APIN competition and from the protocol 3 known-law score.
+The default design reproduces the cases in [experiment 009](https://github.com/Numenomics/planning/tree/main/research/cascade-next/009). It tests a failure mode of the frozen radial mixture in Cascade vNext. It is separate from the public APIN competition and from the protocol 3 known-law score.
 
 ## What is measured
 
@@ -23,6 +23,14 @@ After undoing the affine map and subtracting the component center, a direct Stud
 | Within-component positive sign frequency across all axes | 0.16 |
 
 The separate Eight Schools panel uses [the original quadrature reference and thresholds](../schools/README.md) with an unknown population scale. The two parameterizations use identical observations. BlackJAX's existing density adapter covers neither new model and is omitted here. The upstream comparators are CmdStan NUTS with diagonal and dense adaptation and nutpie. Each runs one chain with 400 warmup iterations. These settings cannot establish convergence or a runtime ranking.
+
+## Finding missed peaks
+
+[Experiment 010](https://github.com/Numenomics/planning/tree/main/research/cascade-next/010) compares the local-tail worker with two searches after a single peak is fitted. The guided worker uses gradients to estimate a second direction. The control spends the same probe budget but scans a random line. Both can quit early. The pilot has no access to the true centers, labels or number of components.
+
+[The new block](study.py) crosses distances 12 and 24, masses 0.2 and 0.5 and two translations for the unequal-tail pair. One translation places the midpoint near the initial cloud and the other places the first peak there. Two more cases keep both degrees of freedom at 2.5. Two controls coincide the centers and use identical components. Their mass check is automatic, so inspect the within-component scores and compare draw digests with the parent. All twelve cases share one transformation per split. This tests a particular geometry. It cannot establish performance on unrelated model families.
+
+For this study replace the four build targets below with `v03`, `local_tails`, `random_ray` and `guided`. Replace `--local-tails` with `--search` in the Frontier command and append `--search` to both panel commands and any diagnostic replay. The review infers the design from the recorded arms. It requires a new separated-mixture pass at 15 seconds, a lead over the random control on those cases, no paired loss against the parent at any deadline, no candidate execution failure and accurate direct draws. Use the original revisions in each report for byte-level source checks.
 
 ## Reproduction on a Colab CPU
 

@@ -8,19 +8,20 @@ from contenders_cascade.trial import paired_standard
 from research.design import DESIGN, ROOT
 from research.run import sha
 from research.tails import reference
-from research.tails.run import CANDIDATE, METHODS, PARENT, RUST, schools, summarize
+from research.tails.run import schools, summarize
+from research.tails.study import LOCAL, SEARCH
 
 
-def read_study(folder, panel, split):
+def read_study(folder, panel, split, study):
     manifest = json.loads((folder / "manifest.json").read_text())
     records = folder / "records.jsonl"
     rows = [json.loads(line) for line in records.read_text().splitlines()]
     names = (
-        [name for name, _ in reference.cases(reference.GENERATION)]
+        [name for name, _ in study.cases(study.generation)]
         if panel == "tails"
         else ["centered", "noncentered"]
     )
-    methods = ("iid",) + METHODS if panel == "tails" else METHODS
+    methods = ("iid",) + study.methods if panel == "tails" else study.methods
     limits = reference.LIMITS if panel == "tails" else schools.LIMITS
     expected = {
         "panel": panel,
@@ -43,6 +44,7 @@ def read_study(folder, panel, split):
     for item in (
         "tails/run.py",
         "tails/reference.py",
+        "tails/study.py",
         "schools/reference.py",
         "peers.py",
         "run.py",
@@ -51,7 +53,7 @@ def read_study(folder, panel, split):
     ):
         if hashes["research/" + item] != sha(ROOT / item):
             raise ValueError(f"source mismatch for {item}")
-    summary = summarize(rows, names, methods, limits)
+    summary = summarize(rows, names, methods, limits, study)
     summary.update(
         manifest_sha256=sha(folder / "manifest.json"), records_sha256=sha(records)
     )
@@ -64,35 +66,50 @@ def read_study(folder, panel, split):
     return manifest, rows, summary
 
 
-def issues(panel, rows, pairs):
+def issues(panel, rows, pairs, study=LOCAL):
     reasons = []
-    matched = [p for p in pairs if p["base"] == PARENT and p["candidate"] == CANDIDATE]
+    matched = [
+        p
+        for p in pairs
+        if p["base"] == study.parent and p["candidate"] == study.candidate
+    ]
     if sorted(p["seconds"] for p in matched) != DESIGN["deadlines"]:
         raise ValueError("incomplete deadline comparisons")
     if any(p["lost"] for p in matched):
         reasons.append(f"{panel} lost a parent pass")
-    if panel == "tails" and not any(
-        name.startswith("different_")
-        for p in matched
-        if p["seconds"] == max(DESIGN["deadlines"])
-        for name, _ in p["gained"]
-    ):
-        reasons.append("no gain on different tails at the final deadline")
+    if panel == "tails":
+        final = next(p for p in matched if p["seconds"] == max(DESIGN["deadlines"]))
+        if study == SEARCH:
+            if not any(not name.startswith("single_") for name, _ in final["gained"]):
+                reasons.append("no new separated mixture pass")
+
+            def passes(method):
+                return sum(
+                    r["accurate"] and r["seconds"] <= final["seconds"]
+                    for r in rows
+                    if r["method"] == method and not r["case"].startswith("single_")
+                )
+
+            if passes(study.candidate) <= passes("random_ray"):
+                reasons.append("no separated mixture advantage over random rays")
+        elif not any(name.startswith("different_") for name, _ in final["gained"]):
+            reasons.append("no gain on different tails at the final deadline")
     if any(r["method"] == "iid" and not r["accurate"] for r in rows):
         reasons.append("direct reference requires investigation")
-    if any(r["method"] == CANDIDATE and r["status"] != "ok" for r in rows):
+    if any(r["method"] == study.candidate and r["status"] != "ok" for r in rows):
         reasons.append(f"{panel} candidate execution failure")
     return reasons
 
 
 def review(directory, validation=False):
     front = json.loads((directory / "frontier.json").read_text())
+    study = SEARCH if tuple(front["arms"]) == SEARCH.rust else LOCAL
     if (front["kind"], front["hardware"], front["suite"], front["split"]) != (
         "local-development",
         "cpu-1",
         "frontier",
         "public",
-    ) or tuple(front["arms"]) != RUST:
+    ) or tuple(front["arms"]) != study.rust:
         raise ValueError("unexpected Frontier panel")
     if any(a["n_replicates"] != 3 for a in front["arms"].values()):
         raise ValueError("unexpected replicate count")
@@ -103,18 +120,19 @@ def review(directory, validation=False):
         "frontier",
         [dict(r, method=m) for m, a in front["arms"].items() for r in a["runs"]],
         pairs,
+        study,
     )
     reports = {}
     for label, panel in [("development", "tails"), ("schools", "schools")] + (
         [("validation", "tails")] if validation else []
     ):
         split = "validation" if label == "validation" else "development"
-        manifest, rows, summary = read_study(directory / label, panel, split)
+        manifest, rows, summary = read_study(directory / label, panel, split, study)
         hashes = manifest["source_sha256"]
         if (
             any(
                 front["sha256"][m] != hashes["target/cascade/release/" + m]
-                for m in RUST
+                for m in study.rust
             )
             or front["sha256"]["broker"] != hashes["target/release/apin-broker"]
         ):
@@ -129,7 +147,7 @@ def review(directory, validation=False):
                 "validation must freeze the artifacts and change the instances"
             )
         problems.extend(
-            f"{label} / {s}" for s in issues(panel, rows, summary["paired"])
+            f"{label} / {s}" for s in issues(panel, rows, summary["paired"], study)
         )
         reports[label] = {
             d: {m: sum(counts.values()) for m, counts in by_method.items()}
