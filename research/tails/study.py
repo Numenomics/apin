@@ -64,3 +64,5 @@ LOCAL = Study(
 SEARCH = Study(
     ("v03", "local_tails", "random_ray", "guided"), "local_tails", 1006271, search_cases
 )
+
+SCATTER = Study(("v03", "guided", "radii", "balanced"), "guided", 1106271, search_cases)

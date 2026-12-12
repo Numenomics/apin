@@ -28,6 +28,7 @@ CONTROL = ("guarded", "uncoupled", "ensemble")
 RANKED = ("guarded", "ensemble", "ranked")
 LOCAL_TAILS = ("v03", "guarded", "ensemble", "local_tails")
 SEARCH = ("v03", "local_tails", "random_ray", "guided")
+SCATTER = ("v03", "guided", "radii", "balanced")
 SUITE = "frontier"
 
 
@@ -90,9 +91,11 @@ def build(arms):
     return {arm: target / "release" / arm for arm in arms}
 
 
-def schedule(cases, reps, arms=ARMS):
+def schedule(
+    cases, reps, arms=ARMS, *, split="public", key_material=frontier.PUBLIC_KEY
+):
     for index, case in enumerate(cases):
-        key = (SUITE, "public", frontier.PUBLIC_KEY, case.case_id)
+        key = (SUITE, split, key_material, case.case_id)
         transform = UnconstrainedAffineTransform.from_seed(
             case.target.dim, _derive_keyed_u32("apin:frontier-transform", *key)
         )
@@ -103,7 +106,7 @@ def schedule(cases, reps, arms=ARMS):
                 yield case, transform, rep, seed, arm
 
 
-def score(cases, submissions, reps):
+def score(cases, submissions, reps, *, breakdown=None):
     report = score_benchmark(
         [case.case_spec for case in cases],
         submissions,
@@ -128,6 +131,11 @@ def score(cases, submissions, reps):
                 if math.isfinite(entry.normalized_error)
                 else None,
                 "open_score": entry.open_score,
+                **(
+                    {"ratios": breakdown(run, entry.normalized_error)}
+                    if breakdown
+                    else {}
+                ),
                 "standard": {
                     b.name: bool(run.passes[b.name, "Standard"])
                     for b in frontier.FRONTIER_BUDGETS
@@ -149,6 +157,7 @@ def paired_standard(arms):
         RANKED,
         LOCAL_TAILS,
         SEARCH,
+        SCATTER,
     ):
         raise ValueError("unexpected study arms or comparison order")
     expected = {
@@ -185,8 +194,7 @@ def paired_standard(arms):
     return comparisons
 
 
-def trial(binaries, reps):
-    cases = frontier.build_frontier_board_panel(SUITE)
+def collect(binaries, jobs):
     timeout = max(b.max_seconds for b in frontier.FRONTIER_BUDGETS)
     workers = {
         arm: frontier._broker_runner(
@@ -199,7 +207,7 @@ def trial(binaries, reps):
     with frontier._pinned_to_one_cpu(True) as cpu:
         if cpu is None:
             raise RuntimeError("cpu-1 requires CPU affinity")
-        for case, transform, rep, seed, arm in schedule(cases, reps, tuple(binaries)):
+        for case, transform, rep, seed, arm in jobs:
             with tempfile.TemporaryDirectory(prefix="apin_trial_") as tmp:
                 status, wall, draws, log_w, error = workers[arm](
                     case, transform, seed, Path(tmp)
@@ -218,6 +226,12 @@ def trial(binaries, reps):
                 )
             )
             print(case.case_id, rep, arm, status, error or "", flush=True)
+    return cpu, order, submissions
+
+
+def trial(binaries, reps):
+    cases = frontier.build_frontier_board_panel(SUITE)
+    cpu, order, submissions = collect(binaries, schedule(cases, reps, tuple(binaries)))
     return {
         "cpu": cpu,
         "order": order,

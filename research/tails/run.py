@@ -21,7 +21,7 @@ from research.design import DESIGN, ROOT, SIGMA, Y
 from research.run import paired, sha
 from research.schools import reference as schools
 from research.tails import reference as tails
-from research.tails.study import LOCAL, SEARCH
+from research.tails.study import LOCAL, SCATTER, SEARCH
 
 
 def artifacts(folder, panel, study):
@@ -250,12 +250,14 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--private-seed", type=Path)
-    parser.add_argument("--search", action="store_true")
+    design = parser.add_mutually_exclusive_group()
+    design.add_argument("--search", action="store_true")
+    design.add_argument("--scatter", action="store_true")
     args = parser.parse_args()
     run(
         args.folder.resolve(),
         args.output,
         args.panel,
         args.private_seed,
-        SEARCH if args.search else LOCAL,
+        SCATTER if args.scatter else SEARCH if args.search else LOCAL,
     )

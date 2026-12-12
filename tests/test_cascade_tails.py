@@ -163,3 +163,33 @@ def test_search_needs_advantage_over_random_budget_control():
     assert not issues("tails", rows, pairs, SEARCH)
     pairs[-1]["gained"] = [("single_df12", 147)]
     assert issues("tails", rows, pairs, SEARCH)
+
+
+def test_scatter_requires_both_repeated_improvements():
+    from contenders_cascade import trial
+    from research.tails.scatter import CASE, METHODS, REPS, compare
+    from research.tails.study import SCATTER
+
+    assert SCATTER.rust == trial.SCATTER
+
+    def row(i, error):
+        return {
+            "case": CASE,
+            "rep": i,
+            "status": "ok",
+            "normalized_error": error,
+            "ratios": {"spread": error},
+            "draws_sha256": "hash",
+            "standard": {"b_high": error <= 1},
+        }
+
+    arms = {
+        m: {"runs": [row(i, 0.7 if m == "balanced" else 1.4) for i in range(REPS)]}
+        for m in METHODS
+    }
+    assert not compare(arms)[1]
+    arms["radii"]["runs"] = [row(i, 0.9) for i in range(REPS)]
+    assert compare(arms)[1]
+    arms["guided"]["runs"].pop()
+    with pytest.raises(ValueError):
+        compare(arms)

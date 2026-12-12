@@ -65,3 +65,5 @@ The [separate Eight Schools test](schools/README.md) includes uncertainty in the
 The [mixture study](tails/README.md) varies separation, component mass and the degrees of freedom of one component. It scores overlapping populations using their conditional probabilities and tests radial quantiles separately within each population. The study also checks inferred-scale Eight Schools and public Frontier before drawing fresh mixture instances.
 
 [The peak search comparison](tails/README.md#finding-missed-peaks) moves the starting region and increases separation. It includes a random-direction control and single-peak targets so the extra search work and its cost can be evaluated separately.
+
+[The repeated spread comparison](tails/README.md#repeated-spread-comparison) measures whether coupling the directions of radial draws helps beyond stratifying their lengths. It reuses the ordinary public Student mixture submissions in a longer paired study and checks that every repeated run is present.

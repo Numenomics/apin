@@ -75,3 +75,22 @@ cargo build --locked -p cascade-next --features proposal-audit --example radial_
 After freezing the methods and decision rule, estimate how much the public discrepancy can vary even for direct reference draws. Run `uv run --frozen python -m research.tails.frontier_reference /content/study/frontier-reference.json` from APIN. The evaluator generates 64 independent blocks of 600 samples using each available public reference generator. It scores them in the original coordinates with the same Standard criteria. No reference point is passed to any inference worker. The generator is privileged, so these counts are diagnostics only. They are excluded from the paired decision and from runtime comparisons.
 
 For a post-run diagnosis of an already scored validation split, use a distinct output file and add `--validation /content/study/validation --private-seed /content/valid.seed` to the audit command on the evaluator. The diagnostic checks the model, reference, seed and archived record hashes. Use no information from this replay to change a scored worker.
+
+## Repeated spread comparison
+
+[Experiment 011](https://github.com/Numenomics/planning/tree/main/research/cascade-next/011) compares guided search with two ways of coupling the final radial moves. Both new workers rank complete radii within each fitted component. One also tries to balance the directions. They use the same pilot, radii, random rotations and acceptance uniforms. The mixture design uses a new development transformation. The separate public Student mixture study collects 32 paired repetitions under one transformation to measure variation in spread, without changing any official scoring function.
+
+On a prepared Colab CPU runtime, build the broker and the two models as above. Use the parent revisions to build v0.3 and guided, then the candidate revisions for radii and balanced. Use a fresh study directory. Check binary timestamps when transferring source archives. These commands use the prebuilt workers and reuse the three ordinary public repetitions in the extended comparison.
+
+```bash
+cd /content/apin
+cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --bin v03 --bin guided
+# Switch to the two candidate revisions recorded in provenance.
+cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --bin radii --bin balanced
+uv run --frozen python -m research.tails.scatter /content/study
+/content/peers/bin/python -m research.tails.run tails /content/tails /content/study/development --scatter
+/content/peers/bin/python -m research.tails.run schools /content/schools /content/study/schools --scatter
+uv run --frozen python -m research.tails.review /content/study
+```
+
+Only after a clear review, rerun the scatter command with `--private-seed /content/repetitions.seed`. Repeat the tails panel with `--scatter`, a new output directory `/content/study/validation` and a separate `--private-seed /content/mixtures.seed`. Review again with `--validation`. Retain both seeds outside the artifacts. The transformed public problem remains a familiar target. The repeated trials are research diagnostics only.

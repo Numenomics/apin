@@ -109,6 +109,7 @@ pub enum Arm {
     Ranked,
     LocalTails,
     Search(cascade_next::Search),
+    Scatter(cascade_next::Scatter),
     Next(cascade_next::Coordinates),
 }
 
@@ -152,6 +153,16 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
+        Arm::Scatter(method) => cascade_next::sample_scatter(
+            target.as_ref(),
+            dim,
+            limit,
+            contract.budget_evals,
+            contract.seed,
+            method,
+        )
+        .map_err(|_| "transport trajectory failed")
+        .and_then(|chain| encode(&chain.draws, dim, limit)),
         Arm::Search(direction) => cascade_next::sample_search(
             target.as_ref(),
             dim,
