@@ -67,3 +67,18 @@ The [mixture study](tails/README.md) varies separation, component mass and the d
 [The peak search comparison](tails/README.md#finding-missed-peaks) moves the starting region and increases separation. It includes a random-direction control and single-peak targets so the extra search work and its cost can be evaluated separately.
 
 [The repeated spread comparison](tails/README.md#repeated-spread-comparison) measures whether coupling the directions of radial draws helps beyond stratifying their lengths. It reuses the ordinary public Student mixture submissions in a longer paired study and checks that every repeated run is present.
+
+## Transfer to estimated models
+
+[The transfer diagnostic](transfer.py) fits two public posteriorDB examples on shipped simulated observations. GARCH estimates a time-dependent conditional variance. The Gaussian mixture estimates an ordered pair of means, two scales and a mixing weight. Neither study passes the simulation law or a reference draw to the sampling workers. The worker contract is the same as in the paired tail studies. These are development diagnostics with 600 draws, separate from APIN's official model benchmark.
+
+Build the four experiment 011 workers and broker as in [the spread study](tails/README.md#repeated-spread-comparison). For each of `garch11` and `low_dim_gauss_mix`, copy the corresponding public Stan file from `models/` to `/content/<model>/posterior.stan` and use the same CmdStan and BridgeStan compilation commands. In the prepared Colab runtime run
+
+```bash
+export CMDSTAN=/content/stan/bin/cmdstan
+/content/peers/bin/python -m research.transfer /content /content/study/transfer
+```
+
+The evaluator verifies the public manifest, data hashes, model source and constrained parameter order. Rust workers return unconstrained draws through the broker. BridgeStan maps them to the same constrained quantities as CmdStanPy and nutpie. Timings include this conversion, warmup for the external chains and draw extraction. Precompilation, loading shared libraries and computing reference errors are outside the clock. Report completion at 1, 5 and 15 seconds separately from accuracy.
+
+Each public reference summarizes 10,000 retained draws. On the named parameters and fixed linear projections the evaluator records absolute differences in standardized means, relative standard deviations and CDF values at the reference 5th and 95th percentiles. It excludes the separate log-density statistic. Per-run maxima retain the worst coordinate or projection for each metric. The finite reference has sampling error. Three seeds and one chain per run give limited evidence about reliability. No aggregate ranking or new pass threshold is defined.
