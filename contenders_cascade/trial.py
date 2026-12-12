@@ -25,6 +25,7 @@ EXTENSIONS = ("transport", "grid", "mixture")
 GUARDED = ("transport", "mixture", "guarded")
 ENSEMBLE = ("transport", "guarded", "ensemble")
 CONTROL = ("guarded", "uncoupled", "ensemble")
+RANKED = ("guarded", "ensemble", "ranked")
 SUITE = "frontier"
 
 
@@ -143,6 +144,7 @@ def paired_standard(arms):
         GUARDED,
         ENSEMBLE,
         CONTROL,
+        RANKED,
     ):
         raise ValueError("unexpected study arms or comparison order")
     expected = {
@@ -225,6 +227,9 @@ def main():
     parser.add_argument("--reps", type=int, default=3)
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
+        "--ranked", action="store_true", help="compare guarded, ensemble and ranked"
+    )
+    group.add_argument(
         "--control",
         action="store_true",
         help="compare guarded and both final-move variants",
@@ -254,6 +259,8 @@ def main():
         arms = ENSEMBLE
     if args.control:
         arms = CONTROL
+    if args.ranked:
+        arms = RANKED
     binaries = build(EXTENSIONS if args.extensions else arms)
     artifacts = {**binaries, "broker": broker_binary()}
     hashes = {k: digest(v) for k, v in artifacts.items()}

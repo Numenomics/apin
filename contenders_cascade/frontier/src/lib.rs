@@ -106,6 +106,7 @@ pub enum Arm {
     Guarded,
     Ensemble,
     Uncoupled,
+    Ranked,
     Next(cascade_next::Coordinates),
 }
 
@@ -149,7 +150,8 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
         socket: Mutex::new(socket),
     });
     let result = match arm {
-        Arm::Uncoupled
+        Arm::Ranked
+        | Arm::Uncoupled
         | Arm::Ensemble
         | Arm::Guarded
         | Arm::Mixture
@@ -164,6 +166,7 @@ pub fn run(arm: Arm) -> Result<(), Box<dyn std::error::Error>> {
                 u64,
             )
                 -> Result<cascade_next::TransportRun, cascade_next::Failure> = match arm {
+                Arm::Ranked => cascade_next::sample_ranked,
                 Arm::Uncoupled => cascade_next::sample_uncoupled,
                 Arm::Ensemble => cascade_next::sample_ensemble,
                 Arm::Guarded => sample_guarded,
