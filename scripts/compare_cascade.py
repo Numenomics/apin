@@ -166,6 +166,7 @@ if __name__ == "__main__":
         "arms",
         nargs=2,
         choices=[
+            "uncoupled",
             "ensemble",
             "guarded",
             "mixture",
