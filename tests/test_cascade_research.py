@@ -58,3 +58,68 @@ def test_deadlines_and_failed_pairs():
     slow["errors"]["mean"] = float("nan")
     with pytest.raises(ValueError, match="invalid"):
         summarize(rows, names)
+
+
+def test_review_checks_saved_pairs_and_catches_changed_results(tmp_path):
+    import json
+
+    from research.run import ROOT, sha
+    from scripts.review_cascade import review
+
+    panel = list(cases(DESIGN["generation"]))
+    names = [name for name, _ in panel]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "split": "development",
+                "cases": names,
+                "design": DESIGN,
+                "hardware": "cpu-1",
+                "source_sha256": {
+                    name: sha(ROOT / name)
+                    for name in (
+                        "run.py",
+                        "design.py",
+                        "peers.py",
+                        "protocol.json",
+                        "posterior.stan",
+                    )
+                },
+            }
+        )
+    )
+    rows = [
+        {
+            "case": c,
+            "method": m,
+            "seed": s,
+            "seconds": 0.5,
+            "status": "ok",
+            "errors": dict.fromkeys(DESIGN["limits"], 0.0),
+            "draws_sha256": "a" * 64,
+            "oracle": {"n_density": 1, "n_grad": 1},
+        }
+        for c, _, s, m in schedule(panel)
+    ]
+    failure = next(row for row in rows if row["method"] == "refresh")
+    failure["errors"]["mean"] = 1.0
+    raw = tmp_path / "records.jsonl"
+    raw.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    summary = {
+        "manifest_sha256": sha(manifest),
+        "records_sha256": sha(raw),
+        "summary": summarize(rows, names),
+        "paired": [
+            paired(rows, m, "refresh", d)
+            for m in ("v03", "quadratic")
+            for d in DESIGN["deadlines"]
+        ],
+    }
+    report = tmp_path / "summary.json"
+    report.write_text(json.dumps(summary))
+    assert review(tmp_path)["decision"] == "reject regression"
+    summary["paired"][0]["lost"] = []
+    report.write_text(json.dumps(summary))
+    with pytest.raises(ValueError, match="reproduce"):
+        review(tmp_path)

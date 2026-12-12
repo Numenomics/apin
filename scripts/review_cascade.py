@@ -48,7 +48,11 @@ def review(directory):
         for m in ("v03", "quadratic")
         for d in DESIGN["deadlines"]
     ]
-    if totals != output["summary"] or comparisons != output["paired"]:
+    # Pairs are tuples in memory and arrays after writing the JSON report.
+    if (
+        totals != output["summary"]
+        or json.loads(json.dumps(comparisons)) != output["paired"]
+    ):
         raise ValueError("published summary does not reproduce")
     if any(r["status"] == "ok" and not r.get("draws_sha256") for r in rows):
         raise ValueError("missing draw digest")
