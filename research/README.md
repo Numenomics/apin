@@ -167,3 +167,30 @@ peers/bin/python -m research.shell.review /content/results17 > results17/review.
 ```
 
 For a score audit of the published records, verify `sha256sum -c SHA256SUMS` inside the 017 directory and unpack `tar xzf draws.tar.gz` there. Run the final review command with that directory as input, writing the report elsewhere. Use the original numerical versions to regenerate rotations. The review checks hashes, pairing and continuous scores for the two hierarchy panels. It reads the saved public referee decisions and checks their pairing and draw hashes. Reconstructing the proposal decisions separately requires the matching pilot, binaries, model libraries and source hashes at the recorded paths. Each replay makes 633 additional evaluator calls outside the timed trial. Report incomplete replays as failures. The stationary [finite-run identity](https://github.com/Numenomics/pudding/blob/a918d0c/CASCADE.md) explains why unit proposal subtraction can hurt even with matched marginal variances.
+
+## Frozen coordinates inside HMC
+
+[Experiment 018](https://github.com/Numenomics/planning/tree/main/research/cascade-next/018) compares a conditional warp, a linear coordinate change and pooled HMC. Each worker uses the same warmup history up to iteration 192 and spends 19,976 gradients. The broker supplies values and gradients only. The evaluator handles the reference distributions, Stan parameter constraints and rotations.
+
+Use the 017 environment on a standard Colab CPU, with APIN 1e5c47f and engine ee3525b for the unchanged binaries. Prepare both hierarchy models and the two public [transfer fixtures](transfer.py) under /content. Keep the four control workers and broker. Overlay engine f710385 and the APIN 018 sources. From /content/apin build the additional workers
+
+```bash
+cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml \
+  --target-dir target/cascade --bin linear --bin warp
+```
+
+With the same single-threaded numerical environment as 017, run from /content
+
+```bash
+mkdir results18
+peers/bin/python -m unittest -v research.warp.test_warp research.shell.test_shell research.cross.test_cross
+peers/bin/python -m research.cross.truncation > results18/bounds.json
+peers/bin/python -u -m research.warp.run /content /content/results18 cross
+peers/bin/python -u -m research.warp.run /content /content/results18 slices
+peers/bin/python -u -m research.warp.run /content /content/results18 transfer
+apin/.venv/bin/python -u -m research.warp.run /content /content/results18 frontier
+apin/.venv/bin/python -m research.warp.frontier /content/results18/frontier > results18/frontier/review.json
+peers/bin/python -m research.warp.review /content/results18 /content > results18/review.json
+```
+
+The [runner](warp/run.py) retains both unconstrained and constrained Rust draws on the transfer panel. [Review](warp/review.py) replays the constraint transform using the original compiled model, verifies the gradient counts and recomputes all moment and projection scores. It requires the same versions of the numerical libraries and transfer binaries. [Frontier replay](warp/frontier.py) reconstructs unweighted submissions using the recorded times and public schedule, then reruns the original referee on the saved arrays. Use the APIN environment for both Frontier stages. Missing results count against the scheduled worker. Compare the development decisions to the preregistration before considering any independent run.
