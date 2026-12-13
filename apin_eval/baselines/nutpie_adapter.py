@@ -396,7 +396,7 @@ def _metered_run(
     data_file: str | Path | None,
     meter_so: str | Path | None,
     real_so: str | Path | None,
-    max_evals: int,
+    max_evals: int | None,
     run_id: int,
     method_id: str,
     chains: int,
@@ -407,8 +407,9 @@ def _metered_run(
     git_sha: str | None,
     bridgestan_module: Any | None,
 ) -> MeteredPeerRun:
-    from ._meter import run_metered_stan_peer
+    from ._meter import ApinMeter, run_metered_stan_peer
 
+    budget_evals = 0 if max_evals is None else max(0, int(max_evals))
     protocol = BaselineProtocolMetadata(
         adapter=adapter,
         access_contract="whitebox",
@@ -418,7 +419,7 @@ def _metered_run(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile="cpu-1" if int(cpu_cores_pinned) == 1 else "cpu-N",
         parent_clock_used=True,
-        extra=(("mode", "metered_bridgestan_c_abi"), ("max_evals", str(int(max_evals)))),
+        extra=(("mode", "metered_bridgestan_c_abi"), ("max_evals", str(budget_evals))),
     )
     t0 = time.perf_counter()
     try:
@@ -427,7 +428,7 @@ def _metered_run(
             stan_file=stan_file,
             data_file=data_file,
             meter_so=meter_so,
-            max_evals=max_evals,
+            max_evals=budget_evals,
             chains=chains,
             tune=tune,
             draws=draws,
@@ -438,8 +439,22 @@ def _metered_run(
         )
     except Exception as exc:
         wall = time.perf_counter() - t0
-        sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "crash", error=f"{type(exc).__name__}: {exc}")
-        return MeteredPeerRun(sub, None, (), {}, 0.0, 0.0, 0, protocol)
+        counts: dict[str, int] = {}
+        try:
+            counts = ApinMeter(meter_so).counts()
+        except Exception:
+            counts = {}
+        status = "timeout" if isinstance(exc, TimeoutError) else "crash"
+        sub = RunSubmission(
+            case_id,
+            method_id,
+            int(run_id),
+            float(wall),
+            status,
+            oracle_counts=dict(counts),
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return MeteredPeerRun(sub, None, (), dict(counts), 0.0, 0.0, 0, protocol)
     wall = time.perf_counter() - t0
     x = np.asarray(res.draws, dtype=np.float64)
     over = res.counts.get("budget_rejects", 0) > 0
@@ -464,7 +479,7 @@ def run_nutpie_metered_stan(
     data_file: str | Path | None = None,
     meter_so: str | Path | None = None,
     real_so: str | Path | None = None,
-    max_evals: int = 1_000_000,
+    max_evals: int | None = 0,
     run_id: int = 0,
     method_id: str = "nutpie_metered",
     chains: int = 4,
@@ -477,8 +492,9 @@ def run_nutpie_metered_stan(
 ) -> MeteredPeerRun:
     """Run nutpie on a Stan bundle through `libapin_meter.so` (`StanLibrary` = the meter).
 
-    Every density/gradient call is counted in Rust by the meter and refused past `max_evals`;
-    sampling never calls back into Python, so the GIL is not on the hot path.
+    Every density/gradient call is counted in Rust by the meter (`max_evals=0` or `None` for
+    passive count-only metering; `max_evals > 0` refuses evaluations past the cap).
+    Sampling never calls back into Python, so the GIL is not on the hot path.
     """
     nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
     return _metered_run(

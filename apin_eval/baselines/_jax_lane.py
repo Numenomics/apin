@@ -162,6 +162,8 @@ class LaneTiming:
 def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) -> Callable[[Any], Any]:
     """JAX log density `log p_u(A z + b) + log|det A|` of a Frontier Stan bundle (single point)."""
     if jnp is None:
+        jax = import_optional("jax")
+        jax.config.update("jax_enable_x64", True)
         jnp = import_optional("jax.numpy")
     A = np.asarray(data["A"], dtype=np.float64)
     b = np.asarray(data["b"], dtype=np.float64)

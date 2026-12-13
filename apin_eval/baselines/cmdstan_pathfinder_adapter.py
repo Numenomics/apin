@@ -22,7 +22,7 @@ import numpy as np
 
 from ..contracts import RunSubmission
 from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env
-from .cmdstan import CmdStanUnavailableError, cmdstan_version_and_sha, discover_cmdstan_path
+from .cmdstan import CmdStanUnavailableError, cmdstan_version_and_sha, discover_cmdstan_path, run_process_group
 
 PATHFINDER_NUM_PATHS = 8
 _SKIP_COLUMNS = frozenset({"lp_approx__", "lp__", "path__"})
@@ -110,7 +110,7 @@ def run_cmdstan_pathfinder(
                 cmd = ["make", "-C", str(root), str(exe)]
                 if cpu_cores_pinned > 1:
                     cmd.append("STAN_THREADS=true")
-                build = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_seconds, check=False)
+                build = run_process_group(cmd, env=env, timeout=timeout_seconds)
                 compile_s = time.perf_counter() - tc
                 if build.returncode != 0 or not exe.is_file():
                     raise RuntimeError(f"CmdStan build failed: {build.stderr[-800:]}")
@@ -130,7 +130,7 @@ def run_cmdstan_pathfinder(
             if data_file is not None:
                 run_cmd.extend(["data", f"file={Path(data_file).resolve()}"])
             tr = time.perf_counter()
-            res = subprocess.run(run_cmd, env=env, capture_output=True, text=True, timeout=timeout_seconds, check=False)
+            res = run_process_group(run_cmd, env=env, timeout=timeout_seconds)
             run_s = time.perf_counter() - tr
             if res.returncode != 0:
                 raise RuntimeError(f"CmdStan pathfinder failed: {res.stderr[-800:]}")

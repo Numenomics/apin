@@ -33,7 +33,9 @@ import json
 import math
 import os
 import shlex
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
@@ -63,7 +65,27 @@ PEER_METHODS: tuple[str, ...] = (
 )
 DEFAULT_N_CHAINS = 4
 DEFAULT_THREADS = 1
-DEFAULT_BUDGET: dict[str, Any] = {"max_evaluations": 200_000, "max_seconds": 120.0, "n_chains": DEFAULT_N_CHAINS, "threads": DEFAULT_THREADS}
+DEFAULT_WARMUP = 1000
+DEFAULT_PEER_MAX_EVALS = 0
+DEFAULT_PEER_TIMEOUT_SECONDS = 300.0
+DEFAULT_BUDGET: dict[str, Any] = {
+    "max_evaluations": 200_000,
+    "max_seconds": 60.0,
+    "n_chains": DEFAULT_N_CHAINS,
+    "threads": DEFAULT_THREADS,
+    "warmup": DEFAULT_WARMUP,
+    "peer_max_evals": DEFAULT_PEER_MAX_EVALS,
+    "peer_timeout_seconds": DEFAULT_PEER_TIMEOUT_SECONDS,
+}
+_COLLECTED_BUDGET_KEYS: tuple[str, ...] = (
+    "max_evaluations",
+    "max_seconds",
+    "n_chains",
+    "threads",
+    "warmup",
+    "peer_max_evals",
+    "peer_timeout_seconds",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +495,8 @@ def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus:
         if type(exc).__name__.endswith("UnavailableError"):
             return _unavailable(exc)
         return {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
+    if out.get("status") == "unavailable":
+        return {"status": "unavailable", "error": str(out.get("error") or "")[:500]}
     out.setdefault("n_chains", cb.n_chains)
     out.setdefault("threads", cb.threads)
     return out
@@ -491,6 +515,8 @@ class CellBudget:
     warmup: int
     seed: int
     cpus: tuple[int, ...]
+    peer_max_evals: int = 0
+    peer_timeout_seconds: float = 300.0
     numenomics_worker: str | None = None
     numenomics_config: str | None = None
 
@@ -509,9 +535,11 @@ class CellBudget:
             draws_per_chain=max(2, n // n_chains),
             max_evals=int(budget["max_evaluations"]),
             max_seconds=float(budget["max_seconds"]),
-            warmup=int(budget.get("warmup", 400)),
+            warmup=int(budget.get("warmup", DEFAULT_WARMUP)),
             seed=int(cell.seed) + 1,
             cpus=tuple(pinned_cpus(threads, first_cpu=cpus[0])),
+            peer_max_evals=int(budget.get("peer_max_evals", DEFAULT_PEER_MAX_EVALS)),
+            peer_timeout_seconds=float(budget.get("peer_timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS)),
             numenomics_worker=budget.get("numenomics_worker"),
             numenomics_config=budget.get("numenomics_config"),
         )
@@ -562,7 +590,7 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
     """CmdStan executable for one bundle, built once outside the timed window; `(path, seconds)`."""
     key = ("cmdstan-threads" if stan_threads else "cmdstan", str(Path(stan_file).resolve()))
     if key not in _COMPILE_CACHE:
-        from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path
+        from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
 
         root = discover_cmdstan_path()
         if root is None:
@@ -573,7 +601,7 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
         exe = local.with_suffix("")
         cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
         t0 = time.perf_counter()
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, check=False)
+        res = run_process_group(cmd, timeout=1200)
         if res.returncode != 0 or not exe.is_file():
             raise RuntimeError(f"CmdStan build failed: {res.stderr[-800:]}")
         _COMPILE_CACHE[key] = (exe, time.perf_counter() - t0)
@@ -590,6 +618,276 @@ def _configure_jax_threads(threads: int) -> None:
         os.environ["XLA_FLAGS"] = f"{flags} --xla_cpu_multi_thread_eigen=false".strip()
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[k] = n
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate an isolated peer subprocess and its entire process group."""
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            proc.kill()
+    else:
+        proc.kill()
+    try:
+        proc.communicate(timeout=5.0)
+    except Exception:
+        proc.wait()
+
+
+def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
+    """Execute one library-backed peer (`nutpie`, `walnutpie`, `numpyro`, `blackjax_*`) inside the child."""
+    m = str(req["method"])
+    case_id = str(req["case_id"])
+    cell_seed = int(req["cell_seed"])
+    stan_file = Path(req["stan_file"])
+    data_file = Path(req["data_file"])
+    real_so = Path(req["real_so"])
+    n_draws = int(req["n_draws"])
+    n_chains = int(req["n_chains"])
+    threads = int(req["threads"])
+    draws_per_chain = int(req["draws_per_chain"])
+    warmup = int(req["warmup"])
+    seed = int(req["seed"])
+    peer_max_evals = int(req["peer_max_evals"])
+
+    if m in ("nutpie", "walnutpie"):
+        from .baselines import nutpie_adapter, walnutpie_adapter
+
+        fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
+        r = fn(
+            case_id=case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            real_so=real_so,
+            max_evals=peer_max_evals,
+            chains=n_chains,
+            draws=draws_per_chain,
+            tune=warmup,
+            seed=seed,
+            run_id=cell_seed,
+            cpu_cores_pinned=threads,
+        )
+        sub = r.submission
+        grad_evals = int(r.oracle_counts.get("log_density_gradient", 0))
+        density_evals = int(r.oracle_counts.get("log_density", 0))
+        evals = grad_evals + density_evals
+        return {
+            "status": sub.status,
+            "draws": r.draws_chains,
+            "wall_seconds": sub.wall_seconds,
+            "evals": evals,
+            "grad_evals": grad_evals,
+            "density_evals": density_evals,
+            "evals_source": "meter",
+            "error": sub.error,
+        }
+
+    if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
+        _configure_jax_threads(threads)
+        import bridgestan
+
+        from .baselines import _jax_lane
+
+        data = json.loads(data_file.read_text(encoding="utf-8"))
+        model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
+        logp = _jax_lane.jax_bundle_logp(case_id, data)
+        ref = _jax_lane.bridgestan_lp_grad(model)
+        dim = int(data["D"])
+        if m == "numpyro":
+            from .baselines.numpyro_adapter import run_numpyro_nuts
+
+            r = run_numpyro_nuts(
+                case_id=case_id,
+                logp=logp,
+                dim=dim,
+                reference_lp_grad=ref,
+                num_warmup=warmup,
+                num_samples=draws_per_chain,
+                num_chains=n_chains,
+                seed=seed,
+                run_id=cell_seed,
+                cpu_cores_pinned=threads,
+            )
+        elif m == "blackjax_nuts":
+            from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
+
+            r = run_blackjax_nuts(
+                case_id=case_id,
+                logp=logp,
+                dim=dim,
+                reference_lp_grad=ref,
+                num_warmup=warmup,
+                num_samples=draws_per_chain,
+                num_chains=n_chains,
+                seed=seed,
+                run_id=cell_seed,
+                cpu_cores_pinned=threads,
+            )
+        else:
+            from .baselines.blackjax_smc_adapter import run_blackjax_smc
+
+            r = run_blackjax_smc(
+                case_id=case_id,
+                logp=logp,
+                dim=dim,
+                reference_lp_grad=ref,
+                n_particles=n_draws,
+                seed=seed,
+                run_id=cell_seed,
+                cpu_cores_pinned=threads,
+            )
+        sub = r.submission
+        counts = sub.oracle_counts or {}
+        grad_evals = int(counts.get("log_density_gradient", 0))
+        density_evals = int(counts.get("log_density", 0))
+        evals = grad_evals + density_evals
+        out: dict[str, Any] = {
+            "status": sub.status,
+            "draws": r.draws_chains,
+            "log_weights": sub.log_weights,
+            "wall_seconds": sub.wall_seconds,
+            "jit_seconds": r.timing.jit_s,
+            "evals": evals,
+            "grad_evals": grad_evals,
+            "density_evals": density_evals,
+            "error": sub.error,
+        }
+        if evals > 0:
+            # Vectorized multi-chain JAX NUTS reports logical tree steps per chain, excluding
+            # masked SIMD padding steps executed while sibling vmap lanes finish deeper trees.
+            out["evals_source"] = (
+                "logical_sampler_steps"
+                if m in ("numpyro", "blackjax_nuts") and n_chains > 1
+                else "sampler_steps"
+            )
+        return out
+    raise ValueError(f"unknown isolated peer method {m!r}")
+
+
+def _run_peer_cell_cli(req_file: Path, out_dir: Path) -> int:
+    """Child entrypoint for `peer-cell`: execute request and write `result.json` (+ `.npy` arrays)."""
+    req = json.loads(req_file.read_text(encoding="utf-8"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        raw = _exec_inproc_peer_request(req)
+    except (ImportError, ModuleNotFoundError) as exc:
+        raw = _unavailable(exc)
+    except Exception as exc:
+        if type(exc).__name__.endswith("UnavailableError"):
+            raw = _unavailable(exc)
+        else:
+            raw = {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
+
+    draws = raw.pop("draws", None)
+    log_weights = raw.pop("log_weights", None)
+    if draws is not None:
+        np.save(out_dir / "draws.npy", np.asarray(draws, dtype=np.float64))
+    if log_weights is not None:
+        np.save(out_dir / "log_weights.npy", np.asarray(log_weights, dtype=np.float64))
+    (out_dir / "result.json").write_bytes(dump_run(raw))
+    return 0
+
+
+def _run_isolated_inproc_peer(
+    m: str,
+    cell: Cell,
+    cb: CellBudget,
+    stan_file: Path,
+    data_file: Path,
+    real_so: Path,
+    compile_s: float,
+    *,
+    cmd_override: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Run an in-process baseline in a child process group so parent OS timeout kills stalled native code."""
+    repo_root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{py_path}" if py_path else str(repo_root)
+    timeout_s = float(cb.peer_timeout_seconds)
+    use_timeout = timeout_s > 0.0 and math.isfinite(timeout_s)
+
+    with tempfile.TemporaryDirectory(prefix="apin_peer_") as tmp:
+        tmp_dir = Path(tmp)
+        req_file = tmp_dir / "request.json"
+        out_dir = tmp_dir / "out"
+        req_file.write_text(
+            json.dumps(
+                {
+                    "method": m,
+                    "case_id": cell.case_id,
+                    "cell_seed": int(cell.seed),
+                    "stan_file": str(Path(stan_file).resolve()),
+                    "data_file": str(Path(data_file).resolve()),
+                    "real_so": str(Path(real_so).resolve()),
+                    "n_draws": int(cb.n_draws),
+                    "n_chains": int(cb.n_chains),
+                    "threads": int(cb.threads),
+                    "draws_per_chain": int(cb.draws_per_chain),
+                    "warmup": int(cb.warmup),
+                    "seed": int(cb.seed),
+                    "peer_max_evals": int(cb.peer_max_evals),
+                }
+            ),
+            encoding="utf-8",
+        )
+        cmd = list(cmd_override) if cmd_override is not None else [
+            sys.executable,
+            "-m",
+            "apin_eval.colab_orchestrator",
+            "peer-cell",
+            str(req_file),
+            str(out_dir),
+        ]
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(repo_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s if use_timeout else None)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            wall_s = time.perf_counter() - t0
+            return {
+                "status": "timeout",
+                "draws": None,
+                "wall_seconds": wall_s,
+                "compile_seconds": compile_s,
+                "evals": 0,
+                "error": f"peer {m} timed out after {timeout_s:.1f}s",
+            }
+        elapsed_s = time.perf_counter() - t0
+        res_file = out_dir / "result.json"
+        if not res_file.is_file():
+            tail = ((stderr or "") + "\n" + (stdout or "")).strip()[-400:]
+            return {
+                "status": "crash",
+                "draws": None,
+                "wall_seconds": elapsed_s,
+                "compile_seconds": compile_s,
+                "evals": 0,
+                "error": f"peer subprocess exited with code {proc.returncode}: {tail}",
+            }
+        out: dict[str, Any] = json.loads(res_file.read_text(encoding="utf-8"))
+        out["draws"] = np.load(out_dir / "draws.npy") if (out_dir / "draws.npy").is_file() else None
+        if (out_dir / "log_weights.npy").is_file():
+            out["log_weights"] = np.load(out_dir / "log_weights.npy")
+        out["compile_seconds"] = compile_s
+        wall_s = float(out.get("wall_seconds") or 0.0)
+        if use_timeout and wall_s > timeout_s:
+            out["status"] = "timeout"
+            out["draws"] = None
+            out["error"] = f"wall_seconds {wall_s:.1f}s exceeded peer_timeout_seconds {timeout_s:.1f}s"
+        return out
 
 
 def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
@@ -615,27 +913,9 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
         )
         out["compile_seconds"] = compile_s
         return out
-    if m in ("nutpie", "walnutpie"):
-        from .baselines import nutpie_adapter, walnutpie_adapter
-
+    if m in ("nutpie", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
-        fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
-        r = fn(
-            case_id=cell.case_id,
-            stan_file=stan_file,
-            data_file=data_file,
-            real_so=real_so,
-            max_evals=cb.max_evals,
-            chains=cb.n_chains,
-            draws=cb.draws_per_chain,
-            tune=cb.warmup,
-            seed=cb.seed,
-            run_id=cell.seed,
-            cpu_cores_pinned=cb.threads,
-        )
-        sub = r.submission
-        evals = int(sum(r.oracle_counts.get(k, 0) for k in ("log_density", "log_density_gradient")))
-        return {"status": sub.status, "draws": r.draws_chains, "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": evals, "evals_source": "meter", "error": sub.error}
+        return _run_isolated_inproc_peer(m, cell, cb, stan_file, data_file, real_so, compile_s)
     if m in ("pathfinder", "cmdstan_pathfinder"):
         from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
 
@@ -650,6 +930,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             cpu_cores_pinned=cb.threads,
             prebuilt_binary=exe,
             timing_policy="warm",
+            timeout_seconds=cb.peer_timeout_seconds,
         )
         return {"status": sub.status, "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
     if m in ("cmdstan_diag_e", "cmdstan_dense_e"):
@@ -670,6 +951,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             cpu_cores_pinned=cb.threads,  # num_threads = total TBB pool shared by all chains, never * chains
             prebuilt_binary=exe,
             timing_policy="warm",  # wall = sampling only; the one-off build is compile_seconds
+            timeout_seconds=cb.peer_timeout_seconds,
         )
         draws = None
         if sub.draws is not None:
@@ -678,33 +960,18 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
                 draws = arr.reshape(cb.n_chains, arr.shape[0] // cb.n_chains, arr.shape[1])
             else:
                 draws = arr[None] if arr.ndim == 2 else arr
-        return {"status": sub.status, "draws": draws, "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
-    if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
-        _configure_jax_threads(cb.threads)
-        import bridgestan
-
-        from .baselines import _jax_lane
-
-        real_so, compile_s = _precompiled_real_so(stan_file)
-        data = json.loads(data_file.read_text())
-        model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
-        logp = _jax_lane.jax_bundle_logp(cell.case_id, data)
-        ref = _jax_lane.bridgestan_lp_grad(model)
-        dim = int(data["D"])
-        if m == "numpyro":
-            from .baselines.numpyro_adapter import run_numpyro_nuts
-
-            r = run_numpyro_nuts(case_id=cell.case_id, logp=logp, dim=dim, reference_lp_grad=ref, num_warmup=cb.warmup, num_samples=cb.draws_per_chain, num_chains=cb.n_chains, seed=cb.seed, run_id=cell.seed)
-        elif m == "blackjax_nuts":
-            from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
-
-            r = run_blackjax_nuts(case_id=cell.case_id, logp=logp, dim=dim, reference_lp_grad=ref, num_warmup=cb.warmup, num_samples=cb.draws_per_chain, num_chains=cb.n_chains, seed=cb.seed, run_id=cell.seed)
-        else:
-            from .baselines.blackjax_smc_adapter import run_blackjax_smc
-
-            r = run_blackjax_smc(case_id=cell.case_id, logp=logp, dim=dim, reference_lp_grad=ref, n_particles=cb.n_draws, seed=cb.seed, run_id=cell.seed)
-        sub = r.submission
-        return {"status": sub.status, "draws": r.draws_chains, "log_weights": sub.log_weights, "wall_seconds": sub.wall_seconds, "jit_seconds": r.timing.jit_s, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
+        evals = int((sub.oracle_counts or {}).get("log_density_gradient", 0))
+        return {
+            "status": sub.status,
+            "draws": draws,
+            "wall_seconds": sub.wall_seconds,
+            "compile_seconds": compile_s,
+            "evals": evals,
+            "grad_evals": evals,
+            "density_evals": 0,
+            "evals_source": "cmdstan_leapfrog_csv",
+            "error": sub.error,
+        }
     raise ValueError(f"unknown peer method {m!r}")
 
 
@@ -724,6 +991,10 @@ def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, 
         row["compile_seconds"] = round(float(raw["compile_seconds"]), 3)
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
+    if raw.get("grad_evals") is not None:
+        row["grad_evals"] = int(raw["grad_evals"])
+    if raw.get("density_evals") is not None:
+        row["density_evals"] = int(raw["density_evals"])
     if raw.get("diagnostics"):
         from .baselines.numenomics_adapter import compact_diagnostics
 
@@ -864,7 +1135,7 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
     if dupes:
         raise ValueError(f"duplicate cells across shards: {dupes[:5]}")
     missing = sorted(planned - set(seen))
-    tau = float(plan["budget"].get("max_seconds", 120.0))
+    tau = float(plan["budget"].get("max_seconds", DEFAULT_BUDGET["max_seconds"]))
     refs = RefereeCache(plan, n_null=20)  # Bias-ESS needs the reference halves only, not null thresholds
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
@@ -896,6 +1167,17 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
             "rmst_s": _rmst_for(avail, tau),
             "bias_ess": bias,
         }
+        sources = sorted({str(r["evals_source"]) for r in avail if r.get("evals_source")})
+        if len(sources) == 1:
+            per_cell[cid][m]["evals_source"] = sources[0]
+        elif len(sources) > 1:
+            per_cell[cid][m]["evals_source"] = "+".join(sources)
+        grad_vals = [int(r["grad_evals"]) for r in avail if int(r.get("grad_evals") or 0) > 0]
+        if grad_vals:
+            per_cell[cid][m]["median_grad_evals"] = float(np.median(grad_vals))
+        dens_vals = [int(r["density_evals"]) for r in avail if int(r.get("density_evals") or 0) > 0]
+        if dens_vals:
+            per_cell[cid][m]["median_density_evals"] = float(np.median(dens_vals))
         routing = routing_summary(avail)
         if routing:
             per_cell[cid][m]["routing"] = routing
@@ -922,7 +1204,7 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
         "plan_id": plan["plan_id"],
         "split": plan.get("split"),
         "hardware_profile": hardware_profile(int(plan["budget"].get("threads", DEFAULT_THREADS))),
-        "budget": {k: plan["budget"][k] for k in ("max_evaluations", "max_seconds", "n_chains", "threads") if k in plan["budget"]},
+        "budget": {k: plan["budget"][k] for k in _COLLECTED_BUDGET_KEYS if k in plan["budget"]},
         "n_draws": plan["n_draws"],
         "methods": plan["methods"],
         "case_ids": plan["case_ids"],
@@ -1108,7 +1390,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument("shard_file", type=Path)
     w.add_argument("--out", type=Path, required=True)
     w.add_argument("--work", type=Path, default=Path(tempfile.gettempdir()) / "apin-worker")
+    pc = sub.add_parser("peer-cell", help="internal: run one isolated in-process peer cell")
+    pc.add_argument("request_file", type=Path)
+    pc.add_argument("out_dir", type=Path)
     a = ap.parse_args(argv)
+    if a.cmd == "peer-cell":
+        return _run_peer_cell_cli(a.request_file, a.out_dir)
     if a.cmd == "worker":
         from harness.verify_policy import PolicyViolation, assert_env_scrubbed
 

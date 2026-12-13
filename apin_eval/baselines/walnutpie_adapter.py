@@ -237,7 +237,7 @@ def run_walnutpie_metered_stan(
     data_file: str | Path | None = None,
     meter_so: str | Path | None = None,
     real_so: str | Path | None = None,
-    max_evals: int = 1_000_000,
+    max_evals: int | None = 0,
     run_id: int = 0,
     method_id: str = "walnutpie_metered",
     chains: int = 4,

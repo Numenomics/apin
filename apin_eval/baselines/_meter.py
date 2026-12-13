@@ -240,7 +240,7 @@ def run_metered_stan_peer(
     stan_file: Path | str,
     data_file: Path | str | None,
     meter_so: Path | str | None = None,
-    max_evals: int = 1_000_000,
+    max_evals: int | None = 0,
     chains: int = 4,
     tune: int = 500,
     draws: int = 500,
@@ -249,17 +249,33 @@ def run_metered_stan_peer(
     real_so: Path | str | None = None,
     bridgestan_module: Any | None = None,
 ) -> MeteredSampleResult:
-    """Sample a Stan bundle with a nutpie-family peer whose model library is the meter."""
+    """Sample a Stan bundle with a nutpie-family peer whose model library is the meter.
+
+    `max_evals=0` (or `None`) enables passive count-only metering (unlimited evaluations);
+    any `max_evals > 0` enforces a hard evaluation cap in `libapin_meter.so`.
+    """
     import time
 
+    budget = 0 if max_evals is None else max(0, int(max_evals))
     meter = ApinMeter(meter_so)
     t0 = time.perf_counter()
     real = Path(real_so) if real_so is not None else compile_real_model(stan_file, bridgestan_module)
     code = Path(stan_file).read_text(encoding="utf-8")
     meter.reset_counts()
-    meter.set_budget(int(max_evals))
+    meter.set_budget(budget)
     if hasattr(peer, "walnuts_stan"):
-        return _run_walnuts_metered(peer, meter, real, read_data(data_file), t0, chains=chains, tune=tune, draws=draws, seed=seed, bridgestan_module=bridgestan_module)
+        return _run_walnuts_metered(
+            peer,
+            meter,
+            real,
+            read_data(data_file),
+            t0,
+            chains=chains,
+            tune=tune,
+            draws=draws,
+            seed=seed,
+            bridgestan_module=bridgestan_module,
+        )
     compiled = make_metered_compiled_model(peer, meter.path, real, read_data(data_file), code)
     compile_s = time.perf_counter() - t0
     t1 = time.perf_counter()
