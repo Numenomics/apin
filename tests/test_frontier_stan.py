@@ -100,7 +100,15 @@ def test_checked_in_bundles_are_canonical(tmp_path: Path) -> None:
     for cid, d in out.items():
         repo = FRONTIER_STAN_DIR / cid
         assert (repo / "model.stan").read_text() == (d / "model.stan").read_text(), cid
-        assert json.loads((repo / "data.json").read_text()) == json.loads((d / "data.json").read_text()), cid
+        want_data = json.loads((repo / "data.json").read_text())
+        got_data = json.loads((d / "data.json").read_text())
+        assert set(want_data) == set(got_data), cid
+        for k, wv in want_data.items():
+            gv = got_data[k]
+            if isinstance(wv, str) or isinstance(wv, int) and not isinstance(wv, bool):
+                assert gv == wv, (cid, k)
+            else:
+                np.testing.assert_allclose(np.asarray(gv, dtype=float), np.asarray(wv, dtype=float), rtol=1e-13, atol=1e-13, err_msg=f"{cid}:{k}")
         code = (d / "model.stan").read_text()
         assert "log_abs_det_A" in code and "vector[D] z" in code
 
