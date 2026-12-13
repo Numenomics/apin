@@ -3,7 +3,8 @@
  "splits": [
   "dev",
   "val",
-  "holdout"
+  "holdout",
+  "applied"
  ],
  "grades": {
   "A": "exact analytic truth",
@@ -361,6 +362,123 @@
    "split": "dev",
    "reference_grade": "A",
    "grade_note": "closed-form mixture truth",
+   "bench": "public"
+  },
+  {
+   "target_id": "val_rotated_multidriver_funnel_16d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_multidriver_funnel",
+   "split": "val",
+   "reference_grade": "A",
+   "grade_note": "closed-form two-driver rotated funnel truth (exact sampler)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "val_twisted_banana_12d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_rosenbrock_banana",
+   "split": "val",
+   "reference_grade": "A",
+   "grade_note": "closed-form rotated Rosenbrock banana truth (exact sampler)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "val_logistic_tail_bimodal_8d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_logistic_mixture",
+   "split": "val",
+   "reference_grade": "A",
+   "grade_note": "closed-form product-logistic mixture truth (exact sampler)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "holdout_crossed_hierarchy_20d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_crossed_scale_hierarchy",
+   "split": "holdout",
+   "reference_grade": "A",
+   "grade_note": "closed-form 3-driver crossed scale hierarchy truth (exact sampler)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "holdout_skew_anisotropic_64d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_azzalini_skew_normal",
+   "split": "holdout",
+   "reference_grade": "A",
+   "grade_note": "closed-form Azzalini skew-normal truth, cond 1e4 (exact Henze sampler)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "holdout_laplace_multimodal_10d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_logit_beta_mixture",
+   "split": "holdout",
+   "reference_grade": "A",
+   "grade_note": "closed-form logit-Beta mixture truth; C-infinity Laplace-like tails (exact sampler)",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "friends_few_group_j4",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_few_group_j4",
+   "split": "applied",
+   "reference_grade": "A",
+   "grade_note": "exact 1D quadrature over log_tau + closed-form Gaussian conditionals",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_ordinal_j5_k4",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_ordinal_j5_k4",
+   "split": "applied",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool at models/reference/friends/friends_ordinal_j5_k4.npz",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_hmetad_sdt",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_hmetad_sdt",
+   "split": "applied",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool at models/reference/friends/friends_hmetad_sdt.npz",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_gp_lengthscale_funnel",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_gp_lengthscale_funnel",
+   "split": "applied",
+   "reference_grade": "A",
+   "grade_note": "exact 3D collapsed quadrature (36x40x36) + closed-form 24D GP conditional",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_bnn_xor_moons",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_bnn_xor_moons",
+   "split": "applied",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool in B_6-invariant 40D predictive space",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_breast_cancer_bnn",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_breast_cancer_bnn",
+   "split": "applied",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool in B_8-invariant 40D predictive space",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_digits_bnn",
+   "source": "apin_eval/friends_targets.py",
+   "family_key": "friends_digits_bnn",
+   "split": "applied",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool in B_8-invariant 40D predictive space",
    "bench": "public"
   }
  ]

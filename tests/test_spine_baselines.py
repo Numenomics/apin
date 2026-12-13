@@ -69,8 +69,20 @@ def test_parity_gate_passes_identical_and_blocks_perturbed(tmp_path) -> None:
     assert not bad.passed and bad.to_json()["passed"] is False
 
 
+def test_meter_exports_the_23_symbol_bridgestan_abi() -> None:
+    import re
+
+    src = (_meter.ROOT / "crates" / "apin-meter" / "src" / "lib.rs").read_text(encoding="utf-8")
+    syms = set(re.findall(r"pub (?:static|(?:unsafe )?extern \"C\" fn) (bs_\w+)", src))
+    abi = syms - {"bs_log_density_hvp"}  # legacy alias of bs_log_density_hessian_vector_product
+    assert len(abi) == 23 and {"bs_set_print_callback", "bs_param_initialize", "bs_major_version"} <= abi
+    assert "23-symbol" in (_meter.__doc__ or "")
+
+
 def test_jax_bundle_logp_numpy_backend_matches_mirror(tmp_path) -> None:
-    for cid in ("exact_bimodal_2d", "exact_funnel_10d", "student_t_mix_10d"):
+    from apin_eval.frontier_stan import FRONTIER_STAN_CASE_IDS
+
+    for cid in FRONTIER_STAN_CASE_IDS:
         rec = materialize_salted_frontier_bundle(cid, "jax-lane-test-salt-0001", 2, tmp_path / cid)
         data = json.loads((rec.out_dir / "data.json").read_text())
         f = _jax_lane.jax_bundle_logp(cid, data, np)

@@ -21,7 +21,7 @@ def trajectory(folder, data, seed, scalar):
     # Both arms use the trusted native launcher and the sanitized environment.
     # A parent process variable would be discarded when the broker starts.
     top = ROOT.parent
-    binary = top / "target/cascade/release" / DESIGN["candidate"]
+    binary = top / "target/cascade/release/numenomics-worker"
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "data.json"
         path.write_text(json.dumps(data))
@@ -36,6 +36,9 @@ def trajectory(folder, data, seed, scalar):
                 str(binary),
                 "{fd}",
                 "{dim}",
+                "--arm",
+                DESIGN["candidate"],
+                *(("--scalar-gradients",) if scalar else ()),
             ],
             so_path=folder / "posterior_model.so",
             data_path=path,
@@ -44,7 +47,7 @@ def trajectory(folder, data, seed, scalar):
             max_seconds=max(DESIGN["deadlines"]),
             seed=seed,
             require_confinement=False,
-            env=sanitized_worker_env(extra={"CASCADE_SCALAR": "1"} if scalar else {}),
+            env=sanitized_worker_env(),
         )
     return out.draws, {
         "status": out.status,

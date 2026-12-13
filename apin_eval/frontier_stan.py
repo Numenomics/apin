@@ -1,4 +1,12 @@
-"""Stan bundles (`model.stan` + `data.json`) for the six canonical analytic Frontier targets.
+"""Stan bundles (`model.stan` + `data.json`) for the analytic Frontier targets of every split.
+
+Three disjoint Grade-A splits (`apin_eval/split_registry.json` keeps their families apart):
+
+- `dev` (`FRONTIER_DEV_CASE_IDS`): the six canonical Frontier cases; checked in under
+  `models/frontier/` and the only split the Generalist board (`panels.FRONTIER_CASE_IDS`) uses.
+- `val` (`FRONTIER_VAL_CASE_IDS`) and `holdout` (`FRONTIER_HOLDOUT_CASE_IDS`): three cases each,
+  never checked in. Their bundles are generated (salted) at run time from closed-form targets in
+  `apin_eval.panels`; their constants come from each target's `export_data()`.
 
 Each bundle samples `z` in a reparameterized space. The target density lives on
 `u = A * z + b` and the Jacobian enters as data:
@@ -32,7 +40,7 @@ from scipy.special import gammaln, logsumexp
 ROOT = Path(__file__).resolve().parent.parent
 FRONTIER_STAN_DIR = ROOT / "models" / "frontier"
 FRONTIER_PANEL_SEED = 3200
-FRONTIER_STAN_CASE_IDS: tuple[str, ...] = (
+FRONTIER_DEV_CASE_IDS: tuple[str, ...] = (
     "exact_bimodal_2d",
     "exact_multimodal_4d",
     "exact_student_t_4d",
@@ -40,6 +48,37 @@ FRONTIER_STAN_CASE_IDS: tuple[str, ...] = (
     "ill_cond_gaussian_100d",
     "student_t_mix_10d",
 )
+FRONTIER_VAL_CASE_IDS: tuple[str, ...] = (
+    "val_rotated_multidriver_funnel_16d",
+    "val_twisted_banana_12d",
+    "val_logistic_tail_bimodal_8d",
+)
+FRONTIER_HOLDOUT_CASE_IDS: tuple[str, ...] = (
+    "holdout_crossed_hierarchy_20d",
+    "holdout_skew_anisotropic_64d",
+    "holdout_laplace_multimodal_10d",
+)
+FRONTIER_BY_SPLIT: dict[str, tuple[str, ...]] = {
+    "dev": FRONTIER_DEV_CASE_IDS,
+    "val": FRONTIER_VAL_CASE_IDS,
+    "holdout": FRONTIER_HOLDOUT_CASE_IDS,
+}
+FRONTIER_STAN_CASE_IDS: tuple[str, ...] = FRONTIER_DEV_CASE_IDS + FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS
+_SPLIT_OF: dict[str, str] = {c: s for s, ids in FRONTIER_BY_SPLIT.items() for c in ids}
+
+
+def split_of_case(case_id: str) -> str:
+    """`dev`, `val` or `holdout` for a Frontier Stan case."""
+    try:
+        return _SPLIT_OF[case_id]
+    except KeyError:
+        raise ValueError(f"unknown Frontier case {case_id!r}; expected one of {FRONTIER_STAN_CASE_IDS}") from None
+
+
+def cases_for_split(split: str) -> tuple[str, ...]:
+    if split not in FRONTIER_BY_SPLIT:
+        raise ValueError(f"unknown split {split!r}; expected one of {tuple(FRONTIER_BY_SPLIT)}")
+    return FRONTIER_BY_SPLIT[split]
 
 _HEADER = """  int<lower=1> D;
   matrix[D, D] A;
@@ -124,6 +163,131 @@ _T_MIX = (
 """
 )
 
+_MULTIDRIVER = (
+    "// Two rotated funnels on u = A * z + b; w = Q' u: w[1], w[2] drivers, w[3:9] | w[1], w[10:16] | w[2].\n"
+    "data {\n" + _HEADER + """  real<lower=0> sigma_t;
+  matrix[D, D] Qval;
+}
+""" + _PARAMS + """model {
+  vector[D] u = A * z + b;
+  vector[D] w = Qval' * u;
+  target += normal_lpdf(w[1] | 0, sigma_t) + normal_lpdf(w[2] | 0, sigma_t)
+            + normal_lpdf(w[3:9] | 0, exp(0.5 * w[1])) + normal_lpdf(w[10:16] | 0, exp(0.5 * w[2]))
+            + log_abs_det_A;
+}
+"""
+)
+
+_BANANA = (
+    "// Rotated Rosenbrock/Haario banana on u = A * z + b; w = Q' u (banana_b is the twist, b the affine shift).\n"
+    "data {\n" + _HEADER + """  real<lower=0> s1;
+  real<lower=0> s2;
+  real banana_b;
+  vector[D - 2] s_rest;
+  matrix[D, D] Qval;
+}
+""" + _PARAMS + """model {
+  vector[D] u = A * z + b;
+  vector[D] w = Qval' * u;
+  target += normal_lpdf(w[1] | 0, s1) + normal_lpdf(w[2] | banana_b * (square(w[1]) - square(s1)), s2)
+            + normal_lpdf(w[3:D] | 0, s_rest) + log_abs_det_A;
+}
+"""
+)
+
+_LOGISTIC_MIX = (
+    "// Product-logistic mixture on u = A * z + b; w = Q' u.\n"
+    "data {\n" + _HEADER + """  int<lower=1> K;
+  matrix[K, D] mu;
+  vector[K] log_w;
+  vector<lower=0>[D] s;
+  vector[D] log_s;
+  matrix[D, D] Qval;
+}
+""" + _PARAMS + """model {
+  vector[D] u = A * z + b;
+  vector[D] w = Qval' * u;
+  vector[K] lps;
+  for (k in 1:K) {
+    vector[D] t = (w - mu[k]') ./ s;
+    lps[k] = log_w[k] - sum(log_s) + sum(-t - 2 * log1p_exp(-t));
+  }
+  target += log_sum_exp(lps) + log_abs_det_A;
+}
+"""
+)
+
+_CROSSED = (
+    "// Crossed scale hierarchy on u = A * z + b; w = Q' u: drivers v = w[1:NV], effects w[NV+1:D] ~ N(0, exp(Lambda v)).\n"
+    "data {\n" + _HEADER + """  int<lower=1> NV;
+  int<lower=1> NE;
+  vector<lower=0>[NV] sigma_v;
+  matrix[NE, NV] Lambda;
+  matrix[D, D] Qval;
+}
+""" + _PARAMS + """model {
+  vector[D] u = A * z + b;
+  vector[D] w = Qval' * u;
+  vector[NV] v = w[1:NV];
+  vector[NE] eta = Lambda * v;
+  target += normal_lpdf(v | 0, sigma_v) + normal_lpdf(w[(NV + 1):D] | 0, exp(0.5 * eta)) + log_abs_det_A;
+}
+"""
+)
+
+# `log Phi(x)` with an exact autodiff gradient: `std_normal_lcdf`'s hand-coded derivative is a
+# rational approximation (~1e-5 relative), which fails the 1e-7 JAX parity gate. Below x = -30 an
+# 8th-order asymptotic series keeps the value finite (truncation error ~1e-12 at the switch).
+LOG_PHI_SWITCH = -30.0
+_SKEW = (
+    "// Azzalini skew-normal on u = A * z + b: 2 phi(y) Phi(alpha' y) / |L|, y = Linv * u.\n"
+    """functions {
+  real log_Phi_exact(real x) {
+    if (x > -30) {
+      return log(Phi(x));
+    }
+    real x2 = square(x);
+    return -0.5 * x2 - log(-x) - 0.5 * log(2 * pi())
+           + log1p(-1 / x2 + 3 / square(x2) - 15 / (x2 * square(x2)) + 105 / square(square(x2)));
+  }
+}
+"""
+    "data {\n" + _HEADER + """  vector[D] alpha;
+  matrix[D, D] Linv;
+  real logdet_L;
+}
+""" + _PARAMS + """model {
+  vector[D] u = A * z + b;
+  vector[D] y = Linv * u;
+  target += log2() + std_normal_lpdf(y) - logdet_L + log_Phi_exact(dot_product(alpha, y)) + log_abs_det_A;
+}
+"""
+)
+
+_BETA_LOGIT_MIX = (
+    "// Logit-Beta (generalized logistic) product mixture on u = A * z + b; w = Q' u. C-infinity, no cusp.\n"
+    "data {\n" + _HEADER + """  int<lower=1> K;
+  matrix[K, D] mu;
+  vector[K] log_w;
+  vector<lower=0>[D] s;
+  vector<lower=0>[D] p_shape;
+  vector<lower=0>[D] q_shape;
+  vector[D] const_j;
+  matrix[D, D] Qval;
+}
+""" + _PARAMS + """model {
+  vector[D] u = A * z + b;
+  vector[D] w = Qval' * u;
+  vector[K] lps;
+  for (k in 1:K) {
+    vector[D] t = (w - mu[k]') ./ s;
+    lps[k] = log_w[k] + sum(const_j - p_shape .* log1p_exp(-t) - q_shape .* log1p_exp(t));
+  }
+  target += log_sum_exp(lps) + log_abs_det_A;
+}
+"""
+)
+
 STAN_PROGRAMS: dict[str, str] = {
     "exact_bimodal_2d": _GAUSS_MIX,
     "exact_multimodal_4d": _GAUSS_MIX,
@@ -131,13 +295,30 @@ STAN_PROGRAMS: dict[str, str] = {
     "exact_funnel_10d": _FUNNEL,
     "ill_cond_gaussian_100d": _GAUSS,
     "student_t_mix_10d": _T_MIX,
+    "val_rotated_multidriver_funnel_16d": _MULTIDRIVER,
+    "val_twisted_banana_12d": _BANANA,
+    "val_logistic_tail_bimodal_8d": _LOGISTIC_MIX,
+    "holdout_crossed_hierarchy_20d": _CROSSED,
+    "holdout_skew_anisotropic_64d": _SKEW,
+    "holdout_laplace_multimodal_10d": _BETA_LOGIT_MIX,
 }
+STAN_SOURCES = STAN_PROGRAMS
 
 
 def _canonical_target(case_id: str, panel_seed: int = FRONTIER_PANEL_SEED) -> Any:
     """The analytic target object exactly as the canonical Frontier panel constructs it."""
     from .manifests import IllConditionedGaussian100DTarget, StudentTMixture10DTarget
-    from .panels import ExactFunnel10DTarget, ExactHeavyTailStudentT, ExactMultimodal4DTarget
+    from .panels import (
+        BetaLogitMultimodal10DTarget,
+        CrossedHierarchy20DTarget,
+        ExactFunnel10DTarget,
+        ExactHeavyTailStudentT,
+        ExactMultimodal4DTarget,
+        LogisticBimodal8DTarget,
+        RotatedBanana12DTarget,
+        RotatedMultiDriverFunnel16DTarget,
+        SkewNormal64DTarget,
+    )
     from .slice0 import ExactBimodalTarget
 
     if case_id == "exact_bimodal_2d":
@@ -152,6 +333,16 @@ def _canonical_target(case_id: str, panel_seed: int = FRONTIER_PANEL_SEED) -> An
         return IllConditionedGaussian100DTarget(dim=100, cond_number=1e4, seed=panel_seed + 40)
     if case_id == "student_t_mix_10d":
         return StudentTMixture10DTarget(dim=10, nu=3.0)
+    split_targets = {
+        "val_rotated_multidriver_funnel_16d": RotatedMultiDriverFunnel16DTarget,
+        "val_twisted_banana_12d": RotatedBanana12DTarget,
+        "val_logistic_tail_bimodal_8d": LogisticBimodal8DTarget,
+        "holdout_crossed_hierarchy_20d": CrossedHierarchy20DTarget,
+        "holdout_skew_anisotropic_64d": SkewNormal64DTarget,
+        "holdout_laplace_multimodal_10d": BetaLogitMultimodal10DTarget,
+    }
+    if case_id in split_targets:
+        return split_targets[case_id]()
     raise ValueError(f"unknown Frontier case {case_id!r}; expected one of {FRONTIER_STAN_CASE_IDS}")
 
 
@@ -177,6 +368,8 @@ def target_data(case_id: str, target: Any | None = None) -> dict[str, Any]:
             "nu": float(t.nu),
             "Sigma": ((t.scale**2) * np.eye(d)).tolist(),
         }
+    if case_id in FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS:
+        return dict(t.export_data())  # single source of truth: panel == Stan == JAX constants
     raise ValueError(f"unknown Frontier case {case_id!r}")
 
 
@@ -197,11 +390,14 @@ def _write_bundle(out_dir: Path, case_id: str, data: dict[str, Any]) -> Path:
     return out_dir
 
 
-def materialize_frontier_bundles(out_root: Path | str = FRONTIER_STAN_DIR) -> dict[str, Path]:
-    """Write canonical (`A = I`, `b = 0`) bundles for all six cases under `out_root/<case_id>/`."""
+def materialize_frontier_bundles(out_root: Path | str = FRONTIER_STAN_DIR, *, split: str | None = "dev") -> dict[str, Path]:
+    """Write canonical (`A = I`, `b = 0`) bundles for one split (`None`: all) under `out_root/<case_id>/`.
+
+    The default stays `dev`: only the six dev bundles are checked in under `models/frontier/`.
+    """
     root = Path(out_root)
     out: dict[str, Path] = {}
-    for cid in FRONTIER_STAN_CASE_IDS:
+    for cid in FRONTIER_STAN_CASE_IDS if split is None else cases_for_split(split):
         t = _canonical_target(cid)
         d = int(t.dim)
         out[cid] = _write_bundle(root / cid, cid, bundle_data(cid, np.eye(d), np.zeros(d), 0.0, target=t))
@@ -285,6 +481,69 @@ def _mvt_logpdf(u: np.ndarray, nu: float, mu: np.ndarray, sigma: np.ndarray) -> 
     )
 
 
+def _softplus(t: np.ndarray) -> np.ndarray:
+    return np.maximum(t, 0.0) + np.log1p(np.exp(-np.abs(t)))
+
+
+def log_phi_piecewise(x: np.ndarray) -> np.ndarray:
+    """NumPy twin of the Stan `log_Phi_exact` function in the skew-normal bundle."""
+    from scipy.special import ndtr
+
+    x = np.asarray(x, dtype=np.float64)
+    big = x > LOG_PHI_SWITCH
+    xb = np.where(big, x, 0.0)
+    xs = np.where(big, LOG_PHI_SWITCH - 1.0, x)
+    x2 = xs * xs
+    tail = -0.5 * x2 - np.log(-xs) - 0.5 * math.log(2.0 * math.pi) + np.log1p(-1 / x2 + 3 / x2**2 - 15 / x2**3 + 105 / x2**4)
+    with np.errstate(divide="ignore"):
+        return np.where(big, np.log(ndtr(xb)), tail)
+
+
+def _lp_u_split(case_id: str, data: dict[str, Any], u: np.ndarray) -> np.ndarray:
+    """NumPy mirror of the val / holdout Stan programs (row-form `w = u Q`)."""
+    half_log_2pi = 0.5 * math.log(2.0 * math.pi)
+    d = u.shape[1]
+    if case_id == "holdout_skew_anisotropic_64d":
+        y = u @ np.asarray(data["Linv"]).T
+        return math.log(2.0) - d * half_log_2pi - 0.5 * np.sum(y * y, axis=1) - float(data["logdet_L"]) + log_phi_piecewise(y @ np.asarray(data["alpha"]))
+    w = u @ np.asarray(data["Qval"])
+    if case_id == "val_rotated_multidriver_funnel_16d":
+        st = float(data["sigma_t"])
+        lp = np.zeros(len(w))
+        for k, (lo, hi) in enumerate(((2, 9), (9, 16))):
+            t = w[:, k]
+            lp += -0.5 * (t / st) ** 2 - math.log(st) - half_log_2pi
+            lp += -(hi - lo) * (half_log_2pi + 0.5 * t) - 0.5 * np.exp(-t) * np.sum(w[:, lo:hi] ** 2, axis=1)
+        return lp
+    if case_id == "val_twisted_banana_12d":
+        s1, s2, bb = float(data["s1"]), float(data["s2"]), float(data["banana_b"])
+        sr = np.asarray(data["s_rest"])
+        r = w[:, 1] - bb * (w[:, 0] ** 2 - s1**2)
+        return (
+            -math.log(s1) - math.log(s2) - float(np.sum(np.log(sr))) - d * half_log_2pi
+            - 0.5 * (w[:, 0] / s1) ** 2 - 0.5 * (r / s2) ** 2 - 0.5 * np.sum((w[:, 2:] / sr) ** 2, axis=1)
+        )
+    if case_id == "val_logistic_tail_bimodal_8d":
+        t = (w[:, None, :] - np.asarray(data["mu"])[None]) / np.asarray(data["s"])[None, None, :]
+        lps = np.asarray(data["log_w"])[None, :] - float(np.sum(data["log_s"])) + np.sum(-t - 2.0 * _softplus(-t), axis=2)
+        return logsumexp(lps, axis=1)
+    if case_id == "holdout_crossed_hierarchy_20d":
+        nv = int(data["NV"])
+        sv = np.asarray(data["sigma_v"])
+        v, eff = w[:, :nv], w[:, nv:]
+        eta = v @ np.asarray(data["Lambda"]).T
+        return (
+            -float(np.sum(np.log(sv))) - d * half_log_2pi - 0.5 * np.sum((v / sv) ** 2, axis=1)
+            - 0.5 * np.sum(eta, axis=1) - 0.5 * np.sum(np.exp(-eta) * eff**2, axis=1)
+        )
+    if case_id == "holdout_laplace_multimodal_10d":
+        t = (w[:, None, :] - np.asarray(data["mu"])[None]) / np.asarray(data["s"])[None, None, :]
+        p, q = np.asarray(data["p_shape"]), np.asarray(data["q_shape"])
+        lps = np.asarray(data["log_w"])[None, :] + np.sum(np.asarray(data["const_j"]) - p * _softplus(-t) - q * _softplus(t), axis=2)
+        return logsumexp(lps, axis=1)
+    raise ValueError(f"unknown Frontier case {case_id!r}")
+
+
 def _lp_u(case_id: str, data: dict[str, Any], u: np.ndarray) -> np.ndarray:
     if case_id in ("exact_bimodal_2d", "exact_multimodal_4d"):
         mu, lw, sig = np.asarray(data["mu"]), np.asarray(data["log_w"]), np.asarray(data["Sigma"])
@@ -306,6 +565,8 @@ def _lp_u(case_id: str, data: dict[str, Any], u: np.ndarray) -> np.ndarray:
         mu, lw, sig = np.asarray(data["mu"]), np.asarray(data["log_w"]), np.asarray(data["Sigma"])
         nu = float(data["nu"])
         return logsumexp(np.column_stack([lw[k] + _mvt_logpdf(u, nu, mu[k], sig) for k in range(int(data["K"]))]), axis=1)
+    if case_id in _SPLIT_OF:
+        return _lp_u_split(case_id, data, u)
     raise ValueError(f"unknown Frontier case {case_id!r}")
 
 
@@ -322,18 +583,26 @@ def bundle_log_density_fn(case_id: str, data: dict[str, Any]) -> Callable[[np.nd
 
 
 __all__ = [
+    "FRONTIER_BY_SPLIT",
+    "FRONTIER_DEV_CASE_IDS",
+    "FRONTIER_HOLDOUT_CASE_IDS",
     "FRONTIER_PANEL_SEED",
     "FRONTIER_STAN_CASE_IDS",
     "FRONTIER_STAN_DIR",
+    "FRONTIER_VAL_CASE_IDS",
     "STAN_PROGRAMS",
+    "STAN_SOURCES",
     "SaltedBundleReceipt",
     "bundle_data",
     "bundle_log_density",
     "bundle_log_density_fn",
+    "cases_for_split",
     "load_bundle",
+    "log_phi_piecewise",
     "materialize_frontier_bundles",
     "materialize_salted_frontier_bundle",
     "salt_id",
     "salted_affine",
+    "split_of_case",
     "target_data",
 ]

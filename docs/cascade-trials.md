@@ -11,7 +11,7 @@ uv run --frozen apin doctor
 uv run --frozen python -m contenders_cascade.trial runs/coordinates.json --reps 3
 ```
 
-The runner builds all three workers from the [optional Cargo workspace](../contenders_cascade/frontier/Cargo.toml). Its lockfile pins the dependencies used in this experiment. Each executable sees only a dimension, seed, budget and brokered oracle in transformed coordinates. The runner uses APIN’s public Generalist transforms and seeds, rotates execution order and pins workers to one CPU. It records both Git revisions, binary hashes, execution order, per-run errors, Standard passes and open scores. The file is written only after scoring. Choose a new output path on each run.
+The runner builds the single `numenomics-worker` binary from the pinned `numenomics` engine checkout (`cargo build --locked --release -p numenomics-engine --bin numenomics-worker`). It runs each arm as `numenomics-worker --arm <arm>` through the same brokered oracle contract (dimension, seed, budget, transformed coordinates only). The runner uses APIN’s public Generalist transforms and seeds, rotates execution order and pins workers to one CPU. It records both Git revisions, binary hashes, execution order, per-run errors, Standard passes and open scores. The file is written only after scoring. Choose a new output path on each run.
 
 | Worker | What it measures |
 | --- | --- |
@@ -34,7 +34,7 @@ Only the identity and quadratic pair isolates the method change. Both provide ex
 
 ```bash
 uv run --frozen python -m pytest -q tests/test_cascade_trial.py tests/test_frontier_eval.py
-cargo test --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --lib
+cargo test --locked --release -p numenomics-engine --bin numenomics-worker --manifest-path ../numenomics/Cargo.toml
 ```
 
 ## Compare transport on the public panel

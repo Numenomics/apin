@@ -970,8 +970,60 @@ def funnel_neck_indicators(v_thresholds: Sequence[float] = (-4.5, -3.0, -1.5)) -
     return _f, tuple(f"funnel_neck_v_lt_{c:g}" for c in thr)
 
 
+def _indicator_fn(cols: Callable[[np.ndarray], Sequence[np.ndarray]]) -> DomainIndicators:
+    def _f(x: np.ndarray) -> np.ndarray:
+        return np.column_stack(cols(np.atleast_2d(np.asarray(x, dtype=np.float64)))).astype(np.float64)
+
+    return _f
+
+
+def split_target_domain_spec(target: Any) -> tuple[ComponentLogJoint | None, DomainIndicators | None, tuple[str, ...]] | None:
+    """Responsibilities / geometry indicators of the val and holdout targets (`None`: not one of them).
+
+    Indicators are defined in each target's own latent coordinates (`target.latent`, `target.whiten`)
+    and thresholds are set so every indicator holds 5-70% of the exact mass.
+    """
+    name = type(target).__name__
+    if name in ("LogisticBimodal8DTarget", "BetaLogitMultimodal10DTarget"):
+        return (lambda x: target.component_log_joint(target.latent(x))), None, ()
+    if name == "RotatedMultiDriverFunnel16DTarget":
+
+        def mdf(x: np.ndarray) -> list[np.ndarray]:
+            w = target.latent(x)
+            return [w[:, 0] < -2.5, w[:, 1] < -2.5, (w[:, 0] < -1.0) & (w[:, 1] < -1.0), w[:, 0] > 2.5, w[:, 1] > 2.5]
+
+        return None, _indicator_fn(mdf), ("neck1_t1_lt_-2.5", "neck2_t2_lt_-2.5", "both_necks_t_lt_-1", "mouth1_t1_gt_2.5", "mouth2_t2_gt_2.5")
+    if name == "RotatedBanana12DTarget":
+
+        def ban(x: np.ndarray) -> list[np.ndarray]:
+            w = target.latent(x)
+            return [np.abs(target.ridge_residual(w)) < 0.5, w[:, 0] < -2.0, w[:, 0] > 2.0, w[:, 1] > 1.5]
+
+        return None, _indicator_fn(ban), ("banana_ridge_abs_r_lt_0.5", "banana_left_w1_lt_-2", "banana_right_w1_gt_2", "banana_arms_w2_gt_1.5")
+    if name == "CrossedHierarchy20DTarget":
+
+        def crossed(x: np.ndarray) -> list[np.ndarray]:
+            w = target.latent(x)
+            eta = w[:, : target.n_drivers] @ target.loadings.T
+            return [w[:, 0] < -1.5, w[:, 1] < -1.5, w[:, 2] < -1.5, np.mean(eta, axis=1) < -0.5, np.min(eta, axis=1) < -2.0]
+
+        return None, _indicator_fn(crossed), ("driver0_lt_-1.5", "driver1_lt_-1.5", "driver2_lt_-1.5", "eta_mean_lt_-0.5", "eta_min_lt_-2")
+    if name == "SkewNormal64DTarget":
+
+        def skew(x: np.ndarray) -> list[np.ndarray]:
+            y = target.whiten(x)
+            ap = y @ target.alpha
+            return [ap < 0.0, ap > 2.0, np.sum(y * y, axis=1) > 80.0]
+
+        return None, _indicator_fn(skew), ("skew_alpha_y_lt_0", "skew_alpha_y_gt_2", "skew_radius2_gt_80")
+    return None
+
+
 def target_domain_spec(target: Any) -> tuple[ComponentLogJoint | None, DomainIndicators | None, tuple[str, ...]]:
     """Mixture responsibilities and geometry indicators for the built-in analytic targets."""
+    split_spec = split_target_domain_spec(target)
+    if split_spec is not None:
+        return split_spec
     name = type(target).__name__
     if name == "ExactBimodalTarget":
         return gaussian_mixture_log_joint(target.centers, np.log([0.5, 0.5]), target.cov), None, ()
@@ -1080,5 +1132,6 @@ __all__ = [
     "rung_ladder",
     "split_reference_bias_ess",
     "student_t_mixture_log_joint",
+    "split_target_domain_spec",
     "target_domain_spec",
 ]

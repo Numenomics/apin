@@ -166,6 +166,7 @@ def inputs(base):
 
 
 def artifacts(base):
+    worker = TOP / "target/cascade/release/numenomics-worker"
     files = [
         Path(__file__),
         ROOT / "peers.py",
@@ -173,7 +174,7 @@ def artifacts(base):
         ROOT / "tails/study.py",
         TOP / "harness/reference.py",
         TOP / "target/release/apin-broker",
-        *(TOP / "target/cascade/release" / m for m in SCATTER.rust),
+        worker,
     ]
     for name, data in inputs(base):
         files.extend(
@@ -186,7 +187,11 @@ def artifacts(base):
                 ),
             ]
         )
-    return {str(p): sha(p) for p in files}
+    result = {str(p): sha(p) for p in files}
+    worker_sha = sha(worker)
+    for m in SCATTER.rust:
+        result[f"target/cascade/release/{m}"] = worker_sha
+    return result
 
 
 def summarize(rows):

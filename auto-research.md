@@ -45,6 +45,17 @@ uv run apin submit my_sampler.rs \
   --delta "What changed over parent and why"
 ```
 
+Paired Latin-square benching, donated-compute shards, and air-gapped remote Colab verification (RefereeV2 split-reference Bias-ESS, `apin_eval/referee_v2.py`):
+
+```bash
+uv run apin bench my_sampler.py --vs nutpie --vs pathfinder
+uv run apin verify-remote my_sampler.py --colab --session apin-verify   # community tier, or --crown-only for official crown
+uv run apin plan --split dev --methods submission:my_sampler.py,nutpie --shards 4 --out plan.json
+uv run apin shard plan.json --out-dir shards/
+uv run apin donate-compute --plan plan.json --shard 0 --session <colab-session> --out shard_000.json
+uv run apin collect plan.json shard_000.json --out run.json
+```
+
 ## Research Guidance
 
 - **Try distinct algorithmic families** instead of hyperparameter-grinding one sampler: tempered SMC, normalizing-flow / spline / piecewise warps, MAMS / microcanonical Langevin, PDMPs (Zig-Zag / BPS), nested sampling, Pathfinder + importance resampling, affine-invariant ensemble methods.

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,40 @@ ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "data" / "colab_runs"
 DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
 RELEASE_ID = "v3-arena-v1"
-SNAPSHOT_DATE = "2026-12-06T14:50:00Z"
+SNAPSHOT_DATE = "2026-12-13T06:00:00Z"
+MAX_BASELINE_BYTES = 500_000
+
+CPU_BASELINE_METHODS = {
+    "nutpie",
+    "walnutpie",
+    "cmdstan_diag_e",
+    "cmdstan_dense_e",
+    "pathfinder",
+    "numpyro",
+    "blackjax_nuts",
+    "blackjax_smc",
+}
+CASE_TO_SUITE = {
+    "exact_bimodal_2d": "frontier_bimodal_2d",
+    "exact_multimodal_4d": "frontier_multimodal_4d",
+    "exact_student_t_4d": "frontier_student_t_4d",
+    "exact_funnel_10d": "frontier_funnel_10d",
+    "ill_cond_gaussian_100d": "frontier_ill_cond_100d",
+    "student_t_mix_10d": "frontier_student_t_mix_10d",
+}
+RUNG_ORDER = {"none": 0, "Exploratory": 1, "Intermediate": 2, "Standard": 3, "Precision": 4}
+SOTA_BAKEOFF_SPECS: tuple[tuple[str, str], ...] = (
+    ("sota_bakeoff_cpu1_dev.json", "dev"),
+    ("sota_bakeoff_cpu1_val.json", "val"),
+    ("sota_bakeoff_cpu1_holdout.json", "holdout"),
+    ("sota_bakeoff_cpun_dev.json", "dev"),
+    ("sota_bakeoff_cpun_val.json", "val"),
+    ("sota_bakeoff_cpun_holdout.json", "holdout"),
+    ("sota_bakeoff_gput4_dev.json", "dev"),
+    ("sota_bakeoff_gput4_val.json", "val"),
+    ("sota_bakeoff_gput4_holdout.json", "holdout"),
+    ("sota_bakeoff_friends_applied.json", "applied"),
+)
 
 
 def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
@@ -218,6 +252,112 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
     ingest("cpu_numenomics_rust_results.json")
 
+    # 6. SOTA v0.5.0 paired bake-off artifacts (cpu-1, cpu-N, gpu-T4, and 7-model applied Friends split)
+    def canonical_method(raw_m: str) -> str:
+        s = str(raw_m)
+        if s.startswith("numenomics"):
+            return "numenomics_sota_v050"
+        name = s.replace("\\", "/").rstrip("/").split("/")[-1]
+        name = re.sub(r"\.[A-Za-z0-9]+$", "", name)
+        name = re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_").lower()
+        return name or "unknown_method"
+
+    sota_reports: list[str] = []
+    for fname, split in SOTA_BAKEOFF_SPECS:
+        p = COLAB_DIR / fname
+        if not p.is_file():
+            continue
+        rel = f"data/colab_runs/{fname}"
+        sota_reports.append(rel)
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and doc.get("schema") == "apin.run.v1":
+            raw_prof = str(doc.get("hardware_profile") or "")
+            profile = "cpu-N" if (raw_prof.startswith("cpu-") and raw_prof != "cpu-1") else raw_prof
+            doc_split = split or str(doc.get("split") or "")
+            rankings = doc.get("rankings") or {}
+            for case_id in sorted(doc.get("per_case") or {}):
+                suite_base = CASE_TO_SUITE.get(
+                    case_id, case_id if case_id.startswith("friends_") else f"frontier_{case_id}"
+                )
+                suite = (
+                    suite_base
+                    if not doc_split or suite_base.endswith(f"_{doc_split}")
+                    else f"{suite_base}_{doc_split}"
+                )
+                for raw_method in sorted(doc["per_case"][case_id]):
+                    pc = doc["per_case"][case_id][raw_method] or {}
+                    rungs = pc.get("rungs") or {}
+                    denom = sum(int(v) for v in rungs.values())
+                    if denom <= 0:
+                        continue
+
+                    def share(min_name: str) -> float:
+                        n = sum(
+                            int(c)
+                            for name, c in rungs.items()
+                            if RUNG_ORDER.get(name, 0) >= RUNG_ORDER[min_name]
+                        )
+                        return round(n / denom, 6)
+
+                    method = canonical_method(raw_method)
+                    role = "baseline" if method in CPU_BASELINE_METHODS else "contender"
+                    rank_list = rankings.get(case_id) or []
+                    bias_obj = pc.get("bias_ess") or {}
+                    bias_val = bias_obj.get("bias_ess") if isinstance(bias_obj, dict) else bias_obj
+                    metrics: dict[str, Any] = {
+                        "source_file": rel,
+                        "split": doc_split,
+                        "schema": "apin.run.v1",
+                        "plan_id": doc.get("plan_id"),
+                        "case": case_id,
+                        "rank": (rank_list.index(raw_method) + 1) if raw_method in rank_list else None,
+                        "reliability": pc.get("reliability"),
+                        "rungs": rungs,
+                        "median_n_rel": pc.get("median_n_rel"),
+                        "rmst_s": pc.get("rmst_s"),
+                        "bias_ess": bias_val,
+                    }
+                    if pc.get("predictive_summary"):
+                        metrics["predictive_summary"] = pc["predictive_summary"]
+                    norm = _normalize_run(
+                        {
+                            "id": f"snap:posterior:{profile}:{suite}:{method}",
+                            "arena": "posterior",
+                            "access_contract": "blackbox",
+                            "hardware_profile": profile,
+                            "suite": suite,
+                            "method": method,
+                            "role": role,
+                            "language": "Rust" if method.startswith("numenomics") else "Python",
+                            "s_exploratory": share("Exploratory"),
+                            "s_standard": share("Standard"),
+                            "s_precision": share("Precision"),
+                            "primary_score": share("Standard"),
+                            "wall_s_median": pc.get("median_wall_s"),
+                            "evals_median": pc.get("median_evals"),
+                            "metrics": metrics,
+                            "state": "verified" if pc.get("reliability") is not None else "claimed",
+                            "method_summary": (
+                                f"{method} on {case_id} ({profile}, {doc_split} split); "
+                                f"reliability={pc.get('reliability')}, bias_ess={bias_val}."
+                            ),
+                        }
+                    )
+                    by_id[norm["id"]] = {k: v for k, v in norm.items() if v is not None}
+        else:
+            for raw in _load_runs(p):
+                raw_copy = dict(raw)
+                if not raw_copy.get("method_summary"):
+                    raw_copy["method_summary"] = f"{raw_copy.get('method', 'unknown')} run from {fname}."
+                norm = _normalize_run(raw_copy)
+                if norm["primary_score"] is None and isinstance(norm.get("s_standard"), (int, float)):
+                    norm["primary_score"] = float(norm["s_standard"])
+                if split and not str(norm["suite"]).endswith(f"_{split}"):
+                    norm["suite"] = f"{norm['suite']}_{split}"
+                    norm["id"] = f"snap:{norm['arena']}:{norm['hardware_profile']}:{norm['suite']}:{norm['method']}"
+                norm["metrics"] = {**dict(norm.get("metrics") or {}), "source_file": rel, "split": split}
+                by_id[norm["id"]] = {k: v for k, v in norm.items() if v is not None}
+
     # Deterministic ordering: arena, hardware_profile, suite, role priority, ascending score for contenders
     arena_order = {"posterior": 0, "evidence": 1, "amortized": 2, "sbi": 3, "audit": 4, "optimum": 5, "pde": 6}
     prof_order = {"cpu-1": 0, "cpu-N": 1, "gpu-T4": 2}
@@ -263,6 +403,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             "data/colab_runs/cpu_sbi_results.json",
             "data/colab_runs/gpu_t4_sbi_results.json",
             "data/colab_runs/cpu_numenomics_rust_results.json",
+            *sota_reports,
         ],
         "arenas": ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"],
         "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"],
@@ -294,8 +435,13 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     payload = build_v3_baseline_payload()
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {len(payload['runs'])} clean-slate Colab v3 baseline runs to {args.out}")
+    text = json.dumps(payload, indent=2) + "\n"
+    if len(text.encode("utf-8")) >= MAX_BASELINE_BYTES:
+        text = json.dumps(payload, separators=(",", ":")) + "\n"
+    if len(text.encode("utf-8")) >= MAX_BASELINE_BYTES:
+        raise ValueError(f"v3_baseline.json exceeds {MAX_BASELINE_BYTES} bytes: {len(text.encode('utf-8'))}")
+    args.out.write_text(text, encoding="utf-8")
+    print(f"Wrote {len(payload['runs'])} clean-slate Colab v3 baseline runs ({len(text.encode('utf-8'))} bytes) to {args.out}")
     return 0
 
 

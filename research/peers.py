@@ -176,13 +176,18 @@ def rust(folder, method, data, seed):
     from apin_eval.broker import run_native_executable_via_broker
 
     binary = (
-        Path(__file__).resolve().parents[1] / "target" / "cascade" / "release" / method
+        Path(__file__).resolve().parents[1]
+        / "target"
+        / "cascade"
+        / "release"
+        / "numenomics-worker"
     )
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "data.json"
         path.write_text(json.dumps(data))
         out = run_native_executable_via_broker(
             binary,
+            extra_args=("{fd}", "{dim}", "--arm", method),
             so_path=folder / "posterior_model.so",
             data_path=path,
             max_draws=N,

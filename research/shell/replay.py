@@ -10,7 +10,7 @@ import numpy as np
 from research import peers
 from research.cross.review import require
 from research.run import sha
-from research.shell.run import BIN, NEW, files
+from research.shell.run import BIN, NEW, WORKER, files
 
 BURN = 32
 
@@ -18,7 +18,7 @@ BURN = 32
 def plan(pilot, seed, method):
     n, d = pilot.shape
     proc = subprocess.run(
-        [BIN / "shell_audit", method, str(seed), str(d)],
+        [WORKER, "shell-audit", method, str(seed), str(d)],
         input=pilot.astype("<f8").tobytes(),
         capture_output=True,
         timeout=15,

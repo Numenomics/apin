@@ -187,6 +187,7 @@ def run(base, out):
     for path in (original, folder):
         if sha(path / "posterior.stan") != sha(ROOT / path.name / "posterior.stan"):
             raise ValueError("model mismatch")
+    worker = ROOT.parent / "target/cascade/release/numenomics-worker"
     files = [
         Path(__file__),
         ROOT / "peers.py",
@@ -197,11 +198,15 @@ def run(base, out):
         *(path / "posterior_model.so" for path in (original, folder)),
         folder / "posterior",
         ROOT.parent / "target/release/apin-broker",
-        *(ROOT.parent / "target/cascade/release" / m for m in RUST),
+        worker,
     ]
 
     def hashes():
-        return {str(p): sha(p) for p in files}
+        result = {str(p): sha(p) for p in files}
+        worker_sha = sha(worker)
+        for m in RUST:
+            result[str(ROOT.parent / "target/cascade/release" / m)] = worker_sha
+        return result
 
     frozen = hashes()
     ref = reference.reference()

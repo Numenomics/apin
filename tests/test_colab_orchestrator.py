@@ -169,3 +169,115 @@ def test_remote_shard_ships_submissions_without_renaming_methods(tmp_path: Path)
     src = co.remote_worker_source("shard_000.json", "shard_result.json", ["submission_00.py"])
     compile(src, "<kernel>", "exec")
     assert "apin_run_submission_00.py" in src
+
+
+def test_plans_cover_exactly_one_split() -> None:
+    from apin_eval.frontier_stan import FRONTIER_HOLDOUT_CASE_IDS, FRONTIER_VAL_CASE_IDS
+
+    dev = co.make_plan(CASES, ["nutpie"], n_seeds=1)
+    assert dev["split"] == "dev" and dev["budget"]["n_chains"] == 4 and dev["budget"]["threads"] == 1
+    val = co.plan_for_split("val", ["nutpie", "numenomics:/w"], n_seeds=2)
+    assert val["split"] == "val" and tuple(val["case_ids"]) == FRONTIER_VAL_CASE_IDS and len(val["cells"]) == 3 * 2 * 2
+    assert tuple(co.make_plan((), ["nutpie"], n_seeds=1, split="holdout")["case_ids"]) == FRONTIER_HOLDOUT_CASE_IDS
+    with pytest.raises(ValueError, match="mixed-split"):
+        co.make_plan(("exact_funnel_10d", "val_twisted_banana_12d"), ["nutpie"], n_seeds=1)
+    with pytest.raises(ValueError, match="not in split"):
+        co.make_plan(("exact_funnel_10d",), ["nutpie"], n_seeds=1, split="holdout")
+    with pytest.raises(ValueError, match="unknown split"):
+        co.make_plan((), ["nutpie"], n_seeds=1, split="train")
+    with pytest.raises(ValueError, match="duplicate"):
+        co.make_plan(("exact_funnel_10d", "exact_funnel_10d"), ["nutpie"], n_seeds=1)
+    with pytest.raises(ValueError, match="empty"):
+        co.make_plan((), ["nutpie"], n_seeds=1)
+    p = co.make_plan(CASES, ["nutpie"], n_seeds=1, budget={"max_evaluations": 10, "max_seconds": 1.0, "threads": 4})
+    assert p["budget"] == {"max_evaluations": 10, "max_seconds": 1.0, "n_chains": 4, "threads": 4} and co.hardware_profile(4) == "cpu-4"
+
+
+def test_cell_budget_is_shared_by_every_peer() -> None:
+    plan = co.make_plan(CASES, ["nutpie", "numenomics"], n_seeds=1, n_draws=1000, budget={"max_evaluations": 5000, "max_seconds": 9.0, "threads": 1})
+    cell = co.Cell(**plan["cells"][0])
+    cb = co.CellBudget.from_plan(plan, cell, (0, None))
+    assert (cb.n_chains, cb.draws_per_chain, cb.threads, cb.max_evals, cb.seed) == (4, 250, 1, 5000, cell.seed + 1)
+    assert len(cb.cpus) == 1 and cb.hardware_profile == "cpu-1"
+    for m in co.PEER_METHODS + ("numenomics", "numenomics:/x", "bridgestan:/x"):
+        assert co.is_peer_method(m), m
+    assert not co.is_peer_method("bogus")
+    with pytest.raises(ValueError, match="unknown method"):
+        co.run_method_cell(co.Cell("c", 0, CASES[0], 0, "bogus", 0), plan, Path("/nonexistent"), (0, None))
+
+
+def test_pinned_to_restores_affinity() -> None:
+    import os
+
+    if not hasattr(os, "sched_getaffinity"):
+        pytest.skip("no sched_setaffinity")
+    before = os.sched_getaffinity(0)
+    cpu = min(before)
+    with co.pinned_to([cpu]):
+        assert os.sched_getaffinity(0) == {cpu}
+    assert os.sched_getaffinity(0) == before
+
+
+FAKE_WORKER = """#!{python}
+import json, sys
+sys.path.insert(0, {root!r})
+import numpy as np
+from harness.v2_ipc import encode_approx_v2_result
+a = sys.argv[1:]
+arg = lambda k: a[a.index(k) + 1]
+data = json.load(open(arg("--data")))
+c, n, d = int(arg("--n-chains")), int(arg("--max-draws")), int(data["D"])
+assert arg("--threads") == "1" and arg("--bridgestan-so").endswith("libapin_meter.so")
+from apin_eval.frontier_stan import _canonical_target
+u = _canonical_target({case!r}).sample_exact(np.random.default_rng(int(arg("--seed"))), c * n)
+z = np.linalg.solve(np.asarray(data["A"]), (u - np.asarray(data["b"])).T).T.reshape(c, n, d)
+diag = {{"kernel": "RowMhmc", "cgtt_rank": 1, "cgtt_declined_at_stage0": False, "cgtt_grad_evals": 77,
+        "harmonic_rank": 2, "thin": 1, "warmup_evals": 900, "total_evals": 4321, "notes": ["fake"], "dim": d}}
+open(arg("--out"), "wb").write(encode_approx_v2_result(z, None, diag))
+json.dump(diag, open(arg("--out") + ".json", "w"))
+"""
+
+
+def test_numenomics_cell_end_to_end_with_fake_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from apin_eval.baselines import ROOT
+
+    case = "exact_bimodal_2d"
+    worker = tmp_path / "numenomics-worker"
+    worker.write_text(FAKE_WORKER.format(python=sys.executable, root=str(ROOT), case=case))
+    worker.chmod(0o755)
+    meter = tmp_path / "libapin_meter.so"
+    meter.write_bytes(b"")
+    monkeypatch.setenv("APIN_METER_SO", str(meter))
+    monkeypatch.setattr(co, "_precompiled_real_so", lambda stan_file: (tmp_path / "real.so", 1.25))
+    plan = co.make_plan((case,), [f"numenomics:{worker}"], n_seeds=2, n_draws=400, n_null=40)
+    shard = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
+    res = co.run_worker(shard, tmp_path / "w", probe=lambda: 1.0, pairs=[(min(__import__("os").sched_getaffinity(0)), None)])
+    rows = res["rows"]
+    assert [r["status"] for r in rows] == ["ok", "ok"], rows
+    r0 = rows[0]
+    assert r0["evals"] == 4321 and r0["evals_source"] == "worker_diagnostics" and r0["compile_seconds"] == 1.25
+    assert r0["diagnostics"]["kernel"] == "RowMhmc" and r0["diagnostics"]["cgtt_grad_evals"] == 77 and "dim" not in r0["diagnostics"]
+    assert r0["verdict"]["reliability"] == "ok"
+    run = co.collect(plan, [res])
+    pc = run["per_case"][case][f"numenomics:{worker}"]
+    assert pc["routing"]["kernel"] == {"RowMhmc": 2} and pc["routing"]["median_total_evals"] == 4321.0
+    assert pc["bias_ess"] is not None and run["split"] == "dev" and run["hardware_profile"] == "cpu-1"
+
+
+def test_numenomics_adapter_reports_missing_binaries_and_crashes(tmp_path: Path) -> None:
+    from apin_eval.baselines.numenomics_adapter import NumenomicsUnavailableError, run_numenomics_metered_stan
+
+    data = tmp_path / "data.json"
+    data.write_text('{"D": 2}')
+    meter = tmp_path / "libapin_meter.so"
+    meter.write_bytes(b"")
+    kw = dict(case_id="x", stan_file=tmp_path / "m.stan", data_file=data, real_so=tmp_path / "r.so", meter_so=meter, max_seconds=5.0)
+    with pytest.raises(NumenomicsUnavailableError):
+        run_numenomics_metered_stan(worker_binary=tmp_path / "missing", **kw)
+    bad = tmp_path / "bad-worker"
+    bad.write_text("#!/bin/sh\necho boom >&2\nexit 3\n")
+    bad.chmod(0o755)
+    out = run_numenomics_metered_stan(worker_binary=bad, **kw)
+    assert out["status"] == "crash" and "boom" in out["error"] and out["draws"] is None

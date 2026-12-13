@@ -21,6 +21,7 @@ from research.schools import reference as schools
 from research.slices import run as slices
 
 BIN = ROOT.parent / "target/cascade/release"
+WORKER = BIN / "numenomics-worker"
 NEW = ("affine", "shell", "cloud")
 METHODS = cross.METHODS + NEW
 FRONTIER = ("v03", "pooled", "oblique", "robust", *NEW)
@@ -44,12 +45,11 @@ def files(folder=None, *, binaries=(*FRONTIER, "shell_audit"), extra=()):
         ],
         ROOT.parent / "target/release/apin-broker",
         ROOT.parent / "apin_eval/broker.py",
-        *(BIN / m for m in binaries),
+        WORKER,
         *extra,
-        *sorted((ROOT.parent / "contenders_cascade/frontier/src").rglob("*.rs")),
-        *(
-            ROOT.parent.parent / "numenomics/crates/cascade-next/src" / name
-            for name in ("lib.rs", "shell.rs", "hmc.rs")
+        *sorted((ROOT.parent.parent / "numenomics/crates/cascade-next/src").glob("*.rs")),
+        *sorted(
+            (ROOT.parent.parent / "numenomics/crates/numenomics-engine/src").rglob("*.rs")
         ),
     ]
     if folder is not None:

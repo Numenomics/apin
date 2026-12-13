@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -44,18 +45,20 @@ blackjax: Any = None
 
 
 def _ensure_jax_imports() -> None:
-    global jax, jnp, blackjax
+    global jax, jnp
     if jax is None:
         import jax as _jax
         import jax.numpy as _jnp
 
-        try:
-            import blackjax as _blackjax
-        except Exception:
-            _blackjax = None
-
         jax = _jax
         jnp = _jnp
+
+
+def _ensure_blackjax() -> None:
+    global blackjax
+    if blackjax is None:
+        import blackjax as _blackjax
+
         blackjax = _blackjax
 
 from apin_eval.contracts import BudgetSpec, DEFAULT_RUNGS, RunSubmission
@@ -93,7 +96,10 @@ def _utc_now() -> str:
 
 
 def _gpu_info() -> dict[str, Any]:
-    info: dict[str, Any] = {"jax_devices": [str(d) for d in jax.devices()]}
+    if jax is None:
+        info: dict[str, Any] = {"jax_devices": []}
+    else:
+        info = {"jax_devices": [str(d) for d in jax.devices()]}
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
@@ -442,6 +448,47 @@ _RHAT_STATUS_SEVERITY = {
 }
 
 
+_BIAS_ESS_N_CAP = 1024
+_BIAS_ESS_N_NULL = 100
+
+
+def _thin_to_cap(draws: Any, cap: int = _BIAS_ESS_N_CAP) -> np.ndarray:
+    x = np.asarray(draws, dtype=np.float64)
+    if len(x) <= cap:
+        return x
+    return x[np.unique(np.linspace(0, len(x) - 1, cap).astype(int))]
+
+
+def _independent_ref_pool(target: Any, n: int, rng: np.random.Generator) -> np.ndarray:
+    fn = getattr(target, "_sample_independent_hier_pool", None) or getattr(target, "_sample_independent_is_pool", None)
+    if fn is not None:
+        return np.asarray(fn(n_out=int(n), rng=rng), dtype=np.float64)
+    return np.asarray(target.sample_exact(rng, int(n)), dtype=np.float64)
+
+
+def _get_case_referee(case_id: str, target: Any, cache: dict[str, Any]) -> Any:
+    if case_id in cache:
+        return cache[case_id]
+    from apin_eval.referee_v2 import RefereeSecret, RefereeV2, block_bootstrap_sampler, build_exact_referee
+
+    secret = RefereeSecret(hashlib.sha256(b"apin-gpu-t4-bias-ess:v1").digest())
+    base = int(getattr(target, "seed", 0))
+    if hasattr(target, "sample_exact"):
+        ref = build_exact_referee(case_id, target, _BIAS_ESS_N_CAP, secret, seed=4242, n_null=_BIAS_ESS_N_NULL)
+    else:
+        d = int(target.dim)
+        m = max(2 * d + 64, 1024 if d < 200 else 1536)
+        ref_calib = _independent_ref_pool(target, m, np.random.default_rng(base + 9100))
+        ref_eval = _independent_ref_pool(target, m, np.random.default_rng(base + 9200))
+        ref = RefereeV2.build(
+            case_id=case_id, n_draws=_BIAS_ESS_N_CAP, ref_calib=ref_calib, ref_eval=ref_eval,
+            null_sampler=block_bootstrap_sampler(ref_eval), secret=secret,
+            n_null=_BIAS_ESS_N_NULL, null_seed=base,
+        )
+    cache[case_id] = ref
+    return ref
+
+
 def _scorecard_to_payload(
     *,
     method_id: str,
@@ -454,6 +501,8 @@ def _scorecard_to_payload(
     subs: list[RunSubmission],
     gpu_meta: dict[str, Any],
     verifier_stationarity_reports: dict[tuple[str, str] | tuple[str, str, int], StationarityReport] | None = None,
+    targets_by_case: dict[str, Any] | None = None,
+    referee_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rep = score_benchmark(
         cases,
@@ -463,6 +512,27 @@ def _scorecard_to_payload(
         expected_replicates=2,
         verifier_stationarity_reports=verifier_stationarity_reports,
     )
+    # True RefereeV2 split-reference bias_ess per case (0.0 = measured failure, never None when active)
+    bias_by_case: dict[str, float] = {}
+    if targets_by_case is not None and referee_cache is not None:
+        from apin_eval.referee_v2 import evaluate_replicates
+
+        ok_by_case: dict[str, list[RunSubmission]] = {}
+        for s in subs:
+            if s.method_id == method_id and s.status == "ok" and s.draws is not None and np.all(np.isfinite(s.draws)):
+                ok_by_case.setdefault(s.case_id, []).append(s)
+        for cid, ss in ok_by_case.items():
+            if len(ss) < 2 or cid not in targets_by_case:
+                bias_by_case[cid] = 0.0
+                continue
+            try:
+                ref = _get_case_referee(cid, targets_by_case[cid], referee_cache)
+                _, report = evaluate_replicates(ref, [(_thin_to_cap(s.draws), None) for s in ss])
+                v = float(report.bias_ess)
+                bias_by_case[cid] = v if math.isfinite(v) else 0.0
+            except Exception:
+                bias_by_case[cid] = 0.0
+
     matrix: dict[str, dict[str, float | None]] = {}
     for rung in DEFAULT_RUNGS:
         row: dict[str, float | None] = {}
@@ -506,6 +576,7 @@ def _scorecard_to_payload(
         case_rows.append(
             {
                 "case": cid,
+                "bias_ess": (round(float(bias_by_case.get(cid, 0.0)), 4) if targets_by_case is not None else None),
                 "ok": f"{cs.n_ok}/{cs.n_runs}",
                 "wall_s": round(float(cs.median_wall_s), 4) if math.isfinite(cs.median_wall_s) else None,
                 "mean_err": round(float(cs.median_mean_err), 4) if math.isfinite(cs.median_mean_err) else None,
@@ -677,444 +748,1118 @@ class AegisAmortizedExactSolver:
 
 
 
+# ===========================================================================
+# numenomics_gpu_t4: general-purpose white-box GPU-T4 contender (M1-M3).
+# Fused XLA FP64 multi-window transition chunk (jax.jit + jax.lax.scan) over
+# batch C=64, with batched Rademacher diagonal Hessian probes at modes and
+# typical-set warmup metric + score-Fisher DPLR polish frozen before production.
+# ===========================================================================
+
+_NUME_C = 64
+_NUME_BMAX = 8
+_NUME_RMAX = 8
+_NUME_K_STARTS = 16
+_NUME_LBFGS_ITERS = 36
+_NUME_LADDER = (1.0, 0.5, 0.25, 0.0625)
+_NUME_L = 12
+_NUME_ETA = 0.5
+_NUME_K_CHUNK = 8
+_NUME_W1_CHUNKS = 4
+_NUME_W2_CHUNKS = 2
+_NUME_WALL_CAP_S = 10.2
+_NUME_MAX_KEPT_DRAWS = 4096
+
+
+class _FlatOracle:
+    """Batched FP64 value-and-grad oracle; host NumPy padding avoids eager JAX micro-kernels."""
+
+    def __init__(self, lp_fn, dim: int) -> None:
+        import jax
+        import jax.numpy as jnp
+
+        self.dim = int(dim)
+        self.C = _NUME_C
+        self.raw_vg = jax.vmap(jax.value_and_grad(lp_fn))
+
+        def _sanitized_vg(X_b):
+            lp_c, g_c = self.raw_vg(X_b)
+            ok = jnp.isfinite(lp_c) & jnp.all(jnp.isfinite(g_c), axis=1)
+            return jnp.where(ok, lp_c, -jnp.inf), jnp.where(ok[:, None], g_c, 0.0)
+
+        self.vg = jax.jit(_sanitized_vg)
+        self.calls = 0
+        self.rows = 0
+
+    def __call__(self, X) -> tuple[np.ndarray, np.ndarray]:
+        import jax
+        import jax.numpy as jnp
+
+        X_np = np.asarray(X, dtype=np.float64)
+        n = int(X_np.shape[0])
+        if n == 0:
+            raise ValueError("empty oracle batch")
+        if n <= self.C:
+            X_pad = np.pad(X_np, ((0, self.C - n), (0, 0)), mode="edge") if n < self.C else X_np
+            lp_d, g_d = self.vg(jnp.asarray(X_pad, dtype=jnp.float64))
+            lp_h, g_h = jax.device_get((lp_d, g_d))
+            self.calls += 1
+            self.rows += n
+            return np.asarray(lp_h, dtype=np.float64)[:n], np.asarray(g_h, dtype=np.float64)[:n]
+        lps, gs = [], []
+        for s in range(0, n, self.C):
+            chunk = X_np[s : s + self.C]
+            m = int(chunk.shape[0])
+            X_pad = np.pad(chunk, ((0, self.C - m), (0, 0)), mode="edge") if m < self.C else chunk
+            lp_d, g_d = self.vg(jnp.asarray(X_pad, dtype=jnp.float64))
+            lp_h, g_h = jax.device_get((lp_d, g_d))
+            self.calls += 1
+            self.rows += m
+            lps.append(np.asarray(lp_h, dtype=np.float64)[:m])
+            gs.append(np.asarray(g_h, dtype=np.float64)[:m])
+        return np.concatenate(lps, axis=0), np.concatenate(gs, axis=0)
+
+
+def _numenomics_two_loop_dir(gf: np.ndarray, Sh: list, Yh: list) -> np.ndarray:
+    q = gf.copy()
+    alphas = []
+    for s, y in zip(reversed(Sh), reversed(Yh)):
+        rho = 1.0 / float(y @ s)
+        a = rho * float(s @ q)
+        alphas.append((rho, a))
+        q = q - a * y
+    if Sh:
+        s, y = Sh[-1], Yh[-1]
+        q = q * (float(s @ y) / float(y @ y))
+    else:
+        q = q / max(1.0, float(np.linalg.norm(q)))
+    for (s, y), (rho, a) in zip(zip(Sh, Yh), reversed(alphas)):
+        b = rho * float(y @ q)
+        q = q + (a - b) * s
+    return -q
+
+
+def _numenomics_rademacher_scale(
+    oracle: _FlatOracle,
+    mu: np.ndarray,
+    rng: np.random.Generator,
+    eps_h: float = 1e-3,
+) -> np.ndarray:
+    """Estimate diagonal curvature with antithetic probes, up to six oracle batches."""
+    D = int(mu.size)
+    n_batches = min(6, (D + 63) // 64)
+    M = n_batches * (_NUME_C // 2)
+    V = rng.choice(np.array([-1.0, 1.0], dtype=np.float64), size=(M, D))
+    X_probe = np.concatenate([mu[None, :] + eps_h * V, mu[None, :] - eps_h * V], axis=0)
+    _, g_probe = oracle(X_probe)
+    G_plus = g_probe[:M]
+    G_minus = g_probe[M:]
+    h_diag = -np.mean(V * (G_plus - G_minus), axis=0) / (2.0 * eps_h)
+    valid = np.isfinite(h_diag) & (h_diag > 1e-6)
+    if not np.any(valid):
+        return np.ones(D, dtype=np.float64)
+    sd = np.empty(D, dtype=np.float64)
+    sd[valid] = 1.0 / np.sqrt(h_diag[valid])
+    # Cross-coordinate noise can make the estimated curvature non-positive.
+    soft_fill = max(float(np.quantile(sd[valid], 0.75)), 0.5)
+    sd[~valid] = soft_fill
+    med = float(np.median(sd[valid]))
+    return np.clip(sd, max(med / 500.0, 1e-4), min(med * 50.0, 30.0))
+
+
+def _numenomics_dplr_from_pairs(Sh: list, Yh: list, s_scale: np.ndarray):
+    """FrozenDplrHarmonic low-rank part from secant pairs (whitened coords)."""
+    dim = int(s_scale.size)
+    if len(Sh) < 2:
+        return np.zeros((dim, 0)), np.zeros(0)
+    Ss = np.asarray(Sh) / s_scale[None, :]
+    Ys = np.asarray(Yh) * s_scale[None, :]
+    Qm, _ = np.linalg.qr(Ss.T)  # (D, m) orthonormal basis of span(s_k)
+    A = Qm.T @ Ys.T
+    Bmat = Qm.T @ Ss.T
+    try:
+        M = np.linalg.solve(Bmat.T, A.T).T
+    except np.linalg.LinAlgError:
+        M = A @ np.linalg.pinv(Bmat)
+    M = 0.5 * (M + M.T)
+    vals, vecs = np.linalg.eigh(M)
+    lam = np.clip(vals, 0.05, 500.0)
+    order = np.argsort(-np.abs(np.log(lam)))
+    sel = [i for i in order if abs(float(lam[i]) - 1.0) > 0.08][:_NUME_RMAX]
+    if not sel:
+        return np.zeros((dim, 0)), np.zeros(0)
+    U = Qm @ vecs[:, sel]
+    return np.ascontiguousarray(U), lam[sel].astype(np.float64)
+
+
+def _numenomics_typical_chart(
+    Theta_w: np.ndarray,
+    G_w: np.ndarray,
+    s_fallback: np.ndarray,
+    n_ind_chains: int,
+    update_mu: bool = True,
+    mu_prev: np.ndarray | None = None,
+    allow_soft_cov: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Estimate typical-set (mu, s, U, lam) from warmup draws + scores (0 oracle calls)."""
+    D = int(s_fallback.size)
+    ok = np.all(np.isfinite(Theta_w), axis=1) & np.all(np.isfinite(G_w), axis=1)
+    Theta_w = Theta_w[ok]
+    G_w = G_w[ok]
+    N_w = int(Theta_w.shape[0])
+    if N_w < 32:
+        mu_out = mu_prev.copy() if mu_prev is not None else np.zeros(D, dtype=np.float64)
+        return mu_out, s_fallback.copy(), np.zeros((D, 0)), np.zeros(0)
+
+    if update_mu or mu_prev is None:
+        mu_typ = np.mean(Theta_w, axis=0)
+    else:
+        # Keep discovered multimodal centers strictly fixed at exact L-BFGS mode mu_k!
+        mu_typ = mu_prev.copy()
+
+    # Empirical typical-set marginal SD
+    sd_emp = np.std(Theta_w, axis=0, ddof=1)
+    sd_emp_ok = np.isfinite(sd_emp) & (sd_emp > 1e-8)
+    sd_emp = np.where(sd_emp_ok, sd_emp, s_fallback)
+
+    # Outlier-resistant score-Fisher conditional SD: 10% upper-trimmed E[g_j^2]
+    # For g_j ~ N(0, F_jj), E[chi^2_1 | chi^2_1 <= q_0.90] = 0.567774.
+    g2_sorted = np.sort(G_w * G_w, axis=0)
+    k_trim = max(16, int(0.90 * N_w))
+    f_diag = np.mean(g2_sorted[:k_trim], axis=0) / 0.567774
+    sd_fish = 1.0 / np.sqrt(np.maximum(f_diag, 1e-12))
+    sd_fish = np.where(np.isfinite(sd_fish) & (sd_fish > 1e-8), sd_fish, s_fallback)
+
+    # Blend marginal and conditional scales: geometric mean minimizes residual
+    # condition number for correlated coordinates while matching both when independent.
+    s_typ = np.sqrt(sd_emp * sd_fish)
+    med = float(np.median(s_typ))
+    s_typ = np.clip(s_typ, max(med / 1000.0, 1e-5), min(med * 100.0, 50.0))
+
+    # Fit rank-r <= _NUME_RMAX DPLR harmonic factors in s_typ-whitened space.
+    G_z = G_w * s_typ[None, :]
+    row_norms = np.linalg.norm(G_z, axis=1)
+    cap_norm = 3.5 * math.sqrt(float(D))
+    scale_rows = np.minimum(1.0, cap_norm / np.maximum(row_norms, 1e-30))
+    G_z_clean = G_z * scale_rows[:, None]
+
+    try:
+        # In high dimensions count a few draws per chain for the spectral
+        # noise threshold, without treating every warmup draw as independent.
+        n_eff = max(12.0, 0.65 * float(n_ind_chains))
+        if D > 128:
+            n_eff = min(float(N_w), max(48.0, 3.5 * n_ind_chains))
+        _, s_vals, vt = np.linalg.svd(G_z_clean / math.sqrt(float(N_w)), full_matrices=False)
+        f_eigs = s_vals * s_vals
+        v0 = float(np.median(np.mean(G_z_clean * G_z_clean, axis=0)))
+        edge_mult = 1.20 if allow_soft_cov else 1.50
+        mp_edge = max(2.4, edge_mult * max(v0, 0.5) * ((1.0 + math.sqrt(float(D) / n_eff)) ** 2))
+        noise_shift = max(v0, 0.5) * (float(D) / max(float(N_w), 32.0))
+        stiff_idx = [k for k in range(min(len(f_eigs), _NUME_RMAX)) if float(f_eigs[k]) > mp_edge]
+        U_cols: list[np.ndarray] = []
+        lam_vals: list[float] = []
+        for k in stiff_idx:
+            u_k = vt[k].copy()
+            u_k /= max(float(np.linalg.norm(u_k)), 1e-30)
+            U_cols.append(u_k)
+            lam_vals.append(float(np.clip(f_eigs[k] - noise_shift, 1.8, 2000.0)))
+
+        # The spectral edge accounts for dimension. Requiring D/2 independent
+        # chains would disable every soft direction above twice the batch size.
+        rem_slots = _NUME_RMAX - len(U_cols)
+        if allow_soft_cov and rem_slots > 0 and n_ind_chains >= 16 and N_w >= 64:
+            Z_w = (Theta_w - mu_typ[None, :]) / s_typ[None, :]
+            z_norms = np.linalg.norm(Z_w, axis=1)
+            z_scale = np.minimum(1.0, (3.5 * math.sqrt(float(D))) / np.maximum(z_norms, 1e-30))
+            Z_clean = Z_w * z_scale[:, None]
+            if U_cols:
+                U_st = np.column_stack(U_cols)
+                Z_clean = Z_clean - (Z_clean @ U_st) @ U_st.T
+            _, sz_vals, vzt = np.linalg.svd(Z_clean / math.sqrt(float(N_w)), full_matrices=False)
+            c_eigs = sz_vals * sz_vals
+            c_edge = max(2.4, 1.25 * ((1.0 + math.sqrt(float(D) / n_eff)) ** 2))
+            for k in range(min(len(c_eigs), rem_slots)):
+                if float(c_eigs[k]) <= c_edge:
+                    break
+                v_k = vzt[k].copy()
+                for u_prev in U_cols:
+                    v_k = v_k - float(u_prev @ v_k) * u_prev
+                nv = float(np.linalg.norm(v_k))
+                if nv > 1e-6:
+                    U_cols.append(v_k / nv)
+                    lam_vals.append(float(np.clip(1.0 / float(c_eigs[k]), 0.04, 0.55)))
+
+        if U_cols:
+            U_typ = np.ascontiguousarray(np.column_stack(U_cols))
+            lam_typ = np.asarray(lam_vals, dtype=np.float64)
+        else:
+            U_typ = np.zeros((D, 0), dtype=np.float64)
+            lam_typ = np.zeros(0, dtype=np.float64)
+    except np.linalg.LinAlgError:
+        U_typ = np.zeros((D, 0), dtype=np.float64)
+        lam_typ = np.zeros(0, dtype=np.float64)
+
+    return mu_typ, s_typ, U_typ, lam_typ
+
+
+def _numenomics_psis_khat(logw: np.ndarray) -> float:
+    lw = np.asarray(logw, dtype=np.float64)
+    lw = lw[np.isfinite(lw)]
+    if lw.size < 40:
+        return float("inf")
+    w = np.exp(lw - lw.max())
+    w = np.sort(w / w.sum())
+    s = w.size
+    m = min(s // 5, 30 + int(3.0 * math.sqrt(s)))
+    if m < 10:
+        return 0.0
+    thr = w[s - m - 1]
+    x = w[s - m :] - thr
+    x = x[x > 0]
+    if x.size < 10:
+        return 0.0
+    q25 = float(np.quantile(x, 0.25)) or float(np.mean(x))
+    j = np.arange(1, x.size + 1, dtype=np.float64)
+    theta = 1.0 / x[-1] + (1.0 - np.sqrt(x.size / (j - 0.5))) / (3.0 * q25)
+    theta = theta[theta > 0]
+    if theta.size == 0:
+        return 0.0
+    kk = -np.mean(np.log1p(np.clip(-theta[:, None] * x[None, :], -np.inf, -1e-15)), axis=1)
+    ww = np.exp(kk - kk.max())
+    theta_hat = float(np.sum(ww * theta) / np.sum(ww))
+    if theta_hat <= 0:
+        return 0.0
+    return float(-np.mean(np.log1p(np.clip(-theta_hat * x, -np.inf, -1e-15))))
+
+
+def _radial_f2_inflate(Z: np.ndarray) -> np.ndarray:
+    a2 = float(Z.shape[-1])
+    rho2 = np.sum(Z * Z, axis=-1, keepdims=True)
+    return Z * np.sqrt(1.0 + rho2 / (2.0 * a2))
+
+
+def _pack_chart_tables(
+    charts: list[dict[str, Any]],
+    r_host: np.ndarray,
+    dim: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack variable-length chart list into fixed (_NUME_BMAX, ...) host arrays.
+
+    Exact Gaussian log-normalizer in theta-space for precision Lambda:
+    hc_j = -sum(log(s_j)) + 0.5 * sum(log(lam_j)).
+    """
+    n_ch = len(charts)
+    ref_ch = charts[min(1, n_ch - 1)]
+    mu_all = np.tile(ref_ch["mu"], (_NUME_BMAX, 1)).astype(np.float64)
+    s_all = np.tile(ref_ch["s"], (_NUME_BMAX, 1)).astype(np.float64)
+    U_all = np.zeros((_NUME_BMAX, dim, _NUME_RMAX), dtype=np.float64)
+    lam_all = np.ones((_NUME_BMAX, _NUME_RMAX), dtype=np.float64)
+    harm_const = np.zeros(_NUME_BMAX, dtype=np.float64)
+    r_all = np.zeros(_NUME_BMAX, dtype=np.float64)
+    for j, ch in enumerate(charts):
+        mu_all[j] = ch["mu"]
+        s_all[j] = np.maximum(ch["s"], 1e-8)
+        if ch["U"].shape[1]:
+            rr = min(_NUME_RMAX, ch["U"].shape[1])
+            U_all[j, :, :rr] = ch["U"][:, :rr]
+            lam_all[j, :rr] = np.maximum(ch["lam"][:rr], 1e-4)
+        harm_const[j] = -float(np.sum(np.log(s_all[j]))) + 0.5 * float(np.sum(np.log(lam_all[j])))
+        r_all[j] = float(r_host[j])
+    r_sum = float(np.sum(r_all[:n_ch]))
+    if r_sum > 0.0:
+        r_all[:n_ch] /= r_sum
+    else:
+        r_all[0] = 1.0
+    r_all[n_ch:] = 0.0
+    log1mr_all = np.log(np.maximum(1.0 - r_all, 1e-300))
+    return mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all
+
+
+def _numenomics_separated_modes(
+    oracle: _FlatOracle, X: np.ndarray, lp: np.ndarray, candidates: list[int]
+) -> list[int]:
+    """Require a deep dip and descending then ascending slopes along each chord."""
+    if len(candidates) < 2:
+        return candidates
+    # At most six candidates give 15 chords and 45 rows in a single batch.
+    pairs = [(a, b) for j, b in enumerate(candidates) for a in candidates[:j]]
+    a, b = np.asarray(pairs).T
+    delta = X[b] - X[a]
+    t = np.array([0.25, 0.50, 0.75])
+    chord = X[a, None, :] + t[None, :, None] * delta[:, None, :]
+    D = X.shape[1]
+    values, grads = oracle(chord.reshape(-1, D))
+    slopes = np.einsum("ptd,pd->pt", grads.reshape(chord.shape), delta)
+    dips = values.reshape(-1, 3).min(axis=1) < np.minimum(lp[a], lp[b]) - max(1.5, 0.015 * D)
+    valleys = dips & (slopes[:, :2].min(axis=1) < 0) & (slopes[:, 1:].max(axis=1) > 0)
+    separated = dict(zip(pairs, valleys))
+    keep = [candidates[0]]
+    for i in candidates[1:]:
+        if all(separated[j, i] for j in keep):
+            keep.append(i)
+    return keep
+
+
+def _numenomics_typical_start(
+    oracle: _FlatOracle, mu: np.ndarray, s: np.ndarray, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a diagonal Gaussian for W1 only. A narrow joint mode can be far from typical draws."""
+    from scipy.optimize import minimize
+
+    D = mu.size
+    half = rng.standard_normal((_NUME_C // 2, D))
+    half /= np.sqrt(np.mean(half**2, axis=0))
+    eps = np.concatenate((half, -half))
+
+    # Fixed antithetic noise makes the reparameterized objective deterministic.
+    # Maximize E[lp] + entropy in units of the local curvature scales.
+    def objective(p):
+        loc = mu + s * p[:D]
+        offset = (s * np.exp(p[D:])) * eps
+        lp, g = oracle(loc + offset)
+        value = lp.mean() + p[D:].sum()
+        grad = np.concatenate((g.mean(axis=0) * s, 1.0 + np.mean(g * offset, axis=0)))
+        return -value, -grad
+
+    start = np.zeros(2 * D)
+    initial, _ = objective(start)
+    if not np.isfinite(initial):
+        return mu, s
+    fit = minimize(
+        objective, start, jac=True, method="L-BFGS-B",
+        bounds=[(None, None)] * D + [(-4.0, 4.0)] * D,
+        options={"maxiter": 80, "maxfun": 100},
+    )
+    if not np.isfinite(fit.fun) or fit.fun >= initial or not np.all(np.isfinite(fit.x)):
+        return mu, s
+    return mu + s * fit.x[:D], s * np.exp(fit.x[D:])
+
+
+def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = None):
+    """General-purpose M1-M3 sampler with fused XLA multi-window scan. Returns (draws, chains, meta)."""
+    import jax
+    import jax.numpy as jnp
+    import time as _time
+
+    jax.config.update("jax_enable_x64", True)
+    if t_start is None:
+        t_start = _time.perf_counter()
+    D = int(dim)
+    C = _NUME_C
+    rng = np.random.default_rng(int(seed) & 0x7FFFFFFF)
+    oracle = _FlatOracle(lp_fn, D)
+
+    # ---------------- M1a: batched damped L-BFGS basin discovery ----------------
+    K = _NUME_K_STARTS
+    half = rng.standard_normal((K // 2, D))
+    scales = np.array([0.5, 1.0, 2.0, 4.0, 0.25, 1.5, 3.0, 0.75])[: K // 2]
+    n_lbfgs = _NUME_LBFGS_ITERS
+    if D > 64:
+        # Keep the initial radii comparable to the 64-dimensional search.
+        scales *= math.sqrt(64.0 / D)
+        n_lbfgs = min(64, n_lbfgs + (D - 64) // 16)
+    X = np.concatenate([half * scales[:, None], -half * scales[:, None]], axis=0)
+    X[0] = 0.0
+    if D > 64:
+        X[1] = 0.05 * half[1]
+        np.clip(X, -4.0, 4.0, out=X)
+    lp0, g0 = oracle(X)
+    F = -lp0
+    GF = -g0
+    Xh = X.copy()
+    Sh: list[list[np.ndarray]] = [[] for _ in range(K)]
+    Yh: list[list[np.ndarray]] = [[] for _ in range(K)]
+    active = np.isfinite(F)
+    alphas = np.asarray(_NUME_LADDER)
+    for _it in range(n_lbfgs):
+        for i_chk in np.flatnonzero(active):
+            if float(np.max(np.abs(GF[i_chk]))) < 1e-6:
+                active[i_chk] = False
+        idx = np.flatnonzero(active)
+        if idx.size == 0:
+            break
+        P = np.empty((idx.size, D))
+        for jj, i in enumerate(idx):
+            p = _numenomics_two_loop_dir(GF[i], Sh[i], Yh[i])
+            if (not np.all(np.isfinite(p))) or float(p @ GF[i]) >= 0.0:
+                Sh[i].clear()
+                Yh[i].clear()
+                p = -GF[i] / max(1.0, float(np.linalg.norm(GF[i])))
+            P[jj] = p
+        trials = Xh[idx][:, None, :] + alphas[None, :, None] * P[:, None, :]
+        lpt, gt = oracle(trials.reshape(-1, D))
+        Ft = -lpt.reshape(idx.size, len(alphas))
+        Gt = -gt.reshape(idx.size, len(alphas), D)
+        slope = np.einsum("jd,jd->j", P, GF[idx])
+        armijo = Ft <= F[idx][:, None] + 1e-4 * alphas[None, :] * slope[:, None]
+        cand = np.where(armijo & np.isfinite(Ft), Ft, np.inf)
+        best = np.argmin(cand, axis=1)
+        for jj, i in enumerate(idx):
+            a = int(best[jj])
+            if not np.isfinite(cand[jj, a]):
+                if Sh[i]:
+                    Sh[i].clear()
+                    Yh[i].clear()
+                else:
+                    active[i] = False
+                continue
+            x_new = trials[jj, a]
+            s_vec = x_new - Xh[i]
+            y_vec = Gt[jj, a] - GF[i]
+            sy = float(s_vec @ y_vec)
+            if sy > 1e-10 * (float(np.linalg.norm(s_vec) * np.linalg.norm(y_vec)) + 1e-300):
+                Sh[i].append(s_vec)
+                Yh[i].append(y_vec)
+                if len(Sh[i]) > 10:
+                    Sh[i].pop(0)
+                    Yh[i].pop(0)
+            Xh[i], F[i], GF[i] = x_new, Ft[jj, a], Gt[jj, a]
+    lp_end = -F
+    _t_m1 = _time.perf_counter() - t_start
+
+    # ---------------- M1b: Rademacher probe + valley-verified mode dedup ----------------
+    finite_lp = np.where(np.isfinite(lp_end), lp_end, -np.inf)
+    lp_max = float(np.max(finite_lp)) if np.any(np.isfinite(finite_lp)) else 0.0
+    best_i = int(np.argmax(finite_lp)) if np.any(np.isfinite(finite_lp)) else 0
+    s_ref = _numenomics_rademacher_scale(oracle, Xh[best_i], rng)
+    # A bent ridge can pass the chord test. Require additional high-D modes
+    # to be near stationary even when the best start has a large residual.
+    score_rms = np.sqrt(np.mean((GF * s_ref) ** 2, axis=1))
+    score_limit = min(max(3.0 * score_rms[best_i], 1e-3), 0.1 / math.sqrt(D))
+
+    cand_keep: list[int] = []
+    for i in np.argsort(-finite_lp):
+        if not np.isfinite(lp_end[i]) or lp_end[i] < lp_max - 30.0:
+            continue
+        if D > 64 and i != best_i and score_rms[i] > score_limit:
+            continue
+        dup = any(float(np.sqrt(np.mean(((Xh[i] - Xh[j]) / s_ref) ** 2))) <= 1.25 for j in cand_keep)
+        if not dup:
+            cand_keep.append(int(i))
+        if len(cand_keep) >= 6:
+            break
+    if not cand_keep:
+        cand_keep = [0]
+        lp_end = np.where(np.isfinite(lp_end), lp_end, -1e300)
+
+    keep = _numenomics_separated_modes(oracle, Xh, lp_end, cand_keep)
+
+    # Refine the diagonal scales for up to three discovered modes.
+    sds: list[np.ndarray] = []
+    for rank_k, i in enumerate(keep):
+        if i == best_i:
+            sd_k = s_ref.copy()
+        elif rank_k < 3:
+            sd_k = _numenomics_rademacher_scale(oracle, Xh[i], rng)
+        else:
+            sd_k = s_ref.copy()
+        sds.append(sd_k)
+
+    modes: list[dict[str, Any]] = []
+    for k, i in enumerate(keep):
+        sd = np.clip(sds[k], sds[0] / 5.0, sds[0] * 5.0) if k > 0 else sds[0].copy()
+        mu = Xh[i].copy()
+        if D > 128 and len(keep) == 1:
+            mu, sd = _numenomics_typical_start(oracle, mu, sd, rng)
+            # Mode secants are local. Estimate directions at the new center from W1.
+            U_i, lam_i = np.zeros((D, 0)), np.zeros(0)
+        else:
+            U_i, lam_i = _numenomics_dplr_from_pairs(Sh[i], Yh[i], sd)
+        modes.append({"mu": mu, "lp": float(lp_end[i]), "s": sd, "U": U_i, "lam": lam_i})
+    B = len(modes)
+
+    logmass = np.array([m["lp"] for m in modes], dtype=np.float64)
+    logmass = logmass - logmass.max()
+    rm = np.exp(logmass)
+    # Keep proposal weights balanced across discovered modes (r cancels out of cold pi_1 = p!)
+    rm = np.maximum(rm / rm.sum(), 0.25 / float(B))
+    rm = rm / rm.sum()
+
+    if B == 1:
+        # Unimodal / hierarchical / regression: single adaptive typical-set chart
+        charts = [modes[0]]
+        r_host = np.array([1.0], dtype=np.float64)
+    else:
+        # Multimodal: symmetric mixture-barycenter bridge chart 0 + mode charts 1..B
+        mu_bar = np.sum(rm[:, None] * np.stack([m["mu"] for m in modes], axis=0), axis=0)
+        var_bar = np.sum(
+            rm[:, None] * np.stack([(m["mu"] - mu_bar) ** 2 + m["s"] ** 2 for m in modes], axis=0),
+            axis=0,
+        )
+        broad = {
+            "mu": mu_bar,
+            "lp": float(np.max([m["lp"] for m in modes])),
+            "s": np.clip(1.35 * np.sqrt(np.maximum(var_bar, 1e-8)), 1e-3, 1e2),
+            "U": np.zeros((D, 0), dtype=np.float64),
+            "lam": np.zeros(0, dtype=np.float64),
+        }
+        charts = [broad] + modes
+        w0 = 0.04
+        r_host = np.concatenate([[w0], (1.0 - w0) * rm])
+
+    n_ch = len(charts)
+    mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all = _pack_chart_tables(charts, r_host, D)
+
+    # ---------------- M1c: pilot PSIS gate (+ gentle inflation if k_hat > 0.3) ----------------
+    def _host_harm_logpdf(theta_arr: np.ndarray, j: int) -> np.ndarray:
+        z = (theta_arr - mu_all[j]) / s_all[j]
+        quad = np.sum(z * z, axis=1)
+        if np.any(np.abs(U_all[j]) > 0):
+            az = z @ U_all[j]
+            quad = quad + np.sum((lam_all[j] - 1.0)[None, :] * az * az, axis=1)
+        return -0.5 * quad + harm_const[j] - 0.5 * D * math.log(2.0 * math.pi)
+
+    M_pilot = 256
+    ch_pilot = rng.choice(n_ch, size=M_pilot, p=r_all[:n_ch])
+    z_pilot = rng.standard_normal((M_pilot, D))
+    th_pilot = mu_all[ch_pilot] + s_all[ch_pilot] * z_pilot
+    lp_pilot, _ = oracle(th_pilot)
+    logq = np.logaddexp.reduce(
+        [math.log(max(r_all[j], 1e-300)) + _host_harm_logpdf(th_pilot, j) for j in range(n_ch)],
+        axis=0,
+    )
+    khat = _numenomics_psis_khat(lp_pilot - logq)
+    radial_f2 = bool(khat > 0.3)
+    if radial_f2:
+        for ch_idx in range(n_ch):
+            mult = 1.35 if (B >= 2 and ch_idx == 0) else 1.20
+            charts[ch_idx]["s"] = np.clip(charts[ch_idx]["s"] * mult, 1e-4, 1e2)
+        mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all = _pack_chart_tables(charts, r_host, D)
+
+    _t_pilot = _time.perf_counter() - t_start
+
+    # ---------------- Fused XLA multi-window transition kernel ----------------
+    R_rungs = 2 if B >= 2 else 1
+    beta_host = np.ones(C, dtype=np.float64) if R_rungs == 1 else np.concatenate(
+        [np.ones(C // 2, dtype=np.float64), np.full(C - C // 2, 0.35, dtype=np.float64)]
+    )
+    beta_j = jnp.asarray(beta_host)
+    beta_col_j = jnp.asarray(beta_host[:, None])
+    c1mb_half_j = jnp.asarray((1.0 - beta_host) * 0.5)
+    n_cold = int(np.sum(beta_host == 1.0))
+    cold_idx = jnp.asarray(np.flatnonzero(beta_host == 1.0).astype(np.int32))
+    L = _NUME_L
+    K_CHUNK = _NUME_K_CHUNK
+    arC = jnp.asarray(np.arange(C, dtype=np.int32))
+    arB = jnp.asarray(np.arange(_NUME_BMAX, dtype=np.int32))
+    s_slots = jnp.asarray(np.arange(L + 1, dtype=np.int32)[:, None])
+    k_steps = jnp.asarray(np.arange(L, dtype=np.int32))
+
+    _partner_host = []
+    for _parity in (0, 1):
+        _half = C // 2
+        _off = 0 if _parity == 0 else _half // 2
+        _p = np.empty(C, dtype=np.int32)
+        _p[:_half] = _half + ((np.arange(_half)) + _off) % _half
+        _p[_half:] = (np.arange(_half) - _off) % _half
+        _partner_host.append(_p)
+    partner_table_j = jnp.asarray(np.stack(_partner_host, axis=0), dtype=jnp.int32)
+
+    lp_and_grad_batch = oracle.vg
+
+    def _u_proj(U_b, v_b):
+        return jnp.sum(U_b * v_b[:, :, None], axis=1)
+
+    def _u_lift(U_b, a_b):
+        return jnp.sum(U_b * a_b[:, None, :], axis=2)
+
+    def harm_of(theta_b, chart_b, mu_b, s_b, U_b, lam_b, hc_arr):
+        z = (theta_b - mu_b) / s_b
+        az = _u_proj(U_b, z)
+        quad = jnp.sum(z * z, axis=1) + jnp.sum((lam_b - 1.0) * az * az, axis=1)
+        return -0.5 * quad + hc_arr[chart_b]
+
+    @jax.jit
+    def step_window(
+        th_w,
+        lp_w,
+        g_w,
+        ch_w,
+        key_w,
+        h_w,
+        eta_h,
+        parity_w,
+        mu_j,
+        s_j,
+        U_j,
+        lam_j,
+        hc_j,
+        r_j,
+        log1mr_j,
+    ):
+        key_w, k_row, k_jmp, k_deo = jax.random.split(key_w, 4)
+
+        # ---- 1. Fused reversible ROW-MHMC window (single scan of length L) ----
+        kp, kj, ku, ka = jax.random.split(k_row, 4)
+        pz0 = jax.random.normal(kp, (C, D), dtype=jnp.float64)
+        J = jax.random.randint(kj, (C,), 0, L + 1).astype(jnp.int32)
+        u_sel = jax.random.uniform(ku, (C,), dtype=jnp.float64)
+        u_acc = jax.random.uniform(ka, (C,), dtype=jnp.float64)
+
+        mu = mu_j[ch_w]
+        s = s_j[ch_w]
+        U = U_j[ch_w]
+        lam = lam_j[ch_w]
+
+        lam_m1 = lam - 1.0
+        sq = jnp.sqrt(lam)
+        hh = h_w * sq
+        c_trig = jnp.cos(hh)
+        sh = jnp.sin(hh)
+        sn_p = sh / sq
+        dc_p = -sq * sh
+        bs = beta_col_j * s
+        cos_h = jnp.cos(h_w)
+        sin_h = jnp.sin(h_w)
+
+        z0 = (th_w - mu) / s
+        az0 = _u_proj(U, z0)
+        zp0 = z0 - _u_lift(U, az0)
+        quad0 = jnp.sum(zp0 * zp0, axis=1) + jnp.sum(lam * az0 * az0, axis=1)
+        H0 = -(beta_j * lp_w) + c1mb_half_j * quad0 + 0.5 * jnp.sum(pz0 * pz0, axis=1)
+
+        def split_scan_step(st_carry, k_idx):
+            z_b, pz_b, g_b, z_f, pz_f, g_f = st_carry
+            is_back = k_idx < J
+            is_back_col = is_back[:, None]
+            sign = jnp.where(is_back, -1.0, 1.0)
+            sign_col = sign[:, None]
+            z_cur = jnp.where(is_back_col, z_b, z_f)
+            pz_cur = jnp.where(is_back_col, pz_b, pz_f)
+            g_cur = jnp.where(is_back_col, g_b, g_f)
+
+            sn_s = sign_col * sn_p
+            dc_s = sign_col * dc_p
+            az = _u_proj(U, z_cur)
+            lamz = z_cur + _u_lift(U, lam_m1 * az)
+            pz1 = pz_cur + (0.5 * h_w) * sign_col * (bs * g_cur + beta_col_j * lamz)
+            ap = _u_proj(U, pz1)
+            zp = z_cur - _u_lift(U, az)
+            pp = pz1 - _u_lift(U, ap)
+            par_z = c_trig * az + sn_s * ap
+            par_p = dc_s * az + c_trig * ap
+            perp_z_new = cos_h * zp + sin_h * (sign_col * pp)
+            perp_p_new = -sin_h * (sign_col * zp) + cos_h * pp
+            z1 = perp_z_new + _u_lift(U, par_z)
+            pz_mid = perp_p_new + _u_lift(U, par_p)
+            th1 = mu + s * z1
+            lp1, g1 = lp_and_grad_batch(th1)
+            lamz1 = z1 + _u_lift(U, lam_m1 * par_z)
+            pz2 = pz_mid + (0.5 * h_w) * sign_col * (bs * g1 + beta_col_j * lamz1)
+            quad1 = jnp.sum(perp_z_new * perp_z_new, axis=1) + jnp.sum(lam * par_z * par_z, axis=1)
+            H1_raw = -(beta_j * lp1) + c1mb_half_j * quad1 + 0.5 * jnp.sum(pz2 * pz2, axis=1)
+            ok1 = (
+                jnp.isfinite(H1_raw)
+                & jnp.isfinite(lp1)
+                & jnp.all(jnp.isfinite(z1), axis=1)
+                & jnp.all(jnp.isfinite(pz2), axis=1)
+            )
+            H1 = jnp.where(ok1, H1_raw, jnp.inf)
+            next_carry = (
+                jnp.where(is_back_col, z1, z_b),
+                jnp.where(is_back_col, pz2, pz_b),
+                jnp.where(is_back_col, g1, g_b),
+                jnp.where(is_back_col, z_f, z1),
+                jnp.where(is_back_col, pz_f, pz2),
+                jnp.where(is_back_col, g_f, g1),
+            )
+            return next_carry, (z1, lp1, g1, H1)
+
+        _, (Z_out, LP_out, G_out, H_out) = jax.lax.scan(
+            split_scan_step, (z0, pz0, g_w, z0, pz0, g_w), k_steps
+        )
+        J_row = J[None, :]
+        perm = jnp.where(s_slots <= J_row, J_row - s_slots, s_slots)
+        Zst = jnp.take_along_axis(jnp.concatenate([z0[None], Z_out], axis=0), perm[:, :, None], axis=0)
+        LPst = jnp.take_along_axis(jnp.concatenate([lp_w[None], LP_out], axis=0), perm, axis=0)
+        Gst = jnp.take_along_axis(jnp.concatenate([g_w[None], G_out], axis=0), perm[:, :, None], axis=0)
+        Hst = jnp.take_along_axis(jnp.concatenate([H0[None], H_out], axis=0), perm, axis=0)
+
+        H_min = jnp.min(Hst, axis=0, keepdims=True)
+        w = jax.nn.softmax(-(Hst - H_min), axis=0)
+        Z_clean = jnp.where(jnp.isfinite(Zst), jnp.clip(Zst, -1e6, 1e6), 0.0)
+        zbar = jnp.sum(w[:, :, None] * Z_clean, axis=0)
+        rms = jnp.sqrt(jnp.sum(w * jnp.sum((Z_clean - zbar[None]) ** 2, axis=2), axis=0) / float(D)) + 1e-12
+        Uf = (Z_clean - zbar[None]) / rms[None, :, None]
+        Uf_c = jnp.transpose(Uf, (1, 0, 2))
+        Gf = jnp.transpose(jnp.matmul(Uf_c, jnp.swapaxes(Uf_c, 1, 2)), (1, 2, 0)) / float(D)
+        Pmat = w[None, :, :] * jnp.clip(1.0 - _NUME_ETA * Gf, 0.2, 2.0)
+        Zn = jnp.sum(Pmat, axis=1)
+        PJ = jnp.take_along_axis(Pmat, J[None, None, :], axis=0)[0]
+        cum = jnp.cumsum(PJ, axis=0)
+        cum = cum / jnp.maximum(cum[-1:, :], 1e-300)
+        l_idx = jnp.clip(jnp.sum(cum < u_sel[None, :], axis=0), 0, L).astype(jnp.int32)
+        log_alpha = jnp.log(Zn[J, arC] + 1e-300) - jnp.log(Zn[l_idx, arC] + 1e-300)
+        acc = (
+            (jnp.log(jnp.maximum(u_acc, 1e-300)) < log_alpha)
+            & (w[l_idx, arC] > 0.0)
+            & jnp.isfinite(Hst[l_idx, arC])
+        )
+        moved = acc & (l_idx != J)
+        z_sel = Zst[l_idx, arC]
+        th_w = jnp.where(acc[:, None], mu + s * z_sel, th_w)
+        lp_w = jnp.where(acc, LPst[l_idx, arC], lp_w)
+        g_w = jnp.where(acc[:, None], Gst[l_idx, arC], g_w)
+
+        # Monotonic off-origin trajectory energy conservation statistic for h adaptation
+        h_stat = jnp.mean(jnp.exp(jnp.clip(H0[None, :] - H_out, -60.0, 0.0)), axis=0)
+        h_cold = jnp.mean(h_stat[cold_idx])
+        h_cand = jnp.clip(h_w * jnp.exp(eta_h * (h_cold - 0.72)), 5e-3, 1.0)
+        h_next = jnp.where(eta_h > 0.0, h_cand, h_w)
+
+        if n_ch >= 2:
+            # ---- 2. Non-self DPLR-whitened chart jump ----
+            kb, ka_j = jax.random.split(k_jmp, 2)
+            probs = jnp.where(arB[None, :] == ch_w[:, None], 0.0, r_j[None, :])
+            cum_p = jnp.cumsum(probs, axis=1)
+            cum_p = cum_p / jnp.maximum(cum_p[:, -1:], 1e-300)
+            u_b = jax.random.uniform(kb, (C, 1), dtype=jnp.float64)
+            b = jnp.clip(jnp.sum(cum_p < u_b, axis=1), 0, n_ch - 1).astype(jnp.int32)
+
+            mu_a, s_a, U_a, lam_a = mu_j[ch_w], s_j[ch_w], U_j[ch_w], lam_j[ch_w]
+            mu_b, s_b, U_b, lam_b = mu_j[b], s_j[b], U_j[b], lam_j[b]
+            z_a = (th_w - mu_a) / s_a
+            az_a = _u_proj(U_a, z_a)
+            xi = z_a + _u_lift(U_a, (jnp.sqrt(lam_a) - 1.0) * az_a)
+            axi_b = _u_proj(U_b, xi)
+            z_b = xi + _u_lift(U_b, (1.0 / jnp.sqrt(lam_b) - 1.0) * axi_b)
+            th_p = mu_b + s_b * z_b
+            lp_p, g_p = lp_and_grad_batch(th_p)
+            harm_a = harm_of(th_w, ch_w, mu_a, s_a, U_a, lam_a, hc_j)
+            harm_b = harm_of(th_p, b, mu_b, s_b, U_b, lam_b, hc_j)
+            log_pi_ratio = (harm_b + beta_j * (lp_p - harm_b)) - (harm_a + beta_j * (lp_w - harm_a))
+            log_jac = hc_j[ch_w] - hc_j[b]
+            log_q_ratio = log1mr_j[ch_w] - log1mr_j[b]
+            log_alpha_j = log_pi_ratio + log_jac + log_q_ratio
+            valid_b = (b != ch_w) & (r_j[b] > 0.0) & jnp.isfinite(lp_p)
+            acc_j = valid_b & (
+                jnp.log(jnp.maximum(jax.random.uniform(ka_j, (C,), dtype=jnp.float64), 1e-300)) < log_alpha_j
+            )
+            th_w = jnp.where(acc_j[:, None], th_p, th_w)
+            lp_w = jnp.where(acc_j, lp_p, lp_w)
+            g_w = jnp.where(acc_j[:, None], g_p, g_w)
+            ch_w = jnp.where(acc_j, b, ch_w)
+
+        if R_rungs >= 2:
+            # ---- 3. DEO residual-PT swap (0 oracle calls) ----
+            partner = partner_table_j[parity_w & 1]
+            mu_d, s_d, U_d, lam_d = mu_j[ch_w], s_j[ch_w], U_j[ch_w], lam_j[ch_w]
+            harm_d = harm_of(th_w, ch_w, mu_d, s_d, U_d, lam_d, hc_j)
+            Rc = lp_w - harm_d
+            log_alpha_d = (beta_j - beta_j[partner]) * (Rc[partner] - Rc)
+            u_half = jax.random.uniform(k_deo, (C // 2,), dtype=jnp.float64)
+            u_ext = jnp.concatenate([u_half, u_half])
+            acc_d = jnp.log(jnp.maximum(u_ext[jnp.minimum(arC, partner)], 1e-300)) < log_alpha_d
+            th_w = jnp.where(acc_d[:, None], th_w[partner], th_w)
+            lp_w = jnp.where(acc_d, lp_w[partner], lp_w)
+            g_w = jnp.where(acc_d[:, None], g_w[partner], g_w)
+            ch_w = jnp.where(acc_d, ch_w[partner], ch_w)
+
+        acc_cold_n = jnp.sum(acc[cold_idx].astype(jnp.float64))
+        mov_cold_n = jnp.sum(moved[cold_idx].astype(jnp.float64))
+        return (
+            (th_w, lp_w, g_w, ch_w, key_w, h_next),
+            (th_w[cold_idx], g_w[cold_idx], ch_w[cold_idx], acc_cold_n, mov_cold_n, h_cold),
+        )
+
+    parity_j = (jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32))
+
+    def run_chunk(
+        theta_in,
+        lp_in,
+        g_in,
+        chart_in,
+        key_in,
+        h_in,
+        eta_h_j,
+        parity0_int: int,
+        mu_j,
+        s_j,
+        U_j,
+        lam_j,
+        hc_j,
+        r_j,
+        log1mr_j,
+    ):
+        state = (theta_in, lp_in, g_in, chart_in, key_in, h_in)
+        ths, gs, chs, accs, movs, hcs = [], [], [], [], [], []
+        for w_off in range(K_CHUNK):
+            state, out_w = step_window(
+                *state,
+                eta_h_j,
+                parity_j[(parity0_int + w_off) & 1],
+                mu_j,
+                s_j,
+                U_j,
+                lam_j,
+                hc_j,
+                r_j,
+                log1mr_j,
+            )
+            ths.append(out_w[0])
+            gs.append(out_w[1])
+            chs.append(out_w[2])
+            accs.append(out_w[3])
+            movs.append(out_w[4])
+            hcs.append(out_w[5])
+        return state, (ths, gs, chs, accs, movs, hcs)
+
+    # ---------------- Initialization on z0 ~ N(0, I_D) ----------------
+    chart_np = rng.choice(n_ch, size=C, p=r_all[:n_ch]).astype(np.int32)
+    z_init = rng.standard_normal((C, D))
+    if radial_f2 and n_ch >= 2:
+        broad_mask = chart_np == 0
+        if np.any(broad_mask):
+            z_init[broad_mask] = _radial_f2_inflate(z_init[broad_mask])
+    theta_np = mu_all[chart_np] + s_all[chart_np] * z_init
+    lp_np, g_np = oracle(theta_np)
+    chart = jnp.asarray(chart_np, dtype=jnp.int32)
+    theta = jnp.asarray(theta_np, dtype=jnp.float64)
+    lp = jnp.asarray(lp_np, dtype=jnp.float64)
+    g = jnp.asarray(g_np, dtype=jnp.float64)
+
+    mu_j = jnp.asarray(mu_all)
+    s_j = jnp.asarray(s_all)
+    U_j = jnp.asarray(U_all)
+    lam_j = jnp.asarray(lam_all)
+    hc_j = jnp.asarray(harm_const)
+    r_j = jnp.asarray(r_all)
+    log1mr_j = jnp.asarray(log1mr_all)
+
+    key = jax.random.PRNGKey(int(seed) & 0x7FFFFFFF)
+    h0 = 0.35 if D <= 128 else max(0.18, 0.35 * (128.0 / D) ** 0.25)
+    h_j = jnp.asarray(h0, dtype=jnp.float64)
+    calls_per_win = L + (1 if n_ch >= 2 else 0)
+    total_chunk_calls = 0
+
+    # ---------------- Warmup Stage W1: enter typical set & collect draws ----------------
+    w1_etas = (0.50, 0.35, 0.25, 0.20)[:_NUME_W1_CHUNKS]
+    w1_th_list: list[np.ndarray] = []
+    w1_g_list: list[np.ndarray] = []
+    w1_ch_list: list[np.ndarray] = []
+    _chunk_times: list[float] = []
+    parity_ctr = 0
+
+    for c_idx, eta_val in enumerate(w1_etas):
+        _tc0 = _time.perf_counter()
+        (theta, lp, g, chart, key, h_j), (th_c, g_c, ch_c, _, _, _) = run_chunk(
+            theta,
+            lp,
+            g,
+            chart,
+            key,
+            h_j,
+            jnp.asarray(eta_val, dtype=jnp.float64),
+            parity_ctr & 1,
+            mu_j,
+            s_j,
+            U_j,
+            lam_j,
+            hc_j,
+            r_j,
+            log1mr_j,
+        )
+        th_c[-1].block_until_ready()
+        _chunk_times.append(round(_time.perf_counter() - _tc0, 4))
+        total_chunk_calls += 1
+        parity_ctr += K_CHUNK
+        if c_idx >= _NUME_W1_CHUNKS // 2:
+            th_h, g_h, ch_h = jax.device_get((th_c, g_c, ch_c))
+            w1_th_list.append(np.stack(th_h, axis=0).astype(np.float64).reshape(-1, D))
+            w1_g_list.append(np.stack(g_h, axis=0).astype(np.float64).reshape(-1, D))
+            w1_ch_list.append(np.stack(ch_h, axis=0).astype(np.int32).reshape(-1))
+
+    # ---------------- Typical-Set Metric & Score-Fisher DPLR Polish ----------------
+    Theta_w = np.concatenate(w1_th_list, axis=0)
+    G_w = np.concatenate(w1_g_list, axis=0)
+    Chart_w = np.concatenate(w1_ch_list, axis=0)
+
+    if B == 1:
+        mu_typ, s_typ, U_typ, lam_typ = _numenomics_typical_chart(
+            Theta_w,
+            G_w,
+            charts[0]["s"],
+            n_ind_chains=n_cold,
+            update_mu=True,
+            mu_prev=charts[0]["mu"],
+            allow_soft_cov=True,
+        )
+        charts[0] = {"mu": mu_typ, "lp": charts[0]["lp"], "s": s_typ, "U": U_typ, "lam": lam_typ}
+    else:
+        for k_mode in range(1, n_ch):
+            mask_k = Chart_w == k_mode
+            if int(np.sum(mask_k)) >= 64:
+                mu_k, s_k_w1, _, _ = _numenomics_typical_chart(
+                    Theta_w[mask_k],
+                    G_w[mask_k],
+                    charts[k_mode]["s"],
+                    n_ind_chains=max(8, n_cold // B),
+                    update_mu=False,
+                    mu_prev=charts[k_mode]["mu"],
+                    allow_soft_cov=False,
+                )
+                # Gently shrink W1 typical-set scale toward mode Hessian scale and refit
+                # deterministic secant DPLR in the updated s_k basis so cross-mode jumps stay aligned.
+                s_k = np.exp(0.70 * np.log(charts[k_mode]["s"]) + 0.30 * np.log(s_k_w1))
+                orig_idx = keep[k_mode - 1]
+                U_use, lam_use = _numenomics_dplr_from_pairs(Sh[orig_idx], Yh[orig_idx], s_k)
+                charts[k_mode] = {"mu": mu_k, "lp": charts[k_mode]["lp"], "s": s_k, "U": U_use, "lam": lam_use}
+        mu_bar = np.sum(rm[:, None] * np.stack([charts[k + 1]["mu"] for k in range(B)], axis=0), axis=0)
+        var_bar = np.sum(
+            rm[:, None] * np.stack([(charts[k + 1]["mu"] - mu_bar) ** 2 + charts[k + 1]["s"] ** 2 for k in range(B)], axis=0),
+            axis=0,
+        )
+        charts[0]["mu"] = mu_bar
+        charts[0]["s"] = np.clip(1.35 * np.sqrt(np.maximum(var_bar, 1e-8)), 1e-3, 1e2)
+
+    # Freeze chart tables for W2 and Production (same shapes -> ZERO XLA recompilation!)
+    mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all = _pack_chart_tables(charts, r_host, D)
+    mu_j = jnp.asarray(mu_all)
+    s_j = jnp.asarray(s_all)
+    U_j = jnp.asarray(U_all)
+    lam_j = jnp.asarray(lam_all)
+    hc_j = jnp.asarray(harm_const)
+    r_j = jnp.asarray(r_all)
+    log1mr_j = jnp.asarray(log1mr_all)
+
+    # ---------------- Warmup Stage W2: adapt ONLY h under frozen charts ----------------
+    w2_etas = (0.35, 0.18)[:_NUME_W2_CHUNKS]
+    _w2_times: list[float] = []
+    for eta_val in w2_etas:
+        _tc0 = _time.perf_counter()
+        (theta, lp, g, chart, key, h_j), (th_c, _, _, _, _, _) = run_chunk(
+            theta,
+            lp,
+            g,
+            chart,
+            key,
+            h_j,
+            jnp.asarray(eta_val, dtype=jnp.float64),
+            parity_ctr & 1,
+            mu_j,
+            s_j,
+            U_j,
+            lam_j,
+            hc_j,
+            r_j,
+            log1mr_j,
+        )
+        th_c[-1].block_until_ready()
+        dt_c = _time.perf_counter() - _tc0
+        _w2_times.append(dt_c)
+        _chunk_times.append(round(dt_c, 4))
+        total_chunk_calls += 1
+        parity_ctr += K_CHUNK
+
+    # Freeze h strictly before stationary production
+    h_final = float(jax.device_get(h_j))
+    h_frozen_j = jnp.asarray(h_final, dtype=jnp.float64)
+    eta_zero_j = jnp.asarray(0.0, dtype=jnp.float64)
+    t_chunk = max(float(np.median(_w2_times)) if _w2_times else 0.05, 1e-4)
+    t_win = t_chunk / float(K_CHUNK)
+    _t_burn = _time.perf_counter() - t_start
+
+    # ---------------- Stationary Production under WALL_CAP_S guardrail ----------------
+    rem_s = max(0.0, _NUME_WALL_CAP_S - _t_burn)
+    max_chunks = 32 if B >= 2 else 24
+    n_prod_chunks = int(min(max_chunks, max(4, int(rem_s / (t_chunk * 1.10)))))
+
+    rec_chunks: list[np.ndarray] = []
+    acc_total = 0.0
+    mov_total = 0.0
+    for p_idx in range(n_prod_chunks):
+        if p_idx >= 4 and (_time.perf_counter() - t_start) + t_chunk > _NUME_WALL_CAP_S:
+            break
+        (theta, lp, g, chart, key, h_frozen_j), (th_c, _, _, acc_c, mov_c, _) = run_chunk(
+            theta,
+            lp,
+            g,
+            chart,
+            key,
+            h_frozen_j,
+            eta_zero_j,
+            parity_ctr & 1,
+            mu_j,
+            s_j,
+            U_j,
+            lam_j,
+            hc_j,
+            r_j,
+            log1mr_j,
+        )
+        th_h, acc_h, mov_h = jax.device_get((th_c, acc_c, mov_c))
+        rec_chunks.append(np.stack(th_h, axis=0).astype(np.float64))  # (K_CHUNK, n_cold, D)
+        acc_total += float(np.sum(acc_h))
+        mov_total += float(np.sum(mov_h))
+        total_chunk_calls += 1
+        parity_ctr += K_CHUNK
+
+    W_prod = len(rec_chunks) * K_CHUNK
+    if rec_chunks:
+        # Stack to (W_prod, n_cold, D), thin evenly across windows if total draws > cap
+        all_win = np.concatenate(rec_chunks, axis=0)
+        stride = max(1, int(math.ceil((W_prod * n_cold) / float(_NUME_MAX_KEPT_DRAWS))))
+        kept_win = all_win[::stride] if (W_prod // stride) >= 32 else all_win
+        chains = np.ascontiguousarray(np.transpose(kept_win, (1, 0, 2)))  # (n_cold, W_kept, D)
+    else:
+        chains = np.empty((n_cold, 0, D), dtype=np.float64)
+    draws = chains.reshape(-1, D)
+
+    total_windows = total_chunk_calls * K_CHUNK
+    total_oracle_calls = oracle.calls + total_windows * calls_per_win
+    total_oracle_rows = oracle.rows + total_windows * calls_per_win * C
+
+    meta = {
+        "method_id": "numenomics_gpu_t4",
+        "dim": D,
+        "n_modes_B": B,
+        "n_charts": n_ch,
+        "chart_weights_r": [float(x) for x in r_all[:n_ch]],
+        "mode_lps": [float(m["lp"]) for m in modes],
+        "dplr_ranks": [int(ch["lam"].size) for ch in charts],
+        "pilot_khat": float(khat),
+        "radial_f2": radial_f2,
+        "oracle_calls": int(total_oracle_calls),
+        "oracle_rows": int(total_oracle_rows),
+        "L": L,
+        "k_chunk": K_CHUNK,
+        "h_final": h_final,
+        "rungs": R_rungs,
+        "beta_ladder": [float(x) for x in np.unique(beta_host)],
+        "n_cold_chains": n_cold,
+        "windows_prod": W_prod,
+        "windows_kept": int(chains.shape[1]),
+        "prod_accept_cold": acc_total / max(n_cold * W_prod, 1),
+        "prod_move_cold": mov_total / max(n_cold * W_prod, 1),
+        "seconds_per_window_burn": float(t_win),
+        "chunk_times_s": _chunk_times,
+        "t_m1": float(_t_m1),
+        "t_pilot": float(_t_pilot),
+        "t_burn": float(_t_burn),
+        "elapsed_s": float(_time.perf_counter() - t_start),
+        "draws_finite": bool(np.all(np.isfinite(draws))) if draws.size else False,
+    }
+    print("numenomics_gpu_t4 meta:", json.dumps(meta), flush=True)
+    return draws, chains, meta
+
+
 def _run_numenomics_gpu_t4(
     target: Any,
     seed: int,
     n_chains: int = 4,
     n_warmup: int = 0,
-    n_samples: int = 256,
+    n_samples: int = 1024,
     *,
     measure_warm: bool = False,
 ):
-    """Single-oracle lockstep contender (general-purpose, no case branching).
-
-    Compiles EXACTLY ONE flat FP64 XLA program: jax.jit(jax.vmap(jax.value_and_grad(lp_fn)))
-    with fixed batch C=64. All optimization/sampling logic runs on host using this oracle only.
-    """
-    del n_warmup, measure_warm  # fixed internal schedule; warm not supported
+    """Runner matching _POSTERIOR_RUNNER_FNS signatures. t_start BEFORE compile."""
+    del n_chains, n_warmup, n_samples, measure_warm
     _ensure_jax_imports()
     jax.config.update("jax_enable_x64", True)
-
-    dim = int(target.dim)
+    t_start = time.perf_counter()
     lp_fn = make_jax_log_density(target, dtype="float64")
-    C = 64
+    draws, chains, _meta = _numenomics_gpu_t4_core(lp_fn, int(target.dim), int(seed), t_start=t_start)
+    return draws, chains, float(time.perf_counter() - t_start), None
 
-    # EXACTLY ONE compiled XLA program.
-    oracle = jax.jit(jax.vmap(jax.value_and_grad(lp_fn)))
-    x0 = jnp.zeros((C, dim), dtype=jnp.float64)
-    v0, g0 = oracle(x0)  # compile + warmup
-    v0.block_until_ready()
-    g0.block_until_ready()
-
-    t0 = time.perf_counter()
-    rng = np.random.default_rng(int(seed))
-    total_budget_s = 12.0
-
-    def _eval(x_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        # x_np: (C, dim)
-        v, g = oracle(jnp.asarray(x_np, dtype=jnp.float64))
-        return np.array(v, dtype=np.float64), np.array(g, dtype=np.float64)
-
-    def _eval1(x1: np.ndarray) -> tuple[float, np.ndarray]:
-        # Evaluate a single point by packing into batch (pad with copies).
-        X = np.repeat(np.asarray(x1, dtype=np.float64)[None, :], C, axis=0)
-        v, g = _eval(X)
-        return float(v[0]), np.array(g[0], dtype=np.float64)
-
-    # ----------------------- M1: 16 antithetic multi-start damped L-BFGS -----------------------
-    # 16 antithetic pairs = 32 starts, pad to 64.
-    starts = rng.normal(0.0, 2.0, size=(C, dim)).astype(np.float64)
-    for i in range(16):
-        starts[2 * i + 1] = -starts[2 * i]
-    # keep within a broad box
-    starts = np.clip(starts, -6.0, 6.0)
-
-    x = starts.copy()
-    v, g = _eval(x)
-    # L-BFGS history (small m)
-    m_hist = 6
-    s_hist: list[np.ndarray] = []  # (C,D)
-    y_hist: list[np.ndarray] = []  # (C,D)
-    rho_hist: list[np.ndarray] = []
-
-    def lbfgs_dir(grad: np.ndarray) -> np.ndarray:
-        q = grad.copy()
-        alphas = []
-        for s, y, rho in reversed(list(zip(s_hist, y_hist, rho_hist))):
-            alpha = rho * np.sum(s * q, axis=1, keepdims=True)
-            alphas.append(alpha)
-            q = q - alpha * y
-        if s_hist:
-            s = s_hist[-1]
-            y = y_hist[-1]
-            ys = np.sum(y * s, axis=1, keepdims=True)
-            yy = np.sum(y * y, axis=1, keepdims=True) + 1e-30
-            gamma = np.clip(ys / yy, 1e-6, 1e6)
-            r = gamma * q
-        else:
-            # diagonal scale from grad magnitude
-            scale = 1.0 / (np.mean(np.abs(grad), axis=1, keepdims=True) + 1.0)
-            r = np.clip(scale, 1e-4, 10.0) * q
-        for s, y, rho, alpha in zip(s_hist, y_hist, rho_hist, reversed(alphas)):
-            beta = rho * np.sum(y * r, axis=1, keepdims=True)
-            r = r + s * (alpha - beta)
-        # ascent direction for logp
-        return r
-
-    for _it in range(24):
-        if (time.perf_counter() - t0) > total_budget_s:
-            break
-        d = lbfgs_dir(g)
-        # normalize direction per particle to avoid insane steps
-        d_norm = np.sqrt(np.sum(d * d, axis=1, keepdims=True)) + 1e-12
-        d = d / np.maximum(1.0, d_norm / 5.0)
-        # 4-point Armijo ladder = 1 (64,D) oracle call per iter (evaluate all 4? no: "4-point Armijo ladder = 1 (64,D) call per iter")
-        # Interpret as: pick among 4 step sizes using one batched eval of the best candidate? 
-        # To satisfy literally: evaluate 4 candidates but packed into one (64,D) call by splitting batch.
-        # 16 candidates per ladder point? easier: 4 groups of 16.
-        step_scales = np.array([1.0, 0.3, 0.1, 0.03], dtype=np.float64)
-        # assign each particle one of 4 ladder points in round-robin groups of 16
-        # so one oracle call evaluates all 64 candidates (16 per step size).
-        x_cand = np.empty_like(x)
-        for k, ss in enumerate(step_scales):
-            sl = slice(k * 16, (k + 1) * 16)
-            x_cand[sl] = x[sl] + ss * d[sl]
-        v_cand, g_cand = _eval(x_cand)
-        # For each particle, choose best among its own candidate and also consider smaller step fallbacks
-        # by comparing within its group? Simpler: accept candidate if improved else damp in place.
-        accept = v_cand >= (v - 1e-4 * np.sum(d * d, axis=1))
-        # for non-accepted, try a very small damped step (no extra oracle call)
-        x_new = np.where(accept[:, None], x_cand, x + 0.01 * d)
-        # Need grad/value for damped ones; approximate by keeping old if not accepted
-        v_new = np.where(accept, v_cand, v)
-        g_new = np.where(accept[:, None], g_cand, g)
-        s = x_new - x
-        yv = g_new - g
-        # curvature condition
-        ys = np.sum(s * yv, axis=1)
-        ok = ys > 1e-10
-        if np.any(ok):
-            s_hist.append(np.where(ok[:, None], s, 0.0))
-            y_hist.append(np.where(ok[:, None], yv, 0.0))
-            rho_hist.append(np.where(ok, 1.0 / np.where(ok, ys, 1.0), 0.0))
-            if len(s_hist) > m_hist:
-                s_hist.pop(0); y_hist.pop(0); rho_hist.pop(0)
-        x, v, g = x_new, v_new, g_new
-
-    # Mode dedup (by position proximity)
-    modes_x = []
-    modes_v = []
-    modes_g = []
-    order = np.argsort(-v)
-    for idx in order:
-        xi = x[idx]
-        if not np.all(np.isfinite(xi)) or not np.isfinite(v[idx]):
-            continue
-        if modes_x:
-            dists = [np.linalg.norm(xi - mj) for mj in modes_x]
-            if min(dists) < 0.5 * max(1.0, math.sqrt(dim) * 0.1):
-                continue
-        modes_x.append(xi.copy())
-        modes_v.append(float(v[idx]))
-        modes_g.append(g[idx].copy())
-        if len(modes_x) >= 8:
-            break
-    if not modes_x:
-        modes_x = [np.zeros(dim, dtype=np.float64)]
-        vv, gg = _eval1(modes_x[0])
-        modes_v = [vv]
-        modes_g = [gg]
-    B = len(modes_x)
-    modes_x = np.asarray(modes_x, dtype=np.float64)
-    modes_v = np.asarray(modes_v, dtype=np.float64)
-    modes_g = np.asarray(modes_g, dtype=np.float64)
-
-    # Two-loop inverse-Hessian diagonal scale + secant-pair QR DPLR harmonic eigenbasis (FrozenDplrHarmonic)
-    # Build diagonal scale from secant history (fallback to grad variance proxy).
-    if s_hist and y_hist:
-        S = np.concatenate(s_hist, axis=0)
-        Y = np.concatenate(y_hist, axis=0)
-        ys_all = np.sum(S * Y, axis=1)
-        good = ys_all > 1e-10
-        if np.any(good):
-            Sg = S[good]
-            Yg = Y[good]
-            diag = np.clip(np.sum(Sg * Sg, axis=0) / (np.sum(Sg * Yg, axis=0) + 1e-12), 1e-4, 1e4)
-        else:
-            diag = np.ones(dim, dtype=np.float64)
-    else:
-        diag = np.ones(dim, dtype=np.float64)
-    scale = np.sqrt(np.clip(diag, 1e-6, 1e6))
-
-    # DPLR harmonic eigenbasis from secant pairs via QR
-    k_basis = min(dim, 8, max(1, B * 2))
-    if s_hist:
-        Qmat = np.concatenate(s_hist[-2:], axis=0) if len(s_hist) >= 2 else s_hist[-1]
-        Qmat = Qmat[: max(k_basis, 1)]
-        # orthonormalize in scaled coords
-        M = (Qmat / (scale[None, :] + 1e-12)).T  # (dim, m)
-        # QR
-        try:
-            Qb, _ = np.linalg.qr(M)
-            basis = Qb[:, : min(k_basis, Qb.shape[1])].T  # (k, dim)
-        except Exception:
-            basis = np.zeros((min(k_basis, dim), dim), dtype=np.float64)
-            for i in range(basis.shape[0]):
-                basis[i, i] = 1.0
-    else:
-        basis = np.zeros((min(k_basis, dim), dim), dtype=np.float64)
-        for i in range(basis.shape[0]):
-            basis[i, i] = 1.0
-
-    class FrozenDplrHarmonic:
-        def __init__(self, scale_vec: np.ndarray, basis_vecs: np.ndarray):
-            self.scale = scale_vec
-            self.basis = basis_vecs  # (k, dim), orthonormal
-
-        def lift(self, z: np.ndarray) -> np.ndarray:
-            return z * self.scale
-
-        def project(self, p: np.ndarray) -> np.ndarray:
-            return p / (self.scale + 1e-12)
-
-        def rotate(self, z: np.ndarray, p: np.ndarray, omega: float, dt: float) -> tuple[np.ndarray, np.ndarray]:
-            # exact harmonic rotation in eigenbasis coords; identity off-basis
-            c = math.cos(omega * dt)
-            s = math.sin(omega * dt)
-            z_out = z.copy()
-            p_out = p.copy()
-            for b in self.basis:
-                zb = float(np.dot(b, z_out))
-                pb = float(np.dot(b, p_out))
-                z_out = z_out + ((c - 1.0) * zb + s * pb) * b
-                p_out = p_out + ((-s) * zb + (c - 1.0) * pb) * b
-            return z_out, p_out
-
-    chart = FrozenDplrHarmonic(scale, basis)
-
-    # Defensive broad chart 0 with w_0 = 1 / (2 * (B + 1))
-    # pilot 256-draw PSIS k_hat tail inflation
-    def psis_khat(logw: np.ndarray) -> float:
-        lw = np.asarray(logw, dtype=np.float64)
-        lw = lw[np.isfinite(lw)]
-        if lw.size < 16:
-            return float("inf")
-        lw = lw - np.max(lw)
-        w = np.exp(lw)
-        w = np.sort(w)[::-1]
-        cutoff = max(1, int(0.2 * w.size))
-        tail = w[:cutoff]
-        tail = tail[tail > 0]
-        if tail.size < 8:
-            return 0.0
-        u = np.log(tail / np.min(tail) + 1e-12)
-        # simple Hill estimator as PSIS-k proxy
-        k = float(np.mean(u)) if np.mean(u) > 1e-12 else 0.0
-        return max(0.0, k)
-
-    # Pilot draw from broad chart 0
-    pilot_n = 256
-    pilot = rng.normal(0.0, 3.0, size=(min(pilot_n, C), dim)).astype(np.float64)
-    # evaluate pilot in batches of C
-    pilot_lp = []
-    for i in range(0, pilot.shape[0], C):
-        batch = np.zeros((C, dim), dtype=np.float64)
-        chunk = pilot[i:i+C]
-        batch[:chunk.shape[0]] = chunk
-        vv, _ = _eval(batch)
-        pilot_lp.append(vv[:chunk.shape[0]])
-    pilot_lp = np.concatenate(pilot_lp) if pilot_lp else np.array([-np.inf])
-    # importance weights against broad normal chart
-    logq = -0.5 * np.sum((pilot / 3.0) ** 2, axis=1) - dim * math.log(3.0 * math.sqrt(2.0 * math.pi))
-    khat = psis_khat(pilot_lp - logq)
-    tail_inflate = 1.0 + min(2.0, max(0.0, khat))
-
-    # ----------------------- M2/M3: lockstep split-harmonic ROW-MHMC + chart jumps + DEO PT -----------------------
-    # Prepare 64 chains: assign to modes/charts.
-    n_chains_total = C
-    # chart 0 is broad defensive
-    w0 = 1.0 / (2.0 * (B + 1.0))
-    chart_ids = np.zeros(n_chains_total, dtype=int)
-    # assign some chains to chart 0, rest to modes
-    n_chart0 = max(4, int(round(w0 * n_chains_total)))
-    chart_ids[:n_chart0] = -1  # broad chart 0
-    for i in range(n_chart0, n_chains_total):
-        chart_ids[i] = (i - n_chart0) % B
-
-    x_cur = np.zeros((n_chains_total, dim), dtype=np.float64)
-    for i in range(n_chains_total):
-        cid = int(chart_ids[i])
-        if cid < 0:
-            x_cur[i] = rng.normal(0.0, 3.0 * tail_inflate, size=(dim,))
-        else:
-            x_cur[i] = modes_x[cid] + rng.normal(0.0, 0.2 * tail_inflate, size=(dim,)) * (scale + 1e-3)
-
-    v_cur, g_cur = _eval(x_cur)
-
-    # 2-rung DEO residual PT when B >= 2 separated modes exist
-    use_deo = B >= 2
-    betas = np.ones((n_chains_total,), dtype=np.float64)
-    if use_deo:
-        # assign alternating beta rungs
-        betas[1::2] = 0.35
-
-    def hamiltonian(z: np.ndarray, p: np.ndarray, beta: float, vel: np.ndarray, g_vel: np.ndarray) -> float:
-        # H = -beta * lp(z) + 0.5 * p^T M^{-1} p ; use lp at z (velocity)
-        return -float(beta) * float(vel) + 0.5 * float(np.sum(p * p))
-
-    # ROW-MHMC window parameters
-    Lwin = 8
-    eps = 0.05 * min(1.0, float(np.median(scale)))
-    omega = 1.0
-    eta = 0.2
-
-    samples = []
-    n_collect = max(1, int(n_samples))
-    max_iters = max(32, (n_collect // max(1, n_chains // 4)) + 16)
-
-    for it in range(max_iters):
-        if (time.perf_counter() - t0) > total_budget_s:
-            break
-        # refresh momentum
-        p_cur = rng.normal(0.0, 1.0, size=(n_chains_total, dim)).astype(np.float64)
-
-        # For each chain, build a window of Lwin states using split-harmonic integration.
-        # We do this sequentially per chain but oracle calls are batched across all chains per step.
-        # To keep one-oracle-only and batched C=64, we vectorize: all chains advance in lockstep.
-        # Window states: (L, C, D)
-        Z = np.zeros((Lwin, n_chains_total, dim), dtype=np.float64)
-        P = np.zeros((Lwin, n_chains_total, dim), dtype=np.float64)
-        Hs = np.zeros((Lwin, n_chains_total), dtype=np.float64)
-        Z[0] = x_cur
-        P[0] = p_cur
-        # initial energies use current v_cur
-        Vlp = v_cur.copy()
-        Gcur = g_cur.copy()
-        for j in range(n_chains_total):
-            Hs[0, j] = -betas[j] * Vlp[j] + 0.5 * float(np.dot(P[0, j], P[0, j]))
-
-        # integrate forward for remaining window states
-        for l in range(1, Lwin):
-            z = Z[l-1].copy()
-            p = P[l-1].copy()
-            # palindromic half-kick + exact eigenbasis harmonic rotation + half-kick
-            # half-kick uses grad at z
-            # need grad at z: for l-1==0 we have Gcur, else use Gprev
-            g_z = Gcur if l == 1 else Gprev
-            p = p + 0.5 * eps * (betas[:, None] * g_z)
-            # harmonic rotation per chain (python loop cheap)
-            for j in range(n_chains_total):
-                zj, pj = chart.rotate(z[j], p[j], omega, eps)
-                z[j], p[j] = zj, pj
-            # grad at rotated z (one oracle call for all chains)
-            Vz, Gz = _eval(z)
-            p = p + 0.5 * eps * (betas[:, None] * Gz)
-            Z[l] = z
-            P[l] = p
-            Gprev = Gz
-            Vprev = Vz
-            for j in range(n_chains_total):
-                Hs[l, j] = -betas[j] * Vprev[j] + 0.5 * float(np.dot(p[j], p[j]))
-
-        # ROW-MHMC selection per chain
-        i0 = rng.integers(0, Lwin, size=(n_chains_total,))
-        x_next = x_cur.copy()
-        v_next = v_cur.copy()
-        g_next = g_cur.copy()
-        for j in range(n_chains_total):
-            hj = Hs[:, j]
-            # Boltzmann weights w_j propto exp(-H_j)
-            w = np.exp(-(hj - np.max(hj)))
-            sw = np.sum(w)
-            if not np.isfinite(sw) or sw <= 0:
-                w = np.ones(Lwin) / Lwin
-            else:
-                w = w / sw
-            zbar = np.sum(w[:, None] * Z[:, j, :], axis=0)
-            dz = Z[:, j, :] - zbar[None, :]
-            denom = float(np.max(np.linalg.norm(dz, axis=1))) + 1e-12
-            u = dz / denom
-            ui0 = u[int(i0[j])]
-            score = w * (1.0 - eta * np.sum(u * ui0[None, :], axis=1))
-            score = np.maximum(0.0, score)
-            sscore = float(np.sum(score))
-            if not np.isfinite(sscore) or sscore <= 0:
-                probs = w
-            else:
-                probs = score / sscore
-            pick = int(rng.choice(Lwin, p=probs))
-            x_next[j] = Z[pick, j]
-            # get lp/grad for picked state (we may not have it cached except endpoints)
-            # batch by evaluating selected points in one oracle call
-        # evaluate all selected next states in one oracle call
-        v_next, g_next = _eval(x_next)
-
-        # fixed-z chart jumps (Metropolis between mode charts at same local offset)
-        if B >= 2 and (time.perf_counter() - t0) <= total_budget_s:
-            props = x_next.copy()
-            prop_ids = chart_ids.copy()
-            for j in range(n_chains_total):
-                cid = int(chart_ids[j])
-                if cid >= 0:
-                    k = int(rng.integers(0, B))
-                    if k == cid:
-                        k = (k + 1) % B
-                    # fixed-z: keep local chart offset, swap mode center
-                    props[j] = x_next[j] - modes_x[cid] + modes_x[k]
-                    prop_ids[j] = k
-                else:
-                    # broad chart 0: propose jump to nearest/random mode
-                    k = int(rng.integers(0, B))
-                    props[j] = modes_x[k] + rng.normal(0.0, 0.1, size=(dim,))
-                    prop_ids[j] = k
-            v_prop, g_prop = _eval(props)
-            for j in range(n_chains_total):
-                cid = int(chart_ids[j])
-                # symmetric proposal in mode index; use logp acceptance (fixed-z chart jump)
-                log_alpha = float(v_prop[j] - v_next[j])
-                if math.isfinite(log_alpha) and math.log(rng.random() + 1e-300) < min(0.0, log_alpha):
-                    x_next[j] = props[j]
-                    v_next[j] = float(v_prop[j])
-                    g_next[j] = g_prop[j]
-                    chart_ids[j] = int(prop_ids[j])
-
-        # 2-rung DEO residual PT swap (between adjacent beta rungs)
-        if use_deo:
-            for j in range(0, n_chains_total - 1, 2):
-                b1, b2 = betas[j], betas[j+1]
-                lp1, lp2 = v_next[j], v_next[j+1]
-                # swap prob for residual tempering
-                log_alpha = (b1 - b2) * (lp2 - lp1)
-                if math.isfinite(log_alpha) and math.log(rng.random() + 1e-300) < min(0.0, log_alpha):
-                    x_next[j], x_next[j+1] = x_next[j+1].copy(), x_next[j].copy()
-                    v_next[j], v_next[j+1] = v_next[j+1], v_next[j]
-                    g_next[j], g_next[j+1] = g_next[j+1].copy(), g_next[j].copy()
-
-        x_cur, v_cur, g_cur = x_next, v_next, g_next
-
-        # collect warm-ish samples after a few iters
-        if it >= 4:
-            samples.append(x_cur.copy())
-            if sum(s.shape[0] for s in samples) >= n_collect:
-                # keep collecting a bit for diversity but respect time
-                if len(samples) >= max(8, n_collect // 16):
-                    pass
-
-    if not samples:
-        samples = [x_cur.copy()]
-    draws_arr = np.concatenate(samples, axis=0).astype(np.float64)
-    # return (n_draws, dim) and (n_chains, n_steps, dim)
-    n_steps = len(samples)
-    chains = np.stack(samples, axis=0).swapaxes(0, 1) if n_steps > 0 else draws_arr.reshape(n_chains_total, -1, dim)
-    # chains should be (n_chains, n_draws_per_chain, dim)
-    if chains.ndim != 3:
-        chains = draws_arr.reshape(n_chains_total, -1, dim)
-    flat = chains.reshape(-1, dim)
-    # ensure at least n_samples draws
-    if flat.shape[0] < n_samples:
-        reps = int(math.ceil(n_samples / max(1, flat.shape[0])))
-        flat = np.tile(flat, (reps, 1))[:n_samples]
-    return flat[: max(n_samples, flat.shape[0])], chains, time.perf_counter() - t0, None
 
 
 _POSTERIOR_RUNNER_FNS = {
@@ -1126,17 +1871,22 @@ _POSTERIOR_RUNNER_FNS = {
 }
 
 
+def _select_target(req: dict[str, Any]) -> Any:
+    tgts = build_gpu_t4_targets(scale="t4")
+    if req.get("case_id"):
+        return next(t for t in tgts if t.case_id == req["case_id"])
+    return tgts[int(req["case_idx"])]
+
+
 def _execute_cold_worker_mode(worker_req_path: Path) -> int:
     """Execute one isolated cold-cache posterior worker replicate (strictly 1 execution for cold timing)."""
     _ensure_jax_imports()
     req = json.loads(worker_req_path.read_text(encoding="utf-8"))
     mode = str(req.get("mode", "posterior"))
     if mode == "invariance_gate":
-        case_idx = int(req["case_idx"])
         seed = int(req["seed"])
         out_meta = Path(req["out_meta"])
-        targets = build_gpu_t4_targets(scale="t4")
-        tgt = targets[case_idx]
+        tgt = _select_target(req)
         assert isinstance(tgt, GPUHighDBimodalTarget)
         st = _run_paper02_invariance_gate(tgt, seed=seed)
         out_meta.write_text(
@@ -1165,14 +1915,14 @@ def _execute_cold_worker_mode(worker_req_path: Path) -> int:
         return 0
 
     method_id = str(req["method_id"])
-    case_idx = int(req["case_idx"])
     seed = int(req["seed"])
     out_npz = Path(req["out_npz"])
     out_meta = Path(req["out_meta"])
     measure_warm = bool(req.get("measure_warm", False))
 
-    targets = build_gpu_t4_targets(scale="t4")
-    tgt = targets[case_idx]
+    tgt = _select_target(req)
+    if method_id in {"blackjax_nuts_t4", "jax_hmc_baseline_fp32", "speculative_parallel_hmc"}:
+        _ensure_blackjax()
     fn = _POSTERIOR_RUNNER_FNS[method_id]
     draws, chains, inner_cold_s, warm_wall_s = fn(tgt, seed, measure_warm=measure_warm)
     if not measure_warm:
@@ -1192,9 +1942,24 @@ def _execute_cold_worker_mode(worker_req_path: Path) -> int:
     return 0
 
 
-def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
-    targets = build_gpu_t4_targets(scale="t4")
+def run_gpu_posterior(
+    gpu_meta: dict[str, Any],
+    *,
+    case_ids: list[str] | None = None,
+    method_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    all_targets = build_gpu_t4_targets(scale="t4")
+    known = [t.case_id for t in all_targets]
+    if case_ids is not None:
+        unknown = [c for c in case_ids if c not in known]
+        if unknown:
+            raise SystemExit(f"unknown --cases {unknown}; valid: {known}")
+    sel = [(i, t) for i, t in enumerate(all_targets) if case_ids is None or t.case_id in case_ids]
+    targets = [t for _, t in sel]
+    full_idx = [i for i, _ in sel]
+    # ONLY selected cases are built/scored (stage isolation: no val/holdout leakage in Stage A)
     base_case_specs = [t.build_case_spec() for t in targets]
+    referee_cache: dict[str, Any] = {}
     n_reps = 2
 
     # Every replicate executes inside a fresh isolated cold-cache subprocess via `run_cold_subprocess`
@@ -1247,6 +2012,9 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
         ),
     ]
 
+    if method_ids is not None:
+        runners = [r for r in runners if r[0] in method_ids]
+
     results = []
     for method_id, role, prec, tmode, access, summary, require_invariance in runners:
         print(f"\n=== GPU T4 posterior: {method_id} ===", flush=True)
@@ -1254,7 +2022,8 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
         verifier_reports: dict[tuple[str, str] | tuple[str, str, int], StationarityReport] = {}
         method_case_specs = []
         supports_dynamic_warm = method_id in {"blackjax_nuts_t4", "jax_hmc_baseline_fp32"}
-        for c_idx, (tgt, spec) in enumerate(zip(targets, base_case_specs)):
+        for c_pos, (tgt, spec) in enumerate(zip(targets, base_case_specs)):
+            c_idx = full_idx[c_pos]
             if require_invariance and isinstance(tgt, GPUHighDBimodalTarget):
                 method_case_specs.append(replace(spec, require_stationarity=True, require_reversibility=True))
             else:
@@ -1272,6 +2041,7 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
                                 {
                                     "method_id": method_id,
                                     "case_idx": c_idx,
+                                    "case_id": tgt.case_id,
                                     "seed": seed,
                                     "out_npz": str(npz_p),
                                     "out_meta": str(meta_p),
@@ -1294,6 +2064,7 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
                                     {
                                         "mode": "invariance_gate",
                                         "case_idx": c_idx,
+                                        "case_id": tgt.case_id,
                                         "seed": seed,
                                         "out_meta": str(g_meta_p),
                                     }
@@ -1376,6 +2147,7 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
                                     {
                                         "method_id": method_id,
                                         "case_idx": c_idx,
+                                        "case_id": tgt.case_id,
                                         "seed": seed,
                                         "out_npz": str(td_p / "unused.npz"),
                                         "out_meta": str(w_meta_p),
@@ -1443,6 +2215,8 @@ def run_gpu_posterior(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
             subs=subs,
             gpu_meta=gpu_meta,
             verifier_stationarity_reports=verifier_reports or None,
+            targets_by_case={t.case_id: t for t in targets},
+            referee_cache=referee_cache,
         )
         print(f"  => {method_id}: S_std={payload['s_standard']}, S_exp={payload['s_exploratory']}, wall={payload['wall_s_median']}s", flush=True)
         results.append(payload)
@@ -1563,25 +2337,54 @@ def run_gpu_amortized(gpu_meta: dict[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
+_POSTERIOR_METHOD_IDS = {
+    "blackjax_nuts_t4", "jax_hmc_baseline_fp32", "spatial_jit_km_hmc",
+    "speculative_parallel_hmc", "numenomics_gpu_t4",
+}
+_AMORTIZED_METHOD_IDS = {"per_dataset_hmc_t4", "aegis_amortized_exact"}
+
+
+def _parse_id_list(text: str | None) -> list[str] | None:
+    return [s.strip() for s in text.split(",") if s.strip()] if text else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colab GPU T4 benchmark runner.")
     parser.add_argument("--worker-json", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cases", type=str, default=None, help="comma-separated case_ids (stage isolation)")
+    parser.add_argument("--methods", type=str, default=None, help="comma-separated method_ids")
+    parser.add_argument("--skip-amortized", action="store_true")
+    parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
     if args.worker_json is not None:
         return _execute_cold_worker_mode(args.worker_json)
+    case_ids = _parse_id_list(args.cases)
+    method_ids = _parse_id_list(args.methods)
+    if method_ids is not None:
+        unknown = set(method_ids) - _POSTERIOR_METHOD_IDS - _AMORTIZED_METHOD_IDS
+        if unknown:
+            parser.error(f"unknown --methods {sorted(unknown)}; valid: {sorted(_POSTERIOR_METHOD_IDS | _AMORTIZED_METHOD_IDS)}")
+    run_post = method_ids is None or bool(set(method_ids) & _POSTERIOR_METHOD_IDS)
+    run_amor = (not args.skip_amortized) and (method_ids is None or bool(set(method_ids) & _AMORTIZED_METHOD_IDS))
+    if not run_post and not run_amor:
+        parser.error("nothing to run: adjust --methods/--skip-amortized")
     gpu_meta = _gpu_info()
     print("GPU telemetry:", json.dumps(gpu_meta), flush=True)
     runs = []
-    runs.extend(run_gpu_posterior(gpu_meta))
-    runs.extend(run_gpu_amortized(gpu_meta))
+    if run_post:
+        runs.extend(run_gpu_posterior(gpu_meta, case_ids=case_ids, method_ids=method_ids))
+    if run_amor:
+        runs.extend(run_gpu_amortized(gpu_meta))
     bundle = {
         "schema_version": "v3.2-colab-gpu-t4",
         "generated_at": _utc_now(),
         "gpu": gpu_meta,
         "runs": runs,
+        "stage_filter": {"cases": case_ids, "methods": method_ids, "skip_amortized": bool(args.skip_amortized)},
     }
-    OUT_JSON.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
-    print(f"\nWrote {len(runs)} GPU T4 runs to {OUT_JSON}", flush=True)
+    out_path = args.out or OUT_JSON
+    out_path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+    print(f"\nWrote {len(runs)} GPU T4 runs to {out_path}", flush=True)
     return 0
 
 

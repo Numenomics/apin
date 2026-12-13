@@ -121,6 +121,7 @@ def run_one(folder, out, case, data, seed, method, adapters, reference):
 
 
 def artifacts(folder, out):
+    worker = ROOT.parent / "target/cascade/release/numenomics-worker"
     files = [
         *sorted((ROOT / "cross").glob("*.py")),
         ROOT / "cross/posterior.stan",
@@ -131,7 +132,7 @@ def artifacts(folder, out):
         ROOT / "design.py",
         ROOT.parent / "apin_eval/broker.py",
         ROOT.parent / "target/release/apin-broker",
-        *(ROOT.parent / "target/cascade/release" / m for m in RUST),
+        worker,
         *(
             folder / name
             for name in ("posterior.stan", "posterior", "posterior_model.so")
@@ -140,7 +141,11 @@ def artifacts(folder, out):
     ]
     if sha(folder / "posterior.stan") != sha(ROOT / "cross/posterior.stan"):
         raise ValueError("model differs from source")
-    return {str(p): sha(p) for p in files}
+    result = {str(p): sha(p) for p in files}
+    worker_sha = sha(worker)
+    for m in RUST:
+        result[str(ROOT.parent / "target/cascade/release" / m)] = worker_sha
+    return result
 
 
 def run(folder, out):

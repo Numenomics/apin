@@ -6,14 +6,23 @@ import json
 
 import pytest
 
-from apin_eval.split_registry import REGISTRY_PATH, SplitEntry, load_split_registry, parse_registry, validate_entries
+from apin_eval.split_registry import (
+    REGISTRY_PATH,
+    SPLITS,
+    SplitEntry,
+    SplitRegistry,
+    assert_zero_leakage,
+    load_split_registry,
+    parse_registry,
+    validate_entries,
+)
 from harness import models, reference
 
 
 def test_registry_loads_and_partitions() -> None:
     reg = load_split_registry()
     assert set(reg.targets()) == set(reg.by_id)
-    assert set(reg.targets("dev")) | set(reg.targets("val")) | set(reg.targets("holdout")) == set(reg.targets())
+    assert set().union(*(reg.targets(s) for s in SPLITS)) == set(reg.targets())
     assert all(reg.get(t).reference_grade != "C" for t in reg.targets(scorable_only=True))
     with pytest.raises(ValueError):
         reg.targets("train")
@@ -61,3 +70,34 @@ def test_grade_c_matches_reference_disputes() -> None:
         ref = reference.load(t["target_id"])
         bad = ref is None or not ref.halves or bool(reference.disputed(ref).any())
         assert (reg.get(t["target_id"]).reference_grade == "C") == bad, t["target_id"]
+
+
+def test_zero_leakage_across_all_three_splits() -> None:
+    from apin_eval.frontier_stan import FRONTIER_BY_SPLIT
+
+    reg = load_split_registry()
+    assert_zero_leakage(reg)
+    dev, val, hold = reg.targets("dev"), reg.targets("val"), reg.targets("holdout")
+    reg.check_no_leakage(dev, val)
+    reg.check_no_leakage(dev + val, hold)
+    for split, cases in FRONTIER_BY_SPLIT.items():
+        for cid in cases:
+            e = reg.get(cid)
+            assert (e.split, e.reference_grade) == (split, "A"), cid
+            if split != "dev":
+                assert e.bench == "held-out", cid
+    new_fams = {reg.get(c).family_key for s in ("val", "holdout") for c in FRONTIER_BY_SPLIT[s]}
+    assert len(new_fams) == 6 and not new_fams & {e.family_key for e in reg.entries if e.split == "dev"}
+
+
+def test_assert_zero_leakage_rejects_misfiled_frontier_case() -> None:
+    reg = load_split_registry()
+    moved = tuple(
+        SplitEntry(e.target_id, e.source, "fam_moved", "dev", e.reference_grade, e.grade_note, e.bench)
+        if e.target_id == "val_twisted_banana_12d"
+        else e
+        for e in reg.entries
+    )
+    with pytest.raises(ValueError, match="val_twisted_banana_12d"):
+        assert_zero_leakage(SplitRegistry(moved))
+    assert_zero_leakage(SplitRegistry(moved), frontier=False)

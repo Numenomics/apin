@@ -215,13 +215,465 @@ def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) 
         def lp_u(u: Any) -> Any:
             return const - 0.5 * jnp.sum(((u - mu1) @ linv.T) ** 2)
 
+    elif case_id in _SPLIT_CASES:
+        lp_u = _split_lp_u(case_id, data, jnp, lse)
+
+    elif case_id in _FRIENDS_CASES:
+        lp_u = _friends_lp_u(case_id, data, jnp, lse)
+
     else:
-        raise ValueError(f"unknown Frontier case {case_id!r}")
+        raise ValueError(f"unknown Frontier/Friends case {case_id!r}")
 
     def logp(z: Any) -> Any:
         return lp_u(A @ z + b) + logdet_a
 
     return logp
+
+
+_SPLIT_CASES: frozenset[str] = frozenset(
+    {
+        "val_rotated_multidriver_funnel_16d",
+        "val_twisted_banana_12d",
+        "val_logistic_tail_bimodal_8d",
+        "holdout_crossed_hierarchy_20d",
+        "holdout_skew_anisotropic_64d",
+        "holdout_laplace_multimodal_10d",
+    }
+)
+
+_FRIENDS_CASES: frozenset[str] = frozenset(
+    {
+        "friends_few_group_j4",
+        "friends_ordinal_j5_k4",
+        "friends_hmetad_sdt",
+        "friends_gp_lengthscale_funnel",
+        "friends_bnn_xor_moons",
+        "friends_breast_cancer_bnn",
+        "friends_digits_bnn",
+    }
+)
+
+
+def _split_lp_u(case_id: str, data: dict[str, Any], jnp: Any, lse: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    """`log p_u(u)` of the val / holdout targets, built only from ops NumPy shares with `jax.numpy`.
+
+    Constants are read from `data` (the target's `export_data()`), never recomputed by another route.
+    """
+    d = int(data["D"])
+    half_log_2pi = 0.5 * math.log(2.0 * math.pi)
+
+    def arr(key: str) -> Any:
+        return jnp.asarray(np.asarray(data[key], dtype=np.float64))
+
+    def sp(t: Any) -> Any:  # stable softplus == Stan log1p_exp
+        return jnp.maximum(t, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(t)))
+
+    if case_id == "holdout_skew_anisotropic_64d":
+        if str(getattr(jnp, "__name__", "")).startswith("jax"):
+            from jax.scipy.special import ndtr
+        else:
+            from scipy.special import ndtr
+        linv, alpha = arr("Linv"), arr("alpha")
+        c = math.log(2.0) - d * half_log_2pi - float(data["logdet_L"])
+        switch = -30.0  # == frontier_stan.LOG_PHI_SWITCH == the Stan `log_Phi_exact` branch point
+
+        def log_phi(x: Any) -> Any:
+            # Stan twin `log_Phi_exact`; double `where` keeps the unused branch's gradient finite.
+            big = x > switch
+            xb = jnp.where(big, x, 0.0)
+            xs = jnp.where(big, switch - 1.0, x)
+            x2 = xs * xs
+            tail = -0.5 * x2 - jnp.log(-xs) - half_log_2pi + jnp.log1p(-1 / x2 + 3 / x2**2 - 15 / x2**3 + 105 / x2**4)
+            return jnp.where(big, jnp.log(ndtr(xb)), tail)
+
+        def skew(u: Any) -> Any:
+            y = linv @ u
+            return c - 0.5 * jnp.sum(y * y) + log_phi(jnp.sum(alpha * y))
+
+        return skew
+
+    q = arr("Qval")
+    if case_id == "val_rotated_multidriver_funnel_16d":
+        st = float(data["sigma_t"])
+        c = 2.0 * (-math.log(st) - half_log_2pi) - 14.0 * half_log_2pi
+
+        def multidriver(u: Any) -> Any:
+            w = q.T @ u
+            t1, t2 = w[0], w[1]
+            return (
+                c - 0.5 * (t1 * t1 + t2 * t2) / (st * st) - 3.5 * (t1 + t2)
+                - 0.5 * jnp.exp(-t1) * jnp.sum(w[2:9] ** 2) - 0.5 * jnp.exp(-t2) * jnp.sum(w[9:16] ** 2)
+            )
+
+        return multidriver
+    if case_id == "val_twisted_banana_12d":
+        s1, s2, bb = float(data["s1"]), float(data["s2"]), float(data["banana_b"])
+        sr = arr("s_rest")
+        c = -math.log(s1) - math.log(s2) - float(np.sum(np.log(np.asarray(data["s_rest"], dtype=np.float64)))) - d * half_log_2pi
+
+        def banana(u: Any) -> Any:
+            w = q.T @ u
+            r = w[1] - bb * (w[0] ** 2 - s1 * s1)
+            return c - 0.5 * (w[0] / s1) ** 2 - 0.5 * (r / s2) ** 2 - 0.5 * jnp.sum((w[2:] / sr) ** 2)
+
+        return banana
+    if case_id == "val_logistic_tail_bimodal_8d":
+        mu, lw, s = arr("mu"), arr("log_w"), arr("s")
+        c = -float(np.sum(np.asarray(data["log_s"], dtype=np.float64)))
+
+        def logistic(u: Any) -> Any:
+            t = ((q.T @ u)[None, :] - mu) / s[None, :]
+            return lse(lw + c + jnp.sum(-t - 2.0 * sp(-t), axis=1))
+
+        return logistic
+    if case_id == "holdout_crossed_hierarchy_20d":
+        nv = int(data["NV"])
+        lam, sv = arr("Lambda"), arr("sigma_v")
+        c = -float(np.sum(np.log(np.asarray(data["sigma_v"], dtype=np.float64)))) - d * half_log_2pi
+
+        def crossed(u: Any) -> Any:
+            w = q.T @ u
+            v, eff = w[:nv], w[nv:]
+            eta = lam @ v
+            return c - 0.5 * jnp.sum((v / sv) ** 2) - 0.5 * jnp.sum(eta) - 0.5 * jnp.sum(jnp.exp(-eta) * eff**2)
+
+        return crossed
+    if case_id == "holdout_laplace_multimodal_10d":
+        mu, lw, s, cj, p, qs = arr("mu"), arr("log_w"), arr("s"), arr("const_j"), arr("p_shape"), arr("q_shape")
+
+        def beta_logit(u: Any) -> Any:
+            t = ((q.T @ u)[None, :] - mu) / s[None, :]
+            return lse(lw + jnp.sum(cj[None, :] - p[None, :] * sp(-t) - qs[None, :] * sp(t), axis=1))
+
+        return beta_logit
+    raise ValueError(f"unknown Frontier case {case_id!r}")
+
+
+def _friends_lp_u(case_id: str, data: dict[str, Any], jnp: Any, lse: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    """`log p_u(u)` of the 7 Friends Benchmark targets, built from ops shared by NumPy and `jax.numpy`."""
+    half_log_2pi = 0.5 * math.log(2.0 * math.pi)
+    log_2 = math.log(2.0)
+    neg_log_2 = -log_2
+
+    def arr(key: str, dtype: Any = np.float64) -> Any:
+        return jnp.asarray(np.asarray(data[key], dtype=dtype))
+
+    def sp(t: Any) -> Any:
+        return jnp.maximum(t, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(t)))
+
+    def log1m_exp(x: Any) -> Any:
+        near = x > neg_log_2
+        x_near = jnp.where(near, x, neg_log_2)
+        x_far = jnp.where(near, neg_log_2, x)
+        return jnp.where(near, jnp.log(-jnp.expm1(x_near)), jnp.log1p(-jnp.exp(x_far)))
+
+    def log_normal(x: Any, mu: float, sigma: float) -> Any:
+        return -0.5 * ((x - mu) / sigma) ** 2 - math.log(sigma) - half_log_2pi
+
+    def log_half_normal_logscale(log_s: Any, sigma: float) -> Any:
+        s = jnp.exp(log_s)
+        return -0.5 * (s / sigma) ** 2 - math.log(sigma) - half_log_2pi + log_2 + log_s
+
+    if case_id == "friends_few_group_j4":
+        j_dim = int(data["J"])
+        n_j = arr("n_j")
+        y_bar = arr("y_bar")
+        sy = float(data["sigma_y"])
+        smu = float(data["sigma_mu"])
+        stau = float(data["sigma_tau"])
+        inv_sy2 = 1.0 / (sy * sy)
+
+        def few_group(u: Any) -> Any:
+            mu = u[0]
+            log_tau = u[1]
+            theta = u[2 : 2 + j_dim]
+            inv_tau2 = jnp.exp(-2.0 * log_tau)
+            diff = theta - mu
+            return (
+                log_normal(mu, 0.0, smu)
+                + log_half_normal_logscale(log_tau, stau)
+                - 0.5 * jnp.sum(diff * diff) * inv_tau2
+                - j_dim * (log_tau + half_log_2pi)
+                - 0.5 * jnp.sum(n_j * (theta - y_bar) ** 2) * inv_sy2
+            )
+
+        return few_group
+
+    if case_id == "friends_ordinal_j5_k4":
+        n_subj = int(data["n_subj"])
+        n_item = int(data["n_item"])
+        subj_idx = np.asarray(data["subj_idx"], dtype=np.int64) - 1
+        item_idx = np.asarray(data["item_idx"], dtype=np.int64) - 1
+        x_cov = arr("x_cov")
+        y = np.asarray(data["y"], dtype=np.int64)
+        m0 = jnp.asarray((y == 0).astype(np.float64))
+        m1 = jnp.asarray((y == 1).astype(np.float64))
+        m2 = jnp.asarray((y == 2).astype(np.float64))
+        m3 = jnp.asarray((y == 3).astype(np.float64))
+        tv_idx = 5 + n_subj
+
+        def ordinal(u: Any) -> Any:
+            k1 = u[0]
+            d2 = u[1]
+            d3 = u[2]
+            e2 = jnp.exp(d2)
+            e3 = jnp.exp(d3)
+            k2 = k1 + e2
+            k3 = k2 + e3
+            beta = u[3]
+            log_tu = u[4]
+            u_eff = u[5:tv_idx]
+            log_tv = u[tv_idx]
+            v_eff = u[tv_idx + 1 : tv_idx + 1 + n_item]
+
+            lp = (
+                d2
+                + d3
+                + log_normal(k1, 0.0, 2.5)
+                + log_normal(k2, 0.0, 2.5)
+                + log_normal(k3, 0.0, 2.5)
+                + log_normal(beta, 0.0, 2.0)
+                + log_half_normal_logscale(log_tu, 1.0)
+                - 0.5 * jnp.sum(u_eff * u_eff) * jnp.exp(-2.0 * log_tu)
+                - n_subj * (log_tu + half_log_2pi)
+                + log_half_normal_logscale(log_tv, 1.0)
+                - 0.5 * jnp.sum(v_eff * v_eff) * jnp.exp(-2.0 * log_tv)
+                - n_item * (log_tv + half_log_2pi)
+            )
+            eta = u_eff[subj_idx] + v_eff[item_idx] + beta * x_cov
+            c0 = -sp(-(k1 - eta))
+            c1 = -sp(-(k2 - eta)) - sp(k1 - eta) + log1m_exp(-e2)
+            c2 = -sp(-(k3 - eta)) - sp(k2 - eta) + log1m_exp(-e3)
+            c3 = -sp(k3 - eta)
+            return lp + jnp.sum(m0 * c0 + m1 * c1 + m2 * c2 + m3 * c3)
+
+        return ordinal
+
+    if case_id == "friends_hmetad_sdt":
+        if str(getattr(jnp, "__name__", "")).startswith("jax"):
+            from jax.scipy.special import ndtr
+        else:
+            from scipy.special import ndtr
+
+        n_subj = int(data["n_subj"])
+        counts = arr("counts")  # (4, 2, 2, 3)
+        n_r0 = jnp.sum(counts[:, :, 0, :], axis=-1)
+        n_r1 = jnp.sum(counts[:, :, 1, :], axis=-1)
+        sgn = jnp.asarray(np.array([-0.5, 0.5], dtype=np.float64))
+        switch = -30.0
+
+        def log_phi(x: Any) -> Any:
+            big = x > switch
+            xb = jnp.where(big, x, 0.0)
+            xs = jnp.where(big, switch - 1.0, x)
+            x2 = xs * xs
+            tail = -0.5 * x2 - jnp.log(-xs) - half_log_2pi + jnp.log1p(-1.0 / x2 + 3.0 / x2**2 - 15.0 / x2**3 + 105.0 / x2**4)
+            return jnp.where(big, jnp.log(ndtr(xb)), tail)
+
+        def log_phi_diff(a: Any, b: Any) -> Any:
+            neg = (a + b) <= 0.0
+            lo = jnp.where(neg, a, -b)
+            hi = jnp.where(neg, b, -a)
+            l_lo = log_phi(lo)
+            l_hi = log_phi(hi)
+            return l_hi + log1m_exp(l_lo - l_hi)
+
+        def hmetad(u: Any) -> Any:
+            mu_d, log_td = u[0], u[1]
+            mu_c, log_tc = u[2], u[3]
+            mu_lm, log_tm = u[4], u[5]
+            dp = u[6 : 6 + n_subj]
+            c = u[10 : 10 + n_subj]
+            lm = u[14 : 14 + n_subj]
+            inc = u[18:22]
+            e01, e00, e10, e11 = jnp.exp(inc[0]), jnp.exp(inc[1]), jnp.exp(inc[2]), jnp.exp(inc[3])
+
+            lp = (
+                log_normal(mu_d, 1.0, 2.0)
+                + log_normal(mu_c, 0.0, 1.5)
+                + log_normal(mu_lm, 0.0, 1.0)
+                + log_half_normal_logscale(log_td, 1.0)
+                + log_half_normal_logscale(log_tc, 1.0)
+                + log_half_normal_logscale(log_tm, 1.0)
+                + jnp.sum(log_normal(inc, -0.5, 1.0))
+                - 0.5 * jnp.sum((dp - mu_d) ** 2) * jnp.exp(-2.0 * log_td)
+                - n_subj * (log_td + half_log_2pi)
+                - 0.5 * jnp.sum((c - mu_c) ** 2) * jnp.exp(-2.0 * log_tc)
+                - n_subj * (log_tc + half_log_2pi)
+                - 0.5 * jnp.sum((lm - mu_lm) ** 2) * jnp.exp(-2.0 * log_tm)
+                - n_subj * (log_tm + half_log_2pi)
+            )
+
+            md = dp * jnp.exp(lm)
+            c20_1 = c - e01
+            c20_0 = c20_1 - e00
+            c21_0 = c + e10
+            c21_1 = c21_0 + e11
+
+            z1 = c[:, None] - sgn[None, :] * dp[:, None]
+            lp = lp + jnp.sum(n_r0 * log_phi(z1) + n_r1 * log_phi(-z1))
+
+            mu2 = sgn[None, :] * md[:, None]
+            zc = c[:, None] - mu2
+            z00 = c20_0[:, None] - mu2
+            z01 = c20_1[:, None] - mu2
+            z10 = c21_0[:, None] - mu2
+            z11 = c21_1[:, None] - mu2
+
+            lp = lp + jnp.sum(
+                -n_r0 * log_phi(zc)
+                + counts[:, :, 0, 0] * log_phi(z00)
+                + counts[:, :, 0, 1] * log_phi_diff(z00, z01)
+                + counts[:, :, 0, 2] * log_phi_diff(z01, zc)
+                - n_r1 * log_phi(-zc)
+                + counts[:, :, 1, 0] * log_phi_diff(zc, z10)
+                + counts[:, :, 1, 1] * log_phi_diff(z10, z11)
+                + counts[:, :, 1, 2] * log_phi(-z11)
+            )
+            return lp
+
+        return hmetad
+
+    if case_id == "friends_gp_lengthscale_funnel":
+        n = int(data["N"])
+        y_obs = arr("y_obs")
+        sq_dist = arr("sq_dist")
+        eye_jitter = jnp.asarray(1e-6 * np.eye(n, dtype=np.float64))
+
+        def gp_funnel(u: Any) -> Any:
+            log_alpha = u[0]
+            log_ell = u[1]
+            log_sigma = u[2]
+            z_gp = u[3 : 3 + n]
+
+            alpha = jnp.exp(log_alpha)
+            inv_ell2 = jnp.exp(-2.0 * log_ell)
+            inv_s2 = jnp.exp(-2.0 * log_sigma)
+
+            R = jnp.exp(-0.5 * sq_dist * inv_ell2) + eye_jitter
+            L_R = jnp.linalg.cholesky(R)
+            f = alpha * (L_R @ z_gp)
+            r = y_obs - f
+            return (
+                log_half_normal_logscale(log_alpha, 2.0)
+                + log_normal(log_ell, 0.0, 0.7)
+                + log_half_normal_logscale(log_sigma, 1.0)
+                - 0.5 * jnp.sum(z_gp * z_gp)
+                - n * half_log_2pi
+                - 0.5 * jnp.sum(r * r) * inv_s2
+                - n * (log_sigma + half_log_2pi)
+            )
+
+        return gp_funnel
+
+    if case_id == "friends_bnn_xor_moons":
+        d_in = int(data["D_in"])
+        h = int(data["H"])
+        n_w1 = h * d_in
+        X_train = arr("X_train")
+        y_train = arr("y_train")
+        y_sign = 1.0 - 2.0 * y_train
+
+        def moons_bnn(u: Any) -> Any:
+            w1_vec = u[:n_w1]
+            W1 = w1_vec.reshape((h, d_in))
+            b1 = u[n_w1 : n_w1 + h]
+            w2 = u[n_w1 + h : n_w1 + 2 * h]
+            b2 = u[n_w1 + 2 * h]
+            ls_w1 = u[n_w1 + 2 * h + 1]
+            ls_b1 = u[n_w1 + 2 * h + 2]
+            ls_w2 = u[n_w1 + 2 * h + 3]
+
+            act = jnp.tanh(X_train @ W1.T + b1[None, :])
+            logits = act @ w2 + b2
+            return (
+                log_half_normal_logscale(ls_w1, 1.5)
+                + log_half_normal_logscale(ls_b1, 1.5)
+                + log_half_normal_logscale(ls_w2, 1.5)
+                - 0.5 * jnp.sum(w1_vec * w1_vec) * jnp.exp(-2.0 * ls_w1)
+                - n_w1 * (ls_w1 + half_log_2pi)
+                - 0.5 * jnp.sum(b1 * b1) * jnp.exp(-2.0 * ls_b1)
+                - h * (ls_b1 + half_log_2pi)
+                - 0.5 * jnp.sum(w2 * w2) * jnp.exp(-2.0 * ls_w2)
+                - h * (ls_w2 + half_log_2pi)
+                + log_normal(b2, 0.0, 2.0)
+                - jnp.sum(sp(y_sign * logits))
+            )
+
+        return moons_bnn
+
+    if case_id == "friends_breast_cancer_bnn":
+        d_in = int(data["D_in"])
+        h = int(data["H"])
+        n_w1 = h * d_in
+        X_train = arr("X_train")
+        y_train = arr("y_train")
+        y_sign = 1.0 - 2.0 * y_train
+
+        def bc_bnn(u: Any) -> Any:
+            w1_vec = u[:n_w1]
+            W1 = w1_vec.reshape((h, d_in))
+            b1 = u[n_w1 : n_w1 + h]
+            w2 = u[n_w1 + h : n_w1 + 2 * h]
+            b2 = u[n_w1 + 2 * h]
+            lt1 = u[n_w1 + 2 * h + 1]
+            lt2 = u[n_w1 + 2 * h + 2]
+
+            act = jnp.tanh(X_train @ W1.T + b1[None, :])
+            logits = act @ w2 + b2
+            return (
+                log_normal(lt1, 0.0, 1.0)
+                + log_normal(lt2, 0.0, 1.0)
+                - 0.5 * jnp.sum(w1_vec * w1_vec) * jnp.exp(-2.0 * lt1)
+                - n_w1 * (lt1 + half_log_2pi)
+                + jnp.sum(log_normal(b1, 0.0, 2.0))
+                - 0.5 * jnp.sum(w2 * w2) * jnp.exp(-2.0 * lt2)
+                - h * (lt2 + half_log_2pi)
+                + log_normal(b2, 0.0, 2.0)
+                - jnp.sum(sp(y_sign * logits))
+            )
+
+        return bc_bnn
+
+    if case_id == "friends_digits_bnn":
+        d_in = int(data["D_in"])
+        h = int(data["H"])
+        c_cls = int(data["C"])
+        n_w1 = h * d_in
+        n_w2 = c_cls * h
+        X_train = arr("X_train")
+        y_idx = np.asarray(data["y_train"], dtype=np.int64) - 1
+        row_idx = np.arange(len(y_idx), dtype=np.int64)
+
+        def digits_bnn(u: Any) -> Any:
+            w1_vec = u[:n_w1]
+            W1 = w1_vec.reshape((h, d_in))
+            b1 = u[n_w1 : n_w1 + h]
+            w2_vec = u[n_w1 + h : n_w1 + h + n_w2]
+            W2 = w2_vec.reshape((c_cls, h))
+            b2 = u[n_w1 + h + n_w2 : n_w1 + h + n_w2 + c_cls]
+            lt1 = u[n_w1 + h + n_w2 + c_cls]
+            lt2 = u[n_w1 + h + n_w2 + c_cls + 1]
+
+            act = jnp.tanh(X_train @ W1.T + b1[None, :])
+            logits = act @ W2.T + b2[None, :]
+            m = jnp.max(logits, axis=1, keepdims=True)
+            lse_row = m[:, 0] + jnp.log(jnp.sum(jnp.exp(logits - m), axis=1))
+            return (
+                log_normal(lt1, 0.0, 1.0)
+                + log_normal(lt2, 0.0, 1.0)
+                - 0.5 * jnp.sum(w1_vec * w1_vec) * jnp.exp(-2.0 * lt1)
+                - n_w1 * (lt1 + half_log_2pi)
+                + jnp.sum(log_normal(b1, 0.0, 2.0))
+                - 0.5 * jnp.sum(w2_vec * w2_vec) * jnp.exp(-2.0 * lt2)
+                - n_w2 * (lt2 + half_log_2pi)
+                + jnp.sum(log_normal(b2, 0.0, 2.0))
+                + jnp.sum(logits[row_idx, y_idx] - lse_row)
+            )
+
+        return digits_bnn
+
+    raise ValueError(f"unknown Friends case {case_id!r}")
 
 
 __all__ = [

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Block committing any staged blob larger than 1 MiB (1,048,576 bytes),
+# with stricter limits on flywheel/public/data/v3_baseline.json (500,000 bytes)
+# and data/colab_runs/sota_bakeoff_*.json (100,000 bytes).
+MAX_BYTES=1048576
+status=0
+
+while IFS= read -r -d '' file; do
+    mode=$(git ls-files -s -- "$file" | awk '{print $1; exit}')
+    if [ -z "$mode" ] || [ "$mode" = "160000" ]; then
+        continue
+    fi
+    blob_size=$(git cat-file -s ":$file")
+    limit="$MAX_BYTES"
+    case "$file" in
+        flywheel/public/data/v3_baseline.json)
+            limit=500000
+            ;;
+        data/colab_runs/sota_bakeoff_*.json)
+            limit=100000
+            ;;
+    esac
+    if [ "$blob_size" -gt "$limit" ]; then
+        echo "ERROR: '$file' is ${blob_size} bytes in the index, exceeding its ${limit}-byte pre-commit limit." >&2
+        status=1
+    fi
+done < <(git diff --cached --no-renames --name-only --diff-filter=ACMT -z)
+
+exit "$status"

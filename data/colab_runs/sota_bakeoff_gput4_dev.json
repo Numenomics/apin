@@ -1,0 +1,164 @@
+{
+  "schema_version": "v3.2-colab-gpu-t4",
+  "generated_at": "2026-12-12T23:37:55Z",
+  "gpu": {
+    "jax_devices": [],
+    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+  },
+  "runs": [
+    {
+      "id": "snap:posterior:gpu-T4:gpu:blackjax_nuts_t4",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "blackjax_nuts_t4",
+      "method_family": "blackjax_nuts_t4",
+      "role": "baseline",
+      "precision": "fp32",
+      "timing_mode": "cold",
+      "s_exploratory": 0.5,
+      "s_standard": 0.0,
+      "s_precision": 0.0,
+      "open_ended_score": -0.344699,
+      "warm_open_ended_score": -0.344699,
+      "primary_score": 0.0,
+      "wall_s_median": 14.6426,
+      "state": "verified",
+      "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.5,
+            "b_std": 0.5,
+            "b_high": 0.5,
+            "weighted_avg": 0.5
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_highd_bimodal_64d",
+            "bias_ess": 149.3515,
+            "ok": "2/2",
+            "wall_s": 14.6426,
+            "mean_err": 0.2366,
+            "spread_err": 0.0602,
+            "tail_err": 0.0237,
+            "query_err": 0.1216,
+            "asinh_mmd": 0.0431,
+            "min_ess_bulk": 51.06,
+            "min_ess_tail": 488.76,
+            "max_split_rhat": 1.11,
+            "split_rhat_status": "ok"
+          }
+        ],
+        "gpu": {
+          "jax_devices": [],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-12T23:37:32Z"
+    },
+    {
+      "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "numenomics_gpu_t4",
+      "method_family": "numenomics_gpu_t4",
+      "role": "contender",
+      "precision": "fp64",
+      "timing_mode": "cold",
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 0.0,
+      "open_ended_score": 0.447182,
+      "warm_open_ended_score": null,
+      "primary_score": 1.0,
+      "wall_s_median": 9.9597,
+      "state": "verified",
+      "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO) on Colab Tesla T4 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Standard": {
+            "b_fast": 1.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 1.0
+          },
+          "Precision": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_highd_bimodal_64d",
+            "bias_ess": 277.7355,
+            "ok": "2/2",
+            "wall_s": 9.9597,
+            "mean_err": 0.045,
+            "spread_err": 0.0356,
+            "tail_err": 0.0095,
+            "query_err": 0.0195,
+            "asinh_mmd": 0.0331,
+            "min_ess_bulk": 434.35,
+            "min_ess_tail": 3570.55,
+            "max_split_rhat": 1.117,
+            "split_rhat_status": "ok"
+          }
+        ],
+        "gpu": {
+          "jax_devices": [],
+          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+        }
+      },
+      "created_at": "2026-12-12T23:37:55Z"
+    }
+  ],
+  "stage_filter": {
+    "cases": [
+      "gpu_highd_bimodal_64d"
+    ],
+    "methods": [
+      "blackjax_nuts_t4",
+      "numenomics_gpu_t4"
+    ],
+    "skip_amortized": true
+  }
+}

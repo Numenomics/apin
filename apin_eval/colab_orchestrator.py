@@ -14,6 +14,16 @@ Colab sessions are always stopped by name (`colab stop -s <session>`); `--all` i
 
 Bench scoring uses a *public* bench salt and referee key derived from the plan id. Bench
 results are reproducible but not sealed; sealed scoring is `harness.verify_driver`.
+
+Splits. A plan covers exactly one split (`dev`, `val` or `holdout`, see
+`frontier_stan.FRONTIER_BY_SPLIT`); `make_plan` refuses mixed-split case lists, so tuning (`dev`)
+and held-out evaluation never share a run.
+
+Fairness. Every peer gets the same `budget["n_chains"]` (default 4) and `budget["threads"]`
+(default 1: `cpu-1`; N > 1: `cpu-N`). Each method cell runs pinned to `threads` cores, so peers
+with their own thread pools (walnutpie, JAX) get the same compute as the rest. Model compilation
+(BridgeStan `.so`, CmdStan binary) happens once per bundle before the clock starts and is
+reported as `compile_seconds`, never charged to `wall_seconds`.
 """
 
 from __future__ import annotations
@@ -41,6 +51,19 @@ DRIFT_LIMIT = 0.05
 RUN_JSON_MAX_BYTES = 100_000
 DEFAULT_COLAB_BIN = Path.home() / ".local" / "bin" / "colab"
 BASELINE_METHODS: tuple[str, ...] = ("nutpie", "walnutpie", "pathfinder", "numpyro", "blackjax_smc")
+PEER_METHODS: tuple[str, ...] = (
+    "nutpie",
+    "walnutpie",
+    "cmdstan_diag_e",
+    "cmdstan_dense_e",
+    "pathfinder",
+    "numpyro",
+    "blackjax_nuts",
+    "blackjax_smc",
+)
+DEFAULT_N_CHAINS = 4
+DEFAULT_THREADS = 1
+DEFAULT_BUDGET: dict[str, Any] = {"max_evaluations": 200_000, "max_seconds": 120.0, "n_chains": DEFAULT_N_CHAINS, "threads": DEFAULT_THREADS}
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +144,7 @@ def make_plan(
     case_ids: Sequence[str],
     methods: Sequence[str],
     *,
-    n_seeds: int,
+    n_seeds: int = 1,
     n_draws: int = 1000,
     n_shards: int = 1,
     base_seed: int = 0,
@@ -129,17 +152,23 @@ def make_plan(
     budget: Mapping[str, Any] | None = None,
     n_null: int = 200,
     sandbox: str = "strict",
+    split: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block."""
+    """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block.
+
+    The plan covers exactly one split. With `split=None` it is inferred from `case_ids` (which
+    must then all belong to one split); with `split` given, empty `case_ids` means every case of
+    that split. `budget` gets explicit `n_chains` / `threads` (defaults 4 / 1) so every cell of the
+    plan, and every peer, runs under the same numbers.
+    """
     if len(set(methods)) != len(methods) or not methods:
         raise ValueError("methods must be non-empty and unique")
     if n_seeds < 1 or n_shards < 1:
         raise ValueError("n_seeds and n_shards must be >= 1")
-    from .frontier_stan import FRONTIER_STAN_CASE_IDS
-
-    unknown = [c for c in case_ids if c not in FRONTIER_STAN_CASE_IDS]
-    if unknown:
-        raise ValueError(f"unknown Frontier cases {unknown}")
+    case_ids, split = resolve_split_cases(case_ids, split)
+    bud = {**DEFAULT_BUDGET, **dict(budget or {})}
+    if int(bud["n_chains"]) < 1 or int(bud["threads"]) < 1:
+        raise ValueError(f"budget n_chains and threads must be >= 1, got {bud['n_chains']} / {bud['threads']}")
     blocks = [(c, int(base_seed) + s) for s in range(int(n_seeds)) for c in case_ids]
     orders = latin_square_orders(len(methods), len(blocks))
     cells: list[Cell] = []
@@ -149,6 +178,7 @@ def make_plan(
             cells.append(Cell(f"b{bi:04d}-m{mi}", bi, cid, seed, m, pos))
     body = {
         "schema": PLAN_SCHEMA,
+        "split": split,
         "case_ids": list(case_ids),
         "methods": list(methods),
         "n_seeds": int(n_seeds),
@@ -157,13 +187,57 @@ def make_plan(
         "base_seed": int(base_seed),
         "backend": backend,
         "sandbox": sandbox,
-        "budget": dict(budget or {"max_evaluations": 200_000, "max_seconds": 120.0}),
+        "budget": bud,
         "n_null": int(n_null),
         "cells": [c.to_json() for c in cells],
         "shards": {str(s): [b for b in range(len(blocks)) if b % n_shards == s] for s in range(n_shards)},
     }
     body["plan_id"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
     return body
+
+
+def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tuple[str, ...], str]:
+    """Validate a single-split case list (zero leakage); return `(case_ids, split)`."""
+    from .friends_targets import FRIENDS_CASE_IDS
+    from .frontier_stan import FRONTIER_BY_SPLIT, FRONTIER_STAN_CASE_IDS, split_of_case
+
+    cases_by_split: dict[str, tuple[str, ...]] = {**FRONTIER_BY_SPLIT, "applied": FRIENDS_CASE_IDS}
+    all_cases = set(FRONTIER_STAN_CASE_IDS) | set(FRIENDS_CASE_IDS)
+
+    def _split_of(cid: str) -> str:
+        return "applied" if cid in FRIENDS_CASE_IDS else split_of_case(cid)
+
+    cases = tuple(case_ids)
+    dupes = sorted({c for c in cases if cases.count(c) > 1})
+    if dupes:
+        raise ValueError(f"duplicate case_ids in plan: {dupes}")
+    unknown = [c for c in cases if c not in all_cases]
+    if unknown:
+        raise ValueError(f"unknown Frontier/Friends cases {unknown}")
+    if split is None:
+        if not cases:
+            raise ValueError("case_ids is empty; pass split='dev'|'val'|'holdout'|'applied' or explicit case_ids")
+        splits = sorted({_split_of(c) for c in cases})
+        if len(splits) != 1:
+            raise ValueError(f"mixed-split plan {splits}: dev / val / holdout / applied cases must never share a run (zero leakage)")
+        return cases, splits[0]
+    if split not in cases_by_split:
+        raise ValueError(f"unknown split {split!r}; expected one of {tuple(cases_by_split)}")
+    if not cases:
+        return cases_by_split[split], split
+    foreign = [c for c in cases if _split_of(c) != split]
+    if foreign:
+        raise ValueError(f"cases {foreign} are not in split {split!r} (they are {[_split_of(c) for c in foreign]})")
+    return cases, split
+
+
+def plan_for_split(split: str, methods: Sequence[str], **kw: Any) -> dict[str, Any]:
+    """`make_plan` over every case of one split."""
+    return make_plan((), methods, split=split, **kw)
+
+
+def hardware_profile(threads: int) -> str:
+    return "cpu-1" if int(threads) <= 1 else f"cpu-{int(threads)}"
 
 
 def shard_cells(plan: Mapping[str, Any], shard: int) -> list[Cell]:
@@ -280,12 +354,24 @@ class RefereeCache:
 
     def get(self, case_id: str) -> Any:
         if case_id not in self._refs:
-            from .frontier_stan import _canonical_target
-            from .referee_v2 import build_exact_referee
+            from .friends_targets import is_friends_case, load_or_bootstrap_friends_referee
 
-            self._refs[case_id] = build_exact_referee(
-                case_id, _canonical_target(case_id), int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), seed=17, n_null=self.n_null
-            )
+            if is_friends_case(case_id):
+                self._refs[case_id] = load_or_bootstrap_friends_referee(
+                    case_id,
+                    int(self.plan["n_draws"]),
+                    bench_secret(self.plan["plan_id"]),
+                    seed=17,
+                    n_null=self.n_null,
+                    ref_dir=self.plan.get("friends_ref_dir"),
+                )
+            else:
+                from .frontier_stan import _canonical_target
+                from .referee_v2 import build_exact_referee
+
+                self._refs[case_id] = build_exact_referee(
+                    case_id, _canonical_target(case_id), int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), seed=17, n_null=self.n_null
+                )
         return self._refs[case_id]
 
 
@@ -334,30 +420,26 @@ def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus:
             "evals": sum(int(v) for k, v in man["oracle_counts"].items() if k in ("n_density", "n_grad")),
             "error": man["error"],
         }
+    cb = CellBudget.from_plan(plan, cell, cpus)
     if m.startswith("native:"):
         from .broker import run_native_executable_via_broker
 
         exe = Path(m.split(":", 1)[1])
-        n_chains = int(budget.get("n_chains", 1))
-        max_draws = max(1, n // max(1, n_chains))
         try:
-            # Compile the real bundle .so for the broker (STAN_THREADS=true for safety).
-            from .baselines._meter import compile_real_model
-
-            real_so = compile_real_model(stan_file)
+            real_so, _ = _precompiled_real_so(stan_file)  # STAN_THREADS=true: safe for the broker
             r = run_native_executable_via_broker(
                 exe,
                 extra_args=("{fd}", "{dim}"),
                 so_path=real_so,
                 data_path=data_file,
                 workers=1,
-                max_draws=max_draws,
-                max_evaluations=int(budget["max_evaluations"]),
-                max_seconds=float(budget["max_seconds"]),
-                seed=cell.seed + 1,
+                max_draws=cb.draws_per_chain,
+                max_evaluations=cb.max_evals,
+                max_seconds=cb.max_seconds,
+                seed=cb.seed,
                 strict_sandbox=False,
                 protocol_v2=True,
-                n_chains=n_chains,
+                n_chains=cb.n_chains,
                 worker_cpu=cpus[0],
                 broker_cpu=cpus[1],
             )
@@ -377,80 +459,253 @@ def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus:
             if type(exc).__name__.endswith("UnavailableError"):
                 return _unavailable(exc)
             return {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
+    if not is_peer_method(m):
+        raise ValueError(
+            f"unknown method {m!r}; expected submission:<path>, native:<path>, numenomics[:<worker>], "
+            f"bridgestan:<worker>, or one of {sorted(set(PEER_METHODS) | {'cmdstan_pathfinder'})}"
+        )
     try:
-        if m in ("nutpie", "walnutpie"):
-            from .baselines import nutpie_adapter, walnutpie_adapter
-
-            fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
-            chains = 4
-            r = fn(case_id=cell.case_id, stan_file=stan_file, data_file=data_file, max_evals=int(budget["max_evaluations"]), chains=chains, draws=n // chains, tune=400, seed=cell.seed + 1, run_id=cell.seed)
-            sub = r.submission
-            return {"status": sub.status, "draws": r.draws_chains, "wall_seconds": sub.wall_seconds, "evals": int(sum(r.oracle_counts.get(k, 0) for k in ("log_density", "log_density_gradient"))), "error": sub.error}
-        if m in ("pathfinder", "cmdstan_pathfinder"):
-            from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
-
-            sub, _ = run_cmdstan_pathfinder(case_id=cell.case_id, stan_file=stan_file, data_file=data_file, num_draws=n, seed=cell.seed + 1, run_id=cell.seed)
-            return {"status": sub.status, "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "evals": 0, "error": sub.error}
-        if m in ("cmdstan_diag_e", "cmdstan_dense_e"):
-            from .baselines.cmdstan import run_cmdstan_baseline
-
-            metric = "dense_e" if m == "cmdstan_dense_e" else "diag_e"
-            chains = int(budget.get("n_chains", 4))
-            draws_per_chain = max(1, n // max(1, chains))
-            warmup = int(budget.get("warmup", 500))
-            sub, _metrics = run_cmdstan_baseline(
-                case_id=cell.case_id,
-                stan_file=stan_file,
-                data_file=data_file,
-                run_id=cell.seed,
-                method_id=m,
-                chains=chains,
-                warmup=warmup,
-                samples=draws_per_chain,
-                seed=cell.seed + 1,
-                metric=metric,
-            )
-            draws = None
-            if sub.draws is not None:
-                arr = np.asarray(sub.draws, dtype=np.float64)
-                if arr.ndim == 2 and chains > 0 and arr.shape[0] % chains == 0:
-                    draws = arr.reshape(chains, arr.shape[0] // chains, arr.shape[1])
-                elif arr.ndim == 2:
-                    draws = arr[None]
-                else:
-                    draws = arr
-            return {"status": sub.status, "draws": draws, "wall_seconds": sub.wall_seconds, "evals": 0, "error": sub.error}
-        if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
-            import bridgestan
-
-            from .baselines import _jax_lane
-            from .baselines.blackjax_smc_adapter import run_blackjax_smc
-            from .baselines.numpyro_adapter import run_numpyro_nuts
-
-            data = json.loads(data_file.read_text())
-            model = bridgestan.StanModel(str(bridgestan.compile_model(str(stan_file))), str(data_file), warn=False)
-            logp = _jax_lane.jax_bundle_logp(cell.case_id, data)
-            ref = _jax_lane.bridgestan_lp_grad(model)
-            if m == "numpyro":
-                r = run_numpyro_nuts(case_id=cell.case_id, logp=logp, dim=int(data["D"]), reference_lp_grad=ref, num_samples=n, seed=cell.seed + 1, run_id=cell.seed)
-            elif m == "blackjax_nuts":
-                from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
-
-                r = run_blackjax_nuts(case_id=cell.case_id, logp=logp, dim=int(data["D"]), reference_lp_grad=ref, num_samples=n, seed=cell.seed + 1, run_id=cell.seed)
-            else:
-                r = run_blackjax_smc(case_id=cell.case_id, logp=logp, dim=int(data["D"]), reference_lp_grad=ref, n_particles=n, seed=cell.seed + 1, run_id=cell.seed)
-            sub = r.submission
-            return {"status": sub.status, "draws": r.draws_chains, "log_weights": sub.log_weights, "wall_seconds": sub.wall_seconds, "jit_seconds": r.timing.jit_s, "evals": 0, "error": sub.error}
+        with pinned_to(cb.cpus):
+            out = _run_peer(m, cell, cb, stan_file, data_file)
     except (ImportError, ModuleNotFoundError) as exc:
         return _unavailable(exc)
     except Exception as exc:
         if type(exc).__name__.endswith("UnavailableError"):
             return _unavailable(exc)
         return {"status": "crash", "error": f"{type(exc).__name__}: {exc}"[:500]}
-    raise ValueError(
-        f"unknown method {m!r}; expected submission:<path>, native:<path>, or one of "
-        f"{sorted(set(BASELINE_METHODS) | {'cmdstan_diag_e', 'cmdstan_dense_e', 'blackjax_nuts', 'cmdstan_pathfinder', 'native:<path>'})}"
-    )
+    out.setdefault("n_chains", cb.n_chains)
+    out.setdefault("threads", cb.threads)
+    return out
+
+
+@dataclass(frozen=True)
+class CellBudget:
+    """The per-cell numbers every peer gets: same chains, same draws, same cores, same seed."""
+
+    n_draws: int
+    n_chains: int
+    threads: int
+    draws_per_chain: int
+    max_evals: int
+    max_seconds: float
+    warmup: int
+    seed: int
+    cpus: tuple[int, ...]
+    numenomics_worker: str | None = None
+    numenomics_config: str | None = None
+
+    @classmethod
+    def from_plan(cls, plan: Mapping[str, Any], cell: Cell, cpus: tuple[int, int | None]) -> "CellBudget":
+        from .baselines.numenomics_adapter import pinned_cpus
+
+        budget = plan["budget"]
+        n = int(plan["n_draws"])
+        n_chains = max(1, int(budget.get("n_chains", DEFAULT_N_CHAINS)))
+        threads = max(1, int(budget.get("threads", DEFAULT_THREADS)))
+        return cls(
+            n_draws=n,
+            n_chains=n_chains,
+            threads=threads,
+            draws_per_chain=max(2, n // n_chains),
+            max_evals=int(budget["max_evaluations"]),
+            max_seconds=float(budget["max_seconds"]),
+            warmup=int(budget.get("warmup", 400)),
+            seed=int(cell.seed) + 1,
+            cpus=tuple(pinned_cpus(threads, first_cpu=cpus[0])),
+            numenomics_worker=budget.get("numenomics_worker"),
+            numenomics_config=budget.get("numenomics_config"),
+        )
+
+    @property
+    def hardware_profile(self) -> str:
+        return hardware_profile(self.threads)
+
+
+def is_peer_method(m: str) -> bool:
+    return m in PEER_METHODS or m in ("cmdstan_pathfinder", "numenomics") or m.startswith(("numenomics:", "bridgestan:"))
+
+
+class pinned_to:
+    """Context manager: pin this process (and children it spawns) to `cpus`, restore on exit."""
+
+    def __init__(self, cpus: Sequence[int]) -> None:
+        self.cpus = set(int(c) for c in cpus)
+        self._saved: set[int] | None = None
+
+    def __enter__(self) -> "pinned_to":
+        if self.cpus and hasattr(os, "sched_setaffinity"):
+            self._saved = set(os.sched_getaffinity(0))
+            os.sched_setaffinity(0, self.cpus)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._saved is not None:
+            os.sched_setaffinity(0, self._saved)
+
+
+_COMPILE_CACHE: dict[tuple[str, str], tuple[Path, float]] = {}
+
+
+def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
+    """BridgeStan real model `.so` (STAN_THREADS=true), compiled once per bundle; `(path, seconds)`."""
+    key = ("bridgestan", str(Path(stan_file).resolve()))
+    if key not in _COMPILE_CACHE:
+        from .baselines._meter import compile_real_model
+
+        t0 = time.perf_counter()
+        so = compile_real_model(stan_file)
+        _COMPILE_CACHE[key] = (so, time.perf_counter() - t0)
+    return _COMPILE_CACHE[key]
+
+
+def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, float]:
+    """CmdStan executable for one bundle, built once outside the timed window; `(path, seconds)`."""
+    key = ("cmdstan-threads" if stan_threads else "cmdstan", str(Path(stan_file).resolve()))
+    if key not in _COMPILE_CACHE:
+        from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path
+
+        root = discover_cmdstan_path()
+        if root is None:
+            raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`.")
+        src = Path(stan_file).resolve()
+        local = src.with_name(src.stem + ("_cmdstan_threads" if stan_threads else "_cmdstan") + ".stan")
+        local.write_bytes(src.read_bytes())
+        exe = local.with_suffix("")
+        cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
+        t0 = time.perf_counter()
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, check=False)
+        if res.returncode != 0 or not exe.is_file():
+            raise RuntimeError(f"CmdStan build failed: {res.stderr[-800:]}")
+        _COMPILE_CACHE[key] = (exe, time.perf_counter() - t0)
+    return _COMPILE_CACHE[key]
+
+
+def _configure_jax_threads(threads: int) -> None:
+    """Size XLA's CPU pools before JAX first initializes (no effect once JAX is live; pinning still bounds it)."""
+    import sys
+
+    n = str(max(1, int(threads)))
+    flags = os.environ.get("XLA_FLAGS", "")
+    if int(threads) <= 1 and "jax" not in sys.modules and "xla_cpu_multi_thread_eigen" not in flags:
+        os.environ["XLA_FLAGS"] = f"{flags} --xla_cpu_multi_thread_eigen=false".strip()
+    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[k] = n
+
+
+def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
+    if m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")):
+        from .baselines.numenomics_adapter import run_numenomics_metered_stan
+
+        worker = m.split(":", 1)[1] if ":" in m else (cb.numenomics_worker or "numenomics-worker")
+        real_so, compile_s = _precompiled_real_so(stan_file)
+        out = run_numenomics_metered_stan(
+            case_id=cell.case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            worker_binary=worker,
+            real_so=real_so,
+            max_evals=cb.max_evals,
+            max_seconds=cb.max_seconds,
+            n_chains=cb.n_chains,
+            draws_per_chain=cb.draws_per_chain,
+            seed=cb.seed,
+            threads=cb.threads,
+            worker_cpu=cb.cpus[0] if cb.cpus else None,
+            config_file=cb.numenomics_config,
+        )
+        out["compile_seconds"] = compile_s
+        return out
+    if m in ("nutpie", "walnutpie"):
+        from .baselines import nutpie_adapter, walnutpie_adapter
+
+        real_so, compile_s = _precompiled_real_so(stan_file)
+        fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
+        r = fn(
+            case_id=cell.case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            real_so=real_so,
+            max_evals=cb.max_evals,
+            chains=cb.n_chains,
+            draws=cb.draws_per_chain,
+            tune=cb.warmup,
+            seed=cb.seed,
+            run_id=cell.seed,
+            cpu_cores_pinned=cb.threads,
+        )
+        sub = r.submission
+        evals = int(sum(r.oracle_counts.get(k, 0) for k in ("log_density", "log_density_gradient")))
+        return {"status": sub.status, "draws": r.draws_chains, "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": evals, "evals_source": "meter", "error": sub.error}
+    if m in ("pathfinder", "cmdstan_pathfinder"):
+        from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
+
+        exe, compile_s = _precompiled_cmdstan(stan_file, stan_threads=cb.threads > 1)
+        sub, _ = run_cmdstan_pathfinder(
+            case_id=cell.case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            num_draws=cb.n_draws,
+            seed=cb.seed,
+            run_id=cell.seed,
+            cpu_cores_pinned=cb.threads,
+            prebuilt_binary=exe,
+            timing_policy="warm",
+        )
+        return {"status": sub.status, "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
+    if m in ("cmdstan_diag_e", "cmdstan_dense_e"):
+        from .baselines.cmdstan import run_cmdstan_baseline
+
+        exe, compile_s = _precompiled_cmdstan(stan_file, stan_threads=cb.threads > 1)
+        sub, _metrics = run_cmdstan_baseline(
+            case_id=cell.case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            run_id=cell.seed,
+            method_id=m,
+            chains=cb.n_chains,
+            warmup=cb.warmup,
+            samples=cb.draws_per_chain,
+            seed=cb.seed,
+            metric="dense_e" if m == "cmdstan_dense_e" else "diag_e",
+            cpu_cores_pinned=cb.threads,  # num_threads = total TBB pool shared by all chains, never * chains
+            prebuilt_binary=exe,
+            timing_policy="warm",  # wall = sampling only; the one-off build is compile_seconds
+        )
+        draws = None
+        if sub.draws is not None:
+            arr = np.asarray(sub.draws, dtype=np.float64)
+            if arr.ndim == 2 and arr.shape[0] % cb.n_chains == 0:
+                draws = arr.reshape(cb.n_chains, arr.shape[0] // cb.n_chains, arr.shape[1])
+            else:
+                draws = arr[None] if arr.ndim == 2 else arr
+        return {"status": sub.status, "draws": draws, "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
+    if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
+        _configure_jax_threads(cb.threads)
+        import bridgestan
+
+        from .baselines import _jax_lane
+
+        real_so, compile_s = _precompiled_real_so(stan_file)
+        data = json.loads(data_file.read_text())
+        model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
+        logp = _jax_lane.jax_bundle_logp(cell.case_id, data)
+        ref = _jax_lane.bridgestan_lp_grad(model)
+        dim = int(data["D"])
+        if m == "numpyro":
+            from .baselines.numpyro_adapter import run_numpyro_nuts
+
+            r = run_numpyro_nuts(case_id=cell.case_id, logp=logp, dim=dim, reference_lp_grad=ref, num_warmup=cb.warmup, num_samples=cb.draws_per_chain, num_chains=cb.n_chains, seed=cb.seed, run_id=cell.seed)
+        elif m == "blackjax_nuts":
+            from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
+
+            r = run_blackjax_nuts(case_id=cell.case_id, logp=logp, dim=dim, reference_lp_grad=ref, num_warmup=cb.warmup, num_samples=cb.draws_per_chain, num_chains=cb.n_chains, seed=cb.seed, run_id=cell.seed)
+        else:
+            from .baselines.blackjax_smc_adapter import run_blackjax_smc
+
+            r = run_blackjax_smc(case_id=cell.case_id, logp=logp, dim=dim, reference_lp_grad=ref, n_particles=cb.n_draws, seed=cb.seed, run_id=cell.seed)
+        sub = r.submission
+        return {"status": sub.status, "draws": r.draws_chains, "log_weights": sub.log_weights, "wall_seconds": sub.wall_seconds, "jit_seconds": r.timing.jit_s, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
+    raise ValueError(f"unknown peer method {m!r}")
 
 
 def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, Any]:
@@ -465,14 +720,33 @@ def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, 
     }
     if "jit_seconds" in raw:
         row["jit_seconds"] = float(raw["jit_seconds"])
+    if raw.get("compile_seconds") is not None:
+        row["compile_seconds"] = round(float(raw["compile_seconds"]), 3)
+    if raw.get("evals_source"):
+        row["evals_source"] = str(raw["evals_source"])
+    if raw.get("diagnostics"):
+        from .baselines.numenomics_adapter import compact_diagnostics
+
+        row["diagnostics"] = compact_diagnostics(raw["diagnostics"])
     if status == "unavailable":
         row.update(verdict=None, functional_means=None)
         return row
     abstain = bool(raw.get("abstain", False)) or status == "abstain"
     if draws is not None and not abstain and status == "ok":
+        from .friends_targets import get_friends_target, is_friends_bnn
+
         x = np.asarray(draws, dtype=np.float64)
         u = receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
-        v = referee.evaluate_run(u, raw.get("log_weights"))
+        if is_friends_bnn(receipt.case_id):
+            t = get_friends_target(receipt.case_id)
+            scored = t.forward_predictive(u)
+            pred_summary = t.predictive_summary(u)
+            diag = dict(row.get("diagnostics") or {})
+            diag["predictive_summary"] = pred_summary
+            row["diagnostics"] = diag
+            v = referee.evaluate_run(scored, raw.get("log_weights"))
+        else:
+            v = referee.evaluate_run(u, raw.get("log_weights"))
     else:
         v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=raw.get("abstain_reason") or (row["error"] or status))
     row["verdict"] = {"status": v.status, "rung": v.rung, "n_rung": v.n_rung, "n_rel": v.n_rel, "reliability": v.reliability}
@@ -490,6 +764,8 @@ def run_worker(
     pairs: Sequence[tuple[int, int | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute one shard's cells in order and score them. Returns the shard-result document."""
+    from .friends_stan import materialize_salted_friends_bundle
+    from .friends_targets import is_friends_case
     from .frontier_stan import materialize_salted_frontier_bundle
 
     wd = Path(work_dir)
@@ -503,7 +779,10 @@ def run_worker(
     receipts: dict[int, Any] = {}
     for c in (Cell(**d) for d in shard_doc["cells"]):
         if c.block not in receipts:
-            receipts[c.block] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
+            if is_friends_case(c.case_id):
+                receipts[c.block] = materialize_salted_friends_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
+            else:
+                receipts[c.block] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
         rec = receipts[c.block]
         raw = method_runner(c, shard_doc, rec.out_dir, pair)
         row = score_cell(raw, rec, refs.get(c.case_id))
@@ -617,6 +896,19 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
             "rmst_s": _rmst_for(avail, tau),
             "bias_ess": bias,
         }
+        routing = routing_summary(avail)
+        if routing:
+            per_cell[cid][m]["routing"] = routing
+        preds = [r["diagnostics"]["predictive_summary"] for r in avail if isinstance((r.get("diagnostics") or {}).get("predictive_summary"), Mapping)]
+        if preds:
+            per_cell[cid][m]["predictive_summary"] = {
+                k: float(np.median([float(p[k]) for p in preds if isinstance(p.get(k), (int, float))]))
+                for k in ("elpd", "mean_nll", "brier", "accuracy", "ece")
+                if any(isinstance(p.get(k), (int, float)) for p in preds)
+            }
+        compile_s = [float(r["compile_seconds"]) for r in avail if r.get("compile_seconds") is not None]
+        if compile_s:
+            per_cell[cid][m]["median_compile_s"] = float(np.median(compile_s))
     rankings = {}
     for cid, ms in per_cell.items():
         st = [
@@ -628,6 +920,9 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
     doc: dict[str, Any] = {
         "schema": RUN_SCHEMA,
         "plan_id": plan["plan_id"],
+        "split": plan.get("split"),
+        "hardware_profile": hardware_profile(int(plan["budget"].get("threads", DEFAULT_THREADS))),
+        "budget": {k: plan["budget"][k] for k in ("max_evaluations", "max_seconds", "n_chains", "threads") if k in plan["budget"]},
         "n_draws": plan["n_draws"],
         "methods": plan["methods"],
         "case_ids": plan["case_ids"],
@@ -645,6 +940,28 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
         "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
     }
     return enforce_size(doc)
+
+
+def routing_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Stage-A routing summary over the `diagnostics` of a method's rows (numenomics only)."""
+    diags = [r["diagnostics"] for r in rows if r.get("diagnostics") and "kernel" in r["diagnostics"]]
+    if not diags:
+        return None
+
+    def med(key: str) -> float | None:
+        vals = [float(d[key]) for d in diags if isinstance(d.get(key), (int, float))]
+        return float(np.median(vals)) if vals else None
+
+    return {
+        "n": len(diags),
+        "kernel": dict(Counter(str(d.get("kernel")) for d in diags)),
+        "cgtt_declined_at_stage0": sum(bool(d.get("cgtt_declined_at_stage0")) for d in diags),
+        "median_cgtt_rank": med("cgtt_rank"),
+        "median_harmonic_rank": med("harmonic_rank"),
+        "median_thin": med("thin"),
+        "median_warmup_evals": med("warmup_evals"),
+        "median_total_evals": med("total_evals"),
+    }
 
 
 def enforce_size(doc: dict[str, Any], limit: int = RUN_JSON_MAX_BYTES) -> dict[str, Any]:
@@ -814,9 +1131,12 @@ def shell_join(cmd: Sequence[str]) -> str:
 
 __all__ = [
     "BASELINE_METHODS",
+    "DEFAULT_BUDGET",
     "DRIFT_LIMIT",
+    "PEER_METHODS",
     "RUN_JSON_MAX_BYTES",
     "Cell",
+    "CellBudget",
     "ColabSession",
     "RefereeCache",
     "bench_salt",
@@ -827,10 +1147,16 @@ __all__ = [
     "cpu_pairs",
     "dump_run",
     "enforce_size",
+    "hardware_profile",
+    "is_peer_method",
     "latin_square_orders",
     "make_plan",
     "pack_apin",
+    "pinned_to",
+    "plan_for_split",
     "remote_worker_source",
+    "resolve_split_cases",
+    "routing_summary",
     "run_cmd",
     "run_method_cell",
     "run_shard_on_colab",

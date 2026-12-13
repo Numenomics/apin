@@ -39,6 +39,7 @@ import {
   sha256Hex,
   toFiniteNumber,
   toNullableString,
+  utcDay,
 } from "../utils.ts";
 import {
   ARENA_SET,
@@ -141,7 +142,8 @@ export const opVerifyQueue: Op = async ({ env }, args) => {
        FROM verify_queue q
        JOIN submissions s ON s.id = q.submission_id
        WHERE ${where.join(" AND ")}
-       ORDER BY (s.claimed_primary_score IS NULL) ASC,
+       ORDER BY COALESCE(s.claimed_paired_log_ratio_ci_lo, -1e9) DESC,
+                (s.claimed_primary_score IS NULL) ASC,
                 CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
                 q.created_at ASC
        LIMIT ?`
@@ -250,15 +252,19 @@ async function insertVerifyLease(
     .run();
 }
 
-/** Deterministic secret 10% HMAC canary roll. CANARY_TEST_FORCE=1/0 is a test-only override. */
-async function canaryRoll(env: Env, handle: string, leaseToken: string): Promise<boolean> {
+/**
+ * Deterministic secret 10% HMAC canary roll:
+ *   hmac_sha256(env.CANARY_HMAC_KEY || "dev-canary-key", "${verifier}:${utcDay}:${claimNonce}")
+ *   triggers when byte0 % 10 === 0.
+ * CANARY_TEST_FORCE="1"/"0" provides a test-only override.
+ */
+async function canaryRoll(env: Env, verifier: string, claimNonce: string): Promise<boolean> {
   const force = env.CANARY_TEST_FORCE?.trim();
   if (force === "1") return true;
   if (force === "0") return false;
-  const key = env.CANARY_HMAC_KEY?.trim();
-  if (!key) return false;
-  const bytes = await hmacSha256Bytes(key, `${handle.toLowerCase()}|${leaseToken}`);
-  return (((bytes[0] << 8) | bytes[1]) % 100) < 10;
+  const key = env.CANARY_HMAC_KEY?.trim() || "dev-canary-key";
+  const bytes = await hmacSha256Bytes(key, `${verifier}:${utcDay()}:${claimNonce}`);
+  return bytes[0] % 10 === 0;
 }
 
 async function alreadyAttempted(
@@ -294,6 +300,28 @@ async function insertAttempt(
     now: string;
   }
 ) {
+  const upsertClause =
+    attempt.kind === "canary" || attempt.kind === "crown"
+      ? ` ON CONFLICT(submission_id, verifier, kind) DO UPDATE SET
+            id = excluded.id,
+            verifier_role = excluded.verifier_role,
+            backend = excluded.backend,
+            incumbent_id = excluded.incumbent_id,
+            incumbent_sha256 = excluded.incumbent_sha256,
+            paired_log_ratio_median = excluded.paired_log_ratio_median,
+            paired_log_ratio_ci_lo = excluded.paired_log_ratio_ci_lo,
+            paired_log_ratio_ci_hi = excluded.paired_log_ratio_ci_hi,
+            paired_vs_nutpie_median = excluded.paired_vs_nutpie_median,
+            paired_vs_nutpie_ci_lo = excluded.paired_vs_nutpie_ci_lo,
+            paired_vs_nutpie_ci_hi = excluded.paired_vs_nutpie_ci_hi,
+            bias_ess_per_1k_evals = excluded.bias_ess_per_1k_evals,
+            primary_score = excluded.primary_score,
+            passed = excluded.passed,
+            draws_sha256 = excluded.draws_sha256,
+            eval_digest = excluded.eval_digest,
+            flagged = excluded.flagged,
+            created_at = excluded.created_at`
+      : "";
   await db
     .prepare(
       `INSERT INTO verification_attempts (
@@ -302,7 +330,7 @@ async function insertAttempt(
          paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
          paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
          bias_ess_per_1k_evals, primary_score, passed, draws_sha256, eval_digest, flagged, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${upsertClause}`
     )
     .bind(
       crypto.randomUUID(),
@@ -393,7 +421,7 @@ async function flagVerifierAndRollback(db: Env["DB"], handle: string, now: strin
  * Modes: legacy single-pass (default), 2-donor community quorum (`tier: 'community'` /
  * `backend: 'donate'`, with a secret 10% canary roll), and admin crown-only official leases.
  */
-export const opVerifyClaim: Op = async ({ env, principal }, args) => {
+export const opVerifyClaim: Op = async ({ env, request, principal }, args) => {
   const db = env.DB;
   const p = principal as AuthPrincipal;
   const refused = verifierTierRefusal(p);
@@ -450,7 +478,8 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
       detail: "crown-only official verification requires an admin (maintainer) token",
     });
   }
-  const communityFlow = !isAdmin && !crownOnly && (tier === "community" || backend === "donate");
+  const communityFlow =
+    !isAdmin && !crownOnly && (tier === "community" || backend === "donate" || backend === "colab-remote");
   const effectiveBackend: VerifyBackend = backend ?? (communityFlow ? "donate" : "local");
 
   // Explicit self-verification is always refused for non-admins, in every mode.
@@ -501,7 +530,9 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
   };
 
   // --- Secret canary trap: a community contributor claim may lease a curated canary instead. ---
-  if (communityFlow && (await canaryRoll(env, p.handle, leaseToken))) {
+  const canaryEligible = communityFlow && (!submissionId || env.CANARY_TEST_FORCE?.trim() === "1");
+  const claimNonce = request.headers.get("X-Canary-Nonce") ?? leaseToken;
+  if (canaryEligible && (await canaryRoll(env, p.handle, claimNonce))) {
     let viewArena = arena;
     let viewProfile = profile;
     let viewSuite = suite;
@@ -539,16 +570,17 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
     const canaryRes = await db
       .prepare(
         `SELECT s.* FROM submissions s WHERE ${canaryWhere.join(" AND ")}
-         ORDER BY s.created_at DESC, s.id ASC LIMIT 1`
+         ORDER BY CASE WHEN s.role = 'baseline' THEN 0 ELSE 1 END ASC,
+                  s.created_at DESC, s.id ASC
+         LIMIT 1`
       )
       .bind(...canaryParams)
       .all<SubmissionRow>();
     const canary = (canaryRes.results ?? [])[0] ?? null;
     if (canary) {
+      // For a self-paired baseline canary without a stored paired_log_ratio_median, true paired log ratio is 0.0.
       const expectedMedian =
-        toFiniteNumber(canary.paired_log_ratio_median) ??
-        toFiniteNumber(canary.primary_score) ??
-        toFiniteNumber(canary.claimed_primary_score);
+        toFiniteNumber(canary.paired_log_ratio_median) ?? (canary.role === "baseline" ? 0.0 : null);
       await insertVerifyLease(db, {
         leaseTokenHash: leaseHash,
         submissionId: canary.id,
@@ -569,7 +601,21 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
         leasedAt: now,
         expiresAt: expires,
       });
-      // Byte-identical lease payload shape; `kind: 'canary'` is never exposed.
+      // Byte-identical lease & masked submission payload shape; `kind: 'canary'` is never exposed.
+      const maskedSubmission = {
+        ...deserializeSubmission(canary),
+        state: "claimed" as const,
+        provenance: "claimed" as const,
+        verification_tier: "claimed" as const,
+        community_verified_at: null,
+        verified_by: null,
+        verified_at: null,
+        frontier_step: false,
+        primary_score: null,
+        paired_log_ratio_median: null,
+        paired_log_ratio_ci_lo: null,
+        paired_log_ratio_ci_hi: null,
+      };
       return out(200, {
         ok: true,
         lease: leasePayload({
@@ -583,7 +629,7 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
           source_sha256: canary.source_sha,
           artifact_ref: canary.artifact_ref,
         }),
-        submission: deserializeSubmission(canary),
+        submission: maskedSubmission,
       });
     }
     // No curated canary available in this view: fall through to a normal challenger lease.
@@ -621,7 +667,8 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
         `SELECT s.*, q.attempts AS queue_attempts
          FROM verify_queue q JOIN submissions s ON s.id = q.submission_id
          WHERE ${candWhere.join(" AND ")}
-         ORDER BY (s.claimed_primary_score IS NULL) ASC,
+         ORDER BY COALESCE(s.claimed_paired_log_ratio_ci_lo, -1e9) DESC,
+                  (s.claimed_primary_score IS NULL) ASC,
                   CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
                   q.created_at ASC
          LIMIT 50`
@@ -738,9 +785,8 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
       candParams.push(submissionId);
     } else {
       candWhere.push(
-        "s.verification_tier = 'community'",
-        "s.state = 'claimed'",
-        "COALESCE(s.paired_log_ratio_ci_lo, 1.0) > 0"
+        "s.role = 'contender'",
+        "((s.verification_tier = 'community' AND s.state = 'claimed' AND COALESCE(s.paired_log_ratio_ci_lo, 1.0) > 0) OR q.reason = 'crown_challenge')"
       );
     }
     if (arena) {
@@ -760,7 +806,9 @@ export const opVerifyClaim: Op = async ({ env, principal }, args) => {
         `SELECT s.*, q.attempts AS queue_attempts
          FROM verify_queue q JOIN submissions s ON s.id = q.submission_id
          WHERE ${candWhere.join(" AND ")}
-         ORDER BY (s.claimed_primary_score IS NULL) ASC,
+         ORDER BY COALESCE(s.paired_log_ratio_ci_lo, -1e9) DESC,
+                  COALESCE(s.paired_log_ratio_median, -1e9) DESC,
+                  (s.claimed_primary_score IS NULL) ASC,
                   CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
                   q.created_at ASC
          LIMIT 20`
@@ -1115,14 +1163,19 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   // --- Secret canary verdict: never mutates the (already verified) canary target. ---
   if (leaseMode === "canary" && leaseRow) {
     const tol = toFiniteNumber(leaseRow.expected_tol) ?? 0.25;
-    const reportedMedian = vp.paired_log_ratio_median ?? vf.primary_score;
-    const medianFail =
+    const pairedFail =
+      vp.paired_log_ratio_median !== null &&
       leaseRow.expected_median !== null &&
-      reportedMedian !== null &&
-      Math.abs(reportedMedian - Number(leaseRow.expected_median)) > tol;
+      Math.abs(vp.paired_log_ratio_median - Number(leaseRow.expected_median)) > tol;
+    const primaryFail =
+      vp.paired_log_ratio_median === null &&
+      vf.primary_score !== null &&
+      existing.primary_score !== null &&
+      Math.abs(vf.primary_score - Number(existing.primary_score)) >
+        Math.max(tol, 0.25 * Math.max(1, Math.abs(Number(existing.primary_score))));
     const passedMismatch =
       leaseRow.expected_passed !== null && (passed ? 1 : 0) !== Number(leaseRow.expected_passed);
-    const flagged = medianFail || passedMismatch;
+    const flagged = pairedFail || primaryFail || passedMismatch;
 
     await runBatch(db, [
       db
@@ -1314,7 +1367,14 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
       .bind(passed ? "pass" : "fail", vf.metrics_json, p.handle, now, submissionId, leaseHash),
   ];
   if (leaseRow) {
-    stmts.push(db.prepare("UPDATE verify_leases SET status = 'completed' WHERE lease_token_hash = ?").bind(leaseHash));
+    stmts.push(
+      db.prepare("UPDATE verify_leases SET status = 'completed' WHERE lease_token_hash = ?").bind(leaseHash),
+      db
+        .prepare(
+          "UPDATE verify_leases SET status = 'revoked' WHERE submission_id = ? AND lease_token_hash <> ? AND status = 'active'"
+        )
+        .bind(submissionId, leaseHash)
+    );
   }
   await runBatch(db, stmts);
 

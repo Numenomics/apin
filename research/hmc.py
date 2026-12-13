@@ -21,6 +21,7 @@ from research.schools import reference as schools
 
 CHAINS = {"pooled": 8, "separate": 8, "four": 4}
 BIN = ROOT.parent / "target/cascade/release"
+WORKER = BIN / "numenomics-worker"
 
 
 def digest(draws):
@@ -37,12 +38,14 @@ def one(folder, data, case, seed, method, scalar, ref, model):
     }
     start = perf_counter()
     try:
-        args = ("{fd}", "{dim}") + (("--scalar-gradients",) if scalar else ())
+        args = ("{fd}", "{dim}", "--arm", method) + (
+            ("--scalar-gradients",) if scalar else ()
+        )
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "data.json"
             path.write_text(json.dumps(data))
             out = run_native_executable_via_broker(
-                BIN / method,
+                WORKER,
                 extra_args=args,
                 so_path=folder / "posterior_model.so",
                 data_path=path,
@@ -188,14 +191,18 @@ def run(base, previous, output, panel):
         Path(__file__),
         ROOT / "transfer.py",
         ROOT / "schools/reference.py",
-        *(BIN / m for m in methods),
         prior / "manifest.json",
         prior / "records.jsonl",
         prior / "summary.json",
     ]
 
     def hashes():
-        return {str(p): sha(p) for p in files}
+        result = {str(p): sha(p) for p in files}
+        worker_sha = sha(WORKER)
+        result[str(WORKER)] = worker_sha
+        for m in methods:
+            result[str(BIN / m)] = worker_sha
+        return result
 
     frozen = hashes()
     if any(frozen[str(p)] != v for p, v in pins.items()):

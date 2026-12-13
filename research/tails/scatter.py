@@ -35,7 +35,8 @@ def run(directory, private, study):
         if private is None
         else str(generation_seed(directory, private, study))
     )
-    binaries = {m: t.ROOT / "target/cascade/release" / m for m in study.rust}
+    worker = t.ROOT / "target/cascade/release/numenomics-worker"
+    binaries = {m: worker for m in study.rust}
     artifacts = {
         **binaries,
         "broker": t.broker_binary(build_if_missing=False),

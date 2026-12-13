@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { ADMIN, ADMIN_KEY, bearer, makeEnv, mintKey, reqJson, sampleSubmission } from "./helpers.mjs";
+import { hmacSha256Bytes, utcDay } from "../src/utils.ts";
+import { ADMIN, ADMIN_KEY, __dirname, bearer, makeEnv, mintKey, reqJson, sampleSubmission } from "./helpers.mjs";
 
 // 3-Tier Paired-Against-Incumbent Community Benchmark & Donated-Compute Verification Funnel.
 // Backward compatibility: these tests use EXPLICIT community claims (`tier: 'community'` /
@@ -435,6 +439,192 @@ describe("3-Tier Paired Community Quorum, Canary Trap & Crown Verification", () 
     const target = await reqJson(env, "GET", `/api/submissions/${inc.id}`);
     assert.equal(target.json.submission.state, "verified");
     assert.equal(target.json.submission.verification_tier, "official");
+
+    // Honest self-paired canary verdict (paired_log_ratio_median ~ 0.0) using real HMAC roll (no CANARY_TEST_FORCE)
+    // must NOT flag or revoke the honest donor, and a non-matching HMAC nonce leases normal work!
+    delete env.CANARY_TEST_FORCE;
+    const day = utcDay();
+    let hitNonce = null;
+    let missNonce = null;
+    for (let i = 0; i < 500 && (!hitNonce || !missNonce); i += 1) {
+      const nonce = `nonce-${i}`;
+      const mac = await hmacSha256Bytes("test-canary-secret", `honest:${day}:${nonce}`);
+      if (mac[0] % 10 === 0 && !hitNonce) hitNonce = nonce;
+      if (mac[0] % 10 !== 0 && !missNonce) missNonce = nonce;
+    }
+    assert.ok(hitNonce && missNonce, "should find both HMAC hit and miss nonces");
+
+    // Non-canary nonce leases a normal queued submission (not the baseline canary)
+    const normalSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      challengerBody("sub:t3:hmac-normal:1", inc, {
+        claimed_paired_log_ratio_ci_lo: 0.45,
+        claimed_paired_log_ratio_median: 0.55,
+        claimed_paired_log_ratio_ci_hi: 0.65,
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(normalSub.status, 201);
+    const missClaim = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { tier: "community", backend: "donate", arena: "posterior" },
+      { ...bearer(honestTok), "X-Canary-Nonce": missNonce }
+    );
+    assert.equal(missClaim.status, 200);
+    assert.equal(missClaim.json.lease.submission_id, "sub:t3:hmac-normal:1");
+
+    // Canary-hit nonce diverts to the official baseline canary with masked submission fields
+    const honestCanaryClaim = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { tier: "community", backend: "donate", arena: "posterior" },
+      { ...bearer(honestTok), "X-Canary-Nonce": hitNonce }
+    );
+    assert.equal(honestCanaryClaim.status, 200);
+    assert.equal(honestCanaryClaim.json.lease.submission_id, inc.id);
+    assert.equal(honestCanaryClaim.json.submission.state, "claimed");
+    assert.equal(honestCanaryClaim.json.submission.verification_tier, "claimed");
+    assert.equal(honestCanaryClaim.json.submission.primary_score, null);
+
+    const honestCanaryRes = await reqJson(
+      env,
+      "POST",
+      `/api/verify/${inc.id}/result`,
+      {
+        lease_token: honestCanaryClaim.json.lease.lease_token,
+        passed: true,
+        paired_log_ratio_median: 0.02,
+        paired_log_ratio_ci_lo: -0.04,
+        paired_log_ratio_ci_hi: 0.08,
+      },
+      bearer(honestTok)
+    );
+    assert.equal(honestCanaryRes.status, 200, JSON.stringify(honestCanaryRes.json));
+    assert.equal(honestCanaryRes.json.flagged, false);
+    const honestStillActive = sqlite.prepare("SELECT revoked_at FROM api_keys WHERE lower(handle) = 'honest'").get();
+    assert.equal(honestStillActive?.revoked_at ?? null, null);
+  });
+
+  it("orders contributor queue by claimed_paired_log_ratio_ci_lo DESC and skips non-beating community rows in crown_only", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const inc = await seedIncumbent(env);
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const bobTok = await mintKey(env, "bob", "contributor");
+    const carolTok = await mintKey(env, "carol", "contributor");
+
+    // Higher claimed_primary_score (0.99) but lower/missing paired ci_lo vs higher paired ci_lo (0.40)
+    const rHighPrimary = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:t3:ord:primary",
+        claimed_primary_score: 0.99,
+        source: "def solve_ord_primary(): return {'draws': [1]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(rHighPrimary.status, 201);
+    const rHighPaired = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      challengerBody("sub:t3:ord:paired", inc, {
+        claimed_primary_score: 0.72,
+        claimed_paired_log_ratio_ci_lo: 0.4,
+        claimed_paired_log_ratio_median: 0.5,
+        claimed_paired_log_ratio_ci_hi: 0.6,
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(rHighPaired.status, 201);
+
+    const firstClaim = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { tier: "community", backend: "donate", arena: "posterior" },
+      bearer(bobTok)
+    );
+    assert.equal(firstClaim.status, 200);
+    assert.equal(firstClaim.json.lease.submission_id, "sub:t3:ord:paired");
+
+    // Promote sub:t3:ord:paired to community with ci_lo <= 0 (does NOT beat incumbent)
+    const secondClaim = await claimCommunity(env, carolTok, "sub:t3:ord:paired");
+    assert.equal(secondClaim.status, 200);
+    await postDonorPass(env, bobTok, firstClaim.json.lease.lease_token, "sub:t3:ord:paired", {
+      median: 0.02,
+      lo: -0.05,
+      hi: 0.09,
+    });
+    const loserPass = await postDonorPass(env, carolTok, secondClaim.json.lease.lease_token, "sub:t3:ord:paired", {
+      median: 0.03,
+      lo: -0.04,
+      hi: 0.1,
+    });
+    assert.equal(loserPass.status, 200);
+    assert.equal(loserPass.json.submission.verification_tier, "community");
+    assert.ok(loserPass.json.submission.paired_log_ratio_ci_lo <= 0);
+
+    // Admin crown_only must NOT lease a community submission with paired_log_ratio_ci_lo <= 0
+    const noCrown = await reqJson(env, "POST", "/api/verify/claim", { crown_only: true }, ADMIN);
+    assert.equal(noCrown.status, 404);
+    assert.equal(noCrown.json.error, "queue_empty");
+  });
+
+  it("upgrades an existing pre-migration v3 D1 schema via migrations/0002_three_tier_paired_quorum.sql", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    sqlite.exec(`
+      CREATE TABLE submissions (
+        id TEXT PRIMARY KEY,
+        arena TEXT NOT NULL,
+        output_contract TEXT NOT NULL,
+        access_contract TEXT NOT NULL,
+        workload TEXT NOT NULL,
+        hardware_profile TEXT NOT NULL,
+        suite TEXT NOT NULL,
+        release_id TEXT NOT NULL,
+        method TEXT NOT NULL,
+        method_family TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'contender',
+        method_summary TEXT NOT NULL,
+        decision TEXT NOT NULL DEFAULT 'submitted',
+        author TEXT NOT NULL,
+        author_tier TEXT NOT NULL,
+        primary_score REAL,
+        state TEXT NOT NULL DEFAULT 'claimed',
+        frontier_step INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO submissions (
+        id, arena, output_contract, access_contract, workload, hardware_profile, suite, release_id,
+        method, method_family, role, method_summary, decision, author, author_tier, primary_score,
+        state, frontier_step, created_at, updated_at
+      ) VALUES (
+        'sub:legacy:v1', 'posterior', 'distribution', 'blackbox', 'single', 'cpu-1', 'frontier', 'v3-arena-v1',
+        'nuts', 'nuts', 'baseline', 'legacy baseline', 'keep', 'maintainer', 'admin', 0.7,
+        'verified', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+      );
+    `);
+    const migrationSql = fs.readFileSync(
+      path.resolve(__dirname, "../migrations/0002_three_tier_paired_quorum.sql"),
+      "utf8"
+    );
+    sqlite.exec(migrationSql);
+    const row = sqlite.prepare("SELECT verification_tier FROM submissions WHERE id = 'sub:legacy:v1'").get();
+    assert.equal(row.verification_tier, "official");
+    const tables = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('verify_leases', 'verification_attempts')")
+      .all()
+      .map((r) => r.name)
+      .sort();
+    assert.deepEqual(tables, ["verification_attempts", "verify_leases"]);
   });
 
   it("admin crown_only claim filters to community contenders and promotes to official + frontier step", async () => {

@@ -27,7 +27,7 @@ def add_bench_vs_arguments(bn: argparse.ArgumentParser) -> None:
 
 
 def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    from apin_eval.frontier_stan import FRONTIER_STAN_CASE_IDS
+    from apin_eval.frontier_stan import FRONTIER_BY_SPLIT
 
     vr = sub.add_parser("verify-remote", help="sealed verification: salted bundles leave the host, scoring stays local")
     vr.add_argument("file", type=Path, help="Python submission defining approximate(oracle, budget, rng)")
@@ -47,9 +47,14 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
     vr.add_argument("--sandbox", choices=("strict", "process"), default=None, help="broker worker confinement; default strict locally, process with --colab (Colab kernels lack Landlock)")
 
     pl = sub.add_parser("plan", help="write a Latin-square paired benchmark plan")
-    pl.add_argument("--methods", required=True, help="comma list: submission:<path> and/or baseline names")
-    pl.add_argument("--cases", default=",".join(FRONTIER_STAN_CASE_IDS))
+    pl.add_argument("--methods", required=True, help="comma list: submission:<path>, native:<path>, numenomics:<worker>, and/or peer names")
+    pl.add_argument("--split", choices=tuple(FRONTIER_BY_SPLIT), default="dev", help="the one split this plan covers (default: dev; zero leakage: splits never share a plan)")
+    pl.add_argument("--cases", default=None, help="comma list of Frontier cases inside --split (default: every case of --split)")
     pl.add_argument("--seeds", type=int, default=8)
+    pl.add_argument("--base-seed", type=int, default=0)
+    pl.add_argument("--n-chains", type=int, default=4, help="chains per run for every peer (default: 4)")
+    pl.add_argument("--threads", type=int, default=1, help="cores per cell: 1 = cpu-1, N > 1 = cpu-N (default: 1)")
+    pl.add_argument("--warmup", type=int, default=None, help="warmup iterations for NUTS-family peers (default: 400)")
     pl.add_argument("--shards", type=int, default=1)
     pl.add_argument("--draws", type=int, default=1000)
     pl.add_argument("--backend", choices=("mirror", "broker", "bridgestan"), default="mirror")
@@ -119,7 +124,7 @@ def cmd_bench_vs(args: argparse.Namespace) -> int:
 
 
 def format_run_summary(run: dict[str, Any]) -> str:
-    lines = [f"plan {run['plan_id']}  N={run['n_draws']}  cells {run['n_cells_collected']}/{run['n_cells_planned']}  quarantined shards {run['quarantined_shards'] or 'none'}"]
+    lines = [f"plan {run['plan_id']}  split {run.get('split') or '-'}  {run.get('hardware_profile') or ''}  N={run['n_draws']}  cells {run['n_cells_collected']}/{run['n_cells_planned']}  quarantined shards {run['quarantined_shards'] or 'none'}"]
     for cid, ms in run["per_case"].items():
         lines.append(f"\n{cid}  ranking: {' > '.join(_short(m) for m in run['rankings'].get(cid, []))}")
         for m, v in ms.items():
@@ -168,19 +173,24 @@ def cmd_verify_remote(args: argparse.Namespace) -> int:
 def cmd_plan(args: argparse.Namespace) -> int:
     from apin_eval import colab_orchestrator as co
 
+    budget: dict[str, Any] = {"max_evaluations": args.max_evals, "max_seconds": args.max_seconds, "n_chains": args.n_chains, "threads": args.threads}
+    if args.warmup is not None:
+        budget["warmup"] = args.warmup
     plan = co.make_plan(
-        [c for c in args.cases.split(",") if c],
+        [c for c in (args.cases or "").split(",") if c],
         [m for m in args.methods.split(",") if m],
         n_seeds=args.seeds,
         n_draws=args.draws,
         n_shards=args.shards,
+        base_seed=args.base_seed,
         backend=args.backend,
-        budget={"max_evaluations": args.max_evals, "max_seconds": args.max_seconds},
+        budget=budget,
         n_null=args.n_null,
         sandbox=args.sandbox,
+        split=args.split,
     )
     Path(args.out).write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
-    print(json.dumps({"plan_id": plan["plan_id"], "cells": len(plan["cells"]), "shards": plan["n_shards"]}))
+    print(json.dumps({"plan_id": plan["plan_id"], "split": plan["split"], "cells": len(plan["cells"]), "shards": plan["n_shards"], "hardware_profile": co.hardware_profile(args.threads)}))
     return 0
 
 

@@ -40,6 +40,7 @@ def problems(folder, generation, validation):
 
 def artifacts(folder, arms):
     top = ROOT.parent
+    worker = top / "target/cascade/release/numenomics-worker"
     files = [
         Path(__file__),
         ROOT / "protocol.json",
@@ -48,9 +49,12 @@ def artifacts(folder, arms):
         ROOT / "run.py",
         ROOT / "schools/reference.py",
         top / "target/release/apin-broker",
-        *(top / "target/cascade/release" / m for m in arms),
+        worker,
     ]
     hashes = {p.name: sha(p) for p in files}
+    worker_sha = sha(worker)
+    for m in arms:
+        hashes[m] = worker_sha
     for model in (Path("."), Path("schools")):
         if sha(folder / model / "posterior.stan") != sha(
             ROOT / model / "posterior.stan"

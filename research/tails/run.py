@@ -26,6 +26,7 @@ from research.tails.study import LOCAL, ROBUST, SCATTER, SEARCH
 
 def artifacts(folder, panel, study):
     top = ROOT.parent
+    worker = top / "target/cascade/release/numenomics-worker"
     files = [
         ROOT / path
         for path in (
@@ -43,11 +44,14 @@ def artifacts(folder, panel, study):
     files += [
         top / "apin_eval/broker.py",
         top / "target/release/apin-broker",
-        *(top / "target/cascade/release" / name for name in study.rust),
+        worker,
     ]
     if sha(folder / "posterior.stan") != sha(ROOT / panel / "posterior.stan"):
         raise ValueError("model differs from study")
     hashes = {str(f.relative_to(top)): sha(f) for f in files}
+    worker_sha = sha(worker)
+    for name in study.rust:
+        hashes[f"target/cascade/release/{name}"] = worker_sha
     for model in ("posterior.stan", "posterior_model.so", "posterior"):
         hashes[model] = sha(folder / model)
     return hashes

@@ -32,10 +32,7 @@ def artifacts(folder):
         folder / "posterior_model.so",
         folder / "posterior",
         top / "target/release/apin-broker",
-    ]
-    files += [
-        top / "target/cascade/release" / m
-        for m in ("v03", DESIGN["control"], DESIGN["candidate"])
+        top / "target/cascade/release/numenomics-worker",
     ]
     if sha(folder / "posterior.stan") != sha(ROOT / "posterior.stan"):
         raise ValueError("Stan model differs from protocol")

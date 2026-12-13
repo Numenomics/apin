@@ -150,7 +150,7 @@ def artifacts(base, panel):
         ),
         ROOT.parent / "target/release/apin-broker",
         ROOT.parent / "apin_eval/broker.py",
-        *(hmc.BIN / m for m in RUST),
+        hmc.WORKER,
     ]
     if panel == "transfer":
         files.append(ROOT.parent / "harness/reference.py")
@@ -172,7 +172,11 @@ def artifacts(base, panel):
         )
         if sha(base / "slices/posterior.stan") != sha(ROOT / "slices/posterior.stan"):
             raise ValueError("incorrect source")
-    return {str(p): sha(p) for p in files}
+    result = {str(p): sha(p) for p in files}
+    worker_sha = sha(hmc.WORKER)
+    for m in RUST:
+        result[str(hmc.BIN / m)] = worker_sha
+    return result
 
 
 def save(path, data):

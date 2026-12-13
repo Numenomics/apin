@@ -21,7 +21,7 @@ from typing import Any, Callable, Literal, Sequence
 import numpy as np
 from scipy.integrate import quad
 from scipy.optimize import brentq
-from scipy.special import gammaln, logsumexp, ndtr
+from scipy.special import gammaln, log_ndtr, logsumexp, ndtr
 from scipy.stats import t as student_t_dist
 
 from .contracts import TaskContract, WorkloadSpec
@@ -809,6 +809,351 @@ def build_exact_funnel_10d_case(
 
 
 # ---------------------------------------------------------------------------
+# Stage B (`val`) and Stage C (`holdout`) Grade-A analytic targets
+#
+# Zero `.npy`: every target is a closed-form density with an exact `sample_exact` and a
+# deterministic seeded rotation. `export_data()` is the single source of truth for the
+# Stan `data.json`, the JAX lane and the NumPy mirror (`frontier_stan`), so all three read the
+# same constants instead of recomputing them by different routes.
+# ---------------------------------------------------------------------------
+
+_HALF_LOG_2PI = 0.5 * math.log(2.0 * math.pi)
+
+
+def _haar_q(rng: np.random.Generator, dim: int) -> np.ndarray:
+    """Haar-random orthogonal matrix (QR with sign fix), `|det Q| = 1`."""
+    q, r = np.linalg.qr(rng.standard_normal((dim, dim)))
+    return q * np.sign(np.diag(r))[None, :]
+
+
+def _softplus_np(t: np.ndarray) -> np.ndarray:
+    """`log(1 + e^t)`, stably. Stan twin: `log1p_exp`."""
+    return np.maximum(t, 0.0) + np.log1p(np.exp(-np.abs(t)))
+
+
+class _RotatedLatentTarget:
+    """`theta = Q w` with orthogonal `Q` (no Jacobian); subclasses define the latent law of `w`."""
+
+    dim: int
+    Q: np.ndarray
+
+    def _lp_grad_w(self, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        raise NotImplementedError
+
+    def _sample_w(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        raise NotImplementedError
+
+    def _w(self, thetas: np.ndarray) -> np.ndarray:
+        return np.atleast_2d(np.asarray(thetas, dtype=np.float64)) @ self.Q
+
+    def log_density(self, theta: np.ndarray) -> float:
+        return float(self._lp_grad_w(self._w(theta))[0][0])
+
+    def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
+        lp, gw = self._lp_grad_w(self._w(theta))
+        return float(lp[0]), (gw @ self.Q.T)[0]
+
+    def log_density_batch(self, thetas: np.ndarray) -> np.ndarray:
+        return self._lp_grad_w(self._w(thetas))[0]
+
+    def log_density_gradient_batch(self, thetas: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lp, gw = self._lp_grad_w(self._w(thetas))
+        return lp, gw @ self.Q.T
+
+    def sample_exact(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        return self._sample_w(rng, int(n)) @ self.Q.T
+
+    def latent(self, thetas: np.ndarray) -> np.ndarray:
+        """`w = Q^T theta` (row form), the coordinates the referee indicators are defined on."""
+        return self._w(thetas)
+
+
+class RotatedMultiDriverFunnel16DTarget(_RotatedLatentTarget):
+    """val: two funnels sharing nothing but a rotation.
+
+    `t_k ~ N(0, sigma_t^2)`, `x_k | t_k ~ N(0, exp(t_k) I_7)` for `k = 1, 2`;
+    `w = (t_1, t_2, x_1, x_2)`, `theta = Q w`. The rotation mixes both necks into every coordinate.
+    """
+
+    dim = 16
+    BLOCKS: tuple[tuple[int, int], ...] = ((2, 9), (9, 16))
+
+    def __init__(self, sigma_t: float = 2.0, seed: int = 4101) -> None:
+        self.sigma_t = float(sigma_t)
+        self.Q = _haar_q(np.random.default_rng(np.random.SeedSequence([seed, 0x16])), self.dim)
+
+    def _lp_grad_w(self, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        t = w[:, :2]
+        var_t = self.sigma_t**2
+        lp = np.full(w.shape[0], 2.0 * (-math.log(self.sigma_t) - _HALF_LOG_2PI))
+        gw = np.empty_like(w)
+        for k, (lo, hi) in enumerate(self.BLOCKS):
+            m = hi - lo
+            inv = np.exp(-t[:, k])
+            sq = np.sum(w[:, lo:hi] ** 2, axis=1)
+            lp += -0.5 * t[:, k] ** 2 / var_t - m * (_HALF_LOG_2PI + 0.5 * t[:, k]) - 0.5 * inv * sq
+            gw[:, k] = -t[:, k] / var_t - 0.5 * m + 0.5 * inv * sq
+            gw[:, lo:hi] = -inv[:, None] * w[:, lo:hi]
+        return lp, gw
+
+    def _sample_w(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        t = rng.normal(0.0, self.sigma_t, size=(n, 2))
+        fibers = rng.standard_normal((n, 14)) * np.repeat(np.exp(0.5 * t), 7, axis=1)
+        return np.hstack([t, fibers])
+
+    def export_data(self) -> dict[str, Any]:
+        return {"sigma_t": float(self.sigma_t), "Qval": self.Q.tolist()}
+
+
+class RotatedBanana12DTarget(_RotatedLatentTarget):
+    """val: Haario/Rosenbrock banana `w2 | w1 ~ N(b (w1^2 - s1^2), s2^2)`, anisotropic rest, rotated."""
+
+    dim = 12
+
+    def __init__(self, s1: float = 2.0, s2: float = 0.5, banana_b: float = 0.3, seed: int = 4202) -> None:
+        self.s1, self.s2, self.banana_b = float(s1), float(s2), float(banana_b)
+        self.s_rest = np.geomspace(0.6, 1.8, self.dim - 2)
+        self.Q = _haar_q(np.random.default_rng(np.random.SeedSequence([seed, 0x12])), self.dim)
+        self._const = -math.log(self.s1) - math.log(self.s2) - float(np.sum(np.log(self.s_rest))) - self.dim * _HALF_LOG_2PI
+
+    def ridge_residual(self, w: np.ndarray) -> np.ndarray:
+        return w[:, 1] - self.banana_b * (w[:, 0] ** 2 - self.s1**2)
+
+    def _lp_grad_w(self, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        r = self.ridge_residual(w)
+        lp = self._const - 0.5 * (w[:, 0] / self.s1) ** 2 - 0.5 * (r / self.s2) ** 2 - 0.5 * np.sum((w[:, 2:] / self.s_rest) ** 2, axis=1)
+        gw = np.empty_like(w)
+        gw[:, 0] = -w[:, 0] / self.s1**2 + (r / self.s2**2) * (2.0 * self.banana_b * w[:, 0])
+        gw[:, 1] = -r / self.s2**2
+        gw[:, 2:] = -w[:, 2:] / self.s_rest**2
+        return lp, gw
+
+    def _sample_w(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        w0 = rng.normal(0.0, self.s1, size=n)
+        w1 = rng.normal(self.banana_b * (w0**2 - self.s1**2), self.s2)
+        rest = rng.standard_normal((n, self.dim - 2)) * self.s_rest
+        return np.column_stack([w0, w1, rest])
+
+    def export_data(self) -> dict[str, Any]:
+        return {
+            "s1": self.s1,
+            "s2": self.s2,
+            "banana_b": self.banana_b,
+            "s_rest": self.s_rest.tolist(),
+            "Qval": self.Q.tolist(),
+        }
+
+
+class _ProductMixtureTarget(_RotatedLatentTarget):
+    """Mixture of axis-aligned product components in `w`; subclasses give the 1D log factor."""
+
+    centers: np.ndarray
+    log_weights: np.ndarray
+    scales: np.ndarray
+
+    def _factor(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """`(log f(t), d log f / dt)` elementwise, `t = (w - mu) / s`; normalization in `_const_j`."""
+        raise NotImplementedError
+
+    _const_j: np.ndarray
+
+    def component_log_joint(self, w: np.ndarray) -> np.ndarray:
+        t = (w[:, None, :] - self.centers[None, :, :]) / self.scales[None, None, :]
+        return self.log_weights[None, :] + np.sum(self._const_j[None, None, :] + self._factor(t)[0], axis=2)
+
+    def _lp_grad_w(self, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        t = (w[:, None, :] - self.centers[None, :, :]) / self.scales[None, None, :]
+        lf, dlf = self._factor(t)
+        lps = self.log_weights[None, :] + np.sum(self._const_j[None, None, :] + lf, axis=2)
+        lp = logsumexp(lps, axis=1)
+        resp = np.exp(lps - lp[:, None])
+        return lp, np.sum(resp[:, :, None] * dlf, axis=1) / self.scales[None, :]
+
+
+class LogisticBimodal8DTarget(_ProductMixtureTarget):
+    """val: 2-mode product-logistic mixture (exponential tails), rotated; exact logit-uniform sampler."""
+
+    dim = 8
+
+    def __init__(self, seed: int = 4303) -> None:
+        off = np.array([2.4, 2.4, 2.4, 0.0, 0.0, 0.0, 0.0, 0.0])
+        self.centers = np.vstack([off, -off])
+        self.weights = np.array([0.6, 0.4])
+        self.log_weights = np.log(self.weights)
+        self.scales = np.geomspace(0.7, 1.3, self.dim)
+        self.log_s = np.log(self.scales)
+        self._const_j = -self.log_s
+        self.Q = _haar_q(np.random.default_rng(np.random.SeedSequence([seed, 0x18])), self.dim)
+
+    def _factor(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return -t - 2.0 * _softplus_np(-t), -np.tanh(0.5 * t)
+
+    def _sample_w(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        comp = rng.choice(2, size=n, p=self.weights)
+        u = np.clip(rng.random((n, self.dim)), 1e-300, 1.0 - 1e-16)
+        return self.centers[comp] + self.scales * (np.log(u) - np.log1p(-u))
+
+    def export_data(self) -> dict[str, Any]:
+        return {
+            "K": 2,
+            "mu": self.centers.tolist(),
+            "log_w": self.log_weights.tolist(),
+            "s": self.scales.tolist(),
+            "log_s": self.log_s.tolist(),
+            "Qval": self.Q.tolist(),
+        }
+
+
+class CrossedHierarchy20DTarget(_RotatedLatentTarget):
+    """holdout: 3 crossed scale drivers `v_r ~ N(0, sigma_r^2)`; 17 effects `e_k ~ N(0, exp(Lambda_k . v))`.
+
+    Each effect's log-variance loads on all three drivers, so the necks are not axis-aligned even
+    in `w`; `theta = Q w` rotates them into every coordinate.
+    """
+
+    dim, n_drivers, n_effects = 20, 3, 17
+
+    def __init__(self, seed: int = 4404) -> None:
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 0x20]))
+        self.sigma_v = np.array([1.0, 1.25, 1.5])
+        self.loadings = rng.normal(0.0, 0.55, size=(self.n_effects, self.n_drivers))
+        self.Q = _haar_q(rng, self.dim)
+        self._const = -float(np.sum(np.log(self.sigma_v))) - self.dim * _HALF_LOG_2PI
+
+    def _lp_grad_w(self, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        v, eff = w[:, : self.n_drivers], w[:, self.n_drivers :]
+        eta = v @ self.loadings.T
+        inv = np.exp(-eta)
+        lp = self._const - 0.5 * np.sum((v / self.sigma_v) ** 2, axis=1) - 0.5 * np.sum(eta, axis=1) - 0.5 * np.sum(inv * eff**2, axis=1)
+        gw = np.empty_like(w)
+        gw[:, : self.n_drivers] = -v / self.sigma_v**2 + (-0.5 + 0.5 * inv * eff**2) @ self.loadings
+        gw[:, self.n_drivers :] = -inv * eff
+        return lp, gw
+
+    def _sample_w(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        v = rng.standard_normal((n, self.n_drivers)) * self.sigma_v
+        eff = rng.standard_normal((n, self.n_effects)) * np.exp(0.5 * (v @ self.loadings.T))
+        return np.hstack([v, eff])
+
+    def export_data(self) -> dict[str, Any]:
+        return {
+            "NV": self.n_drivers,
+            "NE": self.n_effects,
+            "sigma_v": self.sigma_v.tolist(),
+            "Lambda": self.loadings.tolist(),
+            "Qval": self.Q.tolist(),
+        }
+
+
+class SkewNormal64DTarget:
+    """holdout: Azzalini skew-normal `2 phi_64(y) Phi(alpha . y)` in `y = L^{-1} theta`.
+
+    `Sigma = L L^T` has eigenvalues `geomspace(1e2, 1e-2)` (condition number 1e4) and `||alpha|| = 2`.
+    Exact sampler (Henze): `y = delta |U0| + S g` with `S S^T = I - delta delta^T`.
+    """
+
+    dim = 64
+
+    def __init__(self, seed: int = 4505) -> None:
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 0x64]))
+        qs = _haar_q(rng, self.dim)
+        self.eigs = np.geomspace(1e2, 1e-2, self.dim)
+        sigma = (qs * self.eigs[None, :]) @ qs.T
+        self.Sigma = 0.5 * (sigma + sigma.T)
+        self.L = np.linalg.cholesky(self.Sigma)
+        self.Linv = np.linalg.inv(self.L)
+        self.logdet_L = float(np.sum(np.log(np.diag(self.L))))
+        a = rng.standard_normal(self.dim)
+        self.alpha = 2.0 * a / np.linalg.norm(a)
+        self.delta = self.alpha / math.sqrt(1.0 + float(self.alpha @ self.alpha))
+        r2 = float(self.delta @ self.delta)
+        self.S = np.eye(self.dim) - ((1.0 - math.sqrt(1.0 - r2)) / r2) * np.outer(self.delta, self.delta)
+        self._const = math.log(2.0) - self.dim * _HALF_LOG_2PI - self.logdet_L
+
+    def whiten(self, thetas: np.ndarray) -> np.ndarray:
+        return np.atleast_2d(np.asarray(thetas, dtype=np.float64)) @ self.Linv.T
+
+    def _lp_grad(self, thetas: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        y = self.whiten(thetas)
+        ap = y @ self.alpha
+        log_cdf = log_ndtr(ap)
+        lp = self._const - 0.5 * np.sum(y**2, axis=1) + log_cdf
+        mills = np.exp(-0.5 * ap**2 - _HALF_LOG_2PI - log_cdf)
+        gy = -y + mills[:, None] * self.alpha[None, :]
+        return lp, gy @ self.Linv
+
+    def log_density(self, theta: np.ndarray) -> float:
+        return float(self._lp_grad(theta)[0][0])
+
+    def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
+        lp, g = self._lp_grad(theta)
+        return float(lp[0]), g[0]
+
+    def log_density_batch(self, thetas: np.ndarray) -> np.ndarray:
+        return self._lp_grad(thetas)[0]
+
+    def log_density_gradient_batch(self, thetas: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return self._lp_grad(thetas)
+
+    def sample_exact(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        n = int(n)
+        g = rng.standard_normal((n, self.dim))
+        y = self.delta[None, :] * np.abs(rng.standard_normal(n))[:, None] + g @ self.S.T
+        return y @ self.L.T
+
+    def export_data(self) -> dict[str, Any]:
+        return {"alpha": self.alpha.tolist(), "Linv": self.Linv.tolist(), "logdet_L": self.logdet_L}
+
+
+class BetaLogitMultimodal10DTarget(_ProductMixtureTarget):
+    """holdout: 3-mode logit-Beta (generalized-logistic) product mixture, rotated.
+
+    `w_j = mu_kj + s_j logit(B)`, `B ~ Beta(p_j, q_j)`: Laplace-like exponential tails of unequal
+    rates on each side, but `C^inf` (no cusp), so gradient samplers see no kink. The case id keeps
+    the `laplace` name for the registry.
+    """
+
+    dim = 10
+
+    def __init__(self, seed: int = 4606) -> None:
+        self.centers = np.zeros((3, self.dim))
+        self.centers[0, :3] = (3.0, 0.0, -3.0)
+        self.centers[1, :3] = (0.0, 3.0, 3.0)
+        self.centers[2, :3] = (-3.0, -3.0, 0.0)
+        self.weights = np.array([0.45, 0.35, 0.20])
+        self.log_weights = np.log(self.weights)
+        self.scales = np.geomspace(0.8, 1.6, self.dim)
+        self.p_shape = np.linspace(1.9, 2.7, self.dim)
+        self.q_shape = np.linspace(2.9, 2.2, self.dim)
+        log_beta = gammaln(self.p_shape) + gammaln(self.q_shape) - gammaln(self.p_shape + self.q_shape)
+        self._const_j = -np.log(self.scales) - log_beta
+        self.Q = _haar_q(np.random.default_rng(np.random.SeedSequence([seed, 0x10])), self.dim)
+
+    def _factor(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lf = -self.p_shape * _softplus_np(-t) - self.q_shape * _softplus_np(t)
+        th = np.tanh(0.5 * t)
+        return lf, 0.5 * (self.p_shape * (1.0 - th) - self.q_shape * (1.0 + th))
+
+    def _sample_w(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        comp = rng.choice(3, size=n, p=self.weights)
+        b = rng.beta(np.broadcast_to(self.p_shape, (n, self.dim)), np.broadcast_to(self.q_shape, (n, self.dim)))
+        b = np.clip(b, 1e-300, 1.0 - 1e-16)
+        return self.centers[comp] + self.scales * (np.log(b) - np.log1p(-b))
+
+    def export_data(self) -> dict[str, Any]:
+        return {
+            "K": 3,
+            "mu": self.centers.tolist(),
+            "log_w": self.log_weights.tolist(),
+            "s": self.scales.tolist(),
+            "p_shape": self.p_shape.tolist(),
+            "q_shape": self.q_shape.tolist(),
+            "const_j": self._const_j.tolist(),
+            "Qval": self.Q.tolist(),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Stan Panel Wrapper & Combined Core + Frontier Builders
 # ---------------------------------------------------------------------------
 
@@ -1042,6 +1387,8 @@ __all__ = [
     "FRONTIER_CASE_IDS",
     "FRONTIER_STAN_MODELS",
     "OPEN_ENDED_FRONTIER_SUITES",
+    "BetaLogitMultimodal10DTarget",
+    "CrossedHierarchy20DTarget",
     "ExactBimodalTarget",
     "ExactConjugateBLRTarget",
     "ExactCorrelatedGaussianTarget",
@@ -1049,8 +1396,12 @@ __all__ = [
     "ExactHeavyTailStudentT",
     "ExactMultimodal4DTarget",
     "FrontierBoardSpec",
+    "LogisticBimodal8DTarget",
     "PanelCase",
     "PanelSuite",
+    "RotatedBanana12DTarget",
+    "RotatedMultiDriverFunnel16DTarget",
+    "SkewNormal64DTarget",
     "build_canonical_frontier_panel",
     "build_core_panel",
     "build_exact_blr_case",

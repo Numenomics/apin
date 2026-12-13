@@ -9,27 +9,94 @@ import numpy as np
 import pytest
 
 from apin_eval.frontier_stan import (
+    FRONTIER_BY_SPLIT,
+    FRONTIER_DEV_CASE_IDS,
+    FRONTIER_HOLDOUT_CASE_IDS,
     FRONTIER_STAN_CASE_IDS,
     FRONTIER_STAN_DIR,
+    FRONTIER_VAL_CASE_IDS,
+    STAN_PROGRAMS,
     _canonical_target,
     bundle_log_density,
     load_bundle,
+    log_phi_piecewise,
     materialize_frontier_bundles,
     materialize_salted_frontier_bundle,
     salt_id,
     salted_affine,
+    split_of_case,
 )
 from apin_eval.panels import FRONTIER_CASE_IDS
 
 SALT = "frontier-stan-test-salt-0001"
+SPLIT_CASES = FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS
 
 
 def test_case_ids_cover_the_frontier_panel() -> None:
-    assert set(FRONTIER_STAN_CASE_IDS) == set(FRONTIER_CASE_IDS)
+    assert set(FRONTIER_DEV_CASE_IDS) == set(FRONTIER_CASE_IDS)  # the Generalist board stays dev-only
+    assert FRONTIER_STAN_CASE_IDS == FRONTIER_DEV_CASE_IDS + FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS
+    assert len(set(FRONTIER_STAN_CASE_IDS)) == 12 == len(STAN_PROGRAMS)
+    assert {split_of_case(c) for c in FRONTIER_VAL_CASE_IDS} == {"val"}
+    assert {split_of_case(c) for c in FRONTIER_HOLDOUT_CASE_IDS} == {"holdout"}
+    with pytest.raises(ValueError):
+        split_of_case("nope")
+
+
+def test_split_bundles_are_text_only_and_never_checked_in(tmp_path: Path) -> None:
+    for split in ("val", "holdout"):
+        out = materialize_frontier_bundles(tmp_path / split, split=split)
+        assert tuple(out) == FRONTIER_BY_SPLIT[split]
+        for cid, d in out.items():
+            assert sorted(p.name for p in d.iterdir()) == ["data.json", "model.stan"], cid
+            assert not (FRONTIER_STAN_DIR / cid).exists(), cid
+    assert not list(tmp_path.rglob("*.npy"))
+    assert set(materialize_frontier_bundles(tmp_path / "all", split=None)) == set(FRONTIER_STAN_CASE_IDS)
+    with pytest.raises(ValueError):
+        materialize_frontier_bundles(tmp_path / "x", split="train")
+
+
+@pytest.mark.parametrize("case_id", SPLIT_CASES)
+def test_split_target_gradient_and_sampler(case_id: str) -> None:
+    """Analytic gradient == central differences; exact draws satisfy Stein's identity E[g x^T] = -I."""
+    t = _canonical_target(case_id)
+    rng = np.random.default_rng(7)
+    x = t.sample_exact(rng, 4)
+    _, g = t.log_density_gradient_batch(x)
+    h = 1e-6
+    for i in range(len(x)):
+        fd = np.array([(t.log_density(x[i] + h * e) - t.log_density(x[i] - h * e)) / (2 * h) for e in np.eye(t.dim)])
+        np.testing.assert_allclose(fd, g[i], rtol=1e-6, atol=1e-6 * max(1.0, float(np.max(np.abs(g[i])))))
+    draws = t.sample_exact(rng, 200_000)
+    _, gd = t.log_density_gradient_batch(draws)
+    stein = (gd[:, :, None] * draws[:, None, :]).mean(axis=0)
+    assert np.max(np.abs(stein + np.eye(t.dim))) < 0.15, case_id
+
+
+def test_split_target_one_dimensional_factors_are_normalized() -> None:
+    from scipy.integrate import quad
+
+    from apin_eval.panels import BetaLogitMultimodal10DTarget, LogisticBimodal8DTarget
+
+    for t in (LogisticBimodal8DTarget(), BetaLogitMultimodal10DTarget()):
+        for j in range(t.dim):
+            def f(w: float, j: int = j) -> float:
+                lf, _ = t._factor(np.full((1, 1, t.dim), w / t.scales[j]))
+                return float(np.exp(t._const_j[j] + lf[0, 0, j]))
+
+            assert abs(quad(f, -80, 80, limit=200)[0] - 1.0) < 1e-8, (type(t).__name__, j)
+
+
+def test_log_phi_piecewise_tracks_log_ndtr() -> None:
+    from scipy.special import log_ndtr
+
+    x = np.linspace(-80.0, 12.0, 4001)
+    np.testing.assert_allclose(log_phi_piecewise(x), log_ndtr(x), rtol=1e-12, atol=1e-11)
+    assert np.all(np.isfinite(log_phi_piecewise(np.array([-1e3, -30.0, -29.999, 40.0]))))
 
 
 def test_checked_in_bundles_are_canonical(tmp_path: Path) -> None:
     out = materialize_frontier_bundles(tmp_path)
+    assert tuple(out) == FRONTIER_DEV_CASE_IDS
     for cid, d in out.items():
         repo = FRONTIER_STAN_DIR / cid
         assert (repo / "model.stan").read_text() == (d / "model.stan").read_text(), cid
@@ -75,3 +142,53 @@ def test_salted_affine_is_deterministic_and_keyed() -> None:
     np.testing.assert_allclose(np.log(abs(np.linalg.det(a1))), l1, atol=1e-12)
     with pytest.raises(ValueError):
         salted_affine("exact_bimodal_2d", 2, "short", 1)
+
+
+@pytest.fixture(scope="module")
+def compiled_split_bundles(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple]:
+    """All 12 salted bundles compiled with BridgeStan (STAN_THREADS=true), in parallel."""
+    bridgestan = pytest.importorskip("bridgestan")
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = tmp_path_factory.mktemp("bs12")
+
+    def build(cid: str) -> tuple:
+        rec = materialize_salted_frontier_bundle(cid, "bridgestan-parity-salt-01", 5, root / cid)
+        so = bridgestan.compile_model(str(rec.out_dir / "model.stan"), make_args=["STAN_THREADS=true"])
+        return rec, bridgestan.StanModel(str(so), str(rec.out_dir / "data.json"), warn=False)
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        return dict(zip(FRONTIER_STAN_CASE_IDS, ex.map(build, FRONTIER_STAN_CASE_IDS), strict=True))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case_id", FRONTIER_STAN_CASE_IDS)
+def test_bridgestan_matches_panel_target_all_12(case_id: str, compiled_split_bundles: dict[str, tuple]) -> None:
+    """Every salted Stan bundle == the analytic panel target (lp and gradient) at the 32 parity points."""
+    from apin_eval.baselines import _jax_lane
+
+    rec, model = compiled_split_bundles[case_id]
+    t = _canonical_target(case_id)
+
+    def panel(z: np.ndarray) -> tuple[float, np.ndarray]:
+        lp, g = t.log_density_gradient(rec.z_to_u(z))
+        return lp + rec.log_abs_det_A, rec.A.T @ g
+
+    pts = _jax_lane.parity_points(int(model.param_unc_num()), seed=11)
+    if case_id == "exact_funnel_10d":  # the panel clips |v| > 60 to -inf; Stan does not
+        pts = pts[np.abs(rec.z_to_u(pts)[:, 0]) < 60]
+    _jax_lane.require_parity(_jax_lane.bridgestan_lp_grad(model), panel, pts)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case_id", FRONTIER_STAN_CASE_IDS)
+def test_bridgestan_jax_require_parity_all_12(case_id: str, compiled_split_bundles: dict[str, tuple]) -> None:
+    """The JAX peer lane's gate: BridgeStan vs JAX FP64 within 1e-9 (lp) / 1e-7 (grad) on 32 points."""
+    pytest.importorskip("jax")
+    from apin_eval.baselines import _jax_lane
+
+    rec, model = compiled_split_bundles[case_id]
+    _, data = load_bundle(rec.out_dir)
+    pts = _jax_lane.parity_points(int(data["D"]), seed=11)
+    rep = _jax_lane.require_parity(_jax_lane.bridgestan_lp_grad(model), _jax_lane.jax_lp_grad(_jax_lane.jax_bundle_logp(case_id, data)), pts)
+    assert rep.passed and rep.n_points == 32

@@ -145,12 +145,14 @@ The [tests](cross/test_cross.py) include a pathological sample with perfect marg
 
 [Experiment 017](https://github.com/Numenomics/planning/tree/main/research/cascade-next/017) uses the 016 logistic and Poisson families, 014 hierarchy development cases and public Frontier. All comparisons are development runs. The [runner](shell/run.py) interleaves workers on one core. The sampler sees only the broker. The [replay](shell/replay.py) and [review](shell/review.py) use the saved arrays after timing. No controls are applied to scored draws.
 
-For reproduction use the archived 017 setup with APIN 1138e7d and engine 2228861 as siblings under /content. Build the unchanged broker, v03, pooled, oblique and robust first. Prepare the Frontier environment with Python 3.13 and the two Stan models with the 016 environment. Keep those binaries. Overlay engine ee3525b and the APIN 017 worker and research sources, then build only the additional executables from /content/apin.
+For reproduction use the archived 017 setup with APIN 1138e7d and engine 2228861 as siblings under /content. Build the unchanged broker and `numenomics-worker` first. Prepare the Frontier environment with Python 3.13 and the two Stan models with the 016 environment. Overlay engine ee3525b and the APIN 017 worker and research sources, then build the worker from /content/numenomics.
 
 ```bash
-cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml \
-  --target-dir target/cascade --bin affine --bin shell --bin cloud --bin shell_audit
+cargo build --locked --release -p numenomics-engine --bin numenomics-worker \
+  --manifest-path /content/numenomics/Cargo.toml --target-dir /content/apin/target/cascade
 ```
+
+Run a legacy arm as `numenomics-worker --arm <arm> {fd} {dim}` (for example `--arm affine` or `--arm shell`), and use `numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>` for replay audits.
 
 Use the environment in the [measurement script](https://github.com/Numenomics/planning/blob/main/research/cascade-next/017/provenance/measure.sh). From /content with a new output directory run
 
@@ -172,11 +174,11 @@ For a score audit of the published records, verify `sha256sum -c SHA256SUMS` ins
 
 [Experiment 018](https://github.com/Numenomics/planning/tree/main/research/cascade-next/018) compares a conditional warp, a linear coordinate change and pooled HMC. Each worker uses the same warmup history up to iteration 192 and spends 19,976 gradients. The broker supplies values and gradients only. The evaluator handles the reference distributions, Stan parameter constraints and rotations.
 
-Use the 017 environment on a standard Colab CPU, with APIN 1e5c47f and engine ee3525b for the unchanged binaries. Prepare both hierarchy models and the two public [transfer fixtures](transfer.py) under /content. Keep the four control workers and broker. Overlay engine f710385 and the APIN 018 sources. From /content/apin build the additional workers
+Use the 017 environment on a standard Colab CPU, with APIN 1e5c47f and engine ee3525b for the unchanged binaries. Prepare both hierarchy models and the two public [transfer fixtures](transfer.py) under /content. Keep the broker. Overlay engine f710385 and the APIN 018 sources. From /content/numenomics build the worker
 
 ```bash
-cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml \
-  --target-dir target/cascade --bin linear --bin warp
+cargo build --locked --release -p numenomics-engine --bin numenomics-worker \
+  --manifest-path /content/numenomics/Cargo.toml --target-dir /content/apin/target/cascade
 ```
 
 With the same single-threaded numerical environment as 017, run from /content

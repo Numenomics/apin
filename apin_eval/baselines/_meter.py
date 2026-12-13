@@ -1,7 +1,10 @@
 """`ctypes` wrapper for `libapin_meter.so` (`crates/apin-meter`), the metered BridgeStan proxy.
 
-`libapin_meter.so` exports the 21-symbol BridgeStan 2.9 C ABI. Any caller that `dlopen`s it as
-a BridgeStan model library (nutpie's `StanLibrary`, walnutpie, BridgeStan itself) has every
+`libapin_meter.so` exports the 23-symbol BridgeStan 2.9.0 C ABI: the three `bs_*_version` globals
+and 20 functions, including `bs_set_print_callback` and `bs_param_initialize` (both forwarded to
+the real model), plus a legacy `bs_log_density_hvp` alias of
+`bs_log_density_hessian_vector_product` (24 `bs_*` exports in all). Any caller that `dlopen`s it as a BridgeStan model library (nutpie's
+`StanLibrary`, walnutpie, BridgeStan itself, `numenomics-worker --bridgestan-so`) has every
 `bs_log_density*` / `bs_param_*` call counted atomically and refused past the evaluation budget.
 The proxy finds the real model library in one of three ways:
 
@@ -12,6 +15,10 @@ The proxy finds the real model library in one of three ways:
 
 Counters live in the shared object's statics. `dlopen` of the same file returns the same handle,
 so `ApinMeter(path).counts()` reads the counts of the sampler that loaded `path` in this process.
+A sampler in a child process (`numenomics-worker`) has its own copy of the statics: configure it
+with `APIN_METER_REAL_SO` / `APIN_METER_MAX_EVALS` in the child's environment (the budget is then
+enforced in the child) and take evaluation counts from the child's own report, because the meter
+exports no counts file (see `numenomics_adapter`).
 """
 
 from __future__ import annotations

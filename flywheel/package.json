@@ -9,6 +9,8 @@
     "test:scale": "node --test tests/scale.test.mjs",
     "typecheck": "tsc --noEmit",
     "dev": "wrangler dev",
+    "db:reset:local": "wrangler d1 execute apin-flywheel --local --yes --file=./reset.sql && wrangler d1 execute apin-flywheel --local --yes --file=./schema.sql",
+    "db:reset:remote": "wrangler d1 execute apin-flywheel --remote --yes --file=./reset.sql && wrangler d1 execute apin-flywheel --remote --yes --file=./schema.sql",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

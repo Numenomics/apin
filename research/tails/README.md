@@ -49,7 +49,7 @@ for model in tails schools; do
   /content/peers/bin/python -c 'from bridgestan.compile import compile_model; import sys; compile_model(sys.argv[1], make_args=["STAN_THREADS=true","O=1"])' "/content/$model/posterior.stan"
 done
 cargo build --locked --release -p apin-broker
-cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --bin v03 --bin guarded --bin ensemble --bin local_tails
+cargo build --locked --release -p numenomics-engine --bin numenomics-worker --manifest-path /content/numenomics/Cargo.toml --target-dir target/cascade
 uv run --frozen pytest -q tests/test_cascade*.py
 mkdir -p /content/study
 uv run --frozen python -m contenders_cascade.trial /content/study/frontier.json --local-tails
@@ -57,6 +57,8 @@ uv run --frozen python -m contenders_cascade.trial /content/study/frontier.json 
 /content/peers/bin/python -m research.tails.run schools /content/schools /content/study/schools
 uv run --frozen python -m research.tails.review /content/study
 ```
+
+The worker runs each arm as `numenomics-worker --arm <arm> {fd} {dim}` (for example `--arm local_tails`).
 
 Only after development clears the preregistered checks, repeat the tails command with a new output directory `/content/study/validation` and `--private-seed /content/valid.seed`. Review again with `--validation`. Retain the seed separately with the evaluator. Neither split uses the release holdout.
 
@@ -84,9 +86,8 @@ On a prepared Colab CPU runtime, build the broker and the two models as above. U
 
 ```bash
 cd /content/apin
-cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --bin v03 --bin guided
-# Switch to the two candidate revisions recorded in provenance.
-cargo build --locked --release --manifest-path contenders_cascade/frontier/Cargo.toml --target-dir target/cascade --bin radii --bin balanced
+cargo build --locked --release -p numenomics-engine --bin numenomics-worker --manifest-path /content/numenomics/Cargo.toml --target-dir target/cascade
+# The same worker serves every arm (for example --arm v03 / --arm guided / --arm radii / --arm balanced).
 uv run --frozen python -m research.tails.scatter /content/study
 /content/peers/bin/python -m research.tails.run tails /content/tails /content/study/development --scatter
 /content/peers/bin/python -m research.tails.run schools /content/schools /content/study/schools --scatter

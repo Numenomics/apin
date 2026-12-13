@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Literal
 
 REGISTRY_PATH = Path(__file__).resolve().parent / "split_registry.json"
-SPLITS: tuple[str, ...] = ("dev", "val", "holdout")
+SPLITS: tuple[str, ...] = ("dev", "val", "holdout", "applied")
 GRADES: tuple[str, ...] = ("A", "B", "C")
 
-Split = Literal["dev", "val", "holdout"]
+Split = Literal["dev", "val", "holdout", "applied"]
 Grade = Literal["A", "B", "C"]
 
 
@@ -118,6 +118,36 @@ def parse_registry(doc: dict) -> SplitRegistry:
     return SplitRegistry(entries)
 
 
+def assert_zero_leakage(registry: SplitRegistry | None = None, *, frontier: bool = True) -> None:
+    """Raise unless dev / val / holdout share no `family_key` pairwise.
+
+    With `frontier=True` also require every Frontier Stan case (`frontier_stan.FRONTIER_BY_SPLIT`)
+    to be registered as grade A in exactly the split its tuple names, so a case can never be
+    benchmarked under one split while the registry files it under another.
+    """
+    reg = registry if registry is not None else load_split_registry()
+    validate_entries(reg.entries)
+    fams = {s: {e.family_key for e in reg.entries if e.split == s} for s in SPLITS}
+    for i, a in enumerate(SPLITS):
+        for b in SPLITS[i + 1 :]:
+            shared = fams[a] & fams[b]
+            if shared:
+                raise ValueError(f"family leakage between {a!r} and {b!r}: {sorted(shared)}")
+    if not frontier:
+        return
+    from .frontier_stan import FRONTIER_BY_SPLIT
+
+    for split, case_ids in FRONTIER_BY_SPLIT.items():
+        for cid in case_ids:
+            if cid not in reg.by_id:
+                raise ValueError(f"Frontier case {cid!r} ({split}) is not in the split registry")
+            e = reg.by_id[cid]
+            if e.split != split:
+                raise ValueError(f"Frontier case {cid!r} is {split!r} in frontier_stan but {e.split!r} in the registry")
+            if e.reference_grade != "A":
+                raise ValueError(f"Frontier case {cid!r} must be grade A, registry says {e.reference_grade!r}")
+
+
 @functools.lru_cache(maxsize=4)
 def load_split_registry(path: str | None = None) -> SplitRegistry:
     p = Path(path) if path is not None else REGISTRY_PATH
@@ -130,6 +160,7 @@ __all__ = [
     "SPLITS",
     "SplitEntry",
     "SplitRegistry",
+    "assert_zero_leakage",
     "load_split_registry",
     "parse_registry",
     "validate_entries",

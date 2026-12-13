@@ -82,15 +82,19 @@ def build(arms):
             "--locked",
             "--release",
             "--manifest-path",
-            "contenders_cascade/frontier/Cargo.toml",
+            str(ENGINE / "crates/numenomics-engine/Cargo.toml"),
+            "-p",
+            "numenomics-engine",
+            "--bin",
+            "numenomics-worker",
             "--target-dir",
-            target,
-            *(arg for arm in arms for arg in ("--bin", arm)),
+            str(target),
         ],
-        cwd=ROOT,
+        cwd=ENGINE,
         check=True,
     )
-    return {arm: target / "release" / arm for arm in arms}
+    worker = target / "release" / "numenomics-worker"
+    return {arm: worker for arm in arms}
 
 
 def schedule(
@@ -211,12 +215,8 @@ def paired_standard(arms):
 
 def collect(binaries, jobs):
     timeout = max(b.max_seconds for b in frontier.FRONTIER_BUDGETS)
-    workers = {
-        arm: frontier._broker_runner(
-            path, lang="rust", timeout_s=timeout, strict_sandbox=False
-        )
-        for arm, path in binaries.items()
-    }
+    from apin_eval.broker import run_native_executable_via_broker
+
     submissions = {arm: [] for arm in binaries}
     order = []
     with frontier._pinned_to_one_cpu(True) as cpu:
@@ -224,9 +224,43 @@ def collect(binaries, jobs):
             raise RuntimeError("cpu-1 requires CPU affinity")
         for case, transform, rep, seed, arm in jobs:
             with tempfile.TemporaryDirectory(prefix="apin_trial_") as tmp:
-                status, wall, draws, log_w, error = workers[arm](
-                    case, transform, seed, Path(tmp)
+                affine_path = Path(tmp) / "affine.json"
+                affine_path.write_text(
+                    json.dumps(
+                        {
+                            "A": transform.A.tolist(),
+                            "b": transform.b.tolist(),
+                            "log_abs_det_A": float(transform.log_abs_det_A),
+                        }
+                    )
                 )
+                target_path = None
+                params = frontier._native_target_json(case)
+                if params is not None:
+                    target_path = Path(tmp) / "target.json"
+                    target_path.write_text(json.dumps(params))
+                res = run_native_executable_via_broker(
+                    binaries[arm],
+                    extra_args=("{fd}", "{dim}", "--arm", arm),
+                    synthetic=case.case_id,
+                    affine_json=affine_path,
+                    target_json=target_path,
+                    workers=1,
+                    max_draws=frontier.MAX_DRAWS_PER_RUN,
+                    max_evaluations=frontier.NATIVE_MAX_EVALUATIONS,
+                    max_seconds=timeout,
+                    seed=seed,
+                    strict_sandbox=False,
+                )
+            if res.status == "setup_error":
+                raise RuntimeError(f"strict sandbox unavailable for rust worker: {res.error}")
+            status = (
+                res.status
+                if res.status in ("ok", "timeout", "crash", "invalid")
+                else "crash"
+            )
+            draws = transform.z_to_u(res.draws) if res.draws is not None else None
+            wall, log_w, error = res.wall_seconds, res.log_weights, res.error
             order.append([case.case_id, rep, seed, arm])
             submissions[arm].append(
                 RunSubmission(
