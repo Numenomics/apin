@@ -408,7 +408,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         "arenas": ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"],
         "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"],
         "sciml_diagnostics": {
-            "report": "docs/SLICE5_REPORT.md",
+            "report": None,
             "note": "Measured SciML ODE/PDE scaling, multi-fidelity real wall-time speedups, and straggler bias diagnostics (not ranked S(b, r) rows).",
             "darcy_1d_nested": [
                 {"dim": 32, "method": "pcn_function_space", "accept_rate": 0.467, "sensor_rmse": 0.00475, "wall_s": 0.008, "fine_calls": 161},

@@ -430,7 +430,7 @@
     modelBenchDetail: (id) => getJSON("/api/model-bench/" + encodeURIComponent(id)),
   };
 
-  /* ---------- unified submission detail drawer (two-level elevator pitches + lineage + scorecard) ---------- */
+  /* ---------- unified submission detail drawer (method, changes, lineage and scorecard) ---------- */
 
   function renderScorecardSections(s) {
     const m = s.metrics || s.claimed_metrics || {};

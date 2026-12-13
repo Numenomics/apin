@@ -4,7 +4,7 @@ This file records every upstream that apin carries, every patch made against one
 
 ## The rule on sending things upstream
 
-Agents never post to the stan-dev, flatironinstitute or cmdstanr repositories: no issues, comments, pull requests or reviews. The owner sends things upstream personally. The Stan project's AI contribution policy (May 2026) also forbids agent-authored contributions. An agent may prepare a patch on the owner's fork, write the pull request text into the fork pull request, and update this ledger. Reading public issues and pull requests is allowed.
+Only the owner posts upstream. Agents must never open issues, comments, pull requests or reviews on `stan-dev`, `flatironinstitute`, `pymc-devs` or `cmdstanr`. Agents may read public discussions, prepare local drafts and update this ledger. Keep pull request text local, including drafts for forks. The Stan project's AI contribution policy (May 2026) also forbids agent-authored contributions. See [AGENTS.md](../AGENTS.md).
 
 ## Upstreams
 

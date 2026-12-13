@@ -2,7 +2,7 @@
 """End-to-end runner for apin v3 Slice 3 arenas: evidence, repeated(K), and audit.
 
 Runs all three Slice 3 arenas with real measurements and optionally writes a markdown
-report to `docs/SLICE3_REPORT.md`.
+report with `--write-report PATH`.
 """
 
 from __future__ import annotations

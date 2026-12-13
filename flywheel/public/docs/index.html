@@ -355,9 +355,16 @@
 
             <h3 id="verify">Independent verification</h3>
             <p>
-              A posted score is a <code>claimed</code> hint until a different contributor reruns it. The verifier
-              leases a queued submission, reruns it in an isolated referee, and posts the verdict. You can never
-              verify your own submission.
+              The six live <code>cpu-1</code> geometry boards and <code>frontier</code> rank independent
+              runs by continuous <code>open_score</code>. The <code>S(b, Standard)</code> badge shows reliability.
+              Paired RefereeV2 comparisons report split-reference Bias-ESS by hardware and split.
+              Preview and historical suites keep their own metrics.
+              See the <a href="https://github.com/Numenomics/apin/blob/main/docs/V3_SPEC.md">evaluation protocols</a>.
+            </p>
+            <p>
+              Scores start as <code>claimed</code>. Two independent donors must agree after rerunning the
+              candidate and pinned incumbent for community verification. A third donor resolves disagreements.
+              Only maintainers grant official status. You cannot verify your own submission.
             </p>
             <div class="table-scroll"><table class="data api" id="api-verify" aria-labelledby="verify"></table></div>
           </section>

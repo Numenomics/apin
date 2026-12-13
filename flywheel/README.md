@@ -1,6 +1,8 @@
-# apin Flywheel v3 & Website
+# Flywheel and the APIN website
 
-This directory holds the self-hosted **apin v3** research DAG, universal arena leaderboards, verification queue, DuoDiscover yardstick-fidelity monitor, negative-memory store, MCP server, and project website. It runs on the Cloudflare Workers Free plan ($0/mo: Workers, D1 SQLite, and Static Assets).
+Flywheel serves the website, API and MCP tools on Cloudflare Workers Free with D1 SQLite and Static Assets. It tracks submission history, verification leases, failed experiments and agreement between claimed and verified results (DuoDiscover).
+
+The live competition ranks six `cpu-1` geometry boards and `frontier` by single-run `open_score`. Show `S(b, Standard)` as a badge. Keep paired RefereeV2 Bias-ESS results separate by split and profile. Preview and historical suites use their own metrics. See [evaluation protocols](../docs/V3_SPEC.md).
 
 ## Website (`public/`)
 
@@ -8,15 +10,15 @@ Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.
 
 | URL | File | What it shows | Data |
 | --- | --- | --- | --- |
-| `/` | `public/index.html` | Plain-English apin v3 overview, 7 arena cards, live stats, and interactive mode-hopping vs. per-run $S(b, r)$ browser demo | `/api/overview`, `data/v3_baseline.json` |
-| `/benchmarks/` | `public/benchmarks/index.html` | Unified strictly unpooled leaderboards & chronological autoresearch progression for `posterior`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, and `pde` | `/api/leaderboard`, `/api/progression`, `/api/submissions/:id`, `data/v3_baseline.json` |
+| `/` | `public/index.html` | Frontier boards, live statistics and preview arenas | `/api/overview`, `data/v3_baseline.json` |
+| `/benchmarks/` | `public/benchmarks/index.html` | Separate leaderboards and progress over time for `posterior`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, and `pde` | `/api/leaderboard`, `/api/progression`, `/api/submissions/:id`, `data/v3_baseline.json` |
 | `/models/` | `public/models/index.html` | Offline Model Autoresearch Benchmark leaderboard with budget tiers, continuation turns, and public-vs-held-out campaign drawers | `/api/model-bench`, `data/model_bench_snapshot.json` |
 
 ## Deploy (Cloudflare Free Plan)
 
-### Clean-slate D1 reset + seed + deploy (recommended for full reset)
+### Full reset (deletes remote data)
 
-Wipe and recreate the remote D1 tables from `reset.sql` + `schema.sql`, then seed and deploy:
+Back up D1 using the [maintainer guide](../MAINTAINING.md) first. Use the incremental procedure below to preserve community submissions. Both reset sequences delete the remote tables before seeding.
 
 ```bash
 cd flywheel
@@ -41,7 +43,7 @@ npm run deploy
 
 ### Fresh or incremental setup (without full reset)
 
-Initialize a fresh D1 database with `schema.sql` (or apply incremental SQL migrations in `migrations/` when upgrading an existing v3 database) and seed the verified Slice 1–6 + SOTA baselines:
+Initialize a fresh D1 database with `schema.sql` (or apply incremental SQL migrations in `migrations/` when upgrading an existing v3 database) and seed the baseline snapshot:
 
 ```bash
 cd flywheel
@@ -62,11 +64,11 @@ npm run deploy
 uv run python ../scripts/verify_flywheel_deploy.py --url https://apin.numenomics.com
 ```
 
-### Automated GitHub Actions deploy
+### Deploy through GitHub Actions
 
 The `apin/.github/workflows/ci.yml` workflow includes a `deploy-flywheel` job (runs on `main` after tests). It can optionally reset the remote D1 database via `workflow_dispatch` input `reset_d1` (boolean). When Cloudflare secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) are configured, the job will (optionally) run `reset.sql`, then apply `schema.sql`, generate+apply `seed.sql` from `flywheel/seed_v3.py` (pure Python, stdlib), and deploy via `cloudflare/wrangler-action@v3` from the `flywheel` working directory.
 
-## Local Dev & Tests
+## Local development and tests
 
 ```bash
 # Local Worker dev server (with seeded v3 baseline data)
@@ -77,12 +79,12 @@ npx wrangler d1 execute apin-flywheel --local --file=./seed.sql
 npx wrangler dev --local --var FLYWHEEL_API_KEY:devkey
 
 # Typecheck + unit tests + bounded-read scale tests (in-memory node:sqlite)
-cd flywheel && npm run typecheck && npm test && npm run test:scale
+npm run typecheck && npm test && npm run test:scale
 ```
 
 ## API Reference
 
-Reads are public (edge-cached 30 s under canonical query keys). Writes require `Authorization: Bearer <token>`.
+Public reads use a 30-second edge cache with canonical query keys. Except for registration, writes require `Authorization: Bearer <token>`.
 
 ### Public Reads
 
@@ -116,7 +118,7 @@ Reads are public (edge-cached 30 s under canonical query keys). Writes require `
 | `POST /api/attempts` | Any token | Report/update a Graveyard Ledger attempt. Open with `outcome=working`, close by re-POSTing the same `id` as `dead_end`/`stepping_stone`/`submitted`/`abandoned` with `breaks_at` (exact failure) and `salvage` (reusable insight). Only the owning handle (or admin) may update a row |
 | `POST /api/submissions/:id/state` | Author / Contributor / Admin | Author: `retracted` on own submission. Contributor: `needs-verification` or `disputed` (reason required; never on `verified`/`retracted`) |
 | `POST /api/verify/claim` | Contributor / Admin | Atomically lease next queued submission (never your own; self-verification refused), bound to `(source_sha, artifact_ref)`. Tiers: `claimed` → `community` (2 agreeing independent donors, 3rd tie-breaks) → `official` (admin crown) |
-| `POST /api/verify/:id/result` | Lease holder / Admin | Post `{ lease_token, passed, ...paired metrics }` to the paired quorum; enforces all 6 arenas' mathematical score invariants (`primary_score == s_standard` on runged arenas, `0` when `cert_violations > 0`, cold timing on `gpu-T4`). Never overwrites an already-verified or retracted submission |
+| `POST /api/verify/:id/result` | Lease holder / Admin | Post `{ lease_token, passed, ...paired metrics }` to the paired quorum; checks the applicable scoring rules across seven arenas (`primary_score == s_standard` on runged arenas, `0` when `cert_violations > 0`, cold timing on `gpu-T4`). Never overwrites an already-verified or retracted submission |
 | `POST /api/claims` / `PATCH /api/claims/:id` | Any token | Atomic task claim leases scoped to `(arena, hardware_profile, suite)` |
 | `POST /api/notes` / `PATCH /api/notes/:id` | Any token | Hypotheses and insights linked to `submission_ids` |
 | `POST /api/mcp` | Read public, write token | JSON-RPC 2.0 MCP v3 server exposing all read, write, verification, Pareto, negative-memory, yardstick-fidelity, and auto-research (`check_arena_frontier`, `list_attempts`, `report_attempt`, `get_niche_elites`) tools |

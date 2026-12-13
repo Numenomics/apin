@@ -1,6 +1,6 @@
 {
   "version": "v3-arena-v1",
-  "updated_at": "2026-12-08",
+  "updated_at": "2026-12-13",
   "session_policy": {
     "default_minutes": 60,
     "verification_reserve_pct": 25,
@@ -13,8 +13,9 @@
     "hardware_profile": "cpu-1",
     "suite": "frontier",
     "target_score": 0.5,
-    "current_leader": "nonlinear_annealing",
-    "current_score": 0.388889
+    "metric": "Open-ended score (bits, unbounded)",
+    "open_ended": true,
+    "baseline_method": "nutpie_nuts"
   },
   "tasks": [
     {
@@ -22,85 +23,59 @@
       "arena": "posterior",
       "hardware_profile": "cpu-1",
       "suite": "frontier",
-      "weight": 35,
-      "title": "Break 0.50 on Frontier Posteriors (multimodal, Student-t, 10D funnel)",
-      "current_leader": "nonlinear_annealing",
-      "current_score": 0.388889,
+      "title": "Generalist Crown (all 6 Frontier geometries, cpu-1)",
+      "bottleneck": "Unbounded open-ended score across bimodal, multimodal, heavy-tailed Student-t, 10D funnel, 100D ill-conditioned Gaussian, and Student-t mixture.",
       "target_score": 0.5,
       "direction": "desc",
-      "repro_cmd": "uv run python scripts/run_slice1_bench.py",
-      "bottleneck": "Local gradient samplers collapse on separated modes and narrow 10D Neal funnel necks under single-run S(b, Standard) scoring.",
+      "repro_cmd": "uv run apin bench examples/starter_sampler.py --board frontier",
+      "weight": 40,
       "existing_checks": [
-        "uv run python scripts/run_slice1_bench.py",
-        "uv run pytest -m 'not slow'"
+        "uv run apin bench examples/starter_sampler.py --board frontier"
       ]
     },
     {
-      "id": "gpu-t4-cold-posterior",
+      "id": "frontier-funnel-10d-cpu1",
       "arena": "posterior",
-      "hardware_profile": "gpu-T4",
-      "suite": "gpu",
-      "weight": 25,
-      "title": "First >0.0 verified score on cold-cache Colab T4",
-      "current_leader": null,
-      "current_score": 0.0,
-      "target_score": 0.25,
-      "direction": "desc",
-      "repro_cmd": "uv run python scripts/run_slice2_gpu.py --mode local-cpu",
-      "bottleneck": "Cold-cache import + XLA JIT overhead consumes budget and FP32 drift fails FP64 parity checks.",
-      "existing_checks": [
-        "uv run python scripts/run_slice2_gpu.py --mode local-cpu"
-      ]
-    },
-    {
-      "id": "nonconvex-certified-optimum",
-      "arena": "optimum",
       "hardware_profile": "cpu-1",
-      "suite": "nonconvex_certified",
-      "weight": 20,
-      "title": "Beat multistart L-BFGS (0.333) on non-convex & certified optimization",
-      "current_leader": "multistart_lbfgs",
-      "current_score": 0.333333,
+      "suite": "frontier_funnel_10d",
+      "title": "10D Neal's Funnel (cpu-1)",
+      "bottleneck": "Extreme curvature variation between funnel neck and mouth stalls fixed-mass-matrix HMC and local proposals.",
       "target_score": 0.5,
       "direction": "desc",
-      "repro_cmd": "uv run apin optimum",
-      "bottleneck": "Deceptive basins defeat local restarts; certified bounds must remain strictly sound (f_lb <= f*) or score 0.0.",
+      "repro_cmd": "uv run apin bench examples/starter_sampler.py --board frontier_funnel_10d",
+      "weight": 25,
       "existing_checks": [
-        "uv run apin optimum"
+        "uv run apin bench examples/starter_sampler.py --board frontier_funnel_10d"
       ]
     },
     {
-      "id": "audit-heldout-diagnostics",
-      "arena": "audit",
+      "id": "frontier-student-t-mix-10d-cpu1",
+      "arena": "posterior",
       "hardware_profile": "cpu-1",
-      "suite": "diagnostics",
-      "weight": 10,
-      "title": "Beat nuts_mmd_baseline (0.625 TPR) on held-out posterior fault detection",
-      "current_leader": "nuts_mmd_baseline",
-      "current_score": 0.625,
-      "target_score": 0.7,
+      "suite": "frontier_student_t_mix_10d",
+      "title": "10D Student-t Mixture (cpu-1)",
+      "bottleneck": "Separated heavy-tailed modes require both global mode-hopping and tail-preserving local exploration.",
+      "target_score": 0.5,
       "direction": "desc",
-      "repro_cmd": "uv run apin arenas --arena audit",
-      "bottleneck": "Fast auditors miss held-out fault families while maintaining 95% Clopper-Pearson FPR UCB.",
+      "repro_cmd": "uv run apin bench examples/starter_sampler.py --board frontier_student_t_mix_10d",
+      "weight": 20,
       "existing_checks": [
-        "uv run apin arenas --arena audit"
+        "uv run apin bench examples/starter_sampler.py --board frontier_student_t_mix_10d"
       ]
     },
     {
-      "id": "sbi-gpu-energy-score",
-      "arena": "sbi",
-      "hardware_profile": "gpu-T4",
-      "suite": "core",
-      "weight": 10,
-      "title": "Beat sbi_npe_nsf (0.728 Energy Score) on simulator-only SBI",
-      "current_leader": "sbi_npe_nsf",
-      "current_score": 0.727708,
-      "target_score": 0.65,
-      "direction": "asc",
-      "repro_cmd": "uv run apin arenas --arena sbi",
-      "bottleneck": "Simulation efficiency under fixed N_sim on sbibm tasks; must beat prior-only negative control (1.369).",
+      "id": "frontier-ill-cond-100d-cpu1",
+      "arena": "posterior",
+      "hardware_profile": "cpu-1",
+      "suite": "frontier_ill_cond_100d",
+      "title": "100D Ill-Conditioned Gaussian (cpu-1)",
+      "bottleneck": "High condition number in 100D demands accurate preconditioning within strict evaluation budgets.",
+      "target_score": 0.5,
+      "direction": "desc",
+      "repro_cmd": "uv run apin bench examples/starter_sampler.py --board frontier_ill_cond_100d",
+      "weight": 15,
       "existing_checks": [
-        "uv run apin arenas --arena sbi"
+        "uv run apin bench examples/starter_sampler.py --board frontier_ill_cond_100d"
       ]
     }
   ]

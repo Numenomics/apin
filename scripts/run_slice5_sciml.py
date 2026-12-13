@@ -5,7 +5,7 @@ Run under pure NumPy/SciPy:
     uv run python scripts/run_slice5_sciml.py --no-jax
 
 Run with live JAX + Diffrax FP64 verification and report generation:
-    uv run --with jax --with diffrax python scripts/run_slice5_sciml.py --write-report docs/SLICE5_REPORT.md
+    uv run --with jax --with diffrax python scripts/run_slice5_sciml.py --write-report slice5.md
 """
 
 from __future__ import annotations

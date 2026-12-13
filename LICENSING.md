@@ -4,7 +4,7 @@ Status: proposed. The owner has not confirmed this proposal. Until they do, trea
 
 ## apin's own files
 
-The harness, tests, documents and the measurement records under `results/` are offered under the BSD-3-Clause licence in `LICENSE`. BSD-3-Clause is the licence of Stan, Stan Math, stanc3, CmdStan and BridgeStan, so code can move from apin into those projects without a licence change. The copyright line in `LICENSE` says "the apin authors" until the owner names the holder.
+The harness, tests, documents and APIN measurement records are offered under the BSD-3-Clause licence in `LICENSE`. BSD-3-Clause is the licence of Stan, Stan Math, stanc3, CmdStan and BridgeStan, so code can move from apin into those projects without a licence change. The copyright holder listed in `LICENSE` is Maximilian Scholz.
 
 ## Submodules
 
@@ -42,6 +42,6 @@ apin does not ship binaries now. If it ever ships a build of a patched upstream 
 
 ## Models and data
 
-The 21 `.stan` files in `models/` come from posteriordb. Each model's info file at commit 28f8d3d gives `"licence": "BSD3"`, and `models/manifest.json` records the posteriordb posterior each one belongs to.
+The 21 model entries in `models/manifest.json` come from posteriordb. Each model's info file at commit 28f8d3d gives `"licence": "BSD3"`, and `models/manifest.json` records the posteriordb posterior each one belongs to.
 
-posteriordb data info files have no licence field. Some data sets are old textbook or public-domain data; others came from papers. `data/SOURCES.md` lists each file with its origin. apin ships nine small data files in `data/` and fetches the other twelve at a pinned commit with a sha256 check. Owner decision: confirm that shipping the nine is acceptable, or move them to fetched as well (one flag per file in `models/manifest.json`).
+posteriordb data info files have no licence field. Some data sets are old textbook or public-domain data; others came from papers. `data/SOURCES.md` lists each file with its origin. APIN ships nine distinct datasets in `data/` for ten entries. Centered and noncentered Eight Schools share a dataset. APIN fetches the remaining eleven datasets at a pinned commit and checks each SHA-256 digest. Owner decision: confirm that shipping the nine is acceptable, or move them to fetched as well (one flag per file in `models/manifest.json`).
