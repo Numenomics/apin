@@ -43,7 +43,7 @@ pillow==13.0.0
 platformdirs==4.14.10
 pyarrow==26.0.1
 pygments==2.21.0
-pymc==5.28.5
+pymc==6.4.0
 pyparsing==3.3.3
 pytensor==2.38.2
 python-dateutil==4.0.0
