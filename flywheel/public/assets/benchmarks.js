@@ -1,7 +1,4 @@
-/* apin Boards page: one board at a time. The picker lists posterior tracks and their suites
-   (the six geometry boards and the Generalist board first); every other arena sits in the
-   collapsed "Preview arenas" drawer. Three views per board: Standings, Record history
-   (with the lineage explorer and contributor standings), and Dead ends. */
+/* Results, submission history and research log for one hardware profile and suite. */
 (function () {
   "use strict";
 
@@ -43,9 +40,7 @@
     profile: "cpu-1",
     suite: "",
     subtab: "standings",
-    // True when the data on screen came from the API (false: the offline snapshot)
-    viewLive: false,
-    boardSheet: null,
+    tier: "",
     quoteRow: null,
     quoteKey: "",
     // Standings filters
@@ -55,8 +50,6 @@
     certifiedOnly: false,
     liveGroups: [],
     claimedCount: 0,
-    paretoIds: new Set(),
-    paretoLoaded: false,
     liveLoaded: false,
     liveAvailable: false,
     // Progression state
@@ -74,10 +67,10 @@
     logNextOffset: null,
     // Snapshot fallback + SciML
     snapshotRuns: [],
+    pairedViews: new Set(),
     sciml: null,
     // Sequence guards & redraw hooks
     fetchSeq: 0,
-    paretoSeq: 0,
     progSeq: 0,
     progListSeq: 0,
     logSeq: 0,
@@ -97,20 +90,20 @@
     if (!s) return "";
     const board = apin.boardMeta(s);
     if (board) return board.label;
-    return s.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    if (s === "frontier_legacy_rung") return "Frontier · legacy rungs";
+    const split = s.match(/_(dev|val|holdout|applied)$/)?.[1];
+    const base = split ? s.slice(0, -split.length - 1) : s;
+    const label = apin.boardMeta(base)?.label || base.replace(/^frontier_(holdout|val)_/, "")
+      .replace(/_/g, " ").replace(/(\d+)d\b/g, "$1D").replace(/^\w/, (c) => c.toUpperCase());
+    return split ? `${label} · ${split}` : label;
   }
 
-  /* ---------- Score scale of the view on screen ----------
-     The seven launch boards rank by the unbounded open score: zero is the Standard accuracy threshold,
-     higher is better, and nothing caps it. The API serves that scale; the offline snapshot of the same
-     views still carries S(b, Standard) in [0, 1], and every other arena keeps its own bounded metric. */
-
+  const isPaired = () => state.pairedViews.has(viewKey(state.arena, state.profile, state.suite));
   const isBoardView = () => apin.isBoard(state.arena, state.profile, state.suite);
-  const isOpenView = () => state.viewLive && isBoardView();
   const scoreDigits = () => (state.arena === "amortized" || state.arena === "sbi" ? 4 : 3);
-  const scoreText = (v) => (isOpenView() ? fmt.signed(v, 2) : fmt.score(v, scoreDigits()));
-  const diffText = (d) => Math.abs(d).toFixed(isOpenView() ? 2 : scoreDigits());
-  const metricLabel = () => (isOpenView() ? "Open score" : apin.arenaMeta(state.arena).metric);
+  const scoreText = (v) => (isBoardView() ? fmt.signed(v, 2) : fmt.score(v, scoreDigits()));
+  const diffText = (d) => Math.abs(d).toFixed(isBoardView() ? 2 : scoreDigits());
+  const metricLabel = () => (isBoardView() ? "Open score" : apin.arenaMeta(state.arena).metric);
   /* always leaves empty room above the best score */
   const openDomain = (vals) => [Math.min(0, ...vals) - 0.5, Math.max(1.5, ...vals) + 0.8];
   const openTicks = (lo, hi) => {
@@ -187,11 +180,13 @@
       else prev.count = Math.max(prev.count, count || 0);
     };
 
+    for (const b of apin.BOARDS) add("posterior", "cpu-1", b.suite, 0);
     if (state.overview && Array.isArray(state.overview.views)) {
       for (const v of state.overview.views) {
         add(v.arena, v.hardware_profile, v.suite, Number(v.total_submissions ?? v.verified_submissions ?? 0));
       }
-    } else {
+    }
+    {
       const counts = new Map();
       for (const r of state.snapshotRuns) {
         const k = viewKey(r.arena, r.hardware_profile, r.suite);
@@ -245,7 +240,9 @@
       (t) => t.arena === state.arena && t.hardware_profile === state.profile
     );
     if (track && track.suites.length) {
-      if (!state.suite || (state.suite !== "all" && !track.suites.includes(state.suite))) {
+      if (!state.overview && !state.suite && track.suites.includes("frontier_bimodal_2d_dev")) {
+        state.suite = "frontier_bimodal_2d_dev";
+      } else if (!state.suite || !track.suites.includes(state.suite)) {
         state.suite = track.suites[0];
       }
     } else if (!state.suite) {
@@ -269,11 +266,9 @@
 
   function renderHeaderAndTracks() {
     const t = (state.overview && state.overview.totals) || {};
-    $("#counts").innerHTML =
-      `<li><b>${fmt.int(t.verified ?? state.snapshotRuns.length)}</b> verified of <b>${fmt.int(t.submissions ?? state.snapshotRuns.length)}</b> runs</li>` +
-      `<li><b>${fmt.int(t.frontier_steps ?? 0)}</b> record steps` +
-      (Number(t.contributors ?? 0) > 0 ? `, <b>${fmt.int(t.contributors)}</b> contributors` : "") +
-      "</li>";
+    $("#counts").innerHTML = state.overview
+      ? `<li>${fmt.int(t.verified)} verified submissions across all suites</li>`
+      : `<li>Snapshot · ${fmt.int(state.snapshotRuns.length)} submissions across all suites</li>`;
 
     const catalog = buildTrackCatalog();
     ensureValidSuite(catalog);
@@ -291,12 +286,18 @@
     const suiteBar = $("#suite-pills");
     if (activeTrack && activeTrack.suites.length > 1) {
       suiteBar.hidden = false;
-      suiteBar.innerHTML = activeTrack.suites
-        .map(
-          (s) =>
-            `<button type="button" class="suite-pill" aria-pressed="${s === state.suite}" data-suite="${esc(s)}">${esc(prettySuite(s))}</button>`
-        )
-        .join("");
+      const groups = new Map();
+      for (const suite of activeTrack.suites) {
+        const name = apin.isBoard(state.arena, state.profile, suite) ? "Frontier · open score"
+          : state.pairedViews.has(viewKey(state.arena, state.profile, suite))
+            ? "RefereeV2 · " + suite.split("_").pop() : "Other suites";
+        if (!groups.has(name)) groups.set(name, []);
+        groups.get(name).push(suite);
+      }
+      suiteBar.innerHTML = '<label for="suite-select">Suite</label><select id="suite-select">' +
+        Array.from(groups, ([name, suites]) => `<optgroup label="${esc(name)}">` + suites.map((suite) =>
+          `<option value="${esc(suite)}"${suite === state.suite ? " selected" : ""}>${esc(prettySuite(suite))}</option>`
+        ).join("") + "</optgroup>").join("") + "</select>";
     } else {
       suiteBar.hidden = true;
       suiteBar.innerHTML = "";
@@ -314,6 +315,11 @@
       unpopBtn.setAttribute("aria-expanded", "true");
     }
 
+    // A single paired report provides ranks, not a series of independent submissions.
+    if (isPaired() && state.subtab === "progression") state.subtab = "standings";
+    $('[data-subtab="progression"]').hidden = isPaired();
+    $("#arena-count").hidden = state.subtab !== "standings";
+    $("#source-status").textContent = "";
     // Sub-tabs active state
     document.querySelectorAll("[data-subtab]").forEach((b) => {
       b.setAttribute("aria-selected", String(b.getAttribute("data-subtab") === state.subtab));
@@ -325,7 +331,7 @@
     // The board is the page title.
     const board = isBoardView() ? apin.boardMeta(state.suite) : null;
     const meta = apin.arenaMeta(state.arena);
-    const title = board ? board.label : `${meta.label}${state.suite && state.suite !== "all" ? `, ${prettySuite(state.suite)}` : ""}`;
+    const title = board ? board.label : isPaired() ? prettySuite(state.suite) : `${meta.label}${state.suite && state.suite !== "all" ? `, ${prettySuite(state.suite)}` : ""}`;
     $("#track-title").textContent = title;
     document.title = `${title} | apin boards`;
     const sDesc = state.suite && state.suite !== "all" ? apin.suiteDesc(state.arena, state.suite) : "";
@@ -333,86 +339,53 @@
     $("#suite-desc").hidden = !sDesc;
     renderScaleNote();
     $("#cert-filter-wrap").hidden = state.arena !== "optimum";
-    renderBoardSheet();
+    $("#related-study").innerHTML = board
+      ? `<a href="${apin.boardHref(apin.pairedSuite(state.suite))}">${board.is_generalist ? "Historical Standard results" : "Paired comparison on the development split"} →</a>`
+      : "";
+    $("#related-study").hidden = !board;
+    $(".dispatch-box").hidden = isPaired() || state.suite === "frontier_legacy_rung";
     const quoteKey = viewKey(state.arena, state.profile, state.suite);
     renderQuote(state.quoteKey === quoteKey ? state.quoteRow : null);
     state.quoteKey = quoteKey;
 
-    // Send-an-agent prompt and local commands, in the Dead ends view
+    // Include local commands in the research log.
     $("#dispatch-prompt").innerHTML = cmd(
       board ? `${apin.JOIN_PROMPT}\nWork on the \`${state.suite}\` board.` : apin.arenaPrompt(state.arena, state.profile, state.suite),
       { prose: true }
     );
-    const publish = 'uv run apin publish --file run.json --summary "..." --delta "..."';
     const cliCmd = board
       ? `uv run apin bench my_sampler.py --board ${state.suite}\nuv run apin submit my_sampler.py --board ${state.suite} --name my_method_v1 --summary "..." --delta "..."`
       : state.arena === "optimum"
-        ? `uv run apin optimum\n${publish}`
+        ? `uv run apin optimum`
         : state.arena === "pde"
-          ? `uv run apin pde\n${publish}`
+          ? `uv run apin pde`
           : state.arena === "posterior"
-            ? `uv run apin slice0 --no-stan\n${publish}`
-            : `uv run apin arenas --arena ${state.arena}\n${publish}`;
+            ? `uv run apin slice0 --no-stan`
+            : `uv run apin arenas --arena ${state.arena}`;
     $("#dispatch-cli").innerHTML = cmd(cliCmd);
   }
 
-  /* Says which scale the numbers below are on. Called again once a load settles whether the data is live. */
   function renderScaleNote() {
-    $("#arena-desc").textContent = !isBoardView()
-      ? apin.arenaMeta(state.arena).desc
-      : state.viewLive
-        ? "Ranked by open score. Zero is the Standard accuracy threshold, higher is better, and nothing caps it. The share of runs that pass Standard is shown beside it."
-        : "This board ranks by open score, which loads with the live standings. Until then the tables below show S(b, Standard), the share of runs that pass the Standard rung.";
+    $("#arena-desc").textContent = isPaired()
+      ? "Paired experiment. RefereeV2 orders methods by reliability, then by restricted mean time to a rung (RMST), then by Bias-ESS. Lower time and higher Bias-ESS are preferable."
+      : isBoardView()
+        ? "The open score averages log accuracy and a conditional speed bonus. Standard reports the pass rate averaged over 1, 5 and 15 seconds. The sign of the mean score cannot establish a pass."
+        : apin.arenaMeta(state.arena).desc;
   }
 
-  /* The shared record sheet sits above the plots on the seven launch boards, with this board's column marked. */
-  let sheetSeq = 0;
-  async function renderBoardSheet() {
-    const fig = $("#board-sheet");
-    const current = isBoardView() ? state.suite : null;
-    fig.hidden = !current;
-    if (!current || state.boardSheet === current) return;
-    const seq = ++sheetSeq;
-    const data = await apin.loadBoards();
-    if (seq !== sheetSeq) return;
-    state.boardSheet = current;
-    apin.sheet(fig, data, {
-      current,
-      height: 210,
-      caption: data.source !== "live",
-      onPick: (suite) => {
-        state.suite = suite;
-        renderHeaderAndTracks();
-        syncUrl(null, true);
-        loadCurrentSubtab();
-      },
-    });
-  }
-
-  /* "Quote this number": one sentence that carries everything a reader needs to check the figure. */
   function renderQuote(row) {
     state.quoteRow = row;
+    $("#quote-note").hidden = !row || isPaired() || state.subtab === "log";
+    if ($("#quote-note").hidden) return;
     const view = `${state.arena} / ${state.profile} / ${state.suite || "all suites"}`;
     const url = `${apin.ORIGIN}/benchmarks/#arena=${state.arena}&profile=${state.profile}${state.suite ? `&suite=${state.suite}` : ""}`;
     const copy = $("#quote-copy");
-    if (!row) {
-      $("#quote-text").textContent = `No verified run to quote on ${view} yet.`;
-      copy.hidden = true;
-    } else {
-      const verified = row.state === "verified" && isNum(row.primary_score);
-      const value = verified ? row.primary_score : row.claimed_primary_score;
-      const text =
-        `${row.method} scores ${scoreText(value)} (${isOpenView() ? "open score" : metricLabel()}) on apin ${view}` +
-        (verified
-          ? `, independently verified ${fmt.day(row.verified_at || row.created_at)}`
-          : ", claimed by its author and not yet verified") +
-        `, release ${row.release_id || "v3-arena-v1"}. ${url}`;
-      $("#quote-text").textContent = text;
-      copy.setAttribute("data-copy", text);
-      copy.hidden = false;
-    }
-    $("#quote-view").textContent =
-      "The number holds for this board, hardware profile and wall-time budget only. It does not carry over to another board, and a claimed score is not official until a referee reruns it.";
+    const text = `${row.method}, ${metricLabel()} ${scoreText(row.primary_score)} on apin ${view}. ` +
+      `Verified state, tier ${row.verification_tier || "unreported"}. Release ${row.release_id || "v3-arena-v1"}. ${url}&sub=${encodeURIComponent(row.id)}`;
+    $("#quote-text").textContent = text;
+    copy.setAttribute("data-copy", text);
+    copy.hidden = false;
+    $("#quote-view").textContent = "Interpret this estimate within the specified suite, hardware profile and evaluation budget.";
   }
 
   /* ---------- SUBTAB 1: Standings & Pareto ---------- */
@@ -423,10 +396,12 @@
     const vb = b.state === "verified" ? 0 : 1;
     if (va !== vb) return va - vb;
 
+    if (isPaired()) return (a.metrics?.rank ?? Infinity) - (b.metrics?.rank ?? Infinity);
     const dir = meta.direction === "asc" ? 1 : -1;
     const sa = isNum(a.primary_score) ? Number(a.primary_score) : isNum(a.claimed_primary_score) ? Number(a.claimed_primary_score) : dir * 1e9;
     const sb = isNum(b.primary_score) ? Number(b.primary_score) : isNum(b.claimed_primary_score) ? Number(b.claimed_primary_score) : dir * 1e9;
     if (sa !== sb) return (sa - sb) * dir;
+    if (isBoardView()) return earliestFirst(a, b);
 
     if (meta.direction === "desc") {
       const pa = isNum(a.s_precision) ? Number(a.s_precision) : -1;
@@ -463,6 +438,7 @@
   function buildUnpooledSuiteGroups() {
     const all = combinedForView().filter((r) => {
       if (state.access !== "all" && r.access_contract !== state.access) return false;
+      if (state.tier && r.verification_tier !== state.tier) return false;
       if (!state.includeClaimed && r.state !== "verified") return false;
       if (state.arena === "optimum" && state.certifiedOnly && r.certified !== true) return false;
       if (state.suite && state.suite !== "all" && r.suite !== state.suite) return false;
@@ -481,11 +457,11 @@
       const sorted = [...items].sort((a, b) => compareSubs(a, b, state.arena));
       const controls = sorted.filter((r) => r.role === "negative_control");
       let ranked = sorted.filter((r) => r.role !== "negative_control");
-      if (state.latestPerFamily) {
+      if (state.latestPerFamily && !isPaired()) {
         const seen = new Map();
         const collapsed = [];
         for (const r of ranked) {
-          const fam = r.method_family || r.method;
+          const fam = JSON.stringify([r.method_family || r.method, r.state, r.verification_tier, r.access_contract, r.output_contract, r.workload]);
           if (!seen.has(fam)) {
             const copy = { ...r, _familyCount: 1 };
             seen.set(fam, copy);
@@ -539,11 +515,11 @@
       $("#chart-panel").hidden = true;
       return;
     }
-    const open = isOpenView();
+    const open = isBoardView();
     const scoreOf = (r) => (isNum(r.primary_score) ? Number(r.primary_score) : Number(r.claimed_primary_score ?? 0));
     const [yLo, yHi] = open ? openDomain(valid.map(scoreOf)) : [0, 1];
     $("#chart-title").textContent = open ? "Open score against wall time" : "Reliability against wall time";
-    $("#chart-sub").textContent = "Up and to the left is better. Ringed points are not beaten on both axes at once.";
+    $("#chart-sub").textContent = "Verified scores only. Rings indicate the Pareto frontier for score and median wall time in this selection.";
 
     const pad = { l: open ? 66 : 50, r: 24, t: 22, b: 42 };
     const walls = valid.map((r) => Number(r.wall_s_median ?? r.claimed_wall_s));
@@ -561,7 +537,7 @@
       }
       el.appendChild(rule);
       el.appendChild(
-        svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, isStandard ? "Standard" : open ? fmt.signed(v, 0) : v.toFixed(2))
+        svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, open ? fmt.signed(v, 0) : v.toFixed(2))
       );
     }
     for (let k = Math.floor(Math.log10(minW)); k <= Math.ceil(Math.log10(maxW)); k += 1) {
@@ -579,24 +555,12 @@
       return { r, wall, x: sx(wall), y: sy(score), label: r.method, score, isPareto: false };
     });
 
-    if (state.liveAvailable) {
-      if (state.paretoLoaded) {
-        for (const p of pts) p.isPareto = state.paretoIds.has(p.r.id);
-      }
-    } else {
-      for (let i = 0; i < pts.length; i += 1) {
-        const a = pts[i];
-        let dom = false;
-        for (let j = 0; j < pts.length; j += 1) {
-          if (i === j) continue;
-          const b = pts[j];
-          if (b.score >= a.score && b.wall <= a.wall && (b.score > a.score || b.wall < a.wall)) {
-            dom = true;
-            break;
-          }
-        }
-        a.isPareto = !dom;
-      }
+    // The API Pareto view uses additional objectives. Ring only the points
+    // undominated on the two displayed axes, within the current selection.
+    for (const a of pts) {
+      a.isPareto = !pts.some((b) =>
+        b.score >= a.score && b.wall <= a.wall && (b.score > a.score || b.wall < a.wall)
+      );
     }
 
     const frontierPts = pts.filter((p) => p.isPareto).sort((a, b) => a.wall - b.wall || b.score - a.score);
@@ -739,13 +703,14 @@
   }
 
   function renderAuditScatterChart(el, W, H, items) {
-    const valid = items.filter((r) => isNum(r.fpr_ucb_95 ?? (r.metrics && r.metrics.fpr_ucb_95)));
+    const valid = items.filter((r) => isNum(r.fpr_ucb_95 ?? r.metrics?.fpr_ucb_95)
+      && isNum(r.tpr_held_out ?? r.metrics?.tpr_held_out));
     if (!valid.length) {
       $("#chart-panel").hidden = true;
       return;
     }
     $("#chart-title").textContent = "Held-out detection rate against the false-positive bound";
-    $("#chart-sub").textContent = "Up and to the left is better: more held-out faults caught, a lower 95% Clopper-Pearson bound on false positives.";
+    $("#chart-sub").textContent = "The plot uses held-out faults and a one-sided 95% Clopper–Pearson bound. The table orders methods by overall sensitivity.";
 
     const pad = { l: 50, r: 24, t: 22, b: 42 };
     const maxFpr = Math.max(0.12, ...valid.map((r) => Number(r.fpr_ucb_95 ?? r.metrics.fpr_ucb_95) * 1.15));
@@ -765,7 +730,7 @@
 
     const pts = valid.map((r) => {
       const fpr = Number(r.fpr_ucb_95 ?? r.metrics.fpr_ucb_95);
-      const tpr = Number(r.tpr_held_out ?? (r.metrics && r.metrics.tpr_held_out) ?? r.primary_score ?? 0);
+      const tpr = Number(r.tpr_held_out ?? r.metrics.tpr_held_out);
       return { r, x: sx(fpr), y: sy(tpr), label: r.method, fpr, tpr };
     });
     const spots = apin.placeLabels(pts, { x0: pad.l, x1: W - 6, y0: pad.t, y1: H - pad.b - 4 });
@@ -800,42 +765,54 @@
   }
 
   function tableHeadHtml() {
+    if (isPaired()) {
+      return '<thead><tr><th>Report rank</th><th>Method</th><th>Reliability</th><th class="num">RMST</th><th class="num">Bias-ESS</th><th>Highest rung × runs</th><th>State / tier</th></tr></thead>';
+    }
     if (state.arena === "amortized" || state.arena === "sbi") {
-      return '<thead><tr><th class="num">#</th><th>Method</th><th class="num">Energy score (lower is better)</th><th class="num">Held-out log q</th><th class="num">T_train</th><th class="num">T(K=1000)</th><th>Language</th><th>State</th></tr></thead>';
+      return '<thead><tr><th class="num">#</th><th>Method</th><th class="num">Energy score (lower is better)</th><th class="num">Held-out log q</th><th class="num">T_train</th><th class="num">T(K=1000)</th><th>Language</th><th>State / tier</th></tr></thead>';
     }
     if (state.arena === "audit") {
-      return '<thead><tr><th class="num">#</th><th>Auditor</th><th class="num">TPR overall</th><th class="num">Seen / held-out</th><th class="num">FPR (95% UCB)</th><th class="num">Wall</th><th>Language</th><th>State</th></tr></thead>';
+      return '<thead><tr><th class="num">#</th><th>Auditor</th><th class="num">TPR overall</th><th class="num">Seen / held-out</th><th class="num">FPR (95% UCB)</th><th class="num">Wall</th><th>Language</th><th>State / tier</th></tr></thead>';
     }
-    if (isOpenView()) {
-      return '<thead><tr><th class="num">#</th><th>Method</th><th class="num">Open score</th><th class="num" title="Share of independent runs that reach each accuracy rung inside the budget">Exploratory</th><th class="num">Standard</th><th class="num">Precision</th><th class="num">Wall</th><th>Language</th><th>State</th></tr></thead>';
+    if (isBoardView()) {
+      return '<thead><tr><th class="num">#</th><th>Method</th><th class="num">Open score</th><th class="num" title="Share of independent runs that reach each accuracy rung inside the budget">Exploratory</th><th class="num">Standard</th><th class="num">Precision</th><th class="num">Wall</th><th>Language</th><th>State / tier</th></tr></thead>';
     }
-    return '<thead><tr><th class="num">#</th><th>Method</th><th class="num">Exploratory</th><th class="num">Standard</th><th class="num">Precision</th><th class="num">Primary</th><th class="num">Wall</th><th>Language</th><th>State</th></tr></thead>';
+    return '<thead><tr><th class="num">#</th><th>Method</th><th class="num">Exploratory</th><th class="num">Standard</th><th class="num">Precision</th><th class="num">Primary</th><th class="num">Wall</th><th>Language</th><th>State / tier</th></tr></thead>';
   }
 
   function rowHtml(r, rankLabel) {
     const m = r.metrics || r.claimed_metrics || {};
-    const st = STATES[r.state] || STATES.claimed;
+
     const famTag = r._familyCount > 1 ? `<span class="pill" title="${r._familyCount} runs in this method family; the best is shown">${r._familyCount} runs</span>` : "";
     const methodHtml =
       `<div class="method-cell">` +
       `<div class="method-top"><span class="method-name">${esc(r.method)}</span>${submissionBadges(r)}${famTag}</div>` +
-      `<div class="pitch-inline">${esc(r.method_summary || m.note || "")}</div>` +
+      `<div class="pitch-inline">${isPaired() ? "" : esc(r.method_summary || m.note || "")}</div>` +
       `<span class="method-sub">${esc(r.access_contract)}, ${esc(r.output_contract)}, ${esc(r.workload)}</span></div>`;
 
+    if (isPaired()) {
+      const counts = Object.entries(m.rungs || {}).map(([name,n]) => `${esc(name)} × ${fmt.int(n)}`).join("<br>");
+      return `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
+        `<td class="num">${esc(m.rank ?? "—")}</td><td>${methodHtml}</td><td>${apin.reliability(r)}</td>` +
+        `<td class="num">${fmt.wall(m.rmst_s)}</td><td class="num">${fmt.score(m.bias_ess, 2)}</td>` +
+        `<td>${counts || "—"}</td><td>${apin.verification(r)}</td></tr>`;
+    }
     const prim = r.state === "verified" ? r.primary_score : r.claimed_primary_score;
-    const wall = r.wall_s_median ?? r.claimed_wall_s;
+    const wall = r.state === "verified" ? r.wall_s_median : r.claimed_wall_s;
+    const origin = r.state === "verified" ? "" : '<div class="sub">author estimate</div>';
+    const referee = r.metrics?.reliability || r.claimed_metrics?.reliability ? `<div>RefereeV2 · ${apin.reliability(r)}</div>` : "";
 
     if (state.arena === "amortized" || state.arena === "sbi") {
       return (
         `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
         `<td class="num">${esc(rankLabel)}</td>` +
         `<td>${methodHtml}</td>` +
-        `<td class="num"><strong>${fmt.score(prim, 4)}</strong></td>` +
+        `<td class="num"><strong>${fmt.score(prim, 4)}</strong>${origin}</td>` +
         `<td class="num">${fmt.score(m.heldout_log_q, 3)}</td>` +
         `<td class="num">${fmt.wall(r.t_train_s ?? m.t_train_s)}</td>` +
         `<td class="num">${fmt.wall(m.wall_k1000_s ?? wall)}</td>` +
         `<td>${esc(r.language || "—")}</td>` +
-        `<td>${status(st.tone, st.label)}</td></tr>`
+        `<td>${apin.verification(r)}${referee}</td></tr>`
       );
     }
     if (state.arena === "audit") {
@@ -849,26 +826,26 @@
         `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
         `<td class="num">${esc(rankLabel)}</td>` +
         `<td>${methodHtml}</td>` +
-        `<td class="num"><strong>${fmt.score(prim, 3)}</strong></td>` +
+        `<td class="num"><strong>${fmt.score(prim, 3)}</strong>${origin}</td>` +
         `<td class="num">${esc(seenHeld)}</td>` +
         `<td class="num">${esc(fprStr)}</td>` +
         `<td class="num">${fmt.wall(wall)}</td>` +
         `<td>${esc(r.language || "—")}</td>` +
-        `<td>${status(st.tone, st.label)}</td></tr>`
+        `<td>${apin.verification(r)}${referee}</td></tr>`
       );
     }
-    if (isOpenView()) {
+    if (isBoardView()) {
       return (
         `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
         `<td class="num">${esc(rankLabel)}</td>` +
         `<td>${methodHtml}</td>` +
-        `<td class="num"><strong>${fmt.signed(prim, 2)}</strong></td>` +
+        `<td class="num"><strong>${fmt.signed(prim, 2)}</strong>${origin}</td>` +
         `<td class="num">${fmt.score(r.s_exploratory, 2)}</td>` +
         `<td class="num">${fmt.score(r.s_standard, 2)}</td>` +
         `<td class="num">${fmt.score(r.s_precision, 2)}</td>` +
         `<td class="num">${fmt.wall(wall)}</td>` +
         `<td>${esc(r.language || "—")}</td>` +
-        `<td>${status(st.tone, st.label)}</td></tr>`
+        `<td>${apin.verification(r)}${referee}</td></tr>`
       );
     }
     return (
@@ -878,22 +855,27 @@
       `<td class="num">${fmt.score(r.s_exploratory)}</td>` +
       `<td class="num">${fmt.score(r.s_standard)}</td>` +
       `<td class="num">${fmt.score(r.s_precision)}</td>` +
-      `<td class="num"><strong>${fmt.score(prim)}</strong></td>` +
+      `<td class="num"><strong>${fmt.score(prim)}</strong>${origin}</td>` +
       `<td class="num">${fmt.wall(wall)}</td>` +
       `<td>${esc(r.language || "—")}</td>` +
-      `<td>${status(st.tone, st.label)}</td></tr>`
+      `<td>${apin.verification(r)}${referee}</td></tr>`
     );
   }
 
   function renderBoards() {
     const root = $("#boards-root");
     const badge = $("#claimed-badge");
+    $("#family-toggle").parentElement.hidden = isPaired();
+    $("#study-note").hidden = !isPaired();
+    $("#study-note").innerHTML = isPaired()
+      ? 'An <code>ok</code> result can fall below Standard. <code>silent_fail</code> flags an unreliable result. <code>abstain</code> means the sampler declined to return draws. <a href="/docs/#paired">Definitions and censoring</a>. Select a method for its budget and run report.'
+      : "";
     const suiteClaimed =
       state.suite && state.suite !== "all"
         ? (state.liveGroups.find((g) => g.suite === state.suite)?.claimed_count ?? 0)
         : state.claimedCount;
-    if (suiteClaimed > 0 && !state.includeClaimed) {
-      badge.textContent = `${fmt.int(suiteClaimed)} awaiting verification`;
+    if (state.liveLoaded && suiteClaimed > 0 && !state.includeClaimed) {
+      badge.textContent = `${fmt.int(suiteClaimed)} with claimed state`;
       badge.hidden = false;
     } else {
       badge.hidden = true;
@@ -910,10 +892,12 @@
     const groups = buildUnpooledSuiteGroups();
     const totalRanked = groups.reduce((a, g) => a + g.ranked.length, 0);
     const totalControls = groups.reduce((a, g) => a + g.controls.length, 0);
-    $("#arena-count").textContent = `${totalRanked} ranked${totalControls ? `, ${totalControls} negative control${totalControls === 1 ? "" : "s"}` : ""}`;
-    renderQuote(groups.length === 1 ? groups[0].ranked[0] || null : null);
+    $("#arena-count").textContent = `${totalRanked} entries${totalControls ? `, ${totalControls} negative control${totalControls === 1 ? "" : "s"}` : ""}`;
+    const measured = groups.length === 1 ? groups[0].ranked.filter((r) => r.state === "verified" && isNum(r.primary_score)) : [];
+    renderQuote(measured[0] || null);
 
-    state.chartItems = groups.length === 1 ? groups[0].ranked : [];
+    state.chartItems = isPaired() ? [] : measured;
+    $("#chart-panel").hidden = !state.chartItems.length;
     const chartNote = $("#chart-note");
     if (groups.length > 1) {
       chartNote.textContent = "Select a single suite above to plot its methods.";
@@ -924,7 +908,7 @@
     if (state.redrawStandings) state.redrawStandings();
 
     if (!groups.length || (totalRanked === 0 && totalControls === 0)) {
-      root.innerHTML = `<p class="empty-state">No verified submissions yet for <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite)}</code>. Open Dead ends to send an agent or submit the first run.</p>`;
+      root.innerHTML = `<p class="empty-state">No matching results for <code>${esc(state.arena)} / ${esc(state.profile)} / ${esc(state.suite)}</code>. Check the filters and data source above.</p>`;
       return;
     }
 
@@ -941,10 +925,10 @@
             ? `<div class="suite-group-head"><h3>Suite: <code>${esc(g.suite)}</code></h3><span class="sub">${g.ranked.length} ranked on ${esc(state.profile)}</span></div>`
             : "";
         const mainTable = g.ranked.length
-          ? `<div class="table-scroll"><table class="data">${tableHeadHtml()}<tbody>${g.ranked.map((r, i) => rowHtml(r, i + 1)).join("")}</tbody></table></div>`
+          ? `<div class="table-scroll"><table class="data">${tableHeadHtml()}<tbody>${g.ranked.map((r, i) => rowHtml(r, r.state === "verified" && isNum(r.primary_score) ? i + 1 : "—")).join("")}</tbody></table></div>`
           : '<p class="empty-state">No contenders or baselines in this suite match the filter.</p>';
         const controlBand = g.controls.length
-          ? `<div class="controls-band"><h3>Negative controls. These are built to fail; a control that scores well means the referee is broken.</h3>` +
+          ? `<div class="controls-band"><h3>Negative controls test whether the evaluation detects known errors.</h3>` +
             `<div class="table-scroll"><table class="data">${tableHeadHtml()}<tbody>${g.controls.map((r) => rowHtml(r, "ctrl")).join("")}</tbody></table></div></div>`
           : "";
         return `<div class="suite-group">${head}${mainTable}${controlBand}</div>`;
@@ -972,8 +956,8 @@
 
   function renderSciML() {
     const sec = $("#sciml-section");
-    // these diagnostics belong to the posterior preview suites, not to the launch boards
-    if (state.arena !== "posterior" || !state.sciml || isBoardView()) {
+    // SciML diagnostics have no Frontier or paired score.
+    if (state.arena !== "posterior" || !state.sciml || state.suite !== "core") {
       sec.hidden = true;
       return;
     }
@@ -999,47 +983,18 @@
       "</tbody>";
   }
 
-  async function fetchPareto() {
-    if (!state.liveAvailable) {
-      state.paretoIds = new Set();
-      state.paretoLoaded = false;
-      return;
-    }
-    const pseq = ++state.paretoSeq;
-    state.paretoLoaded = false;
-    const params = {
-      arena: state.arena,
-      profile: state.profile,
-      provenance: state.includeClaimed ? "all" : "verified",
-    };
-    if (state.suite && state.suite !== "all") params.suite = state.suite;
-    if (state.access && state.access !== "all") params.access_contract = state.access;
-    if (state.arena === "optimum" && state.certifiedOnly) params.certified = "1";
-    try {
-      const res = await api.pareto(params);
-      if (pseq !== state.paretoSeq) return;
-      const ids = new Set();
-      for (const v of res.views || []) {
-        for (const f of v.frontier || []) ids.add(f.id);
-      }
-      state.paretoIds = ids;
-      state.paretoLoaded = true;
-    } catch {
-      if (pseq !== state.paretoSeq) return;
-      state.paretoIds = new Set();
-      state.paretoLoaded = false;
-    }
-    if (state.redrawStandings) state.redrawStandings();
-  }
-
   async function loadStandings() {
     const seq = ++state.fetchSeq;
     state.liveLoaded = false;
-    state.paretoLoaded = false;
+    renderQuote(null);
     renderBoards();
     const params = {
       arena: state.arena,
       profile: state.profile,
+      suite: state.suite,
+      verification_tier: state.tier,
+      access_contract: state.access === "all" ? undefined : state.access,
+      certified: state.arena === "optimum" && state.certifiedOnly ? 1 : undefined,
       provenance: state.includeClaimed ? "all" : "verified",
       limit: 200,
     };
@@ -1051,31 +1006,40 @@
         : res.submissions
           ? [{ arena: state.arena, hardware_profile: state.profile, suite: state.suite, claimed_count: res.claimed_count ?? 0, submissions: res.submissions, negative_controls: res.negative_controls || [] }]
           : [];
+      if (!isPaired() && state.liveGroups.some((g) => g.submissions?.some((r) => r.metrics?.schema === "apin.run.v1"))) {
+        state.pairedViews.add(viewKey(state.arena, state.profile, state.suite));
+        renderHeaderAndTracks();
+      }
       state.claimedCount = Number(res.claimed_count ?? 0);
       state.liveAvailable = true;
       state.liveLoaded = true;
-      state.viewLive = true;
-      $("#source-status").textContent = "Live standings";
+      const archived = state.snapshotRuns.some((r) => r.arena === state.arena && r.hardware_profile === state.profile && r.suite === state.suite);
+      if (archived && !state.tier && state.access === "all" && !state.certifiedOnly &&
+          !state.liveGroups.some((g) => g.submissions?.length || g.negative_controls?.length)) {
+        state.liveAvailable = false;
+      }
+      $("#source-status").textContent = state.liveAvailable ? "Live results" : "Archived results · live view empty";
     } catch {
       if (seq !== state.fetchSeq) return;
       state.liveGroups = [];
-      state.paretoIds = new Set();
-      state.paretoLoaded = false;
       state.liveAvailable = false;
       state.liveLoaded = true;
-      state.viewLive = false;
       $("#source-status").textContent = "Offline snapshot. Live standings could not be loaded.";
     }
     renderScaleNote();
     renderBoards();
     renderSciML();
-    if (state.liveAvailable) await fetchPareto();
   }
 
   /* ---------- SUBTAB 2: Frontier Progression ---------- */
 
+  function earliestFirst(a, b) {
+    return a.created_at === b.created_at ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.created_at < b.created_at ? -1 : 1;
+  }
+
   function compareLeaderboard(a, b, direction) {
     const d = direction === "asc" ? a.primary_score - b.primary_score : b.primary_score - a.primary_score;
+    if (isBoardView()) return d || earliestFirst(a, b);
     if (Math.abs(d) > 1e-12) return d;
     if (direction === "desc") {
       const pa = isNum(a.s_precision) ? a.s_precision : -1;
@@ -1122,7 +1086,7 @@
         p.state === "verified" &&
         p.role !== "negative_control" &&
         isNum(p.primary_score) &&
-        (meta.direction === "asc" || isOpenView() || p.primary_score > 0)
+        (meta.direction === "asc" || isBoardView() || p.primary_score > 0)
     );
     const best = [...eligibleLeaders].sort((a, b) => compareLeaderboard(a, b, meta.direction))[0] || null;
 
@@ -1221,7 +1185,7 @@
       return;
     }
 
-    const open = isOpenView();
+    const open = isBoardView();
     const pad = { l: open ? 66 : 58, r: 76, t: 28, b: 42 };
     const scoredContenders = pts.filter((p) => p.state === "verified" && isNum(p.primary_score));
     const steps = pts.filter((p) => p.step && isNum(p.primary_score));
@@ -1267,7 +1231,7 @@
       }
       el.appendChild(rule);
       el.appendChild(
-        svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, isStandard ? "Standard" : open ? fmt.signed(v, 0) : v.toFixed(tickDec))
+        svg("text", { x: pad.l - 8, y: sy(v) + 4, "text-anchor": "end" }, open ? fmt.signed(v, 0) : v.toFixed(tickDec))
       );
     }
     el.appendChild(svg("line", { class: "axis", x1: pad.l, x2: W - pad.r, y1: H - pad.b, y2: H - pad.b }));
@@ -1509,7 +1473,6 @@
     }
     const p = lin.point;
     const meta = apin.arenaMeta(state.arena);
-    const st = STATES[p.state] || STATES.claimed;
     const verified = p.state === "verified" && isNum(p.primary_score);
 
     const link = (id, point, note) =>
@@ -1542,7 +1505,7 @@
 
     box.className = "baton";
     box.innerHTML =
-      `<div class="baton-top"><div class="who"><span class="method-name">${esc(p.method)}</span>${status(st.tone, st.label)}` +
+      `<div class="baton-top"><div class="who"><span class="method-name">${esc(p.method)}</span>${apin.verification(p)}` +
       `${p.step ? '<span class="pill good">record step</span>' : ""}${p.role === "baseline" ? '<span class="pill">baseline</span>' : ""}` +
       `${p.role === "negative_control" ? '<span class="pill warn">control</span>' : ""}</div>` +
       `<div class="baton-score">${esc(batonScore(p))}<small>${esc(metricLabel())}</small></div></div>` +
@@ -1671,7 +1634,7 @@
           )
           .join("") +
         "</tbody>"
-      : `<tbody><tr><td class="empty">No contributors in ${esc(where)} yet. Submit the first run from the Dead ends view.</td></tr></tbody>`;
+      : `<tbody><tr><td class="empty">No contributors in ${esc(where)} yet. See the research log for active work.</td></tr></tbody>`;
 
     $("#people-agents").innerHTML = agents.length
       ? '<thead><tr><th>Agent / model</th><th class="num">Submissions</th><th class="num">Verified</th><th class="num">Record steps</th><th class="num">Contributors</th></tr></thead><tbody>' +
@@ -1755,15 +1718,14 @@
       $("#prog-list").innerHTML = '<tbody><tr><td class="empty">No matching submissions.</td></tr></tbody>';
     } else {
       $("#prog-list").innerHTML =
-        '<thead><tr><th>Method</th><th>State</th><th class="num">Score</th><th>What changed, and the method</th><th>By</th><th>Posted</th></tr></thead><tbody>' +
+        '<thead><tr><th>Method</th><th>State / tier</th><th class="num">Score</th><th>What changed, and the method</th><th>By</th><th>Posted</th></tr></thead><tbody>' +
         state.progRows
           .map((r) => {
-            const st = STATES[r.state] || STATES.claimed;
             const sc = r.state === "verified" ? scoreText(r.primary_score) : isNum(r.claimed_primary_score) ? `${scoreText(r.claimed_primary_score)} (claimed)` : "—";
             return (
               `<tr class="clickable" data-open-sub="${esc(r.id)}" tabindex="0">` +
               `<td><strong>${esc(r.method)}</strong>${r.frontier_step || r.step ? ' <span class="pill good">record step</span>' : ""}</td>` +
-              `<td>${status(st.tone, st.label)}</td>` +
+              `<td>${apin.verification(r)}</td>` +
               `<td class="num">${esc(sc)}</td>` +
               `<td class="wrap-cell">${r.delta_summary ? `${esc(clip(r.delta_summary, 160))}<br>` : ""}<span class="sub">${esc(clip(r.method_summary, 180))}</span></td>` +
               `<td>${esc(r.author)}</td>` +
@@ -1795,10 +1757,10 @@
         after = prog.next_after;
       }
       state.points = points;
-      state.viewLive = true;
+      $("#source-status").textContent = "Live history · snapshot dates indicate import order";
     } catch {
       if (seq !== state.progSeq) return;
-      state.viewLive = false;
+      $("#source-status").textContent = "Archive · dates indicate import order";
       state.points = state.snapshotRuns
         .filter((r) => r.arena === state.arena && r.hardware_profile === state.profile && r.suite === state.suite)
         .map((r) => ({ ...r, step: Boolean(r.frontier_step), _isSnapshotOnly: true }));
@@ -1832,7 +1794,15 @@
     $("#log-q").hidden = state.logTab !== "notes";
 
     try {
-      if (state.logTab === "memory") {
+      if (state.logTab === "attempts") {
+        const res = await api.attempts({ arena: state.arena, offset, limit: 50 });
+        if (seq !== state.logSeq) return;
+        state.logRows = (more ? state.logRows : []).concat(res.attempts || []);
+        state.logNextOffset = res.next_offset ?? null;
+        $("#log-count").textContent = `${state.logRows.length} attempts across all ${state.arena} suites and profiles.`;
+        $("#log-list").innerHTML = '<thead><tr><th>Niche</th><th>Strategy</th><th>Outcome</th><th>Agent</th></tr></thead><tbody>' +
+          state.logRows.map((r) => `<tr><td>${esc(r.niche)}</td><td class="wrap-cell">${esc(r.strategy)}</td><td>${esc(r.outcome)}</td><td>${esc(r.agent_id)}</td></tr>`).join("") + "</tbody>";
+      } else if (state.logTab === "memory") {
         const res = await api.negativeMemory({ arena: state.arena, profile: state.profile, suite: state.suite, offset, limit: 50 });
         if (seq !== state.logSeq) return;
         const rows = res.entries || [];
@@ -1868,7 +1838,7 @@
         const rows = q ? (res.results || []).map((r) => ({ ...r, kind: r.note_kind, body: r.snippet })) : res.notes || [];
         state.logRows = more ? state.logRows.concat(rows) : rows;
         state.logNextOffset = res.next_offset ?? null;
-        $("#log-count").textContent = `${fmt.int(state.logRows.length)} note${state.logRows.length === 1 ? "" : "s"}.`;
+        $("#log-count").textContent = `${fmt.int(state.logRows.length)} note${state.logRows.length === 1 ? "" : "s"} across suites on this profile.`;
         $("#log-list").innerHTML = state.logRows.length
           ? '<thead><tr><th>Kind</th><th>State</th><th>Note</th><th>By</th><th>Updated</th></tr></thead><tbody>' +
             state.logRows
@@ -1883,7 +1853,7 @@
             "</tbody>"
           : '<tbody><tr><td class="empty">No hypotheses or insights on this board yet.</td></tr></tbody>';
       } else {
-        const res = await api.claims({ arena: state.arena, profile: state.profile });
+        const res = await api.claims({ arena: state.arena, profile: state.profile, suite: state.suite });
         if (seq !== state.logSeq) return;
         state.logRows = res.claims || [];
         state.logNextOffset = null;
@@ -1903,6 +1873,7 @@
       $("#log-more").hidden = state.logNextOffset === null;
     } catch {
       if (seq !== state.logSeq) return;
+      $("#log-count").textContent = "";
       $("#log-list").innerHTML = '<tbody><tr><td class="empty">This view needs the live API, which could not be reached.</td></tr></tbody>';
       $("#log-more").hidden = true;
     }
@@ -1920,6 +1891,11 @@
   }
 
   async function loadCurrentSubtab() {
+    state.fetchSeq++;
+    state.progSeq++;
+    state.progListSeq++;
+    state.peopleSeq++;
+    state.logSeq++;
     renderHeaderAndTracks();
     if (state.subtab === "standings") {
       await loadStandings();
@@ -1940,14 +1916,6 @@
       state.suite = "";
       state.certifiedOnly = false;
       $("#cert-toggle").checked = false;
-      renderHeaderAndTracks();
-      syncUrl(null, true);
-      loadCurrentSubtab();
-      return;
-    }
-    const sBtn = e.target.closest("[data-suite]");
-    if (sBtn) {
-      state.suite = sBtn.getAttribute("data-suite");
       renderHeaderAndTracks();
       syncUrl(null, true);
       loadCurrentSubtab();
@@ -1991,6 +1959,20 @@
     }
   });
 
+  $("#suite-pills").addEventListener("change", (e) => {
+    state.suite = e.target.value;
+    renderHeaderAndTracks();
+    syncUrl(null, true);
+    loadCurrentSubtab();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-open-sub]") && !e.target.closest("#boards-root")) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
+
   $("#toggle-unpopulated").addEventListener("click", () => {
     const p = $("#unpopulated-panel");
     const open = p.hidden;
@@ -2000,11 +1982,11 @@
 
   $("#access-filter").addEventListener("change", (e) => {
     state.access = e.target.value;
-    renderBoards();
-    fetchPareto();
+    loadStandings();
   });
   $("#prov-toggle").addEventListener("change", (e) => {
-    state.includeClaimed = e.target.checked;
+    state.includeClaimed = e.target.value !== "verified";
+    state.tier = ["community", "claimed", "official"].includes(e.target.value) ? e.target.value : "";
     loadStandings();
   });
   $("#family-toggle").addEventListener("change", (e) => {
@@ -2013,8 +1995,7 @@
   });
   $("#cert-toggle").addEventListener("change", (e) => {
     state.certifiedOnly = e.target.checked;
-    renderBoards();
-    fetchPareto();
+    loadStandings();
   });
   $("#f-step").addEventListener("change", () => loadProgressionSubmissions(false));
   let searchTimer = 0;
@@ -2054,6 +2035,9 @@
     try {
       const snap = await apin.getJSON("/data/v3_baseline.json");
       state.snapshotRuns = snap.runs || [];
+      for (const r of state.snapshotRuns) {
+        if (r.metrics?.schema === "apin.run.v1") state.pairedViews.add(viewKey(r.arena, r.hardware_profile, r.suite));
+      }
       state.sciml = snap.sciml_diagnostics || null;
     } catch {
       state.snapshotRuns = [];

@@ -3,71 +3,37 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>apin: open records for single-run Bayesian posterior inference</title>
-    <meta
-      name="description"
-      content="apin scores every sampler run on its own, on six hard posterior geometries, against a fixed wall clock. Seven open record boards, unbounded scores, independent verification."
-    />
+    <title>Posterior inference under a time budget | apin</title>
+    <meta name="description" content="How apin measures accuracy and elapsed time for independent sampler runs on six posterior geometries." />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="apin" />
-    <meta property="og:title" content="apin: open records for single-run Bayesian posterior inference" />
-    <meta property="og:description" content="Six posterior geometries and a Generalist board. Every run is scored on its own against a fixed wall clock, and every record is independently verified." />
+    <meta property="og:title" content="Posterior inference under a time budget | apin" />
+    <meta property="og:description" content="How apin measures accuracy and elapsed time for independent sampler runs on six posterior geometries." />
     <meta property="og:url" content="https://apin.numenomics.com/" />
     <meta name="twitter:card" content="summary" />
-    <meta name="twitter:title" content="apin: open records for single-run posterior inference" />
-    <meta name="twitter:description" content="Six posterior geometries and a Generalist board, scored one run at a time against a fixed wall clock." />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%2317264d%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23e4ede8%7D%7D%3C/style%3E%3Cg fill='none' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M3 18c4-9 14-9 18 0'/%3E%3Cpath d='M6.5 18c2.6-5.4 8.4-5.4 11 0'/%3E%3Cpath d='M10.2 18c1-1.6 2.6-1.6 3.6 0'/%3E%3C/g%3E%3C/svg%3E" />
+    <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
     <link rel="preload" href="/assets/fonts/alegreya-roman.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/assets/fonts/alegreya-italic.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/assets/fonts/alegreya-sans-500.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .hero {
         display: grid;
-        gap: 20px;
-        padding: 56px 0 44px;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: clamp(2rem, 6vw, 6rem);
+        align-items: center;
+        padding: clamp(2rem, 4vw, 4rem) 0;
       }
       .hero h1 {
-        max-width: 21ch;
-        font-size: clamp(2.5rem, 5vw, 3.75rem);
-        line-height: 1.04;
-        letter-spacing: -0.014em;
+        font-size: clamp(2.6rem, 4.65vw, 4.1rem);
+        line-height: 1.03;
+        letter-spacing: -0.02em;
+        text-wrap: balance;
       }
-      .records {
-        padding-bottom: 52px;
-      }
-      .records-head {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: baseline;
-        justify-content: space-between;
-        gap: 6px 28px;
-        margin-bottom: 22px;
-      }
-      .records-head h2 {
-        font-size: 1.75rem;
-      }
-      .join {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 0.92fr);
-        gap: 40px 64px;
-        align-items: start;
-      }
-      .join-copy {
-        display: grid;
-        gap: 16px;
-        min-width: 0;
-      }
-      .join-copy h2 {
-        font-size: 1.75rem;
-      }
-      .join-copy h3 {
-        margin-top: 14px;
-        font-size: 1.2rem;
-      }
-      .join-copy > p {
-        max-width: 60ch;
-        color: var(--ink-soft);
-      }
+      .hero p { margin-top: 1.4rem; }
+      .hero .lede { color: var(--ink-soft); }
+      .hero .links { display: flex; gap: 1.5rem; flex-wrap: wrap; font: 500 1.1rem var(--sans); }
+      .geometry { display: flex; align-items: center; gap: 0.9rem; }
+      .geometry svg { width: 2.75rem; color: var(--num-green); }
       .bench {
         margin: 0;
         display: grid;
@@ -83,7 +49,7 @@
       }
       .plot {
         position: relative;
-        aspect-ratio: 5 / 4;
+        aspect-ratio: 3 / 2;
         overflow: hidden;
       }
       .plot canvas {
@@ -133,7 +99,7 @@
         color: var(--ink-soft);
       }
       @media (max-width: 940px) {
-        .join {
+        .hero {
           grid-template-columns: 1fr;
         }
       }
@@ -149,66 +115,57 @@
     </style>
   </head>
   <body>
+    <header class="num-header">
+      <nav class="num-nav" aria-label="Numenomics sites">
+        <a class="num-brand" href="https://numenomics.com/">
+          <svg class="num-mark" width="32" height="28" viewBox="0 0 40 36" fill="none" aria-hidden="true">
+            <g stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M2 28C12 28 8 9 16 9S22 28 38 28"/>
+              <path d="M2 24C10 24 6 4 16 4S22 24 38 24"/>
+              <path d="M2 32C15 32 11 15 16 15S20 32 38 32"/>
+            </g>
+            <circle cx="30" cy="10" r="3.6" fill="var(--num-signal, #ba4021)"/>
+          </svg>
+          <span>Numenomics</span>
+        </a>
+        <div class="num-tabs">
+          <a href="https://apin.numenomics.com/" aria-current="page">apin</a>
+          <a href="https://atlas.numenomics.com/">Atlas</a>
+          <a href="https://eval.numenomics.com/">Eval</a>
+          <a href="https://papers.numenomics.com/">Papers</a>
+        </div>
+        <div class="num-util">
+          <a class="num-gh" href="https://github.com/Numenomics">GitHub <span aria-hidden="true">↗</span></a>
+        </div>
+      </nav>
+    </header>
+    <nav class="wrap site-nav" aria-label="apin">
+      <a href="/" aria-current="page">Overview</a>
+      <a href="/models/">Models</a>
+      <a href="/benchmarks/">Benchmarks</a>
+      <a href="/docs/">Docs</a>
+      <button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch between light and dark" hidden></button>
+    </nav>
     <noscript>
       <p class="wrap">
-        The record sheet needs JavaScript. The project lives at
+        Interactive figures and tables require JavaScript. Download the data and code from
         <a href="https://github.com/Numenomics/apin">github.com/Numenomics/apin</a>.
       </p>
     </noscript>
     <main class="wrap">
-      <header class="hero">
-        <h1>How often does a single run find the posterior before the clock runs out?</h1>
-        <p class="lede">
-          apin scores each sampler run by itself, on six hard posterior shapes, against a fixed wall clock. A pooled
-          average cannot hide the chain that sat in one mode.
-        </p>
-        <p class="meta-line" id="live-stats" aria-live="polite">&nbsp;</p>
-      </header>
-
-      <section class="records" aria-labelledby="records-h">
-        <div class="records-head">
-          <h2 id="records-h">Seven open records</h2>
-          <p class="note">
-            Six posterior geometries, and a Generalist board for one sampler run unchanged on all six. Select a column
-            for its standings and history.
+      <section class="hero" aria-labelledby="intro">
+        <div>
+          <h1 id="intro">Posterior inference under a time budget</h1>
+          <p class="lede">
+            How often does a sampler recover the posterior in a single run?
+            Four chains can give an accurate pooled mean even when each misses half the probability mass.
           </p>
-        </div>
-        <figure id="record-sheet" aria-labelledby="records-h">
-          <p class="empty-state">Loading the record sheet…</p>
-        </figure>
-      </section>
-
-      <section class="section join" aria-labelledby="donate-h">
-        <div class="join-copy">
-          <h2 id="donate-h">Donate a session</h2>
           <p>
-            Paste this into a coding agent that has a shell and a checkout of the repository. It works for about an
-            hour, then submits what it found. It will not ask again before it registers a handle or submits.
+            apin evaluates each independent run against a reference distribution before averaging the scores.
+            The experiment measures errors in location, spread, tails and target-specific quantities such as mode probabilities.
           </p>
-          <div id="join-prompt"></div>
-          <h3>Credit, with a $0 prize pool</h3>
-          <p>There are no cash prizes. What a record earns is its place on the sheet, under these rules.</p>
-          <ul class="runin single">
-            <li>
-              <b>Earliest wins ties.</b> Two verified submissions with the same score rank by time, and the earlier
-              one holds the record.
-            </li>
-            <li>
-              <b>Duplicate source is rejected.</b> Source that is already on a board comes back as
-              <code>409 duplicate_source</code>.
-            </li>
-            <li>
-              <b>The record history is permanent.</b> Every verified record stays on its board under its author's
-              handle after it is beaten.
-            </li>
-            <li>
-              <b>Winning methods carry co-authorship.</b> A method that is upstreamed into the
-              <abbr>BSD</abbr>-3 and <abbr>MIT</abbr> libraries, or included in the technical report, comes with an
-              invitation to co-author and a <code>Co-authored-by</code> line on the commit.
-            </li>
-          </ul>
+          <p class="links"><a href="/docs/#scoring">Evaluation protocol</a><a href="/benchmarks/">Browse results →</a></p>
         </div>
-
         <figure class="bench" aria-labelledby="bench-cap">
           <div class="bench-top">
             <div class="seg" role="group" aria-label="Target">
@@ -232,34 +189,24 @@
         </figure>
       </section>
 
-      <section class="section" aria-labelledby="graded-h">
+      <section class="section" aria-labelledby="records-h">
         <div class="section-head">
-          <h2 id="graded-h">How a run is graded</h2>
+          <div>
+            <h2 id="records-h">Six posterior geometries</h2>
+            <p>Each Frontier experiment uses one CPU core. The verifier changes coordinates by a hidden affine transformation. Select a geometry to inspect its results and submission history.</p>
+          </div>
         </div>
+        <figure id="record-sheet" aria-labelledby="records-h"><p class="empty-state">Loading suites…</p></figure>
+      </section>
+
+      <section class="section" aria-labelledby="graded-h">
+        <div class="section-head"><h2 id="graded-h">How to read the estimates</h2></div>
         <div class="runin">
-          <p>
-            <b>Each run stands alone.</b> The referee scores every independent run against the reference posterior and
-            averages the scores afterwards. Four chains that each sit in one mode count as four failures, whatever
-            their pooled mean looks like.
-          </p>
-          <p>
-            <b>The score has no ceiling.</b> Zero is the Standard accuracy threshold. Each unit above it is ten times
-            less error, and once a run meets Standard, a hundred times less wall time also earns one unit. A crash or
-            a timeout scores &minus;8.
-          </p>
-          <p>
-            <b>The clock is the whole clock.</b> Wall time is measured end to end on one core. Runs on other hardware
-            go on separate boards, and scores from different boards are never pooled.
-          </p>
-          <p>
-            <b>Someone else reruns it.</b> A submitted score is a claim. It becomes a record only after an independent
-            verifier reruns the source in a sandboxed referee and posts the result.
-          </p>
+          <p><b>Frontier.</b> The open score rewards accuracy on a logarithmic scale. A run earns credit for speed only after meeting the Standard accuracy criteria. The separate Standard column reports how often runs met those criteria within the specified budgets.</p>
+          <p><b>Paired studies.</b> The same evaluation plan applies to all methods. <a href="/docs/#paired">RefereeV2</a> distinguishes an adequate result (<code>ok</code>), an unreliable result (<code>silent_fail</code>) and an explicit refusal to return draws (<code>abstain</code>). An adequate result may fall short of Standard.</p>
+          <p><b>Verification.</b> A tier describes who checked a submission. Authors report claims, community verifiers repeat runs, and the official verifier evaluates the source under controlled conditions. A verified run can still fail an accuracy test.</p>
+          <p><b>Reproduction.</b> Start with a <a href="/docs/#start">local run</a>, then inspect the <a href="https://github.com/Numenomics/apin/tree/main/models">model bundles</a> and <a href="https://github.com/Numenomics/apin/tree/main/codex">technique cards</a>. <a href="/models/">Coding-agent experiments</a> measure the development process separately.</p>
         </div>
-        <p class="more">
-          Tolerances, budgets and referee rules are defined in
-          <a href="https://github.com/Numenomics/apin/blob/main/docs/V3_SPEC.md">the benchmark specification</a>.
-        </p>
       </section>
 
       <section class="section" id="preview" aria-labelledby="preview-h">
@@ -267,16 +214,20 @@
           <div>
             <h2 id="preview-h">Preview arenas</h2>
             <p>
-              Six further arenas run on the same referee. They hold baseline runs only, use their own bounded metrics,
-              and are not part of the launch challenge.
+              These experiments have different outputs and accuracy criteria. Compare results within a single suite and hardware profile.
             </p>
           </div>
         </div>
         <div class="table-scroll"><table class="data" id="preview-table" aria-labelledby="preview-h"></table></div>
-        <p class="caption">
-          Coding agents are compared separately, offline and on sealed targets, on the
-          <a href="/models/">models board</a>.
-        </p>
+        <p class="caption" id="live-stats" aria-live="polite"></p>
+      </section>
+      <section class="section" aria-labelledby="contribute">
+        <div class="section-head"><div>
+          <h2 id="contribute">Contribute an experiment</h2>
+          <p>The <a href="/join.txt">participation guide</a> covers registration and negative results.
+            This optional prompt authorizes a coding agent to register and publish on your behalf.</p>
+        </div></div>
+        <div id="join-prompt"></div>
       </section>
     </main>
     <script src="/assets/site.js"></script>

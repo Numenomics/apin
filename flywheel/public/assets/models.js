@@ -1,4 +1,4 @@
-/* apin Models page: Offline Model Autoresearch Leaderboard.
+/* apin Models page: Offline development campaigns.
    Displays Model x Harness x Codex(off/on), eligibility badge, direction-aware held-out native metric,
    Public -> Held-Out gap, AUARC, tokens/cost, wall time, stop reason, and full campaign detail drawer. */
 (function () {
@@ -13,6 +13,7 @@
     codexMode: "all",
     protocolId: "all",
     allProtocols: [],
+    releases: new Set(),
     tracks: [],
     runs: [],
     liveAvailable: false,
@@ -136,7 +137,7 @@
     const banner = $("#models-banner");
     $("#models-count").textContent = `${fmt.int(state.runs.length)} campaign${state.runs.length === 1 ? "" : "s"}`;
 
-    if (state.snapshotNote && !state.runs.length) {
+    if (state.snapshotNote) {
       banner.textContent = state.snapshotNote;
       banner.hidden = false;
     } else {
@@ -146,7 +147,7 @@
     if (!state.runs.length) {
       tbl.innerHTML =
         '<thead><tr><th class="num">#</th><th>Model and harness</th><th>Codex</th><th>Status</th><th class="num">Held-out metric</th><th class="num">Public to held-out</th><th class="num">AUARC</th><th class="num">Tokens, cost</th><th class="num">Wall time</th><th>Stopped</th></tr></thead>' +
-        '<tbody><tr><td colspan="10" class="empty-state">No model benchmark campaigns match this filter yet. Run <code>uv run apin model-bench</code> below to populate the board.</td></tr></tbody>';
+        '<tbody><tr><td colspan="10" class="empty-state">No recorded campaigns match this selection.</td></tr></tbody>';
       return;
     }
 
@@ -168,11 +169,11 @@
             `<td>${esc(r.arena)} / ${esc(r.hardware_profile)} / ${esc(r.suite)}</td>` +
             `<td><span class="pill${r.codex_mode === "on" ? " good" : ""}">${esc(r.codex_mode)}</span></td>` +
             `<td>${status(elMeta.tone, elMeta.label)}${r.failure_mode ? `<div class="sub">${esc(r.failure_mode)}</div>` : ""}</td>` +
-            `<td class="num"><strong>${esc(heldStr)}</strong> <span class="sub" title="${esc(r.native_metric_name || "")}">${dirArrow(dir)}</span></td>` +
+            `<td class="num"><strong>${esc(heldStr)}</strong> <span class="sub" title="${esc(r.native_metric_name || "")}">${dirArrow(dir)}</span><div class="sub">${esc(r.native_metric_name || "—")}</div></td>` +
             `<td class="num">${formatPublicVsHeldout(r)}</td>` +
             `<td class="num">${isNum(r.auarc) ? fmt.score(r.auarc, 3) : "—"}</td>` +
             `<td class="num">${esc(tokCost)}</td>` +
-            `<td class="num">${esc(wallStr)}</td>` +
+            `<td class="num">${esc(wallStr)}<div class="sub">${esc(r.budget_tier || "tier unreported")}</div></td>` +
             `<td><span class="tag">${esc(STOP_LABELS[r.stopped_reason] || r.stopped_reason)}</span></td></tr>`
           );
         })
@@ -184,8 +185,11 @@
     let data = null;
     const localRow = state.runs.find((r) => r.id === id) || null;
     try {
-      data = await api.modelBenchDetail(id);
+      if (state.liveAvailable) data = await api.modelBenchDetail(id);
     } catch {
+      // A list row still contains the final evaluations.
+    }
+    if (!data) {
       if (!localRow) return;
       data = {
         campaign: localRow,
@@ -255,7 +259,7 @@
             `<tr><td class="mono">${esc(cs.case_id || cs.case || cs.id || "—")}</td>` +
             `<td class="num">${isNum(cs.score) ? fmt.score(cs.score, 4) : "—"}</td>` +
             `<td class="num">${isNum(cs.wall_s) ? fmt.wall(cs.wall_s) : "—"}</td>` +
-            `<td class="sub">${esc(cs.failure_diagnosis || cs.status || cs.failure_mode || "ok")}</td></tr>`
+            `<td class="sub">${esc(cs.reliability || cs.failure_diagnosis || cs.failure_mode || cs.status || "—")}</td></tr>`
         )
         .join("");
       perCaseHtml =
@@ -277,6 +281,8 @@
   async function loadData() {
     const seq = ++state.seq;
     const params = {};
+    const release = $("#f-release").value;
+    if (release !== "all") params.release_id = release;
     if (state.trackKey !== "all") {
       const [arena, hardware_profile, suite] = state.trackKey.split("/");
       params.arena = arena;
@@ -295,7 +301,7 @@
       mergeProtocols(state.runs);
       state.snapshotNote =
         state.runs.length === 0
-          ? "No offline model-bench campaigns have been recorded yet. Use `uv run apin model-bench` to run an isolated agent campaign and publish its verified result."
+          ? "No campaigns returned for the selected filters."
           : "";
       $("#models-source").textContent = "Live results";
     } catch {
@@ -307,7 +313,8 @@
         state.tracks = snap.tracks || [];
         const rawSnapRuns = Array.isArray(snap.runs) ? snap.runs.slice() : [];
         mergeProtocols(rawSnapRuns);
-        let runs = rawSnapRuns;
+        for (const r of rawSnapRuns) if (r.release_id) state.releases.add(r.release_id);
+        let runs = rawSnapRuns.filter((r) => release === "all" || r.release_id === release);
         if (state.trackKey !== "all") {
           const [arena, hardware_profile, suite] = state.trackKey.split("/");
           runs = runs.filter(
@@ -326,6 +333,14 @@
         const protoSet = new Set(eligibleRuns.map((r) => r.protocol_id).filter(Boolean));
         const relSet = new Set(eligibleRuns.map((r) => r.release_id).filter(Boolean));
         const comparableCohort = state.trackKey !== "all" && protoSet.size <= 1 && relSet.size <= 1;
+        if (comparableCohort) {
+          runs.sort((a, b) => {
+            const eligible = Number(eligibleRuns.includes(b)) - Number(eligibleRuns.includes(a));
+            if (eligible || !eligibleRuns.includes(a)) return eligible;
+            return (a.heldout_metric_value - b.heldout_metric_value) * (a.metric_direction === "lower_is_better" ? 1 : -1)
+              || a.wall_s_used - b.wall_s_used || b.created_at.localeCompare(a.created_at);
+          });
+        }
         let rankCounter = 0;
         state.runs = runs.map((r) => {
           const isRankable = r.eligibility === "eligible" && isNum(r.heldout_metric_value);
@@ -344,6 +359,11 @@
       $("#models-source").textContent = "Offline snapshot";
     }
 
+    for (const r of state.runs) if (r.release_id) state.releases.add(r.release_id);
+    const select = $("#f-release");
+    select.replaceChildren(new Option("All releases", "all"));
+    for (const id of [...state.releases].sort()) select.add(new Option(id, id));
+    select.value = release;
     renderTracks();
     renderProtocolFilter();
     renderTable();
@@ -379,10 +399,13 @@
     loadData();
   });
 
-  $("#mb-cli").innerHTML = cmd(
-    "uv run apin bench-bundle --lane posterior/cpu-1/frontier --release v3-arena-v1 --out ./bench_ws\n" +
-      "uv run apin model-bench --model claude-sonnet-4 --harness claude-code --lane posterior/cpu-1/frontier --codex off --wall-cap 7200 --upstream-url <api-url> --agent-cmd <cmd>"
-  );
+  $("#f-release").addEventListener("change", loadData);
+
+  $("#mb-cli").innerHTML = cmd([
+    "uv run apin bench-bundle --lane posterior/cpu-1/frontier --release v3-bench-r1 --tier quick --out ./bench_ws",
+    "uv run apin model-bench --model starter --smoke-starter --tier quick --out-json starter.json",
+    'uv run apin model-bench --model "$MODEL" --harness "$HARNESS" --tier quick --codex off --out-json campaign.json --agent-cmd "$AGENT"',
+  ].join("\n"));
 
   loadData();
 })();

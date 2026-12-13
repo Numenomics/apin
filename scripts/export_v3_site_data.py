@@ -309,6 +309,8 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                         "split": doc_split,
                         "schema": "apin.run.v1",
                         "plan_id": doc.get("plan_id"),
+                        "budget": doc.get("budget"),
+                        "n_draws": doc.get("n_draws"),
                         "case": case_id,
                         "rank": (rank_list.index(raw_method) + 1) if raw_method in rank_list else None,
                         "reliability": pc.get("reliability"),
