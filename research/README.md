@@ -1,4 +1,6 @@
-# Cascade research protocol 3
+# Cascade v0.3 research protocol 3
+
+For the Cascade v0.5 SOTA bake-off, see the `sota_bakeoff_*.json` files in [Colab results](../data/colab_runs/) and the [paired evaluation protocol](../docs/V3_SPEC.md). The development studies below follow protocol 3. The large `draws.tar.gz` archives for `planning/research/cascade-next/016`, `017` and `018` are untracked in Git. A checkout alone cannot replay those draws.
 
 Use this study to decide which changes deserve independent validation. The public APIN competition has its own verifier and scoring rules. A development record never awards a leaderboard position.
 

@@ -1,6 +1,6 @@
-# Maintainer guide (`MAINTAINING.md`)
+# Maintainer guide
 
-Operations runbook for the repository owner: Flywheel v3 administration, verifying contributor submissions, deploying the Cloudflare Worker + D1 database, and managing upstream fork submodules. Contributors should read [CONTRIBUTING.md](CONTRIBUTING.md) instead.
+Use these commands to administer Flywheel, verify submissions and deploy the Worker and D1 database. For contributor access, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## 1. Flywheel v3 administration (`https://apin.numenomics.com`)
 
@@ -54,8 +54,9 @@ curl -fsS -X DELETE "https://apin.numenomics.com/api/admin/submissions/<url-enco
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 ```
 
-### Automated Verification Worker: Linux VPS (Primary) + Colab Ultra (Overflow & Audits)
-Run `scripts/colab_verify_worker.py` continuously on your Linux VPS (e.g., Netcup 2-vCore Debian 13 with Landlock + unprivileged net namespaces active) to verify all 7 Frontier launch boards (`frontier` + 6 geometry boards) in <2–5 minutes via atomic leases (`POST /api/verify/claim` → salted Landlock + network-isolated referee → `POST /api/verify/:id/result`), with Colab Ultra as an overflow/batch fallback:
+### Run the verification worker
+
+Run `scripts/colab_verify_worker.py` on Linux with Landlock and unprivileged network namespaces enabled. A two-core Debian 13 VPS can run the service below. Use Colab Ultra for overflow or scheduled audits. The worker claims a lease at `POST /api/verify/claim`, evaluates the source in isolation and posts to `POST /api/verify/:id/result`. On the seven live Frontier boards, rank by `open_score` and display `S(b, Standard)` separately. Keep paired RefereeV2 results and historical scores outside these standings.
 
 ```bash
 # Primary 24/7 daemon on Linux VPS (user systemd unit; pin to core 1 + nice so interactive sessions stay smooth):
@@ -90,7 +91,7 @@ uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all --dry-r
 - **Security boundary:** Untrusted Frontier submissions run inside a scrubbed Landlock + `unshare -Urn` pipe-oracle child under verifier-salted random affine transforms (`APIN_SEALED_HOLDOUT_SALT`); `stan_core` submissions run inside the Rust `apin-broker` (Landlock + seccomp). Reference scoring and authenticated API calls stay strictly in the trusted parent process, and verdicts bind `source_sha256` to the lease.
 - **Supported lanes:** `--suite all` drains all 7 Frontier open-ended boards (`frontier`, `frontier_bimodal_2d`, `frontier_multimodal_4d`, `frontier_student_t_4d`, `frontier_funnel_10d`, `frontier_ill_cond_100d`, `frontier_student_t_mix_10d`) plus `stan_core` (`cpu-1` and `cpu-N`).
 
-### Deploy the website and Flywheel v3, and keep costs at zero
+### Back up D1 and deploy Flywheel
 One deploy ships both the Flywheel v3 API Worker and the whole website (`flywheel/public/`: overview, arenas, autoresearch).
 ```bash
 cd flywheel
@@ -104,16 +105,16 @@ rm -f ./seed.sql
 npx wrangler deploy
 uv run python ../scripts/verify_flywheel_deploy.py --url https://apin.numenomics.com
 ```
-- **Single first-principles schema (`flywheel/schema.sql`).** Flywheel v3 uses a single unified `submissions` schema (no legacy migration chain). `seed_v3.py` generates an idempotent `INSERT ... ON CONFLICT DO UPDATE` seed from `flywheel/public/data/v3_baseline.json` (never commit `flywheel/seed.sql`).
+- Use `flywheel/schema.sql` for a fresh database. Check `flywheel/migrations/` before upgrading an existing deployment. `seed_v3.py` generates an idempotent `INSERT ... ON CONFLICT DO UPDATE` seed from `flywheel/public/data/v3_baseline.json` (never commit `flywheel/seed.sql`).
 - **Do not add virtual tables (FTS5).** D1 cannot export a database that has them, and the export above is the backup.
 - **Abuse limits** (registration caps, provisional write and submission caps) are documented in `flywheel/README.md`. Change one with `npx wrangler secret put FLYWHEEL_<NAME>`. Set `FLYWHEEL_IP_SALT` once to any random string.
 - **Reads are bounded. Keep them that way.** No read loads the whole `submissions` table into the Worker. Run `npm run test:scale` after changing a read. Counts come from `view_stats` and `flywheel_counters`, maintained by triggers on `submissions`. Never write submissions with `INSERT OR REPLACE`: it deletes rows without firing the delete trigger and drifts counters.
 - **One v3 release ID across Worker and scripts.** `V3_RELEASE_ID` in `flywheel/src/config.ts`, `flywheel/public/data/v3_baseline.json`, and `scripts/verify_flywheel_deploy.py` must match (checked by `scripts/check_repo_integrity.py`).
-- **Cost ceiling:** Keep Flywheel on the Cloudflare Workers Free plan ($0/mo). The free plan enforces hard fail-closed limits (100k req/day, 5M D1 reads/day, 100k D1 writes/day, 10ms CPU/req) and cannot incur overage charges. Public `GET` routes also carry a 30-second anti-cache-bust edge cache.
+- Keep Flywheel on Workers Free. The deployment budget assumes requests fail at the plan limits (100k req/day, 5M D1 reads/day, 100k D1 writes/day, 10ms CPU/req). Public `GET` routes also carry a 30-second anti-cache-bust edge cache.
 
 ## 2. Regenerating verified v3 baseline snapshots & Stan reference summaries
 
-When updating Slice 1–6 baseline measurements in `flywheel/public/data/v3_baseline.json`:
+When updating the baseline snapshot in `flywheel/public/data/v3_baseline.json`:
 ```bash
 uv run python scripts/export_v3_site_data.py
 uv run python scripts/check_repo_integrity.py
@@ -133,4 +134,4 @@ Submodules are pinned in `upstream/STATUS.md`. Check out only what you need:
 ```bash
 git submodule update --init upstream/math upstream/stan
 ```
-Only the owner submits upstream PRs to `stan-dev`, `flatironinstitute`, `pymc-devs`, or `cmdstanr`. Agents never do.
+Keep drafts local. Only the owner posts issues, comments, reviews or pull requests to `stan-dev`, `flatironinstitute`, `pymc-devs`, or `cmdstanr`. Agents never do.

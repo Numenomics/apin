@@ -617,7 +617,7 @@ export function validateAutoresearchFields(
         outcome: out(400, {
           error: "invalid_lean_theorem",
           field: "lean_theorem",
-          detail: "lean_theorem must be a dotted Lean identifier such as Cascade.MultiDriverCgtt.cgtt_logAbsDet",
+          detail: "lean_theorem must be a dotted Lean identifier such as Cascade.MultiDriverCgtt.cgtt_left_inverse",
         }),
       };
     }

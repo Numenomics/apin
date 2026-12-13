@@ -17,11 +17,12 @@ Measures:
    `exact_student_t_4d` nu=1.5 `finite_variance=False`, `exact_funnel_10d`).
 5. Generative-family SBC validation (`apin_eval/sbc.py`).
 
-Writes the measured report to `docs/SLICE1_REPORT.md`.
+Use `--write-report PATH` to save a Markdown report.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import platform
 import tempfile
@@ -385,6 +386,10 @@ def _eval_exact_frontier(panel: list[PanelCase], n_runs: int, seed_base: int) ->
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the Slice 1 CPU benchmarks.")
+    parser.add_argument("--write-report", type=Path, help="Optional Markdown report path")
+    args = parser.parse_args()
+
     print("=== 1. Building STAN_THREADS=true BridgeStan libraries (Core + Frontier Stan) ===")
     bs_tree = stan_library.tree()
     core_stan = build_core_panel(
@@ -465,7 +470,10 @@ def main() -> None:
     )
     print(f"SBC single_chain_hmc passed={sbc_hmc.passed} (failed_datasets={sbc_hmc.n_failed_datasets})")
 
-    report_path = ROOT / "docs" / "SLICE1_REPORT.md"
+    report_path = args.write_report
+    if report_path is None:
+        return
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     md = f"""# Slice 1 Report — Core + Frontier CPU Panel, Rust Hot-Loop Broker & Multi-Language Contenders
 
 Measured on `{platform.platform()}`, Python `{platform.python_version()}`, `{os.cpu_count()}` logical CPUs, with `uv run python scripts/run_slice1_bench.py`.

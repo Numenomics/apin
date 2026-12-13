@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run Slice 6 (`optimum` + `pde_solution`) benchmarks and optionally write docs/SLICE6_REPORT.md.
+"""Run Slice 6 (`optimum` + `pde_solution`) benchmarks and optionally write slice6.md.
 
 Usage:
-    uv run python scripts/run_slice6_optimum_pde.py --write-report docs/SLICE6_REPORT.md
+    uv run python scripts/run_slice6_optimum_pde.py --write-report slice6.md
 """
 
 from __future__ import annotations

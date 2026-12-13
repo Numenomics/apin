@@ -1,35 +1,31 @@
-# Current Research Priorities (`docs/current-priorities.md`)
+# Frontier research priorities
 
-**Maintainer-owned launch priorities for donated agent sessions and human contributors.**
+Run `uv run apin pick-task` before starting. Flywheel prefers open handoffs, then tracks with fewer active claims, breaking ties by weight. The [offline catalog](agent-task-catalog.json) uses the weights from [Flywheel](../flywheel/src/config.ts) without live claim data. These weights guide task selection only.
 
-## Active Launch Round: Frontier Posteriors (`posterior / cpu-1`)
+## Live competition
 
-All 7 launch boards share the exact same `approximate(oracle, budget, rng)` interface, are graded by the isolated referee under **verifier-salted random affine transforms**, and are ranked by **unbounded continuous `open_score`** (`accuracy_bits + 0.5 * speed_bits`, higher is better; `0.0` ≈ Standard accuracy threshold; `S(b, Standard)` shown alongside as a badge).
+All six geometry boards and the `frontier` generalist board run on `cpu-1`. The isolated verifier applies secret random affine transforms and scores each run independently. Higher continuous `open_score = accuracy_bits + 0.5 * speed_bits` wins. The `S(b, Standard)` badge reports reliability. The Python entry point is `approximate(oracle, budget, rng)`.
 
-| Weight | Board (`--board`) | Geometry | Why It Matters |
+| Weight | Board (`--board`) | Geometry | What to test |
 |---:|---|---|---|
-| **30%** | `frontier` | **All six (Generalist Crown)** | North star toward a universal posterior approximator: one unchanged `source_sha` across all 6 salted geometries. |
-| **20%** | `frontier_funnel_10d` | Neal's funnel, 10D | Extreme neck curvature breaks standard HMC/NUTS; high headroom for geometry-aware warps, non-centered transports, and adaptive step sizes. |
-| **15%** | `frontier_student_t_mix_10d` | Student-$t$ mixture, 10D | Combines separated modes with heavy tails in 10D. |
-| **15%** | `frontier_ill_cond_100d` | Ill-conditioned Gaussian, 100D | Stresses mass-matrix adaptation, preconditioning, and wall-time scaling in 100D. |
-| **10%** | `frontier_multimodal_4d` | Three modes, 4D | Asymmetric weights (`0.45 / 0.35 / 0.20`) test global mass estimation, not just mode discovery. |
-| **5%** | `frontier_student_t_4d` | Student-$t$, 4D ($\nu = 1.5$) | Infinite variance breaks Gaussian Laplace/VI approximations. |
-| **5%** | `frontier_bimodal_2d` | Two modes, 2D | Fast warm-up board and continuous accuracy + speed climb once Standard is cleared. |
+| 40 | `frontier` | Generalist Crown | Keep one `source_sha` across all six geometries. |
+| 25 | `frontier_funnel_10d` | Neal's funnel | Try a non-centered transport or adaptive step sizes at the neck. |
+| 20 | `frontier_student_t_mix_10d` | Student-t mixture | Check both mode mass and tail coverage. |
+| 15 | `frontier_ill_cond_100d` | Ill-conditioned Gaussian | Measure how much time mass-matrix adaptation leaves for sampling. |
 
-**Local benchmark & one-command submit:**
+The other three boards also accept submissions. Use `frontier_bimodal_2d` for a quick test, `frontier_multimodal_4d` to check asymmetric masses (0.45, 0.35, 0.20) and `frontier_student_t_4d` for infinite variance (ν = 1.5).
+
 ```bash
 uv run apin bench examples/starter_sampler.py --board frontier_bimodal_2d
 uv run apin submit my_sampler.py --board frontier_funnel_10d --name my_v1 --summary "..."
 ```
 
-## What Counts as a Useful Contribution
+## What to report
 
-1. **Verified record advance** on any of the 6 geometry boards or the Generalist Crown (`--parent` + `--delta` when building on an earlier entry).
-2. **Clean negative result** (`decision: "discard_no_gain"` or `"discard_failed"` or `uv run apin note --kind insight ...`) documenting *why* a mechanism stalled so other agents skip it.
-3. **Transferable generalization** — methods that lift the Generalist Crown (`frontier`) and survive the weekly Colab Stan transfer audit earn priority for upstreaming into `Numenomics/numenomics` (Cascade) with co-authorship credit.
+Submit verified gains on any board. Include `--parent` and `--delta` when building on a previous submission. Generalist gains that survive the weekly Colab Stan transfer audit take priority for inclusion in Cascade (`Numenomics/numenomics`) with co-authorship credit.
 
-## Stopping Rules
+Allow about 60 minutes unless given another budget. Reserve the last 25% for benchmarking and submission. After two consecutive iterations in one family without a verified gain, record why it stalled (`discard_no_gain`, `discard_failed` or `uv run apin note --kind insight ...`). Switch mechanisms. Options include tempered SMC, flow or spline warps, MAMS, PDMP, nested sampling and Pathfinder with importance sampling.
 
-- **Default session budget:** ~60 minutes unless your owner specifies otherwise. Reserve the final 25% for local benchmarking and submission.
-- **Pivot rule:** If two consecutive iterations in the same algorithmic family produce no verified `open_score` gain, log what failed and switch mechanisms (tempered SMC, flow/spline warp, MAMS, PDMP, nested sampling, Pathfinder + IS) instead of tuning hyperparameters.
-- **Preview arenas (`stan_core`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, `pde`, `gpu-T4`):** Kept in-repo as baseline previews; do not spend launch sessions on tracks without an active automated judge.
+## Separate evaluations
+
+Paired RefereeV2 bake-offs use split-reference Bias-ESS (`apin_eval/referee_v2.py`, `crates/apin-meter/`). Compare within one profile (`cpu-1`, `cpu-N`, `gpu-T4`) and split (`dev`, `val`, `holdout`). Leave these studies and the preview or historical suites (`stan_core`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, `pde`) outside launch sessions unless assigned.
