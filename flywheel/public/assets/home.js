@@ -1,5 +1,3 @@
-/* Home page: the record sheet for the seven launch boards, the join prompt, the preview-arena table,
-   and Figure 1, a live demo of why runs are graded one at a time. */
 (function () {
   "use strict";
   const { $, esc, fmt, status, cmd, ARENAS } = apin;
@@ -8,30 +6,24 @@
 
   $("#join-prompt").innerHTML = cmd(apin.JOIN_PROMPT, { prose: true });
 
-  /* ---------- record sheet ---------- */
-
-  apin.loadBoards().then((data) => {
-    apin.sheet($("#record-sheet"), data, { height: 320 });
-  });
-
-  /* ---------- counts under the hero, and the preview-arena table ---------- */
+  apin.renderGeometries($("#record-sheet"));
 
   const PREVIEW = {
     evidence: { what: "Marginal likelihood log Z on normalized targets", by: "share of runs within 0.2 nats" },
     amortized: { what: "Posterior estimation amortized over 1,000 fresh datasets", by: "energy score, lower is better" },
     sbi: { what: "Likelihood-free inference from a simulator alone", by: "energy score, lower is better" },
-    audit: { what: "Detecting that a posterior is wrong", by: "detection rate on held-out faults" },
+    audit: { what: "Detection of known posterior estimation faults", by: "overall detection rate" },
     optimum: { what: "Non-convex global optimization with certified lower bounds", by: "share of runs within 1e-3 of the optimum" },
     pde: { what: "Forward PDEs in 12 to 20 dimensions", by: "share of runs within 2% relative L2 error" },
   };
 
   function renderPreview(countByArena) {
     $("#preview-table").innerHTML =
-      '<thead><tr><th>Arena</th><th>What is measured</th><th>Ranked by</th><th class="num">Verified runs</th></tr></thead><tbody>' +
+      '<thead><tr><th>Arena</th><th>What is measured</th><th>Primary measure</th><th class="num">Verified submissions</th></tr></thead><tbody>' +
       ARENAS.filter((a) => PREVIEW[a.id])
         .map(
           (a) =>
-            `<tr><td><a href="/benchmarks/#arena=${encodeURIComponent(a.id)}">${esc(a.label)}</a> <span class="pill">preview</span></td>` +
+            `<tr><td><a href="/benchmarks/#arena=${encodeURIComponent(a.id)}${a.id === "amortized" ? "&amp;profile=gpu-T4" : ""}">${esc(a.label)}</a> <span class="pill">preview</span></td>` +
             `<td class="wrap-cell">${esc(PREVIEW[a.id].what)}</td><td>${esc(PREVIEW[a.id].by)}</td>` +
             `<td class="num">${countByArena ? fmt.int(countByArena.get(a.id) || 0) : "—"}</td></tr>`
         )
@@ -51,13 +43,13 @@
       const ov = await apin.api.overview();
       const t = ov.totals || {};
       const people = Number(t.contributors) > 0 ? `, from <b>${fmt.int(t.contributors)}</b> contributors` : "";
-      $("#live-stats").innerHTML = `<b>${fmt.int(t.verified)}</b> verified runs on record${people}.`;
+      $("#live-stats").innerHTML = `<b>${fmt.int(t.verified)}</b> verified submissions across all suites${people}.`;
       renderPreview(tally(ov.views || [], (v) => v.arena, (v) => Number(v.verified_submissions ?? 0)));
     } catch {
       try {
         const runs = (await apin.getJSON("/data/v3_baseline.json")).runs || [];
         const verified = runs.filter((r) => r.state === "verified");
-        $("#live-stats").innerHTML = `<b>${fmt.int(verified.length)}</b> verified baseline runs in the offline snapshot.`;
+        $("#live-stats").innerHTML = `<b>${fmt.int(verified.length)}</b> verified submissions across all suites in the offline snapshot.`;
         renderPreview(tally(verified, (r) => r.arena, () => 1));
       } catch {
         $("#live-stats").textContent = "";
@@ -200,7 +192,7 @@
       $("#d-k3").textContent = "Worst run error";
       $("#d-k4").textContent = "Runs passing";
       $("#bench-cap").textContent =
-        "Four independent chains on a target with two equal modes. Two settle in the left mode and two in the right. Pooled, their mean lands on the true mean and looks accurate. Graded one run at a time, all four miss.";
+        "Illustration. Each chain samples only one component of an equal Gaussian mixture. The check uses just the first coordinate’s mean, with a tolerance of 0.10 posterior SD.";
       run = {
         steps: 0,
         done: false,
@@ -218,10 +210,10 @@
     } else {
       $("#d-k1").textContent = "Draws";
       $("#d-k2").textContent = "Accepted";
-      $("#d-k3").textContent = "Error bound";
-      $("#d-k4").textContent = "Standard rung";
+      $("#d-k3").textContent = "Adjusted error";
+      $("#d-k4").textContent = "Mean criterion";
       $("#bench-cap").textContent =
-        "One random-walk Metropolis chain on a curved ridge, run in your browser. It passes the Standard rung once the 99.5% bound on its error falls below 0.10 posterior standard deviations.";
+        "Illustration. A random-walk Metropolis chain follows a curved ridge. We add 2.576 batch-mean standard errors to each absolute mean error and check the worst coordinate. This stopping rule is illustrative.";
       run = {
         map: null,
         ctx: null,
@@ -350,7 +342,7 @@
       $("#r-v4").textContent = "0.10 SD";
       $("#r-verdict").innerHTML =
         r.verdict === "right"
-          ? status("good", `Passed the Standard rung after ${fmt.int(r.n)} draws.`)
+          ? status("good", `Met the mean criterion after ${fmt.int(r.n)} draws.`)
           : r.verdict === "out"
             ? status("warn", "Did not reach 0.10 SD within the budget.")
             : status("mute", "Sampling the curved ridge…");

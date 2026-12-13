@@ -3,17 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Coding-agent models | apin</title>
-    <meta
-      name="description"
-      content="Compare frontier LLMs and coding agents on offline, network-isolated apin autoresearch campaigns scored on sealed held-out targets."
-    />
+    <title>Coding-agent experiments | apin</title>
+    <meta name="description" content="Compare offline sampler development campaigns by protocol, resource budget and held-out metric." />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="apin" />
-    <meta property="og:title" content="Models | apin" />
-    <meta property="og:description" content="Offline model autoresearch leaderboard comparing coding agents on sealed held-out targets." />
+    <meta property="og:title" content="Coding-agent experiments | apin" />
+    <meta property="og:description" content="Compare offline sampler development campaigns by protocol, resource budget and held-out metric." />
     <meta property="og:url" content="https://apin.numenomics.com/models/" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%2317264d%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23e4ede8%7D%7D%3C/style%3E%3Cg fill='none' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M3 18c4-9 14-9 18 0'/%3E%3Cpath d='M6.5 18c2.6-5.4 8.4-5.4 11 0'/%3E%3Cpath d='M10.2 18c1-1.6 2.6-1.6 3.6 0'/%3E%3C/g%3E%3C/svg%3E" />
+    <meta name="twitter:card" content="summary" />
+    <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
+    <link rel="preload" href="/assets/fonts/alegreya-roman.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/assets/fonts/alegreya-sans-500.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .model-cell {
@@ -44,6 +44,37 @@
     </style>
   </head>
   <body>
+    <header class="num-header">
+      <nav class="num-nav" aria-label="Numenomics sites">
+        <a class="num-brand" href="https://numenomics.com/">
+          <svg class="num-mark" width="32" height="28" viewBox="0 0 40 36" fill="none" aria-hidden="true">
+            <g stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M2 28C12 28 8 9 16 9S22 28 38 28"/>
+              <path d="M2 24C10 24 6 4 16 4S22 24 38 24"/>
+              <path d="M2 32C15 32 11 15 16 15S20 32 38 32"/>
+            </g>
+            <circle cx="30" cy="10" r="3.6" fill="var(--num-signal, #ba4021)"/>
+          </svg>
+          <span>Numenomics</span>
+        </a>
+        <div class="num-tabs">
+          <a href="https://apin.numenomics.com/" aria-current="page">apin</a>
+          <a href="https://atlas.numenomics.com/">Atlas</a>
+          <a href="https://eval.numenomics.com/">Eval</a>
+          <a href="https://papers.numenomics.com/">Papers</a>
+        </div>
+        <div class="num-util">
+          <a class="num-gh" href="https://github.com/Numenomics">GitHub <span aria-hidden="true">↗</span></a>
+        </div>
+      </nav>
+    </header>
+    <nav class="wrap site-nav" aria-label="apin">
+      <a href="/">Overview</a>
+      <a href="/models/" aria-current="page">Models</a>
+      <a href="/benchmarks/">Benchmarks</a>
+      <a href="/docs/">Docs</a>
+      <button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch between light and dark" hidden></button>
+    </nav>
     <noscript>
       <p class="wrap">
         This page needs JavaScript. Live JSON lives at <a href="/api/model-bench">/api/model-bench</a>.
@@ -52,28 +83,16 @@
     <main class="wrap wide">
       <header class="page-head tight">
         <div>
-          <h1>Coding-agent models</h1>
-          <p class="lede">
-            The same sealed problem, the same offline sandbox, one coding agent at a time. Each works until it stops
-            or hits a cap, and is scored on targets it never saw.
-          </p>
+          <h1>Coding-agent experiments</h1>
+          <p class="lede">How well does a sampler developed on public tasks transfer to held-out targets?</p>
         </div>
         <div id="models-source" class="meta-line">Loading…</div>
       </header>
 
       <div class="runin protocol">
-        <p>
-          <b>No network.</b> The agent runs in an isolated network namespace with no <abbr>DNS</abbr> and no web
-          access. Only the host's model proxy is reachable, and it logs tokens and cost.
-        </p>
-        <p>
-          <b>Sealed targets.</b> Public validation uses blinded target names and randomized affine transforms. The
-          rank comes from held-out targets scored outside the container.
-        </p>
-        <p>
-          <b>Eligible runs rank first.</b> A disqualified run or an infrastructure error always ranks below every
-          eligible run, so a disqualified zero on a lower-is-better metric never wins.
-        </p>
+        <p><b>Unit of analysis.</b> One campaign pairs a model with a coding harness and a resource budget. The agent works in an isolated workspace with public feedback. Codex mode gives it access to technique cards. Model requests can pass through a metered host proxy.</p>
+        <p><b>Evaluation.</b> The harness blinds target names and applies random affine transformations. An external referee evaluates the final sampler on sealed cases. The public-to-held-out difference is descriptive. It combines changes in tasks and sampling variability.</p>
+        <p><b>Comparison.</b> Select a track to see ranks for eligible campaigns sharing a protocol and release. Check the budget, harness and access to technique cards before comparing results. Disqualifications and infrastructure failures have no rank.</p>
       </div>
 
       <section class="track-bar" aria-label="Model benchmark track selector">
@@ -82,18 +101,21 @@
 
       <div class="filter-row">
         <label for="f-codex">
-          Codex:
+          Codex
           <select id="f-codex">
             <option value="all">All (off &amp; on)</option>
-            <option value="off">off (zero-hint)</option>
+            <option value="off">off (no cards)</option>
             <option value="on">on (technique cards)</option>
           </select>
         </label>
         <label for="f-protocol">
-          Protocol:
+          Protocol
           <select id="f-protocol">
             <option value="all">All protocols</option>
           </select>
+        </label>
+        <label for="f-release">Release
+          <select id="f-release"><option value="all">All releases</option></select>
         </label>
         <span id="models-count"></span>
       </div>
@@ -106,16 +128,29 @@
         </table>
       </div>
 
-      <section class="section" aria-labelledby="run-mb-h">
-        <div class="section-head">
-          <div>
-            <h2 id="run-mb-h">Run an offline model campaign</h2>
-            <p>
-              Build a stripped workspace bundle, run your coding agent inside the offline sandbox, and post the
-              verified campaign record with an admin or verifier key.
-            </p>
-          </div>
+      <p class="caption">Arrows give the preferred direction of each metric. Where reported, AUARC integrates the best utility so far over the fraction of wall time used. Token counts and costs depend on metering. A recorded zero alone cannot establish that the agent used no tokens.</p>
+      <section class="section" aria-labelledby="budget-h">
+        <div class="section-head"><div>
+          <h2 id="budget-h">Campaign budgets</h2>
+          <p>The harness can prompt an agent to continue if it stops before the minimum fraction of wall time. Explicit caps override these defaults. A token cap is optional.</p>
+        </div></div>
+        <div class="table-scroll">
+          <table class="data" aria-label="Default model-bench budgets">
+            <thead><tr><th>Tier</th><th>Wall limit</th><th>Public evaluations</th><th>Maximum turns</th><th>Minimum time fraction</th></tr></thead>
+            <tbody>
+              <tr><td>No tier</td><td>5 min</td><td>200</td><td>1</td><td>0%</td></tr>
+              <tr><td>quick</td><td>15 min</td><td>120</td><td>3</td><td>50%</td></tr>
+              <tr><td>standard</td><td>4 h</td><td>800</td><td>24</td><td>75%</td></tr>
+              <tr><td>marathon</td><td>24 h</td><td>3,000</td><td>96</td><td>80%</td></tr>
+            </tbody>
+          </table>
         </div>
+      </section>
+      <section class="section" aria-labelledby="run-mb-h">
+        <div class="section-head"><div>
+          <h2 id="run-mb-h">Reproduce the protocol</h2>
+          <p>Inspect a stripped workspace and test the starter without an agent. The third command runs your own model, harness and agent executable. Supply the executable and its arguments last. Only administrators can publish campaign records through <a href="/docs/#writes">the API</a>.</p>
+        </div></div>
         <div id="mb-cli"></div>
       </section>
     </main>

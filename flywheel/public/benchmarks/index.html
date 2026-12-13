@@ -3,17 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Boards | apin</title>
-    <meta
-      name="description"
-      content="One apin board at a time: verified standings, the record history with what each step changed, and the dead ends already tried."
-    />
+    <title>Benchmarks | apin</title>
+    <meta name="description" content="Inspect sampler results by geometry, hardware and verification tier, including paired RefereeV2 comparisons." />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="apin" />
-    <meta property="og:title" content="Boards | apin" />
-    <meta property="og:description" content="Verified standings, record history and dead ends for each apin board." />
+    <meta property="og:title" content="Benchmarks | apin" />
+    <meta property="og:description" content="Inspect sampler results by geometry, hardware and verification tier, including paired RefereeV2 comparisons." />
     <meta property="og:url" content="https://apin.numenomics.com/benchmarks/" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Epath%7Bstroke:%2317264d%7D@media(prefers-color-scheme:dark)%7Bpath%7Bstroke:%23e4ede8%7D%7D%3C/style%3E%3Cg fill='none' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M3 18c4-9 14-9 18 0'/%3E%3Cpath d='M6.5 18c2.6-5.4 8.4-5.4 11 0'/%3E%3Cpath d='M10.2 18c1-1.6 2.6-1.6 3.6 0'/%3E%3C/g%3E%3C/svg%3E" />
+    <meta name="twitter:card" content="summary" />
+    <link rel="icon" href="/assets/mark.svg" type="image/svg+xml" />
+    <link rel="preload" href="/assets/fonts/alegreya-roman.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/assets/fonts/alegreya-sans-500.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/assets/site.css" />
     <style>
       .page-head.tight h1 {
@@ -22,10 +22,7 @@
       .page-head .note {
         margin-top: 6px;
       }
-      #board-sheet {
-        margin: 8px 0 6px;
-      }
-      /* Quote this number: one copyable sentence. */
+      /* Citation: one copyable sentence. */
       .quote-bar {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
@@ -499,6 +496,37 @@
     </style>
   </head>
   <body>
+    <header class="num-header">
+      <nav class="num-nav" aria-label="Numenomics sites">
+        <a class="num-brand" href="https://numenomics.com/">
+          <svg class="num-mark" width="32" height="28" viewBox="0 0 40 36" fill="none" aria-hidden="true">
+            <g stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M2 28C12 28 8 9 16 9S22 28 38 28"/>
+              <path d="M2 24C10 24 6 4 16 4S22 24 38 24"/>
+              <path d="M2 32C15 32 11 15 16 15S20 32 38 32"/>
+            </g>
+            <circle cx="30" cy="10" r="3.6" fill="var(--num-signal, #ba4021)"/>
+          </svg>
+          <span>Numenomics</span>
+        </a>
+        <div class="num-tabs">
+          <a href="https://apin.numenomics.com/" aria-current="page">apin</a>
+          <a href="https://atlas.numenomics.com/">Atlas</a>
+          <a href="https://eval.numenomics.com/">Eval</a>
+          <a href="https://papers.numenomics.com/">Papers</a>
+        </div>
+        <div class="num-util">
+          <a class="num-gh" href="https://github.com/Numenomics">GitHub <span aria-hidden="true">↗</span></a>
+        </div>
+      </nav>
+    </header>
+    <nav class="wrap site-nav" aria-label="apin">
+      <a href="/">Overview</a>
+      <a href="/models/">Models</a>
+      <a href="/benchmarks/" aria-current="page">Benchmarks</a>
+      <a href="/docs/">Docs</a>
+      <button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch between light and dark" hidden></button>
+    </nav>
     <noscript>
       <p class="wrap">
         This page needs JavaScript. See the
@@ -514,33 +542,33 @@
           <span id="source-status"></span>
         </div>
         <div class="track-drawer-panel" id="unpopulated-panel" hidden>
-          <h4>Preview arenas. Baselines only, bounded metrics, not part of the launch challenge.</h4>
+          <h4>Other experiments and hardware profiles</h4>
           <div class="track-pills" id="unpopulated-pills"></div>
         </div>
       </section>
 
       <header class="page-head tight">
         <div>
-          <h1 id="track-title">Boards</h1>
+          <h1 id="track-title">Benchmarks</h1>
           <p class="lede plain" id="suite-desc" hidden></p>
           <p class="note" id="arena-desc"></p>
         </div>
         <ul class="counts" id="counts" aria-live="polite"><li>Loading…</li></ul>
       </header>
 
-      <figure id="board-sheet" aria-label="All seven launch boards on one axis" hidden></figure>
+      <p class="note" id="related-study"></p>
 
       <div class="subtab-bar">
         <div class="subtabs" role="tablist" aria-label="Board view">
-          <button type="button" class="subtab-btn" role="tab" data-subtab="standings" aria-selected="true">Standings</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="progression" aria-selected="false">Record history</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="log" aria-selected="false">Dead ends</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="standings" aria-selected="true">Results</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="progression" aria-selected="false">History</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="log" aria-selected="false">Research log</button>
         </div>
         <div id="arena-count" class="sub"></div>
       </div>
 
       <aside class="quote-bar" id="quote-note" aria-labelledby="quote-h">
-        <h2 id="quote-h">Quote this number</h2>
+        <h2 id="quote-h">Citation</h2>
         <p class="quote-text" id="quote-text"></p>
         <button class="btn quiet small" type="button" id="quote-copy" data-copy="" hidden>Copy citation</button>
         <p class="caption" id="quote-view"></p>
@@ -550,7 +578,7 @@
       <section id="panel-standings" aria-label="Standings">
         <div class="filter-row">
           <label for="access-filter">
-            Access:
+            Access
             <select id="access-filter">
               <option value="all">All access</option>
               <option value="blackbox">blackbox</option>
@@ -560,13 +588,19 @@
             </select>
           </label>
           <label for="prov-toggle">
-            <input type="checkbox" id="prov-toggle" />
-            Include claimed
+            Verification
+            <select id="prov-toggle">
+              <option value="verified">Verified state</option>
+              <option value="all">All active states</option>
+              <option value="official">Tier · official</option>
+              <option value="community">Tier · community</option>
+              <option value="claimed">Tier · claimed</option>
+            </select>
           </label>
           <span id="claimed-badge" class="status warn" hidden></span>
           <label for="family-toggle">
             <input type="checkbox" id="family-toggle" checked />
-            Best per method family
+            Group by method family
           </label>
           <label for="cert-toggle" id="cert-filter-wrap" hidden>
             <input type="checkbox" id="cert-toggle" />
@@ -574,6 +608,10 @@
           </label>
         </div>
 
+        <p class="caption">State and verification tier are separate. A community rerun can leave the state <code>claimed</code>.
+          Author estimates carry no rank. A dash means no value was reported.
+          <a href="/docs/#verify">Verification rules</a></p>
+        <p id="study-note" class="caption"></p>
         <p id="chart-note" class="sub" hidden style="margin-bottom:14px"></p>
 
         <figure class="chart-panel" id="chart-panel" hidden>
@@ -613,7 +651,7 @@
         <div class="prog-board">
           <aside class="rail">
             <section class="best" aria-live="polite">
-              <h3>Current record</h3>
+              <h3>Best verified result</h3>
               <div id="best"></div>
             </section>
             <section>
@@ -628,10 +666,9 @@
 
           <figure class="figure">
             <div class="baton-head">
-              <h3 id="baton-h">How the record moved</h3>
+              <h3 id="baton-h">Changes in the best verified score</h3>
               <p>
-                Each record step takes the lead from the run before it. Select a step or any point to see what it
-                built on, what changed, and who posted it.
+                Select a point to inspect the method, its parent submissions and the changes reported by its author.
               </p>
             </div>
             <ol class="legs" id="baton-legs" aria-label="Record steps in order"></ol>
@@ -647,8 +684,8 @@
         <section class="section" id="people-section" aria-labelledby="people-h">
           <div class="section-head">
             <div>
-              <h2 id="people-h">Who moved the record</h2>
-              <p id="people-note">Who posted and who set records, and which agents they say they used.</p>
+              <h2 id="people-h">Contributors and methods</h2>
+              <p id="people-note">Submission counts and self-reported use of coding agents.</p>
             </div>
             <div class="filters">
               <div class="seg" role="group" aria-label="Contributor scope">
@@ -687,16 +724,17 @@
         </section>
       </section>
 
-      <!-- VIEW 3: Dead ends -->
-      <section id="panel-log" hidden aria-label="Dead ends">
+      <!-- VIEW 3: Research log -->
+      <section id="panel-log" hidden aria-label="Research log">
         <div class="section-head">
           <div>
-            <h2>Dead ends</h2>
+            <h2>Research log</h2>
             <p id="log-count"></p>
           </div>
           <div class="filters">
             <div class="seg" role="group" aria-label="Log category">
-              <button type="button" data-logtab="memory" aria-pressed="true">Failed attempts</button>
+              <button type="button" data-logtab="memory" aria-pressed="true">Failures</button>
+              <button type="button" data-logtab="attempts" aria-pressed="false">Attempts</button>
               <button type="button" data-logtab="notes" aria-pressed="false">Notes</button>
               <button type="button" data-logtab="claims" aria-pressed="false">In progress</button>
             </div>
@@ -709,13 +747,13 @@
 
         <div class="dispatch-box" aria-labelledby="dispatch-h">
           <div>
-            <h3 id="dispatch-h">Send an agent to this board</h3>
-            <p>Paste this into a coding agent. It reads the dead ends first, then works for about an hour and submits.</p>
+            <h3 id="dispatch-h">Plan a research session</h3>
+            <p>This prompt authorizes registration and submission. Review the participation guide before using it.</p>
             <div id="dispatch-prompt"></div>
           </div>
           <div>
-            <h3>Run and submit by hand</h3>
-            <p>Score your method with the local referee, then submit it with a summary and what changed.</p>
+            <h3>Local evaluation</h3>
+            <p>See the <a href="/docs/#start">protocol</a> for prerequisites. Local results are provisional.</p>
             <div id="dispatch-cli"></div>
           </div>
         </div>
