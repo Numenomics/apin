@@ -108,3 +108,131 @@ def test_pathfinder_csv_parse() -> None:
     with pytest.raises(ValueError):
         parse_pathfinder_csv("# only comments\n")
     assert PATHFINDER_NUM_PATHS == 8
+
+
+def test_parse_cmdstan_csv_counts_warmup_and_sample_leapfrogs_and_strips_warmup_draws(tmp_path) -> None:
+    from apin_eval.baselines.cmdstan import _parse_cmdstan_csv
+
+    # Two chain files, each with 2 warmup rows (with warmup divergences!) and 3 sampling rows.
+    c1 = tmp_path / "draws_1.csv"
+    c1.write_text(
+        "# CmdStan chain 1\n"
+        "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,divergent__,energy__,z.1,z.2\n"
+        "-10.0,0.5,0.1,3,7,1,11.0,99.0,99.0\n"
+        "-9.0,0.6,0.1,3,15,1,10.0,88.0,88.0\n"
+        "# Adaptation terminated\n"
+        "-2.0,0.9,0.2,2,3,0,2.5,0.1,0.2\n"
+        "-2.1,0.8,0.2,3,7,1,2.6,0.3,0.4\n"
+        "-1.9,0.95,0.2,2,5,0,2.4,0.5,0.6\n",
+        encoding="utf-8",
+    )
+    c2 = tmp_path / "draws_2.csv"
+    c2.write_text(
+        "# CmdStan chain 2\n"
+        "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,divergent__,energy__,z.1,z.2\n"
+        "-12.0,0.4,0.1,4,31,1,13.0,77.0,77.0\n"
+        "-8.0,0.7,0.1,3,9,0,9.0,66.0,66.0\n"
+        "# Adaptation terminated\n"
+        "-2.2,0.9,0.2,2,3,0,2.7,1.1,1.2\n"
+        "-2.3,0.85,0.2,2,7,0,2.8,1.3,1.4\n"
+        "-2.4,0.92,0.2,3,11,0,2.9,1.5,1.6\n",
+        encoding="utf-8",
+    )
+
+    draws, lp, divergences, total_leapfrogs = _parse_cmdstan_csv(
+        [c1, c2],
+        warmup_rows_per_file=2,
+        expected_chains=2,
+        expected_samples_per_file=3,
+    )
+    assert draws.shape == (6, 2)
+    np.testing.assert_allclose(draws[0], [0.1, 0.2])
+    np.testing.assert_allclose(draws[-1], [1.5, 1.6])
+    assert lp is not None and lp.shape == (6,)
+    # Warmup divergences (3 total) must NOT leak into post-warmup divergences (1 total).
+    assert divergences == 1
+    # Total leapfrog evals must include BOTH warmup (7+15+31+9 = 62) and sampling (3+7+5+3+7+11 = 36).
+    assert total_leapfrogs == 98
+
+    with pytest.raises(RuntimeError, match="chain CSV files"):
+        _parse_cmdstan_csv([c1], warmup_rows_per_file=2, expected_chains=2, expected_samples_per_file=3)
+    with pytest.raises(RuntimeError, match="post-warmup rows"):
+        _parse_cmdstan_csv([c1, c2], warmup_rows_per_file=2, expected_chains=2, expected_samples_per_file=4)
+    c_bad = tmp_path / "draws_bad.csv"
+    c_bad.write_text("lp__,z.1\n-1.0,0.1,999.0\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="malformed row"):
+        _parse_cmdstan_csv([c_bad])
+
+    # Backwards-compatible default (warmup_rows_per_file=0) keeps all rows.
+    draws_all, _, div_all, lf_all = _parse_cmdstan_csv([c1])
+    assert draws_all.shape == (5, 2) and div_all == 3 and lf_all == 37
+
+
+def test_jax_bundle_logp_enables_x64_before_importing_jnp(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+
+    class _FakeConfig:
+        def update(self, key: str, value: bool) -> None:
+            events.append(f"config:{key}={value}")
+
+    class _FakeJax:
+        config = _FakeConfig()
+
+    def _fake_import_optional(name: str):
+        events.append(f"import:{name}")
+        if name == "jax":
+            return _FakeJax()
+        if name == "jax.numpy":
+            return np
+        raise AssertionError(f"unexpected import_optional({name!r})")
+
+    monkeypatch.setattr(_jax_lane, "import_optional", _fake_import_optional)
+    rec = materialize_salted_frontier_bundle("val_rotated_multidriver_funnel_16d", "x64-cold-start-salt", 0, tmp_path / "b")
+    data = json.loads((rec.out_dir / "data.json").read_text())
+    f = _jax_lane.jax_bundle_logp("val_rotated_multidriver_funnel_16d", data)
+    assert events == ["import:jax", "config:jax_enable_x64=True", "import:jax.numpy"]
+    pt = np.zeros(int(data["D"]), dtype=np.float64)
+    assert np.isfinite(float(f(pt)))
+
+
+def test_nutpie_metered_run_preserves_counts_on_exception_and_timeout(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from apin_eval.baselines import nutpie_adapter
+
+    stan = tmp_path / "m.stan"
+    stan.write_text("parameters { real x; } model { x ~ std_normal(); }\n", encoding="utf-8")
+
+    class _FakeMeter:
+        def __init__(self, path=None) -> None:
+            self.path = path
+
+        def counts(self) -> dict[str, int]:
+            return {"log_density": 12, "log_density_gradient": 345, "budget_rejects": 0}
+
+    def _boom_crash(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    def _boom_timeout(*args, **kwargs):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(_meter, "ApinMeter", _FakeMeter)
+    monkeypatch.setattr(_meter, "run_metered_stan_peer", _boom_crash)
+    r_crash = nutpie_adapter.run_nutpie_metered_stan(
+        case_id="c",
+        stan_file=stan,
+        nutpie_module=SimpleNamespace(__version__="0.0-test"),
+    )
+    assert r_crash.submission.status == "crash"
+    assert r_crash.oracle_counts["log_density_gradient"] == 345
+    assert r_crash.submission.oracle_counts["log_density_gradient"] == 345
+
+    monkeypatch.setattr(_meter, "run_metered_stan_peer", _boom_timeout)
+    r_to = nutpie_adapter.run_nutpie_metered_stan(
+        case_id="c",
+        stan_file=stan,
+        nutpie_module=SimpleNamespace(__version__="0.0-test"),
+    )
+    assert r_to.submission.status == "timeout"
+    assert r_to.oracle_counts["log_density_gradient"] == 345
+    assert r_to.submission.oracle_counts["log_density_gradient"] == 345

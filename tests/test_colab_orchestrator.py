@@ -190,20 +190,75 @@ def test_plans_cover_exactly_one_split() -> None:
     with pytest.raises(ValueError, match="empty"):
         co.make_plan((), ["nutpie"], n_seeds=1)
     p = co.make_plan(CASES, ["nutpie"], n_seeds=1, budget={"max_evaluations": 10, "max_seconds": 1.0, "threads": 4})
-    assert p["budget"] == {"max_evaluations": 10, "max_seconds": 1.0, "n_chains": 4, "threads": 4} and co.hardware_profile(4) == "cpu-4"
+    assert p["budget"] == {
+        "max_evaluations": 10,
+        "max_seconds": 1.0,
+        "n_chains": 4,
+        "threads": 4,
+        "warmup": 1000,
+        "peer_max_evals": 0,
+        "peer_timeout_seconds": 300.0,
+    } and co.hardware_profile(4) == "cpu-4"
 
 
 def test_cell_budget_is_shared_by_every_peer() -> None:
-    plan = co.make_plan(CASES, ["nutpie", "numenomics"], n_seeds=1, n_draws=1000, budget={"max_evaluations": 5000, "max_seconds": 9.0, "threads": 1})
+    plan = co.make_plan(CASES, ["nutpie", "numenomics"], n_seeds=1, n_draws=1000)
+    assert plan["budget"]["max_seconds"] == 60.0
+    assert plan["budget"]["warmup"] == 1000
+    assert plan["budget"]["peer_max_evals"] == 0
+    assert plan["budget"]["peer_timeout_seconds"] == 300.0
+    plan_alt = co.make_plan(CASES, ["nutpie", "numenomics"], n_seeds=1, n_draws=1000, budget={"warmup": 500})
+    assert plan_alt["plan_id"] != plan["plan_id"]
     cell = co.Cell(**plan["cells"][0])
     cb = co.CellBudget.from_plan(plan, cell, (0, None))
-    assert (cb.n_chains, cb.draws_per_chain, cb.threads, cb.max_evals, cb.seed) == (4, 250, 1, 5000, cell.seed + 1)
+    assert (cb.n_chains, cb.draws_per_chain, cb.threads, cb.max_evals, cb.max_seconds, cb.seed) == (4, 250, 1, 200_000, 60.0, cell.seed + 1)
+    assert cb.warmup == 1000
+    assert cb.peer_max_evals == 0
+    assert cb.peer_timeout_seconds == 300.0
     assert len(cb.cpus) == 1 and cb.hardware_profile == "cpu-1"
     for m in co.PEER_METHODS + ("numenomics", "numenomics:/x", "bridgestan:/x"):
         assert co.is_peer_method(m), m
     assert not co.is_peer_method("bogus")
     with pytest.raises(ValueError, match="unknown method"):
         co.run_method_cell(co.Cell("c", 0, CASES[0], 0, "bogus", 0), plan, Path("/nonexistent"), (0, None))
+
+
+def test_isolated_peer_kills_blocking_native_call_on_timeout(tmp_path: Path) -> None:
+    import sys
+    import time
+
+    stan = tmp_path / "m.stan"
+    data = tmp_path / "data.json"
+    real_so = tmp_path / "real.so"
+    stan.write_text("", encoding="utf-8")
+    data.write_text('{"D": 2}', encoding="utf-8")
+    real_so.write_bytes(b"")
+
+    plan = co.make_plan((CASES[0],), ["nutpie"], n_seeds=1, budget={"peer_timeout_seconds": 0.2})
+    cell = co.Cell(**plan["cells"][0])
+    cb = co.CellBudget.from_plan(plan, cell, (0, None))
+    # Block inside native C `poll(NULL, 0, 5000)` with SIGALRM ignored so only parent kill works.
+    hang_code = (
+        "import ctypes, signal; "
+        "signal.signal(signal.SIGALRM, signal.SIG_IGN); "
+        "ctypes.CDLL(None).poll(None, 0, 5000)"
+    )
+    t0 = time.perf_counter()
+    out = co._run_isolated_inproc_peer(
+        "nutpie",
+        cell,
+        cb,
+        stan,
+        data,
+        real_so,
+        0.5,
+        cmd_override=[sys.executable, "-c", hang_code],
+    )
+    elapsed = time.perf_counter() - t0
+    assert out["status"] == "timeout"
+    assert out["draws"] is None
+    assert out["compile_seconds"] == 0.5
+    assert elapsed < 2.0
 
 
 def test_pinned_to_restores_affinity() -> None:
@@ -264,6 +319,7 @@ def test_numenomics_cell_end_to_end_with_fake_worker(tmp_path: Path, monkeypatch
     pc = run["per_case"][case][f"numenomics:{worker}"]
     assert pc["routing"]["kernel"] == {"RowMhmc": 2} and pc["routing"]["median_total_evals"] == 4321.0
     assert pc["bias_ess"] is not None and run["split"] == "dev" and run["hardware_profile"] == "cpu-1"
+    assert run["budget"]["max_seconds"] == 60.0 and run["budget"]["warmup"] == 1000 and run["budget"]["peer_timeout_seconds"] == 300.0
 
 
 def test_numenomics_adapter_reports_missing_binaries_and_crashes(tmp_path: Path) -> None:

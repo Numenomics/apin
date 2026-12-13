@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import importlib
 import os
+import signal
 import subprocess
 import tempfile
 import time
@@ -37,6 +38,41 @@ class CmdStanUnavailableError(RuntimeError):
 
 def _has_cmdstan_makefile(path: Path) -> bool:
     return (path / "makefile").is_file() or (path / "Makefile").is_file()
+
+
+def run_process_group(
+    cmd: Sequence[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run `cmd` in its own OS process group and `SIGKILL` the entire group on timeout."""
+    proc = subprocess.Popen(
+        list(cmd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if hasattr(os, "killpg"):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=5.0)
+        except Exception:
+            proc.wait()
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
 
 def discover_cmdstan_path(cmdstan_path: str | Path | None = None) -> Path | None:
@@ -106,16 +142,30 @@ class CmdStanRunMetrics:
     n_draws: int
     divergences: int
     protocol: BaselineProtocolMetadata
+    total_evals: int = 0
 
 
 def _parse_cmdstan_csv(
     csv_paths: Sequence[Path],
     param_names: Sequence[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, int]:
-    """Parse CmdStan output CSV files into `(draws, lp, divergences)`."""
+    warmup_rows_per_file: int = 0,
+    *,
+    expected_chains: int | None = None,
+    expected_samples_per_file: int | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, int, int]:
+    """Parse CmdStan output CSV files into `(draws, lp, divergences, total_leapfrog_steps)`.
+
+    When `warmup_rows_per_file > 0` (e.g. `save_warmup=1`), `n_leapfrog__` is summed across
+    all warmup and sampling rows in each file (CmdStan's CSV leapfrog proxy; initialization
+    and step-size search evaluations are not emitted by CmdStan CSV), while only post-warmup
+    rows are kept in `draws`, `lp`, and post-warmup `divergences`.
+    """
     all_rows: list[list[float]] = []
     header: list[str] | None = None
     divergences = 0
+    total_leapfrog_evals = 0
+    n_warm = max(0, int(warmup_rows_per_file))
+    parsed_files = 0
 
     for path in csv_paths:
         with path.open("r", encoding="utf-8") as fh:
@@ -125,12 +175,34 @@ def _parse_cmdstan_csv(
                 continue
             if header is None:
                 header = file_header
+            elif file_header != header:
+                raise RuntimeError(f"CmdStan CSV header mismatch in {path.name}")
+            file_col_idx = {name: i for i, name in enumerate(file_header)}
+            n_lf_idx = file_col_idx.get("n_leapfrog__")
+            file_rows: list[list[float]] = []
             for row in reader:
-                if len(row) != len(header):
-                    continue
+                if len(row) != len(file_header):
+                    raise RuntimeError(
+                        f"CmdStan CSV malformed row in {path.name}: expected {len(file_header)} columns, got {len(row)}"
+                    )
                 vals = [float(v) for v in row]
-                all_rows.append(vals)
+                file_rows.append(vals)
+                if n_lf_idx is not None:
+                    total_leapfrog_evals += int(round(vals[n_lf_idx]))
+            if n_warm > 0 and len(file_rows) < n_warm:
+                raise RuntimeError(
+                    f"CmdStan CSV {path.name} truncated inside warmup: got {len(file_rows)} rows, expected >= {n_warm}"
+                )
+            kept_rows = file_rows[n_warm:] if n_warm > 0 else file_rows
+            if expected_samples_per_file is not None and len(kept_rows) != int(expected_samples_per_file):
+                raise RuntimeError(
+                    f"CmdStan CSV {path.name} produced {len(kept_rows)} post-warmup rows, expected {int(expected_samples_per_file)}"
+                )
+            parsed_files += 1
+            all_rows.extend(kept_rows)
 
+    if expected_chains is not None and parsed_files != int(expected_chains):
+        raise RuntimeError(f"CmdStan produced {parsed_files} chain CSV files, expected {int(expected_chains)}")
     if not header or not all_rows:
         raise RuntimeError("CmdStan produced no posterior draw rows")
 
@@ -151,7 +223,7 @@ def _parse_cmdstan_csv(
         keep = [i for i, h in enumerate(header) if not h.endswith("__")]
         draws = mat[:, keep]
 
-    return draws, lp, divergences
+    return draws, lp, divergences, total_leapfrog_evals
 
 
 def run_cmdstan_baseline(
@@ -222,13 +294,10 @@ def run_cmdstan_baseline(
                 make_cmd = ["make", "-C", str(root), str(exe_path)]
                 if stan_threads:
                     make_cmd.append("STAN_THREADS=true")
-                res_build = subprocess.run(
+                res_build = run_process_group(
                     make_cmd,
                     env=env,
-                    capture_output=True,
-                    text=True,
                     timeout=timeout_seconds,
-                    check=False,
                 )
                 compile_s = time.perf_counter() - t_c0
                 if res_build.returncode != 0 or not exe_path.is_file():
@@ -242,6 +311,7 @@ def run_cmdstan_baseline(
                 f"num_chains={int(chains)}",
                 f"num_warmup={int(warmup)}",
                 f"num_samples={int(samples)}",
+                "save_warmup=1",
                 "algorithm=hmc",
                 "engine=nuts",
                 f"metric={metric}",
@@ -257,20 +327,23 @@ def run_cmdstan_baseline(
             if data_file is not None:
                 run_cmd.extend(["data", f"file={Path(data_file).resolve()}"])
 
-            res_run = subprocess.run(
+            res_run = run_process_group(
                 run_cmd,
                 env=env,
-                capture_output=True,
-                text=True,
                 timeout=timeout_seconds,
-                check=False,
             )
             sample_s = time.perf_counter() - t_s0
             if res_run.returncode != 0:
                 raise RuntimeError(f"CmdStan sample failed: {res_run.stderr[-800:]}")
 
             csv_files = sorted(tmp_dir.glob("draws*.csv"))
-            draws, lp, divergences = _parse_cmdstan_csv(csv_files, param_names=param_names)
+            draws, lp, divergences, total_leapfrog_evals = _parse_cmdstan_csv(
+                csv_files,
+                param_names=param_names,
+                warmup_rows_per_file=int(warmup),
+                expected_chains=int(chains),
+                expected_samples_per_file=int(samples),
+            )
             total_s = time.perf_counter() - t_parent_0
             wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
 
@@ -283,6 +356,7 @@ def run_cmdstan_baseline(
                 draws=draws,
                 log_weights=None,
                 lp=lp,
+                oracle_counts={"log_density_gradient": total_leapfrog_evals},
             )
             metrics = CmdStanRunMetrics(
                 case_id=case_id,
@@ -293,6 +367,7 @@ def run_cmdstan_baseline(
                 n_draws=int(draws.shape[0]),
                 divergences=divergences,
                 protocol=protocol,
+                total_evals=total_leapfrog_evals,
             )
             return sub, metrics
     except subprocess.TimeoutExpired:

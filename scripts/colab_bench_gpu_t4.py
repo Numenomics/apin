@@ -172,7 +172,7 @@ def _run_blackjax_nuts_t4(
     target: Any,
     seed: int,
     n_chains: int = 4,
-    n_warmup: int = 250,
+    n_warmup: int = 400,
     n_samples: int = 400,
     *,
     measure_warm: bool = False,
@@ -182,8 +182,7 @@ def _run_blackjax_nuts_t4(
 
     key = jax.random.PRNGKey(seed)
     k_init, k_warm, k_samp = jax.random.split(key, 3)
-    init_scale = 2.0 if isinstance(target, GPUHighDBimodalTarget) else 0.1
-    init_positions = init_scale * jax.random.normal(k_init, (n_chains, dim), dtype=jnp.float32)
+    init_positions = jax.random.uniform(k_init, (n_chains, dim), minval=-2.0, maxval=2.0, dtype=jnp.float32)
 
     def run_one_chain(init_pos, kw, ks):
         warmup = blackjax.window_adaptation(blackjax.nuts, lp_fn, max_num_doublings=6)
@@ -1368,7 +1367,6 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         quad = jnp.sum(z * z, axis=1) + jnp.sum((lam_b - 1.0) * az * az, axis=1)
         return -0.5 * quad + hc_arr[chart_b]
 
-    @jax.jit
     def step_window(
         th_w,
         lp_w,
@@ -1561,8 +1559,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             (th_w[cold_idx], g_w[cold_idx], ch_w[cold_idx], acc_cold_n, mov_cold_n, h_cold),
         )
 
-    parity_j = (jnp.asarray(0, dtype=jnp.int32), jnp.asarray(1, dtype=jnp.int32))
-
+    @jax.jit
     def run_chunk(
         theta_in,
         lp_in,
@@ -1571,7 +1568,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         key_in,
         h_in,
         eta_h_j,
-        parity0_int: int,
+        parity0_j,
         mu_j,
         s_j,
         U_j,
@@ -1580,13 +1577,13 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         r_j,
         log1mr_j,
     ):
-        state = (theta_in, lp_in, g_in, chart_in, key_in, h_in)
-        ths, gs, chs, accs, movs, hcs = [], [], [], [], [], []
-        for w_off in range(K_CHUNK):
-            state, out_w = step_window(
-                *state,
+        init_state = (theta_in, lp_in, g_in, chart_in, key_in, h_in)
+
+        def _chunk_scan_step(state_c, w_off):
+            return step_window(
+                *state_c,
                 eta_h_j,
-                parity_j[(parity0_int + w_off) & 1],
+                (parity0_j + w_off) & 1,
                 mu_j,
                 s_j,
                 U_j,
@@ -1595,13 +1592,8 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
                 r_j,
                 log1mr_j,
             )
-            ths.append(out_w[0])
-            gs.append(out_w[1])
-            chs.append(out_w[2])
-            accs.append(out_w[3])
-            movs.append(out_w[4])
-            hcs.append(out_w[5])
-        return state, (ths, gs, chs, accs, movs, hcs)
+
+        return jax.lax.scan(_chunk_scan_step, init_state, jnp.arange(K_CHUNK, dtype=jnp.int32))
 
     # ---------------- Initialization on z0 ~ N(0, I_D) ----------------
     chart_np = rng.choice(n_ch, size=C, p=r_all[:n_ch]).astype(np.int32)
@@ -1649,7 +1641,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             key,
             h_j,
             jnp.asarray(eta_val, dtype=jnp.float64),
-            parity_ctr & 1,
+            jnp.asarray(parity_ctr & 1, dtype=jnp.int32),
             mu_j,
             s_j,
             U_j,
@@ -1658,15 +1650,15 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             r_j,
             log1mr_j,
         )
-        th_c[-1].block_until_ready()
+        th_c.block_until_ready()
         _chunk_times.append(round(_time.perf_counter() - _tc0, 4))
         total_chunk_calls += 1
         parity_ctr += K_CHUNK
         if c_idx >= _NUME_W1_CHUNKS // 2:
             th_h, g_h, ch_h = jax.device_get((th_c, g_c, ch_c))
-            w1_th_list.append(np.stack(th_h, axis=0).astype(np.float64).reshape(-1, D))
-            w1_g_list.append(np.stack(g_h, axis=0).astype(np.float64).reshape(-1, D))
-            w1_ch_list.append(np.stack(ch_h, axis=0).astype(np.int32).reshape(-1))
+            w1_th_list.append(np.asarray(th_h, dtype=np.float64).reshape(-1, D))
+            w1_g_list.append(np.asarray(g_h, dtype=np.float64).reshape(-1, D))
+            w1_ch_list.append(np.asarray(ch_h, dtype=np.int32).reshape(-1))
 
     # ---------------- Typical-Set Metric & Score-Fisher DPLR Polish ----------------
     Theta_w = np.concatenate(w1_th_list, axis=0)
@@ -1734,7 +1726,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             key,
             h_j,
             jnp.asarray(eta_val, dtype=jnp.float64),
-            parity_ctr & 1,
+            jnp.asarray(parity_ctr & 1, dtype=jnp.int32),
             mu_j,
             s_j,
             U_j,
@@ -1743,7 +1735,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             r_j,
             log1mr_j,
         )
-        th_c[-1].block_until_ready()
+        th_c.block_until_ready()
         dt_c = _time.perf_counter() - _tc0
         _w2_times.append(dt_c)
         _chunk_times.append(round(dt_c, 4))
@@ -1777,7 +1769,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             key,
             h_frozen_j,
             eta_zero_j,
-            parity_ctr & 1,
+            jnp.asarray(parity_ctr & 1, dtype=jnp.int32),
             mu_j,
             s_j,
             U_j,
@@ -1787,7 +1779,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             log1mr_j,
         )
         th_h, acc_h, mov_h = jax.device_get((th_c, acc_c, mov_c))
-        rec_chunks.append(np.stack(th_h, axis=0).astype(np.float64))  # (K_CHUNK, n_cold, D)
+        rec_chunks.append(np.asarray(th_h, dtype=np.float64))  # (K_CHUNK, n_cold, D)
         acc_total += float(np.sum(acc_h))
         mov_total += float(np.sum(mov_h))
         total_chunk_calls += 1

@@ -53,38 +53,76 @@ def run_numpyro_nuts(
     num_samples: int = 500,
     num_chains: int = 1,
     seed: int = 1,
+    cpu_cores_pinned: int = 1,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad`, then run NumPyro NUTS with `potential = -logp`."""
     jax = import_optional("jax")
+    jax.config.update("jax_enable_x64", True)
     numpyro = import_optional("numpyro")
     infer = import_optional("numpyro.infer")
-    jax.config.update("jax_enable_x64", True)
+    hw_profile = "cpu-1" if int(cpu_cores_pinned) <= 1 else "cpu-N"
     protocol = BaselineProtocolMetadata(
         adapter="numpyro",
         access_contract="whitebox",
         timing_policy="cold",
         package_version=str(getattr(numpyro, "__version__", "unknown")),
         git_sha=None,
-        cpu_cores_pinned=1,
-        hardware_profile="cpu-1",
+        cpu_cores_pinned=int(cpu_cores_pinned),
+        hardware_profile=hw_profile,
         extra=(("jax", str(getattr(jax, "__version__", "unknown"))),),
     )
     parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), parity_points(dim, seed=seed))
     jit_s = compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
+    warm_evals = 0
     try:
+        n_chains = int(num_chains)
+        chain_method = "vectorized" if n_chains > 1 else "sequential"
         kernel = infer.NUTS(potential_fn=lambda z: -logp(z))
-        mcmc = infer.MCMC(kernel, num_warmup=int(num_warmup), num_samples=int(num_samples), num_chains=int(num_chains), progress_bar=False, chain_method="sequential")
-        init = np.zeros((int(num_chains), dim)) if num_chains > 1 else np.zeros(dim)
-        mcmc.run(jax.random.PRNGKey(int(seed)), init_params=init)
-        x = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64).reshape(int(num_chains), -1, dim)
+        mcmc = infer.MCMC(
+            kernel,
+            num_warmup=int(num_warmup),
+            num_samples=int(num_samples),
+            num_chains=n_chains,
+            progress_bar=False,
+            chain_method=chain_method,
+        )
+        rng = np.random.default_rng(int(seed))
+        init = rng.uniform(-2.0, 2.0, size=(n_chains, dim)) if n_chains > 1 else rng.uniform(-2.0, 2.0, size=(dim,))
+        k_warm, k_samp = jax.random.split(jax.random.PRNGKey(int(seed)), 2)
+        mcmc.warmup(k_warm, init_params=init, collect_warmup=True, extra_fields=("num_steps",))
+        warm_fields = mcmc.get_extra_fields() or {}
+        warm_evals = int(np.sum(np.asarray(warm_fields.get("num_steps", 0))))
+        mcmc.run(k_samp, extra_fields=("num_steps",))
+        samp_fields = mcmc.get_extra_fields() or {}
+        samp_evals = int(np.sum(np.asarray(samp_fields.get("num_steps", 0))))
+        x = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64).reshape(n_chains, -1, dim)
         sampling_s = time.perf_counter() - t0
         timing = LaneTiming(jit_s, sampling_s)
-        sub = RunSubmission(case_id, method_id, int(run_id), timing.total_s, "ok", draws=x.reshape(-1, dim), chains=x)
+        sub = RunSubmission(
+            case_id,
+            method_id,
+            int(run_id),
+            timing.total_s,
+            "ok",
+            draws=x.reshape(-1, dim),
+            oracle_counts={"log_density_gradient": warm_evals + samp_evals + n_chains},
+            chains=x,
+        )
         return JaxPeerRun(sub, x, parity, timing, protocol)
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
-        sub = RunSubmission(case_id, method_id, int(run_id), timing.total_s, "crash", error=f"{type(exc).__name__}: {exc}")
+        status = "timeout" if isinstance(exc, TimeoutError) else "crash"
+        counts = {"log_density_gradient": warm_evals + n_chains} if warm_evals > 0 else {}
+        sub = RunSubmission(
+            case_id,
+            method_id,
+            int(run_id),
+            timing.total_s,
+            status,
+            oracle_counts=counts,
+            error=f"{type(exc).__name__}: {exc}",
+        )
         return JaxPeerRun(sub, None, parity, timing, protocol)
 
 
