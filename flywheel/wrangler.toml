@@ -1,6 +1,7 @@
 name = "apin-flywheel"
 main = "src/index.ts"
 compatibility_date = "2025-04-01"
+routes = [{ pattern = "apin.numenomics.com", custom_domain = true }]
 
 [vars]
 FLYWHEEL_REGISTRATIONS_PER_IP_PER_DAY = "5"

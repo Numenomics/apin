@@ -22,7 +22,7 @@ from typing import Any
 ENV_URL = "APIN_FLYWHEEL_URL"
 ENV_TOKEN = "APIN_FLYWHEEL_TOKEN"
 ENV_TOKEN_FILE = "APIN_FLYWHEEL_TOKEN_FILE"
-DEFAULT_PUBLIC_URL = "https://apin-flywheel.m0hawk.workers.dev"
+DEFAULT_PUBLIC_URL = "https://apin.numenomics.com"
 #: The Worker refuses sources above this size.
 MAX_SOURCE_BYTES = 256 * 1024
 PARENT_RELATIONS = ("incumbent", "combines", "fork")

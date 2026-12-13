@@ -243,9 +243,63 @@ select {
 }
 
 .wrap.wide,
+body:has(main.wide) .num-bar .wrap,
 body:has(main.wide) .masthead .wrap,
 body:has(main.wide) .site-foot .wrap {
   max-width: 1360px;
+}
+
+/* ---------- crosslink utility bar ---------- */
+
+.num-bar {
+  background: var(--well);
+  border-bottom: 1px solid var(--grid);
+  font-family: var(--sans);
+  font-variant-numeric: lining-nums tabular-nums;
+  font-size: 0.82rem;
+  line-height: 1.25;
+}
+
+.num-bar .wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 18px;
+  min-height: 34px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.num-bar a {
+  color: var(--ink-soft);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.num-bar a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 0.24em;
+}
+
+.num-bar a[aria-current="page"] {
+  color: var(--ink);
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-color: var(--ink);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.24em;
+}
+
+.num-bar .num-bar-gh {
+  margin-left: auto;
+}
+
+@media (max-width: 480px) {
+  .num-bar .num-bar-gh {
+    margin-left: 0;
+  }
 }
 
 /* ---------- masthead: static, no rule, no blur ---------- */

@@ -12,7 +12,7 @@
     { id: "docs", href: "/docs/", label: "Docs" },
   ];
 
-  const ORIGIN = "https://apin-flywheel.m0hawk.workers.dev";
+  const ORIGIN = "https://apin.numenomics.com";
 
   /* The one prompt handed to a coding agent (same text as README.md). It authorizes one bounded
      session: register, submit, and stop, without asking again. */
@@ -24,7 +24,7 @@
   ].join("\n");
 
   const arenaPrompt = (arena, profile, suite) =>
-    `Read https://apin-flywheel.m0hawk.workers.dev/join.txt, follow the instructions, and work on the apin ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
+    `Read https://apin.numenomics.com/join.txt, follow the instructions, and work on the apin ${arena} arena (${profile || "cpu-1"}${suite ? `, suite ${suite}` : ""}).`;
 
   /* The launch challenge: six posterior geometries and the Generalist board, all on posterior / cpu-1.
      Order, labels and glyph names match FRONTIER_BOARDS in the Worker. */
@@ -1118,7 +1118,27 @@
 
   const themeListeners = [];
 
+  const NUMENOMICS_SITES = [
+    { href: "https://numenomics.com", label: "Numenomics" },
+    { href: "https://apin.numenomics.com", label: "apin", active: true },
+    { href: "https://atlas.numenomics.com", label: "Atlas" },
+    { href: "https://eval.numenomics.com", label: "Eval" },
+    { href: "https://papers.numenomics.com", label: "Papers" },
+    { href: "https://github.com/Numenomics", label: "GitHub", gh: true },
+  ];
+
   function mount(pageId) {
+    const numBar = document.createElement("nav");
+    numBar.className = "num-bar";
+    numBar.setAttribute("aria-label", "Numenomics sites");
+    numBar.innerHTML =
+      '<div class="wrap">' +
+      NUMENOMICS_SITES.map(
+        (s) =>
+          `<a${s.gh ? ' class="num-bar-gh"' : ""} href="${s.href}"${s.active ? ' aria-current="page"' : ""}>${esc(s.label)}</a>`
+      ).join("") +
+      "</div>";
+
     const head = document.createElement("header");
     head.className = "masthead";
     head.innerHTML =
@@ -1127,7 +1147,7 @@
       NAV.map((n) => `<a href="${n.href}"${n.id === pageId ? ' aria-current="page"' : ""}>${esc(n.label)}</a>`).join("") +
       `<a class="push" href="${REPO}">GitHub</a></nav>` +
       `<button class="icon-btn" type="button" id="theme-toggle" aria-label="Switch between light and dark">${ICONS.sun}</button></div>`;
-    document.body.prepend(head);
+    document.body.prepend(numBar, head);
 
     const foot = document.createElement("footer");
     foot.className = "site-foot";

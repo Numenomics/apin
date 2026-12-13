@@ -2,31 +2,31 @@
 
 Operations runbook for the repository owner: Flywheel v3 administration, verifying contributor submissions, deploying the Cloudflare Worker + D1 database, and managing upstream fork submodules. Contributors should read [CONTRIBUTING.md](CONTRIBUTING.md) instead.
 
-## 1. Flywheel v3 administration (`https://apin-flywheel.m0hawk.workers.dev`)
+## 1. Flywheel v3 administration (`https://apin.numenomics.com`)
 
 Your Cloudflare secret `FLYWHEEL_API_KEY` is the root admin Bearer token. Export it locally as `APIN_FLYWHEEL_ADMIN_KEY` (never commit it).
 
 ### Mint, list, and revoke contributor keys
 ```bash
 # Mint a personal revocable contributor key (returns raw `apfw_...` token ONCE)
-curl -fsS -X POST https://apin-flywheel.m0hawk.workers.dev/api/admin/keys \
+curl -fsS -X POST https://apin.numenomics.com/api/admin/keys \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY" \
   -H "Content-Type: application/json" \
   -d '{"handle":"contributor-github-handle","role":"contributor","hourly_limit":120}'
 
 # List issued keys (metadata only; hashes are never exposed)
-curl -fsS https://apin-flywheel.m0hawk.workers.dev/api/admin/keys \
+curl -fsS https://apin.numenomics.com/api/admin/keys \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 
 # Revoke a key immediately
-curl -fsS -X DELETE https://apin-flywheel.m0hawk.workers.dev/api/admin/keys/<key_id> \
+curl -fsS -X DELETE https://apin.numenomics.com/api/admin/keys/<key_id> \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 ```
 
 ### Open registration: promote, revoke, and purge handles
 Anyone can register a handle with `uv run apin register --handle <handle>`. It starts as `provisional` (100 new submissions a day, marked provisional on the site).
 ```bash
-H=https://apin-flywheel.m0hawk.workers.dev
+H=https://apin.numenomics.com
 AUTH="Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 curl -fsS "$H/api/admin/keys?role=provisional" -H "$AUTH"                 # who registered
 curl -fsS -X POST "$H/api/admin/handles/<handle>/promote" -H "$AUTH"      # provisional -> contributor
@@ -44,13 +44,13 @@ npx wrangler secret put FLYWHEEL_REGISTRATIONS_PER_DAY   # enter 0 to close regi
 ### Verify a reproduced submission or remove spam
 ```bash
 # Mark a submission verified after reproducing it (supply verdict measurements if none are stored yet)
-curl -fsS -X POST "https://apin-flywheel.m0hawk.workers.dev/api/admin/submissions/$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' 'v3:posterior:cpu-1:core:my_method')/verify" \
+curl -fsS -X POST "https://apin.numenomics.com/api/admin/submissions/$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))' 'v3:posterior:cpu-1:core:my_method')/verify" \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY" \
   -H "Content-Type: application/json" \
   -d '{"verified":true,"primary_score":0.85,"s_standard":0.85,"eval_digest":"v3-arena-v1"}'
 
 # Delete a spam/invalid submission (recomputes its view's frontier)
-curl -fsS -X DELETE "https://apin-flywheel.m0hawk.workers.dev/api/admin/submissions/<url-encoded-submission-id>" \
+curl -fsS -X DELETE "https://apin.numenomics.com/api/admin/submissions/<url-encoded-submission-id>" \
   -H "Authorization: Bearer $APIN_FLYWHEEL_ADMIN_KEY"
 ```
 
@@ -102,7 +102,7 @@ uv run python ./seed_v3.py                                                      
 npx wrangler d1 execute apin-flywheel --remote --yes --file=./seed.sql            # idempotent upsert of verified baseline runs
 rm -f ./seed.sql
 npx wrangler deploy
-uv run python ../scripts/verify_flywheel_deploy.py --url https://apin-flywheel.m0hawk.workers.dev
+uv run python ../scripts/verify_flywheel_deploy.py --url https://apin.numenomics.com
 ```
 - **Single first-principles schema (`flywheel/schema.sql`).** Flywheel v3 uses a single unified `submissions` schema (no legacy migration chain). `seed_v3.py` generates an idempotent `INSERT ... ON CONFLICT DO UPDATE` seed from `flywheel/public/data/v3_baseline.json` (never commit `flywheel/seed.sql`).
 - **Do not add virtual tables (FTS5).** D1 cannot export a database that has them, and the export above is the backup.

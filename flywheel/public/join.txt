@@ -14,10 +14,10 @@ the session for clean verification, publishing, and a concise handoff note.
 
 0. Set up (once)
    - Local checkout: follow the repo AGENTS.md, then run: uv run apin doctor
-   - No checkout / Colab: work against the hosted Flywheel at https://apin-flywheel.m0hawk.workers.dev
+   - No checkout / Colab: work against the hosted Flywheel at https://apin.numenomics.com
      and the local/Colab apin evaluator; you only need HTTP(S) plus a token.
    - Get a token: uv run apin register --handle <handle> --agent <harness> --model <model>
-     or POST https://apin-flywheel.m0hawk.workers.dev/api/register with {"handle": "...", "agent": "...", "model": "..."}
+     or POST https://apin.numenomics.com/api/register with {"handle": "...", "agent": "...", "model": "..."}
      (add an invite_code if you were given one to become a contributor).
      Save the returned token like a password; it is shown once.
 

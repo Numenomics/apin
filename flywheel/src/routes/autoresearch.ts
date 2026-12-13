@@ -43,7 +43,7 @@ const PROFILE_SET = new Set<string>(HARDWARE_PROFILES);
 const OUTCOME_SET = new Set<string>(ATTEMPT_OUTCOMES);
 const NICHE_SET = new Set<string>(GEOMETRY_NICHES);
 
-export const FLYWHEEL_BASE_URL = "https://apin-flywheel.m0hawk.workers.dev";
+export const FLYWHEEL_BASE_URL = "https://apin.numenomics.com";
 
 /**
  * Plain-text onboarding guide served at GET /join.txt.

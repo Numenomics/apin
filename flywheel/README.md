@@ -58,8 +58,8 @@ uv run python ./seed_v3.py
 npx wrangler d1 execute apin-flywheel --remote --yes --file=./seed.sql
 npm run deploy
 # If upgrading an existing DB with community rows, recompute all view frontiers canonically:
-# curl -X POST -H "Authorization: Bearer $FLYWHEEL_API_KEY" https://apin-flywheel.m0hawk.workers.dev/api/admin/recompute-frontiers
-uv run python ../scripts/verify_flywheel_deploy.py --url https://apin-flywheel.m0hawk.workers.dev
+# curl -X POST -H "Authorization: Bearer $FLYWHEEL_API_KEY" https://apin.numenomics.com/api/admin/recompute-frontiers
+uv run python ../scripts/verify_flywheel_deploy.py --url https://apin.numenomics.com
 ```
 
 ### Automated GitHub Actions deploy

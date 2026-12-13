@@ -14,7 +14,7 @@ Verifies that a live Flywheel v3 deployment is healthy and uncorrupted:
 
 Usage:
     uv run python scripts/verify_flywheel_deploy.py
-    uv run python scripts/verify_flywheel_deploy.py --url https://apin-flywheel.m0hawk.workers.dev
+    uv run python scripts/verify_flywheel_deploy.py --url https://apin.numenomics.com
 """
 
 from __future__ import annotations
@@ -110,7 +110,7 @@ def check_deployment(base_url: str, *, fetcher=_fetch_text) -> tuple[bool, list[
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--url", default="https://apin-flywheel.m0hawk.workers.dev")
+    ap.add_argument("--url", default="https://apin.numenomics.com")
     a = ap.parse_args(argv)
     ok, problems = check_deployment(a.url)
     if ok:
