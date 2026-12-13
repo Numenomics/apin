@@ -45,7 +45,7 @@ pyarrow==26.0.1
 pygments==2.21.0
 pymc==5.28.5
 pyparsing==3.3.3
-pytensor==2.38.2
+pytensor==3.4.1
 python-dateutil==4.0.0
 pyyaml==6.0.4
 rich==15.0.0
