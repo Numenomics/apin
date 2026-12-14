@@ -13,7 +13,9 @@ from scipy.special import expit
 from ._pfn_laws import AnalyticLaw, elliptical_logpdf, frozen
 from .split_registry import load_split_registry
 
-TARGETS = tuple(e.target_id for e in load_split_registry().entries if e.source == "apin_eval/pfn_ppd.py")
+TARGETS = tuple(
+    e.target_id for e in load_split_registry().entries if e.source == "apin_eval/pfn_ppd.py"
+)
 DEV = tuple(t for t in TARGETS if load_split_registry().split_of(t) == "dev")
 
 
@@ -70,6 +72,8 @@ class PredictInput:
     query_lags: np.ndarray | None = None
     policy_lags: np.ndarray | None = None
     latent: bool = False
+    auto_discover: bool = False
+    raw_columns: tuple[int, ...] | None = None  # subset before adding engineered features
 
     def __post_init__(self):
         for key in (
@@ -93,10 +97,19 @@ class PredictInput:
             not self.bank
             or not self.m
             or len(set(self.event_ids)) != self.m
+            or any(
+                v is not None and (v.ndim != 3 or len(v) != count)
+                for v, count in (
+                    (self.lags, self.n),
+                    (self.query_lags, self.m),
+                    (self.policy_lags, self.m),
+                )
+            )
             or any(d.x.shape[0] != self.n or d.q.shape[0] != self.m for d in self.bank)
             or any(x.shape != (self.n,) for x in (self.y, self.w, self.groups, self.times))
             or any(
-                x.shape != (self.m,) for x in (self.wq, self.query_groups, self.query_times, self.event_ids)
+                x.shape != (self.m,)
+                for x in (self.wq, self.query_groups, self.query_times, self.event_ids)
             )
             or np.any(self.w <= 0)
             or np.any(self.wq <= 0)
@@ -122,7 +135,8 @@ class PredictInput:
         i = np.arange(self.n) if context is None else np.asarray(context, dtype=int)
         j = np.arange(self.m) if queries is None else np.asarray(queries, dtype=int)
         bank = tuple(
-            replace(d, x=d.x[i], q=d.q[j], delta=None if d.delta is None else d.delta[j]) for d in self.bank
+            replace(d, x=d.x[i], q=d.q[j], delta=None if d.delta is None else d.delta[j])
+            for d in self.bank
         )
         return replace(
             self,
@@ -142,7 +156,11 @@ class PredictInput:
 
     def canonical(self):
         # Reordering storage must leave every solve, including the gate, unchanged.
-        order = np.lexsort((self.y, self.w, *self.bank[0].x.T, self.groups, self.times))
+        # A tie in the first design must not leave the order of other visible rows arbitrary.
+        ties = [column for d in self.bank[1:] for column in d.x.T]
+        if self.lags is not None and self.n:
+            ties.extend(self.lags.reshape(self.n, -1).T)
+        order = np.lexsort((*ties, self.y, self.w, *self.bank[0].x.T, self.groups, self.times))
         return self.take(context=order)
 
     def contrast(self):
@@ -164,7 +182,7 @@ class HiddenTruth:
     def decision(self):
         if self.observed is not None:
             return -np.ones(len(self.outcomes)), float(self.observed.sum())
-        if self.latent:
+        if self.latent and (self.spend is not None or self.difference is not None):
             if self.spend is None or not self.spend > 0:
                 raise ValueError("invalid ROAS denominator")
             return np.ones(len(self.outcomes)) / self.spend, 0.0
@@ -198,7 +216,9 @@ def media_features(t, windows, decay, half, slope=1.0):
 
 def _media(t, n, rng, grid):
     dates = np.arange(-8, len(t))
-    x = np.exp(0.3 * np.sin(2 * np.pi * dates[:, None] / 52) + 0.4 * rng.normal(size=(len(dates), 2)))
+    x = np.exp(
+        0.3 * np.sin(2 * np.pi * dates[:, None] / 52) + 0.4 * rng.normal(size=(len(dates), 2))
+    )
     policy = x.copy()
     policy[n + 8 : n + 12, 0] *= 1.2
     windows = np.lib.stride_tricks.sliding_window_view(x, 9, axis=0)[:, :, ::-1]
@@ -253,13 +273,17 @@ def _layout(family, rng, options):
         f = np.column_stack((np.ones(n + m), x))
         sd = options.get("known_noise_sd")
         bank = [Design(f[:n], f[n:], np.zeros(p + 1), np.ones(p + 1), noise=sd)]
+        extra.update(raw_columns=tuple(range(1, p + 1)))
     elif family == "pfn_bma_v1":
+        extra.update(raw_columns=(1,))
         m = 4
         x = np.r_[rng.uniform(-0.2, 0.2, n), -2.0, -1.5, 1.5, 2.0]
         bank = []
         for sign in (-1, 1):
             f = np.column_stack((np.ones(n + m), x, sign * x * x))
-            bank.append(Design(f[:n], f[n:], [0, 0, 1], [1, 1, 25], 3, 0.5, weight=0.5, warp=(sign,)))
+            bank.append(
+                Design(f[:n], f[n:], [0, 0, 1], [1, 1, 25], 3, 0.5, weight=0.5, warp=(sign,))
+            )
     elif family == "pfn_gp_v1":
         n = options.get("n", 32)
         kind = options.get("kernel", "rbf")
@@ -274,7 +298,9 @@ def _layout(family, rng, options):
         chol = np.linalg.cholesky(kernel(knots, knots, kind, length))
         f = np.linalg.solve(chol, kernel(knots, sites, kind, length)).T
         bank = [Design(f[:n], f[n:], np.zeros(8), np.full(8, 0.01), noise=0.1)]
-        extra.update(times=sites[:n], query_times=sites[n:], model="gp", kernel=kind, length_scale=length)
+        extra.update(
+            times=sites[:n], query_times=sites[n:], model="gp", kernel=kind, length_scale=length
+        )
     elif family in ("pfn_pool_v1", "pfn_glmm_v1"):
         g = options.get("groups", 6)
         if g < 3:
@@ -309,12 +335,17 @@ def _layout(family, rng, options):
         its = family == "pfn_its_v1"
         sd = 0.4 if its else 0.3
         f = (
-            np.column_stack((np.ones(n + m), t / n, np.sin(np.pi * t / 6), np.cos(np.pi * t / 6), z))
+            np.column_stack(
+                (np.ones(n + m), t / n, np.sin(np.pi * t / 6), np.cos(np.pi * t / 6), z)
+            )
             if its
             else np.column_stack((np.ones(n + m), z))
         )
         bank = [Design(f[:n], f[n:], np.zeros(f.shape[1]), np.full(f.shape[1], sd**2), noise=sd)]
-        extra.update(model="linear" if its else "simplex_ar")
+        extra.update(
+            model="linear" if its else "simplex_ar",
+            raw_columns=(1, 4, 5, 6, 7) if its else (1, 2, 3, 4),
+        )
     elif family == "pfn_robust_v1":
         x = rng.uniform(-2, 2, n + m)
         if m > 1:
@@ -324,7 +355,7 @@ def _layout(family, rng, options):
         nu = options.get("nu", 3.0)
         if nu not in (1.5, 2.2, 3.0, 5.0):
             raise ValueError("undeclared Student tail power")
-        extra.update(model="student", nu=nu)
+        extra.update(model="student", nu=nu, raw_columns=(1,))
     else:
         raise KeyError(family)
     w = np.ones(n + m)
@@ -338,7 +369,9 @@ def _layout(family, rng, options):
         "times": np.arange(n),
         "query_times": np.arange(n, n + m),
     }
-    return PredictInput(tuple(bank), np.zeros(n), w[:n], w[n:], event_ids=np.arange(m), **(fields | extra))
+    return PredictInput(
+        tuple(bank), np.zeros(n), w[:n], w[n:], event_ids=np.arange(m), **(fields | extra)
+    )
 
 
 def simulate(r, latent_rng, noise_rng):
@@ -397,7 +430,9 @@ def generate_task(family, rng, protocol=None):
     if family in ("pfn_its_v1", "pfn_synth_v1"):
         effect = 0.0 if options.get("placebo") else 0.5 + 0.02 * np.arange(1, r.m + 1)
         observed = frozen(y + effect)
-    hidden = HiddenTruth(family, y, observed, None if difference is None else frozen(difference), r.spend)
+    hidden = HiddenTruth(
+        family, y, observed, None if difference is None else frozen(difference), r.spend
+    )
     r = replace(r, y=values[: r.n])
     return (r.contrast(), hidden.contrast()) if options.get("contrast") else (r, hidden)
 
