@@ -489,6 +489,96 @@
    "reference_grade": "B",
    "grade_note": "verified split-half reference pool in B_8-invariant 40D predictive space",
    "bench": "public"
+  },
+  {
+   "target_id": "pfn_nig_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_nig_bank_v1",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "NIG joint Student",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_bma_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_nig_bank_v1",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "finite evidence mixture",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_pool_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_grouped_v1",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "Gaussian random effects, fixed scales",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_glmm_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_grouped_v1",
+   "split": "dev",
+   "reference_grade": "C",
+   "grade_note": "logistic, reference pending",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_mmm_grid_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_media_v1",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "finite Gaussian design bank",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_mmm_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_media_v1",
+   "split": "dev",
+   "reference_grade": "C",
+   "grade_note": "positive nonlinear media, reference pending",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_robust_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_robust_v1",
+   "split": "dev",
+   "reference_grade": "C",
+   "grade_note": "heteroscedastic Student, reference pending",
+   "bench": "public"
+  },
+  {
+   "target_id": "pfn_gp_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_gp_v1",
+   "split": "val",
+   "reference_grade": "A",
+   "grade_note": "fixed kernel Gaussian",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "pfn_its_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_impact_v1",
+   "split": "holdout",
+   "reference_grade": "A",
+   "grade_note": "Gaussian conditional trajectory",
+   "bench": "held-out"
+  },
+  {
+   "target_id": "pfn_synth_v1",
+   "source": "apin_eval/pfn_ppd.py",
+   "family_key": "pfn_impact_v1",
+   "split": "holdout",
+   "reference_grade": "C",
+   "grade_note": "simplex donors and AR errors, reference pending",
+   "bench": "held-out"
   }
  ]
 }
