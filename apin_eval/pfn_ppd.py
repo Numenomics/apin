@@ -5,8 +5,22 @@ Example (small pilot)::
     run_repeated(PfnReference, ("pfn_nig_v1",), WorkloadSpec.repeated(10),
                  Budgets(train_tasks=32), seed=42)
 
+For one paired pass over the prospective raw tables, use::
+
+    reports, _ = benchmark(
+        (NumenomicsPFNAuto, EpICLRegressorAdapter, PriorLabsTabPFNV2Native,
+         PriorLabsTabPFNBalanced, NGBoostNormal),
+        BLIND_TARGETS, Budgets(timeout=180), seed=42, workloads=(4,),
+    )
+
+These reports provide realized losses and calibration only. The blind cases
+have no registered reference, open score or reference-qualified frontier.
+EpICLCopulaAdapter uses TabPFN v2 quantiles with EpICL dependence. For the
+worker, NumenomicsPFN prefers its continuous law when present and
+NumenomicsPFNDyadic scores the finite table with its declared cell shapes.
+
 Only visible fixed-design requests cross the solver boundary. Scores operate on
-referee-owned arrays. A draw table never supplies a continuous density. The
+referee-owned laws. A draw table never supplies a continuous density. The
 optional standalone sampler is identified as NumPyHMC throughout.
 """
 
@@ -21,6 +35,17 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from . import open_ended
+from ._pfn_blind import BLIND_TARGETS, as_blind_tabular, generate_blind_task
+from ._pfn_external import (
+    EXTERNAL_METHODS,
+    EpICLCopulaAdapter,
+    EpICLLaw,
+    EpICLRegressorAdapter,
+    NativeHalfNormalBarLaw,
+    NGBoostNormal,
+    PriorLabsTabPFNBalanced,
+    PriorLabsTabPFNV2Native,
+)
 from ._pfn_laws import (
     BERNOULLI,
     TV_INVALID,
@@ -69,6 +94,8 @@ from ._pfn_tasks import (
 )
 from ._pfn_worker import (
     NumenomicsPFN,
+    NumenomicsPFNAuto,
+    NumenomicsPFNDyadic,
     WorkerUnavailable,
     decode_prediction,
     visible_request,
@@ -85,6 +112,7 @@ from .split_registry import assert_zero_leakage, load_split_registry
 
 __all__ = [
     "BERNOULLI",
+    "BLIND_TARGETS",
     "DEFAULT_K_GRID",
     "DEV",
     "LEVELS",
@@ -101,6 +129,9 @@ __all__ = [
     "Design",
     "DiagonalPFN",
     "EmpiricalBayes",
+    "EpICLCopulaAdapter",
+    "EpICLLaw",
+    "EpICLRegressorAdapter",
     "ExactBayesOracle",
     "FrozenArtifact",
     "Grid",
@@ -109,19 +140,26 @@ __all__ = [
     "Laplace",
     "M",
     "MarginalShuffleControl",
+    "NGBoostNormal",
+    "NativeHalfNormalBarLaw",
     "NumPyHMC",
     "NumenomicsPFN",
+    "NumenomicsPFNAuto",
+    "NumenomicsPFNDyadic",
     "ParticleLaw",
     "PfnReference",
     "PpdReport",
     "PpdRun",
     "PredictInput",
     "PredictiveLaw",
+    "PriorLabsTabPFNBalanced",
+    "PriorLabsTabPFNV2Native",
     "PriorOnlyNegativeControl",
     "WorkerUnavailable",
     "WorkloadSpec",
     "anchor",
     "artifact_digest",
+    "as_blind_tabular",
     "balanced_transport",
     "benchmark",
     "calibration_summary",
@@ -130,6 +168,7 @@ __all__ = [
     "context_key",
     "decode_prediction",
     "empirical_crps",
+    "generate_blind_task",
     "generate_task",
     "logit_loss",
     "mass_delta",
@@ -166,8 +205,12 @@ METHODS = (
     DiagonalPFN,
     BalancedCoupling,
     NumenomicsPFN,
+    NumenomicsPFNAuto,
+    NumenomicsPFNDyadic,
+    *EXTERNAL_METHODS,
     NumPyHMC,
 )
+_DECODED_LAWS = (ParticleLaw, JointPredictiveLaw, AnalyticLaw, NativeHalfNormalBarLaw, EpICLLaw)
 
 
 @dataclass(frozen=True)
@@ -202,19 +245,18 @@ DEFAULT_WORKLOAD = WorkloadSpec.repeated(10)
 
 def request_digest(request):
     """Bind the visible request, including the response order and prior."""
-    data = visible_request(request)
+    r = request.canonical()
+    data = visible_request(r)
     data.update(
-        model=request.model,
-        kernel=request.kernel,
-        length_scale=request.length_scale,
-        nu=request.nu,
-        spend=request.spend,
-        latent=request.latent,
+        model=r.model,
+        kernel=r.kernel,
+        length_scale=r.length_scale,
+        nu=r.nu,
+        spend=r.spend,
+        latent=r.latent,
+        raw_columns=r.raw_columns,
+        deltas=[None if d.delta is None else d.delta.tolist() for d in r.bank],
     )
-    for key in ("lags", "query_lags", "policy_lags"):
-        value = getattr(request, key)
-        if value is not None:
-            data[key] = value.tolist()
     encoded = json.dumps(data, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -338,13 +380,8 @@ def _product_draws(law, table, rng):
     s = len(table.draws)
     if isinstance(law, JointPredictiveLaw):
         return law.product().sample_joint(s, rng)
-    if isinstance(law, AnalyticLaw):
-        h = rng.choice(len(law.weights), (s, law.m), p=law.weights)
-        z = rng.normal(size=(s, law.m))
-        if math.isfinite(law.df):
-            z *= np.sqrt(law.df / rng.chisquare(law.df, (s, law.m)))
-        idx = np.arange(law.m)
-        return law.means[h, idx] + law.scales[h, idx] * z
+    if isinstance(law, (AnalyticLaw, NativeHalfNormalBarLaw, EpICLLaw)):
+        return law.sample_product(s, rng)
     return MarginalShuffleControl.predict(table, rng, s).draws
 
 
@@ -391,10 +428,12 @@ def score_run(
     table=None,
 ):
     """Realized losses are never clipped. Grade C does not receive reference credit."""
-    if type(law) not in (ParticleLaw, JointPredictiveLaw, AnalyticLaw):
+    if not any(type(law) is cls for cls in _DECODED_LAWS):
         raise TypeError("expected a referee-decoded law")
     if reference is not None and (
-        type(reference) is not AnalyticLaw or load_split_registry().get(truth.family).quarantined
+        type(reference) is not AnalyticLaw
+        or truth.family in BLIND_TARGETS
+        or load_split_registry().get(truth.family).quarantined
     ):
         raise ValueError("unavailable reference")
     y = truth.outcomes
@@ -526,7 +565,9 @@ class PpdReport:
         result = calibration_summary([s.pits[0] for s in runs])
         result["raw_trajectory_coverage"] = float(np.mean([s.trajectory_score <= 0 for s in runs]))
         if self.calibration_threshold is not None:
-            coverage = float(np.mean([s.trajectory_score <= self.calibration_threshold for s in runs]))
+            coverage = float(
+                np.mean([s.trajectory_score <= self.calibration_threshold for s in runs])
+            )
             key = (
                 "calibrated_trajectory_coverage"
                 if self.conformal_guaranteed
@@ -588,7 +629,10 @@ class PpdReport:
         fixed = self.cost(k)[0] - sum(a.seconds for a in self.attempts[:k])
         runs = []
         for attempt in self.attempts[:k]:
-            if load_split_registry().get(attempt.family).quarantined:
+            if (
+                attempt.family in BLIND_TARGETS
+                or load_split_registry().get(attempt.family).quarantined
+            ):
                 continue
             scores = attempt.scores
             runs.append(
@@ -629,7 +673,9 @@ def pareto_frontier(reports, k, loss="energy"):
         if None in losses:
             continue
         key = (report.suite, report.budgets.hardware_profile, report.artifact.provenance, k)
-        groups.setdefault(key, []).append((report.method_id, report.cost(k)[1], float(np.mean(losses))))
+        groups.setdefault(key, []).append(
+            (report.method_id, report.cost(k)[1], float(np.mean(losses)))
+        )
     return {
         key: [
             p
@@ -660,22 +706,24 @@ def paired_interval(first, second, loss="energy", *, rng, replicates=2000):
     return float(diff.mean()), tuple(np.quantile(means, [0.025, 0.975]))
 
 
-def _training_stream(budgets, rng):
+def _training_stream(budgets, rng, blind=False):
     for i, stream in enumerate(rng.spawn(budgets.train_tasks)):
         family = budgets.train_families[i % len(budgets.train_families)]
         request, truth = generate_task(family, stream)
-        if request.spend is not None and (i // len(budgets.train_families)) % 2:
+        if blind:
+            request = as_blind_tabular(request)
+        elif request.spend is not None and (i // len(budgets.train_families)) % 2:
             request, truth = request.contrast(), truth.contrast()
         yield request, truth.outcomes
 
 
-def _meter(method, budgets, rng):
+def _meter(method, budgets, rng, blind=False):
     start = time.perf_counter()
     tasks = 0
     payload = None
     if isinstance(method, (PfnReference, NumenomicsPFN)):
         batch = []
-        for example in _training_stream(budgets, rng):
+        for example in _training_stream(budgets, rng, blind):
             batch.append(example)
             tasks += 1
             if len(batch) == budgets.batch_size or tasks == budgets.train_tasks:
@@ -683,7 +731,12 @@ def _meter(method, budgets, rng):
                 batch.clear()
         payload = method.freeze()
     return FrozenArtifact(
-        method.method_id, SUITE_ID, "trained_under_meter", time.perf_counter() - start, tasks, payload
+        method.method_id,
+        SUITE_ID,
+        "trained_under_meter",
+        time.perf_counter() - start,
+        tasks,
+        payload,
     )
 
 
@@ -703,7 +756,7 @@ def artifact_digest(artifact):
 def _infer(solver, r, rng, budgets):
     start = time.perf_counter()
     law = solver.predict(r, rng, budgets.draws)
-    if type(law) not in (ParticleLaw, AnalyticLaw, JointPredictiveLaw) or law.m != r.m:
+    if not any(type(law) is cls for cls in _DECODED_LAWS) or law.m != r.m:
         raise ValueError("invalid predictive response")
     table = law if type(law) is ParticleLaw else ParticleLaw(law.sample_joint(budgets.draws, rng))
     if time.perf_counter() - start > budgets.timeout:
@@ -735,10 +788,11 @@ def run_repeated(
     calibration use separate dev streams. Transfer panels never supply labels
     to training. Registered controls cannot be replaced by a participant.
     """
-    if method not in METHODS:
+    if not any(method is cls for cls in METHODS):
         raise ValueError("expected a registered contender class, controls are verifier-owned")
     suite = (suite,) if isinstance(suite, str) else tuple(suite)
-    if not suite or not set(suite) <= set(TARGETS):
+    blind = set(suite) <= set(BLIND_TARGETS)
+    if not suite or (not blind and not set(suite) <= set(TARGETS)):
         raise ValueError("unknown predictive suite")
     reg = load_split_registry()
     assert_zero_leakage(reg)
@@ -746,7 +800,7 @@ def run_repeated(
     if supplied is not None and (
         supplied.method_id != method.method_id
         or supplied.family_id != SUITE_ID
-        or method not in (PfnReference, DiagonalPFN, NumenomicsPFN)
+        or not issubclass(method, (PfnReference, NumenomicsPFN))
     ):
         raise ValueError("wrong supplied artifact")
     if calibration_tasks < 0:
@@ -759,7 +813,7 @@ def run_repeated(
     setup = referee = 0.0
     try:
         try:
-            if method == NumenomicsPFN:
+            if issubclass(method, NumenomicsPFN):
                 solver = method(timeout=budgets.timeout, seed=int(init.integers(2**32)))
                 solver.__enter__()
             elif issubclass(method, PfnReference):
@@ -767,11 +821,14 @@ def run_repeated(
             else:
                 solver = method()
             setup = time.perf_counter() - start
-            if supplied is None:
-                artifact = _meter(solver, budgets, train)
+            if method in EXTERNAL_METHODS:
+                artifact = wrap_supplied_artifact(method.method_id, SUITE_ID, method.provenance())
+                setup = time.perf_counter() - start
+            elif supplied is None:
+                artifact = _meter(solver, budgets, train, blind)
             else:
                 artifact = wrap_supplied_artifact(method.method_id, SUITE_ID, supplied.payload)
-            if artifact.payload is not None:
+            if artifact.payload is not None and method not in EXTERNAL_METHODS:
                 load_start = time.perf_counter()
                 solver.load(artifact.payload)
                 setup += time.perf_counter() - load_start
@@ -787,6 +844,8 @@ def run_repeated(
                     data, predict = stream.spawn(2)
                     family = cal_families[i % len(cal_families)]
                     r, truth = generate_task(family, data)
+                    if blind:
+                        r = as_blind_tabular(r)
                     law, _ = _infer(solver, r, predict, budgets)
                     scores.append(trajectory_score(law, truth.outcomes, budgets.alpha))
                 threshold = conformal_threshold(scores, budgets.alpha)
@@ -801,7 +860,9 @@ def run_repeated(
             IndexError,
         ) as exc:
             setup = (
-                time.perf_counter() - start - (artifact.train_wall_seconds or 0.0 if artifact else 0.0)
+                time.perf_counter()
+                - start
+                - (artifact.train_wall_seconds or 0.0 if artifact else 0.0)
             )
             attempts = [
                 Attempt(f, i, _status(exc), 0.0, None, str(exc)) for i, f in enumerate(families)
@@ -809,7 +870,9 @@ def run_repeated(
         if not attempts:
             for i, (family, stream) in enumerate(zip(families, evaluation.spawn(workload.k))):
                 data, predict, scoring, prior, scenario = stream.spawn(5)
-                r, truth = generate_task(family, data)
+                r, truth = (
+                    generate_blind_task(family, data) if blind else generate_task(family, data)
+                )
                 t0 = time.perf_counter()
                 try:
                     law, table = _infer(solver, r, predict, budgets)
@@ -818,12 +881,16 @@ def run_repeated(
                         alt, paths = _infer(solver, contrast, scenario, budgets)
                     elapsed = time.perf_counter() - t0
                     scoring_start = time.perf_counter()
-                    scores = score_run(law, truth, oracle(family, r), scoring, budgets, table=table)
-                    control = PriorOnlyNegativeControl().predict(r, prior, budgets.draws)
-                    scores = replace(
-                        scores,
-                        prior_energy=_energy_score(control.draws, truth.outcomes, iid_sample=True),
-                    )
+                    reference = None if blind else oracle(family, r)
+                    scores = score_run(law, truth, reference, scoring, budgets, table=table)
+                    if not blind:
+                        control = PriorOnlyNegativeControl().predict(r, prior, budgets.draws)
+                        scores = replace(
+                            scores,
+                            prior_energy=_energy_score(
+                                control.draws, truth.outcomes, iid_sample=True
+                            ),
+                        )
                     if r.spend is not None:
                         decision = score_run(
                             alt,
@@ -851,6 +918,9 @@ def run_repeated(
                             "ok",
                             elapsed,
                             scores,
+                            detail=getattr(solver, "contrast_label", "")
+                            if r.spend is not None
+                            else "",
                             divergences=getattr(solver, "divergences", None),
                         )
                     )

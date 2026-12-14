@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import itertools
+import json
 import math
 from dataclasses import replace
+from importlib.util import find_spec
 
 import numpy as np
 import pytest
 from scipy.integrate import quad
-from scipy.special import ndtri
-from scipy.stats import chi2, multivariate_t, qmc
+from scipy.special import logsumexp, ndtri
+from scipy.stats import (
+    chi2,
+    halfnorm,
+    multivariate_normal,
+    multivariate_t,
+    qmc,
+    t,
+)
+from scipy.stats import (
+    norm as normal,
+)
 
 from apin_eval import pfn_ppd as p
 from apin_eval.sbi import weighted_energy_score
@@ -33,7 +45,9 @@ def test_integer_refinement_and_tv():
     np.testing.assert_array_equal(p.quantize([0.0, 1.0, 0.0]), p.anchor(raw))
     edges = [p.positive_endpoint(i, 3, v) for i, v in enumerate(raw)]
     for ticket in (0, 1, M - 2, M - 1, M):
-        assert sum(p.owns_ticket(l, h, ticket) for l, h in itertools.pairwise(edges)) == (ticket < M)
+        assert sum(p.owns_ticket(l, h, ticket) for l, h in itertools.pairwise(edges)) == (
+            ticket < M
+        )
     for bad in ([0], [1, M], [0, M - 1], [0, 2, 1, M], [0.0, M]):
         with pytest.raises(ValueError):
             p.anchor(bad)
@@ -66,7 +80,9 @@ def test_inverses_shape_knots_and_closed_form_quadrature(nu):
         assert abs(cdf(law.quantile(0, v)) - v) < 1e-12
     assert law.quantile(0, 0) == -np.inf and law.quantile(0, 1) == np.inf
     for x in edges:
-        assert cdf(np.nextafter(x, -np.inf)) == pytest.approx(cdf(np.nextafter(x, np.inf)), abs=1e-14)
+        assert cdf(np.nextafter(x, -np.inf)) == pytest.approx(
+            cdf(np.nextafter(x, np.inf)), abs=1e-14
+        )
         assert law.marginal_log_prob(0, x) == pytest.approx(
             law.marginal_log_prob(0, np.nextafter(x, np.inf))
         )
@@ -253,7 +269,9 @@ def test_weighted_nig_empty_context_exact_noise_and_mode_drop():
     r, t = p.generate_task("pfn_nig_v1", 1, {"n": 0, "weighted": True, "collinear": True})
     ref = p.oracle(t.family, r)
     f = r.bank[0].q
-    expected = multivariate_t.logpdf(t.outcomes, np.zeros(r.m), (f @ f.T + np.diag(1 / r.wq)) / 2, df=4)
+    expected = multivariate_t.logpdf(
+        t.outcomes, np.zeros(r.m), (f @ f.T + np.diag(1 / r.wq)) / 2, df=4
+    )
     assert ref.joint_log_prob(t.outcomes) == pytest.approx(expected)
     assert np.isfinite(p.PfnReference().predict(r).weights).all()
     r, t = p.generate_task("pfn_nig_v1", 1, {"weighted": True, "known_noise_sd": 0.5})
@@ -264,7 +282,8 @@ def test_weighted_nig_empty_context_exact_noise_and_mode_drop():
     np.testing.assert_array_equal(ref.weights, [0.5, 0.5])
     assert ref.means[0, 0] == -ref.means[1, 0] == -4.0
     assert (
-        p.CollapsedMode().predict(r).linear_moments(np.ones(4))[1] < ref.linear_moments(np.ones(4))[1]
+        p.CollapsedMode().predict(r).linear_moments(np.ones(4))[1]
+        < ref.linear_moments(np.ones(4))[1]
     )
     gp, t = p.generate_task("pfn_gp_v1", 1, {"kernel": "matern32", "length_scale": 1.2})
     assert p.oracle(t.family, gp).linear_moments([1, -1, 0, 0])[1] == pytest.approx(0.02)
@@ -340,10 +359,14 @@ def test_logit_gradients_and_frozen_round_trip(diagonal):
     model.train_batch([(request, truth.outcomes)])
     restored = cls()
     restored.load(saved)
-    np.testing.assert_array_equal(after.state_cell_counts, restored.predict(request).state_cell_counts)
+    np.testing.assert_array_equal(
+        after.state_cell_counts, restored.predict(request).state_cell_counts
+    )
     assert saved.steps == saved.tasks == 1
     if diagonal:
-        assert after.joint_log_prob(truth.outcomes) == after.product().joint_log_prob(truth.outcomes)
+        assert after.joint_log_prob(truth.outcomes) == after.product().joint_log_prob(
+            truth.outcomes
+        )
 
 
 def test_controls_particles_pit_and_calibration():
@@ -377,7 +400,9 @@ def test_controls_particles_pit_and_calibration():
     summary = p.calibration_summary([0.25, 0.75])
     assert summary["ks"] == 0.25 and summary["w1"] == 0.125
     assert p.conformal_threshold([1.0, 1.0, 2.0], 0.5) == 1.0
-    assert p.conformal_threshold([1.0, 1.0, 2.0], 0.1) == p.conformal_threshold([1.0], 0.0) == math.inf
+    assert (
+        p.conformal_threshold([1.0, 1.0, 2.0], 0.1) == p.conformal_threshold([1.0], 0.0) == math.inf
+    )
     with pytest.raises(ValueError):
         p.conformal_threshold([np.nan], 0.1)
 
@@ -433,7 +458,12 @@ def test_meter_and_splits():
         p.run_repeated(p.PriorOnlyNegativeControl, p.DEV)
     budget = p.Budgets(train_tasks=3, draws=16, batch_size=2)
     report = p.run_repeated(
-        p.PfnReference, "pfn_nig_v1", p.WorkloadSpec.repeated(10), budget, seed=8, calibration_tasks=3
+        p.PfnReference,
+        "pfn_nig_v1",
+        p.WorkloadSpec.repeated(10),
+        budget,
+        seed=8,
+        calibration_tasks=3,
     )
     assert not report.failures and report.artifact.train_simulations == 3
     assert report.artifact.provenance == "trained_under_meter"
@@ -510,7 +540,7 @@ def test_worker_absent_timeout_and_invalid_packets(monkeypatch, tmp_path):
 
 @pytest.mark.slow
 def test_worker_parity_and_training():
-    worker = p.NumenomicsPFN()
+    worker = p.NumenomicsPFNDyadic()
     if worker.status == "unavailable":
         pytest.skip("pfn_worker is not built")
     request, truth = p.generate_task("pfn_nig_v1", 41)
@@ -533,7 +563,9 @@ def test_worker_parity_and_training():
                     before.joint_log_prob(probe), rel=1e-9, abs=1e-10
                 )
                 assert z["marginal_cdfs"][0] == pytest.approx(before.cdf(0, v), rel=1e-9, abs=1e-10)
-                assert z["marginal_crps"][0] == pytest.approx(before.crps(0, v), rel=1e-9, abs=1e-10)
+                assert z["marginal_crps"][0] == pytest.approx(
+                    before.crps(0, v), rel=1e-9, abs=1e-10
+                )
         for family in p.TARGETS:
             r, t = p.generate_task(family, 11)
             law = worker.predict(r)
@@ -601,3 +633,511 @@ def test_paired_workloads_and_diagnostic_arms():
     assert not report.eligible and report.open_scores() is None
     assert report.attempts[0].scores.decision_energy >= 0
     assert report.attempts[0].scores.support_error >= 0
+
+
+def test_half_normal_bars_native_margins_and_rank_transport():
+    b = np.array([-3.0, -1.5, 0.0, 0.5, 3.0, 4.0])
+    w = np.array([0.1, 0.25, 0.125, 0.325, 0.2])
+    law = p.NativeHalfNormalBarLaw(b, [w, w], [[-1, 1], [1, -1]], lam=[0.5, 0.75])
+    native = p.NativeHalfNormalBarLaw(b, [w, w])
+    assert np.all(native.lam == 0)
+    for y in [-9.0, -1.5, -0.75, 0.25, 1.0, 3.0, 8.0]:
+        knots = np.unique(np.r_[-np.inf, b[1:-1], y, np.inf])
+        numeric = sum(
+            quad(lambda x, y=y: (law.cdf(0, x) - (x >= y)) ** 2, left, right, epsabs=1e-13)[0]
+            for left, right in itertools.pairwise(knots)
+        )
+        assert law.crps(0, y) == pytest.approx(numeric, abs=1e-12)
+        assert law.crps(0, y) == native.crps(0, y)
+        assert law.marginal_log_prob(1, y) == native.marginal_log_prob(1, y)
+    for j in range(2):
+        for u in np.r_[1e-12, 0.001, 0.1, 0.2, 0.47, 0.65, 0.85, 0.999999]:
+            assert law.cdf(j, law.quantile(j, u)) == pytest.approx(u, abs=1e-14)
+        for side, sign, edge in [(0, -1, b[1]), (-1, 1, b[-2])]:
+            sigma = np.diff(b)[side] / normal.ppf(0.75)
+            y = edge + sign * 2.5
+            pdf = w[side] * halfnorm.pdf(2.5, scale=sigma)
+            tail = w[side] * halfnorm.sf(2.5, scale=sigma)
+            assert law.marginal_log_prob(j, y) == pytest.approx(math.log(pdf), abs=1e-14)
+            assert law.cdf(j, y) == pytest.approx(tail if sign < 0 else 1 - tail, abs=1e-14)
+    assert math.exp(law.marginal_log_prob(0, 0.2)) == pytest.approx(w[2] / 0.5)
+    ratio = np.empty((2, 2))
+    for i, j in itertools.product(range(2), repeat=2):
+        y = [law.quantile(0, 0.25 + 0.5 * i), law.quantile(1, 0.25 + 0.5 * j)]
+        ratio[i, j] = math.exp(law.joint_log_prob(y) - native.joint_log_prob(y))
+    np.testing.assert_allclose(ratio, [[0.625, 1.375], [1.375, 0.625]], atol=1e-14)
+    np.testing.assert_allclose(ratio.mean(axis=0), [1, 1], atol=1e-14)
+    np.testing.assert_allclose(ratio.mean(axis=1), [1, 1], atol=1e-14)
+    draws = law.sample_joint(50000, rng(22))
+    assert np.corrcoef(draws.T)[0, 1] < -0.1
+    assert abs(np.corrcoef(law.sample_product(50000, rng(22)).T)[0, 1]) < 0.02
+    assert np.var(draws.sum(axis=1)) == pytest.approx(law.linear_moments([1, 1])[1], rel=0.03)
+    for bad in ([1.5, 0.0], [-0.1, 0.9], [np.nan, 0.0]):
+        with pytest.raises(ValueError):
+            replace(law, lam=bad)
+
+
+def test_native_bars_agree_with_prior_labs_distribution():
+    if find_spec("tabpfn") is None:
+        pytest.skip("optional TabPFN package absent")
+    import torch
+    from tabpfn.architectures.shared.bar_distribution import FullSupportBarDistribution
+
+    b = torch.tensor([-4.0, -2.0, -0.5, 1.6, 2.5], dtype=torch.float64)
+    logits = torch.tensor([[-2.0, -0.3, -1.2, -1.5]], dtype=torch.float64)
+    prior = FullSupportBarDistribution(b)
+    law = p.NativeHalfNormalBarLaw(b.numpy(), logits.softmax(-1).numpy())
+    for y in [-6.0, -1.75, -0.1, 2.2, 4.0]:
+        v = torch.tensor([y], dtype=torch.float64)
+        assert law.marginal_log_prob(0, y) == pytest.approx(-prior(logits, v).item(), abs=2e-14)
+        assert law.cdf(0, y) == pytest.approx(prior.cdf(logits, v).item(), abs=2e-14)
+    for prob in [0.02, 0.31, 0.66, 0.93]:
+        assert law.quantile(0, prob) == pytest.approx(prior.icdf(logits, prob).item(), abs=2e-14)
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        p.EpICLRegressorAdapter,
+        p.EpICLCopulaAdapter,
+        p.PriorLabsTabPFNV2Native,
+        p.PriorLabsTabPFNBalanced,
+        p.NGBoostNormal,
+    ],
+)
+def test_external_contenders_and_inference_provenance(cls):
+    r, _ = p.generate_task("pfn_nig_v1", 71)
+    report = p.run_repeated(
+        cls,
+        "pfn_nig_v1",
+        p.WorkloadSpec.repeated(1),
+        p.Budgets(draws=16, train_tasks=1, timeout=180),
+        seed=12,
+    )
+    attempt = report.attempts[0]
+    if any(find_spec(name) is None for name in cls.packages):
+        with pytest.raises(p.WorkerUnavailable):
+            cls().predict(r)
+        assert attempt.status == "unavailable"
+        return
+    assert attempt.status == "ok", attempt.detail
+    assert np.isfinite(
+        [
+            attempt.scores.energy,
+            attempt.scores.block_nll,
+            attempt.scores.marginal_crps,
+            attempt.scores.marginal_nll,
+        ]
+    ).all()
+    assert report.artifact.provenance == "inference_with_supplied_artifact"
+    assert report.artifact.train_wall_seconds is None and not report.artifact.train_simulations
+    assert set(json.loads(report.artifact.payload)["packages"]) == set(cls.packages)
+    assert p.artifact_digest(report.artifact)
+
+
+@pytest.mark.parametrize("cls", [p.EpICLRegressorAdapter, p.EpICLCopulaAdapter])
+def test_epicl_native_function_and_binary_unavailable(cls):
+    binary, _ = p.generate_task("pfn_glmm_v1", 12)
+    with pytest.raises(NotImplementedError, match="continuous regression only"):
+        cls().predict(binary)
+    if any(find_spec(name) is None for name in cls.packages):
+        return
+    r, _ = p.generate_task("pfn_mmm_v1", 8)
+    r = r.contrast().take([0, 1, 2], np.arange(16))
+    policy = r.policy_lags.copy()
+    policy[1] = r.query_lags[1]
+    law = cls().predict(replace(r, policy_lags=policy), rng(8), 32)
+    assert type(law) is p.ParticleLaw and law.draws.shape == (32, 3)
+    np.testing.assert_array_equal(law.draws[:, 1], np.zeros(32))
+    assert np.std(law.draws[:, 0]) > 0
+
+
+def test_native_tabpfn_and_balanced_share_all_5000_margins():
+    if find_spec("tabpfn") is None:
+        pytest.skip("optional TabPFN package absent")
+    r, _ = p.generate_task("pfn_nig_v1", 9)
+    native = p.PriorLabsTabPFNV2Native().predict(r)
+    balanced = p.PriorLabsTabPFNBalanced().predict(r)
+    assert type(native) is type(balanced) is p.NativeHalfNormalBarLaw
+    assert native.weights.shape == (r.m, 5000) and np.all(native.lam == 0)
+    np.testing.assert_allclose(native.weights, balanced.weights, atol=1e-15)
+    assert np.isin(balanced.lam, np.arange(9) / 8).all() and np.any(balanced.lam > 0)
+    assert np.all(np.sort(balanced.ranks, axis=0) == np.arange(8)[:, None])
+    r, _ = p.generate_task("pfn_mmm_v1", 10)
+    r = r.contrast().take([0, 1], np.arange(16))
+    alt = p.PriorLabsTabPFNV2Native().predict(replace(r, policy_lags=r.query_lags), rng(2), 8)
+    assert type(alt) is p.ParticleLaw
+    np.testing.assert_allclose(alt.draws, 0, atol=1e-5)
+
+
+def test_binary_external_class_alignment():
+    r, _ = p.generate_task("pfn_glmm_v1", 2)
+    for cls in (p.NGBoostNormal, p.PriorLabsTabPFNV2Native):
+        if find_spec(cls.packages[0]) is None:
+            continue
+        model = cls()
+        law = model.predict(r)
+        assert law.grid.binary and law.weights.shape == (r.m, 2)
+        assert np.all(model.predict(replace(r, y=np.ones(r.n))).weights[:, 1] > 0.999)
+
+
+def test_mixed_df_rectangular_scatter_density_projection_and_sampling():
+    mu = np.array([[-0.1, 0.2], [0.9, 2.0], [-1.0, -0.5]])
+    f = [np.array([[1.0], [1.5]]), np.empty((2, 0)), np.array([[0, 1, 0.5], [1, 1, 0]])]
+    diag = np.array([[0.7, 0.9], [0.5, 0.2], [0.2, 0.1]])
+    dfs = [7.0, None, 12.0]
+    w = np.array([0.25, 0.3, 0.45])
+    law = p.AnalyticLaw(np.log(w), mu, f, dfs=dfs, diag_var=diag)
+    cov = [a @ a.T + np.diag(v) for a, v in zip(f, diag, strict=True)]
+    y = np.array([0.25, 0.1])
+    ll = [
+        multivariate_t.logpdf(y, mu[0], cov[0], df=7),
+        multivariate_normal.logpdf(y, mu[1], cov[1]),
+        multivariate_t.logpdf(y, mu[2], cov[2], df=12),
+    ]
+    assert law.joint_log_prob(y) == pytest.approx(logsumexp(ll, b=w), abs=1e-13)
+    for j in range(2):
+        laws = [
+            dist(loc=loc[j], scale=math.sqrt(v[j, j]))
+            for dist, loc, v in zip(
+                (lambda **kw: t(7, **kw), normal, lambda **kw: t(12, **kw)), mu, cov, strict=True
+            )
+        ]
+
+        def cdf(x, laws=laws):
+            return sum(weight * d.cdf(x) for weight, d in zip(w, laws, strict=True))
+
+        assert law.cdf(j, y[j]) == pytest.approx(cdf(y[j]), abs=1e-14)
+        assert law.marginal_log_prob(j, y[j]) == pytest.approx(
+            logsumexp([d.logpdf(y[j]) for d in laws], b=w), abs=1e-13
+        )
+        for u in [0.0001, 0.1, 0.5, 0.9, 0.999]:
+            assert cdf(law.quantile(j, u)) == pytest.approx(u, abs=1e-11)
+        numeric = (
+            quad(lambda x: cdf(x) ** 2, -np.inf, y[j])[0]
+            + quad(lambda x: (1 - cdf(x)) ** 2, y[j], np.inf)[0]
+        )
+        assert law.crps(j, y[j]) == pytest.approx(numeric, abs=1e-10)
+    a = np.array([1.0, -2.0])
+    projected = law.project(a, offset=0.25)
+    assert projected.dfs == (7.0, math.inf, 12.0)
+    np.testing.assert_allclose(projected.scales[:, 0] ** 2, [a @ v @ a for v in cov])
+    expected = sum(
+        weight * (k * (a @ v @ a) + (a @ loc - w @ mu @ a) ** 2)
+        for k, weight, v, loc in zip([7 / 5, 1, 12 / 10], w, cov, mu, strict=True)
+    )
+    assert law.linear_moments(a) == pytest.approx((w @ mu @ a, expected), abs=1e-12)
+    sample = law.sample_joint(60000, rng(18))
+    assert np.var(sample @ a) == pytest.approx(expected, rel=0.025)
+    product = law.sample_product(60000, rng(20))
+    assert abs(np.corrcoef(product.T)[0, 1]) < 0.015
+    for draws in (sample, product):
+        for j in range(2):
+            assert np.mean(draws[:, j] <= 0.2) == pytest.approx(law.cdf(j, 0.2), abs=0.008)
+
+
+def test_atomic_marginals_singular_duplicates_and_df_limits():
+    law = p.AnalyticLaw([0], [[3.0, 3.0, 0.0]], [[[2.0], [2.0], [0.0]]], 4, True)
+    assert law.linear_moments([1, -1, 0]) == (0, 0)
+    assert replace(law, df=8).linear_moments([1, 0, 0])[1] == pytest.approx(16 / 3)
+    draws = law.sample_joint(128, rng(2))
+    np.testing.assert_array_equal(draws[:, 0], draws[:, 1])
+    assert np.all(draws[:, 2] == 0)
+    with pytest.raises(ValueError, match="ambient"):
+        law.joint_log_prob([2, 2, 0])
+    atom = p.AnalyticLaw([0], [[1.5]], np.empty((1, 1, 0)), dfs=[1.0], latent=True)
+    for prob in [0, 0.01, 0.5, 0.9, 1]:
+        assert atom.quantile(0, prob) == 1.5
+    assert atom.cdf(0, 1.5) == 1 and atom.cdf(0, 1.49) == 0
+    assert atom.marginal_log_prob(0, 1.5) == 0
+    assert atom.marginal_log_prob(0, 2) == -math.inf
+    assert atom.crps(0, 4.0) == 2.5
+    mixed = p.AnalyticLaw([0, 0], [[2], [2]], [[[]], [[1.0]]], dfs=[None, 3.0])
+    assert mixed.quantile(0, 0.4) == mixed.quantile(0, 0.7) == 2
+    assert mixed.cdf(0, 2.0) == pytest.approx(0.75)
+    assert np.isfinite(mixed.crps(0, 1.5))
+    assert replace(mixed, dfs=[1, 2]).linear_moments([1]) is None
+    for change in (
+        {"dfs": [-1]},
+        {"dfs": [np.nan]},
+        {"dfs": [2, 3]},
+        {"diag_var": [[-1.0]]},
+        {"factors": [np.empty((2, 0))]},
+    ):
+        with pytest.raises(ValueError):
+            replace(atom, **change)
+
+
+def _worker_packet(r):
+    return {
+        "n_states": 1,
+        "n_queries": r.m,
+        "n_cells": 3,
+        "dyadic_m": M,
+        "response_kind": "continuous",
+        "gate_counts": [M],
+        "state_cell_counts": [1, M - 2, 1] * r.m,
+        "affine_shift": [0] * r.m,
+        "affine_scale": [1] * r.m,
+        "grid_edges": [-1, 1],
+        "tail_lambda_left": 1.0,
+        "tail_lambda_right": 1.0,
+        "tail_nu_left": 3,
+        "tail_nu_right": 3,
+        "continuous_law": {
+            "kind": "elliptical_mixture",
+            "log_weights": [0.0, 0.0],
+            "dfs": [None, 7.0],
+            "means": [[0.0] * r.m, [1.0] * r.m],
+            "factors": [[[]] * r.m, [[0.5]] * r.m],
+            "diag_var": [[1.0] * r.m] * 2,
+        },
+    }
+
+
+def test_worker_extended_fields_and_digest_order():
+    for name in p.TARGETS:
+        r, _ = p.generate_task(name, 5)
+        spec = p.visible_request(r)["spec"]
+        assert spec["student_nu"] == r.nu
+        assert spec["residual_ar1"] == (r.model == "simplex_ar")
+        assert spec["pooling_group_dim"] == (2 if np.any(r.groups) else None)
+        assert spec["effect_constraint"] == {
+            "simplex_ar": "simplex_donors",
+            "positive_media": "positive_media",
+        }.get(r.model)
+        assert spec["gp_kernel"] == (
+            {"kind": r.kernel, "length_scale": r.length_scale, "amplitude": 1.0, "noise_sd": 0.1}
+            if r.model == "gp"
+            else None
+        )
+        assert "model" not in spec and name not in str(spec)
+        assert p.request_digest(r) == p.request_digest(r.take(context=rng(5).permutation(r.n)))
+        assert p.request_digest(r) != p.request_digest(replace(r, auto_discover=True))
+    r, _ = p.generate_task("pfn_mmm_v1", 10)
+    packet = p.visible_request(r)
+    assert packet["spec"]["warp_params"] == list(r.bank[0].warp)
+    assert packet["context"]["lag_windows"] == r.lags.tolist()
+    assert packet["queries"][2]["lag_windows"] == r.query_lags[2].tolist()
+    assert packet["queries"][2]["policy_lag_windows"] == r.policy_lags[2].tolist()
+    for key in ["lags", "query_lags", "policy_lags"]:
+        assert p.request_digest(r) != p.request_digest(replace(r, **{key: getattr(r, key) + 1}))
+    tied = r.take(context=[1, 1])
+    tied = replace(tied, lags=r.lags[:2])
+    assert p.request_digest(tied) == p.request_digest(tied.take(context=[1, 0]))
+
+
+def test_continuous_worker_validates_both_heads():
+    r, _ = p.generate_task("pfn_nig_v1", 8)
+    packet = _worker_packet(r)
+    law = p.decode_prediction(packet, r)
+    assert type(law) is p.AnalyticLaw and law.dfs == (math.inf, 7)
+    assert np.isfinite(law.joint_log_prob(np.ones(r.m)))
+    assert type(p.decode_prediction(packet, r, prefer_continuous=False)) is p.JointPredictiveLaw
+    for bad in [
+        {"kind": "callback"},
+        {"dfs": [0, 1]},
+        {"dfs": [None, np.inf]},
+        {"dfs": [True, 1]},
+        {"log_weights": [0, np.nan]},
+        {"means": [[0], [1]]},
+        {"means": [[np.inf] * r.m] * 2},
+        {"diag_var": [[-0.1] * r.m] * 2},
+        {"diag_var": [0.1] * r.m},
+        {"factors": [[[]], [[]]]},
+        {"factors": [[[np.nan]] * r.m] * 2},
+        {"dfs": []},
+    ]:
+        with pytest.raises(ValueError):
+            p.decode_prediction(packet | {"continuous_law": packet["continuous_law"] | bad}, r)
+    with pytest.raises(ValueError):
+        p.decode_prediction(packet | {"gate_counts": [0]}, r)
+    binary, _ = p.generate_task("pfn_glmm_v1", 10)
+    packet = _worker_packet(binary) | {
+        "grid_edges": [],
+        "response_kind": "bernoulli",
+        "n_cells": 2,
+        "state_cell_counts": [1, M - 1] * binary.m,
+    }
+    assert p.decode_prediction(packet, binary).grid.binary
+
+
+def test_v1_worker_schema_fallback_and_auto(monkeypatch):
+    r, _ = p.generate_task("pfn_nig_v1", 5)
+    calls = []
+
+    def call(cmd, **kwargs):
+        calls.append(kwargs)
+        if "auto_discover" in kwargs["spec"]:
+            raise RuntimeError("unknown field student_nu")
+        return _worker_packet(r)
+
+    worker = p.NumenomicsPFNDyadic()
+    worker.protocol = "numenomics.pfn_worker.v1"
+    monkeypatch.setattr(worker, "call", call)
+    assert type(worker.predict(r)) is p.JointPredictiveLaw
+    assert len(calls) == 2 and calls[-1] == p.visible_request(r, extra_spec=False)
+    auto = p.NumenomicsPFNAuto()
+    auto.protocol = worker.protocol
+    monkeypatch.setattr(auto, "call", call)
+    with pytest.raises(p.WorkerUnavailable):
+        auto.predict(r)
+    assert calls[-1]["spec"]["auto_discover"]
+
+
+def test_prospective_blind_track_is_raw_and_separate():
+    assert len(p.BLIND_TARGETS) == 4 and not set(p.BLIND_TARGETS) & set(p.TARGETS)
+    with pytest.raises(ValueError):
+        p.run_repeated(p.ConjugateRidge, [p.BLIND_TARGETS[0], p.TARGETS[0]])
+    with pytest.raises(ValueError):
+        p.Budgets(train_families=p.BLIND_TARGETS)
+    for name in p.BLIND_TARGETS:
+        r, truth = p.generate_blind_task(name, 14)
+        assert p.request_digest(r) == p.request_digest(p.as_blind_tabular(r))
+        if truth.latent:
+            assert truth.decision is None
+            np.testing.assert_array_equal(r.bank[0].q[::2], r.bank[0].q[1::2])
+            np.testing.assert_array_equal(truth.outcomes[::2], truth.outcomes[1::2])
+    for name in [
+        "pfn_gp_v1",
+        "pfn_robust_v1",
+        "pfn_mmm_grid_v1",
+        "pfn_mmm_v1",
+        "pfn_pool_v1",
+        "pfn_bma_v1",
+    ]:
+        r, _ = p.generate_task(name, 2)
+        clean = p.as_blind_tabular(r)
+        visible = p.visible_request(clean)
+        spec = visible["spec"]
+        assert spec["auto_discover"] and not spec["bank_candidates"]
+        assert not any(
+            spec[k]
+            for k in (
+                "gp_kernel",
+                "known_noise_sd",
+                "pooling_group_dim",
+                "effect_constraint",
+                "residual_ar1",
+                "student_nu",
+            )
+        )
+        assert "warp_params" not in spec and "lag_windows" not in str(visible)
+        assert clean.kernel == "" and clean.spend is None and np.all(clean.w == 1)
+        if r.model == "gp":
+            np.testing.assert_array_equal(clean.bank[0].x, r.times[:, None])
+    report = p.run_repeated(
+        p.ConjugateRidge, p.BLIND_TARGETS, p.WorkloadSpec.repeated(4), p.Budgets(draws=16)
+    )
+    assert not report.failures and not report.eligible and report.open_scores() is None
+    assert report.attempts[1].scores.block_nll is None
+    assert report.summary()["excess_nll"] is None
+
+
+def test_legacy_structured_worker_retains_statistical_declarations(monkeypatch):
+    r, _ = p.generate_task("pfn_mmm_v1", 40)
+    packet = _worker_packet(r)
+    head = packet["continuous_law"]
+    head.pop("kind")
+    head["latent"] = False
+    with pytest.raises(ValueError, match="unknown continuous law"):
+        p.decode_prediction(packet, r)
+
+    def call(cmd, **kwargs):
+        if "warp_params" in kwargs["spec"]:
+            raise RuntimeError("unknown field `warp_params`")
+        assert kwargs["spec"]["effect_constraint"] == "positive_media"
+        assert kwargs["context"]["lag_windows"] == r.lags.swapaxes(1, 2).tolist()
+        assert kwargs["queries"][0]["policy_lag_windows"] == r.policy_lags[0].T.tolist()
+        return packet
+
+    worker = p.NumenomicsPFN()
+    worker.protocol = "numenomics.pfn_worker.v1"
+    monkeypatch.setattr(worker, "call", call)
+    assert type(worker.predict(r)) is p.AnalyticLaw
+    worker.protocol = "numenomics.pfn_worker.v2"
+    with pytest.raises(ValueError, match="unknown continuous law"):
+        worker.predict(r)
+
+
+def test_referee_rejects_participant_subclasses():
+    class Participant(p.NativeHalfNormalBarLaw):
+        def joint_log_prob(self, y):
+            pytest.fail("untrusted method invoked")
+
+    _, truth = p.generate_task("pfn_nig_v1", 1)
+    with pytest.raises(TypeError, match="referee-decoded"):
+        p.score_run(Participant([-1, 0, 1], [[0.5, 0.5]] * 4), truth, None, rng(0))
+    with pytest.raises(ValueError, match="registered contender"):
+        p.run_repeated(Participant, "pfn_nig_v1")
+
+
+def test_binary_columns_reversed():
+    from apin_eval._pfn_external import _bernoulli
+
+    class ReversedClasses:
+        classes_ = np.array([1, 0])
+
+        def fit(self, x, y):
+            return self
+
+        def predict_proba(self, q):
+            return np.array([[0.8, 0.2], [0.1, 0.9]])
+
+    x = np.arange(2)[:, None]
+    law = _bernoulli(ReversedClasses(), x, np.array([0, 1]), x)
+    np.testing.assert_allclose(law.weights[:, 1], [0.8, 0.1], atol=2 / M)
+
+
+def test_analytic_qr_scatter_and_tiny_df_zero_scatter_draws():
+    conditioned = p.AnalyticLaw([0.0], [[0.0, 0.0]], [[[1e8], [1e8]]], diag_var=[[1.0, 1.0]])
+    expected_ll = -math.log(2 * math.pi) - 0.5 * math.log(2e16 + 1.0)
+    assert conditioned.joint_log_prob([0.0, 0.0]) == pytest.approx(expected_ll, abs=1e-9)
+
+    asymmetric = p.AnalyticLaw([0.0], [[0.0, 0.0]], [[[1e8], [1e8]]], diag_var=[[1e-10, 0.0]])
+    swapped = p.AnalyticLaw([0.0], [[0.0, 0.0]], [[[1e8], [1e8]]], diag_var=[[0.0, 1e-10]])
+    expected_asym = -math.log(2 * math.pi) - math.log(1e3)
+    assert asymmetric.joint_log_prob([0.0, 0.0]) == pytest.approx(expected_asym, abs=1e-12)
+    assert swapped.joint_log_prob([0.0, 0.0]) == pytest.approx(expected_asym, abs=1e-12)
+    assert asymmetric.joint_log_prob([1.25, -0.75]) == pytest.approx(
+        swapped.joint_log_prob([-0.75, 1.25]), rel=1e-14, abs=1e-12
+    )
+
+    coord_scaled = p.AnalyticLaw([0.0], [[0.0, 0.0]], [[[1.0, 1.0], [1e-16, 0.0]]])
+    expected_coord = -math.log(2 * math.pi) - math.log(1e-16)
+    assert coord_scaled.joint_log_prob([0.0, 0.0]) == pytest.approx(expected_coord, abs=1e-12)
+
+    singular = p.AnalyticLaw([0.0], [[0.0, 0.0]], [[[1e8], [1e8]]], diag_var=[[0.0, 0.0]])
+    with pytest.raises(ValueError, match="singular scatter"):
+        singular.joint_log_prob([0.0, 0.0])
+    collinear = p.AnalyticLaw(
+        [0.0], [[0.0, 0.0]], [[[1e8, 2e8], [1e8, 2e8]]], diag_var=[[0.0, 0.0]]
+    )
+    with pytest.raises(ValueError, match="singular scatter"):
+        collinear.joint_log_prob([0.0, 0.0])
+
+    point = p.AnalyticLaw(
+        [0.0],
+        [[3.5, -2.0]],
+        [np.zeros((2, 0))],
+        dfs=(0.01,),
+        diag_var=[[0.0, 0.0]],
+    )
+    joint = point.sample_joint(1000, np.random.default_rng(42))
+    prod = point.sample_product(1000, np.random.default_rng(42))
+    assert not np.isnan(joint).any() and not np.isnan(prod).any()
+    np.testing.assert_array_equal(joint, np.broadcast_to([3.5, -2.0], (1000, 2)))
+    np.testing.assert_array_equal(prod, np.broadcast_to([3.5, -2.0], (1000, 2)))
+
+    mixed = p.AnalyticLaw(
+        [0.0],
+        [[3.5, 0.0]],
+        [[[0.0], [1.0]]],
+        dfs=(0.01,),
+        diag_var=[[0.0, 0.0]],
+    )
+    mixed_joint = mixed.sample_joint(1000, np.random.default_rng(42))
+    mixed_prod = mixed.sample_product(1000, np.random.default_rng(42))
+    assert not np.isnan(mixed_joint).any() and not np.isnan(mixed_prod).any()
+    np.testing.assert_array_equal(mixed_joint[:, 0], 3.5)
+    np.testing.assert_array_equal(mixed_prod[:, 0], 3.5)

@@ -8,9 +8,9 @@ from typing import Protocol
 
 import numpy as np
 from scipy.integrate import quad
-from scipy.linalg import solve_triangular
+from scipy.linalg import qr, solve_triangular
 from scipy.optimize import brentq
-from scipy.special import betaln, gammaln, logsumexp, ndtr, ndtri, stdtr, stdtrit
+from scipy.special import betaln, gammaln, logsumexp, ndtr, stdtr, stdtrit
 
 from .metrics import normalize_weights
 
@@ -20,7 +20,8 @@ TV_INVALID = 2 * M**2 + 1
 
 def _unsigned(*values):
     return all(
-        isinstance(v, (int, np.integer)) and not isinstance(v, bool) and 0 <= v < 2**64 for v in values
+        isinstance(v, (int, np.integer)) and not isinstance(v, bool) and 0 <= v < 2**64
+        for v in values
     )
 
 
@@ -439,9 +440,13 @@ def elliptical_logpdf(residual, chol, df):
     )
 
 
+class _CommonDF(tuple):
+    """Keep dataclasses.replace(law, df=...) working for the original scalar API."""
+
+
 @dataclass(frozen=True)
 class AnalyticLaw:
-    """Finite mixture of multivariate Student laws with common df (∞ for Gaussian).
+    """Mixture with scatter F Fᵀ + diag(diag_var) per component (∞ or None for Gaussian).
 
     A latent contrast can have singular scale. Its factor is retained for
     simulation and projections, with no ambient trajectory density.
@@ -449,44 +454,66 @@ class AnalyticLaw:
 
     log_weights: np.ndarray
     means: np.ndarray
-    factors: np.ndarray
+    factors: np.ndarray | tuple[np.ndarray, ...]
     df: float = math.inf
     latent: bool = False
+    dfs: tuple[float | None, ...] | None = None
+    diag_var: np.ndarray | None = None
 
     def __post_init__(self):
-        mu, factors = frozen(self.means), frozen(self.factors)
-        logw = frozen(self.log_weights - logsumexp(self.log_weights))
+        mu, logw = frozen(self.means), frozen(self.log_weights)
+        if mu.ndim != 2 or not min(mu.shape) or logw.shape != mu.shape[:1]:
+            raise ValueError("invalid analytic mixture")
+        h, m = mu.shape
+        factors = tuple(frozen(f) for f in self.factors)
+        diag = frozen(np.zeros_like(mu) if self.diag_var is None else self.diag_var)
+        if self.dfs is None or isinstance(self.dfs, _CommonDF):
+            dfs = _CommonDF([float(self.df)] * h)
+        else:
+            dfs = tuple(math.inf if v is None else float(v) for v in self.dfs)
         if (
-            mu.ndim != 2
-            or factors.ndim != 3
-            or factors.shape[:2] != mu.shape
-            or logw.shape != mu.shape[:1]
-            or not self.df > 1
+            len(factors) != h
+            or any(f.ndim != 2 or len(f) != m for f in factors)
+            or diag.shape != mu.shape
+            or np.any(diag < 0)
+            or len(dfs) != h
+            or not all(v > 0 for v in dfs)
         ):
             raise ValueError("invalid analytic mixture")
+        logw = frozen(logw - logsumexp(logw))
+        # Preserve ndarray indexing for the common-rank case, without padding ragged factors.
+        if len({f.shape for f in factors}) == 1:
+            factors = frozen(factors)
         for key, value in {
             "means": mu,
-            "m": mu.shape[1],
+            "m": m,
             "log_weights": logw,
             "weights": frozen(np.exp(logw)),
             "factors": factors,
-            "scales": frozen(np.linalg.norm(factors, axis=2)),
+            "dfs": dfs,
+            "diag_var": diag,
+            "scales": frozen(np.sqrt(diag + [np.sum(f * f, axis=1) for f in factors])),
         }.items():
             object.__setattr__(self, key, value)
 
     def project(self, a, offset=0.0):
         a = frozen(a)
-        scale = np.linalg.norm(np.einsum("m,hmk->hk", a, self.factors), axis=1)
+        scale = np.sqrt(self.diag_var @ (a * a) + [np.sum((a @ f) ** 2) for f in self.factors])
         return AnalyticLaw(
-            self.log_weights, (self.means @ a + offset)[:, None], scale[:, None, None], self.df
+            self.log_weights,
+            (self.means @ a + offset)[:, None],
+            scale[:, None, None],
+            self.df,
+            dfs=self.dfs,
         )
 
     def linear_moments(self, a):
-        if self.df <= 2:
-            return None
         p = self.project(a)
+        d = np.asarray(self.dfs)
+        if np.any((d <= 2) & (p.scales[:, 0] > 0)):
+            return None
         mu = p.weights @ p.means[:, 0]
-        inflation = 1.0 if math.isinf(self.df) else self.df / (self.df - 2)
+        inflation = 1 + np.divide(2, d - 2, out=np.zeros_like(d), where=d > 2)
         return float(mu), float(
             p.weights @ ((p.means[:, 0] - mu) ** 2 + inflation * p.scales[:, 0] ** 2)
         )
@@ -494,35 +521,74 @@ class AnalyticLaw:
     def joint_log_prob(self, y):
         if self.latent:
             raise ValueError("no ambient density for a structural path")
-        ll = [
-            elliptical_logpdf(y - loc, factor, self.df)
-            for loc, factor in zip(self.means, self.factors, strict=True)
-        ]
+        y = frozen(y)
+        if y.shape != (self.m,):
+            raise ValueError("expected one response per query")
+        ll = []
+        for loc, factor, diag, df in zip(
+            self.means, self.factors, self.diag_var, self.dfs, strict=True
+        ):
+            aug = np.vstack((factor.T, np.diag(np.sqrt(diag))[diag > 0]))
+            col_norms = np.linalg.norm(aug, axis=0)
+            if np.any(col_norms == 0):
+                raise ValueError("no ambient density for singular scatter")
+            eq = aug / col_norms
+            row_norms = np.linalg.norm(eq, axis=1)
+            eq = eq[row_norms > 0]
+            row_norms = row_norms[row_norms > 0]
+            if len(eq) < self.m:
+                raise ValueError("no ambient density for singular scatter")
+            unit = eq / row_norms[:, None]
+            sv = np.linalg.svd(unit, compute_uv=False)
+            if sv[-1] <= 8 * max(unit.shape) * np.finfo(float).eps * sv[0]:
+                raise ValueError("no ambient density for singular scatter")
+            r, piv = qr(eq, mode="r", pivoting=True)
+            r = r[: self.m]
+            r_diag = np.diag(r)
+            if not np.all(np.isfinite(r_diag)) or np.any(r_diag == 0):
+                raise ValueError("no ambient density for singular scatter")
+            chol = r.T * np.where(r_diag < 0, -1.0, 1.0)
+            scaled_res = ((y - loc) / col_norms)[piv]
+            ll.append(elliptical_logpdf(scaled_res, chol, df) - float(np.log(col_norms).sum()))
         return float(logsumexp(self.log_weights + ll))
 
     def marginal_log_prob(self, j, y):
         s = self.scales[:, j]
-        z = (y - self.means[:, j]) / s
-        d = self.df
-        if math.isinf(d):
-            ll = -0.5 * (math.log(2 * math.pi) + z * z)
-        else:
-            ll = -0.5 * math.log(d) - betaln(0.5, d / 2) - (d + 1) / 2 * np.log1p(z * z / d)
-        return float(logsumexp(self.log_weights + ll - np.log(s)))
+        r = y - self.means[:, j]
+        hit = (s == 0) & (r == 0)
+        if hit.any():
+            return float(logsumexp(self.log_weights[hit]))
+        live = s > 0
+        z = r[live] / s[live]
+        d = np.asarray(self.dfs)[live]
+        ll = -0.5 * (math.log(2 * math.pi) + z * z)
+        t = np.isfinite(d)
+        nu = d[t]
+        ll[t] = -0.5 * np.log(nu) - betaln(0.5, nu / 2) - (nu + 1) / 2 * np.log1p(z[t] ** 2 / nu)
+        return float(logsumexp(self.log_weights[live] + ll - np.log(s[live])))
 
     def cdf(self, j, y):
         s = self.scales[:, j]
         r = y - self.means[:, j]
         z = r / np.where(s == 0, 1, s)
-        f = ndtr(z) if math.isinf(self.df) else stdtr(self.df, z)
+        f = stdtr(self.dfs, z)
         return float(np.clip(self.weights @ np.where(s == 0, r >= 0, f), 0.0, 1.0))
 
     def quantile(self, j, p):
         _p(p)
+        mu, s = self.means[:, j], self.scales[:, j]
+        if not np.any(s):
+            order = np.argsort(mu)
+            i = min(len(order) - 1, self.weights[order].cumsum().searchsorted(p))
+            return float(mu[order[i]])
         if p in (0, 1):
             return -math.inf if p == 0 else math.inf
-        q = ndtri(p) if math.isinf(self.df) else stdtrit(self.df, p)
-        x = self.means[:, j] + self.scales[:, j] * q
+        for atom in np.unique(mu[s == 0]):
+            if self.cdf(j, np.nextafter(atom, -np.inf)) < p <= self.cdf(j, atom):
+                return float(atom)
+        x = mu.copy()
+        live = s > 0
+        x[live] += s[live] * stdtrit(np.asarray(self.dfs)[live], p)
         lo, hi = x.min(), x.max()
         if lo == hi or self.cdf(j, lo) >= p:
             return lo
@@ -531,12 +597,14 @@ class AnalyticLaw:
         return brentq(lambda y: self.cdf(j, y) - p, lo, hi)
 
     def crps(self, j, y):
-        mu, s, w, d = self.means[:, j], self.scales[:, j], self.weights, self.df
-        if len(w) > 1:
+        mu, s, w, d = self.means[:, j], self.scales[:, j], self.weights, np.asarray(self.dfs)
+        if np.any((d <= 0.5) & (s > 0)):
+            return math.inf  # the squared tail is not integrable
+        if len(w) > 1 or d[0] <= 1:
             # Mixture CRPS is not the average of component CRPSs.
             if np.all(s == 0):
                 return empirical_crps(mu, y, self.log_weights)
-            if math.isinf(d):
+            if np.isinf(d).all():
 
                 def _folded(diff, var):
                     sd = np.sqrt(var)
@@ -589,13 +657,17 @@ class AnalyticLaw:
             )
             mid_r = (
                 quad(
-                    lambda x: tail(x, 1.0) ** 2, y, hi, points=pts_r, limit=max(50, 2 * len(pts_r) + 10)
+                    lambda x: tail(x, 1.0) ** 2,
+                    y,
+                    hi,
+                    points=pts_r,
+                    limit=max(50, 2 * len(pts_r) + 10),
                 )[0]
                 if y < hi
                 else 0.0
             )
             return float(wing(lo, -1.0) + mid_l + mid_r + wing(hi, 1.0))
-        s = s[0]
+        s, d = s[0], d[0]
         if s == 0:
             return abs(y - mu[0])
         v = (y - mu[0]) / s
@@ -607,7 +679,38 @@ class AnalyticLaw:
 
     def sample_joint(self, size, rng):
         h = rng.choice(len(self.weights), size, p=self.weights)
-        z = rng.normal(size=(size, self.factors.shape[-1]))
-        if math.isfinite(self.df):
-            z *= np.sqrt(self.df / rng.chisquare(self.df, size))[:, None]
-        return self.means[h] + np.einsum("smk,sk->sm", self.factors[h], z)
+        draws = np.empty((size, self.m))
+        for i in np.unique(h):
+            mask = h == i
+            n, f, d = int(mask.sum()), self.factors[i], self.dfs[i]
+            live = self.scales[i] > 0
+            draws[mask] = self.means[i]
+            if not live.any():
+                continue
+            residual = rng.normal(size=(n, f.shape[1])) @ f[live].T
+            if self.diag_var[i, live].any():
+                residual += rng.normal(size=residual.shape) * np.sqrt(self.diag_var[i, live])
+            if math.isfinite(d):
+                with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                    scale = np.sqrt(d / rng.chisquare(d, n))[:, None]
+                    residual = np.where(residual == 0, 0.0, residual * scale)
+            draws[np.ix_(mask, live)] += residual
+        return draws
+
+    def sample_product(self, size, rng):
+        h = rng.choice(len(self.weights), (size, self.m), p=self.weights)
+        j = np.broadcast_to(np.arange(self.m), h.shape)
+        out = self.means[h, j].copy()
+        scale = self.scales[h, j]
+        live = scale > 0
+        if not live.any():
+            return out
+        z = rng.normal(size=int(live.sum()))
+        d = np.asarray(self.dfs)[h[live]]
+        t = np.isfinite(d)
+        if t.any():
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                mult = np.sqrt(d[t] / rng.chisquare(d[t]))
+                z[t] = np.where(z[t] == 0, 0.0, z[t] * mult)
+        out[live] += scale[live] * z
+        return out
