@@ -592,18 +592,26 @@ def verify_v3_claim(
     suite: str | None = None,
     submission_id: str | None = None,
     ttl_minutes: int | None = None,
+    tier: str | None = None,
+    verification_tier: str | None = None,
+    backend: str | None = None,
+    crown_only: bool | None = None,
     url: str | None = None,
     token: str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
     """Atomically lease the next queued v3 submission for independent verification."""
     body: dict[str, Any] = {}
+    eff_tier = verification_tier if verification_tier is not None else tier
     for k, v in (
         ("arena", arena),
         ("profile", profile),
         ("suite", suite),
         ("submission_id", submission_id),
         ("ttl_minutes", ttl_minutes),
+        ("tier", eff_tier),
+        ("backend", backend),
+        ("crown_only", crown_only),
     ):
         if v is not None:
             body[k] = v
@@ -615,13 +623,22 @@ def verify_v3_result(
     lease_token: str,
     passed: bool,
     *,
+    verification_tier: str | None = None,
+    backend: str | None = None,
+    verifier_meta: dict[str, Any] | None = None,
     url: str | None = None,
     token: str | None = None,
     timeout: float = 15.0,
     **verdict: Any,
 ) -> dict[str, Any] | None:
-    """Post an independent verification verdict (``passed=True`` -> verified; ``passed=False`` -> disputed)."""
+    """Post an independent verification verdict (``passed=True`` -> verified/community; ``passed=False`` -> disputed)."""
     body: dict[str, Any] = {"lease_token": lease_token, "passed": bool(passed), **verdict}
+    if verification_tier is not None:
+        body["verification_tier"] = verification_tier
+    if backend is not None:
+        body["backend"] = backend
+    if verifier_meta is not None:
+        body["verifier_meta"] = verifier_meta
     return _request_json("POST", f"/api/verify/{_q(submission_id)}/result", body, url=url, token=token, timeout=timeout)
 
 

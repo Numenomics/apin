@@ -320,7 +320,7 @@ def test_stanli_adapter_graceful_missing_and_mocked_alignment(monkeypatch: pytes
     sub, metrics = run_stanli_baseline(
         case_id="eight_schools_noncentered",
         stan_file="models/eight_schools_noncentered.stan",
-        data_file="data/eight_schools.json",
+        data_file="models/data/eight_schools.json",
         param_names=("theta.1", "theta.2", "theta.3", "mu"),
         chains=2,
         warmup=20,

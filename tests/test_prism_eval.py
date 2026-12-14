@@ -1,4 +1,4 @@
-"""Unit tests for `apin_eval.prism_eval` and `contenders_cascade.prism_contender`."""
+"""Unit tests for `apin_eval.prism_eval` and `apin_eval.contenders.prism_contender`."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from apin_eval.sbi import (
     PriorOnlyNegativeControl,
     RepeatedInferenceOutput,
 )
-from contenders_cascade.prism_contender import PrismContender
+from apin_eval.contenders.prism_contender import PrismContender
 
 
 def test_prism_panels_and_reference_posteriors_well_formed() -> None:
@@ -197,8 +197,8 @@ def test_prism_variable_n_set_generalization_and_multimodal_oracle_polish(
 
 def test_prism_rust_ffi_when_built(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify end-to-end native Rust `numenomics_prism_*` C-ABI when `libnumenomics_ffi.so` exists."""
-    from contenders_cascade import _native
-    from contenders_cascade.prism_contender import _PRISM_DENSE_SYMBOLS
+    from apin_eval.contenders import _native
+    from apin_eval.contenders.prism_contender import _PRISM_DENSE_SYMBOLS
 
     path = _native.resolve_default_lib_path()
     if not path.is_file():
@@ -619,7 +619,7 @@ def test_prism_csr_and_batched_ffi_layout():
     from types import SimpleNamespace
 
     from apin_eval.prism_eval import build_shared_simulation_bank
-    from contenders_cascade import prism_contender as prism
+    from apin_eval.contenders import prism_contender as prism
 
     bank = build_shared_simulation_bank(make_exchangeable_normal_varn_structured(n_min=4, n_max=8), 32, 1)
     flat, offsets = prism._pack_csr_sets(bank.ys_sets, bank.item_dim)

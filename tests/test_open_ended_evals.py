@@ -1254,3 +1254,49 @@ def test_short_chains_and_failed_replicate_rhat_status() -> None:
     row = payload["metrics"]["cases"][0]
     assert row["split_rhat_status"] == "non_finite"
     assert row["max_split_rhat"] is None
+
+
+def test_gpu_t4_scorecard_records_referee_scoring_error_distinctly(monkeypatch: pytest.MonkeyPatch) -> None:
+    import scripts.colab_bench_gpu_t4 as g4
+    from apin_eval.contracts import RunSubmission
+    from apin_eval.panels import build_frontier_panel
+
+    pc = build_frontier_panel()[0]
+    spec = pc.case_spec
+    target = pc.target
+    rng = np.random.default_rng(7)
+    subs = [
+        RunSubmission(
+            method_id="test_sampler",
+            case_id=spec.case_id,
+            run_id=r,
+            draws=rng.normal(size=(128, target.dim)),
+            chains=rng.normal(size=(2, 64, target.dim)),
+            wall_seconds=0.1,
+            status="ok",
+        )
+        for r in range(2)
+    ]
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("referee harness boom")
+
+    monkeypatch.setattr(g4, "_get_case_referee", _boom)
+    payload = g4._scorecard_to_payload(
+        method_id="test_sampler",
+        role="contender",
+        precision="fp64",
+        timing_mode="cold_compile",
+        access_contract="jaxpr",
+        method_summary="test",
+        cases=[spec],
+        subs=subs,
+        gpu_meta={"gpu": "test"},
+        targets_by_case={spec.case_id: target},
+        referee_cache={},
+    )
+    row = payload["metrics"]["cases"][0]
+    assert row["status"] == "scoring_error"
+    assert row["bias_ess"] is None
+    assert "RuntimeError: referee harness boom" in row["scoring_error"]
+    assert spec.case_id in payload["metrics"]["scoring_errors"]

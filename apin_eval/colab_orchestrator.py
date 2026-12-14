@@ -33,6 +33,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -890,11 +891,139 @@ def _run_isolated_inproc_peer(
         return out
 
 
+def _file_sha256(path: Path | str | None) -> str | None:
+    """Return lowercase SHA-256 hex digest for an existing regular file, else None."""
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_worker_binary(spec: str | Path | None) -> Path | None:
+    """Resolve a numenomics/bridgestan method spec or binary path to a concrete file if present."""
+    if not spec:
+        return None
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    if raw.startswith(("numenomics:", "bridgestan:")):
+        raw = raw.split(":", 1)[1].strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p.resolve()
+    found = shutil.which(raw)
+    return Path(found).resolve() if found else None
+
+
+def _git_head_sha(repo_dir: Path) -> str | None:
+    """Return HEAD commit SHA for a git repository directory, or None."""
+    if not repo_dir.is_dir():
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = res.stdout.strip()
+    if res.returncode == 0 and len(sha) >= 7:
+        return sha
+    return None
+
+
+def _resolve_numenomics_git_sha(worker_path: Path | None = None) -> str | None:
+    """Resolve the numenomics git commit SHA from env override, worker repo, or sibling repo."""
+    for env_key in ("APIN_NUMENOMICS_GIT_SHA", "NUMENOMICS_GIT_SHA"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    apin_root = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = []
+    env_repo = (os.environ.get("NUMENOMICS_REPO") or "").strip()
+    if env_repo:
+        candidates.append(Path(env_repo))
+    if worker_path is not None:
+        wp = worker_path.resolve()
+        for parent in wp.parents:
+            if parent == apin_root:
+                break
+            if (parent / ".git").exists():
+                candidates.append(parent)
+                break
+    sibling = apin_root.parent / "numenomics"
+    candidates.append(sibling)
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or resolved == apin_root:
+            continue
+        seen.add(resolved)
+        sha = _git_head_sha(resolved)
+        if sha:
+            return sha
+    return None
+
+
+def _extract_worker_provenance(
+    methods: Sequence[str],
+    budget: Mapping[str, Any] | None = None,
+    *,
+    rows: Sequence[Mapping[str, Any]] = (),
+    shards: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str | None, str | None]:
+    """Return (numenomics_git_sha, worker_sha256) from shard/row provenance or local worker/repo."""
+    git_sha: str | None = None
+    worker_sha: str | None = None
+    for sr in shards:
+        prov = sr.get("provenance") if isinstance(sr, Mapping) else None
+        if isinstance(prov, Mapping):
+            if git_sha is None and prov.get("numenomics_git_sha"):
+                git_sha = str(prov["numenomics_git_sha"])
+            if worker_sha is None and prov.get("worker_sha256"):
+                worker_sha = str(prov["worker_sha256"])
+    for r in rows:
+        if git_sha is None and r.get("numenomics_git_sha"):
+            git_sha = str(r["numenomics_git_sha"])
+        if worker_sha is None and r.get("worker_sha256"):
+            worker_sha = str(r["worker_sha256"])
+    worker_path: Path | None = None
+    for m in methods:
+        if m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")):
+            spec = m if ":" in m else ((budget or {}).get("numenomics_worker") or "numenomics-worker")
+            worker_path = _resolve_worker_binary(spec)
+            if worker_path is not None:
+                break
+    if worker_sha is None and worker_path is not None:
+        worker_sha = _file_sha256(worker_path)
+    if git_sha is None and (
+        worker_path is not None
+        or any(m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")) for m in methods)
+    ):
+        git_sha = _resolve_numenomics_git_sha(worker_path)
+    return git_sha, worker_sha
+
+
 def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
     if m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")):
         from .baselines.numenomics_adapter import run_numenomics_metered_stan
 
         worker = m.split(":", 1)[1] if ":" in m else (cb.numenomics_worker or "numenomics-worker")
+        worker_path = _resolve_worker_binary(worker)
         real_so, compile_s = _precompiled_real_so(stan_file)
         out = run_numenomics_metered_stan(
             case_id=cell.case_id,
@@ -912,6 +1041,8 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             config_file=cb.numenomics_config,
         )
         out["compile_seconds"] = compile_s
+        out["worker_sha256"] = _file_sha256(worker_path)
+        out["numenomics_git_sha"] = _resolve_numenomics_git_sha(worker_path)
         return out
     if m in ("nutpie", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
@@ -1061,6 +1192,11 @@ def run_worker(
         rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
     after = probe()
     drift = calibration_drift(before, after)
+    numenomics_git_sha, worker_sha256 = _extract_worker_provenance(
+        shard_doc.get("methods") or (),
+        shard_doc.get("budget"),
+        rows=rows,
+    )
     return {
         "schema": SHARD_RESULT_SCHEMA,
         "plan_id": shard_doc["plan_id"],
@@ -1069,6 +1205,10 @@ def run_worker(
         "calibration": {"before_s": before, "after_s": after, "drift": drift, "limit": DRIFT_LIMIT},
         "quarantined": bool(drift > DRIFT_LIMIT),
         "runtime": _runtime_meta(),
+        "provenance": {
+            "numenomics_git_sha": numenomics_git_sha,
+            "worker_sha256": worker_sha256,
+        },
         "rows": rows,
     }
 
@@ -1200,11 +1340,19 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
             if v.get("reliability")
         ]
         rankings[cid] = [s.method_id for s in rank_methods(st)]
+    numenomics_git_sha, worker_sha256 = _extract_worker_provenance(
+        plan.get("methods") or (),
+        plan.get("budget"),
+        rows=rows,
+        shards=shard_results,
+    )
     doc: dict[str, Any] = {
         "schema": RUN_SCHEMA,
         "plan_id": plan["plan_id"],
         "split": plan.get("split"),
         "hardware_profile": hardware_profile(int(plan["budget"].get("threads", DEFAULT_THREADS))),
+        "numenomics_git_sha": numenomics_git_sha,
+        "worker_sha256": worker_sha256,
         "budget": {k: plan["budget"][k] for k in _COLLECTED_BUDGET_KEYS if k in plan["budget"]},
         "n_draws": plan["n_draws"],
         "methods": plan["methods"],

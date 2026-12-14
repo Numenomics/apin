@@ -1,226 +1,327 @@
 schema_version: 2
 description: >
   Machine-readable Codex index for Numenomics/apin v3.
-  Tier 1 repositories live in .gitmodules under upstream/.
-  Tier 2 repositories stay out of .gitmodules and are shallow-cloned on demand
-  into gitignored .codex_cache/ by exact commit SHA.
+  Tier 1 repositories are the exact 7 active Git submodules in .gitmodules under upstream/,
+  each pinned to its exact gitlink commit SHA.
+  Tier 2 repositories are external reference packages (not in .gitmodules) that may be
+  shallow-cloned on demand into gitignored .codex_cache/ (pinned by commit SHA when locked,
+  or commit: null when tracked as an external reference).
   Tier 3 repositories are license-quarantined (never cloned; paper-only).
 
 repositories:
-  # --- Tier 1: Executable & Patchable Upstreams (.gitmodules) ---
-  - id: nuts-rs
+  # --- Tier 1: Active Git Submodules (.gitmodules, upstream/*) ---
+  - id: cmdstan
     tier: 1
+    source_kind: submodule
+    url: https://github.com/sims1253/cmdstan.git
+    license: BSD-3-Clause
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/cmdstan
+    commit: 6380837b29564e6f45045b1fa24f12a1ca52c7f7
+    axes: [1, 8]
+    role: Canonical Stan C++ CLI driver (NUTS, Pathfinder) used for CPU peer baselines
+
+  - id: stan
+    tier: 1
+    source_kind: submodule
+    url: https://github.com/sims1253/stan.git
+    license: BSD-3-Clause
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/stan
+    commit: d13c50c0fe7e4a4c387b727b81246cee2541a320
+    axes: [1, 3, 8]
+    role: Core Stan MCMC / HMC / NUTS C++ library
+
+  - id: math
+    tier: 1
+    source_kind: submodule
+    url: https://github.com/sims1253/math.git
+    license: BSD-3-Clause
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/math
+    commit: e355b1453592d8758ed412d9e074642b74dbfc41
+    axes: [1, 8]
+    role: Stan Math reverse-mode autodiff & probability density kernels
+
+  - id: stanc3
+    tier: 1
+    source_kind: submodule
+    url: https://github.com/sims1253/stanc3.git
+    license: BSD-3-Clause
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/stanc3
+    commit: d2081e6704bd03d90a9ba33e1e3bd0dc7084315a
+    axes: [1, 8]
+    role: Stan-to-C++ compiler (gathered-pcm-emit branch)
+
+  - id: bridgestan
+    tier: 1
+    source_kind: submodule
+    url: https://github.com/sims1253/bridgestan.git
+    license: BSD-3-Clause
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/bridgestan
+    commit: 16e7b3e80c0137d7be3475786e3c4c63db73ba14
+    axes: [1, 8]
+    role: C/Python/Rust log-density & gradient bridge for compiled Stan models
+
+  - id: walnutpie
+    tier: 1
+    source_kind: submodule
+    url: https://github.com/sims1253/walnutpie.git
+    license: MIT
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/walnutpie
+    commit: 43b6435cef883b04af29be4031fb7d36bfcc024b
+    axes: [1, 3, 5]
+    role: C++ WALNUTS sampler (within-orbit dyadic step-size adaptation)
+
+  - id: posteriordb
+    tier: 1
+    source_kind: submodule
+    url: https://github.com/stan-dev/posteriordb.git
+    license: BSD-3-Clause
+    reuse_policy: direct_port_with_attribution
+    checkout: upstream/posteriordb
+    commit: 28f8d3d6e975315f42aa274a8399f21e07a43b30
+    axes: [8]
+    role: Canonical Stan posterior models, datasets, and reference posterior draws
+
+  # --- Tier 2: External Reference Packages & On-Demand Codex Cache (.codex_cache/, NOT in .gitmodules) ---
+  - id: nuts-rs
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/pymc-devs/nuts-rs
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/nuts-rs
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/nuts-rs
+    commit: null
     axes: [1, 2, 3, 4, 8]
     role: Primary Rust trait substrate (NUTS, low-rank Fisher, WALNUTS, MCLMC, BridgeStan)
 
   - id: nutpie
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/pymc-devs/nutpie
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/nutpie
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/nutpie
+    commit: null
     axes: [1, 2, 7]
     role: Python driver & flow-adaptation wrapper around nuts-rs
 
   - id: blackjax
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/blackjax-devs/blackjax
     license: Apache-2.0
     reuse_policy: clean_room_from_paper
-    checkout: upstream/blackjax
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/blackjax
+    commit: null
     axes: [1, 3, 4, 5, 6, 7]
     role: Post-NUTS dynamics (MAMS, MCLMC, LAPS, ChEES, MEADS, GIST, Barker, ESS, higher-order integrators)
 
   - id: inference-gym
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/tensorflow/probability
     license: Apache-2.0
     reuse_policy: clean_room_from_paper
-    checkout: upstream/probability
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/probability
+    commit: null
     axes: [5, 8]
     role: Inference Gym ground truth (spinoffs/inference_gym) + SNAPER-HMC
 
   - id: advancedhmc-jl
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/TuringLang/AdvancedHMC.jl
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/AdvancedHMC.jl
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/AdvancedHMC.jl
+    commit: null
     axes: [1, 4, 5, 7]
     role: Modular Integrator x Metric x Trajectory x Adaptation + Woodbury metric
 
   - id: pathfinder-jl
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/mlcolab/Pathfinder.jl
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/Pathfinder.jl
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/Pathfinder.jl
+    commit: null
     axes: [1, 7]
     role: Multi-path Pathfinder + PSIS warmup initialization & inverse-Hessian Woodbury seeding
 
   - id: advancedvi-jl
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/TuringLang/AdvancedVI.jl
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/AdvancedVI.jl
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/AdvancedVI.jl
+    commit: null
     axes: [1, 7]
     role: Batch-and-Match score-based Fisher Gaussian VI for fast warmup metrics
 
   - id: bayes-kit
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/flatironinstitute/bayes-kit
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/bayes-kit
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/bayes-kit
+    commit: null
     axes: [3]
     role: Readable DR-HMC & diagnostic references
 
   - id: drghmc
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/giladturok/drghmc
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/drghmc
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/drghmc
+    commit: null
     axes: [3, 5]
     role: Delayed Rejection Generalized HMC (partial momentum refresh) for funnels
 
   - id: walnuts-proto
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/bob-carpenter/walnuts
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/walnuts
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/walnuts
+    commit: null
     axes: [3]
     role: Original WALNUTS within-orbit dyadic step-size prototype
 
   - id: emcee
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/dfm/emcee
     license: MIT
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/emcee
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/emcee
+    commit: null
     axes: [5, 6]
     role: Canonical affine-invariant ensemble baseline for posterior inference
 
   - id: posterior
-    tier: 1
+    tier: 2
+    source_kind: external_reference
     url: https://github.com/stan-dev/posterior
     license: BSD-3-Clause
     reuse_policy: direct_port_with_attribution
-    checkout: upstream/posterior
-    commit: PIN_AT_SLICE_5
+    checkout: .codex_cache/posterior
+    commit: null
     axes: [8]
     role: Canonical Stan-compatible R-hat, folded/nested R-hat, bulk/tail ESS, MCSE
 
-  # --- Tier 2: Pinned On-Demand Codex Cache (.codex_cache/, NOT in .gitmodules) ---
   - id: mpart
     tier: 2
+    source_kind: external_reference
     url: https://github.com/MeasureTransport/MParT
     license: BSD-3-Clause
     reuse_policy: direct_port_with_attribution
     checkout: .codex_cache/MParT
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [2, 7]
     role: Monotone polynomial / linearized-Hermite triangular Knothe-Rosenblatt maps
 
   - id: mici
     tier: 2
+    source_kind: external_reference
     url: https://github.com/matt-graham/mici
     license: MIT
     reuse_policy: direct_port_with_attribution
     checkout: .codex_cache/mici
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [3, 4]
     role: SoftAbs Hessian regularization, implicit midpoint + reversibility check, RATTLE
 
   - id: nrpt
     tier: 2
+    source_kind: external_reference
     url: https://github.com/Estep-Bingham-Lab/nrpt
     license: Apache-2.0
     reuse_policy: clean_room_from_paper
     checkout: .codex_cache/nrpt
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [6]
     role: Non-reversible parallel tempering (DEO swaps + Lambda ladder)
 
   - id: flowjax
     tier: 2
+    source_kind: external_reference
     url: https://github.com/danielward27/flowjax
     license: MIT
     reuse_policy: direct_port_with_attribution
     checkout: .codex_cache/flowjax
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [2, 7]
     role: Rational-quadratic splines & coupling flows for FisherLoss warmup
 
   - id: flowmc
     tier: 2
+    source_kind: external_reference
     url: https://github.com/GW-JAX-Team/flowMC
     license: MIT
     reuse_policy: direct_port_with_attribution
     checkout: .codex_cache/flowMC
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [2, 6]
     role: Local gradient MCMC + global flow independence-MH proposals
 
   - id: numpyro
     tier: 2
+    source_kind: external_reference
     url: https://github.com/pyro-ppl/numpyro
     license: Apache-2.0
     reuse_policy: clean_room_from_paper
     checkout: .codex_cache/numpyro
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [2, 3, 5]
     role: Stackless iterative NUTS, NeuTraReparam, BarkerMH, AIES/ESS
 
   - id: optim-jl
     tier: 2
+    source_kind: external_reference
     url: https://github.com/JuliaNLSolvers/Optim.jl
     license: MIT
     reuse_policy: direct_port_with_attribution
     checkout: .codex_cache/Optim.jl
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [1, 7]
     role: L-BFGS, SR1 negative-curvature updates, trust-region / Levenberg-Marquardt
 
   - id: shampoo-optimizers
     tier: 2
+    source_kind: external_reference
     url: https://github.com/facebookresearch/optimizers
     license: BSD-3-Clause
     reuse_policy: direct_port_with_attribution
     checkout: .codex_cache/optimizers
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [1]
     role: Kronecker-factored preconditioning (A x B) and matrix roots
 
   - id: optax
     tier: 2
+    source_kind: external_reference
     url: https://github.com/google-deepmind/optax
     license: Apache-2.0
     reuse_policy: clean_room_from_paper
     checkout: .codex_cache/optax
-    commit: PIN_AT_SYNC
+    commit: null
     axes: [1, 7]
     role: Composable transform algebra + L-BFGS zoom line search (Muon excluded)
 
   - id: zigzag-boomerang-jl
     tier: 2
+    source_kind: external_reference
     url: https://github.com/mschauer/ZigZagBoomerang.jl
     license: MIT
     reuse_policy: direct_port_with_attribution
@@ -285,7 +386,10 @@ cards:
       symbol: LowRankMassMatrixStrategy
     reuse_policy: direct_port_with_attribution
     evidence: [arXiv:2603.18845]
-    test_ids: [tier0_gaussian_rot, tier1_e1_lowrank_21, tier2_funnel_neck]
+    test_ids:
+      - tests/test_v3_slice1.py::test_core_and_frontier_exact_panels_build_and_score
+      - tests/test_v3_slice1.py::test_exact_funnel_10d_detects_neck_truncation
+      - tests/test_anti_gaming_spine.py::test_exact_iid_oracle_passes_all_six_frontier_geometries_at_least_95pct
 
   - id: walnuts-drghmc
     card: cards/walnuts-drghmc.md
@@ -310,7 +414,10 @@ cards:
       symbol: drghmc_step
     reuse_policy: direct_port_with_attribution
     evidence: [arXiv:2506.18746]
-    test_ids: [tier0_funnel_smoke, tier2_funnel_neck_invariance, tier2_rosenbrock]
+    test_ids:
+      - tests/test_v3_slice0.py::test_geometry_queries_funnel_tail_lp
+      - tests/test_v3_slice1.py::test_exact_funnel_10d_detects_neck_truncation
+      - tests/test_friends_stan.py::test_gp_funnel_sample_exact_and_grid_coverage
 
   - id: mpart-monotone-transport
     card: cards/mpart-monotone-transport.md
@@ -335,7 +442,10 @@ cards:
       symbol: CreateTriangular
     reuse_policy: direct_port_with_attribution
     evidence: [MeasureTransport/MParT]
-    test_ids: [tier0_missing_jacobian_check, tier2_banana_invariance, tier2_student_t_tails]
+    test_ids:
+      - tests/test_v3_slice3.py::test_evidence_case_enforces_normalized_jacobian_contract
+      - tests/test_v3_slice1.py::test_heavy_tail_student_t_moment_safe_scoring
+      - tests/test_frontier_stan.py::test_salted_mirror_matches_target_density
 
   - id: mams-microcanonical
     card: cards/mams-microcanonical.md
@@ -360,7 +470,9 @@ cards:
       symbol: build_kernel
     reuse_policy: clean_room_from_paper
     evidence: [arXiv:2212.08549, blackjax_mams]
-    test_ids: [tier0_joint_stationarity, tier2_high_dim_ladder]
+    test_ids:
+      - tests/test_open_ended_evals.py::test_exact_start_stationarity_passes_exact_and_catches_nonreversible_drift
+      - tests/test_referee_v2_redteam.py::test_rt1_exact_iid_passes_precision_across_dimensions
 
   - id: surrogate-and-ess
     card: cards/surrogate-and-ess.md
@@ -385,7 +497,10 @@ cards:
       symbol: build_kernel
     reuse_policy: clean_room_from_paper
     evidence: [Rasmussen2003, Murray2010, CabezasNemeth2023]
-    test_ids: [tier0_gaussian_rot, tier2_l5_density_only, tier2_heavy_tails]
+    test_ids:
+      - tests/test_v3_slice0.py::test_functionals_scale_invariance_and_heavy_tails
+      - tests/test_v3_slice1.py::test_heavy_tail_student_t_moment_safe_scoring
+      - tests/test_v3_slice1.py::test_core_and_frontier_exact_panels_build_and_score
 
   - id: nrpt-deo-tempering
     card: cards/nrpt-deo-tempering.md
@@ -410,7 +525,9 @@ cards:
       symbol: deo_swap_step
     reuse_policy: clean_room_from_paper
     evidence: [Syed2022_NRPT]
-    test_ids: [tier2_tempered_mixture_invariance, tier2_multimodal_column]
+    test_ids:
+      - tests/test_anti_gaming_spine.py::test_mode_hopping_spoofer_caught_on_bimodal_2d_and_multimodal_4d
+      - tests/test_referee_v2_redteam.py::test_rt4_random_single_mode_hopper_is_silent_fail
 
   - id: pdmp-boomerang-zigzag
     card: cards/pdmp-boomerang-zigzag.md
@@ -435,4 +552,6 @@ cards:
       symbol: pdmp_inner
     reuse_policy: direct_port_with_attribution
     evidence: [Bierkens2020_Boomerang, Corbella2022_AutoZigZag]
-    test_ids: [tier0_joint_stationarity, tier1_high_dim_ladder]
+    test_ids:
+      - tests/test_open_ended_evals.py::test_exact_start_stationarity_passes_exact_and_catches_nonreversible_drift
+      - tests/test_referee_v2_redteam.py::test_rt1_exact_iid_passes_precision_across_dimensions

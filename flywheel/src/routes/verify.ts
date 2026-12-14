@@ -61,6 +61,37 @@ const BACKEND_SET = new Set<string>(VERIFY_BACKENDS);
 
 type LeaseMode = "legacy" | "community" | "crown" | "canary";
 
+interface OfficialPromotionTransition {
+  attemptKind: VerifyKind;
+  newState: "verified" | "disputed";
+  newTier: VerificationTier;
+}
+
+/**
+ * Unified 3-tier promotion state machine (`claimed -> community -> official` / `verified`).
+ *
+ * - Community mode (`leaseMode === "community"` or explicit `requestedTier === "community"`):
+ *   handled via 2-donor quorum (`recomputeCommunityQuorum`), promoting `claimed -> community`
+ *   with `state = 'claimed'` and `frontier_step = 0` (or `claimed` / `disputed` on disagreement).
+ * - Official/crown/legacy mode:
+ *   - `passed === true` promotes to `verification_tier = "official"`, `state = "verified"`.
+ *   - `passed === false` marks `state = "disputed"` and keeps/demotes `verification_tier = "claimed"`
+ *     (never promoting a failed crown verdict to `"official"`).
+ */
+function resolveOfficialTransition(
+  leaseMode: Exclude<LeaseMode, "canary" | "community">,
+  passed: boolean,
+  existingTier: VerificationTier
+): OfficialPromotionTransition {
+  const isCrown = leaseMode === "crown";
+  const attemptKind: VerifyKind = isCrown ? "crown" : "challenger";
+  if (passed) {
+    return { attemptKind, newState: "verified", newTier: "official" };
+  }
+  const newTier: VerificationTier = isCrown ? "claimed" : existingTier === "official" ? "claimed" : existingTier;
+  return { attemptKind, newState: "disputed", newTier };
+}
+
 export function publicQueueFields(row: QueueRow) {
   const now = nowIso();
   return {
@@ -1056,6 +1087,24 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
     return out(400, { error: "invalid_source_sha256", detail: "source_sha256 must be 64 hex digits" });
   }
 
+  const requestedTierRaw = toNullableString(args.verification_tier);
+  if (requestedTierRaw && !TIER_SET.has(requestedTierRaw)) {
+    return out(400, { error: "invalid_verification_tier", allowed: [...VERIFICATION_TIERS] });
+  }
+  const requestedTier = requestedTierRaw as VerificationTier | null;
+  if (requestedTier === "official" && !isAdmin) {
+    return out(403, {
+      error: "forbidden_crown_only",
+      detail: "official crown promotion requires an admin (maintainer) token",
+    });
+  }
+
+  const requestedBackendRaw = toNullableString(args.backend);
+  if (requestedBackendRaw && !BACKEND_SET.has(requestedBackendRaw)) {
+    return out(400, { error: "invalid_backend", allowed: [...VERIFY_BACKENDS] });
+  }
+  const requestedBackend = requestedBackendRaw as VerifyBackend | null;
+
   const existing = await getSubmissionRow(db, submissionId);
   if (!existing) return out(404, { error: "not_found", id: submissionId });
 
@@ -1219,8 +1268,22 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
     if (gpuCheck.timing_mode) verifiedTimingMode = gpuCheck.timing_mode;
   }
 
-  // --- Community challenger verdict: ledger, then recompute the 2-donor quorum. ---
-  if (leaseMode === "community" && leaseRow) {
+  const effectiveBackend: VerifyBackend = requestedBackend ?? leaseBackend;
+  if (leaseMode === "community" && requestedTier === "official") {
+    return out(403, {
+      error: "forbidden_crown_only",
+      detail: "community leases cannot promote directly to official tier",
+    });
+  }
+  const effectiveMode: Exclude<LeaseMode, "canary"> =
+    leaseMode === "community" || (!isAdmin && requestedTier === "community")
+      ? "community"
+      : leaseMode === "crown"
+        ? "crown"
+        : "legacy";
+
+  // --- Community challenger verdict: ledger, then recompute the 2-donor quorum (claimed -> community). ---
+  if (effectiveMode === "community") {
     if (await alreadyAttempted(db, submissionId, p.handle, "challenger")) {
       return out(409, { error: "duplicate_attempt", detail: "this verifier already recorded a challenger attempt" });
     }
@@ -1229,7 +1292,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
       verifier: p.handle,
       verifierRole: "contributor",
       kind: "challenger",
-      backend: leaseBackend,
+      backend: effectiveBackend,
       incumbentId: incumbent.incId,
       incumbentSha256: incumbent.incSha,
       vp,
@@ -1239,8 +1302,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
       flagged: false,
       now,
     });
-    await runBatch(db, [
-      db.prepare("UPDATE verify_leases SET status = 'completed' WHERE lease_token_hash = ?").bind(leaseHash),
+    const releaseStmts = [
       db
         .prepare(
           `UPDATE verify_queue
@@ -1248,29 +1310,40 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
            WHERE submission_id = ? AND lease_token_hash = ?`
         )
         .bind(now, submissionId, leaseHash),
-    ]);
+    ];
+    if (leaseRow) {
+      releaseStmts.unshift(
+        db.prepare("UPDATE verify_leases SET status = 'completed' WHERE lease_token_hash = ?").bind(leaseHash)
+      );
+    }
+    await runBatch(db, releaseStmts);
     const quorum = await recomputeCommunityQuorum(db, submissionId, now, {
       failureMode,
       evalDigest: vf.eval_digest,
       metricsJson: effectiveMetrics,
       timingMode: verifiedTimingMode,
     });
-    const updated = await getSubmissionRow(db, submissionId);
+    const updated = (await getSubmissionRow(db, submissionId)) as SubmissionRow;
     return out(200, {
       ok: true,
       submission_id: submissionId,
       result: passed ? "pass" : "fail",
-      verification_tier: (updated as SubmissionRow).verification_tier,
+      state: updated.state,
+      verification_tier: updated.verification_tier,
+      backend: effectiveBackend,
       quorum_status: quorum.status,
       quorum_attempts: quorum.attempts,
       quorum_agreeing: quorum.agreeing,
-      submission: deserializeSubmission(updated as SubmissionRow),
+      submission: deserializeSubmission(updated),
     });
   }
 
-  // --- Crown / legacy verdict: single-pass official promotion on pass. ---
-  const isCrown = leaseMode === "crown";
-  const attemptKind: VerifyKind = isCrown ? "crown" : "challenger";
+  // --- Crown / legacy verdict: unified official promotion state machine (claimed|community -> official/verified). ---
+  const { attemptKind, newState, newTier } = resolveOfficialTransition(
+    effectiveMode,
+    passed,
+    existing.verification_tier
+  );
   if (await alreadyAttempted(db, submissionId, p.handle, attemptKind)) {
     // A repeated crown/legacy verdict by the same verifier cannot overwrite the ledger row.
     // (State checks above normally block this first for verified submissions.)
@@ -1281,7 +1354,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
     verifier: p.handle,
     verifierRole: isAdmin ? "admin" : "contributor",
     kind: attemptKind,
-    backend: leaseBackend,
+    backend: effectiveBackend,
     incumbentId: incumbent.incId,
     incumbentSha256: incumbent.incSha,
     vp,
@@ -1299,9 +1372,6 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   const nutLo = vp.paired_vs_nutpie_provided ? vp.paired_vs_nutpie_ci_lo : existing.paired_vs_nutpie_ci_lo;
   const nutHi = vp.paired_vs_nutpie_provided ? vp.paired_vs_nutpie_ci_hi : existing.paired_vs_nutpie_ci_hi;
   const biasEss = vp.bias_ess_provided ? vp.bias_ess_per_1k_evals : existing.bias_ess_per_1k_evals;
-  // Crown verdicts are official pass or fail; legacy passes are official, legacy fails stay claimed.
-  const newTier: VerificationTier = isCrown || passed ? "official" : existing.verification_tier;
-  const newState = passed ? "verified" : "disputed";
 
   const stmts = [
     db
@@ -1382,12 +1452,14 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   await runBatch(db, stmts);
 
   await recomputeViewFrontier(db, existing.arena, existing.hardware_profile, existing.suite);
-  const updated = await getSubmissionRow(db, submissionId);
+  const updated = (await getSubmissionRow(db, submissionId)) as SubmissionRow;
   return out(200, {
     ok: true,
     submission_id: submissionId,
     result: passed ? "pass" : "fail",
-    verification_tier: (updated as SubmissionRow).verification_tier,
-    submission: deserializeSubmission(updated as SubmissionRow),
+    state: updated.state,
+    verification_tier: updated.verification_tier,
+    backend: effectiveBackend,
+    submission: deserializeSubmission(updated),
   });
 };

@@ -10,7 +10,8 @@ Implements:
 - Honest FPR calibration on a separate calibration split + exact one-sided
   Clopper-Pearson 95% upper confidence bound on evaluation FPR (`scipy.stats.beta.ppf`).
 - Baseline & Contender:
-  * `hmc_smc_mmd_baseline`: short independent tempered SMC rerun + two-sample `asinh`-MMD.
+  * `nuts_mmd_baseline` (`HMCSMCMMDBaselineAuditor`): short independent dispersed multi-chain
+    NUTS rerun + two-sample `asinh`-MMD test.
   * `bayes_afl_auditor`: multi-probe oracle soundness auditor combining Pareto-k / Kish ESS
     weight-collapse & stall checks, IMQ Kernel Stein Discrepancy (KSD), tail/score-balance
     probes, and dispersed-basin ascent scouts.

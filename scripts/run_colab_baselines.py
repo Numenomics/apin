@@ -494,7 +494,7 @@ def run_peer_baselines(
                 if not getattr(pcase, "is_stan", False):
                     continue
                 stan_file = apin_root / "models" / f"{pcase.case_id}.stan"
-                data_file = apin_root / "data" / f"{pcase.case_id}.json"
+                data_file = apin_root / "models" / "data" / f"{pcase.case_id}.json"
                 if not stan_file.is_file():
                     continue
                 executed_case_ids.append(pcase.case_id)

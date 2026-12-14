@@ -383,3 +383,38 @@ def test_collect_excludes_zero_timeout_sentinel_from_median_evals() -> None:
     assert pc["median_evals"] == 4909873.0
     assert pc["median_grad_evals"] == 4909873.0
     assert pc["evals_source"] == "csv_n_leapfrog_proxy"
+    assert "numenomics_git_sha" in doc and doc["numenomics_git_sha"] is None
+    assert "worker_sha256" in doc and doc["worker_sha256"] is None
+
+
+def test_collect_records_numenomics_git_sha_and_worker_sha256(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import sys
+
+    from apin_eval.baselines import ROOT
+
+    case = "exact_bimodal_2d"
+    worker = tmp_path / "numenomics-worker"
+    worker.write_text(FAKE_WORKER.format(python=sys.executable, root=str(ROOT), case=case), encoding="utf-8")
+    worker.chmod(0o755)
+    expected_worker_sha = hashlib.sha256(worker.read_bytes()).hexdigest()
+    expected_git_sha = "deadbeef1234567890abcdef1234567890abcdef"
+
+    meter = tmp_path / "libapin_meter.so"
+    meter.write_bytes(b"")
+    monkeypatch.setenv("APIN_METER_SO", str(meter))
+    monkeypatch.setenv("APIN_NUMENOMICS_GIT_SHA", expected_git_sha)
+    monkeypatch.setattr(co, "_precompiled_real_so", lambda stan_file: (tmp_path / "real.so", 0.5))
+
+    plan = co.make_plan((case,), [f"numenomics:{worker}"], n_seeds=2, n_draws=400, n_null=40)
+    shard = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
+    res = co.run_worker(shard, tmp_path / "w", probe=lambda: 1.0, pairs=[(min(__import__("os").sched_getaffinity(0)), None)])
+    assert res["provenance"]["worker_sha256"] == expected_worker_sha
+    assert res["provenance"]["numenomics_git_sha"] == expected_git_sha
+
+    # Even if the worker file is removed before host-side collect(), shard provenance is preserved.
+    worker.unlink()
+    monkeypatch.delenv("APIN_NUMENOMICS_GIT_SHA", raising=False)
+    doc = co.collect(plan, [res])
+    assert doc["worker_sha256"] == expected_worker_sha
+    assert doc["numenomics_git_sha"] == expected_git_sha

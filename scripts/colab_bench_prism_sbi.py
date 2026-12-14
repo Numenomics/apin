@@ -35,8 +35,8 @@ from apin_eval.prism_eval import (
     make_exchangeable_normal_varn_structured,
 )
 from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
-from contenders_cascade.prism_contender import PrismContender
-from contenders_cascade.sbi_contender import CascadeRepeatedSolver
+from apin_eval.contenders.prism_contender import PrismContender
+from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
 
 def _methods(oracle, selection):

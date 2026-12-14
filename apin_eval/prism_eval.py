@@ -1454,7 +1454,7 @@ def _small_bank_npe(theta, y):
 def _adapt(method, oracle=False):
     if isinstance(method, OraclePolishedMethodWrapper):
         return OraclePolishedMethodWrapper(_adapt(method._inner), method_id=method.method_id)
-    from contenders_cascade.sbi_contender import CascadeRepeatedSolver
+    from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
     if isinstance(method, (AmortizedNPESolver, CascadeRepeatedSolver)):
         return _VectorBankAdapter(method, oracle and isinstance(method, CascadeRepeatedSolver))

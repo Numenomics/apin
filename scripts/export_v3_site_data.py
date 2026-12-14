@@ -2,7 +2,7 @@
 """Export measured apin v3 clean-slate Google Colab benchmark results to flywheel/public/data/v3_baseline.json.
 
 All numbers are loaded deterministically from the verified Google Colab run artifacts under
-`data/colab_runs/`:
+`flywheel/baselines/`:
   - `cpu_baselines_results.json` (cmdstan 2.40.0, stanli 0.34.0, walnutpie 0.0.3 on CPU-1 & CPU-N)
   - `cpu_baselines_patch.json` (stanli_nuts_cold, single_chain_hmc, bayessort, pathfinder_warp, nonlinear_annealing)
   - `cpu_nutpie_results.json` (nutpie 0.16.11 on CPU-1 core/frontier & CPU-N core)
@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-COLAB_DIR = ROOT / "data" / "colab_runs"
+COLAB_DIR = ROOT / "flywheel" / "baselines"
 DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
 RELEASE_ID = "v3-arena-v1"
 SNAPSHOT_DATE = "2026-12-14T06:00:00Z"
@@ -147,6 +147,39 @@ SOTA_BAKEOFF_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _derive_reliability(
+    raw: dict[str, Any],
+    metrics_obj: Any,
+    *,
+    arena: str,
+    role: str,
+    primary_score: float | None,
+    s_exploratory: Any,
+) -> str:
+    """Resolve Referee v2 reliability status (`ok` | `silent_fail` | `abstain`) for every exported run."""
+    for cand in (
+        raw.get("reliability"),
+        metrics_obj.get("reliability") if isinstance(metrics_obj, dict) else None,
+    ):
+        if cand in ("ok", "silent_fail", "abstain"):
+            return str(cand)
+    fm = str(raw.get("failure_mode") or "").strip().lower()
+    if fm == "abstain":
+        return "abstain"
+    if fm:
+        return "silent_fail"
+    if role == "negative_control" and (primary_score == 0.0 or raw.get("cert_violations")):
+        return "silent_fail"
+    if (
+        arena in ("posterior", "evidence", "optimum", "pde")
+        and primary_score is not None
+        and float(primary_score) <= 0.0
+        and (s_exploratory is None or float(s_exploratory) <= 0.0)
+    ):
+        return "silent_fail"
+    return "ok"
+
+
 def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize a raw Colab runner payload into the strict Flywheel v3 snapshot schema."""
     arena = raw["arena"]
@@ -247,6 +280,14 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     metrics_obj = raw.get("metrics", {})
     niche_scores = raw.get("niche_scores") or _derive_niche_scores(metrics_obj)
     parents = _normalize_parents(raw)
+    reliability = _derive_reliability(
+        raw,
+        metrics_obj,
+        arena=arena,
+        role=role,
+        primary_score=primary_score,
+        s_exploratory=raw.get("s_exploratory"),
+    )
 
     return {
         "id": run_id,
@@ -269,6 +310,7 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         "s_standard": raw.get("s_standard"),
         "s_precision": raw.get("s_precision"),
         "primary_score": primary_score,
+        "reliability": reliability,
         "wall_s_median": raw.get("wall_s_median"),
         "evals_median": raw.get("evals_median"),
         "n_replicates": raw.get("n_replicates"),
@@ -363,7 +405,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     lighthouse_sbi_reports: list[str] = []
     if (COLAB_DIR / "prism_lighthouse_sbi_results.json").is_file():
         ingest("prism_lighthouse_sbi_results.json")
-        lighthouse_sbi_reports.append("data/colab_runs/prism_lighthouse_sbi_results.json")
+        lighthouse_sbi_reports.append("flywheel/baselines/prism_lighthouse_sbi_results.json")
 
     # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
     ingest("cpu_numenomics_rust_results.json")
@@ -372,7 +414,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     open_v2_reports: list[str] = []
     if (COLAB_DIR / "frontier_open_v2_baselines.json").is_file():
         ingest("frontier_open_v2_baselines.json")
-        open_v2_reports.append("data/colab_runs/frontier_open_v2_baselines.json")
+        open_v2_reports.append("flywheel/baselines/frontier_open_v2_baselines.json")
 
     # 6. SOTA v0.5.0 paired bake-off artifacts (cpu-1, cpu-N, gpu-T4, and 7-model applied Friends split)
     def canonical_method(raw_m: str) -> str:
@@ -389,7 +431,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         p = COLAB_DIR / fname
         if not p.is_file():
             continue
-        rel = f"data/colab_runs/{fname}"
+        rel = f"flywheel/baselines/{fname}"
         sota_reports.append(rel)
         doc = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(doc, dict) and doc.get("schema") == "apin.run.v1":
@@ -457,6 +499,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                             "s_standard": share("Standard"),
                             "s_precision": share("Precision"),
                             "primary_score": share("Standard"),
+                            "reliability": pc.get("reliability"),
                             "wall_s_median": pc.get("median_wall_s"),
                             "evals_median": pc.get("median_evals"),
                             "metrics": metrics,
@@ -542,7 +585,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         m = r.get("metrics")
         if isinstance(m, dict):
             if m.get("schema") == "apin.run.v1":
-                for drop_k in ("source_file", "budget", "n_draws", "rungs", "median_n_rel", "predictive_summary"):
+                for drop_k in ("source_file", "budget", "n_draws", "rungs", "median_n_rel", "predictive_summary", "reliability"):
                     m.pop(drop_k, None)
                 if isinstance(m.get("bias_ess"), float):
                     m["bias_ess"] = round(m["bias_ess"], 4)
@@ -550,7 +593,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                     m["rmst_s"] = round(m["rmst_s"], 4)
                 r["method_summary"] = (
                     f"{r['method']} on {m.get('case')} ({r['hardware_profile']}, {m.get('split')} split); "
-                    f"reliability={m.get('reliability')}, bias_ess={m.get('bias_ess')}."
+                    f"reliability={r.get('reliability')}, bias_ess={m.get('bias_ess')}."
                 )
             elif r.get("eval_digest") == "v3-frontier-open-v2":
                 if r["suite"] != "frontier":
@@ -582,15 +625,15 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         "generated_at": SNAPSHOT_DATE,
         "source": "baseline_snapshot",
         "reports": [
-            "data/colab_runs/cpu_baselines_results.json",
-            "data/colab_runs/cpu_nutpie_results.json",
-            "data/colab_runs/cpu_papers_part1_extracted.json",
-            "data/colab_runs/cpu_papers_part2_results.json",
-            "data/colab_runs/gpu_t4_posterior_results.json",
-            "data/colab_runs/cpu_sbi_results.json",
-            "data/colab_runs/gpu_t4_sbi_results.json",
+            "flywheel/baselines/cpu_baselines_results.json",
+            "flywheel/baselines/cpu_nutpie_results.json",
+            "flywheel/baselines/cpu_papers_part1_extracted.json",
+            "flywheel/baselines/cpu_papers_part2_results.json",
+            "flywheel/baselines/gpu_t4_posterior_results.json",
+            "flywheel/baselines/cpu_sbi_results.json",
+            "flywheel/baselines/gpu_t4_sbi_results.json",
             *lighthouse_sbi_reports,
-            "data/colab_runs/cpu_numenomics_rust_results.json",
+            "flywheel/baselines/cpu_numenomics_rust_results.json",
             *open_v2_reports,
             *sota_reports,
         ],

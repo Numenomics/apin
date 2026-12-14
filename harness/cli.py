@@ -36,17 +36,130 @@ def _refusal(exc: flywheel.FlywheelError) -> str:
     return str(exc)
 
 
+def _find_pin_placeholders(obj: object, path: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, str):
+        if obj.strip().upper().startswith("PIN_"):
+            hits.append(f"{path}={obj!r}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{path}.{k}" if path else str(k)
+            hits.extend(_find_pin_placeholders(v, sub))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            hits.extend(_find_pin_placeholders(v, f"{path}[{i}]"))
+    return hits
+
+
+def _parse_gitmodules_paths(repo_root: Path) -> set[str]:
+    import configparser
+
+    gm = repo_root / ".gitmodules"
+    if not gm.is_file():
+        return set()
+    cp = configparser.ConfigParser()
+    cp.read(gm, encoding="utf-8")
+    paths: set[str] = set()
+    for sec in cp.sections():
+        p = cp.get(sec, "path", fallback="").strip()
+        if p:
+            paths.add(p)
+    return paths
+
+
+def _git_submodule_commits(repo_root: Path) -> dict[str, str]:
+    import subprocess
+
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return {}
+    commits: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        # Format: "<mode> <type> <sha>\t<path>"
+        meta, _, path = line.partition("\t")
+        parts = meta.split()
+        if len(parts) == 3 and parts[0] == "160000" and parts[1] == "commit":
+            commits[path.strip()] = parts[2].strip()
+    return commits
+
+
+def _test_function_names(test_file: Path, cache: dict[Path, set[str]]) -> set[str]:
+    import ast
+
+    if test_file not in cache:
+        tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(node.name)
+        cache[test_file] = names
+    return cache[test_file]
+
+
 def _validate_codex(index_path: Path) -> int:
+    import re
+
     try:
         import yaml
     except ImportError:
         raise SystemExit("PyYAML is required for `apin codex validate`")
     data = yaml.safe_load(index_path.read_text(encoding="utf-8"))
-    assert data.get("schema_version") == 2, "expected schema_version: 2"
+    if data.get("schema_version") != 2:
+        raise SystemExit("expected schema_version: 2")
+
+    pin_hits = _find_pin_placeholders(data)
+    if pin_hits:
+        raise SystemExit(f"unresolved PIN_* placeholder(s) in {index_path}: {', '.join(pin_hits[:10])}")
+
+    repo_root = index_path.resolve().parent.parent
+    sha_re = re.compile(r"^[0-9a-f]{40}$")
+    gitmodule_paths = _parse_gitmodules_paths(repo_root)
+    git_submodules = _git_submodule_commits(repo_root)
+
     repos = data.get("repositories") or []
     repo_ids = {r["id"] for r in repos}
-    assert len(repo_ids) == len(repos), "duplicate repo id in INDEX.yaml"
+    if len(repo_ids) != len(repos):
+        raise SystemExit("duplicate repo id in INDEX.yaml")
     tier3 = {r["id"] for r in repos if r.get("tier") == 3}
+
+    tier1_checkouts: set[str] = set()
+    for r in repos:
+        rid = r.get("id")
+        tier = r.get("tier")
+        checkout = r.get("checkout")
+        commit = r.get("commit")
+        if tier == 1:
+            if not isinstance(checkout, str) or not checkout.strip():
+                raise SystemExit(f"Tier 1 repo {rid!r} missing checkout path")
+            if gitmodule_paths and checkout not in gitmodule_paths:
+                raise SystemExit(f"Tier 1 repo {rid!r} checkout {checkout!r} is not in .gitmodules")
+            if not isinstance(commit, str) or not sha_re.match(commit):
+                raise SystemExit(f"Tier 1 repo {rid!r} must have a 40-char lowercase hex commit SHA, got {commit!r}")
+            if git_submodules:
+                expected_sha = git_submodules.get(checkout)
+                if expected_sha is None:
+                    raise SystemExit(f"Tier 1 repo {rid!r} checkout {checkout!r} has no gitlink in HEAD")
+                if commit != expected_sha:
+                    raise SystemExit(
+                        f"Tier 1 repo {rid!r} commit {commit} does not match gitlink {expected_sha} for {checkout}"
+                    )
+            tier1_checkouts.add(checkout)
+        elif tier == 2:
+            if isinstance(checkout, str) and checkout.startswith("upstream/"):
+                raise SystemExit(f"Tier 2 repo {rid!r} must not use submodule checkout path {checkout!r}")
+            if commit is not None and (not isinstance(commit, str) or not sha_re.match(commit)):
+                raise SystemExit(f"Tier 2 repo {rid!r} commit must be null or 40-char hex SHA, got {commit!r}")
+
+    if gitmodule_paths:
+        missing_submodules = sorted(gitmodule_paths - tier1_checkouts)
+        if missing_submodules:
+            raise SystemExit(f".gitmodules entries missing from Tier 1 in INDEX.yaml: {missing_submodules}")
+
     req_fields = {
         "id", "card", "axis", "arenas", "phase", "requires", "state_schema",
         "invariance_obligations", "cost", "incompatible_with", "source",
@@ -54,6 +167,8 @@ def _validate_codex(index_path: Path) -> int:
     }
     valid_arenas = _v3_ops.V3_ARENAS
     cards = data.get("cards") or []
+    func_cache: dict[Path, set[str]] = {}
+    tests_dir = (repo_root / "tests").resolve()
     for c in cards:
         missing = req_fields - set(c.keys())
         if missing:
@@ -69,6 +184,24 @@ def _validate_codex(index_path: Path) -> int:
             raise SystemExit(f"card {c['id']!r} references unknown repo {srepo!r}")
         if srepo in tier3:
             raise SystemExit(f"card {c['id']!r} references license-quarantined Tier 3 repo {srepo!r}")
+        test_ids = c.get("test_ids")
+        if not isinstance(test_ids, list) or not test_ids:
+            raise SystemExit(f"card {c['id']!r} must list at least one concrete test_id")
+        for tid in test_ids:
+            if not isinstance(tid, str) or "::" not in tid:
+                raise SystemExit(
+                    f"card {c['id']!r} test_id {tid!r} must use 'tests/<file>.py::<test_func>' format"
+                )
+            rel_file, func_name = tid.split("::", 1)
+            tfile = (repo_root / rel_file).resolve()
+            try:
+                tfile.relative_to(tests_dir)
+            except ValueError:
+                raise SystemExit(f"card {c['id']!r} test_id {tid!r} must resolve under tests/")
+            if not tfile.is_file():
+                raise SystemExit(f"card {c['id']!r} test_id {tid!r} points to missing file {rel_file}")
+            if func_name not in _test_function_names(tfile, func_cache):
+                raise SystemExit(f"card {c['id']!r} test_id {tid!r} function {func_name!r} not found in {rel_file}")
     print(f"codex valid: {len(repos)} repositories, {len(cards)} cards ({index_path})")
     return 0
 

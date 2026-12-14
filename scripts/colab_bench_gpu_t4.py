@@ -538,8 +538,11 @@ def _scorecard_to_payload(
         expected_replicates=2,
         verifier_stationarity_reports=verifier_stationarity_reports,
     )
-    # True RefereeV2 split-reference bias_ess per case (0.0 = measured failure, never None when active)
-    bias_by_case: dict[str, float] = {}
+    # True RefereeV2 split-reference bias_ess per case.
+    # Valid accuracy failures record 0.0; referee/harness exceptions are recorded
+    # distinctly as status="scoring_error" with bias_ess=None (never silently zeroed).
+    bias_by_case: dict[str, float | None] = {}
+    scoring_errors: dict[str, str] = {}
     if targets_by_case is not None and referee_cache is not None:
         from apin_eval.referee_v2 import evaluate_replicates
 
@@ -556,8 +559,9 @@ def _scorecard_to_payload(
                 _, report = evaluate_replicates(ref, [(_thin_to_cap(s.draws), None) for s in ss])
                 v = float(report.bias_ess)
                 bias_by_case[cid] = v if math.isfinite(v) else 0.0
-            except Exception:
-                bias_by_case[cid] = 0.0
+            except Exception as exc:
+                bias_by_case[cid] = None
+                scoring_errors[cid] = f"{type(exc).__name__}: {exc}"
 
     matrix: dict[str, dict[str, float | None]] = {}
     for rung in DEFAULT_RUNGS:
@@ -599,23 +603,33 @@ def _scorecard_to_payload(
             if (rhats_finite and not has_nonfinite_rhat and not has_failed_rep and worst_rhat_status in (None, "ok"))
             else None
         )
-        case_rows.append(
-            {
-                "case": cid,
-                "bias_ess": (round(float(bias_by_case.get(cid, 0.0)), 4) if targets_by_case is not None else None),
-                "ok": f"{cs.n_ok}/{cs.n_runs}",
-                "wall_s": round(float(cs.median_wall_s), 4) if math.isfinite(cs.median_wall_s) else None,
-                "mean_err": round(float(cs.median_mean_err), 4) if math.isfinite(cs.median_mean_err) else None,
-                "spread_err": round(float(cs.median_spread_err), 4) if math.isfinite(cs.median_spread_err) else None,
-                "tail_err": round(float(cs.median_tail_err), 4) if math.isfinite(cs.median_tail_err) else None,
-                "query_err": round(float(cs.median_query_err), 4) if math.isfinite(cs.median_query_err) else None,
-                "asinh_mmd": round(float(cs.median_mmd), 4) if (cs.median_mmd is not None and math.isfinite(cs.median_mmd)) else None,
-                "min_ess_bulk": round(float(np.median(ess_b)), 2) if ess_b else None,
-                "min_ess_tail": round(float(np.median(ess_t)), 2) if ess_t else None,
-                "max_split_rhat": max_rhat_out,
-                "split_rhat_status": worst_rhat_status,
-            }
-        )
+        scoring_err = scoring_errors.get(cid)
+        if targets_by_case is None:
+            bias_val: float | None = None
+        elif scoring_err is not None:
+            bias_val = None
+        else:
+            raw_bias = bias_by_case.get(cid, 0.0)
+            bias_val = round(float(raw_bias), 4) if raw_bias is not None else None
+        case_row: dict[str, Any] = {
+            "case": cid,
+            "status": "scoring_error" if scoring_err is not None else "ok",
+            "bias_ess": bias_val,
+            "ok": f"{cs.n_ok}/{cs.n_runs}",
+            "wall_s": round(float(cs.median_wall_s), 4) if math.isfinite(cs.median_wall_s) else None,
+            "mean_err": round(float(cs.median_mean_err), 4) if math.isfinite(cs.median_mean_err) else None,
+            "spread_err": round(float(cs.median_spread_err), 4) if math.isfinite(cs.median_spread_err) else None,
+            "tail_err": round(float(cs.median_tail_err), 4) if math.isfinite(cs.median_tail_err) else None,
+            "query_err": round(float(cs.median_query_err), 4) if math.isfinite(cs.median_query_err) else None,
+            "asinh_mmd": round(float(cs.median_mmd), 4) if (cs.median_mmd is not None and math.isfinite(cs.median_mmd)) else None,
+            "min_ess_bulk": round(float(np.median(ess_b)), 2) if ess_b else None,
+            "min_ess_tail": round(float(np.median(ess_t)), 2) if ess_t else None,
+            "max_split_rhat": max_rhat_out,
+            "split_rhat_status": worst_rhat_status,
+        }
+        if scoring_err is not None:
+            case_row["scoring_error"] = scoring_err
+        case_rows.append(case_row)
 
     s_exp = matrix["Exploratory"]["weighted_avg"]
     s_std = matrix["Standard"]["weighted_avg"]
@@ -660,6 +674,11 @@ def _scorecard_to_payload(
             "matrix": matrix,
             "cases": case_rows,
             "gpu": gpu_meta,
+            **(
+                {"scoring_errors": dict(scoring_errors)}
+                if scoring_errors
+                else {}
+            ),
             **(
                 {"protocol": dict(_GPU_POSTERIOR_PROTOCOLS[method_id])}
                 if method_id in _GPU_POSTERIOR_PROTOCOLS

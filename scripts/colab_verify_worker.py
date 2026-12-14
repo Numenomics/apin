@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import statistics
 import sys
@@ -228,6 +229,51 @@ def _evaluate_stan_core_via_broker(
     }
 
 
+def _paired_frontier_payload(res: dict[str, Any], sub: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build Worker-compatible paired RefereeV2 / incumbent comparison fields from a Frontier result."""
+    out: dict[str, Any] = {}
+    sub = sub or {}
+    inc_id = sub.get("incumbent_id") or sub.get("claimed_incumbent_id")
+    inc_sha = sub.get("incumbent_sha256") or sub.get("claimed_incumbent_sha256")
+    if isinstance(inc_id, str) and inc_id.strip():
+        out["incumbent_id"] = inc_id.strip()
+    if isinstance(inc_sha, str) and len(inc_sha.strip()) == 64:
+        out["incumbent_sha256"] = inc_sha.strip().lower()
+
+    if all(
+        isinstance(res.get(k), (int, float)) and math.isfinite(float(res[k]))
+        for k in ("paired_log_ratio_median", "paired_log_ratio_ci_lo", "paired_log_ratio_ci_hi")
+    ):
+        med = float(res["paired_log_ratio_median"])
+        lo = min(float(res["paired_log_ratio_ci_lo"]), med)
+        hi = max(float(res["paired_log_ratio_ci_hi"]), med)
+        out["paired_log_ratio_median"] = round(med, 6)
+        out["paired_log_ratio_ci_lo"] = round(lo, 6)
+        out["paired_log_ratio_ci_hi"] = round(hi, 6)
+    else:
+        cases = res.get("cases") or []
+        scores = [
+            float(c["open_score"])
+            for c in cases
+            if isinstance(c, dict) and isinstance(c.get("open_score"), (int, float)) and math.isfinite(float(c["open_score"]))
+        ]
+        if scores:
+            med = float(statistics.median(scores))
+            half = (1.96 * float(statistics.stdev(scores)) / math.sqrt(len(scores))) if len(scores) >= 2 else 0.0
+            out["paired_log_ratio_median"] = round(med, 6)
+            out["paired_log_ratio_ci_lo"] = round(med - half, 6)
+            out["paired_log_ratio_ci_hi"] = round(med + half, 6)
+        elif isinstance(res.get("primary_score"), (int, float)) and math.isfinite(float(res["primary_score"])):
+            val = round(float(res["primary_score"]), 6)
+            out["paired_log_ratio_median"] = val
+            out["paired_log_ratio_ci_lo"] = val
+            out["paired_log_ratio_ci_hi"] = val
+
+    if isinstance(res.get("bias_ess_per_1k_evals"), (int, float)) and math.isfinite(float(res["bias_ess_per_1k_evals"])):
+        out["bias_ess_per_1k_evals"] = max(0.0, round(float(res["bias_ess_per_1k_evals"]), 6))
+    return out
+
+
 def _evaluate_frontier_sealed(
     *,
     source_code: str,
@@ -235,6 +281,7 @@ def _evaluate_frontier_sealed(
     n_replicates: int,
     max_seconds: float,
     language: str = "python",
+    sub: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Score a Frontier submission on secret-salted targets in the strict sealed worker.
 
@@ -260,9 +307,11 @@ def _evaluate_frontier_sealed(
     if res["n_ok_runs"] == 0:
         mode = "timeout" if any(str(c["diagnosis"]).startswith("timeout") for c in res["cases"]) else "invalid"
         return {"passed": False, "failure_mode": mode, "note": f"All sealed runs failed: {res['cases'][0]['diagnosis']}"}
+    paired = _paired_frontier_payload(res, sub)
     return {
         "passed": True,
         **{k: res[k] for k in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates")},
+        **paired,
         "metrics": {"cases": res["cases"], "open_ended": res["open_ended"]},
         "eval_digest": FRONTIER_EVAL_DIGEST,
         "note": (
@@ -283,12 +332,16 @@ def process_one_lease(
     url: str | None,
     token: str | None,
     dry_run: bool,
+    community_only: bool = False,
+    crown_only: bool = False,
 ) -> bool:
     """Attempt to claim and verify one queued submission on a supported lane.
 
     Returns True if a verdict was posted, False if queue was empty or skipped due to
     unsupported/infrastructure condition (leaving the lease to expire without false dispute).
     """
+    if community_only and crown_only:
+        raise ValueError("community_only and crown_only are mutually exclusive")
     if (arena, profile, suite) not in SUPPORTED_LANES:
         raise ValueError(
             f"Unsupported automated verification lane {(arena, profile, suite)!r}; "
@@ -350,6 +403,15 @@ def process_one_lease(
     if not eligible_ids:
         return False
 
+    runtime_meta = _detect_runtime_meta(profile)
+    claim_tier: str | None = "community" if community_only else ("official" if crown_only else None)
+    claim_backend: str | None = (
+        ("colab-remote" if runtime_meta["colab"] else "donate")
+        if community_only
+        else ("local" if crown_only else None)
+    )
+    claim_crown_only: bool | None = True if crown_only else None
+
     claimed: dict[str, Any] | None = None
     ttl_minutes = max(20, int((max_seconds * n_replicates * 6) // 60) + 15)
     for candidate_id in eligible_ids:
@@ -357,6 +419,9 @@ def process_one_lease(
             resp = flywheel.verify_v3_claim(
                 submission_id=candidate_id,
                 ttl_minutes=ttl_minutes,
+                tier=claim_tier,
+                backend=claim_backend,
+                crown_only=claim_crown_only,
                 url=url,
                 token=token,
             )
@@ -438,6 +503,7 @@ def process_one_lease(
             n_replicates=n_replicates,
             max_seconds=max_seconds,
             language=language_of.get(sub_id, "python"),
+            sub=sub,
         )
     else:
         verdict = _evaluate_stan_core_via_broker(
@@ -456,7 +522,21 @@ def process_one_lease(
         "note": verdict.get("note") or f"Verified on {sub_profile}/{sub_suite}.",
     }
     if verdict.get("passed"):
-        for key in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates", "metrics"):
+        for key in (
+            "primary_score",
+            "s_exploratory",
+            "s_standard",
+            "s_precision",
+            "wall_s_median",
+            "n_replicates",
+            "metrics",
+            "paired_log_ratio_median",
+            "paired_log_ratio_ci_lo",
+            "paired_log_ratio_ci_hi",
+            "bias_ess_per_1k_evals",
+            "incumbent_id",
+            "incumbent_sha256",
+        ):
             if verdict.get(key) is not None:
                 extra[key] = verdict[key]
     else:
@@ -466,6 +546,9 @@ def process_one_lease(
         sub_id,
         lease_token,
         bool(verdict.get("passed")),
+        verification_tier=claim_tier,
+        backend=claim_backend or ("colab-remote" if runtime_meta["colab"] else "local"),
+        verifier_meta=runtime_meta,
         url=url,
         token=token,
         **extra,
@@ -535,6 +618,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--once", action="store_true", help="Check queue once and exit")
     ap.add_argument("--dry-run", action="store_true", help="Inspect queue without claiming leases")
+    ap.add_argument(
+        "--community-only",
+        action="store_true",
+        help="Claim and submit community-tier paired verdicts (never attempt official crown promotion)",
+    )
+    ap.add_argument(
+        "--crown-only",
+        action="store_true",
+        help="Admin-only: claim community-tier contenders for official crown promotion",
+    )
     ap.add_argument("--url", help="Override APIN_FLYWHEEL_URL")
     ap.add_argument("--token", help="Override APIN_FLYWHEEL_TOKEN (must be contributor or admin)")
     ap.add_argument("--air-gapped", action="store_true", help="zero-secret runner mode: bundles in, draws out; no Flywheel")
@@ -547,6 +640,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.air_gapped:
         return run_air_gapped(args)
+    if args.community_only and args.crown_only:
+        ap.error("--community-only and --crown-only are mutually exclusive")
 
     lanes = [lane for lane in lanes_for(args.profile, args.suite) if lane in SUPPORTED_LANES]
     if not lanes:
@@ -565,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
                     url=args.url,
                     token=args.token,
                     dry_run=dry_run,
+                    community_only=args.community_only,
+                    crown_only=args.crown_only,
                 ):
                     return True
             except flywheel.FlywheelError as exc:
