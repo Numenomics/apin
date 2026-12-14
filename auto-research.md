@@ -76,14 +76,14 @@ Any rule keyed to coordinate indices (such as assuming coordinate 0 is a scale p
    - `funnel_neck_bias`: fixed global step sizes bounce off high-curvature necks; test local curvature probes ($-[g(z+h)-g(z)]^\top h / \|h\|^2$), randomized step-size ladders, or energy-adaptive step splitting.
    - `joint_covariance_mismatch` or slow mixing at high $d$: diagonal preconditioning cannot traverse rotated ridges; learn a dense or low-rank + diagonal metric $M^{-1} \approx \Sigma$.
    - `tail_mismatch`: Gaussian proposals or short trajectories clip power-law tails; test heavy-tailed base/proposal distributions and longer trajectories.
-3. **Iterate fast on the bottleneck single-target board.** Test one clean algorithmic change at a time on the worst target:
+3. **Iterate fast on the bottleneck single-target board, then confirm with paired `--reps 10`.** Test one clean algorithmic change at a time on the worst target:
    ```bash
    uv run apin bench my_sampler.py --board frontier_funnel_10d --reps 1 --timeout 5
    ```
-   When $e$ drops on 1 replicate, re-run that board with default `--reps 3` (15s timeout) to confirm multi-seed reliability before touching the full panel.
+   Use `--reps 1` for crash/bug exploration and default `--reps 3` for fast screening only — `reps=3` selection on this board has high variance near the Standard speed-credit cliff (`±0.15` to `±0.50` bits). Before promoting a mechanism or claiming a win, run matched parent and candidate `--reps 10 --json` comparisons (which share identical per-replicate seeds), pair `rep_scores` by `(case_id, run_id)`, and verify that the mean paired difference exceeds its standard error (`open_score_se` / paired SE) without Standard regressions.
 4. **Enforce a full-panel zero-regression check before submitting.** Run:
    ```bash
-   uv run apin bench my_sampler.py --board frontier
+   uv run apin bench my_sampler.py --board frontier --reps 10 --json
    ```
    Verify that improving funnels or 100D ridges did not break mode weights on `frontier_multimodal_4d`, tail quantiles on `frontier_student_t_4d`, or wall limits on `frontier_gp_funnel_27d` and `frontier_bnn_moons_28d`. Submit verified panel improvements (or specialist breakthroughs that set a new MAP-Elites niche record!) with `uv run apin submit` — chaining `--parent <primary_id>` (and `--parent <inspiration_id>` for crossover) plus `--family <island> --delta "..."` — and close your attempt `id` with `outcome: "submitted"` (or `"stepping_stone"`) and `submission_id`. Record reusable mathematical observations with `uv run apin note --kind insight --arena posterior --suite frontier --title "..." --body "..."`.
 5. **Pivot mechanism families after 2 failed iterations.** Do not tune hyperparameters endlessly inside a stalled design. After two consecutive iterations in one mechanism family fail to improve `open_score`, close the attempt (`POST /api/attempts` with the same `id`, `outcome: "dead_end"`, concrete numerical `breaks_at`, and `salvage`) and switch families:

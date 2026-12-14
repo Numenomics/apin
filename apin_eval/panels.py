@@ -1322,51 +1322,134 @@ def _reference_seed(case_id: str, panel_seed: int) -> int:
     return panel_seed + 10 * FRONTIER_CASE_IDS.index(case_id)
 
 
+_EXACT_REF_BLOCKS_PER_HALF = 100
+_EXACT_REF_BLOCK_SIZE = 100
+
+
+def _sample_exact_reference(target: Any, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Draw two independent 10,000-draw halves in 100-draw chunks so block proposals stay independent."""
+    n_half = _EXACT_REF_BLOCKS_PER_HALF
+    bs = _EXACT_REF_BLOCK_SIZE
+    chunks = [target.sample_exact(rng, bs) for _ in range(2 * n_half)]
+    return np.concatenate(chunks[:n_half], axis=0), np.concatenate(chunks[n_half:], axis=0)
+
+
+def _reference_mcse(
+    chains_a: np.ndarray,
+    *,
+    robust: bool,
+    block_size: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Batch-means SE across contiguous within-chain blocks (max taken after per-functional SEs)."""
+    ch = np.asarray(chains_a, dtype=np.float64)
+    if ch.ndim != 3:
+        raise ValueError(f"chains_a must be 3D (C, N, D), got {ch.shape}")
+    c_chains, n_per_chain, dim = ch.shape
+    bs = max(2, min(int(block_size), n_per_chain))
+    n_per = n_per_chain // bs
+    n_blocks = c_chains * n_per
+    if n_blocks < 2:
+        raise ValueError(f"need at least 2 reference blocks for MCSE, got {n_blocks} from shape {ch.shape}")
+    blocks = ch[:, : n_per * bs, :].reshape(n_blocks, bs, dim)
+    a = ch.reshape(-1, dim)
+    inv_sqrt_b = 1.0 / math.sqrt(n_blocks)
+
+    if robust:
+        median = np.quantile(a, 0.5, axis=0)
+        mean_se = (blocks <= median).mean(axis=1).std(axis=0, ddof=1) * inv_sqrt_b
+        q_blk = np.quantile(blocks, [0.25, 0.75], axis=1)
+        iqr_blk = np.maximum(q_blk[1] - q_blk[0], 1e-30)
+        spread_se = np.log(iqr_blk).std(axis=0, ddof=1) * inv_sqrt_b
+    else:
+        mean = a.mean(axis=0)
+        sd = np.maximum(a.std(axis=0), 1e-15)
+        mean_se = (blocks.mean(axis=1) / sd).std(axis=0, ddof=1) * inv_sqrt_b
+        # Influence function of log(sd) is ((x - mean)^2 / var - 1) / 2.
+        spread_blk = ((blocks - mean) ** 2).mean(axis=1) / (2.0 * sd * sd)
+        spread_se = spread_blk.std(axis=0, ddof=1) * inv_sqrt_b
+
+    tails = np.quantile(a, [0.05, 0.95], axis=0)
+    tail_se = np.maximum.reduce([(blocks <= q).mean(axis=1).std(axis=0, ddof=1) * inv_sqrt_b for q in tails])
+
+    if dim > 1:
+        corrs = np.stack([weighted_spearman_corr(blk) for blk in blocks], axis=0)
+        corr_se_mat = corrs.std(axis=0, ddof=1) * inv_sqrt_b
+        np.fill_diagonal(corr_se_mat, 0.0)
+        corr_se = float(np.max(corr_se_mat))
+    else:
+        corr_se = 0.0
+
+    if not (
+        np.all(np.isfinite(mean_se))
+        and np.all(np.isfinite(spread_se))
+        and np.all(np.isfinite(tail_se))
+        and math.isfinite(corr_se)
+    ):
+        raise ValueError("non-finite reference MCSE encountered")
+    return mean_se, spread_se, tail_se, corr_se
+
+
 def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
-    """Use independent halves for reference uncertainty and MMD calibration."""
+    """Use independent halves for reference functionals, batch-means MCSE, and MMD calibration."""
     from .friends_targets import get_friends_target, is_friends_bnn, load_friends_reference_pool
 
     target = _SEALED_TARGETS[case_id]() if case_id in _SEALED_TARGETS else get_friends_target(case_id)
     rng = np.random.default_rng(seed)
+    summary: dict[str, Any] | None = None
     if hasattr(target, "sample_exact"):
-        a, b = np.split(target.sample_exact(rng, 4000), 2)
+        a, b = _sample_exact_reference(target, rng)
+        chains_a = a[None, :, :]
+        block_size = _EXACT_REF_BLOCK_SIZE
     else:
         pool = load_friends_reference_pool(case_id)
         if pool is None:
             raise FileNotFoundError(f"missing shipped reference for {case_id}")
         a, b = pool["pool_a"], pool["pool_b"]
+        summary = pool.get("summary")
+        ch = pool["chains"]
+        chains_a = ch[: max(1, ch.shape[0] // 2)]
+        n_c = chains_a.shape[1]
+        block_size = 128 if n_c >= 512 else max(8, n_c // 4)
 
-    # A supplies empirical functionals, B is reserved for independent checks
-    # and MMD. The two halves have equal size, so Var(A-B) = 2 Var(A).
-    mean, sd = a.mean(axis=0), a.std(axis=0)
-    split_scale = 1 / math.sqrt(2)
-    mean_se = np.abs(mean - b.mean(axis=0)) * split_scale / sd
-    spread_se = split_scale * np.abs(np.log(sd / b.std(axis=0)))
-    tails = np.quantile(a, [0.05, 0.95], axis=0)
-    tail_se = split_scale * np.maximum.reduce([
-        np.abs((a <= q).mean(axis=0) - (b <= q).mean(axis=0)) for q in tails
-    ])
+    # A supplies empirical functionals & batch-means MCSE; B is reserved for independent MMD calibration.
     # As in Neal's funnel, log-normal scale mixing makes sample SD
     # unstable. Measure these coordinates by median mass and log IQR.
     robust = isinstance(target, (RotatedMultiDriverFunnel16DTarget, CrossedHierarchy20DTarget))
-    if robust:
-        q25, median, q75 = np.quantile(a, [0.25, 0.5, 0.75], axis=0)
-        mean_se = split_scale * np.abs((a <= median).mean(axis=0) - (b <= median).mean(axis=0))
-        spread_se = split_scale * np.abs(np.log((q75 - q25) / np.ptp(np.quantile(b, [0.25, 0.75], axis=0), axis=0)))
     predictive_space = is_friends_bnn(case_id)
-    refs = tuple(
-        CoordinateRef(
-            name=f"x.{j + 1}", finite_variance=not robust, mean=float(mean[j]), sd=float(sd[j]),
-            median=float(median[j]) if robust else None, iqr=float(q75[j] - q25[j]) if robust else None,
-            cdf_fn=lambda v, col=col: float(np.searchsorted(col, v, side="right") / len(col)),
-            cdf_left_fn=(lambda v, col=col: float(np.searchsorted(col, v, side="left") / len(col)))
-            if predictive_space else None,
-            mean_mcse=float(mean_se[j]), spread_mcse=float(spread_se[j]), tail_mcse=float(tail_se[j]),
+    if summary is not None and not robust:
+        mean = summary["mean"]
+        sd = summary["sd"]
+        q05, q95 = summary["q05"], summary["q95"]
+        mean_se = summary["mean_mcse"]
+        spread_se = summary["spread_mcse"]
+        tail_se = summary["tail_mcse"]
+        corr_se = float(summary["corr_mcse"])
+        ref_corr = summary["ref_corr"]
+        refs = tuple(
+            CoordinateRef(
+                name=f"x.{j + 1}", finite_variance=True, mean=float(mean[j]), sd=float(sd[j]),
+                q05=float(q05[j]), q95=float(q95[j]),
+                mean_mcse=float(mean_se[j]), spread_mcse=float(spread_se[j]), tail_mcse=float(tail_se[j]),
+            )
+            for j in range(len(mean))
         )
-        for j, col in enumerate(np.sort(a, axis=0).T)
-    )
-    ref_corr = weighted_spearman_corr(a)
-    corr_delta = ref_corr - weighted_spearman_corr(b)
+    else:
+        mean, sd = a.mean(axis=0), a.std(axis=0)
+        if robust:
+            q25, median, q75 = np.quantile(a, [0.25, 0.5, 0.75], axis=0)
+        mean_se, spread_se, tail_se, corr_se = _reference_mcse(chains_a, robust=robust, block_size=block_size)
+        refs = tuple(
+            CoordinateRef(
+                name=f"x.{j + 1}", finite_variance=not robust, mean=float(mean[j]), sd=float(sd[j]),
+                median=float(median[j]) if robust else None, iqr=float(q75[j] - q25[j]) if robust else None,
+                cdf_fn=lambda v, col=col: float(np.searchsorted(col, v, side="right") / len(col)),
+                cdf_left_fn=(lambda v, col=col: float(np.searchsorted(col, v, side="left") / len(col)))
+                if predictive_space else None,
+                mean_mcse=float(mean_se[j]), spread_mcse=float(spread_se[j]), tail_mcse=float(tail_se[j]),
+            )
+            for j, col in enumerate(np.sort(a, axis=0).T)
+        )
+        ref_corr = weighted_spearman_corr(a)
 
     # Keep quadratic kernel work bounded independently of reference pool size.
     def resample(r: np.random.Generator, n: int) -> np.ndarray:
@@ -1383,7 +1466,7 @@ def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
     spec = CaseSpec(
         case_id=case_id, weight=1.0, coord_refs=refs, mmd_calibration=cal,
         contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
-        ref_corr=ref_corr, corr_mcse=float(np.max(np.abs(corr_delta)) * split_scale),
+        ref_corr=ref_corr, corr_mcse=corr_se,
     )
 
     def predictive(

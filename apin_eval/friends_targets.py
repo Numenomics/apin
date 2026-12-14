@@ -1545,8 +1545,9 @@ def verify_split_half_agreement(
     pool_b: np.ndarray,
     *,
     alpha: float = 0.01,
+    chains: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Benjamini-Hochberg split-half check on coordinate means & SDs between independent halves."""
+    """Benjamini-Hochberg split-half check on coordinate means & log-SDs between independent halves."""
     from scipy.special import erfc
 
     a = np.asarray(pool_a, dtype=np.float64)
@@ -1554,8 +1555,46 @@ def verify_split_half_agreement(
     if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
         raise ValueError(f"pool_a {a.shape} and pool_b {b.shape} must be 2D with equal D")
     na, nb = len(a), len(b)
-    se = np.sqrt(np.var(a, axis=0, ddof=1) / na + np.var(b, axis=0, ddof=1) / nb)
-    z = np.where(se > 1e-15, np.abs(np.mean(a, axis=0) - np.mean(b, axis=0)) / np.where(se > 1e-15, se, 1.0), 0.0)
+    if chains is not None:
+        ch = np.asarray(chains, dtype=np.float64)
+        if ch.ndim != 3 or ch.shape[2] != a.shape[1] or ch.shape[0] < 2:
+            raise ValueError(f"chains {ch.shape} must be 3D (C>=2, N, {a.shape[1]})")
+        half = ch.shape[0] // 2
+        ch_a, ch_b = ch[:half], ch[half:]
+        n_c = ch_a.shape[1]
+        bs = 128 if n_c >= 512 else max(8, n_c // 4)
+        nb_a = n_c // bs
+        nb_b = ch_b.shape[1] // bs
+        if nb_a >= 1 and nb_b >= 1 and ch_a.shape[0] * nb_a >= 2 and ch_b.shape[0] * nb_b >= 2:
+            ba = ch_a[:, : nb_a * bs, :].reshape(-1, bs, ch.shape[2])
+            bb = ch_b[:, : nb_b * bs, :].reshape(-1, bs, ch.shape[2])
+            se_mean_a = ba.mean(axis=1).std(axis=0, ddof=1) / math.sqrt(len(ba))
+            se_mean_b = bb.mean(axis=1).std(axis=0, ddof=1) / math.sqrt(len(bb))
+            se_mean = np.sqrt(se_mean_a**2 + se_mean_b**2)
+
+            va = np.maximum(np.var(a, axis=0, ddof=1), 1e-30)
+            vb = np.maximum(np.var(b, axis=0, ddof=1), 1e-30)
+            if_a = ((ba - a.mean(axis=0)) ** 2).mean(axis=1) / (2.0 * va)
+            if_b = ((bb - b.mean(axis=0)) ** 2).mean(axis=1) / (2.0 * vb)
+            se_lsd_a = if_a.std(axis=0, ddof=1) / math.sqrt(len(ba))
+            se_lsd_b = if_b.std(axis=0, ddof=1) / math.sqrt(len(bb))
+            se_lsd = np.sqrt(se_lsd_a**2 + se_lsd_b**2)
+        else:
+            chains = None
+    if chains is None:
+        va = np.maximum(np.var(a, axis=0, ddof=1), 0.0)
+        vb = np.maximum(np.var(b, axis=0, ddof=1), 0.0)
+        se_mean = np.sqrt(va / na + vb / nb)
+        if_a = ((a - a.mean(axis=0)) ** 2) / (2.0 * np.maximum(va, 1e-30))
+        if_b = ((b - b.mean(axis=0)) ** 2) / (2.0 * np.maximum(vb, 1e-30))
+        se_lsd = np.sqrt(np.var(if_a, axis=0, ddof=1) / na + np.var(if_b, axis=0, ddof=1) / nb)
+
+    z_mean = np.where(se_mean > 1e-15, np.abs(a.mean(axis=0) - b.mean(axis=0)) / np.where(se_mean > 1e-15, se_mean, 1.0), 0.0)
+    sd_a = np.std(a, axis=0, ddof=1)
+    sd_b = np.std(b, axis=0, ddof=1)
+    valid_sd = (sd_a > 1e-15) & (sd_b > 1e-15) & (se_lsd > 1e-15)
+    z_lsd = np.where(valid_sd, np.abs(np.log(np.where(valid_sd, sd_a, 1.0) / np.where(valid_sd, sd_b, 1.0))) / np.where(valid_sd, se_lsd, 1.0), 0.0)
+    z = np.concatenate([z_mean, z_lsd])
     pvals = erfc(z / math.sqrt(2.0))
     order = np.argsort(pvals)
     m = len(pvals)
@@ -1563,8 +1602,10 @@ def verify_split_half_agreement(
     rejected = pvals[order] <= thresholds
     n_disputed = int(np.max(np.nonzero(rejected)[0]) + 1) if np.any(rejected) else 0
     return {
-        "n_dims": m,
+        "n_dims": a.shape[1],
         "max_z": float(np.max(z)) if m else 0.0,
+        "max_mean_z": float(np.max(z_mean)) if len(z_mean) else 0.0,
+        "max_log_sd_z": float(np.max(z_lsd)) if len(z_lsd) else 0.0,
         "n_disputed": n_disputed,
         "agreed": n_disputed == 0,
     }
@@ -1575,12 +1616,17 @@ def load_friends_reference_pool(
     ref_dir: Path | str | None = None,
 ) -> dict[str, np.ndarray] | None:
     """Load verified split-half `(pool_a, pool_b, chains)` from `models/reference/friends/<case_id>.npz`."""
+    from scipy.special import expit
+
     root = FRIENDS_REF_DIR if ref_dir is None else Path(ref_dir)
     path = root / f"{case_id}.npz"
     if not path.is_file():
         return None
     with np.load(path) as npz:
-        chains = np.asarray(npz["chains"], dtype=np.float64)
+        if "chains_logit" in npz:
+            chains = np.asarray(expit(np.asarray(npz["chains_logit"], dtype=np.float64)), dtype=np.float64)
+        else:
+            chains = np.asarray(npz["chains"], dtype=np.float64)
         if "pool_a" in npz and "pool_b" in npz:
             pool_a = np.asarray(npz["pool_a"], dtype=np.float64)
             pool_b = np.asarray(npz["pool_b"], dtype=np.float64)
@@ -1588,7 +1634,23 @@ def load_friends_reference_pool(
             half = max(1, chains.shape[0] // 2)
             pool_a = chains[:half].reshape(-1, chains.shape[-1])
             pool_b = chains[half:].reshape(-1, chains.shape[-1])
-    return {"pool_a": pool_a, "pool_b": pool_b, "chains": chains}
+        summary: dict[str, Any] | None = None
+        if "ref_mean" in npz and "mean_mcse" in npz:
+            summary = {
+                "mean": np.asarray(npz["ref_mean"], dtype=np.float64),
+                "sd": np.asarray(npz["ref_sd"], dtype=np.float64),
+                "q05": np.asarray(npz["ref_q05"], dtype=np.float64),
+                "q95": np.asarray(npz["ref_q95"], dtype=np.float64),
+                "ref_corr": np.asarray(npz["ref_corr"], dtype=np.float64),
+                "mean_mcse": np.asarray(npz["mean_mcse"], dtype=np.float64),
+                "spread_mcse": np.asarray(npz["spread_mcse"], dtype=np.float64),
+                "tail_mcse": np.asarray(npz["tail_mcse"], dtype=np.float64),
+                "corr_mcse": float(npz["corr_mcse"]),
+            }
+    out: dict[str, Any] = {"pool_a": pool_a, "pool_b": pool_b, "chains": chains}
+    if summary is not None:
+        out["summary"] = summary
+    return out
 
 
 def build_friends_reference_pool(
@@ -1685,15 +1747,29 @@ def build_friends_reference_pool(
     half = c_chains // 2
     pool_a = scored_chains[:half].reshape(-1, scored_chains.shape[-1])
     pool_b = scored_chains[half:].reshape(-1, scored_chains.shape[-1])
-    check = verify_split_half_agreement(pool_a, pool_b)
-    np.savez_compressed(
-        out,
-        chains=scored_chains.astype(dtype),
-        pool_a=pool_a.astype(dtype),
-        pool_b=pool_b.astype(dtype),
-        split_half_max_z=np.array(check["max_z"], dtype=np.float64),
-        split_half_n_disputed=np.array(check["n_disputed"], dtype=np.int64),
-    )
+    check = verify_split_half_agreement(pool_a, pool_b, chains=scored_chains)
+    if not check["agreed"]:
+        raise RuntimeError(
+            f"split-half agreement failed for {case_id!r}: max_z={check['max_z']:.2f}, "
+            f"n_disputed={check['n_disputed']}"
+        )
+    if is_friends_bnn(case_id):
+        from scipy.special import logit
+
+        clipped = np.clip(scored_chains, 1e-15, 1.0 - 1e-15)
+        np.savez_compressed(
+            out,
+            chains_logit=logit(clipped).astype(dtype),
+            split_half_max_z=np.array(check["max_z"], dtype=np.float64),
+            split_half_n_disputed=np.array(check["n_disputed"], dtype=np.int64),
+        )
+    else:
+        np.savez_compressed(
+            out,
+            chains=scored_chains.astype(dtype),
+            split_half_max_z=np.array(check["max_z"], dtype=np.float64),
+            split_half_n_disputed=np.array(check["n_disputed"], dtype=np.int64),
+        )
     return out
 
 

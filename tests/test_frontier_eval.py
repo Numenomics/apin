@@ -269,7 +269,7 @@ def test_python_worker_cannot_kill_parent_under_strict_sandbox() -> None:
 
 
 def test_sealed_frontier_weights_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
-    from apin_eval.panels import _reference_seed
+    from apin_eval.panels import _reference_seed, _sample_exact_reference
 
     panel = build_frontier_board_panel("frontier", salted=True)
     assert tuple(c.case_id for c in panel) == EXPECTED_CASES + EXPECTED_SEALED
@@ -280,7 +280,8 @@ def test_sealed_frontier_weights_and_redaction(monkeypatch: pytest.MonkeyPatch) 
         seen.append(case.case_id)
         if case.case_id == EXPECTED_SEALED[0]:
             rng = np.random.default_rng(_reference_seed(case.case_id, 3200))
-            x = case.target.sample_exact(rng, 4000)[:600]
+            a, _ = _sample_exact_reference(case.target, rng)
+            x = a[:2048]
         elif case.case_id in EXPECTED_SEALED:
             return ("crash", 0.1, None, None, case.case_id)
         elif case.case_id == "exact_blr_5d":
@@ -309,21 +310,106 @@ def test_reference_pool_standard(case_id: str) -> None:
     from apin_eval.contracts import DEFAULT_RUNGS, RunSubmission
     from apin_eval.frontier_eval import FRONTIER_BUDGETS
     from apin_eval.friends_targets import load_friends_reference_pool
-    from apin_eval.panels import _build_frontier_case, _reference_seed
+    from apin_eval.panels import _build_frontier_case, _reference_seed, _sample_exact_reference
     from apin_eval.scorer import evaluate_run
 
     case = _build_frontier_case(case_id, 3200)
     if hasattr(case.target, "sample_exact"):
         rng = np.random.default_rng(_reference_seed(case_id, 3200))
-        a = case.target.sample_exact(rng, 4000)[:2000]
+        a, _ = _sample_exact_reference(case.target, rng)
+        sub = a[:2048]
+        exact_self = False
     else:
-        a = load_friends_reference_pool(case_id)["pool_a"]
-    ev = evaluate_run(case.case_spec, RunSubmission(case_id, "ref", 0, 0.1, draws=a[:600]), FRONTIER_BUDGETS, DEFAULT_RUNGS)
+        pool = load_friends_reference_pool(case_id)
+        if pool.get("summary") is not None:
+            ch = pool["chains"]
+            sub = ch.reshape(-1, ch.shape[-1])
+            exact_self = False
+        else:
+            a = pool["pool_a"]
+            sub = a[:600]
+            exact_self = len(a) <= 600
+    ev = evaluate_run(case.case_spec, RunSubmission(case_id, "ref", 0, 0.1, draws=sub), FRONTIER_BUDGETS, DEFAULT_RUNGS)
     f = ev.functionals
     assert f is not None
     assert ev.passes["b_high", "Standard"], (f.max_mean_err, f.max_spread_err, f.max_tail_err, f.max_cov_err, ev.mmd)
-    if len(a) <= 600:
+    if exact_self:
         assert ev.passes["b_high", "Precision"]
+
+
+def test_all_frontier_references_meet_standard_resolution() -> None:
+    from apin_eval.contracts import DEFAULT_RUNGS
+    from apin_eval.scorer import check_case_rung_eligibility
+
+    std = next(r for r in DEFAULT_RUNGS if r.name == "Standard")
+    panel = build_frontier_board_panel("frontier", salted=True)
+    for case in panel:
+        spec = case.case_spec
+        excl = check_case_rung_eligibility(spec, std)
+        assert excl is None, f"{case.case_id} failed Standard resolution: {excl.reason}"
+        ratios = [
+            max((cr.mean_mcse for cr in spec.coord_refs), default=0.0) / std.max_mean_err,
+            max((cr.spread_mcse for cr in spec.coord_refs), default=0.0) / std.max_spread_err,
+            max((cr.tail_mcse for cr in spec.coord_refs), default=0.0) / std.max_tail_err,
+            max((q.mcse for q in spec.queries), default=0.0) / std.max_query_err,
+        ]
+        if spec.ref_corr is not None and std.max_cov_err is not None:
+            ratios.append(spec.corr_mcse / std.max_cov_err)
+        r_max = max(ratios)
+        assert math.isfinite(r_max) and r_max <= 0.25, f"{case.case_id}: r_max={r_max}"
+
+
+def test_frontier_summary_reports_uncertainty_and_mcse_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apin_eval.frontier_eval import format_frontier_result
+
+    panel = build_frontier_board_panel("frontier_few_group_6d")
+    case = panel[0]
+    rng = np.random.default_rng(12345)
+    good_draws = case.target.sample_exact(rng, 2000)
+    bad_draws = rng.standard_normal((200, case.target.dim)) * 5.0
+    outcomes = [("ok", 0.1, good_draws, None, None), ("ok", 0.2, bad_draws, None, None)]
+    calls = {"i": 0}
+
+    def run(_case, _transform, _seed, _tmp):
+        out = outcomes[calls["i"] % len(outcomes)]
+        calls["i"] += 1
+        return out
+
+    monkeypatch.setattr("apin_eval.frontier_eval._broker_runner", lambda *a, **k: run)
+    res1 = evaluate_frontier_submission(b"", suite="frontier_few_group_6d", n_replicates=1, strict_sandbox=False)
+    assert res1["open_score_se"] is None
+    assert res1["open_ended"]["open_score_se"] is None
+    c1 = res1["cases"][0]
+    assert c1["open_score_se"] is None
+    assert len(c1["rep_scores"]) == 1
+    assert c1["ref_mcse_ratio"] > 0.0 and c1["ref_mcse_ratio"] <= 0.25
+    assert c1["accuracy_cap"] is not None and c1["accuracy_cap"] > 0.3
+
+    calls["i"] = 0
+    res2 = evaluate_frontier_submission(b"", suite="frontier_few_group_6d", n_replicates=2, strict_sandbox=False)
+    assert res2["open_score_se"] is not None and res2["open_score_se"] > 0.0
+    assert res2["open_ended"]["open_score_se"] == res2["open_score_se"]
+    c2 = res2["cases"][0]
+    assert len(c2["rep_scores"]) == 2
+    assert c2["open_score_se"] == res2["open_score_se"]
+    assert isinstance(c2["mcse_floor_hit"], bool)
+    rendered = format_frontier_result(res2)
+    assert "±" in rendered
+
+
+def test_verify_split_half_agreement_detects_scale_mismatch() -> None:
+    from apin_eval.friends_targets import verify_split_half_agreement
+
+    rng = np.random.default_rng(99)
+    ch_ok = rng.standard_normal((8, 512, 4))
+    a_ok, b_ok = ch_ok[:4].reshape(-1, 4), ch_ok[4:].reshape(-1, 4)
+    assert verify_split_half_agreement(a_ok, b_ok, chains=ch_ok)["agreed"] is True
+
+    ch_bad = ch_ok.copy()
+    ch_bad[4:, :, 0] *= 1.5  # same mean (0), different SD
+    a_bad, b_bad = ch_bad[:4].reshape(-1, 4), ch_bad[4:].reshape(-1, 4)
+    chk = verify_split_half_agreement(a_bad, b_bad, chains=ch_bad)
+    assert chk["agreed"] is False and chk["max_log_sd_z"] > 5.0
 
 
 def test_bnn_broker_scores_predictive_probabilities(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

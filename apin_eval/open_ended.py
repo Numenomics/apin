@@ -248,6 +248,8 @@ def score_open_ended_run(
         or wall_seconds < 0.0
         or cert_valid is False
     )
+    r_mcse = max(0.0, float(ref_mcse_ratio)) if math.isfinite(float(ref_mcse_ratio)) else 0.0
+    eff_floor = max(config.error_floor, 2.0 * r_mcse)
     if invalid:
         return OpenEndedRunScore(
             case_id=case_id,
@@ -266,12 +268,13 @@ def score_open_ended_run(
             cleared_standard=False,
             cert_valid=cert_valid,
             n_grad=n_grad,
+            ref_mcse_ratio=r_mcse,
+            eff_error_floor=float(eff_floor),
         )
 
     assert normalized_error is not None
     # Never reward beating the reference's own Monte Carlo resolution floor, and cap extreme
     # finite errors so crashes/missing replicates (failure_score) ALWAYS rank strictly lower.
-    eff_floor = max(config.error_floor, 2.0 * max(0.0, float(ref_mcse_ratio)))
     clamped_err = min(max(float(normalized_error), eff_floor), config.max_error_cap)
     acc_bits = -math.log10(clamped_err)
     cleared = bool(normalized_error <= 1.0) if cleared_standard_override is None else bool(cleared_standard_override)

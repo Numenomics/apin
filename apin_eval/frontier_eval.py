@@ -326,12 +326,58 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
     oe = report.open_ended
     open_score = float(oe.method_open_score.get(METHOD_ID, FAILURE_FLOOR)) if oe is not None else FAILURE_FLOOR
     walls = [ev.wall_seconds for ev in report.evaluated_runs if math.isfinite(ev.wall_seconds)]
+    oe_by_case: dict[str, list[Any]] = {}
+    if oe is not None:
+        for rs in oe.run_scores:
+            if rs.method_id == METHOD_ID:
+                oe_by_case.setdefault(rs.case_id, []).append(rs)
+
+    def _se(vals: list[float]) -> float | None:
+        if len(vals) < 2:
+            return None
+        return round(float(np.std(vals, ddof=1) / math.sqrt(len(vals))), 6)
+
+    # Panel-level SE across replicates using all eligible cases (including sealed holdouts when salted).
+    panel_open_score_se: float | None = None
+    if oe is not None and n_replicates >= 2 and report.cases:
+        weight_by_case = {c.case_id: float(c.weight) for c in report.cases}
+        elig_ids = [cid for cid in weight_by_case if (METHOD_ID, cid) in oe.case_summaries]
+        w_tot = sum(weight_by_case[cid] for cid in elig_ids)
+        if elig_ids and w_tot > 0.0:
+            rep_panel_scores: list[float] = []
+            for rep in range(n_replicates):
+                acc = 0.0
+                for cid in elig_ids:
+                    by_id = {rs.run_id: rs.open_score for rs in oe_by_case.get(cid, ())}
+                    acc += weight_by_case[cid] * float(by_id.get(rep, FAILURE_FLOOR))
+                rep_panel_scores.append(acc / w_tot)
+            panel_open_score_se = _se(rep_panel_scores)
+
     per_case = []
     for case in cases:
         runs = [ev for ev in report.evaluated_runs if ev.case_id == case.case_id]
         summary = report.error_summaries.get((METHOD_ID, case.case_id))
         oe_case = oe.case_summaries.get((METHOD_ID, case.case_id)) if oe is not None else None
         case_walls = [ev.wall_seconds for ev in runs if math.isfinite(ev.wall_seconds)]
+        case_rs = sorted(oe_by_case.get(case.case_id, ()), key=lambda rs: rs.run_id)
+        by_run_id = {rs.run_id: rs for rs in case_rs}
+        raw_rep_scores = [
+            float(by_run_id[rep].open_score) if rep in by_run_id else float(FAILURE_FLOOR)
+            for rep in range(n_replicates)
+        ]
+        rep_scores = [round(s, 6) for s in raw_rep_scores]
+        ref_mcse_ratio = max((float(rs.ref_mcse_ratio) for rs in case_rs), default=0.0)
+        err_floor = oe.config.error_floor if oe is not None else 1e-15
+        accuracy_cap = (
+            round(float(-math.log10(max(err_floor, 2.0 * ref_mcse_ratio))), 6) if ref_mcse_ratio > 0.0 else None
+        )
+        mcse_floor_hit = any(
+            rs.status == "ok"
+            and rs.ref_mcse_ratio > 0.0
+            and math.isfinite(rs.normalized_error)
+            and rs.normalized_error <= 2.0 * rs.ref_mcse_ratio
+            for rs in case_rs
+        )
 
         def num(v: float | None) -> float | None:
             return round(float(v), 6) if v is not None and math.isfinite(float(v)) else None
@@ -340,6 +386,11 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
             {
                 "case_id": case.case_id,
                 "open_score": num(oe_case.mean_open_score) if oe_case is not None else FAILURE_FLOOR,
+                "open_score_se": _se(raw_rep_scores),
+                "rep_scores": rep_scores,
+                "ref_mcse_ratio": round(ref_mcse_ratio, 6),
+                "accuracy_cap": accuracy_cap,
+                "mcse_floor_hit": mcse_floor_hit,
                 "s_standard": round(
                     float(
                         np.mean(
@@ -361,6 +412,7 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
     return {
         "primary_score": round(open_score, 6),
         "open_score": round(open_score, 6),
+        "open_score_se": panel_open_score_se,
         "s_exploratory": rung("Exploratory"),
         "s_standard": rung("Standard"),
         "s_precision": rung("Precision"),
@@ -377,6 +429,7 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
             "accuracy_bits": round(float(oe.method_accuracy_bits.get(METHOD_ID, 0.0)), 6) if oe else None,
             "speed_bits": round(float(oe.method_speed_bits.get(METHOD_ID, 0.0)), 6) if oe else None,
             "p10_open_score": round(float(oe.method_p10_open_score.get(METHOD_ID, FAILURE_FLOOR)), 6) if oe else None,
+            "open_score_se": panel_open_score_se,
             "failure_floor": FAILURE_FLOOR,
         },
     }
@@ -499,12 +552,14 @@ def evaluate_frontier_submission(
 
 def format_frontier_result(result: dict[str, Any]) -> str:
     """Render a crisp text table of a `evaluate_frontier_submission` result."""
+    se = result.get("open_score_se")
+    se_str = f" ± {se:.3f}" if se is not None else ""
     lines = [
         (
             f"Board {result['suite']} ({result['label']})  {result.get('language', 'python')}  reps={result['n_replicates']}"
             + ("  [salted]" if result.get("salted") else "  [public transforms]")
         ),
-        f"  open_score = {result['open_score']:+.3f}   (primary, higher is better, floor {FAILURE_FLOOR:+.0f})",
+        f"  open_score = {result['open_score']:+.3f}{se_str}   (primary, higher is better, floor {FAILURE_FLOOR:+.0f})",
         (
             f"  S(b, Standard) = {result['s_standard']:.3f}   Exploratory = {result['s_exploratory']:.3f}"
             f"   Precision = {result['s_precision']:.3f}   median wall = {result['wall_s_median']:.2f}s"
@@ -517,10 +572,15 @@ def format_frontier_result(result: dict[str, Any]) -> str:
         return format(v, spec) if v is not None else "-"
 
     for c in result["cases"]:
+        diag = str(c["diagnosis"])
+        if c.get("mcse_floor_hit"):
+            cap = c.get("accuracy_cap")
+            cap_str = f" cap={cap:+.3f}" if cap is not None else ""
+            diag = f"{diag} [MCSE-FLOOR{cap_str}]"
         lines.append(
             f"  {c['case_id']:<24} {fmt(c['open_score'], '+10.3f'):>10} {c['s_standard']:>6.2f} "
             f"{fmt(c['wall_s'], '7.2f'):>7} {fmt(c['mean_err'], '9.3f'):>9} {fmt(c['spread_err'], '7.3f'):>7} "
-            f"{fmt(c['tail_err'], '6.3f'):>6}  {c['diagnosis']}"
+            f"{fmt(c['tail_err'], '6.3f'):>6}  {diag}"
         )
     return "\n".join(lines)
 
