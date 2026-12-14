@@ -45,7 +45,8 @@
     if (Number.isFinite(split.public_open_score)) {
       html += `<p>Public mean ${score(split.public_open_score)} · Holdout mean ${score(split.holdout_open_score)}</p>`;
     }
-    const names = { case_id: "Target", case: "Target", wall_s: "Wall (s)", open_score: "Open score",
+    const names = { case_id: "Target", case: "Target", family: "Family", split: "Split", status: "Status",
+      es: "Energy score", skill: "Skill", log_q: "Log q", wall_s: "Wall (s)", open_score: "Open score",
       s_standard: "Standard", mean_err: "Location", spread_err: "Spread", tail_err: "Tails",
       query_err: "Query", cov_err: "Correlation", asinh_mmd: "asinh-MMD", diagnosis: "Diagnosis" };
     function breakdown(title, list) {
@@ -119,8 +120,9 @@
     const row = { ...local, ...detail?.submission, parents: detail?.parents ?? local?.parents };
     const value = (metric(row) === "Standard pass" ? percent : score)(row.primary_score ?? row.claimed_primary_score);
     const link = "https://apin.numenomics.com/challenges/#" + new URLSearchParams({ ...params(row), sub: id });
+    const hwNote = row.metrics?.hardware_device ? ` (${esc(row.metrics.hardware_device)})` : "";
     content.innerHTML = `<h2>${methodName(row.method)}</h2>
-      <p>${identity(row)}</p><p>${esc(viewKey(row))} · ${esc(row.state)} · ${metric(row)} ${value}</p>
+      <p>${identity(row)}</p><p>${esc(viewKey(row))}${hwNote} · ${esc(row.state)} · ${metric(row)} ${value}</p>
       <p>Median wall ${walls(row.wall_s_median)} · ${language(row.language || "Language unavailable")}</p>
       <button id="citation">Copy citation</button>
       ${lineage(row, rows)}${diagnostics(row)}
