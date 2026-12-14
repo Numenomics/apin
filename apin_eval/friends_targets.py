@@ -867,10 +867,25 @@ class GpLengthscaleFunnel:
 
         alpha = math.exp(log_alpha)
         inv_ell2 = math.exp(-2.0 * log_ell)
-        R_signal = np.exp(-0.5 * self.sq_dist * inv_ell2)
-        R = R_signal.copy()
-        R[np.diag_indices(self.N)] += 1e-6
-        L_R = np.linalg.cholesky(R)
+        # Fix the order of the rank-one updates and use scalar libm exp,
+        # since LAPACK blocking and vector exp vary by host. The 1e-6
+        # nugget makes lengthscale gradients sensitive to one-ulp changes.
+        R_signal = np.array([math.exp(-0.5 * d * inv_ell2) for d in self.sq_dist.flat]).reshape(self.N, self.N)
+        L_R = R_signal.copy()
+        L_R[np.diag_indices(self.N)] += 1e-6
+        # Forward derivative with respect to the sole kernel parameter log(ell).
+        dL = R_signal * (self.sq_dist * inv_ell2)
+        for j in range(self.N):
+            L_R[j, j] = math.sqrt(L_R[j, j])
+            dL[j, j] = 0.5 * dL[j, j] / L_R[j, j]
+            col, dcol = L_R[j + 1 :, j], dL[j + 1 :, j]
+            col /= L_R[j, j]
+            dcol -= col * dL[j, j]
+            dcol /= L_R[j, j]
+            L_R[j + 1 :, j + 1 :] -= np.outer(col, col)
+            update = np.outer(dcol, col)
+            dL[j + 1 :, j + 1 :] -= update + update.T
+        L_R = np.tril(L_R)
 
         # z ~ N(0, I_N), f = alpha * (L_R @ z)
         lp += -0.5 * float(np.dot(z, z)) - self.N * HALF_LOG_2PI
@@ -886,28 +901,7 @@ class GpLengthscaleFunnel:
         grad[2] += float(np.dot(r, r)) * inv_s2 - float(self.N)
         grad[3:] += alpha * (L_R.T @ g_f)
 
-        # Reverse-mode Cholesky sensitivity L_R -> R
-        n = self.N
-        l_bar = np.tril(np.outer(alpha * g_f, z))
-        r_bar = np.zeros((n, n), dtype=np.float64)
-        for j in range(n - 1, -1, -1):
-            sum_diag = float(l_bar[j, j])
-            ljj = float(L_R[j, j])
-            if j + 1 < n:
-                b = l_bar[j + 1 :, j] / ljj
-                r_bar[j + 1 :, j] += b
-                sum_diag -= float(np.dot(b, L_R[j + 1 :, j]))
-                if j > 0:
-                    l_bar[j + 1 :, :j] -= np.outer(b, L_R[j, :j])
-                    l_bar[j, :j] -= b @ L_R[j + 1 :, :j]
-            b_diag = 0.5 * sum_diag / ljj
-            r_bar[j, j] += b_diag
-            if j > 0:
-                l_bar[j, :j] -= 2.0 * b_diag * L_R[j, :j]
-
-        tril_mask = np.tril(np.ones((n, n), dtype=np.float64))
-        rb_r = r_bar * R_signal * tril_mask
-        grad[1] += float(np.sum(rb_r * self.sq_dist * inv_ell2))
+        grad[1] += alpha * float(g_f @ (np.tril(dL) @ z))
         return float(lp), grad
 
     def log_density(self, u: np.ndarray) -> float:

@@ -26,6 +26,7 @@ from apin_eval.contracts import DEFAULT_RUNGS, RunSubmission
 from apin_eval.frontier_eval import FRONTIER_BUDGETS, MAX_DRAWS_PER_RUN
 from apin_eval.manifests import build_stiff_robertson_panel_case
 from apin_eval.metrics import evaluate_functionals, weighted_spearman_corr
+from apin_eval.frontier_stan import FRONTIER_DEV_CASE_IDS
 from apin_eval.panels import PanelCase, build_canonical_frontier_panel
 from apin_eval.referee_v2 import STAT_NAMES, RefereeSecret, build_frontier_referee
 from apin_eval.scorer import (
@@ -104,7 +105,7 @@ def test_exact_iid_oracle_passes_all_six_frontier_geometries_at_least_95pct() ->
     """Exact i.i.d. oracle at N=4000 (32 reps each) must pass Standard >= 95% on all 6 geometries."""
     assert MAX_DRAWS_PER_RUN == 8000
 
-    cases = build_canonical_frontier_panel(seed=3200)
+    cases = [c for c in build_canonical_frontier_panel(seed=3200) if c.case_id in FRONTIER_DEV_CASE_IDS]
     assert len(cases) == 6
     std_rung = next(r for r in DEFAULT_RUNGS if r.name == "Standard")
 
@@ -195,7 +196,7 @@ def test_comonotonic_marginal_spoofer_caught_across_all_frontier_geometries() ->
       (~8), so MMD is not required there; Referee v2's rank-Gaussian copula statistic `T2` is the
       required second, independent gate for that case.
     """
-    cases = build_canonical_frontier_panel(seed=3200)
+    cases = [c for c in build_canonical_frontier_panel(seed=3200) if c.case_id in FRONTIER_DEV_CASE_IDS]
     std_rung = next(r for r in DEFAULT_RUNGS if r.name == "Standard")
     assert std_rung.max_cov_err is not None
     no_cov_rungs = tuple(replace(r, max_cov_err=None) if r.name == "Standard" else r for r in DEFAULT_RUNGS)

@@ -2,12 +2,12 @@
 
 ## Live Frontier on `cpu-1`
 
-The six geometry boards and `frontier` rank each run by continuous `open_score`. The `S(b, Standard)` badge reports how often runs pass within budget. A chain stuck in one mode fails the occupancy check even if a different replicate finds the other mode. Check [live standings](https://apin.numenomics.com/benchmarks/) for the current record. Historical `frontier_legacy_rung` values measure pass rates.
+The 12 single-target `frontier_*` boards (6 geometric stress tests and 6 applied Bayesian models) and the combined `frontier` board (adding 6 holdout targets under secret affine transforms on official verification) rank each run by continuous `open_score`. `S(b, Standard)` reports the fraction of runs meeting Standard tolerances within budget. A chain stuck in one mode fails the occupancy check even if a different replicate finds the other mode. Check [live standings](https://apin.numenomics.com/challenges/) for the current record. Historical `frontier_legacy_rung` values measure pass rates on the earlier 6-target panel.
 
-- On the 10D funnel, local HMC and NUTS can diverge in the neck. Test a non-centered warp and check the joint neck event.
-- On the 10D Student-t mixture, a sampler can find both modes and still miss tail mass. Try a tempered bridge followed by short preconditioned HMC or MALA. Check the 4D Student-t separately. At ν = 1.5 its variance is infinite.
-- On the 100D Gaussian, measure the cost of fitting the preconditioner against the time left to sample.
-- For the Generalist Crown, keep one file across all six transformed cases. Check occupancy on both the two-mode and unequal three-mode targets. A faster implementation can still lose accuracy on non-Gaussian cases.
+- On the 10D funnel and 27D GP lengthscale funnel, local HMC and NUTS can diverge or stall in the neck. Test multiscale or local-curvature step adaptation and check the joint neck events.
+- On the 10D Student-t mixture, a sampler can find all modes and still miss tail mass. Try an ESS-adaptive tempered bridge followed by short preconditioned HMC or MALA. Check the 4D Student-t separately: at ν = 1.5 its variance is infinite.
+- On the 100D rotated Gaussian, 17D crossed ordinal GLMM, 22D hierarchical meta-d', and 28D two-moons BNN (scored in 40D test predictive space), balance preconditioner estimation cost against the 15 s / 100,000-evaluation budget.
+- For the combined `frontier` board, keep one affine-covariant sampler across all transformed targets. Check occupancy on both the two-mode and asymmetric three-mode targets, and verify zero regression across all 12 public boards before submitting.
 
 ## Paired bake-offs
 

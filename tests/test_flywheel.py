@@ -103,9 +103,14 @@ def test_seed_v3_generates_idempotent_sql_matching_schema(tmp_path: Path) -> Non
         "SELECT id FROM submissions WHERE method_summary IS NULL OR TRIM(method_summary) = ''"
     ).fetchall()
     assert missing_pitch == []
+    from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES
+
+    assert seed_mod.OPEN_ENDED_SUITES == OPEN_ENDED_FRONTIER_SUITES
     mismatches = conn.execute(
         "SELECT id FROM submissions WHERE arena IN ('posterior','evidence','optimum','pde') "
-        "AND (primary_score IS NULL OR s_standard IS NULL OR ABS(primary_score - s_standard) > 1e-9)"
+        f"AND NOT (arena = 'posterior' AND suite IN ({','.join('?' for _ in seed_mod.OPEN_ENDED_SUITES)})) "
+        "AND (primary_score IS NULL OR s_standard IS NULL OR ABS(primary_score - s_standard) > 1e-9)",
+        tuple(seed_mod.OPEN_ENDED_SUITES),
     ).fetchall()
     assert mismatches == []
     steps = conn.execute("SELECT COUNT(*) FROM submissions WHERE frontier_step = 1").fetchone()[0]
@@ -281,6 +286,14 @@ def test_verify_flywheel_deploy_canary() -> None:
     ok, problems = mod.check_deployment("https://example.invalid", fetcher=healthy_fetcher)
     assert ok is True, problems
     assert problems == []
+
+    row = {"id": "test", "state": "verified", "method_summary": "test", "primary_score": -0.4, "s_standard": 0.1}
+    groups.extend({"arena": "posterior", "suite": suite, "submissions": [row]} for suite in mod.OPEN_ENDED_SUITES)
+    assert mod.check_deployment("https://example.invalid", fetcher=healthy_fetcher) == (True, [])
+    for bad in (-8.01, float("inf"), float("nan"), None, "1", True):
+        row["primary_score"] = bad
+        assert not mod.check_deployment("https://example.invalid", fetcher=healthy_fetcher)[0]
+    row["primary_score"] = -8.0
 
     def drifted_fetcher(url: str) -> str:
         if url.endswith("/api/health"):
@@ -462,3 +475,207 @@ def test_pick_task_and_colab_verify_worker_lease_to_verdict(
     assert posted[0]["source_sha256"] == src_sha
     assert posted[0]["note"] == "Verified via OS-confined apin-broker."
     assert posted[0]["primary_score"] == 0.625
+
+
+def test_cli_pull_diverse_and_submit_multi_parent_remote_bench(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        flywheel,
+        "sample_parents",
+        lambda **kw: {
+            "selection_policy": "boltzmann_qd_visitation_v1",
+            "bottleneck_niche": "multimodal",
+            "primary": {
+                "id": "snap:posterior:cpu-1:frontier:whitened_mala_hmc_slice",
+                "suite": "frontier",
+                "method": "whitened_mala_hmc_slice",
+                "mechanism_island": "mala_slice",
+                "role": "contender",
+                "language": "Python",
+                "primary_score": -0.232,
+                "s_standard": 0.185,
+                "wall_s_median": 4.01,
+                "selection_probability": 0.41,
+                "child_count": 0,
+            },
+            "inspiration": {
+                "id": "snap:posterior:cpu-1:frontier:tempered_smc_hmc",
+                "suite": "frontier",
+                "method": "tempered_smc_hmc",
+                "mechanism_island": "smc_tempering",
+                "role": "contender",
+                "language": "Python",
+                "primary_score": -0.63,
+                "s_standard": 0.22,
+                "wall_s_median": 5.2,
+                "advantage_over_primary": 0.58,
+            },
+            "candidate_pool": [],
+        },
+    )
+
+    def fake_get_sub(sub_id: str, **kw):
+        return {
+            "submission": {
+                "id": sub_id,
+                "suite": "frontier",
+                "method": sub_id.split(":")[-1],
+                "role": "contender",
+                "language": "Python",
+                "has_source": True,
+                "source_sha": "a" * 64 if "whitened" in sub_id else "b" * 64,
+                "primary_score": -0.232 if "whitened" in sub_id else -0.63,
+                "s_standard": 0.2,
+                "wall_s_median": 4.0,
+                "method_summary": "Summary.",
+            }
+        }
+
+    monkeypatch.setattr(flywheel, "get_submission", fake_get_sub)
+    monkeypatch.setattr(
+        flywheel,
+        "get_submission_source",
+        lambda sub_id, **kw: {
+            "submission_id": sub_id,
+            "language": "python",
+            "sha256": "a" * 64,
+            "source": f"# source for {sub_id}\ndef approximate(oracle, budget, rng):\n    pass\n",
+        },
+    )
+
+    prim_target = tmp_path / "primary"
+    insp_target = tmp_path / "inspiration"
+    rc = cli.main(
+        [
+            "pull",
+            "--board",
+            "frontier",
+            "--diverse",
+            "-o",
+            str(prim_target),
+            "--inspire-out",
+            str(insp_target),
+        ]
+    )
+    assert rc == 0
+    assert (tmp_path / "primary.py").is_file()
+    assert (tmp_path / "inspiration.py").is_file()
+    assert "whitened_mala_hmc_slice" in (tmp_path / "primary.py").read_text(encoding="utf-8")
+    assert "tempered_smc_hmc" in (tmp_path / "inspiration.py").read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    # Remote bench hook + multi-parent dry-run submit
+    monkeypatch.setenv("APIN_REMOTE_BENCH_URL", "http://127.0.0.1:18789")
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=30.0: _FakeResponse(
+            {
+                "suite": "frontier",
+                "label": "General Posterior Approximation",
+                "language": "python",
+                "open_score": -0.18,
+                "primary_score": -0.18,
+                "s_exploratory": 0.5,
+                "s_standard": 0.33,
+                "s_precision": 0.08,
+                "n_replicates": 3,
+                "wall_s_median": 3.5,
+                "cases": [],
+                "open_ended": {"public_open_score": -0.18},
+            }
+        ),
+    )
+    rc_sub = cli.main(
+        [
+            "submit",
+            str(tmp_path / "primary.py"),
+            "--board",
+            "frontier",
+            "--name",
+            "hybrid_mala_smc",
+            "--family",
+            "mala_slice",
+            "--parent",
+            "snap:posterior:cpu-1:frontier:whitened_mala_hmc_slice",
+            "--parent",
+            "snap:posterior:cpu-1:frontier:tempered_smc_hmc",
+            "--delta",
+            "Grafted SMC mode-mass bridge onto whitened MALA+HMC.",
+            "--summary",
+            "Two-parent hybrid combining whitened MALA+HMC with tempered mode mass calibration.",
+            "--dry-run",
+        ]
+    )
+    assert rc_sub == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["valid"] is True
+    assert out_json["payload"]["method_family"] == "mala_slice"
+    assert out_json["payload"]["parent_ids"] == [
+        {"id": "snap:posterior:cpu-1:frontier:whitened_mala_hmc_slice", "relation": "incumbent"},
+        {"id": "snap:posterior:cpu-1:frontier:tempered_smc_hmc", "relation": "combines"},
+    ]
+
+    # Advancement gate: refuses a sub-baseline candidate with no new MAP-Elites niche record.
+    monkeypatch.setattr(
+        flywheel,
+        "check_frontier",
+        lambda **kw: {
+            "incumbent": {"id": "sub:inc", "primary_score": -0.10},
+            "elites": [{"niche": "funnel", "official_niche_score": 0.40}],
+        },
+    )
+    monkeypatch.setattr(
+        flywheel,
+        "get_leaderboard",
+        lambda **kw: {"submissions": [{"id": "sub:base", "role": "baseline", "primary_score": -0.24}]},
+    )
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=30.0: _FakeResponse(
+            {
+                "suite": "frontier",
+                "label": "General Posterior Approximation",
+                "language": "python",
+                "open_score": -0.55,
+                "primary_score": -0.55,
+                "s_exploratory": 0.2,
+                "s_standard": 0.1,
+                "s_precision": 0.0,
+                "n_replicates": 3,
+                "wall_s_median": 3.5,
+                "cases": [
+                    {
+                        "case_id": "exact_funnel_10d",
+                        "open_score": -0.50,
+                        "s_standard": 0.0,
+                        "wall_s": 3.5,
+                        "mean_err": 0.4,
+                        "spread_err": 0.5,
+                        "tail_err": 0.1,
+                        "diagnosis": "funnel_neck_bias",
+                    }
+                ],
+                "open_ended": {"public_open_score": -0.55},
+            }
+        ),
+    )
+    rc_blocked = cli.main(
+        [
+            "submit",
+            str(tmp_path / "primary.py"),
+            "--board",
+            "frontier",
+            "--name",
+            "regressing_try",
+            "--parent",
+            "snap:posterior:cpu-1:frontier:whitened_mala_hmc_slice",
+            "--delta",
+            "Worse step schedule.",
+            "--summary",
+            "Sub-baseline attempt that must be blocked.",
+        ]
+    )
+    assert rc_blocked == 1
+    err_text = capsys.readouterr().err
+    assert "Submission gate refused candidate" in err_text

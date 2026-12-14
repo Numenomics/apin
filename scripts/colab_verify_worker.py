@@ -5,8 +5,8 @@ Polls ``POST /api/verify/claim`` on Flywheel for supported lanes, downloads the 
 content-addressed source, verifies its SHA-256 against the lease, scores it, and posts the
 verdict to ``POST /api/verify/:id/result``:
 
-- ``posterior / cpu-1 / frontier*`` (the 6 single-geometry Frontier boards and the ``frontier``
-  Generalist Crown): ``apin_eval.frontier_eval`` runs the submission in the sealed pipe-oracle
+- ``posterior / cpu-1 / frontier*`` (12 individual boards and the combined ``frontier``
+  board with six additional sealed cases): ``apin_eval.frontier_eval`` runs the submission in the sealed pipe-oracle
   worker (network + Landlock confinement, one pinned CPU) against secret-salted affine
   reparameterizations (``APIN_SEALED_HOLDOUT_SALT``), and posts the continuous ``open_score``
   as ``primary_score``.
@@ -56,7 +56,7 @@ from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES  # noqa: E402
 from harness import flywheel  # noqa: E402
 
 EVAL_DIGEST = "v3-arena-v1"
-FRONTIER_EVAL_DIGEST = "v3-frontier-open-v1"
+FRONTIER_EVAL_DIGEST = "v3-frontier-open-v2"
 FRONTIER_LANES: tuple[tuple[str, str, str], ...] = tuple(
     ("posterior", "cpu-1", suite) for suite in sorted(OPEN_ENDED_FRONTIER_SUITES)
 )
@@ -267,7 +267,7 @@ def _evaluate_frontier_sealed(
         "eval_digest": FRONTIER_EVAL_DIGEST,
         "note": (
             f"Verified on salted posterior/cpu-1/{suite} in the sealed pipe-oracle worker "
-            f"({len(res['cases'])} cases x {n_replicates} reps, pinned cpu={res['pinned_cpu']}); "
+            f"({res['n_cases']} cases x {n_replicates} reps, pinned cpu={res['pinned_cpu']}); "
             f"primary_score = continuous open_score."
         ),
     }

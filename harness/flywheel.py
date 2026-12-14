@@ -725,6 +725,47 @@ def get_featured(*, url: str | None = None, timeout: float = 10.0) -> dict[str, 
     return _request_json("GET", "/api/featured", url=read_url(url), token="", timeout=timeout)
 
 
+def check_frontier(
+    *,
+    arena: str = "posterior",
+    profile: str = "cpu-1",
+    suite: str = "frontier",
+    niche: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Preflight ``/api/check-frontier`` for the current official SOTA incumbent, elites, and attempt log."""
+    qs = _qs({"arena": arena, "profile": profile, "suite": suite, "niche": niche})
+    return _request_json("GET", f"/api/check-frontier{qs}", url=read_url(url), token="", timeout=timeout)
+
+
+def sample_parents(
+    *,
+    arena: str = "posterior",
+    profile: str = "cpu-1",
+    suite: str = "frontier",
+    language: str | None = None,
+    temperature: float | None = None,
+    seed: str | None = None,
+    exclude: str | None = None,
+    url: str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Sample a diverse primary parent + complementary crossover inspiration via ``/api/sample-parents``."""
+    qs = _qs(
+        {
+            "arena": arena,
+            "profile": profile,
+            "suite": suite,
+            "language": language,
+            "temperature": temperature,
+            "seed": seed,
+            "exclude": exclude,
+        }
+    )
+    return _request_json("GET", f"/api/sample-parents{qs}", url=read_url(url), token="", timeout=timeout)
+
+
 def get_contributors(
     *,
     arena: str | None = None,

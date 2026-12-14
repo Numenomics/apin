@@ -60,6 +60,58 @@ export function likePattern(term: string): string {
 
 const GEOMETRY_NICHE_SET = new Set<string>(GEOMETRY_NICHES);
 
+export const FRONTIER_CASE_NICHES: Record<string, ReadonlyArray<string>> = {
+  exact_bimodal_2d: ["multimodal"],
+  exact_multimodal_4d: ["multimodal"],
+  exact_student_t_4d: ["heavy_tail"],
+  exact_funnel_10d: ["funnel"],
+  student_t_mix_10d: ["multimodal", "heavy_tail"],
+  ill_cond_gaussian_100d: ["stiff_high_d"],
+  exact_blr_5d: ["stiff_high_d"],
+  friends_few_group_j4: ["glmm_non_gaussian"],
+  friends_ordinal_j5_k4: ["glmm_non_gaussian"],
+  friends_hmetad_sdt: ["glmm_non_gaussian"],
+  friends_gp_lengthscale_funnel: ["funnel"],
+  friends_bnn_xor_moons: ["glmm_non_gaussian"],
+};
+
+/** Derive canonical MAP-Elites geometry-niche means from open-ended `metrics.cases` when present. */
+export function deriveNicheScoresFromMetrics(metrics: Record<string, unknown> | null): Record<string, number> | null {
+  if (!metrics || !Array.isArray(metrics.cases)) return null;
+  const sums: Record<string, { sum: number; count: number }> = {};
+  for (const rawCase of metrics.cases) {
+    if (!rawCase || typeof rawCase !== "object") continue;
+    const item = rawCase as Record<string, unknown>;
+    const caseId = typeof item.case_id === "string" ? item.case_id : typeof item.case === "string" ? item.case : null;
+    const openScore = toFiniteNumber(item.open_score);
+    if (!caseId || openScore === null || Math.abs(openScore) > 100) continue;
+    const niches = FRONTIER_CASE_NICHES[caseId];
+    if (!niches) continue;
+    for (const niche of niches) {
+      const acc = sums[niche] ?? { sum: 0, count: 0 };
+      acc.sum += openScore;
+      acc.count += 1;
+      sums[niche] = acc;
+    }
+  }
+  const derived: Record<string, number> = {};
+  for (const niche of GEOMETRY_NICHES) {
+    const acc = sums[niche];
+    if (acc && acc.count > 0) {
+      derived[niche] = Number((acc.sum / acc.count).toFixed(6));
+    }
+  }
+  return Object.keys(derived).length > 0 ? derived : null;
+}
+
+/** Resolve authoritative `niche_scores_json` on verification, replacing contributor claims with measured metrics. */
+export function verifiedNicheScoresJson(existing: SubmissionRow, effectiveMetricsJson: string | null): string | null {
+  const derived = deriveNicheScoresFromMetrics(parseJsonSafe<Record<string, unknown> | null>(effectiveMetricsJson, null));
+  if (derived) return JSON.stringify(derived);
+  if (isOpenEndedView(existing.arena, existing.suite) || existing.author_tier !== "admin") return null;
+  return existing.niche_scores_json;
+}
+
 /** Coerce a stored/parsed niche-score map to canonical finite numbers only (null if unusable/empty). */
 export function sanitizeNicheScores(raw: unknown): Record<string, number> | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -135,6 +187,9 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     ? parsedRefs.map((x) => String(x)).filter((x) => x.length > 0)
     : [];
 
+  const metrics = parseJsonSafe<Record<string, unknown> | null>(row.metrics_json, null);
+  const explicitNicheScores = sanitizeNicheScores(parseJsonSafe<unknown>(row.niche_scores_json, null));
+
   const rec: SubmissionRecord = {
     id: row.id,
     arena: row.arena,
@@ -172,7 +227,7 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     source_sha: row.source_sha ?? null,
     artifact_ref: row.artifact_ref ?? null,
     code_sha: row.code_sha ?? null,
-    niche_scores: sanitizeNicheScores(parseJsonSafe<unknown>(row.niche_scores_json, null)),
+    niche_scores: explicitNicheScores ?? deriveNicheScoresFromMetrics(metrics),
     lean_theorem: row.lean_theorem ?? null,
     lean_source_sha256: row.lean_source_sha256 ?? null,
     lean_verified: Number(row.lean_verified ?? 0) === 1,
@@ -203,7 +258,7 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     tpr_held_out: toFiniteNumber(row.tpr_held_out),
     fpr_ucb_95: toFiniteNumber(row.fpr_ucb_95),
     cert_violations: toFiniteInt(row.cert_violations),
-    metrics: parseJsonSafe<Record<string, unknown> | null>(row.metrics_json, null),
+    metrics,
     eval_digest: row.eval_digest ?? null,
     incumbent_id: row.incumbent_id ?? null,
     incumbent_sha256: row.incumbent_sha256 ?? null,
@@ -284,8 +339,8 @@ export function parseParents(
       return out(400, { error: "too_many_parents", max: LIMITS.maxParents });
     }
     for (const item of args.parent_ids) {
-      if (typeof item === "string") {
-        const p = item.trim();
+      if (typeof item === "string" || Number.isSafeInteger(item)) {
+        const p = String(item).trim();
         if (!p) continue;
         const err = add(p, "incumbent");
         if (err) return err;
@@ -1575,6 +1630,8 @@ export async function recomputeCommunityQuorum(
     const incId = cluster.find((a) => a.incumbent_id)?.incumbent_id ?? existing.claimed_incumbent_id ?? null;
     const incSha = cluster.find((a) => a.incumbent_sha256)?.incumbent_sha256 ?? existing.claimed_incumbent_sha256 ?? null;
     const evalDigest = latestMeta?.evalDigest ?? cluster[cluster.length - 1].eval_digest ?? existing.eval_digest ?? null;
+    const mergedMetricsJson = latestMeta?.metricsJson ?? existing.metrics_json;
+    const quorumNicheScoresJson = verifiedNicheScoresJson(existing, mergedMetricsJson);
     const lastVerifier = cluster[cluster.length - 1].verifier;
     const reason = `community quorum (${cluster.length}/${n} independent donors)`;
 
@@ -1591,7 +1648,7 @@ export async function recomputeCommunityQuorum(
                paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
                paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
                bias_ess_per_1k_evals = ?, primary_score = ?,
-               eval_digest = ?, metrics_json = COALESCE(?, metrics_json),
+               eval_digest = ?, metrics_json = COALESCE(?, metrics_json), niche_scores_json = ?,
                timing_mode = COALESCE(?, timing_mode),
                frontier_step = 0, updated_at = ?
            WHERE id = ? AND verification_tier <> 'official' AND state NOT IN ('verified', 'retracted')`
@@ -1613,6 +1670,7 @@ export async function recomputeCommunityQuorum(
           primaryScore,
           evalDigest,
           latestMeta?.metricsJson ?? null,
+          quorumNicheScoresJson,
           latestMeta?.timingMode ?? null,
           now,
           submissionId

@@ -3,7 +3,7 @@
 
 Checks:
   1. No forbidden local/cache files tracked by Git (.wrangler/, .apin/, flywheel/seed.sql, etc.).
-  2. Byte-for-byte parity between join.txt and flywheel/public/join.txt.
+  2. Byte-for-byte parity across join.txt, the public asset and the Worker response.
   3. 1:1 parity across models/manifest.json, models/*.stan, shipped data/*.json (including SHA-256),
      and models/reference/*.json (+ halves/).
   4. Release constant agreement across flywheel/src/config.ts (V3_RELEASE_ID),
@@ -64,6 +64,10 @@ def check_join_parity() -> list[str]:
         return ["missing: flywheel/public/join.txt"]
     if root_join.read_bytes() != pub_join.read_bytes():
         return ["drift: join.txt != flywheel/public/join.txt"]
+    worker = (ROOT / "flywheel" / "src" / "routes" / "autoresearch.ts").read_bytes()
+    text = worker.partition(b"export const JOIN_TEXT = `")[2].partition(b"`;")[0]
+    if text != root_join.read_bytes():
+        return ["drift: join.txt != JOIN_TEXT in flywheel/src/routes/autoresearch.ts"]
     return []
 
 

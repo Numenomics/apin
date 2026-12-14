@@ -203,6 +203,15 @@
    "bench": "held-out"
   },
   {
+   "target_id": "exact_blr_5d",
+   "source": "apin_eval/panels.py",
+   "family_key": "analytic_conjugate_blr",
+   "split": "dev",
+   "reference_grade": "A",
+   "grade_note": "closed-form Gaussian posterior",
+   "bench": "public"
+  },
+  {
    "target_id": "exact_bimodal_2d",
    "source": "apin_eval/panels.py",
    "family_key": "analytic_gaussian_mixture",

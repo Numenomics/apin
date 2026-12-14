@@ -596,6 +596,7 @@ def score_benchmark(
     budgets: Sequence[BudgetSpec] = DEFAULT_BUDGETS,
     rungs: Sequence[RungSpec] = DEFAULT_RUNGS,
     expected_replicates: int | Mapping[str, int] | None = None,
+    fixed_standard_panel: bool = False,
     verifier_stationarity_reports: Mapping[tuple[str, str] | tuple[str, str, int], StationarityReport] | None = None,
 ) -> ScorecardReport:
     """Score independent runs across all cases, budgets, and rungs.
@@ -604,6 +605,8 @@ def score_benchmark(
     `Mapping[case_id, int]`), enforces verifier-owned replicate denominators: any missing
     scheduled replicate (e.g. from timeout/OOM/crash that dropped a row) is recorded as an
     explicit failure verdict (`0.0`) rather than silently averaging only returned rows.
+    `fixed_standard_panel` includes every declared target in Standard and open_score.
+    Reference uncertainty still limits the accuracy credit of every run.
     """
     if not cases:
         raise ValueError("at least one CaseSpec is required")
@@ -631,6 +634,11 @@ def score_benchmark(
     for rung in rungs:
         elig: list[str] = []
         for case in cases:
+            # Frontier promises a fixed denominator. Its Standard pass rate uses
+            # the same tolerances, and open_score retains the full MCSE floor.
+            if fixed_standard_panel and rung.name == "Standard":
+                elig.append(case.case_id)
+                continue
             excl = check_case_rung_eligibility(case, rung)
             if excl is not None:
                 exclusions.append(excl)

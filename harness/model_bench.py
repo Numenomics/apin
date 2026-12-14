@@ -252,7 +252,9 @@ class UnconstrainedAffineTransform:
         """Map solver-space point(s) z -> target-space u = A z + b."""
         arr = np.asarray(z, dtype=np.float64)
         if arr.ndim == 1:
-            return self.A @ arr + self.b
+            # Match the broker's left-to-right accumulation. A single ulp
+            # in log lengthscale can affect an ill-conditioned GP factor.
+            return np.add.accumulate(self.A * arr, axis=1)[:, -1] + self.b
         return arr @ self.A.T + self.b[None, :]
 
     def u_to_z(self, u: np.ndarray) -> np.ndarray:

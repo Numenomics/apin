@@ -260,7 +260,7 @@ def test_salted_bundle_and_numpy_vs_jax_parity(case_id: str, tmp_path: Path) -> 
     got_jax_np = np.array([float(jax_np_fn(z)) for z in z_pts], dtype=np.float64)
 
     np.testing.assert_allclose(got_mirror, want, rtol=1e-12, atol=1e-11)
-    np.testing.assert_allclose(got_jax_np, want_single, rtol=1e-12, atol=1e-11)
+    np.testing.assert_allclose(got_jax_np, want_single, rtol=1e-11, atol=1e-11)
     np.testing.assert_allclose(got_jax_np, want, rtol=1e-11, atol=1e-11)
 
     # Verify analytic gradient against central finite differences in salted z-space

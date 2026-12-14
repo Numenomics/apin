@@ -147,6 +147,7 @@ class CoordinateRef:
     mean_mcse: float = 0.0
     spread_mcse: float = 0.0
     tail_mcse: float = 0.0
+    cdf_left_fn: Callable[[float], float] | None = None  # P(X < x) for references with atoms
 
     def eval_ref_cdf(self, x: float) -> float | None:
         if self.cdf_fn is not None:
@@ -425,6 +426,13 @@ def evaluate_functionals(
         f95 = cref.eval_ref_cdf(float(q95_hat))
         if f05 is not None and f95 is not None:
             t05, t95 = float(f05 - 0.05), float(f95 - 0.95)
+            if cref.cdf_left_fn is not None:
+                # Quantized predictive probabilities can have atoms at 0 or 1.
+                # A quantile is valid anywhere F(q-) <= p <= F(q).
+                left05 = cref.cdf_left_fn(float(q05_hat))
+                left95 = cref.cdf_left_fn(float(q95_hat))
+                t05 = float(np.clip(0.0, left05 - 0.05, t05))
+                t95 = float(np.clip(0.0, left95 - 0.95, t95))
         elif cref.q05 is not None and cref.q95 is not None:
             # Dual probability error when only summary quantiles are shipped (e.g. models/reference/*.json)
             t05 = float(weighted_cdf(col, w, cref.q05) - 0.05)

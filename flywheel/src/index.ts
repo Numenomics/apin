@@ -55,6 +55,7 @@ import {
   opGetElites,
   opListAttempts,
   opReportAttempt,
+  opSampleParents,
 } from "./routes/autoresearch.ts";
 
 export type {
@@ -113,6 +114,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: /^\/api\/model-bench\/([^/]+)$/, params: ["id"], access: "public", op: opGetModelBench },
   { method: "GET", pattern: /^\/api\/attempts$/, access: "public", op: opListAttempts },
   { method: "GET", pattern: /^\/api\/elites$/, access: "public", op: opGetElites },
+  { method: "GET", pattern: /^\/api\/sample-parents$/, access: "public", op: opSampleParents },
   { method: "GET", pattern: /^\/api\/check-frontier$/, access: "public", op: opCheckArenaFrontier },
 
   // Open self-registration

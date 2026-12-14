@@ -532,10 +532,37 @@ def _run_frontier_bench(args: argparse.Namespace) -> dict[str, Any] | None:
     if not path.is_file():
         print(f"No such file: {path}", file=sys.stderr)
         return None
+    lang = detect_language(path)
+    remote_url = (os.environ.get("APIN_REMOTE_BENCH_URL") or "").strip()
+    if remote_url:
+        import urllib.request
+
+        req_body = json.dumps(
+            {
+                "source": path.read_text(encoding="utf-8"),
+                "filename": path.name,
+                "language": lang,
+                "suite": args.board,
+                "n_replicates": int(args.reps),
+                "timeout_s": float(args.timeout),
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{remote_url.rstrip('/')}/bench",
+            data=req_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=max(300.0, float(args.timeout) * int(args.reps) * 20.0)) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            print(f"Remote Colab bench failed ({remote_url}): {exc}", file=sys.stderr)
+            return None
     return evaluate_frontier_submission(
         path,
         suite=args.board,
-        language=detect_language(path),
+        language=lang,
         salted=False,
         n_replicates=args.reps,
         timeout_s=args.timeout,
@@ -556,6 +583,149 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 SUBMIT_POLL_SECONDS = 90.0
 
+_FRONTIER_CASE_NICHES: dict[str, tuple[str, ...]] = {
+    "exact_bimodal_2d": ("multimodal",),
+    "exact_multimodal_4d": ("multimodal",),
+    "exact_student_t_4d": ("heavy_tail",),
+    "exact_funnel_10d": ("funnel",),
+    "student_t_mix_10d": ("multimodal", "heavy_tail"),
+    "ill_cond_gaussian_100d": ("stiff_high_d",),
+    "exact_blr_5d": ("stiff_high_d",),
+    "friends_few_group_j4": ("glmm_non_gaussian",),
+    "friends_ordinal_j5_k4": ("glmm_non_gaussian",),
+    "friends_hmetad_sdt": ("glmm_non_gaussian",),
+    "friends_gp_lengthscale_funnel": ("funnel",),
+    "friends_bnn_xor_moons": ("glmm_non_gaussian",),
+}
+
+
+def _derive_local_niche_scores(cases: Any) -> dict[str, float]:
+    if not isinstance(cases, list):
+        return {}
+    buckets: dict[str, list[float]] = {}
+    for item in cases:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("case_id") or item.get("case")
+        sc = item.get("open_score")
+        if isinstance(cid, str) and isinstance(sc, (int, float)) and math.isfinite(float(sc)):
+            for niche in _FRONTIER_CASE_NICHES.get(cid, ()):
+                buckets.setdefault(niche, []).append(float(sc))
+    return {k: sum(v) / len(v) for k, v in buckets.items() if v}
+
+
+def _comparable_public_score(sub: dict[str, Any] | None, suite: str) -> float | None:
+    if not isinstance(sub, dict):
+        return None
+    if suite == "frontier":
+        metrics = sub.get("metrics")
+        if isinstance(metrics, dict):
+            oe = metrics.get("open_ended")
+            if isinstance(oe, dict):
+                pub = oe.get("public_open_score")
+                if isinstance(pub, (int, float)) and math.isfinite(float(pub)):
+                    return float(pub)
+            cases = metrics.get("cases")
+            if isinstance(cases, list):
+                vals = [
+                    float(c["open_score"])
+                    for c in cases
+                    if isinstance(c, dict)
+                    and isinstance(c.get("open_score"), (int, float))
+                    and math.isfinite(float(c["open_score"]))
+                ]
+                if vals:
+                    return sum(vals) / len(vals)
+    ps = sub.get("primary_score")
+    if isinstance(ps, (int, float)) and math.isfinite(float(ps)):
+        return float(ps)
+    return None
+
+
+def _check_submission_advancement_gate(args: argparse.Namespace, result: dict[str, Any]) -> tuple[bool, str]:
+    """Refuse sub-baseline or non-advancing submissions unless they set a new MAP-Elites geometry-niche record."""
+    if getattr(args, "force", False) or getattr(args, "dry_run", False):
+        return True, ""
+    cand_score = float(result["open_score"])
+    if cand_score <= -7.5:
+        return (
+            False,
+            f"Submission blocked: local open_score={cand_score:+.3f} hit the failure floor. Fix crashes/timeouts first.",
+        )
+    try:
+        front = flywheel.check_frontier(arena="posterior", profile="cpu-1", suite=args.board, url=args.url) or {}
+        lb = flywheel.get_leaderboard(arena="posterior", profile="cpu-1", suite=args.board, limit=30, url=args.url) or {}
+    except Exception:
+        return True, ""
+
+    inc = front.get("incumbent") if isinstance(front.get("incumbent"), dict) else None
+    inc_score = _comparable_public_score(inc, args.board)
+    rows: list[Any] = []
+    if isinstance(lb.get("groups"), list):
+        for grp in lb["groups"]:
+            if isinstance(grp, dict) and isinstance(grp.get("submissions"), list):
+                rows.extend(grp["submissions"])
+    if not rows:
+        rows = list(lb.get("submissions") or lb.get("entries") or [])
+    baseline_scores = [
+        sc
+        for r in rows
+        if isinstance(r, dict) and r.get("role") == "baseline"
+        for sc in (_comparable_public_score(r, args.board),)
+        if sc is not None
+    ]
+    best_baseline = max(baseline_scores) if baseline_scores else None
+
+    parent_score: float | None = None
+    parents_raw = (
+        [args.parent]
+        if isinstance(args.parent, str)
+        else ([str(p).strip() for p in args.parent if str(p).strip()] if args.parent else [])
+    )
+    if parents_raw:
+        try:
+            p_doc = flywheel.get_submission(parents_raw[0], url=args.url) or {}
+            p_sub = p_doc.get("submission") or {}
+            parent_score = _comparable_public_score(p_sub, args.board)
+        except Exception:
+            parent_score = None
+
+    # Check MAP-Elites geometry-niche breakthrough on `frontier` (stepping-stone method advancement).
+    niche_wins: list[str] = []
+    if args.board == "frontier" and cand_score > -4.0:
+        cand_niches = _derive_local_niche_scores(result.get("cases"))
+        for entry in front.get("elites") or []:
+            if not isinstance(entry, dict):
+                continue
+            niche = entry.get("niche")
+            cur_elite = entry.get("official_niche_score")
+            if isinstance(niche, str) and niche in cand_niches and isinstance(cur_elite, (int, float)):
+                if cand_niches[niche] >= float(cur_elite) + 0.03:
+                    niche_wins.append(f"{niche} ({cand_niches[niche]:+.3f} vs {float(cur_elite):+.3f})")
+
+    beats_baseline = best_baseline is None or cand_score > best_baseline + 1e-6
+    beats_parent = parent_score is None or cand_score > parent_score + 0.005
+    beats_incumbent = inc_score is not None and cand_score > inc_score + 1e-6
+
+    if beats_incumbent or (beats_baseline and beats_parent) or niche_wins:
+        return True, ""
+
+    bars = []
+    if best_baseline is not None:
+        bars.append(f"best_baseline={best_baseline:+.3f}")
+    if parent_score is not None:
+        bars.append(f"primary_parent={parent_score:+.3f}")
+    if inc_score is not None:
+        bars.append(f"frontier_sota={inc_score:+.3f}")
+    bar_str = ", ".join(bars) or "current board bar"
+    return (
+        False,
+        f"Submission gate refused candidate (local open_score={cand_score:+.3f} vs {bar_str}; new niche records: none).\n"
+        "Only submit when your sampler beats the best baseline (and improves on its parent / frontier SOTA) "
+        "or sets a new MAP-Elites geometry-niche record (+0.03). Log non-advancing experiments via "
+        "POST /api/attempts (`outcome: \"dead_end\"`, `breaks_at`, `salvage`) instead, or pass `--force`.",
+    )
+
 
 def cmd_submit(args: argparse.Namespace) -> int:
     """`apin submit <file.py|file.rs> --board ...`: bench locally, then publish source + claimed scores for verification."""
@@ -566,6 +736,10 @@ def cmd_submit(args: argparse.Namespace) -> int:
         return 2
     if not args.json_output:
         print(format_frontier_result(result), file=sys.stderr)
+    gate_ok, gate_msg = _check_submission_advancement_gate(args, result)
+    if not gate_ok:
+        print(gate_msg, file=sys.stderr)
+        return 1
     payload: dict[str, Any] = {
         "arena": "posterior",
         "output_contract": "distribution",
@@ -575,7 +749,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         "suite": args.board,
         "language": result["language"],
         "method": args.name,
-        "method_family": args.name,
+        "method_family": getattr(args, "family", None) or args.name,
         "decision": "keep",
         "method_summary": args.summary,
         "source": Path(args.file).read_text(encoding="utf-8"),
@@ -589,7 +763,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
     if args.delta:
         payload["delta_summary"] = args.delta
     if args.parent:
-        payload["parent_id"] = args.parent
+        parents_raw = [args.parent] if isinstance(args.parent, str) else [str(p).strip() for p in args.parent if str(p).strip()]
+        if len(parents_raw) == 1:
+            payload["parent_id"] = parents_raw[0]
+        elif len(parents_raw) > 1:
+            payload["parent_ids"] = [
+                {"id": pid, "relation": "incumbent" if idx == 0 else "combines"}
+                for idx, pid in enumerate(parents_raw)
+            ]
     errors = validate_v3_run_payload(payload)
     if errors:
         for err in errors:

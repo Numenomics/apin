@@ -21,8 +21,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,85 @@ DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
 RELEASE_ID = "v3-arena-v1"
 SNAPSHOT_DATE = "2026-12-13T06:00:00Z"
 MAX_BASELINE_BYTES = 500_000
+PUBLIC_SOURCES_DIR = ROOT / "flywheel" / "public" / "sources"
+METHOD_SOURCE_FILES: dict[str, tuple[str, str]] = {
+    "cascade_sota_rs": ("examples/frontier_seeds/cascade_sota.rs", "cascade_sota.rs"),
+    "hessian_cascade_rs": ("examples/frontier_seeds/hessian_cascade.rs", "hessian_cascade.rs"),
+    "whitened_mala_hmc_slice": ("examples/frontier_seeds/whitened_mala_hmc_slice.py", "whitened_mala_hmc_slice.py"),
+    "shrunk_precond_hmc": ("examples/frontier_seeds/shrunk_precond_hmc.py", "shrunk_precond_hmc.py"),
+    "hybrid_laplace_hmc_is": ("examples/frontier_seeds/hybrid_laplace_hmc_is.py", "hybrid_laplace_hmc_is.py"),
+    "single_chain_hmc_rs": ("examples/starter_sampler.rs", "single_chain_hmc.rs"),
+    "starter_mala_jumps": ("examples/starter_sampler.py", "starter_mala_jumps.py"),
+    "multistart_precond_hmc": ("examples/frontier_seeds/multistart_precond_hmc.py", "multistart_precond_hmc.py"),
+    "tempered_smc_hmc": ("examples/frontier_seeds/tempered_smc_hmc.py", "tempered_smc_hmc.py"),
+    "laplace_t_is": ("examples/frontier_seeds/laplace_t_is.py", "laplace_t_is.py"),
+    "nutpie_nuts": ("examples/frontier_seeds/nutpie_nuts.py", "nutpie_nuts.py"),
+}
+
+FRONTIER_CASE_NICHES: dict[str, tuple[str, ...]] = {
+    "exact_bimodal_2d": ("multimodal",),
+    "exact_multimodal_4d": ("multimodal",),
+    "exact_student_t_4d": ("heavy_tail",),
+    "exact_funnel_10d": ("funnel",),
+    "student_t_mix_10d": ("multimodal", "heavy_tail"),
+    "ill_cond_gaussian_100d": ("stiff_high_d",),
+    "exact_blr_5d": ("stiff_high_d",),
+    "friends_few_group_j4": ("glmm_non_gaussian",),
+    "friends_ordinal_j5_k4": ("glmm_non_gaussian",),
+    "friends_hmetad_sdt": ("glmm_non_gaussian",),
+    "friends_gp_lengthscale_funnel": ("funnel",),
+    "friends_bnn_xor_moons": ("glmm_non_gaussian",),
+}
+CANONICAL_NICHES: tuple[str, ...] = (
+    "funnel",
+    "multimodal",
+    "heavy_tail",
+    "stiff_high_d",
+    "glmm_non_gaussian",
+    "gpu_cold_lockstep",
+)
+
+
+def _derive_niche_scores(metrics: dict[str, Any] | None) -> dict[str, float] | None:
+    if not isinstance(metrics, dict) or not isinstance(metrics.get("cases"), list):
+        return None
+    sums: dict[str, list[float]] = {}
+    for item in metrics["cases"]:
+        if not isinstance(item, dict):
+            continue
+        cid = item.get("case_id") or item.get("case")
+        val = item.get("open_score")
+        if not isinstance(cid, str) or not isinstance(val, (int, float)):
+            continue
+        for niche in FRONTIER_CASE_NICHES.get(cid, ()):
+            sums.setdefault(niche, []).append(float(val))
+    out: dict[str, float] = {}
+    for niche in CANONICAL_NICHES:
+        vals = sums.get(niche)
+        if vals:
+            out[niche] = round(sum(vals) / len(vals), 6)
+    return out or None
+
+
+def _normalize_parents(raw: dict[str, Any]) -> list[dict[str, str]] | None:
+    items = raw.get("parents") if raw.get("parents") is not None else raw.get("parent_ids")
+    if not isinstance(items, list) or not items:
+        return None
+    edges: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for idx, entry in enumerate(items):
+        if isinstance(entry, str) and entry.strip():
+            pid = entry.strip()
+            rel = "incumbent" if idx == 0 else "combines"
+        elif isinstance(entry, dict):
+            pid = str(entry.get("parent") or entry.get("id") or "").strip()
+            rel = str(entry.get("relation") or ("incumbent" if idx == 0 else "combines")).strip()
+        else:
+            continue
+        if pid and rel in ("incumbent", "combines", "fork") and (pid, rel) not in seen:
+            seen.add((pid, rel))
+            edges.append({"parent": pid, "relation": rel})
+    return edges or None
 
 CPU_BASELINE_METHODS = {
     "nutpie",
@@ -81,7 +162,12 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         suite = "stan_core"
         run_id = f"snap:posterior:{profile}:stan_core:{method}"
 
-    if arena == "posterior" and profile == "cpu-1" and suite == "frontier":
+    if (
+        arena == "posterior"
+        and profile == "cpu-1"
+        and suite == "frontier"
+        and raw.get("eval_digest") not in ("v3-frontier-open-v1", "v3-frontier-open-v2")
+    ):
         # Legacy Frontier snapshots were scored on discrete S(b, Standard) in [0, 1];
         # quarantine them out of the unbounded continuous open-score launch board.
         suite = "frontier_legacy_rung"
@@ -122,12 +208,14 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     raw_primary_score = raw.get("primary_score")
     primary_score: float | None = float(raw_primary_score) if raw_primary_score is not None else None
 
-    author = "apin-colab-baseline" if role == "baseline" else (
-        "apin-colab-control" if role == "negative_control" else "apin-colab-paper"
+    author = raw.get("author") or (
+        "apin-colab-baseline"
+        if role == "baseline"
+        else ("apin-colab-control" if role == "negative_control" else "apin-colab-paper")
     )
-    agent_model = "baseline" if role == "baseline" else (
-        "negative-control" if role == "negative_control" else "paper-contender"
-    )
+    agent_model = raw.get("agent_model")
+    if agent_model in ("baseline", "paper-contender", "negative-control"):
+        agent_model = None
 
     raw_prec = raw.get("precision")
     if raw_prec and raw_prec not in ("fp32", "fp64", "mixed"):
@@ -143,6 +231,23 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     else:
         training_provenance = None
 
+    source_sha = raw.get("source_sha")
+    artifact_ref = raw.get("artifact_ref")
+    if (
+        arena == "posterior"
+        and raw.get("eval_digest") in ("v3-frontier-open-v1", "v3-frontier-open-v2")
+        and method in METHOD_SOURCE_FILES
+    ):
+        src_rel, pub_name = METHOD_SOURCE_FILES[method]
+        src_file = ROOT / src_rel
+        if src_file.is_file():
+            source_sha = hashlib.sha256(src_file.read_bytes()).hexdigest()
+            artifact_ref = f"/sources/{pub_name}"
+
+    metrics_obj = raw.get("metrics", {})
+    niche_scores = raw.get("niche_scores") or _derive_niche_scores(metrics_obj)
+    parents = _normalize_parents(raw)
+
     return {
         "id": run_id,
         "arena": arena,
@@ -153,22 +258,29 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         "suite": suite,
         "method": method,
         "author": author,
-        "author_tier": "admin",
+        "author_tier": raw.get("author_tier") or "admin",
         "agent_model": agent_model,
         "language": raw.get("language", "Python"),
+        "source_sha": source_sha,
+        "artifact_ref": artifact_ref,
+        "niche_scores": niche_scores,
+        "parents": parents,
         "s_exploratory": raw.get("s_exploratory"),
         "s_standard": raw.get("s_standard"),
         "s_precision": raw.get("s_precision"),
         "primary_score": primary_score,
         "wall_s_median": raw.get("wall_s_median"),
         "evals_median": raw.get("evals_median"),
+        "n_replicates": raw.get("n_replicates"),
+        "eval_digest": raw.get("eval_digest"),
+        "verification_tier": raw.get("verification_tier"),
         "provenance": "verified",
         "verified_by": "apin-colab",
         "verified_at": raw.get("created_at") or SNAPSHOT_DATE,
         "release_id": RELEASE_ID,
         "created_at": raw.get("created_at") or SNAPSHOT_DATE,
         "source": "baseline_snapshot",
-        "metrics": raw.get("metrics", {}),
+        "metrics": metrics_obj,
         "state": raw.get("state", "verified"),
         "method_family": raw.get("method_family", method),
         "role": role,
@@ -213,7 +325,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             if skip_ids and rid in skip_ids:
                 continue
             norm = _normalize_run(r)
-            by_id[norm["id"]] = norm
+            by_id[norm["id"]] = {k: v for k, v in norm.items() if v is not None}
 
     # 1. CPU SOTA peer baselines (base run, then patch, then nutpie)
     ingest("cpu_baselines_results.json")
@@ -251,6 +363,12 @@ def build_v3_baseline_payload() -> dict[str, Any]:
 
     # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
     ingest("cpu_numenomics_rust_results.json")
+
+    # 5b. Open-ended v2 posterior baselines & reference contenders across all 13 Frontier boards
+    open_v2_reports: list[str] = []
+    if (COLAB_DIR / "frontier_open_v2_baselines.json").is_file():
+        ingest("frontier_open_v2_baselines.json")
+        open_v2_reports.append("data/colab_runs/frontier_open_v2_baselines.json")
 
     # 6. SOTA v0.5.0 paired bake-off artifacts (cpu-1, cpu-N, gpu-T4, and 7-model applied Friends split)
     def canonical_method(raw_m: str) -> str:
@@ -386,10 +504,54 @@ def build_v3_baseline_payload() -> dict[str, Any]:
 
     # Assign monotonic snapshot timestamps in progression order (baselines -> ascending contenders)
     # without altering any measured score, wall time, or metric.
+    def _round_floats(obj: Any, nd: int = 4) -> Any:
+        if isinstance(obj, float):
+            return round(obj, nd)
+        if isinstance(obj, dict):
+            return {k: _round_floats(v, nd) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_round_floats(x, nd) for x in obj]
+        return obj
+
     for idx, r in enumerate(runs):
         ts = f"2026-12-06T14:{idx // 60:02d}:{idx % 60:02d}Z"
         r["created_at"] = ts
-        r["verified_at"] = ts
+        r.pop("verified_at", None)
+        if r.get("codex_refs") == []:
+            r.pop("codex_refs", None)
+        if r.get("release_id") == RELEASE_ID:
+            r.pop("release_id", None)
+        if r.get("verified_by") == "apin-colab":
+            r.pop("verified_by", None)
+        if r.get("decision") == "submitted":
+            r.pop("decision", None)
+        if str(r.get("artifact_ref", "")).startswith("/sources/"):
+            r.pop("source_sha", None)
+        if isinstance(r.get("wall_s_median"), float):
+            r["wall_s_median"] = round(r["wall_s_median"], 4)
+        if isinstance(r.get("evals_median"), float):
+            r["evals_median"] = round(r["evals_median"], 1)
+        m = r.get("metrics")
+        if isinstance(m, dict):
+            if m.get("schema") == "apin.run.v1":
+                for drop_k in ("source_file", "budget", "n_draws", "rungs", "median_n_rel", "predictive_summary"):
+                    m.pop(drop_k, None)
+                if isinstance(m.get("bias_ess"), float):
+                    m["bias_ess"] = round(m["bias_ess"], 4)
+                if isinstance(m.get("rmst_s"), float):
+                    m["rmst_s"] = round(m["rmst_s"], 4)
+                r["method_summary"] = (
+                    f"{r['method']} on {m.get('case')} ({r['hardware_profile']}, {m.get('split')} split); "
+                    f"reliability={m.get('reliability')}, bias_ess={m.get('bias_ess')}."
+                )
+            elif r.get("eval_digest") == "v3-frontier-open-v2":
+                if r["suite"] != "frontier":
+                    r.pop("niche_scores", None)
+                    for drop_k in ("open_ended", "open_score", "bias_ess", "n_cases"):
+                        m.pop(drop_k, None)
+                if "cases" in m:
+                    m["cases"] = _round_floats(m["cases"], 4)
+            m.pop("cpu", None)
 
     return {
         "schema_version": 1,
@@ -405,6 +567,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             "data/colab_runs/cpu_sbi_results.json",
             "data/colab_runs/gpu_t4_sbi_results.json",
             "data/colab_runs/cpu_numenomics_rust_results.json",
+            *open_v2_reports,
             *sota_reports,
         ],
         "arenas": ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"],
@@ -431,10 +594,19 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     }
 
 
+def sync_public_sources() -> None:
+    PUBLIC_SOURCES_DIR.mkdir(parents=True, exist_ok=True)
+    for src_rel, pub_name in METHOD_SOURCE_FILES.values():
+        src_file = ROOT / src_rel
+        if src_file.is_file():
+            shutil.copyfile(src_file, PUBLIC_SOURCES_DIR / pub_name)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Export clean-slate Colab v3 benchmark data to v3_baseline.json.")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"Output JSON path (default: {DEFAULT_OUT})")
     args = ap.parse_args(argv)
+    sync_public_sources()
     payload = build_v3_baseline_payload()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2) + "\n"

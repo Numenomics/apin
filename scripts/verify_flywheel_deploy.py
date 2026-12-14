@@ -21,8 +21,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
+
+from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES as OPEN_ENDED_SUITES
 
 EXPECTED_RELEASE = "v3-arena-v1"
 EXPECTED_ARENAS = ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"]
@@ -80,7 +83,10 @@ def check_deployment(base_url: str, *, fetcher=_fetch_text) -> tuple[bool, list[
             if not (sub.get("method_summary") or "").strip():
                 problems.append(f"verified submission missing method_summary: {sid}")
             ps = sub.get("primary_score")
-            if arena in RUNGED_ARENAS:
+            if arena == "posterior" and (grp.get("suite") or sub.get("suite")) in OPEN_ENDED_SUITES:
+                if type(ps) not in (int, float) or not math.isfinite(ps) or ps < -8.0:
+                    problems.append(f"invalid open score on {sid}: primary_score={ps!r}")
+            elif arena in RUNGED_ARENAS:
                 s_std = sub.get("s_standard")
                 if ps is None or s_std is None or abs(float(ps) - float(s_std)) > 1e-9:
                     problems.append(f"score mismatch on {sid}: primary_score={ps!r} != s_standard={s_std!r}")
