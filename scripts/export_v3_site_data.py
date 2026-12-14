@@ -360,6 +360,10 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     )
     ingest("cpu_sbi_results.json")
     ingest("gpu_t4_sbi_results.json")
+    lighthouse_sbi_reports: list[str] = []
+    if (COLAB_DIR / "prism_lighthouse_sbi_results.json").is_file():
+        ingest("prism_lighthouse_sbi_results.json")
+        lighthouse_sbi_reports.append("data/colab_runs/prism_lighthouse_sbi_results.json")
 
     # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
     ingest("cpu_numenomics_rust_results.json")
@@ -551,10 +555,25 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             elif r.get("eval_digest") == "v3-frontier-open-v2":
                 if r["suite"] != "frontier":
                     r.pop("niche_scores", None)
-                    for drop_k in ("open_ended", "open_score", "bias_ess", "n_cases"):
+                    for drop_k in ("open_ended", "open_score", "bias_ess", "n_cases", "cases"):
                         m.pop(drop_k, None)
-                if "cases" in m:
+                elif "cases" in m:
                     m["cases"] = _round_floats(m["cases"], 4)
+            elif r["suite"] == "frontier_legacy_rung":
+                for drop_k in ("sample_diagnostics", "cases", "matrix"):
+                    m.pop(drop_k, None)
+            elif r["suite"] in ("sbi_lighthouse", "amortized_lighthouse"):
+                m.pop("families", None)
+            if isinstance(m.get("families"), list):
+                m["families"] = [
+                    _round_floats({k: v for k, v in fam.items() if k not in ("local_strata", "total_wall_by_k")}, 4)
+                    if isinstance(fam, dict)
+                    else fam
+                    for fam in m["families"]
+                ]
+            for round_k in ("cases", "matrix", "by_fault_family"):
+                if round_k in m:
+                    m[round_k] = _round_floats(m[round_k], 4)
             m.pop("cpu", None)
 
     return {
@@ -570,6 +589,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             "data/colab_runs/gpu_t4_posterior_results.json",
             "data/colab_runs/cpu_sbi_results.json",
             "data/colab_runs/gpu_t4_sbi_results.json",
+            *lighthouse_sbi_reports,
             "data/colab_runs/cpu_numenomics_rust_results.json",
             *open_v2_reports,
             *sota_reports,

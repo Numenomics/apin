@@ -22,7 +22,9 @@
     gpu: ["GPU posterior panel", "3 × 64D", "Sample 64-dimensional targets on a T4. The verifier includes cold compilation time and checks agreement with FP64."],
     posterior: ["Gaussian and regression", "2 models", "Sample an 8D correlated Gaussian and a 5D regression posterior."],
     sbi: ["Simulation-based inference", "4 families", "Estimate posteriors from simulator output on fresh datasets. Lower energy scores rank higher."],
+    sbi_lighthouse: ["Lighthouse SBI benchmark", "13 families", "Compare Prism, BayesFlow 2.1 and sbi 0.28 on eight development and five sealed holdout simulator tasks under paired N = 2,000 frozen banks (measured on RTX 5090 + 6-thread CPU; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
     amortized: ["Amortized inference", "2 families", "Reuse a trained estimator on fresh datasets with tractable likelihoods. Report training and inference time separately."],
+    amortized_lighthouse: ["Lighthouse amortized panel", "3 families", "Compare raw amortized estimators and likelihood-polished variants across linear, nonlinear harmonic and SLCP tasks (measured on RTX 5090 + 6-thread CPU; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
     evidence: ["Marginal likelihood", "3 models", "Estimate log Z to within 0.2 nats for Gaussian, mixture and Student-t targets."],
     audit: ["Failure detection", "Fault families", "Detect faulty posterior draws under a false-positive constraint on clean samples."],
     optimum: ["Global optimization", "3 problems", "Minimize nonconvex functions and certify lower bounds on box domains. Standard allows a gap of 0.001."],
@@ -88,9 +90,11 @@
       const [name, dim] = describe(v);
       const [base, record, count] = summary(v);
       const value = r => r ? `<span title="${esc(r.method)}">${metric(v) === "Standard pass" ? percent(r.primary_score) : score(r.primary_score)}</span>` : "—";
+      const device = (record ?? base)?.metrics?.hardware_device;
+      const trackLabel = device ? `${v.arena} / ${v.hardware_profile} (${device})` : `${v.arena} / ${v.hardware_profile}`;
       return `<tr data-key="${esc(viewKey(v))}" ${viewKey(v) === viewKey(selected) ? 'aria-current="true"' : ""}>
         <td><a href="#${new URLSearchParams(params(v))}">${esc(name)}</a></td>
-        <td>${esc(v.arena)} / ${esc(v.hardware_profile)}</td><td>${esc(dim)}</td><td>${metric(v)}</td>
+        <td>${esc(trackLabel)}</td><td>${esc(dim)}</td><td>${metric(v)}</td>
         <td>${value(base)}</td><td>${value(record)}</td><td>${count === null ? "—" : Number(count)}</td></tr>`;
     }).join("");
     $("#catalog").innerHTML = table(["Challenge", "Track & hardware", "Targets / dim", "Primary metric",
