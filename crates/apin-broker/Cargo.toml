@@ -7,7 +7,7 @@ description = "Thin Rust hot-loop oracle broker for apin v3 (BridgeStan C ABI, c
 
 [dependencies]
 libc = "0.2"
-libloading = "0.8"
+libloading = "0.9"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
