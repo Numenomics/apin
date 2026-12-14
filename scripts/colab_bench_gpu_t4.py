@@ -451,6 +451,33 @@ _BIAS_ESS_N_CAP = 1024
 _BIAS_ESS_N_NULL = 100
 
 
+def _gpu_device_label(gpu_meta: dict[str, Any] | None) -> str:
+    smi = str((gpu_meta or {}).get("nvidia_smi") or "").split(",")[0].strip()
+    if smi:
+        return smi if smi.upper().endswith("GPU") else f"{smi} GPU"
+    devs = (gpu_meta or {}).get("jax_devices") or []
+    if devs:
+        return f"{devs[0]} GPU"
+    return "GPU"
+
+
+_GPU_POSTERIOR_PROTOCOLS: dict[str, dict[str, Any]] = {
+    "blackjax_nuts_t4": {
+        "n_chains": 4,
+        "n_warmup": 400,
+        "n_samples_per_chain": 400,
+        "n_draws_total": 1600,
+        "bias_ess_draw_cap": _BIAS_ESS_N_CAP,
+    },
+    "numenomics_gpu_t4": {
+        "schedule": "adaptive_lockstep_budgeted",
+        "oracle_batch_c": 64,
+        "max_kept_draws": 4096,
+        "bias_ess_draw_cap": _BIAS_ESS_N_CAP,
+    },
+}
+
+
 def _thin_to_cap(draws: Any, cap: int = _BIAS_ESS_N_CAP) -> np.ndarray:
     x = np.asarray(draws, dtype=np.float64)
     if len(x) <= cap:
@@ -633,6 +660,11 @@ def _scorecard_to_payload(
             "matrix": matrix,
             "cases": case_rows,
             "gpu": gpu_meta,
+            **(
+                {"protocol": dict(_GPU_POSTERIOR_PROTOCOLS[method_id])}
+                if method_id in _GPU_POSTERIOR_PROTOCOLS
+                else {}
+            ),
         },
         "created_at": _utc_now(),
     }
@@ -1956,6 +1988,7 @@ def run_gpu_posterior(
 
     # Every replicate executes inside a fresh isolated cold-cache subprocess via `run_cold_subprocess`
     # so `wall_seconds` is parent-measured cold-cache wall time (matching the Slice 2 verifier).
+    gpu_lbl = _gpu_device_label(gpu_meta)
     runners = [
         (
             "blackjax_nuts_t4",
@@ -1963,7 +1996,7 @@ def run_gpu_posterior(
             "fp32",
             "cold",
             "whitebox",
-            "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+            f"Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains x 400 warmup + 400 samples, fp32) on {gpu_lbl}.",
             False,
         ),
         (
@@ -1972,7 +2005,7 @@ def run_gpu_posterior(
             "fp32",
             "cold",
             "whitebox",
-            "Window-adapted JAX/BlackJAX HMC (10 leapfrog steps, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+            f"Window-adapted JAX/BlackJAX HMC (10 leapfrog steps, 4 vmap chains, fp32) on {gpu_lbl}.",
             False,
         ),
         (
@@ -1981,7 +2014,7 @@ def run_gpu_posterior(
             "mixed_bf16_fp64",
             "cold",
             "whitebox",
-            "Paper 02: Reversible Spatial-JIT Krylov-Magnus + bf16-force / fp64-state HMC on Colab Tesla T4 GPU.",
+            f"Paper 02: Reversible Spatial-JIT Krylov-Magnus + bf16-force / fp64-state HMC on {gpu_lbl}.",
             True,
         ),
         (
@@ -1990,7 +2023,7 @@ def run_gpu_posterior(
             "fp64",
             "cold",
             "whitebox",
-            "Paper 11: Speculative parallel-in-time exact HMC (K=8 subsampled draft + batched T4 verify) on Colab Tesla T4 GPU.",
+            f"Paper 11: Speculative parallel-in-time exact HMC (K=8 subsampled draft + batched GPU verify) on {gpu_lbl}.",
             False,
         ),
         (
@@ -1999,7 +2032,7 @@ def run_gpu_posterior(
             "fp64",
             "cold",
             "whitebox",
-            "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO) on Colab Tesla T4 GPU.",
+            f"Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO, <=4096 kept draws) on {gpu_lbl}.",
             False,
         ),
     ]

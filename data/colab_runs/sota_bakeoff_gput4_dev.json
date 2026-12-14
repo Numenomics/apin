@@ -1,9 +1,9 @@
 {
   "schema_version": "v3.2-colab-gpu-t4",
-  "generated_at": "2026-12-12T23:37:55Z",
+  "generated_at": "2026-12-13T23:15:45Z",
   "gpu": {
     "jax_devices": [],
-    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+    "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
   },
   "runs": [
     {
@@ -19,15 +19,15 @@
       "role": "baseline",
       "precision": "fp32",
       "timing_mode": "cold",
-      "s_exploratory": 0.5,
-      "s_standard": 0.0,
+      "s_exploratory": 0.666667,
+      "s_standard": 0.333333,
       "s_precision": 0.0,
-      "open_ended_score": -0.344699,
-      "warm_open_ended_score": -0.344699,
-      "primary_score": 0.0,
-      "wall_s_median": 14.6426,
+      "open_ended_score": -0.009609,
+      "warm_open_ended_score": 0.155869,
+      "primary_score": 0.333333,
+      "wall_s_median": 22.7217,
       "state": "verified",
-      "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+      "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains x 400 warmup + 400 samples, fp32) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
         "budgets_s": {
           "b_fast": 15.0,
@@ -36,16 +36,16 @@
         },
         "matrix": {
           "Exploratory": {
-            "b_fast": 0.5,
-            "b_std": 0.5,
-            "b_high": 0.5,
-            "weighted_avg": 0.5
+            "b_fast": 0.0,
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 0.666667
           },
           "Standard": {
             "b_fast": 0.0,
-            "b_std": 0.0,
-            "b_high": 0.0,
-            "weighted_avg": 0.0
+            "b_std": 0.5,
+            "b_high": 0.5,
+            "weighted_avg": 0.333333
           },
           "Precision": {
             "b_fast": 0.0,
@@ -57,26 +57,33 @@
         "cases": [
           {
             "case": "gpu_highd_bimodal_64d",
-            "bias_ess": 149.3515,
+            "bias_ess": 235.2242,
             "ok": "2/2",
-            "wall_s": 14.6426,
-            "mean_err": 0.2366,
-            "spread_err": 0.0602,
-            "tail_err": 0.0237,
-            "query_err": 0.1216,
-            "asinh_mmd": 0.0431,
-            "min_ess_bulk": 51.06,
-            "min_ess_tail": 488.76,
-            "max_split_rhat": 1.11,
+            "wall_s": 22.7217,
+            "mean_err": 0.1116,
+            "spread_err": 0.0636,
+            "tail_err": 0.0198,
+            "query_err": 0.0578,
+            "asinh_mmd": 0.0359,
+            "min_ess_bulk": 82.52,
+            "min_ess_tail": 705.14,
+            "max_split_rhat": 1.0563,
             "split_rhat_status": "ok"
           }
         ],
         "gpu": {
           "jax_devices": [],
-          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+          "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
+        },
+        "protocol": {
+          "n_chains": 4,
+          "n_warmup": 400,
+          "n_samples_per_chain": 400,
+          "n_draws_total": 1600,
+          "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-12T23:37:32Z"
+      "created_at": "2026-12-13T23:15:06Z"
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
@@ -91,15 +98,15 @@
       "role": "contender",
       "precision": "fp64",
       "timing_mode": "cold",
-      "s_exploratory": 1.0,
-      "s_standard": 1.0,
+      "s_exploratory": 0.666667,
+      "s_standard": 0.666667,
       "s_precision": 0.0,
-      "open_ended_score": 0.447182,
+      "open_ended_score": 0.235407,
       "warm_open_ended_score": null,
-      "primary_score": 1.0,
-      "wall_s_median": 9.9597,
+      "primary_score": 0.666667,
+      "wall_s_median": 18.3284,
       "state": "verified",
-      "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO) on Colab Tesla T4 GPU.",
+      "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO, <=4096 kept draws) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
         "budgets_s": {
           "b_fast": 15.0,
@@ -108,16 +115,16 @@
         },
         "matrix": {
           "Exploratory": {
-            "b_fast": 1.0,
+            "b_fast": 0.0,
             "b_std": 1.0,
             "b_high": 1.0,
-            "weighted_avg": 1.0
+            "weighted_avg": 0.666667
           },
           "Standard": {
-            "b_fast": 1.0,
+            "b_fast": 0.0,
             "b_std": 1.0,
             "b_high": 1.0,
-            "weighted_avg": 1.0
+            "weighted_avg": 0.666667
           },
           "Precision": {
             "b_fast": 0.0,
@@ -129,26 +136,32 @@
         "cases": [
           {
             "case": "gpu_highd_bimodal_64d",
-            "bias_ess": 277.7355,
+            "bias_ess": 184.198,
             "ok": "2/2",
-            "wall_s": 9.9597,
-            "mean_err": 0.045,
-            "spread_err": 0.0356,
-            "tail_err": 0.0095,
-            "query_err": 0.0195,
-            "asinh_mmd": 0.0331,
-            "min_ess_bulk": 434.35,
-            "min_ess_tail": 3570.55,
-            "max_split_rhat": 1.117,
+            "wall_s": 18.3284,
+            "mean_err": 0.0575,
+            "spread_err": 0.0544,
+            "tail_err": 0.0185,
+            "query_err": 0.02,
+            "asinh_mmd": 0.0362,
+            "min_ess_bulk": 141.44,
+            "min_ess_tail": 1172.82,
+            "max_split_rhat": 1.3901,
             "split_rhat_status": "ok"
           }
         ],
         "gpu": {
           "jax_devices": [],
-          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+          "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
+        },
+        "protocol": {
+          "schedule": "adaptive_lockstep_budgeted",
+          "oracle_batch_c": 64,
+          "max_kept_draws": 4096,
+          "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-12T23:37:55Z"
+      "created_at": "2026-12-13T23:15:45Z"
     }
   ],
   "stage_filter": {
