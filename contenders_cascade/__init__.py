@@ -6,6 +6,7 @@ Standalone contenders that plug into the unmodified `apin_eval` referees:
 - `audit_contender.CascadeAuditor`         -> `audit` arena (`evaluate_auditor`)
 - `pde_contender.solve_cascade_pde`        -> `pde` arena (`run_pde_method`)
 - `sbi_contender.CascadeRepeatedSolver`    -> `sbi` / `amortized` arenas (`meter_training`)
+- `prism_contender.PrismContender`         -> `sbi` / `amortized` arenas (`Prism` sibling sampler)
 
 None of them reads a case id, a dimension table, or a budget table. Each one only
 uses what the referee's metered oracle publishes.
@@ -16,6 +17,7 @@ from __future__ import annotations
 __all__ = [
     "CascadeAuditor",
     "CascadeRepeatedSolver",
+    "PrismContender",
     "solve_cascade_opt",
     "solve_cascade_pde",
 ]
@@ -38,4 +40,8 @@ def __getattr__(name: str):  # lazy imports keep each contender independent
         from .sbi_contender import CascadeRepeatedSolver
 
         return CascadeRepeatedSolver
+    if name == "PrismContender":
+        from .prism_contender import PrismContender
+
+        return PrismContender
     raise AttributeError(name)

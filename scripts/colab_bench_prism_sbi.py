@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Colab lighthouse runner. Default to development tasks, opt in to locked holdouts."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import signal
+import sys
+import time
+from contextlib import contextmanager
+from dataclasses import asdict
+from functools import partial
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+
+APIN_ROOT = Path(__file__).resolve().parents[1]
+if str(APIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(APIN_ROOT))
+
+from apin_eval.prism_eval import (
+    BayesFlowPeerMethod,
+    FrozenBankAbcBaseline,
+    OraclePolishedMethodWrapper,
+    RepairedAegisJaxMethod,
+    SbiPeerMethod,
+    build_prism_amortized_panel,
+    build_prism_sbi_panel,
+    build_robustness_test_banks,
+    build_shared_simulation_bank,
+    build_shared_test_bank,
+    evaluate_frozen_banks,
+    make_exchangeable_normal_varn_structured,
+)
+from apin_eval.sbi import AmortizedNPESolver, PriorOnlyNegativeControl
+from contenders_cascade.prism_contender import PrismContender
+from contenders_cascade.sbi_contender import CascadeRepeatedSolver
+
+
+def _methods(oracle, selection):
+    core = [
+        PriorOnlyNegativeControl(),
+        FrozenBankAbcBaseline(),
+        AmortizedNPESolver(),
+        CascadeRepeatedSolver(),
+        PrismContender(polish_with_oracle=oracle),
+    ]
+    if oracle:
+        raw = PrismContender(polish_with_oracle=False)
+        raw.method_id = "prism_raw"
+        core.extend([raw, OraclePolishedMethodWrapper(AmortizedNPESolver())])
+    if selection == "fast_core":
+        return core
+    peers = [
+        RepairedAegisJaxMethod(),
+        *(BayesFlowPeerMethod(architecture=k) for k in BayesFlowPeerMethod.architectures),
+        *(SbiPeerMethod(method_kind=k) for k in ("npe", "fmpe", "npse", "simformer")),
+    ]
+    methods = core + peers
+    if oracle:
+        methods.extend(
+            OraclePolishedMethodWrapper(m)
+            for m in peers
+            if m.method_id
+            in {"aegis_repaired_static_mask", "bf_coupling_affine", "bf_coupling_spline", "sbi_npe_nsf"}
+        )
+    if selection == "all":
+        return methods
+    return [m for m in methods if m.method_id in _csv(selection)]
+
+
+def _csv(value):
+    return {s.strip() for s in value.split(",") if s.strip()}
+
+
+@contextmanager
+def _deadline(seconds):
+    """Optional POSIX wall limit per fit or test scenario, checked at Python signal boundaries."""
+    if not seconds:
+        yield
+        return
+
+    def expire(*_):
+        raise TimeoutError(f"exceeded {seconds:g}s wall budget")
+
+    old = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _environment():
+    info = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "prism_backend": os.environ.get("NUMENOMICS_PRISM_BACKEND", "auto"),
+    }
+    for package in ("bayesflow", "keras", "sbi", "torch", "jax", "numpy", "scipy"):
+        try:
+            info[package] = version(package)
+        except PackageNotFoundError:
+            info[package] = None
+    return info
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    parser.add_argument("--methods", default="all", help="all, fast_core or comma-separated method IDs")
+    parser.add_argument("--budgets", default="1000,5000")
+    parser.add_argument("--tracks", default="sbi,amortized", help="sbi,amortized,robustness")
+    parser.add_argument("--families", default="")
+    parser.add_argument("--seeds", type=int, default=1, help="number of consecutive seeds")
+    parser.add_argument("--seed", type=int, default=20261213)
+    parser.add_argument("--n-eval", type=int, default=40)
+    parser.add_argument("--n-draws", type=int, default=256)
+    parser.add_argument("--n-ref-cases", type=int, default=10)
+    parser.add_argument(
+        "--timeout-s", type=float, default=0, help="optional wall limit per fit or evaluation"
+    )
+    parser.add_argument("--output", default="/tmp/prism_sbi_benchmark.json")
+    args = parser.parse_args(argv)
+    budgets = list(dict.fromkeys(int(s) for s in args.budgets.split(",")))
+    if min(*budgets, args.seeds, args.n_eval, args.n_draws) < 1 or args.n_ref_cases < 0 or args.timeout_s < 0:
+        parser.error("budgets, seeds, observations and draws must be positive")
+    tracks = _csv(args.tracks)
+    if not tracks or tracks - {"sbi", "amortized", "robustness"}:
+        parser.error("unknown or empty track selection")
+    known = {m.method_id for m in _methods(True, "all")}
+    if args.methods not in {"all", "fast_core"} and _csv(args.methods) - known:
+        parser.error(f"unknown methods {sorted(_csv(args.methods) - known)}")
+    os.environ.setdefault("KERAS_BACKEND", "jax")
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    families = _csv(args.families)
+    panel = list(build_prism_sbi_panel(split=args.split)) if tracks & {"sbi", "robustness"} else []
+    if args.split != "holdout":
+        if "amortized" in tracks:
+            panel.extend(build_prism_amortized_panel())
+        if "robustness" in tracks:
+            panel.append(make_exchangeable_normal_varn_structured())
+    if families - {s.family_id for s in panel}:
+        parser.error("selected family unavailable for these tracks and split")
+    output = Path(args.output)
+    output.parent.mkdir(exist_ok=True, parents=True)
+    payload = {
+        "schema_version": "prism.sbi_bench.v2",
+        "hardware": _environment(),
+        "config": vars(args),
+        "generated_at_epoch": time.time(),
+        "track_a_sbi": [],
+        "track_c_amortized": [],
+        "track_d_robustness": [],
+    }
+
+    def record(row):
+        track = "track_c_amortized" if sf.base.has_log_density else "track_a_sbi"
+        if row["scenario"] != "in_distribution":
+            track = "track_d_robustness"
+        payload[track].append(row)
+        tmp = output.with_name(output.name + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, allow_nan=False))
+        tmp.replace(output)
+        print(json.dumps(row), flush=True)
+
+    def error(method, scenario, exc):
+        record(
+            {
+                "method_id": method,
+                "scenario": scenario,
+                "seed": seed,
+                "n_sim": budget,
+                "family_id": sf.family_id,
+                "split": sf.split,
+                "status": f"error:{type(exc).__name__}: {exc}",
+            }
+        )
+
+    for sf in panel:
+        if families and sf.family_id not in families:
+            continue
+        oracle = sf.base.has_log_density
+        methods = _methods(oracle, args.methods)
+        if not methods:
+            continue
+        for seed in range(args.seed, args.seed + args.seeds):
+            settings = (sf, args.n_eval, args.n_draws, args.n_ref_cases, seed)
+            tests = []
+            if oracle or ("sbi" in tracks and sf.family_id != "exchangeable_normal_varn"):
+                tests.append(build_shared_test_bank(*settings))
+            if "robustness" in tracks and not oracle:
+                tests.extend(build_robustness_test_banks(*settings))
+            for budget in budgets:
+                bank = build_shared_simulation_bank(sf, budget, seed)
+                evaluate_frozen_banks(
+                    sf,
+                    methods,
+                    bank,
+                    tests,
+                    args.n_draws,
+                    seed,
+                    on_error=error,
+                    on_result=lambda row: record(asdict(row)),
+                    cell_guard=partial(_deadline, args.timeout_s),
+                )
+    if not any(payload[k] for k in ("track_a_sbi", "track_c_amortized", "track_d_robustness")):
+        parser.error("no cells selected")
+    print(f"Saved {output}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
