@@ -26,14 +26,15 @@ from apin_eval.frontier_stan import (
     salted_affine,
     split_of_case,
 )
-from apin_eval.panels import FRONTIER_CASE_IDS
+from apin_eval.panels import FRONTIER_CASE_IDS, FRONTIER_SEALED_HOLDOUT_CASE_IDS
 
 SALT = "frontier-stan-test-salt-0001"
 SPLIT_CASES = FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS
 
 
 def test_case_ids_cover_the_frontier_panel() -> None:
-    assert set(FRONTIER_DEV_CASE_IDS) == set(FRONTIER_CASE_IDS)  # the Generalist board stays dev-only
+    assert set(FRONTIER_DEV_CASE_IDS) < set(FRONTIER_CASE_IDS)
+    assert SPLIT_CASES == FRONTIER_SEALED_HOLDOUT_CASE_IDS
     assert FRONTIER_STAN_CASE_IDS == FRONTIER_DEV_CASE_IDS + FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS
     assert len(set(FRONTIER_STAN_CASE_IDS)) == 12 == len(STAN_PROGRAMS)
     assert {split_of_case(c) for c in FRONTIER_VAL_CASE_IDS} == {"val"}

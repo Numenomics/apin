@@ -105,36 +105,40 @@ def _compile_nutpie_pyfunc(
     def _make_logp_func():
         def _logp(x: np.ndarray, **_unused: Any) -> tuple[float, np.ndarray]:
             lp, g = logp_grad(np.asarray(x, dtype=np.float64))
-            return float(lp), np.asarray(g, dtype=np.float64)
+            return float(lp), np.ascontiguousarray(g, dtype=np.float64)
 
         return _logp
 
-    def _make_expand_func(*_unused: Any):
+    def _make_expand_func(*_unused: Any, **_unused_kw: Any):
         def _expand(x: np.ndarray, **_kw: Any) -> dict[str, np.ndarray]:
-            return {"x": np.asarray(x, dtype=np.float64).copy()}
+            return {"x": np.ascontiguousarray(x, dtype=np.float64).copy()}
 
         return _expand
 
-    def _make_initial_point_fn(*_unused: Any):
-        def _init(seed: int | None = None) -> np.ndarray:
-            rng = np.random.default_rng(seed)
-            return rng.normal(0.0, 0.5, size=int(dim)).astype(np.float64)
-
-        return _init
+    def _initial_point_fn(seed: int | None = None) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        pt = rng.normal(0.0, 0.5, size=int(dim)).astype(np.float64)
+        if np.all(pt == 0.0):
+            pt[0] = 0.25
+        return np.ascontiguousarray(pt, dtype=np.float64)
 
     sig = inspect.signature(from_pyfunc)
     params = sig.parameters
     kwargs: dict[str, Any] = {}
     if "ndim" in params:
         kwargs["ndim"] = int(dim)
-    if "make_logp_func" in params:
+    if "make_logp_fn" in params:
+        kwargs["make_logp_fn"] = _make_logp_func
+    elif "make_logp_func" in params:
         kwargs["make_logp_func"] = _make_logp_func
-    if "make_expand_func" in params:
+    if "make_expand_fn" in params:
+        kwargs["make_expand_fn"] = _make_expand_func
+    elif "make_expand_func" in params:
         kwargs["make_expand_func"] = _make_expand_func
     if "expanded_dtypes" in params:
-        kwargs["expanded_dtypes"] = [np.float64]
+        kwargs["expanded_dtypes"] = [np.dtype("float64")]
     elif "types" in params:
-        kwargs["types"] = [np.float64]
+        kwargs["types"] = [np.dtype("float64")]
     if "expanded_shapes" in params:
         kwargs["expanded_shapes"] = [(int(dim),)]
     elif "shapes" in params:
@@ -144,11 +148,11 @@ def _compile_nutpie_pyfunc(
     elif "names" in params:
         kwargs["names"] = ["x"]
     if "make_initial_point_fn" in params:
-        kwargs["make_initial_point_fn"] = _make_initial_point_fn
+        kwargs["make_initial_point_fn"] = _initial_point_fn
     if "coords" in params:
-        kwargs["coords"] = {}
+        kwargs["coords"] = {"d": np.arange(int(dim))}
     if "dims" in params:
-        kwargs["dims"] = {"x": ()}
+        kwargs["dims"] = {"x": ("d",)}
     return from_pyfunc(**kwargs)
 
 

@@ -1,17 +1,8 @@
-//! The six canonical Frontier exact-truth targets and the secret affine reparameterization.
-//!
-//! Each target matches its Python reference bit-for-bit in definition (parameters, constants,
-//! formulas); floating-point results agree to ~1e-14 relative:
-//! - `exact_bimodal_2d`       `apin_eval.slice0.ExactBimodalTarget` (= `SyntheticBimodal2DTarget`)
-//! - `exact_multimodal_4d`    `apin_eval.panels.ExactMultimodal4DTarget`
-//! - `exact_student_t_4d`     `apin_eval.panels.ExactHeavyTailStudentT` (dim 4, nu 1.5, rho 0.5)
-//! - `exact_funnel_10d`       `apin_eval.panels.ExactFunnel10DTarget`
-//! - `ill_cond_gaussian_100d` `apin_eval.manifests.IllConditionedGaussian100DTarget`; its random
-//!   rotation comes from NumPy's PCG64 + LAPACK QR, so the parent passes `{mean, prec, log_norm}`
-//!   via `--target-json` instead of regenerating it here.
-//! - `student_t_mix_10d`      `apin_eval.manifests.StudentTMixture10DTarget`
-//!
-//! `AffineWrappedTarget` matches `harness.model_bench.AffineTransformedOracle`.
+//! Frontier posterior targets and the affine change of variables used by the broker.
+//! The parent supplies data and rotations through --target-json.
+
+mod applied;
+mod sealed;
 
 use std::f64::consts::PI;
 use std::path::Path;
@@ -29,16 +20,36 @@ pub const SYNTHETIC_NAMES: &[&str] = &[
     "exact_funnel_10d",
     "ill_cond_gaussian_100d",
     "student_t_mix_10d",
+    "exact_blr_5d",
+    "friends_few_group_j4",
+    "friends_ordinal_j5_k4",
+    "friends_hmetad_sdt",
+    "friends_gp_lengthscale_funnel",
+    "friends_bnn_xor_moons",
+    "val_rotated_multidriver_funnel_16d",
+    "val_twisted_banana_12d",
+    "val_logistic_tail_bimodal_8d",
+    "holdout_crossed_hierarchy_20d",
+    "holdout_skew_anisotropic_64d",
+    "holdout_laplace_multimodal_10d",
 ];
 
-/// Build a built-in target by name. `target_json` carries parameters a target cannot derive
-/// itself (only `ill_cond_gaussian_100d` needs it).
+/// Build a built-in target by name, loading exported Python parameters where required.
 pub fn build_synthetic(
     spec: &str,
     workers: usize,
     target_json: Option<&Path>,
 ) -> Result<Box<dyn OracleTarget>, String> {
-    if target_json.is_some() && spec != "ill_cond_gaussian_100d" {
+    if let Some(path) = target_json {
+        if matches!(spec, "ill_cond_gaussian_100d" | "exact_blr_5d") {
+            return Ok(Box::new(PrecisionGaussianTarget::from_json(path)?));
+        }
+        if spec.starts_with("friends_") {
+            return applied::build(spec, path);
+        }
+        if spec.starts_with("val_") || spec.starts_with("holdout_") {
+            return sealed::build(spec, path);
+        }
         return Err(format!("--target-json is not used by --synthetic {spec}"));
     }
     Ok(match spec {
@@ -47,10 +58,7 @@ pub fn build_synthetic(
         "exact_student_t_4d" => Box::new(StudentTTarget::new(4, 1.5, 0.5)),
         "exact_funnel_10d" => Box::new(FunnelTarget::new(10, 3.0)),
         "student_t_mix_10d" => Box::new(IsoMixtureTarget::student_t_mix_10d()),
-        "ill_cond_gaussian_100d" => {
-            let path = target_json.ok_or("ill_cond_gaussian_100d needs --target-json {mean, prec, log_norm}")?;
-            Box::new(PrecisionGaussianTarget::from_json(path)?)
-        }
+        name if SYNTHETIC_NAMES.contains(&name) => return Err(format!("{name} needs --target-json")),
         other => match other.strip_prefix("gaussian:") {
             Some(d) => Box::new(SyntheticGaussianTarget::new(
                 d.parse().map_err(|_| format!("invalid gaussian:DIM in {other}"))?,
@@ -61,6 +69,46 @@ pub fn build_synthetic(
     })
 }
 
+/// Adapter for targets that calculate the density and gradient together.
+struct JointTarget<F> {
+    dim: usize,
+    eval: F,
+}
+
+fn joint(
+    dim: usize,
+    eval: impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync + 'static,
+) -> Box<dyn OracleTarget> {
+    Box::new(JointTarget { dim, eval })
+}
+
+impl<F: Fn(&[f64], &mut [f64]) -> f64 + Send + Sync> OracleTarget for JointTarget<F> {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn log_density(&self, x: &[f64]) -> Result<f64, String> {
+        Ok((self.eval)(x, &mut vec![0.0; self.dim]))
+    }
+    fn log_density_gradient(&self, x: &[f64], g: &mut [f64]) -> Result<f64, String> {
+        g.fill(0.0);
+        Ok((self.eval)(x, g))
+    }
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], out: &mut [f64]) -> Result<f64, String> {
+        fd_hvp(self, x, v, out)
+    }
+}
+
+const HALF_LOG_2PI: f64 = 0.9189385332046727;
+
+fn softplus(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+fn normal_cdf(x: f64) -> f64 {
+    // SAFETY: libm erfc accepts every floating-point argument.
+    0.5 * unsafe { erfc(-x * std::f64::consts::FRAC_1_SQRT_2) }
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
@@ -68,6 +116,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
 
 extern "C" {
     fn lgamma(x: f64) -> f64;
+    fn erfc(x: f64) -> f64;
 }
 
 fn ln_gamma(x: f64) -> f64 {

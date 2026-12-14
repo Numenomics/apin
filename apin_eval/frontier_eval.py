@@ -18,9 +18,9 @@ and the parent alone measures wall time. The primary score is the unbounded cont
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import os
-import json
 import secrets
 import shutil
 import statistics
@@ -36,6 +36,7 @@ import numpy as np
 from .contracts import DEFAULT_RUNGS, BudgetSpec, RunSubmission
 from .panels import (
     FRONTIER_BOARD_SPECS,
+    FRONTIER_SEALED_HOLDOUT_CASE_IDS,
     OPEN_ENDED_FRONTIER_SUITES,
     PanelCase,
     build_frontier_board_panel,
@@ -56,7 +57,7 @@ MAX_DRAWS_PER_RUN = 8000
 DRAWS_PER_RUN = MAX_DRAWS_PER_RUN  # backwards-compatible alias
 NATIVE_MAX_EVALUATIONS = 100_000
 
-# (status, wall_s, u-space draws, log_weights, error) for one (case, replicate) run.
+# (status, wall_s, scoring-space draws, log_weights, error) for one (case, replicate) run.
 RunOutcome = tuple[str, float, "np.ndarray | None", "np.ndarray | None", "str | None"]
 
 
@@ -195,10 +196,12 @@ def _compile_rust(src: Path, out: Path, *, strict_sandbox: bool) -> str | None:
 
 
 def _native_target_json(case: PanelCase) -> dict[str, Any] | None:
-    """Parameters `apin-broker` cannot regenerate itself (NumPy-seeded rotations), else None."""
-    if case.case_id == "ill_cond_gaussian_100d":
+    """Export model data, rotations or Gaussian precision required by the native target."""
+    if case.case_id in {"ill_cond_gaussian_100d", "exact_blr_5d"}:
         t = case.target
         return {"mean": t.mean.tolist(), "prec": t.prec.tolist(), "log_norm": float(t.log_norm)}
+    if case.case_id.startswith("friends_") or case.case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS:
+        return case.target.export_data()
     return None
 
 
@@ -242,7 +245,10 @@ def _broker_runner(
             return "crash", res.wall_seconds, None, None, res.error
         status = res.status if res.status in ("ok", "timeout", "crash", "invalid") else "crash"
         draws_u = transform.z_to_u(res.draws) if res.draws is not None else None
-        return status, res.wall_seconds, draws_u, res.log_weights, res.error
+        weights = res.log_weights
+        if status == "ok" and draws_u is not None:
+            draws_u, weights, _, _ = case.eval_unconstrained(draws_u, weights, res.oracle_counts)
+        return status, res.wall_seconds, draws_u, weights, res.error
 
     return run
 
@@ -411,7 +417,7 @@ def evaluate_frontier_submission(
     source = submission if isinstance(submission, bytes) else Path(submission).read_bytes()
     key = _resolve_salt(salt) if salted else PUBLIC_KEY
     split = "sealed" if salted else "public"
-    cases = build_frontier_board_panel(suite, seed=panel_seed)
+    cases = build_frontier_board_panel(suite, seed=panel_seed, salted=salted)
 
     submissions: list[RunSubmission] = []
     compile_error: str | None = None
@@ -460,8 +466,22 @@ def evaluate_frontier_submission(
         budgets=FRONTIER_BUDGETS,
         rungs=DEFAULT_RUNGS,
         expected_replicates=n_replicates,
+        fixed_standard_panel=True,
     )
-    result = _summarize(report, cases, n_replicates)
+    public = [c for c in cases if c.case_id not in FRONTIER_SEALED_HOLDOUT_CASE_IDS]
+    result = _summarize(report, public, n_replicates)
+    result["n_cases"] = len(cases)
+    if salted and suite == "frontier":
+        # Aggregate unrounded scores. Never pass sealed rows to the result formatter.
+        assert report.open_ended is not None
+        for split_name, ids in (
+            ("public", FRONTIER_BOARD_SPECS[suite].case_ids),
+            ("holdout", FRONTIER_SEALED_HOLDOUT_CASE_IDS),
+        ):
+            scores = [report.open_ended.case_summaries[(METHOD_ID, cid)].mean_open_score for cid in ids]
+            passes = [report.case_pass_rates[(METHOD_ID, cid, b.name, "Standard")] for cid in ids for b in FRONTIER_BUDGETS]
+            result["open_ended"][f"{split_name}_open_score"] = round(statistics.mean(scores), 6)
+            result["open_ended"][f"{split_name}_s_standard"] = round(statistics.mean(passes), 6)
     if compile_error is not None:
         for c in result["cases"]:
             c["diagnosis"] = f"compile_error: {compile_error}"

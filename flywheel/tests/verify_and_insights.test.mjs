@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
+
+import { FRONTIER_BOARDS } from "../src/config.ts";
 
 import { ADMIN, ADMIN_KEY, bearer, makeEnv, mintKey, reqJson, sampleSubmission } from "./helpers.mjs";
 
@@ -677,6 +681,8 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
     assert.equal(feat.status, 200);
     assert.equal(feat.json.leader.id, "sub:tie:z_early");
     assert.equal(feat.json.boards.find((b) => b.suite === "frontier").leader.id, "sub:tie:z_early");
+    const standings = await reqJson(env, "GET", "/api/contributors");
+    assert.deepEqual(standings.json.contributors.map((c) => [c.handle, c.frontier_solutions]), [["alice", 1], ["bob", 0]]);
   });
 
   it("enforces 409 duplicate_source on identical source_sha within a board while allowing cross-board reuse", async () => {
@@ -726,7 +732,7 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
     assert.equal(moved.json.existing_id, "sub:dup:1");
   });
 
-  it("returns structured 7-entry boards array on GET /api/featured", async () => {
+  it("returns structured 13-entry boards array on GET /api/featured", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
     await reqJson(
@@ -768,7 +774,11 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
     assert.equal(feat.status, 200);
     assert.equal(feat.json.round.open_ended, true);
     assert.ok(Array.isArray(feat.json.boards));
-    assert.equal(feat.json.boards.length, 7);
+    assert.equal(feat.json.boards.length, 13);
+    const window = {};
+    const site = readFileSync(new URL("../public/assets/site.js", import.meta.url), "utf8");
+    runInNewContext(site, { window, document: { addEventListener() {} } });
+    assert.deepEqual(structuredClone(window.apin.BOARDS), FRONTIER_BOARDS);
 
     const bimodal = feat.json.boards.find((b) => b.suite === "frontier_bimodal_2d");
     assert.ok(bimodal);
@@ -784,7 +794,52 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
 
     const generalist = feat.json.boards.find((b) => b.suite === "frontier");
     assert.ok(generalist);
-    assert.equal(generalist.case_id, "all_six");
+    assert.equal(generalist.case_id, "all_public");
     assert.equal(generalist.is_generalist, true);
+  });
+});
+
+describe("Verified solutions by view", () => {
+  it("counts each owner once per view and ranks against baselines and controls", async () => {
+    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY });
+    const insert = sqlite.prepare(`INSERT INTO submissions
+      (id, arena, suite, hardware_profile, role, author, author_tier, model_id, agent_model,
+       primary_score, s_standard, cert_violations, state, created_at, updated_at, release_id,
+       method, method_family, method_summary, output_contract, access_contract, workload)
+      VALUES (?, ?, ?, ?, ?, ?, 'contributor', ?, '', ?, ?, ?, ?, '2026-01-01', '2026-01-01',
+              'v3', 'test', 'test', 'test', 'distribution', 'blackbox', 'single')`);
+    let id = 0;
+    function add(author, arena, suite, score, opts = {}) {
+      insert.run(String(++id), arena, suite, opts.profile ?? "cpu-1", opts.role ?? "contender",
+        author, opts.model ?? author, score, opts.standard ?? 0, opts.violations ?? null, opts.state ?? "verified");
+    }
+    const seed = "apin-colab-base";
+    add(seed, "posterior", "frontier", -1, { role: "baseline" });
+    add("alice", "posterior", "frontier", -0.5, { standard: 0.2 });
+    add("alice", "posterior", "frontier", -0.2, { standard: 0.3 });
+    add("bob", "posterior", "frontier", -0.4);
+    add("bob", "posterior", "frontier", 8, { state: "claimed" });
+    add("alice", "posterior", "frontier_blr_5d", 0);
+    add(seed, "posterior", "frontier_blr_5d", -1, { role: "baseline" });
+    add(seed, "posterior", "frontier_blr_5d", 0, { role: "baseline" });
+    add("bob", "posterior", "stan_core", 0);
+    add("bob", "posterior", "stan_core", 0.2, { profile: "cpu-N", model: "alice" });
+    add(seed, "sbi", "core", 3, { role: "negative_control" });
+    add(seed, "sbi", "core", 2, { role: "negative_control" });
+    add(seed, "sbi", "core", 1, { role: "baseline" });
+    add("alice", "sbi", "core", 1.5);
+    add("bob", "sbi", "core", 2);
+    add("alice", "amortized", "core", -2);
+    add("bob", "optimum", "core", 1, { violations: 1 });
+    add("alice", "optimum", "core", 0.5);
+    const all = (await reqJson(env, "GET", "/api/contributors")).json;
+    assert.deepEqual(all.contributors.map((c) => [c.handle, c.frontier_solutions, c.viable_solutions, c.flagship_score, c.is_seed]), [
+      ["alice", 2, 5, -0.2, false], ["bob", 1, 1, -0.4, false], [seed, 0, 0, -1, true],
+    ]);
+    assert.deepEqual(all.agents.map((a) => [a.agent_model, a.frontier_solutions, a.viable_solutions, a.flagship_score]), [
+      ["alice", 3, 6, -0.2], [seed, 0, 0, -1], ["bob", 0, 0, -0.4],
+    ]);
+    const filtered = (await reqJson(env, "GET", "/api/contributors?arena=posterior&profile=cpu-N")).json;
+    assert.deepEqual(filtered.contributors.map((c) => [c.handle, c.flagship_score, c.frontier_solutions]), [["bob", null, 1]]);
   });
 });

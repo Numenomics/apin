@@ -32,6 +32,10 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
         f"Python {platform.python_version()}, NumPy {numpy.__version__}, SciPy {scipy.__version__}",
     )
 
+    for tool in ("rustc", "cargo"):
+        path = shutil.which(tool)
+        add(tool, path is not None, path or f"{tool} missing from PATH (required to build apin-broker)")
+
     # 2. C++ compiler & BridgeStan (read-only probe; never triggers network download)
     cxx = shutil.which(os.environ.get("CXX") or "g++") or shutil.which("clang++")
     make_bin = shutil.which("make")

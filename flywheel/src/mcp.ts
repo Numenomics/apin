@@ -17,6 +17,7 @@ import {
   SUBMISSION_STATES,
   TIMING_MODES,
   TRAINING_PROVENANCES,
+  VERIFICATION_TIERS,
 } from "./config.ts";
 import { jsonResponse, readJsonBody } from "./utils.ts";
 import { authenticate, consumeWrite } from "./auth.ts";
@@ -47,6 +48,7 @@ import {
   opGetElites,
   opListAttempts,
   opReportAttempt,
+  opSampleParents,
 } from "./routes/autoresearch.ts";
 
 export interface McpTool {
@@ -108,13 +110,14 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "flywheel_contributors",
     description:
-      "Return community contributor leaderboard (verified runs, frontier advances, lead minutes, negative memory) and disclosed agent/model standings.",
+      "Rank contributors and models by frontier solutions and viable solutions. Includes best verified flagship score, frontier advances and submission counts.",
     inputSchema: {
       type: "object",
       properties: {
         arena: arenaProp,
         profile: profileProp,
         suite: str,
+        exclude_archived: { type: "boolean" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
       additionalProperties: false,
@@ -131,6 +134,7 @@ export const MCP_TOOLS: McpTool[] = [
       properties: {
         arena: arenaProp,
         profile: profileProp,
+        verification_tier: { type: "string", enum: [...VERIFICATION_TIERS, "all"] },
         suite: str,
         access_contract: { type: "string", enum: [...ACCESS_CONTRACTS] },
         output_contract: { type: "string", enum: [...OUTPUT_CONTRACTS] },
@@ -174,6 +178,7 @@ export const MCP_TOOLS: McpTool[] = [
       properties: {
         arena: arenaProp,
         profile: profileProp,
+        verification_tier: { type: "string", enum: [...VERIFICATION_TIERS, "all"] },
         suite: str,
         method_family: str,
         role: { type: "string", enum: [...SUBMISSION_ROLES] },
@@ -224,6 +229,8 @@ export const MCP_TOOLS: McpTool[] = [
       properties: {
         arena: arenaProp,
         profile: profileProp,
+        provenance: { type: "string", enum: ["verified", "all"] },
+        certified: { type: "boolean" },
         suite: str,
         access_contract: { type: "string", enum: [...ACCESS_CONTRACTS] },
       },
@@ -326,6 +333,7 @@ export const MCP_TOOLS: McpTool[] = [
       properties: {
         arena: arenaProp,
         profile: profileProp,
+        hardware_profile: profileProp,
         suite: str,
       },
       additionalProperties: false,
@@ -407,13 +415,18 @@ export const MCP_TOOLS: McpTool[] = [
         parent_ids: {
           type: "array",
           items: {
-            type: "object",
-            required: ["id"],
-            properties: { id: str, relation: { type: "string", enum: [...PARENT_RELATIONS] } },
+            anyOf: [
+              { type: ["integer", "string"] },
+              {
+                type: "object",
+                required: ["id"],
+                properties: { id: str, relation: { type: "string", enum: [...PARENT_RELATIONS] } },
+              },
+            ],
           },
         },
         source: str,
-        artifact_ref: str,
+        artifact_ref: { type: ["string", "null"] },
         code_sha: str,
         claimed_primary_score: { type: ["number", "null"] },
         claimed_wall_s: { type: ["number", "null"], minimum: 0 },
@@ -468,6 +481,7 @@ export const MCP_TOOLS: McpTool[] = [
         task_id: str,
         arena: arenaProp,
         hardware_profile: profileProp,
+        profile: profileProp,
         suite: str,
         agent: str,
         summary: str,
@@ -644,10 +658,10 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "report_attempt",
     description:
-      "Report or update your own attempt in the Graveyard Ledger. Open with outcome=working, then re-post the same id to close it as dead_end / stepping_stone / submitted / abandoned with breaks_at (exact failure mode) and salvage (reusable insight).",
+      "Create an attempt with strategy and outcome=working. Update the same id with outcome=dead_end, stepping_stone, submitted or abandoned. Include breaks_at and salvage for failures.",
     inputSchema: {
       type: "object",
-      required: ["strategy"],
+      required: ["outcome"],
       properties: {
         id: str,
         agent_id: str,
@@ -684,11 +698,32 @@ export const MCP_TOOLS: McpTool[] = [
     write: false,
     op: opGetElites,
   },
+  {
+    name: "sample_diverse_parents",
+    description:
+      "Sample a diverse primary parent + complementary cross-island inspiration elite using Boltzmann softmax, MAP-Elites geometry niches, and offspring/active-work visitation discounts to avoid single-incumbent local maxima.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        arena: arenaProp,
+        profile: profileProp,
+        hardware_profile: profileProp,
+        suite: str,
+        language: { type: "string", enum: ["any", "python", "rust"] },
+        temperature: { type: "number", minimum: 0.05, maximum: 2.0 },
+        seed: str,
+        exclude: str,
+      },
+      additionalProperties: false,
+    },
+    write: false,
+    op: opSampleParents,
+  },
 ];
 
 // flywheel_* aliases for the auto-research community tools, matching the
 // established MCP naming convention (the canonical names above are unprefixed).
-for (const aliasOf of ["check_arena_frontier", "list_attempts", "report_attempt", "get_niche_elites"]) {
+for (const aliasOf of ["check_arena_frontier", "list_attempts", "report_attempt", "get_niche_elites", "sample_diverse_parents"]) {
   const tool = MCP_TOOLS.find((t) => t.name === aliasOf);
   if (tool) MCP_TOOLS.push({ ...tool, name: `flywheel_${aliasOf}` });
 }

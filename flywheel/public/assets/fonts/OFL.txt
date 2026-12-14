@@ -2,6 +2,9 @@ Alegreya and Alegreya Sans, subset to Latin with small caps and figure styles ke
 Copyright 2013 The Alegreya Sans Project Authors (https://github.com/huertatipografica/Alegreya-Sans)
 Copyright 2011 The Alegreya Project Authors (https://github.com/huertatipografica/Alegreya)
 
+STIX Two Math, subset for the benchmark equations.
+Copyright 2001-2021 The STIX Fonts Project Authors (https://github.com/stipub/stixfonts)
+
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:
 http://scripts.sil.org/OFL

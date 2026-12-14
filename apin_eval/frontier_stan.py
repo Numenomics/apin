@@ -2,8 +2,8 @@
 
 Three disjoint Grade-A splits (`apin_eval/split_registry.json` keeps their families apart):
 
-- `dev` (`FRONTIER_DEV_CASE_IDS`): the six canonical Frontier cases; checked in under
-  `models/frontier/` and the only split the Generalist board (`panels.FRONTIER_CASE_IDS`) uses.
+- `dev` (`FRONTIER_DEV_CASE_IDS`): the six structural targets checked in under
+  `models/frontier/`. The public board also covers six regression and applied targets.
 - `val` (`FRONTIER_VAL_CASE_IDS`) and `holdout` (`FRONTIER_HOLDOUT_CASE_IDS`): three cases each,
   never checked in. Their bundles are generated (salted) at run time from closed-form targets in
   `apin_eval.panels`; their constants come from each target's `export_data()`.
@@ -308,17 +308,7 @@ STAN_SOURCES = STAN_PROGRAMS
 def _canonical_target(case_id: str, panel_seed: int = FRONTIER_PANEL_SEED) -> Any:
     """The analytic target object exactly as the canonical Frontier panel constructs it."""
     from .manifests import IllConditionedGaussian100DTarget, StudentTMixture10DTarget
-    from .panels import (
-        BetaLogitMultimodal10DTarget,
-        CrossedHierarchy20DTarget,
-        ExactFunnel10DTarget,
-        ExactHeavyTailStudentT,
-        ExactMultimodal4DTarget,
-        LogisticBimodal8DTarget,
-        RotatedBanana12DTarget,
-        RotatedMultiDriverFunnel16DTarget,
-        SkewNormal64DTarget,
-    )
+    from .panels import _SEALED_TARGETS, ExactFunnel10DTarget, ExactHeavyTailStudentT, ExactMultimodal4DTarget
     from .slice0 import ExactBimodalTarget
 
     if case_id == "exact_bimodal_2d":
@@ -333,16 +323,8 @@ def _canonical_target(case_id: str, panel_seed: int = FRONTIER_PANEL_SEED) -> An
         return IllConditionedGaussian100DTarget(dim=100, cond_number=1e4, seed=panel_seed + 40)
     if case_id == "student_t_mix_10d":
         return StudentTMixture10DTarget(dim=10, nu=3.0)
-    split_targets = {
-        "val_rotated_multidriver_funnel_16d": RotatedMultiDriverFunnel16DTarget,
-        "val_twisted_banana_12d": RotatedBanana12DTarget,
-        "val_logistic_tail_bimodal_8d": LogisticBimodal8DTarget,
-        "holdout_crossed_hierarchy_20d": CrossedHierarchy20DTarget,
-        "holdout_skew_anisotropic_64d": SkewNormal64DTarget,
-        "holdout_laplace_multimodal_10d": BetaLogitMultimodal10DTarget,
-    }
-    if case_id in split_targets:
-        return split_targets[case_id]()
+    if case_id in _SEALED_TARGETS:
+        return _SEALED_TARGETS[case_id]()
     raise ValueError(f"unknown Frontier case {case_id!r}; expected one of {FRONTIER_STAN_CASE_IDS}")
 
 

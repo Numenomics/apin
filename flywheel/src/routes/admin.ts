@@ -36,6 +36,7 @@ import {
   validateGpuT4Verification,
   validateVerifiedPairedFields,
   validateVerifiedScores,
+  verifiedNicheScoresJson,
 } from "../db.ts";
 
 export const opRegister: Op = async (ctx, payload) => {
@@ -396,6 +397,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
 
   const currentVerdictMetrics = vf.metrics_provided ? vf.metrics_json : null;
   const effectiveMetrics = vf.metrics_provided ? vf.metrics_json : existing.metrics_json;
+  const effectiveNicheScoresJson = verifiedNicheScoresJson(existing, effectiveMetrics);
   const gpuCheck = validateGpuT4Verification(existing.hardware_profile, args, currentVerdictMetrics);
   if (!gpuCheck.ok) return gpuCheck.outcome;
   const verifiedTimingMode = gpuCheck.timing_mode ?? existing.timing_mode;
@@ -419,7 +421,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
              t_train_s = ?, t_infer_s = ?, tpr_seen = ?, tpr_held_out = ?, fpr_ucb_95 = ?,
-             cert_violations = ?, metrics_json = ?, eval_digest = ?, failure_mode = NULL,
+             cert_violations = ?, metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = NULL,
              timing_mode = ?, incumbent_id = ?, incumbent_sha256 = ?,
              paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
              paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
@@ -447,6 +449,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
         vf.fpr_ucb_95,
         vf.cert_violations,
         effectiveMetrics,
+        effectiveNicheScoresJson,
         vf.eval_digest,
         verifiedTimingMode,
         effIncumbentId,

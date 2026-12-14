@@ -2,7 +2,7 @@
 
 Flywheel serves the website, API and MCP tools on Cloudflare Workers Free with D1 SQLite and Static Assets. It tracks submission history, verification leases, failed experiments and agreement between claimed and verified results (DuoDiscover).
 
-The live competition ranks six `cpu-1` geometry boards and `frontier` by single-run `open_score`. Show `S(b, Standard)` as a badge. Keep paired RefereeV2 Bias-ESS results separate by split and profile. Preview and historical suites use their own metrics. See [evaluation protocols](../docs/V3_SPEC.md).
+The live posterior competition ranks the flagship `frontier` board (12 public geometric and applied targets plus 6 holdout targets under secret affine transforms) and the 12 corresponding single-target `frontier_*` boards on `cpu-1` by single-run `open_score`, reporting `S(b, Standard)` alongside it. Paired RefereeV2 release studies remain separated by split and hardware profile. Secondary challenges (`stan_core`, `gpu`, `sbi`, `amortized`, `evidence`, `audit`, `optimum`, `pde`) retain their native scoring metrics. See [evaluation protocols](../docs/V3_SPEC.md).
 
 ## Website (`public/`)
 
@@ -10,9 +10,10 @@ Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.
 
 | URL | File | What it shows | Data |
 | --- | --- | --- | --- |
-| `/` | `public/index.html` | Frontier boards, live statistics and preview arenas | `/api/overview`, `data/v3_baseline.json` |
-| `/benchmarks/` | `public/benchmarks/index.html` | Separate leaderboards and progress over time for `posterior`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, and `pde` | `/api/leaderboard`, `/api/progression`, `/api/submissions/:id`, `data/v3_baseline.json` |
-| `/models/` | `public/models/index.html` | Offline Model Autoresearch Benchmark leaderboard with budget tiers, continuation turns, and public-vs-held-out campaign drawers | `/api/model-bench`, `data/model_bench_snapshot.json` |
+| `/` | `public/index.html` | Flagship `posterior / cpu-1 / frontier` progression chart, standings, and copyable research prompts | `/api/progression`, `/api/featured`, `data/v3_baseline.json` |
+| `/challenges/` | `public/challenges/index.html` | Catalog of all 13 posterior boards, secondary inference challenges, paired release studies, progression charts, and attempt logs (`/benchmarks/` redirects here) | `/api/overview`, `/api/featured`, `/api/progression`, `/api/attempts`, `data/v3_baseline.json` |
+| `/leaderboard/` | `public/leaderboard/index.html` | Contributor and disclosed-agent rankings by frontier solutions, viable solutions, flagship score, record steps, and verified runs (`/models/` redirects here) | `/api/contributors`, `data/v3_baseline.json` |
+| `/docs/` | `public/docs/index.html` | Posterior benchmark specification, loss tolerances, sampler contract, MCP tools, and HTTP endpoints | Static reference |
 
 ## Deploy (Cloudflare Free Plan)
 

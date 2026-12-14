@@ -101,3 +101,18 @@ def test_assert_zero_leakage_rejects_misfiled_frontier_case() -> None:
     with pytest.raises(ValueError, match="val_twisted_banana_12d"):
         assert_zero_leakage(SplitRegistry(moved))
     assert_zero_leakage(SplitRegistry(moved), frontier=False)
+
+
+def test_frontier_public_and_sealed_registry_entries() -> None:
+    from apin_eval.panels import FRONTIER_CASE_IDS, FRONTIER_SEALED_HOLDOUT_CASE_IDS
+
+    reg = load_split_registry()
+    reg.check_no_leakage(FRONTIER_CASE_IDS, FRONTIER_SEALED_HOLDOUT_CASE_IDS)
+    for cid in FRONTIER_CASE_IDS:
+        entry = reg.get(cid)
+        assert entry.bench == "public" and entry.split in {"dev", "applied"}
+        assert entry.reference_grade in {"A", "B"}
+    for cid in FRONTIER_SEALED_HOLDOUT_CASE_IDS:
+        entry = reg.get(cid)
+        assert entry.bench == "held-out" and entry.split in {"val", "holdout"}
+        assert entry.reference_grade == "A"

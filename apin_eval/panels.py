@@ -5,7 +5,9 @@ Implements V3_SPEC Section 3.2:
   `blr`, `eight_schools_noncentered`, `gp_regr`, `garch11`, `low_dim_gauss_mix`) plus fast
   exact-truth applied variants (`exact_corr_gauss_8d`, `exact_blr_5d`) so unit tests run
   without CmdStan compilation.
-- **Frontier Suite:** Declared structural difficulties—separated multimodality
+- **Frontier boards:** Six structural targets and six applied posteriors are public.
+  Official verification of the combined board adds six sealed generalization cases.
+- **Legacy Frontier Suite:** Declared structural difficulties—separated multimodality
   (`exact_multimodal_4d`, `exact_bimodal_2d`), heavy tails with infinite variance
   (`exact_student_t_4d`, nu=1.5, `finite_variance=False`), extreme funnel curvature
   (`exact_funnel_10d`, `eight_schools_centered`), and stiff ODEs (`lotka_volterra`).
@@ -1302,61 +1304,171 @@ def _build_student_t_mix_10d(*, seed: int) -> PanelCase:
     return build_student_t_mix_10d_case(seed=seed)
 
 
+_SEALED_TARGETS = {
+    "val_rotated_multidriver_funnel_16d": RotatedMultiDriverFunnel16DTarget,
+    "val_twisted_banana_12d": RotatedBanana12DTarget,
+    "val_logistic_tail_bimodal_8d": LogisticBimodal8DTarget,
+    "holdout_crossed_hierarchy_20d": CrossedHierarchy20DTarget,
+    "holdout_skew_anisotropic_64d": SkewNormal64DTarget,
+    "holdout_laplace_multimodal_10d": BetaLogitMultimodal10DTarget,
+}
+FRONTIER_SEALED_HOLDOUT_CASE_IDS = tuple(_SEALED_TARGETS)
+
+
+def _reference_seed(case_id: str, panel_seed: int) -> int:
+    """Reserve separate seed ranges for public and sealed references."""
+    if case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS:
+        return panel_seed + 1000 + 10 * FRONTIER_SEALED_HOLDOUT_CASE_IDS.index(case_id)
+    return panel_seed + 10 * FRONTIER_CASE_IDS.index(case_id)
+
+
+def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
+    """Use independent halves for reference uncertainty and MMD calibration."""
+    from .friends_targets import get_friends_target, is_friends_bnn, load_friends_reference_pool
+
+    target = _SEALED_TARGETS[case_id]() if case_id in _SEALED_TARGETS else get_friends_target(case_id)
+    rng = np.random.default_rng(seed)
+    if hasattr(target, "sample_exact"):
+        a, b = np.split(target.sample_exact(rng, 4000), 2)
+    else:
+        pool = load_friends_reference_pool(case_id)
+        if pool is None:
+            raise FileNotFoundError(f"missing shipped reference for {case_id}")
+        a, b = pool["pool_a"], pool["pool_b"]
+
+    # A supplies empirical functionals, B is reserved for independent checks
+    # and MMD. The two halves have equal size, so Var(A-B) = 2 Var(A).
+    mean, sd = a.mean(axis=0), a.std(axis=0)
+    split_scale = 1 / math.sqrt(2)
+    mean_se = np.abs(mean - b.mean(axis=0)) * split_scale / sd
+    spread_se = split_scale * np.abs(np.log(sd / b.std(axis=0)))
+    tails = np.quantile(a, [0.05, 0.95], axis=0)
+    tail_se = split_scale * np.maximum.reduce([
+        np.abs((a <= q).mean(axis=0) - (b <= q).mean(axis=0)) for q in tails
+    ])
+    # As in Neal's funnel, log-normal scale mixing makes sample SD
+    # unstable. Measure these coordinates by median mass and log IQR.
+    robust = isinstance(target, (RotatedMultiDriverFunnel16DTarget, CrossedHierarchy20DTarget))
+    if robust:
+        q25, median, q75 = np.quantile(a, [0.25, 0.5, 0.75], axis=0)
+        mean_se = split_scale * np.abs((a <= median).mean(axis=0) - (b <= median).mean(axis=0))
+        spread_se = split_scale * np.abs(np.log((q75 - q25) / np.ptp(np.quantile(b, [0.25, 0.75], axis=0), axis=0)))
+    predictive_space = is_friends_bnn(case_id)
+    refs = tuple(
+        CoordinateRef(
+            name=f"x.{j + 1}", finite_variance=not robust, mean=float(mean[j]), sd=float(sd[j]),
+            median=float(median[j]) if robust else None, iqr=float(q75[j] - q25[j]) if robust else None,
+            cdf_fn=lambda v, col=col: float(np.searchsorted(col, v, side="right") / len(col)),
+            cdf_left_fn=(lambda v, col=col: float(np.searchsorted(col, v, side="left") / len(col)))
+            if predictive_space else None,
+            mean_mcse=float(mean_se[j]), spread_mcse=float(spread_se[j]), tail_mcse=float(tail_se[j]),
+        )
+        for j, col in enumerate(np.sort(a, axis=0).T)
+    )
+    ref_corr = weighted_spearman_corr(a)
+    corr_delta = ref_corr - weighted_spearman_corr(b)
+
+    # Keep quadratic kernel work bounded independently of reference pool size.
+    def resample(r: np.random.Generator, n: int) -> np.ndarray:
+        return a[r.integers(len(a), size=n)]
+
+    shift = np.zeros_like(sd)
+    shift[0] = 0.5 * sd[0]
+    cal = calibrate_mmd(
+        a[rng.choice(len(a), 192, replace=False)], b[rng.choice(len(b), 192, replace=False)],
+        clean_sampler=resample, defect_sampler=lambda r, n: resample(r, n) + shift,
+        defect_description="0.5-SD shift on first coordinate",
+        eval_n_draws=128, n_calib_runs=16, seed=seed + 1,
+    )
+    spec = CaseSpec(
+        case_id=case_id, weight=1.0, coord_refs=refs, mmd_calibration=cal,
+        contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
+        ref_corr=ref_corr, corr_mcse=float(np.max(np.abs(corr_delta)) * split_scale),
+    )
+
+    def predictive(
+        draws: np.ndarray, log_weights: np.ndarray | None, counts: dict[str, int],
+    ) -> tuple[np.ndarray, np.ndarray | None, None, dict[str, int]]:
+        return target.forward_predictive(draws), log_weights, None, counts
+
+    return PanelCase(
+        "frontier", case_id, "sealed" if case_id in _SEALED_TARGETS else "applied", target, spec,
+        postprocess=predictive if predictive_space else None,
+    )
+
+
 @dataclass(frozen=True)
 class FrontierBoardSpec:
-    """One launch Frontier board: a public suite name, its display label, and its exact-truth cases."""
+    """A public Frontier board and the cases available for local benchmarking."""
 
     suite: str
     label: str
     case_ids: tuple[str, ...]
+    glyph: str
+    is_generalist: bool = False
 
 
-# Canonical 6-geometry Frontier: case_id -> (builder, seed offset from the panel seed).
-_FRONTIER_CASE_BUILDERS: dict[str, tuple[Callable[..., PanelCase], int]] = {
+_SINGLE_BOARDS = (
+    FrontierBoardSpec("frontier_bimodal_2d", "Bimodal mixture, 2D", ("exact_bimodal_2d",), "bimodal"),
+    FrontierBoardSpec("frontier_multimodal_4d", "Asymmetric 3-mode mixture, 4D", ("exact_multimodal_4d",), "multimodal"),
+    FrontierBoardSpec("frontier_student_t_4d", "Student-t (ν=1.5), 4D", ("exact_student_t_4d",), "student_t"),
+    FrontierBoardSpec("frontier_funnel_10d", "Neal's funnel, 10D", ("exact_funnel_10d",), "funnel"),
+    FrontierBoardSpec("frontier_student_t_mix_10d", "Student-t mixture, 10D", ("student_t_mix_10d",), "student_t_mix"),
+    FrontierBoardSpec("frontier_ill_cond_100d", "Ill-conditioned Gaussian, 100D", ("ill_cond_gaussian_100d",), "ill_cond"),
+    FrontierBoardSpec("frontier_blr_5d", "Bayesian linear regression, 5D", ("exact_blr_5d",), "blr"),
+    FrontierBoardSpec("frontier_few_group_6d", "Few-group multilevel normal, 6D", ("friends_few_group_j4",), "hierarchical"),
+    FrontierBoardSpec("frontier_ordinal_17d", "Crossed multilevel ordinal GLMM, 17D", ("friends_ordinal_j5_k4",), "ordinal"),
+    FrontierBoardSpec("frontier_hmetad_22d", "Hierarchical signal-detection (meta-d'), 22D", ("friends_hmetad_sdt",), "sdt"),
+    FrontierBoardSpec("frontier_gp_funnel_27d", "GP regression with lengthscale funnel, 27D", ("friends_gp_lengthscale_funnel",), "gp"),
+    FrontierBoardSpec("frontier_bnn_moons_28d", "2-layer Bayesian neural network, 28D", ("friends_bnn_xor_moons",), "bnn"),
+)
+FRONTIER_CASE_IDS = tuple(board.case_ids[0] for board in _SINGLE_BOARDS)
+FRONTIER_BOARD_SPECS = {
+    board.suite: board for board in (
+        *_SINGLE_BOARDS,
+        FrontierBoardSpec("frontier", "General Posterior Approximation", FRONTIER_CASE_IDS, "generalist", True),
+    )
+}
+OPEN_ENDED_FRONTIER_SUITES = frozenset(FRONTIER_BOARD_SPECS)
+
+
+def build_frontier_board_panel(suite: str, seed: int = 3200, *, salted: bool = False) -> list[PanelCase]:
+    """Only sealed verification of the combined board adds the generalization cases."""
+    spec = FRONTIER_BOARD_SPECS.get(suite)
+    if spec is None:
+        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
+    ids = spec.case_ids
+    if salted and spec.is_generalist:
+        ids += FRONTIER_SEALED_HOLDOUT_CASE_IDS
+    return _normalize_panel_weights([_build_frontier_case(case_id, seed) for case_id in ids])
+
+
+# Preserve the original calibration seeds when boards are reordered.
+_ANALYTIC_BUILDERS: dict[str, tuple[Callable[..., PanelCase], int]] = {
     "exact_bimodal_2d": (_build_frontier_bimodal_case, 0),
     "exact_multimodal_4d": (build_exact_multimodal_4d_case, 10),
     "exact_student_t_4d": (build_exact_student_t_case, 20),
     "exact_funnel_10d": (build_exact_funnel_10d_case, 30),
     "ill_cond_gaussian_100d": (_build_ill_cond_100d, 40),
     "student_t_mix_10d": (_build_student_t_mix_10d, 50),
+    "exact_blr_5d": (build_exact_blr_case, 60),
 }
-FRONTIER_CASE_IDS: tuple[str, ...] = tuple(_FRONTIER_CASE_BUILDERS)
-
-FRONTIER_BOARD_SPECS: dict[str, FrontierBoardSpec] = {
-    spec.suite: spec
-    for spec in (
-        FrontierBoardSpec("frontier_bimodal_2d", "Two modes, 2D", ("exact_bimodal_2d",)),
-        FrontierBoardSpec("frontier_multimodal_4d", "Three modes, 4D", ("exact_multimodal_4d",)),
-        FrontierBoardSpec("frontier_student_t_4d", "Student-t, 4D", ("exact_student_t_4d",)),
-        FrontierBoardSpec("frontier_funnel_10d", "Funnel, 10D", ("exact_funnel_10d",)),
-        FrontierBoardSpec("frontier_ill_cond_100d", "Ill-cond, 100D", ("ill_cond_gaussian_100d",)),
-        FrontierBoardSpec("frontier_student_t_mix_10d", "Student-t mix, 10D", ("student_t_mix_10d",)),
-        FrontierBoardSpec("frontier", "All six (Generalist)", FRONTIER_CASE_IDS),
-    )
-}
-OPEN_ENDED_FRONTIER_SUITES: frozenset[str] = frozenset(FRONTIER_BOARD_SPECS)
 
 
-def build_frontier_board_panel(suite: str, seed: int = 3200) -> list[PanelCase]:
-    """Build the exact-truth cases of one Frontier board (1 case, or all 6 for `frontier`)."""
-    spec = FRONTIER_BOARD_SPECS.get(suite)
-    if spec is None:
-        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
-    return _normalize_panel_weights([_build_frontier_case(case_id, seed) for case_id in spec.case_ids])
-
-
-@functools.lru_cache(maxsize=32)
+@functools.lru_cache(maxsize=36)
 def _build_frontier_case(case_id: str, panel_seed: int) -> PanelCase:
-    """Build (once per process) one canonical case; MMD calibration makes this take seconds."""
-    builder, offset = _FRONTIER_CASE_BUILDERS[case_id]
+    """Cache reference construction and MMD calibration across boards."""
+    if case_id not in _ANALYTIC_BUILDERS:
+        return _reference_panel_case(case_id, _reference_seed(case_id, panel_seed))
+    builder, offset = _ANALYTIC_BUILDERS[case_id]
     case = builder(seed=panel_seed + offset)
     if case.case_id != case_id:
         raise AssertionError(f"Frontier builder for {case_id!r} returned {case.case_id!r}")
-    return case
+    return replace(case, suite="frontier")
 
 
 def build_canonical_frontier_panel(seed: int = 3200) -> list[PanelCase]:
-    """All six canonical Frontier geometries with equal normalized weights (the Generalist Crown)."""
+    """All public posterior targets with equal weights."""
     return build_frontier_board_panel("frontier", seed=seed)
 
 
@@ -1385,6 +1497,7 @@ __all__ = [
     "CORE_STAN_MODELS",
     "FRONTIER_BOARD_SPECS",
     "FRONTIER_CASE_IDS",
+    "FRONTIER_SEALED_HOLDOUT_CASE_IDS",
     "FRONTIER_STAN_MODELS",
     "OPEN_ENDED_FRONTIER_SUITES",
     "BetaLogitMultimodal10DTarget",

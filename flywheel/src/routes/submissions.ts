@@ -540,11 +540,13 @@ export const opProgression: Op = async ({ env }, args) => {
     env.DB
       .prepare(
         `SELECT id, method, method_family, role, access_contract, timing_mode, precision, language,
-                author, author_tier, agent_model, decision, state,
-                primary_score, claimed_primary_score, s_exploratory, s_standard, s_precision,
+                author, author_tier, COALESCE(NULLIF(agent_model, ''), NULLIF(model_id, '')) AS agent_model,
+                decision, state, verification_tier,
+                primary_score, claimed_primary_score, claimed_wall_s,
+                s_exploratory, s_standard, s_precision,
                 wall_s_median, frontier_step, delta_summary, method_summary, created_at
          FROM submissions
-         WHERE arena = ? AND hardware_profile = ? AND suite = ? ${afterSql}
+         WHERE arena = ? AND hardware_profile = ? AND suite = ? AND state <> 'retracted' ${afterSql}
          ORDER BY created_at ASC, id ASC
          LIMIT ?`
       )
@@ -600,8 +602,10 @@ export const opProgression: Op = async ({ env }, args) => {
       agent_model: (r.agent_model as string | null) ?? null,
       decision: String(r.decision),
       state: String(r.state),
+      verification_tier: toNullableString(r.verification_tier),
       primary_score: toFiniteNumber(r.primary_score),
       claimed_primary_score: toFiniteNumber(r.claimed_primary_score),
+      claimed_wall_s: toFiniteNumber(r.claimed_wall_s),
       s_exploratory: toFiniteNumber(r.s_exploratory),
       s_standard: toFiniteNumber(r.s_standard),
       s_precision: toFiniteNumber(r.s_precision),
@@ -1237,7 +1241,6 @@ export const opPostSubmission: Op = async (ctx, args) => {
 
   const author = isAdmin ? (toNullableString(args.author) ?? principal.handle) : principal.handle;
   const authorTier = isAdmin ? (toNullableString(args.author_tier) ?? "admin") : principal.role;
-  const agentModel = toNullableString(args.agent_model);
   const language = toNullableString(args.language);
   const harlequinId = toNullableString(args.harlequin_id);
   const runId = toNullableString(args.run_id);
@@ -1245,6 +1248,8 @@ export const opPostSubmission: Op = async (ctx, args) => {
 
   // Optional auto-research community fields (additive; preserve existing on update when omitted).
   const effectiveModelId = af.model_id_provided ? af.model_id : (existing?.model_id ?? null);
+  const agentModel = toNullableString(args.agent_model) ??
+    (af.model_id_provided ? effectiveModelId : existing?.agent_model ?? effectiveModelId);
   const effectiveAgentHarness = af.agent_harness_provided ? af.agent_harness : (existing?.agent_harness ?? null);
   const effectiveNicheScoresJson = af.niche_scores_provided ? af.niche_scores_json : (existing?.niche_scores_json ?? null);
   const effectiveLeanTheorem = af.lean_theorem_provided ? af.lean_theorem : (existing?.lean_theorem ?? null);

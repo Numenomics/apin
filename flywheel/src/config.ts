@@ -356,7 +356,6 @@ export const LIMITS = {
   searchWindow: 2000,
   paretoWindow: 1000,
   yardstickWindow: 500,
-  contributorsWindow: 500,
   countCap: 1000,
 
   attemptsLimitDefault: 50,
@@ -393,13 +392,19 @@ export interface FrontierBoard {
 }
 
 export const FRONTIER_BOARDS: readonly FrontierBoard[] = [
-  { suite: "frontier_bimodal_2d", case_id: "exact_bimodal_2d", label: "Two modes, 2D", glyph: "bimodal" },
-  { suite: "frontier_multimodal_4d", case_id: "exact_multimodal_4d", label: "Three modes, 4D", glyph: "multimodal" },
-  { suite: "frontier_student_t_4d", case_id: "exact_student_t_4d", label: "Student-t, 4D", glyph: "student_t" },
-  { suite: "frontier_funnel_10d", case_id: "exact_funnel_10d", label: "Funnel, 10D", glyph: "funnel" },
-  { suite: "frontier_ill_cond_100d", case_id: "ill_cond_gaussian_100d", label: "Ill-cond, 100D", glyph: "ill_cond" },
-  { suite: "frontier_student_t_mix_10d", case_id: "student_t_mix_10d", label: "Student-t mix, 10D", glyph: "student_t_mix" },
-  { suite: "frontier", case_id: "all_six", label: "All six (Generalist)", glyph: "generalist", is_generalist: true },
+  { suite: "frontier_bimodal_2d", case_id: "exact_bimodal_2d", label: "Bimodal mixture, 2D", glyph: "bimodal" },
+  { suite: "frontier_multimodal_4d", case_id: "exact_multimodal_4d", label: "Asymmetric 3-mode mixture, 4D", glyph: "multimodal" },
+  { suite: "frontier_student_t_4d", case_id: "exact_student_t_4d", label: "Student-t (ν=1.5), 4D", glyph: "student_t" },
+  { suite: "frontier_funnel_10d", case_id: "exact_funnel_10d", label: "Neal's funnel, 10D", glyph: "funnel" },
+  { suite: "frontier_student_t_mix_10d", case_id: "student_t_mix_10d", label: "Student-t mixture, 10D", glyph: "student_t_mix" },
+  { suite: "frontier_ill_cond_100d", case_id: "ill_cond_gaussian_100d", label: "Ill-conditioned Gaussian, 100D", glyph: "ill_cond" },
+  { suite: "frontier_blr_5d", case_id: "exact_blr_5d", label: "Bayesian linear regression, 5D", glyph: "blr" },
+  { suite: "frontier_few_group_6d", case_id: "friends_few_group_j4", label: "Few-group multilevel normal, 6D", glyph: "hierarchical" },
+  { suite: "frontier_ordinal_17d", case_id: "friends_ordinal_j5_k4", label: "Crossed multilevel ordinal GLMM, 17D", glyph: "ordinal" },
+  { suite: "frontier_hmetad_22d", case_id: "friends_hmetad_sdt", label: "Hierarchical signal-detection (meta-d'), 22D", glyph: "sdt" },
+  { suite: "frontier_gp_funnel_27d", case_id: "friends_gp_lengthscale_funnel", label: "GP regression with lengthscale funnel, 27D", glyph: "gp" },
+  { suite: "frontier_bnn_moons_28d", case_id: "friends_bnn_xor_moons", label: "2-layer Bayesian neural network, 28D", glyph: "bnn" },
+  { suite: "frontier", case_id: "all_public", label: "General Posterior Approximation", glyph: "generalist", is_generalist: true },
 ] as const;
 
 export const OPEN_ENDED_SUITES = new Set<string>(FRONTIER_BOARDS.map((b) => b.suite));
@@ -413,9 +418,9 @@ export const OPEN_ENDED_FAILURE_FLOOR = -8.0;
 
 export const FEATURED_ROUND = {
   id: "round-1-frontier-posterior",
-  title: "Frontier Posteriors — 6 Geometries + Generalist Crown",
+  title: "General Posterior Approximation",
   subtitle:
-    "Single-core Bayesian samplers across 6 posterior geometries and the Generalist Crown under fixed wall-time budgets.",
+    "Single-core Bayesian samplers on 12 public posteriors and 6 sealed holdout posteriors.",
   arena: "posterior" as Arena,
   hardware_profile: "cpu-1" as HardwareProfile,
   suite: "frontier",
@@ -433,9 +438,9 @@ export const PRIORITY_TRACKS: readonly PriorityTrack[] = [
     arena: "posterior",
     hardware_profile: "cpu-1",
     suite: "frontier",
-    title: "Generalist Crown (all 6 Frontier geometries, cpu-1)",
+    title: "General Posterior Approximation",
     bottleneck:
-      "Unbounded open-ended score across bimodal, multimodal, heavy-tailed Student-t, 10D funnel, 100D ill-conditioned Gaussian, and Student-t mixture.",
+      "Maximize open_score across 12 public and 6 sealed holdout posteriors with a single sampler.",
     target_score: 0.5,
     direction: "desc",
     repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier",
@@ -487,5 +492,11 @@ export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
+
+export const ARCHIVED_SUITE_RE = /_(dev|val|holdout)$|^friends_.*_applied$|^frontier_legacy_rung$/;
+
+export function isArchivedSuite(suite: string | null | undefined): boolean {
+  return typeof suite === "string" && ARCHIVED_SUITE_RE.test(suite);
+}
 
 export const PUBLIC_READ_CACHE_SECONDS = 30;

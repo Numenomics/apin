@@ -15,6 +15,8 @@ import {
   FRONTIER_BOARDS,
   HARDWARE_PROFILES,
   ID_RULE,
+  isArchivedSuite,
+  isOpenEndedView,
   LIMITS,
   PRIORITY_TRACKS,
   SIMPLE_ID_RE,
@@ -591,7 +593,8 @@ export const opFeatured: Op = async ({ env }) => {
     boardStmts.push(
       db
         .prepare(
-          `SELECT id, method, author, agent_model, primary_score, s_standard, wall_s_median, verified_at
+          `SELECT id, method, author, COALESCE(NULLIF(agent_model, ''), NULLIF(model_id, '')) AS agent_model,
+                  verification_tier, primary_score, s_standard, wall_s_median, verified_at
            FROM submissions
            WHERE arena = ? AND hardware_profile = ? AND suite = ?
              AND state = 'verified' AND primary_score IS NOT NULL AND role <> 'negative_control'
@@ -601,7 +604,7 @@ export const opFeatured: Op = async ({ env }) => {
         .bind(arena, profile, b.suite),
       db
         .prepare(
-          `SELECT id, method, primary_score, s_standard, wall_s_median
+          `SELECT id, method, verification_tier, primary_score, s_standard, wall_s_median
            FROM submissions
            WHERE arena = ? AND hardware_profile = ? AND suite = ?
              AND state = 'verified' AND role = 'baseline' AND primary_score IS NOT NULL
@@ -611,7 +614,7 @@ export const opFeatured: Op = async ({ env }) => {
         .bind(arena, profile, b.suite),
       db
         .prepare(
-          `SELECT id, method, author, primary_score, s_standard, wall_s_median, created_at, verified_at, delta_summary
+          `SELECT id, method, author, verification_tier, primary_score, s_standard, wall_s_median, created_at, verified_at, delta_summary
            FROM submissions
            WHERE arena = ? AND hardware_profile = ? AND suite = ?
              AND state = 'verified' AND frontier_step = 1 AND primary_score IS NOT NULL
@@ -692,6 +695,7 @@ export const opFeatured: Op = async ({ env }) => {
             method: String(leaderRow.method),
             author: String(leaderRow.author),
             agent_model: (leaderRow.agent_model as string | null) ?? null,
+            verification_tier: toNullableString(leaderRow.verification_tier) ?? "official",
             primary_score: toFiniteNumber(leaderRow.primary_score),
             s_standard: toFiniteNumber(leaderRow.s_standard),
             wall_s_median: toFiniteNumber(leaderRow.wall_s_median),
@@ -702,6 +706,7 @@ export const opFeatured: Op = async ({ env }) => {
         ? {
             id: String(baseRow.id),
             method: String(baseRow.method),
+            verification_tier: toNullableString(baseRow.verification_tier) ?? "official",
             primary_score: toFiniteNumber(baseRow.primary_score),
             s_standard: toFiniteNumber(baseRow.s_standard),
             wall_s_median: toFiniteNumber(baseRow.wall_s_median),
@@ -711,6 +716,7 @@ export const opFeatured: Op = async ({ env }) => {
         id: String(r.id),
         method: String(r.method),
         author: String(r.author),
+        verification_tier: toNullableString(r.verification_tier) ?? "official",
         primary_score: toFiniteNumber(r.primary_score),
         s_standard: toFiniteNumber(r.s_standard),
         wall_s_median: toFiniteNumber(r.wall_s_median),
@@ -752,7 +758,7 @@ export const opFeatured: Op = async ({ env }) => {
 
 /**
  * GET /api/contributors
- * Bounded aggregation over recent submissions & notes: contributor leaderboard
+ * All submissions in scope and recent notes feed the contributor leaderboard
  * (verified runs, frontier advances, lead minutes, negative memory, disclosed agents)
  * plus disclosed agent/model standings.
  */
@@ -774,6 +780,7 @@ export const opContributors: Op = async ({ env }, args) => {
     return out(400, { error: "invalid_identifier", field: "suite", rule: ID_RULE });
   }
   const limit = clampLimit(args.limit, 50, 100);
+  const excludeArchived = toNullableBoolInt(args.exclude_archived) === 1;
 
   const subWhere: string[] = ["state <> 'retracted'"];
   const subParams: unknown[] = [];
@@ -805,17 +812,29 @@ export const opContributors: Op = async ({ env }, args) => {
     noteParams.push(suite);
   }
 
-  const [subRows, noteRows] = await batchAll<Record<string, unknown>>(db, [
+  const attemptWhere: string[] = ["outcome = 'dead_end'"];
+  const attemptParams: unknown[] = [];
+  if (arena) {
+    attemptWhere.push("arena = ?");
+    attemptParams.push(arena);
+  }
+  if (suite) {
+    attemptWhere.push("suite = ?");
+    attemptParams.push(suite);
+  }
+
+  const [subRows, noteRows, attemptRows] = await batchAll<Record<string, unknown>>(db, [
     db
       .prepare(
-        `SELECT id, arena, hardware_profile, suite, author, author_tier, agent_model, role,
-                state, decision, failure_mode, frontier_step, primary_score, verified_at, created_at
+        `SELECT id, arena, hardware_profile, suite, author, author_tier, role,
+                COALESCE(NULLIF(agent_model, ''), NULLIF(model_id, '')) AS resolved_agent,
+                state, decision, failure_mode, frontier_step, primary_score, verified_at, created_at,
+                s_standard, s_precision, s_exploratory, wall_s_median, COALESCE(cert_violations, 0) AS violations
          FROM submissions
          WHERE ${subWhere.join(" AND ")}
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?`
+         ORDER BY created_at DESC, id DESC`
       )
-      .bind(...subParams, LIMITS.contributorsWindow),
+      .bind(...subParams),
     db
       .prepare(
         `SELECT author, kind, state, created_at
@@ -825,9 +844,25 @@ export const opContributors: Op = async ({ env }, args) => {
          LIMIT 200`
       )
       .bind(...noteParams),
+    db
+      .prepare(
+        `SELECT author, NULLIF(model_id, '') AS model_id, submission_id, suite, created_at
+         FROM attempts
+         WHERE ${attemptWhere.join(" AND ")}
+         ORDER BY created_at DESC
+         LIMIT 500`
+      )
+      .bind(...attemptParams),
   ]);
 
-  interface ContribAcc {
+  interface Solutions {
+    viable_solutions: number;
+    frontier_solutions: number;
+    flagship_score: number | null;
+  }
+  const emptySolutions = (): Solutions => ({ viable_solutions: 0, frontier_solutions: 0, flagship_score: null });
+
+  interface ContribAcc extends Solutions {
     handle: string;
     author_tier: string;
     total_submissions: number;
@@ -843,7 +878,7 @@ export const opContributors: Op = async ({ env }, args) => {
     latest_at: string;
   }
 
-  interface AgentAcc {
+  interface AgentAcc extends Solutions {
     agent_model: string;
     submissions: number;
     verified: number;
@@ -853,15 +888,20 @@ export const opContributors: Op = async ({ env }, args) => {
 
   const contribs = new Map<string, ContribAcc>();
   const agents = new Map<string, AgentAcc>();
-  const verifiedByView = new Map<
-    string,
-    { arena: Arena; entries: Array<{ author: string; score: number; ts: number }> }
-  >();
+  interface Entry {
+    contributor: ContribAcc;
+    agent: AgentAcc;
+    row: Record<string, unknown>;
+    score: number;
+    ts: number;
+  }
+  const verifiedByView = new Map<string, { arena: Arena; suite: string; entries: Entry[] }>();
 
   const ensureContrib = (handle: string, tier: string, ts: string): ContribAcc => {
     let acc = contribs.get(handle);
     if (!acc) {
       acc = {
+        ...emptySolutions(),
         handle,
         author_tier: tier,
         total_submissions: 0,
@@ -883,7 +923,9 @@ export const opContributors: Op = async ({ env }, args) => {
     return acc;
   };
 
+  const negSubIds = new Set<string>();
   for (const r of subRows) {
+    if (excludeArchived && isArchivedSuite(String(r.suite ?? ""))) continue;
     const handle = String(r.author);
     const tier = String(r.author_tier ?? "contributor");
     const ts = String(r.created_at ?? "");
@@ -897,15 +939,16 @@ export const opContributors: Op = async ({ env }, args) => {
     const dec = String(r.decision ?? "");
     if (dec.startsWith("discard_") || r.failure_mode) {
       acc.negative_results += 1;
+      negSubIds.add(String(r.id));
     }
 
-    const agentLabel = toNullableString(r.agent_model) ?? "undisclosed";
+    const agentLabel = toNullableString(r.resolved_agent) ?? "undisclosed";
     if (agentLabel !== "undisclosed") {
       acc.agents.add(agentLabel);
     }
     let ag = agents.get(agentLabel);
     if (!ag) {
-      ag = { agent_model: agentLabel, submissions: 0, verified: 0, frontier_steps: 0, contributors: new Set<string>() };
+      ag = { ...emptySolutions(), agent_model: agentLabel, submissions: 0, verified: 0, frontier_steps: 0, contributors: new Set<string>() };
       agents.set(agentLabel, ag);
     }
     ag.submissions += 1;
@@ -914,33 +957,65 @@ export const opContributors: Op = async ({ env }, args) => {
     ag.contributors.add(handle);
 
     const pScore = toFiniteNumber(r.primary_score);
-    if (isVerified && pScore !== null && String(r.role) !== "negative_control") {
-      const viewArena = String(r.arena) as Arena;
-      const viewKey = `${viewArena}::${String(r.hardware_profile)}::${String(r.suite)}`;
-      const leadTs = toNullableString(r.verified_at) ?? ts;
-      const ms = Date.parse(leadTs);
-      if (Number.isFinite(ms)) {
-        const bucket = verifiedByView.get(viewKey) ?? { arena: viewArena, entries: [] };
-        bucket.entries.push({ author: handle, score: pScore, ts: ms });
-        verifiedByView.set(viewKey, bucket);
+    if (!isVerified) continue;
+    const viewArena = String(r.arena) as Arena;
+    const viewSuite = String(r.suite);
+    const viewKey = `${viewArena}::${String(r.hardware_profile)}::${viewSuite}`;
+    if (pScore !== null && viewKey === "posterior::cpu-1::frontier") {
+      for (const owner of [acc, ag]) {
+        owner.flagship_score = Math.max(owner.flagship_score ?? -Infinity, pScore);
       }
     }
+    const bucket = verifiedByView.get(viewKey) ?? { arena: viewArena, suite: viewSuite, entries: [] as Entry[] };
+    const tsMs = Date.parse(toNullableString(r.verified_at) ?? ts);
+    bucket.entries.push({ contributor: acc, agent: ag, row: r, score: pScore ?? NaN, ts: tsMs });
+    verifiedByView.set(viewKey, bucket);
   }
 
-  // Compute time-at-the-top (lead minutes & longest reign) in verification order,
-  // advancing the leader only when a verified result beats the incumbent.
   const nowMs = Date.now();
-  for (const { arena: viewArena, entries } of verifiedByView.values()) {
-    entries.sort((a, b) => a.ts - b.ts);
-    const asc = ARENA_RANKING[viewArena]?.direction === "asc";
+  for (const { arena: viewArena, suite: viewSuite, entries } of verifiedByView.values()) {
+    const asc = ARENA_RANKING[viewArena].direction === "asc";
+    const open = isOpenEndedView(viewArena, viewSuite);
+    // Match orderSqlFor, including earliest achievement on an open-ended tie.
+    const rank = (a: Entry, b: Entry): number =>
+      (asc ? a.score - b.score : b.score - a.score) ||
+      (!asc && !open ? Number(b.row.s_precision ?? -1) - Number(a.row.s_precision ?? -1) ||
+        Number(b.row.s_exploratory ?? -1) - Number(a.row.s_exploratory ?? -1) : 0) ||
+      (!open ? Number(a.row.wall_s_median ?? Infinity) - Number(b.row.wall_s_median ?? Infinity) : 0) ||
+      String(a.row.created_at).localeCompare(String(b.row.created_at)) ||
+      (String(a.row.id) < String(b.row.id) ? -1 : String(a.row.id) > String(b.row.id) ? 1 : 0);
+    const ranked = entries.filter((e) => Number.isFinite(e.score)).sort(rank);
+    const baseline = ranked.find((e) => e.row.role === "baseline");
+    const control = ranked.find((e) => e.row.role === "negative_control");
+    const first = ranked.find((e) => e.row.role === "contender");
+    const viable = new Set<Solutions>();
+    for (const e of entries) {
+      if (e.row.role !== "contender") continue;
+      const solves = open
+        ? Number(e.row.s_standard) > 0 || e.score >= 0
+        : asc
+          ? Number.isFinite(e.score) && (!control || e.score < control.score)
+          : e.score > 0 && (viewArena !== "optimum" || e.row.violations === 0);
+      if (!solves) continue;
+      const wins = e === first && (!baseline || (asc ? e.score < baseline.score : e.score > baseline.score));
+      for (const owner of [e.contributor, e.agent]) {
+        viable.add(owner);
+        if (wins) owner.frontier_solutions += 1;
+      }
+    }
+    for (const owner of viable) owner.viable_solutions += 1;
+
+    // Lead times include baselines and follow verification order.
+    const history = ranked.filter((e) => e.row.role !== "negative_control" && Number.isFinite(e.ts));
+    history.sort((a, b) => a.ts - b.ts);
     const leaders: Array<{ author: string; ts: number }> = [];
     let incumbent: number | null = null;
-    for (const e of entries) {
+    for (const e of history) {
       const beats = incumbent === null || (asc ? e.score < incumbent : e.score > incumbent);
       if (beats) {
         incumbent = e.score;
-        if (leaders.length === 0 || leaders[leaders.length - 1].author !== e.author) {
-          leaders.push({ author: e.author, ts: e.ts });
+        if (leaders.length === 0 || leaders[leaders.length - 1].author !== e.contributor.handle) {
+          leaders.push({ author: e.contributor.handle, ts: e.ts });
         }
       }
     }
@@ -963,9 +1038,25 @@ export const opContributors: Op = async ({ env }, args) => {
     acc.notes_count += 1;
   }
 
+  if (!profile || profile === "cpu-1") {
+    for (const a of attemptRows) {
+      if (excludeArchived && isArchivedSuite(toNullableString(a.suite))) continue;
+      const subId = toNullableString(a.submission_id);
+      if (subId && negSubIds.has(subId)) continue;
+      const handle = String(a.author);
+      const ts = String(a.created_at ?? nowIso());
+      const acc = ensureContrib(handle, "contributor", ts);
+      acc.negative_results += 1;
+      const modelLabel = toNullableString(a.model_id);
+      if (modelLabel) acc.agents.add(modelLabel);
+    }
+  }
+
   const contributors = [...contribs.values()]
     .sort(
       (a, b) =>
+        b.frontier_solutions - a.frontier_solutions ||
+        b.viable_solutions - a.viable_solutions ||
         b.frontier_steps - a.frontier_steps ||
         b.verified_submissions - a.verified_submissions ||
         b.notes_count - a.notes_count ||
@@ -975,6 +1066,10 @@ export const opContributors: Op = async ({ env }, args) => {
     .slice(0, limit)
     .map((c) => ({
       handle: c.handle,
+      is_seed: c.handle.startsWith("apin-colab-"),
+      frontier_solutions: c.frontier_solutions,
+      viable_solutions: c.viable_solutions,
+      flagship_score: c.flagship_score,
       author_tier: c.author_tier,
       total_submissions: c.total_submissions,
       verified_submissions: c.verified_submissions,
@@ -992,6 +1087,8 @@ export const opContributors: Op = async ({ env }, args) => {
   const agentStandings = [...agents.values()]
     .sort(
       (a, b) =>
+        b.frontier_solutions - a.frontier_solutions ||
+        b.viable_solutions - a.viable_solutions ||
         b.frontier_steps - a.frontier_steps ||
         b.verified - a.verified ||
         b.submissions - a.submissions ||
@@ -999,6 +1096,9 @@ export const opContributors: Op = async ({ env }, args) => {
     )
     .map((a) => ({
       agent_model: a.agent_model,
+      frontier_solutions: a.frontier_solutions,
+      viable_solutions: a.viable_solutions,
+      flagship_score: a.flagship_score,
       submissions: a.submissions,
       verified: a.verified,
       frontier_steps: a.frontier_steps,
