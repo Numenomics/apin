@@ -435,7 +435,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--out",
         type=Path,
-        default=APIN_ROOT / "data" / "colab_runs" / "pfn_ppd_sota_results.json",
+        default=APIN_ROOT / "flywheel" / "baselines" / "pfn_ppd_sota_results.json",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--paired-seed", type=int, default=42)

@@ -732,4 +732,118 @@ describe("3-Tier Paired Community Quorum, Canary Trap & Crown Verification", () 
     assert.equal(directlyVerified.json.submission.paired_log_ratio_median, 0.25);
     assert.equal(directlyVerified.json.submission.frontier_step, true);
   });
+
+  it("enforces unified 3-tier state machine on explicit verification_tier and failed crown verdicts", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY, extraEnv: { CANARY_TEST_FORCE: "0" } });
+    const author = bearer(await mintKey(env, "author_sm", "contributor"));
+    const donorA = bearer(await mintKey(env, "donor_sm_a", "contributor"));
+    const donorB = bearer(await mintKey(env, "donor_sm_b", "contributor"));
+    const inc = await seedIncumbent(env);
+
+    const sub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:t3:sm:1",
+        claimed_primary_score: 0.9,
+        claimed_incumbent_id: inc.id,
+        claimed_incumbent_sha256: inc.sha,
+        claimed_paired_log_ratio_median: 0.2,
+        claimed_paired_log_ratio_ci_lo: 0.1,
+        claimed_paired_log_ratio_ci_hi: 0.3,
+        parents: [{ parent: inc.id, relation: "incumbent" }],
+        source: "def sm_solver():\n    return {'draws': [42]}\n",
+      }),
+      author
+    );
+    assert.equal(sub.status, 201, JSON.stringify(sub.json));
+
+    // Donor A claims with community tier and cannot escalate to official on result submission.
+    const claimA = await reqJson(env, "POST", "/api/verify/claim", { tier: "community", backend: "donate" }, donorA);
+    assert.equal(claimA.status, 200, JSON.stringify(claimA.json));
+    const escalate = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:t3:sm:1/result",
+      {
+        lease_token: claimA.json.lease.lease_token,
+        passed: true,
+        verification_tier: "official",
+        paired_log_ratio_median: 0.2,
+        paired_log_ratio_ci_lo: 0.1,
+        paired_log_ratio_ci_hi: 0.3,
+      },
+      donorA
+    );
+    assert.equal(escalate.status, 403);
+    assert.equal(escalate.json.error, "forbidden_crown_only");
+
+    // Donor A posts explicit community verdict -> stays claimed pending 2nd donor.
+    const resA = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:t3:sm:1/result",
+      {
+        lease_token: claimA.json.lease.lease_token,
+        passed: true,
+        verification_tier: "community",
+        backend: "donate",
+        incumbent_id: inc.id,
+        incumbent_sha256: inc.sha,
+        paired_log_ratio_median: 0.2,
+        paired_log_ratio_ci_lo: 0.1,
+        paired_log_ratio_ci_hi: 0.3,
+      },
+      donorA
+    );
+    assert.equal(resA.status, 200, JSON.stringify(resA.json));
+    assert.equal(resA.json.verification_tier, "claimed");
+    assert.equal(resA.json.backend, "donate");
+
+    // Donor B completes community quorum -> promoted to community tier.
+    const claimB = await reqJson(env, "POST", "/api/verify/claim", { tier: "community", backend: "colab-remote" }, donorB);
+    assert.equal(claimB.status, 200, JSON.stringify(claimB.json));
+    const resB = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:t3:sm:1/result",
+      {
+        lease_token: claimB.json.lease.lease_token,
+        passed: true,
+        verification_tier: "community",
+        backend: "colab-remote",
+        incumbent_id: inc.id,
+        incumbent_sha256: inc.sha,
+        paired_log_ratio_median: 0.22,
+        paired_log_ratio_ci_lo: 0.12,
+        paired_log_ratio_ci_hi: 0.32,
+      },
+      donorB
+    );
+    assert.equal(resB.status, 200, JSON.stringify(resB.json));
+    assert.equal(resB.json.verification_tier, "community");
+    assert.equal(resB.json.backend, "colab-remote");
+
+    // Admin crown verdict FAILS -> state becomes disputed and verification_tier demotes to claimed (never official!).
+    const crownClaim = await reqJson(env, "POST", "/api/verify/claim", { crown_only: true }, ADMIN);
+    assert.equal(crownClaim.status, 200, JSON.stringify(crownClaim.json));
+    const crownFail = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:t3:sm:1/result",
+      {
+        lease_token: crownClaim.json.lease.lease_token,
+        passed: false,
+        failure_mode: "accuracy_failed",
+        note: "failed crown holdout",
+      },
+      ADMIN
+    );
+    assert.equal(crownFail.status, 200, JSON.stringify(crownFail.json));
+    assert.equal(crownFail.json.state, "disputed");
+    assert.equal(crownFail.json.verification_tier, "claimed");
+    assert.equal(crownFail.json.submission.state, "disputed");
+    assert.equal(crownFail.json.submission.verification_tier, "claimed");
+  });
 });

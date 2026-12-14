@@ -3,7 +3,7 @@ name = "apin"
 version = "0.1.0"
 description = "Universal Bayesian inference, global optimization, and high-D PDE benchmark and autoresearch arena (apin v3)"
 requires-python = ">=3.12"
-license = "BSD-3-Clause"
+license = "Apache-2.0"
 dependencies = [
     "bridgestan==2.9.0",
     "numpy==2.5.5",

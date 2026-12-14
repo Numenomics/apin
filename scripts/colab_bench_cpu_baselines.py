@@ -188,7 +188,7 @@ def _run_stan_peer(
     for pcase in stan_cases:
         entry = manifest[pcase.case_id]
         stan_file = APIN_ROOT / "models" / f"{pcase.case_id}.stan"
-        data_file = APIN_ROOT / "data" / f"{entry['data']}.json"
+        data_file = APIN_ROOT / "models" / "data" / f"{entry['data']}.json"
         param_names = [cr.name for cr in pcase.case_spec.coord_refs]
         for rep in range(replicates):
             try:

@@ -5,7 +5,12 @@
     beats, chronological, rank, api, snapshot, table, copy } = window.apin;
   const methodName = name => esc(name).replaceAll("_", "_<wbr>");
   const language = name => name === "python" ? "Python" : name === "rust" ? "Rust" : esc(name);
-  const reliability = value => value === "silent_fail" ? "silent failure" : esc(value ?? "—");
+  const reliability = value => {
+    if (value === "silent_fail") return '<span class="badge" data-reliability="silent_fail">silent_fail</span>';
+    if (value === "abstain") return '<span class="badge" data-reliability="abstain">abstain</span>';
+    if (value === "ok") return '<span class="badge" data-reliability="ok">ok</span>';
+    return esc(value ?? "—");
+  };
   const agent = r => r.agent_model || r.model_id || "Undisclosed";
   const walls = n => Number.isFinite(n) ? `${+n.toFixed(3)} s` : "—";
   const identity = r => `${esc(r.author)}<small>${esc(agent(r))}</small>`;
@@ -64,7 +69,7 @@
     if (m.matrix) html += breakdown("Pass rates by budget", Object.entries(m.matrix).map(([rung, v]) => ({ rung, ...v })));
     if (m.by_fault_family) html += breakdown("Fault detection", Object.entries(m.by_fault_family).map(([family, v]) => ({ family, ...v })));
     if (m.schema === "apin.run.v1") {
-      html += `<h3>Paired study</h3><p>${esc(m.case)} · ${esc(m.split)} · ${reliability(m.reliability)}</p>
+      html += `<h3>Paired study</h3><p>${esc(m.case)} · ${esc(m.split)} · ${reliability(row.reliability ?? m.reliability)}</p>
         <p>Restricted mean time ${walls(m.rmst_s)} · Bias-ESS ${score(m.bias_ess)}</p>`;
     }
     if (Object.keys(m).length) html += `<details><summary>All reported metrics</summary><pre>${esc(JSON.stringify(m, null, 2))}</pre></details>`;
@@ -293,7 +298,7 @@
     const heads = paired
       ? ["#", "Method", "Reliability", "Bias-ESS", "Restricted mean time", "Standard pass", "Median wall"]
       : ["#", "Method", "Author / agent", metric(view), ...(showStandard ? ["Standard pass"] : []),
-        "Median wall", "Language", "Verification"];
+        "Reliability", "Median wall", "Language", "Verification"];
     const render = () => {
       const shown = rows.filter(r => (r.state === "verified" || ($("#claimed").checked && r.state === "claimed")) &&
         (r.role === "contender" || ($("#baselines").checked && r.role === "baseline")));
@@ -302,12 +307,13 @@
       const body = shown.map((r, i) => {
         const official = verified(r);
         const value = official ? r.primary_score : r.claimed_primary_score;
+        const rel = r.reliability ?? r.metrics?.reliability ?? null;
         const method = `<td><button class="link">${methodName(r.method)}</button>${r.role === "baseline" ? ' <span class="badge">baseline</span>' : ""}</td>`;
         if (paired) {
           const m = r.metrics ?? {};
           return `<tr data-id="${esc(r.id)}">
             <td>${official ? esc(m.rank ?? i + 1) : "—"}</td>${method}
-            <td>${reliability(m.reliability)}</td><td>${score(m.bias_ess)}</td>
+            <td>${reliability(rel)}</td><td>${score(m.bias_ess)}</td>
             <td>${walls(m.rmst_s)}</td><td>${percent(r.s_standard)}</td>
             <td>${walls(r.wall_s_median)}</td></tr>`;
         }
@@ -315,6 +321,7 @@
           <td>${official ? i + 1 : "—"}</td>${method}
           <td>${identity(r)}</td><td><strong>${standard ? percent(value) : score(value)}</strong></td>
           ${showStandard ? `<td>${percent(r.s_standard)}</td>` : ""}
+          <td>${reliability(rel)}</td>
           <td>${walls(official ? r.wall_s_median : r.claimed_wall_s)}</td><td>${language(r.language || "—")}</td>
           <td>${esc(official && r.verification_tier && r.verification_tier !== "claimed" ? r.verification_tier : r.state)}</td></tr>`;
       }).join("");

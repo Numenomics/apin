@@ -51,7 +51,7 @@ class Model:
     def data_file(self, fetch: bool = True) -> Path:
         """Path to the JSON data, fetching it first when it is not shipped."""
         if self.data_shipped:
-            return ROOT / "data" / f"{self.data_name}.json"
+            return ROOT / "models" / "data" / f"{self.data_name}.json"
         path = cache_dir() / f"{self.data_name}.json"
         if not path.is_file():
             if not fetch:

@@ -4,7 +4,7 @@
 Checks:
   1. No forbidden local/cache files tracked by Git (.wrangler/, .apin/, flywheel/seed.sql, etc.).
   2. Byte-for-byte parity across join.txt, the public asset and the Worker response.
-  3. 1:1 parity across models/manifest.json, models/*.stan, shipped data/*.json (including SHA-256),
+  3. 1:1 parity across models/manifest.json, models/*.stan, shipped models/data/*.json (including SHA-256),
      and models/reference/*.json (+ halves/).
   4. Release constant agreement across flywheel/src/config.ts (V3_RELEASE_ID),
      scripts/export_v3_site_data.py, and flywheel/public/data/v3_baseline.json.
@@ -80,24 +80,29 @@ def check_model_manifest() -> list[str]:
     manifest_path = ROOT / "models" / "manifest.json"
     entries = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_models: set[str] = set()
+    expected_ref_models: set[str] = set()
     for entry in entries:
         name = entry["model"]
+        if name in manifest_models:
+            problems.append(f"duplicate model id in models/manifest.json: {name}")
+            continue
         manifest_models.add(name)
         stan = ROOT / "models" / f"{name}.stan"
         if not stan.is_file():
             problems.append(f"manifest model missing .stan: models/{name}.stan")
         if entry.get("data_shipped"):
-            data_path = ROOT / "data" / f"{entry['data']}.json"
+            data_path = ROOT / "models" / "data" / f"{entry['data']}.json"
             if not data_path.is_file():
-                problems.append(f"manifest shipped data missing: data/{entry['data']}.json")
+                problems.append(f"manifest shipped data missing: models/data/{entry['data']}.json")
             elif entry.get("data_sha256") and _sha256(data_path) != entry["data_sha256"]:
-                problems.append(f"data SHA-256 mismatch: data/{entry['data']}.json")
+                problems.append(f"data SHA-256 mismatch: models/data/{entry['data']}.json")
         ref = entry.get("reference") or {}
         if ref.get("stan"):
             ref_stan = ROOT / "models" / ref["stan"]
             if not ref_stan.is_file():
                 problems.append(f"manifest reference stan missing: models/{ref['stan']}")
         if ref.get("source") != "none":
+            expected_ref_models.add(name)
             ref_json = ROOT / "models" / "reference" / f"{name}.json"
             halves_json = ROOT / "models" / "reference" / "halves" / f"{name}.json"
             if not ref_json.is_file():
@@ -107,6 +112,16 @@ def check_model_manifest() -> list[str]:
     for stan in sorted((ROOT / "models").glob("*.stan")):
         if stan.stem not in manifest_models:
             problems.append(f"unlisted Stan model in models/: {stan.name}")
+    ref_dir = ROOT / "models" / "reference"
+    if ref_dir.is_dir():
+        for ref_file in sorted(ref_dir.glob("*.json")):
+            if ref_file.stem not in expected_ref_models:
+                problems.append(f"orphaned reference posterior not in manifest: models/reference/{ref_file.name}")
+    halves_dir = ref_dir / "halves"
+    if halves_dir.is_dir():
+        for halves_file in sorted(halves_dir.glob("*.json")):
+            if halves_file.stem not in expected_ref_models:
+                problems.append(f"orphaned reference halves not in manifest: models/reference/halves/{halves_file.name}")
     return problems
 
 
@@ -114,12 +129,16 @@ def check_v3_release_parity() -> list[str]:
     problems: list[str] = []
     baseline_path = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
     cfg_path = ROOT / "flywheel" / "src" / "config.ts"
+    export_path = ROOT / "scripts" / "export_v3_site_data.py"
     if not baseline_path.is_file():
         return ["missing flywheel/public/data/v3_baseline.json"]
     if not cfg_path.is_file():
         return ["missing flywheel/src/config.ts"]
+    if not export_path.is_file():
+        return ["missing scripts/export_v3_site_data.py"]
 
-    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    on_disk_bytes = baseline_path.read_bytes()
+    baseline = json.loads(on_disk_bytes.decode("utf-8"))
     release_id = baseline.get("release_id")
     cfg_src = cfg_path.read_text(encoding="utf-8")
     if f'V3_RELEASE_ID = "{release_id}"' not in cfg_src:
@@ -127,6 +146,34 @@ def check_v3_release_parity() -> list[str]:
     for arena in ("posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"):
         if f'"{arena}"' not in cfg_src:
             problems.append(f'flywheel/src/config.ts missing arena "{arena}"')
+
+    # Verify every embedded report path exists on disk.
+    for rel in baseline.get("reports") or []:
+        if not isinstance(rel, str) or not (ROOT / rel).is_file():
+            problems.append(f"missing report referenced in v3_baseline.json: {rel!r}")
+    sciml_report = (baseline.get("sciml_diagnostics") or {}).get("report")
+    if sciml_report is not None and (not isinstance(sciml_report, str) or not (ROOT / sciml_report).is_file()):
+        problems.append(f"missing sciml_diagnostics.report referenced in v3_baseline.json: {sciml_report!r}")
+
+    # Verify export_v3_site_data.py RELEASE_ID parity and deterministic byte-for-byte regeneration.
+    spec = importlib.util.spec_from_file_location("_export_v3_site_data", export_path)
+    assert spec and spec.loader
+    exp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exp_mod)
+    if exp_mod.RELEASE_ID != release_id:
+        problems.append(
+            f'scripts/export_v3_site_data.py RELEASE_ID ("{exp_mod.RELEASE_ID}") '
+            f'does not match v3_baseline.json ("{release_id}")'
+        )
+    regen_payload = exp_mod.build_v3_baseline_payload()
+    regen_text = json.dumps(regen_payload, indent=2) + "\n"
+    if len(regen_text.encode("utf-8")) >= exp_mod.MAX_BASELINE_BYTES:
+        regen_text = json.dumps(regen_payload, separators=(",", ":")) + "\n"
+    if regen_text.encode("utf-8") != on_disk_bytes:
+        problems.append(
+            "drift: regenerating flywheel/public/data/v3_baseline.json via "
+            "scripts/export_v3_site_data.py does not match checked-in file"
+        )
     return problems
 
 

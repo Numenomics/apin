@@ -5,9 +5,7 @@
 - **Live Frontier.** Use [the starter samplers](../README.md) on any of six `cpu-1` geometry boards or enter all six with one file on `frontier`. The continuous single-run `open_score` determines rank. `S(b, Standard)` is a reliability badge.
 - **Paired bake-offs.** [RefereeV2](../apin_eval/referee_v2.py) estimates split-reference Bias-ESS. [apin-meter](../crates/apin-meter/) counts target evaluations. Compare methods within one hardware profile (`cpu-1`, `cpu-N`, `gpu-T4`) and split (`dev`, `val`, `holdout`). See [paired commands](../auto-research.md).
 - **Preview and historical results.** `stan_core`, `evidence`, `amortized`, `sbi`, `audit`, `optimum` and `pde` use their own metrics. The [specification](V3_SPEC.md) defines output, access, workload, reliability and reference checks.
-- **Experimental joint predictive suite (`pfn_ppd`).** [pfn_ppd.py](../apin_eval/pfn_ppd.py) scores joint predictive laws, counterfactual linear contrasts, trajectory coverage, and finite-table total-variation witnesses across ten declared structural families and four raw-tabular discovery families; [run_pfn_ppd_sota.py](../scripts/run_pfn_ppd_sota.py) writes the strict-JSON paired SOTA archive consumed by `eval.numenomics.com`.
-
-For Cascade development, see the [research protocols](../research/README.md) and [local broker trials](cascade-trials.md).
+- **Experimental joint predictive suite (`pfn_ppd`).** [pfn_ppd.py](../apin_eval/pfn_ppd.py) scores joint predictive laws, counterfactual linear contrasts, trajectory coverage, and finite-table total-variation witnesses across ten declared structural families and four raw-tabular discovery families; [run_pfn_ppd_sota.py](../scripts/run_pfn_ppd_sota.py) writes the strict-JSON paired archive consumed by [`eval/`](../eval/README.md) (`eval.numenomics.com`).
 
 ## Choose a task
 

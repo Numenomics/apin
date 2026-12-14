@@ -35,6 +35,7 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
     vr.add_argument("--session", default="apin-verify", help="Colab session name (stopped by name afterwards)")
     vr.add_argument("--config", type=Path, default=None, help="Colab CLI session-state file")
     vr.add_argument("--crown-only", action="store_true", help="only the crown tier (sealed holdout salt); default runs community then crown")
+    vr.add_argument("--community-only", action="store_true", help="only the community donor tier (never attempts official crown promotion)")
     vr.add_argument("--cases", default=None, help="comma list of Frontier cases (default: crown cases)")
     vr.add_argument("--reps", type=int, default=4)
     vr.add_argument("--draws", type=int, default=1000)
@@ -147,8 +148,20 @@ def cmd_verify_remote(args: argparse.Namespace) -> int:
     from .. import verify_driver as vd
     from .. import verify_policy
 
+    if getattr(args, "community_only", False) and args.crown_only:
+        print("cannot combine --community-only and --crown-only", file=sys.stderr)
+        return 2
+
     cases = tuple(c for c in (args.cases.split(",") if args.cases else vd.CROWN_CASES) if c)
-    tiers = ("crown",) if args.crown_only else ("community", "crown")
+    if getattr(args, "community_only", False):
+        tiers: tuple[str, ...] = ("community",)
+        verification_tier = "community"
+    elif args.crown_only:
+        tiers = ("crown",)
+        verification_tier = "official"
+    else:
+        tiers = ("community", "crown")
+        verification_tier = "official"
     reports: dict[str, Any] = {}
     for tier in tiers:
         try:
@@ -162,7 +175,11 @@ def cmd_verify_remote(args: argparse.Namespace) -> int:
             reports[tier] = vd.verify_remote_colab(args.file, session=f"{args.session}-{tier}", config=args.config, dry_run=args.dry_run, **kw)
         else:
             reports[tier] = vd.verify_local(args.file, **kw)
-    out = {"tiers": reports}
+    out = {
+        "verification_tier": verification_tier,
+        "backend": "colab-remote" if args.colab else args.backend,
+        "tiers": reports,
+    }
     text = json.dumps(out, indent=1, default=str)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")

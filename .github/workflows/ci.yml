@@ -43,6 +43,10 @@ jobs:
           npm run typecheck
           npm test
           node --test tests/scale.test.mjs
+      - name: Verify eval release viewer
+        run: |
+          node --test eval/tests/results.test.js
+          uv run python -m unittest discover -s eval/tests
       - name: Validate Codex index
         run: uv run apin codex validate
       - name: Check submodule pin reachability
@@ -102,4 +106,12 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: flywheel
+          command: deploy
+      - name: Deploy eval viewer (eval.numenomics.com)
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' }}
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: eval
           command: deploy
