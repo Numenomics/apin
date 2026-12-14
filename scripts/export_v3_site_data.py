@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "data" / "colab_runs"
 DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
 RELEASE_ID = "v3-arena-v1"
-SNAPSHOT_DATE = "2026-12-13T06:00:00Z"
+SNAPSHOT_DATE = "2026-12-14T06:00:00Z"
 MAX_BASELINE_BYTES = 500_000
 PUBLIC_SOURCES_DIR = ROOT / "flywheel" / "public" / "sources"
 METHOD_SOURCE_FILES: dict[str, tuple[str, str]] = {
@@ -525,6 +525,10 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             r.pop("verified_by", None)
         if r.get("decision") == "submitted":
             r.pop("decision", None)
+        if r.get("method_family") == r.get("method"):
+            r.pop("method_family", None)
+        if r.get("author_tier") == "admin":
+            r.pop("author_tier", None)
         if str(r.get("artifact_ref", "")).startswith("/sources/"):
             r.pop("source_sha", None)
         if isinstance(r.get("wall_s_median"), float):

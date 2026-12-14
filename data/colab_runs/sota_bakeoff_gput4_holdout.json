@@ -1,9 +1,9 @@
 {
   "schema_version": "v3.2-colab-gpu-t4",
-  "generated_at": "2026-12-12T23:42:47Z",
+  "generated_at": "2026-12-13T23:24:36Z",
   "gpu": {
     "jax_devices": [],
-    "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+    "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
   },
   "runs": [
     {
@@ -19,15 +19,94 @@
       "role": "baseline",
       "precision": "fp32",
       "timing_mode": "cold",
+      "s_exploratory": 0.333333,
+      "s_standard": 0.0,
+      "s_precision": null,
+      "open_ended_score": -1.435578,
+      "warm_open_ended_score": -1.435578,
+      "primary_score": 0.0,
+      "wall_s_median": 31.4956,
+      "state": "verified",
+      "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains x 400 warmup + 400 samples, fp32) on NVIDIA GeForce RTX 5090 GPU.",
+      "metrics": {
+        "budgets_s": {
+          "b_fast": 15.0,
+          "b_std": 30.0,
+          "b_high": 60.0
+        },
+        "matrix": {
+          "Exploratory": {
+            "b_fast": 0.0,
+            "b_std": 0.5,
+            "b_high": 0.5,
+            "weighted_avg": 0.333333
+          },
+          "Standard": {
+            "b_fast": 0.0,
+            "b_std": 0.0,
+            "b_high": 0.0,
+            "weighted_avg": 0.0
+          },
+          "Precision": {
+            "b_fast": null,
+            "b_std": null,
+            "b_high": null,
+            "weighted_avg": null
+          }
+        },
+        "cases": [
+          {
+            "case": "gpu_hier_500g_20k",
+            "bias_ess": 0.2397,
+            "ok": "2/2",
+            "wall_s": 31.4956,
+            "mean_err": 36.5852,
+            "spread_err": 2.4657,
+            "tail_err": 0.0377,
+            "query_err": 0.0,
+            "asinh_mmd": 0.1609,
+            "min_ess_bulk": 100.2,
+            "min_ess_tail": 181.93,
+            "max_split_rhat": 1.6265,
+            "split_rhat_status": "ok"
+          }
+        ],
+        "gpu": {
+          "jax_devices": [],
+          "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
+        },
+        "protocol": {
+          "n_chains": 4,
+          "n_warmup": 400,
+          "n_samples_per_chain": 400,
+          "n_draws_total": 1600,
+          "bias_ess_draw_cap": 1024
+        }
+      },
+      "created_at": "2026-12-13T23:23:37Z"
+    },
+    {
+      "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
+      "arena": "posterior",
+      "output_contract": "distribution",
+      "access_contract": "whitebox",
+      "workload": "single",
+      "hardware_profile": "gpu-T4",
+      "suite": "gpu",
+      "method": "numenomics_gpu_t4",
+      "method_family": "numenomics_gpu_t4",
+      "role": "contender",
+      "precision": "fp64",
+      "timing_mode": "cold",
       "s_exploratory": 0.666667,
       "s_standard": 0.333333,
       "s_precision": null,
-      "open_ended_score": -0.01566,
-      "warm_open_ended_score": 0.205648,
+      "open_ended_score": 0.060808,
+      "warm_open_ended_score": null,
       "primary_score": 0.333333,
-      "wall_s_median": 17.8658,
+      "wall_s_median": 24.4985,
       "state": "verified",
-      "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains, fp32) on Colab Tesla T4 GPU.",
+      "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO, <=4096 kept draws) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
         "budgets_s": {
           "b_fast": 15.0,
@@ -57,81 +136,9 @@
         "cases": [
           {
             "case": "gpu_hier_500g_20k",
-            "bias_ess": 147.8371,
-            "ok": "2/2",
-            "wall_s": 17.8658,
-            "mean_err": 0.1019,
-            "spread_err": 0.0854,
-            "tail_err": 0.0297,
-            "query_err": 0.0,
-            "asinh_mmd": 0.0577,
-            "min_ess_bulk": 134.45,
-            "min_ess_tail": 186.12,
-            "max_split_rhat": 1.0417,
-            "split_rhat_status": "ok"
-          }
-        ],
-        "gpu": {
-          "jax_devices": [],
-          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
-        }
-      },
-      "created_at": "2026-12-12T23:42:03Z"
-    },
-    {
-      "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
-      "arena": "posterior",
-      "output_contract": "distribution",
-      "access_contract": "whitebox",
-      "workload": "single",
-      "hardware_profile": "gpu-T4",
-      "suite": "gpu",
-      "method": "numenomics_gpu_t4",
-      "method_family": "numenomics_gpu_t4",
-      "role": "contender",
-      "precision": "fp64",
-      "timing_mode": "cold",
-      "s_exploratory": 1.0,
-      "s_standard": 0.5,
-      "s_precision": null,
-      "open_ended_score": 0.1213,
-      "warm_open_ended_score": null,
-      "primary_score": 0.5,
-      "wall_s_median": 14.2454,
-      "state": "verified",
-      "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO) on Colab Tesla T4 GPU.",
-      "metrics": {
-        "budgets_s": {
-          "b_fast": 15.0,
-          "b_std": 30.0,
-          "b_high": 60.0
-        },
-        "matrix": {
-          "Exploratory": {
-            "b_fast": 1.0,
-            "b_std": 1.0,
-            "b_high": 1.0,
-            "weighted_avg": 1.0
-          },
-          "Standard": {
-            "b_fast": 0.5,
-            "b_std": 0.5,
-            "b_high": 0.5,
-            "weighted_avg": 0.5
-          },
-          "Precision": {
-            "b_fast": null,
-            "b_std": null,
-            "b_high": null,
-            "weighted_avg": null
-          }
-        },
-        "cases": [
-          {
-            "case": "gpu_hier_500g_20k",
             "bias_ess": 136.0855,
             "ok": "2/2",
-            "wall_s": 14.2454,
+            "wall_s": 24.4985,
             "mean_err": 0.0696,
             "spread_err": 0.0805,
             "tail_err": 0.023,
@@ -145,10 +152,16 @@
         ],
         "gpu": {
           "jax_devices": [],
-          "nvidia_smi": "Tesla T4, 15360 MiB, 580.82.07"
+          "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
+        },
+        "protocol": {
+          "schedule": "adaptive_lockstep_budgeted",
+          "oracle_batch_c": 64,
+          "max_kept_draws": 4096,
+          "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-12T23:42:47Z"
+      "created_at": "2026-12-13T23:24:36Z"
     }
   ],
   "stage_filter": {

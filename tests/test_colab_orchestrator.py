@@ -337,3 +337,49 @@ def test_numenomics_adapter_reports_missing_binaries_and_crashes(tmp_path: Path)
     bad.chmod(0o755)
     out = run_numenomics_metered_stan(worker_binary=bad, **kw)
     assert out["status"] == "crash" and "boom" in out["error"] and out["draws"] is None
+
+
+def test_collect_excludes_zero_timeout_sentinel_from_median_evals() -> None:
+    case = "exact_bimodal_2d"
+    plan = co.make_plan((case,), ["cmdstan_dense_e"], n_seeds=2, n_draws=400, n_null=40)
+    cells = co.shard_cells(plan, 0)
+    rows = [
+        {
+            "cell_id": cells[0].cell_id,
+            "case_id": case,
+            "method": "cmdstan_dense_e",
+            "seed": cells[0].seed,
+            "status": "timeout",
+            "wall_seconds": 300.0,
+            "evals": 0,
+            "grad_evals": 0,
+            "density_evals": 0,
+            "evals_source": None,
+            "verdict": {"status": "timeout", "reliability": "silent_fail", "rung": None, "n_rung": 0, "n_rel": 0},
+        },
+        {
+            "cell_id": cells[1].cell_id,
+            "case_id": case,
+            "method": "cmdstan_dense_e",
+            "seed": cells[1].seed,
+            "status": "ok",
+            "wall_seconds": 42.0,
+            "evals": 4909873,
+            "grad_evals": 4909873,
+            "density_evals": 0,
+            "evals_source": "csv_n_leapfrog_proxy",
+            "verdict": {"status": "ok", "reliability": "ok", "rung": "Standard", "n_rung": 250, "n_rel": 250},
+        },
+    ]
+    shard_res = {
+        "shard": 0,
+        "plan_id": plan["plan_id"],
+        "quarantined": False,
+        "calibration": {"before_s": 0.1, "after_s": 0.1, "drift": 0.0, "limit": 0.05},
+        "rows": rows,
+    }
+    doc = co.collect(plan, [shard_res])
+    pc = doc["per_case"][case]["cmdstan_dense_e"]
+    assert pc["median_evals"] == 4909873.0
+    assert pc["median_grad_evals"] == 4909873.0
+    assert pc["evals_source"] == "csv_n_leapfrog_proxy"

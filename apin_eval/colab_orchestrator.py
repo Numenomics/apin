@@ -1156,6 +1156,7 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
             bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
             rel = aggregate_reliability([rel, rep.reliability])
         rung_counts = Counter(r["verdict"]["rung"] or "none" for r in avail)
+        eval_vals = [int(r["evals"]) for r in avail if int(r.get("evals") or 0) > 0]
         per_cell.setdefault(cid, {})[m] = {
             "n": len(rs),
             "status": dict(status),
@@ -1163,7 +1164,7 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
             "rungs": dict(rung_counts),
             "median_n_rel": float(np.median([r["verdict"]["n_rel"] for r in avail])),
             "median_wall_s": float(np.median([r["wall_seconds"] for r in avail])),
-            "median_evals": float(np.median([r["evals"] for r in avail])),
+            "median_evals": float(np.median(eval_vals)) if eval_vals else 0.0,
             "rmst_s": _rmst_for(avail, tau),
             "bias_ess": bias,
         }
