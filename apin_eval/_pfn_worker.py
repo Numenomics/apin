@@ -312,9 +312,9 @@ class NumenomicsPFN:
         if request.auto_discover and not self.extra_spec:
             raise WorkerUnavailable("worker does not support automatic discovery")
         packet = visible_request(request, extra_spec=self.extra_spec)
-        if self._legacy_media:
-            # The first v1 structured worker took [lag, channel] and had no
-            # single-design warp field. Never mutate the canonical request.
+        if self.protocol == PROTOCOL or self._legacy_media:
+            # Rust's wire contract expects [row, lag, channel] and omits the
+            # single-design warp field (kept in visible_request for digesting).
             packet["spec"].pop("warp_params", None)
             for block in (packet["context"], *packet["queries"]):
                 for key in ("lag_windows", "policy_lag_windows"):
@@ -323,6 +323,10 @@ class NumenomicsPFN:
         return packet
 
     def _request(self, cmd, fields):
+        if self.process is None and self.protocol is None:
+            if self.binary_sha256 is not None:
+                raise RuntimeError("worker session closed, frozen state must be reloaded")
+            self.__enter__()
         try:
             return self.call(cmd, **fields())
         except RuntimeError as exc:
@@ -366,9 +370,16 @@ class NumenomicsPFN:
 
     def predict(self, request, rng=None, size=512):
         response = self._request("predict", lambda: self._visible(request))
+        data = response.get("continuous_law")
+        if (
+            self.protocol == PROTOCOL
+            and self.prefer_continuous
+            and not request.binary
+            and data is None
+        ):
+            raise ValueError("v2 worker omitted continuous law")
         # v1's sole continuous variant was untagged. Only promote the complete
         # legacy shape. The public decoder always requires an explicit kind.
-        data = response.get("continuous_law")
         if (
             self.protocol == LEGACY_PROTOCOL
             and isinstance(data, dict)

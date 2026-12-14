@@ -67,6 +67,7 @@ from ._pfn_laws import (
     tv_accept,
     tv_term,
     verify_tv,
+    verify_tv_status,
 )
 from ._pfn_methods import (
     BalancedCoupling,
@@ -163,6 +164,7 @@ __all__ = [
     "balanced_transport",
     "benchmark",
     "calibration_summary",
+    "certificate_binding",
     "conformal_rank",
     "conformal_threshold",
     "context_key",
@@ -189,6 +191,7 @@ __all__ = [
     "tv_term",
     "verify_finite_certificate",
     "verify_tv",
+    "verify_tv_status",
     "visible_request",
     "worker_path",
 ]
@@ -261,17 +264,82 @@ def request_digest(request):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def verify_finite_certificate(request, binding, target, cells, a, b):
+def certificate_binding(request, released_law=None, *, query_index=0, artifact=None):
+    """Bind request, optional frozen-model digest, query index, grid partition, and dyadic table."""
+    req_hash = request_digest(request)
+    if released_law is None and artifact is None:
+        return req_hash
+    if released_law is not None:
+        if type(released_law) is not JointPredictiveLaw or not (
+            0 <= query_index < released_law.m == request.m
+        ):
+            raise ValueError("certificate binding requires a matching JointPredictiveLaw")
+        table_payload = {
+            "query_index": int(query_index),
+            "grid_edges": released_law.grid.edges.tolist(),
+            "grid_lam": list(released_law.grid.lam),
+            "grid_nu": list(released_law.grid.nu),
+            "affine_shift": float(released_law.affine_shift[query_index]),
+            "affine_scale": float(released_law.affine_scale[query_index]),
+            "unit_fallback": bool(released_law.unit_fallback),
+            "gate_counts": released_law.gate_counts.tolist(),
+            "query_state_cell_counts": released_law.state_cell_counts[:, query_index].tolist(),
+        }
+    else:
+        table_payload = None
+    payload = {
+        "request": req_hash,
+        "artifact": None if artifact is None else artifact_digest(artifact),
+        "table": table_payload,
+    }
+    encoded = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def verify_finite_certificate(
+    request,
+    binding,
+    target,
+    cells,
+    a,
+    b,
+    *,
+    released_law=None,
+    query_index=0,
+    artifact=None,
+    evidence_bounds=None,
+    return_status=False,
+):
     """Validate a claimed *finite table* TV bound, never a density certificate.
 
     The verifier supplies the target counts in canonical cell order. Each released
-    (index, mass) must occur exactly once in that order. No open-score bonus.
+    (index, mass) must occur exactly once in that order. When `released_law` is supplied,
+    the released counts are independently recomputed from the decoded `JointPredictiveLaw`
+    and bound together with the grid partition, query index, and optional frozen artifact.
+    No open-score bonus.
     """
-    if request_digest(request) != binding or len(cells) != len(target):
-        return False
+
+    def finish(status):
+        return status if return_status else (status == "verified_finite_events")
+
+    if not isinstance(binding, str) or not binding or len(cells) != len(target):
+        return finish("invalid_witness")
+    try:
+        expected_binding = certificate_binding(
+            request, released_law, query_index=query_index, artifact=artifact
+        )
+    except ValueError:
+        return finish("invalid_witness")
+    if binding != expected_binding:
+        return finish("invalid_witness")
     if any(i != index for i, (index, _) in enumerate(cells)):
-        return False
-    return verify_tv(target, [mass for _, mass in cells], a, b)
+        return finish("invalid_witness")
+    released = [mass for _, mass in cells]
+    if released_law is not None:
+        expected_counts = released_law.marginal_counts[query_index].tolist()
+        if [int(v) for v in released] != expected_counts:
+            return finish("invalid_witness")
+    return finish(verify_tv_status(target, released, a, b, evidence_bounds=evidence_bounds))
 
 
 def retained_tv_bound(retained_lower, omitted_upper, epsilon):

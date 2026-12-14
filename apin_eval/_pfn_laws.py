@@ -77,15 +77,61 @@ def tv_accept(d, z, s, a, b):
     )
 
 
-def verify_tv(target, released, a, b):
-    """Check complete, ordered finite tables. Accumulate in unbounded integers."""
+def verify_tv_status(target, released, a, b, *, evidence_bounds=None):
+    """Classify a finite-table TV witness using Rust's exact GCD reduction and integer slack."""
     if len(target) != len(released) or any(
         np.asarray(v).dtype.kind not in "iu" for v in (target, released)
     ):
-        return False
-    z, s = sum(map(int, target)), sum(map(int, released))
-    d = sum(tv_term(n, q, z, s) for n, q in zip(target, released, strict=True))
-    return tv_accept(d, z, s, a, b)
+        return "invalid_witness"
+    t = [int(v) for v in target]
+    r = [int(v) for v in released]
+    if not t or any(v < 0 for v in (*t, *r)):
+        return "invalid_witness"
+    z_raw, s_raw = sum(t), sum(r)
+    if (
+        z_raw <= 0
+        or s_raw <= 0
+        or not _unsigned(a, b)
+        or b == 0
+        or a > b
+        or (
+            evidence_bounds is not None
+            and (
+                len(evidence_bounds) != 2
+                or not _unsigned(*evidence_bounds)
+                or int(evidence_bounds[0]) == 0
+            )
+        )
+    ):
+        return "invalid_witness"
+    g = math.gcd(z_raw, *t)
+    h = math.gcd(s_raw, *r)
+    z, s = z_raw // g, s_raw // h
+    if z > M or s > M or b > 32767:
+        return "unsupported_scale"
+    cap = 2 * z * s
+    d = 0
+    for n, q in zip(t, r, strict=True):
+        term = tv_term(n // g, q // h, z, s)
+        if term > cap or d + term > cap:
+            return "invalid_witness"
+        d += term
+    if not tv_accept(d, z, s, a, b):
+        return "insufficient_bound"
+    if evidence_bounds is not None:
+        retained_lower, omitted_upper = map(int, evidence_bounds)
+        slack = int(a) * cap - int(b) * d
+        if slack * retained_lower < (int(b) - int(a)) * cap * omitted_upper:
+            return "insufficient_bound"
+    return "verified_finite_events"
+
+
+def verify_tv(target, released, a, b, *, evidence_bounds=None):
+    """Check complete, ordered finite tables. Accumulate in unbounded integers."""
+    return (
+        verify_tv_status(target, released, a, b, evidence_bounds=evidence_bounds)
+        == "verified_finite_events"
+    )
 
 
 def frozen(x, dtype=float):
@@ -642,8 +688,10 @@ class AnalyticLaw:
                     )[0]
                 )
 
-            pts_l = sorted({float(v) for v in np.r_[mu - 2 * s, mu, mu + 2 * s] if lo < v < y})
-            pts_r = sorted({float(v) for v in np.r_[mu - 2 * s, mu, mu + 2 * s] if y < v < hi})
+            top = np.argsort(w)[-16:]
+            knots = np.r_[mu[s == 0], mu[top] - 2 * s[top], mu[top], mu[top] + 2 * s[top]]
+            pts_l = sorted({float(v) for v in knots if lo < v < y})
+            pts_r = sorted({float(v) for v in knots if y < v < hi})
             mid_l = (
                 quad(
                     lambda x: tail(x, -1.0) ** 2,
