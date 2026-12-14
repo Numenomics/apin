@@ -590,6 +590,23 @@ def test_worker_parity_and_training():
             assert np.shape(probes["draws"]) == (8, r.m)
             assert probes["draws"] == worker.eval_probes(r, y, probs, a)["draws"]
 
+    # Also verify live v2 continuous head, policy contrast, and blind discovery.
+    with p.NumenomicsPFN() as cont_worker:
+        assert cont_worker.protocol == "numenomics.pfn_worker.v2"
+        mmm_r, mmm_t = p.generate_task("pfn_mmm_v1", 11)
+        cont_law = cont_worker.predict(mmm_r)
+        assert type(cont_law) is p.AnalyticLaw
+        assert np.isfinite(cont_law.joint_log_prob(mmm_t.outcomes))
+        contrast_law = cont_worker.predict(mmm_r.contrast())
+        assert type(contrast_law) is p.AnalyticLaw and contrast_law.latent
+    with p.NumenomicsPFNAuto() as auto_worker:
+        for blind_fam in p.BLIND_TARGETS:
+            br, bt = p.generate_blind_task(blind_fam, 3)
+            blaw = auto_worker.predict(br)
+            assert type(blaw) is p.AnalyticLaw and blaw.latent == bt.latent
+            if not bt.latent:
+                assert np.isfinite(blaw.joint_log_prob(bt.outcomes))
+
 
 @pytest.mark.slow
 def test_standalone_hmc_path_draws():
@@ -617,6 +634,67 @@ def test_finite_certificate_scope_binding_and_evidence():
     assert p.retained_tv_bound(1, 1, 0.1) == pytest.approx(0.55)
     with pytest.raises(ValueError):
         p.retained_tv_bound(0, 1, 0.1)
+
+    # Reducible marginal counts summing to M^2 reduce cleanly via GCD (matching Rust).
+    reducible = [M**2 // 2, M**2 // 2]
+    assert p.verify_tv([1, 1], reducible, 0, 1)
+    # Retained TV is 1/16; full-law TV <= 1/8 iff L >= 14 * U.
+    assert (
+        p.verify_tv_status([3, 5], [7, 9], 1, 8, evidence_bounds=(14, 1))
+        == "verified_finite_events"
+    )
+    assert (
+        p.verify_tv_status([3, 5], [7, 9], 1, 8, evidence_bounds=(13, 1))
+        == "insufficient_bound"
+    )
+    assert p.verify_tv_status([3, 5], [7, 9], 1, 40000) == "unsupported_scale"
+
+    # Table-bound verification recomputes released counts from the decoded dyadic law.
+    binary_r, _ = p.generate_task("pfn_glmm_v1", 3)
+    law = p.BalancedCoupling(2, rho=0.0).predict(binary_r)
+    artifact = p.FrozenArtifact("NumenomicsPFNDyadic", p.SUITE_ID, "trained_under_meter", 0.1, 4, b"v2")
+    bound_digest = p.certificate_binding(binary_r, law, query_index=1, artifact=artifact)
+    true_counts = law.marginal_counts[1].tolist()
+    valid_cells = list(enumerate(true_counts))
+    assert p.verify_finite_certificate(
+        binary_r,
+        bound_digest,
+        true_counts,
+        valid_cells,
+        0,
+        1,
+        released_law=law,
+        query_index=1,
+        artifact=artifact,
+    )
+    # Forged cells matching an unrelated target must fail when bound to `released_law`.
+    forged_target = [M // 2, M // 2]
+    assert (
+        p.verify_finite_certificate(
+            binary_r,
+            bound_digest,
+            forged_target,
+            list(enumerate(forged_target)),
+            0,
+            1,
+            released_law=law,
+            query_index=1,
+            artifact=artifact,
+            return_status=True,
+        )
+        == "invalid_witness"
+    )
+    assert not p.verify_finite_certificate(
+        binary_r,
+        bound_digest,
+        true_counts,
+        valid_cells,
+        0,
+        1,
+        released_law=law,
+        query_index=0,
+        artifact=artifact,
+    )
 
 
 def test_paired_workloads_and_diagnostic_arms():
@@ -1058,6 +1136,39 @@ def test_legacy_structured_worker_retains_statistical_declarations(monkeypatch):
     worker.protocol = "numenomics.pfn_worker.v2"
     with pytest.raises(ValueError, match="unknown continuous law"):
         worker.predict(r)
+
+    # Native v2 workers send [row, lag, channel] without retries and require continuous_law.
+    v2_calls = []
+    v2_packet = _worker_packet(r)
+    v2_packet["continuous_law"]["latent"] = False
+
+    def call_v2(cmd, **kwargs):
+        v2_calls.append(kwargs)
+        assert "warp_params" not in kwargs["spec"]
+        assert kwargs["context"]["lag_windows"] == r.lags.swapaxes(1, 2).tolist()
+        assert kwargs["queries"][0]["policy_lag_windows"] == r.policy_lags[0].T.tolist()
+        return v2_packet
+
+    v2_worker = p.NumenomicsPFN()
+    v2_worker.protocol = "numenomics.pfn_worker.v2"
+    monkeypatch.setattr(v2_worker, "call", call_v2)
+    assert type(v2_worker.predict(r)) is p.AnalyticLaw
+    assert len(v2_calls) == 1
+
+    monkeypatch.setattr(
+        v2_worker, "call", lambda cmd, **kw: {k: v for k, v in v2_packet.items() if k != "continuous_law"}
+    )
+    with pytest.raises(ValueError, match="omitted continuous law"):
+        v2_worker.predict(r)
+
+    # Lazy startup without entering context manager must detect v2 before building fields.
+    lazy_worker = p.NumenomicsPFN()
+    if lazy_worker.status == "available":
+        try:
+            assert type(lazy_worker.predict(r)) is p.AnalyticLaw
+            assert lazy_worker.protocol in ("numenomics.pfn_worker.v1", "numenomics.pfn_worker.v2")
+        finally:
+            lazy_worker.close()
 
 
 def test_referee_rejects_participant_subclasses():

@@ -117,6 +117,19 @@ Keep paired study outputs separate by hardware profile (`cpu-1`, `cpu-N`, `gpu-T
 - **Independent verification & tie-breaking.** Submissions enter as `claimed` with author-measured scheduling hints; official scores are written solely by the isolated verifier under secret affine transforms and sealed holdouts. The earliest verified submission wins ties (Hutter rule), and duplicate source files on the same board are rejected (`409 duplicate_source`).
 - **Attribution.** Verified records keep permanent leaderboard and DAG lineage attribution. Contributors whose methods advance `frontier` and transfer cleanly to Cascade (`Numenomics/numenomics`) or the technical report receive `Co-authored-by` or paper co-authorship invitations. There are no cash prizes.
 
+## Experimental Joint Predictive Suite (`apin_eval.pfn_ppd`)
+
+Outside the official Frontier posterior rungs, `apin_eval/pfn_ppd.py` evaluates joint posterior predictive distributions (PPDs) and counterfactual linear contrasts across ten declared structural families (`pfn_nig_v1`, `pfn_gp_v1`, `pfn_bma_v1`, `pfn_robust_v1`, `pfn_its_v1`, `pfn_glmm_v1`, `pfn_pool_v1`, `pfn_synth_v1`, `pfn_mmm_grid_v1`, `pfn_mmm_v1`) and four raw-tabular blind discovery stress families (`blind_gp_matern`, `blind_duplicate_latent`, `blind_hetero_heavy`, `blind_ar_shift`).
+
+- **Worker setup.** Build the Rust JSON-Lines worker in a sibling `numenomics` checkout with `cargo build --release -p numenomics-sbi --example pfn_worker` (or set `NUMENOMICS_PFN_WORKER=/abs/path/to/pfn_worker`). The worker speaks `numenomics.pfn_worker.v2` and emits both a continuous elliptical-mixture process (`NumenomicsPFN`, `NumenomicsPFNAuto`) and an anchored $2^{24}$-ticket dyadic law (`NumenomicsPFNDyadic`).
+- **Split and provenance rules.** Metered meta-training (`Budgets.train_families`) accepts registered `dev` families only (`pfn_nig_v1`, `pfn_bma_v1`, `pfn_pool_v1`, `pfn_glmm_v1`, `pfn_mmm_grid_v1`, `pfn_mmm_v1`, `pfn_robust_v1`). Optional external contenders (`tabpfn`, `epicl`, `ngboost`) are wrapped with `provenance="inference_with_supplied_artifact"`. Singular latent families (`blind_duplicate_latent`) omit ambient continuous log-density scores by construction; divergent `+inf` log losses on compactly coupled rank-transport baselines are encoded in strict JSON as `null` with explicit infinity flags.
+- **Reproduce the paired benchmark archive:**
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python3 scripts/run_pfn_ppd_sota.py \
+  --out data/colab_runs/pfn_ppd_sota_results.json
+```
+
 ## Repository Map
 
 Preview and historical suites (`stan_core`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, `pde`) use separate task contracts and do not affect Frontier standings. See [research/README.md](research/README.md) and [docs/cascade-trials.md](docs/cascade-trials.md) for engine studies.
