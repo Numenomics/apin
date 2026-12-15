@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-APIN_ROOT = Path(os.environ.get("APIN_ROOT", "/content/apin_work/apin"))
+APIN_ROOT = Path(os.environ.get("APIN_ROOT", str(Path(__file__).resolve().parents[1])))
 PAPERS_ROOT = Path(os.environ.get("PAPERS_ROOT", "/content/apin_work/papers"))
 OUT_JSON = Path(os.environ.get("OUT_JSON", "/content/gpu_t4_results.json"))
 
@@ -96,15 +96,27 @@ def _utc_now() -> str:
 
 
 def _gpu_info() -> dict[str, Any]:
-    if jax is None:
-        info: dict[str, Any] = {"jax_devices": []}
+    if jax is not None:
+        info: dict[str, Any] = {"jax_devices": [str(d) for d in jax.devices()]}
     else:
-        info = {"jax_devices": [str(d) for d in jax.devices()]}
+        try:
+            probe = subprocess.check_output(
+                [sys.executable, "-c", "import json, jax; print(json.dumps([str(d) for d in jax.devices()]))"],
+                text=True,
+                timeout=20,
+            ).strip()
+            lines = [ln.strip() for ln in probe.splitlines() if ln.strip().startswith("[")]
+            info = {"jax_devices": json.loads(lines[-1]) if lines else []}
+        except Exception:
+            info = {"jax_devices": []}
     try:
+        env = os.environ.copy()
+        env["PATH"] = f"{env.get('PATH', '')}:/usr/lib/wsl/lib"
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
             text=True,
             timeout=5,
+            env=env,
         ).strip()
         info["nvidia_smi"] = out
     except Exception as exc:
@@ -1990,6 +2002,7 @@ def run_gpu_posterior(
     *,
     case_ids: list[str] | None = None,
     method_ids: list[str] | None = None,
+    n_reps: int = 2,
 ) -> list[dict[str, Any]]:
     all_targets = build_gpu_t4_targets(scale="t4")
     known = [t.case_id for t in all_targets]
@@ -2003,7 +2016,6 @@ def run_gpu_posterior(
     # ONLY selected cases are built/scored (stage isolation: no val/holdout leakage in Stage A)
     base_case_specs = [t.build_case_spec() for t in targets]
     referee_cache: dict[str, Any] = {}
-    n_reps = 2
 
     # Every replicate executes inside a fresh isolated cold-cache subprocess via `run_cold_subprocess`
     # so `wall_seconds` is parent-measured cold-cache wall time (matching the Slice 2 verifier).
@@ -2397,6 +2409,7 @@ def main() -> int:
     parser.add_argument("--worker-json", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--cases", type=str, default=None, help="comma-separated case_ids (stage isolation)")
     parser.add_argument("--methods", type=str, default=None, help="comma-separated method_ids")
+    parser.add_argument("--replicates", type=int, default=2, help="replicates per case (default: 2)")
     parser.add_argument("--skip-amortized", action="store_true")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -2416,7 +2429,7 @@ def main() -> int:
     print("GPU telemetry:", json.dumps(gpu_meta), flush=True)
     runs = []
     if run_post:
-        runs.extend(run_gpu_posterior(gpu_meta, case_ids=case_ids, method_ids=method_ids))
+        runs.extend(run_gpu_posterior(gpu_meta, case_ids=case_ids, method_ids=method_ids, n_reps=int(args.replicates)))
     if run_amor:
         runs.extend(run_gpu_amortized(gpu_meta))
     bundle = {

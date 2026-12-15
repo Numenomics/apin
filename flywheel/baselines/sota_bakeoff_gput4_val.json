@@ -1,8 +1,10 @@
 {
   "schema_version": "v3.2-colab-gpu-t4",
-  "generated_at": "2026-12-13T23:19:40Z",
+  "generated_at": "2026-12-15T02:31:34Z",
   "gpu": {
-    "jax_devices": [],
+    "jax_devices": [
+      "cuda:0"
+    ],
     "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
   },
   "runs": [
@@ -19,13 +21,13 @@
       "role": "baseline",
       "precision": "fp32",
       "timing_mode": "cold",
-      "s_exploratory": 0.5,
+      "s_exploratory": 0.666667,
       "s_standard": 0.5,
       "s_precision": null,
-      "open_ended_score": 0.028167,
-      "warm_open_ended_score": 0.2195,
+      "open_ended_score": 0.087384,
+      "warm_open_ended_score": 0.250552,
       "primary_score": 0.5,
-      "wall_s_median": 31.1265,
+      "wall_s_median": 21.3227,
       "state": "verified",
       "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains x 400 warmup + 400 samples, fp32) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
@@ -37,14 +39,14 @@
         "matrix": {
           "Exploratory": {
             "b_fast": 0.0,
-            "b_std": 0.5,
+            "b_std": 1.0,
             "b_high": 1.0,
-            "weighted_avg": 0.5
+            "weighted_avg": 0.666667
           },
           "Standard": {
             "b_fast": 0.0,
-            "b_std": 0.5,
-            "b_high": 1.0,
+            "b_std": 0.75,
+            "b_high": 0.75,
             "weighted_avg": 0.5
           },
           "Precision": {
@@ -57,22 +59,25 @@
         "cases": [
           {
             "case": "gpu_blr_50k_64d",
-            "bias_ess": 79.8261,
-            "ok": "2/2",
-            "wall_s": 31.1265,
-            "mean_err": 0.0757,
-            "spread_err": 0.0794,
-            "tail_err": 0.0227,
+            "status": "ok",
+            "bias_ess": 101.6399,
+            "ok": "4/4",
+            "wall_s": 21.3227,
+            "mean_err": 0.0713,
+            "spread_err": 0.0776,
+            "tail_err": 0.021,
             "query_err": 0.0,
-            "asinh_mmd": 0.0562,
+            "asinh_mmd": 0.0567,
             "min_ess_bulk": 1600.0,
-            "min_ess_tail": 857.5,
+            "min_ess_tail": 946.48,
             "max_split_rhat": 1.0109,
             "split_rhat_status": "ok"
           }
         ],
         "gpu": {
-          "jax_devices": [],
+          "jax_devices": [
+            "cuda:0"
+          ],
           "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
         },
         "protocol": {
@@ -83,7 +88,7 @@
           "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-13T23:18:42Z"
+      "created_at": "2026-12-15T02:30:17Z"
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
@@ -99,12 +104,12 @@
       "precision": "fp64",
       "timing_mode": "cold",
       "s_exploratory": 0.666667,
-      "s_standard": 0.666667,
+      "s_standard": 0.333333,
       "s_precision": null,
-      "open_ended_score": 0.064716,
+      "open_ended_score": 0.038352,
       "warm_open_ended_score": null,
-      "primary_score": 0.666667,
-      "wall_s_median": 28.2537,
+      "primary_score": 0.333333,
+      "wall_s_median": 18.6758,
       "state": "verified",
       "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO, <=4096 kept draws) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
@@ -122,9 +127,9 @@
           },
           "Standard": {
             "b_fast": 0.0,
-            "b_std": 1.0,
-            "b_high": 1.0,
-            "weighted_avg": 0.666667
+            "b_std": 0.5,
+            "b_high": 0.5,
+            "weighted_avg": 0.333333
           },
           "Precision": {
             "b_fast": null,
@@ -136,14 +141,15 @@
         "cases": [
           {
             "case": "gpu_blr_50k_64d",
-            "bias_ess": 111.6309,
-            "ok": "2/2",
-            "wall_s": 28.2537,
-            "mean_err": 0.0799,
+            "status": "ok",
+            "bias_ess": 131.9469,
+            "ok": "4/4",
+            "wall_s": 18.6758,
+            "mean_err": 0.0919,
             "spread_err": 0.0793,
-            "tail_err": 0.0218,
+            "tail_err": 0.0258,
             "query_err": 0.0,
-            "asinh_mmd": 0.0567,
+            "asinh_mmd": 0.0562,
             "min_ess_bulk": 1636.22,
             "min_ess_tail": 1065.26,
             "max_split_rhat": 1.0665,
@@ -151,7 +157,9 @@
           }
         ],
         "gpu": {
-          "jax_devices": [],
+          "jax_devices": [
+            "cuda:0"
+          ],
           "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
         },
         "protocol": {
@@ -161,7 +169,7 @@
           "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-13T23:19:40Z"
+      "created_at": "2026-12-15T02:31:34Z"
     }
   ],
   "stage_filter": {

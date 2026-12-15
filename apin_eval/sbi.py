@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Literal, Protocol, Sequence
 
 import numpy as np
+from scipy.linalg import solve_triangular
 from scipy.optimize import minimize
 from scipy.spatial.distance import cdist
 from scipy.stats import kstest
@@ -88,6 +89,7 @@ class ObservationOracle:
     dim: int
     logp_grad: Callable[[np.ndarray], tuple[float, np.ndarray]]
     log_joint: Callable[[np.ndarray], np.ndarray]
+    gradient_batch: Callable[[np.ndarray], np.ndarray] | None = None
 
     def log_density_gradient(self, theta: np.ndarray) -> tuple[float, np.ndarray]:
         return self.logp_grad(np.asarray(theta, dtype=np.float64))
@@ -642,6 +644,8 @@ class RepeatedInferenceOutput:
     log_q_fn: Callable[[np.ndarray], float] | None = None
     refused: bool = False
     refusal_reason: str | None = None
+    log_q_batch: Callable[[np.ndarray], np.ndarray] | None = None
+    ood_score: float | None = None
 
 
 class RepeatedMethod(Protocol):
@@ -964,12 +968,20 @@ class AmortizedNPESolver:
         sd = np.clip(np.sqrt(pred_var), 0.2 * p["base_sd"], 3.0 * p["base_sd"])
         chol = sd[:, None] * p["corr_chol"]
 
+        def log_q_batch(theta):
+            sol = solve_triangular(chol, (theta - mu).T, lower=True)
+            return (
+                -0.5 * (family.theta_dim * math.log(2 * math.pi) + np.sum(sol**2, axis=0))
+                - np.log(chol.diagonal()).sum()
+            )
+
         n_draws = max(64, min(infer_budget, 256))
         draws = mu[None, :] + rng.standard_normal((n_draws, family.theta_dim)) @ chol.T
         return RepeatedInferenceOutput(
             draws=draws,
             log_weights=None,
             log_q_fn=lambda th: _mvn_logpdf_chol(th, mu, chol),
+            log_q_batch=log_q_batch,
         )
 
 

@@ -444,8 +444,9 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
 
 
 def evaluate_frontier_submission(
-    submission: str | os.PathLike[str] | bytes,
+    submission: str | os.PathLike[str] | bytes | None = None,
     *,
+    precompiled_binary: str | os.PathLike[str] | None = None,
     suite: str = "frontier",
     language: str | None = None,
     salted: bool = False,
@@ -474,8 +475,18 @@ def evaluate_frontier_submission(
         raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
     if n_replicates < 1:
         raise ValueError("n_replicates must be >= 1")
-    lang = detect_language(submission, language)
-    source = submission if isinstance(submission, bytes) else Path(submission).read_bytes()
+    pre_bin: Path | None = None
+    if precompiled_binary is not None:
+        pre_bin = Path(precompiled_binary).resolve()
+        if not pre_bin.is_file():
+            raise FileNotFoundError(f"precompiled_binary not found: {pre_bin}")
+        lang = "rust"
+        source = b""
+    else:
+        if submission is None:
+            raise ValueError("either submission or precompiled_binary is required")
+        lang = detect_language(submission, language)
+        source = submission if isinstance(submission, bytes) else Path(submission).read_bytes()
     key = _resolve_salt(salt) if salted else PUBLIC_KEY
     split = "sealed" if salted else "public"
     cases = build_frontier_board_panel(suite, seed=panel_seed, salted=salted)
@@ -483,17 +494,20 @@ def evaluate_frontier_submission(
     submissions: list[RunSubmission] = []
     compile_error: str | None = None
     with tempfile.TemporaryDirectory(prefix="apin_frontier_") as tmp, _pinned_to_one_cpu(pin_cpus) as cpu:
-        sub_file = Path(tmp) / ("submission.rs" if lang == "rust" else "submission.py")
-        sub_file.write_bytes(source)
+        if pre_bin is not None:
+            run_one = _broker_runner(pre_bin, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
+        else:
+            sub_file = Path(tmp) / ("submission.rs" if lang == "rust" else "submission.py")
+            sub_file.write_bytes(source)
 
-        run_one = _broker_runner(sub_file, lang="python", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
-        if lang == "rust":
-            build_dir = Path(tmp) / "build"
-            build_dir.mkdir()
-            bin_path = build_dir / "submission_bin"
-            compile_error = _compile_rust(sub_file, bin_path, strict_sandbox=strict_sandbox)
-            if compile_error is None:
-                run_one = _broker_runner(bin_path, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
+            run_one = _broker_runner(sub_file, lang="python", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
+            if lang == "rust":
+                build_dir = Path(tmp) / "build"
+                build_dir.mkdir()
+                bin_path = build_dir / "submission_bin"
+                compile_error = _compile_rust(sub_file, bin_path, strict_sandbox=strict_sandbox)
+                if compile_error is None:
+                    run_one = _broker_runner(bin_path, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
 
         for case in cases:
             transform = UnconstrainedAffineTransform.from_seed(

@@ -22,11 +22,11 @@ function EvalCharts({ esc, label, fmt }) {
 
   function strip(svg, rows, ids, key) {
     const ranked = standing(rows, ids, key);
-    const step = 14,
+    const step = 20,
       height = step * ids.length + 21,
       w = size(svg, height);
-    const gutter = 113,
-      left = 190,
+    const gutter = 126,
+      left = 204,
       right = w - 198,
       top = 18;
     const values = ranked
@@ -41,7 +41,6 @@ function EvalCharts({ esc, label, fmt }) {
       `<rect x="${gutter}" y="${top}" width="59" height="${height - top}" fill="var(--wash)"/>` +
       text(4, 13, "Engine") +
       text(gutter + 26, 13, "† / ‡", "middle", rust) +
-      text(left - 13, 13, "//", "middle") +
       numbers(13, ["Median", "≥iid@250", "Fail"]);
     for (let d = start; d <= end; d++) {
       const px = x(10 ** d);
@@ -60,7 +59,7 @@ function EvalCharts({ esc, label, fmt }) {
       const q = (v) => fmt(v, key);
       out += `<g class="plot-row"><title>${esc(name)} · ${missing ? "No count" : "IQR " + q(a.q1) + " to " + q(a.q3)} · ${a.abstain} abstentions</title>`;
       if (a.id === "numenomics")
-        out += `<rect x="0" y="${y - 7}" width="${w}" height="14" fill="var(--best)" opacity=".55"/>`;
+        out += `<rect x="0" y="${y - 10}" width="${w}" height="20" fill="var(--best)" opacity=".55"/>`;
       out +=
         text(4, y + 4, name, "start", color) +
         numbers(y + 4, [missing ? "–" : q(a.median), a.pass250 + "/" + rows.length, a.fail], color) +
@@ -122,7 +121,7 @@ function EvalCharts({ esc, label, fmt }) {
     const max = Math.max(0.001, ...points.map((p) => p.ece)) * 1.07;
     const x = (v) => left + ((right - left) * (v - lo + pad)) / (hi - lo + 2 * pad);
     const y = (v) => top + ((bottom - top) * v) / max;
-    let out = text(5, 12, "ECE") + text(right + 26, 12, "Engine");
+    let out = text(5, 12, "ECE ↓") + text(right + 26, 12, "Engine");
     for (let i = 0; i <= 12; i++) {
       const v = lo - pad + ((hi - lo + 2 * pad) * i) / 12,
         c = (max * i) / 12;
@@ -132,7 +131,7 @@ function EvalCharts({ esc, label, fmt }) {
         out +=
           text(x(v), bottom + 16, v.toFixed(2), "middle") + text(left - 8, y(c) + 4, c.toFixed(3), "end");
     }
-    out += text((left + right) / 2, h - 1, "ELPD", "middle");
+    out += text((left + right) / 2, h - 1, "ELPD ↑", "middle");
     // Keep labels outside the data region even for nearly coincident scores.
     points.forEach((p, i) => {
       const px = x(p.elpd),
@@ -150,11 +149,11 @@ function EvalCharts({ esc, label, fmt }) {
   function sbiStrip(svg, rows, ids, key) {
     const ranked = standing(rows, ids, key);
     const logScale = key === "energy_score" || key === "infer_ms";
-    const step = 14,
+    const step = 20,
       height = step * ids.length + 21,
       w = size(svg, height);
-    const gutter = 113,
-      left = 190,
+    const gutter = 126,
+      left = 204,
       right = w - 198,
       top = 18;
     const rawVals = ranked
@@ -184,7 +183,6 @@ function EvalCharts({ esc, label, fmt }) {
       `<rect x="${gutter}" y="${top}" width="59" height="${height - top}" fill="var(--wash)"/>` +
       text(4, 13, "Engine") +
       text(gutter + 26, 13, "† / ‡", "middle", rust) +
-      text(left - 13, 13, "//", "middle") +
       numbers(13, ["Median", "Done", "Fail"]);
     for (const t of ticks) {
       const px = x(t.v);
@@ -217,7 +215,7 @@ function EvalCharts({ esc, label, fmt }) {
       const absent = key === "ref_c2st" && !rawVals.length ? "No ref" : key === "heldout_log_q" ? "No density" : "Unavailable";
       out += `<g class="plot-row" role="button" tabindex="0" data-engine="${esc(a.id)}" aria-label="Show ${esc(name)}">
         <title>${esc(name)} · ${missing ? absent : "IQR " + q(a.q1) + " to " + q(a.q3)} · ${a.abstain} skipped</title>
-        <rect x="0" y="${y - 7}" width="${w}" height="14" fill="${isHero ? "var(--sel)" : "transparent"}"/>`;
+        <rect x="0" y="${y - 10}" width="${w}" height="20" fill="${isHero ? "var(--sel)" : "transparent"}"/>`;
       out +=
         text(4, y + 4, name, "start", color) +
         numbers(y + 4, [missing ? "–" : q(a.median), a.pass15 + "/" + rows.length, a.fail + a.abstain], color) +
@@ -278,5 +276,43 @@ function EvalCharts({ esc, label, fmt }) {
     });
     svg.innerHTML = out;
   }
-  return { strip, scatter, sbiStrip };
+  function forest(rows, selected) {
+    const pairs = rows.map((r) => r.paired).filter(Boolean);
+    if (!pairs.length) return "";
+    const count = pairs.filter((p) => p.outcome !== "estimate").length;
+    const max = Math.max(0.001, ...pairs.flatMap((p) => [p.mean, p.low, p.high].map(Math.abs)));
+    const unit = 10 ** Math.floor(Math.log10(max));
+    const extent = Math.ceil(max / unit * 2) * unit / 2;
+    const x = (v) => 50 + 50 * v / extent;
+    const signed = (v) => (v < 0 ? "−" : v > 0 ? "+" : "") + fmt(Math.abs(v), "delta");
+    const result = { win: "PFN lower", loss: "TabPFN lower", overlap: "Includes zero", estimate: "No interval" };
+    const body = rows.map((r) => {
+      const pair = r.paired;
+      const ci = pair?.low != null;
+      const range = ci ? `[${signed(pair.low)}, ${signed(pair.high)}]` : "–";
+      const line = ci ? `<i style="left:${x(pair.low)}%;width:${x(pair.high) - x(pair.low)}%"></i>` : "";
+      const dot = pair ? `<b style="left:${x(pair.mean)}%"></b>` : "";
+      return `<button class="forest-row ${pair?.outcome ?? ""}" data-target="${esc(r.target)}"
+        aria-pressed="${r.target === selected}">
+        <span>${esc(label(r))}</span>
+        <span class="interval" aria-hidden="true">${line}${dot}</span>
+        <strong>${pair ? signed(pair.mean) : "–"}</strong>
+        <span class="ci">${range}</span>
+        <span class="verdict">${pair ? result[pair.outcome] : "No pair"}</span>
+      </button>`;
+    }).join("");
+    const name = rows[0].track === "blind" ? "PFN Auto" : "PFN v2";
+    return `<section class="forest" aria-label="Paired energy score differences from native TabPFN v2">
+      <div class="heading"><h2>Energy score difference vs native TabPFN v2</h2>
+      <span class="caption">${name} − TabPFN v2. Negative values favor ${name}.</span></div>
+      <div class="forest-row forest-head"><span>Family</span>
+        <span class="forest-axis"><span>−${extent}</span><b>0</b><span>+${extent}</span></span>
+        <span>Difference</span><span class="ci">Paired 95% CI</span><span>Result</span></div>
+      ${body}
+      <p class="caption">${count ? "Intervals that include zero do not distinguish the two methods at the 95% level." : ""}
+      ${count < pairs.length ? "Open points show differences of reported means. No paired interval was exported for those families." : ""}</p>
+    </section>`;
+  }
+
+  return { strip, scatter, sbiStrip, forest };
 }

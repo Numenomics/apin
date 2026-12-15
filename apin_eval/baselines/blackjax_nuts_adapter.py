@@ -75,36 +75,42 @@ def run_blackjax_nuts(
     jit_s = compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     try:
-        def run_one_chain(init_pos: Any, kw: Any, ks: Any) -> tuple[Any, Any]:
+        def run_one_chain(init_pos: Any, kw: Any, ks: Any) -> tuple[Any, Any, Any]:
             warmup = blackjax.window_adaptation(blackjax.nuts, logp)
             (state, params), warmup_info = warmup.run(kw, init_pos, num_steps=int(num_warmup))
             warm_steps = _sum_integration_steps(warmup_info, jnp)
             kernel = blackjax.nuts(logp, **params).step
 
-            def one_step(st: Any, k: Any) -> tuple[Any, tuple[Any, Any]]:
+            def one_step(st: Any, k: Any) -> tuple[Any, tuple[Any, Any, Any]]:
                 st, info = kernel(k, st)
                 step_cnt = getattr(info, "num_integration_steps", jnp.asarray(0, dtype=jnp.int64))
-                return st, (st.position, jnp.asarray(step_cnt, dtype=jnp.int64))
+                is_div = getattr(info, "is_divergent", jnp.asarray(False))
+                return st, (
+                    st.position,
+                    jnp.asarray(step_cnt, dtype=jnp.int64),
+                    jnp.asarray(is_div, dtype=jnp.int64),
+                )
 
             keys = jax.random.split(ks, int(num_samples))
-            _, (draws, samp_steps) = jax.lax.scan(one_step, state, keys)
-            return draws, warm_steps + jnp.sum(samp_steps)
+            _, (draws, samp_steps, samp_divs) = jax.lax.scan(one_step, state, keys)
+            return draws, warm_steps + jnp.sum(samp_steps), jnp.sum(samp_divs)
 
         key = jax.random.PRNGKey(int(seed))
         k_init, k_warm, k_samp = jax.random.split(key, 3)
         init_positions = jax.random.uniform(k_init, (int(num_chains), dim), dtype=jnp.float64, minval=-2.0, maxval=2.0)
         if int(num_chains) == 1:
             # Keep single-chain path simple and deterministic.
-            draws, steps = run_one_chain(init_positions[0], k_warm, k_samp)
+            draws, steps, divs = run_one_chain(init_positions[0], k_warm, k_samp)
             x = np.asarray(draws, dtype=np.float64).reshape(1, int(num_samples), dim)
         else:
             kw = jax.random.split(k_warm, int(num_chains))
             ks = jax.random.split(k_samp, int(num_chains))
             run_vmap = jax.vmap(run_one_chain)
-            draws, steps = run_vmap(init_positions, kw, ks)
+            draws, steps, divs = run_vmap(init_positions, kw, ks)
             x = np.asarray(draws, dtype=np.float64).reshape(int(num_chains), int(num_samples), dim)
 
         total_evals = int(np.sum(np.asarray(steps))) + int(num_chains)
+        total_divs = int(np.sum(np.asarray(divs)))
         sampling_s = time.perf_counter() - t0
         timing = LaneTiming(jit_s, sampling_s)
         sub = RunSubmission(
@@ -117,7 +123,7 @@ def run_blackjax_nuts(
             oracle_counts={"log_density_gradient": total_evals},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol)
+        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=total_divs)
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"

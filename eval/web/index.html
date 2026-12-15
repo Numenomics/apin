@@ -3,8 +3,9 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Cascade benchmarks</title>
+    <title>Numenomics evaluations</title>
     <link rel="icon" href="data:," />
+    <link rel="preload" href="fonts/alegreya-italic.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="styles.css" />
     <script defer src="results.js"></script>
     <script defer src="charts.js"></script>
@@ -38,15 +39,19 @@
     </header>
     <div class="eval-sheet">
       <header class="top">
-        <h1>Cascade benchmarks</h1>
+        <h1>Numenomics evaluations</h1>
         <div class="tools">
           <label
             ><span>Release &nbsp;</span
             ><select id="release" aria-label="Release and archive"></select
           ></label>
           <input hidden type="file" id="file" accept=".json,application/json" />
-          <button id="load">Load apin run.json</button>
-          <button class="download" disabled id="download" title="Download JSON" aria-label="Download JSON">
+          <button id="load" type="button" title="Inspect a local release bundle or apin run.json">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M8 11V2m-4 4 4-4 4 4M2 10v4h12v-4"/>
+            </svg>Inspect JSON
+          </button>
+          <button class="download" disabled id="download" type="button" title="Save this snapshot with all companion results">
             <svg
               width="15"
               height="16"
@@ -57,12 +62,17 @@
               aria-hidden="true"
             >
               <path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4" /></svg
-            >Download JSON
+            >Download bundle
           </button>
         </div>
       </header>
       <p id="error" role="alert" hidden></p>
-      <main id="main">Loading benchmarks…</main>
+      <aside id="local" hidden>
+        <strong>Local inspection</strong>
+        <span id="filename"></span>
+        <button id="return" type="button">Back to published release</button>
+      </aside>
+      <main id="main">Loading evaluations…</main>
       <footer>
         <span id="source"></span
         ><a href="https://apin.numenomics.com/#records-h">apin results <span class="out">↗</span></a>

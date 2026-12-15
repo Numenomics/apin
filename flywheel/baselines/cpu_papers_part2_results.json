@@ -1,11 +1,11 @@
 {
-  "schema_version": "v3.2-colab-cpu-papers-part2",
-  "generated_at": "2026-12-06T13:48:52Z",
+  "generated_at": "2026-12-15T02:41:56Z",
   "cpu": {
     "machine": "x86_64",
-    "processor": "x86_64",
-    "cpu_count": 2,
-    "python": "3.13.18"
+    "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+    "cpu_count": 24,
+    "python": "3.12.15",
+    "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
   },
   "runs": [
     {
@@ -20,22 +20,81 @@
       "method_family": "laplace_evidence",
       "role": "baseline",
       "language": "Python",
-      "s_exploratory": 0.8,
-      "s_standard": 0.6,
-      "s_precision": 0.4,
-      "primary_score": 0.6,
-      "wall_s_median": 0.0059,
+      "s_exploratory": 0.818182,
+      "s_standard": 0.545455,
+      "s_precision": 0.6,
+      "primary_score": 0.545455,
+      "wall_s_median": 0.0017,
       "state": "verified",
-      "method_summary": "Laplace Gaussian approximation around multi-start L-BFGS-B MAP mode.",
+      "method_summary": "Laplace Gaussian approximation around multi-start L-BFGS-B MAP mode across 11 analytical, consensus, 24D multimodal-t, and FEP graph targets.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        }
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        },
+        "n_cases": 11,
+        "cases": [
+          {
+            "case": "conjugate_blr_6d",
+            "median_abs_err": 0.0,
+            "wall_s": 0.0019
+          },
+          {
+            "case": "separated_gmm_4d",
+            "median_abs_err": 0.4308,
+            "wall_s": 0.0008
+          },
+          {
+            "case": "student_t_5d",
+            "median_abs_err": 1.4184,
+            "wall_s": 0.0019
+          },
+          {
+            "case": "coupled_rosenbrock_4d",
+            "median_abs_err": 0.0,
+            "wall_s": 0.0034
+          },
+          {
+            "case": "log_gamma_jacobian_3d",
+            "median_abs_err": 0.0678,
+            "wall_s": 0.0017
+          },
+          {
+            "case": "logistic_consensus_3d",
+            "median_abs_err": 0.0791,
+            "wall_s": 0.0017
+          },
+          {
+            "case": "multimodal_student_t_12d",
+            "median_abs_err": 4.6871,
+            "wall_s": 0.0049
+          },
+          {
+            "case": "model_graph_m0_3d",
+            "median_abs_err": 0.0,
+            "wall_s": 0.0013
+          },
+          {
+            "case": "model_graph_m1_4d",
+            "median_abs_err": 0.0,
+            "wall_s": 0.0017
+          },
+          {
+            "case": "model_graph_m2_5d",
+            "median_abs_err": 0.0,
+            "wall_s": 0.0018
+          },
+          {
+            "case": "model_graph_m3_6d",
+            "median_abs_err": 0.0,
+            "wall_s": 0.0016
+          }
+        ]
       },
-      "created_at": "2026-12-06T13:48:23Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:evidence:cpu-1:core:defensive_is_bridge",
@@ -47,24 +106,83 @@
       "suite": "core",
       "method": "defensive_is_bridge",
       "method_family": "defensive_is_bridge",
-      "role": "baseline",
+      "role": "contender",
       "language": "Python",
       "s_exploratory": 1.0,
-      "s_standard": 0.933333,
-      "s_precision": 0.8,
-      "primary_score": 0.933333,
-      "wall_s_median": 0.0185,
+      "s_standard": 0.818182,
+      "s_precision": 0.36,
+      "primary_score": 0.818182,
+      "wall_s_median": 0.0058,
       "state": "verified",
-      "method_summary": "Defensive mixture importance sampling + Meng-Wong bridge estimator.",
+      "method_summary": "Defensive Student-t mixture importance sampling + optimal bridge estimation across the expanded 11-model Evidence panel.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        }
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        },
+        "n_cases": 11,
+        "cases": [
+          {
+            "case": "conjugate_blr_6d",
+            "median_abs_err": 0.0213,
+            "wall_s": 0.0059
+          },
+          {
+            "case": "separated_gmm_4d",
+            "median_abs_err": 0.018,
+            "wall_s": 0.0035
+          },
+          {
+            "case": "student_t_5d",
+            "median_abs_err": 0.0133,
+            "wall_s": 0.0056
+          },
+          {
+            "case": "coupled_rosenbrock_4d",
+            "median_abs_err": 0.1426,
+            "wall_s": 0.0086
+          },
+          {
+            "case": "log_gamma_jacobian_3d",
+            "median_abs_err": 0.0077,
+            "wall_s": 0.0053
+          },
+          {
+            "case": "logistic_consensus_3d",
+            "median_abs_err": 0.005,
+            "wall_s": 0.0064
+          },
+          {
+            "case": "multimodal_student_t_12d",
+            "median_abs_err": 0.0399,
+            "wall_s": 0.0135
+          },
+          {
+            "case": "model_graph_m0_3d",
+            "median_abs_err": 0.0159,
+            "wall_s": 0.0043
+          },
+          {
+            "case": "model_graph_m1_4d",
+            "median_abs_err": 0.0189,
+            "wall_s": 0.0055
+          },
+          {
+            "case": "model_graph_m2_5d",
+            "median_abs_err": 0.0236,
+            "wall_s": 0.0061
+          },
+          {
+            "case": "model_graph_m3_6d",
+            "median_abs_err": 0.0157,
+            "wall_s": 0.0058
+          }
+        ]
       },
-      "created_at": "2026-12-06T13:48:23Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:evidence:cpu-1:core:tempered_smc",
@@ -76,82 +194,83 @@
       "suite": "core",
       "method": "tempered_smc",
       "method_family": "tempered_smc",
-      "role": "contender",
+      "role": "baseline",
       "language": "Python",
-      "s_exploratory": 0.866667,
-      "s_standard": 0.666667,
-      "s_precision": 0.2,
-      "primary_score": 0.666667,
-      "wall_s_median": 0.0654,
+      "s_exploratory": 0.836364,
+      "s_standard": 0.309091,
+      "s_precision": 0.08,
+      "primary_score": 0.309091,
+      "wall_s_median": 0.0251,
       "state": "verified",
-      "method_summary": "Adaptive tempered SMC marginal likelihood estimator across annealing ladder.",
+      "method_summary": "Adaptive ESS-targeted Annealed Importance Sampling / Tempered SMC with HMC rejuvenation across 11 targets.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        }
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        },
+        "n_cases": 11,
+        "cases": [
+          {
+            "case": "conjugate_blr_6d",
+            "median_abs_err": 0.3034,
+            "wall_s": 0.032
+          },
+          {
+            "case": "separated_gmm_4d",
+            "median_abs_err": 0.0646,
+            "wall_s": 0.0169
+          },
+          {
+            "case": "student_t_5d",
+            "median_abs_err": 0.0301,
+            "wall_s": 0.0131
+          },
+          {
+            "case": "coupled_rosenbrock_4d",
+            "median_abs_err": 0.0469,
+            "wall_s": 0.0151
+          },
+          {
+            "case": "log_gamma_jacobian_3d",
+            "median_abs_err": 0.0332,
+            "wall_s": 0.0182
+          },
+          {
+            "case": "logistic_consensus_3d",
+            "median_abs_err": 0.0664,
+            "wall_s": 0.0419
+          },
+          {
+            "case": "multimodal_student_t_12d",
+            "median_abs_err": 0.403,
+            "wall_s": 0.0238
+          },
+          {
+            "case": "model_graph_m0_3d",
+            "median_abs_err": 0.1489,
+            "wall_s": 0.0251
+          },
+          {
+            "case": "model_graph_m1_4d",
+            "median_abs_err": 0.1698,
+            "wall_s": 0.0262
+          },
+          {
+            "case": "model_graph_m2_5d",
+            "median_abs_err": 0.4638,
+            "wall_s": 0.0299
+          },
+          {
+            "case": "model_graph_m3_6d",
+            "median_abs_err": 0.8123,
+            "wall_s": 0.0326
+          }
+        ]
       },
-      "created_at": "2026-12-06T13:48:23Z"
-    },
-    {
-      "id": "snap:evidence:cpu-1:core:crown_os_star",
-      "arena": "evidence",
-      "output_contract": "evidence",
-      "access_contract": "whitebox",
-      "workload": "single",
-      "hardware_profile": "cpu-1",
-      "suite": "core",
-      "method": "crown_os_star",
-      "method_family": "crown_os_star",
-      "role": "contender",
-      "language": "Python",
-      "s_exploratory": 1.0,
-      "s_standard": 0.466667,
-      "s_precision": 0.4,
-      "primary_score": 0.466667,
-      "wall_s_median": 0.0396,
-      "state": "verified",
-      "method_summary": "Paper 05: CROWN tilted-Gaussian box mass enclosure + OS* importance evidence estimator.",
-      "metrics": {
-        "cpu": {
-          "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        }
-      },
-      "created_at": "2026-12-06T13:48:23Z"
-    },
-    {
-      "id": "snap:evidence:cpu-1:core:fep_model_graph",
-      "arena": "evidence",
-      "output_contract": "evidence",
-      "access_contract": "blackbox",
-      "workload": "single",
-      "hardware_profile": "cpu-1",
-      "suite": "core",
-      "method": "fep_model_graph",
-      "method_family": "fep_model_graph",
-      "role": "contender",
-      "language": "Python",
-      "s_exploratory": 0.933333,
-      "s_standard": 0.6,
-      "s_precision": 0.133333,
-      "primary_score": 0.6,
-      "wall_s_median": 0.0582,
-      "state": "verified",
-      "method_summary": "Paper 06: FEP Warp-III bridge sampling + cycle-closure evidence estimator.",
-      "metrics": {
-        "cpu": {
-          "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        }
-      },
-      "created_at": "2026-12-06T13:48:23Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:evidence:cpu-1:core:neg_control_shifted",
@@ -169,23 +288,82 @@
       "s_standard": 0.0,
       "s_precision": 0.0,
       "primary_score": 0.0,
-      "wall_s_median": 0.0021,
+      "wall_s_median": 0.0007,
       "state": "verified",
-      "method_summary": "Negative control: deliberately biased evidence estimator (must score 0.000).",
+      "method_summary": "Shifted-normalization negative control (deliberate +5 nat bias; must score 0.000).",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        }
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        },
+        "n_cases": 11,
+        "cases": [
+          {
+            "case": "conjugate_blr_6d",
+            "median_abs_err": 2.5,
+            "wall_s": 0.0007
+          },
+          {
+            "case": "separated_gmm_4d",
+            "median_abs_err": 2.0692,
+            "wall_s": 0.0006
+          },
+          {
+            "case": "student_t_5d",
+            "median_abs_err": 1.0816,
+            "wall_s": 0.0006
+          },
+          {
+            "case": "coupled_rosenbrock_4d",
+            "median_abs_err": 2.5,
+            "wall_s": 0.0005
+          },
+          {
+            "case": "log_gamma_jacobian_3d",
+            "median_abs_err": 2.4322,
+            "wall_s": 0.0006
+          },
+          {
+            "case": "logistic_consensus_3d",
+            "median_abs_err": 2.4209,
+            "wall_s": 0.0007
+          },
+          {
+            "case": "multimodal_student_t_12d",
+            "median_abs_err": 2.1871,
+            "wall_s": 0.0024
+          },
+          {
+            "case": "model_graph_m0_3d",
+            "median_abs_err": 2.5,
+            "wall_s": 0.0007
+          },
+          {
+            "case": "model_graph_m1_4d",
+            "median_abs_err": 2.5,
+            "wall_s": 0.0007
+          },
+          {
+            "case": "model_graph_m2_5d",
+            "median_abs_err": 2.5,
+            "wall_s": 0.0007
+          },
+          {
+            "case": "model_graph_m3_6d",
+            "median_abs_err": 2.5,
+            "wall_s": 0.0008
+          }
+        ]
       },
-      "created_at": "2026-12-06T13:48:23Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:audit:cpu-1:diagnostics:nuts_mmd_baseline",
       "arena": "audit",
-      "output_contract": "diagnostic",
+      "output_contract": "audit",
       "access_contract": "blackbox",
       "workload": "single",
       "hardware_profile": "cpu-1",
@@ -194,28 +372,38 @@
       "method_family": "nuts_mmd_baseline",
       "role": "baseline",
       "language": "Python",
-      "primary_score": 0.625,
-      "tpr_seen": 0.722222,
-      "tpr_held_out": 0.625,
-      "fpr_ucb_95": 0.117346,
-      "wall_s_median": 0.2326,
+      "primary_score": 0.416667,
+      "tpr_seen": 0.518519,
+      "tpr_held_out": 0.416667,
+      "fpr_ucb_95": 0.031234,
+      "wall_s_median": 0.0606,
       "state": "verified",
-      "method_summary": "Short independent NUTS rerun + two-sample asinh-MMD audit baseline.",
+      "method_summary": "Short independent NUTS rerun + two-sample asinh-MMD audit baseline under 5% FPR UCB gate.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
         },
-        "n_eval_candidates": 66
+        "n_eval_candidates": 213,
+        "by_fault_family": {
+          "correlated_marginal_shuffle": 0.0,
+          "missing_mode": 0.5555555555555556,
+          "stalled_chain": 0.2222222222222222,
+          "step_size_bias": 0.7777777777777778,
+          "tail_truncation": 0.2222222222222222,
+          "weight_collapse": 1.0,
+          "wrong_jacobian": 0.4444444444444444
+        }
       },
-      "created_at": "2026-12-06T13:48:44Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:audit:cpu-1:diagnostics:bayes_afl_auditor",
       "arena": "audit",
-      "output_contract": "diagnostic",
+      "output_contract": "audit",
       "access_contract": "blackbox",
       "workload": "single",
       "hardware_profile": "cpu-1",
@@ -225,52 +413,32 @@
       "role": "contender",
       "language": "Python",
       "primary_score": 0.5,
-      "tpr_seen": 0.833333,
+      "tpr_seen": 0.814815,
       "tpr_held_out": 0.5,
-      "fpr_ucb_95": 0.341807,
-      "wall_s_median": 0.0154,
+      "fpr_ucb_95": 0.102364,
+      "wall_s_median": 0.0048,
       "state": "verified",
-      "method_summary": "Paper 03: Coverage-guided Bayes-AFL + IMQ-KSD / multi-scale diagnostic auditor.",
+      "method_summary": "Stein score-residual + local curvature & multi-scale probe auditor calibrated on clean samples.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
         },
-        "n_eval_candidates": 66
+        "n_eval_candidates": 213,
+        "by_fault_family": {
+          "correlated_marginal_shuffle": 0.0,
+          "missing_mode": 0.8888888888888888,
+          "stalled_chain": 1.0,
+          "step_size_bias": 0.5555555555555556,
+          "tail_truncation": 1.0,
+          "weight_collapse": 1.0,
+          "wrong_jacobian": 0.0
+        }
       },
-      "created_at": "2026-12-06T13:48:45Z"
-    },
-    {
-      "id": "snap:audit:cpu-1:diagnostics:psis_hurwitz_auditor",
-      "arena": "audit",
-      "output_contract": "diagnostic",
-      "access_contract": "blackbox",
-      "workload": "single",
-      "hardware_profile": "cpu-1",
-      "suite": "diagnostics",
-      "method": "psis_hurwitz_auditor",
-      "method_family": "psis_hurwitz_auditor",
-      "role": "contender",
-      "language": "Python",
-      "primary_score": 0.458333,
-      "tpr_seen": 0.333333,
-      "tpr_held_out": 0.458333,
-      "fpr_ucb_95": 0.239801,
-      "wall_s_median": 0.0015,
-      "state": "verified",
-      "method_summary": "Paper 14: Hurwitz-zeta phase transitions & second-order debiased PSIS (k_hat_2nd, k_hat_safe) auditor.",
-      "metrics": {
-        "cpu": {
-          "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "n_eval_candidates": 66
-      },
-      "created_at": "2026-12-06T13:48:45Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:single_start_lbfgs",
@@ -286,27 +454,23 @@
       "language": "Python",
       "certified": false,
       "cert_violations": 0,
-      "s_exploratory": 0.333333,
-      "s_standard": 0.333333,
-      "s_precision": 0.333333,
-      "primary_score": 0.333333,
-      "wall_s_median": 0.0039,
+      "s_exploratory": 0.25,
+      "s_standard": 0.25,
+      "s_precision": 0.25,
+      "primary_score": 0.25,
+      "wall_s_median": 0.0009,
       "state": "verified",
-      "method_summary": "Single-start L-BFGS-B local optimizer baseline on de-saturated v2 landscapes.",
+      "method_summary": "Single-start L-BFGS-B local optimizer baseline on nonconvex certified box landscapes.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "cases": [
-          "rotated_rastrigin_20d",
-          "rotated_ackley_20d",
-          "certified_poly_box_4d"
-        ]
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        }
       },
-      "created_at": "2026-12-06T13:48:51Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:multistart_lbfgs",
@@ -322,27 +486,23 @@
       "language": "Python",
       "certified": false,
       "cert_violations": 0,
-      "s_exploratory": 0.333333,
-      "s_standard": 0.333333,
-      "s_precision": 0.333333,
-      "primary_score": 0.333333,
-      "wall_s_median": 0.062,
+      "s_exploratory": 0.65,
+      "s_standard": 0.65,
+      "s_precision": 0.65,
+      "primary_score": 0.65,
+      "wall_s_median": 0.016,
       "state": "verified",
-      "method_summary": "Multi-start L-BFGS-B global optimizer baseline on de-saturated v2 landscapes.",
+      "method_summary": "Multi-start L-BFGS-B local restart baseline on nonconvex box landscapes.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "cases": [
-          "rotated_rastrigin_20d",
-          "rotated_ackley_20d",
-          "certified_poly_box_4d"
-        ]
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        }
       },
-      "created_at": "2026-12-06T13:48:51Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:annealed_tunneling_opt",
@@ -358,33 +518,29 @@
       "language": "Python",
       "certified": false,
       "cert_violations": 0,
-      "s_exploratory": 0.222222,
-      "s_standard": 0.222222,
-      "s_precision": 0.222222,
-      "primary_score": 0.222222,
-      "wall_s_median": 0.25,
+      "s_exploratory": 1.0,
+      "s_standard": 1.0,
+      "s_precision": 1.0,
+      "primary_score": 1.0,
+      "wall_s_median": 0.042,
       "state": "verified",
-      "method_summary": "Simulated annealing + basin tunneling optimizer on de-saturated v2 landscapes.",
+      "method_summary": "Annealed basin-tunneling global optimizer with multi-temperature L-BFGS polishing.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "cases": [
-          "rotated_rastrigin_20d",
-          "rotated_ackley_20d",
-          "certified_poly_box_4d"
-        ]
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        }
       },
-      "created_at": "2026-12-06T13:48:51Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:interval_bnb_certified",
       "arena": "optimum",
       "output_contract": "optimum",
-      "access_contract": "whitebox",
+      "access_contract": "blackbox",
       "workload": "single",
       "hardware_profile": "cpu-1",
       "suite": "nonconvex_certified",
@@ -394,69 +550,29 @@
       "language": "Python",
       "certified": true,
       "cert_violations": 0,
-      "s_exploratory": 0.111111,
-      "s_standard": 0.111111,
-      "s_precision": 0.111111,
-      "primary_score": 0.111111,
-      "wall_s_median": 0.0405,
+      "s_exploratory": 0.566667,
+      "s_standard": 0.566667,
+      "s_precision": 0.566667,
+      "primary_score": 0.566667,
+      "wall_s_median": 0.0207,
       "state": "verified",
-      "method_summary": "Interval branch-and-bound certified global optimizer with zero-slack lower bounds.",
+      "method_summary": "Interval-arithmetic branch-and-bound optimizer producing rigorous certified lower bounds.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "cases": [
-          "rotated_rastrigin_20d",
-          "rotated_ackley_20d",
-          "certified_poly_box_4d"
-        ]
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        }
       },
-      "created_at": "2026-12-06T13:48:51Z"
-    },
-    {
-      "id": "snap:optimum:cpu-1:nonconvex_certified:stein_sos_moments",
-      "arena": "optimum",
-      "output_contract": "optimum",
-      "access_contract": "whitebox",
-      "workload": "single",
-      "hardware_profile": "cpu-1",
-      "suite": "nonconvex_certified",
-      "method": "stein_sos_moments",
-      "method_family": "stein_sos_moments",
-      "role": "contender",
-      "language": "Python",
-      "certified": true,
-      "cert_violations": 0,
-      "s_exploratory": 0.0,
-      "s_standard": 0.0,
-      "s_precision": 0.0,
-      "primary_score": 0.0,
-      "wall_s_median": null,
-      "state": "verified",
-      "method_summary": "Paper 09: Stein-constrained Lasserre Moment-SOS SDP hierarchy + a posteriori dual certificates.",
-      "metrics": {
-        "cpu": {
-          "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "cases": [
-          "rotated_rastrigin_20d",
-          "rotated_ackley_20d",
-          "certified_poly_box_4d"
-        ]
-      },
-      "created_at": "2026-12-06T13:48:51Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:optimum:cpu-1:nonconvex_certified:invalid_cert_control",
       "arena": "optimum",
       "output_contract": "optimum",
-      "access_contract": "whitebox",
+      "access_contract": "blackbox",
       "workload": "single",
       "hardware_profile": "cpu-1",
       "suite": "nonconvex_certified",
@@ -465,28 +581,24 @@
       "role": "negative_control",
       "language": "Python",
       "certified": true,
-      "cert_violations": 9,
+      "cert_violations": 20,
       "s_exploratory": 0.0,
       "s_standard": 0.0,
       "s_precision": 0.0,
       "primary_score": 0.0,
-      "wall_s_median": 0.0243,
+      "wall_s_median": 0.0031,
       "state": "verified",
-      "method_summary": "Negative control: invalid lower-bound certificate (zero-tolerance -> 0.000).",
+      "method_summary": "Over-optimistic lower-bound certificate negative control (must score 0.000 on certificate violation).",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
-        },
-        "cases": [
-          "rotated_rastrigin_20d",
-          "rotated_ackley_20d",
-          "certified_poly_box_4d"
-        ]
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
+        }
       },
-      "created_at": "2026-12-06T13:48:51Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:naive_mc_feynman_kac",
@@ -500,28 +612,46 @@
       "method_family": "naive_mc_feynman_kac",
       "role": "baseline",
       "language": "Python",
-      "s_exploratory": 0.666667,
-      "s_standard": 0.166667,
+      "s_exploratory": 0.5,
+      "s_standard": 0.125,
       "s_precision": 0.0,
-      "primary_score": 0.166667,
-      "wall_s_median": 0.0222,
+      "primary_score": 0.125,
+      "wall_s_median": 0.0037,
       "state": "verified",
-      "method_summary": "Plain Monte Carlo Feynman-Kac PDE solver baseline on 16D-20D targets.",
+      "method_summary": "Crude Monte Carlo Feynman-Kac pointwise baseline across 12D-20D linear and 16D nonlinear Allen-Cahn PDEs.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
         },
+        "n_cases": 4,
         "cases": [
-          "coupled_hjb_lqg_16d",
-          "hjb_lqg_12d",
-          "fokker_planck_ou_16d",
-          "black_scholes_basket_20d"
+          {
+            "case": "hjb_lqg_12d",
+            "median_rel_l2": 0.0305,
+            "wall_s": 0.0056
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "median_rel_l2": 0.11822,
+            "wall_s": 0.0101
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "median_rel_l2": 0.01015,
+            "wall_s": 0.0019
+          },
+          {
+            "case": "nonlinear_reaction_diffusion_16d",
+            "median_rel_l2": null,
+            "wall_s": 0.0
+          }
         ]
       },
-      "created_at": "2026-12-06T13:48:52Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:controlled_sde_pde",
@@ -535,28 +665,46 @@
       "method_family": "controlled_sde_pde",
       "role": "contender",
       "language": "Python",
-      "s_exploratory": 0.916667,
-      "s_standard": 0.916667,
-      "s_precision": 0.666667,
-      "primary_score": 0.916667,
-      "wall_s_median": 0.0309,
+      "s_exploratory": 0.75,
+      "s_standard": 0.75,
+      "s_precision": 0.75,
+      "primary_score": 0.75,
+      "wall_s_median": 0.0064,
       "state": "verified",
-      "method_summary": "Importance-controlled SDE / BSDE variance-reduced high-D PDE solver.",
+      "method_summary": "Variance-reduced antithetic & control-variate SDE / Picard solver across 12D-20D linear and nonlinear Allen-Cahn PDEs.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
         },
+        "n_cases": 4,
         "cases": [
-          "coupled_hjb_lqg_16d",
-          "hjb_lqg_12d",
-          "fokker_planck_ou_16d",
-          "black_scholes_basket_20d"
+          {
+            "case": "hjb_lqg_12d",
+            "median_rel_l2": 0.0,
+            "wall_s": 0.0076
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "median_rel_l2": 0.0,
+            "wall_s": 0.0155
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "median_rel_l2": 0.00077,
+            "wall_s": 0.0052
+          },
+          {
+            "case": "nonlinear_reaction_diffusion_16d",
+            "median_rel_l2": null,
+            "wall_s": 0.0
+          }
         ]
       },
-      "created_at": "2026-12-06T13:48:52Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:low_rank_spectral_pde",
@@ -574,24 +722,42 @@
       "s_standard": 0.75,
       "s_precision": 0.75,
       "primary_score": 0.75,
-      "wall_s_median": 0.0079,
+      "wall_s_median": 0.0013,
       "state": "verified",
-      "method_summary": "Low-rank spectral / eigenbasis PDE solver on 16D-20D coupled targets.",
+      "method_summary": "Low-rank spectral / Split-step propagator across 12D-20D linear and 16D nonlinear Allen-Cahn PDEs.",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
         },
+        "n_cases": 4,
         "cases": [
-          "coupled_hjb_lqg_16d",
-          "hjb_lqg_12d",
-          "fokker_planck_ou_16d",
-          "black_scholes_basket_20d"
+          {
+            "case": "hjb_lqg_12d",
+            "median_rel_l2": 0.0,
+            "wall_s": 0.0014
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "median_rel_l2": 0.0,
+            "wall_s": 0.0041
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "median_rel_l2": 0.00014,
+            "wall_s": 0.0013
+          },
+          {
+            "case": "nonlinear_reaction_diffusion_16d",
+            "median_rel_l2": null,
+            "wall_s": 0.0
+          }
         ]
       },
-      "created_at": "2026-12-06T13:48:52Z"
+      "created_at": "2026-12-15T02:41:56Z"
     },
     {
       "id": "snap:pde:cpu-1:highd_forward:trivial_zero_pde",
@@ -611,22 +777,40 @@
       "primary_score": 0.0,
       "wall_s_median": 0.0,
       "state": "verified",
-      "method_summary": "Negative control: constant zero prediction (must score 0.000).",
+      "method_summary": "Identically-zero PDE negative control (must score 0.000 across all rungs).",
       "metrics": {
         "cpu": {
           "machine": "x86_64",
-          "processor": "x86_64",
-          "cpu_count": 2,
-          "python": "3.13.18"
+          "processor": "AMD Ryzen 9 5900X 12-Core Processor",
+          "cpu_count": 24,
+          "python": "3.12.15",
+          "numenomics_git_sha": "440844f36c3889fdfbe3a52cbf263309ba088542"
         },
+        "n_cases": 4,
         "cases": [
-          "coupled_hjb_lqg_16d",
-          "hjb_lqg_12d",
-          "fokker_planck_ou_16d",
-          "black_scholes_basket_20d"
+          {
+            "case": "hjb_lqg_12d",
+            "median_rel_l2": 1.0,
+            "wall_s": 0.0
+          },
+          {
+            "case": "fokker_planck_ou_16d",
+            "median_rel_l2": 1.0,
+            "wall_s": 0.0
+          },
+          {
+            "case": "black_scholes_basket_20d",
+            "median_rel_l2": 1.0,
+            "wall_s": 0.0
+          },
+          {
+            "case": "nonlinear_reaction_diffusion_16d",
+            "median_rel_l2": 1.0,
+            "wall_s": 0.0
+          }
         ]
       },
-      "created_at": "2026-12-06T13:48:52Z"
+      "created_at": "2026-12-15T02:41:56Z"
     }
   ]
 }

@@ -10,6 +10,13 @@ const {
   isApinRunPayload,
   adaptApinRunRecords,
   normalizeRelease,
+  readRelease,
+  serializeBundle,
+  laneName,
+  lanesFor,
+  peerRule,
+  reportGroups,
+  reportStats,
   restoreArchive,
   benchmarkRows,
   distribution,
@@ -358,14 +365,15 @@ test("v0.5 friends split into 36 classical rows and 21 BNN predictions", () => {
   }
 });
 
-test("release index defaults to the bake-off and archives the v0.3 releases intact", () => {
-  assert.equal(manifest.default_rev, "v05_sota");
+test("release index defaults to a bake-off and preserves the v0.5 and v0.3 snapshots", () => {
+  const [latest] = manifest.releases;
+  assert.equal(manifest.default_rev, latest.rev);
+  assert.equal(latest.archived, false);
+  assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
   assert.equal(manifest.baseline_rev, "9ed045a");
-  assert.deepEqual(
-    manifest.releases.map((r) => r.rev),
-    ["v05_sota", "9ed045a", "3c665b32", "bcddd967", "4527f33"],
-  );
-  const [current, ...archived] = manifest.releases;
+  const history = manifest.releases.slice(manifest.releases.findIndex((r) => r.rev === "v05_sota"));
+  assert.deepEqual(history.map((r) => r.rev), ["v05_sota", "9ed045a", "3c665b32", "bcddd967", "4527f33"]);
+  const [current, ...archived] = history;
   assert.equal(current.date, "2026-12-14");
   assert.equal(current.label, "Numenomics v0.5 — apin SOTA bake-off (Referee v2)");
   assert.equal(current.hardware_badge, "apin bake-off · cpu-1/cpu-8/GPU");
@@ -900,4 +908,225 @@ test("Lighthouse Frontier preserves track, budgets and protocol metadata through
   assert.equal(rows[0].methods.prism.status, "timeout");
   for (const k of ["timeout_policy", "oracle_polisher", "tiers"])
     assert.deepEqual(rows[1].protocol[k], upload[k]);
+});
+
+test("a downloaded schema-3 bundle contains all three products and reopens without any reader", async () => {
+  const sources = new Map([
+    [v05.prism_sbi_file, v05PrismSbi],
+    [v05.pfn_ppd_file, v05PfnPpd],
+  ]);
+  const requests = [];
+  const published = await readRelease(JSON.stringify(v05), async (name) => {
+    requests.push(name);
+    return JSON.stringify(sources.get(name));
+  });
+  assert.deepEqual(requests.sort(), [...sources.keys()].sort());
+  const text = serializeBundle(published);
+  const local = await readRelease(text, () => assert.fail("A bundle must never request companions"));
+  assert.equal(local.schema, 3);
+  assert.equal(local.rev, published.rev);
+  assert.deepEqual(local.prism_sbi, v05PrismSbi);
+  assert.deepEqual(local.pfn_ppd, v05PfnPpd);
+  assert.ok(!("prism_sbi_file" in local) && !("pfn_ppd_file" in local));
+  assert.equal(published.prism_sbi_file, v05.prism_sbi_file);
+  const rows = benchmarkRows(local);
+  assert.deepEqual(rows, benchmarkRows(published));
+  assert.deepEqual([0, 1, 2, 3, 4].map((suite) => rows.filter((r) => r.suite === suite).length), [24, 7, 3, 20, 14]);
+});
+
+test("inline companions take precedence over filenames and local files never resolve relative URLs", async () => {
+  const hybrid = { ...v05, pfn_ppd: v05PfnPpd };
+  const names = [];
+  const data = await readRelease(JSON.stringify(hybrid), (name) => {
+    names.push(name);
+    return JSON.stringify(v05PrismSbi);
+  });
+  assert.deepEqual(names, [v05.prism_sbi_file]);
+  await readRelease(JSON.stringify(data), () => assert.fail("Already inline"));
+  const local = await readRelease(JSON.stringify(hybrid));
+  assert.equal(local.prism_sbi, undefined);
+  assert.equal(benchmarkRows(local).filter((r) => r.suite === 4).length, 14);
+  const archived = await readRelease(readArchive("9ed045a"), () => assert.fail("No product files in this archive"));
+  assert.equal(archived.paper_evals.n_targets, 24);
+  assert.equal(archived.highd.n_targets, 7);
+  assert.deepEqual(atlasCompletion(archived.atlas, "vnext_eps004"), [170, 170]);
+  assert.deepEqual(benchmarkRows(archived), []);
+});
+
+test("lane selection follows the measured CPU profiles, applied source and GPU hardware", () => {
+  const extra = {
+    ...v05,
+    provenance: { ...v05.provenance, sources: [{ suite: "cpu-4/applied" }] },
+    paper_evals: {
+      ...v05.paper_evals,
+      targets: [...v05.paper_evals.targets, { ...v05.paper_evals.targets[0], suite: "cpu-4/dev" }],
+    },
+  };
+  const rows = benchmarkRows(extra);
+  assert.deepEqual(lanesFor(rows, 0), ["cpu-1", "cpu-4", "cpu-8"]);
+  assert.deepEqual(lanesFor(rows, 1), ["cpu-4"]);
+  assert.deepEqual(lanesFor(rows, 2), ["gpu-T4"]);
+  assert.equal(laneName("cpu-4", extra), "cpu-4");
+  assert.equal(laneName("gpu-T4", extra), "RTX 5090");
+  assert.equal(laneName("gpu-T4", { provenance: { host: { gpu_model: "NVIDIA GeForce RTX 5090" } } }), "RTX 5090");
+  assert.equal(laneName("gpu-T4", { gpu: { nvidia_smi: "Tesla T4, 15360 MiB" } }), "Tesla T4");
+  assert.equal(laneName("gpu-X"), "gpu-X");
+  const budget = v05.provenance.budget["cpu-1"];
+  assert.equal(peerRule(budget), "Package-default peers");
+  assert.equal(peerRule({ ...budget, peer_max_evals: budget.max_evaluations }), "Equal-budget peers");
+  assert.equal(peerRule({ ...budget, peer_max_evals: 500 }), "Metered peers");
+  assert.equal(peerRule({}), "Peer budget unreported");
+});
+
+test("measured seed diagnostics reach the CPU inspector, including a recorded zero divergence count", () => {
+  const target = v05.paper_evals.targets[0];
+  const base = target.methods.numenomics;
+  const cell = {
+    ...base,
+    min_ess: 120,
+    max_rhat: null,
+    apin: { ...base.apin, evals: null, bias_ess: 120 },
+    seeds: { ...base.seeds, evals: [1000, 3000], max_rhat: [1, 1.01], divs: [0, 0] },
+  };
+  const cells = [cell, { ...cell, seeds: { ...cell.seeds, divs: [0, 2] } }, base];
+  const rows = benchmarkRows({
+    ...v05, friends: undefined,
+    paper_evals: {
+      targets: cells.map((numenomics, i) => ({
+        target: "case_" + i, suite: "cpu-4/dev", methods: { numenomics },
+      })),
+    },
+  });
+  const [good, failed, unmeasured] = rows.map((r) => r.methods.numenomics);
+  assert.equal(good.evals, 2000);
+  assert.equal(good.bias_ess_per_1k_evals, 60);
+  assert.equal(good.max_rhat, 1.005);
+  assert.equal(good.divs, 0);
+  assert.equal(good.gate, true);
+  assert.equal(failed.gate, false);
+  assert.equal(unmeasured.gate, null);
+  const stats = reportStats(reportGroups(rows)[0]);
+  assert.equal(stats.measured, 2);
+  assert.equal(stats.converged, 1);
+});
+
+test("the release report keeps applied reliability, run completion and GPU outcomes distinct", () => {
+  const groups = reportGroups(benchmarkRows({ ...v05, prism_sbi: v05PrismSbi, pfn_ppd: v05PfnPpd }));
+  const summary = groups.map((group) => {
+    const { met, flagged, ok, total } = reportStats(group);
+    return [group.suite, group.track ?? group.split, met, flagged, ok, total];
+  });
+  assert.deepEqual(summary, [
+    [0, "dev", 9, 0, 24, 24],
+    [0, "dev", 8, 1, 24, 24],
+    [1, "classical", 2, 0, 8, 8],
+    [1, "bnn", 0, 2, 6, 6],
+    [2, "dev", 2, 0, 6, 6],
+    [3, "sbi", 8, 0, 15, 15],
+    [3, "amortized", 0, 0, 5, 5],
+    [4, "declared", 9, 0, 10, 10],
+    [4, "blind", 4, 0, 4, 4],
+  ]);
+  assert.equal(reportStats(groups[3]).score, 0);
+  const sample = ["ok", "timeout", "error", "skipped"].map((status) => ({
+    methods: { prism: { sbi: true, status, reliability: status === "skipped" ? "abstain" : status } },
+  }));
+  const { ok, total, timeouts, failed, skipped } = reportStats({ suite: 3, targets: sample });
+  assert.deepEqual([ok, total, timeouts, failed, skipped], [1, 4, 1, 1, 1]);
+});
+
+test("Prism preserves backend, hardware, training, inference and total wall time at 1,000 observations", () => {
+  const first = {
+    family_id: "amortized_test", method_id: "prism", seed: 1, status: "ok", backend: "rust_ffi",
+    hardware_used: "cuda", train_wall_s: 30, batch_infer_ms_per_obs: 5, total_wall_k1000_s: 35,
+  };
+  const [row] = benchmarkRows({
+    schema_version: "prism.sbi_bench.v2",
+    track_c_amortized: [
+      first,
+      { ...first, seed: 2, total_wall_k1000_s: 37 },
+      { ...first, method_id: "other", backend: "python", hardware_used: "cpu", total_wall_k1000_s: 49 },
+    ],
+  });
+  assert.equal(row.split, "dev");
+  assert.equal(row.track, "amortized");
+  assert.equal(row.methods.prism.backend, "rust_ffi");
+  assert.equal(row.methods.prism.hardware_used, "cuda");
+  assert.equal(row.methods.prism.train_s, 30);
+  assert.equal(row.methods.prism.infer_ms, 5);
+  assert.equal(row.methods.prism.total_wall_k1000_s, 36);
+  assert.deepEqual([...winners(row, "total_wall_k1000_s")], ["prism"]);
+  assert.equal(row.methods.other.backend, "python");
+  assert.equal(row.methods.other.hardware_used, "cpu");
+  const [exported] = benchmarkRows({
+    provenance: { schema_version: "prism.lighthouse.v1" },
+    targets: [{ target: "test", split: "dev", methods: { prism: { status: "ok", k1000_s: 34.5 } } }],
+  });
+  assert.equal(exported.methods.prism.total_wall_k1000_s, 34.5);
+});
+
+test("paired PFN differences use the matching native TabPFN interval and distinguish zero from missing", () => {
+  const [first, second, third, fourth, fifth] = v05PfnPpd.targets;
+  const blind = v05PfnPpd.targets.find((t) => t.track === "blind");
+  const pair = (target, mean_diff, ci95_low, ci95_high) => ({
+    family: target.target, hero: target.track === "blind" ? "NumenomicsPFNAuto" : "NumenomicsPFN",
+    comparator: "PriorLabsTabPFNV2", k: target.k, energy: { mean_diff, ci95_low, ci95_high },
+  });
+  const rows = benchmarkRows({
+    ...v05PfnPpd, targets: [first, second, third, fourth, fifth, blind],
+    paired_intervals: {
+      declared_k10_vs_numenomics_pfn: [
+        { ...pair(first, 3, 1, 4), comparator: "PriorLabsTabPFNBalanced" },
+        { ...pair(first, 3, 1, 4), k: 25 },
+        pair(first, -0.30256, -0.5571, -0.11478),
+        pair(second, -0.1, -0.3, 0), pair(third, 0.1, -0.2, 0.2), pair(fourth, 0.1, 0.05, 0.2),
+      ],
+      blind_vs_numenomics_pfn_auto: [pair(blind, -0.01144, -0.03136, 0.01101)],
+    },
+  });
+  assert.deepEqual(rows.map((r) => r.paired.outcome), ["win", "overlap", "overlap", "loss", "estimate", "overlap"]);
+  assert.equal(rows[0].paired.mean, -0.30256);
+  assert.equal(rows[4].paired.low, null);
+  assert.equal(rows[4].paired.high, null);
+  assert.equal(rows[5].paired.mean, -0.01144);
+});
+
+test("every published bake-off resolves its own files and retains measured diagnostics after bundling", async () => {
+  const read = (file) => readFileSync(join(__dirname, "../web/data/releases", file), "utf8");
+  for (const { rev } of manifest.releases) {
+    const source = read(rev + ".json");
+    if (JSON.parse(source).source_format !== "apin_sota_bakeoff") continue;
+    const published = await readRelease(source, read);
+    const local = await readRelease(serializeBundle(published), () => assert.fail(rev));
+    const rows = benchmarkRows(local);
+    assert.deepEqual(rows, benchmarkRows(published));
+    assert.deepEqual(lanesFor(rows, 0), [...new Set(published.paper_evals.suites
+      .filter((name) => /^cpu-\d+\//.test(name)).map((name) => name.split("/")[0]))]
+      .sort((a, b) => a.localeCompare(b, "en", { numeric: true })));
+    if (local.prism_sbi) assert.equal(rows.filter((r) => r.suite === 3).length, local.prism_sbi.targets.length);
+    if (local.pfn_ppd) assert.equal(rows.filter((r) => r.suite === 4).length, local.pfn_ppd.targets.length);
+    if (local.pfn_ppd?.paired_intervals) {
+      for (const pair of Object.values(local.pfn_ppd.paired_intervals).flat()) {
+        if (pair.comparator !== "PriorLabsTabPFNV2" || !Number.isFinite(pair.energy?.ci95_low)) continue;
+        const row = rows.find((r) => r.suite === 4 && r.target === pair.family);
+        assert.equal(row.paired.low, pair.energy.ci95_low);
+        assert.equal(row.paired.high, pair.energy.ci95_high);
+      }
+    }
+  }
+});
+
+test("local apin.run.v1 case summaries use recorded diagnostic medians or seed arrays", () => {
+  const [row] = benchmarkRows({
+    schema: "apin.run.v1", hardware_profile: "cpu-4", split: "dev",
+    per_case: { test: {
+      numenomics: { median_max_rhat: 1.01, median_divs: 0 },
+      nutpie: { seed_max_rhat: [1, 1.04], seed_divs: [0, 0] },
+      pathfinder: { seed_divs: [0, 0] },
+    } },
+  });
+  assert.equal(row.methods.numenomics.gate, true);
+  assert.equal(row.methods.nutpie.max_rhat, 1.02);
+  assert.equal(row.methods.nutpie.gate, false);
+  assert.equal(row.methods.pathfinder.gate, null);
 });

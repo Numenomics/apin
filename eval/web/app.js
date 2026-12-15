@@ -60,7 +60,9 @@ const names = {
 };
 const { engineName, iidLabel, certified, candidatesFor, winners, distribution, lower, measure, benchmarkRows, sbiStatus } =
   EvalResults;
-const suites = ["Diagnostic Spine", "Applied & Predictive", "Accelerator Scaling", "SBI & Amortized", "PFN & PPD"];
+const suites = ["Diagnostic Spine", "Applied & Predictive", "Accelerator Scaling", "Prism", "Epistemic PFN"];
+const destinations = { overview: "Overview", cascade: "Cascade", prism: "Prism", pfn: "Epistemic PFN" };
+const pillar = (suite) => suite === 4 ? "pfn" : suite === 3 ? "prism" : "cascade";
 const splits = {
   dev: "Dev",
   val: "Val",
@@ -98,7 +100,9 @@ const sbiMetrics = {
   heldout_log_q: "Held-out log q",
   ref_c2st: "Reference C2ST",
   coverage_90: "90% coverage",
-  infer_ms: "Infer (ms/obs)",
+  train_s: "Training (s)",
+  infer_ms: "Inference (ms/obs)",
+  total_wall_k1000_s: "1,000 observations (s)",
 };
 const pfnMetrics = {
   energy_score: "Energy score",
@@ -139,18 +143,17 @@ const esc = (v) =>
 const label = (r) => (Object.hasOwn(names, r.target) ? names[r.target] : r.target);
 const charts = EvalCharts({ esc, label, fmt });
 const group = (r) => (Object.hasOwn(splits, r.split) ? splits[r.split] : r.split);
-function laneName(lane) {
-  if (lane !== "gpu-T4") return lane;
-  const smi = current?.data?.gpu?.nvidia_smi || current?.data?.provenance?.gpu?.nvidia_smi || current?.data?.hardware || "";
-  const match = /NVIDIA GeForce (RTX \d+\w*)|Tesla T4/.exec(smi);
-  return match ? match[1] || match[0] : "GPU";
-}
+const laneName = (lane) => EvalResults.laneName(lane, current.data);
+const lanesFor = (suite) => EvalResults.lanesFor(rows, suite);
+const direction = (k) => k === "coverage_90" ? " (target 0.90)" : lower.includes(k) ? " ↓" : " ↑";
+const metricLabel = (k, name) => name + direction(k);
 const engines = (rows) => [...new Set(rows.flatMap((r) => Object.keys(r.methods)))];
 const predictive = () => Object.hasOwn(pred, s.metric);
 const byEval = "bias_ess_per_1k_evals";
 const state = () => ({
+  page: "overview",
   suite: 0,
-  lane: "cpu-1",
+  lane: null,
   metric: "bias_ess",
   target: null,
   engine: null,
@@ -163,6 +166,7 @@ const state = () => ({
 let s = state(),
   rows = [],
   manifest,
+  publishedRev,
   current,
   version = 0;
 const compactSbi = matchMedia("(width < 1100px)");
@@ -189,13 +193,13 @@ $("theme").onclick = () => {
 function fmt(v, k) {
   if (v === Infinity || v === -Infinity) return v < 0 ? "−∞" : "∞";
   if (!Number.isFinite(v)) return "–";
-  if (k === "evals") return v.toLocaleString("en-US");
+  if (k === "evals" || k === "divs") return v.toLocaleString("en-US");
   if (k === "iid") return v ? String(v) : "Fail";
   if (v === 0) return "0";
   const digits =
     ["energy_score", "es_skill", "ref_c2st", "coverage_90", "sbc_ks_stat", "marginal_crps", "decision_crps", "wall_s", byEval].includes(k)
       ? 3
-      : ["heldout_log_q", "train_s", "infer_ms", "elpd", "bias_ess", "bias_ess_per_s", "min_ess_bulk", "min_ess_tail"].includes(k)
+      : ["heldout_log_q", "total_wall_k1000_s", "train_s", "infer_ms", "elpd", "bias_ess", "bias_ess_per_s", "min_ess_bulk", "min_ess_tail"].includes(k)
         ? Math.abs(v) >= 100 && ["infer_ms", "train_s"].includes(k)
           ? 1
           : 2
@@ -250,57 +254,211 @@ function kernel(m) {
 }
 const button = (key, id, text, active) =>
   `<button data-${key}="${esc(id)}" aria-pressed="${active}">${text}</button>`;
-function toolbar() {
-  const choices = s.suite === 4 ? pfnMetrics : s.suite === 3 ? sbiMetrics : s.suite === 2 ? gpu : predictive() ? pred : metrics;
-  const cpuLane = rows.some((r) => r.suite === 0 && r.lane === s.lane) ? s.lane : "cpu-1";
-  const sbiLanes = [...new Set(rows.filter((r) => r.suite === 3).map((r) => r.lane))];
-  const curSbiLane = sbiLanes.includes(s.sbiLane) ? s.sbiLane : sbiLanes[0];
-  const tabs = suites
-    .map((title, i) => {
-      const n = rows.filter(
-        (r) => r.suite === i && (i === 0 ? r.lane === cpuLane : i === 3 ? r.lane === curSbiLane : true),
-      ).length;
-      return n ? button("suite", i, title + "<small>" + n + "</small>", s.suite === i) : "";
-    })
+function navigation() {
+  const available = new Set(rows.map((r) => pillar(r.suite)));
+  const tabs = Object.entries(destinations)
+    .filter(([id]) => id === "overview" || available.has(id))
+    .map(([id, title]) => button("destination", id, title, s.page === id))
     .join("");
-  const lanes = [...new Set(rows.filter((r) => r.suite === s.suite).map((r) => r.lane))];
-  const activeLane = s.suite === 3 ? curSbiLane : s.lane;
-  const hardware =
-    lanes.length > 1
-      ? '<div class="lanes" role="group" aria-label="Hardware lane">' +
-        lanes.map((l) => button("lane", l, esc(laneName(l)), activeLane === l)).join("") +
-        "</div>"
-      : '<span class="lane">' + esc(laneName(lanes[0])) + "</span>";
+  return `<nav class="sections" aria-label="Evaluation report">${tabs}
+    <span class="date">${esc(current.data.date)}</span></nav>`;
+}
+
+function budgetLine(b) {
+  const count = (n) => n.toLocaleString("en-US");
+  const rule = EvalResults.peerRule(b);
+  const own = [b.max_evaluations && count(b.max_evaluations) + " evals", b.max_seconds && b.max_seconds + " s"].filter(Boolean);
+  const peer = [
+    b.peer_max_evals === 0 ? "uncapped evals" : b.peer_max_evals > 0 && count(b.peer_max_evals) + " evals",
+    b.peer_timeout_seconds && b.peer_timeout_seconds + " s timeout",
+  ].filter(Boolean);
+  return `<strong class="badge">${rule}</strong> ${esc([
+    own.length && "Cascade " + own.join(" / "),
+    peer.length && "Peers " + peer.join(" / "),
+  ].filter(Boolean).join(" · "))}`;
+}
+function budgetStrip(budget) {
+  const rules = new Map();
+  for (const [lane, b] of Object.entries(budget ?? {})) {
+    if (!lane.startsWith("cpu-")) continue;
+    const line = budgetLine(b);
+    if (!rules.has(line)) rules.set(line, []);
+    rules.get(line).push(lane);
+  }
+  return [...rules].map(([line, lanes]) =>
+    `<div>${rules.size > 1 ? esc(lanes.join(", ")) + " " : ""}${line}</div>`).join("");
+}
+function provenance(data) {
+  const { host = {}, engine = {}, gpu = {}, budget } = data.provenance ?? {};
+  const sha = engine.git_sha ?? engine.numenomics_git_sha ?? data.numenomics_git_sha;
+  const version = engine.version ?? engine.numenomics_version;
+  const seeds = data.paper_evals?.n_seeds;
+  const releaseName = data.label?.split(" — ")[0] || data.rev || "Run report";
+  const name = [
+    version && !releaseName.includes(version) && "Numenomics " + version,
+    sha && "Engine " + String(sha).slice(0, 10),
+  ].filter(Boolean);
+  const device = host.gpu_model || gpu.nvidia_smi?.split(",")[0];
+  const hardware = typeof data.hardware === "string" ? data.hardware : data.hardware_badge;
+  const scoring = data.provenance?.scoring?.split(":")[0];
+  const cores = host.cpu_cores ?? host.physical_cores ?? host.cpu_count;
+  const machine = [
+    host.cpu_model, cores && cores + " cores", host.logical_cpus && host.logical_cpus + " logical CPUs",
+    host.cpu_affinity && "allocated " + host.cpu_affinity,
+    device && !hardware?.includes(device) && device,
+  ].filter(Boolean).join(" · ");
+  const protocol = budgetStrip(budget);
+  return `<section class="provenance" aria-label="Run provenance">
+    <div><h2>${esc(releaseName)}</h2>
+      <span title="${esc(sha)}">${esc([name.join(" "), scoring, seeds && seeds + " seeds per target"].filter(Boolean).join(" · "))}</span>
+    </div>
+    ${hardware || machine ? `<div><b>Measured hardware</b><span>${esc([machine, hardware?.replace(/^apin bake-off · /, "")].filter(Boolean).join(" · "))}</span></div>` : ""}
+    ${protocol ? `<div class="budget">${protocol}</div>` : ""}
+  </section>`;
+}
+function frontierRange(rs) {
+  const dims = rs.filter((r) => r.split === "frontier" && r.dim).map((r) => r.dim);
+  if (!dims.length) return "";
+  const lo = Math.min(...dims), hi = Math.max(...dims);
+  return (lo === hi ? lo + "D" : lo + "D–" + hi + "D") + " frontier";
+}
+function gateSummary(stats, n) {
+  return stats.measured
+    ? `${stats.converged}/${stats.measured} pass R̂ ≤ 1.01 · 0 div${stats.measured < n ? " (" + (n - stats.measured) + " unmeasured)" : ""}`
+    : "Convergence unmeasured";
+}
+function overviewRow(group, index) {
+  const { suite, lane, split, track, targets, stats } = group;
+  const { met, marks, metric, score, total, ok, flagged } = stats;
+  const title = [
+    "Diagnostic Spine", split === "bnn" ? "Applied BNN" : "Applied classical", "Accelerator Scaling",
+    track === "sbi" ? "Simulator-only" : "Amortized & oracle", track === "blind" ? "Blind discovery" : "Declared structural",
+  ][suite];
+  const k = targets[0].k;
+  const context = suite === 4 ? [track === "blind" ? "PFN Auto" : "PFN v2", k && "K = " + k].filter(Boolean).join(" · ")
+    : suite === 3 ? [lanesFor(3).length > 1 && lane, frontierRange(targets)].filter(Boolean).join(" · ") : laneName(lane);
+  const criterion = suite === 4 ? "Below TabPFN v2" : suite === 3 ? "Best energy" : suite === 2 ? "≥ BlackJAX" : "≥ iid@250";
+  const strip = marks.map((mark, i) => {
+    const hint = { met: criterion, other: "Other result", failed: "Failed", missing: "Unavailable" }[mark];
+    return `<i class="${mark}" title="${esc(label(targets[i]))} · ${hint}"></i>`;
+  }).join("");
+  const n = targets.length;
+  const gate = suite < 2 && stats.measured ? gateSummary(stats, n) : "";
+  const intervals = targets.filter((r) => r.paired?.low != null);
+  const supported = intervals.filter((r) => r.paired.outcome === "win").length;
+  const paired = intervals.length ? `${supported}/${intervals.length} paired 95% intervals lie below zero.` : "";
+  const medianName = (suite === 3 ? sbiMetrics : suite === 4 ? pfnMetrics : metrics)[metric];
+  const result = marks.every((m) => m === "missing") ? "–" : met + "/" + n;
+  const done = total ? ok + "/" + total : "–";
+  return `<button class="report-row" data-group="${index}">
+    <span class="subject">${title}<small>${esc(context)}</small></span>
+    <span class="marks" aria-hidden="true">${strip}</span>
+    <span class="outcome"><b>${result}</b> ${criterion}</span>
+    <span class="value"><span class="sr-only">Median ${medianName} </span>${fmt(score, metric)}</span>
+    <span class="finished"><span class="sr-only">Completed </span>${done}</span>
+    <span class="issues${flagged ? " alert" : ""}"><span class="sr-only">Flagged </span>${flagged}</span>
+    ${gate || paired ? `<span class="gate">${gate || paired}</span>` : ""}
+  </button>`;
+}
+function overview() {
+  const groups = EvalResults.reportGroups(rows).map((g, index) => ({ ...g, index, stats: EvalResults.reportStats(g) }));
+  const description = {
+    cascade: "Posterior inference",
+    prism: "Simulation-based inference",
+    pfn: "Joint posterior prediction",
+  };
+  const measure = { cascade: "Bias-ESS ↑", prism: "Energy skill ↑", pfn: "Energy score ↓" };
+  const bands = Object.entries(description).map(([id, subtitle]) => {
+    const part = groups.filter((g) => pillar(g.suite) === id);
+    if (!part.length) return "";
+    const sum = (key) => part.reduce((n, g) => n + g.stats[key], 0);
+    const notes = [
+      sum("failed") + " run failures", sum("timeouts") + " timeouts", sum("skipped") && sum("skipped") + " skipped",
+    ].filter(Boolean);
+    const caption = {
+      cascade: sum("measured") ? "Convergence uses median R̂ and divergences per CPU target." : "Convergence unmeasured. The CPU runs lack paired R̂ and divergence counts.",
+      prism: "Best energy counts the lowest score among completed contenders, excluding the prior control.",
+      pfn: "The criterion counts families with lower mean energy than native TabPFN v2. A negative difference favors PFN.",
+    }[id];
+    return `<section class="band">
+      <div class="intro">
+        <h2><button data-open="${id}">${destinations[id]}<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3l6 6-6 6"/></svg></button></h2>
+        <p>${subtitle}</p>
+        <p class="execution">${notes.join(" · ")}</p>
+      </div>
+      <div class="report-grid">
+        <div class="report-head">
+          <span>Evaluation</span><span class="mark-head">Targets</span><span>Criterion met</span>
+          <span>Median ${measure[id]}</span><span>${id === "cascade" ? "Runs ok" : "Completed"}</span><span>Flagged</span>
+        </div>
+        ${part.map((g) => overviewRow(g, g.index)).join("")}
+        <p class="caption">${caption}</p>
+      </div>
+    </section>`;
+  }).join("");
+  return provenance(current.data) + `<div class="report-key">
+    <span><i class="met"></i>Met criterion</span><span><i class="other"></i>Other result</span>
+    <span><i class="failed"></i>Flagged target</span>
+    ${groups.some((g) => g.stats.marks.includes("missing")) ? '<span><i class="missing"></i>Unavailable</span>' : ""}
+  </div>` + bands + `<p class="caption report-note">Each mark represents one target. CPU runs can finish and still fail the referee. Flagged targets count as zero in the CPU Bias-ESS median. GPU comparisons use BlackJAX NUTS on the same target.</p>`;
+}
+
+function metricChoices() {
+  if (s.suite === 4) return pfnMetrics;
+  if (s.suite === 3) return sbiMetrics;
+  if (s.suite === 2) return gpu;
+  return predictive() ? pred : metrics;
+}
+function hasCost(rs) {
+  return rs.some((r) => Object.values(r.methods).some((m) => m.total_wall_k1000_s != null));
+}
+function toolbar(rs) {
+  const suiteRows = rows.filter((r) => r.suite === s.suite && r.lane === s.lane);
+  const choices = metricChoices();
   const options = Object.entries(choices)
-    .map(([k, v]) => `<option value="${k}" ${k === s.metric ? "selected" : ""}>${v}</option>`)
+    .filter(([k]) => k !== "total_wall_k1000_s" || hasCost(rs))
+    .map(([k, v]) => `<option value="${k}" ${k === s.metric ? "selected" : ""}>${metricLabel(k, v)}</option>`)
     .join("");
-  const applied = rows.filter((r) => r.suite === 1),
-    n = applied.filter((r) => r.split === "bnn").length;
-  const sbiRows = rows.filter((r) => r.suite === 3 && r.lane === curSbiLane),
-    nSbi = sbiRows.filter((r) => r.track === "sbi").length,
-    nAmort = sbiRows.filter((r) => r.track === "amortized").length;
-  const pfnRows = rows.filter((r) => r.suite === 4),
-    nDecl = pfnRows.filter((r) => r.track !== "blind").length,
-    nBlind = pfnRows.filter((r) => r.track === "blind").length;
-  const views =
-    s.suite === 1 && n
-      ? `<div class="views"><div class="lanes" role="group" aria-label="Applied benchmark">
-    ${button("view", "posterior", "Posterior (" + applied.length + ")", !predictive())}
-    ${button("view", "predictive", "Held-out BNN predictions (" + n + ")", predictive())}</div>
-    <span class="caption">${predictive() ? "Higher ELPD and accuracy are better. Lower loss and ECE are better." : "Classical models and Bayesian neural networks"}</span></div>`
-      : s.suite === 3 && nSbi && nAmort
-        ? `<div class="views"><div class="lanes" role="group" aria-label="SBI track">
-    ${button("sbi", "sbi", "Simulator-only SBI (" + nSbi + ")", s.sbiView !== "amortized")}
-    ${button("sbi", "amortized", "Amortized + oracle (" + nAmort + ")", s.sbiView === "amortized")}</div>
-    <span class="caption">Lower energy score, C2ST and latency are better. Higher skill and log q are better.</span></div>`
-        : s.suite === 4 && nDecl && nBlind
-          ? `<div class="views"><div class="lanes" role="group" aria-label="PFN track">
-    ${button("pfn", "declared", "Declared structure (" + nDecl + ")", s.pfnView !== "blind")}
-    ${button("pfn", "blind", "Blind discovery (" + nBlind + ")", s.pfnView === "blind")}</div>
-    <span class="caption">Lower energy, joint NLL, CRPS and latency are better. 90% coverage targets 0.900.</span></div>`
-          : "";
-  return `<div class="toolbar"><div class="suites" role="group" aria-label="Evaluation suite">${tabs}</div>
-    <div class="controls">${hardware}<label><span>Measure &nbsp;</span><select id="metric" aria-label="Matrix measure">${options}</select></label></div></div>${views}`;
+  const lanes = lanesFor(s.suite);
+  const hardware = lanes.length > 1
+    ? `<div class="lanes" role="group" aria-label="Hardware lane">${lanes.map((l) => button("lane", l, esc(laneName(l)), s.lane === l)).join("")}</div>`
+    : `<span class="lane">${esc(laneName(s.lane))}</span>`;
+  const tabs = [];
+  if (s.page === "cascade") {
+    suites.slice(0, 3).forEach((title, i) => {
+      if (lanesFor(i).length) tabs.push(button("suite", i, title, s.suite === i));
+    });
+  } else {
+    const tracks = s.suite === 3
+      ? { sbi: "Simulator-only", amortized: "Amortized & Oracle-Polished" }
+      : { declared: "Declared Structural", blind: "Blind Discovery" };
+    for (const [track, title] of Object.entries(tracks)) {
+      const n = suiteRows.filter((r) => r.track === track).length;
+      if (n) tabs.push(button(s.suite === 3 ? "sbi" : "pfn", track, title + "<small>" + n + "</small>", rs[0].track === track));
+    }
+  }
+  const bnn = suiteRows.filter((r) => r.split === "bnn").length;
+  const views = s.suite === 1 && bnn
+    ? `<div class="lanes" role="group" aria-label="Applied benchmark">
+      ${button("view", "posterior", "All posteriors (" + suiteRows.length + ")", !predictive())}
+      ${button("view", "predictive", "Held-out BNN predictions (" + bnn + ")", predictive())}</div>` : "";
+  let note = "";
+  if (s.suite < 2) {
+    const budget = current.data.provenance?.budget?.[s.lane] ?? current.data.budget;
+    const stats = EvalResults.reportStats({ suite: s.suite, targets: rs });
+    note = `${budget ? budgetLine(budget) : ""} <span>${gateSummary(stats, rs.length)}</span>`;
+  } else if (s.suite === 3) {
+    const cuts = [...new Set(rs.map(group))].map((name) =>
+      `<span class="split-tag">${esc(name)} ${rs.filter((r) => group(r) === name).length}</span>`).join("");
+    note = `${cuts}<strong>${frontierRange(rs)}</strong> ${s.sbiView === "amortized" ? "A + marks oracle polishing. Prism raw uses the simulation bank alone." : "All contenders use the same frozen simulation bank."}`;
+  } else if (s.suite === 4) {
+    note = `${rs[0].k ? "<strong>Paired K = " + rs[0].k + "</strong>" : ""}
+      ${s.pfnView === "blind" ? "Each method receives the same raw tables without structural tags." : "Joint prediction with declared family structure and native TabPFN v2."}`;
+  }
+  return `<div class="toolbar">
+    <div class="suites" role="group" aria-label="Evaluation suite">${tabs.join("")}</div>
+    <div class="controls">${hardware}<label><span>Measure &nbsp;</span><select id="metric" aria-label="Matrix measure">${options}</select></label></div>
+    </div>${views || note ? `<div class="views">${views}<div class="protocol caption">${note}</div></div>` : ""}`;
 }
 
 // Increase precision only when rounding would conceal a lead.
@@ -407,11 +565,12 @@ function matrixRow(r, first, count, ids) {
     <td class="dim">${esc(r.dim ?? "–")}</td>${sbiMode ? bestCell(r, best, format) : ""}${cells}</tr>`;
 }
 function quarantine(cols) {
-  const e = current.data.provenance?.excluded?.find((item) => item.suite === "cpu-8/holdout")?.evidence;
-  if (s.suite !== 0 || s.lane !== "cpu-8" || !e) return "";
+  const e = current.data.provenance?.excluded?.find((item) => item.suite === s.lane + "/holdout")?.evidence;
+  if (s.suite !== 0 || !Number.isFinite(e?.max_drift) || !Number.isFinite(e?.drift_limit)) return "";
+  const alternative = rows.find((r) => r.suite === 0 && r.lane !== s.lane && r.split === "holdout");
   return `<tbody><tr class="quarantine"><th scope="row" class="group"><span>Sealed</span></th><td colspan="${cols + 2}"><div>
     <span><b>Holdout quarantined.</b> Clock drift reached ${(100 * e.max_drift).toFixed(2)}%, above the ${100 * e.drift_limit}% limit. We excluded all ${esc(e.n_cells)} runs.</span>
-    <button id="sealed">View cpu-1 holdout</button></div></td></tr></tbody>`;
+    ${alternative ? `<button data-sealed="${esc(alternative.lane)}">View ${esc(alternative.lane)} holdout</button>` : ""}</div></td></tr></tbody>`;
 }
 function matrix(rs, ids) {
   const k = s.metric,
@@ -443,7 +602,7 @@ function matrix(rs, ids) {
     ["elpd", "heldout_log_q", "es_skill"].includes(k) ? "−∞" : lower.includes(k) ? "∞" : "0";
   const criterion =
     k === "wall_s"
-      ? "Fastest with both seeds at ≥iid@62"
+      ? "Fastest with every seed at ≥iid@62"
       : k === "coverage_90"
         ? "Closest to nominal 0.900 among completed engines"
         : (lower.includes(k) ? "Lowest" : "Highest") + " among passing engines";
@@ -471,7 +630,7 @@ function matrix(rs, ids) {
       : "Failures and abstentions count as " + penalty + " in medians.";
   return `<div class="scroll"><table class="matrix ${sbiMode ? "sbi" : k === "iid" ? "rungView" : ""}" aria-label="${suites[s.suite]} by target and engine">
     <colgroup><col><col><col>${sbiMode ? '<col class="best-col">' : ""}<col span="${ids.length}"></colgroup>
-    <thead><tr><th>Split</th><th>Target</th><th><i>${pfnMode ? "m" : "d"}</i></th>${sbiMode ? '<th scope="col">Best</th>' : ""}${head}</tr></thead>${body}${quarantine(ids.length)}
+    <thead><tr><th>Split</th><th>Target <span class="matrix-unit">${metricLabel(k, metricChoices()[k])}</span></th><th><i>${pfnMode ? "m" : "d"}</i></th>${sbiMode ? '<th scope="col">Best</th>' : ""}${head}</tr></thead>${body}${quarantine(ids.length)}
     <tfoot><tr><th scope="row" colspan="${span}">${k === "iid" ? "Median n (weaker seed)" : "Median · " + measured + " targets"}</th>
       ${stats.map((a) => "<td>" + fmt(a.median, k) + "</td>").join("")}</tr>
     <tr class="counts"><th scope="row" colspan="${span}">${sbiMode ? "Completed" : pfnMode ? "Completed · † fail ‡ skip" : "≥iid@250 · † fail" + (s.suite === 1 ? " ‡ abstain" : "")}</th>
@@ -485,6 +644,23 @@ function matrix(rs, ids) {
     ${k === "iid" ? '<p class="caption">Equivalent i.i.d. size per seed. ×2 means both seeds passed at the same size. Fail means &lt; 15.</p>' : ""}`;
 }
 
+function orderedMethods(r, ids) {
+  const values = ids.map((id) => ({ id, m: r.methods[id] }));
+  if (!s.sort) return values;
+  const value = (m) => m?.pfn && m[s.sort + "_infinite"] ? Infinity : measure(m, s.sort);
+  return values.sort((a, b) => {
+    const x = value(a.m), y = value(b.m);
+    return x == null || y == null ? Number(x == null) - Number(y == null) : s.dir * (x - y);
+  });
+}
+function columnHeaders(columns) {
+  return Object.entries(columns).map(([key, title]) => {
+    const order = s.dir === 1 ? "ascending" : "descending";
+    const sorted = s.sort === key ? `aria-sort="${order}"` : "";
+    const text = key === "evals" ? title : metricLabel(key, title);
+    return `<th ${sorted}><button data-sort="${key}">${text}</button></th>`;
+  }).join("");
+}
 function inspect(r, ids) {
   const k = s.metric,
     axis = k === "iid" ? "bias_ess" : k,
@@ -498,23 +674,13 @@ function inspect(r, ids) {
         bias_ess_per_1k_evals: "Bias-ESS/1k",
         evals: "Evals",
       };
-  const data = ids.map((id) => ({ id, m: r.methods[id] }));
-  if (s.sort)
-    data.sort((a, b) => {
-      const x = measure(a.m, s.sort),
-        y = measure(b.m, s.sort);
-      return x == null || y == null ? Number(x == null) - Number(y == null) : s.dir * (x - y);
-    });
+  const diagnostics = Object.values(r.methods).some((m) => m.max_rhat != null || m.divs != null);
+  if (diagnostics) Object.assign(columns, { max_rhat: "R̂", divs: "Div" });
+  const data = orderedMethods(r, ids);
   const vs = data.map(({ m }) => measure(m, axis)).filter(Number.isFinite);
   const lo = Math.min(0, ...vs),
     hi = Math.max(0, ...vs);
-  const head = Object.entries(columns)
-    .map(([key, title]) => {
-      const sorted = s.sort === key;
-      return `<th ${sorted ? 'aria-sort="' + (s.dir === 1 ? "ascending" : "descending") + '"' : ""}>
-      <button data-sort="${key}">${title}${sorted ? (s.dir === 1 ? " ↑" : " ↓") : ""}</button></th>`;
-    })
-    .join("");
+  const head = columnHeaders(columns);
   const body = data
     .map(({ id, m }) => {
       const v = measure(m, axis);
@@ -543,7 +709,7 @@ function inspect(r, ids) {
         })
         .join("");
       return `<tr class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)}</th>
-      <td class="axis">${dot}</td>${scores}<td class="${certified(m) ? "" : "alert"}" title="Median n_rel ${esc(m?.median_n_rel ?? "unavailable")}">${iidLabel(m)}</td>
+      <td class="axis">${dot}</td>${scores}${diagnostics ? `<td class="${m?.gate === false ? "alert" : ""}">${m?.gate == null ? "–" : m.gate ? "Pass" : "Fail"}</td>` : ""}<td class="${certified(m) ? "" : "alert"}" title="Median n_rel ${esc(m?.median_n_rel ?? "unavailable")}">${iidLabel(m)}</td>
       <td>${esc(m?.worst_group ?? "–")}</td></tr>`;
     })
     .join("");
@@ -553,8 +719,8 @@ function inspect(r, ids) {
       <span class="meta">${esc(laneName(r.lane))} · ${esc(group(r))}</span></h2>
     ${route ? '<span class="caption">Cascade kernel &nbsp; <strong>' + esc(route) + "</strong></span>" : ""}</div>
     <div class="scroll"><table class="detail"><thead><tr><th class="left">Engine</th>
-    <th class="axis"><div class="scale"><span>${fmt(lo, axis)}</span><b>${columns[axis]}</b><span>${fmt(hi, axis)}</span></div></th>
-    ${head}<th>Equivalent i.i.d. size</th><th>Worst group</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
+    <th class="axis"><div class="scale"><span>${fmt(lo, axis)}</span><b>${metricLabel(axis, columns[axis])}</b><span>${fmt(hi, axis)}</span></div></th>
+    ${head}${diagnostics ? "<th>Gate</th>" : ""}<th>Equivalent i.i.d. size ↑</th><th>Worst group</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
 }
 
 function accelerator(rs) {
@@ -572,7 +738,7 @@ function accelerator(rs) {
   const engine = ({ id, m }) =>
     esc(engineName(id)) + "<small>" + esc(m.precision?.toUpperCase()) + "</small>";
   const compare = (key) =>
-    `<th class="${key === k ? "metric" : ""}"><button data-gpu="${key}">${gpu[key]}</button></th>`;
+    `<th class="${key === k ? "metric" : ""}"><button data-gpu="${key}">${metricLabel(key, gpu[key])}</button></th>`;
   const result = (m, key) => `<td class="${key === k ? "metric" : ""}">${number(m, key)}</td>`;
   const table = narrowGPU.matches
     ? `<table class="gpu transposed"><thead><tr><th rowspan="2" class="left">Measure</th>
@@ -601,11 +767,11 @@ function accelerator(rs) {
     .join("");
   const pct = (v) => (Number.isFinite(v) ? (100 * v).toFixed(1) + "%" : "–");
   return `<div class="scroll">${table}</table></div>
-    <div class="heading"><h2>${gpu[k]} by target</h2><span class="caption">Linear scale from 0 to ${fmt(top, k)} · ${lower.includes(k) ? "Lower" : "Higher"} is better</span></div>
+    <div class="heading"><h2>${metricLabel(k, gpu[k])} by target</h2><span class="caption">Linear scale from 0 to ${fmt(top, k)} · ${lower.includes(k) ? "Lower" : "Higher"} is better</span></div>
     <div class="paired">${bars}</div>
     <div class="heading"><h2>Moment tests</h2><span class="caption">Pass rates across time budgets</span></div>
     <div class="scroll"><table class="detail"><thead><tr><th class="left">Target</th><th class="left">Engine</th>
-    <th>Completed</th><th>S<sub>exp</sub> (τ ≤ 0.25)</th><th>S<sub>std</sub> (τ ≤ 0.10)</th></tr></thead>
+    <th>Completed ↑</th><th>S<sub>exp</sub> (τ ≤ 0.25) ↑</th><th>S<sub>std</sub> (τ ≤ 0.10) ↑</th></tr></thead>
     ${pairs
       .map(
         (p) =>
@@ -634,42 +800,35 @@ function protocol() {
     <p>The discrepancies measure whitened mean distance (T₁), rank-Gaussian copula error (T₂), maximum sliced W₁ over 64 directions (T₃), asinh-MMD² (T₄) and mode, radial or neck mass error (T₅).</p>
     <p>The test labels give the largest passing size. Precision means iid@1000, Standard iid@250, Intermediate iid@62 and Exploratory iid@15. Fail means &lt; 15 and sets <i>n</i><sub>rel</sub> to 0. ×2 means both seeds gave the same result. For shorter runs, the referee caps <i>n</i><sub>rel</sub> at the actual draw count. Hover over a cell to see the median across seeds.</p>
     <p>Bias-ESS takes the minimum across 64 hidden functionals. For each one, the referee divides its reference variance by the mean squared error estimated across seeds with two independent reference halves. The score cannot exceed 1,000. The worst group contains the limiting functional.</p>
-    <p>Both seeds must pass and the referee must mark the result reliable. The ≥iid@250 count requires both seeds to reach that size. The plot orders engines by this count, then by the count at ≥iid@15, then by median Bias-ESS across all targets.</p>
+    <p>Every seed must pass and the referee must mark the result reliable. The ≥iid@250 count requires every seed to reach that size. The plot orders engines by this count, then by the count at ≥iid@15, then by median Bias-ESS across all targets.</p>
     <p>Rates divide Bias-ESS by median wall time or by the median number of evaluations in thousands. Compilation time is separate. Bars span the observed row range from zero. Open circles mark flagged results.</p>
     <p>Each target contributes once. Failures, abstentions and missing scores count as zero for Bias-ESS, rates, equivalent size and accuracy, as −∞ for ELPD and as ∞ for wall time and prediction losses.</p>
     </details>`;
+}
+function backendTags(m) {
+  const values = [...new Set([m?.backend, m?.hardware_used].filter(Boolean))];
+  return values.map((value) => `<small class="backend">${esc(value)}</small>`).join("");
 }
 function sbiInspect(r, ids) {
   const k = s.metric,
     best = winners(r, k);
   const columns = {
-    energy_score: "Energy ↓",
-    es_skill: "Skill ↑",
-    heldout_log_q: "Log q ↑",
-    ref_c2st: "C2ST ↓",
+    energy_score: "Energy",
+    es_skill: "Skill",
+    heldout_log_q: "Log q",
+    ref_c2st: "C2ST",
     coverage_90: "90% cov",
     sbc_ks_stat: "SBC KS",
     train_s: "Train s",
     infer_ms: "ms/obs",
+    ...(k === "total_wall_k1000_s" || !r.unavailable.includes("total_wall_k1000_s") ? { total_wall_k1000_s: "1k obs (s)" } : {}),
   };
-  const data = ids.map((id) => ({ id, m: r.methods[id] }));
-  if (s.sort)
-    data.sort((a, b) => {
-      const x = measure(a.m, s.sort),
-        y = measure(b.m, s.sort);
-      return x == null || y == null ? Number(x == null) - Number(y == null) : s.dir * (x - y);
-    });
+  const data = orderedMethods(r, ids);
   const vs = data.map(({ m }) => measure(m, k)).filter(Number.isFinite);
   const format = scoreFormat(r, k, best, vs);
   const lo = Math.min(...(vs.length ? vs : [0])),
     hi = Math.max(...(vs.length ? vs : [1]));
-  const head = Object.entries(columns)
-    .map(([key, title]) => {
-      const sorted = s.sort === key;
-      return `<th ${sorted ? 'aria-sort="' + (s.dir === 1 ? "ascending" : "descending") + '"' : ""}>
-      <button data-sort="${key}">${title}${sorted ? (s.dir === 1 ? " ↑" : " ↓") : ""}</button></th>`;
-    })
-    .join("");
+  const head = columnHeaders(columns);
   const body = data
     .map(({ id, m }) => {
       const v = measure(m, k);
@@ -681,7 +840,7 @@ function sbiInspect(r, ids) {
         .map((key) => `<td class="${key === k ? (best.has(id) ? "val" : "active") : ""}">${number(m, key, key === k ? format : fmt)}</td>`)
         .join("");
       const stLabel = sbiStatus(m, k);
-      return `<tr data-engine="${esc(id)}" class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)}</th>
+      return `<tr data-engine="${esc(id)}" class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)} ${backendTags(m)}</th>
       <td class="axis">${dot}</td>${scores}<td class="${certified(m) ? "" : "alert"}">${stLabel}</td></tr>`;
     })
     .join("");
@@ -697,7 +856,7 @@ function sbiInspect(r, ids) {
       <span class="meta">${esc(r.lane)} · ${esc(group(r))}</span></h2>
     <span class="caption">${esc(schemaText)} · All ${ids.length} engines</span></div>
     <div class="scroll"><table class="detail"><thead><tr><th class="left">Engine</th>
-    <th class="axis"><div class="scale"><span>${fmt(lo, k)}</span><b>${columns[k]}</b><span>${fmt(hi, k)}</span></div></th>
+    <th class="axis"><div class="scale"><span>${fmt(lo, k)}</span><b>${metricLabel(k, columns[k])}</b><span>${fmt(hi, k)}</span></div></th>
     ${head}<th>Status</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
 }
 function sbiProtocol({ protocol: p, track }) {
@@ -725,9 +884,21 @@ function sbiProtocol({ protocol: p, track }) {
     ${bank.length ? `<p>${bank.join(" · ")}</p>` : ""}
     ${settings.length ? `<p>${settings.join(" · ")}</p>` : ""}
     <p>Each estimator uses the same frozen simulation bank for a given task. Simulator-only SBI exposes the bank, parameter support bounds and observation schema.</p>
+    <p>Training time is in seconds. Inference time is in milliseconds per observation. Where reported, the 1,000-observation cost combines training and inference at that workload.</p>
     <p>Energy skill is 1 − ES / ES<sub>prior</sub>. The prior-only control supplies the baseline and is excluded from Best. Held-out log <i>q</i> scores the density at the true parameters when available. Reference C2ST compares posterior draws to reference draws (0.500 is indistinguishable).</p>
     <p>Ridge Gaussian fits a conditional Gaussian by polynomial ridge regression.${track === "amortized" ? " The + suffix marks estimators polished with a joint log-density oracle. Prism raw uses no oracle." : ""}</p>
     </details>`;
+}
+function summaryPlot(rs, ids) {
+  const interactive = s.suite >= 3;
+  const logScale = !interactive || s.metric === "energy_score" || s.metric === "infer_ms";
+  const title = metricLabel(s.metric, metricChoices()[s.metric]);
+  const hint = interactive ? " Select an engine to show its column." : "";
+  return `<div class="summary">
+    <div class="plot-title"><span>${title} · ${rs.length} targets · ${ids.length} engines</span>
+      <span class="legend">${logScale ? "Log scale" : "Linear scale"} &nbsp; │ Target &nbsp; ━ Interquartile range &nbsp; ◆ Median</span>
+      <button id="summary" aria-expanded="${s.summary}" aria-controls="spine-svg">${s.summary ? "Hide" : "Show"} summary plot</button></div>
+    <svg id="spine-svg" role="${interactive ? "group" : "img"}" aria-label="${title} across ${suites[s.suite]} targets.${hint}" ${s.summary ? "" : "hidden"}></svg></div>`;
 }
 function sbi(rs) {
   const all = engines(rs);
@@ -746,46 +917,27 @@ function sbi(rs) {
   </nav>`;
   const r = rs.find((row) => row.target === s.target) ?? rs[0];
   s.target = r.target;
-  const logScale = s.metric === "energy_score" || s.metric === "infer_ms";
-  const summary = `<div class="summary">
-    <div class="plot-title"><span>${sbiMetrics[s.metric]} · ${rs.length} targets · ${ids.length} engines</span>
-      <span class="legend">${logScale ? "Log scale" : "Linear scale"} &nbsp; │ Target &nbsp; ━ Interquartile range &nbsp; ◆ Median</span>
-      <button id="summary" aria-expanded="${s.summary}" aria-controls="spine-svg">${s.summary ? "Hide" : "Show"} summary plot</button></div>
-    <svg id="spine-svg" role="group" aria-label="Distribution across SBI targets. Select an engine to show its column." ${s.summary ? "" : "hidden"}></svg></div>`;
+  const summary = summaryPlot(rs, ids);
   return summary + pager + matrix(rs, shown) + sbiInspect(r, ids) + sbiProtocol(r);
 }
 function pfnInspect(r, ids) {
   const k = s.metric,
     best = winners(r, k);
   const columns = {
-    energy_score: "Energy ↓",
-    joint_nll: "Joint NLL ↓",
-    marginal_crps: "Marg CRPS ↓",
-    marginal_nll: "Marg NLL ↓",
-    ...(r.has_decision ? { decision_crps: "Decision CRPS ↓" } : {}),
-    ...(r.grade === "A" ? { excess_nll: "Excess NLL ↓" } : {}),
+    energy_score: "Energy",
+    joint_nll: "Joint NLL",
+    marginal_crps: "Marg CRPS",
+    marginal_nll: "Marg NLL",
+    ...(r.has_decision ? { decision_crps: "Decision CRPS" } : {}),
+    ...(r.grade === "A" ? { excess_nll: "Excess NLL" } : {}),
     coverage_90: "90% cov",
     infer_ms: "ms/task",
   };
-  const data = ids.map((id) => ({ id, m: r.methods[id] }));
-  const pfnInf = (m, key) =>
-    Boolean(m?.pfn && ((key === "joint_nll" && m.joint_nll_infinite) || (key === "excess_nll" && m.excess_nll_infinite)));
-  if (s.sort)
-    data.sort((a, b) => {
-      const x = pfnInf(a.m, s.sort) ? Infinity : measure(a.m, s.sort),
-        y = pfnInf(b.m, s.sort) ? Infinity : measure(b.m, s.sort);
-      return x == null || y == null ? Number(x == null) - Number(y == null) : s.dir * (x - y);
-    });
+  const data = orderedMethods(r, ids);
   const vs = data.map(({ m }) => measure(m, k)).filter(Number.isFinite);
   const lo = Math.min(...(vs.length ? vs : [0])),
     hi = Math.max(...(vs.length ? vs : [1]));
-  const head = Object.entries(columns)
-    .map(([key, title]) => {
-      const sorted = s.sort === key;
-      return `<th ${sorted ? 'aria-sort="' + (s.dir === 1 ? "ascending" : "descending") + '"' : ""}>
-      <button data-sort="${key}">${title}${sorted ? (s.dir === 1 ? " ↑" : " ↓") : ""}</button></th>`;
-    })
-    .join("");
+  const head = columnHeaders(columns);
   const body = data
     .map(({ id, m }) => {
       const v = measure(m, k);
@@ -824,30 +976,24 @@ function pfnInspect(r, ids) {
       <span class="meta">${esc(r.lane)} · ${esc(group(r))}</span></h2>
     <span class="caption">${esc(metaText)}</span></div>
     <div class="scroll"><table class="detail"><thead><tr><th class="left">Engine</th>
-    <th class="axis"><div class="scale"><span>${fmt(lo, k)}</span><b>${columns[k] ?? pfnMetrics[k]}</b><span>${fmt(hi, k)}</span></div></th>
+    <th class="axis"><div class="scale"><span>${fmt(lo, k)}</span><b>${metricLabel(k, columns[k] ?? pfnMetrics[k])}</b><span>${fmt(hi, k)}</span></div></th>
     ${head}<th>Provenance</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
 }
 function pfnProtocol() {
-  const draws = current?.data?.pfn_ppd?.provenance?.draws ?? 256;
-  return `<p class="caption method">Paired joint posterior predictive evaluation across 10 declared structural families (<i>K</i> = 10 paired tasks) and 4 raw-tabular blind discovery stress families (<i>K</i> = 15 paired tasks).</p>
-    <details><summary>Epistemic PFN, joint predictive laws and external baselines</summary>
+  const draws = current.data.pfn_ppd?.provenance?.draws ?? current.data.draws;
+  return `<details><summary>Epistemic PFN, joint predictive laws and external baselines</summary>
     <p>Standard tabular foundation models predict marginal response distributions independently for each query row, discarding shared epistemic parameter uncertainty across a test block. <code>NumenomicsPFN</code> (<code>numenomics-sbi</code>) conditions analytically and via Laplace/importance quadrature on visible context observations, emitting both a continuous elliptical-mixture process (with an 80/20 protected learned residual) and an anchored 2<sup>24</sup>-ticket dyadic De Finetti law (<code>NumenomicsPFNDyadic</code>).</p>
-    <p>On the 10 <b>Declared structure</b> families, structural priors, likelihood families and media lag designs are visible to Bayesian and HMC solvers while external tabular foundation models (<code>TabPFN v2</code>, <code>TabPFN Balanced</code>, <code>EpICL</code>, <code>NGBoost</code>) condition on the visible feature matrix or media lag histories under supplied pretrained checkpoints. Four families include counterfactual policy linear contrasts (cumulative interrupted-series lift, simplex-donor synthetic control and adstock-Hill media ROAS).</p>
-    <p>On the 4 <b>Blind discovery</b> families, group identifiers, timestamps and structural tags are stripped so every contender receives identical scrambled raw tables. <code>NumenomicsPFNAuto</code> performs context-only Bayesian model averaging across conjugate ridge, stationary and polynomial-interaction Gaussian processes, lattice-clock AR(1) regression kernels and heteroscedastic Student-<i>t</i><sub>3</sub> scale banks.</p>
-    <p>Energy score (computed with unbiased U-statistics on ${esc(draws)} joint predictive draws) and joint negative log-likelihood per query response are strictly proper joint predictive scores; marginal CRPS and 90% central interval coverage evaluate one-dimensional marginals. Compact rank transport (<code>TabPFN Balanced</code>) preserves all 5,000 native TabPFN marginals exactly while coupling shared quantile strata; when coupling strength reaches 1, incompatible strata assign zero joint density (shown as ∞).</p>
+    <p>On <b>Declared structural</b> families, structural priors, likelihood families and media lag designs are visible to Bayesian and HMC solvers while external tabular foundation models (<code>TabPFN v2</code>, <code>TabPFN Balanced</code>, <code>EpICL</code>, <code>NGBoost</code>) condition on the visible feature matrix or media lag histories under supplied pretrained checkpoints. Four families include counterfactual policy linear contrasts (cumulative interrupted-series lift, simplex-donor synthetic control and adstock-Hill media ROAS).</p>
+    <p>On <b>Blind discovery</b> families, group identifiers, timestamps and structural tags are stripped so every contender receives identical scrambled raw tables. <code>NumenomicsPFNAuto</code> performs context-only Bayesian model averaging across conjugate ridge, stationary and polynomial-interaction Gaussian processes, lattice-clock AR(1) regression kernels and heteroscedastic Student-<i>t</i><sub>3</sub> scale banks.</p>
+    <p>Energy score${draws ? " (from " + esc(draws) + " joint predictive draws)" : ""} and joint negative log-likelihood per query response evaluate joint predictions. Marginal CRPS and 90% central interval coverage evaluate one-dimensional marginals. Compact rank transport (<code>TabPFN Balanced</code>) preserves all 5,000 native TabPFN marginals exactly while coupling shared quantile strata; when coupling strength reaches 1, incompatible strata assign zero joint density (shown as ∞).</p>
     </details>`;
 }
 function pfn(rs) {
   const ids = engines(rs);
   const r = rs.find((row) => row.target === s.target) ?? rs[0];
   s.target = r.target;
-  const logScale = s.metric === "energy_score" || s.metric === "infer_ms";
-  const summary = `<div class="summary">
-    <div class="plot-title"><span>${pfnMetrics[s.metric]} · ${rs.length} targets · ${ids.length} engines</span>
-      <span class="legend">${logScale ? "Log scale" : "Linear scale"} &nbsp; │ Target &nbsp; ━ Interquartile range &nbsp; ◆ Median</span>
-      <button id="summary" aria-expanded="${s.summary}" aria-controls="spine-svg">${s.summary ? "Hide" : "Show"} summary plot</button></div>
-    <svg id="spine-svg" role="img" aria-label="Distribution across PFN targets by engine" ${s.summary ? "" : "hidden"}></svg></div>`;
-  return summary + matrix(rs, ids) + pfnInspect(r, ids) + pfnProtocol();
+  const summary = summaryPlot(rs, ids);
+  return charts.forest(rs, r.target) + summary + matrix(rs, ids) + pfnInspect(r, ids) + pfnProtocol();
 }
 function cpu(rs) {
   const ids = engines(rs);
@@ -855,13 +1001,7 @@ function cpu(rs) {
     s.metric === byEval ? ids.filter((id) => rs.some((r) => measure(r.methods[id], byEval) != null)) : ids;
   const r = rs.find((r) => r.target === s.target) ?? rs[0];
   s.target = r.target;
-  const summary = predictive()
-    ? ""
-    : `<div class="summary">
-    <div class="plot-title"><span>${metrics[s.metric]} · ${rs.length} targets</span>
-      <span class="legend">Log scale &nbsp; │ Target &nbsp; ━ Interquartile range &nbsp; ◆ Median</span>
-      <button id="summary" aria-expanded="${s.summary}" aria-controls="spine-svg">${s.summary ? "Hide" : "Show"} summary plot</button></div>
-    <svg id="spine-svg" role="img" aria-label="Distribution across targets by engine, log scale" ${s.summary ? "" : "hidden"}></svg></div>`;
+  const summary = predictive() ? "" : summaryPlot(rs, ids);
   const bnn = predictive()
     ? `<div class="heading"><h2>ELPD vs calibration error <i>· ${esc(label(r))}</i></h2>
     <span class="caption">Higher ELPD to the right · Lower ECE at the top</span></div>
@@ -875,27 +1015,34 @@ function cpu(rs) {
     protocol()
   );
 }
-const back = '<div class="heading"><button id="return"><u>Return to Cascade v0.5</u></button></div>';
+function selectSuite(suite, lane) {
+  const choices = lanesFor(suite);
+  s = {
+    ...state(), page: pillar(suite), suite,
+    lane: choices.includes(lane) ? lane : choices[0],
+    metric: suite >= 3 ? "energy_score" : "bias_ess",
+  };
+}
 function render() {
-  const sbiLanes = [...new Set(rows.filter((r) => r.suite === 3).map((r) => r.lane))];
-  const curSbiLane = sbiLanes.includes(s.sbiLane) ? s.sbiLane : sbiLanes[0];
-  let rs = rows.filter((r) => r.suite === s.suite);
-  if (s.suite === 0) rs = rs.filter((r) => r.lane === s.lane);
-  if (predictive()) rs = rs.filter((r) => r.split === "bnn");
-  if (s.suite === 3) {
-    rs = rs.filter((r) => r.lane === curSbiLane);
-    if (!rs.some((r) => r.track === s.sbiView)) s.sbiView = rs[0].track;
-    rs = rs.filter((r) => r.track === s.sbiView);
-  } else if (s.suite === 4) {
-    const matchPfn = (r) => (s.pfnView === "blind" ? r.track === "blind" : r.track !== "blind");
-    if (rs.some(matchPfn)) rs = rs.filter(matchPfn);
+  const nav = current.data.source_format === "apin_sota_bakeoff" ? navigation() : "";
+  if (s.page === "overview") {
+    $("main").innerHTML = nav + overview();
+    return;
   }
-  const open = document.querySelector("details")?.open;
-  $("main").innerHTML =
-    toolbar() +
-    (s.suite === 4 ? pfn(rs) : s.suite === 3 ? sbi(rs) : s.suite === 2 ? accelerator(rs) : cpu(rs)) +
-    (current.file ? back : "");
-  if (open) document.querySelector("details").open = true;
+  let rs = rows.filter((r) => r.suite === s.suite && r.lane === s.lane);
+  if (s.suite >= 3) {
+    const view = s.suite === 3 ? "sbiView" : "pfnView";
+    if (!rs.some((r) => r.track === s[view])) s[view] = rs[0].track;
+    rs = rs.filter((r) => r.track === s[view]);
+    if (s.metric === "total_wall_k1000_s" && !hasCost(rs)) s.metric = "energy_score";
+  } else if (predictive()) {
+    if (rs.some((r) => r.split === "bnn")) rs = rs.filter((r) => r.split === "bnn");
+    else s.metric = "bias_ess";
+  }
+  const open = $("main").querySelector("details")?.open;
+  $("main").innerHTML = nav + toolbar(rs) +
+    (s.suite === 4 ? pfn(rs) : s.suite === 3 ? sbi(rs) : s.suite === 2 ? accelerator(rs) : cpu(rs));
+  if (open && $("main").querySelector("details")) $("main").querySelector("details").open = true;
   if (predictive())
     charts.scatter(
       $("bnn-svg"),
@@ -922,44 +1069,36 @@ $("main").onclick = (ev) => {
   const b = ev.target.closest("button, .plot-row[role=button]");
   if (!b || b.getAttribute("aria-disabled") === "true") return;
   const d = b.dataset;
-  if (b.id === "return") return loadRelease(manifest.default_rev);
-  if ("suite" in d) {
-    const nextSuite = +d.suite;
-    if (nextSuite === s.suite) return;
-    const cpuLane = rows.some((r) => r.suite === 0 && r.lane === s.lane) ? s.lane : "cpu-1";
-    s = {
-      ...state(),
-      suite: nextSuite,
-      lane: cpuLane,
-      metric: nextSuite === 3 || nextSuite === 4 ? "energy_score" : "bias_ess",
-      sbiView: "sbi",
-      pfnView: "declared",
-      summary: s.summary,
-    };
-  } else if (d.sbi) {
+  const page = d.destination ?? d.open;
+  if (page) {
+    if (s.page === page) return;
+    if (page === "overview") s = state();
+    else selectSuite(Math.min(...rows.filter((r) => pillar(r.suite) === page).map((r) => r.suite)));
+  } else if ("group" in d) {
+    const g = EvalResults.reportGroups(rows)[Number(d.group)];
+    selectSuite(g.suite, g.lane);
+    s.target = g.targets[0].target;
+    if (g.suite === 3) s.sbiView = g.track;
+    if (g.suite === 4) s.pfnView = g.track;
+  } else if ("suite" in d) {
+    if (+d.suite === s.suite) return;
+    selectSuite(+d.suite, s.lane);
+  } else if (d.sbi || d.pfn) {
     if (b.getAttribute("aria-pressed") === "true") return;
-    s.sbiView = d.sbi;
+    if (d.sbi) s.sbiView = d.sbi;
+    else s.pfnView = d.pfn;
     s.offset = 0;
     s.engine = null;
-    s.target = null;
-    s.sort = null;
-  } else if (d.pfn) {
-    if (b.getAttribute("aria-pressed") === "true") return;
-    s.pfnView = d.pfn;
     s.target = null;
     s.sort = null;
   } else if (d.page) {
     s.offset += d.page === "next" ? pageSize() : -pageSize();
     s.engine = null;
-  } else if (d.lane) {
-    if (s.suite === 3) {
-      s.sbiLane = d.lane;
-      s.offset = 0;
-      s.engine = null;
-    } else s.lane = d.lane;
-  } else if (b.id === "sealed") {
-    s.lane = "cpu-1";
-    s.target = rows.find((r) => r.lane === s.lane && r.split === "holdout").target;
+  } else if (d.lane || d.sealed) {
+    s.lane = d.lane || d.sealed;
+    s.offset = 0;
+    s.engine = null;
+    s.target = d.sealed ? rows.find((r) => r.lane === s.lane && r.split === "holdout").target : null;
   } else if (d.view) {
     if (b.getAttribute("aria-pressed") === "true") return;
     if (d.view === "predictive") {
@@ -981,21 +1120,28 @@ $("main").onclick = (ev) => {
   else return;
   const left = Array.from(document.querySelectorAll(".scroll"), (x) => x.scrollLeft);
   render();
+  if (page || "group" in d) {
+    const tab = document.querySelector(".sections [aria-pressed=true]");
+    tab?.focus({ preventScroll: true });
+    if (tab && tab.getBoundingClientRect().top < 0) tab.scrollIntoView({ block: "start" });
+    return;
+  }
   if (!("suite" in d))
     document.querySelectorAll(".scroll").forEach((el, i) => (el.scrollLeft = left[i] || 0));
-  if (s.suite === 3 && d.engine) {
+  if (d.engine && (s.suite === 3 || b.matches(".plot-row"))) {
     document.querySelector(".matrix .focused .cell")?.focus();
     return;
   }
   const selector =
-    b.id === "sealed"
+    d.sealed
       ? ".chosen .target button"
       : b.id
         ? "#" + b.id
         : Object.entries(d)
             .map(([k, v]) => "[data-" + k + '="' + CSS.escape(v) + '"]')
             .join("");
-  document.querySelector(selector)?.focus({ preventScroll: true });
+  const scope = b.closest(".matrix") && !d.sealed ? ".matrix " : "";
+  document.querySelector(scope + selector)?.focus({ preventScroll: true });
 };
 function resizeViewer() {
   const active = document.activeElement;
@@ -1005,7 +1151,7 @@ function resizeViewer() {
   else if (active.id) $(active.id)?.focus({ preventScroll: true });
 }
 compactSbi.onchange = () => {
-  if (s.suite === 3) resizeViewer();
+  if (rows.length && s.suite === 3) resizeViewer();
 };
 narrowGPU.onchange = () => {
   if (rows.length && s.suite === 2) render();
@@ -1043,7 +1189,7 @@ function recordTable(data) {
     .join("");
   return `<div class="heading"><h2>Local apin results</h2><span>${esc(release.hardware)}</span></div>
     <div class="scroll"><table class="detail archived"><thead><tr><th class="left">Target</th><th class="left">Engine</th>
-    <th>Status</th><th>Score</th><th>Wall s</th><th>Evals</th><th>Min ESS</th><th>Max R̂</th><th>Divergences</th></tr></thead>
+    <th>Status</th><th>Score ↑</th><th>Wall s ↓</th><th>Evals</th><th>Min ESS ↑</th><th>Max R̂ ↓</th><th>Divergences ↓</th></tr></thead>
     <tbody>${body}</tbody></table></div>`;
 }
 async function fetchText(path) {
@@ -1051,70 +1197,47 @@ async function fetchText(path) {
   if (!response.ok) throw new Error("Could not load " + path + ".");
   return response.text();
 }
+const readPublished = (name) => fetchText("releases/" + name);
 async function loadRelease(rev, file) {
   const request = ++version;
   $("error").hidden = true;
   $("download").disabled = true;
+  const previous = { current, rows, s };
   try {
-    const text = await (file ? file.text() : fetchText("releases/" + rev + ".json"));
+    const text = await (file ? file.text() : readPublished(rev + ".json"));
     if (request !== version) return;
-    const data = JSON.parse(text),
-      archived = data.schema === 3 && !data.source_format && Array.isArray(data.summary);
-    if (!file) {
-      const companions = [];
-      if (data.prism_sbi_file && !data.prism_sbi) {
-        companions.push(fetchText("releases/" + data.prism_sbi_file).then((t) => (data.prism_sbi = JSON.parse(t))));
-      }
-      if (data.pfn_ppd_file && !data.pfn_ppd) {
-        companions.push(fetchText("releases/" + data.pfn_ppd_file).then((t) => (data.pfn_ppd = JSON.parse(t))));
-      }
-      if (companions.length) {
-        await Promise.all(companions);
-        if (request !== version) return;
-      }
-    }
+    const data = await EvalResults.readRelease(text, file ? undefined : readPublished);
+    if (request !== version) return;
+    const archived = data.schema === 3 && !data.source_format && Array.isArray(data.summary);
     const dataset = archived ? [] : benchmarkRows(data);
-    if (
-      dataset.some(
-        (r) =>
-          typeof r.target !== "string" ||
-          !Object.keys(r.methods).length ||
-          Object.values(r.methods).some((m) => !m || typeof m !== "object"),
-      )
-    )
+    if (dataset.some((r) =>
+      typeof r.target !== "string" || !Object.keys(r.methods).length ||
+      Object.values(r.methods).some((m) => !m || typeof m !== "object")))
       throw new Error("Missing target or method results.");
     const table = dataset.length ? "" : archived ? archiveTable(data) : recordTable(data);
     current = { rev, data, text, file };
     rows = dataset;
     s = state();
     if (rows.length) {
-      s.suite = rows[0].suite;
-      s.lane = rows[0].lane;
-      if (s.suite === 3) {
-        s.sbiLane = rows[0].lane;
-        s.metric = "energy_score";
-        s.sbiView = rows.some((r) => r.lane === s.sbiLane && r.track === "sbi") ? "sbi" : "amortized";
-      } else if (s.suite === 4) {
-        s.metric = "energy_score";
-        s.pfnView = rows.some((r) => r.track !== "blind") ? "declared" : "blind";
-      }
+      if (data.source_format !== "apin_sota_bakeoff") selectSuite(rows[0].suite);
       render();
-    } else $("main").innerHTML = table + back;
-    $("source").textContent = file
-      ? "Local file · " + file.name
-      : archived
-        ? "Cascade v0.3 · " + rev
-        : "Cascade v0.5 · apin Referee v2 · " + data.date;
+    } else $("main").innerHTML = table;
+    if (!file) publishedRev = rev;
+    $("local").hidden = !file;
+    $("filename").textContent = file?.name ?? "";
+    $("source").textContent = file ? "Local file · " + file.name
+      : [data.label, rev, data.date].filter(Boolean).join(" · ");
     $("release").querySelector('[value="local"]')?.remove();
     if (file) $("release").add(new Option(file.name, "local"));
     $("release").value = rev;
   } catch (error) {
     if (request !== version) return;
+    ({ current, rows, s } = previous);
     $("error").hidden = false;
     $("error").textContent = file
       ? error.message.includes("quarantined")
         ? "This run contains quarantined shards. Choose a scored run."
-        : "Choose a valid apin run.json or bake-off file."
+        : "Choose a release bundle, apin run.json or benchmark JSON file."
       : "Could not load the release. Select it again to retry.";
     if (!current) $("main").textContent = "";
     $("release").value = current?.rev ?? "";
@@ -1122,6 +1245,7 @@ async function loadRelease(rev, file) {
     if (request === version) $("download").disabled = !current;
   }
 }
+$("return").onclick = () => manifest ? loadRelease(publishedRev ?? manifest.default_rev) : start();
 $("release").onchange = (ev) => loadRelease(ev.target.value);
 $("load").onclick = () => $("file").click();
 $("file").onchange = (ev) => {
@@ -1133,7 +1257,7 @@ $("download").onclick = async () => {
   const { file, data, rev, text } = current;
   $("error").hidden = true;
   try {
-    let source = text;
+    let source = !file && (data.prism_sbi || data.pfn_ppd) ? EvalResults.serializeBundle(data) : text;
     if (!file && data.atlas?.cell_files) {
       const parts = await Promise.all(data.atlas.cell_files.map((path) => fetchText("releases/" + path)));
       source = EvalResults.restoreArchive(text, parts);
@@ -1150,16 +1274,17 @@ $("download").onclick = async () => {
 };
 async function start() {
   try {
+    const request = version;
     manifest = JSON.parse(await fetchText("releases.json"));
     for (const r of manifest.releases) {
-      const title = r.archived
-        ? "v0.3 · " + r.rev + " · " + r.label.split(" —")[0]
-        : "Cascade v0.5 (apin Referee v2)";
+      const releaseLabel = r.label.split(" —")[0];
+      const title = r.archived ? r.rev + " · " + releaseLabel : releaseLabel + " · " + r.date;
       $("release").add(new Option(title, r.rev));
     }
+    if (request !== version) return;
     await loadRelease(manifest.default_rev);
   } catch {
-    $("main").textContent = "Could not load the release list. Reload the page to retry.";
+    if (!current) $("main").textContent = "Release list unavailable. Inspect a local JSON file or reload to try again.";
   }
 }
 start();

@@ -1,13 +1,101 @@
 {
   "schema": 3,
-  "default_rev": "v05_sota",
+  "default_rev": "v052_sota",
   "baseline_rev": "9ed045a",
   "releases": [
+    {
+      "rev": "v052_sota",
+      "label": "Numenomics v0.5.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)",
+      "date": "2026-12-15",
+      "archived": false,
+      "hardware_badge": "PC · cpu-1/cpu-4 · RTX 5090",
+      "summary": [
+        {
+          "key": "complete",
+          "tab": "paper",
+          "label": "Completion",
+          "shape": "runs that finished with status ok",
+          "headline": "108/108",
+          "wins": 108,
+          "total": 108,
+          "sub": "CPU 96/96 · GPU 12/12",
+          "criterion": "numenomics cells with status ok ÷ cells collected · 4 seeds per model"
+        },
+        {
+          "key": "conv",
+          "tab": "paper",
+          "label": "Convergence",
+          "shape": "R̂ ≤ 1.01 · 0 div",
+          "headline": "14/24",
+          "wins": 14,
+          "total": 24,
+          "sub": "CPU 14/24",
+          "criterion": "median rank-normalised split R̂ ≤ 1.01 ∧ median divs = 0 · 4 seeds per model"
+        },
+        {
+          "key": "rel_nutpie",
+          "tab": "paper",
+          "label": "Bias-ESS ÷ nutpie",
+          "shape": "Numenomics ÷ nutpie",
+          "headline": "1.77×",
+          "value": 1.77136,
+          "wins": 16,
+          "total": 20,
+          "sub": "≥1× on 16/20 · cpu-1 3.83× · cpu-4 1.75×",
+          "criterion": "median Referee v2 Bias-ESS ratio · cpu-1/dev, cpu-1/val, cpu-1/holdout, cpu-4/dev, cpu-4/val, cpu-4/holdout"
+        },
+        {
+          "key": "rel_blackjax_nuts_t4",
+          "tab": "paper",
+          "label": "Bias-ESS ÷ blackjax_nuts_t4",
+          "shape": "Numenomics ÷ blackjax_nuts_t4",
+          "headline": "1.30×",
+          "value": 1.29818,
+          "wins": 2,
+          "total": 3,
+          "sub": "≥1× on 2/3 · worst functional group",
+          "criterion": "median Referee v2 Bias-ESS ratio · gpu-T4/dev, gpu-T4/val, gpu-T4/holdout"
+        },
+        {
+          "key": "applied",
+          "tab": "paper",
+          "label": "Applied & BNN",
+          "shape": "7 applied posterior & BNN models",
+          "headline": "4/7",
+          "wins": 4,
+          "total": 7,
+          "sub": "Classical ÷nutpie 0.60× · BNN reliable 0/3",
+          "criterion": "Referee v2 reliable models on 4 classical hierarchical/GP models and 3 BNN predictive tasks"
+        },
+        {
+          "key": "highd",
+          "tab": "highd",
+          "label": "High-D",
+          "shape": "0 targets",
+          "headline": "—",
+          "wins": 0,
+          "total": 0,
+          "sub": "not run in this bake-off",
+          "criterion": "CONVERGED (ε ≤ tol, R̂ gate) · Bulk/Tail ESS/s"
+        },
+        {
+          "key": "atlas",
+          "tab": "atlas",
+          "label": "2D ground truth",
+          "shape": "0 targets",
+          "headline": "—",
+          "wins": 0,
+          "total": 0,
+          "sub": "no 2D grid targets in this bake-off",
+          "criterion": "median TV ≤ best non-oracle sampler"
+        }
+      ]
+    },
     {
       "rev": "v05_sota",
       "label": "Numenomics v0.5 — apin SOTA bake-off (Referee v2)",
       "date": "2026-12-14",
-      "archived": false,
+      "archived": true,
       "hardware_badge": "apin bake-off · cpu-1/cpu-8/GPU",
       "summary": [
         {

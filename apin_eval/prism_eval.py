@@ -16,15 +16,19 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from functools import lru_cache, partial
 from itertools import combinations
 from typing import Any, ClassVar, Literal
 
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
 import numpy as np
-from scipy.special import expit, gammaln, logsumexp
+from scipy.special import expit, logsumexp
 from scipy.stats import kstest, norm
 
 from .metrics import normalize_weights, weighted_quantile
 from .mmd import median_bandwidths, weighted_mmd
+from .prism_tempering import tempered_resample
 from .sbi import (
     DEFAULT_K_GRID,
     AmortizedNPESolver,
@@ -49,7 +53,7 @@ from .sbi import (
 
 SupportKind = Literal["unbounded", "bounded", "lower", "upper"]
 ObsKind = Literal["dense", "exchangeable_set", "sequence_1d"]
-SplitTag = Literal["dev", "holdout"]
+SplitTag = Literal["dev", "holdout", "frontier"]
 
 
 @dataclass(frozen=True)
@@ -178,6 +182,22 @@ class SharedSupportBijection:
         w, ld = self.forward(theta)
         return float(log_q_w(w) + ld) if np.isfinite(ld) else -math.inf
 
+    def inverse_geometry(self, z):
+        """Return log |d theta/d z|, its diagonal Jacobian and the log-det gradient."""
+        z = np.asarray(z, dtype=np.float64)
+        log_diag = np.zeros_like(z)
+        grad = np.zeros_like(z)
+        for j, b in enumerate(self.bounds):
+            x = z[..., j]
+            if b.kind == "bounded":
+                log_diag[..., j] = math.log(b.hi - b.lo) - np.logaddexp(0, x) - np.logaddexp(0, -x)
+                grad[..., j] = 1 - 2 * expit(x)
+            elif b.kind in ("lower", "upper"):
+                sign = 1 if b.kind == "lower" else -1
+                log_diag[..., j] = sign * x
+                grad[..., j] = sign
+        return log_diag.sum(-1), np.exp(np.minimum(log_diag, 709)), grad
+
 
 def _freeze(a):
     # A bytes owner also prevents callers from re-enabling WRITEABLE.
@@ -236,6 +256,12 @@ class SharedSimulationBank:
         return self.ys_dense.ndim == 3
 
     @property
+    def lengths(self):
+        if not self.variable_n:
+            return None
+        return np.fromiter(map(len, self._sets), dtype=int, count=self.n_sim)
+
+    @property
     def theta_dim(self):
         return self.thetas.shape[1]
 
@@ -243,7 +269,10 @@ class SharedSimulationBank:
     def generate(cls, sf: StructuredFamily, n_sim: int, rng: np.random.Generator):
         if n_sim < 1:
             raise ValueError("empty simulation budget")
-        theta = _freeze(sf.base.sample_prior(n_sim, rng))
+        # A prior may draw one column at a time. Generate rows in a fixed order
+        # and keep the length stream independent of the number of prior draws.
+        prior_rng, length_rng, sim_rng = rng.spawn(3)
+        theta = _freeze(np.concatenate([sf.base.sample_prior(1, prior_rng) for _ in range(n_sim)]))
         if theta.shape != (n_sim, sf.theta_dim) or not sf.in_support_mask(theta).all():
             raise ValueError("invalid training parameters")
 
@@ -251,17 +280,17 @@ class SharedSimulationBank:
             if sf.simulate_set is None:
                 raise ValueError("variable-N family requires a set simulator")
             lo, hi = sf.variable_n_range
-            lengths = rng.integers(lo, hi + 1, n_sim)
-            # Group equal lengths to vectorize trial simulation, then restore row order.
-            padded = np.full((n_sim, int(lengths.max()), sf.item_dim), np.nan)
-            for n in np.unique(lengths):
-                idx = lengths == n
-                padded[idx, :n] = sf.simulate_set(theta[idx], int(n), rng)
+            lengths = length_rng.integers(lo, hi + 1, n_sim)
+            padded = np.full((n_sim, hi, sf.item_dim), np.nan)
+            for i, n in enumerate(lengths):
+                padded[i, :n] = sf.simulate_set(theta[i], int(n), sim_rng)
             dense = _freeze(padded)
             sets = tuple(row[:n] for row, n in zip(dense, lengths))
             fixed = _freeze(_set_features(sets))
         else:
-            dense = fixed = _freeze(sf.base.simulate(theta, rng))
+            # Size-dependent random draws in multi-step simulators must not
+            # change a previous observation when the bank grows by one row.
+            dense = fixed = _freeze(np.concatenate([sf.base.simulate(row[None], sim_rng) for row in theta]))
             sets = None if sf.obs_kind == "dense" else tuple(dense.reshape(n_sim, -1, sf.item_dim))
         if fixed.ndim != 2 or len(fixed) != n_sim or not np.isfinite(fixed).all():
             raise ValueError("invalid training observations")
@@ -1178,6 +1207,22 @@ def build_prism_amortized_panel() -> tuple[StructuredFamily, ...]:
     )
 
 
+def build_prism_frontier_sbi_families() -> tuple[StructuredFamily, ...]:
+    from .prism_frontier import hierarchical_ddm, porous_darcy
+
+    return porous_darcy(), hierarchical_ddm()
+
+
+def build_prism_frontier_amortized_families() -> tuple[StructuredFamily, ...]:
+    from .prism_frontier import damped_spectral, ill_posed_inverse
+
+    return ill_posed_inverse(), damped_spectral()
+
+
+def build_prism_frontier_panel() -> tuple[StructuredFamily, ...]:
+    return build_prism_frontier_sbi_families() + build_prism_frontier_amortized_families()
+
+
 # ---------------------------------------------------------------------------
 # Reference-posterior C2ST & MMD + Out-of-support & Break-Even K* scoring
 # ---------------------------------------------------------------------------
@@ -1286,6 +1331,9 @@ class PrismExtendedMethodMetrics:
     scenario: str
     seed: int
     status: str = "ok"
+    backend: str | None = None
+    ood_score_mean: float | None = None
+    ood_score_max: float | None = None
 
 
 def sliced_wasserstein_w1(
@@ -1414,9 +1462,18 @@ class _VectorBankAdapter:
             for _ in range(len(raw.draws), infer_budget, len(raw.draws)):
                 blocks.append(self.inner.infer(inner_art, family, y, None, infer_budget, rng).draws)
             raw = replace(raw, draws=np.concatenate(blocks)[:infer_budget])
+
+        def batch(theta):
+            w, ld = bij.forward(theta)
+            valid = np.isfinite(ld)
+            if valid.any():
+                ld[valid] += raw.log_q_batch(w[valid])
+            return ld
+
         return replace(
             raw,
             draws=bij.inverse(raw.draws),
+            log_q_batch=batch if raw.log_q_batch else None,
             log_q_fn=(lambda th: bij.log_prob(th, raw.log_q_fn)) if raw.log_q_fn else None,
         )
 
@@ -1452,8 +1509,6 @@ def _small_bank_npe(theta, y):
 
 
 def _adapt(method, oracle=False):
-    if isinstance(method, OraclePolishedMethodWrapper):
-        return OraclePolishedMethodWrapper(_adapt(method._inner), method_id=method.method_id)
     from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
     if isinstance(method, (AmortizedNPESolver, CascadeRepeatedSolver)):
@@ -1494,10 +1549,11 @@ def _reference_scores(ref, draws, w, rng):
     return classifier_c2st_accuracy(ref, c, rng), mmd, sliced_wasserstein_w1(ref, c, rng)
 
 
-def _score(sf, bank, test, method, art, n_draws, seed, prior_es):
+def _score(sf, bank, test, method, art, n_draws, seed, prior_es, *, raw_proposal=False):
     th, ys = test.test_thetas, test.test_ys
     n = len(th)
     oracles = [sf.base.make_oracle(y) if sf.base.make_oracle else None for y in ys]
+    query_oracles = [None] * n if raw_proposal else oracles
     family = sf.base if sf.base.has_log_density else _FrozenQueryFamilyProxy(bank)
 
     def query(size, offset):
@@ -1513,9 +1569,9 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es):
                 for _ in range(size)
             ]
         elif hasattr(method, "infer_batch"):
-            outputs = list(method.infer_batch(art, family, ys[:size], oracles[:size], n_draws, rng))
+            outputs = list(method.infer_batch(art, family, ys[:size], query_oracles[:size], n_draws, rng))
         else:
-            outputs = [method.infer(art, family, ys[i], oracles[i], n_draws, rng) for i in range(size)]
+            outputs = [method.infer(art, family, ys[i], query_oracles[i], n_draws, rng) for i in range(size)]
         elapsed = time.perf_counter() - start
         if len(outputs) != size:
             raise ValueError("wrong number of batch results")
@@ -1606,7 +1662,8 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es):
         ),
     )
     c2st, mmd, sw = zip(*refs) if refs else ([], [], [])
-    hardware = art.payload.get("hardware_used", "cpu") if isinstance(art.payload, dict) else "cpu"
+    payload = art.payload if isinstance(art.payload, dict) else {}
+    ood = [out.ood_score for out in outputs if out.ood_score is not None]
     return rep, PrismExtendedMethodMetrics(
         method_id=rep.method_id,
         family_id=sf.family_id,
@@ -1616,7 +1673,10 @@ def _score(sf, bank, test, method, art, n_draws, seed, prior_es):
         infer_wall_ms=elapsed * 1000,
         batch_infer_ms_per_obs=elapsed * 1000,
         single_obs_b1_ms=b1 * 1000,
-        hardware_used=hardware,
+        hardware_used=payload.get("hardware_used", "cpu"),
+        backend=payload.get("backend"),
+        ood_score_mean=_mean(ood),
+        ood_score_max=max(ood, default=None),
         mean_energy_score=rep.mean_energy_score,
         se_energy_score=rep.se_energy_score,
         es_skill=rep.es_skill,
@@ -1643,7 +1703,11 @@ def _float_pair(values):
 def _release_method_memory(*, clear_jax_compilations: bool = False) -> None:
     gc.collect()
     torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+    if (
+        torch_mod is not None
+        and getattr(torch_mod, "cuda", None) is not None
+        and torch_mod.cuda.is_available()
+    ):
         torch_mod.cuda.empty_cache()
     if clear_jax_compilations:
         jax_mod = sys.modules.get("jax")
@@ -1652,8 +1716,51 @@ def _release_method_memory(*, clear_jax_compilations: bool = False) -> None:
         gc.collect()
 
 
+def _fit_groups(methods, bank, oracle):
+    """Group by actual training identity, never just a display name."""
+    from apin_eval.contenders.prism_contender import PrismContender
+
+    groups = {}
+    for i, method in enumerate(methods):
+        wrapped = isinstance(method, OraclePolishedMethodWrapper)
+        inner = method._inner if wrapped else method
+        key = id(inner)
+        if oracle and isinstance(inner, PrismContender):
+            key = (type(inner), inner.config_json)
+        elif oracle and type(inner) is AmortizedNPESolver:
+            key = AmortizedNPESolver  # Stateless, with no training options.
+        base = _adapt(inner, oracle)
+        if wrapped:
+            method = OraclePolishedMethodWrapper(
+                base, method_id=method.method_id, param_bounds=bank.param_bounds
+            )
+        else:
+            method = base
+        groups.setdefault(key, (base, []))[1].append((i, method))
+    return groups.values()
+
+
+def _is_oom(exc):
+    message = f"{type(exc).__name__} {exc}".lower()
+    return (
+        isinstance(exc, MemoryError)
+        or "oom" in message.split()
+        or any(tag in message for tag in ("out of memory", "outofmemory", "resource_exhausted"))
+    )
+
+
 def evaluate_frozen_banks(
-    sf, methods, bank, tests, n_draws, seed, on_error=None, on_result=None, cell_guard=nullcontext
+    sf,
+    methods,
+    bank,
+    tests,
+    n_draws,
+    seed,
+    on_error=None,
+    on_result=None,
+    cell_guard=nullcontext,
+    *,
+    clear_jax_compilations=False,
 ):
     """Fit each method once and stream results before training the next method."""
     if (bank.family_id, bank.param_bounds, bank.obs_kind, bank.item_dim) != (
@@ -1673,38 +1780,71 @@ def evaluate_frozen_banks(
         controls[test.scenario] = _mean(
             [weighted_energy_score(sf.base.sample_prior(n_draws, rng), t, None) for t in test.test_thetas]
         )
-    reports, rows = [], []
-    for original in methods:
-        method = _adapt(original, sf.base.has_log_density)
+
+    def failure(method, test, exc, phase, elapsed, hardware):
+        # Older library clients take just (method_id, scenario, exception).
+        params = inspect.signature(on_error).parameters
+        details = {}
+        if "phase" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
+            details = {"phase": phase, "elapsed_s": elapsed, "hardware_used": hardware}
+        on_error(method.method_id, test.scenario, exc, **details)
+
+    results = []
+    for base, variants in _fit_groups(methods, bank, sf.base.has_log_density):
+        start = time.perf_counter()
         try:
             with cell_guard():
-                art = _fit(method, bank, seed)
+                art = _fit(base, bank, seed)
         except Exception as exc:
-            _release_method_memory()
+            elapsed = time.perf_counter() - start
+            _release_method_memory(clear_jax_compilations=_is_oom(exc))
             if on_error is None:
                 raise
-            for test in tests:
-                on_error(method.method_id, test.scenario, exc)
+            hardware = getattr(base, "hardware_used", "cpu")
+            for _, method in variants:
+                for test in tests:
+                    failure(method, test, exc, "fit", elapsed, hardware)
             continue
-        for test in tests:
-            try:
-                with cell_guard():
-                    rep, row = _score(sf, bank, test, method, art, n_draws, seed, controls[test.scenario])
-                    if any(isinstance(v, float) and not math.isfinite(v) for v in vars(row).values()):
-                        raise ValueError("nonfinite evaluation metric")
-            except Exception as exc:
-                if on_error is None:
-                    raise
-                on_error(method.method_id, test.scenario, exc)
-                continue
-            reports.append(rep)
-            rows.append(row)
-            if on_result:
-                on_result(row)
+        paired = any(isinstance(m, OraclePolishedMethodWrapper) for _, m in variants)
+        for index, method in variants:
+            raw = paired and not isinstance(method, OraclePolishedMethodWrapper)
+            for test in tests:
+                start = time.perf_counter()
+                try:
+                    with cell_guard():
+                        rep, row = _score(
+                            sf,
+                            bank,
+                            test,
+                            method,
+                            art,
+                            n_draws,
+                            seed,
+                            controls[test.scenario],
+                            raw_proposal=raw,
+                        )
+                        if any(isinstance(v, float) and not math.isfinite(v) for v in vars(row).values()):
+                            raise ValueError("nonfinite evaluation metric")
+                except Exception as exc:
+                    elapsed = time.perf_counter() - start
+                    if _is_oom(exc):
+                        _release_method_memory(clear_jax_compilations=True)
+                    if on_error is None:
+                        raise
+                    hardware = (
+                        art.payload.get("hardware_used", "cpu") if isinstance(art.payload, dict) else "cpu"
+                    )
+                    failure(method, test, exc, "score", elapsed, hardware)
+                    continue
+                results.append((index, rep, row))
+                if on_result:
+                    on_result(row)
         del art
         _release_method_memory()
-    _release_method_memory(clear_jax_compilations=True)
-    return tuple(reports), tuple(rows)
+    if clear_jax_compilations:
+        _release_method_memory(clear_jax_compilations=True)
+    results.sort(key=lambda result: result[0])
+    return tuple(rep for _, rep, _ in results), tuple(row for _, _, row in results)
 
 
 def evaluate_structured_panel_family(
@@ -1771,155 +1911,106 @@ def build_robustness_test_banks(sf, n_eval, n_draws, n_ref_cases, seed):
     return tuple(build_shared_test_bank(sf, n_eval, n_draws, n_ref_cases, seed, s) for s in scenarios)
 
 
+def oracle_proposal_count(n_draws: int) -> int:
+    return max(4 * n_draws, 1024)
+
+
+@dataclass(frozen=True)
+class SharedTemperedOraclePolisher:
+    """One support-aware Track C policy for all normalized proposal densities."""
+
+    param_bounds: tuple[ParamBound, ...] | None = None
+    lam: float = 0.10
+    df: float = 5.0
+    max_stages: int = 8
+
+    def polish(
+        self,
+        base_out: RepeatedInferenceOutput,
+        oracle: ObservationOracle,
+        n_draws: int,
+        rng: np.random.Generator,
+        *,
+        log_q_batch: Callable[[np.ndarray], np.ndarray] | None = None,
+        sample_extra_fn: Callable[[int], np.ndarray] | None = None,
+    ) -> RepeatedInferenceOutput:
+        """Use an existing pool or top it up with independent draws from q."""
+        log_q = log_q_batch or base_out.log_q_batch
+        if base_out.draws is None or (log_q is None and base_out.log_q_fn is None):
+            return base_out
+        if not (0 < self.lam < 1 and self.df > 0 and n_draws > 0 and 1 <= self.max_stages <= 8):
+            raise ValueError("invalid tempering settings")
+        if log_q is None:
+
+            def log_q(theta):
+                return np.fromiter(map(base_out.log_q_fn, theta), dtype=float, count=len(theta))
+
+        draws = np.asarray(base_out.draws, dtype=float)
+        missing = oracle_proposal_count(n_draws) - len(draws)
+        if sample_extra_fn is not None and missing > 0:
+            draws = np.vstack((draws, sample_extra_fn(missing)))
+        bij = SharedSupportBijection(self.param_bounds or (ParamBound(),) * draws.shape[1])
+        z, ld = bij.forward(draws)
+        z = z[np.isfinite(ld)]
+        if len(z) < 2:
+            raise ValueError("need at least two proposal draws in the open support")
+        revised = tempered_resample(z, bij, log_q, oracle, n_draws, rng, self.lam, self.df, self.max_stages)
+        # q describes the base model only. Keep the observation diagnostic.
+        return RepeatedInferenceOutput(draws=revised, ood_score=base_out.ood_score)
+
+    __call__ = polish
+
+
 def apply_shared_defensive_oracle_polish(
     base_out: RepeatedInferenceOutput,
     oracle: ObservationOracle,
     n_draws: int,
     rng: np.random.Generator,
     *,
+    param_bounds: tuple[ParamBound, ...] | None = None,
     log_q_batch: Callable[[np.ndarray], np.ndarray] | None = None,
+    sample_extra_fn: Callable[[int], np.ndarray] | None = None,
     lam: float = 0.10,
     df: float = 5.0,
 ) -> RepeatedInferenceOutput:
-    """Apply identical defensive Student-t mixture IS (+ MALA rejuvenation when ESS is low)
-    to ANY amortized method exposing a normalized `log_q_fn` (BayesFlow, `sbi`, Aegis, or Prism).
-    """
-    if base_out.draws is None or base_out.log_q_fn is None:
-        return base_out
-
-    prop_draws = np.asarray(base_out.draws, dtype=np.float64)
-    d = prop_draws.shape[1]
-    n_total = max(int(n_draws), prop_draws.shape[0])
-
-    if n_total < 2:
-        return base_out
-    n_safe = min(n_total - 1, max(1, round(lam * n_total)))
-    n_main = n_total - n_safe
-    lam = n_safe / n_total
-    # Reserve the unused proposal draws for fitting the defensive component.
-    pilot = prop_draws[n_main:] if len(prop_draws) > n_main + 1 else prop_draws
-    mu = np.median(pilot, axis=0)
-    diff = pilot - mu[None, :]
-    cov = (diff.T @ diff) / max(pilot.shape[0] - 1, 1)
-    cov = 0.5 * (cov + cov.T)
-    evals, evecs = np.linalg.eigh(cov)
-    floor = max(float(np.max(evals)), 1e-6) * 1e-4
-    chol = np.linalg.cholesky((evecs * np.maximum(evals * 2.25, floor)) @ evecs.T)
-    log_det_chol = float(np.sum(np.log(np.diag(chol))))
-    c_t = float(gammaln(0.5 * (df + d)) - gammaln(0.5 * df)) - 0.5 * d * math.log(df * math.pi) - log_det_chol
-
-    def _safe_t_logpdf(x: np.ndarray) -> np.ndarray:
-        sol = np.linalg.solve(chol, (x - mu[None, :]).T)
-        q2 = np.sum(sol * sol, axis=0)
-        return c_t - 0.5 * (df + d) * np.log1p(q2 / df)
-
-    if prop_draws.shape[0] >= n_main:
-        x_main = prop_draws[:n_main]
-    else:
-        rep_idx = rng.choice(prop_draws.shape[0], size=n_main, replace=True)
-        x_main = prop_draws[rep_idx]
-
-    z = rng.standard_normal((n_safe, d))
-    chi = rng.chisquare(df, size=n_safe) / df
-    x_safe = mu[None, :] + (z / np.sqrt(chi)[:, None]) @ chol.T
-    x_all = np.vstack([x_main, x_safe])
-
-    # Batch-evaluate log_q_fn if batch-capable, else row-by-row
-    lq_main = (
-        log_q_batch(x_all)
-        if log_q_batch is not None
-        else np.fromiter(map(base_out.log_q_fn, x_all), dtype=float, count=len(x_all))
+    return SharedTemperedOraclePolisher(param_bounds, lam, df)(
+        base_out, oracle, n_draws, rng, log_q_batch=log_q_batch, sample_extra_fn=sample_extra_fn
     )
-    lq_safe = _safe_t_logpdf(x_all)
-    lq_def = np.logaddexp(math.log(1.0 - lam) + lq_main, math.log(lam) + lq_safe)
-
-    lp = np.asarray(oracle.log_joint(x_all), dtype=np.float64)
-    lw = np.where(np.isfinite(lp) & np.isfinite(lq_def), lp - lq_def, -np.inf)
-    fin = np.isfinite(lw)
-    if not np.any(fin):
-        return base_out
-
-    w = np.where(fin, np.exp(lw - float(logsumexp(lw[fin]))), 0.0)
-    w_sum = float(np.sum(w))
-    if not (w_sum > 0.0 and math.isfinite(w_sum)):
-        return base_out
-    w /= w_sum
-    ess = 1.0 / float(np.sum(w * w))
-
-    # Systematic resample to `n_draws`, plus short preconditioned MALA rejuvenation if ESS < 0.30 * n_draws
-    cdf = np.cumsum(w)
-    cdf[-1] = 1.0
-    u0 = (rng.random() + np.arange(n_draws)) / n_draws
-    picks = np.minimum(np.searchsorted(cdf, u0), x_all.shape[0] - 1)
-    x_res = x_all[picks].copy()
-
-    if ess < 0.30 * n_draws:
-        lp_cur = lp[picks].copy()
-        step_eps = 0.22 / math.sqrt(max(d, 1))
-        for _ in range(12):
-            grads = np.zeros_like(x_res)
-            for r in range(n_draws):
-                lp_r, g_r = oracle.log_density_gradient(x_res[r])
-                lp_cur[r] = lp_r
-                grads[r] = g_r if np.all(np.isfinite(g_r)) else 0.0
-            # Preconditioned MALA step `x' = x + 0.5 * eps^2 * C g + eps * L xi`
-            cg = grads @ (chol @ chol.T)
-            gnorm = np.linalg.norm(cg, axis=1, keepdims=True)
-            cg = np.where(gnorm > 10.0, cg * (10.0 / np.maximum(gnorm, 1e-12)), cg)
-            mean_fwd = x_res + 0.5 * (step_eps * step_eps) * cg
-            x_prop = mean_fwd + step_eps * (rng.standard_normal((n_draws, d)) @ chol.T)
-            lp_prop = np.empty(n_draws, dtype=np.float64)
-            grads_prop = np.zeros_like(x_prop)
-            for r in range(n_draws):
-                lpr, gr = oracle.log_density_gradient(x_prop[r])
-                lp_prop[r] = lpr
-                grads_prop[r] = gr if np.all(np.isfinite(gr)) else 0.0
-            cg_bwd = grads_prop @ (chol @ chol.T)
-            gnorm_b = np.linalg.norm(cg_bwd, axis=1, keepdims=True)
-            cg_bwd = np.where(gnorm_b > 10.0, cg_bwd * (10.0 / np.maximum(gnorm_b, 1e-12)), cg_bwd)
-            mean_bwd = x_prop + 0.5 * (step_eps * step_eps) * cg_bwd
-
-            sol_f = np.linalg.solve(chol, ((x_prop - mean_fwd) / step_eps).T)
-            sol_b = np.linalg.solve(chol, ((x_res - mean_bwd) / step_eps).T)
-            lq_fwd = -0.5 * np.sum(sol_f * sol_f, axis=0)
-            lq_bwd = -0.5 * np.sum(sol_b * sol_b, axis=0)
-            log_alpha = (lp_prop - lp_cur) + (lq_bwd - lq_fwd)
-            acc = np.isfinite(lp_prop) & (np.log(rng.random(n_draws)) < log_alpha)
-            x_res[acc] = x_prop[acc]
-            lp_cur[acc] = lp_prop[acc]
-        return RepeatedInferenceOutput(draws=x_res)
-
-    # The proposal density does not describe the polished measure. Remove
-    # zero-weight defensive particles outside the target support as well.
-    return RepeatedInferenceOutput(draws=x_all[fin], log_weights=lw[fin])
 
 
 class OraclePolishedMethodWrapper:
-    """Wraps any `RepeatedMethod` with `apply_shared_defensive_oracle_polish` in Track C."""
+    """Apply the shared Track C correction to a fitted proposal."""
 
-    def __init__(self, inner: RepeatedMethod, *, method_id: str | None = None) -> None:
+    def __init__(self, inner: RepeatedMethod, *, method_id: str | None = None, param_bounds=None) -> None:
         self._inner = inner
         self.method_id = method_id or f"{inner.method_id}_oracle_polished"
+        self.param_bounds = param_bounds
 
     def fit_from_bank(self, bank, rng):
+        self.param_bounds = bank.param_bounds
         return self._inner.fit_from_bank(bank, rng)
 
     def infer_batch(self, artifact, family, ys, oracles, infer_budget, rng):
+        pool = oracle_proposal_count(infer_budget) if any(o is not None for o in oracles) else infer_budget
         if hasattr(self._inner, "infer_batch"):
-            raw = self._inner.infer_batch(artifact, family, ys, [None] * len(ys), infer_budget, rng)
+            raw = self._inner.infer_batch(artifact, family, ys, [None] * len(ys), pool, rng)
         else:
-            raw = [self._inner.infer(artifact, family, y, None, infer_budget, rng) for y in ys]
+            raw = [self._inner.infer(artifact, family, y, None, pool, rng) for y in ys]
         outputs = []
         for out, y, oracle in zip(raw, ys, oracles, strict=True):
-            batch = None
-            if hasattr(self._inner, "log_prob_batch"):
+            batch = out.log_q_batch
+            if batch is None and hasattr(self._inner, "log_prob_batch"):
 
                 def batch(points, y=y):
-                    cond = np.repeat(y[None, ...], len(points), axis=0)
+                    cond = np.broadcast_to(y, (len(points), *y.shape))
                     return self._inner.log_prob_batch(artifact, cond, points)
 
-            if oracle:
-                out = apply_shared_defensive_oracle_polish(out, oracle, infer_budget, rng, log_q_batch=batch)
+            if oracle is not None:
+                out = apply_shared_defensive_oracle_polish(
+                    out, oracle, infer_budget, rng, param_bounds=self.param_bounds, log_q_batch=batch
+                )
+            elif pool != infer_budget:
+                out = replace(out, draws=out.draws[:infer_budget])
             outputs.append(out)
         return outputs
 
@@ -1994,10 +2085,9 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
         self.max_steps = max_steps
 
     def _fit(self, bank, thetas, rng):
-        from functools import partial
-
         jax = importlib.import_module("jax")
         jnp = importlib.import_module("jax.numpy")
+        self.hardware_used = "cuda" if jax.default_backend() == "gpu" else "cpu"
         ys = bank.ys_fixed.astype(np.float32)
         n_tr = int(0.9 * bank.n_sim)
         th_mean = np.mean(thetas[:n_tr], axis=0)
@@ -2013,15 +2103,9 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
         key = jax.random.PRNGKey(int(rng.integers(1, 2**30)))
 
         # Only the MLP parameters enter the optimizer.
-        static_masks = []
         params = []
-        for i in range(self.n_layers):
+        for _ in range(self.n_layers):
             key, k1, k2, k3 = jax.random.split(key, 4)
-            mask = np.zeros(dim, dtype=np.float32)
-            mask[i % 2 :: 2] = 1.0
-            if dim == 1:
-                mask[:] = 0.0
-            static_masks.append(jnp.asarray(mask))
             in_d = dim + cond_dim
             h = self.hidden
             w1 = jax.random.normal(k1, (in_d, h)) * math.sqrt(2.0 / in_d)
@@ -2031,6 +2115,55 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
             w3 = jax.random.normal(k3, (h, 2 * dim)) * 0.01
             b3 = jnp.zeros((2 * dim,))
             params.append((w1, b1, w2, b2, w3, b3))
+
+        flow_log_prob, flow_sample, val_loss, train_block = self._kernels(dim, cond_dim, self.n_layers)
+        zeros = jax.tree.map(jnp.zeros_like, params)
+        state = (params, zeros, zeros)
+        batch_size = min(128, n_tr)
+        best_val = float(val_loss(params, th_norm[n_tr:], y_norm[n_tr:]))
+        best_params, best_step = params, 0
+        for start in range(0, self.max_steps, 25):
+            end = min(start + 25, self.max_steps)
+            steps = np.arange(start + 1, end + 1)
+            indices = rng.integers(0, n_tr, size=(len(steps), batch_size))
+            # Precompute scalar constants in double precision, as in the
+            # original Python Adam loop, then transfer one block at a time.
+            lr = 2.5e-3 * 0.5 * (1 + np.cos(np.pi * steps / self.max_steps))
+            schedule = (indices, lr, 1 - 0.9**steps, 1 - 0.999**steps)
+            state = train_block(state, th_norm, y_norm, schedule)
+            vl = float(val_loss(state[0], th_norm[n_tr:], y_norm[n_tr:]))
+            if math.isfinite(vl) and vl < best_val:
+                best_val, best_params, best_step = vl, state[0], end
+            elif end - best_step >= 125:
+                break
+
+        return {
+            "params": best_params,
+            "th_mean": th_mean.astype(np.float64),
+            "th_std": th_std.astype(np.float64),
+            "y_mean": y_mean.astype(np.float64),
+            "y_std": y_std.astype(np.float64),
+            "log_jac_std": -float(np.sum(np.log(th_std.astype(np.float64)))),
+            "flow_log_prob": flow_log_prob,
+            "flow_sample": flow_sample,
+            "jax": jax,
+            "jnp": jnp,
+            "hardware_used": self.hardware_used,
+            "density": True,
+        }
+
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _kernels(dim, cond_dim, n_layers):
+        """Cache by architecture. Training data and parameter trees are dynamic arguments."""
+        jax = importlib.import_module("jax")
+        jnp = importlib.import_module("jax.numpy")
+        static_masks = []
+        for i in range(n_layers):
+            mask = np.zeros(dim, dtype=np.float32)
+            if dim > 1:
+                mask[i % 2 :: 2] = 1.0
+            static_masks.append(jnp.asarray(mask))
 
         df = 5.0
         c_t = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(df * math.pi)
@@ -2076,55 +2209,24 @@ class RepairedAegisJaxMethod(_UnconstrainedPeer):
         def loss_fn(p_list: Any, th_b: Any, y_b: Any) -> Any:
             return -jnp.mean(_flow_log_prob(p_list, th_b, y_b))
 
-        val_and_grad = jax.jit(jax.value_and_grad(loss_fn))
-        val_loss_fn = jax.jit(loss_fn)
+        grad = jax.grad(loss_fn)
 
-        lr, b1, b2, eps = 2.5e-3, 0.9, 0.999, 1e-8
-        m_state = jax.tree.map(jnp.zeros_like, params)
-        v_state = jax.tree.map(jnp.zeros_like, params)
-        batch_size = min(128, n_tr)
+        @jax.jit
+        def train_block(state, theta, y, schedule):
+            def adam(carry, inputs):
+                params, m, v = carry
+                idx, lr, m_bias, v_bias = inputs
+                grads = grad(params, theta[idx], y[idx])
+                m = jax.tree.map(lambda a, g: 0.9 * a + 0.1 * g, m, grads)
+                v = jax.tree.map(lambda a, g: 0.999 * a + 0.001 * (g * g), v, grads)
+                params = jax.tree.map(
+                    lambda p, a, b: p - lr * (a / m_bias) / (jnp.sqrt(b / v_bias) + 1e-8), params, m, v
+                )
+                return (params, m, v), None
 
-        best_val = float(val_loss_fn(params, th_norm[n_tr:], y_norm[n_tr:]))
-        best_params = params
-        best_step = 0
+            return jax.lax.scan(adam, state, schedule)[0]
 
-        for step in range(1, self.max_steps + 1):
-            idx = rng.integers(0, n_tr, size=batch_size)
-            _, grads = val_and_grad(params, th_norm[idx], y_norm[idx])
-            m_state = jax.tree.map(lambda m, g: b1 * m + (1.0 - b1) * g, m_state, grads)
-            v_state = jax.tree.map(lambda v, g: b2 * v + (1.0 - b2) * (g * g), v_state, grads)
-            m_hat = jax.tree.map(lambda m, step=step: m / (1.0 - b1**step), m_state)
-            v_hat = jax.tree.map(lambda v, step=step: v / (1.0 - b2**step), v_state)
-            cur_lr = lr * 0.5 * (1.0 + math.cos(math.pi * step / self.max_steps))
-            params = jax.tree.map(
-                lambda p, mh, vh, cur_lr=cur_lr: p - cur_lr * mh / (jnp.sqrt(vh) + eps),
-                params,
-                m_hat,
-                v_hat,
-            )
-            if step % 25 == 0 or step == self.max_steps:
-                vl = float(val_loss_fn(params, th_norm[n_tr:], y_norm[n_tr:]))
-                if math.isfinite(vl) and vl < best_val:
-                    best_val = vl
-                    best_params = params
-                    best_step = step
-                elif step - best_step >= 125:
-                    break
-
-        return {
-            "params": best_params,
-            "th_mean": th_mean.astype(np.float64),
-            "th_std": th_std.astype(np.float64),
-            "y_mean": y_mean.astype(np.float64),
-            "y_std": y_std.astype(np.float64),
-            "log_jac_std": -float(np.sum(np.log(th_std.astype(np.float64)))),
-            "flow_log_prob": _flow_log_prob,
-            "flow_sample": _flow_sample,
-            "jax": jax,
-            "jnp": jnp,
-            "hardware_used": "cuda" if jax.default_backend() == "gpu" else "cpu",
-            "density": True,
-        }
+        return _flow_log_prob, _flow_sample, jax.jit(loss_fn), train_block
 
     def _condition(self, p, ys):
         y = _set_features(ys) if p["variable_n"] else ys
@@ -2191,6 +2293,7 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
         keras = importlib.import_module("keras")
         if hasattr(keras, "backend") and keras.backend.backend() != "jax":
             raise RuntimeError("BayesFlow requires KERAS_BACKEND=jax before importing Keras")
+        self.hardware_used = "cuda" if importlib.import_module("jax").default_backend() == "gpu" else "cpu"
         keras.utils.set_random_seed(int(rng.integers(1, 2**30)))
         cls = getattr(bf.networks, self.architectures[self.architecture])
         net = cls(transform="spline") if self.architecture == "coupling_spline" else cls()
@@ -2235,7 +2338,7 @@ class BayesFlowPeerMethod(_UnconstrainedPeer):
             "workflow": workflow,
             "kind": kind,
             "density": self.architecture.startswith("coupling_"),
-            "hardware_used": "cuda" if importlib.import_module("jax").default_backend() == "gpu" else "cpu",
+            "hardware_used": self.hardware_used,
         }
 
     def _sample(self, p, ys, n, rng):
@@ -2270,13 +2373,15 @@ class SbiPeerMethod(_UnconstrainedPeer):
 
     def _fit(self, bank, w, rng):
         simformer = self.method_kind == "simformer"
-        if simformer and bank.ys_fixed.shape[1] > 40:
-            raise ValueError("Simformer skipped: >40 observation nodes exceed the quadratic attention budget")
+        tokens = bank.theta_dim + bank.ys_fixed.shape[1]
+        if simformer and tokens > 160:
+            raise ValueError(f"Simformer unsupported token budget: {tokens} total tokens exceeds 160")
         torch = importlib.import_module("torch")
         inf = importlib.import_module("sbi.inference")
         nets = importlib.import_module("sbi.neural_nets")
         torch.manual_seed(int(rng.integers(1, 2**30)))
         dev = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.hardware_used = "cuda" if dev.startswith("cuda") else "cpu"
         opts = {"device": dev, "tracker": _NoFileTracker(), "show_progress_bars": False}
         x = bank.ys_fixed
         width = 0
@@ -2328,7 +2433,11 @@ class SbiPeerMethod(_UnconstrainedPeer):
         else:
             args = {"exclude_invalid_x": False} if bank.variable_n else {}
             inference.append_simulations(tensor(w), tensor(x), **args)
-        estimator = inference.train()
+        # Bound quadratic attention memory against sbi's 200-sample default batch.
+        train_options = {}
+        if simformer and tokens > 48:
+            train_options["training_batch_size"] = min(bank.n_sim // 2, max(64, int(200 * (48 / tokens) ** 2)))
+        estimator = inference.train(**train_options)
         posterior = inference.build_posterior(estimator)
         return {
             "posterior": posterior,
@@ -2336,7 +2445,12 @@ class SbiPeerMethod(_UnconstrainedPeer):
             "width": width,
             "simformer": simformer,
             "density": self.method_kind == "npe",
-            "hardware_used": "cuda" if dev.startswith("cuda") else "cpu",
+            "hardware_used": self.hardware_used,
+            "observation_chunk": (
+                (2 if tokens > 128 else (8 if tokens > 48 else 16))
+                if simformer
+                else max(1, 256 // max(1, bank.theta_dim))
+            ),
         }
 
     @staticmethod
@@ -2351,18 +2465,21 @@ class SbiPeerMethod(_UnconstrainedPeer):
 
     def _sample(self, p, ys, n, rng):
         posterior = p["posterior"]
-        if p.get("simformer") and len(ys) > 4:
-            chunks = []
-            for start in range(0, len(ys), 4):
-                xc = self._x(p, ys[start : start + 4])
-                rc = posterior.sample_batched((n,), x=xc, show_progress_bars=False, reject_outside_prior=False)
-                chunks.append(rc.detach().cpu().numpy().swapaxes(0, 1))
-            return np.concatenate(chunks, axis=0)
-        x = self._x(p, ys)
-        raw = posterior.sample_batched((n,), x=x, show_progress_bars=False, reject_outside_prior=False)
-        return raw.detach().cpu().numpy().swapaxes(0, 1)
+        size = p["observation_chunk"]
+        chunks = []
+        for start in range(0, len(ys), size):
+            x = self._x(p, ys[start : start + size])
+            raw = posterior.sample_batched((n,), x=x, show_progress_bars=False, reject_outside_prior=False)
+            chunks.append(raw.detach().cpu().numpy().swapaxes(0, 1))
+        return np.concatenate(chunks, axis=0)
 
     def _log_prob(self, p, ys, w):
         # The transformed support is all of R^d, so leakage correction is exactly one.
-        raw = p["posterior"].log_prob_batched(p["tensor"](w), x=self._x(p, ys), norm_posterior=False)
-        return raw.detach().cpu().numpy()
+        chunks = []
+        for start in range(0, len(ys), 256):
+            end = start + 256
+            raw = p["posterior"].log_prob_batched(
+                p["tensor"](w[start:end]), x=self._x(p, ys[start:end]), norm_posterior=False
+            )
+            chunks.append(raw.detach().cpu().numpy().reshape(-1))
+        return np.concatenate(chunks, axis=0)

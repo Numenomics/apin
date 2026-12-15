@@ -222,6 +222,7 @@ def test_prism_rust_ffi_when_built(monkeypatch: pytest.MonkeyPatch) -> None:
     p_tm = next(e for e in ext_tm if e.method_id == "prism")
     c_tm = next(e for e in ext_tm if e.method_id == "prior_only_control")
     assert p_tm.out_of_support_rate == 0.0
+    assert p_tm.backend == "rust_ffi"
     assert p_tm.mean_heldout_log_q is not None and math.isfinite(p_tm.mean_heldout_log_q)
     assert p_tm.mean_energy_score < c_tm.mean_energy_score
 
@@ -511,6 +512,7 @@ def test_sbi_defaults_embedding_simformer_and_density(monkeypatch):
         sys.modules,
         "torch",
         NS(
+            Tensor=Tensor,
             cuda=NS(is_available=lambda: False),
             manual_seed=lambda seed: None,
             float32=np.float32,
@@ -581,6 +583,7 @@ def test_cli_isolates_failed_cells_and_reuses_test_data(tmp_path, monkeypatch):
     rows = json.loads(path.read_text())["track_a_sbi"]
     assert len(rows) == 8 and all(r["split"] == "dev" for r in rows)
     assert all(r["status"].startswith("error:TimeoutError") for r in rows[::2])
+    assert all(r["phase"] == "fit" and r["elapsed_s"] >= 0 and r["hardware_used"] == "cpu" for r in rows[::2])
     assert all(r["es_skill"] == 0 for r in rows[1::2])
     assert rows[1]["mean_energy_score"] == rows[3]["mean_energy_score"]
     assert rows[1]["mean_energy_score"] != rows[5]["mean_energy_score"]
@@ -631,13 +634,16 @@ def test_prism_csr_and_batched_ffi_layout():
         np.testing.assert_array_equal(np.ctypeslib.as_array(offsets, shape=(4,)), [0, 4, 8, 12])
         np.ctypeslib.as_array(out, shape=(batch, n, 2))[:] = np.arange(batch)[:, None, None]
         np.ctypeslib.as_array(lq, shape=(batch, n))[:] = 0
+        np.ctypeslib.as_array(ood, shape=(batch,))[:] = [1.0, 2.0, 3.0]
         return 0
 
     handle = prism._RustPrismHandle.__new__(prism._RustPrismHandle)
     handle.obs_kind, handle.item_dim, handle.d_theta = "exchangeable_set", 1, 2
     handle._ptr = None
     handle._ffi = SimpleNamespace(lib=SimpleNamespace(numenomics_prism_sample_sets=sample))
-    draws, _ = handle.sample_batch(bank.ys_dense[:3, :4], 5, 1)
+    ood = np.empty(3)
+    draws, _ = handle.sample_batch(bank.ys_dense[:3, :4], 5, 1, ood=ood)
+    np.testing.assert_array_equal(ood, [1.0, 2.0, 3.0])
     assert draws.shape == (3, 5, 2)
     np.testing.assert_array_equal(draws[:, 0, 0], [0.0, 1.0, 2.0])
 
@@ -673,3 +679,373 @@ def test_cli_holdout_requires_explicit_selection(tmp_path):
     assert row["split"] == "holdout" and row["status"] == "ok"
     assert row["ref_sw1_mean"] > 0
     assert not result["track_c_amortized"] and not result["track_d_robustness"]
+
+
+def test_tempered_polish_four_modes_and_open_support():
+    from scipy.special import logsumexp
+
+    from apin_eval.prism_eval import ParamBound, SharedTemperedOraclePolisher
+    from apin_eval.sbi import weighted_energy_score
+
+    modes = np.array([[-2.0, -2.0], [-2.0, 2.0], [2.0, -2.0], [2.0, 2.0]])
+    variance = 0.18**2
+    calls = []
+
+    def joint(x):
+        assert np.all(np.abs(x) < 5)
+        calls.append(len(x))
+        return logsumexp(-0.5 * np.sum((x[:, None] - modes) ** 2, axis=-1) / variance, axis=1)
+
+    def gradient(x):
+        assert np.all(np.abs(x) < 5)
+        lp = -0.5 * np.sum((x - modes) ** 2, axis=1) / variance
+        total = logsumexp(lp)
+        return total, np.exp(lp - total) @ (modes - x) / variance
+
+    def log_q(x):
+        assert np.all(np.abs(x) < 5)
+        return np.full(len(x), -math.log(100))
+
+    rng = np.random.default_rng(42)
+    raw = RepeatedInferenceOutput(draws=rng.uniform(-5, 5, (512, 2)), log_q_batch=log_q)
+    oracle = ObservationOracle(2, gradient, joint)
+    bounds = (ParamBound("bounded", -5, 5),) * 2
+    out = SharedTemperedOraclePolisher(param_bounds=bounds).polish(
+        raw, oracle, 512, rng, sample_extra_fn=lambda n: rng.uniform(-5, 5, (n, 2))
+    )
+    assert calls[0] == 2048 and 2 <= len(calls) <= 9
+    assert out.draws.shape == (512, 2) and out.log_q_fn is out.log_q_batch is None
+    assert np.mean(np.abs(out.draws) >= 5) == 0.0
+    distance = np.linalg.norm(out.draws[:, None] - modes, axis=-1)
+    mass = np.bincount(distance.argmin(axis=1), minlength=4) / len(out.draws)
+    np.testing.assert_allclose(mass, 0.25, atol=0.075)
+    assert np.mean(distance.min(1) ** 2) == pytest.approx(2 * variance, rel=0.3)
+    raw_es, polished_es = [
+        np.mean([weighted_energy_score(sample.draws, y, None) for y in modes]) for sample in (raw, out)
+    ]
+    assert polished_es < raw_es
+
+
+def test_tempered_fast_path_only_calls_joint_once():
+    from apin_eval.prism_eval import ParamBound, SharedSupportBijection, apply_shared_defensive_oracle_polish
+
+    rng = np.random.default_rng(515)
+    bounds = (ParamBound("lower", 0.5), ParamBound("upper", hi=2), ParamBound("bounded", -1, 1))
+    transform = SharedSupportBijection(bounds)
+    z = rng.normal(size=(1024, 3))
+    draws = transform.inverse(z)
+    jac, diag, grad = transform.inverse_geometry(z)
+    np.testing.assert_allclose(jac, -transform.forward(draws)[1], atol=1e-12)
+    eps = 1e-6
+    numerical = (transform.inverse(z + eps) - transform.inverse(z - eps)) / (2 * eps)
+    np.testing.assert_allclose(diag, numerical, atol=1e-8)
+    for i, shift in enumerate(eps * np.eye(3)):
+        derivative = (transform.inverse_geometry(z + shift)[0] - transform.inverse_geometry(z - shift)[0]) / (
+            2 * eps
+        )
+        np.testing.assert_allclose(grad[:, i], derivative, atol=1e-8)
+
+    def log_q(x):
+        u, det = transform.forward(x)
+        return det - 0.5 * (3 * math.log(2 * math.pi) + np.sum(u**2, axis=-1))
+
+    calls = []
+
+    def joint(x):
+        calls.append(len(x))
+        assert np.isfinite(log_q(x)).all()
+        return log_q(x)
+
+    oracle = ObservationOracle(3, lambda _: pytest.fail("unexpected MALA step"), joint)
+    out = apply_shared_defensive_oracle_polish(
+        RepeatedInferenceOutput(draws=draws), oracle, 256, rng, log_q_batch=log_q, param_bounds=bounds
+    )
+    assert calls == [1024]
+    assert out.draws.shape == (256, 3)
+    assert np.isfinite(transform.forward(out.draws)[0]).all()
+
+
+def test_frontier_panel_and_nested_training_banks():
+    from apin_eval.prism_eval import build_prism_frontier_panel, build_shared_simulation_bank
+
+    tasks = build_prism_frontier_panel()
+    assert [(s.family_id, s.theta_dim, s.obs_kind, s.obs_dim, s.base.has_log_density) for s in tasks] == [
+        ("frontier_porous_darcy_32d", 32, "dense", 128, False),
+        ("frontier_hierarchical_ddm_24d", 24, "exchangeable_set", 224 * 5, False),
+        ("frontier_ill_posed_inverse_64d", 64, "dense", 128, True),
+        ("frontier_damped_spectral_24d", 24, "sequence_1d", 256, True),
+    ]
+    assert all(s.split == "frontier" for s in tasks)
+    assert tasks[1].item_dim == 5 and tasks[1].variable_n_range == (128, 320)
+    assert tasks[3].item_dim == 4
+    for sf in (*tasks, make_exchangeable_normal_varn_structured(), build_prism_sbi_panel()[6]):
+        small, big = (build_shared_simulation_bank(sf, n, 912) for n in (32, 64))
+        assert np.isfinite(sf.base.prior_log_density(small.thetas[0]))
+        assert sf.base.simulate(small.thetas[0], np.random.default_rng(31)).shape == (sf.obs_dim,)
+        np.testing.assert_array_equal(small.thetas, big.thetas[:32])
+        np.testing.assert_array_equal(small.ys_dense, big.ys_dense[:32])
+        np.testing.assert_array_equal(small.ys_fixed, big.ys_fixed[:32])
+        if sf.variable_n_range:
+            np.testing.assert_array_equal(small.lengths, big.lengths[:32])
+            assert len(np.unique(small.lengths)) > 1
+        if sf is tasks[1]:
+            trials = np.concatenate(small.ys_sets)
+            assert len(np.unique(trials[:, 0])) == 8
+            censored = trials[:, 4].astype(bool)
+            assert censored.any() and (~censored).any()
+            assert (trials[censored, 2] == 0).all() and (trials[censored, 3] == 1.8).all()
+            assert np.all(np.abs(trials[~censored, 2]) == 1)
+
+
+def test_frontier_oracle_gradients_and_permutation_symmetry():
+    from apin_eval.prism_eval import build_prism_frontier_amortized_families
+
+    rng = np.random.default_rng(99)
+    for sf in build_prism_frontier_amortized_families():
+        theta = sf.base.sample_prior(3, rng)
+        ys = sf.base.simulate(theta, rng)
+        for x, y in zip(theta, ys, strict=True):
+            oracle = sf.base.make_oracle(y)
+            lp, grad = oracle.log_density_gradient(x)
+            assert lp == pytest.approx(oracle.log_joint(x[None])[0], abs=1e-10)
+            shift = 1e-6 * np.eye(sf.theta_dim)
+            fd = (oracle.log_joint(x + shift) - oracle.log_joint(x - shift)) / 2e-6
+            assert np.max(np.abs(grad - fd)) < 1e-6
+            np.testing.assert_allclose(oracle.gradient_batch(x[None])[0], grad, atol=1e-10)
+        if sf.obs_kind == "sequence_1d":
+            permuted = x.copy()
+            permuted[:16] = x[:16].reshape(4, 4)[::-1].ravel()
+            assert oracle.log_joint(permuted[None])[0] == pytest.approx(lp)
+            permuted[3] = -1
+            assert oracle.log_joint(permuted[None])[0] == -math.inf
+            assert oracle.log_density_gradient(permuted)[0] == -math.inf
+
+
+def test_frontier_inverse_reference_matches_gaussian_conditioning():
+    from apin_eval.prism_eval import build_prism_frontier_amortized_families
+    from apin_eval.prism_frontier import inverse_design
+
+    sf, _ = build_prism_frontier_amortized_families()
+    a, noise = inverse_design()
+    np.testing.assert_allclose(np.linalg.svd(a, compute_uv=False), np.geomspace(1, 1e-3, 64))
+    assert noise[0, 1] > 0
+    y = np.random.default_rng(712).normal(size=128)
+    gain = np.linalg.solve(a @ a.T + noise, a).T
+    mean = gain @ y
+    covariance = np.eye(64) - gain @ a
+
+    class Standardized:
+        # A deterministic sigma-point set with exactly zero mean and unit covariance.
+        def standard_normal(self, size):
+            assert size == (128, 64)
+            return np.vstack((np.eye(64), -np.eye(64))) * 8
+
+    reference = sf.reference_posterior(y, 128, Standardized())
+    np.testing.assert_allclose(reference.mean(axis=0), mean, atol=1e-10)
+    np.testing.assert_allclose(np.cov(reference.T, bias=True), covariance, atol=1e-10)
+
+
+def test_track_c_reuses_identical_fit_for_raw_and_polished(monkeypatch):
+    from apin_eval.prism_eval import (
+        build_shared_simulation_bank,
+        build_shared_test_bank,
+        evaluate_frozen_banks,
+    )
+
+    sf = build_prism_amortized_panel()[0]
+    fits, queries = [], []
+
+    class Probe:
+        method_id = "probe"
+
+        def fit_from_bank(self, bank, rng):
+            fits.append(object())
+            return fits[-1], bank.n_sim
+
+        def infer(self, artifact, family, y_obs, oracle, infer_budget, rng):
+            assert oracle is None
+            queries.append((artifact, infer_budget))
+            return RepeatedInferenceOutput(
+                draws=rng.normal(size=(infer_budget, family.theta_dim)),
+                log_q_fn=lambda x: -0.5 * (x @ x + family.theta_dim * math.log(2 * math.pi)),
+            )
+
+    base = Probe()
+    methods = [OraclePolishedMethodWrapper(base), PriorOnlyNegativeControl(), base]
+    bank = build_shared_simulation_bank(sf, 64, 810)
+    test = build_shared_test_bank(sf, 3, 24, 0, 810)
+    _, rows = evaluate_frozen_banks(sf, methods, bank, [test], 24, 810)
+    assert len(fits) == 1
+    assert all(art is queries[0][0] and art.payload is fits[0] for art, _ in queries)
+    assert [n for _, n in queries] == [1024] * 4 + [24] * 4
+    assert [row.method_id for row in rows] == [m.method_id for m in methods]
+    assert rows[0].mean_heldout_log_q is None and np.isfinite(rows[2].mean_heldout_log_q)
+    assert rows[0].train_wall_s == rows[2].train_wall_s
+    assert all(np.isfinite(row.mean_energy_score) and row.status == "ok" for row in rows)
+
+    raw = PrismContender(enable_oracle_polish=False)
+    raw.method_id = "prism_raw"
+    polished = PrismContender(enable_oracle_polish=True)
+    monkeypatch.setenv("NUMENOMICS_PRISM_BACKEND", "python")
+    monkeypatch.setattr(polished, "fit_from_bank", lambda *_: pytest.fail("duplicate Prism fit"))
+    _, rows = evaluate_frozen_banks(sf, [raw, polished], bank, [test], 24, 810)
+    assert rows[0].train_wall_s == rows[1].train_wall_s
+    assert all(r.backend == "python_fallback" and r.ood_score_max >= r.ood_score_mean >= 0 for r in rows)
+
+
+def test_cli_frontier_export_and_snapshot_cap(tmp_path, monkeypatch):
+    import json
+
+    from scripts import colab_bench_prism_sbi as cli
+    from scripts import export_v3_site_data as export
+
+    path = tmp_path / "prism_sbi_benchmark.json"
+    cli.main(
+        [
+            "--panel",
+            "frontier",
+            "--methods",
+            "prior_only_control",
+            "--budgets",
+            "32",
+            "--n-eval",
+            "3",
+            "--n-draws",
+            "16",
+            "--n-ref-cases",
+            "0",
+            "--output",
+            str(path),
+        ]
+    )
+    report = json.loads(path.read_text())
+    assert len(report["track_a_sbi"]) == len(report["track_c_amortized"]) == 2
+    assert report["config"]["timeout_s"] == 0
+    for track in ("track_a_sbi", "track_c_amortized"):
+        assert all(r["split"] == "frontier" and r["status"] == "ok" for r in report[track])
+    for src in export.COLAB_DIR.glob("*.json"):
+        if src.name != path.name:
+            (tmp_path / src.name).symlink_to(src)
+    monkeypatch.setattr(export, "COLAB_DIR", tmp_path)
+    monkeypatch.setattr(export, "sync_public_sources", lambda: None)
+    out = tmp_path / "v3_baseline.json"
+    assert export.main(["--out", str(out)]) == 0
+    assert out.stat().st_size < 500_000
+    index = json.loads(out.read_text())["prism_frontier"]
+    cells = json.loads((tmp_path / index["file"]).read_text())["cells"]
+    assert index["n_cells"] == len(cells)
+    assert sum(row["report"] == path.name for row in cells) == 4
+    assert sorted({row["family_id"] for row in cells}) == index["families"]
+
+
+def test_simformer_token_budget_and_observation_chunking(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from apin_eval.prism_eval import SbiPeerMethod, build_prism_frontier_panel, build_shared_simulation_bank
+
+    calls = []
+
+    class Trainer:
+        def __init__(self, **options):
+            assert len(options["posterior_latent_idx"]) == 32
+            assert len(options["posterior_observed_idx"]) == 128
+
+        def append_simulations(self, theta):
+            assert theta.shape == (32, 160)
+
+        def train(self, training_batch_size):
+            assert 0 < training_batch_size < 32
+            return self
+
+        def build_posterior(self, estimator):
+            return self
+
+        def sample_batched(self, shape, *, x, **kwargs):
+            calls.append(len(x))
+            return Tensor(np.zeros((*shape, len(x), 32)))
+
+    class Tensor:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.arr
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            Tensor=Tensor,
+            cuda=SimpleNamespace(is_available=lambda: False),
+            manual_seed=lambda seed: None,
+            float32=np.float32,
+            as_tensor=lambda x, **kwargs: x,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "sbi.inference", SimpleNamespace(FlowMatchingSimformer=Trainer))
+    monkeypatch.setitem(sys.modules, "sbi.neural_nets", SimpleNamespace())
+    darcy, _, inverse, _ = build_prism_frontier_panel()
+    peer = SbiPeerMethod(method_kind="simformer")
+    _, rows = evaluate_structured_panel_family(darcy, [peer], n_sim=32, n_eval=5, n_draws=8, n_ref_cases=0)
+    assert rows[0].status == "ok" and calls == [2, 2, 1, 1]
+    with pytest.raises(ValueError, match="unsupported token budget.*192.*160"):
+        peer.fit_from_bank(build_shared_simulation_bank(inverse, 32, 1), np.random.default_rng(42))
+
+
+def test_score_error_metadata_and_jax_cache_cleanup(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    clears, failures = [], []
+
+    class Failure:
+        method_id = "failed_score"
+
+        def fit_from_bank(self, bank, rng):
+            return {"hardware_used": "cuda"}, bank.n_sim
+
+        def infer(self, *args):
+            raise MemoryError("allocation failed")
+
+    monkeypatch.setitem(sys.modules, "jax", SimpleNamespace(clear_caches=lambda: clears.append(True)))
+    evaluate_structured_panel_family(
+        build_prism_sbi_panel()[0],
+        [PriorOnlyNegativeControl(), Failure()],
+        n_sim=32,
+        n_eval=3,
+        n_draws=12,
+        n_ref_cases=0,
+        on_error=lambda *args, **kw: failures.append(kw),
+    )
+    assert clears == [True]
+    (failure,) = failures
+    assert failure["phase"] == "score" and failure["elapsed_s"] >= 0
+    assert failure["hardware_used"] == "cuda"
+
+
+def test_depleted_final_bridge_rejuvenates_without_neural_density_calls():
+    from apin_eval.prism_eval import SharedTemperedOraclePolisher, build_prism_frontier_amortized_families
+
+    sf, _ = build_prism_frontier_amortized_families()
+    rng = np.random.default_rng(42)
+    theta = sf.base.sample_prior(1024, rng)
+    oracle = sf.base.make_oracle(sf.base.simulate(theta[0], rng))
+    sizes = []
+
+    def log_q(x):
+        sizes.append(len(x))
+        return -0.5 * (np.sum(x**2, axis=1) + x.shape[1] * math.log(2 * math.pi))
+
+    out = SharedTemperedOraclePolisher(max_stages=1)(
+        RepeatedInferenceOutput(draws=theta, log_q_batch=log_q), oracle, 64, rng
+    )
+    assert sizes == [1024]
+    assert np.isfinite(out.draws).all()
+    assert len(np.unique(out.draws, axis=0)) > 48
