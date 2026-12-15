@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from importlib import import_module, metadata
 
@@ -262,11 +263,22 @@ def _bernoulli(model, x, y, q):
     )
 
 
+def _pfn_device() -> str:
+    dev = (os.environ.get("APIN_PFN_DEVICE") or "auto").strip().lower()
+    if dev in ("cpu", "cuda"):
+        return dev
+    try:
+        torch = _package("torch")
+        return "cuda" if bool(torch.cuda.is_available()) else "cpu"
+    except Exception:
+        return "cpu"
+
+
 def _tabpfn_model(binary):
     package = _package("tabpfn")
     version = _package("tabpfn.constants").ModelVersion.V2
     cls = package.TabPFNClassifier if binary else package.TabPFNRegressor
-    return cls.create_default_for_version(version, device="cpu", random_state=0)
+    return cls.create_default_for_version(version, device=_pfn_device(), random_state=0)
 
 
 def _bar_arrays(model, q):
@@ -308,12 +320,13 @@ class EpICLLaw:
 
     def __init__(self, x, y, q, *, copula=False):
         epicl = _package("epicl")
+        dev = _pfn_device()
         if copula:
             model = epicl.EpiCopulaRegressor(
-                marginals=_TabPFNMarginals(), device="cpu", random_state=0
+                marginals=_TabPFNMarginals(), device=dev, random_state=0
             )
         else:
-            model = epicl.EpICLRegressor(device="cpu", random_state=0)
+            model = epicl.EpICLRegressor(device=dev, random_state=0)
         try:
             model.fit(frozen(x).copy(), frozen(y).copy())
         except (ImportError, OSError) as exc:

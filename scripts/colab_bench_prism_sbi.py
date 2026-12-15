@@ -16,6 +16,9 @@ from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("KERAS_BACKEND", "jax")
+
 APIN_ROOT = Path(__file__).resolve().parents[1]
 if str(APIN_ROOT) not in sys.path:
     sys.path.insert(0, str(APIN_ROOT))
@@ -27,6 +30,8 @@ from apin_eval.prism_eval import (
     RepairedAegisJaxMethod,
     SbiPeerMethod,
     build_prism_amortized_panel,
+    build_prism_frontier_amortized_families,
+    build_prism_frontier_sbi_families,
     build_prism_sbi_panel,
     build_robustness_test_banks,
     build_shared_simulation_bank,
@@ -40,17 +45,18 @@ from apin_eval.contenders.sbi_contender import CascadeRepeatedSolver
 
 
 def _methods(oracle, selection):
+    npe = AmortizedNPESolver()
     core = [
         PriorOnlyNegativeControl(),
         FrozenBankAbcBaseline(),
-        AmortizedNPESolver(),
+        npe,
         CascadeRepeatedSolver(),
         PrismContender(polish_with_oracle=oracle),
     ]
     if oracle:
         raw = PrismContender(polish_with_oracle=False)
         raw.method_id = "prism_raw"
-        core.extend([raw, OraclePolishedMethodWrapper(AmortizedNPESolver())])
+        core.extend([raw, OraclePolishedMethodWrapper(npe)])
     if selection == "fast_core":
         return core
     peers = [
@@ -110,7 +116,13 @@ def _environment():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--split", choices=("dev", "holdout", "all"), default="dev")
+    parser.add_argument(
+        "--panel",
+        "--split",
+        choices=("dev", "holdout", "all", "frontier", "full"),
+        default="dev",
+        help="all includes dev and holdout, full also includes frontier",
+    )
     parser.add_argument("--methods", default="all", help="all, fast_core or comma-separated method IDs")
     parser.add_argument("--budgets", default="1000,5000")
     parser.add_argument("--tracks", default="sbi,amortized", help="sbi,amortized,robustness")
@@ -134,15 +146,22 @@ def main(argv=None):
     known = {m.method_id for m in _methods(True, "all")}
     if args.methods not in {"all", "fast_core"} and _csv(args.methods) - known:
         parser.error(f"unknown methods {sorted(_csv(args.methods) - known)}")
-    os.environ.setdefault("KERAS_BACKEND", "jax")
-    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     families = _csv(args.families)
-    panel = list(build_prism_sbi_panel(split=args.split)) if tracks & {"sbi", "robustness"} else []
-    if args.split != "holdout":
+    panel = []
+    if args.panel != "frontier":
+        split = "all" if args.panel == "full" else args.panel
+        if tracks & {"sbi", "robustness"}:
+            panel.extend(build_prism_sbi_panel(split=split))
+        if split != "holdout":
+            if "amortized" in tracks:
+                panel.extend(build_prism_amortized_panel())
+            if "robustness" in tracks:
+                panel.append(make_exchangeable_normal_varn_structured())
+    if args.panel in {"frontier", "full"}:
+        if tracks & {"sbi", "robustness"}:
+            panel.extend(build_prism_frontier_sbi_families())
         if "amortized" in tracks:
-            panel.extend(build_prism_amortized_panel())
-        if "robustness" in tracks:
-            panel.append(make_exchangeable_normal_varn_structured())
+            panel.extend(build_prism_frontier_amortized_families())
     if families - {s.family_id for s in panel}:
         parser.error("selected family unavailable for these tracks and split")
     output = Path(args.output)
@@ -167,7 +186,7 @@ def main(argv=None):
         tmp.replace(output)
         print(json.dumps(row), flush=True)
 
-    def error(method, scenario, exc):
+    def error(method, scenario, exc, *, phase, elapsed_s, hardware_used):
         record(
             {
                 "method_id": method,
@@ -177,6 +196,9 @@ def main(argv=None):
                 "family_id": sf.family_id,
                 "split": sf.split,
                 "status": f"error:{type(exc).__name__}: {exc}",
+                "phase": phase,
+                "elapsed_s": elapsed_s,
+                "hardware_used": hardware_used,
             }
         )
 

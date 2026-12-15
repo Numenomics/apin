@@ -31,22 +31,23 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-REV = "v05_sota"
-DATE = "2026-12-14"
-LABEL = "Numenomics v0.5 — apin SOTA bake-off (Referee v2)"
-HARDWARE_BADGE = "apin bake-off · cpu-1/cpu-8/GPU"
+REV = "v052_sota"
+DATE = "2026-12-15"
+LABEL = "Numenomics v0.5.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
+HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
-MAX_BYTES = 190_000
-MAX_SBI_BYTES = 160_000
-MAX_PFN_BYTES = 80_000
+MAX_BYTES = 240_000
+MAX_SBI_BYTES = 180_000
+MAX_PFN_BYTES = 150_000
 
 EVAL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_APIN_DIR = EVAL_ROOT.parent / "flywheel" / "baselines"
+RELEASES_MANIFEST = EVAL_ROOT / "web" / "data" / "releases.json"
 DEFAULT_OUT = EVAL_ROOT / "web" / "data" / "releases" / f"{REV}.json"
-PRISM_SBI_OUT_NAME = "v05_prism_sbi.json"
+PRISM_SBI_OUT_NAME = "v052_prism_sbi.json"
 DEFAULT_SBI_OUT = EVAL_ROOT / "web" / "data" / "releases" / PRISM_SBI_OUT_NAME
-PFN_PPD_OUT_NAME = "v05_pfn_ppd.json"
+PFN_PPD_OUT_NAME = "v052_pfn_ppd.json"
 DEFAULT_PFN_OUT = EVAL_ROOT / "web" / "data" / "releases" / PFN_PPD_OUT_NAME
 
 RUN_SCHEMA = "apin.run.v1"
@@ -61,6 +62,14 @@ SEEDS = 2  # replicates per (case, method) in every bake-off document
 # (suite, file). The suite is "<hardware_profile>/<split>" and is checked
 # against the document's own fields. Never glob: order and membership are the
 # release's provenance.
+CPU_FILE_SPECS = (
+    ("dev", "sota_bakeoff_cpu1_dev.json", "cpu-1"),
+    ("val", "sota_bakeoff_cpu1_val.json", "cpu-1"),
+    ("holdout", "sota_bakeoff_cpu1_holdout.json", "cpu-1"),
+    ("dev", "sota_bakeoff_cpun_dev.json", None),
+    ("val", "sota_bakeoff_cpun_val.json", None),
+    ("holdout", "sota_bakeoff_cpun_holdout.json", None),
+)
 CPU_FILES = (
     ("cpu-1/dev", "sota_bakeoff_cpu1_dev.json"),
     ("cpu-1/val", "sota_bakeoff_cpu1_val.json"),
@@ -74,7 +83,7 @@ GPU_FILES = (
     ("gpu-T4/val", "sota_bakeoff_gput4_val.json"),
     ("gpu-T4/holdout", "sota_bakeoff_gput4_holdout.json"),
 )
-FRIENDS = ("cpu-8/applied", "sota_bakeoff_friends_applied.json")
+FRIENDS = ("applied", "sota_bakeoff_friends_applied.json")
 
 NUMENOMICS_WORKER = "numenomics:/content/numenomics/target/release/numenomics-worker"
 METHOD_ALIASES = {NUMENOMICS_WORKER: "numenomics"}
@@ -163,6 +172,8 @@ def dim_of(case_id: str) -> int | None:
 
 
 def canonical_method(raw: str) -> str:
+    if raw.startswith("numenomics:"):
+        return "numenomics"
     method = METHOD_ALIASES.get(raw, raw)
     if not method or ":" in method or "/" in method:
         raise ValueError(f"method id {raw!r} has no canonical form")
@@ -177,26 +188,45 @@ def _read(path: pathlib.Path) -> Any:
 # apin.run.v1: load, decode and verify
 # ---------------------------------------------------------------------------
 
-def load_run(path: pathlib.Path, suite: str) -> dict[str, Any]:
-    """Read one ``apin.run.v1`` document and check it is the suite it is listed as."""
-    profile, split = suite.split("/", 1)
+def doc_seeds(doc: dict[str, Any]) -> int:
+    if isinstance(doc.get("n_seeds"), int) and int(doc["n_seeds"]) > 0:
+        return int(doc["n_seeds"])
+    n_cases = len(doc.get("case_ids") or ())
+    n_methods = len(doc.get("methods") or ())
+    n_cells = len(doc.get("cells") or ())
+    if n_cases > 0 and n_methods > 0 and n_cells % (n_cases * n_methods) == 0 and n_cells > 0:
+        return n_cells // (n_cases * n_methods)
+    return SEEDS
+
+
+def load_run_dynamic(path: pathlib.Path, expected_split: str, expected_profile: str | None = None) -> tuple[dict[str, Any], str]:
+    """Read one ``apin.run.v1`` document and resolve its ``<hardware_profile>/<split>`` suite."""
     doc = _read(path)
     if doc.get("schema") != RUN_SCHEMA:
         raise ValueError(f"{path.name}: schema {doc.get('schema')!r}, expected {RUN_SCHEMA!r}")
-    if doc.get("hardware_profile") != profile or doc.get("split") != split:
+    prof = str(doc.get("hardware_profile") or "")
+    split = str(doc.get("split") or "")
+    if split != expected_split or (expected_profile is not None and prof != expected_profile) or not prof.startswith("cpu-"):
         raise ValueError(
-            f"{path.name}: hardware_profile/split is {doc.get('hardware_profile')!r}/{doc.get('split')!r}, "
-            f"expected {profile!r}/{split!r}"
+            f"{path.name}: hardware_profile/split is {prof!r}/{split!r}, "
+            f"expected {expected_profile or 'cpu-*'!r}/{expected_split!r}"
         )
     if doc.get("quarantined_shards") or doc.get("quarantine_policy") != "excluded":
         raise ValueError(
             f"{path.name}: quarantined shards {doc.get('quarantined_shards')!r}; "
             "a drift-quarantined document cannot be exported"
         )
+    return doc, f"{prof}/{split}"
+
+
+def load_run(path: pathlib.Path, suite: str) -> dict[str, Any]:
+    """Read one ``apin.run.v1`` document and check it is the suite it is listed as."""
+    profile, split = suite.split("/", 1)
+    doc, _ = load_run_dynamic(path, split, profile)
     return doc
 
 
-def decode_cell_id(cell_id: Any, n_cases: int, n_methods: int, name: str) -> tuple[int, int, int]:
+def decode_cell_id(cell_id: Any, n_cases: int, n_methods: int, name: str, n_seeds: int = SEEDS) -> tuple[int, int, int]:
     """``b%04d-m%d`` -> (seed, case index, method index).
 
     ``b`` counts (seed, case) blocks and ``m`` is the method slot, so
@@ -209,7 +239,7 @@ def decode_cell_id(cell_id: Any, n_cases: int, n_methods: int, name: str) -> tup
     block, method = int(match.group(1)), int(match.group(2))
     if cid != "b%04d-m%d" % (block, method):
         raise ValueError(f"{name}: cell_id {cid!r} is not in canonical b%04d-m%d form")
-    if block >= n_cases * SEEDS or method >= n_methods:
+    if block >= n_cases * n_seeds or method >= n_methods:
         raise ValueError(f"{name}: cell_id {cid!r} lies outside the plan")
     return block // n_cases, block % n_cases, method
 
@@ -217,21 +247,22 @@ def decode_cell_id(cell_id: Any, n_cases: int, n_methods: int, name: str) -> tup
 def decode_cells(doc: dict[str, Any], name: str) -> dict[tuple[str, str], list[dict[str, Any]]]:
     """Decode the columnar ``cells`` rows into seed rows keyed by (case, method)."""
     case_ids, methods = doc["case_ids"], doc["methods"]
+    n_seeds = doc_seeds(doc)
     if tuple(doc.get("cells_columns") or ()) != CELLS_COLUMNS:
         raise ValueError(f"{name}: unexpected cells_columns {doc.get('cells_columns')!r}")
     rows = doc.get("cells") or []
-    expected = len(case_ids) * len(methods) * SEEDS
+    expected = len(case_ids) * len(methods) * n_seeds
     if len(rows) != expected:
         raise ValueError(
             f"{name}: {len(rows)} cells, expected {len(case_ids)} cases × "
-            f"{len(methods)} methods × {SEEDS} seeds = {expected}"
+            f"{len(methods)} methods × {n_seeds} seeds = {expected}"
         )
     out: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in rows:
         if len(row) != len(CELLS_COLUMNS):
             raise ValueError(f"{name}: cell row {row!r} does not match cells_columns")
         cell = dict(zip(CELLS_COLUMNS, row))
-        seed, ci, mi = decode_cell_id(cell["cell_id"], len(case_ids), len(methods), name)
+        seed, ci, mi = decode_cell_id(cell["cell_id"], len(case_ids), len(methods), name, n_seeds=n_seeds)
         if cell["quarantined"] != 0:
             raise ValueError(f"{name}: cell {cell['cell_id']} is marked quarantined")
         out.setdefault((case_ids[ci], methods[mi]), []).append({
@@ -241,8 +272,8 @@ def decode_cells(doc: dict[str, Any], name: str) -> dict[tuple[str, str], list[d
         })
     for (case, method), seeds in out.items():
         got = sorted(s["seed"] for s in seeds)
-        if got != list(range(SEEDS)):
-            raise ValueError(f"{name}: {case}/{method} has seeds {got}, expected 0..{SEEDS - 1}")
+        if got != list(range(n_seeds)):
+            raise ValueError(f"{name}: {case}/{method} has seeds {got}, expected 0..{n_seeds - 1}")
     return out
 
 
@@ -341,11 +372,7 @@ def unmeasured(n: int) -> dict[str, list[None]]:
 
 
 def cpu_cell(agg: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[dict[str, Any], float | None]:
-    """Lean cell for one (case, method), plus the raw headline Bias-ESS it came from.
-
-    R-hat, divergences and the moment errors are not measured by
-    ``apin.run.v1``. They stay null and the gate with them: unmeasured, not failed.
-    """
+    """Lean cell for one (case, method), plus the raw headline Bias-ESS it came from."""
     rows = sorted(rows, key=lambda r: r["seed"])
     seeds: dict[str, Any] = {
         "status": [str(r["status"]) for r in rows],
@@ -358,10 +385,23 @@ def cpu_cell(agg: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[dict[str,
     if any(r["n_rel"] != IID_SIZES.get(r["rung"] or "none") for r in rows):
         seeds["n_rel"] = [r["n_rel"] for r in rows]
     seeds.update(unmeasured(len(rows)))
+    raw_divs = agg.get("seed_divs")
+    if isinstance(raw_divs, list) and len(raw_divs) == len(rows) and any(v is not None for v in raw_divs):
+        seeds["divs"] = [int(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None for v in raw_divs]
+    raw_rhat = agg.get("seed_max_rhat")
+    if isinstance(raw_rhat, list) and len(raw_rhat) == len(rows) and any(v is not None for v in raw_rhat):
+        seeds["max_rhat"] = [r6(v) for v in raw_rhat]
+    fin_divs = [v for v in seeds["divs"] if v is not None]
+    fin_rhat = [v for v in seeds["max_rhat"] if v is not None]
+    gate: bool | None = None
+    if fin_divs and fin_rhat:
+        gate = bool(statistics.median(fin_rhat) <= 1.01 and statistics.median(fin_divs) == 0)
     cell: dict[str, Any] = {"seeds": seeds}
     context = apin_context(agg)
+    if agg.get("rmst_precision_s") is not None:
+        context["rmst_precision_s"] = r6(agg["rmst_precision_s"])
     raw = context["bias_ess"]
-    cell.update(gate=None, apin=context, min_ess=raw)
+    cell.update(gate=gate, apin=context, min_ess=raw)
     return cell, raw
 
 
@@ -401,17 +441,17 @@ def gpu_cell(rec: dict[str, Any], case: str) -> tuple[dict[str, Any], float | No
         raise ValueError(f"{rec.get('method')!r}: expected one scored row for {case!r}")
     row = scored[0]
     parts = str(row.get("ok", "")).split("/")
-    if len(parts) != 2 or int(parts[1]) != SEEDS or not 0 <= int(parts[0]) <= SEEDS:
-        raise ValueError(f"{rec['method']!r}: cannot read {SEEDS} runs from ok={row.get('ok')!r}")
-    n_ok = int(parts[0])
+    if len(parts) != 2 or int(parts[1]) < 1 or not 0 <= int(parts[0]) <= int(parts[1]):
+        raise ValueError(f"{rec['method']!r}: cannot read replicate runs from ok={row.get('ok')!r}")
+    n_ok, n_gpu_seeds = int(parts[0]), int(parts[1])
     wall = finite(row.get("wall_s"))
     if wall is None or abs(wall - float(rec["wall_s_median"])) > WALL_TOL:
         raise ValueError(f"{rec['method']!r}: case wall_s disagrees with wall_s_median {rec.get('wall_s_median')!r}")
     cell: dict[str, Any] = {
-        "seeds": {"status": ["ok"] * n_ok + ["incomplete"] * (SEEDS - n_ok), "time_s": [None] * SEEDS},
+        "seeds": {"status": ["ok"] * n_ok + ["incomplete"] * (n_gpu_seeds - n_ok), "time_s": [None] * n_gpu_seeds},
         "time_s": wall,
     }
-    cell["seeds"].update(unmeasured(SEEDS))
+    cell["seeds"].update(unmeasured(n_gpu_seeds))
     rhat = finite(row.get("max_split_rhat"))
     if rhat is not None:
         cell["max_rhat"] = rhat
@@ -555,10 +595,15 @@ def _sbi_cell(raw: dict[str, Any], name: str) -> dict[str, Any]:
         ("train_wall_s", "train_s"),
         ("batch_infer_ms_per_obs", "infer_ms"),
         ("worst_stratum_es", "worst_es"),
+        ("total_wall_k1000_s", "k1000_s"),
     ):
         val = r6(raw.get(src))
         if val is not None:
             out[dst] = val
+    if raw.get("backend"):
+        out["backend"] = str(raw["backend"])
+    if raw.get("hardware_used"):
+        out["hardware_used"] = str(raw["hardware_used"])
     return out
 
 
@@ -767,7 +812,7 @@ def pfn_ppd_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
         })
 
     env = doc.get("environment") or {}
-    return {
+    out_block: dict[str, Any] = {
         "provenance": {
             "file": name,
             "schema_version": PFN_PPD_SCHEMA,
@@ -781,12 +826,40 @@ def pfn_ppd_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
             "draws": doc.get("draws"),
             "worker_sha256": env.get("worker_sha256"),
             "worker_protocol": env.get("worker_protocol"),
+            **({"numenomics_git_sha": env["numenomics_git_sha"]} if env.get("numenomics_git_sha") else {}),
+            **({"torch_device": env["torch_device"]} if env.get("torch_device") else {}),
+            **({"cuda_device": env["cuda_device"]} if env.get("cuda_device") else {}),
             "packages": env.get("packages"),
         },
         "declared_methods": list(PFN_DECLARED_METHODS),
         "blind_methods": list(PFN_BLIND_METHODS),
         "targets": targets,
     }
+    raw_pi = doc.get("paired_intervals")
+    if isinstance(raw_pi, dict):
+        cleaned_pi: dict[str, list[dict[str, Any]]] = {}
+        for track_key in ("declared_k10_vs_numenomics_pfn", "blind_vs_numenomics_pfn_auto"):
+            items = raw_pi.get(track_key)
+            if not isinstance(items, list):
+                continue
+            track_out = []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                entry: dict[str, Any] = {
+                    "family": it.get("family"),
+                    "hero": it.get("hero"),
+                    "comparator": it.get("comparator"),
+                }
+                for mkey in ("energy", "joint_nll", "marginal_crps"):
+                    mv = it.get(mkey)
+                    if isinstance(mv, dict):
+                        entry[mkey] = {k: (r6(v) if isinstance(v, (int, float)) else v) for k, v in mv.items()}
+                track_out.append(entry)
+            cleaned_pi[track_key] = track_out
+        if cleaned_pi:
+            out_block["paired_intervals"] = cleaned_pi
+    return out_block
 
 
 # ---------------------------------------------------------------------------
@@ -828,11 +901,13 @@ EXCLUDED_FILES: tuple[dict[str, Any], ...] = (
 
 
 def excluded_entries(apin_dir: pathlib.Path) -> list[dict[str, Any]]:
-    inputs = {name for _, name in CPU_FILES + GPU_FILES + (FRIENDS,)}
+    inputs = {name for _, name, _ in CPU_FILE_SPECS} | {name for _, name in GPU_FILES} | {FRIENDS[1]}
     out = []
     for spec in EXCLUDED_FILES:
         if spec["file"] in inputs:
             raise ValueError(f"{spec['file']} is listed as both an input and an exclusion")
+        if not (apin_dir / spec["file"]).exists():
+            continue
         check: Callable[[pathlib.Path, pathlib.Path], dict[str, Any] | None] = spec["evidence"]
         out.append({
             "file": spec["file"], "suite": spec["suite"], "reason": spec["reason"],
@@ -851,8 +926,8 @@ def _xfmt(value: float | None) -> str:
     return f"{value:.2f}×" if value < 10 else f"{value:.0f}×"
 
 
-def build_summary(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Scoreboard in the legacy five-column shape. Nothing is pooled across estimators."""
+def build_summary(targets: list[dict[str, Any]], friends: dict[str, Any] | None = None, n_seeds: int = SEEDS) -> list[dict[str, Any]]:
+    """Scoreboard across diagnostic CPU/GPU targets and applied classical/BNN models."""
     lanes = []
     for lane, hero in (("CPU", CPU_HERO), ("GPU", GPU_HERO)):
         cells = [t["methods"][hero] for t in targets if hero in t["methods"]]
@@ -864,34 +939,106 @@ def build_summary(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ))
     ok = sum(o for _, o, _ in lanes)
     total = sum(n for _, _, n in lanes)
+
+    hero_gates: list[tuple[str, bool]] = []
+    for lane, hero in (("CPU", CPU_HERO), ("GPU", GPU_HERO)):
+        for t in targets:
+            c = t["methods"].get(hero)
+            if not c:
+                continue
+            if isinstance(c.get("gate"), bool):
+                hero_gates.append((lane, bool(c["gate"])))
+            elif isinstance(c.get("max_rhat"), (int, float)) and c["seeds"].get("divs") and any(v is not None for v in c["seeds"]["divs"]):
+                divs_fin = [v for v in c["seeds"]["divs"] if v is not None]
+                hero_gates.append((lane, bool(float(c["max_rhat"]) <= 1.01 and statistics.median(divs_fin) == 0)))
+    if hero_gates:
+        conv_wins = sum(1 for _, g in hero_gates if g)
+        conv_total = len(hero_gates)
+        conv_by_lane = []
+        for lane in ("CPU", "GPU"):
+            lg = [g for ln, g in hero_gates if ln == lane]
+            if lg:
+                conv_by_lane.append(f"{lane} {sum(1 for g in lg if g)}/{len(lg)}")
+        conv_entry = {
+            "key": "conv", "tab": "paper", "label": "Convergence", "shape": "R̂ ≤ 1.01 · 0 div",
+            "headline": f"{conv_wins}/{conv_total}", "wins": conv_wins, "total": conv_total,
+            "sub": " · ".join(conv_by_lane) if conv_by_lane else f"{conv_wins}/{conv_total} diagnostic models",
+            "criterion": f"median rank-normalised split R̂ ≤ 1.01 ∧ median divs = 0 · {n_seeds} seeds per model",
+        }
+    else:
+        conv_entry = {
+            "key": "conv", "tab": "paper", "label": "Convergence", "shape": "R̂ ≤ 1.01 · 0 div",
+            "headline": "—", "wins": 0, "total": 0, "sub": "R̂ and divergences not recorded",
+            "criterion": "median rank-normalised R̂ ≤ 1.01 ∧ divs = 0 · unmeasured in apin.run.v1",
+        }
+
     entries: list[dict[str, Any]] = [{
         "key": "complete", "tab": "paper", "label": "Completion",
         "shape": "runs that finished with status ok",
         "headline": f"{ok}/{total}", "wins": ok, "total": total,
         "sub": " · ".join(f"{lane} {o}/{n}" for lane, o, n in lanes),
-        "criterion": "numenomics cells with status ok ÷ cells collected · 2 seeds per model",
-    }, {
-        "key": "conv", "tab": "paper", "label": "Convergence", "shape": "R̂ ≤ 1.01 · 0 div",
-        "headline": "—", "wins": 0, "total": 0, "sub": "R̂ and divergences not recorded",
-        "criterion": "median rank-normalised R̂ ≤ 1.01 ∧ divs = 0 · unmeasured in apin.run.v1",
-    }]
-    by_comparator: dict[str, list[float | None]] = {}
+        "criterion": f"numenomics cells with status ok ÷ cells collected · {n_seeds} seeds per model",
+    }, conv_entry]
+
+    by_comparator: dict[str, list[tuple[str, float | None]]] = {}
     for target in targets:
+        lane_prof = str(target["suite"]).split("/", 1)[0]
         for comparator, metrics in target["rel"].items():
-            by_comparator.setdefault(comparator, []).append(metrics["min_ess"])
-    for comparator, values in by_comparator.items():
-        clean = [v for v in values if v is not None]
+            by_comparator.setdefault(comparator, []).append((lane_prof, metrics["min_ess"]))
+    for comparator, pairs in by_comparator.items():
+        clean = [v for _, v in pairs if v is not None]
         median = r6(statistics.median(clean)) if clean else None
         wins = sum(1 for v in clean if v >= 1.0)
+        by_lane: dict[str, list[float]] = {}
+        for lp, v in pairs:
+            if v is not None:
+                by_lane.setdefault(lp, []).append(v)
+        lane_subs = [f"{lp} {_xfmt(r6(statistics.median(vs)))}" for lp, vs in by_lane.items() if len(by_lane) > 1 and vs]
+        sub_tail = " · ".join(lane_subs) if lane_subs else "worst functional group"
         entries.append({
             "key": f"rel_{comparator}", "tab": "paper", "label": f"Bias-ESS ÷ {comparator}",
             "shape": f"Numenomics ÷ {comparator}", "headline": _xfmt(median), "value": median,
             "wins": wins, "total": len(clean),
-            "sub": f"≥1× on {wins}/{len(clean)} · worst functional group",
+            "sub": f"≥1× on {wins}/{len(clean)} · {sub_tail}",
             "criterion": "median Referee v2 Bias-ESS ratio · " + ", ".join(
                 dict.fromkeys(t["suite"] for t in targets if comparator in t["rel"])
             ),
         })
+
+    if friends:
+        hero_cl = [r for r in friends.get("classical", []) if r.get("method") == CPU_HERO]
+        hero_bnn = [r for r in friends.get("bnn_posterior", []) if r.get("method") == CPU_HERO]
+        app_cells = hero_cl + hero_bnn
+        if app_cells:
+            app_ok = sum(
+                1
+                for c in app_cells
+                if all(st == "ok" for st in c.get("seeds", {}).get("status", ()))
+                and (c.get("apin") or {}).get("reliability") == "ok"
+            )
+            app_tot = len(app_cells)
+            cl_ratios = [
+                r["rel"][CPU_COMPARATOR]["min_ess"]
+                for r in hero_cl
+                if isinstance((r.get("rel") or {}).get(CPU_COMPARATOR), dict)
+                and r["rel"][CPU_COMPARATOR].get("min_ess") is not None
+            ]
+            cl_med = _xfmt(r6(statistics.median(cl_ratios))) if cl_ratios else "—"
+            bnn_ok = sum(
+                1
+                for c in hero_bnn
+                if all(st == "ok" for st in c.get("seeds", {}).get("status", ()))
+                and (c.get("apin") or {}).get("reliability") == "ok"
+            )
+            entries.append({
+                "key": "applied", "tab": "paper", "label": "Applied & BNN",
+                "shape": f"{app_tot} applied posterior & BNN models",
+                "headline": f"{app_ok}/{app_tot}",
+                "wins": app_ok, "total": app_tot,
+                "sub": f"Classical ÷nutpie {cl_med} · BNN reliable {bnn_ok}/{len(hero_bnn)}",
+                "criterion": "Referee v2 reliable models on 4 classical hierarchical/GP models and 3 BNN predictive tasks",
+            })
+
     entries += [{
         "key": "highd", "tab": "highd", "label": "High-D", "shape": "0 targets",
         "headline": "—", "wins": 0, "total": 0, "sub": "not run in this bake-off",
@@ -942,8 +1089,27 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
                     methods.append(method)
             targets.append(target)
 
-    for suite, name in CPU_FILES:
-        doc = load_run(apin_dir / name, suite)
+    host_meta: dict[str, Any] = {}
+    engine_meta: dict[str, Any] = {"version": "0.5.2"}
+    detected_seeds: list[int] = []
+    raw_aliases: dict[str, str] = dict(METHOD_ALIASES)
+
+    for expected_split, name, expected_prof in CPU_FILE_SPECS:
+        doc, suite = load_run_dynamic(apin_dir / name, expected_split, expected_prof)
+        detected_seeds.append(doc_seeds(doc))
+        for raw_m in doc["methods"]:
+            if str(raw_m).startswith("numenomics:"):
+                raw_aliases[str(raw_m)] = "numenomics"
+        if doc.get("numenomics_git_sha") and not engine_meta.get("numenomics_git_sha"):
+            engine_meta["numenomics_git_sha"] = doc["numenomics_git_sha"]
+        if doc.get("worker_sha256") and not engine_meta.get("worker_sha256"):
+            engine_meta["worker_sha256"] = doc["worker_sha256"]
+        for sh in doc.get("shards") or ():
+            rt = sh.get("runtime") if isinstance(sh, dict) else None
+            if isinstance(rt, dict):
+                for rk, hk in (("cpu_model", "cpu_model"), ("physical_cores", "physical_cores"), ("cpu_count", "logical_cpus")):
+                    if rt.get(rk) and hk not in host_meta:
+                        host_meta[hk] = rt[rk]
         canonical = [canonical_method(m) for m in doc["methods"]]
         if cpu_methods is not None and canonical != cpu_methods:
             raise ValueError(f"{name}: methods {canonical} differ from the earlier documents {cpu_methods}")
@@ -977,24 +1143,36 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "generated_at": doc.get("generated_at"), "n_runs": len(doc.get("runs") or []),
         })
         add([gpu_target(doc, suite, name)])
+    if gpu and gpu.get("nvidia_smi"):
+        host_meta["gpu_model"] = str(gpu["nvidia_smi"]).split(",")[0].strip()
 
-    suite, name = FRIENDS
-    friends_doc = load_run(apin_dir / name, suite)
+    expected_f_split, name = FRIENDS
+    friends_doc, friends_suite = load_run_dynamic(apin_dir / name, expected_f_split)
     friends = friends_block(friends_doc, name)
     sources.append({
-        "file": name, "suite": suite, "schema": RUN_SCHEMA, "plan_id": friends_doc.get("plan_id"),
+        "file": name, "suite": friends_suite, "schema": RUN_SCHEMA, "plan_id": friends_doc.get("plan_id"),
         "n_cells": len(friends_doc["cells"]), "max_drift": _max_drift(friends_doc),
     })
 
     has_prism_sbi = (apin_dir / PRISM_SBI_FILE).is_file()
     if has_prism_sbi:
-        # Validate companion SBI payload during build_release too.
-        prism_sbi_block(_read(apin_dir / PRISM_SBI_FILE), PRISM_SBI_FILE)
+        prism_doc = _read(apin_dir / PRISM_SBI_FILE)
+        prism_sbi_block(prism_doc, PRISM_SBI_FILE)
+        hw = prism_doc.get("hardware") or {}
+        if hw.get("ffi_sha256"):
+            engine_meta["ffi_sha256"] = hw["ffi_sha256"]
 
     has_pfn_ppd = (apin_dir / PFN_PPD_FILE).is_file()
     if has_pfn_ppd:
-        pfn_ppd_block(_read(apin_dir / PFN_PPD_FILE), PFN_PPD_FILE)
+        pfn_doc = _read(apin_dir / PFN_PPD_FILE)
+        pfn_ppd_block(pfn_doc, PFN_PPD_FILE)
+        penv = pfn_doc.get("environment") or {}
+        if penv.get("worker_sha256"):
+            engine_meta["pfn_worker_sha256"] = penv["worker_sha256"]
+        if penv.get("numenomics_git_sha") and not engine_meta.get("numenomics_git_sha"):
+            engine_meta["numenomics_git_sha"] = penv["numenomics_git_sha"]
 
+    release_seeds = max(detected_seeds) if detected_seeds else SEEDS
     present = {m: sum(1 for t in targets if m in t["methods"]) for m in methods}
     rel_summary: dict[str, Any] = {}
     for comparator in dict.fromkeys(k for t in targets for k in t["rel"]):
@@ -1005,28 +1183,32 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "wins": sum(1 for v in values if v >= 1.0), "n": len(values),
         }}
 
+    cpu_lanes = [p for p in sorted(budgets.keys()) if p.startswith("cpu-")]
+    badge = f"PC · {'/'.join(cpu_lanes) or 'CPU'} · {host_meta.get('gpu_model', 'GPU').replace('NVIDIA GeForce ', '')}"
+
     return {
         "schema": SCHEMA,
         "rev": REV,
         "label": LABEL,
         "date": DATE,
         "hardware": _hardware(budgets, gpu),
-        "hardware_badge": HARDWARE_BADGE,
+        "hardware_badge": badge,
         "source_format": SOURCE_FORMAT,
-        "summary": build_summary(targets),
+        "summary": build_summary(targets, friends=friends, n_seeds=release_seeds),
         "provenance": {
             "scoring": "apin Referee v2: per-run iid@n and cross-replicate Bias-ESS",
             "iid_sizes": IID_SIZES,
             "n_rel": "Capped at the run length. seeds.n_rel is included when a cap applies.",
             "sources": sources,
             "excluded": excluded_entries(apin_dir),
-            "method_canonical": dict(METHOD_ALIASES),
+            "method_canonical": raw_aliases,
             "budget": budgets,
+            **({"host": host_meta} if host_meta else {}),
+            **({"engine": engine_meta} if engine_meta else {}),
             **({"gpu": gpu} if gpu else {}),
             **({"gpu_protocol": gpu_protocols} if gpu_protocols else {}),
             "dim": "parsed from the _<n>d suffix of a case id; null when the id carries none",
-            "cell": "observed values plus explicit nulls for the unmeasured diagnostics (seeds.divs, "
-                    "seeds.max_rhat, gate: unmeasured, not failed); results.js normalizeRelease() completes "
+            "cell": "observed values plus explicit nulls for unmeasured diagnostics; results.js normalizeRelease() completes "
                     "the counts, medians and remaining schema-3 fields (divs, max_rhat, ess_per_s, "
                     "ess_per_kgrad, mean_err, sd_err, sliced_w1, rhat_ok, div_free)",
             "evals": "apin.run.v1 stores 0 when evaluations were not recorded; the release stores null",
@@ -1042,7 +1224,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "n_targets": len(targets),
             "n_paper": sum(1 for t in targets if not t["locked_ood"]),
             "n_ood_targets": sum(1 for t in targets if t["locked_ood"]),
-            "n_seeds": SEEDS,
+            "n_seeds": release_seeds,
             "suites": suites,
             "suite_counts": {s: sum(1 for t in targets if t["suite"] == s) for s in suites},
             "methods": methods,
@@ -1084,6 +1266,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"companion Prism SBI file (default: <out.parent>/{PRISM_SBI_OUT_NAME})")
     parser.add_argument("--pfn-out", type=pathlib.Path, default=None,
                         help=f"companion PFN PPD file (default: <out.parent>/{PFN_PPD_OUT_NAME})")
+    parser.add_argument("--update-manifest", action="store_true",
+                        help="update eval/web/data/releases.json with this release as default_rev")
     parser.add_argument("--check", action="store_true",
                         help="build in memory and require --out to match byte for byte; write nothing")
     args = parser.parse_args(argv)
@@ -1092,7 +1276,8 @@ def main(argv: list[str] | None = None) -> int:
     sbi_out = args.sbi_out or (args.out.parent / PRISM_SBI_OUT_NAME)
     pfn_out = args.pfn_out or (args.out.parent / PFN_PPD_OUT_NAME)
     try:
-        data = serialize(build_release(args.apin_dir))
+        release_payload = build_release(args.apin_dir)
+        data = serialize(release_payload)
         sbi_payload = build_prism_sbi(args.apin_dir)
         sbi_data = (
             serialize(sbi_payload, max_bytes=MAX_SBI_BYTES, label=PRISM_SBI_OUT_NAME)
@@ -1136,6 +1321,22 @@ def main(argv: list[str] | None = None) -> int:
     if pfn_data is not None:
         pfn_out.parent.mkdir(parents=True, exist_ok=True)
         pfn_out.write_bytes(pfn_data)
+    if args.update_manifest and RELEASES_MANIFEST.is_file():
+        manifest = _read(RELEASES_MANIFEST)
+        manifest["default_rev"] = release_payload["rev"]
+        entry = {
+            "rev": release_payload["rev"],
+            "label": release_payload["label"],
+            "date": release_payload["date"],
+            "archived": False,
+            "hardware_badge": release_payload["hardware_badge"],
+            "summary": release_payload["summary"],
+        }
+        existing = [r for r in manifest.get("releases", []) if r.get("rev") != release_payload["rev"]]
+        for r in existing:
+            r["archived"] = True
+        manifest["releases"] = [entry, *existing]
+        RELEASES_MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Wrote {args.out} ({size}) from {args.apin_dir}")
     return 0
 

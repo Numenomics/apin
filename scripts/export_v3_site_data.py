@@ -31,6 +31,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "flywheel" / "baselines"
 DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
+PRISM_FRONTIER_FILE = "v3_prism_frontier.json"
 RELEASE_ID = "v3-arena-v1"
 SNAPSHOT_DATE = "2026-12-14T06:00:00Z"
 MAX_BASELINE_BYTES = 500_000
@@ -132,6 +133,70 @@ CASE_TO_SUITE = {
     "ill_cond_gaussian_100d": "frontier_ill_cond_100d",
     "student_t_mix_10d": "frontier_student_t_mix_10d",
 }
+EXTERNAL_SOTA_PREFIXES: tuple[str, ...] = (
+    "nutpie",
+    "walnutpie",
+    "cmdstan",
+    "stanli",
+    "blackjax",
+    "numpyro",
+    "pathfinder",
+    "bayesflow",
+    "bf_",
+    "sbi_",
+    "multistart_lbfgs",
+    "single_start_lbfgs",
+    "naive_mc_feynman_kac",
+    "per_dataset_abc",
+    "frozen_bank_abc",
+    "laplace_evidence",
+    "tempered_smc",
+    "nuts_mmd_baseline",
+)
+PRODUCT_METHODS: set[str] = {
+    "numenomics_cascade_v052",
+    "numenomics_sota_v050",
+    "numenomics_gpu_t4",
+    "numenomics_rust_nuts",
+    "numenomics_pde_rust",
+    "numenomics_opt_rust",
+    "numenomics_audit_rust",
+    "numenomics_evidence_rust",
+    "prism",
+    "prism_raw",
+    "cascade_repeated",
+    "defensive_is_bridge",
+    "controlled_sde_pde",
+    "low_rank_spectral_pde",
+    "annealed_tunneling_opt",
+    "interval_bnb_certified",
+    "bayes_afl_auditor",
+}
+FRONTIER_SEED_CONTENDERS: set[str] = {
+    "cascade_sota_rs",
+    "hessian_cascade_rs",
+    "whitened_mala_hmc_slice",
+    "shrunk_precond_hmc",
+    "hybrid_laplace_hmc_is",
+    "starter_mala_jumps",
+    "multistart_precond_hmc",
+    "tempered_smc_hmc",
+}
+
+
+def _classify_reference_role(method: str, role: str) -> str | None:
+    if role == "negative_control":
+        return None
+    m = method.lower()
+    if method in FRONTIER_SEED_CONTENDERS:
+        return None
+    if method in PRODUCT_METHODS or m.startswith("numenomics_"):
+        return "product"
+    if any(m.startswith(p) for p in EXTERNAL_SOTA_PREFIXES):
+        return "external_sota"
+    if role == "baseline":
+        return "benchmark"
+    return None
 RUNG_ORDER = {"none": 0, "Exploratory": 1, "Intermediate": 2, "Standard": 3, "Precision": 4}
 SOTA_BAKEOFF_SPECS: tuple[tuple[str, str], ...] = (
     ("sota_bakeoff_cpu1_dev.json", "dev"),
@@ -326,6 +391,11 @@ def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
         "state": raw.get("state", "verified"),
         "method_family": raw.get("method_family", method),
         "role": role,
+        "reference_role": (
+            None
+            if raw.get("reference_role") == "contender"
+            else (raw.get("reference_role") or _classify_reference_role(method, role))
+        ),
         "precision": precision,
         "timing_mode": raw.get("timing_mode"),
         "training_provenance": training_provenance,
@@ -354,7 +424,41 @@ def _load_runs(path: Path) -> list[dict[str, Any]]:
     raise ValueError(f"Unrecognized Colab artifact format in {path}")
 
 
-def build_v3_baseline_payload() -> dict[str, Any]:
+def _prism_frontier_details() -> list[dict[str, Any]]:
+    """Keep measured per-family cells, including failures, outside the size-limited leaderboard."""
+    cells = []
+    for path in sorted(COLAB_DIR.glob("prism*.json")):
+        report = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(report, dict):
+            continue
+        for track in ("track_a_sbi", "track_c_amortized", "track_d_robustness"):
+            for row in report.get(track, []):
+                if row.get("split") == "frontier":
+                    cells.append({**row, "track": track, "report": path.name})
+        for run in report.get("runs", []):
+            for row in run.get("metrics", {}).get("families", []):
+                if not isinstance(row, dict):
+                    continue
+                family = row.get("family_id") or row.get("family", "")
+                if row.get("split") == "frontier" or family.startswith("frontier_"):
+                    cells.append(
+                        {
+                            **row,
+                            "family_id": family,
+                            "method_id": run["method"],
+                            "report": path.name,
+                            "arena": run["arena"],
+                            "hardware_profile": run["hardware_profile"],
+                        }
+                    )
+    return cells
+
+
+def build_v3_baseline_payload(
+    *,
+    frontier_cells: list[dict[str, Any]] | None = None,
+    keep_full_metrics: bool = False,
+) -> dict[str, Any]:
     """Assemble the clean-slate v3 baseline payload from measured Colab JSON artifacts."""
     by_id: dict[str, dict[str, Any]] = {}
 
@@ -362,11 +466,16 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         p = COLAB_DIR / filename
         if not p.is_file():
             raise FileNotFoundError(f"Missing Colab run artifact: {p}")
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc_ts = doc.get("generated_at") if isinstance(doc, dict) else None
         for r in _load_runs(p):
             rid = r.get("id") or f"snap:{r['arena']}:{r['hardware_profile']}:{r['suite']}:{r['method']}"
             if skip_ids and rid in skip_ids:
                 continue
-            norm = _normalize_run(r)
+            r_in = dict(r)
+            if not r_in.get("created_at") and doc_ts:
+                r_in["created_at"] = doc_ts
+            norm = _normalize_run(r_in)
             by_id[norm["id"]] = {k: v for k, v in norm.items() if v is not None}
 
     # 1. CPU SOTA peer baselines (base run, then patch, then nutpie)
@@ -403,9 +512,22 @@ def build_v3_baseline_payload() -> dict[str, Any]:
     ingest("cpu_sbi_results.json")
     ingest("gpu_t4_sbi_results.json")
     lighthouse_sbi_reports: list[str] = []
-    if (COLAB_DIR / "prism_lighthouse_sbi_results.json").is_file():
-        ingest("prism_lighthouse_sbi_results.json")
-        lighthouse_sbi_reports.append("flywheel/baselines/prism_lighthouse_sbi_results.json")
+    lighthouse = COLAB_DIR / "prism_lighthouse_sbi_results.json"
+    if lighthouse.is_file() and "runs" in json.loads(lighthouse.read_text(encoding="utf-8")):
+        ingest(lighthouse.name)
+        lighthouse_sbi_reports.append(f"flywheel/baselines/{lighthouse.name}")
+    if frontier_cells is None:
+        frontier_cells = _prism_frontier_details()
+    frontier_index: dict[str, Any] = {}
+    if frontier_cells:
+        frontier_index["prism_frontier"] = {
+            "file": PRISM_FRONTIER_FILE,
+            "families": sorted({row["family_id"] for row in frontier_cells}),
+            "n_cells": len(frontier_cells),
+        }
+        for name in sorted({row["report"] for row in frontier_cells}):
+            if f"flywheel/baselines/{name}" not in lighthouse_sbi_reports:
+                lighthouse_sbi_reports.append(f"flywheel/baselines/{name}")
 
     # 5. Compiled Rust `numenomics` engine contenders (NUTS + Papers 01, 04, 08, 10)
     ingest("cpu_numenomics_rust_results.json")
@@ -416,10 +538,12 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         ingest("frontier_open_v2_baselines.json")
         open_v2_reports.append("flywheel/baselines/frontier_open_v2_baselines.json")
 
-    # 6. SOTA v0.5.0 paired bake-off artifacts (cpu-1, cpu-N, gpu-T4, and 7-model applied Friends split)
-    def canonical_method(raw_m: str) -> str:
+    # 6. SOTA paired bake-off artifacts (cpu-1, cpu-N, gpu-T4, and 7-model applied Friends split)
+    def canonical_method(raw_m: str, git_sha: str | None = None) -> str:
         s = str(raw_m)
         if s.startswith("numenomics"):
+            if git_sha and str(git_sha).startswith("440844f"):
+                return "numenomics_cascade_v052"
             return "numenomics_sota_v050"
         name = s.replace("\\", "/").rstrip("/").split("/")[-1]
         name = re.sub(r"\.[A-Za-z0-9]+$", "", name)
@@ -463,7 +587,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                         )
                         return round(n / denom, 6)
 
-                    method = canonical_method(raw_method)
+                    method = canonical_method(raw_method, doc.get("numenomics_git_sha"))
                     role = "baseline" if method in CPU_BASELINE_METHODS else "contender"
                     rank_list = rankings.get(case_id) or []
                     bias_obj = pc.get("bias_ess") or {}
@@ -503,6 +627,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                             "wall_s_median": pc.get("median_wall_s"),
                             "evals_median": pc.get("median_evals"),
                             "metrics": metrics,
+                            "created_at": doc.get("generated_at") or SNAPSHOT_DATE,
                             "state": "verified" if pc.get("reliability") is not None else "claimed",
                             "method_summary": (
                                 f"{method} on {case_id} ({profile}, {doc_split} split); "
@@ -560,9 +685,8 @@ def build_v3_baseline_payload() -> dict[str, Any]:
             return [_round_floats(x, nd) for x in obj]
         return obj
 
-    for idx, r in enumerate(runs):
-        ts = f"2026-12-06T14:{idx // 60:02d}:{idx % 60:02d}Z"
-        r["created_at"] = ts
+    for r in runs:
+        r["created_at"] = str(r.get("created_at") or SNAPSHOT_DATE)
         r.pop("verified_at", None)
         if r.get("codex_refs") == []:
             r.pop("codex_refs", None)
@@ -583,16 +707,28 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         if isinstance(r.get("evals_median"), float):
             r["evals_median"] = round(r["evals_median"], 1)
         m = r.get("metrics")
-        if isinstance(m, dict):
+        if isinstance(m, dict) and not keep_full_metrics:
             if m.get("schema") == "apin.run.v1":
-                for drop_k in ("source_file", "budget", "n_draws", "rungs", "median_n_rel", "predictive_summary", "reliability"):
+                case_lbl = m.get("case")
+                for drop_k in (
+                    "source_file",
+                    "schema",
+                    "plan_id",
+                    "case",
+                    "budget",
+                    "n_draws",
+                    "rungs",
+                    "median_n_rel",
+                    "predictive_summary",
+                    "reliability",
+                ):
                     m.pop(drop_k, None)
                 if isinstance(m.get("bias_ess"), float):
                     m["bias_ess"] = round(m["bias_ess"], 4)
                 if isinstance(m.get("rmst_s"), float):
                     m["rmst_s"] = round(m["rmst_s"], 4)
                 r["method_summary"] = (
-                    f"{r['method']} on {m.get('case')} ({r['hardware_profile']}, {m.get('split')} split); "
+                    f"{r['method']} on {case_lbl} ({r['hardware_profile']}, {m.get('split')} split); "
                     f"reliability={r.get('reliability')}, bias_ess={m.get('bias_ess')}."
                 )
             elif r.get("eval_digest") == "v3-frontier-open-v2":
@@ -600,23 +736,17 @@ def build_v3_baseline_payload() -> dict[str, Any]:
                     r.pop("niche_scores", None)
                     for drop_k in ("open_ended", "open_score", "bias_ess", "n_cases", "cases"):
                         m.pop(drop_k, None)
-                elif "cases" in m:
-                    m["cases"] = _round_floats(m["cases"], 4)
-            elif r["suite"] == "frontier_legacy_rung":
-                for drop_k in ("sample_diagnostics", "cases", "matrix"):
+                elif isinstance(m.get("cases"), list):
+                    keep_case_keys = ("case_id", "open_score", "s_standard", "wall_s", "diagnosis")
+                    m["cases"] = [
+                        _round_floats({k: c[k] for k in keep_case_keys if k in c}, 4)
+                        if isinstance(c, dict)
+                        else c
+                        for c in m["cases"]
+                    ]
+            else:
+                for drop_k in ("sample_diagnostics", "cases", "matrix", "families", "by_fault_family"):
                     m.pop(drop_k, None)
-            elif r["suite"] in ("sbi_lighthouse", "amortized_lighthouse"):
-                m.pop("families", None)
-            if isinstance(m.get("families"), list):
-                m["families"] = [
-                    _round_floats({k: v for k, v in fam.items() if k not in ("local_strata", "total_wall_by_k")}, 4)
-                    if isinstance(fam, dict)
-                    else fam
-                    for fam in m["families"]
-                ]
-            for round_k in ("cases", "matrix", "by_fault_family"):
-                if round_k in m:
-                    m[round_k] = _round_floats(m[round_k], 4)
             m.pop("cpu", None)
 
     return {
@@ -624,6 +754,7 @@ def build_v3_baseline_payload() -> dict[str, Any]:
         "release_id": RELEASE_ID,
         "generated_at": SNAPSHOT_DATE,
         "source": "baseline_snapshot",
+        **frontier_index,
         "reports": [
             "flywheel/baselines/cpu_baselines_results.json",
             "flywheel/baselines/cpu_nutpie_results.json",
@@ -669,18 +800,48 @@ def sync_public_sources() -> None:
             shutil.copyfile(src_file, PUBLIC_SOURCES_DIR / pub_name)
 
 
+def _write_per_board_artifacts(out_file: Path, full_runs: list[dict[str, Any]]) -> dict[str, str]:
+    boards_dir = out_file.parent / "boards"
+    boards_dir.mkdir(parents=True, exist_ok=True)
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for r in full_runs:
+        grouped.setdefault((r["arena"], r["hardware_profile"], r["suite"]), []).append(r)
+    index: dict[str, str] = {}
+    for (arena, prof, suite), bruns in sorted(grouped.items()):
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{arena}__{prof}__{suite}") + ".json"
+        (boards_dir / safe).write_text(
+            json.dumps(
+                {"schema_version": 1, "arena": arena, "hardware_profile": prof, "suite": suite, "runs": bruns},
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        index[f"{arena}/{prof}/{suite}"] = f"boards/{safe}"
+    return index
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Export clean-slate Colab v3 benchmark data to v3_baseline.json.")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help=f"Output JSON path (default: {DEFAULT_OUT})")
     args = ap.parse_args(argv)
     sync_public_sources()
-    payload = build_v3_baseline_payload()
+    frontier_cells = _prism_frontier_details()
+    full_payload = build_v3_baseline_payload(frontier_cells=frontier_cells, keep_full_metrics=True)
+    payload = build_v3_baseline_payload(frontier_cells=frontier_cells, keep_full_metrics=False)
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    _write_per_board_artifacts(args.out, full_payload["runs"])
     text = json.dumps(payload, indent=2) + "\n"
     if len(text.encode("utf-8")) >= MAX_BASELINE_BYTES:
         text = json.dumps(payload, separators=(",", ":")) + "\n"
     if len(text.encode("utf-8")) >= MAX_BASELINE_BYTES:
         raise ValueError(f"v3_baseline.json exceeds {MAX_BASELINE_BYTES} bytes: {len(text.encode('utf-8'))}")
+    if frontier_cells:
+        args.out.with_name(PRISM_FRONTIER_FILE).write_text(
+            json.dumps({"schema_version": 1, "cells": frontier_cells}, separators=(",", ":"), allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
     args.out.write_text(text, encoding="utf-8")
     print(f"Wrote {len(payload['runs'])} clean-slate Colab v3 baseline runs ({len(text.encode('utf-8'))} bytes) to {args.out}")
     return 0

@@ -22,6 +22,49 @@ const EvalResults = (() => {
 
   const BAKEOFF_FORMAT = "apin_sota_bakeoff";
 
+  const companions = ["prism_sbi", "pfn_ppd"];
+
+  // Only a published release gets a reader. Local JSON never initiates a request,
+  // even if it contains filenames alongside (or instead of) inline results.
+  async function readRelease(text, readCompanion) {
+    const data = JSON.parse(text);
+    if (data?.schema === 3 && readCompanion) {
+      await Promise.all(companions.map(async (key) => {
+        const name = data[key + "_file"];
+        if (data[key] == null && name) data[key] = JSON.parse(await readCompanion(name));
+      }));
+    }
+    return data;
+  }
+
+  function serializeBundle(data) {
+    const copy = { ...data };
+    for (const key of companions) {
+      if (copy[key] != null) delete copy[key + "_file"];
+    }
+    return JSON.stringify(copy);
+  }
+
+  function laneName(lane, data = {}) {
+    if (!lane?.startsWith("gpu-")) return lane;
+    const p = data.provenance;
+    const device = data.gpu?.nvidia_smi || p?.gpu?.nvidia_smi || p?.host?.gpu_model || data.nvidia_smi;
+    const match = /RTX \d+(?: Ti)?(?: SUPER)?|Tesla T4|NVIDIA (?:A|H|L)\d+\w*/i.exec(device || data.hardware);
+    return match?.[0] || (device && String(device).split(",")[0]) || lane;
+  }
+
+  function lanesFor(rows, suite) {
+    return [...new Set(rows.filter((r) => r.suite === suite).map((r) => r.lane))]
+      .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  }
+
+  function peerRule(budget) {
+    const cap = finiteNum(budget?.peer_max_evals);
+    if (cap === 0) return "Package-default peers";
+    if (cap > 0) return cap === budget.max_evaluations ? "Equal-budget peers" : "Metered peers";
+    return "Peer budget unreported";
+  }
+
   function isApinRecord(obj) {
     return Boolean(
       obj &&
@@ -114,6 +157,10 @@ const EvalResults = (() => {
 
   // Count observed runs separately from the medians of their diagnostics. A
   // gate needs both R-hat and divergences; without either it is null.
+  function convergence(maxRhat, divs) {
+    return maxRhat !== null && divs !== null ? maxRhat <= 1.01 && divs === 0 : null;
+  }
+
   function summarizeSeeds(seeds) {
     const n = seeds.status.length;
     const okCount = seeds.status.filter((x) => x === "ok").length;
@@ -153,7 +200,7 @@ const EvalResults = (() => {
       rhat_ok: seeds.max_rhat.filter((v) => v !== null && v <= 1.01).length,
       div_free: seeds.divs.filter((v) => v === 0).length,
       ran,
-      gate: maxRhat !== null && divs !== null ? maxRhat <= 1.01 && divs === 0 : null,
+      gate: convergence(maxRhat, divs),
     };
   }
 
@@ -358,19 +405,24 @@ const EvalResults = (() => {
     const out = { ...rest, ...summarizeSeeds(seedsFromArrays(seeds)) };
     if (out.seeds.evals.every((v) => v === null)) delete out.seeds.evals;
     // A reported case-level value is kept even when its seeds are not on record.
-    for (const key of ["time_s", "evals", "max_rhat", "min_ess"]) {
-      if (key in cell) out[key] = key === "evals" ? posNum(cell[key]) : finiteNum(cell[key]);
+    for (const key of ["time_s", "max_rhat", "divs", "min_ess"]) {
+      out[key] = finiteNum(cell[key]) ?? out[key];
     }
+    out.gate = convergence(out.max_rhat, out.divs);
+    out.evals = posNum(apin?.evals) ?? posNum(cell.evals) ?? out.evals;
     if (seeds.n_rel) out.seeds.n_rel = seeds.n_rel;
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
-    if (apin && "evals" in apin) out.evals = posNum(apin.evals);
-    const nextApin = { bias_ess: out.min_ess, ...apin };
-    if ("evals" in nextApin) {
-      nextApin.evals = posNum(nextApin.evals);
-      nextApin.bias_ess_per_1k_evals =
-        nextApin.evals !== null && nextApin.bias_ess !== null ? (nextApin.bias_ess * 1000) / nextApin.evals : null;
-    }
-    out.apin = nextApin;
+    const bias = finiteNum(apin?.bias_ess) ?? out.min_ess;
+    out.apin = {
+      ...apin,
+      bias_ess: bias,
+      evals: out.evals,
+      bias_ess_per_1k_evals: out.evals && bias != null ? (bias * 1000) / out.evals : null,
+      max_rhat: out.max_rhat,
+      divs: out.divs,
+      gate: out.gate,
+      seeds: out.seeds,
+    };
     return out;
   }
 
@@ -493,6 +545,9 @@ const EvalResults = (() => {
     "tail_err",
     "asinh_mmd",
     "max_split_rhat",
+    "max_rhat",
+    "divs",
+    "total_wall_k1000_s",
     "energy_score",
     "infer_ms",
     "train_s",
@@ -630,7 +685,12 @@ const EvalResults = (() => {
             evals = posNum(a.median_evals),
             gradEvals = posNum(a.median_grad_evals),
             densityEvals = posNum(a.median_density_evals);
+          const maxRhat = finiteNum(a.median_max_rhat) ?? median(a.seed_max_rhat ?? []);
+          const divs = finiteNum(a.median_divs) ?? median(a.seed_divs ?? []);
           const apin = {
+            max_rhat: maxRhat,
+            divs,
+            gate: convergence(maxRhat, divs),
             bias_ess: bias,
             wall_s: wall,
             evals,
@@ -694,7 +754,10 @@ const EvalResults = (() => {
       sbc_ks_stat: finiteNum(raw.sbc_ks_stat),
       ref_c2st: finiteNum(raw.ref_c2st ?? raw.ref_c2st_mean),
       ref_sw1: finiteNum(raw.ref_sw1 ?? raw.ref_sw1_mean),
+      backend: raw.backend ?? null,
+      hardware_used: raw.hardware_used ?? raw.device ?? null,
       train_s: finiteNum(raw.train_s ?? raw.train_wall_s),
+      total_wall_k1000_s: finiteNum(raw.total_wall_k1000_s ?? raw.k1000_s),
       infer_ms: finiteNum(raw.infer_ms ?? raw.batch_infer_ms_per_obs ?? raw.infer_wall_ms),
       worst_es: finiteNum(raw.worst_es ?? raw.worst_stratum_es),
     };
@@ -715,6 +778,8 @@ const EvalResults = (() => {
       status,
       reliability: status === "skipped" ? "abstain" : status,
       n_seeds: cells.length,
+      backend: [...new Set(cells.map((c) => c.backend).filter(Boolean))].join(", "),
+      hardware_used: [...new Set(cells.map((c) => c.hardware_used).filter(Boolean))].join(", "),
     };
     for (const k of [
       "energy_score",
@@ -725,6 +790,7 @@ const EvalResults = (() => {
       "ref_c2st",
       "ref_sw1",
       "train_s",
+      "total_wall_k1000_s",
       "infer_ms",
       "worst_es",
     ]) {
@@ -748,13 +814,17 @@ const EvalResults = (() => {
       );
       // A column alone cannot distinguish a missing reference from a failed run.
       const cells = Object.values(methods);
-      const unavailable = ["ref_c2st", "heldout_log_q"].filter((key) => cells.every((m) => measure(m, key) == null));
+      const unavailable = ["ref_c2st", "heldout_log_q", "total_wall_k1000_s", "train_s"]
+        .filter((key) => cells.every((m) => measure(m, key) == null));
       for (const cell of cells) cell.unavailable = unavailable;
+      for (const id of ["prism", "prism_raw"]) {
+        if (methods[id]) methods[id].backend ??= protocol.hardware?.prism_backend;
+      }
       return {
         target: t.target,
         lane: sbiLaneLabel(protocol.hardware, nSim),
         protocol: { ...protocol, n_sim: nSim },
-        split: t.split,
+        split: t.split === "amortized" ? "dev" : t.split,
         unavailable,
         track: t.track ?? (t.split === "amortized" ? "amortized" : "sbi"),
         suite: 3,
@@ -862,18 +932,42 @@ const EvalResults = (() => {
       train_s: finiteNum(raw?.train_s ?? raw?.train_seconds),
     };
   }
+  // The paired estimate uses unrounded task scores. Never infer its interval
+  // from the two aggregate scores, or substitute the balanced TabPFN variant.
+  function pairedEnergy(target, intervals) {
+    const hero = target.track === "blind" || target.split === "blind" ? "NumenomicsPFNAuto" : "NumenomicsPFN";
+    const comparator = "PriorLabsTabPFNV2";
+    const a = target.methods[hero], b = target.methods[comparator];
+    if (a?.status !== "ok" || b?.status !== "ok") return null;
+    const pair = intervals.find((entry) =>
+      entry.family === target.target && entry.hero === hero && entry.comparator === comparator &&
+      (entry.k == null || target.k == null || entry.k === target.k));
+    const energy = pair?.energy;
+    const mean = finiteNum(energy?.mean_diff);
+    const low = finiteNum(energy?.ci95_low);
+    const high = finiteNum(energy?.ci95_high);
+    if (mean != null && low != null && high != null && low <= high) {
+      return { mean, low, high, outcome: high < 0 ? "win" : low > 0 ? "loss" : "overlap" };
+    }
+    const estimate = mean ?? (a.energy_score != null && b.energy_score != null ? a.energy_score - b.energy_score : null);
+    return estimate == null ? null : { mean: estimate, low: null, high: null, outcome: "estimate" };
+  }
+
   function pfnRowsFromBlock(block) {
     if (!block?.targets?.length) return [];
+    const intervals = Object.values(block.paired_intervals ?? {}).flat();
+    const device = block.provenance?.torch_device;
+    const hardware = device?.startsWith("cuda") ? block.provenance.cuda_device || "CUDA" : device?.toUpperCase() || "CPU";
     return block.targets.map((t) => {
       const rawMethods = t.methods ?? {};
       const hasDecision =
         Boolean(t.has_decision) ||
         Object.values(rawMethods).some((c) => finiteNum(c?.decision_crps) !== null);
       const targetMeta = { ...t, has_decision: hasDecision };
-      return {
+      const row = {
         target: t.target,
         track: t.track ?? (t.split === "blind" ? "blind" : "declared"),
-        lane: "CPU · paired SOTA",
+        lane: hardware + " · paired SOTA",
         split: t.split,
         grade: t.grade ?? null,
         suite: 4,
@@ -888,6 +982,8 @@ const EvalResults = (() => {
           Object.entries(rawMethods).map(([id, c]) => [id, pfnCellFromRaw(c, id, targetMeta)]),
         ),
       };
+      row.paired = pairedEnergy(row, intervals);
+      return row;
     });
   }
   function pfnRowsFromUpload(data) {
@@ -1022,7 +1118,7 @@ const EvalResults = (() => {
         methods,
       });
     }
-    return pfnRowsFromBlock({ targets });
+    return pfnRowsFromBlock({ targets, paired_intervals: data.paired_intervals, provenance: data.environment });
   }
   // Dimensions without a suffix come from apin_eval/{friends,gpu}_targets.py.
   const dimensions = new Map(
@@ -1051,7 +1147,7 @@ const EvalResults = (() => {
         target,
         lane,
         split: applied ? (bnn ? "bnn" : "classical") : split,
-        suite: lane === "gpu-T4" ? 2 : applied ? 1 : 0,
+        suite: lane.startsWith("gpu-") ? 2 : applied ? 1 : 0,
         methods,
         dim: dim ?? dimensions.get(target) ?? (Number(/_(\d+)d$/.exec(target)?.[1]) || null),
       });
@@ -1074,7 +1170,7 @@ const EvalResults = (() => {
     }
     const release = normalizeRelease(data);
     if (!["apin_case_summary", BAKEOFF_FORMAT].includes(release.source_format)) return [];
-    for (const t of release.paper_evals.targets) {
+    for (const t of release.paper_evals?.targets ?? []) {
       add(
         t.target,
         t.suite,
@@ -1083,22 +1179,21 @@ const EvalResults = (() => {
       );
     }
     const friends = release.friends;
-    if (friends?.bnn_posterior) {
-      const cells = [...friends.classical, ...friends.bnn_posterior];
-      for (const model of [...friends.classical_models, ...friends.nn_datasets]) {
-        const methods = Object.fromEntries(
-          cells
-            .filter((c) => c.model === model)
-            .map((c) => [
-              c.method,
-              {
-                ...c.apin,
-                predictive: friends.nn_bnn.find((p) => p.model === model && p.method === c.method),
-              },
-            ]),
-        );
-        add(model, "cpu-8/applied", methods);
+    if (friends) {
+      const suite = release.provenance?.sources?.find((x) => x.suite?.endsWith("/applied"))?.suite;
+      const cpuLanes = lanesFor(rows, 0);
+      const defaultLane = friends.hardware_profile ?? suite?.split("/")[0] ?? (cpuLanes.length === 1 ? cpuLanes[0] : "CPU");
+      const laneOf = (c) => c.hardware_profile ?? c.suite?.split("/")[0] ?? defaultLane;
+      const groups = new Map();
+      for (const cell of [...friends.classical, ...friends.bnn_posterior]) {
+        const lane = laneOf(cell);
+        const key = lane + "/" + cell.model;
+        if (!groups.has(key)) groups.set(key, { lane, model: cell.model, methods: Object.create(null) });
+        const predictive = friends.nn_bnn?.find((p) =>
+          p.model === cell.model && p.method === cell.method && laneOf(p) === lane);
+        groups.get(key).methods[cell.method] = { ...cell.apin, predictive };
       }
+      for (const { lane, model, methods } of groups.values()) add(model, lane + "/applied", methods);
     }
     if (release.prism_sbi?.targets) {
       rows.push(...sbiRowsFromBlock(release.prism_sbi));
@@ -1107,6 +1202,59 @@ const EvalResults = (() => {
       rows.push(...pfnRowsFromBlock(release.pfn_ppd));
     }
     return rows;
+  }
+
+  // A run can finish and still fail the referee. Keep execution counts,
+  // target-level eligibility and convergence separate throughout the report.
+  function reportGroups(rows) {
+    const groups = new Map();
+    for (const row of rows) {
+      const { suite, lane, split, track } = row;
+      const key = [suite, lane, suite === 1 ? split : track].join("/");
+      if (!groups.has(key)) groups.set(key, { suite, lane, split, track, targets: [] });
+      groups.get(key).targets.push(row);
+    }
+    return [...groups.values()].sort((a, b) =>
+      a.suite - b.suite || a.lane.localeCompare(b.lane, "en", { numeric: true }));
+  }
+
+  function reportStats({ suite, targets, track }) {
+    const gpu = suite === 2;
+    const cpu = suite < 2;
+    const id = cpu ? "numenomics" : gpu ? "numenomics_gpu_t4" : suite === 3 ? "prism"
+      : track === "blind" ? "NumenomicsPFNAuto" : "NumenomicsPFN";
+    const cells = targets.map((r) => r.methods[id] ?? (gpu ? r.methods.numenomics : undefined));
+    const statuses = cells.flatMap((m) => suite < 3 ? m?.seeds?.status ?? [] : m ? [m.status] : []);
+    const count = (status) => statuses.filter((x) => x === status).length;
+    const skipped = count("skipped") + count("unavailable");
+    const timeouts = count("timeout");
+    const ok = count("ok");
+    const measured = cells.filter((m) => m?.gate != null);
+    const marks = targets.map((r, i) => {
+      const m = cells[i];
+      if (!m) return "missing";
+      if (gpu) {
+        const peer = r.methods.blackjax_nuts_t4?.bias_ess;
+        if (m.bias_ess == null || peer == null) return "missing";
+        return m.bias_ess >= peer ? "met" : "other";
+      }
+      if (m.reliability === "abstain" || m.status === "unavailable") return "missing";
+      if (!certified(m)) return "failed";
+      if (cpu) return weakest(m) >= 250 ? "met" : "other";
+      if (suite === 3) return winners(r, "energy_score").has(id) ? "met" : "other";
+      return !r.paired ? "missing" : r.paired.mean < 0 ? "met" : "other";
+    });
+    const metric = suite < 3 ? "bias_ess" : suite === 3 ? "es_skill" : "energy_score";
+    const score = !cells.some(Boolean) ? null
+      : gpu ? median(cells.map((m) => measure(m, metric))) : distribution(cells, metric).median;
+    return {
+      metric, score, marks, ok, total: statuses.length, timeouts, skipped,
+      failed: statuses.length - ok - skipped - timeouts,
+      flagged: marks.filter((v) => v === "failed").length,
+      met: marks.filter((v) => v === "met").length,
+      measured: measured.length,
+      converged: measured.filter((m) => m.gate).length,
+    };
   }
 
   // Keep the original decimal spellings and key order for archive downloads.
@@ -1150,6 +1298,13 @@ const EvalResults = (() => {
       return ["ok_count", "n"].map((k) => cells.reduce((sum, c) => sum + c[k], 0));
     },
 
+    readRelease,
+    serializeBundle,
+    laneName,
+    lanesFor,
+    peerRule,
+    reportGroups,
+    reportStats,
     engineName,
     iidSize,
     iidLabel,

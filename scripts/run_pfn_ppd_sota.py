@@ -172,10 +172,19 @@ def _environment_provenance() -> dict[str, Any]:
                 with ckpt.open("rb") as f:
                     checkpoints[rel] = hashlib.file_digest(f, "sha256").hexdigest()
 
+    cuda_dev = None
+    torch_dev = "cpu"
+    if torch is not None and bool(torch.cuda.is_available()):
+        cuda_dev = str(torch.cuda.get_device_name(0))
+        torch_dev = "cuda" if (os.environ.get("APIN_PFN_DEVICE") or "auto").strip().lower() != "cpu" else "cpu"
+
     return {
         "platform": platform.platform(),
         "python": platform.python_version(),
         "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+        "torch_device": torch_dev,
+        "cuda_device": cuda_dev,
+        "numenomics_git_sha": os.environ.get("NUMENOMICS_GIT_SHA"),
         "worker_path": str(worker_bin.name),
         "worker_sha256": worker_sha,
         "worker_protocol": worker_proto,

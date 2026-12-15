@@ -575,8 +575,47 @@ class pinned_to:
 _COMPILE_CACHE: dict[tuple[str, str], tuple[Path, float]] = {}
 
 
+def _shared_stan_cache_dir() -> Path | None:
+    raw = (os.environ.get("APIN_STAN_BUILD_CACHE") or "").strip()
+    if not raw:
+        return None
+    d = Path(raw).resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
-    """BridgeStan real model `.so` (STAN_THREADS=true), compiled once per bundle; `(path, seconds)`."""
+    """BridgeStan real model `.so` (STAN_THREADS=true), compiled once per bundle/content; `(path, seconds)`."""
+    src_bytes = Path(stan_file).read_bytes()
+    shared = _shared_stan_cache_dir()
+    if shared is not None:
+        import fcntl
+
+        digest = hashlib.sha256(src_bytes).hexdigest()[:20]
+        key = ("bridgestan-sha", digest)
+        if key in _COMPILE_CACHE and _COMPILE_CACHE[key][0].is_file():
+            return _COMPILE_CACHE[key]
+        lock_file = shared / f"bs_{digest}.lock"
+        meta_file = shared / f"bs_{digest}.meta.json"
+        cached_stan = shared / f"bs_{digest}.stan"
+        with lock_file.open("w", encoding="utf-8") as lk:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            if meta_file.is_file():
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                so_p = Path(meta["path"])
+                if so_p.is_file():
+                    _COMPILE_CACHE[key] = (so_p, float(meta["compile_s"]))
+                    return _COMPILE_CACHE[key]
+            from .baselines._meter import compile_real_model
+
+            cached_stan.write_bytes(src_bytes)
+            t0 = time.perf_counter()
+            so = compile_real_model(cached_stan)
+            dt_s = time.perf_counter() - t0
+            meta_file.write_text(json.dumps({"path": str(so), "compile_s": dt_s}), encoding="utf-8")
+            _COMPILE_CACHE[key] = (so, dt_s)
+            return _COMPILE_CACHE[key]
+
     key = ("bridgestan", str(Path(stan_file).resolve()))
     if key not in _COMPILE_CACHE:
         from .baselines._meter import compile_real_model
@@ -588,7 +627,43 @@ def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
 
 
 def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, float]:
-    """CmdStan executable for one bundle, built once outside the timed window; `(path, seconds)`."""
+    """CmdStan executable for one bundle/content, built once outside the timed window; `(path, seconds)`."""
+    src_bytes = Path(stan_file).read_bytes()
+    shared = _shared_stan_cache_dir()
+    kind = "cmdstan_thr" if stan_threads else "cmdstan_seq"
+    if shared is not None:
+        import fcntl
+
+        digest = hashlib.sha256(src_bytes).hexdigest()[:20]
+        key = (kind, digest)
+        if key in _COMPILE_CACHE and _COMPILE_CACHE[key][0].is_file():
+            return _COMPILE_CACHE[key]
+        lock_file = shared / f"{kind}_{digest}.lock"
+        meta_file = shared / f"{kind}_{digest}.meta.json"
+        local = shared / f"{kind}_{digest}.stan"
+        exe = local.with_suffix("")
+        with lock_file.open("w", encoding="utf-8") as lk:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            if exe.is_file() and meta_file.is_file():
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                _COMPILE_CACHE[key] = (exe, float(meta["compile_s"]))
+                return _COMPILE_CACHE[key]
+            from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
+
+            root = discover_cmdstan_path()
+            if root is None:
+                raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`.")
+            local.write_bytes(src_bytes)
+            cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
+            t0 = time.perf_counter()
+            res = run_process_group(cmd, timeout=1200)
+            if res.returncode != 0 or not exe.is_file():
+                raise RuntimeError(f"CmdStan build failed: {res.stderr[-800:]}")
+            dt_s = time.perf_counter() - t0
+            meta_file.write_text(json.dumps({"path": str(exe), "compile_s": dt_s}), encoding="utf-8")
+            _COMPILE_CACHE[key] = (exe, dt_s)
+            return _COMPILE_CACHE[key]
+
     key = ("cmdstan-threads" if stan_threads else "cmdstan", str(Path(stan_file).resolve()))
     if key not in _COMPILE_CACHE:
         from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
@@ -598,7 +673,7 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
             raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`.")
         src = Path(stan_file).resolve()
         local = src.with_name(src.stem + ("_cmdstan_threads" if stan_threads else "_cmdstan") + ".stan")
-        local.write_bytes(src.read_bytes())
+        local.write_bytes(src_bytes)
         exe = local.with_suffix("")
         cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
         t0 = time.perf_counter()
@@ -610,10 +685,12 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
 
 
 def _configure_jax_threads(threads: int) -> None:
-    """Size XLA's CPU pools before JAX first initializes (no effect once JAX is live; pinning still bounds it)."""
+    """Force CPU backend & size XLA's CPU pools before JAX first initializes on CPU lanes."""
     import sys
 
     n = str(max(1, int(threads)))
+    if "jax" not in sys.modules:
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
     flags = os.environ.get("XLA_FLAGS", "")
     if int(threads) <= 1 and "jax" not in sys.modules and "xla_cpu_multi_thread_eigen" not in flags:
         os.environ["XLA_FLAGS"] = f"{flags} --xla_cpu_multi_thread_eigen=false".strip()
@@ -682,6 +759,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "evals": evals,
             "grad_evals": grad_evals,
             "density_evals": density_evals,
+            "divergences": int(r.divergences) if getattr(r, "divergences", None) is not None else None,
             "evals_source": "meter",
             "error": sub.error,
         }
@@ -754,6 +832,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "evals": evals,
             "grad_evals": grad_evals,
             "density_evals": density_evals,
+            "divergences": int(r.divergences) if getattr(r, "divergences", None) is not None else None,
             "error": sub.error,
         }
         if evals > 0:
@@ -1043,6 +1122,9 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
         out["compile_seconds"] = compile_s
         out["worker_sha256"] = _file_sha256(worker_path)
         out["numenomics_git_sha"] = _resolve_numenomics_git_sha(worker_path)
+        diag_raw = out.get("diagnostics")
+        if isinstance(diag_raw, Mapping) and diag_raw.get("n_divergent") is not None:
+            out["divergences"] = int(diag_raw["n_divergent"])
         return out
     if m in ("nutpie", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
@@ -1100,6 +1182,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             "evals": evals,
             "grad_evals": evals,
             "density_evals": 0,
+            "divergences": int(_metrics.divergences) if getattr(_metrics, "divergences", None) is not None else None,
             "evals_source": "cmdstan_leapfrog_csv",
             "error": sub.error,
         }
@@ -1126,19 +1209,33 @@ def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, 
         row["grad_evals"] = int(raw["grad_evals"])
     if raw.get("density_evals") is not None:
         row["density_evals"] = int(raw["density_evals"])
+    if raw.get("divergences") is not None:
+        row["divergences"] = int(raw["divergences"])
     if raw.get("diagnostics"):
         from .baselines.numenomics_adapter import compact_diagnostics
 
         row["diagnostics"] = compact_diagnostics(raw["diagnostics"])
+        if "divergences" not in row and isinstance(row["diagnostics"], Mapping) and row["diagnostics"].get("n_divergent") is not None:
+            row["divergences"] = int(row["diagnostics"]["n_divergent"])
     if status == "unavailable":
         row.update(verdict=None, functional_means=None)
         return row
     abstain = bool(raw.get("abstain", False)) or status == "abstain"
     if draws is not None and not abstain and status == "ok":
+        from .diagnostics import rank_normalized_split_rhat
         from .friends_targets import get_friends_target, is_friends_bnn
 
         x = np.asarray(draws, dtype=np.float64)
         u = receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+        if u.ndim == 3 and u.shape[0] >= 2 and u.shape[1] >= 4 and raw.get("log_weights") is None:
+            try:
+                rh = rank_normalized_split_rhat(u).max_rhat
+                if math.isfinite(rh):
+                    row["max_rhat"] = round(float(rh), 6)
+                elif math.isinf(rh):
+                    row["max_rhat"] = 999.0
+            except Exception:
+                pass
         if is_friends_bnn(receipt.case_id):
             t = get_friends_target(receipt.case_id)
             scored = t.forward_predictive(u)
@@ -1216,7 +1313,24 @@ def run_worker(
 def _runtime_meta() -> dict[str, Any]:
     import platform
 
-    return {"python": platform.python_version(), "machine": platform.machine(), "cpu_count": os.cpu_count(), "numpy": np.__version__}
+    cpu_model = None
+    try:
+        for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.lower().startswith("model name"):
+                cpu_model = ln.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+    meta: dict[str, Any] = {
+        "python": platform.python_version(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "physical_cores": len(cpu_pairs()),
+        "numpy": np.__version__,
+    }
+    if cpu_model:
+        meta["cpu_model"] = cpu_model
+    return meta
 
 
 # ---------------------------------------------------------------------------
@@ -1224,11 +1338,19 @@ def _runtime_meta() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _rmst_for(rows: Sequence[Mapping[str, Any]], tau: float) -> float:
+def _rmst_for(rows: Sequence[Mapping[str, Any]], tau: float, *, min_n_rung: int = 250) -> float:
     from .referee_v2 import kaplan_meier_rmst
 
-    times = [float(r["wall_seconds"]) if r.get("verdict") and r["verdict"]["n_rung"] > 0 else tau for r in rows]
-    events = [bool(r.get("verdict") and r["verdict"]["n_rung"] > 0 and r["wall_seconds"] <= tau) for r in rows]
+    times = [
+        float(r["wall_seconds"])
+        if r.get("verdict") and int(r["verdict"]["n_rung"]) >= min_n_rung
+        else tau
+        for r in rows
+    ]
+    events = [
+        bool(r.get("verdict") and int(r["verdict"]["n_rung"]) >= min_n_rung and r["wall_seconds"] <= tau)
+        for r in rows
+    ]
     return kaplan_meier_rmst([min(t, tau) for t in times], events, tau)
 
 
@@ -1251,7 +1373,13 @@ def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
     )
 
 
-def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]], *, include_quarantined: bool = False) -> dict[str, Any]:
+def collect(
+    plan: Mapping[str, Any],
+    shard_results: Sequence[Mapping[str, Any]],
+    *,
+    include_quarantined: bool = False,
+    max_bytes: int | None = RUN_JSON_MAX_BYTES,
+) -> dict[str, Any]:
     """Merge shard results into a compact `run.json` document (< 100 KB).
 
     Cells of drift-quarantined shards are listed but excluded from aggregates and rankings unless
@@ -1305,9 +1433,19 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
             "median_n_rel": float(np.median([r["verdict"]["n_rel"] for r in avail])),
             "median_wall_s": float(np.median([r["wall_seconds"] for r in avail])),
             "median_evals": float(np.median(eval_vals)) if eval_vals else 0.0,
-            "rmst_s": _rmst_for(avail, tau),
+            "rmst_s": _rmst_for(avail, tau, min_n_rung=250),
+            "rmst_precision_s": _rmst_for(avail, tau, min_n_rung=1000),
             "bias_ess": bias,
         }
+        avail_sorted = sorted(avail, key=lambda r: int(r["seed"]))
+        seed_divs = [int(r["divergences"]) if r.get("divergences") is not None else None for r in avail_sorted]
+        if any(v is not None for v in seed_divs):
+            per_cell[cid][m]["seed_divs"] = seed_divs
+            per_cell[cid][m]["median_divs"] = float(np.median([v for v in seed_divs if v is not None]))
+        seed_rhat = [float(r["max_rhat"]) if r.get("max_rhat") is not None else None for r in avail_sorted]
+        if any(v is not None for v in seed_rhat):
+            per_cell[cid][m]["seed_max_rhat"] = seed_rhat
+            per_cell[cid][m]["median_max_rhat"] = float(np.median([v for v in seed_rhat if v is not None]))
         sources = sorted({str(r["evals_source"]) for r in avail if r.get("evals_source")})
         if len(sources) == 1:
             per_cell[cid][m]["evals_source"] = sources[0]
@@ -1355,6 +1493,7 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
         "worker_sha256": worker_sha256,
         "budget": {k: plan["budget"][k] for k in _COLLECTED_BUDGET_KEYS if k in plan["budget"]},
         "n_draws": plan["n_draws"],
+        "n_seeds": plan.get("n_seeds"),
         "methods": plan["methods"],
         "case_ids": plan["case_ids"],
         "n_cells_planned": len(planned),
@@ -1370,7 +1509,7 @@ def collect(plan: Mapping[str, Any], shard_results: Sequence[Mapping[str, Any]],
         "cells": [[r["cell_id"], r["status"], (r.get("verdict") or {}).get("rung"), (r.get("verdict") or {}).get("n_rel"), round(float(r["wall_seconds"]), 4), r["evals"], int(r["quarantined"])] for r in rows],
         "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
     }
-    return enforce_size(doc)
+    return enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
 
 
 def routing_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:

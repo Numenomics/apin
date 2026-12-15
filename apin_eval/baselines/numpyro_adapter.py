@@ -39,6 +39,7 @@ class JaxPeerRun:
     parity: ParityReport | None
     timing: LaneTiming
     protocol: BaselineProtocolMetadata
+    divergences: int | None = None
 
 
 def run_numpyro_nuts(
@@ -93,9 +94,10 @@ def run_numpyro_nuts(
         mcmc.warmup(k_warm, init_params=init, collect_warmup=True, extra_fields=("num_steps",))
         warm_fields = mcmc.get_extra_fields() or {}
         warm_evals = int(np.sum(np.asarray(warm_fields.get("num_steps", 0))))
-        mcmc.run(k_samp, extra_fields=("num_steps",))
+        mcmc.run(k_samp, extra_fields=("num_steps", "diverging"))
         samp_fields = mcmc.get_extra_fields() or {}
         samp_evals = int(np.sum(np.asarray(samp_fields.get("num_steps", 0))))
+        divergences = int(np.sum(np.asarray(samp_fields.get("diverging", 0)) > 0))
         x = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64).reshape(n_chains, -1, dim)
         sampling_s = time.perf_counter() - t0
         timing = LaneTiming(jit_s, sampling_s)
@@ -109,7 +111,7 @@ def run_numpyro_nuts(
             oracle_counts={"log_density_gradient": warm_evals + samp_evals + n_chains},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol)
+        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=divergences)
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"

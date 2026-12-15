@@ -42,13 +42,13 @@
     gpu: ["GPU posterior panel", "3 × 64D", "Sample 64-dimensional targets on an accelerated T4 host. Verification includes cold compilation time and checks FP64 parity."],
     posterior: ["Gaussian and regression", "2 models", "Sample an 8D correlated Gaussian and a 5D regression posterior."],
     sbi: ["Simulation-based inference", "4 families", "Estimate posteriors from simulator output on fresh datasets. Lower energy scores rank higher."],
-    sbi_lighthouse: ["Lighthouse SBI benchmark", "13 families", "Compare Prism, BayesFlow 2.1 and sbi 0.28 on eight development and five sealed holdout simulator tasks under paired N = 2,000 frozen banks (measured on RTX 5090 + 6-thread CPU; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
+    sbi_lighthouse: ["Lighthouse SBI benchmark", "15 families", "Compare Prism, BayesFlow 2.1 and sbi 0.28 across eight development, five sealed holdout and two 24D–32D scientific frontier simulator tasks under paired N = 2,000 frozen banks (measured unconstrained on RTX 5090 + Ryzen 9 5900X; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
     amortized: ["Amortized inference", "2 families", "Reuse a trained estimator on fresh datasets with tractable likelihoods. Report training and inference time separately."],
-    amortized_lighthouse: ["Lighthouse amortized panel", "3 families", "Compare raw amortized estimators and likelihood-polished variants across linear, nonlinear harmonic and SLCP tasks (measured on RTX 5090 + 6-thread CPU; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
-    evidence: ["Marginal likelihood", "3 models", "Estimate log Z to within 0.2 nats (Standard) and 0.05 nats (Precision) for Gaussian, mixture and Student-t targets."],
+    amortized_lighthouse: ["Lighthouse amortized panel", "5 families", "Compare raw amortized estimators and SMC-MALA likelihood-polished variants across linear, nonlinear harmonic, SLCP and two 24D–64D frontier inverse/spectral tasks (measured unconstrained on RTX 5090 + Ryzen 9 5900X; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
+    evidence: ["Marginal likelihood", "11 models", "Estimate log Z to within 0.05 nats (Standard) and 0.015 nats (Precision) across analytical, logistic consensus, 24D multimodal Student-t and FEP model-graph targets."],
     audit: ["Failure detection", "Fault families", "Detect faulty posterior draws under a 5% false-positive upper confidence bound on clean samples."],
     optimum: ["Global optimization", "3 problems", "Minimize nonconvex functions and certify lower bounds on box domains. Standard allows a gap of 0.001 with zero certificate violations."],
-    pde: ["Forward PDEs", "4 · 12–20D", "Estimate 12D–20D PDE solutions on fresh interior and boundary points. Standard allows relative L₂ error ≤ 0.02; Precision requires ≤ 0.005."],
+    pde: ["Forward PDEs", "4 · 12–20D", "Estimate 12D–20D linear and nonlinear Allen–Cahn PDE solutions on fresh interior and boundary points. Standard allows relative L₂ error ≤ 0.01; Precision requires ≤ 0.0025."],
   };
 
   const METRICS = {
@@ -70,7 +70,7 @@
   };
 
   const EXTERNAL_SOTA_RE = /^(nutpie|cmdstan|blackjax|bayesflow|bf_|sbi_|stanli|walnutpie|numpyro|pathfinder|multistart_lbfgs|single_start_lbfgs|naive_mc_feynman_kac|per_dataset_abc|frozen_bank_abc)/i;
-  const NUMENOMICS_REF_RE = /^(numenomics_|cascade_sota_rs$|hessian_cascade_rs$|cascade_repeated$|prism|controlled_sde_pde$|low_rank_spectral_pde$|defensive_is_bridge$|annealed_tunneling_opt$|interval_bnb_certified$|jet_sheaf_rust$|polished_inla_rust$)/i;
+  const NUMENOMICS_REF_RE = /^(numenomics_|cascade_repeated$|prism|controlled_sde_pde$|low_rank_spectral_pde$|defensive_is_bridge$|annealed_tunneling_opt$|interval_bnb_certified$|jet_sheaf_rust$|polished_inla_rust$)/i;
 
   const flagship = { arena: "posterior", hardware_profile: "cpu-1", suite: "frontier" };
   const $ = selector => document.querySelector(selector);
@@ -143,6 +143,10 @@
    */
   function referenceKind(row) {
     if (!row || row.role === "negative_control") return null;
+    if (row.reference_role === "product" || row.reference_role === "numenomics") return "numenomics";
+    if (row.reference_role === "external_sota" || row.reference_role === "external") return "external";
+    if (row.reference_role === "benchmark") return "benchmark";
+    if (row.reference_role === "contender" || row.reference_role === "none") return null;
     const m = String(row.method || "").trim();
     const fam = String(row.method_family || "").trim();
     if (EXTERNAL_SOTA_RE.test(m) || EXTERNAL_SOTA_RE.test(fam)) return "external";

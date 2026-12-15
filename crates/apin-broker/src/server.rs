@@ -226,12 +226,15 @@ fn authorize_requires(requires: &[String]) -> Result<(bool, bool), String> {
             return Err(format!("`requires` lists capability `{cap}` twice"));
         }
         match cap.as_str() {
-            "grad" | "hvp" => {}
+            "grad" | "grad_batch" | "density_batch" | "hvp" => {}
             "hess" => return Err("capability `hess` is not permitted here".to_string()),
             other => return Err(format!("unknown capability `{other}` in `requires`")),
         }
     }
-    Ok((seen.contains("grad"), seen.contains("hvp")))
+    Ok((
+        seen.contains("grad") || seen.contains("grad_batch"),
+        seen.contains("hvp"),
+    ))
 }
 
 /// Serve an already-connected worker stream over the exact v2_ipc/v3 framed binary protocol.

@@ -44,6 +44,7 @@ from apin_eval.prism_eval import (
     SharedSupportBijection,
     StructuredFamily,
     apply_shared_defensive_oracle_polish,
+    oracle_proposal_count,
 )
 from apin_eval.sbi import (
     FrozenArtifact,
@@ -224,7 +225,7 @@ def _c_usize(a: np.ndarray) -> Any:
 class _RustPrismHandle:
     """RAII wrapper around opaque `NumenomicsPrismModel`."""
 
-    backend = "rust:Prism"
+    backend = "rust_ffi"
 
     def __init__(
         self,
@@ -302,8 +303,17 @@ class _RustPrismHandle:
         except json.JSONDecodeError:
             self.summary = {"raw": txt}
 
-    def sample_batch(self, ys: np.ndarray, n_draws: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+    def sample_batch(
+        self, ys: np.ndarray, n_draws: int, seed: int, *, ood=None
+    ) -> tuple[np.ndarray, np.ndarray]:
         batch = len(ys)
+        if ood is not None and (
+            ood.shape != (batch,)
+            or ood.dtype != np.float64
+            or not ood.flags.c_contiguous
+            or not ood.flags.writeable
+        ):
+            raise ValueError("expected a writable contiguous float64 OOD buffer of length batch")
         out_samples = np.empty((batch, n_draws, self.d_theta), dtype=np.float64)
         out_lq = np.empty((batch, n_draws), dtype=np.float64)
         err = ctypes.c_void_p()
@@ -317,7 +327,7 @@ class _RustPrismHandle:
                 ctypes.c_uint64(seed),
                 _c_f64(out_samples),
                 _c_f64(out_lq),
-                None,
+                _c_f64(ood) if ood is not None else None,
                 ctypes.byref(err),
             )
             if rc != 0:
@@ -333,7 +343,7 @@ class _RustPrismHandle:
                 ctypes.c_uint64(seed),
                 _c_f64(out_samples),
                 _c_f64(out_lq),
-                None,
+                _c_f64(ood) if ood is not None else None,
                 ctypes.byref(err),
             )
             if rc != 0:
@@ -975,6 +985,9 @@ class _LocalBankShrinkageKde:
         )
 
     def log_prob(self, mom: np.ndarray, u: np.ndarray) -> np.ndarray:
+        if len(mom) and np.all(mom == mom[0]):
+            centers, w, chol = self._query_one(mom[0])
+            return self._eval_kde_logpdf(u, centers, w, chol)
         out = np.empty(mom.shape[0], dtype=np.float64)
         for r in range(mom.shape[0]):
             centers, w, chol = self._query_one(mom[r])
@@ -990,7 +1003,7 @@ class _LocalBankShrinkageKde:
 class _PythonPrismPortfolio:
     """Reference P1-P5 Prism portfolio (strict 3-way split + EM proper-log-score stacking)."""
 
-    backend = "python:PrismReference"
+    backend = "python_fallback"
 
     def __init__(
         self,
@@ -1132,8 +1145,14 @@ class PrismContender:
 
     method_id = "prism"
 
-    def __init__(self, *, polish_with_oracle: bool = True, config_json: str | None = None) -> None:
-        self.polish_with_oracle = polish_with_oracle
+    def __init__(
+        self,
+        *,
+        polish_with_oracle: bool = True,
+        config_json: str | None = None,
+        enable_oracle_polish: bool | None = None,
+    ) -> None:
+        self.polish_with_oracle = polish_with_oracle if enable_oracle_polish is None else enable_oracle_polish
         self.config_json = config_json
 
     def train(
@@ -1175,32 +1194,43 @@ class PrismContender:
                 config_json=self.config_json,
                 seed=seed,
             )
-            return {"kind": "rust", "model": handle, "bounds": bounds}, n_sim
+            return {"kind": "rust", "backend": handle.backend, "model": handle, "bounds": bounds}, n_sim
 
         py_model = _PythonPrismPortfolio(ys_list, thetas, bounds, obs_kind, item_dim, rng)
-        return {"kind": "python", "model": py_model, "bounds": bounds}, n_sim
+        return {"kind": "python", "backend": py_model.backend, "model": py_model, "bounds": bounds}, n_sim
 
     def infer_batch(self, artifact, family, ys, oracles, infer_budget, rng):
         p = artifact.payload
         model = p["model"]
+        polish = self.polish_with_oracle and any(o is not None for o in oracles)
+        pool = oracle_proposal_count(infer_budget) if polish else infer_budget
         if p["kind"] == "rust":
-            draws, _ = model.sample_batch(ys, infer_budget, int(rng.integers(1, 2**63 - 1)))
+            ood = np.full(len(ys), np.nan)
+            draws, _ = model.sample_batch(ys, pool, int(rng.integers(1, 2**63 - 1)), ood=ood)
         else:
-            draws = [model.sample_one(y, infer_budget, rng)[0] for y in ys]
+            draws = [model.sample_one(y, pool, rng)[0] for y in ys]
+            # Fallback diagnostic in robust training feature standard deviations.
+            z = model.encoder._std_raw(model.encoder._raw_features(ys))
+            ood = np.sqrt(np.mean(z**2, axis=1))
         outputs = []
-        for y, d, oracle in zip(ys, draws, oracles, strict=True):
+        for y, d, oracle, score in zip(ys, draws, oracles, ood, strict=True):
 
             def log_q_fn(th, y=y):
                 return float(model.log_prob_one(y, np.atleast_2d(th))[0])
 
-            out = RepeatedInferenceOutput(draws=d, log_q_fn=log_q_fn)
+            out = RepeatedInferenceOutput(
+                draws=d if oracle is not None else d[:infer_budget],
+                log_q_fn=log_q_fn,
+                ood_score=float(score) if np.isfinite(score) else None,
+            )
             if oracle is not None and self.polish_with_oracle:
                 out = apply_shared_defensive_oracle_polish(
                     out,
                     oracle,
                     infer_budget,
                     rng,
-                    log_q_batch=lambda points, y=y: model.log_prob_one(y, points),
+                    param_bounds=p["bounds"],
+                    log_q_batch=lambda points, y=y: self.log_prob_batch(artifact, y[None, ...], points),
                 )
             outputs.append(out)
         return outputs
@@ -1208,9 +1238,13 @@ class PrismContender:
     def log_prob_batch(self, artifact: FrozenArtifact, ys: np.ndarray, thetas: np.ndarray) -> np.ndarray:
         p = artifact.payload
         model = p["model"]
+        if len(ys) == 1:
+            return model.log_prob_one(ys[0], thetas)
         if p["kind"] == "rust":
             return model.log_prob_batch(ys, thetas)
-        return np.array([float(model.log_prob_one(y, np.atleast_2d(th))[0]) for y, th in zip(ys, thetas, strict=True)])
+        return np.array(
+            [float(model.log_prob_one(y, np.atleast_2d(th))[0]) for y, th in zip(ys, thetas, strict=True)]
+        )
 
     def infer(
         self,

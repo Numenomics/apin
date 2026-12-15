@@ -134,8 +134,19 @@
     content.innerHTML = "<p>Loading scorecard…</p>";
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
-    const local = rows.find(r => r.id === id);
+    let local = rows.find(r => r.id === id);
     const path = "submissions/" + encodeURIComponent(id);
+    if (local?.source === "baseline_snapshot") {
+      try {
+        const safe = `${local.arena}__${local.hardware_profile}__${local.suite}`.replace(/[^A-Za-z0-9_.-]+/g, "_") + ".json";
+        const bres = await fetch(`/data/boards/${safe}`, { signal: AbortSignal.timeout(6000) });
+        if (bres.ok) {
+          const bdoc = await bres.json();
+          const full = Array.isArray(bdoc?.runs) ? bdoc.runs.find(r => r.id === id) : null;
+          if (full) local = { ...local, ...full, metrics: full.metrics ?? local.metrics };
+        }
+      } catch { /* Offline or compact snapshot only. */ }
+    }
     const detail = local?.source === "baseline_snapshot" ? null : await api(path);
     if (version !== drawerVersion) return;
     if (!detail?.submission && !local) {
