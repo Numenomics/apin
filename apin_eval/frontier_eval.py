@@ -255,13 +255,21 @@ def _broker_runner(
 
 @contextlib.contextmanager
 def _pinned_to_one_cpu(enabled: bool) -> Iterator[int | None]:
-    """Pin this process (and so every worker it spawns) to one CPU; no-op where unsupported."""
+    """Pin this process (and so every worker it spawns) to one CPU; no-op where unsupported.
+
+    Spreads concurrent benchmark sessions across available CPUs via PID modulo while
+    still confining each session strictly to a single logical core (`cpu-1`).
+    """
     if not enabled or not hasattr(os, "sched_setaffinity"):
         yield None
         return
     try:
         before = os.sched_getaffinity(0)
-        cpu = min(before)
+        ordered = sorted(before)
+        if not ordered:
+            yield None
+            return
+        cpu = ordered[os.getpid() % len(ordered)]
         os.sched_setaffinity(0, {cpu})
     except OSError:
         yield None

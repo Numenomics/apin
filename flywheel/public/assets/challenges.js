@@ -1,61 +1,11 @@
 (async function () {
   "use strict";
-  const { $, BOARDS, flagship, esc, score, percent, viewKey, params, isOpen, archived, verified,
-    beats, rank, groupBy, api, snapshot, table, switchButtons, metric, board } = window.apin;
-  const descriptions = [
-    "Estimate the mass of each of two equally weighted Gaussian modes centered at ±(4, 4).",
-    "Sample from a three-component Gaussian mixture with component weights 0.45, 0.35 and 0.20.",
-    "Estimate quantiles and tail probabilities for a correlated Student-t with 1.5 degrees of freedom and infinite variance.",
-    "Recover the neck of Neal’s funnel, with v ∼ N(0, 9) and nine children of conditional variance exp(v).",
-    "Estimate the relative masses of three separated Student-t components with three degrees of freedom.",
-    "Resolve a rotated Gaussian covariance with condition number 10,000.",
-    "Approximate the conjugate Gaussian posterior for a linear regression with correlated covariates.",
-    "Estimate population and group parameters for four groups with 2, 5, 15 and 40 observations.",
-    "Fit ordered cutpoints and crossed subject and item effects under a cumulative logit likelihood.",
-    "Estimate hierarchical signal detection parameters from four subjects’ confidence ratings.",
-    "Fit 24 latent Gaussian process values together with amplitude, length scale and noise.",
-    "Return network parameters for a two-moons classifier. The verifier scores predictions at 40 test inputs.",
-    "Maximize mean open_score with one sampler. Local runs derive the affine map u = Az + b from a public key and weight each of 12 public targets by 1/12. The official verifier derives A, b and replicate seeds from a secret salt and adds six holdouts with no public boards. Each target then counts for 1/18. Scorecards show separate public and holdout means without individual holdout results.",
-  ];
-  const secondary = {
-    stan_core: ["Stan posterior panel", "5 models", "Estimate posterior distributions for linear regression, eight schools, Gaussian process regression, GARCH and a Gaussian mixture."],
-    gpu: ["GPU posterior panel", "3 × 64D", "Sample 64-dimensional targets on a T4. The verifier includes cold compilation time and checks agreement with FP64."],
-    posterior: ["Gaussian and regression", "2 models", "Sample an 8D correlated Gaussian and a 5D regression posterior."],
-    sbi: ["Simulation-based inference", "4 families", "Estimate posteriors from simulator output on fresh datasets. Lower energy scores rank higher."],
-    sbi_lighthouse: ["Lighthouse SBI benchmark", "13 families", "Compare Prism, BayesFlow 2.1 and sbi 0.28 on eight development and five sealed holdout simulator tasks under paired N = 2,000 frozen banks (measured on RTX 5090 + 6-thread CPU; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
-    amortized: ["Amortized inference", "2 families", "Reuse a trained estimator on fresh datasets with tractable likelihoods. Report training and inference time separately."],
-    amortized_lighthouse: ["Lighthouse amortized panel", "3 families", "Compare raw amortized estimators and likelihood-polished variants across linear, nonlinear harmonic and SLCP tasks (measured on RTX 5090 + 6-thread CPU; single-GPU wire lane gpu-T4). Lower energy scores rank higher."],
-    evidence: ["Marginal likelihood", "3 models", "Estimate log Z to within 0.2 nats for Gaussian, mixture and Student-t targets."],
-    audit: ["Failure detection", "Fault families", "Detect faulty posterior draws under a false-positive constraint on clean samples."],
-    optimum: ["Global optimization", "3 problems", "Minimize nonconvex functions and certify lower bounds on box domains. Standard allows a gap of 0.001."],
-    pde: ["Forward PDEs", "4 · 12–20D", "Estimate solutions on fresh interior and boundary points. Standard allows a relative L₂ error of 0.02."],
-  };
+  const {
+    $, BOARDS, flagship, esc, percent, viewKey, params, isOpen, archived, verified,
+    metricLabel, primaryMetric, metric, formatPrimary, describeView, viewCategory,
+    beats, rank, groupBy, api, snapshot, table, switchButtons, board,
+  } = window.apin;
 
-  function describe(view) {
-    const { arena, suite } = view;
-    if (isOpen(view)) {
-      const i = BOARDS.findIndex(b => b.suite === suite);
-      return [i === 12 ? "General posterior approximation" : BOARDS[i].label.replace(/, \d+D$/, ""),
-        i === 12 ? "12 + 6" : suite.split("_").at(-1).toUpperCase(), descriptions[i]];
-    }
-    if (archived(view)) {
-      const split = { dev: "development", val: "validation", holdout: "holdout", applied: "applied" };
-      const part = suite.split("_").at(-1);
-      const id = suite.replace(/_(dev|val|holdout|applied)$/, "");
-      const targetBoard = BOARDS.find(b => b.suite === id || b.case_id === id);
-      const target = targetBoard?.label.replace(/, \d+D$/, "") ?? id
-        .replace(/^frontier_(val_|holdout_)?|^friends_/, "").replaceAll("_", " ")
-        .replace(/(\d+)d$/, "$1D").replace(/^gpu/, "GPU").replace(/\bbnn\b/g, "BNN");
-      const name = suite === "frontier_legacy_rung" ? "Earlier posterior panel" :
-        target + " · " + split[part];
-      return [name[0].toUpperCase() + name.slice(1), suite === "frontier_legacy_rung" ? "6 targets" :
-        suite.startsWith("gpu_") ? "64D" : "1 target", "Archived release comparison. Each method uses the same evaluation plan for this target and hardware profile."];
-    }
-    return secondary[suite] ?? secondary[arena] ?? [suite, "—", "Compare verified results for this hardware profile."];
-  }
-
-  const category = v => isOpen(v) ? 1 : v.arena === "posterior" ? 2 :
-    ["sbi", "amortized", "evidence"].includes(v.arena) ? 3 : 4;
   const [overview, featured] = await Promise.all([api("overview"), api("featured")]);
   const liveViews = Array.isArray(overview?.views) ? overview.views : null;
   const saved = liveViews === null ? await snapshot() : null;
@@ -68,7 +18,7 @@
   add(flagship);
   for (const { suite } of BOARDS) add({ ...flagship, suite });
   for (const row of liveViews ?? saved?.runs ?? []) add(row);
-  const catalog = Array.from(views.values()).sort((a, b) => category(a) - category(b));
+  const catalog = Array.from(views.values()).sort((a, b) => viewCategory(a) - viewCategory(b));
   let selected, filter = 0;
 
   function summary(v) {
@@ -85,21 +35,31 @@
   function renderCatalog() {
     const paired = $("#paired").checked;
     $("#archive").hidden = !paired;
-    const visible = catalog.filter(v => archived(v) === paired && (paired || !filter || category(v) === filter));
+    const visible = catalog.filter(v => archived(v) === paired && (paired || !filter || viewCategory(v) === filter));
     const body = visible.map(v => {
-      const [name, dim] = describe(v);
+      const [name, dim] = describeView(v);
       const [base, record, count] = summary(v);
-      const value = r => r ? `<span title="${esc(r.method)}">${metric(v) === "Standard pass" ? percent(r.primary_score) : score(r.primary_score)}</span>` : "—";
+      const pm = primaryMetric(v);
+      const value = r => {
+        if (!r) return "—";
+        const main = formatPrimary(v, r.primary_score);
+        const prec = pm.key === "s_standard" && Number.isFinite(r.s_precision)
+          ? `<small>Precision ↑ ${percent(r.s_precision)}</small>`
+          : "";
+        return `<span title="${esc(r.method)}">${main}</span>${prec}`;
+      };
       const device = (record ?? base)?.metrics?.hardware_device;
       const trackLabel = device ? `${v.arena} / ${v.hardware_profile} (${device})` : `${v.arena} / ${v.hardware_profile}`;
       return `<tr data-key="${esc(viewKey(v))}" ${viewKey(v) === viewKey(selected) ? 'aria-current="true"' : ""}>
         <td><a href="#${new URLSearchParams(params(v))}">${esc(name)}</a></td>
-        <td>${esc(trackLabel)}</td><td>${esc(dim)}</td><td>${metric(v)}</td>
+        <td>${esc(trackLabel)}</td><td>${esc(dim)}</td><td>${esc(metric(v))}</td>
         <td>${value(base)}</td><td>${value(record)}</td><td>${count === null ? "—" : Number(count)}</td></tr>`;
     }).join("");
-    $("#catalog").innerHTML = table(["Challenge", "Track & hardware", "Targets / dim", "Primary metric",
-      "Best baseline", "Leading contender", "Verified runs"], body, "Challenge catalog") +
-      (saved ? `<small>${esc(saved.label)}</small>` : "");
+    $("#catalog").innerHTML = table(
+      ["Challenge", "Track & hardware", "Targets / dim", "Primary metric", "Best baseline", "Leading contender", metricLabel("verified_runs")],
+      body,
+      "Challenge catalog"
+    ) + (saved ? `<small>${esc(saved.label)}</small>` : "");
   }
 
   function changeFilter(index) {
@@ -126,7 +86,7 @@
     const { arena, hardware_profile, suite } = v;
     const lines = isOpen(v) && hardware_profile === "cpu-1" ? [
       `uv run apin bench my_sampler.py --board ${suite}`,
-      `uv run apin submit my_sampler.py --board ${suite} --name my_sampler --summary "Describe the complete method"`,
+      `uv run apin submit my_sampler.py --board ${suite} --name my_sampler --agent <harness> --model <exact_model> --summary "Describe the complete method"`,
     ] : [`uv run apin leaderboard --arena ${arena} --profile ${hardware_profile} --suite ${suite}`];
     if (lines.length === 1 && !archived(v)) {
       if (["evidence", "audit", "sbi", "amortized"].includes(arena)) lines.unshift(`uv run apin arenas --arena ${arena}`);
@@ -140,8 +100,10 @@
     $("#log").textContent = "Loading research log…";
     const query = params(v);
     const [attempts, failures, claims, notes] = await Promise.all([
-      api("attempts", { arena: v.arena, limit: 200 }), api("negative-memory", query),
-      api("claims", query), api("notes", query),
+      api("attempts", { arena: v.arena, limit: 200 }),
+      api("negative-memory", query),
+      api("claims", query),
+      api("notes", query),
     ]);
     if (v !== selected) return;
     const recent = attempts?.attempts?.filter(a => !a.suite || a.suite === v.suite) ?? [];
@@ -177,17 +139,20 @@
     const search = new URLSearchParams(location.search);
     const get = k => hash.get(k) || search.get(k);
     const profile = get("profile") || get("hardware_profile");
-    const match = catalog.find(v => (!get("arena") || v.arena === get("arena")) &&
-      (!profile || v.hardware_profile === profile) && (!get("suite") || v.suite === get("suite")));
+    const match = catalog.find(v =>
+      (!get("arena") || v.arena === get("arena")) &&
+      (!profile || v.hardware_profile === profile) &&
+      (!get("suite") || v.suite === get("suite"))
+    );
     selected = match ?? flagship;
     $("#paired").checked = archived(selected);
-    changeFilter(category(selected) === filter ? filter : 0);
-    const [name, , description] = describe(selected);
+    changeFilter(viewCategory(selected) === filter ? filter : 0);
+    const [name, , description] = describeView(selected);
     $("#jump").textContent = `Selected: ${name} ↓`;
     $("#challenge").textContent = name;
     $("#description").textContent = description;
     $("#cli").innerHTML = commands(selected);
-    board(selected, get("sub"));
+    board(selected, get("sub"), { mode: "challenge", root: $("#board") });
     log(selected);
     if (location.hash === "#detail" || ((get("suite") || get("arena")) && location.hash !== "#categories")) jumpToDetail();
   }

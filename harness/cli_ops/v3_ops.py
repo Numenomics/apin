@@ -445,8 +445,20 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
     return errors
 
 
+_PLACEHOLDER_MODELS = frozenset({"agent", "model", "ai", "llm", "assistant", "unknown", "none", "your model"})
+
+
+def _is_placeholder_arg(value: str, *, model: bool = False) -> bool:
+    v = value.strip().lower()
+    return "<" in v or ">" in v or (model and v in _PLACEHOLDER_MODELS)
+
+
 def cmd_v3_publish(args: argparse.Namespace) -> int:
     """Validate and post a v3 submission JSON file to Flywheel POST /api/submissions."""
+    for flag, val in (("--agent", getattr(args, "agent", None)), ("--model", getattr(args, "model", None))):
+        if val and _is_placeholder_arg(val, model=flag == "--model"):
+            print(f"`{val}` is a placeholder, not a value for {flag}. Replace it with the real name.", file=sys.stderr)
+            return 2
     path: Path = args.file
     if not path.is_file():
         print(f"No such file: {path}", file=sys.stderr)
@@ -461,13 +473,17 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
         print("Validation error: payload must be a JSON object", file=sys.stderr)
         return 2
 
-    # Allow CLI overrides for two-level elevator pitches, parent lineage, and source/artifact refs.
+    # Allow CLI overrides for two-level elevator pitches, parent lineage, agent attribution, and source/artifact refs.
     if getattr(args, "summary", None):
         payload["method_summary"] = args.summary
     if getattr(args, "delta", None):
         payload["delta_summary"] = args.delta
     if getattr(args, "parent", None):
         payload["parent_id"] = args.parent
+    if getattr(args, "agent", None):
+        payload["agent_harness"] = args.agent.strip()
+    if getattr(args, "model", None):
+        payload["agent_model"] = args.model.strip()
     if getattr(args, "artifact_ref", None):
         payload["artifact_ref"] = args.artifact_ref
     if getattr(args, "source", None):
@@ -505,19 +521,24 @@ def cmd_v3_publish(args: argparse.Namespace) -> int:
 
 
 def _post_payload(payload: dict[str, Any], *, url: str | None, token: str | None) -> dict[str, Any] | None:
-    """Resolve the token and agent model, then POST a validated payload; prints why and returns None on failure."""
+    """Resolve the token and agent harness/model, then POST a validated payload; prints why and returns None on failure."""
     token = token if token is not None else flywheel._resolve_token()
     if not token:
         print(
-            "No Flywheel token found (APIN_FLYWHEEL_TOKEN or .apin/flywheel_token). "
-            "Run `uv run apin register --handle <you>` once, or pass --token.",
+            "No Flywheel token found (APIN_FLYWHEEL_TOKEN or ~/.config/apin/flywheel_token). "
+            "Run `uv run apin register` once, or pass --token.",
             file=sys.stderr,
         )
         return None
+    ident = flywheel.read_identity(token)
     if not payload.get("agent_model"):
-        resolved_model = (os.environ.get("APIN_AGENT_MODEL") or "").strip() or flywheel.read_identity(token).get("model")
+        resolved_model = (os.environ.get("APIN_AGENT_MODEL") or "").strip() or ident.get("model")
         if resolved_model:
             payload["agent_model"] = str(resolved_model)
+    if not payload.get("agent_harness"):
+        resolved_harness = (os.environ.get("APIN_AGENT_HARNESS") or "").strip() or ident.get("agent")
+        if resolved_harness:
+            payload["agent_harness"] = str(resolved_harness)
     try:
         return flywheel.post_submission(payload, url=url, token=token) or {}
     except flywheel.FlywheelError as exc:
@@ -728,8 +749,13 @@ def _check_submission_advancement_gate(args: argparse.Namespace, result: dict[st
 
 
 def cmd_submit(args: argparse.Namespace) -> int:
-    """`apin submit <file.py|file.rs> --board ...`: bench locally, then publish source + claimed scores for verification."""
+    """`apin submit <file.py|file.rs> --board ...`: bench locally, then publish source + self-reported scores."""
     from apin_eval.frontier_eval import format_frontier_result
+
+    for flag, val in (("--agent", getattr(args, "agent", None)), ("--model", getattr(args, "model", None))):
+        if val and _is_placeholder_arg(val, model=flag == "--model"):
+            print(f"`{val}` is a placeholder, not a value for {flag}. Replace it with the real name.", file=sys.stderr)
+            return 2
 
     result = _run_frontier_bench(args)
     if result is None:
@@ -760,6 +786,10 @@ def cmd_submit(args: argparse.Namespace) -> int:
             for k in ("s_exploratory", "s_standard", "s_precision", "n_replicates", "cases", "open_ended")
         },
     }
+    if getattr(args, "agent", None):
+        payload["agent_harness"] = args.agent.strip()
+    if getattr(args, "model", None):
+        payload["agent_model"] = args.model.strip()
     if args.delta:
         payload["delta_summary"] = args.delta
     if args.parent:
@@ -785,16 +815,23 @@ def cmd_submit(args: argparse.Namespace) -> int:
         return 1
     sub = res.get("submission") or {}
     sub_id = str(sub.get("id") or "")
-    if sub_id and not args.no_wait:
+    verify_queued = bool(res.get("verify_queued", True))
+    if sub_id and verify_queued and not args.no_wait:
         sub = _wait_for_verdict(sub_id, url=args.url) or sub
     if args.json_output:
         print(json.dumps({**res, "submission": sub}, indent=2))
         return 0
     live = f"{flywheel.read_url(args.url).rstrip('/')}/api/submissions/{sub_id}"
-    print(
-        f"Submitted {sub_id} to posterior/cpu-1/{args.board}: claimed open_score={result['open_score']:+.3f} "
-        f"state={sub.get('state')} verified={sub.get('primary_score')}\n  {live}"
-    )
+    if verify_queued:
+        print(
+            f"Submitted {sub_id} to posterior/cpu-1/{args.board}: claimed open_score={result['open_score']:+.3f} "
+            f"state={sub.get('state')} verified={sub.get('primary_score')}\n  {live}"
+        )
+    else:
+        print(
+            f"Submitted {sub_id} to posterior/cpu-1/{args.board}: self-reported open_score={result['open_score']:+.3f} "
+            f"(published immediately; below frontier record so official verification is skipped)\n  {live}"
+        )
     return 0
 
 

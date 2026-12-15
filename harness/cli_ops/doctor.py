@@ -123,14 +123,17 @@ def collect_diagnostics(*, root: Path, offline: bool = False) -> dict[str, Any]:
     # 5. Flywheel identity & reachability
     token = flywheel._resolve_token()
     ident = flywheel.read_identity(token) if token else {}
+    detected_handle, detected_source = flywheel.detect_default_handle()
     url = flywheel.read_url()
     if token:
-        add("flywheel_identity", True, f"handle={ident.get('handle') or '(unknown)'}, url={url}")
+        handle_label = ident.get("handle") or (f"{detected_handle} (detected via {detected_source})" if detected_handle else "(unknown)")
+        add("flywheel_identity", True, f"handle={handle_label}, token_path={flywheel.token_path()}, url={url}")
     else:
+        hint = f"detected GitHub handle `{detected_handle}` via {detected_source}; " if detected_handle else ""
         add(
             "flywheel_identity",
             False,
-            f"not registered (run `uv run apin register --handle <you>`); url={url}",
+            f"not registered ({hint}run `uv run apin register`); url={url}",
             severity="warn",
         )
 

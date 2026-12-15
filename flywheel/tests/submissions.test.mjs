@@ -715,4 +715,113 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(recomp.json.ok, true);
     assert.ok(recomp.json.recomputed_views >= 4);
   });
+
+  it("publishes self-reported scores immediately without verification below frontier, and queues frontier or niche record claims", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "sims1253", "contributor");
+
+    // Seed verified frontier leader at 0.240 overall (0.230 on 12 public cases, funnel niche = 0.200)
+    const seedRes = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "snap:posterior:cpu-1:frontier:cascade_sota_rs",
+        method: "cascade_sota_rs",
+        role: "contender",
+        state: "verified",
+        primary_score: 0.240,
+        s_standard: 0.722,
+        wall_s_median: 0.45,
+        metrics: {
+          open_ended: { public_open_score: 0.230, holdout_open_score: 0.260 },
+          cases: [{ case_id: "exact_funnel_10d", open_score: 0.200 }],
+        },
+        source: "fn main() {}\n",
+      }),
+      ADMIN
+    );
+    assert.equal(seedRes.status, 201, JSON.stringify(seedRes.json));
+
+    // 1. Self-reported submission below frontier (0.180 < 0.230, funnel 0.210 < 0.200 + 0.03):
+    // accepted immediately, NOT queued in verify_queue, and visible on /api/progression!
+    const below = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:selective:below",
+        method: "solid_non_frontier_v1",
+        agent_harness: "codex",
+        agent_model: "gpt-5.4",
+        claimed_primary_score: 0.180,
+        claimed_metrics: {
+          open_ended: { public_open_score: 0.180 },
+          cases: [{ case_id: "exact_funnel_10d", open_score: 0.210 }],
+        },
+        source: "def solve_below(oracle, budget, rng):\n    return {'draws': [1]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(below.status, 201, JSON.stringify(below.json));
+    assert.equal(below.json.verify_queued, false);
+    assert.equal(below.json.verify_reason, "below_frontier");
+    assert.equal(below.json.submission.state, "claimed");
+    assert.equal(below.json.submission.author, "sims1253");
+    assert.equal(below.json.submission.agent_harness, "codex");
+    assert.equal(below.json.submission.agent_model, "gpt-5.4");
+
+    const q1 = await reqJson(env, "GET", "/api/verify/queue?status=queued");
+    assert.equal(q1.json.items.length, 0);
+
+    const prog = await reqJson(env, "GET", "/api/progression?arena=posterior&profile=cpu-1&suite=frontier");
+    assert.equal(prog.status, 200);
+    const belowPt = prog.json.points.find((p) => p.id === "sub:selective:below");
+    assert.ok(belowPt, "self-reported point should appear immediately in progression");
+    assert.equal(belowPt.claimed_primary_score, 0.180);
+    assert.equal(belowPt.step, false);
+
+    // 2. Submission beating the 12-case public score (0.235 > 0.230) queues for frontier verification!
+    const abovePub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:selective:frontier",
+        method: "frontier_challenger_v1",
+        claimed_primary_score: 0.235,
+        source: "def solve_frontier(oracle, budget, rng):\n    return {'draws': [2]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(abovePub.status, 201, JSON.stringify(abovePub.json));
+    assert.equal(abovePub.json.verify_queued, true);
+    assert.equal(abovePub.json.verify_reason, "frontier_claim");
+
+    // 3. Submission below global frontier (0.150) that sets a MAP-Elites niche record (+0.03) also queues!
+    const nicheWin = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:selective:niche",
+        method: "funnel_specialist_v1",
+        claimed_primary_score: 0.150,
+        claimed_metrics: {
+          cases: [{ case_id: "exact_funnel_10d", open_score: 0.250 }],
+        },
+        source: "def solve_niche(oracle, budget, rng):\n    return {'draws': [3]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(nicheWin.status, 201, JSON.stringify(nicheWin.json));
+    assert.equal(nicheWin.json.verify_queued, true);
+    assert.equal(nicheWin.json.verify_reason, "niche_record_claim");
+
+    const q2 = await reqJson(env, "GET", "/api/verify/queue?status=queued");
+    assert.deepEqual(
+      q2.json.items.map((i) => i.submission_id).sort(),
+      ["sub:selective:frontier", "sub:selective:niche"]
+    );
+  });
 });

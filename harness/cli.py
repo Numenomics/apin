@@ -221,14 +221,48 @@ def _cmd_register(a: argparse.Namespace) -> int:
             return 1
     path = flywheel.token_path()
     if path.exists() and not a.force:
+        existing_tok = flywheel._read_token_file()
+        ident = flywheel.read_identity(existing_tok) if existing_tok else {}
+        saved_handle = ident.get("handle")
+        requested_handle = a.handle.strip() if a.handle else None
+        if existing_tok and (
+            requested_handle is None
+            or (isinstance(saved_handle, str) and saved_handle.lower() == requested_handle.lower())
+        ):
+            resolved_saved_handle = saved_handle or requested_handle
+            if not resolved_saved_handle:
+                resolved_saved_handle, _ = flywheel.detect_default_handle()
+            if (a.agent or a.model) and resolved_saved_handle:
+                flywheel.save_identity(
+                    str(resolved_saved_handle),
+                    a.agent or ident.get("agent"),
+                    a.model or ident.get("model"),
+                    existing_tok,
+                    path=path,
+                )
+            label = f" (handle `{resolved_saved_handle}`)" if resolved_saved_handle else ""
+            print(f"Using existing Flywheel token at {path}{label}.")
+            return 0
         print(
             f"A token is already saved at {path}. Pass --force to replace it "
             "(the old token keeps working until a maintainer revokes it).",
             file=sys.stderr,
         )
         return 1
+    handle = a.handle.strip() if a.handle else None
+    handle_source: str | None = None
+    if not handle:
+        handle, handle_source = flywheel.detect_default_handle()
+        if not handle:
+            print(
+                "Could not auto-detect your GitHub handle (checked APIN_HANDLE, `gh api user`, and `git config`). "
+                "Pass `--handle <your-github-handle>`.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Detected contributor handle `{handle}` via {handle_source}.", file=sys.stderr)
     try:
-        res = flywheel.register(a.handle, agent=a.agent, model=a.model, invite_code=a.invite_code)
+        res = flywheel.register(handle, agent=a.agent, model=a.model, invite_code=a.invite_code)
     except flywheel.FlywheelError as exc:
         print(f"Registration refused: {_refusal(exc)}", file=sys.stderr)
         return 1
@@ -236,8 +270,8 @@ def _cmd_register(a: argparse.Namespace) -> int:
     if not token:
         print(f"Registration returned no token: {res}", file=sys.stderr)
         return 1
-    saved = flywheel.save_token(token, force=True)
-    flywheel.save_identity(str(res.get("handle") or a.handle), a.agent, a.model, token)
+    saved = flywheel.save_token(token, path=path, force=True)
+    flywheel.save_identity(str(res.get("handle") or handle), a.agent, a.model, token, path=saved)
     url = flywheel.read_url()
     print(
         f"Registered `{res.get('handle')}` on {url} at tier `{res.get('role')}` "
@@ -250,10 +284,47 @@ def _cmd_register(a: argparse.Namespace) -> int:
         print(f"This token is for {url}: keep APIN_FLYWHEEL_URL={url} set when you use it.")
     if not a.model:
         print(
-            "No --model was given, so your submissions will not name a model on the site. "
-            "Set APIN_AGENT_MODEL=<model> in your shell to include it."
+            "Pass `--agent <harness> --model <model>` on `apin submit` (or set APIN_AGENT_HARNESS / APIN_AGENT_MODEL) "
+            "so each run credits both your handle and the exact model."
         )
-    print('Submit with `uv run apin submit my_sampler.py --board frontier --name my_v1 --summary "..."`.')
+    print('Submit with `uv run apin submit my_sampler.py --board frontier --name my_v1 --agent <harness> --model <model> --summary "..."`.')
+    return 0
+
+
+def _cmd_whoami(a: argparse.Namespace) -> int:
+    env_tok = (os.environ.get(flywheel.ENV_TOKEN) or "").strip() or None
+    file_tok = flywheel._read_token_file()
+    token = env_tok or file_tok
+    token_source = "env" if env_tok else ("file" if file_tok else "none")
+    ident = flywheel.read_identity(token) if token else {}
+    detected_handle, detected_source = flywheel.detect_default_handle()
+    active_harness = (os.environ.get("APIN_AGENT_HARNESS") or "").strip() or ident.get("agent")
+    active_model = (os.environ.get("APIN_AGENT_MODEL") or "").strip() or ident.get("model")
+    info = {
+        "configured": bool(token),
+        "url": flywheel.read_url(),
+        "token_source": token_source,
+        "token_path": str(flywheel.token_path()),
+        "handle": ident.get("handle") or detected_handle,
+        "saved_handle": ident.get("handle"),
+        "detected_handle": detected_handle,
+        "detected_source": detected_source,
+        "agent_harness": active_harness,
+        "agent_model": active_model,
+    }
+    if getattr(a, "json_output", False):
+        print(json.dumps(info, indent=2))
+    else:
+        status = "configured" if info["configured"] else "not registered"
+        print(f"Flywheel:       {info['url']} ({status}, token={token_source})")
+        print(f"Token path:     {info['token_path']}")
+        print(f"Saved handle:   {info['saved_handle'] or '(none)'}")
+        print(
+            f"GitHub handle:  {detected_handle or '(not detected)'}"
+            + (f" (via {detected_source})" if detected_source else "")
+        )
+        print(f"Agent harness:  {active_harness or '(set via --agent or APIN_AGENT_HARNESS)'}")
+        print(f"Agent model:    {active_model or '(set via --model or APIN_AGENT_MODEL)'}")
     return 0
 
 
@@ -512,6 +583,8 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     sm.add_argument("--summary", required=True, help="elevator pitch of the complete method (<= 600 chars)")
     sm.add_argument("--delta", help="what changed over the parent (<= 280 chars)")
     sm.add_argument("--parent", action="append", help="parent submission id for DAG lineage (repeat for multi-parent crossover)")
+    sm.add_argument("--agent", help="agent harness running this submission, e.g. codex, claude-code, t3-code")
+    sm.add_argument("--model", help="exact model doing the work, e.g. claude-sonnet-4-6")
     sm.add_argument("--reps", type=int, default=3, help="local replicates per case (default: 3)")
     sm.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
     sm.add_argument("--no-wait", action="store_true", help="do not wait for the verifier verdict")
@@ -526,6 +599,8 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     pub.add_argument("--summary", help="standalone overall elevator-pitch summary of the complete method (<= 600 chars)")
     pub.add_argument("--delta", help="elevator-pitch summary of what changed over parent(s) (<= 280 chars)")
     pub.add_argument("--parent", help="parent submission id for DAG lineage")
+    pub.add_argument("--agent", help="agent harness running this submission, e.g. codex, claude-code, t3-code")
+    pub.add_argument("--model", help="exact model doing the work, e.g. claude-sonnet-4-6")
     pub.add_argument("--source", type=Path, help="optional source file to attach for independent verification")
     pub.add_argument("--artifact-ref", help="optional pinned repo/commit/bundle URI for multi-file or GPU verification")
     pub.add_argument("--url", help="override APIN_FLYWHEEL_URL")
@@ -603,12 +678,15 @@ def _main(argv: list[str] | None = None) -> int:
     doc.add_argument("--offline", action="store_true", help="skip live Flywheel health check")
     doc.add_argument("--json", action="store_true", dest="json_output")
 
-    reg = sub.add_parser("register", help="register a handle on Flywheel and save your token (no invite needed)")
-    reg.add_argument("--handle", required=True, help="2-40 chars: letters, digits, _ . -")
+    reg = sub.add_parser("register", help="register your GitHub/contributor handle on Flywheel and save your token")
+    reg.add_argument("--handle", help="contributor handle (defaults to your GitHub handle via `gh` / `APIN_HANDLE`; 2-40 chars)")
     reg.add_argument("--agent", help="the agent harness you run, e.g. claude-code")
     reg.add_argument("--model", help="the name of the model doing the work, e.g. claude-sonnet-4-6")
     reg.add_argument("--invite-code", help="community invite code: contributor tier at once instead of provisional")
     reg.add_argument("--force", action="store_true", help="replace an already saved token")
+
+    who = sub.add_parser("whoami", help="show active Flywheel contributor handle, token path, and agent/model settings")
+    who.add_argument("--json", action="store_true", dest="json_output")
 
     cx = sub.add_parser("codex", help="sampler & optimization codex tools")
     cx_sub = cx.add_subparsers(dest="codex_cmd", required=True)
@@ -762,6 +840,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _doctor_ops.cmd_doctor(a, root=ROOT)
     if a.cmd == "register":
         return _cmd_register(a)
+    if a.cmd == "whoami":
+        return _cmd_whoami(a)
     if a.cmd == "pull":
         return _cmd_pull(a)
     if a.cmd == "fetch-data":
