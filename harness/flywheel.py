@@ -1,10 +1,10 @@
 """Lightweight stdlib-only Python client for apin Flywheel v3.
 
 The token comes from ``APIN_FLYWHEEL_TOKEN`` first, then from the token file that
-``apin register`` writes (``.apin/flywheel_token`` inside this checkout, mode 0600;
-``APIN_FLYWHEEL_TOKEN_FILE`` overrides the path, with fallback to
-``$XDG_CONFIG_HOME/apin/flywheel_token``). ``APIN_FLYWHEEL_URL`` picks the server;
-with a token and no URL the public Flywheel is used.
+``apin register`` writes (``$XDG_CONFIG_HOME/apin/flywheel_token`` by default so
+fresh clones share one contributor identity, or an existing checkout-local
+``.apin/flywheel_token``, mode 0600; ``APIN_FLYWHEEL_TOKEN_FILE`` overrides the path).
+``APIN_FLYWHEEL_URL`` picks the server; with a token and no URL the public Flywheel is used.
 """
 
 from __future__ import annotations
@@ -13,6 +13,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,10 +24,35 @@ from typing import Any
 ENV_URL = "APIN_FLYWHEEL_URL"
 ENV_TOKEN = "APIN_FLYWHEEL_TOKEN"
 ENV_TOKEN_FILE = "APIN_FLYWHEEL_TOKEN_FILE"
+ENV_HANDLE = "APIN_HANDLE"
 DEFAULT_PUBLIC_URL = "https://apin.numenomics.com"
 #: The Worker refuses sources above this size.
 MAX_SOURCE_BYTES = 256 * 1024
 PARENT_RELATIONS = ("incumbent", "combines", "fork")
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{1,39}$")
+_RESERVED_HANDLES = frozenset({
+    "admin",
+    "root",
+    "system",
+    "verifier",
+    "apin",
+    "numenomics",
+    "anonymous",
+    "unknown",
+    "none",
+    "null",
+    "user",
+    "handle",
+    "your-handle",
+    "agent",
+    "model",
+    "ai",
+    "llm",
+    "assistant",
+    "claude",
+    "codex",
+    "gemini",
+})
 
 
 class FlywheelError(RuntimeError):
@@ -57,22 +84,45 @@ def strict_json(value: Any) -> str:
     return json.dumps(clean(value), sort_keys=True, allow_nan=False)
 
 
+def _checkout_token_path() -> Path:
+    return Path(__file__).resolve().parent.parent / ".apin" / "flywheel_token"
+
+
 def _user_token_path() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "apin" / "flywheel_token"
 
 
 def token_path() -> Path:
-    """Where ``apin register`` saves the personal token: inside this checkout."""
+    """Where ``apin register`` saves/reads the personal token.
+
+    Resolution order:
+    1. ``APIN_FLYWHEEL_TOKEN_FILE`` when explicitly configured.
+    2. An existing checkout-local ``.apin/flywheel_token`` (backwards compatibility).
+    3. User-level ``$XDG_CONFIG_HOME/apin/flywheel_token`` (``~/.config/apin/flywheel_token``),
+       so scratch clones reuse one contributor identity instead of minting per-clone handles.
+    """
     override = os.environ.get(ENV_TOKEN_FILE)
     if override:
         return Path(override).expanduser()
-    return Path(__file__).resolve().parent.parent / ".apin" / "flywheel_token"
+    checkout = _checkout_token_path()
+    if checkout.is_file():
+        return checkout
+    return _user_token_path()
+
+
+def _candidate_token_paths() -> list[Path]:
+    if os.environ.get(ENV_TOKEN_FILE):
+        return [token_path()]
+    out: list[Path] = []
+    for p in (_checkout_token_path(), _user_token_path()):
+        if p not in out:
+            out.append(p)
+    return out
 
 
 def _read_token_file() -> str | None:
-    paths = [token_path()] if os.environ.get(ENV_TOKEN_FILE) else [token_path(), _user_token_path()]
-    for path in paths:
+    for path in _candidate_token_paths():
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
@@ -83,35 +133,110 @@ def _read_token_file() -> str | None:
     return None
 
 
-def identity_path() -> Path:
+def identity_path(path: Path | None = None) -> Path:
     """Beside the token and named after it, so two token files never share one identity."""
-    path = token_path()
-    return path.with_name(path.name + ".identity.json")
+    target = path or token_path()
+    return target.with_name(target.name + ".identity.json")
 
 
 def _fingerprint(token: str) -> str:
     return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()[:16]
 
 
-def save_identity(handle: str, agent: str | None, model: str | None, token: str) -> None:
-    """Remember who registered ``token``, so submissions posted with it name their model."""
-    identity_path().write_text(
+def save_identity(
+    handle: str,
+    agent: str | None,
+    model: str | None,
+    token: str,
+    *,
+    path: Path | None = None,
+) -> Path:
+    """Remember who registered ``token``, so submissions posted with it name their harness and model."""
+    ipath = identity_path(path)
+    ipath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ipath.write_text(
         json.dumps({"handle": handle, "agent": agent, "model": model, "token_sha256": _fingerprint(token)}) + "\n",
         encoding="utf-8",
     )
+    return ipath
 
 
 def read_identity(token: str | None) -> dict[str, Any]:
-    """The identity registered for ``token``; empty for any other token."""
+    """The identity registered for ``token``; checks both checkout-local and user-level sidecars."""
     if not token:
         return {}
+    fp = _fingerprint(token)
+    for tpath in _candidate_token_paths():
+        try:
+            data = json.loads(identity_path(tpath).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("token_sha256") == fp:
+            return data
+    return {}
+
+
+def _valid_detected_handle(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "<" in cleaned or ">" in cleaned:
+        return None
+    if cleaned.lower() in _RESERVED_HANDLES:
+        return None
+    return cleaned if _HANDLE_RE.match(cleaned) else None
+
+
+def detect_default_handle() -> tuple[str | None, str | None]:
+    """Auto-detect the machine owner's GitHub/contributor handle without prompting.
+
+    Checks ``APIN_HANDLE``, authenticated ``gh api user``, ``git config github.user``,
+    and a sanitized ``git config user.name``. Returns ``(handle, source)`` or ``(None, None)``.
+    """
+    env_handle = _valid_detected_handle(os.environ.get(ENV_HANDLE))
+    if env_handle:
+        return env_handle, ENV_HANDLE
+
+    gh_env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0"}
     try:
-        data = json.loads(identity_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict) or data.get("token_sha256") != _fingerprint(token):
-        return {}
-    return data
+        res = subprocess.run(
+            ["gh", "api", "user", "-q", ".login"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            env=gh_env,
+            check=False,
+        )
+        if res.returncode == 0:
+            line = (res.stdout or "").strip().splitlines()
+            gh_handle = _valid_detected_handle(line[0] if line else "")
+            if gh_handle:
+                return gh_handle, "gh"
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    for cfg_key, sanitize in (("github.user", False), ("user.name", True)):
+        try:
+            res = subprocess.run(
+                ["git", "config", "--get", cfg_key],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if res.returncode != 0:
+            continue
+        raw = (res.stdout or "").strip().splitlines()
+        candidate = raw[0].strip() if raw else ""
+        if sanitize and candidate:
+            candidate = re.sub(r"[^A-Za-z0-9_.-]+", "-", candidate).strip("-._")[:40]
+        valid = _valid_detected_handle(candidate)
+        if valid:
+            return valid, f"git config {cfg_key}"
+
+    return None, None
 
 
 def save_token(token: str, *, path: Path | None = None, force: bool = False) -> Path:

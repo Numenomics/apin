@@ -867,6 +867,7 @@ export const opContributors: Op = async ({ env }, args) => {
     author_tier: string;
     total_submissions: number;
     verified_submissions: number;
+    claimed_submissions: number;
     frontier_steps: number;
     negative_results: number;
     notes_count: number;
@@ -882,6 +883,7 @@ export const opContributors: Op = async ({ env }, args) => {
     agent_model: string;
     submissions: number;
     verified: number;
+    claimed: number;
     frontier_steps: number;
     contributors: Set<string>;
   }
@@ -906,6 +908,7 @@ export const opContributors: Op = async ({ env }, args) => {
         author_tier: tier,
         total_submissions: 0,
         verified_submissions: 0,
+        claimed_submissions: 0,
         frontier_steps: 0,
         negative_results: 0,
         notes_count: 0,
@@ -933,8 +936,10 @@ export const opContributors: Op = async ({ env }, args) => {
     acc.total_submissions += 1;
     acc.arenas.add(String(r.arena));
     const isVerified = String(r.state) === "verified";
+    const isClaimed = String(r.state) === "claimed" || String(r.state) === "needs-verification";
     const isStep = Number(r.frontier_step) === 1;
     if (isVerified) acc.verified_submissions += 1;
+    if (isClaimed) acc.claimed_submissions += 1;
     if (isStep) acc.frontier_steps += 1;
     const dec = String(r.decision ?? "");
     if (dec.startsWith("discard_") || r.failure_mode) {
@@ -948,11 +953,12 @@ export const opContributors: Op = async ({ env }, args) => {
     }
     let ag = agents.get(agentLabel);
     if (!ag) {
-      ag = { ...emptySolutions(), agent_model: agentLabel, submissions: 0, verified: 0, frontier_steps: 0, contributors: new Set<string>() };
+      ag = { ...emptySolutions(), agent_model: agentLabel, submissions: 0, verified: 0, claimed: 0, frontier_steps: 0, contributors: new Set<string>() };
       agents.set(agentLabel, ag);
     }
     ag.submissions += 1;
     if (isVerified) ag.verified += 1;
+    if (isClaimed) ag.claimed += 1;
     if (isStep) ag.frontier_steps += 1;
     ag.contributors.add(handle);
 
@@ -1073,6 +1079,7 @@ export const opContributors: Op = async ({ env }, args) => {
       author_tier: c.author_tier,
       total_submissions: c.total_submissions,
       verified_submissions: c.verified_submissions,
+      claimed_submissions: c.claimed_submissions,
       frontier_steps: c.frontier_steps,
       negative_results: c.negative_results,
       notes_count: c.notes_count,
@@ -1101,6 +1108,7 @@ export const opContributors: Op = async ({ env }, args) => {
       flagship_score: a.flagship_score,
       submissions: a.submissions,
       verified: a.verified,
+      claimed: a.claimed,
       frontier_steps: a.frontier_steps,
       distinct_contributors: a.contributors.size,
     }));

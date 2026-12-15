@@ -4,6 +4,7 @@
 import type {
   Args,
   AuthPrincipal,
+  D1DatabaseLike,
   D1PreparedStatement,
   Op,
   QueueRow,
@@ -45,6 +46,7 @@ import {
   nextOffset,
   nowIso,
   out,
+  parseJsonSafe,
   placeholders,
   randomToken,
   sha256Hex,
@@ -60,6 +62,7 @@ import {
   ARENA_SET,
   batchAll,
   countActiveClaims,
+  deriveNicheScoresFromMetrics,
   deserializeSubmission,
   getSubmissionLineage,
   getSubmissionRow,
@@ -71,6 +74,7 @@ import {
   rankingFor,
   recomputeViewFrontier,
   runBatch,
+  sanitizeNicheScores,
   searchTerms,
   SUBMISSION_SEARCH_TEXT,
   validateAutoresearchFields,
@@ -80,6 +84,7 @@ import {
   validateVerifiedPairedFields,
   validateVerifiedScores,
 } from "../db.ts";
+import { computeElites } from "./autoresearch.ts";
 import { publicQueueFields } from "./verify.ts";
 
 const OUTPUT_SET = new Set<string>(OUTPUT_CONTRACTS);
@@ -92,6 +97,114 @@ const PRECISION_SET = new Set<string>(PRECISIONS);
 const TIMING_SET = new Set<string>(TIMING_MODES);
 const TRAINING_SET = new Set<string>(TRAINING_PROVENANCES);
 const TIER_SET = new Set<string>(VERIFICATION_TIERS);
+
+function extractLeaderComparableScore(
+  arena: string,
+  suite: string,
+  leaderPrimary: number,
+  leaderMetricsJson: string | null
+): number {
+  if (arena !== "posterior" || suite !== "frontier") return leaderPrimary;
+  const metrics = parseJsonSafe<Record<string, unknown> | null>(leaderMetricsJson, null);
+  if (!metrics) return leaderPrimary;
+  const oe = metrics.open_ended;
+  if (oe && typeof oe === "object") {
+    const pub = toFiniteNumber((oe as Record<string, unknown>).public_open_score);
+    if (pub !== null) return Math.min(leaderPrimary, pub);
+  }
+  if (Array.isArray(metrics.cases)) {
+    const vals: number[] = [];
+    for (const c of metrics.cases) {
+      if (c && typeof c === "object") {
+        const sc = toFiniteNumber((c as Record<string, unknown>).open_score);
+        if (sc !== null) vals.push(sc);
+      }
+    }
+    if (vals.length > 0) {
+      const pubMean = vals.reduce((a, b) => a + b, 0) / vals.length;
+      return Math.min(leaderPrimary, pubMean);
+    }
+  }
+  return leaderPrimary;
+}
+
+async function evaluateFrontierVerificationNeed(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    arena: Arena;
+    hardwareProfile: string;
+    suite: string;
+    claimedPrimary: number | null;
+    claimedPairedCiLo: number | null;
+    effectiveClaimedMetrics: string | null;
+    effectiveNicheScoresJson: string | null;
+    requestVerification: boolean;
+  }
+): Promise<{ queue: boolean; reason: string }> {
+  if (opts.requestVerification) return { queue: true, reason: "explicit_verification_request" };
+  if (opts.claimedPairedCiLo !== null && opts.claimedPairedCiLo > 0) {
+    return { queue: true, reason: "paired_win_claim" };
+  }
+  const leaderRow = await db
+    .prepare(
+      `SELECT id, primary_score, metrics_json
+       FROM submissions
+       WHERE arena = ? AND hardware_profile = ? AND suite = ?
+         AND state = 'verified' AND primary_score IS NOT NULL
+         AND role <> 'negative_control' AND id <> ?
+       ${orderSqlFor(opts.arena, false, opts.suite)}
+       LIMIT 1`
+    )
+    .bind(opts.arena, opts.hardwareProfile, opts.suite, opts.id)
+    .first<{ id: string; primary_score: number; metrics_json: string | null }>();
+
+  if (!leaderRow || toFiniteNumber(leaderRow.primary_score) === null) {
+    return { queue: true, reason: "empty_verified_board" };
+  }
+  if (opts.claimedPrimary === null) {
+    return { queue: true, reason: "unscored_claim" };
+  }
+
+  const leaderPrimary = Number(leaderRow.primary_score);
+  const dir = rankingFor(opts.arena).direction;
+  const comparableLeader = extractLeaderComparableScore(
+    opts.arena,
+    opts.suite,
+    leaderPrimary,
+    leaderRow.metrics_json
+  );
+  const beatsLeader =
+    dir === "asc"
+      ? opts.claimedPrimary < leaderPrimary - 1e-9
+      : opts.claimedPrimary > comparableLeader + 1e-9;
+  if (beatsLeader) {
+    return { queue: true, reason: "frontier_claim" };
+  }
+
+  if (opts.arena === "posterior" && opts.suite === "frontier" && opts.claimedPrimary > -4.0) {
+    const claimedMetricsObj = parseJsonSafe<Record<string, unknown> | null>(opts.effectiveClaimedMetrics, null);
+    const claimedNiches =
+      deriveNicheScoresFromMetrics(claimedMetricsObj) ??
+      sanitizeNicheScores(parseJsonSafe<unknown>(opts.effectiveNicheScoresJson, null));
+    if (claimedNiches && Object.keys(claimedNiches).length > 0) {
+      const { entries } = await computeElites(db, {
+        arena: opts.arena,
+        profile: opts.hardwareProfile,
+        suite: opts.suite,
+      });
+      for (const entry of entries) {
+        const candScore = claimedNiches[entry.niche];
+        if (typeof candScore !== "number" || !Number.isFinite(candScore)) continue;
+        if (entry.official_niche_score === null || candScore >= entry.official_niche_score + 0.03 - 1e-9) {
+          return { queue: true, reason: "niche_record_claim" };
+        }
+      }
+    }
+  }
+
+  return { queue: false, reason: "below_frontier" };
+}
 
 function collapseByFamily(records: SubmissionRecord[]): SubmissionRecord[] {
   const seen = new Map<string, SubmissionRecord & { family_count?: number }>();
@@ -1315,24 +1428,50 @@ export const opPostSubmission: Op = async (ctx, args) => {
   }
 
   // Enqueue or dequeue verify_queue atomically in the same transaction!
+  // Selective verification: self-reported scores below the verified frontier publish immediately
+  // without consuming official verifier queue capacity; frontier/niche/paired record claims queue.
   const reproducible = Boolean(effectiveSourceSha || effectiveArtifactRef);
-  const shouldQueue = reproducible && targetState === "claimed" && decision !== "exploratory";
+  const queueEligibility = reproducible && targetState === "claimed" && decision !== "exploratory";
+  let shouldQueue = false;
+  let verifyReason = !reproducible
+    ? "not_reproducible"
+    : targetState !== "claimed"
+      ? targetState
+      : decision === "exploratory"
+        ? "exploratory"
+        : "below_frontier";
+  if (queueEligibility) {
+    const check = await evaluateFrontierVerificationNeed(db, {
+      id,
+      arena,
+      hardwareProfile,
+      suite,
+      claimedPrimary,
+      claimedPairedCiLo: cp.claimed_paired_log_ratio_ci_lo,
+      effectiveClaimedMetrics,
+      effectiveNicheScoresJson,
+      requestVerification: toBool(args.request_verification),
+    });
+    shouldQueue = check.queue;
+    verifyReason = check.reason;
+  }
   if (shouldQueue) {
     dependentStmts.push(
       db
         .prepare(
           `INSERT INTO verify_queue (submission_id, arena, hardware_profile, suite, status, reason, attempts, created_at, updated_at)
-           SELECT id, arena, hardware_profile, suite, 'queued', 'new_submission', 0, ?, ?
+           SELECT id, arena, hardware_profile, suite, 'queued', ?, 0, ?, ?
            FROM submissions
            WHERE id = ? AND write_nonce = ?
            ON CONFLICT(submission_id) DO UPDATE SET
              arena = excluded.arena,
              hardware_profile = excluded.hardware_profile,
              suite = excluded.suite,
+             reason = excluded.reason,
              status = CASE WHEN verify_queue.status = 'done' THEN 'queued' ELSE verify_queue.status END,
              updated_at = excluded.updated_at`
         )
-        .bind(now, now, id, writeNonce)
+        .bind(verifyReason, now, now, id, writeNonce)
     );
   } else if (isAdmin && targetState === "verified") {
     dependentStmts.push(
@@ -1555,6 +1694,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
   return out(existing ? 200 : 201, {
     created: !existing,
     verify_queued: shouldQueue,
+    verify_reason: verifyReason,
     submission: deserializeSubmission(saved as SubmissionRow),
   });
 };

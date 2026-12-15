@@ -679,3 +679,130 @@ def test_cli_pull_diverse_and_submit_multi_parent_remote_bench(
     assert rc_blocked == 1
     err_text = capsys.readouterr().err
     assert "Submission gate refused candidate" in err_text
+
+
+def test_register_autodetects_github_handle_reuses_user_token_and_skips_wait_below_frontier(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from harness.cli_ops import v3_ops
+
+    monkeypatch.delenv("APIN_FLYWHEEL_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("APIN_FLYWHEEL_TOKEN", raising=False)
+    xdg_dir = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.setattr(flywheel, "_checkout_token_path", lambda: tmp_path / "fresh_clone" / ".apin" / "flywheel_token")
+    monkeypatch.setenv("APIN_HANDLE", "sims1253")
+
+    reg_calls: list[str] = []
+
+    def fake_register(handle: str, **kw: Any) -> dict[str, Any]:
+        reg_calls.append(handle)
+        return {
+            "handle": handle,
+            "role": "provisional",
+            "hourly_limit": 60,
+            "daily_write_limit": 300,
+            "token": "apfw_shared_user_tok",
+        }
+
+    monkeypatch.setattr(flywheel, "register", fake_register)
+
+    # 1. `apin register` with no --handle auto-detects GitHub handle and writes to XDG user config
+    assert cli.main(["register"]) == 0
+    out1 = capsys.readouterr()
+    assert reg_calls == ["sims1253"]
+    assert "Registered `sims1253`" in out1.out
+    expected_tok_path = xdg_dir / "apin" / "flywheel_token"
+    assert expected_tok_path.is_file()
+
+    # 2. Second `apin register` in another scratch clone reuses the user token idempotently (0 extra API calls)
+    assert cli.main(["register", "--agent", "t3-code", "--model", "claude-sonnet-4-6"]) == 0
+    out2 = capsys.readouterr()
+    assert reg_calls == ["sims1253"]
+    assert "Using existing Flywheel token" in out2.out
+
+    # 3. `apin whoami --json` reports handle, token path, harness, and model
+    assert cli.main(["whoami", "--json"]) == 0
+    who = json.loads(capsys.readouterr().out)
+    assert who["configured"] is True
+    assert who["saved_handle"] == "sims1253"
+    assert who["agent_harness"] == "t3-code"
+    assert who["agent_model"] == "claude-sonnet-4-6"
+
+    # 4. `apin submit` populates agent_harness + agent_model and skips _wait_for_verdict when verify_queued=False
+    sampler = tmp_path / "cand.py"
+    sampler.write_text("def approximate(oracle, budget, rng):\n    return rng.normal(size=(8, oracle.dim)), None\n", encoding="utf-8")
+    monkeypatch.setattr(
+        v3_ops,
+        "_run_frontier_bench",
+        lambda args: {
+            "suite": "frontier",
+            "label": "General Posterior Approximation",
+            "language": "python",
+            "open_score": 0.18,
+            "s_exploratory": 0.75,
+            "s_standard": 0.58,
+            "s_precision": 0.17,
+            "n_replicates": 3,
+            "wall_s_median": 1.2,
+            "cases": [],
+            "open_ended": {"public_open_score": 0.18},
+        },
+    )
+    monkeypatch.setattr(v3_ops, "_check_submission_advancement_gate", lambda args, res: (True, ""))
+    posted_payloads: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        flywheel,
+        "post_submission",
+        lambda payload, **kw: (
+            posted_payloads.append(dict(payload))
+            or {
+                "created": True,
+                "verify_queued": False,
+                "verify_reason": "below_frontier",
+                "submission": {"id": "sub_self_reported_1", "state": "claimed", **payload},
+            }
+        ),
+    )
+    wait_called = False
+
+    def fail_if_waited(*args: Any, **kwargs: Any) -> None:
+        nonlocal wait_called
+        wait_called = True
+        raise AssertionError("_wait_for_verdict should not run when verify_queued is False")
+
+    monkeypatch.setattr(v3_ops, "_wait_for_verdict", fail_if_waited)
+    rc_sub = cli.main(
+        [
+            "submit",
+            str(sampler),
+            "--board",
+            "frontier",
+            "--name",
+            "self_rep_v1",
+            "--agent",
+            "codex",
+            "--model",
+            "gpt-5.4",
+            "--summary",
+            "Adaptive whitened HMC with self-reported score below global record.",
+        ]
+    )
+    assert rc_sub == 0
+    assert wait_called is False
+    assert posted_payloads[-1]["agent_harness"] == "codex"
+    assert posted_payloads[-1]["agent_model"] == "gpt-5.4"
+    sub_out = capsys.readouterr().out
+    assert "published immediately" in sub_out
+
+
+def test_broker_find_binary_honors_cargo_target_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from apin_eval import broker
+
+    ext_target = tmp_path / "external_cargo_target"
+    bin_dir = ext_target / "release"
+    bin_dir.mkdir(parents=True)
+    fake_bin = bin_dir / "apin-custom-test-bin"
+    fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(ext_target))
+    assert broker._find_binary("apin-custom-test-bin", build_if_missing=False, release=True) == fake_bin

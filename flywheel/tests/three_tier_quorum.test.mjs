@@ -734,7 +734,7 @@ describe("3-Tier Paired Community Quorum, Canary Trap & Crown Verification", () 
   });
 
   it("enforces unified 3-tier state machine on explicit verification_tier and failed crown verdicts", async () => {
-    const { env } = makeEnv({ apiKey: ADMIN_KEY, extraEnv: { CANARY_TEST_FORCE: "0" } });
+    const { env } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
     const author = bearer(await mintKey(env, "author_sm", "contributor"));
     const donorA = bearer(await mintKey(env, "donor_sm_a", "contributor"));
     const donorB = bearer(await mintKey(env, "donor_sm_b", "contributor"));

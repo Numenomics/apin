@@ -69,6 +69,37 @@ class BrokerResult:
         }
 
 
+_CACHED_CARGO_TARGET_DIR: Path | None = None
+
+
+def _cargo_target_dir() -> Path:
+    """Resolve Cargo's effective target directory (honoring CARGO_TARGET_DIR and ~/.cargo/config.toml)."""
+    env_dir = (os.environ.get("CARGO_TARGET_DIR") or "").strip()
+    if env_dir:
+        p = Path(env_dir).expanduser()
+        return p if p.is_absolute() else (ROOT / p)
+    global _CACHED_CARGO_TARGET_DIR
+    if _CACHED_CARGO_TARGET_DIR is not None:
+        return _CACHED_CARGO_TARGET_DIR
+    resolved = ROOT / "target"
+    try:
+        meta = subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        if meta.returncode == 0 and meta.stdout:
+            td = (json.loads(meta.stdout).get("target_directory") or "").strip()
+            if td:
+                resolved = Path(td)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    _CACHED_CARGO_TARGET_DIR = resolved
+    return resolved
+
+
 def _sources_mtime() -> float:
     files = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *ROOT.glob("crates/*/Cargo.toml"), *ROOT.glob("crates/*/src/**/*.rs")]
     return max((f.stat().st_mtime for f in files if f.is_file()), default=0.0)
@@ -77,28 +108,40 @@ def _sources_mtime() -> float:
 def _find_binary(name: str, *, build_if_missing: bool = True, release: bool = True) -> Path:
     """Locate a workspace binary, (re)building it when missing or older than the crate sources."""
     profile = "release" if release else "debug"
-    cand = ROOT / "target" / profile / name
+    other_profile = "debug" if release else "release"
+    target_dir = _cargo_target_dir()
+    search_roots = [target_dir] if target_dir == (ROOT / "target") else [target_dir, ROOT / "target"]
+    cand = target_dir / profile / name
     if not build_if_missing:
-        for c in (cand, ROOT / "target" / ("debug" if release else "release") / name):
-            if c.is_file():
-                return c
+        for tdir in search_roots:
+            for prof in (profile, other_profile):
+                c = tdir / prof / name
+                if c.is_file():
+                    return c
         raise FileNotFoundError(
             f"{name} binary not found at {cand}; build with `cargo build --release --workspace`"
         )
-    if cand.is_file() and cand.stat().st_mtime >= _sources_mtime():
-        return cand
+    mtime = _sources_mtime()
+    for tdir in search_roots:
+        c = tdir / profile / name
+        if c.is_file() and c.stat().st_mtime >= mtime:
+            return c
     cmd = ["cargo", "build", "--workspace"]
     if release:
         cmd.append("--release")
     try:
         res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     except FileNotFoundError:  # no cargo on this host: use the prebuilt binary if there is one
-        if cand.is_file():
-            return cand
+        for tdir in search_roots:
+            c = tdir / profile / name
+            if c.is_file():
+                return c
         raise
-    if res.returncode != 0 or not cand.is_file():
-        raise RuntimeError(f"failed to build {name}:\n{res.stderr[-2000:]}")
-    return cand
+    for tdir in search_roots:
+        c = tdir / profile / name
+        if res.returncode == 0 and c.is_file():
+            return c
+    raise RuntimeError(f"failed to build {name}:\n{res.stderr[-2000:]}")
 
 
 def broker_binary(*, build_if_missing: bool = True, release: bool = True) -> Path:
