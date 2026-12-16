@@ -22,7 +22,7 @@ const EvalResults = (() => {
 
   const BAKEOFF_FORMAT = "apin_sota_bakeoff";
 
-  const companions = ["prism_sbi", "pfn_ppd"];
+  const companions = ["prism_sbi", "pfn_ppd", "cascade_versions"];
 
   // Only a published release gets a reader. Local JSON never initiates a request,
   // even if it contains filenames alongside (or instead of) inline results.
@@ -1033,7 +1033,7 @@ const EvalResults = (() => {
       const row = {
         target: t.target,
         track: t.track ?? (t.split === "blind" ? "blind" : "declared"),
-        lane: hardware + " · paired SOTA",
+        lane: hardware + " · paired",
         split: t.split,
         grade: t.grade ?? null,
         suite: 4,
@@ -1338,6 +1338,41 @@ const EvalResults = (() => {
     return text.replace('"cell_files":' + JSON.stringify(files), () => '"cells":{' + cells + "}");
   }
 
+  function versionMeasure(cell, key) {
+    if (!cell || typeof cell !== "object") return null;
+    if (key === "wall_s" || key === "evals") {
+      return posNum(cell[key]);
+    }
+    if (cell.status !== "ok" && cell.status !== "silent_fail") return null;
+    return finiteNum(cell[key]);
+  }
+
+  function versionStanding(rows, versionIds, key) {
+    const quantile = (sorted, p) => {
+      if (!sorted.length) return null;
+      const idx = (sorted.length - 1) * p;
+      const lo = Math.floor(idx), hi = Math.ceil(idx);
+      return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+    };
+    return versionIds.map((id) => {
+      const cells = rows.map((r) => r.versions?.[id] ?? null);
+      const vals = cells
+        .map((c) => versionMeasure(c, key))
+        .filter((v) => v !== null)
+        .sort((a, b) => a - b);
+      const okCount = cells.filter((c) => c?.status === "ok").length;
+      return {
+        id,
+        cells,
+        measured: vals.length,
+        ok: okCount,
+        median: quantile(vals, 0.5),
+        q1: quantile(vals, 0.25),
+        q3: quantile(vals, 0.75),
+      };
+    });
+  }
+
   return {
     completion(targets, method) {
       const totals = [0, 0, 0, 0];
@@ -1399,6 +1434,8 @@ const EvalResults = (() => {
     isApinRunPayload,
     adaptApinRunRecords,
     normalizeRelease,
+    versionMeasure,
+    versionStanding,
   };
 })();
 if (typeof module !== "undefined") module.exports = EvalResults;

@@ -1,15 +1,16 @@
-# Cascade & APIN release viewer (`eval.numenomics.com`)
+# Numenomics evaluation viewer (`eval.numenomics.com`)
 
 Static release comparison viewer served at [eval.numenomics.com](https://eval.numenomics.com) from `eval/web/`. The browser loads [`web/data/releases.json`](web/data/releases.json) and can also inspect local `apin.run.v1` JSON files directly in the browser.
 
 ## Releases
 
-**Cascade v0.5.2** reads measured CPU studies from `flywheel/baselines/`. The `posteriordb` split covers six public Stan models. The `posteriordb_holdout` split adds two locked cases. Each study has a `sota_bakeoff_cpu1_<split>.json` and a `sota_bakeoff_cpun_<split>.json` file. The multicore lane comes from the hardware profile in the file. The viewer omits unavailable peers from comparisons.
+**Numenomics v0.5.2 (`v0.5.2.json`)** reads measured 8-block evaluation studies from `flywheel/baselines/`:
+- **Cascade**: `cpu-1` (20 targets), `cpu-4` (27 targets including 7 applied & BNN models and 8 `posteriordb` models), and GPU workloads (`gpu-T4` lane on RTX 5090).
+- **Cascade versions (`v0.5.2_cascade_versions.json`)**: Paired 8-block comparison of Cascade `v0.2.0`, `v0.3.0`, `v0.5.0`, `v0.5.1`, `v0.5.2-pre`, and `v0.5.2` against `nutpie`.
+- **Prism (`v0.5.2_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
+- **Epistemic PFN (`v0.5.2_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
 
-Use `--require-complete` on the release exporter to require all four files and check seed coverage before publication. The archived release can still be checked without those measurements.
-
-- **Cascade v0.5 (`v05_sota.json`)**: Three-lane Referee v2 paired bake-off (`cpu-1`, `cpu-8`, `gpu-T4` across `dev`, `val`, `holdout`, and `applied` Friends models), paired with `Prism` SBI (`v05_prism_sbi.json`) and Epistemic PFN (`v05_pfn_ppd.json`) benchmarks exported from [`flywheel/baselines/`](../flywheel/baselines/).
-- **Historical archives (`4527f33` – `9ed045a`)**: Frozen pre-`apin` Cascade v0.3 progression snapshots retained as immutable records.
+Use `--require-complete` on the release exporter to require all four `posteriordb` studies and check seed coverage before publication.
 
 ## Verify and test
 
