@@ -65,9 +65,12 @@ def _add_t_component(state, mu, S, cm, nu, log_base):
 
 def approximate(oracle, budget, rng):
     d = int(oracle.dim)
-    max_evals = int(getattr(budget, "max_evaluations", 100_000))
+    max_evals = (int(getattr(budget, "max_evaluations", 0)) or 100_000)
     n_out_max = int(getattr(budget, "max_draws", 8_000))
-    t_end = time.monotonic() + 0.80 * float(getattr(budget, "max_seconds", 15.0))
+    max_seconds = float(getattr(budget, "max_seconds", 15.0))
+    if not max_seconds > 0:
+        max_seconds = float("inf")
+    t_end = time.monotonic() + 0.80 * max_seconds
     evals = 0
     M = min(n_out_max, max(256, int(900_000.0 / (8.0 * (d + 1)))))
 

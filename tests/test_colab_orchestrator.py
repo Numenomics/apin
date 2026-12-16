@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -104,8 +105,24 @@ def test_worker_and_collect_rank_exact_over_shrunk(worker_result: tuple[dict[str
     assert pc["good"]["reliability"] == "ok"
     assert pc["bad"]["reliability"] == "silent_fail"
     assert pc["absent"]["reliability"] is None
+    assert pc["good"]["open_score"] > pc["bad"]["open_score"] > -8.0
+    assert "open_score" not in pc["absent"]
     assert run["rankings"]["exact_bimodal_2d"] == ["good", "bad"]
     assert run["n_missing"] == 0 and len(co.dump_run(run)) < co.RUN_JSON_MAX_BYTES
+
+
+def test_predictive_summary_requires_complete_finite_scores(worker_result: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    plan, res = worker_result
+    rows = []
+    for r in res["rows"]:
+        summary = {"elpd": -10.0 - r["seed"], "ece": 0.1 if r["seed"] else float("nan")}
+        rows.append({**r, "diagnostics": {"predictive_summary": summary}})
+    doc = co.collect(plan, [{**res, "rows": rows}])
+    # Posterior failures still have usable predictions. Never drop a bad seed to get a finite median.
+    assert doc["per_case"][CASES[0]]["bad"]["predictive_summary"] == {"elpd": -11.0}
+    next(r for r in rows if r["method"] == "bad")["status"] = "timeout"
+    partial = co.collect(plan, [{**res, "rows": rows}])
+    assert "predictive_summary" not in partial["per_case"][CASES[0]]["bad"]
 
 
 def test_collect_quarantine_duplicates_and_plan_mismatch(worker_result: tuple[dict[str, Any], dict[str, Any]]) -> None:
@@ -201,6 +218,87 @@ def test_plans_cover_exactly_one_split() -> None:
     } and co.hardware_profile(4) == "cpu-4"
 
 
+def test_sota_bakeoff_budget_defaults_to_uncapped_schedules_without_timeouts(tmp_path: Path) -> None:
+    from apin_eval.baselines.cmdstan import run_process_group
+
+    assert run_process_group(["true"], timeout=0.0).returncode == 0
+    assert run_process_group(["true"], timeout=10.0).returncode == 0
+
+    budget = co.sota_bakeoff_budget(4)
+    plan = co.make_plan(("exact_bimodal_2d",), ["good", "bad"], n_seeds=2, n_draws=co.DEFAULT_SOTA_N_DRAWS, n_null=20, budget=budget)
+    assert plan["n_draws"] == 4000
+    assert plan["budget"] == {
+        **co.DEFAULT_BUDGET, "threads": 4, "max_seconds": 0.0, "max_evaluations": 0,
+        "peer_max_evals": 0, "peer_timeout_seconds": 0.0, "package_defaults": True,
+    }
+    for cell in co.shard_cells(plan, 0):
+        cb = co.CellBudget.from_plan(plan, cell, (0, None))
+        assert cb.max_seconds == cb.peer_timeout_seconds == 0.0
+        assert cb.max_evals == 0 and cb.peer_max_evals == 0 and cb.package_defaults is True
+        assert cb.n_draws == 4000 and cb.draws_per_chain == 1000
+    shard = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
+
+    def _over_cap_runner(cell: co.Cell, plan_doc: dict, bundle: Path, cpus: tuple[int, int | None]) -> dict:
+        if cell.method == "good":
+            data = json.loads((bundle / "data.json").read_text())
+            a, b = np.asarray(data["A"]), np.asarray(data["b"])
+            rng = np.random.default_rng(1000 + cell.seed)
+            # Simulate nutpie native defaults returning 6 x 1,000 = 6,000 draws (> 4,000 cap).
+            u = _canonical_target(cell.case_id).sample_exact(rng, 6000)
+            z = np.linalg.solve(a, (u - b).T).T.reshape(6, 1000, -1)
+            return {"status": "ok", "draws": z, "wall_seconds": 0.25, "evals": 12000}
+        return _exact_runner(cell, plan_doc, bundle, cpus)
+
+    res = co.run_worker(shard, tmp_path / "w_sota", method_runner=_over_cap_runner, probe=lambda: 1.0, pairs=[(0, None)])
+    collected = co.collect(plan, [res], max_bytes=None)
+    assert collected["budget"]["package_defaults"] is True
+    pc = collected["per_case"]["exact_bimodal_2d"]
+    assert pc["good"]["reliability"] == "ok"
+    assert pc["good"]["median_n_rel"] == 4000.0
+    assert math.isfinite(pc["good"]["rmst_s"]) and pc["good"]["rmst_s"] >= 0.0
+    assert math.isfinite(pc["bad"]["rmst_s"]) and pc["bad"]["rmst_s"] > 0.0
+    custom = co.sota_bakeoff_budget(1, max_evaluations=900_000, max_seconds=90.0)
+    assert custom["max_seconds"] == custom["peer_timeout_seconds"] == 90.0
+    assert custom["max_evaluations"] == 900_000 and custom["peer_max_evals"] == 0
+    assert co.DEFAULT_BUDGET["max_seconds"] == 60.0
+
+
+@pytest.mark.parametrize("peer", [
+    "cmdstan_diag_e", "cmdstan_dense_e", "numpyro", "blackjax_nuts", "blackjax_smc", "pathfinder", "cmdstan_pathfinder",
+])
+def test_plan_rejects_unsupported_peer_caps(peer: str) -> None:
+    budget = {"peer_max_evals": 200_000}
+    for methods in ([peer], ["nutpie", "walnutpie", peer]):
+        with pytest.raises(ValueError, match=f"peer_max_evals.*{peer}"):
+            co.make_plan(CASES, methods, budget=budget)
+    plan = co.make_plan(CASES, ["numenomics", "nutpie", "walnutpie"], budget=budget)
+    assert plan["budget"]["peer_max_evals"] == 200_000
+
+
+def test_execution_status_survives_referee_penalties(tmp_path: Path) -> None:
+    case = CASES[0]
+    outcomes = {
+        "silent": {"status": "ok", "draws": np.zeros((1, 100, 2))},
+        "invalid": {"status": "ok", "draws": np.full((1, 100, 2), np.nan)},
+        "missing": {"status": "ok"},
+        "abstain": {"status": "ok", "abstain": True},
+        "timeout": {"status": "timeout"},
+        "crash": {"status": "crash"},
+    }
+    plan = co.make_plan([case], list(outcomes), n_seeds=2, n_draws=100, n_null=20)
+    shard = {**plan, "shard": 0}
+    result = co.run_worker(
+        shard, tmp_path, method_runner=lambda cell, *_: outcomes[cell.method], probe=lambda: 1.0, pairs=[(0, None)]
+    )
+    doc = co.collect(plan, [result])
+    expected = {"silent": "ok", "missing": "invalid"}
+    for method, agg in doc["per_case"][case].items():
+        assert agg["status"] == {expected.get(method, method): 2}
+    assert doc["per_case"][case]["silent"]["reliability"] == "silent_fail"
+    assert doc["per_case"][case]["abstain"]["reliability"] == "abstain"
+    assert Counter(row[1] for row in doc["cells"]) == Counter(ok=2, invalid=4, abstain=2, timeout=2, crash=2)
+
+
 def test_cell_budget_is_shared_by_every_peer() -> None:
     plan = co.make_plan(CASES, ["nutpie", "numenomics"], n_seeds=1, n_draws=1000)
     assert plan["budget"]["max_seconds"] == 60.0
@@ -287,7 +385,8 @@ from apin_eval.frontier_stan import _canonical_target
 u = _canonical_target({case!r}).sample_exact(np.random.default_rng(int(arg("--seed"))), c * n)
 z = np.linalg.solve(np.asarray(data["A"]), (u - np.asarray(data["b"])).T).T.reshape(c, n, d)
 diag = {{"kernel": "RowMhmc", "cgtt_rank": 1, "cgtt_declined_at_stage0": False, "cgtt_grad_evals": 77,
-        "harmonic_rank": 2, "thin": 1, "warmup_evals": 900, "total_evals": 4321, "notes": ["fake"], "dim": d}}
+        "harmonic_rank": 2, "thin": 1, "warmup_evals": 900, "sampling_evals": 3421,
+        "warmup_seconds": 0.1, "sampling_seconds": 0.2, "total_evals": 4321, "notes": ["fake"], "dim": d}}
 open(arg("--out"), "wb").write(encode_approx_v2_result(z, None, diag))
 json.dump(diag, open(arg("--out") + ".json", "w"))
 """
@@ -317,6 +416,8 @@ def test_numenomics_cell_end_to_end_with_fake_worker(tmp_path: Path, monkeypatch
     assert r0["verdict"]["reliability"] == "ok"
     run = co.collect(plan, [res])
     pc = run["per_case"][case][f"numenomics:{worker}"]
+    assert (pc["median_warmup_evals"], pc["median_sampling_evals"]) == (900, 3421)
+    assert (pc["median_warmup_s"], pc["median_sampling_s"]) == (0.1, 0.2)
     assert pc["routing"]["kernel"] == {"RowMhmc": 2} and pc["routing"]["median_total_evals"] == 4321.0
     assert pc["bias_ess"] is not None and run["split"] == "dev" and run["hardware_profile"] == "cpu-1"
     assert run["budget"]["max_seconds"] == 60.0 and run["budget"]["warmup"] == 1000 and run["budget"]["peer_timeout_seconds"] == 300.0

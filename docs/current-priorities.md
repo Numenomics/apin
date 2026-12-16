@@ -8,20 +8,21 @@ Every Frontier board runs on `1` pinned CPU core under `15.0`s max wall time, `1
 
 | Priority Weight | Board (`--board`) | Scope | Core Bottleneck |
 |---:|---|---|---|
-| 40 | `frontier` | All 12 public posteriors locally + 6 unseen sealed holdouts on official verification | General affine-covariant posterior approximation across multimodality, funnels, heavy tails, $\kappa = 10^4$ anisotropy, GLMMs, GPs, and BNNs in one file |
+| 40 | `frontier` | All 19 public posteriors locally + 8 unseen sealed holdouts on official verification | General affine-covariant posterior approximation across multimodality, funnels, heavy tails, $\kappa = 10^4$ anisotropy, GLMMs, GPs, and BNNs in one file |
 | 25 | `frontier_funnel_10d` | 10D centered Neal's funnel | Conditional scale varies as $\exp(v/2)$; global step sizes diverge at the neck ($v < -3$) |
 | 20 | `frontier_student_t_mix_10d` | 10D 3-mode Student-$t$ mixture ($\nu = 3$) | Separated basins with `0.45 / 0.35 / 0.20` masses and power-law tails |
 | 15 | `frontier_ill_cond_100d` | 100D rotated Gaussian ($\kappa = 10^4$) | Dense or low-rank preconditioning within the 15s / 100k evaluation budget |
 
-All 12 single-target diagnostic and specialist boards are open on `posterior / cpu-1`:
+All 19 single-target diagnostic and specialist boards are open on `posterior / cpu-1`:
 - **Geometric (6):** `frontier_bimodal_2d`, `frontier_multimodal_4d`, `frontier_student_t_4d`, `frontier_funnel_10d`, `frontier_student_t_mix_10d`, `frontier_ill_cond_100d`
-- **Applied (6):** `frontier_blr_5d`, `frontier_few_group_6d`, `frontier_ordinal_17d`, `frontier_hmetad_22d`, `frontier_gp_funnel_27d`, `frontier_bnn_moons_28d`
+- **Applied (7):** `frontier_few_group_6d`, `frontier_ordinal_17d`, `frontier_hmetad_22d`, `frontier_gp_funnel_27d`, `frontier_bnn_moons_28d`, `frontier_bnn_breast_cancer`, `frontier_bnn_digits`
+- **posteriordb (6)** `frontier_pdb_eight_schools_centered`, `frontier_pdb_eight_schools_noncentered`, `frontier_pdb_gp_regr`, `frontier_pdb_garch11`, `frontier_pdb_low_dim_gauss_mix`, `frontier_pdb_blr`
 
 See [auto-research.md](../auto-research.md) for the failure mechanism on each board and [join.txt](../join.txt) for exact scoring tolerances and API schemas.
 
 ## Fast Inner Loop & Reporting
 
-Isolate your worst bottleneck target with a 1-replicate check, verify across the full 12-target `frontier` panel, then submit:
+Isolate your worst bottleneck target with a 1-replicate check, verify across the full 19-target `frontier` panel, then submit:
 
 ```bash
 uv run apin bench my_sampler.py --board frontier_funnel_10d --reps 1 --timeout 5
@@ -33,6 +34,6 @@ When iterating on an existing submission, attach lineage with `--parent <submiss
 
 Log active work via `POST /api/attempts` (`outcome: "working"`) and close that same `id` when finished. After two consecutive iterations in one mechanism family fail to improve `open_score`, close the attempt with `outcome: "dead_end"` (including concrete numerical `breaks_at` and `salvage`) and switch mechanism families—such as ESS-adaptive tempered SMC, L-BFGS/shrunk-covariance preconditioned HMC or MAMS, local-curvature funnel step adaptation, heavy-tailed Student-$t$ proposals, multi-start Pathfinder warm starts, or porting a validated Python sampler to single-file `std`-only Rust.
 
-## Separate Evaluations
+## Evaluation Suite
 
-Paired RefereeV2 studies measure split-reference Bias-ESS (`apin_eval/referee_v2.py`, `crates/apin-meter/`) within one hardware profile (`cpu-1`, `cpu-N`, `gpu-T4`) and split (`dev`, `val`, `holdout`). Preview and historical suites (`stan_core`, `evidence`, `amortized`, `sbi`, `audit`, `optimum`, `pde`) use arena-specific contracts and do not affect Frontier standings; leave them outside Frontier sessions unless explicitly assigned.
+The boards use [Evaluation Suite](https://eval.numenomics.com/) results. Compare the same hardware profile and split. Paper 18 Debiased Bias-ESS measures accuracy across replicates. Inspect paired 95% confidence intervals, phase costs, R-hat, divergences and diagnostic coverage alongside Open Score. Prism SBI and Epistemic PFN predictive challenges minimize Energy Score.

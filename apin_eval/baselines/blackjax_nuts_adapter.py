@@ -49,7 +49,7 @@ def run_blackjax_nuts(
     reference_lp_grad: LpGrad,
     run_id: int = 0,
     method_id: str = "blackjax_nuts",
-    num_warmup: int = 500,
+    num_warmup: int | None = 500,
     num_samples: int = 500,
     num_chains: int = 1,
     seed: int = 1,
@@ -75,10 +75,16 @@ def run_blackjax_nuts(
     jit_s = compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     try:
-        def run_one_chain(init_pos: Any, kw: Any, ks: Any) -> tuple[Any, Any, Any]:
+        def adapt(init_pos: Any, kw: Any) -> tuple[Any, Any, Any]:
             warmup = blackjax.window_adaptation(blackjax.nuts, logp)
-            (state, params), warmup_info = warmup.run(kw, init_pos, num_steps=int(num_warmup))
-            warm_steps = _sum_integration_steps(warmup_info, jnp)
+            (state, params), warmup_info = (
+                warmup.run(kw, init_pos)
+                if num_warmup is None
+                else warmup.run(kw, init_pos, num_steps=int(num_warmup))
+            )
+            return state, params, _sum_integration_steps(warmup_info, jnp)
+
+        def sample(state, params, ks):
             kernel = blackjax.nuts(logp, **params).step
 
             def one_step(st: Any, k: Any) -> tuple[Any, tuple[Any, Any, Any]]:
@@ -93,26 +99,27 @@ def run_blackjax_nuts(
 
             keys = jax.random.split(ks, int(num_samples))
             _, (draws, samp_steps, samp_divs) = jax.lax.scan(one_step, state, keys)
-            return draws, warm_steps + jnp.sum(samp_steps), jnp.sum(samp_divs)
+            return draws, jnp.sum(samp_steps), jnp.sum(samp_divs)
 
         key = jax.random.PRNGKey(int(seed))
         k_init, k_warm, k_samp = jax.random.split(key, 3)
         init_positions = jax.random.uniform(k_init, (int(num_chains), dim), dtype=jnp.float64, minval=-2.0, maxval=2.0)
-        if int(num_chains) == 1:
-            # Keep single-chain path simple and deterministic.
-            draws, steps, divs = run_one_chain(init_positions[0], k_warm, k_samp)
-            x = np.asarray(draws, dtype=np.float64).reshape(1, int(num_samples), dim)
+        n = int(num_chains)
+        if n == 1:
+            state, params, warm = adapt(init_positions[0], k_warm)
         else:
-            kw = jax.random.split(k_warm, int(num_chains))
-            ks = jax.random.split(k_samp, int(num_chains))
-            run_vmap = jax.vmap(run_one_chain)
-            draws, steps, divs = run_vmap(init_positions, kw, ks)
-            x = np.asarray(draws, dtype=np.float64).reshape(int(num_chains), int(num_samples), dim)
-
-        total_evals = int(np.sum(np.asarray(steps))) + int(num_chains)
+            state, params, warm = jax.vmap(adapt)(init_positions, jax.random.split(k_warm, n))
+        warm_evals = int(np.sum(np.asarray(warm))) + n  # one initialization per chain
+        t_sample = time.perf_counter()
+        if n == 1:
+            draws, steps, divs = sample(state, params, k_samp)
+        else:
+            draws, steps, divs = jax.vmap(sample)(state, params, jax.random.split(k_samp, n))
+        x = np.asarray(draws, dtype=np.float64).reshape(n, int(num_samples), dim)
+        samp_evals = int(np.sum(np.asarray(steps)))
+        total_evals = warm_evals + samp_evals
         total_divs = int(np.sum(np.asarray(divs)))
-        sampling_s = time.perf_counter() - t0
-        timing = LaneTiming(jit_s, sampling_s)
+        timing = LaneTiming(jit_s, time.perf_counter() - t_sample, t_sample - t0)
         sub = RunSubmission(
             case_id,
             method_id,
@@ -123,7 +130,9 @@ def run_blackjax_nuts(
             oracle_counts={"log_density_gradient": total_evals},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=total_divs)
+        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=total_divs,
+                          warmup_seconds=timing.warmup_s, sampling_seconds=timing.sampling_s,
+                          warmup_evals=warm_evals, sampling_evals=samp_evals)
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"

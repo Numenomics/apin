@@ -20,8 +20,8 @@ import {
   FLAG_STATES,
   HARDWARE_PROFILES,
   ID_RULE,
+  isChallengeSuite,
   isCompatibleContract,
-  isOpenEndedView,
   LIMITS,
   OPEN_ENDED_FAILURE_FLOOR,
   LOCKED_STATES,
@@ -61,6 +61,7 @@ import { consumeProvisionalSubmission } from "../auth.ts";
 import {
   ARENA_SET,
   batchAll,
+  SUITE_VIEW_SQL,
   countActiveClaims,
   deriveNicheScoresFromMetrics,
   deserializeSubmission,
@@ -153,7 +154,7 @@ async function evaluateFrontierVerificationNeed(
        WHERE arena = ? AND hardware_profile = ? AND suite = ?
          AND state = 'verified' AND primary_score IS NOT NULL
          AND role <> 'negative_control' AND id <> ?
-       ${orderSqlFor(opts.arena, false, opts.suite)}
+       ${orderSqlFor(opts.arena, false)}
        LIMIT 1`
     )
     .bind(opts.arena, opts.hardwareProfile, opts.suite, opts.id)
@@ -242,7 +243,7 @@ export const opOverview: Op = async ({ env }, args) => {
     return out(400, { error: "invalid_provenance", allowed: ["verified", "all"] });
   }
 
-  const where: string[] = ["total_submissions > 0"];
+  const where: string[] = ["total_submissions > 0", SUITE_VIEW_SQL];
   const params: unknown[] = [];
   if (arena && arena !== "all") {
     where.push("arena = ?");
@@ -261,7 +262,7 @@ export const opOverview: Op = async ({ env }, args) => {
          COALESCE(SUM(claimed_submissions), 0) AS claimed,
          COALESCE(SUM(frontier_steps), 0) AS frontier_steps,
          MAX(latest_at) AS latest_at
-       FROM view_stats`
+       FROM view_stats WHERE ${SUITE_VIEW_SQL}`
     ),
     db.prepare("SELECT name, value FROM flywheel_counters"),
     db
@@ -279,12 +280,12 @@ export const opOverview: Op = async ({ env }, args) => {
 
   // One batched query for top verified/claimed leaders across all active views.
   const topStmts = views.map((v) => {
-    const stateSql = provenance === "verified" ? "AND state = 'verified'" : "AND state NOT IN ('retracted', 'disputed')";
+    const stateSql = provenance === "verified" ? "AND state = 'verified' AND primary_score IS NOT NULL" : "AND state NOT IN ('retracted', 'disputed')";
     return db
       .prepare(
         `SELECT * FROM submissions
          WHERE arena = ? AND hardware_profile = ? AND suite = ? AND role <> 'negative_control' ${stateSql}
-         ${orderSqlFor(v.arena, provenance === "all", v.suite)}
+         ${orderSqlFor(v.arena, provenance === "all")}
          LIMIT ?`
       )
       .bind(v.arena, v.hardware_profile, v.suite, LIMITS.overviewTopPerView);
@@ -299,7 +300,7 @@ export const opOverview: Op = async ({ env }, args) => {
       first &&
       (rank.direction === "asc" ||
         (first.primary_score !== null &&
-          (isOpenEndedView(v.arena, v.suite) ? first.primary_score > OPEN_ENDED_FAILURE_FLOOR : first.primary_score > 0)))
+          first.primary_score > OPEN_ENDED_FAILURE_FLOOR))
         ? first
         : null;
     return {
@@ -405,7 +406,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
   const limit = clampLimit(args.limit, LIMITS.leaderboardLimitDefault, LIMITS.leaderboardLimitMax);
 
   const buildViewQueries = (a: string, p: string, s: string): { primary: D1PreparedStatement | null; controls: D1PreparedStatement | null } => {
-    const baseWhere = ["arena = ?", "hardware_profile = ?", "suite = ?"];
+    const baseWhere = ["arena = ?", "hardware_profile = ?", "suite = ?", SUITE_VIEW_SQL];
     const basePrm: unknown[] = [a, p, s];
     let includeClaimedOrder = provenance === "all";
     if (verificationTier === "official") {
@@ -422,6 +423,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
     } else {
       baseWhere.push("state NOT IN ('retracted', 'disputed')");
     }
+    if (!includeClaimedOrder) baseWhere.push("primary_score IS NOT NULL");
     if (access) {
       baseWhere.push("access_contract = ?");
       basePrm.push(access);
@@ -442,7 +444,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
       baseWhere.push("certified = ?");
       basePrm.push(certifiedFilter);
     }
-    const ord = orderSqlFor(a, includeClaimedOrder, s);
+    const ord = orderSqlFor(a, includeClaimedOrder);
 
     if (role === "negative_control") {
       // Negative controls are always returned unranked in `negative_controls`.
@@ -521,7 +523,7 @@ export const opLeaderboard: Op = async ({ env }, args) => {
   }
 
   // Discover non-empty (arena, hardware_profile, suite) views from view_stats (bounded!)
-  const vw: string[] = ["total_submissions > 0"];
+  const vw: string[] = ["total_submissions > 0", SUITE_VIEW_SQL];
   const vp: unknown[] = [];
   if (arena) {
     vw.push("arena = ?");
@@ -659,7 +661,7 @@ export const opProgression: Op = async ({ env }, args) => {
                 s_exploratory, s_standard, s_precision,
                 wall_s_median, frontier_step, delta_summary, method_summary, created_at
          FROM submissions
-         WHERE arena = ? AND hardware_profile = ? AND suite = ? AND state <> 'retracted' ${afterSql}
+         WHERE arena = ? AND hardware_profile = ? AND suite = ? AND ${SUITE_VIEW_SQL} AND state <> 'retracted' ${afterSql}
          ORDER BY created_at ASC, id ASC
          LIMIT ?`
       )
@@ -777,7 +779,7 @@ export const opListSubmissions: Op = async ({ env }, args) => {
   const offset = clampOffset(args.offset);
 
   // Bounded window read (newest LIMITS.searchWindow rows matching primary scope)
-  const baseWhere: string[] = [];
+  const baseWhere: string[] = [SUITE_VIEW_SQL];
   const baseParams: unknown[] = [];
   if (arena && arena !== "all") {
     baseWhere.push("arena = ?");
@@ -1090,6 +1092,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
   const releaseId = toNullableString(args.release_id) ?? V3_RELEASE_ID;
 
   if (!suite) return out(400, { error: "missing_field", field: "suite" });
+  if (!isChallengeSuite(arena, suite)) return out(400, { error: "invalid_challenge_suite", arena, suite });
   if (!method) return out(400, { error: "missing_field", field: "method" });
   if (!methodSummary) {
     return out(400, {
@@ -1156,7 +1159,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
   let claimedPrimary: number | null = null;
   if (args.claimed_primary_score !== undefined && args.claimed_primary_score !== null && args.claimed_primary_score !== "") {
     claimedPrimary = toFiniteNumber(args.claimed_primary_score);
-    if (claimedPrimary === null) {
+    if (claimedPrimary === null || claimedPrimary < (arena === "posterior" ? OPEN_ENDED_FAILURE_FLOOR : 0)) {
       return out(400, { error: "invalid_claimed_primary_score" });
     }
   }
@@ -1253,8 +1256,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
     if (!verifiedPaired.ok) return verifiedPaired.outcome;
 
     const wantVerified = targetState === "verified";
-    const hasPaired = verifiedPaired.fields.paired_log_ratio_median !== null;
-    verifiedScores = validateVerifiedScores(arena, args, wantVerified, suite, hasPaired);
+    verifiedScores = validateVerifiedScores(arena, args, wantVerified);
     if (!verifiedScores.ok) return verifiedScores.outcome;
     if (wantVerified) {
       const currentVerdictMetrics = verifiedScores.fields.metrics_provided ? verifiedScores.fields.metrics_json : null;
@@ -1523,8 +1525,7 @@ export const opPostSubmission: Op = async (ctx, args) => {
              claimed_bias_ess_per_1k_evals = ?,
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
-             t_train_s = ?, t_infer_s = ?, tpr_seen = ?, tpr_held_out = ?, fpr_ucb_95 = ?,
-             cert_violations = ?, metrics_json = ?, eval_digest = ?,
+             t_train_s = ?, t_infer_s = ?, metrics_json = ?, eval_digest = ?,
              incumbent_id = ?, incumbent_sha256 = ?,
              paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
              paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
@@ -1557,10 +1558,6 @@ export const opPostSubmission: Op = async (ctx, args) => {
           vf ? vf.evals_median : existing.evals_median,
           vf ? vf.t_train_s : existing.t_train_s,
           vf ? vf.t_infer_s : existing.t_infer_s,
-          vf ? vf.tpr_seen : existing.tpr_seen,
-          vf ? vf.tpr_held_out : existing.tpr_held_out,
-          vf ? vf.fpr_ucb_95 : existing.fpr_ucb_95,
-          vf ? vf.cert_violations : existing.cert_violations,
           effectiveMetrics,
           vf ? vf.eval_digest : existing.eval_digest,
           vp && vp.incumbent_id_provided ? vp.incumbent_id : existing.incumbent_id,
@@ -1612,15 +1609,14 @@ export const opPostSubmission: Op = async (ctx, args) => {
              claimed_bias_ess_per_1k_evals,
              primary_score, s_exploratory, s_standard, s_precision,
              score_se, n_replicates, wall_s_median, evals_median,
-             t_train_s, t_infer_s, tpr_seen, tpr_held_out, fpr_ucb_95,
-             cert_violations, metrics_json, eval_digest,
+             t_train_s, t_infer_s, metrics_json, eval_digest,
              incumbent_id, incumbent_sha256,
              paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
              paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
              bias_ess_per_1k_evals, verification_tier, community_verified_at,
              failure_mode,
              state, verified_by, verified_at, frontier_step, write_nonce, created_at, updated_at
-           ) VALUES (${placeholders(81)})`
+           ) VALUES (${placeholders(77)})`
         )
         .bind(
           id, arena, outputContract, accessContract, workload, hardwareProfile,
@@ -1646,10 +1642,6 @@ export const opPostSubmission: Op = async (ctx, args) => {
           vf?.evals_median ?? null,
           vf?.t_train_s ?? null,
           vf?.t_infer_s ?? null,
-          vf?.tpr_seen ?? null,
-          vf?.tpr_held_out ?? null,
-          vf?.fpr_ucb_95 ?? null,
-          vf?.cert_violations ?? null,
           vf?.metrics_json ?? null,
           vf?.eval_digest ?? null,
           vp?.incumbent_id ?? null,

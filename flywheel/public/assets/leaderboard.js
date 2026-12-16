@@ -7,17 +7,6 @@
   const seed = name => String(name || "").startsWith("apin-colab-");
   const model = r => r.agent_model || r.model_id || "undisclosed";
   const negative = r => r.failure_mode || r.decision?.startsWith("discard_");
-  const reliabilityCell = r => {
-    const ok = r.reliability_ok ?? 0;
-    const sf = r.reliability_silent_fail ?? 0;
-    const ab = r.reliability_abstain ?? 0;
-    if (!ok && !sf && !ab) return "—";
-    const parts = [`${ok} ok`];
-    if (sf) parts.push(`${sf} silent_fail`);
-    if (ab) parts.push(`${ab} abstain`);
-    return esc(parts.join(" · "));
-  };
-
   // Mirror opContributors for a set of whole views. An owner may solve each view once.
   function aggregate(rows) {
     const people = new Map(), models = new Map();
@@ -33,9 +22,6 @@
           claimed: 0,
           submissions: 0,
           negative_results: 0,
-          reliability_ok: 0,
-          reliability_silent_fail: 0,
-          reliability_abstain: 0,
         });
       }
       return map.get(name);
@@ -51,16 +37,12 @@
       const a = owner(models, model(r), { agent_model: model(r), contributors: new Set() });
       if (model(r) !== "undisclosed") p.agents.add(model(r));
       a.contributors.add(r.author);
-      const rel = r.reliability ?? r.metrics?.reliability;
       for (const o of [p, a]) {
         o.submissions++;
         if (r.state === "verified") o.verified++;
         else if (r.state === "claimed" || r.state === "needs-verification") o.claimed++;
         if (r.frontier_step ?? r.step) o.frontier_steps++;
         if (negative(r)) o.negative_results++;
-        if (rel === "ok") o.reliability_ok++;
-        else if (rel === "silent_fail") o.reliability_silent_fail++;
-        else if (rel === "abstain") o.reliability_abstain++;
         if (verified(r) && viewKey(r) === viewKey(flagship)) {
           o.flagship_score = Math.max(o.flagship_score ?? -Infinity, r.primary_score);
         }
@@ -75,9 +57,7 @@
       for (const r of group) {
         if (r.role !== "contender") continue;
         const s = r.primary_score;
-        const passes = isOpen(r) ? r.s_standard > 0 || (verified(r) && s >= 0)
-          : lower(r) ? verified(r) && (!control || s < control.primary_score)
-          : s > 0 && (r.arena !== "optimum" || !r.cert_violations);
+        const passes = verified(r) && (lower(r) ? !control || s < control.primary_score : s > -8);
         if (!passes) continue;
         for (const o of owners(r)) {
           viable.add(o);
@@ -140,7 +120,6 @@
       metricLabel("flagship_score"),
       metricLabel("frontier_steps"),
       metricLabel("verified_runs"),
-      "Reliability",
       ...(models ? ["Contributors"] : ["Dead ends logged", "Disclosed models"]),
     ];
     const body = list.map((r, i) => {
@@ -150,7 +129,6 @@
         <td>${esc(r.frontier_solutions)}</td><td>${esc(r.viable_solutions)}</td>
         <td>${score(r.flagship_score)}</td><td>${esc(r.frontier_steps)}</td>
         <td>${esc(r.verified_submissions ?? r.verified)} / ${esc(r.total_submissions ?? r.submissions)}</td>
-        <td>${reliabilityCell(r)}</td>
         ${models ? `<td>${esc(r.distinct_contributors)}</td>` :
           `<td>${esc(r.negative_results)}</td><td>${esc((r.disclosed_agents || []).join(", ") || "—")}</td>`}</tr>`;
     }).join("");
@@ -158,7 +136,7 @@
       heads,
       body || `<tr><td colspan="${heads.length}">No ${models ? "disclosed models" : "contributors"} in this view.</td></tr>`,
       "Leaderboard"
-    ) + `<small>${esc(data.label)} · A frontier solution is a challenge where your leading verified run beats every baseline and is viable (Standard pass &gt; 0 or open_score ≥ 0). Self-reported runs appear in total submission counts and on progression charts while awaiting frontier verification.</small>`;
+    ) + `<small>${esc(data.label)} · A frontier solution is a challenge where your leading verified run beats every baseline and clears the failure floor or beats the Energy Score control. Self-reported runs appear in total submission counts and on progression charts while awaiting frontier verification.</small>`;
   }
 
   async function load() {

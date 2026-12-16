@@ -143,7 +143,7 @@ impl Drop for CpuAffinityGuard {
 #[derive(Debug)]
 struct BudgetMeter {
     max_evaluations: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
     allow_grad: bool,
     allow_hvp: bool,
     n_density: u64,
@@ -157,7 +157,7 @@ struct BudgetMeter {
 }
 
 impl BudgetMeter {
-    fn new(max_evaluations: u64, deadline: Instant, allow_grad: bool, allow_hvp: bool) -> Self {
+    fn new(max_evaluations: u64, deadline: Option<Instant>, allow_grad: bool, allow_hvp: bool) -> Self {
         Self {
             max_evaluations,
             deadline,
@@ -185,12 +185,12 @@ impl BudgetMeter {
                 .clone()
                 .unwrap_or_else(|| "evaluation budget exceeded".to_string()));
         }
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
             self.exceeded = true;
             self.exceeded_reason = Some("wall-clock deadline exceeded".to_string());
             return Err("wall-clock deadline exceeded".to_string());
         }
-        if self.total_evals().saturating_add(count) > self.max_evaluations {
+        if self.max_evaluations > 0 && self.total_evals().saturating_add(count) > self.max_evaluations {
             self.exceeded = true;
             let msg = format!(
                 "evaluation budget exceeded ({} + {} > {})",
@@ -205,7 +205,7 @@ impl BudgetMeter {
     }
 
     fn check_deadline_after(&mut self) -> Result<(), String> {
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
             self.exceeded = true;
             self.exceeded_reason = Some("wall-clock deadline exceeded".to_string());
             return Err("wall-clock deadline exceeded".to_string());
@@ -244,7 +244,11 @@ pub fn serve_connection(
     cfg: &RunConfig,
 ) -> BrokerRunResult {
     let t0 = Instant::now();
-    let deadline = t0 + Duration::from_secs_f64(cfg.max_seconds.max(1e-3));
+    let deadline = if cfg.max_seconds.is_finite() && cfg.max_seconds > 0.0 {
+        Duration::try_from_secs_f64(cfg.max_seconds).ok().and_then(|d| t0.checked_add(d))
+    } else {
+        None
+    };
     let dim = target.dim();
     let parallel_mode = target.parallel_mode().to_string();
 
@@ -289,7 +293,7 @@ pub fn serve_connection(
     // --- 1. Handshake (INIT + DECLARE) ---
     let mut confined_seen = false;
     let requires: Vec<String> = loop {
-        let (tag, payload) = match recv_frame(stream, Some(deadline)) {
+        let (tag, payload) = match recv_frame(stream, deadline) {
             Ok(f) => f,
             Err(WireError::DeadlineHit) => {
                 return make_err("timeout", "wall-clock deadline exceeded during handshake".to_string(), None, vec![]);
@@ -360,8 +364,8 @@ pub fn serve_connection(
     };
 
     let mut meter = BudgetMeter::new(cfg.max_evaluations, deadline, allow_grad, allow_hvp);
-    let rem_s = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
-    if rem_s <= 0.0 {
+    let rem_s = deadline.map_or(0.0, |end| end.saturating_duration_since(Instant::now()).as_secs_f64());
+    if deadline.is_some() && rem_s <= 0.0 {
         meter.exceeded = true;
         return make_err("timeout", "wall-clock deadline exceeded".to_string(), Some(&meter), requires);
     }
@@ -375,10 +379,10 @@ pub fn serve_connection(
             cfg.n_chains.max(1),
             0,
         );
-        send_frame(stream, TAG_CMD_APPROXIMATE_V2, &cmd_payload, Some(deadline))
+        send_frame(stream, TAG_CMD_APPROXIMATE_V2, &cmd_payload, deadline)
     } else {
         let cmd_payload = encode_approx_cmd(cfg.max_draws as u64, cfg.max_evaluations, rem_s, cfg.seed);
-        send_frame(stream, TAG_CMD_APPROXIMATE, &cmd_payload, Some(deadline))
+        send_frame(stream, TAG_CMD_APPROXIMATE, &cmd_payload, deadline)
     };
     if let Err(e) = cmd_res {
         let st = if matches!(e, WireError::DeadlineHit) { "timeout" } else { "crash" };
@@ -390,7 +394,7 @@ pub fn serve_connection(
     let mut hvp_scratch = vec![0.0f64; dim];
 
     loop {
-        let (tag, payload) = match recv_frame(stream, Some(deadline)) {
+        let (tag, payload) = match recv_frame(stream, deadline) {
             Ok(f) => f,
             Err(WireError::DeadlineHit) => {
                 meter.exceeded = true;
@@ -526,7 +530,7 @@ pub fn serve_connection(
             &mut hvp_scratch,
         );
 
-        if let Err(e) = send_frame(stream, reply_tag, &reply_payload, Some(deadline)) {
+        if let Err(e) = send_frame(stream, reply_tag, &reply_payload, deadline) {
             let st = if matches!(e, WireError::DeadlineHit) { "timeout" } else { "crash" };
             return make_err(st, format!("failed sending oracle reply: {e}"), Some(&meter), requires);
         }

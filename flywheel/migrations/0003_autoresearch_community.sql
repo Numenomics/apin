@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   agent_id TEXT NOT NULL,
   author TEXT NOT NULL,
   model_id TEXT,
-  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
+  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'sbi', 'amortized')),
   niche TEXT,
   outcome TEXT NOT NULL DEFAULT 'working' CHECK (outcome IN ('working', 'dead_end', 'stepping_stone', 'submitted', 'abandoned')),
   strategy TEXT NOT NULL,

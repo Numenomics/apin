@@ -13,6 +13,14 @@ const names = {
   holdout_crossed_hierarchy_20d: "Crossed hierarchy",
   holdout_skew_anisotropic_64d: "Skew anisotropic",
   holdout_laplace_multimodal_10d: "Laplace multimodal",
+  pdb_eight_schools_centered: "Eight schools (centered)",
+  pdb_eight_schools_noncentered: "Eight schools (noncentered)",
+  pdb_gp_regr: "GP regression",
+  pdb_garch11: "GARCH(1,1) volatility",
+  pdb_low_dim_gauss_mix: "Ordered Gaussian mixture",
+  pdb_blr: "Bayesian linear regression",
+  pdb_lotka_volterra: "Lotka–Volterra",
+  pdb_arma11: "ARMA(1,1)",
   friends_few_group_j4: "Few groups, J = 4",
   friends_gp_lengthscale_funnel: "GP length-scale funnel",
   friends_hmetad_sdt: "Hierarchical meta-d′",
@@ -58,8 +66,12 @@ const names = {
   frontier_ill_posed_inverse_64d: "Ill-posed inverse",
   frontier_damped_spectral_24d: "Damped spectroscopy",
 };
-const { engineName, iidLabel, certified, candidatesFor, winners, distribution, lower, measure, benchmarkRows, sbiStatus } =
+const { engineName, iidSizesFor, iidLabel, certified, outcome, outcomeLabels, candidatesFor, winners, distribution, lower, measure, benchmarkRows, sbiStatus } =
   EvalResults;
+const rowLadder = (rs) => {
+  const sample = rs?.flatMap((r) => Object.values(r.methods ?? {})).find((m) => m?.n_draws);
+  return iidSizesFor(sample?.n_draws ?? current?.data?.provenance?.iid_sizes?.Precision ?? 1000);
+};
 const suites = ["Diagnostic Spine", "Applied & Predictive", "Accelerator Scaling", "Prism", "Epistemic PFN"];
 const destinations = { overview: "Overview", cascade: "Cascade", prism: "Prism", pfn: "Epistemic PFN" };
 const pillar = (suite) => suite === 4 ? "pfn" : suite === 3 ? "prism" : "cascade";
@@ -67,6 +79,8 @@ const splits = {
   dev: "Dev",
   val: "Val",
   holdout: "Sealed",
+  posteriordb: "posteriordb",
+  posteriordb_holdout: "posteriordb · Sealed",
   classical: "Classical",
   bnn: "BNN",
   gpu: "GPU",
@@ -76,6 +90,8 @@ const splits = {
 };
 const metrics = {
   bias_ess: "Bias-ESS",
+  debiased_bias_ess: "Debiased Bias-ESS",
+  mean_std_risk: "Mean standardized risk",
   bias_ess_per_s: "Bias-ESS/s",
   bias_ess_per_1k_evals: "Bias-ESS/1k evals",
   wall_s: "Wall time (s)",
@@ -84,6 +100,8 @@ const metrics = {
 const pred = { elpd: "ELPD", mean_nll: "Mean NLL", brier: "Brier", ece: "ECE", accuracy: "Accuracy" };
 const gpu = {
   bias_ess: "Bias-ESS",
+  debiased_bias_ess: "Debiased Bias-ESS",
+  mean_std_risk: "Mean standardized risk",
   bias_ess_per_s: "Bias-ESS/s",
   wall_s: "Wall s",
   mean_err: "Mean error",
@@ -209,39 +227,14 @@ function fmt(v, k) {
 function number(m, k, format = fmt) {
   if (m?.pfn && ((k === "joint_nll" && m.joint_nll_infinite) || (k === "excess_nll" && m.excess_nll_infinite)))
     return "∞";
-  const value = measure(m, k);
-  if (value != null) return format(value, k);
-  if (m?.sbi || m?.pfn) return '<span class="flag">–</span>';
-  const text = Object.hasOwn(pred, k)
-    ? m?.reliability === "abstain"
-      ? "Abstain"
-      : "No score"
-    : m && (k === byEval || k === "evals")
-      ? "No count"
-      : "–";
-  return '<span class="flag">' + text + "</span>";
+  if (outcome(m, k) !== "ok") return '<span class="flag">—</span>';
+  return format(measure(m, k), k);
 }
 function status(m) {
-  if (!m || certified(m)) return "";
-  if (m.pfn) {
-    const why =
-      m.skip_reason === "grade_a_only"
-        ? "Analytical Grade-A oracle only"
-        : m.skip_reason === "continuous_only"
-          ? "Continuous regression only"
-          : "Skipped";
-    return m.reliability === "abstain"
-      ? `<sup title="${why}">‡</sup>`
-      : '<sup title="Failed or timed out">†</sup>';
-  }
-  if (m.sbi) {
-    if (m.status === "unavailable") return "";
-    const symbol = m.status === "skipped" ? "‡" : m.status === "timeout" ? "†" : "!";
-    return `<sup title="${sbiStatus(m)}">${symbol}</sup>`;
-  }
-  return m.reliability === "abstain"
-    ? '<sup title="Abstained">‡</sup>'
-    : '<sup title="Failed iid@15, returned invalid draws or scored Bias-ESS ≤ 2">†</sup>';
+  if (predictive() || outcome(m) !== "ok") return "";
+  const { warnings, unwarned } = EvalResults.diagnosticHealth([m]);
+  return (warnings ? `<sup title="Diagnostic warning in ${warnings} runs">△</sup>` : "") +
+    (unwarned ? `<sup title="Unwarned accuracy discrepancy in ${unwarned} runs">◇</sup>` : "");
 }
 function kernel(m) {
   return (
@@ -264,13 +257,28 @@ function navigation() {
     <span class="date">${esc(current.data.date)}</span></nav>`;
 }
 
-function budgetLine(b) {
+function budgetLine(b, lane = s.lane) {
   const count = (n) => n.toLocaleString("en-US");
-  const rule = EvalResults.peerRule(b);
-  const own = [b.max_evaluations && count(b.max_evaluations) + " evals", b.max_seconds && b.max_seconds + " s"].filter(Boolean);
+  const rule = EvalResults.peerRule(b, rows.filter((r) => r.lane === lane && r.suite < 2));
+  if (rule === "Default schedules") {
+    const details = b.package_defaults
+      ? [
+          "native peer defaults",
+          b.n_draws && "Cascade " + count(b.n_draws) + " draws",
+          "uncapped metered evals · no wall timeout",
+        ].filter(Boolean)
+      : [
+          b.warmup && count(b.warmup) + " peer warmup/chain",
+          b.n_draws && count(b.n_draws) + " kept draws",
+          "uncapped metered evals · no wall timeout",
+        ].filter(Boolean);
+    return `<strong class="badge">${rule}</strong> ${esc(details.join(" · "))}`;
+  }
+  const own = [b.max_evaluations > 0 && count(b.max_evaluations) + " evals", b.max_seconds > 0 && b.max_seconds + " s"].filter(Boolean);
   const peer = [
-    b.peer_max_evals === 0 ? "uncapped evals" : b.peer_max_evals > 0 && count(b.peer_max_evals) + " evals",
-    b.peer_timeout_seconds && b.peer_timeout_seconds + " s timeout",
+    b.peer_max_evals === 0 ? "uncapped evals" : b.peer_max_evals > 0 &&
+      "configured cap of " + count(b.peer_max_evals) + " evals",
+    b.peer_timeout_seconds > 0 && b.peer_timeout_seconds + " s timeout",
   ].filter(Boolean);
   return `<strong class="badge">${rule}</strong> ${esc([
     own.length && "Cascade " + own.join(" / "),
@@ -281,7 +289,7 @@ function budgetStrip(budget) {
   const rules = new Map();
   for (const [lane, b] of Object.entries(budget ?? {})) {
     if (!lane.startsWith("cpu-")) continue;
-    const line = budgetLine(b);
+    const line = budgetLine(b, lane);
     if (!rules.has(line)) rules.set(line, []);
     rules.get(line).push(lane);
   }
@@ -323,6 +331,8 @@ function frontierRange(rs) {
   return (lo === hi ? lo + "D" : lo + "D–" + hi + "D") + " frontier";
 }
 function gateSummary(stats, n) {
+  const h = stats.health;
+  if (h.runs) return `${h.clean} clean · ${h.warnings} warnings · ${h.unwarned} unwarned discrepancies · ${h.runs - h.clean - h.warnings} unmeasured`;
   return stats.measured
     ? `${stats.converged}/${stats.measured} pass R̂ ≤ 1.01 · 0 div${stats.measured < n ? " (" + (n - stats.measured) + " unmeasured)" : ""}`
     : "Convergence unmeasured";
@@ -331,15 +341,16 @@ function overviewRow(group, index) {
   const { suite, lane, split, track, targets, stats } = group;
   const { met, marks, metric, score, total, ok, flagged } = stats;
   const title = [
-    "Diagnostic Spine", split === "bnn" ? "Applied BNN" : "Applied classical", "Accelerator Scaling",
+    split?.startsWith("posteriordb") ? splits[split] : "Diagnostic Spine", split === "bnn" ? "Applied BNN" : "Applied classical", "Accelerator Scaling",
     track === "sbi" ? "Simulator-only" : "Amortized & oracle", track === "blind" ? "Blind discovery" : "Declared structural",
   ][suite];
   const k = targets[0].k;
   const context = suite === 4 ? [track === "blind" ? "PFN Auto" : "PFN v2", k && "K = " + k].filter(Boolean).join(" · ")
     : suite === 3 ? [lanesFor(3).length > 1 && lane, frontierRange(targets)].filter(Boolean).join(" · ") : laneName(lane);
-  const criterion = suite === 4 ? "Below TabPFN v2" : suite === 3 ? "Best energy" : suite === 2 ? "≥ BlackJAX" : "≥ iid@250";
+  const stdIid = rowLadder(targets).Standard;
+  const criterion = suite === 4 ? "Below TabPFN v2" : suite === 3 ? "Best energy" : suite === 2 ? "≥ BlackJAX" : "≥ iid@" + stdIid;
   const strip = marks.map((mark, i) => {
-    const hint = { met: criterion, other: "Other result", failed: "Failed", missing: "Unavailable" }[mark];
+    const hint = { met: criterion, other: "Other result", missing: "Unavailable" }[mark];
     return `<i class="${mark}" title="${esc(label(targets[i]))} · ${hint}"></i>`;
   }).join("");
   const n = targets.length;
@@ -348,7 +359,8 @@ function overviewRow(group, index) {
   const supported = intervals.filter((r) => r.paired.outcome === "win").length;
   const paired = intervals.length ? `${supported}/${intervals.length} paired 95% intervals lie below zero.` : "";
   const medianName = (suite === 3 ? sbiMetrics : suite === 4 ? pfnMetrics : metrics)[metric];
-  const result = marks.every((m) => m === "missing") ? "–" : met + "/" + n;
+  const available = marks.filter((m) => m !== "missing").length;
+  const result = available ? met + "/" + available : "–";
   const done = total ? ok + "/" + total : "–";
   return `<button class="report-row" data-group="${index}">
     <span class="subject">${title}<small>${esc(context)}</small></span>
@@ -371,12 +383,8 @@ function overview() {
   const bands = Object.entries(description).map(([id, subtitle]) => {
     const part = groups.filter((g) => pillar(g.suite) === id);
     if (!part.length) return "";
-    const sum = (key) => part.reduce((n, g) => n + g.stats[key], 0);
-    const notes = [
-      sum("failed") + " run failures", sum("timeouts") + " timeouts", sum("skipped") && sum("skipped") + " skipped",
-    ].filter(Boolean);
     const caption = {
-      cascade: sum("measured") ? "Convergence uses median R̂ and divergences per CPU target." : "Convergence unmeasured. The CPU runs lack paired R̂ and divergence counts.",
+      cascade: "Diagnostics describe accuracy and convergence separately from measured scores.",
       prism: "Best energy counts the lowest score among completed contenders, excluding the prior control.",
       pfn: "The criterion counts families with lower mean energy than native TabPFN v2. A negative difference favors PFN.",
     }[id];
@@ -384,12 +392,12 @@ function overview() {
       <div class="intro">
         <h2><button data-open="${id}">${destinations[id]}<svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 3l6 6-6 6"/></svg></button></h2>
         <p>${subtitle}</p>
-        <p class="execution">${notes.join(" · ")}</p>
+
       </div>
       <div class="report-grid">
         <div class="report-head">
           <span>Evaluation</span><span class="mark-head">Targets</span><span>Criterion met</span>
-          <span>Median ${measure[id]}</span><span>${id === "cascade" ? "Runs ok" : "Completed"}</span><span>Flagged</span>
+          <span>Median ${measure[id]}</span><span>${id === "cascade" ? "Runs ok" : "Completed"}</span><span>Diagnostics</span>
         </div>
         ${part.map((g) => overviewRow(g, g.index)).join("")}
         <p class="caption">${caption}</p>
@@ -398,9 +406,9 @@ function overview() {
   }).join("");
   return provenance(current.data) + `<div class="report-key">
     <span><i class="met"></i>Met criterion</span><span><i class="other"></i>Other result</span>
-    <span><i class="failed"></i>Flagged target</span>
+
     ${groups.some((g) => g.stats.marks.includes("missing")) ? '<span><i class="missing"></i>Unavailable</span>' : ""}
-  </div>` + bands + `<p class="caption report-note">Each mark represents one target. CPU runs can finish and still fail the referee. Flagged targets count as zero in the CPU Bias-ESS median. GPU comparisons use BlackJAX NUTS on the same target.</p>`;
+  </div>` + bands + `<p class="caption report-note">Each mark represents one target. Medians use measured scores. The diagnostics column counts targets with warnings or unwarned accuracy discrepancies. GPU comparisons use BlackJAX NUTS on the same target.</p>`;
 }
 
 function metricChoices() {
@@ -416,6 +424,8 @@ function toolbar(rs) {
   const suiteRows = rows.filter((r) => r.suite === s.suite && r.lane === s.lane);
   const choices = metricChoices();
   const options = Object.entries(choices)
+    .filter(([k]) => !["mean_std_risk", "debiased_bias_ess"].includes(k) ||
+      rs.some((r) => Object.values(r.methods).some((m) => measure(m, k) != null)))
     .filter(([k]) => k !== "total_wall_k1000_s" || hasCost(rs))
     .map(([k, v]) => `<option value="${k}" ${k === s.metric ? "selected" : ""}>${metricLabel(k, v)}</option>`)
     .join("");
@@ -490,7 +500,7 @@ function matrixRow(r, first, count, ids) {
     selected = r.target === s.target,
     best = winners(r, k);
   const sbiMode = r.suite === 3;
-  const eligible = sbiMode ? new Map(candidatesFor(r, k)) : null;
+  const eligible = sbiMode || predictive() ? new Map(candidatesFor(r, k)) : null;
   const values = eligible
     ? [...eligible.values()].map((m) => measure(m, k))
     : ids.map((e) => measure(r.methods[e], k)).filter(Number.isFinite);
@@ -503,6 +513,9 @@ function matrixRow(r, first, count, ids) {
       const m = r.methods[id],
         v = measure(m, k),
         focus = selected && id === s.engine;
+      if (!m && r.split?.startsWith("posteriordb") && ["numpyro", "blackjax_nuts", "blackjax_smc"].includes(id)) {
+        return '<td title="No JAX density for this Stan model">N/A</td>';
+      }
       const hint = m?.pfn
         ? [
             label(r),
@@ -511,7 +524,7 @@ function matrixRow(r, first, count, ids) {
               ? "Completed (K = " + (m.k ?? r.k ?? 10) + ")"
               : m.skip_reason === "grade_a_only"
                 ? "Analytical Grade-A oracle only"
-                : "Continuous regression only",
+                : m.status === "skipped" ? "Continuous regression only" : outcomeLabels[outcome(m, k)],
             m.provenance === "trained_under_meter"
               ? "Metered meta-train"
               : m.provenance === "inference_with_supplied_artifact"
@@ -534,9 +547,10 @@ function matrixRow(r, first, count, ids) {
         : [
             label(r),
             engineName(id),
-            iidLabel(m),
-            m?.median_n_rel != null ? "Median n_rel " + m.median_n_rel : "",
-            m?.worst_group,
+            outcomeLabels[outcome(m, k)],
+            !predictive() && iidLabel(m),
+            !predictive() && m?.median_n_rel != null ? "Median n_rel " + m.median_n_rel : "",
+            !predictive() && m?.worst_group,
             kernel(m),
           ]
             .filter(Boolean)
@@ -547,14 +561,14 @@ function matrixRow(r, first, count, ids) {
         .replaceAll("WALNUTS", "WN")
         .replaceAll(" ×2", "");
       const track =
-        Number.isFinite(v) && k !== "iid" && (!eligible || eligible.has(id))
+        outcome(m, k) === "ok" && Number.isFinite(v) && k !== "iid" && (!eligible || eligible.has(id))
           ? `<span class="track" style="--value:${(100 * (v - min)) / (max - min || 1)}%"></span>`
           : "";
       const display =
-        k === "iid" ? iidLabel(m).replace(" · ", '<span class="second"> · </span>') : number(m, k, format);
+        k === "iid" && outcome(m) === "ok" ? iidLabel(m).replace(" · ", '<span class="second"> · </span>') : number(m, k, format);
       const size = k !== "iid" && v != null && display.length >= 7 ? " long" : "";
       const routed = route && k !== "iid";
-      return `<td class="${best.has(id) ? "best" : certified(m) ? "" : "flagged"} ${focus ? "focused" : ""}">
+      return `<td class="${best.has(id) ? "best" : outcome(m, k) === "ok" ? "" : "flagged"} ${focus ? "focused" : ""}">
       <button class="cell${size}${routed ? " routed" : ""}" data-target="${target}" data-engine="${esc(id)}"
         title="${esc(hint)}" aria-pressed="${focus}">${display}${status(m)}${track}${routed ? '<span class="kernel">' + esc(route) + "</span>" : ""}</button></td>`;
     })
@@ -598,50 +612,34 @@ function matrix(rs, ids) {
       k,
     ),
   );
-  const penalty =
-    ["elpd", "heldout_log_q", "es_skill"].includes(k) ? "−∞" : lower.includes(k) ? "∞" : "0";
+  const ladder = rowLadder(rs);
   const criterion =
     k === "wall_s"
-      ? "Fastest with every seed at ≥iid@62"
+      ? "Fastest with every seed at ≥iid@" + ladder.Intermediate
       : k === "coverage_90"
         ? "Closest to nominal 0.900 among completed engines"
-        : (lower.includes(k) ? "Lowest" : "Highest") + " among passing engines";
+        : (lower.includes(k) ? "Lowest" : "Highest") + (predictive() ? " among completed predictions" : " among measured engines");
   const sbiMode = s.suite === 3,
     pfnMode = s.suite === 4;
   const span = sbiMode ? 4 : 3;
-  const measured = rs.filter((r) => !r.unavailable?.includes(k)).length;
-  function counts(a) {
-    const skip = a.abstain ? " " + a.abstain + "‡" : "";
-    if (pfnMode) return `<td>${a.pass15}/${n} · ${a.fail}†${skip}</td>`;
-    if (!sbiMode) return `<td>${a.pass250}/${n} · ${a.fail}†${skip}</td>`;
-    const failures = a.fail - a.timeout;
-    const issues = [a.timeout && a.timeout + "†", skip, failures && failures + "!"].filter(Boolean);
-    return `<td>${a.pass15}/${n}${issues.length ? " · " + issues.join(" ") : ""}</td>`;
-  }
-  const skipLegend = pfnMode
-    ? "† Failure / timeout &nbsp; ‡ Domain or Grade-A skip"
-    : sbiMode
-      ? "† Timeout &nbsp; ‡ Skipped &nbsp; ! Other failure"
-      : "† Silent failure &nbsp; ‡ Abstention";
-  const penaltyLegend = pfnMode
-    ? "Skips and infinite losses count as " + penalty + " in medians."
-    : sbiMode
-      ? "Failures and skips count as " + penalty + " in medians. Unavailable targets are omitted."
-      : "Failures and abstentions count as " + penalty + " in medians.";
+  const completed = sbiMode || pfnMode || predictive();
+  const counts = (a) => `<td>${completed ? a.measured : a.pass250}/${n}</td>`;
+  const legend = !completed && stats.some((a) => a.health.runs)
+    ? "△ Diagnostic warning · ◇ Unwarned discrepancy" : "";
   return `<div class="scroll"><table class="matrix ${sbiMode ? "sbi" : k === "iid" ? "rungView" : ""}" aria-label="${suites[s.suite]} by target and engine">
     <colgroup><col><col><col>${sbiMode ? '<col class="best-col">' : ""}<col span="${ids.length}"></colgroup>
     <thead><tr><th>Split</th><th>Target <span class="matrix-unit">${metricLabel(k, metricChoices()[k])}</span></th><th><i>${pfnMode ? "m" : "d"}</i></th>${sbiMode ? '<th scope="col">Best</th>' : ""}${head}</tr></thead>${body}${quarantine(ids.length)}
-    <tfoot><tr><th scope="row" colspan="${span}">${k === "iid" ? "Median n (weaker seed)" : "Median · " + measured + " targets"}</th>
+    <tfoot><tr><th scope="row" colspan="${span}">${k === "iid" ? "Median n (weaker seed)" : "Median"}</th>
       ${stats.map((a) => "<td>" + fmt(a.median, k) + "</td>").join("")}</tr>
-    <tr class="counts"><th scope="row" colspan="${span}">${sbiMode ? "Completed" : pfnMode ? "Completed · † fail ‡ skip" : "≥iid@250 · † fail" + (s.suite === 1 ? " ‡ abstain" : "")}</th>
+    <tr class="counts"><th scope="row" colspan="${span}">${completed ? "Measured" : "≥iid@" + ladder.Standard}</th>
       ${stats.map(counts).join("")}</tr></tfoot>
     </table></div>
-    <div class="key"><b>${criterion}</b><span class="alert">${skipLegend}</span>
-      <span>${penaltyLegend}</span><span>Select a cell for details.</span></div>
+    <div class="key"><b>${criterion}</b><span class="alert">${legend}</span>
+      <span>Medians use measured values.</span><span>Select a cell for details.</span></div>
     ${k === byEval ? '<p class="caption">Only engines that report evaluation counts appear in the matrix.</p>' : ""}
     ${k === "heldout_log_q" ? '<p class="caption">Sample-only engines have no closed-form density (–).</p>' : ""}
     ${pfnMode && (k === "joint_nll" || k === "marginal_nll") ? '<p class="caption">Sample-only predictors and duplicate-site latent targets omit ambient continuous densities (–); ∞ marks zero-density rank-transport support mismatches. Row winners exclude the analytical Bayes Oracle reference.</p>' : pfnMode ? '<p class="caption"><i>m</i> gives joint query block size per task. Row winners exclude the analytical Grade-A Bayes Oracle reference.</p>' : ""}
-    ${k === "iid" ? '<p class="caption">Equivalent i.i.d. size per seed. ×2 means both seeds passed at the same size. Fail means &lt; 15.</p>' : ""}`;
+    ${k === "iid" ? `<p class="caption">Equivalent i.i.d. size per seed. ×2 means two seeds passed at the same size. Fail means &lt; ${ladder.Exploratory}.</p>` : ""}`;
 }
 
 function orderedMethods(r, ids) {
@@ -666,7 +664,7 @@ function inspect(r, ids) {
     axis = k === "iid" ? "bias_ess" : k,
     best = winners(r, k);
   const columns = predictive()
-    ? { ...pred, bias_ess: "Bias-ESS" }
+    ? pred
     : {
         bias_ess: "Bias-ESS",
         bias_ess_per_s: "Bias-ESS/s",
@@ -674,20 +672,26 @@ function inspect(r, ids) {
         bias_ess_per_1k_evals: "Bias-ESS/1k",
         evals: "Evals",
       };
-  const diagnostics = Object.values(r.methods).some((m) => m.max_rhat != null || m.divs != null);
+  if (!predictive()) {
+    for (const key of ["debiased_bias_ess", "mean_std_risk"])
+      if (Object.values(r.methods).some((m) => measure(m, key) != null)) columns[key] = metrics[key];
+  }
+  const diagnostics = !predictive() && Object.values(r.methods).some((m) => m.max_rhat != null || m.divs != null || m.seeds?.diag_clean);
   if (diagnostics) Object.assign(columns, { max_rhat: "R̂", divs: "Div" });
   const data = orderedMethods(r, ids);
-  const vs = data.map(({ m }) => measure(m, axis)).filter(Number.isFinite);
+  const vs = data.filter(({ m }) => outcome(m, k) === "ok")
+    .map(({ m }) => measure(m, axis)).filter(Number.isFinite);
   const lo = Math.min(0, ...vs),
     hi = Math.max(0, ...vs);
   const head = columnHeaders(columns);
   const body = data
     .map(({ id, m }) => {
       const v = measure(m, axis);
+      const passed = outcome(m, k) === "ok";
       const dot =
-        v == null
+        v == null || !passed
           ? ""
-          : `<div class="dots ${certified(m) ? "" : "bad"}" style="--value:${(100 * (v - lo)) / (hi - lo || 1)}%"></div>`;
+          : `<div class="dots ${passed ? "" : "bad"}" style="--value:${(100 * (v - lo)) / (hi - lo || 1)}%"></div>`;
       const scores = Object.keys(columns)
         .map((key) => {
           if (predictive() && !m?.predictive && key in pred)
@@ -708,9 +712,11 @@ function inspect(r, ids) {
           return `<td class="${key === k ? (best.has(id) ? "val" : "active") : ""}"${evalNote}>${number(m, key)}</td>`;
         })
         .join("");
-      return `<tr class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)}</th>
-      <td class="axis">${dot}</td>${scores}${diagnostics ? `<td class="${m?.gate === false ? "alert" : ""}">${m?.gate == null ? "–" : m.gate ? "Pass" : "Fail"}</td>` : ""}<td class="${certified(m) ? "" : "alert"}" title="Median n_rel ${esc(m?.median_n_rel ?? "unavailable")}">${iidLabel(m)}</td>
-      <td>${esc(m?.worst_group ?? "–")}</td></tr>`;
+      return `<tr class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)}${outcome(m) === "incomplete" ? ' <small class="flag">Incomplete (legacy)</small>' : ""}</th>
+      <td class="axis">${dot}</td>${scores}${diagnostics ? `<td class="${m?.gate === false ? "alert" : ""}">${m?.gate == null ? "–" : m.gate ? "Clean" : "Warning"}</td>` : ""}${predictive()
+        ? `<td class="${passed ? "" : "alert"}">${outcomeLabels[outcome(m, k)]}</td>`
+        : `<td class="${passed ? "" : "alert"}" title="Median n_rel ${esc(m?.median_n_rel ?? "unavailable")}">${iidLabel(m)}</td>
+      <td>${outcome(m) === "ok" ? esc(m?.worst_group ?? "–") : "—"}</td>`}</tr>`;
     })
     .join("");
   const route = kernel(r.methods.numenomics);
@@ -720,7 +726,53 @@ function inspect(r, ids) {
     ${route ? '<span class="caption">Cascade kernel &nbsp; <strong>' + esc(route) + "</strong></span>" : ""}</div>
     <div class="scroll"><table class="detail"><thead><tr><th class="left">Engine</th>
     <th class="axis"><div class="scale"><span>${fmt(lo, axis)}</span><b>${metricLabel(axis, columns[axis])}</b><span>${fmt(hi, axis)}</span></div></th>
-    ${head}${diagnostics ? "<th>Gate</th>" : ""}<th>Equivalent i.i.d. size ↑</th><th>Worst group</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
+    ${head}${diagnostics ? "<th>Diagnostics</th>" : ""}${predictive() ? "<th>Status</th>" : "<th>Equivalent i.i.d. size ↑</th><th>Worst group</th>"}</tr></thead><tbody>${body}</tbody></table></div></section>`;
+}
+
+function diagnosticTable(rs) {
+  const format = (interval) => {
+    if (!interval) return "—";
+    const pct = (x) => (100 * x).toFixed(1) + "%";
+    const { k, n, rate, low, high } = interval;
+    return `${k}/${n} · ${pct(rate)} <span class="ci">[${pct(low)}, ${pct(high)}]</span>`;
+  };
+  const body = engines(rs).map((id) => {
+    const h = EvalResults.diagnosticHealth(rs.map((r) => r.methods[id]));
+    if (!h.runs) return "";
+    return `<tr><th scope="row">${esc(engineName(id))}</th><td>${h.warnings}</td>
+      <td>${h.runs - h.clean - h.warnings}</td><td>${format(h.all)}</td><td>${format(h.amongClean)}</td></tr>`;
+  }).join("");
+  if (!body) return "";
+  return `<div class="heading"><h2>Diagnostic health</h2><span class="caption">All displayed targets · nominal 95% Wilson intervals</span></div>
+    <div class="scroll"><table class="detail"><thead><tr><th class="left">Engine</th><th>Warnings</th><th>Unmeasured</th>
+    <th>Unwarned discrepancies / all runs</th><th>Among clean runs</th></tr></thead><tbody>${body}</tbody></table></div>
+    <p class="caption">Clean runs have R̂ ≤ 1.05 and zero reported divergences, or Pareto k̂ ≤ 0.5 for importance weights.
+    A clean run below Exploratory or with Bias-ESS ≤ 2 counts as an unwarned discrepancy. Intervals are descriptive because runs share targets.</p>`;
+}
+
+function inspectorDetails(r, ids) {
+  const data = orderedMethods(r, ids).filter(({ m }) => outcome(m) === "ok");
+  const fields = {
+    compile_s: "Compile (s)", jit_s: "JIT (s)", warmup_s: "Warmup (s)", sampling_s: "Sampling (s)",
+    warmup_evals: "Warmup evals", sampling_evals: "Sampling evals", worst_bias_share: "Worst bias share",
+  };
+  const keys = Object.keys(fields).filter((k) => data.some(({ m }) => Number.isFinite(m[k])));
+  const costs = !keys.length ? "" : `<div class="scroll"><table class="detail"><thead><tr><th class="left">Engine</th>
+    ${keys.map((k) => `<th>${fields[k]}</th>`).join("")}</tr></thead><tbody>
+    ${data.map(({ id, m }) => `<tr><th scope="row">${esc(engineName(id))}</th>
+      ${keys.map((k) => `<td>${fmt(m[k], k.endsWith("evals") ? "evals" : k)}</td>`).join("")}</tr>`).join("")}
+    </tbody></table></div>`;
+  const runs = data.flatMap(({ id, m }) => (m.seeds?.diag_clean ?? []).map((flag, i) => {
+    const seed = m.seeds;
+    return `<tr><th scope="row">${esc(engineName(id))} · ${i + 1}</th><td>${fmt(seed.max_rhat?.[i])}</td>
+      <td>${fmt(seed.divs?.[i], "divs")}</td><td>${fmt(seed.pareto_k?.[i])}</td><td>${fmt(seed.kish_ess?.[i], "bias_ess")}</td>
+      <td>${esc(seed.rung?.[i] ?? "—")}</td><td>${fmt(seed.bias_ess?.[i], "bias_ess")}</td>
+      <td>${flag == null ? "Unmeasured" : flag ? "Clean" : "Warning"}</td></tr>`;
+  }));
+  const detail = runs.length ? `<details><summary>Diagnostics by block</summary><div class="scroll"><table class="detail">
+    <thead><tr><th class="left">Engine · block</th><th>R̂</th><th>Divergences</th><th>Pareto k̂</th><th>Kish ESS</th>
+    <th>iid@n rung</th><th>Bias-ESS</th><th>Diagnostics</th></tr></thead><tbody>${runs.join("")}</tbody></table></div></details>` : "";
+  return costs + detail + charts.riskForest(data);
 }
 
 function accelerator(rs) {
@@ -732,11 +784,11 @@ function accelerator(rs) {
   );
   const all = pairs.flat(),
     top = Math.max(0, ...all.map(({ m }) => measure(m, k)).filter(Number.isFinite));
-  const keys = Object.keys(gpu);
+  const keys = Object.keys(gpu).filter((key) => all.some(({ m }) => measure(m, key) != null));
   const target = (r) =>
     esc(label(r)) + "<small>" + esc(group(r)) + (r.dim ? " · <i>d</i> = " + esc(r.dim) : "") + "</small>";
   const engine = ({ id, m }) =>
-    esc(engineName(id)) + "<small>" + esc(m.precision?.toUpperCase()) + "</small>";
+    esc(engineName(id)) + status(m) + "<small>" + esc(m.precision?.toUpperCase()) + "</small>";
   const compare = (key) =>
     `<th class="${key === k ? "metric" : ""}"><button data-gpu="${key}">${metricLabel(key, gpu[key])}</button></th>`;
   const result = (m, key) => `<td class="${key === k ? "metric" : ""}">${number(m, key)}</td>`;
@@ -789,20 +841,23 @@ function accelerator(rs) {
           "</tbody>",
       )
       .join("")}</table></div>
+    ${diagnosticTable(rs)}
     <details><summary>GPU measures</summary><p>Each engine uses the precision shown beside its name. The GPU tests compare moment errors with reference values.
     Bulk and tail ESS report minima across coordinates. Split R̂ reports the maximum.</p></details>`;
 }
 
 function protocol() {
-  return `<p class="caption method">† The engine returned draws without abstaining, yet failed iid@15 or scored Bias-ESS &lt; 2. Referee v2 also flags a score of exactly 2 and invalid runs.</p>
+  if (predictive()) return `<p class="caption method">Held-out scores use recorded predictions. Incomplete legacy cells may contain fewer seeds. Posterior diagnostics do not affect these scores.</p>`;
+  const ladder = rowLadder(rows.filter((r) => r.suite === s.suite && r.lane === s.lane));
+  const nFmt = ladder.Precision.toLocaleString("en-US");
+  return `<p class="caption method">Diagnostic warnings and iid@n results leave measured scores unchanged.</p>
     <details><summary>Equivalent i.i.d. size and Bias-ESS</summary>
-    <p>Referee v2 compares one 1,000-draw run with <i>n</i> exact i.i.d. draws. At α = 0.05, a run passes iid@<i>n</i> if all five discrepancies fall at or below their conformal 1 − α/5 quantiles under the empirical null. A pass means the test could not distinguish the run from that sample.</p>
+    <p>Referee v2 compares one ${nFmt}-draw run with <i>n</i> exact i.i.d. draws. At α = 0.05, a run passes iid@<i>n</i> if all five discrepancies fall at or below their conformal 1 − α/5 quantiles under the empirical null. A pass means the test could not distinguish the run from that sample.</p>
     <p>The discrepancies measure whitened mean distance (T₁), rank-Gaussian copula error (T₂), maximum sliced W₁ over 64 directions (T₃), asinh-MMD² (T₄) and mode, radial or neck mass error (T₅).</p>
-    <p>The test labels give the largest passing size. Precision means iid@1000, Standard iid@250, Intermediate iid@62 and Exploratory iid@15. Fail means &lt; 15 and sets <i>n</i><sub>rel</sub> to 0. ×2 means both seeds gave the same result. For shorter runs, the referee caps <i>n</i><sub>rel</sub> at the actual draw count. Hover over a cell to see the median across seeds.</p>
-    <p>Bias-ESS takes the minimum across 64 hidden functionals. For each one, the referee divides its reference variance by the mean squared error estimated across seeds with two independent reference halves. The score cannot exceed 1,000. The worst group contains the limiting functional.</p>
-    <p>Every seed must pass and the referee must mark the result reliable. The ≥iid@250 count requires every seed to reach that size. The plot orders engines by this count, then by the count at ≥iid@15, then by median Bias-ESS across all targets.</p>
-    <p>Rates divide Bias-ESS by median wall time or by the median number of evaluations in thousands. Compilation time is separate. Bars span the observed row range from zero. Open circles mark flagged results.</p>
-    <p>Each target contributes once. Failures, abstentions and missing scores count as zero for Bias-ESS, rates, equivalent size and accuracy, as −∞ for ELPD and as ∞ for wall time and prediction losses.</p>
+    <p>The test labels give the largest passing size. Precision means iid@${ladder.Precision}, Standard iid@${ladder.Standard}, Intermediate iid@${ladder.Intermediate} and Exploratory iid@${ladder.Exploratory}. Fail means &lt; ${ladder.Exploratory} and sets <i>n</i><sub>rel</sub> to 0. ×<i>k</i> counts seeds at the same size. For shorter runs, the referee caps <i>n</i><sub>rel</sub> at the actual draw count. Hover over a cell to see the median across seeds.</p>
+    <p>Bias-ESS takes the minimum across 64 hidden functionals. For each one, the referee divides its reference variance by the mean squared error estimated across seeds with two independent reference halves. The score cannot exceed ${nFmt}. The worst group contains the limiting functional.</p>
+    <p>Debiased Bias-ESS selects the worst functional on all other blocks, averages its held-out standardized risk, then inverts that average. It measures the selected functional’s risk. Mean standardized risk averages across all 64 functionals.</p>
+    <p>Rates use median wall time or median evaluations in thousands. Only the raw wall time winner needs every seed at iid@${ladder.Intermediate} or higher with no diagnostic warning.</p>
     </details>`;
 }
 function backendTags(m) {
@@ -891,7 +946,7 @@ function sbiProtocol({ protocol: p, track }) {
 }
 function summaryPlot(rs, ids) {
   const interactive = s.suite >= 3;
-  const logScale = !interactive || s.metric === "energy_score" || s.metric === "infer_ms";
+  const logScale = charts.isLogScale(s.metric);
   const title = metricLabel(s.metric, metricChoices()[s.metric]);
   const hint = interactive ? " Select an engine to show its column." : "";
   return `<div class="summary">
@@ -958,7 +1013,7 @@ function pfnInspect(r, ids) {
             : m?.provenance === "inference_with_supplied_artifact"
               ? "Pretrained"
               : "Analytic";
-      return `<tr class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)}</th>
+      return `<tr class="${s.engine === id ? "selected" : ""}"><th scope="row">${esc(engineName(id))}${status(m)}${outcome(m) === "incomplete" ? ' <small class="flag">Incomplete (legacy)</small>' : ""}</th>
       <td class="axis">${dot}</td>${scores}<td class="${certified(m) ? "" : "alert"}">${esc(provLabel)}</td></tr>`;
     })
     .join("");
@@ -1012,6 +1067,7 @@ function cpu(rs) {
     (shown.length ? matrix(rs, shown) : '<p class="note">No engine reported evaluation counts.</p>') +
     bnn +
     inspect(r, ids) +
+    (predictive() ? "" : inspectorDetails(r, ids) + diagnosticTable(rs)) +
     protocol()
   );
 }
@@ -1049,7 +1105,6 @@ function render() {
       rs.find((r) => r.target === s.target),
       s.engine,
     );
-  else if ((s.suite === 3 || s.suite === 4) && s.summary) charts.sbiStrip($("spine-svg"), rs, engines(rs), s.metric);
   else if (s.suite !== 2 && s.summary) charts.strip($("spine-svg"), rs, engines(rs), s.metric);
 }
 $("main").onchange = (ev) => {

@@ -43,8 +43,27 @@ def _import_walnutpie() -> Any:
 
 
 def walnutpie_fork_sha(repo_dir: Path | None = None) -> str | None:
-    """Return exact commit SHA of `upstream/walnutpie` fork."""
-    return read_git_sha(repo_dir or DEFAULT_UPSTREAM_WALNUTPIE)
+    """Return exact commit SHA when running a local/VCS walnutpie build, or None for a PyPI wheel."""
+    if repo_dir is not None:
+        return read_git_sha(repo_dir)
+    try:
+        import importlib.metadata
+        import json
+        from urllib.parse import unquote, urlparse
+
+        raw = importlib.metadata.distribution("walnutpie").read_text("direct_url.json")
+        if raw is None:
+            return None
+        info = json.loads(raw)
+        if isinstance(info.get("vcs_info"), dict) and info["vcs_info"].get("commit_id"):
+            return str(info["vcs_info"]["commit_id"])
+        url = str(info.get("url") or "")
+        if url.startswith("file://"):
+            src = Path(unquote(urlparse(url).path))
+            return read_git_sha(src) if src.exists() else None
+    except Exception:
+        pass
+    return read_git_sha(DEFAULT_UPSTREAM_WALNUTPIE)
 
 
 @dataclass(frozen=True)
@@ -240,9 +259,9 @@ def run_walnutpie_metered_stan(
     max_evals: int | None = 0,
     run_id: int = 0,
     method_id: str = "walnutpie_metered",
-    chains: int = 4,
-    tune: int = 400,
-    draws: int = 400,
+    chains: int | None = 4,
+    tune: int | None = 400,
+    draws: int | None = 400,
     seed: int = 1,
     cpu_cores_pinned: int = 1,
     walnutpie_module: Any | None = None,

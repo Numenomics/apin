@@ -105,15 +105,19 @@
   const snapGroups = groupBy(saved?.runs ?? [], viewKey);
 
   const viewsMap = new Map();
+  const suitesWithRuns = new Set();
   function registerView(row) {
     const { arena, hardware_profile, suite } = row;
     if (archived(row) || (arena === "posterior" && hardware_profile === "cpu-1" && suite === "frontier")) return;
     viewsMap.set(viewKey(row), { arena, hardware_profile, suite });
-  }
-  for (const b of BOARDS) {
-    if (!b.is_generalist) registerView({ ...flagship, suite: b.suite });
+    suitesWithRuns.add(`${arena}:${suite}`);
   }
   for (const row of liveViews ?? saved?.runs ?? []) registerView(row);
+  for (const b of BOARDS) {
+    if (!b.is_generalist && !suitesWithRuns.has(`posterior:${b.suite}`)) {
+      registerView({ ...flagship, suite: b.suite });
+    }
+  }
 
   const allViews = [...viewsMap.values()].sort((a, b) => viewCategory(a) - viewCategory(b));
   let activeCategory = 1;
@@ -194,11 +198,8 @@
     let leadLine = "No verified runs yet";
     let subMeta = esc(`${pm.label} · ${hwTag}`);
     if (holder) {
-      const precExtra = pm.key === "s_standard" && Number.isFinite(holder.s_precision)
-        ? ` · Precision ↑ ${percent(holder.s_precision)}`
-        : "";
       leadLine = `<strong>${fmt(holder.primary_score)}</strong> <span class="mini-method">${esc(holder.method)}</span>`;
-      subMeta = esc(`${leader ? holder.author : "Best baseline"} · ${pm.label}${precExtra}`);
+      subMeta = esc(`${leader ? holder.author : "Best baseline"} · ${pm.label}`);
     }
     const claimNote = claimedTop && (!holder || beats(claimedTop, holder, v))
       ? `<span class="mini-claim">Self-reported ${fmt(claimedTop.claimed_primary_score)} awaiting verification</span>`
@@ -219,9 +220,18 @@
 
   function renderRecords() {
     const inCat = allViews.filter(v => viewCategory(v) === activeCategory);
-    const shown = activeCategory === 1 && !showAllPosterior
-      ? inCat.filter(v => FEATURED_POSTERIOR_SUITES.has(v.suite))
-      : inCat;
+    let shown = inCat;
+    if (activeCategory === 1 && !showAllPosterior) {
+      const bySuite = new Map();
+      for (const v of inCat) {
+        if (!FEATURED_POSTERIOR_SUITES.has(v.suite)) continue;
+        const prev = bySuite.get(v.suite);
+        if (!prev || (prev.hardware_profile !== "cpu-1" && v.hardware_profile === "cpu-1")) {
+          bySuite.set(v.suite, v);
+        }
+      }
+      shown = [...bySuite.values()];
+    }
 
     recordsGrid.innerHTML = shown.map(v => {
       const key = viewKey(v);
@@ -234,7 +244,7 @@
         expandBtn.hidden = false;
         expandBtn.textContent = showAllPosterior
           ? "Show 6 signature bottleneck targets"
-          : `Show all ${inCat.length} posterior targets`;
+          : `Show all ${inCat.length} posterior views`;
       } else {
         expandBtn.hidden = true;
       }

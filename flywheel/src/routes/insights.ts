@@ -16,7 +16,7 @@ import {
   HARDWARE_PROFILES,
   ID_RULE,
   isArchivedSuite,
-  isOpenEndedView,
+  OPEN_ENDED_FAILURE_FLOOR,
   LIMITS,
   PRIORITY_TRACKS,
   SIMPLE_ID_RE,
@@ -38,6 +38,7 @@ import {
   aggregateFidelityReports,
   ARENA_SET,
   batchAll,
+  SUITE_VIEW_SQL,
   computeYardstickFidelity,
   deserializeSubmission,
   FAILURE_MODE_SET,
@@ -60,23 +61,7 @@ interface ObjectiveSpec {
 
 const ARENA_OBJECTIVES: Record<Arena, ObjectiveSpec[]> = {
   posterior: [
-    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
-    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
-    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
-  ],
-  evidence: [
-    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
-    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
-    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
-  ],
-  optimum: [
-    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
-    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
-    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
-  ],
-  pde: [
-    { key: "s_standard", direction: "max", get: (s) => s.s_standard ?? s.primary_score ?? s.claimed_primary_score },
-    { key: "s_precision", direction: "max", get: (s) => s.s_precision },
+    { key: "open_score", direction: "max", get: (s) => s.primary_score ?? s.claimed_primary_score },
     { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
   ],
   amortized: [
@@ -87,12 +72,6 @@ const ARENA_OBJECTIVES: Record<Arena, ObjectiveSpec[]> = {
   sbi: [
     { key: "primary_score", direction: "min", get: (s) => s.primary_score ?? s.claimed_primary_score },
     { key: "t_train_s", direction: "min", get: (s) => s.t_train_s },
-    { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
-  ],
-  audit: [
-    { key: "tpr_held_out", direction: "max", get: (s) => s.tpr_held_out ?? s.primary_score ?? s.claimed_primary_score },
-    { key: "tpr_seen", direction: "max", get: (s) => s.tpr_seen },
-    { key: "fpr_ucb_95", direction: "min", get: (s) => s.fpr_ucb_95 },
     { key: "wall_s_median", direction: "min", get: (s) => s.wall_s_median ?? s.claimed_wall_s },
   ],
 };
@@ -180,6 +159,7 @@ export const opPareto: Op = async ({ env }, args) => {
       "arena = ?",
       "hardware_profile = ?",
       "suite = ?",
+      SUITE_VIEW_SQL,
       provenance === "verified" ? "state = 'verified'" : "state NOT IN ('retracted', 'disputed')",
       provenance === "verified" ? "primary_score IS NOT NULL" : "(primary_score IS NOT NULL OR claimed_primary_score IS NOT NULL)",
       "role <> 'negative_control'",
@@ -200,7 +180,7 @@ export const opPareto: Op = async ({ env }, args) => {
       provenance === "verified"
         ? a === "amortized" || a === "sbi"
           ? "ORDER BY primary_score ASC, wall_s_median ASC"
-          : "ORDER BY primary_score DESC, s_precision DESC, s_exploratory DESC, wall_s_median ASC"
+          : "ORDER BY primary_score DESC, created_at ASC, id ASC"
         : "ORDER BY created_at DESC, id DESC";
     return db
       .prepare(
@@ -216,7 +196,7 @@ export const opPareto: Op = async ({ env }, args) => {
   if (arena && profile && suite) {
     targetViews = [{ arena: arena as Arena, hardware_profile: profile, suite }];
   } else {
-    const vw: string[] = ["total_submissions > 0"];
+    const vw: string[] = ["total_submissions > 0", SUITE_VIEW_SQL];
     const vp: unknown[] = [];
     if (arena) {
       vw.push("arena = ?");
@@ -301,8 +281,6 @@ function extractFailureReason(sub: SubmissionRecord): { reason: string | null; s
 function inferFailureMode(sub: SubmissionRecord, reasonText: string | null): FailureMode | null {
   if (sub.failure_mode && FAILURE_MODE_SET.has(sub.failure_mode)) return sub.failure_mode;
   if (sub.state === "retracted") return "retracted";
-  if (sub.cert_violations !== null && sub.cert_violations > 0) return "cert_violation";
-  if (sub.arena === "audit" && sub.fpr_ucb_95 !== null && sub.fpr_ucb_95 > 0.05) return "fpr_exceeded";
   if (sub.decision === "discard_invalid") return "invalid";
   if (sub.state === "disputed") return "disputed";
   const reason = (reasonText ?? "").toLowerCase();
@@ -310,7 +288,6 @@ function inferFailureMode(sub: SubmissionRecord, reasonText: string | null): Fai
   if (reason.includes("timeout")) return "timeout";
   if (reason.includes("mode") || reason.includes("collapse")) return "mode_collapse";
   if (reason.includes("fp64")) return "fp64_diff_failed";
-  if (reason.includes("boundary")) return "boundary_failed";
   return null;
 }
 
@@ -343,8 +320,7 @@ export const opNegativeMemory: Op = async ({ env }, args) => {
   const subWhere = [
     `(state IN ('disputed', 'retracted')
       OR decision IN ('discard_failed', 'discard_invalid', 'discard_no_gain')
-      OR failure_mode IS NOT NULL
-      OR (cert_violations IS NOT NULL AND cert_violations > 0))`,
+      OR failure_mode IS NOT NULL)`,
   ];
   const subParams: unknown[] = [];
   if (arena) {
@@ -422,8 +398,6 @@ export const opNegativeMemory: Op = async ({ env }, args) => {
       reason_source: reasonSource,
       claimed_primary_score: sub.claimed_primary_score,
       primary_score: sub.primary_score,
-      cert_violations: sub.cert_violations,
-      fpr_ucb_95: sub.fpr_ucb_95,
       codex_refs: sub.codex_refs,
       author: sub.author,
       created_at: sub.created_at,
@@ -576,7 +550,7 @@ export const opFeatured: Op = async ({ env }) => {
   const now = nowIso();
   const { arena, hardware_profile: profile, suite } = FEATURED_ROUND;
   const ranking = ARENA_RANKING[arena];
-  const orderClause = orderSqlFor(arena, false, suite);
+  const orderClause = orderSqlFor(arena);
 
   const boardSuites = FRONTIER_BOARDS.map((b) => b.suite);
   const boardStmts: D1PreparedStatement[] = [
@@ -589,7 +563,6 @@ export const opFeatured: Op = async ({ env }) => {
       .bind(arena, profile, ...boardSuites),
   ];
   for (const b of FRONTIER_BOARDS) {
-    const boardOrderClause = orderSqlFor(arena, false, b.suite);
     boardStmts.push(
       db
         .prepare(
@@ -598,7 +571,7 @@ export const opFeatured: Op = async ({ env }) => {
            FROM submissions
            WHERE arena = ? AND hardware_profile = ? AND suite = ?
              AND state = 'verified' AND primary_score IS NOT NULL AND role <> 'negative_control'
-           ${boardOrderClause}
+           ${orderClause}
            LIMIT 1`
         )
         .bind(arena, profile, b.suite),
@@ -608,7 +581,7 @@ export const opFeatured: Op = async ({ env }) => {
            FROM submissions
            WHERE arena = ? AND hardware_profile = ? AND suite = ?
              AND state = 'verified' AND role = 'baseline' AND primary_score IS NOT NULL
-           ${boardOrderClause}
+           ${orderClause}
            LIMIT 1`
         )
         .bind(arena, profile, b.suite),
@@ -782,7 +755,7 @@ export const opContributors: Op = async ({ env }, args) => {
   const limit = clampLimit(args.limit, 50, 100);
   const excludeArchived = toNullableBoolInt(args.exclude_archived) === 1;
 
-  const subWhere: string[] = ["state <> 'retracted'"];
+  const subWhere: string[] = ["state <> 'retracted'", SUITE_VIEW_SQL];
   const subParams: unknown[] = [];
   if (arena) {
     subWhere.push("arena = ?");
@@ -829,7 +802,7 @@ export const opContributors: Op = async ({ env }, args) => {
         `SELECT id, arena, hardware_profile, suite, author, author_tier, role,
                 COALESCE(NULLIF(agent_model, ''), NULLIF(model_id, '')) AS resolved_agent,
                 state, decision, failure_mode, frontier_step, primary_score, verified_at, created_at,
-                s_standard, s_precision, s_exploratory, wall_s_median, COALESCE(cert_violations, 0) AS violations
+                wall_s_median
          FROM submissions
          WHERE ${subWhere.join(" AND ")}
          ORDER BY created_at DESC, id DESC`
@@ -981,13 +954,10 @@ export const opContributors: Op = async ({ env }, args) => {
   const nowMs = Date.now();
   for (const { arena: viewArena, suite: viewSuite, entries } of verifiedByView.values()) {
     const asc = ARENA_RANKING[viewArena].direction === "asc";
-    const open = isOpenEndedView(viewArena, viewSuite);
     // Match orderSqlFor, including earliest achievement on an open-ended tie.
     const rank = (a: Entry, b: Entry): number =>
       (asc ? a.score - b.score : b.score - a.score) ||
-      (!asc && !open ? Number(b.row.s_precision ?? -1) - Number(a.row.s_precision ?? -1) ||
-        Number(b.row.s_exploratory ?? -1) - Number(a.row.s_exploratory ?? -1) : 0) ||
-      (!open ? Number(a.row.wall_s_median ?? Infinity) - Number(b.row.wall_s_median ?? Infinity) : 0) ||
+      (asc ? Number(a.row.wall_s_median ?? Infinity) - Number(b.row.wall_s_median ?? Infinity) : 0) ||
       String(a.row.created_at).localeCompare(String(b.row.created_at)) ||
       (String(a.row.id) < String(b.row.id) ? -1 : String(a.row.id) > String(b.row.id) ? 1 : 0);
     const ranked = entries.filter((e) => Number.isFinite(e.score)).sort(rank);
@@ -997,11 +967,8 @@ export const opContributors: Op = async ({ env }, args) => {
     const viable = new Set<Solutions>();
     for (const e of entries) {
       if (e.row.role !== "contender") continue;
-      const solves = open
-        ? Number(e.row.s_standard) > 0 || e.score >= 0
-        : asc
-          ? Number.isFinite(e.score) && (!control || e.score < control.score)
-          : e.score > 0 && (viewArena !== "optimum" || e.row.violations === 0);
+      const solves = Number.isFinite(e.score) &&
+        (asc ? !control || e.score < control.score : e.score > OPEN_ENDED_FAILURE_FLOOR);
       if (!solves) continue;
       const wins = e === first && (!baseline || (asc ? e.score < baseline.score : e.score > baseline.score));
       for (const owner of [e.contributor, e.agent]) {
@@ -1186,7 +1153,7 @@ export const opPickTask: Op = async ({ env }, args) => {
   ];
 
   for (const t of candidateTracks) {
-    const orderClause = orderSqlFor(t.arena, false, t.suite);
+    const orderClause = orderSqlFor(t.arena, false);
     stmts.push(
       db
         .prepare(

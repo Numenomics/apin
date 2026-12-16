@@ -105,14 +105,17 @@ def test_seed_v3_generates_idempotent_sql_matching_schema(tmp_path: Path) -> Non
     assert missing_pitch == []
     from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES
 
-    assert seed_mod.OPEN_ENDED_SUITES == OPEN_ENDED_FRONTIER_SUITES
-    mismatches = conn.execute(
-        "SELECT id FROM submissions WHERE arena IN ('posterior','evidence','optimum','pde') "
-        f"AND NOT (arena = 'posterior' AND suite IN ({','.join('?' for _ in seed_mod.OPEN_ENDED_SUITES)})) "
-        "AND (primary_score IS NULL OR s_standard IS NULL OR ABS(primary_score - s_standard) > 1e-9)",
-        tuple(seed_mod.OPEN_ENDED_SUITES),
-    ).fetchall()
-    assert mismatches == []
+    assert {r["arena"] for r in baseline["runs"]} == {"posterior", "sbi", "amortized"}
+    posterior = [r for r in baseline["runs"] if r["arena"] == "posterior"]
+    measured = {r["suite"] for r in posterior}
+    expected = {b for b in OPEN_ENDED_FRONTIER_SUITES if not b.startswith("frontier_pdb_")}
+    if "frontier_posteriordb" in measured:
+        expected = OPEN_ENDED_FRONTIER_SUITES
+    assert measured >= expected
+    assert all(r["primary_score"] == r["metrics"]["open_score"] >= -8 for r in posterior)
+    assert any(r["s_standard"] == 0 and -8 < r["primary_score"] < 0 for r in posterior)
+    assert all(r["primary_score"] == r["metrics"]["energy_score"] >= 0
+               for r in baseline["runs"] if r["arena"] != "posterior")
     steps = conn.execute("SELECT COUNT(*) FROM submissions WHERE frontier_step = 1").fetchone()[0]
     assert steps >= 5
     conn.close()
@@ -421,7 +424,7 @@ def test_pick_task_and_colab_verify_worker_lease_to_verdict(
                 "submission_id": kw["submission_id"],
                 "arena": "posterior",
                 "hardware_profile": "cpu-1",
-                "suite": "stan_core",
+                "suite": "frontier",
                 "lease_token": "lease-tok-123",
                 "source_sha256": src_sha,
             },
@@ -436,7 +439,7 @@ def test_pick_task_and_colab_verify_worker_lease_to_verdict(
     )
     monkeypatch.setattr(
         worker_mod,
-        "_evaluate_stan_core_via_broker",
+        "_evaluate_frontier_sealed",
         lambda **kw: {
             "passed": True,
             "primary_score": 0.625,
@@ -459,7 +462,7 @@ def test_pick_task_and_colab_verify_worker_lease_to_verdict(
     did_work = worker_mod.process_one_lease(
         arena="posterior",
         profile="cpu-1",
-        suite="stan_core",
+        suite="frontier",
         n_replicates=3,
         max_seconds=16.0,
         url="https://flywheel.example.dev",
@@ -806,3 +809,53 @@ def test_broker_find_binary_honors_cargo_target_dir(monkeypatch: pytest.MonkeyPa
     fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
     monkeypatch.setenv("CARGO_TARGET_DIR", str(ext_target))
     assert broker._find_binary("apin-custom-test-bin", build_if_missing=False, release=True) == fake_bin
+
+
+def test_suite_snapshot_projects_measured_cases_and_hardware():
+    import statistics
+    from apin_eval.panels import FRONTIER_CASE_IDS, FRONTIER_SEALED_HOLDOUT_CASE_IDS
+    from scripts import export_v3_site_data as export
+
+    assert export.canonical_method("numenomics", "cc4df62", {}) == "numenomics_sota_v050"
+    assert export.canonical_method("numenomics:/new/worker", "9b07f01", {}) == "numenomics_cascade_v052"
+    payload = export.build_v3_baseline_payload(keep_full_metrics=True)
+    by_key = {(r["hardware_profile"], r["suite"], r["method"]): r for r in payload["runs"]}
+    assert len(by_key) == len(payload["runs"])
+    assert "silent_fail" not in json.dumps(payload)
+    method = "numenomics_cascade_v052"
+    from apin_eval.posteriordb_targets import PDB_SPLITS
+    for profile, n in (("cpu-1", 12), ("cpu-N", 19), ("gpu-T4", 3)):
+        absent = {cid for split, ids in PDB_SPLITS.items()
+                  if (profile, "frontier_" + split, method) not in by_key for cid in ids}
+        n += 8 - len(absent)
+        name = method if profile != "gpu-T4" else "numenomics_gpu_t4"
+        row = by_key[profile, "frontier", name]
+        cases = row["metrics"]["cases"]
+        assert len(cases) == row["n_cases"] == n
+        assert row["primary_score"] == statistics.mean(c["open_score"] for c in cases)
+        interval, = row["metrics"]["paired_contrasts"].values()
+        assert interval["n_blocks"] == n and interval["ci95_low"] <= interval["mean_diff"] <= interval["ci95_high"]
+        if profile == "cpu-N":
+            assert {c["case_id"] for c in cases} == set(FRONTIER_CASE_IDS + FRONTIER_SEALED_HOLDOUT_CASE_IDS) - absent
+            for c in cases:
+                if c["case_id"] in export.CASE_TO_SUITE:
+                    assert by_key[profile, export.CASE_TO_SUITE[c["case_id"]], name]["primary_score"] == c["open_score"]
+    pfn = by_key["gpu-T4", "pfn_ppd", "PriorLabsTabPFNV2"]
+    assert pfn["metrics"]["paired_contrasts"]
+    assert pfn["primary_score"] == statistics.mean(f["energy"] for f in pfn["metrics"]["families"])
+    assert pfn["metrics"]["coverage_90"] > 0
+    assert by_key["gpu-T4", "sbi_lighthouse", "prism"]["metrics"]["source_file"] == export.PRISM_SBI_FILE
+
+
+def test_suite_open_score_uses_frontier_scale_and_debiased_precedence():
+    from apin_eval.open_ended import OpenEndedConfig, score_open_ended_run, suite_cell_open_score
+
+    cell = {"status": {"ok": 4}, "n": 4, "median_wall_s": .5,
+            "bias_ess": {"bias_ess": 1, "debiased_bias_ess": 400}, "rungs": {"none": 4}}
+    direct = score_open_ended_run(case_id="toy", method_id="a", run_id=0, status="ok",
+                                  normalized_error=.5, wall_seconds=.5,
+                                  config=OpenEndedConfig(reference_budget_s=5.0))
+    assert suite_cell_open_score(cell) == pytest.approx(direct.open_score)
+    cell["bias_ess"].pop("debiased_bias_ess")
+    assert suite_cell_open_score(cell) == pytest.approx(-1)
+    assert suite_cell_open_score({**cell, "status": {"timeout": 4}}) == -8

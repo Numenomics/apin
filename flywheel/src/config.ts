@@ -2,16 +2,12 @@
 
 export const V3_RELEASE_ID = "v3-arena-v1";
 
-export const ARENAS = ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"] as const;
+export const ARENAS = ["posterior", "sbi", "amortized"] as const;
 export type Arena = (typeof ARENAS)[number];
 
 export const OUTPUT_CONTRACTS = [
   "distribution",
   "queries",
-  "evidence",
-  "audit",
-  "optimum",
-  "pde_solution",
 ] as const;
 export type OutputContract = (typeof OUTPUT_CONTRACTS)[number];
 
@@ -113,11 +109,8 @@ export const FAILURE_MODES = [
   "mode_collapse",
   "timeout",
   "oom",
-  "cert_violation",
   "fp64_diff_failed",
-  "fpr_exceeded",
   "below_prior_control",
-  "boundary_failed",
   "accuracy_failed",
   "invalid",
   "disputed",
@@ -138,67 +131,27 @@ export const ARENA_RANKING: Record<
   {
     direction: "asc" | "desc";
     metric: string;
-    unitScore: boolean;
-    usesRungs: boolean;
     stepMinAbsDelta: number;
     stepMinRelImprovement: number;
   }
 > = {
   posterior: {
     direction: "desc",
-    metric: "S(b, Standard) weighted avg",
-    unitScore: true,
-    usesRungs: true,
-    stepMinAbsDelta: 0.02,
-    stepMinRelImprovement: 0,
-  },
-  evidence: {
-    direction: "desc",
-    metric: "S(b, Standard <=0.2 nats) weighted avg",
-    unitScore: true,
-    usesRungs: true,
-    stepMinAbsDelta: 0.02,
+    metric: "open_score",
+    stepMinAbsDelta: 0.05,
     stepMinRelImprovement: 0,
   },
   amortized: {
     direction: "asc",
-    metric: "Energy Score (lower is better)",
-    unitScore: false,
-    usesRungs: false,
+    metric: "Energy Score",
     stepMinAbsDelta: 0,
     stepMinRelImprovement: 0.05,
   },
   sbi: {
     direction: "asc",
-    metric: "Energy Score (lower is better)",
-    unitScore: false,
-    usesRungs: false,
+    metric: "Energy Score",
     stepMinAbsDelta: 0,
     stepMinRelImprovement: 0.05,
-  },
-  audit: {
-    direction: "desc",
-    metric: "Sensitivity (TPR Overall)",
-    unitScore: true,
-    usesRungs: false,
-    stepMinAbsDelta: 0.02,
-    stepMinRelImprovement: 0,
-  },
-  optimum: {
-    direction: "desc",
-    metric: "S(b, Standard <=1e-3 gap) weighted avg",
-    unitScore: true,
-    usesRungs: true,
-    stepMinAbsDelta: 0.02,
-    stepMinRelImprovement: 0,
-  },
-  pde: {
-    direction: "desc",
-    metric: "S(b, Standard <=2e-2 rel L2) weighted avg",
-    unitScore: true,
-    usesRungs: true,
-    stepMinAbsDelta: 0.02,
-    stepMinRelImprovement: 0,
   },
 };
 
@@ -210,9 +163,6 @@ export function isCompatibleContract(
 ): boolean {
   if (arena === "posterior") {
     return (outputContract === "distribution" || outputContract === "queries") && workload === "single";
-  }
-  if (arena === "evidence") {
-    return outputContract === "evidence" && workload === "single";
   }
   if (arena === "amortized") {
     return (
@@ -227,15 +177,6 @@ export function isCompatibleContract(
       workload.startsWith("repeated(") &&
       (accessContract === undefined || accessContract === "simulator")
     );
-  }
-  if (arena === "audit") {
-    return outputContract === "audit" && workload === "single";
-  }
-  if (arena === "optimum") {
-    return outputContract === "optimum" && workload === "single";
-  }
-  if (arena === "pde") {
-    return outputContract === "pde_solution" && workload === "single";
   }
   return false;
 }
@@ -272,10 +213,6 @@ export const VERIFIER_OWNED_FIELDS = [
   "evals_median",
   "t_train_s",
   "t_infer_s",
-  "tpr_seen",
-  "tpr_held_out",
-  "fpr_ucb_95",
-  "cert_violations",
   "metrics",
   "metrics_json",
   "eval_digest",
@@ -391,6 +328,7 @@ export interface FrontierBoard {
   is_generalist?: boolean;
 }
 
+// Generated from apin_eval.panels by scripts/export_v3_site_data.py.
 export const FRONTIER_BOARDS: readonly FrontierBoard[] = [
   { suite: "frontier_bimodal_2d", case_id: "exact_bimodal_2d", label: "Bimodal mixture, 2D", glyph: "bimodal" },
   { suite: "frontier_multimodal_4d", case_id: "exact_multimodal_4d", label: "Asymmetric 3-mode mixture, 4D", glyph: "multimodal" },
@@ -398,36 +336,58 @@ export const FRONTIER_BOARDS: readonly FrontierBoard[] = [
   { suite: "frontier_funnel_10d", case_id: "exact_funnel_10d", label: "Neal's funnel, 10D", glyph: "funnel" },
   { suite: "frontier_student_t_mix_10d", case_id: "student_t_mix_10d", label: "Student-t mixture, 10D", glyph: "student_t_mix" },
   { suite: "frontier_ill_cond_100d", case_id: "ill_cond_gaussian_100d", label: "Ill-conditioned Gaussian, 100D", glyph: "ill_cond" },
-  { suite: "frontier_blr_5d", case_id: "exact_blr_5d", label: "Bayesian linear regression, 5D", glyph: "blr" },
   { suite: "frontier_few_group_6d", case_id: "friends_few_group_j4", label: "Few-group multilevel normal, 6D", glyph: "hierarchical" },
   { suite: "frontier_ordinal_17d", case_id: "friends_ordinal_j5_k4", label: "Crossed multilevel ordinal GLMM, 17D", glyph: "ordinal" },
   { suite: "frontier_hmetad_22d", case_id: "friends_hmetad_sdt", label: "Hierarchical signal-detection (meta-d'), 22D", glyph: "sdt" },
   { suite: "frontier_gp_funnel_27d", case_id: "friends_gp_lengthscale_funnel", label: "GP regression with lengthscale funnel, 27D", glyph: "gp" },
   { suite: "frontier_bnn_moons_28d", case_id: "friends_bnn_xor_moons", label: "2-layer Bayesian neural network, 28D", glyph: "bnn" },
+  { suite: "frontier_bnn_breast_cancer", case_id: "friends_breast_cancer_bnn", label: "Breast cancer BNN, 259D", glyph: "bnn" },
+  { suite: "frontier_bnn_digits", case_id: "friends_digits_bnn", label: "Digits BNN, 612D", glyph: "bnn" },
+  { suite: "frontier_pdb_eight_schools_centered", case_id: "pdb_eight_schools_centered", label: "Eight schools (centered), 10D", glyph: "funnel" },
+  { suite: "frontier_pdb_eight_schools_noncentered", case_id: "pdb_eight_schools_noncentered", label: "Eight schools (noncentered), 10D", glyph: "hierarchical" },
+  { suite: "frontier_pdb_gp_regr", case_id: "pdb_gp_regr", label: "GP regression, 3D", glyph: "gp" },
+  { suite: "frontier_pdb_garch11", case_id: "pdb_garch11", label: "GARCH(1,1) volatility, 4D", glyph: "student_t" },
+  { suite: "frontier_pdb_low_dim_gauss_mix", case_id: "pdb_low_dim_gauss_mix", label: "Ordered Gaussian mixture, 5D", glyph: "bimodal" },
+  { suite: "frontier_pdb_blr", case_id: "pdb_blr", label: "Bayesian linear regression, 6D", glyph: "ill_cond" },
   { suite: "frontier", case_id: "all_public", label: "General Posterior Approximation", glyph: "generalist", is_generalist: true },
 ] as const;
 
 export const OPEN_ENDED_SUITES = new Set<string>(FRONTIER_BOARDS.map((b) => b.suite));
 
+export const CHALLENGE_SUITES: Record<Arena, ReadonlySet<string>> = {
+  posterior: OPEN_ENDED_SUITES,
+  sbi: new Set(["sbi_lighthouse"]),
+  amortized: new Set(["pfn_ppd", "pfn_ppd_blind"]),
+};
+export const SPLIT_STUDIES = new Set([
+  "frontier_dev", "frontier_val", "frontier_holdout", "frontier_applied",
+  "frontier_posteriordb", "frontier_posteriordb_holdout",
+]);
+
+export function isChallengeSuite(arena: Arena, suite: string): boolean {
+  return CHALLENGE_SUITES[arena].has(suite);
+}
+
 export function isOpenEndedView(arena: string, suite: string): boolean {
   return arena === "posterior" && OPEN_ENDED_SUITES.has(suite);
 }
 
-export const OPEN_ENDED_STEP_MIN_ABS_DELTA = 0.05;
+export const OPEN_ENDED_STEP_MIN_ABS_DELTA = ARENA_RANKING.posterior.stepMinAbsDelta;
 export const OPEN_ENDED_FAILURE_FLOOR = -8.0;
 
 export const FEATURED_ROUND = {
   id: "round-1-frontier-posterior",
   title: "General Posterior Approximation",
   subtitle:
-    "Single-core Bayesian samplers on 12 public posteriors and 6 sealed holdout posteriors.",
+    "Single-core Bayesian samplers on 19 public posteriors and 8 sealed holdout posteriors.",
   arena: "posterior" as Arena,
   hardware_profile: "cpu-1" as HardwareProfile,
   suite: "frontier",
   target_score: 0.5,
-  baseline_method: "nutpie_nuts",
-  metric: "Open-ended score (bits, unbounded)",
+  baseline_method: "nutpie",
+  metric: "Open Score",
   repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier",
+  evaluation_suite: "https://eval.numenomics.com/",
   open_ended: true,
   boards: FRONTIER_BOARDS,
 } as const;
@@ -440,7 +400,7 @@ export const PRIORITY_TRACKS: readonly PriorityTrack[] = [
     suite: "frontier",
     title: "General Posterior Approximation",
     bottleneck:
-      "Maximize open_score across 12 public and 6 sealed holdout posteriors with a single sampler.",
+      "Maximize open_score across 19 public and 8 sealed holdout posteriors with a single sampler.",
     target_score: 0.5,
     direction: "desc",
     repro_cmd: "uv run apin bench examples/starter_sampler.py --board frontier",
@@ -493,10 +453,8 @@ export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
-export const ARCHIVED_SUITE_RE = /_(dev|val|holdout)$|^friends_.*_applied$|^frontier_legacy_rung$/;
-
 export function isArchivedSuite(suite: string | null | undefined): boolean {
-  return typeof suite === "string" && ARCHIVED_SUITE_RE.test(suite);
+  return typeof suite === "string" && SPLIT_STUDIES.has(suite);
 }
 
 export const PUBLIC_READ_CACHE_SECONDS = 30;

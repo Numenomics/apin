@@ -22,4 +22,6 @@ Patches contributed upstream to Stan, BridgeStan, or `walnutpie` are offered und
 
 ## Models and datasets
 
+The eight compressed reference pools under [models/reference/posteriordb](models/reference/posteriordb/) contain the original ten chains per posterior from the pinned posteriordb submodule. The [upstream license](models/reference/posteriordb/LICENCE.md) accompanies them. Rebuild them with `uv run python scripts/build_posteriordb_pools.py` after initializing that submodule. The two eight-schools models share the noncentered reference over school effects, population mean and scale.
+
 The 21 Stan model entries listed in [`models/manifest.json`](models/manifest.json) come from `posteriordb`, where each model's info record specifies `"licence": "BSD3"`. [`models/data/SOURCES.md`](models/data/SOURCES.md) documents the provenance of the nine shipped JSON datasets in `models/data/`; the remaining eleven datasets are fetched at a pinned commit and verified by SHA-256 digest.

@@ -45,46 +45,18 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.ok(src.json.source.includes("def solve"));
   });
 
-  it("enforces strict arena score invariants across all 6 arenas (including zero-tolerance optimum certificates)", async () => {
+  it("keeps posterior diagnostics independent of the continuous primary score", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    for (const [score, status] of [[-8.01, 400], [-8, 201], [-0.5, 201], [1.8, 201]]) {
+      const result = await reqJson(env, "POST", "/api/submissions", sampleSubmission({
+        id: `sub:score:${score}`, suite: "frontier", state: "verified", s_standard: 0,
+        primary_score: score, source: `# method ${score}`,
+      }), ADMIN);
+      assert.equal(result.status, status);
+    }
 
-    // Posterior mismatch between primary_score and s_standard rejected on runged suite
-    const badPost = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:bad:post",
-        suite: "stan_core",
-        state: "verified",
-        s_exploratory: 0.5,
-        s_standard: 0.0,
-        primary_score: 0.5,
-      }),
-      ADMIN
-    );
-    assert.equal(badPost.status, 400);
-    assert.equal(badPost.json.error, "invalid_primary_score");
-
-    // Optimum unsound certificate (cert_violations > 0 with score > 0) rejected
-    const badOpt = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:bad:opt",
-        arena: "optimum",
-        output_contract: "optimum",
-        suite: "nonconvex_certified",
-        state: "verified",
-        s_standard: 0.5,
-        primary_score: 0.5,
-        cert_violations: 3,
-      }),
-      ADMIN
-    );
-    assert.equal(badOpt.status, 400);
-    assert.equal(badOpt.json.error, "unsound_certificate_score");
+    const orphan = await reqJson(env, "POST", "/api/submissions", sampleSubmission({ suite: "unknown" }), ADMIN);
+    assert.equal(orphan.json.error, "invalid_challenge_suite");
 
     // Amortized with incompatible workload rejected
     const badRep = await reqJson(
@@ -97,7 +69,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         output_contract: "distribution",
         access_contract: "blackbox",
         workload: "single",
-        suite: "core",
+        suite: "sbi_lighthouse",
       }),
       ADMIN
     );
@@ -115,7 +87,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         output_contract: "distribution",
         access_contract: "blackbox",
         workload: "repeated(1000)",
-        suite: "core",
+        suite: "sbi_lighthouse",
       }),
       ADMIN
     );
@@ -243,14 +215,14 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
   it("never pools incompatible suites into one rank, separates negative controls, and sorts amortized/sbi ASC", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
-    // Two suites in posterior/cpu-1: core (1.0) and frontier (0.6)
+    // Two suites in posterior/cpu-1: funnel (1.0) and frontier (0.6)
     await reqJson(
       env,
       "POST",
       "/api/submissions",
       sampleSubmission({
         id: "sub:core:1",
-        suite: "core",
+        suite: "frontier_funnel_10d",
         method: "stanli_cold",
         role: "baseline",
         state: "verified",
@@ -310,7 +282,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         output_contract: "distribution",
         access_contract: "blackbox",
         workload: "repeated(1000)",
-        suite: "core",
+        suite: "pfn_ppd",
         method: "amortized_npe",
         state: "verified",
         primary_score: 0.15,
@@ -329,7 +301,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         output_contract: "distribution",
         access_contract: "blackbox",
         workload: "repeated(1000)",
-        suite: "core",
+        suite: "pfn_ppd",
         method: "slow_baseline",
         role: "baseline",
         state: "verified",
@@ -371,13 +343,13 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.ok(onlyCtrl.json.negative_controls.length >= 2);
     assert.equal(onlyCtrl.json.negative_controls[0].rank, undefined);
 
-    const repLb = await reqJson(env, "GET", "/api/leaderboard?arena=amortized&profile=cpu-1&suite=core");
+    const repLb = await reqJson(env, "GET", "/api/leaderboard?arena=amortized&profile=cpu-1&suite=pfn_ppd");
     assert.equal(repLb.status, 200);
     assert.equal(repLb.json.submissions[0].method, "amortized_npe");
     assert.equal(repLb.json.submissions[1].method, "slow_baseline");
   });
 
-  it("initializes frontier bar from baselines, allows >=20% wall-time speedups at 1.000, hides 0.000 leaders, tracks claimed_count, and excludes snap:* from contributors", async () => {
+  it("initializes frontier bar from baselines, hides failed leaders, tracks claimed_count, and excludes snap:* from contributors", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
 
     // 1. Baseline-initialized frontier bar on ASC arena (sbi):
@@ -392,7 +364,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         output_contract: "distribution",
         access_contract: "simulator",
         workload: "repeated(1000)",
-        suite: "core",
+        suite: "sbi_lighthouse",
         method: "bayesflow2_coupling_flow",
         role: "baseline",
         author: "apin-baseline",
@@ -413,7 +385,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         output_contract: "distribution",
         access_contract: "simulator",
         workload: "repeated(1000)",
-        suite: "core",
+        suite: "sbi_lighthouse",
         method: "amortized_npe",
         role: "contender",
         author: "apin-baseline",
@@ -427,94 +399,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(weakerRep.status, 201);
     assert.equal(weakerRep.json.submission.frontier_step, false);
 
-    // 2. First saturation (0.99 -> 1.00) and saturated 1.000 wall-time speedup (>=20% faster) advance frontier on optimum:
-    const nearSat = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:opt:near",
-        arena: "optimum",
-        output_contract: "optimum",
-        suite: "nonconvex_certified",
-        method: "opt_v0",
-        role: "contender",
-        state: "verified",
-        s_standard: 0.99,
-        primary_score: 0.99,
-        wall_s_median: 1.0,
-        created_at: "2026-12-01T00:00:00Z",
-      }),
-      ADMIN
-    );
-    assert.equal(nearSat.status, 201);
-    assert.equal(nearSat.json.submission.frontier_step, true);
-
-    const firstSat = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:opt:base",
-        arena: "optimum",
-        output_contract: "optimum",
-        suite: "nonconvex_certified",
-        method: "opt_v1",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 0.8,
-        created_at: "2026-12-01T00:00:30Z",
-      }),
-      ADMIN
-    );
-    assert.equal(firstSat.status, 201);
-    assert.equal(firstSat.json.submission.frontier_step, true);
-
-    const tinySpeedup = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:opt:marginal",
-        arena: "optimum",
-        output_contract: "optimum",
-        suite: "nonconvex_certified",
-        method: "opt_v2",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 0.72, // only 10% faster (<20%)
-        created_at: "2026-12-01T00:01:00Z",
-      }),
-      ADMIN
-    );
-    assert.equal(tinySpeedup.json.submission.frontier_step, false);
-
-    const bigSpeedup = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:opt:fast",
-        arena: "optimum",
-        output_contract: "optimum",
-        suite: "nonconvex_certified",
-        method: "opt_v3",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 0.4, // 50% faster (>=20%)
-        created_at: "2026-12-01T00:02:00Z",
-      }),
-      ADMIN
-    );
-    assert.equal(bigSpeedup.json.submission.frontier_step, true);
-
-    // 3. All-zero verified submissions on desc arena must NOT be crowned leader in /api/overview:
+    // A genuine execution failure at the Open Score floor cannot lead.
     const gpuPost = await reqJson(
       env,
       "POST",
@@ -523,14 +408,14 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         id: "snap:posterior:gpu-T4:gpu_t4:zero_run",
         arena: "posterior",
         hardware_profile: "gpu-T4",
-        suite: "gpu_t4",
+        suite: "frontier",
         method: "zero_contender",
         role: "contender",
         author: "apin-baseline",
         state: "verified",
         timing_mode: "cold",
         s_standard: 0.0,
-        primary_score: 0.0,
+        primary_score: -8.0,
         wall_s_median: 5.0,
         metrics: { timing_mode: "cold", fp64_diff_passed: true },
       }),
@@ -540,7 +425,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     const ov = await reqJson(env, "GET", "/api/overview");
     assert.equal(ov.status, 200);
     const gpuView = ov.json.views.find(
-      (v) => v.arena === "posterior" && v.hardware_profile === "gpu-T4" && v.suite === "gpu_t4"
+      (v) => v.arena === "posterior" && v.hardware_profile === "gpu-T4" && v.suite === "frontier"
     );
     assert.ok(gpuView);
     assert.equal(gpuView.leader, null);
@@ -597,119 +482,18 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.ok(claimedOnlyGroup);
     assert.equal(claimedOnlyGroup.claimed_count, 1);
 
-    // 5. Simultaneous created_at batch awards at most one frontier_step (best performer, independent of alphabetical ID)
-    const simA = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:pde:a_slow",
-        arena: "pde",
-        output_contract: "pde_solution",
-        suite: "highd_forward",
-        method: "a_slow_pde",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 0.064,
+    // At most one step per timestamp. Neither a rung nor time breaks an Open Score tie.
+    for (const [id, score, precision] of [["base", 1, 1], ["slow", 1.02, 1], ["best", 1.2, 0], ["tie", 1.2, 1]]) {
+      const result = await reqJson(env, "POST", "/api/submissions", sampleSubmission({
+        id: `sub:sim:${id}`, arena: "posterior", suite: "frontier_bnn_digits", method: id,
+        role: id === "base" ? "baseline" : "contender", state: "verified", source: `# ${id}`,
+        primary_score: score, s_standard: 0, s_precision: precision, wall_s_median: id === "best" ? 5 : 1,
         created_at: "2026-12-05T00:00:00Z",
-      }),
-      ADMIN
-    );
-    assert.equal(simA.status, 201);
-    const simB = await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:pde:b_fast",
-        arena: "pde",
-        output_contract: "pde_solution",
-        suite: "highd_forward",
-        method: "b_fast_pde",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 0.0045,
-        created_at: "2026-12-05T00:00:00Z",
-      }),
-      ADMIN
-    );
-    assert.equal(simB.status, 201);
-    const pdeProg = await reqJson(env, "GET", "/api/progression?arena=pde&profile=cpu-1&suite=highd_forward");
-    assert.equal(pdeProg.status, 200);
-    assert.equal(pdeProg.json.steps, 1);
-    const pdeStepIds = pdeProg.json.points.filter((p) => p.step).map((p) => p.id);
-    assert.deepEqual(pdeStepIds, ["sub:pde:b_fast"]);
-
-    // 5b. Simultaneous batch never lets a higher-precision non-qualifying run suppress a qualifying speedup,
-    // and POST /api/admin/recompute-frontiers recomputes all views canonically.
-    await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:ev:base100",
-        arena: "evidence",
-        output_contract: "evidence",
-        suite: "core",
-        method: "ev_base",
-        role: "baseline",
-        state: "verified",
-        s_standard: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 1.0,
-        created_at: "2026-12-01T00:00:00Z",
-      }),
-      ADMIN
-    );
-    await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:ev:hi_prec_slow",
-        arena: "evidence",
-        output_contract: "evidence",
-        suite: "core",
-        method: "ev_slow",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        s_precision: 1.0,
-        primary_score: 1.0,
-        wall_s_median: 0.9, // only 10% faster -> does not qualify
-        created_at: "2026-12-02T00:00:00Z",
-      }),
-      ADMIN
-    );
-    await reqJson(
-      env,
-      "POST",
-      "/api/submissions",
-      sampleSubmission({
-        id: "sub:ev:lo_prec_fast",
-        arena: "evidence",
-        output_contract: "evidence",
-        suite: "core",
-        method: "ev_fast",
-        role: "contender",
-        state: "verified",
-        s_standard: 1.0,
-        s_precision: 0.5,
-        primary_score: 1.0,
-        wall_s_median: 0.5, // 50% faster -> qualifies!
-        created_at: "2026-12-02T00:00:00Z",
-      }),
-      ADMIN
-    );
-    const evProg = await reqJson(env, "GET", "/api/progression?arena=evidence&profile=cpu-1&suite=core");
-    assert.deepEqual(
-      evProg.json.points.filter((p) => p.step).map((p) => p.id),
-      ["sub:ev:lo_prec_fast"]
-    );
+      }), ADMIN);
+      assert.equal(result.status, 201);
+    }
+    const prog = await reqJson(env, "GET", "/api/progression?arena=posterior&profile=cpu-1&suite=frontier_bnn_digits");
+    assert.deepEqual(prog.json.points.filter(p => p.step).map(p => p.id), ["sub:sim:best"]);
     const recomp = await reqJson(env, "POST", "/api/admin/recompute-frontiers", {}, ADMIN);
     assert.equal(recomp.status, 200);
     assert.equal(recomp.json.ok, true);
@@ -720,7 +504,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
     const aliceTok = await mintKey(env, "sims1253", "contributor");
 
-    // Seed verified frontier leader at 0.240 overall (0.230 on 12 public cases, funnel niche = 0.200)
+    // Seed verified frontier leader at 0.240 overall (0.230 on 19 public cases, funnel niche = 0.200)
     const seedRes = await reqJson(
       env,
       "POST",
@@ -781,7 +565,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     assert.equal(belowPt.claimed_primary_score, 0.180);
     assert.equal(belowPt.step, false);
 
-    // 2. Submission beating the 12-case public score (0.235 > 0.230) queues for frontier verification!
+    // 2. Submission beating the 19-case public score (0.235 > 0.230) queues for frontier verification!
     const abovePub = await reqJson(
       env,
       "POST",

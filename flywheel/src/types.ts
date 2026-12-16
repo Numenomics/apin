@@ -151,10 +151,6 @@ export interface SubmissionRow {
   evals_median: number | null;
   t_train_s: number | null;
   t_infer_s: number | null;
-  tpr_seen: number | null;
-  tpr_held_out: number | null;
-  fpr_ucb_95: number | null;
-  cert_violations: number | null;
   metrics_json: string | null;
   eval_digest: string | null;
   incumbent_id: string | null;
@@ -248,10 +244,6 @@ export interface SubmissionRecord {
   evals_median: number | null;
   t_train_s: number | null;
   t_infer_s: number | null;
-  tpr_seen: number | null;
-  tpr_held_out: number | null;
-  fpr_ucb_95: number | null;
-  cert_violations: number | null;
   metrics: Record<string, unknown> | null;
   eval_digest: string | null;
   incumbent_id: string | null;

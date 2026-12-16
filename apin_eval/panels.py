@@ -5,8 +5,8 @@ Implements V3_SPEC Section 3.2:
   `blr`, `eight_schools_noncentered`, `gp_regr`, `garch11`, `low_dim_gauss_mix`) plus fast
   exact-truth applied variants (`exact_corr_gauss_8d`, `exact_blr_5d`) so unit tests run
   without CmdStan compilation.
-- **Frontier boards:** Six structural targets and six applied posteriors are public.
-  Official verification of the combined board adds six sealed generalization cases.
+- **Frontier boards:** Six structural, seven Friends and six posteriordb targets are public.
+  Official verification adds eight sealed generalization cases.
 - **Legacy Frontier Suite:** Declared structural difficulties—separated multimodality
   (`exact_multimodal_4d`, `exact_bimodal_2d`), heavy tails with infinite variance
   (`exact_student_t_4d`, nu=1.5, `finite_variance=False`), extreme funnel curvature
@@ -38,6 +38,7 @@ from .metrics import (
     weighted_spearman_corr,
 )
 from .mmd import calibrate_mmd
+from .posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, get_posteriordb_target
 from .scorer import CaseSpec
 from .slice0 import (
     ExactBimodalTarget,
@@ -1312,7 +1313,7 @@ _SEALED_TARGETS = {
     "holdout_skew_anisotropic_64d": SkewNormal64DTarget,
     "holdout_laplace_multimodal_10d": BetaLogitMultimodal10DTarget,
 }
-FRONTIER_SEALED_HOLDOUT_CASE_IDS = tuple(_SEALED_TARGETS)
+FRONTIER_SEALED_HOLDOUT_CASE_IDS = tuple(_SEALED_TARGETS) + PDB_SPLITS["posteriordb_holdout"]
 
 
 def _reference_seed(case_id: str, panel_seed: int) -> int:
@@ -1389,14 +1390,22 @@ def _reference_mcse(
     return mean_se, spread_se, tail_se, corr_se
 
 
-def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
+def _reference_panel_case(case_id: str, seed: int, block: int = 0) -> PanelCase:
     """Use independent halves for reference functionals, batch-means MCSE, and MMD calibration."""
     from .friends_targets import get_friends_target, is_friends_bnn, load_friends_reference_pool
 
-    target = _SEALED_TARGETS[case_id]() if case_id in _SEALED_TARGETS else get_friends_target(case_id)
+    pdb = case_id in PDB_CASE_IDS
+    if pdb:
+        target = get_posteriordb_target(case_id)
+    else:
+        target = _SEALED_TARGETS[case_id]() if case_id in _SEALED_TARGETS else get_friends_target(case_id)
     rng = np.random.default_rng(seed)
     summary: dict[str, Any] | None = None
-    if hasattr(target, "sample_exact"):
+    if pdb:
+        chains_a, chains_b = target.halves(block)
+        a, b = np.vstack(chains_a), np.vstack(chains_b)
+        block_size = 100
+    elif hasattr(target, "sample_exact"):
         a, b = _sample_exact_reference(target, rng)
         chains_a = a[None, :, :]
         block_size = _EXACT_REF_BLOCK_SIZE
@@ -1411,7 +1420,7 @@ def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
         n_c = chains_a.shape[1]
         block_size = 128 if n_c >= 512 else max(8, n_c // 4)
 
-    # A supplies empirical functionals & batch-means MCSE; B is reserved for independent MMD calibration.
+    # Keep the original rung calibration. Both halves supply independent risk estimates.
     # As in Neal's funnel, log-normal scale mixing makes sample SD
     # unstable. Measure these coordinates by median mass and log IQR.
     robust = isinstance(target, (RotatedMultiDriverFunnel16DTarget, CrossedHierarchy20DTarget))
@@ -1440,7 +1449,8 @@ def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
         mean_se, spread_se, tail_se, corr_se = _reference_mcse(chains_a, robust=robust, block_size=block_size)
         refs = tuple(
             CoordinateRef(
-                name=f"x.{j + 1}", finite_variance=not robust, mean=float(mean[j]), sd=float(sd[j]),
+                name=target.param_names[j] if pdb else f"x.{j + 1}",
+                finite_variance=not robust, mean=float(mean[j]), sd=float(sd[j]),
                 median=float(median[j]) if robust else None, iqr=float(q75[j] - q25[j]) if robust else None,
                 cdf_fn=lambda v, col=col: float(np.searchsorted(col, v, side="right") / len(col)),
                 cdf_left_fn=(lambda v, col=col: float(np.searchsorted(col, v, side="left") / len(col)))
@@ -1450,6 +1460,35 @@ def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
             for j, col in enumerate(np.sort(a, axis=0).T)
         )
         ref_corr = weighted_spearman_corr(a)
+
+    # Freeze CDF cutoffs across both halves and all submissions. Center all
+    # estimates on the scoring reference and use its common units for both halves.
+    q05, q95 = np.quantile(a, [.05, .95], axis=0)
+    refs = tuple(replace(cr, q05=cr.q05 if cr.q05 is not None else float(q05[j]),
+                         q95=cr.q95 if cr.q95 is not None else float(q95[j])) for j, cr in enumerate(refs))
+
+    def offsets(pool: np.ndarray) -> dict[str, float]:
+        out = {}
+        for j, cr in enumerate(refs):
+            col = pool[:, j]
+            if robust:
+                location = np.mean(col <= cr.median) - .5
+                spread = np.diff(np.quantile(col, [.25, .75]))[0] / cr.iqr
+            else:
+                location = (col.mean() - cr.mean) / cr.sd
+                spread = col.std() / cr.sd
+            out[f"mean:{cr.name}"] = float(location)
+            if spread > 0:
+                out[f"spread:{cr.name}"] = math.log(spread)
+            out[f"tail_q05:{cr.name}"] = float(np.mean(col <= cr.q05) - .05)
+            out[f"tail_q95:{cr.name}"] = float(np.mean(col <= cr.q95) - .95)
+        corr = weighted_spearman_corr(pool) - ref_corr
+        out.update({f"cov:pair_{i}": float(d) for i, d in enumerate(corr[np.triu_indices(len(refs), 1)])})
+        return out
+
+    left, right = offsets(a), offsets(b)
+    common = left.keys() & right.keys()
+    halves = ({k: left[k] for k in left if k in common}, {k: right[k] for k in right if k in common})
 
     # Keep quadratic kernel work bounded independently of reference pool size.
     def resample(r: np.random.Generator, n: int) -> np.ndarray:
@@ -1466,8 +1505,22 @@ def _reference_panel_case(case_id: str, seed: int) -> PanelCase:
     spec = CaseSpec(
         case_id=case_id, weight=1.0, coord_refs=refs, mmd_calibration=cal,
         contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
-        ref_corr=ref_corr, corr_mcse=corr_se,
+        ref_corr=ref_corr, corr_mcse=corr_se, ref_halves=halves,
     )
+
+    if pdb:
+        if block == 0:
+            @functools.lru_cache(maxsize=32)
+            def block_spec(rep: int) -> CaseSpec:
+                return _reference_panel_case(case_id, seed, rep).case_spec
+
+            spec = replace(spec, block_spec=block_spec)
+
+        def constrain(draws, log_weights, counts):
+            return target.constrain(draws), log_weights, None, counts
+
+        difficulty = "sealed" if case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS else "posteriordb"
+        return PanelCase("frontier", case_id, difficulty, target, spec, is_stan=True, postprocess=constrain)
 
     def predictive(
         draws: np.ndarray, log_weights: np.ndarray | None, counts: dict[str, int],
@@ -1498,13 +1551,41 @@ _SINGLE_BOARDS = (
     FrontierBoardSpec("frontier_funnel_10d", "Neal's funnel, 10D", ("exact_funnel_10d",), "funnel"),
     FrontierBoardSpec("frontier_student_t_mix_10d", "Student-t mixture, 10D", ("student_t_mix_10d",), "student_t_mix"),
     FrontierBoardSpec("frontier_ill_cond_100d", "Ill-conditioned Gaussian, 100D", ("ill_cond_gaussian_100d",), "ill_cond"),
-    FrontierBoardSpec("frontier_blr_5d", "Bayesian linear regression, 5D", ("exact_blr_5d",), "blr"),
     FrontierBoardSpec("frontier_few_group_6d", "Few-group multilevel normal, 6D", ("friends_few_group_j4",), "hierarchical"),
     FrontierBoardSpec("frontier_ordinal_17d", "Crossed multilevel ordinal GLMM, 17D", ("friends_ordinal_j5_k4",), "ordinal"),
     FrontierBoardSpec("frontier_hmetad_22d", "Hierarchical signal-detection (meta-d'), 22D", ("friends_hmetad_sdt",), "sdt"),
     FrontierBoardSpec("frontier_gp_funnel_27d", "GP regression with lengthscale funnel, 27D", ("friends_gp_lengthscale_funnel",), "gp"),
     FrontierBoardSpec("frontier_bnn_moons_28d", "2-layer Bayesian neural network, 28D", ("friends_bnn_xor_moons",), "bnn"),
+    FrontierBoardSpec("frontier_bnn_breast_cancer", "Breast cancer BNN, 259D", ("friends_breast_cancer_bnn",), "bnn"),
+    FrontierBoardSpec("frontier_bnn_digits", "Digits BNN, 612D", ("friends_digits_bnn",), "bnn"),
+    FrontierBoardSpec("frontier_pdb_eight_schools_centered", "Eight schools (centered), 10D", ("pdb_eight_schools_centered",), "funnel"),
+    FrontierBoardSpec("frontier_pdb_eight_schools_noncentered", "Eight schools (noncentered), 10D", ("pdb_eight_schools_noncentered",), "hierarchical"),
+    FrontierBoardSpec("frontier_pdb_gp_regr", "GP regression, 3D", ("pdb_gp_regr",), "gp"),
+    FrontierBoardSpec("frontier_pdb_garch11", "GARCH(1,1) volatility, 4D", ("pdb_garch11",), "student_t"),
+    FrontierBoardSpec("frontier_pdb_low_dim_gauss_mix", "Ordered Gaussian mixture, 5D", ("pdb_low_dim_gauss_mix",), "bimodal"),
+    FrontierBoardSpec("frontier_pdb_blr", "Bayesian linear regression, 6D", ("pdb_blr",), "ill_cond"),
 )
+FRONTIER_CASE_NICHES: dict[str, tuple[str, ...]] = {
+    "exact_bimodal_2d": ("multimodal",),
+    "exact_multimodal_4d": ("multimodal",),
+    "exact_student_t_4d": ("heavy_tail",),
+    "exact_funnel_10d": ("funnel",),
+    "student_t_mix_10d": ("multimodal", "heavy_tail"),
+    "ill_cond_gaussian_100d": ("stiff_high_d",),
+    "friends_few_group_j4": ("glmm_non_gaussian",),
+    "friends_ordinal_j5_k4": ("glmm_non_gaussian",),
+    "friends_hmetad_sdt": ("glmm_non_gaussian",),
+    "friends_gp_lengthscale_funnel": ("funnel",),
+    "friends_bnn_xor_moons": ("glmm_non_gaussian",),
+    "friends_breast_cancer_bnn": ("glmm_non_gaussian", "stiff_high_d"),
+    "friends_digits_bnn": ("glmm_non_gaussian", "stiff_high_d"),
+    "pdb_eight_schools_centered": ("funnel",),
+    "pdb_eight_schools_noncentered": ("funnel",),
+    "pdb_gp_regr": ("stiff_high_d",),
+    "pdb_garch11": ("heavy_tail",),
+    "pdb_low_dim_gauss_mix": ("multimodal",),
+    "pdb_blr": ("stiff_high_d",),
+}
 FRONTIER_CASE_IDS = tuple(board.case_ids[0] for board in _SINGLE_BOARDS)
 FRONTIER_BOARD_SPECS = {
     board.suite: board for board in (
@@ -1534,7 +1615,6 @@ _ANALYTIC_BUILDERS: dict[str, tuple[Callable[..., PanelCase], int]] = {
     "exact_funnel_10d": (build_exact_funnel_10d_case, 30),
     "ill_cond_gaussian_100d": (_build_ill_cond_100d, 40),
     "student_t_mix_10d": (_build_student_t_mix_10d, 50),
-    "exact_blr_5d": (build_exact_blr_case, 60),
 }
 
 
@@ -1580,6 +1660,7 @@ __all__ = [
     "CORE_STAN_MODELS",
     "FRONTIER_BOARD_SPECS",
     "FRONTIER_CASE_IDS",
+    "FRONTIER_CASE_NICHES",
     "FRONTIER_SEALED_HOLDOUT_CASE_IDS",
     "FRONTIER_STAN_MODELS",
     "OPEN_ENDED_FRONTIER_SUITES",

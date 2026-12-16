@@ -1073,7 +1073,7 @@ pub unsafe extern "C" fn bs_param_constrain(
     let mut real_err: *mut c_char = ptr::null_mut();
     let rc = {
         let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
-        (m.lib.bs_param_constrain)(
+        let first_rc = (m.lib.bs_param_constrain)(
             m.real_model,
             include_tp,
             include_gq,
@@ -1081,7 +1081,42 @@ pub unsafe extern "C" fn bs_param_constrain(
             theta,
             rng,
             &mut real_err,
-        )
+        );
+        if first_rc != 0 && (include_tp || include_gq) && !theta.is_null() {
+            // If transformed parameters or generated quantities throw on a divergent/stuck chain
+            // (e.g. `lognormal_rng(log(z[n, k]), sigma[k])` when RK45 ODE `z` hits NaN), preserve
+            // the finite constrained base parameters and NaN-fill the failed tp/gq slots (matching
+            // CmdStan CSV output) instead of crashing `nuts-rs` / wiping base columns in `walnutpie`.
+            let n_base = (m.lib.bs_param_num)(m.real_model, false, false).max(0) as usize;
+            let n_total = (m.lib.bs_param_num)(m.real_model, include_tp, include_gq).max(0) as usize;
+            let mut base_err: *mut c_char = ptr::null_mut();
+            let base_rc = (m.lib.bs_param_constrain)(
+                m.real_model,
+                false,
+                false,
+                theta_unc,
+                theta,
+                rng,
+                &mut base_err,
+            );
+            if !base_err.is_null() {
+                (m.lib.bs_free_error_msg)(base_err);
+            }
+            if base_rc == 0 && slice_is_finite(theta, n_base) {
+                if !real_err.is_null() {
+                    (m.lib.bs_free_error_msg)(real_err);
+                    real_err = ptr::null_mut();
+                }
+                for j in n_base..n_total {
+                    *theta.add(j) = f64::NAN;
+                }
+                0
+            } else {
+                first_rc
+            }
+        } else {
+            first_rc
+        }
     };
     record_real_error(error_msg, real_err, &m.lib);
     rc
@@ -1170,16 +1205,32 @@ pub unsafe extern "C" fn bs_param_initialize(
             set_proxy_error(error_msg, "apin_meter: real lib does not export bs_param_initialize");
             return 1;
         };
-        f(
-            m.real_model,
-            init_json,
-            rng,
-            init_radius,
-            slen_chain,
-            include_tp,
-            theta_unc,
-            &mut real_err,
-        )
+        let is_random_init = init_json.is_null() || {
+            let s = CStr::from_ptr(init_json).to_str().unwrap_or("").trim();
+            s.is_empty() || s == "{}"
+        };
+        let max_attempts = if is_random_init { slen_chain.clamp(1, 100) } else { 1 };
+        let mut rc_try = 1;
+        for attempt in 0..max_attempts {
+            if !real_err.is_null() {
+                (m.lib.bs_free_error_msg)(real_err);
+                real_err = ptr::null_mut();
+            }
+            rc_try = f(
+                m.real_model,
+                init_json,
+                rng,
+                init_radius,
+                slen_chain,
+                include_tp,
+                theta_unc,
+                &mut real_err,
+            );
+            if rc_try == 0 || attempt + 1 == max_attempts {
+                break;
+            }
+        }
+        rc_try
     };
     record_real_error(error_msg, real_err, &m.lib);
     rc

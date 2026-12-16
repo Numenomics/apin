@@ -24,6 +24,7 @@ pinned core. `threads = N > 1` is `cpu-N`: a Rayon pool of N threads on N pinned
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -45,6 +46,8 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "thin",
     "step_size",
     "n_divergent",
+    "warmup_seconds",
+    "sampling_seconds",
     "warmup_evals",
     "sampling_evals",
     "total_evals",
@@ -117,10 +120,10 @@ def run_numenomics_metered_stan(
 ) -> dict[str, Any]:
     """Run `numenomics-worker` on one bundle through the meter; return an orchestrator raw row.
 
-    Draws are `(C, N, D)` in the bundle's unconstrained `z` space (the bundle has one unconstrained
-    `vector[D] z`), matching every other peer.
+    Draws are `(C, N, D)` in unconstrained Stan coordinates. The worker sees only
+    the model and data, never the case ID used here to decode its result.
     """
-    del case_id  # the worker sees only the bundle: no case-id fingerprinting
+    from harness.models import PDB_DIMENSIONS
     worker = Path(worker_binary).expanduser().resolve()
     meter = Path(meter_so or default_meter_path()).resolve()
     if not worker.is_file():
@@ -128,7 +131,7 @@ def run_numenomics_metered_stan(
     if not meter.is_file():
         raise NumenomicsUnavailableError(f"{meter} not found; build it with `cargo build --release -p apin-meter`")
     data_path = Path(data_file).resolve()
-    dim = int(json.loads(data_path.read_text(encoding="utf-8"))["D"])
+    dim = PDB_DIMENSIONS.get(case_id) or int(json.loads(data_path.read_text(encoding="utf-8"))["D"])
     n_chains = max(1, int(n_chains))
     draws_per_chain = max(2, int(draws_per_chain))
     threads = max(1, int(threads))
@@ -168,6 +171,11 @@ def run_numenomics_metered_stan(
         ]
         if config_file is not None:
             cmd += ["--config", str(Path(config_file).resolve())]
+        eff_timeout = (
+            float(max_seconds) * 2.0 + 30.0
+            if (float(max_seconds) > 0.0 and math.isfinite(float(max_seconds)))
+            else None
+        )
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
@@ -175,7 +183,7 @@ def run_numenomics_metered_stan(
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=float(max_seconds) * 2.0 + 30.0,
+                timeout=eff_timeout,
                 check=False,
                 preexec_fn=_pin if cpus else None,
             )
@@ -202,12 +210,24 @@ def run_numenomics_metered_stan(
             res = decode_approx_v2_result(out_bin.read_bytes(), dim, n_chains * draws_per_chain)
         except ProtocolError as exc:
             return _row("crash", wall, compile_s, evals=evals, diagnostics=compact, error=f"ProtocolError: {exc}"[:500])
+        # Some worker versions only attach diagnostics to the IPC result.
+        if res.diagnostics_json:
+            try:
+                embedded = json.loads(res.diagnostics_json)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                embedded = None
+            if isinstance(embedded, dict):
+                diag = {**embedded, **(diag or {})}
+                compact = compact_diagnostics(diag)
+                evals = int(diag.get("total_evals") or 0)
         if res.abstained:
             return _row("abstain", wall, compile_s, evals=evals, diagnostics=compact, abstain=True, abstain_reason=res.abstain_reason)
         return _row(
             "ok",
             wall,
             compile_s,
+            **{k: diag[k] for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")
+               if diag and diag.get(k) is not None},
             draws=res.draws,
             log_weights=res.log_weights,
             evals=evals,

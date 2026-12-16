@@ -285,7 +285,7 @@ fn median_and_mad(vals: &mut [f64]) -> (f64, f64) {
 fn discover_modes(
     o: &mut Oracle,
     budget_evals: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     rng: &mut Rng,
 ) -> Result<Vec<Vec<f64>>, String> {
     let d = o.d;
@@ -316,7 +316,7 @@ fn discover_modes(
     let mut frozen = vec![false; k];
 
     for it in 1..=max_steps {
-        if Instant::now() >= deadline || o.evals_left < 2 * k {
+        if deadline.is_some_and(|end| Instant::now() >= end) || o.evals_left < 2 * k {
             break;
         }
         let lr = if it <= max_steps * 2 / 3 { 0.18 } else { 0.06 };
@@ -701,7 +701,7 @@ fn mala_sweep(
 fn sample(
     o: &mut Oracle,
     max_draws: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     rng: &mut Rng,
 ) -> Result<Vec<f64>, String> {
     let d = o.d;
@@ -772,7 +772,7 @@ fn sample(
     let mut l_p = vec![0.0; d];
 
     for sw in 1..=target_sweeps {
-        if Instant::now() >= deadline || o.evals_left < N_CHAINS * 12 {
+        if deadline.is_some_and(|end| Instant::now() >= end) || o.evals_left < N_CHAINS * 12 {
             break;
         }
 
@@ -990,10 +990,14 @@ fn main() {
     };
     let field = |i: usize| <[u8; 8]>::try_from(&cmd[8 * i..8 * i + 8]).unwrap();
     let max_draws = u64::from_le_bytes(field(0)) as usize;
-    o.evals_left = u64::from_le_bytes(field(1)) as usize;
+    o.evals_left = match u64::from_le_bytes(field(1)) {
+        0 => 100_000, // Natural schedule when the broker only meters evaluations.
+        limit => limit as usize,
+    };
     let max_seconds = f64::from_le_bytes(field(2));
     let mut rng = Rng(u64::from_le_bytes(field(3)));
-    let deadline = Instant::now() + Duration::from_secs_f64(0.78 * max_seconds);
+    let deadline = (max_seconds.is_finite() && max_seconds > 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(0.78 * max_seconds));
 
     match sample(&mut o, max_draws, deadline, &mut rng) {
         Ok(draws) => {

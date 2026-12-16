@@ -5,8 +5,11 @@ from scipy.optimize import minimize
 
 
 def approximate(oracle, budget, rng):
-    t_end = time.monotonic() + 0.78 * float(getattr(budget, "max_seconds", 15.0))
-    max_evals = int(0.85 * int(getattr(budget, "max_evaluations", 100_000)))
+    max_seconds = float(getattr(budget, "max_seconds", 15.0))
+    if not max_seconds > 0:
+        max_seconds = float("inf")
+    t_end = time.monotonic() + 0.78 * max_seconds
+    max_evals = int(0.85 * (int(getattr(budget, "max_evaluations", 0)) or 100_000))
     n_out = min(2000, int(getattr(budget, "max_draws", 8000)))
     d = int(oracle.dim)
     evals = 0

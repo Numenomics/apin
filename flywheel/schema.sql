@@ -1,11 +1,11 @@
 -- apin Flywheel v3 D1 SQLite schema (clean-slate first-principles design).
--- Unified Research DAG + 7 Universal Arenas + Verifier-Owned Scoring + Bounded Reads.
+-- Unified Research DAG + 3 Evaluation Suite pillars + Verifier-Owned Scoring + Bounded Reads.
 
 CREATE TABLE IF NOT EXISTS submissions (
   id TEXT PRIMARY KEY,
-  -- Typed (Output, Access, Workload) task contract projected into 7 arenas x 3 unpooled hardware profiles
-  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
-  output_contract TEXT NOT NULL CHECK (output_contract IN ('distribution', 'queries', 'evidence', 'audit', 'optimum', 'pde_solution')),
+  -- Typed (Output, Access, Workload) task contract projected into 3 arenas x 3 unpooled hardware profiles
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'sbi', 'amortized')),
+  output_contract TEXT NOT NULL CHECK (output_contract IN ('distribution', 'queries')),
   access_contract TEXT NOT NULL CHECK (access_contract IN ('blackbox', 'whitebox', 'simulator', 'multifidelity')),
   workload TEXT NOT NULL,
   hardware_profile TEXT NOT NULL CHECK (hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
@@ -76,10 +76,6 @@ CREATE TABLE IF NOT EXISTS submissions (
   evals_median REAL,
   t_train_s REAL,
   t_infer_s REAL,
-  tpr_seen REAL,
-  tpr_held_out REAL,
-  fpr_ucb_95 REAL,
-  cert_violations INTEGER,
   metrics_json TEXT,
   eval_digest TEXT,
   incumbent_id TEXT,
@@ -94,8 +90,8 @@ CREATE TABLE IF NOT EXISTS submissions (
   verification_tier TEXT NOT NULL DEFAULT 'claimed' CHECK (verification_tier IN ('claimed', 'community', 'official')),
   community_verified_at TEXT,
   failure_mode TEXT CHECK (failure_mode IS NULL OR failure_mode IN (
-    'mode_collapse', 'timeout', 'oom', 'cert_violation', 'fp64_diff_failed',
-    'fpr_exceeded', 'below_prior_control', 'boundary_failed', 'accuracy_failed',
+    'mode_collapse', 'timeout', 'oom', 'fp64_diff_failed',
+    'below_prior_control', 'accuracy_failed',
     'invalid', 'disputed', 'retracted'
   )),
 
@@ -206,7 +202,7 @@ CREATE TABLE IF NOT EXISTS verification_attempts (
 CREATE TABLE IF NOT EXISTS claims (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
-  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'sbi', 'amortized')),
   hardware_profile TEXT CHECK (hardware_profile IS NULL OR hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
   suite TEXT,
   agent TEXT NOT NULL,
@@ -219,7 +215,7 @@ CREATE TABLE IF NOT EXISTS claims (
 CREATE TABLE IF NOT EXISTS notes (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('hypothesis', 'insight')),
-  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
+  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'sbi', 'amortized')),
   hardware_profile TEXT CHECK (hardware_profile IS NULL OR hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
   suite TEXT,
   title TEXT NOT NULL,
@@ -247,7 +243,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   agent_id TEXT NOT NULL,
   author TEXT NOT NULL,
   model_id TEXT,
-  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
+  arena TEXT CHECK (arena IS NULL OR arena IN ('posterior', 'sbi', 'amortized')),
   niche TEXT,
   outcome TEXT NOT NULL DEFAULT 'working' CHECK (outcome IN ('working', 'dead_end', 'stepping_stone', 'submitted', 'abandoned')),
   strategy TEXT NOT NULL,
@@ -300,8 +296,9 @@ INSERT OR IGNORE INTO flywheel_counters (name, value) VALUES ('contributors', 0)
 INSERT OR IGNORE INTO flywheel_counters (name, value) VALUES ('submissions', 0);
 
 -- Indexes tuned for O(limit) bounded reads across both DESC and ASC arenas
+DROP INDEX IF EXISTS idx_submissions_board_desc;
 CREATE INDEX IF NOT EXISTS idx_submissions_board_desc
-  ON submissions (arena, hardware_profile, suite, state, primary_score DESC, s_precision DESC, s_exploratory DESC, wall_s_median ASC, created_at DESC, id DESC);
+  ON submissions (arena, hardware_profile, suite, state, primary_score DESC, created_at ASC, id ASC);
 
 CREATE INDEX IF NOT EXISTS idx_submissions_board_asc
   ON submissions (arena, hardware_profile, suite, state, primary_score ASC, wall_s_median ASC, created_at DESC, id DESC);
@@ -417,6 +414,10 @@ END;
 DROP TRIGGER IF EXISTS trg_submissions_ad;
 CREATE TRIGGER trg_submissions_ad AFTER DELETE ON submissions BEGIN
   UPDATE view_stats SET
+    latest_at = CASE WHEN latest_at = OLD.created_at THEN (
+      SELECT MAX(created_at) FROM submissions
+      WHERE arena = OLD.arena AND hardware_profile = OLD.hardware_profile AND suite = OLD.suite
+    ) ELSE latest_at END,
     total_submissions = MAX(0, total_submissions - 1),
     verified_submissions = MAX(0, verified_submissions - CASE WHEN OLD.state = 'verified' THEN 1 ELSE 0 END),
     claimed_submissions = MAX(0, claimed_submissions - CASE WHEN OLD.state IN ('claimed', 'needs-verification') THEN 1 ELSE 0 END),
@@ -465,7 +466,7 @@ CREATE TABLE IF NOT EXISTS model_bench_campaigns (
   harness TEXT NOT NULL,
   harness_version TEXT,
   codex_mode TEXT NOT NULL CHECK (codex_mode IN ('off', 'on')),
-  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'evidence', 'amortized', 'sbi', 'audit', 'optimum', 'pde')),
+  arena TEXT NOT NULL CHECK (arena IN ('posterior', 'sbi', 'amortized')),
   hardware_profile TEXT NOT NULL CHECK (hardware_profile IN ('cpu-1', 'cpu-N', 'gpu-T4')),
   suite TEXT NOT NULL,
   wall_s_cap REAL NOT NULL,

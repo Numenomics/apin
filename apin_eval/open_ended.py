@@ -320,6 +320,43 @@ def score_open_ended_run(
     )
 
 
+def compute_open_score(
+    *, wall_seconds: float | None, normalized_error: float | None = None,
+    debiased_bias_ess: float | None = None, bias_ess: float | None = None,
+    status: str = "ok", ref_mcse_ratio: float = 0.0,
+) -> float:
+    """Project a suite cell onto the same accuracy and speed scale as Frontier.
+
+    With only aggregate Bias-ESS available, use worst standardized RMSE
+    (1/sqrt(ESS)) in Standard location units. This is a projection, not a
+    reconstruction of unavailable individual functional errors or runtimes.
+    """
+    from .contracts import DEFAULT_RUNGS
+
+    ess = debiased_bias_ess if debiased_bias_ess is not None else bias_ess
+    if normalized_error is None and ess is not None and math.isfinite(ess) and ess >= 0:
+        tolerance = next(r.max_mean_err for r in DEFAULT_RUNGS if r.name == "Standard")
+        normalized_error = 1 / (tolerance * math.sqrt(ess)) if ess else DEFAULT_OPEN_ENDED_CONFIG.max_error_cap
+    return score_open_ended_run(
+        case_id="", method_id="", run_id=0, status=status,
+        wall_seconds=wall_seconds if wall_seconds is not None else math.inf,
+        normalized_error=normalized_error, ref_mcse_ratio=ref_mcse_ratio,
+        config=OpenEndedConfig(reference_budget_s=5.0),
+    ).open_score
+
+
+def suite_cell_open_score(cell: Mapping) -> float:
+    """Score both new collections and historical apin.run.v1 cells."""
+    bias = cell.get("bias_ess")
+    stats = bias if isinstance(bias, Mapping) else {"bias_ess": bias}
+    return compute_open_score(
+        wall_seconds=cell.get("median_wall_s"), normalized_error=cell.get("normalized_error"),
+        debiased_bias_ess=stats.get("debiased_bias_ess", cell.get("debiased_bias_ess")),
+        bias_ess=stats.get("bias_ess"), ref_mcse_ratio=cell.get("ref_mcse_ratio", 0.0),
+        status="ok" if cell.get("status", {}).get("ok") == cell.get("n", 1) else "missing",
+    )
+
+
 def aggregate_open_ended(
     methods: Sequence[str],
     case_weights: Mapping[str, float],

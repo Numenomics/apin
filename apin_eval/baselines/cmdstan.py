@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import csv
 import importlib
+import math
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -40,6 +42,14 @@ def _has_cmdstan_makefile(path: Path) -> bool:
     return (path / "makefile").is_file() or (path / "Makefile").is_file()
 
 
+def _is_built_cmdstan(path: Path) -> bool:
+    return (
+        _has_cmdstan_makefile(path)
+        and ((path / "bin" / "stanc").is_file() or (path / "bin" / "stanc.exe").is_file())
+        and (path / "stan" / "lib" / "stan_math" / "make" / "compiler_flags").is_file()
+    )
+
+
 def run_process_group(
     cmd: Sequence[str],
     *,
@@ -55,8 +65,9 @@ def run_process_group(
         text=True,
         start_new_session=True,
     )
+    eff_timeout = timeout if (timeout is not None and timeout > 0.0 and math.isfinite(timeout)) else None
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        stdout, stderr = proc.communicate(timeout=eff_timeout)
     except subprocess.TimeoutExpired:
         if hasattr(os, "killpg"):
             try:
@@ -76,26 +87,34 @@ def run_process_group(
 
 
 def discover_cmdstan_path(cmdstan_path: str | Path | None = None) -> Path | None:
-    """Locate a valid CmdStan installation directory (containing `makefile` or `Makefile`)."""
-    candidates: list[Path] = []
+    """Locate a valid CmdStan installation directory (preferring built toolchains over uninitialized submodules)."""
+    explicit: list[Path] = []
     if cmdstan_path is not None:
-        candidates.append(Path(cmdstan_path).expanduser())
+        explicit.append(Path(cmdstan_path).expanduser())
     env_p = os.environ.get("CMDSTAN", "").strip()
     if env_p:
-        candidates.append(Path(env_p).expanduser())
-    candidates.append(DEFAULT_UPSTREAM_CMDSTAN)
-
-    for cand in candidates:
+        explicit.append(Path(env_p).expanduser())
+    for cand in explicit:
         if _has_cmdstan_makefile(cand):
             return cand.resolve()
 
+    auto_candidates: list[Path] = [DEFAULT_UPSTREAM_CMDSTAN]
     try:
         cmdstanpy = importlib.import_module("cmdstanpy")
-        p = Path(cmdstanpy.cmdstan_path())
-        if _has_cmdstan_makefile(p):
-            return p.resolve()
+        auto_candidates.append(Path(cmdstanpy.cmdstan_path()))
     except Exception:
         pass
+    try:
+        auto_candidates.extend(sorted(Path.home().glob(".cmdstan/cmdstan-*"), reverse=True))
+    except OSError:
+        pass
+
+    for cand in auto_candidates:
+        if _is_built_cmdstan(cand):
+            return cand.resolve()
+    for cand in auto_candidates:
+        if _has_cmdstan_makefile(cand):
+            return cand.resolve()
     return None
 
 
@@ -143,6 +162,10 @@ class CmdStanRunMetrics:
     divergences: int
     protocol: BaselineProtocolMetadata
     total_evals: int = 0
+    warmup_seconds: float | None = None
+    sampling_seconds: float | None = None
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
 
 
 def _parse_cmdstan_csv(
@@ -150,6 +173,8 @@ def _parse_cmdstan_csv(
     param_names: Sequence[str] | None = None,
     warmup_rows_per_file: int = 0,
     *,
+    phase_costs: dict | None = None,
+    serial_chains: bool = False,
     expected_chains: int | None = None,
     expected_samples_per_file: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, int, int]:
@@ -164,12 +189,24 @@ def _parse_cmdstan_csv(
     header: list[str] | None = None
     divergences = 0
     total_leapfrog_evals = 0
+    warmup_evals = 0
+    elapsed = {"warmup": [], "sampling": []}
+
+    def data_lines(fh):
+        for line in fh:
+            if line.startswith("#"):
+                match = re.search(r"([0-9.eE+-]+) seconds? \((Warm-up|Warmup|Sampling)\)", line)
+                if match:
+                    elapsed[match[2].lower().replace("-", "")].append(float(match[1]))
+            elif line.strip():
+                yield line
+
     n_warm = max(0, int(warmup_rows_per_file))
     parsed_files = 0
 
     for path in csv_paths:
         with path.open("r", encoding="utf-8") as fh:
-            reader = csv.reader(line for line in fh if line and not line.startswith("#"))
+            reader = csv.reader(data_lines(fh))
             file_header = next(reader, None)
             if file_header is None:
                 continue
@@ -188,7 +225,10 @@ def _parse_cmdstan_csv(
                 vals = [float(v) for v in row]
                 file_rows.append(vals)
                 if n_lf_idx is not None:
-                    total_leapfrog_evals += int(round(vals[n_lf_idx]))
+                    steps = int(round(vals[n_lf_idx]))
+                    total_leapfrog_evals += steps
+                    if len(file_rows) <= n_warm:
+                        warmup_evals += steps
             if n_warm > 0 and len(file_rows) < n_warm:
                 raise RuntimeError(
                     f"CmdStan CSV {path.name} truncated inside warmup: got {len(file_rows)} rows, expected >= {n_warm}"
@@ -223,6 +263,13 @@ def _parse_cmdstan_csv(
         keep = [i for i, h in enumerate(header) if not h.endswith("__")]
         draws = mat[:, keep]
 
+    if phase_costs is not None:
+        if "n_leapfrog__" in col_idx:
+            phase_costs.update(warmup_evals=warmup_evals, sampling_evals=total_leapfrog_evals - warmup_evals)
+        # Sequential chains add. Concurrent chains use the longest elapsed phase as a proxy.
+        for phase, values in elapsed.items():
+            if len(values) == parsed_files:
+                phase_costs[phase + "_seconds"] = sum(values) if serial_chains else max(values)
     return draws, lp, divergences, total_leapfrog_evals
 
 
@@ -235,8 +282,8 @@ def run_cmdstan_baseline(
     run_id: int = 0,
     method_id: str | None = None,
     chains: int = 4,
-    warmup: int = 500,
-    samples: int = 500,
+    warmup: int | None = 500,
+    samples: int | None = 500,
     seed: int = 1,
     timing_policy: TimingPolicy = "cold",
     cpu_cores_pinned: int = 1,
@@ -309,8 +356,8 @@ def run_cmdstan_baseline(
                 str(exe_path),
                 "sample",
                 f"num_chains={int(chains)}",
-                f"num_warmup={int(warmup)}",
-                f"num_samples={int(samples)}",
+                *( [f"num_warmup={int(warmup)}"] if warmup is not None else [] ),
+                *( [f"num_samples={int(samples)}"] if samples is not None else [] ),
                 "save_warmup=1",
                 "algorithm=hmc",
                 "engine=nuts",
@@ -336,13 +383,18 @@ def run_cmdstan_baseline(
             if res_run.returncode != 0:
                 raise RuntimeError(f"CmdStan sample failed: {res_run.stderr[-800:]}")
 
+            eff_warmup = 1000 if warmup is None else int(warmup)
+            eff_samples = 1000 if samples is None else int(samples)
             csv_files = sorted(tmp_dir.glob("draws*.csv"))
+            phase_costs = {}
             draws, lp, divergences, total_leapfrog_evals = _parse_cmdstan_csv(
                 csv_files,
                 param_names=param_names,
-                warmup_rows_per_file=int(warmup),
+                warmup_rows_per_file=eff_warmup,
+                phase_costs=phase_costs,
+                serial_chains=cpu_cores_pinned == 1,
                 expected_chains=int(chains),
-                expected_samples_per_file=int(samples),
+                expected_samples_per_file=eff_samples,
             )
             total_s = time.perf_counter() - t_parent_0
             wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
@@ -368,6 +420,7 @@ def run_cmdstan_baseline(
                 divergences=divergences,
                 protocol=protocol,
                 total_evals=total_leapfrog_evals,
+                **phase_costs,
             )
             return sub, metrics
     except subprocess.TimeoutExpired:

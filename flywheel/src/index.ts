@@ -1,5 +1,5 @@
 /**
- * apin Flywheel Worker: unified research DAG, 6 universal arenas, verifier-owned scoring,
+ * apin Flywheel Worker: unified research DAG, 3 unified arenas, verifier-owned scoring,
  * two-level elevator pitches, negative memory, Pareto frontiers, DuoDiscover yardstick fidelity,
  * claim ledger, MCP server, and static editorial website.
  */

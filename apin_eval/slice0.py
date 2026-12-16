@@ -267,8 +267,32 @@ def build_stan_case(
             calibration_note="IID reference resampling does not verify power for correlated HMC or weighted SMC outputs",
         )
 
+    ref = stan_target.ref
+
+    def offsets(half):
+        result = {}
+        for i, cr in enumerate(coord_refs):
+            mean, square, lo, hi = half[i]
+            scale = ref.stats["sd1"][i]
+            result[f"mean:{cr.name}"] = (mean - ref.stats["m1"][i]) / scale
+            if square > mean ** 2:
+                result[f"spread:{cr.name}"] = math.log(math.sqrt(square - mean ** 2) / scale)
+            result[f"tail_q05:{cr.name}"] = lo - .05
+            result[f"tail_q95:{cr.name}"] = hi - .95
+        if ref.has_lp:
+            i = ref.series.index("lp__")
+            result["query:lp__mean"] = (half[i, 0] - ref.stats["m1"][i]) / ref.stats["sd1"][i]
+        return result
+
+    halves = None
+    if ref.halves:
+        a, b = map(offsets, ref.halves["mean"])
+        # Rounded second moments can lose the variance of a nearly constant series.
+        halves = ({k: v for k, v in a.items() if k in b}, {k: v for k, v in b.items() if k in a})
+
     case = CaseSpec(
         case_id=model_name,
+        ref_halves=halves,
         contract=TaskContract(output="distribution", access="blackbox", workload=WorkloadSpec.single()),
         weight=weight,
         coord_refs=tuple(coord_refs),

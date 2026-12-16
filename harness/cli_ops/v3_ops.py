@@ -15,8 +15,8 @@ from typing import Any
 
 from .. import flywheel
 
-V3_ARENAS = frozenset({"posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"})
-V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries", "evidence", "audit", "optimum", "pde_solution"})
+V3_ARENAS = frozenset({"posterior", "sbi", "amortized"})
+V3_OUTPUT_CONTRACTS = frozenset({"distribution", "queries"})
 V3_ACCESS_CONTRACTS = frozenset({"blackbox", "whitebox", "simulator", "multifidelity"})
 V3_HARDWARE_PROFILES = frozenset({"cpu-1", "cpu-N", "gpu-T4"})
 V3_WORKLOAD_RE = re.compile(r"^(?:single|repeated\([1-9]\d{0,6}\))$")
@@ -324,8 +324,6 @@ def _is_compatible_contract(
 ) -> bool:
     if arena == "posterior":
         return output_contract in ("distribution", "queries") and workload == "single"
-    if arena == "evidence":
-        return output_contract == "evidence" and workload == "single"
     if arena == "amortized":
         return (
             output_contract == "distribution"
@@ -338,12 +336,6 @@ def _is_compatible_contract(
             and workload.startswith("repeated(")
             and (access_contract is None or access_contract == "simulator")
         )
-    if arena == "audit":
-        return output_contract == "audit" and workload == "single"
-    if arena == "optimum":
-        return output_contract == "optimum" and workload == "single"
-    if arena == "pde":
-        return output_contract == "pde_solution" and workload == "single"
     return False
 
 
@@ -410,21 +402,11 @@ def validate_v3_run_payload(payload: dict[str, Any]) -> list[str]:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or not (0.0 <= float(val) <= 1.0):
                 errors.append(f"{unit_key} must be in [0, 1], got {val!r}")
 
-    from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES
-
-    suite = payload.get("suite")
-    is_open_ended = arena == "posterior" and isinstance(suite, str) and suite in OPEN_ENDED_FRONTIER_SUITES
-    if ps is not None and is_open_ended:
-        if not isinstance(ps, bool) and isinstance(ps, (int, float)) and math.isfinite(float(ps)):
-            if float(ps) < -8.0:
-                errors.append(f"primary_score ({ps}) must be >= -8.0 for open-ended suite={suite!r}")
-    elif ps is not None and arena in ("posterior", "evidence", "optimum", "pde"):
-        s_std = payload.get("s_standard")
-        if s_std is None or isinstance(s_std, bool) or not isinstance(s_std, (int, float)) or not math.isfinite(float(s_std)) or not (0.0 <= float(s_std) <= 1.0):
-            errors.append(f"s_standard in [0, 1] is required for verified arena={arena!r}")
-        elif not isinstance(ps, bool) and isinstance(ps, (int, float)) and math.isfinite(float(ps)):
-            if abs(float(ps) - float(s_std)) > 1e-12:
-                errors.append(f"primary_score ({ps}) must match s_standard ({s_std}) for arena={arena!r}")
+    for field in ("primary_score", "claimed_primary_score"):
+        value = payload.get(field)
+        floor = -8.0 if arena == "posterior" else 0.0
+        if isinstance(value, (int, float)) and value < floor:
+            errors.append(f"{field} must be >= {floor} for arena={arena!r}")
 
     for nonneg_key in ("wall_s_median", "evals_median", "claimed_wall_s"):
         val = payload.get(nonneg_key)
@@ -604,23 +586,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 SUBMIT_POLL_SECONDS = 90.0
 
-_FRONTIER_CASE_NICHES: dict[str, tuple[str, ...]] = {
-    "exact_bimodal_2d": ("multimodal",),
-    "exact_multimodal_4d": ("multimodal",),
-    "exact_student_t_4d": ("heavy_tail",),
-    "exact_funnel_10d": ("funnel",),
-    "student_t_mix_10d": ("multimodal", "heavy_tail"),
-    "ill_cond_gaussian_100d": ("stiff_high_d",),
-    "exact_blr_5d": ("stiff_high_d",),
-    "friends_few_group_j4": ("glmm_non_gaussian",),
-    "friends_ordinal_j5_k4": ("glmm_non_gaussian",),
-    "friends_hmetad_sdt": ("glmm_non_gaussian",),
-    "friends_gp_lengthscale_funnel": ("funnel",),
-    "friends_bnn_xor_moons": ("glmm_non_gaussian",),
-}
-
-
 def _derive_local_niche_scores(cases: Any) -> dict[str, float]:
+    from apin_eval.panels import FRONTIER_CASE_NICHES
+
     if not isinstance(cases, list):
         return {}
     buckets: dict[str, list[float]] = {}
@@ -630,7 +598,7 @@ def _derive_local_niche_scores(cases: Any) -> dict[str, float]:
         cid = item.get("case_id") or item.get("case")
         sc = item.get("open_score")
         if isinstance(cid, str) and isinstance(sc, (int, float)) and math.isfinite(float(sc)):
-            for niche in _FRONTIER_CASE_NICHES.get(cid, ()):
+            for niche in FRONTIER_CASE_NICHES.get(cid, ()):
                 buckets.setdefault(niche, []).append(float(sc))
     return {k: sum(v) / len(v) for k, v in buckets.items() if v}
 

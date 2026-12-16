@@ -111,3 +111,25 @@ def select(spec: str | None) -> list[Model]:
             raise KeyError(f"unknown model {name!r}; `apin list` shows the set")
         out.append(allm[name])
     return out
+
+
+# Unconstrained Stan dimensions, in public board order. The evaluation exporter
+# uses this registry without importing NumPy or loading a BridgeStan library.
+PDB_DIMENSIONS = {
+    "pdb_eight_schools_centered": 10,
+    "pdb_eight_schools_noncentered": 10,
+    "pdb_gp_regr": 3,
+    "pdb_garch11": 4,
+    "pdb_low_dim_gauss_mix": 5,
+    "pdb_blr": 6,
+    "pdb_lotka_volterra": 8,
+    "pdb_arma11": 4,
+}
+
+
+def posteriordb_splits() -> dict[str, tuple[str, ...]]:
+    manifest = load()
+    return {
+        split: tuple(cid for cid in PDB_DIMENSIONS if manifest[cid[4:]].bench == bench)
+        for split, bench in (("posteriordb", "public"), ("posteriordb_holdout", "held-out"))
+    }

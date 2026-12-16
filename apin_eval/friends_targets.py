@@ -1793,6 +1793,7 @@ def load_or_bootstrap_friends_referee(
     n_null: int = 200,
     ref_dir: Path | str | None = None,
     allow_bootstrap: bool = False,
+    shared_reference: bool = True,
     bootstrap_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     """Build `RefereeV2` for a Friends target: exact for Grade-A, verified split-half pool for Grade-B."""
@@ -1800,7 +1801,7 @@ def load_or_bootstrap_friends_referee(
 
     t = get_friends_target(case_id)
     if case_id in FRIENDS_GRADE_A_CASE_IDS:
-        return build_exact_referee(case_id, t, int(n_draws), secret, seed=seed, n_null=n_null)
+        return build_exact_referee(case_id, t, int(n_draws), secret, seed=seed, n_null=n_null, shared_reference=shared_reference)
 
     pool = load_friends_reference_pool(case_id, ref_dir=ref_dir)
     if pool is None:
@@ -1815,12 +1816,17 @@ def load_or_bootstrap_friends_referee(
         pool = load_friends_reference_pool(case_id, ref_dir=ref_dir)
         assert pool is not None
 
+    null_chains = pool["chains"]
+    if not shared_reference:
+        null_chains = null_chains[:max(1, len(null_chains) // 2)]
     return RefereeV2.build(
         case_id=case_id,
         n_draws=int(n_draws),
         ref_calib=pool["pool_a"],
-        ref_eval=pool["pool_b"],
-        null_sampler=block_bootstrap_sampler(pool["chains"]),
+        # Reserve the entire second pool for disjoint risk pairs in the block protocol.
+        ref_eval=pool["pool_b"] if shared_reference else pool["pool_a"],
+        shared_reference=shared_reference,
+        null_sampler=block_bootstrap_sampler(null_chains),
         secret=secret,
         n_null=n_null,
         null_seed=seed + 1,

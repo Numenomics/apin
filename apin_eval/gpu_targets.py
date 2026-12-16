@@ -128,14 +128,14 @@ class GPULogisticRegressionTarget:
         self._map_cache = (b, cov)
         return b, cov
 
-    def _draw_is_weighted(
+    def _draw_is_raw(
         self,
         *,
         n_draws: int,
-        df: float,
+        df: float = 100.0,
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Draw an independent Student-t importance sample `(draws, normalized_weights)`."""
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Student-t proposals, raw log weights and the fixed MAP log-weight shift."""
         mean_map, cov_map = self.laplace_reference()
         chol = np.linalg.cholesky(cov_map + 1e-12 * np.eye(self.dim))
         sign, logdet = np.linalg.slogdet(cov_map + 1e-12 * np.eye(self.dim))
@@ -161,15 +161,17 @@ class GPULogisticRegressionTarget:
         diff = (draws - mean_map[None, :]) / scale
         sol = np.linalg.solve(chol, diff.T)  # (D, n_draws)
         quad = np.sum(sol * sol, axis=0)
-        log_q = (
+        log_q_mode = (
             float(gammaln(0.5 * (df + self.dim)) - gammaln(0.5 * df))
             - 0.5 * self.dim * math.log(df * math.pi)
             - 0.5 * float(logdet)
             - self.dim * math.log(scale)
-            - 0.5 * (df + self.dim) * np.log1p(quad / df)
         )
+        log_q = log_q_mode - 0.5 * (df + self.dim) * np.log1p(quad / df)
+        return draws, log_p - log_q, self.log_density(mean_map) - log_q_mode
 
-        log_w = log_p - log_q
+    def _draw_is_weighted(self, *, n_draws, rng, df=100.0):
+        draws, log_w, _ = self._draw_is_raw(n_draws=n_draws, df=df, rng=rng)
         log_w_norm = log_w - float(logsumexp(log_w))
         w = np.exp(log_w_norm)
         return draws, w
@@ -578,15 +580,15 @@ class GPUHierarchicalRegressionTarget:
         self._marg_prop_cache = (_marginal_lp_and_cond, phi_map, chol_phi, float(logdet_phi), suff)
         return self._marg_prop_cache
 
-    def _draw_marginal_is(
+    def _draw_marginal_raw(
         self,
         *,
         n_draws: int,
         df: float,
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Draw independent Rao-Blackwellized IS sample `(phi_draws, w, cond_means, cond_vars)` vectorized."""
-        _, phi_map, chol_phi, logdet_phi, suff = self._marginal_proposal_and_eval()
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        """Raw marginal weights and conditional moments of the group effects."""
+        marginal, phi_map, chol_phi, logdet_phi, suff = self._marginal_proposal_and_eval()
         n_g, sum_y_g, sum_X_g, G_AA, g_Ay, y_sq = suff
         n_global = 3 + self.n_features
         z_raw = rng.standard_normal((n_draws, n_global))
@@ -628,15 +630,22 @@ class GPUHierarchicalRegressionTarget:
         diff = (phi_draws - phi_map[None, :]) / scale
         sol = np.linalg.solve(chol_phi, diff.T)
         quad = np.sum(sol * sol, axis=0)
-        log_q = (
+        log_q_mode = (
             float(gammaln(0.5 * (df + n_global)) - gammaln(0.5 * df))
             - 0.5 * n_global * math.log(df * math.pi)
             - 0.5 * logdet_phi
             - n_global * math.log(scale)
-            - 0.5 * (df + n_global) * np.log1p(quad / df)
         )
+        log_q = log_q_mode - 0.5 * (df + n_global) * np.log1p(quad / df)
+        return phi_draws, log_p - log_q, cond_means, cond_vars, marginal(phi_map)[0] - log_q_mode
 
-        log_w = log_p - log_q
+    def _draw_is_raw(self, *, n_draws, rng, df=10.0):
+        phi, lw, mu, var, log_c0 = self._draw_marginal_raw(n_draws=n_draws, df=df, rng=rng)
+        z = mu + np.sqrt(var) * rng.standard_normal(mu.shape)
+        return np.hstack([phi, z]), lw, log_c0
+
+    def _draw_marginal_is(self, *, n_draws, df, rng):
+        phi_draws, log_w, cond_means, cond_vars, _ = self._draw_marginal_raw(n_draws=n_draws, df=df, rng=rng)
         log_w_norm = log_w - float(logsumexp(log_w))
         w = np.exp(log_w_norm)
         return phi_draws, w, cond_means, cond_vars

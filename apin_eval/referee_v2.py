@@ -465,6 +465,148 @@ def split_reference_bias_ess(
     return mse_hat, b2_hat, np.minimum(bias_ess_f, float(n_cap))
 
 
+def _block_inputs(var_ref, *blocks):
+    var = np.asarray(var_ref, dtype=float)
+    arrays = [np.asarray(x, dtype=float) for x in blocks]
+    shape = arrays[0].shape
+    if len(shape) != 2 or not all(shape) or any(x.shape != shape or not np.isfinite(x).all() for x in arrays):
+        raise ValueError("expected matching finite (blocks, functionals) arrays")
+    if var.shape != shape[1:] or not np.isfinite(var).all() or np.any(var <= 0):
+        raise ValueError("expected one positive calibration variance per functional")
+    return var, *arrays
+
+
+def _held_out_worst(risk: np.ndarray, selection_risk: np.ndarray | None = None) -> np.ndarray:
+    # Exclude the held-out block even from floating point summation. argmax breaks ties by index.
+    pilot = risk if selection_risk is None else selection_risk
+    return np.array([row[np.argmax(np.delete(pilot, b, axis=0).mean(axis=0))] for b, row in enumerate(risk)])
+
+
+def _risk_summary(da, db, var, n_cap, *, selection_var=None):
+    """Average signed risk first. Only the displayed ESS transformation has a floor."""
+    if n_cap <= 0:
+        raise ValueError("n_cap must be positive")
+    j = len(da)
+    products = da * db
+    mse = products.mean(axis=0)
+    std = products / var
+    ess = np.minimum(n_cap, var / np.maximum(mse, var / n_cap))
+    out = dict(mse_hat=mse, bias_ess_f=ess, bias_ess=float(ess.min()),
+               mean_std_risk=float((mse / var).mean()), b2_hat=np.full_like(mse, np.nan),
+               block_std_risk=std)
+    if j >= 2:
+        b2 = (da.sum(axis=0) * db.sum(axis=0) - products.sum(axis=0)) / (j * (j - 1))
+        worst = np.argmax(mse / var)
+        held = _held_out_worst(std, None if selection_var is None else products / selection_var)
+        risk = float(held.mean())
+        out.update(b2_hat=b2, debiased_worst_risk=risk,
+                   debiased_worst_risk_se=float(held.std(ddof=1) / math.sqrt(j)),
+                   debiased_bias_ess=min(float(n_cap), 1 / max(risk, 1 / n_cap)),
+                   # A signed estimate, which can fall outside [0, 1] due to reference noise.
+                   worst_bias_share=float(b2[worst] / mse[worst]) if mse[worst] > 0 else None)
+    return out
+
+
+def block_split_reference_risk(f_hat_blocks, f_ref_a_blocks, f_ref_b_blocks, var_ref, n_cap):
+    """Paper 18, Thm 1 and §2.5. One independent evaluation pair per row."""
+    var, q, a, b = _block_inputs(var_ref, f_hat_blocks, f_ref_a_blocks, f_ref_b_blocks)
+    out = _risk_summary(q - a, q - b, var, n_cap)
+    out["var_hat"] = q.var(axis=0, ddof=1) if len(q) >= 2 else np.full_like(var, np.nan)
+    return out
+
+
+def _contrast_interval(delta):
+    from scipy.stats import t
+
+    j = len(delta)
+    mean = float(delta.mean())
+    se = float(delta.std(ddof=1) / math.sqrt(j)) if j >= 2 else None
+    half = float(t.ppf(0.975, j - 1)) * se if se is not None else None
+    return dict(n_blocks=j, mean_diff=mean, se=se,
+                ci95_low=None if half is None else mean - half, ci95_high=None if half is None else mean + half)
+
+
+def paired_block_risk_contrast(f_q_blocks, f_p_blocks, f_ref_a_blocks, f_ref_b_blocks, var_ref):
+    """Q minus P on shared blocks. The prespecified contrast cancels A*B before averaging."""
+    var, q, p, a, b = _block_inputs(var_ref, f_q_blocks, f_p_blocks, f_ref_a_blocks, f_ref_b_blocks)
+    delta = (q - p) * ((q - a) + (p - b)) / var
+    out = _contrast_interval(delta.mean(axis=1))
+    if len(q) >= 3:
+        # Select separately for each method, then pair on the held-out block.
+        worst_q = _held_out_worst((q - a) * (q - b) / var)
+        worst_p = _held_out_worst((p - a) * (p - b) / var)
+        out["cross_fitted_worst"] = _contrast_interval(worst_q - worst_p)
+    return out
+
+
+def importance_diagnostics(log_weights):
+    """HZ-PSIS audits the supplied weights without changing any estimate."""
+    from .diagnostics import compute_hurwitz_psis_diagnostics
+
+    lw = np.asarray(log_weights, dtype=float).ravel()
+    w = normalize_log_weights(lw, len(lw))
+    k = compute_hurwitz_psis_diagnostics(lw).k_hat if len(lw) >= 10 else math.inf
+    return dict(pareto_k=float(k) if math.isfinite(k) else None, kish_ess=float(1 / (w @ w)),
+                diag_clean=bool(math.isfinite(k) and k <= 0.5))
+
+
+def run_diagnostics(chains, log_weights=None, divergences=None):
+    """Self-diagnostics for one completed run. None means the method exposes neither test."""
+    from .diagnostics import rank_normalized_split_rhat
+
+    if log_weights is not None:
+        lw = np.asarray(log_weights, dtype=float).ravel()
+        if np.any(lw != lw[0]):
+            return importance_diagnostics(lw)
+    elif chains is not None and np.ndim(chains) == 3 and len(chains) >= 2:
+        rh = rank_normalized_split_rhat(chains).max_rhat if chains.shape[1] >= 4 else math.nan
+        return dict(max_rhat=round(float(rh), 6) if math.isfinite(rh) else None,
+                    diag_clean=bool(math.isfinite(rh) and rh <= 1.05 and divergences in (None, 0)))
+    return {"diag_clean": None}
+
+
+def raw_importance_split_reference_risk(f_hat, f_a, log_w_a, f_b, log_w_b, log_c0):
+    """Thm 3 raw products for one block, on the common exp(-2 log_c0) Z² scale."""
+    q = np.atleast_1d(np.asarray(f_hat, dtype=float))
+    if not np.isfinite(q).all() or not np.isfinite(log_c0):
+        raise ValueError("nonfinite estimate or target shift")
+
+    def batch(f, lw):
+        values = np.asarray(f, dtype=float)
+        logs = np.asarray(lw, dtype=float)
+        if values.ndim == 1:
+            values = values[:, None]
+        if values.ndim != 2 or values.shape != (logs.size, q.shape[-1]) or logs.ndim != 1:
+            raise ValueError("expected (draws, functionals) and one log weight per draw")
+        audit = importance_diagnostics(logs)
+        with np.errstate(over="raise", invalid="raise"):
+            w = np.exp(logs - log_c0)
+            z = w.mean()
+            if not np.isfinite(z) or z <= 0:
+                raise ValueError("invalid common importance scale")
+            s = (w @ values) / len(w)
+            t = (w @ (values ** 2)) / len(w)
+        return z, s, t, audit
+
+    za, sa, ta, audit_a = batch(f_a, log_w_a)
+    zb, sb, tb, audit_b = batch(f_b, log_w_b)
+    da, db = q * za - sa, q * zb - sb
+    return dict(mse_hat=da * db, var_hat=(ta * zb + tb * za) / 2 - sa * sb,
+                w_a=da, w_b=db, audit_a=audit_a, audit_b=audit_b)
+
+
+def raw_importance_block_summary(blocks, n_cap, calibration_var):
+    """Ratio of across-block means for ESS. Neither batch is self-normalized."""
+    var = np.mean([r["var_hat"] for r in blocks], axis=0)
+    if np.any(var <= 0) or not np.isfinite(var).all():
+        raise ValueError("nonpositive raw reference variance")
+    # The selection step must not see the held-out batch through the denominator.
+    # The fixed calibration variance differs from its unnormalized counterpart
+    # by a target-wide factor, irrelevant to the argmax.
+    return _risk_summary(np.stack([r["w_a"] for r in blocks]), np.stack([r["w_b"] for r in blocks]),
+                         var, n_cap, selection_var=calibration_var)
+
+
 class RefereeV2:
     """Frozen Referee v2 for one case. Build with `RefereeV2.build`."""
 
@@ -547,11 +689,12 @@ class RefereeV2:
         n_null: int | Sequence[int] = 400,
         alpha: float = ALPHA,
         null_seed: int = 0,
+        shared_reference: bool = True,
     ) -> RefereeV2:
         """Freeze the transform on `ref_calib`, summarize `ref_eval`, and calibrate the null.
 
-        `ref_eval` is also split into the two independent Bias-ESS reference halves. It must be
-        independent of `ref_calib` and of every scored run.
+        For the legacy shared-pair estimator only, split `ref_eval` into two halves.
+        Block scoring supplies separate risk batches and only uses this pool for iid@n.
         """
         calib = np.asarray(ref_calib, dtype=np.float64)
         ev = np.asarray(ref_eval, dtype=np.float64)
@@ -639,12 +782,12 @@ class RefereeV2:
         sd = dom_eval.std(axis=0, ddof=1)
         ref._ref_dom_sd = np.where(sd > 1e-12, sd, 1.0)
 
-        f_eval = functionals.per_draw(z_eval)
-        half = f_eval.shape[0] // 2
-        ref._f_ref_a = f_eval[:half].mean(axis=0)
-        ref._f_ref_b = f_eval[half : 2 * half].mean(axis=0)
-        ref._f_var_ref = np.var(f_eval[: 2 * half], axis=0, ddof=1)
-
+        if shared_reference:
+            f_eval = functionals.per_draw(z_eval)
+            half = f_eval.shape[0] // 2
+            ref._f_ref_a = f_eval[:half].mean(axis=0)
+            ref._f_ref_b = f_eval[half : 2 * half].mean(axis=0)
+        ref._f_var_ref = functionals.per_draw(z_calib).var(axis=0, ddof=1)
         ref.null = ref.calibrate_null(null_sampler, n_null=n_null, seed=null_seed)
         return ref
 
@@ -717,6 +860,7 @@ class RefereeV2:
         *,
         abstain: bool = False,
         abstain_reason: str | None = None,
+        allow_over_cap: bool = False,
     ) -> RunVerdict:
         """Score one run. `draws` may be `(N, D)` or chain-major `(C, N, D)`."""
         assert self.null is not None, "null table not calibrated"
@@ -735,7 +879,7 @@ class RefereeV2:
             n_run = x.shape[0]
             if n_run < 2:
                 raise ValueError("need at least 2 draws")
-            if n_run > self.n_draws:
+            if not allow_over_cap and n_run > self.n_draws:
                 raise ValueError(f"run returned {n_run} draws, over the N={self.n_draws} cap")
             if not np.all(np.isfinite(x)):
                 raise ValueError("draws contain non-finite values")
@@ -770,12 +914,36 @@ class RefereeV2:
             f_means,
         )
 
+    @property
+    def calibration_var(self) -> np.ndarray:
+        """Variance of individual draws, frozen independently of the evaluation blocks."""
+        return self._f_var_ref
+
+    def block_references(self, n_blocks, *, secret=None, sample_exact=None, pool_b=None):
+        """Generate shared evaluation pairs once per target, independent of calibration.
+
+        Contiguous disjoint MCMC segments avoid resampling overlap but may retain serial dependence.
+        """
+        if n_blocks < 1:
+            raise ValueError("need at least one block")
+        if pool_b is not None:
+            if len(pool_b) < 2 * n_blocks:
+                raise ValueError("too few stored draws for disjoint reference halves")
+            halves = np.array_split(pool_b, 2 * n_blocks)
+        else:
+            halves = (part for i in range(n_blocks) for part in np.split(
+                sample_exact(secret.rng(f"evaluation:{self.case_id}:{i}"), 8000), 2))
+        means = np.stack([self.functionals.means(self.transform.transform(x), None) for x in halves])
+        return means[::2], means[1::2]
+
     def bias_ess(self, verdicts: Sequence[RunVerdict]) -> BiasESSReport:
         """Cross-replicate Bias-ESS over the 64 secret functionals.
 
         Any abstained replicate makes the set `abstain`; any invalid replicate or a worst-case
         Bias-ESS at or below `BIAS_ESS_SILENT_FLOOR` makes it `silent_fail`.
         """
+        if not self._f_ref_a.size:
+            raise ValueError("block references required for this referee")
         if not verdicts:
             raise ValueError("need at least one replicate")
         groups = self.functionals.groups
@@ -1046,6 +1214,7 @@ def build_exact_referee(
     seed: int = 0,
     ref_calib_n: int | None = None,
     ref_eval_n: int | None = None,
+    shared_reference: bool = True,
     n_null: int | Sequence[int] = 400,
     alpha: float = ALPHA,
 ) -> RefereeV2:
@@ -1062,6 +1231,7 @@ def build_exact_referee(
         n_draws=n_draws,
         ref_calib=ref_calib,
         ref_eval=ref_eval,
+        shared_reference=shared_reference,
         null_sampler=lambda r, n: target.sample_exact(r, n),
         secret=secret,
         component_log_joint=comp,
@@ -1120,6 +1290,12 @@ __all__ = [
     "WhitenedAsinhTransform",
     "aggregate_reliability",
     "block_bootstrap_sampler",
+    "block_split_reference_risk",
+    "paired_block_risk_contrast",
+    "raw_importance_split_reference_risk",
+    "raw_importance_block_summary",
+    "importance_diagnostics",
+    "run_diagnostics",
     "build_exact_referee",
     "build_frontier_referee",
     "conformal_threshold",

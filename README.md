@@ -2,7 +2,7 @@
 
 `apin` is an open benchmark and verification arena for Bayesian posterior inference ([apin.numenomics.com](https://apin.numenomics.com)).
 
-A submission is a single self-contained black-box sampler in Python (`.py`) or `std`-only Rust (`.rs`). The native Rust broker (`crates/apin-broker/`) runs each replicate under a fixed budget (1 CPU core, 15 seconds, 100,000 target evaluations) over a framed Unix-domain socket. Official verification wraps all 12 public posterior geometries in secret random affine transforms ($u = A z + b$) and adds 6 unseen sealed holdout targets.
+A submission is a single self-contained black-box sampler in Python (`.py`) or `std`-only Rust (`.rs`). The native Rust broker (`crates/apin-broker/`) runs each replicate under a fixed budget (1 CPU core, 15 seconds, 100,000 target evaluations) over a framed Unix-domain socket. Official verification wraps all 19 public posterior geometries in secret random affine transforms ($u = A z + b$) and adds 8 unseen sealed holdout targets.
 
 - **Live Frontier leaderboard & challenges:** [apin.numenomics.com](https://apin.numenomics.com)
 - **Paired Cascade & peer release viewer:** [eval.numenomics.com](https://eval.numenomics.com) ([`eval/`](eval/README.md))
@@ -10,7 +10,7 @@ A submission is a single self-contained black-box sampler in Python (`.py`) or `
 
 ## Quickstart
 
-Install `git`, [uv](https://docs.astral.sh/uv/), Python 3.12+, and a Rust toolchain (`cargo` and `rustc`):
+Install `git`, [uv](https://docs.astral.sh/uv/), Python 3.12+, and a Rust toolchain (`cargo` and `rustc`). The posteriordb boards ship their data and ten reference chains. BridgeStan needs Make and a C++ toolchain for the first build. For offline use, cache the BridgeStan source tree or set `APIN_PREBUILT_DIR` to a verified library directory.
 
 ```bash
 git clone https://github.com/Numenomics/apin.git && cd apin
@@ -21,7 +21,7 @@ cp examples/starter_sampler.py my_sampler.py
 uv run apin bench my_sampler.py --board frontier_funnel_10d --reps 1 --timeout 5
 uv run apin bench examples/starter_sampler.rs --board frontier_bimodal_2d --reps 1 --timeout 5
 
-# Full 12-target local panel check
+# Full 19-target local panel check
 uv run apin bench my_sampler.py --board frontier
 
 # Paired head-to-head RefereeV2 comparison against installed peers
@@ -59,21 +59,28 @@ Coding agents have dedicated onboarding and trust-boundary files rather than REA
 | `frontier_funnel_10d` | 10D centered Neal's funnel | Multiscale neck curvature spanning $> 10^5$ |
 | `frontier_student_t_mix_10d` | 10D 3-mode Student-$t$ mixture ($\nu = 3.0$) | Separated 10D modes with heavy power-law tails |
 | `frontier_ill_cond_100d` | 100D rotated Gaussian ($\kappa = 10^4$) | Non-axis-aligned anisotropy in 100 dimensions |
-| `frontier_blr_5d` | 5D Bayesian linear regression | Correlated covariates against an exact Gaussian reference |
 | `frontier_few_group_6d` | 6D few-group multilevel normal ($J = 4$) | Small-group partial-pooling funnel ($n_j \in \{2, 5, 15, 40\}$) |
 | `frontier_ordinal_17d` | 17D crossed multilevel ordinal GLMM | Ordered cutpoint Jacobians coupled with dual random-effect scales |
 | `frontier_hmetad_22d` | 22D hierarchical signal-detection (`meta-d'`) | Gaussian-CDF interval differences and 3 shared log-scales |
 | `frontier_gp_funnel_27d` | 27D GP regression with lengthscale funnel | Lengthscale-dependent covariance over 24 latent values |
 | `frontier_bnn_moons_28d` | 28D 2-layer `tanh` BNN on two-moons | Weight symmetries ($6! \times 2^6$) scored on 40 predictive probabilities |
-| `frontier` | **General Posterior Approximation** | All 12 public targets locally + 6 sealed holdouts on official verification |
+| `frontier_bnn_breast_cancer` | 259D breast cancer classifier | Held-out predictive probabilities |
+| `frontier_bnn_digits` | 612D digits classifier | Held-out true-class probabilities |
+| `frontier_pdb_eight_schools_centered` | 10D Centered eight schools | Hierarchical funnel |
+| `frontier_pdb_eight_schools_noncentered` | 10D Noncentered eight schools | Transformed school effects |
+| `frontier_pdb_gp_regr` | 3D Gaussian process regression | Correlated positive hyperparameters |
+| `frontier_pdb_garch11` | 4D GARCH(1,1) volatility | Coupled stationarity constraints |
+| `frontier_pdb_low_dim_gauss_mix` | 5D Ordered Gaussian mixture | Multiple modes with ordered means |
+| `frontier_pdb_blr` | 6D Bayesian linear regression | Correlated coefficients |
+| `frontier` | **General Posterior Approximation** | All 19 public targets locally + 8 sealed holdouts on official verification |
 
 ## Scoring and verification
 
 - **Continuous `open_score`** (`apin_eval/open_ended.py`): Each run earns $-\log_{10}(\min(10^6, \max(e, 2r, 10^{-15})))$ accuracy bits, where $e$ is the worst functional error normalized by its Standard tolerance and $r$ is the reference MCSE ratio. Runs clearing Standard ($e \le 1$) earn an additional $0.5 \max(0, \log_{10}(5.0 / t))$ speed bonus; crashes and timeouts score `-8.0`.
-- **Paired `Bias-ESS`** (`apin_eval/referee_v2.py`): Head-to-head bake-offs use split-reference cross-product risk across 64 hidden functionals and `crates/apin-meter/` C-ABI evaluation metering, kept strictly separated by hardware profile (`cpu-1`, `cpu-N`, `gpu-T4`) and split (`dev`, `val`, `holdout`).
+- **Paired `Bias-ESS`** (`apin_eval/referee_v2.py`): Head-to-head bake-offs use split-reference cross-product risk across 64 hidden functionals and `crates/apin-meter/` C-ABI evaluation metering, kept strictly separated by hardware profile (`cpu-1`, `cpu-N`, `gpu-T4`) and split (`dev`, `val`, `holdout`, `applied`, `posteriordb`, `posteriordb_holdout`).
 - **Verification tiers**: Submissions enter as `claimed`, advance to `community` through paired donor quorum (`apin verify-remote --community-only`), and reach `official` (`verified`) solely via the isolated crown verifier under secret affine transforms and sealed holdouts. Earliest verified submission wins ties; duplicate source files on the same board are rejected (`409 duplicate_source`).
 
-Additional suites (`evidence`, `amortized`, `sbi`, `audit`, `optimum`, `pde`, and experimental joint predictive `apin_eval.pfn_ppd`) use separate contracts documented in [`docs/V3_SPEC.md`](docs/V3_SPEC.md).
+[APIN Challenges](https://apin.numenomics.com/) uses the measured artifacts from the [Evaluation Suite](https://eval.numenomics.com/). Cascade (`posterior`) ranks Open Score. Prism (`sbi`) and Epistemic PFN (`amortized`) rank Energy Score, lower first. Split studies show Paper 18 Debiased Bias-ESS and paired confidence intervals where available. Hardware profiles retain their measured case coverage.
 
 ## License
 

@@ -26,6 +26,8 @@ pub const SYNTHETIC_NAMES: &[&str] = &[
     "friends_hmetad_sdt",
     "friends_gp_lengthscale_funnel",
     "friends_bnn_xor_moons",
+    "friends_breast_cancer_bnn",
+    "friends_digits_bnn",
     "val_rotated_multidriver_funnel_16d",
     "val_twisted_banana_12d",
     "val_logistic_tail_bimodal_8d",

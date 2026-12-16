@@ -150,13 +150,14 @@ def compile_seconds(logp: Callable[[Any], Any], dim: int, jax: Any | None = None
 class LaneTiming:
     jit_s: float
     sampling_s: float
+    warmup_s: float = 0.0
 
     @property
     def total_s(self) -> float:
-        return self.jit_s + self.sampling_s
+        return self.jit_s + self.warmup_s + self.sampling_s
 
     def to_json(self) -> dict[str, float]:
-        return {"jit_s": self.jit_s, "sampling_s": self.sampling_s, "total_s": self.total_s}
+        return {"jit_s": self.jit_s, "warmup_s": self.warmup_s, "sampling_s": self.sampling_s, "total_s": self.total_s}
 
 
 def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) -> Callable[[Any], Any]:

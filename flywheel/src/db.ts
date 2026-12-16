@@ -14,6 +14,8 @@ import type {
 } from "./types.ts";
 import {
   ARENA_RANKING,
+  CHALLENGE_SUITES,
+  SPLIT_STUDIES,
   ARENAS,
   type Arena,
   FAILURE_MODES,
@@ -22,7 +24,6 @@ import {
   isOpenEndedView,
   LIMITS,
   OPEN_ENDED_FAILURE_FLOOR,
-  OPEN_ENDED_STEP_MIN_ABS_DELTA,
   PARENT_RELATIONS,
   SIMPLE_ID_RE,
   type VerificationTier,
@@ -39,6 +40,13 @@ import {
 } from "./utils.ts";
 
 export const ARENA_SET = new Set<string>(ARENAS);
+// Only static registry values enter this predicate. Keep historical submissions
+// in D1 for lineage without surfacing obsolete boards after an in-place upgrade.
+export const SUITE_VIEW_SQL = "(" + ARENAS.map(arena => {
+  const suites = [...CHALLENGE_SUITES[arena], ...(arena === "posterior" ? SPLIT_STUDIES : [])];
+  return `(arena = '${arena}' AND suite IN ('${suites.join("','")}'))`;
+}).join(" OR ") + ")";
+
 export const FAILURE_MODE_SET = new Set<string>(FAILURE_MODES);
 
 export const SUBMISSION_SEARCH_TEXT =
@@ -60,6 +68,7 @@ export function likePattern(term: string): string {
 
 const GEOMETRY_NICHE_SET = new Set<string>(GEOMETRY_NICHES);
 
+// Generated from apin_eval.panels by scripts/export_v3_site_data.py.
 export const FRONTIER_CASE_NICHES: Record<string, ReadonlyArray<string>> = {
   exact_bimodal_2d: ["multimodal"],
   exact_multimodal_4d: ["multimodal"],
@@ -67,12 +76,19 @@ export const FRONTIER_CASE_NICHES: Record<string, ReadonlyArray<string>> = {
   exact_funnel_10d: ["funnel"],
   student_t_mix_10d: ["multimodal", "heavy_tail"],
   ill_cond_gaussian_100d: ["stiff_high_d"],
-  exact_blr_5d: ["stiff_high_d"],
   friends_few_group_j4: ["glmm_non_gaussian"],
   friends_ordinal_j5_k4: ["glmm_non_gaussian"],
   friends_hmetad_sdt: ["glmm_non_gaussian"],
   friends_gp_lengthscale_funnel: ["funnel"],
   friends_bnn_xor_moons: ["glmm_non_gaussian"],
+  friends_breast_cancer_bnn: ["glmm_non_gaussian", "stiff_high_d"],
+  friends_digits_bnn: ["glmm_non_gaussian", "stiff_high_d"],
+  pdb_eight_schools_centered: ["funnel"],
+  pdb_eight_schools_noncentered: ["funnel"],
+  pdb_gp_regr: ["stiff_high_d"],
+  pdb_garch11: ["heavy_tail"],
+  pdb_low_dim_gauss_mix: ["multimodal"],
+  pdb_blr: ["stiff_high_d"],
 };
 
 /** Derive canonical MAP-Elites geometry-niche means from open-ended `metrics.cases` when present. */
@@ -158,27 +174,15 @@ export function rankingFor(arena: string | null): { direction: "asc" | "desc"; m
   return { direction: "desc", metric: "primary_score" };
 }
 
-export function orderSqlFor(arena: string, includeClaimed = false, suite?: string): string {
-  const dir = rankingFor(arena).direction;
-  const openEnded = suite ? isOpenEndedView(arena, suite) : false;
-  if (includeClaimed) {
-    // Verified rows always rank above claimed rows when both are shown.
-    const verifiedFirst = "CASE WHEN state = 'verified' THEN 0 ELSE 1 END ASC";
-    if (openEnded) {
-      return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, -1e18) DESC, created_at ASC, id ASC`;
-    }
-    if (dir === "asc") {
-      return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, 1e18) ASC, COALESCE(wall_s_median, claimed_wall_s, 1e18) ASC, created_at ASC, id ASC`;
-    }
-    return `ORDER BY ${verifiedFirst}, COALESCE(primary_score, claimed_primary_score, -1e18) DESC, COALESCE(s_precision, -1) DESC, COALESCE(s_exploratory, -1) DESC, COALESCE(wall_s_median, claimed_wall_s, 1e18) ASC, created_at ASC, id ASC`;
-  }
-  if (openEnded) {
-    return "ORDER BY COALESCE(primary_score, -1e18) DESC, created_at ASC, id ASC";
-  }
-  if (dir === "asc") {
-    return "ORDER BY COALESCE(primary_score, 1e18) ASC, COALESCE(wall_s_median, 1e18) ASC, created_at ASC, id ASC";
-  }
-  return "ORDER BY COALESCE(primary_score, -1e18) DESC, COALESCE(s_precision, -1) DESC, COALESCE(s_exploratory, -1) DESC, COALESCE(wall_s_median, 1e18) ASC, created_at ASC, id ASC";
+export function orderSqlFor(arena: string, includeClaimed = false): string {
+  const asc = rankingFor(arena).direction === "asc";
+  const verified = includeClaimed ? "CASE WHEN state = 'verified' THEN 0 ELSE 1 END ASC, " : "";
+  const score = includeClaimed ? "primary_score, claimed_primary_score" : "primary_score";
+  const wall = includeClaimed ? "wall_s_median, claimed_wall_s" : "wall_s_median";
+  const order = asc
+    ? `COALESCE(${score}, 1e18) ASC, COALESCE(${wall}, 1e18) ASC`
+    : `COALESCE(${score}, -1e18) DESC`;
+  return `ORDER BY ${verified}${order}, created_at ASC, id ASC`;
 }
 
 export function deserializeSubmission(row: SubmissionRow, rank?: number): SubmissionRecord {
@@ -254,10 +258,6 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     evals_median: toFiniteNumber(row.evals_median),
     t_train_s: toFiniteNumber(row.t_train_s),
     t_infer_s: toFiniteNumber(row.t_infer_s),
-    tpr_seen: toFiniteNumber(row.tpr_seen),
-    tpr_held_out: toFiniteNumber(row.tpr_held_out),
-    fpr_ucb_95: toFiniteNumber(row.fpr_ucb_95),
-    cert_violations: toFiniteInt(row.cert_violations),
     metrics,
     eval_digest: row.eval_digest ?? null,
     incumbent_id: row.incumbent_id ?? null,
@@ -431,10 +431,6 @@ export interface VerifiedScoreFields {
   evals_median: number | null;
   t_train_s: number | null;
   t_infer_s: number | null;
-  tpr_seen: number | null;
-  tpr_held_out: number | null;
-  fpr_ucb_95: number | null;
-  cert_violations: number | null;
   metrics_json: string | null;
   metrics_provided: boolean;
   eval_digest: string | null;
@@ -790,17 +786,15 @@ export function validateVerifiedPairedFields(
 
 /**
  * Validates verifier-owned score fields strictly against the arena's mathematical invariants.
- * When `requirePassing` is true, primary_score (and s_standard on runged arenas) is required.
+ * When `requirePassing` is true, primary_score is required.
  */
 export function validateVerifiedScores(
   arena: Arena,
   args: Args,
   requirePassing: boolean,
-  suite?: string,
   allowPairedWithoutPrimary = false
 ): { ok: true; fields: VerifiedScoreFields } | { ok: false; outcome: Outcome } {
-  const rank = ARENA_RANKING[arena];
-  const openEnded = Boolean(suite && isOpenEndedView(arena, suite));
+  const openEnded = arena === "posterior";
   const mustHavePrimary = requirePassing && !allowPairedWithoutPrimary;
 
   const sExp = optUnit(args, "s_exploratory");
@@ -822,15 +816,6 @@ export function validateVerifiedScores(
   if (!tTrain.ok) return tTrain;
   const tInfer = optNonNeg(args, "t_infer_s");
   if (!tInfer.ok) return tInfer;
-  const tprSeen = optUnit(args, "tpr_seen");
-  if (!tprSeen.ok) return tprSeen;
-  const tprHeld = optUnit(args, "tpr_held_out");
-  if (!tprHeld.ok) return tprHeld;
-  const fprUcb = optUnit(args, "fpr_ucb_95");
-  if (!fprUcb.ok) return fprUcb;
-  const certViol = optNonNegInt(args, "cert_violations", 0);
-  if (!certViol.ok) return certViol;
-
   const metricsCheck = validateMetricsJson(args, "metrics", "metrics_json");
   if (!metricsCheck.ok) return metricsCheck;
 
@@ -851,7 +836,7 @@ export function validateVerifiedScores(
     return { ok: false, outcome: out(400, { error: "invalid_primary_score" }) };
   }
 
-  let primaryScore = rawPrimary;
+  const primaryScore = rawPrimary;
 
   // Enforce arena-specific mathematical invariants (zero loopholes!)
   if (openEnded) {
@@ -873,51 +858,6 @@ export function validateVerifiedScores(
           min: OPEN_ENDED_FAILURE_FLOOR,
         }),
       };
-    }
-  } else if (rank.usesRungs) {
-    if (mustHavePrimary && sStd.value === null) {
-      return {
-        ok: false,
-        outcome: out(400, {
-          error: "invalid_primary_score",
-          detail: `s_standard in [0, 1] is required for verified ${arena} submissions`,
-        }),
-      };
-    }
-    if (primaryScore === null && sStd.value !== null) {
-      primaryScore = sStd.value;
-    }
-    if (primaryScore !== null) {
-      if (primaryScore < 0 || primaryScore > 1) {
-        return { ok: false, outcome: out(400, { error: "invalid_score_range", field: "primary_score", range: [0, 1] }) };
-      }
-      if (sStd.value !== null && Math.abs(primaryScore - sStd.value) > 1e-12) {
-        return {
-          ok: false,
-          outcome: out(400, {
-            error: "invalid_primary_score",
-            detail: `primary_score (${primaryScore}) must equal s_standard (${sStd.value}) for arena=${arena}`,
-          }),
-        };
-      }
-    }
-    if (arena === "optimum" && certViol.value !== null && certViol.value > 0) {
-      if ((primaryScore !== null && primaryScore > 0) || (sStd.value !== null && sStd.value > 0)) {
-        return {
-          ok: false,
-          outcome: out(400, {
-            error: "unsound_certificate_score",
-            detail: "optimum submissions with cert_violations > 0 must score 0.0 (zero tolerance)",
-          }),
-        };
-      }
-    }
-  } else if (arena === "audit") {
-    if (mustHavePrimary && primaryScore === null) {
-      return { ok: false, outcome: out(400, { error: "missing_primary_score", detail: "primary_score (overall TPR) is required" }) };
-    }
-    if (primaryScore !== null && (primaryScore < 0 || primaryScore > 1)) {
-      return { ok: false, outcome: out(400, { error: "invalid_score_range", field: "primary_score", range: [0, 1] }) };
     }
   } else if (arena === "amortized" || arena === "sbi") {
     if (mustHavePrimary && primaryScore === null) {
@@ -941,10 +881,6 @@ export function validateVerifiedScores(
       evals_median: evalsMed.value,
       t_train_s: tTrain.value,
       t_infer_s: tInfer.value,
-      tpr_seen: tprSeen.value,
-      tpr_held_out: tprHeld.value,
-      fpr_ucb_95: fprUcb.value,
-      cert_violations: certViol.value,
       metrics_json: metricsCheck.value,
       metrics_provided: metricsCheck.provided,
       eval_digest: evalDigest,
@@ -997,8 +933,7 @@ export function validateGpuT4Verification(
 
 /**
  * Recomputes `frontier_step` for one `(arena, hardware_profile, suite)` view.
- * Only verified `contender` submissions with a finite `primary_score` (and on `optimum`,
- * `cert_violations = 0` or null) can set a frontier step.
+ * Only official contenders can set a frontier step. Rung diagnostics do not affect rank.
  */
 export async function recomputeViewFrontier(
   db: D1DatabaseLike,
@@ -1007,13 +942,10 @@ export async function recomputeViewFrontier(
   suite: string
 ): Promise<void> {
   const rank = ARENA_RANKING[arena];
-  const openEnded = isOpenEndedView(arena, suite);
-  const unitScore = openEnded ? false : rank.unitScore;
-  const stepMinAbsDelta = openEnded ? OPEN_ENDED_STEP_MIN_ABS_DELTA : rank.stepMinAbsDelta;
+  if (!rank) return;
   const res = await db
     .prepare(
-      `SELECT id, state, verification_tier, role, primary_score, paired_log_ratio_ci_lo, paired_log_ratio_median,
-              s_exploratory, s_precision, wall_s_median, cert_violations, frontier_step, created_at
+      `SELECT id, state, verification_tier, role, primary_score, wall_s_median, frontier_step, created_at
        FROM submissions
        WHERE arena = ? AND hardware_profile = ? AND suite = ?
        ORDER BY created_at ASC, id ASC`
@@ -1025,12 +957,7 @@ export async function recomputeViewFrontier(
       verification_tier: string;
       role: string;
       primary_score: number | null;
-      paired_log_ratio_ci_lo: number | null;
-      paired_log_ratio_median: number | null;
-      s_exploratory: number | null;
-      s_precision: number | null;
       wall_s_median: number | null;
-      cert_violations: number | null;
       frontier_step: number;
       created_at: string;
     }>();
@@ -1040,47 +967,18 @@ export async function recomputeViewFrontier(
   // Initialize the frontier bar from the strongest officially verified baseline in this view so a contender
   // that loses to an existing baseline never earns a frontier step.
   let bar: number | null = null;
-  let satWall: number | null = null;
   for (const r of rows) {
-    const validBaseline =
-      r.state === "verified" &&
-      r.verification_tier === "official" &&
-      r.role === "baseline" &&
-      r.primary_score !== null &&
-      Number.isFinite(Number(r.primary_score)) &&
-      (arena !== "optimum" || r.cert_violations === null || Number(r.cert_violations) === 0);
-    if (!validBaseline) continue;
+    if (r.state !== "verified" || r.verification_tier !== "official" || r.role !== "baseline" ||
+        r.primary_score === null || !Number.isFinite(Number(r.primary_score))) continue;
     const score = Number(r.primary_score);
-    const wall = r.wall_s_median !== null && Number.isFinite(Number(r.wall_s_median)) && Number(r.wall_s_median) > 0
-      ? Number(r.wall_s_median)
-      : null;
-    if (rank.direction === "desc") {
-      if (bar === null || score > bar) {
-        bar = score;
-        satWall = unitScore && score >= 1 - 1e-12 ? wall : null;
-      } else if (unitScore && score >= 1 - 1e-12 && wall !== null && (satWall === null || wall < satWall)) {
-        satWall = wall;
-      }
-    } else if (bar === null || score < bar) {
-      bar = score;
-    }
+    if (bar === null || (rank.direction === "desc" ? score > bar : score < bar)) bar = score;
   }
 
   const compareBatchBest = (a: (typeof rows)[number], b: (typeof rows)[number]): number => {
-    const sa = a.primary_score !== null ? Number(a.primary_score) : Number(a.paired_log_ratio_median ?? 0);
-    const sb = b.primary_score !== null ? Number(b.primary_score) : Number(b.paired_log_ratio_median ?? 0);
+    const sa = Number(a.primary_score);
+    const sb = Number(b.primary_score);
     if (Math.abs(sa - sb) > 1e-12) return rank.direction === "desc" ? sb - sa : sa - sb;
-    if (openEnded) {
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    }
-    if (rank.direction === "desc") {
-      const pa = a.s_precision !== null && Number.isFinite(Number(a.s_precision)) ? Number(a.s_precision) : -1;
-      const pb = b.s_precision !== null && Number.isFinite(Number(b.s_precision)) ? Number(b.s_precision) : -1;
-      if (Math.abs(pa - pb) > 1e-12) return pb - pa;
-      const ea = a.s_exploratory !== null && Number.isFinite(Number(a.s_exploratory)) ? Number(a.s_exploratory) : -1;
-      const eb = b.s_exploratory !== null && Number.isFinite(Number(b.s_exploratory)) ? Number(b.s_exploratory) : -1;
-      if (Math.abs(ea - eb) > 1e-12) return eb - ea;
-    }
+    if (rank.direction === "desc") return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     const wa = a.wall_s_median !== null && Number.isFinite(Number(a.wall_s_median)) && Number(a.wall_s_median) > 0
       ? Number(a.wall_s_median)
       : Number.POSITIVE_INFINITY;
@@ -1109,36 +1007,14 @@ export async function recomputeViewFrontier(
         r.state === "verified" &&
         r.verification_tier === "official" &&
         r.role === "contender" &&
-        ((r.primary_score !== null && Number.isFinite(Number(r.primary_score))) ||
-          (r.paired_log_ratio_ci_lo !== null && Number.isFinite(Number(r.paired_log_ratio_ci_lo)) && Number(r.paired_log_ratio_ci_lo) > 0)) &&
-        (arena !== "optimum" || r.cert_violations === null || Number(r.cert_violations) === 0)
+        r.primary_score !== null && Number.isFinite(Number(r.primary_score))
     );
     if (!eligible.length) continue;
 
-    // Filter to contenders that actually qualify against the current (bar, satWall) BEFORE choosing
-    // the batch winner, so a higher-precision non-qualifying run never suppresses a qualifying speedup.
     const qualifies = (r: (typeof rows)[number]): boolean => {
-      if (r.primary_score === null) {
-        return r.paired_log_ratio_ci_lo !== null && Number(r.paired_log_ratio_ci_lo) > 0;
-      }
       const score = Number(r.primary_score);
-      const wall = r.wall_s_median !== null && Number.isFinite(Number(r.wall_s_median)) && Number(r.wall_s_median) > 0
-        ? Number(r.wall_s_median)
-        : null;
       if (rank.direction === "desc") {
-        if (bar === null) return openEnded ? score > OPEN_ENDED_FAILURE_FLOOR : score > 0;
-        if (score >= bar + stepMinAbsDelta - 1e-12) return true;
-        if (unitScore && bar < 1 - 1e-12 && score >= 1 - 1e-12) return true;
-        if (
-          unitScore &&
-          bar >= 1 - 1e-12 &&
-          score >= 1 - 1e-12 &&
-          wall !== null &&
-          (satWall === null || wall <= satWall * 0.80 + 1e-12)
-        ) {
-          return true;
-        }
-        return false;
+        return bar === null ? score > OPEN_ENDED_FAILURE_FLOOR : score >= bar + rank.stepMinAbsDelta - 1e-12;
       }
       return bar === null || (score <= bar * (1 - rank.stepMinRelImprovement) + 1e-12 && score < bar);
     };
@@ -1149,22 +1025,7 @@ export async function recomputeViewFrontier(
     qualifying.sort(compareBatchBest);
     const best = qualifying[0];
     nextStepById.set(best.id, 1);
-    if (best.primary_score !== null) {
-      const score = Number(best.primary_score);
-      const wall = best.wall_s_median !== null && Number.isFinite(Number(best.wall_s_median)) && Number(best.wall_s_median) > 0
-        ? Number(best.wall_s_median)
-        : null;
-      if (rank.direction === "desc") {
-        if (bar === null || score > bar) {
-          bar = score;
-          satWall = unitScore && score >= 1 - 1e-12 ? wall : null;
-        } else if (unitScore && bar >= 1 - 1e-12 && score >= 1 - 1e-12 && wall !== null) {
-          satWall = wall;
-        }
-      } else {
-        bar = score;
-      }
-    }
+    if (best.primary_score !== null) bar = Number(best.primary_score);
   }
 
   const stmts: D1PreparedStatement[] = [];

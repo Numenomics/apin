@@ -5,10 +5,10 @@ Checks:
   1. No forbidden local/cache files tracked by Git (.wrangler/, .apin/, flywheel/seed.sql, etc.).
   2. Byte-for-byte parity across join.txt, the public asset and the Worker response.
   3. 1:1 parity across models/manifest.json, models/*.stan, shipped models/data/*.json (including SHA-256),
-     and models/reference/*.json (+ halves/).
+     models/reference/*.json (+ halves/) and shipped posteriordb chain archives.
   4. Release constant agreement across flywheel/src/config.ts (V3_RELEASE_ID),
      scripts/export_v3_site_data.py, and flywheel/public/data/v3_baseline.json.
-  5. Clean SQLite replay of flywheel/schema.sql + flywheel/seed_v3.py from scratch.
+  5. SQLite replay of flywheel/schema.sql and flywheel/seed_v3.py over clean and outdated snapshots.
 
 Usage:
     uv run python scripts/check_repo_integrity.py
@@ -22,6 +22,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -117,6 +118,18 @@ def check_model_manifest() -> list[str]:
         for ref_file in sorted(ref_dir.glob("*.json")):
             if ref_file.stem not in expected_ref_models:
                 problems.append(f"orphaned reference posterior not in manifest: models/reference/{ref_file.name}")
+    from apin_eval.posteriordb_targets import PDB_CASE_IDS, load_pool
+
+    expected = {"pdb_" + e["model"] for e in entries
+                if e["data_shipped"] and e["reference"]["source"] == "posteriordb"}
+    if set(PDB_CASE_IDS) != expected or len(expected) != 8:
+        problems.append("posteriordb cases differ from the eight shipped manifest entries")
+    for cid in PDB_CASE_IDS:
+        try:
+            names = json.loads((ref_dir / f"{cid[4:]}.json").read_text())["names"]
+            load_pool(ref_dir / "posteriordb" / f"{cid}.npz", names)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+            problems.append(f"invalid posteriordb reference for {cid}: {exc}")
     halves_dir = ref_dir / "halves"
     if halves_dir.is_dir():
         for halves_file in sorted(halves_dir.glob("*.json")):
@@ -143,18 +156,26 @@ def check_v3_release_parity() -> list[str]:
     cfg_src = cfg_path.read_text(encoding="utf-8")
     if f'V3_RELEASE_ID = "{release_id}"' not in cfg_src:
         problems.append(f'flywheel/src/config.ts V3_RELEASE_ID does not match v3_baseline.json ("{release_id}")')
-    for arena in ("posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"):
-        if f'"{arena}"' not in cfg_src:
-            problems.append(f'flywheel/src/config.ts missing arena "{arena}"')
+    arenas = ["posterior", "sbi", "amortized"]
+    if baseline.get("arenas") != arenas or {r["arena"] for r in baseline["runs"]} != set(arenas):
+        problems.append("snapshot must cover exactly the three Evaluation Suite pillars")
+    if f"export const ARENAS = {json.dumps(arenas)} as const" not in cfg_src:
+        problems.append("Worker arena registry drift")
+    from apin_eval.panels import FRONTIER_BOARD_SPECS, FRONTIER_CASE_NICHES, FRONTIER_SEALED_HOLDOUT_CASE_IDS
+    from apin_eval.friends_targets import FRIENDS_CASE_IDS
+    from apin_eval.frontier_stan import FRONTIER_DEV_CASE_IDS, FRONTIER_VAL_CASE_IDS, FRONTIER_HOLDOUT_CASE_IDS
+    from apin_eval.posteriordb_targets import PDB_SPLITS
 
+    public = set(FRONTIER_DEV_CASE_IDS + FRIENDS_CASE_IDS + PDB_SPLITS["posteriordb"])
+    boards = [(b.suite, b.case_ids[0]) for b in FRONTIER_BOARD_SPECS.values() if not b.is_generalist]
+    if len(boards) != 19 or {cid for _, cid in boards} != public or set(FRONTIER_CASE_NICHES) != public:
+        problems.append("public challenge targets differ from the Evaluation Suite")
+    if FRONTIER_SEALED_HOLDOUT_CASE_IDS != FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS + PDB_SPLITS["posteriordb_holdout"]:
+        problems.append("sealed challenge targets differ from the Evaluation Suite")
     # Verify every embedded report path exists on disk.
     for rel in baseline.get("reports") or []:
         if not isinstance(rel, str) or not (ROOT / rel).is_file():
             problems.append(f"missing report referenced in v3_baseline.json: {rel!r}")
-    sciml_report = (baseline.get("sciml_diagnostics") or {}).get("report")
-    if sciml_report is not None and (not isinstance(sciml_report, str) or not (ROOT / sciml_report).is_file()):
-        problems.append(f"missing sciml_diagnostics.report referenced in v3_baseline.json: {sciml_report!r}")
-
     # Verify export_v3_site_data.py RELEASE_ID parity and deterministic byte-for-byte regeneration.
     spec = importlib.util.spec_from_file_location("_export_v3_site_data", export_path)
     assert spec and spec.loader
@@ -165,10 +186,25 @@ def check_v3_release_parity() -> list[str]:
             f'scripts/export_v3_site_data.py RELEASE_ID ("{exp_mod.RELEASE_ID}") '
             f'does not match v3_baseline.json ("{release_id}")'
         )
+    for path, rendered in exp_mod.registry_projections():
+        if path.read_text() != rendered:
+            problems.append(f"challenge registry drift in {path.name}")
+    for source, public_name in exp_mod.METHOD_SOURCE_FILES.values():
+        public_file = exp_mod.PUBLIC_SOURCES_DIR / public_name
+        if not public_file.is_file() or public_file.read_bytes() != (ROOT / source).read_bytes():
+            problems.append(f"stale source template {public_name}")
     regen_payload = exp_mod.build_v3_baseline_payload()
-    regen_text = json.dumps(regen_payload, indent=2) + "\n"
-    if len(regen_text.encode("utf-8")) >= exp_mod.MAX_BASELINE_BYTES:
-        regen_text = json.dumps(regen_payload, separators=(",", ":")) + "\n"
+    regen_text = json.dumps(regen_payload, separators=(",", ":"), allow_nan=False) + "\n"
+    if len(regen_text.encode()) >= exp_mod.MAX_BASELINE_BYTES:
+        problems.append("baseline snapshot exceeds its size limit")
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        full = exp_mod.build_v3_baseline_payload(keep_full_metrics=True)
+        exp_mod._write_per_board_artifacts(Path(tmp) / baseline_path.name, full["runs"])
+        def files(directory):
+            return {p.name: p.read_bytes() for p in (directory / "boards").glob("*.json")}
+        if files(Path(tmp)) != files(baseline_path.parent):
+            problems.append("stale or missing board details")
     if regen_text.encode("utf-8") != on_disk_bytes:
         problems.append(
             "drift: regenerating flywheel/public/data/v3_baseline.json via "
@@ -219,11 +255,46 @@ def check_d1_schema_replay() -> list[str]:
         payload = json.loads(baseline_path.read_text(encoding="utf-8"))
         sql = mod.generate_seed_sql(payload)
         conn.executescript(sql)
+        # Reproduce the older schema, which accepted the now retired arenas.
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        keep = payload["runs"][0]
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(submissions)")]
+        clone = dict(zip(columns, conn.execute("SELECT * FROM submissions WHERE id=?", (keep["id"],)).fetchone()))
+
+        def add_row(row_id, arena, suite):
+            clone.update(id=row_id, arena=arena, suite=suite, created_at="2099-01-01")
+            conn.execute(f"INSERT INTO submissions VALUES ({','.join('?' for _ in columns)})", tuple(clone.values()))
+
+        add_row("contributor", "posterior", "frontier")
+        conn.execute("INSERT INTO submission_parents(child,parent) VALUES ('contributor',?)", (keep["id"],))
+        original_edges = set(conn.execute("SELECT * FROM submission_parents"))
+        for stale_id, arena, suite in (
+            ("snap:evidence:cpu-1:core:old", "evidence", "core"),
+            ("snap:posterior:cpu-1:frontier_blr_5d:old", "posterior", "frontier_blr_5d"),
+            ("snap:obsolete", keep["arena"], keep["suite"]),
+            ("old-contributor", "audit", "core"),
+        ):
+            add_row(stale_id, arena, suite)
+            conn.execute("INSERT INTO submission_parents(child,parent) VALUES (?,?)", (stale_id, keep["id"]))
+            conn.execute("INSERT INTO submission_parents(child,parent) VALUES (?,?)", ("contributor", stale_id))
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
         conn.executescript(sql)
-        n_subs = conn.execute("SELECT COUNT(*) FROM submissions").fetchone()[0]
-        n_stat = conn.execute("SELECT COALESCE(SUM(total_submissions), 0) FROM view_stats").fetchone()[0]
-        if n_subs != len(payload["runs"]) or n_stat != n_subs:
-            problems.append(f"D1 seed count mismatch: submissions={n_subs}, view_stats={n_stat}, expected={len(payload['runs'])}")
+        conn.executescript(sql)
+        if set(conn.execute("SELECT * FROM submission_parents")) != original_edges:
+            problems.append("D1 seed did not preserve exactly the live lineage")
+        if {row[0] for row in conn.execute("SELECT id FROM submissions")} != {"contributor", *(r["id"] for r in payload["runs"])}:
+            problems.append("D1 seed did not preserve exactly the current snapshot and live contributor")
+        actual = set(conn.execute("SELECT * FROM view_stats"))
+        expected = set(conn.execute("""
+            SELECT arena, hardware_profile, suite, COUNT(*), SUM(state='verified'),
+                   SUM(state IN ('claimed','needs-verification')), SUM(frontier_step=1), MAX(created_at)
+            FROM submissions GROUP BY arena, hardware_profile, suite
+        """))
+        if actual != expected:
+            problems.append("D1 view_stats differs from grouped submissions after pruning")
+        counter = conn.execute("SELECT value FROM flywheel_counters WHERE name='submissions'").fetchone()
+        if counter != (len(payload["runs"]) + 1,):
+            problems.append("D1 submissions counter drifted during pruning")
     except sqlite3.Error as exc:
         problems.append(f"D1 schema replay failed: {exc}")
     finally:

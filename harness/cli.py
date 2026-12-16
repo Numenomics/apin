@@ -165,7 +165,8 @@ def _validate_codex(index_path: Path) -> int:
         "invariance_obligations", "cost", "incompatible_with", "source",
         "reuse_policy", "evidence", "test_ids",
     }
-    valid_arenas = _v3_ops.V3_ARENAS
+    # Codex also indexes standalone algorithm libraries outside the public challenges.
+    valid_arenas = _v3_ops.V3_ARENAS | {"evidence", "audit", "optimum", "pde"}
     cards = data.get("cards") or []
     func_cache: dict[Path, set[str]] = {}
     tests_dir = (repo_root / "tests").resolve()
@@ -569,7 +570,7 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     bn = sub.add_parser("bench", help="score a sampler file locally on a public Frontier board (continuous open_score)")
     bn.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
-    bn.add_argument("--board", default="frontier", choices=boards, help="Frontier board (default: frontier, all 12 public targets)")
+    bn.add_argument("--board", default="frontier", choices=boards, help="Frontier board (default: frontier, all 19 public targets)")
     bn.add_argument("--reps", type=int, default=3, help="independent replicates per case (default: 3)")
     bn.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
     bn.add_argument("--json", action="store_true", dest="json_output")

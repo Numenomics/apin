@@ -1,8 +1,8 @@
 """NumPyro NUTS peer on a Frontier Stan bundle, behind the mandatory JAX parity gate.
 
 The JAX density (`_jax_lane.jax_bundle_logp`) must match the BridgeStan model of the same bundle
-on 32 points (`1e-9` lp, `1e-7` grad) before NumPyro runs. Timing is split into `jit_s` and
-`sampling_s`.
+on 32 points (`1e-9` lp, `1e-7` grad) before NumPyro runs. Timing separates density JIT, adaptation and sampling.
+Sampler-internal compilation is included in the phase where it occurs.
 """
 
 from __future__ import annotations
@@ -40,6 +40,10 @@ class JaxPeerRun:
     timing: LaneTiming
     protocol: BaselineProtocolMetadata
     divergences: int | None = None
+    warmup_seconds: float | None = None
+    sampling_seconds: float | None = None
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
 
 
 def run_numpyro_nuts(
@@ -94,13 +98,13 @@ def run_numpyro_nuts(
         mcmc.warmup(k_warm, init_params=init, collect_warmup=True, extra_fields=("num_steps",))
         warm_fields = mcmc.get_extra_fields() or {}
         warm_evals = int(np.sum(np.asarray(warm_fields.get("num_steps", 0))))
+        t_sample = time.perf_counter()  # host conversion of num_steps synchronized warmup
         mcmc.run(k_samp, extra_fields=("num_steps", "diverging"))
         samp_fields = mcmc.get_extra_fields() or {}
         samp_evals = int(np.sum(np.asarray(samp_fields.get("num_steps", 0))))
         divergences = int(np.sum(np.asarray(samp_fields.get("diverging", 0)) > 0))
         x = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64).reshape(n_chains, -1, dim)
-        sampling_s = time.perf_counter() - t0
-        timing = LaneTiming(jit_s, sampling_s)
+        timing = LaneTiming(jit_s, time.perf_counter() - t_sample, t_sample - t0)
         sub = RunSubmission(
             case_id,
             method_id,
@@ -111,7 +115,9 @@ def run_numpyro_nuts(
             oracle_counts={"log_density_gradient": warm_evals + samp_evals + n_chains},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=divergences)
+        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=divergences,
+                          warmup_seconds=timing.warmup_s, sampling_seconds=timing.sampling_s,
+                          warmup_evals=warm_evals + n_chains, sampling_evals=samp_evals)
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"

@@ -41,10 +41,9 @@ def test_v3_baseline_json_schema_and_numeric_sanity() -> None:
     arenas = {r["arena"] for r in runs}
     profiles = {r["hardware_profile"] for r in runs}
     methods = {r["method"] for r in runs}
-    assert set(data["arenas"]) == {"posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"}
-    assert {"posterior", "evidence", "amortized", "audit", "optimum", "pde"}.issubset(arenas)
+    assert set(data["arenas"]) == arenas == {"posterior", "sbi", "amortized"}
     assert profiles == {"cpu-1", "cpu-N", "gpu-T4"}
-    assert {"bayessort", "pathfinder_warp", "nonlinear_annealing", "stanli_nuts_cold", "bayes_afl_auditor"} <= methods
+    assert {"numenomics_cascade_v052", "nutpie", "prism", "PriorLabsTabPFNV2", "NumenomicsPFN"} <= methods
 
     seen_ids: set[str] = set()
     for r in runs:
@@ -102,14 +101,14 @@ def test_cli_v3_arenas_and_slice0_help(capsys: pytest.CaptureFixture[str]) -> No
 def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     valid_payload = {
         "id": "v3:cli:test1",
-        "arena": "evidence",
-        "output_contract": "evidence",
+        "arena": "posterior",
+        "output_contract": "distribution",
         "access_contract": "blackbox",
         "workload": "single",
         "hardware_profile": "cpu-1",
-        "suite": "core",
-        "method": "defensive_is_bridge",
-        "method_summary": "Defensive mixture importance sampling with bridge estimator for log Z.",
+        "suite": "frontier",
+        "method": "defensive_is",
+        "method_summary": "Defensive mixture importance sampling for multimodal posteriors.",
         "s_exploratory": 1.0,
         "s_standard": 0.933,
         "s_precision": 0.767,
@@ -138,7 +137,7 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
     rc_override = cli.main([
         "v3", "publish",
         "--file", str(no_sum_file),
-        "--summary", "Defensive Student-t bridge estimator for normalized log Z.",
+        "--summary", "Defensive Student-t proposal for multimodal posteriors.",
         "--delta", "Adds Student-t tails to prevent infinite importance weights.",
         "--parent", "v3:cli:test0",
         "--dry-run",
@@ -159,7 +158,7 @@ def test_cli_v3_publish_validation_and_mocked_http(tmp_path: Path, capsys: pytes
 
     incompat_file = tmp_path / "incompat.json"
     incompat_file.write_text(
-        json.dumps({**valid_payload, "arena": "evidence", "output_contract": "distribution", "workload": "single"}),
+        json.dumps({**valid_payload, "arena": "sbi", "output_contract": "distribution", "workload": "single"}),
         encoding="utf-8",
     )
     rc_incompat = cli.main(["v3", "publish", "--file", str(incompat_file), "--dry-run"])

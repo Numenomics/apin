@@ -115,4 +115,4 @@ def test_frontier_public_and_sealed_registry_entries() -> None:
     for cid in FRONTIER_SEALED_HOLDOUT_CASE_IDS:
         entry = reg.get(cid)
         assert entry.bench == "held-out" and entry.split in {"val", "holdout"}
-        assert entry.reference_grade == "A"
+        assert entry.reference_grade == ("B" if cid.startswith("pdb_") else "A")

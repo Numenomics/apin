@@ -1,11 +1,10 @@
 "use strict";
 
 function EvalCharts({ esc, label, fmt }) {
-  const { certified, engineName, measure, standing, sbiStatus } = EvalResults;
+  const { engineName, measure, standing, outcome } = EvalResults;
   const ink = "var(--ink)",
     green = "var(--green)",
-    sub = "var(--sub)",
-    rust = "var(--rust)";
+    sub = "var(--sub)";
   const line = (x, y, x2, y2, color = "var(--fine)", width = 1) =>
     `<line x1="${x}" y1="${y}" x2="${x2}" y2="${y2}" stroke="${color}" stroke-width="${width}"/>`;
   const text = (x, y, value, anchor = "start", color = sub) =>
@@ -20,89 +19,10 @@ function EvalCharts({ esc, label, fmt }) {
     return w;
   }
 
-  function strip(svg, rows, ids, key) {
-    const ranked = standing(rows, ids, key);
-    const step = 20,
-      height = step * ids.length + 21,
-      w = size(svg, height);
-    const gutter = 126,
-      left = 204,
-      right = w - 198,
-      top = 18;
-    const values = ranked
-      .flatMap((a) => a.cells.filter(certified).map((m) => measure(m, key)))
-      .filter((v) => v > 0);
-    const start = Math.floor(Math.log10(Math.min(1, ...values)));
-    const end = Math.ceil(Math.log10(Math.max(10, ...values)));
-    const x = (v) => left + ((Math.log10(v) - start) / (end - start)) * (right - left);
-    const cols = [w - 127, w - 47, w - 8];
-    const numbers = (y, entries, color) => entries.map((v, i) => text(cols[i], y, v, "end", color)).join("");
-    let out =
-      `<rect x="${gutter}" y="${top}" width="59" height="${height - top}" fill="var(--wash)"/>` +
-      text(4, 13, "Engine") +
-      text(gutter + 26, 13, "† / ‡", "middle", rust) +
-      numbers(13, ["Median", "≥iid@250", "Fail"]);
-    for (let d = start; d <= end; d++) {
-      const px = x(10 ** d);
-      out += line(px, top, px, height, "var(--rule)") + text(px, 13, 10 ** d, "middle");
-      if (d < end)
-        for (let j = 2; j < 10; j++) {
-          const mx = x(j * 10 ** d);
-          out += line(mx, top, mx, height, "var(--fine)", 0.65);
-        }
-    }
-    ranked.forEach((a, i) => {
-      const y = top + (i + 0.5) * step,
-        color = a.id === "numenomics" ? green : ink;
-      const missing = a.cells.every((m) => measure(m, key) == null);
-      const name = engineName(a.id);
-      const q = (v) => fmt(v, key);
-      out += `<g class="plot-row"><title>${esc(name)} · ${missing ? "No count" : "IQR " + q(a.q1) + " to " + q(a.q3)} · ${a.abstain} abstentions</title>`;
-      if (a.id === "numenomics")
-        out += `<rect x="0" y="${y - 10}" width="${w}" height="20" fill="var(--best)" opacity=".55"/>`;
-      out +=
-        text(4, y + 4, name, "start", color) +
-        numbers(y + 4, [missing ? "–" : q(a.median), a.pass250 + "/" + rows.length, a.fail], color) +
-        line(left, y, right, y);
-      const edge = (v) => (!Number.isFinite(v) ? right + 12 : v <= 0 ? left - 13 : x(v));
-      if (missing) out += text(left + 6, y + 4, "No evaluation count");
-      else {
-        // Zero and infinity have no position on the log scale. Mark those
-        // endpoints outside the frame and stop the whisker at the axis break.
-        const lo = edge(a.q1),
-          hi = edge(a.q3);
-        if (hi >= left && lo <= right)
-          out += line(Math.max(left, lo), y, Math.min(right, hi), y, "var(--line)", 3);
-        out += line(lo, y - 3, lo, y + 3, sub) + line(hi, y - 3, hi, y + 3, sub);
-      }
-      let failed = 0;
-      a.cells.forEach((m, j) => {
-        const value = measure(m, key),
-          pass = certified(m),
-          abstain = m?.reliability === "abstain";
-        const title =
-          label(rows[j]) +
-          " · " +
-          (pass ? (missing ? "No count" : q(value)) : abstain ? "Abstained" : "Failed");
-        out += "<g><title>" + esc(title) + "</title>";
-        if (!pass) {
-          const px = gutter + 5 + failed++ * Math.min(4.5, 49 / Math.max(1, a.fail + a.abstain - 1));
-          out += abstain
-            ? `<circle cx="${px}" cy="${y}" r="2" fill="none" stroke="${rust}"/>`
-            : line(px, y - 3.5, px, y + 3.5, rust, 1.4);
-        } else if (value > 0) out += line(x(value), y - 4.5, x(value), y + 4.5, color, 1.35);
-        out += "</g>";
-      });
-      if (!missing) out += mark(edge(a.median), y, 5, green);
-      out += "</g>";
-    });
-    svg.innerHTML = out;
-  }
-
   function scatter(svg, row, selected) {
     const points = Object.entries(row.methods)
-      .filter(([, m]) => Number.isFinite(m.predictive?.elpd) && Number.isFinite(m.predictive?.ece))
-      .map(([id, m]) => ({ id, m, ...m.predictive }))
+      .filter(([, m]) => outcome(m, "elpd") === "ok" && outcome(m, "ece") === "ok")
+      .map(([id, m]) => ({ id, elpd: measure(m, "elpd"), ece: measure(m, "ece") }))
       .sort((a, b) => a.ece - b.ece);
     const h = 202,
       w = size(svg, h),
@@ -137,27 +57,26 @@ function EvalCharts({ esc, label, fmt }) {
       const px = x(p.elpd),
         py = y(p.ece),
         ly = top + ((i + 0.5) * (bottom - top)) / points.length;
-      const color = p.id === selected ? ink : certified(p.m) ? green : rust;
+      const color = p.id === selected ? ink : green;
       out += `<g class="point ${p.id === selected ? "pinned" : ""}"><title>${esc(engineName(p.id))} · ELPD ${p.elpd.toFixed(4)} · ECE ${p.ece.toFixed(4)}</title>
         <path d="M${px} ${py}H${right}L${right + 20} ${ly}" stroke="${color}" fill="none" opacity=".48" />
-        ${text(right + 25, ly + 4, engineName(p.id) + (certified(p.m) ? "" : " †"), "start", color)}
+        ${text(right + 25, ly + 4, engineName(p.id), "start", color)}
         ${p.id === "numenomics" ? mark(px, py, 6, color) : `<circle cx="${px}" cy="${py}" r="${p.id === selected ? 5 : 3.7}" fill="${color}" stroke="var(--paper)"/>`}</g>`;
     });
     svg.innerHTML = out;
   }
 
-  function sbiStrip(svg, rows, ids, key) {
+  function strip(svg, rows, ids, key) {
     const ranked = standing(rows, ids, key);
-    const logScale = key === "energy_score" || key === "infer_ms";
+    const logScale = isLogScale(key);
     const step = 20,
       height = step * ids.length + 21,
       w = size(svg, height);
-    const gutter = 126,
-      left = 204,
+    const left = 150,
       right = w - 198,
       top = 18;
     const rawVals = ranked
-      .flatMap((a) => a.cells.filter(certified).map((m) => measure(m, key)))
+      .flatMap((a) => a.cells.filter((m) => outcome(m) === "ok" || outcome(m, key) === "ok").map((m) => measure(m, key)))
       .filter((v) => Number.isFinite(v) && (!logScale || v > 0));
     let x, ticks;
     if (logScale) {
@@ -179,11 +98,7 @@ function EvalCharts({ esc, label, fmt }) {
     }
     const cols = [w - 127, w - 47, w - 8];
     const numbers = (y, entries, color) => entries.map((v, i) => text(cols[i], y, v, "end", color)).join("");
-    let out =
-      `<rect x="${gutter}" y="${top}" width="59" height="${height - top}" fill="var(--wash)"/>` +
-      text(4, 13, "Engine") +
-      text(gutter + 26, 13, "† / ‡", "middle", rust) +
-      numbers(13, ["Median", "Done", "Fail"]);
+    let out = text(4, 13, "Engine") + numbers(13, ["Median", "Measured"]);
     for (const t of ticks) {
       const px = x(t.v);
       out += line(px, top, px, height, "var(--rule)") + text(px, 13, t.label, "middle");
@@ -201,6 +116,7 @@ function EvalCharts({ esc, label, fmt }) {
     ranked.forEach((a, i) => {
       const y = top + (i + 0.5) * step,
         isHero =
+          a.id === "numenomics" ||
           a.id === "prism" ||
           a.id === "prism_raw" ||
           a.id === "NumenomicsPFN" ||
@@ -214,11 +130,11 @@ function EvalCharts({ esc, label, fmt }) {
       const q = (v) => fmt(v, key);
       const absent = key === "ref_c2st" && !rawVals.length ? "No ref" : key === "heldout_log_q" ? "No density" : "Unavailable";
       out += `<g class="plot-row" role="button" tabindex="0" data-engine="${esc(a.id)}" aria-label="Show ${esc(name)}">
-        <title>${esc(name)} · ${missing ? absent : "IQR " + q(a.q1) + " to " + q(a.q3)} · ${a.abstain} skipped</title>
+        <title>${esc(name)} · ${missing ? absent : "IQR " + q(a.q1) + " to " + q(a.q3)}</title>
         <rect x="0" y="${y - 10}" width="${w}" height="20" fill="${isHero ? "var(--sel)" : "transparent"}"/>`;
       out +=
         text(4, y + 4, name, "start", color) +
-        numbers(y + 4, [missing ? "–" : q(a.median), a.pass15 + "/" + rows.length, a.fail + a.abstain], color) +
+        numbers(y + 4, [missing ? "–" : q(a.median), a.measured + "/" + rows.length], color) +
         line(left, y, right, y);
       const edge = (v) =>
         v == null
@@ -238,38 +154,13 @@ function EvalCharts({ esc, label, fmt }) {
           out += line(Math.max(left, lo), y, Math.min(right, hi), y, "var(--line)", 3);
         out += line(lo, y - 3, lo, y + 3, sub) + line(hi, y - 3, hi, y + 3, sub);
       }
-      let failed = 0;
       a.cells.forEach((m, j) => {
-        const isInf = isPfnInf(m);
-        const value = isInf ? Infinity : measure(m, key),
-          pass = certified(m),
-          abstain = m?.reliability === "abstain";
-        if (!m || m.status === "unavailable") return;
-        const statusText = m.pfn
-          ? pass
-            ? value == null
-              ? "No density"
-              : q(value)
-            : abstain
-              ? "Skipped"
-              : "Failed / timed out"
-          : pass && value != null
-            ? q(value)
-            : sbiStatus(m, key);
-        const title = label(rows[j]) + " · " + statusText;
-        out += "<g><title>" + esc(title) + "</title>";
-        if (!pass) {
-          const px = gutter + 5 + failed++ * Math.min(4.5, 49 / Math.max(1, a.fail + a.abstain - 1));
-          out += abstain
-            ? `<circle cx="${px}" cy="${y}" r="2" fill="none" stroke="${rust}"/>`
-            : line(px, y - 3.5, px, y + 3.5, rust, 1.4);
-        } else if (isInf) {
-          out += line(right + 12, y - 4.5, right + 12, y + 4.5, rust, 1.35);
-        } else if (value != null && (!logScale || value > 0)) {
-          const px = Math.max(left, Math.min(right, x(value)));
-          out += line(px, y - 4.5, px, y + 4.5, color, 1.35);
-        }
-        out += "</g>";
+        if (outcome(m) !== "ok" && outcome(m, key) !== "ok") return;
+        const value = isPfnInf(m) ? Infinity : measure(m, key);
+        if (value == null) return;
+        const px = edge(value);
+        out += "<g><title>" + esc(label(rows[j]) + " · " + q(value)) + "</title>" +
+          line(px, y - 4.5, px, y + 4.5, color, 1.35) + "</g>";
       });
       if (!missing) out += mark(edge(a.median), y, 5, color);
       out += "</g>";
@@ -314,5 +205,30 @@ function EvalCharts({ esc, label, fmt }) {
     </section>`;
   }
 
-  return { strip, scatter, sbiStrip, forest };
+  function riskForest(data) {
+    const pairs = data.filter(({ m }) => Number.isFinite(m?.paired_risk?.mean_diff));
+    if (!pairs.length) return "";
+    const extent = Math.max(1e-12, ...pairs.flatMap(({ m: { paired_risk: p } }) =>
+      [p.mean_diff, p.ci95_low, p.ci95_high].filter(Number.isFinite).map(Math.abs)));
+    const x = (v) => 50 + 50 * v / extent;
+    const body = pairs.map(({ id, m: { paired_risk: p } }) => {
+      const ci = Number.isFinite(p.ci95_low) && Number.isFinite(p.ci95_high);
+      const bar = ci ? `<i style="left:${x(p.ci95_low)}%;width:${x(p.ci95_high) - x(p.ci95_low)}%"></i>` : "";
+      const range = ci ? `[${fmt(p.ci95_low)}, ${fmt(p.ci95_high)}]` : "—";
+      return `<div class="forest-row overlap"><span>${esc(engineName(id))}</span>
+        <span class="interval" aria-hidden="true">${bar}<b style="left:${x(p.mean_diff)}%"></b></span>
+        <strong>${fmt(p.mean_diff)}</strong><span class="ci">${range}</span><span>${esc(p.n_blocks)}</span></div>`;
+    }).join("");
+    return `<section class="forest"><div class="heading"><h2>Paired risk contrasts</h2>
+      <span class="caption">Numenomics − peer, averaged over functionals. Negative values favor Numenomics.</span></div>
+      <div class="forest-row forest-head"><span>Peer</span><span class="forest-axis"><span>−${fmt(extent)}</span>
+      <b>0</b><span>+${fmt(extent)}</span></span><span>Difference</span><span class="ci">95% t interval</span>
+      <span>Blocks</span></div>${body}</section>`;
+  }
+  function isLogScale(key) {
+    return ["energy_score", "infer_ms", "bias_ess", "debiased_bias_ess", "bias_ess_per_s",
+      "bias_ess_per_1k_evals", "wall_s"].includes(key);
+  }
+
+  return { strip, scatter, forest, riskForest, isLogScale };
 }

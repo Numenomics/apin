@@ -1,0 +1,2892 @@
+{
+  "schema": "apin.run.v1",
+  "plan_id": "f6d168a688a5b3a9",
+  "split": "posteriordb_holdout",
+  "hardware_profile": "cpu-4",
+  "numenomics_git_sha": "9b07f01d8681979262bc6e2a34755d9411e8df62",
+  "worker_sha256": "18a492865ea6474a391e0bdb7716845b59dec05f335e021efc64e69f69056c06",
+  "budget": {
+    "max_evaluations": 0,
+    "max_seconds": 0.0,
+    "n_chains": 4,
+    "threads": 4,
+    "warmup": 1000,
+    "peer_max_evals": 0,
+    "peer_timeout_seconds": 0.0,
+    "package_defaults": true,
+    "block_split_ref": true
+  },
+  "n_draws": 4000,
+  "n_seeds": 8,
+  "methods": [
+    "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
+    "nutpie",
+    "walnutpie",
+    "cmdstan_diag_e",
+    "cmdstan_dense_e",
+    "pathfinder",
+    "numpyro",
+    "blackjax_nuts",
+    "blackjax_smc"
+  ],
+  "case_ids": [
+    "pdb_lotka_volterra",
+    "pdb_arma11"
+  ],
+  "n_cells_planned": 144,
+  "n_cells_collected": 144,
+  "missing_cells": [],
+  "n_missing": 0,
+  "quarantined_shards": [],
+  "quarantine_policy": "excluded",
+  "drift_limit": 0.05,
+  "shards": [
+    {
+      "shard": 0,
+      "calibration": {
+        "before_s": 0.024095232016406953,
+        "after_s": 0.021266633993946016,
+        "drift": 0.11739243766297358,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 1,
+      "calibration": {
+        "before_s": 0.023700358986388892,
+        "after_s": 0.021394942014012486,
+        "drift": 0.09727350432541582,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 2,
+      "calibration": {
+        "before_s": 0.021165122976526618,
+        "after_s": 0.02107619500020519,
+        "drift": 0.004201628141733749,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 3,
+      "calibration": {
+        "before_s": 0.021567179006524384,
+        "after_s": 0.020980906032491475,
+        "drift": 0.027183572494833608,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 4,
+      "calibration": {
+        "before_s": 0.021187352016568184,
+        "after_s": 0.021315871039405465,
+        "drift": 0.006065836954838977,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 5,
+      "calibration": {
+        "before_s": 0.020934707019478083,
+        "after_s": 0.021374278992880136,
+        "drift": 0.020997283267115474,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 6,
+      "calibration": {
+        "before_s": 0.021556444989982992,
+        "after_s": 0.021313233010005206,
+        "drift": 0.011282564453034993,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 7,
+      "calibration": {
+        "before_s": 0.02142899204045534,
+        "after_s": 0.021479599992744625,
+        "drift": 0.0023616580842318324,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 8,
+      "calibration": {
+        "before_s": 0.021273403021041304,
+        "after_s": 0.021340212028007954,
+        "drift": 0.0031404945838036102,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 9,
+      "calibration": {
+        "before_s": 0.02146530302707106,
+        "after_s": 0.02123431203654036,
+        "drift": 0.010761133455203686,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 10,
+      "calibration": {
+        "before_s": 0.021175893023610115,
+        "after_s": 0.02131477097282186,
+        "drift": 0.00655830424988002,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 11,
+      "calibration": {
+        "before_s": 0.021322883025277406,
+        "after_s": 0.021501748997252434,
+        "drift": 0.008388451588042356,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 12,
+      "calibration": {
+        "before_s": 0.021114494011271745,
+        "after_s": 0.022001222998369485,
+        "drift": 0.04199622243490042,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 13,
+      "calibration": {
+        "before_s": 0.02132640196941793,
+        "after_s": 0.021391330985352397,
+        "drift": 0.0030445368153322327,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 14,
+      "calibration": {
+        "before_s": 0.02107118599815294,
+        "after_s": 0.020941246999427676,
+        "drift": 0.006166667540054682,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 15,
+      "calibration": {
+        "before_s": 0.02104988700011745,
+        "after_s": 0.021051566989626735,
+        "drift": 7.98099063086255e-05,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    }
+  ],
+  "per_case": {
+    "pdb_arma11": {
+      "blackjax_nuts": {
+        "n": 8,
+        "status": {
+          "unavailable": 8
+        },
+        "reliability": null
+      },
+      "blackjax_smc": {
+        "n": 8,
+        "status": {
+          "unavailable": 8
+        },
+        "reliability": null
+      },
+      "cmdstan_dense_e": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "Precision": 5,
+          "Standard": 1,
+          "none": 2
+        },
+        "median_n_rel": 4000.0,
+        "median_wall_s": 0.48975936250644736,
+        "median_evals": 105699.0,
+        "rmst_s": 85.26203365425317,
+        "rmst_precision_s": 127.72575103137933,
+        "bias_ess": {
+          "bias_ess": 6.215827923230844,
+          "bias_ess_median": 40.988066478084065,
+          "worst_group": "tanh_pair",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 6.511466383889004,
+          "mean_std_risk": 0.045261334358636385,
+          "worst_bias_share": 0.14913624961561045,
+          "debiased_worst_risk": 0.15357523805609288,
+          "debiased_worst_risk_se": 0.10041014723757641
+        },
+        "seed_rung": [
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Standard",
+          "none",
+          "none",
+          "Precision"
+        ],
+        "seed_diag_clean": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          true
+        ],
+        "median_warmup_s": 0.27749999999999997,
+        "median_sampling_s": 0.056999999999999995,
+        "median_warmup_evals": 74366.0,
+        "median_sampling_evals": 21922.0,
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.001234,
+          1.002675,
+          1.003332,
+          1.002035,
+          1.001462,
+          1.595099,
+          1.592138,
+          1.002193
+        ],
+        "median_max_rhat": 1.002434,
+        "evals_source": "cmdstan_leapfrog_csv",
+        "median_grad_evals": 105699.0,
+        "median_compile_s": 7.781,
+        "seed_bias_ess": [
+          620.226892144537,
+          389.44603247658415,
+          584.1098665446237,
+          498.6367100040006,
+          250.23436557495353,
+          1.5627090822397067,
+          1.5487007824978232,
+          666.9747021504562
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": -0.04518945556219602,
+          "se": 0.029519041400099352,
+          "ci95_low": -0.11499089674064236,
+          "ci95_high": 0.02461198561625031,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -0.1535355656768913,
+            "se": 0.10037304250222692,
+            "ci95_low": -0.39088009618381037,
+            "ci95_high": 0.08380896483002773
+          }
+        },
+        "open_score": -0.5931605985947501
+      },
+      "cmdstan_diag_e": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "Precision": 6,
+          "none": 2
+        },
+        "median_n_rel": 4000.0,
+        "median_wall_s": 0.3013393224973697,
+        "median_evals": 67888.0,
+        "rmst_s": 85.16472520662501,
+        "rmst_precision_s": 85.16472520662501,
+        "bias_ess": {
+          "bias_ess": 6.171645387861135,
+          "bias_ess_median": 43.9738714500964,
+          "worst_group": "tanh_pair",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 6.171645387861136,
+          "mean_std_risk": 0.04404843794119871,
+          "worst_bias_share": 0.15320372084593092,
+          "debiased_worst_risk": 0.16203134450447793,
+          "debiased_worst_risk_se": 0.10628276123558426
+        },
+        "seed_rung": [
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "none",
+          "none",
+          "Precision"
+        ],
+        "seed_diag_clean": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          true
+        ],
+        "median_warmup_s": 0.162,
+        "median_sampling_s": 0.058499999999999996,
+        "median_warmup_evals": 40533.0,
+        "median_sampling_evals": 21358.0,
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.001513,
+          1.000671,
+          1.000671,
+          1.001953,
+          1.000598,
+          1.595347,
+          1.573913,
+          1.002833
+        ],
+        "median_max_rhat": 1.0017330000000002,
+        "evals_source": "cmdstan_leapfrog_csv",
+        "median_grad_evals": 67888.0,
+        "median_compile_s": 7.781,
+        "seed_bias_ess": [
+          425.2473683611985,
+          945.2001092256353,
+          475.65624064080833,
+          939.6883636874173,
+          525.7444578601174,
+          1.4423462309204138,
+          1.6622287238870406,
+          237.08272354222302
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": -0.04397655914475836,
+          "se": 0.02870728268819366,
+          "ci95_low": -0.11185849598659078,
+          "ci95_high": 0.02390537769707405,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -0.16199167212527638,
+            "se": 0.10624672944517427,
+            "ci95_low": -0.4132252652237526,
+            "ci95_high": 0.08924192097319983
+          }
+        },
+        "open_score": -0.6047995178533351
+      },
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "ok",
+        "rungs": {
+          "Precision": 8
+        },
+        "median_n_rel": 4000.0,
+        "median_wall_s": 0.13170338148484007,
+        "median_evals": 41228.5,
+        "rmst_s": 0.12955254987173248,
+        "rmst_precision_s": 0.12955254987173248,
+        "bias_ess": {
+          "bias_ess": 2394.0357273863206,
+          "bias_ess_median": 4000.0,
+          "worst_group": "tanh_pair",
+          "reliability": "ok",
+          "debiased_bias_ess": 4000.0,
+          "mean_std_risk": 7.187879644035994e-05,
+          "worst_bias_share": 0.8791811313460355,
+          "debiased_worst_risk": 3.967237920156016e-05,
+          "debiased_worst_risk_se": 9.999120243191541e-05
+        },
+        "seed_rung": [
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision"
+        ],
+        "seed_diag_clean": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "median_warmup_s": 0.053139656,
+        "median_warmup_evals": 17447.0,
+        "median_sampling_evals": 23853.0,
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.003298,
+          1.00134,
+          1.001179,
+          1.002041,
+          1.000765,
+          1.00273,
+          1.002316,
+          1.002848
+        ],
+        "median_max_rhat": 1.0021784999999999,
+        "evals_source": "worker_diagnostics",
+        "routing": {
+          "n": 8,
+          "kernel": {
+            "WalnutsNuts": 8
+          },
+          "cgtt_declined_at_stage0": 0,
+          "median_cgtt_rank": 0.0,
+          "median_harmonic_rank": 0.0,
+          "median_thin": 1.0,
+          "median_warmup_evals": 17447.0,
+          "median_total_evals": 41228.5
+        },
+        "median_compile_s": 15.065,
+        "seed_bias_ess": [
+          559.8257831787332,
+          1290.7395384813974,
+          688.6815028788361,
+          812.8037798378319,
+          1487.8501718275863,
+          830.0577755869155,
+          757.0245161671043,
+          658.5636072305638
+        ],
+        "open_score": 1.5907165350232555
+      },
+      "numpyro": {
+        "n": 8,
+        "status": {
+          "unavailable": 8
+        },
+        "reliability": null
+      },
+      "nutpie": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "none": 7,
+          "Precision": 1
+        },
+        "median_n_rel": 0.0,
+        "median_wall_s": 0.138503630500054,
+        "median_evals": 27681.5,
+        "rmst_s": 297.4331949294865,
+        "rmst_precision_s": 297.4331949294865,
+        "bias_ess": {
+          "bias_ess": 1.227124159938432,
+          "bias_ess_median": 7.890629191713694,
+          "worst_group": "tanh_pair",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 2.16053980097489,
+          "mean_std_risk": 0.19760626960724328,
+          "worst_bias_share": 0.6211737550187499,
+          "debiased_worst_risk": 0.46284729378684664,
+          "debiased_worst_risk_se": 0.1453583355583972
+        },
+        "seed_rung": [
+          "none",
+          "Precision",
+          "none",
+          "none",
+          "none",
+          "none",
+          "none",
+          "none"
+        ],
+        "seed_diag_clean": [
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "median_warmup_evals": 9348.5,
+        "median_sampling_evals": 18246.0,
+        "seed_divs": [
+          1000,
+          0,
+          3000,
+          1000,
+          3000,
+          1000,
+          1000,
+          3000
+        ],
+        "median_divs": 1000.0,
+        "seed_max_rhat": [
+          1.352749,
+          1.001244,
+          3.410535,
+          1.354329,
+          3.41172,
+          1.353882,
+          1.353743,
+          3.370074
+        ],
+        "median_max_rhat": 1.3541055,
+        "evals_source": "meter",
+        "median_grad_evals": 27681.5,
+        "median_compile_s": 15.065,
+        "seed_bias_ess": [
+          2.9594983247018436,
+          1101.3524378124039,
+          0.4095992926600157,
+          3.405090363439393,
+          0.3219233252640527,
+          2.8577321970419445,
+          3.7486064259973606,
+          0.4454507896628816
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": -0.19753439081080293,
+          "se": 0.0695614579066524,
+          "ci95_low": -0.36202110115302377,
+          "ci95_high": -0.03304768046858206,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -0.462807621407645,
+            "se": 0.14534420120181651,
+            "ci95_low": -0.8064920443978414,
+            "ci95_high": -0.11912319841744856
+          }
+        },
+        "open_score": -0.8327188644022365
+      },
+      "pathfinder": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "ok",
+        "rungs": {
+          "Intermediate": 5,
+          "Standard": 3
+        },
+        "median_n_rel": 250.0,
+        "median_wall_s": 0.02883152148569934,
+        "median_evals": 0.0,
+        "rmst_s": 212.45081156148808,
+        "rmst_precision_s": 339.90331910998793,
+        "bias_ess": {
+          "bias_ess": 204.84054944172988,
+          "bias_ess_median": 501.8720508441623,
+          "worst_group": "rbf",
+          "reliability": "ok",
+          "debiased_bias_ess": 1436.7155821211722,
+          "mean_std_risk": 0.0021304808781952003,
+          "worst_bias_share": 0.40493665393921335,
+          "debiased_worst_risk": 0.0006960319860411038,
+          "debiased_worst_risk_se": 0.0002736462111024919
+        },
+        "seed_rung": [
+          "Intermediate",
+          "Standard",
+          "Intermediate",
+          "Intermediate",
+          "Standard",
+          "Standard",
+          "Intermediate",
+          "Intermediate"
+        ],
+        "seed_diag_clean": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "median_compile_s": 7.781,
+        "seed_bias_ess": [
+          65.43193528108489,
+          96.60513227724681,
+          100.70409255558776,
+          88.22743688797875,
+          187.8561054644639,
+          116.1146076877373,
+          67.10024381765018,
+          36.016680610007896
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": -0.00205860208175484,
+          "se": 0.000292086289310942,
+          "ci95_low": -0.0027492764050172395,
+          "ci95_high": -0.0013679277584924404,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -0.0006563596068395435,
+            "se": 0.00026866837859035634,
+            "ci95_low": -0.0012916593704904115,
+            "ci95_high": -2.1059843188675378e-05
+          }
+        },
+        "open_score": 1.6982366224607484
+      },
+      "walnutpie": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "none": 8
+        },
+        "median_n_rel": 0.0,
+        "median_wall_s": 0.5148867060197517,
+        "median_evals": 146411.0,
+        "rmst_s": 339.90331910998793,
+        "rmst_precision_s": 339.90331910998793,
+        "bias_ess": {
+          "bias_ess": 0.5884732931118224,
+          "bias_ess_median": 3.0338440719120072,
+          "worst_group": "rbf",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 0.8366197677699011,
+          "mean_std_risk": 0.44132326073494643,
+          "worst_bias_share": 0.7728026639335067,
+          "debiased_worst_risk": 1.195286124622188,
+          "debiased_worst_risk_se": 0.37598672273114414
+        },
+        "seed_rung": [
+          "none",
+          "none",
+          "none",
+          "none",
+          "none",
+          "none",
+          "none",
+          "none"
+        ],
+        "seed_diag_clean": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          3.408406,
+          1.53772,
+          3.657375,
+          3.407015,
+          1.596619,
+          3.407478,
+          1.547114,
+          null
+        ],
+        "median_max_rhat": 3.407015,
+        "evals_source": "meter",
+        "median_grad_evals": 146411.0,
+        "median_compile_s": 15.065,
+        "seed_bias_ess": [
+          0.31608269541373024,
+          1.2337885653689686,
+          0.4198051973254294,
+          0.44860261745698354,
+          1.9664085100046274,
+          0.4734503680098744,
+          1.3031968778615612,
+          0.13595595612476571
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": -0.44125138193850605,
+          "se": 0.13847869053454923,
+          "ci95_low": -0.7687014519053132,
+          "ci95_high": -0.11380131197169885,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -1.1952464522429862,
+            "se": 0.3759660628908438,
+            "ci95_low": -2.084264922330533,
+            "ci95_high": -0.3062279821554392
+          }
+        },
+        "open_score": -1.0387359390314341
+      }
+    },
+    "pdb_lotka_volterra": {
+      "blackjax_nuts": {
+        "n": 8,
+        "status": {
+          "unavailable": 8
+        },
+        "reliability": null
+      },
+      "blackjax_smc": {
+        "n": 8,
+        "status": {
+          "unavailable": 8
+        },
+        "reliability": null
+      },
+      "cmdstan_dense_e": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "none": 3,
+          "Exploratory": 1,
+          "Precision": 4
+        },
+        "median_n_rel": 2031.0,
+        "median_wall_s": 3.520028976490721,
+        "median_evals": 96901.5,
+        "rmst_s": 172.39260951737378,
+        "rmst_precision_s": 172.39260951737378,
+        "bias_ess": {
+          "bias_ess": 5.583100120819966,
+          "bias_ess_median": 28.963088779741582,
+          "worst_group": "tanh_pair",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 5.917973961108647,
+          "mean_std_risk": 0.04927781155890837,
+          "worst_bias_share": 0.17030101413883533,
+          "debiased_worst_risk": 0.16897674889611453,
+          "debiased_worst_risk_se": 0.1128291139176952
+        },
+        "seed_rung": [
+          "none",
+          "Exploratory",
+          "Precision",
+          "none",
+          "Precision",
+          "Precision",
+          "none",
+          "Precision"
+        ],
+        "seed_diag_clean": [
+          false,
+          false,
+          true,
+          false,
+          true,
+          true,
+          false,
+          true
+        ],
+        "median_warmup_s": 1.563,
+        "median_sampling_s": 0.6005,
+        "median_warmup_evals": 50763.5,
+        "median_sampling_evals": 26685.0,
+        "seed_divs": [
+          238,
+          507,
+          0,
+          53,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.235416,
+          1.116081,
+          1.002129,
+          1.483768,
+          1.003301,
+          1.001455,
+          1.529559,
+          1.001467
+        ],
+        "median_max_rhat": 1.059691,
+        "evals_source": "cmdstan_leapfrog_csv",
+        "median_grad_evals": 96901.5,
+        "median_compile_s": 12.327,
+        "seed_bias_ess": [
+          13.10487704143442,
+          22.090455256162095,
+          557.4614787939705,
+          1.7668165538104463,
+          265.23138122629064,
+          369.43035664702415,
+          1.173425988169651,
+          320.2104667825796
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": 0.2868346506750804,
+          "se": 0.3418900292850556,
+          "ci95_low": -0.5216068039501291,
+          "ci95_high": 1.09527610530029,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -0.12990922157442622,
+            "se": 0.12622819440775612,
+            "ci95_low": -0.42839147130577493,
+            "ci95_high": 0.16857302815692252
+          }
+        },
+        "open_score": -0.6139134750263299
+      },
+      "cmdstan_diag_e": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "ok",
+        "rungs": {
+          "Precision": 7,
+          "Standard": 1
+        },
+        "median_n_rel": 4000.0,
+        "median_wall_s": 5.442653378006071,
+        "median_evals": 275388.0,
+        "rmst_s": 5.493586969008902,
+        "rmst_precision_s": 47.25787087412755,
+        "bias_ess": {
+          "bias_ess": 676.6581742700672,
+          "bias_ess_median": 2389.810071726574,
+          "worst_group": "tanh",
+          "reliability": "ok",
+          "debiased_bias_ess": 1000.7988999110087,
+          "mean_std_risk": 0.00044311926817982374,
+          "worst_bias_share": 0.32496801859156493,
+          "debiased_worst_risk": 0.0009992017378205754,
+          "debiased_worst_risk_se": 0.00044556956324752375
+        },
+        "seed_rung": [
+          "Precision",
+          "Precision",
+          "Standard",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision"
+        ],
+        "seed_diag_clean": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "median_warmup_s": 2.697,
+        "median_sampling_s": 2.699,
+        "median_warmup_evals": 137429.5,
+        "median_sampling_evals": 138394.0,
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.002444,
+          1.001595,
+          1.004311,
+          1.003158,
+          1.007197,
+          1.003325,
+          1.003675,
+          1.00357
+        ],
+        "median_max_rhat": 1.0034475,
+        "evals_source": "cmdstan_leapfrog_csv",
+        "median_grad_evals": 275388.0,
+        "median_compile_s": 12.327,
+        "seed_bias_ess": [
+          593.8490403653303,
+          356.4906515165154,
+          163.2042225553471,
+          753.6906384336761,
+          310.00203690134964,
+          340.12683380610406,
+          380.0611311494529,
+          622.9817318031762
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": 0.33566934296580897,
+          "se": 0.33582809738366554,
+          "ci95_low": -0.4584379204738698,
+          "ci95_high": 1.1297766064054877,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": 0.03806832558386772,
+            "se": 0.038525866403597404,
+            "ci95_low": -0.05303087242770238,
+            "ci95_high": 0.12916752359543782
+          }
+        },
+        "open_score": 0.5001734096522136
+      },
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "none": 1,
+          "Precision": 7
+        },
+        "median_n_rel": 4000.0,
+        "median_wall_s": 2.2692626195203047,
+        "median_evals": 61020.0,
+        "rmst_s": 44.46108818962966,
+        "rmst_precision_s": 44.46108818962966,
+        "bias_ess": {
+          "bias_ess": 0.7296610652038583,
+          "bias_ess_median": 4.540813587811906,
+          "worst_group": "tanh_pair",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 25.596705718430538,
+          "mean_std_risk": 0.3361124622339888,
+          "worst_bias_share": 0.006783201857521973,
+          "debiased_worst_risk": 0.03906752732168829,
+          "debiased_worst_risk_se": 0.03846111613858086
+        },
+        "seed_rung": [
+          "none",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision",
+          "Precision"
+        ],
+        "seed_diag_clean": [
+          false,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "median_warmup_s": 1.4220688080000001,
+        "median_warmup_evals": 24443.0,
+        "median_sampling_evals": 36679.5,
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.227589,
+          1.003217,
+          1.002987,
+          1.003215,
+          1.002056,
+          1.004449,
+          1.003834,
+          1.002203
+        ],
+        "median_max_rhat": 1.003216,
+        "evals_source": "worker_diagnostics",
+        "routing": {
+          "n": 8,
+          "kernel": {
+            "WalnutsNuts": 8
+          },
+          "cgtt_declined_at_stage0": 0,
+          "median_cgtt_rank": 0.0,
+          "median_harmonic_rank": 0.0,
+          "median_thin": 1.0,
+          "median_warmup_evals": 24443.0,
+          "median_total_evals": 61020.0
+        },
+        "median_compile_s": 15.793,
+        "seed_bias_ess": [
+          0.09124301748157036,
+          549.4655889545634,
+          452.9885568950832,
+          540.9253749356454,
+          410.3910212936832,
+          333.22344416349995,
+          349.317537082311,
+          519.9751145575759
+        ],
+        "open_score": -0.29590796227313565
+      },
+      "numpyro": {
+        "n": 8,
+        "status": {
+          "unavailable": 8
+        },
+        "reliability": null
+      },
+      "nutpie": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "none": 6,
+          "Exploratory": 1,
+          "Precision": 1
+        },
+        "median_n_rel": 0.0,
+        "median_wall_s": 4.177592118503526,
+        "median_evals": 137284.0,
+        "rmst_s": 297.93038127774344,
+        "rmst_precision_s": 297.93038127774344,
+        "bias_ess": {
+          "bias_ess": 1.7175490991364446,
+          "bias_ess_median": 10.053278934022996,
+          "worst_group": "tanh",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 2.358873892300289,
+          "mean_std_risk": 0.15200493916079955,
+          "worst_bias_share": 0.625535049578329,
+          "debiased_worst_risk": 0.42393109833643366,
+          "debiased_worst_risk_se": 0.12775627993525523
+        },
+        "seed_rung": [
+          "none",
+          "none",
+          "none",
+          "Exploratory",
+          "none",
+          "Precision",
+          "none",
+          "none"
+        ],
+        "seed_diag_clean": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          true,
+          false,
+          false
+        ],
+        "median_warmup_evals": 44668.0,
+        "median_sampling_evals": 92985.0,
+        "seed_divs": [
+          18,
+          347,
+          48,
+          167,
+          193,
+          0,
+          291,
+          72
+        ],
+        "median_divs": 119.5,
+        "seed_max_rhat": [
+          1.589098,
+          1.770054,
+          2.24336,
+          1.174349,
+          1.470762,
+          1.004513,
+          1.394372,
+          1.933053
+        ],
+        "median_max_rhat": 1.5299299999999998,
+        "evals_source": "meter",
+        "median_grad_evals": 137284.0,
+        "median_compile_s": 15.793,
+        "seed_bias_ess": [
+          0.8302980755004435,
+          1.4831943216170316,
+          0.5534501261027003,
+          17.607618649782143,
+          2.1796231410067306,
+          647.0402776206953,
+          3.350536508038297,
+          0.7470850792245256
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": 0.18410752307318926,
+          "se": 0.31667602946610485,
+          "ci95_low": -0.5647122961004734,
+          "ci95_high": 0.9329273422468518,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -0.38486357101474533,
+            "se": 0.10274389001723963,
+            "ci95_low": -0.6278142650524919,
+            "ci95_high": -0.14191287697699875
+          }
+        },
+        "open_score": -0.813647638150262
+      },
+      "pathfinder": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "ok",
+        "rungs": {
+          "Exploratory": 8
+        },
+        "median_n_rel": 62.0,
+        "median_wall_s": 0.12087202098337002,
+        "median_evals": 0.0,
+        "rmst_s": 339.90331910998793,
+        "rmst_precision_s": 339.90331910998793,
+        "bias_ess": {
+          "bias_ess": 25.3480302643022,
+          "bias_ess_median": 74.30393770269347,
+          "worst_group": "halfspace",
+          "reliability": "ok",
+          "debiased_bias_ess": 64.36350194881032,
+          "mean_std_risk": 0.015414298645011617,
+          "worst_bias_share": 0.3924297881045769,
+          "debiased_worst_risk": 0.015536755610273064,
+          "debiased_worst_risk_se": 0.005280984805964785
+        },
+        "seed_rung": [
+          "Exploratory",
+          "Exploratory",
+          "Exploratory",
+          "Exploratory",
+          "Exploratory",
+          "Exploratory",
+          "Exploratory",
+          "Exploratory"
+        ],
+        "seed_diag_clean": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "median_compile_s": 12.327,
+        "seed_bias_ess": [
+          7.325795386218082,
+          17.300066190903756,
+          6.936796798612801,
+          5.709415352022873,
+          17.272424514159646,
+          9.67815742232574,
+          11.939246898631069,
+          17.3195291257514
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": 0.3206981635889772,
+          "se": 0.3338800369151748,
+          "ci95_low": -0.4688026688233392,
+          "ci95_high": 1.1101989960012935,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": 0.023530771711415224,
+            "se": 0.04087127020274007,
+            "ci95_low": -0.07311442500338547,
+            "ci95_high": 0.12017596842621592
+          }
+        },
+        "open_score": -0.09568016721760379
+      },
+      "walnutpie": {
+        "n": 8,
+        "status": {
+          "ok": 8
+        },
+        "reliability": "silent_fail",
+        "rungs": {
+          "none": 7,
+          "Intermediate": 1
+        },
+        "median_n_rel": 0.0,
+        "median_wall_s": 4.304841699486133,
+        "median_evals": 142173.0,
+        "rmst_s": 339.90331910998793,
+        "rmst_precision_s": 339.90331910998793,
+        "bias_ess": {
+          "bias_ess": 0.3996577386981137,
+          "bias_ess_median": 4.533593136658096,
+          "worst_group": "tanh",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 0.46933226802855954,
+          "mean_std_risk": 0.4320259691556214,
+          "worst_bias_share": 0.5088780121882659,
+          "debiased_worst_risk": 2.1306866544687453,
+          "debiased_worst_risk_se": 1.2081246996359736
+        },
+        "seed_rung": [
+          "none",
+          "none",
+          "Intermediate",
+          "none",
+          "none",
+          "none",
+          "none",
+          "none"
+        ],
+        "seed_diag_clean": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "seed_divs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "median_divs": 0.0,
+        "seed_max_rhat": [
+          1.325573,
+          1.608366,
+          1.121641,
+          4.826073,
+          4.73274,
+          1.340376,
+          1.107991,
+          2.631871
+        ],
+        "median_max_rhat": 1.474371,
+        "evals_source": "meter",
+        "median_grad_evals": 142173.0,
+        "median_compile_s": 15.793,
+        "seed_bias_ess": [
+          2.9493782168902465,
+          0.8903433709050975,
+          58.82413049168375,
+          0.1086165365857634,
+          0.13640738590790763,
+          2.2717836309041766,
+          13.009462227766356,
+          0.3326589238405264
+        ],
+        "paired_risk_vs_numenomics": {
+          "n_blocks": 8,
+          "mean_diff": -0.09591350692163259,
+          "se": 0.4282779138751025,
+          "ci95_low": -1.1086298484922656,
+          "ci95_high": 0.9168028346490005,
+          "cross_fitted_worst": {
+            "n_blocks": 8,
+            "mean_diff": -2.091619127147057,
+            "se": 1.2170264336507972,
+            "ci95_low": -4.969429346987209,
+            "ci95_high": 0.7861910926930942
+          }
+        },
+        "open_score": -1.1642597928436913
+      }
+    }
+  },
+  "rankings": {
+    "pdb_arma11": [
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
+      "pathfinder",
+      "cmdstan_dense_e",
+      "cmdstan_diag_e",
+      "nutpie",
+      "walnutpie"
+    ],
+    "pdb_lotka_volterra": [
+      "cmdstan_diag_e",
+      "pathfinder",
+      "cmdstan_dense_e",
+      "nutpie",
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
+      "walnutpie"
+    ]
+  },
+  "cells": [
+    [
+      "b0000-m0",
+      "ok",
+      null,
+      0,
+      7.5564,
+      101735,
+      0
+    ],
+    [
+      "b0000-m1",
+      "ok",
+      null,
+      0,
+      4.2354,
+      129479,
+      0
+    ],
+    [
+      "b0000-m2",
+      "ok",
+      null,
+      0,
+      4.0174,
+      116239,
+      0
+    ],
+    [
+      "b0000-m3",
+      "ok",
+      "Precision",
+      4000,
+      5.5883,
+      278507,
+      0
+    ],
+    [
+      "b0000-m4",
+      "ok",
+      null,
+      0,
+      1.7816,
+      66731,
+      0
+    ],
+    [
+      "b0000-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.1459,
+      0,
+      0
+    ],
+    [
+      "b0000-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0000-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0000-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0001-m1",
+      "ok",
+      null,
+      0,
+      0.1382,
+      32134,
+      0
+    ],
+    [
+      "b0001-m2",
+      "ok",
+      null,
+      0,
+      1.4509,
+      151966,
+      0
+    ],
+    [
+      "b0001-m3",
+      "ok",
+      "Precision",
+      4000,
+      0.3518,
+      82087,
+      0
+    ],
+    [
+      "b0001-m4",
+      "ok",
+      "Precision",
+      4000,
+      0.5492,
+      120342,
+      0
+    ],
+    [
+      "b0001-m5",
+      "ok",
+      "Intermediate",
+      250,
+      0.027,
+      0,
+      0
+    ],
+    [
+      "b0001-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0001-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0001-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0001-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1364,
+      41154,
+      0
+    ],
+    [
+      "b0002-m2",
+      "ok",
+      null,
+      0,
+      4.0858,
+      132401,
+      0
+    ],
+    [
+      "b0002-m3",
+      "ok",
+      "Precision",
+      4000,
+      6.09,
+      282639,
+      0
+    ],
+    [
+      "b0002-m4",
+      "ok",
+      "Exploratory",
+      62,
+      1.7563,
+      66732,
+      0
+    ],
+    [
+      "b0002-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.1244,
+      0,
+      0
+    ],
+    [
+      "b0002-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0002-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0002-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0002-m0",
+      "ok",
+      "Precision",
+      4000,
+      2.2854,
+      63691,
+      0
+    ],
+    [
+      "b0002-m1",
+      "ok",
+      null,
+      0,
+      119.2646,
+      1507362,
+      0
+    ],
+    [
+      "b0003-m3",
+      "ok",
+      "Precision",
+      4000,
+      0.2554,
+      60424,
+      0
+    ],
+    [
+      "b0003-m4",
+      "ok",
+      "Precision",
+      4000,
+      0.3537,
+      91056,
+      0
+    ],
+    [
+      "b0003-m5",
+      "ok",
+      "Standard",
+      1000,
+      0.0237,
+      0,
+      0
+    ],
+    [
+      "b0003-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0003-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0003-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0003-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1311,
+      40955,
+      0
+    ],
+    [
+      "b0003-m1",
+      "ok",
+      "Precision",
+      4000,
+      0.1423,
+      32055,
+      0
+    ],
+    [
+      "b0003-m2",
+      "ok",
+      null,
+      0,
+      0.5278,
+      103090,
+      0
+    ],
+    [
+      "b0004-m4",
+      "ok",
+      "Precision",
+      4000,
+      4.1248,
+      104605,
+      0
+    ],
+    [
+      "b0004-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.1174,
+      0,
+      0
+    ],
+    [
+      "b0004-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0004-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0004-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0004-m0",
+      "ok",
+      "Precision",
+      4000,
+      2.0541,
+      60407,
+      0
+    ],
+    [
+      "b0004-m1",
+      "ok",
+      null,
+      0,
+      339.9033,
+      2936692,
+      0
+    ],
+    [
+      "b0004-m2",
+      "ok",
+      "Intermediate",
+      250,
+      2.23,
+      87151,
+      0
+    ],
+    [
+      "b0004-m3",
+      "ok",
+      "Standard",
+      1000,
+      5.789,
+      273036,
+      0
+    ],
+    [
+      "b0005-m5",
+      "ok",
+      "Intermediate",
+      250,
+      0.0125,
+      0,
+      0
+    ],
+    [
+      "b0005-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0005-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0005-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0005-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1323,
+      41755,
+      0
+    ],
+    [
+      "b0005-m1",
+      "ok",
+      null,
+      0,
+      0.1063,
+      19800,
+      0
+    ],
+    [
+      "b0005-m2",
+      "ok",
+      null,
+      0,
+      0.5066,
+      153711,
+      0
+    ],
+    [
+      "b0005-m3",
+      "ok",
+      "Precision",
+      4000,
+      0.2187,
+      57172,
+      0
+    ],
+    [
+      "b0005-m4",
+      "ok",
+      "Precision",
+      4000,
+      0.4303,
+      76534,
+      0
+    ],
+    [
+      "b0006-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0006-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0006-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0006-m0",
+      "ok",
+      "Precision",
+      4000,
+      2.2532,
+      60779,
+      0
+    ],
+    [
+      "b0006-m1",
+      "ok",
+      "Exploratory",
+      62,
+      3.8734,
+      127436,
+      0
+    ],
+    [
+      "b0006-m2",
+      "ok",
+      null,
+      0,
+      7.5274,
+      172341,
+      0
+    ],
+    [
+      "b0006-m3",
+      "ok",
+      "Precision",
+      4000,
+      5.2971,
+      267128,
+      0
+    ],
+    [
+      "b0006-m4",
+      "ok",
+      null,
+      0,
+      2.168,
+      70974,
+      0
+    ],
+    [
+      "b0006-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.1563,
+      0,
+      0
+    ],
+    [
+      "b0007-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0007-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0007-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1235,
+      40646,
+      0
+    ],
+    [
+      "b0007-m1",
+      "ok",
+      null,
+      0,
+      0.1334,
+      29005,
+      0
+    ],
+    [
+      "b0007-m2",
+      "ok",
+      null,
+      0,
+      0.5232,
+      146090,
+      0
+    ],
+    [
+      "b0007-m3",
+      "ok",
+      "Precision",
+      4000,
+      0.1683,
+      42725,
+      0
+    ],
+    [
+      "b0007-m4",
+      "ok",
+      "Precision",
+      4000,
+      0.1805,
+      48137,
+      0
+    ],
+    [
+      "b0007-m5",
+      "ok",
+      "Intermediate",
+      250,
+      0.0372,
+      0,
+      0
+    ],
+    [
+      "b0007-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0008-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0008-m0",
+      "ok",
+      "Precision",
+      4000,
+      2.1176,
+      59485,
+      0
+    ],
+    [
+      "b0008-m1",
+      "ok",
+      null,
+      0,
+      4.0574,
+      122404,
+      0
+    ],
+    [
+      "b0008-m2",
+      "ok",
+      null,
+      0,
+      5.3035,
+      204066,
+      0
+    ],
+    [
+      "b0008-m3",
+      "ok",
+      "Precision",
+      4000,
+      5.2712,
+      270872,
+      0
+    ],
+    [
+      "b0008-m4",
+      "ok",
+      "Precision",
+      4000,
+      8.2131,
+      171317,
+      0
+    ],
+    [
+      "b0008-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.1384,
+      0,
+      0
+    ],
+    [
+      "b0008-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0008-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0009-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1256,
+      41768,
+      0
+    ],
+    [
+      "b0009-m1",
+      "ok",
+      null,
+      0,
+      0.1044,
+      19888,
+      0
+    ],
+    [
+      "b0009-m2",
+      "ok",
+      null,
+      0,
+      0.4382,
+      91694,
+      0
+    ],
+    [
+      "b0009-m3",
+      "ok",
+      "Precision",
+      4000,
+      0.1696,
+      42391,
+      0
+    ],
+    [
+      "b0009-m4",
+      "ok",
+      "Standard",
+      1000,
+      0.1936,
+      56582,
+      0
+    ],
+    [
+      "b0009-m5",
+      "ok",
+      "Standard",
+      1000,
+      0.0307,
+      0,
+      0
+    ],
+    [
+      "b0009-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0009-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0009-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0010-m1",
+      "ok",
+      "Precision",
+      4000,
+      4.1198,
+      145089,
+      0
+    ],
+    [
+      "b0010-m2",
+      "ok",
+      null,
+      0,
+      4.5239,
+      151945,
+      0
+    ],
+    [
+      "b0010-m3",
+      "ok",
+      "Precision",
+      4000,
+      5.649,
+      294259,
+      0
+    ],
+    [
+      "b0010-m4",
+      "ok",
+      "Precision",
+      4000,
+      4.2745,
+      108394,
+      0
+    ],
+    [
+      "b0010-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.0992,
+      0,
+      0
+    ],
+    [
+      "b0010-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0010-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0010-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0010-m0",
+      "ok",
+      "Precision",
+      4000,
+      1.9299,
+      60719,
+      0
+    ],
+    [
+      "b0011-m2",
+      "ok",
+      null,
+      0,
+      0.4964,
+      146732,
+      0
+    ],
+    [
+      "b0011-m3",
+      "ok",
+      null,
+      0,
+      5.1616,
+      765279,
+      0
+    ],
+    [
+      "b0011-m4",
+      "ok",
+      null,
+      0,
+      4.6903,
+      702490,
+      0
+    ],
+    [
+      "b0011-m5",
+      "ok",
+      "Standard",
+      1000,
+      0.0355,
+      0,
+      0
+    ],
+    [
+      "b0011-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0011-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0011-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0011-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1333,
+      41303,
+      0
+    ],
+    [
+      "b0011-m1",
+      "ok",
+      null,
+      0,
+      0.1389,
+      27503,
+      0
+    ],
+    [
+      "b0012-m3",
+      "ok",
+      "Precision",
+      4000,
+      5.0504,
+      266933,
+      0
+    ],
+    [
+      "b0012-m4",
+      "ok",
+      null,
+      0,
+      8.0589,
+      235603,
+      0
+    ],
+    [
+      "b0012-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.0938,
+      0,
+      0
+    ],
+    [
+      "b0012-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0012-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0012-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0012-m0",
+      "ok",
+      "Precision",
+      4000,
+      2.4441,
+      62215,
+      0
+    ],
+    [
+      "b0012-m1",
+      "ok",
+      null,
+      0,
+      3.224,
+      102527,
+      0
+    ],
+    [
+      "b0012-m2",
+      "ok",
+      null,
+      0,
+      4.6878,
+      158965,
+      0
+    ],
+    [
+      "b0013-m4",
+      "ok",
+      null,
+      0,
+      10.1639,
+      1492426,
+      0
+    ],
+    [
+      "b0013-m5",
+      "ok",
+      "Intermediate",
+      250,
+      0.0326,
+      0,
+      0
+    ],
+    [
+      "b0013-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0013-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0013-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0013-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1327,
+      41361,
+      0
+    ],
+    [
+      "b0013-m1",
+      "ok",
+      null,
+      0,
+      0.1401,
+      27860,
+      0
+    ],
+    [
+      "b0013-m2",
+      "ok",
+      null,
+      0,
+      0.502,
+      115596,
+      0
+    ],
+    [
+      "b0013-m3",
+      "ok",
+      null,
+      0,
+      10.4602,
+      1457887,
+      0
+    ],
+    [
+      "b0014-m5",
+      "ok",
+      "Exploratory",
+      62,
+      0.078,
+      0,
+      0
+    ],
+    [
+      "b0014-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0014-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0014-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0014-m0",
+      "ok",
+      "Precision",
+      4000,
+      2.7011,
+      61261,
+      0
+    ],
+    [
+      "b0014-m1",
+      "ok",
+      null,
+      0,
+      159.0447,
+      1493351,
+      0
+    ],
+    [
+      "b0014-m2",
+      "ok",
+      null,
+      0,
+      2.2853,
+      92243,
+      0
+    ],
+    [
+      "b0014-m3",
+      "ok",
+      "Precision",
+      4000,
+      5.2137,
+      277740,
+      0
+    ],
+    [
+      "b0014-m4",
+      "ok",
+      "Precision",
+      4000,
+      2.9152,
+      89198,
+      0
+    ],
+    [
+      "b0015-m6",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0015-m7",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0015-m8",
+      "unavailable",
+      null,
+      null,
+      0.0,
+      0,
+      0
+    ],
+    [
+      "b0015-m0",
+      "ok",
+      "Precision",
+      4000,
+      0.1215,
+      40650,
+      0
+    ],
+    [
+      "b0015-m1",
+      "ok",
+      null,
+      0,
+      0.1619,
+      22232,
+      0
+    ],
+    [
+      "b0015-m2",
+      "ok",
+      null,
+      0,
+      0.5538,
+      248078,
+      0
+    ],
+    [
+      "b0015-m3",
+      "ok",
+      "Precision",
+      4000,
+      0.3473,
+      75352,
+      0
+    ],
+    [
+      "b0015-m4",
+      "ok",
+      "Precision",
+      4000,
+      0.5823,
+      140048,
+      0
+    ],
+    [
+      "b0015-m5",
+      "ok",
+      "Intermediate",
+      250,
+      0.0265,
+      0,
+      0
+    ]
+  ],
+  "cells_columns": [
+    "cell_id",
+    "status",
+    "rung",
+    "n_rel",
+    "wall_s",
+    "evals",
+    "quarantined"
+  ],
+  "generated_at": "2026-12-15T16:54:01Z",
+  "walnutpie_version": "0.0.3-5710b0334b"
+}
