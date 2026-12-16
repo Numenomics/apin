@@ -179,6 +179,10 @@ class MeteredSampleResult:
     compile_seconds: float
     sample_seconds: float
     divergences: int
+    warmup_seconds: float | None = None
+    sampling_seconds: float | None = None
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
 
 
 def make_metered_compiled_model(peer: Any, meter_so: Path | str, real_so: Path | str, data: Mapping[str, Any] | None, code: str) -> Any:
@@ -210,8 +214,9 @@ def make_metered_compiled_model(peer: Any, meter_so: Path | str, real_so: Path |
     return template.with_data(**env)
 
 
-def _peer_draws(trace: Any, chains: int) -> tuple[Any, tuple[str, ...], int]:
+def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, ...], int]:
     """`(C, N, D)` draws, flattened parameter names and divergences from a nutpie-family trace."""
+    del chains
     import numpy as np
 
     post = getattr(trace, "posterior", None)
@@ -234,6 +239,28 @@ def _peer_draws(trace: Any, chains: int) -> tuple[Any, tuple[str, ...], int]:
     return draws, tuple(names), div
 
 
+def _trace_phase_costs(trace, *, cores=1):
+    """Use recorded integrator steps and elapsed timings only when exposed by nutpie."""
+    import numpy as np
+
+    costs = {}
+    for phase, group in (("warmup", "warmup_sample_stats"), ("sampling", "sample_stats")):
+        stats = getattr(trace, group, None)
+        if stats is None:
+            continue
+        for key in ("n_steps", "num_steps", "n_leapfrog"):
+            if key in stats:
+                costs[phase + "_evals"] = int(np.sum(np.asarray(getattr(stats[key], "values", stats[key]))))
+                break
+        for key in ("perf_counter_diff", "elapsed_seconds", "duration_seconds"):
+            if key in stats:
+                secs = np.asarray(getattr(stats[key], "values", stats[key]))
+                if np.all(np.isfinite(secs)):
+                    costs[phase + "_seconds"] = float(secs.sum() if cores == 1 else secs.sum(axis=-1).max())
+                break
+    return costs
+
+
 def run_metered_stan_peer(
     peer: Any,
     *,
@@ -241,9 +268,9 @@ def run_metered_stan_peer(
     data_file: Path | str | None,
     meter_so: Path | str | None = None,
     max_evals: int | None = 0,
-    chains: int = 4,
-    tune: int = 500,
-    draws: int = 500,
+    chains: int | None = 4,
+    tune: int | None = 500,
+    draws: int | None = 500,
     seed: int = 1,
     cores: int = 1,
     real_so: Path | str | None = None,
@@ -253,6 +280,8 @@ def run_metered_stan_peer(
 
     `max_evals=0` (or `None`) enables passive count-only metering (unlimited evaluations);
     any `max_evals > 0` enforces a hard evaluation cap in `libapin_meter.so`.
+    Passing `chains=None`, `tune=None`, or `draws=None` leaves those settings at the
+    upstream package's own built-in defaults.
     """
     import time
 
@@ -278,11 +307,18 @@ def run_metered_stan_peer(
         )
     compiled = make_metered_compiled_model(peer, meter.path, real, read_data(data_file), code)
     compile_s = time.perf_counter() - t0
+    sample_kw: dict[str, Any] = {"cores": int(cores), "seed": int(seed), "progress_bar": False}
+    if chains is not None:
+        sample_kw["chains"] = int(chains)
+    if tune is not None:
+        sample_kw["tune"] = int(tune)
+    if draws is not None:
+        sample_kw["draws"] = int(draws)
     t1 = time.perf_counter()
-    trace = peer.sample(compiled, chains=int(chains), tune=int(tune), draws=int(draws), cores=int(cores), seed=int(seed), progress_bar=False)
+    trace = peer.sample(compiled, **sample_kw)
     sample_s = time.perf_counter() - t1
     x, names, div = _peer_draws(trace, chains)
-    return MeteredSampleResult(x, names, meter.counts(), compile_s, sample_s, div)
+    return MeteredSampleResult(x, names, meter.counts(), compile_s, sample_s, div, **_trace_phase_costs(trace, cores=cores))
 
 
 def _run_walnuts_metered(
@@ -292,9 +328,9 @@ def _run_walnuts_metered(
     data: Mapping[str, Any] | None,
     t0: float,
     *,
-    chains: int,
-    tune: int,
-    draws: int,
+    chains: int | None,
+    tune: int | None,
+    draws: int | None,
     seed: int,
     bridgestan_module: Any | None,
 ) -> MeteredSampleResult:
@@ -311,18 +347,55 @@ def _run_walnuts_metered(
         model = bridgestan_module.StanModel(str(meter.path), envelope_json(real_so, data), seed=int(seed))
     meter.reset_counts()  # model construction probes are not sampler work
     compile_s = time.perf_counter() - t0
+    wp_kw: dict[str, Any] = {"seed": int(seed)}
+    if chains is not None:
+        wp_kw["num_chains"] = int(chains)
+    if tune is not None:
+        wp_kw["min_warmup_iter"] = min(50, int(tune))
+        wp_kw["max_warmup_iter"] = int(tune)
+    if draws is not None:
+        wp_kw["min_sampling_iter"] = int(draws)
+        wp_kw["max_sampling_iter"] = int(draws)
     t1 = time.perf_counter()
-    outs = walnutpie.walnuts_stan(
-        model,
-        num_chains=int(chains),
-        seed=int(seed),
-        min_warmup_iter=min(50, int(tune)),
-        max_warmup_iter=int(tune),
-        min_sampling_iter=int(draws),
-        max_sampling_iter=int(draws),
-    )
+    try:
+        outs = walnutpie.walnuts_stan(model, **wp_kw)
+    except RuntimeError as exc:
+        if "param_initialize() failed" not in str(exc) or "inits" in wp_kw:
+            raise
+        # Stan's C++ `initialize.hpp` retries `Uniform(-2, 2)` on `double` domain errors (line 138)
+        # but rethrows instead of continuing when autodiff `log_prob_grad` hits an ODE sensitivity
+        # step limit (line 179). Complete Stan's standard 100-try `Uniform(-2, 2)` rejection loop
+        # against both `double` and `autodiff` through the metered model, preserving all WALNUTS defaults.
+        import stanio
+
+        n_ch = int(wp_kw.get("num_chains", 4))
+        rng = np.random.default_rng(int(seed))
+        d = int(model.param_unc_num())
+        parsed = stanio.parse_header(",".join(model.param_names(include_tp=False, include_gq=False)))
+        inits: list[dict[str, Any]] = []
+        for _ in range(n_ch):
+            for _try in range(100):
+                u = rng.uniform(-2.0, 2.0, size=d)
+                try:
+                    c = model.param_constrain(u, include_tp=False, include_gq=False)
+                    if not np.all(np.isfinite(c)):
+                        continue
+                    d_map = {name: np.asarray(var.extract_reshape(c), dtype=np.float64) for name, var in parsed.items()}
+                    u2 = model.param_unconstrain_json(stanio.dump_stan_json(d_map))
+                    lp_dbl = model.log_density(u2, propto=False, jacobian=True)
+                    lp_ad, g_ad = model.log_density_gradient(u2, propto=True, jacobian=True)
+                    if np.isfinite(lp_dbl) and np.isfinite(lp_ad) and np.all(np.isfinite(g_ad)):
+                        inits.append(d_map)
+                        break
+                except Exception:
+                    continue
+            else:
+                raise exc
+        outs = walnutpie.walnuts_stan(model, inits=inits, **wp_kw)
     sample_s = time.perf_counter() - t1
-    names = tuple(model.param_names())
+    # Walnutpie writes transformed parameters and generated quantities too.
+    # Its full header must stay aligned with the data, including vector columns.
+    names = tuple(outs[0].raw_parameters)
     per_chain = []
     for o in outs:
         arr = np.asarray(o.data, dtype=np.float64)

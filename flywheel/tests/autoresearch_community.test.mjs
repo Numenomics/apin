@@ -520,7 +520,7 @@ describe("auto-research community: attempts ledger, niche elites, lean badge, jo
       "approximate(oracle, budget, rng)", "uv run apin submit", "uv run apin register",
       "frontier_bimodal_2d", "frontier_multimodal_4d", "frontier_student_t_4d",
       "frontier_funnel_10d", "frontier_student_t_mix_10d", "frontier_ill_cond_100d",
-      "frontier_blr_5d", "frontier_few_group_6d", "frontier_ordinal_17d",
+      "frontier_bnn_breast_cancer", "frontier_bnn_digits", "frontier_few_group_6d", "frontier_ordinal_17d",
       "frontier_hmetad_22d", "frontier_gp_funnel_27d", "frontier_bnn_moons_28d",
     ]) {
       assert.ok(text.includes(needle), `join.txt missing: ${needle}`);

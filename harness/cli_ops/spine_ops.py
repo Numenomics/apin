@@ -28,6 +28,7 @@ def add_bench_vs_arguments(bn: argparse.ArgumentParser) -> None:
 
 def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     from apin_eval.frontier_stan import FRONTIER_BY_SPLIT
+    from apin_eval.posteriordb_targets import PDB_SPLITS
 
     vr = sub.add_parser("verify-remote", help="sealed verification: salted bundles leave the host, scoring stays local")
     vr.add_argument("file", type=Path, help="Python submission defining approximate(oracle, budget, rng)")
@@ -49,7 +50,7 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
 
     pl = sub.add_parser("plan", help="write a Latin-square paired benchmark plan")
     pl.add_argument("--methods", required=True, help="comma list: submission:<path>, native:<path>, numenomics:<worker>, and/or peer names")
-    pl.add_argument("--split", choices=tuple(FRONTIER_BY_SPLIT), default="dev", help="the one split this plan covers (default: dev; zero leakage: splits never share a plan)")
+    pl.add_argument("--split", choices=(*FRONTIER_BY_SPLIT, "applied", *PDB_SPLITS), default="dev", help="the one split this plan covers (default: dev; zero leakage: splits never share a plan)")
     pl.add_argument("--cases", default=None, help="comma list of Frontier cases inside --split (default: every case of --split)")
     pl.add_argument("--seeds", type=int, default=8)
     pl.add_argument("--base-seed", type=int, default=0)
@@ -57,7 +58,9 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
     pl.add_argument("--threads", type=int, default=1, help="cores per cell: 1 = cpu-1, N > 1 = cpu-N (default: 1)")
     pl.add_argument("--warmup", type=int, default=None, help="warmup iterations for NUTS-family peers (default: 1000)")
     pl.add_argument("--shards", type=int, default=1)
-    pl.add_argument("--draws", type=int, default=1000)
+    pl.add_argument("--draws", type=int, help="draw cap (default 1000, or 4000 with package defaults)")
+    pl.add_argument("--package-defaults", action="store_true", help="uncapped bake-off with strict paired block scoring")
+    pl.add_argument("--block-split-ref", action="store_true", help="use disjoint evaluation references per seed")
     pl.add_argument("--backend", choices=("mirror", "broker", "bridgestan"), default="mirror")
     pl.add_argument("--max-evals", type=int, default=200_000)
     pl.add_argument("--max-seconds", type=float, default=60.0)
@@ -70,10 +73,11 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
     sh.add_argument("--shard", type=int, default=None, help="one shard index (default: all)")
     sh.add_argument("--out-dir", type=Path, required=True)
 
-    co = sub.add_parser("collect", help="merge shard results into run.json (< 100 KB)")
+    co = sub.add_parser("collect", help="merge shard results into run.json")
     co.add_argument("plan", type=Path)
     co.add_argument("results", type=Path, nargs="+")
     co.add_argument("--out", type=Path, required=True)
+    co.add_argument("--require-complete", action="store_true", help="reject runtime failures and missing seeds")
     co.add_argument("--include-quarantined", action="store_true", help="aggregate cells of drift-quarantined shards too (recorded in run.json)")
 
     dc = sub.add_parser("donate-compute", help="run one plan shard on your own Colab session (or locally)")
@@ -191,6 +195,10 @@ def cmd_plan(args: argparse.Namespace) -> int:
     from apin_eval import colab_orchestrator as co
 
     budget: dict[str, Any] = {"max_evaluations": args.max_evals, "max_seconds": args.max_seconds, "n_chains": args.n_chains, "threads": args.threads}
+    if args.package_defaults:
+        budget = co.sota_bakeoff_budget(args.threads)
+    if args.block_split_ref:
+        budget["block_split_ref"] = True
     if args.warmup is not None:
         budget["warmup"] = args.warmup
     plan = co.make_plan(
@@ -226,7 +234,7 @@ def cmd_shard(args: argparse.Namespace) -> int:
 def cmd_collect(args: argparse.Namespace) -> int:
     from apin_eval import colab_orchestrator as co
 
-    run = co.collect(_load(args.plan), [_load(p) for p in args.results], include_quarantined=args.include_quarantined)
+    run = co.collect(_load(args.plan), [_load(p) for p in args.results], include_quarantined=args.include_quarantined, require_complete=args.require_complete)
     data = co.dump_run(run)
     Path(args.out).write_bytes(data)
     print(json.dumps({"plan_id": run["plan_id"], "bytes": len(data), "missing": run["n_missing"], "quarantined_shards": run["quarantined_shards"]}))

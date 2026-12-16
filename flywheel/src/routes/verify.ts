@@ -1136,7 +1136,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   if (!vpCheck.ok) return vpCheck.outcome;
   const vp = vpCheck.fields;
   const allowPairedWithoutPrimary = vp.paired_log_ratio_provided && vp.paired_log_ratio_median !== null;
-  const scoreCheck = validateVerifiedScores(existing.arena, args, passed, existing.suite, allowPairedWithoutPrimary);
+  const scoreCheck = validateVerifiedScores(existing.arena, args, passed, allowPairedWithoutPrimary);
   if (!scoreCheck.ok) return scoreCheck.outcome;
   const vf = scoreCheck.fields;
 
@@ -1381,8 +1381,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
              verified_by = ?, verified_at = ?,
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
-             t_train_s = ?, t_infer_s = ?, tpr_seen = ?, tpr_held_out = ?, fpr_ucb_95 = ?,
-             cert_violations = ?, metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = ?,
+             t_train_s = ?, t_infer_s = ?, metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = ?,
              timing_mode = ?, incumbent_id = ?, incumbent_sha256 = ?,
              paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
              paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
@@ -1407,10 +1406,6 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
         vf.evals_median,
         vf.t_train_s,
         vf.t_infer_s,
-        vf.tpr_seen,
-        vf.tpr_held_out,
-        vf.fpr_ucb_95,
-        vf.cert_violations,
         effectiveMetrics,
         effectiveNicheScoresJson,
         vf.eval_digest,

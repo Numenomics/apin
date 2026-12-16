@@ -5,21 +5,18 @@ Polls ``POST /api/verify/claim`` on Flywheel for supported lanes, downloads the 
 content-addressed source, verifies its SHA-256 against the lease, scores it, and posts the
 verdict to ``POST /api/verify/:id/result``:
 
-- ``posterior / cpu-1 / frontier*`` (12 individual boards and the combined ``frontier``
-  board with six additional sealed cases): ``apin_eval.frontier_eval`` runs the submission in the sealed pipe-oracle
+- ``posterior / cpu-1 / frontier*`` (19 individual boards and the combined ``frontier``
+  board with eight additional sealed cases): ``apin_eval.frontier_eval`` runs the submission in the sealed pipe-oracle
   worker (network + Landlock confinement, one pinned CPU) against secret-salted affine
   reparameterizations (``APIN_SEALED_HOLDOUT_SALT``), and posts the continuous ``open_score``
   as ``primary_score``.
-- ``posterior / cpu-1|cpu-N / stan_core``: runs ONLY the untrusted submission inside the
-  OS-confined Rust ``apin-broker`` (Landlock + seccomp + stripped worker environment) and scores
-  the returned draws in this trusted parent process via ``apin_eval.scorer.score_benchmark``.
 
 Typical usage on a Google Colab Ultra CPU runtime:
 
     export APIN_FLYWHEEL_TOKEN="apfw_..."   # contributor or admin token (never commit)
     uv run python scripts/colab_verify_worker.py --profile cpu-1 --max-jobs 20 --max-runtime-seconds 1800
 
-    # VPS daemon: drain every Frontier board, then stan_core, forever:
+    # VPS daemon: drain every Frontier board, forever:
     uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all
 
     # Dry-run queue inspection without claiming a lease:
@@ -41,9 +38,7 @@ import hashlib
 import json
 import math
 import os
-import statistics
 import sys
-import tempfile
 import time
 import urllib.error
 from pathlib import Path
@@ -57,25 +52,16 @@ from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES  # noqa: E402
 from harness import flywheel  # noqa: E402
 
 EVAL_DIGEST = "v3-arena-v1"
-FRONTIER_EVAL_DIGEST = "v3-frontier-open-v2"
+FRONTIER_EVAL_DIGEST = "v3-suite-open"
 FRONTIER_LANES: tuple[tuple[str, str, str], ...] = tuple(
     ("posterior", "cpu-1", suite) for suite in sorted(OPEN_ENDED_FRONTIER_SUITES)
 )
-SUPPORTED_LANES: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        *FRONTIER_LANES,
-        ("posterior", "cpu-1", "stan_core"),
-        ("posterior", "cpu-N", "stan_core"),
-    }
-)
+SUPPORTED_LANES = frozenset(FRONTIER_LANES)
 
 
 def lanes_for(profile: str, suite: str) -> list[tuple[str, str, str]]:
-    """Lanes one worker drains, in order: Frontier boards first, then stan_core."""
-    if suite != "all":
-        return [("posterior", profile, suite)]
-    frontier = [lane for lane in FRONTIER_LANES if lane[1] == profile]
-    return frontier + [("posterior", profile, "stan_core")]
+    """Only sealed, canonical boards are executable by this single-core worker."""
+    return [lane for lane in FRONTIER_LANES if lane[1] == profile and suite in ("all", lane[2])]
 
 
 def _detect_runtime_meta(profile: str) -> dict[str, Any]:
@@ -85,147 +71,6 @@ def _detect_runtime_meta(profile: str) -> dict[str, Any]:
         "cpu_count": os.cpu_count() or 1,
         "colab": bool(os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU")),
         "colab_release": os.environ.get("COLAB_RELEASE_TAG") or None,
-    }
-
-
-def _evaluate_stan_core_via_broker(
-    *,
-    source_code: str,
-    method_id: str,
-    profile: str,
-    n_replicates: int = 3,
-    max_seconds: float = 16.0,
-) -> dict[str, Any] | None:
-    """Run untrusted Python submission strictly inside the OS-confined Rust apin-broker,
-    then score returned draws in this trusted parent process using apin_eval.scorer.
-
-    Returns ``None`` on broker infrastructure/confinement ``setup_error`` so the caller
-    leaves the lease available for another verifier rather than posting a false dispute.
-    """
-    from apin_eval.broker import run_python_submission_via_broker
-    from apin_eval.contracts import DEFAULT_RUNGS, BudgetSpec, RunSubmission
-    from apin_eval.panels import build_core_panel
-    from apin_eval.scorer import score_benchmark
-
-    # Match established stan_core standings budgets (scripts/colab_bench_cpu_baselines.py).
-    cpu_budgets: tuple[BudgetSpec, ...] = (
-        BudgetSpec(name="b_fast", max_seconds=1.0, weight=1.0),
-        BudgetSpec(name="b_std", max_seconds=5.0, weight=1.0),
-        BudgetSpec(name="b_high", max_seconds=15.0, weight=1.0),
-    )
-
-    workers = 1 if profile == "cpu-1" else max(1, min(8, os.cpu_count() or 1))
-    panel = build_core_panel(include_exact=False, include_stan=True)
-    stan_cases: list[tuple[Any, Path]] = []
-    for pc in panel:
-        so_path = Path(pc.target.library)
-        stan_cases.append((pc, so_path))
-
-    subs: list[RunSubmission] = []
-    wall_times: list[float] = []
-    failures: list[str] = []
-
-    with tempfile.TemporaryDirectory(prefix="apin-verify-") as tmp:
-        sub_file = Path(tmp) / "submission.py"
-        sub_file.write_text(source_code, encoding="utf-8")
-
-        for r in range(n_replicates):
-            for ci, (pc, so_path) in enumerate(stan_cases):
-                res = run_python_submission_via_broker(
-                    sub_file,
-                    so_path=so_path,
-                    data_path=pc.target.data_path,
-                    workers=workers,
-                    max_draws=800,
-                    max_evaluations=100_000,
-                    max_seconds=max_seconds,
-                    seed=9100 + r * 100 + ci * 10,
-                    strict_sandbox=True,
-                )
-                if res.status == "setup_error":
-                    print(
-                        f"[verify] broker setup_error on {pc.case_id}: {res.error} (skipping verdict)",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    return None
-                wall_times.append(float(res.wall_seconds))
-                if res.status == "ok" and res.draws is not None:
-                    try:
-                        c_mat, lw, lp_vals, counts = pc.eval_unconstrained(
-                            res.draws, res.log_weights, res.oracle_counts
-                        )
-                        subs.append(
-                            RunSubmission(
-                                case_id=pc.case_id,
-                                method_id=method_id,
-                                run_id=r,
-                                wall_seconds=res.wall_seconds,
-                                status="ok",
-                                draws=c_mat,
-                                log_weights=lw,
-                                lp=lp_vals,
-                                oracle_counts=counts,
-                            )
-                        )
-                    except Exception as exc:
-                        failures.append(f"{pc.case_id}: {exc}")
-                        subs.append(
-                            RunSubmission(
-                                case_id=pc.case_id,
-                                method_id=method_id,
-                                run_id=r,
-                                wall_seconds=res.wall_seconds,
-                                status="invalid",
-                                error=str(exc),
-                            )
-                        )
-                else:
-                    st_map = res.status if res.status in ("timeout", "crash", "oom", "invalid") else "crash"
-                    failures.append(f"{pc.case_id}: {st_map} ({res.error or 'no error'})")
-                    subs.append(
-                        RunSubmission(
-                            case_id=pc.case_id,
-                            method_id=method_id,
-                            run_id=r,
-                            wall_seconds=res.wall_seconds,
-                            status=st_map,
-                            error=res.error,
-                        )
-                    )
-
-    report = score_benchmark(
-        [pc.case_spec for pc, _ in stan_cases],
-        subs,
-        budgets=cpu_budgets,
-        rungs=DEFAULT_RUNGS,
-    )
-    ok_runs = [s for s in subs if s.status == "ok"]
-    if not ok_runs:
-        mode = "timeout" if any(s.status == "timeout" for s in subs) else "invalid"
-        return {
-            "passed": False,
-            "failure_mode": mode,
-            "note": f"All brokered runs failed ({'; '.join(failures[:3])}).",
-        }
-
-    def _rung(name: str) -> float:
-        val = report.weighted_avg_by_rung.get((method_id, name))
-        return round(float(val), 6) if val is not None else 0.0
-
-    s_exp = _rung("Exploratory")
-    s_std = _rung("Standard")
-    s_prec = _rung("Precision")
-    wall_med = round(float(statistics.median(wall_times)), 6) if wall_times else 0.0
-    return {
-        "passed": True,
-        "primary_score": s_std,
-        "s_exploratory": s_exp,
-        "s_standard": s_std,
-        "s_precision": s_prec,
-        "wall_s_median": wall_med,
-        "n_replicates": n_replicates,
-        "note": f"Verified via OS-confined apin-broker on {profile}/stan_core ({len(stan_cases)} Stan models x {n_replicates} reps).",
     }
 
 
@@ -250,25 +95,7 @@ def _paired_frontier_payload(res: dict[str, Any], sub: dict[str, Any] | None = N
         out["paired_log_ratio_median"] = round(med, 6)
         out["paired_log_ratio_ci_lo"] = round(lo, 6)
         out["paired_log_ratio_ci_hi"] = round(hi, 6)
-    else:
-        cases = res.get("cases") or []
-        scores = [
-            float(c["open_score"])
-            for c in cases
-            if isinstance(c, dict) and isinstance(c.get("open_score"), (int, float)) and math.isfinite(float(c["open_score"]))
-        ]
-        if scores:
-            med = float(statistics.median(scores))
-            half = (1.96 * float(statistics.stdev(scores)) / math.sqrt(len(scores))) if len(scores) >= 2 else 0.0
-            out["paired_log_ratio_median"] = round(med, 6)
-            out["paired_log_ratio_ci_lo"] = round(med - half, 6)
-            out["paired_log_ratio_ci_hi"] = round(med + half, 6)
-        elif isinstance(res.get("primary_score"), (int, float)) and math.isfinite(float(res["primary_score"])):
-            val = round(float(res["primary_score"]), 6)
-            out["paired_log_ratio_median"] = val
-            out["paired_log_ratio_ci_lo"] = val
-            out["paired_log_ratio_ci_hi"] = val
-
+    # A lone candidate score is not a paired comparison against an incumbent.
     if isinstance(res.get("bias_ess_per_1k_evals"), (int, float)) and math.isfinite(float(res["bias_ess_per_1k_evals"])):
         out["bias_ess_per_1k_evals"] = max(0.0, round(float(res["bias_ess_per_1k_evals"]), 6))
     return out
@@ -312,7 +139,7 @@ def _evaluate_frontier_sealed(
         "passed": True,
         **{k: res[k] for k in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates")},
         **paired,
-        "metrics": {"cases": res["cases"], "open_ended": res["open_ended"]},
+        "metrics": {k: res[k] for k in ("cases", "open_ended", "n_cases", "debiased_bias_ess", "bias_ess", "open_score") if k in res},
         "eval_digest": FRONTIER_EVAL_DIGEST,
         "note": (
             f"Verified on salted posterior/cpu-1/{suite} in the sealed pipe-oracle worker "
@@ -374,9 +201,9 @@ def process_one_lease(
 
     # Pre-select eligible inline-source queued items BEFORE leasing so artifact-only or
     # unsupported-language jobs are never leased and stranded until expiry (Frontier boards take
-    # Python or single-file Rust; stan_core takes Python). Try candidates in order, skipping
+    # Python or single-file Rust). Try candidates in order, skipping
     # self-verification (403) and concurrent claim conflicts (409).
-    languages = ("python", "rust") if suite in OPEN_ENDED_FRONTIER_SUITES else ("python",)
+    languages = ("python", "rust")
     queue = flywheel.verify_queue(
         arena=arena,
         profile=profile,
@@ -445,7 +272,6 @@ def process_one_lease(
     sub_arena = str(lease.get("arena") or arena)
     sub_profile = str(lease.get("hardware_profile") or profile)
     sub_suite = str(lease.get("suite") or suite)
-    method_id = str(sub.get("method") or sub_id)
 
     if (sub_arena, sub_profile, sub_suite) not in SUPPORTED_LANES:
         print(
@@ -493,26 +319,14 @@ def process_one_lease(
         )
         return False
 
-    if language_of.get(sub_id, "python") != "python" and sub_suite not in OPEN_ENDED_FRONTIER_SUITES:
-        print(f"[verify] skipping {language_of[sub_id]} submission {sub_id} on non-Frontier lane {sub_suite}", file=sys.stderr, flush=True)
-        return False
-    if sub_suite in OPEN_ENDED_FRONTIER_SUITES:
-        verdict = _evaluate_frontier_sealed(
-            source_code=source_body,
-            suite=sub_suite,
-            n_replicates=n_replicates,
-            max_seconds=max_seconds,
-            language=language_of.get(sub_id, "python"),
-            sub=sub,
-        )
-    else:
-        verdict = _evaluate_stan_core_via_broker(
-            source_code=source_body,
-            method_id=method_id,
-            profile=sub_profile,
-            n_replicates=n_replicates,
-            max_seconds=max_seconds,
-        )
+    verdict = _evaluate_frontier_sealed(
+        source_code=source_body,
+        suite=sub_suite,
+        n_replicates=n_replicates,
+        max_seconds=max_seconds,
+        language=language_of.get(sub_id, "python"),
+        sub=sub,
+    )
     if verdict is None:
         return False
 
@@ -599,12 +413,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Automated OS-confined apin Flywheel verification worker (Colab CPU or Linux host)."
     )
     ap.add_argument("--arena", default="posterior", choices=("posterior",), help="Arena to verify (default: posterior)")
-    ap.add_argument("--profile", default="cpu-1", choices=("cpu-1", "cpu-N"), help="Hardware profile (default: cpu-1)")
+    ap.add_argument("--profile", default="cpu-1", choices=("cpu-1",), help="Hardware profile (default: cpu-1)")
     ap.add_argument(
         "--suite",
         default="all",
-        choices=("all", "stan_core", *sorted(OPEN_ENDED_FRONTIER_SUITES)),
-        help="Suite to verify; 'all' drains every Frontier board, then stan_core (default: all)",
+        choices=("all", *sorted(OPEN_ENDED_FRONTIER_SUITES)),
+        help="Suite to verify; 'all' drains every Frontier board (default: all)",
     )
     ap.add_argument("--replicates", type=int, default=3, help="Replicates per case (default: 3)")
     ap.add_argument("--max-seconds", type=float, default=16.0, help="Per-run wall limit in seconds (default: 16.0 to cover 15s b_high budget)")

@@ -39,14 +39,10 @@
     const body = visible.map(v => {
       const [name, dim] = describeView(v);
       const [base, record, count] = summary(v);
-      const pm = primaryMetric(v);
       const value = r => {
         if (!r) return "—";
         const main = formatPrimary(v, r.primary_score);
-        const prec = pm.key === "s_standard" && Number.isFinite(r.s_precision)
-          ? `<small>Precision ↑ ${percent(r.s_precision)}</small>`
-          : "";
-        return `<span title="${esc(r.method)}">${main}</span>${prec}`;
+        return `<span title="${esc(r.method)}">${main}</span>`;
       };
       const device = (record ?? base)?.metrics?.hardware_device;
       const trackLabel = device ? `${v.arena} / ${v.hardware_profile} (${device})` : `${v.arena} / ${v.hardware_profile}`;
@@ -88,10 +84,6 @@
       `uv run apin bench my_sampler.py --board ${suite}`,
       `uv run apin submit my_sampler.py --board ${suite} --name my_sampler --agent <harness> --model <exact_model> --summary "Describe the complete method"`,
     ] : [`uv run apin leaderboard --arena ${arena} --profile ${hardware_profile} --suite ${suite}`];
-    if (lines.length === 1 && !archived(v)) {
-      if (["evidence", "audit", "sbi", "amortized"].includes(arena)) lines.unshift(`uv run apin arenas --arena ${arena}`);
-      if (["optimum", "pde"].includes(arena)) lines.unshift(`uv run apin ${arena}`);
-    }
     return lines.map((cmd, i) => `<div class="command"><code id="cmd${i}">${esc(cmd)}</code><button data-copy="cmd${i}">Copy</button></div>`).join("") +
       (!archived(v) && !isOpen(v) ? '<a href="/docs/#http">Submit via POST /api/submissions</a>' : "");
   }

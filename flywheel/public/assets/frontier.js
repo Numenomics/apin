@@ -12,12 +12,6 @@
     const lo = String(name || "").toLowerCase();
     return lo === "python" ? "Python" : lo === "rust" ? "Rust" : esc(name || "—");
   };
-  const reliability = value => {
-    if (value === "silent_fail") return '<span class="badge" data-reliability="silent_fail">silent_fail</span>';
-    if (value === "abstain") return '<span class="badge" data-reliability="abstain">abstain</span>';
-    if (value === "ok") return '<span class="badge" data-reliability="ok">ok</span>';
-    return esc(value ?? "—");
-  };
   const agent = r => {
     const m = r.agent_model || r.model_id;
     const h = r.agent_harness;
@@ -69,7 +63,12 @@
     }
     const names = {
       case_id: "Target", case: "Target", family: "Family", split: "Split", status: "Status",
-      es: "Energy score ↓", skill: "Skill ↑", log_q: "Log q ↑", wall_s: "Wall (s) ↓",
+      debiased_bias_ess: "Debiased Bias-ESS", bias_ess: "Bias-ESS", rhat: "R-hat", divergences: "Divergences",
+      diag_clean: "Clean diagnostic share", diag_clean_wilson95: "Clean · Wilson 95% CI",
+      s_standard_wilson95: "Standard · Wilson 95% CI", s_precision_wilson95: "Precision · Wilson 95% CI",
+      compile_s: "Compile (s)", warmup_s: "Warmup (s)", sampling_s: "Sample (s)",
+      mean_diff: "Mean difference", ci95_low: "95% CI low", ci95_high: "95% CI high",
+      energy: "Energy Score ↓", cov90: "90% coverage", ece: "ECE", es: "Energy Score ↓", skill: "Skill ↑", log_q: "Log q ↑", wall_s: "Wall (s) ↓",
       open_score: "Open score ↑", s_standard: "Standard ↑", s_precision: "Precision ↑",
       mean_err: "Location ↓", spread_err: "Spread ↓", tail_err: "Tails ↓",
       query_err: "Query ↓", cov_err: "Correlation ↓", asinh_mmd: "asinh-MMD ↓", diagnosis: "Diagnosis",
@@ -86,11 +85,23 @@
       return `<h3>${title}</h3>` + table(ordered.map(k => Object.hasOwn(names, k) ? names[k] : k), body, title);
     }
     html += breakdown("Case diagnostics", m.cases) + breakdown("Families", m.families);
-    if (m.matrix) html += breakdown("Pass rates by budget", Object.entries(m.matrix).map(([rung, v]) => ({ rung, ...v })));
-    if (m.by_fault_family) html += breakdown("Fault detection", Object.entries(m.by_fault_family).map(([family, v]) => ({ family, ...v })));
-    if (m.schema === "apin.run.v1") {
-      html += `<h3>Paired study</h3><p>${esc(m.case)} · ${esc(m.split)} · ${reliability(row.reliability ?? m.reliability)}</p>
-        <p>${metricLabel("rmst_s")} ${walls(m.rmst_s)} · ${metricLabel("bias_ess")} ${score(m.bias_ess)}</p>`;
+    if (m.paired_contrasts) {
+      const pairs = Array.isArray(m.paired_contrasts) ? m.paired_contrasts :
+        Object.entries(m.paired_contrasts).map(([comparator, delta]) => ({ comparator, ...delta }));
+      html += breakdown(row.arena === "posterior" ? "Paired Open Score differences · method minus comparator · 95% CI" :
+        "Paired Energy Score differences · hero minus comparator · 95% CI", pairs);
+    }
+    if (row.arena === "posterior") {
+      if (Array.isArray(m.cases) && m.cases.some(c => c?.score_basis === "aggregate RMSE projection")) {
+        html += "<p>Suite estimate from aggregate Bias-ESS and median wall time. Individual run errors were unavailable.</p>";
+      }
+      html += `<p>Paper 18 · Debiased Bias-ESS ${score(m.debiased_bias_ess)} · Bias-ESS ${score(m.bias_ess)}
+        · R-hat ${score(m.rhat)} · Divergences ${score(m.divergences)} · Clean ${percent(m.diag_clean)}</p>
+        <p>Compile ${walls(m.compile_s)} · Warmup ${walls(m.warmup_s)} · Sample ${walls(m.sampling_s)}</p>`;
+    }
+    html += '<p><a href="https://eval.numenomics.com/">Evaluation Suite</a> · A dash indicates an unreported diagnostic.</p>';
+    if (row.arena === "amortized") {
+      html += `<p>90% coverage ${percent(m.coverage_90)} · ECE ${score(m.ece)}</p>`;
     }
     if (Object.keys(m).length) html += `<details><summary>All reported metrics</summary><pre>${esc(JSON.stringify(m, null, 2))}</pre></details>`;
     return html || "<p>No case diagnostics available for this run.</p>";
@@ -136,7 +147,7 @@
     dialog.scrollTop = 0;
     let local = rows.find(r => r.id === id);
     const path = "submissions/" + encodeURIComponent(id);
-    if (local?.source === "baseline_snapshot") {
+    if (local && (local.source === "baseline_snapshot" || id.startsWith("snap:"))) {
       try {
         const safe = `${local.arena}__${local.hardware_profile}__${local.suite}`.replace(/[^A-Za-z0-9_.-]+/g, "_") + ".json";
         const bres = await fetch(`/data/boards/${safe}`, { signal: AbortSignal.timeout(6000) });
@@ -164,7 +175,7 @@
     const sPrec = row.s_precision ?? row.claimed_metrics?.s_precision;
     const sStd = row.s_standard ?? row.claimed_metrics?.s_standard;
     const rungSummary = [
-      Number.isFinite(sStd) && primaryMetric(row).key !== "s_standard" ? `${metricLabel("s_standard")} ${percent(sStd)}` : "",
+      Number.isFinite(sStd) ? `${metricLabel("s_standard")} ${percent(sStd)}` : "",
       Number.isFinite(sPrec) ? `${metricLabel("s_precision")} ${percent(sPrec)}` : "",
     ].filter(Boolean).join(" · ");
     content.innerHTML = `<h2>${methodName(row.method)}</h2>
@@ -294,13 +305,12 @@
 
     const items = [];
     if (primaryHolder) {
-      const precNote = pm.key === "s_standard" && Number.isFinite(primaryHolder.s_precision)
-        ? ` · ${metricLabel("s_precision")} ${percent(primaryHolder.s_precision)}`
-        : "";
+      const count = primaryHolder.metrics?.n_cases ?? primaryHolder.metrics?.n_families;
+      const coverage = Number.isFinite(count) ? ` · ${count} cases` : "";
       items.push(`<div class="stat-cell">
         <span class="stat-label">${leader ? "Verified frontier" : "Leading baseline"} (${esc(pm.label)})</span>
         <span class="stat-val"><strong>${format(primaryHolder.primary_score)}</strong> ${methodName(primaryHolder.method)}</span>
-        <small>${esc(primaryHolder.author)}${precNote}</small>
+        <small>${esc(primaryHolder.author)}${coverage}</small>
       </div>`);
     }
     if (numRef) {
@@ -528,9 +538,8 @@
         const refItems = part.refsAll.map(r => {
           const kind = referenceKind(r);
           const tag = kind === "external" ? "External SOTA" : kind === "numenomics" ? "Numenomics" : "Baseline";
-          const prec = pm.key === "s_standard" && Number.isFinite(r.s_precision) ? ` · ${metricLabel("s_precision")} ${percent(r.s_precision)}` : "";
           return `<li><button class="link" data-base="${esc(r.id)}"><span class="swatch swatch-${kind === "numenomics" ? "num" : kind === "external" ? "ext" : "bench"}" aria-hidden="true"></span>${methodName(r.method)}</button>
-            <span>${esc(tag)} · <strong>${format(r.primary_score)}</strong>${prec}</span></li>`;
+            <span>${esc(tag)} · <strong>${format(r.primary_score)}</strong></span></li>`;
         }).join("");
         refsDrawer.innerHTML = `<details class="all-refs"><summary>All reference methods (${part.refsAll.length})</summary><ul>${refItems}</ul></details>`;
       } else {
@@ -652,20 +661,12 @@
     }
   }
 
-  function standings(root, view, rows, choose, paired) {
+  function standings(root, view, rows, choose) {
     const pm = primaryMetric(view);
-    const standard = pm.key === "s_standard";
-    const showStandard = !standard && !lower(view);
-    const hasPrecision = rows.some(r => Number.isFinite(r.s_precision ?? r.claimed_metrics?.s_precision));
-    const showPrecision = standard && hasPrecision;
-    const heads = paired
-      ? ["#", "Method", "Reliability", metricLabel("bias_ess"), metricLabel("rmst_s"), metricLabel("s_standard"), metricLabel("wall_s")]
-      : [
-          "#", "Method", "Author / model", pm.label,
-          ...(showStandard ? [metricLabel("s_standard")] : []),
-          ...(showPrecision ? [metricLabel("s_precision")] : []),
-          "Reliability", metricLabel("wall_s"), "Language", "Provenance",
-        ];
+    const posterior = view.arena === "posterior";
+    const heads = ["#", "Method", "Author / model", pm.label, "Cases",
+      ...(posterior ? ["Debiased Bias-ESS", "Bias-ESS", "Standard", "Precision"] : ["90% coverage"]),
+      metricLabel("wall_s"), "Language", "Provenance"];
 
     const render = () => {
       const showBaselines = $("#baselines")?.checked ?? true;
@@ -676,7 +677,6 @@
       );
       shown.sort((a, b) =>
         Number(verified(b)) - Number(verified(a)) ||
-        (paired && (a.metrics?.rank ?? Infinity) - (b.metrics?.rank ?? Infinity)) ||
         (verified(a) && verified(b)
           ? rank(a, b)
           : (lower(view) ? 1 : -1) * ((runScore(a) ?? (lower(view) ? Infinity : -Infinity)) - (runScore(b) ?? (lower(view) ? Infinity : -Infinity))) || chronological(a, b))
@@ -687,7 +687,6 @@
         const official = verified(r);
         if (official) verifiedRank += 1;
         const value = runScore(r);
-        const rel = r.reliability ?? r.metrics?.reliability ?? null;
         const refKind = referenceKind(r);
         const refBadge = refKind === "external"
           ? ' <span class="badge badge-ext">external SOTA</span>'
@@ -697,14 +696,7 @@
               ? ' <span class="badge">baseline</span>'
               : "";
         const method = `<td><button class="link">${methodName(r.method)}</button>${refBadge}</td>`;
-        if (paired) {
-          const m = r.metrics ?? {};
-          return `<tr data-id="${esc(r.id)}">
-            <td>${official ? esc(m.rank ?? i + 1) : "—"}</td>${method}
-            <td>${reliability(rel)}</td><td>${score(m.bias_ess)}</td>
-            <td>${walls(m.rmst_s)}</td><td>${percent(r.s_standard)}</td>
-            <td>${walls(r.wall_s_median)}</td></tr>`;
-        }
+        const m = r.metrics ?? r.claimed_metrics ?? {};
         const sStd = official ? r.s_standard : (r.claimed_metrics?.s_standard ?? r.s_standard);
         const sPrec = official ? r.s_precision : (r.claimed_metrics?.s_precision ?? r.s_precision);
         const prov = official
@@ -713,9 +705,9 @@
         return `<tr data-id="${esc(r.id)}" class="${official ? "" : "row-claimed"}">
           <td>${official ? verifiedRank : "—"}</td>${method}
           <td>${identity(r)}</td><td><strong>${formatPrimary(view, value)}</strong></td>
-          ${showStandard ? `<td>${percent(sStd)}</td>` : ""}
-          ${showPrecision ? `<td>${percent(sPrec)}</td>` : ""}
-          <td>${reliability(rel)}</td>
+          <td>${esc(m.n_cases ?? m.n_families ?? m.cases?.length ?? "—")}</td>
+          ${posterior ? `<td>${score(m.debiased_bias_ess)}</td><td>${score(m.bias_ess)}</td>
+            <td>${percent(sStd)}</td><td>${percent(sPrec)}</td>` : `<td>${percent(m.coverage_90 ?? m.mean_coverage_90)}</td>`}
           <td>${walls(official ? r.wall_s_median : r.claimed_wall_s)}</td>
           <td>${language(r.language || "—")}</td>
           <td>${esc(prov)}</td></tr>`;
@@ -751,9 +743,8 @@
     const rows = live ?? saved.runs.filter(r => viewKey(r) === viewKey(view));
     const source = saved ? esc(saved.label) : "Live progression (verified + self-reported)";
 
-    const hasStudy = r => r.metrics?.schema === "apin.run.v1";
-    const paired = rows.some(hasStudy) || archived(view);
-    if (paired && live !== null && opts.rows == null) await loadStudyMetrics(view, rows);
+    const paired = archived(view);
+    if (mode !== "overview" && live !== null && opts.rows == null) await loadStudyMetrics(view, rows);
     if (current !== version) return null;
 
     const plans = [...new Set(rows.map(r => r.metrics?.plan_id).filter(Boolean))];
@@ -789,7 +780,7 @@
       <small>${source} · ${esc(viewKey(view))}${plans.length ? " · Plan " + esc(plans.join(", ")) : ""}</small>
       ${paired ? '<p>See <a href="https://eval.numenomics.com/">Eval</a> for full Cascade release comparisons.</p>' : ""}`;
     if (!paired) observer = chart(root.querySelector("#progression"), view, rows, choose);
-    standings(root.querySelector("#results"), view, rows, choose, rows.some(hasStudy));
+    standings(root.querySelector("#results"), view, rows, choose);
     if (sub) choose(sub);
     return rows;
   }

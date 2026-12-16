@@ -42,6 +42,49 @@ mod tests {
     }
 
     #[test]
+    fn uncapped_protocol_still_meters_batches_and_wall_time() {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        let target = SyntheticGaussianTarget::new(2, 1);
+        let cfg = RunConfig {
+            max_evaluations: 0,
+            max_seconds: 0.0,
+            require_confinement: false,
+            ..Default::default()
+        };
+        let handle = thread::spawn(move || {
+            send_frame(&mut child, TAG_HANDSHAKE_READY, br#"{"requires":[]}"#, None).unwrap();
+            let (tag, payload) = recv_frame(&mut child, None).unwrap();
+            assert_eq!(tag, TAG_CMD_APPROXIMATE);
+            assert_eq!(&payload[8..24], &[0; 16]);
+            let points = bytes_from_f64_slice(&[0.0; 8]);
+            for _ in 0..10 {
+                send_frame(&mut child, TAG_OP_DENSITY_BATCH, &points, None).unwrap();
+                assert_eq!(recv_frame(&mut child, None).unwrap().0, TAG_VAL_DENSITY_BATCH);
+            }
+            let mut resp = Vec::new();
+            for n in [4u32, 2, 0] {
+                resp.extend_from_slice(&n.to_le_bytes());
+            }
+            resp.extend_from_slice(&points);
+            send_frame(&mut child, TAG_RESP_APPROX_BIN, &resp, None).unwrap();
+        });
+        let result = serve_connection(&mut parent, &target, &cfg).summary;
+        handle.join().unwrap();
+        assert_eq!(result.status, "ok");
+        assert!(!result.budget_exceeded);
+        assert_eq!((result.n_density, result.batch_calls), (40, 10));
+        assert!(result.wall_seconds > 0.0);
+    }
+
+    #[test]
+    fn positive_deadline_still_limits_handshake() {
+        let (mut parent, _child) = UnixStream::pair().unwrap();
+        let target = SyntheticGaussianTarget::new(2, 1);
+        let cfg = RunConfig { max_seconds: 0.01, max_evaluations: 0, ..Default::default() };
+        assert_eq!(serve_connection(&mut parent, &target, &cfg).summary.status, "timeout");
+    }
+
+    #[test]
     fn protocol_enforces_capabilities_and_sticky_budget() {
         let (mut parent, mut child) = UnixStream::pair().unwrap();
         let target = SyntheticGaussianTarget::new(3, 2);

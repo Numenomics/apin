@@ -6,8 +6,8 @@ The dashboard reads schema-3 releases. This script builds one from the
 and the ``v3.2-colab-gpu-t4`` GPU lane documents in ``flywheel/baselines``.
 
 The input list fixes release membership and order. The exporter checks per-case
-aggregates against the seed records and verifies the evidence for exclusions.
-CPU records lack R-hat and divergences. Keep those diagnostics and their gate
+aggregates against the seed records.
+Preserve per-seed diagnostics where available and leave unmeasured diagnostics
 null. A zero evaluation count means the runner did not report one.
 
 The apin block preserves unrounded case medians. Compute rates from those
@@ -28,16 +28,21 @@ import pathlib
 import re
 import statistics
 import sys
-from collections.abc import Callable
+from collections import Counter
 from typing import Any
 
+# Also works under the isolated system Python used by the release check.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from harness.models import PDB_DIMENSIONS, posteriordb_splits
+
+PDB_SPLITS = posteriordb_splits()
 REV = "v052_sota"
 DATE = "2026-12-15"
 LABEL = "Numenomics v0.5.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
-MAX_BYTES = 240_000
+MAX_BYTES = 1_200_000  # eight paired blocks with per-seed diagnostic evidence
 MAX_SBI_BYTES = 180_000
 MAX_PFN_BYTES = 150_000
 
@@ -69,7 +74,21 @@ CPU_FILE_SPECS = (
     ("dev", "sota_bakeoff_cpun_dev.json", None),
     ("val", "sota_bakeoff_cpun_val.json", None),
     ("holdout", "sota_bakeoff_cpun_holdout.json", None),
+    *((split, f"sota_bakeoff_{lane}_{split}.json", profile)
+      for lane, profile in (("cpu1", "cpu-1"), ("cpun", None)) for split in PDB_SPLITS),
 )
+
+
+def cpu_file_specs(directory: pathlib.Path, *, require_complete=False):
+    """Legacy snapshots predate the posteriordb studies. Require all four on publication."""
+    for split, name, profile in CPU_FILE_SPECS:
+        if split in PDB_SPLITS and not (directory / name).is_file():
+            if require_complete:
+                raise ValueError(f"{name}: missing posteriordb study")
+            continue
+        yield split, name, profile
+
+
 CPU_FILES = (
     ("cpu-1/dev", "sota_bakeoff_cpu1_dev.json"),
     ("cpu-1/val", "sota_bakeoff_cpu1_val.json"),
@@ -97,7 +116,18 @@ CLASSICAL_FRIENDS = (
 )
 BNN_FRIENDS = ("friends_bnn_xor_moons", "friends_breast_cancer_bnn", "friends_digits_bnn")
 
-IID_SIZES = {"none": 0, "Exploratory": 15, "Intermediate": 62, "Standard": 250, "Precision": 1000}
+def iid_sizes_for(n_draws: int = 1000) -> dict[str, int]:
+    n = max(32, int(n_draws))
+    return {
+        "none": 0,
+        "Exploratory": max(8, n // 64),
+        "Intermediate": max(16, n // 16),
+        "Standard": max(32, n // 4),
+        "Precision": n,
+    }
+
+
+IID_SIZES = iid_sizes_for(1000)
 RUNG_LADDER = tuple(IID_SIZES)
 WALL_TOL = 5e-4
 EVALS_TOL = 1.0
@@ -167,6 +197,8 @@ def compact_counts(counts: dict[str, Any], ladder: tuple[str, ...] = RUNG_LADDER
 
 def dim_of(case_id: str) -> int | None:
     """Dimension encoded in a case id such as ``ill_cond_gaussian_100d``; None when absent."""
+    if case_id in PDB_DIMENSIONS:
+        return PDB_DIMENSIONS[case_id]
     match = re.search(r"_(\d+)d$", case_id)
     return int(match.group(1)) if match else None
 
@@ -199,7 +231,43 @@ def doc_seeds(doc: dict[str, Any]) -> int:
     return SEEDS
 
 
-def load_run_dynamic(path: pathlib.Path, expected_split: str, expected_profile: str | None = None) -> tuple[dict[str, Any], str]:
+def assert_no_runtime_failures(doc: dict[str, Any], label: str = "release") -> None:
+    """Mirror the orchestrator's publication check without importing the scientific stack."""
+    n = int(doc.get("n_seeds", doc_seeds(doc)))
+    for run in doc.get("runs", []):
+        if run.get("status", "ok") != "ok":
+            raise ValueError(f"{label}: runtime failure {run.get('status')}")
+    if "cases" in doc:
+        for case in doc["cases"].values():
+            for method, cell in case["methods"].items():
+                counts = cell.get("status", cell.get("counts"))
+                if (counts not in ({"ok": n}, {"unavailable": n}) or cell.get("n", n) != n
+                        or cell.get("missing_seeds")):
+                    raise ValueError(f"{label}: {method}: incomplete or failed seeds {counts}")
+        if "cells" not in doc and doc["cases"] and n > 0:
+            return
+    cases, methods = doc["case_ids"], doc["methods"]
+    expected = {f"b{b:04d}-m{m}" for b in range(n * len(cases)) for m in range(len(methods))}
+    cells = doc.get("cells") or []
+    if (n < 1 or not expected or doc.get("n_missing") or doc.get("missing_cells")
+            or doc.get("n_cells_planned", len(expected)) != len(expected)
+            or doc.get("n_cells_collected", len(cells)) != len(cells)
+            or len(cells) != len(expected) or {r[0] for r in cells} != expected):
+        raise ValueError(f"{label}: incomplete evaluation: missing or duplicate seed cells")
+    statuses = {row[0]: row[1] for row in cells}
+    for row in cells:
+        if row[1] not in ("ok", "unavailable"):
+            raise ValueError(f"{label}: {row[0]}: runtime failure {row[1]}, fix and rerun")
+    for ci, cid in enumerate(cases):
+        for mi, method in enumerate(methods):
+            agg = doc.get("per_case", {}).get(cid, {}).get(method, {})
+            counts = agg.get("status")
+            actual = Counter(statuses[f"b{b * len(cases) + ci:04d}-m{mi}"] for b in range(n))
+            if counts != actual or len(actual) != 1 or agg.get("n", n) != n:
+                raise ValueError(f"{label}: {cid}/{method}: incomplete or failed seeds {counts}")
+
+
+def load_run_dynamic(path: pathlib.Path, expected_split: str, expected_profile: str | None = None, *, require_complete=False) -> tuple[dict[str, Any], str]:
     """Read one ``apin.run.v1`` document and resolve its ``<hardware_profile>/<split>`` suite."""
     doc = _read(path)
     if doc.get("schema") != RUN_SCHEMA:
@@ -216,6 +284,15 @@ def load_run_dynamic(path: pathlib.Path, expected_split: str, expected_profile: 
             f"{path.name}: quarantined shards {doc.get('quarantined_shards')!r}; "
             "a drift-quarantined document cannot be exported"
         )
+    if split in PDB_SPLITS:
+        expected = set(PDB_SPLITS[split])
+        cases = doc.get("case_ids", [])
+        if set(cases) != expected or len(cases) != len(expected) or set(doc.get("per_case", {})) != expected:
+            raise ValueError(f"{path.name}: target set differs from the {split} split")
+        if "_cpun_" in path.name and prof == "cpu-1":
+            raise ValueError(f"{path.name}: expected a multicore hardware profile")
+    if require_complete or doc.get("budget", {}).get("package_defaults"):
+        assert_no_runtime_failures(doc, label=path.name)
     return doc, f"{prof}/{split}"
 
 
@@ -280,6 +357,7 @@ def decode_cells(doc: dict[str, Any], name: str) -> dict[tuple[str, str], list[d
 def cross_check(doc: dict[str, Any], cells: dict[tuple[str, str], list[dict[str, Any]]], name: str) -> None:
     """Every ``per_case`` aggregate must summarise exactly the decoded ``cells`` rows."""
     per_case = doc.get("per_case") or {}
+    sizes = iid_sizes_for(int(doc.get("n_draws") or 1000))
     for case in doc["case_ids"]:
         for method in doc["methods"]:
             where = f"{name}: {case}/{method}"
@@ -298,7 +376,7 @@ def cross_check(doc: dict[str, Any], cells: dict[tuple[str, str], list[dict[str,
             rungs: dict[str, int] = {}
             for r in usable:
                 rung = str(r["rung"] or "none")
-                if rung not in IID_SIZES or r["n_rel"] is None or not 0 <= r["n_rel"] <= IID_SIZES[rung]:
+                if rung not in sizes or r["n_rel"] is None or not 0 <= r["n_rel"] <= sizes[rung]:
                     raise ValueError(f"{where}: invalid n_rel for {rung}")
                 rungs[rung] = rungs.get(rung, 0) + 1
             if rungs != agg.get("rungs"):
@@ -351,6 +429,14 @@ def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
         "compile_s": agg.get("median_compile_s"),
         "rmst_s": agg.get("rmst_s"),
     }
+    for key in ("open_score", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "debiased_worst_risk", "debiased_worst_risk_se"):
+        if key in bias or key in agg:
+            out[key] = bias.get(key, agg.get(key))
+    for key in ("jit_s", "warmup_s", "sampling_s", "warmup_evals", "sampling_evals"):
+        if "median_" + key in agg:
+            out[key] = agg["median_" + key]
+    if "paired_risk_vs_numenomics" in agg or "paired_risk" in agg:
+        out["paired_risk"] = agg.get("paired_risk_vs_numenomics", agg.get("paired_risk"))
     if agg.get("evals_source"):
         out["evals_source"] = str(agg["evals_source"])
     if grad_evals is not None:
@@ -371,7 +457,9 @@ def unmeasured(n: int) -> dict[str, list[None]]:
     return {"divs": [None] * n, "max_rhat": [None] * n}
 
 
-def cpu_cell(agg: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[dict[str, Any], float | None]:
+def cpu_cell(
+    agg: dict[str, Any], rows: list[dict[str, Any]], *, sizes: dict[str, int] = IID_SIZES
+) -> tuple[dict[str, Any], float | None]:
     """Lean cell for one (case, method), plus the raw headline Bias-ESS it came from."""
     rows = sorted(rows, key=lambda r: r["seed"])
     seeds: dict[str, Any] = {
@@ -382,7 +470,7 @@ def cpu_cell(agg: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[dict[str,
     if any(v is not None for v in evals):
         seeds["evals"] = evals
     # A shorter run can pass iid@n while recording n_rel < n.
-    if any(r["n_rel"] != IID_SIZES.get(r["rung"] or "none") for r in rows):
+    if any(r["n_rel"] != sizes.get(r["rung"] or "none") for r in rows):
         seeds["n_rel"] = [r["n_rel"] for r in rows]
     seeds.update(unmeasured(len(rows)))
     raw_divs = agg.get("seed_divs")
@@ -391,11 +479,20 @@ def cpu_cell(agg: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[dict[str,
     raw_rhat = agg.get("seed_max_rhat")
     if isinstance(raw_rhat, list) and len(raw_rhat) == len(rows) and any(v is not None for v in raw_rhat):
         seeds["max_rhat"] = [r6(v) for v in raw_rhat]
+    for key in ("rung", "bias_ess", "diag_clean", "pareto_k", "kish_ess"):
+        if "seed_" + key in agg:
+            values = agg["seed_" + key]
+            if len(values) != len(rows):
+                raise ValueError(f"misaligned seed_{key} evidence")
+            seeds[key] = values
     fin_divs = [v for v in seeds["divs"] if v is not None]
     fin_rhat = [v for v in seeds["max_rhat"] if v is not None]
     gate: bool | None = None
     if fin_divs and fin_rhat:
         gate = bool(statistics.median(fin_rhat) <= 1.01 and statistics.median(fin_divs) == 0)
+    if "diag_clean" in seeds:
+        measured = [x for x in seeds["diag_clean"] if x is not None]
+        gate = all(measured) if measured else None
     cell: dict[str, Any] = {"seeds": seeds}
     context = apin_context(agg)
     if agg.get("rmst_precision_s") is not None:
@@ -414,6 +511,7 @@ def rel_block(bias: dict[str, float | None], hero: str, comparator: str) -> dict
 def cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[str, Any]]:
     cells = decode_cells(doc, name)
     cross_check(doc, cells, name)
+    sizes = iid_sizes_for(int(doc.get("n_draws") or 1000))
     methods = [canonical_method(m) for m in doc["methods"]]
     if len(set(methods)) != len(methods):
         raise ValueError(f"{name}: canonical method ids collide")
@@ -422,9 +520,13 @@ def cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[str, An
         out: dict[str, Any] = {}
         bias: dict[str, float | None] = {}
         for raw_method, method in zip(doc["methods"], methods):
-            out[method], bias[method] = cpu_cell(doc["per_case"][case][raw_method], cells[(case, raw_method)])
+            if all(r["status"] == "unavailable" for r in cells[case, raw_method]):
+                continue
+            out[method], bias[method] = cpu_cell(
+                doc["per_case"][case][raw_method], cells[(case, raw_method)], sizes=sizes
+            )
         targets.append({
-            "suite": suite, "target": case, "dim": dim_of(case), "locked_ood": False,
+            "suite": suite, "target": case, "dim": dim_of(case), "locked_ood": suite.endswith("/posteriordb_holdout"),
             "methods": out, "rel": rel_block(bias, CPU_HERO, CPU_COMPARATOR),
         })
     return targets
@@ -475,6 +577,16 @@ def gpu_cell(rec: dict[str, Any], case: str) -> tuple[dict[str, Any], float | No
             "asinh_mmd", "min_ess_bulk", "min_ess_tail", "max_split_rhat", "ok",
         )},
     }
+    for key in ("n_draws", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "reference_audit", "paired_risk"):
+        if key in row:
+            cell["apin"][key] = row[key]
+    if "seeds" in row:
+        cell["seeds"].update(row["seeds"])
+    flags = [x for x in cell["seeds"].get("diag_clean", []) if isinstance(x, bool)]
+    clean = all(flags) if flags else row.get("diag_clean", rec.get("diag_clean"))
+    if isinstance(clean, bool):
+        cell["diag_clean"] = clean
+        cell["gate"] = clean
     if rec["metrics"].get("protocol"):
         cell["apin"]["protocol"] = rec["metrics"]["protocol"]
     return cell, raw
@@ -520,7 +632,8 @@ def nn_row(case: str, method: str, cell: dict[str, Any], agg: dict[str, Any], su
         "acc_pct": r6(accuracy * 100) if accuracy is not None else None,
         "nll": summary.get("mean_nll"),
         **{key: summary.get(key) for key in ("elpd", "mean_nll", "accuracy", "ece", "brier")},
-        "timeout": int((agg.get("status") or {}).get("timeout") or 0) > 0,
+        # A partial prediction may have come from just one successful seed.
+        "timeout": "timeout" in cell["seeds"]["status"],
         "status": list(cell["seeds"]["status"]),
     }
     if evals is not None:  # <=0 = not recorded
@@ -532,6 +645,7 @@ def friends_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
     """Split the applied Friends document into classical rows and BNN predictions."""
     cells = decode_cells(doc, name)
     cross_check(doc, cells, name)
+    sizes = iid_sizes_for(int(doc.get("n_draws") or 1000))
     case_ids = doc["case_ids"]
     if sorted(case_ids) != sorted(CLASSICAL_FRIENDS + BNN_FRIENDS):
         raise ValueError(f"{name}: cases {case_ids} are not the seven Friends models")
@@ -543,7 +657,9 @@ def friends_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
         built: dict[str, tuple[dict[str, Any], dict[str, Any], float | None]] = {}
         for raw_method, method in zip(doc["methods"], methods):
             agg = doc["per_case"][case][raw_method]
-            cell, bias = cpu_cell(agg, cells[(case, raw_method)])
+            if all(r["status"] == "unavailable" for r in cells[case, raw_method]):
+                continue
+            cell, bias = cpu_cell(agg, cells[(case, raw_method)], sizes=sizes)
             built[method] = (cell, agg, bias)
         if case in BNN_FRIENDS:
             for method, (cell, agg, _) in built.items():
@@ -863,60 +979,6 @@ def pfn_ppd_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# excluded documents
-# ---------------------------------------------------------------------------
-
-def _supersede_evidence(path: pathlib.Path, apin_dir: pathlib.Path) -> dict[str, Any] | None:
-    """Record what the superseded first GPU holdout attempt measured."""
-    kept = next(name for _, name in GPU_FILES if name == "sota_bakeoff_gput4_holdout.json")
-    if not path.exists():
-        return None
-    old, new = _read(path), _read(apin_dir / kept)
-    if str(old.get("generated_at", "")) >= str(new.get("generated_at", "")):
-        raise ValueError(f"{path.name} is not older than {kept}, which is meant to supersede it")
-    evidence: dict[str, Any] = {
-        "generated_at": old.get("generated_at"),
-        "superseded_by": kept,
-        "superseded_generated_at": new.get("generated_at"),
-    }
-    for rec in old.get("runs") or []:
-        row = rec["metrics"]["cases"][0]
-        evidence[str(rec.get("method"))] = {
-            "bias_ess": r6(row.get("bias_ess")),
-            "max_split_rhat": r6(row.get("max_split_rhat")),
-            "primary_score": r6(rec.get("primary_score")),
-        }
-    return evidence
-
-
-# Documents that sit next to the inputs but are not exported.
-EXCLUDED_FILES: tuple[dict[str, Any], ...] = (
-    {
-        "file": "sota_bakeoff_gput4_holdout_v1_pre_highd_fix.json",
-        "suite": "gpu-T4/holdout",
-        "reason": "first attempt, superseded by the post high-D fix rerun sota_bakeoff_gput4_holdout.json",
-        "evidence": _supersede_evidence,
-    },
-)
-
-
-def excluded_entries(apin_dir: pathlib.Path) -> list[dict[str, Any]]:
-    inputs = {name for _, name, _ in CPU_FILE_SPECS} | {name for _, name in GPU_FILES} | {FRIENDS[1]}
-    out = []
-    for spec in EXCLUDED_FILES:
-        if spec["file"] in inputs:
-            raise ValueError(f"{spec['file']} is listed as both an input and an exclusion")
-        if not (apin_dir / spec["file"]).exists():
-            continue
-        check: Callable[[pathlib.Path, pathlib.Path], dict[str, Any] | None] = spec["evidence"]
-        out.append({
-            "file": spec["file"], "suite": spec["suite"], "reason": spec["reason"],
-            "evidence": check(apin_dir / spec["file"], apin_dir),
-        })
-    return out
-
-
-# ---------------------------------------------------------------------------
 # release assembly
 # ---------------------------------------------------------------------------
 
@@ -941,12 +1003,18 @@ def build_summary(targets: list[dict[str, Any]], friends: dict[str, Any] | None 
     total = sum(n for _, _, n in lanes)
 
     hero_gates: list[tuple[str, bool]] = []
+    block_diagnostics = False
     for lane, hero in (("CPU", CPU_HERO), ("GPU", GPU_HERO)):
         for t in targets:
             c = t["methods"].get(hero)
             if not c:
                 continue
-            if isinstance(c.get("gate"), bool):
+            if "diag_clean" in c["seeds"]:
+                block_diagnostics = True
+                hero_gates.extend((lane, flag) for flag in c["seeds"]["diag_clean"] if isinstance(flag, bool))
+            elif isinstance(c.get("diag_clean"), bool):
+                hero_gates.append((lane, c["diag_clean"]))
+            elif isinstance(c.get("gate"), bool):
                 hero_gates.append((lane, bool(c["gate"])))
             elif isinstance(c.get("max_rhat"), (int, float)) and c["seeds"].get("divs") and any(v is not None for v in c["seeds"]["divs"]):
                 divs_fin = [v for v in c["seeds"]["divs"] if v is not None]
@@ -971,6 +1039,12 @@ def build_summary(targets: list[dict[str, Any]], friends: dict[str, Any] | None 
             "headline": "—", "wins": 0, "total": 0, "sub": "R̂ and divergences not recorded",
             "criterion": "median rank-normalised R̂ ≤ 1.01 ∧ divs = 0 · unmeasured in apin.run.v1",
         }
+
+    if block_diagnostics:
+        conv_entry.update(label="Diagnostic health", shape="Clean runs with measured diagnostics",
+                          criterion="R̂ ≤ 1.05 and no reported divergences, or Pareto k̂ ≤ 0.5")
+        if not hero_gates:
+            conv_entry["sub"] = "No self-diagnostics measured"
 
     entries: list[dict[str, Any]] = [{
         "key": "complete", "tab": "paper", "label": "Completion",
@@ -1066,7 +1140,7 @@ def _hardware(budgets: dict[str, dict[str, Any]], gpu: dict[str, Any] | None) ->
     return "apin bake-off · " + " · ".join(parts)
 
 
-def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
+def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str, Any]:
     apin_dir = pathlib.Path(apin_dir)
     targets: list[dict[str, Any]] = []
     methods: list[str] = []
@@ -1094,8 +1168,27 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
     detected_seeds: list[int] = []
     raw_aliases: dict[str, str] = dict(METHOD_ALIASES)
 
-    for expected_split, name, expected_prof in CPU_FILE_SPECS:
-        doc, suite = load_run_dynamic(apin_dir / name, expected_split, expected_prof)
+    def record_budget(doc: dict[str, Any], name: str) -> None:
+        # The release has one budget per lane, including its applied cases.
+        lane = str(doc["hardware_profile"])
+        budget = doc["budget"]
+        values = {
+            "threads": int(budget["threads"]),
+            "max_seconds": budget["max_seconds"],
+            "max_evaluations": budget["max_evaluations"],
+            "n_chains": budget["n_chains"],
+            "n_draws": doc["n_draws"],
+            **{
+                k: budget[k]
+                for k in ("warmup", "peer_max_evals", "peer_timeout_seconds", "package_defaults", "block_split_ref")
+                if k in budget
+            },
+        }
+        if budgets.setdefault(lane, values) != values:
+            raise ValueError(f"{name}: budget differs from earlier runs on {lane}")
+
+    for expected_split, name, expected_prof in cpu_file_specs(apin_dir, require_complete=require_complete):
+        doc, suite = load_run_dynamic(apin_dir / name, expected_split, expected_prof, require_complete=require_complete)
         detected_seeds.append(doc_seeds(doc))
         for raw_m in doc["methods"]:
             if str(raw_m).startswith("numenomics:"):
@@ -1114,15 +1207,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
         if cpu_methods is not None and canonical != cpu_methods:
             raise ValueError(f"{name}: methods {canonical} differ from the earlier documents {cpu_methods}")
         cpu_methods = canonical
-        budgets.setdefault(str(doc["hardware_profile"]), {
-            "threads": int(doc["budget"]["threads"]),
-            "max_seconds": doc["budget"]["max_seconds"],
-            "max_evaluations": doc["budget"]["max_evaluations"],
-            "n_chains": doc["budget"]["n_chains"],
-            "n_draws": doc["n_draws"],
-            **{k: doc["budget"][k] for k in ("warmup", "peer_max_evals", "peer_timeout_seconds")
-               if k in doc["budget"]},
-        })
+        record_budget(doc, name)
         sources.append({
             "file": name, "suite": suite, "schema": RUN_SCHEMA, "plan_id": doc.get("plan_id"),
             "n_cells": len(doc["cells"]), "max_drift": _max_drift(doc),
@@ -1142,12 +1227,22 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "file": name, "suite": suite, "schema": GPU_SCHEMA,
             "generated_at": doc.get("generated_at"), "n_runs": len(doc.get("runs") or []),
         })
-        add([gpu_target(doc, suite, name)])
+        target = gpu_target(doc, suite, name)
+        if require_complete or any(b.get("package_defaults") for b in budgets.values()):
+            for rec in doc["runs"]:
+                for case in rec["metrics"]["cases"]:
+                    ok, total = map(int, case["ok"].split("/"))
+                    if (ok != total or rec.get("status", "ok") != "ok" or case.get("status", "ok") != "ok"
+                            or total != doc.get("n_seeds", total)
+                            or any(s != "ok" for s in case.get("seeds", {}).get("status", []))):
+                        raise ValueError(f"{name}: incomplete GPU evaluation")
+        add([target])
     if gpu and gpu.get("nvidia_smi"):
         host_meta["gpu_model"] = str(gpu["nvidia_smi"]).split(",")[0].strip()
 
     expected_f_split, name = FRIENDS
-    friends_doc, friends_suite = load_run_dynamic(apin_dir / name, expected_f_split)
+    friends_doc, friends_suite = load_run_dynamic(apin_dir / name, expected_f_split, require_complete=require_complete)
+    record_budget(friends_doc, name)
     friends = friends_block(friends_doc, name)
     sources.append({
         "file": name, "suite": friends_suite, "schema": RUN_SCHEMA, "plan_id": friends_doc.get("plan_id"),
@@ -1184,6 +1279,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
         }}
 
     cpu_lanes = [p for p in sorted(budgets.keys()) if p.startswith("cpu-")]
+    release_n_draws = int(budgets[cpu_lanes[0]].get("n_draws") or 1000) if cpu_lanes else 1000
     badge = f"PC · {'/'.join(cpu_lanes) or 'CPU'} · {host_meta.get('gpu_model', 'GPU').replace('NVIDIA GeForce ', '')}"
 
     return {
@@ -1197,17 +1293,17 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
         "summary": build_summary(targets, friends=friends, n_seeds=release_seeds),
         "provenance": {
             "scoring": "apin Referee v2: per-run iid@n and cross-replicate Bias-ESS",
-            "iid_sizes": IID_SIZES,
+            "iid_sizes": iid_sizes_for(release_n_draws),
             "n_rel": "Capped at the run length. seeds.n_rel is included when a cap applies.",
             "sources": sources,
-            "excluded": excluded_entries(apin_dir),
+            "excluded": [],
             "method_canonical": raw_aliases,
             "budget": budgets,
             **({"host": host_meta} if host_meta else {}),
             **({"engine": engine_meta} if engine_meta else {}),
             **({"gpu": gpu} if gpu else {}),
             **({"gpu_protocol": gpu_protocols} if gpu_protocols else {}),
-            "dim": "parsed from the _<n>d suffix of a case id; null when the id carries none",
+            "dim": "Stan unconstrained dimension for posteriordb, otherwise the _<n>d suffix when present",
             "cell": "observed values plus explicit nulls for unmeasured diagnostics; results.js normalizeRelease() completes "
                     "the counts, medians and remaining schema-3 fields (divs, max_rhat, ess_per_s, "
                     "ess_per_kgrad, mean_err, sd_err, sliced_w1, rhat_ok, div_free)",
@@ -1268,6 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"companion PFN PPD file (default: <out.parent>/{PFN_PPD_OUT_NAME})")
     parser.add_argument("--update-manifest", action="store_true",
                         help="update eval/web/data/releases.json with this release as default_rev")
+    parser.add_argument("--require-complete", action="store_true", help="reject runtime failures and missing seeds")
     parser.add_argument("--check", action="store_true",
                         help="build in memory and require --out to match byte for byte; write nothing")
     args = parser.parse_args(argv)
@@ -1276,7 +1373,7 @@ def main(argv: list[str] | None = None) -> int:
     sbi_out = args.sbi_out or (args.out.parent / PRISM_SBI_OUT_NAME)
     pfn_out = args.pfn_out or (args.out.parent / PFN_PPD_OUT_NAME)
     try:
-        release_payload = build_release(args.apin_dir)
+        release_payload = build_release(args.apin_dir, require_complete=args.require_complete)
         data = serialize(release_payload)
         sbi_payload = build_prism_sbi(args.apin_dir)
         sbi_data = (

@@ -16,8 +16,11 @@ def _mvt_logpdf(X, mu, L, nu=4.0):
 
 
 def approximate(oracle, budget, rng):
-    t_deadline = time.monotonic() + 0.78 * float(getattr(budget, "max_seconds", 15.0))
-    max_evals = int(0.85 * int(getattr(budget, "max_evaluations", 100_000)))
+    max_seconds = float(getattr(budget, "max_seconds", 15.0))
+    if not max_seconds > 0:
+        max_seconds = float("inf")
+    t_deadline = time.monotonic() + 0.78 * max_seconds
+    max_evals = int(0.85 * (int(getattr(budget, "max_evaluations", 0)) or 100_000))
     max_draws = min(2000, int(getattr(budget, "max_draws", 8000)))
     d = int(oracle.dim)
     used = 0

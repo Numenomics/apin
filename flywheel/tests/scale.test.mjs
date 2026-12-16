@@ -18,14 +18,9 @@ function seedMany(sqlite, count) {
   sqlite.exec("BEGIN");
   for (let i = 0; i < count; i += 1) {
     const arena = ARENAS[i % ARENAS.length];
-    const profile = HARDWARE_PROFILES[i % HARDWARE_PROFILES.length];
-    const suite = arena === "amortized" || arena === "sbi" ? "core" : "frontier";
-    const output =
-      arena === "posterior" || arena === "amortized" || arena === "sbi"
-        ? "distribution"
-        : arena === "pde"
-          ? "pde_solution"
-          : arena;
+    const profile = HARDWARE_PROFILES[Math.floor(i / ARENAS.length) % HARDWARE_PROFILES.length];
+    const suite = arena === "amortized" ? "pfn_ppd" : arena === "sbi" ? "sbi_lighthouse" : "frontier";
+    const output = "distribution";
     const workload = arena === "amortized" || arena === "sbi" ? "repeated(1000)" : "single";
     const score = arena === "amortized" || arena === "sbi" ? Number((1.0 - (i % 50) * 0.015).toFixed(4)) : Number(((i % 100) / 100).toFixed(3));
     const ts = new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString();
@@ -33,7 +28,7 @@ function seedMany(sqlite, count) {
       `scale:${i}`,
       arena,
       output,
-      "blackbox",
+      arena === "sbi" ? "simulator" : "blackbox",
       workload,
       profile,
       suite,

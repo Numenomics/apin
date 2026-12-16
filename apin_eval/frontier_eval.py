@@ -18,6 +18,7 @@ and the parent alone measures wall time. The primary score is the unbounded cont
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import math
 import os
@@ -197,7 +198,9 @@ def _compile_rust(src: Path, out: Path, *, strict_sandbox: bool) -> str | None:
 
 def _native_target_json(case: PanelCase) -> dict[str, Any] | None:
     """Export model data, rotations or Gaussian precision required by the native target."""
-    if case.case_id in {"ill_cond_gaussian_100d", "exact_blr_5d"}:
+    if case.is_stan:
+        return None
+    if case.case_id == "ill_cond_gaussian_100d":
         t = case.target
         return {"mean": t.mean.tolist(), "prec": t.prec.tolist(), "log_norm": float(t.log_norm)}
     if case.case_id.startswith("friends_") or case.case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS:
@@ -224,10 +227,15 @@ def _broker_runner(
         if params is not None:
             target_path = worker_tmp / "target.json"
             target_path.write_text(json.dumps(params))
+        if case.is_stan:
+            # Resolve the cached library before the broker starts the worker clock.
+            stan = case.target.stan
+            target_args = dict(so_path=stan.library, data_path=stan.data_path)
+        else:
+            target_args = dict(synthetic=case.case_id, target_json=target_path)
         common = dict(
-            synthetic=case.case_id,
+            **target_args,
             affine_json=affine_path,
-            target_json=target_path,
             workers=1,
             max_draws=MAX_DRAWS_PER_RUN,
             max_evaluations=NATIVE_MAX_EVALUATIONS,
@@ -247,7 +255,12 @@ def _broker_runner(
         draws_u = transform.z_to_u(res.draws) if res.draws is not None else None
         weights = res.log_weights
         if status == "ok" and draws_u is not None:
-            draws_u, weights, _, _ = case.eval_unconstrained(draws_u, weights, res.oracle_counts)
+            if not np.isfinite(draws_u).all():
+                return "invalid", res.wall_seconds, None, None, "nonfinite parameter draws"
+            try:
+                draws_u, weights, _, _ = case.eval_unconstrained(draws_u, weights, res.oracle_counts)
+            except (ValueError, OverflowError, FloatingPointError) as exc:
+                return "invalid", res.wall_seconds, None, None, str(exc)
         return status, res.wall_seconds, draws_u, weights, res.error
 
     return run
@@ -414,6 +427,7 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
                 "tail_err": num(summary.median_tail_err) if summary else None,
                 "cov_err": num(summary.median_cov_err) if summary else None,
                 "asinh_mmd": num(summary.median_mmd) if summary else None,
+                "debiased_bias_ess": num(summary.debiased_bias_ess) if summary else None,
                 "bias_ess": num(summary.bias_ess) if summary else None,
             }
         )
@@ -424,6 +438,7 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
         "s_exploratory": rung("Exploratory"),
         "s_standard": rung("Standard"),
         "s_precision": rung("Precision"),
+        "debiased_bias_ess": report.geomean_debiased_bias_ess.get(METHOD_ID),
         "bias_ess": (
             round(float(report.method_bias_ess[METHOD_ID]), 6)
             if METHOD_ID in report.method_bias_ess and math.isfinite(report.method_bias_ess[METHOD_ID])
@@ -489,6 +504,14 @@ def evaluate_frontier_submission(
         source = submission if isinstance(submission, bytes) else Path(submission).read_bytes()
     key = _resolve_salt(salt) if salted else PUBLIC_KEY
     split = "sealed" if salted else "public"
+    from .frontier_stan import salted_affine
+
+    def derive(domain: str, *parts: object) -> int:
+        if not salted:
+            return _derive_keyed_u32(domain, suite, split, key, *parts)
+        message = json.dumps([domain, suite, split, *parts], separators=(",", ":")).encode()
+        return int.from_bytes(hmac.digest(key.encode(), message, "sha256")[:4], "big")
+
     cases = build_frontier_board_panel(suite, seed=panel_seed, salted=salted)
 
     submissions: list[RunSubmission] = []
@@ -510,16 +533,22 @@ def evaluate_frontier_submission(
                     run_one = _broker_runner(bin_path, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox)
 
         for case in cases:
-            transform = UnconstrainedAffineTransform.from_seed(
-                case.target.dim, _derive_keyed_u32("apin:frontier-transform", suite, split, key, case.case_id)
-            )
+            if salted:
+                # Use the suite's full HMAC seed for A and b. Worker seeds are independent.
+                secret = hmac.digest(key.encode(), f"apin:challenge:{suite}".encode(), "sha256")
+                a, b, logdet = salted_affine(case.case_id, case.target.dim, secret, panel_seed)
+                transform = UnconstrainedAffineTransform(a, b, log_abs_det_A=logdet)
+            else:
+                transform = UnconstrainedAffineTransform.from_seed(
+                    case.target.dim, derive("apin:frontier-transform", case.case_id)
+                )
             for rep in range(n_replicates):
                 if compile_error is not None:
                     outcome: RunOutcome = ("invalid", math.inf, None, None, f"compile_error: {compile_error}")
                 else:
                     worker_tmp = Path(tmp) / f"{case.case_id}_{rep}"
                     worker_tmp.mkdir()
-                    rep_seed = _derive_keyed_u32("apin:frontier-worker", suite, split, key, case.case_id, rep)
+                    rep_seed = derive("apin:frontier-worker", case.case_id, rep)
                     outcome = run_one(case, transform, rep_seed, worker_tmp)
                 status, wall_s, draws, log_w, err = outcome
                 submissions.append(

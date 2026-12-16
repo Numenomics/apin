@@ -14,7 +14,7 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -53,6 +53,13 @@ class SplitRegistry:
         return {e.target_id: e for e in self.entries}
 
     def get(self, target_id: str) -> SplitEntry:
+        # Board aliases inherit the underlying model's leakage family and grade.
+        # The bake-off groups these dev/holdout entries into dedicated studies.
+        if target_id.startswith("pdb_"):
+            from harness.models import PDB_DIMENSIONS
+
+            if target_id in PDB_DIMENSIONS:
+                return replace(self.by_id[target_id[4:]], target_id=target_id)
         try:
             return self.by_id[target_id]
         except KeyError:

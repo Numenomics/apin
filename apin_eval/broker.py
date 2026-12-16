@@ -9,6 +9,7 @@ and supports launching both:
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -213,7 +214,7 @@ def run_broker_worker(
                 "--max-evals",
                 str(int(max_evaluations)),
                 "--max-seconds",
-                f"{float(max_seconds):.6f}",
+                str(float(max_seconds)),
                 "--seed",
                 str(int(seed) & 0xFFFFFFFFFFFFFFFF),
                 *(["--protocol-v2"] if protocol_v2 else []),
@@ -257,7 +258,7 @@ def run_broker_worker(
             preexec_fn=preexec,
             capture_output=True,
             text=True,
-            timeout=max(10.0, float(max_seconds) + 15.0),
+            timeout=max_seconds + 15.0 if math.isfinite(max_seconds) and max_seconds > 0 else None,
         )
         res_json = out_dir / "result.json"
         if not res_json.is_file():

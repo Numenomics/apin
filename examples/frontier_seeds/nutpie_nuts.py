@@ -7,22 +7,10 @@ from nutpie.compiled_pyfunc import from_pyfunc
 
 def approximate(oracle, budget, rng):
     dim = int(oracle.dim)
-    max_evals = int(getattr(budget, "max_evaluations", 100_000))
-    eval_budget = max(2000, int(0.90 * max_evals))
-    state = {"evals": 0, "last_lp": -1e100}
 
     def _logp_grad(x):
-        arr = np.asarray(x, dtype=np.float64)
-        if state["evals"] >= eval_budget:
-            return state["last_lp"], np.ascontiguousarray(-1e-6 * arr, dtype=np.float64)
-        lp, g = oracle.log_density_gradient(arr)
-        state["evals"] += 1
-        lp_f = float(lp) if np.isfinite(lp) else -1e100
-        g_arr = np.where(np.isfinite(g), np.asarray(g, dtype=np.float64), 0.0)
-        if np.all(g_arr == 0.0):
-            g_arr = -1e-6 * (arr + 0.1)
-        state["last_lp"] = lp_f
-        return lp_f, np.ascontiguousarray(g_arr, dtype=np.float64)
+        lp, grad = oracle.log_density_gradient(np.asarray(x, dtype=np.float64))
+        return float(lp), np.ascontiguousarray(grad, dtype=np.float64)
 
     base_seed = int(rng.integers(1, 2**31 - 1))
 
@@ -70,17 +58,8 @@ def approximate(oracle, budget, rng):
 
     compiled = from_pyfunc(**kw)
     seed_int = int(rng.integers(1, 2**31 - 1))
-    tune = 300 if dim <= 30 else 220
-    draws_n = 600 if dim <= 30 else 450
-    trace = nutpie.sample(
-        compiled,
-        chains=1,
-        cores=1,
-        tune=tune,
-        draws=draws_n,
-        seed=seed_int,
-        progress_bar=False,
-    )
+    # The broker owns the limits. Never change the package schedule or gradient.
+    trace = nutpie.sample(compiled, cores=1, seed=seed_int, progress_bar=False)
     arr = np.asarray(trace.posterior["x"].values, dtype=np.float64).reshape(-1, dim)
     max_d = int(getattr(budget, "max_draws", 8000))
     if len(arr) > max_d:

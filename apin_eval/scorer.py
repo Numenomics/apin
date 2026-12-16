@@ -7,8 +7,8 @@ Implements V3_SPEC Section 3.1:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -26,7 +26,7 @@ from .diagnostics import (
     compute_hurwitz_psis_diagnostics,
     rank_normalized_split_rhat,
 )
-from .metrics import CoordinateRef, FunctionalErrors, GeometryQuery, evaluate_functionals
+from .metrics import CoordinateRef, FunctionalErrors, GeometryQuery, evaluate_functionals, normalize_weights, weighted_cdf
 from .mmd import MMDCalibration
 from .stationarity import StationarityReport
 from .open_ended import (
@@ -38,6 +38,10 @@ from .open_ended import (
     score_open_ended_run,
     wilson_ci,
 )
+
+
+# Signed offsets from the scoring reference, in the same units as FunctionalErrors.
+ReferenceHalves = tuple[Mapping[str, float], Mapping[str, float]]
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,11 @@ class CaseSpec:
     require_reversibility: bool = False
     ref_corr: np.ndarray | None = None
     corr_mcse: float = 0.0
+    ref_halves: ReferenceHalves | None = None
+    block_spec: Callable[[int], CaseSpec] | None = None
+
+    def for_run(self, run_id: int) -> CaseSpec:
+        return self.block_spec(run_id) if self.block_spec and run_id else self
 
     def __post_init__(self) -> None:
         if self.weight <= 0 or not math.isfinite(self.weight):
@@ -84,6 +93,7 @@ class EvaluatedRun:
     min_ess_tail: float | None = None
     max_split_rhat: float | None = None
     split_rhat_status: str | None = None
+    split_cdf_errors: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -108,6 +118,9 @@ class ContinuousErrorSummary:
     p90_cov_err: float = 0.0
     bias_ess: float | None = None
     worst_mse_functional: str | None = None
+    debiased_bias_ess: float | None = None
+    debiased_worst_risk: float | None = None
+    functional_risk: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -122,6 +135,10 @@ class PairedCell:
     run_se: float
     ref_se: float
     total_se: float
+    open_score_diff: dict[str, Any] | None = None
+    log10_bias_ess_diff: dict[str, Any] | None = None
+    risk_diff: dict[str, Any] | None = None
+    mcnemar_p: float | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +171,29 @@ class ScorecardReport:
     # Cross-replicate effective accuracy `bias_ess = 1 / max_f mse_f` per (method, case) & per method
     case_bias_ess: dict[tuple[str, str], float] = field(default_factory=dict)
     method_bias_ess: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def geomean_debiased_bias_ess(self) -> dict[str, float]:
+        result = {}
+        for m in self.methods:
+            values = [self.error_summaries[m, c.case_id].debiased_bias_ess for c in self.cases]
+            if values and all(v is not None and v > 0 for v in values):
+                result[m] = math.exp(sum(math.log(v) for v in values) / len(values))
+        return result
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe continuous scores. Never serialize reference samples or callables."""
+        return {
+            "open_score": self.open_ended.method_open_score if self.open_ended else {},
+            "geomean_debiased_bias_ess": self.geomean_debiased_bias_ess,
+            "cases": [
+                {"case_id": cid, "method": m,
+                 "bias_ess": x.bias_ess if x.bias_ess is not None and math.isfinite(x.bias_ess) else None,
+                 "debiased_bias_ess": x.debiased_bias_ess, "debiased_worst_risk": x.debiased_worst_risk,
+                 "functional_risk": x.functional_risk}
+                for (m, cid), x in self.error_summaries.items()
+            ],
+        }
 
 
 def check_case_rung_eligibility(case: CaseSpec, rung: RungSpec) -> CaseRungExclusion | None:
@@ -227,6 +267,7 @@ def evaluate_run(
     verifier_stationarity_report: StationarityReport | None = None,
 ) -> EvaluatedRun:
     """Evaluate a single independent run on its own against all (budget, rung) pairs."""
+    case = case.for_run(submission.run_id)
     all_fail = {(b.name, r.name): False for b in budgets for r in rungs}
     mmd_cal = case.mmd_calibration
     mmd_gated = bool(case.contract.earns_joint_score and mmd_cal is not None and mmd_cal.status == "active")
@@ -402,6 +443,17 @@ def evaluate_run(
                 error=str(exc),
             )
 
+    # Split CDF estimates must use the same fixed threshold for Q, A and B.
+    split_cdf = {}
+    if case.ref_halves and submission.draws is not None:
+        w = normalize_weights(len(submission.draws), submission.log_weights)
+        for j, cr in enumerate(case.coord_refs):
+            for key, threshold, prob in (("tail_q05", cr.q05, .05), ("tail_q95", cr.q95, .95),
+                                         ("mean", cr.median if not cr.finite_variance else None, .5)):
+                name = f"{key}:{cr.name}"
+                if threshold is not None and name in case.ref_halves[0]:
+                    split_cdf[name] = weighted_cdf(submission.draws[:, j], w, threshold) - prob
+
     # Wire live run-level diagnostics (PSIS tail index + bulk/tail ESS + uncapped split-Rhat)
     psis_k_hat: float | None = None
     psis_exceeds: bool | None = None
@@ -468,85 +520,90 @@ def evaluate_run(
         min_ess_tail=min_ess_tail,
         max_split_rhat=max_split_rhat,
         split_rhat_status=split_rhat_status,
+        split_cdf_errors=split_cdf,
     )
 
 
-def compute_replicate_bias_ess(
-    runs: Sequence[EvaluatedRun],
-    *,
-    expected_replicates: int = 0,
-) -> tuple[float, float, str | None]:
-    """Compute cross-replicate effective accuracy `bias_ess = 1 / max_f mse_f`.
+def _signed_errors(f: FunctionalErrors) -> dict[str, float]:
+    errors = {f"mean:{k}": v for k, v in f.coord_mean_signed.items()}
+    errors.update({f"spread:{k}": v for k, v in f.coord_spread_signed.items()})
+    for k, (lo, hi) in f.coord_tail_signed.items():
+        errors[f"tail_q05:{k}"], errors[f"tail_q95:{k}"] = lo, hi
+    errors.update({f"query:{k}": v for k, v in f.query_signed.items()})
+    if f.cov_diff is not None:
+        errors.update({f"cov:pair_{i}": v for i, v in enumerate(f.cov_diff)})
+    return errors
 
-    Measures MSE = (1/R) sum_{r=1}^R (f_hat_r - f*)^2 across independent replicate runs
-    over all standardized coordinate means, spreads, tails (q05/q95), geometry queries,
-    and (when present) off-diagonal Spearman correlation discrepancies.
-    Any missing, failed, or non-finite replicate yields `bias_ess = 0.0, max_mse = inf`.
-    """
-    denom = max(len(runs), int(expected_replicates))
-    if denom <= 0 or len(runs) < denom:
-        return 0.0, math.inf, "missing_replicate"
+
+def _replicate_risk(runs, expected_replicates, case, ref_halves):
+    """Return legacy worst MSE, signed functional risks and held-out worst risk."""
+    from .referee_v2 import _held_out_worst
+
+    if not runs or len(runs) < expected_replicates:
+        return (0., math.inf, "missing_replicate"), {}, None
+    rows = []
     for ev in runs:
         if ev.status != "ok" or ev.functionals is None:
-            return 0.0, math.inf, f"failed_run:{ev.status}"
+            return (0., math.inf, f"failed_run:{ev.status}"), {}, None
+        row = _signed_errors(ev.functionals)
+        if rows and row.keys() != rows[0].keys():
+            raise ValueError("replicates must share a functional basis")
+        rows.append(row)
+    keys = list(rows[0])
+    if not keys:
+        return (math.inf, 0., None), {}, None
+    q = np.array([[row[k] for k in keys] for row in rows], dtype=float)
+    with np.errstate(over="ignore"):
+        sq = q ** 2
+    if not np.isfinite(sq).all():
+        return (0., math.inf, keys[np.where(~np.isfinite(sq))[1][0]]), {}, None
+    mse = sq.mean(axis=0)
+    idx = int(np.argmax(mse))
+    worst = float(mse[idx])
+    legacy = (1 / worst, worst, keys[idx]) if worst else (math.inf, 0., None)
 
-    sq_sums: dict[str, float] = {}
-    cov_sq_sum: np.ndarray | None = None
-    for ev in runs:
-        f = ev.functionals
-        assert f is not None
-        for name, val in f.coord_mean_signed.items():
-            if not math.isfinite(val):
-                return 0.0, math.inf, f"mean:{name}"
-            key = f"mean:{name}"
-            sq_sums[key] = sq_sums.get(key, 0.0) + val * val
-        for name, val in f.coord_spread_signed.items():
-            if not math.isfinite(val):
-                return 0.0, math.inf, f"spread:{name}"
-            key = f"spread:{name}"
-            sq_sums[key] = sq_sums.get(key, 0.0) + val * val
-        for name, (t05, t95) in f.coord_tail_signed.items():
-            if not (math.isfinite(t05) and math.isfinite(t95)):
-                return 0.0, math.inf, f"tail:{name}"
-            k05 = f"tail_q05:{name}"
-            k95 = f"tail_q95:{name}"
-            sq_sums[k05] = sq_sums.get(k05, 0.0) + t05 * t05
-            sq_sums[k95] = sq_sums.get(k95, 0.0) + t95 * t95
-        for name, val in f.query_signed.items():
-            if not math.isfinite(val):
-                return 0.0, math.inf, f"query:{name}"
-            key = f"query:{name}"
-            sq_sums[key] = sq_sums.get(key, 0.0) + val * val
-        if f.cov_diff is not None and f.cov_diff.size > 0:
-            if not np.all(np.isfinite(f.cov_diff)):
-                return 0.0, math.inf, "cov:non_finite"
-            sq = np.square(f.cov_diff)
-            cov_sq_sum = sq.copy() if cov_sq_sum is None else (cov_sq_sum + sq)
-
-    max_mse = 0.0
-    worst_name: str | None = None
-    for key, total_sq in sq_sums.items():
-        mse = total_sq / float(denom)
-        if mse > max_mse:
-            max_mse = mse
-            worst_name = key
-    if cov_sq_sum is not None and cov_sq_sum.size > 0:
-        cov_mses = cov_sq_sum / float(denom)
-        cov_idx = int(np.argmax(cov_mses))
-        cov_max_mse = float(cov_mses[cov_idx])
-        if cov_max_mse > max_mse:
-            max_mse = cov_max_mse
-            worst_name = f"cov:pair_{cov_idx}"
-
-    if worst_name is None:
-        return math.inf, 0.0, None
-    if not math.isfinite(max_mse):
-        return 0.0, math.inf, worst_name
-    bias_ess = (1.0 / max_mse) if max_mse > 0.0 else math.inf
-    return float(bias_ess), float(max_mse), worst_name
+    # Coordinate, query and correlation MCSEs are already standardized by the panel.
+    se = {}
+    if case is not None:
+        for cr in case.coord_refs:
+            se[f"mean:{cr.name}"] = cr.mean_mcse
+            se[f"spread:{cr.name}"] = cr.spread_mcse
+            se[f"tail_q05:{cr.name}"] = se[f"tail_q95:{cr.name}"] = cr.tail_mcse
+        se.update({f"query:{x.name}": x.mcse for x in case.queries})
+        se.update({k: case.corr_mcse for k in keys if k.startswith("cov:")})
+    loss = sq - np.square([se.get(k, 0.) for k in keys])
+    if ref_halves is not None:
+        for r, ev in enumerate(runs):
+            pair = case.for_run(ev.run_id).ref_halves if case and case.block_spec else ref_halves
+            a, b = pair
+            if a.keys() != b.keys():
+                raise ValueError("reference halves must share a functional basis")
+            for i, k in enumerate(keys):
+                if k in a:
+                    estimate = ev.split_cdf_errors.get(k, q[r, i])
+                    loss[r, i] = (estimate - a[k]) * (estimate - b[k])
+    if not np.isfinite(loss).all():
+        raise ValueError("nonfinite reference risk")
+    held = float(_held_out_worst(loss).mean()) if len(runs) >= 2 else None
+    return legacy, dict(zip(keys, loss.mean(axis=0).tolist())), held
 
 
-def _summarize_runs(runs: Sequence[EvaluatedRun], *, expected_replicates: int = 0) -> ContinuousErrorSummary:
+def compute_replicate_bias_ess(
+    runs: Sequence[EvaluatedRun], *, expected_replicates: int = 0, case: CaseSpec | None = None,
+    ref_halves: ReferenceHalves | None = None, debiased: bool = False,
+) -> tuple[float, float, str | None]:
+    """Legacy Bias-ESS, MSE and functional, or Paper 18 held-out risk with no single winner.
+
+    Half values are standardized offsets from the scoring reference. A single replicate
+    cannot support held-out selection, so only its legacy estimate is available.
+    """
+    legacy, _, held = _replicate_risk(runs, expected_replicates, case, ref_halves or (case and case.ref_halves))
+    if (debiased or ref_halves is not None) and held is not None:
+        return 1. / max(held, 1e-12), held, None
+    return legacy
+
+
+def _summarize_runs(runs: Sequence[EvaluatedRun], *, case: CaseSpec, expected_replicates: int = 0) -> ContinuousErrorSummary:
     ok_runs = [r for r in runs if r.functionals is not None]
     walls = np.array([r.wall_seconds for r in runs], dtype=np.float64) if runs else np.array([math.nan])
 
@@ -564,7 +621,7 @@ def _summarize_runs(runs: Sequence[EvaluatedRun], *, expected_replicates: int = 
     cov_m, cov_90 = _med_p90([r.functionals.max_cov_err for r in ok_runs if r.functionals is not None])
     mmds = [r.mmd for r in ok_runs if r.mmd is not None]
     mmd_m, mmd_90 = (_med_p90(mmds) if mmds else (None, None))
-    bias_ess, _, worst_f = compute_replicate_bias_ess(runs, expected_replicates=expected_replicates)
+    (bias_ess, _, worst_f), risks, held = _replicate_risk(runs, expected_replicates, case, case.ref_halves)
 
     wall_method = "higher" if np.any(np.isinf(walls)) else "linear"
     return ContinuousErrorSummary(
@@ -586,6 +643,9 @@ def _summarize_runs(runs: Sequence[EvaluatedRun], *, expected_replicates: int = 
         p90_cov_err=cov_90,
         bias_ess=bias_ess,
         worst_mse_functional=worst_f,
+        functional_risk=risks,
+        debiased_worst_risk=held,
+        debiased_bias_ess=1 / max(held, 1e-12) if held is not None else None,
     )
 
 
@@ -597,6 +657,7 @@ def score_benchmark(
     rungs: Sequence[RungSpec] = DEFAULT_RUNGS,
     expected_replicates: int | Mapping[str, int] | None = None,
     fixed_standard_panel: bool = False,
+    ref_halves: Mapping[str, ReferenceHalves] | None = None,
     verifier_stationarity_reports: Mapping[tuple[str, str] | tuple[str, str, int], StationarityReport] | None = None,
 ) -> ScorecardReport:
     """Score independent runs across all cases, budgets, and rungs.
@@ -610,6 +671,8 @@ def score_benchmark(
     """
     if not cases:
         raise ValueError("at least one CaseSpec is required")
+    if ref_halves:
+        cases = [replace(c, ref_halves=ref_halves.get(c.case_id, c.ref_halves)) for c in cases]
     case_map = {c.case_id: c for c in cases}
     if len(case_map) != len(cases):
         raise ValueError("duplicate case_id in cases")
@@ -722,7 +785,7 @@ def score_benchmark(
         for c in cases:
             runs = grouped.get((m, c.case_id), [])
             n_exp = expected_by_case.get(c.case_id, 0)
-            summary = _summarize_runs(runs, expected_replicates=n_exp)
+            summary = _summarize_runs(runs, case=c, expected_replicates=n_exp)
             error_summaries[(m, c.case_id)] = summary
             case_bias_ess[(m, c.case_id)] = float(summary.bias_ess) if summary.bias_ess is not None else 0.0
             denom = max(len(runs), n_exp)
@@ -796,7 +859,7 @@ def score_benchmark(
         for ev in eval_runs:
             if ev.case_id not in oe_case_id_set:
                 continue
-            case = case_map[ev.case_id]
+            case = case_map[ev.case_id].for_run(ev.run_id)
             mmd_cal = case.mmd_calibration
             std_mmd_active = bool(
                 case.contract.earns_joint_score
@@ -953,6 +1016,33 @@ def compare_methods_paired(
     for ev in report.evaluated_runs:
         by_mc.setdefault((ev.method_id, ev.case_id), []).append(ev)
 
+    from .referee_v2 import _contrast_interval
+    from scipy.stats import binomtest
+
+    def contrast(diffs):
+        return _contrast_interval(np.array(diffs)) if diffs else None
+
+    # Match targets for cross-replicate estimates. Only match individual seeds by opt-in.
+    open_diffs, ess_diffs, risk_diffs = [], [], []
+    oe = report.open_ended
+    if oe:
+        values = {(x.method_id, x.case_id, x.run_id): x.open_score for x in oe.run_scores}
+        if paired_runs:
+            open_diffs = [v - values[method_b, cid, rid] for (m, cid, rid), v in values.items()
+                          if m == method_a and (method_b, cid, rid) in values]
+        else:
+            open_diffs = [oe.case_summaries[method_a, cid].mean_open_score - oe.case_summaries[method_b, cid].mean_open_score
+                          for cid in case_map if all((m, cid) in oe.case_summaries for m in (method_a, method_b))]
+    for cid in case_map:
+        a, b = (report.error_summaries[m, cid] for m in (method_a, method_b))
+        x, y = a.debiased_bias_ess or a.bias_ess, b.debiased_bias_ess or b.bias_ess
+        if x and y and math.isfinite(x) and math.isfinite(y):
+            ess_diffs.append(math.log10(x) - math.log10(y))
+        if a.functional_risk and a.functional_risk.keys() == b.functional_risk.keys():
+            risk_diffs.append(float(np.mean([v - b.functional_risk[k] for k, v in a.functional_risk.items()])))
+    intervals = dict(open_score_diff=contrast(open_diffs), log10_bias_ess_diff=contrast(ess_diffs),
+                     risk_diff=contrast(risk_diffs))
+
     rng = np.random.default_rng(seed)
     # Pre-draw shared reference perturbations/replicates per case so both methods see identical references.
     ref_shifts: dict[
@@ -1009,6 +1099,7 @@ def compare_methods_paired(
             delta = sa - sb
 
             # Run-level variance across cases (matched by run_id when paired_runs=True)
+            wins = losses = 0
             var_run = 0.0
             for cid in elig:
                 w = norm_w[cid]
@@ -1031,6 +1122,8 @@ def compare_methods_paired(
                         ],
                         dtype=np.float64,
                     )
+                    wins += int(np.sum(diffs > 0))
+                    losses += int(np.sum(diffs < 0))
                     v_case = float(np.var(diffs, ddof=1) / len(diffs)) if len(diffs) > 1 else 0.0
                 else:
                     pa = report.case_pass_rates[(method_a, cid, b.name, r.name)]
@@ -1085,6 +1178,8 @@ def compare_methods_paired(
                     run_se=run_se,
                     ref_se=ref_se,
                     total_se=math.hypot(run_se, ref_se),
+                    mcnemar_p=binomtest(wins, wins + losses).pvalue if wins + losses else (1. if paired_runs else None),
+                    **intervals,
                 )
             )
     return cells

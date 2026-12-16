@@ -76,7 +76,7 @@ def test_v3_publish_payload_validation_optimum_and_pde():
         "s_standard": 1.0,
         "s_precision": 1.0,
     }
-    assert validate_v3_run_payload(opt_payload) == []
+    assert any("arena must be one of" in e for e in validate_v3_run_payload(opt_payload))
 
     pde_payload = {
         "arena": "pde",
@@ -90,16 +90,7 @@ def test_v3_publish_payload_validation_optimum_and_pde():
         "primary_score": 1.0,
         "s_standard": 1.0,
     }
-    assert validate_v3_run_payload(pde_payload) == []
-
-    # S6 regression: primary_score must match s_standard in [0, 1] for optimum and pde
-    assert validate_v3_run_payload(dict(opt_payload, primary_score=1.5))
-    assert validate_v3_run_payload(dict(pde_payload, s_standard=None))
-    assert validate_v3_run_payload(dict(pde_payload, primary_score=0.5, s_standard=1.0))
-
-    bad = dict(opt_payload, output_contract="pde_solution")
-    errs = validate_v3_run_payload(bad)
-    assert any("incompatible" in e for e in errs)
+    assert any("arena must be one of" in e for e in validate_v3_run_payload(pde_payload))
 
 
 # ---------------------------------------------------------------------------
@@ -447,15 +438,11 @@ def test_pde_oracle_hides_exact_fn_and_rejects_empty_heldout_counts():
 # 4. Snapshot & CLI integration
 # ---------------------------------------------------------------------------
 
-def test_v3_baseline_snapshot_includes_slices_1_through_6():
+def test_v3_baseline_snapshot_matches_evaluation_suite():
     snap_path = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
     data = json.loads(snap_path.read_text(encoding="utf-8"))
     arenas = {r["arena"] for r in data["runs"]}
     suites = {r["suite"] for r in data["runs"]}
-    assert set(data["arenas"]) == {"posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"}
-    assert {"posterior", "evidence", "amortized", "audit", "optimum", "pde"}.issubset(arenas)
-    assert "nonconvex_certified" in suites
-    assert "highd_forward" in suites
-    assert "sciml_diagnostics" in data
-    assert len(data["sciml_diagnostics"]["darcy_1d_nested"]) >= 4
-    assert len(data["sciml_diagnostics"]["multifidelity_da"]) >= 4
+    assert set(data["arenas"]) == arenas == {"posterior", "sbi", "amortized"}
+    assert {"frontier", "sbi_lighthouse", "pfn_ppd"} <= suites
+    assert all(r["suite"].startswith("frontier") for r in data["runs"] if r["arena"] == "posterior")

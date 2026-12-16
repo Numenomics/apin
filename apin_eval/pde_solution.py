@@ -194,6 +194,10 @@ class PDEScorecard:
     case_summaries: tuple[PDECaseSummary, ...]
     open_ended: OpenEndedBenchmarkSummary | None = None
 
+    @property
+    def mean_open_score(self) -> dict[str, float]:
+        return self.open_ended.method_open_score if self.open_ended else {}
+
 
 # ---------------------------------------------------------------------------
 # Exact Closed-Form High-D PDE Cases (12D - 20D)

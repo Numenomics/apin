@@ -19,9 +19,12 @@ JUMP_EVERY = 4  # every 4th step is a global jump
 
 
 def approximate(oracle, budget, rng):
-    t_end = time.monotonic() + 0.6 * float(getattr(budget, "max_seconds", 2.0))
+    max_seconds = float(getattr(budget, "max_seconds", 2.0))
+    if not max_seconds > 0:
+        max_seconds = float("inf")
+    t_end = time.monotonic() + 0.6 * max_seconds
     n_out = int(getattr(budget, "max_draws", 500))
-    max_evals = int(0.4 * int(getattr(budget, "max_evaluations", 100_000)))
+    max_evals = int(0.4 * (int(getattr(budget, "max_evaluations", 0)) or 100_000))
     d = oracle.dim
 
     x = rng.normal(scale=2.0, size=(N_CHAINS, d))  # overdispersed starts

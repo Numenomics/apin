@@ -482,19 +482,12 @@ _GPU_POSTERIOR_PROTOCOLS: dict[str, dict[str, Any]] = {
         "bias_ess_draw_cap": _BIAS_ESS_N_CAP,
     },
     "numenomics_gpu_t4": {
-        "schedule": "adaptive_lockstep_budgeted",
+        "schedule": "fixed_lockstep_production",
         "oracle_batch_c": 64,
         "max_kept_draws": 4096,
         "bias_ess_draw_cap": _BIAS_ESS_N_CAP,
     },
 }
-
-
-def _thin_to_cap(draws: Any, cap: int = _BIAS_ESS_N_CAP) -> np.ndarray:
-    x = np.asarray(draws, dtype=np.float64)
-    if len(x) <= cap:
-        return x
-    return x[np.unique(np.linspace(0, len(x) - 1, cap).astype(int))]
 
 
 def _independent_ref_pool(target: Any, n: int, rng: np.random.Generator) -> np.ndarray:
@@ -512,7 +505,7 @@ def _get_case_referee(case_id: str, target: Any, cache: dict[str, Any]) -> Any:
     secret = RefereeSecret(hashlib.sha256(b"apin-gpu-t4-bias-ess:v1").digest())
     base = int(getattr(target, "seed", 0))
     if hasattr(target, "sample_exact"):
-        ref = build_exact_referee(case_id, target, _BIAS_ESS_N_CAP, secret, seed=4242, n_null=_BIAS_ESS_N_NULL)
+        ref = build_exact_referee(case_id, target, _BIAS_ESS_N_CAP, secret, seed=4242, n_null=_BIAS_ESS_N_NULL, shared_reference=False)
     else:
         d = int(target.dim)
         m = max(2 * d + 64, 1024 if d < 200 else 1536)
@@ -521,10 +514,55 @@ def _get_case_referee(case_id: str, target: Any, cache: dict[str, Any]) -> Any:
         ref = RefereeV2.build(
             case_id=case_id, n_draws=_BIAS_ESS_N_CAP, ref_calib=ref_calib, ref_eval=ref_eval,
             null_sampler=block_bootstrap_sampler(ref_eval), secret=secret,
-            n_null=_BIAS_ESS_N_NULL, null_seed=base,
+            n_null=_BIAS_ESS_N_NULL, null_seed=base, shared_reference=False,
         )
     cache[case_id] = ref
     return ref
+
+
+def _gpu_block_scores(ref, target, submissions, cache):
+    from apin_eval.referee_v2 import (
+        RefereeSecret, block_split_reference_risk, raw_importance_block_summary,
+        raw_importance_split_reference_risk, run_diagnostics,
+    )
+
+    ss = sorted(submissions, key=lambda s: s.run_id)
+    verdicts = [ref.evaluate_run(s.draws, s.log_weights, allow_over_cap=True) for s in ss]
+    if any(v.status != "ok" for v in verdicts):
+        raise ValueError("invalid GPU posterior draws")
+    q = np.stack([v.functional_means for v in verdicts])
+    secret = RefereeSecret(hashlib.sha256(b"apin-gpu-t4-bias-ess:v1").digest())
+    details = {"n_draws": ref.n_draws}
+    if hasattr(target, "sample_exact"):
+        a, b = ref.block_references(len(ss), secret=secret, sample_exact=target.sample_exact)
+        risk = block_split_reference_risk(q, a, b, ref.calibration_var, ref.n_draws)
+    else:
+        def batch(index, side):
+            key = (ref.case_id, index, side)
+            if key not in cache:
+                rng = secret.rng(f"raw:{ref.case_id}:{index}:{side}")
+                x, lw, shift = target._draw_is_raw(n_draws=4000, rng=rng)
+                cache[key] = (ref.functionals.per_draw(ref.transform.transform(x)), lw, shift)
+            return cache[key]
+
+        blocks = []
+        for s, means in zip(ss, q):
+            fa, la, shift = batch(s.run_id, "A")
+            fb, lb, other = batch(s.run_id, "B")
+            if shift != other:
+                raise ValueError("importance shift must be fixed across batches")
+            blocks.append(raw_importance_split_reference_risk(means, fa, la, fb, lb, shift))
+        risk = raw_importance_block_summary(blocks, ref.n_draws, ref.calibration_var)
+        details["reference_audit"] = [[r["audit_a"], r["audit_b"]] for r in blocks]
+    diagnostics = [run_diagnostics(s.chains, s.log_weights) for s in ss]
+    details["seeds"] = {
+        "rung": [v.rung or "none" for v in verdicts],
+        **{k: [d.get(k) for d in diagnostics] for k in ("diag_clean", "max_rhat", "pareto_k", "kish_ess")
+           if any(k in d for d in diagnostics)},
+        "bias_ess": (1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / ref.n_draws)).tolist(),
+    }
+    details.update({k: risk[k] for k in ("bias_ess", "debiased_bias_ess", "mean_std_risk", "worst_bias_share") if k in risk})
+    return details
 
 
 def _scorecard_to_payload(
@@ -541,38 +579,28 @@ def _scorecard_to_payload(
     verifier_stationarity_reports: dict[tuple[str, str] | tuple[str, str, int], StationarityReport] | None = None,
     targets_by_case: dict[str, Any] | None = None,
     referee_cache: dict[str, Any] | None = None,
+    expected_replicates: int = 2,
 ) -> dict[str, Any]:
     rep = score_benchmark(
         cases,
         subs,
         budgets=GPU_T4_BUDGETS,
         rungs=DEFAULT_RUNGS,
-        expected_replicates=2,
+        expected_replicates=expected_replicates,
         verifier_stationarity_reports=verifier_stationarity_reports,
     )
-    # True RefereeV2 split-reference bias_ess per case.
-    # Valid accuracy failures record 0.0; referee/harness exceptions are recorded
-    # distinctly as status="scoring_error" with bias_ess=None (never silently zeroed).
-    bias_by_case: dict[str, float | None] = {}
+    block_scores = {}
     scoring_errors: dict[str, str] = {}
     if targets_by_case is not None and referee_cache is not None:
-        from apin_eval.referee_v2 import evaluate_replicates
-
-        ok_by_case: dict[str, list[RunSubmission]] = {}
-        for s in subs:
-            if s.method_id == method_id and s.status == "ok" and s.draws is not None and np.all(np.isfinite(s.draws)):
-                ok_by_case.setdefault(s.case_id, []).append(s)
-        for cid, ss in ok_by_case.items():
-            if len(ss) < 2 or cid not in targets_by_case:
-                bias_by_case[cid] = 0.0
-                continue
+        for cid, target in targets_by_case.items():
+            ss = [s for s in subs if s.method_id == method_id and s.case_id == cid]
             try:
-                ref = _get_case_referee(cid, targets_by_case[cid], referee_cache)
-                _, report = evaluate_replicates(ref, [(_thin_to_cap(s.draws), None) for s in ss])
-                v = float(report.bias_ess)
-                bias_by_case[cid] = v if math.isfinite(v) else 0.0
+                if (len(ss) != expected_replicates or {s.run_id for s in ss} != set(range(expected_replicates))
+                        or any(s.status != "ok" for s in ss)):
+                    raise ValueError("incomplete GPU evaluation")
+                ref = _get_case_referee(cid, target, referee_cache)
+                block_scores[cid] = _gpu_block_scores(ref, target, ss, referee_cache)
             except Exception as exc:
-                bias_by_case[cid] = None
                 scoring_errors[cid] = f"{type(exc).__name__}: {exc}"
 
     matrix: dict[str, dict[str, float | None]] = {}
@@ -616,17 +644,11 @@ def _scorecard_to_payload(
             else None
         )
         scoring_err = scoring_errors.get(cid)
-        if targets_by_case is None:
-            bias_val: float | None = None
-        elif scoring_err is not None:
-            bias_val = None
-        else:
-            raw_bias = bias_by_case.get(cid, 0.0)
-            bias_val = round(float(raw_bias), 4) if raw_bias is not None else None
         case_row: dict[str, Any] = {
             "case": cid,
             "status": "scoring_error" if scoring_err is not None else "ok",
-            "bias_ess": bias_val,
+            "bias_ess": None,
+            **block_scores.get(cid, {}),
             "ok": f"{cs.n_ok}/{cs.n_runs}",
             "wall_s": round(float(cs.median_wall_s), 4) if math.isfinite(cs.median_wall_s) else None,
             "mean_err": round(float(cs.median_mean_err), 4) if math.isfinite(cs.median_mean_err) else None,
@@ -639,6 +661,8 @@ def _scorecard_to_payload(
             "max_split_rhat": max_rhat_out,
             "split_rhat_status": worst_rhat_status,
         }
+        if rep.open_ended and (method_id, cid) in rep.open_ended.case_summaries:
+            case_row["open_score"] = rep.open_ended.case_summaries[method_id, cid].mean_open_score
         if scoring_err is not None:
             case_row["scoring_error"] = scoring_err
         case_rows.append(case_row)
@@ -677,7 +701,7 @@ def _scorecard_to_payload(
         "s_precision": s_prec,
         "open_ended_score": open_score,
         "warm_open_ended_score": warm_open,
-        "primary_score": s_std if s_std is not None else 0.0,
+        "primary_score": open_score if open_score is not None else -8.0,
         "wall_s_median": wall_med,
         "state": "verified",
         "method_summary": method_summary,
@@ -828,7 +852,6 @@ _NUME_ETA = 0.5
 _NUME_K_CHUNK = 8
 _NUME_W1_CHUNKS = 4
 _NUME_W2_CHUNKS = 2
-_NUME_WALL_CAP_S = 10.2
 _NUME_MAX_KEPT_DRAWS = 4096
 
 
@@ -1813,17 +1836,12 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
     t_win = t_chunk / float(K_CHUNK)
     _t_burn = _time.perf_counter() - t_start
 
-    # ---------------- Stationary Production under WALL_CAP_S guardrail ----------------
-    rem_s = max(0.0, _NUME_WALL_CAP_S - _t_burn)
-    max_chunks = 32 if B >= 2 else 24
-    n_prod_chunks = int(min(max_chunks, max(4, int(rem_s / (t_chunk * 1.10)))))
-
+    # Fixed production schedule. Slow devices run the same number of transitions.
+    n_prod_chunks = 32 if B >= 2 else 24
     rec_chunks: list[np.ndarray] = []
     acc_total = 0.0
     mov_total = 0.0
-    for p_idx in range(n_prod_chunks):
-        if p_idx >= 4 and (_time.perf_counter() - t_start) + t_chunk > _NUME_WALL_CAP_S:
-            break
+    for _ in range(n_prod_chunks):
         (theta, lp, g, chart, key, h_frozen_j), (th_c, _, _, acc_c, mov_c, _) = run_chunk(
             theta,
             lp,
@@ -2002,7 +2020,7 @@ def run_gpu_posterior(
     *,
     case_ids: list[str] | None = None,
     method_ids: list[str] | None = None,
-    n_reps: int = 2,
+    n_reps: int = 8,
 ) -> list[dict[str, Any]]:
     all_targets = build_gpu_t4_targets(scale="t4")
     known = [t.case_id for t in all_targets]
@@ -2108,7 +2126,7 @@ def run_gpu_posterior(
                         )
                         c_res = run_cold_subprocess(
                             [sys.executable, str(Path(__file__).resolve()), "--worker-json", str(req_p)],
-                            timeout_s=180.0,
+                            timeout_s=None,
                         )
                         if require_invariance and isinstance(tgt, GPUHighDBimodalTarget):
                             # Run the verifier invariance gate in its own child subprocess AFTER the cold worker
@@ -2129,7 +2147,7 @@ def run_gpu_posterior(
                             )
                             g_res = run_cold_subprocess(
                                 [sys.executable, str(Path(__file__).resolve()), "--worker-json", str(g_req_p)],
-                                timeout_s=180.0,
+                                timeout_s=None,
                             )
                             if not g_res.timed_out and g_res.returncode == 0 and g_meta_p.is_file():
                                 gd = json.loads(g_meta_p.read_text(encoding="utf-8"))
@@ -2214,7 +2232,7 @@ def run_gpu_posterior(
                             )
                             w_res = run_cold_subprocess(
                                 [sys.executable, str(Path(__file__).resolve()), "--worker-json", str(w_req_p)],
-                                timeout_s=180.0,
+                                timeout_s=None,
                             )
                             if not w_res.timed_out and w_res.returncode == 0 and w_meta_p.is_file():
                                 w_meta = json.loads(w_meta_p.read_text(encoding="utf-8"))
@@ -2273,7 +2291,12 @@ def run_gpu_posterior(
             verifier_stationarity_reports=verifier_reports or None,
             targets_by_case={t.case_id: t for t in targets},
             referee_cache=referee_cache,
+            expected_replicates=n_reps,
         )
+        if any(c["ok"] != f"{n_reps}/{n_reps}" for c in payload["metrics"]["cases"]):
+            raise ValueError(f"{method_id}: incomplete GPU evaluation")
+        if errors := payload["metrics"].get("scoring_errors"):
+            raise ValueError(f"{method_id}: fix and rerun incomplete GPU evaluation: {errors}")
         print(f"  => {method_id}: S_std={payload['s_standard']}, S_exp={payload['s_exploratory']}, wall={payload['wall_s_median']}s", flush=True)
         results.append(payload)
 
@@ -2409,7 +2432,7 @@ def main() -> int:
     parser.add_argument("--worker-json", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--cases", type=str, default=None, help="comma-separated case_ids (stage isolation)")
     parser.add_argument("--methods", type=str, default=None, help="comma-separated method_ids")
-    parser.add_argument("--replicates", type=int, default=2, help="replicates per case (default: 2)")
+    parser.add_argument("--replicates", type=int, default=8, help="replicates per case (default: 8)")
     parser.add_argument("--skip-amortized", action="store_true")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
@@ -2435,6 +2458,7 @@ def main() -> int:
     bundle = {
         "schema_version": "v3.2-colab-gpu-t4",
         "generated_at": _utc_now(),
+        "n_seeds": args.replicates,
         "gpu": gpu_meta,
         "runs": runs,
         "stage_filter": {"cases": case_ids, "methods": method_ids, "skip_amortized": bool(args.skip_amortized)},

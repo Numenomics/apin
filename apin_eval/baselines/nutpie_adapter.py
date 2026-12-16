@@ -23,6 +23,7 @@ import numpy as np
 
 from ..contracts import AccessContract, RunSubmission
 from . import BaselineProtocolMetadata, TimingPolicy
+from ._meter import _trace_phase_costs
 
 
 class NutpieUnavailableError(RuntimeError):
@@ -58,6 +59,17 @@ class NutpieRunMetrics:
     n_draws: int
     divergences: int
     protocol: BaselineProtocolMetadata
+    warmup_seconds: float | None = None
+    sampling_seconds: float | None = None
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
+
+
+def _trace_chains(trace: Any, requested: int | None) -> int:
+    if isinstance(trace, np.ndarray):
+        return int(trace.shape[0]) if trace.ndim == 3 else int(requested or 1)
+    post = trace.posterior
+    return int(post[next(iter(post))].values.shape[0])
 
 
 def _extract_draws_from_trace(trace: Any, dim: int, param_names: Sequence[str] | None = None) -> np.ndarray:
@@ -163,9 +175,9 @@ def run_nutpie_blackbox(
     logp_grad: Callable[[np.ndarray], tuple[float, np.ndarray]],
     run_id: int = 0,
     method_id: str = "nutpie_nuts_blackbox",
-    chains: int = 4,
-    tune: int = 400,
-    draws: int = 400,
+    chains: int | None = None,
+    tune: int | None = None,
+    draws: int | None = None,
     seed: int = 1,
     timing_policy: TimingPolicy = "cold",
     cpu_cores_pinned: int = 1,
@@ -196,9 +208,7 @@ def run_nutpie_blackbox(
         t_s0 = time.perf_counter()
         trace = nutpie.sample(
             compiled,
-            chains=int(chains),
-            tune=int(tune),
-            draws=int(draws),
+            **{k: int(v) for k, v in (("chains", chains), ("tune", tune), ("draws", draws)) if v is not None},
             cores=int(cpu_cores_pinned),
             seed=int(seed),
             progress_bar=False,
@@ -229,10 +239,11 @@ def run_nutpie_blackbox(
                 compile_seconds=float(compile_s),
                 sample_seconds=float(sample_s),
                 total_seconds=float(total_s),
-                n_chains=int(chains),
+                n_chains=_trace_chains(trace, chains),
                 n_draws=int(mat.shape[0]),
                 divergences=divergences,
                 protocol=protocol,
+                **_trace_phase_costs(trace, cores=cpu_cores_pinned),
             ),
         )
     except Exception as exc:
@@ -251,7 +262,7 @@ def run_nutpie_blackbox(
                 compile_seconds=0.0,
                 sample_seconds=0.0,
                 total_seconds=float(total_s),
-                n_chains=int(chains),
+                n_chains=int(chains or 0),
                 n_draws=0,
                 divergences=0,
                 protocol=protocol,
@@ -267,9 +278,9 @@ def run_nutpie_whitebox_stan(
     param_names: Sequence[str] | None = None,
     run_id: int = 0,
     method_id: str = "nutpie_nuts_whitebox",
-    chains: int = 4,
-    tune: int = 400,
-    draws: int = 400,
+    chains: int | None = None,
+    tune: int | None = None,
+    draws: int | None = None,
     seed: int = 1,
     timing_policy: TimingPolicy = "cold",
     cpu_cores_pinned: int = 1,
@@ -313,9 +324,7 @@ def run_nutpie_whitebox_stan(
         t_s0 = time.perf_counter()
         trace = nutpie.sample(
             compiled,
-            chains=int(chains),
-            tune=int(tune),
-            draws=int(draws),
+            **{k: int(v) for k, v in (("chains", chains), ("tune", tune), ("draws", draws)) if v is not None},
             cores=int(cpu_cores_pinned),
             seed=int(seed),
             progress_bar=False,
@@ -347,10 +356,11 @@ def run_nutpie_whitebox_stan(
                 compile_seconds=float(compile_s),
                 sample_seconds=float(sample_s),
                 total_seconds=float(total_s),
-                n_chains=int(chains),
+                n_chains=_trace_chains(trace, chains),
                 n_draws=int(mat.shape[0]),
                 divergences=divergences,
                 protocol=protocol,
+                **_trace_phase_costs(trace, cores=cpu_cores_pinned),
             ),
         )
     except Exception as exc:
@@ -369,7 +379,7 @@ def run_nutpie_whitebox_stan(
                 compile_seconds=0.0,
                 sample_seconds=0.0,
                 total_seconds=float(total_s),
-                n_chains=int(chains),
+                n_chains=int(chains or 0),
                 n_draws=0,
                 divergences=0,
                 protocol=protocol,
@@ -389,6 +399,10 @@ class MeteredPeerRun:
     sample_seconds: float
     divergences: int
     protocol: BaselineProtocolMetadata
+    warmup_seconds: float | None = None
+    sampling_seconds: float | None = None
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
 
 
 def _metered_run(
@@ -403,9 +417,9 @@ def _metered_run(
     max_evals: int | None,
     run_id: int,
     method_id: str,
-    chains: int,
-    tune: int,
-    draws: int,
+    chains: int | None,
+    tune: int | None,
+    draws: int | None,
     seed: int,
     cpu_cores_pinned: int,
     git_sha: str | None,
@@ -473,7 +487,9 @@ def _metered_run(
         error="budget_exceeded: meter refused evaluations past max_evals" if over else None,
         chains=x,
     )
-    return MeteredPeerRun(sub, x, res.param_names, dict(res.counts), res.compile_seconds, res.sample_seconds, res.divergences, protocol)
+    return MeteredPeerRun(sub, x, res.param_names, dict(res.counts), res.compile_seconds, res.sample_seconds,
+                          res.divergences, protocol, res.warmup_seconds, res.sampling_seconds,
+                          res.warmup_evals, res.sampling_evals)
 
 
 def run_nutpie_metered_stan(
@@ -486,9 +502,9 @@ def run_nutpie_metered_stan(
     max_evals: int | None = 0,
     run_id: int = 0,
     method_id: str = "nutpie_metered",
-    chains: int = 4,
-    tune: int = 400,
-    draws: int = 400,
+    chains: int | None = 4,
+    tune: int | None = 400,
+    draws: int | None = 400,
     seed: int = 1,
     cpu_cores_pinned: int = 1,
     nutpie_module: Any | None = None,

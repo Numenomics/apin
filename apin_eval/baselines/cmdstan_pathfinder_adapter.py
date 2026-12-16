@@ -65,8 +65,8 @@ def run_cmdstan_pathfinder(
     param_names: Sequence[str] | None = None,
     run_id: int = 0,
     method_id: str = "cmdstan_pathfinder8",
-    num_paths: int = PATHFINDER_NUM_PATHS,
-    num_draws: int = 1000,
+    num_paths: int | None = PATHFINDER_NUM_PATHS,
+    num_draws: int | None = 1000,
     seed: int = 1,
     timing_policy: TimingPolicy = "cold",
     cpu_cores_pinned: int = 1,
@@ -85,7 +85,7 @@ def run_cmdstan_pathfinder(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile="cpu-1" if cpu_cores_pinned == 1 else "cpu-N",
         parent_clock_used=True,
-        extra=(("num_paths", str(int(num_paths))),),
+        extra=(("num_paths", "default" if num_paths is None else str(int(num_paths))),),
     )
     root = discover_cmdstan_path(cmdstan_path)
     if root is None and prebuilt_binary is None:
@@ -118,8 +118,8 @@ def run_cmdstan_pathfinder(
             run_cmd = [
                 str(exe),
                 "pathfinder",
-                f"num_paths={int(num_paths)}",
-                f"num_psis_draws={int(num_draws)}",
+                *( [f"num_paths={int(num_paths)}"] if num_paths is not None else [] ),
+                *( [f"num_psis_draws={int(num_draws)}"] if num_draws is not None else [] ),
                 "random",
                 f"seed={int(seed)}",
                 "output",
@@ -138,15 +138,18 @@ def run_cmdstan_pathfinder(
         total = time.perf_counter() - t0
         wall = total if timing_policy == "cold" else run_s
         sub = RunSubmission(case_id, method_id, int(run_id), float(wall), "ok", draws=draws, lp=lp)
-        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, int(num_paths), int(draws.shape[0]), protocol)
+        eff_paths = 4 if num_paths is None else int(num_paths)
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, int(draws.shape[0]), protocol)
     except subprocess.TimeoutExpired:
         total = time.perf_counter() - t0
+        eff_paths = 4 if num_paths is None else int(num_paths)
         sub = RunSubmission(case_id, method_id, int(run_id), float(total), "timeout", error=f"pathfinder timed out after {timeout_seconds}s")
-        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, int(num_paths), 0, protocol)
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, 0, protocol)
     except Exception as exc:
         total = time.perf_counter() - t0
+        eff_paths = 4 if num_paths is None else int(num_paths)
         sub = RunSubmission(case_id, method_id, int(run_id), float(total), "crash", error=f"{type(exc).__name__}: {exc}")
-        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, int(num_paths), 0, protocol)
+        return sub, PathfinderRunMetrics(case_id, compile_s, run_s, total, eff_paths, 0, protocol)
 
 
 __all__ = ["PATHFINDER_NUM_PATHS", "PathfinderRunMetrics", "parse_pathfinder_csv", "run_cmdstan_pathfinder"]

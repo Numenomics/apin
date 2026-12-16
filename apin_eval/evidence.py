@@ -1142,6 +1142,10 @@ class EvidenceScorecard:
     cert_violations_by_method: dict[str, int] = field(default_factory=dict)
     open_ended: OpenEndedBenchmarkSummary | None = None
 
+    @property
+    def mean_open_score(self) -> dict[str, float]:
+        return self.open_ended.method_open_score if self.open_ended else {}
+
 
 def _evidence_cert_status(sub: EvidenceSubmission, case: EvidenceCase) -> tuple[bool | None, float | None]:
     """Zero-slack certified evidence enclosure check [log_z_lb, log_z_ub] (Papers 05 & 09).

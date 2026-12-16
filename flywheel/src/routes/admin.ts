@@ -27,6 +27,7 @@ import {
 import { bumpCounter } from "../auth.ts";
 import {
   batchAll,
+  SUITE_VIEW_SQL,
   countActiveClaims,
   deserializeSubmission,
   getSubmissionRow,
@@ -253,8 +254,7 @@ export const opAdminHandle: Op = async (ctx, args) => {
                verified_by = NULL, verified_at = NULL,
                primary_score = NULL, s_exploratory = NULL, s_standard = NULL, s_precision = NULL,
                score_se = NULL, n_replicates = NULL, wall_s_median = NULL, evals_median = NULL,
-               t_train_s = NULL, t_infer_s = NULL, tpr_seen = NULL, tpr_held_out = NULL,
-               fpr_ucb_95 = NULL, cert_violations = NULL, metrics_json = NULL, eval_digest = NULL,
+               t_train_s = NULL, t_infer_s = NULL, metrics_json = NULL, eval_digest = NULL,
                incumbent_id = NULL, incumbent_sha256 = NULL,
                paired_log_ratio_median = NULL, paired_log_ratio_ci_lo = NULL, paired_log_ratio_ci_hi = NULL,
                paired_vs_nutpie_median = NULL, paired_vs_nutpie_ci_lo = NULL, paired_vs_nutpie_ci_hi = NULL,
@@ -337,8 +337,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
            SET state = 'claimed', verified_by = NULL, verified_at = NULL,
                primary_score = NULL, s_exploratory = NULL, s_standard = NULL, s_precision = NULL,
                score_se = NULL, n_replicates = NULL, wall_s_median = NULL, evals_median = NULL,
-               t_train_s = NULL, t_infer_s = NULL, tpr_seen = NULL, tpr_held_out = NULL,
-               fpr_ucb_95 = NULL, cert_violations = NULL, metrics_json = NULL, eval_digest = NULL,
+               t_train_s = NULL, t_infer_s = NULL, metrics_json = NULL, eval_digest = NULL,
                incumbent_id = NULL, incumbent_sha256 = NULL,
                paired_log_ratio_median = NULL, paired_log_ratio_ci_lo = NULL, paired_log_ratio_ci_hi = NULL,
                paired_vs_nutpie_median = NULL, paired_vs_nutpie_ci_lo = NULL, paired_vs_nutpie_ci_hi = NULL,
@@ -390,8 +389,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
       });
     }
   }
-  const allowPairedWithoutPrimary = vp.paired_log_ratio_provided && vp.paired_log_ratio_median !== null;
-  const scoreCheck = validateVerifiedScores(existing.arena, args, true, existing.suite, allowPairedWithoutPrimary);
+  const scoreCheck = validateVerifiedScores(existing.arena, args, true);
   if (!scoreCheck.ok) return scoreCheck.outcome;
   const vf = scoreCheck.fields;
 
@@ -420,8 +418,7 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
              state_by = ?, state_at = ?, state_reason = ?, state_reason_source = 'verifier',
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
-             t_train_s = ?, t_infer_s = ?, tpr_seen = ?, tpr_held_out = ?, fpr_ucb_95 = ?,
-             cert_violations = ?, metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = NULL,
+             t_train_s = ?, t_infer_s = ?, metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = NULL,
              timing_mode = ?, incumbent_id = ?, incumbent_sha256 = ?,
              paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
              paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
@@ -444,10 +441,6 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
         vf.evals_median,
         vf.t_train_s,
         vf.t_infer_s,
-        vf.tpr_seen,
-        vf.tpr_held_out,
-        vf.fpr_ucb_95,
-        vf.cert_violations,
         effectiveMetrics,
         effectiveNicheScoresJson,
         vf.eval_digest,
@@ -570,9 +563,9 @@ export const opHealth: Op = async (ctx) => {
               COALESCE(SUM(verified_submissions), 0) AS verified,
               COALESCE(SUM(claimed_submissions), 0) AS claimed,
               COALESCE(SUM(frontier_steps), 0) AS frontier_steps
-       FROM view_stats`
+       FROM view_stats WHERE ${SUITE_VIEW_SQL}`
     ),
-    db.prepare("SELECT COUNT(*) AS n FROM view_stats WHERE total_submissions > 0"),
+    db.prepare(`SELECT COUNT(*) AS n FROM view_stats WHERE total_submissions > 0 AND ${SUITE_VIEW_SQL}`),
   ]);
   const t = totals[0] ?? {};
   return out(200, {

@@ -226,6 +226,10 @@ class OptimumScorecard:
     total_cert_violations_by_method: dict[str, int]
     open_ended: OpenEndedBenchmarkSummary | None = None
 
+    @property
+    def mean_open_score(self) -> dict[str, float]:
+        return self.open_ended.method_open_score if self.open_ended else {}
+
 
 # ---------------------------------------------------------------------------
 # Sound interval arithmetic helpers (IEEE-754 outward rounding)
@@ -1009,6 +1013,16 @@ def score_optimum_benchmark(
         open_runs,
         config=oe_cfg,
     )
+
+    # A single false certificate invalidates the method's suite claim.
+    for m, violations in total_violations.items():
+        if violations:
+            avg_s[m, "Standard"] = 0.0
+            oe_summary.method_open_score[m] = oe_cfg.failure_score
+    if any(total_violations.values()):
+        from dataclasses import replace
+        oe_summary = replace(oe_summary, rankings=tuple(sorted(
+            oe_summary.method_open_score.items(), key=lambda item: (-item[1], item[0]))))
 
     return OptimumScorecard(
         budgets=tuple(budgets),

@@ -15,8 +15,7 @@ Colab sessions are always stopped by name (`colab stop -s <session>`); `--all` i
 Bench scoring uses a *public* bench salt and referee key derived from the plan id. Bench
 results are reproducible but not sealed; sealed scoring is `harness.verify_driver`.
 
-Splits. A plan covers exactly one split (`dev`, `val` or `holdout`, see
-`frontier_stan.FRONTIER_BY_SPLIT`); `make_plan` refuses mixed-split case lists, so tuning (`dev`)
+A plan covers exactly one structural, applied or posteriordb split. `make_plan` refuses mixed-split case lists, so tuning (`dev`)
 and held-out evaluation never share a run.
 
 Fairness. Every peer gets the same `budget["n_chains"]` (default 4) and `budget["threads"]`
@@ -47,11 +46,13 @@ from typing import Any
 
 import numpy as np
 
+from .posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, StanBundle, get_posteriordb_target
+
 PLAN_SCHEMA = "apin.run_plan.v1"
 SHARD_RESULT_SCHEMA = "apin.shard_result.v1"
 RUN_SCHEMA = "apin.run.v1"
 DRIFT_LIMIT = 0.05
-RUN_JSON_MAX_BYTES = 100_000
+RUN_JSON_MAX_BYTES = 400_000
 DEFAULT_COLAB_BIN = Path.home() / ".local" / "bin" / "colab"
 BASELINE_METHODS: tuple[str, ...] = ("nutpie", "walnutpie", "pathfinder", "numpyro", "blackjax_smc")
 PEER_METHODS: tuple[str, ...] = (
@@ -64,7 +65,10 @@ PEER_METHODS: tuple[str, ...] = (
     "blackjax_nuts",
     "blackjax_smc",
 )
+# Only these adapters pass peer_max_evals to the BridgeStan meter.
+_CAPPED_PEERS = frozenset({"nutpie", "walnutpie"})
 DEFAULT_N_CHAINS = 4
+DEFAULT_SOTA_N_DRAWS = 4000
 DEFAULT_THREADS = 1
 DEFAULT_WARMUP = 1000
 DEFAULT_PEER_MAX_EVALS = 0
@@ -86,7 +90,35 @@ _COLLECTED_BUDGET_KEYS: tuple[str, ...] = (
     "warmup",
     "peer_max_evals",
     "peer_timeout_seconds",
+    "package_defaults",
+    "block_split_ref",
 )
+
+
+def sota_bakeoff_budget(
+    threads: int,
+    *,
+    max_evaluations: int = 0,
+    max_seconds: float = 0.0,
+    package_defaults: bool = True,
+) -> dict[str, Any]:
+    """Unconstrained SOTA bake-off schedule: native package defaults, metered calls, no mid-run kills.
+
+    Setting `max_evaluations=0`, `max_seconds=0.0`, and `package_defaults=True` runs Cascade on its
+    default `4 x 1,000` uncapped schedule and every external peer on its own built-in package
+    defaults while passively metering exact evaluation counts and wall time.
+    """
+    out: dict[str, Any] = {
+        **DEFAULT_BUDGET,
+        "threads": threads,
+        "max_evaluations": max_evaluations,
+        "max_seconds": max_seconds,
+        "peer_max_evals": 0,
+        "peer_timeout_seconds": max_seconds,
+    }
+    if package_defaults:
+        out["package_defaults"] = True
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -167,8 +199,8 @@ def make_plan(
     case_ids: Sequence[str],
     methods: Sequence[str],
     *,
-    n_seeds: int = 1,
-    n_draws: int = 1000,
+    n_seeds: int | None = None,
+    n_draws: int | None = None,
     n_shards: int = 1,
     base_seed: int = 0,
     backend: str = "mirror",
@@ -176,6 +208,7 @@ def make_plan(
     n_null: int = 200,
     sandbox: str = "strict",
     split: str | None = None,
+    block_split_ref: bool = False,
 ) -> dict[str, Any]:
     """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block.
 
@@ -186,12 +219,30 @@ def make_plan(
     """
     if len(set(methods)) != len(methods) or not methods:
         raise ValueError("methods must be non-empty and unique")
+    defaults = (budget or {}).get("package_defaults")
+    if n_seeds is None:
+        n_seeds = 8 if defaults else 1
+    if n_draws is None:
+        n_draws = DEFAULT_SOTA_N_DRAWS if defaults else 1000
     if n_seeds < 1 or n_shards < 1:
         raise ValueError("n_seeds and n_shards must be >= 1")
     case_ids, split = resolve_split_cases(case_ids, split)
     bud = {**DEFAULT_BUDGET, **dict(budget or {})}
+    if split in PDB_SPLITS and backend == "mirror":
+        backend = "broker"
+    if block_split_ref or split in PDB_SPLITS:
+        bud["block_split_ref"] = True
+    if bud.get("package_defaults"):
+        bud.update(max_evaluations=0, peer_max_evals=0, max_seconds=0.0, peer_timeout_seconds=0.0)
     if int(bud["n_chains"]) < 1 or int(bud["threads"]) < 1:
         raise ValueError(f"budget n_chains and threads must be >= 1, got {bud['n_chains']} / {bud['threads']}")
+    if int(bud["peer_max_evals"]) > 0:
+        uncapped = sorted(set(methods).intersection((*PEER_METHODS, "cmdstan_pathfinder")) - _CAPPED_PEERS)
+        if uncapped:
+            raise ValueError(
+                f"peer_max_evals cannot be enforced for {', '.join(uncapped)}. "
+                "Use peer_max_evals=0 for fixed-draw peers or restrict peers to nutpie and walnutpie."
+            )
     blocks = [(c, int(base_seed) + s) for s in range(int(n_seeds)) for c in case_ids]
     orders = latin_square_orders(len(methods), len(blocks))
     cells: list[Cell] = []
@@ -222,13 +273,10 @@ def make_plan(
 def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tuple[str, ...], str]:
     """Validate a single-split case list (zero leakage); return `(case_ids, split)`."""
     from .friends_targets import FRIENDS_CASE_IDS
-    from .frontier_stan import FRONTIER_BY_SPLIT, FRONTIER_STAN_CASE_IDS, split_of_case
+    from .frontier_stan import FRONTIER_BY_SPLIT
 
-    cases_by_split: dict[str, tuple[str, ...]] = {**FRONTIER_BY_SPLIT, "applied": FRIENDS_CASE_IDS}
-    all_cases = set(FRONTIER_STAN_CASE_IDS) | set(FRIENDS_CASE_IDS)
-
-    def _split_of(cid: str) -> str:
-        return "applied" if cid in FRIENDS_CASE_IDS else split_of_case(cid)
+    cases_by_split: dict[str, tuple[str, ...]] = {**FRONTIER_BY_SPLIT, "applied": FRIENDS_CASE_IDS, **PDB_SPLITS}
+    all_cases = {cid: name for name, ids in cases_by_split.items() for cid in ids}
 
     cases = tuple(case_ids)
     dupes = sorted({c for c in cases if cases.count(c) > 1})
@@ -236,21 +284,21 @@ def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tup
         raise ValueError(f"duplicate case_ids in plan: {dupes}")
     unknown = [c for c in cases if c not in all_cases]
     if unknown:
-        raise ValueError(f"unknown Frontier/Friends cases {unknown}")
+        raise ValueError(f"unknown benchmark cases {unknown}")
     if split is None:
         if not cases:
-            raise ValueError("case_ids is empty; pass split='dev'|'val'|'holdout'|'applied' or explicit case_ids")
-        splits = sorted({_split_of(c) for c in cases})
+            raise ValueError("case_ids is empty; pass a split or explicit case_ids")
+        splits = sorted({all_cases[c] for c in cases})
         if len(splits) != 1:
-            raise ValueError(f"mixed-split plan {splits}: dev / val / holdout / applied cases must never share a run (zero leakage)")
+            raise ValueError(f"mixed-split plan {splits}: different splits must never share a run (zero leakage)")
         return cases, splits[0]
     if split not in cases_by_split:
         raise ValueError(f"unknown split {split!r}; expected one of {tuple(cases_by_split)}")
     if not cases:
         return cases_by_split[split], split
-    foreign = [c for c in cases if _split_of(c) != split]
+    foreign = [c for c in cases if all_cases[c] != split]
     if foreign:
-        raise ValueError(f"cases {foreign} are not in split {split!r} (they are {[_split_of(c) for c in foreign]})")
+        raise ValueError(f"cases {foreign} are not in split {split!r} (they are {[all_cases[c] for c in foreign]})")
     return cases, split
 
 
@@ -367,6 +415,11 @@ def bench_secret(plan_id: str) -> Any:
     return RefereeSecret(hashlib.sha256(f"apin-bench-referee:{plan_id}".encode()).digest())
 
 
+def _uses_block_references(plan):
+    budget = plan.get("budget", {})
+    return bool(plan.get("block_split_ref") or budget.get("package_defaults") or budget.get("block_split_ref"))
+
+
 class RefereeCache:
     """One exact Referee v2 per case (null calibration is the expensive part)."""
 
@@ -379,7 +432,11 @@ class RefereeCache:
         if case_id not in self._refs:
             from .friends_targets import is_friends_case, load_or_bootstrap_friends_referee
 
-            if is_friends_case(case_id):
+            if case_id in PDB_CASE_IDS:
+                self._refs[case_id] = get_posteriordb_target(case_id).referee(
+                    int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
+                )
+            elif is_friends_case(case_id):
                 self._refs[case_id] = load_or_bootstrap_friends_referee(
                     case_id,
                     int(self.plan["n_draws"]),
@@ -387,15 +444,31 @@ class RefereeCache:
                     seed=17,
                     n_null=self.n_null,
                     ref_dir=self.plan.get("friends_ref_dir"),
+                    shared_reference=not _uses_block_references(self.plan),
                 )
             else:
                 from .frontier_stan import _canonical_target
                 from .referee_v2 import build_exact_referee
 
                 self._refs[case_id] = build_exact_referee(
-                    case_id, _canonical_target(case_id), int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), seed=17, n_null=self.n_null
+                    case_id, _canonical_target(case_id), int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]),
+                    seed=17, n_null=self.n_null, shared_reference=not _uses_block_references(self.plan),
                 )
         return self._refs[case_id]
+
+    def block_references(self, cid):
+        from .friends_targets import FRIENDS_GRADE_B_CASE_IDS, get_friends_target, is_friends_case, load_friends_reference_pool
+        from .frontier_stan import _canonical_target
+
+        ref = self.get(cid)
+        n = self.plan["n_seeds"]
+        if cid in PDB_CASE_IDS:
+            return get_posteriordb_target(cid).block_references(ref, n)
+        if cid in FRIENDS_GRADE_B_CASE_IDS:
+            pool = load_friends_reference_pool(cid, ref_dir=self.plan.get("friends_ref_dir"))
+            return ref.block_references(n, pool_b=pool["pool_b"])
+        target = get_friends_target(cid) if is_friends_case(cid) else _canonical_target(cid)
+        return ref.block_references(n, secret=bench_secret(self.plan["plan_id"]), sample_exact=target.sample_exact)
 
 
 MethodRunner = Callable[[Cell, Mapping[str, Any], Path, tuple[int, int | None]], dict[str, Any]]
@@ -516,8 +589,9 @@ class CellBudget:
     warmup: int
     seed: int
     cpus: tuple[int, ...]
-    peer_max_evals: int = 0
-    peer_timeout_seconds: float = 300.0
+    peer_max_evals: int = DEFAULT_PEER_MAX_EVALS
+    peer_timeout_seconds: float = DEFAULT_PEER_TIMEOUT_SECONDS
+    package_defaults: bool = False
     numenomics_worker: str | None = None
     numenomics_config: str | None = None
 
@@ -541,6 +615,7 @@ class CellBudget:
             cpus=tuple(pinned_cpus(threads, first_cpu=cpus[0])),
             peer_max_evals=int(budget.get("peer_max_evals", DEFAULT_PEER_MAX_EVALS)),
             peer_timeout_seconds=float(budget.get("peer_timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS)),
+            package_defaults=bool(budget.get("package_defaults", False)),
             numenomics_worker=budget.get("numenomics_worker"),
             numenomics_config=budget.get("numenomics_config"),
         )
@@ -608,10 +683,13 @@ def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
                     return _COMPILE_CACHE[key]
             from .baselines._meter import compile_real_model
 
-            cached_stan.write_bytes(src_bytes)
-            t0 = time.perf_counter()
-            so = compile_real_model(cached_stan)
-            dt_s = time.perf_counter() - t0
+            make_lock = shared / "bs_make.lock"
+            with make_lock.open("w", encoding="utf-8") as mlk:
+                fcntl.flock(mlk.fileno(), fcntl.LOCK_EX)
+                cached_stan.write_bytes(src_bytes)
+                t0 = time.perf_counter()
+                so = compile_real_model(cached_stan)
+                dt_s = time.perf_counter() - t0
             meta_file.write_text(json.dumps({"path": str(so), "compile_s": dt_s}), encoding="utf-8")
             _COMPILE_CACHE[key] = (so, dt_s)
             return _COMPILE_CACHE[key]
@@ -655,11 +733,14 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
                 raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`.")
             local.write_bytes(src_bytes)
             cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
-            t0 = time.perf_counter()
-            res = run_process_group(cmd, timeout=1200)
+            make_lock = shared / "cmdstan_make.lock"
+            with make_lock.open("w", encoding="utf-8") as mlk:
+                fcntl.flock(mlk.fileno(), fcntl.LOCK_EX)
+                t0 = time.perf_counter()
+                res = run_process_group(cmd, timeout=1200)
+                dt_s = time.perf_counter() - t0
             if res.returncode != 0 or not exe.is_file():
                 raise RuntimeError(f"CmdStan build failed: {res.stderr[-800:]}")
-            dt_s = time.perf_counter() - t0
             meta_file.write_text(json.dumps({"path": str(exe), "compile_s": dt_s}), encoding="utf-8")
             _COMPILE_CACHE[key] = (exe, dt_s)
             return _COMPILE_CACHE[key]
@@ -730,8 +811,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
     warmup = int(req["warmup"])
     seed = int(req["seed"])
     peer_max_evals = int(req["peer_max_evals"])
+    package_defaults = bool(req.get("package_defaults", False))
 
-    if m in ("nutpie", "walnutpie"):
+    if m in _CAPPED_PEERS:
         from .baselines import nutpie_adapter, walnutpie_adapter
 
         fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
@@ -741,9 +823,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             data_file=data_file,
             real_so=real_so,
             max_evals=peer_max_evals,
-            chains=n_chains,
-            draws=draws_per_chain,
-            tune=warmup,
+            chains=None if package_defaults else n_chains,
+            draws=None if package_defaults else draws_per_chain,
+            tune=None if package_defaults else warmup,
             seed=seed,
             run_id=cell_seed,
             cpu_cores_pinned=threads,
@@ -752,9 +834,10 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         grad_evals = int(r.oracle_counts.get("log_density_gradient", 0))
         density_evals = int(r.oracle_counts.get("log_density", 0))
         evals = grad_evals + density_evals
-        return {
+        out_peer: dict[str, Any] = {
             "status": sub.status,
             "draws": r.draws_chains,
+            **_phase_costs(r),
             "wall_seconds": sub.wall_seconds,
             "evals": evals,
             "grad_evals": grad_evals,
@@ -763,6 +846,11 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "evals_source": "meter",
             "error": sub.error,
         }
+        if r.draws_chains is not None and np.asarray(r.draws_chains).ndim == 3:
+            out_peer["n_chains"] = int(np.asarray(r.draws_chains).shape[0])
+            if case_id in PDB_CASE_IDS:
+                out_peer["trace_names"] = list(r.param_names)
+        return out_peer
 
     if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
         _configure_jax_threads(threads)
@@ -798,7 +886,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                 logp=logp,
                 dim=dim,
                 reference_lp_grad=ref,
-                num_warmup=warmup,
+                num_warmup=None if package_defaults else warmup,
                 num_samples=draws_per_chain,
                 num_chains=n_chains,
                 seed=seed,
@@ -808,16 +896,18 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         else:
             from .baselines.blackjax_smc_adapter import run_blackjax_smc
 
-            r = run_blackjax_smc(
-                case_id=case_id,
-                logp=logp,
-                dim=dim,
-                reference_lp_grad=ref,
-                n_particles=n_draws,
-                seed=seed,
-                run_id=cell_seed,
-                cpu_cores_pinned=threads,
-            )
+            smc_kw: dict[str, Any] = {
+                "case_id": case_id,
+                "logp": logp,
+                "dim": dim,
+                "reference_lp_grad": ref,
+                "seed": seed,
+                "run_id": cell_seed,
+                "cpu_cores_pinned": threads,
+            }
+            if not package_defaults:
+                smc_kw["n_particles"] = n_draws
+            r = run_blackjax_smc(**smc_kw)
         sub = r.submission
         counts = sub.oracle_counts or {}
         grad_evals = int(counts.get("log_density_gradient", 0))
@@ -829,6 +919,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "log_weights": sub.log_weights,
             "wall_seconds": sub.wall_seconds,
             "jit_seconds": r.timing.jit_s,
+            **_phase_costs(r),
             "evals": evals,
             "grad_evals": grad_evals,
             "density_evals": density_evals,
@@ -887,6 +978,7 @@ def _run_isolated_inproc_peer(
     env = os.environ.copy()
     py_path = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{py_path}" if py_path else str(repo_root)
+    env["RAYON_NUM_THREADS"] = str(max(1, int(cb.threads)))
     timeout_s = float(cb.peer_timeout_seconds)
     use_timeout = timeout_s > 0.0 and math.isfinite(timeout_s)
 
@@ -910,6 +1002,7 @@ def _run_isolated_inproc_peer(
                     "warmup": int(cb.warmup),
                     "seed": int(cb.seed),
                     "peer_max_evals": int(cb.peer_max_evals),
+                    "package_defaults": bool(cb.package_defaults),
                 }
             ),
             encoding="utf-8",
@@ -1098,6 +1191,9 @@ def _extract_worker_provenance(
 
 
 def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
+    pdb = get_posteriordb_target(cell.case_id) if cell.case_id in PDB_CASE_IDS else None
+    if pdb and m in ("numpyro", "blackjax_nuts", "blackjax_smc"):
+        return {"status": "unavailable", "error": "No JAX density for posteriordb Stan models"}
     if m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")):
         from .baselines.numenomics_adapter import run_numenomics_metered_stan
 
@@ -1137,7 +1233,9 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             case_id=cell.case_id,
             stan_file=stan_file,
             data_file=data_file,
-            num_draws=cb.n_draws,
+            param_names=pdb.param_names if pdb else None,
+            num_paths=None if cb.package_defaults else 4,
+            num_draws=None if cb.package_defaults else cb.n_draws,
             seed=cb.seed,
             run_id=cell.seed,
             cpu_cores_pinned=cb.threads,
@@ -1145,20 +1243,22 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             timing_policy="warm",
             timeout_seconds=cb.peer_timeout_seconds,
         )
-        return {"status": sub.status, "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
+        return {"status": sub.status, "constrained": bool(pdb), "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
     if m in ("cmdstan_diag_e", "cmdstan_dense_e"):
         from .baselines.cmdstan import run_cmdstan_baseline
 
         exe, compile_s = _precompiled_cmdstan(stan_file, stan_threads=cb.threads > 1)
+        eff_chains = 4 if cb.package_defaults else cb.n_chains
         sub, _metrics = run_cmdstan_baseline(
             case_id=cell.case_id,
             stan_file=stan_file,
             data_file=data_file,
             run_id=cell.seed,
             method_id=m,
-            chains=cb.n_chains,
-            warmup=cb.warmup,
-            samples=cb.draws_per_chain,
+            param_names=pdb.param_names if pdb else None,
+            chains=eff_chains,
+            warmup=None if cb.package_defaults else cb.warmup,
+            samples=None if cb.package_defaults else cb.draws_per_chain,
             seed=cb.seed,
             metric="dense_e" if m == "cmdstan_dense_e" else "diag_e",
             cpu_cores_pinned=cb.threads,  # num_threads = total TBB pool shared by all chains, never * chains
@@ -1169,14 +1269,15 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
         draws = None
         if sub.draws is not None:
             arr = np.asarray(sub.draws, dtype=np.float64)
-            if arr.ndim == 2 and arr.shape[0] % cb.n_chains == 0:
-                draws = arr.reshape(cb.n_chains, arr.shape[0] // cb.n_chains, arr.shape[1])
+            if arr.ndim == 2 and arr.shape[0] % eff_chains == 0:
+                draws = arr.reshape(eff_chains, arr.shape[0] // eff_chains, arr.shape[1])
             else:
                 draws = arr[None] if arr.ndim == 2 else arr
         evals = int((sub.oracle_counts or {}).get("log_density_gradient", 0))
         return {
             "status": sub.status,
             "draws": draws,
+            "constrained": bool(pdb),
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": compile_s,
             "evals": evals,
@@ -1184,12 +1285,22 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             "density_evals": 0,
             "divergences": int(_metrics.divergences) if getattr(_metrics, "divergences", None) is not None else None,
             "evals_source": "cmdstan_leapfrog_csv",
+            **_phase_costs(_metrics),
             "error": sub.error,
         }
     raise ValueError(f"unknown peer method {m!r}")
 
 
-def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, Any]:
+_PHASE_FIELDS = ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")
+
+
+def _phase_costs(result):
+    return {key: getattr(result, key) for key in _PHASE_FIELDS if getattr(result, key, None) is not None}
+
+
+def score_cell(
+    raw: Mapping[str, Any], receipt: Any, referee: Any, *, allow_over_cap: bool = False
+) -> dict[str, Any]:
     """Compact scored row: z draws mapped to the target space, then Referee v2."""
     draws = raw.get("draws")
     status = str(raw.get("status", "crash"))
@@ -1199,7 +1310,12 @@ def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, 
         "evals": int(raw.get("evals") or 0),
         "error": (raw.get("error") or None) and str(raw["error"])[:200],
     }
-    if "jit_seconds" in raw:
+    for key in _PHASE_FIELDS:
+        value = raw.get(key, (raw.get("diagnostics") or {}).get(key))
+        if value is not None:
+            row[key] = value
+    row["diag_clean"] = None
+    if raw.get("jit_seconds") is not None:
         row["jit_seconds"] = float(raw["jit_seconds"])
     if raw.get("compile_seconds") is not None:
         row["compile_seconds"] = round(float(raw["compile_seconds"]), 3)
@@ -1221,33 +1337,56 @@ def score_cell(raw: Mapping[str, Any], receipt: Any, referee: Any) -> dict[str, 
         row.update(verdict=None, functional_means=None)
         return row
     abstain = bool(raw.get("abstain", False)) or status == "abstain"
+    u = None
     if draws is not None and not abstain and status == "ok":
-        from .diagnostics import rank_normalized_split_rhat
+        # Check parameter draws before a BNN transform can hide infinities.
+        try:
+            x = np.asarray(draws, dtype=np.float64)
+            if x.ndim not in (2, 3) or not x.size:
+                raise ValueError("empty, malformed or non-finite draws")
+            has_trace_cols = isinstance(receipt, StanBundle) and "trace_names" in raw
+            if not has_trace_cols and not np.isfinite(x).all():
+                raise ValueError("empty, malformed or non-finite draws")
+            if isinstance(receipt, StanBundle):
+                pdb = get_posteriordb_target(receipt.case_id)
+                if raw.get("constrained"):
+                    mapped = x  # CmdStan CSV already selected the reference columns.
+                elif "trace_names" in raw:
+                    mapped = pdb.trace_draws(x, raw["trace_names"], receipt.bs)
+                    if not np.isfinite(mapped).all():
+                        raise ValueError("empty, malformed or non-finite draws")
+                else:
+                    mapped = pdb.constrain(x, receipt.bs)
+            else:
+                mapped = receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+            if not np.isfinite(mapped).all():
+                raise ValueError("non-finite transformed draws")
+            u = mapped
+        except (TypeError, ValueError, FloatingPointError, OverflowError) as exc:
+            row["error"] = str(exc)[:200]
+    if u is not None:
         from .friends_targets import get_friends_target, is_friends_bnn
 
-        x = np.asarray(draws, dtype=np.float64)
-        u = receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
-        if u.ndim == 3 and u.shape[0] >= 2 and u.shape[1] >= 4 and raw.get("log_weights") is None:
-            try:
-                rh = rank_normalized_split_rhat(u).max_rhat
-                if math.isfinite(rh):
-                    row["max_rhat"] = round(float(rh), 6)
-                elif math.isinf(rh):
-                    row["max_rhat"] = 999.0
-            except Exception:
-                pass
         if is_friends_bnn(receipt.case_id):
             t = get_friends_target(receipt.case_id)
             scored = t.forward_predictive(u)
-            pred_summary = t.predictive_summary(u)
-            diag = dict(row.get("diagnostics") or {})
-            diag["predictive_summary"] = pred_summary
-            row["diagnostics"] = diag
-            v = referee.evaluate_run(scored, raw.get("log_weights"))
+            v = referee.evaluate_run(scored, raw.get("log_weights"), allow_over_cap=allow_over_cap)
+            if v.status == "ok":
+                row["diagnostics"] = {**(row.get("diagnostics") or {}), "predictive_summary": t.predictive_summary(u)}
         else:
-            v = referee.evaluate_run(u, raw.get("log_weights"))
+            v = referee.evaluate_run(u, raw.get("log_weights"), allow_over_cap=allow_over_cap)
     else:
-        v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=raw.get("abstain_reason") or (row["error"] or status))
+        reason = raw.get("abstain_reason") or row["error"] or ("run returned no draws" if status == "ok" else status)
+        v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=reason)
+    if v.status == "ok":
+        from .referee_v2 import run_diagnostics
+
+        row.update(run_diagnostics(u, raw.get("log_weights"), row.get("divergences")))
+    # Keep execution status separate from diagnostic accuracy.
+    if status == "ok":
+        row["status"] = v.status
+        if v.status == "invalid":
+            row["error"] = v.reason
     row["verdict"] = {"status": v.status, "rung": v.rung, "n_rung": v.n_rung, "n_rel": v.n_rel, "reliability": v.reliability}
     row["functional_means"] = None if v.functional_means is None else [float(f) for f in v.functional_means]
     row["_verdict"] = v
@@ -1275,16 +1414,21 @@ def run_worker(
     refs = RefereeCache(shard_doc)
     before = probe()
     rows: list[dict[str, Any]] = []
-    receipts: dict[int, Any] = {}
+    receipts: dict[int | str, Any] = {}
     for c in (Cell(**d) for d in shard_doc["cells"]):
-        if c.block not in receipts:
-            if is_friends_case(c.case_id):
-                receipts[c.block] = materialize_salted_friends_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
+        # Original posteriordb Stan programs are identical across seeds.
+        key = c.case_id if c.case_id in PDB_CASE_IDS else c.block
+        if key not in receipts:
+            if c.case_id in PDB_CASE_IDS:
+                receipts[key] = get_posteriordb_target(c.case_id).materialize(wd / c.case_id)
+            elif is_friends_case(c.case_id):
+                receipts[key] = materialize_salted_friends_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
             else:
-                receipts[c.block] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
-        rec = receipts[c.block]
+                receipts[key] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
+        rec = receipts[key]
         raw = method_runner(c, shard_doc, rec.out_dir, pair)
-        row = score_cell(raw, rec, refs.get(c.case_id))
+        allow_over = bool((shard_doc.get("budget") or {}).get("package_defaults", False))
+        row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over)
         row.pop("_verdict", None)
         rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
     after = probe()
@@ -1373,24 +1517,95 @@ def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
     )
 
 
+def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
+    """Require every scheduled seed, or a wholly inapplicable method/target pair."""
+    n = int(doc["n_seeds"])
+    cases, methods = doc["case_ids"], doc["methods"]
+    expected = {f"b{b:04d}-m{m}" for b in range(n * len(cases)) for m in range(len(methods))}
+    cells = doc.get("cells") or []
+    if (n < 1 or not expected or doc.get("n_missing") or doc.get("missing_cells")
+            or doc.get("n_cells_planned", len(expected)) != len(expected)
+            or doc.get("n_cells_collected", len(cells)) != len(cells)
+            or len(cells) != len(expected) or {r[0] for r in cells} != expected):
+        raise ValueError("incomplete evaluation: missing or duplicate seed cells")
+    statuses = {row[0]: row[1] for row in cells}
+    for row in cells:
+        if row[1] not in ("ok", "unavailable"):
+            raise ValueError(f"{row[0]}: runtime failure {row[1]}, fix and rerun")
+    for ci, cid in enumerate(cases):
+        for mi, method in enumerate(methods):
+            agg = doc.get("per_case", {}).get(cid, {}).get(method, {})
+            counts = agg.get("status")
+            actual = Counter(statuses[f"b{b * len(cases) + ci:04d}-m{mi}"] for b in range(n))
+            if counts != actual or len(actual) != 1 or agg.get("n", n) != n:
+                raise ValueError(f"{cid}/{method}: incomplete or failed seeds {counts}")
+
+
+def _score_blocks(plan, refs, groups, per_case):
+    from .referee_v2 import block_split_reference_risk, paired_block_risk_contrast
+
+    for cid, methods in per_case.items():
+        available = [m for m in methods if methods[m]["status"].get("ok")]
+        if not available:
+            continue
+        ref = refs.get(cid)
+        a, b = refs.block_references(cid)
+        var = ref.calibration_var
+        runs = {}
+        for m in available:
+            rows = sorted((r for r in groups[cid, m] if r["status"] == "ok"), key=lambda r: r["seed"])
+            indices = np.array([r["seed"] - plan["base_seed"] for r in rows])
+            q = np.stack([r["functional_means"] for r in rows])
+            runs[m] = (indices, q)
+            risk = block_split_reference_risk(q, a[indices], b[indices], var, plan["n_draws"])
+            scores = risk["bias_ess_f"]
+            cell = methods[m]
+            if risk["bias_ess"] <= 2:
+                cell["reliability"] = "silent_fail"
+            cell["bias_ess"] = {
+                "bias_ess": risk["bias_ess"], "bias_ess_median": float(np.median(scores)),
+                "worst_group": ref.functionals.groups[int(np.argmin(scores))], "reliability": cell["reliability"],
+                **{k: risk[k] for k in ("debiased_bias_ess", "mean_std_risk", "worst_bias_share",
+                                        "debiased_worst_risk", "debiased_worst_risk_se") if k in risk},
+            }
+            block_bess = 1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / plan["n_draws"])
+            by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
+            avail = (r for r in groups[cid, m] if r["status"] != "unavailable")
+            cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail)]
+        hero = next((m for m in runs if m.split(":")[0] == "numenomics"), None)
+        if hero:
+            qi, q = runs[hero]
+            for m, (pi, p) in runs.items():
+                if m == hero:
+                    continue
+                shared, iq, ip = np.intersect1d(qi, pi, return_indices=True)
+                if len(shared):
+                    methods[m]["paired_risk_vs_numenomics"] = paired_block_risk_contrast(
+                        q[iq], p[ip], a[shared], b[shared], var)
+
+
 def collect(
     plan: Mapping[str, Any],
     shard_results: Sequence[Mapping[str, Any]],
     *,
     include_quarantined: bool = False,
     max_bytes: int | None = RUN_JSON_MAX_BYTES,
+    require_complete: bool = False,
+    block_split_ref: bool = False,
 ) -> dict[str, Any]:
-    """Merge shard results into a compact `run.json` document (< 100 KB).
+    """Merge shard results into a compact `run.json` document (including all block evidence).
 
     Cells of drift-quarantined shards are listed but excluded from aggregates and rankings unless
     `include_quarantined` (recorded in the document as `quarantine_policy`).
     """
-    from .referee_v2 import MethodStanding, aggregate_reliability, rank_methods
+    from .referee_v2 import N_SECRET_FUNCTIONALS, aggregate_reliability, rung_ladder
 
     for sr in shard_results:
         if sr.get("plan_id") != plan["plan_id"]:
             raise ValueError(f"shard result for plan {sr.get('plan_id')} does not match plan {plan['plan_id']}")
-    planned = {c["cell_id"] for c in plan["cells"]}
+    strict = require_complete or plan["budget"].get("package_defaults", False)
+    block_split_ref = block_split_ref or _uses_block_references(plan)
+    planned = {c["cell_id"]: c for c in plan["cells"]}
     rows: list[dict[str, Any]] = []
     quarantined_shards = []
     for sr in shard_results:
@@ -1402,9 +1617,35 @@ def collect(
     dupes = sorted(k for k, v in seen.items() if v > 1)
     if dupes:
         raise ValueError(f"duplicate cells across shards: {dupes[:5]}")
-    missing = sorted(planned - set(seen))
-    tau = float(plan["budget"].get("max_seconds", DEFAULT_BUDGET["max_seconds"]))
-    refs = RefereeCache(plan, n_null=20)  # Bias-ESS needs the reference halves only, not null thresholds
+    missing = sorted(planned.keys() - set(seen))
+    if strict:
+        if missing:
+            raise ValueError(f"missing seed cells: {missing[:5]}")
+        for r in rows:
+            expected = planned.get(r["cell_id"])
+            if not expected or any(r[k] != expected[k] for k in ("case_id", "method", "seed")):
+                raise ValueError(f"seed cell does not match plan: {r['cell_id']}")
+            if r["status"] == "unavailable":
+                continue
+            if (r["status"] != "ok" or (r.get("verdict") or {}).get("status") != "ok"
+                    or np.shape(r.get("functional_means")) != (N_SECRET_FUNCTIONALS,) or not np.isfinite(r["functional_means"]).all()):
+                raise ValueError(f"{r['cell_id']}: runtime failure or invalid draws ({r['status']}), fix and rerun")
+    raw_tau = float(plan["budget"].get("max_seconds", DEFAULT_BUDGET["max_seconds"]))
+    if raw_tau > 0.0 and math.isfinite(raw_tau):
+        tau = raw_tau
+    else:
+        obs_walls = [
+            float(r["wall_seconds"])
+            for r in rows
+            if (include_quarantined or not r["quarantined"])
+            and isinstance(r.get("wall_seconds"), (int, float))
+            and math.isfinite(float(r["wall_seconds"]))
+            and float(r["wall_seconds"]) > 0.0
+        ]
+        tau = max(obs_walls) if obs_walls else 1.0
+    _, _, std_rung, prec_rung = rung_ladder(int(plan["n_draws"]))
+    # Rungs were already scored by the workers. Only the frozen functional basis is needed here.
+    refs = RefereeCache({**plan, "block_split_ref": block_split_ref}, n_null=20)
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         if include_quarantined or not r["quarantined"]:
@@ -1419,7 +1660,7 @@ def collect(
         rels = [r["verdict"]["reliability"] for r in avail]
         rel = aggregate_reliability(rels)
         bias = None
-        if len(avail) >= 2:
+        if not block_split_ref:
             rep = refs.get(cid).bias_ess([_verdict_from_row(r, int(plan["n_draws"])) for r in avail])
             bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
             rel = aggregate_reliability([rel, rep.reliability])
@@ -1433,11 +1674,22 @@ def collect(
             "median_n_rel": float(np.median([r["verdict"]["n_rel"] for r in avail])),
             "median_wall_s": float(np.median([r["wall_seconds"] for r in avail])),
             "median_evals": float(np.median(eval_vals)) if eval_vals else 0.0,
-            "rmst_s": _rmst_for(avail, tau, min_n_rung=250),
-            "rmst_precision_s": _rmst_for(avail, tau, min_n_rung=1000),
+            "rmst_s": _rmst_for(avail, tau, min_n_rung=std_rung),
+            "rmst_precision_s": _rmst_for(avail, tau, min_n_rung=prec_rung),
             "bias_ess": bias,
         }
         avail_sorted = sorted(avail, key=lambda r: int(r["seed"]))
+        cell = per_cell[cid][m]
+        if block_split_ref or any(r.get("diag_clean") is not None for r in avail_sorted):
+            cell["seed_rung"] = [r["verdict"]["rung"] or "none" for r in avail_sorted]
+            cell["seed_diag_clean"] = [r.get("diag_clean") for r in avail_sorted]
+        for field in ("pareto_k", "kish_ess"):
+            if any(field in r for r in avail_sorted):
+                cell["seed_" + field] = [r.get(field) for r in avail_sorted]
+        for field in (*_PHASE_FIELDS, "jit_seconds"):
+            values = [r[field] for r in avail if r.get(field) is not None]
+            if values:
+                cell["median_" + field.replace("_seconds", "_s")] = float(np.median(values))
         seed_divs = [int(r["divergences"]) if r.get("divergences") is not None else None for r in avail_sorted]
         if any(v is not None for v in seed_divs):
             per_cell[cid][m]["seed_divs"] = seed_divs
@@ -1460,24 +1712,32 @@ def collect(
         routing = routing_summary(avail)
         if routing:
             per_cell[cid][m]["routing"] = routing
-        preds = [r["diagnostics"]["predictive_summary"] for r in avail if isinstance((r.get("diagnostics") or {}).get("predictive_summary"), Mapping)]
-        if preds:
+        preds = [
+            r["diagnostics"]["predictive_summary"] for r in avail
+            if r["status"] == "ok" and isinstance((r.get("diagnostics") or {}).get("predictive_summary"), Mapping)
+        ]
+        if preds and len(preds) == len(rs):
+            # A surviving seed cannot stand in for a timeout or non-finite score.
             per_cell[cid][m]["predictive_summary"] = {
-                k: float(np.median([float(p[k]) for p in preds if isinstance(p.get(k), (int, float))]))
+                k: float(np.median([p[k] for p in preds]))
                 for k in ("elpd", "mean_nll", "brier", "accuracy", "ece")
-                if any(isinstance(p.get(k), (int, float)) for p in preds)
+                if all(isinstance(p.get(k), (int, float)) and math.isfinite(p[k]) for p in preds)
             }
         compile_s = [float(r["compile_seconds"]) for r in avail if r.get("compile_seconds") is not None]
         if compile_s:
             per_cell[cid][m]["median_compile_s"] = float(np.median(compile_s))
+    if block_split_ref:
+        _score_blocks(plan, refs, groups, per_cell)
+    from .open_ended import suite_cell_open_score
+
     rankings = {}
     for cid, ms in per_cell.items():
-        st = [
-            MethodStanding(m, v["reliability"], float((v.get("bias_ess") or {}).get("bias_ess", 0.0)), float(v["rmst_s"]))
-            for m, v in ms.items()
-            if v.get("reliability")
-        ]
-        rankings[cid] = [s.method_id for s in rank_methods(st)]
+        for cell in ms.values():
+            if cell["status"].get("unavailable") != cell["n"]:
+                cell["open_score"] = suite_cell_open_score(cell)
+        scored = {m: v["bias_ess"]["bias_ess"] for m, v in ms.items()
+                  if v.get("bias_ess") and v["status"] == {"ok": v["n"]}}
+        rankings[cid] = sorted(scored, key=scored.get, reverse=True)
     numenomics_git_sha, worker_sha256 = _extract_worker_provenance(
         plan.get("methods") or (),
         plan.get("budget"),
@@ -1509,7 +1769,12 @@ def collect(
         "cells": [[r["cell_id"], r["status"], (r.get("verdict") or {}).get("rung"), (r.get("verdict") or {}).get("n_rel"), round(float(r["wall_seconds"]), 4), r["evals"], int(r["quarantined"])] for r in rows],
         "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
     }
-    return enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
+    if block_split_ref:
+        doc["budget"]["block_split_ref"] = True
+    result = enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
+    if strict:
+        assert_no_runtime_failures(result)
+    return result
 
 
 def routing_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -1714,6 +1979,8 @@ __all__ = [
     "CellBudget",
     "ColabSession",
     "RefereeCache",
+    "assert_no_runtime_failures",
+    "DEFAULT_SOTA_N_DRAWS",
     "bench_salt",
     "bench_secret",
     "calibration_drift",
@@ -1739,6 +2006,7 @@ __all__ = [
     "score_cell",
     "shard_cells",
     "shell_join",
+    "sota_bakeoff_budget",
     "stop_session_cmd",
     "write_shard",
 ]

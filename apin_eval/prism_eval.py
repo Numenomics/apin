@@ -2374,8 +2374,6 @@ class SbiPeerMethod(_UnconstrainedPeer):
     def _fit(self, bank, w, rng):
         simformer = self.method_kind == "simformer"
         tokens = bank.theta_dim + bank.ys_fixed.shape[1]
-        if simformer and tokens > 160:
-            raise ValueError(f"Simformer unsupported token budget: {tokens} total tokens exceeds 160")
         torch = importlib.import_module("torch")
         inf = importlib.import_module("sbi.inference")
         nets = importlib.import_module("sbi.neural_nets")

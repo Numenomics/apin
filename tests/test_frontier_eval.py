@@ -35,12 +35,19 @@ EXPECTED_CASES = (
     "exact_funnel_10d",
     "student_t_mix_10d",
     "ill_cond_gaussian_100d",
-    "exact_blr_5d",
     "friends_few_group_j4",
     "friends_ordinal_j5_k4",
     "friends_hmetad_sdt",
     "friends_gp_lengthscale_funnel",
     "friends_bnn_xor_moons",
+    "friends_breast_cancer_bnn",
+    "friends_digits_bnn",
+    "pdb_eight_schools_centered",
+    "pdb_eight_schools_noncentered",
+    "pdb_gp_regr",
+    "pdb_garch11",
+    "pdb_low_dim_gauss_mix",
+    "pdb_blr",
 )
 EXPECTED_SEALED = (
     "val_rotated_multidriver_funnel_16d",
@@ -49,13 +56,15 @@ EXPECTED_SEALED = (
     "holdout_crossed_hierarchy_20d",
     "holdout_skew_anisotropic_64d",
     "holdout_laplace_multimodal_10d",
+    "pdb_lotka_volterra",
+    "pdb_arma11",
 )
 
 
 def test_frontier_board_specs_cover_public_targets_and_combined_board() -> None:
     assert FRONTIER_SEALED_HOLDOUT_CASE_IDS == EXPECTED_SEALED
     assert FRONTIER_CASE_IDS == EXPECTED_CASES
-    assert len(OPEN_ENDED_FRONTIER_SUITES) == 13
+    assert len(OPEN_ENDED_FRONTIER_SUITES) == 20
     assert FRONTIER_BOARD_SPECS["frontier"].case_ids == EXPECTED_CASES
     assert FRONTIER_BOARD_SPECS["frontier"].label == "General Posterior Approximation"
     singles = [s for s in FRONTIER_BOARD_SPECS.values() if s.suite != "frontier"]
@@ -63,10 +72,10 @@ def test_frontier_board_specs_cover_public_targets_and_combined_board() -> None:
     assert all(len(s.case_ids) == 1 for s in singles)
 
 
-def test_canonical_frontier_panel_has_twelve_equal_weight_cases() -> None:
+def test_canonical_frontier_panel_has_nineteen_equal_weight_cases() -> None:
     panel = build_canonical_frontier_panel()
     assert tuple(c.case_id for c in panel) == EXPECTED_CASES
-    assert all(math.isclose(c.case_spec.weight, 1.0 / 12.0) for c in panel)
+    assert all(math.isclose(c.case_spec.weight, 1.0 / 19.0) for c in panel)
 
 
 @pytest.mark.parametrize("suite", sorted(OPEN_ENDED_FRONTIER_SUITES - {"frontier"}))
@@ -138,7 +147,7 @@ def test_cli_submit_dry_run_fills_contract(capsys: pytest.CaptureFixture[str]) -
     assert payload["claimed_metrics"]["cases"][0]["case_id"] == "exact_bimodal_2d"
 
 
-def test_verify_worker_supports_all_frontier_lanes_and_stan_core() -> None:
+def test_verify_worker_supports_only_frontier_lanes() -> None:
     sys.path.insert(0, str(ROOT / "scripts"))
     try:
         import colab_verify_worker as worker
@@ -146,14 +155,13 @@ def test_verify_worker_supports_all_frontier_lanes_and_stan_core() -> None:
         sys.path.remove(str(ROOT / "scripts"))
     for suite in OPEN_ENDED_FRONTIER_SUITES:
         assert ("posterior", "cpu-1", suite) in worker.SUPPORTED_LANES
-    assert ("posterior", "cpu-1", "stan_core") in worker.SUPPORTED_LANES
-    assert ("posterior", "cpu-N", "stan_core") in worker.SUPPORTED_LANES
     lanes = worker.lanes_for("cpu-1", "all")
-    assert lanes[-1] == ("posterior", "cpu-1", "stan_core") and len(lanes) == 14
-    assert worker.lanes_for("cpu-N", "all") == [("posterior", "cpu-N", "stan_core")]
+    assert set(lanes) == worker.SUPPORTED_LANES
+    assert len(lanes) == 20
+    assert worker.lanes_for("cpu-N", "all") == []
 
 
-@pytest.mark.parametrize("case_id", EXPECTED_CASES + EXPECTED_SEALED)
+@pytest.mark.parametrize("case_id", [c for c in EXPECTED_CASES + EXPECTED_SEALED if not c.startswith("pdb_")])
 def test_rust_broker_targets_match_python_affine_oracle(case_id: str, tmp_path: Path) -> None:
     # `apin-broker eval --synthetic <case> --affine-json` must reproduce AffineTransformedOracle.
     from apin_eval.panels import _build_frontier_case
@@ -273,7 +281,7 @@ def test_sealed_frontier_weights_and_redaction(monkeypatch: pytest.MonkeyPatch) 
 
     panel = build_frontier_board_panel("frontier", salted=True)
     assert tuple(c.case_id for c in panel) == EXPECTED_CASES + EXPECTED_SEALED
-    assert all(c.case_spec.weight == 1 / 18 for c in panel)
+    assert all(c.case_spec.weight == 1 / 27 for c in panel)
     seen = []
 
     def run(case, transform, seed, tmp):
@@ -284,7 +292,7 @@ def test_sealed_frontier_weights_and_redaction(monkeypatch: pytest.MonkeyPatch) 
             x = a[:2048]
         elif case.case_id in EXPECTED_SEALED:
             return ("crash", 0.1, None, None, case.case_id)
-        elif case.case_id == "exact_blr_5d":
+        elif case.case_id == "friends_few_group_j4":
             x = case.target.sample_exact(np.random.default_rng(seed), 2000)
         else:
             x = np.random.default_rng(seed).standard_normal((100, len(case.case_spec.coord_refs)))
@@ -296,16 +304,16 @@ def test_sealed_frontier_weights_and_redaction(monkeypatch: pytest.MonkeyPatch) 
     assert [c["case_id"] for c in res["cases"]] == list(EXPECTED_CASES)
     assert all(cid not in json.dumps(res) for cid in EXPECTED_SEALED)
     oe = res["open_ended"]
-    assert res["n_cases"] == 18
+    assert res["n_cases"] == 27
     assert oe["holdout_open_score"] > FAILURE_FLOOR
-    assert oe["holdout_s_standard"] == pytest.approx(1 / 6, abs=1e-6)
+    assert oe["holdout_s_standard"] == pytest.approx(1 / 8, abs=1e-6)
     assert oe["public_s_standard"] > 0
     assert res["primary_score"] == res["open_score"]
     for metric in ("open_score", "s_standard"):
-        assert res[metric] == pytest.approx((2 * oe["public_" + metric] + oe["holdout_" + metric]) / 3, abs=1e-6)
+        assert res[metric] == pytest.approx((19 * oe["public_" + metric] + 8 * oe["holdout_" + metric]) / 27, abs=1e-6)
 
 
-@pytest.mark.parametrize("case_id", EXPECTED_CASES[7:] + EXPECTED_SEALED)
+@pytest.mark.parametrize("case_id", EXPECTED_CASES[6:] + EXPECTED_SEALED)
 def test_reference_pool_standard(case_id: str) -> None:
     from apin_eval.contracts import DEFAULT_RUNGS, RunSubmission
     from apin_eval.frontier_eval import FRONTIER_BUDGETS
@@ -314,7 +322,10 @@ def test_reference_pool_standard(case_id: str) -> None:
     from apin_eval.scorer import evaluate_run
 
     case = _build_frontier_case(case_id, 3200)
-    if hasattr(case.target, "sample_exact"):
+    if case_id.startswith("pdb_"):
+        sub = np.vstack(case.target.halves(0)[0])
+        exact_self = False
+    elif hasattr(case.target, "sample_exact"):
         rng = np.random.default_rng(_reference_seed(case_id, 3200))
         a, _ = _sample_exact_reference(case.target, rng)
         sub = a[:2048]
@@ -337,7 +348,7 @@ def test_reference_pool_standard(case_id: str) -> None:
         assert ev.passes["b_high", "Precision"]
 
 
-def test_all_frontier_references_meet_standard_resolution() -> None:
+def test_frontier_reference_resolution_and_fixed_panel_mcse_floor() -> None:
     from apin_eval.contracts import DEFAULT_RUNGS
     from apin_eval.scorer import check_case_rung_eligibility
 
@@ -346,7 +357,12 @@ def test_all_frontier_references_meet_standard_resolution() -> None:
     for case in panel:
         spec = case.case_spec
         excl = check_case_rung_eligibility(spec, std)
-        assert excl is None, f"{case.case_id} failed Standard resolution: {excl.reason}"
+        # The shipped high-dimensional predictive pools have finite yet
+        # insufficient MCSE for an unrestricted Standard resolution claim.
+        if case.case_id in {"friends_breast_cancer_bnn", "friends_digits_bnn"}:
+            assert excl is not None and excl.details["spread_mcse"] > std.max_spread_err / 4
+        else:
+            assert excl is None, f"{case.case_id} failed Standard resolution: {excl.reason}"
         ratios = [
             max((cr.mean_mcse for cr in spec.coord_refs), default=0.0) / std.max_mean_err,
             max((cr.spread_mcse for cr in spec.coord_refs), default=0.0) / std.max_spread_err,
@@ -356,7 +372,7 @@ def test_all_frontier_references_meet_standard_resolution() -> None:
         if spec.ref_corr is not None and std.max_cov_err is not None:
             ratios.append(spec.corr_mcse / std.max_cov_err)
         r_max = max(ratios)
-        assert math.isfinite(r_max) and r_max <= 0.25, f"{case.case_id}: r_max={r_max}"
+        assert math.isfinite(r_max) and (r_max <= 0.25) == (excl is None)
 
 
 def test_frontier_summary_reports_uncertainty_and_mcse_floor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -428,3 +444,75 @@ def test_bnn_broker_scores_predictive_probabilities(monkeypatch: pytest.MonkeyPa
     status, _, draws, log_w, _ = run(case, transform, 42, tmp_path)
     assert status == "ok" and log_w is weights and draws.shape == (32, 40)
     np.testing.assert_allclose(draws, case.target.forward_predictive(transform.z_to_u(z)))
+
+def test_salted_panel_scores_affine_draws_in_reference_space(monkeypatch):
+    from types import SimpleNamespace
+    from apin_eval import frontier_eval
+    from apin_eval.friends_targets import FRIENDS_BNN_CASE_IDS, load_friends_reference_pool
+
+    from apin_eval.posteriordb_targets import PosteriorDBTarget
+
+    panel = build_frontier_board_panel("frontier", salted=True)
+    by_id = {c.case_id: c for c in panel}
+    expected = {}
+
+    def model(target):
+        bs = SimpleNamespace(
+            param_unc_num=lambda: target.dim,
+            param_names=lambda **kw: target.param_names,
+            param_constrain=lambda x, **kw: np.exp(x),
+        )
+        return SimpleNamespace(library=target.case_id + ".so", data_path=target.case_id + ".json", bs=bs)
+
+    monkeypatch.setattr(PosteriorDBTarget, "stan", property(model))
+
+    def broker(*args, synthetic=None, affine_json, **kwargs):
+        cid = synthetic or Path(kwargs["so_path"]).stem
+        case = by_id[cid]
+        if case.is_stan:
+            assert synthetic is None and kwargs["data_path"] == cid + ".json"
+        affine = json.loads(affine_json.read_text())
+        z = np.random.default_rng(42).standard_normal((64, case.target.dim))
+        u = z @ np.asarray(affine["A"]).T + affine["b"]
+        assert not np.allclose(z, u)
+        if cid in FRIENDS_BNN_CASE_IDS:
+            pool = load_friends_reference_pool(cid)
+            expected[cid] = case.target.forward_predictive(u)
+            assert pool["pool_a"].shape[1] == pool["pool_b"].shape[1] == expected[cid].shape[1] == 40
+            assert case.case_spec.ref_halves is not None
+        elif case.is_stan:
+            expected[cid] = np.exp(u)
+        else:
+            expected[cid] = u
+        return SimpleNamespace(status="ok", draws=z, log_weights=None, wall_seconds=.1, error=None, oracle_counts={})
+
+    original = frontier_eval.score_benchmark
+
+    def check(cases, submissions, **kwargs):
+        assert len(expected) == len(submissions) == 27
+        for row in submissions:
+            np.testing.assert_allclose(row.draws, expected[row.case_id], atol=1e-12)
+        return original(cases, submissions, **kwargs)
+
+    monkeypatch.setattr("apin_eval.broker.run_python_submission_via_broker", broker)
+    monkeypatch.setattr(frontier_eval, "score_benchmark", check)
+    result = evaluate_frontier_submission(b"", salted=True, salt="shared-test-key", n_replicates=1)
+    assert result["n_ok_runs"] == 27
+    assert len(result["cases"]) == 19
+    for case in result["cases"]:
+        if case["case_id"] not in {"friends_breast_cancer_bnn", "friends_digits_bnn"}:
+            continue
+        assert case["ref_mcse_ratio"] > .25
+        assert FAILURE_FLOOR < case["open_score"] <= case["accuracy_cap"] + 1e-6
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("source", [STARTER, RUST_STARTER])
+def test_salted_posteriordb_broker(source):
+    result = evaluate_frontier_submission(
+        source, suite="frontier_pdb_eight_schools_noncentered", salted=True, salt="pdb-test",
+        n_replicates=1, strict_sandbox=True,
+    )
+    assert result["n_ok_runs"] == 1, result["cases"]
+    assert result["cases"][0]["case_id"] == "pdb_eight_schools_noncentered"
+    assert result["open_score"] > FAILURE_FLOOR

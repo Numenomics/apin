@@ -170,6 +170,8 @@ def test_colab_verify_worker_community_only_emits_paired_payload(monkeypatch: py
     assert claim_calls[0]["tier"] == "community"
     assert claim_calls[0]["backend"] in ("donate", "colab-remote")
     assert result_calls[0]["verification_tier"] == "community"
-    assert result_calls[0]["paired_log_ratio_ci_lo"] <= result_calls[0]["paired_log_ratio_median"] <= result_calls[0]["paired_log_ratio_ci_hi"]
+    assert result_calls[0]["primary_score"] == 1.25
+    assert "paired_log_ratio_median" not in result_calls[0]
+    assert "paired_log_ratio_ci_lo" not in result_calls[0]
     assert result_calls[0]["incumbent_id"] == "snap:posterior:cpu-1:frontier:inc"
     assert result_calls[0]["incumbent_sha256"] == "a" * 64

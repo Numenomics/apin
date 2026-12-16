@@ -70,7 +70,7 @@ impl Rng {
     }
 }
 
-fn sample(o: &mut Oracle, max_draws: usize, deadline: Instant, rng: &mut Rng) -> Result<Vec<f64>, String> {
+fn sample(o: &mut Oracle, max_draws: usize, deadline: Option<Instant>, rng: &mut Rng) -> Result<Vec<f64>, String> {
     let (d, n) = (o.d, N_CHAINS);
     // Spend at most ~40% of the evaluation budget; 40% of the iterations are warmup.
     let n_iter = (o.evals_left * 2 / 5 / n).clamp(10, 3000);
@@ -82,7 +82,7 @@ fn sample(o: &mut Oracle, max_draws: usize, deadline: Instant, rng: &mut Rng) ->
     let mut samples: Vec<f64> = Vec::new();
 
     for it in 1..=n_iter {
-        if Instant::now() > deadline { break; }
+        if deadline.is_some_and(|end| Instant::now() > end) { break; }
         let jump = it % JUMP_EVERY == 0;
         // Proposal y and log q(x|y) - log q(y|x) up to the terms that need the new gradient.
         let mut y = vec![0.0; n * d];
@@ -152,10 +152,14 @@ fn main() {
     let Ok((TAG_CMD_APPROXIMATE, cmd)) = o.recv() else { return };
     let field = |i: usize| <[u8; 8]>::try_from(&cmd[8 * i..8 * i + 8]).unwrap();
     let max_draws = u64::from_le_bytes(field(0)) as usize;
-    o.evals_left = u64::from_le_bytes(field(1)) as usize;
+    o.evals_left = match u64::from_le_bytes(field(1)) {
+        0 => 100_000, // Natural schedule when the broker only meters evaluations.
+        limit => limit as usize,
+    };
     let max_seconds = f64::from_le_bytes(field(2));
     let mut rng = Rng(u64::from_le_bytes(field(3)));
-    let deadline = Instant::now() + Duration::from_secs_f64(0.6 * max_seconds);
+    let deadline = (max_seconds.is_finite() && max_seconds > 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(0.6 * max_seconds));
 
     match sample(&mut o, max_draws, deadline, &mut rng) {
         Ok(draws) => {

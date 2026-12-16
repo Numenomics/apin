@@ -3,12 +3,11 @@
 
 Verifies that a live Flywheel v3 deployment is healthy and uncorrupted:
   1. `/api/health` advertises `api_version == "v3"`, `release_id == "v3-arena-v1"`,
-     `verifier_owned_scoring == true`, all 6 arenas, and all 3 hardware profiles.
+     `verifier_owned_scoring == true`, all 3 arenas, and all 3 hardware profiles.
   2. `/api/overview` and `/api/leaderboard?provenance=verified` return valid unpooled views
      and zero unverified/claimed entries leak into verified leaderboards.
   3. Every verified submission carries a non-empty `method_summary` elevator pitch and
-     obeys arena score invariants (`primary_score == s_standard` on runged arenas;
-     zero score when `cert_violations > 0` on `optimum`).
+     has a finite Open Score or nonnegative Energy Score.
   4. `/api/yardstick-fidelity` answers cleanly.
   5. `/join.txt` is reachable and contains the prompt-injection trust boundary.
 
@@ -28,9 +27,8 @@ import sys
 from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES as OPEN_ENDED_SUITES
 
 EXPECTED_RELEASE = "v3-arena-v1"
-EXPECTED_ARENAS = ["posterior", "evidence", "amortized", "sbi", "audit", "optimum", "pde"]
+EXPECTED_ARENAS = ["posterior", "sbi", "amortized"]
 EXPECTED_PROFILES = ["cpu-1", "cpu-N", "gpu-T4"]
-RUNGED_ARENAS = {"posterior", "evidence", "optimum", "pde"}
 
 
 def _fetch_text(url: str) -> str:
@@ -83,15 +81,9 @@ def check_deployment(base_url: str, *, fetcher=_fetch_text) -> tuple[bool, list[
             if not (sub.get("method_summary") or "").strip():
                 problems.append(f"verified submission missing method_summary: {sid}")
             ps = sub.get("primary_score")
-            if arena == "posterior" and (grp.get("suite") or sub.get("suite")) in OPEN_ENDED_SUITES:
-                if type(ps) not in (int, float) or not math.isfinite(ps) or ps < -8.0:
-                    problems.append(f"invalid open score on {sid}: primary_score={ps!r}")
-            elif arena in RUNGED_ARENAS:
-                s_std = sub.get("s_standard")
-                if ps is None or s_std is None or abs(float(ps) - float(s_std)) > 1e-9:
-                    problems.append(f"score mismatch on {sid}: primary_score={ps!r} != s_standard={s_std!r}")
-            if arena == "optimum" and (sub.get("cert_violations") or 0) > 0 and (ps or 0) > 0:
-                problems.append(f"unsound certificate scored > 0 on {sid}")
+            floor = -8.0 if arena == "posterior" else 0.0
+            if arena not in EXPECTED_ARENAS or type(ps) not in (int, float) or not math.isfinite(ps) or ps < floor:
+                problems.append(f"invalid continuous score on {sid}: primary_score={ps!r}")
 
     missing_arenas = [a for a in EXPECTED_ARENAS if a not in seen_arenas]
     if groups and missing_arenas:

@@ -60,7 +60,10 @@ export interface McpTool {
 }
 
 const str = { type: "string" };
-const arenaProp = { type: "string", enum: [...ARENAS] };
+const arenaProp = {
+  type: "string", enum: [...ARENAS],
+  description: "Evaluation Suite (https://eval.numenomics.com/). Cascade posterior maximizes Open Score (floor -8). Prism SBI and Epistemic PFN amortized minimize Energy Score.",
+};
 const profileProp = { type: "string", enum: [...HARDWARE_PROFILES] };
 
 export const MCP_TOOLS: McpTool[] = [
@@ -440,7 +443,7 @@ export const MCP_TOOLS: McpTool[] = [
         niche_scores: {
           type: "object",
           description:
-            "Optional per-geometry-niche scores keyed by canonical niches (funnel, multimodal, heavy_tail, stiff_high_d, glmm_non_gaussian, gpu_cold_lockstep); finite numbers in [0,1] or paired log-ratios, higher is better.",
+            "Optional per-geometry-niche scores keyed by canonical niches (funnel, multimodal, heavy_tail, stiff_high_d, glmm_non_gaussian, gpu_cold_lockstep); continuous Open Scores, higher is better.",
           properties: Object.fromEntries(GEOMETRY_NICHES.map((n) => [n, { type: "number" }])),
           additionalProperties: false,
         },
@@ -592,10 +595,6 @@ export const MCP_TOOLS: McpTool[] = [
         evals_median: { type: ["number", "null"], minimum: 0 },
         t_train_s: { type: ["number", "null"], minimum: 0 },
         t_infer_s: { type: ["number", "null"], minimum: 0 },
-        tpr_seen: { type: ["number", "null"], minimum: 0, maximum: 1 },
-        tpr_held_out: { type: ["number", "null"], minimum: 0, maximum: 1 },
-        fpr_ucb_95: { type: ["number", "null"], minimum: 0, maximum: 1 },
-        cert_violations: { type: ["integer", "null"], minimum: 0 },
         eval_digest: str,
         incumbent_id: str,
         incumbent_sha256: str,

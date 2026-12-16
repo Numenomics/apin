@@ -1,4 +1,4 @@
-//! Densities in unconstrained parameter space for the five applied data sets.
+//! Densities in unconstrained parameter space for the seven applied data sets.
 use super::{dot, joint, normal_cdf, read_json, softplus, OracleTarget, HALF_LOG_2PI};
 use serde::Deserialize;
 use std::{f64::consts::LN_2, path::Path};
@@ -38,6 +38,8 @@ pub(super) fn build(name: &str, path: &Path) -> Result<Box<dyn OracleTarget>, St
             }
             Ok(joint(28, move |x, g| p.eval(x, g)))
         }
+        "friends_breast_cancer_bnn" => Classifier::<30, 1>::build(path),
+        "friends_digits_bnn" => Classifier::<64, 10>::build(path),
         _ => Err(format!("unknown --synthetic target {name}")),
     }
 }
@@ -350,6 +352,90 @@ impl GaussianProcess {
             g[3 + i] -= z[i];
             for j in 0..=i {
                 g[3 + j] += alpha * l[i][j] * df;
+            }
+        }
+        lp
+    }
+}
+
+// Both held-out classification targets use eight tanh units. Training labels
+// are binary for the single logit and one-based for the softmax (Stan data).
+#[derive(Deserialize)]
+struct Classifier<const D: usize, const C: usize> {
+    #[serde(rename = "X_train")]
+    features: Vec<Vec<f64>>,
+    y_train: Vec<usize>,
+}
+
+impl<const D: usize, const C: usize> Classifier<D, C> {
+    const B1: usize = D * 8;
+    const W2: usize = Self::B1 + 8;
+    const B2: usize = Self::W2 + C * 8;
+    const TAU: usize = Self::B2 + C;
+
+    fn build(path: &Path) -> Result<Box<dyn OracleTarget>, String> {
+        let p: Self = read_json(path)?;
+        if p.features.len() != p.y_train.len()
+            || p.features.iter().any(|row| row.len() != D)
+            || p.y_train.iter().any(|&y| y > C || (C > 1 && y == 0))
+        {
+            return Err("invalid classifier data".into());
+        }
+        Ok(joint(Self::TAU + 2, move |x, g| p.eval(x, g)))
+    }
+
+    fn eval(&self, x: &[f64], g: &mut [f64]) -> f64 {
+        let mut lp = 0.0;
+        for (layer, weights) in [0..Self::B1, Self::W2..Self::B2].into_iter().enumerate() {
+            let t = Self::TAU + layer;
+            lp += normal(x[t], 0.0, 1.0, &mut g[t]);
+            let inv = (-2.0 * x[t]).exp();
+            for i in weights {
+                let sq = x[i] * x[i] * inv;
+                lp -= 0.5 * sq + x[t] + HALF_LOG_2PI;
+                g[i] -= x[i] * inv;
+                g[t] += sq - 1.0;
+            }
+        }
+        for i in (Self::B1..Self::W2).chain(Self::B2..Self::TAU) {
+            lp += normal(x[i], 0.0, 2.0, &mut g[i]);
+        }
+
+        for (row, &y) in self.features.iter().zip(&self.y_train) {
+            let hidden: [f64; 8] = std::array::from_fn(|h| {
+                (dot(row, &x[h * D..(h + 1) * D]) + x[Self::B1 + h]).tanh()
+            });
+            let mut delta: [f64; C] = std::array::from_fn(|c| {
+                let start = Self::W2 + c * 8;
+                dot(&hidden, &x[start..start + 8]) + x[Self::B2 + c]
+            });
+            if C == 1 {
+                lp -= softplus((1.0 - 2.0 * y as f64) * delta[0]);
+                delta[0] = y as f64 - sigmoid(delta[0]);
+            } else {
+                let max = delta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let lse = max + delta.iter().map(|z| (z - max).exp()).sum::<f64>().ln();
+                lp += delta[y - 1] - lse;
+                for d in &mut delta {
+                    *d = -(*d - lse).exp();
+                }
+                delta[y - 1] += 1.0;
+            }
+            let mut back = [0.0; 8];
+            for (c, d) in delta.into_iter().enumerate() {
+                g[Self::B2 + c] += d;
+                for h in 0..8 {
+                    let i = Self::W2 + c * 8 + h;
+                    g[i] += d * hidden[h];
+                    back[h] += d * x[i];
+                }
+            }
+            for h in 0..8 {
+                let dz = back[h] * (1.0 - hidden[h].powi(2));
+                g[Self::B1 + h] += dz;
+                for (j, v) in row.iter().enumerate() {
+                    g[h * D + j] += dz * v;
+                }
             }
         }
         lp

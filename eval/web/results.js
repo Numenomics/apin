@@ -58,11 +58,23 @@ const EvalResults = (() => {
       .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
   }
 
-  function peerRule(budget) {
+  function peerRule(budget, rows = []) {
     const cap = finiteNum(budget?.peer_max_evals);
-    if (cap === 0) return "Package-default peers";
-    if (cap > 0) return cap === budget.max_evaluations ? "Equal-budget peers" : "Metered peers";
-    return "Peer budget unreported";
+    if (cap === 0) {
+      const uncappedOwn = finiteNum(budget?.max_evaluations) === 0;
+      const noTimeouts = finiteNum(budget?.max_seconds) === 0 && finiteNum(budget?.peer_timeout_seconds) === 0;
+      return uncappedOwn && noTimeouts ? "Default schedules" : "Package-default peers";
+    }
+    if (!(cap > 0)) return "Peer budget unreported";
+    // A configured cap alone says nothing about CmdStan or JAX. Check every
+    // recorded peer and seed, since a median can mask an over-budget run.
+    const peers = rows.flatMap((r) => Object.entries(r.methods)).filter(([id]) => id !== "numenomics");
+    if (peers.some(([id, m]) => !["nutpie", "walnutpie"].includes(id) ||
+      m?.evals > cap || m?.seeds?.evals?.some((n) => n > cap))) return "Peer cap not universal";
+    if (!peers.length || peers.some(([, m]) => m?.evals_source !== "meter" || !posNum(m.evals) ||
+      !m.seeds?.evals?.length || m.seeds.evals.some((n) => !posNum(n)))) return "Peer cap unverified";
+    return cap === budget.max_evaluations && budget.max_seconds > 0 && budget.max_seconds === budget.peer_timeout_seconds
+      ? "Equal-budget peers" : "Metered peers";
   }
 
   function isApinRecord(obj) {
@@ -104,7 +116,7 @@ const EvalResults = (() => {
     const numArr = (key) => Array.from({ length: n }, (_, i) => finiteNum(s[key]?.[i]));
     return {
       seed: Array.from({ length: n }, (_, i) => (Number.isInteger(s.seed?.[i]) ? s.seed[i] : i)),
-      status: s.status.map((st) => (typeof st === "string" ? st : "ok")),
+      status: s.status.map((st) => (typeof st === "string" ? st : "unverified")),
       time_s: numArr("time_s"),
       evals: Array.from({ length: n }, (_, i) => posNum(s.evals?.[i])),
       divs: numArr("divs"),
@@ -400,7 +412,7 @@ const EvalResults = (() => {
   // A bake-off cell stores its per-seed records and observed values. Complete
   // it: counts and medians from the seeds, R-hat and divergences null where the
   // lanes did not record them, and the headline Bias-ESS first in its context.
-  function completeBakeoffCell(cell) {
+  function completeBakeoffCell(cell, defaultNDraws = 1000) {
     const { seeds = { status: [] }, apin, ...rest } = cell;
     const out = { ...rest, ...summarizeSeeds(seedsFromArrays(seeds)) };
     if (out.seeds.evals.every((v) => v === null)) delete out.seeds.evals;
@@ -408,13 +420,19 @@ const EvalResults = (() => {
     for (const key of ["time_s", "max_rhat", "divs", "min_ess"]) {
       out[key] = finiteNum(cell[key]) ?? out[key];
     }
-    out.gate = convergence(out.max_rhat, out.divs);
+    out.gate = cell.diag_clean ?? convergence(out.max_rhat, out.divs);
     out.evals = posNum(apin?.evals) ?? posNum(cell.evals) ?? out.evals;
-    if (seeds.n_rel) out.seeds.n_rel = seeds.n_rel;
+    for (const key of ["n_rel", "diag_clean", "rung", "bias_ess", "pareto_k", "kish_ess"])
+      if (seeds[key]) out.seeds[key] = seeds[key];
+    if (seeds.diag_clean) out.gate = diagnosticGate(seeds.diag_clean);
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
     const bias = finiteNum(apin?.bias_ess) ?? out.min_ess;
+    const nDraws = posNum(apin?.n_draws ?? cell.n_draws) ?? defaultNDraws;
     out.apin = {
       ...apin,
+      ...(nDraws !== 1000 && { n_draws: nDraws }),
+      ...(cell.status && { status: cell.status }),
+      ...(cell.timeout_count > 0 && { timeout_count: cell.timeout_count }),
       bias_ess: bias,
       evals: out.evals,
       bias_ess_per_1k_evals: out.evals && bias != null ? (bias * 1000) / out.evals : null,
@@ -427,19 +445,29 @@ const EvalResults = (() => {
   }
 
   function completeBakeoffRelease(data) {
+    const prov = data.provenance ?? {};
+    const fallbackDraws = posNum(prov.iid_sizes?.Precision) ?? 1000;
+    const drawsForSuite = (suite) => {
+      const lane = suite?.split("/")[0];
+      return posNum(prov.budget?.[lane]?.n_draws) ?? fallbackDraws;
+    };
+    const appliedSuite = prov.sources?.find((x) => x.suite?.endsWith("/applied"))?.suite;
+    const appliedDraws = drawsForSuite(appliedSuite);
     return {
       ...data,
       paper_evals: data.paper_evals && {
         ...data.paper_evals,
         targets: data.paper_evals.targets.map((t) => ({
           ...t,
-          methods: Object.fromEntries(Object.entries(t.methods).map(([m, c]) => [m, completeBakeoffCell(c)])),
+          methods: Object.fromEntries(
+            Object.entries(t.methods).map(([m, c]) => [m, completeBakeoffCell(c, drawsForSuite(t.suite))]),
+          ),
         })),
       },
       friends: data.friends && {
         ...data.friends,
-        classical: (data.friends.classical || []).map(completeBakeoffCell),
-        bnn_posterior: (data.friends.bnn_posterior || []).map(completeBakeoffCell),
+        classical: (data.friends.classical || []).map((c) => completeBakeoffCell(c, appliedDraws)),
+        bnn_posterior: (data.friends.bnn_posterior || []).map((c) => completeBakeoffCell(c, appliedDraws)),
       },
     };
   }
@@ -465,6 +493,7 @@ const EvalResults = (() => {
       cmdstan_diag_e: "CmdStan diag",
       cmdstan_dense_e: "CmdStan dense",
       pathfinder: "Pathfinder",
+      cmdstan_pathfinder: "Pathfinder",
       numpyro: "NumPyro",
       blackjax_nuts: "BlackJAX NUTS",
       blackjax_smc: "BlackJAX SMC",
@@ -510,19 +539,30 @@ const EvalResults = (() => {
   const canonical = (id) => (id.startsWith("numenomics:") ? "numenomics" : id);
   const engineName = (id) => engineNames.get(canonical(id)) ?? id;
 
-  // Per-run equivalence sizes for N = 1,000. median_n_rel alone loses mixed outcomes.
-  const sizes = new Map(
-    Object.entries({ Precision: 1000, Standard: 250, Intermediate: 62, Exploratory: 15, none: 0, Fail: 0 }),
-  );
-  const iidSize = (rung) => sizes.get(rung) ?? 0;
+  // Per-run equivalence sizes for N kept draws (default N = 1,000; N = 4,000 for 4x1,000 schedules).
+  function iidSizesFor(nDraws = 1000) {
+    const raw = finiteNum(nDraws);
+    const n = raw !== null && raw >= 32 ? Math.floor(raw) : 1000;
+    return {
+      Precision: n,
+      Standard: Math.max(32, Math.floor(n / 4)),
+      Intermediate: Math.max(16, Math.floor(n / 16)),
+      Exploratory: Math.max(8, Math.floor(n / 64)),
+      none: 0,
+      Fail: 0,
+    };
+  }
+  const iidSize = (rung, nDraws) => iidSizesFor(typeof nDraws === "number" && nDraws >= 32 ? nDraws : 1000)[rung] ?? 0;
+  const cellSizes = (cell) => iidSizesFor(posNum(cell?.n_draws) ?? 1000);
   function equivalents(cell) {
+    const nDraws = posNum(cell?.n_draws) ?? 1000;
     const counts =
       typeof cell?.rungs === "string"
         ? cell.rungs.split("+").map((part) => part.split("×"))
         : Object.entries(cell?.rungs ?? {});
     return counts
       .filter(([, count]) => Number(count) > 0)
-      .map(([name, count]) => [iidSize(name), Number(count)])
+      .map(([name, count]) => [iidSize(name, nDraws), Number(count)])
       .sort((a, b) => b[0] - a[0]);
   }
   function iidLabel(cell) {
@@ -532,11 +572,10 @@ const EvalResults = (() => {
         .join(" · ") || "–"
     );
   }
-  const weakest = (cell) => equivalents(cell).at(-1)?.[0] ?? 0;
-  const certified = (cell) =>
-    cell?.sbi || cell?.pfn ? cell.status === "ok" : cell?.reliability === "ok" && cell.bias_ess > 2 && weakest(cell) >= 15;
+  const weakest = (cell) => equivalents(cell).at(-1)?.[0] ?? null;
   const lower = [
     "wall_s",
+    "mean_std_risk",
     "mean_nll",
     "brier",
     "ece",
@@ -561,14 +600,77 @@ const EvalResults = (() => {
   ];
   const measure = (cell, key) =>
     key === "iid" ? weakest(cell) : finiteNum(cell?.predictive?.[key] ?? cell?.[key]);
+  const isGpu = (m) => m.gpu || typeof m.ok === "string" ||
+    (m.rungs == null && m.reliability == null && m.s_exploratory != null);
+
+  // Execution evidence is separate from posterior accuracy and self-diagnostics.
+  function outcome(m, key) {
+    if (!m || ["unavailable", "skipped"].includes(m.status)) return "missing";
+    const statuses = m.seeds?.status ?? [m.status].flat().filter(Boolean);
+    if (statuses.length && statuses.every((x) => x === "unavailable")) return "missing";
+    // Some historical Friends files retained predictions from a completed seed
+    // even though the joint posterior score could not be computed.
+    if (key && finiteNum(m.predictive?.[key]) != null && statuses.includes("ok") &&
+        statuses.some((x) => x !== "ok")) return "ok";
+    if (m.abstain || m.reliability === "abstain" || ["invalid", "abstain"].includes(m.worst_group)
+        || m.timeout_count > 0 || statuses.some((x) => x !== "ok")) return "incomplete";
+    if (typeof m.ok === "string") {
+      const match = /^(\d+)\/(\d+)$/.exec(m.ok);
+      if (!match || +match[1] !== +match[2] || !+match[2]) return "incomplete";
+    }
+    return key && measure(m, key) == null ? "missing" : "ok";
+  }
+  const outcomeLabels = { ok: "Completed", incomplete: "Incomplete (legacy)", missing: "—" };
+  function diagnosticGate(values) {
+    const measured = values.filter((x) => typeof x === "boolean");
+    return measured.length ? measured.every(Boolean) : null;
+  }
+  function wilson(k, n) {
+    if (!n) return null;
+    const z = 1.96, p = k / n, d = n + z ** 2;
+    const center = k + z ** 2 / 2, half = z * Math.sqrt(n * p * (1 - p) + z ** 2 / 4);
+    return { k, n, rate: p, low: Math.max(0, (center - half) / d), high: Math.min(1, (center + half) / d) };
+  }
+  function diagnosticHealth(cells) {
+    let runs = 0, clean = 0, warnings = 0, unwarned = 0;
+    for (const m of cells) {
+      // Never match a histogram of rungs to ordered diagnostics in a legacy archive.
+      const seeds = m?.seeds?.diag_clean !== undefined ? m.seeds : m;
+      if (seeds?.diag_clean === undefined) continue;
+      const flags = [seeds.diag_clean].flat();
+      for (const [i, flag] of flags.entries()) {
+        runs++;
+        if (flag === false) warnings++;
+        if (flag !== true) continue;
+        clean++;
+        const at = (key) => Array.isArray(seeds[key]) ? seeds[key][i] : seeds[key];
+        const rung = at("rung");
+        const bias = finiteNum(at("bias_ess")) ?? finiteNum(m.bias_ess);
+        const iid = finiteNum(at("iid")) ?? (rung != null ? iidSize(rung, m.n_draws) : null);
+        if ((iid != null && iid < cellSizes(m).Exploratory)
+            || (rung == null && flags.length === 1 && weakest(m) === 0)
+            || (bias != null && bias <= 2)) unwarned++;
+      }
+    }
+    return { runs, clean, warnings, unwarned, all: wilson(unwarned, runs), amongClean: wilson(unwarned, clean) };
+  }
+
+  // Only raw speed needs a convergence guard. Accuracy and throughput are measured directly.
+  function certified(m) {
+    if (outcome(m) !== "ok") return false;
+    if (m.sbi || m.pfn) return true;
+    if (m.gate === false || diagnosticHealth([m]).warnings || m.bias_ess <= 2 ||
+        m.divs > 0 || m.pareto_k > 0.5 || m.max_rhat > 1.05) return false;
+    return isGpu(m) ? m.s_exploratory == null || m.s_exploratory > 0 : weakest(m) >= cellSizes(m).Exploratory;
+  }
+
   function candidatesFor(row, key) {
     return Object.entries(row.methods).filter(
       ([id, m]) =>
         id !== "prior_only_control" &&
         !m?.oracle_ref &&
-        certified(m) &&
-        (key !== "wall_s" || m?.sbi || m?.pfn || weakest(m) >= 62) &&
-        measure(m, key) != null,
+        outcome(m, key) === "ok" &&
+        (key !== "wall_s" || (certified(m) && (m.sbi || m.pfn || isGpu(m) || weakest(m) >= cellSizes(m).Intermediate))),
     );
   }
   function winners(row, key) {
@@ -589,32 +691,13 @@ const EvalResults = (() => {
   // Interpolate on the original scale before plotting. An infinite endpoint
   // with positive weight makes the result infinite, even for an even sample.
   function distribution(cells, key) {
-    const penalty =
-      ["elpd", "heldout_log_q", "es_skill"].includes(key) ? -Infinity : lower.includes(key) ? Infinity : 0;
-    // Keep completion counts over the full track. Only score targets that offer this metric.
-    const sbi = cells.some((m) => m?.sbi);
-    const densityKey = key === "joint_nll" || key === "marginal_nll" || key === "excess_nll";
-    const isPfnInf = (m) =>
-      Boolean(m?.pfn && ((key === "joint_nll" && m.joint_nll_infinite) || (key === "excess_nll" && m.excess_nll_infinite)));
-    const runs = sbi ? cells.filter((m) => m && m.status !== "unavailable") : cells;
-    const scored =
-      key === "excess_nll" && runs.some((m) => m?.no_oracle)
-        ? runs.filter((m) => !m?.no_oracle)
-        : densityKey && runs.some((m) => m?.no_ambient_density)
-          ? runs.filter((m) => !m?.no_ambient_density)
-          : key === "decision_crps" && runs.some((m) => m?.no_decision)
-            ? runs.filter((m) => !m?.no_decision)
-            : runs.filter((m) => !m?.unavailable?.includes(key));
-    const sampleOnly =
-      sbi && key === "heldout_log_q" && scored.some(certified) && scored.every((m) => measure(m, key) == null);
-    const pfnMissingDensity =
-      densityKey &&
-      scored.some((m) => m?.pfn) &&
-      scored.every((m) => measure(m, key) == null && !isPfnInf(m));
-    const values =
-      sampleOnly || pfnMissingDensity || !scored.length
-        ? []
-        : scored.map((m) => (certified(m) ? (measure(m, key) ?? penalty) : penalty)).sort((a, b) => a - b);
+    const runs = cells.filter((m) => (outcome(m) === "ok" || outcome(m, key) === "ok") && !m.unavailable?.includes(key));
+    const values = runs.flatMap((m) => {
+      // A reported zero-density loss really is infinite.
+      if (m.pfn && ["joint_nll", "excess_nll"].includes(key) && m[key + "_infinite"]) return [Infinity];
+      const v = measure(m, key);
+      return v == null ? [] : [v];
+    }).sort((a, b) => a - b);
     function quantile(p) {
       if (!values.length) return null;
       const i = p * (values.length - 1),
@@ -624,51 +707,19 @@ const EvalResults = (() => {
       return a + (b - a) * (i % 1);
     }
     return {
-      q1: quantile(0.25),
-      median: quantile(0.5),
-      q3: quantile(0.75),
-      pass250: cells.filter((m) => certified(m) && (m?.sbi || m?.pfn || weakest(m) >= 250)).length,
-      pass15: cells.filter(certified).length,
-      fail: runs.filter((m) => !certified(m) && m?.reliability !== "abstain").length,
-      ...(sbi ? { timeout: runs.filter((m) => m.status === "timeout").length } : {}),
-      abstain: cells.filter((m) => m?.reliability === "abstain").length,
+      q1: quantile(0.25), median: quantile(0.5), q3: quantile(0.75),
+      pass250: runs.filter((m) => weakest(m) >= cellSizes(m).Standard).length,
+      measured: values.length,
+      health: diagnosticHealth(runs),
     };
   }
   function standing(rows, engines, key) {
-    if (rows[0]?.suite === 4) {
-      return engines
-        .map((id) => {
-          const cells = rows.map((r) => r.methods[id]);
-          return {
-            id,
-            cells,
-            ...distribution(cells, key),
-            es: distribution(cells, "energy_score").median ?? Infinity,
-            crps: distribution(cells, "marginal_crps").median ?? Infinity,
-          };
-        })
-        .sort((a, b) => b.pass15 - a.pass15 || a.es - b.es || a.crps - b.crps);
-    }
-    if (rows[0]?.suite === 3) {
-      return engines
-        .map((id) => {
-          const cells = rows.map((r) => r.methods[id]);
-          return {
-            id,
-            cells,
-            ...distribution(cells, key),
-            skill: distribution(cells, "es_skill").median ?? -Infinity,
-            es: distribution(cells, "energy_score").median ?? Infinity,
-          };
-        })
-        .sort((a, b) => b.pass15 - a.pass15 || b.skill - a.skill || a.es - b.es);
-    }
-    return engines
-      .map((id) => {
-        const cells = rows.map((r) => r.methods[id]);
-        return { id, cells, ...distribution(cells, key), bias: distribution(cells, "bias_ess").median };
-      })
-      .sort((a, b) => b.pass250 - a.pass250 || b.pass15 - a.pass15 || b.bias - a.bias);
+    const ranked = engines.map((id) => {
+      const cells = rows.map((r) => r.methods[id]);
+      return { id, cells, ...distribution(cells, key) };
+    });
+    const order = (v) => v == null ? Infinity : key === "coverage_90" ? Math.abs(v - 0.9) : lower.includes(key) ? v : -v;
+    return ranked.sort((a, b) => order(a.median) - order(b.median));
   }
 
   // apin.run.v1 reports unrounded case medians. The shorter cells table
@@ -678,7 +729,7 @@ const EvalResults = (() => {
     const targets = (doc.case_ids ?? Object.keys(doc.per_case)).map((target) => {
       const group = doc.per_case[target];
       const methods = Object.fromEntries(
-        (doc.methods ?? Object.keys(group)).map((id) => {
+        (doc.methods ?? Object.keys(group)).filter((id) => group[id] && !group[id].status?.unavailable).map((id) => {
           const a = group[id];
           const bias = a.bias_ess?.bias_ess ?? finiteNum(a.bias_ess);
           const wall = a.median_wall_s,
@@ -687,10 +738,27 @@ const EvalResults = (() => {
             densityEvals = posNum(a.median_density_evals);
           const maxRhat = finiteNum(a.median_max_rhat) ?? median(a.seed_max_rhat ?? []);
           const divs = finiteNum(a.median_divs) ?? median(a.seed_divs ?? []);
+          const docDraws = posNum(doc.n_draws) ?? 1000;
           const apin = {
+            ...(docDraws !== 1000 && { n_draws: docDraws }),
+            // Local run.json stores status counts rather than per-seed arrays.
+            status: typeof a.status === "object" && a.status && !Array.isArray(a.status)
+              ? Object.entries(a.status).flatMap(([st, n]) => Array(Math.max(0, Math.floor(n))).fill(st)) : a.status,
+            timeout_count: a.timeout_count,
             max_rhat: maxRhat,
             divs,
-            gate: convergence(maxRhat, divs),
+            gate: a.seed_diag_clean ? diagnosticGate(a.seed_diag_clean) : convergence(maxRhat, divs),
+            seeds: Object.fromEntries(Object.entries(a).filter(([key]) => key.startsWith("seed_"))
+              .map(([key, value]) => [key.slice(5), value])),
+            debiased_bias_ess: a.bias_ess?.debiased_bias_ess ?? a.debiased_bias_ess,
+            mean_std_risk: a.bias_ess?.mean_std_risk ?? a.mean_std_risk,
+            worst_bias_share: a.bias_ess?.worst_bias_share ?? a.worst_bias_share,
+            paired_risk: a.paired_risk_vs_numenomics,
+            jit_s: a.median_jit_s,
+            warmup_s: a.median_warmup_s,
+            sampling_s: a.median_sampling_s,
+            warmup_evals: a.median_warmup_evals,
+            sampling_evals: a.median_sampling_evals,
             bias_ess: bias,
             wall_s: wall,
             evals,
@@ -715,7 +783,7 @@ const EvalResults = (() => {
       );
       return { target, suite: doc.hardware_profile + "/" + doc.split, methods };
     });
-    if (!targets.length || !Object.keys(targets[0].methods).length)
+    if (!targets.some((t) => Object.keys(t.methods).length))
       throw new Error("No scored cases in this run.");
     return {
       schema: 3,
@@ -726,9 +794,7 @@ const EvalResults = (() => {
 
   function sbiStatus(m, key) {
     if (!m || m.status === "unavailable") return "Unavailable";
-    if (m.status === "timeout") return "Timeout";
-    if (m.status === "skipped") return "Skipped";
-    if (m.status !== "ok") return m.status === "incomplete" ? "Incomplete" : "Error";
+    if (m.status !== "ok") return outcomeLabels[outcome(m)];
     if (key && measure(m, key) == null)
       return key === "ref_c2st" && m.unavailable?.includes(key) ? "No ref" : "Unavailable";
     return "Completed";
@@ -1120,9 +1186,17 @@ const EvalResults = (() => {
     }
     return pfnRowsFromBlock({ targets, paired_intervals: data.paired_intervals, provenance: data.environment });
   }
-  // Dimensions without a suffix come from apin_eval/{friends,gpu}_targets.py.
+  // Dimensions without a suffix come from harness.models and apin_eval/{friends,gpu}_targets.py.
   const dimensions = new Map(
     Object.entries({
+      pdb_eight_schools_centered: 10,
+      pdb_eight_schools_noncentered: 10,
+      pdb_gp_regr: 3,
+      pdb_garch11: 4,
+      pdb_low_dim_gauss_mix: 5,
+      pdb_blr: 6,
+      pdb_lotka_volterra: 8,
+      pdb_arma11: 4,
       friends_few_group_j4: 6,
       friends_ordinal_j5_k4: 17,
       friends_hmetad_sdt: 22,
@@ -1143,6 +1217,9 @@ const EvalResults = (() => {
       const [lane, split] = suite.split("/");
       const applied = split === "applied";
       const bnn = applied && (target.includes("bnn") || Object.values(methods).some((m) => m.predictive));
+      if (lane.startsWith("gpu-")) {
+        methods = Object.fromEntries(Object.entries(methods).map(([id, m]) => [id, { ...m, gpu: true }]));
+      }
       rows.push({
         target,
         lane,
@@ -1210,7 +1287,7 @@ const EvalResults = (() => {
     const groups = new Map();
     for (const row of rows) {
       const { suite, lane, split, track } = row;
-      const key = [suite, lane, suite === 1 ? split : track].join("/");
+      const key = [suite, lane, suite === 1 || split?.startsWith("posteriordb") ? split : track].join("/");
       if (!groups.has(key)) groups.set(key, { suite, lane, split, track, targets: [] });
       groups.get(key).targets.push(row);
     }
@@ -1224,33 +1301,29 @@ const EvalResults = (() => {
     const id = cpu ? "numenomics" : gpu ? "numenomics_gpu_t4" : suite === 3 ? "prism"
       : track === "blind" ? "NumenomicsPFNAuto" : "NumenomicsPFN";
     const cells = targets.map((r) => r.methods[id] ?? (gpu ? r.methods.numenomics : undefined));
-    const statuses = cells.flatMap((m) => suite < 3 ? m?.seeds?.status ?? [] : m ? [m.status] : []);
-    const count = (status) => statuses.filter((x) => x === status).length;
-    const skipped = count("skipped") + count("unavailable");
-    const timeouts = count("timeout");
-    const ok = count("ok");
+    const statuses = cells.flatMap((m) => m?.seeds?.status ?? (m?.status ? m.status : []))
+      .filter((status) => status !== "unavailable" && status !== "skipped");
+    const ok = statuses.filter((x) => x === "ok").length;
     const measured = cells.filter((m) => m?.gate != null);
+    const outcomes = cells.map((m) => outcome(m));
     const marks = targets.map((r, i) => {
       const m = cells[i];
-      if (!m) return "missing";
+      if (outcomes[i] !== "ok") return "missing";
       if (gpu) {
         const peer = r.methods.blackjax_nuts_t4?.bias_ess;
         if (m.bias_ess == null || peer == null) return "missing";
         return m.bias_ess >= peer ? "met" : "other";
       }
-      if (m.reliability === "abstain" || m.status === "unavailable") return "missing";
-      if (!certified(m)) return "failed";
-      if (cpu) return weakest(m) >= 250 ? "met" : "other";
+      if (cpu) return weakest(m) >= cellSizes(m).Standard ? "met" : "other";
       if (suite === 3) return winners(r, "energy_score").has(id) ? "met" : "other";
       return !r.paired ? "missing" : r.paired.mean < 0 ? "met" : "other";
     });
     const metric = suite < 3 ? "bias_ess" : suite === 3 ? "es_skill" : "energy_score";
-    const score = !cells.some(Boolean) ? null
-      : gpu ? median(cells.map((m) => measure(m, metric))) : distribution(cells, metric).median;
+    const score = cells.some(Boolean) ? distribution(cells, metric).median : null;
     return {
-      metric, score, marks, ok, total: statuses.length, timeouts, skipped,
-      failed: statuses.length - ok - skipped - timeouts,
-      flagged: marks.filter((v) => v === "failed").length,
+      metric, score, marks, ok, total: statuses.length,
+      health: diagnosticHealth(cells),
+      flagged: cells.map((m) => diagnosticHealth([m])).filter((h) => h.warnings || h.unwarned).length,
       met: marks.filter((v) => v === "met").length,
       measured: measured.length,
       converged: measured.filter((m) => m.gate).length,
@@ -1306,9 +1379,14 @@ const EvalResults = (() => {
     reportGroups,
     reportStats,
     engineName,
+    iidSizesFor,
     iidSize,
     iidLabel,
     certified,
+    outcome,
+    outcomeLabels,
+    diagnosticHealth,
+    wilson,
     candidatesFor,
     winners,
     sbiStatus,

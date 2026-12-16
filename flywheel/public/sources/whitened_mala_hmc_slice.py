@@ -318,8 +318,10 @@ def _mala_sweep(
 def approximate(oracle, budget, rng: np.random.Generator):
     t_start = time.monotonic()
     max_seconds = float(getattr(budget, "max_seconds", 15.0))
+    if not max_seconds > 0:
+        max_seconds = float("inf")
     max_draws = int(getattr(budget, "max_draws", 8000))
-    max_evals = int(getattr(budget, "max_evaluations", 100000))
+    max_evals = (int(getattr(budget, "max_evaluations", 0)) or 100_000)
     soft_deadline = t_start + 0.85 * max_seconds
     d = int(oracle.dim)
     ow = _OracleWrap(oracle, max_evals)

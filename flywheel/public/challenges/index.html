@@ -53,13 +53,14 @@
     <main>
       <noscript>Interactive results and copy controls require JavaScript. <a href="/join.txt">Read the sampler instructions</a>.</noscript>
       <h1>Challenges</h1>
+      <p>Explore the <a href="https://eval.numenomics.com/">Evaluation Suite</a> by hardware profile. Higher Open Score wins on posterior targets. Lower Energy Score wins on SBI and amortized prediction.</p>
+      <p>Historical CPU Open Scores use aggregate Bias-ESS and median wall time. The single-core study covers 12 structural targets. The multicore study adds seven applied targets. The GPU study covers three distinct posterior workloads.</p>
       <div class="bar filters">
         <div id="categories" role="group" aria-label="Challenge category">
           <button aria-pressed="true">All challenges</button>
-          <button aria-pressed="false">Flagship boards (13)</button>
-          <button aria-pressed="false">Other posterior panels</button>
-          <button aria-pressed="false">SBI &amp; Evidence</button>
-          <button aria-pressed="false">Optimization, PDE &amp; Audit</button>
+          <button aria-pressed="false">Cascade · Posterior</button>
+          <button aria-pressed="false">Prism · SBI</button>
+          <button aria-pressed="false">Epistemic PFN · Amortized</button>
         </div>
         <label><input id="paired" type="checkbox"> Paired release studies</label>
         <a id="jump" href="#detail">Selected: General posterior approximation ↓</a>

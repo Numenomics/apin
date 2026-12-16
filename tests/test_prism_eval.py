@@ -930,12 +930,12 @@ def test_cli_frontier_export_and_snapshot_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "sync_public_sources", lambda: None)
     out = tmp_path / "v3_baseline.json"
     assert export.main(["--out", str(out)]) == 0
-    assert out.stat().st_size < 500_000
-    index = json.loads(out.read_text())["prism_frontier"]
-    cells = json.loads((tmp_path / index["file"]).read_text())["cells"]
-    assert index["n_cells"] == len(cells)
-    assert sum(row["report"] == path.name for row in cells) == 4
-    assert sorted({row["family_id"] for row in cells}) == index["families"]
+    assert out.stat().st_size < export.MAX_BASELINE_BYTES
+    payload = json.loads(out.read_text())
+    assert all(path.name not in source for source in payload["reports"])
+    board = json.loads((tmp_path / "boards/sbi__gpu-T4__sbi_lighthouse.json").read_text())
+    assert all(r["metrics"]["source_file"] == export.PRISM_SBI_FILE for r in board["runs"])
+    assert any(c["split"] == "frontier" for r in board["runs"] for c in r["metrics"]["families"])
 
 
 def test_simformer_token_budget_and_observation_chunking(monkeypatch):
@@ -948,11 +948,13 @@ def test_simformer_token_budget_and_observation_chunking(monkeypatch):
 
     class Trainer:
         def __init__(self, **options):
-            assert len(options["posterior_latent_idx"]) == 32
-            assert len(options["posterior_observed_idx"]) == 128
+            self.d = len(options["posterior_latent_idx"])
+            self.m = len(options["posterior_observed_idx"])
+            assert options["posterior_latent_idx"] == list(range(self.d))
+            assert options["posterior_observed_idx"] == list(range(self.d, self.d + self.m))
 
         def append_simulations(self, theta):
-            assert theta.shape == (32, 160)
+            assert theta.shape == (32, self.d + self.m)
 
         def train(self, training_batch_size):
             assert 0 < training_batch_size < 32
@@ -963,7 +965,7 @@ def test_simformer_token_budget_and_observation_chunking(monkeypatch):
 
         def sample_batched(self, shape, *, x, **kwargs):
             calls.append(len(x))
-            return Tensor(np.zeros((*shape, len(x), 32)))
+            return Tensor(np.zeros((*shape, len(x), self.d)))
 
     class Tensor:
         def __init__(self, arr):
@@ -995,8 +997,8 @@ def test_simformer_token_budget_and_observation_chunking(monkeypatch):
     peer = SbiPeerMethod(method_kind="simformer")
     _, rows = evaluate_structured_panel_family(darcy, [peer], n_sim=32, n_eval=5, n_draws=8, n_ref_cases=0)
     assert rows[0].status == "ok" and calls == [2, 2, 1, 1]
-    with pytest.raises(ValueError, match="unsupported token budget.*192.*160"):
-        peer.fit_from_bank(build_shared_simulation_bank(inverse, 32, 1), np.random.default_rng(42))
+    _, inv_rows = evaluate_structured_panel_family(inverse, [peer], n_sim=32, n_eval=5, n_draws=8, n_ref_cases=0)
+    assert inv_rows[0].status == "ok"
 
 
 def test_score_error_metadata_and_jax_cache_cleanup(monkeypatch):
