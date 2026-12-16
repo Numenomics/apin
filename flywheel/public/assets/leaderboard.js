@@ -136,7 +136,7 @@
       heads,
       body || `<tr><td colspan="${heads.length}">No ${models ? "disclosed models" : "contributors"} in this view.</td></tr>`,
       "Leaderboard"
-    ) + `<small>${esc(data.label)} · A frontier solution is a challenge where your leading verified run beats every baseline and clears the failure floor or beats the Energy Score control. Self-reported runs appear in total submission counts and on progression charts while awaiting frontier verification.</small>`;
+    ) + `<small>${esc(data.label)} · A frontier solution leads a board with a verified run that beats all baselines and clears the floor (or Energy Score control). Self-reported runs count toward totals and plot on progression charts until verified.</small>`;
   }
 
   async function load() {
