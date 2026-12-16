@@ -1,74 +1,84 @@
 (async function () {
   "use strict";
   const {
-    $, BOARDS, flagship, esc, percent, viewKey, params, isOpen, archived, verified,
-    metricLabel, primaryMetric, metric, formatPrimary, describeView, viewCategory,
-    beats, rank, groupBy, api, snapshot, table, switchButtons, board,
+    $, flagship, esc, viewKey, params, isOpen, archived, verified,
+    metric, formatPrimary, describeView, viewCategory, family,
+    rank, groupBy, api, boardIndex, table, switchButtons, board,
   } = window.apin;
 
-  const [overview, featured] = await Promise.all([api("overview"), api("featured")]);
-  const liveViews = Array.isArray(overview?.views) ? overview.views : null;
-  const saved = liveViews === null ? await snapshot() : null;
-  const groups = groupBy(saved?.runs ?? [], viewKey);
-  const views = new Map();
-  function add(row) {
-    const { arena, hardware_profile, suite } = row;
-    views.set(viewKey(row), { arena, hardware_profile, suite });
-  }
-  add(flagship);
-  for (const { suite } of BOARDS) add({ ...flagship, suite });
-  for (const row of liveViews ?? saved?.runs ?? []) add(row);
-  const catalog = Array.from(views.values()).sort((a, b) => viewCategory(a) - viewCategory(b));
+  const [index, featured] = await Promise.all([boardIndex(), api("featured")]);
+  const { views, live } = index;
+  const catalog = [...views.values()].sort((a, b) =>
+    viewCategory(a) - viewCategory(b) ||
+    Number(b.suite === "frontier") - Number(a.suite === "frontier") ||
+    family(a).localeCompare(family(b)) ||
+    a.suite.localeCompare(b.suite) ||
+    a.hardware_profile.localeCompare(b.hardware_profile)
+  );
+  const categories = $("#categories");
+  const paired = $("#paired");
+  const lane = $("#lane");
+  const picker = $("#switch-board");
   let selected, filter = 0;
 
-  function summary(v) {
-    const live = liveViews?.find(x => viewKey(x) === viewKey(v));
+  for (const profile of [...new Set(catalog.map(v => v.hardware_profile))].sort()) {
+    lane.add(new Option(profile, profile));
+  }
+  for (const [label, group] of groupBy(catalog, family)) {
+    const options = document.createElement("optgroup");
+    options.label = label;
+    for (const v of group) {
+      options.append(new Option(`${describeView(v)[0]} · ${v.hardware_profile}`, viewKey(v)));
+    }
+    picker.append(options);
+  }
+  picker.onchange = () => {
+    location.hash = new URLSearchParams(params(views.get(picker.value)));
+  };
+
+  function catalogRow(v) {
+    const key = viewKey(v);
+    const [name, dim] = describeView(v);
+    const rows = index.rows(v).filter(verified).sort(rank);
     const feat = isOpen(v) && v.hardware_profile === "cpu-1" && featured?.boards?.find(b => b.suite === v.suite);
-    const rows = (live?.top ?? groups.get(viewKey(v)) ?? []).filter(verified).sort(rank);
-    const base = feat ? feat.baseline : rows.find(r => r.role === "baseline");
-    const contender = feat ? feat.leader : rows.find(r => r.role === "contender");
-    const record = contender && (!base || beats(contender, base, v)) ? contender : null;
-    const count = feat?.verified_count ?? live?.verified_submissions ?? (liveViews || saved ? rows.length : null);
-    return [base, record, count];
+    const base = feat?.baseline ?? rows.find(r => r.role === "baseline");
+    const contender = feat?.leader ?? rows.find(r => r.role === "contender");
+    const count = live.get(key)?.verified_submissions ?? (feat?.verified_count || rows.length);
+    const value = r => r ? `<span title="${esc(r.method)}">${formatPrimary(v, r.primary_score)}</span>` : "—";
+    return `<tr data-key="${esc(key)}" ${v === selected ? 'aria-current="true"' : ""}>
+      <td><a href="#${new URLSearchParams(params(v))}">${esc(name)}</a><small>${esc(family(v))} · ${esc(dim)}</small></td>
+      <td>${esc(v.hardware_profile)}</td><td>${esc(metric(v))}</td>
+      <td>${value(base)}</td><td>${value(contender)}</td><td>${Number(count)}</td></tr>`;
   }
 
   function renderCatalog() {
-    const paired = $("#paired").checked;
-    $("#archive").hidden = !paired;
-    const visible = catalog.filter(v => archived(v) === paired && (paired || !filter || viewCategory(v) === filter));
-    const body = visible.map(v => {
-      const [name, dim] = describeView(v);
-      const [base, record, count] = summary(v);
-      const value = r => {
-        if (!r) return "—";
-        const main = formatPrimary(v, r.primary_score);
-        return `<span title="${esc(r.method)}">${main}</span>`;
-      };
-      const device = (record ?? base)?.metrics?.hardware_device;
-      const trackLabel = device ? `${v.arena} / ${v.hardware_profile} (${device})` : `${v.arena} / ${v.hardware_profile}`;
-      return `<tr data-key="${esc(viewKey(v))}" ${viewKey(v) === viewKey(selected) ? 'aria-current="true"' : ""}>
-        <td><a href="#${new URLSearchParams(params(v))}">${esc(name)}</a></td>
-        <td>${esc(trackLabel)}</td><td>${esc(dim)}</td><td>${esc(metric(v))}</td>
-        <td>${value(base)}</td><td>${value(record)}</td><td>${count === null ? "—" : Number(count)}</td></tr>`;
-    }).join("");
-    $("#catalog").innerHTML = table(
-      ["Challenge", "Track & hardware", "Targets / dim", "Primary metric", "Best baseline", "Leading contender", metricLabel("verified_runs")],
-      body,
+    $("#archive").hidden = !paired.checked;
+    const available = catalog.filter(v => archived(v) === paired.checked && (!filter || viewCategory(v) === filter));
+    for (const option of lane.options) {
+      option.disabled = !!option.value && !available.some(v => v.hardware_profile === option.value);
+    }
+    if (lane.selectedOptions[0]?.disabled) lane.value = "";
+    const visible = available.filter(v => !lane.value || v.hardware_profile === lane.value);
+    $("#board-count").textContent = `${visible.length} ${visible.length === 1 ? "board" : "boards"}`;
+    $("#catalog").innerHTML = visible.length ? table(
+      ["Challenge", "Profile", "Metric", "Best baseline", "Best contender", "Verified runs"],
+      visible.map(catalogRow).join(""),
       "Challenge catalog"
-    ) + (saved ? `<small>${esc(saved.label)}</small>` : "");
+    ) + `<small>${esc(index.label)}</small>` : "<p>No boards match this filter.</p>";
   }
 
-  function changeFilter(index) {
-    filter = index;
-    switchButtons($("#categories"), $("#categories").children[index]);
+  function changeFilter(category) {
+    filter = category;
+    switchButtons(categories, categories.children[category]);
     renderCatalog();
   }
-  $("#categories").onclick = e => {
+  categories.onclick = e => {
     if (!e.target.matches("button")) return;
-    $("#paired").checked = false;
-    changeFilter([...$("#categories").children].indexOf(e.target));
+    paired.checked = false;
+    changeFilter([...categories.children].indexOf(e.target));
   };
-  $("#paired").onchange = () => changeFilter(0);
+  paired.onchange = () => changeFilter(paired.checked ? 1 : 0);
+  lane.onchange = renderCatalog;
   $("#catalog").onclick = event => {
     const row = event.target.closest("tr[data-key]");
     if (!row || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -106,10 +116,10 @@
         <small>${esc(r.author || r.agent)} · ${esc(r.created_at?.slice(0, 10))}</small>
         ${esc(r.breaks_at || r.reason || r.body || r.failure_mode || r.state_reason)}
         ${r.salvage ? `<p>Reusable findings · ${esc(r.salvage)}</p>` : ""}</li>`).join("");
-      return `<div><h3>${title}</h3>${body ? `<ul>${body}</ul>` : "<p>None reported.</p>"}</div>`;
+      return `<div><h3>${title}</h3>${body ? `<ul>${body}</ul>` : "<p>None.</p>"}</div>`;
     }
-    $("#log").innerHTML = [attempts, failures, claims, notes].every(Boolean) ? "" : "<p>Some research logs are unavailable.</p>";
-    $("#log").insertAdjacentHTML("beforeend", `<div class="logs">${section("Failures / dead ends",
+    $("#log").innerHTML = [attempts, failures, claims, notes].every(Boolean) ? "" : "<p>Some log entries failed to load.</p>";
+    $("#log").insertAdjacentHTML("beforeend", `<div class="logs">${section("Dead ends",
       [...dead, ...failures?.entries ?? [], ...failures?.refuted_hypotheses ?? []])}
       ${section("Active attempts", [...active, ...claims?.claims ?? []])}
       ${section("Notes", notes?.notes ?? [])}</div>`);
@@ -125,27 +135,35 @@
     jumpToDetail();
   };
 
-  function select() {
+  async function select() {
     if (selected && ["#categories", "#detail"].includes(location.hash)) return;
     const hash = new URLSearchParams(location.hash.slice(1));
     const search = new URLSearchParams(location.search);
     const get = k => hash.get(k) || search.get(k);
     const profile = get("profile") || get("hardware_profile");
-    const match = catalog.find(v =>
+    const candidates = catalog.filter(v =>
       (!get("arena") || v.arena === get("arena")) &&
-      (!profile || v.hardware_profile === profile) &&
       (!get("suite") || v.suite === get("suite"))
     );
-    selected = match ?? flagship;
-    $("#paired").checked = archived(selected);
-    changeFilter(viewCategory(selected) === filter ? filter : 0);
+    // Older links may name a lane without a study. Resolve only unambiguous aliases.
+    const match = candidates.find(v => !profile || v.hardware_profile === profile);
+    const alias = !match && get("suite") && candidates.length === 1 ? candidates[0] : null;
+    selected = match ?? alias ?? views.get(viewKey(flagship)) ?? flagship;
+    paired.checked = archived(selected);
+    if (lane.value !== selected.hardware_profile) lane.value = "";
+    changeFilter(paired.checked ? 1 : viewCategory(selected) === filter ? filter : 0);
+    picker.value = viewKey(selected);
     const [name, , description] = describeView(selected);
-    $("#jump").textContent = `Selected: ${name} ↓`;
-    $("#challenge").textContent = name;
+    $("#jump").textContent = `${name} · ${selected.hardware_profile} ↓`;
+    $("#challenge").textContent = `${name} · ${selected.hardware_profile}`;
+    $("#profile-note").hidden = !alias;
+    $("#profile-note").textContent = alias ? `No results on ${profile}; showing ${selected.hardware_profile}.` : "";
     $("#description").textContent = description;
     $("#cli").innerHTML = commands(selected);
-    board(selected, get("sub"), { mode: "challenge", root: $("#board") });
-    log(selected);
+    const view = selected;
+    log(view);
+    await Promise.all([board(view, get("sub"), { mode: "challenge", root: $("#board") }), document.fonts.ready]);
+    if (selected !== view) return;
     if (location.hash === "#detail" || ((get("suite") || get("arena")) && location.hash !== "#categories")) jumpToDetail();
   }
   window.addEventListener("hashchange", select);

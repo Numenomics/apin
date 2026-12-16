@@ -1,7 +1,7 @@
-/* Shared progression plot, reference SOTA/Numenomics overlays, mini-charts and submission inspector. */
+/* Shared progression plot, reference baseline/Numenomics overlays, mini-charts, and submission inspector. */
 (function () {
   "use strict";
-    const {
+  const {
     $, esc, score, percent, viewKey, params, isOpen, archived, lower, verified,
     metricLabel, primaryMetric, metric, formatPrimary, referenceKind,
     loadPlotPrefs, savePlotPrefs, beats, chronological, rank, markSteps, api, snapshot, table, copy,
@@ -44,67 +44,115 @@
       return `<button class="link" data-parent="${esc(id)}">${methodName(name)}</button>`;
     });
     return `<div class="lineage">
-      <div><h4>What changed</h4>${esc(row.delta_summary || (parents.length ? "No description supplied." : "Initial submission."))}
+      <div><h4>What changed</h4>${esc(row.delta_summary || (parents.length ? "No summary provided." : "Initial submission."))}
       ${parents.length ? `<small>Parent runs · ${parents.join(", ")}</small>` : ""}</div>
-      <div><h4>Method</h4>${esc(row.method_summary || "No method summary supplied.")}</div>
+      <div><h4>Method</h4>${esc(row.method_summary || "No summary provided.")}</div>
     </div>`;
   }
 
+  const metricNames = {
+    case_id: "Target", case: "Target", family: "Family", split: "Split", status: "Status",
+    debiased_bias_ess: "Debiased Bias-ESS", debiased_bias_ess_median: "Median Debiased Bias-ESS",
+    bias_ess: "Bias-ESS", rhat: "R-hat", divergences: "Divergences", n_blocks: "Blocks",
+    diag_clean: "Clean diagnostics", s_standard: "Standard pass", s_precision: "Precision pass",
+    compile_s: "Compile (s)", jit_s: "JIT (s)", warmup_s: "Warmup (s)", sampling_s: "Sample (s)",
+    mean_diff: "Mean difference", se: "Standard error", paired_risk_vs_numenomics: "Paired risk vs Numenomics",
+    ci95_low: "95% CI low", ci95_high: "95% CI high", eval_contract: "Evaluation contract",
+    evals: "Evaluations", mean_std_risk: "Mean standardized risk", debiased_worst_risk_se: "Debiased worst risk SE",
+    energy: "Energy Score ↓", energy_score: "Energy Score ↓", mean_energy_score: "Mean Energy Score ↓",
+    cov90: "90% coverage", coverage_90: "90% coverage", mean_coverage_90: "Mean 90% coverage", ece: "ECE", es: "Energy Score ↓",
+    skill: "Skill ↑", log_q: "Log q ↑", wall_s: "Wall time (s)", elpd: "ELPD", mean_nll: "Mean NLL",
+    open_score: "Open Score ↑", mean_open_score: "Mean Open Score", n_cases: "Cases", n_families: "Families",
+    mean_err: "Location ↓", spread_err: "Spread ↓", tail_err: "Tails ↓", asinh_mmd: "asinh-MMD ↓",
+    query_err: "Query ↓", cov_err: "Correlation ↓", cross_fitted_worst: "Cross-fitted worst risk",
+  };
+  const metricName = key => Object.hasOwn(metricNames, key) ? metricNames[key]
+    : key.replaceAll("_", " ").replace(/^./, c => c.toUpperCase());
+
+  // Show readable precision in the grid and keep the original value on hover.
+  function reading(value, places) {
+    if (value == null) return "—";
+    if (typeof value !== "number") return esc(value);
+    const compact = places == null ? Number(value.toPrecision(9)) : value.toFixed(places);
+    return `<span title="${esc(value)}">${esc(compact)}</span>`;
+  }
+
+  function metricValue(key, value) {
+    if (key === "status" && value != null && !Array.isArray(value)) {
+      const entries = typeof value === "object" ? Object.entries(value) : [[value, ""]];
+      return entries.map(([status, count]) =>
+        `<span class="status">${esc(status)} ${metricValue("", count)}</span>`).join(" ");
+    }
+    if (Array.isArray(value)) {
+      return value.map(item => metricValue("", item)).join(", ") || "None";
+    }
+    if (value && typeof value === "object") return metricGrid(value);
+    return reading(value);
+  }
+
+  function metricGrid(obj) {
+    const fields = [];
+    const nested = [];
+    const hasCI = [obj.mean_diff, obj.ci95_low, obj.ci95_high].every(Number.isFinite);
+    for (const [key, value] of Object.entries(obj)) {
+      if (hasCI && ["ci95_low", "ci95_high"].includes(key)) continue;
+      if (key.endsWith("_wilson95") && Array.isArray(value) && value.length === 2 &&
+          Number.isFinite(obj[key.slice(0, -9)])) continue;
+      const interval = obj[key + "_wilson95"];
+      let name = metricName(key);
+      let result = metricValue(key, value);
+      if (Number.isFinite(value) && Array.isArray(interval) && interval.length === 2) {
+        name += " · Wilson 95% CI";
+        result = `${reading(value, 2)} [${reading(interval[0], 2)}, ${reading(interval[1], 2)}]`;
+      } else if (hasCI && key === "mean_diff") {
+        name += " · 95% CI";
+        result += ` [${reading(obj.ci95_low)}, ${reading(obj.ci95_high)}]`;
+      }
+      const group = value && typeof value === "object" && !Array.isArray(value) && key !== "status";
+      const field = `<div${group ? ' class="metric-group"' : ""}><dt title="${esc(key)}">${esc(name)}</dt><dd>${result}</dd></div>`;
+      (group ? nested : fields).push(field);
+    }
+    return `<dl class="metric-grid">${fields.join("")}${nested.join("")}</dl>`;
+  }
+
+  function breakdown(title, list) {
+    if (list == null) return "";
+    if (!Array.isArray(list)) return `<h3>${esc(title)}</h3>${metricValue("", list)}`;
+    if (!list.length) return "";
+    const rows = list.map((item, i) => {
+      const row = item && typeof item === "object" ? item : { case: item };
+      const label = row.case_id ?? row.case ?? row.family ?? row.comparator ?? i + 1;
+      const value = row.open_score ?? row.mean_energy_score ?? row.energy_score ?? row.energy ?? row.es ?? row.mean_diff;
+      const detail = row.comparator && row.family ? row.comparator : row.split;
+      return `<details class="case-row" ${list.length === 1 ? "open" : ""}>
+        <summary><span>${esc(label)}${detail ? `<small>${esc(detail)}</small>` : ""}</span>
+          ${row.status ? metricValue("status", row.status) : ""}
+          ${Number.isFinite(value) ? `<strong>${reading(value)}</strong>` : ""}
+        </summary>${metricGrid(row)}</details>`;
+    });
+    return `<h3>${esc(title)}</h3><div class="case-list">${rows.join("")}</div>`;
+  }
+
   function diagnostics(row) {
-    const m = row.metrics ?? row.claimed_metrics ?? {};
-    const split = m.open_ended ?? m;
+    const { cases, families, paired_contrasts, ...other } = row.metrics ?? row.claimed_metrics ?? {};
+    const pairs = Array.isArray(paired_contrasts) ? paired_contrasts :
+      Object.entries(paired_contrasts ?? {}).map(([comparator, delta]) =>
+        typeof delta === "object" && delta ? { comparator, ...delta } : { comparator, mean_diff: delta });
+    const posterior = row.arena === "posterior";
     let html = "";
     if (!row.metrics && row.claimed_metrics) {
-      html += "<p class=\"prov-note\">Self-reported local benchmark diagnostics (unverified).</p>";
+      html += '<p class="prov-note">Self-reported local diagnostics (unverified).</p>';
     }
-    if (Number.isFinite(split.public_open_score)) {
-      const hold = Number.isFinite(split.holdout_open_score) ? ` · Holdout mean ↑ ${score(split.holdout_open_score)}` : "";
-      html += `<p>Public mean ↑ ${score(split.public_open_score)}${hold}</p>`;
+    if (Object.keys(other).length) html += `<h3>Run diagnostics</h3>${metricGrid(other)}`;
+    html += breakdown("Case diagnostics · Open Score ↑", cases);
+    html += breakdown("Families · Energy Score ↓", families);
+    html += breakdown(posterior ? "Paired Open Score differences · method minus comparator" :
+      "Paired Energy Score differences · hero minus comparator", pairs);
+    if (Array.isArray(cases) && cases.some(c => c?.score_basis === "aggregate RMSE projection")) {
+      html += "<p>Estimated from aggregate Bias-ESS and median wall time (per-run errors unavailable).</p>";
     }
-    const names = {
-      case_id: "Target", case: "Target", family: "Family", split: "Split", status: "Status",
-      debiased_bias_ess: "Debiased Bias-ESS", bias_ess: "Bias-ESS", rhat: "R-hat", divergences: "Divergences",
-      diag_clean: "Clean diagnostic share", diag_clean_wilson95: "Clean · Wilson 95% CI",
-      s_standard_wilson95: "Standard · Wilson 95% CI", s_precision_wilson95: "Precision · Wilson 95% CI",
-      compile_s: "Compile (s)", warmup_s: "Warmup (s)", sampling_s: "Sample (s)",
-      mean_diff: "Mean difference", ci95_low: "95% CI low", ci95_high: "95% CI high",
-      energy: "Energy Score ↓", cov90: "90% coverage", ece: "ECE", es: "Energy Score ↓", skill: "Skill ↑", log_q: "Log q ↑", wall_s: "Wall (s) ↓",
-      open_score: "Open score ↑", s_standard: "Standard ↑", s_precision: "Precision ↑",
-      mean_err: "Location ↓", spread_err: "Spread ↓", tail_err: "Tails ↓",
-      query_err: "Query ↓", cov_err: "Correlation ↓", asinh_mmd: "asinh-MMD ↓", diagnosis: "Diagnosis",
-    };
-    function breakdown(title, list) {
-      if (!Array.isArray(list) || !list.length) return "";
-      const rows = list.map(x => typeof x === "string" ? { case: x } : x).filter(Boolean);
-      const keys = new Set(rows.flatMap(Object.keys));
-      const ordered = [...new Set([...Object.keys(names).filter(k => keys.has(k)), ...keys])];
-      const body = rows.map(r => "<tr>" + ordered.map(k => {
-        const value = r[k];
-        return `<td>${esc(typeof value === "object" && value ? JSON.stringify(value) : value ?? "—")}</td>`;
-      }).join("") + "</tr>").join("");
-      return `<h3>${title}</h3>` + table(ordered.map(k => Object.hasOwn(names, k) ? names[k] : k), body, title);
-    }
-    html += breakdown("Case diagnostics", m.cases) + breakdown("Families", m.families);
-    if (m.paired_contrasts) {
-      const pairs = Array.isArray(m.paired_contrasts) ? m.paired_contrasts :
-        Object.entries(m.paired_contrasts).map(([comparator, delta]) => ({ comparator, ...delta }));
-      html += breakdown(row.arena === "posterior" ? "Paired Open Score differences · method minus comparator · 95% CI" :
-        "Paired Energy Score differences · hero minus comparator · 95% CI", pairs);
-    }
-    if (row.arena === "posterior") {
-      if (Array.isArray(m.cases) && m.cases.some(c => c?.score_basis === "aggregate RMSE projection")) {
-        html += "<p>Suite estimate from aggregate Bias-ESS and median wall time. Individual run errors were unavailable.</p>";
-      }
-      html += `<p>Paper 18 · Debiased Bias-ESS ${score(m.debiased_bias_ess)} · Bias-ESS ${score(m.bias_ess)}
-        · R-hat ${score(m.rhat)} · Divergences ${score(m.divergences)} · Clean ${percent(m.diag_clean)}</p>
-        <p>Compile ${walls(m.compile_s)} · Warmup ${walls(m.warmup_s)} · Sample ${walls(m.sampling_s)}</p>`;
-    }
-    html += '<p><a href="https://eval.numenomics.com/">Evaluation Suite</a> · A dash indicates an unreported diagnostic.</p>';
-    if (row.arena === "amortized") {
-      html += `<p>90% coverage ${percent(m.coverage_90)} · ECE ${score(m.ece)}</p>`;
-    }
-    if (Object.keys(m).length) html += `<details><summary>All reported metrics</summary><pre>${esc(JSON.stringify(m, null, 2))}</pre></details>`;
-    return html || "<p>No case diagnostics available for this run.</p>";
+    return html ? html + '<p><a href="https://eval.numenomics.com/">Evaluation Suite</a> · Dashes mark unreported fields.</p>'
+      : "<p>No diagnostics recorded.</p>";
   }
 
   let drawerVersion = 0;
@@ -161,7 +209,7 @@
     const detail = local?.source === "baseline_snapshot" ? null : await api(path);
     if (version !== drawerVersion) return;
     if (!detail?.submission && !local) {
-      content.innerHTML = "<p>This submission is unavailable.</p>";
+      content.innerHTML = "<p>Submission unavailable.</p>";
       return;
     }
     const row = { ...local, ...detail?.submission, parents: detail?.parents ?? local?.parents };
@@ -170,7 +218,7 @@
     const hwNote = row.metrics?.hardware_device ? ` (${esc(row.metrics.hardware_device)})` : "";
     const provLabel = verified(row)
       ? `Officially verified${row.verification_tier && row.verification_tier !== "official" ? ` (${row.verification_tier})` : ""}`
-      : "Self-reported (unverified)";
+      : "Self-reported";
     const wallVal = verified(row) ? row.wall_s_median : (row.claimed_wall_s ?? row.wall_s_median);
     const sPrec = row.s_precision ?? row.claimed_metrics?.s_precision;
     const sStd = row.s_standard ?? row.claimed_metrics?.s_standard;
@@ -198,7 +246,7 @@
     if (version !== drawerVersion) return;
     $("#source").innerHTML = code ? `<div class="bar"><p>Untrusted contributor code. Run only in an isolated sandbox.</p>
       <button id="copy-source">Copy source</button></div><pre>${esc(code)}</pre>`
-      : esc(row.artifact_ref || "No source file published with this run.");
+      : esc(row.artifact_ref || "No source published.");
     if (code) $("#copy-source").onclick = e => copy(e.currentTarget, code);
   }
 
@@ -306,36 +354,36 @@
     const items = [];
     if (primaryHolder) {
       const count = primaryHolder.metrics?.n_cases ?? primaryHolder.metrics?.n_families;
-      const coverage = Number.isFinite(count) ? ` · ${count} cases` : "";
+      const coverage = Number.isFinite(count) ? ` · ${count} ${lower(view) ? "families" : count === 1 ? "case" : "cases"}` : "";
       items.push(`<div class="stat-cell">
         <span class="stat-label">${leader ? "Verified frontier" : "Leading baseline"} (${esc(pm.label)})</span>
         <span class="stat-val"><strong>${format(primaryHolder.primary_score)}</strong> ${methodName(primaryHolder.method)}</span>
         <small>${esc(primaryHolder.author)}${coverage}</small>
       </div>`);
     }
-    if (numRef) {
-      let deltaNote = "Numenomics repository estimator";
+    if (numRef && numRef.id !== primaryHolder?.id) {
+      let deltaNote = "Numenomics baseline";
       if (leader && leader.id !== numRef.id) {
         const diff = lower(view) ? (numRef.primary_score - leader.primary_score) : (leader.primary_score - numRef.primary_score);
         if (diff > 1e-6) {
-          deltaNote = `Ahead by +${score(diff)} — candidate to upstream`;
+          deltaNote = `+${score(diff)} ahead of repo baseline`;
         } else if (diff < -1e-6) {
-          deltaNote = `Trails repo estimator by ${score(Math.abs(diff))}`;
+          deltaNote = `${score(Math.abs(diff))} behind repo baseline`;
         } else {
-          deltaNote = "Tied with repo estimator";
+          deltaNote = "Tied with repo baseline";
         }
       }
       items.push(`<div class="stat-cell">
-        <span class="stat-label"><span class="swatch swatch-num" aria-hidden="true"></span>Numenomics benchmark</span>
+        <span class="stat-label"><span class="swatch swatch-num" aria-hidden="true"></span>Numenomics baseline</span>
         <span class="stat-val"><b>${format(numRef.primary_score)}</b> ${methodName(numRef.method)}</span>
         <small>${esc(deltaNote)}</small>
       </div>`);
     }
-    if (extRef) {
+    if (extRef && extRef.id !== primaryHolder?.id) {
       items.push(`<div class="stat-cell">
-        <span class="stat-label"><span class="swatch swatch-ext" aria-hidden="true"></span>Best external SOTA</span>
+        <span class="stat-label"><span class="swatch swatch-ext" aria-hidden="true"></span>Best external baseline</span>
         <span class="stat-val"><b>${format(extRef.primary_score)}</b> ${methodName(extRef.method)}</span>
-        <small>${part.externalRefs.length > 1 ? `+${part.externalRefs.length - 1} more external baselines` : "External package reference"}</small>
+        <small>${part.externalRefs.length > 1 ? `+${part.externalRefs.length - 1} more` : "External package"}</small>
       </div>`);
     }
 
@@ -346,7 +394,7 @@
       )[0];
       pendingBanner = `<div class="pending-claim">
         <span class="swatch swatch-claimed-above" aria-hidden="true"></span>
-        <span><strong>Self-reported frontier claim awaiting official verification:</strong>
+        <span><strong>Unverified frontier claim:</strong>
         <button class="link" data-run="${esc(topClaim.id)}">${methodName(topClaim.method)}</button>
         (${format(topClaim.claimed_primary_score)} by ${esc(topClaim.author)})</span>
       </div>`;
@@ -357,7 +405,7 @@
   function chart(root, view, rows, choose) {
     const part = partitionViewRows(view, rows);
     if (!part.allContenders.length && !part.refsAll.length) {
-      root.innerHTML = '<p class="empty">No runs recorded for this challenge yet.</p>';
+      root.innerHTML = '<p class="empty">No runs yet.</p>';
       return null;
     }
 
@@ -410,7 +458,7 @@
       const hasOffScale = offScaleRefs.length > 0 || offScaleDots.length > 0 || prefs.fullRange;
 
       toolbar.innerHTML = `
-        ${part.externalRefs.length ? `<label class="layer-toggle"><input type="checkbox" data-layer="external" ${prefs.external ? "checked" : ""}><span class="swatch swatch-ext" aria-hidden="true"></span>External SOTA (${part.externalRefs.length})</label>` : ""}
+        ${part.externalRefs.length ? `<label class="layer-toggle"><input type="checkbox" data-layer="external" ${prefs.external ? "checked" : ""}><span class="swatch swatch-ext" aria-hidden="true"></span>External baselines (${part.externalRefs.length})</label>` : ""}
         ${part.numenomicsRefs.length ? `<label class="layer-toggle"><input type="checkbox" data-layer="numenomics" ${prefs.numenomics ? "checked" : ""}><span class="swatch swatch-num" aria-hidden="true"></span>Numenomics (${part.numenomicsRefs.length})</label>` : ""}
         <label class="layer-toggle"><input type="checkbox" data-layer="claimed" ${prefs.claimed ? "checked" : ""}><span class="swatch swatch-claimed" aria-hidden="true"></span>Self-reported (${part.claimedContenders.length})</label>
         ${hasOffScale ? `<label class="layer-toggle"><input type="checkbox" data-layer="fullRange" ${prefs.fullRange ? "checked" : ""}>Full y-range</label>` : ""}
@@ -457,8 +505,8 @@
         const kind = referenceKind(b) || "benchmark";
         const py = y(b.primary_score);
         last = Math.min(bottom - (labeledRefs.length - 1 - i) * 24, Math.max(py, last + 24));
-        const method = b.method.length > 24 ? b.method.slice(0, 23) + "…" : b.method;
-        const kindTag = kind === "external" ? "External SOTA" : kind === "numenomics" ? "Numenomics" : "Baseline";
+        const method = b.method.length > 21 ? b.method.slice(0, 20) + "…" : b.method;
+        const kindTag = kind === "external" ? "External" : kind === "numenomics" ? "Numenomics" : "Baseline";
         svg += `<g data-base="${esc(b.id)}" tabindex="0" role="button" aria-label="${esc(b.method)} (${kindTag}) ${format(b.primary_score)}">
           <title>${esc(b.method)} (${kindTag}) · ${format(b.primary_score)}</title>
           <path class="base base-${esc(kind)}" d="M${left} ${py}H${right}"/>
@@ -493,7 +541,7 @@
         const isOff = verified(r);
         const step = isOff && part.isStep(r);
         const above = !isOff && part.claimedAboveLeader.some(c => c.id === r.id);
-        const stateTag = isOff ? (step ? "verified record" : "verified") : (above ? "self-reported · awaiting frontier verification" : "self-reported");
+        const stateTag = isOff ? (step ? "verified record" : "verified") : (above ? "self-reported, pending verification" : "self-reported");
         const label = esc(`${r.method} · ${r.author} · ${format(val)} (${stateTag})`);
         const marker = isOff
           ? `<circle class="${step ? "record" : "dot"}" r="${step ? 5.2 : 3.8}"/>`
@@ -506,8 +554,7 @@
 
       if (part.allContenders.length) {
         const axisCaption = prefs.claimed && part.claimedContenders.length
-          ? "Submissions in chronological order (solid: verified · hollow: self-reported)"
-          : "Verified contenders in chronological order";
+          ? "Submissions over time" : "Verified contenders over time";
         annotations += `<text x="${left}" y="${height - 6}">${esc(axisCaption)}</text>`;
         const first = part.allContenders[0].created_at?.slice(0, 10);
         const lastDate = part.allContenders.at(-1).created_at?.slice(0, 10);
@@ -519,7 +566,7 @@
       const offButtons = [
         ...offScaleRefs.map(r => {
           const kind = referenceKind(r);
-          const tag = kind === "external" ? "External SOTA" : kind === "numenomics" ? "Numenomics" : "Baseline";
+          const tag = kind === "external" ? "External" : kind === "numenomics" ? "Numenomics" : "Baseline";
           return `<button class="off-scale" data-base="${esc(r.id)}">${methodName(r.method)} ${format(r.primary_score)} (${tag}, ${r.primary_score < yMin ? "below" : "above"} scale)</button>`;
         }),
         ...offScaleDots.map(r => {
@@ -531,17 +578,17 @@
       plot.innerHTML = `<svg width="100%" height="${height}" role="group" aria-label="${esc(pm.label)} progression">${svg}${annotations}</svg>${keyHtml}${offButtons ? `<div class="off-scale-list">${offButtons}</div>` : ""}`;
 
       if (!part.allContenders.length) {
-        plot.insertAdjacentHTML("beforeend", '<p class="empty">No contender submissions yet — reference baselines shown above.</p>');
+        plot.insertAdjacentHTML("beforeend", '<p class="empty">No contender runs yet. Reference baselines shown above.</p>');
       }
 
       if (part.refsAll.length > labeledRefs.length || part.refsAll.length > 2) {
         const refItems = part.refsAll.map(r => {
           const kind = referenceKind(r);
-          const tag = kind === "external" ? "External SOTA" : kind === "numenomics" ? "Numenomics" : "Baseline";
+          const tag = kind === "external" ? "External" : kind === "numenomics" ? "Numenomics" : "Baseline";
           return `<li><button class="link" data-base="${esc(r.id)}"><span class="swatch swatch-${kind === "numenomics" ? "num" : kind === "external" ? "ext" : "bench"}" aria-hidden="true"></span>${methodName(r.method)}</button>
             <span>${esc(tag)} · <strong>${format(r.primary_score)}</strong></span></li>`;
         }).join("");
-        refsDrawer.innerHTML = `<details class="all-refs"><summary>All reference methods (${part.refsAll.length})</summary><ul>${refItems}</ul></details>`;
+        refsDrawer.innerHTML = `<details class="all-refs"><summary>All baselines (${part.refsAll.length})</summary><ul>${refItems}</ul></details>`;
       } else {
         refsDrawer.innerHTML = "";
       }
@@ -566,11 +613,11 @@
         const isOff = verified(r);
         const above = !isOff && part.claimedAboveLeader.some(c => c.id === r.id);
         const statusBadge = isOff
-          ? '<span class="badge">officially verified</span>'
-          : `<span class="badge badge-claimed">${above ? "self-reported · awaiting frontier verification" : "self-reported · unverified"}</span>`;
+          ? '<span class="badge">verified</span>'
+          : `<span class="badge badge-claimed">${above ? "pending verification" : "self-reported"}</span>`;
         root.querySelector(".selection").innerHTML = `<div class="bar">
-          <div><small>Selected submission ${statusBadge}</small><h3>${methodName(r.method)} · ${format(val)}</h3>${identity(r)}</div>
-          <button data-base="${esc(r.id)}">Inspect scorecard &amp; source</button></div>${lineage(r, rows)}`;
+          <div><small>Selected run ${statusBadge}</small><h3>${methodName(r.method)} · ${format(val)}</h3>${identity(r)}</div>
+          <button data-base="${esc(r.id)}">Scorecard &amp; source</button></div>${lineage(r, rows)}`;
         for (const el of root.querySelectorAll("[data-run]")) {
           el.setAttribute("aria-pressed", el.dataset.run === r.id);
         }
@@ -664,7 +711,7 @@
   function standings(root, view, rows, choose) {
     const pm = primaryMetric(view);
     const posterior = view.arena === "posterior";
-    const heads = ["#", "Method", "Author / model", pm.label, "Cases",
+    const heads = ["#", "Method", "Author / model", pm.label, posterior ? "Cases" : "Families",
       ...(posterior ? ["Debiased Bias-ESS", "Bias-ESS", "Standard", "Precision"] : ["90% coverage"]),
       metricLabel("wall_s"), "Language", "Provenance"];
 
@@ -689,7 +736,7 @@
         const value = runScore(r);
         const refKind = referenceKind(r);
         const refBadge = refKind === "external"
-          ? ' <span class="badge badge-ext">external SOTA</span>'
+          ? ' <span class="badge badge-ext">external</span>'
           : refKind === "numenomics"
             ? ' <span class="badge badge-num">numenomics</span>'
             : r.role === "baseline"
@@ -734,17 +781,17 @@
     root.textContent = "Loading progression…";
 
     const live = opts.rows ?? await progression(view);
-    const saved = live === null ? await snapshot() : null;
+    const saved = !live?.length ? await snapshot() : null;
     if (current !== version) return null;
     if (live === null && !saved) {
       root.textContent = "Results unavailable.";
       return null;
     }
-    const rows = live ?? saved.runs.filter(r => viewKey(r) === viewKey(view));
-    const source = saved ? esc(saved.label) : "Live progression (verified + self-reported)";
+    const rows = saved ? saved.runs.filter(r => viewKey(r) === viewKey(view)) : live;
+    const source = saved ? esc(saved.label) : "Live progression";
 
     const paired = archived(view);
-    if (mode !== "overview" && live !== null && opts.rows == null) await loadStudyMetrics(view, rows);
+    if (mode !== "overview" && !saved && opts.rows == null) await loadStudyMetrics(view, rows);
     if (current !== version) return null;
 
     const plans = [...new Set(rows.map(r => r.metrics?.plan_id).filter(Boolean))];
@@ -756,7 +803,7 @@
           <span class="meta">${esc(metric(view))} · ${esc(viewKey(view).replaceAll("/", " / "))}</span>
         </div>
         <div id="progression"></div>
-        <small>${source} · Click any marker or reference line to inspect its scorecard and source · <a href="/challenges/#arena=posterior&amp;profile=cpu-1&amp;suite=frontier">Open full challenge view →</a></small>`;
+        <small>${source} · Click a point or line for details · <a href="/challenges/#arena=posterior&amp;profile=cpu-1&amp;suite=frontier">Full challenge view →</a></small>`;
       observer = chart(root.querySelector("#progression"), view, rows, choose);
       if (sub) choose(sub);
       return rows;
@@ -769,7 +816,7 @@
       <details class="run-history" ${paired ? "open" : ""}>
         <summary>All submissions (${totalVisible})</summary>
         <div class="bar standings">
-          <span class="meta">Officially verified runs rank above self-reported submissions.</span>
+          <span class="meta">Verified runs rank above self-reported runs.</span>
           <div class="controls">
             <label><input id="baselines" type="checkbox" checked> Reference baselines</label>
             <label><input id="claimed" type="checkbox" checked> Self-reported runs</label>
@@ -778,7 +825,7 @@
         <div id="results"></div>
       </details>
       <small>${source} · ${esc(viewKey(view))}${plans.length ? " · Plan " + esc(plans.join(", ")) : ""}</small>
-      ${paired ? '<p>See <a href="https://eval.numenomics.com/">Eval</a> for full Cascade release comparisons.</p>' : ""}`;
+      ${paired ? '<p>Full Cascade comparisons on <a href="https://eval.numenomics.com/">Eval</a>.</p>' : ""}`;
     if (!paired) observer = chart(root.querySelector("#progression"), view, rows, choose);
     standings(root.querySelector("#results"), view, rows, choose);
     if (sub) choose(sub);
