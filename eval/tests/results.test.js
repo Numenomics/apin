@@ -1155,19 +1155,22 @@ function viewer(data, dataset = benchmarkRows(data)) {
 }
 
 test("peer budgets require enforced caps on every peer and matching clocks", () => {
-  const b = v052.provenance.budget["cpu-4"];
+  const bCurrent = v052.provenance.budget["cpu-4"];
   const rows = benchmarkRows(v052).filter((r) => r.lane === "cpu-4");
-  assert.equal(peerRule(b, rows), "Peer cap not universal");
-  assert.match(viewer(v052)(), /Peer cap not universal.*configured cap of 200,000 evals/);
+  assert.equal(peerRule(bCurrent, rows), "Default schedules");
+  const bCapped = { ...bCurrent, max_evaluations: 200000, max_seconds: 60, peer_max_evals: 200000, peer_timeout_seconds: 60 };
+  const cappedRelease = { ...v052, provenance: { ...v052.provenance, budget: { ...v052.provenance.budget, "cpu-4": bCapped } } };
+  assert.equal(peerRule(bCapped, rows), "Peer cap not universal");
+  assert.match(viewer(cappedRelease)(), /Peer cap not universal.*configured cap of 200,000 evals/);
   const metered = { evals_source: "meter", evals: 500, seeds: { evals: [400, 600] } };
   const only = [{ methods: { nutpie: metered, walnutpie: metered } }];
-  assert.equal(peerRule(b, only), "Equal-budget peers");
-  assert.equal(peerRule(b, [{ methods: { nutpie: { ...metered, seeds: undefined } } }]), "Peer cap unverified");
-  assert.equal(peerRule({ ...b, peer_timeout_seconds: 300 }, only), "Metered peers");
-  assert.equal(peerRule({ ...b, peer_max_evals: 1000 }, only), "Metered peers");
-  assert.equal(peerRule({ ...b, peer_max_evals: 500, max_evaluations: 500 }, only), "Peer cap not universal");
+  assert.equal(peerRule(bCapped, only), "Equal-budget peers");
+  assert.equal(peerRule(bCapped, [{ methods: { nutpie: { ...metered, seeds: undefined } } }]), "Peer cap unverified");
+  assert.equal(peerRule({ ...bCapped, peer_timeout_seconds: 300 }, only), "Metered peers");
+  assert.equal(peerRule({ ...bCapped, peer_max_evals: 1000 }, only), "Metered peers");
+  assert.equal(peerRule({ ...bCapped, peer_max_evals: 500, max_evaluations: 500 }, only), "Peer cap not universal");
   for (const id of ["cmdstan_diag_e", "cmdstan_dense_e", "numpyro", "blackjax_nuts", "blackjax_smc", "pathfinder"])
-    assert.equal(peerRule(b, [...only, { methods: { [id]: metered } }]), "Peer cap not universal");
+    assert.equal(peerRule(bCapped, [...only, { methods: { [id]: metered } }]), "Peer cap not universal");
   assert.equal(
     peerRule({ max_evaluations: 0, max_seconds: 0, peer_max_evals: 0, peer_timeout_seconds: 0 }, rows),
     "Default schedules",
@@ -1244,15 +1247,19 @@ test("legacy incomplete runs have one muted note and no runtime badges", () => {
 });
 
 test("GPU releases keep measured scores below the diagnostic threshold", () => {
-  for (const [data, cascadeMedian, peerMedian] of [[v05, 136.0855, 79.8261], [v052, 209.8109, 101.6399]]) {
+  const cases = [
+    [v05, 136.0855, 79.8261, [false, false, false], [["blackjax_nuts_t4"], ["numenomics_gpu_t4"], ["numenomics_gpu_t4"]], [[], ["blackjax_nuts_t4"], []]],
+    [v052, 999.493904301306, 386.96769671416223, [false, true, true], [["numenomics_gpu_t4"], ["numenomics_gpu_t4"], ["numenomics_gpu_t4"]], [[], ["numenomics_gpu_t4"], ["numenomics_gpu_t4"]]],
+  ];
+  for (const [data, cascadeMedian, peerMedian, heroCert, bessWinners, wallWinners] of cases) {
     const rows = benchmarkRows(data).filter((r) => r.suite === 2);
     const hero = "numenomics_gpu_t4", peer = "blackjax_nuts_t4";
-    assert.deepEqual(rows.map((r) => certified(r.methods[hero])), [false, false, data === v052]);
+    assert.deepEqual(rows.map((r) => certified(r.methods[hero])), heroCert);
     assert.deepEqual(rows.map((r) => certified(r.methods[peer])), [false, true, false]);
     const ranked = standing(rows, [peer, hero], "bias_ess");
     assert.deepEqual(ranked.map((a) => [a.id, a.median, a.measured]), [[hero, cascadeMedian, 3], [peer, peerMedian, 3]]);
-    assert.deepEqual(rows.map((r) => [...winners(r, "bias_ess")]), [[peer], [hero], [hero]]);
-    assert.deepEqual(rows.map((r) => [...winners(r, "wall_s")]), [[], [peer], data === v052 ? [hero] : []]);
+    assert.deepEqual(rows.map((r) => [...winners(r, "bias_ess")]), bessWinners);
+    assert.deepEqual(rows.map((r) => [...winners(r, "wall_s")]), wallWinners);
     const m = rows[1].methods[peer];
     for (const override of [{ ok: "1/2" }, { ok: "0/0" }, { s_exploratory: 0 }, { bias_ess: 2 },
       { seeds: { status: ["ok", "timeout"] } }]) assert.equal(certified({ ...m, ...override }), false);
@@ -1270,24 +1277,30 @@ const predKeys = ["elpd", "mean_nll", "brier", "ece", "accuracy"];
 test("held-out scores use complete predictions even when all posterior cells fail", () => {
   const rows = benchmarkRows(v052).filter((r) => r.split === "bnn");
   const cells = rows.map((r) => r.methods.numenomics);
-  assert.equal(distribution(cells, "bias_ess").median, 0.33836546642532106);
-  assert.deepEqual(predKeys.map((k) => distribution(cells, k).median), [
-    -10.80562486624707, 0.1124456109183525, 0.025710587937410635, 0.0678974271275108, 0.9736842105263158,
-  ]);
-  const render = viewer(v052);
+  assert.ok(distribution(cells, "bias_ess").median > 10);
   for (const k of predKeys) {
     const stats = distribution(cells, k);
     assert.equal(stats.measured, 3);
-    assert.deepEqual([...winners(rows[2], k)], [k === "ece" ? "pathfinder" : "numenomics"]);
-    const html = render(1, k, rows[0].target);
+    assert.ok(Number.isFinite(stats.median));
+  }
+  // Force every posterior cell below the Bias-ESS diagnostic floor and verify held-out predictions remain intact
+  const failedPosteriorRows = rows.map((r) => ({
+    ...r,
+    methods: Object.fromEntries(
+      Object.entries(r.methods).map(([id, m]) => [id, { ...m, bias_ess: 0.3, reliability: "silent_fail" }]),
+    ),
+  }));
+  const render = viewer(v052, failedPosteriorRows);
+  for (const k of predKeys) {
+    const html = render(1, k, failedPosteriorRows[0].target);
     assert.doesNotMatch(html, /†|Silent failure|≥iid@250/);
     assert.match(html, /<td>3\/3<\/td>/);
     assert.match(html, /<th scope="row">Cascade<\/th>[\s\S]*?>Completed<\/td>/);
     assert.match(html, /<title>Cascade · ELPD/);
     assert.match(html, /(?:best|class=" )[^>]*>\s*<button [^>]+data-engine="numenomics"[^>]+Completed/);
   }
-  assert.match(render(1, "accuracy", rows[0].target), /0\.9750/);
-  assert.doesNotMatch(render(1, "bias_ess", rows[0].target), /Silent failure/);
+  assert.match(render(1, "accuracy", failedPosteriorRows[0].target), /0\.9750/);
+  assert.doesNotMatch(render(1, "bias_ess", failedPosteriorRows[0].target), /Silent failure/);
 });
 
 test("a measured legacy prediction survives a missing posterior, while absent scores stay missing", () => {
@@ -1365,16 +1378,10 @@ test("strip includes completed auxiliary observations in both domain and ticks",
 });
 
 test("Cascade and Overview distinguish public and sealed posteriordb studies", () => {
-  const data = structuredClone(v052);
-  const target = data.paper_evals.targets.find(t => t.suite === "cpu-1/dev");
-  data.paper_evals.targets.push(
-    { ...target, suite: "cpu-1/posteriordb", target: "pdb_gp_regr", dim: 3 },
-    { ...target, suite: "cpu-1/posteriordb_holdout", target: "pdb_arma11", dim: 4, locked_ood: true },
-  );
-  const rows = benchmarkRows(data);
-  const studies = reportGroups(rows).filter(g => g.split.startsWith("posteriordb"));
-  assert.deepEqual(studies.map(g => g.targets.length), [1, 1]);
-  const render = viewer(data, rows);
+  const rows = benchmarkRows(v052);
+  const studies = reportGroups(rows).filter((g) => g.split.startsWith("posteriordb"));
+  assert.deepEqual(studies.map((g) => g.targets.length), [6, 2, 6, 2]);
+  const render = viewer(v052, rows);
   assert.match(render(), /posteriordb · Sealed/);
   const html = render(0, "bias_ess", "pdb_gp_regr");
   assert.match(html, /GP regression/);

@@ -1,6 +1,7 @@
 {
   "schema_version": "v3.2-colab-gpu-t4",
-  "generated_at": "2026-12-15T02:31:34Z",
+  "generated_at": "2026-12-15T11:41:43Z",
+  "n_seeds": 8,
   "gpu": {
     "jax_devices": [
       "cuda:0"
@@ -24,10 +25,10 @@
       "s_exploratory": 0.666667,
       "s_standard": 0.5,
       "s_precision": null,
-      "open_ended_score": 0.087384,
-      "warm_open_ended_score": 0.250552,
-      "primary_score": 0.5,
-      "wall_s_median": 21.3227,
+      "open_ended_score": 0.090866,
+      "warm_open_ended_score": 0.246606,
+      "primary_score": 0.090866,
+      "wall_s_median": 21.8482,
       "state": "verified",
       "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains x 400 warmup + 400 samples, fp32) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
@@ -60,18 +61,163 @@
           {
             "case": "gpu_blr_50k_64d",
             "status": "ok",
-            "bias_ess": 101.6399,
-            "ok": "4/4",
-            "wall_s": 21.3227,
-            "mean_err": 0.0713,
-            "spread_err": 0.0776,
-            "tail_err": 0.021,
+            "bias_ess": 516.4427582336054,
+            "n_draws": 1024,
+            "reference_audit": [
+              [
+                {
+                  "pareto_k": -0.13481036819405268,
+                  "kish_ess": 3667.8263559861043,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.1320861887097125,
+                  "kish_ess": 3650.2098009354354,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.04073278295989056,
+                  "kish_ess": 3634.759091418449,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": 0.04645983524885481,
+                  "kish_ess": 3648.205707781154,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.15666121533406258,
+                  "kish_ess": 3650.722885178935,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.07451403566090141,
+                  "kish_ess": 3634.739086593744,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.22045704215013953,
+                  "kish_ess": 3657.7892109417367,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.17645781896677437,
+                  "kish_ess": 3638.3956362746976,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.0934994471643653,
+                  "kish_ess": 3648.021506618267,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.07605662375036305,
+                  "kish_ess": 3642.6035262722994,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.05324879743662953,
+                  "kish_ess": 3626.910694004161,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.20198948399807776,
+                  "kish_ess": 3637.575318685933,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.01364033892557407,
+                  "kish_ess": 3664.674837079283,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.14217659574494027,
+                  "kish_ess": 3645.2678068800888,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": 0.028776350547997816,
+                  "kish_ess": 3642.880220133823,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.11851657319468757,
+                  "kish_ess": 3633.8707376611605,
+                  "diag_clean": true
+                }
+              ]
+            ],
+            "seeds": {
+              "rung": [
+                "Standard",
+                "Standard",
+                "Standard",
+                "Standard",
+                "Standard",
+                "Standard",
+                "Standard",
+                "Standard"
+              ],
+              "diag_clean": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "max_rhat": [
+                1.01087,
+                1.00925,
+                1.010582,
+                1.009131,
+                1.007071,
+                1.006998,
+                1.009342,
+                1.008867
+              ],
+              "bias_ess": [
+                294.5241892663411,
+                265.9014323258969,
+                223.52675518774146,
+                149.86580322096583,
+                146.45026941997122,
+                166.01726276627224,
+                204.4851691800619,
+                208.89993212776022
+              ]
+            },
+            "debiased_bias_ess": 837.7695815656205,
+            "mean_std_risk": 0.0006527321916478736,
+            "worst_bias_share": 0.18190055095335234,
+            "ok": "8/8",
+            "wall_s": 21.8482,
+            "mean_err": 0.0809,
+            "spread_err": 0.0746,
+            "tail_err": 0.022,
             "query_err": 0.0,
-            "asinh_mmd": 0.0567,
+            "asinh_mmd": 0.0563,
             "min_ess_bulk": 1600.0,
-            "min_ess_tail": 946.48,
+            "min_ess_tail": 946.2,
             "max_split_rhat": 1.0109,
-            "split_rhat_status": "ok"
+            "split_rhat_status": "ok",
+            "open_score": 0.09086590236385539
           }
         ],
         "gpu": {
@@ -88,7 +234,7 @@
           "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-15T02:30:17Z"
+      "created_at": "2026-12-15T11:38:51Z"
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
@@ -104,12 +250,12 @@
       "precision": "fp64",
       "timing_mode": "cold",
       "s_exploratory": 0.666667,
-      "s_standard": 0.333333,
+      "s_standard": 0.666667,
       "s_precision": null,
-      "open_ended_score": 0.038352,
+      "open_ended_score": 0.207556,
       "warm_open_ended_score": null,
-      "primary_score": 0.333333,
-      "wall_s_median": 18.6758,
+      "primary_score": 0.207556,
+      "wall_s_median": 20.281,
       "state": "verified",
       "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO, <=4096 kept draws) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
@@ -127,9 +273,9 @@
           },
           "Standard": {
             "b_fast": 0.0,
-            "b_std": 0.5,
-            "b_high": 0.5,
-            "weighted_avg": 0.333333
+            "b_std": 1.0,
+            "b_high": 1.0,
+            "weighted_avg": 0.666667
           },
           "Precision": {
             "b_fast": null,
@@ -142,18 +288,163 @@
           {
             "case": "gpu_blr_50k_64d",
             "status": "ok",
-            "bias_ess": 131.9469,
-            "ok": "4/4",
-            "wall_s": 18.6758,
-            "mean_err": 0.0919,
-            "spread_err": 0.0793,
-            "tail_err": 0.0258,
+            "bias_ess": 992.353363052932,
+            "n_draws": 1024,
+            "reference_audit": [
+              [
+                {
+                  "pareto_k": -0.13481036819405268,
+                  "kish_ess": 3667.8263559861043,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.1320861887097125,
+                  "kish_ess": 3650.2098009354354,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.04073278295989056,
+                  "kish_ess": 3634.759091418449,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": 0.04645983524885481,
+                  "kish_ess": 3648.205707781154,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.15666121533406258,
+                  "kish_ess": 3650.722885178935,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.07451403566090141,
+                  "kish_ess": 3634.739086593744,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.22045704215013953,
+                  "kish_ess": 3657.7892109417367,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.17645781896677437,
+                  "kish_ess": 3638.3956362746976,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.0934994471643653,
+                  "kish_ess": 3648.021506618267,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.07605662375036305,
+                  "kish_ess": 3642.6035262722994,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.05324879743662953,
+                  "kish_ess": 3626.910694004161,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.20198948399807776,
+                  "kish_ess": 3637.575318685933,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": -0.01364033892557407,
+                  "kish_ess": 3664.674837079283,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.14217659574494027,
+                  "kish_ess": 3645.2678068800888,
+                  "diag_clean": true
+                }
+              ],
+              [
+                {
+                  "pareto_k": 0.028776350547997816,
+                  "kish_ess": 3642.880220133823,
+                  "diag_clean": true
+                },
+                {
+                  "pareto_k": -0.11851657319468757,
+                  "kish_ess": 3633.8707376611605,
+                  "diag_clean": true
+                }
+              ]
+            ],
+            "seeds": {
+              "rung": [
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision"
+              ],
+              "diag_clean": [
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+              ],
+              "max_rhat": [
+                1.007629,
+                1.005837,
+                1.006402,
+                1.007074,
+                1.006079,
+                1.006426,
+                1.007346,
+                1.006455
+              ],
+              "bias_ess": [
+                437.17046238641103,
+                405.3769886938132,
+                357.058835443149,
+                477.67756246110804,
+                287.39578071775975,
+                335.8480428546253,
+                832.2590291340542,
+                441.22566572090136
+              ]
+            },
+            "debiased_bias_ess": 1024.0,
+            "mean_std_risk": 0.0002617953358015134,
+            "worst_bias_share": -0.09076130220131026,
+            "ok": "8/8",
+            "wall_s": 20.281,
+            "mean_err": 0.0664,
+            "spread_err": 0.0455,
+            "tail_err": 0.0181,
             "query_err": 0.0,
-            "asinh_mmd": 0.0562,
-            "min_ess_bulk": 1636.22,
-            "min_ess_tail": 1065.26,
-            "max_split_rhat": 1.0665,
-            "split_rhat_status": "ok"
+            "asinh_mmd": 0.0551,
+            "min_ess_bulk": 4005.41,
+            "min_ess_tail": 3731.12,
+            "max_split_rhat": 1.0076,
+            "split_rhat_status": "ok",
+            "open_score": 0.20755584964174545
           }
         ],
         "gpu": {
@@ -163,13 +454,13 @@
           "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
         },
         "protocol": {
-          "schedule": "adaptive_lockstep_budgeted",
+          "schedule": "fixed_lockstep_production",
           "oracle_batch_c": 64,
           "max_kept_draws": 4096,
           "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-15T02:31:34Z"
+      "created_at": "2026-12-15T11:41:43Z"
     }
   ],
   "stage_filter": {
@@ -181,5 +472,7 @@
       "numenomics_gpu_t4"
     ],
     "skip_amortized": true
-  }
+  },
+  "numenomics_git_sha": "9b07f01d8681979262bc6e2a34755d9411e8df62",
+  "ffi_sha256": "c765cde27421eb88ff9a946460264a6a0a6962d8c3391fd3085db90a495cc025"
 }

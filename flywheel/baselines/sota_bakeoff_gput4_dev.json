@@ -1,6 +1,7 @@
 {
   "schema_version": "v3.2-colab-gpu-t4",
-  "generated_at": "2026-12-15T02:26:42Z",
+  "generated_at": "2026-12-15T11:30:52Z",
+  "n_seeds": 8,
   "gpu": {
     "jax_devices": [
       "cuda:0"
@@ -22,12 +23,12 @@
       "precision": "fp32",
       "timing_mode": "cold",
       "s_exploratory": 0.666667,
-      "s_standard": 0.333333,
+      "s_standard": 0.416667,
       "s_precision": 0.0,
-      "open_ended_score": 0.009741,
-      "warm_open_ended_score": 0.140544,
-      "primary_score": 0.333333,
-      "wall_s_median": 17.6094,
+      "open_ended_score": 0.065672,
+      "warm_open_ended_score": 0.216166,
+      "primary_score": 0.065672,
+      "wall_s_median": 18.2524,
       "state": "verified",
       "method_summary": "Window-adapted BlackJAX NUTS (diagonal mass matrix, 4 vmap chains x 400 warmup + 400 samples, fp32) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
@@ -45,9 +46,9 @@
           },
           "Standard": {
             "b_fast": 0.0,
-            "b_std": 0.5,
-            "b_high": 0.5,
-            "weighted_avg": 0.333333
+            "b_std": 0.625,
+            "b_high": 0.625,
+            "weighted_avg": 0.416667
           },
           "Precision": {
             "b_fast": 0.0,
@@ -60,18 +61,65 @@
           {
             "case": "gpu_highd_bimodal_64d",
             "status": "ok",
-            "bias_ess": 368.7358,
-            "ok": "4/4",
-            "wall_s": 17.6094,
-            "mean_err": 0.1116,
-            "spread_err": 0.0594,
+            "bias_ess": 386.96769671416223,
+            "n_draws": 1024,
+            "seeds": {
+              "rung": [
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision"
+              ],
+              "diag_clean": [
+                false,
+                true,
+                true,
+                true,
+                true,
+                true,
+                false,
+                true
+              ],
+              "max_rhat": [
+                1.05631,
+                1.039432,
+                1.033948,
+                1.009406,
+                1.04596,
+                1.020821,
+                1.073632,
+                1.043514
+              ],
+              "bias_ess": [
+                243.00905821628388,
+                230.75436309530923,
+                142.22447368560844,
+                150.71335232318341,
+                235.1459046271133,
+                171.52966404727314,
+                236.25962055146832,
+                171.11304853240262
+              ]
+            },
+            "debiased_bias_ess": 386.9676967141623,
+            "mean_std_risk": 0.000772397891312627,
+            "worst_bias_share": 0.039791520880415314,
+            "ok": "8/8",
+            "wall_s": 18.2524,
+            "mean_err": 0.0802,
+            "spread_err": 0.0615,
             "tail_err": 0.0182,
-            "query_err": 0.0578,
-            "asinh_mmd": 0.0374,
-            "min_ess_bulk": 111.04,
-            "min_ess_tail": 811.1,
-            "max_split_rhat": 1.0563,
-            "split_rhat_status": "ok"
+            "query_err": 0.0425,
+            "asinh_mmd": 0.0376,
+            "min_ess_bulk": 100.09,
+            "min_ess_tail": 817.59,
+            "max_split_rhat": 1.0736,
+            "split_rhat_status": "ok",
+            "open_score": 0.06567233944257773
           }
         ],
         "gpu": {
@@ -88,7 +136,7 @@
           "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-15T02:25:53Z"
+      "created_at": "2026-12-15T11:29:08Z"
     },
     {
       "id": "snap:posterior:gpu-T4:gpu:numenomics_gpu_t4",
@@ -106,10 +154,10 @@
       "s_exploratory": 1.0,
       "s_standard": 1.0,
       "s_precision": 0.0,
-      "open_ended_score": 0.322948,
+      "open_ended_score": 0.388573,
       "warm_open_ended_score": null,
-      "primary_score": 1.0,
-      "wall_s_median": 11.8794,
+      "primary_score": 0.388573,
+      "wall_s_median": 11.8085,
       "state": "verified",
       "method_summary": "Numenomics single-oracle lockstep contender (one batched fp64 vmap(value_and_grad), C=64; L-BFGS multi-start + ROW-MHMC/DEO, <=4096 kept draws) on NVIDIA GeForce RTX 5090 GPU.",
       "metrics": {
@@ -142,18 +190,65 @@
           {
             "case": "gpu_highd_bimodal_64d",
             "status": "ok",
-            "bias_ess": 286.1272,
-            "ok": "4/4",
-            "wall_s": 11.8794,
-            "mean_err": 0.0596,
-            "spread_err": 0.0589,
-            "tail_err": 0.0185,
-            "query_err": 0.0082,
-            "asinh_mmd": 0.0362,
-            "min_ess_bulk": 142.75,
-            "min_ess_tail": 1223.93,
-            "max_split_rhat": 1.3901,
-            "split_rhat_status": "ok"
+            "bias_ess": 1024.0,
+            "n_draws": 1024,
+            "seeds": {
+              "rung": [
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision",
+                "Precision"
+              ],
+              "diag_clean": [
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+              ],
+              "max_rhat": [
+                1.116976,
+                1.090591,
+                1.10327,
+                1.100449,
+                1.106796,
+                1.076834,
+                1.12573,
+                1.109265
+              ],
+              "bias_ess": [
+                350.3164818253602,
+                574.4326195168691,
+                388.063002319634,
+                342.24406367915384,
+                276.29504394132357,
+                477.83082437325186,
+                255.7042244854567,
+                390.95031178531457
+              ]
+            },
+            "debiased_bias_ess": 1024.0,
+            "mean_std_risk": 0.0002802733250642681,
+            "worst_bias_share": 0.24971302291938455,
+            "ok": "8/8",
+            "wall_s": 11.8085,
+            "mean_err": 0.0534,
+            "spread_err": 0.036,
+            "tail_err": 0.0103,
+            "query_err": 0.0177,
+            "asinh_mmd": 0.0333,
+            "min_ess_bulk": 355.43,
+            "min_ess_tail": 3314.12,
+            "max_split_rhat": 1.1257,
+            "split_rhat_status": "ok",
+            "open_score": 0.3885727078995522
           }
         ],
         "gpu": {
@@ -163,13 +258,13 @@
           "nvidia_smi": "NVIDIA GeForce RTX 5090, 32607 MiB, 617.42"
         },
         "protocol": {
-          "schedule": "adaptive_lockstep_budgeted",
+          "schedule": "fixed_lockstep_production",
           "oracle_batch_c": 64,
           "max_kept_draws": 4096,
           "bias_ess_draw_cap": 1024
         }
       },
-      "created_at": "2026-12-15T02:26:42Z"
+      "created_at": "2026-12-15T11:30:52Z"
     }
   ],
   "stage_filter": {
@@ -181,5 +276,7 @@
       "numenomics_gpu_t4"
     ],
     "skip_amortized": true
-  }
+  },
+  "numenomics_git_sha": "9b07f01d8681979262bc6e2a34755d9411e8df62",
+  "ffi_sha256": "c765cde27421eb88ff9a946460264a6a0a6962d8c3391fd3085db90a495cc025"
 }

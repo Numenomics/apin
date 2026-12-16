@@ -281,6 +281,16 @@ def _sbi():
                                               "energy_score": run["primary_score"]}})
 
 
+def _round_floats(obj: Any, digits: int = 6) -> Any:
+    if isinstance(obj, float):
+        return round(obj, digits)
+    if isinstance(obj, dict):
+        return {k: _round_floats(v, digits) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_round_floats(v, digits) for v in obj]
+    return obj
+
+
 def build_v3_baseline_payload(*, keep_full_metrics: bool = False) -> dict[str, Any]:
     reports = [name for _, name, _ in cpu_file_specs(COLAB_DIR)] + OTHER_REPORTS
     runs = [*_posterior(), *_sbi(), *_pfn()]
@@ -297,12 +307,13 @@ def build_v3_baseline_payload(*, keep_full_metrics: bool = False) -> dict[str, A
                 else:
                     metrics.pop("cases")
         r["metrics"] = {k: v for k, v in metrics.items() if v is not None}
-    return {
+    payload = {
         "schema_version": 1, "release_id": RELEASE_ID, "source": "baseline_snapshot",
         "generated_at": max(r["created_at"] for r in runs), "evaluation_suite": EVALUATION_URL,
         "reports": ["flywheel/baselines/" + name for name in reports], "arenas": ARENAS,
         "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"], "runs": runs,
     }
+    return _round_floats(payload) if not keep_full_metrics else payload
 
 
 def registry_projections():
