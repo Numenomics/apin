@@ -281,13 +281,21 @@ def _sbi():
                                               "energy_score": run["primary_score"]}})
 
 
-def _round_floats(obj: Any, digits: int = 6) -> Any:
+_EXACT_FLOAT_KEYS = frozenset({"primary_score", "open_score", "mean_open_score", "energy_score", "energy"})
+
+
+def _compact_floats(obj: Any, digits: int = 5) -> Any:
     if isinstance(obj, float):
         return round(obj, digits)
     if isinstance(obj, dict):
-        return {k: _round_floats(v, digits) for k, v in obj.items()}
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if v is None:
+                continue
+            out[k] = v if k in _EXACT_FLOAT_KEYS else _compact_floats(v, digits)
+        return out
     if isinstance(obj, list):
-        return [_round_floats(v, digits) for v in obj]
+        return [_compact_floats(v, digits) for v in obj]
     return obj
 
 
@@ -313,7 +321,7 @@ def build_v3_baseline_payload(*, keep_full_metrics: bool = False) -> dict[str, A
         "reports": ["flywheel/baselines/" + name for name in reports], "arenas": ARENAS,
         "hardware_profiles": ["cpu-1", "cpu-N", "gpu-T4"], "runs": runs,
     }
-    return _round_floats(payload) if not keep_full_metrics else payload
+    return _compact_floats(payload)
 
 
 def registry_projections():
