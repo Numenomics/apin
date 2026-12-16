@@ -73,7 +73,13 @@ const rowLadder = (rs) => {
   return iidSizesFor(sample?.n_draws ?? current?.data?.provenance?.iid_sizes?.Precision ?? 1000);
 };
 const suites = ["Diagnostic Spine", "Applied & Predictive", "Accelerator Scaling", "Prism", "Epistemic PFN"];
-const destinations = { overview: "Overview", cascade: "Cascade", prism: "Prism", pfn: "Epistemic PFN" };
+const destinations = {
+  overview: "Overview",
+  cascade: "Cascade",
+  versions: "Cascade versions",
+  prism: "Prism",
+  pfn: "Epistemic PFN",
+};
 const pillar = (suite) => suite === 4 ? "pfn" : suite === 3 ? "prism" : "cascade";
 const splits = {
   dev: "Dev",
@@ -179,6 +185,10 @@ const state = () => ({
   summary: true,
   sbiView: "sbi",
   pfnView: "declared",
+  verScope: "all",
+  verMetric: "bias_ess",
+  verTarget: null,
+  verId: null,
   offset: 0,
 });
 let s = state(),
@@ -249,6 +259,7 @@ const button = (key, id, text, active) =>
   `<button data-${key}="${esc(id)}" aria-pressed="${active}">${text}</button>`;
 function navigation() {
   const available = new Set(rows.map((r) => pillar(r.suite)));
+  if (current?.data?.cascade_versions?.versions?.length) available.add("versions");
   const tabs = Object.entries(destinations)
     .filter(([id]) => id === "overview" || available.has(id))
     .map(([id, title]) => button("destination", id, title, s.page === id))
@@ -1071,6 +1082,189 @@ function cpu(rs) {
     protocol()
   );
 }
+const versionMetrics = {
+  bias_ess: "Bias-ESS",
+  debiased_bias_ess: "Debiased Bias-ESS",
+  bias_ess_per_s: "Bias-ESS/s",
+  bias_ess_per_1k_evals: "Bias-ESS/1k evals",
+  wall_s: "Wall time (s)",
+  evals: "Evaluations",
+};
+const versionScopes = [
+  ["all", "All targets"],
+  ["cpu-1", "cpu-1"],
+  ["cpu-4", "cpu-4"],
+  ["applied", "Applied & BNN"],
+  ["posteriordb", "posteriordb"],
+];
+function filterVersionRows(all) {
+  if (s.verScope === "cpu-1") return all.filter((r) => r.suite === 0 && r.lane === "cpu-1");
+  if (s.verScope === "cpu-4") return all.filter((r) => r.suite === 0 && r.lane === "cpu-4");
+  if (s.verScope === "applied") return all.filter((r) => r.suite === 1);
+  if (s.verScope === "posteriordb") return all.filter((r) => r.split === "posteriordb" || r.split === "posteriordb_holdout");
+  return all;
+}
+function versionFlag(cell) {
+  if (!cell) return '<span class="flag">—</span>';
+  const map = {
+    silent_fail: ["†", "Silent accuracy failure (Bias-ESS ≤ 2)"],
+    abstain: ["‡", "Abstained"],
+    timeout: ["⏱", "Timed out"],
+    crash: ["!", "Execution error"],
+  };
+  const item = map[cell.status];
+  return item ? `<span class="flag" title="${esc(item[1])}">${item[0]}</span>` : '<span class="flag">—</span>';
+}
+function versionCellText(cell, k) {
+  if (!cell) return '<span class="flag">—</span>';
+  const v = EvalResults.versionMeasure(cell, k);
+  if (v == null) return versionFlag(cell);
+  const silent = cell.status === "silent_fail" ? ' <sup class="flag" title="Silent accuracy failure (Bias-ESS ≤ 2)">†</sup>' : "";
+  const partial = cell.ok_seeds < cell.n_seeds ? ` <small class="flag">${cell.ok_seeds}/${cell.n_seeds}</small>` : "";
+  return fmt(v, k) + silent + partial;
+}
+function versionsPage() {
+  const cv = current.data.cascade_versions;
+  if (!cv?.versions?.length) return '<p class="note">No Cascade version comparison data in this release.</p>';
+  const versions = cv.versions;
+  const latestId = cv.latest ?? versions[versions.length - 1].id;
+  const allRows = cv.targets ?? [];
+  const rs = filterVersionRows(allRows);
+  const k = Object.hasOwn(versionMetrics, s.verMetric) ? s.verMetric : "bias_ess";
+  const lowerBetter = k === "wall_s" || k === "evals";
+  const rowKey = (r) => `${r.lane}/${r.split}/${r.target}`;
+  const selected = rs.find((r) => rowKey(r) === s.verTarget) ?? rs[0];
+  if (selected) s.verTarget = rowKey(selected);
+
+  const summaryRows = versions.map((v) => {
+    const sm = v.summary ?? {};
+    const isLatest = v.id === latestId;
+    const rel = sm.rel_nutpie != null
+      ? `${sm.rel_nutpie.toFixed(2)}× <small>(${sm.rel_nutpie_wins}/${sm.rel_nutpie_total})</small>`
+      : "–";
+    const lanes = [
+      sm.cpu1_rel_nutpie != null && `cpu-1 ${sm.cpu1_rel_nutpie.toFixed(2)}×`,
+      sm.cpu4_rel_nutpie != null && `cpu-4 ${sm.cpu4_rel_nutpie.toFixed(2)}×`,
+    ].filter(Boolean).join(" · ") || "–";
+    return `<tr class="${isLatest ? "hero-row" : ""}">
+      <th scope="row"><strong>${esc(v.label ?? v.id)}</strong>${v.git_sha ? ` <code>${esc(v.git_sha)}</code>` : ""}</th>
+      <td>${sm.complete_ok ?? 0}/${sm.complete_total ?? 0}</td>
+      <td>${sm.diag_clean_ok ?? 0}/${sm.diag_clean_total ?? 0}</td>
+      <td>${sm.median_bias_ess != null ? fmt(sm.median_bias_ess, "bias_ess") : "–"}</td>
+      <td>${rel}</td>
+      <td class="left">${esc(lanes)}</td>
+      <td>${sm.applied_reliable ?? 0}/${sm.applied_total ?? 0}</td>
+      <td>${sm.median_wall_s != null ? fmt(sm.median_wall_s, "wall_s") + " s" : "–"}</td>
+      <td>${sm.median_evals != null ? fmt(sm.median_evals, "evals") : "–"}</td>
+    </tr>`;
+  }).join("");
+
+  const scopeButtons = versionScopes
+    .map(([id, title]) => button("verscope", id, title, s.verScope === id))
+    .join("");
+  const metricOptions = Object.entries(versionMetrics)
+    .map(([id, title]) => `<option value="${esc(id)}" ${id === k ? "selected" : ""}>${esc(title + (id === "wall_s" || id === "evals" ? " ↓" : " ↑"))}</option>`)
+    .join("");
+  const toolbarHtml = `<div class="toolbar">
+    <div class="lanes" role="group" aria-label="Target group">${scopeButtons}</div>
+    <div class="controls">
+      <label class="metric"><span>Metric</span><select id="ver-metric" aria-label="Version comparison metric">${metricOptions}</select></label>
+      <button id="summary" type="button" aria-pressed="${s.summary}">${s.summary ? "Hide strip" : "Show strip"}</button>
+    </div>
+  </div>`;
+
+  const stripHtml = s.summary
+    ? `<section class="plot"><div class="heading"><h2>Version progression <i>· ${esc(versionMetrics[k])}</i></h2>
+      <span class="caption">Dashed line shows nutpie median across the ${rs.length} targets shown</span></div>
+      <div class="scroll"><svg id="versions-svg" role="img" aria-label="Cascade version comparison across targets"></svg></div></section>`
+    : "";
+
+  const headCols = versions
+    .map((v) => `<th class="${v.id === latestId ? "hero" : ""}">${esc(v.label ?? v.id)}</th>`)
+    .join("");
+  const bodyRows = rs.map((r) => {
+    const key = rowKey(r);
+    const vals = versions
+      .map((v) => ({ id: v.id, val: EvalResults.versionMeasure(r.versions?.[v.id], k) }))
+      .filter((x) => x.val != null);
+    const bestVal = vals.length
+      ? (lowerBetter ? Math.min(...vals.map((x) => x.val)) : Math.max(...vals.map((x) => x.val)))
+      : null;
+    const cells = versions.map((v) => {
+      const cell = r.versions?.[v.id];
+      const val = EvalResults.versionMeasure(cell, k);
+      const isBest = val != null && bestVal != null && Math.abs(val - bestVal) <= Math.max(1e-9, Math.abs(bestVal) * 1e-6);
+      const cls = [
+        v.id === latestId ? "hero" : "",
+        isBest ? "win" : "",
+        s.verTarget === key && s.verId === v.id ? "focused" : "",
+      ].filter(Boolean).join(" ");
+      return `<td class="${cls}"><button class="cell" data-vertarget="${esc(key)}" data-verid="${esc(v.id)}">${versionCellText(cell, k)}</button></td>`;
+    }).join("");
+    const nutText = versionCellText(r.nutpie, k);
+    return `<tr class="${s.verTarget === key ? "chosen" : ""}">
+      <th scope="row" class="target"><button data-vertarget="${esc(key)}">${esc(label(r))}${r.dim ? ` <i>(${r.dim}D)</i>` : ""}</button>
+        <span class="meta">${esc(r.lane)} · ${esc(group(r))}</span></th>
+      ${cells}
+      <td class="ref-col">${nutText}</td>
+    </tr>`;
+  }).join("");
+
+  let detailHtml = "";
+  if (selected) {
+    const detailRows = [
+      ...versions.map((v) => ({ label: v.label ?? v.id, sha: v.git_sha, cell: selected.versions?.[v.id], hero: v.id === latestId })),
+      ...(selected.nutpie ? [{ label: "nutpie", sha: null, cell: selected.nutpie, ref: true }] : []),
+    ].map(({ label: name, sha, cell, hero, ref }) => {
+      const seeds = (cell?.seed_bias_ess ?? []).map((v, idx) => {
+        const st = cell?.seed_status?.[idx];
+        if (st && st !== "ok") return st;
+        return v != null ? fmt(v, "bias_ess") : "–";
+      }).join(", ") || "–";
+      return `<tr class="${hero ? "hero-row" : ref ? "ref-row" : ""}">
+        <th scope="row">${esc(name)}${sha ? ` <code>${esc(sha)}</code>` : ""}</th>
+        <td>${cell ? esc(cell.status) : "–"}</td>
+        <td>${cell ? `${cell.ok_seeds}/${cell.n_seeds}` : "–"}</td>
+        <td>${cell?.bias_ess != null ? fmt(cell.bias_ess, "bias_ess") : "–"}</td>
+        <td>${cell?.debiased_bias_ess != null ? fmt(cell.debiased_bias_ess, "debiased_bias_ess") : "–"}</td>
+        <td>${cell?.wall_s != null ? fmt(cell.wall_s, "wall_s") : "–"}</td>
+        <td>${cell?.evals != null ? fmt(cell.evals, "evals") : "–"}</td>
+        <td>${cell?.max_rhat != null ? fmt(cell.max_rhat, "max_split_rhat") : "–"}</td>
+        <td>${cell?.divs != null ? fmt(cell.divs, "divs") : "–"}</td>
+        <td class="left">${esc(cell?.kernel ?? "–")}</td>
+        <td class="left seeds-col">${esc(seeds)}</td>
+      </tr>`;
+    }).join("");
+    detailHtml = `<section id="inspect" aria-live="polite">
+      <div class="heading"><h2>${esc(label(selected))}${selected.dim ? ` <i>(${selected.dim}D)</i>` : ""}
+        <span class="meta">${esc(selected.lane)} · ${esc(group(selected))}</span></h2>
+        <span class="caption">${cv.n_seeds ?? 8} paired blocks · ${cv.n_draws ?? 1000} draws</span></div>
+      <div class="scroll"><table class="detail"><thead><tr>
+        <th class="left">Version</th><th>Status</th><th>OK seeds</th><th>Bias-ESS ↑</th><th>Debiased ↑</th>
+        <th>Wall s ↓</th><th>Evals ↓</th><th>Max R̂ ↓</th><th>Divs ↓</th><th class="left">Route</th><th class="left">Block Bias-ESS</th>
+      </tr></thead><tbody>${detailRows}</tbody></table></div></section>`;
+  }
+
+  return `<section class="versions-summary">
+    <div class="heading"><h2>Cascade version progression</h2>
+      <span class="caption">Same ${cv.n_seeds ?? 8}-block PC evaluation suite (${allRows.length} target-lane pairs, paired block-by-block with nutpie)</span></div>
+    <div class="scroll"><table class="detail"><thead><tr>
+      <th class="left">Version</th><th>Completion</th><th>Diag health</th><th>Median Bias-ESS ↑</th>
+      <th>÷ nutpie ↑</th><th class="left">By lane</th><th>Applied &amp; BNN</th><th>Median wall ↓</th><th>Median evals ↓</th>
+    </tr></thead><tbody>${summaryRows}</tbody></table></div>
+  </section>
+  ${toolbarHtml}
+  ${stripHtml}
+  <section class="matrix-section">
+    <div class="heading"><h2>Per-target comparison</h2>
+      <span class="caption">† silent failure (Bias-ESS ≤ 2) · ‡ abstained · ⏱ timeout · ! crash</span></div>
+    <div class="scroll"><table class="matrix"><thead><tr>
+      <th class="left">Target</th>${headCols}<th class="ref-col">nutpie</th>
+    </tr></thead><tbody>${bodyRows}</tbody></table></div>
+  </section>
+  ${detailHtml}`;
+}
+
 function selectSuite(suite, lane) {
   const choices = lanesFor(suite);
   s = {
@@ -1083,6 +1277,15 @@ function render() {
   const nav = current.data.source_format === "apin_sota_bakeoff" ? navigation() : "";
   if (s.page === "overview") {
     $("main").innerHTML = nav + overview();
+    return;
+  }
+  if (s.page === "versions") {
+    $("main").innerHTML = nav + versionsPage();
+    const cv = current.data.cascade_versions;
+    if (s.summary && cv?.versions?.length) {
+      const k = Object.hasOwn(versionMetrics, s.verMetric) ? s.verMetric : "bias_ess";
+      charts.versionStrip($("versions-svg"), filterVersionRows(cv.targets ?? []), cv.versions, k, cv.latest);
+    }
     return;
   }
   let rs = rows.filter((r) => r.suite === s.suite && r.lane === s.lane);
@@ -1108,6 +1311,12 @@ function render() {
   else if (s.suite !== 2 && s.summary) charts.strip($("spine-svg"), rs, engines(rs), s.metric);
 }
 $("main").onchange = (ev) => {
+  if (ev.target.id === "ver-metric") {
+    s.verMetric = ev.target.value;
+    render();
+    $("ver-metric")?.focus({ preventScroll: true });
+    return;
+  }
   if (ev.target.id !== "metric") return;
   s.metric = ev.target.value;
   s.sort = null;
@@ -1128,7 +1337,16 @@ $("main").onclick = (ev) => {
   if (page) {
     if (s.page === page) return;
     if (page === "overview") s = state();
+    else if (page === "versions") s = { ...state(), page: "versions" };
     else selectSuite(Math.min(...rows.filter((r) => pillar(r.suite) === page).map((r) => r.suite)));
+  } else if (d.verscope) {
+    if (d.verscope === s.verScope) return;
+    s.verScope = d.verscope;
+    s.verTarget = null;
+    s.verId = null;
+  } else if (d.vertarget || d.verid || d.ver) {
+    if (d.vertarget) s.verTarget = d.vertarget;
+    s.verId = d.verid ?? d.ver ?? null;
   } else if ("group" in d) {
     const g = EvalResults.reportGroups(rows)[Number(d.group)];
     selectSuite(g.suite, g.lane);
@@ -1212,6 +1430,11 @@ narrowGPU.onchange = () => {
   if (rows.length && s.suite === 2) render();
 };
 new ResizeObserver(() => {
+  if (s.page === "versions") {
+    const svg = $("versions-svg");
+    if (svg && svg.clientWidth && svg.clientWidth !== Number(svg.dataset.width)) resizeViewer();
+    return;
+  }
   if (rows.length && s.suite !== 2) {
     const svg = $("spine-svg") || $("bnn-svg");
     if (svg && svg.clientWidth && svg.clientWidth !== Number(svg.dataset.width)) resizeViewer();
@@ -1312,7 +1535,7 @@ $("download").onclick = async () => {
   const { file, data, rev, text } = current;
   $("error").hidden = true;
   try {
-    let source = !file && (data.prism_sbi || data.pfn_ppd) ? EvalResults.serializeBundle(data) : text;
+    let source = !file && (data.prism_sbi || data.pfn_ppd || data.cascade_versions) ? EvalResults.serializeBundle(data) : text;
     if (!file && data.atlas?.cell_files) {
       const parts = await Promise.all(data.atlas.cell_files.map((path) => fetchText("releases/" + path)));
       source = EvalResults.restoreArchive(text, parts);

@@ -1865,3 +1865,15 @@ select { text-overflow: ellipsis; }
   .report-head, .report-row { grid-template-columns: 1.2fr 1fr .9fr .8fr .6fr; }
   .report-head { font-size: 12px; }
 }
+.versions-summary { margin: 14px 0 8px; }
+.versions-summary tr.hero-row,
+#inspect tr.hero-row { background: var(--sel); }
+.versions-summary tr.hero-row th,
+#inspect tr.hero-row th { color: var(--green); }
+#inspect tr.ref-row { border-top: 1px solid var(--rule); color: var(--sub); }
+.matrix th.ref-col,
+.matrix td.ref-col { border-left: 1px solid var(--rule); color: var(--sub); }
+.matrix th.hero,
+.matrix td.hero { background: var(--sel); }
+#inspect td.seeds-col { font-size: 13px; color: var(--sub); white-space: nowrap; }
+#versions-svg { display: block; width: 100%; }

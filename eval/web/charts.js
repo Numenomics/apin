@@ -1,7 +1,7 @@
 "use strict";
 
 function EvalCharts({ esc, label, fmt }) {
-  const { engineName, measure, standing, outcome } = EvalResults;
+  const { engineName, measure, standing, outcome, versionMeasure, versionStanding } = EvalResults;
   const ink = "var(--ink)",
     green = "var(--green)",
     sub = "var(--sub)";
@@ -225,10 +225,107 @@ function EvalCharts({ esc, label, fmt }) {
       <b>0</b><span>+${fmt(extent)}</span></span><span>Difference</span><span class="ci">95% t interval</span>
       <span>Blocks</span></div>${body}</section>`;
   }
-  function isLogScale(key) {
-    return ["energy_score", "infer_ms", "bias_ess", "debiased_bias_ess", "bias_ess_per_s",
-      "bias_ess_per_1k_evals", "wall_s"].includes(key);
+  function versionStrip(svg, rows, versions, key, latestId) {
+    if (!svg) return;
+    const ids = versions.map((v) => v.id);
+    const ranked = versionStanding(rows, ids, key);
+    const logScale = isLogScale(key);
+    const step = 22,
+      height = step * ids.length + 24,
+      w = size(svg, height);
+    const left = 112,
+      right = w - 186,
+      top = 18;
+    const nutVals = rows
+      .map((r) => versionMeasure(r.nutpie, key))
+      .filter((v) => v != null && (!logScale || v > 0))
+      .sort((a, b) => a - b);
+    const nutMed = nutVals.length
+      ? nutVals.length % 2
+        ? nutVals[nutVals.length >> 1]
+        : (nutVals[(nutVals.length >> 1) - 1] + nutVals[nutVals.length >> 1]) / 2
+      : null;
+    const rawVals = [
+      ...ranked.flatMap((a) => a.cells.map((c) => versionMeasure(c, key))),
+      ...(nutMed != null ? [nutMed] : []),
+    ].filter((v) => Number.isFinite(v) && (!logScale || v > 0));
+    let x, ticks;
+    if (logScale) {
+      const start = Math.floor(Math.log10(Math.min(0.1, ...(rawVals.length ? rawVals : [0.1]))));
+      const end = Math.ceil(Math.log10(Math.max(10, ...(rawVals.length ? rawVals : [10]))));
+      x = (v) => left + ((Math.log10(v) - start) / (end - start || 1)) * (right - left);
+      ticks = [];
+      for (let d = start; d <= end; d++) {
+        const val = 10 ** d;
+        ticks.push({ v: val, label: d >= 4 ? `1e${d}` : String(val), major: true, d, end });
+      }
+    } else {
+      const minV = rawVals.length ? Math.min(...rawVals) : 0;
+      const maxV = rawVals.length ? Math.max(...rawVals) : 1;
+      const lo = minV - Math.max(0.05, (maxV - minV) * 0.06);
+      const hi = maxV + Math.max(0.05, (maxV - minV) * 0.06);
+      x = (v) => left + ((v - lo) / (hi - lo || 1)) * (right - left);
+      ticks = Array.from({ length: 5 }, (_, i) => {
+        const v = lo + ((hi - lo) * i) / 4;
+        return { v, label: fmt(v, key), major: true };
+      });
+    }
+    const cols = [w - 92, w - 8];
+    const numbers = (y, entries, color) => entries.map((v, i) => text(cols[i], y, v, "end", color)).join("");
+    let out = text(4, 13, "Version") + numbers(13, ["Median", "OK"]);
+    for (const t of ticks) {
+      const px = x(t.v);
+      out += line(px, top, px, height, "var(--rule)") + text(px, 13, t.label, "middle");
+      if (logScale && t.d < t.end) {
+        for (let j = 2; j < 10; j++) {
+          const mx = x(j * 10 ** t.d);
+          out += line(mx, top, mx, height, "var(--fine)", 0.65);
+        }
+      }
+    }
+    if (nutMed != null) {
+      const nx = Math.max(left, Math.min(right, x(nutMed)));
+      out += `<line x1="${nx}" y1="${top}" x2="${nx}" y2="${height}" stroke="var(--num-blue)" stroke-width="1.25" stroke-dasharray="3 3"/>`;
+    }
+    const edge = (v) =>
+      v == null || !Number.isFinite(v) || (logScale && v <= 0)
+        ? left - 12
+        : Math.max(left - 12, Math.min(right + 12, x(v)));
+    ranked.forEach((a, i) => {
+      const y = top + (i + 0.5) * step;
+      const isLatest = a.id === latestId;
+      const color = isLatest ? green : ink;
+      const q = (v) => fmt(v, key);
+      out += `<g class="plot-row" role="button" tabindex="0" data-ver="${esc(a.id)}" aria-label="Select Cascade ${esc(a.id)}">
+        <title>Cascade ${esc(a.id)} · ${a.median == null ? "No measured targets" : "Median " + q(a.median) + " (IQR " + q(a.q1) + " to " + q(a.q3) + ")"}</title>
+        <rect x="0" y="${y - 11}" width="${w}" height="22" fill="${isLatest ? "var(--sel)" : "transparent"}"/>`;
+      out +=
+        text(4, y + 4, a.id, "start", color) +
+        numbers(y + 4, [a.median == null ? "–" : q(a.median), `${a.ok}/${rows.length}`], color) +
+        line(left, y, right, y);
+      if (a.q1 != null && a.q3 != null) {
+        const lo = edge(a.q1),
+          hi = edge(a.q3);
+        if (hi >= left && lo <= right)
+          out += line(Math.max(left, lo), y, Math.min(right, hi), y, "var(--line)", 3);
+        out += line(lo, y - 3, lo, y + 3, sub) + line(hi, y - 3, hi, y + 3, sub);
+      }
+      a.cells.forEach((c, j) => {
+        const val = versionMeasure(c, key);
+        if (val == null) return;
+        const px = edge(val);
+        out += `<g><title>${esc(label(rows[j]) + " (" + rows[j].lane + ") · " + q(val))}</title>${line(px, y - 4.5, px, y + 4.5, color, 1.35)}</g>`;
+      });
+      if (a.median != null) out += mark(edge(a.median), y, 5, color);
+      out += "</g>";
+    });
+    svg.innerHTML = out;
   }
 
-  return { strip, scatter, forest, riskForest, isLogScale };
+  function isLogScale(key) {
+    return ["energy_score", "infer_ms", "bias_ess", "debiased_bias_ess", "bias_ess_per_s",
+      "bias_ess_per_1k_evals", "wall_s", "evals"].includes(key);
+  }
+
+  return { strip, versionStrip, scatter, forest, riskForest, isLogScale };
 }

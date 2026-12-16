@@ -36,7 +36,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from harness.models import PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
-REV = "v052_sota"
+REV = "v0.5.2"
 DATE = "2026-12-15"
 LABEL = "Numenomics v0.5.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
@@ -45,15 +45,18 @@ SCHEMA = 3
 MAX_BYTES = 1_200_000  # eight paired blocks with per-seed diagnostic evidence
 MAX_SBI_BYTES = 180_000
 MAX_PFN_BYTES = 150_000
+MAX_CASCADE_VERSIONS_BYTES = 350_000
 
 EVAL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_APIN_DIR = EVAL_ROOT.parent / "flywheel" / "baselines"
 RELEASES_MANIFEST = EVAL_ROOT / "web" / "data" / "releases.json"
 DEFAULT_OUT = EVAL_ROOT / "web" / "data" / "releases" / f"{REV}.json"
-PRISM_SBI_OUT_NAME = "v052_prism_sbi.json"
+PRISM_SBI_OUT_NAME = f"{REV}_prism_sbi.json"
 DEFAULT_SBI_OUT = EVAL_ROOT / "web" / "data" / "releases" / PRISM_SBI_OUT_NAME
-PFN_PPD_OUT_NAME = "v052_pfn_ppd.json"
+PFN_PPD_OUT_NAME = f"{REV}_pfn_ppd.json"
 DEFAULT_PFN_OUT = EVAL_ROOT / "web" / "data" / "releases" / PFN_PPD_OUT_NAME
+CASCADE_VERSIONS_OUT_NAME = f"{REV}_cascade_versions.json"
+DEFAULT_VERSIONS_OUT = EVAL_ROOT / "web" / "data" / "releases" / CASCADE_VERSIONS_OUT_NAME
 
 RUN_SCHEMA = "apin.run.v1"
 GPU_SCHEMA = "v3.2-colab-gpu-t4"
@@ -61,6 +64,7 @@ PRISM_SBI_SCHEMA = "prism.lighthouse.v1"
 PRISM_SBI_FILE = "prism_lighthouse_sbi_results.json"
 PFN_PPD_SCHEMA = "pfn_ppd.sota.v1"
 PFN_PPD_FILE = "pfn_ppd_sota_results.json"
+CASCADE_VERSIONS_FILE = "cascade_versions.json"
 CELLS_COLUMNS = ("cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined")
 SEEDS = 2  # replicates per (case, method) in every bake-off document
 
@@ -1314,6 +1318,7 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
         "friends": friends,
         **({"prism_sbi_file": PRISM_SBI_OUT_NAME} if has_prism_sbi else {}),
         **({"pfn_ppd_file": PFN_PPD_OUT_NAME} if has_pfn_ppd else {}),
+        **({"cascade_versions_file": CASCADE_VERSIONS_OUT_NAME} if (apin_dir / CASCADE_VERSIONS_FILE).is_file() else {}),
         "paper_evals": {
             "present": present,
             "rel_summary": rel_summary,
@@ -1343,6 +1348,221 @@ def build_pfn_ppd(apin_dir: pathlib.Path) -> dict[str, Any] | None:
     return pfn_ppd_block(_read(pfn_path), PFN_PPD_FILE)
 
 
+def _method_cell_from_release(m: dict[str, Any] | None, *, n_seeds: int) -> dict[str, Any] | None:
+    if not isinstance(m, dict):
+        return None
+    apin = m.get("apin") or {}
+    seeds = m.get("seeds") or {}
+    statuses = list(seeds.get("status") or [])
+    ok_seeds = sum(1 for st in statuses if st == "ok")
+    total_seeds = len(statuses) or n_seeds
+    rhats = [float(v) for v in (seeds.get("max_rhat") or []) if isinstance(v, (int, float)) and math.isfinite(float(v))]
+    divs_list = [float(v) for v in (seeds.get("divs") or []) if isinstance(v, (int, float)) and math.isfinite(float(v))]
+    seed_clean = seeds.get("diag_clean")
+    if isinstance(seed_clean, list) and seed_clean:
+        diag_clean = sum(1 for x in seed_clean if x is True)
+    else:
+        raw_rhats = list(seeds.get("max_rhat") or [])
+        raw_divs = list(seeds.get("divs") or [])
+        diag_clean = 0
+        for i, st in enumerate(statuses):
+            if st != "ok":
+                continue
+            rh = raw_rhats[i] if i < len(raw_rhats) else None
+            dv = raw_divs[i] if i < len(raw_divs) else None
+            if (rh is None or rh <= 1.05) and (dv is None or dv == 0):
+                diag_clean += 1
+    bess = apin.get("bias_ess") if apin.get("bias_ess") is not None else m.get("min_ess")
+    dbess = apin.get("debiased_bias_ess")
+    wall = m.get("time_s") if isinstance(m.get("time_s"), (int, float)) else apin.get("wall_s")
+    evals = m.get("evals") if isinstance(m.get("evals"), (int, float)) else apin.get("evals")
+    bess_per_s = r6(bess / wall) if (isinstance(bess, (int, float)) and isinstance(wall, (int, float)) and wall > 0) else None
+    bess_per_1k = r6(bess * 1000.0 / evals) if (isinstance(bess, (int, float)) and isinstance(evals, (int, float)) and evals > 0) else None
+    rel = apin.get("reliability")
+    if ok_seeds == 0:
+        status = next((st for st in statuses if st != "ok"), "crash")
+    elif rel == "silent_fail" or (isinstance(bess, (int, float)) and bess <= 2.0):
+        status = "silent_fail"
+    else:
+        status = "ok"
+    max_rhat = m.get("max_rhat") if isinstance(m.get("max_rhat"), (int, float)) else (statistics.median(rhats) if rhats else None)
+    divs = m.get("divs") if isinstance(m.get("divs"), (int, float)) else (statistics.median(divs_list) if divs_list else None)
+    return {
+        "status": status,
+        "reliability": rel,
+        "ok_seeds": ok_seeds,
+        "n_seeds": total_seeds,
+        "diag_clean": diag_clean,
+        "bias_ess": r6(bess) if isinstance(bess, (int, float)) else None,
+        "debiased_bias_ess": r6(dbess) if isinstance(dbess, (int, float)) else None,
+        "bias_ess_per_s": bess_per_s,
+        "bias_ess_per_1k_evals": bess_per_1k,
+        "wall_s": r6(wall) if isinstance(wall, (int, float)) else None,
+        "evals": int(round(evals)) if isinstance(evals, (int, float)) and evals > 0 else None,
+        "max_rhat": r6(max_rhat) if isinstance(max_rhat, (int, float)) else None,
+        "divs": int(round(divs)) if isinstance(divs, (int, float)) else None,
+        "kernel": apin.get("routing_kernel"),
+        "seed_bias_ess": [r6(v) if isinstance(v, (int, float)) else None for v in (seeds.get("bias_ess") or [])],
+        "seed_status": statuses,
+    }
+
+
+def _summarize_version(version_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    complete_ok = 0
+    complete_total = 0
+    diag_clean_ok = 0
+    diag_clean_total = 0
+    bess_vals: list[float] = []
+    wall_vals: list[float] = []
+    eval_vals: list[float] = []
+    ratios_all: list[float] = []
+    ratios_cpu1: list[float] = []
+    ratios_cpu4: list[float] = []
+    applied_reliable = 0
+    applied_total = 0
+
+    for r in rows:
+        cell = r["versions"].get(version_id)
+        if not cell:
+            continue
+        complete_ok += int(cell.get("ok_seeds") or 0)
+        complete_total += int(cell.get("n_seeds") or 0)
+        diag_clean_ok += int(cell.get("diag_clean") or 0)
+        diag_clean_total += int(cell.get("n_seeds") or 0)
+        bess = cell.get("bias_ess")
+        has_bess = int(cell.get("ok_seeds") or 0) > 0 and isinstance(bess, (int, float)) and bess > 0
+        if has_bess:
+            bess_vals.append(float(bess))
+        if isinstance(cell.get("wall_s"), (int, float)) and cell["wall_s"] > 0:
+            wall_vals.append(float(cell["wall_s"]))
+        if isinstance(cell.get("evals"), (int, float)) and cell["evals"] > 0:
+            eval_vals.append(float(cell["evals"]))
+        if r["suite"] == 1:
+            applied_total += 1
+            if cell.get("status") == "ok" and cell.get("ok_seeds") == cell.get("n_seeds") and cell.get("reliability") not in ("silent_fail", "abstain", "timeout", "crash"):
+                applied_reliable += 1
+        elif r["suite"] == 0:
+            nut = r.get("nutpie") or {}
+            nb = nut.get("bias_ess")
+            if isinstance(nb, (int, float)) and nb > 0:
+                ratio = (float(bess) / float(nb)) if has_bess else 0.0
+                ratios_all.append(ratio)
+                if r["lane"] == "cpu-1":
+                    ratios_cpu1.append(ratio)
+                else:
+                    ratios_cpu4.append(ratio)
+
+    return {
+        "complete_ok": complete_ok,
+        "complete_total": complete_total,
+        "diag_clean_ok": diag_clean_ok,
+        "diag_clean_total": diag_clean_total,
+        "median_bias_ess": r6(statistics.median(bess_vals)) if bess_vals else None,
+        "rel_nutpie": r6(statistics.median(ratios_all)) if ratios_all else None,
+        "rel_nutpie_wins": sum(1 for v in ratios_all if v >= 1.0),
+        "rel_nutpie_total": len(ratios_all),
+        "cpu1_rel_nutpie": r6(statistics.median(ratios_cpu1)) if ratios_cpu1 else None,
+        "cpu4_rel_nutpie": r6(statistics.median(ratios_cpu4)) if ratios_cpu4 else None,
+        "applied_reliable": applied_reliable,
+        "applied_total": applied_total,
+        "median_wall_s": r6(statistics.median(wall_vals)) if wall_vals else None,
+        "median_evals": int(round(statistics.median(eval_vals))) if eval_vals else None,
+    }
+
+
+def build_cascade_versions(apin_dir: pathlib.Path, release_payload: dict[str, Any]) -> dict[str, Any] | None:
+    hist_path = pathlib.Path(apin_dir) / CASCADE_VERSIONS_FILE
+    if not hist_path.is_file():
+        return None
+    hist = _read(hist_path)
+    n_seeds = int(release_payload.get("paper_evals", {}).get("n_seeds") or 8)
+    n_draws = int(release_payload.get("provenance", {}).get("iid_sizes", {}).get("Precision") or 1000)
+    latest_sha = str((release_payload.get("provenance", {}).get("engine") or {}).get("numenomics_git_sha") or "")[:7]
+
+    # Index historical cells by (lane, split, target).
+    hist_cells: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for entry in hist.get("targets", []):
+        hist_cells[(entry["lane"], entry["split"], entry["target"])] = entry.get("versions") or {}
+
+    rows: list[dict[str, Any]] = []
+    # 1. Diagnostic spine + posteriordb (cpu-1 and cpu-4)
+    for t in release_payload.get("paper_evals", {}).get("targets", []):
+        suite_str = str(t.get("suite") or "")
+        if not suite_str.startswith("cpu-"):
+            continue
+        lane, split = suite_str.split("/", 1)
+        target = t["target"]
+        methods = t.get("methods") or {}
+        versions_map = dict(hist_cells.get((lane, split, target), {}))
+        latest_cell = _method_cell_from_release(methods.get(CPU_HERO), n_seeds=n_seeds)
+        if latest_cell is not None:
+            versions_map[REV] = latest_cell
+        rows.append({
+            "suite": 0,
+            "lane": lane,
+            "split": split,
+            "target": target,
+            "dim": t.get("dim"),
+            "nutpie": _method_cell_from_release(methods.get(CPU_COMPARATOR), n_seeds=n_seeds),
+            "versions": versions_map,
+        })
+
+    # 2. Applied & BNN (friends: classical + bnn_posterior flat rows)
+    friends = release_payload.get("friends") or {}
+    f_src = next((s for s in (release_payload.get("provenance") or {}).get("sources", []) if s.get("file") == FRIENDS[1]), None)
+    f_lane = str(f_src["suite"]).split("/", 1)[0] if (f_src and "/" in str(f_src.get("suite", ""))) else "cpu-4"
+    friends_by_model: dict[str, dict[str, Any]] = {}
+    for section_key in ("classical", "bnn_posterior"):
+        for rec in friends.get(section_key) or []:
+            friends_by_model.setdefault(rec["model"], {})[rec["method"]] = rec
+    friends_dims = {
+        "friends_few_group_j4": 6,
+        "friends_ordinal_j5_k4": 17,
+        "friends_hmetad_sdt": 22,
+        "friends_gp_lengthscale_funnel": 27,
+        "friends_bnn_xor_moons": 28,
+        "friends_breast_cancer_bnn": 259,
+        "friends_digits_bnn": 612,
+    }
+    ordered_friends = list(friends.get("classical_models") or CLASSICAL_FRIENDS) + list(friends.get("nn_datasets") or BNN_FRIENDS)
+    for target in ordered_friends:
+        split = "bnn" if target in BNN_FRIENDS else "classical"
+        methods = friends_by_model.get(target) or {}
+        versions_map = dict(hist_cells.get((f_lane, "applied", target), {}))
+        latest_cell = _method_cell_from_release(methods.get(CPU_HERO), n_seeds=n_seeds)
+        if latest_cell is not None:
+            versions_map[REV] = latest_cell
+        rows.append({
+            "suite": 1,
+            "lane": f_lane,
+            "split": split,
+            "target": target,
+            "dim": friends_dims.get(target),
+            "nutpie": _method_cell_from_release(methods.get(CPU_COMPARATOR), n_seeds=n_seeds),
+            "versions": versions_map,
+        })
+
+    versions_meta = list(hist.get("versions", []))
+    versions_meta.append({
+        "id": REV,
+        "label": REV,
+        "git_sha": latest_sha,
+        "budget_note": "Uncapped defaults (max_evals = 0)",
+    })
+    for vm in versions_meta:
+        vm["summary"] = _summarize_version(vm["id"], rows)
+
+    return {
+        "schema": 1,
+        "latest": REV,
+        "comparator": CPU_COMPARATOR,
+        "n_seeds": n_seeds,
+        "n_draws": n_draws,
+        "versions": versions_meta,
+        "targets": rows,
+    }
+
+
 def serialize(payload: dict[str, Any], max_bytes: int = MAX_BYTES, label: str = f"{REV}.json") -> bytes:
     """Canonical bytes of a release: compact, UTF-8, no NaN or Infinity, under budget."""
     text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
@@ -1353,15 +1573,17 @@ def serialize(payload: dict[str, Any], max_bytes: int = MAX_BYTES, label: str = 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=f"Export the apin SOTA bake-off as release {REV}.")
+    parser = argparse.ArgumentParser(description=f"Export the apin evaluation suite as release {REV}.")
     parser.add_argument("--apin-dir", type=pathlib.Path, default=DEFAULT_APIN_DIR,
-                        help=f"directory holding the sota_bakeoff_*.json documents (default: {DEFAULT_APIN_DIR})")
+                        help=f"directory holding the evaluation documents (default: {DEFAULT_APIN_DIR})")
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT,
                         help=f"release file to write (default: {DEFAULT_OUT})")
     parser.add_argument("--sbi-out", type=pathlib.Path, default=None,
                         help=f"companion Prism SBI file (default: <out.parent>/{PRISM_SBI_OUT_NAME})")
     parser.add_argument("--pfn-out", type=pathlib.Path, default=None,
                         help=f"companion PFN PPD file (default: <out.parent>/{PFN_PPD_OUT_NAME})")
+    parser.add_argument("--versions-out", type=pathlib.Path, default=None,
+                        help=f"companion Cascade versions file (default: <out.parent>/{CASCADE_VERSIONS_OUT_NAME})")
     parser.add_argument("--update-manifest", action="store_true",
                         help="update eval/web/data/releases.json with this release as default_rev")
     parser.add_argument("--require-complete", action="store_true", help="reject runtime failures and missing seeds")
@@ -1372,6 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--apin-dir {args.apin_dir} is not a directory")
     sbi_out = args.sbi_out or (args.out.parent / PRISM_SBI_OUT_NAME)
     pfn_out = args.pfn_out or (args.out.parent / PFN_PPD_OUT_NAME)
+    versions_out = args.versions_out or (args.out.parent / CASCADE_VERSIONS_OUT_NAME)
     try:
         release_payload = build_release(args.apin_dir, require_complete=args.require_complete)
         data = serialize(release_payload)
@@ -1385,6 +1608,12 @@ def main(argv: list[str] | None = None) -> int:
         pfn_data = (
             serialize(pfn_payload, max_bytes=MAX_PFN_BYTES, label=PFN_PPD_OUT_NAME)
             if pfn_payload is not None
+            else None
+        )
+        versions_payload = build_cascade_versions(args.apin_dir, release_payload)
+        versions_data = (
+            serialize(versions_payload, max_bytes=MAX_CASCADE_VERSIONS_BYTES, label=CASCADE_VERSIONS_OUT_NAME)
+            if versions_payload is not None
             else None
         )
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
@@ -1408,6 +1637,10 @@ def main(argv: list[str] | None = None) -> int:
             if not pfn_out.is_file() or pfn_out.read_bytes() != pfn_data:
                 print(f"{REV}: {pfn_out} does not match the companion PFN export", file=sys.stderr)
                 return 1
+        if versions_data is not None:
+            if not versions_out.is_file() or versions_out.read_bytes() != versions_data:
+                print(f"{REV}: {versions_out} does not match the companion Cascade versions export", file=sys.stderr)
+                return 1
         print(f"OK {args.out} matches the export ({size})")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -1418,9 +1651,13 @@ def main(argv: list[str] | None = None) -> int:
     if pfn_data is not None:
         pfn_out.parent.mkdir(parents=True, exist_ok=True)
         pfn_out.write_bytes(pfn_data)
+    if versions_data is not None:
+        versions_out.parent.mkdir(parents=True, exist_ok=True)
+        versions_out.write_bytes(versions_data)
     if args.update_manifest and RELEASES_MANIFEST.is_file():
         manifest = _read(RELEASES_MANIFEST)
         manifest["default_rev"] = release_payload["rev"]
+        manifest.pop("baseline_rev", None)
         entry = {
             "rev": release_payload["rev"],
             "label": release_payload["label"],
@@ -1429,7 +1666,11 @@ def main(argv: list[str] | None = None) -> int:
             "hardware_badge": release_payload["hardware_badge"],
             "summary": release_payload["summary"],
         }
-        existing = [r for r in manifest.get("releases", []) if r.get("rev") != release_payload["rev"]]
+        releases_dir = args.out.parent
+        existing = [
+            r for r in manifest.get("releases", [])
+            if r.get("rev") != release_payload["rev"] and (releases_dir / f"{r.get('rev')}.json").is_file()
+        ]
         for r in existing:
             r["archived"] = True
         manifest["releases"] = [entry, *existing]
