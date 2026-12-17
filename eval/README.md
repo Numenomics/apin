@@ -4,11 +4,11 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 
 ## Releases
 
-**Numenomics v0.5.2 (`v0.5.2.json`)** reads measured 8-block evaluation studies from `flywheel/baselines/`:
+**Numenomics v0.5.3 (`v0.5.3.json`)** reads measured 8-block evaluation studies from `flywheel/baselines/`:
 - **Cascade**: `cpu-1` (20 targets), `cpu-4` (27 targets including 7 applied & BNN models and 8 `posteriordb` models), and GPU workloads (`gpu-T4` lane on RTX 5090).
-- **Cascade versions (`v0.5.2_cascade_versions.json`)**: Paired 8-block comparison of Cascade `v0.2.0`, `v0.3.0`, `v0.5.0`, `v0.5.1`, `v0.5.2-pre`, and `v0.5.2` against `nutpie`.
-- **Prism (`v0.5.2_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
-- **Epistemic PFN (`v0.5.2_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
+- **Cascade versions (`v0.5.3_cascade_versions.json`)**: Paired 8-block comparison of Cascade `v0.2.0`, `v0.3.0`, `v0.5.0`, `v0.5.1`, `v0.5.2-pre`, `v0.5.2`, and `v0.5.3` against `nutpie`.
+- **Prism (`v0.5.3_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
+- **Epistemic PFN (`v0.5.3_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
 
 Use `--require-complete` on the release exporter to require all four `posteriordb` studies and check seed coverage before publication.
 
