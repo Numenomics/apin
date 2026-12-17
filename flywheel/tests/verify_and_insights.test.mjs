@@ -8,6 +8,46 @@ import { FRONTIER_BOARDS } from "../src/config.ts";
 import { ADMIN, ADMIN_KEY, bearer, makeEnv, mintKey, reqJson, sampleSubmission } from "./helpers.mjs";
 
 describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover fidelity, notes/claims/search & MCP", () => {
+  it("lets the same verifier regrade a submission after an admin unverify requeues it", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    await reqJson(env, "POST", "/api/submissions", sampleSubmission({ id: "sub:regrade:1" }), bearer(aliceTok));
+
+    const grade = async (score) => {
+      const lease = await reqJson(env, "POST", "/api/verify/claim", { submission_id: "sub:regrade:1" }, ADMIN);
+      assert.equal(lease.status, 200, JSON.stringify(lease.json));
+      return reqJson(
+        env,
+        "POST",
+        "/api/verify/sub:regrade:1/result",
+        {
+          lease_token: lease.json.lease.lease_token,
+          passed: true,
+          source_sha256: lease.json.lease.source_sha256,
+          s_standard: 0.25,
+          primary_score: score,
+          eval_digest: "v3-suite-open",
+        },
+        ADMIN
+      );
+    };
+
+    const first = await grade(-1.5);
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    assert.equal(first.json.submission.state, "verified");
+
+    // Withdrawing the verdict requeues the submission and withdraws its ledger row with it...
+    const unverified = await reqJson(env, "POST", "/api/admin/submissions/sub:regrade:1/verify", { verified: false }, ADMIN);
+    assert.equal(unverified.status, 200, JSON.stringify(unverified.json));
+    assert.equal(unverified.json.submission.state, "claimed");
+
+    // ...so the same verifier can post a fresh verdict instead of 409 duplicate_attempt.
+    const second = await grade(0.9);
+    assert.equal(second.status, 200, JSON.stringify(second.json));
+    assert.equal(second.json.submission.state, "verified");
+    assert.equal(second.json.submission.primary_score, 0.9);
+  });
+
   it("enforces independent leases, prevents self-verification, locks verified runs against overwrite, and records disputed failures", async () => {
     const { env } = makeEnv({ apiKey: ADMIN_KEY });
     const aliceTok = await mintKey(env, "alice", "contributor");
