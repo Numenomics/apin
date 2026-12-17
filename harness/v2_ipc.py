@@ -90,10 +90,12 @@ def is_oracle_op(tag: int) -> bool:
 
 
 def tag_limit(tag: int) -> int:
+    # Mirrors `crates/apin-broker/src/protocol.rs::tag_limit`: batch frames carry rows x dim doubles
+    # and share the data-frame cap, so high-dimensional targets can batch.
     if tag in (TAG_RESP_APPROX_BIN, TAG_RESP_APPROX_V2_BIN):
         return MAX_FRAME_BYTES
-    if tag == TAG_VAL_GRAD_BATCH:
-        return 2 * MAX_CONTROL_FRAME_BYTES
+    if tag in (TAG_OP_DENSITY_BATCH, TAG_OP_GRAD_BATCH, TAG_VAL_DENSITY_BATCH, TAG_VAL_GRAD_BATCH):
+        return MAX_FRAME_BYTES
     return MAX_CONTROL_FRAME_BYTES
 
 

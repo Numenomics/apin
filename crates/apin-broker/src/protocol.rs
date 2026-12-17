@@ -58,10 +58,14 @@ pub fn is_oracle_op(tag: u8) -> bool {
     )
 }
 
+/// Largest payload accepted for a frame tag. Batch frames carry `rows x dim` doubles, so a fixed
+/// 1-2 MiB cap refused ordinary batches on high-dimensional targets (612-D `friends_digits_bnn`
+/// needs 3 MB for ~600 rows). They share the 64 MiB data-frame cap; row counts stay bounded by
+/// `MAX_BATCH_ROWS`.
 pub fn tag_limit(tag: u8) -> usize {
     match tag {
         TAG_RESP_APPROX_BIN | TAG_RESP_APPROX_V2_BIN => MAX_FRAME_BYTES,
-        TAG_VAL_GRAD_BATCH => 2 * MAX_CONTROL_FRAME_BYTES,
+        TAG_OP_DENSITY_BATCH | TAG_OP_GRAD_BATCH | TAG_VAL_DENSITY_BATCH | TAG_VAL_GRAD_BATCH => MAX_FRAME_BYTES,
         _ => MAX_CONTROL_FRAME_BYTES,
     }
 }
@@ -691,4 +695,19 @@ pub fn bytes_from_f64_slice(vals: &[f64]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_frames_share_the_data_frame_cap() {
+        for tag in [TAG_OP_DENSITY_BATCH, TAG_OP_GRAD_BATCH, TAG_VAL_DENSITY_BATCH, TAG_VAL_GRAD_BATCH] {
+            assert_eq!(tag_limit(tag), MAX_FRAME_BYTES);
+        }
+        // ~600 rows of a 612-D target: the request that 1 MiB used to refuse.
+        assert!(600 * 612 * 8 <= tag_limit(TAG_OP_GRAD_BATCH));
+        assert_eq!(tag_limit(TAG_OP_GRAD), MAX_CONTROL_FRAME_BYTES);
+    }
 }

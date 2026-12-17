@@ -122,6 +122,24 @@ function verifierTierRefusal(principal: AuthPrincipal): Outcome | null {
     : null;
 }
 
+/** The verify_queue columns publicQueueFields reads (lease secrets such as lease_token_hash stay out). */
+const QUEUE_LISTING_COLUMNS = [
+  "submission_id",
+  "arena",
+  "hardware_profile",
+  "suite",
+  "status",
+  "reason",
+  "attempts",
+  "leased_by",
+  "lease_expires_at",
+  "result",
+  "result_json",
+  "verifier",
+  "created_at",
+  "updated_at",
+] as const satisfies readonly (keyof QueueRow)[];
+
 /**
  * GET /api/verify/queue
  * Lists submissions awaiting independent verification, prioritized by claimed score (best first).
@@ -168,9 +186,12 @@ export const opVerifyQueue: Op = async ({ env }, args) => {
     params.push(suite);
   }
 
-  const res = await env.DB
+  // D1 caps a result set at 100 columns, and `submissions` alone is close to that. Page the queue
+  // with only its own columns, then load the submission rows in a second query, so this route
+  // never breaks again when either table gains a column.
+  const page = await env.DB
     .prepare(
-      `SELECT q.*, s.*, q.created_at AS q_created_at, q.updated_at AS q_updated_at
+      `SELECT ${QUEUE_LISTING_COLUMNS.map((c) => `q.${c}`).join(", ")}
        FROM verify_queue q
        JOIN submissions s ON s.id = q.submission_id
        WHERE ${where.join(" AND ")}
@@ -181,12 +202,20 @@ export const opVerifyQueue: Op = async ({ env }, args) => {
        LIMIT ?`
     )
     .bind(...params, limit)
-    .all<SubmissionRow & QueueRow & { q_created_at: string; q_updated_at: string }>();
+    .all<QueueRow>();
+  const queueRows = page.results ?? [];
+  if (queueRows.length === 0) return out(200, { items: [], count: 0 });
 
-  const items = (res.results ?? []).map((r) => ({
-    ...publicQueueFields({ ...r, created_at: r.q_created_at, updated_at: r.q_updated_at }),
-    submission: deserializeSubmission(r),
-  }));
+  const subs = await env.DB
+    .prepare("SELECT * FROM submissions WHERE id IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify(queueRows.map((q) => q.submission_id)))
+    .all<SubmissionRow>();
+  const subById = new Map((subs.results ?? []).map((sub) => [sub.id, sub]));
+
+  const items = queueRows.flatMap((q) => {
+    const sub = subById.get(q.submission_id);
+    return sub ? [{ ...publicQueueFields(q), submission: deserializeSubmission(sub) }] : [];
+  });
   return out(200, { items, count: items.length });
 };
 

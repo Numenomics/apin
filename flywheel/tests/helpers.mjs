@@ -17,6 +17,19 @@ function createD1Shim() {
   return { sqlite, db: d1Over(sqlite) };
 }
 
+// Cloudflare D1 rejects any result set wider than 100 columns ("too many columns in result
+// set"); node:sqlite allows 2000. Enforce D1's limit so wide `SELECT a.*, b.*` joins fail here too.
+const D1_MAX_RESULT_COLUMNS = 100;
+
+function prepareD1(sqlite, query) {
+  const stmt = sqlite.prepare(query);
+  const width = stmt.columns().length;
+  if (width > D1_MAX_RESULT_COLUMNS) {
+    throw new Error(`D1_ERROR: too many columns in result set (${width} > ${D1_MAX_RESULT_COLUMNS}): SQLITE_ERROR`);
+  }
+  return stmt;
+}
+
 function d1Over(sqlite) {
   function makeStatement(query, boundValues = []) {
     return {
@@ -24,21 +37,21 @@ function d1Over(sqlite) {
         return makeStatement(query, values);
       },
       async first(colName) {
-        const row = sqlite.prepare(query).get(...boundValues);
+        const row = prepareD1(sqlite, query).get(...boundValues);
         if (!row) return null;
         if (colName) return row[colName] ?? null;
         return { ...row };
       },
       async all() {
-        const rows = sqlite.prepare(query).all(...boundValues).map((r) => ({ ...r }));
+        const rows = prepareD1(sqlite, query).all(...boundValues).map((r) => ({ ...r }));
         return { results: rows, success: true, meta: {} };
       },
       async run() {
-        const info = sqlite.prepare(query).run(...boundValues);
+        const info = prepareD1(sqlite, query).run(...boundValues);
         return { results: [], success: true, meta: { changes: Number(info.changes ?? 0) } };
       },
       execSync() {
-        const rows = sqlite.prepare(query).all(...boundValues).map((r) => ({ ...r }));
+        const rows = prepareD1(sqlite, query).all(...boundValues).map((r) => ({ ...r }));
         const changes = Number(sqlite.prepare("SELECT changes() AS c").get().c);
         return { results: rows, success: true, meta: { changes } };
       },

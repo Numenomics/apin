@@ -52,7 +52,8 @@ def test_frame_roundtrip_and_limits() -> None:
     big = struct.pack("<BI", ipc.TAG_OP_DENSITY, ipc.MAX_CONTROL_FRAME_BYTES + 1)
     with pytest.raises(ipc.ProtocolError, match="limit"):
         ipc.decode_frame(big)
-    assert ipc.tag_limit(ipc.TAG_VAL_GRAD_BATCH) == 2 * ipc.MAX_CONTROL_FRAME_BYTES
+    for batch_tag in (ipc.TAG_OP_DENSITY_BATCH, ipc.TAG_OP_GRAD_BATCH, ipc.TAG_VAL_DENSITY_BATCH, ipc.TAG_VAL_GRAD_BATCH):
+        assert ipc.tag_limit(batch_tag) == ipc.MAX_FRAME_BYTES
     assert ipc.tag_limit(ipc.TAG_RESP_APPROX_V2_BIN) == ipc.MAX_FRAME_BYTES
     assert ipc.is_oracle_op(ipc.TAG_OP_GRAD_BATCH) and not ipc.is_oracle_op(ipc.TAG_CMD_APPROXIMATE)
 
