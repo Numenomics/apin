@@ -413,6 +413,16 @@ impl RawBridgeStan {
         s
     }
 
+    /// A Stan exception during evaluation (a failed `check_*`, a non-positive-definite Cholesky
+    /// factor, an out-of-support `lub_constrain`, ...) means the point lies outside the posterior's
+    /// support. Stan's own samplers reject such a proposal, and so does every in-process BridgeStan
+    /// caller (the eval suite runs Cascade this way), so the broker answers log density -inf with a
+    /// zero gradient instead of a protocol error that a worker must treat as fatal.
+    fn reject(&self, err_ptr: *mut c_char) -> f64 {
+        drop(self.take_err(err_ptr));
+        f64::NEG_INFINITY
+    }
+
     fn eval_density(&self, theta: &[f64]) -> Result<f64, String> {
         if theta.len() != self.dim {
             return Err(format!("theta length {} != model dim {}", theta.len(), self.dim));
@@ -424,7 +434,7 @@ impl RawBridgeStan {
             (self.fn_log_density)(self.model, false, true, theta.as_ptr(), &mut lp, &mut err)
         };
         if rc != 0 {
-            return Err(self.take_err(err));
+            return Ok(self.reject(err));
         }
         Ok(lp)
     }
@@ -452,7 +462,8 @@ impl RawBridgeStan {
             )
         };
         if rc != 0 {
-            return Err(self.take_err(err));
+            grad_out.fill(0.0);
+            return Ok(self.reject(err));
         }
         Ok(lp)
     }
@@ -482,7 +493,8 @@ impl RawBridgeStan {
             )
         };
         if rc != 0 {
-            return Err(self.take_err(err));
+            hvp_out.fill(0.0);
+            return Ok(self.reject(err));
         }
         Ok(lp)
     }
