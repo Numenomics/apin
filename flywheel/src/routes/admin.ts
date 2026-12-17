@@ -350,6 +350,10 @@ export const opAdminVerifySubmission: Op = async (ctx, args) => {
       db
         .prepare("UPDATE verify_leases SET status = 'revoked' WHERE submission_id = ? AND status = 'active'")
         .bind(id),
+      // Unverify withdraws the verdicts, so withdraw their ledger rows too: verification_attempts is
+      // UNIQUE (submission_id, verifier, kind), and a kept row would make every regrade of the
+      // requeued submission by the same verifier fail with 409 duplicate_attempt.
+      db.prepare("DELETE FROM verification_attempts WHERE submission_id = ?").bind(id),
       db
         .prepare(
           `INSERT INTO verify_queue (submission_id, arena, hardware_profile, suite, status, reason, attempts, created_at, updated_at)
