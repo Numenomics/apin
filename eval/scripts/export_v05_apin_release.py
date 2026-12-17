@@ -36,16 +36,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from harness.models import PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
-REV = "v0.5.2"
-DATE = "2026-12-15"
-LABEL = "Numenomics v0.5.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
+REV = "v0.5.3"
+DATE = "2026-12-17"
+LABEL = "Numenomics v0.5.3 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
 MAX_BYTES = 1_200_000  # eight paired blocks with per-seed diagnostic evidence
 MAX_SBI_BYTES = 180_000
 MAX_PFN_BYTES = 150_000
-MAX_CASCADE_VERSIONS_BYTES = 350_000
+MAX_CASCADE_VERSIONS_BYTES = 450_000
 
 EVAL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_APIN_DIR = EVAL_ROOT.parent / "flywheel" / "baselines"
@@ -1168,7 +1168,7 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
             targets.append(target)
 
     host_meta: dict[str, Any] = {}
-    engine_meta: dict[str, Any] = {"version": "0.5.2"}
+    engine_meta: dict[str, Any] = {"version": "0.5.3"}
     detected_seeds: list[int] = []
     raw_aliases: dict[str, str] = dict(METHOD_ALIASES)
 

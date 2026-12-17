@@ -35,9 +35,12 @@ const {
   versionMeasure,
   versionStanding,
 } = require("../web/results.js");
-const v052 = require("../web/data/releases/v0.5.2.json");
-const v052PrismSbi = require("../web/data/releases/v0.5.2_prism_sbi.json");
-const v052PfnPpd = require("../web/data/releases/v0.5.2_pfn_ppd.json");
+const v053 = require("../web/data/releases/v0.5.3.json");
+const v053PrismSbi = require("../web/data/releases/v0.5.3_prism_sbi.json");
+const v053PfnPpd = require("../web/data/releases/v0.5.3_pfn_ppd.json");
+const v052 = v053;
+const v052PrismSbi = v053PrismSbi;
+const v052PfnPpd = v053PfnPpd;
 const manifest = require("../web/data/releases.json");
 
 test("completion counts observed runs, including partial results and timeouts", () => {
@@ -166,7 +169,7 @@ test("apin run.json adapter ingests single and multi-record payloads alongside s
   assert.throws(() => normalizeRelease({ bogus: true }), /Unsupported benchmark JSON/);
 });
 
-test("v0.5.2 completion counts every run across CPU and GPU lanes", () => {
+test("v0.5.3 completion counts every run across CPU and GPU lanes", () => {
   const { targets: bakeoff } = normalizeRelease(v052).paper_evals;
   assert.deepEqual(completion(bakeoff, "numenomics"), { totals: [320, 0, 0, 0], n: 320 });
   assert.deepEqual(completion(bakeoff, "numenomics_gpu_t4"), { totals: [24, 0, 0, 0], n: 24 });
@@ -179,10 +182,10 @@ test("v0.5.2 completion counts every run across CPU and GPU lanes", () => {
   );
 });
 
-test("v0.5.2 cells complete to schema 3 with measured diagnostics and safe sentinel handling", () => {
+test("v0.5.3 cells complete to schema 3 with measured diagnostics and safe sentinel handling", () => {
   assert.equal(v052.source_format, "apin_sota_bakeoff");
   assert.equal(v052.schema, 3);
-  assert.equal(v052.rev, "v0.5.2");
+  assert.equal(v052.rev, "v0.5.3");
   const norm = normalizeRelease(v052);
   const { targets: bakeoff } = norm.paper_evals;
   const cpu = bakeoff[0].methods.numenomics;
@@ -276,7 +279,7 @@ test("v0.5.2 cells complete to schema 3 with measured diagnostics and safe senti
   assert.equal(gpu.apin.arena, "posterior");
 });
 
-test("v0.5.2 ratios compare like with like on Bias-ESS across all 40 CPU and 3 GPU targets", () => {
+test("v0.5.3 ratios compare like with like on Bias-ESS across all 40 CPU and 3 GPU targets", () => {
   const { targets: bakeoff, rel_summary } = v052.paper_evals;
   const cpu = bakeoff.filter((t) => t.suite.startsWith("cpu-"));
   assert.ok(cpu.every((t) => Object.keys(t.rel).every((k) => k === "nutpie")));
@@ -294,7 +297,7 @@ test("v0.5.2 ratios compare like with like on Bias-ESS across all 40 CPU and 3 G
   assert.equal(rel_summary.blackjax_nuts_t4.min_ess.n, 3);
 });
 
-test("v0.5.2 friends split into 36 classical rows and 27 BNN predictions", () => {
+test("v0.5.3 friends split into 36 classical rows and 27 BNN predictions", () => {
   const f = normalizeRelease(v052).friends;
   assert.equal(f.n_classical, 4);
   assert.equal(f.n_nn, 3);
@@ -334,15 +337,17 @@ test("v0.5.2 friends split into 36 classical rows and 27 BNN predictions", () =>
   }
 });
 
-test("release index defaults to v0.5.2 with no stale flawed archives", () => {
-  assert.equal(manifest.releases.length, 1);
-  const [latest] = manifest.releases;
-  assert.equal(manifest.default_rev, "v0.5.2");
+test("release index defaults to v0.5.3 with v0.5.2 archived and no stale flawed archives", () => {
+  assert.equal(manifest.releases.length, 2);
+  const [latest, archived] = manifest.releases;
+  assert.equal(manifest.default_rev, "v0.5.3");
   assert.equal(manifest.baseline_rev, undefined);
-  assert.equal(latest.rev, "v0.5.2");
+  assert.equal(latest.rev, "v0.5.3");
   assert.equal(latest.archived, false);
+  assert.equal(archived.rev, "v0.5.2");
+  assert.equal(archived.archived, true);
   assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
-  assert.deepEqual(latest.summary, v052.summary);
+  assert.deepEqual(latest.summary, v053.summary);
 });
 
 test("restoreArchive reassembles split atlas cell payloads cleanly", () => {
@@ -524,7 +529,7 @@ test("adaptApinRunRecords aggregates repeated seeds and separates hardware profi
 });
 
 test("Prism SBI & Amortized suite retains all 20 tasks, omits missing measurements, and supports raw uploads", () => {
-  assert.equal(v052.prism_sbi_file, "v0.5.2_prism_sbi.json");
+  assert.equal(v053.prism_sbi_file, "v0.5.3_prism_sbi.json");
   const sbiAll = benchmarkRows({ ...v052, prism_sbi: v052PrismSbi }).filter((r) => r.suite === 3);
   assert.equal(sbiAll.length, 20);
   const sbiOnly = sbiAll.filter((r) => r.track === "sbi");
@@ -622,7 +627,7 @@ test("Prism SBI & Amortized suite retains all 20 tasks, omits missing measuremen
 });
 
 test("PFN & PPD suite retains all 14 paired families, distinguishes ∞ from missing densities, and supports uploads", () => {
-  assert.equal(v052.pfn_ppd_file, "v0.5.2_pfn_ppd.json");
+  assert.equal(v053.pfn_ppd_file, "v0.5.3_pfn_ppd.json");
   const pfnAll = benchmarkRows({ ...v052, prism_sbi: v052PrismSbi, pfn_ppd: v052PfnPpd }).filter((r) => r.suite === 4);
   assert.equal(pfnAll.length, 14);
   const declared = pfnAll.filter((r) => r.track !== "blind");
@@ -850,16 +855,16 @@ test("Lighthouse Frontier preserves track, budgets and protocol metadata through
 test("a downloaded schema-3 bundle contains all companions and reopens without any reader", async () => {
   const sampleVersions = {
     schema: 1,
-    latest: "v0.5.2",
+    latest: "v0.5.3",
     comparator: "nutpie",
-    versions: [{ id: "v0.2.0", label: "v0.2.0" }, { id: "v0.5.2", label: "v0.5.2" }],
+    versions: [{ id: "v0.2.0", label: "v0.2.0" }, { id: "v0.5.3", label: "v0.5.3" }],
     targets: [],
   };
-  const withVersions = { ...v052, cascade_versions_file: "v0.5.2_cascade_versions.json" };
+  const withVersions = { ...v053, cascade_versions_file: "v0.5.3_cascade_versions.json" };
   const sources = new Map([
-    [v052.prism_sbi_file, v052PrismSbi],
-    [v052.pfn_ppd_file, v052PfnPpd],
-    ["v0.5.2_cascade_versions.json", sampleVersions],
+    [v053.prism_sbi_file, v053PrismSbi],
+    [v053.pfn_ppd_file, v053PfnPpd],
+    ["v0.5.3_cascade_versions.json", sampleVersions],
   ]);
   const requests = [];
   const published = await readRelease(JSON.stringify(withVersions), async (name) => {
@@ -882,12 +887,17 @@ test("a downloaded schema-3 bundle contains all companions and reopens without a
 });
 
 test("inline companions take precedence over filenames and local files never resolve relative URLs", async () => {
-  const v052Versions = require("../web/data/releases/v0.5.2_cascade_versions.json");
-  const hybrid = { ...v052, pfn_ppd: v052PfnPpd };
+  const v053Versions = require("../web/data/releases/v0.5.3_cascade_versions.json");
+  assert.equal(v053Versions.versions.length, 7);
+  assert.deepEqual(
+    v053Versions.versions.map((v) => v.id),
+    ["v0.2.0", "v0.3.0", "v0.5.0", "v0.5.1", "v0.5.2-pre", "v0.5.2", "v0.5.3"],
+  );
+  const hybrid = { ...v053, pfn_ppd: v053PfnPpd };
   const names = [];
   const data = await readRelease(JSON.stringify(hybrid), (name) => {
     names.push(name);
-    return JSON.stringify(name === v052.prism_sbi_file ? v052PrismSbi : v052Versions);
+    return JSON.stringify(name === v053.prism_sbi_file ? v053PrismSbi : v053Versions);
   });
   assert.deepEqual(names.sort(), [v052.cascade_versions_file, v052.prism_sbi_file].sort());
   await readRelease(JSON.stringify(data), () => assert.fail("Already inline"));

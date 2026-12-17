@@ -3,8 +3,8 @@
   "plan_id": "20887e3a0328f539",
   "split": "posteriordb",
   "hardware_profile": "cpu-1",
-  "numenomics_git_sha": "9b07f01d8681979262bc6e2a34755d9411e8df62",
-  "worker_sha256": "18a492865ea6474a391e0bdb7716845b59dec05f335e021efc64e69f69056c06",
+  "numenomics_git_sha": "afbb3ee4520487c3ac66dacd3b28fffc80dc97bf",
+  "worker_sha256": "8f6cb7eb65a73c43ef01001db893258839493b4ab1baf02b0e19ef9fd3f733c3",
   "budget": {
     "max_evaluations": 0,
     "max_seconds": 0.0,
@@ -48,9 +48,9 @@
     {
       "shard": 0,
       "calibration": {
-        "before_s": 0.027473906986415386,
-        "after_s": 0.033259424031712115,
-        "drift": 0.21058224620755284,
+        "before_s": 0.025114986012340523,
+        "after_s": 0.022592840003198944,
+        "drift": 0.10042394640006147,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -69,9 +69,9 @@
     {
       "shard": 1,
       "calibration": {
-        "before_s": 0.02907965495251119,
-        "after_s": 0.03831536398502067,
-        "drift": 0.3176003651897499,
+        "before_s": 0.02470122100203298,
+        "after_s": 0.022847927000839263,
+        "drift": 0.07502843689553584,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -90,9 +90,9 @@
     {
       "shard": 2,
       "calibration": {
-        "before_s": 0.02583876805147156,
-        "after_s": 0.052408700983505696,
-        "drift": 1.0282972036091689,
+        "before_s": 0.025460951001150534,
+        "after_s": 0.022417204003431834,
+        "drift": 0.11954569165861706,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -111,9 +111,9 @@
     {
       "shard": 3,
       "calibration": {
-        "before_s": 0.0230810180073604,
-        "after_s": 0.03494002198567614,
-        "drift": 0.513799000309864,
+        "before_s": 0.02544745100021828,
+        "after_s": 0.024880667988327332,
+        "drift": 0.02227268310236985,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -132,9 +132,9 @@
     {
       "shard": 4,
       "calibration": {
-        "before_s": 0.025151106994599104,
-        "after_s": 0.03219842998078093,
-        "drift": 0.28019931638377393,
+        "before_s": 0.024858606993802823,
+        "after_s": 0.022785768000176176,
+        "drift": 0.08338516289924847,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -153,9 +153,9 @@
     {
       "shard": 5,
       "calibration": {
-        "before_s": 0.027873910032212734,
-        "after_s": 0.05094292003195733,
-        "drift": 0.827620164271345,
+        "before_s": 0.025262943003326654,
+        "after_s": 0.022705217998009175,
+        "drift": 0.10124414265514015,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -174,114 +174,9 @@
     {
       "shard": 6,
       "calibration": {
-        "before_s": 0.033302324009127915,
-        "after_s": 0.033141255960799754,
-        "drift": 0.004836540785682519,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        0,
-        1
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 7,
-      "calibration": {
-        "before_s": 0.03232111799297854,
-        "after_s": 0.03265781403752044,
-        "drift": 0.01041721528986228,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        0,
-        1
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 8,
-      "calibration": {
-        "before_s": 0.04054564202670008,
-        "after_s": 0.03466100699733943,
-        "drift": 0.14513606728647943,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        4,
-        5
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 9,
-      "calibration": {
-        "before_s": 0.035948308010119945,
-        "after_s": 0.055517064000014216,
-        "drift": 0.5443581930027248,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        12,
-        13
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 10,
-      "calibration": {
-        "before_s": 0.032552665972616524,
-        "after_s": 0.04063137399498373,
-        "drift": 0.24817346846992683,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        4,
-        5
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 11,
-      "calibration": {
-        "before_s": 0.06317830999614671,
-        "after_s": 0.033974046004004776,
-        "drift": 0.4622514276485573,
+        "before_s": 0.022777028993004933,
+        "after_s": 0.022589490996324457,
+        "drift": 0.008233646132604466,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -298,16 +193,16 @@
       }
     },
     {
-      "shard": 12,
+      "shard": 7,
       "calibration": {
-        "before_s": 0.032945548999123275,
-        "after_s": 0.03170439798850566,
-        "drift": 0.03767279794459166,
+        "before_s": 0.022629188999417238,
+        "after_s": 0.022610549989622086,
+        "drift": 0.0008236711353478698,
         "limit": 0.05
       },
       "cpu_pair": [
-        0,
-        1
+        4,
+        5
       ],
       "runtime": {
         "python": "3.12.15",
@@ -319,11 +214,11 @@
       }
     },
     {
-      "shard": 13,
+      "shard": 8,
       "calibration": {
-        "before_s": 0.03548669099109247,
-        "after_s": 0.032650082022883,
-        "drift": 0.07993444553400297,
+        "before_s": 0.0226540089934133,
+        "after_s": 0.022458833002019674,
+        "drift": 0.008615516637711873,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -340,11 +235,32 @@
       }
     },
     {
-      "shard": 14,
+      "shard": 9,
       "calibration": {
-        "before_s": 0.047998037945944816,
-        "after_s": 0.03948731999844313,
-        "drift": 0.17731387181047742,
+        "before_s": 0.02324420100194402,
+        "after_s": 0.02413796899782028,
+        "drift": 0.038451224707681364,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 10,
+      "calibration": {
+        "before_s": 0.02549045100749936,
+        "after_s": 0.022717109008226544,
+        "drift": 0.10879925186325234,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -361,11 +277,95 @@
       }
     },
     {
+      "shard": 11,
+      "calibration": {
+        "before_s": 0.022343164004269056,
+        "after_s": 0.02258477100986056,
+        "drift": 0.010813464267878103,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        20,
+        21
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 12,
+      "calibration": {
+        "before_s": 0.02224556601140648,
+        "after_s": 0.023020645006909035,
+        "drift": 0.034841954351942706,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        4,
+        5
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 13,
+      "calibration": {
+        "before_s": 0.02228968500276096,
+        "after_s": 0.02269825000257697,
+        "drift": 0.01832977898814625,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        8,
+        9
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 14,
+      "calibration": {
+        "before_s": 0.024141278001479805,
+        "after_s": 0.022786057001212612,
+        "drift": 0.056137086039277695,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
       "shard": 15,
       "calibration": {
-        "before_s": 0.03325884701916948,
-        "after_s": 0.027744611026719213,
-        "drift": 0.165797569268472,
+        "before_s": 0.023377501987852156,
+        "after_s": 0.021749663006630726,
+        "drift": 0.06963271704852458,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -384,9 +384,51 @@
     {
       "shard": 16,
       "calibration": {
-        "before_s": 0.029705134977120906,
-        "after_s": 0.04924457200104371,
-        "drift": 0.6577797757516404,
+        "before_s": 0.023058964012307115,
+        "after_s": 0.022831217997008935,
+        "drift": 0.009876680286964645,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        20,
+        21
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 17,
+      "calibration": {
+        "before_s": 0.022586152001167648,
+        "after_s": 0.022160516993608326,
+        "drift": 0.01884495453396917,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        4,
+        5
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 18,
+      "calibration": {
+        "before_s": 0.02323017299931962,
+        "after_s": 0.022773507997044362,
+        "drift": 0.019658269539733264,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -403,53 +445,32 @@
       }
     },
     {
-      "shard": 17,
-      "calibration": {
-        "before_s": 0.04903965600533411,
-        "after_s": 0.03611805703258142,
-        "drift": 0.2634928550752311,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        12,
-        13
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 18,
-      "calibration": {
-        "before_s": 0.04116177494870499,
-        "after_s": 0.03322714503156021,
-        "drift": 0.19276695251924292,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        20,
-        21
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
       "shard": 19,
       "calibration": {
-        "before_s": 0.02484916301909834,
-        "after_s": 0.03346996399341151,
-        "drift": 0.346925204993322,
+        "before_s": 0.022094105996075086,
+        "after_s": 0.022220935992663726,
+        "drift": 0.005740444832262881,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        4,
+        5
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 20,
+      "calibration": {
+        "before_s": 0.021955308999167755,
+        "after_s": 0.022385894000763074,
+        "drift": 0.019611885289869457,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -466,16 +487,16 @@
       }
     },
     {
-      "shard": 20,
+      "shard": 21,
       "calibration": {
-        "before_s": 0.03172597801312804,
-        "after_s": 0.04462420498020947,
-        "drift": 0.4065509646934826,
+        "before_s": 0.022930316990823485,
+        "after_s": 0.022786866989918053,
+        "drift": 0.006255910067132442,
         "limit": 0.05
       },
       "cpu_pair": [
-        12,
-        13
+        0,
+        1
       ],
       "runtime": {
         "python": "3.12.15",
@@ -487,11 +508,11 @@
       }
     },
     {
-      "shard": 21,
+      "shard": 22,
       "calibration": {
-        "before_s": 0.033535781025420874,
-        "after_s": 0.06541171501157805,
-        "drift": 0.9505051921109129,
+        "before_s": 0.022357464011292905,
+        "after_s": 0.02214692800771445,
+        "drift": 0.009416810577090096,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -508,37 +529,16 @@
       }
     },
     {
-      "shard": 22,
-      "calibration": {
-        "before_s": 0.0510967550217174,
-        "after_s": 0.03193862398620695,
-        "drift": 0.37493831119740906,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        20,
-        21
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
       "shard": 23,
       "calibration": {
-        "before_s": 0.037436256010551006,
-        "after_s": 0.035977396997623146,
-        "drift": 0.038969148317521296,
+        "before_s": 0.022975455009145662,
+        "after_s": 0.02280115800385829,
+        "drift": 0.007586226484654679,
         "limit": 0.05
       },
       "cpu_pair": [
-        12,
-        13
+        4,
+        5
       ],
       "runtime": {
         "python": "3.12.15",
@@ -552,9 +552,9 @@
     {
       "shard": 24,
       "calibration": {
-        "before_s": 0.032357558025978506,
-        "after_s": 0.032931900001131,
-        "drift": 0.01774985537200857,
+        "before_s": 0.022603699995670468,
+        "after_s": 0.023754472989821807,
+        "drift": 0.05091082408507286,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -573,14 +573,14 @@
     {
       "shard": 25,
       "calibration": {
-        "before_s": 0.033020298986230046,
-        "after_s": 0.030821427993942052,
-        "drift": 0.06659149249996055,
+        "before_s": 0.02280275600787718,
+        "after_s": 0.02222259499831125,
+        "drift": 0.02544258287750445,
         "limit": 0.05
       },
       "cpu_pair": [
-        4,
-        5
+        0,
+        1
       ],
       "runtime": {
         "python": "3.12.15",
@@ -594,14 +594,14 @@
     {
       "shard": 26,
       "calibration": {
-        "before_s": 0.03331292199436575,
-        "after_s": 0.044598457985557616,
-        "drift": 0.3387735243729324,
+        "before_s": 0.023338669998338446,
+        "after_s": 0.021773503001895733,
+        "drift": 0.06706324724391499,
         "limit": 0.05
       },
       "cpu_pair": [
-        16,
-        17
+        12,
+        13
       ],
       "runtime": {
         "python": "3.12.15",
@@ -615,9 +615,72 @@
     {
       "shard": 27,
       "calibration": {
-        "before_s": 0.03337616298813373,
-        "after_s": 0.035114137979689986,
-        "drift": 0.052072342533027616,
+        "before_s": 0.022825377993285656,
+        "after_s": 0.023168842002633028,
+        "drift": 0.01504746205948515,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        4,
+        5
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 28,
+      "calibration": {
+        "before_s": 0.023536977998446673,
+        "after_s": 0.02291948499623686,
+        "drift": 0.02623501633262193,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        8,
+        9
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 29,
+      "calibration": {
+        "before_s": 0.02222683599393349,
+        "after_s": 0.0230219350050902,
+        "drift": 0.03577202852325545,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 30,
+      "calibration": {
+        "before_s": 0.02193148000515066,
+        "after_s": 0.022883407000335865,
+        "drift": 0.0434045944442254,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -634,11 +697,137 @@
       }
     },
     {
-      "shard": 28,
+      "shard": 31,
       "calibration": {
-        "before_s": 0.04229933797614649,
-        "after_s": 0.04125636402750388,
-        "drift": 0.02465698042912079,
+        "before_s": 0.023133522001444362,
+        "after_s": 0.022875328999361955,
+        "drift": 0.011160989756176631,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        4,
+        5
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 32,
+      "calibration": {
+        "before_s": 0.022989845005213283,
+        "after_s": 0.022304905010969378,
+        "drift": 0.029793154068180283,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 33,
+      "calibration": {
+        "before_s": 0.022643068004981615,
+        "after_s": 0.02223231601237785,
+        "drift": 0.01814029761838798,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 34,
+      "calibration": {
+        "before_s": 0.022902116004843265,
+        "after_s": 0.022490732997539453,
+        "drift": 0.0179626636777499,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        4,
+        5
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 35,
+      "calibration": {
+        "before_s": 0.021958098994218744,
+        "after_s": 0.02232747300877236,
+        "drift": 0.016821766522268744,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 36,
+      "calibration": {
+        "before_s": 0.02261959000315983,
+        "after_s": 0.022761957996408455,
+        "drift": 0.00629401298735921,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 37,
+      "calibration": {
+        "before_s": 0.021718991993111558,
+        "after_s": 0.022642459996859543,
+        "drift": 0.042518916349380875,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -655,200 +844,11 @@
       }
     },
     {
-      "shard": 29,
-      "calibration": {
-        "before_s": 0.04321487701963633,
-        "after_s": 0.045952246990054846,
-        "drift": 0.06334323175731083,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        8,
-        9
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 30,
-      "calibration": {
-        "before_s": 0.03193569497670978,
-        "after_s": 0.0350418709567748,
-        "drift": 0.09726345339690612,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        4,
-        5
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 31,
-      "calibration": {
-        "before_s": 0.03686864301562309,
-        "after_s": 0.03350649104686454,
-        "drift": 0.09119272351124619,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        12,
-        13
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 32,
-      "calibration": {
-        "before_s": 0.03203043300891295,
-        "after_s": 0.08464273501886055,
-        "drift": 1.6425722997658956,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        8,
-        9
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 33,
-      "calibration": {
-        "before_s": 0.039766754023730755,
-        "after_s": 0.0455734750139527,
-        "drift": 0.1460194861958508,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        4,
-        5
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 34,
-      "calibration": {
-        "before_s": 0.03241804603021592,
-        "after_s": 0.03473713499261066,
-        "drift": 0.07153697543131354,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        20,
-        21
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 35,
-      "calibration": {
-        "before_s": 0.032715270994231105,
-        "after_s": 0.039274449984077364,
-        "drift": 0.20049288269697918,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        12,
-        13
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 36,
-      "calibration": {
-        "before_s": 0.043396193999797106,
-        "after_s": 0.04427793301874772,
-        "drift": 0.02031834909196717,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        8,
-        9
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 37,
-      "calibration": {
-        "before_s": 0.032998788985423744,
-        "after_s": 0.054307361016981304,
-        "drift": 0.6457380008996694,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        4,
-        5
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
       "shard": 38,
       "calibration": {
-        "before_s": 0.04229815799044445,
-        "after_s": 0.03255390404956415,
-        "drift": 0.23037064505460536,
+        "before_s": 0.023048085000482388,
+        "after_s": 0.022067919999244623,
+        "drift": 0.04252696053564753,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -867,30 +867,9 @@
     {
       "shard": 39,
       "calibration": {
-        "before_s": 0.03249877505004406,
-        "after_s": 0.03901932295411825,
-        "drift": 0.20063980547061733,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        12,
-        13
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 40,
-      "calibration": {
-        "before_s": 0.032428247039206326,
-        "after_s": 0.021693187998607755,
-        "drift": 0.331040374387789,
+        "before_s": 0.02324506000149995,
+        "after_s": 0.02326353100943379,
+        "drift": 0.0007946207896494251,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -907,16 +886,37 @@
       }
     },
     {
-      "shard": 41,
+      "shard": 40,
       "calibration": {
-        "before_s": 0.05834389297524467,
-        "after_s": 0.033591669984161854,
-        "drift": 0.42424702447581264,
+        "before_s": 0.022924944991245866,
+        "after_s": 0.02125487099692691,
+        "drift": 0.07284964020444495,
         "limit": 0.05
       },
       "cpu_pair": [
-        8,
-        9
+        12,
+        13
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 41,
+      "calibration": {
+        "before_s": 0.022715718994732015,
+        "after_s": 0.024506736008333974,
+        "drift": 0.078844830490169,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        0,
+        1
       ],
       "runtime": {
         "python": "3.12.15",
@@ -930,72 +930,9 @@
     {
       "shard": 42,
       "calibration": {
-        "before_s": 0.03439313103444874,
-        "after_s": 0.03291649103630334,
-        "drift": 0.0429341544003764,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        0,
-        1
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 43,
-      "calibration": {
-        "before_s": 0.03495970199583098,
-        "after_s": 0.023351712967269123,
-        "drift": 0.3320391297942453,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        4,
-        5
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 44,
-      "calibration": {
-        "before_s": 0.03364246804267168,
-        "after_s": 0.03274462197441608,
-        "drift": 0.026687877569409824,
-        "limit": 0.05
-      },
-      "cpu_pair": [
-        12,
-        13
-      ],
-      "runtime": {
-        "python": "3.12.15",
-        "machine": "x86_64",
-        "cpu_count": 24,
-        "physical_cores": 12,
-        "numpy": "2.5.5",
-        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
-      }
-    },
-    {
-      "shard": 45,
-      "calibration": {
-        "before_s": 0.032103451958391815,
-        "after_s": 0.03443157800938934,
-        "drift": 0.0725194927328976,
+        "before_s": 0.022178397004608996,
+        "after_s": 0.022970685007749125,
+        "drift": 0.03572341152408276,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -1012,11 +949,53 @@
       }
     },
     {
-      "shard": 46,
+      "shard": 43,
       "calibration": {
-        "before_s": 0.03296310000587255,
-        "after_s": 0.02179619699018076,
-        "drift": 0.3387698066535716,
+        "before_s": 0.02266557999246288,
+        "after_s": 0.022921854004380293,
+        "drift": 0.011306748470704564,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        20,
+        21
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 44,
+      "calibration": {
+        "before_s": 0.02342854900052771,
+        "after_s": 0.02284003699605819,
+        "drift": 0.025119438871620492,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        16,
+        17
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 45,
+      "calibration": {
+        "before_s": 0.02298801500000991,
+        "after_s": 0.02256374098942615,
+        "drift": 0.018456313456537088,
         "limit": 0.05
       },
       "cpu_pair": [
@@ -1033,16 +1012,37 @@
       }
     },
     {
-      "shard": 47,
+      "shard": 46,
       "calibration": {
-        "before_s": 0.03264572500484064,
-        "after_s": 0.035371534002479166,
-        "drift": 0.08349665989143595,
+        "before_s": 0.0234836179879494,
+        "after_s": 0.020975312989321537,
+        "drift": 0.1068108414944835,
         "limit": 0.05
       },
       "cpu_pair": [
-        12,
-        13
+        8,
+        9
+      ],
+      "runtime": {
+        "python": "3.12.15",
+        "machine": "x86_64",
+        "cpu_count": 24,
+        "physical_cores": 12,
+        "numpy": "2.5.5",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor"
+      }
+    },
+    {
+      "shard": 47,
+      "calibration": {
+        "before_s": 0.02251343199168332,
+        "after_s": 0.02149428499978967,
+        "drift": 0.045268397651239134,
+        "limit": 0.05
+      },
+      "cpu_pair": [
+        16,
+        17
       ],
       "runtime": {
         "python": "3.12.15",
@@ -1081,10 +1081,10 @@
           "Standard": 3
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.45936453851754777,
+        "median_wall_s": 0.2723953925014939,
         "median_evals": 118462.0,
-        "rmst_s": 0.47460231888544513,
-        "rmst_precision_s": 26.416831420137896,
+        "rmst_s": 0.27979770137790183,
+        "rmst_precision_s": 14.928911459001029,
         "bias_ess": {
           "bias_ess": 652.9425451014667,
           "bias_ess_median": 2694.284262424466,
@@ -1116,8 +1116,8 @@
           true,
           true
         ],
-        "median_warmup_s": 0.21350000000000002,
-        "median_sampling_s": 0.1835,
+        "median_warmup_s": 0.127,
+        "median_sampling_s": 0.1085,
         "median_warmup_evals": 64206.5,
         "median_sampling_evals": 53436.0,
         "seed_divs": [
@@ -1157,19 +1157,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.00013698155958976596,
-          "se": 7.732384295265094e-05,
-          "ci95_low": -0.0003198233938619562,
-          "ci95_high": 4.586027468242424e-05,
+          "mean_diff": -0.0001923161935122609,
+          "se": 8.63397815099804e-05,
+          "ci95_low": -0.0003964773347479828,
+          "ci95_high": 1.1844947723460992e-05,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0016736308993210494,
-            "se": 0.001030519816819619,
-            "ci95_low": -0.000763161251277575,
-            "ci95_high": 0.004110423049919674
+            "mean_diff": -0.00016412528065587795,
+            "se": 0.00021152442691343463,
+            "ci95_low": -0.0006643010703396508,
+            "ci95_high": 0.0003360505090278949
           }
         },
-        "open_score": 1.2089885559770863
+        "open_score": 1.3224674103153993
       },
       "cmdstan_diag_e": {
         "n": 8,
@@ -1182,10 +1182,10 @@
           "Precision": 6
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.4089479740068782,
+        "median_wall_s": 0.258915418991819,
         "median_evals": 125163.0,
-        "rmst_s": 0.42852330348978285,
-        "rmst_precision_s": 17.753354161497555,
+        "rmst_s": 0.2681098499997461,
+        "rmst_precision_s": 10.041111222997642,
         "bias_ess": {
           "bias_ess": 432.73792518445197,
           "bias_ess_median": 3341.2782949741368,
@@ -1217,8 +1217,8 @@
           true,
           true
         ],
-        "median_warmup_s": 0.1965,
-        "median_sampling_s": 0.1615,
+        "median_warmup_s": 0.1205,
+        "median_sampling_s": 0.104,
         "median_warmup_evals": 68014.5,
         "median_sampling_evals": 57358.0,
         "seed_divs": [
@@ -1258,19 +1258,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -7.661450825122916e-05,
-          "se": 9.974236648760885e-05,
-          "ci95_low": -0.0003124677269590844,
-          "ci95_high": 0.0001592387104566261,
+          "mean_diff": -0.00013194914217372407,
+          "se": 5.806210339381591e-05,
+          "ci95_low": -0.00026924419995722886,
+          "ci95_high": 5.3459156097807265e-06,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0008324878162714339,
-            "se": 0.001165687246638462,
-            "ci95_low": -0.0019239245169022923,
-            "ci95_high": 0.00358890014944516
+            "mean_diff": -0.0010052683637054938,
+            "se": 0.00040071763541381703,
+            "ci95_low": -0.001952815002445921,
+            "ci95_high": -5.7721724965066655e-05
           }
         },
-        "open_score": 0.9940012795396875
+        "open_score": 1.0932563528179426
       },
       "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker": {
         "n": 8,
@@ -1283,20 +1283,20 @@
           "Standard": 1
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.2950713159807492,
-        "median_evals": 74812.5,
-        "rmst_s": 0.3202206879941514,
-        "rmst_precision_s": 9.001470944123867,
+        "median_wall_s": 0.15193917300348403,
+        "median_evals": 67670.5,
+        "rmst_s": 0.15053922874903947,
+        "rmst_precision_s": 5.050427556749128,
         "bias_ess": {
-          "bias_ess": 478.6099789664621,
-          "bias_ess_median": 3935.4043607948806,
-          "worst_group": "tanh_pair",
+          "bias_ess": 1010.1958899024129,
+          "bias_ess_median": 3999.9999999999995,
+          "worst_group": "halfspace",
           "reliability": "ok",
-          "debiased_bias_ess": 478.6099789664621,
-          "mean_std_risk": 0.00032489973148712176,
-          "worst_bias_share": 0.4248186938201369,
-          "debiased_worst_risk": 0.002089383932527812,
-          "debiased_worst_risk_se": 0.0010270967712399152
+          "debiased_bias_ess": 3974.1244352519434,
+          "mean_std_risk": 0.0002695650975646269,
+          "worst_bias_share": 0.9812117259553245,
+          "debiased_worst_risk": 0.0002516277525508846,
+          "debiased_worst_risk_se": 0.00010026811743477822
         },
         "seed_rung": [
           "Precision",
@@ -1318,9 +1318,9 @@
           true,
           true
         ],
-        "median_warmup_s": 0.098837708,
-        "median_warmup_evals": 20119.0,
-        "median_sampling_evals": 54478.0,
+        "median_warmup_s": 0.032228889,
+        "median_warmup_evals": 13061.5,
+        "median_sampling_evals": 54490.0,
         "seed_divs": [
           0,
           0,
@@ -1333,16 +1333,16 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.005112,
-          1.00144,
-          1.003348,
-          1.002699,
-          1.004229,
-          1.002943,
-          1.002929,
-          1.003184
+          1.004833,
+          1.000764,
+          1.002482,
+          1.002966,
+          1.001749,
+          1.004894,
+          1.001479,
+          1.003254
         ],
-        "median_max_rhat": 1.0030635,
+        "median_max_rhat": 1.0027240000000002,
         "evals_source": "worker_diagnostics",
         "routing": {
           "n": 8,
@@ -1353,21 +1353,21 @@
           "median_cgtt_rank": 1.0,
           "median_harmonic_rank": 0.0,
           "median_thin": 1.0,
-          "median_warmup_evals": 20119.0,
-          "median_total_evals": 74812.5
+          "median_warmup_evals": 13061.5,
+          "median_total_evals": 67670.5
         },
         "median_compile_s": 23.388,
         "seed_bias_ess": [
-          596.7004599746128,
-          350.52004267722106,
-          694.3474872269845,
-          146.76716486939006,
-          172.25947693545714,
-          776.4337064076132,
-          153.15945373912524,
-          304.92678311881826
+          224.4163153360847,
+          649.5136218237595,
+          555.5301112705517,
+          730.2971870063396,
+          730.4631788703311,
+          500.598161055227,
+          230.16676648083163,
+          317.4154591370478
         ],
-        "open_score": 0.9545123800583977
+        "open_score": 1.5582708537204688
       },
       "numpyro": {
         "n": 8,
@@ -1386,10 +1386,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.2044624569825828,
+        "median_wall_s": 0.14923081349843415,
         "median_evals": 51250.5,
-        "rmst_s": 0.21021718424162827,
-        "rmst_precision_s": 0.21021718424162827,
+        "rmst_s": 0.14910782125298283,
+        "rmst_precision_s": 0.14910782125298283,
         "bias_ess": {
           "bias_ess": 655.8939891320211,
           "bias_ess_median": 3803.870116446717,
@@ -1460,19 +1460,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -4.424028760929148e-06,
-          "se": 6.542078650029013e-05,
-          "ci95_low": -0.000159119607077789,
-          "ci95_high": 0.00015027154955593068,
+          "mean_diff": -5.975866268342409e-05,
+          "se": 4.542629619922065e-05,
+          "ci95_low": -0.00016717478433613835,
+          "ci95_high": 4.765745896929017e-05,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0013284137233029805,
-            "se": 0.0011852998291094795,
-            "ci95_low": -0.0014743749980180771,
-            "ci95_high": 0.004131202444624038
+            "mean_diff": -0.000509342456673947,
+            "se": 0.00030687452979579887,
+            "ci95_low": -0.0012349854120252254,
+            "ci95_high": 0.00021630049867733142
           }
         },
-        "open_score": 1.253494386928033
+        "open_score": 1.3218719213599281
       },
       "pathfinder": {
         "n": 8,
@@ -1485,10 +1485,10 @@
           "Intermediate": 2
         },
         "median_n_rel": 1000.0,
-        "median_wall_s": 0.03295074397465214,
+        "median_wall_s": 0.015718343005573843,
         "median_evals": 0.0,
-        "rmst_s": 17.433457743623876,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 9.848606441622906,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 206.24219100127266,
           "bias_ess_median": 792.7347975362001,
@@ -1533,19 +1533,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0010181423072012136,
-          "se": 0.00020108496518298052,
-          "ci95_low": -0.00149363269250358,
-          "ci95_high": -0.0005426519218988472,
+          "mean_diff": -0.0010734769411237086,
+          "se": 0.0002032882078162804,
+          "ci95_low": -0.001554177167388919,
+          "ci95_high": -0.0005927767148584982,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.0004501769480965296,
-            "se": 0.0013720283986619656,
-            "ci95_low": -0.003694508573446626,
-            "ci95_high": 0.0027941546772535667
+            "mean_diff": -0.002287933128073457,
+            "se": 0.0008004864497181997,
+            "ci95_low": -0.0041807828001485196,
+            "ci95_high": -0.0003950834559983943
           }
         },
-        "open_score": 1.3881730755206423
+        "open_score": 1.548902307019481
       },
       "walnutpie": {
         "n": 8,
@@ -1557,20 +1557,20 @@
           "none": 8
         },
         "median_n_rel": 0.0,
-        "median_wall_s": 0.5211894375097472,
+        "median_wall_s": 0.35816935050388565,
         "median_evals": 217222.5,
-        "rmst_s": 69.6348,
-        "rmst_precision_s": 69.6348,
+        "rmst_s": 39.346494238998275,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
-          "bias_ess": 0.202081372433152,
-          "bias_ess_median": 2.4238860128109847,
+          "bias_ess": 0.15887731917315462,
+          "bias_ess_median": 2.1125732299232403,
           "worst_group": "rbf",
           "reliability": "silent_fail",
-          "debiased_bias_ess": 0.20208137243315202,
-          "mean_std_risk": 0.8080388866451652,
-          "worst_bias_share": 0.975627089871409,
-          "debiased_worst_risk": 4.948501625654771,
-          "debiased_worst_risk_se": 0.4657088466082128
+          "debiased_bias_ess": 0.1608487663573477,
+          "mean_std_risk": 1.0609523164876606,
+          "worst_bias_share": 0.9952199442118238,
+          "debiased_worst_risk": 6.217020016046391,
+          "debiased_worst_risk_se": 0.3625575284969379
         },
         "seed_rung": [
           "none",
@@ -1618,30 +1618,30 @@
         "median_grad_evals": 217222.5,
         "median_compile_s": 23.388,
         "seed_bias_ess": [
-          0.21053402251072173,
-          0.17212928606336217,
-          0.1644969440234339,
-          0.18961734243715891,
-          0.17340696328525593,
-          0.26620542916770884,
-          0.17736829896780093,
-          0.12929346221160168
+          0.09087050088116641,
+          0.12274058405579213,
+          0.1463642289906039,
+          0.1523414212282803,
+          0.14657404445074876,
+          0.22978591422382666,
+          0.14837779304505347,
+          0.16221290992013715
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.80773749094564,
-          "se": 0.07032461939921272,
-          "ci95_low": -0.9740287914610507,
-          "ci95_high": -0.6414461904302292,
+          "mean_diff": -1.0606827513900958,
+          "se": 0.05892077579923332,
+          "ci95_low": -1.200008246767624,
+          "ci95_high": -0.9213572560125676,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -4.948302069493236,
-            "se": 0.4657349808259552,
-            "ci95_low": -6.04959029996939,
-            "ci95_high": -3.847013839017082
+            "mean_diff": -6.21676838829384,
+            "se": 0.3625934863487328,
+            "ci95_low": -7.074165739583631,
+            "ci95_high": -5.359371037004049
           }
         },
-        "open_score": -1.3472368586365517
+        "open_score": -1.396791132802986
       }
     },
     "pdb_eight_schools_centered": {
@@ -1670,10 +1670,10 @@
           "Precision": 3
         },
         "median_n_rel": 250.0,
-        "median_wall_s": 0.5220578874868806,
+        "median_wall_s": 0.25283302400202956,
         "median_evals": 176380.5,
-        "rmst_s": 43.765444557015144,
-        "rmst_precision_s": 43.765444557015144,
+        "rmst_s": 24.704587889747927,
+        "rmst_precision_s": 24.704587889747927,
         "bias_ess": {
           "bias_ess": 89.2197957770785,
           "bias_ess_median": 618.4838658575097,
@@ -1705,8 +1705,8 @@
           false,
           false
         ],
-        "median_warmup_s": 0.259,
-        "median_sampling_s": 0.165,
+        "median_warmup_s": 0.1315,
+        "median_sampling_s": 0.08549999999999999,
         "median_warmup_evals": 112063.5,
         "median_sampling_evals": 63702.5,
         "seed_divs": [
@@ -1746,19 +1746,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0012474111860998943,
-          "se": 0.0007663354154507783,
-          "ci95_low": -0.0030595064943292364,
-          "ci95_high": 0.0005646841221294476,
+          "mean_diff": -0.001091280725910171,
+          "se": 0.0008958627969986358,
+          "ci95_low": -0.003209659621792888,
+          "ci95_high": 0.0010270981699725462,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.008194438254888196,
-            "se": 0.0023960698690491476,
-            "ci95_low": -0.013860243175752556,
-            "ci95_high": -0.0025286333340238352
+            "mean_diff": -0.007718139726358998,
+            "se": 0.002951698635461284,
+            "ci95_low": -0.014697797903164077,
+            "ci95_high": -0.000738481549553918
           }
         },
-        "open_score": 0.49842960005010645
+        "open_score": 0.6558720313523414
       },
       "cmdstan_diag_e": {
         "n": 8,
@@ -1772,10 +1772,10 @@
           "Intermediate": 3
         },
         "median_n_rel": 156.0,
-        "median_wall_s": 0.362941083003534,
+        "median_wall_s": 0.22476117799669737,
         "median_evals": 175379.0,
-        "rmst_s": 60.97194160826621,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 34.45623256387262,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 52.810452027325894,
           "bias_ess_median": 255.959032172589,
@@ -1807,8 +1807,8 @@
           false,
           false
         ],
-        "median_warmup_s": 0.16099999999999998,
-        "median_sampling_s": 0.14250000000000002,
+        "median_warmup_s": 0.10250000000000001,
+        "median_sampling_s": 0.08549999999999999,
         "median_warmup_evals": 98823.5,
         "median_sampling_evals": 77269.5,
         "seed_divs": [
@@ -1848,16 +1848,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.00390853415649246,
-          "se": 0.0007751518220950662,
-          "ci95_low": -0.005741476953684788,
-          "ci95_high": -0.0020755913593001308,
+          "mean_diff": -0.003752403696302737,
+          "se": 0.0008758817382762589,
+          "ci95_low": -0.005823534896158023,
+          "ci95_high": -0.0016812724964474514,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.014003614231634837,
-            "se": 0.004300390222440532,
-            "ci95_low": -0.024172421242930207,
-            "ci95_high": -0.003834807220339468
+            "mean_diff": -0.013527315703105636,
+            "se": 0.004594567378214042,
+            "ci95_low": -0.024391741151207635,
+            "ci95_high": -0.0026628902550036374
           }
         },
         "open_score": -0.09455098445810887
@@ -1869,71 +1869,71 @@
         },
         "reliability": "ok",
         "rungs": {
-          "Intermediate": 3,
-          "Standard": 3,
-          "Precision": 2
+          "Standard": 2,
+          "Precision": 3,
+          "Intermediate": 3
         },
         "median_n_rel": 1000.0,
-        "median_wall_s": 0.769704657519469,
-        "median_evals": 251560.5,
-        "rmst_s": 26.575818403012818,
-        "rmst_precision_s": 52.4227668996391,
+        "median_wall_s": 0.46703923550376203,
+        "median_evals": 396433.0,
+        "rmst_s": 15.076602249624557,
+        "rmst_precision_s": 24.745351459998346,
         "bias_ess": {
-          "bias_ess": 230.3862136121316,
-          "bias_ess_median": 877.1933252731751,
+          "bias_ess": 204.28950063815913,
+          "bias_ess_median": 812.6075844975513,
           "worst_group": "halfspace",
           "reliability": "ok",
-          "debiased_bias_ess": 688.4403244282079,
-          "mean_std_risk": 0.001468231018508331,
-          "worst_bias_share": -0.14159888246224692,
-          "debiased_worst_risk": 0.0014525587251597465,
-          "debiased_worst_risk_se": 0.0005785459153163281
+          "debiased_bias_ess": 518.4416825493423,
+          "mean_std_risk": 0.0016243614786980538,
+          "worst_bias_share": 0.17509538300111827,
+          "debiased_worst_risk": 0.0019288572536889446,
+          "debiased_worst_risk_se": 0.0010349438788632968
         },
         "seed_rung": [
-          "Intermediate",
           "Standard",
-          "Intermediate",
-          "Standard",
-          "Intermediate",
           "Precision",
+          "Intermediate",
           "Standard",
-          "Precision"
+          "Precision",
+          "Precision",
+          "Intermediate",
+          "Intermediate"
         ],
         "seed_diag_clean": [
+          false,
           true,
           true,
+          false,
+          false,
           true,
           false,
-          false,
-          false,
-          false,
-          false
+          true
         ],
-        "median_warmup_s": 0.377254611,
-        "median_warmup_evals": 75516.5,
-        "median_sampling_evals": 160972.0,
+        "median_warmup_s": 0.1738340235,
+        "median_warmup_evals": 39570.0,
+        "median_sampling_evals": 360535.0,
         "seed_divs": [
+          2,
           0,
           0,
           0,
-          6,
           0,
-          3,
-          3,
-          2
+          0,
+          0,
+          0
         ],
-        "median_divs": 1.0,
+        "median_divs": 0.0,
         "seed_max_rhat": [
-          1.030599,
-          1.022018,
-          1.003114,
-          1.093661,
-          1.097604,
-          1.038308,
-          1.050014,
-          1.027985
+          1.038443,
+          1.014395,
+          1.042127,
+          1.090563,
+          1.111932,
+          1.024709,
+          1.180977,
+          1.04892
         ],
-        "median_max_rhat": 1.0344535000000001,
+        "median_max_rhat": 1.0455235,
         "evals_source": "worker_diagnostics",
         "routing": {
           "n": 8,
@@ -1944,21 +1944,21 @@
           "median_cgtt_rank": 0.0,
           "median_harmonic_rank": 0.0,
           "median_thin": 1.0,
-          "median_warmup_evals": 75516.5,
-          "median_total_evals": 251560.5
+          "median_warmup_evals": 39570.0,
+          "median_total_evals": 396433.0
         },
         "median_compile_s": 10.425,
         "seed_bias_ess": [
-          74.85472235349505,
-          186.21499844817885,
-          77.98499870201923,
-          103.6394872566221,
-          56.773493409086726,
-          820.3928056083544,
-          123.05217558433499,
-          320.5287445029846
+          174.3363506166503,
+          210.92424220923084,
+          74.81474784942345,
+          197.79567919174764,
+          372.55389814153784,
+          170.23190119041368,
+          34.34891823453934,
+          176.9955652728329
         ],
-        "open_score": 0.8252560952119341
+        "open_score": 0.8721582744974192
       },
       "numpyro": {
         "n": 8,
@@ -1979,10 +1979,10 @@
           "Standard": 1
         },
         "median_n_rel": 250.0,
-        "median_wall_s": 0.22630802748608403,
+        "median_wall_s": 0.15016160700906767,
         "median_evals": 96612.5,
-        "rmst_s": 60.954547431640094,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 34.44678406499952,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 49.97578740190498,
           "bias_ess_median": 192.37270394431545,
@@ -2053,16 +2053,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.00480228954589825,
-          "se": 0.001383684582546409,
-          "ci95_low": -0.008074183666342525,
-          "ci95_high": -0.0015303954254539736,
+          "mean_diff": -0.004646159085708526,
+          "se": 0.001418258237596607,
+          "ci95_low": -0.007999806909350704,
+          "ci95_high": -0.0012925112620663479,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.011181152322526984,
-            "se": 0.002914300400598231,
-            "ci95_low": -0.01807237772620813,
-            "ci95_high": -0.004289926918845841
+            "mean_diff": -0.010704853793997784,
+            "se": 0.0029007824033824773,
+            "ci95_low": -0.017564114213629592,
+            "ci95_high": -0.003845593374365977
           }
         },
         "open_score": -0.05076546984612664
@@ -2077,10 +2077,10 @@
           "none": 8
         },
         "median_n_rel": 0.0,
-        "median_wall_s": 0.19732396700419486,
+        "median_wall_s": 0.10914411650446709,
         "median_evals": 0.0,
-        "rmst_s": 69.63479380501667,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 39.346494238998275,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 0.37808493527393544,
           "bias_ess_median": 3.439111400059634,
@@ -2125,16 +2125,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.4729058162800754,
-          "se": 0.03957776970260612,
-          "ci95_low": -0.566492370342812,
-          "ci95_high": -0.3793192622173388,
+          "mean_diff": -0.47274968581988563,
+          "se": 0.039533606099248865,
+          "ci95_low": -0.5662318095550859,
+          "ci95_high": -0.3792675620846854,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -2.6434557851512395,
-            "se": 0.38443214330872577,
-            "ci95_low": -3.552493354310845,
-            "ci95_high": -1.734418215991634
+            "mean_diff": -2.64297948662271,
+            "se": 0.38427752673800986,
+            "ci95_low": -3.5516514456895028,
+            "ci95_high": -1.7343075275559174
           }
         },
         "open_score": -1.211205313339021
@@ -2144,46 +2144,47 @@
         "status": {
           "ok": 8
         },
-        "reliability": "ok",
+        "reliability": "silent_fail",
         "rungs": {
-          "Exploratory": 4,
-          "Standard": 2,
-          "Intermediate": 2
+          "none": 1,
+          "Intermediate": 4,
+          "Exploratory": 1,
+          "Standard": 2
         },
-        "median_n_rel": 156.0,
-        "median_wall_s": 0.21367712097708136,
-        "median_evals": 123078.5,
-        "rmst_s": 52.27624487599692,
-        "rmst_precision_s": 69.6348,
+        "median_n_rel": 250.0,
+        "median_wall_s": 0.15919311899779132,
+        "median_evals": 111474.5,
+        "rmst_s": 29.544022532498275,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
-          "bias_ess": 22.095312209416296,
-          "bias_ess_median": 232.9658811373243,
-          "worst_group": "rbf",
-          "reliability": "ok",
-          "debiased_bias_ess": 22.095312209416296,
-          "mean_std_risk": 0.006650266219325575,
-          "worst_bias_share": 0.08964862654627405,
-          "debiased_worst_risk": 0.04525846887892505,
-          "debiased_worst_risk_se": 0.01521222584191797
+          "bias_ess": 71.96461368890604,
+          "bias_ess_median": 235.27611494177853,
+          "worst_group": "halfspace",
+          "reliability": "silent_fail",
+          "debiased_bias_ess": 116.95969053627344,
+          "mean_std_risk": 0.004764613220114569,
+          "worst_bias_share": -0.14439302883024688,
+          "debiased_worst_risk": 0.008549954222817166,
+          "debiased_worst_risk_se": 0.003813974177833326
         },
         "seed_rung": [
-          "Exploratory",
-          "Standard",
+          "none",
+          "Intermediate",
           "Intermediate",
           "Exploratory",
-          "Exploratory",
+          "Intermediate",
           "Standard",
           "Intermediate",
-          "Exploratory"
+          "Standard"
         ],
         "seed_diag_clean": [
           false,
+          false,
           true,
-          true,
+          false,
           false,
           true,
           true,
-          false,
           false
         ],
         "seed_divs": [
@@ -2198,44 +2199,44 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.116374,
-          1.02211,
+          1.652898,
+          1.084613,
           1.032062,
           1.1745,
-          1.034755,
+          1.105096,
           1.025019,
-          1.108861,
-          1.087856
+          1.037965,
+          1.06315
         ],
-        "median_max_rhat": 1.0613055,
+        "median_max_rhat": 1.0738815000000002,
         "evals_source": "meter",
-        "median_grad_evals": 123078.5,
+        "median_grad_evals": 111474.5,
         "median_compile_s": 10.425,
         "seed_bias_ess": [
-          39.54718753053054,
-          61.81132572669862,
-          31.68751750310678,
-          7.967910840905937,
-          13.652004168746636,
-          151.78442953672558,
-          25.60611909171229,
-          13.533973538799446
+          23.0342896174857,
+          71.47383916829294,
+          51.420483950775505,
+          18.793360769656395,
+          46.1553625727745,
+          306.9785873452482,
+          32.61391496798507,
+          89.6115739667179
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.005045093705217992,
-          "se": 0.0015463901841410448,
-          "ci95_low": -0.008701725437062938,
-          "ci95_high": -0.0013884619733730468,
+          "mean_diff": -0.003140251741416515,
+          "se": 0.001431168882369883,
+          "ci95_low": -0.006524428388793281,
+          "ci95_high": 0.00024392490596025036,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.03447913952538905,
-            "se": 0.015617036978564577,
-            "ci95_low": -0.07140756390292415,
-            "ci95_high": 0.002449284852146044
+            "mean_diff": -0.006621096969128222,
+            "se": 0.0042956131713097825,
+            "ci95_low": -0.01677860804946872,
+            "ci95_high": 0.003536414111212277
           }
         },
-        "open_score": -0.32784992871256075
+        "open_score": 0.7825409615472683
       }
     },
     "pdb_eight_schools_noncentered": {
@@ -2263,10 +2264,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.32081813100376166,
+        "median_wall_s": 0.19930619999649934,
         "median_evals": 77971.0,
-        "rmst_s": 0.38189785376016516,
-        "rmst_precision_s": 0.38189785376016516,
+        "rmst_s": 0.2059238356196147,
+        "rmst_precision_s": 0.2059238356196147,
         "bias_ess": {
           "bias_ess": 773.0084781144707,
           "bias_ess_median": 3948.9524090933514,
@@ -2298,8 +2299,8 @@
           false,
           false
         ],
-        "median_warmup_s": 0.123,
-        "median_sampling_s": 0.10450000000000001,
+        "median_warmup_s": 0.0815,
+        "median_sampling_s": 0.067,
         "median_warmup_evals": 43729.5,
         "median_sampling_evals": 34580.0,
         "seed_divs": [
@@ -2339,19 +2340,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": 4.6018535521667354e-05,
-          "se": 7.172207526893872e-05,
-          "ci95_low": -0.0001235772230338282,
-          "ci95_high": 0.0002156142940771629,
+          "mean_diff": -9.841630923229506e-05,
+          "se": 3.7309139348439165e-05,
+          "ci95_low": -0.0001866384049416689,
+          "ci95_high": -1.0194213522921205e-05,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.00040868295907216137,
-            "se": 0.00030280330310174935,
-            "ci95_low": -0.0003073330749046356,
-            "ci95_high": 0.0011246989930489583
+            "mean_diff": 6.356998551408363e-05,
+            "se": 0.00041157649103074447,
+            "ci95_low": -0.0009096537665626747,
+            "ci95_high": 0.001036793737590842
           }
         },
-        "open_score": 1.2156641483397552
+        "open_score": 1.319033196097599
       },
       "cmdstan_diag_e": {
         "n": 8,
@@ -2363,10 +2364,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.26141679246211424,
+        "median_wall_s": 0.17441975200927118,
         "median_evals": 72409.5,
-        "rmst_s": 0.2806518009820138,
-        "rmst_precision_s": 0.2806518009820138,
+        "rmst_s": 0.1753747957518499,
+        "rmst_precision_s": 0.1753747957518499,
         "bias_ess": {
           "bias_ess": 732.8820593084671,
           "bias_ess_median": 3342.684163460345,
@@ -2398,8 +2399,8 @@
           true,
           true
         ],
-        "median_warmup_s": 0.095,
-        "median_sampling_s": 0.0915,
+        "median_warmup_s": 0.063,
+        "median_sampling_s": 0.06,
         "median_warmup_evals": 37973.0,
         "median_sampling_evals": 34375.5,
         "seed_divs": [
@@ -2439,19 +2440,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": 1.873397193269961e-05,
-          "se": 7.268529478539995e-05,
-          "ci95_low": -0.00015313943885102762,
-          "ci95_high": 0.00019060738271642683,
+          "mean_diff": -0.0001257008728212628,
+          "se": 3.9628848009009565e-05,
+          "ci95_low": -0.00021940820788605124,
+          "ci95_high": -3.1993537756474364e-05,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0002146311543781494,
-            "se": 0.00028087879480395906,
-            "ci95_low": -0.0004495416555734454,
-            "ci95_high": 0.0008788039643297443
+            "mean_diff": -0.00013048181917992837,
+            "se": 0.0002861785539377422,
+            "ci95_low": -0.0008071865681068672,
+            "ci95_high": 0.0005462229297470104
           }
         },
-        "open_score": 1.1971990294229156
+        "open_score": 1.2850679379042496
       },
       "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker": {
         "n": 8,
@@ -2460,28 +2461,27 @@
         },
         "reliability": "ok",
         "rungs": {
-          "Precision": 7,
-          "Standard": 1
+          "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.6742352504807059,
-        "median_evals": 68181.5,
-        "rmst_s": 0.6670305125007872,
-        "rmst_precision_s": 9.253366289878613,
+        "median_wall_s": 0.25289107899880037,
+        "median_evals": 55533.0,
+        "rmst_s": 0.2557904526220227,
+        "rmst_precision_s": 0.2557904526220227,
         "bias_ess": {
-          "bias_ess": 615.065298798225,
-          "bias_ess_median": 3926.8974978612346,
-          "worst_group": "parity3",
+          "bias_ess": 1098.616003559888,
+          "bias_ess_median": 4000.0,
+          "worst_group": "halfspace",
           "reliability": "ok",
-          "debiased_bias_ess": 1014.2419552003755,
-          "mean_std_risk": 0.0003802153000944215,
-          "worst_bias_share": 0.9201392324642925,
-          "debiased_worst_risk": 0.0009859580299085913,
-          "debiased_worst_risk_se": 0.00018847394348587952
+          "debiased_bias_ess": 1560.4395947045346,
+          "mean_std_risk": 0.00023578045534045907,
+          "worst_bias_share": 0.41907532932600505,
+          "debiased_worst_risk": 0.0006408450563505136,
+          "debiased_worst_risk_se": 0.00029860587501270115
         },
         "seed_rung": [
           "Precision",
-          "Standard",
+          "Precision",
           "Precision",
           "Precision",
           "Precision",
@@ -2499,9 +2499,9 @@
           true,
           true
         ],
-        "median_warmup_s": 0.5342185845,
-        "median_warmup_evals": 29151.5,
-        "median_sampling_evals": 39109.0,
+        "median_warmup_s": 0.19349950300000002,
+        "median_warmup_evals": 20539.5,
+        "median_sampling_evals": 34795.0,
         "seed_divs": [
           0,
           0,
@@ -2514,16 +2514,16 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.003251,
-          1.001266,
-          1.001099,
-          1.002633,
-          1.002079,
-          1.002384,
-          1.001856,
-          1.002422
+          1.002693,
+          1.000845,
+          1.002806,
+          1.002335,
+          1.00314,
+          1.002651,
+          1.002012,
+          1.001771
         ],
-        "median_max_rhat": 1.0022315,
+        "median_max_rhat": 1.0024929999999999,
         "evals_source": "worker_diagnostics",
         "routing": {
           "n": 8,
@@ -2534,21 +2534,21 @@
           "median_cgtt_rank": 0.0,
           "median_harmonic_rank": 0.0,
           "median_thin": 1.0,
-          "median_warmup_evals": 29151.5,
-          "median_total_evals": 68181.5
+          "median_warmup_evals": 20539.5,
+          "median_total_evals": 55533.0
         },
         "median_compile_s": 15.603,
         "seed_bias_ess": [
-          397.1175828880488,
-          189.85696088465085,
-          378.41973340516904,
-          1002.8446322490573,
-          271.8140865863124,
-          543.8282116498622,
-          408.30210945278344,
-          279.3023988522719
+          591.4777134214123,
+          676.6495120458817,
+          522.170823160126,
+          481.58372014818787,
+          406.38581727666025,
+          593.7879775348687,
+          658.4709475417104,
+          461.5292197661713
         ],
-        "open_score": 0.9381500606691631
+        "open_score": 1.244641728259297
       },
       "numpyro": {
         "n": 8,
@@ -2567,10 +2567,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.1887984659988433,
+        "median_wall_s": 0.1325750789983431,
         "median_evals": 58646.0,
-        "rmst_s": 0.2658207173808478,
-        "rmst_precision_s": 0.2658207173808478,
+        "rmst_s": 0.13291978949928307,
+        "rmst_precision_s": 0.13291978949928307,
         "bias_ess": {
           "bias_ess": 966.1852079441976,
           "bias_ess_median": 4000.0,
@@ -2641,19 +2641,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": 0.0001498524821286024,
-          "se": 0.00011157122468269028,
-          "ci95_low": -0.00011397154153599442,
-          "ci95_high": 0.00041367650579319924,
+          "mean_diff": 5.417637374639984e-06,
+          "se": 6.771393400255408e-05,
+          "ci95_low": -0.00015470037313855263,
+          "ci95_high": 0.0001655356478878326,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0005481409503965357,
-            "se": 0.00037837860755078053,
-            "ci95_low": -0.00034658228130194843,
-            "ci95_high": 0.00144286418209502
+            "mean_diff": 0.00020302797683845788,
+            "se": 0.00027097165164196457,
+            "ci95_low": -0.0004377181621282832,
+            "ci95_high": 0.000843774115805199
           }
         },
-        "open_score": 1.3908394216889397
+        "open_score": 1.467607705051908
       },
       "pathfinder": {
         "n": 8,
@@ -2665,10 +2665,10 @@
           "none": 8
         },
         "median_n_rel": 0.0,
-        "median_wall_s": 0.04285904602147639,
+        "median_wall_s": 0.01592569449712755,
         "median_evals": 0.0,
-        "rmst_s": 69.63479380501667,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 39.346494238998275,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 2.6081675403477327,
           "bias_ess_median": 24.948065819837275,
@@ -2713,16 +2713,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.06313299473970065,
-          "se": 0.006424834036462552,
-          "ci95_low": -0.07832531311477875,
-          "ci95_high": -0.04794067636462254,
+          "mean_diff": -0.06327742958445459,
+          "se": 0.006395343519618738,
+          "ci95_low": -0.0784000139682118,
+          "ci95_high": -0.04815484520069737,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.38242499411570224,
-            "se": 0.058691485676311994,
-            "ci95_low": -0.5212083045079201,
-            "ci95_high": -0.24364168372348438
+            "mean_diff": -0.38277010708926035,
+            "se": 0.058641727220753954,
+            "ci95_low": -0.5214357574307439,
+            "ci95_high": -0.24410445674777684
           }
         },
         "open_score": -0.7918322571772152
@@ -2734,34 +2734,33 @@
         },
         "reliability": "ok",
         "rungs": {
-          "Intermediate": 4,
-          "Standard": 3,
-          "Precision": 1
+          "Intermediate": 7,
+          "Standard": 1
         },
-        "median_n_rel": 523.0,
-        "median_wall_s": 0.04776557150762528,
-        "median_evals": 19259.0,
-        "rmst_s": 34.84370799187318,
-        "rmst_precision_s": 60.93796930475235,
+        "median_n_rel": 250.0,
+        "median_wall_s": 0.024046281003393233,
+        "median_evals": 9477.0,
+        "rmst_s": 34.432802176374025,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
-          "bias_ess": 226.81643508378735,
-          "bias_ess_median": 591.3333311702139,
-          "worst_group": "halfspace",
+          "bias_ess": 186.79716388579365,
+          "bias_ess_median": 486.24147090115287,
+          "worst_group": "tanh_pair",
           "reliability": "ok",
-          "debiased_bias_ess": 862.5170924038372,
-          "mean_std_risk": 0.0017402030403534587,
-          "worst_bias_share": 0.5974699482767137,
-          "debiased_worst_risk": 0.0011593973137540934,
-          "debiased_worst_risk_se": 0.00047907587129058593
+          "debiased_bias_ess": 584.9793120226781,
+          "mean_std_risk": 0.002222224192751987,
+          "worst_bias_share": -0.13007310636581965,
+          "debiased_worst_risk": 0.0017094621629306999,
+          "debiased_worst_risk_se": 0.0008740933974892423
         },
         "seed_rung": [
           "Intermediate",
-          "Standard",
           "Intermediate",
           "Standard",
           "Intermediate",
-          "Standard",
-          "Precision",
+          "Intermediate",
+          "Intermediate",
+          "Intermediate",
           "Intermediate"
         ],
         "seed_diag_clean": [
@@ -2786,44 +2785,44 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.022861,
-          1.008667,
-          1.0111,
-          1.00384,
-          1.020268,
-          1.008736,
-          1.005539,
-          1.009333
+          1.02052,
+          1.024911,
+          1.010227,
+          1.020596,
+          1.013261,
+          1.02794,
+          1.016717,
+          1.016689
         ],
-        "median_max_rhat": 1.0090345,
+        "median_max_rhat": 1.0186185,
         "evals_source": "meter",
-        "median_grad_evals": 19259.0,
+        "median_grad_evals": 9477.0,
         "median_compile_s": 15.603,
         "seed_bias_ess": [
-          78.52454603404405,
-          149.39124575544537,
-          55.46633879258069,
-          136.67947424759728,
-          57.57683530953853,
-          75.90818429760662,
-          295.6228847915453,
-          90.38559729345036
+          46.600691560057975,
+          70.15103486986241,
+          129.47885033675513,
+          55.87539347674178,
+          45.3739606167469,
+          102.35933570038924,
+          73.2147962774617,
+          78.71280048920161
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0014260025822317767,
-          "se": 0.0003404693464319719,
-          "ci95_low": -0.0022310846557287625,
-          "ci95_high": -0.0006209205087347908,
+          "mean_diff": -0.0019864437374115277,
+          "se": 0.00026786649965763294,
+          "ci95_low": -0.0026198473586912367,
+          "ci95_high": -0.0013530401161318188,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.0007022100102473031,
-            "se": 0.0003915725552600689,
-            "ci95_low": -0.0016281319706734176,
-            "ci95_high": 0.00022371195017881142
+            "mean_diff": -0.001068617106580186,
+            "se": 0.0008053704751429403,
+            "ci95_low": -0.002973015663619986,
+            "ci95_high": 0.0008357814504596139
           }
         },
-        "open_score": 1.4778113680763054
+        "open_score": 1.5425312968940537
       }
     },
     "pdb_garch11": {
@@ -2851,10 +2850,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 1.8029557685076725,
+        "median_wall_s": 0.9019744085089769,
         "median_evals": 60569.0,
-        "rmst_s": 1.7324472961336141,
-        "rmst_precision_s": 1.7324472961336141,
+        "rmst_s": 0.9106543845027772,
+        "rmst_precision_s": 0.9106543845027772,
         "bias_ess": {
           "bias_ess": 527.251557600103,
           "bias_ess_median": 2850.6220156918644,
@@ -2886,8 +2885,8 @@
           true,
           true
         ],
-        "median_warmup_s": 0.9645,
-        "median_sampling_s": 0.7384999999999999,
+        "median_warmup_s": 0.4655,
+        "median_sampling_s": 0.3915,
         "median_warmup_evals": 33125.0,
         "median_sampling_evals": 27393.0,
         "seed_divs": [
@@ -2927,19 +2926,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -4.554737050552653e-05,
-          "se": 0.00012398186589024468,
-          "ci95_low": -0.0003387178973473233,
-          "ci95_high": 0.0002476231563362702,
+          "mean_diff": -3.0605909807092385e-05,
+          "se": 9.72878758879163e-05,
+          "ci95_low": -0.0002606551805176082,
+          "ci95_high": 0.00019944336090342338,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.0011254041515777974,
-            "se": 0.0006029259480413508,
-            "ci95_low": -0.002551097470230946,
-            "ci95_high": 0.0003002891670753514
+            "mean_diff": -0.0014087077363593575,
+            "se": 0.0005288038142913075,
+            "ci95_low": -0.0026591300599673497,
+            "ci95_high": -0.00015828541275136518
           }
         },
-        "open_score": 0.596309770896987
+        "open_score": 0.7467051993062362
       },
       "cmdstan_diag_e": {
         "n": 8,
@@ -2952,10 +2951,10 @@
           "Standard": 2
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 2.284276333026355,
+        "median_wall_s": 1.2638343914950383,
         "median_evals": 90614.0,
-        "rmst_s": 2.3566557708836626,
-        "rmst_precision_s": 19.273567085008835,
+        "rmst_s": 1.2573565374987083,
+        "rmst_precision_s": 10.781785758374099,
         "bias_ess": {
           "bias_ess": 764.5083018212896,
           "bias_ess_median": 2328.078809859429,
@@ -2987,8 +2986,8 @@
           true,
           true
         ],
-        "median_warmup_s": 1.127,
-        "median_sampling_s": 1.0965,
+        "median_warmup_s": 0.622,
+        "median_sampling_s": 0.5954999999999999,
         "median_warmup_evals": 46444.0,
         "median_sampling_evals": 43987.0,
         "seed_divs": [
@@ -3028,19 +3027,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -9.030574659002636e-05,
-          "se": 0.00018215743004035547,
-          "ci95_low": -0.0005210396232712668,
-          "ci95_high": 0.0003404281300912141,
+          "mean_diff": -7.536428589159221e-05,
+          "se": 0.00013485507528535062,
+          "ci95_low": -0.00039424586736170296,
+          "ci95_high": 0.00024351729557851854,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.00032762661152321783,
-            "se": 0.0003136731099260644,
-            "ci95_low": -0.00041409243128048324,
-            "ci95_high": 0.0010693456543269188
+            "mean_diff": 4.432302674165784e-05,
+            "se": 0.00018442130496539207,
+            "ci95_low": -0.00039176406348989695,
+            "ci95_high": 0.00048041011697321265
           }
         },
-        "open_score": 0.913005929417335
+        "open_score": 1.0415351648756153
       },
       "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker": {
         "n": 8,
@@ -3053,20 +3052,20 @@
           "Standard": 2
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 1.7033432890020777,
-        "median_evals": 57449.5,
-        "rmst_s": 1.6739506755184266,
-        "rmst_precision_s": 18.69309802839416,
+        "median_wall_s": 0.9239562104994548,
+        "median_evals": 48072.0,
+        "rmst_s": 0.9004092140003195,
+        "rmst_precision_s": 10.50545375337424,
         "bias_ess": {
-          "bias_ess": 732.311595838008,
-          "bias_ess_median": 2922.885757470596,
+          "bias_ess": 918.8600391244933,
+          "bias_ess_median": 2635.9735910398385,
           "worst_group": "rbf",
           "reliability": "ok",
-          "debiased_bias_ess": 1528.182678586284,
-          "mean_std_risk": 0.00040270241852712334,
-          "worst_bias_share": 0.20584141504900763,
-          "debiased_worst_risk": 0.0006543720289547426,
-          "debiased_worst_risk_se": 0.00029018810495276787
+          "debiased_bias_ess": 2694.9206155975003,
+          "mean_std_risk": 0.00041764387922555747,
+          "worst_bias_share": 0.14299597938226916,
+          "debiased_worst_risk": 0.0003710684441731826,
+          "debiased_worst_risk_se": 0.00016127239118847
         },
         "seed_rung": [
           "Precision",
@@ -3075,8 +3074,8 @@
           "Precision",
           "Standard",
           "Precision",
-          "Precision",
-          "Standard"
+          "Standard",
+          "Precision"
         ],
         "seed_diag_clean": [
           true,
@@ -3088,9 +3087,9 @@
           true,
           true
         ],
-        "median_warmup_s": 0.627765146,
-        "median_warmup_evals": 22417.5,
-        "median_sampling_evals": 35094.5,
+        "median_warmup_s": 0.2680971035,
+        "median_warmup_evals": 14507.0,
+        "median_sampling_evals": 33414.0,
         "seed_divs": [
           0,
           0,
@@ -3103,16 +3102,16 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.001066,
-          1.001765,
-          1.001859,
-          1.000947,
-          1.000144,
-          1.00052,
-          1.001923,
-          1.002251
+          1.00165,
+          1.002755,
+          1.002132,
+          1.002762,
+          1.00154,
+          1.001912,
+          1.000196,
+          1.00262
         ],
-        "median_max_rhat": 1.0014155,
+        "median_max_rhat": 1.002022,
         "evals_source": "worker_diagnostics",
         "routing": {
           "n": 8,
@@ -3123,21 +3122,21 @@
           "median_cgtt_rank": 0.0,
           "median_harmonic_rank": 0.0,
           "median_thin": 1.0,
-          "median_warmup_evals": 22417.5,
-          "median_total_evals": 57449.5
+          "median_warmup_evals": 14507.0,
+          "median_total_evals": 48072.0
         },
         "median_compile_s": 23.264,
         "seed_bias_ess": [
-          434.2519416345101,
-          360.265560381997,
-          1119.5837562093848,
-          427.88426394246903,
-          165.27448370322745,
-          204.62723190735738,
-          313.83696745945247,
-          458.01948762590956
+          469.14277022062595,
+          316.9229654753637,
+          566.2459925613563,
+          391.88637619271896,
+          279.1358108832152,
+          336.28947288036017,
+          337.6126870784194,
+          431.93154510189595
         ],
-        "open_score": 0.8259215466785744
+        "open_score": 1.0819322960167628
       },
       "numpyro": {
         "n": 8,
@@ -3157,10 +3156,10 @@
           "Standard": 2
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 2.1618890704994556,
+        "median_wall_s": 1.219314777998079,
         "median_evals": 59693.5,
-        "rmst_s": 2.037124003887584,
-        "rmst_precision_s": 18.855048830890155,
+        "rmst_s": 1.220135561125062,
+        "rmst_precision_s": 10.747980885749712,
         "bias_ess": {
           "bias_ess": 864.0361278961651,
           "bias_ess_median": 2866.426584038236,
@@ -3231,19 +3230,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": 4.946103954306375e-06,
-          "se": 0.00014152164862063802,
-          "ci95_low": -0.0003296994184994467,
-          "ci95_high": 0.0003395916264080595,
+          "mean_diff": 1.9887564652740575e-05,
+          "se": 0.00010380362793409754,
+          "ci95_low": -0.0002255690113635406,
+          "ci95_high": 0.00026534414066902177,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0004956099059398384,
-            "se": 0.0003655916772699038,
-            "ci95_low": -0.00036887704031305854,
-            "ci95_high": 0.0013600968521927353
+            "mean_diff": 0.0002123063211582784,
+            "se": 0.00016642874381740699,
+            "ci95_low": -0.00018123512263448478,
+            "ci95_high": 0.0006058477649510416
           }
         },
-        "open_score": 0.9830982948609803
+        "open_score": 1.1074570791081018
       },
       "pathfinder": {
         "n": 8,
@@ -3256,10 +3255,10 @@
           "Standard": 1
         },
         "median_n_rel": 250.0,
-        "median_wall_s": 0.04348286252934486,
+        "median_wall_s": 0.03125577799801249,
         "median_evals": 0.0,
-        "rmst_s": 60.94015098751697,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 34.43211361474823,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 122.2959819598376,
           "bias_ess_median": 338.94669249258345,
@@ -3304,19 +3303,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0027200528257030755,
-          "se": 0.00041583085941269363,
-          "ci95_low": -0.0037033365604310004,
-          "ci95_high": -0.0017367690909751506,
+          "mean_diff": -0.0027051113650046407,
+          "se": 0.00040810730702467955,
+          "ci95_low": -0.0036701318004474202,
+          "ci95_high": -0.0017400909295618612,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.004676744077908789,
-            "se": 0.0017912921080739822,
-            "ci95_low": -0.00891247683834729,
-            "ci95_high": -0.0004410113174702886
+            "mean_diff": -0.004960047662690348,
+            "se": 0.0017390982260474931,
+            "ci95_low": -0.009072361503904239,
+            "ci95_high": -0.000847733821476457
           }
         },
-        "open_score": 1.1669168683417253
+        "open_score": 1.2386107748132733
       },
       "walnutpie": {
         "n": 8,
@@ -3325,43 +3324,44 @@
         },
         "reliability": "ok",
         "rungs": {
-          "Intermediate": 1,
-          "Exploratory": 6,
+          "Intermediate": 4,
+          "Exploratory": 2,
+          "Precision": 1,
           "Standard": 1
         },
-        "median_n_rel": 62.0,
-        "median_wall_s": 0.3850896274961997,
-        "median_evals": 12507.5,
-        "rmst_s": 61.14476781424326,
-        "rmst_precision_s": 69.6348,
+        "median_n_rel": 250.0,
+        "median_wall_s": 0.3654714089934714,
+        "median_evals": 16089.0,
+        "rmst_s": 29.71422396237358,
+        "rmst_precision_s": 34.57057682974846,
         "bias_ess": {
-          "bias_ess": 35.27689748950567,
-          "bias_ess_median": 116.35489197169362,
-          "worst_group": "tanh",
+          "bias_ess": 55.34404648460333,
+          "bias_ess_median": 188.8382231098801,
+          "worst_group": "halfspace",
           "reliability": "ok",
-          "debiased_bias_ess": 54.6846861151503,
-          "mean_std_risk": 0.009134866497933892,
-          "worst_bias_share": 0.4667949574854034,
-          "debiased_worst_risk": 0.01828665520534005,
-          "debiased_worst_risk_se": 0.005269378453155484
+          "debiased_bias_ess": 184.9587746607064,
+          "mean_std_risk": 0.005685753952891063,
+          "worst_bias_share": 0.06970755118394582,
+          "debiased_worst_risk": 0.005406610212651052,
+          "debiased_worst_risk_se": 0.0032706726529656703
         },
         "seed_rung": [
           "Intermediate",
           "Exploratory",
+          "Precision",
           "Standard",
           "Exploratory",
-          "Exploratory",
-          "Exploratory",
-          "Exploratory",
-          "Exploratory"
+          "Intermediate",
+          "Intermediate",
+          "Intermediate"
         ],
         "seed_diag_clean": [
           true,
           false,
           true,
-          false,
           true,
           false,
+          true,
           false,
           false
         ],
@@ -3377,44 +3377,44 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.010301,
-          1.064518,
-          1.028558,
-          1.082854,
-          1.037826,
-          1.050265,
-          1.085471,
-          1.136365
+          1.018117,
+          1.062389,
+          1.036722,
+          1.013897,
+          1.090976,
+          1.033557,
+          1.050616,
+          1.066408
         ],
-        "median_max_rhat": 1.0573915,
+        "median_max_rhat": 1.043669,
         "evals_source": "meter",
-        "median_grad_evals": 12507.5,
+        "median_grad_evals": 16089.0,
         "median_compile_s": 23.264,
         "seed_bias_ess": [
-          48.15124559074874,
-          12.915271246886235,
-          109.62669689496413,
-          9.005138037752786,
-          20.43908155395197,
-          11.050085682405632,
-          17.12914565359921,
-          22.192107175920285
+          58.06886118548793,
+          9.810573673430799,
+          149.89919282682746,
+          173.25400306348857,
+          23.514634045013192,
+          34.052139554630735,
+          54.44346054358271,
+          43.184434729644785
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.00878518767913629,
-          "se": 0.0016885787605752944,
-          "ci95_low": -0.012778041967117116,
-          "ci95_high": -0.004792333391155464,
+          "mean_diff": -0.0052681100736655054,
+          "se": 0.0018751802889459168,
+          "ci95_low": -0.009702206861015784,
+          "ci95_high": -0.0008340132863152265,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.01806052373910617,
-            "se": 0.0052789010712618965,
-            "ci95_low": -0.03054314123397118,
-            "ci95_high": -0.0055779062442411625
+            "mean_diff": -0.00503554176847787,
+            "se": 0.0032905815852108528,
+            "ci95_low": -0.01281653078671208,
+            "ci95_high": 0.0027454472497563396
           }
         },
-        "open_score": -0.13106713817546858
+        "open_score": 0.7015957681804639
       }
     },
     "pdb_gp_regr": {
@@ -3442,10 +3442,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.4484708620002493,
+        "median_wall_s": 0.271674557501683,
         "median_evals": 37256.5,
-        "rmst_s": 0.5269764831318753,
-        "rmst_precision_s": 0.5269764831318753,
+        "rmst_s": 0.27052185862339684,
+        "rmst_precision_s": 0.27052185862339684,
         "bias_ess": {
           "bias_ess": 1109.2056305556396,
           "bias_ess_median": 4000.0,
@@ -3477,8 +3477,8 @@
           true,
           true
         ],
-        "median_warmup_s": 0.1995,
-        "median_sampling_s": 0.2,
+        "median_warmup_s": 0.12,
+        "median_sampling_s": 0.12,
         "median_warmup_evals": 18399.0,
         "median_sampling_evals": 18815.0,
         "seed_divs": [
@@ -3518,19 +3518,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -5.986779650729285e-06,
-          "se": 5.683305538348487e-05,
-          "ci95_low": -0.00014037560070263345,
-          "ci95_high": 0.00012840204140117487,
+          "mean_diff": -3.531772849292383e-06,
+          "se": 4.223076701248994e-05,
+          "ci95_low": -0.00010339166869039063,
+          "ci95_high": 9.632812299180587e-05,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0002891566086270173,
-            "se": 0.0002499100093616539,
-            "ci95_low": -0.00030178666022532923,
-            "ci95_high": 0.0008800998774793639
+            "mean_diff": -0.0001268961145002522,
+            "se": 0.00015773023854240487,
+            "ci95_low": -0.0004998688617671376,
+            "ci95_high": 0.0002460766327666332
           }
         },
-        "open_score": 1.2708348133528409
+        "open_score": 1.379677444853107
       },
       "cmdstan_diag_e": {
         "n": 8,
@@ -3542,10 +3542,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.4475462534755934,
+        "median_wall_s": 0.2752529154968215,
         "median_evals": 36263.0,
-        "rmst_s": 0.4605886951103457,
-        "rmst_precision_s": 0.4605886951103457,
+        "rmst_s": 0.27445765374795883,
+        "rmst_precision_s": 0.27445765374795883,
         "bias_ess": {
           "bias_ess": 1539.1044110213809,
           "bias_ess_median": 3991.7726567740197,
@@ -3577,8 +3577,8 @@
           true,
           true
         ],
-        "median_warmup_s": 0.188,
-        "median_sampling_s": 0.194,
+        "median_warmup_s": 0.114,
+        "median_sampling_s": 0.11549999999999999,
         "median_warmup_evals": 17810.0,
         "median_sampling_evals": 18458.0,
         "seed_divs": [
@@ -3618,19 +3618,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -2.906619289476702e-05,
-          "se": 5.8389173895358934e-05,
-          "ci95_low": -0.00016713464951820104,
-          "ci95_high": 0.00010900226372866701,
+          "mean_diff": -2.6611186093330114e-05,
+          "se": 5.445953778657182e-05,
+          "ci95_low": -0.00015538752987399147,
+          "ci95_high": 0.00010216515768733123,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0004176574907126445,
-            "se": 0.00032306520100981853,
-            "ci95_low": -0.00034627031844086995,
-            "ci95_high": 0.001181585299866159
+            "mean_diff": 1.6047675853749814e-06,
+            "se": 0.00014660293705789538,
+            "ci95_low": -0.0003450560927364549,
+            "ci95_high": 0.00034826562790720486
           }
         },
-        "open_score": 1.3250960348874052
+        "open_score": 1.4306490339601852
       },
       "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker": {
         "n": 8,
@@ -3642,20 +3642,20 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.392136748007033,
-        "median_evals": 36720.0,
-        "rmst_s": 0.40967383325187257,
-        "rmst_precision_s": 0.40967383325187257,
+        "median_wall_s": 0.19953277400054503,
+        "median_evals": 31570.0,
+        "rmst_s": 0.19445732224994572,
+        "rmst_precision_s": 0.19445732224994572,
         "bias_ess": {
-          "bias_ess": 1301.4284431236827,
+          "bias_ess": 1398.6970382972027,
           "bias_ess_median": 4000.0,
           "worst_group": "tanh_pair",
           "reliability": "ok",
-          "debiased_bias_ess": 1640.7876188560922,
-          "mean_std_risk": 0.00022457402403184748,
-          "worst_bias_share": -0.1687579670834236,
-          "debiased_worst_risk": 0.0006094633994722425,
-          "debiased_worst_risk_se": 0.00022959297680985252
+          "debiased_bias_ess": 4000.0,
+          "mean_std_risk": 0.00022702903083328434,
+          "worst_bias_share": -0.11361848073798776,
+          "debiased_worst_risk": 0.00019341067634497295,
+          "debiased_worst_risk_se": 8.475953310479634e-05
         },
         "seed_rung": [
           "Precision",
@@ -3677,9 +3677,9 @@
           true,
           true
         ],
-        "median_warmup_s": 0.1473881105,
-        "median_warmup_evals": 15997.5,
-        "median_sampling_evals": 20693.5,
+        "median_warmup_s": 0.066824367,
+        "median_warmup_evals": 10855.0,
+        "median_sampling_evals": 20762.0,
         "seed_divs": [
           0,
           0,
@@ -3692,16 +3692,16 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.005059,
-          1.001577,
-          1.001191,
-          1.000822,
-          1.001578,
-          1.001514,
-          1.00093,
-          1.001109
+          1.002948,
+          1.000641,
+          1.002009,
+          1.00108,
+          1.001682,
+          1.001466,
+          1.001148,
+          1.00281
         ],
-        "median_max_rhat": 1.0013524999999999,
+        "median_max_rhat": 1.001574,
         "evals_source": "worker_diagnostics",
         "routing": {
           "n": 8,
@@ -3712,21 +3712,21 @@
           "median_cgtt_rank": 0.0,
           "median_harmonic_rank": 0.0,
           "median_thin": 1.0,
-          "median_warmup_evals": 15997.5,
-          "median_total_evals": 36720.0
+          "median_warmup_evals": 10855.0,
+          "median_total_evals": 31570.0
         },
         "median_compile_s": 28.34,
         "seed_bias_ess": [
-          579.546687337904,
-          688.6491924163115,
-          511.89396394635645,
-          853.9075717275879,
-          512.8207655337304,
-          431.51852898452734,
-          451.2877518760595,
-          1152.4503305302308
+          701.9496751229651,
+          954.02222206894,
+          602.5135868710281,
+          365.8232270516685,
+          365.0595461684381,
+          599.4421513295716,
+          562.9702772706042,
+          484.6945887660417
         ],
-        "open_score": 1.1602924158382715
+        "open_score": 1.5005078776487664
       },
       "numpyro": {
         "n": 8,
@@ -3745,10 +3745,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 0.42171637096907943,
+        "median_wall_s": 0.2359792275019572,
         "median_evals": 27865.5,
-        "rmst_s": 0.4692382679932052,
-        "rmst_precision_s": 0.4692382679932052,
+        "rmst_s": 0.23530274462609668,
+        "rmst_precision_s": 0.23530274462609668,
         "bias_ess": {
           "bias_ess": 1064.1570517339685,
           "bias_ess_median": 4000.0,
@@ -3819,19 +3819,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": 6.71036734579849e-05,
-          "se": 7.264117875783606e-05,
-          "ci95_low": -0.00010466541949708083,
-          "ci95_high": 0.00023887276641305064,
+          "mean_diff": 6.955868025942182e-05,
+          "se": 3.690569550207889e-05,
+          "ci95_low": -1.7709422346692656e-05,
+          "ci95_high": 0.00015682678286553628,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.00033024751854551716,
-            "se": 0.0005820817959404376,
-            "ci95_low": -0.0017066522496369581,
-            "ci95_high": 0.0010461572125459238
+            "mean_diff": -0.0007463002416727867,
+            "se": 0.0003989222588519892,
+            "ci95_low": -0.0016896014894543744,
+            "ci95_high": 0.0001970010061088011
           }
         },
-        "open_score": 1.0504776355077627
+        "open_score": 1.1765509782556656
       },
       "pathfinder": {
         "n": 8,
@@ -3844,10 +3844,10 @@
           "Standard": 6
         },
         "median_n_rel": 1000.0,
-        "median_wall_s": 0.033417039492633194,
+        "median_wall_s": 0.020293078501708806,
         "median_evals": 0.0,
-        "rmst_s": 0.03436769399559125,
-        "rmst_precision_s": 52.2348184545117,
+        "rmst_s": 0.021201262748945737,
+        "rmst_precision_s": 29.514693514747705,
         "bias_ess": {
           "bias_ess": 337.1450716692434,
           "bias_ess_median": 981.3748656515984,
@@ -3892,19 +3892,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0008060251069129325,
-          "se": 0.00015435191692196877,
-          "ci95_low": -0.0011710093929464544,
-          "ci95_high": -0.0004410408208794106,
+          "mean_diff": -0.0008035701001114957,
+          "se": 0.0001364540009884642,
+          "ci95_low": -0.0011262325400756838,
+          "ci95_high": -0.00048090766014730746,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.001369174330252995,
-            "se": 0.0007150043587612434,
-            "ci95_low": -0.0030598909769743786,
-            "ci95_high": 0.00032154231646838857
+            "mean_diff": -0.0017852270533802647,
+            "se": 0.0006400168002055312,
+            "ci95_low": -0.0032986263005730775,
+            "ci95_high": -0.0002718278061874522
           }
         },
-        "open_score": 1.439317873117858
+        "open_score": 1.547627891379551
       },
       "walnutpie": {
         "n": 8,
@@ -3913,34 +3913,34 @@
         },
         "reliability": "ok",
         "rungs": {
-          "Standard": 4,
-          "Intermediate": 4
+          "Intermediate": 3,
+          "Standard": 5
         },
-        "median_n_rel": 269.0,
-        "median_wall_s": 0.11054060398600996,
-        "median_evals": 7342.0,
-        "rmst_s": 34.880744445006805,
-        "rmst_precision_s": 69.6348,
+        "median_n_rel": 656.0,
+        "median_wall_s": 0.08875136550341267,
+        "median_evals": 12860.0,
+        "rmst_s": 14.809423787874039,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
-          "bias_ess": 88.67649935372413,
-          "bias_ess_median": 339.9941943814694,
-          "worst_group": "halfspace",
+          "bias_ess": 165.35143728671392,
+          "bias_ess_median": 516.2802048218816,
+          "worst_group": "rbf",
           "reliability": "ok",
-          "debiased_bias_ess": 88.67649935372413,
-          "mean_std_risk": 0.003226611546999767,
-          "worst_bias_share": 0.31121507279742533,
-          "debiased_worst_risk": 0.011276944932287782,
-          "debiased_worst_risk_se": 0.0038584516783914764
+          "debiased_bias_ess": 998.099992466767,
+          "mean_std_risk": 0.0021867273849756307,
+          "worst_bias_share": 0.23954112480632722,
+          "debiased_worst_risk": 0.001001903624433998,
+          "debiased_worst_risk_se": 0.00032407170109551654
         },
         "seed_rung": [
-          "Standard",
           "Intermediate",
           "Standard",
           "Intermediate",
           "Standard",
-          "Intermediate",
           "Standard",
-          "Intermediate"
+          "Standard",
+          "Intermediate",
+          "Standard"
         ],
         "seed_diag_clean": [
           true,
@@ -3964,44 +3964,44 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.004703,
-          1.039059,
-          1.007323,
-          1.026058,
-          1.005197,
-          1.006891,
-          1.008328,
-          1.040046
+          1.012706,
+          1.010352,
+          1.027803,
+          1.00262,
+          1.013109,
+          1.00743,
+          1.02656,
+          1.005766
         ],
-        "median_max_rhat": 1.0078255,
+        "median_max_rhat": 1.011529,
         "evals_source": "meter",
-        "median_grad_evals": 7342.0,
+        "median_grad_evals": 12860.0,
         "median_compile_s": 28.34,
         "seed_bias_ess": [
-          94.2460546695475,
-          65.99391241159587,
-          99.73641949682505,
-          86.43022230831394,
-          29.491020805044116,
-          51.70995538298831,
-          39.73009992526541,
-          46.59210005477551
+          31.81205990288888,
+          102.05412292279442,
+          47.60513392963041,
+          85.8186527589289,
+          175.5152499246348,
+          100.31049749030251,
+          46.05502548268668,
+          266.97039995408073
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0029737390272623235,
-          "se": 0.0004520495154056575,
-          "ci95_low": -0.004042666274311307,
-          "ci95_high": -0.0019048117802133399,
+          "mean_diff": -0.001959698354142346,
+          "se": 0.00048431686503298956,
+          "ci95_low": -0.003104925758654742,
+          "ci95_high": -0.0008144709496299494,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.011346723657160978,
-            "se": 0.0038740354202685024,
-            "ci95_low": -0.02050736176345732,
-            "ci95_high": -0.0021860855508646342
+            "mean_diff": -0.0008084929480890251,
+            "se": 0.00029868152407349475,
+            "ci95_low": -0.0015147625234159046,
+            "ci95_high": -0.0001022233727621455
           }
         },
-        "open_score": -0.026095729843325196
+        "open_score": 1.3749845064680046
       }
     },
     "pdb_low_dim_gauss_mix": {
@@ -4030,10 +4030,10 @@
           "Standard": 2
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 15.360847741976613,
+        "median_wall_s": 9.656790150998859,
         "median_evals": 48460.0,
-        "rmst_s": 17.07826017300249,
-        "rmst_precision_s": 28.85301061613427,
+        "rmst_s": 10.495952459999899,
+        "rmst_precision_s": 17.010684445749575,
         "bias_ess": {
           "bias_ess": 1127.9117731706303,
           "bias_ess_median": 3999.9999999999995,
@@ -4065,8 +4065,8 @@
           true,
           true
         ],
-        "median_warmup_s": 8.1,
-        "median_sampling_s": 7.1615,
+        "median_warmup_s": 5.1315,
+        "median_sampling_s": 4.4605,
         "median_warmup_evals": 26149.5,
         "median_sampling_evals": 22492.0,
         "seed_divs": [
@@ -4106,16 +4106,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -9.710445295382748e-07,
-          "se": 6.260642814971843e-05,
-          "ci95_low": -0.00014901172283796364,
-          "ci95_high": 0.00014706963377888706,
+          "mean_diff": 2.357780647265219e-06,
+          "se": 7.429760411182245e-05,
+          "ci95_low": -0.00017332813587078992,
+          "ci95_high": 0.00017804369716532034,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 1.4149552389383532e-05,
-            "se": 0.00026941766048144567,
-            "ci95_low": -0.0006229219813924337,
-            "ci95_high": 0.0006512210861712008
+            "mean_diff": -0.0001994041092233499,
+            "se": 0.00030725899689365956,
+            "ci95_low": -0.0009259561847981692,
+            "ci95_high": 0.0005271479663514694
           }
         },
         "open_score": 0.6161090285645524
@@ -4130,10 +4130,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 18.052661629510112,
+        "median_wall_s": 10.794400980499631,
         "median_evals": 55606.0,
-        "rmst_s": 23.490462073248636,
-        "rmst_precision_s": 23.490462073248636,
+        "rmst_s": 14.285136322749167,
+        "rmst_precision_s": 14.285136322749167,
         "bias_ess": {
           "bias_ess": 1290.2305864782802,
           "bias_ess_median": 3999.9999999999995,
@@ -4165,8 +4165,8 @@
           true,
           true
         ],
-        "median_warmup_s": 9.528,
-        "median_sampling_s": 8.457,
+        "median_warmup_s": 5.8255,
+        "median_sampling_s": 5.009499999999999,
         "median_warmup_evals": 30214.5,
         "median_sampling_evals": 25645.0,
         "seed_divs": [
@@ -4206,16 +4206,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -9.733839398747379e-06,
-          "se": 5.6363374769615876e-05,
-          "ci95_low": -0.00014301204228059394,
-          "ci95_high": 0.00012354436348309915,
+          "mean_diff": -6.405014221943919e-06,
+          "se": 5.496728598637482e-05,
+          "ci95_low": -0.000136381991709562,
+          "ci95_high": 0.00012357196326567415,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0002955868838639188,
-            "se": 0.00016844915165966422,
-            "ci95_low": -0.00010273206531075406,
-            "ci95_high": 0.0006939058330385918
+            "mean_diff": 8.203322225118541e-05,
+            "se": 0.00017658588148514097,
+            "ci95_low": -0.0003355260355974681,
+            "ci95_high": 0.0004995924800998389
           }
         },
         "open_score": 0.758272960816258
@@ -4230,20 +4230,20 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 12.005381928494899,
-        "median_evals": 44949.0,
-        "rmst_s": 12.457323973874736,
-        "rmst_precision_s": 12.457323973874736,
+        "median_wall_s": 5.144018560000404,
+        "median_evals": 30150.5,
+        "rmst_s": 5.271072251372971,
+        "rmst_precision_s": 5.271072251372971,
         "bias_ess": {
-          "bias_ess": 1204.691996451656,
-          "bias_ess_median": 4000.0,
+          "bias_ess": 1037.301364529272,
+          "bias_ess_median": 3999.9999999999995,
           "worst_group": "tanh_pair",
           "reliability": "ok",
-          "debiased_bias_ess": 1666.6847399841008,
-          "mean_std_risk": 0.0002485745925707131,
-          "worst_bias_share": 0.6729227217089723,
-          "debiased_worst_risk": 0.0005999934936762782,
-          "debiased_worst_risk_se": 0.00019212339218870587
+          "debiased_bias_ess": 2587.724962667833,
+          "mean_std_risk": 0.00025190341774751653,
+          "worst_bias_share": 0.8708538081384745,
+          "debiased_worst_risk": 0.0003864398320635447,
+          "debiased_worst_risk_se": 0.0001383859924014868
         },
         "seed_rung": [
           "Precision",
@@ -4265,9 +4265,9 @@
           true,
           true
         ],
-        "median_warmup_s": 5.156235984,
-        "median_warmup_evals": 19132.0,
-        "median_sampling_evals": 25873.0,
+        "median_warmup_s": 1.9899645735,
+        "median_warmup_evals": 12670.0,
+        "median_sampling_evals": 17650.0,
         "seed_divs": [
           0,
           0,
@@ -4280,16 +4280,16 @@
         ],
         "median_divs": 0.0,
         "seed_max_rhat": [
-          1.00208,
-          1.000383,
-          1.000917,
-          1.00163,
-          1.000921,
-          1.002407,
-          1.001252,
-          1.001278
+          1.00265,
+          1.001192,
+          1.001537,
+          1.004238,
+          1.001305,
+          1.001709,
+          1.002995,
+          1.001707
         ],
-        "median_max_rhat": 1.001265,
+        "median_max_rhat": 1.0017079999999998,
         "evals_source": "worker_diagnostics",
         "routing": {
           "n": 8,
@@ -4300,21 +4300,21 @@
           "median_cgtt_rank": 0.0,
           "median_harmonic_rank": 0.0,
           "median_thin": 1.0,
-          "median_warmup_evals": 19132.0,
-          "median_total_evals": 44949.0
+          "median_warmup_evals": 12670.0,
+          "median_total_evals": 30150.5
         },
         "median_compile_s": 22.781,
         "seed_bias_ess": [
-          362.34029213249573,
-          583.3973951020437,
-          479.63725111704247,
-          640.4179725483066,
-          370.3213429571167,
-          455.845124339748,
-          659.0767684207302,
-          673.8396660165405
+          749.2655299359566,
+          896.0994759077911,
+          495.497404565631,
+          696.5128874831333,
+          447.2556974691474,
+          330.5356570596388,
+          515.2206785813538,
+          436.74428950690486
         ],
-        "open_score": 0.6109267295380203
+        "open_score": 0.7064590576476363
       },
       "numpyro": {
         "n": 8,
@@ -4333,10 +4333,10 @@
           "Precision": 8
         },
         "median_n_rel": 4000.0,
-        "median_wall_s": 12.180981352983508,
+        "median_wall_s": 7.547081553493626,
         "median_evals": 41298.0,
-        "rmst_s": 12.332244808865653,
-        "rmst_precision_s": 12.332244808865653,
+        "rmst_s": 7.592964410498098,
+        "rmst_precision_s": 7.592964410498098,
         "bias_ess": {
           "bias_ess": 743.5874904684208,
           "bias_ess_median": 4000.0,
@@ -4407,16 +4407,16 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -2.1950951063878786e-05,
-          "se": 8.976125302809507e-05,
-          "ci95_low": -0.00023420258682746862,
-          "ci95_high": 0.00019030068469971104,
+          "mean_diff": -1.8622125887075326e-05,
+          "se": 8.28631968742096e-05,
+          "ci95_low": -0.0002145624507803387,
+          "ci95_high": 0.00017731819900618806,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.0007448381674508512,
-            "se": 0.00045796035221039116,
-            "ci95_low": -0.001827742322555515,
-            "ci95_high": 0.0003380659876538127
+            "mean_diff": -0.0009583918290635847,
+            "se": 0.0003819126074314256,
+            "ci95_low": -0.0018614716425849683,
+            "ci95_high": -5.531201554220117e-05
           }
         },
         "open_score": 0.43566603746612564
@@ -4431,10 +4431,10 @@
           "Standard": 8
         },
         "median_n_rel": 1000.0,
-        "median_wall_s": 0.6785153459932189,
+        "median_wall_s": 0.47091847650153795,
         "median_evals": 0.0,
-        "rmst_s": 0.7336291156170773,
-        "rmst_precision_s": 69.63479380501667,
+        "rmst_s": 0.47019292975164717,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
           "bias_ess": 336.7446908116544,
           "bias_ess_median": 760.962346414758,
@@ -4479,19 +4479,19 @@
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.0011461721082403507,
-          "se": 0.00013448590101313967,
-          "ci95_low": -0.0014641807312733273,
-          "ci95_high": -0.0008281634852073741,
+          "mean_diff": -0.0011428432830635474,
+          "se": 0.00012978969499828933,
+          "ci95_low": -0.001449747143463333,
+          "ci95_high": -0.0008359394226637618,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": 0.0002188395299330858,
-            "se": 0.000264318870011735,
-            "ci95_low": -0.00040617528025026347,
-            "ci95_high": 0.000843854340116435
+            "mean_diff": 5.285868320352362e-06,
+            "se": 0.0003061156597406196,
+            "ci95_low": -0.0007185626444946415,
+            "ci95_high": 0.0007291343811353464
           }
         },
-        "open_score": 1.143154944642648
+        "open_score": 1.2224619167514692
       },
       "walnutpie": {
         "n": 8,
@@ -4501,30 +4501,31 @@
         "reliability": "silent_fail",
         "rungs": {
           "Exploratory": 2,
-          "Intermediate": 5,
-          "none": 1
+          "Intermediate": 4,
+          "none": 1,
+          "Standard": 1
         },
         "median_n_rel": 250.0,
-        "median_wall_s": 15.805605134519283,
-        "median_evals": 48897.5,
-        "rmst_s": 69.6348,
-        "rmst_precision_s": 69.6348,
+        "median_wall_s": 11.563753622998775,
+        "median_evals": 48818.5,
+        "rmst_s": 35.97063733824689,
+        "rmst_precision_s": 39.346494238998275,
         "bias_ess": {
-          "bias_ess": 8.963628945216097,
-          "bias_ess_median": 59.53365804371528,
-          "worst_group": "tanh",
+          "bias_ess": 7.075669308105354,
+          "bias_ess_median": 43.995767004775644,
+          "worst_group": "tanh_pair",
           "reliability": "silent_fail",
-          "debiased_bias_ess": 10.159312664326034,
-          "mean_std_risk": 0.02869774191423448,
-          "worst_bias_share": -0.10894564823303513,
-          "debiased_worst_risk": 0.0984318558785433,
-          "debiased_worst_risk_se": 0.09235124941585636
+          "debiased_bias_ess": 140.20760287466445,
+          "mean_std_risk": 0.032890782132626355,
+          "worst_bias_share": -0.07071755659614899,
+          "debiased_worst_risk": 0.0071322808428151245,
+          "debiased_worst_risk_se": 0.0030300769283604155
         },
         "seed_rung": [
           "Exploratory",
           "Intermediate",
           "none",
-          "Intermediate",
+          "Standard",
           "Intermediate",
           "Intermediate",
           "Intermediate",
@@ -4553,51 +4554,51 @@
         "median_divs": 0.0,
         "seed_max_rhat": [
           1.137548,
-          1.027256,
+          1.029402,
           1.571364,
           1.037472,
-          1.038007,
+          1.039217,
           1.056916,
-          1.067515,
+          1.064271,
           1.211045
         ],
-        "median_max_rhat": 1.0622155,
+        "median_max_rhat": 1.0605935,
         "evals_source": "meter",
-        "median_grad_evals": 48897.5,
+        "median_grad_evals": 48818.5,
         "median_compile_s": 22.781,
         "seed_bias_ess": [
-          19.183058240081504,
-          44.22732183040683,
-          1.2240184473558697,
-          82.83084311881395,
-          59.068775290859406,
-          52.65991177450819,
-          23.90955543519817,
-          10.064331248944262
+          10.205361757926372,
+          37.31966484125792,
+          0.9252844460829505,
+          60.829949873741555,
+          60.163198523316495,
+          29.2732363872646,
+          18.012825026619954,
+          6.842415089343912
         ],
         "paired_risk_vs_numenomics": {
           "n_blocks": 8,
-          "mean_diff": -0.02846376571664732,
-          "se": 0.022212106123676797,
-          "ci95_low": -0.08098705053564606,
-          "ci95_high": 0.02405951910235142,
+          "mean_diff": -0.03263887871487884,
+          "se": 0.02470220441041098,
+          "ci95_low": -0.09105031033153888,
+          "ci95_high": 0.025772552901781196,
           "cross_fitted_worst": {
             "n_blocks": 8,
-            "mean_diff": -0.0964484474179033,
-            "se": 0.09251227288046257,
-            "ci95_low": -0.3152052114410145,
-            "ci95_high": 0.1223083166052079
+            "mean_diff": -0.006745841010751581,
+            "se": 0.0030996257183815174,
+            "ci95_low": -0.014075291155297223,
+            "ci95_high": 0.0005836091337940606
           }
         },
-        "open_score": -0.4965678367833339
+        "open_score": 0.07338578212554807
       }
     }
   },
   "rankings": {
     "pdb_blr": [
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "nutpie",
       "cmdstan_dense_e",
-      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "cmdstan_diag_e",
       "pathfinder",
       "walnutpie"
@@ -4605,23 +4606,23 @@
     "pdb_eight_schools_centered": [
       "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "cmdstan_dense_e",
+      "walnutpie",
       "cmdstan_diag_e",
       "nutpie",
-      "walnutpie",
       "pathfinder"
     ],
     "pdb_eight_schools_noncentered": [
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "nutpie",
       "cmdstan_dense_e",
       "cmdstan_diag_e",
-      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "walnutpie",
       "pathfinder"
     ],
     "pdb_garch11": [
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "nutpie",
       "cmdstan_diag_e",
-      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "cmdstan_dense_e",
       "pathfinder",
       "walnutpie"
@@ -4636,8 +4637,8 @@
     ],
     "pdb_low_dim_gauss_mix": [
       "cmdstan_diag_e",
-      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "cmdstan_dense_e",
+      "numenomics:/home/m0hawk/sandbox/numenomics/numenomics/target/release/numenomics-worker",
       "nutpie",
       "pathfinder",
       "walnutpie"
@@ -4647,10 +4648,10 @@
     [
       "b0000-m0",
       "ok",
-      "Intermediate",
-      250,
-      0.3896,
-      252078,
+      "Standard",
+      1000,
+      0.8412,
+      833415,
       0
     ],
     [
@@ -4658,17 +4659,17 @@
       "ok",
       "Intermediate",
       250,
-      0.2227,
+      0.1311,
       90510,
       0
     ],
     [
       "b0000-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.2527,
-      101088,
+      null,
+      0,
+      0.1531,
+      91400,
       0
     ],
     [
@@ -4676,7 +4677,7 @@
       "ok",
       "Exploratory",
       62,
-      0.3348,
+      0.2198,
       164664,
       0
     ],
@@ -4685,7 +4686,7 @@
       "ok",
       "Intermediate",
       250,
-      0.6176,
+      0.2486,
       166259,
       0
     ],
@@ -4694,7 +4695,7 @@
       "ok",
       null,
       0,
-      0.1888,
+      0.1071,
       0,
       0
     ],
@@ -4730,7 +4731,7 @@
       "ok",
       "Precision",
       4000,
-      0.1877,
+      0.1398,
       58776,
       0
     ],
@@ -4739,8 +4740,8 @@
       "ok",
       "Intermediate",
       250,
-      0.0359,
-      8964,
+      0.023,
+      9141,
       0
     ],
     [
@@ -4748,7 +4749,7 @@
       "ok",
       "Precision",
       4000,
-      0.2515,
+      0.1773,
       72291,
       0
     ],
@@ -4757,7 +4758,7 @@
       "ok",
       "Precision",
       4000,
-      0.2823,
+      0.1929,
       78545,
       0
     ],
@@ -4766,7 +4767,7 @@
       "ok",
       null,
       0,
-      0.0251,
+      0.0153,
       0,
       0
     ],
@@ -4802,17 +4803,17 @@
       "ok",
       "Precision",
       4000,
-      0.4623,
-      67847,
+      0.2294,
+      56691,
       0
     ],
     [
       "b0002-m2",
       "ok",
-      "Standard",
-      660,
-      0.1551,
-      14833,
+      "Intermediate",
+      250,
+      0.1172,
+      14844,
       0
     ],
     [
@@ -4820,7 +4821,7 @@
       "ok",
       "Precision",
       4000,
-      0.3845,
+      0.265,
       35186,
       0
     ],
@@ -4829,7 +4830,7 @@
       "ok",
       "Precision",
       4000,
-      0.4419,
+      0.2732,
       37290,
       0
     ],
@@ -4838,7 +4839,7 @@
       "ok",
       "Precision",
       1000,
-      0.028,
+      0.0195,
       0,
       0
     ],
@@ -4874,8 +4875,8 @@
       "ok",
       "Precision",
       4000,
-      0.497,
-      36614,
+      0.2025,
+      32062,
       0
     ],
     [
@@ -4883,7 +4884,7 @@
       "ok",
       "Precision",
       4000,
-      0.321,
+      0.24,
       27333,
       0
     ],
@@ -4892,7 +4893,7 @@
       "ok",
       "Precision",
       4000,
-      2.5975,
+      1.2768,
       90106,
       0
     ],
@@ -4901,7 +4902,7 @@
       "ok",
       "Precision",
       4000,
-      2.0175,
+      0.9004,
       62954,
       0
     ],
@@ -4910,7 +4911,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0926,
+      0.0311,
       0,
       0
     ],
@@ -4946,8 +4947,8 @@
       "ok",
       "Precision",
       4000,
-      1.8097,
-      57774,
+      0.7047,
+      37062,
       0
     ],
     [
@@ -4955,7 +4956,7 @@
       "ok",
       "Precision",
       4000,
-      2.1917,
+      1.2202,
       59501,
       0
     ],
@@ -4964,8 +4965,8 @@
       "ok",
       "Intermediate",
       250,
-      0.493,
-      21411,
+      0.3775,
+      17142,
       0
     ],
     [
@@ -4973,7 +4974,7 @@
       "ok",
       "Precision",
       4000,
-      14.26,
+      9.7545,
       48543,
       0
     ],
@@ -4982,7 +4983,7 @@
       "ok",
       "Standard",
       1000,
-      0.687,
+      0.4745,
       0,
       0
     ],
@@ -5018,8 +5019,8 @@
       "ok",
       "Precision",
       4000,
-      15.2214,
-      45066,
+      6.5625,
+      38289,
       0
     ],
     [
@@ -5027,7 +5028,7 @@
       "ok",
       "Precision",
       4000,
-      12.3788,
+      7.8144,
       41600,
       0
     ],
@@ -5036,8 +5037,8 @@
       "ok",
       "Exploratory",
       62,
-      13.4004,
-      36527,
+      8.7777,
+      36515,
       0
     ],
     [
@@ -5045,7 +5046,7 @@
       "ok",
       "Precision",
       4000,
-      18.5064,
+      10.969,
       56086,
       0
     ],
@@ -5054,7 +5055,7 @@
       "ok",
       "Standard",
       1000,
-      0.0345,
+      0.0174,
       0,
       0
     ],
@@ -5090,8 +5091,8 @@
       "ok",
       "Precision",
       4000,
-      0.3954,
-      74025,
+      0.1526,
+      67269,
       0
     ],
     [
@@ -5099,7 +5100,7 @@
       "ok",
       "Precision",
       4000,
-      0.1959,
+      0.1478,
       51374,
       0
     ],
@@ -5108,7 +5109,7 @@
       "ok",
       null,
       0,
-      0.3868,
+      0.3278,
       206350,
       0
     ],
@@ -5117,7 +5118,7 @@
       "ok",
       "Standard",
       1000,
-      0.3918,
+      0.2516,
       121298,
       0
     ],
@@ -5126,7 +5127,7 @@
       "ok",
       "Precision",
       4000,
-      0.5074,
+      0.277,
       118791,
       0
     ],
@@ -5160,10 +5161,10 @@
     [
       "b0006-m0",
       "ok",
-      "Standard",
-      1000,
-      0.5894,
-      185324,
+      "Precision",
+      4000,
+      0.3336,
+      169320,
       0
     ],
     [
@@ -5171,17 +5172,17 @@
       "ok",
       "Intermediate",
       250,
-      0.2354,
+      0.1594,
       130379,
       0
     ],
     [
       "b0006-m2",
       "ok",
-      "Standard",
-      1000,
-      0.1838,
-      90072,
+      "Intermediate",
+      250,
+      0.1007,
+      86029,
       0
     ],
     [
@@ -5189,7 +5190,7 @@
       "ok",
       "Standard",
       1000,
-      0.332,
+      0.2244,
       180885,
       0
     ],
@@ -5198,7 +5199,7 @@
       "ok",
       "Intermediate",
       250,
-      0.5524,
+      0.254,
       174480,
       0
     ],
@@ -5207,7 +5208,7 @@
       "ok",
       null,
       0,
-      0.2704,
+      0.1077,
       0,
       0
     ],
@@ -5232,10 +5233,10 @@
     [
       "b0007-m0",
       "ok",
-      "Standard",
-      1000,
-      0.9441,
-      68240,
+      "Precision",
+      4000,
+      0.2325,
+      55520,
       0
     ],
     [
@@ -5243,17 +5244,17 @@
       "ok",
       "Precision",
       4000,
-      0.2138,
+      0.1326,
       57805,
       0
     ],
     [
       "b0007-m2",
       "ok",
-      "Standard",
-      1000,
-      0.0627,
-      29309,
+      "Intermediate",
+      250,
+      0.0213,
+      8671,
       0
     ],
     [
@@ -5261,7 +5262,7 @@
       "ok",
       "Precision",
       4000,
-      0.2633,
+      0.1667,
       68217,
       0
     ],
@@ -5270,7 +5271,7 @@
       "ok",
       "Precision",
       4000,
-      0.6653,
+      0.1945,
       79970,
       0
     ],
@@ -5279,7 +5280,7 @@
       "ok",
       null,
       0,
-      0.0216,
+      0.0159,
       0,
       0
     ],
@@ -5306,8 +5307,8 @@
       "ok",
       "Precision",
       4000,
-      0.3095,
-      37347,
+      0.198,
+      31781,
       0
     ],
     [
@@ -5315,17 +5316,17 @@
       "ok",
       "Precision",
       4000,
-      0.3162,
+      0.2452,
       28079,
       0
     ],
     [
       "b0008-m2",
       "ok",
-      "Intermediate",
-      250,
-      0.0653,
-      6357,
+      "Standard",
+      352,
+      0.0698,
+      7995,
       0
     ],
     [
@@ -5333,7 +5334,7 @@
       "ok",
       "Precision",
       4000,
-      0.6097,
+      0.255,
       36358,
       0
     ],
@@ -5342,7 +5343,7 @@
       "ok",
       "Precision",
       4000,
-      0.3938,
+      0.2608,
       36685,
       0
     ],
@@ -5351,7 +5352,7 @@
       "ok",
       "Standard",
       1000,
-      0.0289,
+      0.0194,
       0,
       0
     ],
@@ -5378,8 +5379,8 @@
       "ok",
       "Precision",
       4000,
-      2.0409,
-      58357,
+      0.9587,
+      50125,
       0
     ],
     [
@@ -5387,7 +5388,7 @@
       "ok",
       "Precision",
       4000,
-      1.6369,
+      1.199,
       58598,
       0
     ],
@@ -5396,8 +5397,8 @@
       "ok",
       "Exploratory",
       62,
-      1.2718,
-      37204,
+      0.9635,
+      37713,
       0
     ],
     [
@@ -5405,7 +5406,7 @@
       "ok",
       "Precision",
       4000,
-      3.2726,
+      1.3256,
       91122,
       0
     ],
@@ -5414,7 +5415,7 @@
       "ok",
       "Precision",
       4000,
-      2.0447,
+      0.8968,
       60674,
       0
     ],
@@ -5423,7 +5424,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0752,
+      0.0332,
       0,
       0
     ],
@@ -5459,7 +5460,7 @@
       "ok",
       "Precision",
       4000,
-      11.1118,
+      7.4379,
       40576,
       0
     ],
@@ -5468,8 +5469,8 @@
       "ok",
       "Intermediate",
       250,
-      15.098,
-      47244,
+      10.7879,
+      47158,
       0
     ],
     [
@@ -5477,7 +5478,7 @@
       "ok",
       "Precision",
       4000,
-      14.5292,
+      10.773,
       54929,
       0
     ],
@@ -5486,7 +5487,7 @@
       "ok",
       "Precision",
       4000,
-      13.6282,
+      9.499,
       47079,
       0
     ],
@@ -5495,7 +5496,7 @@
       "ok",
       "Standard",
       1000,
-      0.5625,
+      0.4104,
       0,
       0
     ],
@@ -5531,8 +5532,8 @@
       "ok",
       "Precision",
       4000,
-      12.2639,
-      45149,
+      5.1331,
+      30301,
       0
     ],
     [
@@ -5540,7 +5541,7 @@
       "ok",
       null,
       0,
-      0.6337,
+      0.3671,
       247219,
       0
     ],
@@ -5549,7 +5550,7 @@
       "ok",
       "Precision",
       4000,
-      0.4176,
+      0.2597,
       126214,
       0
     ],
@@ -5558,7 +5559,7 @@
       "ok",
       "Precision",
       4000,
-      0.6972,
+      0.3351,
       119433,
       0
     ],
@@ -5567,7 +5568,7 @@
       "ok",
       "Standard",
       1000,
-      0.0314,
+      0.0161,
       0,
       0
     ],
@@ -5603,8 +5604,8 @@
       "ok",
       "Precision",
       4000,
-      0.267,
-      74896,
+      0.1518,
+      67872,
       0
     ],
     [
@@ -5612,7 +5613,7 @@
       "ok",
       "Precision",
       4000,
-      0.2005,
+      0.1485,
       50506,
       0
     ],
@@ -5621,7 +5622,7 @@
       "ok",
       "Exploratory",
       62,
-      0.3315,
+      0.2674,
       171828,
       0
     ],
@@ -5630,7 +5631,7 @@
       "ok",
       "Intermediate",
       250,
-      0.4917,
+      0.2501,
       153922,
       0
     ],
@@ -5639,7 +5640,7 @@
       "ok",
       null,
       0,
-      0.1621,
+      0.1127,
       0,
       0
     ],
@@ -5675,8 +5676,8 @@
       "ok",
       "Intermediate",
       250,
-      1.0544,
-      251043,
+      0.4323,
+      293608,
       0
     ],
     [
@@ -5684,7 +5685,7 @@
       "ok",
       "Exploratory",
       62,
-      0.2791,
+      0.1644,
       131233,
       0
     ],
@@ -5693,7 +5694,7 @@
       "ok",
       "Intermediate",
       250,
-      0.1967,
+      0.1778,
       129723,
       0
     ],
@@ -5702,7 +5703,7 @@
       "ok",
       "Precision",
       4000,
-      0.5857,
+      0.2511,
       77397,
       0
     ],
@@ -5711,7 +5712,7 @@
       "ok",
       null,
       0,
-      0.0488,
+      0.0166,
       0,
       0
     ],
@@ -5747,8 +5748,8 @@
       "ok",
       "Precision",
       4000,
-      0.8375,
-      63081,
+      0.2758,
+      51127,
       0
     ],
     [
@@ -5756,17 +5757,17 @@
       "ok",
       "Precision",
       4000,
-      0.6518,
+      0.1299,
       58617,
       0
     ],
     [
       "b0013-m2",
       "ok",
-      "Intermediate",
-      250,
-      0.0454,
-      16838,
+      "Standard",
+      1000,
+      0.037,
+      23112,
       0
     ],
     [
@@ -5774,7 +5775,7 @@
       "ok",
       "Precision",
       4000,
-      0.444,
+      0.175,
       71243,
       0
     ],
@@ -5783,7 +5784,7 @@
       "ok",
       "Standard",
       1000,
-      0.0336,
+      0.0204,
       0,
       0
     ],
@@ -5819,8 +5820,8 @@
       "ok",
       "Precision",
       4000,
-      0.3543,
-      36581,
+      0.1762,
+      26055,
       0
     ],
     [
@@ -5828,17 +5829,17 @@
       "ok",
       "Precision",
       4000,
-      0.7669,
+      0.2299,
       27911,
       0
     ],
     [
       "b0014-m2",
       "ok",
-      "Standard",
-      328,
-      0.1352,
-      7942,
+      "Intermediate",
+      250,
+      0.0761,
+      9177,
       0
     ],
     [
@@ -5846,7 +5847,7 @@
       "ok",
       "Precision",
       4000,
-      0.4281,
+      0.2881,
       38100,
       0
     ],
@@ -5855,7 +5856,7 @@
       "ok",
       "Precision",
       4000,
-      0.6873,
+      0.2752,
       37678,
       0
     ],
@@ -5891,8 +5892,8 @@
       "ok",
       "Precision",
       4000,
-      1.7555,
-      57125,
+      0.9244,
+      48135,
       0
     ],
     [
@@ -5900,17 +5901,17 @@
       "ok",
       "Precision",
       4000,
-      1.5155,
+      1.1954,
       59038,
       0
     ],
     [
       "b0015-m2",
       "ok",
-      "Standard",
-      860,
-      1.7145,
-      46126,
+      "Precision",
+      776,
+      1.1392,
+      45609,
       0
     ],
     [
@@ -5918,7 +5919,7 @@
       "ok",
       "Precision",
       4000,
-      2.0963,
+      1.2367,
       91182,
       0
     ],
@@ -5927,7 +5928,7 @@
       "ok",
       "Precision",
       4000,
-      1.4556,
+      0.9537,
       67219,
       0
     ],
@@ -5936,7 +5937,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0401,
+      0.0316,
       0,
       0
     ],
@@ -5963,8 +5964,8 @@
       "ok",
       "Precision",
       4000,
-      11.8534,
-      44919,
+      4.9927,
+      29728,
       0
     ],
     [
@@ -5972,7 +5973,7 @@
       "ok",
       "Precision",
       4000,
-      12.0954,
+      7.2163,
       39541,
       0
     ],
@@ -5981,7 +5982,7 @@
       "ok",
       null,
       0,
-      36.7017,
+      21.7332,
       96084,
       0
     ],
@@ -5990,7 +5991,7 @@
       "ok",
       "Precision",
       4000,
-      69.6348,
+      39.3465,
       226876,
       0
     ],
@@ -5999,7 +6000,7 @@
       "ok",
       "Standard",
       1000,
-      31.8109,
+      17.1127,
       92454,
       0
     ],
@@ -6008,7 +6009,7 @@
       "ok",
       "Standard",
       1000,
-      0.8589,
+      0.4632,
       0,
       0
     ],
@@ -6035,8 +6036,8 @@
       "ok",
       "Precision",
       4000,
-      0.2697,
-      74948,
+      0.1555,
+      68029,
       0
     ],
     [
@@ -6044,7 +6045,7 @@
       "ok",
       "Precision",
       4000,
-      0.2039,
+      0.1499,
       52281,
       0
     ],
@@ -6053,7 +6054,7 @@
       "ok",
       null,
       0,
-      0.5242,
+      0.3709,
       236309,
       0
     ],
@@ -6062,7 +6063,7 @@
       "ok",
       "Precision",
       4000,
-      0.6215,
+      0.2581,
       120129,
       0
     ],
@@ -6071,7 +6072,7 @@
       "ok",
       "Precision",
       4000,
-      0.4202,
+      0.2508,
       114238,
       0
     ],
@@ -6080,7 +6081,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0282,
+      0.0146,
       0,
       0
     ],
@@ -6107,8 +6108,8 @@
       "ok",
       "Standard",
       1000,
-      0.8782,
-      305198,
+      0.5018,
+      446198,
       0
     ],
     [
@@ -6116,7 +6117,7 @@
       "ok",
       "Intermediate",
       250,
-      0.3562,
+      0.1305,
       83311,
       0
     ],
@@ -6125,7 +6126,7 @@
       "ok",
       "Exploratory",
       62,
-      0.2446,
+      0.1859,
       173886,
       0
     ],
@@ -6134,7 +6135,7 @@
       "ok",
       "Exploratory",
       62,
-      0.4468,
+      0.2251,
       178930,
       0
     ],
@@ -6143,7 +6144,7 @@
       "ok",
       "Intermediate",
       250,
-      0.4648,
+      0.2431,
       178281,
       0
     ],
@@ -6152,7 +6153,7 @@
       "ok",
       null,
       0,
-      0.2827,
+      0.1061,
       0,
       0
     ],
@@ -6188,17 +6189,17 @@
       "ok",
       "Precision",
       4000,
-      0.1805,
+      0.1259,
       58404,
       0
     ],
     [
       "b0019-m2",
       "ok",
-      "Standard",
-      1000,
-      0.0456,
-      18451,
+      "Intermediate",
+      250,
+      0.0421,
+      25539,
       0
     ],
     [
@@ -6206,7 +6207,7 @@
       "ok",
       "Precision",
       4000,
-      0.2121,
+      0.1739,
       72112,
       0
     ],
@@ -6215,7 +6216,7 @@
       "ok",
       "Precision",
       4000,
-      0.2414,
+      0.1923,
       75851,
       0
     ],
@@ -6224,7 +6225,7 @@
       "ok",
       null,
       0,
-      0.0574,
+      0.0163,
       0,
       0
     ],
@@ -6260,17 +6261,17 @@
       "ok",
       "Precision",
       4000,
-      0.824,
-      68724,
+      0.2549,
+      55980,
       0
     ],
     [
       "b0020-m2",
       "ok",
-      "Intermediate",
-      250,
-      0.0973,
-      6249,
+      "Standard",
+      972,
+      0.0875,
+      13064,
       0
     ],
     [
@@ -6278,7 +6279,7 @@
       "ok",
       "Precision",
       4000,
-      0.4548,
+      0.25,
       35763,
       0
     ],
@@ -6287,7 +6288,7 @@
       "ok",
       "Precision",
       4000,
-      0.6073,
+      0.2735,
       37644,
       0
     ],
@@ -6296,7 +6297,7 @@
       "ok",
       "Standard",
       1000,
-      0.0429,
+      0.0203,
       0,
       0
     ],
@@ -6332,8 +6333,8 @@
       "ok",
       "Precision",
       4000,
-      0.3375,
-      36933,
+      0.1653,
+      25251,
       0
     ],
     [
@@ -6341,7 +6342,7 @@
       "ok",
       "Precision",
       4000,
-      0.6519,
+      0.2288,
       27896,
       0
     ],
@@ -6350,7 +6351,7 @@
       "ok",
       "Standard",
       1000,
-      2.1766,
+      1.2612,
       91400,
       0
     ],
@@ -6359,7 +6360,7 @@
       "ok",
       "Precision",
       4000,
-      1.1765,
+      0.8965,
       60464,
       0
     ],
@@ -6368,7 +6369,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0309,
+      0.031,
       0,
       0
     ],
@@ -6404,8 +6405,8 @@
       "ok",
       "Precision",
       4000,
-      1.4536,
-      56149,
+      0.9209,
+      47690,
       0
     ],
     [
@@ -6413,17 +6414,17 @@
       "ok",
       "Standard",
       1000,
-      2.3331,
+      1.2518,
       61259,
       0
     ],
     [
       "b0021-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.3711,
-      12155,
+      "Standard",
+      1000,
+      0.4957,
+      22834,
       0
     ],
     [
@@ -6431,7 +6432,7 @@
       "ok",
       "Precision",
       4000,
-      18.3081,
+      9.7416,
       49025,
       0
     ],
@@ -6440,7 +6441,7 @@
       "ok",
       "Standard",
       1000,
-      1.2323,
+      0.4834,
       0,
       0
     ],
@@ -6476,8 +6477,8 @@
       "ok",
       "Precision",
       4000,
-      11.4112,
-      44757,
+      5.043,
+      29778,
       0
     ],
     [
@@ -6485,17 +6486,17 @@
       "ok",
       "Precision",
       4000,
-      12.1514,
+      7.5122,
       41155,
       0
     ],
     [
       "b0022-m2",
       "ok",
-      "Intermediate",
-      250,
-      17.5481,
-      50551,
+      "Standard",
+      436,
+      12.3396,
+      50479,
       0
     ],
     [
@@ -6503,7 +6504,7 @@
       "ok",
       "Precision",
       4000,
-      20.8525,
+      10.8158,
       55133,
       0
     ],
@@ -6512,7 +6513,7 @@
       "ok",
       "Standard",
       1000,
-      0.049,
+      0.0167,
       0,
       0
     ],
@@ -6548,8 +6549,8 @@
       "ok",
       "Precision",
       4000,
-      0.4895,
-      74320,
+      0.1413,
+      67381,
       0
     ],
     [
@@ -6557,7 +6558,7 @@
       "ok",
       "Precision",
       4000,
-      0.1943,
+      0.1479,
       50849,
       0
     ],
@@ -6566,7 +6567,7 @@
       "ok",
       null,
       0,
-      0.5182,
+      0.3493,
       196074,
       0
     ],
@@ -6575,7 +6576,7 @@
       "ok",
       "Precision",
       4000,
-      0.3933,
+      0.2456,
       117699,
       0
     ],
@@ -6584,7 +6585,7 @@
       "ok",
       "Standard",
       1000,
-      0.4509,
+      0.3007,
       112750,
       0
     ],
@@ -6618,10 +6619,10 @@
     [
       "b0024-m0",
       "ok",
-      "Intermediate",
-      250,
-      1.0286,
-      241925,
+      "Precision",
+      4000,
+      0.5119,
+      447687,
       0
     ],
     [
@@ -6629,17 +6630,17 @@
       "ok",
       "Intermediate",
       250,
-      0.2299,
+      0.1415,
       93586,
       0
     ],
     [
       "b0024-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.21,
-      131069,
+      "Intermediate",
+      250,
+      0.1653,
+      126973,
       0
     ],
     [
@@ -6647,7 +6648,7 @@
       "ok",
       "Intermediate",
       250,
-      0.3928,
+      0.3117,
       215207,
       0
     ],
@@ -6656,7 +6657,7 @@
       "ok",
       "Precision",
       4000,
-      0.3898,
+      0.2765,
       181240,
       0
     ],
@@ -6665,7 +6666,7 @@
       "ok",
       null,
       0,
-      0.1932,
+      0.1357,
       0,
       0
     ],
@@ -6692,8 +6693,8 @@
       "ok",
       "Precision",
       4000,
-      0.4418,
-      68123,
+      0.2613,
+      54393,
       0
     ],
     [
@@ -6701,7 +6702,7 @@
       "ok",
       "Precision",
       4000,
-      0.1705,
+      0.1347,
       58703,
       0
     ],
@@ -6710,8 +6711,8 @@
       "ok",
       "Intermediate",
       250,
-      0.0704,
-      20067,
+      0.0251,
+      9813,
       0
     ],
     [
@@ -6719,7 +6720,7 @@
       "ok",
       "Precision",
       4000,
-      0.2595,
+      0.1724,
       73724,
       0
     ],
@@ -6728,7 +6729,7 @@
       "ok",
       "Precision",
       4000,
-      0.3514,
+      0.1932,
       74165,
       0
     ],
@@ -6737,7 +6738,7 @@
       "ok",
       null,
       0,
-      0.0494,
+      0.0156,
       0,
       0
     ],
@@ -6764,8 +6765,8 @@
       "ok",
       "Precision",
       4000,
-      0.3918,
-      35985,
+      0.2061,
+      31559,
       0
     ],
     [
@@ -6773,7 +6774,7 @@
       "ok",
       "Precision",
       4000,
-      0.3623,
+      0.2241,
       27835,
       0
     ],
@@ -6781,9 +6782,9 @@
       "b0026-m2",
       "ok",
       "Standard",
-      288,
-      0.0933,
-      6742,
+      988,
+      0.0957,
+      13901,
       0
     ],
     [
@@ -6791,7 +6792,7 @@
       "ok",
       "Precision",
       4000,
-      0.4403,
+      0.2995,
       35294,
       0
     ],
@@ -6800,7 +6801,7 @@
       "ok",
       "Precision",
       4000,
-      0.8082,
+      0.2594,
       36705,
       0
     ],
@@ -6809,7 +6810,7 @@
       "ok",
       "Precision",
       1000,
-      0.0418,
+      0.0191,
       0,
       0
     ],
@@ -6836,8 +6837,8 @@
       "ok",
       "Standard",
       1000,
-      1.4652,
-      56767,
+      0.9235,
+      48229,
       0
     ],
     [
@@ -6845,7 +6846,7 @@
       "ok",
       "Precision",
       4000,
-      2.6985,
+      1.247,
       61250,
       0
     ],
@@ -6854,8 +6855,8 @@
       "ok",
       "Exploratory",
       62,
-      0.2944,
-      9498,
+      0.2121,
+      8748,
       0
     ],
     [
@@ -6863,7 +6864,7 @@
       "ok",
       "Precision",
       4000,
-      2.563,
+      1.2665,
       88937,
       0
     ],
@@ -6872,7 +6873,7 @@
       "ok",
       "Precision",
       4000,
-      2.0035,
+      0.9232,
       60420,
       0
     ],
@@ -6881,7 +6882,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0469,
+      0.0309,
       0,
       0
     ],
@@ -6917,7 +6918,7 @@
       "ok",
       "Precision",
       4000,
-      13.9295,
+      7.6621,
       42013,
       0
     ],
@@ -6926,8 +6927,8 @@
       "ok",
       "Intermediate",
       250,
-      11.9357,
-      37348,
+      8.5341,
+      37397,
       0
     ],
     [
@@ -6935,7 +6936,7 @@
       "ok",
       "Precision",
       4000,
-      17.5989,
+      10.7437,
       54910,
       0
     ],
@@ -6944,7 +6945,7 @@
       "ok",
       "Precision",
       4000,
-      16.4617,
+      9.7299,
       49027,
       0
     ],
@@ -6953,7 +6954,7 @@
       "ok",
       "Standard",
       1000,
-      0.6172,
+      0.4673,
       0,
       0
     ],
@@ -6989,8 +6990,8 @@
       "ok",
       "Precision",
       4000,
-      12.1574,
-      44681,
+      5.271,
+      31189,
       0
     ],
     [
@@ -6998,7 +6999,7 @@
       "ok",
       null,
       0,
-      0.5608,
+      0.3797,
       244166,
       0
     ],
@@ -7007,7 +7008,7 @@
       "ok",
       "Precision",
       4000,
-      0.4004,
+      0.2618,
       125051,
       0
     ],
@@ -7016,7 +7017,7 @@
       "ok",
       "Precision",
       4000,
-      0.5208,
+      0.2676,
       119046,
       0
     ],
@@ -7025,7 +7026,7 @@
       "ok",
       "Standard",
       1000,
-      0.0391,
+      0.0154,
       0,
       0
     ],
@@ -7061,8 +7062,8 @@
       "ok",
       "Precision",
       4000,
-      0.3652,
-      75013,
+      0.1521,
+      67658,
       0
     ],
     [
@@ -7070,7 +7071,7 @@
       "ok",
       "Precision",
       4000,
-      0.2138,
+      0.1526,
       51127,
       0
     ],
@@ -7079,7 +7080,7 @@
       "ok",
       "Intermediate",
       250,
-      0.3804,
+      0.2681,
       222068,
       0
     ],
@@ -7088,7 +7089,7 @@
       "ok",
       "Precision",
       4000,
-      0.8992,
+      0.319,
       244933,
       0
     ],
@@ -7097,7 +7098,7 @@
       "ok",
       null,
       0,
-      0.1852,
+      0.1059,
       0,
       0
     ],
@@ -7133,8 +7134,8 @@
       "ok",
       "Precision",
       4000,
-      0.6504,
-      258248,
+      0.3848,
+      227375,
       0
     ],
     [
@@ -7142,7 +7143,7 @@
       "ok",
       "Exploratory",
       62,
-      0.1792,
+      0.1515,
       88010,
       0
     ],
@@ -7151,7 +7152,7 @@
       "ok",
       "Standard",
       1000,
-      0.2174,
+      0.1776,
       141041,
       0
     ],
@@ -7160,7 +7161,7 @@
       "ok",
       "Precision",
       4000,
-      0.2875,
+      0.2105,
       71868,
       0
     ],
@@ -7169,7 +7170,7 @@
       "ok",
       null,
       0,
-      0.0313,
+      0.0156,
       0,
       0
     ],
@@ -7205,8 +7206,8 @@
       "ok",
       "Precision",
       4000,
-      0.7617,
-      69663,
+      0.2503,
+      55546,
       0
     ],
     [
@@ -7214,17 +7215,17 @@
       "ok",
       "Precision",
       4000,
-      0.3474,
+      0.1298,
       57961,
       0
     ],
     [
       "b0031-m2",
       "ok",
-      "Standard",
-      796,
-      0.042,
-      17473,
+      "Intermediate",
+      250,
+      0.0209,
+      8943,
       0
     ],
     [
@@ -7232,7 +7233,7 @@
       "ok",
       "Precision",
       4000,
-      0.2719,
+      0.19,
       79689,
       0
     ],
@@ -7241,7 +7242,7 @@
       "ok",
       "Standard",
       1000,
-      0.0306,
+      0.0203,
       0,
       0
     ],
@@ -7277,8 +7278,8 @@
       "ok",
       "Precision",
       4000,
-      0.3924,
-      36475,
+      0.2011,
+      31581,
       0
     ],
     [
@@ -7286,17 +7287,17 @@
       "ok",
       "Precision",
       4000,
-      0.3465,
+      0.2369,
       28445,
       0
     ],
     [
       "b0032-m2",
       "ok",
-      "Intermediate",
-      250,
-      0.0979,
-      6670,
+      "Standard",
+      960,
+      0.0929,
+      13499,
       0
     ],
     [
@@ -7304,7 +7305,7 @@
       "ok",
       "Precision",
       4000,
-      0.4089,
+      0.2806,
       36249,
       0
     ],
@@ -7313,7 +7314,7 @@
       "ok",
       "Precision",
       4000,
-      0.4209,
+      0.2889,
       38401,
       0
     ],
@@ -7349,8 +7350,8 @@
       "ok",
       "Precision",
       4000,
-      1.4331,
-      56581,
+      0.899,
+      47151,
       0
     ],
     [
@@ -7358,17 +7359,17 @@
       "ok",
       "Precision",
       4000,
-      2.1321,
+      1.2345,
       61072,
       0
     ],
     [
       "b0033-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.2187,
-      7082,
+      "Intermediate",
+      250,
+      0.2652,
+      11618,
       0
     ],
     [
@@ -7376,7 +7377,7 @@
       "ok",
       "Precision",
       4000,
-      2.3919,
+      1.2677,
       91162,
       0
     ],
@@ -7385,7 +7386,7 @@
       "ok",
       "Precision",
       4000,
-      1.6024,
+      0.9036,
       60894,
       0
     ],
@@ -7394,7 +7395,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0396,
+      0.0323,
       0,
       0
     ],
@@ -7421,8 +7422,8 @@
       "ok",
       "Precision",
       4000,
-      18.6225,
-      44239,
+      5.155,
+      30000,
       0
     ],
     [
@@ -7430,7 +7431,7 @@
       "ok",
       "Precision",
       4000,
-      13.693,
+      7.4222,
       40826,
       0
     ],
@@ -7439,8 +7440,8 @@
       "ok",
       "Intermediate",
       250,
-      16.5133,
-      44378,
+      10.1329,
+      44342,
       0
     ],
     [
@@ -7448,7 +7449,7 @@
       "ok",
       "Precision",
       4000,
-      25.7123,
+      11.063,
       56406,
       0
     ],
@@ -7457,7 +7458,7 @@
       "ok",
       "Standard",
       1000,
-      13.2607,
+      9.4624,
       46866,
       0
     ],
@@ -7466,7 +7467,7 @@
       "ok",
       "Standard",
       1000,
-      0.67,
+      0.5124,
       0,
       0
     ],
@@ -7493,8 +7494,8 @@
       "ok",
       "Precision",
       4000,
-      0.2733,
-      74729,
+      0.146,
+      67074,
       0
     ],
     [
@@ -7502,7 +7503,7 @@
       "ok",
       "Precision",
       4000,
-      0.2447,
+      0.1542,
       51847,
       0
     ],
@@ -7511,7 +7512,7 @@
       "ok",
       null,
       0,
-      0.3625,
+      0.3249,
       176020,
       0
     ],
@@ -7520,7 +7521,7 @@
       "ok",
       "Precision",
       4000,
-      0.4175,
+      0.3185,
       128481,
       0
     ],
@@ -7529,7 +7530,7 @@
       "ok",
       "Standard",
       1000,
-      0.4678,
+      0.2677,
       118622,
       0
     ],
@@ -7538,7 +7539,7 @@
       "ok",
       "Intermediate",
       250,
-      0.0466,
+      0.0135,
       0,
       0
     ],
@@ -7563,10 +7564,10 @@
     [
       "b0036-m0",
       "ok",
-      "Standard",
-      1000,
-      0.6612,
-      255711,
+      "Intermediate",
+      250,
+      0.7207,
+      473464,
       0
     ],
     [
@@ -7574,7 +7575,7 @@
       "ok",
       "Standard",
       1000,
-      0.1928,
+      0.1488,
       99639,
       0
     ],
@@ -7583,8 +7584,8 @@
       "ok",
       "Intermediate",
       250,
-      0.318,
-      116434,
+      0.1327,
+      95976,
       0
     ],
     [
@@ -7592,7 +7593,7 @@
       "ok",
       "Exploratory",
       62,
-      0.3455,
+      0.2152,
       161857,
       0
     ],
@@ -7601,7 +7602,7 @@
       "ok",
       "Precision",
       4000,
-      0.6606,
+      0.3087,
       234203,
       0
     ],
@@ -7610,7 +7611,7 @@
       "ok",
       null,
       0,
-      0.2014,
+      0.1145,
       0,
       0
     ],
@@ -7646,17 +7647,17 @@
       "ok",
       "Precision",
       4000,
-      0.185,
+      0.1325,
       58675,
       0
     ],
     [
       "b0037-m2",
       "ok",
-      "Precision",
-      2420,
-      0.0602,
-      29672,
+      "Intermediate",
+      250,
+      0.032,
+      20723,
       0
     ],
     [
@@ -7664,7 +7665,7 @@
       "ok",
       "Precision",
       4000,
-      0.2893,
+      0.176,
       77923,
       0
     ],
@@ -7673,7 +7674,7 @@
       "ok",
       "Precision",
       4000,
-      0.3395,
+      0.2042,
       82433,
       0
     ],
@@ -7682,7 +7683,7 @@
       "ok",
       null,
       0,
-      0.0466,
+      0.016,
       0,
       0
     ],
@@ -7718,17 +7719,17 @@
       "ok",
       "Precision",
       4000,
-      0.4781,
-      69917,
+      0.2509,
+      58290,
       0
     ],
     [
       "b0038-m2",
       "ok",
-      "Standard",
-      468,
-      0.1231,
-      8597,
+      "Intermediate",
+      250,
+      0.0661,
+      8756,
       0
     ],
     [
@@ -7736,7 +7737,7 @@
       "ok",
       "Precision",
       4000,
-      0.5006,
+      0.2875,
       37686,
       0
     ],
@@ -7745,7 +7746,7 @@
       "ok",
       "Precision",
       4000,
-      0.4551,
+      0.2702,
       37223,
       0
     ],
@@ -7754,7 +7755,7 @@
       "ok",
       "Standard",
       1000,
-      0.0332,
+      0.0207,
       0,
       0
     ],
@@ -7790,8 +7791,8 @@
       "ok",
       "Precision",
       4000,
-      0.5219,
-      36826,
+      0.1962,
+      31468,
       0
     ],
     [
@@ -7799,7 +7800,7 @@
       "ok",
       "Precision",
       4000,
-      0.508,
+      0.2351,
       27656,
       0
     ],
@@ -7808,7 +7809,7 @@
       "ok",
       "Precision",
       4000,
-      1.9976,
+      1.188,
       85472,
       0
     ],
@@ -7817,7 +7818,7 @@
       "ok",
       "Precision",
       4000,
-      2.2976,
+      0.9114,
       58303,
       0
     ],
@@ -7826,7 +7827,7 @@
       "ok",
       "Intermediate",
       250,
-      0.037,
+      0.0307,
       0,
       0
     ],
@@ -7860,10 +7861,10 @@
     [
       "b0039-m0",
       "ok",
-      "Precision",
-      4000,
-      1.7823,
-      58036,
+      "Standard",
+      1000,
+      0.9292,
+      48042,
       0
     ],
     [
@@ -7871,17 +7872,17 @@
       "ok",
       "Standard",
       1000,
-      2.3931,
+      1.2184,
       59634,
       0
     ],
     [
       "b0039-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.3489,
-      11351,
+      "Intermediate",
+      250,
+      0.2843,
+      11783,
       0
     ],
     [
@@ -7889,7 +7890,7 @@
       "ok",
       "Precision",
       4000,
-      18.9407,
+      9.5836,
       48377,
       0
     ],
@@ -7898,7 +7899,7 @@
       "ok",
       "Standard",
       1000,
-      0.7407,
+      0.4666,
       0,
       0
     ],
@@ -7934,8 +7935,8 @@
       "ok",
       "Precision",
       4000,
-      10.613,
-      45508,
+      5.3649,
+      31077,
       0
     ],
     [
@@ -7943,7 +7944,7 @@
       "ok",
       "Precision",
       4000,
-      12.2105,
+      8.0966,
       44395,
       0
     ],
@@ -7952,8 +7953,8 @@
       "ok",
       "Intermediate",
       250,
-      24.6856,
-      77863,
+      18.1921,
+      77767,
       0
     ],
     [
@@ -7961,7 +7962,7 @@
       "ok",
       "Precision",
       4000,
-      10.8136,
+      10.5027,
       56079,
       0
     ],
@@ -7970,7 +7971,7 @@
       "ok",
       "Standard",
       1000,
-      0.0204,
+      0.0142,
       0,
       0
     ],
@@ -8006,8 +8007,8 @@
       "ok",
       "Precision",
       4000,
-      0.3169,
-      74936,
+      0.1576,
+      67683,
       0
     ],
     [
@@ -8015,7 +8016,7 @@
       "ok",
       "Precision",
       4000,
-      0.205,
+      0.1521,
       52055,
       0
     ],
@@ -8024,7 +8025,7 @@
       "ok",
       null,
       0,
-      0.5305,
+      0.3803,
       216981,
       0
     ],
@@ -8033,7 +8034,7 @@
       "ok",
       "Precision",
       4000,
-      0.507,
+      0.2922,
       125544,
       0
     ],
@@ -8042,7 +8043,7 @@
       "ok",
       "Standard",
       1000,
-      0.4478,
+      0.2781,
       117301,
       0
     ],
@@ -8076,10 +8077,10 @@
     [
       "b0042-m0",
       "ok",
-      "Precision",
-      4000,
-      0.923,
-      198254,
+      "Intermediate",
+      250,
+      0.4024,
+      346668,
       0
     ],
     [
@@ -8087,17 +8088,17 @@
       "ok",
       "Intermediate",
       250,
-      0.1986,
+      0.1743,
       110942,
       0
     ],
     [
       "b0042-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.1302,
-      85629,
+      "Standard",
+      1000,
+      0.0956,
+      85329,
       0
     ],
     [
@@ -8105,7 +8106,7 @@
       "ok",
       "Intermediate",
       250,
-      0.3822,
+      0.2061,
       155550,
       0
     ],
@@ -8114,7 +8115,7 @@
       "ok",
       "Intermediate",
       250,
-      0.437,
+      0.2517,
       170864,
       0
     ],
@@ -8123,7 +8124,7 @@
       "ok",
       null,
       0,
-      0.2359,
+      0.1106,
       0,
       0
     ],
@@ -8150,8 +8151,8 @@
       "ok",
       "Precision",
       4000,
-      0.5868,
-      64262,
+      0.2911,
+      49845,
       0
     ],
     [
@@ -8159,7 +8160,7 @@
       "ok",
       "Precision",
       4000,
-      0.1899,
+      0.138,
       60400,
       0
     ],
@@ -8168,8 +8169,8 @@
       "ok",
       "Intermediate",
       250,
-      0.05,
-      23176,
+      0.0219,
+      8858,
       0
     ],
     [
@@ -8177,7 +8178,7 @@
       "ok",
       "Precision",
       4000,
-      0.2536,
+      0.1718,
       72528,
       0
     ],
@@ -8186,7 +8187,7 @@
       "ok",
       "Precision",
       4000,
-      0.3021,
+      0.2087,
       79045,
       0
     ],
@@ -8195,7 +8196,7 @@
       "ok",
       null,
       0,
-      0.0391,
+      0.016,
       0,
       0
     ],
@@ -8222,8 +8223,8 @@
       "ok",
       "Precision",
       4000,
-      0.4728,
-      38976,
+      0.2103,
+      32740,
       0
     ],
     [
@@ -8231,17 +8232,17 @@
       "ok",
       "Precision",
       4000,
-      0.4811,
+      0.2425,
       27349,
       0
     ],
     [
       "b0044-m2",
       "ok",
-      "Intermediate",
-      250,
-      0.1576,
-      8750,
+      "Standard",
+      1000,
+      0.09,
+      12656,
       0
     ],
     [
@@ -8249,7 +8250,7 @@
       "ok",
       "Precision",
       4000,
-      0.4579,
+      0.2699,
       36277,
       0
     ],
@@ -8258,7 +8259,7 @@
       "ok",
       "Precision",
       4000,
-      0.4014,
+      0.2631,
       35376,
       0
     ],
@@ -8267,7 +8268,7 @@
       "ok",
       "Standard",
       1000,
-      0.0359,
+      0.0299,
       0,
       0
     ],
@@ -8292,10 +8293,10 @@
     [
       "b0045-m0",
       "ok",
-      "Standard",
-      1000,
-      1.6512,
-      58548,
+      "Precision",
+      4000,
+      0.9428,
+      48102,
       0
     ],
     [
@@ -8303,17 +8304,17 @@
       "ok",
       "Precision",
       4000,
-      1.3961,
+      1.1948,
       59753,
       0
     ],
     [
       "b0045-m2",
       "ok",
-      "Exploratory",
-      62,
-      0.3991,
-      12860,
+      "Intermediate",
+      244,
+      0.3535,
+      15036,
       0
     ],
     [
@@ -8321,7 +8322,7 @@
       "ok",
       "Standard",
       1000,
-      1.7577,
+      1.2363,
       88321,
       0
     ],
@@ -8330,7 +8331,7 @@
       "ok",
       "Precision",
       4000,
-      1.2617,
+      0.8998,
       60436,
       0
     ],
@@ -8339,7 +8340,7 @@
       "ok",
       "Standard",
       1000,
-      0.0777,
+      0.0314,
       0,
       0
     ],
@@ -8375,7 +8376,7 @@
       "ok",
       "Precision",
       4000,
-      11.0874,
+      7.5819,
       41441,
       0
     ],
@@ -8384,8 +8385,8 @@
       "ok",
       "Exploratory",
       62,
-      12.8814,
-      55920,
+      12.6732,
+      55947,
       0
     ],
     [
@@ -8393,7 +8394,7 @@
       "ok",
       "Precision",
       4000,
-      10.276,
+      10.0674,
       53343,
       0
     ],
@@ -8402,7 +8403,7 @@
       "ok",
       "Precision",
       4000,
-      9.9558,
+      9.0838,
       47530,
       0
     ],
@@ -8411,7 +8412,7 @@
       "ok",
       "Standard",
       1000,
-      0.5004,
+      0.4837,
       0,
       0
     ],
@@ -8447,8 +8448,8 @@
       "ok",
       "Precision",
       4000,
-      7.5159,
-      44979,
+      4.6465,
+      28976,
       0
     ],
     [
@@ -8456,7 +8457,7 @@
       "ok",
       null,
       0,
-      0.5101,
+      0.3483,
       217464,
       0
     ],
@@ -8465,7 +8466,7 @@
       "ok",
       "Standard",
       1000,
-      0.2791,
+      0.2574,
       125275,
       0
     ],
@@ -8474,7 +8475,7 @@
       "ok",
       "Precision",
       4000,
-      0.2848,
+      0.2613,
       118302,
       0
     ],
@@ -8483,7 +8484,7 @@
       "ok",
       "Standard",
       1000,
-      0.0236,
+      0.016,
       0,
       0
     ],
@@ -8519,8 +8520,8 @@
       "ok",
       "Standard",
       1000,
-      0.1848,
-      74602,
+      0.1474,
+      67713,
       0
     ],
     [
@@ -8528,7 +8529,7 @@
       "ok",
       "Precision",
       4000,
-      0.2237,
+      0.1399,
       50761,
       0
     ]
@@ -8542,6 +8543,6 @@
     "evals",
     "quarantined"
   ],
-  "generated_at": "2026-12-15T15:59:59Z",
-  "walnutpie_version": "0.0.3-5710b0334b"
+  "walnutpie_version": "0.0.3-5710b0334b",
+  "generated_at": "2026-12-17T00:32:02Z"
 }
