@@ -103,6 +103,13 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
   if (pathname === "/api/yardstick-fidelity") {
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite"]));
   }
+  if (pathname === "/api/featured") return key("");
+  if (pathname === "/api/contributors") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "limit", "exclude_archived"]));
+  }
+  if (pathname === "/api/pick-task") {
+    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile"]));
+  }
   if (pathname === "/api/claims") {
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite"]));
   }

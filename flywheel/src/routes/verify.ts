@@ -174,15 +174,15 @@ export const opVerifyQueue: Op = async ({ env }, args) => {
   ];
   const params: unknown[] = [...statuses];
   if (arena) {
-    where.push("s.arena = ?");
+    where.push("q.arena = ?");
     params.push(arena);
   }
   if (profile) {
-    where.push("s.hardware_profile = ?");
+    where.push("q.hardware_profile = ?");
     params.push(profile);
   }
   if (suite) {
-    where.push("s.suite = ?");
+    where.push("q.suite = ?");
     params.push(suite);
   }
 
@@ -708,15 +708,15 @@ export const opVerifyClaim: Op = async ({ env, request, principal }, args) => {
     ];
     const candParams: unknown[] = [p.handle];
     if (arena) {
-      candWhere.push("s.arena = ?");
+      candWhere.push("q.arena = ?");
       candParams.push(arena);
     }
     if (profile) {
-      candWhere.push("s.hardware_profile = ?");
+      candWhere.push("q.hardware_profile = ?");
       candParams.push(profile);
     }
     if (suite) {
-      candWhere.push("s.suite = ?");
+      candWhere.push("q.suite = ?");
       candParams.push(suite);
     }
     if (submissionId) {
@@ -851,15 +851,15 @@ export const opVerifyClaim: Op = async ({ env, request, principal }, args) => {
       );
     }
     if (arena) {
-      candWhere.push("s.arena = ?");
+      candWhere.push("q.arena = ?");
       candParams.push(arena);
     }
     if (profile) {
-      candWhere.push("s.hardware_profile = ?");
+      candWhere.push("q.hardware_profile = ?");
       candParams.push(profile);
     }
     if (suite) {
-      candWhere.push("s.suite = ?");
+      candWhere.push("q.suite = ?");
       candParams.push(suite);
     }
     const candRes = await db
@@ -974,15 +974,15 @@ export const opVerifyClaim: Op = async ({ env, request, principal }, args) => {
     pick.push("s.verification_tier = 'claimed'");
   }
   if (arena) {
-    pick.push("s.arena = ?");
+    pick.push("q.arena = ?");
     pickParams.push(arena);
   }
   if (profile) {
-    pick.push("s.hardware_profile = ?");
+    pick.push("q.hardware_profile = ?");
     pickParams.push(profile);
   }
   if (suite) {
-    pick.push("s.suite = ?");
+    pick.push("q.suite = ?");
     pickParams.push(suite);
   }
   if (submissionId) {

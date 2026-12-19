@@ -161,6 +161,7 @@ def process_one_lease(
     dry_run: bool,
     community_only: bool = False,
     crown_only: bool = False,
+    prefetched_items: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Attempt to claim and verify one queued submission on a supported lane.
 
@@ -176,15 +177,18 @@ def process_one_lease(
         )
 
     if dry_run:
-        queue = flywheel.verify_queue(
-            arena=arena,
-            profile=profile,
-            suite=suite,
-            status="queued",
-            limit=5,
-            url=url,
-        )
-        items = (queue or {}).get("items", [])
+        if prefetched_items is None:
+            queue = flywheel.verify_queue(
+                arena=arena,
+                profile=profile,
+                suite=suite,
+                status="queued",
+                limit=5,
+                url=url,
+            )
+            items = (queue or {}).get("items", [])
+        else:
+            items = prefetched_items
         print(
             json.dumps(
                 {
@@ -204,15 +208,18 @@ def process_one_lease(
     # Python or single-file Rust). Try candidates in order, skipping
     # self-verification (403) and concurrent claim conflicts (409).
     languages = ("python", "rust")
-    queue = flywheel.verify_queue(
-        arena=arena,
-        profile=profile,
-        suite=suite,
-        status="open",
-        limit=100,
-        url=url,
-    )
-    items = (queue or {}).get("items", [])
+    if prefetched_items is None:
+        queue = flywheel.verify_queue(
+            arena=arena,
+            profile=profile,
+            suite=suite,
+            status="open",
+            limit=100,
+            url=url,
+        )
+        items = (queue or {}).get("items", [])
+    else:
+        items = prefetched_items
     eligible_ids: list[str] = []
     language_of: dict[str, str] = {}
     for item in items:
@@ -422,7 +429,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--replicates", type=int, default=3, help="Replicates per case (default: 3)")
     ap.add_argument("--max-seconds", type=float, default=16.0, help="Per-run wall limit in seconds (default: 16.0 to cover 15s b_high budget)")
-    ap.add_argument("--poll-seconds", type=int, default=30, help="Sleep interval when queue is empty (default: 30)")
+    ap.add_argument("--poll-seconds", type=int, default=60, help="Base sleep interval when queue is empty (default: 60)")
+    ap.add_argument(
+        "--max-poll-seconds",
+        type=int,
+        default=300,
+        help="Upper bound for exponential idle/error backoff in seconds (default: 300)",
+    )
     ap.add_argument("--max-jobs", type=int, default=0, help="Stop after processing N jobs (0 = run until interrupted)")
     ap.add_argument(
         "--max-runtime-seconds",
@@ -461,11 +474,20 @@ def main(argv: list[str] | None = None) -> int:
     if not lanes:
         ap.error(f"no supported lane for --profile {args.profile} --suite {args.suite}")
 
+    def _lane_of(item: dict[str, Any]) -> tuple[str, str, str]:
+        sub = item.get("submission") or {}
+        return (
+            str(item.get("arena") or sub.get("arena") or args.arena),
+            str(item.get("hardware_profile") or sub.get("hardware_profile") or args.profile),
+            str(item.get("suite") or sub.get("suite") or ""),
+        )
+
     def one_pass(dry_run: bool) -> bool:
-        """Try each lane in order; True as soon as one verdict is posted."""
-        for arena, profile, suite in lanes:
+        """Fetch open items across all requested lanes in a single request and try lanes in order."""
+        if len(lanes) == 1:
+            arena, profile, suite = lanes[0]
             try:
-                if process_one_lease(
+                return process_one_lease(
                     arena=arena,
                     profile=profile,
                     suite=suite,
@@ -476,6 +498,67 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=dry_run,
                     community_only=args.community_only,
                     crown_only=args.crown_only,
+                )
+            except flywheel.FlywheelError as exc:
+                print(f"[verify] Flywheel API error on {arena}/{profile}/{suite}: {exc}", file=sys.stderr, flush=True)
+                return False
+
+        try:
+            queue = flywheel.verify_queue(
+                arena=args.arena,
+                profile=args.profile,
+                status="queued" if dry_run else "open",
+                limit=100,
+                url=args.url,
+            )
+        except flywheel.FlywheelError as exc:
+            print(f"[verify] Flywheel API error on {args.arena}/{args.profile}/all: {exc}", file=sys.stderr, flush=True)
+            return False
+
+        by_lane: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for item in (queue or {}).get("items", []):
+            key = _lane_of(item)
+            if key in SUPPORTED_LANES:
+                by_lane.setdefault(key, []).append(item)
+
+        if dry_run:
+            supported_items = [item for lane in lanes for item in by_lane.get(lane, [])]
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "lane": f"{args.arena}/{args.profile}/all",
+                        "runtime": _detect_runtime_meta(args.profile),
+                        "queued_count": len(supported_items),
+                        "by_lane": {
+                            f"{a}/{p}/{s}": len(by_lane[(a, p, s)])
+                            for (a, p, s) in lanes
+                            if (a, p, s) in by_lane
+                        },
+                        "next": supported_items[:3],
+                    },
+                    indent=2,
+                )
+            )
+            return False
+
+        for arena, profile, suite in lanes:
+            lane_items = by_lane.get((arena, profile, suite))
+            if not lane_items:
+                continue
+            try:
+                if process_one_lease(
+                    arena=arena,
+                    profile=profile,
+                    suite=suite,
+                    n_replicates=args.replicates,
+                    max_seconds=args.max_seconds,
+                    url=args.url,
+                    token=args.token,
+                    dry_run=False,
+                    community_only=args.community_only,
+                    crown_only=args.crown_only,
+                    prefetched_items=lane_items,
                 ):
                     return True
             except flywheel.FlywheelError as exc:
@@ -486,12 +569,17 @@ def main(argv: list[str] | None = None) -> int:
         one_pass(dry_run=True)
         return 0
 
+    base_poll = max(5, args.poll_seconds)
+    max_poll = max(base_poll, args.max_poll_seconds)
+    idle_sleep = base_poll
+
     started = time.monotonic()
     processed = 0
     while True:
         did_work = one_pass(dry_run=False)
         if did_work:
             processed += 1
+            idle_sleep = base_poll
             if args.max_jobs > 0 and processed >= args.max_jobs:
                 print(f"[verify] reached max-jobs={args.max_jobs}, exiting.", flush=True)
                 return 0
@@ -501,7 +589,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[verify] reached max-runtime-seconds={args.max_runtime_seconds:.0f} ({processed} jobs), exiting.", flush=True)
             return 0
         if not did_work:
-            time.sleep(max(5, args.poll_seconds))
+            time.sleep(idle_sleep)
+            idle_sleep = min(max_poll, idle_sleep * 2)
 
 
 if __name__ == "__main__":

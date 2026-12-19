@@ -22,6 +22,12 @@ describe("Flywheel v3 core: health, auth, registration, rate caps & full purge/p
     const asset = await reqJson(env, "GET", "/benchmarks/");
     assert.equal(asset.status, 200);
     assert.equal(asset.json, "STATIC:/benchmarks/");
+
+    for (const path of ["/api/featured", "/api/contributors?arena=posterior", "/api/pick-task?arena=posterior&profile=cpu-1"]) {
+      const cached = await reqJson(env, "GET", path);
+      assert.equal(cached.status, 200, `${path} failed`);
+      assert.equal(cached.headers.get("Cache-Control"), "public, max-age=30, s-maxage=30", `${path} missing edge cache`);
+    }
   });
 
   it("supports open provisional registration, invite-code contributor registration, and provisional submission caps", async () => {

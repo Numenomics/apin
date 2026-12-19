@@ -70,7 +70,7 @@ After=network-online.target
 WorkingDirectory=%h/sandbox/apin
 EnvironmentFile=%h/.config/apin-judge.env
 Nice=5
-ExecStart=/usr/bin/taskset -c 1 %h/.local/bin/uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all --poll-seconds 10
+ExecStart=/usr/bin/taskset -c 1 %h/.local/bin/uv run python scripts/colab_verify_worker.py --profile cpu-1 --suite all --poll-seconds 60 --max-poll-seconds 300
 Restart=always
 RestartSec=10
 

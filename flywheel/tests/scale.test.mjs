@@ -75,12 +75,38 @@ describe("Flywheel v3 bounded-read scale check (5,000 submissions)", () => {
       ["/api/featured", () => reqJson(env, "GET", "/api/featured")],
       ["/api/contributors", () => reqJson(env, "GET", "/api/contributors?arena=posterior")],
       ["/api/pick-task", () => reqJson(env, "GET", "/api/pick-task?arena=posterior&profile=cpu-1")],
+      ["/api/verify/queue (all suites)", () => reqJson(env, "GET", "/api/verify/queue?arena=posterior&profile=cpu-1&status=open&limit=100")],
+      ["/api/verify/queue (exact suite)", () => reqJson(env, "GET", "/api/verify/queue?arena=posterior&profile=cpu-1&suite=frontier&status=open&limit=100")],
     ];
 
     for (const [label, run] of checks) {
       const { ms, res } = await measureMs(run);
       assert.equal(res.status, 200, `${label} failed with ${res.status}: ${JSON.stringify(res.json)}`);
       assert.ok(ms < 250, `${label} took ${ms.toFixed(1)} ms (expected < 250 ms)`);
+    }
+
+    // Empty verify_queue polls must drive from idx_verify_queue_open, never scanning submissions.
+    for (const [sql, params] of [
+      [
+        `EXPLAIN QUERY PLAN
+         SELECT q.submission_id FROM verify_queue q JOIN submissions s ON s.id = q.submission_id
+         WHERE q.status IN (?, ?) AND s.state NOT IN ('verified', 'retracted')
+           AND s.decision <> 'exploratory' AND q.arena = ? AND q.hardware_profile = ? AND q.suite = ?
+         ORDER BY COALESCE(s.claimed_paired_log_ratio_ci_lo, -1e9) DESC, q.created_at ASC LIMIT 100`,
+        ["queued", "leased", "posterior", "cpu-1", "frontier"],
+      ],
+      [
+        `EXPLAIN QUERY PLAN
+         SELECT q.submission_id FROM verify_queue q JOIN submissions s ON s.id = q.submission_id
+         WHERE q.status IN (?, ?) AND s.state NOT IN ('verified', 'retracted')
+           AND s.decision <> 'exploratory' AND q.arena = ? AND q.hardware_profile = ?
+         ORDER BY COALESCE(s.claimed_paired_log_ratio_ci_lo, -1e9) DESC, q.created_at ASC LIMIT 100`,
+        ["queued", "leased", "posterior", "cpu-1"],
+      ],
+    ]) {
+      const plan = sqlite.prepare(sql).all(...params);
+      const firstStep = String(plan[0]?.detail ?? "");
+      assert.match(firstStep, /SEARCH q USING INDEX idx_verify_queue_open/, `unexpected plan: ${JSON.stringify(plan)}`);
     }
   });
 });
