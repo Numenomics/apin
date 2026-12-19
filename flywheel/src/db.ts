@@ -1462,6 +1462,9 @@ export async function recomputeCommunityQuorum(
            FROM submissions
            WHERE id = ? AND (source_sha IS NOT NULL OR artifact_ref IS NOT NULL) AND decision <> 'exploratory'
            ON CONFLICT(submission_id) DO UPDATE SET
+             arena = excluded.arena,
+             hardware_profile = excluded.hardware_profile,
+             suite = excluded.suite,
              status = excluded.status,
              result = NULL,
              verifier = NULL,

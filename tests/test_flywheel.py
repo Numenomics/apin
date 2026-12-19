@@ -859,3 +859,61 @@ def test_suite_open_score_uses_frontier_scale_and_debiased_precedence():
     cell["bias_ess"].pop("debiased_bias_ess")
     assert suite_cell_open_score(cell) == pytest.approx(-1)
     assert suite_cell_open_score({**cell, "status": {"timeout": 4}}) == -8
+
+
+def test_colab_verify_worker_all_suites_polls_once_and_backs_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_mod = _load_module("colab_verify_worker_poll", REPO_ROOT / "scripts" / "colab_verify_worker.py")
+    queue_calls: list[dict[str, Any]] = []
+    sleeps: list[float] = []
+
+    def fake_verify_queue(**kwargs: Any) -> dict[str, Any]:
+        queue_calls.append(dict(kwargs))
+        return {"items": [], "count": 0}
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) >= 4:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker_mod.flywheel, "verify_queue", fake_verify_queue)
+    monkeypatch.setattr(worker_mod.time, "sleep", fake_sleep)
+
+    # --once over --suite all must issue a single unfiltered queue request (not 1 per lane).
+    rc = worker_mod.main(["--profile", "cpu-1", "--suite", "all", "--once"])
+    assert rc == 0
+    assert len(queue_calls) == 1
+    assert queue_calls[0].get("suite") is None
+    assert queue_calls[0]["arena"] == "posterior"
+    assert queue_calls[0]["profile"] == "cpu-1"
+
+    # Idle loop backs off exponentially from --poll-seconds up to --max-poll-seconds.
+    queue_calls.clear()
+    with pytest.raises(KeyboardInterrupt):
+        worker_mod.main(["--profile", "cpu-1", "--suite", "all", "--poll-seconds", "15", "--max-poll-seconds", "60"])
+    assert len(queue_calls) == 4
+    assert sleeps == [15, 30, 60, 60]
+
+    # Non-empty unfiltered queue routes directly to the matching lane with prefetched_items.
+    dispatched: list[tuple[str, list[dict[str, Any]]]] = []
+    sample_item = {
+        "submission_id": "sub_funnel_1",
+        "arena": "posterior",
+        "hardware_profile": "cpu-1",
+        "suite": "frontier_funnel_10d",
+        "available": True,
+        "submission": {"source_sha": "a" * 64, "language": "python"},
+    }
+    queue_calls.clear()
+    monkeypatch.setattr(
+        worker_mod.flywheel,
+        "verify_queue",
+        lambda **kw: (queue_calls.append(dict(kw)) or {"items": [sample_item], "count": 1}),
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "process_one_lease",
+        lambda **kw: (dispatched.append((kw["suite"], kw["prefetched_items"])) or True),
+    )
+    assert worker_mod.main(["--profile", "cpu-1", "--suite", "all", "--once"]) == 0
+    assert len(queue_calls) == 1
+    assert dispatched == [("frontier_funnel_10d", [sample_item])]
