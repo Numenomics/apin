@@ -888,10 +888,10 @@ test("a downloaded schema-3 bundle contains all companions and reopens without a
 
 test("inline companions take precedence over filenames and local files never resolve relative URLs", async () => {
   const v053Versions = require("../web/data/releases/v0.5.3_cascade_versions.json");
-  assert.equal(v053Versions.versions.length, 7);
+  assert.equal(v053Versions.versions.length, 12);
   assert.deepEqual(
     v053Versions.versions.map((v) => v.id),
-    ["v0.2.0", "v0.3.0", "v0.5.0", "v0.5.1", "v0.5.2-pre", "v0.5.2", "v0.5.3"],
+    ["v0.2.0", "v0.3.0", "v0.5.0", "v0.5.1", "v0.5.2-pre", "v0.5.2", "162-wbpce", "163-rnc", "164-pura", "165-etgess", "166-wb-cascade", "v0.5.3"],
   );
   const hybrid = { ...v053, pfn_ppd: v053PfnPpd };
   const names = [];
