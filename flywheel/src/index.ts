@@ -281,7 +281,7 @@ async function dispatch(
     }
 
     const outcome = await route.op({ env, request, principal }, { ...args, ...pathArgs });
-    return jsonResponse(outcome.body, outcome.status);
+    return jsonResponse(outcome.body, outcome.status, outcome.headers);
   }
   return null;
 }
@@ -327,12 +327,26 @@ export async function handleRequest(
   }
 
   const finalizePublicRead = (resp: Response): Response => {
-    if (!cacheKey || resp.status !== 200) return resp;
+    if (resp.status !== 200) return resp;
+    if (!cacheKey) {
+      if (
+        method === "GET" &&
+        (pathname === "/api/sample-parents" || pathname === "/api/check-frontier") &&
+        !resp.headers.has("Cache-Control")
+      ) {
+        const headers = new Headers(resp.headers);
+        headers.set("Cache-Control", "no-store");
+        return new Response(resp.body, { status: resp.status, headers });
+      }
+      return resp;
+    }
     const headers = new Headers(resp.headers);
-    headers.set(
-      "Cache-Control",
-      `public, max-age=${PUBLIC_READ_CACHE_SECONDS}, s-maxage=${PUBLIC_READ_CACHE_SECONDS}`
-    );
+    if (!headers.has("Cache-Control")) {
+      headers.set(
+        "Cache-Control",
+        `public, max-age=${PUBLIC_READ_CACHE_SECONDS}, s-maxage=${PUBLIC_READ_CACHE_SECONDS}`
+      );
+    }
     const cachedResp = new Response(resp.body, { status: resp.status, headers });
     if (edgeCache) {
       const putPromise = edgeCache.put(cacheKey, cachedResp.clone());

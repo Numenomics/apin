@@ -873,11 +873,22 @@ def check_frontier(
     profile: str = "cpu-1",
     suite: str = "frontier",
     niche: str | None = None,
+    include_ledger: bool = False,
+    include_parents: bool = False,
     url: str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
     """Preflight ``/api/check-frontier`` for the current official SOTA incumbent, elites, and attempt log."""
-    qs = _qs({"arena": arena, "profile": profile, "suite": suite, "niche": niche})
+    qs = _qs(
+        {
+            "arena": arena,
+            "profile": profile,
+            "suite": suite,
+            "niche": niche,
+            "include_ledger": "1" if include_ledger else None,
+            "include_parents": "1" if include_parents else None,
+        }
+    )
     return _request_json("GET", f"/api/check-frontier{qs}", url=read_url(url), token="", timeout=timeout)
 
 
@@ -890,6 +901,9 @@ def sample_parents(
     temperature: float | None = None,
     seed: str | None = None,
     exclude: str | None = None,
+    include_source: bool = True,
+    island: str | None = None,
+    pod: str | None = None,
     url: str | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
@@ -903,6 +917,9 @@ def sample_parents(
             "temperature": temperature,
             "seed": seed,
             "exclude": exclude,
+            "include_source": "1" if include_source else None,
+            "island": island,
+            "pod": pod,
         }
     )
     return _request_json("GET", f"/api/sample-parents{qs}", url=read_url(url), token="", timeout=timeout)

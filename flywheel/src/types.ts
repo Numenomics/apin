@@ -401,6 +401,8 @@ export interface AttemptRow {
   salvage: string | null;
   submission_id: string | null;
   suite: string | null;
+  parent_id?: string | null;
+  pod_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -465,6 +467,7 @@ export type Args = Record<string, unknown>;
 export interface Outcome {
   status: number;
   body: Record<string, unknown>;
+  headers?: Record<string, string>;
 }
 
 export interface OpContext {

@@ -165,9 +165,56 @@ describe("auto-research community: attempts ledger, niche elites, lean badge, jo
       assert.ok(names.includes(`flywheel_${n}`), `missing MCP alias flywheel_${n}`);
     }
 
-    const frontier = await mcpCall(env, "check_arena_frontier", { arena: "posterior", niche: "funnel" });
+    // Default check_arena_frontier omits graveyard ledger lists and parent sampling
+    // (anti-poisoning + reduced D1 reads), while preserving summary counts.
+    const frontierDefault = await mcpCall(env, "check_arena_frontier", { arena: "posterior", niche: "funnel" });
+    assert.equal(frontierDefault.ledger_included, false);
+    assert.equal(frontierDefault.attempts_total, 1);
+    assert.equal(frontierDefault.summary_by_outcome.dead_end, 1);
+    assert.deepEqual(frontierDefault.working, []);
+    assert.deepEqual(frontierDefault.dead_ends, []);
+    assert.deepEqual(frontierDefault.stepping_stones, []);
+    assert.deepEqual(frontierDefault.submitted, []);
+    assert.equal(frontierDefault.diverse_parents, null);
+
+    // Explicit include_ledger=true (Role-B structural reviewers) returns full lists.
+    const frontier = await mcpCall(env, "check_arena_frontier", {
+      arena: "posterior",
+      niche: "funnel",
+      include_ledger: true,
+    });
+    assert.equal(frontier.ledger_included, true);
     assert.equal(frontier.summary_by_outcome.dead_end, 1);
     assert.ok(frontier.dead_ends.some((a) => a.id === "att:funnel:alice:1"));
+
+    // HTTP default vs ?include_ledger=1: default executes strictly fewer D1 queries.
+    let prepareCalls = 0;
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (sql) => {
+      prepareCalls += 1;
+      return origPrepare(sql);
+    };
+    try {
+      prepareCalls = 0;
+      const httpDefault = await reqJson(env, "GET", "/api/check-frontier?arena=posterior&niche=funnel");
+      const defaultQueries = prepareCalls;
+      assert.equal(httpDefault.status, 200);
+      assert.equal(httpDefault.json.ledger_included, false);
+      assert.deepEqual(httpDefault.json.dead_ends, []);
+
+      prepareCalls = 0;
+      const httpLedger = await reqJson(env, "GET", "/api/check-frontier?arena=posterior&niche=funnel&include_ledger=1");
+      const ledgerQueries = prepareCalls;
+      assert.equal(httpLedger.status, 200);
+      assert.equal(httpLedger.json.ledger_included, true);
+      assert.ok(httpLedger.json.dead_ends.some((a) => a.id === "att:funnel:alice:1"));
+      assert.ok(
+        defaultQueries < ledgerQueries,
+        `expected default check-frontier to run fewer D1 queries (${defaultQueries} vs ${ledgerQueries})`
+      );
+    } finally {
+      env.DB.prepare = origPrepare;
+    }
 
     const listed = await mcpCall(env, "flywheel_list_attempts", { outcome: "dead_end", niche: "funnel" });
     assert.equal(listed.count, 1);
@@ -628,7 +675,64 @@ describe("auto-research community: attempts ledger, niche elites, lean badge, jo
     assert.equal(hmcPick.json.inspiration.id, "sub:qd:smc:1");
     assert.ok(hmcPick.json.inspiration.advantage_over_primary > 1.5);
 
-    // Add 2 DAG children + 1 active working attempt on sub:qd:hmc:1 -> visitation discount shifts probability to SMC!
+    // Include_source=1 embeds both primary and inspiration sources in ONE request.
+    const withSrc = await reqJson(
+      env,
+      "GET",
+      "/api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&language=rust&seed=pin&include_source=1"
+    );
+    assert.equal(withSrc.status, 200, JSON.stringify(withSrc.json));
+    assert.equal(withSrc.json.filters.include_source, true);
+    assert.equal(withSrc.json.primary.id, "sub:qd:hmc:1");
+    assert.equal(withSrc.json.primary.source_sha256, withSrc.json.primary.source_sha);
+    assert.match(withSrc.json.primary.source, /precond_hmc/);
+    assert.equal(withSrc.json.primary.language, "rust");
+    assert.equal(withSrc.json.inspiration.id, "sub:qd:smc:1");
+    assert.equal(withSrc.json.inspiration.source_sha256, withSrc.json.inspiration.source_sha);
+    assert.match(withSrc.json.inspiration.source, /tempered_smc/);
+    assert.equal(withSrc.json.inspiration.language, "python");
+
+    // Island filtering restricts primary selection to the requested island and falls back gracefully if empty.
+    const smcOnly = await reqJson(
+      env,
+      "GET",
+      "/api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&island=smc_tempering&seed=pin"
+    );
+    assert.equal(smcOnly.status, 200);
+    assert.equal(smcOnly.json.island_filter, "smc_tempering");
+    assert.equal(smcOnly.json.island_matched, true);
+    assert.equal(smcOnly.json.primary.id, "sub:qd:smc:1");
+    assert.equal(smcOnly.json.candidate_pool.length, 1);
+    assert.equal(smcOnly.json.inspiration.id, "sub:qd:hmc:1");
+
+    const emptyIsland = await reqJson(
+      env,
+      "GET",
+      "/api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&island=nonexistent_island&seed=pin"
+    );
+    assert.equal(emptyIsland.status, 200);
+    assert.equal(emptyIsland.json.island_filter, "nonexistent_island");
+    assert.equal(emptyIsland.json.island_matched, false);
+    assert.equal(emptyIsland.json.candidate_pool.length, 2);
+
+    // check-frontier gates diverse_parents behind ?include_parents=1 or ?include_ledger=1.
+    const cfClean = await reqJson(env, "GET", "/api/check-frontier?arena=posterior&profile=cpu-1&suite=frontier");
+    assert.equal(cfClean.status, 200);
+    assert.equal(cfClean.json.ledger_included, false);
+    assert.equal(cfClean.json.diverse_parents, null);
+    assert.ok(cfClean.json.incumbent);
+
+    const cfWithParents = await reqJson(
+      env,
+      "GET",
+      "/api/check-frontier?arena=posterior&profile=cpu-1&suite=frontier&include_parents=1"
+    );
+    assert.equal(cfWithParents.status, 200);
+    assert.equal(cfWithParents.json.ledger_included, false);
+    assert.ok(cfWithParents.json.diverse_parents?.primary);
+
+    // Add 2 DAG children + 1 legacy working attempt (parent_id=NULL, substring match on sub:qd:hmc:1)
+    // -> visitation discount shifts probability to SMC!
     for (const k of [1, 2]) {
       const child = await reqJson(
         env,
@@ -645,7 +749,7 @@ describe("auto-research community: attempts ledger, niche elites, lean badge, jo
       );
       assert.equal(child.status, 201);
     }
-    await reqJson(
+    const legacyAtt = await reqJson(
       env,
       "POST",
       "/api/attempts",
@@ -657,17 +761,84 @@ describe("auto-research community: attempts ledger, niche elites, lean badge, jo
       },
       bearer(aliceTok)
     );
+    assert.equal(legacyAtt.status, 201);
+    assert.equal(legacyAtt.json.attempt.parent_id, null);
+    assert.equal(legacyAtt.json.attempt.pod_id, null);
 
     const sAfter = await reqJson(
       env,
       "GET",
       "/api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&seed=agent-beta"
     );
-    const pHmcAfter = sAfter.json.candidate_pool.find((c) => c.id === "sub:qd:hmc:1").selection_probability;
-    const pSmcAfter = sAfter.json.candidate_pool.find((c) => c.id === "sub:qd:smc:1").selection_probability;
+    const hmcEntryAfter = sAfter.json.candidate_pool.find((c) => c.id === "sub:qd:hmc:1");
+    const smcEntryAfter = sAfter.json.candidate_pool.find((c) => c.id === "sub:qd:smc:1");
+    assert.equal(hmcEntryAfter.active_work_count, 1);
+    assert.equal(smcEntryAfter.active_work_count, 0);
     assert.ok(
-      pSmcAfter > pHmcAfter,
-      `visitation discount must shift mass away from crowded incumbent: smc=${pSmcAfter}, hmc=${pHmcAfter}`
+      smcEntryAfter.selection_probability > hmcEntryAfter.selection_probability,
+      `visitation discount must shift mass away from crowded incumbent: smc=${smcEntryAfter.selection_probability}, hmc=${hmcEntryAfter.selection_probability}`
     );
+
+    // Explicit parent_id + pod_id matches ONLY parent_id (does NOT falsely substring-match sub:qd:hmc:1!).
+    const badParentId = await reqJson(
+      env,
+      "POST",
+      "/api/attempts",
+      {
+        arena: "posterior",
+        suite: "frontier",
+        outcome: "working",
+        parent_id: "bad id with spaces",
+        strategy: "test",
+      },
+      bearer(aliceTok)
+    );
+    assert.equal(badParentId.status, 400);
+    assert.equal(badParentId.json.field, "parent_id");
+
+    const podAtt = await reqJson(
+      env,
+      "POST",
+      "/api/attempts",
+      {
+        id: "att:pod:smc:1",
+        arena: "posterior",
+        suite: "frontier",
+        outcome: "working",
+        parent_id: "sub:qd:smc:1",
+        pod_id: "pod-alpha",
+        strategy: "Comparing SMC bridge against sub:qd:hmc:1 baseline",
+      },
+      bearer(aliceTok)
+    );
+    assert.equal(podAtt.status, 201, JSON.stringify(podAtt.json));
+    assert.equal(podAtt.json.attempt.parent_id, "sub:qd:smc:1");
+    assert.equal(podAtt.json.attempt.pod_id, "pod-alpha");
+
+    // Updating outcome preserves parent_id and pod_id when omitted.
+    const podAttUpdated = await reqJson(
+      env,
+      "POST",
+      "/api/attempts",
+      { id: "att:pod:smc:1", outcome: "working", breaks_at: "in progress" },
+      bearer(aliceTok)
+    );
+    assert.equal(podAttUpdated.status, 200);
+    assert.equal(podAttUpdated.json.attempt.parent_id, "sub:qd:smc:1");
+    assert.equal(podAttUpdated.json.attempt.pod_id, "pod-alpha");
+
+    const sPod = await reqJson(
+      env,
+      "GET",
+      "/api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&pod=pod-alpha&seed=pod-check"
+    );
+    assert.equal(sPod.status, 200);
+    assert.equal(sPod.json.pod_id, "pod-alpha");
+    assert.equal(sPod.json.pod_active_attempts, 1);
+    assert.deepEqual(sPod.json.pod_active_parent_ids, ["sub:qd:smc:1"]);
+    const hmcWithPod = sPod.json.candidate_pool.find((c) => c.id === "sub:qd:hmc:1");
+    const smcWithPod = sPod.json.candidate_pool.find((c) => c.id === "sub:qd:smc:1");
+    assert.equal(hmcWithPod.active_work_count, 1, "explicit parent_id must not substring-match hmc");
+    assert.equal(smcWithPod.active_work_count, 1, "explicit parent_id must increment smc active_work_count");
   });
 });

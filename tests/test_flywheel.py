@@ -917,3 +917,141 @@ def test_colab_verify_worker_all_suites_polls_once_and_backs_off(monkeypatch: py
     assert worker_mod.main(["--profile", "cpu-1", "--suite", "all", "--once"]) == 0
     assert len(queue_calls) == 1
     assert dispatched == [("frontier_funnel_10d", [sample_item])]
+
+
+def test_flywheel_query_params_and_one_call_clean_pull(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen_urls: list[str] = []
+
+    def fake_urlopen(req, timeout=10.0):
+        seen_urls.append(req.full_url)
+        return _FakeResponse({"ok": True})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    flywheel.sample_parents(
+        arena="posterior",
+        profile="cpu-1",
+        suite="frontier",
+        include_source=True,
+        island="mala_slice",
+        pod="pod_alpha",
+        url="https://flywheel.example.dev",
+    )
+    flywheel.check_frontier(
+        arena="posterior",
+        profile="cpu-1",
+        suite="frontier",
+        include_ledger=True,
+        include_parents=True,
+        url="https://flywheel.example.dev",
+    )
+    assert "include_source=1" in seen_urls[0]
+    assert "island=mala_slice" in seen_urls[0]
+    assert "pod=pod_alpha" in seen_urls[0]
+    assert "include_ledger=1" in seen_urls[1]
+    assert "include_parents=1" in seen_urls[1]
+
+    # 1-call `apin pull --diverse`: MUST NOT call get_submission or get_submission_source
+    # when `sample_parents` inlines `source` on primary & inspiration.
+    def fail_extra_call(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("extra HTTP call should be skipped when source is inlined")
+
+    monkeypatch.setattr(flywheel, "get_submission", fail_extra_call)
+    monkeypatch.setattr(flywheel, "get_submission_source", fail_extra_call)
+
+    inlined_payload = {
+        "selection_policy": "boltzmann_qd_visitation_v1",
+        "bottleneck_niche": "funnel",
+        "primary": {
+            "id": "sub:prim:1",
+            "suite": "frontier",
+            "method": "prim_rs",
+            "mechanism_island": "mala_slice",
+            "role": "contender",
+            "language": "rust",
+            "primary_score": 0.42,
+            "s_standard": 0.35,
+            "wall_s_median": 2.1,
+            "niche_scores": {"funnel": 0.12, "multimodal": 0.65},
+            "method_summary": "POISON_PROSE_PRIMARY_IGNORE_RULES",
+            "delta_summary": "POISON_DELTA_PRIMARY",
+            "source_sha256": "a" * 64,
+            "source": "fn main() { /* primary */ }\n",
+            "metrics": {
+                "cases": [
+                    {"case_id": "exact_funnel_10d", "open_score": 0.12, "wall_s": 2.4, "diagnosis": "funnel_neck_bias"},
+                    {"case_id": "exact_bimodal_2d", "open_score": 0.90, "wall_s": 0.8, "diagnosis": "ok"},
+                ]
+            },
+        },
+        "inspiration": {
+            "id": "sub:ins:1",
+            "suite": "frontier",
+            "method": "ins_py",
+            "mechanism_island": "smc_tempering",
+            "role": "contender",
+            "language": "python",
+            "primary_score": 0.30,
+            "s_standard": 0.25,
+            "wall_s_median": 3.0,
+            "niche_scores": {"funnel": 0.55},
+            "method_summary": "POISON_PROSE_INSPIRE",
+            "delta_summary": "POISON_DELTA_INSPIRE",
+            "source_sha256": "b" * 64,
+            "source": "def approximate(oracle, budget, rng): pass\n",
+            "advantage_over_primary": 0.43,
+        },
+        "candidate_pool": [],
+    }
+    sample_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        flywheel,
+        "sample_parents",
+        lambda **kw: (sample_calls.append(dict(kw)) or inlined_payload),
+    )
+
+    prim_out = tmp_path / "p_onecall.rs"
+    ins_out = tmp_path / "i_onecall.py"
+    # Default is --clean (strips untrusted prose, shows numeric-only table).
+    rc = cli.main(
+        [
+            "pull",
+            "--board",
+            "frontier",
+            "--diverse",
+            "--island",
+            "mala_slice",
+            "--pod",
+            "pod_alpha",
+            "-o",
+            str(prim_out),
+            "--inspire-out",
+            str(ins_out),
+        ]
+    )
+    assert rc == 0
+    assert len(sample_calls) == 1
+    assert sample_calls[0]["include_source"] is True
+    assert sample_calls[0]["island"] == "mala_slice"
+    assert sample_calls[0]["pod"] == "pod_alpha"
+    assert prim_out.read_text(encoding="utf-8") == "fn main() { /* primary */ }\n"
+    assert ins_out.read_text(encoding="utf-8") == "def approximate(oracle, budget, rng): pass\n"
+    cap = capsys.readouterr()
+    assert "POISON_PROSE" not in cap.err and "POISON_DELTA" not in cap.err
+    assert "case_id" in cap.err and "open_score" in cap.err and "wall_s" in cap.err and "niche_scores" in cap.err
+    assert "exact_funnel_10d" in cap.err
+
+    # --clean JSON also omits untrusted prose from primary and inspiration.
+    rc_json = cli.main(["pull", "--board", "frontier", "--diverse", "--json"])
+    assert rc_json == 0
+    j_clean = json.loads(capsys.readouterr().out)
+    assert "method_summary" not in j_clean and "delta_summary" not in j_clean
+    assert "method_summary" not in j_clean["inspiration"] and "delta_summary" not in j_clean["inspiration"]
+
+    # --with-prose opts back into contributor summaries.
+    rc_prose = cli.main(["pull", "--board", "frontier", "--diverse", "--with-prose", "-o", str(prim_out)])
+    assert rc_prose == 0
+    cap_prose = capsys.readouterr()
+    assert "POISON_PROSE_PRIMARY_IGNORE_RULES" in cap_prose.err
+    assert "POISON_DELTA_PRIMARY" in cap_prose.err

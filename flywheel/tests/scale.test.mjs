@@ -77,6 +77,9 @@ describe("Flywheel v3 bounded-read scale check (5,000 submissions)", () => {
       ["/api/pick-task", () => reqJson(env, "GET", "/api/pick-task?arena=posterior&profile=cpu-1")],
       ["/api/verify/queue (all suites)", () => reqJson(env, "GET", "/api/verify/queue?arena=posterior&profile=cpu-1&status=open&limit=100")],
       ["/api/verify/queue (exact suite)", () => reqJson(env, "GET", "/api/verify/queue?arena=posterior&profile=cpu-1&suite=frontier&status=open&limit=100")],
+      ["/api/check-frontier (default)", () => reqJson(env, "GET", "/api/check-frontier?arena=posterior&profile=cpu-1&suite=frontier")],
+      ["/api/check-frontier (include_ledger=1)", () => reqJson(env, "GET", "/api/check-frontier?arena=posterior&profile=cpu-1&suite=frontier&include_ledger=1")],
+      ["/api/sample-parents", () => reqJson(env, "GET", "/api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&seed=scale")],
     ];
 
     for (const [label, run] of checks) {
@@ -108,5 +111,14 @@ describe("Flywheel v3 bounded-read scale check (5,000 submissions)", () => {
       const firstStep = String(plan[0]?.detail ?? "");
       assert.match(firstStep, /SEARCH q USING INDEX idx_verify_queue_open/, `unexpected plan: ${JSON.stringify(plan)}`);
     }
+
+    const attPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN SELECT parent_id, pod_id FROM attempts WHERE arena = ? AND outcome = 'working' AND parent_id = ?")
+      .all("posterior", "sub:1");
+    assert.match(
+      String(attPlan[0]?.detail ?? ""),
+      /SEARCH attempts USING INDEX idx_attempts_parent_working/,
+      `unexpected attempts plan: ${JSON.stringify(attPlan)}`
+    );
   });
 });

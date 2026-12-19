@@ -1596,13 +1596,20 @@ FRONTIER_BOARD_SPECS = {
 OPEN_ENDED_FRONTIER_SUITES = frozenset(FRONTIER_BOARD_SPECS)
 
 
-def build_frontier_board_panel(suite: str, seed: int = 3200, *, salted: bool = False) -> list[PanelCase]:
+def build_frontier_board_panel(
+    suite: str,
+    seed: int = 3200,
+    *,
+    salted: bool = False,
+    include_holdout: bool | None = None,
+) -> list[PanelCase]:
     """Only sealed verification of the combined board adds the generalization cases."""
     spec = FRONTIER_BOARD_SPECS.get(suite)
     if spec is None:
         raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
     ids = spec.case_ids
-    if salted and spec.is_generalist:
+    add_holdout = bool(salted) if include_holdout is None else bool(include_holdout)
+    if add_holdout and spec.is_generalist:
         ids += FRONTIER_SEALED_HOLDOUT_CASE_IDS
     return _normalize_panel_weights([_build_frontier_case(case_id, seed) for case_id in ids])
 

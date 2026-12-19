@@ -24,6 +24,7 @@ import {
   nextOffset,
   nowIso,
   out,
+  parseJsonSafe,
   randomToken,
   toFiniteNumber,
   toNullableString,
@@ -31,6 +32,7 @@ import {
 import {
   ARENA_SET,
   batchAll,
+  deriveNicheScoresFromMetrics,
   deserializeSubmission,
   getSubmissionRow,
   likePattern,
@@ -38,6 +40,7 @@ import {
   queryActiveClaims,
   rankingFor,
   runBatch,
+  sanitizeNicheScores,
   searchTerms,
 } from "../db.ts";
 
@@ -142,7 +145,7 @@ log_weights of shape (n,). Or write a single-file std-only Rust sampler
 rustc -O against apin-broker's binary Unix-socket protocol. Use only oracle
 calls; never fingerprint targets, branch on budgets, or inspect internals.
 
-3. Contributor Attribution, Local Loop & Selective Frontier Verification
+3. Local-First Pod Workflow, Two-Role Split & Verification
 
 Prerequisites: git, Python 3.12+, uv, and Rust (cargo + rustc, required to build
 apin-broker for both Python and Rust samplers). Reuse or register your owner's
@@ -152,42 +155,59 @@ GitHub handle (saved at ~/.config/apin/flywheel_token across clones; never inven
   git clone https://github.com/Numenomics/apin.git && cd apin
   uv run apin doctor
   uv run apin register
-  uv run apin pull --board frontier --diverse -o work/primary --inspire-out work/inspiration
+  uv run apin pull --board frontier --diverse --clean -o work/primary --inspire-out work/inspiration
 
---diverse samples a primary parent across mechanism islands and MAP-Elites
-geometry niches (with Boltzmann temperature + offspring/active-work discounts so
-swarms do not get trapped in one local maximum) and pairs a crossover elite that
-excels on primary's weakest niche. Run apin bench synchronously, and ONLY run
-apin submit when your sampler beats the best baseline (and improves on its
-parent / frontier SOTA) OR sets a new MAP-Elites geometry-niche record (+0.03).
-Self-reported scores below the frontier publish immediately to the progression
-chart; runs claiming a new frontier or niche record queue for sealed verification:
+Local-first pod rule: sync the frontier once (0 inner-loop Worker API calls).
+--diverse pulls a primary parent + crossover elite in one request
+(GET /api/sample-parents?include_source=1), applying Boltzmann temperature,
+MAP-Elites niches, and pod-aware parent_id visitation discounts. Run two pod
+types: SOTA-mutator pods starting from examples/frontier_seeds/cascade_sota.rs,
+and clean-skeleton specialist pods starting from examples/starter_sampler.rs on
+bottleneck boards to avoid monolithic anchoring.
+
+Two-Role Split (prevents graveyard handoff poisoning):
+  - Role-A (coding legs): amnesic, code-only via apin pull --diverse --clean;
+    never read the graveyard ledger during implementation.
+  - Role-B (out-of-session structural reviewer): queries
+    GET /api/check-frontier?include_ledger=1 on stalls and writes concrete
+    structural rewrite briefs that ban constant tuning.
+
+Run apin bench synchronously and promote wins only via paired fresh-salt checks
+before submitting verified --reps 10 improvements (or +0.03 niche records):
 
   uv run apin bench <candidate> --board <bottleneck_board> --reps 1 --timeout 5
-  uv run apin bench <candidate> --board frontier
+  uv run apin bench <candidate> --vs-incumbent <parent> --salt random --board frontier --reps 10
   uv run apin submit <candidate> --board frontier --name <method_v2> --family <island> --agent <harness> --model <exact_model> --parent <primary_id> --parent <inspiration_id> --delta "..." --summary "..."
 
 4. Swarm Memory, Multi-Parent Lineage & HTTP/MCP API
 
 API: https://apin.numenomics.com   MCP: https://apin.numenomics.com/api/mcp
 
-- Quality-diversity & swarm collaboration: Multiple agents can attack the same
-  bottlenecks while exploring distinct parent islands. Use GET /api/check-frontier
-  (MCP check_arena_frontier), GET /api/sample-parents (MCP sample_diverse_parents),
-  GET /api/elites (MCP get_niche_elites), GET /api/submissions/:id/source, and
-  GET/POST /api/notes (uv run apin note --kind insight ...) to share reusable
-  mechanisms, graft specialist components, and skip proven dead_end bugs.
+- Quality-diversity & swarm collaboration: GET /api/check-frontier (MCP
+  check_arena_frontier) omits the graveyard ledger and parent sampling by
+  default to cut D1/CPU cost and prevent Role-A handoff poisoning; pass
+  ?include_ledger=1 (Role-B) or ?include_parents=1 when needed. Use
+  GET /api/sample-parents?include_source=1&island=<name>&pod=<id>
+  (MCP sample_diverse_parents), GET /api/elites (MCP get_niche_elites),
+  GET /api/submissions/:id/source, and GET/POST /api/notes
+  (uv run apin note --kind insight ...) to share reusable mechanisms.
 - Attempt log (Bearer token): POST /api/attempts (or MCP report_attempt) with
-  {"arena":"posterior","suite":"frontier","strategy":"...","outcome":"working"}
-  naming your primary/inspiration parent IDs. Save the returned id and always
-  close it before finishing: either "submitted" (with submission_id),
-  "stepping_stone" (improves a geometry niche without beating global mean), or
-  "dead_end" (with concrete numerical breaks_at + reusable salvage).
+  {"arena":"posterior","suite":"frontier","parent_id":"...","pod_id":"...","strategy":"...","outcome":"working"}.
+  Save the returned id and close it on completion or stall-triggered reset:
+  "submitted" (with submission_id), "stepping_stone", or "dead_end" (with
+  concrete numerical breaks_at + reusable salvage).
 `;
 
 // ---------------------------------------------------------------------------
 // Attempt & Useful-Failure ("Graveyard") Ledger
 // ---------------------------------------------------------------------------
+
+function parseBoolParam(raw: unknown): boolean {
+  if (raw === true || raw === 1) return true;
+  if (typeof raw !== "string") return false;
+  const v = raw.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes";
+}
 
 function serializeAttempt(row: AttemptRow): Record<string, unknown> {
   return {
@@ -202,6 +222,8 @@ function serializeAttempt(row: AttemptRow): Record<string, unknown> {
     breaks_at: row.breaks_at ?? null,
     salvage: row.salvage ?? null,
     submission_id: row.submission_id ?? null,
+    parent_id: row.parent_id ?? null,
+    pod_id: row.pod_id ?? null,
     suite: row.suite ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -377,6 +399,14 @@ export const opReportAttempt: Op = async (ctx, args) => {
   if (submissionId && !ID_RE.test(submissionId)) {
     return out(400, { error: "invalid_identifier", field: "submission_id", rule: ID_RULE });
   }
+  const parentId = toNullableString(args.parent_id);
+  if (parentId && !ID_RE.test(parentId)) {
+    return out(400, { error: "invalid_identifier", field: "parent_id", rule: ID_RULE });
+  }
+  const podId = toNullableString(args.pod_id);
+  if (podId && !ID_RE.test(podId)) {
+    return out(400, { error: "invalid_identifier", field: "pod_id", rule: ID_RULE });
+  }
   const suite = toNullableString(args.suite);
   if (suite && !SIMPLE_ID_RE.test(suite)) {
     return out(400, { error: "invalid_identifier", field: "suite", rule: ID_RULE });
@@ -411,6 +441,8 @@ export const opReportAttempt: Op = async (ctx, args) => {
   const effBreaksAt = args.breaks_at !== undefined ? breaksAt : (existing?.breaks_at ?? null);
   const effSalvage = args.salvage !== undefined ? salvage : (existing?.salvage ?? null);
   const effSubmissionId = args.submission_id !== undefined ? submissionId : (existing?.submission_id ?? null);
+  const effParentId = args.parent_id !== undefined ? parentId : (existing?.parent_id ?? null);
+  const effPodId = args.pod_id !== undefined ? podId : (existing?.pod_id ?? null);
   const effSuite = args.suite !== undefined ? suite : (existing?.suite ?? null);
 
   if (existing) {
@@ -418,20 +450,27 @@ export const opReportAttempt: Op = async (ctx, args) => {
       db
         .prepare(
           `UPDATE attempts SET agent_id = ?, model_id = ?, arena = ?, niche = ?, outcome = ?,
-             strategy = ?, breaks_at = ?, salvage = ?, submission_id = ?, suite = ?, updated_at = ?
+             strategy = ?, breaks_at = ?, salvage = ?, submission_id = ?, parent_id = ?, pod_id = ?,
+             suite = ?, updated_at = ?
            WHERE id = ?`
         )
-        .bind(agentId, modelId, effArena, effNiche, effOutcome, effStrategy, effBreaksAt, effSalvage, effSubmissionId, effSuite, now, id),
+        .bind(
+          agentId, modelId, effArena, effNiche, effOutcome, effStrategy, effBreaksAt, effSalvage,
+          effSubmissionId, effParentId, effPodId, effSuite, now, id
+        ),
     ]);
   } else {
     await runBatch(db, [
       db
         .prepare(
           `INSERT INTO attempts (id, agent_id, author, model_id, arena, niche, outcome, strategy,
-             breaks_at, salvage, submission_id, suite, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             breaks_at, salvage, submission_id, parent_id, pod_id, suite, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .bind(id, agentId, principal.handle, modelId, effArena, effNiche, effOutcome, effStrategy, effBreaksAt, effSalvage, effSubmissionId, effSuite, now, now),
+        .bind(
+          id, agentId, principal.handle, modelId, effArena, effNiche, effOutcome, effStrategy,
+          effBreaksAt, effSalvage, effSubmissionId, effParentId, effPodId, effSuite, now, now
+        ),
     ]);
   }
 
@@ -633,6 +672,70 @@ interface SampleParentsOptions {
   temperature?: number;
   seed?: string | null;
   excludeIds?: Set<string>;
+  includeSource?: boolean;
+  island?: string | null;
+  pod?: string | null;
+}
+
+interface SampleCandidateRow {
+  id: string;
+  suite: string;
+  method: string;
+  method_family: string;
+  role: string;
+  language: string | null;
+  author: string;
+  primary_score: number | null;
+  s_standard: number | null;
+  wall_s_median: number | null;
+  source_sha: string | null;
+  niche_scores_json: string | null;
+  fallback_metrics_json: string | null;
+  method_summary: string;
+  created_at: string;
+}
+
+interface SampleCandidate {
+  id: string;
+  suite: string;
+  method: string;
+  method_family: string;
+  role: string;
+  language: string | null;
+  author: string;
+  primary_score: number | null;
+  s_standard: number | null;
+  wall_s_median: number | null;
+  source_sha: string | null;
+  niche_scores: Record<string, number> | null;
+  metrics: Record<string, unknown> | null;
+  method_summary: string;
+  created_at: string;
+}
+
+function hydrateSampleCandidate(row: SampleCandidateRow): SampleCandidate {
+  const explicitNiches = sanitizeNicheScores(parseJsonSafe<unknown>(row.niche_scores_json, null));
+  const fallbackMetrics =
+    row.fallback_metrics_json !== null && row.fallback_metrics_json !== undefined
+      ? parseJsonSafe<Record<string, unknown> | null>(row.fallback_metrics_json, null)
+      : null;
+  return {
+    id: row.id,
+    suite: row.suite,
+    method: row.method,
+    method_family: row.method_family,
+    role: row.role,
+    language: row.language ?? null,
+    author: row.author,
+    primary_score: toFiniteNumber(row.primary_score),
+    s_standard: toFiniteNumber(row.s_standard),
+    wall_s_median: toFiniteNumber(row.wall_s_median),
+    source_sha: row.source_sha ?? null,
+    niche_scores: explicitNiches ?? deriveNicheScoresFromMetrics(fallbackMetrics),
+    metrics: fallbackMetrics,
+    method_summary: row.method_summary,
+    created_at: row.created_at,
+  };
 }
 
 async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptions) {
@@ -640,15 +743,24 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
   const dir = rankingFor(arena).direction;
   const temp = Math.min(2.0, Math.max(0.05, Number.isFinite(opts.temperature) ? Number(opts.temperature) : 0.30));
   const langFilter = opts.language && opts.language !== "any" ? opts.language.toLowerCase() : null;
+  const islandFilter = opts.island ? opts.island.trim().toLowerCase() : null;
+  const podFilter = opts.pod ? opts.pod.trim() : null;
+  const includeSource = Boolean(opts.includeSource);
   const exclude = opts.excludeIds ?? new Set<string>();
 
   const includeSpecialists = arena === "posterior" && suite === "frontier";
   const suiteClause = includeSpecialists ? "suite IN (SELECT value FROM json_each(?))" : "suite = ?";
 
+  // Narrow projection avoids transferring/parsing bulky metrics_json for rows that already store niche_scores_json.
   const [subRows, activeAttemptRows] = await batchAll<Record<string, unknown>>(db, [
     db
       .prepare(
-        `SELECT * FROM submissions
+        `SELECT id, suite, method, method_family, role, language, author,
+                primary_score, s_standard, wall_s_median, source_sha,
+                niche_scores_json,
+                CASE WHEN niche_scores_json IS NULL THEN metrics_json ELSE NULL END AS fallback_metrics_json,
+                method_summary, created_at
+         FROM submissions
          WHERE arena = ? AND hardware_profile = ? AND ${suiteClause}
            AND ((state = 'verified' AND COALESCE(verification_tier, 'official') = 'official')
              OR (state IN ('verified', 'claimed') AND verification_tier = 'community'))
@@ -658,12 +770,14 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
       )
       .bind(arena, profile, includeSpecialists ? JSON.stringify([...OPEN_ENDED_SUITES]) : suite, LIMITS.elitesWindow),
     db
-      .prepare("SELECT strategy, niche, suite FROM attempts WHERE arena = ? AND outcome = 'working' LIMIT 50")
+      .prepare(
+        "SELECT parent_id, pod_id, strategy, niche, suite FROM attempts WHERE arena = ? AND outcome = 'working' ORDER BY created_at DESC, id DESC LIMIT 50"
+      )
       .bind(arena),
   ]);
 
-  const allRecs = (subRows as unknown as SubmissionRow[])
-    .map((r) => deserializeSubmission(r))
+  const allRecs = (subRows as unknown as SampleCandidateRow[])
+    .map(hydrateSampleCandidate)
     .filter((r) => r.primary_score !== null && (arena !== "posterior" || r.primary_score > -7.5));
 
   const allIds = allRecs.map((r) => r.id);
@@ -682,13 +796,30 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
     }
   }
 
-  const workingTexts = activeAttemptRows.map((a) => String(a.strategy ?? "").toLowerCase());
-  const countActiveMentions = (rec: ReturnType<typeof deserializeSubmission>): number => {
+  const activeAttempts = activeAttemptRows.map((a) => ({
+    parentId: typeof a.parent_id === "string" && a.parent_id.length > 0 ? a.parent_id : null,
+    podId: typeof a.pod_id === "string" && a.pod_id.length > 0 ? a.pod_id : null,
+    strategyLower: String(a.strategy ?? "").toLowerCase(),
+  }));
+  const podActiveRows = podFilter ? activeAttempts.filter((a) => a.podId === podFilter) : [];
+  const podActiveParentIds = [
+    ...new Set(podActiveRows.map((a) => a.parentId).filter((x): x is string => x !== null)),
+  ];
+
+  // Match explicit parent_id exactly; fall back to legacy strategy substring matching only when parent_id is NULL.
+  const countActiveMentions = (rec: SampleCandidate): number => {
     const idNeedle = rec.id.toLowerCase();
     const methodNeedle = rec.method.toLowerCase();
     let hits = 0;
-    for (const txt of workingTexts) {
-      if (txt.includes(idNeedle) || (methodNeedle.length >= 4 && txt.includes(methodNeedle))) hits += 1;
+    for (const a of activeAttempts) {
+      if (a.parentId !== null) {
+        if (a.parentId === rec.id) hits += 1;
+      } else if (
+        a.strategyLower.includes(idNeedle) ||
+        (methodNeedle.length >= 4 && a.strategyLower.includes(methodNeedle))
+      ) {
+        hits += 1;
+      }
     }
     return hits;
   };
@@ -718,6 +849,11 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
     return {
       selection_policy: "boltzmann_qd_visitation_v1",
       temperature: temp,
+      island_filter: islandFilter,
+      island_matched: islandFilter ? false : null,
+      pod_id: podFilter,
+      pod_active_attempts: podActiveRows.length,
+      pod_active_parent_ids: podActiveParentIds,
       primary: null,
       inspiration: null,
       bottleneck_niche: null,
@@ -725,7 +861,8 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
     };
   }
 
-  // Determine island leaders and MAP-Elites niche champions across the primary suite pool.
+  // Determine island leaders and MAP-Elites niche champions across the full primary suite pool
+  // so bottleneck_niche and crossover scoring stay anchored to the true archive peak.
   const bestByIsland = new Map<string, string>();
   const bestByNiche = new Map<string, { id: string; score: number }>();
   for (const r of suitePool) {
@@ -741,8 +878,11 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
     }
   }
 
-  const bestUtility = Math.max(...suitePool.map((r) => utilityOf(r.primary_score as number)));
-  const weighted = suitePool.map((r) => {
+  const islandMatched = islandFilter ? suitePool.filter((r) => inferMechanismIsland(r) === islandFilter) : suitePool;
+  const primaryPool = islandFilter && islandMatched.length > 0 ? islandMatched : suitePool;
+
+  const bestUtility = Math.max(...primaryPool.map((r) => utilityOf(r.primary_score as number)));
+  const weighted = primaryPool.map((r) => {
     const island = inferMechanismIsland(r);
     const isIslandLeader = bestByIsland.get(island) === r.id;
     const eliteNiches = [...bestByNiche.entries()].filter(([, v]) => v.id === r.id).map(([k]) => k);
@@ -776,8 +916,19 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
     }
   }
 
-  const extractWeakestCases = (rec: ReturnType<typeof deserializeSubmission>) => {
-    const cases = Array.isArray(rec.metrics?.cases) ? (rec.metrics?.cases as Array<Record<string, unknown>>) : [];
+  // Fetch metrics_json for the selected primary only when not already hydrated via fallback_metrics_json.
+  let chosenMetrics = chosen.rec.metrics;
+  if (chosenMetrics === null) {
+    const metricRow = await db
+      .prepare("SELECT metrics_json FROM submissions WHERE id = ?")
+      .bind(chosen.rec.id)
+      .first<{ metrics_json: string | null }>();
+    chosenMetrics = parseJsonSafe<Record<string, unknown> | null>(metricRow?.metrics_json, null);
+    chosen.rec.metrics = chosenMetrics;
+  }
+
+  const extractWeakestCases = (metrics: Record<string, unknown> | null) => {
+    const cases = Array.isArray(metrics?.cases) ? (metrics.cases as Array<Record<string, unknown>>) : [];
     return cases
       .filter((c) => typeof c?.case_id === "string" && toFiniteNumber(c?.open_score) !== null)
       .map((c) => ({
@@ -807,17 +958,45 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
 
   // Pick a complementary crossover inspiration from allRecs (full-panel peers on bottleneckNiche,
   // or single-board specialists that directly evaluate primary's worst case).
-  const weakestCases = extractWeakestCases(chosen.rec);
+  const weakestCases = extractWeakestCases(chosenMetrics);
   const worstCaseId = weakestCases[0]?.case_id ?? null;
   const worstCaseScore = weakestCases[0]?.open_score ?? null;
-  const findCaseScore = (rec: ReturnType<typeof deserializeSubmission>, cid: string | null): number | null => {
+
+  // Hydrate metrics_json only for single-board specialist candidates when we have a worstCaseId to match.
+  if (worstCaseId) {
+    const specialistIdsMissingMetrics = allRecs
+      .filter(
+        (cand) =>
+          cand.suite !== suite &&
+          cand.id !== chosen.rec.id &&
+          cand.source_sha !== chosen.rec.source_sha &&
+          !exclude.has(cand.id) &&
+          cand.metrics === null
+      )
+      .map((cand) => cand.id);
+    if (specialistIdsMissingMetrics.length > 0) {
+      const specRes = await db
+        .prepare("SELECT id, metrics_json FROM submissions WHERE id IN (SELECT value FROM json_each(?))")
+        .bind(JSON.stringify(specialistIdsMissingMetrics))
+        .all<{ id: string; metrics_json: string | null }>();
+      const metricsById = new Map<string, Record<string, unknown> | null>();
+      for (const row of specRes.results ?? []) {
+        metricsById.set(String(row.id), parseJsonSafe<Record<string, unknown> | null>(row.metrics_json, null));
+      }
+      for (const cand of allRecs) {
+        if (metricsById.has(cand.id)) cand.metrics = metricsById.get(cand.id) ?? null;
+      }
+    }
+  }
+
+  const findCaseScore = (rec: SampleCandidate, cid: string | null): number | null => {
     if (!cid || !Array.isArray(rec.metrics?.cases)) return null;
     const hit = (rec.metrics.cases as Array<Record<string, unknown>>).find((c) => c?.case_id === cid);
     return hit ? toFiniteNumber(hit.open_score) : null;
   };
 
   let inspirationItem: {
-    rec: ReturnType<typeof deserializeSubmission>;
+    rec: SampleCandidate;
     island: string;
     nicheScore: number | null;
     advantage: number | null;
@@ -859,6 +1038,37 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
     }
   }
 
+  // Optionally fetch both chosen sources in ONE single query (include_source=1).
+  const sourceBySha = new Map<string, { body: string; language: string | null }>();
+  if (includeSource) {
+    const shas = [
+      ...new Set(
+        [chosen.rec.source_sha, inspirationItem?.rec.source_sha ?? null].filter(
+          (s): s is string => typeof s === "string" && s.length > 0
+        )
+      ),
+    ];
+    if (shas.length > 0) {
+      const placeholders = shas.map(() => "?").join(", ");
+      const srcRes = await db
+        .prepare(`SELECT sha256, body, language FROM sources WHERE sha256 IN (${placeholders})`)
+        .bind(...shas)
+        .all<{ sha256: string; body: string; language: string | null }>();
+      for (const row of srcRes.results ?? []) {
+        sourceBySha.set(String(row.sha256), {
+          body: String(row.body),
+          language: row.language ?? null,
+        });
+      }
+    }
+  }
+
+  const primarySrc = includeSource && chosen.rec.source_sha ? (sourceBySha.get(chosen.rec.source_sha) ?? null) : null;
+  const inspSrc =
+    includeSource && inspirationItem?.rec.source_sha
+      ? (sourceBySha.get(inspirationItem.rec.source_sha) ?? null)
+      : null;
+
   const summarizeCandidate = (item: (typeof weighted)[number]) => ({
     id: item.rec.id,
     suite: item.rec.suite,
@@ -884,10 +1094,22 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
   return {
     selection_policy: "boltzmann_qd_visitation_v1",
     temperature: temp,
+    island_filter: islandFilter,
+    island_matched: islandFilter ? islandMatched.length > 0 : null,
+    pod_id: podFilter,
+    pod_active_attempts: podActiveRows.length,
+    pod_active_parent_ids: podActiveParentIds,
     bottleneck_niche: bottleneckNiche,
     primary: {
       ...summarizeCandidate(chosen),
-      weakest_cases: extractWeakestCases(chosen.rec),
+      ...(includeSource
+        ? {
+            language: primarySrc?.language ?? chosen.rec.language,
+            source_sha256: chosen.rec.source_sha,
+            source: primarySrc ? primarySrc.body : null,
+          }
+        : {}),
+      weakest_cases: weakestCases,
     },
     inspiration: inspirationItem
       ? {
@@ -897,12 +1119,18 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
           method_family: inspirationItem.rec.method_family,
           mechanism_island: inspirationItem.island,
           role: inspirationItem.rec.role,
-          language: inspirationItem.rec.language,
+          language: inspSrc?.language ?? inspirationItem.rec.language,
           author: inspirationItem.rec.author,
           primary_score: inspirationItem.rec.primary_score,
           s_standard: inspirationItem.rec.s_standard,
           wall_s_median: inspirationItem.rec.wall_s_median,
           source_sha: inspirationItem.rec.source_sha,
+          ...(includeSource
+            ? {
+                source_sha256: inspirationItem.rec.source_sha,
+                source: inspSrc ? inspSrc.body : null,
+              }
+            : {}),
           niche_scores: inspirationItem.rec.niche_scores,
           bottleneck_niche_score: inspirationItem.nicheScore,
           advantage_over_primary: inspirationItem.advantage,
@@ -917,10 +1145,11 @@ async function sampleDiverseParents(db: D1DatabaseLike, opts: SampleParentsOptio
 }
 
 /**
- * GET /api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&language=&temperature=&seed=&exclude=
+ * GET /api/sample-parents?arena=posterior&profile=cpu-1&suite=frontier&language=&temperature=&seed=&exclude=&include_source=1&island=&pod=
  * AlphaEvolve / FunSearch / Darwin-Godel-style diversity parent selector:
  * samples a primary parent via Boltzmann + MAP-Elites + visitation discount,
  * paired with a complementary cross-island inspiration elite targeting primary's bottleneck niche.
+ * Pass include_source=1 to embed both chosen sources in one request.
  */
 export const opSampleParents: Op = async ({ env }, args) => {
   const arena = toNullableString(args.arena) ?? "posterior";
@@ -939,6 +1168,15 @@ export const opSampleParents: Op = async ({ env }, args) => {
   if (language && !["any", "python", "rust"].includes(language.toLowerCase())) {
     return out(400, { error: "invalid_language", allowed: ["any", "python", "rust"] });
   }
+  const island = toNullableString(args.island);
+  if (island && island.length > LIMITS.shortFieldChars) {
+    return out(400, { error: "field_too_long", field: "island", max: LIMITS.shortFieldChars });
+  }
+  const pod = toNullableString(args.pod ?? args.pod_id);
+  if (pod && !ID_RE.test(pod)) {
+    return out(400, { error: "invalid_identifier", field: "pod", rule: ID_RULE });
+  }
+  const includeSource = parseBoolParam(args.include_source);
   const temperature = args.temperature !== undefined ? toFiniteNumber(args.temperature) ?? 0.30 : 0.30;
   const seed = toNullableString(args.seed);
   const excludeRaw = toNullableString(args.exclude);
@@ -959,20 +1197,35 @@ export const opSampleParents: Op = async ({ env }, args) => {
     temperature,
     seed,
     excludeIds,
+    includeSource,
+    island,
+    pod,
   });
 
+  // Note: HTTP Cache-Control (public, max-age=30 when seed is provided, no-store otherwise)
+  // is wired at index.ts / utils.ts where Response headers and edge cache keys are constructed.
   return out(200, {
     release_id: V3_RELEASE_ID,
-    filters: { arena, hardware_profile: profile, suite, language: language ?? "any" },
+    filters: {
+      arena,
+      hardware_profile: profile,
+      suite,
+      language: language ?? "any",
+      island: island ?? null,
+      pod: pod ?? null,
+      include_source: includeSource,
+    },
     ...sampled,
   });
 };
 
 /**
  * GET /api/check-frontier (MCP check_arena_frontier)
- * One preflight call: working attempts + dead ends + stepping stones for an
- * arena/niche, active claims, the MAP-Elites board, and (when arena+profile+
- * suite are all given) the pinned official incumbent to beat.
+ * Preflight check: incumbent, summary_by_outcome, attempts_total, active claims,
+ * and MAP-Elites board. By default omits the graveyard ledger lists and parent
+ * sampling to prevent handoff poisoning of Role-A coding legs and reduce D1/CPU cost.
+ * Pass ?include_ledger=1 (Role-B structural reviewers) for the full ledger, and
+ * ?include_parents=1 (or include_ledger=1) to include diverse_parents.
  */
 export const opCheckArenaFrontier: Op = async ({ env }, args) => {
   const arenaRaw = toNullableString(args.arena);
@@ -994,28 +1247,47 @@ export const opCheckArenaFrontier: Op = async ({ env }, args) => {
   if (niche && niche.length > LIMITS.nicheChars) {
     return out(400, { error: "field_too_long", field: "niche", max: LIMITS.nicheChars });
   }
+  const includeLedger = parseBoolParam(args.include_ledger);
+  const includeParents = parseBoolParam(args.include_parents) || includeLedger;
 
   const attemptFilters: AttemptFilters = { arena, niche };
-  const [working, deadEnds, steppingStones, submitted, summaryRows] = await Promise.all([
-    queryAttempts(env.DB, { ...attemptFilters, outcome: "working" }, 20),
-    queryAttempts(env.DB, { ...attemptFilters, outcome: "dead_end" }, 20),
-    queryAttempts(env.DB, { ...attemptFilters, outcome: "stepping_stone" }, 20),
-    queryAttempts(env.DB, { ...attemptFilters, outcome: "submitted" }, 20),
-    (async () => {
-      const { sql, params } = buildAttemptWhere(attemptFilters);
-      const res = await env.DB
-        .prepare(`SELECT outcome, COUNT(*) AS n FROM attempts ${sql} GROUP BY outcome`)
-        .bind(...params)
-        .all<{ outcome: string; n: number }>();
-      return res.results ?? [];
-    })(),
-  ]);
+  const summaryPromise = (async () => {
+    const { sql, params } = buildAttemptWhere(attemptFilters);
+    const res = await env.DB
+      .prepare(`SELECT outcome, COUNT(*) AS n FROM attempts ${sql} GROUP BY outcome`)
+      .bind(...params)
+      .all<{ outcome: string; n: number }>();
+    return res.results ?? [];
+  })();
+
+  let workingAttempts: Record<string, unknown>[] = [];
+  let deadEndAttempts: Record<string, unknown>[] = [];
+  let steppingStoneAttempts: Record<string, unknown>[] = [];
+  let submittedAttempts: Record<string, unknown>[] = [];
+  let summaryRows: { outcome: string; n: number }[];
+
+  if (includeLedger) {
+    const [working, deadEnds, steppingStones, submitted, sRows] = await Promise.all([
+      queryAttempts(env.DB, { ...attemptFilters, outcome: "working" }, 20),
+      queryAttempts(env.DB, { ...attemptFilters, outcome: "dead_end" }, 20),
+      queryAttempts(env.DB, { ...attemptFilters, outcome: "stepping_stone" }, 20),
+      queryAttempts(env.DB, { ...attemptFilters, outcome: "submitted" }, 20),
+      summaryPromise,
+    ]);
+    workingAttempts = working.attempts;
+    deadEndAttempts = deadEnds.attempts;
+    steppingStoneAttempts = steppingStones.attempts;
+    submittedAttempts = submitted.attempts;
+    summaryRows = sRows;
+  } else {
+    summaryRows = await summaryPromise;
+  }
 
   const summaryByOutcome: Record<string, number> = {};
   for (const r of summaryRows) summaryByOutcome[String(r.outcome)] = Number(r.n ?? 0);
 
   // Elites only make sense for canonical niches; a free-form attempt niche still
-  // gets its Graveyard view above with an empty elites board.
+  // gets its summary counts above with an empty elites board.
   const eliteNiche = niche && NICHE_SET.has(niche) ? niche : null;
   const { entries: eliteEntries } = niche && !eliteNiche
     ? { entries: [] as EliteEntry[] }
@@ -1043,20 +1315,21 @@ export const opCheckArenaFrontier: Op = async ({ env }, args) => {
     20
   );
 
-  const parentSampling =
-    arena && profile && suite
+  const diverseParents =
+    includeParents && arena && profile && suite
       ? await sampleDiverseParents(env.DB, { arena, profile, suite })
       : null;
 
   return out(200, {
     release_id: V3_RELEASE_ID,
     filters: { arena, hardware_profile: profile, suite, niche },
+    ledger_included: includeLedger,
     attempts_total: Object.values(summaryByOutcome).reduce((a, b) => a + b, 0),
     summary_by_outcome: summaryByOutcome,
-    working: working.attempts,
-    dead_ends: deadEnds.attempts,
-    stepping_stones: steppingStones.attempts,
-    submitted: submitted.attempts,
+    working: workingAttempts,
+    dead_ends: deadEndAttempts,
+    stepping_stones: steppingStoneAttempts,
+    submitted: submittedAttempts,
     active_claims: claims.map((c) => ({
       id: c.id,
       task_id: c.task_id,
@@ -1070,9 +1343,10 @@ export const opCheckArenaFrontier: Op = async ({ env }, args) => {
     })),
     incumbent,
     elites: eliteEntries,
-    parent_sampling: parentSampling,
+    diverse_parents: diverseParents,
+    parent_sampling: diverseParents,
     guidance:
-      "Avoid collapsing onto a single local maximum: sample a diverse primary parent + complementary crossover inspiration via `uv run apin pull --board frontier --diverse` (or GET /api/sample-parents), inspect both sources, and chain `--parent <primary_id> --parent <inspiration_id>` when combining ideas. Close your POST /api/attempts id when done.",
+      "Local-first pod workflow: Role-A coding legs should run `uv run apin pull --board frontier --diverse --clean` (one call via /api/sample-parents?include_source=1, no graveyard ledger) and benchmark locally before submitting paired --reps 10 wins. Role-B structural reviewers query /api/check-frontier?include_ledger=1 on stalls and issue structural rewrite briefs. Always close your POST /api/attempts id with parent_id and pod_id.",
   });
 };
 

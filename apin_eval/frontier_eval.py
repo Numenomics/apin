@@ -53,6 +53,7 @@ FAILURE_FLOOR = -8.0
 PUBLIC_KEY = "public-frontier-v1"
 METHOD_ID = "candidate"
 LANGUAGES = ("python", "rust")
+CRASH_STATUSES = ("timeout", "crash", "oom", "invalid", "missing")
 RUSTC_TIMEOUT_S = 30.0
 MAX_DRAWS_PER_RUN = 8000
 DRAWS_PER_RUN = MAX_DRAWS_PER_RUN  # backwards-compatible alias
@@ -298,6 +299,25 @@ def _resolve_salt(salt: str | None) -> str:
     return salt or os.environ.get("APIN_SEALED_HOLDOUT_SALT", "") or secrets.token_hex(32)
 
 
+def resolve_bench_salt(salt_spec: str = "public") -> tuple[bool, str | None, str]:
+    """Parse ``--salt <public|random|hex>`` into ``(salted, salt_key, salt_label)``."""
+    raw = (salt_spec or "public").strip()
+    lower = raw.lower()
+    if lower == "public":
+        return False, None, "public"
+    if lower == "random":
+        key = os.urandom(32).hex()
+        return True, key, key
+    try:
+        parsed = bytes.fromhex(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid --salt {salt_spec!r}; expected 'public', 'random', or hex bytes") from exc
+    if not parsed:
+        raise ValueError("invalid --salt: hex salt must be non-empty")
+    key = parsed.hex()
+    return True, key, key
+
+
 def _diagnose(case: PanelCase, runs: list[EvaluatedRun]) -> str:
     """Name the first reason a case fails the Standard rung ('ok' when every replicate clears it)."""
     for status in ("timeout", "crash", "oom", "invalid", "missing"):
@@ -409,6 +429,7 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
                 "open_score": num(oe_case.mean_open_score) if oe_case is not None else FAILURE_FLOOR,
                 "open_score_se": _se(raw_rep_scores),
                 "rep_scores": rep_scores,
+                "n_crashes": sum(1 for ev in runs if ev.status in CRASH_STATUSES),
                 "ref_mcse_ratio": round(ref_mcse_ratio, 6),
                 "accuracy_cap": accuracy_cap,
                 "mcse_floor_hit": mcse_floor_hit,
@@ -447,6 +468,7 @@ def _summarize(report: ScorecardReport, cases: list[PanelCase], n_replicates: in
         "wall_s_median": round(float(statistics.median(walls)), 6) if walls else 0.0,
         "n_replicates": int(n_replicates),
         "n_ok_runs": sum(1 for ev in report.evaluated_runs if ev.status == "ok"),
+        "n_crashes": sum(1 for ev in report.evaluated_runs if ev.status in CRASH_STATUSES),
         "cases": per_case,
         "open_ended": {
             "accuracy_bits": round(float(oe.method_accuracy_bits.get(METHOD_ID, 0.0)), 6) if oe else None,
@@ -466,6 +488,7 @@ def evaluate_frontier_submission(
     language: str | None = None,
     salted: bool = False,
     salt: str | None = None,
+    include_holdout: bool | None = None,
     n_replicates: int = 3,
     timeout_s: float = 15.0,
     strict_sandbox: bool = True,
@@ -512,7 +535,8 @@ def evaluate_frontier_submission(
         message = json.dumps([domain, suite, split, *parts], separators=(",", ":")).encode()
         return int.from_bytes(hmac.digest(key.encode(), message, "sha256")[:4], "big")
 
-    cases = build_frontier_board_panel(suite, seed=panel_seed, salted=salted)
+    use_holdout = bool(salted) if include_holdout is None else bool(include_holdout)
+    cases = build_frontier_board_panel(suite, seed=panel_seed, salted=salted, include_holdout=use_holdout)
 
     submissions: list[RunSubmission] = []
     compile_error: str | None = None
@@ -575,7 +599,7 @@ def evaluate_frontier_submission(
     public = [c for c in cases if c.case_id not in FRONTIER_SEALED_HOLDOUT_CASE_IDS]
     result = _summarize(report, public, n_replicates)
     result["n_cases"] = len(cases)
-    if salted and suite == "frontier":
+    if use_holdout and suite == "frontier":
         # Aggregate unrounded scores. Never pass sealed rows to the result formatter.
         assert report.open_ended is not None
         for split_name, ids in (
@@ -599,6 +623,207 @@ def evaluate_frontier_submission(
         }
     )
     return result
+
+
+def _case_crash_count(case: dict[str, Any], n_reps: int) -> int:
+    if isinstance(case.get("n_crashes"), int):
+        return int(case["n_crashes"])
+    diag = str(case.get("diagnosis") or "").lower()
+    if diag.startswith(("timeout", "crash", "oom", "invalid", "missing", "compile_error", "error:")):
+        return max(1, n_reps)
+    return 0
+
+
+def _total_crash_count(result: dict[str, Any]) -> int:
+    if isinstance(result.get("n_crashes"), int):
+        return int(result["n_crashes"])
+    n_reps = int(result.get("n_replicates") or 1)
+    cases = result.get("cases") or []
+    return sum(_case_crash_count(c, n_reps) for c in cases if isinstance(c, dict))
+
+
+def _paired_se(deltas: list[float]) -> float | None:
+    if len(deltas) < 2:
+        return None
+    return round(float(np.std(deltas, ddof=1) / math.sqrt(len(deltas))), 6)
+
+
+def compare_frontier_paired(
+    cand_result: dict[str, Any],
+    inc_result: dict[str, Any],
+    *,
+    salt_label: str = "public",
+    panel_seed: int | None = None,
+) -> dict[str, Any]:
+    """Compute paired per-case and overall replicate deltas between candidate and incumbent.
+
+    Promotion rule: ``mean_delta > 0.0 and candidate_crashes <= incumbent_crashes``
+    (intentionally no static 2-sigma inner commit gate).
+    """
+    cand_by_id = {c["case_id"]: c for c in cand_result.get("cases") or [] if isinstance(c, dict) and "case_id" in c}
+    inc_by_id = {c["case_id"]: c for c in inc_result.get("cases") or [] if isinstance(c, dict) and "case_id" in c}
+    shared_ids = [cid for cid in cand_by_id if cid in inc_by_id]
+    if not shared_ids:
+        raise ValueError("candidate and incumbent results share no comparable cases")
+
+    n_reps = min(
+        int(cand_result.get("n_replicates") or 1),
+        int(inc_result.get("n_replicates") or 1),
+    )
+
+    per_case: list[dict[str, Any]] = []
+    rep_deltas_matrix: list[list[float]] = []
+    n_regressions = 0
+    n_crash_regressions = 0
+
+    for cid in shared_ids:
+        cc = cand_by_id[cid]
+        ic = inc_by_id[cid]
+        c_scores_raw = cc.get("rep_scores")
+        i_scores_raw = ic.get("rep_scores")
+        if isinstance(c_scores_raw, list) and isinstance(i_scores_raw, list) and len(c_scores_raw) >= n_reps and len(i_scores_raw) >= n_reps:
+            c_reps = [float(c_scores_raw[r]) for r in range(n_reps)]
+            i_reps = [float(i_scores_raw[r]) for r in range(n_reps)]
+        else:
+            c_reps = [float(cc.get("open_score", FAILURE_FLOOR))] * n_reps
+            i_reps = [float(ic.get("open_score", FAILURE_FLOOR))] * n_reps
+        deltas = [round(c - i, 6) for c, i in zip(c_reps, i_reps)]
+        rep_deltas_matrix.append([c - i for c, i in zip(c_reps, i_reps)])
+        case_mean_delta = float(statistics.mean(c - i for c, i in zip(c_reps, i_reps)))
+        c_crashes = _case_crash_count(cc, n_reps)
+        i_crashes = _case_crash_count(ic, n_reps)
+        crash_regressed = c_crashes > i_crashes
+        regressed = case_mean_delta < 0.0
+        if regressed:
+            n_regressions += 1
+        if crash_regressed:
+            n_crash_regressions += 1
+        per_case.append(
+            {
+                "case_id": cid,
+                "cand_open_score": round(float(cc.get("open_score", FAILURE_FLOOR)), 6),
+                "inc_open_score": round(float(ic.get("open_score", FAILURE_FLOOR)), 6),
+                "mean_delta": round(case_mean_delta, 6),
+                "paired_se": _paired_se([c - i for c, i in zip(c_reps, i_reps)]),
+                "rep_deltas": deltas,
+                "cand_crashes": c_crashes,
+                "inc_crashes": i_crashes,
+                "regressed": regressed,
+                "crash_regressed": crash_regressed,
+            }
+        )
+
+    rep_deltas_raw = [
+        float(statistics.mean(rep_deltas_matrix[k][r] for k in range(len(shared_ids))))
+        for r in range(n_reps)
+    ]
+    mean_delta = float(statistics.mean(rep_deltas_raw))
+    paired_se = _paired_se(rep_deltas_raw)
+    cand_crashes = _total_crash_count(cand_result)
+    inc_crashes = _total_crash_count(inc_result)
+    cand_open = float(cand_result.get("open_score", FAILURE_FLOOR))
+    inc_open = float(inc_result.get("open_score", FAILURE_FLOOR))
+    promoted = bool(mean_delta > 0.0 and cand_crashes <= inc_crashes)
+
+    return {
+        "suite": cand_result.get("suite"),
+        "salt": salt_label,
+        "salted": bool(cand_result.get("salted")),
+        "panel_seed": panel_seed,
+        "n_replicates": n_reps,
+        "n_cases_compared": len(shared_ids),
+        "cand_language": cand_result.get("language"),
+        "inc_language": inc_result.get("language"),
+        "cand_open_score": round(cand_open, 6),
+        "inc_open_score": round(inc_open, 6),
+        "panel_delta": round(cand_open - inc_open, 6),
+        "mean_delta": round(mean_delta, 6),
+        "paired_se": paired_se,
+        "rep_deltas": [round(d, 6) for d in rep_deltas_raw],
+        "candidate_crashes": cand_crashes,
+        "incumbent_crashes": inc_crashes,
+        "n_regressions": n_regressions,
+        "n_crash_regressions": n_crash_regressions,
+        "promoted": promoted,
+        "cases": per_case,
+    }
+
+
+def evaluate_paired_frontier(
+    candidate: str | os.PathLike[str] | bytes,
+    incumbent: str | os.PathLike[str] | bytes,
+    *,
+    suite: str = "frontier",
+    salt_spec: str = "public",
+    include_holdout: bool = False,
+    n_replicates: int = 3,
+    timeout_s: float = 15.0,
+    strict_sandbox: bool = False,
+    pin_cpus: bool = True,
+    panel_seed: int = 3200,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Evaluate candidate and incumbent under the exact same ``(salt, suite, reps, seed)``."""
+    salted, salt_key, salt_label = resolve_bench_salt(salt_spec)
+    common: dict[str, Any] = {
+        "suite": suite,
+        "salted": salted,
+        "salt": salt_key,
+        "include_holdout": bool(include_holdout),
+        "n_replicates": n_replicates,
+        "timeout_s": timeout_s,
+        "strict_sandbox": strict_sandbox,
+        "pin_cpus": pin_cpus,
+        "panel_seed": panel_seed,
+    }
+    inc_result = evaluate_frontier_submission(incumbent, **common)
+    cand_result = evaluate_frontier_submission(candidate, **common)
+    paired = compare_frontier_paired(cand_result, inc_result, salt_label=salt_label, panel_seed=panel_seed)
+    cand_result["salt"] = salt_label
+    cand_result["paired_comparison"] = paired
+    return cand_result, inc_result, paired
+
+
+def format_paired_comparison(paired: dict[str, Any]) -> str:
+    """Render a crisp paired candidate-vs-incumbent comparison summary."""
+    se = paired.get("paired_se")
+    se_str = f" ± {se:.3f}" if se is not None else ""
+    salt_disp = str(paired.get("salt") or "public")
+    if len(salt_disp) > 16:
+        salt_disp = f"{salt_disp[:12]}..."
+    verdict = "PROMOTED" if paired.get("promoted") else "NOT PROMOTED"
+    lines = [
+        (
+            f"Paired bench [{paired.get('suite')}]  "
+            f"cand={paired.get('cand_language')} vs inc={paired.get('inc_language')}  "
+            f"reps={paired.get('n_replicates')}  salt={salt_disp}"
+        ),
+        (
+            f"  cand={paired['cand_open_score']:+.3f}   inc={paired['inc_open_score']:+.3f}   "
+            f"mean_delta={paired['mean_delta']:+.3f}{se_str}   "
+            f"crashes={paired['candidate_crashes']}/{paired['incumbent_crashes']}   "
+            f"regressions={paired['n_regressions']}   => {verdict}"
+        ),
+        "",
+        f"  {'case':<26} {'cand':>8} {'inc':>8} {'delta':>8} {'se':>7} {'crash':>7}  flag",
+    ]
+
+    def fmt(v: float | None, spec: str) -> str:
+        return format(v, spec) if v is not None else "-"
+
+    for c in paired.get("cases") or []:
+        flag = ""
+        if c.get("crash_regressed"):
+            flag = "CRASH+"
+        elif c.get("regressed"):
+            flag = "reg"
+        elif c.get("mean_delta", 0.0) > 0.0:
+            flag = "+"
+        lines.append(
+            f"  {c['case_id']:<26} {fmt(c['cand_open_score'], '+8.3f'):>8} {fmt(c['inc_open_score'], '+8.3f'):>8} "
+            f"{fmt(c['mean_delta'], '+8.3f'):>8} {fmt(c.get('paired_se'), '7.3f'):>7} "
+            f"{c['cand_crashes']}/{c['inc_crashes']:<5} {flag}"
+        )
+    return "\n".join(lines)
 
 
 def format_frontier_result(result: dict[str, Any]) -> str:
@@ -637,12 +862,17 @@ def format_frontier_result(result: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "CRASH_STATUSES",
     "DRAWS_PER_RUN",
     "FAILURE_FLOOR",
     "FRONTIER_BUDGETS",
     "LANGUAGES",
     "MAX_DRAWS_PER_RUN",
+    "compare_frontier_paired",
     "detect_language",
     "evaluate_frontier_submission",
+    "evaluate_paired_frontier",
     "format_frontier_result",
+    "format_paired_comparison",
+    "resolve_bench_salt",
 ]

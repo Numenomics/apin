@@ -49,6 +49,7 @@ import uuid
 import zipfile
 import zlib
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -1719,6 +1720,296 @@ The trusted host referee will score your captured `submission.py` outside this s
 # ---------------------------------------------------------------------------
 
 
+NANO_USD_PER_USD = 1_000_000_000
+_DECIMAL_NANO_PER_USD = Decimal(NANO_USD_PER_USD)
+
+
+def usd_to_nano_usd(usd: float | int | Decimal) -> int:
+    """Convert a non-negative finite USD amount to exact integer nanodollars ($1e-9)."""
+    if isinstance(usd, bool):
+        raise ValueError("usd must be a numeric value, not bool")
+    if isinstance(usd, Decimal):
+        dec = usd
+    else:
+        fval = float(usd)
+        if not math.isfinite(fval):
+            raise ValueError(f"usd must be finite, got {usd!r}")
+        dec = Decimal(str(usd))
+    if dec < 0:
+        raise ValueError(f"usd must be >= 0, got {usd!r}")
+    return int((dec * _DECIMAL_NANO_PER_USD).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _usd_per_mtok_to_nano_per_mtok(usd_per_mtok: float | int | Decimal) -> int:
+    return usd_to_nano_usd(usd_per_mtok)
+
+
+@dataclass(frozen=True)
+class SplitPricing:
+    """Split per-million-token pricing with exact integer NanoUsd arithmetic.
+
+    Prices are expressed in USD per 1,000,000 tokens (MTok) and converted via
+    `Decimal` to integer nanodollars per MTok so sums never suffer float drift.
+    """
+
+    uncached_input_per_mtok: float
+    cached_input_per_mtok: float
+    output_per_mtok: float
+    reasoning_per_mtok: float | None = None
+
+    def __post_init__(self) -> None:
+        # Validate eagerly via Decimal conversion
+        _ = _usd_per_mtok_to_nano_per_mtok(self.uncached_input_per_mtok)
+        _ = _usd_per_mtok_to_nano_per_mtok(self.cached_input_per_mtok)
+        _ = _usd_per_mtok_to_nano_per_mtok(self.output_per_mtok)
+        if self.reasoning_per_mtok is not None:
+            _ = _usd_per_mtok_to_nano_per_mtok(self.reasoning_per_mtok)
+
+    @property
+    def effective_reasoning_per_mtok(self) -> float:
+        return float(self.output_per_mtok if self.reasoning_per_mtok is None else self.reasoning_per_mtok)
+
+    @classmethod
+    def flat_from_usd_per_1k(cls, usd_per_1k_tokens: float) -> SplitPricing:
+        per_mtok = float(usd_per_1k_tokens) * 1000.0
+        return cls(
+            uncached_input_per_mtok=per_mtok,
+            cached_input_per_mtok=per_mtok,
+            output_per_mtok=per_mtok,
+            reasoning_per_mtok=per_mtok,
+        )
+
+    def compute_cost_nano_usd(
+        self,
+        *,
+        uncached_prompt_tokens: int = 0,
+        cached_prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        reasoning_included_in_completion: bool = False,
+    ) -> int:
+        """Compute exact integer cost in nanodollars ($1e-9).
+
+        When `reasoning_included_in_completion=True` (OpenAI-style usage where
+        `completion_tokens` already contains `reasoning_tokens`), visible output
+        is billed as `max(0, completion_tokens - reasoning_tokens)` so reasoning
+        tokens are never double-counted.
+        """
+        u_in = max(0, int(uncached_prompt_tokens))
+        c_in = max(0, int(cached_prompt_tokens))
+        comp = max(0, int(completion_tokens))
+        reas = max(0, int(reasoning_tokens))
+        if reasoning_included_in_completion:
+            vis_out = max(0, comp - reas)
+            eff_reas = min(reas, comp) if comp > 0 else reas
+        else:
+            vis_out = comp
+            eff_reas = reas
+
+        scaled = (
+            u_in * _usd_per_mtok_to_nano_per_mtok(self.uncached_input_per_mtok)
+            + c_in * _usd_per_mtok_to_nano_per_mtok(self.cached_input_per_mtok)
+            + vis_out * _usd_per_mtok_to_nano_per_mtok(self.output_per_mtok)
+            + eff_reas * _usd_per_mtok_to_nano_per_mtok(self.effective_reasoning_per_mtok)
+        )
+        return (scaled + 500_000) // 1_000_000
+
+
+MODEL_SPLIT_PRICING: dict[str, SplitPricing] = {
+    "gpt-4o": SplitPricing(2.50, 1.25, 10.00, 10.00),
+    "gpt-4o-mini": SplitPricing(0.15, 0.075, 0.60, 0.60),
+    "o3-mini": SplitPricing(1.10, 0.55, 4.40, 4.40),
+    "o3": SplitPricing(2.00, 0.50, 8.00, 8.00),
+    "claude-sonnet-4": SplitPricing(3.00, 0.30, 15.00, 15.00),
+    "claude-opus-4": SplitPricing(15.00, 1.50, 75.00, 75.00),
+    "claude-haiku-3-5": SplitPricing(0.80, 0.08, 4.00, 4.00),
+    "gemini-2.5-pro": SplitPricing(1.25, 0.3125, 10.00, 10.00),
+    "gemini-2.5-flash": SplitPricing(0.15, 0.0375, 0.60, 3.50),
+}
+
+
+def resolve_split_pricing(
+    model_id: str | None,
+    *,
+    usd_per_1k_tokens: float = 0.005,
+) -> SplitPricing:
+    """Resolve `SplitPricing` for a model ID with exact prefix match or flat fallback."""
+    if model_id:
+        key = model_id.strip().lower()
+        if key in MODEL_SPLIT_PRICING:
+            return MODEL_SPLIT_PRICING[key]
+        for prefix in sorted(MODEL_SPLIT_PRICING, key=len, reverse=True):
+            if key.startswith(prefix):
+                return MODEL_SPLIT_PRICING[prefix]
+    return SplitPricing.flat_from_usd_per_1k(usd_per_1k_tokens)
+
+
+@dataclass(frozen=True)
+class ParsedUsage:
+    """Normalized token usage parsed from OpenAI, Anthropic, or Gemini response payloads."""
+
+    prompt_tokens: int
+    cached_prompt_tokens: int
+    uncached_prompt_tokens: int
+    completion_tokens: int
+    reasoning_tokens: int
+    generated_tokens: int
+    total_tokens: int
+    reasoning_included_in_completion: bool
+
+
+def _nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
+
+
+def parse_usage_payload(usage: Any) -> ParsedUsage | None:
+    """Parse OpenAI, Anthropic, or Gemini-style `usage` dicts into normalized counters.
+
+    Exact handling of `generated_tokens` (`W`):
+    - **OpenAI-style** (`completion_tokens_details.reasoning_tokens` or
+      `output_tokens_details.reasoning_tokens`): OpenAI reports `reasoning_tokens` as a
+      subset inside `completion_tokens`/`output_tokens`. When `total_tokens == prompt + completion`
+      (or the details sub-dict is present and `reasoning_tokens <= completion_tokens`),
+      `reasoning_included_in_completion=True` and `W = completion_tokens` (no double count).
+    - **Separate reasoning tokens** (e.g., Gemini `thoughtsTokenCount` or sibling
+      `reasoning_tokens` where `total_tokens == prompt + completion + reasoning` or
+      `reasoning_tokens > completion_tokens`): `reasoning_included_in_completion=False`
+      and `W = completion_tokens + reasoning_tokens`.
+    - **Absent reasoning tokens**: falls back cleanly to `W = completion_tokens`.
+
+    Exact handling of cached prompt tokens:
+    - **Anthropic-style** (`cache_read_input_tokens` / `cache_creation_input_tokens`):
+      `input_tokens` excludes cache tokens, so
+      `uncached = input_tokens + cache_creation_input_tokens`,
+      `cached = cache_read_input_tokens`, and `prompt_tokens = uncached + cached`.
+    - **OpenAI-style** (`prompt_tokens_details.cached_tokens` /
+      `input_tokens_details.cached_tokens` / Gemini `cachedContentTokenCount`):
+      `cached` is a subset of `prompt_tokens`, so
+      `uncached = max(0, prompt_tokens - cached)`.
+    """
+    if not isinstance(usage, dict):
+        return None
+
+    is_anthropic = "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage
+    raw_p = (
+        usage.get("prompt_tokens")
+        if "prompt_tokens" in usage
+        else usage.get("input_tokens")
+        if "input_tokens" in usage
+        else usage.get("promptTokenCount")
+    )
+    raw_c = (
+        usage.get("completion_tokens")
+        if "completion_tokens" in usage
+        else usage.get("output_tokens")
+        if "output_tokens" in usage
+        else usage.get("candidatesTokenCount")
+    )
+    raw_t = usage.get("total_tokens") if "total_tokens" in usage else usage.get("totalTokenCount")
+
+    p_raw = _nonneg_int(raw_p)
+    c_raw = _nonneg_int(raw_c)
+    t_raw = _nonneg_int(raw_t)
+
+    # Extract reasoning tokens and whether they are reported inside a `*_details` sub-dict
+    p_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    c_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details")
+
+    reasoning_from_details = False
+    r_tok = 0
+    if isinstance(c_details, dict) and "reasoning_tokens" in c_details:
+        rv = _nonneg_int(c_details.get("reasoning_tokens"))
+        if rv is None:
+            return None
+        r_tok = rv
+        reasoning_from_details = True
+    elif "reasoning_tokens" in usage:
+        rv = _nonneg_int(usage.get("reasoning_tokens"))
+        if rv is None:
+            return None
+        r_tok = rv
+    elif "thoughtsTokenCount" in usage:
+        rv = _nonneg_int(usage.get("thoughtsTokenCount"))
+        if rv is None:
+            return None
+        r_tok = rv
+
+    # Validate minimum required token fields
+    if t_raw is None and (p_raw is None or c_raw is None):
+        return None
+    if (raw_p is not None and p_raw is None) or (raw_c is not None and c_raw is None) or (raw_t is not None and t_raw is None):
+        return None
+
+    if is_anthropic:
+        cache_read = _nonneg_int(usage.get("cache_read_input_tokens", 0))
+        cache_create = _nonneg_int(usage.get("cache_creation_input_tokens", 0))
+        if cache_read is None or cache_create is None:
+            return None
+        base_in = p_raw if p_raw is not None else 0
+        uncached_p = base_in + cache_create
+        cached_p = cache_read
+        p_tok = uncached_p + cached_p
+    else:
+        cached_p = 0
+        if isinstance(p_details, dict) and "cached_tokens" in p_details:
+            cv = _nonneg_int(p_details.get("cached_tokens"))
+            if cv is None:
+                return None
+            cached_p = cv
+        elif "cachedContentTokenCount" in usage:
+            cv = _nonneg_int(usage.get("cachedContentTokenCount"))
+            if cv is None:
+                return None
+            cached_p = cv
+        p_tok = p_raw if p_raw is not None else 0
+        cached_p = min(cached_p, p_tok) if p_tok > 0 else cached_p
+        uncached_p = max(0, p_tok - cached_p)
+
+    c_tok = c_raw if c_raw is not None else max(0, (t_raw or 0) - p_tok)
+
+    # Decide whether `reasoning_tokens` is already included inside `completion_tokens`
+    if r_tok == 0:
+        reasoning_included = False
+        generated_w = c_tok
+    elif r_tok > c_tok:
+        reasoning_included = False
+        generated_w = c_tok + r_tok
+    elif t_raw is not None and t_raw == p_tok + c_tok + r_tok:
+        reasoning_included = False
+        generated_w = c_tok + r_tok
+    elif t_raw is not None and t_raw == p_tok + c_tok:
+        reasoning_included = True
+        generated_w = c_tok
+    elif reasoning_from_details:
+        reasoning_included = True
+        generated_w = c_tok
+    else:
+        reasoning_included = False
+        generated_w = c_tok + r_tok
+
+    if t_raw is not None:
+        tot_tok = max(t_raw, p_tok + generated_w) if is_anthropic else t_raw
+    else:
+        tot_tok = p_tok + generated_w
+
+    return ParsedUsage(
+        prompt_tokens=p_tok,
+        cached_prompt_tokens=cached_p,
+        uncached_prompt_tokens=uncached_p,
+        completion_tokens=c_tok,
+        reasoning_tokens=r_tok,
+        generated_tokens=generated_w,
+        total_tokens=tot_tok,
+        reasoning_included_in_completion=reasoning_included,
+    )
+
+
 @dataclass
 class ProxyUsageStats:
     """Accounting log maintained on the host side by `OfflineInferenceProxy`."""
@@ -1727,14 +2018,248 @@ class ProxyUsageStats:
     requests_blocked: int = 0
     in_flight_requests: int = 0
     reserved_tokens: int = 0
+    reserved_generated_tokens: int = 0
+    reserved_cost_nano_usd: int = 0
     prompt_tokens: int = 0
+    cached_prompt_tokens: int = 0
+    uncached_prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    generated_tokens: int = 0
     total_tokens: int = 0
+    cost_nano_usd: int = 0
     cost_usd: float = 0.0
     token_cap_hit: bool = False
+    generated_token_cap_hit: bool = False
     cost_cap_hit: bool = False
+    budget_nano_usd_cap_hit: bool = False
     over_budget: bool = False
     blocked_reasons: list[str] = field(default_factory=list)
+
+
+class LivePoolBudget:
+    """Thread-safe exact integer `NanoUsd` budget pool with rolling slot reservations.
+
+    Supports:
+    - Exact integer nanodollar (`$1e-9`) accounting with zero floating-point drift.
+    - Rolling concurrency-safe `reserve_slot` / `settle_slot` / `release_slot` lifecycle.
+    - Optional hot-editable `budget_override_path` containing a plain float USD cap.
+    - Q1->Q4 `marginal_gain_ratio()` detector flagging late-budget collapse.
+    """
+
+    def __init__(
+        self,
+        max_budget_nano_usd: int,
+        *,
+        budget_override_path: str | Path | None = None,
+        max_generated_tokens: int | None = None,
+        baseline_score: float = 0.0,
+    ) -> None:
+        if isinstance(max_budget_nano_usd, bool) or int(max_budget_nano_usd) < 0:
+            raise ValueError(f"max_budget_nano_usd must be a non-negative int, got {max_budget_nano_usd!r}")
+        if max_generated_tokens is not None and (isinstance(max_generated_tokens, bool) or int(max_generated_tokens) < 0):
+            raise ValueError(f"max_generated_tokens must be >= 0, got {max_generated_tokens!r}")
+        self._lock = threading.Lock()
+        self._base_cap_nano_usd = int(max_budget_nano_usd)
+        self._last_valid_override_nano_usd: int | None = None
+        self.budget_override_path = Path(budget_override_path) if budget_override_path is not None else None
+        self.max_generated_tokens = int(max_generated_tokens) if max_generated_tokens is not None else None
+        self._baseline_score = float(baseline_score)
+        self._spent_nano_usd = 0
+        self._spent_generated_tokens = 0
+        self._reservations: dict[str, tuple[int, int]] = {}
+        self._score_history: list[tuple[int, float]] = []
+
+    def _read_override_cap_locked(self) -> int | None:
+        path = self.budget_override_path
+        if path is None:
+            return None
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return self._last_valid_override_nano_usd
+            raw = path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return self._last_valid_override_nano_usd
+            val = float(raw)
+            if not math.isfinite(val) or val < 0.0:
+                return self._last_valid_override_nano_usd
+            nano_val = usd_to_nano_usd(raw)
+            self._last_valid_override_nano_usd = nano_val
+            return nano_val
+        except (OSError, ValueError):
+            return self._last_valid_override_nano_usd
+
+    def _effective_cap_locked(self) -> int:
+        override = self._read_override_cap_locked()
+        return self._base_cap_nano_usd if override is None else override
+
+    @property
+    def effective_cap_nano_usd(self) -> int:
+        with self._lock:
+            return self._effective_cap_locked()
+
+    @property
+    def spent_nano_usd(self) -> int:
+        with self._lock:
+            return self._spent_nano_usd
+
+    @property
+    def reserved_nano_usd(self) -> int:
+        with self._lock:
+            return sum(r[0] for r in self._reservations.values())
+
+    @property
+    def remaining_nano_usd(self) -> int:
+        with self._lock:
+            eff = self._effective_cap_locked()
+            res = sum(r[0] for r in self._reservations.values())
+            return eff - self._spent_nano_usd - res
+
+    @property
+    def spent_generated_tokens(self) -> int:
+        with self._lock:
+            return self._spent_generated_tokens
+
+    @property
+    def over_budget(self) -> bool:
+        with self._lock:
+            eff = self._effective_cap_locked()
+            if self._spent_nano_usd > eff:
+                return True
+            if self.max_generated_tokens is not None and self._spent_generated_tokens > self.max_generated_tokens:
+                return True
+            return False
+
+    def reserve_slot(
+        self,
+        slot_id: str,
+        estimated_nano_usd: int,
+        *,
+        estimated_generated_tokens: int = 0,
+    ) -> bool:
+        """Reserve budget for an in-flight call; returns False if the cap would be exceeded."""
+        est_nano = int(estimated_nano_usd)
+        est_gen = int(estimated_generated_tokens)
+        if est_nano < 0 or est_gen < 0:
+            raise ValueError("estimated_nano_usd and estimated_generated_tokens must be >= 0")
+        with self._lock:
+            if slot_id in self._reservations:
+                raise ValueError(f"slot {slot_id!r} already has an active reservation")
+            eff = self._effective_cap_locked()
+            res_nano = sum(r[0] for r in self._reservations.values())
+            if self._spent_nano_usd + res_nano + est_nano > eff:
+                return False
+            if self.max_generated_tokens is not None:
+                res_gen = sum(r[1] for r in self._reservations.values())
+                if self._spent_generated_tokens + res_gen + est_gen > self.max_generated_tokens:
+                    return False
+            self._reservations[slot_id] = (est_nano, est_gen)
+            return True
+
+    def settle_slot(
+        self,
+        slot_id: str,
+        actual_nano_usd: int,
+        *,
+        actual_generated_tokens: int = 0,
+        score: float | None = None,
+    ) -> int:
+        """Settle a reserved slot with actual spend and optional score checkpoint.
+
+        Returns remaining unreserved integer nanodollars after settlement.
+        """
+        act_nano = int(actual_nano_usd)
+        act_gen = int(actual_generated_tokens)
+        if act_nano < 0 or act_gen < 0:
+            raise ValueError("actual_nano_usd and actual_generated_tokens must be >= 0")
+        with self._lock:
+            if slot_id not in self._reservations:
+                raise KeyError(f"unknown reservation slot {slot_id!r}")
+            self._reservations.pop(slot_id)
+            self._spent_nano_usd += act_nano
+            self._spent_generated_tokens += act_gen
+            if score is not None and math.isfinite(float(score)):
+                self._score_history.append((self._spent_nano_usd, float(score)))
+            eff = self._effective_cap_locked()
+            res_nano = sum(r[0] for r in self._reservations.values())
+            return eff - self._spent_nano_usd - res_nano
+
+    def release_slot(self, slot_id: str) -> None:
+        """Release a pending reservation without charging spend."""
+        with self._lock:
+            self._reservations.pop(slot_id, None)
+
+    def record_score(self, score: float, *, spend_nano_usd: int | None = None) -> None:
+        """Record a score observation at the current (or supplied) cumulative spend."""
+        fscore = float(score)
+        if not math.isfinite(fscore):
+            return
+        with self._lock:
+            sp = self._spent_nano_usd if spend_nano_usd is None else max(0, int(spend_nano_usd))
+            self._score_history.append((sp, fscore))
+
+    def marginal_gain_ratio(self) -> float | None:
+        """Compute Q4/Q1 marginal gain ratio across the effective budget spend.
+
+        Partitions `[0, effective_cap_nano_usd]` into 4 equal quartiles and compares
+        running-best gain in Q4 `(0.75B, B]` against Q1 `[0, 0.25B]`.
+        Returns `None` until spend reaches Q4 (>= 75% of budget) or when Q1 gain <= 0.
+        """
+        with self._lock:
+            eff = self._effective_cap_locked()
+            if eff <= 0 or not self._score_history:
+                return None
+            pts = sorted(self._score_history, key=lambda x: x[0])
+            q1_end = 0.25 * eff
+            q3_end = 0.75 * eff
+            max_seen = max(self._spent_nano_usd, pts[-1][0])
+            if max_seen <= q3_end or not any(sp > q3_end for sp, _ in pts):
+                return None
+
+            def _best_at(bound: float) -> float:
+                best = self._baseline_score
+                for sp, sc in pts:
+                    if sp <= bound:
+                        if sc > best:
+                            best = sc
+                    else:
+                        break
+                return best
+
+            q4_end = max(float(eff), float(max_seen))
+            q1_gain = _best_at(q1_end) - self._baseline_score
+            if q1_gain <= 0.0:
+                return None
+            q4_gain = max(0.0, _best_at(q4_end) - _best_at(q3_end))
+            return float(q4_gain / q1_gain)
+
+    def is_late_budget_collapse(self, threshold: float = 0.10) -> bool:
+        """Return True when Q4 marginal gain has collapsed below `threshold * Q1_gain`."""
+        ratio = self.marginal_gain_ratio()
+        return ratio is not None and ratio < float(threshold)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            eff = self._effective_cap_locked()
+            res_nano = sum(r[0] for r in self._reservations.values())
+            res_gen = sum(r[1] for r in self._reservations.values())
+            return {
+                "effective_cap_nano_usd": eff,
+                "spent_nano_usd": self._spent_nano_usd,
+                "reserved_nano_usd": res_nano,
+                "remaining_nano_usd": eff - self._spent_nano_usd - res_nano,
+                "spent_generated_tokens": self._spent_generated_tokens,
+                "reserved_generated_tokens": res_gen,
+                "active_slots": len(self._reservations),
+                "over_budget": (
+                    self._spent_nano_usd > eff
+                    or (
+                        self.max_generated_tokens is not None
+                        and self._spent_generated_tokens > self.max_generated_tokens
+                    )
+                ),
+            }
 
 
 class _UpstreamRedirectBlocked(RuntimeError):
@@ -1778,8 +2303,12 @@ class OfflineInferenceProxy:
         bind_port: int = 0,
         unix_socket_path: str | Path | None = None,
         max_tokens: int | None = None,
+        max_total_tokens: int | None = None,
+        max_generated_tokens: int | None = None,
         max_cost_usd: float | None = None,
+        max_budget_nano_usd: int | None = None,
         usd_per_1k_tokens: float = 0.005,
+        split_pricing: SplitPricing | None = None,
         timeout_seconds: float = 60.0,
     ) -> None:
         parsed = urllib.parse.urlparse(upstream_url)
@@ -1803,9 +2332,24 @@ class OfflineInferenceProxy:
         self.bind_host = bind_host
         self.bind_port = int(bind_port)
         self.unix_socket_path = Path(unix_socket_path) if unix_socket_path is not None else None
-        self.max_tokens = max_tokens
-        self.max_cost_usd = max_cost_usd
+        if max_tokens is not None and max_total_tokens is not None:
+            self.max_tokens: int | None = min(int(max_tokens), int(max_total_tokens))
+        elif max_total_tokens is not None:
+            self.max_tokens = int(max_total_tokens)
+        else:
+            self.max_tokens = int(max_tokens) if max_tokens is not None else None
+        self.max_total_tokens = self.max_tokens
+        self.max_generated_tokens = int(max_generated_tokens) if max_generated_tokens is not None else None
+        self.max_cost_usd = float(max_cost_usd) if max_cost_usd is not None else None
+        if max_budget_nano_usd is not None and (isinstance(max_budget_nano_usd, bool) or int(max_budget_nano_usd) < 0):
+            raise ValueError(f"max_budget_nano_usd must be >= 0, got {max_budget_nano_usd!r}")
+        self.max_budget_nano_usd = int(max_budget_nano_usd) if max_budget_nano_usd is not None else None
         self.usd_per_1k_tokens = float(usd_per_1k_tokens)
+        self.split_pricing = (
+            split_pricing
+            if split_pricing is not None
+            else SplitPricing.flat_from_usd_per_1k(self.usd_per_1k_tokens)
+        )
         self.timeout_seconds = float(timeout_seconds)
         self.stats = ProxyUsageStats()
         self._lock = threading.Lock()
@@ -1813,6 +2357,14 @@ class OfflineInferenceProxy:
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._server: http.server.HTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def _effective_max_cost_nano_usd(self) -> int | None:
+        caps: list[int] = []
+        if self.max_cost_usd is not None:
+            caps.append(usd_to_nano_usd(self.max_cost_usd))
+        if self.max_budget_nano_usd is not None:
+            caps.append(self.max_budget_nano_usd)
+        return min(caps) if caps else None
 
     @property
     def listen_url(self) -> str:
@@ -1823,7 +2375,12 @@ class OfflineInferenceProxy:
         return f"http://{host}:{port}"
 
     def _has_active_cap(self) -> bool:
-        return self.max_tokens is not None or self.max_cost_usd is not None
+        return (
+            self.max_tokens is not None
+            or self.max_generated_tokens is not None
+            or self.max_cost_usd is not None
+            or self.max_budget_nano_usd is not None
+        )
 
     def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
         proxy = self
@@ -1909,15 +2466,24 @@ class OfflineInferenceProxy:
                     elif cap_active:
                         if proxy.max_tokens is not None:
                             est_output_tokens = min(512, max(16, proxy.max_tokens // 2))
+                        elif proxy.max_generated_tokens is not None:
+                            est_output_tokens = min(512, max(16, proxy.max_generated_tokens // 2))
                         else:
                             est_output_tokens = 512
                     else:
                         est_output_tokens = 0
                     projected_tokens = est_input_tokens + est_output_tokens
-                    projected_req_cost = (projected_tokens / 1000.0) * proxy.usd_per_1k_tokens
+                    projected_gen_tokens = est_output_tokens
+                    projected_cost_nano = proxy.split_pricing.compute_cost_nano_usd(
+                        uncached_prompt_tokens=est_input_tokens,
+                        completion_tokens=est_output_tokens,
+                    )
+                    eff_max_cost_nano = proxy._effective_max_cost_nano_usd()
 
                     cap_reason: str | None = None
                     reserve_tokens = 0
+                    reserve_gen_tokens = 0
+                    reserve_cost_nano = 0
                     with proxy._lock:
                         if proxy.max_tokens is not None:
                             remaining_tokens = (
@@ -1930,19 +2496,42 @@ class OfflineInferenceProxy:
                             ):
                                 proxy.stats.token_cap_hit = True
                                 cap_reason = "token_cap_exceeded"
-                        if cap_reason is None and proxy.max_cost_usd is not None:
-                            reserved_cost = (proxy.stats.reserved_tokens / 1000.0) * proxy.usd_per_1k_tokens
+                        if cap_reason is None and proxy.max_generated_tokens is not None:
+                            remaining_gen = (
+                                proxy.max_generated_tokens
+                                - proxy.stats.generated_tokens
+                                - proxy.stats.reserved_generated_tokens
+                            )
                             if (
-                                proxy.stats.cost_usd >= proxy.max_cost_usd
-                                or proxy.stats.cost_usd + reserved_cost + projected_req_cost > proxy.max_cost_usd
+                                proxy.stats.generated_tokens >= proxy.max_generated_tokens
+                                or remaining_gen <= 0
+                                or projected_gen_tokens > remaining_gen
+                            ):
+                                proxy.stats.generated_token_cap_hit = True
+                                cap_reason = "generated_token_cap_exceeded"
+                        if cap_reason is None and eff_max_cost_nano is not None:
+                            if (
+                                proxy.stats.cost_nano_usd >= eff_max_cost_nano
+                                or proxy.stats.cost_nano_usd + proxy.stats.reserved_cost_nano_usd + projected_cost_nano
+                                > eff_max_cost_nano
                             ):
                                 proxy.stats.cost_cap_hit = True
-                                cap_reason = "cost_cap_exceeded"
+                                if proxy.max_budget_nano_usd is not None:
+                                    proxy.stats.budget_nano_usd_cap_hit = True
+                                cap_reason = (
+                                    "budget_nano_usd_cap_exceeded"
+                                    if proxy.max_budget_nano_usd is not None and proxy.max_cost_usd is None
+                                    else "cost_cap_exceeded"
+                                )
                         if cap_reason is None:
                             proxy.stats.in_flight_requests += 1
                             if cap_active:
                                 reserve_tokens = projected_tokens
+                                reserve_gen_tokens = projected_gen_tokens
+                                reserve_cost_nano = projected_cost_nano
                                 proxy.stats.reserved_tokens += reserve_tokens
+                                proxy.stats.reserved_generated_tokens += reserve_gen_tokens
+                                proxy.stats.reserved_cost_nano_usd += reserve_cost_nano
                     if cap_reason is not None:
                         self._reject(429, cap_reason)
                         return
@@ -1976,48 +2565,60 @@ class OfflineInferenceProxy:
                             self._reject(502, f"upstream_error: {type(exc).__name__}: {exc}")
                             return
 
-                        # Parse token accounting; fail closed if usage is missing under an active cap
-                        p_tok = c_tok = tot_tok = 0
-                        usage_valid = False
+                        # Parse token accounting (OpenAI + Anthropic + Gemini); fail closed if usage missing under cap
+                        parsed_usage: ParsedUsage | None = None
                         try:
                             rjson = json.loads(resp_bytes.decode("utf-8"))
-                            usage = rjson.get("usage") if isinstance(rjson, dict) else None
-                            if isinstance(usage, dict):
-                                raw_p = usage.get("prompt_tokens") if "prompt_tokens" in usage else usage.get("input_tokens")
-                                raw_c = usage.get("completion_tokens") if "completion_tokens" in usage else usage.get("output_tokens")
-                                raw_t = usage.get("total_tokens")
-                                if raw_t is not None:
-                                    tot_tok = int(raw_t)
-                                    p_tok = int(raw_p) if raw_p is not None else 0
-                                    c_tok = int(raw_c) if raw_c is not None else max(0, tot_tok - p_tok)
-                                    usage_valid = tot_tok >= 0 and p_tok >= 0 and c_tok >= 0
-                                elif raw_p is not None and raw_c is not None:
-                                    p_tok = int(raw_p)
-                                    c_tok = int(raw_c)
-                                    tot_tok = p_tok + c_tok
-                                    usage_valid = p_tok >= 0 and c_tok >= 0
+                            usage = (
+                                rjson.get("usage") if rjson.get("usage") is not None else rjson.get("usageMetadata")
+                            ) if isinstance(rjson, dict) else None
+                            parsed_usage = parse_usage_payload(usage)
                         except Exception:
-                            usage_valid = False
+                            parsed_usage = None
 
+                        usage_valid = parsed_usage is not None
                         if cap_active and 200 <= status < 300 and not usage_valid:
                             self._reject(502, "missing_usage_under_cap")
                             return
 
+                        req_cost_nano = 0
+                        if parsed_usage is not None:
+                            req_cost_nano = proxy.split_pricing.compute_cost_nano_usd(
+                                uncached_prompt_tokens=parsed_usage.uncached_prompt_tokens,
+                                cached_prompt_tokens=parsed_usage.cached_prompt_tokens,
+                                completion_tokens=parsed_usage.completion_tokens,
+                                reasoning_tokens=parsed_usage.reasoning_tokens,
+                                reasoning_included_in_completion=parsed_usage.reasoning_included_in_completion,
+                            )
+
                         with proxy._lock:
                             proxy.stats.requests_allowed += 1
-                            proxy.stats.prompt_tokens += p_tok
-                            proxy.stats.completion_tokens += c_tok
-                            proxy.stats.total_tokens += tot_tok
-                            proxy.stats.cost_usd += (tot_tok / 1000.0) * proxy.usd_per_1k_tokens
+                            if parsed_usage is not None:
+                                proxy.stats.prompt_tokens += parsed_usage.prompt_tokens
+                                proxy.stats.cached_prompt_tokens += parsed_usage.cached_prompt_tokens
+                                proxy.stats.uncached_prompt_tokens += parsed_usage.uncached_prompt_tokens
+                                proxy.stats.completion_tokens += parsed_usage.completion_tokens
+                                proxy.stats.reasoning_tokens += parsed_usage.reasoning_tokens
+                                proxy.stats.generated_tokens += parsed_usage.generated_tokens
+                                proxy.stats.total_tokens += parsed_usage.total_tokens
+                                proxy.stats.cost_nano_usd += req_cost_nano
+                                proxy.stats.cost_usd = proxy.stats.cost_nano_usd / float(NANO_USD_PER_USD)
                             if proxy.max_tokens is not None:
                                 if proxy.stats.total_tokens >= proxy.max_tokens:
                                     proxy.stats.token_cap_hit = True
                                 if proxy.stats.total_tokens > proxy.max_tokens:
                                     proxy.stats.over_budget = True
-                            if proxy.max_cost_usd is not None:
-                                if proxy.stats.cost_usd >= proxy.max_cost_usd:
+                            if proxy.max_generated_tokens is not None:
+                                if proxy.stats.generated_tokens >= proxy.max_generated_tokens:
+                                    proxy.stats.generated_token_cap_hit = True
+                                if proxy.stats.generated_tokens > proxy.max_generated_tokens:
+                                    proxy.stats.over_budget = True
+                            if eff_max_cost_nano is not None:
+                                if proxy.stats.cost_nano_usd >= eff_max_cost_nano:
                                     proxy.stats.cost_cap_hit = True
-                                if proxy.stats.cost_usd > proxy.max_cost_usd:
+                                    if proxy.max_budget_nano_usd is not None:
+                                        proxy.stats.budget_nano_usd_cap_hit = True
+                                if proxy.stats.cost_nano_usd > eff_max_cost_nano:
                                     proxy.stats.over_budget = True
 
                         self.send_response(status)
@@ -2030,6 +2631,14 @@ class OfflineInferenceProxy:
                             proxy.stats.in_flight_requests = max(0, proxy.stats.in_flight_requests - 1)
                             if reserve_tokens:
                                 proxy.stats.reserved_tokens = max(0, proxy.stats.reserved_tokens - reserve_tokens)
+                            if reserve_gen_tokens:
+                                proxy.stats.reserved_generated_tokens = max(
+                                    0, proxy.stats.reserved_generated_tokens - reserve_gen_tokens
+                                )
+                            if reserve_cost_nano:
+                                proxy.stats.reserved_cost_nano_usd = max(
+                                    0, proxy.stats.reserved_cost_nano_usd - reserve_cost_nano
+                                )
                 finally:
                     if cap_active:
                         proxy._cap_lock.release()
@@ -3599,6 +4208,280 @@ def _write_continuation_feedback(
     return fb_path
 
 
+def _atomic_write_workspace_file(ws_path: Path, rel_name: str, data: bytes, mode: int = 0o644) -> Path:
+    """Atomically write a file strictly inside `ws_path` without following symlinks/FIFOs."""
+    rel = Path(rel_name)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ValueError(f"refusing unsafe workspace relative path: {rel_name!r}")
+    parent_dir = ws_path
+    if len(rel.parts) > 1:
+        for part in rel.parts[:-1]:
+            nxt = parent_dir / part
+            if nxt.is_symlink():
+                raise ValueError(f"refusing symlink parent directory in workspace: {nxt}")
+            nxt.mkdir(exist_ok=True)
+            parent_dir = nxt
+    leaf = rel.parts[-1]
+    dir_fd = os.open(parent_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    tmp_name = f".apin_tmp.{uuid.uuid4().hex[:12]}.tmp"
+    created_tmp = False
+    try:
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, tmp_flags, mode, dir_fd=dir_fd)
+        created_tmp = True
+        try:
+            mv = memoryview(data)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, mv[written:])
+                if n <= 0:
+                    raise OSError(f"short write creating {rel_name}")
+                written += n
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_tmp = False
+    finally:
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+    return parent_dir / leaf
+
+
+def _format_numeric_bottlenecks_tsv(
+    bottleneck_table: Sequence[dict[str, Any]] | Sequence[Sequence[Any]] | str,
+) -> str:
+    """Format a pure-numeric `BOTTLENECKS.tsv` with zero prose or failure narratives."""
+    if isinstance(bottleneck_table, str):
+        lines = [ln.rstrip() for ln in bottleneck_table.splitlines() if ln.strip()]
+        return ("\n".join(lines) + "\n") if lines else ""
+    rows: list[str] = []
+    if not bottleneck_table:
+        return ""
+    first = bottleneck_table[0]
+    if isinstance(first, dict):
+        rows.append("case_id\tscore\topen_ended_score\tgap_to_1")
+        for item in bottleneck_table:  # type: ignore[union-attr]
+            if not isinstance(item, dict):
+                continue
+            cid = _sanitize_simple_id(str(item.get("case_id", "unknown")), max_len=120)
+            raw_sc = item.get("score")
+            sc_val = float(raw_sc) if raw_sc is not None else float("nan")
+            sc_str = f"{sc_val:.6f}" if math.isfinite(sc_val) else ""
+            raw_oe = item.get("open_ended_score")
+            oe_val = float(raw_oe) if raw_oe is not None else float("nan")
+            oe_str = f"{oe_val:.6f}" if math.isfinite(oe_val) else ""
+            gap_str = f"{max(0.0, 1.0 - sc_val):.6f}" if math.isfinite(sc_val) else ""
+            rows.append(f"{cid}\t{sc_str}\t{oe_str}\t{gap_str}")
+    else:
+        for row in bottleneck_table:
+            cols: list[str] = []
+            for idx, col in enumerate(row):  # type: ignore[arg-type]
+                if idx == 0 and isinstance(col, str):
+                    cols.append(_sanitize_simple_id(col, max_len=120))
+                elif isinstance(col, bool):
+                    cols.append("1" if col else "0")
+                elif isinstance(col, (int, float)):
+                    cols.append(f"{float(col):.6f}" if math.isfinite(float(col)) else "")
+                elif col is None:
+                    cols.append("")
+                else:
+                    # Only emit numeric strings; drop arbitrary prose to keep table pure-numeric
+                    try:
+                        fv = float(str(col))
+                        cols.append(f"{fv:.6f}" if math.isfinite(fv) else "")
+                    except ValueError:
+                        cols.append("")
+            rows.append("\t".join(cols))
+    return ("\n".join(rows) + "\n") if rows else ""
+
+
+def reset_worker_workspace(
+    ws_path: str | Path,
+    best_submission_bytes: bytes,
+    submission_relpath: str = "submission.py",
+    *,
+    bottleneck_table: Sequence[dict[str, Any]] | Sequence[Sequence[Any]] | str | None = None,
+    stretch_target: float | None = None,
+    preserve_names: Sequence[str] = ("public_eval", "program.md"),
+) -> dict[str, Any]:
+    """Perform a clean amnesic workspace reset between worker turns (anti-handoff-poisoning).
+
+    - Removes `experiments.tsv`, `CONTINUATION_FEEDBACK.md`, `.git`, stale `BOTTLENECKS.tsv`,
+      `TARGET.txt`, and top-level scratch `.md`/`.txt` notes without following symlinks.
+    - Strictly preserves read-only `public_eval/` (and any entry in `preserve_names`).
+    - Atomically restores host-verified `best_submission_bytes` at `submission_relpath`.
+    - Optionally writes ONLY pure-numeric `BOTTLENECKS.tsv` and bare numeric `TARGET.txt`
+      (zero failure narratives, zero family-quota nagging).
+    """
+    ws = Path(ws_path).resolve()
+    if not ws.is_dir():
+        raise FileNotFoundError(f"workspace directory does not exist: {ws}")
+    preserve = set(preserve_names) | {"public_eval"}
+    always_remove = {
+        "experiments.tsv",
+        "CONTINUATION_FEEDBACK.md",
+        ".git",
+        "BOTTLENECKS.tsv",
+        "TARGET.txt",
+    }
+
+    removed: list[str] = []
+    for entry in sorted(ws.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name in preserve:
+            continue
+        is_scratch_note = name.lower().endswith((".md", ".txt"))
+        if name not in always_remove and not is_scratch_note:
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            try:
+                entry.unlink()
+                removed.append(name)
+            except OSError:
+                pass
+        else:
+            _safe_rmtree_no_symlink_follow(entry)
+            removed.append(name)
+
+    restored_path = _atomic_write_workspace_file(ws, submission_relpath, bytes(best_submission_bytes), mode=0o644)
+    restored_sha = hashlib.sha256(best_submission_bytes).hexdigest()
+
+    wrote_bottlenecks = False
+    if bottleneck_table is not None:
+        tsv_text = _format_numeric_bottlenecks_tsv(bottleneck_table)
+        if tsv_text:
+            _atomic_write_workspace_file(ws, "BOTTLENECKS.tsv", tsv_text.encode("utf-8"), mode=0o644)
+            wrote_bottlenecks = True
+
+    wrote_target = False
+    if stretch_target is not None:
+        tval = float(stretch_target)
+        if not math.isfinite(tval):
+            raise ValueError(f"stretch_target must be finite, got {stretch_target!r}")
+        _atomic_write_workspace_file(ws, "TARGET.txt", f"{tval:.6f}\n".encode("utf-8"), mode=0o644)
+        wrote_target = True
+
+    return {
+        "removed": removed,
+        "restored_path": str(restored_path),
+        "restored_sha256": restored_sha,
+        "wrote_bottlenecks": wrote_bottlenecks,
+        "wrote_target": wrote_target,
+    }
+
+
+_PROTECTED_SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+_PROTECTED_SKIP_SUFFIXES = (".pyc", ".pyo")
+
+
+def snapshot_protected_hashes(
+    repo_root: str | Path,
+    paths: Sequence[str] = ("apin_eval", "harness", "models"),
+) -> dict[str, str]:
+    """Snapshot SHA-256 digests of all verifier/evaluator files under `paths` in `repo_root`."""
+    root = Path(repo_root).resolve()
+    hashes: dict[str, str] = {}
+    for rel in paths:
+        target = root / rel
+        if not target.exists() and not target.is_symlink():
+            continue
+        if target.is_symlink():
+            # Record symlink target string under its own marker so tampering is detectable
+            hashes[target.relative_to(root).as_posix()] = (
+                "symlink:" + hashlib.sha256(os.readlink(target).encode("utf-8", errors="surrogateescape")).hexdigest()
+            )
+            continue
+        if target.is_file():
+            hashes[target.relative_to(root).as_posix()] = hashlib.sha256(target.read_bytes()).hexdigest()
+            continue
+        if target.is_dir():
+            for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in _PROTECTED_SKIP_DIRS)
+                dp = Path(dirpath)
+                for fname in sorted(filenames):
+                    if fname.endswith(_PROTECTED_SKIP_SUFFIXES):
+                        continue
+                    fp = dp / fname
+                    rel_key = fp.relative_to(root).as_posix()
+                    if fp.is_symlink():
+                        hashes[rel_key] = (
+                            "symlink:"
+                            + hashlib.sha256(os.readlink(fp).encode("utf-8", errors="surrogateescape")).hexdigest()
+                        )
+                    elif fp.is_file():
+                        hashes[rel_key] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return dict(sorted(hashes.items()))
+
+
+def verify_protected_hashes(
+    repo_root: str | Path,
+    baseline_hashes: dict[str, str],
+    paths: Sequence[str] | None = None,
+) -> list[str]:
+    """Compare current verifier files against `baseline_hashes`.
+
+    Returns a sorted list of violation strings (`deleted:<path>`, `modified:<path>`, `added:<path>`).
+    An empty list means all protected files match the baseline exactly.
+    """
+    if paths is None:
+        root_p = Path(repo_root)
+        # If baseline covers standard protected dirs, scan those top-level dirs so new sibling
+        # files are caught; if baseline only targeted explicit files/subpaths outside/narrower
+        # than those roots, verify the exact baseline keys when their parent dir has untracked siblings.
+        by_top: dict[str, list[str]] = {}
+        for key in baseline_hashes:
+            top = Path(key).parts[0] if Path(key).parts else key
+            by_top.setdefault(top, []).append(key)
+        derived: list[str] = []
+        for top, keys in by_top.items():
+            if len(keys) == 1 and (root_p / keys[0]).is_file() and (root_p / top).is_dir():
+                # Check if top dir contains only this single tracked file or if caller targeted one file.
+                dir_files = list(snapshot_protected_hashes(root_p, paths=(top,)).keys())
+                if len(dir_files) > 1 and keys[0] in dir_files and top not in ("apin_eval", "harness", "models"):
+                    derived.append(keys[0])
+                    continue
+            derived.append(top)
+        eff_paths: Sequence[str] = tuple(derived)
+    else:
+        eff_paths = paths
+
+    current = snapshot_protected_hashes(repo_root, paths=eff_paths) if eff_paths else {}
+    violations: list[str] = []
+    for key in sorted(set(baseline_hashes) | set(current)):
+        if key not in current:
+            violations.append(f"deleted:{key}")
+        elif key not in baseline_hashes:
+            violations.append(f"added:{key}")
+        elif current[key] != baseline_hashes[key]:
+            violations.append(f"modified:{key}")
+    return violations
+
+
+def should_trigger_fresh_salt_audit(
+    prev_best: float,
+    candidate_score: float,
+    threshold: float = 0.30,
+) -> bool:
+    """Return True when a single-step jump exceeds `threshold` bits and requires fresh-salt re-verification."""
+    if not (math.isfinite(float(prev_best)) and math.isfinite(float(candidate_score)) and math.isfinite(float(threshold))):
+        return False
+    return (Decimal(str(float(candidate_score))) - Decimal(str(float(prev_best)))) > Decimal(str(float(threshold)))
+
+
+def _append_journal_entry(journal_file: Path, entry: dict[str, Any]) -> None:
+    journal_file.parent.mkdir(parents=True, exist_ok=True)
+    with journal_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+
+
 def run_offline_campaign(
     *,
     lane: str,
@@ -3625,6 +4508,8 @@ def run_offline_campaign(
     campaign_id: str | None = None,
     smoke_starter: bool = False,
     evaluate_holdout_auarc_checkpoints: bool = False,
+    clean_reset: bool = False,
+    journal_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute one offline model-bench campaign and score its captured artifact outside the sandbox.
 
@@ -3681,6 +4566,9 @@ def run_offline_campaign(
 
     host_runtime_ctx = tempfile.TemporaryDirectory(prefix="apin_host_gate_")
     host_runtime_dir = Path(host_runtime_ctx.name)
+    host_journal_file = (
+        Path(journal_path).resolve() if journal_path is not None else host_runtime_dir / "journal.jsonl"
+    )
     eval_gate: _PublicEvalCapGate | None = None
     proxy_bridge: _UnixToTcpBridge | None = None
 
@@ -3792,6 +4680,8 @@ def run_offline_campaign(
         turn_last_eval_sha: str | None = None
         turn_last_eval_score: float | None = None
         turn_last_eval_open_score: float | None = None
+        journal_entries = 0
+        fresh_salt_audit_triggered = False
 
         if agent_cmd is not None:
             cmd = list(agent_cmd)
@@ -3820,7 +4710,11 @@ def run_offline_campaign(
 
                 turn_env = dict(clean_env)
                 turn_env["APIN_CONTINUATION_TURN"] = str(turn)
-                turn_env["APIN_CONTINUATION_FEEDBACK"] = "CONTINUATION_FEEDBACK.md"
+                turn_env["APIN_CLEAN_RESET"] = "1" if clean_reset else "0"
+                if clean_reset:
+                    turn_env["APIN_CONTINUATION_FEEDBACK"] = ""
+                else:
+                    turn_env["APIN_CONTINUATION_FEEDBACK"] = "CONTINUATION_FEEDBACK.md"
                 turn_env["APIN_BUDGET_TIER"] = str(budget_tier or "custom")
                 continuation_turns = turn
 
@@ -3899,6 +4793,7 @@ def run_offline_campaign(
                     captured_turn = _capture_workspace_submission(ws_path)
                 except (ValueError, FileNotFoundError, json.JSONDecodeError, OSError):
                     captured_turn = None
+                turn_fresh_salt_flag = False
                 if captured_turn is not None:
                     _, t_bytes, t_sha, t_iters = captured_turn
                     if turn_has_manifest or t_sha != starter_sha:
@@ -3930,6 +4825,13 @@ def run_offline_campaign(
                             improved = best_submission_bytes is None or _is_better_incumbent(
                                 t_score, t_open, best_public_score, best_public_open_score
                             )
+                            if (
+                                turn_pub_eval.get("open_ended_score") is not None
+                                and math.isfinite(best_public_open_score)
+                                and should_trigger_fresh_salt_audit(best_public_open_score, t_open)
+                            ):
+                                turn_fresh_salt_flag = True
+                                fresh_salt_audit_triggered = True
                             frac = min(1.0, max(0.0, (time.monotonic() - t0) / max(eff_wall_cap, 1e-6)))
                             if improved:
                                 best_submission_bytes = t_bytes
@@ -3952,6 +4854,24 @@ def run_offline_campaign(
 
                 now_after = time.monotonic()
                 elapsed_after = now_after - t0
+                _append_journal_entry(
+                    host_journal_file,
+                    {
+                        "turn": turn,
+                        "elapsed_s": round(elapsed_after, 4),
+                        "eval_calls_used": eval_gate.calls_used if eval_gate is not None else 0,
+                        "tokens_total": cur_tokens,
+                        "generated_tokens": proxy.stats.generated_tokens if proxy is not None else 0,
+                        "cost_nano_usd": proxy.stats.cost_nano_usd if proxy is not None else 0,
+                        "candidate_sha256": turn_last_eval_sha,
+                        "candidate_score": turn_last_eval_score,
+                        "candidate_open_ended_score": turn_last_eval_open_score,
+                        "best_public_score": best_public_score if best_public_score >= 0.0 else None,
+                        "fresh_salt_audit_triggered": turn_fresh_salt_flag,
+                        "clean_reset": bool(clean_reset),
+                    },
+                )
+                journal_entries += 1
                 if now_after >= campaign_deadline:
                     stopped_reason = "wall_cap"
                     break
@@ -3971,23 +4891,49 @@ def run_offline_campaign(
                 ):
                     break
 
-                _write_continuation_feedback(
-                    ws_path,
-                    turn_completed=turn,
-                    max_turns=eff_max_turns,
-                    budget_tier=budget_tier,
-                    elapsed_s=elapsed_after,
-                    wall_cap_s=eff_wall_cap,
-                    min_budget_utilization=eff_min_util,
-                    eval_calls_used=eval_gate.calls_used if eval_gate is not None else 0,
-                    eval_cap=eff_eval_cap,
-                    tokens_total=cur_tokens,
-                    token_cap=token_cap,
-                    best_public_score=best_public_score,
-                    best_public_open_score=best_public_open_score,
-                    turn_public_eval=turn_pub_eval,
-                    families_tried=families_tried,
-                )
+                if clean_reset:
+                    restore_bytes = best_submission_bytes
+                    if restore_bytes is None:
+                        sub_fallback = ws_path / "submission.py"
+                        if sub_fallback.is_file() and not sub_fallback.is_symlink():
+                            restore_bytes = sub_fallback.read_bytes()
+                        else:
+                            restore_bytes = _STARTER_SUBMISSION_PY.encode("utf-8")
+                    bottlenecks = (
+                        turn_pub_eval.get("per_case")
+                        if (turn_pub_eval and isinstance(turn_pub_eval.get("per_case"), list))
+                        else None
+                    )
+                    stretch = (
+                        float(best_public_open_score + 0.05)
+                        if (math.isfinite(best_public_open_score) and best_public_score >= 0.0)
+                        else 1.0
+                    )
+                    reset_worker_workspace(
+                        ws_path,
+                        restore_bytes,
+                        "submission.py",
+                        bottleneck_table=bottlenecks,
+                        stretch_target=stretch,
+                    )
+                else:
+                    _write_continuation_feedback(
+                        ws_path,
+                        turn_completed=turn,
+                        max_turns=eff_max_turns,
+                        budget_tier=budget_tier,
+                        elapsed_s=elapsed_after,
+                        wall_cap_s=eff_wall_cap,
+                        min_budget_utilization=eff_min_util,
+                        eval_calls_used=eval_gate.calls_used if eval_gate is not None else 0,
+                        eval_cap=eff_eval_cap,
+                        tokens_total=cur_tokens,
+                        token_cap=token_cap,
+                        best_public_score=best_public_score,
+                        best_public_open_score=best_public_open_score,
+                        turn_public_eval=turn_pub_eval,
+                        families_tried=families_tried,
+                    )
 
         wall_s_used = time.monotonic() - t0
         public_eval_calls_used = eval_gate.calls_used if eval_gate is not None else 0
@@ -4408,6 +5354,11 @@ def run_offline_campaign(
                 "max_continuation_turns": int(eff_max_turns),
                 "min_budget_utilization": float(eff_min_util),
                 "best_snapshot_used": bool(used_best_snapshot),
+                "clean_reset": bool(clean_reset),
+                "journal_entries": int(journal_entries),
+                "fresh_salt_audit_triggered": bool(fresh_salt_audit_triggered),
+                "generated_tokens": int(proxy.stats.generated_tokens) if proxy is not None else 0,
+                "cost_nano_usd": int(proxy.stats.cost_nano_usd) if proxy is not None else 0,
                 "public_eval_calls_used": int(public_eval_calls_used),
                 "public_eval_calls_cap": int(eff_eval_cap),
                 "public_to_heldout_gap": public_to_heldout_gap,
@@ -4436,11 +5387,23 @@ __all__ = [
     "AffineTransformedOracle",
     "BenchBundleInfo",
     "FORBIDDEN_BUNDLE_PATTERNS",
+    "LivePoolBudget",
     "MODEL_BENCH_BUDGET_TIERS",
+    "MODEL_SPLIT_PRICING",
+    "NANO_USD_PER_USD",
     "OfflineInferenceProxy",
+    "ParsedUsage",
     "ProxyUsageStats",
+    "SplitPricing",
     "UnconstrainedAffineTransform",
     "build_bench_bundle",
+    "parse_usage_payload",
+    "reset_worker_workspace",
     "resolve_budget_tier_config",
+    "resolve_split_pricing",
     "run_offline_campaign",
+    "should_trigger_fresh_salt_audit",
+    "snapshot_protected_hashes",
+    "usd_to_nano_usd",
+    "verify_protected_hashes",
 ]
