@@ -459,7 +459,8 @@ def _metered_run(
         wall = time.perf_counter() - t0
         counts: dict[str, int] = {}
         try:
-            counts = ApinMeter(meter_so).counts()
+            meter = ApinMeter(meter_so)
+            counts = meter.ledger() if hasattr(meter, "ledger") else meter.counts()
         except Exception:
             counts = {}
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"

@@ -3,9 +3,22 @@
 `libapin_meter.so` exports the 23-symbol BridgeStan 2.9.0 C ABI: the three `bs_*_version` globals
 and 20 functions, including `bs_set_print_callback` and `bs_param_initialize` (both forwarded to
 the real model), plus a legacy `bs_log_density_hvp` alias of
-`bs_log_density_hessian_vector_product` (24 `bs_*` exports in all). Any caller that `dlopen`s it as a BridgeStan model library (nutpie's
-`StanLibrary`, walnutpie, BridgeStan itself, `numenomics-worker --bridgestan-so`) has every
-`bs_log_density*` / `bs_param_*` call counted atomically and refused past the evaluation budget.
+`bs_log_density_hessian_vector_product` and the R shims `bs_log_density_hessian_R` and
+`bs_log_density_hessian_vector_product_R` (26 `bs_*` exports in all). Any caller that `dlopen`s it
+as a BridgeStan model library (nutpie's `StanLibrary`, walnutpie, BridgeStan itself,
+`numenomics-worker --bridgestan-so`) has every `bs_log_density*` / `bs_param_*` call counted
+atomically and refused past the evaluation budget.
+
+Gradient-equivalent cost model (enforced by `libapin_meter.so` and mirrored by `grad_equiv_evals`
+/ `total_metered_evals`):
+
+- `bs_log_density`: `1` evaluation
+- `bs_log_density_gradient`: `1` gradient-equivalent
+- `bs_log_density_hessian_vector_product` (and `_hvp` / `_R`): `HVP_GRAD_EQUIV_COST = 2`
+  gradient-equivalents (conservative forward-over-reverse AD / central finite-difference cost
+  matching `bridgestan.h`)
+- `bs_log_density_hessian` (and `_R`): `dim * HVP_GRAD_EQUIV_COST = 2 * dim` gradient-equivalents,
+  where `dim = bs_param_unc_num(model)`
 The proxy finds the real model library in one of three ways:
 
 1. `apin_meter_configure(real_so, max_evals)` (this wrapper's `ApinMeter.configure`);
@@ -30,7 +43,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from . import ROOT
 
@@ -48,6 +61,57 @@ COUNT_FIELDS: tuple[str, ...] = (
     "nan_inf_rejects",
     "budget_rejects",
 )
+
+# Conservative forward-over-reverse AD / central finite-difference cost matching `bridgestan.h`:
+#   1 HVP = 2 gradient-equivalents
+#   1 full Hessian = dim * 1 HVP = dim * 2 gradient-equivalents
+HVP_GRAD_EQUIV_COST: int = 2
+
+LEDGER_EXTRA_FIELDS: tuple[str, ...] = (
+    "hessian_grad_equiv",
+    "grad_equiv_evals",
+    "total_evals",
+)
+
+
+def grad_equiv_evals(counts: Mapping[str, int] | None, *, dim: int | None = None) -> int:
+    """Convert raw meter counts into gradient-equivalent evaluations.
+
+    Formula: `log_density_gradient + 2 * log_density_hvp + hessian_grad_equiv`, where
+    `hessian_grad_equiv = 2 * dim * log_density_hessian` when not already recorded in the ledger.
+    Missing `log_density_hvp` / `log_density_hessian` fields default to `0` for backward
+    compatibility with legacy ledger snapshots.
+    """
+    if not counts:
+        return 0
+    if "grad_equiv_evals" in counts and counts["grad_equiv_evals"] is not None:
+        return int(counts["grad_equiv_evals"])
+    grad = int(counts.get("log_density_gradient", 0) or 0)
+    hvp = int(counts.get("log_density_hvp", 0) or 0)
+    hess = int(counts.get("log_density_hessian", 0) or 0)
+    if "hessian_grad_equiv" in counts and counts["hessian_grad_equiv"] is not None:
+        hess_equiv = int(counts["hessian_grad_equiv"])
+    elif hess == 0:
+        hess_equiv = 0
+    elif dim is not None:
+        if int(dim) < 0:
+            raise ValueError(f"dim must be non-negative, got {dim}")
+        hess_equiv = hess * HVP_GRAD_EQUIV_COST * int(dim)
+    else:
+        raise ValueError(
+            "dim is required to convert log_density_hessian counts to gradient-equivalents "
+            "when hessian_grad_equiv is absent from the ledger"
+        )
+    return grad + hvp * HVP_GRAD_EQUIV_COST + hess_equiv
+
+
+def total_metered_evals(counts: Mapping[str, int] | None, *, dim: int | None = None) -> int:
+    """Total metered evaluations in budget units (`log_density + grad_equiv_evals`)."""
+    if not counts:
+        return 0
+    if "total_evals" in counts and counts["total_evals"] is not None:
+        return int(counts["total_evals"])
+    return int(counts.get("log_density", 0) or 0) + grad_equiv_evals(counts, dim=dim)
 
 
 class ApinMeterCounts(ctypes.Structure):
@@ -95,6 +159,17 @@ class ApinMeter:
         self.lib.apin_meter_set_budget.restype = None
         self.lib.apin_meter_get_counts.argtypes = [ctypes.POINTER(ApinMeterCounts)]
         self.lib.apin_meter_get_counts.restype = None
+        # Optional additive ledger getters (absent only on older prebuilt .so binaries).
+        for sym in (
+            "apin_meter_get_total_evals",
+            "apin_meter_get_hessian_grad_equiv",
+            "apin_meter_get_grad_equiv_evals",
+        ):
+            fn = getattr(self.lib, sym, None)
+            if fn is not None:
+                fn.argtypes = []
+                fn.restype = ctypes.c_uint64
+            setattr(self, f"_{sym}", fn)
 
     def configure(self, real_so: Path | str, max_evals: int) -> None:
         rc = self.lib.apin_meter_configure(str(Path(real_so).resolve()).encode("utf-8"), int(max_evals))
@@ -111,6 +186,24 @@ class ApinMeter:
         out = ApinMeterCounts()
         self.lib.apin_meter_get_counts(ctypes.byref(out))
         return out.to_dict()
+
+    def ledger(self) -> dict[str, int]:
+        """Raw 8-field counts plus gradient-equivalent HVP/Hessian accounting."""
+        out = self.counts()
+        fn_hess = self._apin_meter_get_hessian_grad_equiv
+        fn_grad = self._apin_meter_get_grad_equiv_evals
+        fn_tot = self._apin_meter_get_total_evals
+        if fn_hess is not None:
+            out["hessian_grad_equiv"] = int(fn_hess())
+        elif out["log_density_hessian"] == 0:
+            out["hessian_grad_equiv"] = 0
+        if fn_grad is not None:
+            grad_equiv = int(fn_grad())
+        else:
+            grad_equiv = grad_equiv_evals(out)
+        out["grad_equiv_evals"] = grad_equiv
+        out["total_evals"] = int(fn_tot()) if fn_tot is not None else int(out["log_density"]) + grad_equiv
+        return out
 
     def bridgestan_version(self) -> tuple[int, int, int]:
         return tuple(int(ctypes.c_int.in_dll(self.lib, f"bs_{k}_version").value) for k in ("major", "minor", "patch"))  # type: ignore[return-value]
@@ -318,7 +411,7 @@ def run_metered_stan_peer(
     trace = peer.sample(compiled, **sample_kw)
     sample_s = time.perf_counter() - t1
     x, names, div = _peer_draws(trace, chains)
-    return MeteredSampleResult(x, names, meter.counts(), compile_s, sample_s, div, **_trace_phase_costs(trace, cores=cores))
+    return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, div, **_trace_phase_costs(trace, cores=cores))
 
 
 def _run_walnuts_metered(
@@ -403,4 +496,4 @@ def _run_walnuts_metered(
         per_chain.append(arr[:, -len(names):] if arr.shape[1] > len(names) else arr)
     n = min(a.shape[0] for a in per_chain)
     x = np.stack([a[:n] for a in per_chain])
-    return MeteredSampleResult(x, names, meter.counts(), compile_s, sample_s, 0)
+    return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, 0)
