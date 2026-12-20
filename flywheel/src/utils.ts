@@ -124,7 +124,47 @@ export function canonicalPublicCacheKey(url: URL, query: Record<string, string>)
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "niche"]));
   }
   if (pathname === "/api/check-frontier") {
-    return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "niche"]));
+    const ledgerRaw = (query.include_ledger ?? "").trim().toLowerCase();
+    const parentsRaw = (query.include_parents ?? "").trim().toLowerCase();
+    if (
+      ledgerRaw === "1" ||
+      ledgerRaw === "true" ||
+      ledgerRaw === "yes" ||
+      parentsRaw === "1" ||
+      parentsRaw === "true" ||
+      parentsRaw === "yes"
+    ) {
+      return null;
+    }
+    return key(
+      canonicalQuery(query, [
+        "arena",
+        "profile",
+        "hardware_profile",
+        "suite",
+        "niche",
+      ])
+    );
+  }
+  if (pathname === "/api/sample-parents") {
+    const seed = (query.seed ?? "").trim();
+    if (!seed) return null;
+    return key(
+      canonicalQuery(query, [
+        "arena",
+        "profile",
+        "hardware_profile",
+        "suite",
+        "language",
+        "temperature",
+        "seed",
+        "exclude",
+        "island",
+        "pod",
+        "pod_id",
+        "include_source",
+      ])
+    );
   }
   if (pathname === "/api/notes") {
     return key(canonicalQuery(query, ["arena", "profile", "hardware_profile", "suite", "kind", "state", "author", "limit", "offset"]));

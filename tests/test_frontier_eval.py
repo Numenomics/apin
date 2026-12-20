@@ -516,3 +516,157 @@ def test_salted_posteriordb_broker(source):
     assert result["n_ok_runs"] == 1, result["cases"]
     assert result["cases"][0]["case_id"] == "pdb_eight_schools_noncentered"
     assert result["open_score"] > FAILURE_FLOOR
+
+
+def test_resolve_bench_salt_modes() -> None:
+    from apin_eval.frontier_eval import resolve_bench_salt
+
+    salted, key, label = resolve_bench_salt("public")
+    assert (salted, key, label) == (False, None, "public")
+
+    s1, k1, l1 = resolve_bench_salt("random")
+    s2, k2, l2 = resolve_bench_salt("random")
+    assert s1 and s2
+    assert k1 is not None and k2 is not None and k1 == l1 and k2 == l2
+    assert len(bytes.fromhex(k1)) == 32
+    assert k1 != k2
+
+    sh, kh, lh = resolve_bench_salt("DeAdBeEf0123")
+    assert sh is True and kh == "deadbeef0123" and lh == "deadbeef0123"
+
+    with pytest.raises(ValueError, match="invalid --salt"):
+        resolve_bench_salt("not-hex!!")
+    with pytest.raises(ValueError, match="non-empty"):
+        resolve_bench_salt("   ")
+
+
+def test_compare_frontier_paired_no_2sigma_gate_and_crash_guard() -> None:
+    from apin_eval.frontier_eval import compare_frontier_paired, format_paired_comparison
+
+    def make_res(lang: str, rep_scores: list[float], n_crashes: int = 0) -> dict:
+        return {
+            "suite": "frontier_bimodal_2d",
+            "language": lang,
+            "salted": True,
+            "n_replicates": len(rep_scores),
+            "open_score": sum(rep_scores) / len(rep_scores),
+            "n_crashes": n_crashes,
+            "cases": [
+                {
+                    "case_id": "exact_bimodal_2d",
+                    "open_score": sum(rep_scores) / len(rep_scores),
+                    "rep_scores": rep_scores,
+                    "n_crashes": n_crashes,
+                    "diagnosis": "ok" if n_crashes == 0 else "crash: boom",
+                }
+            ],
+        }
+
+    # Tiny positive mean_delta (< 1 SE, definitely < 2 SE) MUST still promote!
+    cand = make_res("rust", [0.10, 0.00, 0.02])
+    inc = make_res("python", [0.00, 0.06, 0.04])
+    paired = compare_frontier_paired(cand, inc, salt_label="abcd1234", panel_seed=3200)
+    assert paired["mean_delta"] == pytest.approx(0.006667, abs=1e-5)
+    assert paired["paired_se"] is not None and paired["mean_delta"] < 2.0 * paired["paired_se"]
+    assert paired["promoted"] is True
+    assert paired["cand_language"] == "rust" and paired["inc_language"] == "python"
+    rendered = format_paired_comparison(paired)
+    assert "PROMOTED" in rendered and "exact_bimodal_2d" in rendered
+
+    # New crash blocks promotion even when mean_delta > 0.
+    paired_crash = compare_frontier_paired(make_res("rust", [0.5, 0.5], n_crashes=1), make_res("rust", [0.1, 0.1], n_crashes=0))
+    assert paired_crash["mean_delta"] > 0.0
+    assert paired_crash["promoted"] is False
+    assert paired_crash["n_crash_regressions"] == 1
+    assert "NOT PROMOTED" in format_paired_comparison(paired_crash)
+
+    # Negative mean_delta does not promote.
+    paired_neg = compare_frontier_paired(make_res("python", [0.1, 0.2]), make_res("python", [0.3, 0.2]))
+    assert paired_neg["mean_delta"] < 0.0
+    assert paired_neg["promoted"] is False
+
+
+def test_cli_bench_vs_incumbent_shares_fresh_salt_for_py_and_rs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from apin_eval import frontier_eval
+
+    cand_rs = tmp_path / "cand.rs"
+    cand_rs.write_text("fn main() {}\n")
+    inc_py = tmp_path / "inc.py"
+    inc_py.write_text("def approximate(oracle, budget, rng): pass\n")
+
+    seen: list[dict] = []
+
+    def fake_eval(path, **kw):
+        seen.append({"path": Path(path), "kw": dict(kw)})
+        score = 0.55 if Path(path).suffix == ".rs" else 0.40
+        return {
+            "suite": kw["suite"],
+            "label": "Bimodal 2D",
+            "language": "rust" if Path(path).suffix == ".rs" else "python",
+            "salted": kw["salted"],
+            "n_replicates": kw["n_replicates"],
+            "open_score": score,
+            "primary_score": score,
+            "s_exploratory": 1.0,
+            "s_standard": 1.0,
+            "s_precision": 0.5,
+            "wall_s_median": 0.2,
+            "n_ok_runs": kw["n_replicates"],
+            "n_crashes": 0,
+            "cases": [
+                {
+                    "case_id": "exact_bimodal_2d",
+                    "open_score": score,
+                    "rep_scores": [score] * kw["n_replicates"],
+                    "n_crashes": 0,
+                    "s_standard": 1.0,
+                    "wall_s": 0.2,
+                    "mean_err": 0.05,
+                    "spread_err": 0.05,
+                    "tail_err": 0.05,
+                    "diagnosis": "ok",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(frontier_eval, "evaluate_frontier_submission", fake_eval)
+    rc = cli.main(
+        [
+            "bench",
+            str(cand_rs),
+            "--vs-incumbent",
+            str(inc_py),
+            "--board",
+            "frontier_bimodal_2d",
+            "--salt",
+            "random",
+            "--reps",
+            "2",
+            "--seed",
+            "777",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert len(seen) == 2
+    assert seen[0]["path"] == cand_rs and seen[1]["path"] == inc_py
+    # Both share the exact same freshly generated 32-byte salt, board, reps, and seed,
+    # and local bench explicitly disables sealed holdouts even when salted=True.
+    assert seen[0]["kw"]["salted"] is True and seen[1]["kw"]["salted"] is True
+    assert seen[0]["kw"]["include_holdout"] is False and seen[1]["kw"]["include_holdout"] is False
+    assert seen[0]["kw"]["salt"] == seen[1]["kw"]["salt"]
+    assert len(bytes.fromhex(seen[0]["kw"]["salt"])) == 32
+    assert seen[0]["kw"]["suite"] == seen[1]["kw"]["suite"] == "frontier_bimodal_2d"
+    assert seen[0]["kw"]["n_replicates"] == seen[1]["kw"]["n_replicates"] == 2
+    assert seen[0]["kw"]["panel_seed"] == seen[1]["kw"]["panel_seed"] == 777
+
+    out = json.loads(capsys.readouterr().out)
+    pc = out["paired_comparison"]
+    assert pc["salt"] == seen[0]["kw"]["salt"]
+    assert pc["mean_delta"] == pytest.approx(0.15)
+    assert pc["promoted"] is True
+
+    # Invalid combining of --vs and --vs-incumbent fails fast.
+    assert cli.main(["bench", str(inc_py), "--vs", "nutpie", "--vs-incumbent", str(cand_rs)]) == 2

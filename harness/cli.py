@@ -11,7 +11,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import flywheel, models, reference
+from . import flywheel, models, pod_runner as _pod_runner, reference
 from .cli_ops import doctor as _doctor_ops
 from .cli_ops import spine_ops as _spine_ops
 from .cli_ops import v3_ops as _v3_ops
@@ -341,7 +341,31 @@ def _write_pulled_source(target: Path, default_stem: str, lang: str, source_text
     return out_path
 
 
-def _print_pulled_summary(label: str, sub: dict[str, Any], lang: str, extra: str = "") -> None:
+def _format_case_niche_scores(case_id: str, niche_scores: object) -> str:
+    if not isinstance(niche_scores, dict) or not niche_scores:
+        return "-"
+    try:
+        from apin_eval.panels import FRONTIER_CASE_NICHES
+
+        niches = FRONTIER_CASE_NICHES.get(case_id, ())
+    except Exception:
+        niches = ()
+    parts: list[str] = []
+    for n in niches:
+        v = niche_scores.get(n)
+        if isinstance(v, (int, float)):
+            parts.append(f"{n}={float(v):+.2f}")
+    return ",".join(parts) if parts else "-"
+
+
+def _print_pulled_summary(
+    label: str,
+    sub: dict[str, Any],
+    lang: str,
+    extra: str = "",
+    *,
+    clean: bool = True,
+) -> None:
     ps = sub.get("primary_score")
     s_std = sub.get("s_standard")
     wall = sub.get("wall_s_median")
@@ -351,25 +375,51 @@ def _print_pulled_summary(label: str, sub: dict[str, Any], lang: str, extra: str
     island = sub.get("mechanism_island") or sub.get("method_family") or sub.get("method")
     print(f"{label}: {sub.get('id')}  ({sub.get('method')}, {lang}, island={island}, role={sub.get('role')}){extra}", file=sys.stderr)
     print(f"  board: posterior / cpu-1 / {sub.get('suite')}   open_score={ps_s}   S_std={std_s}   wall={wall_s}", file=sys.stderr)
-    if sub.get("method_summary"):
+    niche_scores = sub.get("niche_scores")
+    if isinstance(niche_scores, dict) and niche_scores:
+        ns_str = ", ".join(
+            f"{k}={float(v):+.3f}" for k, v in sorted(niche_scores.items()) if isinstance(v, (int, float))
+        )
+        if ns_str:
+            print(f"  niche_scores: {ns_str}", file=sys.stderr)
+    if not clean and sub.get("method_summary"):
         print(f"  summary: {sub['method_summary']}", file=sys.stderr)
+    if not clean and sub.get("delta_summary"):
+        print(f"  delta: {sub['delta_summary']}", file=sys.stderr)
     cases = ((sub.get("metrics") or {}).get("cases")) or sub.get("weakest_cases") or []
     if isinstance(cases, list) and cases:
         ranked_cases = sorted(
             [c for c in cases if isinstance(c, dict) and isinstance(c.get("open_score"), (int, float))],
             key=lambda c: float(c["open_score"]),
         )
-        worst = ", ".join(f"{c['case_id']}={float(c['open_score']):+.2f} ({c.get('diagnosis', 'ok')})" for c in ranked_cases[:5])
-        if worst:
-            print(f"  bottlenecks: {worst}", file=sys.stderr)
+        if clean:
+            if ranked_cases:
+                print(f"  {'case_id':<26} {'open_score':>10} {'wall_s':>7}  niche_scores", file=sys.stderr)
+                for c in ranked_cases[:8]:
+                    cw = c.get("wall_s")
+                    cw_s = f"{float(cw):.2f}" if isinstance(cw, (int, float)) else "-"
+                    cid = str(c.get("case_id") or "-")
+                    cns = _format_case_niche_scores(cid, c.get("niche_scores") or niche_scores)
+                    print(f"  {cid:<26} {float(c['open_score']):+10.3f} {cw_s:>7}  {cns}", file=sys.stderr)
+        else:
+            worst = ", ".join(f"{c['case_id']}={float(c['open_score']):+.2f} ({c.get('diagnosis', 'ok')})" for c in ranked_cases[:5])
+            if worst:
+                print(f"  bottlenecks: {worst}", file=sys.stderr)
+
+
+def _strip_untrusted_prose(record: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in record.items() if k not in ("method_summary", "delta_summary")}
 
 
 def _cmd_pull(a: argparse.Namespace) -> int:
     sub_id = a.submission_id
+    clean = bool(getattr(a, "clean", True))
     sampled_doc: dict[str, Any] | None = None
     inspire_meta: dict[str, Any] | None = None
     inspire_sub: dict[str, Any] | None = None
     inspire_src_doc: dict[str, Any] | None = None
+    sub: dict[str, Any] = {}
+    src_doc: dict[str, Any] | None = None
     try:
         if not sub_id and getattr(a, "diverse", False):
             sampled_doc = flywheel.sample_parents(
@@ -380,11 +430,21 @@ def _cmd_pull(a: argparse.Namespace) -> int:
                 temperature=getattr(a, "temperature", None),
                 seed=getattr(a, "seed", None),
                 exclude=getattr(a, "exclude", None),
+                include_source=True,
+                island=getattr(a, "island", None),
+                pod=getattr(a, "pod", None),
                 url=a.url,
             ) or {}
             prim = sampled_doc.get("primary") or {}
             if prim.get("id"):
                 sub_id = str(prim["id"])
+            if prim.get("source") is not None:
+                sub = dict(prim)
+                src_doc = {
+                    "source": prim.get("source"),
+                    "language": prim.get("language"),
+                    "sha256": prim.get("source_sha256") or prim.get("source_sha"),
+                }
             inspire_meta = sampled_doc.get("inspiration") or None
         if not sub_id:
             front = flywheel.check_frontier(arena="posterior", profile="cpu-1", suite=a.board, url=a.url) or {}
@@ -397,28 +457,37 @@ def _cmd_pull(a: argparse.Namespace) -> int:
                 print(f"No verified incumbent found on posterior / cpu-1 / {a.board}.", file=sys.stderr)
                 return 1
             sub_id = str(inc["id"])
-        detail = flywheel.get_submission(sub_id, url=a.url) or {}
-        sub = detail.get("submission") or {}
-        if not sub:
-            print(f"Submission {sub_id!r} not found.", file=sys.stderr)
-            return 1
-        if sampled_doc and isinstance(sampled_doc.get("primary"), dict):
-            sub = {**sampled_doc["primary"], **sub}
-        src_doc = None
-        if sub.get("has_source") or sub.get("source_sha"):
-            try:
-                src_doc = flywheel.get_submission_source(sub_id, url=a.url)
-            except flywheel.FlywheelError:
-                src_doc = None
+        # 1-call fast path: skip get_submission + get_submission_source when sample-parents inlined source.
+        if src_doc is None:
+            detail = flywheel.get_submission(sub_id, url=a.url) or {}
+            sub = detail.get("submission") or {}
+            if not sub:
+                print(f"Submission {sub_id!r} not found.", file=sys.stderr)
+                return 1
+            if sampled_doc and isinstance(sampled_doc.get("primary"), dict):
+                sub = {**sampled_doc["primary"], **sub}
+            if sub.get("has_source") or sub.get("source_sha"):
+                try:
+                    src_doc = flywheel.get_submission_source(sub_id, url=a.url)
+                except flywheel.FlywheelError:
+                    src_doc = None
         if inspire_meta and inspire_meta.get("id"):
             ins_id = str(inspire_meta["id"])
-            ins_detail = flywheel.get_submission(ins_id, url=a.url) or {}
-            inspire_sub = {**inspire_meta, **(ins_detail.get("submission") or {})}
-            if inspire_sub.get("has_source") or inspire_sub.get("source_sha"):
-                try:
-                    inspire_src_doc = flywheel.get_submission_source(ins_id, url=a.url)
-                except flywheel.FlywheelError:
-                    inspire_src_doc = None
+            if inspire_meta.get("source") is not None:
+                inspire_sub = dict(inspire_meta)
+                inspire_src_doc = {
+                    "source": inspire_meta.get("source"),
+                    "language": inspire_meta.get("language"),
+                    "sha256": inspire_meta.get("source_sha256") or inspire_meta.get("source_sha"),
+                }
+            else:
+                ins_detail = flywheel.get_submission(ins_id, url=a.url) or {}
+                inspire_sub = {**inspire_meta, **(ins_detail.get("submission") or {})}
+                if inspire_sub.get("has_source") or inspire_sub.get("source_sha"):
+                    try:
+                        inspire_src_doc = flywheel.get_submission_source(ins_id, url=a.url)
+                    except flywheel.FlywheelError:
+                        inspire_src_doc = None
     except flywheel.FlywheelError as exc:
         return _print_flywheel_error("pull", exc)
 
@@ -439,25 +508,28 @@ def _cmd_pull(a: argparse.Namespace) -> int:
             "s_standard": sub.get("s_standard"),
             "wall_s_median": sub.get("wall_s_median"),
             "niche_scores": sub.get("niche_scores"),
-            "method_summary": sub.get("method_summary"),
-            "delta_summary": sub.get("delta_summary"),
             "source_sha256": (src_doc or {}).get("sha256") or sub.get("source_sha"),
             "source": source_text,
             "metrics": sub.get("metrics"),
         }
+        if not clean:
+            payload_out["method_summary"] = sub.get("method_summary")
+            payload_out["delta_summary"] = sub.get("delta_summary")
         if sampled_doc is not None:
             payload_out["selection_policy"] = sampled_doc.get("selection_policy")
             payload_out["bottleneck_niche"] = sampled_doc.get("bottleneck_niche")
-            payload_out["candidate_pool"] = sampled_doc.get("candidate_pool")
-            payload_out["inspiration"] = (
-                {
-                    **inspire_sub,
-                    "language": inspire_lang,
-                    "source": inspire_source,
-                }
-                if inspire_sub
-                else None
-            )
+            raw_pool = sampled_doc.get("candidate_pool")
+            if clean and isinstance(raw_pool, list):
+                payload_out["candidate_pool"] = [
+                    _strip_untrusted_prose(item) if isinstance(item, dict) else item for item in raw_pool
+                ]
+            else:
+                payload_out["candidate_pool"] = raw_pool
+            if inspire_sub:
+                ins_out = {**inspire_sub, "language": inspire_lang, "source": inspire_source}
+                payload_out["inspiration"] = _strip_untrusted_prose(ins_out) if clean else ins_out
+            else:
+                payload_out["inspiration"] = None
         if a.out and source_text is not None:
             _write_pulled_source(a.out, sub.get("method", "primary_parent"), lang, source_text)
         if getattr(a, "inspire_out", None) and inspire_source is not None and inspire_sub:
@@ -472,13 +544,13 @@ def _cmd_pull(a: argparse.Namespace) -> int:
         c_cnt = sampled_doc["primary"].get("child_count", 0)
         if isinstance(p_prob, (int, float)):
             prob_note = f"  [diverse sample p={p_prob:.2f}, children={c_cnt}]"
-    _print_pulled_summary("Primary parent" if sampled_doc else "Pulled", sub, lang, prob_note)
+    _print_pulled_summary("Primary parent" if sampled_doc else "Pulled", sub, lang, prob_note, clean=clean)
 
     if inspire_sub:
         bn = (sampled_doc or {}).get("bottleneck_niche")
         adv = inspire_meta.get("advantage_over_primary") if inspire_meta else None
         adv_note = f"  [crossover for {bn}: {adv:+.2f} vs primary]" if (bn and isinstance(adv, (int, float))) else (f"  [crossover for {bn}]" if bn else "")
-        _print_pulled_summary("Crossover inspiration", inspire_sub, inspire_lang, adv_note)
+        _print_pulled_summary("Crossover inspiration", inspire_sub, inspire_lang, adv_note, clean=clean)
 
     if source_text is None:
         ref = sub.get("artifact_ref") or "none"
@@ -563,16 +635,23 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     pl.add_argument("--temperature", type=float, default=None, help="Boltzmann selection temperature for --diverse (default: 0.30)")
     pl.add_argument("--seed", help="optional deterministic seed for --diverse")
     pl.add_argument("--exclude", help="comma-separated parent IDs to skip when --diverse is set")
+    pl.add_argument("--island", help="optional mechanism island filter for --diverse")
+    pl.add_argument("--pod", help="optional pod filter for --diverse")
+    pl.add_argument("--clean", action="store_true", default=True, help="omit untrusted contributor prose and show numeric-only bottleneck table (default)")
+    pl.add_argument("--with-prose", action="store_false", dest="clean", help="opt in to printing untrusted method_summary and delta_summary prose")
     pl.add_argument("-o", "--out", type=Path, help="save primary source to this file or directory (prints to stdout if omitted)")
     pl.add_argument("--inspire-out", type=Path, help="save complementary crossover inspiration source to this file or directory")
     pl.add_argument("--url", help="override APIN_FLYWHEEL_URL")
     pl.add_argument("--json", action="store_true", dest="json_output")
 
-    bn = sub.add_parser("bench", help="score a sampler file locally on a public Frontier board (continuous open_score)")
+    bn = sub.add_parser("bench", help="score a sampler file locally on a public or fresh-salt Frontier board (continuous open_score)")
     bn.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
     bn.add_argument("--board", default="frontier", choices=boards, help="Frontier board (default: frontier, all 19 public targets)")
     bn.add_argument("--reps", type=int, default=3, help="independent replicates per case (default: 3)")
     bn.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
+    bn.add_argument("--salt", default="public", help="affine transform salt: 'public' (default), 'random', or explicit hex bytes")
+    bn.add_argument("--vs-incumbent", type=Path, default=None, help="paired evaluation against an incumbent .py or .rs sampler under identical (salt, board, reps, seed)")
+    bn.add_argument("--seed", type=int, default=3200, help="panel seed for reproducible paired runs (default: 3200)")
     bn.add_argument("--json", action="store_true", dest="json_output")
     _spine_ops.add_bench_vs_arguments(bn)
 
@@ -628,6 +707,9 @@ def _dispatch_arena_cmd(cmd: str, a: argparse.Namespace) -> int:
     if cmd == "publish":
         return _v3_ops.cmd_v3_publish(a)
     if cmd == "bench":
+        if getattr(a, "vs", None) and getattr(a, "vs_incumbent", None):
+            print("error: cannot combine --vs and --vs-incumbent", file=sys.stderr)
+            return 2
         return _spine_ops.cmd_bench_vs(a) if getattr(a, "vs", None) else _v3_ops.cmd_bench(a)
     if cmd in _spine_ops.SPINE_CMDS:
         return _spine_ops.dispatch_spine_cmd(cmd, a)
@@ -703,6 +785,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     # Top-level arena & publishing commands (plus legacy `apin v3 ...` alias below).
     _add_arena_subcommands(sub)
+    _pod_runner.add_pod_subcommands(sub)
 
     lb = sub.add_parser("leaderboard", help="inspect live Flywheel standings for an arena/profile/suite")
     lb.add_argument("--arena", choices=sorted(_v3_ops.V3_ARENAS))
@@ -845,6 +928,8 @@ def _main(argv: list[str] | None = None) -> int:
         return _cmd_whoami(a)
     if a.cmd == "pull":
         return _cmd_pull(a)
+    if a.cmd == "pod":
+        return _pod_runner.dispatch_pod_cmd(a)
     if a.cmd == "fetch-data":
         for m in models.load().values():
             print(f"{m.name}: {m.data_file()}")

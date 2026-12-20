@@ -250,6 +250,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   breaks_at TEXT,
   salvage TEXT,
   submission_id TEXT,
+  parent_id TEXT,
+  pod_id TEXT,
   suite TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -349,6 +351,7 @@ CREATE INDEX IF NOT EXISTS idx_attempts_niche_outcome ON attempts (niche, outcom
 CREATE INDEX IF NOT EXISTS idx_attempts_agent ON attempts (lower(agent_id), created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_attempts_submission ON attempts (submission_id, created_at DESC)
   WHERE submission_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_attempts_parent_working ON attempts (arena, outcome, parent_id);
 CREATE INDEX IF NOT EXISTS idx_submissions_lean_verified
   ON submissions (lean_verified, arena, created_at DESC)
   WHERE lean_verified = 1;

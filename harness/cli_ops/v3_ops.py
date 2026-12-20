@@ -528,28 +528,48 @@ def _post_payload(payload: dict[str, Any], *, url: str | None, token: str | None
         return None
 
 
-def _run_frontier_bench(args: argparse.Namespace) -> dict[str, Any] | None:
-    from apin_eval.frontier_eval import detect_language, evaluate_frontier_submission
+def _run_frontier_bench(
+    args: argparse.Namespace,
+    *,
+    file_path: Path | None = None,
+    salted: bool | None = None,
+    salt: str | None = None,
+    salt_label: str | None = None,
+) -> dict[str, Any] | None:
+    from apin_eval.frontier_eval import detect_language, evaluate_frontier_submission, resolve_bench_salt
 
-    path = Path(args.file)
+    path = Path(file_path if file_path is not None else args.file)
     if not path.is_file():
         print(f"No such file: {path}", file=sys.stderr)
         return None
+    if salted is None:
+        salt_spec = str(getattr(args, "salt", "public") or "public")
+        try:
+            salted, salt, salt_label = resolve_bench_salt(salt_spec)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return None
+    raw_seed = getattr(args, "seed", None)
+    panel_seed = 3200 if raw_seed is None else int(raw_seed)
     lang = detect_language(path)
     remote_url = (os.environ.get("APIN_REMOTE_BENCH_URL") or "").strip()
     if remote_url:
         import urllib.request
 
-        req_body = json.dumps(
-            {
-                "source": path.read_text(encoding="utf-8"),
-                "filename": path.name,
-                "language": lang,
-                "suite": args.board,
-                "n_replicates": int(args.reps),
-                "timeout_s": float(args.timeout),
-            }
-        ).encode("utf-8")
+        payload: dict[str, Any] = {
+            "source": path.read_text(encoding="utf-8"),
+            "filename": path.name,
+            "language": lang,
+            "suite": args.board,
+            "n_replicates": int(args.reps),
+            "timeout_s": float(args.timeout),
+            "panel_seed": panel_seed,
+        }
+        if salted:
+            payload["salted"] = True
+            if salt:
+                payload["salt"] = salt
+        req_body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{remote_url.rstrip('/')}/bench",
             data=req_body,
@@ -558,26 +578,66 @@ def _run_frontier_bench(args: argparse.Namespace) -> dict[str, Any] | None:
         )
         try:
             with urllib.request.urlopen(req, timeout=max(300.0, float(args.timeout) * int(args.reps) * 20.0)) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                res = json.loads(resp.read().decode("utf-8"))
+                if salt_label is not None:
+                    res["salt"] = salt_label
+                return res
         except Exception as exc:
             print(f"Remote Colab bench failed ({remote_url}): {exc}", file=sys.stderr)
             return None
-    return evaluate_frontier_submission(
+    res = evaluate_frontier_submission(
         path,
         suite=args.board,
         language=lang,
-        salted=False,
+        salted=bool(salted),
+        salt=salt,
+        include_holdout=False,
         n_replicates=args.reps,
         timeout_s=args.timeout,
         strict_sandbox=False,
+        panel_seed=panel_seed,
     )
+    if salt_label is not None:
+        res["salt"] = salt_label
+    return res
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
-    """`apin bench <file.py|file.rs>`: score a sampler locally on a public Frontier board."""
-    from apin_eval.frontier_eval import format_frontier_result
+    """`apin bench <file.py|file.rs>`: score a sampler locally on a public or fresh-salt Frontier board."""
+    from apin_eval.frontier_eval import (
+        compare_frontier_paired,
+        format_frontier_result,
+        format_paired_comparison,
+        resolve_bench_salt,
+    )
 
-    result = _run_frontier_bench(args)
+    salt_spec = str(getattr(args, "salt", "public") or "public")
+    try:
+        salted, salt_key, salt_label = resolve_bench_salt(salt_spec)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    raw_seed = getattr(args, "seed", None)
+    panel_seed = 3200 if raw_seed is None else int(raw_seed)
+    inc_path = getattr(args, "vs_incumbent", None)
+    if inc_path is not None:
+        inc_path = Path(inc_path)
+        if not inc_path.is_file():
+            print(f"No such incumbent file: {inc_path}", file=sys.stderr)
+            return 2
+        cand_res = _run_frontier_bench(args, file_path=Path(args.file), salted=salted, salt=salt_key, salt_label=salt_label)
+        if cand_res is None:
+            return 2
+        inc_res = _run_frontier_bench(args, file_path=inc_path, salted=salted, salt=salt_key, salt_label=salt_label)
+        if inc_res is None:
+            return 2
+        paired = compare_frontier_paired(cand_res, inc_res, salt_label=salt_label, panel_seed=panel_seed)
+        cand_res["paired_comparison"] = paired
+        print(json.dumps(cand_res, indent=2) if args.json_output else format_paired_comparison(paired))
+        return 0
+
+    result = _run_frontier_bench(args, salted=salted, salt=salt_key, salt_label=salt_label)
     if result is None:
         return 2
     print(json.dumps(result, indent=2) if args.json_output else format_frontier_result(result))
