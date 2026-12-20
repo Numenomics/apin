@@ -26,16 +26,18 @@ from apin_eval import colab_orchestrator as co
 from apin_eval.friends_v06 import FRIENDS_V06_CASE_IDS
 
 
-def _run_one_shard(args: tuple[dict[str, Any], str, str, list[tuple[int, int | None]]]) -> str:
-    shard_doc, work_dir, out_path, pairs = args
+def _run_one_shard(args: tuple[dict[str, Any], str, str, list[tuple[int, int | None]], str | None]) -> str:
+    shard_doc, work_dir, out_path, pairs, arm = args
     os.environ.setdefault("APIN_METER_SO", str((ROOT / "target" / "release" / "libapin_meter.so").resolve()))
+    if arm:
+        os.environ["NUMENOMICS_CASCADE_ARM"] = arm
     res = co.run_worker(shard_doc, Path(work_dir), pairs=pairs)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(res, default=co._json_default), encoding="utf-8")
     return out_path
 
 
-def format_gap_table(doc: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v053") -> tuple[str, list[dict[str, Any]]]:
     """Render per-target gap table and detect any verified silent failures."""
     lines: list[str] = []
     silent_flags: list[dict[str, Any]] = []
@@ -50,7 +52,7 @@ def format_gap_table(doc: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
             v = ms.get(m)
             if not v:
                 continue
-            short = "cascade_v053" if m.startswith("numenomics") else m
+            short = cascade_label if m.startswith("numenomics") else m
             bess = (v.get("bias_ess") or {}).get("bias_ess")
             wall = v.get("median_wall_s")
             ev = v.get("median_evals")
@@ -94,6 +96,8 @@ def main() -> None:
     p.add_argument("--split", default="applied_v06")
     p.add_argument("--cases", nargs="*", default=None)
     p.add_argument("--worker", required=True, help="Path to release numenomics-worker binary")
+    p.add_argument("--arm", default=None, help="Optional Cascade arm (e.g., v06)")
+    p.add_argument("--methods", nargs="*", default=None, help="Optional subset of methods (use 'numenomics' for worker)")
     p.add_argument("--n-seeds", type=int, default=4)
     p.add_argument("--n-draws", type=int, default=4000)
     p.add_argument("--threads", type=int, default=4)
@@ -105,7 +109,7 @@ def main() -> None:
     args = p.parse_args()
 
     worker_path = str(Path(args.worker).expanduser().resolve())
-    methods = [
+    default_methods = [
         f"numenomics:{worker_path}",
         "nutpie",
         "cmdstan_diag_e",
@@ -113,6 +117,11 @@ def main() -> None:
         "blackjax_nuts",
         "walnutpie",
     ]
+    if args.methods:
+        methods = [f"numenomics:{worker_path}" if m == "numenomics" else m for m in args.methods]
+    else:
+        methods = default_methods
+    cascade_label = "cascade_v06" if args.arm in ("v06", "cascade_v06", "v0.6") else "cascade_v053"
     bud = co.sota_bakeoff_budget(args.threads)
     bud["max_seconds"] = float(args.timeout)
     bud["peer_timeout_seconds"] = float(args.timeout)
@@ -152,7 +161,7 @@ def main() -> None:
         }
         base_cpu = (s % max(1, args.parallel_shards)) * step
         pairs = [(base_cpu % n_cpus, None)]
-        shard_jobs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), pairs))
+        shard_jobs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), pairs, args.arm))
 
     t0 = time.perf_counter()
     print(f"Running {len(shard_jobs)}/{n_shards} shards (parallel={args.parallel_shards}, methods={len(methods)})...", flush=True)
@@ -171,7 +180,7 @@ def main() -> None:
     doc = co.collect(plan, shard_results, include_quarantined=True, require_complete=False, max_bytes=None)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_bytes(co.dump_run(doc))
-    table_md, silent = format_gap_table(doc)
+    table_md, silent = format_gap_table(doc, cascade_label=cascade_label)
     md_content = "# Friends v0.6 Metered Baseline Bake-Off\n\n" + table_md + "\n"
     if silent:
         md_content += "\n## Potential Verified Silent Failures\n\n```json\n" + json.dumps(silent, indent=2) + "\n```\n"
