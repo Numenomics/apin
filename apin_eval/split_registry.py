@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Literal
 
 REGISTRY_PATH = Path(__file__).resolve().parent / "split_registry.json"
-SPLITS: tuple[str, ...] = ("dev", "val", "holdout", "applied")
+SPLITS: tuple[str, ...] = ("dev", "val", "holdout", "applied", "applied_v06")
 GRADES: tuple[str, ...] = ("A", "B", "C")
 
-Split = Literal["dev", "val", "holdout", "applied"]
+Split = Literal["dev", "val", "holdout", "applied", "applied_v06"]
 Grade = Literal["A", "B", "C"]
 
 

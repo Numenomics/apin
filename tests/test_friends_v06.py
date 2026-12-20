@@ -1,0 +1,116 @@
+"""Expanded compute-bound Friends v0.6 textbook targets (`applied_v06` split):
+datasets, reparameterized log-density parity, salted bundles, NumPy/JAX/Stan parity,
+and split registry integration.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from apin_eval.baselines._jax_lane import jax_bundle_logp
+from apin_eval.friends_v06 import (
+    FRIENDS_V06_CASE_IDS,
+    FRIENDS_V06_REPARAM_STAN_PROGRAMS,
+    FRIENDS_V06_STAN_PROGRAMS,
+    dataset_v06_fingerprint,
+    friends_v06_bundle_data,
+    get_friends_v06_target,
+    materialize_friends_v06_reparam_bundle,
+    materialize_salted_friends_v06_bundle,
+    verify_reparam_log_density_parity,
+)
+from apin_eval.frontier_stan import load_bundle, salt_id
+
+SALT = "friends-v06-test-salt-0001"
+
+EXPECTED_V06_DIMS: dict[str, int] = {
+    "friends_horseshoe_sparse": 244,
+    "friends_pk_ode_hier": 49,
+    "friends_meas_error_missing": 199,
+    "friends_dyadic_network": 188,
+    "friends_weibull_survival": 57,
+    "friends_mrp_crossed_logistic": 95,
+    "friends_hmm_regime": 42,
+}
+
+
+def test_v06_catalog_and_determinism() -> None:
+    assert len(FRIENDS_V06_CASE_IDS) == 7
+    assert set(FRIENDS_V06_STAN_PROGRAMS) == set(FRIENDS_V06_CASE_IDS)
+    assert set(FRIENDS_V06_REPARAM_STAN_PROGRAMS) == set(FRIENDS_V06_CASE_IDS)
+
+    for cid in FRIENDS_V06_CASE_IDS:
+        t = get_friends_v06_target(cid)
+        assert t.case_id == cid
+        assert t.dim == EXPECTED_V06_DIMS[cid]
+        fp1 = dataset_v06_fingerprint(cid)
+        fp2 = dataset_v06_fingerprint(cid)
+        assert len(fp1) == 16 and fp1 == fp2
+
+
+@pytest.mark.parametrize("case_id", FRIENDS_V06_CASE_IDS)
+def test_v06_reparam_log_density_parity_numpy(case_id: str) -> None:
+    """Automated log-density parity: log p_nat(T(v)) + log|det J_T(v)| == log p_reparam(v)."""
+    rep = verify_reparam_log_density_parity(case_id, n_points=32, seed=2026, tol=1e-11)
+    assert rep["passed"], rep
+    assert rep["max_inv_err"] < 1e-11
+    assert rep["max_np_err"] < 1e-11
+
+
+@pytest.mark.parametrize("case_id", FRIENDS_V06_CASE_IDS)
+def test_v06_salted_bundle_and_jax_mirror_parity(case_id: str, tmp_path: Path) -> None:
+    """Salted bundle holds no secrets; NumPy mirror == JAX/NumPy lane mirror (< 1e-11)."""
+    rec = materialize_salted_friends_v06_bundle(case_id, SALT, 2, tmp_path / case_id)
+    files = sorted(p.name for p in rec.out_dir.iterdir())
+    assert files == ["data.json", "model.stan"]
+    for p in rec.out_dir.iterdir():
+        blob = p.read_bytes()
+        assert SALT.encode() not in blob and rec.salt_id.encode() not in blob
+    assert rec.salt_id == salt_id(SALT) and len(rec.salt_id) == 16
+
+    stan_src, data = load_bundle(rec.out_dir)
+    assert "log_abs_det_A" in stan_src and "vector[D] z;" in stan_src
+    assert data["D"] == EXPECTED_V06_DIMS[case_id]
+
+    rep_dir = materialize_friends_v06_reparam_bundle(case_id, tmp_path / f"{case_id}_reparam")
+    assert (rep_dir / "model.stan").is_file() and (rep_dir / "data.json").is_file()
+
+    t = get_friends_v06_target(case_id)
+    jax_np_fn = jax_bundle_logp(case_id, data, jnp=np)
+    rng = np.random.default_rng(700 + t.dim)
+    u_pts = rng.normal(0.0, 0.25, size=(6, t.dim))
+    z_pts = np.linalg.solve(rec.A, (u_pts - rec.b[None, :]).T).T
+    u_exact = rec.z_to_u(z_pts)
+
+    want = t.log_density_batch(u_exact) + rec.log_abs_det_A
+    got = np.array([float(jax_np_fn(z)) for z in z_pts], dtype=np.float64)
+    np.testing.assert_allclose(got, want, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case_id", FRIENDS_V06_CASE_IDS)
+def test_v06_bridgestan_reparam_and_jax_parity(case_id: str, tmp_path: Path) -> None:
+    """Full BridgeStan C++ log-density parity between natural, reparameterized, and JAX models."""
+    bridgestan = pytest.importorskip("bridgestan")
+    t = get_friends_v06_target(case_id)
+
+    nat_dir = tmp_path / f"{case_id}_nat"
+    nat_dir.mkdir()
+    (nat_dir / "model.stan").write_text(FRIENDS_V06_STAN_PROGRAMS[case_id], encoding="utf-8")
+    (nat_dir / "data.json").write_text(
+        json.dumps(friends_v06_bundle_data(case_id, np.eye(t.dim), np.zeros(t.dim), 0.0, target=t)),
+        encoding="utf-8",
+    )
+    rep_dir = materialize_friends_v06_reparam_bundle(case_id, tmp_path / f"{case_id}_rep")
+
+    so_nat = bridgestan.compile_model(str(nat_dir / "model.stan"), make_args=["STAN_THREADS=true"])
+    so_rep = bridgestan.compile_model(str(rep_dir / "model.stan"), make_args=["STAN_THREADS=true"])
+    m_nat = bridgestan.StanModel(so_nat, str(nat_dir / "data.json"), seed=1)
+    m_rep = bridgestan.StanModel(so_rep, str(rep_dir / "data.json"), seed=1)
+
+    rep = verify_reparam_log_density_parity(case_id, n_points=32, bs_nat=m_nat, bs_reparam=m_rep, tol=1e-10)
+    assert rep["passed"], rep

@@ -224,6 +224,11 @@ def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) 
     elif case_id in _FRIENDS_CASES:
         lp_u = _friends_lp_u(case_id, data, jnp, lse)
 
+    elif case_id in _FRIENDS_V06_CASES:
+        from ..friends_v06 import friends_v06_jax_lp_u
+
+        lp_u = friends_v06_jax_lp_u(case_id, data, jnp, lse)
+
     else:
         raise ValueError(f"unknown Frontier/Friends case {case_id!r}")
 
@@ -253,6 +258,18 @@ _FRIENDS_CASES: frozenset[str] = frozenset(
         "friends_bnn_xor_moons",
         "friends_breast_cancer_bnn",
         "friends_digits_bnn",
+    }
+)
+
+_FRIENDS_V06_CASES: frozenset[str] = frozenset(
+    {
+        "friends_horseshoe_sparse",
+        "friends_pk_ode_hier",
+        "friends_meas_error_missing",
+        "friends_dyadic_network",
+        "friends_weibull_survival",
+        "friends_mrp_crossed_logistic",
+        "friends_hmm_regime",
     }
 )
 

@@ -39,6 +39,7 @@ from apin_eval.friends_targets import (
     FewGroupMultilevel,
     GpLengthscaleFunnel,
     dataset_fingerprint,
+    functional_bnn_score_summary,
     get_friends_target,
     load_or_bootstrap_friends_referee,
     verify_split_half_agreement,
@@ -185,11 +186,19 @@ def test_bnn_forward_predictive_and_density_bh_invariant(case_id: str) -> None:
     rng = np.random.default_rng(2026)
     u_batch = rng.normal(0.0, 0.25, size=(12, t.dim))
     p_orig = t.forward_predictive(u_batch)
+    f_orig = t.forward_functional(u_batch)
     assert p_orig.shape == (12, 40)
+    assert f_orig.shape == (12, 40)
     assert np.all((p_orig >= 0.0) & (p_orig <= 1.0))
+    assert np.all(np.isfinite(f_orig))
+    if case_id == "friends_digits_bnn":
+        np.testing.assert_allclose(np.exp(f_orig), p_orig, rtol=0.0, atol=1e-12)
+    else:
+        np.testing.assert_allclose(1.0 / (1.0 + np.exp(-f_orig)), p_orig, rtol=0.0, atol=1e-12)
 
     # Also verify 3D chain-major preservation (C, N, D) -> (C, N, 40)
     assert t.forward_predictive(u_batch.reshape(3, 4, t.dim)).shape == (3, 4, 40)
+    assert t.forward_functional(u_batch.reshape(3, 4, t.dim)).shape == (3, 4, 40)
 
     # Check 5 random elements of B_H = S_H \ltimes {+-1}^H
     for _ in range(5):
@@ -197,14 +206,35 @@ def test_bnn_forward_predictive_and_density_bh_invariant(case_id: str) -> None:
         signs = rng.choice(np.array([-1.0, 1.0]), size=t.HIDDEN)
         u_moved = np.stack([_apply_bnn_symmetry(t, row, perm, signs) for row in u_batch], axis=0)
         p_moved = t.forward_predictive(u_moved)
+        f_moved = t.forward_functional(u_moved)
         np.testing.assert_allclose(p_moved, p_orig, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(f_moved, f_orig, rtol=0.0, atol=1e-12)
         np.testing.assert_allclose(t.log_density(u_moved[0]), t.log_density(u_batch[0]), rtol=1e-12, atol=1e-12)
 
     summ = t.predictive_summary(u_batch)
     for k in ("elpd", "mean_nll", "brier", "accuracy", "accuracy_pct", "ece"):
         assert k in summ and np.isfinite(summ[k]), (case_id, k, summ)
+    assert "nll_gain_per_s" not in summ and "ece_gain_per_s" not in summ
     assert 0.0 <= summ["accuracy"] <= 1.0
     assert 0.0 <= summ["ece"] <= 1.0
+
+    # Null predictive baselines and per-second efficiency metrics
+    base = t.null_predictive_baselines()
+    expected_nll = float(np.log(10.0)) if case_id == "friends_digits_bnn" else float(np.log(2.0))
+    np.testing.assert_allclose(base["null_mean_nll"], expected_nll, rtol=0.0, atol=1e-12)
+    assert 0.0 < base["null_ece"] < 1.0
+
+    summ_fast = t.predictive_summary(u_batch, wall_seconds=0.5)
+    summ_slow = t.predictive_summary(u_batch, wall_seconds=2.0)
+    for k in ("nll_gain_per_s", "ece_gain_per_s", "nll_x_wall_s", "ece_x_wall_s"):
+        assert k in summ_fast and np.isfinite(summ_fast[k]), (case_id, k, summ_fast)
+    np.testing.assert_allclose(summ_fast["nll_gain_per_s"], (base["null_mean_nll"] - summ_fast["mean_nll"]) / 0.5)
+    np.testing.assert_allclose(summ_fast["ece_gain_per_s"], (base["null_ece"] - summ_fast["ece"]) / 0.5)
+    np.testing.assert_allclose(summ_fast["nll_x_wall_s"], summ_fast["mean_nll"] * 0.5)
+    np.testing.assert_allclose(summ_fast["ece_x_wall_s"], summ_fast["ece"] * 0.5)
+    # Time-weighted cost increases linearly with wall time
+    np.testing.assert_allclose(summ_slow["nll_x_wall_s"], 4.0 * summ_fast["nll_x_wall_s"])
+    np.testing.assert_allclose(summ_slow["ece_x_wall_s"], 4.0 * summ_fast["ece_x_wall_s"])
 
 
 def test_bnn_exact_nll_without_probability_floor() -> None:
@@ -394,3 +424,106 @@ def test_orchestrator_grade_a_and_grade_b_bnn_scoring(tmp_path: Path) -> None:
     pc_b = run_b["per_case"]["friends_bnn_xor_moons"]["bnn_mock"]
     assert pc_b["reliability"] == "ok"
     assert "predictive_summary" in pc_b and "routing" not in pc_b
+
+
+def test_bnn_permuted_chains_functional_vs_weight_diagnostics(tmp_path: Path) -> None:
+    """Option C: B_H-permuted chains fail weight-space R-hat but pass functional-space R-hat & scoring."""
+    bnn = get_friends_target("friends_bnn_xor_moons")
+    rng = np.random.default_rng(777)
+    mu = rng.normal(0.0, 0.6, size=bnn.dim)
+    scale = 0.08
+
+    # Build a synthetic split-half reference pool from the same functional distribution
+    ref_u = mu[None, None, :] + scale * rng.normal(size=(4, 150, bnn.dim))
+    ref_p = bnn.forward_predictive(ref_u)
+    pool_a = ref_p[:2].reshape(-1, 40)
+    pool_b = ref_p[2:].reshape(-1, 40)
+    assert verify_split_half_agreement(pool_a, pool_b)["agreed"]
+
+    ref_dir = tmp_path / "refs_perm"
+    ref_dir.mkdir()
+    np.savez_compressed(ref_dir / "friends_bnn_xor_moons.npz", chains=ref_p, pool_a=pool_a, pool_b=pool_b)
+
+    # Distinct B_H symmetry copies assigned to each of the 4 chains
+    symmetries = [
+        (np.arange(bnn.HIDDEN), np.ones(bnn.HIDDEN)),
+        (np.roll(np.arange(bnn.HIDDEN), 1), np.array([1, -1, 1, -1, 1, -1], dtype=np.float64)),
+        (np.roll(np.arange(bnn.HIDDEN), 2), np.array([-1, -1, 1, 1, -1, 1], dtype=np.float64)),
+        (np.arange(bnn.HIDDEN)[::-1], np.array([-1, 1, -1, 1, -1, 1], dtype=np.float64)),
+    ]
+
+    plan = co.make_plan(("friends_bnn_xor_moons",), ["perm_bnn"], n_seeds=2, n_draws=200, n_null=30)
+    plan["friends_ref_dir"] = str(ref_dir)
+    shard = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+
+    def _permuted_runner(cell: co.Cell, plan_doc: Any, bundle_dir: Path, cpus: Any) -> dict[str, Any]:
+        data = json.loads((bundle_dir / "data.json").read_text())
+        a, b = np.asarray(data["A"]), np.asarray(data["b"])
+        local_rng = np.random.default_rng(1000 + cell.seed)
+        n_chains = 4
+        per_chain = plan_doc["n_draws"] // n_chains
+        chains_u = np.empty((n_chains, per_chain, bnn.dim), dtype=np.float64)
+        for c in range(n_chains):
+            perm, signs = symmetries[c]
+            raw_c = mu[None, :] + scale * local_rng.normal(size=(per_chain, bnn.dim))
+            chains_u[c] = np.stack([_apply_bnn_symmetry(bnn, row, perm, signs) for row in raw_c], axis=0)
+        z = np.linalg.solve(a, (chains_u.reshape(-1, bnn.dim) - b).T).T.reshape(chains_u.shape)
+        return {"status": "ok", "draws": z, "wall_seconds": 0.25, "evals": 0}
+
+    res = co.run_worker(shard, tmp_path / "wperm", method_runner=_permuted_runner, probe=lambda: 1.0, pairs=[(0, None)])
+    for row in res["rows"]:
+        assert row["status"] == "ok"
+        assert row["weight_max_rhat"] > 1.2
+        assert row["weight_diag_clean"] is False
+        assert row["functional_max_rhat"] <= 1.05
+        assert row["functional_diag_clean"] is True
+        assert row["max_rhat"] == row["functional_max_rhat"]
+        assert row["diag_clean"] is True
+        ps = row["diagnostics"]["predictive_summary"]
+        for k in ("elpd", "mean_nll", "brier", "accuracy", "ece", "nll_gain_per_s", "ece_gain_per_s", "nll_x_wall_s", "ece_x_wall_s"):
+            assert k in ps and np.isfinite(ps[k]), (k, ps)
+
+        row_fb = functional_bnn_score_summary(row, case_id="friends_bnn_xor_moons")
+        assert row_fb["functional_diag_clean"] is True
+        assert row_fb["weight_diag_clean"] is False
+        assert row_fb["weight_max_rhat"] > 1.2
+        assert row_fb["functional_max_rhat"] <= 1.05
+        assert np.isfinite(row_fb["nll_gain_per_s"]) and np.isfinite(row_fb["ece_gain_per_s"])
+
+    doc = co.collect(plan, [res])
+    pc = doc["per_case"]["friends_bnn_xor_moons"]["perm_bnn"]
+    assert pc["reliability"] == "ok"
+    assert pc["median_weight_max_rhat"] > 1.2
+    assert pc["seed_weight_diag_clean"] == [False, False]
+    assert pc["median_functional_max_rhat"] <= 1.05
+    assert pc["seed_functional_diag_clean"] == [True, True]
+    assert all(k in pc["predictive_summary"] and np.isfinite(pc["predictive_summary"][k]) for k in (
+        "elpd", "mean_nll", "brier", "accuracy", "ece",
+        "nll_gain_per_s", "ece_gain_per_s", "nll_x_wall_s", "ece_x_wall_s",
+    ))
+
+    fb = pc["functional_bnn"]
+    for k in (
+        "functional_bias_ess",
+        "functional_bias_ess_per_s",
+        "functional_max_rhat",
+        "weight_max_rhat",
+        "mean_nll",
+        "ece",
+        "nll_gain_per_s",
+        "ece_gain_per_s",
+        "wall_s",
+    ):
+        assert fb[k] is not None and np.isfinite(fb[k]), (k, fb)
+    assert fb["functional_diag_clean"] is True
+    assert fb["weight_diag_clean"] is False
+    assert fb["functional_max_rhat"] <= 1.05
+    assert fb["weight_max_rhat"] > 1.2
+    np.testing.assert_allclose(fb["functional_bias_ess_per_s"], fb["functional_bias_ess"] / fb["wall_s"])
+
+    with pytest.raises(ValueError, match="Friends BNN"):
+        functional_bnn_score_summary(pc, case_id="friends_few_group_j4")

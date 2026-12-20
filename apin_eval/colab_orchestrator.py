@@ -273,9 +273,15 @@ def make_plan(
 def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tuple[str, ...], str]:
     """Validate a single-split case list (zero leakage); return `(case_ids, split)`."""
     from .friends_targets import FRIENDS_CASE_IDS
+    from .friends_v06 import FRIENDS_V06_CASE_IDS
     from .frontier_stan import FRONTIER_BY_SPLIT
 
-    cases_by_split: dict[str, tuple[str, ...]] = {**FRONTIER_BY_SPLIT, "applied": FRIENDS_CASE_IDS, **PDB_SPLITS}
+    cases_by_split: dict[str, tuple[str, ...]] = {
+        **FRONTIER_BY_SPLIT,
+        "applied": FRIENDS_CASE_IDS,
+        "applied_v06": FRIENDS_V06_CASE_IDS,
+        **PDB_SPLITS,
+    }
     all_cases = {cid: name for name, ids in cases_by_split.items() for cid in ids}
 
     cases = tuple(case_ids)
@@ -431,12 +437,13 @@ class RefereeCache:
     def get(self, case_id: str) -> Any:
         if case_id not in self._refs:
             from .friends_targets import is_friends_case, load_or_bootstrap_friends_referee
+            from .friends_v06 import is_friends_v06_case
 
             if case_id in PDB_CASE_IDS:
                 self._refs[case_id] = get_posteriordb_target(case_id).referee(
                     int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
                 )
-            elif is_friends_case(case_id):
+            elif is_friends_case(case_id) or is_friends_v06_case(case_id):
                 self._refs[case_id] = load_or_bootstrap_friends_referee(
                     case_id,
                     int(self.plan["n_draws"]),
@@ -458,13 +465,14 @@ class RefereeCache:
 
     def block_references(self, cid):
         from .friends_targets import FRIENDS_GRADE_B_CASE_IDS, get_friends_target, is_friends_case, load_friends_reference_pool
+        from .friends_v06 import is_friends_v06_case
         from .frontier_stan import _canonical_target
 
         ref = self.get(cid)
         n = self.plan["n_seeds"]
         if cid in PDB_CASE_IDS:
             return get_posteriordb_target(cid).block_references(ref, n)
-        if cid in FRIENDS_GRADE_B_CASE_IDS:
+        if cid in FRIENDS_GRADE_B_CASE_IDS or is_friends_v06_case(cid):
             pool = load_friends_reference_pool(cid, ref_dir=self.plan.get("friends_ref_dir"))
             return ref.block_references(n, pool_b=pool["pool_b"])
         target = get_friends_target(cid) if is_friends_case(cid) else _canonical_target(cid)
@@ -1372,15 +1380,20 @@ def score_cell(
             u = mapped
         except (TypeError, ValueError, FloatingPointError, OverflowError) as exc:
             row["error"] = str(exc)[:200]
+    bnn_scored = None
     if u is not None:
         from .friends_targets import get_friends_target, is_friends_bnn
 
         if is_friends_bnn(receipt.case_id):
             t = get_friends_target(receipt.case_id)
             scored = t.forward_predictive(u)
+            bnn_scored = scored
             v = referee.evaluate_run(scored, raw.get("log_weights"), allow_over_cap=allow_over_cap)
             if v.status == "ok":
-                row["diagnostics"] = {**(row.get("diagnostics") or {}), "predictive_summary": t.predictive_summary(u)}
+                row["diagnostics"] = {
+                    **(row.get("diagnostics") or {}),
+                    "predictive_summary": t.predictive_summary(u, wall_seconds=row.get("wall_seconds")),
+                }
         else:
             v = referee.evaluate_run(u, raw.get("log_weights"), allow_over_cap=allow_over_cap)
     else:
@@ -1389,7 +1402,16 @@ def score_cell(
     if v.status == "ok":
         from .referee_v2 import run_diagnostics
 
-        row.update(run_diagnostics(u, raw.get("log_weights"), row.get("divergences")))
+        if bnn_scored is not None:
+            func_diag = run_diagnostics(bnn_scored, raw.get("log_weights"), row.get("divergences"))
+            weight_diag = run_diagnostics(u, raw.get("log_weights"), row.get("divergences"))
+            row["functional_max_rhat"] = func_diag.get("max_rhat")
+            row["functional_diag_clean"] = func_diag.get("diag_clean")
+            row["weight_max_rhat"] = weight_diag.get("max_rhat")
+            row["weight_diag_clean"] = weight_diag.get("diag_clean")
+            row.update(func_diag)
+        else:
+            row.update(run_diagnostics(u, raw.get("log_weights"), row.get("divergences")))
     # Keep execution status separate from diagnostic accuracy.
     if status == "ok":
         row["status"] = v.status
@@ -1412,6 +1434,7 @@ def run_worker(
     """Execute one shard's cells in order and score them. Returns the shard-result document."""
     from .friends_stan import materialize_salted_friends_bundle
     from .friends_targets import is_friends_case
+    from .friends_v06 import is_friends_v06_case, materialize_salted_friends_v06_bundle
     from .frontier_stan import materialize_salted_frontier_bundle
 
     wd = Path(work_dir)
@@ -1429,6 +1452,8 @@ def run_worker(
         if key not in receipts:
             if c.case_id in PDB_CASE_IDS:
                 receipts[key] = get_posteriordb_target(c.case_id).materialize(wd / c.case_id)
+            elif is_friends_v06_case(c.case_id):
+                receipts[key] = materialize_salted_friends_v06_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
             elif is_friends_case(c.case_id):
                 receipts[key] = materialize_salted_friends_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
             else:
@@ -1706,6 +1731,14 @@ def collect(
         if any(v is not None for v in seed_rhat):
             per_cell[cid][m]["seed_max_rhat"] = seed_rhat
             per_cell[cid][m]["median_max_rhat"] = float(np.median([v for v in seed_rhat if v is not None]))
+        for field in ("functional_max_rhat", "weight_max_rhat"):
+            vals = [float(r[field]) if r.get(field) is not None else None for r in avail_sorted]
+            if any(v is not None for v in vals):
+                per_cell[cid][m][f"seed_{field}"] = vals
+                per_cell[cid][m][f"median_{field}"] = float(np.median([v for v in vals if v is not None]))
+        for field in ("functional_diag_clean", "weight_diag_clean"):
+            if any(r.get(field) is not None for r in avail_sorted):
+                per_cell[cid][m][f"seed_{field}"] = [r.get(field) for r in avail_sorted]
         sources = sorted({str(r["evals_source"]) for r in avail if r.get("evals_source")})
         if len(sources) == 1:
             per_cell[cid][m]["evals_source"] = sources[0]
@@ -1728,7 +1761,17 @@ def collect(
             # A surviving seed cannot stand in for a timeout or non-finite score.
             per_cell[cid][m]["predictive_summary"] = {
                 k: float(np.median([p[k] for p in preds]))
-                for k in ("elpd", "mean_nll", "brier", "accuracy", "ece")
+                for k in (
+                    "elpd",
+                    "mean_nll",
+                    "brier",
+                    "accuracy",
+                    "ece",
+                    "nll_gain_per_s",
+                    "ece_gain_per_s",
+                    "nll_x_wall_s",
+                    "ece_x_wall_s",
+                )
                 if all(isinstance(p.get(k), (int, float)) and math.isfinite(p[k]) for p in preds)
             }
         compile_s = [float(r["compile_seconds"]) for r in avail if r.get("compile_seconds") is not None]
@@ -1736,12 +1779,15 @@ def collect(
             per_cell[cid][m]["median_compile_s"] = float(np.median(compile_s))
     if block_split_ref:
         _score_blocks(plan, refs, groups, per_cell)
+    from .friends_targets import functional_bnn_score_summary, is_friends_bnn
     from .open_ended import suite_cell_open_score
 
     rankings = {}
     for cid, ms in per_cell.items():
         for cell in ms.values():
             if cell["status"].get("unavailable") != cell["n"]:
+                if is_friends_bnn(cid):
+                    cell["functional_bnn"] = functional_bnn_score_summary(cell, case_id=cid)
                 cell["open_score"] = suite_cell_open_score(cell)
         scored = {m: v["bias_ess"]["bias_ess"] for m, v in ms.items()
                   if v.get("bias_ess") and v["status"] == {"ok": v["n"]}}

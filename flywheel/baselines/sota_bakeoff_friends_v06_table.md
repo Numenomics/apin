@@ -1,0 +1,46 @@
+# Friends v0.6 Metered Baseline Bake-Off
+
+| Target | Method | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean | R-hat | Divs | Wall (s) | Evals |
+| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `friends_horseshoe_sparse` | `cascade_v053` | 7.7 | 0.03 | 0.001 | 0/4 | 1.671 | 0 | 283.61 | 11041662 |
+| `friends_horseshoe_sparse` | `nutpie` | 9.2 | 0.10 | 0.002 | 0/4 | 1.460 | 2478 | 94.49 | 5865399 |
+| `friends_horseshoe_sparse` | `cmdstan_diag_e` | 11.9 | 0.11 | 0.002 | 0/4 | 1.460 | 354 | 106.94 | 7292698 |
+| `friends_horseshoe_sparse` | `numpyro` | 19.9 | 0.13 | 0.003 | 0/4 | 1.556 | 554 | 153.58 | 7170254 |
+| `friends_horseshoe_sparse` | `blackjax_nuts` | 22.3 | 0.14 | 0.003 | 0/4 | 1.509 | 624 | 158.66 | 7156548 |
+| `friends_horseshoe_sparse` | `walnutpie` | 0.0 | 0.00 | 0.000 | 0/4 | 3.346 | 0 | 15.90 | 543546 |
+| `friends_pk_ode_hier` | `cascade_v053` | 0.8 | 0.00 | 0.001 | 2/4 | 1.058 | 0 | 183.57 | 1587450 |
+| `friends_pk_ode_hier` | `nutpie` | 3.1 | 0.04 | 0.003 | 0/4 | 1.238 | 212 | 71.69 | 914346 |
+| `friends_pk_ode_hier` | `cmdstan_diag_e` | 116.9 | 1.23 | 0.075 | 0/4 | 1.045 | 259 | 95.02 | 1548678 |
+| `friends_pk_ode_hier` | `numpyro` | 2.6 | 0.03 | 0.002 | 0/4 | 1.305 | 290 | 91.80 | 1459405 |
+| `friends_pk_ode_hier` | `blackjax_nuts` | 98.9 | 1.07 | 0.068 | 0/4 | 1.025 | 138 | 92.42 | 1462144 |
+| `friends_pk_ode_hier` | `walnutpie` | 0.4 | 0.02 | 0.002 | 0/4 | 2.386 | 0 | 18.16 | 214815 |
+| `friends_meas_error_missing` | `cascade_v053` | 143.5 | 41.08 | 0.491 | 4/4 | 1.011 | 0 | 3.49 | 292264 |
+| `friends_meas_error_missing` | `nutpie` | 189.7 | 60.49 | 0.569 | 3/4 | 1.006 | 0 | 3.14 | 333436 |
+| `friends_meas_error_missing` | `cmdstan_diag_e` | 310.4 | 78.27 | 0.661 | 4/4 | 1.006 | 0 | 3.97 | 469536 |
+| `friends_meas_error_missing` | `numpyro` | 252.4 | 14.97 | 0.537 | 4/4 | 1.010 | 0 | 16.86 | 470192 |
+| `friends_meas_error_missing` | `blackjax_nuts` | 290.4 | 20.75 | 0.617 | 4/4 | 1.010 | 0 | 13.99 | 470978 |
+| `friends_meas_error_missing` | `walnutpie` | 0.1 | 0.03 | 0.000 | 0/4 | 1.504 | 0 | 1.91 | 196082 |
+| `friends_dyadic_network` | `cascade_v053` | 221.5 | 36.38 | 0.625 | 3/4 | 1.022 | 0 | 6.09 | 354686 |
+| `friends_dyadic_network` | `nutpie` | 236.1 | 48.42 | 0.740 | 4/4 | 1.010 | 0 | 4.88 | 319290 |
+| `friends_dyadic_network` | `cmdstan_diag_e` | 311.0 | 49.65 | 0.705 | 4/4 | 1.013 | 0 | 6.26 | 441382 |
+| `friends_dyadic_network` | `numpyro` | 226.0 | 13.40 | 0.521 | 4/4 | 1.009 | 0 | 16.87 | 433480 |
+| `friends_dyadic_network` | `blackjax_nuts` | 223.3 | 14.41 | 0.505 | 4/4 | 1.017 | 0 | 15.50 | 442092 |
+| `friends_dyadic_network` | `walnutpie` | 0.4 | 0.13 | 0.002 | 0/4 | 1.111 | 0 | 2.91 | 187944 |
+| `friends_weibull_survival` | `cascade_v053` | 154.0 | 9.78 | 0.271 | 1/4 | 1.011 | 0 | 15.74 | 568428 |
+| `friends_weibull_survival` | `nutpie` | 199.0 | 27.93 | 0.813 | 3/4 | 1.019 | 0 | 7.12 | 244754 |
+| `friends_weibull_survival` | `cmdstan_diag_e` | 325.0 | 44.91 | 1.069 | 4/4 | 1.015 | 0 | 7.24 | 304042 |
+| `friends_weibull_survival` | `numpyro` | 248.3 | 19.35 | 0.832 | 4/4 | 1.013 | 0 | 12.84 | 298474 |
+| `friends_weibull_survival` | `blackjax_nuts` | 217.8 | 17.70 | 0.741 | 4/4 | 1.013 | 0 | 12.30 | 293832 |
+| `friends_weibull_survival` | `walnutpie` | 0.0 | 0.01 | 0.000 | 0/4 | 3.828 | 0 | 5.82 | 201888 |
+| `friends_mrp_crossed_logistic` | `cascade_v053` | 141.7 | 2.75 | 0.270 | 2/4 | 1.033 | 0 | 51.43 | 524711 |
+| `friends_mrp_crossed_logistic` | `nutpie` | 149.5 | 5.88 | 0.390 | 3/4 | 1.010 | 0 | 25.42 | 383693 |
+| `friends_mrp_crossed_logistic` | `cmdstan_diag_e` | 281.1 | 9.25 | 0.544 | 3/4 | 1.016 | 0 | 30.37 | 517198 |
+| `friends_mrp_crossed_logistic` | `numpyro` | 235.3 | 4.59 | 0.465 | 3/4 | 1.007 | 0 | 51.28 | 506267 |
+| `friends_mrp_crossed_logistic` | `blackjax_nuts` | 209.7 | 3.55 | 0.377 | 2/4 | 1.021 | 0 | 59.16 | 556682 |
+| `friends_mrp_crossed_logistic` | `walnutpie` | 58.3 | 5.64 | 0.376 | 0/4 | 1.259 | 0 | 10.34 | 155284 |
+| `friends_hmm_regime` | `cascade_v053` | 0.3 | 0.00 | 0.000 | 0/4 | 1.634 | 2 | 193.41 | 1109542 |
+| `friends_hmm_regime` | `nutpie` | 0.1 | 0.00 | 0.000 | 0/4 | 1.930 | 18 | 115.79 | 820233 |
+| `friends_hmm_regime` | `cmdstan_diag_e` | 0.1 | 0.00 | 0.000 | 0/4 | 1.978 | 3 | 147.74 | 1333490 |
+| `friends_hmm_regime` | `numpyro` | 0.1 | 0.00 | 0.000 | 0/4 | 2.102 | 4 | 123.35 | 1337668 |
+| `friends_hmm_regime` | `blackjax_nuts` | 0.1 | 0.00 | 0.000 | 0/4 | 1.970 | 5 | 116.63 | 1237508 |
+| `friends_hmm_regime` | `walnutpie` | 0.1 | 0.00 | 0.000 | 0/4 | 2.125 | 0 | 33.64 | 226154 |
