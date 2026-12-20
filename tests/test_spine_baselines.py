@@ -74,9 +74,208 @@ def test_meter_exports_the_23_symbol_bridgestan_abi() -> None:
 
     src = (_meter.ROOT / "crates" / "apin-meter" / "src" / "lib.rs").read_text(encoding="utf-8")
     syms = set(re.findall(r"pub (?:static|(?:unsafe )?extern \"C\" fn) (bs_\w+)", src))
-    abi = syms - {"bs_log_density_hvp"}  # legacy alias of bs_log_density_hessian_vector_product
+    r_shims = {"bs_log_density_hessian_R", "bs_log_density_hessian_vector_product_R"}
+    abi = syms - {"bs_log_density_hvp"} - r_shims  # legacy alias + R shims
     assert len(abi) == 23 and {"bs_set_print_callback", "bs_param_initialize", "bs_major_version"} <= abi
+    assert r_shims <= syms
     assert "23-symbol" in (_meter.__doc__ or "")
+
+
+def test_meter_grad_equiv_helpers_and_backward_compatibility() -> None:
+    assert _meter.HVP_GRAD_EQUIV_COST == 2
+    assert _meter.grad_equiv_evals(None) == 0
+    assert _meter.total_metered_evals({}) == 0
+
+    # Legacy snapshot without HVP / Hessian / extra ledger fields defaults missing keys to 0.
+    legacy = {"log_density": 5, "log_density_gradient": 11}
+    assert _meter.grad_equiv_evals(legacy) == 11
+    assert _meter.total_metered_evals(legacy) == 16
+
+    # HVP alone needs no model dimension.
+    hvp_only = {"log_density": 2, "log_density_gradient": 3, "log_density_hvp": 4}
+    assert _meter.grad_equiv_evals(hvp_only) == 3 + 4 * 2
+    assert _meter.total_metered_evals(hvp_only) == 2 + 3 + 4 * 2
+
+    # Full Hessian converts using dim * 2 when hessian_grad_equiv is absent.
+    with_hess = {"log_density": 1, "log_density_gradient": 2, "log_density_hvp": 3, "log_density_hessian": 2}
+    assert _meter.grad_equiv_evals(with_hess, dim=5) == 2 + 3 * 2 + 2 * 5 * 2
+    assert _meter.total_metered_evals(with_hess, dim=5) == 1 + 2 + 3 * 2 + 2 * 5 * 2
+    with pytest.raises(ValueError, match="dim is required"):
+        _meter.grad_equiv_evals(with_hess)
+
+    # Recorded hessian_grad_equiv handles multi-model ledgers without requiring dim.
+    with_hess_ledger = {**with_hess, "hessian_grad_equiv": 14}
+    assert _meter.grad_equiv_evals(with_hess_ledger) == 2 + 3 * 2 + 14
+    assert _meter.total_metered_evals(with_hess_ledger) == 1 + 2 + 3 * 2 + 14
+
+    # Explicit ledger totals take precedence when already recorded by libapin_meter.so.
+    explicit = {**with_hess, "grad_equiv_evals": 99, "total_evals": 100}
+    assert _meter.grad_equiv_evals(explicit) == 99
+    assert _meter.total_metered_evals(explicit) == 100
+
+
+@pytest.mark.skipif(not _meter.meter_available(), reason="libapin_meter.so not built")
+def test_meter_library_hvp_and_hessian_metering_and_budget(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("C compiler not available")
+
+    mock_c = tmp_path / "mock_bs.c"
+    mock_so = tmp_path / "libmock_bs.so"
+    mock_c.write_text(
+        r"""
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+int bs_major_version = 2, bs_minor_version = 9, bs_patch_version = 0;
+void* bs_model_construct(const char* d, unsigned int s, char** e) { (void)d; (void)s; (void)e; return calloc(1, 8); }
+void bs_model_destruct(void* m) { free(m); }
+void bs_free_error_msg(char* e) { free(e); }
+const char* bs_name(const void* m) { (void)m; return "mock_quad"; }
+const char* bs_model_info(const void* m) { (void)m; return "STAN_THREADS=true"; }
+int bs_param_unc_num(const void* m) { (void)m; return 3; }
+int bs_param_num(const void* m, bool tp, bool gq) { (void)m; (void)tp; (void)gq; return 3; }
+const char* bs_param_names(const void* m, bool tp, bool gq) { (void)m; (void)tp; (void)gq; return "x.1,x.2,x.3"; }
+const char* bs_param_unc_names(const void* m) { (void)m; return "x.1,x.2,x.3"; }
+int bs_log_density(const void* m, bool p, bool j, const double* t, double* lp, char** e) {
+    (void)m; (void)p; (void)j; (void)e;
+    *lp = -0.5 * (t[0]*t[0] + 2.0*t[1]*t[1] + 3.0*t[2]*t[2]);
+    return 0;
+}
+int bs_log_density_gradient(const void* m, bool p, bool j, const double* t, double* lp, double* g, char** e) {
+    (void)m; (void)p; (void)j; (void)e;
+    *lp = -0.5 * (t[0]*t[0] + 2.0*t[1]*t[1] + 3.0*t[2]*t[2]);
+    g[0] = -t[0]; g[1] = -2.0*t[1]; g[2] = -3.0*t[2];
+    return 0;
+}
+int bs_log_density_hessian(const void* m, bool p, bool j, const double* t, double* lp, double* g, double* h, char** e) {
+    (void)m; (void)p; (void)j; (void)e;
+    *lp = -0.5 * (t[0]*t[0] + 2.0*t[1]*t[1] + 3.0*t[2]*t[2]);
+    g[0] = -t[0]; g[1] = -2.0*t[1]; g[2] = -3.0*t[2];
+    memset(h, 0, 9 * sizeof(double));
+    h[0] = -1.0; h[4] = -2.0; h[8] = -3.0;
+    return 0;
+}
+int bs_log_density_hessian_vector_product(const void* m, bool p, bool j, const double* t, const double* v, double* lp, double* hvp, char** e) {
+    (void)m; (void)p; (void)j; (void)e;
+    *lp = -0.5 * (t[0]*t[0] + 2.0*t[1]*t[1] + 3.0*t[2]*t[2]);
+    hvp[0] = -v[0]; hvp[1] = -2.0*v[1]; hvp[2] = -3.0*v[2];
+    return 0;
+}
+int bs_param_constrain(const void* m, bool tp, bool gq, const double* u, double* c, void* r, char** e) {
+    (void)m; (void)tp; (void)gq; (void)r; (void)e; memcpy(c, u, 3 * sizeof(double)); return 0;
+}
+int bs_param_unconstrain(const void* m, const double* c, double* u, char** e) {
+    (void)m; (void)e; memcpy(u, c, 3 * sizeof(double)); return 0;
+}
+int bs_param_unconstrain_json(const void* m, const char* js, double* u, char** e) {
+    (void)m; (void)js; (void)e; u[0] = u[1] = u[2] = 0.0; return 0;
+}
+void* bs_rng_construct(unsigned int s, char** e) { (void)s; (void)e; return calloc(1, 8); }
+void bs_rng_destruct(void* r) { free(r); }
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([cc, "-O2", "-shared", "-fPIC", "-o", str(mock_so), str(mock_c)], check=True)
+
+    m = _meter.ApinMeter()
+    m.configure(mock_so, max_evals=10)
+    m.reset_counts()
+    lib = m.lib
+    lib.bs_model_construct.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_char_p)]
+    lib.bs_model_construct.restype = ctypes.c_void_p
+    lib.bs_model_destruct.argtypes = [ctypes.c_void_p]
+    lib.bs_free_error_msg.argtypes = [ctypes.c_void_p]
+    lib.bs_log_density_hessian_vector_product.argtypes = [
+        ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.bs_log_density_hessian_vector_product.restype = ctypes.c_int
+    lib.bs_log_density_hessian_vector_product_R.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.bs_log_density_hessian_R.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+    ]
+
+    err = ctypes.c_char_p()
+    model = lib.bs_model_construct(None, 7, ctypes.byref(err))
+    assert model and not err.value
+    try:
+        theta = (ctypes.c_double * 3)(1.0, 2.0, -1.0)
+        vec = (ctypes.c_double * 3)(2.0, -1.0, 3.0)
+        lp = ctypes.c_double()
+        grad = (ctypes.c_double * 3)()
+        hess = (ctypes.c_double * 9)()
+        hvp = (ctypes.c_double * 3)()
+        eptr = ctypes.c_void_p()
+        eptr2 = ctypes.c_void_p()
+        rc_out = ctypes.c_int(-1)
+        m_ptr = ctypes.c_void_p(model)
+        p_flag = ctypes.c_int(1)
+        j_flag = ctypes.c_int(1)
+
+        # Call 1: Hessian_R on dim=3 -> cost = 2 * 3 = 6 evals.
+        lib.bs_log_density_hessian_R(
+            ctypes.byref(m_ptr), ctypes.byref(p_flag), ctypes.byref(j_flag),
+            theta, ctypes.byref(lp), grad, hess,
+            ctypes.byref(rc_out), ctypes.byref(eptr), ctypes.byref(eptr2),
+        )
+        assert rc_out.value == 0 and not eptr.value and not eptr2.value
+        assert lp.value == pytest.approx(-6.0)
+        np.testing.assert_allclose(list(grad), [-1.0, -4.0, 3.0])
+        np.testing.assert_allclose(list(hess), [-1.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, -3.0])
+
+        # Call 2: HVP -> cost = 2 (total = 8).
+        rc = lib.bs_log_density_hessian_vector_product(
+            model, True, True, theta, vec, ctypes.byref(lp), hvp, ctypes.byref(eptr),
+        )
+        assert rc == 0 and not eptr.value
+        np.testing.assert_allclose(list(hvp), [-2.0, 2.0, -9.0])
+
+        # Call 3: HVP_R -> cost = 2 (total = 10 == budget).
+        lib.bs_log_density_hessian_vector_product_R(
+            ctypes.byref(m_ptr), ctypes.byref(p_flag), ctypes.byref(j_flag),
+            theta, vec, ctypes.byref(lp), hvp,
+            ctypes.byref(rc_out), ctypes.byref(eptr), ctypes.byref(eptr2),
+        )
+        assert rc_out.value == 0 and not eptr.value and not eptr2.value
+        np.testing.assert_allclose(list(hvp), [-2.0, 2.0, -9.0])
+
+        # Call 4: HVP_R exceeds budget=10 -> rejected cleanly.
+        lib.bs_log_density_hessian_vector_product_R(
+            ctypes.byref(m_ptr), ctypes.byref(p_flag), ctypes.byref(j_flag),
+            theta, vec, ctypes.byref(lp), hvp,
+            ctypes.byref(rc_out), ctypes.byref(eptr), ctypes.byref(eptr2),
+        )
+        assert rc_out.value == 1 and eptr.value and eptr2.value == eptr.value
+        lib.bs_free_error_msg(eptr)
+
+        raw = m.counts()
+        assert raw["log_density_hessian"] == 1
+        assert raw["log_density_hvp"] == 2
+        assert raw["budget_rejects"] == 1
+
+        led = m.ledger()
+        assert led["hessian_grad_equiv"] == 6
+        assert led["grad_equiv_evals"] == 10
+        assert led["total_evals"] == 10
+        assert _meter.grad_equiv_evals(led) == 10
+        assert _meter.total_metered_evals(led) == 10
+        assert _meter.grad_equiv_evals(raw, dim=3) == 10
+    finally:
+        lib.bs_model_destruct(model)
 
 
 def test_jax_bundle_logp_numpy_backend_matches_mirror(tmp_path) -> None:

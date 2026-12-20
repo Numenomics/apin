@@ -1,8 +1,22 @@
-//! `apin-meter`: 22-symbol BridgeStan 2.9 C-ABI atomic metering and budget-enforcement proxy.
+//! `apin-meter`: 23-symbol BridgeStan 2.9 C-ABI atomic metering and budget-enforcement proxy
+//! (plus legacy alias `bs_log_density_hvp` and R shims `bs_log_density_hessian_R` /
+//! `bs_log_density_hessian_vector_product_R`).
 //!
 //! Designed to be `dlopen`-ed transparently as a drop-in BridgeStan `.so` by `nutpie`,
 //! `walnutpie`, `numenomics-stan`, or any BridgeStan 2.9 caller while enforcing hard evaluation
 //! budgets, counting non-finite outputs, and serializing non-`STAN_THREADS=true` Stan models.
+//!
+//! ## Gradient-equivalent cost model
+//!
+//! Budget enforcement (`MAX_EVALS`) and `apin_meter_get_total_evals()` charge:
+//! - `bs_log_density`: `1` evaluation
+//! - `bs_log_density_gradient`: `1` gradient-equivalent
+//! - `bs_log_density_hessian_vector_product` (and `_hvp` / `_R`):
+//!   `HVP_GRAD_EQUIV_COST = 2` gradient-equivalents (conservative forward-over-reverse AD /
+//!   central finite-difference cost matching `bridgestan.h`)
+//! - `bs_log_density_hessian` (and `_R`):
+//!   `dim * HVP_GRAD_EQUIV_COST = 2 * dim` gradient-equivalents, where
+//!   `dim = bs_param_unc_num(model)`
 
 #![allow(non_upper_case_globals)]
 #![allow(clippy::missing_safety_doc)]
@@ -55,6 +69,29 @@ pub static BS_METER_NAN_INF_REJECTS: AtomicU64 = AtomicU64::new(0);
 
 #[no_mangle]
 pub static BS_METER_BUDGET_REJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// Gradient-equivalent cost of one `bs_log_density_hessian_vector_product` (or alias
+/// `bs_log_density_hvp` / `_R`) call under the conservative forward-over-reverse AD /
+/// central finite-difference convention:
+///   `1 HVP = 2 gradient-equivalents`.
+pub const HVP_GRAD_EQUIV_COST: u64 = 2;
+
+#[no_mangle]
+pub static BS_METER_HVP_GRAD_EQUIV_COST: u64 = HVP_GRAD_EQUIV_COST;
+
+/// Gradient-equivalent cost of one full `bs_log_density_hessian` (or `_R`) call on a model
+/// with `dim = bs_param_unc_num(model)` unconstrained parameters:
+///   `1 full Hessian = dim * 1 HVP = dim * 2 gradient-equivalents`.
+#[inline]
+pub const fn hessian_grad_equiv_cost(dim: usize) -> u64 {
+    (dim as u64).saturating_mul(HVP_GRAD_EQUIV_COST)
+}
+
+#[no_mangle]
+pub static BS_METER_CALLS_LOG_DENSITY_HESSIAN_GRAD_EQUIV: AtomicU64 = AtomicU64::new(0);
+
+#[no_mangle]
+pub static BS_METER_GRAD_EQUIV_EVALS: AtomicU64 = AtomicU64::new(0);
 
 static TOTAL_EVALS: AtomicU64 = AtomicU64::new(0);
 static MAX_EVALS: AtomicU64 = AtomicU64::new(0);
@@ -420,15 +457,16 @@ fn info_has_stan_threads_true(info: &str) -> bool {
         .any(|tok| tok == "STAN_THREADS=true")
 }
 
-fn try_reserve_eval_slot(error_msg: *mut *mut c_char) -> bool {
+fn try_reserve_eval_cost(cost: u64, error_msg: *mut *mut c_char) -> bool {
     let budget = MAX_EVALS.load(Ordering::SeqCst);
     if budget == 0 {
-        TOTAL_EVALS.fetch_add(1, Ordering::SeqCst);
+        TOTAL_EVALS.fetch_add(cost, Ordering::SeqCst);
         return true;
     }
     let mut cur = TOTAL_EVALS.load(Ordering::SeqCst);
     loop {
-        if cur >= budget {
+        let next = cur.saturating_add(cost);
+        if next > budget {
             BS_METER_BUDGET_REJECTS.fetch_add(1, Ordering::SeqCst);
             unsafe {
                 set_proxy_error(error_msg, "apin_meter: evaluation budget exceeded");
@@ -437,7 +475,7 @@ fn try_reserve_eval_slot(error_msg: *mut *mut c_char) -> bool {
         }
         match TOTAL_EVALS.compare_exchange_weak(
             cur,
-            cur + 1,
+            next,
             Ordering::SeqCst,
             Ordering::SeqCst,
         ) {
@@ -575,12 +613,29 @@ pub extern "C" fn apin_meter_reset_counts() {
     BS_METER_CALLS_LOG_DENSITY.store(0, Ordering::SeqCst);
     BS_METER_CALLS_LOG_DENSITY_GRADIENT.store(0, Ordering::SeqCst);
     BS_METER_CALLS_LOG_DENSITY_HESSIAN.store(0, Ordering::SeqCst);
+    BS_METER_CALLS_LOG_DENSITY_HESSIAN_GRAD_EQUIV.store(0, Ordering::SeqCst);
     BS_METER_CALLS_LOG_DENSITY_HVP.store(0, Ordering::SeqCst);
     BS_METER_CALLS_PARAM_CONSTRAIN.store(0, Ordering::SeqCst);
     BS_METER_CALLS_PARAM_UNCONSTRAIN.store(0, Ordering::SeqCst);
     BS_METER_NAN_INF_REJECTS.store(0, Ordering::SeqCst);
     BS_METER_BUDGET_REJECTS.store(0, Ordering::SeqCst);
+    BS_METER_GRAD_EQUIV_EVALS.store(0, Ordering::SeqCst);
     TOTAL_EVALS.store(0, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn apin_meter_get_total_evals() -> u64 {
+    TOTAL_EVALS.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn apin_meter_get_hessian_grad_equiv() -> u64 {
+    BS_METER_CALLS_LOG_DENSITY_HESSIAN_GRAD_EQUIV.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn apin_meter_get_grad_equiv_evals() -> u64 {
+    BS_METER_GRAD_EQUIV_EVALS.load(Ordering::SeqCst)
 }
 
 #[no_mangle]
@@ -881,7 +936,7 @@ pub unsafe extern "C" fn bs_log_density(
         set_proxy_error(error_msg, "apin_meter: null model pointer");
         return 1;
     }
-    if !try_reserve_eval_slot(error_msg) {
+    if !try_reserve_eval_cost(1, error_msg) {
         return 1;
     }
     BS_METER_CALLS_LOG_DENSITY.fetch_add(1, Ordering::SeqCst);
@@ -918,10 +973,11 @@ pub unsafe extern "C" fn bs_log_density_gradient(
         set_proxy_error(error_msg, "apin_meter: null model pointer");
         return 1;
     }
-    if !try_reserve_eval_slot(error_msg) {
+    if !try_reserve_eval_cost(1, error_msg) {
         return 1;
     }
     BS_METER_CALLS_LOG_DENSITY_GRADIENT.fetch_add(1, Ordering::SeqCst);
+    BS_METER_GRAD_EQUIV_EVALS.fetch_add(1, Ordering::SeqCst);
 
     let m = &*(model as *const MeteredModel);
     let mut real_err: *mut c_char = ptr::null_mut();
@@ -957,12 +1013,15 @@ pub unsafe extern "C" fn bs_log_density_hessian(
         set_proxy_error(error_msg, "apin_meter: null model pointer");
         return 1;
     }
-    if !try_reserve_eval_slot(error_msg) {
+    let m = &*(model as *const MeteredModel);
+    let hess_cost = hessian_grad_equiv_cost(m.dim);
+    if !try_reserve_eval_cost(hess_cost, error_msg) {
         return 1;
     }
     BS_METER_CALLS_LOG_DENSITY_HESSIAN.fetch_add(1, Ordering::SeqCst);
+    BS_METER_CALLS_LOG_DENSITY_HESSIAN_GRAD_EQUIV.fetch_add(hess_cost, Ordering::SeqCst);
+    BS_METER_GRAD_EQUIV_EVALS.fetch_add(hess_cost, Ordering::SeqCst);
 
-    let m = &*(model as *const MeteredModel);
     let mut real_err: *mut c_char = ptr::null_mut();
     let rc = {
         let _guard = (!m.stan_threads).then(|| m.lib.serial_lock.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1006,10 +1065,11 @@ pub unsafe extern "C" fn bs_log_density_hessian_vector_product(
         set_proxy_error(error_msg, "apin_meter: null model pointer");
         return 1;
     }
-    if !try_reserve_eval_slot(error_msg) {
+    if !try_reserve_eval_cost(HVP_GRAD_EQUIV_COST, error_msg) {
         return 1;
     }
     BS_METER_CALLS_LOG_DENSITY_HVP.fetch_add(1, Ordering::SeqCst);
+    BS_METER_GRAD_EQUIV_EVALS.fetch_add(HVP_GRAD_EQUIV_COST, Ordering::SeqCst);
 
     let m = &*(model as *const MeteredModel);
     let mut real_err: *mut c_char = ptr::null_mut();
@@ -1048,6 +1108,106 @@ pub unsafe extern "C" fn bs_log_density_hvp(
     error_msg: *mut *mut c_char,
 ) -> c_int {
     bs_log_density_hessian_vector_product(model, propto, jacobian, theta, v, lp, hvp, error_msg)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density_hessian_R(
+    model: *const *const c_void,
+    propto: *const c_int,
+    jacobian: *const c_int,
+    theta_unc: *const c_double,
+    val: *mut c_double,
+    grad: *mut c_double,
+    hess: *mut c_double,
+    return_code: *mut c_int,
+    err_msg: *mut *mut c_char,
+    err_ptr: *mut *mut c_void,
+) {
+    let mut local_err: *mut c_char = ptr::null_mut();
+    let err_out = if err_msg.is_null() {
+        &mut local_err
+    } else {
+        err_msg
+    };
+    *err_out = ptr::null_mut();
+
+    let rc = if model.is_null() || propto.is_null() || jacobian.is_null() {
+        set_proxy_error(
+            err_out,
+            "apin_meter: null argument passed to bs_log_density_hessian_R",
+        );
+        1
+    } else {
+        bs_log_density_hessian(
+            *model,
+            *propto != 0,
+            *jacobian != 0,
+            theta_unc,
+            val,
+            grad,
+            hess,
+            err_out,
+        )
+    };
+
+    if !return_code.is_null() {
+        *return_code = rc;
+    }
+    if !err_ptr.is_null() {
+        *err_ptr = *err_out as *mut c_void;
+    } else if err_msg.is_null() && !local_err.is_null() {
+        bs_free_error_msg(local_err);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bs_log_density_hessian_vector_product_R(
+    model: *const *const c_void,
+    propto: *const c_int,
+    jacobian: *const c_int,
+    theta_unc: *const c_double,
+    vector: *const c_double,
+    val: *mut c_double,
+    hvp: *mut c_double,
+    return_code: *mut c_int,
+    err_msg: *mut *mut c_char,
+    err_ptr: *mut *mut c_void,
+) {
+    let mut local_err: *mut c_char = ptr::null_mut();
+    let err_out = if err_msg.is_null() {
+        &mut local_err
+    } else {
+        err_msg
+    };
+    *err_out = ptr::null_mut();
+
+    let rc = if model.is_null() || propto.is_null() || jacobian.is_null() {
+        set_proxy_error(
+            err_out,
+            "apin_meter: null argument passed to bs_log_density_hessian_vector_product_R",
+        );
+        1
+    } else {
+        bs_log_density_hessian_vector_product(
+            *model,
+            *propto != 0,
+            *jacobian != 0,
+            theta_unc,
+            vector,
+            val,
+            hvp,
+            err_out,
+        )
+    };
+
+    if !return_code.is_null() {
+        *return_code = rc;
+    }
+    if !err_ptr.is_null() {
+        *err_ptr = *err_out as *mut c_void;
+    } else if err_msg.is_null() && !local_err.is_null() {
+        bs_free_error_msg(local_err);
+    }
 }
 
 #[no_mangle]
@@ -1320,9 +1480,19 @@ typedef struct {
 
 static atomic_int g_in_flight = 0;
 static atomic_int g_race_detected = 0;
+static atomic_int g_last_propto = -1;
+static atomic_int g_last_jacobian = -1;
 
 int mock_race_detected(void) {
     return atomic_load(&g_race_detected);
+}
+
+int mock_last_propto(void) {
+    return atomic_load(&g_last_propto);
+}
+
+int mock_last_jacobian(void) {
+    return atomic_load(&g_last_jacobian);
 }
 
 void mock_reset_race(void) {
@@ -1415,7 +1585,9 @@ int bs_log_density_gradient(const void* m, bool propto, bool jacobian, const dou
 }
 
 int bs_log_density_hessian(const void* m, bool propto, bool jacobian, const double* theta, double* lp, double* grad, double* hess, char** err) {
-    (void)m; (void)propto; (void)jacobian; (void)err;
+    (void)m; (void)err;
+    atomic_store(&g_last_propto, propto ? 1 : 0);
+    atomic_store(&g_last_jacobian, jacobian ? 1 : 0);
     *lp = -0.5 * (theta[0] * theta[0] + theta[1] * theta[1]);
     grad[0] = -theta[0];
     grad[1] = -theta[1];
@@ -1425,7 +1597,9 @@ int bs_log_density_hessian(const void* m, bool propto, bool jacobian, const doub
 }
 
 int bs_log_density_hessian_vector_product(const void* m, bool propto, bool jacobian, const double* theta, const double* v, double* lp, double* hvp, char** err) {
-    (void)m; (void)propto; (void)jacobian; (void)err;
+    (void)m; (void)err;
+    atomic_store(&g_last_propto, propto ? 1 : 0);
+    atomic_store(&g_last_jacobian, jacobian ? 1 : 0);
     *lp = -0.5 * (theta[0] * theta[0] + theta[1] * theta[1]);
     hvp[0] = -v[0];
     hvp[1] = -v[1];
@@ -1759,11 +1933,22 @@ void bs_rng_destruct(void* rng) {
                 load_sym(h, b"apin_meter_set_budget\0").unwrap();
             let f_get_counts: unsafe extern "C" fn(*mut ApinMeterCounts) =
                 load_sym(h, b"apin_meter_get_counts\0").unwrap();
+            let f_get_total_evals: unsafe extern "C" fn() -> u64 =
+                load_sym(h, b"apin_meter_get_total_evals\0").unwrap();
+            let f_get_hess_equiv: unsafe extern "C" fn() -> u64 =
+                load_sym(h, b"apin_meter_get_hessian_grad_equiv\0").unwrap();
+            let f_get_grad_equiv: unsafe extern "C" fn() -> u64 =
+                load_sym(h, b"apin_meter_get_grad_equiv_evals\0").unwrap();
+            let sym_hvp_cost: *const u64 = load_sym(h, b"BS_METER_HVP_GRAD_EQUIV_COST\0").unwrap();
             let sym_ld_grad: *const AtomicU64 =
                 load_sym(h, b"BS_METER_CALLS_LOG_DENSITY_GRADIENT\0").unwrap();
 
+            assert_eq!(*sym_hvp_cost, 2);
+
             f_reset();
-            f_set_budget(4);
+            // Gradient-equivalent budget:
+            //   1 * ld (1) + 1 * ldg (1) + 1 * ldh(d=2) (2*2=4) + 1 * hvp (2) = 8.
+            f_set_budget(8);
 
             // Use envelope JSON in `data` without calling apin_meter_configure!
             let env_json = serde_json::json!({
@@ -1872,9 +2057,244 @@ void bs_rng_destruct(void* rng) {
             assert_eq!(counts.param_constrain, 1);
             assert_eq!(counts.param_unconstrain, 2);
             assert_eq!(counts.budget_rejects, 1);
+            assert_eq!(f_get_hess_equiv(), 4);
+            assert_eq!(f_get_grad_equiv(), 7);
+            assert_eq!(f_get_total_evals(), 8);
             assert_eq!((*sym_ld_grad).load(Ordering::SeqCst), 1);
 
             f_destruct(m);
+            libc::dlclose(h);
+        }
+    }
+
+    #[test]
+    fn hvp_and_hessian_r_shims_parity_cost_and_budget_boundaries() {
+        let _test_guard = TEST_SERIALIZE.lock().unwrap();
+        let mock_so = compile_mock_so("mock_stan_r_shims");
+        let mock_c = CString::new(mock_so.to_str().unwrap()).unwrap();
+        let meter_so = locate_or_build_cdylib();
+        let meter_c = CString::new(meter_so.to_str().unwrap()).unwrap();
+
+        type BsLogDensityHessianRFn = unsafe extern "C" fn(
+            *const *const c_void,
+            *const c_int,
+            *const c_int,
+            *const c_double,
+            *mut c_double,
+            *mut c_double,
+            *mut c_double,
+            *mut c_int,
+            *mut *mut c_char,
+            *mut *mut c_void,
+        );
+        type BsLogDensityHvpRFn = unsafe extern "C" fn(
+            *const *const c_void,
+            *const c_int,
+            *const c_int,
+            *const c_double,
+            *const c_double,
+            *mut c_double,
+            *mut c_double,
+            *mut c_int,
+            *mut *mut c_char,
+            *mut *mut c_void,
+        );
+
+        let h = unsafe { libc::dlopen(meter_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!h.is_null(), "dlopen(libapin_meter.so) failed");
+        let h_mock = unsafe { libc::dlopen(mock_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!h_mock.is_null(), "dlopen(mock_stan_r_shims) failed");
+
+        unsafe {
+            let f_cfg: unsafe extern "C" fn(*const c_char, u64) -> c_int =
+                load_sym(h, b"apin_meter_configure\0").unwrap();
+            let f_reset: unsafe extern "C" fn() = load_sym(h, b"apin_meter_reset_counts\0").unwrap();
+            let f_set_budget: unsafe extern "C" fn(u64) =
+                load_sym(h, b"apin_meter_set_budget\0").unwrap();
+            let f_get_counts: unsafe extern "C" fn(*mut ApinMeterCounts) =
+                load_sym(h, b"apin_meter_get_counts\0").unwrap();
+            let f_get_total_evals: unsafe extern "C" fn() -> u64 =
+                load_sym(h, b"apin_meter_get_total_evals\0").unwrap();
+            let f_get_hess_equiv: unsafe extern "C" fn() -> u64 =
+                load_sym(h, b"apin_meter_get_hessian_grad_equiv\0").unwrap();
+            let f_get_grad_equiv: unsafe extern "C" fn() -> u64 =
+                load_sym(h, b"apin_meter_get_grad_equiv_evals\0").unwrap();
+            let f_construct: BsModelConstructFn = load_sym(h, b"bs_model_construct\0").unwrap();
+            let f_destruct: BsModelDestructFn = load_sym(h, b"bs_model_destruct\0").unwrap();
+            let f_free_err: BsFreeErrorMsgFn = load_sym(h, b"bs_free_error_msg\0").unwrap();
+            let f_ld: BsLogDensityFn = load_sym(h, b"bs_log_density\0").unwrap();
+            let f_hess_r: BsLogDensityHessianRFn =
+                load_sym(h, b"bs_log_density_hessian_R\0").unwrap();
+            let f_hvp_r: BsLogDensityHvpRFn =
+                load_sym(h, b"bs_log_density_hessian_vector_product_R\0").unwrap();
+            let f_last_propto: unsafe extern "C" fn() -> c_int =
+                load_sym(h_mock, b"mock_last_propto\0").unwrap();
+            let f_last_jacobian: unsafe extern "C" fn() -> c_int =
+                load_sym(h_mock, b"mock_last_jacobian\0").unwrap();
+
+            assert_eq!(f_cfg(mock_c.as_ptr(), 0), 0);
+            f_reset();
+
+            let mut err: *mut c_char = ptr::null_mut();
+            let m = f_construct(ptr::null(), 11, &mut err);
+            assert!(!m.is_null());
+            assert!(err.is_null());
+            let m_ptr: *const c_void = m;
+
+            let theta = [1.5, -2.5];
+            let v = [3.0, -4.0];
+            let expected_lp = -0.5 * (1.5 * 1.5 + 2.5 * 2.5);
+            let mut lp = 0.0;
+            let mut grad = [0.0; 2];
+            let mut hess = [0.0; 4];
+            let mut hvp = [0.0; 2];
+            let mut rc: c_int = -99;
+            let mut err_ptr: *mut c_void = ptr::null_mut();
+
+            // 1. Hessian_R with budget=3 must be rejected (cost on d=2 is 2*2=4).
+            f_set_budget(3);
+            let propto_false: c_int = 0;
+            let jac_true: c_int = 1;
+            f_hess_r(
+                &m_ptr,
+                &propto_false,
+                &jac_true,
+                theta.as_ptr(),
+                &mut lp,
+                grad.as_mut_ptr(),
+                hess.as_mut_ptr(),
+                &mut rc,
+                &mut err,
+                &mut err_ptr,
+            );
+            assert_eq!(rc, 1);
+            assert!(!err.is_null());
+            assert_eq!(err_ptr, err as *mut c_void);
+            f_free_err(err);
+            err = ptr::null_mut();
+            assert_eq!(f_get_total_evals(), 0);
+            assert_eq!(f_get_hess_equiv(), 0);
+
+            // 2. Budget=7 allows Hessian_R (cost 4) + HVP_R (cost 2) = 6, leaving 1 slot.
+            f_set_budget(7);
+            f_hess_r(
+                &m_ptr,
+                &propto_false,
+                &jac_true,
+                theta.as_ptr(),
+                &mut lp,
+                grad.as_mut_ptr(),
+                hess.as_mut_ptr(),
+                &mut rc,
+                &mut err,
+                &mut err_ptr,
+            );
+            assert_eq!(rc, 0);
+            assert!(err.is_null() && err_ptr.is_null());
+            assert_eq!(f_last_propto(), 0);
+            assert_eq!(f_last_jacobian(), 1);
+            assert!((lp - expected_lp).abs() < 1e-12);
+            assert_eq!(grad, [-1.5, 2.5]);
+            assert_eq!(hess, [-1.0, 0.0, 0.0, -1.0]);
+
+            let propto_true: c_int = 2;
+            let jac_false: c_int = 0;
+            f_hvp_r(
+                &m_ptr,
+                &propto_true,
+                &jac_false,
+                theta.as_ptr(),
+                v.as_ptr(),
+                &mut lp,
+                hvp.as_mut_ptr(),
+                &mut rc,
+                &mut err,
+                &mut err_ptr,
+            );
+            assert_eq!(rc, 0);
+            assert!(err.is_null() && err_ptr.is_null());
+            assert_eq!(f_last_propto(), 1);
+            assert_eq!(f_last_jacobian(), 0);
+            assert!((lp - expected_lp).abs() < 1e-12);
+            assert_eq!(hvp, [-3.0, 4.0]);
+
+            // 3. Second HVP_R (cost 2) cannot fit in remaining 1 slot; must reject without charging.
+            f_hvp_r(
+                &m_ptr,
+                &propto_true,
+                &jac_false,
+                theta.as_ptr(),
+                v.as_ptr(),
+                &mut lp,
+                hvp.as_mut_ptr(),
+                &mut rc,
+                &mut err,
+                &mut err_ptr,
+            );
+            assert_eq!(rc, 1);
+            assert!(!err.is_null());
+            assert_eq!(err_ptr, err as *mut c_void);
+            f_free_err(err);
+            err = ptr::null_mut();
+
+            // 4. Scalar log_density (cost 1) still fits in the remaining 1 slot.
+            assert_eq!(f_ld(m, true, true, theta.as_ptr(), &mut lp, &mut err), 0);
+            assert!(err.is_null());
+
+            // 5. Non-finite HVP output increments nan_inf_rejects.
+            f_set_budget(0);
+            let nan_v = [f64::NAN, 1.0];
+            f_hvp_r(
+                &m_ptr,
+                &propto_true,
+                &jac_false,
+                theta.as_ptr(),
+                nan_v.as_ptr(),
+                &mut lp,
+                hvp.as_mut_ptr(),
+                &mut rc,
+                &mut err,
+                &mut err_ptr,
+            );
+            assert_eq!(rc, 0);
+            assert!(hvp[0].is_nan());
+
+            // 6. Null-arg guard on _R shim returns error and sets err_ptr without UB.
+            f_hess_r(
+                ptr::null(),
+                &propto_false,
+                &jac_true,
+                theta.as_ptr(),
+                &mut lp,
+                grad.as_mut_ptr(),
+                hess.as_mut_ptr(),
+                &mut rc,
+                &mut err,
+                &mut err_ptr,
+            );
+            assert_eq!(rc, 1);
+            assert!(!err.is_null());
+            assert_eq!(err_ptr, err as *mut c_void);
+            f_free_err(err);
+
+            let mut counts = ApinMeterCounts::default();
+            f_get_counts(&mut counts);
+            assert_eq!(counts.log_density, 1);
+            assert_eq!(counts.log_density_hessian, 1);
+            assert_eq!(counts.log_density_hvp, 2);
+            assert_eq!(counts.nan_inf_rejects, 1);
+            assert_eq!(counts.budget_rejects, 2);
+            assert_eq!(f_get_hess_equiv(), 4);
+            assert_eq!(f_get_grad_equiv(), 4 + 2 * 2);
+            assert_eq!(f_get_total_evals(), 1 + 4 + 2 * 2);
+
+            f_reset();
+            assert_eq!(f_get_hess_equiv(), 0);
+            assert_eq!(f_get_grad_equiv(), 0);
+            assert_eq!(f_get_total_evals(), 0);
+
+            f_destruct(m);
+            libc::dlclose(h_mock);
             libc::dlclose(h);
         }
     }

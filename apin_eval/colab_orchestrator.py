@@ -830,10 +830,14 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             run_id=cell_seed,
             cpu_cores_pinned=threads,
         )
+        from .baselines._meter import total_metered_evals
+
         sub = r.submission
         grad_evals = int(r.oracle_counts.get("log_density_gradient", 0))
         density_evals = int(r.oracle_counts.get("log_density", 0))
-        evals = grad_evals + density_evals
+        hvp_evals = int(r.oracle_counts.get("log_density_hvp", 0))
+        hessian_evals = int(r.oracle_counts.get("log_density_hessian", 0))
+        evals = total_metered_evals(r.oracle_counts)
         out_peer: dict[str, Any] = {
             "status": sub.status,
             "draws": r.draws_chains,
@@ -846,6 +850,10 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "evals_source": "meter",
             "error": sub.error,
         }
+        if hvp_evals > 0:
+            out_peer["hvp_evals"] = hvp_evals
+        if hessian_evals > 0:
+            out_peer["hessian_evals"] = hessian_evals
         if r.draws_chains is not None and np.asarray(r.draws_chains).ndim == 3:
             out_peer["n_chains"] = int(np.asarray(r.draws_chains).shape[0])
             if case_id in PDB_CASE_IDS:
