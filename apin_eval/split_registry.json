@@ -579,6 +579,69 @@
    "reference_grade": "C",
    "grade_note": "simplex donors and AR errors, reference pending",
    "bench": "held-out"
+  },
+  {
+   "target_id": "friends_horseshoe_sparse",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_horseshoe_sparse",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_pk_ode_hier",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_pk_ode_hier",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_meas_error_missing",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_meas_error_missing",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_dyadic_network",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_dyadic_network",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Cholesky Stan model",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_weibull_survival",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_weibull_survival",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_mrp_crossed_logistic",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_mrp_crossed_logistic",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
+   "bench": "public"
+  },
+  {
+   "target_id": "friends_hmm_regime",
+   "source": "apin_eval/friends_v06.py",
+   "family_key": "friends_hmm_regime",
+   "split": "applied_v06",
+   "reference_grade": "B",
+   "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
+   "bench": "public"
   }
  ]
 }

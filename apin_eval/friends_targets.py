@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1054,6 +1054,7 @@ class Bnn2LayerMoons:
     dim: int = 28
     HIDDEN: int = 6
     D_IN: int = 2
+    PRED_N: int = 40
     is_bnn: bool = True
 
     def __init__(self) -> None:
@@ -1164,14 +1165,30 @@ class Bnn2LayerMoons:
         logits = np.einsum("mnh,mh->mn", act, W2) + b2[:, None]
         return logits.reshape(*lead, len(pts))
 
+    def forward_functional(self, u_draws: np.ndarray) -> np.ndarray:
+        """`(..., 40)` held-out test logits on first 40 test points, invariant to `B_6`."""
+        return self.forward_logits_batch(u_draws, self.x_test[: self.PRED_N])
+
     def forward_predictive(self, u_draws: np.ndarray) -> np.ndarray:
         """`(..., 40)` held-out test probabilities `sigmoid(logit(x_test))`, invariant to `B_6`."""
-        return _sigmoid(self.forward_logits_batch(u_draws, self.x_test))
+        return _sigmoid(self.forward_functional(u_draws))
 
-    def predictive_summary(self, u_draws: np.ndarray) -> dict[str, float]:
+    def null_predictive_baselines(self) -> dict[str, float]:
+        """Held-out uniform NLL/Brier (`log(2)`, `0.25`) and majority-class hard-guess null ECE."""
+        y = self.y_test
+        maj = 1.0 if float(np.mean(self.y_train)) >= 0.5 else 0.0
+        null_ece = expected_calibration_error(np.ones(len(y), dtype=np.float64), (y > 0.5) == (maj > 0.5))
+        return {
+            "null_mean_nll": math.log(2.0),
+            "null_brier": float(np.mean((y - 0.5) ** 2)),
+            "null_ece": null_ece,
+        }
+
+    def predictive_summary(self, u_draws: np.ndarray, *, wall_seconds: float | None = None) -> dict[str, float]:
         arr = np.asarray(u_draws, dtype=np.float64).reshape(-1, self.dim)
         if len(arr) == 0:
-            return {"elpd": -math.inf, "mean_nll": math.inf, "brier": 1.0, "accuracy": 0.0, "accuracy_pct": 0.0, "ece": 1.0}
+            empty = {"elpd": -math.inf, "mean_nll": math.inf, "brier": 1.0, "accuracy": 0.0, "accuracy_pct": 0.0, "ece": 1.0}
+            return _attach_predictive_efficiency(empty, self.null_predictive_baselines(), wall_seconds)
         logits = self.forward_logits_batch(arr, self.x_test)  # (M, 40)
         probs = _sigmoid(logits)
         y = self.y_test  # (40,)
@@ -1187,7 +1204,7 @@ class Bnn2LayerMoons:
         acc = float(np.mean(correct))
         conf = np.where(pred_1, p_mean, 1.0 - p_mean)
         ece = expected_calibration_error(conf, correct)
-        return {
+        out = {
             "elpd": elpd,
             "mean_nll": float(-elpd / len(y)),
             "brier": brier,
@@ -1195,6 +1212,7 @@ class Bnn2LayerMoons:
             "accuracy_pct": 100.0 * acc,
             "ece": ece,
         }
+        return _attach_predictive_efficiency(out, self.null_predictive_baselines(), wall_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -1302,14 +1320,30 @@ class BreastCancerBnn:
         logits = np.einsum("mnh,mh->mn", act, W2) + b2[:, None]
         return logits.reshape(*lead, len(pts))
 
+    def forward_functional(self, u_draws: np.ndarray) -> np.ndarray:
+        """`(..., 40)` held-out test logits on first 40 test points, invariant to `B_8`."""
+        return self.forward_logits_batch(u_draws, self.x_test[: self.PRED_N])
+
     def forward_predictive(self, u_draws: np.ndarray) -> np.ndarray:
         """`(..., 40)` held-out test probabilities on first 40 test points, invariant to `B_8`."""
-        return _sigmoid(self.forward_logits_batch(u_draws, self.x_test[: self.PRED_N]))
+        return _sigmoid(self.forward_functional(u_draws))
 
-    def predictive_summary(self, u_draws: np.ndarray) -> dict[str, float]:
+    def null_predictive_baselines(self) -> dict[str, float]:
+        """Held-out uniform NLL/Brier (`log(2)`, `0.25`) and majority-class hard-guess null ECE."""
+        y = self.y_test
+        maj = 1.0 if float(np.mean(self.y_train)) >= 0.5 else 0.0
+        null_ece = expected_calibration_error(np.ones(len(y), dtype=np.float64), (y > 0.5) == (maj > 0.5))
+        return {
+            "null_mean_nll": math.log(2.0),
+            "null_brier": float(np.mean((y - 0.5) ** 2)),
+            "null_ece": null_ece,
+        }
+
+    def predictive_summary(self, u_draws: np.ndarray, *, wall_seconds: float | None = None) -> dict[str, float]:
         arr = np.asarray(u_draws, dtype=np.float64).reshape(-1, self.dim)
         if len(arr) == 0:
-            return {"elpd": -math.inf, "mean_nll": math.inf, "brier": 1.0, "accuracy": 0.0, "accuracy_pct": 0.0, "ece": 1.0}
+            empty = {"elpd": -math.inf, "mean_nll": math.inf, "brier": 1.0, "accuracy": 0.0, "accuracy_pct": 0.0, "ece": 1.0}
+            return _attach_predictive_efficiency(empty, self.null_predictive_baselines(), wall_seconds)
         logits = self.forward_logits_batch(arr, self.x_test)  # (M, 114)
         probs = _sigmoid(logits)
         y = self.y_test
@@ -1325,7 +1359,7 @@ class BreastCancerBnn:
         acc = float(np.mean(correct))
         conf = np.where(pred_1, p_mean, 1.0 - p_mean)
         ece = expected_calibration_error(conf, correct)
-        return {
+        out = {
             "elpd": elpd,
             "mean_nll": float(-elpd / len(y)),
             "brier": brier,
@@ -1333,6 +1367,7 @@ class BreastCancerBnn:
             "accuracy_pct": 100.0 * acc,
             "ece": ece,
         }
+        return _attach_predictive_efficiency(out, self.null_predictive_baselines(), wall_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -1447,19 +1482,36 @@ class DigitsBnn:
         logits = np.einsum("mnh,mch->mnc", act, W2) + b2[:, None, :]  # (M, N_pts, C)
         return logits.reshape(*lead, len(pts), self.N_CLASSES)
 
-    def forward_predictive(self, u_draws: np.ndarray) -> np.ndarray:
-        """`(..., 40)` true-class predictive probabilities `p(y_test[i] | x_test[i], u)` on first 40 test points."""
+    def forward_functional(self, u_draws: np.ndarray) -> np.ndarray:
+        """`(..., 40)` true-class log predictive probabilities `log p(y_test[i] | x_test[i], u)`, invariant to `B_8`."""
         logits = self.forward_logits_batch(u_draws, self.x_test[: self.PRED_N])  # (..., 40, 10)
         lse = logsumexp(logits, axis=-1)  # (..., 40)
         y40 = self.y_test[: self.PRED_N]
         idx = np.arange(self.PRED_N)
         true_logits = logits[..., idx, y40]
-        return np.exp(true_logits - lse)
+        return true_logits - lse
 
-    def predictive_summary(self, u_draws: np.ndarray) -> dict[str, float]:
+    def forward_predictive(self, u_draws: np.ndarray) -> np.ndarray:
+        """`(..., 40)` true-class predictive probabilities `p(y_test[i] | x_test[i], u)` on first 40 test points."""
+        return np.exp(self.forward_functional(u_draws))
+
+    def null_predictive_baselines(self) -> dict[str, float]:
+        """Held-out uniform NLL/Brier (`log(10)`, `0.9`) and majority-class hard-guess null ECE."""
+        y = self.y_test
+        counts = np.bincount(self.y_train, minlength=self.N_CLASSES)
+        maj = int(np.argmax(counts))
+        null_ece = expected_calibration_error(np.ones(len(y), dtype=np.float64), y == maj)
+        return {
+            "null_mean_nll": math.log(float(self.N_CLASSES)),
+            "null_brier": float(1.0 - 1.0 / float(self.N_CLASSES)),
+            "null_ece": null_ece,
+        }
+
+    def predictive_summary(self, u_draws: np.ndarray, *, wall_seconds: float | None = None) -> dict[str, float]:
         arr = np.asarray(u_draws, dtype=np.float64).reshape(-1, self.dim)
         if len(arr) == 0:
-            return {"elpd": -math.inf, "mean_nll": math.inf, "brier": 1.0, "accuracy": 0.0, "accuracy_pct": 0.0, "ece": 1.0}
+            empty = {"elpd": -math.inf, "mean_nll": math.inf, "brier": 1.0, "accuracy": 0.0, "accuracy_pct": 0.0, "ece": 1.0}
+            return _attach_predictive_efficiency(empty, self.null_predictive_baselines(), wall_seconds)
         logits = self.forward_logits_batch(arr, self.x_test)  # (M, 300, 10)
         lse = logsumexp(logits, axis=-1)  # (M, 300)
         y = self.y_test  # (300,)
@@ -1479,7 +1531,7 @@ class DigitsBnn:
         correct = best_c == y
         acc = float(np.mean(correct))
         ece = expected_calibration_error(best_p, correct)
-        return {
+        out = {
             "elpd": elpd,
             "mean_nll": float(-elpd / len(y)),
             "brier": brier,
@@ -1487,6 +1539,7 @@ class DigitsBnn:
             "accuracy_pct": 100.0 * acc,
             "ece": ece,
         }
+        return _attach_predictive_efficiency(out, self.null_predictive_baselines(), wall_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -1508,6 +1561,10 @@ _TARGET_CACHE: dict[str, Any] = {}
 def get_friends_target(case_id: str) -> Any:
     """Return the cached canonical Friends target instance for `case_id`."""
     if case_id not in _TARGET_CLASSES:
+        from .friends_v06 import get_friends_v06_target, is_friends_v06_case
+
+        if is_friends_v06_case(case_id):
+            return get_friends_v06_target(case_id)
         raise ValueError(f"unknown Friends case {case_id!r}; expected one of {FRIENDS_CASE_IDS}")
     if case_id not in _TARGET_CACHE:
         _TARGET_CACHE[case_id] = _TARGET_CLASSES[case_id]()
@@ -1520,6 +1577,98 @@ def is_friends_case(case_id: str) -> bool:
 
 def is_friends_bnn(case_id: str) -> bool:
     return case_id in FRIENDS_BNN_CASE_IDS
+
+
+def _attach_predictive_efficiency(
+    summary: dict[str, float],
+    baselines: dict[str, float],
+    wall_seconds: float | None,
+) -> dict[str, float]:
+    """Attach per-second NLL/ECE gain and time-weighted cost metrics when `wall_seconds > 0`."""
+    if wall_seconds is None:
+        return summary
+    ws = float(wall_seconds)
+    if not (math.isfinite(ws) and ws > 0.0):
+        return summary
+    summary["nll_gain_per_s"] = float((baselines["null_mean_nll"] - summary["mean_nll"]) / ws)
+    summary["ece_gain_per_s"] = float((baselines["null_ece"] - summary["ece"]) / ws)
+    summary["nll_x_wall_s"] = float(summary["mean_nll"] * ws)
+    summary["ece_x_wall_s"] = float(summary["ece"] * ws)
+    return summary
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _collapse_diag_clean(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        present = [bool(x) for x in val if x is not None]
+        return all(present) if present else None
+    return None
+
+
+def functional_bnn_score_summary(cell: Mapping[str, Any], *, case_id: str) -> dict[str, Any]:
+    """Extract Option-C functional BNN metrics from a collected cell or single scored row."""
+    if not is_friends_bnn(case_id):
+        raise ValueError(f"expected a Friends BNN case_id, got {case_id!r}")
+    bias = cell.get("bias_ess")
+    func_bess = _finite_float(bias.get("bias_ess")) if isinstance(bias, Mapping) else _finite_float(cell.get("functional_bias_ess"))
+    wall_s = _finite_float(cell.get("median_wall_s"))
+    if wall_s is None:
+        wall_s = _finite_float(cell.get("wall_s"))
+    if wall_s is None:
+        wall_s = _finite_float(cell.get("wall_seconds"))
+    func_bess_per_s = float(func_bess / wall_s) if (func_bess is not None and wall_s is not None and wall_s > 0.0) else None
+
+    func_rhat = _finite_float(cell.get("median_functional_max_rhat"))
+    if func_rhat is None:
+        func_rhat = _finite_float(cell.get("functional_max_rhat"))
+    weight_rhat = _finite_float(cell.get("median_weight_max_rhat"))
+    if weight_rhat is None:
+        weight_rhat = _finite_float(cell.get("weight_max_rhat"))
+
+    func_clean = _collapse_diag_clean(cell.get("seed_functional_diag_clean"))
+    if func_clean is None:
+        func_clean = _collapse_diag_clean(cell.get("functional_diag_clean"))
+    weight_clean = _collapse_diag_clean(cell.get("seed_weight_diag_clean"))
+    if weight_clean is None:
+        weight_clean = _collapse_diag_clean(cell.get("weight_diag_clean"))
+
+    ps: Mapping[str, Any] = {}
+    if isinstance(cell.get("predictive_summary"), Mapping):
+        ps = cell["predictive_summary"]
+    elif isinstance(cell.get("diagnostics"), Mapping) and isinstance(cell["diagnostics"].get("predictive_summary"), Mapping):
+        ps = cell["diagnostics"]["predictive_summary"]
+
+    mean_nll = _finite_float(ps.get("mean_nll"))
+    ece = _finite_float(ps.get("ece"))
+    nll_gain_per_s = _finite_float(ps.get("nll_gain_per_s"))
+    ece_gain_per_s = _finite_float(ps.get("ece_gain_per_s"))
+    if (nll_gain_per_s is None or ece_gain_per_s is None) and wall_s is not None and wall_s > 0.0:
+        base = get_friends_target(case_id).null_predictive_baselines()
+        if nll_gain_per_s is None and mean_nll is not None:
+            nll_gain_per_s = float((base["null_mean_nll"] - mean_nll) / wall_s)
+        if ece_gain_per_s is None and ece is not None:
+            ece_gain_per_s = float((base["null_ece"] - ece) / wall_s)
+
+    return {
+        "functional_bias_ess": func_bess,
+        "functional_bias_ess_per_s": func_bess_per_s,
+        "functional_max_rhat": func_rhat,
+        "functional_diag_clean": func_clean,
+        "weight_max_rhat": weight_rhat,
+        "weight_diag_clean": weight_clean,
+        "mean_nll": mean_nll,
+        "ece": ece,
+        "nll_gain_per_s": nll_gain_per_s,
+        "ece_gain_per_s": ece_gain_per_s,
+        "wall_s": wall_s,
+    }
 
 
 def friends_ref_space_draws(case_id: str, u_draws: np.ndarray, target: Any | None = None) -> np.ndarray:
@@ -1851,6 +2000,7 @@ __all__ = [
     "dataset_fingerprint",
     "expected_calibration_error",
     "friends_ref_space_draws",
+    "functional_bnn_score_summary",
     "get_friends_target",
     "is_friends_bnn",
     "is_friends_case",
