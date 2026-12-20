@@ -88,6 +88,28 @@ repositories:
     role: Canonical Stan posterior models, datasets, and reference posterior draws
 
   # --- Tier 2: External Reference Packages & On-Demand Codex Cache (.codex_cache/, NOT in .gitmodules) ---
+  - id: numenomics
+    tier: 2
+    source_kind: external_reference
+    url: https://github.com/Numenomics/numenomics
+    license: Apache-2.0
+    reuse_policy: direct_port_with_attribution
+    checkout: .codex_cache/numenomics
+    commit: null
+    axes: [1, 2, 3, 4, 5, 6, 7]
+    role: Pure-Rust Cascade v0.5.x (M1a CGTT, M1b rotation-equivariant subspace discovery, M2 frozen DPLR split-harmonic ROW-MHMC, M3 MultiChartResidualBridge + RadialF2 + DEO) and numenomics-algo (MAMS, Jet-Sheaf, Stein-SOS, Coalescence HMC, StateGraph)
+
+  - id: harlequin
+    tier: 2
+    source_kind: external_reference
+    url: https://github.com/Numenomics/harlequin
+    license: Apache-2.0
+    reuse_policy: direct_port_with_attribution
+    checkout: .codex_cache/harlequin
+    commit: null
+    axes: [1, 2, 3, 4, 5, 6, 7]
+    role: 161+ Bayesian/MCMC/transport/SBI method prototypes indexed in ONTOLOGY.md and projects/ for bold architectural sampler ideas
+
   - id: nuts-rs
     tier: 2
     source_kind: external_reference
