@@ -111,8 +111,11 @@ Two-Role Split (prevents graveyard handoff poisoning):
   - Role-A (coding legs): amnesic, code-only via apin pull --diverse --clean;
     never read the graveyard ledger during implementation.
   - Role-B (out-of-session structural reviewer): queries
-    GET /api/check-frontier?include_ledger=1 on stalls and writes concrete
-    structural rewrite briefs that ban constant tuning.
+    GET /api/check-frontier?include_ledger=1 on stalls, mines
+    Numenomics/harlequin (ONTOLOGY.md + projects/), Numenomics/numenomics
+    (Cascade M1a/M1b/M2/M3 & numenomics-algo), and codex/INDEX.yaml for bold
+    architectural mechanisms, and writes concrete rewrite briefs banning
+    constant tuning.
 
 Run apin bench synchronously and promote wins only via paired fresh-salt checks
 before submitting verified --reps 10 improvements (or +0.03 niche records):

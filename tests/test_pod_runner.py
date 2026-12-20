@@ -345,3 +345,7 @@ def test_record_and_promote_and_cli_smoke(tmp_path: Path, capsys: pytest.Capture
     assert cli.main(["pod", "review-packet", "--dir", str(cli_arch), "--pod", "sota_mutator", "--json"]) == 0
     rp_out = json.loads(capsys.readouterr().out)
     assert rp_out["pod_id"] == "sota_mutator" and "codex_cards" in rp_out
+    repo_ids = {r["id"] for r in rp_out["reference_repos"]}
+    assert {"numenomics", "harlequin"}.issubset(repo_ids)
+    assert "Numenomics/harlequin" in rp_out["prompt"]
+    assert "Numenomics/numenomics" in rp_out["prompt"]

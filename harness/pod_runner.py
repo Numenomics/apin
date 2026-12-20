@@ -618,6 +618,13 @@ def build_role_b_review_packet(
         f"Pod: {pod.pod_id} | Board: {pod.target_board} | Language: {pod.language}\n"
         f"Best open_score: {pod.best_open_score} | best_attempt_idx: {pod.best_attempt_idx} | "
         f"stall_streak: {pod.stall_streak} / threshold={threshold} | stalled_refreshes: {pod.stalled_refreshes}\n\n"
+        "IDEA & ARCHITECTURE SOURCES TO MINE:\n"
+        "- Numenomics/numenomics (https://github.com/Numenomics/numenomics): Cascade M1a/M1b/M2/M3 "
+        "(rotation-equivariant subspace discovery, CGTT, frozen DPLR split-harmonic ROW-MHMC, "
+        "MultiChartResidualBridge + RadialF2 + DEO) and crates/numenomics-algo.\n"
+        "- Numenomics/harlequin (https://github.com/Numenomics/harlequin): ONTOLOGY.md and projects/ "
+        "(161+ method prototypes across geometry, tempering, transport, and preconditioning).\n"
+        "- Local codex/INDEX.yaml and codex/cards/*.md excerpts included below.\n\n"
         "STRICT OUTPUT CONTRACT:\n"
         "- Output EXACTLY 3 ranked concrete structural rewrites (4-6 sentences each).\n"
         "- Hyperparameter, constant, and schedule tuning are STRICTLY FORBIDDEN.\n"
@@ -625,6 +632,18 @@ def build_role_b_review_packet(
         "- Omit failure prose, stall commentary, and history from the emitted worker briefs so Role-A receives only "
         "positive concrete architectural instructions.\n"
     )
+    reference_repos = [
+        {
+            "id": "numenomics",
+            "url": "https://github.com/Numenomics/numenomics",
+            "focus": "Cascade M1a/M1b/M2/M3 (crates/numenomics-vnext/src/cascade/) and crates/numenomics-algo/",
+        },
+        {
+            "id": "harlequin",
+            "url": "https://github.com/Numenomics/harlequin",
+            "focus": "ONTOLOGY.md and projects/ (161+ sampler and transport prototypes)",
+        },
+    ]
     return {
         "pod_id": pod.pod_id,
         "target_board": pod.target_board,
@@ -640,6 +659,7 @@ def build_role_b_review_packet(
         "journal_history": journal_tail,
         "per_case_errors": per_case_errors,
         "codex_cards": cards,
+        "reference_repos": reference_repos,
         "prompt": prompt,
     }
 
