@@ -208,6 +208,10 @@ def dim_of(case_id: str) -> int | None:
 
 
 def canonical_method(raw: str) -> str:
+    if raw.startswith("numenomics_whitebox:"):
+        return "numenomics_whitebox"
+    if raw.startswith("numenomics_blackbox:"):
+        return "numenomics_blackbox"
     if raw.startswith("numenomics:"):
         return "numenomics"
     method = METHOD_ALIASES.get(raw, raw)
@@ -443,6 +447,25 @@ def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
         out["paired_risk"] = agg.get("paired_risk_vs_numenomics", agg.get("paired_risk"))
     if agg.get("evals_source"):
         out["evals_source"] = str(agg["evals_source"])
+    if agg.get("access_contract"):
+        out["access_contract"] = str(agg["access_contract"])
+    for key in ("median_worker_reported_evals", "median_meter_evals_diff"):
+        if key in agg and agg[key] is not None:
+            out[key] = agg[key]
+    diag = agg.get("diagnostics")
+    if isinstance(diag, dict):
+        for key in (
+            "cascade_version",
+            "output_contract",
+            "access_contract",
+            "whitebox_active",
+            "whitebox_lift_level",
+            "whitebox_affine_peeled",
+            "whitebox_funnel_edges",
+            "whitebox_schur_eliminated",
+        ):
+            if key in diag and diag[key] is not None:
+                out.setdefault(key, diag[key])
     if grad_evals is not None:
         out["median_grad_evals"] = grad_evals
     if density_evals is not None:

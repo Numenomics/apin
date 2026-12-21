@@ -633,8 +633,35 @@ class CellBudget:
         return hardware_profile(self.threads)
 
 
+_NUMENOMICS_PREFIXES: tuple[str, ...] = (
+    "numenomics:",
+    "numenomics_whitebox:",
+    "numenomics_blackbox:",
+    "bridgestan:",
+)
+_NUMENOMICS_EXACT: frozenset[str] = frozenset({
+    "numenomics",
+    "numenomics_whitebox",
+    "numenomics_blackbox",
+})
+
+
+def _is_numenomics_method(m: str) -> bool:
+    return m in _NUMENOMICS_EXACT or m.startswith(_NUMENOMICS_PREFIXES)
+
+
+def _numenomics_mode(m: str) -> bool | None:
+    """Return True for explicit whitebox, False for explicit blackbox, None for env default."""
+    base = m.split(":", 1)[0]
+    if base == "numenomics_whitebox":
+        return True
+    if base == "numenomics_blackbox":
+        return False
+    return None
+
+
 def is_peer_method(m: str) -> bool:
-    return m in PEER_METHODS or m in ("cmdstan_pathfinder", "numenomics") or m.startswith(("numenomics:", "bridgestan:"))
+    return m in PEER_METHODS or m == "cmdstan_pathfinder" or _is_numenomics_method(m)
 
 
 class pinned_to:
@@ -1100,7 +1127,7 @@ def _resolve_worker_binary(spec: str | Path | None) -> Path | None:
     raw = str(spec).strip()
     if not raw:
         return None
-    if raw.startswith(("numenomics:", "bridgestan:")):
+    if raw.startswith(_NUMENOMICS_PREFIXES):
         raw = raw.split(":", 1)[1].strip()
     if not raw:
         return None
@@ -1112,7 +1139,7 @@ def _resolve_worker_binary(spec: str | Path | None) -> Path | None:
 
 
 def _git_head_sha(repo_dir: Path) -> str | None:
-    """Return HEAD commit SHA for a git repository directory, or None."""
+    """Return HEAD commit SHA (suffixed `-dirty` if working tree has changes), or None."""
     if not repo_dir.is_dir():
         return None
     try:
@@ -1126,9 +1153,21 @@ def _git_head_sha(repo_dir: Path) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     sha = res.stdout.strip()
-    if res.returncode == 0 and len(sha) >= 7:
-        return sha
-    return None
+    if res.returncode != 0 or len(sha) < 7:
+        return None
+    try:
+        st = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if st.returncode == 0 and st.stdout.strip():
+            sha = f"{sha}-dirty"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return sha
 
 
 def _resolve_numenomics_git_sha(worker_path: Path | None = None) -> str | None:
@@ -1191,7 +1230,7 @@ def _extract_worker_provenance(
             worker_sha = str(r["worker_sha256"])
     worker_path: Path | None = None
     for m in methods:
-        if m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")):
+        if _is_numenomics_method(m):
             spec = m if ":" in m else ((budget or {}).get("numenomics_worker") or "numenomics-worker")
             worker_path = _resolve_worker_binary(spec)
             if worker_path is not None:
@@ -1200,7 +1239,7 @@ def _extract_worker_provenance(
         worker_sha = _file_sha256(worker_path)
     if git_sha is None and (
         worker_path is not None
-        or any(m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")) for m in methods)
+        or any(_is_numenomics_method(m) for m in methods)
     ):
         git_sha = _resolve_numenomics_git_sha(worker_path)
     return git_sha, worker_sha
@@ -1210,7 +1249,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
     pdb = get_posteriordb_target(cell.case_id) if cell.case_id in PDB_CASE_IDS else None
     if pdb and m in ("numpyro", "blackjax_nuts", "blackjax_smc"):
         return {"status": "unavailable", "error": "No JAX density for posteriordb Stan models"}
-    if m == "numenomics" or m.startswith(("numenomics:", "bridgestan:")):
+    if _is_numenomics_method(m):
         from .baselines.numenomics_adapter import run_numenomics_metered_stan
 
         worker = m.split(":", 1)[1] if ":" in m else (cb.numenomics_worker or "numenomics-worker")
@@ -1230,6 +1269,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             threads=cb.threads,
             worker_cpu=cb.cpus[0] if cb.cpus else None,
             config_file=cb.numenomics_config,
+            whitebox=_numenomics_mode(m),
         )
         out["compile_seconds"] = compile_s
         out["worker_sha256"] = _file_sha256(worker_path)
@@ -1337,6 +1377,12 @@ def score_cell(
         row["compile_seconds"] = round(float(raw["compile_seconds"]), 3)
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
+    if raw.get("access_contract"):
+        row["access_contract"] = str(raw["access_contract"])
+    if raw.get("worker_reported_evals") is not None:
+        row["worker_reported_evals"] = int(raw["worker_reported_evals"])
+    if raw.get("meter_evals_diff") is not None:
+        row["meter_evals_diff"] = int(raw["meter_evals_diff"])
     if raw.get("grad_evals") is not None:
         row["grad_evals"] = int(raw["grad_evals"])
     if raw.get("density_evals") is not None:
@@ -1605,7 +1651,7 @@ def _score_blocks(plan, refs, groups, per_case):
             by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
             avail = (r for r in groups[cid, m] if r["status"] != "unavailable")
             cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail)]
-        hero = next((m for m in runs if m.split(":")[0] == "numenomics"), None)
+        hero = next((m for m in runs if _is_numenomics_method(m)), None)
         if hero:
             qi, q = runs[hero]
             for m, (pi, p) in runs.items():
@@ -1753,6 +1799,20 @@ def collect(
         routing = routing_summary(avail)
         if routing:
             per_cell[cid][m]["routing"] = routing
+        diag_summary = diagnostics_summary(avail)
+        if diag_summary:
+            per_cell[cid][m]["diagnostics"] = diag_summary
+            if diag_summary.get("access_contract"):
+                per_cell[cid][m]["access_contract"] = diag_summary["access_contract"]
+        ac_vals = sorted({str(r["access_contract"]) for r in avail if r.get("access_contract")})
+        if ac_vals and "access_contract" not in per_cell[cid][m]:
+            per_cell[cid][m]["access_contract"] = ac_vals[0] if len(ac_vals) == 1 else "+".join(ac_vals)
+        wr_vals = [int(r["worker_reported_evals"]) for r in avail if r.get("worker_reported_evals") is not None]
+        if wr_vals:
+            per_cell[cid][m]["median_worker_reported_evals"] = float(np.median(wr_vals))
+        md_vals = [int(r["meter_evals_diff"]) for r in avail if r.get("meter_evals_diff") is not None]
+        if md_vals:
+            per_cell[cid][m]["median_meter_evals_diff"] = float(np.median(md_vals))
         preds = [
             r["diagnostics"]["predictive_summary"] for r in avail
             if r["status"] == "ok" and isinstance((r.get("diagnostics") or {}).get("predictive_summary"), Mapping)
@@ -1829,6 +1889,47 @@ def collect(
     if strict:
         assert_no_runtime_failures(result)
     return result
+
+
+def diagnostics_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Compact auditable per-cell/per-case summary of Cascade v0.6 white-box & meter fields."""
+    diags = [r["diagnostics"] for r in rows if isinstance(r.get("diagnostics"), Mapping)]
+    if not diags and not any(r.get("access_contract") or r.get("meter_evals_diff") is not None for r in rows):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("cascade_version", "output_contract", "access_contract", "evals_source"):
+        vals = sorted({str(d[key]) for d in diags if d.get(key) is not None})
+        if not vals and key in ("access_contract", "evals_source"):
+            vals = sorted({str(r[key]) for r in rows if r.get(key) is not None})
+        if vals:
+            out[key] = vals[0] if len(vals) == 1 else "+".join(vals)
+    wb_vals = [d["whitebox_active"] for d in diags if isinstance(d.get("whitebox_active"), bool)]
+    if wb_vals:
+        out["whitebox_active"] = all(wb_vals) if all(wb_vals) or not any(wb_vals) else "mixed"
+    for key in ("whitebox_lift_level",):
+        vals = sorted({str(d[key]) for d in diags if d.get(key) is not None})
+        if vals:
+            out[key] = vals[0] if len(vals) == 1 else "+".join(vals)
+    for key in (
+        "whitebox_affine_peeled",
+        "whitebox_funnel_edges",
+        "whitebox_schur_eliminated",
+        "worker_reported_evals",
+        "meter_evals_diff",
+    ):
+        nums = [
+            float(d[key]) for d in diags
+            if isinstance(d.get(key), (int, float)) and not isinstance(d.get(key), bool) and math.isfinite(float(d[key]))
+        ]
+        if not nums and key in ("worker_reported_evals", "meter_evals_diff"):
+            nums = [
+                float(r[key]) for r in rows
+                if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool) and math.isfinite(float(r[key]))
+            ]
+        if nums:
+            med = float(np.median(nums))
+            out[key] = int(med) if med.is_integer() else round(med, 3)
+    return out or None
 
 
 def routing_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:

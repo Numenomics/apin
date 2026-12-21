@@ -29,9 +29,9 @@ The proxy finds the real model library in one of three ways:
 Counters live in the shared object's statics. `dlopen` of the same file returns the same handle,
 so `ApinMeter(path).counts()` reads the counts of the sampler that loaded `path` in this process.
 A sampler in a child process (`numenomics-worker`) has its own copy of the statics: configure it
-with `APIN_METER_REAL_SO` / `APIN_METER_MAX_EVALS` in the child's environment (the budget is then
-enforced in the child) and take evaluation counts from the child's own report, because the meter
-exports no counts file (see `numenomics_adapter`).
+with `APIN_METER_REAL_SO` / `APIN_METER_MAX_EVALS` and pass a per-run `APIN_METER_COUNTS_FILE`
+in the child's environment so `libapin_meter.so` atomically flushes ground-truth counters on
+model destruction and process exit (see `numenomics_adapter`).
 """
 
 from __future__ import annotations
@@ -271,7 +271,7 @@ class MeteredSampleResult:
     counts: dict[str, int]
     compile_seconds: float
     sample_seconds: float
-    divergences: int
+    divergences: int | None
     warmup_seconds: float | None = None
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
@@ -496,4 +496,14 @@ def _run_walnuts_metered(
         per_chain.append(arr[:, -len(names):] if arr.shape[1] > len(names) else arr)
     n = min(a.shape[0] for a in per_chain)
     x = np.stack([a[:n] for a in per_chain])
-    return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, 0)
+    # Report divergences only when walnutpie actually exposes them; never hardcode 0.
+    divergences: int | None = None
+    for attr in ("divergences", "num_divergent", "n_divergent"):
+        vals = [getattr(o, attr, None) for o in outs]
+        if any(v is not None for v in vals):
+            divergences = int(sum(int(v or 0) for v in vals))
+            break
+    if divergences is None and all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in outs):
+        if all("divergent__" in getattr(o, "raw_parameters", ()) for o in outs):
+            divergences = int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in outs))
+    return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, divergences)

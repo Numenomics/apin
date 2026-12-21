@@ -97,6 +97,8 @@ static TOTAL_EVALS: AtomicU64 = AtomicU64::new(0);
 static MAX_EVALS: AtomicU64 = AtomicU64::new(0);
 static BUDGET_SET_BY_API: AtomicBool = AtomicBool::new(false);
 static PRINT_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+static COUNTS_EXIT_REGISTERED: AtomicBool = AtomicBool::new(false);
+static FLUSH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -485,6 +487,79 @@ fn try_reserve_eval_cost(cost: u64, error_msg: *mut *mut c_char) -> bool {
     }
 }
 
+fn counts_json_string() -> String {
+    serde_json::json!({
+        "log_density_calls": BS_METER_CALLS_LOG_DENSITY.load(Ordering::SeqCst),
+        "log_density_grad_calls": BS_METER_CALLS_LOG_DENSITY_GRADIENT.load(Ordering::SeqCst),
+        "hvp_calls": BS_METER_CALLS_LOG_DENSITY_HVP.load(Ordering::SeqCst),
+        "hessian_calls": BS_METER_CALLS_LOG_DENSITY_HESSIAN.load(Ordering::SeqCst),
+        "hessian_grad_equiv": BS_METER_CALLS_LOG_DENSITY_HESSIAN_GRAD_EQUIV.load(Ordering::SeqCst),
+        "grad_equiv_evals": BS_METER_GRAD_EQUIV_EVALS.load(Ordering::SeqCst),
+        "total_evals": TOTAL_EVALS.load(Ordering::SeqCst),
+        "param_constrain_calls": BS_METER_CALLS_PARAM_CONSTRAIN.load(Ordering::SeqCst),
+        "param_unconstrain_calls": BS_METER_CALLS_PARAM_UNCONSTRAIN.load(Ordering::SeqCst),
+        "nan_inf_rejects": BS_METER_NAN_INF_REJECTS.load(Ordering::SeqCst),
+        "budget_rejects": BS_METER_BUDGET_REJECTS.load(Ordering::SeqCst),
+    })
+    .to_string()
+}
+
+fn write_counts_file_atomic(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "apin_meter_counts.json".to_string());
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    let payload = format!("{}\n", counts_json_string());
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(payload.as_bytes())?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn flush_counts_to_env_file() {
+    if let Some(path) = std::env::var_os("APIN_METER_COUNTS_FILE") {
+        if !path.is_empty() {
+            let _ = write_counts_file_atomic(Path::new(&path));
+        }
+    }
+}
+
+extern "C" fn flush_counts_on_exit() {
+    flush_counts_to_env_file();
+}
+
+fn ensure_counts_atexit_registered() {
+    let has_env = std::env::var_os("APIN_METER_COUNTS_FILE")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    if !has_env {
+        return;
+    }
+    if !COUNTS_EXIT_REGISTERED.swap(true, Ordering::SeqCst) {
+        unsafe {
+            libc::atexit(flush_counts_on_exit);
+        }
+    }
+}
+
 fn maybe_init_budget_from_env() -> Result<(), String> {
     if BUDGET_SET_BY_API.load(Ordering::SeqCst) {
         return Ok(());
@@ -605,7 +680,25 @@ pub unsafe extern "C" fn apin_meter_configure(real_so_path: *const c_char, max_e
     }
     MAX_EVALS.store(max_evals, Ordering::SeqCst);
     BUDGET_SET_BY_API.store(true, Ordering::SeqCst);
+    ensure_counts_atexit_registered();
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn apin_meter_write_counts_file(path: *const c_char) -> c_int {
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(s) = CStr::from_ptr(path).to_str() else {
+        return -1;
+    };
+    if s.is_empty() {
+        return -1;
+    }
+    match write_counts_file_atomic(Path::new(s)) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
 }
 
 #[no_mangle]
@@ -723,6 +816,7 @@ pub unsafe extern "C" fn bs_model_construct(
         set_proxy_error(error_msg, &e);
         return ptr::null_mut();
     }
+    ensure_counts_atexit_registered();
 
     let unwrapped = match unwrap_construct_data(data) {
         Ok(u) => u,
@@ -823,6 +917,7 @@ pub unsafe extern "C" fn bs_model_destruct(model: *mut c_void) {
             .unwrap_or_else(|e| e.into_inner());
         (boxed.lib.bs_model_destruct)(boxed.real_model);
     }
+    flush_counts_to_env_file();
 }
 
 #[no_mangle]
@@ -2346,5 +2441,73 @@ void bs_rng_destruct(void* rng) {
 
             libc::dlclose(h);
         }
+    }
+
+    #[test]
+    fn apin_meter_counts_file_atomic_ledger_and_destruct_flush() {
+        let _test_guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+        let mock_so = compile_mock_so("mock_stan_counts_file");
+        let so_c = CString::new(mock_so.to_str().unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("apin_meter_ledger_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger_path = dir.join("meter_counts.json");
+        let _ = std::fs::remove_file(&ledger_path);
+
+        let prev_env = std::env::var_os("APIN_METER_COUNTS_FILE");
+        std::env::set_var("APIN_METER_COUNTS_FILE", &ledger_path);
+
+        apin_meter_reset_counts();
+        unsafe {
+            assert_eq!(apin_meter_configure(so_c.as_ptr(), 8), 0);
+            let mut err: *mut c_char = ptr::null_mut();
+            let model = bs_model_construct(ptr::null(), 123, &mut err);
+            assert!(!model.is_null());
+
+            let theta = [0.25, -0.75];
+            let v = [1.0, -1.0];
+            let mut lp = 0.0;
+            let mut grad = [0.0; 2];
+            let mut hvp = [0.0; 2];
+            let mut hess = [0.0; 4];
+
+            assert_eq!(bs_log_density(model, true, true, theta.as_ptr(), &mut lp, &mut err), 0);
+            assert_eq!(bs_log_density_gradient(model, true, true, theta.as_ptr(), &mut lp, grad.as_mut_ptr(), &mut err), 0);
+            assert_eq!(bs_log_density_hessian_vector_product(model, true, true, theta.as_ptr(), v.as_ptr(), &mut lp, hvp.as_mut_ptr(), &mut err), 0);
+            assert_eq!(bs_log_density_hessian(model, true, true, theta.as_ptr(), &mut lp, grad.as_mut_ptr(), hess.as_mut_ptr(), &mut err), 0);
+            // Total so far: ld(1) + grad(1) + hvp(2) + hess(2*2=4) = 8 == budget.
+            let mut berr: *mut c_char = ptr::null_mut();
+            assert_eq!(bs_log_density(model, true, true, theta.as_ptr(), &mut lp, &mut berr), 1);
+            if !berr.is_null() {
+                bs_free_error_msg(berr);
+            }
+
+            // Destruct triggers atomic flush to APIN_METER_COUNTS_FILE.
+            bs_model_destruct(model);
+        }
+
+        match prev_env {
+            Some(v) => std::env::set_var("APIN_METER_COUNTS_FILE", v),
+            None => std::env::remove_var("APIN_METER_COUNTS_FILE"),
+        }
+
+        let raw = std::fs::read_to_string(&ledger_path).expect("counts file should exist after destruct");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON ledger");
+        assert_eq!(parsed["log_density_calls"], 1);
+        assert_eq!(parsed["log_density_grad_calls"], 1);
+        assert_eq!(parsed["hvp_calls"], 1);
+        assert_eq!(parsed["hessian_calls"], 1);
+        assert_eq!(parsed["hessian_grad_equiv"], 4);
+        assert_eq!(parsed["grad_equiv_evals"], 7);
+        assert_eq!(parsed["total_evals"], 8);
+        assert_eq!(parsed["budget_rejects"], 1);
+
+        // Explicit helper writes cleanly too.
+        let explicit_path = dir.join("nested").join("explicit_counts.json");
+        let explicit_c = CString::new(explicit_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { apin_meter_write_counts_file(explicit_c.as_ptr()) }, 0);
+        let parsed2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&explicit_path).unwrap()).unwrap();
+        assert_eq!(parsed2, parsed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1797,6 +1797,20 @@ def load_friends_reference_pool(
                 "corr_mcse": float(npz["corr_mcse"]),
             }
     out: dict[str, Any] = {"pool_a": pool_a, "pool_b": pool_b, "chains": chains}
+    with np.load(path) as npz:
+        if "calib_mean" in npz and "calib_cov" in npz:
+            out["calib_mean"] = np.asarray(npz["calib_mean"], dtype=np.float64)
+            out["calib_cov"] = np.asarray(npz["calib_cov"], dtype=np.float64)
+        if all(k in npz for k in ("asinh_medians", "asinh_scales", "asinh_center", "asinh_cov")):
+            stats: dict[str, np.ndarray] = {
+                "medians": np.asarray(npz["asinh_medians"], dtype=np.float64),
+                "scales": np.asarray(npz["asinh_scales"], dtype=np.float64),
+                "center": np.asarray(npz["asinh_center"], dtype=np.float64),
+                "cov": np.asarray(npz["asinh_cov"], dtype=np.float64),
+            }
+            if "asinh_is_constant" in npz:
+                stats["is_constant"] = np.asarray(npz["asinh_is_constant"], dtype=bool)
+            out["asinh_stats"] = stats
     if summary is not None:
         out["summary"] = summary
     return out
@@ -1965,20 +1979,76 @@ def load_or_bootstrap_friends_referee(
         pool = load_friends_reference_pool(case_id, ref_dir=ref_dir)
         assert pool is not None
 
-    null_chains = pool["chains"]
-    if not shared_reference:
-        null_chains = null_chains[:max(1, len(null_chains) // 2)]
+    chains = pool["chains"]
+    d = int(chains.shape[-1])
+    calib_asinh_stats = pool.get("asinh_stats")
+    shrink_cov = False
+    if shared_reference:
+        ref_calib = pool["pool_a"]
+        ref_eval = pool["pool_b"]
+        null_chains = chains
+    else:
+        # Block mode reserves pool_b (chains[half:]) for disjoint risk pairs.
+        # Keep ref_calib, ref_eval, and null_chains inside pool_a, and split chains
+        # so null_chains is evaluated OUT-OF-SAMPLE relative to both ref_calib and ref_eval.
+        half = max(1, len(chains) // 2)
+        a_chains = chains[:half]
+        if calib_asinh_stats is not None:
+            # Precomputed full-pool-A asinh moments eliminate Marchenko-Pastur distortion.
+            ref_calib = pool["pool_a"]
+            if len(a_chains) >= 4:
+                a_mid = len(a_chains) // 2
+                cand_eval = a_chains[:a_mid].reshape(-1, d)
+                cand_null = a_chains[a_mid:]
+                if cand_eval.shape[0] >= 64 and cand_null.shape[0] >= 2:
+                    ref_eval = cand_eval
+                    null_chains = cand_null
+                else:
+                    ref_eval = pool["pool_a"]
+                    null_chains = a_chains
+            else:
+                ref_eval = pool["pool_a"]
+                null_chains = a_chains
+        elif len(a_chains) >= 6:
+            k1 = len(a_chains) // 3
+            k2 = 2 * k1
+            c_part = a_chains[:k1].reshape(-1, d)
+            e_part = a_chains[k1:k2].reshape(-1, d)
+            n_part = a_chains[k2:]
+            if e_part.shape[0] >= 64 and n_part.shape[0] >= 2:
+                ref_calib = c_part
+                ref_eval = e_part
+                null_chains = n_part
+            else:
+                a_mid = len(a_chains) // 2
+                ref_calib = a_chains[:a_mid].reshape(-1, d)
+                ref_eval = ref_calib
+                null_chains = a_chains[a_mid:]
+            shrink_cov = (ref_calib.shape[0] < d + 2) or (ref_calib.shape[0] < 10 * d)
+        elif len(a_chains) >= 4:
+            a_mid = len(a_chains) // 2
+            ref_calib = a_chains[:a_mid].reshape(-1, d)
+            ref_eval = ref_calib
+            null_chains = a_chains[a_mid:]
+            shrink_cov = (ref_calib.shape[0] < d + 2) or (ref_calib.shape[0] < 10 * d)
+        else:
+            ref_calib = pool["pool_a"]
+            ref_eval = pool["pool_a"]
+            null_chains = a_chains
+            shrink_cov = (ref_calib.shape[0] < d + 2) or (ref_calib.shape[0] < 10 * d)
+
     return RefereeV2.build(
         case_id=case_id,
         n_draws=int(n_draws),
-        ref_calib=pool["pool_a"],
-        # Reserve the entire second pool for disjoint risk pairs in the block protocol.
-        ref_eval=pool["pool_b"] if shared_reference else pool["pool_a"],
+        ref_calib=ref_calib,
+        ref_eval=ref_eval,
         shared_reference=shared_reference,
         null_sampler=block_bootstrap_sampler(null_chains),
         secret=secret,
         n_null=n_null,
         null_seed=seed + 1,
+        calib_asinh_stats=calib_asinh_stats,
+        shrink_cov=shrink_cov,
     )
 
 

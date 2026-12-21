@@ -124,7 +124,7 @@ def run_blackjax_nuts(
             case_id,
             method_id,
             int(run_id),
-            timing.total_s,
+            timing.sample_wall_s,
             "ok",
             draws=x.reshape(-1, dim),
             oracle_counts={"log_density_gradient": total_evals},
@@ -136,7 +136,7 @@ def run_blackjax_nuts(
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"
-        sub = RunSubmission(case_id, method_id, int(run_id), timing.total_s, status, error=f"{type(exc).__name__}: {exc}")
+        sub = RunSubmission(case_id, method_id, int(run_id), timing.sample_wall_s, status, error=f"{type(exc).__name__}: {exc}")
         return JaxPeerRun(sub, None, parity, timing, protocol)
 
 
