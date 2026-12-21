@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Block committing any staged blob larger than 1 MiB (1,048,576 bytes),
-# with stricter limits on flywheel/public/data/v3_baseline.json (500,000 bytes)
-# and data/colab_runs/sota_bakeoff_*.json (100,000 bytes).
+# with tailored limits for flywheel/public/data/v3_baseline.json (900,000 bytes,
+# matching scripts/export_v3_site_data.py), models/reference/friends/*.npz
+# (4 MiB, matching scripts/build_friends_v06_references.py), and
+# data/colab_runs/sota_bakeoff_*.json (100,000 bytes).
 MAX_BYTES=1048576
 status=0
 
@@ -16,7 +18,10 @@ while IFS= read -r -d '' file; do
     limit="$MAX_BYTES"
     case "$file" in
         flywheel/public/data/v3_baseline.json)
-            limit=500000
+            limit=900000
+            ;;
+        models/reference/friends/*.npz)
+            limit=4194304
             ;;
         data/colab_runs/sota_bakeoff_*.json)
             limit=100000

@@ -2,7 +2,7 @@
   "friends_horseshoe_sparse": {
     "case_id": "friends_horseshoe_sparse",
     "dim": 244,
-    "npz_bytes": 931479,
+    "npz_bytes": 3829808,
     "reparam_parity_bs_err": 2.4399866563564845e-16,
     "reparam_parity_np_err": 1.5961288199720727e-16,
     "chains": 16,
@@ -11,7 +11,7 @@
     "total_draws": 96000,
     "stored_shape": [
       16,
-      54,
+      219,
       244
     ],
     "target_accept": 0.995,
@@ -23,12 +23,12 @@
     "split_half_n_disputed": 0,
     "split_half_agreed": true,
     "gold_standard_pass": true,
-    "wall_s": 251.06
+    "wall_s": 344.24
   },
   "friends_meas_error_missing": {
     "case_id": "friends_meas_error_missing",
     "dim": 199,
-    "npz_bytes": 923140,
+    "npz_bytes": 3939674,
     "reparam_parity_bs_err": 3.872627639596294e-16,
     "reparam_parity_np_err": 0.0,
     "chains": 16,
@@ -37,7 +37,7 @@
     "total_draws": 96000,
     "stored_shape": [
       16,
-      71,
+      303,
       199
     ],
     "target_accept": 0.995,
@@ -49,12 +49,12 @@
     "split_half_n_disputed": 0,
     "split_half_agreed": true,
     "gold_standard_pass": true,
-    "wall_s": 67.13
+    "wall_s": 96.95
   },
   "friends_dyadic_network": {
     "case_id": "friends_dyadic_network",
     "dim": 188,
-    "npz_bytes": 916619,
+    "npz_bytes": 3917810,
     "reparam_parity_bs_err": 3.5486340930831383e-16,
     "reparam_parity_np_err": 0.0,
     "chains": 16,
@@ -63,19 +63,19 @@
     "total_draws": 96000,
     "stored_shape": [
       16,
-      75,
+      321,
       188
     ],
     "target_accept": 0.995,
     "divergences": 0,
-    "max_rhat": 1.001356,
-    "min_ess_bulk": 12847.7,
+    "max_rhat": 1.000947,
+    "min_ess_bulk": 17042.1,
     "median_ess_bulk": 96000.0,
-    "split_half_max_z": 3.512,
+    "split_half_max_z": 3.393,
     "split_half_n_disputed": 0,
     "split_half_agreed": true,
     "gold_standard_pass": true,
-    "wall_s": 16.26
+    "wall_s": 28.84
   },
   "friends_weibull_survival": {
     "case_id": "friends_weibull_survival",
@@ -106,28 +106,28 @@
   "friends_mrp_crossed_logistic": {
     "case_id": "friends_mrp_crossed_logistic",
     "dim": 95,
-    "npz_bytes": 934317,
+    "npz_bytes": 2923699,
     "reparam_parity_bs_err": 2.0749397852482483e-16,
     "reparam_parity_np_err": 0.0,
     "chains": 16,
-    "tune": 2000,
-    "draws_per_chain": 6000,
-    "total_draws": 96000,
+    "tune": 2500,
+    "draws_per_chain": 10000,
+    "total_draws": 160000,
     "stored_shape": [
       16,
-      160,
+      500,
       95
     ],
     "target_accept": 0.995,
     "divergences": 0,
-    "max_rhat": 1.001837,
-    "min_ess_bulk": 8191.6,
-    "median_ess_bulk": 96000.0,
-    "split_half_max_z": 3.442,
+    "max_rhat": 1.001957,
+    "min_ess_bulk": 12650.0,
+    "median_ess_bulk": 160000.0,
+    "split_half_max_z": 3.112,
     "split_half_n_disputed": 0,
     "split_half_agreed": true,
-    "gold_standard_pass": false,
-    "wall_s": 194.08
+    "gold_standard_pass": true,
+    "wall_s": 358.28
   },
   "friends_hmm_regime": {
     "case_id": "friends_hmm_regime",

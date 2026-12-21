@@ -818,11 +818,15 @@ def test_suite_snapshot_projects_measured_cases_and_hardware():
 
     assert export.canonical_method("numenomics", "cc4df62", {}) == "numenomics_sota_v050"
     assert export.canonical_method("numenomics:/new/worker", "9b07f01", {}) == "numenomics_cascade_v052"
+    assert export.canonical_method("numenomics_whitebox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v06_whitebox"
+    assert export.canonical_method("numenomics_blackbox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v06_blackbox"
     payload = export.build_v3_baseline_payload(keep_full_metrics=True)
     by_key = {(r["hardware_profile"], r["suite"], r["method"]): r for r in payload["runs"]}
     assert len(by_key) == len(payload["runs"])
     assert "silent_fail" not in json.dumps(payload)
-    method = "numenomics_cascade_v052"
+    method = "numenomics_cascade_v06_whitebox"
+    assert ("cpu-1", "frontier", "numenomics_cascade_v06_blackbox") in by_key
+    assert ("cpu-N", "frontier", "numenomics_cascade_v06_blackbox") in by_key
     from apin_eval.posteriordb_targets import PDB_SPLITS
     for profile, n in (("cpu-1", 12), ("cpu-N", 19), ("gpu-T4", 3)):
         absent = {cid for split, ids in PDB_SPLITS.items()
