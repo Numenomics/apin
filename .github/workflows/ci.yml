@@ -86,6 +86,21 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: flywheel
           command: d1 execute apin-flywheel --remote --yes --file=./reset.sql
+      - name: Apply additive D1 migrations (idempotent)
+        if: ${{ env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' }}
+        working-directory: flywheel
+        run: |
+          set -euo pipefail
+          for col in parent_id pod_id; do
+            out=$(npx wrangler d1 execute apin-flywheel --remote --yes --command "ALTER TABLE attempts ADD COLUMN ${col} TEXT;" 2>&1) || {
+              if echo "$out" | grep -qiE "duplicate column name|no such table"; then
+                echo "Skipping attempts.${col}: already present or fresh DB"
+              else
+                echo "$out" >&2
+                exit 1
+              fi
+            }
+          done
       - name: Apply schema.sql to remote D1
         if: ${{ env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' }}
         uses: cloudflare/wrangler-action@v4
