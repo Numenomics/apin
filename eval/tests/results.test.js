@@ -34,6 +34,11 @@ const {
   iidSize,
   versionMeasure,
   versionStanding,
+  versionProgress,
+  sectionOf,
+  ownMethods,
+  pairedRisk,
+  cleanRuns,
 } = require("../web/results.js");
 const v062 = require("../web/data/releases/v0.6.2.json");
 const v062PrismSbi = require("../web/data/releases/v0.6.2_prism_sbi.json");
@@ -1101,16 +1106,14 @@ function viewer(data, dataset = benchmarkRows(data)) {
   };
   for (const file of ["charts.js", "app.js"])
     runInNewContext(readFileSync(join(__dirname, "../web", file), "utf8"), ctx, { filename: file });
+  // Render one tab. The chosen state is any subset of the page state.
   return runInNewContext(`
-    current = {data};
+    current = { data };
     rows = dataset;
-    (suite, metric, target) => {
-      if (suite == null) return overview();
-      selectSuite(suite);
-      s.metric = metric;
-      s.target = target;
+    (tab = "overview", chosen = {}) => {
+      s = { ...state(), tab, ...chosen };
       render();
-      return $("main").innerHTML + $(predictive() ? "bnn-svg" : "spine-svg").innerHTML;
+      return $("main").innerHTML;
     }
   `, ctx);
 }
@@ -1184,8 +1187,8 @@ test("4x1000 default draw schedule scales iid ladder, local status counts, and m
   assert.equal(st.ok, 4);
   assert.equal(st.total, 4);
   assert.equal(st.met, 1);
-  const html4k = viewer({ ...v052, provenance: { ...v052.provenance, iid_sizes: iidSizesFor(4000) } }, local4k)(0, "bias_ess", "exact_bimodal_2d");
-  assert.match(html4k, /≥iid@1000/);
+  const html4k = viewer(v052, local4k)("synthetic", { open: "exact_bimodal_2d" });
+  assert.match(html4k, /4,000, 1,000, 250, 62/);
 
   // Predictive standing tie-breaker stays deterministic when two engines lack measurements
   const tiedRows = [{ suite: 1, split: "bnn", methods: { a: { ...failed }, b: { ...failed } } }];
@@ -1201,7 +1204,7 @@ test("legacy incomplete runs have one muted note and no runtime badges", () => {
     methods: { numenomics: { ...failed, status, seeds: { status: [status] } } },
   }));
   const render = viewer(v052, rows);
-  const page = render(0, "bias_ess", "timeout");
+  const page = render("synthetic", { open: "timeout" });
   assert.match(page, /Incomplete \(legacy\)/);
   assert.doesNotMatch(page + render(), /⏱|‡|Silent failure|execution errors|abstentions/);
   assert.equal(reportStats({ suite: 0, targets: rows }).score, 100);
@@ -1252,15 +1255,12 @@ test("held-out scores use complete predictions even when all posterior cells fai
   }));
   const render = viewer(v052, failedPosteriorRows);
   for (const k of predKeys) {
-    const html = render(1, k, failedPosteriorRows[0].target);
-    assert.doesNotMatch(html, /†|Silent failure|≥iid@250/);
-    assert.match(html, /<td>3\/3<\/td>/);
-    assert.match(html, /<th scope="row">Cascade<\/th>[\s\S]*?>Completed<\/td>/);
-    assert.match(html, /<title>Cascade · ELPD/);
-    assert.match(html, /(?:best|class=" )[^>]*>\s*<button [^>]+data-engine="numenomics"[^>]+Completed/);
+    const section = render("bnn", { prediction: k }).split("<h2>Predictions</h2>")[1].split("<h2>Diagnostics</h2>")[0];
+    const cells = [...section.matchAll(/<tr><th scope="row">.*?<\/tr>/gs)].map(([row]) => [...row.matchAll(/<td /g)].length);
+    assert.deepEqual(cells, [10, 10, 10]);
+    assert.doesNotMatch(section, /N\/A|>–</);
   }
-  assert.match(render(1, "accuracy", failedPosteriorRows[0].target), /0\.9750/);
-  assert.doesNotMatch(render(1, "bias_ess", failedPosteriorRows[0].target), /Silent failure/);
+  assert.match(render("bnn", { prediction: "accuracy" }), />97\.5</);
 });
 
 test("a measured legacy prediction survives a missing posterior, while absent scores stay missing", () => {
@@ -1282,9 +1282,9 @@ test("a measured legacy prediction survives a missing posterior, while absent sc
     assert.equal(distribution(invalid, k).median, null);
     assert.deepEqual([...winners({ methods: { ...invalid, pred } }, k)], ["pred"]);
   }
-  const html = viewer(v052, [row])(1, "elpd", row.target);
-  assert.match(html, /CmdStan dense.*Incomplete \(legacy\)/);
-  assert.match(html, /<title>CmdStan dense · ELPD/);
+  const html = viewer(v052, [row])("bnn", { prediction: "elpd", open: row.target });
+  assert.match(html, /CmdStan dense <small class="aside">Incomplete \(legacy\)/);
+  assert.match(html, /title="Incomplete \(legacy\)">−10\.5</);
 });
 
 test("Paper 18 pairs seed diagnostics with their own accuracy and uses both Wilson denominators", () => {
@@ -1322,39 +1322,95 @@ test("paired risks, debiased scores and timing survive upload, rendering and ran
     assert.deepEqual([...winners(rows[0], key)], ["nutpie"]);
   }
   assert.equal(winners(rows[0], "wall_s").size, 0);
-  const html = viewer(v052, rows)(0, "debiased_bias_ess", "test");
-  for (const text of ["Debiased Bias-ESS", "Paired risk contrasts", "95% t interval", "[-0.0500, -0.0180]",
-    "Diagnostic warning", "Unwarned accuracy discrepancy", "95% Wilson", "Pareto k̂", "Kish ESS",
-    "Compile (s)", "JIT (s)", "Warmup (s)", "Sampling (s)", "800", "200"]) assert.ok(html.includes(text), text);
+  const html = viewer(v052, rows)("synthetic", { open: "test" });
+  for (const text of ["Debiased Bias-ESS", "Paired differences in risk", "95% interval", "−0.0500 to −0.0180",
+    "1/2", "still inaccurate", "95% Wilson", "Pareto k̂", "Kish ESS",
+    "Compile", "JIT", "Warmup", "Sampling", "800", "200"]) assert.ok(html.includes(text), text);
   const release = benchmarkRows({ schema: 3, source_format: "apin_sota_bakeoff", paper_evals: { targets: [
     { target: "test", suite: "cpu-4/dev", methods: { nutpie: { apin: peer, seeds: { ...peer.seeds, status: ["ok", "ok"] } } } },
   ] } });
   assert.equal(diagnosticHealth([release[0].methods.nutpie]).unwarned, 1);
 });
 
-test("strip includes completed auxiliary observations in both domain and ticks", () => {
-  const charts = runInNewContext(readFileSync(join(__dirname, "../web/charts.js"), "utf8") + "\nEvalCharts",
-    { EvalResults: require("../web/results.js") })({ esc: String, fmt: String, label: () => "partial" });
-  const svg = { clientWidth: 800, dataset: {}, setAttribute() {} };
-  const cell = { seeds: { status: ["ok", "timeout"] }, predictive: { elpd: -30 } };
-  charts.strip(svg, [{ methods: { peer: cell } }], ["peer"], "elpd");
-  assert.match(svg.innerHTML, /partial · -30/);
-  assert.match(svg.innerHTML, />-30\.05</);
+test("a contrast against another release's Cascade is not shown", () => {
+  const row = (own) => ({ methods: {
+    numenomics: { mean_std_risk: own }, nutpie: { mean_std_risk: 0.02, paired_risk: { mean_diff: -0.019 } } } });
+  assert.equal(pairedRisk(row(0.001), "nutpie").mean_diff, -0.019);
+  assert.equal(pairedRisk(row(0.002), "nutpie"), null);
+  assert.equal(pairedRisk(row(0.001), "numenomics"), null);
+  // Every contrast in v0.5.3 was computed against its own Cascade. The peers in
+  // v0.6.0 were carried over from v0.5.3, together with their old contrasts.
+  const kept = (rev) => benchmarkRows(require(`../web/data/releases/${rev}.json`)).filter((r) => r.suite < 2)
+    .flatMap((r) => Object.keys(r.methods).filter((id) => pairedRisk(r, id))).length;
+  assert.ok(kept("v0.5.3") > 250);
+  assert.equal(kept("v0.6.0"), 0);
 });
 
-test("Cascade and Overview distinguish public and sealed posteriordb studies", () => {
-  const rows = benchmarkRows(v052);
-  const studies = reportGroups(rows).filter((g) => g.split.startsWith("posteriordb"));
-  assert.deepEqual(studies.map((g) => g.targets.length), [6, 2, 6, 2]);
-  const render = viewer(v052, rows);
-  assert.match(render(), /posteriordb · Sealed/);
-  const html = render(0, "bias_ess", "pdb_gp_regr");
-  assert.match(html, /GP regression/);
-  assert.match(html, /ARMA\(1,1\)/);
-  assert.match(html, /posteriordb · Sealed/);
+test("own methods are labelled by their recorded access contract", () => {
+  const marks = (rows) => ownMethods(rows).map(({ id, name, mark }) => [id, name, mark]);
+  const cpu = (rev) => benchmarkRows(require(`../web/data/releases/${rev}.json`)).filter((r) => r.suite < 2);
+  assert.deepEqual(marks(cpu("v0.6.2")), [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]]);
+  assert.deepEqual(marks(cpu("v0.5.2")), [["numenomics", "Cascade", "own"]]);
+  const agg = { status: { ok: 1 }, bias_ess: 100, median_wall_s: 1 };
+  const uploaded = benchmarkRows({ schema: "apin.run.v1", hardware_profile: "cpu-4", split: "applied_v06", per_case: {
+    friends_hmm_regime: { "numenomics_blackbox:/tmp/worker": agg, "numenomics_whitebox:/tmp/worker": agg } } });
+  assert.deepEqual(marks(uploaded), [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]]);
+  assert.equal(sectionOf(uploaded[0]), "applied");
+  assert.equal(uploaded[0].dim, 42);
 });
 
-test("Cascade versions comparison computes standings, strip SVG, and respects failures", () => {
+test("an unrecorded diagnostic is neither a pass nor a failure", () => {
+  const rows = benchmarkRows(v052).filter((r) => r.suite < 2);
+  assert.deepEqual(cleanRuns(rows.map((r) => r.methods.pathfinder)), { k: 0, n: 0 });
+  assert.ok(cleanRuns(rows.map((r) => r.methods.nutpie)).n > 300);
+  const diagnostics = viewer(v052)().split("<h2>Diagnostics</h2>")[1];
+  assert.match(diagnostics, /title="Not recorded">–/);
+});
+
+test("ordinary ESS appears only when the run recorded it", () => {
+  const upload = (extra) => benchmarkRows({ schema: "apin.run.v1", hardware_profile: "cpu-4", split: "dev",
+    per_case: { test: { nutpie: { status: { ok: 1 }, bias_ess: 100, median_wall_s: 2, ...extra } } } });
+  const shown = (rows, chosen) => viewer(v052, rows)("synthetic", { open: "test", ...chosen });
+  assert.doesNotMatch(shown(upload({})), /ESS from the chains/);
+  assert.match(shown(upload({ median_min_ess_bulk: 640 })), /ESS from the chains[\s\S]*>640</);
+  assert.match(shown(upload({ median_min_ess_bulk: 640 }), { ess: "bias_ess_per_s" }), />320</);
+  for (const tab of ["synthetic", "posteriordb", "applied", "bnn"])
+    assert.doesNotMatch(viewer(v052)(tab, { open: "exact_bimodal_2d" }), /ESS from the chains/);
+});
+
+const bundle = (rev) => {
+  const data = { ...require(`../web/data/releases/${rev}.json`) };
+  for (const key of ["prism_sbi", "pfn_ppd", "cascade_versions"]) data[key] = require(`../web/data/releases/${data[key + "_file"]}`);
+  return data;
+};
+test("every tab of every release renders the same controls first and no broken value", () => {
+  for (const { rev } of manifest.releases) {
+    const render = viewer(bundle(rev));
+    for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn", "gpu", "simulation", "versions"]) {
+      const html = render(tab);
+      assert.doesNotMatch(html.replace(/<[^>]+>/g, " "), /NaN|undefined|\[object|Infinity|\b(holdout|dev|val)\b/, `${rev} ${tab}`);
+      assert.match(html, /^<nav class="tabs"[\s\S]*?<\/nav><div class="controls">[\s\S]*?<h2>Results<\/h2>/);
+      assert.match(html, /<h2>Diagnostics<\/h2>/);
+      assert.equal(html.split("</nav>")[0].match(/<button/g).length, 8);
+    }
+    for (const track of ["sbi|RTX 5090 · N = 2,000", "amortized|RTX 5090 · N = 2,000"])
+      assert.match(render("simulation", { study: "3|" + track }), /Energy skill/);
+    for (const track of ["declared", "blind"])
+      assert.match(render("simulation", { study: `4|${track}|NVIDIA GeForce RTX 5090 · paired` }), /Difference from TabPFN v2/);
+  }
+});
+
+test("a tab without the chosen lane falls back and keeps the choice", () => {
+  const render = viewer(bundle("v0.6.2"));
+  const pressed = (html) => [...html.matchAll(/data-scope="([^"]+)" aria-pressed="true"/g)].map((m) => m[1]);
+  assert.deepEqual(pressed(render("synthetic", { lane: "cpu-1" })), ["cpu-1"]);
+  assert.deepEqual(pressed(render("bnn", { lane: "cpu-1" })), ["cpu-4"]);
+  assert.match(render("bnn"), /data-scope="cpu-1" aria-pressed="false" disabled/);
+  assert.match(render("gpu"), /data-measure="bias_ess_per_1k_evals" aria-pressed="false" disabled/);
+  assert.match(render("overview", { lane: "cpu-1" }), /Only run on four threads/);
+});
+
+test("version comparison computes standings and progress, and respects failures", () => {
   const sampleTargets = [
     {
       suite: 0,
@@ -1386,11 +1442,20 @@ test("Cascade versions comparison computes standings, strip SVG, and respects fa
   assert.equal(versionMeasure(sampleTargets[0].versions["v0.5.2"], "bias_ess"), 800);
   const st = versionStanding(sampleTargets, ["v0.2.0", "v0.5.2"], "bias_ess");
   assert.deepEqual(st.map((s) => [s.id, s.ok, s.median]), [["v0.2.0", 1, 200], ["v0.5.2", 2, 700]]);
+  // A failed run counts as zero, so it lowers the median instead of leaving it.
+  assert.deepEqual(versionProgress(sampleTargets, "v0.2.0", "bias_ess"),
+    { n: 2, ahead: 1, median: 1, clean: { k: 0, n: 16 } });
+  assert.equal(versionProgress(sampleTargets, "v0.5.2", "bias_ess").median, 4);
+  assert.equal(versionProgress(sampleTargets, "v9", "bias_ess").n, 0);
+});
+
+test("the scale places zero, infinity and signed values", () => {
   const charts = runInNewContext(readFileSync(join(__dirname, "../web/charts.js"), "utf8") + "\nEvalCharts",
-    { EvalResults: require("../web/results.js") })({ esc: String, fmt: String, label: (r) => r.target });
-  const svg = { clientWidth: 800, dataset: {}, setAttribute() {} };
-  charts.versionStrip(svg, sampleTargets, [{ id: "v0.2.0" }, { id: "v0.5.2" }], "bias_ess", "v0.5.2");
-  assert.match(svg.innerHTML, /v0\.2\.0/);
-  assert.match(svg.innerHTML, /v0\.5\.2/);
-  assert.match(svg.innerHTML, /stroke-dasharray="3 3"/);
+    { EvalResults: require("../web/results.js") })({ esc: String, fmt: String, label: String });
+  const nll = charts.scale("joint_nll", [-0.5, 3, 77724]);
+  assert.equal(nll.x(Infinity), 100);
+  assert.ok(nll.x(-0.5) < nll.x(0) && nll.x(0) < nll.x(3));
+  const skill = charts.scale("es_skill", [-0.17, 0.89]);
+  assert.ok(skill.ticks.some((t) => t.v === 0) && skill.x(0.89) < 100);
+  assert.equal(charts.scale("bias_ess", [5]).x(0), 0);
 });

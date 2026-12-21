@@ -453,7 +453,7 @@ def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
     for key in ("open_score", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "debiased_worst_risk", "debiased_worst_risk_se"):
         if key in bias or key in agg:
             out[key] = bias.get(key, agg.get(key))
-    for key in ("jit_s", "warmup_s", "sampling_s", "warmup_evals", "sampling_evals"):
+    for key in ("jit_s", "warmup_s", "sampling_s", "warmup_evals", "sampling_evals", "min_ess_bulk", "min_ess_tail"):
         if "median_" + key in agg:
             out[key] = agg["median_" + key]
     if "paired_risk_vs_numenomics" in agg or "paired_risk" in agg:

@@ -68,7 +68,7 @@ const EvalResults = (() => {
     if (!(cap > 0)) return "Peer budget unreported";
     // A configured cap alone says nothing about CmdStan or JAX. Check every
     // recorded peer and seed, since a median can mask an over-budget run.
-    const peers = rows.flatMap((r) => Object.entries(r.methods)).filter(([id]) => id !== "numenomics");
+    const peers = rows.flatMap((r) => Object.entries(r.methods)).filter(([id]) => id !== "numenomics" && !id.startsWith("cascade_v06"));
     if (peers.some(([id, m]) => !["nutpie", "walnutpie"].includes(id) ||
       m?.evals > cap || m?.seeds?.evals?.some((n) => n > cap))) return "Peer cap not universal";
     if (!peers.length || peers.some(([, m]) => m?.evals_source !== "meter" || !posNum(m.evals) ||
@@ -518,7 +518,7 @@ const EvalResults = (() => {
       aegis_repaired_static_mask_oracle_polished: "Aegis+",
       amortized_npe: "Ridge Gaussian",
       amortized_npe_oracle_polished: "Ridge Gaussian+",
-      cascade_repeated: "Cascade",
+      cascade_repeated: "Cascade, repeated",
       frozen_bank_abc: "kNN ABC",
       prior_only_control: "Prior control",
       NumenomicsPFN: "PFN v2",
@@ -538,7 +538,13 @@ const EvalResults = (() => {
       BalancedCoupling: "Bal PFN",
     }),
   );
-  const canonical = (id) => (id.startsWith("numenomics:") ? "numenomics" : id);
+  // A run file may append the worker path, as in "numenomics_whitebox:/path".
+  const canonical = (id) => {
+    const base = /^numenomics(?:_(?:white|black)box)?(?=:|$)/.exec(id)?.[0];
+    return base === "numenomics_blackbox" ? "cascade_v06_blackbox" : base ? "numenomics" : id;
+  };
+  const contractOf = (id, a) => a.access_contract ?? a.diagnostics?.access_contract ??
+    /^numenomics_(whitebox|blackbox)/.exec(id)?.[1];
   const engineName = (id) => engineNames.get(canonical(id)) ?? id;
 
   // Per-run equivalence sizes for N kept draws (default N = 1,000; N = 4,000 for 4x1,000 schedules).
@@ -741,7 +747,9 @@ const EvalResults = (() => {
           const maxRhat = finiteNum(a.median_max_rhat) ?? median(a.seed_max_rhat ?? []);
           const divs = finiteNum(a.median_divs) ?? median(a.seed_divs ?? []);
           const docDraws = posNum(doc.n_draws) ?? 1000;
+          const contract = contractOf(id, a);
           const apin = {
+            ...(contract && { access_contract: contract }),
             ...(docDraws !== 1000 && { n_draws: docDraws }),
             // Local run.json stores status counts rather than per-seed arrays.
             status: typeof a.status === "object" && a.status && !Array.isArray(a.status)
@@ -761,6 +769,8 @@ const EvalResults = (() => {
             sampling_s: a.median_sampling_s,
             warmup_evals: a.median_warmup_evals,
             sampling_evals: a.median_sampling_evals,
+            min_ess_bulk: finiteNum(a.median_min_ess_bulk),
+            min_ess_tail: finiteNum(a.median_min_ess_tail),
             bias_ess: bias,
             wall_s: wall,
             evals,
@@ -1206,6 +1216,13 @@ const EvalResults = (() => {
       friends_bnn_xor_moons: 28,
       friends_breast_cancer_bnn: 259,
       friends_digits_bnn: 612,
+      friends_horseshoe_sparse: 244,
+      friends_pk_ode_hier: 49,
+      friends_meas_error_missing: 199,
+      friends_dyadic_network: 188,
+      friends_weibull_survival: 57,
+      friends_mrp_crossed_logistic: 95,
+      friends_hmm_regime: 42,
       gpu_hier_500g_20k: 507,
     }),
   );
@@ -1217,7 +1234,7 @@ const EvalResults = (() => {
     const rows = [];
     function add(target, suite, methods, dim) {
       const [lane, split] = suite.split("/");
-      const applied = split === "applied";
+      const applied = /^(applied|textbook)/.test(split);
       const bnn = applied && (target.includes("bnn") || Object.values(methods).some((m) => m.predictive));
       if (lane.startsWith("gpu-")) {
         methods = Object.fromEntries(Object.entries(methods).map(([id, m]) => [id, { ...m, gpu: true }]));
@@ -1281,6 +1298,53 @@ const EvalResults = (() => {
       rows.push(...pfnRowsFromBlock(release.pfn_ppd));
     }
     return rows;
+  }
+
+  // The report groups models by subject. Development splits stay in the data.
+  const sections = ["synthetic", "posteriordb", "applied", "bnn", "gpu", "simulation"];
+  function sectionOf({ suite, split, target }) {
+    if (suite >= 3) return "simulation";
+    if (suite === 2) return "gpu";
+    if (split === "bnn") return "bnn";
+    if (suite === 1 || target.startsWith("friends_")) return "applied";
+    return split?.startsWith("posteriordb") ? "posteriordb" : "synthetic";
+  }
+
+  // The methods this project develops, in display order. A release that never
+  // recorded its access contract is not labelled white-box or black-box.
+  function ownMethods(rows) {
+    const contracts = new Map();
+    for (const r of rows)
+      for (const [id, m] of Object.entries(r.methods)) contracts.set(id, contracts.get(id) ?? m.access_contract ?? null);
+    const kind = (id) => id.startsWith("cascade_v06_") ? id.slice(12) : contracts.get(id);
+    const cascade = ["numenomics", "cascade_v06_whitebox", "cascade_v06_blackbox"].map((id) =>
+      ({ whitebox: { id, name: "White-box", mark: "white" }, blackbox: { id, name: "Black-box", mark: "black" } })[kind(id)] ??
+      { id, name: "Cascade", mark: "own" }).sort((a, b) => (a.mark === "black") - (b.mark === "black"));
+    return [
+      ...cascade,
+      { id: "numenomics_gpu_t4", name: "Cascade", mark: "own" },
+      { id: "prism", name: "Prism", mark: "own" },
+      { id: "prism_raw", name: "Prism raw", mark: "own2" },
+      { id: "NumenomicsPFN", name: "PFN v2", mark: "own" },
+      { id: "NumenomicsPFNDyadic", name: "PFN Dyadic", mark: "own2" },
+      { id: "NumenomicsPFNAuto", name: "PFN Auto", mark: "own" },
+    ].filter(({ id }) => contracts.has(id));
+  }
+
+  // Peers can be carried over from an earlier release together with contrasts
+  // against that release's Cascade. Keep only contrasts this row can reproduce.
+  function pairedRisk(row, id) {
+    const pair = row.methods[id]?.paired_risk;
+    if (id === "numenomics" || finiteNum(pair?.mean_diff) == null) return null;
+    const own = finiteNum(row.methods.numenomics?.mean_std_risk), peer = finiteNum(row.methods[id].mean_std_risk);
+    if (own == null || peer == null) return pair;
+    return Math.abs(own - peer - pair.mean_diff) <= 1e-6 * Math.max(1, Math.abs(own - peer)) ? pair : null;
+  }
+
+  // Runs with a recorded verdict. A sampler that reports no diagnostic has n = 0.
+  function cleanRuns(cells) {
+    const { clean, warnings } = diagnosticHealth(cells);
+    return { k: clean, n: clean + warnings };
   }
 
   // A run can finish and still fail the referee. Keep execution counts,
@@ -1375,6 +1439,23 @@ const EvalResults = (() => {
     });
   }
 
+  // One version against nutpie on one suite and lane. A failed run scores zero,
+  // so an early version cannot improve its median by failing on hard models.
+  function versionProgress(rows, id, key) {
+    const ratios = rows.flatMap((r) => {
+      const cell = r.versions?.[id], peer = versionMeasure(r.nutpie, key);
+      return cell && peer > 0 ? [(versionMeasure(cell, key) ?? 0) / peer] : [];
+    });
+    const cells = rows.map((r) => r.versions?.[id]).filter(Boolean);
+    const sum = (field) => cells.reduce((total, c) => total + (finiteNum(c[field]) ?? 0), 0);
+    return {
+      n: ratios.length,
+      ahead: ratios.filter((v) => v > 1).length,
+      median: median(ratios),
+      clean: { k: sum("diag_clean"), n: sum("n_seeds") },
+    };
+  }
+
   return {
     completion(targets, method) {
       const totals = [0, 0, 0, 0];
@@ -1438,6 +1519,12 @@ const EvalResults = (() => {
     normalizeRelease,
     versionMeasure,
     versionStanding,
+    versionProgress,
+    sections,
+    sectionOf,
+    ownMethods,
+    pairedRisk,
+    cleanRuns,
   };
 })();
 if (typeof module !== "undefined") module.exports = EvalResults;
