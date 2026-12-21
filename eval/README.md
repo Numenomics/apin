@@ -12,6 +12,32 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 
 Use `--require-complete` on the release exporter to require all four `posteriordb` studies and check seed coverage before publication.
 
+## The page
+
+`web/` is plain HTML, CSS and JavaScript with no build step.
+
+- `results.js` reads releases and uploads and turns them into rows. It decides which tab a row belongs to (`sectionOf`), which methods are ours (`ownMethods`) and what counts as a clean run (`cleanRuns`).
+- `charts.js` draws marks on one shared scale per measure.
+- `app.js` holds the page state and renders one tab at a time.
+
+Every tab has the same order: tabs, one bar with the measure and the scope, Results, then Diagnostics. A measure or thread count that a tab lacks is disabled in place, so nothing moves.
+
+| Tab | Main measure | Also shown |
+| --- | --- | --- |
+| Overview, Synthetic, PosteriorDB, Applied & Textbook, BNN | Bias-ESS per run, second or 1,000 evaluations | clean runs; predictions for BNN |
+| GPU | Bias-ESS per run or second | moment errors, time, R̂, ESS |
+| SBI & PFN | energy skill (SBI), energy score (PFN) | C2ST, log density, NLL, CRPS, time, 90% coverage |
+| Versions | Bias-ESS as a multiple of `nutpie` | clean runs |
+
+Rules the page keeps:
+
+- White-box Cascade is always the light box and black-box the dark one, in both themes. A release that did not record its access contract shows plain “Cascade”.
+- A diagnostic that was not recorded shows a dash. It is never counted as a pass or a failure.
+- Ordinary ESS appears once a run records `median_min_ess_bulk` (and optionally `median_min_ess_tail`) per case and method in `apin.run.v1`. The exporter passes both through.
+- A paired risk contrast is shown only if it agrees with the Cascade result of the same release. Peers carried over from an older release keep contrasts against the older Cascade.
+- Versions are summarised within one suite and thread count, and a failed run counts as zero.
+- Development splits (dev, val, holdout) are not shown as groups.
+
 ## Verify and test
 
 Run from the `apin` repository root:
