@@ -38,6 +38,15 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "cascade_version",
     "output_contract",
     "kernel",
+    "whitebox_active",
+    "whitebox_source_ppl",
+    "whitebox_lift_level",
+    "whitebox_affine_peeled",
+    "whitebox_funnel_edges",
+    "whitebox_schur_eliminated",
+    "whitebox_schur_hvp_colors",
+    "whitebox_has_log_sum_exp",
+    "whitebox_hoisted_linear_predictors",
     "cgtt_rank",
     "cgtt_attempted",
     "cgtt_declined_at_stage0",
@@ -188,6 +197,9 @@ def run_numenomics_metered_stan(
             "--threads", str(threads),
             "--out", str(out_bin),
         ]
+        stan_path = Path(stan_file).resolve()
+        if stan_path.is_file():
+            cmd += ["--stan-file", str(stan_path)]
         if config_file is not None:
             cmd += ["--config", str(Path(config_file).resolve())]
         eff_timeout = (
