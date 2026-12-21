@@ -24,6 +24,30 @@ DEFAULT_OUT = FLYWHEEL_DIR / "seed.sql"
 OPEN_ENDED_STEP_MIN_ABS_DELTA = 0.05
 OPEN_ENDED_FAILURE_FLOOR = -8.0
 
+# Snapshot ids end in the method slug. Carry contributor references across a slug rename;
+# otherwise the prune below would drop their lineage with the old row.
+RENAMED_SNAPSHOT_METHODS = {
+    "numenomics_cascade_v06_whitebox": "numenomics_cascade_v062_whitebox",
+    "numenomics_cascade_v06_blackbox": "numenomics_cascade_v062_blackbox",
+}
+SNAPSHOT_REFERENCES = (
+    ("submission_parents", "parent"),
+    ("note_links", "submission_id"),
+    ("attempts", "submission_id"),
+    ("attempts", "parent_id"),
+    ("submissions", "incumbent_id"),
+    ("submissions", "claimed_incumbent_id"),
+)
+
+
+def _rename_references_sql() -> list[str]:
+    return [
+        f"UPDATE OR IGNORE {table} SET {column} = replace({column}, ':{old}', ':{new}') "
+        f"WHERE {column} LIKE 'snap:%:{old}';"
+        for old, new in RENAMED_SNAPSHOT_METHODS.items()
+        for table, column in SNAPSHOT_REFERENCES
+    ]
+
 
 def _sql_val(v: Any) -> str:
     if v is None:
@@ -51,6 +75,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         f"WITH snapshot(id) AS (SELECT value FROM json_each({_sql_val(ids)})), "
         f"stale(id) AS (SELECT id FROM submissions WHERE {retired} OR (id LIKE 'snap:%' AND id NOT IN snapshot)) "
     )
+    lines.extend(_rename_references_sql())
     lines.extend(
         [
             stale_cte + f"DELETE FROM verify_queue WHERE {retired} OR submission_id IN stale;",

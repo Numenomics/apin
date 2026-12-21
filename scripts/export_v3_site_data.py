@@ -24,7 +24,17 @@ ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "flywheel" / "baselines"
 DEFAULT_OUT = ROOT / "flywheel" / "public" / "data" / "v3_baseline.json"
 RELEASE_ID = "v3-arena-v1"
-SNAPSHOT_DATE = "2026-12-15T04:50:20Z"
+# Cascade engine commit -> (release, date its cells were published). Artifacts carry the
+# commit; their `cascade_version` diagnostic lags patch releases (v0.6.2 workers report 0.6.0).
+CASCADE_RELEASES = {
+    "4dfd93a": ("v0.6.2", "2026-12-21T21:55:19Z"),
+    "65c0e91": ("v0.6.0", "2026-12-21T21:55:19Z"),
+    "9b07f01": ("v0.5.2", "2026-12-15T11:51:31Z"),
+}
+SNAPSHOT_DATE = CASCADE_RELEASES["4dfd93a"][1]
+# External CPU packages were not re-run for v0.6.2; the PFN report has no date of its own.
+CPU_BASELINE_DATE = "2026-12-17T09:37:05Z"
+PFN_REPORT_DATE = "2026-12-15T04:50:20Z"
 MAX_BASELINE_BYTES = 900_000
 PUBLIC_SOURCES_DIR = ROOT / "flywheel" / "public" / "sources"
 METHOD_SOURCE_FILES: dict[str, tuple[str, str]] = {
@@ -77,6 +87,30 @@ def _detect_access_contract(
     return "blackbox"
 
 
+def cascade_release(git_sha: str | None) -> tuple[str, str] | None:
+    """Return `(version, date)` for a known Cascade engine commit."""
+    return CASCADE_RELEASES.get((git_sha or "")[:7])
+
+
+def _cascade_v06_slug(git_sha: str | None, contract: str) -> str:
+    """`numenomics_cascade_v062_whitebox`, or the bare v0.6 line for an unknown commit."""
+    release = cascade_release(git_sha)
+    version = release[0] if release and release[0].startswith("v0.6.") else "v0.6"
+    return f"numenomics_cascade_{version.replace('.', '')}_{contract}"
+
+
+def method_label(method: str, git_sha: str | None = None) -> str:
+    """Human-readable Cascade name. Mirrors `methodLabel` in public/assets/site.js."""
+    match = re.fullmatch(r"numenomics_cascade_v(\d)(\d)(\d?)_(white|black)box", method)
+    if match:
+        version = ".".join(part for part in match.group(1, 2, 3) if part)
+        return f"Cascade v{version} ({match[4]}-box)"
+    release = cascade_release(git_sha)
+    if method == "numenomics_gpu_t4" and release:
+        return f"Cascade {release[0]} (GPU)"
+    return method
+
+
 def canonical_method(
     raw_m: str,
     git_sha: str | None = None,
@@ -85,10 +119,9 @@ def canonical_method(
     cell: dict[str, Any] | None = None,
 ) -> str:
     base = raw_m.split(":", 1)[0]
-    if base == "numenomics_whitebox":
-        return "numenomics_cascade_v06_whitebox"
-    if base == "numenomics_blackbox":
-        return "numenomics_cascade_v06_blackbox"
+    sha = git_sha or (doc or {}).get("numenomics_git_sha") or ""
+    if base in ("numenomics_whitebox", "numenomics_blackbox"):
+        return _cascade_v06_slug(sha, base.removeprefix("numenomics_"))
     if base == "numenomics":
         diag = (cell or {}).get("diagnostics") if isinstance(cell, dict) else None
         cv = str((diag or {}).get("cascade_version") or (doc or {}).get("cascade_version") or "").lower()
@@ -101,8 +134,7 @@ def canonical_method(
         )
         if is_v06:
             contract = _detect_access_contract(raw_m, cell)
-            return f"numenomics_cascade_v06_{contract}"
-        sha = git_sha or (doc or {}).get("numenomics_git_sha") or ""
+            return _cascade_v06_slug(sha, contract)
         return "numenomics_sota_v050" if sha.startswith("cc4df62") else "numenomics_cascade_v052"
     return raw_m
 
@@ -193,12 +225,18 @@ def _gpu_case(row, run, split, source):
 def _posterior():
     groups = defaultdict(dict)
     dates = {}
+    shas = {}
     devices = {}
 
     def add(profile, method, case, doc):
         cid = case["case_id"]
         source = case["source_file"]
-        dates[source] = doc.get("generated_at") or SNAPSHOT_DATE
+        cascade = method.startswith("numenomics")
+        sha = doc.get("numenomics_git_sha") if cascade else None
+        release = cascade_release(sha)
+        dates[source, method] = doc.get("generated_at") or (release[1] if release else CPU_BASELINE_DATE)
+        if cascade and shas.setdefault((profile, method), sha) != sha:
+            raise ValueError(f"{profile}/{method} mixes engine commits")
         if profile == "gpu-T4":
             devices[source] = doc["gpu"]["nvidia_smi"].split(",")[0]
         suites = ["frontier", "frontier_" + case["split"]]
@@ -288,12 +326,16 @@ def _posterior():
             resolved_contract = "whitebox"
         else:
             resolved_contract = "blackbox"
+        sha = shas.get((profile, method))
+        label = method_label(method, sha)
+        built = f", engine commit {sha[:7]}" if sha else ""
         yield _normalize_run({
             "arena": "posterior", "hardware_profile": profile, "suite": suite, "method": method,
             "role": "contender" if method.startswith("numenomics") else "baseline",
-            "method_summary": f"{method} on {len(rows)} Evaluation Suite target(s) in {profile}/{suite}.",
+            "method_summary": f"{label} on {len(rows)} Evaluation Suite target(s) in {profile}/{suite}{built}.",
+            **({"code_sha": sha} if sha else {}),
             "language": "Rust" if method.startswith("numenomics") else "Python",
-            "created_at": max(dates[c["source_file"]] for c in rows),
+            "created_at": max(dates[c["source_file"], method] for c in rows),
             "primary_score": score, "n_cases": len(rows), "metrics": metrics,
             "niche_scores": {k: statistics.mean(v) for k, v in niches.items()},
             "s_standard": _summary(rows, "s_standard", statistics.mean),
@@ -322,6 +364,7 @@ def _pfn():
             infer = statistics.median(r["warm_ms"] for r in rows) / 1000
             yield _normalize_run({
                 "arena": "amortized", "suite": suite, "method": method, "hardware_profile": "gpu-T4",
+                "created_at": PFN_REPORT_DATE,
                 "role": "contender" if method.startswith("Numenomics") else "baseline",
                 "method_summary": f"{method} on {len(rows)} paired predictive families ({suite}).",
                 "workload": f"repeated({rows[0]['k']})", "primary_score": score,

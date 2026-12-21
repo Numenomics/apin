@@ -818,15 +818,25 @@ def test_suite_snapshot_projects_measured_cases_and_hardware():
 
     assert export.canonical_method("numenomics", "cc4df62", {}) == "numenomics_sota_v050"
     assert export.canonical_method("numenomics:/new/worker", "9b07f01", {}) == "numenomics_cascade_v052"
-    assert export.canonical_method("numenomics_whitebox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v06_whitebox"
-    assert export.canonical_method("numenomics_blackbox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v06_blackbox"
+    assert export.canonical_method("numenomics_whitebox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v062_whitebox"
+    assert export.canonical_method("numenomics_blackbox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v062_blackbox"
+    assert export.canonical_method("numenomics_whitebox", "65c0e91", {}) == "numenomics_cascade_v060_whitebox"
+    assert export.method_label("numenomics_cascade_v062_whitebox") == "Cascade v0.6.2 (white-box)"
     payload = export.build_v3_baseline_payload(keep_full_metrics=True)
+    assert payload["generated_at"] == export.SNAPSHOT_DATE
+    for r in payload["runs"]:
+        if r["method"].startswith("numenomics_cascade_v062_"):
+            assert r["code_sha"].startswith("4dfd93a") and r["created_at"].startswith("2026-12-21")
+        elif r["method"] == "numenomics_gpu_t4":
+            assert r["code_sha"].startswith("9b07f01")
+        else:
+            assert "code_sha" not in r and r["created_at"] < "2026-12-21"
     by_key = {(r["hardware_profile"], r["suite"], r["method"]): r for r in payload["runs"]}
     assert len(by_key) == len(payload["runs"])
     assert "silent_fail" not in json.dumps(payload)
-    method = "numenomics_cascade_v06_whitebox"
-    assert ("cpu-1", "frontier", "numenomics_cascade_v06_blackbox") in by_key
-    assert ("cpu-N", "frontier", "numenomics_cascade_v06_blackbox") in by_key
+    method = "numenomics_cascade_v062_whitebox"
+    assert ("cpu-1", "frontier", "numenomics_cascade_v062_blackbox") in by_key
+    assert ("cpu-N", "frontier", "numenomics_cascade_v062_blackbox") in by_key
     from apin_eval.posteriordb_targets import PDB_SPLITS
     for profile, n in (("cpu-1", 12), ("cpu-N", 19), ("gpu-T4", 3)):
         absent = {cid for split, ids in PDB_SPLITS.items()
