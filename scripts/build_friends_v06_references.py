@@ -248,6 +248,7 @@ def build_one_reference(
     attempts = [
         (chains, tune, draws, target_accept, seed),
         (chains, max(tune, 2000), max(draws, 6000), max(target_accept, 0.995), seed + 101),
+        (chains, max(tune, 2500), max(draws, 10000), max(target_accept, 0.995), seed + 202),
     ]
     best: dict[str, Any] | None = None
     for idx_att, (c_ch, c_tu, c_dr, c_ta, c_sd) in enumerate(attempts):
@@ -334,7 +335,20 @@ def build_one_reference(
     tail_b = (u_chains <= ref_q95[None, None, :]).mean(axis=1)
     tail_mcse = np.maximum(tail_a.std(axis=0, ddof=1), tail_b.std(axis=0, ddof=1)) / math.sqrt(c_ch)
 
-    # Thin chains cleanly for compact storage under apin's 1 MiB git hook limit
+    # Precompute exact raw and asinh-space calibration moments from ALL pre-thinning pool_a draws
+    # (disjoint from pool_b) to eliminate Marchenko-Pastur distortion in WhitenedAsinhTransform.
+    from apin_eval.referee_v2 import AsinhTransform
+
+    full_pool_a = u_chains[:half].reshape(-1, d)
+    calib_mean = full_pool_a.mean(axis=0)
+    calib_cov = np.atleast_2d(np.cov(full_pool_a, rowvar=False))
+    asinh_fit = AsinhTransform.fit(full_pool_a)
+    a_pool_a = asinh_fit.transform(full_pool_a)
+    asinh_center = a_pool_a.mean(axis=0)
+    asinh_cov = np.atleast_2d(np.cov(a_pool_a, rowvar=False))
+
+    # Thin chains cleanly for compact storage while retaining >= 500 draws per half when possible.
+    max_npz_bytes = 4_000_000
     thin = max(1, c_dr // max_store_per_chain)
     stored_chains = u_chains[:, ::thin, :][:, :max_store_per_chain, :]
     stored_a = stored_chains[:half].reshape(-1, d)
@@ -345,7 +359,7 @@ def build_one_reference(
     corr_mcse = float(np.sqrt(np.mean((ref_corr[iu] - corr_b[iu]) ** 2)) / math.sqrt(2.0)) if d > 1 else 0.0
 
     out_path = out_dir / f"{case_id}.npz"
-    min_per_chain = max(36, math.ceil((d + 32) / max(1, half)))
+    min_per_chain = max(64, math.ceil((max(500, d + 32)) / max(1, half)))
     n_keep = stored_chains.shape[1]
     base_chains = stored_chains
     while n_keep >= min_per_chain:
@@ -354,6 +368,13 @@ def build_one_reference(
         np.savez_compressed(
             out_path,
             chains=stored_chains.astype(np.float32),
+            calib_mean=calib_mean,
+            calib_cov=calib_cov.astype(np.float32),
+            asinh_medians=asinh_fit.medians,
+            asinh_scales=asinh_fit.scales,
+            asinh_is_constant=asinh_fit.is_constant,
+            asinh_center=asinh_center,
+            asinh_cov=asinh_cov.astype(np.float32),
             ref_mean=ref_mean,
             ref_sd=ref_sd,
             ref_q05=ref_q05,
@@ -371,9 +392,9 @@ def build_one_reference(
             reparam_parity_bs_err=np.array(parity["max_bs_err"], dtype=np.float64),
         )
         sz = out_path.stat().st_size
-        if sz <= 960_000 or n_keep == min_per_chain:
+        if sz <= max_npz_bytes or n_keep == min_per_chain:
             break
-        n_keep = max(min_per_chain, int(n_keep * (920_000 / sz)))
+        n_keep = max(min_per_chain, int(n_keep * ((max_npz_bytes * 0.95) / sz)))
         if n_keep == idx.size:
             n_keep -= 4
 

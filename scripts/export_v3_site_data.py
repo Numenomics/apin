@@ -49,8 +49,59 @@ PHASES = ("compile_s", "jit_s", "warmup_s", "sampling_s")
 EVALUATION_URL = "https://eval.numenomics.com/"
 
 
-def canonical_method(raw_m: str, git_sha: str | None = None, doc: dict | None = None) -> str:
-    if raw_m == "numenomics" or raw_m.startswith("numenomics:"):
+def _detect_access_contract(
+    raw_m: str,
+    cell: dict[str, Any] | None = None,
+    *,
+    profile: str = "cpu-1",
+) -> str:
+    """Resolve `whitebox` vs `blackbox` without mislabeling white-box CPU runs."""
+    if profile == "gpu-T4":
+        return "whitebox"
+    base = raw_m.split(":", 1)[0]
+    if base == "numenomics_whitebox":
+        return "whitebox"
+    if base == "numenomics_blackbox":
+        return "blackbox"
+    if isinstance(cell, dict):
+        direct = cell.get("access_contract")
+        if direct in ("whitebox", "blackbox"):
+            return str(direct)
+        diag = cell.get("diagnostics") or {}
+        if isinstance(diag, dict):
+            d_ac = diag.get("access_contract")
+            if d_ac in ("whitebox", "blackbox"):
+                return str(d_ac)
+            if isinstance(diag.get("whitebox_active"), bool):
+                return "whitebox" if diag["whitebox_active"] else "blackbox"
+    return "blackbox"
+
+
+def canonical_method(
+    raw_m: str,
+    git_sha: str | None = None,
+    doc: dict | None = None,
+    *,
+    cell: dict[str, Any] | None = None,
+) -> str:
+    base = raw_m.split(":", 1)[0]
+    if base == "numenomics_whitebox":
+        return "numenomics_cascade_v06_whitebox"
+    if base == "numenomics_blackbox":
+        return "numenomics_cascade_v06_blackbox"
+    if base == "numenomics":
+        diag = (cell or {}).get("diagnostics") if isinstance(cell, dict) else None
+        cv = str((diag or {}).get("cascade_version") or (doc or {}).get("cascade_version") or "").lower()
+        arm = str((doc or {}).get("cascade_arm") or "").lower()
+        split = str((doc or {}).get("split") or "")
+        is_v06 = (
+            cv.startswith(("0.6", "v0.6", "cascade_v06"))
+            or arm in ("v06", "v0.6", "cascade_v06")
+            or split == "applied_v06"
+        )
+        if is_v06:
+            contract = _detect_access_contract(raw_m, cell)
+            return f"numenomics_cascade_v06_{contract}"
         sha = git_sha or (doc or {}).get("numenomics_git_sha") or ""
         return "numenomics_sota_v050" if sha.startswith("cc4df62") else "numenomics_cascade_v052"
     return raw_m
@@ -59,8 +110,9 @@ def canonical_method(raw_m: str, git_sha: str | None = None, doc: dict | None = 
 def _normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     arena, profile, suite, method = (raw[k] for k in ("arena", "hardware_profile", "suite", "method"))
     state = raw.get("state", "verified")
+    default_contract = "whitebox" if str(method).endswith("_whitebox") else "blackbox"
     return {
-        "output_contract": "distribution", "access_contract": "blackbox", "workload": "single",
+        "output_contract": "distribution", "access_contract": default_contract, "workload": "single",
         "role": "baseline", "author": "apin-colab-suite", "state": state, "provenance": state,
         "source": "baseline_snapshot", "created_at": SNAPSHOT_DATE, **raw,
         "id": f"snap:{arena}:{profile}:{suite}:{method}",
@@ -168,8 +220,11 @@ def _posterior():
             for raw, cell in methods.items():
                 if cell["status"].get("unavailable") == cell["n"]:
                     continue
-                method = canonical_method(raw, doc.get("numenomics_git_sha"), doc)
-                add(profile, method, _cpu_case(cid, cell, split, source), doc)
+                method = canonical_method(raw, doc.get("numenomics_git_sha"), doc, cell=cell)
+                case_doc = _cpu_case(cid, cell, split, source)
+                if raw.startswith(("numenomics_whitebox", "numenomics_blackbox")) or cell.get("access_contract"):
+                    case_doc["access_contract"] = _detect_access_contract(raw, cell, profile=profile)
+                add(profile, method, case_doc, doc)
     for view, source in GPU_FILES:
         doc = json.loads((COLAB_DIR / source).read_text())
         for run in doc["runs"]:
@@ -224,6 +279,15 @@ def _posterior():
                 )
         if profile == "gpu-T4":
             metrics["hardware_device"] = ", ".join(sorted({devices[c["source_file"]] for c in rows}))
+        case_contracts = {c["access_contract"] for c in rows if c.get("access_contract") in ("whitebox", "blackbox")}
+        if profile == "gpu-T4" or method.endswith("_whitebox"):
+            resolved_contract = "whitebox"
+        elif method.endswith("_blackbox"):
+            resolved_contract = "blackbox"
+        elif case_contracts == {"whitebox"}:
+            resolved_contract = "whitebox"
+        else:
+            resolved_contract = "blackbox"
         yield _normalize_run({
             "arena": "posterior", "hardware_profile": profile, "suite": suite, "method": method,
             "role": "contender" if method.startswith("numenomics") else "baseline",
@@ -235,7 +299,7 @@ def _posterior():
             "s_standard": _summary(rows, "s_standard", statistics.mean),
             "s_precision": _summary(rows, "s_precision", statistics.mean),
             "wall_s_median": _summary(rows, "wall_s"), "evals_median": _summary(rows, "evals"),
-            "eval_digest": "v3-suite-open", "access_contract": "whitebox" if profile == "gpu-T4" else "blackbox",
+            "eval_digest": "v3-suite-open", "access_contract": resolved_contract,
         })
 
 

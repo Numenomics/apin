@@ -153,6 +153,11 @@ class LaneTiming:
     warmup_s: float = 0.0
 
     @property
+    def sample_wall_s(self) -> float:
+        """Warmup + sampling wall time, excluding ahead-of-time density JIT compilation."""
+        return self.warmup_s + self.sampling_s
+
+    @property
     def total_s(self) -> float:
         return self.jit_s + self.warmup_s + self.sampling_s
 

@@ -129,6 +129,29 @@ class RefereeSecret:
 # ---------------------------------------------------------------------------
 
 
+def _ledoit_wolf_cov(a: np.ndarray) -> np.ndarray:
+    """Analytical Ledoit-Wolf (2004) shrinkage covariance toward `(tr(S)/D) * I`."""
+    n, d = a.shape
+    xc = a - a.mean(axis=0, keepdims=True)
+    # Biased sample covariance (MLE) as used by Ledoit & Wolf (2004)
+    s = (xc.T @ xc) / float(n)
+    s = 0.5 * (s + s.T)
+    mu = float(np.trace(s)) / float(d)
+    f = mu * np.eye(d, dtype=np.float64)
+    delta = float(np.sum((s - f) ** 2))
+    if delta <= 1e-30:
+        return s
+    # Compute b_bar^2 = (1/n^2) sum_i || x_i x_i^T - S ||_F^2
+    # Efficiently: ||x_i x_i^T - S||_F^2 = ||x_i||^4 - 2 x_i^T S x_i + ||S||_F^2
+    sq_norm = np.sum(xc * xc, axis=1)
+    quad = np.einsum("ij,jk,ik->i", xc, s, xc)
+    s_frob2 = float(np.sum(s * s))
+    b2 = float(np.mean(sq_norm * sq_norm - 2.0 * quad + s_frob2)) / float(n)
+    shrink = float(np.clip(b2 / delta, 0.0, 1.0))
+    out = (1.0 - shrink) * s + shrink * f
+    return 0.5 * (out + out.T)
+
+
 @dataclass(frozen=True)
 class WhitenedAsinhTransform:
     """Frozen map `z = (asinh((x - m) / s) - c) @ W` with ZCA whitening `W` fit on `ref_calib`."""
@@ -138,14 +161,40 @@ class WhitenedAsinhTransform:
     whitener: np.ndarray
 
     @classmethod
-    def fit(cls, ref_calib: np.ndarray, *, rel_eig_floor: float = 1e-10) -> WhitenedAsinhTransform:
+    def fit(
+        cls,
+        ref_calib: np.ndarray,
+        *,
+        rel_eig_floor: float = 1e-10,
+        asinh_stats: Mapping[str, np.ndarray] | None = None,
+        shrink_cov: bool = False,
+    ) -> WhitenedAsinhTransform:
         x = np.asarray(ref_calib, dtype=np.float64)
-        if x.ndim != 2 or x.shape[0] < x.shape[1] + 2:
-            raise ValueError(f"ref_calib must be (M, D) with M >= D + 2, got {x.shape}")
-        asinh = AsinhTransform.fit(x)
-        a = asinh.transform(x)
-        center = a.mean(axis=0)
-        cov = np.atleast_2d(np.cov(a, rowvar=False))
+        if asinh_stats is not None:
+            medians = np.asarray(asinh_stats["medians"], dtype=np.float64)
+            scales = np.asarray(asinh_stats["scales"], dtype=np.float64)
+            if "is_constant" in asinh_stats:
+                is_constant = np.asarray(asinh_stats["is_constant"], dtype=bool)
+            else:
+                is_constant = scales <= 0.0
+            asinh = AsinhTransform(
+                medians=medians,
+                scales=scales,
+                is_constant=is_constant,
+            )
+            center = np.asarray(asinh_stats["center"], dtype=np.float64)
+            cov = np.atleast_2d(np.asarray(asinh_stats["cov"], dtype=np.float64))
+        else:
+            if x.ndim != 2:
+                raise ValueError(f"ref_calib must be (M, D), got {x.shape}")
+            if not shrink_cov and x.shape[0] < x.shape[1] + 2:
+                raise ValueError(f"ref_calib must be (M, D) with M >= D + 2, got {x.shape}")
+            if shrink_cov and x.shape[0] < 4:
+                raise ValueError(f"ref_calib must be (M, D) with M >= 4, got {x.shape}")
+            asinh = AsinhTransform.fit(x)
+            a = asinh.transform(x)
+            center = a.mean(axis=0)
+            cov = _ledoit_wolf_cov(a) if shrink_cov else np.atleast_2d(np.cov(a, rowvar=False))
         cov = 0.5 * (cov + cov.T)
         evals, evecs = np.linalg.eigh(cov)
         floor = max(float(np.max(evals)), 1e-300) * rel_eig_floor
@@ -690,6 +739,8 @@ class RefereeV2:
         alpha: float = ALPHA,
         null_seed: int = 0,
         shared_reference: bool = True,
+        calib_asinh_stats: Mapping[str, np.ndarray] | None = None,
+        shrink_cov: bool = False,
     ) -> RefereeV2:
         """Freeze the transform on `ref_calib`, summarize `ref_eval`, and calibrate the null.
 
@@ -702,7 +753,11 @@ class RefereeV2:
             raise ValueError(f"ref_calib {calib.shape} and ref_eval {ev.shape} must be (M, D) with equal D")
         if ev.shape[0] < 64:
             raise ValueError("ref_eval needs at least 64 draws")
-        transform = WhitenedAsinhTransform.fit(calib)
+        transform = WhitenedAsinhTransform.fit(
+            calib,
+            asinh_stats=calib_asinh_stats,
+            shrink_cov=shrink_cov,
+        )
         d = transform.dim
         z_calib = transform.transform(calib)
         z_eval = transform.transform(ev)

@@ -5,12 +5,14 @@ every call to the real model `.so` named by `APIN_METER_REAL_SO` and refuses eva
 `APIN_METER_MAX_EVALS`, so the hard evaluation budget is enforced outside the engine, exactly as
 for nutpie and walnutpie.
 
-Counting. The meter keeps its counters in the statics of the process that loaded it. nutpie and
-walnutpie run in this Python process, so `ApinMeter.counts()` reads them directly. The worker is
-a child process, and `libapin_meter.so` has no counts-file export, so the parent cannot read the
-child's counters. `evals` is therefore the worker's own `SotaDiagnostics.total_evals` from the
-`<out>.json` sidecar, and rows carry `evals_source = "worker_diagnostics"`. The budget itself is
-still enforced by the meter, not by the worker.
+Counting. The worker runs in a child process and receives a per-run `APIN_METER_COUNTS_FILE`.
+`libapin_meter.so` atomically flushes ground-truth counters (`log_density_calls`,
+`log_density_grad_calls`, `hvp_calls`, `hessian_calls`, `grad_equiv_evals`, `total_evals`,
+`budget_rejects`) on model destruction and process exit. When that ledger is present,
+`evals` uses the meter's ground-truth count (`evals_source = "apin_meter"`), and
+`worker_reported_evals` + `meter_evals_diff` are recorded alongside it. If the meter library
+is not loaded (e.g., a fake worker in unit tests), counting falls back cleanly to the worker's
+`SotaDiagnostics.total_evals` (`evals_source = "worker_diagnostics"`).
 
 Timing. The real model `.so` is compiled once per bundle before the clock starts (pass `real_so`,
 or let `compile_real_model` run and report it as `compile_seconds`). `wall_seconds` covers only
@@ -37,6 +39,10 @@ from ._meter import compile_real_model, default_meter_path
 DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "cascade_version",
     "output_contract",
+    "access_contract",
+    "evals_source",
+    "worker_reported_evals",
+    "meter_evals_diff",
     "kernel",
     "whitebox_active",
     "whitebox_source_ppl",
@@ -110,6 +116,80 @@ def pinned_cpus(threads: int, *, first_cpu: int | None = None, allowed: Sequence
     return rotated[: max(1, min(int(threads), len(rotated)))]
 
 
+def _read_meter_counts_ledger(path: Path) -> dict[str, int] | None:
+    """Read ground-truth JSON counter ledger written by `libapin_meter.so` if present and valid."""
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if "grad_equiv_evals" not in raw and "total_evals" not in raw and "log_density_grad_calls" not in raw:
+        return None
+    out: dict[str, int] = {}
+    for key in (
+        "log_density_calls",
+        "log_density_grad_calls",
+        "hvp_calls",
+        "hessian_calls",
+        "hessian_grad_equiv",
+        "grad_equiv_evals",
+        "total_evals",
+        "budget_rejects",
+        "nan_inf_rejects",
+    ):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            out[key] = max(0, int(val))
+    return out
+
+
+def _resolve_eval_accounting(
+    diag: dict[str, Any] | None,
+    meter_ledger: dict[str, int] | None,
+    access_contract: str,
+) -> tuple[int, str, int, int | None, dict[str, Any], dict[str, Any]]:
+    """Combine worker diagnostics with ground-truth `libapin_meter.so` counts ledger."""
+    worker_evals = int((diag or {}).get("total_evals", 0) or 0)
+    extra_top: dict[str, Any] = {
+        "access_contract": access_contract,
+        "worker_reported_evals": worker_evals,
+    }
+    if meter_ledger is not None:
+        evals_source = "apin_meter"
+        ld_calls = int(meter_ledger.get("log_density_calls", 0))
+        grad_equiv = int(meter_ledger.get("grad_equiv_evals", meter_ledger.get("log_density_grad_calls", 0)))
+        total_evals = int(meter_ledger.get("total_evals", ld_calls + grad_equiv))
+        meter_diff: int | None = total_evals - worker_evals
+        extra_top["evals_source"] = evals_source
+        extra_top["meter_evals_diff"] = meter_diff
+        extra_top["grad_evals"] = grad_equiv
+        extra_top["density_evals"] = ld_calls
+        if meter_ledger.get("hvp_calls", 0) > 0:
+            extra_top["hvp_evals"] = int(meter_ledger["hvp_calls"])
+        if meter_ledger.get("hessian_calls", 0) > 0:
+            extra_top["hessian_evals"] = int(meter_ledger["hessian_calls"])
+        if "budget_rejects" in meter_ledger:
+            extra_top["meter_budget_rejects"] = int(meter_ledger["budget_rejects"])
+    else:
+        evals_source = "worker_diagnostics"
+        total_evals = worker_evals
+        meter_diff = None
+        extra_top["evals_source"] = evals_source
+        extra_top["meter_evals_diff"] = None
+
+    merged_diag: dict[str, Any] = dict(diag or {})
+    merged_diag["access_contract"] = access_contract
+    merged_diag["evals_source"] = evals_source
+    merged_diag["worker_reported_evals"] = worker_evals
+    if meter_diff is not None:
+        merged_diag["meter_evals_diff"] = meter_diff
+    compact = compact_diagnostics(merged_diag) or {}
+    return total_evals, evals_source, worker_evals, meter_diff, extra_top, compact
+
+
 def _row(status: str, wall: float, compile_s: float, **kw: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "status": status,
@@ -119,6 +199,9 @@ def _row(status: str, wall: float, compile_s: float, **kw: Any) -> dict[str, Any
         "compile_seconds": float(compile_s),
         "evals": 0,
         "evals_source": "worker_diagnostics",
+        "worker_reported_evals": 0,
+        "meter_evals_diff": None,
+        "access_contract": "blackbox",
         "abstain": False,
         "abstain_reason": None,
         "diagnostics": None,
@@ -145,6 +228,7 @@ def run_numenomics_metered_stan(
     worker_cpu: int | None = None,
     config_file: str | Path | None = None,
     bridgestan_module: Any | None = None,
+    whitebox: bool | None = None,
 ) -> dict[str, Any]:
     """Run `numenomics-worker` on one bundle through the meter; return an orchestrator raw row.
 
@@ -183,8 +267,19 @@ def run_numenomics_metered_stan(
         if cpus and hasattr(os, "sched_setaffinity"):
             os.sched_setaffinity(0, set(cpus))
 
+    stan_path = Path(stan_file).resolve()
+    if whitebox is None:
+        want_whitebox = env.get("NUMENOMICS_V06_WHITEBOX", "1").strip() != "0"
+    else:
+        want_whitebox = bool(whitebox)
+    whitebox_enabled = want_whitebox and stan_path.is_file()
+    access_contract = "whitebox" if whitebox_enabled else "blackbox"
+    env["NUMENOMICS_V06_WHITEBOX"] = "1" if whitebox_enabled else "0"
+
     with tempfile.TemporaryDirectory(prefix="apin-numenomics-") as td:
         out_bin = Path(td) / "approx_v2.bin"
+        counts_file = Path(td) / "meter_counts.json"
+        env["APIN_METER_COUNTS_FILE"] = str(counts_file)
         cmd = [
             str(worker),
             "--bridgestan-so", str(meter),
@@ -197,8 +292,7 @@ def run_numenomics_metered_stan(
             "--threads", str(threads),
             "--out", str(out_bin),
         ]
-        stan_path = Path(stan_file).resolve()
-        if stan_path.is_file():
+        if whitebox_enabled:
             cmd += ["--stan-file", str(stan_path)]
         if config_file is not None:
             cmd += ["--config", str(Path(config_file).resolve())]
@@ -219,9 +313,20 @@ def run_numenomics_metered_stan(
                 preexec_fn=_pin if cpus else None,
             )
         except subprocess.TimeoutExpired as exc:
-            return _row("timeout", time.perf_counter() - t0, compile_s, error=f"worker exceeded the hard timeout: {exc}"[:500])
+            meter_ledger = _read_meter_counts_ledger(counts_file)
+            evals, _, _, _, extra_top, compact = _resolve_eval_accounting(None, meter_ledger, access_contract)
+            return _row(
+                "timeout",
+                time.perf_counter() - t0,
+                compile_s,
+                evals=evals,
+                diagnostics=compact,
+                error=f"worker exceeded the hard timeout: {exc}"[:500],
+                **extra_top,
+            )
         wall = time.perf_counter() - t0
 
+        meter_ledger = _read_meter_counts_ledger(counts_file)
         sidecar = Path(f"{out_bin}.json")
         diag: dict[str, Any] | None = None
         if sidecar.is_file():
@@ -229,18 +334,17 @@ def run_numenomics_metered_stan(
                 diag = json.loads(sidecar.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 diag = None
-        compact = compact_diagnostics(diag)
-        evals = int((diag or {}).get("total_evals", 0) or 0)
+        evals, _, _, _, extra_top, compact = _resolve_eval_accounting(diag, meter_ledger, access_contract)
         if proc.returncode != 0 or not out_bin.is_file():
             err = (proc.stderr or proc.stdout or f"worker exited with {proc.returncode}")[-800:]
-            return _row("crash", wall, compile_s, evals=evals, diagnostics=compact, error=err)
+            return _row("crash", wall, compile_s, evals=evals, diagnostics=compact, error=err, **extra_top)
 
         from harness.v2_ipc import ProtocolError, decode_approx_v2_result
 
         try:
             res = decode_approx_v2_result(out_bin.read_bytes(), dim, n_chains * draws_per_chain)
         except ProtocolError as exc:
-            return _row("crash", wall, compile_s, evals=evals, diagnostics=compact, error=f"ProtocolError: {exc}"[:500])
+            return _row("crash", wall, compile_s, evals=evals, diagnostics=compact, error=f"ProtocolError: {exc}"[:500], **extra_top)
         # Some worker versions only attach diagnostics to the IPC result.
         if res.diagnostics_json:
             try:
@@ -249,10 +353,18 @@ def run_numenomics_metered_stan(
                 embedded = None
             if isinstance(embedded, dict):
                 diag = {**embedded, **(diag or {})}
-                compact = compact_diagnostics(diag)
-                evals = int(diag.get("total_evals") or 0)
+                evals, _, _, _, extra_top, compact = _resolve_eval_accounting(diag, meter_ledger, access_contract)
         if res.abstained:
-            return _row("abstain", wall, compile_s, evals=evals, diagnostics=compact, abstain=True, abstain_reason=res.abstain_reason)
+            return _row(
+                "abstain",
+                wall,
+                compile_s,
+                evals=evals,
+                diagnostics=compact,
+                abstain=True,
+                abstain_reason=res.abstain_reason,
+                **extra_top,
+            )
         return _row(
             "ok",
             wall,
@@ -265,6 +377,7 @@ def run_numenomics_metered_stan(
             diagnostics=compact,
             n_chains=int(res.n_chains),
             draws_per_chain=int(res.draws_per_chain),
+            **extra_top,
         )
 
 

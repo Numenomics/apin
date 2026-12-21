@@ -26,25 +26,62 @@ from apin_eval import colab_orchestrator as co
 from apin_eval.friends_v06 import FRIENDS_V06_CASE_IDS
 
 
-def _run_one_shard(args: tuple[dict[str, Any], str, str, list[tuple[int, int | None]], str | None]) -> str:
-    shard_doc, work_dir, out_path, pairs, arm = args
+def _physical_core_pools(threads: int, parallel_shards: int) -> list[list[int]]:
+    """Strictly disjoint physical core CPU pools (no overlapping CPU 0 or SMT siblings)."""
+    pairs = co.cpu_pairs()
+    if not pairs:
+        return [[0]]
+    need = max(1, int(threads))
+    n_par = max(1, int(parallel_shards))
+    if n_par <= 1:
+        # Uncontended sequential run: expose the first `need` physical cores (primary thread each).
+        chosen = [p[0] for p in pairs[:need]]
+        return [chosen]
+    # Assign strictly disjoint chunks of physical cores to each concurrent worker slot.
+    pools: list[list[int]] = []
+    usable = len(pairs)
+    chunk = max(1, min(need, usable // n_par))
+    for slot in range(n_par):
+        lo = slot * chunk
+        hi = lo + chunk
+        if hi > usable:
+            break
+        pools.append([p[0] for p in pairs[lo:hi]])
+    return pools or [[pairs[0][0]]]
+
+
+def _run_one_shard(args: tuple[dict[str, Any], str, str, list[tuple[int, int | None]], list[int], str | None]) -> str:
+    shard_doc, work_dir, out_path, pairs, pin_cpus, arm = args
     os.environ.setdefault("APIN_METER_SO", str((ROOT / "target" / "release" / "libapin_meter.so").resolve()))
     if arm:
         os.environ["NUMENOMICS_CASCADE_ARM"] = arm
+    if pin_cpus and hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, set(pin_cpus))
     res = co.run_worker(shard_doc, Path(work_dir), pairs=pairs)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(res, default=co._json_default), encoding="utf-8")
     return out_path
 
 
-def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v053") -> tuple[str, list[dict[str, Any]]]:
+def _short_method_label(method: str, cascade_label: str) -> str:
+    base = method.split(":", 1)[0]
+    if base == "numenomics_whitebox":
+        return f"{cascade_label}_whitebox"
+    if base == "numenomics_blackbox":
+        return f"{cascade_label}_blackbox"
+    if base in ("numenomics", "bridgestan"):
+        return cascade_label
+    return method
+
+
+def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06") -> tuple[str, list[dict[str, Any]]]:
     """Render per-target gap table and detect any verified silent failures."""
     lines: list[str] = []
     silent_flags: list[dict[str, Any]] = []
     lines.append(
-        "| Target | Method | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean | R-hat | Divs | Wall (s) | Evals |"
+        "| Target | Method | Contract | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean (R̂≤1.05) | R̂≤1.01 | R-hat | Divs | Wall (s) | Evals |"
     )
-    lines.append("| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |")
+    lines.append("| :--- | :--- | :---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |")
 
     for cid in doc["case_ids"]:
         ms = doc.get("per_case", {}).get(cid, {})
@@ -52,22 +89,34 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v053"
             v = ms.get(m)
             if not v:
                 continue
-            short = cascade_label if m.startswith("numenomics") else m
+            short = _short_method_label(m, cascade_label)
+            diag_meta = v.get("diagnostics") or {}
+            contract = v.get("access_contract") or diag_meta.get("access_contract") or "—"
+            status_map = v.get("status") or {}
+            n_seeds = int(v.get("n", 0) or 0)
+            if n_seeds > 0 and status_map.get("unavailable", 0) == n_seeds:
+                lines.append(
+                    f"| `{cid}` | `{short}` | `{contract}` | — | — | — | N/A (unavail) | N/A (unavail) | — | — | — | — |"
+                )
+                continue
+
             bess = (v.get("bias_ess") or {}).get("bias_ess")
             wall = v.get("median_wall_s")
             ev = v.get("median_evals")
             rhat = v.get("median_max_rhat")
             divs = v.get("median_divs")
-            n_seeds = int(v.get("n", 0) or 0)
             clean_list = v.get("seed_diag_clean") or []
             n_clean = sum(1 for x in clean_list if x is True)
+            rhat_list = v.get("seed_max_rhat") or []
+            n_rhat_101 = sum(1 for x in rhat_list if isinstance(x, (int, float)) and math.isfinite(x) and x <= 1.01)
+            rhat_101_cell = f"{n_rhat_101}/{len(rhat_list)}" if rhat_list else "—"
             bess_s = (bess / wall) if (bess is not None and wall and wall > 0) else None
             bess_1k = (1000.0 * bess / ev) if (bess is not None and ev and ev > 0) else None
 
             fmt = lambda x, p=1: f"{x:.{p}f}" if isinstance(x, (int, float)) and math.isfinite(x) else "—"
             lines.append(
-                f"| `{cid}` | `{short}` | {fmt(bess, 1)} | {fmt(bess_s, 2)} | {fmt(bess_1k, 3)} | "
-                f"{n_clean}/{n_seeds} | {fmt(rhat, 3)} | {fmt(divs, 0)} | {fmt(wall, 2)} | {fmt(ev, 0)} |"
+                f"| `{cid}` | `{short}` | `{contract}` | {fmt(bess, 1)} | {fmt(bess_s, 2)} | {fmt(bess_1k, 3)} | "
+                f"{n_clean}/{n_seeds} | {rhat_101_cell} | {fmt(rhat, 3)} | {fmt(divs, 0)} | {fmt(wall, 2)} | {fmt(ev, 0)} |"
             )
 
             # Silent failure detector: max_rhat <= 1.01, 0 divs, materially biased (bias_ess <= 15 or silent_fail)
@@ -82,6 +131,7 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v053"
                     {
                         "case_id": cid,
                         "method": short,
+                        "access_contract": contract,
                         "bias_ess": round(float(bess), 2),
                         "max_rhat": round(float(rhat), 4),
                         "divs": 0 if divs is None else int(divs),
@@ -91,17 +141,54 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v053"
     return "\n".join(lines), silent_flags
 
 
+def _expand_method_spec(spec: str, worker_path: str) -> str:
+    if spec == "numenomics":
+        return f"numenomics:{worker_path}"
+    if spec == "numenomics_whitebox":
+        return f"numenomics_whitebox:{worker_path}"
+    if spec == "numenomics_blackbox":
+        return f"numenomics_blackbox:{worker_path}"
+    return spec
+
+
+def _format_provenance_header(doc: dict[str, Any], *, cascade_label: str) -> str:
+    contracts = sorted(
+        {
+            str(v.get("access_contract") or (v.get("diagnostics") or {}).get("access_contract"))
+            for ms in (doc.get("per_case") or {}).values()
+            for v in ms.values()
+            if (v.get("access_contract") or (v.get("diagnostics") or {}).get("access_contract"))
+        }
+    )
+    lines = [
+        f"# {cascade_label} Metered Baseline Bake-Off (`{doc.get('split')}`)",
+        "",
+        f"- **plan_id:** `{doc.get('plan_id')}`",
+        f"- **split:** `{doc.get('split')}`",
+        f"- **hardware_profile:** `{doc.get('hardware_profile')}`",
+        f"- **numenomics_git_sha:** `{doc.get('numenomics_git_sha')}`",
+        f"- **worker_sha256:** `{doc.get('worker_sha256')}`",
+        f"- **quarantined_shards:** `{doc.get('quarantined_shards')}` (`{doc.get('quarantine_policy')}`)",
+        f"- **access_contract:** `{', '.join(contracts) if contracts else '—'}`",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--split", default="applied_v06")
     p.add_argument("--cases", nargs="*", default=None)
     p.add_argument("--worker", required=True, help="Path to release numenomics-worker binary")
     p.add_argument("--arm", default=None, help="Optional Cascade arm (e.g., v06)")
-    p.add_argument("--methods", nargs="*", default=None, help="Optional subset of methods (use 'numenomics' for worker)")
+    p.add_argument("--dual-mode", action="store_true", help="Run both numenomics_whitebox and numenomics_blackbox on the same plan_id")
+    p.add_argument("--methods", nargs="*", default=None, help="Optional subset of methods ('numenomics', 'numenomics_whitebox', 'numenomics_blackbox')")
     p.add_argument("--n-seeds", type=int, default=4)
     p.add_argument("--n-draws", type=int, default=4000)
     p.add_argument("--threads", type=int, default=4)
-    p.add_argument("--parallel-shards", type=int, default=3)
+    p.add_argument("--parallel-shards", type=int, default=1, help="Number of concurrent shards (default 1 = uncontended sequential)")
+    p.add_argument("--include-quarantined", action="store_true", help="Include drift-quarantined shards in aggregates (default False)")
+    p.add_argument("--allow-dirty", action="store_true", help="Allow running with a dirty numenomics git working tree")
     p.add_argument("--timeout", type=float, default=240.0, help="Per-cell peer timeout seconds")
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/apin-friends-v06-bakeoff"))
     p.add_argument("--out-json", type=Path, default=ROOT / "flywheel" / "baselines" / "sota_bakeoff_friends_v06.json")
@@ -109,8 +196,20 @@ def main() -> None:
     args = p.parse_args()
 
     worker_path = str(Path(args.worker).expanduser().resolve())
+    git_sha = co._resolve_numenomics_git_sha(Path(worker_path))
+    if git_sha and git_sha.endswith("-dirty") and not args.allow_dirty:
+        raise SystemExit(
+            f"Refusing official bake-off on dirty numenomics tree ({git_sha}). "
+            "Commit changes or pass --allow-dirty for exploratory runs."
+        )
+
+    hero_specs = (
+        [f"numenomics_whitebox:{worker_path}", f"numenomics_blackbox:{worker_path}"]
+        if args.dual_mode
+        else [f"numenomics:{worker_path}"]
+    )
     default_methods = [
-        f"numenomics:{worker_path}",
+        *hero_specs,
         "nutpie",
         "cmdstan_diag_e",
         "numpyro",
@@ -118,7 +217,11 @@ def main() -> None:
         "walnutpie",
     ]
     if args.methods:
-        methods = [f"numenomics:{worker_path}" if m == "numenomics" else m for m in args.methods]
+        methods = [_expand_method_spec(m, worker_path) for m in args.methods]
+        if args.dual_mode:
+            for hs in reversed(hero_specs):
+                if hs not in methods:
+                    methods.insert(0, hs)
     else:
         methods = default_methods
     cascade_label = "cascade_v06" if args.arm in ("v06", "cascade_v06", "v0.6") else "cascade_v053"
@@ -127,7 +230,6 @@ def main() -> None:
     bud["peer_timeout_seconds"] = float(args.timeout)
 
     cases = tuple(args.cases) if args.cases else ()
-    # One shard per target model (block_idx % n_cases == case_idx) so each model compiles ONCE across all seeds!
     n_cases = len(cases) if cases else len(FRIENDS_V06_CASE_IDS)
     n_shards = n_cases
 
@@ -144,9 +246,9 @@ def main() -> None:
     args.work_dir.mkdir(parents=True, exist_ok=True)
     (args.work_dir / "plan.json").write_text(json.dumps(plan, indent=1), encoding="utf-8")
 
-    # Assign disjoint CPU ranges for parallel shards
-    n_cpus = os.cpu_count() or 8
-    step = max(args.threads, n_cpus // max(1, args.parallel_shards))
+    # Assign strictly disjoint physical core pools across parallel shards (no SMT overlap).
+    core_pools = _physical_core_pools(args.threads, args.parallel_shards)
+    effective_parallel = min(max(1, int(args.parallel_shards)), len(core_pools))
     shard_jobs = []
     shard_paths = []
     for s in range(n_shards):
@@ -159,29 +261,35 @@ def main() -> None:
             "shard": s,
             "cells": [c.to_json() for c in co.shard_cells(plan, s)],
         }
-        base_cpu = (s % max(1, args.parallel_shards)) * step
-        pairs = [(base_cpu % n_cpus, None)]
-        shard_jobs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), pairs, args.arm))
+        pool = core_pools[s % len(core_pools)]
+        pairs = [(pool[0], None)]
+        shard_jobs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), pairs, pool, args.arm))
 
     t0 = time.perf_counter()
-    print(f"Running {len(shard_jobs)}/{n_shards} shards (parallel={args.parallel_shards}, methods={len(methods)})...", flush=True)
-    if args.parallel_shards <= 1:
+    print(f"Running {len(shard_jobs)}/{n_shards} shards (parallel={effective_parallel}, methods={len(methods)})...", flush=True)
+    if effective_parallel <= 1:
         for job in shard_jobs:
             p_done = _run_one_shard(job)
             print(f"  done {Path(p_done).name} ({time.perf_counter()-t0:.1f}s)", flush=True)
     else:
-        with ProcessPoolExecutor(max_workers=args.parallel_shards) as ex:
+        with ProcessPoolExecutor(max_workers=effective_parallel) as ex:
             futs = {ex.submit(_run_one_shard, job): job[2] for job in shard_jobs}
             for fut in as_completed(futs):
                 p_done = fut.result()
                 print(f"  done {Path(p_done).name} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
     shard_results = [json.loads(p.read_text(encoding="utf-8")) for p in shard_paths]
-    doc = co.collect(plan, shard_results, include_quarantined=True, require_complete=False, max_bytes=None)
+    doc = co.collect(
+        plan,
+        shard_results,
+        include_quarantined=bool(args.include_quarantined),
+        require_complete=False,
+        max_bytes=None,
+    )
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_bytes(co.dump_run(doc))
     table_md, silent = format_gap_table(doc, cascade_label=cascade_label)
-    md_content = "# Friends v0.6 Metered Baseline Bake-Off\n\n" + table_md + "\n"
+    md_content = _format_provenance_header(doc, cascade_label=cascade_label) + table_md + "\n"
     if silent:
         md_content += "\n## Potential Verified Silent Failures\n\n```json\n" + json.dumps(silent, indent=2) + "\n```\n"
     args.out_md.write_text(md_content, encoding="utf-8")
