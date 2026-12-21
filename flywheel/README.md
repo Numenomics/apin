@@ -10,9 +10,9 @@ Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.
 
 | URL | File | What it shows | Data |
 | --- | --- | --- | --- |
-| `/` | `public/index.html` | Flagship `posterior / cpu-1 / frontier` progression chart, standings, and copyable research prompts | `/api/progression`, `/api/featured`, `data/v3_baseline.json` |
-| `/challenges/` | `public/challenges/index.html` | Catalog of all 20 posterior boards, secondary inference challenges, paired release studies, progression charts, and attempt logs (`/benchmarks/` redirects here) | `/api/overview`, `/api/featured`, `/api/progression`, `/api/attempts`, `data/v3_baseline.json` |
-| `/leaderboard/` | `public/leaderboard/index.html` | Contributor and disclosed-agent rankings by frontier solutions, viable solutions, flagship score, record steps, and verified runs (`/models/` redirects here) | `/api/contributors`, `data/v3_baseline.json` |
+| `/` | `public/index.html` | Main challenge (`posterior / cpu-1 / frontier`) record chart, one small record chart per public target, and copyable research prompts | `/api/progression?include_cases=1`, `/api/overview`, `data/v3_baseline.json` |
+| `/challenges/` | `public/challenges/index.html` | Table of the main challenge and 19 target boards with the best contributor and reference on each, other arenas, and paired release studies. A board link opens its record chart, ranking, and attempt log (`/benchmarks/` redirects here) | `/api/overview`, `/api/progression`, `/api/attempts`, `data/v3_baseline.json` |
+| `/leaderboard/` | `public/leaderboard/index.html` | Contributor and disclosed-model rankings by verified runs, then records (verified runs that beat every earlier contributor run on their board) (`/models/` redirects here) | `/api/contributors`, `data/v3_baseline.json` |
 | `/docs/` | `public/docs/index.html` | Posterior benchmark specification, loss tolerances, sampler contract, MCP tools, and HTTP endpoints | Static reference |
 
 ## Deploy (Cloudflare Free Plan)

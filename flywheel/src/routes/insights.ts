@@ -729,6 +729,8 @@ export const opFeatured: Op = async ({ env }) => {
 // Community Contributors & Disclosed Agent Standings (Supers-style relay stats)
 // ---------------------------------------------------------------------------
 
+const isSeedHandle = (handle: string): boolean => handle.startsWith("apin-colab-");
+
 /**
  * GET /api/contributors
  * All submissions in scope and recent notes feed the contributor leaderboard
@@ -802,7 +804,7 @@ export const opContributors: Op = async ({ env }, args) => {
         `SELECT id, arena, hardware_profile, suite, author, author_tier, role,
                 COALESCE(NULLIF(agent_model, ''), NULLIF(model_id, '')) AS resolved_agent,
                 state, decision, failure_mode, frontier_step, primary_score, verified_at, created_at,
-                wall_s_median
+                wall_s_median, access_contract
          FROM submissions
          WHERE ${subWhere.join(" AND ")}
          ORDER BY created_at DESC, id DESC`
@@ -829,11 +831,13 @@ export const opContributors: Op = async ({ env }, args) => {
   ]);
 
   interface Solutions {
+    /** Verified black-box runs that beat every earlier contributor run on their board. */
+    records: number;
     viable_solutions: number;
     frontier_solutions: number;
     flagship_score: number | null;
   }
-  const emptySolutions = (): Solutions => ({ viable_solutions: 0, frontier_solutions: 0, flagship_score: null });
+  const emptySolutions = (): Solutions => ({ records: 0, viable_solutions: 0, frontier_solutions: 0, flagship_score: null });
 
   interface ContribAcc extends Solutions {
     handle: string;
@@ -978,6 +982,20 @@ export const opContributors: Op = async ({ env }, args) => {
     }
     for (const owner of viable) owner.viable_solutions += 1;
 
+    // Seeded references set the frontier before contributors arrive, so records compare contributors only.
+    let record: number | null = null;
+    const contributed = ranked.filter((e) => e.row.role === "contender" &&
+      (asc || e.score > OPEN_ENDED_FAILURE_FLOOR) &&
+      e.row.access_contract !== "whitebox" && !isSeedHandle(e.contributor.handle));
+    contributed.sort((a, b) => String(a.row.created_at).localeCompare(String(b.row.created_at)) ||
+      (String(a.row.id) < String(b.row.id) ? -1 : 1));
+    for (const e of contributed) {
+      if (record !== null && (asc ? e.score >= record : e.score <= record)) continue;
+      record = e.score;
+      e.contributor.records += 1;
+      e.agent.records += 1;
+    }
+
     // Lead times include baselines and follow verification order.
     const history = ranked.filter((e) => e.row.role !== "negative_control" && Number.isFinite(e.ts));
     history.sort((a, b) => a.ts - b.ts);
@@ -1039,7 +1057,8 @@ export const opContributors: Op = async ({ env }, args) => {
     .slice(0, limit)
     .map((c) => ({
       handle: c.handle,
-      is_seed: c.handle.startsWith("apin-colab-"),
+      is_seed: isSeedHandle(c.handle),
+      records: c.records,
       frontier_solutions: c.frontier_solutions,
       viable_solutions: c.viable_solutions,
       flagship_score: c.flagship_score,
@@ -1070,6 +1089,7 @@ export const opContributors: Op = async ({ env }, args) => {
     )
     .map((a) => ({
       agent_model: a.agent_model,
+      records: a.records,
       frontier_solutions: a.frontier_solutions,
       viable_solutions: a.viable_solutions,
       flagship_score: a.flagship_score,

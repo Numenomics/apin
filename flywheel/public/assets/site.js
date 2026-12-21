@@ -29,32 +29,32 @@
   ];
 
   const BOARD_DESCRIPTIONS = [
-    "Estimate the mass of each of two equally weighted Gaussian modes centered at ±(4, 4).",
-    "Sample from a three-component Gaussian mixture with component weights 0.45, 0.35 and 0.20.",
-    "Estimate quantiles and tail probabilities for a correlated Student-t with 1.5 degrees of freedom and infinite variance.",
-    "Recover the neck of Neal’s funnel, with v ∼ N(0, 9) and nine children of conditional variance exp(v).",
-    "Estimate the relative masses of three separated Student-t components with three degrees of freedom.",
-    "Resolve a rotated Gaussian covariance with condition number 10,000.",
-    "Estimate population and group parameters for four groups with 2, 5, 15 and 40 observations.",
-    "Fit ordered cutpoints and crossed subject and item effects under a cumulative logit likelihood.",
-    "Estimate hierarchical signal detection parameters from four subjects’ confidence ratings.",
-    "Fit 24 latent Gaussian process values together with amplitude, length scale and noise.",
-    "Return network parameters for a two-moons classifier. The verifier scores predictions at 40 test inputs.",
-    "Return parameters of a 30–8–1 classifier. Score predictive probabilities on 40 held-out breast cancer examples.",
-    "Return parameters of a 64–8–10 classifier. Score true-class probabilities on 40 held-out digit images.",
-    "posteriordb · Check mixing near small group scales.",
-    "posteriordb · Compare school effects on the same scale as the centered fit.",
-    "posteriordb · Estimate length scale, amplitude and noise.",
-    "posteriordb · Check persistence near the stationarity boundary.",
-    "posteriordb · Check mode occupancy across independent starts.",
-    "posteriordb · Estimate the joint coefficient covariance.",
-    "Open runs get 100,000 evaluations per target on one core across 19 public targets. Official verification applies secret affine transforms and adds 8 sealed targets. The cpu-1 baseline study covers 20 targets.",
+    "Two equal Gaussian modes at ±(4, 4).",
+    "Three Gaussian modes with weights 0.45, 0.35 and 0.20.",
+    "Correlated Student-t, ν = 1.5 (infinite variance).",
+    "v ∼ N(0, 9), nine children with conditional variance exp(v).",
+    "Three separated Student-t modes, ν = 3.",
+    "Rotated Gaussian, condition number 10,000.",
+    "Four groups with 2, 5, 15 and 40 observations.",
+    "Cumulative logit with crossed subject and item effects and ordered cutpoints.",
+    "Hierarchical meta-d' on confidence ratings from four subjects.",
+    "24 latent GP values with amplitude, length scale and noise.",
+    "Two-moons classifier, scored on 40 test inputs.",
+    "30–8–1 classifier, scored on 40 held-out examples.",
+    "64–8–10 classifier, scored on 40 held-out images.",
+    "posteriordb model.",
+    "posteriordb model.",
+    "posteriordb model.",
+    "posteriordb model.",
+    "posteriordb model.",
+    "posteriordb model.",
+    "19 public and 8 sealed targets under secret affine transforms, one CPU core.",
   ];
 
   const SECONDARY_DESCRIPTIONS = {
-    sbi_lighthouse: ["Prism · Lighthouse", "15 families", "Simulation-based posterior inference across 15 families (8 development, 5 sealed, 2 frontier) on fresh datasets. Lower Energy Score wins."],
-    pfn_ppd: ["Epistemic PFN · Joint PPD", "10 families", "Joint posterior predictive distributions vs. PriorLabs TabPFN v2 on 10 matched families. Lower Energy Score wins."],
-    pfn_ppd_blind: ["Epistemic PFN · Blind PPD", "4 families", "Blind-family posterior predictive evaluation across 4 families under a separate training protocol. Lower Energy Score wins."],
+    sbi_lighthouse: ["Prism, Lighthouse", "15 families", "15 simulator families (8 development, 5 sealed, 2 frontier) on fresh datasets."],
+    pfn_ppd: ["Epistemic PFN, Joint PPD", "10 families", "Joint posterior predictives on 10 families vs. PriorLabs TabPFN v2."],
+    pfn_ppd_blind: ["Epistemic PFN, Blind PPD", "4 families", "Blind evaluation on 4 families, separate training protocol."],
   };
 
   const METRICS = {
@@ -74,9 +74,6 @@
     verified_runs: { key: "verified_runs", name: "Verified runs", dir: "up", percent: false },
   };
 
-  const EXTERNAL_SOTA_RE = /^(nutpie|cmdstan|blackjax|bayesflow|bf_|sbi_|walnutpie|numpyro|pathfinder|PriorLabs|EpICL|NGBoost)/i;
-  const NUMENOMICS_REF_RE = /^(numenomics|cascade_repeated$|prism)/i;
-
   const flagship = { arena: "posterior", hardware_profile: "cpu-1", suite: "frontier" };
   const $ = selector => document.querySelector(selector);
   const esc = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
@@ -87,6 +84,19 @@
   const params = r => ({ arena: r.arena, profile: r.hardware_profile, suite: r.suite });
   const isOpen = r => r.arena === "posterior" && BOARDS.some(b => b.suite === r.suite);
   const archived = r => r.arena === "posterior" && /^frontier_(dev|val|holdout|applied|posteriordb|posteriordb_holdout)$/.test(r.suite);
+  // Slugs stay the stable API identity. Mirrors method_label in scripts/export_v3_site_data.py.
+  const methodLabel = name => String(name ?? "").replace(
+    /^numenomics_cascade_v(\d)(\d)(\d?)_(white|black)box$/,
+    (_, major, minor, patch, box) => `Cascade v${[major, minor, patch].filter(Boolean).join(".")} (${box}-box)`
+  ).replace(/^numenomics_gpu_t4$/, "Cascade v0.5.2 (GPU)")
+    .replace(/^cmdstan_(diag|dense)_e$/, "CmdStan ($1)").replace(/^pathfinder$/, "Pathfinder")
+    .replace(/^blackjax_(nuts|smc)(_t4)?$/, (_, kind) => `BlackJAX ${kind.toUpperCase()}`).replace(/^numpyro$/, "NumPyro");
+  // Seeded rows are references measured by Numenomics, not contributor submissions.
+  const isSeed = r => r.role === "baseline" || r.source === "baseline_snapshot" ||
+    String(r.id ?? "").startsWith("snap:") || String(r.author ?? "").startsWith("apin-colab-");
+  const isWhiteBox = r => r.arena === "posterior" && r.access_contract === "whitebox";
+  const access = r => r.arena !== "posterior" ? ""
+    : `<span class="access${isWhiteBox(r) ? " white" : ""}" role="img" aria-label="${isWhiteBox(r) ? "White-box" : "Black-box"}" title="${isWhiteBox(r) ? "White-box: reads the model code" : "Black-box: log density and gradient only"}"></span>`;
   const lower = r => ["sbi", "amortized"].includes(r.arena);
 
   function metricLabel(key) {
@@ -107,10 +117,10 @@
   function describeView(view) {
     const { arena, suite } = view;
     if (suite === "frontier" && view.hardware_profile === "gpu-T4") {
-      return ["Cascade · GPU", "3 workloads", "3 GPU workloads measured on an RTX 5090 (separate from the CPU target panel)."];
+      return ["Cascade, GPU", "3 workloads", "3 GPU workloads on an RTX 5090."];
     }
     if (suite === "frontier" && view.hardware_profile === "cpu-N") {
-      return ["Cascade · Multicore", "27 targets", "Mean Open Score across all 27 targets, adding the 7 applied Friends and BNN models."];
+      return ["Cascade, multicore", "27 targets", "27 targets, including the 7 applied Friends and BNN models."];
     }
     if (isOpen(view)) {
       const i = BOARDS.findIndex(b => b.suite === suite);
@@ -121,20 +131,20 @@
       ];
     }
     if (archived(view)) {
-      const split = suite.slice("frontier_".length).replace("posteriordb_holdout", "posteriordb · Sealed");
-      return ["Cascade · " + split, "Paired study", "Open Scores on matched Evaluation Suite cases for this split."];
+      const split = suite.slice("frontier_".length).replace("posteriordb_holdout", "posteriordb holdout");
+      return ["Cascade, " + split, "Paired study", "Matched Evaluation Suite cases."];
     }
     return SECONDARY_DESCRIPTIONS[suite] ?? SECONDARY_DESCRIPTIONS[arena] ??
-      [suite, "—", "Verified results for this hardware profile."];
+      [suite, "—", "Verified results."];
   }
 
   const viewCategory = v => ({ posterior: 1, sbi: 2, amortized: 3 })[v.arena];
 
   function family(view) {
-    if (view.arena === "sbi") return "Prism · SBI";
-    if (view.arena === "amortized") return "Epistemic PFN · Amortized";
+    if (view.arena === "sbi") return "Prism, SBI";
+    if (view.arena === "amortized") return "Epistemic PFN, Amortized";
     if (archived(view)) return "Paired studies";
-    if (view.suite === "frontier") return "Cascade · Posterior";
+    if (view.suite === "frontier") return "Cascade, Posterior";
     const id = BOARDS.find(b => b.suite === view.suite)?.case_id;
     if (id?.startsWith("friends_")) return "Applied & BNN";
     if (id?.startsWith("pdb_")) return "posteriordb";
@@ -159,57 +169,6 @@
       return [...byId.values()];
     }
     return { views, rows, live, label: live.size ? "Live standings" : saved?.label };
-  }
-
-  /**
-   * Orthogonal reference classification for horizontal chart lines:
-   * - "external": external state-of-the-art packages (NUTS/nutpie, CmdStan, BlackJAX, BayesFlow, sbi)
-   * - "numenomics": seeded Numenomics repository frontier estimators (Cascade, Prism, numenomics_*)
-   * - "benchmark": simple reference baselines (single-chain HMC, Laplace-IS, RWM, naive MC)
-   * Note: a seeded Numenomics contender (such as cascade_sota_rs) keeps role === "contender" while
-   * also returning referenceKind === "numenomics", so it can appear as the dashed repo benchmark line.
-   */
-  function referenceKind(row) {
-    if (!row || row.role === "negative_control") return null;
-    if (row.reference_role === "product" || row.reference_role === "numenomics") return "numenomics";
-    if (row.reference_role === "external_sota" || row.reference_role === "external") return "external";
-    if (row.reference_role === "benchmark") return "benchmark";
-    if (row.reference_role === "contender" || row.reference_role === "none") return null;
-    const m = String(row.method || "").trim();
-    const fam = String(row.method_family || "").trim();
-    if (EXTERNAL_SOTA_RE.test(m) || EXTERNAL_SOTA_RE.test(fam)) return "external";
-    const isSeeded = row.source === "baseline_snapshot" || String(row.id || "").startsWith("snap:") ||
-      String(row.author || "").startsWith("apin-colab-");
-    if (isSeeded && (row.author === "apin-colab-paper" || NUMENOMICS_REF_RE.test(m) || NUMENOMICS_REF_RE.test(fam))) {
-      return "numenomics";
-    }
-    if (row.role === "baseline") return "benchmark";
-    return null;
-  }
-
-  const DEFAULT_PLOT_PREFS = { external: true, numenomics: true, claimed: true, fullRange: false };
-  function loadPlotPrefs() {
-    try {
-      const raw = typeof localStorage !== "undefined" ? localStorage.getItem("apin-plot-v1") : null;
-      if (!raw) return { ...DEFAULT_PLOT_PREFS };
-      const parsed = JSON.parse(raw);
-      return {
-        external: parsed.external !== false,
-        numenomics: parsed.numenomics !== false,
-        claimed: parsed.claimed !== false,
-        fullRange: Boolean(parsed.fullRange),
-      };
-    } catch {
-      return { ...DEFAULT_PLOT_PREFS };
-    }
-  }
-
-  function savePlotPrefs(prefs) {
-    try {
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem("apin-plot-v1", JSON.stringify(prefs));
-      }
-    } catch { /* Session only. */ }
   }
 
   const beats = (candidate, reference, view = candidate) => {
@@ -239,23 +198,6 @@
     return groups;
   }
 
-  // Match seed_v3.py. A simultaneous batch can set at most one record.
-  function markSteps(rows) {
-    const eligible = rows.filter(verified);
-    let best = eligible.filter(r => r.role === "baseline").sort(rank)[0];
-    const contenders = eligible.filter(r => r.role === "contender").sort(chronological);
-    for (const batch of groupBy(contenders, r => r.created_at).values()) {
-      const r = batch.sort(rank)[0];
-      const p = r.primary_score, prev = best?.primary_score;
-      const qualifies = lower(r) ? !best || (p < prev && p <= prev * 0.95 + 1e-12)
-        : !best ? p > -8 : p >= prev + 0.05 - 1e-12;
-      if (qualifies) {
-        r.step = true;
-        best = r;
-      }
-    }
-  }
-
   async function json(path) {
     try {
       const response = await fetch(path, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
@@ -269,7 +211,6 @@
   function snapshot() {
     return snapshotPromise ??= json("/data/v3_baseline.json").then(data => {
       if (!Array.isArray(data?.runs)) return null;
-      for (const group of groupBy(data.runs, viewKey).values()) markSteps(group);
       const generatedAt = data.generated_at?.slice(0, 10);
       return { runs: data.runs, generatedAt, label: `Saved snapshot (${generatedAt || "date unknown"})` };
     });
@@ -342,9 +283,9 @@
   });
 
   window.apin = {
-    $, BOARDS, METRICS, flagship, esc, score, percent, viewKey, params, isOpen, archived, lower,
-    metricLabel, primaryMetric, metric, formatPrimary, describeView, viewCategory, referenceKind,
-    loadPlotPrefs, savePlotPrefs, beats, verified, chronological, rank, groupBy, markSteps,
+    $, BOARDS, METRICS, flagship, esc, score, percent, viewKey, params, isOpen, archived, lower, methodLabel,
+    metricLabel, primaryMetric, metric, formatPrimary, describeView, viewCategory, isSeed, isWhiteBox, access,
+    beats, verified, chronological, rank, groupBy,
     api, snapshot, boardIndex, family, table, switchButtons, copy,
   };
 })();

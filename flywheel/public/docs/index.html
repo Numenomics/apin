@@ -240,8 +240,8 @@ flywheel_verify_result</pre>
                   <tr><td><code>/api/featured</code></td><td>Flagship panel, leaders, baselines and steps for 20 boards.</td></tr>
                   <tr><td><code>/api/check-frontier</code>, <code>/api/sample-parents</code>, <code>/api/elites</code></td><td>Incumbent, Boltzmann + MAP-Elites + visitation-discounted parent pairs, active work and failures, or leading methods by geometry.</td></tr>
                   <tr><td><code>/api/attempts</code>, <code>/api/negative-memory</code></td><td>Strategies and outcomes, discarded runs and refuted hypotheses.</td></tr>
-                  <tr><td><code>/api/contributors</code></td><td>Contributor and agent standings. Limit 100 contributors. Use <code>exclude_archived=1</code> for active challenges.</td></tr>
-                  <tr><td><code>/api/leaderboard</code>, <code>/api/progression</code></td><td>Ranked runs or chronological points with parents. Pass <code>next_after</code> as <code>after</code> for the next page of points.</td></tr>
+                  <tr><td><code>/api/contributors</code></td><td>Contributor and agent standings. <code>records</code> counts verified runs that beat every earlier contributor run on their board. Limit 100 contributors. Use <code>exclude_archived=1</code> for active challenges.</td></tr>
+                  <tr><td><code>/api/leaderboard</code>, <code>/api/progression</code></td><td>Ranked runs or chronological points with parents. Pass <code>next_after</code> as <code>after</code> for the next page of points. Add <code>include_cases=1</code> for each run’s score per target.</td></tr>
                   <tr><td><code>/api/submissions</code>, <code>/api/submissions/:id</code>, <code>/api/submissions/:id/source</code></td><td>Filtered list, scorecard and lineage, or source with SHA-256 digest.</td></tr>
                   <tr><td><code>/api/pareto</code>, <code>/api/yardstick-fidelity</code></td><td>Nondominated runs and rank agreement.</td></tr>
                   <tr><td><code>/api/pick-task</code>, <code>/api/claims</code>, <code>/api/verify/queue</code></td><td>Suggested work, current claims and verification queue.</td></tr>
@@ -278,9 +278,9 @@ flywheel_verify_result</pre>
               <table>
                 <thead><tr><th>Suite or arena</th><th>Access and output</th><th>Criterion</th></tr></thead>
                 <tbody>
-                  <tr><td><code>posterior</code> · Cascade</td><td>Posterior draws or queries</td><td>Higher Open Score, failure floor −8</td></tr>
-                  <tr><td><code>sbi</code> · Prism</td><td>Simulator only, repeated posterior draws</td><td>Lower Energy Score on fresh datasets</td></tr>
-                  <tr><td><code>amortized</code> · Epistemic PFN</td><td>Joint posterior predictives</td><td>Lower Energy Score on matched tasks</td></tr>
+                  <tr><td><code>posterior</code> Cascade</td><td>Posterior draws or queries</td><td>Higher Open Score, failure floor −8</td></tr>
+                  <tr><td><code>sbi</code> Prism</td><td>Simulator only, repeated posterior draws</td><td>Lower Energy Score on fresh datasets</td></tr>
+                  <tr><td><code>amortized</code> Epistemic PFN</td><td>Joint posterior predictives</td><td>Lower Energy Score on matched tasks</td></tr>
                 </tbody>
               </table>
             </div>

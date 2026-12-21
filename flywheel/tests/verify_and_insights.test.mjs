@@ -522,6 +522,16 @@ describe("Flywheel v3 verification leases, Pareto, negative memory, DuoDiscover 
     assert.equal(prog.status, 200);
     const pt2 = prog.json.points.find((p) => p.id === "sub:feat:2");
     assert.deepEqual(pt2.parents, [{ parent: "sub:feat:1", relation: "incumbent" }]);
+    assert.equal("case_scores" in pt2, false);
+
+    // Per-case scores are opt-in
+    await env.DB.prepare("UPDATE submissions SET metrics_json = ? WHERE id = 'sub:feat:2'")
+      .bind(JSON.stringify({ n_cases: 1, diag_clean: 0.5, cases: [{ case_id: "funnel_d10", open_score: 1.25 }] })).run();
+    const cased = await reqJson(env, "GET", "/api/progression?arena=posterior&profile=cpu-1&suite=frontier&include_cases=1");
+    const point = (id) => cased.json.points.find((p) => p.id === id);
+    assert.deepEqual(point("sub:feat:2").case_scores, { funnel_d10: 1.25 });
+    assert.deepEqual(point("sub:feat:2").metrics, { n_cases: 1, debiased_bias_ess: null, diag_clean: 0.5 });
+    assert.deepEqual(point("sub:feat:1").case_scores, {});
 
     // Contributors & disclosed agent standings
     const contrib = await reqJson(env, "GET", "/api/contributors?arena=posterior");
@@ -878,6 +888,8 @@ describe("Verified solutions by view", () => {
     assert.deepEqual(all.agents.map((a) => [a.agent_model, a.frontier_solutions, a.viable_solutions, a.flagship_score]), [
       ["alice", 3, 5, -0.2], ["bob", 0, 1, -0.4], [seed, 0, 0, -1],
     ]);
+    // Records follow submission order among contributors only; seeds and claims never count.
+    assert.deepEqual(all.contributors.map((c) => [c.handle, c.records]), [["alice", 5], ["bob", 1], [seed, 0]]);
     const filtered = (await reqJson(env, "GET", "/api/contributors?arena=posterior&profile=cpu-N")).json;
     assert.deepEqual(filtered.contributors.map((c) => [c.handle, c.flagship_score, c.frontier_solutions]), [["bob", null, 1]]);
   });

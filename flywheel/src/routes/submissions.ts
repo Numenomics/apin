@@ -633,6 +633,14 @@ export const opProgression: Op = async ({ env }, args) => {
     return out(400, { error: "invalid_identifier", field: "suite", rule: ID_RULE });
   }
 
+  // Opt-in, because it reads each run's metrics document.
+  const caseColumns = toNullableBoolInt(args.include_cases) === 1
+    ? `, json_extract(metrics_json, '$.n_cases') AS n_cases,
+         json_extract(metrics_json, '$.debiased_bias_ess') AS debiased_bias_ess,
+         json_extract(metrics_json, '$.diag_clean') AS diag_clean,
+         (SELECT json_group_object(json_extract(c.value, '$.case_id'), json_extract(c.value, '$.open_score'))
+          FROM json_each(submissions.metrics_json, '$.cases') c) AS case_scores`
+    : "";
   const limit = clampLimit(args.limit, LIMITS.progressionLimitDefault, LIMITS.progressionLimitMax);
   const afterRaw = toNullableString(args.after);
   let afterSql = "";
@@ -659,7 +667,7 @@ export const opProgression: Op = async ({ env }, args) => {
                 decision, state, verification_tier,
                 primary_score, claimed_primary_score, claimed_wall_s,
                 s_exploratory, s_standard, s_precision,
-                wall_s_median, frontier_step, delta_summary, method_summary, created_at
+                wall_s_median, frontier_step, delta_summary, method_summary, created_at${caseColumns}
          FROM submissions
          WHERE arena = ? AND hardware_profile = ? AND suite = ? AND ${SUITE_VIEW_SQL} AND state <> 'retracted' ${afterSql}
          ORDER BY created_at ASC, id ASC
@@ -705,6 +713,14 @@ export const opProgression: Op = async ({ env }, args) => {
     next_after: nextAfter,
     points: slice.map((r) => ({
       id: String(r.id),
+      ...(caseColumns && {
+        case_scores: JSON.parse(String(r.case_scores ?? "{}")) as Record<string, number | null>,
+        metrics: {
+          n_cases: toFiniteNumber(r.n_cases),
+          debiased_bias_ess: toFiniteNumber(r.debiased_bias_ess),
+          diag_clean: toFiniteNumber(r.diag_clean),
+        },
+      }),
       method: String(r.method),
       method_family: String(r.method_family),
       role: String(r.role),
