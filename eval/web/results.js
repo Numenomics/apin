@@ -488,6 +488,8 @@ const EvalResults = (() => {
     Object.entries({
       numenomics: "Cascade",
       numenomics_gpu_t4: "Cascade",
+      cascade_v06_blackbox: "Cascade (black-box)",
+      cascade_v06_whitebox: "Cascade (white-box)",
       nutpie: "nutpie",
       walnutpie: "walnutpie",
       cmdstan_diag_e: "CmdStan diag",

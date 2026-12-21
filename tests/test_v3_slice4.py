@@ -43,7 +43,14 @@ def test_v3_baseline_json_schema_and_numeric_sanity() -> None:
     methods = {r["method"] for r in runs}
     assert set(data["arenas"]) == arenas == {"posterior", "sbi", "amortized"}
     assert profiles == {"cpu-1", "cpu-N", "gpu-T4"}
-    assert {"numenomics_cascade_v052", "nutpie", "prism", "PriorLabsTabPFNV2", "NumenomicsPFN"} <= methods
+    assert {
+        "numenomics_cascade_v06_whitebox",
+        "numenomics_cascade_v06_blackbox",
+        "nutpie",
+        "prism",
+        "PriorLabsTabPFNV2",
+        "NumenomicsPFN",
+    } <= methods
 
     seen_ids: set[str] = set()
     for r in runs:

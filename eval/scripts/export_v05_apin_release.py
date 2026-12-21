@@ -36,16 +36,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from harness.models import PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
-REV = "v0.5.3"
-DATE = "2026-12-17"
-LABEL = "Numenomics v0.5.3 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
+REV = "v0.6.2"
+DATE = "2026-12-21"
+LABEL = "Numenomics v0.6.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
-MAX_BYTES = 1_200_000  # eight paired blocks with per-seed diagnostic evidence
+MAX_BYTES = 1_500_000  # paired blocks with dual-mode white-box/black-box and per-seed diagnostic evidence
 MAX_SBI_BYTES = 180_000
 MAX_PFN_BYTES = 150_000
-MAX_CASCADE_VERSIONS_BYTES = 450_000
+MAX_CASCADE_VERSIONS_BYTES = 750_000
 
 EVAL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_APIN_DIR = EVAL_ROOT.parent / "flywheel" / "baselines"
@@ -111,6 +111,11 @@ FRIENDS = ("applied", "sota_bakeoff_friends_applied.json")
 NUMENOMICS_WORKER = "numenomics:/content/numenomics/target/release/numenomics-worker"
 METHOD_ALIASES = {NUMENOMICS_WORKER: "numenomics"}
 CPU_HERO, CPU_COMPARATOR = "numenomics", "nutpie"
+CPU_BLACKBOX = "cascade_v06_blackbox"
+RELEASE_METHOD_MAP = {
+    "numenomics_whitebox": (CPU_HERO, "whitebox"),
+    "numenomics_blackbox": (CPU_BLACKBOX, "blackbox"),
+}
 GPU_HERO, GPU_COMPARATOR = "numenomics_gpu_t4", "blackjax_nuts_t4"
 GPU_METHODS = (GPU_COMPARATOR, GPU_HERO)
 
@@ -218,6 +223,14 @@ def canonical_method(raw: str) -> str:
     if not method or ":" in method or "/" in method:
         raise ValueError(f"method id {raw!r} has no canonical form")
     return method
+
+
+def _release_method(raw: str) -> tuple[str, str | None]:
+    """Map dual-mode worker specs to unified release ids and access contracts."""
+    base = canonical_method(raw)
+    if base in RELEASE_METHOD_MAP:
+        return RELEASE_METHOD_MAP[base]
+    return base, None
 
 
 def _read(path: pathlib.Path) -> Any:
@@ -539,19 +552,22 @@ def cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[str, An
     cells = decode_cells(doc, name)
     cross_check(doc, cells, name)
     sizes = iid_sizes_for(int(doc.get("n_draws") or 1000))
-    methods = [canonical_method(m) for m in doc["methods"]]
+    resolved = [_release_method(m) for m in doc["methods"]]
+    methods = [m for m, _ in resolved]
     if len(set(methods)) != len(methods):
         raise ValueError(f"{name}: canonical method ids collide")
     targets = []
     for case in doc["case_ids"]:
         out: dict[str, Any] = {}
         bias: dict[str, float | None] = {}
-        for raw_method, method in zip(doc["methods"], methods):
+        for raw_method, (method, contract) in zip(doc["methods"], resolved):
             if all(r["status"] == "unavailable" for r in cells[case, raw_method]):
                 continue
             out[method], bias[method] = cpu_cell(
                 doc["per_case"][case][raw_method], cells[(case, raw_method)], sizes=sizes
             )
+            if contract is not None:
+                out[method]["apin"]["access_contract"] = contract
         targets.append({
             "suite": suite, "target": case, "dim": dim_of(case), "locked_ood": suite.endswith("/posteriordb_holdout"),
             "methods": out, "rel": rel_block(bias, CPU_HERO, CPU_COMPARATOR),
@@ -676,17 +692,19 @@ def friends_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
     case_ids = doc["case_ids"]
     if sorted(case_ids) != sorted(CLASSICAL_FRIENDS + BNN_FRIENDS):
         raise ValueError(f"{name}: cases {case_ids} are not the seven Friends models")
-    methods = [canonical_method(m) for m in doc["methods"]]
+    resolved = [_release_method(m) for m in doc["methods"]]
     classical: list[dict[str, Any]] = []
     nn: list[dict[str, Any]] = []
     posterior: list[dict[str, Any]] = []
     for case in case_ids:  # file order
         built: dict[str, tuple[dict[str, Any], dict[str, Any], float | None]] = {}
-        for raw_method, method in zip(doc["methods"], methods):
+        for raw_method, (method, contract) in zip(doc["methods"], resolved):
             agg = doc["per_case"][case][raw_method]
             if all(r["status"] == "unavailable" for r in cells[case, raw_method]):
                 continue
             cell, bias = cpu_cell(agg, cells[(case, raw_method)], sizes=sizes)
+            if contract is not None:
+                cell["apin"]["access_contract"] = contract
             built[method] = (cell, agg, bias)
         if case in BNN_FRIENDS:
             for method, (cell, agg, _) in built.items():
@@ -1191,7 +1209,7 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
             targets.append(target)
 
     host_meta: dict[str, Any] = {}
-    engine_meta: dict[str, Any] = {"version": "0.5.3"}
+    engine_meta: dict[str, Any] = {"version": REV.lstrip("v")}
     detected_seeds: list[int] = []
     raw_aliases: dict[str, str] = dict(METHOD_ALIASES)
 
@@ -1218,8 +1236,9 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
         doc, suite = load_run_dynamic(apin_dir / name, expected_split, expected_prof, require_complete=require_complete)
         detected_seeds.append(doc_seeds(doc))
         for raw_m in doc["methods"]:
-            if str(raw_m).startswith("numenomics:"):
-                raw_aliases[str(raw_m)] = "numenomics"
+            rm = str(raw_m)
+            if rm.startswith(("numenomics:", "numenomics_whitebox:", "numenomics_blackbox:")):
+                raw_aliases[rm] = _release_method(rm)[0]
         if doc.get("numenomics_git_sha") and not engine_meta.get("numenomics_git_sha"):
             engine_meta["numenomics_git_sha"] = doc["numenomics_git_sha"]
         if doc.get("worker_sha256") and not engine_meta.get("worker_sha256"):
@@ -1230,7 +1249,7 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
                 for rk, hk in (("cpu_model", "cpu_model"), ("physical_cores", "physical_cores"), ("cpu_count", "logical_cpus")):
                     if rt.get(rk) and hk not in host_meta:
                         host_meta[hk] = rt[rk]
-        canonical = [canonical_method(m) for m in doc["methods"]]
+        canonical = [m for m, _ in (_release_method(x) for x in doc["methods"])]
         if cpu_methods is not None and canonical != cpu_methods:
             raise ValueError(f"{name}: methods {canonical} differ from the earlier documents {cpu_methods}")
         cpu_methods = canonical
