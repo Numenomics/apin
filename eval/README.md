@@ -4,11 +4,11 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 
 ## Releases
 
-**Numenomics v0.6.2 (`v0.6.2.json`)** reads measured 8-block dual-mode (`numenomics` white-box hero + `cascade_v06_blackbox` peer) evaluation studies from `flywheel/baselines/`, with `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
-- **Cascade**: `cpu-1` (20 targets), `cpu-4` (27 targets including 7 applied & BNN models and 8 `posteriordb` models), and GPU workloads (`gpu-T4` lane on RTX 5090), plus the standalone v0.6 applied textbook suite (`flywheel/baselines/sota_bakeoff_friends_v06_v062.json`).
-- **Cascade versions (`v0.6.2_cascade_versions.json`)**: Paired 8-block comparison of Cascade `v0.2.0` through `v0.5.3`, `v0.6.0-blackbox`, `v0.6.0-whitebox`, `v0.6.2-blackbox`, and `v0.6.2` against `nutpie`.
-- **Prism (`v0.6.2_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
-- **Epistemic PFN (`v0.6.2_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
+**Numenomics v0.7.0 (`v0.7.0.json`)** reads measured 8-block dual-mode (`numenomics` white-box hero + `cascade_v06_blackbox` peer) evaluation studies from `flywheel/baselines/` (recording ordinary bulk/tail ESS alongside Bias-ESS), with `v0.6.2`, `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
+- **Cascade**: `cpu-1` (20 targets), `cpu-4` (34 targets including 4 applied hierarchical/GP models, 7 textbook applied models from `sota_bakeoff_friends_v06_v070.json`, 3 BNN models, and 8 `posteriordb` models), and GPU workloads (`gpu-T4` lane on RTX 5090).
+- **Cascade versions (`v0.7.0_cascade_versions.json`)**: Paired comparison of Cascade `v0.2.0` through `v0.5.3`, `v0.6.0`, `v0.6.2`, `v0.7.0-blackbox`, and `v0.7.0` against `nutpie`.
+- **Prism (`v0.7.0_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
+- **Epistemic PFN (`v0.7.0_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
 
 Use `--require-complete` on the release exporter to require all four `posteriordb` studies and check seed coverage before publication.
 

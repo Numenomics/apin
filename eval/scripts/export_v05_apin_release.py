@@ -36,9 +36,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from harness.models import PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
-REV = "v0.6.2"
-DATE = "2026-12-21"
-LABEL = "Numenomics v0.6.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
+REV = "v0.7.0"
+DATE = "2026-12-22"
+LABEL = "Numenomics v0.7.0 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
@@ -107,6 +107,7 @@ GPU_FILES = (
     ("gpu-T4/holdout", "sota_bakeoff_gput4_holdout.json"),
 )
 FRIENDS = ("applied", "sota_bakeoff_friends_applied.json")
+TEXTBOOK_FRIENDS = ("applied_v06", "sota_bakeoff_friends_v06_v070.json")
 
 NUMENOMICS_WORKER = "numenomics:/content/numenomics/target/release/numenomics-worker"
 METHOD_ALIASES = {NUMENOMICS_WORKER: "numenomics"}
@@ -122,6 +123,12 @@ GPU_METHODS = (GPU_COMPARATOR, GPU_HERO)
 CLASSICAL_FRIENDS = (
     "friends_few_group_j4", "friends_ordinal_j5_k4",
     "friends_hmetad_sdt", "friends_gp_lengthscale_funnel",
+)
+TEXTBOOK_MODELS = (
+    "friends_horseshoe_sparse", "friends_pk_ode_hier",
+    "friends_meas_error_missing", "friends_dyadic_network",
+    "friends_weibull_survival", "friends_mrp_crossed_logistic",
+    "friends_hmm_regime",
 )
 BNN_FRIENDS = ("friends_bnn_xor_moons", "friends_breast_cancer_bnn", "friends_digits_bnn")
 
@@ -1155,7 +1162,7 @@ def build_summary(targets: list[dict[str, Any]], friends: dict[str, Any] | None 
                 "headline": f"{app_ok}/{app_tot}",
                 "wins": app_ok, "total": app_tot,
                 "sub": f"Classical ÷nutpie {cl_med} · BNN reliable {bnn_ok}/{len(hero_bnn)}",
-                "criterion": "Referee v2 reliable models on 4 classical hierarchical/GP models and 3 BNN predictive tasks",
+                "criterion": f"Referee v2 reliable models on {len(hero_cl)} applied & textbook models and {len(hero_bnn)} BNN predictive tasks",
             })
 
     entries += [{
@@ -1294,6 +1301,41 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
         "file": name, "suite": friends_suite, "schema": RUN_SCHEMA, "plan_id": friends_doc.get("plan_id"),
         "n_cells": len(friends_doc["cells"]), "max_drift": _max_drift(friends_doc),
     })
+
+    expected_tb_split, tb_name = TEXTBOOK_FRIENDS
+    if (apin_dir / tb_name).is_file():
+        tb_doc, tb_suite = load_run_dynamic(apin_dir / tb_name, expected_tb_split, require_complete=require_complete)
+        record_budget(tb_doc, tb_name)
+        tb_cells = decode_cells(tb_doc, tb_name)
+        cross_check(tb_doc, tb_cells, tb_name)
+        tb_sizes = iid_sizes_for(int(tb_doc.get("n_draws") or 1000))
+        if sorted(tb_doc["case_ids"]) != sorted(TEXTBOOK_MODELS):
+            raise ValueError(f"{tb_name}: cases {tb_doc['case_ids']} are not the seven textbook models")
+        tb_resolved = [_release_method(m) for m in tb_doc["methods"]]
+        for case in tb_doc["case_ids"]:
+            built: dict[str, tuple[dict[str, Any], dict[str, Any], float | None]] = {}
+            for raw_method, (method, contract) in zip(tb_doc["methods"], tb_resolved):
+                agg = tb_doc["per_case"][case][raw_method]
+                if all(r["status"] == "unavailable" for r in tb_cells[case, raw_method]):
+                    continue
+                cell, bias = cpu_cell(agg, tb_cells[(case, raw_method)], sizes=tb_sizes)
+                if contract is not None:
+                    cell["apin"]["access_contract"] = contract
+                built[method] = (cell, agg, bias)
+            bias_map = {method: raw for method, (_, _, raw) in built.items()}
+            for method, (cell, _, _) in built.items():
+                row: dict[str, Any] = {"model": case, "method": method, **cell}
+                if method == CPU_HERO:
+                    rel = rel_block(bias_map, CPU_HERO, CPU_COMPARATOR)
+                    if rel:
+                        row["rel"] = rel
+                friends["classical"].append(row)
+            friends["classical_models"].append(case)
+        friends["n_classical"] = len(friends["classical_models"])
+        sources.append({
+            "file": tb_name, "suite": tb_suite, "schema": RUN_SCHEMA, "plan_id": tb_doc.get("plan_id"),
+            "n_cells": len(tb_doc["cells"]), "max_drift": _max_drift(tb_doc),
+        })
 
     has_prism_sbi = (apin_dir / PRISM_SBI_FILE).is_file()
     if has_prism_sbi:
@@ -1562,6 +1604,13 @@ def build_cascade_versions(apin_dir: pathlib.Path, release_payload: dict[str, An
         "friends_ordinal_j5_k4": 17,
         "friends_hmetad_sdt": 22,
         "friends_gp_lengthscale_funnel": 27,
+        "friends_horseshoe_sparse": 244,
+        "friends_pk_ode_hier": 49,
+        "friends_meas_error_missing": 199,
+        "friends_dyadic_network": 188,
+        "friends_weibull_survival": 57,
+        "friends_mrp_crossed_logistic": 95,
+        "friends_hmm_regime": 42,
         "friends_bnn_xor_moons": 28,
         "friends_breast_cancer_bnn": 259,
         "friends_digits_bnn": 612,
@@ -1570,7 +1619,11 @@ def build_cascade_versions(apin_dir: pathlib.Path, release_payload: dict[str, An
     for target in ordered_friends:
         split = "bnn" if target in BNN_FRIENDS else "classical"
         methods = friends_by_model.get(target) or {}
-        versions_map = dict(hist_cells.get((f_lane, "applied", target), {}))
+        versions_map = dict(
+            hist_cells.get((f_lane, "applied", target))
+            or hist_cells.get((f_lane, "applied_v06", target))
+            or {}
+        )
         latest_cell = _method_cell_from_release(methods.get(CPU_HERO), n_seeds=n_seeds)
         if latest_cell is not None:
             versions_map[REV] = latest_cell

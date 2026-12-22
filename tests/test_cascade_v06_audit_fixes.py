@@ -357,6 +357,35 @@ def test_export_v3_and_v06_dual_mode_access_contract_and_labeling() -> None:
     assert exp_v3.canonical_method("numenomics:/w", git_sha="9b07f01") == "numenomics_cascade_v052"
     assert exp_v3.canonical_method("numenomics:/w", git_sha="cc4df62") == "numenomics_sota_v050"
 
+    # Cascade v0.7.0 is recognized cleanly (never misclassified as v052 or v06).
+    for cv in ("0.7.0", "0.7", "v0.7.0", "v0.7", "cascade_v07"):
+        assert (
+            exp_v3.canonical_method("numenomics:/w", doc={"cascade_version": cv}, cell={"diagnostics": {"whitebox_active": True}})
+            == "numenomics_cascade_v07_whitebox"
+        )
+        assert (
+            exp_v3.canonical_method("numenomics:/w", doc={"cascade_version": cv}, cell={"diagnostics": {"whitebox_active": False}})
+            == "numenomics_cascade_v07_blackbox"
+        )
+        assert (
+            exp_v3.canonical_method("numenomics_whitebox:/w", doc={"cascade_version": cv})
+            == "numenomics_cascade_v07_whitebox"
+        )
+        assert (
+            exp_v3.canonical_method("numenomics_blackbox:/w", doc={"cascade_version": cv})
+            == "numenomics_cascade_v07_blackbox"
+        )
+    assert (
+        exp_v3.canonical_method(
+            "numenomics:/w",
+            doc={"split": "applied_v06"},
+            cell={"diagnostics": {"cascade_version": "0.7.0", "whitebox_active": True}},
+        )
+        == "numenomics_cascade_v07_whitebox"
+    )
+    assert exp_v3.method_label("numenomics_cascade_v07_whitebox") == "Cascade v0.7 (white-box)"
+    assert exp_v3.method_label("numenomics_cascade_v07_blackbox") == "Cascade v0.7 (black-box)"
+
     # Dual-mode v0.6.0 release export preserves both modes side-by-side.
     doc = {
         "schema": "apin.run.v1",
