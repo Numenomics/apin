@@ -460,6 +460,8 @@ def test_bnn_permuted_chains_functional_vs_weight_diagnostics(tmp_path: Path) ->
         "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
     }
 
+    captured_draws: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
     def _permuted_runner(cell: co.Cell, plan_doc: Any, bundle_dir: Path, cpus: Any) -> dict[str, Any]:
         data = json.loads((bundle_dir / "data.json").read_text())
         a, b = np.asarray(data["A"]), np.asarray(data["b"])
@@ -471,8 +473,11 @@ def test_bnn_permuted_chains_functional_vs_weight_diagnostics(tmp_path: Path) ->
             perm, signs = symmetries[c]
             raw_c = mu[None, :] + scale * local_rng.normal(size=(per_chain, bnn.dim))
             chains_u[c] = np.stack([_apply_bnn_symmetry(bnn, row, perm, signs) for row in raw_c], axis=0)
+        captured_draws[cell.seed] = (chains_u, bnn.forward_predictive(chains_u))
         z = np.linalg.solve(a, (chains_u.reshape(-1, bnn.dim) - b).T).T.reshape(chains_u.shape)
         return {"status": "ok", "draws": z, "wall_seconds": 0.25, "evals": 0}
+
+    from apin_eval.referee_v2 import run_diagnostics
 
     res = co.run_worker(shard, tmp_path / "wperm", method_runner=_permuted_runner, probe=lambda: 1.0, pairs=[(0, None)])
     for row in res["rows"]:
@@ -483,6 +488,12 @@ def test_bnn_permuted_chains_functional_vs_weight_diagnostics(tmp_path: Path) ->
         assert row["functional_diag_clean"] is True
         assert row["max_rhat"] == row["functional_max_rhat"]
         assert row["diag_clean"] is True
+        chains_u, pred = captured_draws[row["seed"]]
+        func_d = run_diagnostics(pred)
+        weight_d = run_diagnostics(chains_u)
+        assert row["min_ess_bulk"] == func_d["min_ess_bulk"]
+        assert row["min_ess_tail"] == func_d["min_ess_tail"]
+        assert row["min_ess_bulk"] > weight_d["min_ess_bulk"]
         ps = row["diagnostics"]["predictive_summary"]
         for k in ("elpd", "mean_nll", "brier", "accuracy", "ece", "nll_gain_per_s", "ece_gain_per_s", "nll_x_wall_s", "ece_x_wall_s"):
             assert k in ps and np.isfinite(ps[k]), (k, ps)
@@ -501,6 +512,10 @@ def test_bnn_permuted_chains_functional_vs_weight_diagnostics(tmp_path: Path) ->
     assert pc["seed_weight_diag_clean"] == [False, False]
     assert pc["median_functional_max_rhat"] <= 1.05
     assert pc["seed_functional_diag_clean"] == [True, True]
+    assert pc["seed_min_ess_bulk"] == [r["min_ess_bulk"] for r in sorted(res["rows"], key=lambda r: r["seed"])]
+    assert pc["median_min_ess_bulk"] == float(np.median(pc["seed_min_ess_bulk"]))
+    assert pc["seed_min_ess_tail"] == [r["min_ess_tail"] for r in sorted(res["rows"], key=lambda r: r["seed"])]
+    assert pc["median_min_ess_tail"] == float(np.median(pc["seed_min_ess_tail"]))
     assert all(k in pc["predictive_summary"] and np.isfinite(pc["predictive_summary"][k]) for k in (
         "elpd", "mean_nll", "brier", "accuracy", "ece",
         "nll_gain_per_s", "ece_gain_per_s", "nll_x_wall_s", "ece_x_wall_s",

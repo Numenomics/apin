@@ -92,11 +92,32 @@ def cascade_release(git_sha: str | None) -> tuple[str, str] | None:
     return CASCADE_RELEASES.get((git_sha or "")[:7])
 
 
+def _cascade_version_line(
+    doc: dict | None = None,
+    cell: dict[str, Any] | None = None,
+) -> str | None:
+    """Detect the declared Cascade minor line (`v0.7`, `v0.6`) from diagnostics/arm/split."""
+    diag = (cell or {}).get("diagnostics") if isinstance(cell, dict) else None
+    cv = str((diag or {}).get("cascade_version") or (doc or {}).get("cascade_version") or "").lower()
+    arm = str((doc or {}).get("cascade_arm") or "").lower()
+    split = str((doc or {}).get("split") or "")
+    if cv.startswith(("0.7", "v0.7", "cascade_v07")) or arm in ("v07", "v0.7", "cascade_v07"):
+        return "v0.7"
+    if cv.startswith(("0.6", "v0.6", "cascade_v06")) or arm in ("v06", "v0.6", "cascade_v06") or split == "applied_v06":
+        return "v0.6"
+    return None
+
+
+def _cascade_slug(line: str, git_sha: str | None, contract: str) -> str:
+    """`numenomics_cascade_v062_whitebox`, or the bare minor line (e.g. `v0.7`) for an unknown commit."""
+    release = cascade_release(git_sha)
+    version = release[0] if release and release[0].startswith(f"{line}.") else line
+    return f"numenomics_cascade_{version.replace('.', '')}_{contract}"
+
+
 def _cascade_v06_slug(git_sha: str | None, contract: str) -> str:
     """`numenomics_cascade_v062_whitebox`, or the bare v0.6 line for an unknown commit."""
-    release = cascade_release(git_sha)
-    version = release[0] if release and release[0].startswith("v0.6.") else "v0.6"
-    return f"numenomics_cascade_{version.replace('.', '')}_{contract}"
+    return _cascade_slug("v0.6", git_sha, contract)
 
 
 def method_label(method: str, git_sha: str | None = None) -> str:
@@ -120,21 +141,13 @@ def canonical_method(
 ) -> str:
     base = raw_m.split(":", 1)[0]
     sha = git_sha or (doc or {}).get("numenomics_git_sha") or ""
+    line = _cascade_version_line(doc, cell)
     if base in ("numenomics_whitebox", "numenomics_blackbox"):
-        return _cascade_v06_slug(sha, base.removeprefix("numenomics_"))
+        return _cascade_slug(line or "v0.6", sha, base.removeprefix("numenomics_"))
     if base == "numenomics":
-        diag = (cell or {}).get("diagnostics") if isinstance(cell, dict) else None
-        cv = str((diag or {}).get("cascade_version") or (doc or {}).get("cascade_version") or "").lower()
-        arm = str((doc or {}).get("cascade_arm") or "").lower()
-        split = str((doc or {}).get("split") or "")
-        is_v06 = (
-            cv.startswith(("0.6", "v0.6", "cascade_v06"))
-            or arm in ("v06", "v0.6", "cascade_v06")
-            or split == "applied_v06"
-        )
-        if is_v06:
+        if line is not None:
             contract = _detect_access_contract(raw_m, cell)
-            return _cascade_v06_slug(sha, contract)
+            return _cascade_slug(line, sha, contract)
         return "numenomics_sota_v050" if sha.startswith("cc4df62") else "numenomics_cascade_v052"
     return raw_m
 

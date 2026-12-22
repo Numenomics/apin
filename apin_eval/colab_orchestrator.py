@@ -1777,7 +1777,7 @@ def collect(
         if any(v is not None for v in seed_rhat):
             per_cell[cid][m]["seed_max_rhat"] = seed_rhat
             per_cell[cid][m]["median_max_rhat"] = float(np.median([v for v in seed_rhat if v is not None]))
-        for field in ("functional_max_rhat", "weight_max_rhat"):
+        for field in ("min_ess_bulk", "min_ess_tail", "functional_max_rhat", "weight_max_rhat"):
             vals = [float(r[field]) if r.get(field) is not None else None for r in avail_sorted]
             if any(v is not None for v in vals):
                 per_cell[cid][m][f"seed_{field}"] = vals

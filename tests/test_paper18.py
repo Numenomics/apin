@@ -200,14 +200,61 @@ def test_phase_metadata(tmp_path):
 
 def test_diagnostics_are_independent_of_accuracy_and_execution():
     x = np.random.default_rng(42).normal(size=(4, 500, 2))
-    assert run_diagnostics(x)["diag_clean"] is True
-    assert run_diagnostics(x, divergences=1)["diag_clean"] is False
-    assert run_diagnostics(x[:1])["diag_clean"] is None
-    assert run_diagnostics(x[:, :3])["diag_clean"] is False
-    assert run_diagnostics(x, np.zeros(2000))["diag_clean"] is None
-    assert run_diagnostics(x * 0)["diag_clean"] is False
+    ok = run_diagnostics(x)
+    assert ok["diag_clean"] is True
+    assert isinstance(ok["min_ess_bulk"], float) and ok["min_ess_bulk"] > 500.0
+    assert isinstance(ok["min_ess_tail"], float) and ok["min_ess_tail"] > 500.0
+    div = run_diagnostics(x, divergences=1)
+    assert div["diag_clean"] is False
+    assert div["max_rhat"] == ok["max_rhat"]
+    assert div["min_ess_bulk"] == ok["min_ess_bulk"]
+    assert div["min_ess_tail"] == ok["min_ess_tail"]
+    single = run_diagnostics(x[:1])
+    assert single["diag_clean"] is None
+    assert single.get("min_ess_bulk") is None and single.get("min_ess_tail") is None
+    short = run_diagnostics(x[:, :3])
+    assert short["diag_clean"] is False
+    assert short["max_rhat"] is None and short["min_ess_bulk"] is None and short["min_ess_tail"] is None
+    unweighted = run_diagnostics(x, np.zeros(2000))
+    assert unweighted["diag_clean"] is None
+    assert unweighted.get("min_ess_bulk") is None and unweighted.get("min_ess_tail") is None
+    const = run_diagnostics(x * 0)
+    assert const["diag_clean"] is False
+    assert const["min_ess_bulk"] == 0.0 and const["min_ess_tail"] == 0.0
     collapsed = run_diagnostics(None, np.r_[0., np.full(1999, -np.inf)])
     assert collapsed == {"diag_clean": False, "pareto_k": None, "kish_ess": 1.0}
+
+
+def test_collect_records_seed_and_median_ess(monkeypatch):
+    plan = co.make_plan(["exact_bimodal_2d"], ["peer"], n_seeds=3, n_draws=200, n_null=20)
+    rng = np.random.default_rng(7)
+    ref = SimpleNamespace(calibration_var=np.ones(64), functionals=SimpleNamespace(groups=["test"] * 64))
+    monkeypatch.setattr(co.RefereeCache, "get", lambda self, cid: ref)
+    monkeypatch.setattr(co.RefereeCache, "block_references", lambda self, cid: rng.normal(size=(2, 3, 64)))
+    bulks = [100.5, 250.25, 180.0]
+    tails = [80.0, 140.5, 120.75]
+    rows = [
+        dict(
+            **cell,
+            verdict=dict(status="ok", rung=None, n_rung=0, n_rel=0, reliability="silent_fail"),
+            status="ok",
+            wall_seconds=1.0,
+            evals=1000,
+            diag_clean=True,
+            max_rhat=1.01,
+            min_ess_bulk=bulks[i],
+            min_ess_tail=tails[i],
+            divergences=0,
+            functional_means=rng.random(64).tolist(),
+        )
+        for i, cell in enumerate(plan["cells"])
+    ]
+    doc = co.collect(plan, [dict(plan_id=plan["plan_id"], shard=0, rows=rows, calibration={})], block_split_ref=True)
+    pc = doc["per_case"]["exact_bimodal_2d"]["peer"]
+    assert pc["seed_min_ess_bulk"] == bulks
+    assert pc["median_min_ess_bulk"] == 180.0
+    assert pc["seed_min_ess_tail"] == tails
+    assert pc["median_min_ess_tail"] == 120.75
 
 
 def test_default_schedule_and_opt_in_block_scoring(bakeoff):

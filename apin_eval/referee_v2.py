@@ -601,15 +601,22 @@ def importance_diagnostics(log_weights):
 
 def run_diagnostics(chains, log_weights=None, divergences=None):
     """Self-diagnostics for one completed run. None means the method exposes neither test."""
-    from .diagnostics import rank_normalized_split_rhat
+    from .diagnostics import compute_bulk_tail_ess, rank_normalized_split_rhat
 
     if log_weights is not None:
         lw = np.asarray(log_weights, dtype=float).ravel()
         if np.any(lw != lw[0]):
             return importance_diagnostics(lw)
     elif chains is not None and np.ndim(chains) == 3 and len(chains) >= 2:
-        rh = rank_normalized_split_rhat(chains).max_rhat if chains.shape[1] >= 4 else math.nan
+        if chains.shape[1] >= 4:
+            rh = rank_normalized_split_rhat(chains).max_rhat
+            ess = compute_bulk_tail_ess(chains)
+            ess_b, ess_t = ess.min_ess_bulk, ess.min_ess_tail
+        else:
+            rh = ess_b = ess_t = math.nan
         return dict(max_rhat=round(float(rh), 6) if math.isfinite(rh) else None,
+                    min_ess_bulk=round(float(ess_b), 2) if math.isfinite(ess_b) else None,
+                    min_ess_tail=round(float(ess_t), 2) if math.isfinite(ess_t) else None,
                     diag_clean=bool(math.isfinite(rh) and rh <= 1.05 and divergences in (None, 0)))
     return {"diag_clean": None}
 
