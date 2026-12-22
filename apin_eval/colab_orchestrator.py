@@ -905,7 +905,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
         logp = _jax_lane.jax_bundle_logp(case_id, data)
         ref = _jax_lane.bridgestan_lp_grad(model)
-        dim = int(data["D"])
+        dim = int(model.param_unc_num())
         if m == "numpyro":
             from .baselines.numpyro_adapter import run_numpyro_nuts
 
@@ -1247,8 +1247,11 @@ def _extract_worker_provenance(
 
 def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
     pdb = get_posteriordb_target(cell.case_id) if cell.case_id in PDB_CASE_IDS else None
-    if pdb and m in ("numpyro", "blackjax_nuts", "blackjax_smc"):
-        return {"status": "unavailable", "error": "No JAX density for posteriordb Stan models"}
+    if cell.case_id == "pdb_arma11" and m == "blackjax_smc":
+        return {
+            "status": "unavailable",
+            "error": "BlackJAX adaptive tempered SMC (prior_scale=5.0) stalls at lambda=0 on unconstrained non-invertible ARMA(1,1)",
+        }
     if _is_numenomics_method(m):
         from .baselines.numenomics_adapter import run_numenomics_metered_stan
 

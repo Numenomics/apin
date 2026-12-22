@@ -53,6 +53,8 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "whitebox_schur_hvp_colors",
     "whitebox_has_log_sum_exp",
     "whitebox_hoisted_linear_predictors",
+    "compiled_density_active",
+    "oracle_evals",
     "cgtt_rank",
     "cgtt_attempted",
     "cgtt_declined_at_stage0",
@@ -153,16 +155,24 @@ def _resolve_eval_accounting(
 ) -> tuple[int, str, int, int | None, dict[str, Any], dict[str, Any]]:
     """Combine worker diagnostics with ground-truth `libapin_meter.so` counts ledger."""
     worker_evals = int((diag or {}).get("total_evals", 0) or 0)
+    compiled_active = bool((diag or {}).get("compiled_density_active", False))
+    oracle_evals = int((diag or {}).get("oracle_evals", 0) or 0)
     extra_top: dict[str, Any] = {
         "access_contract": access_contract,
         "worker_reported_evals": worker_evals,
     }
     if meter_ledger is not None:
-        evals_source = "apin_meter"
         ld_calls = int(meter_ledger.get("log_density_calls", 0))
         grad_equiv = int(meter_ledger.get("grad_equiv_evals", meter_ledger.get("log_density_grad_calls", 0)))
-        total_evals = int(meter_ledger.get("total_evals", ld_calls + grad_equiv))
-        meter_diff: int | None = total_evals - worker_evals
+        meter_total = int(meter_ledger.get("total_evals", ld_calls + grad_equiv))
+        if compiled_active and worker_evals > meter_total:
+            evals_source = "compiled_density+apin_meter"
+            total_evals = worker_evals
+            meter_diff: int | None = meter_total - oracle_evals
+        else:
+            evals_source = "apin_meter"
+            total_evals = meter_total
+            meter_diff = meter_total - worker_evals
         extra_top["evals_source"] = evals_source
         extra_top["meter_evals_diff"] = meter_diff
         extra_top["grad_evals"] = grad_equiv

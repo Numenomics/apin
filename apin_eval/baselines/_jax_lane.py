@@ -77,8 +77,9 @@ class ParityReport:
 def parity_points(dim: int, *, seed: int = 0, scale: float = 1.0, center: np.ndarray | None = None) -> np.ndarray:
     """32 deterministic unconstrained points: half Gaussian, half on a scaled sphere shell."""
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 0x7A11]))
-    g = rng.standard_normal((PARITY_POINTS, dim)) * scale
+    g = rng.standard_normal((PARITY_POINTS, dim))
     g[PARITY_POINTS // 2 :] *= 2.0 / np.maximum(np.linalg.norm(g[PARITY_POINTS // 2 :], axis=1, keepdims=True) / math.sqrt(dim), 1e-12)
+    g *= scale
     c = np.zeros(dim) if center is None else np.asarray(center, dtype=np.float64)
     return c[None, :] + g
 
@@ -165,12 +166,28 @@ class LaneTiming:
         return {"jit_s": self.jit_s, "warmup_s": self.warmup_s, "sampling_s": self.sampling_s, "total_s": self.total_s}
 
 
+def case_parity_spec(case_id: str, dim: int, seed: int) -> tuple[np.ndarray, float, float]:
+    """Return `(points, lp_tol, grad_tol)` for the mandatory JAX-vs-BridgeStan parity gate.
+
+    Analytic targets use the standard zero-centered `parity_points` and `1e-9 / 1e-7` tolerances.
+    `pdb_lotka_volterra` uses Stan's adaptive `integrate_ode_rk45(..., 1e-5, 1e-3, 500)`, which
+    diverges to `log(0)` far outside the prior support and carries `~1e-5` RK45 solver error;
+    its parity points are centered near the prior median with ODE-solver tolerances.
+    """
+    if case_id == "pdb_lotka_volterra":
+        center = np.array([-0.60, -3.58, -0.22, -3.73, 3.53, 1.78, -1.39, -1.38], dtype=np.float64)
+        return parity_points(dim, seed=seed, scale=0.15, center=center), 1e-4, 1e-3
+    return parity_points(dim, seed=seed), LP_TOL, GRAD_TOL
+
+
 def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) -> Callable[[Any], Any]:
-    """JAX log density `log p_u(A z + b) + log|det A|` of a Frontier Stan bundle (single point)."""
+    """JAX log density `log p_u(A z + b) + log|det A|` of a Frontier/Friends/PosteriorDB Stan bundle."""
     if jnp is None:
         jax = import_optional("jax")
         jax.config.update("jax_enable_x64", True)
         jnp = import_optional("jax.numpy")
+    if case_id in _POSTERIORDB_CASES:
+        return _posteriordb_logp(case_id, data, jnp)
     A = np.asarray(data["A"], dtype=np.float64)
     b = np.asarray(data["b"], dtype=np.float64)
     logdet_a = float(data["log_abs_det_A"])
@@ -277,6 +294,365 @@ _FRIENDS_V06_CASES: frozenset[str] = frozenset(
         "friends_hmm_regime",
     }
 )
+
+_POSTERIORDB_CASES: frozenset[str] = frozenset(
+    {
+        "pdb_eight_schools_centered",
+        "pdb_eight_schools_noncentered",
+        "pdb_gp_regr",
+        "pdb_garch11",
+        "pdb_low_dim_gauss_mix",
+        "pdb_blr",
+        "pdb_lotka_volterra",
+        "pdb_arma11",
+    }
+)
+
+
+def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[[Any], Any]:
+    """Native JAX unconstrained `log p(u) + log|det J|` matching the 8 PosteriorDB Stan models (`propto=False`)."""
+    from scipy.special import gammaln
+
+    half_log_2pi = 0.5 * math.log(2.0 * math.pi)
+    log_pi = math.log(math.pi)
+    is_jax = str(getattr(jnp, "__name__", "")).startswith("jax")
+
+    def arr(key: str, dtype: Any = np.float64) -> Any:
+        return jnp.asarray(np.asarray(data[key], dtype=dtype))
+
+    def sp(t: Any) -> Any:
+        return jnp.maximum(t, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(t)))
+
+    def normal_lpdf(x: Any, mu: Any, sigma: Any) -> Any:
+        return -0.5 * ((x - mu) / sigma) ** 2 - jnp.log(sigma) - half_log_2pi
+
+    def cauchy_lpdf(x: Any, loc: float, scale: float) -> Any:
+        return -log_pi - math.log(scale) - jnp.log1p(((x - loc) / scale) ** 2)
+
+    def lognormal_lpdf(y: Any, mu: Any, sigma: Any) -> Any:
+        log_y = jnp.log(y)
+        return -0.5 * ((log_y - mu) / sigma) ** 2 - jnp.log(sigma) - log_y - half_log_2pi
+
+    if case_id == "pdb_eight_schools_centered":
+        j_dim = int(data["J"])
+        y = arr("y")
+        sigma = arr("sigma")
+
+        def eight_c(u: Any) -> Any:
+            theta = u[:j_dim]
+            mu = u[j_dim]
+            log_tau = u[j_dim + 1]
+            tau = jnp.exp(log_tau)
+            return (
+                cauchy_lpdf(tau, 0.0, 5.0)
+                + jnp.sum(normal_lpdf(theta, mu, tau))
+                + jnp.sum(normal_lpdf(y, theta, sigma))
+                + normal_lpdf(mu, 0.0, 5.0)
+                + log_tau
+            )
+
+        return eight_c
+
+    if case_id == "pdb_eight_schools_noncentered":
+        j_dim = int(data["J"])
+        y = arr("y")
+        sigma = arr("sigma")
+
+        def eight_nc(u: Any) -> Any:
+            theta_trans = u[:j_dim]
+            mu = u[j_dim]
+            log_tau = u[j_dim + 1]
+            tau = jnp.exp(log_tau)
+            theta = theta_trans * tau + mu
+            return (
+                jnp.sum(normal_lpdf(theta_trans, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(y, theta, sigma))
+                + normal_lpdf(mu, 0.0, 5.0)
+                + cauchy_lpdf(tau, 0.0, 5.0)
+                + log_tau
+            )
+
+        return eight_nc
+
+    if case_id == "pdb_gp_regr":
+        n = int(data["N"])
+        x = np.asarray(data["x"], dtype=np.float64)
+        y = arr("y")
+        sq_dist = jnp.asarray((x[:, None] - x[None, :]) ** 2, dtype=np.float64)
+        eye = jnp.asarray(np.eye(n, dtype=np.float64))
+        gamma_const = 25.0 * math.log(4.0) - float(gammaln(25.0))
+        if is_jax:
+            from jax.scipy.linalg import solve_triangular
+        else:
+            from scipy.linalg import solve_triangular
+
+        def gp_regr(u: Any) -> Any:
+            log_rho, log_alpha, log_sigma = u[0], u[1], u[2]
+            rho = jnp.exp(log_rho)
+            alpha = jnp.exp(log_alpha)
+            sigma = jnp.exp(log_sigma)
+            cov = (alpha * alpha) * jnp.exp(-0.5 * sq_dist / (rho * rho)) + sigma * eye
+            L = jnp.linalg.cholesky(cov)
+            w = solve_triangular(L, y, lower=True)
+            lp_y = -0.5 * n * math.log(2.0 * math.pi) - jnp.sum(jnp.log(jnp.diag(L))) - 0.5 * jnp.sum(w * w)
+            lp_rho = gamma_const + 24.0 * log_rho - 4.0 * rho
+            return (
+                lp_rho
+                + normal_lpdf(alpha, 0.0, 2.0)
+                + normal_lpdf(sigma, 0.0, 1.0)
+                + lp_y
+                + log_rho
+                + log_alpha
+                + log_sigma
+            )
+
+        return gp_regr
+
+    if case_id == "pdb_garch11":
+        y = arr("y")
+        y_prev = y[:-1]
+        sigma1_sq = float(data["sigma1"]) ** 2
+
+        if is_jax:
+            import jax as _jax
+
+            def garch11(u: Any) -> Any:
+                mu, log_a0, raw_a1, raw_b1 = u[0], u[1], u[2], u[3]
+                alpha0 = jnp.exp(log_a0)
+                log_s1 = -sp(-raw_a1)
+                log_1ms1 = -sp(raw_a1)
+                alpha1 = jnp.exp(log_s1)
+                one_minus_a1 = jnp.exp(log_1ms1)
+                log_sb = -sp(-raw_b1)
+                log_1msb = -sp(raw_b1)
+                beta1 = one_minus_a1 * jnp.exp(log_sb)
+                sq_res = (y_prev - mu) ** 2
+
+                def step(sig_sq_prev: Any, sq_r: Any) -> tuple[Any, Any]:
+                    sig_sq = alpha0 + alpha1 * sq_r + beta1 * sig_sq_prev
+                    return sig_sq, sig_sq
+
+                _, sig_sq_rest = _jax.lax.scan(step, jnp.asarray(sigma1_sq, dtype=jnp.float64), sq_res)
+                sig_sq_all = jnp.concatenate([jnp.asarray([sigma1_sq], dtype=jnp.float64), sig_sq_rest])
+                sigma = jnp.sqrt(sig_sq_all)
+                jac = log_a0 + (log_s1 + log_1ms1) + (log_1ms1 + log_sb + log_1msb)
+                return jnp.sum(normal_lpdf(y, mu, sigma)) + jac
+
+        else:
+
+            def garch11(u: Any) -> Any:
+                mu, log_a0, raw_a1, raw_b1 = u[0], u[1], u[2], u[3]
+                alpha0 = jnp.exp(log_a0)
+                log_s1 = -sp(-raw_a1)
+                log_1ms1 = -sp(raw_a1)
+                alpha1 = jnp.exp(log_s1)
+                one_minus_a1 = jnp.exp(log_1ms1)
+                log_sb = -sp(-raw_b1)
+                log_1msb = -sp(raw_b1)
+                beta1 = one_minus_a1 * jnp.exp(log_sb)
+                sig_sq = [sigma1_sq]
+                for t in range(len(y_prev)):
+                    sig_sq.append(alpha0 + alpha1 * (y_prev[t] - mu) ** 2 + beta1 * sig_sq[-1])
+                sigma = jnp.sqrt(jnp.asarray(sig_sq, dtype=np.float64))
+                jac = log_a0 + (log_s1 + log_1ms1) + (log_1ms1 + log_sb + log_1msb)
+                return jnp.sum(normal_lpdf(y, mu, sigma)) + jac
+
+        return garch11
+
+    if case_id == "pdb_low_dim_gauss_mix":
+        y = arr("y")
+        beta_const = float(gammaln(10.0) - 2.0 * gammaln(5.0))
+
+        def gauss_mix(u: Any) -> Any:
+            mu1 = u[0]
+            log_dmu = u[1]
+            mu2 = mu1 + jnp.exp(log_dmu)
+            log_s1, log_s2 = u[2], u[3]
+            s1, s2 = jnp.exp(log_s1), jnp.exp(log_s2)
+            raw_th = u[4]
+            log_th = -sp(-raw_th)
+            log_1mth = -sp(raw_th)
+            lp1 = log_th + normal_lpdf(y, mu1, s1)
+            lp2 = log_1mth + normal_lpdf(y, mu2, s2)
+            m = jnp.maximum(lp1, lp2)
+            ll = jnp.sum(m + jnp.log(jnp.exp(lp1 - m) + jnp.exp(lp2 - m)))
+            lp_prior = (
+                normal_lpdf(s1, 0.0, 2.0)
+                + normal_lpdf(s2, 0.0, 2.0)
+                + normal_lpdf(mu1, 0.0, 2.0)
+                + normal_lpdf(mu2, 0.0, 2.0)
+                + beta_const
+                + 4.0 * log_th
+                + 4.0 * log_1mth
+            )
+            jac = log_dmu + log_s1 + log_s2 + log_th + log_1mth
+            return lp_prior + ll + jac
+
+        return gauss_mix
+
+    if case_id == "pdb_blr":
+        d_beta = int(data["D"])
+        X = arr("X")
+        y = arr("y")
+
+        def blr(u: Any) -> Any:
+            beta = u[:d_beta]
+            log_sigma = u[d_beta]
+            sigma = jnp.exp(log_sigma)
+            return (
+                jnp.sum(normal_lpdf(beta, 0.0, 10.0))
+                + normal_lpdf(sigma, 0.0, 10.0)
+                + jnp.sum(normal_lpdf(y, X @ beta, sigma))
+                + log_sigma
+            )
+
+        return blr
+
+    if case_id == "pdb_arma11":
+        y = arr("y")
+        y0 = y[0]
+        y_prev = y[:-1]
+        y_curr = y[1:]
+
+        if is_jax:
+            import jax as _jax
+
+            def arma11(u: Any) -> Any:
+                mu, phi, theta, log_sigma = u[0], u[1], u[2], u[3]
+                sigma = jnp.exp(log_sigma)
+                err0 = y0 - (mu + phi * mu)
+
+                def step(err_prev: Any, pair: tuple[Any, Any]) -> tuple[Any, Any]:
+                    yp, yc = pair
+                    nu_t = mu + phi * yp + theta * err_prev
+                    err_t = yc - nu_t
+                    return err_t, err_t
+
+                _, err_rest = _jax.lax.scan(step, err0, (y_prev, y_curr))
+                err = jnp.concatenate([err0[None], err_rest])
+                return (
+                    normal_lpdf(mu, 0.0, 10.0)
+                    + normal_lpdf(phi, 0.0, 2.0)
+                    + normal_lpdf(theta, 0.0, 2.0)
+                    + cauchy_lpdf(sigma, 0.0, 2.5)
+                    + jnp.sum(normal_lpdf(err, 0.0, sigma))
+                    + log_sigma
+                )
+
+        else:
+
+            def arma11(u: Any) -> Any:
+                mu, phi, theta, log_sigma = u[0], u[1], u[2], u[3]
+                sigma = jnp.exp(log_sigma)
+                errs = [y0 - (mu + phi * mu)]
+                for t in range(len(y_prev)):
+                    errs.append(y_curr[t] - (mu + phi * y_prev[t] + theta * errs[-1]))
+                err = jnp.asarray(errs, dtype=np.float64)
+                return (
+                    normal_lpdf(mu, 0.0, 10.0)
+                    + normal_lpdf(phi, 0.0, 2.0)
+                    + normal_lpdf(theta, 0.0, 2.0)
+                    + cauchy_lpdf(sigma, 0.0, 2.5)
+                    + jnp.sum(normal_lpdf(err, 0.0, sigma))
+                    + log_sigma
+                )
+
+        return arma11
+
+    if case_id == "pdb_lotka_volterra":
+        ts = np.asarray(data["ts"], dtype=np.float64)
+        dts = np.diff(np.concatenate([[0.0], ts]))
+        n_sub = 16
+        sub_dts_np = np.repeat(dts / n_sub, n_sub)
+        sample_idx_np = np.arange(1, len(ts) + 1) * n_sub - 1
+        y_init = arr("y_init")
+        y_obs = arr("y")
+        log_10 = math.log(10.0)
+
+        if not is_jax:
+            def lv_np(u: Any) -> Any:
+                theta = np.exp(u[:4])
+                log_z0 = np.asarray(u[4:6], dtype=np.float64)
+                z_init = np.exp(log_z0)
+                sigma = np.exp(u[6:8])
+                alpha, beta, gamma, delta = theta
+
+                def rhs(ls: np.ndarray) -> np.ndarray:
+                    ls_c = np.clip(ls, -35.0, 35.0)
+                    return np.array([alpha - beta * np.exp(ls_c[1]), -gamma + delta * np.exp(ls_c[0])])
+
+                ls = log_z0.copy()
+                traj = np.empty((len(sub_dts_np), 2), dtype=np.float64)
+                for i, h in enumerate(sub_dts_np):
+                    k1 = rhs(ls)
+                    k2 = rhs(ls + 0.5 * h * k1)
+                    k3 = rhs(ls + 0.5 * h * k2)
+                    k4 = rhs(ls + h * k3)
+                    ls = np.clip(ls + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4), -40.0, 40.0)
+                    traj[i] = ls
+                log_z = traj[sample_idx_np]
+                if not np.isfinite(log_z).all() or np.any(np.abs(log_z) >= 39.0):
+                    return float("-inf")
+                lp = (
+                    normal_lpdf(alpha, 1.0, 0.5)
+                    + normal_lpdf(gamma, 1.0, 0.5)
+                    + normal_lpdf(beta, 0.05, 0.05)
+                    + normal_lpdf(delta, 0.05, 0.05)
+                    + np.sum(lognormal_lpdf(sigma, -1.0, 1.0))
+                    + np.sum(lognormal_lpdf(z_init, log_10, 1.0))
+                    + np.sum(lognormal_lpdf(y_init, log_z0, sigma))
+                    + np.sum(lognormal_lpdf(y_obs, log_z, sigma[None, :]))
+                    + np.sum(u)
+                )
+                return float(lp)
+
+            return lv_np
+
+        import jax as _jax
+
+        sub_dts = jnp.asarray(sub_dts_np, dtype=jnp.float64)
+        sample_idx = jnp.asarray(sample_idx_np, dtype=jnp.int32)
+
+        def lotka_volterra(u: Any) -> Any:
+            theta = jnp.exp(u[:4])
+            log_z0 = u[4:6]
+            z_init = jnp.exp(log_z0)
+            sigma = jnp.exp(u[6:8])
+            alpha, beta, gamma, delta = theta[0], theta[1], theta[2], theta[3]
+
+            def rhs(ls: Any) -> Any:
+                # Log-state Lotka-Volterra: mathematically identical to du/dt=(a-b*v)*u, dv/dt=(-g+d*u)*v
+                # while keeping states strictly positive and vectorizable under fixed-step RK4.
+                ls_c = jnp.clip(ls, -35.0, 35.0)
+                return jnp.stack([alpha - beta * jnp.exp(ls_c[1]), -gamma + delta * jnp.exp(ls_c[0])])
+
+            def step(ls: Any, h: Any) -> tuple[Any, Any]:
+                k1 = rhs(ls)
+                k2 = rhs(ls + 0.5 * h * k1)
+                k3 = rhs(ls + 0.5 * h * k2)
+                k4 = rhs(ls + h * k3)
+                nxt = jnp.clip(ls + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4), -40.0, 40.0)
+                return nxt, nxt
+
+            _, traj = _jax.lax.scan(step, log_z0, sub_dts)
+            log_z = traj[sample_idx]
+            lp = (
+                normal_lpdf(alpha, 1.0, 0.5)
+                + normal_lpdf(gamma, 1.0, 0.5)
+                + normal_lpdf(beta, 0.05, 0.05)
+                + normal_lpdf(delta, 0.05, 0.05)
+                + jnp.sum(lognormal_lpdf(sigma, -1.0, 1.0))
+                + jnp.sum(lognormal_lpdf(z_init, log_10, 1.0))
+                + jnp.sum(lognormal_lpdf(y_init, log_z0, sigma))
+                + jnp.sum(lognormal_lpdf(y_obs, log_z, sigma[None, :]))
+                + jnp.sum(u)
+            )
+            bad = jnp.any(~jnp.isfinite(log_z)) | jnp.any(jnp.abs(log_z) >= 39.0)
+            return jnp.where(bad, -jnp.inf, lp)
+
+        return lotka_volterra
+
+    raise ValueError(f"unknown PosteriorDB case {case_id!r}")
 
 
 def _split_lp_u(case_id: str, data: dict[str, Any], jnp: Any, lse: Callable[[Any], Any]) -> Callable[[Any], Any]:
@@ -710,6 +1086,7 @@ __all__ = [
     "ParityGateError",
     "ParityReport",
     "bridgestan_lp_grad",
+    "case_parity_spec",
     "check_parity",
     "compile_seconds",
     "import_optional",

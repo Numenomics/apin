@@ -67,13 +67,15 @@ class PosteriorDBTarget:
         x = np.ascontiguousarray(draws, dtype=np.float64)
         if x.shape[-1] != bs.param_unc_num():
             raise ValueError(f"{self.case_id}: wrong unconstrained dimension")
-        names = list(bs.param_names(include_tp=True, include_gq=False))
+        base_names = list(bs.param_names(include_tp=False, include_gq=False))
+        need_tp = not all(name in base_names for name in self.param_names)
+        names = list(bs.param_names(include_tp=need_tp, include_gq=False))
         indices = [names.index(name) for name in self.param_names]
         out = np.empty((*x.shape[:-1], len(indices)))
         flat = out.reshape(-1, len(indices))
         for i, row in enumerate(x.reshape(-1, x.shape[-1])):
             try:
-                vals = bs.param_constrain(row, include_tp=True, include_gq=False)
+                vals = bs.param_constrain(row, include_tp=need_tp, include_gq=False)
             except (RuntimeError, ValueError, OverflowError) as exc:
                 raise ValueError(f"{self.case_id}: cannot constrain draw {i}") from exc
             # Reject the run instead of silently dropping a failing weighted draw.

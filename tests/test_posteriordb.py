@@ -49,16 +49,15 @@ def test_real_stan_transform(cid):
 
 
 @pytest.mark.parametrize("split,threads", [("posteriordb", 1), ("posteriordb_holdout", 4)])
-def test_cmdstan_csv_scored_once_and_jax_unavailable(split, threads, tmp_path, monkeypatch):
+def test_cmdstan_csv_scored_once(split, threads, tmp_path, monkeypatch):
     cases = PDB_SPLITS[split]
     assert co.resolve_split_cases((), split) == (cases, split)
     with pytest.raises(ValueError, match="mixed-split"):
         co.make_plan(["pdb_blr", "pdb_arma11"], ["nutpie"])
     cid = cases[1]
     target = get_posteriordb_target(cid)
-    jax = ["numpyro", "blackjax_nuts", "blackjax_smc"]
     stan = ["cmdstan_diag_e", "cmdstan_dense_e", "cmdstan_pathfinder"]
-    plan = co.make_plan([cid], stan + jax, n_seeds=2, n_draws=400, n_null=20, budget={"threads": threads})
+    plan = co.make_plan([cid], stan, n_seeds=2, n_draws=400, n_null=20, budget={"threads": threads})
     assert plan["split"] == split and plan["budget"]["block_split_ref"]
     rows = target.chains[0, :400]
     path = tmp_path / "trace.csv"
@@ -83,11 +82,22 @@ def test_cmdstan_csv_scored_once_and_jax_unavailable(split, threads, tmp_path, m
     run = co.collect(plan, [shard], require_complete=True)
     assert run["hardware_profile"] == f"cpu-{threads}"
     for method, cell in run["per_case"][cid].items():
-        if method in jax:
-            assert cell["status"] == {"unavailable": 2}
-        else:
-            assert cell["status"] == {"ok": 2}
-            assert cell["bias_ess"]["debiased_bias_ess"] > 0
+        assert cell["status"] == {"ok": 2}
+        assert cell["bias_ess"]["debiased_bias_ess"] > 0
+
+
+@pytest.mark.parametrize("cid", PDB_CASE_IDS)
+def test_posteriordb_jax_numpy_backend_finite(cid, tmp_path):
+    import json
+    from apin_eval.baselines import _jax_lane
+
+    target = get_posteriordb_target(cid)
+    bundle = target.materialize(tmp_path / cid)
+    data = json.loads((bundle.out_dir / "data.json").read_text())
+    fn = _jax_lane.jax_bundle_logp(cid, data, jnp=np)
+    pts, _, _ = _jax_lane.case_parity_spec(cid, target.dim, seed=0)
+    vals = np.array([float(fn(p)) for p in pts[:4]], dtype=np.float64)
+    assert np.isfinite(vals).all()
 
 
 def test_complete_eight_block_release_and_board_projections(tmp_path, monkeypatch):

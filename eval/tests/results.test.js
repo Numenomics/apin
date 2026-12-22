@@ -307,11 +307,11 @@ test("v0.7.0 ratios compare like with like on Bias-ESS across all 40 CPU and 3 G
   assert.equal(rel_summary.blackjax_nuts_t4.min_ess.n, 3);
 });
 
-test("v0.7.0 friends split into 96 applied/textbook rows and 30 BNN predictions", () => {
+test("v0.7.0 friends split into 110 applied/textbook rows and 30 BNN predictions", () => {
   const f = normalizeRelease(v052).friends;
   assert.equal(f.n_classical, 11);
   assert.equal(f.n_nn, 3);
-  assert.equal(f.classical.length, 96);
+  assert.equal(f.classical.length, 110);
   assert.equal(f.nn_bnn.length, 30);
   const classicModels = [
     "friends_few_group_j4",
@@ -337,7 +337,7 @@ test("v0.7.0 friends split into 96 applied/textbook rows and 30 BNN predictions"
   for (const model of classicModels)
     assert.equal(f.classical.filter((r) => r.model === model).length, 10);
   for (const model of textbookModels)
-    assert.equal(f.classical.filter((r) => r.model === model).length, 8);
+    assert.equal(f.classical.filter((r) => r.model === model).length, 10);
   assert.deepEqual(
     f.classical.filter((r) => r.rel).map((r) => r.model),
     [...classicModels, ...textbookModels],
