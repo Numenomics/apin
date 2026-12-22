@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Challenges | apin</title>
-    <meta name="description" content="Inference challenges, verified runs, prior attempts, and per-target errors.">
+    <meta name="description" content="Every apin challenge with its best contributor run and best reference.">
     <link rel="canonical" href="https://apin.numenomics.com/challenges/">
     <link rel="icon" href="/assets/mark.svg" type="image/svg+xml">
     <link rel="preload" href="/assets/fonts/alegreya-roman.woff2" as="font" type="font/woff2" crossorigin>
@@ -51,42 +51,22 @@
       <a href="/docs/">Docs</a>
     </nav>
     <main>
-      <noscript>Interactive results and copy controls require JavaScript. <a href="/join.txt">Read the sampler instructions</a>.</noscript>
-      <h1>Challenges</h1>
-      <p class="lead">Maximize Open Score on Cascade. Minimize Energy Score on Prism and Epistemic PFN.</p>
-      <details class="study-note">
-        <summary>Baseline studies vs. open submissions</summary>
-        <p><a href="https://eval.numenomics.com/">Evaluation Suite</a> baselines run native defaults with uncapped evaluations, reporting Debiased Bias-ESS across J = 8 blocks (Paper 18). Cascade covers 20 targets on <code>cpu-1</code>, 27 on <code>cpu-N</code>, and 3 RTX 5090 GPU workloads.</p>
-        <p>Open submissions get 100,000 evaluations per target on <code>cpu-1</code> (15 s local guard). Official verification applies secret affine transforms and adds 8 sealed targets to the combined board. <a href="/docs/#protocol">Full protocol</a>.</p>
-      </details>
-      <div id="categories" role="group" aria-label="Evaluation pillar">
-        <button aria-pressed="true">All challenges</button>
-        <button aria-pressed="false">Cascade · Posterior</button>
-        <button aria-pressed="false">Prism · SBI</button>
-        <button aria-pressed="false">Epistemic PFN · Amortized</button>
+      <noscript>Results need JavaScript. <a href="/join.txt">Read the sampler instructions</a>.</noscript>
+      <div id="catalog-view">
+        <h1>Challenges</h1>
+        <a class="feature" id="main-board" href="#arena=posterior&amp;profile=cpu-1&amp;suite=frontier"></a>
+        <div id="catalog"><p>Loading challenges…</p></div>
       </div>
-      <div class="bar filters">
-        <div class="controls">
-          <label>Hardware <select id="lane"><option value="">All profiles</option></select></label>
-          <label><input id="paired" type="checkbox"> Paired release studies</label>
-          <span id="board-count" class="meta" role="status"></span>
-        </div>
-        <a id="jump" href="#detail">Selected board ↓</a>
-      </div>
-      <p id="archive" hidden>Full Cascade release comparisons are on <a href="https://eval.numenomics.com/">eval.numenomics.com</a>.</p>
-      <div id="catalog">Loading challenges…</div>
-      <section id="detail">
-        <div class="bar board-nav">
-          <label>Switch board <select id="switch-board"></select></label>
-          <a href="#categories">Back to catalog</a>
-        </div>
-        <h2 id="challenge" tabindex="-1"></h2>
-        <p class="meta" id="profile-note" hidden></p>
-        <p id="description"></p>
-        <div id="cli"></div>
+      <div id="board-view" hidden>
+        <p class="crumb"><a href="/challenges/" id="back">All challenges</a></p>
+        <h1 id="challenge" tabindex="-1"></h1>
+        <p class="lead" id="description"></p>
+        <div class="lanes" id="lanes"></div>
+        <p class="note" id="profile-note" hidden></p>
         <div id="board"></div>
-      </section>
-      <section><h2>Research log</h2><div id="log"></div></section>
+        <section id="submit"><h2>Submit a run</h2><div id="cli"></div></section>
+        <section><h2>Research log</h2><div id="log"></div></section>
+      </div>
     </main>
     <footer><a href="https://github.com/Numenomics/apin">apin on GitHub ↗</a><a href="/join.txt">join.txt</a></footer>
   </body>

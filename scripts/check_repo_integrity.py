@@ -267,6 +267,10 @@ def check_d1_schema_replay() -> list[str]:
 
         add_row("contributor", "posterior", "frontier")
         conn.execute("INSERT INTO submission_parents(child,parent) VALUES ('contributor',?)", (keep["id"],))
+        renamed = [(old, new, next(r["id"] for r in payload["runs"] if r["method"] == new))
+                   for old, new in mod.RENAMED_SNAPSHOT_METHODS.items()]
+        for _, _, new_id in renamed:
+            conn.execute("INSERT OR IGNORE INTO submission_parents(child,parent) VALUES ('contributor',?)", (new_id,))
         original_edges = set(conn.execute("SELECT * FROM submission_parents"))
         for stale_id, arena, suite in (
             ("snap:evidence:cpu-1:core:old", "evidence", "core"),
@@ -277,6 +281,10 @@ def check_d1_schema_replay() -> list[str]:
             add_row(stale_id, arena, suite)
             conn.execute("INSERT INTO submission_parents(child,parent) VALUES (?,?)", (stale_id, keep["id"]))
             conn.execute("INSERT INTO submission_parents(child,parent) VALUES (?,?)", ("contributor", stale_id))
+        # Edges to a renamed snapshot slug must follow it instead of being pruned.
+        for old, new, new_id in renamed:
+            conn.execute("UPDATE submission_parents SET parent=? WHERE child='contributor' AND parent=?",
+                         (new_id.replace(new, old), new_id))
         conn.execute("PRAGMA ignore_check_constraints = OFF")
         conn.executescript(sql)
         conn.executescript(sql)

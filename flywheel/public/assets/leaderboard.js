@@ -1,168 +1,49 @@
-(function () {
+/* Leaderboard: contributors, then models. Both sort by verified runs, then records. */
+(async function () {
   "use strict";
-  const {
-    $, flagship, esc, score, viewKey, params, isOpen, archived, lower, verified,
-    metricLabel, beats, rank, groupBy, api, snapshot, table, switchButtons,
-  } = window.apin;
-  const seed = name => String(name || "").startsWith("apin-colab-");
-  const model = r => r.agent_model || r.model_id || "undisclosed";
-  const negative = r => r.failure_mode || r.decision?.startsWith("discard_");
-  // Mirror opContributors for a set of whole views. An owner may solve each view once.
-  function aggregate(rows) {
-    const people = new Map(), models = new Map();
-    function owner(map, name, fields) {
-      if (!map.has(name)) {
-        map.set(name, {
-          ...fields,
-          frontier_solutions: 0,
-          viable_solutions: 0,
-          flagship_score: null,
-          frontier_steps: 0,
-          verified: 0,
-          claimed: 0,
-          submissions: 0,
-          negative_results: 0,
-        });
-      }
-      return map.get(name);
-    }
-    const owners = r => [people.get(r.author), models.get(model(r))];
-    for (const r of rows) {
-      const p = owner(people, r.author, {
-        handle: r.author,
-        author_tier: r.author_tier,
-        is_seed: seed(r.author),
-        agents: new Set(),
+  const { $, esc, score, api, table } = window.apin;
+  const data = await api("contributors", { limit: 100, exclude_archived: 1 });
+  if (!Array.isArray(data?.contributors)) {
+    $("#people").innerHTML = "<p>Standings failed to load. Reload to retry.</p>";
+    $("#models").innerHTML = "";
+    return;
+  }
+
+  const people = data.contributors.filter(p => !p.is_seed && p.total_submissions)
+    .map(p => ({ name: p.handle, detail: (p.disclosed_agents ?? []).join(", "), runs: p.verified_submissions, records: p.records, best: p.flagship_score }));
+  const models = (data.agents ?? []).filter(a => a.agent_model !== "undisclosed")
+    .map(a => ({ name: a.agent_model, detail: `${a.distinct_contributors} ${a.distinct_contributors === 1 ? "contributor" : "contributors"}`, runs: a.verified, records: a.records, best: a.flagship_score }));
+
+  const columns = { runs: "Verified runs", records: "Records", best: "Best main score" };
+  function standings(root, label, rows) {
+    let by = "runs";
+    function render() {
+      const then = by === "records" ? "runs" : "records";
+      rows.sort((a, b) => (b[by] ?? -Infinity) - (a[by] ?? -Infinity) || (b[then] ?? 0) - (a[then] ?? 0) ||
+        (b.best ?? -Infinity) - (a.best ?? -Infinity) || a.name.localeCompare(b.name));
+      const top = Math.max(1, ...rows.map(r => r.runs));
+      root.innerHTML = rows.length ? table(["", label, "", ...Object.values(columns)], rows.map((r, i) => `<tr>
+        <td>${i + 1}</td><td><strong>${esc(r.name)}</strong><small>${esc(r.detail)}</small></td>
+        <td class="bar-cell"><i style="left:0;width:${r.runs / top * 100}%"></i></td>
+        <td>${esc(r.runs)}</td><td>${esc(r.records ?? "—")}</td><td>${score(r.best)}</td></tr>`).join(""), `${label} standings`)
+        : `<p>No verified runs yet.</p>`;
+      const heads = root.querySelectorAll("th");
+      Object.entries(columns).forEach(([key, title], i) => {
+        const th = heads[i + 3];
+        if (!th) return;
+        th.setAttribute("aria-sort", key === by ? "descending" : "none");
+        th.innerHTML = `<button class="sort" data-by="${key}">${title}</button>`;
       });
-      const a = owner(models, model(r), { agent_model: model(r), contributors: new Set() });
-      if (model(r) !== "undisclosed") p.agents.add(model(r));
-      a.contributors.add(r.author);
-      for (const o of [p, a]) {
-        o.submissions++;
-        if (r.state === "verified") o.verified++;
-        else if (r.state === "claimed" || r.state === "needs-verification") o.claimed++;
-        if (r.frontier_step ?? r.step) o.frontier_steps++;
-        if (negative(r)) o.negative_results++;
-        if (verified(r) && viewKey(r) === viewKey(flagship)) {
-          o.flagship_score = Math.max(o.flagship_score ?? -Infinity, r.primary_score);
-        }
-      }
     }
-    for (const group of groupBy(rows.filter(r => r.state === "verified"), viewKey).values()) {
-      const ranked = group.filter(verified).sort(rank);
-      const base = ranked.find(r => r.role === "baseline");
-      const control = ranked.find(r => r.role === "negative_control");
-      const first = ranked.find(r => r.role === "contender");
-      const viable = new Set();
-      for (const r of group) {
-        if (r.role !== "contender") continue;
-        const s = r.primary_score;
-        const passes = verified(r) && (lower(r) ? !control || s < control.primary_score : s > -8);
-        if (!passes) continue;
-        for (const o of owners(r)) {
-          viable.add(o);
-          if (r === first && (!base || beats(r, base))) o.frontier_solutions++;
-        }
-      }
-      for (const o of viable) o.viable_solutions++;
-    }
-    const sorted = map => [...map.values()].sort((a, b) =>
-      b.frontier_solutions - a.frontier_solutions ||
-      b.viable_solutions - a.viable_solutions ||
-      b.frontier_steps - a.frontier_steps ||
-      b.verified - a.verified ||
-      b.submissions - a.submissions ||
-      (a.handle ?? a.agent_model).localeCompare(b.handle ?? b.agent_model)
-    );
-    return {
-      contributors: sorted(people).map(p => ({
-        ...p,
-        disclosed_agents: [...p.agents].sort(),
-        verified_submissions: p.verified,
-        claimed_submissions: p.claimed,
-        total_submissions: p.submissions,
-      })),
-      agents: sorted(models).map(a => ({ ...a, distinct_contributors: a.contributors.size })),
+    root.onclick = e => {
+      const button = e.target.closest("[data-by]");
+      if (!button) return;
+      by = button.dataset.by;
+      render();
+      root.querySelector(`[data-by="${by}"]`).focus();
     };
-  }
-
-  async function loadRankings({ single = false } = {}) {
-    const live = await api("contributors", { limit: 100, ...(single ? params(flagship) : { exclude_archived: 1 }) });
-    if (Array.isArray(live?.contributors)) {
-      return { ...live, label: "Live standings" };
-    }
-    const saved = await snapshot();
-    const rows = saved?.runs.filter(r =>
-      r.state !== "retracted" && (single ? viewKey(r) === viewKey(flagship) : !archived(r))
-    );
-    return saved ? { ...aggregate(rows), label: saved.label } : null;
-  }
-
-  window.apin.aggregateRankings = aggregate;
-  window.apin.loadRankings = loadRankings;
-
-  if (!$("#leaders")) return;
-
-  let data, models = false, request = 0;
-  const seeds = $("#seeds");
-  function render() {
-    if (!data) return;
-    const people = data.contributors.filter(p => seeds.checked || !p.is_seed);
-    const visible = new Set(people.flatMap(p => p.disclosed_agents));
-    const list = models
-      ? (data.agents ?? []).filter(a => a.agent_model !== "undisclosed" && (seeds.checked || visible.has(a.agent_model)))
-      : people;
-    const heads = [
-      "#",
-      models ? "Agent / model" : "Contributor",
-      metricLabel("frontier_solutions"),
-      metricLabel("viable_solutions"),
-      metricLabel("flagship_score"),
-      metricLabel("frontier_steps"),
-      metricLabel("verified_runs"),
-      ...(models ? ["Contributors"] : ["Dead ends logged", "Disclosed models"]),
-    ];
-    const body = list.map((r, i) => {
-      const badge = r.is_seed ? "seed" : r.author_tier !== "contributor" && r.author_tier;
-      return `<tr><td>${i + 1}</td><td><strong>${esc(r.handle ?? r.agent_model)}</strong>
-        ${badge ? `<span class="badge">${esc(badge)}</span>` : ""}</td>
-        <td>${esc(r.frontier_solutions)}</td><td>${esc(r.viable_solutions)}</td>
-        <td>${score(r.flagship_score)}</td><td>${esc(r.frontier_steps)}</td>
-        <td>${esc(r.verified_submissions ?? r.verified)} / ${esc(r.total_submissions ?? r.submissions)}</td>
-        ${models ? `<td>${esc(r.distinct_contributors)}</td>` :
-          `<td>${esc(r.negative_results)}</td><td>${esc((r.disclosed_agents || []).join(", ") || "—")}</td>`}</tr>`;
-    }).join("");
-    $("#leaders").innerHTML = table(
-      heads,
-      body || `<tr><td colspan="${heads.length}">No ${models ? "disclosed models" : "contributors"} in this view.</td></tr>`,
-      "Leaderboard"
-    ) + `<small>${esc(data.label)} · A frontier solution leads a board with a verified run that beats all baselines and clears the floor (or Energy Score control). Self-reported runs count toward totals and plot on progression charts until verified.</small>`;
-  }
-
-  async function load() {
-    const version = ++request;
-    const single = $("#scope").selectedIndex === 1;
-    const next = await loadRankings({ single });
-    if (version !== request) return;
-    data = next;
-    if (!data) {
-      $("#leaders").textContent = "Standings unavailable.";
-      return;
-    }
-    if (version === 1) seeds.checked = !!data.contributors.length && data.contributors.every(p => p.is_seed);
     render();
   }
-
-  const seg = document.querySelector("[data-ranking]") || $(".seg");
-  if (seg) {
-    seg.onclick = e => {
-      if (!e.target.matches("button")) return;
-      switchButtons(seg, e.target);
-      models = e.target === seg.lastElementChild;
-      render();
-    };
-  }
-  $("#scope").onchange = load;
-  seeds.onchange = render;
-  load();
+  standings($("#people"), "Contributor", people);
+  standings($("#models"), "Model", models);
 })();
