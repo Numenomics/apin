@@ -224,7 +224,12 @@ def main() -> None:
                     methods.insert(0, hs)
     else:
         methods = default_methods
-    cascade_label = "cascade_v06" if args.arm in ("v06", "cascade_v06", "v0.6") else "cascade_v053"
+    if args.arm in ("v06", "cascade_v06", "v0.6"):
+        cascade_label = "cascade_v06"
+    elif args.arm in ("v05", "cascade_v05", "v0.5"):
+        cascade_label = "cascade_v053"
+    else:
+        cascade_label = "cascade_v07"
     bud = co.sota_bakeoff_budget(args.threads)
     bud["max_seconds"] = float(args.timeout)
     bud["peer_timeout_seconds"] = float(args.timeout)
