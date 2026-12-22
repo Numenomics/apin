@@ -16,11 +16,11 @@ from . import BaselineProtocolMetadata
 from ._jax_lane import (
     LaneTiming,
     LpGrad,
+    case_parity_spec,
     compile_seconds,
     import_optional,
     is_available,
     jax_lp_grad,
-    parity_points,
     require_parity,
 )
 from .numpyro_adapter import JaxPeerRun
@@ -71,7 +71,8 @@ def run_blackjax_nuts(
         hardware_profile=hw_profile,
         extra=(("jax", str(getattr(jax, "__version__", "unknown"))),),
     )
-    parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), parity_points(dim, seed=seed))
+    pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
+    parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), pts, lp_tol=lp_tol, grad_tol=grad_tol)
     jit_s = compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     try:

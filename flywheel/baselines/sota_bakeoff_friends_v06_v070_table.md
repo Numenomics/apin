@@ -17,6 +17,8 @@
 | `friends_horseshoe_sparse` | `walnutpie` | `—` | 0.0 | 0.00 | 0.000 | 0/4 | 0/4 | 3.125 | — | 14.42 | 710710 |
 | `friends_horseshoe_sparse` | `numpyro` | `—` | 13.6 | 0.09 | 0.002 | 0/4 | 0/4 | 1.392 | 588 | 145.17 | 7178750 |
 | `friends_horseshoe_sparse` | `blackjax_nuts` | `—` | 11.6 | 0.08 | 0.002 | 0/4 | 0/4 | 1.435 | 627 | 145.04 | 7142906 |
+| `friends_horseshoe_sparse` | `pathfinder` | `—` | 0.0 | 0.02 | — | 0/4 | — | — | — | 0.61 | 0 |
+| `friends_horseshoe_sparse` | `blackjax_smc` | `—` | 0.1 | 0.00 | 0.000 | 4/4 | — | — | — | 32.43 | 10209000 |
 | `friends_pk_ode_hier` | `cascade_v07_whitebox` | `whitebox` | 170.6 | 7.46 | 0.429 | 4/4 | 1/4 | 1.018 | 0 | 22.87 | 397546 |
 | `friends_pk_ode_hier` | `cascade_v07_blackbox` | `blackbox` | 181.6 | 4.70 | 0.449 | 2/4 | 0/4 | 1.060 | 0 | 38.64 | 404538 |
 | `friends_pk_ode_hier` | `nutpie` | `—` | 3.4 | 0.05 | 0.004 | 0/4 | 0/4 | 1.392 | 364 | 61.98 | 884150 |
@@ -25,6 +27,8 @@
 | `friends_pk_ode_hier` | `walnutpie` | `—` | 0.1 | 0.00 | 0.000 | 0/4 | 0/4 | 2.303 | — | 27.12 | 291428 |
 | `friends_pk_ode_hier` | `numpyro` | `—` | 73.0 | 0.85 | 0.042 | 0/4 | 0/4 | 1.024 | 130 | 85.85 | 1719360 |
 | `friends_pk_ode_hier` | `blackjax_nuts` | `—` | 1.8 | 0.02 | 0.001 | 0/4 | 0/4 | 1.538 | 332 | 73.42 | 1388438 |
+| `friends_pk_ode_hier` | `pathfinder` | `—` | 0.3 | 0.36 | — | 0/4 | — | — | — | 0.74 | 0 |
+| `friends_pk_ode_hier` | `blackjax_smc` | `—` | 7.5 | 0.04 | 0.001 | 4/4 | — | — | — | 203.38 | 7553000 |
 | `friends_meas_error_missing` | `cascade_v07_whitebox` | `whitebox` | 247.5 | 171.04 | 2.392 | 4/4 | 4/4 | 1.004 | 0 | 1.45 | 103479 |
 | `friends_meas_error_missing` | `cascade_v07_blackbox` | `blackbox` | 186.9 | 165.29 | 1.447 | 4/4 | 4/4 | 1.006 | 0 | 1.13 | 129162 |
 | `friends_meas_error_missing` | `nutpie` | `—` | 231.9 | 78.47 | 0.693 | 4/4 | 4/4 | 1.008 | 0 | 2.96 | 334702 |
@@ -33,6 +37,8 @@
 | `friends_meas_error_missing` | `walnutpie` | `—` | 0.1 | 0.08 | 0.001 | 0/4 | 0/4 | 1.789 | — | 1.69 | 190992 |
 | `friends_meas_error_missing` | `numpyro` | `—` | 245.0 | 19.39 | 0.519 | 4/4 | 2/4 | 1.012 | 0 | 12.64 | 472276 |
 | `friends_meas_error_missing` | `blackjax_nuts` | `—` | 227.7 | 17.68 | 0.483 | 4/4 | 3/4 | 1.005 | 0 | 12.88 | 471277 |
+| `friends_meas_error_missing` | `pathfinder` | `—` | 0.1 | 0.21 | — | 0/4 | — | — | — | 0.37 | 0 |
+| `friends_meas_error_missing` | `blackjax_smc` | `—` | 165.8 | 4.76 | 0.014 | 4/4 | — | — | — | 34.84 | 12118000 |
 | `friends_dyadic_network` | `cascade_v07_whitebox` | `whitebox` | 134.4 | 61.84 | 1.156 | 4/4 | 3/4 | 1.008 | 0 | 2.17 | 116270 |
 | `friends_dyadic_network` | `cascade_v07_blackbox` | `blackbox` | 200.1 | 125.91 | 1.341 | 4/4 | 3/4 | 1.010 | 0 | 1.59 | 149206 |
 | `friends_dyadic_network` | `nutpie` | `—` | 209.1 | 55.19 | 0.654 | 3/4 | 0/4 | 1.020 | 0 | 3.79 | 319492 |
@@ -41,6 +47,8 @@
 | `friends_dyadic_network` | `walnutpie` | `—` | 42.2 | 18.93 | 0.233 | 0/4 | 0/4 | 1.163 | — | 2.23 | 181016 |
 | `friends_dyadic_network` | `numpyro` | `—` | 171.6 | 13.85 | 0.389 | 4/4 | 0/4 | 1.016 | 0 | 12.40 | 441030 |
 | `friends_dyadic_network` | `blackjax_nuts` | `—` | 137.8 | 10.72 | 0.310 | 4/4 | 1/4 | 1.021 | 0 | 12.84 | 444434 |
+| `friends_dyadic_network` | `pathfinder` | `—` | 0.1 | 0.26 | — | 0/4 | — | — | — | 0.33 | 0 |
+| `friends_dyadic_network` | `blackjax_smc` | `—` | 133.4 | 4.83 | 0.011 | 4/4 | — | — | — | 27.59 | 12367000 |
 | `friends_weibull_survival` | `cascade_v07_whitebox` | `whitebox` | 189.5 | 80.02 | 1.979 | 4/4 | 4/4 | 1.005 | 0 | 2.37 | 95785 |
 | `friends_weibull_survival` | `cascade_v07_blackbox` | `blackbox` | 146.0 | 93.42 | 1.715 | 2/4 | 3/4 | 1.007 | 0 | 1.56 | 85150 |
 | `friends_weibull_survival` | `nutpie` | `—` | 171.5 | 33.34 | 0.687 | 4/4 | 2/4 | 1.010 | 0 | 5.15 | 249563 |
@@ -49,6 +57,8 @@
 | `friends_weibull_survival` | `walnutpie` | `—` | 0.1 | 0.02 | 0.000 | 0/4 | 0/4 | 5.250 | — | 4.55 | 210740 |
 | `friends_weibull_survival` | `numpyro` | `—` | 206.2 | 21.69 | 0.689 | 4/4 | 2/4 | 1.010 | 0 | 9.51 | 299347 |
 | `friends_weibull_survival` | `blackjax_nuts` | `—` | 220.7 | 22.94 | 0.750 | 3/4 | 0/4 | 1.040 | 0 | 9.62 | 294176 |
+| `friends_weibull_survival` | `pathfinder` | `—` | 0.3 | 2.15 | — | 0/4 | — | — | — | 0.13 | 0 |
+| `friends_weibull_survival` | `blackjax_smc` | `—` | 166.9 | 0.87 | 0.022 | 4/4 | — | — | — | 192.02 | 7636000 |
 | `friends_mrp_crossed_logistic` | `cascade_v07_whitebox` | `whitebox` | 245.8 | 24.56 | 1.528 | 4/4 | 1/4 | 1.014 | 0 | 10.01 | 160868 |
 | `friends_mrp_crossed_logistic` | `cascade_v07_blackbox` | `blackbox` | 175.8 | 18.29 | 1.088 | 4/4 | 1/4 | 1.018 | 0 | 9.61 | 161572 |
 | `friends_mrp_crossed_logistic` | `nutpie` | `—` | 40.7 | 1.76 | 0.112 | 3/4 | 0/4 | 1.016 | 0 | 23.17 | 364006 |
@@ -57,6 +67,8 @@
 | `friends_mrp_crossed_logistic` | `walnutpie` | `—` | 16.1 | 1.56 | 0.105 | 0/4 | 0/4 | 1.405 | — | 10.31 | 153422 |
 | `friends_mrp_crossed_logistic` | `numpyro` | `—` | 124.4 | 3.38 | 0.248 | 4/4 | 0/4 | 1.014 | 0 | 36.78 | 500596 |
 | `friends_mrp_crossed_logistic` | `blackjax_nuts` | `—` | 253.1 | 6.36 | 0.477 | 3/4 | 2/4 | 1.010 | 0 | 39.81 | 530159 |
+| `friends_mrp_crossed_logistic` | `pathfinder` | `—` | 0.4 | 0.21 | — | 0/4 | — | — | — | 1.82 | 0 |
+| `friends_mrp_crossed_logistic` | `blackjax_smc` | `—` | 65.1 | 0.03 | 0.006 | 4/4 | — | — | — | 2270.03 | 10458000 |
 | `friends_hmm_regime` | `cascade_v07_whitebox` | `whitebox` | 217.6 | 14.95 | 1.695 | 3/4 | 2/4 | 1.008 | 0 | 14.56 | 128430 |
 | `friends_hmm_regime` | `cascade_v07_blackbox` | `blackbox` | 0.3 | 0.01 | 0.001 | 4/4 | 2/4 | 1.009 | 0 | 28.83 | 232787 |
 | `friends_hmm_regime` | `nutpie` | `—` | 0.1 | 0.00 | 0.000 | 0/4 | 0/4 | 1.955 | 4 | 110.34 | 874096 |
@@ -65,6 +77,8 @@
 | `friends_hmm_regime` | `walnutpie` | `—` | 0.2 | 0.00 | 0.001 | 0/4 | 0/4 | 2.079 | — | 34.63 | 221223 |
 | `friends_hmm_regime` | `numpyro` | `—` | 0.1 | 0.00 | 0.000 | 0/4 | 0/4 | 1.743 | 3 | 380.15 | 2072993 |
 | `friends_hmm_regime` | `blackjax_nuts` | `—` | 0.2 | 0.00 | 0.000 | 0/4 | 0/4 | 1.853 | 10 | 163.04 | 1268992 |
+| `friends_hmm_regime` | `pathfinder` | `—` | 0.1 | 0.03 | — | 0/4 | — | — | — | 2.96 | 0 |
+| `friends_hmm_regime` | `blackjax_smc` | `—` | 3.8 | 0.01 | 0.001 | 4/4 | — | — | — | 446.48 | 5644000 |
 
 ## Potential Verified Silent Failures
 
