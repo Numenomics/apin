@@ -10,7 +10,22 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 - **Prism (`v0.7.1_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
 - **Epistemic PFN (`v0.7.1_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
 
-Use `--require-complete` on the release exporter to require all four `posteriordb` studies and check seed coverage before publication.
+Use `--require-complete` on the release exporter to require all four `posteriordb` studies and both BNN documents below, and to check seed coverage before publication.
+
+### The BNN benchmarks of two papers
+
+From the next release on, the BNN tab also covers the regression networks of Wiese et al. (2023) and Izmailov et al. (2021). Two documents in `flywheel/baselines/` feed it:
+
+```bash
+# Ranked by the referee: the three networks with a certified reference (split `applied_bnn`).
+uv run python scripts/run_friends_v06_bakeoff.py --split applied_bnn --dual-mode --worker "$WORKER" --n-seeds 8 \
+  --out-json flywheel/baselines/sota_bakeoff_bnn.json --out-md flywheel/baselines/sota_bakeoff_bnn_table.md
+# All of them, by the papers' predictive scores and against the papers' samplers.
+uv run --with numpyro python scripts/run_bnn_protocol.py --methods "numenomics_whitebox:$WORKER" nutpie \
+  wiese_nuts wiese_single_chain map_ensemble --out flywheel/baselines/bnn_protocol.json
+```
+
+Use the seeds, draws, threads and timeout of the other `cpu-4` studies: the exporter rejects a lane with two budgets. `wiese_nuts` at the paper's 1,274 chains takes 50 to 120 million gradients per run on the smallest networks, a few minutes on four threads, and did not finish in 40 minutes on `bnn_yacht_tanh3`. Run fewer chains there (`wiese_nuts:100`); the row then says that it is not at the paper's setting. `izmailov_hmc` takes five million gradients per run and is meant for the `relu50` networks (`--cases bnn_concrete_relu50 bnn_energy_relu50 bnn_yacht_relu50`).
 
 ## The page
 

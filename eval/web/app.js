@@ -35,6 +35,27 @@ const names = {
   friends_bnn_xor_moons: "XOR moons",
   friends_breast_cancer_bnn: "Breast cancer",
   friends_digits_bnn: "Digits",
+  bnn_sinusoidal_tanh3: "Sinusoid, 3 tanh",
+  bnn_izmailov_tanh3: "Izmailov 1D, 3 tanh",
+  bnn_regression2d_tanh3: "2D regression, 3 tanh",
+  bnn_airfoil_tanh3: "Airfoil, 3 tanh",
+  bnn_concrete_tanh3: "Concrete, 3 tanh",
+  bnn_diabetes_tanh3: "Diabetes, 3 tanh",
+  bnn_energy_tanh3: "Energy, 3 tanh",
+  bnn_forest_fire_tanh3: "Forest fires, 3 tanh",
+  bnn_yacht_tanh3: "Yacht, 3 tanh",
+  bnn_sinusoidal_tanh16x3: "Sinusoid, 3 × 16 tanh",
+  bnn_izmailov_tanh16x3: "Izmailov 1D, 3 × 16 tanh",
+  bnn_regression2d_tanh16x3: "2D regression, 3 × 16 tanh",
+  bnn_airfoil_tanh16x3: "Airfoil, 3 × 16 tanh",
+  bnn_concrete_tanh16x3: "Concrete, 3 × 16 tanh",
+  bnn_diabetes_tanh16x3: "Diabetes, 3 × 16 tanh",
+  bnn_energy_tanh16x3: "Energy, 3 × 16 tanh",
+  bnn_forest_fire_tanh16x3: "Forest fires, 3 × 16 tanh",
+  bnn_yacht_tanh16x3: "Yacht, 3 × 16 tanh",
+  bnn_concrete_relu50: "Concrete, 50 ReLU",
+  bnn_energy_relu50: "Energy, 50 ReLU",
+  bnn_yacht_relu50: "Yacht, 50 ReLU",
   gpu_highd_bimodal_64d: "Bimodal",
   gpu_blr_50k_64d: "BLR, N = 50k",
   gpu_hier_500g_20k: "Hierarchy, N = 20k",
@@ -132,13 +153,20 @@ const predictions = {
   brier: ["Brier", "Brier score"],
   ece: ["ECE", "Expected calibration error"],
   elpd: ["ELPD", "Expected log predictive density"],
+  rmse: ["RMSE", "Root mean squared error"],
+};
+const paperScores = {
+  lppd: ["LPPD", "Mean log predictive density"],
+  rmse: ["RMSE", "Root mean squared error"],
+  ece: ["ECE", "Expected calibration error"],
+  tv: ["TV", "Total variation to the reference predictive"],
 };
 const tracks = { sbi: "Simulation-based", amortized: "Amortized", declared: "PFN, declared", blind: "PFN, blind" };
 const CLEAN = "A run is clean with R̂ ≤ 1.05 and no divergences, or Pareto k̂ ≤ 0.5 for weighted samples. A clean run can still be inaccurate, which Bias-ESS measures. A dash means no diagnostic was recorded.";
 
 const state = () => ({
   tab: "overview", ess: "bias_ess", sbi: "es_skill", pfn: "energy_score",
-  prediction: "accuracy", lane: "cpu-4", study: null, open: null,
+  prediction: "accuracy", paper: "lppd", lane: "cpu-4", study: null, open: null,
 });
 let s = state(),
   rows = [],
@@ -177,7 +205,7 @@ function fmt(v, k) {
   if (size >= 100) return minus(Math.round(v).toLocaleString("en-US"));
   if (size >= 10) return minus(v.toFixed(1));
   const fine = ["energy_score", "es_skill", "ref_c2st", "coverage_90", "sbc_ks_stat", "marginal_crps", "decision_crps",
-    "joint_nll", "marginal_nll", "excess_nll", "mean_nll", "brier", "ece", "elpd", "difference", "error"].includes(k);
+    "joint_nll", "marginal_nll", "excess_nll", "mean_nll", "brier", "ece", "elpd", "lppd", "rmse", "tv", "difference", "error"].includes(k);
   const digits = fine ? 3 : 2;
   return minus(size < 10 ** -digits ? v.toPrecision(2) : v.toFixed(digits));
 }
@@ -491,6 +519,32 @@ function heldOut(v) {
   return section("Predictions", `${predictions[k][1]} on held-out data, ${better(k)}. Best in bold.`,
     scroller(`<table class="shaded tight">${tableHead(v, "Dataset", ids)}<tbody>${body}</tbody></table>`), switcher);
 }
+/* The networks of two papers, by their scores and against their samplers. */
+function paperBenchmarks() {
+  const block = current.data.friends?.bnn_protocol;
+  if (s.tab !== "bnn" || !block?.rows?.length) return "";
+  const k = s.paper, methods = new Map(), targets = new Map();
+  for (const r of block.rows) {
+    const id = r.method + (r.size ? ":" + r.size : "");
+    const contract = { whitebox: ", white-box", blackbox: ", black-box" }[r.access_contract] ?? "";
+    methods.set(id, engineName(r.method).replace(/ \(.*\)$/, "") + contract + (r.size ? `, size ${r.size}` : ""));
+    if (!targets.has(r.target)) targets.set(r.target, new Map());
+    targets.get(r.target).set(id, r);
+  }
+  const sign = ascending(k) ? -1 : 1;
+  const body = [...targets].map(([target, cells]) => {
+    const best = Math.max(...[...cells.values()].map((r) => (r[k] == null ? -Infinity : sign * r[k])));
+    return `<tr><th scope="row">${esc(label({ target }))}</th>${[...methods.keys()].map((id) => {
+      const r = cells.get(id);
+      if (!r) return `<td class="absent" title="Not run on this model">N/A</td>`;
+      if (r[k] == null) return `<td class="absent" title="${esc([...new Set(r.status)].join(", "))}">–</td>`;
+      return `<td class="flat${sign * r[k] === best ? " best" : ""}" title="${esc(`${fmt(r.wall_s)} s, ${fmt(r.evals, "evals")} evaluations`)}">${fmt(r[k], k)}</td>`;
+    }).join("")}</tr>`;
+  }).join("");
+  const switcher = segment("paper", "Score", Object.entries(paperScores).map(([id, [text]]) => ({ id, text, pressed: id === k, on: true })));
+  return section("Benchmarks from the papers", `${paperScores[k][1]} on held-out data, ${better(k)}. The regression networks of Wiese et al. (2023) and Izmailov et al. (2021), with splits of our own, against the samplers of both papers at their settings. A good prediction does not prove a good posterior: a dash under TV means no certified reference exists.`,
+    scroller(`<table class="shaded tight"><thead><tr><th scope="col">Dataset</th>${[...methods.values()].map((t) => `<th scope="col">${esc(t)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`), switcher);
+}
 function gpuTables(v) {
   const table = (fields) => scroller(`<table class="plain grouped"><thead><tr><th scope="col">Model</th><th scope="col">Sampler</th>${fields.map(([, t]) => `<th scope="col">${t}</th>`).join("")}</tr></thead>
     ${v.rows.map((r) => { const ids = ordered({ ...v, rows: [r] }); return `<tbody>${ids.map((id, i) => {
@@ -534,7 +588,7 @@ function suite(v) {
   if (v.tab === "gpu") return results(v) + gpuTables(v);
   if (v.tab === "simulation") return results(v) + pairedSection(v) + calibration(v);
   const ids = ordered(v);
-  return results(v) + heldOut(v) + section("Diagnostics", "Share of clean runs. " + CLEAN,
+  return results(v) + heldOut(v) + paperBenchmarks() + section("Diagnostics", "Share of clean runs. " + CLEAN,
     scroller(`<table class="shaded">${tableHead(v, "Model", ids)}<tbody>${v.rows.map((r) =>
       `<tr><th scope="row">${esc(label(r))}</th>${cleanCells(v, [r], ids)}</tr>`).join("")}</tbody></table>`) + unwarned(v));
 }
@@ -709,6 +763,7 @@ $("main").onclick = (ev) => {
   else if (d.measure) s[v.family] = d.measure;
   else if (d.scope) s[v.tab === "simulation" ? "study" : "lane"] = d.scope;
   else if (d.prediction) s.prediction = d.prediction;
+  else if (d.paper) s.paper = d.paper;
   else return;
   const offsets = Array.from(document.querySelectorAll(".scroll"), (x) => x.scrollLeft);
   render();

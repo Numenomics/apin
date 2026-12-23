@@ -1561,10 +1561,13 @@ _TARGET_CACHE: dict[str, Any] = {}
 def get_friends_target(case_id: str) -> Any:
     """Return the cached canonical Friends target instance for `case_id`."""
     if case_id not in _TARGET_CLASSES:
+        from .bnn_suite import get_bnn_target, is_bnn_suite_case
         from .friends_v06 import get_friends_v06_target, is_friends_v06_case
 
         if is_friends_v06_case(case_id):
             return get_friends_v06_target(case_id)
+        if is_bnn_suite_case(case_id):
+            return get_bnn_target(case_id)
         raise ValueError(f"unknown Friends case {case_id!r}; expected one of {FRIENDS_CASE_IDS}")
     if case_id not in _TARGET_CACHE:
         _TARGET_CACHE[case_id] = _TARGET_CLASSES[case_id]()
@@ -1576,7 +1579,18 @@ def is_friends_case(case_id: str) -> bool:
 
 
 def is_friends_bnn(case_id: str) -> bool:
-    return case_id in FRIENDS_BNN_CASE_IDS
+    """Whether draws are scored by what the network predicts, not by its weights."""
+    from .bnn_suite import is_bnn_suite_case
+
+    return case_id in FRIENDS_BNN_CASE_IDS or is_bnn_suite_case(case_id)
+
+
+def has_reference_pool(case_id: str) -> bool:
+    """Whether the referee compares with a stored pool of reference draws, not with exact ones."""
+    from .bnn_suite import is_bnn_suite_case
+    from .friends_v06 import is_friends_v06_case
+
+    return case_id in FRIENDS_GRADE_B_CASE_IDS or is_friends_v06_case(case_id) or is_bnn_suite_case(case_id)
 
 
 def _attach_predictive_efficiency(
@@ -2072,6 +2086,7 @@ __all__ = [
     "friends_ref_space_draws",
     "functional_bnn_score_summary",
     "get_friends_target",
+    "has_reference_pool",
     "is_friends_bnn",
     "is_friends_case",
     "load_friends_reference_pool",

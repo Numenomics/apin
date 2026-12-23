@@ -23,7 +23,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apin_eval import colab_orchestrator as co
-from apin_eval.friends_v06 import FRIENDS_V06_CASE_IDS
 
 
 def _physical_core_pools(threads: int, parallel_shards: int) -> list[list[int]]:
@@ -235,7 +234,7 @@ def main() -> None:
     bud["peer_timeout_seconds"] = float(args.timeout)
 
     cases = tuple(args.cases) if args.cases else ()
-    n_cases = len(cases) if cases else len(FRIENDS_V06_CASE_IDS)
+    n_cases = len(co.resolve_split_cases(cases, None if cases else args.split)[0])
     n_shards = n_cases
 
     plan = co.make_plan(

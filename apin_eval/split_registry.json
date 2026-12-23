@@ -642,6 +642,33 @@
    "reference_grade": "B",
    "grade_note": "verified split-half reference pool from analytically equivalent non-centered Stan model",
    "bench": "public"
+  },
+  {
+   "target_id": "bnn_sinusoidal_tanh3",
+   "source": "apin_eval/bnn_suite.py",
+   "family_key": "bnn_sinusoidal",
+   "split": "applied_bnn",
+   "reference_grade": "B",
+   "grade_note": "8 tempered SMC runs, log evidence sd 0.14, split halves agree in predictive space",
+   "bench": "public"
+  },
+  {
+   "target_id": "bnn_forest_fire_tanh3",
+   "source": "apin_eval/bnn_suite.py",
+   "family_key": "bnn_forest_fire",
+   "split": "applied_bnn",
+   "reference_grade": "B",
+   "grade_note": "8 tempered SMC runs, log evidence sd 0.07, split halves agree in predictive space",
+   "bench": "public"
+  },
+  {
+   "target_id": "bnn_diabetes_tanh3",
+   "source": "apin_eval/bnn_suite.py",
+   "family_key": "bnn_diabetes",
+   "split": "applied_bnn",
+   "reference_grade": "B",
+   "grade_note": "8 tempered SMC runs, log evidence sd 0.05, split halves agree in predictive space",
+   "bench": "public"
   }
  ]
 }

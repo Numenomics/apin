@@ -108,6 +108,11 @@ GPU_FILES = (
 )
 FRIENDS = ("applied", "sota_bakeoff_friends_applied.json")
 TEXTBOOK_FRIENDS = ("applied_v06", "sota_bakeoff_friends_v06_v071.json")
+# Regression networks of Wiese et al. (2023) and Izmailov et al. (2021). The ranked study covers those with a certified
+# reference, the protocol document all of them, by the scores that the papers report.
+BNN_STUDY = ("applied_bnn", "sota_bakeoff_bnn.json")
+BNN_PROTOCOL_FILE = "bnn_protocol.json"
+BNN_PROTOCOL_SCHEMA = "apin.bnn_protocol.v1"
 
 NUMENOMICS_WORKER = "numenomics:/content/numenomics/target/release/numenomics-worker"
 METHOD_ALIASES = {NUMENOMICS_WORKER: "numenomics"}
@@ -131,6 +136,7 @@ TEXTBOOK_MODELS = (
     "friends_hmm_regime",
 )
 BNN_FRIENDS = ("friends_bnn_xor_moons", "friends_breast_cancer_bnn", "friends_digits_bnn")
+BNN_DIMS = {"bnn_sinusoidal_tanh3": 11, "bnn_forest_fire_tanh3": 44, "bnn_diabetes_tanh3": 38}
 
 def iid_sizes_for(n_draws: int = 1000) -> dict[str, int]:
     n = max(32, int(n_draws))
@@ -685,6 +691,7 @@ def nn_row(case: str, method: str, cell: dict[str, Any], agg: dict[str, Any], su
         # A partial prediction may have come from just one successful seed.
         "timeout": "timeout" in cell["seeds"]["status"],
         "status": list(cell["seeds"]["status"]),
+        **{key: summary[key] for key in ("rmse", "coverage90") if key in summary},
     }
     if evals is not None:  # <=0 = not recorded
         row["evals"] = r6(evals)
@@ -736,6 +743,60 @@ def friends_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
         "nn_bnn": nn,
         "bnn_posterior": posterior,
     }
+
+
+def bnn_study_rows(doc: dict[str, Any], name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Posterior and predictive rows of the ranked study on the networks of the two BNN papers."""
+    if sorted(doc["case_ids"]) != sorted(BNN_DIMS):
+        raise ValueError(f"{name}: cases {doc['case_ids']} are not {sorted(BNN_DIMS)}")
+    cells = decode_cells(doc, name)
+    cross_check(doc, cells, name)
+    sizes = iid_sizes_for(int(doc.get("n_draws") or 1000))
+    posterior, nn = [], []
+    for case in doc["case_ids"]:
+        for raw_method in doc["methods"]:
+            rows = cells[case, raw_method]
+            if all(r["status"] == "unavailable" for r in rows):
+                continue
+            method, contract = _release_method(raw_method)
+            agg = doc["per_case"][case][raw_method]
+            cell, _ = cpu_cell(agg, rows, sizes=sizes)
+            if contract is not None:
+                cell["apin"]["access_contract"] = contract
+            posterior.append({"model": case, "method": method, **cell})
+            if agg.get("predictive_summary"):
+                nn.append(nn_row(case, method, cell, agg, agg["predictive_summary"]))
+    return posterior, nn
+
+
+def bnn_protocol_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
+    """Median scores over seeds, per task and method. A failed seed leaves the score out: a survivor cannot stand in."""
+    if doc.get("schema") != BNN_PROTOCOL_SCHEMA:
+        raise ValueError(f"{name}: schema {doc.get('schema')!r}, expected {BNN_PROTOCOL_SCHEMA!r}")
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in doc["rows"]:
+        groups.setdefault((row["case_id"], row["method"]), []).append(row)
+    out = []
+    for (case, raw_method), rows in groups.items():
+        # A suffix marks a size other than the paper's, which is another method.
+        base, _, suffix = raw_method.partition(":")
+        method, contract = _release_method(raw_method) if base.startswith("numenomics") else (base, None)
+        if len({r["seed"] for r in rows}) != len(rows):
+            raise ValueError(f"{name}: {case}/{raw_method}: duplicate seeds")
+        entry: dict[str, Any] = {"target": case, "method": method, "status": [str(r["status"]) for r in rows]}
+        if contract is not None:
+            entry["access_contract"] = contract
+        if suffix and method == base:
+            entry["size"] = int(suffix)
+        if all(r["status"] == "ok" for r in rows):
+            for key, dst in (("lppd", "lppd"), ("rmse", "rmse"), ("ece", "ece"), ("coverage90", "coverage90"),
+                             ("tv_to_reference", "tv"), ("function_rhat_max", "function_rhat"),
+                             ("weight_rhat_max", "weight_rhat"), ("wall_seconds", "wall_s"), ("evals", "evals")):
+                values = [finite(r.get(key)) for r in rows]
+                if all(v is not None for v in values):
+                    entry[dst] = r6(statistics.median(values))
+        out.append(entry)
+    return {"file": name, "hardware_profile": doc.get("hardware_profile"), "n_draws": doc.get("n_draws"), "rows": out}
 
 
 # ---------------------------------------------------------------------------
@@ -1337,6 +1398,26 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
             "n_cells": len(tb_doc["cells"]), "max_drift": _max_drift(tb_doc),
         })
 
+    bnn_split, bnn_name = BNN_STUDY
+    if (apin_dir / bnn_name).is_file():
+        bnn_doc, bnn_suite = load_run_dynamic(apin_dir / bnn_name, bnn_split, require_complete=require_complete)
+        record_budget(bnn_doc, bnn_name)
+        posterior, nn = bnn_study_rows(bnn_doc, bnn_name)
+        friends["bnn_posterior"] += posterior
+        friends["nn_bnn"] += nn
+        friends["nn_datasets"] += bnn_doc["case_ids"]
+        friends["n_nn"] = len(friends["nn_datasets"])
+        sources.append({
+            "file": bnn_name, "suite": bnn_suite, "schema": RUN_SCHEMA, "plan_id": bnn_doc.get("plan_id"),
+            "n_cells": len(bnn_doc["cells"]), "max_drift": _max_drift(bnn_doc),
+        })
+    elif require_complete:
+        raise ValueError(f"{bnn_name}: missing BNN study")
+    if (apin_dir / BNN_PROTOCOL_FILE).is_file():
+        friends["bnn_protocol"] = bnn_protocol_block(_read(apin_dir / BNN_PROTOCOL_FILE), BNN_PROTOCOL_FILE)
+    elif require_complete:
+        raise ValueError(f"{BNN_PROTOCOL_FILE}: missing BNN protocol")
+
     has_prism_sbi = (apin_dir / PRISM_SBI_FILE).is_file()
     if has_prism_sbi:
         prism_doc = _read(apin_dir / PRISM_SBI_FILE)
@@ -1614,10 +1695,11 @@ def build_cascade_versions(apin_dir: pathlib.Path, release_payload: dict[str, An
         "friends_bnn_xor_moons": 28,
         "friends_breast_cancer_bnn": 259,
         "friends_digits_bnn": 612,
+        **BNN_DIMS,
     }
     ordered_friends = list(friends.get("classical_models") or CLASSICAL_FRIENDS) + list(friends.get("nn_datasets") or BNN_FRIENDS)
     for target in ordered_friends:
-        split = "bnn" if target in BNN_FRIENDS else "classical"
+        split = "bnn" if target in BNN_FRIENDS or target in BNN_DIMS else "classical"
         methods = friends_by_model.get(target) or {}
         versions_map = dict(
             hist_cells.get((f_lane, "applied", target))

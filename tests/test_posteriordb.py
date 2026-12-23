@@ -107,12 +107,12 @@ def test_complete_eight_block_release_and_board_projections(tmp_path, monkeypatc
     from scripts import export_v3_site_data as site
 
     for source in site.COLAB_DIR.glob("*.json"):
-        if not source.name.startswith(("sota_bakeoff_cpu", "sota_bakeoff_friends")):
+        if not source.name.startswith(("sota_bakeoff_cpu", "sota_bakeoff_friends", "sota_bakeoff_bnn", "bnn_protocol")):
             (tmp_path / source.name).symlink_to(source)
     with pytest.raises(ValueError, match="missing posteriordb"):
         list(release.cpu_file_specs(tmp_path, require_complete=True))
 
-    for split, name, lane in (*release.CPU_FILE_SPECS, (*release.FRIENDS, None)):
+    for split, name, lane in (*release.CPU_FILE_SPECS, (*release.FRIENDS, None), (*release.BNN_STUDY, None)):
         cases, _ = co.resolve_split_cases((), split)
         methods = ["numenomics", "nutpie", "numpyro"]
         plan = co.make_plan(cases, methods, n_seeds=8, block_split_ref=True, budget=co.sota_bakeoff_budget(1 if lane else 4))
@@ -131,6 +131,9 @@ def test_complete_eight_block_release_and_board_projections(tmp_path, monkeypatc
                    quarantine_policy="excluded", shards=[])
         (tmp_path / name).write_text(json.dumps(doc))
 
+    with pytest.raises(ValueError, match="missing BNN protocol"):
+        release.build_release(tmp_path, require_complete=True)
+    (tmp_path / release.BNN_PROTOCOL_FILE).write_text(json.dumps({"schema": release.BNN_PROTOCOL_SCHEMA, "rows": []}))
     exported = release.build_release(tmp_path, require_complete=True)["paper_evals"]
     assert exported["n_ood_targets"] == 4
     for lane in ["cpu-1", "cpu-4"]:
