@@ -165,7 +165,7 @@ def _resolve_eval_accounting(
         ld_calls = int(meter_ledger.get("log_density_calls", 0))
         grad_equiv = int(meter_ledger.get("grad_equiv_evals", meter_ledger.get("log_density_grad_calls", 0)))
         meter_total = int(meter_ledger.get("total_evals", ld_calls + grad_equiv))
-        if compiled_active and worker_evals > meter_total:
+        if (compiled_active or (oracle_evals > 0 and worker_evals > oracle_evals)) and worker_evals > meter_total:
             evals_source = "compiled_density+apin_meter"
             total_evals = worker_evals
             meter_diff: int | None = meter_total - oracle_evals

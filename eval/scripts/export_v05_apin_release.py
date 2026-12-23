@@ -36,9 +36,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from harness.models import PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
-REV = "v0.7.0"
-DATE = "2026-12-22"
-LABEL = "Numenomics v0.7.0 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
+REV = "v0.7.1"
+DATE = "2026-12-23"
+LABEL = "Numenomics v0.7.1 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
@@ -107,7 +107,7 @@ GPU_FILES = (
     ("gpu-T4/holdout", "sota_bakeoff_gput4_holdout.json"),
 )
 FRIENDS = ("applied", "sota_bakeoff_friends_applied.json")
-TEXTBOOK_FRIENDS = ("applied_v06", "sota_bakeoff_friends_v06_v070.json")
+TEXTBOOK_FRIENDS = ("applied_v06", "sota_bakeoff_friends_v06_v071.json")
 
 NUMENOMICS_WORKER = "numenomics:/content/numenomics/target/release/numenomics-worker"
 METHOD_ALIASES = {NUMENOMICS_WORKER: "numenomics"}
