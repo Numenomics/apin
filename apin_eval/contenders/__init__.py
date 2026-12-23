@@ -6,8 +6,11 @@
    defensive mixture importance sampling (fast exploratory contender).
 3. `nonlinear_annealing` (from `06_nonlinear_annealing`): ESS-adaptive nonlinear-schedule
    tempered SMC with preconditioned HMC rejuvenation (Frontier multimodal contender).
+4. `ada_renyi_nf` (from arXiv:2612.19714): Annealed Adaptive Rényi Divergence VI with
+   Real NVP normalizing flows (lazy PyTorch import; safe to import without `torch`).
 """
 
+from .ada_renyi_nf import run_ada_renyi_nf
 from .bayessort import run_bayessort
 from .nonlinear_annealing import run_nonlinear_annealing
 from .pathfinder_warp import run_pathfinder_warp
@@ -24,6 +27,7 @@ __all__ = [
     "SciMLSamplerResult",
     "StragglerBiasReport",
     "demonstrate_straggler_survivorship_bias",
+    "run_ada_renyi_nf",
     "run_bayessort",
     "run_euclidean_hmc_fine",
     "run_multifidelity_delayed_acceptance",

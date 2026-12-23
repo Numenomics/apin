@@ -98,11 +98,13 @@ def _cascade_version_line(
     doc: dict | None = None,
     cell: dict[str, Any] | None = None,
 ) -> str | None:
-    """Detect the declared Cascade minor line (`v0.7`, `v0.6`) from diagnostics/arm/split."""
+    """Detect the declared Cascade minor line (`v0.8`, `v0.7`, `v0.6`) from diagnostics/arm/split."""
     diag = (cell or {}).get("diagnostics") if isinstance(cell, dict) else None
     cv = str((diag or {}).get("cascade_version") or (doc or {}).get("cascade_version") or "").lower()
     arm = str((doc or {}).get("cascade_arm") or "").lower()
     split = str((doc or {}).get("split") or "")
+    if cv.startswith(("0.8", "v0.8", "cascade_v08")) or arm in ("v08", "v0.8", "cascade_v08"):
+        return "v0.8"
     if cv.startswith(("0.7", "v0.7", "cascade_v07")) or arm in ("v07", "v0.7", "cascade_v07"):
         return "v0.7"
     if cv.startswith(("0.6", "v0.6", "cascade_v06")) or arm in ("v06", "v0.6", "cascade_v06") or split == "applied_v06":

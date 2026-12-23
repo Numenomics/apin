@@ -386,6 +386,41 @@ def test_export_v3_and_v06_dual_mode_access_contract_and_labeling() -> None:
     assert exp_v3.method_label("numenomics_cascade_v07_whitebox") == "Cascade v0.7 (white-box)"
     assert exp_v3.method_label("numenomics_cascade_v07_blackbox") == "Cascade v0.7 (black-box)"
 
+    # Cascade v0.8.0 is recognized cleanly (never misclassified as v052, v06, or v07).
+    for cv in ("0.8.0", "0.8", "v0.8.0", "v0.8", "cascade_v08"):
+        assert (
+            exp_v3.canonical_method("numenomics:/w", doc={"cascade_version": cv}, cell={"diagnostics": {"whitebox_active": True}})
+            == "numenomics_cascade_v08_whitebox"
+        )
+        assert (
+            exp_v3.canonical_method("numenomics:/w", doc={"cascade_version": cv}, cell={"diagnostics": {"whitebox_active": False}})
+            == "numenomics_cascade_v08_blackbox"
+        )
+        assert (
+            exp_v3.canonical_method("numenomics_whitebox:/w", doc={"cascade_version": cv})
+            == "numenomics_cascade_v08_whitebox"
+        )
+        assert (
+            exp_v3.canonical_method("numenomics_blackbox:/w", doc={"cascade_version": cv})
+            == "numenomics_cascade_v08_blackbox"
+        )
+    assert (
+        exp_v3.canonical_method(
+            "numenomics:/w",
+            doc={"split": "applied_v06"},
+            cell={"diagnostics": {"cascade_version": "0.8.0", "whitebox_active": True}},
+        )
+        == "numenomics_cascade_v08_whitebox"
+    )
+    assert (
+        exp_v3.canonical_method("numenomics_blackbox:/w", doc={"cascade_arm": "v0.8"})
+        == "numenomics_cascade_v08_blackbox"
+    )
+    assert exp_v3.method_label("numenomics_cascade_v08_whitebox") == "Cascade v0.8 (white-box)"
+    assert exp_v3.method_label("numenomics_cascade_v08_blackbox") == "Cascade v0.8 (black-box)"
+    assert exp_v3.method_label("numenomics_cascade_v080_whitebox") == "Cascade v0.8.0 (white-box)"
+    assert exp_v3.method_label("numenomics_cascade_v080_blackbox") == "Cascade v0.8.0 (black-box)"
+
     # Dual-mode v0.6.0 release export preserves both modes side-by-side.
     doc = {
         "schema": "apin.run.v1",
