@@ -272,6 +272,7 @@ def make_plan(
 
 def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tuple[str, ...], str]:
     """Validate a single-split case list (zero leakage); return `(case_ids, split)`."""
+    from .bnn_suite import BNN_REFERENCED_CASE_IDS
     from .friends_targets import FRIENDS_CASE_IDS
     from .friends_v06 import FRIENDS_V06_CASE_IDS
     from .frontier_stan import FRONTIER_BY_SPLIT
@@ -280,6 +281,7 @@ def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tup
         **FRONTIER_BY_SPLIT,
         "applied": FRIENDS_CASE_IDS,
         "applied_v06": FRIENDS_V06_CASE_IDS,
+        "applied_bnn": BNN_REFERENCED_CASE_IDS,
         **PDB_SPLITS,
     }
     all_cases = {cid: name for name, ids in cases_by_split.items() for cid in ids}
@@ -436,14 +438,13 @@ class RefereeCache:
 
     def get(self, case_id: str) -> Any:
         if case_id not in self._refs:
-            from .friends_targets import is_friends_case, load_or_bootstrap_friends_referee
-            from .friends_v06 import is_friends_v06_case
+            from .friends_targets import has_reference_pool, is_friends_case, load_or_bootstrap_friends_referee
 
             if case_id in PDB_CASE_IDS:
                 self._refs[case_id] = get_posteriordb_target(case_id).referee(
                     int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
                 )
-            elif is_friends_case(case_id) or is_friends_v06_case(case_id):
+            elif is_friends_case(case_id) or has_reference_pool(case_id):
                 self._refs[case_id] = load_or_bootstrap_friends_referee(
                     case_id,
                     int(self.plan["n_draws"]),
@@ -464,15 +465,14 @@ class RefereeCache:
         return self._refs[case_id]
 
     def block_references(self, cid):
-        from .friends_targets import FRIENDS_GRADE_B_CASE_IDS, get_friends_target, is_friends_case, load_friends_reference_pool
-        from .friends_v06 import is_friends_v06_case
+        from .friends_targets import get_friends_target, has_reference_pool, is_friends_case, load_friends_reference_pool
         from .frontier_stan import _canonical_target
 
         ref = self.get(cid)
         n = self.plan["n_seeds"]
         if cid in PDB_CASE_IDS:
             return get_posteriordb_target(cid).block_references(ref, n)
-        if cid in FRIENDS_GRADE_B_CASE_IDS or is_friends_v06_case(cid):
+        if has_reference_pool(cid):
             pool = load_friends_reference_pool(cid, ref_dir=self.plan.get("friends_ref_dir"))
             return ref.block_references(n, pool_b=pool["pool_b"])
         target = get_friends_target(cid) if is_friends_case(cid) else _canonical_target(cid)
@@ -1481,6 +1481,7 @@ def run_worker(
     pairs: Sequence[tuple[int, int | None]] | None = None,
 ) -> dict[str, Any]:
     """Execute one shard's cells in order and score them. Returns the shard-result document."""
+    from .bnn_suite import is_bnn_suite_case, materialize_salted_bnn_bundle
     from .friends_stan import materialize_salted_friends_bundle
     from .friends_targets import is_friends_case
     from .friends_v06 import is_friends_v06_case, materialize_salted_friends_v06_bundle
@@ -1503,6 +1504,8 @@ def run_worker(
                 receipts[key] = get_posteriordb_target(c.case_id).materialize(wd / c.case_id)
             elif is_friends_v06_case(c.case_id):
                 receipts[key] = materialize_salted_friends_v06_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
+            elif is_bnn_suite_case(c.case_id):
+                receipts[key] = materialize_salted_bnn_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
             elif is_friends_case(c.case_id):
                 receipts[key] = materialize_salted_friends_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
             else:
@@ -1830,6 +1833,8 @@ def collect(
                     "brier",
                     "accuracy",
                     "ece",
+                    "rmse",
+                    "coverage90",
                     "nll_gain_per_s",
                     "ece_gain_per_s",
                     "nll_x_wall_s",

@@ -21,6 +21,8 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ..bnn_suite import bnn_jax_lp_u, is_bnn_suite_case
+
 PARITY_POINTS = 32
 LP_TOL = 1e-9
 GRAD_TOL = 1e-7
@@ -250,6 +252,9 @@ def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) 
         from ..friends_v06 import friends_v06_jax_lp_u
 
         lp_u = friends_v06_jax_lp_u(case_id, data, jnp, lse)
+
+    elif is_bnn_suite_case(case_id):
+        lp_u = bnn_jax_lp_u(case_id, data, jnp)
 
     else:
         raise ValueError(f"unknown Frontier/Friends case {case_id!r}")

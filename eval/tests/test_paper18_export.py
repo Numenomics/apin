@@ -37,6 +37,22 @@ class Paper18ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing"):
                 export.load_run_dynamic(path, "dev")
 
+    def test_bnn_protocol_takes_medians_and_drops_scores_of_failed_seeds(self):
+        def row(method, seed, status="ok", **scores):
+            return {"case_id": "bnn_yacht_tanh3", "method": method, "seed": seed, "status": status, **scores}
+        doc = {"schema": export.BNN_PROTOCOL_SCHEMA, "n_draws": 4000, "rows": [
+            row("numenomics_whitebox:/w", 0, lppd=1.0), row("numenomics_whitebox:/w", 1, lppd=3.0),
+            row("wiese_nuts", 0, lppd=1.0), row("wiese_nuts", 1, status="timeout"),
+            row("wiese_nuts:64", 0, lppd=0.5),
+        ]}
+        own, paper, small = export.bnn_protocol_block(doc, "p.json")["rows"]
+        self.assertEqual((own["method"], own["access_contract"], own["lppd"]), ("numenomics", "whitebox", 2.0))
+        self.assertNotIn("lppd", paper)
+        self.assertEqual((small["method"], small["size"]), ("wiese_nuts", 64))
+        doc["rows"].append(row("wiese_nuts:64", 0))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            export.bnn_protocol_block(doc, "p.json")
+
     def test_optional_fields_and_unrounded_signed_risk(self):
         legacy = {"bias_ess": {"bias_ess": 1.25}, "reliability": "silent_fail"}
         original = export.apin_context(legacy)

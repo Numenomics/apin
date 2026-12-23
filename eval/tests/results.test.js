@@ -1477,3 +1477,23 @@ test("the scale places zero, infinity and signed values", () => {
   assert.ok(skill.ticks.some((t) => t.v === 0) && skill.x(0.89) < 100);
   assert.equal(charts.scale("bias_ess", [5]).x(0), 0);
 });
+
+test("the BNN tab shows the papers' benchmarks once a release has them", () => {
+  assert.doesNotMatch(viewer(v071)("bnn"), /Benchmarks from the papers/);
+  const row = (method, extra) => ({ target: "bnn_yacht_tanh3", method, status: ["ok"], wall_s: 2, evals: 1000, ...extra });
+  const data = structuredClone(v071);
+  data.friends.bnn_protocol = { rows: [
+    row("numenomics", { access_contract: "whitebox", lppd: 1.9, rmse: 0.02 }),
+    row("wiese_nuts", { lppd: 1.8, rmse: 0.03 }),
+    row("wiese_nuts", { size: 128, lppd: 1.7, rmse: 0.01 }),
+    row("izmailov_hmc", { status: ["ok", "timeout"] }),
+  ] };
+  const render = viewer(data);
+  const block = (html) => html.split("<h2>Benchmarks from the papers</h2>")[1].split("<h2>Diagnostics</h2>")[0];
+  const lppd = block(render("bnn"));
+  for (const text of ["Yacht, 3 tanh", "Cascade, white-box", "NUTS, 1,274 chains", "size 128", "Long HMC"]) assert.ok(lppd.includes(text), text);
+  assert.match(lppd, /best"[^>]*>1\.900</);
+  assert.match(lppd, /title="ok, timeout">–/);
+  assert.match(block(render("bnn", { paper: "rmse" })), /best"[^>]*>0\.010</);
+  assert.doesNotMatch(render("applied"), /Benchmarks from the papers/);
+});
