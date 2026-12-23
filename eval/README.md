@@ -25,7 +25,7 @@ uv run --with numpyro python scripts/run_bnn_protocol.py --methods "numenomics_w
   wiese_nuts wiese_single_chain map_ensemble --out flywheel/baselines/bnn_protocol.json
 ```
 
-Use the seeds, draws, threads and timeout of the other `cpu-4` studies: the exporter rejects a lane with two budgets. `wiese_nuts` at the paper's 1,274 chains takes 50 to 120 million gradients per run on the smallest networks, a few minutes on four threads, and did not finish in 40 minutes on `bnn_yacht_tanh3`. Run fewer chains there (`wiese_nuts:100`); the row then says that it is not at the paper's setting. `izmailov_hmc` takes five million gradients per run and is meant for the `relu50` networks (`--cases bnn_concrete_relu50 bnn_energy_relu50 bnn_yacht_relu50`).
+Use the seeds, draws, threads and timeout of the other `cpu-4` studies: the exporter rejects a lane with two budgets. `wiese_nuts` at the paper's 1,274 chains takes 50 to 120 million gradients per run on the smallest networks, a few minutes on four threads, and did not finish in 40 minutes on `bnn_yacht_tanh3`, so it times out there. `wiese_nuts:100` runs fewer chains, and the row then says that it is not at the paper's setting. `izmailov_hmc` takes five million gradients per run and is meant for the `relu50` networks (`--cases bnn_concrete_relu50 bnn_energy_relu50 bnn_yacht_relu50`).
 
 ## The page
 

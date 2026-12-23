@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import sys
 import tempfile
 from pathlib import Path
@@ -80,14 +81,38 @@ def score(t: MlpRegressionPosterior, u: np.ndarray) -> dict[str, Any]:
     return out
 
 
+def _paper_worker(out: Any, case_id: str, method: str, seed: int, threads: int) -> None:
+    try:
+        out.send(run_paper_method(get_bnn_target(case_id), method, seed, threads))
+    except ImportError as exc:
+        out.send({"status": "unavailable", "evals": None, "error": str(exc)})
+
+
+def run_paper_cell(case_id: str, method: str, seed: int, budget: dict[str, Any]) -> dict[str, Any]:
+    """`run_paper_method` in a process of its own, since a compiled sampler can only be stopped from outside."""
+    ctx = multiprocessing.get_context("spawn")
+    receive, send = ctx.Pipe(duplex=False)
+    child = ctx.Process(target=_paper_worker, args=(send, case_id, method, seed, budget["threads"]), daemon=True)
+    child.start()
+    send.close()
+    try:
+        if not receive.poll(budget["max_seconds"]):
+            return {"status": "timeout", "evals": None, "wall_seconds": budget["max_seconds"]}
+        return receive.recv()
+    except EOFError:
+        return {"status": "error", "evals": None, "error": "the sampler's process ended without a result"}
+    finally:
+        child.kill()
+        child.join()
+
+
 def run(case_id: str, seed: int, method: str, plan: dict[str, Any], work: Path) -> dict[str, Any]:
     t = get_bnn_target(case_id)
     row: dict[str, Any] = {"case_id": case_id, "seed": seed, "method": method}
     if is_paper_method(method):
-        try:
-            out = run_paper_method(t, method, seed, plan["budget"]["threads"])
-        except ImportError as exc:
-            return row | {"status": "unavailable", "evals": None, "error": str(exc)}
+        out = run_paper_cell(case_id, method, seed, plan["budget"])
+        if "draws" not in out:
+            return row | out
         draws = out.pop("draws")
         if not np.isfinite(draws).all():
             return row | {"status": "invalid"} | out

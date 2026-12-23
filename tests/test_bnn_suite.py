@@ -159,3 +159,13 @@ def test_hmc_of_izmailov_accepts_and_follows_the_paper(monkeypatch: pytest.Monke
     assert len(np.unique(out["draws"][0, :, 0])) > 10
     # Starts lie near -1200.
     assert np.mean([t.log_density(u) for u in out["draws"][0, 10:]]) > -420
+
+
+def test_paper_samplers_stop_at_the_time_limit() -> None:
+    from scripts.run_bnn_protocol import run_paper_cell
+
+    budget = {"threads": 1, "max_seconds": 60.0}
+    out = run_paper_cell("bnn_diabetes_tanh3", "map_ensemble:1", 0, budget)
+    assert out["draws"].shape == (1, 1, 38)
+    out = run_paper_cell("bnn_diabetes_tanh3", "map_ensemble:100000", 0, budget | {"max_seconds": 3.0})
+    assert out["status"] == "timeout" and "draws" not in out
