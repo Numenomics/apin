@@ -73,6 +73,47 @@ def _short_method_label(method: str, cascade_label: str) -> str:
     return method
 
 
+def _seed_diag_clean_for_silent_fail(
+    s_clean: Any,
+    s_rhat: Any,
+    s_divs: Any,
+) -> bool:
+    """Return True iff an individual seed has clean diagnostics (diag_clean not False, R-hat <= 1.01, divs == 0)."""
+    if s_clean is False:
+        return False
+    has_rhat = isinstance(s_rhat, (int, float)) and not isinstance(s_rhat, bool) and math.isfinite(s_rhat)
+    if s_rhat is not None and not has_rhat:
+        return False
+    if has_rhat and s_rhat > 1.01:
+        return False
+    if s_divs is not None:
+        if isinstance(s_divs, bool) or not isinstance(s_divs, (int, float)) or not math.isfinite(s_divs) or s_divs != 0:
+            return False
+    return (s_clean is True) or has_rhat
+
+
+def _seed_failed_accuracy(
+    s_rung: Any,
+    s_rel: Any,
+    s_bess: Any,
+    *,
+    has_rung: bool,
+) -> bool:
+    """Return True iff an individual seed failed accuracy (rung=='none', silent_fail, or seed bias_ess <= 15)."""
+    if has_rung and (s_rung is None or str(s_rung).strip().lower() in ("none", "")):
+        return True
+    if s_rel == "silent_fail":
+        return True
+    if (
+        isinstance(s_bess, (int, float))
+        and not isinstance(s_bess, bool)
+        and math.isfinite(s_bess)
+        and s_bess <= 15.0
+    ):
+        return True
+    return False
+
+
 def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06") -> tuple[str, list[dict[str, Any]]]:
     """Render per-target gap table and detect any verified silent failures."""
     lines: list[str] = []
@@ -118,9 +159,65 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                 f"{n_clean}/{n_seeds} | {rhat_101_cell} | {fmt(rhat, 3)} | {fmt(divs, 0)} | {fmt(wall, 2)} | {fmt(ev, 0)} |"
             )
 
-            # Silent failure detector: max_rhat <= 1.01, 0 divs, materially biased (bias_ess <= 15 or silent_fail)
-            if (
+            # Silent failure detector: require the SAME individual seed to both fail accuracy
+            # and report clean diagnostics (diag_clean / max_rhat <= 1.01 / divs == 0), falling
+            # back to the aggregate check only when per-seed records are absent.
+            rung_list = v.get("seed_rung") or []
+            rel_list = v.get("seed_reliability") or []
+            seed_bess_list = v.get("seed_bias_ess") or []
+            divs_list = v.get("seed_divs") or []
+            has_seed_acc = bool(rung_list or rel_list or seed_bess_list)
+            has_seed_diag = bool(clean_list or rhat_list or divs_list)
+
+            if has_seed_acc and has_seed_diag:
+                n_seed_rec = max(len(rung_list), len(rel_list), len(seed_bess_list))
+                silent_seed_indices: list[int] = []
+                for idx in range(n_seed_rec):
+                    s_rung = rung_list[idx] if idx < len(rung_list) else None
+                    s_rel = rel_list[idx] if idx < len(rel_list) else None
+                    s_bess = seed_bess_list[idx] if idx < len(seed_bess_list) else None
+                    s_clean = clean_list[idx] if idx < len(clean_list) else None
+                    s_rhat = rhat_list[idx] if idx < len(rhat_list) else None
+                    s_divs = divs_list[idx] if idx < len(divs_list) else None
+                    if _seed_failed_accuracy(
+                        s_rung, s_rel, s_bess, has_rung=(idx < len(rung_list))
+                    ) and _seed_diag_clean_for_silent_fail(s_clean, s_rhat, s_divs):
+                        silent_seed_indices.append(idx)
+                if silent_seed_indices:
+                    first = silent_seed_indices[0]
+                    flag_rhat = (
+                        rhat_list[first]
+                        if first < len(rhat_list) and rhat_list[first] is not None
+                        else rhat
+                    )
+                    flag_divs = (
+                        divs_list[first]
+                        if first < len(divs_list) and divs_list[first] is not None
+                        else divs
+                    )
+                    silent_flags.append(
+                        {
+                            "case_id": cid,
+                            "method": short,
+                            "access_contract": contract,
+                            "bias_ess": (
+                                round(float(bess), 2)
+                                if isinstance(bess, (int, float)) and math.isfinite(bess)
+                                else None
+                            ),
+                            "max_rhat": (
+                                round(float(flag_rhat), 4)
+                                if isinstance(flag_rhat, (int, float)) and math.isfinite(flag_rhat)
+                                else None
+                            ),
+                            "divs": 0 if flag_divs is None else int(flag_divs),
+                            "reliability": v.get("reliability"),
+                            "silent_fail_seeds": silent_seed_indices,
+                        }
+                    )
+            elif (
                 rhat is not None
+                and math.isfinite(rhat)
                 and rhat <= 1.01
                 and (divs is None or divs == 0)
                 and bess is not None
