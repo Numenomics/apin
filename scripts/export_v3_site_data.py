@@ -27,12 +27,13 @@ RELEASE_ID = "v3-arena-v1"
 # Cascade engine commit -> (release, date its cells were published). Artifacts carry the
 # commit; their `cascade_version` diagnostic lags patch releases (v0.6.2 workers report 0.6.0).
 CASCADE_RELEASES = {
+    "7180f2f": ("v0.7.1", "2026-12-23T10:00:00Z"),
     "94a5807": ("v0.7.0", "2026-12-22T13:00:00Z"),
     "4dfd93a": ("v0.6.2", "2026-12-21T21:55:19Z"),
     "65c0e91": ("v0.6.0", "2026-12-21T21:55:19Z"),
     "9b07f01": ("v0.5.2", "2026-12-15T11:51:31Z"),
 }
-SNAPSHOT_DATE = CASCADE_RELEASES["94a5807"][1]
+SNAPSHOT_DATE = CASCADE_RELEASES["7180f2f"][1]
 # External CPU packages were not re-run for v0.6.2; the PFN report has no date of its own.
 CPU_BASELINE_DATE = "2026-12-17T09:37:05Z"
 PFN_REPORT_DATE = "2026-12-15T04:50:20Z"
