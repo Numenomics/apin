@@ -27,12 +27,14 @@ OPEN_ENDED_FAILURE_FLOOR = -8.0
 # Snapshot ids end in the method slug. Carry contributor references across a slug rename;
 # otherwise the prune below would drop their lineage with the old row.
 RENAMED_SNAPSHOT_METHODS = {
-    "numenomics_cascade_v06_whitebox": "numenomics_cascade_v071_whitebox",
-    "numenomics_cascade_v06_blackbox": "numenomics_cascade_v071_blackbox",
-    "numenomics_cascade_v062_whitebox": "numenomics_cascade_v071_whitebox",
-    "numenomics_cascade_v062_blackbox": "numenomics_cascade_v071_blackbox",
-    "numenomics_cascade_v070_whitebox": "numenomics_cascade_v071_whitebox",
-    "numenomics_cascade_v070_blackbox": "numenomics_cascade_v071_blackbox",
+    "numenomics_cascade_v06_whitebox": "numenomics_cascade_v072_whitebox",
+    "numenomics_cascade_v06_blackbox": "numenomics_cascade_v072_blackbox",
+    "numenomics_cascade_v062_whitebox": "numenomics_cascade_v072_whitebox",
+    "numenomics_cascade_v062_blackbox": "numenomics_cascade_v072_blackbox",
+    "numenomics_cascade_v070_whitebox": "numenomics_cascade_v072_whitebox",
+    "numenomics_cascade_v070_blackbox": "numenomics_cascade_v072_blackbox",
+    "numenomics_cascade_v071_whitebox": "numenomics_cascade_v072_whitebox",
+    "numenomics_cascade_v071_blackbox": "numenomics_cascade_v072_blackbox",
 }
 SNAPSHOT_REFERENCES = (
     ("submission_parents", "parent"),

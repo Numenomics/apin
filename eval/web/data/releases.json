@@ -1,12 +1,100 @@
 {
   "schema": 3,
-  "default_rev": "v0.7.1",
+  "default_rev": "v0.7.2",
   "releases": [
+    {
+      "rev": "v0.7.2",
+      "label": "Numenomics v0.7.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)",
+      "date": "2026-12-23",
+      "archived": false,
+      "hardware_badge": "PC · cpu-1/cpu-4 · RTX 5090",
+      "summary": [
+        {
+          "key": "complete",
+          "tab": "paper",
+          "label": "Completion",
+          "shape": "runs that finished with status ok",
+          "headline": "344/344",
+          "wins": 344,
+          "total": 344,
+          "sub": "CPU 320/320 · GPU 24/24",
+          "criterion": "numenomics cells with status ok ÷ cells collected · 8 seeds per model"
+        },
+        {
+          "key": "conv",
+          "tab": "paper",
+          "label": "Diagnostic health",
+          "shape": "Clean runs with measured diagnostics",
+          "headline": "336/344",
+          "wins": 336,
+          "total": 344,
+          "sub": "CPU 320/320 · GPU 16/24",
+          "criterion": "R̂ ≤ 1.05 and no reported divergences, or Pareto k̂ ≤ 0.5"
+        },
+        {
+          "key": "rel_nutpie",
+          "tab": "paper",
+          "label": "Bias-ESS ÷ nutpie",
+          "shape": "Numenomics ÷ nutpie",
+          "headline": "6.31×",
+          "value": 6.30675,
+          "wins": 30,
+          "total": 40,
+          "sub": "≥1× on 30/40 · cpu-1 7.56× · cpu-4 4.97×",
+          "criterion": "median Referee v2 Bias-ESS ratio · cpu-1/dev, cpu-1/val, cpu-1/holdout, cpu-4/dev, cpu-4/val, cpu-4/holdout, cpu-1/posteriordb, cpu-1/posteriordb_holdout, cpu-4/posteriordb, cpu-4/posteriordb_holdout"
+        },
+        {
+          "key": "rel_blackjax_nuts_t4",
+          "tab": "paper",
+          "label": "Bias-ESS ÷ blackjax_nuts_t4",
+          "shape": "Numenomics ÷ blackjax_nuts_t4",
+          "headline": "2.65×",
+          "value": 2.64622,
+          "wins": 3,
+          "total": 3,
+          "sub": "≥1× on 3/3 · worst functional group",
+          "criterion": "median Referee v2 Bias-ESS ratio · gpu-T4/dev, gpu-T4/val, gpu-T4/holdout"
+        },
+        {
+          "key": "applied",
+          "tab": "paper",
+          "label": "Applied & BNN",
+          "shape": "17 applied posterior & BNN models",
+          "headline": "16/17",
+          "wins": 16,
+          "total": 17,
+          "sub": "Classical ÷nutpie 1.43× · BNN reliable 5/6",
+          "criterion": "Referee v2 reliable models on 11 applied & textbook models and 6 BNN predictive tasks"
+        },
+        {
+          "key": "highd",
+          "tab": "highd",
+          "label": "High-D",
+          "shape": "0 targets",
+          "headline": "—",
+          "wins": 0,
+          "total": 0,
+          "sub": "not run in this bake-off",
+          "criterion": "CONVERGED (ε ≤ tol, R̂ gate) · Bulk/Tail ESS/s"
+        },
+        {
+          "key": "atlas",
+          "tab": "atlas",
+          "label": "2D ground truth",
+          "shape": "0 targets",
+          "headline": "—",
+          "wins": 0,
+          "total": 0,
+          "sub": "no 2D grid targets in this bake-off",
+          "criterion": "median TV ≤ best non-oracle sampler"
+        }
+      ]
+    },
     {
       "rev": "v0.7.1",
       "label": "Numenomics v0.7.1 — PC evaluation suite (Cascade · Prism · Epistemic PFN)",
       "date": "2026-12-23",
-      "archived": false,
+      "archived": true,
       "hardware_badge": "PC · cpu-1/cpu-4 · RTX 5090",
       "summary": [
         {

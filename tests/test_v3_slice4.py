@@ -44,8 +44,8 @@ def test_v3_baseline_json_schema_and_numeric_sanity() -> None:
     assert set(data["arenas"]) == arenas == {"posterior", "sbi", "amortized"}
     assert profiles == {"cpu-1", "cpu-N", "gpu-T4"}
     assert {
-        "numenomics_cascade_v071_whitebox",
-        "numenomics_cascade_v071_blackbox",
+        "numenomics_cascade_v072_whitebox",
+        "numenomics_cascade_v072_blackbox",
         "nutpie",
         "prism",
         "PriorLabsTabPFNV2",

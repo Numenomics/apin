@@ -40,12 +40,13 @@ const {
   pairedRisk,
   cleanRuns,
 } = require("../web/results.js");
+const v072 = require("../web/data/releases/v0.7.2.json");
+const v072PrismSbi = require("../web/data/releases/v0.7.2_prism_sbi.json");
+const v072PfnPpd = require("../web/data/releases/v0.7.2_pfn_ppd.json");
 const v071 = require("../web/data/releases/v0.7.1.json");
-const v071PrismSbi = require("../web/data/releases/v0.7.1_prism_sbi.json");
-const v071PfnPpd = require("../web/data/releases/v0.7.1_pfn_ppd.json");
-const v052 = v071;
-const v052PrismSbi = v071PrismSbi;
-const v052PfnPpd = v071PfnPpd;
+const v052 = v072;
+const v052PrismSbi = v072PrismSbi;
+const v052PfnPpd = v072PfnPpd;
 const manifest = require("../web/data/releases.json");
 
 test("completion counts observed runs, including partial results and timeouts", () => {
@@ -174,7 +175,7 @@ test("apin run.json adapter ingests single and multi-record payloads alongside s
   assert.throws(() => normalizeRelease({ bogus: true }), /Unsupported benchmark JSON/);
 });
 
-test("v0.7.1 completion counts every run across CPU and GPU lanes", () => {
+test("v0.7.2 completion counts every run across CPU and GPU lanes", () => {
   const { targets: bakeoff } = normalizeRelease(v052).paper_evals;
   assert.deepEqual(completion(bakeoff, "numenomics"), { totals: [320, 0, 0, 0], n: 320 });
   assert.deepEqual(completion(bakeoff, "cascade_v06_blackbox"), { totals: [320, 0, 0, 0], n: 320 });
@@ -188,10 +189,10 @@ test("v0.7.1 completion counts every run across CPU and GPU lanes", () => {
   );
 });
 
-test("v0.7.1 cells complete to schema 3 with measured diagnostics and safe sentinel handling", () => {
+test("v0.7.2 cells complete to schema 3 with measured diagnostics and safe sentinel handling", () => {
   assert.equal(v052.source_format, "apin_sota_bakeoff");
   assert.equal(v052.schema, 3);
-  assert.equal(v052.rev, "v0.7.1");
+  assert.equal(v052.rev, "v0.7.2");
   const norm = normalizeRelease(v052);
   const { targets: bakeoff } = norm.paper_evals;
   const cpu = bakeoff[0].methods.numenomics;
@@ -289,7 +290,7 @@ test("v0.7.1 cells complete to schema 3 with measured diagnostics and safe senti
   assert.equal(gpu.apin.arena, "posterior");
 });
 
-test("v0.7.1 ratios compare like with like on Bias-ESS across all 40 CPU and 3 GPU targets", () => {
+test("v0.7.2 ratios compare like with like on Bias-ESS across all 40 CPU and 3 GPU targets", () => {
   const { targets: bakeoff, rel_summary } = v052.paper_evals;
   const cpu = bakeoff.filter((t) => t.suite.startsWith("cpu-"));
   assert.ok(cpu.every((t) => Object.keys(t.rel).every((k) => k === "nutpie")));
@@ -307,12 +308,12 @@ test("v0.7.1 ratios compare like with like on Bias-ESS across all 40 CPU and 3 G
   assert.equal(rel_summary.blackjax_nuts_t4.min_ess.n, 3);
 });
 
-test("v0.7.1 friends split into 110 applied/textbook rows and 30 BNN predictions", () => {
+test("v0.7.2 friends split into 110 applied/textbook rows and 60 BNN predictions", () => {
   const f = normalizeRelease(v052).friends;
   assert.equal(f.n_classical, 11);
-  assert.equal(f.n_nn, 3);
+  assert.equal(f.n_nn, 6);
   assert.equal(f.classical.length, 110);
-  assert.equal(f.nn_bnn.length, 30);
+  assert.equal(f.nn_bnn.length, 60);
   const classicModels = [
     "friends_few_group_j4",
     "friends_ordinal_j5_k4",
@@ -333,6 +334,9 @@ test("v0.7.1 friends split into 110 applied/textbook rows and 30 BNN predictions
     "friends_bnn_xor_moons",
     "friends_breast_cancer_bnn",
     "friends_digits_bnn",
+    "bnn_sinusoidal_tanh3",
+    "bnn_forest_fire_tanh3",
+    "bnn_diabetes_tanh3",
   ]);
   for (const model of classicModels)
     assert.equal(f.classical.filter((r) => r.model === model).length, 10);
@@ -353,23 +357,26 @@ test("v0.7.1 friends split into 110 applied/textbook rows and 30 BNN predictions
   for (const r of f.nn_bnn) {
     assert.equal(r.dim, null);
     assert.equal(r.model, r.dataset);
-    for (const key of ["acc_pct", "nll", "elpd", "ece", "brier"])
+    const keys = r.dataset.startsWith("bnn_")
+      ? ["nll", "elpd", "ece", "rmse", "coverage90"]
+      : ["acc_pct", "nll", "elpd", "ece", "brier"];
+    for (const key of keys)
       assert.equal(typeof r[key], "number", `${r.dataset}/${r.method} ${key}`);
     assert.equal(typeof r.timeout, "boolean");
   }
 });
 
-test("release index defaults to v0.7.1 with v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
-  assert.equal(manifest.releases.length, 6);
+test("release index defaults to v0.7.2 with v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
+  assert.equal(manifest.releases.length, 7);
   const [latest, ...archived] = manifest.releases;
-  assert.equal(manifest.default_rev, "v0.7.1");
+  assert.equal(manifest.default_rev, "v0.7.2");
   assert.equal(manifest.baseline_rev, undefined);
-  assert.equal(latest.rev, "v0.7.1");
+  assert.equal(latest.rev, "v0.7.2");
   assert.equal(latest.archived, false);
-  assert.deepEqual(archived.map((r) => r.rev), ["v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
+  assert.deepEqual(archived.map((r) => r.rev), ["v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
   assert.ok(archived.every((r) => r.archived === true));
   assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
-  assert.deepEqual(latest.summary, v071.summary);
+  assert.deepEqual(latest.summary, v072.summary);
 });
 
 test("restoreArchive reassembles split atlas cell payloads cleanly", () => {
@@ -436,9 +443,9 @@ test("real release retains all posterior cells and orders engines by the display
     standing(cpu, ids, "wall_s").map((a) => a.id),
   );
   const bnn = all.filter((t) => t.split === "bnn");
-  assert.equal(bnn.length, 3);
-  assert.equal(bnn.flatMap((t) => Object.values(t.methods)).length, 30);
-  assert.equal(bnn.flatMap((t) => Object.values(t.methods)).filter((m) => m.predictive).length, 30);
+  assert.equal(bnn.length, 6);
+  assert.equal(bnn.flatMap((t) => Object.values(t.methods)).length, 60);
+  assert.equal(bnn.flatMap((t) => Object.values(t.methods)).filter((m) => m.predictive).length, 60);
   assert.equal(bnn[0].methods.numenomics.reliability, "ok");
   assert.equal(all.filter((t) => t.suite === 2).length, 3);
   assert.equal(
@@ -551,7 +558,7 @@ test("adaptApinRunRecords aggregates repeated seeds and separates hardware profi
 });
 
 test("Prism SBI & Amortized suite retains all 20 tasks, omits missing measurements, and supports raw uploads", () => {
-  assert.equal(v071.prism_sbi_file, "v0.7.1_prism_sbi.json");
+  assert.equal(v072.prism_sbi_file, "v0.7.2_prism_sbi.json");
   const sbiAll = benchmarkRows({ ...v052, prism_sbi: v052PrismSbi }).filter((r) => r.suite === 3);
   assert.equal(sbiAll.length, 20);
   const sbiOnly = sbiAll.filter((r) => r.track === "sbi");
@@ -649,7 +656,7 @@ test("Prism SBI & Amortized suite retains all 20 tasks, omits missing measuremen
 });
 
 test("PFN & PPD suite retains all 14 paired families, distinguishes ∞ from missing densities, and supports uploads", () => {
-  assert.equal(v071.pfn_ppd_file, "v0.7.1_pfn_ppd.json");
+  assert.equal(v072.pfn_ppd_file, "v0.7.2_pfn_ppd.json");
   const pfnAll = benchmarkRows({ ...v052, prism_sbi: v052PrismSbi, pfn_ppd: v052PfnPpd }).filter((r) => r.suite === 4);
   assert.equal(pfnAll.length, 14);
   const declared = pfnAll.filter((r) => r.track !== "blind");
@@ -877,16 +884,16 @@ test("Lighthouse Frontier preserves track, budgets and protocol metadata through
 test("a downloaded schema-3 bundle contains all companions and reopens without any reader", async () => {
   const sampleVersions = {
     schema: 1,
-    latest: "v0.7.1",
+    latest: "v0.7.2",
     comparator: "nutpie",
-    versions: [{ id: "v0.2.0", label: "v0.2.0" }, { id: "v0.7.1", label: "v0.7.1" }],
+    versions: [{ id: "v0.2.0", label: "v0.2.0" }, { id: "v0.7.2", label: "v0.7.2" }],
     targets: [],
   };
-  const withVersions = { ...v071, cascade_versions_file: "v0.7.1_cascade_versions.json" };
+  const withVersions = { ...v072, cascade_versions_file: "v0.7.2_cascade_versions.json" };
   const sources = new Map([
-    [v071.prism_sbi_file, v071PrismSbi],
-    [v071.pfn_ppd_file, v071PfnPpd],
-    ["v0.7.1_cascade_versions.json", sampleVersions],
+    [v072.prism_sbi_file, v072PrismSbi],
+    [v072.pfn_ppd_file, v072PfnPpd],
+    ["v0.7.2_cascade_versions.json", sampleVersions],
   ]);
   const requests = [];
   const published = await readRelease(JSON.stringify(withVersions), async (name) => {
@@ -905,26 +912,27 @@ test("a downloaded schema-3 bundle contains all companions and reopens without a
   assert.equal(published.prism_sbi_file, v052.prism_sbi_file);
   const rows = benchmarkRows(local);
   assert.deepEqual(rows, benchmarkRows(published));
-  assert.deepEqual([0, 1, 2, 3, 4].map((suite) => rows.filter((r) => r.suite === suite).length), [40, 14, 3, 20, 14]);
+  assert.deepEqual([0, 1, 2, 3, 4].map((suite) => rows.filter((r) => r.suite === suite).length), [40, 17, 3, 20, 14]);
 });
 
 test("inline companions take precedence over filenames and local files never resolve relative URLs", async () => {
-  const v071Versions = require("../web/data/releases/v0.7.1_cascade_versions.json");
-  assert.equal(v071Versions.versions.length, 20);
+  const v072Versions = require("../web/data/releases/v0.7.2_cascade_versions.json");
+  assert.equal(v072Versions.versions.length, 22);
   assert.deepEqual(
-    v071Versions.versions.map((v) => v.id),
+    v072Versions.versions.map((v) => v.id),
     [
       "v0.2.0", "v0.3.0", "v0.5.0", "v0.5.1", "v0.5.2-pre", "v0.5.2",
       "162-wbpce", "163-rnc", "164-pura", "165-etgess", "166-wb-cascade",
       "v0.5.3", "v0.6.0-blackbox", "v0.6.0-whitebox", "v0.6.2-blackbox",
-      "v0.6.2-whitebox", "v0.7.0-blackbox", "v0.7.0-whitebox", "v0.7.1-blackbox", "v0.7.1",
+      "v0.6.2-whitebox", "v0.7.0-blackbox", "v0.7.0-whitebox", "v0.7.1-blackbox",
+      "v0.7.1-whitebox", "v0.7.2-blackbox", "v0.7.2",
     ],
   );
-  const hybrid = { ...v071, pfn_ppd: v071PfnPpd };
+  const hybrid = { ...v072, pfn_ppd: v072PfnPpd };
   const names = [];
   const data = await readRelease(JSON.stringify(hybrid), (name) => {
     names.push(name);
-    return JSON.stringify(name === v071.prism_sbi_file ? v071PrismSbi : v071Versions);
+    return JSON.stringify(name === v072.prism_sbi_file ? v072PrismSbi : v072Versions);
   });
   assert.deepEqual(names.sort(), [v052.cascade_versions_file, v052.prism_sbi_file].sort());
   await readRelease(JSON.stringify(data), () => assert.fail("Already inline"));
@@ -1256,7 +1264,7 @@ test("held-out scores use complete predictions even when all posterior cells fai
   assert.ok(distribution(cells, "bias_ess").median > 10);
   for (const k of predKeys) {
     const stats = distribution(cells, k);
-    assert.equal(stats.measured, 3);
+    assert.equal(stats.measured, k === "brier" || k === "accuracy" ? 3 : 6);
     assert.ok(Number.isFinite(stats.median));
   }
   // Force every posterior cell below the Bias-ESS diagnostic floor and verify held-out predictions remain intact
@@ -1268,10 +1276,10 @@ test("held-out scores use complete predictions even when all posterior cells fai
   }));
   const render = viewer(v052, failedPosteriorRows);
   for (const k of predKeys) {
-    const section = render("bnn", { prediction: k }).split("<h2>Predictions</h2>")[1].split("<h2>Diagnostics</h2>")[0];
-    const cells = [...section.matchAll(/<tr><th scope="row">.*?<\/tr>/gs)].map(([row]) => [...row.matchAll(/<td /g)].length);
-    assert.deepEqual(cells, [10, 10, 10]);
-    assert.doesNotMatch(section, /N\/A|>–</);
+    const section = render("bnn", { prediction: k }).split("<h2>Predictions</h2>")[1].split("</section>")[0];
+    const rowCells = [...section.matchAll(/<tr><th scope="row">.*?<\/tr>/gs)].map(([row]) => [...row.matchAll(/<td /g)].length);
+    assert.deepEqual(rowCells, [10, 10, 10, 10, 10, 10]);
+    if (k !== "brier" && k !== "accuracy") assert.doesNotMatch(section, /N\/A|>–</);
   }
   assert.match(render("bnn", { prediction: "accuracy" }), />97\.5</);
 });
@@ -1362,6 +1370,7 @@ test("a contrast against another release's Cascade is not shown", () => {
 test("own methods are labelled by their recorded access contract", () => {
   const marks = (rows) => ownMethods(rows).map(({ id, name, mark }) => [id, name, mark]);
   const cpu = (rev) => benchmarkRows(require(`../web/data/releases/${rev}.json`)).filter((r) => r.suite < 2);
+  assert.deepEqual(marks(cpu("v0.7.2")), [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]]);
   assert.deepEqual(marks(cpu("v0.7.1")), [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]]);
   assert.deepEqual(marks(cpu("v0.7.0")), [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]]);
   assert.deepEqual(marks(cpu("v0.6.2")), [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]]);
@@ -1389,11 +1398,11 @@ test("ordinary ESS appears only when the run recorded it", () => {
   assert.doesNotMatch(shown(upload({})), /ESS from the chains/);
   assert.match(shown(upload({ median_min_ess_bulk: 640 })), /ESS from the chains[\s\S]*>640</);
   assert.match(shown(upload({ median_min_ess_bulk: 640 }), { ess: "bias_ess_per_s" }), />320</);
-  // v0.6.2 did not record ordinary ESS; v0.7.1 records it on Cascade and freshly-run textbook peers.
+  // v0.6.2 did not record ordinary ESS; v0.7.2 records it on Cascade and freshly-run textbook/BNN peers.
   const v062Archived = require("../web/data/releases/v0.6.2.json");
   for (const tab of ["synthetic", "posteriordb", "applied", "bnn"])
     assert.doesNotMatch(viewer(v062Archived)(tab, { open: "exact_bimodal_2d" }), /ESS from the chains/);
-  assert.match(viewer(v071)("synthetic", { open: "exact_bimodal_2d" }), /ESS from the chains/);
+  assert.match(viewer(v072)("synthetic", { open: "exact_bimodal_2d" }), /ESS from the chains/);
 });
 
 const bundle = (rev) => {
@@ -1419,7 +1428,7 @@ test("every tab of every release renders the same controls first and no broken v
 });
 
 test("a tab without the chosen lane falls back and keeps the choice", () => {
-  const render = viewer(bundle("v0.7.1"));
+  const render = viewer(bundle("v0.7.2"));
   const pressed = (html) => [...html.matchAll(/data-scope="([^"]+)" aria-pressed="true"/g)].map((m) => m[1]);
   assert.deepEqual(pressed(render("synthetic", { lane: "cpu-1" })), ["cpu-1"]);
   assert.deepEqual(pressed(render("bnn", { lane: "cpu-1" })), ["cpu-4"]);
@@ -1480,6 +1489,7 @@ test("the scale places zero, infinity and signed values", () => {
 
 test("the BNN tab shows the papers' benchmarks once a release has them", () => {
   assert.doesNotMatch(viewer(v071)("bnn"), /Benchmarks from the papers/);
+  assert.match(viewer(v072)("bnn"), /Benchmarks from the papers/);
   const row = (method, extra) => ({ target: "bnn_yacht_tanh3", method, status: ["ok"], wall_s: 2, evals: 1000, ...extra });
   const data = structuredClone(v071);
   data.friends.bnn_protocol = { rows: [
