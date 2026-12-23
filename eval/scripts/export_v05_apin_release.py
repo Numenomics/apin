@@ -36,9 +36,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from harness.models import PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
-REV = "v0.7.1"
+REV = "v0.7.2"
 DATE = "2026-12-23"
-LABEL = "Numenomics v0.7.1 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
+LABEL = "Numenomics v0.7.2 — PC evaluation suite (Cascade · Prism · Epistemic PFN)"
 HARDWARE_BADGE = "PC · Ryzen 9 5900X (cpu-1/cpu-4) · RTX 5090"
 SOURCE_FORMAT = "apin_sota_bakeoff"
 SCHEMA = 3
@@ -107,7 +107,7 @@ GPU_FILES = (
     ("gpu-T4/holdout", "sota_bakeoff_gput4_holdout.json"),
 )
 FRIENDS = ("applied", "sota_bakeoff_friends_applied.json")
-TEXTBOOK_FRIENDS = ("applied_v06", "sota_bakeoff_friends_v06_v071.json")
+TEXTBOOK_FRIENDS = ("applied_v06", "sota_bakeoff_friends_v06_v072.json")
 # Regression networks of Wiese et al. (2023) and Izmailov et al. (2021). The ranked study covers those with a certified
 # reference, the protocol document all of them, by the scores that the papers report.
 BNN_STUDY = ("applied_bnn", "sota_bakeoff_bnn.json")
