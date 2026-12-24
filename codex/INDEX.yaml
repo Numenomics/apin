@@ -68,11 +68,11 @@ repositories:
   - id: walnutpie
     tier: 1
     source_kind: submodule
-    url: https://github.com/sims1253/walnutpie.git
+    url: https://github.com/flatironinstitute/walnutpie.git
     license: MIT
     reuse_policy: direct_port_with_attribution
     checkout: upstream/walnutpie
-    commit: c60cfef2b372cd1fbbf31a748836251de1efd8af
+    commit: 5710b0334ba69cf0caa35fc02a2338b61d756953
     axes: [1, 3, 5]
     role: C++ WALNUTS sampler (within-orbit dyadic step-size adaptation)
 
