@@ -695,7 +695,7 @@ def _shared_stan_cache_dir() -> Path | None:
 
 
 def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
-    """BridgeStan real model `.so` (STAN_THREADS=true), compiled once per bundle/content; `(path, seconds)`."""
+    """BridgeStan real model `.so` (STAN_THREADS=true), compiled once per Stan program; `(path, seconds)`."""
     src_bytes = Path(stan_file).read_bytes()
     shared = _shared_stan_cache_dir()
     if shared is not None:
@@ -729,8 +729,9 @@ def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
             _COMPILE_CACHE[key] = (so, dt_s)
             return _COMPILE_CACHE[key]
 
-    key = ("bridgestan", str(Path(stan_file).resolve()))
-    if key not in _COMPILE_CACHE:
+    # Every seed block has its own bundle dir but the same program: salts live in `data.json`.
+    key = ("bridgestan", hashlib.sha256(src_bytes).hexdigest())
+    if key not in _COMPILE_CACHE or not _COMPILE_CACHE[key][0].is_file():
         from .baselines._meter import compile_real_model
 
         t0 = time.perf_counter()
@@ -740,7 +741,7 @@ def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
 
 
 def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, float]:
-    """CmdStan executable for one bundle/content, built once outside the timed window; `(path, seconds)`."""
+    """CmdStan executable for one Stan program, built once outside the timed window; `(path, seconds)`."""
     src_bytes = Path(stan_file).read_bytes()
     shared = _shared_stan_cache_dir()
     kind = "cmdstan_thr" if stan_threads else "cmdstan_seq"
@@ -780,8 +781,8 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
             _COMPILE_CACHE[key] = (exe, dt_s)
             return _COMPILE_CACHE[key]
 
-    key = ("cmdstan-threads" if stan_threads else "cmdstan", str(Path(stan_file).resolve()))
-    if key not in _COMPILE_CACHE:
+    key = ("cmdstan-threads" if stan_threads else "cmdstan", hashlib.sha256(src_bytes).hexdigest())
+    if key not in _COMPILE_CACHE or not _COMPILE_CACHE[key][0].is_file():
         from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
 
         root = discover_cmdstan_path()
