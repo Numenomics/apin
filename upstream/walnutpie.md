@@ -2,7 +2,7 @@
 
 C++ implementation of the WALNUTS sampler, built with CMake. Fork: sims1253/walnutpie, branch `exp/safe-adapt-defaults`. Licence: MIT.
 
-The pin 43b6435 is the integration branch that the W-36 to W-133 measurements used. The fork has 47 pull requests, eight of them merged upstream; see STATUS.md.
+The pin c60cfef is the head of the integration branch. The W-36 to W-133 measurements, and all walnutpie results recorded before December 2026, used 43b6435. They are not comparable with newer ones: fork PR #67 fixed chains stuck in warmup and raised the default energy tolerance from 0.5 to 2. The fork has 48 pull requests, eight of them merged upstream; see STATUS.md.
 
 ```bash
 git submodule update --init upstream/walnutpie

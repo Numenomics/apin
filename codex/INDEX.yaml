@@ -72,7 +72,7 @@ repositories:
     license: MIT
     reuse_policy: direct_port_with_attribution
     checkout: upstream/walnutpie
-    commit: 43b6435cef883b04af29be4031fb7d36bfcc024b
+    commit: c60cfef2b372cd1fbbf31a748836251de1efd8af
     axes: [1, 3, 5]
     role: C++ WALNUTS sampler (within-orbit dyadic step-size adaptation)
 
