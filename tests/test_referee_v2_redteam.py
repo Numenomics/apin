@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pickle
 
 import numpy as np
 import pytest
 
+from apin_eval.frontier_stan import _canonical_target
 from apin_eval.manifests import IllConditionedGaussian100DTarget, StudentTMixture10DTarget
 from apin_eval.panels import ExactCorrelatedGaussianTarget, ExactFunnel10DTarget
 from apin_eval.referee_v2 import (
@@ -336,3 +338,15 @@ def test_block_bootstrap_kaplan_meier_and_ranking() -> None:
         ]
     )
     assert [m.method_id for m in ranked] == ["fast_ok", "slow_ok", "honest_abstainer", "fast_but_silent"]
+
+
+def test_null_table_does_not_depend_on_core_count(monkeypatch) -> None:
+    ref = build_exact_referee(
+        "exact_bimodal_2d", _canonical_target("exact_bimodal_2d"), 400, SECRET, n_null=20, seed=3
+    )
+    tables = []
+    for cores in (1, 3, 8):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid, n=cores: set(range(n)), raising=False)
+        t = ref.calibrate_null(_canonical_target("exact_bimodal_2d").sample_exact, n_null=[20, 21, 33, 40], seed=5)
+        tables.append(np.vstack([*t.null_stats, t.thresholds]))
+    assert all(np.array_equal(tables[0], t) for t in tables[1:])

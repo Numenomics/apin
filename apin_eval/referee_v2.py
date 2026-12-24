@@ -50,11 +50,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 from scipy.special import logsumexp, ndtri
+from threadpoolctl import threadpool_limits
 
 from .mmd import AsinhTransform
 
@@ -870,14 +873,18 @@ class RefereeV2:
         level = 1.0 - self.alpha / N_STATS
         tables: list[np.ndarray] = []
         thr = np.empty((len(self.ladder), N_STATS))
-        for i, (n, b) in enumerate(zip(self.ladder, counts)):
-            stats = np.empty((b, N_STATS))
-            for rep in range(b):
-                x = np.asarray(sampler(rng, n), dtype=np.float64)
-                stats[rep] = self._stats(x, None)[0]
-            stats = np.sort(stats, axis=0)
-            tables.append(stats)
-            thr[i] = [conformal_threshold(stats[:, k], level) for k in range(N_STATS)]
+        # Draws come off `rng` in replicate order; only the pure `_stats` runs on this process's cores.
+        # One BLAS thread per replicate, because OpenBLAS serializes concurrent multi-threaded calls.
+        workers = min(8, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
+        with threadpool_limits(1, user_api="blas"), ThreadPoolExecutor(workers) as pool:
+            for i, (n, b) in enumerate(zip(self.ladder, counts)):
+                stats = np.empty((b, N_STATS))
+                for lo in range(0, b, 2 * workers):  # bounded batches: replicates of wide targets are large
+                    xs = [np.asarray(sampler(rng, n), dtype=np.float64) for _ in range(lo, min(b, lo + 2 * workers))]
+                    stats[lo : lo + len(xs)] = list(pool.map(lambda x: self._stats(x, None)[0], xs))
+                stats = np.sort(stats, axis=0)
+                tables.append(stats)
+                thr[i] = [conformal_threshold(stats[:, k], level) for k in range(N_STATS)]
         return NullCDFTable(ladder=tuple(self.ladder), alpha=self.alpha, null_stats=tuple(tables), thresholds=thr)
 
     # ---- statistics -------------------------------------------------------

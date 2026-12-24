@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -519,3 +520,43 @@ def test_collect_records_numenomics_git_sha_and_worker_sha256(tmp_path: Path, mo
     doc = co.collect(plan, [res])
     assert doc["worker_sha256"] == expected_worker_sha
     assert doc["numenomics_git_sha"] == expected_git_sha
+
+
+def test_stan_program_is_built_once_across_seed_bundles(tmp_path, monkeypatch):
+    from apin_eval.baselines import _meter, cmdstan
+
+    monkeypatch.delenv("APIN_STAN_BUILD_CACHE", raising=False)
+    monkeypatch.setattr(co, "_COMPILE_CACHE", {})
+    built: list[Path] = []
+
+    def fake_so(stan_file):
+        so = Path(stan_file).with_suffix(".so")
+        so.write_bytes(b"")
+        built.append(so)
+        return so
+
+    def fake_make(cmd, *, timeout):
+        exe = Path(cmd[3])
+        exe.write_bytes(b"")
+        built.append(exe)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(_meter, "compile_real_model", fake_so)
+    monkeypatch.setattr(cmdstan, "discover_cmdstan_path", lambda: tmp_path)
+    monkeypatch.setattr(cmdstan, "run_process_group", fake_make)
+
+    def bundle(name, program):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "model.stan").write_text(program, encoding="utf-8")
+        return d / "model.stan"
+
+    seeds = [bundle(f"block{b}", "parameters { real x; }") for b in range(3)]
+    other = bundle("other", "parameters { real y; }")
+    for build in (co._precompiled_real_so, lambda f: co._precompiled_cmdstan(f, stan_threads=True)):
+        built.clear()
+        first = build(seeds[0])
+        assert [build(f) for f in seeds] == [first] * 3 and len(built) == 1
+        assert build(other)[0] != first[0] and len(built) == 2
+        first[0].unlink()  # a swept work dir must rebuild, not hand out a dead path
+        assert build(seeds[1])[0].is_file() and len(built) == 3
