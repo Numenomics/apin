@@ -17,7 +17,7 @@ Each upstream is a git submodule at `upstream/<name>/` with build notes in `upst
 | math | C++ library | stan-dev/math | sims1253/math | none (see note 1) | e355b1453592d8758ed412d9e074642b74dbfc41 | BSD-3-Clause | [math.md](math.md) |
 | stanc3 | OCaml compiler (dune) | stan-dev/stanc3 | sims1253/stanc3 | gathered-pcm-emit | d2081e6704bd03d90a9ba33e1e3bd0dc7084315a | BSD-3-Clause | [stanc3.md](stanc3.md) |
 | bridgestan | C/C++ model library with C, Python, Julia, R and Rust bindings | roualdes/bridgestan | sims1253/bridgestan | isa-option | 16e7b3e80c0137d7be3475786e3c4c63db73ba14 | BSD-3-Clause (code), CC BY 4.0 (docs) | [bridgestan.md](bridgestan.md) |
-| walnutpie | C++ sampler (CMake) | flatironinstitute/walnutpie | sims1253/walnutpie | exp/safe-adapt-defaults | 43b6435cef883b04af29be4031fb7d36bfcc024b | MIT | [walnutpie.md](walnutpie.md) |
+| walnutpie | C++ sampler (CMake) | flatironinstitute/walnutpie | sims1253/walnutpie | exp/safe-adapt-defaults | c60cfef2b372cd1fbbf31a748836251de1efd8af | MIT | [walnutpie.md](walnutpie.md) |
 | posteriordb | models, data, reference posteriors | stan-dev/posteriordb | none | master | 28f8d3d6e975315f42aa274a8399f21e07a43b30 | BSD-3-Clause; per-model `licence` field (all 21 core models: BSD3); data files carry no licence field | [posteriordb.md](posteriordb.md) |
 
 Note: nutpie is not installed by default in apin v3 (no submodule carried).
@@ -145,6 +145,7 @@ The record column cites historical pre-v3 campaign records preserved in Git hist
 | #63 | fix/dense-agreement-calibration | | local only | | PR body |
 | #64 | fix/dense-min-obs-default | | local only | | PR body |
 | #65 | fix/dense-min-corr | | local only | | PR body |
+| #67 | perf/adaptation-fixes | | local only | | PR body |
 
 flatironinstitute/walnutpie#95 was opened by mistake and closed; it carries no patch.
 
@@ -155,11 +156,11 @@ flatironinstitute/walnutpie#95 was opened by mistake and closed; it carries no p
 | merged upstream | 0 | 0 | 0 | 0 | 0 | 8 | 8 |
 | fixed upstream | 3 | 2 | 0 | 0 | 0 | 0 | 5 |
 | open upstream | 0 | 1 | 0 | 0 | 0 | 1 | 2 |
-| local only | 10 | 4 | 2 | 1 | 1 | 34 | 52 |
+| local only | 10 | 4 | 2 | 1 | 1 | 35 | 53 |
 | superseded | 1 | 1 | 0 | 0 | 0 | 2 | 4 |
 | abandoned | 0 | 1 | 0 | 0 | 0 | 2 | 3 |
 | unverified | 1 | 1 | 0 | 0 | 0 | 0 | 2 |
-| total | 15 | 10 | 2 | 1 | 1 | 47 | 76 |
+| total | 15 | 10 | 2 | 1 | 1 | 48 | 77 |
 
 The table counts math #1 as local only: the upstream pull request was closed and the defect is still on develop.
 
