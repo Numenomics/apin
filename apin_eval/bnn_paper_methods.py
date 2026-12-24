@@ -15,6 +15,7 @@ is then not at the paper's setting. All work in the coordinates of the target, w
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -29,7 +30,29 @@ HMC_STEP, HMC_BURN_IN, HMC_ITERATIONS = 1e-5, 10, 90
 ENSEMBLE_SIZE = 10
 
 
+def _configure_xla_single_thread(env: dict[str, str] | None = None) -> str:
+    """Prevent XLA's multi-threaded Eigen pool from oversubscribing concurrent chain threads.
+
+    Must be called before `import jax` takes effect. Preserves any user-supplied flags.
+    """
+    target_env = os.environ if env is None else env
+    existing = target_env.get("XLA_FLAGS", "").strip()
+    tokens = existing.split() if existing else []
+    required = [
+        "--xla_cpu_multi_thread_eigen=false",
+        "intra_op_parallelism_threads=1",
+    ]
+    for flag in required:
+        key = flag.split("=", 1)[0]
+        if not any(t == flag or t.startswith(f"{key}=") for t in tokens):
+            tokens.append(flag)
+    updated = " ".join(tokens)
+    target_env["XLA_FLAGS"] = updated
+    return updated
+
+
 def _jax_target(t: MlpRegressionPosterior) -> tuple[Any, Callable[[Any], Any]]:
+    _configure_xla_single_thread()
     import jax
 
     jax.config.update("jax_enable_x64", True)
