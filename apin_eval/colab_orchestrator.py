@@ -949,7 +949,8 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                 "cpu_cores_pinned": threads,
             }
             if not package_defaults:
-                smc_kw["n_particles"] = n_draws
+                smc_kw["num_chains"] = n_chains
+                smc_kw["n_particles"] = draws_per_chain
             r = run_blackjax_smc(**smc_kw)
         sub = r.submission
         counts = sub.oracle_counts or {}
@@ -960,6 +961,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "status": sub.status,
             "draws": r.draws_chains,
             "log_weights": sub.log_weights,
+            "incremental_weights": m == "blackjax_smc",
             "wall_seconds": sub.wall_seconds,
             "jit_seconds": r.timing.jit_s,
             **_phase_costs(r),
@@ -1451,16 +1453,23 @@ def score_cell(
     if v.status == "ok":
         from .referee_v2 import run_diagnostics
 
+        inc_w = bool(raw.get("incremental_weights", False))
         if bnn_scored is not None:
-            func_diag = run_diagnostics(bnn_scored, raw.get("log_weights"), row.get("divergences"))
-            weight_diag = run_diagnostics(u, raw.get("log_weights"), row.get("divergences"))
+            func_diag = run_diagnostics(
+                bnn_scored, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w
+            )
+            weight_diag = run_diagnostics(
+                u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w
+            )
             row["functional_max_rhat"] = func_diag.get("max_rhat")
             row["functional_diag_clean"] = func_diag.get("diag_clean")
             row["weight_max_rhat"] = weight_diag.get("max_rhat")
             row["weight_diag_clean"] = weight_diag.get("diag_clean")
             row.update(func_diag)
         else:
-            row.update(run_diagnostics(u, raw.get("log_weights"), row.get("divergences")))
+            row.update(
+                run_diagnostics(u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w)
+            )
     # Keep execution status separate from diagnostic accuracy.
     if status == "ok":
         row["status"] = v.status

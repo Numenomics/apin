@@ -1,9 +1,16 @@
 """BlackJAX adaptive-tempered SMC peer on a Frontier Stan bundle, behind the JAX parity gate.
 
 Tempering runs from a broad Gaussian reference `N(0, prior_scale^2 I)` on the sampled `z`
-scale to the bundle density, with an HMC mutation kernel and systematic resampling. The final
-particles carry equal weights after the last resample. Timing is split into `jit_s` and
-`sampling_s`.
+scale to the bundle density, with an HMC mutation kernel and systematic resampling.
+
+BlackJAX executes `resample -> mutate -> reweight`, so `state.weights` at `lambda = 1`
+holds the final single-step incremental tempering weights (whose ESS is forced to
+`>= target_ess` by adaptive tempering, NOT global importance weights `pi(x)/q(x)`). Each
+independent cloud therefore applies one final unbiased systematic resample when its final
+incremental weights are non-uniform, yielding equal-weight draws `(num_chains, n_particles,
+dim)` with `log_weights=None`. Running `num_chains=4` independent clouds of `n_particles=1000`
+particles (4,000 total, matching all 4x1000 peers) enables genuine between-cloud split-R-hat
+convergence diagnostics. Timing is split into `jit_s` and `sampling_s`.
 """
 
 from __future__ import annotations
@@ -38,17 +45,42 @@ def _smc_weights(state: Any, n_particles: int) -> np.ndarray:
         if hasattr(state, name):
             w = np.asarray(getattr(state, name), dtype=np.float64).reshape(-1)
             if w.shape[0] != n_particles:
-                break
+                raise RuntimeError(
+                    f"unexpected SMC {name} length {w.shape[0]} for n_particles={n_particles}"
+                )
             if name == "log_weights":
+                if np.any(np.isnan(w)) or np.any(np.isposinf(w)) or not np.any(np.isfinite(w)):
+                    raise RuntimeError("non-finite SMC particle log_weights")
                 w = w - np.max(w)
-                return w - np.log(np.sum(np.exp(w)))
+                lse = float(np.log(np.sum(np.exp(w))))
+                if not np.isfinite(lse):
+                    raise RuntimeError("non-finite SMC log_weights normalization")
+                return w - lse
+            if not np.all(np.isfinite(w)) or np.any(w < 0.0):
+                raise RuntimeError("non-finite or negative SMC particle weights")
             s = float(np.sum(w))
             if not np.isfinite(s) or s <= 0.0:
-                break
+                raise RuntimeError("non-positive SMC particle weight sum")
             w = w / s
             return np.log(np.clip(w, 1e-300, None))
-    # Uniform (e.g. systematic resampling leaves equal weights).
+    # Uniform (e.g. a state carrying no explicit weight vector).
     return np.full(int(n_particles), -math.log(max(1, int(n_particles))), dtype=np.float64)
+
+
+def _resample_final_particles(
+    blackjax: Any, jnp: Any, key: Any, state: Any, n_particles: int
+) -> np.ndarray:
+    """Apply one final systematic resample when BlackJAX left non-uniform incremental weights."""
+    particles = state.particles
+    lw = _smc_weights(state, n_particles=int(n_particles))
+    if np.ptp(lw) > 1e-12:
+        w = np.exp(lw - np.max(lw))
+        w = w / np.sum(w)
+        idx = blackjax.smc.resampling.systematic(
+            key, jnp.asarray(w, dtype=jnp.float64), int(n_particles)
+        )
+        particles = particles[idx]
+    return np.asarray(particles, dtype=np.float64)
 
 
 def run_blackjax_smc(
@@ -59,7 +91,8 @@ def run_blackjax_smc(
     reference_lp_grad: LpGrad,
     run_id: int = 0,
     method_id: str = "blackjax_adaptive_smc",
-    n_particles: int = 2000,
+    n_particles: int = 1000,
+    num_chains: int = 4,
     num_mcmc_steps: int = 10,
     step_size: float | None = None,
     num_integration_steps: int = 8,
@@ -69,6 +102,12 @@ def run_blackjax_smc(
     max_iterations: int = 500,
     cpu_cores_pinned: int = 1,
 ) -> JaxPeerRun:
+    n_chains = int(num_chains)
+    n_part = int(n_particles)
+    if n_chains < 1:
+        raise ValueError(f"num_chains must be >= 1, got {num_chains}")
+    if n_part < 1:
+        raise ValueError(f"n_particles must be >= 1, got {n_particles}")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     jnp = import_optional("jax.numpy")
@@ -82,7 +121,12 @@ def run_blackjax_smc(
         git_sha=None,
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile=hw_profile,
-        extra=(("jax", str(getattr(jax, "__version__", "unknown"))), ("n_particles", str(int(n_particles)))),
+        extra=(
+            ("jax", str(getattr(jax, "__version__", "unknown"))),
+            ("num_chains", str(n_chains)),
+            ("n_particles_per_chain", str(n_part)),
+            ("n_particles", str(n_chains * n_part)),
+        ),
     )
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
     parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), pts, lp_tol=lp_tol, grad_tol=grad_tol)
@@ -96,7 +140,7 @@ def run_blackjax_smc(
         return logp(z) - logprior(z)
 
     t0 = time.perf_counter()
-    it = 0
+    total_it = 0
     try:
         # BlackJAX 1.7.1 vmaps mcmc_parameters over particles unless marked as shared.
         extend_params = getattr(getattr(blackjax, "smc", None), "extend_params", None)
@@ -126,14 +170,11 @@ def run_blackjax_smc(
                 num_mcmc_steps=n_mcmc,
             )
 
-        inv_mass = jnp.full((dim,), float(prior_scale) ** 2, dtype=jnp.float64)
+        init_inv_mass = jnp.full((dim,), float(prior_scale) ** 2, dtype=jnp.float64)
         init_eps = float(step_size) if step_size is not None else min(0.5, 0.75 / (max(1.0, float(dim)) ** 0.25))
-        cur_step_size = jnp.asarray(init_eps, dtype=jnp.float64)
+        init_step_size = jnp.asarray(init_eps, dtype=jnp.float64)
 
-        init_smc = _make_smc(inv_mass, cur_step_size)
-        key = jax.random.PRNGKey(int(seed))
-        key, k0 = jax.random.split(key)
-        state = init_smc.init(prior_scale * jax.random.normal(k0, (int(n_particles), dim), dtype=jnp.float64))
+        init_smc = _make_smc(init_inv_mass, init_step_size)
 
         @jax.jit
         def smc_one_step(sk: Any, st: Any, inv_mass_vec: Any, eps_scalar: Any) -> tuple[Any, Any, Any]:
@@ -164,26 +205,42 @@ def run_blackjax_smc(
                 next_eps = eps_scalar
             return next_state, next_inv_mass, next_eps
 
-        while _tempering(state) < 1.0 and it < max_iterations:
-            key, sk = jax.random.split(key)
-            state, inv_mass, cur_step_size = smc_one_step(sk, state, inv_mass, cur_step_size)
-            it += 1
-        if _tempering(state) < 1.0:
-            raise RuntimeError(f"tempering did not reach lambda=1 within {max_iterations} steps")
-        particles = np.asarray(state.particles, dtype=np.float64)
-        x = particles.reshape(1, -1, dim)
+        root_key = jax.random.PRNGKey(int(seed))
+        chain_keys = (
+            [root_key] if n_chains == 1 else list(jax.random.split(root_key, n_chains))
+        )
+        cloud_draws: list[np.ndarray] = []
+        for chain_idx, key in enumerate(chain_keys):
+            key, k0 = jax.random.split(key)
+            inv_mass = init_inv_mass
+            cur_step_size = init_step_size
+            state = init_smc.init(prior_scale * jax.random.normal(k0, (n_part, dim), dtype=jnp.float64))
+            it = 0
+            while _tempering(state) < 1.0 and it < max_iterations:
+                key, sk = jax.random.split(key)
+                state, inv_mass, cur_step_size = smc_one_step(sk, state, inv_mass, cur_step_size)
+                it += 1
+                total_it += 1
+            if _tempering(state) < 1.0:
+                raise RuntimeError(
+                    f"chain {chain_idx} tempering did not reach lambda=1 within {max_iterations} steps"
+                )
+            key, rk = jax.random.split(key)
+            particles = _resample_final_particles(blackjax, jnp, rk, state, n_particles=n_part)
+            cloud_draws.append(particles.reshape(n_part, dim))
+
+        x = np.stack(cloud_draws, axis=0)
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
-        lw = _smc_weights(state, n_particles=particles.shape[0])
-        grad_evals = it * int(n_particles) * (1 + n_mcmc * n_int)
-        lp_evals = 2 * it * int(n_particles)
+        grad_evals = total_it * n_part * (1 + n_mcmc * n_int)
+        lp_evals = 2 * total_it * n_part
         sub = RunSubmission(
             case_id,
             method_id,
             int(run_id),
             timing.total_s,
             "ok",
-            draws=x[0],
-            log_weights=lw,
+            draws=x.reshape(-1, dim),
+            log_weights=None,
             oracle_counts={"log_density_gradient": grad_evals, "log_density": lp_evals},
             chains=x,
         )
@@ -191,9 +248,9 @@ def run_blackjax_smc(
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"
-        grad_evals = it * int(n_particles) * (1 + int(num_mcmc_steps) * int(num_integration_steps))
-        lp_evals = 2 * it * int(n_particles)
-        counts = {"log_density_gradient": grad_evals, "log_density": lp_evals} if it > 0 else {}
+        grad_evals = total_it * n_part * (1 + int(num_mcmc_steps) * int(num_integration_steps))
+        lp_evals = 2 * total_it * n_part
+        counts = {"log_density_gradient": grad_evals, "log_density": lp_evals} if total_it > 0 else {}
         sub = RunSubmission(
             case_id,
             method_id,
