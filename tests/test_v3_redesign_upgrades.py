@@ -2745,3 +2745,24 @@ def test_sol_r3_s2_nan_invalid_s4_funnel_diag_and_s5_neg_inf_log_weights(tmp_pat
         for item in parsed[list_key]:
             assert item["failure_diagnosis"] != "nan_or_inf", (script_name, item)
             assert item["mean_err_z"] is not None
+
+
+def test_cmdstan_discovery_never_picks_our_fork(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CmdStan is a peer, so a built `upstream/cmdstan` (our fork) is used only when asked for."""
+    from apin_eval.baselines import cmdstan
+
+    def built(root: Path) -> Path:
+        for f in ("makefile", "bin/stanc", "stan/lib/stan_math/make/compiler_flags"):
+            (root / f).parent.mkdir(parents=True, exist_ok=True)
+            (root / f).touch()
+        return root.resolve()
+
+    fork = built(tmp_path / "apin/upstream/cmdstan")
+    official = built(tmp_path / "home/.cmdstan/cmdstan-2.40.0")
+    monkeypatch.setattr(cmdstan, "DEFAULT_UPSTREAM_CMDSTAN", fork, raising=False)
+    monkeypatch.setattr(cmdstan.importlib, "import_module", lambda name: (_ for _ in ()).throw(ImportError(name)))
+    monkeypatch.setattr(cmdstan.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("CMDSTAN", raising=False)
+    assert cmdstan.discover_cmdstan_path() == official
+    monkeypatch.setenv("CMDSTAN", str(fork))
+    assert cmdstan.discover_cmdstan_path() == fork
