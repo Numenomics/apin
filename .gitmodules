@@ -17,8 +17,8 @@
 	branch = isa-option
 [submodule "upstream/walnutpie"]
 	path = upstream/walnutpie
-	url = https://github.com/sims1253/walnutpie.git
-	branch = exp/safe-adapt-defaults
+	url = https://github.com/flatironinstitute/walnutpie.git
+	branch = main
 [submodule "upstream/posteriordb"]
 	path = upstream/posteriordb
 	url = https://github.com/stan-dev/posteriordb.git

@@ -89,7 +89,7 @@ def run_cmdstan_pathfinder(
     )
     root = discover_cmdstan_path(cmdstan_path)
     if root is None and prebuilt_binary is None:
-        raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN`.")
+        raise CmdStanUnavailableError("CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`.")
     env = os.environ.copy()
     env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=cpu_cores_pinned > 1))
     t0 = time.perf_counter()

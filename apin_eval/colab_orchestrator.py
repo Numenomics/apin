@@ -766,7 +766,7 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
 
             root = discover_cmdstan_path()
             if root is None:
-                raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`.")
+                raise CmdStanUnavailableError("CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`.")
             local.write_bytes(src_bytes)
             cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
             make_lock = shared / "cmdstan_make.lock"
@@ -787,7 +787,7 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
 
         root = discover_cmdstan_path()
         if root is None:
-            raise CmdStanUnavailableError("CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`.")
+            raise CmdStanUnavailableError("CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`.")
         src = Path(stan_file).resolve()
         local = src.with_name(src.stem + ("_cmdstan_threads" if stan_threads else "_cmdstan") + ".stan")
         local.write_bytes(src_bytes)

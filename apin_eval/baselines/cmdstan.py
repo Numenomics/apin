@@ -3,8 +3,11 @@
 Cleanly discovers CmdStan from:
 1. Explicit `cmdstan_path` argument
 2. `$CMDSTAN` environment variable
-3. Vendored submodule `upstream/cmdstan`
-4. Optional `cmdstanpy.cmdstan_path()`
+3. Optional `cmdstanpy.cmdstan_path()`
+4. The newest `~/.cmdstan/cmdstan-*`
+
+CmdStan is a peer, so the evals run an official release. The submodule `upstream/cmdstan` is our
+fork and is used only when 1 or 2 name it.
 
 Records explicit `BaselineProtocolMetadata` (`access_contract="whitebox"`,
 `timing_policy="cold"|"warm"`, `git_sha`, `cpu_cores_pinned`, and parent-clock timing
@@ -29,13 +32,11 @@ from typing import Any, Sequence
 import numpy as np
 
 from ..contracts import RunSubmission
-from . import BaselineProtocolMetadata, ROOT, TimingPolicy, cpu_pin_env, read_git_sha
-
-DEFAULT_UPSTREAM_CMDSTAN = ROOT / "upstream" / "cmdstan"
+from . import BaselineProtocolMetadata, TimingPolicy, cpu_pin_env, read_git_sha
 
 
 class CmdStanUnavailableError(RuntimeError):
-    """Raised when neither `upstream/cmdstan` nor `cmdstanpy` is available."""
+    """Raised when no CmdStan installation is found."""
 
 
 def _has_cmdstan_makefile(path: Path) -> bool:
@@ -87,7 +88,7 @@ def run_process_group(
 
 
 def discover_cmdstan_path(cmdstan_path: str | Path | None = None) -> Path | None:
-    """Locate a valid CmdStan installation directory (preferring built toolchains over uninitialized submodules)."""
+    """Locate a valid CmdStan installation directory (preferring built ones)."""
     explicit: list[Path] = []
     if cmdstan_path is not None:
         explicit.append(Path(cmdstan_path).expanduser())
@@ -98,7 +99,7 @@ def discover_cmdstan_path(cmdstan_path: str | Path | None = None) -> Path | None
         if _has_cmdstan_makefile(cand):
             return cand.resolve()
 
-    auto_candidates: list[Path] = [DEFAULT_UPSTREAM_CMDSTAN]
+    auto_candidates: list[Path] = []
     try:
         cmdstanpy = importlib.import_module("cmdstanpy")
         auto_candidates.append(Path(cmdstanpy.cmdstan_path()))
@@ -317,7 +318,7 @@ def run_cmdstan_baseline(
     root = discover_cmdstan_path(cmdstan_path)
     if root is None and prebuilt_binary is None:
         raise CmdStanUnavailableError(
-            "CmdStan not found; build `upstream/cmdstan` or set `$CMDSTAN` / install `cmdstanpy`."
+            "CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`."
         )
 
     env = os.environ.copy()
@@ -472,7 +473,6 @@ def run_cmdstan_baseline(
 __all__ = [
     "CmdStanRunMetrics",
     "CmdStanUnavailableError",
-    "DEFAULT_UPSTREAM_CMDSTAN",
     "cmdstan_version_and_sha",
     "discover_cmdstan_path",
     "is_cmdstan_available",
