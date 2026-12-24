@@ -599,11 +599,19 @@ def importance_diagnostics(log_weights):
                 diag_clean=bool(math.isfinite(k) and k <= 0.5))
 
 
-def run_diagnostics(chains, log_weights=None, divergences=None):
-    """Self-diagnostics for one completed run. None means the method exposes neither test."""
+def run_diagnostics(chains, log_weights=None, divergences=None, *, incremental_weights=False):
+    """Self-diagnostics for one completed run. None means the method exposes neither test.
+
+    PSIS k-hat (`importance_diagnostics`) is only valid for global one-shot importance
+    weights w_i ∝ pi(x_i)/q(x_i) from an i.i.d. proposal q. Pass `incremental_weights=True`
+    for SMC/AIS incremental tempering weights so they are never used as a convergence
+    certificate.
+    """
     from .diagnostics import compute_bulk_tail_ess, rank_normalized_split_rhat
 
     if log_weights is not None:
+        if incremental_weights:
+            return {"diag_clean": None}
         lw = np.asarray(log_weights, dtype=float).ravel()
         if np.any(lw != lw[0]):
             return importance_diagnostics(lw)

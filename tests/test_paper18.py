@@ -223,6 +223,13 @@ def test_diagnostics_are_independent_of_accuracy_and_execution():
     assert const["min_ess_bulk"] == 0.0 and const["min_ess_tail"] == 0.0
     collapsed = run_diagnostics(None, np.r_[0., np.full(1999, -np.inf)])
     assert collapsed == {"diag_clean": False, "pareto_k": None, "kish_ess": 1.0}
+    # Incremental SMC tempering weights have small Pareto k-hat by construction of adaptive
+    # target_ess=0.5, so they must never certify diag_clean via PSIS k-hat.
+    inc_lw = np.random.default_rng(11).normal(0.0, 0.25, size=2000)
+    assert run_diagnostics(None, inc_lw)["diag_clean"] is True  # global IS path still certifies
+    inc_diag = run_diagnostics(x[:1], inc_lw, incremental_weights=True)
+    assert inc_diag == {"diag_clean": None}
+    assert run_diagnostics(x, inc_lw, incremental_weights=True) == {"diag_clean": None}
 
 
 def test_collect_records_seed_and_median_ess(monkeypatch):
