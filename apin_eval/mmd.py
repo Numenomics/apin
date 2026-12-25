@@ -272,11 +272,62 @@ class MMDCalibration:
         return mmd, reps
 
 
+def _kernel_quadratic_forms_batched(
+    z: np.ndarray,
+    weights: np.ndarray,
+    inv_2s2: np.ndarray,
+    block_size: int = 1024,
+) -> np.ndarray:
+    """Compute w_m^T K(z, z) w_m for all rows w_m of `weights` in a single blocked symmetric pass.
+
+    Uses BLAS-3 matrix multiplication (`k_blk @ wj.T`) so `M` weight vectors share one kernel
+    evaluation instead of recomputing the `N x N` distance matrix and `exp` evaluations `M` times.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim != 2:
+        raise ValueError(f"weights must be 2D (M, N), got shape {w.shape}")
+    m = w.shape[0]
+    n = z.shape[0]
+    if w.shape[1] != n:
+        raise ValueError(f"weights width {w.shape[1]} does not match len(z)={n}")
+    if m == 0:
+        return np.empty(0, dtype=np.float64)
+    totals = np.zeros(m, dtype=np.float64)
+    if n == 0:
+        return totals
+
+    norm_z = np.sum(z * z, axis=1)
+    inv_l = 1.0 / len(inv_2s2)
+
+    for i0 in range(0, n, block_size):
+        i1 = min(n, i0 + block_size)
+        zi = z[i0:i1]
+        wi = w[:, i0:i1]  # (M, bi)
+        ni = norm_z[i0:i1, None]
+        for j0 in range(i0, n, block_size):
+            j1 = min(n, j0 + block_size)
+            zj = z[j0:j1]
+            wj = w[:, j0:j1]  # (M, bj)
+            d2 = np.maximum(0.0, ni + norm_z[None, j0:j1] - 2.0 * (zi @ zj.T))
+            k_blk = np.zeros_like(d2)
+            for c in inv_2s2:
+                k_blk += np.exp(-c * d2)
+            k_blk *= inv_l
+            kw = k_blk @ wj.T  # (bi, M) BLAS-3 DGEMM
+            blk_vals = np.sum(wi.T * kw, axis=0)  # (M,)
+            if j0 > i0:
+                totals += 2.0 * blk_vals
+            else:
+                totals += blk_vals
+    return totals
+
+
 def _build_ref_replicates(
     z_ref_eval: np.ndarray,
     inv_2s2: np.ndarray,
     n_replicates: int = 32,
     seed: int = 0,
+    extra_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Generate shared Bayesian-bootstrap (Dirichlet) weight replicates on z_ref_eval."""
     n_ref = len(z_ref_eval)
@@ -284,9 +335,11 @@ def _build_ref_replicates(
     # Dirichlet(1,...,1) weights have exact mean 1/n and match Efron bootstrap variance
     raw_w = rng.exponential(1.0, size=(n_replicates, n_ref))
     rep_w = raw_w / np.sum(raw_w, axis=1, keepdims=True)
-    rep_self = np.empty(n_replicates, dtype=np.float64)
-    for b in range(n_replicates):
-        rep_self[b] = _kernel_quadratic_form(z_ref_eval, rep_w[b], z_ref_eval, rep_w[b], inv_2s2)
+    if extra_weights is not None:
+        all_w = np.vstack([extra_weights[None, :], rep_w])
+        all_self = _kernel_quadratic_forms_batched(z_ref_eval, all_w, inv_2s2)
+        return rep_w, all_self
+    rep_self = _kernel_quadratic_forms_batched(z_ref_eval, rep_w, inv_2s2)
     return rep_w, rep_self
 
 
@@ -318,7 +371,12 @@ def calibrate_mmd(
     z_ref_eval = transform.transform(ref_eval)
     w_ref_eval = normalize_weights(z_ref_eval.shape[0], None)
     inv_2s2 = np.array([1.0 / (2.0 * s * s) for s in bandwidths], dtype=np.float64)
-    ref_self_term = _kernel_quadratic_form(z_ref_eval, w_ref_eval, z_ref_eval, w_ref_eval, inv_2s2)
+    # Fuse ref_self_term + all 32 Bayesian-bootstrap replicate self-terms into ONE blocked BLAS-3 pass.
+    rep_w, all_self = _build_ref_replicates(
+        z_ref_eval, inv_2s2, n_replicates=32, seed=seed + 7919, extra_weights=w_ref_eval
+    )
+    ref_self_term = float(all_self[0])
+    rep_self = all_self[1:]
 
     rng = np.random.default_rng(seed)
     clean_mmds = np.empty(n_calib_runs, dtype=np.float64)
@@ -345,7 +403,6 @@ def calibrate_mmd(
     power = float(np.mean(defect_mmds > threshold))
     status: MMDStatus = "diagnostic_only" if (force_diagnostic_only or power < min_power) else "active"
 
-    rep_w, rep_self = _build_ref_replicates(z_ref_eval, inv_2s2, n_replicates=32, seed=seed + 7919)
     # Estimate reference-side MMD MCSE from the shared replicates on clean probes
     probe_sds = []
     for zc in clean_z_probe:
