@@ -4,9 +4,11 @@
 mod applied;
 mod sealed;
 
+use std::cell::Cell;
 use std::f64::consts::PI;
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::target::{OracleTarget, SyntheticBimodal2DTarget, SyntheticGaussianTarget};
@@ -36,6 +38,29 @@ pub const SYNTHETIC_NAMES: &[&str] = &[
     "holdout_laplace_multimodal_10d",
 ];
 
+thread_local! {
+    static JOINT_WORKERS: Cell<usize> = const { Cell::new(1) };
+}
+
+struct WorkersGuard(usize);
+
+impl WorkersGuard {
+    fn set(workers: usize) -> Self {
+        let prev = JOINT_WORKERS.with(|c| {
+            let old = c.get();
+            c.set(workers.max(1));
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for WorkersGuard {
+    fn drop(&mut self) {
+        JOINT_WORKERS.with(|c| c.set(self.0));
+    }
+}
+
 /// Build a built-in target by name, loading exported Python parameters where required.
 pub fn build_synthetic(
     spec: &str,
@@ -46,6 +71,7 @@ pub fn build_synthetic(
         if matches!(spec, "ill_cond_gaussian_100d" | "exact_blr_5d") {
             return Ok(Box::new(PrecisionGaussianTarget::from_json(path)?));
         }
+        let _guard = WorkersGuard::set(workers);
         if spec.starts_with("friends_") {
             return applied::build(spec, path);
         }
@@ -75,13 +101,29 @@ pub fn build_synthetic(
 struct JointTarget<F> {
     dim: usize,
     eval: F,
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl<F> JointTarget<F> {
+    fn with_workers(dim: usize, workers: usize, eval: F) -> Self {
+        let pool = if workers > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        Self { dim, eval, pool }
+    }
 }
 
 fn joint(
     dim: usize,
     eval: impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync + 'static,
 ) -> Box<dyn OracleTarget> {
-    Box::new(JointTarget { dim, eval })
+    let workers = JOINT_WORKERS.with(Cell::get);
+    Box::new(JointTarget::with_workers(dim, workers, eval))
 }
 
 impl<F: Fn(&[f64], &mut [f64]) -> f64 + Send + Sync> OracleTarget for JointTarget<F> {
@@ -97,6 +139,73 @@ impl<F: Fn(&[f64], &mut [f64]) -> f64 + Send + Sync> OracleTarget for JointTarge
     }
     fn log_density_hvp(&self, x: &[f64], v: &[f64], out: &mut [f64]) -> Result<f64, String> {
         fd_hvp(self, x, v, out)
+    }
+    fn log_density_batch(&self, thetas: &[f64], n_rows: usize) -> Result<Vec<f64>, String> {
+        let d = self.dim;
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(ref pool) = self.pool {
+            if n_rows >= 4 {
+                return Ok(pool.install(|| {
+                    (0..n_rows)
+                        .into_par_iter()
+                        .map_init(
+                            || vec![0.0; d],
+                            |g, i| {
+                                g.fill(0.0);
+                                (self.eval)(&thetas[i * d..(i + 1) * d], g)
+                            },
+                        )
+                        .collect()
+                }));
+            }
+        }
+        let mut g = vec![0.0; d];
+        let mut lps = Vec::with_capacity(n_rows);
+        for i in 0..n_rows {
+            g.fill(0.0);
+            lps.push((self.eval)(&thetas[i * d..(i + 1) * d], &mut g));
+        }
+        Ok(lps)
+    }
+    fn log_density_gradient_batch(
+        &self,
+        thetas: &[f64],
+        n_rows: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let d = self.dim;
+        if n_rows == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut lps = vec![0.0f64; n_rows];
+        let mut grads = vec![0.0f64; n_rows * d];
+        if d == 0 {
+            for (i, lp) in lps.iter_mut().enumerate() {
+                *lp = (self.eval)(&thetas[i * d..i * d], &mut []);
+            }
+            return Ok((lps, grads));
+        }
+        if let Some(ref pool) = self.pool {
+            if n_rows >= 4 {
+                pool.install(|| {
+                    lps.par_iter_mut()
+                        .zip(grads.par_chunks_exact_mut(d))
+                        .enumerate()
+                        .for_each(|(i, (lp, g))| {
+                            *lp = (self.eval)(&thetas[i * d..(i + 1) * d], g);
+                        });
+                });
+                return Ok((lps, grads));
+            }
+        }
+        for i in 0..n_rows {
+            lps[i] = (self.eval)(
+                &thetas[i * d..(i + 1) * d],
+                &mut grads[i * d..(i + 1) * d],
+            );
+        }
+        Ok((lps, grads))
     }
 }
 
@@ -620,5 +729,52 @@ mod tests {
         assert!(build_synthetic("nope", 1, None).is_err());
         assert!(build_synthetic("ill_cond_gaussian_100d", 1, None).is_err());
         assert!(build_synthetic("exact_funnel_10d", 1, Some(Path::new("x.json"))).is_err());
+    }
+
+    #[test]
+    fn joint_target_parallel_batch_matches_sequential_across_batch_sizes() {
+        let eval_fn = |x: &[f64], g: &mut [f64]| -> f64 {
+            let mut lp = 0.0;
+            for i in 0..x.len() {
+                let w = 1.0 + 0.1 * (i as f64);
+                lp -= 0.5 * w * x[i] * x[i];
+                g[i] = -w * x[i];
+            }
+            lp
+        };
+
+        let dim = 16;
+        let seq = JointTarget::with_workers(dim, 1, eval_fn);
+        let par = JointTarget::with_workers(dim, 4, eval_fn);
+
+        for n_rows in [0usize, 1, 3, 4, 17, 64] {
+            let thetas: Vec<f64> = (0..n_rows * dim)
+                .map(|k| ((k as f64) * 0.37).sin() * 1.5)
+                .collect();
+
+            let (seq_lps, seq_gs) = seq.log_density_gradient_batch(&thetas, n_rows).unwrap();
+            let (par_lps, par_gs) = par.log_density_gradient_batch(&thetas, n_rows).unwrap();
+            assert_eq!(seq_lps.len(), n_rows);
+            assert_eq!(seq_gs.len(), n_rows * dim);
+            for (a, b) in seq_lps.iter().zip(&par_lps) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in seq_gs.iter().zip(&par_gs) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+
+            let seq_d = seq.log_density_batch(&thetas, n_rows).unwrap();
+            let par_d = par.log_density_batch(&thetas, n_rows).unwrap();
+            for (a, b) in seq_d.iter().zip(&par_d) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in seq_d.iter().zip(&seq_lps) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        // Verify WorkersGuard restores thread-local state even on build_synthetic error.
+        let _ = build_synthetic("friends_few_group_j4", 4, Some(Path::new("/nonexistent.json")));
+        assert_eq!(JOINT_WORKERS.with(Cell::get), 1);
     }
 }
