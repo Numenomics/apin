@@ -624,7 +624,7 @@ function versions(v) {
 function versionDetail(v, x, groups, kind) {
   const ratio = (r) => { const a = versionMeasure(r.versions?.[x.id], v.key), b = versionMeasure(r.nutpie, v.key); return a == null || !(b > 0) ? null : a / b; };
   const scale = charts.scale("ratio", groups.flatMap((g) => g.rs.map(ratio)));
-  const status = { silent_fail: "inaccurate", abstain: "abstained", timeout: "timed out", crash: "crashed" };
+  const status = { flagged: "failed diagnostics", silent_fail: "inaccurate", abstain: "abstained", timeout: "timed out", crash: "crashed" };
   return `<div class="rows"><div class="row sub row-head"><span>Model</span>${charts.axis(scale)}<span class="num">${esc((x.label ?? x.id).replace(/-(black|white)box$/, ""))}</span><span class="num">nutpie</span><span class="num">Clean runs</span><span></span></div>
     ${groups.flatMap((g) => g.rs.filter((r) => r.versions?.[x.id]).map((r) => {
       const c = r.versions[x.id], bad = c.diag_clean < c.n_seeds;
