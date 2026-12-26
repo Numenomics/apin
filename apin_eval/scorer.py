@@ -6,7 +6,9 @@ Implements V3_SPEC Section 3.1:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Sequence
 
@@ -714,6 +716,7 @@ def score_benchmark(
     eval_runs: list[EvaluatedRun] = []
     grouped: dict[tuple[str, str], list[EvaluatedRun]] = {}
     seen_run_keys: set[tuple[str, str, int]] = set()
+    work_items: list[tuple[CaseSpec, RunSubmission, StationarityReport | None]] = []
     for sub in submissions:
         if sub.case_id not in case_map:
             raise KeyError(f"submission references unknown case_id {sub.case_id!r}")
@@ -729,14 +732,26 @@ def score_benchmark(
             v_st = verifier_stationarity_reports.get((sub.method_id, sub.case_id, int(sub.run_id)))
             if v_st is None:
                 v_st = verifier_stationarity_reports.get((sub.method_id, sub.case_id))
-        ev = evaluate_run(
-            case_map[sub.case_id],
+        work_items.append((case_map[sub.case_id], sub, v_st))
+
+    def _eval_one(item: tuple[CaseSpec, RunSubmission, StationarityReport | None]) -> EvaluatedRun:
+        case_spec, sub, v_st = item
+        return evaluate_run(
+            case_spec,
             sub,
             budgets,
             rungs,
             verifier_stationarity_report=v_st,
         )
-        eval_runs.append(ev)
+
+    n_workers = min(max(1, os.cpu_count() or 1), 8, max(1, len(work_items)))
+    if n_workers > 1 and len(work_items) >= 4:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            eval_runs = list(pool.map(_eval_one, work_items))
+    else:
+        eval_runs = [_eval_one(item) for item in work_items]
+
+    for (_, sub, _), ev in zip(work_items, eval_runs, strict=True):
         grouped.setdefault((sub.method_id, sub.case_id), []).append(ev)
 
     # 2b. Enforce verifier-owned replicate denominators by recording explicit failure
