@@ -285,7 +285,8 @@ def test_full_applied_eight_block_size_and_export(monkeypatch):
                  warmup_seconds=.5, sampling_seconds=1, diag_clean=True, max_rhat=1.01, divergences=0,
                  functional_means=rng.random(64).tolist()) for cell in plan["cells"]]
     doc = co.collect(plan, [dict(plan_id=plan["plan_id"], shard=0, rows=rows, calibration={})])
-    assert len(doc["cells"]) == 504
+    n_methods = len(plan["methods"])
+    assert len(doc["cells"]) == 8 * 7 * n_methods
     assert len(co.dump_run(doc)) < co.RUN_JSON_MAX_BYTES
     applied = export.friends_block(doc, "test")
-    assert len(applied["classical"]) == 36 and len(applied["bnn_posterior"]) == 27
+    assert len(applied["classical"]) == 4 * n_methods and len(applied["bnn_posterior"]) == 3 * n_methods
