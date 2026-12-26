@@ -14,7 +14,7 @@ import math
 import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,57 @@ def _physical_core_pools(threads: int, parallel_shards: int) -> list[list[int]]:
             break
         pools.append([p[0] for p in pairs[lo:hi]])
     return pools or [[pairs[0][0]]]
+
+
+def _run_shards_with_disjoint_pools(
+    shard_specs: list[tuple[dict[str, Any], str, str, str | None]],
+    core_pools: list[list[int]],
+    parallel: int,
+    *,
+    runner: Any = None,
+    on_done: Any = None,
+) -> list[str]:
+    """Run shard specs while guaranteeing no two concurrent workers share a core pool.
+
+    Assigning pools statically via ``core_pools[s % len(core_pools)]`` lets a faster
+    shard finish and launch ``s + len(core_pools)`` onto the same physical cores as a
+    still-running earlier shard, triggering CPU contention and >5% drift quarantine.
+    Leasing an idle pool per in-flight future prevents self-inflicted core overlap.
+    """
+    if runner is None:
+        runner = _run_one_shard
+    effective_parallel = min(max(1, int(parallel)), max(1, len(core_pools)))
+    completed: list[str] = []
+    if effective_parallel <= 1:
+        pool = core_pools[0]
+        pairs = [(pool[0], None)]
+        for shard_doc, work_dir, out_p, arm in shard_specs:
+            p_done = runner((shard_doc, work_dir, out_p, pairs, pool, arm))
+            completed.append(p_done)
+            if on_done is not None:
+                on_done(p_done)
+        return completed
+
+    free_pools: list[list[int]] = [list(p) for p in core_pools[:effective_parallel]]
+    pending = list(shard_specs)
+    in_flight: dict[Any, list[int]] = {}
+    with ProcessPoolExecutor(max_workers=effective_parallel) as ex:
+        while pending or in_flight:
+            while pending and free_pools:
+                pool = free_pools.pop(0)
+                shard_doc, work_dir, out_p, arm = pending.pop(0)
+                pairs = [(pool[0], None)]
+                fut = ex.submit(runner, (shard_doc, work_dir, out_p, pairs, pool, arm))
+                in_flight[fut] = pool
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for fut in done:
+                pool = in_flight.pop(fut)
+                free_pools.append(pool)
+                p_done = fut.result()
+                completed.append(p_done)
+                if on_done is not None:
+                    on_done(p_done)
+    return completed
 
 
 def _run_one_shard(args: tuple[dict[str, Any], str, str, list[tuple[int, int | None]], list[int], str | None]) -> str:
@@ -353,7 +404,7 @@ def main() -> None:
     # Assign strictly disjoint physical core pools across parallel shards (no SMT overlap).
     core_pools = _physical_core_pools(args.threads, args.parallel_shards)
     effective_parallel = min(max(1, int(args.parallel_shards)), len(core_pools))
-    shard_jobs = []
+    shard_specs: list[tuple[dict[str, Any], str, str, str | None]] = []
     shard_paths = []
     for s in range(n_shards):
         out_p = args.work_dir / f"shard_{s:03d}.json"
@@ -365,22 +416,16 @@ def main() -> None:
             "shard": s,
             "cells": [c.to_json() for c in co.shard_cells(plan, s)],
         }
-        pool = core_pools[s % len(core_pools)]
-        pairs = [(pool[0], None)]
-        shard_jobs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), pairs, pool, args.arm))
+        shard_specs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), args.arm))
 
     t0 = time.perf_counter()
-    print(f"Running {len(shard_jobs)}/{n_shards} shards (parallel={effective_parallel}, methods={len(methods)})...", flush=True)
-    if effective_parallel <= 1:
-        for job in shard_jobs:
-            p_done = _run_one_shard(job)
-            print(f"  done {Path(p_done).name} ({time.perf_counter()-t0:.1f}s)", flush=True)
-    else:
-        with ProcessPoolExecutor(max_workers=effective_parallel) as ex:
-            futs = {ex.submit(_run_one_shard, job): job[2] for job in shard_jobs}
-            for fut in as_completed(futs):
-                p_done = fut.result()
-                print(f"  done {Path(p_done).name} ({time.perf_counter()-t0:.1f}s)", flush=True)
+    print(f"Running {len(shard_specs)}/{n_shards} shards (parallel={effective_parallel}, methods={len(methods)})...", flush=True)
+    _run_shards_with_disjoint_pools(
+        shard_specs,
+        core_pools,
+        effective_parallel,
+        on_done=lambda p_done: print(f"  done {Path(p_done).name} ({time.perf_counter()-t0:.1f}s)", flush=True),
+    )
 
     shard_results = [json.loads(p.read_text(encoding="utf-8")) for p in shard_paths]
     doc = co.collect(

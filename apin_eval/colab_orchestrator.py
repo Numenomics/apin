@@ -686,10 +686,22 @@ _COMPILE_CACHE: dict[tuple[str, str], tuple[Path, float]] = {}
 
 
 def _shared_stan_cache_dir() -> Path | None:
-    raw = (os.environ.get("APIN_STAN_BUILD_CACHE") or "").strip()
-    if not raw:
+    raw = os.environ.get("APIN_STAN_BUILD_CACHE")
+    if raw is None:
+        raw = os.environ.get("APIN_SHARED_STAN_CACHE")
+    if raw is not None:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() in {"0", "false", "off", "none"}:
+            return None
+        d = Path(cleaned).expanduser().resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    # Keep unit tests hermetic unless a cache path is explicitly requested.
+    if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
-    d = Path(raw).resolve()
+    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    d = (base / "apin" / "stan-build-cache").resolve()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
