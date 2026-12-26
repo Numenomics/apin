@@ -322,44 +322,37 @@ def _fft_autocorr_1d(x: np.ndarray) -> np.ndarray:
 
 
 def _split_ess_1d(chains_2d: np.ndarray) -> float:
-    """Multi-chain Geyer initial-positive-sequence ESS on a (C, N) 2D chain array."""
-    c, n = chains_2d.shape
+    """Split-chain ESS of a (C, N) array: the estimator of Stan, `posterior` and ArviZ.
+
+    Like theirs, it can exceed the number of draws. Antithetic NUTS chains often do, and capping
+    them at C*N would understate exactly the samplers that mix best.
+    """
+    _, n = chains_2d.shape
     if n < 4:
         return 0.0
     half = n // 2
     split = np.concatenate([chains_2d[:, :half], chains_2d[:, n - half :]], axis=0)
     m, k = split.shape
-    chain_means = np.mean(split, axis=1)
-    chain_vars = np.var(split, axis=1, ddof=1)
-    w = float(np.mean(chain_vars))
-    b = float(k * np.var(chain_means, ddof=1)) if m > 1 else 0.0
-    var_plus = ((k - 1.0) / k) * w + (b / k)
+    biased_vars = np.var(split, axis=1)
+    acov = np.mean([_fft_autocorr_1d(x) * v for x, v in zip(split, biased_vars)], axis=0)
+    w = float(acov[0]) * k / (k - 1.0)
+    var_plus = float(acov[0]) + float(np.var(np.mean(split, axis=1), ddof=1))
     if var_plus <= 1e-30 or not math.isfinite(var_plus) or w <= 1e-30:
         return 0.0
-
-    # Combined multi-chain autocorrelation rho_hat(t) = 1 - (W - mean_c acov_c(t)) / var_plus
-    acovs = np.empty((m, k), dtype=np.float64)
-    for idx in range(m):
-        ac = _fft_autocorr_1d(split[idx])
-        acovs[idx] = ac * float(chain_vars[idx]) * ((k - 1.0) / k)
-    mean_acov = np.mean(acovs, axis=0)
-    rho = 1.0 - (w - mean_acov) / var_plus
+    rho = 1.0 - (w - acov) / var_plus
     rho[0] = 1.0
 
-    # Geyer initial positive monotone pair sum
-    tau = -1.0
-    prev_pair = math.inf
-    t = 0
-    while t + 1 < k:
-        pair = float(rho[t] + rho[t + 1])
-        if not math.isfinite(pair) or pair <= 0.0:
-            break
-        pair = min(pair, prev_pair)
-        tau += 2.0 * pair
-        prev_pair = pair
-        t += 2
-    tau = max(tau, 1.0 / (m * k))
-    return float(min(m * k, (m * k) / max(tau, 1e-12)))
+    # Geyer: keep lag pairs while their sum is positive, then make the sums non-increasing.
+    pairs = rho[: 2 * (k // 2)].reshape(-1, 2).sum(axis=1)
+    usable = max(1, (k - 3) // 2)  # the noisiest last lags are never used
+    ends = np.flatnonzero(~(pairs[:usable] > 0.0))
+    stop = int(ends[0]) if ends.size else usable
+    kept = np.minimum.accumulate(pairs[:stop])
+    # The even lag after the cut lowers the variance for antithetic chains.
+    extra = max(0.0, float(rho[2 * stop])) if 2 * stop < k else 0.0
+    n_total = m * k
+    tau = max(-1.0 + 2.0 * float(np.sum(kept)) + extra, 1.0 / math.log10(n_total))
+    return float(n_total / tau)
 
 
 def compute_bulk_tail_ess(chains: np.ndarray) -> BulkTailESSResult:

@@ -398,7 +398,9 @@ def run_cmdstan_baseline(
                 expected_samples_per_file=eff_samples,
             )
             total_s = time.perf_counter() - t_parent_0
-            wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
+            # Warm wall covers the CmdStan process, CSV output included. Our Python CSV parser is not
+            # CmdStan's cost: it took up to half of the recorded wall on small models.
+            wall_s = total_s if timing_policy == "cold" else sample_s
 
             sub = RunSubmission(
                 case_id=case_id,

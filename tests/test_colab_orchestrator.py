@@ -523,6 +523,10 @@ def test_collect_records_numenomics_git_sha_and_worker_sha256(tmp_path: Path, mo
 
 
 def test_stan_program_is_built_once_across_seed_bundles(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from apin_eval import stan_toolchain
     from apin_eval.baselines import _meter, cmdstan
 
     monkeypatch.delenv("APIN_STAN_BUILD_CACHE", raising=False)
@@ -544,6 +548,8 @@ def test_stan_program_is_built_once_across_seed_bundles(tmp_path, monkeypatch):
     monkeypatch.setattr(_meter, "compile_real_model", fake_so)
     monkeypatch.setattr(cmdstan, "discover_cmdstan_path", lambda: tmp_path)
     monkeypatch.setattr(cmdstan, "run_process_group", fake_make)
+    monkeypatch.setattr(stan_toolchain, "tuned_tree", lambda stock: stock)
+    monkeypatch.setitem(sys.modules, "bridgestan", SimpleNamespace(compile=SimpleNamespace(get_bridgestan_path=lambda: tmp_path)))
 
     def bundle(name, program):
         d = tmp_path / name
@@ -560,6 +566,33 @@ def test_stan_program_is_built_once_across_seed_bundles(tmp_path, monkeypatch):
         assert build(other)[0] != first[0] and len(built) == 2
         first[0].unlink()  # a swept work dir must rebuild, not hand out a dead path
         assert build(seeds[1])[0].is_file() and len(built) == 3
+
+
+def test_efficiency_charges_every_evaluation_not_only_metered_gradients():
+    row = {"wall_seconds": 2.0, "min_ess_bulk": 400.0, "min_ess_tail": 100.0, "evals": 8000, "grad_evals": 72, "sampling_evals": 6000}
+    assert co._efficiency(row, n_draws=2000) == {
+        "ess_bulk_per_s": 200.0, "ess_tail_per_s": 50.0, "ess_bulk_per_1k_evals": 50.0, "evals_per_draw": 3.0,
+    }
+    assert co._efficiency({"wall_seconds": 0.0, "evals": 0}, n_draws=0) == {}
+
+
+def test_tuned_tree_copies_the_stock_install_and_drops_generic_objects(tmp_path, monkeypatch):
+    from apin_eval.stan_toolchain import MAKE_LOCAL, tuned_tree
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    stock = tmp_path / "cmdstan-9"
+    (stock / "src").mkdir(parents=True)
+    (stock / "make").mkdir()
+    (stock / "make" / "local").write_text("CXX=clang++")
+    (stock / "makefile").write_text("all:")
+    (stock / "src" / "main_threads.o").write_bytes(b"generic x86-64")
+
+    tree = tuned_tree(stock)
+    assert (tree / "makefile").is_file()
+    assert not (tree / "src" / "main_threads.o").exists()  # linking it would mix Eigen alignments
+    assert (tree / "make" / "local").read_text() == "CXX=clang++\n" + MAKE_LOCAL
+    assert (stock / "make" / "local").read_text() == "CXX=clang++"
+    assert tuned_tree(stock) == tree
 
 
 def test_run_cmd_defaults_colab_assign_retries_zero_and_blocks_denylist(monkeypatch) -> None:

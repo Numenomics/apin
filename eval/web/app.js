@@ -440,6 +440,7 @@ const fold = (id, title, body) => (body ? `<details data-fold="${id}"><summary>$
 const costFields = [
   ["wall_s", "Wall time", seconds], ["compile_s", "Compile", seconds], ["jit_s", "JIT", seconds], ["warmup_s", "Warmup", seconds], ["sampling_s", "Sampling", seconds],
   ["evals", "Evaluations"], ["warmup_evals", "Warmup evals", "evals"], ["sampling_evals", "Sampling evals", "evals"],
+  ["ess_bulk_per_s", "Bulk ESS/s"], ["ess_tail_per_s", "Tail ESS/s"], ["ess_bulk_per_1k_evals", "Bulk ESS per 1k evals"], ["evals_per_draw", "Evals per draw"],
 ];
 const accuracyFields = [
   ["max_rhat", "R̂"], ["divs", "Divergences"], ["min_ess_bulk", "Bulk ESS"], ["min_ess_tail", "Tail ESS"],
