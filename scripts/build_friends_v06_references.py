@@ -27,6 +27,7 @@ import bridgestan as bs
 import numpy as np
 import nutpie
 
+from apin_eval import colab_orchestrator as co
 from apin_eval.diagnostics import rank_normalized_split_rhat
 from apin_eval.friends_targets import FRIENDS_REF_DIR, verify_split_half_agreement
 from apin_eval.friends_v06 import (
@@ -227,10 +228,10 @@ def build_one_reference(
     )
     rep_dir = materialize_friends_v06_reparam_bundle(case_id, td / "rep")
 
-    so_nat = bs.compile_model(str(nat_dir / "model.stan"), make_args=["STAN_THREADS=true"])
-    so_rep = bs.compile_model(str(rep_dir / "model.stan"), make_args=["STAN_THREADS=true"])
-    m_nat = bs.StanModel(so_nat, str(nat_dir / "data.json"), seed=1)
-    m_rep = bs.StanModel(so_rep, str(rep_dir / "data.json"), seed=1)
+    so_nat, _ = co._precompiled_real_so(nat_dir / "model.stan")
+    so_rep, _ = co._precompiled_real_so(rep_dir / "model.stan")
+    m_nat = bs.StanModel(str(so_nat), str(nat_dir / "data.json"), seed=1)
+    m_rep = bs.StanModel(str(so_rep), str(rep_dir / "data.json"), seed=1)
 
     parity = verify_reparam_log_density_parity(case_id, n_points=32, bs_nat=m_nat, bs_reparam=m_rep, tol=1e-10)
     if not parity["passed"]:
