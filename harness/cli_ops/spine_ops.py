@@ -27,8 +27,9 @@ def add_bench_vs_arguments(bn: argparse.ArgumentParser) -> None:
 
 
 def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    from apin_eval.frontier_stan import FRONTIER_BY_SPLIT
-    from apin_eval.posteriordb_targets import PDB_SPLITS
+    from .. import models as _models
+
+    plan_splits = ("dev", "val", "holdout", "applied", *_models.posteriordb_splits())
 
     vr = sub.add_parser("verify-remote", help="sealed verification: salted bundles leave the host, scoring stays local")
     vr.add_argument("file", type=Path, help="Python submission defining approximate(oracle, budget, rng)")
@@ -50,7 +51,7 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
 
     pl = sub.add_parser("plan", help="write a Latin-square paired benchmark plan")
     pl.add_argument("--methods", required=True, help="comma list: submission:<path>, native:<path>, numenomics:<worker>, and/or peer names")
-    pl.add_argument("--split", choices=(*FRONTIER_BY_SPLIT, "applied", *PDB_SPLITS), default="dev", help="the one split this plan covers (default: dev; zero leakage: splits never share a plan)")
+    pl.add_argument("--split", choices=plan_splits, default="dev", help="the one split this plan covers (default: dev; zero leakage: splits never share a plan)")
     pl.add_argument("--cases", default=None, help="comma list of Frontier cases inside --split (default: every case of --split)")
     pl.add_argument("--seeds", type=int, default=8)
     pl.add_argument("--base-seed", type=int, default=0)

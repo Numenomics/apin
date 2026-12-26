@@ -11,7 +11,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import flywheel, models, pod_runner as _pod_runner, reference
+from . import flywheel, models, pod_runner as _pod_runner
 from .cli_ops import doctor as _doctor_ops
 from .cli_ops import spine_ops as _spine_ops
 from .cli_ops import v3_ops as _v3_ops
@@ -582,10 +582,32 @@ def _cmd_pull(a: argparse.Namespace) -> int:
     return 0
 
 
-def _frontier_suites() -> frozenset[str]:
-    from apin_eval.panels import OPEN_ENDED_FRONTIER_SUITES
+_FRONTIER_SUITES: frozenset[str] = frozenset({
+    "frontier",
+    "frontier_bimodal_2d",
+    "frontier_multimodal_4d",
+    "frontier_student_t_4d",
+    "frontier_funnel_10d",
+    "frontier_student_t_mix_10d",
+    "frontier_ill_cond_100d",
+    "frontier_few_group_6d",
+    "frontier_ordinal_17d",
+    "frontier_hmetad_22d",
+    "frontier_gp_funnel_27d",
+    "frontier_bnn_moons_28d",
+    "frontier_bnn_breast_cancer",
+    "frontier_bnn_digits",
+    "frontier_pdb_eight_schools_centered",
+    "frontier_pdb_eight_schools_noncentered",
+    "frontier_pdb_gp_regr",
+    "frontier_pdb_garch11",
+    "frontier_pdb_low_dim_gauss_mix",
+    "frontier_pdb_blr",
+})
 
-    return OPEN_ENDED_FRONTIER_SUITES
+
+def _frontier_suites() -> frozenset[str]:
+    return _FRONTIER_SUITES
 
 
 def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -913,8 +935,9 @@ def _main(argv: list[str] | None = None) -> int:
 
     a = ap.parse_args(raw_argv)
     if a.cmd == "list":
+        ref_dir = ROOT / "models" / "reference"
         for m in models.load().values():
-            ref_ok = reference.path(m.name).is_file()
+            ref_ok = (ref_dir / f"{m.name}.json").is_file()
             print(
                 f"  {m.name:45s} {m.family:14s} data={'shipped' if m.data_shipped else 'fetched':8s} "
                 f"reference={m.reference}{'' if ref_ok else ' (not built)'}"
@@ -937,6 +960,8 @@ def _main(argv: list[str] | None = None) -> int:
     if a.cmd == "codex":
         return _validate_codex(a.index)
     if a.cmd == "reference":
+        from . import reference
+
         selected = [m for m in models.select(a.models) if m.reference == "posteriordb"]
         if not selected:
             print(f"No posteriordb-backed models matched {a.models!r}.", file=sys.stderr)
