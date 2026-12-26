@@ -560,3 +560,76 @@ def test_stan_program_is_built_once_across_seed_bundles(tmp_path, monkeypatch):
         assert build(other)[0] != first[0] and len(built) == 2
         first[0].unlink()  # a swept work dir must rebuild, not hand out a dead path
         assert build(seeds[1])[0].is_file() and len(built) == 3
+
+
+def test_run_cmd_defaults_colab_assign_retries_zero_and_blocks_denylist(monkeypatch) -> None:
+    captured_env: dict[str, str] = {}
+
+    def fake_run(cmd, *, capture_output, text, timeout, check, env):
+        captured_env.update(env)
+        if "denylist" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", 'HTTP 503 {"outcome": 5} Outcome.DENYLISTED')
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.delenv("COLAB_CLI_ASSIGN_RETRIES", raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    res = co.run_cmd(["colab", "new", "-s", "ok-session"])
+    assert res.returncode == 0
+    assert captured_env["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+
+    with pytest.raises(co.ColabAssignmentBlockedError, match="blocked"):
+        co.run_cmd(["colab", "new", "-s", "denylist"])
+
+
+def test_run_worker_pins_calibration_probe_to_worker_cpu(tmp_path: Path, monkeypatch) -> None:
+    plan = co.make_plan(("exact_bimodal_2d",), ["good"], n_seeds=1, n_draws=100, n_null=20)
+    shard = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
+    probe_pins: list[set[int]] = []
+    allowed_cpu = min(__import__("os").sched_getaffinity(0))
+
+    def recording_probe() -> float:
+        probe_pins.append(set(__import__("os").sched_getaffinity(0)))
+        return 0.05
+
+    res = co.run_worker(
+        shard,
+        tmp_path / "w",
+        method_runner=_exact_runner,
+        probe=recording_probe,
+        pairs=[(allowed_cpu, None)],
+    )
+    assert not res["quarantined"]
+    assert probe_pins == [{allowed_cpu}, {allowed_cpu}]
+
+
+def test_isolated_peer_pins_blas_threads_for_cpu1(tmp_path: Path, monkeypatch) -> None:
+    captured_env: dict[str, str] = {}
+
+    class FakeProc:
+        pid = 12345
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("", "")
+
+    def fake_popen(cmd, *, cwd, env, stdout, stderr, text, start_new_session):
+        captured_env.update(env)
+        out_dir = Path(cmd[-1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "result.json").write_text(json.dumps({"status": "ok", "wall_seconds": 0.1, "evals": 10}))
+        np.save(out_dir / "draws.npy", np.zeros((1, 4, 2)))
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    stan = tmp_path / "m.stan"
+    data = tmp_path / "d.json"
+    so = tmp_path / "m.so"
+    for p in (stan, data, so):
+        p.write_text("{}")
+    cell = co.Cell("b0000-m0", 0, "exact_bimodal_2d", 0, "nutpie", 0)
+    cb = co.CellBudget(n_draws=4, n_chains=1, threads=1, draws_per_chain=4, max_evals=100, max_seconds=10.0, warmup=10, seed=1, cpus=(0,))
+    out = co._run_isolated_inproc_peer("nutpie", cell, cb, stan, data, so, 0.0)
+    assert out["status"] == "ok"
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        assert captured_env[k] == "1"
