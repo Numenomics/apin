@@ -95,12 +95,9 @@ def _rank_normalized_split_rhat_1d(chains_2d: np.ndarray) -> tuple[float, RhatSt
         raise ValueError(
             f"split-Rhat requires >= 2 chains and >= 4 draws/chain, got ({n_chains}, {n_draws})"
         )
-    # Trim trailing odd draw if n_draws is odd so both halves have equal length.
-    trimmed = chains_2d[:, : 2 * n_half]
-    sub = np.vstack([trimmed[:, :n_half], trimmed[:, n_half : 2 * n_half]])
-
-    if not np.all(np.isfinite(sub)):
+    if not np.all(np.isfinite(chains_2d)):
         return math.nan, "non_finite"
+    sub = _split_chains(chains_2d)
 
     # Scale-invariant exact constancy checks BEFORE rank-normalization so neither stuck
     # constant chains nor tiny-scale varying chains (e.g. 1e-200) are misclassified.
@@ -114,8 +111,7 @@ def _rank_normalized_split_rhat_1d(chains_2d: np.ndarray) -> tuple[float, RhatSt
     if st_bulk != "ok":
         return r_bulk, st_bulk
 
-    med = float(np.median(sub))
-    folded = np.abs(sub - med)
+    folded = _split_chains(np.abs(chains_2d - float(np.median(chains_2d))))
     if bool(np.all(folded == folded.flat[0])):
         return float(r_bulk), "ok"
     if bool(np.all(folded == folded[:, :1])):
@@ -321,18 +317,22 @@ def _fft_autocorr_1d(x: np.ndarray) -> np.ndarray:
     return acov / var
 
 
-def _split_ess_1d(chains_2d: np.ndarray) -> float:
-    """Split-chain ESS of a (C, N) array: the estimator of Stan, `posterior` and ArviZ.
+def _split_chains(chains_2d: np.ndarray) -> np.ndarray:
+    """Halve every chain of a (C, N) array; an odd N drops the middle draw."""
+    n = chains_2d.shape[1]
+    half = n // 2
+    return np.concatenate([chains_2d[:, :half], chains_2d[:, n - half :]], axis=0)
+
+
+def _ess(split: np.ndarray) -> float:
+    """ESS of already split chains: the estimator of Stan's `posterior` R package.
 
     Like theirs, it can exceed the number of draws. Antithetic NUTS chains often do, and capping
     them at C*N would understate exactly the samplers that mix best.
     """
-    _, n = chains_2d.shape
-    if n < 4:
-        return 0.0
-    half = n // 2
-    split = np.concatenate([chains_2d[:, :half], chains_2d[:, n - half :]], axis=0)
     m, k = split.shape
+    if k < 3:
+        return 0.0
     biased_vars = np.var(split, axis=1)
     acov = np.mean([_fft_autocorr_1d(x) * v for x, v in zip(split, biased_vars)], axis=0)
     w = float(acov[0]) * k / (k - 1.0)
@@ -356,7 +356,7 @@ def _split_ess_1d(chains_2d: np.ndarray) -> float:
 
 
 def compute_bulk_tail_ess(chains: np.ndarray) -> BulkTailESSResult:
-    """Compute Vehtari et al. (2021) rank-normalized split bulk-ESS and tail-ESS.
+    """Rank-normalized split bulk-ESS and tail-ESS (Vehtari et al. 2021), as in `posterior` 1.8.1.
 
     Accepts `(n_chains, n_draws, dim)` or `(n_draws, dim)` (treated as 1 chain).
     Constant/stuck chains cleanly return 0.0 ESS rather than NaN or inflated values.
@@ -380,19 +380,18 @@ def compute_bulk_tail_ess(chains: np.ndarray) -> BulkTailESSResult:
             ess_bulk[j] = 0.0
             ess_tail[j] = 0.0
             continue
-        # Rank-normal transform with average ranks for ties (matches split R-hat; keeps stuck chains constant)
-        flat = x.ravel()
-        ranks = rankdata(flat, method="average")
-        z_bulk = norm.ppf((ranks - 0.375) / (flat.size + 0.25)).reshape(c, n)
-        ess_bulk[j] = _split_ess_1d(z_bulk)
+        # As in `posterior`: split, then rank-normalize with average ranks for ties.
+        split = _split_chains(x)
+        ranks = rankdata(split, method="average").reshape(split.shape)
+        ess_bulk[j] = _ess(norm.ppf((ranks - 0.375) / (split.size + 0.25)))
 
-        # Tail ESS = min(ESS(I[x <= q05]), ESS(I[x <= q95]))
-        q05, q95 = np.quantile(flat, [0.05, 0.95])
-        ind05 = (x <= q05).astype(np.float64)
-        ind95 = (x <= q95).astype(np.float64)
-        e05 = _split_ess_1d(ind05)
-        e95 = _split_ess_1d(ind95)
-        ess_tail[j] = min(e05, e95)
+        # The upper tail is `x >= q95`, not `x <= q95`, so that ties at a quantile count the same
+        # way in both tails (posterior#471; ArviZ still uses `<=`).
+        q05, q95 = np.quantile(x, [0.05, 0.95])
+        ess_tail[j] = min(
+            _ess(_split_chains((x <= q05).astype(np.float64))),
+            _ess(_split_chains((x >= q95).astype(np.float64))),
+        )
 
     return BulkTailESSResult(
         ess_bulk=ess_bulk,
