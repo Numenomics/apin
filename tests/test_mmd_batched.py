@@ -6,11 +6,21 @@ import numpy as np
 import pytest
 
 from apin_eval.mmd import (
+    _accumulate_gaussian_kernel,
     _build_ref_replicates,
     _kernel_quadratic_form,
     _kernel_quadratic_forms_batched,
     calibrate_mmd,
 )
+
+
+def test_geometric_kernel_fast_path_matches_three_exp_reference() -> None:
+    rng = np.random.default_rng(2026)
+    d2 = rng.exponential(2.5, size=(64, 64))
+    inv_2s2 = np.array([1.0 / (2.0 * (m * 1.37) ** 2) for m in (0.5, 1.0, 2.0)], dtype=np.float64)
+    got = _accumulate_gaussian_kernel(d2, inv_2s2, 1.0 / len(inv_2s2))
+    ref = (np.exp(-inv_2s2[0] * d2) + np.exp(-inv_2s2[1] * d2) + np.exp(-inv_2s2[2] * d2)) / 3.0
+    assert float(np.max(np.abs(got - ref))) < 1e-14
 
 
 def _reference_batched(

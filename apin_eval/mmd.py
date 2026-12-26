@@ -12,7 +12,9 @@ Implements V3_SPEC Section 3.3:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from dataclasses import dataclass
 from typing import Callable, Literal, Sequence
 
@@ -113,6 +115,32 @@ def median_bandwidths(
     return tuple(float(m * med) for m in multipliers)
 
 
+def _accumulate_gaussian_kernel(d2: np.ndarray, inv_2s2: np.ndarray, inv_l: float) -> np.ndarray:
+    """Evaluate (1/L) * sum_k exp(-inv_2s2[k] * d2).
+
+    Fast path for the standard geometric (0.5, 1.0, 2.0) bandwidth multipliers where
+    inv_2s2 = [16*c, 4*c, c]: computes a single exp(-c * d2) and derives the other two
+    scales via 4 squarings (v^4, v^16), matching 3 separate exp calls to <1e-15.
+    """
+    if len(inv_2s2) == 3:
+        c0, c1, c2 = float(inv_2s2[0]), float(inv_2s2[1]), float(inv_2s2[2])
+        if c2 > 0.0 and abs(c1 - 4.0 * c2) <= 1e-12 * c1 and abs(c0 - 16.0 * c2) <= 1e-12 * c0:
+            v = np.exp(-c2 * d2)
+            v2 = v * v
+            v4 = v2 * v2
+            v8 = v4 * v4
+            v16 = v8 * v8
+            out = v + v4
+            out += v16
+            out *= inv_l
+            return out
+    k_blk = np.zeros_like(d2)
+    for c in inv_2s2:
+        k_blk += np.exp(-c * d2)
+    k_blk *= inv_l
+    return k_blk
+
+
 def _kernel_quadratic_form(
     a: np.ndarray,
     wa: np.ndarray,
@@ -141,10 +169,7 @@ def _kernel_quadratic_form(
             bj = b[j0:j1]
             wbj = wb[j0:j1]
             d2 = np.maximum(0.0, na + norm_b[None, j0:j1] - 2.0 * (ai @ bj.T))
-            k_blk = np.zeros_like(d2)
-            for c in inv_2s2:
-                k_blk += np.exp(-c * d2)
-            k_blk *= inv_l
+            k_blk = _accumulate_gaussian_kernel(d2, inv_2s2, inv_l)
             blk_val = float(wai @ (k_blk @ wbj))
             if symmetric and j0 > i0:
                 total += 2.0 * blk_val
@@ -176,10 +201,7 @@ def _kernel_row_weighted_sum(
             j1 = min(n_b, j0 + block_size)
             bj = b[j0:j1]
             d2 = np.maximum(0.0, na + norm_b[None, j0:j1] - 2.0 * (ai @ bj.T))
-            k_blk = np.zeros_like(d2)
-            for c in inv_2s2:
-                k_blk += np.exp(-c * d2)
-            k_blk *= inv_l
+            k_blk = _accumulate_gaussian_kernel(d2, inv_2s2, inv_l)
             out[j0:j1] += wai @ k_blk
     return out
 
@@ -309,10 +331,7 @@ def _kernel_quadratic_forms_batched(
             zj = z[j0:j1]
             wj = w[:, j0:j1]  # (M, bj)
             d2 = np.maximum(0.0, ni + norm_z[None, j0:j1] - 2.0 * (zi @ zj.T))
-            k_blk = np.zeros_like(d2)
-            for c in inv_2s2:
-                k_blk += np.exp(-c * d2)
-            k_blk *= inv_l
+            k_blk = _accumulate_gaussian_kernel(d2, inv_2s2, inv_l)
             kw = k_blk @ wj.T  # (bi, M) BLAS-3 DGEMM
             blk_vals = np.sum(wi.T * kw, axis=0)  # (M,)
             if j0 > i0:
@@ -379,21 +398,47 @@ def calibrate_mmd(
     rep_self = all_self[1:]
 
     rng = np.random.default_rng(seed)
-    clean_mmds = np.empty(n_calib_runs, dtype=np.float64)
-    defect_mmds = np.empty(n_calib_runs, dtype=np.float64)
     w_eval = normalize_weights(eval_n_draws, None)
-    clean_z_probe: list[np.ndarray] = []
 
-    for i in range(n_calib_runs):
+    # Sample all calibration draws sequentially first to preserve exact RNG stream order.
+    clean_z_list: list[np.ndarray] = []
+    defect_z_list: list[np.ndarray] = []
+    for _ in range(n_calib_runs):
         c_draws = np.asarray(clean_sampler(rng, eval_n_draws), dtype=np.float64)
-        zc = transform.transform(c_draws)
-        if i < 6:
-            clean_z_probe.append(zc)
-        clean_mmds[i] = weighted_mmd(zc, w_eval, z_ref_eval, w_ref_eval, bandwidths, ref_self_term=ref_self_term)
+        clean_z_list.append(transform.transform(c_draws))
         d_draws = np.asarray(defect_sampler(rng, eval_n_draws), dtype=np.float64)
-        defect_mmds[i] = weighted_mmd(
-            transform.transform(d_draws), w_eval, z_ref_eval, w_ref_eval, bandwidths, ref_self_term=ref_self_term
-        )
+        defect_z_list.append(transform.transform(d_draws))
+
+    def _eval_clean(idx_zc: tuple[int, np.ndarray]) -> tuple[float, float | None]:
+        idx, zc = idx_zc
+        if idx < 6:
+            # Reuse k_cc and v_r for both the point MMD and the replicate MCSE probe.
+            k_cc = _kernel_quadratic_form(zc, w_eval, zc, w_eval, inv_2s2)
+            v_r = _kernel_row_weighted_sum(zc, w_eval, z_ref_eval, inv_2s2)
+            mmd2 = k_cc + ref_self_term - 2.0 * float(v_r @ w_ref_eval)
+            if not math.isfinite(mmd2):
+                raise ValueError("non-finite MMD quadratic form")
+            m2 = np.maximum(0.0, k_cc + rep_self - 2.0 * (rep_w @ v_r))
+            return math.sqrt(max(0.0, mmd2)), float(np.std(np.sqrt(m2), ddof=1))
+        return weighted_mmd(zc, w_eval, z_ref_eval, w_ref_eval, bandwidths, ref_self_term=ref_self_term), None
+
+    def _eval_defect(zd: np.ndarray) -> float:
+        return weighted_mmd(zd, w_eval, z_ref_eval, w_ref_eval, bandwidths, ref_self_term=ref_self_term)
+
+    n_workers = min(max(1, os.cpu_count() or 1), 8, max(1, n_calib_runs))
+    if n_workers > 1 and n_calib_runs >= 4:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            clean_futs = [pool.submit(_eval_clean, (i, zc)) for i, zc in enumerate(clean_z_list)]
+            defect_futs = [pool.submit(_eval_defect, zd) for zd in defect_z_list]
+            clean_out = [f.result() for f in clean_futs]
+            defect_out = [f.result() for f in defect_futs]
+    else:
+        clean_out = [_eval_clean((i, zc)) for i, zc in enumerate(clean_z_list)]
+        defect_out = [_eval_defect(zd) for zd in defect_z_list]
+
+    clean_mmds = np.array([m for m, _ in clean_out], dtype=np.float64)
+    defect_mmds = np.array(defect_out, dtype=np.float64)
+    probe_sds = [sd for _, sd in clean_out if sd is not None]
 
     clean_q = float(np.quantile(clean_mmds, 1.0 - alpha))
     defect_q05 = float(np.quantile(defect_mmds, 0.05))
@@ -402,14 +447,6 @@ def calibrate_mmd(
     threshold = 0.5 * (clean_q + defect_q05) if defect_q05 > clean_q else clean_q
     power = float(np.mean(defect_mmds > threshold))
     status: MMDStatus = "diagnostic_only" if (force_diagnostic_only or power < min_power) else "active"
-
-    # Estimate reference-side MMD MCSE from the shared replicates on clean probes
-    probe_sds = []
-    for zc in clean_z_probe:
-        k_cc = _kernel_quadratic_form(zc, w_eval, zc, w_eval, inv_2s2)
-        v_r = _kernel_row_weighted_sum(zc, w_eval, z_ref_eval, inv_2s2)
-        m2 = np.maximum(0.0, k_cc + rep_self - 2.0 * (rep_w @ v_r))
-        probe_sds.append(float(np.std(np.sqrt(m2), ddof=1)))
     mmd_mcse = float(np.sqrt(np.mean(np.square(probe_sds)))) if probe_sds else 0.0
 
     return MMDCalibration(

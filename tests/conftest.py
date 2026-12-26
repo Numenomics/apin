@@ -1,6 +1,12 @@
 """Suite-wide fixtures."""
 
+import os
+
 import pytest
+
+# Prevent BLAS/OpenMP thread oversubscription when tests or concurrent workers run in parallel.
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
 
 
 @pytest.fixture(autouse=True)
