@@ -16,10 +16,7 @@ dependencies = [
 apin = "harness.cli:main"
 
 [dependency-groups]
-dev = [
-    "pytest==9.2.0",
-    "pytest-xdist>=3.9.0",
-]
+dev = ["pytest==9.2.0"]
 
 [build-system]
 requires = ["hatchling==1.33.0"]

@@ -21,12 +21,12 @@ concurrency:
 
 jobs:
   test:
-    name: Python tests (Shard ${{ matrix.shard }}/2)
+    name: Python tests (Shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
@@ -43,10 +43,10 @@ jobs:
           key: bridgestan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('uv.lock') }}
       - name: Allow unprivileged user namespaces for worker confinement
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Run fast unit tests (shard ${{ matrix.shard }}/2)
+      - name: Run fast unit tests (shard ${{ matrix.shard }}/4)
         run: |
-          mapfile -t test_files < <(python3 scripts/pytest_shard.py "${{ matrix.shard }}/2")
-          uv run pytest -m "not slow" -n auto --dist loadscope "${test_files[@]}"
+          mapfile -t test_files < <(python3 scripts/pytest_shard.py "${{ matrix.shard }}/4")
+          uv run pytest -m "not slow" "${test_files[@]}"
 
   checks:
     name: Rust, Flywheel, Eval & Integrity
