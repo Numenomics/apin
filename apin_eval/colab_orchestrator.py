@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -164,10 +165,39 @@ def stop_session_cmd(session: str, *, config: Path | str | None = None, binary: 
     return ColabSession(session, Path(config) if config else None, Path(binary)).stop_cmd()
 
 
-def run_cmd(cmd: Sequence[str], *, timeout: float | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+_COLAB_BLOCK_RE = re.compile(
+    r"(Outcome\.DENYLISTED|\bDENYLISTED\b|\"outcome\"\s*:\s*5|\boutcome:\s*5\b|\bHTTP\s*(?:503|412)\b|\bstatus(?:_code)?[=:\s]+(?:503|412)\b)",
+    re.IGNORECASE,
+)
+
+
+class ColabAssignmentBlockedError(RuntimeError):
+    """Raised when Colab rejects VM assignment (503/412/DENYLISTED); callers must not tight-loop retry."""
+
+
+def run_cmd(
+    cmd: Sequence[str],
+    *,
+    timeout: float | None = None,
+    check: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     if "--all" in cmd:
         raise ValueError("refusing to run a Colab command with --all")
-    return subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout, check=check)
+    run_env = dict(os.environ if env is None else env)
+    # Prevent colab-cli internal retry storms on HTTP 503/412, which trigger
+    # account-level Outcome.DENYLISTED (outcome: 5) bans.
+    run_env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+    proc = subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout, check=False, env=run_env)
+    if proc.returncode != 0:
+        combined = f"{proc.stderr}\n{proc.stdout}"
+        if "new" in cmd and _COLAB_BLOCK_RE.search(combined):
+            raise ColabAssignmentBlockedError(
+                f"Colab VM assignment blocked ({cmd!r}); stop and do not retry in a loop: {combined.strip()[-400:]}"
+            )
+        if check:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr)
+    return proc
 
 
 # ---------------------------------------------------------------------------
@@ -382,24 +412,37 @@ def cpu_pairs(sys_cpu: Path | str = "/sys/devices/system/cpu", allowed: Sequence
 
 
 def calibration_probe(reps: int = 9, inner: int = 160) -> float:
-    """Minimum seconds over `reps` of a fixed single-threaded workload (~60 ms), after one warm-up.
+    """Minimum seconds over `reps` of a fixed single-threaded workload (~60 ms), after warm-up.
 
-    The minimum (not the median) is the least interference-sensitive estimate of machine speed.
+    Pins BLAS/OpenMP threadpools to 1 thread (via `threadpoolctl` when available) and runs two
+    warm-up iterations so cold-start OpenBLAS multi-threading or frequency ramp does not trigger
+    spurious >5% drift quarantines on shard_000.
     """
-    rng = np.random.default_rng(1234)
-    a = rng.standard_normal((160, 160))
-    spd = a @ a.T + 160 * np.eye(160)
-    x = rng.standard_normal(1_000_000)
+    from contextlib import nullcontext
 
-    def _once() -> float:
-        t0 = time.perf_counter()
-        for _ in range(int(inner)):
-            np.linalg.cholesky(spd)
-        float(np.sum(np.log1p(np.exp(-np.abs(x)))))
-        return time.perf_counter() - t0
+    try:
+        from threadpoolctl import threadpool_limits
 
-    _once()
-    return float(min(_once() for _ in range(int(reps))))
+        ctx = threadpool_limits(limits=1)
+    except Exception:
+        ctx = nullcontext()
+
+    with ctx:
+        rng = np.random.default_rng(1234)
+        a = rng.standard_normal((160, 160))
+        spd = a @ a.T + 160 * np.eye(160)
+        x = rng.standard_normal(1_000_000)
+
+        def _once() -> float:
+            t0 = time.perf_counter()
+            for _ in range(int(inner)):
+                np.linalg.cholesky(spd)
+            float(np.sum(np.log1p(np.exp(-np.abs(x)))))
+            return time.perf_counter() - t0
+
+        _once()
+        _once()
+        return float(min(_once() for _ in range(int(reps))))
 
 
 def calibration_drift(before: float, after: float) -> float:
@@ -1031,6 +1074,9 @@ def _run_isolated_inproc_peer(
     py_path = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{py_path}" if py_path else str(repo_root)
     env["RAYON_NUM_THREADS"] = str(max(1, int(cb.threads)))
+    if int(cb.threads) <= 1:
+        for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env[k] = "1"
     timeout_s = float(cb.peer_timeout_seconds)
     use_timeout = timeout_s > 0.0 and math.isfinite(timeout_s)
 
@@ -1509,7 +1555,8 @@ def run_worker(
     pair = cpus[0] if cpus else (0, None)
     salt = bench_salt(shard_doc["plan_id"])
     refs = RefereeCache(shard_doc)
-    before = probe()
+    with pinned_to([pair[0]]):
+        before = probe()
     rows: list[dict[str, Any]] = []
     receipts: dict[int | str, Any] = {}
     for c in (Cell(**d) for d in shard_doc["cells"]):
@@ -1532,7 +1579,8 @@ def run_worker(
         row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over)
         row.pop("_verdict", None)
         rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
-    after = probe()
+    with pinned_to([pair[0]]):
+        after = probe()
     drift = calibration_drift(before, after)
     numenomics_git_sha, worker_sha256 = _extract_worker_provenance(
         shard_doc.get("methods") or (),
@@ -2156,6 +2204,7 @@ __all__ = [
     "RUN_JSON_MAX_BYTES",
     "Cell",
     "CellBudget",
+    "ColabAssignmentBlockedError",
     "ColabSession",
     "RefereeCache",
     "assert_no_runtime_failures",
