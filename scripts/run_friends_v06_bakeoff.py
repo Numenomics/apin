@@ -282,6 +282,7 @@ def main() -> None:
     p.add_argument("--n-seeds", type=int, default=4)
     p.add_argument("--n-draws", type=int, default=4000)
     p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--n-shards", type=int, default=None, help="Override shard count (default: number of cases)")
     p.add_argument("--parallel-shards", type=int, default=1, help="Number of concurrent shards (default 1 = uncontended sequential)")
     p.add_argument("--include-quarantined", action="store_true", help="Include drift-quarantined shards in aggregates (default False)")
     p.add_argument("--allow-dirty", action="store_true", help="Allow running with a dirty numenomics git working tree")
@@ -320,7 +321,9 @@ def main() -> None:
                     methods.insert(0, hs)
     else:
         methods = default_methods
-    if args.arm in ("v06", "cascade_v06", "v0.6"):
+    if args.arm in ("v08", "cascade_v08", "v0.8"):
+        cascade_label = "cascade_v08"
+    elif args.arm in ("v06", "cascade_v06", "v0.6"):
         cascade_label = "cascade_v06"
     elif args.arm in ("v05", "cascade_v05", "v0.5"):
         cascade_label = "cascade_v053"
@@ -332,7 +335,7 @@ def main() -> None:
 
     cases = tuple(args.cases) if args.cases else ()
     n_cases = len(co.resolve_split_cases(cases, None if cases else args.split)[0])
-    n_shards = n_cases
+    n_shards = max(1, int(args.n_shards)) if args.n_shards is not None else n_cases
 
     plan = co.make_plan(
         cases,

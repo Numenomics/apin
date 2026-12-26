@@ -1,8 +1,10 @@
 """NumPyro NUTS peer on a Frontier Stan bundle, behind the mandatory JAX parity gate.
 
 The JAX density (`_jax_lane.jax_bundle_logp`) must match the BridgeStan model of the same bundle
-on 32 points (`1e-9` lp, `1e-7` grad) before NumPyro runs. Timing separates density JIT, adaptation and sampling.
-Sampler-internal compilation is included in the phase where it occurs.
+on 32 points (`1e-9` lp, `1e-7` grad) before NumPyro runs. Timing separates XLA compilation (`jit_s`)
+from adaptation (`warmup_s`) and sampling (`sampling_s`), matching CmdStan/BridgeStan warm-execution
+boundaries. On multi-core CPU (`cpu_cores_pinned > 1`), multi-chain sampling uses `jax.pmap` across
+host CPU devices rather than lockstep single-device `vmap`.
 """
 
 from __future__ import annotations
@@ -46,6 +48,14 @@ class JaxPeerRun:
     sampling_evals: int | None = None
 
 
+def _block_tree(jax: Any, tree: Any) -> Any:
+    jax.tree_util.tree_map(
+        lambda x: x.block_until_ready() if hasattr(x, "block_until_ready") else x,
+        tree,
+    )
+    return tree
+
+
 def run_numpyro_nuts(
     *,
     case_id: str,
@@ -81,9 +91,43 @@ def run_numpyro_nuts(
     jit_s = compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     warm_evals = 0
+    phase_compile_s: list[float] = []
+    phase_exec_s: list[float] = []
     try:
         n_chains = int(num_chains)
-        chain_method = "vectorized" if n_chains > 1 else "sequential"
+        use_pmap = n_chains > 1 and int(cpu_cores_pinned) > 1 and len(jax.devices()) >= n_chains
+
+        def _make_aot_chain_method(base_xform: Any) -> Any:
+            def _wrap(fn: Any) -> Any:
+                def _call(map_args: Any) -> Any:
+                    xformed = base_xform(fn)
+                    if hasattr(xformed, "lower"):
+                        tc0 = time.perf_counter()
+                        compiled = xformed.lower(map_args).compile()
+                        phase_compile_s.append(time.perf_counter() - tc0)
+                        te0 = time.perf_counter()
+                        out = _block_tree(jax, compiled(map_args))
+                        phase_exec_s.append(time.perf_counter() - te0)
+                        return out
+                    te0 = time.perf_counter()
+                    out = _block_tree(jax, xformed(map_args))
+                    phase_exec_s.append(time.perf_counter() - te0)
+                    return out
+
+                return _call
+
+            return _wrap
+
+        if n_chains > 1:
+            if use_pmap:
+                chain_method: Any = _make_aot_chain_method(jax.pmap)
+            else:
+                # Single-core multi-chain: sequential lax.map avoids lockstep tree-depth padding
+                # across chains while allowing AOT XLA compilation of the chain loop.
+                chain_method = _make_aot_chain_method(lambda fn: jax.jit(lambda xs: jax.lax.map(fn, xs)))
+        else:
+            chain_method = "sequential"
+
         kernel = infer.NUTS(potential_fn=lambda z: -logp(z))
         mcmc = infer.MCMC(
             kernel,
@@ -99,13 +143,21 @@ def run_numpyro_nuts(
         mcmc.warmup(k_warm, init_params=init, collect_warmup=True, extra_fields=("num_steps",))
         warm_fields = mcmc.get_extra_fields() or {}
         warm_evals = int(np.sum(np.asarray(warm_fields.get("num_steps", 0))))
-        t_sample = time.perf_counter()  # host conversion of num_steps synchronized warmup
+        t_sample = time.perf_counter()
         mcmc.run(k_samp, extra_fields=("num_steps", "diverging"))
         samp_fields = mcmc.get_extra_fields() or {}
         samp_evals = int(np.sum(np.asarray(samp_fields.get("num_steps", 0))))
         divergences = int(np.sum(np.asarray(samp_fields.get("diverging", 0)) > 0))
         x = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64).reshape(n_chains, -1, dim)
-        timing = LaneTiming(jit_s, time.perf_counter() - t_sample, t_sample - t0)
+        if len(phase_exec_s) >= 2:
+            total_jit_s = jit_s + sum(phase_compile_s)
+            warm_s = phase_exec_s[0]
+            samp_s = phase_exec_s[1]
+        else:
+            total_jit_s = jit_s + sum(phase_compile_s)
+            warm_s = max(0.0, (t_sample - t0) - (phase_compile_s[0] if phase_compile_s else 0.0))
+            samp_s = max(0.0, (time.perf_counter() - t_sample) - (phase_compile_s[1] if len(phase_compile_s) > 1 else 0.0))
+        timing = LaneTiming(total_jit_s, samp_s, warm_s)
         sub = RunSubmission(
             case_id,
             method_id,
@@ -120,7 +172,7 @@ def run_numpyro_nuts(
                           warmup_seconds=timing.warmup_s, sampling_seconds=timing.sampling_s,
                           warmup_evals=warm_evals + n_chains, sampling_evals=samp_evals)
     except Exception as exc:
-        timing = LaneTiming(jit_s, time.perf_counter() - t0)
+        timing = LaneTiming(jit_s + sum(phase_compile_s), time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"
         counts = {"log_density_gradient": warm_evals + n_chains} if warm_evals > 0 else {}
         sub = RunSubmission(
