@@ -481,11 +481,13 @@ def test_peer_baseline_adapters_protocol_metadata(tmp_path: Path) -> None:
 
     # Mock stanli warm + cpu-N
     class _MockFit:
-        divergences = [0, 0]
+        names = ["x[1]", "x[2]"]
         max_treedepth_hits = [0, 0]
+        warmup_seconds = sampling_seconds = np.zeros(2)
+        sampler_stats = np.zeros((2, 1000, 7))
 
-        def stan_variables(self) -> dict[str, np.ndarray]:
-            return {"x": np.zeros((20, 2), dtype=np.float64)}
+        def draws(self) -> np.ndarray:
+            return np.zeros((2, 1000, 2))
 
     class _MockModel:
         def sample(self, **_kw: object) -> _MockFit:

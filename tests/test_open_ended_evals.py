@@ -373,6 +373,20 @@ def test_gpu_t4_independent_mmd_calibration_and_worker_forwarding() -> None:
     assert sub.chains is not None and sub.chains.shape == (2, 10, 4)
 
 
+@pytest.mark.parametrize(
+    ("rho", "bulk", "tail"),
+    [(0.0, 3926.1169, 4027.6939), (0.9, 185.2274, 330.0532), (-0.5, 12846.5690, 3383.5928), (0.99, 12.2430, 40.8956)],
+)
+def test_ess_matches_arviz_even_above_the_number_of_draws(rho: float, bulk: float, tail: float) -> None:
+    """Reference values: `arviz_stats.ess(x, method="bulk")` and `method="tail", prob=(0.05, 0.95)`."""
+    x = np.random.default_rng(0).normal(size=(4, 1000))
+    for t in range(1, 1000):
+        x[:, t] += rho * x[:, t - 1]
+    got = compute_bulk_tail_ess(x[..., None])
+    assert got.min_ess_bulk == pytest.approx(bulk, rel=1e-5)
+    assert got.min_ess_tail == pytest.approx(tail, rel=1e-5)
+
+
 def test_live_diagnostics_wired_into_scorer_and_sample_size_k_star() -> None:
     # Paper 14 sample-size-dependent frontier k*(S) is strictly monotone in S
     k_small = hurwitz_k_star_threshold(108)

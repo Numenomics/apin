@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,10 @@ def _import_stanli() -> Any:
         ) from exc
 
 
+# Column positions in `Fit.sampler_stats`, which follows CmdStan's sampler columns.
+_LP, _N_LEAPFROG, _DIVERGENT = 0, 4, 5
+
+
 @dataclass(frozen=True)
 class StanliRunMetrics:
     """Timing and diagnostic breakdown for one `stanli` NUTS run."""
@@ -60,82 +65,34 @@ class StanliRunMetrics:
     max_treedepth_hits: int
     stanli_version: str
     protocol: BaselineProtocolMetadata | None = None
-
-
-def _lookup_stan_param(stan_vars: Mapping[str, np.ndarray], param_name: str) -> np.ndarray:
-    """Extract a 1D draw vector for a Stan dot-notation name (e.g. `mu`, `theta.1`, `M.2.3`)."""
-    if param_name in stan_vars:
-        arr = np.asarray(stan_vars[param_name], dtype=np.float64)
-        return arr.reshape(-1)
-
-    parts = param_name.split(".")
-    base = parts[0]
-    if base not in stan_vars:
-        raise KeyError(f"parameter {param_name!r} (base {base!r}) not found in stanli fit variables {sorted(stan_vars)}")
-
-    arr = np.asarray(stan_vars[base], dtype=np.float64)
-    if len(parts) == 1:
-        return arr.reshape(-1)
-
-    # Stan uses 1-based indices in BridgeStan/CmdStan dot notation.
-    idxs = tuple(int(p) - 1 for p in parts[1:])
-    if len(idxs) != arr.ndim - 1:
-        # Fallback: flatten trailing dimensions in column-major (Stan) order if needed.
-        flat_trailing = arr.reshape(arr.shape[0], -1, order="F")
-        if len(idxs) == 1:
-            return flat_trailing[:, idxs[0]]
-        raise ValueError(f"index rank mismatch for {param_name!r} against shape {arr.shape}")
-    return arr[(slice(None),) + idxs].reshape(-1)
+    total_evals: int = 0
+    warmup_seconds: float | None = None
+    sampling_seconds: float | None = None
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
 
 
 def extract_aligned_draws(
     fit: Any,
     param_names: Sequence[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, tuple[str, ...]]:
-    """Extract `(draws, lp, names)` from a `stanli.Fit` aligned to `param_names`."""
-    stan_vars = fit.stan_variables()
+    *,
+    saved_warmup: int = 0,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
+    """`(draws, lp, names)` of the post-warmup draws, chain after chain, in CmdStan CSV column order.
 
+    `param_names` selects columns by CmdStan name (`mu`, `theta.1`, `M.2.3`).
+    """
+    names = tuple(re.sub(r"[\[,]", ".", name).rstrip("]") for name in fit.names)
+    draws = np.asarray(fit.draws(), dtype=np.float64)[:, saved_warmup:, :]
+    draws = draws.reshape(-1, draws.shape[-1])
     if param_names is not None:
+        column = {name: i for i, name in enumerate(names)}
+        missing = [name for name in param_names if name not in column]
+        if missing:
+            raise KeyError(f"parameters {missing} not found in stanli fit columns {names}")
         names = tuple(param_names)
-        cols = [_lookup_stan_param(stan_vars, name) for name in names]
-        draws = np.column_stack(cols).astype(np.float64)
-    else:
-        out_names: list[str] = []
-        cols = []
-        for var_name, raw_arr in stan_vars.items():
-            arr = np.asarray(raw_arr, dtype=np.float64)
-            if arr.ndim == 1:
-                out_names.append(var_name)
-                cols.append(arr)
-            else:
-                n_draws = arr.shape[0]
-                trailing = arr.shape[1:]
-                # Enumerate in Stan 1-based dot notation.
-                for idx in np.ndindex(trailing):
-                    suffix = ".".join(str(i + 1) for i in idx)
-                    out_names.append(f"{var_name}.{suffix}")
-                    cols.append(arr[(slice(None),) + idx].reshape(n_draws))
-        names = tuple(out_names)
-        draws = np.column_stack(cols).astype(np.float64) if cols else np.empty((0, 0), dtype=np.float64)
-
-    lp: np.ndarray | None = None
-    sampler_stats = getattr(fit, "sampler_stats", None)
-    if sampler_stats is not None:
-        arr = np.asarray(sampler_stats, dtype=np.float64)
-        if arr.ndim == 3 and arr.shape[2] >= 1:
-            cand_lp = arr[:, :, 0].reshape(-1)
-            if cand_lp.shape[0] == draws.shape[0]:
-                lp = cand_lp
-    if lp is None:
-        try:
-            lp_raw = fit.draws("lp__")
-            if lp_raw is not None:
-                cand_lp = np.asarray(lp_raw, dtype=np.float64).reshape(-1)
-                if cand_lp.shape[0] == draws.shape[0]:
-                    lp = cand_lp
-        except Exception:
-            lp = None
-
+        draws = draws[:, [column[name] for name in names]]
+    lp = np.asarray(fit.sampler_stats, dtype=np.float64)[:, saved_warmup:, _LP].reshape(-1)
     return draws, lp, names
 
 
@@ -200,7 +157,7 @@ def _run_stanli_cold_subprocess(
             "compile_s = time.perf_counter() - t_c0\n"
             "t_s0 = time.perf_counter()\n"
             "fit = model.sample(chains=cfg['chains'], warmup=cfg['warmup'], samples=cfg['samples'], "
-            "seed=cfg['seed'], delta=cfg['delta'], max_depth=cfg['max_depth'], show_messages=False)\n"
+            "seed=cfg['seed'], delta=cfg['delta'], max_depth=cfg['max_depth'], refresh=0, show_messages=False)\n"
             "sample_s = time.perf_counter() - t_s0\n"
             "draws, lp, _ = extract_aligned_draws(fit, param_names=cfg['param_names'])\n"
             "raw_div = getattr(fit, 'divergences', 0)\n"
@@ -433,13 +390,19 @@ def run_stanli_baseline(
             seed=int(seed),
             delta=float(delta),
             max_depth=int(max_depth),
+            save_warmup=True,  # the only source of warmup gradient counts; no measurable cost
+            parallel_chains=max(1, int(cpu_cores_pinned)),
+            refresh=0,
             show_messages=False,
         )
         sample_s = time.perf_counter() - t_s0
 
-        draws, lp, _ = extract_aligned_draws(fit, param_names=param_names)
-        raw_div = getattr(fit, "divergences", 0)
-        divergences = int(np.sum(raw_div)) if raw_div is not None else 0
+        draws, lp, _ = extract_aligned_draws(fit, param_names=param_names, saved_warmup=int(warmup))
+        stats = np.asarray(fit.sampler_stats, dtype=np.float64)
+        warmup_evals = int(stats[:, : int(warmup), _N_LEAPFROG].sum())
+        sampling_evals = int(stats[:, int(warmup) :, _N_LEAPFROG].sum())
+        divergences = int(stats[:, int(warmup) :, _DIVERGENT].sum())
+        phase = np.sum if cpu_cores_pinned == 1 else np.max  # sequential chains add up
         raw_td = getattr(fit, "max_treedepth_hits", 0)
         max_td = int(np.sum(raw_td)) if raw_td is not None else 0
         # Stop scored wall timer only after aligned submission arrays sit in host memory.
@@ -468,6 +431,11 @@ def run_stanli_baseline(
             max_treedepth_hits=max_td,
             stanli_version=stanli_ver,
             protocol=protocol,
+            total_evals=warmup_evals + sampling_evals,
+            warmup_seconds=float(phase(fit.warmup_seconds)),
+            sampling_seconds=float(phase(fit.sampling_seconds)),
+            warmup_evals=warmup_evals,
+            sampling_evals=sampling_evals,
         )
         return sub, metrics
     except Exception as exc:

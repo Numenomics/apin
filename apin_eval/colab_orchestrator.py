@@ -48,6 +48,7 @@ from typing import Any
 import numpy as np
 
 from .posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, StanBundle, get_posteriordb_target
+from .stan_toolchain import MAKE_LOCAL
 
 PLAN_SCHEMA = "apin.run_plan.v1"
 SHARD_RESULT_SCHEMA = "apin.shard_result.v1"
@@ -65,6 +66,7 @@ PEER_METHODS: tuple[str, ...] = (
     "numpyro",
     "blackjax_nuts",
     "blackjax_smc",
+    "stanli",
 )
 # Only these adapters pass peer_max_evals to the BridgeStan meter.
 _CAPPED_PEERS = frozenset({"nutpie", "walnutpie"})
@@ -749,111 +751,73 @@ def _shared_stan_cache_dir() -> Path | None:
     return d
 
 
-def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
-    """BridgeStan real model `.so` (STAN_THREADS=true), compiled once per Stan program; `(path, seconds)`."""
-    src_bytes = Path(stan_file).read_bytes()
-    shared = _shared_stan_cache_dir()
-    if shared is not None:
-        import fcntl
+def _stan_build_dir(stan_file: Path) -> Path:
+    """Shared build cache, or the bundle's own directory when the cache is off."""
+    return _shared_stan_cache_dir() or Path(stan_file).resolve().parent
 
-        digest = hashlib.sha256(src_bytes).hexdigest()[:20]
-        key = ("bridgestan-sha", digest)
-        if key in _COMPILE_CACHE and _COMPILE_CACHE[key][0].is_file():
-            return _COMPILE_CACHE[key]
-        lock_file = shared / f"bs_{digest}.lock"
-        meta_file = shared / f"bs_{digest}.meta.json"
-        cached_stan = shared / f"bs_{digest}.stan"
-        with lock_file.open("w", encoding="utf-8") as lk:
-            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-            if meta_file.is_file():
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                so_p = Path(meta["path"])
-                if so_p.is_file():
-                    _COMPILE_CACHE[key] = (so_p, float(meta["compile_s"]))
-                    return _COMPILE_CACHE[key]
-            from .baselines._meter import compile_real_model
 
-            make_lock = shared / "bs_make.lock"
-            with make_lock.open("w", encoding="utf-8") as mlk:
-                fcntl.flock(mlk.fileno(), fcntl.LOCK_EX)
-                cached_stan.write_bytes(src_bytes)
-                t0 = time.perf_counter()
-                so = compile_real_model(cached_stan)
-                dt_s = time.perf_counter() - t0
-            meta_file.write_text(json.dumps({"path": str(so), "compile_s": dt_s}), encoding="utf-8")
-            _COMPILE_CACHE[key] = (so, dt_s)
-            return _COMPILE_CACHE[key]
+def _build_stan_once(
+    kind: str, stan_file: Path, stock: Path, build: Callable[[Path], Path]
+) -> tuple[Path, float]:
+    """Build one Stan program once per toolchain and host; `(artifact, build seconds)`.
 
-    # Every seed block has its own bundle dir but the same program: salts live in `data.json`.
-    key = ("bridgestan", hashlib.sha256(src_bytes).hexdigest())
-    if key not in _COMPILE_CACHE or not _COMPILE_CACHE[key][0].is_file():
-        from .baselines._meter import compile_real_model
+    Every seed block has its own bundle dir but the same program (salts live in `data.json`), so the
+    key is the program text plus the toolchain identity. `build(program)` runs under a lock because
+    concurrent `make` runs share objects inside the toolchain tree.
+    """
+    import fcntl
 
-        t0 = time.perf_counter()
-        so = compile_real_model(stan_file)
-        _COMPILE_CACHE[key] = (so, time.perf_counter() - t0)
+    from .stan_toolchain import build_id
+
+    src = Path(stan_file).read_bytes()
+    key = (kind, hashlib.sha256(src).hexdigest()[:20], build_id(stock))
+    hit = _COMPILE_CACHE.get(key)
+    if hit is not None and hit[0].is_file():
+        return hit
+    root = _stan_build_dir(stan_file)
+    stem = "_".join(key)
+    program, meta_file = root / f"{stem}.stan", root / f"{stem}.meta.json"
+    with (root / f"{kind}_make.lock").open("w", encoding="utf-8") as lk:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        meta = json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.is_file() else None
+        if meta is None or not Path(meta["path"]).is_file():
+            program.write_bytes(src)
+            t0 = time.perf_counter()
+            artifact = build(program)
+            meta = {"path": str(artifact), "compile_s": time.perf_counter() - t0}
+            meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    _COMPILE_CACHE[key] = (Path(meta["path"]), float(meta["compile_s"]))
     return _COMPILE_CACHE[key]
+
+
+def _precompiled_real_so(stan_file: Path) -> tuple[Path, float]:
+    """Tuned BridgeStan model `.so` (STAN_THREADS=true); `(path, build seconds)`."""
+    import bridgestan
+
+    from .baselines._meter import compile_real_model
+
+    return _build_stan_once("bridgestan", stan_file, Path(bridgestan.compile.get_bridgestan_path()), compile_real_model)
 
 
 def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, float]:
-    """CmdStan executable for one Stan program, built once outside the timed window; `(path, seconds)`."""
-    src_bytes = Path(stan_file).read_bytes()
-    shared = _shared_stan_cache_dir()
-    kind = "cmdstan_thr" if stan_threads else "cmdstan_seq"
-    if shared is not None:
-        import fcntl
+    """Tuned CmdStan executable, built outside the timed window; `(path, build seconds)`."""
+    from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
+    from .stan_toolchain import tuned_tree
 
-        digest = hashlib.sha256(src_bytes).hexdigest()[:20]
-        key = (kind, digest)
-        if key in _COMPILE_CACHE and _COMPILE_CACHE[key][0].is_file():
-            return _COMPILE_CACHE[key]
-        lock_file = shared / f"{kind}_{digest}.lock"
-        meta_file = shared / f"{kind}_{digest}.meta.json"
-        local = shared / f"{kind}_{digest}.stan"
-        exe = local.with_suffix("")
-        with lock_file.open("w", encoding="utf-8") as lk:
-            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-            if exe.is_file() and meta_file.is_file():
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                _COMPILE_CACHE[key] = (exe, float(meta["compile_s"]))
-                return _COMPILE_CACHE[key]
-            from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
+    stock = discover_cmdstan_path()
+    if stock is None:
+        raise CmdStanUnavailableError("CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`.")
 
-            root = discover_cmdstan_path()
-            if root is None:
-                raise CmdStanUnavailableError("CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`.")
-            local.write_bytes(src_bytes)
-            cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
-            make_lock = shared / "cmdstan_make.lock"
-            with make_lock.open("w", encoding="utf-8") as mlk:
-                fcntl.flock(mlk.fileno(), fcntl.LOCK_EX)
-                t0 = time.perf_counter()
-                res = run_process_group(cmd, timeout=1200)
-                dt_s = time.perf_counter() - t0
-            if res.returncode != 0 or not exe.is_file():
-                raise RuntimeError(f"CmdStan build failed: {res.stderr[-800:]}")
-            meta_file.write_text(json.dumps({"path": str(exe), "compile_s": dt_s}), encoding="utf-8")
-            _COMPILE_CACHE[key] = (exe, dt_s)
-            return _COMPILE_CACHE[key]
-
-    key = ("cmdstan-threads" if stan_threads else "cmdstan", hashlib.sha256(src_bytes).hexdigest())
-    if key not in _COMPILE_CACHE or not _COMPILE_CACHE[key][0].is_file():
-        from .baselines.cmdstan import CmdStanUnavailableError, discover_cmdstan_path, run_process_group
-
-        root = discover_cmdstan_path()
-        if root is None:
-            raise CmdStanUnavailableError("CmdStan not found; install an official release (`install_cmdstan`) or set `$CMDSTAN`.")
-        src = Path(stan_file).resolve()
-        local = src.with_name(src.stem + ("_cmdstan_threads" if stan_threads else "_cmdstan") + ".stan")
-        local.write_bytes(src_bytes)
-        exe = local.with_suffix("")
-        cmd = ["make", "-C", str(root), str(exe)] + (["STAN_THREADS=true"] if stan_threads else [])
-        t0 = time.perf_counter()
-        res = run_process_group(cmd, timeout=1200)
+    def make(program: Path) -> Path:
+        exe = program.with_suffix("")
+        res = run_process_group(
+            ["make", "-C", str(tuned_tree(stock)), str(exe)] + (["STAN_THREADS=true"] if stan_threads else []), timeout=1200
+        )
         if res.returncode != 0 or not exe.is_file():
             raise RuntimeError(f"CmdStan build failed: {res.stderr[-800:]}")
-        _COMPILE_CACHE[key] = (exe, time.perf_counter() - t0)
-    return _COMPILE_CACHE[key]
+        return exe
+
+    return _build_stan_once("cmdstan_threads" if stan_threads else "cmdstan", stan_file, stock, make)
 
 
 def _configure_jax_threads(threads: int) -> None:
@@ -960,6 +924,39 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             if case_id in PDB_CASE_IDS:
                 out_peer["trace_names"] = list(r.param_names)
         return out_peer
+
+    if m == "stanli":
+        from .baselines.stanli import run_stanli_baseline
+
+        pdb = get_posteriordb_target(case_id) if case_id in PDB_CASE_IDS else None
+        sub, metrics = run_stanli_baseline(
+            case_id=case_id,
+            stan_file=stan_file,
+            data_file=data_file,
+            param_names=pdb.param_names if pdb else None,
+            run_id=cell_seed,
+            method_id=m,
+            chains=4 if package_defaults else n_chains,
+            warmup=1000 if package_defaults else warmup,
+            samples=1000 if package_defaults else draws_per_chain,
+            seed=seed,
+            timing_policy="warm",
+            cpu_cores_pinned=threads,
+        )
+        return {
+            "status": sub.status,
+            "draws": None if sub.draws is None else sub.draws.reshape(metrics.n_chains, -1, sub.draws.shape[-1]),
+            "constrained": bool(pdb),
+            "wall_seconds": sub.wall_seconds,
+            "compile_seconds": metrics.compile_seconds,
+            **_phase_costs(metrics),
+            "evals": metrics.total_evals,
+            "grad_evals": metrics.total_evals,
+            "density_evals": 0,
+            "divergences": metrics.divergences,
+            "evals_source": "sampler_steps",
+            "error": sub.error,
+        }
 
     if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
         _configure_jax_threads(threads)
@@ -1164,7 +1161,7 @@ def _run_isolated_inproc_peer(
         out["draws"] = np.load(out_dir / "draws.npy") if (out_dir / "draws.npy").is_file() else None
         if (out_dir / "log_weights.npy").is_file():
             out["log_weights"] = np.load(out_dir / "log_weights.npy")
-        out["compile_seconds"] = compile_s
+        out.setdefault("compile_seconds", compile_s)
         wall_s = float(out.get("wall_seconds") or 0.0)
         if use_timeout and wall_s > timeout_s:
             out["status"] = "timeout"
@@ -1348,6 +1345,9 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
         if isinstance(diag_raw, Mapping) and diag_raw.get("n_divergent") is not None:
             out["divergences"] = int(diag_raw["n_divergent"])
         return out
+    if m == "stanli":
+        # Stanli compiles the model itself; the child reports that as `compile_seconds`.
+        return _run_isolated_inproc_peer(m, cell, cb, stan_file, data_file, stan_file, 0.0)
     if m in ("nutpie", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
         return _run_isolated_inproc_peer(m, cell, cb, stan_file, data_file, real_so, compile_s)
@@ -1422,6 +1422,24 @@ _PHASE_FIELDS = ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling
 
 def _phase_costs(result):
     return {key: getattr(result, key) for key in _PHASE_FIELDS if getattr(result, key, None) is not None}
+
+
+_EFFICIENCY_FIELDS = ("ess_bulk_per_s", "ess_tail_per_s", "ess_bulk_per_1k_evals", "evals_per_draw")
+
+
+def _efficiency(row: Mapping[str, Any], *, n_draws: int) -> dict[str, float]:
+    """The rates sampler benchmarks quote, per run, before any median is taken."""
+    out: dict[str, float] = {}
+    wall, bulk, tail = row["wall_seconds"], row.get("min_ess_bulk"), row.get("min_ess_tail")
+    for name, ess in (("ess_bulk_per_s", bulk), ("ess_tail_per_s", tail)):
+        if ess is not None and wall > 0:
+            out[name] = ess / wall
+    # Not `grad_evals`: the meter misses the gradients white-box Cascade takes on its own density.
+    if bulk is not None and row["evals"] > 0:
+        out["ess_bulk_per_1k_evals"] = 1000.0 * bulk / row["evals"]
+    if row.get("sampling_evals") and n_draws > 0:
+        out["evals_per_draw"] = row["sampling_evals"] / n_draws
+    return out
 
 
 def score_cell(
@@ -1535,6 +1553,7 @@ def score_cell(
             row.update(
                 run_diagnostics(u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w)
             )
+        row.update(_efficiency(row, n_draws=int(np.prod(np.shape(u)[:-1]))))
     # Keep execution status separate from diagnostic accuracy.
     if status == "ok":
         row["status"] = v.status
@@ -1611,6 +1630,7 @@ def run_worker(
             "numenomics_git_sha": numenomics_git_sha,
             "worker_sha256": worker_sha256,
         },
+        "stan_build": MAKE_LOCAL.split(),
         "rows": rows,
     }
 
@@ -1859,7 +1879,7 @@ def collect(
         if any(v is not None for v in seed_rhat):
             per_cell[cid][m]["seed_max_rhat"] = seed_rhat
             per_cell[cid][m]["median_max_rhat"] = float(np.median([v for v in seed_rhat if v is not None]))
-        for field in ("min_ess_bulk", "min_ess_tail", "functional_max_rhat", "weight_max_rhat"):
+        for field in ("min_ess_bulk", "min_ess_tail", "functional_max_rhat", "weight_max_rhat", *_EFFICIENCY_FIELDS):
             vals = [float(r[field]) if r.get(field) is not None else None for r in avail_sorted]
             if any(v is not None for v in vals):
                 per_cell[cid][m][f"seed_{field}"] = vals
@@ -1961,7 +1981,7 @@ def collect(
         "quarantined_shards": sorted(quarantined_shards),
         "quarantine_policy": "included" if include_quarantined else "excluded",
         "drift_limit": DRIFT_LIMIT,
-        "shards": [{"shard": sr["shard"], "calibration": sr["calibration"], "cpu_pair": sr.get("cpu_pair"), "runtime": sr.get("runtime")} for sr in shard_results],
+        "shards": [{"shard": sr["shard"], "calibration": sr["calibration"], "cpu_pair": sr.get("cpu_pair"), "runtime": sr.get("runtime"), "stan_build": sr.get("stan_build")} for sr in shard_results],
         "per_case": per_cell,
         "rankings": rankings,
         "cells": [[r["cell_id"], r["status"], (r.get("verdict") or {}).get("rung"), (r.get("verdict") or {}).get("n_rel"), round(float(r["wall_seconds"]), 4), r["evals"], int(r["quarantined"])] for r in rows],

@@ -286,25 +286,23 @@ def test_stanli_adapter_graceful_missing_and_mocked_alignment(monkeypatch: pytes
     with pytest.raises(StanliUnavailableError):
         run_stanli_baseline(case_id="eight_schools_noncentered", stan_file="models/eight_schools_noncentered.stan")
 
-    # Mocked stanli Fit + Model verifying 1-based dot-notation alignment & lp__ extraction.
+    # Mocked stanli Fit + Model: CmdStan column names, warmup split, gradient counts and divergences.
     rng = np.random.default_rng(7)
     n_total = 40
-    theta_arr = rng.normal(0.0, 1.0, size=(n_total, 3))
-    mu_arr = rng.normal(1.0, 0.5, size=(n_total,))
-    lp_arr = rng.normal(-10.0, 1.0, size=(2, 20))
+    saved = rng.normal(size=(2, 40, 5))  # 20 warmup + 20 sampling draws per chain
+    post = saved[:, 20:].reshape(n_total, 5)
 
     class FakeFit:
-        divergences = np.array([1, 2], dtype=np.int64)
+        names = ["theta[1]", "theta[2]", "M[1,1]", "M[2,1]", "mu"]
         max_treedepth_hits = np.array([0, 1], dtype=np.int64)
-        sampler_stats = np.stack([lp_arr] + [np.zeros_like(lp_arr)] * 6, axis=-1)
+        warmup_seconds = np.array([0.5, 0.25])
+        sampling_seconds = np.array([0.5, 0.75])
+        sampler_stats = np.zeros((2, 40, 7))
+        sampler_stats[:, :20, 4], sampler_stats[:, 20:, 4] = 3, 7
+        sampler_stats[:, 19:21, 5] = 1  # one divergence in warmup, one in sampling, per chain
 
-        def stan_variables(self) -> dict[str, np.ndarray]:
-            return {"theta": theta_arr, "mu": mu_arr}
-
-        def draws(self, name: str | None = None) -> np.ndarray:
-            if name == "lp__":
-                raise ValueError("'lp__' is not a column or variable of this fit")
-            return np.zeros((2, 20, 4))
+        def draws(self) -> np.ndarray:
+            return saved
 
     class FakeModel:
         def __init__(self, **kwargs: Any) -> None:
@@ -321,7 +319,7 @@ def test_stanli_adapter_graceful_missing_and_mocked_alignment(monkeypatch: pytes
         case_id="eight_schools_noncentered",
         stan_file="models/eight_schools_noncentered.stan",
         data_file="models/data/eight_schools.json",
-        param_names=("theta.1", "theta.2", "theta.3", "mu"),
+        param_names=("M.2.1", "theta.1"),
         chains=2,
         warmup=20,
         samples=20,
@@ -329,19 +327,17 @@ def test_stanli_adapter_graceful_missing_and_mocked_alignment(monkeypatch: pytes
         stanli_module=FakeStanli,
     )
     assert sub.status == "ok"
-    assert sub.draws is not None and sub.draws.shape == (n_total, 4)
-    np.testing.assert_allclose(sub.draws[:, 0], theta_arr[:, 0])
-    np.testing.assert_allclose(sub.draws[:, 2], theta_arr[:, 2])
-    np.testing.assert_allclose(sub.draws[:, 3], mu_arr)
+    np.testing.assert_array_equal(sub.draws, post[:, [3, 0]])
     assert sub.lp is not None and sub.lp.shape == (n_total,)
-    assert metrics.divergences == 3
+    assert metrics.divergences == 2
+    assert (metrics.warmup_evals, metrics.sampling_evals, metrics.total_evals) == (120, 280, 400)
+    assert (metrics.warmup_seconds, metrics.sampling_seconds) == (0.75, 1.25)
     assert metrics.max_treedepth_hits == 1
     assert metrics.stanli_version == "0.34.0-mock"
 
-    # Also test default column enumeration when param_names=None.
-    draws_all, _, names_all = extract_aligned_draws(FakeFit())
-    assert names_all == ("theta.1", "theta.2", "theta.3", "mu")
-    assert draws_all.shape == (n_total, 4)
+    draws_all, _, names_all = extract_aligned_draws(FakeFit(), saved_warmup=20)
+    assert names_all == ("theta.1", "theta.2", "M.1.1", "M.2.1", "mu")
+    np.testing.assert_array_equal(draws_all, post)
 
 
 # ---------------------------------------------------------------------------

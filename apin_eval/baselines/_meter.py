@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
-import inspect
 import json
 import os
 from dataclasses import dataclass
@@ -227,38 +226,28 @@ def read_data(data_file: Path | str | None) -> dict[str, Any] | None:
     return json.loads(Path(data_file).read_text(encoding="utf-8"))
 
 
-def compile_real_model(
-    stan_file: Path | str,
-    bridgestan_module: Any | None = None,
-    *,
-    make_args: Sequence[str] | None = None,
-) -> Path:
-    """Compile `stan_file` with BridgeStan and return the real model `.so` path.
+def compile_real_model(stan_file: Path | str, bridgestan_module: Any | None = None) -> Path:
+    """Compile `stan_file` with host-tuned BridgeStan and return the real model `.so` path.
 
-    Defaults to `make_args=["STAN_THREADS=true"]` so the same `.so` works for both
-    nutpie and walnutpie (walnutpie requires STAN_THREADS=true).
+    `STAN_THREADS=true` lets nutpie, walnutpie and Cascade share one `.so` (walnutpie needs it).
     """
     if bridgestan_module is None:
         import bridgestan as bridgestan_module  # type: ignore[no-redef]
-    if make_args is None:
-        make_args = ["STAN_THREADS=true"]
-    compile_model = bridgestan_module.compile_model
-    kwargs: dict[str, Any] = {}
+    from ..stan_toolchain import STANC_ARGS, tuned_tree
+
+    stock = bridgestan_module.compile.get_bridgestan_path()
+    previous = os.environ.get("BRIDGESTAN")
+    os.environ["BRIDGESTAN"] = str(tuned_tree(Path(stock)))
     try:
-        params = inspect.signature(compile_model).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "make_args" in params:
-        kwargs["make_args"] = list(make_args)
-    elif "stanc_args" in params and make_args:
-        # Older/odd signatures: best-effort; STAN_THREADS is a make arg, not stanc arg.
-        # Fall back to calling without if make_args is not supported.
-        kwargs = {}
-    try:
-        so = compile_model(str(Path(stan_file).resolve()), **kwargs)
-    except TypeError:
-        # BridgeStan version without make_args support.
-        so = compile_model(str(Path(stan_file).resolve()))
+        # `compile_model` puts STANCFLAGS on the make command line, which overrides `make/local`.
+        so = bridgestan_module.compile_model(
+            str(Path(stan_file).resolve()), make_args=["STAN_THREADS=true"], stanc_args=list(STANC_ARGS)
+        )
+    finally:
+        if previous is None:
+            del os.environ["BRIDGESTAN"]
+        else:
+            os.environ["BRIDGESTAN"] = previous
     return Path(so).resolve()
 
 
