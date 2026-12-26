@@ -15,27 +15,74 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: apin-ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
+  python-tests:
+    name: Python unit tests (shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
-      - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          enable-cache: true
       - name: Set up Python
         run: uv python install 3.12
       - name: Sync dependencies
         run: uv sync --frozen
       - name: Allow unprivileged user namespaces for worker confinement
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Check repository integrity (manifest, join parity, D1 replay, forbidden files)
-        run: uv run python scripts/check_repo_integrity.py
-      - name: Run fast unit tests
-        run: uv run pytest -m "not slow"
+      - name: Run fast unit tests (shard ${{ matrix.shard }}/3)
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: "3"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(python3 - <<'PY'
+          import os, pathlib
+          shard = int(os.environ["SHARD"])
+          total = int(os.environ["SHARDS"])
+          # Greedy LPT bin-packing by file size balances test runtime across shards.
+          paths = sorted(pathlib.Path("tests").glob("test_*.py"), key=lambda p: (-p.stat().st_size, p.name))
+          loads = [0] * total
+          buckets = [[] for _ in range(total)]
+          for p in paths:
+              idx = min(range(total), key=lambda i: (loads[i], len(buckets[i]), i))
+              buckets[idx].append(str(p))
+              loads[idx] += p.stat().st_size
+          for item in sorted(buckets[shard]):
+              print(item)
+          PY
+          )
+          echo "Running ${#files[@]} test file(s): ${files[*]}"
+          uv run pytest -m "not slow" "${files[@]}"
+
+  rust-and-flywheel:
+    name: Rust broker & Flywheel Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: flywheel/package-lock.json
       - name: Run Rust broker workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Typecheck and test Flywheel Worker
         run: |
           cd flywheel
@@ -43,6 +90,25 @@ jobs:
           npm run typecheck
           npm test
           node --test tests/scale.test.mjs
+
+  integrity-and-eval:
+    name: Repo integrity, eval viewer & Codex
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Sync dependencies
+        run: uv sync --frozen
+      - name: Check repository integrity (manifest, join parity, D1 replay, forbidden files)
+        run: uv run python scripts/check_repo_integrity.py
       - name: Verify eval release viewer and deterministic artifact export
         run: |
           node --test eval/tests/results.test.js
@@ -54,6 +120,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: uv run python scripts/check_submodules.py --check-pins --verify-remote
+
+  # Preserves the `test` check name for branch protection and `deploy-flywheel`.
+  test:
+    name: test
+    if: ${{ always() }}
+    needs: [python-tests, rust-and-flywheel, integrity-and-eval]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all test stages to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null
 
   deploy-flywheel:
     if: github.ref == 'refs/heads/main'
