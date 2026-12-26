@@ -50,6 +50,7 @@ def test_gradient_and_symmetry(case_id: str) -> None:
     np.testing.assert_allclose(t.forward_functional(w[None]), t.forward_functional(u[None]), atol=1e-10)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case_id", ["bnn_diabetes_tanh3", "bnn_yacht_tanh16x3", "bnn_energy_relu50"])
 def test_stan_and_jax_match_numpy(case_id: str, tmp_path) -> None:
     bridgestan = pytest.importorskip("bridgestan")

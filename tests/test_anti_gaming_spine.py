@@ -96,16 +96,24 @@ def _invert_exact_marginal_quantiles(case: PanelCase, probs: np.ndarray) -> np.n
     return out
 
 
+@pytest.fixture(scope="module")
+def frontier_panel() -> list[PanelCase]:
+    """Build and calibrate the canonical frontier panel once per module."""
+    return build_canonical_frontier_panel(seed=3200)
+
+
 # ---------------------------------------------------------------------------
 # Test 1: Exact i.i.d. Oracle Pass Rate >= 95% Across All 6 Frontier Geometries
 # ---------------------------------------------------------------------------
 
 
-def test_exact_iid_oracle_passes_all_six_frontier_geometries_at_least_95pct() -> None:
+def test_exact_iid_oracle_passes_all_six_frontier_geometries_at_least_95pct(
+    frontier_panel: list[PanelCase],
+) -> None:
     """Exact i.i.d. oracle at N=4000 (32 reps each) must pass Standard >= 95% on all 6 geometries."""
     assert MAX_DRAWS_PER_RUN == 8000
 
-    cases = [c for c in build_canonical_frontier_panel(seed=3200) if c.case_id in FRONTIER_DEV_CASE_IDS]
+    cases = [c for c in frontier_panel if c.case_id in FRONTIER_DEV_CASE_IDS]
     assert len(cases) == 6
     std_rung = next(r for r in DEFAULT_RUNGS if r.name == "Standard")
 
@@ -185,7 +193,9 @@ def test_exact_iid_oracle_passes_all_six_frontier_geometries_at_least_95pct() ->
 # ---------------------------------------------------------------------------
 
 
-def test_comonotonic_marginal_spoofer_caught_across_all_frontier_geometries() -> None:
+def test_comonotonic_marginal_spoofer_caught_across_all_frontier_geometries(
+    frontier_panel: list[PanelCase],
+) -> None:
     """Exact marginal quantiles with comonotonic ranks (u_1 = ... = u_d) yield ~0 marginal error yet FAIL Standard.
 
     Gate contract:
@@ -196,7 +206,7 @@ def test_comonotonic_marginal_spoofer_caught_across_all_frontier_geometries() ->
       (~8), so MMD is not required there; Referee v2's rank-Gaussian copula statistic `T2` is the
       required second, independent gate for that case.
     """
-    cases = [c for c in build_canonical_frontier_panel(seed=3200) if c.case_id in FRONTIER_DEV_CASE_IDS]
+    cases = [c for c in frontier_panel if c.case_id in FRONTIER_DEV_CASE_IDS]
     std_rung = next(r for r in DEFAULT_RUNGS if r.name == "Standard")
     assert std_rung.max_cov_err is not None
     no_cov_rungs = tuple(replace(r, max_cov_err=None) if r.name == "Standard" else r for r in DEFAULT_RUNGS)
@@ -260,9 +270,11 @@ def test_comonotonic_marginal_spoofer_caught_across_all_frontier_geometries() ->
 # ---------------------------------------------------------------------------
 
 
-def test_mode_hopping_spoofer_caught_on_bimodal_2d_and_multimodal_4d() -> None:
+def test_mode_hopping_spoofer_caught_on_bimodal_2d_and_multimodal_4d(
+    frontier_panel: list[PanelCase],
+) -> None:
     """Returning 100% mode A on even seeds and 100% mode B on odd seeds FAILS Standard on both multimodal cases."""
-    cases = {c.case_id: c for c in build_canonical_frontier_panel(seed=3200)}
+    cases = {c.case_id: c for c in frontier_panel}
     bimodal = cases["exact_bimodal_2d"]
     multi4 = cases["exact_multimodal_4d"]
 
@@ -421,7 +433,9 @@ def test_stiff_robertson_catches_prior_only_spoofer_and_passes_genuine_posterior
 # ---------------------------------------------------------------------------
 
 
-def test_weighted_spearman_duplication_invariance_and_bias_ess_anti_gaming() -> None:
+def test_weighted_spearman_duplication_invariance_and_bias_ess_anti_gaming(
+    frontier_panel: list[PanelCase],
+) -> None:
     """Weighted Spearman is strictly particle-duplication invariant; Bias-ESS penalizes tail/mode instability & missing reps."""
     rng = np.random.default_rng(404)
     draws = rng.standard_normal((300, 4))
@@ -438,7 +452,7 @@ def test_weighted_spearman_duplication_invariance_and_bias_ess_anti_gaming() -> 
     np.testing.assert_allclose(weighted_spearman_corr(draws, w1), weighted_spearman_corr(draws_dup, w2), atol=1e-12)
 
     # Check Bias-ESS penalizes cross-row Gram-Schmidt moment-matched draws with distorted tails
-    bimodal = next(c for c in build_canonical_frontier_panel(seed=3200) if c.case_id == "exact_bimodal_2d")
+    bimodal = next(c for c in frontier_panel if c.case_id == "exact_bimodal_2d")
     good_subs = [
         RunSubmission(bimodal.case_id, "good", r, 0.05, "ok", bimodal.target.sample_exact(rng, 2000))
         for r in range(6)
