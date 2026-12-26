@@ -560,3 +560,31 @@ def test_stan_program_is_built_once_across_seed_bundles(tmp_path, monkeypatch):
         assert build(other)[0] != first[0] and len(built) == 2
         first[0].unlink()  # a swept work dir must rebuild, not hand out a dead path
         assert build(seeds[1])[0].is_file() and len(built) == 3
+
+
+def test_shared_stan_cache_dir_alias_default_and_opt_out(tmp_path, monkeypatch):
+    monkeypatch.delenv("APIN_STAN_BUILD_CACHE", raising=False)
+    monkeypatch.delenv("APIN_SHARED_STAN_CACHE", raising=False)
+
+    # Inside pytest with neither env var set, keep unit tests hermetic.
+    assert co._shared_stan_cache_dir() is None
+
+    # APIN_SHARED_STAN_CACHE is honored as an alias for APIN_STAN_BUILD_CACHE.
+    alias_dir = tmp_path / "alias-cache"
+    monkeypatch.setenv("APIN_SHARED_STAN_CACHE", str(alias_dir))
+    assert co._shared_stan_cache_dir() == alias_dir.resolve()
+    assert alias_dir.is_dir()
+
+    # Explicit APIN_STAN_BUILD_CACHE takes precedence and supports opt-out values.
+    for off in ("0", "false", "off", "none", ""):
+        monkeypatch.setenv("APIN_STAN_BUILD_CACHE", off)
+        assert co._shared_stan_cache_dir() is None
+
+    # Outside pytest with neither env var set, default to XDG_CACHE_HOME/apin/stan-build-cache.
+    monkeypatch.delenv("APIN_STAN_BUILD_CACHE", raising=False)
+    monkeypatch.delenv("APIN_SHARED_STAN_CACHE", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    expected = (tmp_path / "xdg" / "apin" / "stan-build-cache").resolve()
+    assert co._shared_stan_cache_dir() == expected
+    assert expected.is_dir()

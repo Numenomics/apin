@@ -332,6 +332,44 @@ def test_bakeoff_table_renders_unavailable_and_dual_mode_header() -> None:
         assert set(pools[0]).isdisjoint(set(pools[1]))
 
 
+def _fake_disjoint_pool_shard(args):
+    import time
+
+    shard_doc, _work_dir, out_path, _pairs, pin_cpus, _arm = args
+    shard_id = shard_doc["shard"]
+    # Shard 0 is slower than shard 1 so shard 2 dispatches while shard 0 is still running.
+    delay = 0.25 if shard_id == 0 else 0.04
+    t0 = time.monotonic()
+    time.sleep(delay)
+    t1 = time.monotonic()
+    Path(out_path).write_text(json.dumps({"shard": shard_id, "cpus": pin_cpus, "t0": t0, "t1": t1}), encoding="utf-8")
+    return out_path
+
+
+def test_parallel_shards_never_overlap_physical_core_pools(tmp_path: Path) -> None:
+    from scripts.run_friends_v06_bakeoff import _run_shards_with_disjoint_pools
+
+    core_pools = [[0, 2], [4, 6]]
+    shard_specs = [
+        ({"shard": s}, str(tmp_path / f"w{s}"), str(tmp_path / f"s{s}.json"), None)
+        for s in range(4)
+    ]
+    done = _run_shards_with_disjoint_pools(
+        shard_specs,
+        core_pools,
+        parallel=2,
+        runner=_fake_disjoint_pool_shard,
+    )
+    records = [json.loads(Path(p).read_text(encoding="utf-8")) for p in done]
+    assert len(records) == 4
+    for i in range(len(records)):
+        for j in range(i + 1, len(records)):
+            a, b = records[i], records[j]
+            overlaps = a["t0"] < b["t1"] and b["t0"] < a["t1"]
+            if overlaps:
+                assert set(a["cpus"]).isdisjoint(set(b["cpus"])), f"overlapping shards shared cores: {a} vs {b}"
+
+
 def test_export_v3_and_v06_dual_mode_access_contract_and_labeling() -> None:
     from eval.scripts import export_v06_apin_release as exp_v06
     from scripts import export_v3_site_data as exp_v3
