@@ -802,17 +802,27 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
 
 
 def _configure_jax_threads(threads: int) -> None:
-    """Force CPU backend & size XLA's CPU pools before JAX first initializes on CPU lanes."""
+    """Force CPU backend & configure XLA CPU host devices before JAX initializes on CPU lanes.
+
+    On `cpu-N` (`threads > 1`), expose `threads` XLA host devices so `pmap` / `chain_method="parallel"`
+    execute independent chains across physical cores without lockstep tree-depth padding or
+    `threads x threads` BLAS/Eigen oversubscription.
+    """
     import sys
 
-    n = str(max(1, int(threads)))
+    n_threads = max(1, int(threads))
     if "jax" not in sys.modules:
         os.environ.setdefault("JAX_PLATFORMS", "cpu")
-    flags = os.environ.get("XLA_FLAGS", "")
-    if int(threads) <= 1 and "jax" not in sys.modules and "xla_cpu_multi_thread_eigen" not in flags:
-        os.environ["XLA_FLAGS"] = f"{flags} --xla_cpu_multi_thread_eigen=false".strip()
+        flags = os.environ.get("XLA_FLAGS", "")
+        add: list[str] = []
+        if "xla_cpu_multi_thread_eigen" not in flags:
+            add.append("--xla_cpu_multi_thread_eigen=false")
+        if n_threads > 1 and "xla_force_host_platform_device_count" not in flags:
+            add.append(f"--xla_force_host_platform_device_count={n_threads}")
+        if add:
+            os.environ["XLA_FLAGS"] = f"{flags} {' '.join(add)}".strip()
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-        os.environ[k] = n
+        os.environ[k] = "1"
 
 
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
@@ -973,13 +983,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "error": sub.error,
         }
         if evals > 0:
-            # Vectorized multi-chain JAX NUTS reports logical tree steps per chain, excluding
-            # masked SIMD padding steps executed while sibling vmap lanes finish deeper trees.
-            out["evals_source"] = (
-                "logical_sampler_steps"
-                if m in ("numpyro", "blackjax_nuts") and n_chains > 1
-                else "sampler_steps"
-            )
+            # Independent-chain pmap / lax.map executes exact per-chain NUTS trees with no
+            # masked SIMD lockstep padding across chains.
+            out["evals_source"] = "sampler_steps"
         return out
     raise ValueError(f"unknown isolated peer method {m!r}")
 

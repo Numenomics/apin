@@ -15,6 +15,7 @@ convergence diagnostics. Timing is split into `jit_s` and `sampling_s`.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import time
 from typing import Any
@@ -209,8 +210,20 @@ def run_blackjax_smc(
         chain_keys = (
             [root_key] if n_chains == 1 else list(jax.random.split(root_key, n_chains))
         )
-        cloud_draws: list[np.ndarray] = []
-        for chain_idx, key in enumerate(chain_keys):
+
+        # AOT-compile `smc_one_step` before starting the sampling clock, matching CmdStan/BridgeStan
+        # and the NUTS JAX peers (`jit_s` vs `sample_wall_s`).
+        smc_step_fn = smc_one_step
+        if hasattr(smc_one_step, "lower"):
+            tc0 = time.perf_counter()
+            dummy_key, dummy_sk = jax.random.split(chain_keys[0])
+            dummy_state = init_smc.init(jnp.zeros((n_part, dim), dtype=jnp.float64))
+            smc_step_fn = smc_one_step.lower(dummy_sk, dummy_state, init_inv_mass, init_step_size).compile()
+            jit_s += time.perf_counter() - tc0
+
+        t0 = time.perf_counter()
+
+        def _run_cloud(chain_idx: int, key: Any) -> tuple[np.ndarray, int]:
             key, k0 = jax.random.split(key)
             inv_mass = init_inv_mass
             cur_step_size = init_step_size
@@ -218,16 +231,26 @@ def run_blackjax_smc(
             it = 0
             while _tempering(state) < 1.0 and it < max_iterations:
                 key, sk = jax.random.split(key)
-                state, inv_mass, cur_step_size = smc_one_step(sk, state, inv_mass, cur_step_size)
+                state, inv_mass, cur_step_size = smc_step_fn(sk, state, inv_mass, cur_step_size)
                 it += 1
-                total_it += 1
             if _tempering(state) < 1.0:
                 raise RuntimeError(
                     f"chain {chain_idx} tempering did not reach lambda=1 within {max_iterations} steps"
                 )
             key, rk = jax.random.split(key)
             particles = _resample_final_particles(blackjax, jnp, rk, state, n_particles=n_part)
-            cloud_draws.append(particles.reshape(n_part, dim))
+            return particles.reshape(n_part, dim), it
+
+        if int(cpu_cores_pinned) > 1 and n_chains > 1 and hasattr(smc_one_step, "lower"):
+            # Compiled XLA releases the GIL; run independent clouds concurrently across CPU cores.
+            with ThreadPoolExecutor(max_workers=min(n_chains, int(cpu_cores_pinned))) as pool:
+                futs = [pool.submit(_run_cloud, idx, k) for idx, k in enumerate(chain_keys)]
+                cloud_results = [f.result() for f in futs]
+        else:
+            cloud_results = [_run_cloud(idx, k) for idx, k in enumerate(chain_keys)]
+
+        cloud_draws = [pts for pts, _ in cloud_results]
+        total_it = sum(it for _, it in cloud_results)
 
         x = np.stack(cloud_draws, axis=0)
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
@@ -237,7 +260,7 @@ def run_blackjax_smc(
             case_id,
             method_id,
             int(run_id),
-            timing.total_s,
+            timing.sample_wall_s,
             "ok",
             draws=x.reshape(-1, dim),
             log_weights=None,
@@ -255,7 +278,7 @@ def run_blackjax_smc(
             case_id,
             method_id,
             int(run_id),
-            timing.total_s,
+            timing.sample_wall_s,
             status,
             oracle_counts=counts,
             error=f"{type(exc).__name__}: {exc}",

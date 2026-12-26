@@ -106,21 +106,54 @@ def run_blackjax_nuts(
         k_init, k_warm, k_samp = jax.random.split(key, 3)
         init_positions = jax.random.uniform(k_init, (int(num_chains), dim), dtype=jnp.float64, minval=-2.0, maxval=2.0)
         n = int(num_chains)
+        use_pmap = n > 1 and int(cpu_cores_pinned) > 1 and len(jax.devices()) >= n
+
+        def _block_tree(tree: Any) -> Any:
+            jax.tree_util.tree_map(
+                lambda a: a.block_until_ready() if hasattr(a, "block_until_ready") else a,
+                tree,
+            )
+            return tree
+
         if n == 1:
-            state, params, warm = adapt(init_positions[0], k_warm)
+            adapt_xform = jax.jit(adapt)
+            sample_xform = jax.jit(sample)
+            adapt_args = (init_positions[0], k_warm)
+            samp_keys = k_samp
+        elif use_pmap:
+            adapt_xform = jax.pmap(adapt)
+            sample_xform = jax.pmap(sample)
+            adapt_args = (init_positions, jax.random.split(k_warm, n))
+            samp_keys = jax.random.split(k_samp, n)
         else:
-            state, params, warm = jax.vmap(adapt)(init_positions, jax.random.split(k_warm, n))
+            # Single-core multi-chain: sequential lax.map avoids lockstep tree-depth padding across chains.
+            adapt_xform = jax.jit(lambda pos, ks: jax.lax.map(lambda pk: adapt(pk[0], pk[1]), (pos, ks)))
+            sample_xform = jax.jit(lambda sts, pars, ks: jax.lax.map(lambda spk: sample(spk[0], spk[1], spk[2]), (sts, pars, ks)))
+            adapt_args = (init_positions, jax.random.split(k_warm, n))
+            samp_keys = jax.random.split(k_samp, n)
+
+        tc0 = time.perf_counter()
+        adapt_exec = adapt_xform.lower(*adapt_args).compile()
+        jit_s += time.perf_counter() - tc0
+
+        tw0 = time.perf_counter()
+        state, params, warm = _block_tree(adapt_exec(*adapt_args))
+        warm_s = time.perf_counter() - tw0
         warm_evals = int(np.sum(np.asarray(warm))) + n  # one initialization per chain
-        t_sample = time.perf_counter()
-        if n == 1:
-            draws, steps, divs = sample(state, params, k_samp)
-        else:
-            draws, steps, divs = jax.vmap(sample)(state, params, jax.random.split(k_samp, n))
+
+        tc1 = time.perf_counter()
+        sample_exec = sample_xform.lower(state, params, samp_keys).compile()
+        jit_s += time.perf_counter() - tc1
+
+        ts0 = time.perf_counter()
+        draws, steps, divs = _block_tree(sample_exec(state, params, samp_keys))
+        samp_s = time.perf_counter() - ts0
+
         x = np.asarray(draws, dtype=np.float64).reshape(n, int(num_samples), dim)
         samp_evals = int(np.sum(np.asarray(steps)))
         total_evals = warm_evals + samp_evals
         total_divs = int(np.sum(np.asarray(divs)))
-        timing = LaneTiming(jit_s, time.perf_counter() - t_sample, t_sample - t0)
+        timing = LaneTiming(jit_s, samp_s, warm_s)
         sub = RunSubmission(
             case_id,
             method_id,
