@@ -1546,6 +1546,8 @@ def _method_cell_from_release(m: dict[str, Any] | None, *, n_seeds: int) -> dict
     rel = apin.get("reliability")
     if ok_seeds == 0:
         status = next((st for st in statuses if st != "ok"), "crash")
+    elif rel == "flagged":
+        status = "flagged"
     elif rel == "silent_fail" or (isinstance(bess, (int, float)) and bess <= 2.0):
         status = "silent_fail"
     else:
@@ -1604,7 +1606,7 @@ def _summarize_version(version_id: str, rows: list[dict[str, Any]]) -> dict[str,
             eval_vals.append(float(cell["evals"]))
         if r["suite"] == 1:
             applied_total += 1
-            if cell.get("status") == "ok" and cell.get("ok_seeds") == cell.get("n_seeds") and cell.get("reliability") not in ("silent_fail", "abstain", "timeout", "crash"):
+            if cell.get("status") == "ok" and cell.get("ok_seeds") == cell.get("n_seeds") and cell.get("reliability") not in ("flagged", "silent_fail", "abstain", "timeout", "crash"):
                 applied_reliable += 1
         elif r["suite"] == 0:
             nut = r.get("nutpie") or {}

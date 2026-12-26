@@ -52,7 +52,7 @@ import hmac
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
@@ -80,8 +80,10 @@ N_SECRET_FUNCTIONALS = sum(k for _, k in SECRET_FUNCTIONAL_LAYOUT)
 BIAS_ESS_SILENT_FLOOR = 2.0
 MIN_LADDER_N = 32
 
-Reliability = Literal["ok", "abstain", "silent_fail"]
-RELIABILITY_ORDER: dict[str, int] = {"ok": 0, "abstain": 1, "silent_fail": 2}
+# ok: accurate and converged. flagged: the run's own diagnostics warn that it cannot be trusted.
+# silent_fail: inaccurate without such a warning.
+Reliability = Literal["ok", "abstain", "flagged", "silent_fail"]
+RELIABILITY_ORDER: dict[str, int] = {"ok": 0, "abstain": 1, "flagged": 2, "silent_fail": 3}
 
 NullSampler = Callable[[np.random.Generator, int], np.ndarray]
 ComponentLogJoint = Callable[[np.ndarray], np.ndarray]
@@ -598,12 +600,16 @@ def importance_diagnostics(log_weights):
     lw = np.asarray(log_weights, dtype=float).ravel()
     w = normalize_log_weights(lw, len(lw))
     k = compute_hurwitz_psis_diagnostics(lw).k_hat if len(lw) >= 10 else math.inf
+    converged = bool(math.isfinite(k) and k <= 0.5)
     return dict(pareto_k=float(k) if math.isfinite(k) else None, kish_ess=float(1 / (w @ w)),
-                diag_clean=bool(math.isfinite(k) and k <= 0.5))
+                converged=converged, diag_clean=converged)
 
 
 def run_diagnostics(chains, log_weights=None, divergences=None, *, incremental_weights=False):
     """Self-diagnostics for one completed run. None means the method exposes neither test.
+
+    `converged` is R-hat <= 1.05, or Pareto k-hat <= 0.5 for weighted draws. `diag_clean` also
+    requires no divergences.
 
     PSIS k-hat (`importance_diagnostics`) is only valid for global one-shot importance
     weights w_i ∝ pi(x_i)/q(x_i) from an i.i.d. proposal q. Pass `incremental_weights=True`
@@ -614,7 +620,7 @@ def run_diagnostics(chains, log_weights=None, divergences=None, *, incremental_w
 
     if log_weights is not None:
         if incremental_weights:
-            return {"diag_clean": None}
+            return {"converged": None, "diag_clean": None}
         lw = np.asarray(log_weights, dtype=float).ravel()
         if np.any(lw != lw[0]):
             return importance_diagnostics(lw)
@@ -625,11 +631,26 @@ def run_diagnostics(chains, log_weights=None, divergences=None, *, incremental_w
             ess_b, ess_t = ess.min_ess_bulk, ess.min_ess_tail
         else:
             rh = ess_b = ess_t = math.nan
+        converged = bool(math.isfinite(rh) and rh <= 1.05)
         return dict(max_rhat=round(float(rh), 6) if math.isfinite(rh) else None,
                     min_ess_bulk=round(float(ess_b), 2) if math.isfinite(ess_b) else None,
                     min_ess_tail=round(float(ess_t), 2) if math.isfinite(ess_t) else None,
-                    diag_clean=bool(math.isfinite(rh) and rh <= 1.05 and divergences in (None, 0)))
-    return {"diag_clean": None}
+                    converged=converged, diag_clean=converged and divergences in (None, 0))
+    return {"converged": None, "diag_clean": None}
+
+
+def judge_run(verdict: RunVerdict, diagnostics: Mapping[str, Any]) -> RunVerdict:
+    """Combine the accuracy of a completed run with its `run_diagnostics`.
+
+    A run that did not converge is `flagged` even when it is accurate, because nobody without
+    the reference could rely on it. Divergences alone do not overrule measured accuracy, but an
+    inaccurate run that reports them did not fail silently. The measured rung stays as it is.
+    """
+    if verdict.status != "ok":
+        return verdict
+    accurate = verdict.reliability == "ok"
+    warned = diagnostics.get("converged") is False or (not accurate and diagnostics.get("diag_clean") is False)
+    return replace(verdict, reliability="flagged") if warned else verdict
 
 
 def raw_importance_split_reference_risk(f_hat, f_a, log_w_a, f_b, log_w_b, log_c0):
@@ -1016,8 +1037,8 @@ class RefereeV2:
     def bias_ess(self, verdicts: Sequence[RunVerdict]) -> BiasESSReport:
         """Cross-replicate Bias-ESS over the 64 secret functionals.
 
-        Any abstained replicate makes the set `abstain`; any invalid replicate or a worst-case
-        Bias-ESS at or below `BIAS_ESS_SILENT_FLOOR` makes it `silent_fail`.
+        Any abstained replicate makes the set `abstain` and any invalid one `silent_fail`.
+        Otherwise see `aggregate_reliability`.
         """
         if not self._f_ref_a.size:
             raise ValueError("block references required for this referee")
@@ -1041,8 +1062,7 @@ class RefereeV2:
                 float(self.n_draws),
             )
         bias_ess = float(np.min(ess_f))
-        per_run_fail = any(v.reliability != "ok" for v in verdicts)
-        reliability: Reliability = "silent_fail" if (per_run_fail or bias_ess <= BIAS_ESS_SILENT_FLOOR) else "ok"
+        reliability = aggregate_reliability([v.reliability for v in verdicts], bias_ess)
         return BiasESSReport(
             seed_id=self.seed_id,
             n_replicates=len(verdicts),
@@ -1108,11 +1128,17 @@ def block_bootstrap_sampler(pool: np.ndarray, *, block_len: int | None = None) -
 # ---------------------------------------------------------------------------
 
 
-def aggregate_reliability(labels: Sequence[str]) -> Reliability:
-    """Worst label over replicates: silent_fail > abstain > ok."""
+def aggregate_reliability(labels: Sequence[str], bias_ess: float | None = None) -> Reliability:
+    """Worst label over replicates: silent_fail > flagged > abstain > ok.
+
+    A worst-case Bias-ESS at or below `BIAS_ESS_SILENT_FLOOR` is a silent failure of the whole
+    set, unless a replicate was flagged.
+    """
     if not labels:
         return "silent_fail"
     worst = max(labels, key=lambda s: RELIABILITY_ORDER[s])
+    if bias_ess is not None and bias_ess <= BIAS_ESS_SILENT_FLOOR and worst != "flagged":
+        return "silent_fail"
     return worst  # type: ignore[return-value]
 
 
@@ -1162,7 +1188,7 @@ class MethodStanding:
 
 
 def rank_methods(standings: Sequence[MethodStanding]) -> list[MethodStanding]:
-    """Strict order: reliability (ok > abstain > silent_fail), then lower RMST, then higher Bias-ESS."""
+    """Strict order: reliability (ok > abstain > flagged > silent_fail), then lower RMST, then higher Bias-ESS."""
     return sorted(standings, key=lambda s: (RELIABILITY_ORDER[s.reliability], s.rmst, -s.bias_ess, s.method_id))
 
 
@@ -1366,6 +1392,7 @@ __all__ = [
     "SecretFunctionals",
     "WhitenedAsinhTransform",
     "aggregate_reliability",
+    "judge_run",
     "block_bootstrap_sampler",
     "block_split_reference_risk",
     "paired_block_risk_contrast",

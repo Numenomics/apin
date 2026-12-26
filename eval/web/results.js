@@ -1423,7 +1423,7 @@ const EvalResults = (() => {
     if (key === "wall_s" || key === "evals") {
       return posNum(cell[key]);
     }
-    if (cell.status !== "ok" && cell.status !== "silent_fail") return null;
+    if (!["ok", "flagged", "silent_fail"].includes(cell.status)) return null;
     return finiteNum(cell[key]);
   }
 

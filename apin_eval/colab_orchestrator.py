@@ -1534,7 +1534,7 @@ def score_cell(
         reason = raw.get("abstain_reason") or row["error"] or ("run returned no draws" if status == "ok" else status)
         v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=reason)
     if v.status == "ok":
-        from .referee_v2 import run_diagnostics
+        from .referee_v2 import judge_run, run_diagnostics
 
         inc_w = bool(raw.get("incremental_weights", False))
         if bnn_scored is not None:
@@ -1553,6 +1553,7 @@ def score_cell(
             row.update(
                 run_diagnostics(u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w)
             )
+        v = judge_run(v, row)
         row.update(_efficiency(row, n_draws=int(np.prod(np.shape(u)[:-1]))))
     # Keep execution status separate from diagnostic accuracy.
     if status == "ok":
@@ -1664,19 +1665,16 @@ def _runtime_meta() -> dict[str, Any]:
 
 
 def _rmst_for(rows: Sequence[Mapping[str, Any]], tau: float, *, min_n_rung: int = 250) -> float:
+    """Time to a run that reaches the rung and that its own diagnostics do not flag."""
     from .referee_v2 import kaplan_meier_rmst
 
-    times = [
-        float(r["wall_seconds"])
-        if r.get("verdict") and int(r["verdict"]["n_rung"]) >= min_n_rung
-        else tau
-        for r in rows
-    ]
-    events = [
-        bool(r.get("verdict") and int(r["verdict"]["n_rung"]) >= min_n_rung and r["wall_seconds"] <= tau)
-        for r in rows
-    ]
-    return kaplan_meier_rmst([min(t, tau) for t in times], events, tau)
+    def reached(r: Mapping[str, Any]) -> bool:
+        v = r.get("verdict")
+        return bool(v and v["reliability"] != "flagged" and int(v["n_rung"]) >= min_n_rung)
+
+    times = [min(float(r["wall_seconds"]), tau) if reached(r) else tau for r in rows]
+    events = [reached(r) and r["wall_seconds"] <= tau for r in rows]
+    return kaplan_meier_rmst(times, events, tau)
 
 
 def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
@@ -1723,7 +1721,7 @@ def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
 
 
 def _score_blocks(plan, refs, groups, per_case):
-    from .referee_v2 import block_split_reference_risk, paired_block_risk_contrast
+    from .referee_v2 import aggregate_reliability, block_split_reference_risk, paired_block_risk_contrast
 
     for cid, methods in per_case.items():
         available = [m for m in methods if methods[m]["status"].get("ok")]
@@ -1741,8 +1739,7 @@ def _score_blocks(plan, refs, groups, per_case):
             risk = block_split_reference_risk(q, a[indices], b[indices], var, plan["n_draws"])
             scores = risk["bias_ess_f"]
             cell = methods[m]
-            if risk["bias_ess"] <= 2:
-                cell["reliability"] = "silent_fail"
+            cell["reliability"] = aggregate_reliability([cell["reliability"]], risk["bias_ess"])
             cell["bias_ess"] = {
                 "bias_ess": risk["bias_ess"], "bias_ess_median": float(np.median(scores)),
                 "worst_group": ref.functionals.groups[int(np.argmin(scores))], "reliability": cell["reliability"],
@@ -1861,6 +1858,7 @@ def collect(
         }
         avail_sorted = sorted(avail, key=lambda r: int(r["seed"]))
         cell = per_cell[cid][m]
+        cell["seed_reliability"] = [r["verdict"]["reliability"] for r in avail_sorted]
         if block_split_ref or any(r.get("diag_clean") is not None for r in avail_sorted):
             cell["seed_rung"] = [r["verdict"]["rung"] or "none" for r in avail_sorted]
             cell["seed_diag_clean"] = [r.get("diag_clean") for r in avail_sorted]

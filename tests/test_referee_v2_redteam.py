@@ -211,6 +211,13 @@ def test_rt3_gram_schmidt_moment_matcher_collapses_bias_ess(targets: dict[str, o
 # ---------------------------------------------------------------------------
 
 
+def test_low_bias_ess_is_silent_only_without_a_flagged_replicate() -> None:
+    assert aggregate_reliability(["ok", "ok"], 1.5) == "silent_fail"
+    assert aggregate_reliability(["ok", "flagged"], 1.5) == "flagged"
+    assert aggregate_reliability(["flagged", "silent_fail"], 50.0) == "silent_fail"
+    assert aggregate_reliability(["ok", "ok"], 50.0) == "ok"
+
+
 def test_rt4_random_single_mode_hopper_is_silent_fail(targets: dict[str, object], referees: dict[str, RefereeV2]) -> None:
     tgt: _Bimodal2D = targets["bimodal_2d"]  # type: ignore[assignment]
     ref = referees["bimodal_2d"]

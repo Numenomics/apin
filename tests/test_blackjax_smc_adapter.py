@@ -226,7 +226,7 @@ def test_uniform_final_weights_skip_unnecessary_resample_and_single_cloud_is_non
     assert res.draws_chains.shape == (1, 100, 2)
     assert calls["resample_calls"] == []
     diag = run_diagnostics(res.draws_chains, res.submission.log_weights, incremental_weights=True)
-    assert diag == {"diag_clean": None}
+    assert diag == {"converged": None, "diag_clean": None}
 
 
 def test_nonfinite_weights_crash_instead_of_silent_uniform_fallback(monkeypatch):
@@ -265,6 +265,7 @@ def test_invalid_chain_or_particle_counts_rejected():
 
 def test_score_cell_blocks_psis_certification_for_incremental_weights():
     from apin_eval.colab_orchestrator import score_cell
+    from apin_eval.referee_v2 import RunVerdict
 
     rng = np.random.default_rng(19)
     receipt = SimpleNamespace(case_id="exact_gauss_2d", z_to_u=lambda x: x)
@@ -273,9 +274,7 @@ def test_score_cell_blocks_psis_certification_for_incremental_weights():
     class _FakeReferee:
         def evaluate_run(self, u, lw, allow_over_cap=False):
             seen_weights.append(lw)
-            return SimpleNamespace(
-                status="ok", rung=None, n_rung=0, n_rel=0, reliability="silent_fail", functional_means=[0.0]
-            )
+            return RunVerdict("ok", 200, {}, {}, 0, 0, None, "silent_fail", functional_means=np.zeros(1))
 
     # Single cloud with mild incremental weights: must still pass lw to referee.evaluate_run,
     # yet NEVER rubber-stamp diag_clean=True via Pareto k-hat.
@@ -304,5 +303,7 @@ def test_score_cell_blocks_psis_certification_for_incremental_weights():
     }
     row_multi = score_cell(raw_multi, receipt, _FakeReferee())
     assert row_multi["diag_clean"] is False
+    assert row_inc["verdict"]["reliability"] == "silent_fail"
+    assert row_multi["verdict"]["reliability"] == "flagged"
     assert row_multi["max_rhat"] is not None and row_multi["max_rhat"] > 2.0
 

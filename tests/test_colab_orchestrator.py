@@ -276,6 +276,42 @@ def test_plan_rejects_unsupported_peer_caps(peer: str) -> None:
     assert plan["budget"]["peer_max_evals"] == 200_000
 
 
+def test_unconverged_runs_are_flagged_whatever_their_accuracy(tmp_path: Path) -> None:
+    case = "exact_bimodal_2d"
+
+    def runner(cell: co.Cell, shard: dict[str, Any], bundle_dir: Path, pair: tuple[int, int | None]) -> dict[str, Any]:
+        rng = np.random.default_rng(100 + cell.seed)
+        m = json.loads((bundle_dir / "data.json").read_text())
+        a, b = np.asarray(m["A"]), np.asarray(m["b"])
+        u = _canonical_target(case).sample_exact(rng, 400)
+        if cell.method.startswith("split"):
+            # Accurate when pooled, but each chain covers its own half of the target.
+            u = u[np.argsort(u[:, 0])]
+            u = np.concatenate([rng.permutation(half) for half in np.split(u, 2)])
+        if cell.method.endswith("shifted"):
+            u = u + 20.0
+        z = np.linalg.solve(a, (u - b).T).T.reshape(2, 200, 2)
+        divs = 3 if cell.method.startswith("divergent") else 0
+        return {"status": "ok", "draws": z, "wall_seconds": 0.01, "evals": 0, "divergences": divs}
+
+    methods = ["mixed", "split", "divergent", "mixed_shifted", "split_shifted", "divergent_shifted"]
+    plan = co.make_plan([case], methods, n_seeds=2, n_draws=400, n_null=200)
+    res = co.run_worker({**plan, "shard": 0}, tmp_path, method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)])
+    cells = co.collect(plan, [res])["per_case"][case]
+    assert {m: c["seed_reliability"] for m, c in cells.items()} == {
+        "mixed": ["ok"] * 2,
+        "split": ["flagged"] * 2,
+        "divergent": ["ok"] * 2,
+        "mixed_shifted": ["silent_fail"] * 2,
+        "split_shifted": ["flagged"] * 2,
+        "divergent_shifted": ["flagged"] * 2,
+    }
+    assert {m: c["reliability"] for m, c in cells.items()} == {m: c["seed_reliability"][0] for m, c in cells.items()}
+    # The measured accuracy stays visible, but an unconverged run has not reached the target.
+    assert "none" not in cells["split"]["rungs"]
+    assert cells["split"]["rmst_s"] > cells["mixed"]["rmst_s"]
+
+
 def test_execution_status_survives_referee_penalties(tmp_path: Path) -> None:
     case = CASES[0]
     outcomes = {
