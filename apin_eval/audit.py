@@ -789,17 +789,35 @@ def _weighted_imq_ksd(
     # Clip extreme score outliers for numerical safety
     s = np.clip(s, -1e4, 1e4)
 
-    # Pairwise squared distances in standardized space
-    diff = z[:, None, :] - z[None, :, :]  # (m, m, d)
-    r2 = np.sum(diff * diff, axis=2)  # (m, m)
-    b = 1.0 + r2
-    inv_b_half = b ** (-0.5)
-    inv_b_3half = inv_b_half / b
-    inv_b_5half = inv_b_3half / b
+    # Pairwise squared distances & score-difference inner products via BLAS-3 Gram matrices:
+    #   ||z_i - z_j||^2 = ||z_i||^2 + ||z_j||^2 - 2 (z @ z.T)_{ij}
+    #   <s_i - s_j, z_i - z_j> = <s_i, z_i> + <s_j, z_j> - (s @ z.T)_{ij} - (s @ z.T)_{ji}
+    r2 = z @ z.T
+    z2 = np.diag(r2).copy()
+    r2 *= -2.0
+    r2 += z2[:, None]
+    r2 += z2[None, :]
+    np.maximum(r2, 0.0, out=r2)
+    np.fill_diagonal(r2, 0.0)
 
-    s_dot = s @ s.T
-    s_diff_dot = np.sum((s[:, None, :] - s[None, :, :]) * diff, axis=2)
-    u_mat = inv_b_half * s_dot + inv_b_3half * s_diff_dot + d * inv_b_3half - 3.0 * r2 * inv_b_5half
+    inv_b = 1.0 / (1.0 + r2)
+    inv_b_half = np.sqrt(inv_b)
+    inv_b_3half = inv_b_half * inv_b
+
+    sz_mat = s @ z.T
+    sz_diag = np.diag(sz_mat).copy()
+    # u_mat = inv_b_half * (s @ s.T) + inv_b_3half * (s_diff_dot + d - 3 * r2 * inv_b)
+    # Using r2 * inv_b = 1 - inv_b gives d - 3 * r2 * inv_b = (d - 3) + 3 * inv_b.
+    term = sz_diag[:, None] + sz_diag[None, :]
+    term -= sz_mat
+    term -= sz_mat.T
+    term += d - 3.0
+    term += 3.0 * inv_b
+    term *= inv_b_3half
+
+    u_mat = s @ s.T
+    u_mat *= inv_b_half
+    u_mat += term
     ksd2 = float(w @ (u_mat @ w))
     return math.sqrt(max(0.0, ksd2))
 
