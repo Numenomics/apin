@@ -15,25 +15,61 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    name: Python tests (Shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
-      - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          enable-cache: true
       - name: Set up Python
         run: uv python install 3.12
       - name: Sync dependencies
         run: uv sync --frozen
+      - name: Cache BridgeStan source and precompiled headers
+        uses: actions/cache@v5
+        with:
+          path: ~/.bridgestan
+          key: bridgestan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('uv.lock') }}
       - name: Allow unprivileged user namespaces for worker confinement
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run fast unit tests (shard ${{ matrix.shard }}/4)
+        run: |
+          mapfile -t test_files < <(python3 scripts/pytest_shard.py "${{ matrix.shard }}/4")
+          uv run pytest -m "not slow" "${test_files[@]}"
+
+  checks:
+    name: Rust, Flywheel, Eval & Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: flywheel/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Sync dependencies
+        run: uv sync --frozen
       - name: Check repository integrity (manifest, join parity, D1 replay, forbidden files)
         run: uv run python scripts/check_repo_integrity.py
-      - name: Run fast unit tests
-        run: uv run pytest -m "not slow"
       - name: Run Rust broker workspace tests
         run: cargo test --workspace
       - name: Typecheck and test Flywheel Worker
@@ -57,7 +93,7 @@ jobs:
 
   deploy-flywheel:
     if: github.ref == 'refs/heads/main'
-    needs: test
+    needs: [test, checks]
     runs-on: ubuntu-latest
     concurrency:
       group: apin-flywheel-deploy
@@ -70,6 +106,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: flywheel/package-lock.json
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
