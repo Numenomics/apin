@@ -314,7 +314,12 @@ def run_cmdstan_baseline(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile=hw_profile,
         parent_clock_used=True,
-        extra=(("stan_threads", "true" if stan_threads else "false"), ("metric", metric)),
+        extra=(
+            ("stan_threads", "true" if stan_threads else "false"),
+            ("metric", metric),
+            ("adapt_delta", "default(0.8)" if adapt_delta is None else f"{float(adapt_delta):g}"),
+            ("max_treedepth", "default(10)" if max_treedepth is None else str(int(max_treedepth))),
+        ),
     )
 
     root = discover_cmdstan_path(cmdstan_path)

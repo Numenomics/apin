@@ -62,6 +62,18 @@ def build_diamonds_pool() -> dict[str, Any]:
     }
 
 
+def bym2_canonical_scoring_names(n_tracts: int = 1921, n_grid: int = 20) -> list[str]:
+    """Canonical 43D scoring subspace for 3845D `bym2_offset_only`:
+    all 3 global hyperparameters (`beta0`, `sigma`, `rho`) plus 20 evenly-spaced
+    heterogeneous (`theta.k`) and 20 evenly-spaced spatial (`phi.k`) tract effects.
+
+    Every entry is an exact Stan `parameters`-block name present in `models/reference/bym2_offset_only.json`,
+    enabling full unshrunk covariance whitening (`M=2500 >> D+2=45`) and `< 0.05 SD` drift within 1 MiB.
+    """
+    idx = np.linspace(1, int(n_tracts), int(n_grid), dtype=int).tolist()
+    return ["beta0", "sigma", "rho", *[f"theta.{k}" for k in idx], *[f"phi.{k}" for k in idx]]
+
+
 def rebuild_local_grade_b(
     model_name: str,
     *,
@@ -75,6 +87,7 @@ def rebuild_local_grade_b(
     pool_chains: int = 10,
     pool_draws_per_chain: int = 250,
     pool_dtype: Any = np.float32,
+    pool_param_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Sample `model_name` with CmdStan, verify 0 disputes + 0 divs, write ref JSON + compact pool."""
     import cmdstanpy
@@ -175,12 +188,14 @@ def rebuild_local_grade_b(
 
         # Save compact split-half chain pool under models/reference/posteriordb/pdb_<model>.npz
         # Use the last `pool_chains` chains (independent of the pilot slice).
-        pool_src = arr_cnd[-pool_chains:, :, :]
+        keep_names = list(pool_param_names) if pool_param_names is not None else list(ref.names)
+        keep_idx = [param_names.index(n) for n in keep_names]
+        pool_src = arr_cnd[-pool_chains:, :, :][:, :, keep_idx]
         step_idx = np.linspace(0, pool_src.shape[1] - 1, min(pool_draws_per_chain, pool_src.shape[1]), dtype=np.int64)
         pool_arr = pool_src[:, step_idx, :].astype(pool_dtype)
         POOL_DIR.mkdir(parents=True, exist_ok=True)
         pool_path = POOL_DIR / f"pdb_{m.name}.npz"
-        np.savez_compressed(pool_path, chains=pool_arr, param_names=ref.names)
+        np.savez_compressed(pool_path, chains=pool_arr, param_names=keep_names)
         assert pool_path.stat().st_size <= 1_048_576, f"{pool_path} exceeds 1 MiB: {pool_path.stat().st_size}"
 
         return {
@@ -238,8 +253,9 @@ def main() -> int:
                 seed=2026082,
                 parallel_chains=args.parallel_chains,
                 pool_chains=10,
-                pool_draws_per_chain=12,
-                pool_dtype=np.float16,
+                pool_draws_per_chain=500,
+                pool_dtype=np.float32,
+                pool_param_names=bym2_canonical_scoring_names(),
             )
         else:
             raise ValueError(f"unknown promoted model {name!r}")

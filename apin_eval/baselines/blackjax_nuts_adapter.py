@@ -6,6 +6,7 @@ Uses `blackjax.window_adaptation(blackjax.nuts, logp)` for warmup/adaptation and
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
@@ -56,6 +57,7 @@ def run_blackjax_nuts(
     cpu_cores_pinned: int = 1,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad`, then run BlackJAX window-adapted NUTS."""
+    os.environ.setdefault("JAX_ENABLE_X64", "1")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     jnp = import_optional("jax.numpy")

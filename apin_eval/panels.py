@@ -1404,7 +1404,7 @@ def _reference_panel_case(case_id: str, seed: int, block: int = 0) -> PanelCase:
     if pdb:
         chains_a, chains_b = target.halves(block)
         a, b = np.vstack(chains_a), np.vstack(chains_b)
-        block_size = 100
+        block_size = min(100, max(10, chains_a.shape[1] // 4))
     elif hasattr(target, "sample_exact"):
         a, b = _sample_exact_reference(target, rng)
         chains_a = a[None, :, :]

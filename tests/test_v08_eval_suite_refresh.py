@@ -23,9 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from apin_eval import eval_orchestrator as co
-from apin_eval.baselines import _jax_lane, _meter, cmdstan, numpyro_adapter, stanli, walnutpie_adapter
+from apin_eval import eval_orchestrator as co, panels
+from apin_eval.baselines import _jax_lane, _meter, blackjax_nuts_adapter, cmdstan, numpyro_adapter, stanli, walnutpie_adapter
 from apin_eval.posteriordb_targets import ALL_PDB_CASE_IDS, PDB_V08_PROMOTED_CASE_IDS, get_posteriordb_target
+from apin_eval.referee_v2 import RefereeSecret
 from apin_eval.split_registry import load_split_registry
 from apin_eval.v08_suite import (
     V08_ALL_ACTIVE_CASE_IDS,
@@ -71,7 +72,7 @@ def test_walnutpie_baseline_fixes_min_sampling_iter_to_requested_samples() -> No
         return [np.zeros((kw["max_sampling_iter"], num_params), dtype=np.float64) for _ in range(num_chains)]
 
     mock_wp = SimpleNamespace(__version__="0.0.2", walnuts_pyfunc=fake_pyfunc)
-    sub, _ = walnutpie_adapter.run_walnutpie_baseline(
+    sub, metrics = walnutpie_adapter.run_walnutpie_baseline(
         case_id="test_wp",
         dim=3,
         access_contract="blackbox",
@@ -82,6 +83,7 @@ def test_walnutpie_baseline_fixes_min_sampling_iter_to_requested_samples() -> No
         walnutpie_module=mock_wp,
     )
     assert sub.status == "ok"
+    assert metrics.divergences is None
     assert captured["min_sampling_iter"] == 600
     assert captured["max_sampling_iter"] == 600
     assert captured["max_warmup_iter"] == 300
@@ -233,6 +235,14 @@ def test_numpyro_and_cmdstan_practitioner_hyperparameter_knobs() -> None:
     assert sig_cs.parameters["adapt_delta"].default is None
     assert sig_cs.parameters["max_treedepth"].default is None
 
+    # Verify blackjax_nuts_adapter sets JAX_ENABLE_X64=1 before importing jax.
+    src_bj = Path(blackjax_nuts_adapter.__file__).read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("JAX_ENABLE_X64", "1")' in src_bj
+
+    # Verify cmdstan protocol.extra records adapt_delta and max_treedepth.
+    src_cs = Path(cmdstan.__file__).read_text(encoding="utf-8")
+    assert '"adapt_delta"' in src_cs and '"max_treedepth"' in src_cs
+
 
 # ---------------------------------------------------------------------------
 # 2. v0.8 Active Boards & 9 Pruned Targets
@@ -267,11 +277,14 @@ def test_v08_prunes_9_retired_targets_and_retains_2_bnns() -> None:
         assert resolved == split
         assert got == expected
 
-    # Zero family leakage across v0.8 public vs holdout splits.
+    # Zero family leakage and split consistency across v0.8 public vs holdout splits.
     reg = load_split_registry()
     reg.check_no_leakage(V08_HEADLINE_SPLITS["v08_dev"], V08_HEADLINE_SPLITS["v08_val"])
     reg.check_no_leakage(V08_HEADLINE_SPLITS["v08_dev"], V08_HEADLINE_SPLITS["v08_holdout"])
     reg.check_no_leakage(V08_HEADLINE_SPLITS["v08_posteriordb"], V08_HEADLINE_SPLITS["v08_posteriordb_holdout"])
+    for cid in V08_HEADLINE_SPLITS["v08_posteriordb_holdout"]:
+        entry = reg.get(cid)
+        assert entry.split == "holdout" and entry.bench == "held-out", (cid, entry)
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +302,7 @@ def test_reference_summarise_disjoint_pilot_eliminates_highd_mp_false_disputes()
 
 
 @pytest.mark.parametrize("cid", PDB_V08_PROMOTED_CASE_IDS)
-def test_promoted_models_are_grade_b_with_valid_pools_and_numpy_jax_mirror(cid: str, tmp_path: Path) -> None:
+def test_promoted_models_are_grade_b_with_scorable_pools_and_numpy_jax_mirror(cid: str) -> None:
     model_name = cid.removeprefix("pdb_")
     reg = load_split_registry()
     entry = reg.get(cid)
@@ -298,12 +311,41 @@ def test_promoted_models_are_grade_b_with_valid_pools_and_numpy_jax_mirror(cid: 
     ref = reference.load(model_name)
     assert ref is not None and not reference.disputed(ref).any()
 
+    pool_path = ROOT / "models" / "reference" / "posteriordb" / f"{cid}.npz"
+    assert pool_path.is_file() and pool_path.stat().st_size <= 1_048_576
     target = get_posteriordb_target(cid)
     assert target.dim == models.ALL_PDB_DIMENSIONS[cid]
     assert target.chains.shape[2] == len(target.param_names)
 
-    # Check JAX mirror on NumPy backend using actual data (fetched from pinned submodule if needed).
+    # Verify mean and SD of the shipped pool agree closely (< 0.05 SD median, < 0.15 SD max)
+    # with the full Grade B reference summary JSON across every scored coordinate.
+    flat = target.chains.reshape(-1, len(target.param_names))
+    name_to_ref_idx = {n: i for i, n in enumerate(ref.names)}
+    mean_drifts = []
+    sd_drifts = []
+    for j, pname in enumerate(target.param_names):
+        ri = name_to_ref_idx[pname]
+        ref_loc = float(ref.loc[ri])
+        ref_scale = float(ref.scale[ri])
+        mean_drifts.append(abs(float(flat[:, j].mean()) - ref_loc) / ref_scale)
+        sd_drifts.append(abs(float(flat[:, j].std(ddof=1)) - ref_scale) / ref_scale)
+    assert float(np.median(mean_drifts)) < 0.05, f"{cid} median mean drift {np.median(mean_drifts):.4f}"
+    assert float(np.max(mean_drifts)) < 0.15, f"{cid} max mean drift {np.max(mean_drifts):.4f}"
+    assert float(np.median(sd_drifts)) < 0.05, f"{cid} median sd drift {np.median(sd_drifts):.4f}"
+
+    # Actually execute BOTH RefereeV2 construction AND panels._reference_panel_case end-to-end!
+    secret = RefereeSecret(b"v08-promoted-scoring-test-secret!")
+    referee = target.referee(n_draws=256, secret=secret, n_null=20)
+    assert referee.transform.dim == len(target.param_names)
+    pcase = panels._reference_panel_case(cid, seed=0)
+    assert pcase.case_id == cid and len(pcase.case_spec.coord_refs) == len(target.param_names)
+
+    # Check JAX mirror on NumPy backend without triggering any network fetch in offline CI.
     m = models.load()[model_name]
+    cached_data = models.cache_dir() / f"{m.data_name}.json"
+    local_zip = ROOT / "upstream" / "posteriordb" / "posterior_database" / "data" / "data" / f"{m.data_name}.json.zip"
+    if not (m.data_shipped or cached_data.is_file() or local_zip.is_file()):
+        pytest.skip(f"offline CI without posteriordb submodule or cached {m.data_name}.json")
     data_path = m.data_file(fetch=True)
     data = json.loads(data_path.read_text(encoding="utf-8"))
     fn = _jax_lane.jax_bundle_logp(cid, data, jnp=np)
@@ -340,5 +382,9 @@ def test_v08_num_twins_and_parity_receipts_pass() -> None:
         assert rec["passed"] is True, f"parity receipt failed for {cid}: {rec}"
         assert rec["max_lp_rel_err"] < 1e-10
         assert rec["max_grad_rel_err"] < 1e-10
+        assert rec["native_grad_max_rel_err"] is not None, f"missing native-regime grad check for {cid}"
+        if cid == "radon_varying_slopes":
+            assert rec["native_vs_bb_max_err"] is not None and rec["native_vs_bb_max_err"] < 1e-10
+            assert rec["native_grad_max_rel_err"] < 1e-6
         num_file = ROOT / "models" / "num" / f"{rec['model']}.num"
         assert num_file.is_file(), f"missing .num file {num_file}"

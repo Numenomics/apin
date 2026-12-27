@@ -76,7 +76,7 @@ class WalnutpieRunMetrics:
     total_seconds: float
     n_chains: int
     n_draws: int
-    divergences: int
+    divergences: int | None
     protocol: BaselineProtocolMetadata
 
 
@@ -202,7 +202,8 @@ def run_walnutpie_baseline(
         total_s = time.perf_counter() - t_total_0
         wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
 
-        divergences = int(getattr(res, "divergences", 0) or 0)
+        raw_div = getattr(res, "divergences", None)
+        divergences = None if raw_div is None else int(raw_div)
         return (
             RunSubmission(
                 case_id=case_id,
@@ -243,7 +244,7 @@ def run_walnutpie_baseline(
                 total_seconds=float(total_s),
                 n_chains=int(chains),
                 n_draws=0,
-                divergences=0,
+                divergences=None,
                 protocol=protocol,
             ),
         )

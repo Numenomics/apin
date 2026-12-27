@@ -51,10 +51,12 @@ class PosteriorDBTarget:
         from .referee_v2 import RefereeV2, block_bootstrap_sampler
 
         a, b = self.halves(0)
+        calib, ev = np.vstack(a), np.vstack(b)
         return RefereeV2.build(
             case_id=self.case_id, n_draws=n_draws, secret=secret, n_null=n_null, null_seed=18,
-            ref_calib=np.vstack(a), ref_eval=np.vstack(b), null_sampler=block_bootstrap_sampler(a),
+            ref_calib=calib, ref_eval=ev, null_sampler=block_bootstrap_sampler(a),
             shared_reference=False,
+            shrink_cov=calib.shape[0] < calib.shape[1] + 2,
         )
 
     def block_references(self, ref, n_blocks):
@@ -145,12 +147,29 @@ def load_pool(path: Path, expected_names: list[str]) -> PosteriorDBTarget:
         chains = np.asarray(pool["chains"], dtype=np.float64)
         names = tuple(pool["param_names"].tolist())
     is_legacy = case_id in PDB_CASE_IDS
-    valid_shape = (
-        chains.shape == (10, 1000, len(names))
-        if is_legacy
-        else (chains.ndim == 3 and chains.shape[0] >= 4 and chains.shape[0] % 2 == 0 and chains.shape[1] >= 10 and chains.shape[2] == len(names))
-    )
-    if names != tuple(expected_names) or not valid_shape or not np.isfinite(chains).all():
+    expected_tuple = tuple(expected_names)
+    if is_legacy:
+        names_ok = names == expected_tuple
+        valid_shape = chains.shape == (10, 1000, len(names))
+    else:
+        # High-dimensional targets (>500D, e.g. 3845D BYM2) may score on a canonical named
+        # coordinate subspace (subset of `expected_names`, analogous to BNN predictive space)
+        # so both RefereeV2 whitening (M >= D + 2) and panel MMD calibration (>= 192/half)
+        # remain well-conditioned and < 0.05 SD drift within the 1 MiB archive limit.
+        names_ok = (
+            names == expected_tuple
+            if len(expected_tuple) <= 500
+            else (len(names) >= 16 and len(names) == len(set(names)) and set(names).issubset(expected_tuple))
+        )
+        half_draws = (chains.shape[0] // 2) * chains.shape[1] if chains.ndim == 3 else 0
+        valid_shape = (
+            chains.ndim == 3
+            and chains.shape[0] >= 4
+            and chains.shape[0] % 2 == 0
+            and half_draws >= 256
+            and chains.shape[2] == len(names)
+        )
+    if not names_ok or not valid_shape or not np.isfinite(chains).all():
         raise ValueError(f"{case_id}: invalid reference names or chains {chains.shape}")
     chains.flags.writeable = False
     return PosteriorDBTarget(case_id, names, chains)

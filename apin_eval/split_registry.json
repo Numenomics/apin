@@ -88,8 +88,8 @@
   {
    "target_id": "radon_variable_intercept_slope_noncentered",
    "source": "models/manifest.json",
-   "family_key": "radon_hierarchical",
-   "split": "dev",
+   "family_key": "radon_varying_intercept_slope",
+   "split": "holdout",
    "reference_grade": "B",
    "grade_note": "local CmdStan 2.40 reference (24 chains, 0 divs, Rhat<=1.0008, ESS>=16563); split halves agree (BH, alpha=0.01)",
    "bench": "held-out"

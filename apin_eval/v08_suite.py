@@ -14,9 +14,11 @@ while defining the pruned and refreshed v0.8 headline boards:
     `bnn_diabetes_tanh3` (regression) + `friends_breast_cancer_bnn` (259D classification).
 - **3 promoted shipped models** (Grade B split-half verified references + JAX FP64 + `.num`):
     `pdb_diamonds` (replaces `pdb_blr`),
-    `pdb_radon_variable_intercept_slope_noncentered` (N=919, J=85, D=175; paired with
-    correlated LKJ `models/num/radon_varying_slopes.num`),
-    `pdb_bym2_offset_only` (spatial ICAR + soft zero-sum).
+    `pdb_radon_variable_intercept_slope_noncentered` (N=919, J=85, D=175 independent slopes with
+    matching 175D `models/num/radon_variable_intercept_slope_noncentered.num`; distinct from the
+    separate 176D correlated-LKJ showcase `models/num/radon_varying_slopes.num`),
+    `pdb_bym2_offset_only` (3845D spatial ICAR + soft zero-sum, scored on its canonical 43D
+    global-hyperparameter + 20-tract `theta`/`phi` subspace).
 """
 
 from __future__ import annotations

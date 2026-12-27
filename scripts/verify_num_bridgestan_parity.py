@@ -447,6 +447,105 @@ def _verify_one_model(
             )
         native_vs_bb_max_err = max(errs)
         native_grad_max_rel_err = max(g_errs)
+    elif case_id == "radon_varying_slopes":
+        # Verify Pass 4 exact analytical marginalization of 85 correlated group vectors (176D -> 6D):
+        # y_g | mu, Sigma, sigma ~ N(X_g mu, X_g Sigma X_g^T + sigma^2 I_{n_g}), plus central FD grad check.
+        data_obj = json.loads(data_path.read_text(encoding="utf-8"))
+        X_all = np.asarray(data_obj["X"], dtype=np.float64)
+        y_all = np.asarray(data_obj["y"], dtype=np.float64)
+        grp_all = np.asarray(data_obj["group"], dtype=np.int64)
+        n_groups = int(data_obj["Group"])
+        group_slices = [(X_all[grp_all == g], y_all[grp_all == g]) for g in range(1, n_groups + 1)]
+        red_pts = [
+            [1.2, -0.5, -0.4, -0.8, 0.25, -0.3],
+            [0.8, -0.9, -0.2, -0.5, -0.4, -0.2],
+            [1.5, -0.2, -0.6, -1.0, 0.1, -0.5],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ]
+        # Build central FD points around red_pts[0] to verify native 6D gradient too.
+        h_fd = 1e-6
+        fd_pts = []
+        for j in range(nat_reduced_dim):
+            qp = list(red_pts[0]); qp[j] += h_fd
+            qm = list(red_pts[0]); qm[j] -= h_fd
+            fd_pts.append(qp)
+            fd_pts.append(qm)
+        nat_rep = _probe_num_bench(
+            num_bench,
+            ["--num-model", str(num_path), "--regime", "native"],
+            num_data_path,
+            red_pts + fd_pts,
+            rebase_1based=rebase_1based,
+        )
+        half_log_2pi = 0.5 * math.log(2.0 * math.pi)
+        errs = []
+        for idx_p, pt in enumerate(red_pts):
+            mu_v = np.array([pt[0], pt[1]], dtype=np.float64)
+            lt0, lt1, y_om, lsig = pt[2], pt[3], pt[4], pt[5]
+            t0_v, t1_v, sig_v = math.exp(lt0), math.exp(lt1), math.exp(lsig)
+            rho = math.tanh(y_om)
+            a_om = abs(y_om)
+            lsech = -(a_om + math.log1p(math.exp(-2.0 * a_om)) - math.log(2.0))
+            sech = math.exp(lsech)
+            L_cov = np.array([[t0_v, 0.0], [t1_v * rho, t1_v * sech]], dtype=np.float64)
+            Sigma = L_cov @ L_cov.T
+            lp_exact = (
+                -0.5 * float(np.sum((mu_v / 5.0) ** 2)) - 2.0 * (math.log(5.0) + half_log_2pi)
+                - 0.5 * ((t0_v / 2.0) ** 2 + (t1_v / 2.0) ** 2) - 2.0 * (math.log(2.0) + half_log_2pi)
+                + 2.0 * math.log(2.0) + lt0 + lt1
+                + math.log(0.75) + 4.0 * lsech
+                - 0.5 * (sig_v / 2.0) ** 2 - (math.log(2.0) + half_log_2pi) + math.log(2.0) + lsig
+            )
+            for X_g, y_g in group_slices:
+                r_g = y_g - X_g @ mu_v
+                C_g = X_g @ Sigma @ X_g.T + (sig_v * sig_v) * np.eye(len(y_g))
+                L_g = np.linalg.cholesky(C_g)
+                w_g = np.linalg.solve(L_g, r_g)
+                lp_exact += (
+                    -len(y_g) * half_log_2pi
+                    - float(np.sum(np.log(np.diag(L_g))))
+                    - 0.5 * float(np.sum(w_g * w_g))
+                )
+            got_lp, _ = _assert_finite_probe(nat_rep["probes"][idx_p], f"{case_id}[{idx_p}].nat_6d")
+            errs.append(_assert_finite_scalar(abs(got_lp - lp_exact) / max(1.0, abs(lp_exact)), f"{case_id}[{idx_p}].nat_6d_lp"))
+        _, g_ad = _assert_finite_probe(nat_rep["probes"][0], f"{case_id}.nat_6d_ad")
+        g_fd = np.zeros(nat_reduced_dim, dtype=np.float64)
+        for j in range(nat_reduced_dim):
+            lp_p, _ = _assert_finite_probe(nat_rep["probes"][len(red_pts) + 2 * j], f"{case_id}.nat_6d_fdp[{j}]")
+            lp_m, _ = _assert_finite_probe(nat_rep["probes"][len(red_pts) + 2 * j + 1], f"{case_id}.nat_6d_fdm[{j}]")
+            g_fd[j] = (lp_p - lp_m) / (2.0 * h_fd)
+        native_vs_bb_max_err = max(errs)
+        native_grad_max_rel_err = _assert_finite_scalar(
+            float(np.max(np.abs(g_ad - g_fd)) / max(1.0, float(np.max(np.abs(g_fd))))),
+            f"{case_id}.nat_6d_grad_fd",
+        )
+    else:
+        # Generic reduced-model check: verify native AD gradient matches central finite differences.
+        q0 = np.zeros(nat_reduced_dim, dtype=np.float64)
+        h_fd = 1e-6
+        fd_pts = [q0.tolist()]
+        for j in range(nat_reduced_dim):
+            qp = q0.copy(); qp[j] += h_fd
+            qm = q0.copy(); qm[j] -= h_fd
+            fd_pts.append(qp.tolist())
+            fd_pts.append(qm.tolist())
+        nat_rep = _probe_num_bench(
+            num_bench,
+            ["--num-model", str(num_path), "--regime", "native"],
+            num_data_path,
+            fd_pts,
+            rebase_1based=rebase_1based,
+        )
+        _, g_ad = _assert_finite_probe(nat_rep["probes"][0], f"{case_id}.nat_red_ad")
+        g_fd = np.zeros(nat_reduced_dim, dtype=np.float64)
+        for j in range(nat_reduced_dim):
+            lp_p, _ = _assert_finite_probe(nat_rep["probes"][1 + 2 * j], f"{case_id}.nat_red_fdp[{j}]")
+            lp_m, _ = _assert_finite_probe(nat_rep["probes"][2 + 2 * j], f"{case_id}.nat_red_fdm[{j}]")
+            g_fd[j] = (lp_p - lp_m) / (2.0 * h_fd)
+        native_grad_max_rel_err = _assert_finite_scalar(
+            float(np.max(np.abs(g_ad - g_fd)) / max(1.0, float(np.max(np.abs(g_fd))))),
+            f"{case_id}.nat_red_grad_fd",
+        )
 
     # Check Regime 2 (`--stan-import`) if supported (BOTH logp AND gradient!).
     # Only genuine `stan-import` rejection errors on the metadata probe may classify as
@@ -566,6 +665,7 @@ def _verify_one_model(
     def _ok_bound(val: float | None, limit: float) -> bool:
         return val is None or (math.isfinite(val) and val <= limit)
 
+    nat_grad_limit = 1e-6 if nat_reduced_dim != bs_dim and case_id != "pdb_eight_schools_centered" else 1e-10
     passed = (
         math.isfinite(max_lp_rel_err)
         and max_lp_rel_err <= tol
@@ -575,7 +675,7 @@ def _verify_one_model(
         and max_theta_err <= 1e-11
         and _ok_bound(native_fd_max_rel_err, 1e-6)
         and _ok_bound(native_vs_bb_max_err, 1e-10)
-        and _ok_bound(native_grad_max_rel_err, 1e-10)
+        and _ok_bound(native_grad_max_rel_err, nat_grad_limit)
         and ported_status != "mismatch"
     )
 
@@ -755,16 +855,25 @@ def _build_v08_extra_specs(cache_root: Path) -> list[dict[str, Any]]:
         }
     )
 
-    # 5. Six friends_v06 native .num twins (canonical A=I, b=0 bundles)
-    for cid in FRIENDS_V06_NUM_CASES:
+    # 5. Six friends_v06 native .num twins (non-identity salted affine (A, b, log|det A|) bundles
+    #    so the `u = A @ z + b` transform and Jacobian are genuinely exercised against BridgeStan;
+    #    7th model `friends_pk_ode_hier` awaits upstream general ODE lowering `numenomics#202`).
+    for idx_f, cid in enumerate(FRIENDS_V06_NUM_CASES):
         t = get_friends_v06_target(cid)
         bdir = cache_root / cid
         stan_p = bdir / "model.stan"
         data_p = bdir / "data.json"
+        rng_f = np.random.default_rng(20260850 + idx_f)
+        q_mat, r_mat = np.linalg.qr(rng_f.standard_normal((t.dim, t.dim)))
+        q_mat *= np.sign(np.diag(r_mat))[None, :]
+        scales = np.exp(rng_f.uniform(math.log(0.75), math.log(1.30), size=t.dim))
+        A_salted = q_mat * scales[None, :]
+        b_salted = rng_f.uniform(-0.25, 0.25, size=t.dim)
+        log_det_A = float(np.sum(np.log(scales)))
         _write_if_changed(stan_p, FRIENDS_V06_STAN_PROGRAMS[cid])
         _write_if_changed(
             data_p,
-            json.dumps(friends_v06_bundle_data(cid, np.eye(t.dim), np.zeros(t.dim), 0.0, target=t)),
+            json.dumps(friends_v06_bundle_data(cid, A_salted, b_salted, log_det_A, target=t)),
         )
         specs.append(
             {
