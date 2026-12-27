@@ -47,6 +47,16 @@ V08_PROMOTED_PDB_CASE_IDS: tuple[str, ...] = (
     "pdb_bym2_offset_only",
 )
 
+V08_ORTHOGONAL_CASE_IDS: tuple[str, ...] = (
+    "pdb_varying_intercepts",
+    "pdb_stochastic_volatility",
+    "pdb_roaches_zinb",
+    "pdb_r2d2m2_multilevel",
+    "pdb_gdsem_heteroscedastic",
+    "pdb_mv_regression_lkj",
+    "pdb_multinomial_hier",
+)
+
 V08_DEV_CASE_IDS: tuple[str, ...] = (
     "exact_multimodal_4d",
     "exact_student_t_4d",
@@ -90,6 +100,7 @@ V08_HEADLINE_SPLITS: dict[str, tuple[str, ...]] = {
     "v08_bnn": V08_BNN_CASE_IDS,
     "v08_posteriordb": V08_PDB_PUBLIC_CASE_IDS,
     "v08_posteriordb_holdout": V08_PDB_HOLDOUT_CASE_IDS,
+    "v08_orthogonal": V08_ORTHOGONAL_CASE_IDS,
 }
 
 V08_PUBLIC_CASE_IDS: tuple[str, ...] = (
@@ -98,6 +109,7 @@ V08_PUBLIC_CASE_IDS: tuple[str, ...] = (
     + V08_APPLIED_V06_CASE_IDS
     + V08_BNN_CASE_IDS
     + V08_PDB_PUBLIC_CASE_IDS
+    + V08_ORTHOGONAL_CASE_IDS
 )
 V08_SEALED_HOLDOUT_CASE_IDS: tuple[str, ...] = (
     V08_VAL_CASE_IDS
@@ -124,6 +136,7 @@ V08_HEADLINE_BOARDS: tuple[V08BoardSpec, ...] = (
     V08BoardSpec("v08_applied_v06", "v0.8 Textbook Compute-Bound (7 models)", V08_APPLIED_V06_CASE_IDS, "funnel"),
     V08BoardSpec("v08_bnn", "v0.8 Bayesian Neural Networks (2 models)", V08_BNN_CASE_IDS, "bnn"),
     V08BoardSpec("v08_posteriordb", "v0.8 PosteriorDB Public (6 models)", V08_PDB_PUBLIC_CASE_IDS, "hierarchical"),
+    V08BoardSpec("v08_orthogonal", "v0.8 Orthogonal Corpus (7 models)", V08_ORTHOGONAL_CASE_IDS, "multivariate"),
     V08BoardSpec("v08_frontier", "v0.8 General Posterior Headline", V08_PUBLIC_CASE_IDS, "generalist", True),
 )
 
@@ -143,6 +156,7 @@ __all__ = [
     "V08_HEADLINE_BOARDS",
     "V08_HEADLINE_SPLITS",
     "V08_HOLDOUT_CASE_IDS",
+    "V08_ORTHOGONAL_CASE_IDS",
     "V08_PDB_HOLDOUT_CASE_IDS",
     "V08_PDB_PUBLIC_CASE_IDS",
     "V08_PROMOTED_PDB_CASE_IDS",

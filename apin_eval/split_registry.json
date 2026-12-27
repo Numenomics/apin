@@ -669,6 +669,69 @@
    "reference_grade": "B",
    "grade_note": "8 tempered SMC runs, log evidence sd 0.05, split halves agree in predictive space",
    "bench": "public"
+  },
+  {
+   "target_id": "varying_intercepts",
+   "source": "models/manifest.json",
+   "family_key": "v08_varying_intercepts_logit_glm",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
+  },
+  {
+   "target_id": "stochastic_volatility",
+   "source": "models/manifest.json",
+   "family_key": "v08_stochastic_volatility_ar1",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
+  },
+  {
+   "target_id": "roaches_zinb",
+   "source": "models/manifest.json",
+   "family_key": "v08_roaches_zinb_count_mixture",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
+  },
+  {
+   "target_id": "r2d2m2_multilevel",
+   "source": "models/manifest.json",
+   "family_key": "v08_r2d2m2_simplex_multilevel",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
+  },
+  {
+   "target_id": "gdsem_heteroscedastic",
+   "source": "models/manifest.json",
+   "family_key": "v08_gdsem_latent_heteroscedasticity",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
+  },
+  {
+   "target_id": "mv_regression_lkj",
+   "source": "models/manifest.json",
+   "family_key": "v08_mv_regression_lkj_residual",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
+  },
+  {
+   "target_id": "multinomial_hier",
+   "source": "models/manifest.json",
+   "family_key": "v08_multinomial_hier_categorical",
+   "split": "dev",
+   "reference_grade": "B",
+   "grade_note": "24-chain CmdStan split-half verified reference (disjoint PCA pilot, 0 BH disputes, 0 divs)",
+   "bench": "public"
   }
  ]
 }

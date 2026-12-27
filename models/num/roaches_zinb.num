@@ -1,0 +1,38 @@
+fn nb2_log_lpmf(y_val: real, eta: real, phi: real) -> real {
+    log_phi = log(phi)
+    m = select(eta > log_phi, eta, log_phi)
+    log_mu_plus_phi = m + log(exp(eta - m) + exp(log_phi - m))
+    lgamma(y_val + phi) - lgamma(y_val + 1.0) - lgamma(phi)
+        + y_val * (eta - log_mu_plus_phi)
+        + phi * (log_phi - log_mu_plus_phi)
+}
+
+model roaches_zinb[N, seq K = 3, B](
+    X: real[N, K],
+    log_exposure: real[N],
+    building: index[B][N],
+    y: int[N]
+) {
+    alpha ~ normal(0, 2.5)
+    beta: real[K] ~ normal(0, 1.5)
+    sigma_b: positive ~ exponential(1)
+    z_b: real[B] ~ normal(0, 1)
+    phi: positive ~ exponential(1)
+    alpha_zi ~ normal(-1, 1.5)
+    beta_zi_trt ~ normal(0, 1.5)
+
+    u_b = sigma_b * z_b
+    xb = X @ beta
+    plate i in N {
+        eta_i = alpha + xb[i] + u_b[building[i]] + log_exposure[i]
+        zi_eta_i = alpha_zi + beta_zi_trt * X[i, 1]
+        theta_zi_i = sigmoid(zi_eta_i)
+        lp_nb0 = nb2_log_lpmf(0.0, eta_i, phi)
+        lp_nb_y = nb2_log_lpmf(y[i], eta_i, phi)
+        potential(alpha, beta, sigma_b, z_b, phi, alpha_zi, beta_zi_trt) += select(
+            y[i] == 0,
+            log_mix(theta_zi_i, 0.0, lp_nb0),
+            -log1p_exp(zi_eta_i) + lp_nb_y
+        )
+    }
+}

@@ -1,0 +1,25 @@
+model mv_regression_lkj[N, J, seq K = 3, seq M = 3](
+    X: real[N, K],
+    group: index[J][N],
+    Y: real[N, M]
+) {
+    alpha: real[M] ~ normal(0, 2)
+    plate k in K {
+        beta[k]: real[M] ~ normal(0, 1.5)
+    }
+    tau_u: positive[M] ~ exponential(1)
+    L_u: chol_corr[M] ~ lkj_corr_chol(2)
+    plate j in J {
+        z_u[j]: real[M] ~ normal(0, 1)
+    }
+    sigma_y: positive[M] ~ exponential(1)
+    L_y: chol_corr[M] ~ lkj_corr_chol(2)
+
+    L_cov_u = diag(tau_u) @ L_u
+    L_cov_y = diag(sigma_y) @ L_y
+    xb = X @ beta
+    plate i in N {
+        u_i = L_cov_u @ z_u[group[i]]
+        observe Y[i] ~ mv_normal_chol(alpha + xb[i] + u_i, L_cov_y)
+    }
+}

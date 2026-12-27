@@ -183,8 +183,13 @@ def case_parity_spec(case_id: str, dim: int, seed: int) -> tuple[np.ndarray, flo
     if case_id == "pdb_lotka_volterra":
         center = np.array([-0.60, -3.58, -0.22, -3.73, 3.53, 1.78, -1.39, -1.38], dtype=np.float64)
         return parity_points(dim, seed=seed, scale=0.15, center=center), 1e-4, 1e-3
-    if case_id == "pdb_bym2_offset_only":
-        # Poisson-log likelihood overflows exp(eta) when unconstrained log-sigma * max(theta) > 709;
+    if case_id in (
+        "pdb_bym2_offset_only",
+        "pdb_stochastic_volatility",
+        "pdb_roaches_zinb",
+        "pdb_gdsem_heteroscedastic",
+    ):
+        # Exponential/log-scale likelihoods overflow exp(eta) on large unconstrained draws;
         # scale=0.3 exercises the full unconstrained geometry while staying strictly finite in FP64.
         return parity_points(dim, seed=seed, scale=0.3), LP_TOL, GRAD_TOL
     return parity_points(dim, seed=seed), LP_TOL, GRAD_TOL
@@ -321,6 +326,13 @@ _POSTERIORDB_CASES: frozenset[str] = frozenset(
         "pdb_diamonds",
         "pdb_radon_variable_intercept_slope_noncentered",
         "pdb_bym2_offset_only",
+        "pdb_varying_intercepts",
+        "pdb_stochastic_volatility",
+        "pdb_roaches_zinb",
+        "pdb_r2d2m2_multilevel",
+        "pdb_gdsem_heteroscedastic",
+        "pdb_mv_regression_lkj",
+        "pdb_multinomial_hier",
     }
 )
 
@@ -775,6 +787,415 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
             return lp_pois + lp_icar + lp_priors + jac
 
         return bym2
+
+    if case_id == "pdb_varying_intercepts":
+        j_dim = int(data["J"])
+        k_dim = int(data["K"])
+        group = np.asarray(data["group"], dtype=np.int64) - 1
+        X = arr("X")
+        y_sign = jnp.asarray(1.0 - 2.0 * np.asarray(data["y"], dtype=np.float64), dtype=np.float64)
+
+        def varying_intercepts(u: Any) -> Any:
+            mu_alpha = u[0]
+            log_sigma = u[1]
+            sigma_alpha = jnp.exp(log_sigma)
+            z_alpha = u[2 : 2 + j_dim]
+            beta = u[2 + j_dim : 2 + j_dim + k_dim]
+            alpha = mu_alpha + sigma_alpha * z_alpha
+            eta = alpha[group] + X @ beta
+            return (
+                normal_lpdf(mu_alpha, 0.0, 1.5)
+                - sigma_alpha
+                + log_sigma
+                + jnp.sum(normal_lpdf(z_alpha, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(beta, 0.0, 2.0))
+                - jnp.sum(sp(y_sign * eta))
+            )
+
+        return varying_intercepts
+
+    if case_id == "pdb_stochastic_volatility":
+        t_len = int(data["T"])
+        y = arr("y")
+        beta_const = float(gammaln(20.0) - gammaln(18.0) - gammaln(2.0))
+        log_2 = math.log(2.0)
+
+        if is_jax:
+            import jax as _jax
+
+            def sv(u: Any) -> Any:
+                mu = u[0]
+                logit_pu = u[1]
+                log_sigma = u[2]
+                h_std = u[3 : 3 + t_len]
+                log_pu = -sp(-logit_pu)
+                log_1mpu = -sp(logit_pu)
+                phi_unit = jnp.exp(log_pu)
+                one_m_pu = jnp.exp(log_1mpu)
+                phi = 2.0 * phi_unit - 1.0
+                sigma = jnp.exp(log_sigma)
+                h0 = mu + h_std[0] * sigma / jnp.sqrt(4.0 * phi_unit * one_m_pu)
+
+                def step(prev: Any, z_t: Any) -> tuple[Any, Any]:
+                    cur = mu + phi * (prev - mu) + z_t * sigma
+                    return cur, cur
+
+                _, h_rest = _jax.lax.scan(step, h0, h_std[1:])
+                h = jnp.concatenate([h0[None], h_rest])
+                lp_y = jnp.sum(-0.5 * (y * jnp.exp(-0.5 * h)) ** 2 - 0.5 * h - half_log_2pi)
+                return (
+                    normal_lpdf(mu, 0.0, 2.0)
+                    + beta_const
+                    + 18.0 * log_pu
+                    + 2.0 * log_1mpu
+                    + log_2
+                    - 2.0 * sigma
+                    + log_sigma
+                    + jnp.sum(normal_lpdf(h_std, 0.0, 1.0))
+                    + lp_y
+                )
+
+        else:
+
+            def sv(u: Any) -> Any:
+                mu = u[0]
+                logit_pu = u[1]
+                log_sigma = u[2]
+                h_std = u[3 : 3 + t_len]
+                log_pu = -sp(-logit_pu)
+                log_1mpu = -sp(logit_pu)
+                phi_unit = jnp.exp(log_pu)
+                one_m_pu = jnp.exp(log_1mpu)
+                phi = 2.0 * phi_unit - 1.0
+                sigma = jnp.exp(log_sigma)
+                h_list = [mu + h_std[0] * sigma / jnp.sqrt(4.0 * phi_unit * one_m_pu)]
+                for t in range(1, t_len):
+                    h_list.append(mu + phi * (h_list[-1] - mu) + h_std[t] * sigma)
+                h = jnp.asarray(h_list, dtype=np.float64)
+                lp_y = jnp.sum(-0.5 * (y * jnp.exp(-0.5 * h)) ** 2 - 0.5 * h - half_log_2pi)
+                return (
+                    normal_lpdf(mu, 0.0, 2.0)
+                    + beta_const
+                    + 18.0 * log_pu
+                    + 2.0 * log_1mpu
+                    + log_2
+                    - 2.0 * sigma
+                    + log_sigma
+                    + jnp.sum(normal_lpdf(h_std, 0.0, 1.0))
+                    + lp_y
+                )
+
+        return sv
+
+    if case_id == "pdb_roaches_zinb":
+        k_dim = int(data["K"])
+        b_dim = int(data["B"])
+        X_np = np.asarray(data["X"], dtype=np.float64)
+        X = jnp.asarray(X_np, dtype=np.float64)
+        x_trt = jnp.asarray(X_np[:, 1], dtype=np.float64)
+        log_exposure = arr("log_exposure")
+        building = np.asarray(data["building"], dtype=np.int64) - 1
+        y_np = np.asarray(data["y"], dtype=np.float64)
+        y = jnp.asarray(y_np, dtype=np.float64)
+        is_zero = jnp.asarray(y_np == 0.0)
+        lgamma_yp1 = jnp.asarray(gammaln(y_np + 1.0), dtype=np.float64)
+        lgamma_fn = import_optional("jax.scipy.special").gammaln if is_jax else gammaln
+
+        def roaches_zinb(u: Any) -> Any:
+            alpha = u[0]
+            beta = u[1 : 1 + k_dim]
+            log_sb = u[1 + k_dim]
+            z_b = u[2 + k_dim : 2 + k_dim + b_dim]
+            log_phi = u[2 + k_dim + b_dim]
+            alpha_zi = u[3 + k_dim + b_dim]
+            beta_zi_trt = u[4 + k_dim + b_dim]
+
+            sb = jnp.exp(log_sb)
+            phi = jnp.exp(log_phi)
+            eta = alpha + X @ beta + (sb * z_b)[building] + log_exposure
+            zi_eta = alpha_zi + beta_zi_trt * x_trt
+            log_theta = -sp(-zi_eta)
+            log_1m_theta = -sp(zi_eta)
+
+            m = jnp.maximum(eta, log_phi)
+            log_mu_plus_phi = m + jnp.log(jnp.exp(eta - m) + jnp.exp(log_phi - m))
+            lp_nb_all = (
+                lgamma_fn(y + phi)
+                - lgamma_yp1
+                - lgamma_fn(phi)
+                + y * (eta - log_mu_plus_phi)
+                + phi * (log_phi - log_mu_plus_phi)
+            )
+            # Zero-inflated mixture: log(theta + (1 - theta) * exp(lp_nb0))
+            b_term = log_1m_theta + lp_nb_all
+            m0 = jnp.maximum(log_theta, b_term)
+            lp_zero = m0 + jnp.log(jnp.exp(log_theta - m0) + jnp.exp(b_term - m0))
+            lp_obs = jnp.sum(jnp.where(is_zero, lp_zero, b_term))
+            return (
+                normal_lpdf(alpha, 0.0, 2.5)
+                + jnp.sum(normal_lpdf(beta, 0.0, 1.5))
+                - sb
+                + log_sb
+                + jnp.sum(normal_lpdf(z_b, 0.0, 1.0))
+                - phi
+                + log_phi
+                + normal_lpdf(alpha_zi, -1.0, 1.5)
+                + normal_lpdf(beta_zi_trt, 0.0, 1.5)
+                + lp_obs
+            )
+
+        return roaches_zinb
+
+    if case_id == "pdb_r2d2m2_multilevel":
+        k_dim = int(data["K"])
+        j1_dim = int(data["J1"])
+        j2_dim = int(data["J2"])
+        m_dim = int(data["M"])
+        X = arr("X")
+        g1 = np.asarray(data["g1"], dtype=np.int64) - 1
+        g2 = np.asarray(data["g2"], dtype=np.int64) - 1
+        y = arr("y")
+        r2_a = float(data["r2_a"])
+        r2_b = float(data["r2_b"])
+        dir_alpha_np = np.asarray(data["dir_alpha"], dtype=np.float64)
+        dir_alpha = jnp.asarray(dir_alpha_np, dtype=np.float64)
+        beta_r2_const = float(gammaln(r2_a + r2_b) - gammaln(r2_a) - gammaln(r2_b))
+        dir_const = float(gammaln(np.sum(dir_alpha_np)) - np.sum(gammaln(dir_alpha_np)))
+        # Stan 2.36+ isometric log-ratio (forward Helmert) simplex transform
+        H_np = np.zeros((m_dim, m_dim - 1), dtype=np.float64)
+        for j in range(m_dim - 1):
+            w_j = 1.0 / math.sqrt(float((j + 1) * (j + 2)))
+            H_np[: j + 1, j] = w_j
+            H_np[j + 1, j] = -float(j + 1) * w_j
+        H_mat = jnp.asarray(H_np, dtype=np.float64)
+        half_log_m = 0.5 * math.log(float(m_dim))
+
+        def r2d2m2(u: Any) -> Any:
+            intercept = u[0]
+            log_sigma = u[1]
+            logit_r2 = u[2]
+            u_phi = u[3 : 3 + m_dim - 1]
+            off = 3 + m_dim - 1
+            z_beta = u[off : off + k_dim]
+            z_g1 = u[off + k_dim : off + k_dim + j1_dim]
+            z_g2 = u[off + k_dim + j1_dim : off + k_dim + j1_dim + j2_dim]
+
+            sigma = jnp.exp(log_sigma)
+            log_r2 = -sp(-logit_r2)
+            log_1mr2 = -sp(logit_r2)
+            W = jnp.exp(logit_r2)
+
+            z_ilr = H_mat @ u_phi
+            zm = jnp.max(z_ilr)
+            log_phi = z_ilr - (zm + jnp.log(jnp.sum(jnp.exp(z_ilr - zm))))
+            phi = jnp.exp(log_phi)
+            jac_phi = half_log_m + jnp.sum(log_phi)
+
+            lam = sigma * jnp.sqrt(W * phi)
+            beta = lam[:k_dim] * z_beta
+            u1 = lam[k_dim] * z_g1
+            u2 = lam[k_dim + 1] * z_g2
+            mu = intercept + X @ beta + u1[g1] + u2[g2]
+            return (
+                normal_lpdf(intercept, 0.0, 2.0)
+                - sigma
+                + log_sigma
+                + beta_r2_const
+                + r2_a * log_r2
+                + r2_b * log_1mr2
+                + dir_const
+                + jnp.sum((dir_alpha - 1.0) * log_phi)
+                + jac_phi
+                + jnp.sum(normal_lpdf(z_beta, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(z_g1, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(z_g2, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(y, mu, sigma))
+            )
+
+        return r2d2m2
+
+    if case_id == "pdb_gdsem_heteroscedastic":
+        n_obs = int(data["N"])
+        px = int(data["Px"])
+        py = int(data["Py"])
+        X = arr("X")
+        Y = arr("Y")
+
+        def gdsem(u: Any) -> Any:
+            idx = 0
+            nu_x = u[idx : idx + px]; idx += px
+            log_lx = u[idx : idx + px]; idx += px
+            log_sx = u[idx : idx + px]; idx += px
+            nu_y = u[idx : idx + py]; idx += py
+            log_ly_free = u[idx : idx + py - 1]; idx += py - 1
+            log_sy = u[idx : idx + py]; idx += py
+            gamma0, gamma1, delta0, delta1 = u[idx], u[idx + 1], u[idx + 2], u[idx + 3]; idx += 4
+            xi = u[idx : idx + n_obs]; idx += n_obs
+            z_eta = u[idx : idx + n_obs]
+
+            lx = jnp.exp(log_lx)
+            sx = jnp.exp(log_sx)
+            ly = jnp.concatenate([jnp.asarray([1.0], dtype=np.float64), jnp.exp(log_ly_free)])
+            sy = jnp.exp(log_sy)
+            eta = (gamma0 + gamma1 * xi) + jnp.exp(delta0 + delta1 * xi) * z_eta
+
+            mu_x = nu_x[None, :] + xi[:, None] * lx[None, :]
+            mu_y = nu_y[None, :] + eta[:, None] * ly[None, :]
+            return (
+                jnp.sum(normal_lpdf(nu_x, 0.0, 2.0))
+                + jnp.sum(normal_lpdf(log_lx, 0.0, 0.5))  # lognormal + log_lx Jacobian
+                - jnp.sum(sx)
+                + jnp.sum(log_sx)
+                + jnp.sum(normal_lpdf(nu_y, 0.0, 2.0))
+                + jnp.sum(normal_lpdf(log_ly_free, 0.0, 0.5))
+                - jnp.sum(sy)
+                + jnp.sum(log_sy)
+                + normal_lpdf(gamma0, 0.0, 1.5)
+                + normal_lpdf(gamma1, 0.0, 1.5)
+                + normal_lpdf(delta0, 0.0, 1.0)
+                + normal_lpdf(delta1, 0.0, 0.75)
+                + jnp.sum(normal_lpdf(xi, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(z_eta, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(X, mu_x, sx[None, :]))
+                + jnp.sum(normal_lpdf(Y, mu_y, sy[None, :]))
+            )
+
+        return gdsem
+
+    if case_id == "pdb_mv_regression_lkj":
+        n_obs = int(data["N"])
+        j_dim = int(data["J"])
+        k_dim = int(data["K"])
+        m_dim = int(data["M"])
+        n_lkj = m_dim * (m_dim - 1) // 2
+        X = arr("X")
+        group = np.asarray(data["group"], dtype=np.int64) - 1
+        Y = arr("Y")
+        if is_jax:
+            from jax.scipy.linalg import solve_triangular
+        else:
+            from scipy.linalg import solve_triangular
+
+        def _lkj_const(m: int, eta: float) -> float:
+            lg_d = float(gammaln(0.5 * (m - 1) + eta))
+            tot = 0.0
+            for r in range(1, m):
+                kmr = float(m - 1 - r)
+                tot -= 0.5 * float(r) * math.log(math.pi) + float(gammaln(0.5 * kmr + eta)) - lg_d
+            return tot
+
+        lkj_c = _lkj_const(m_dim, 2.0)
+
+        def _chol_corr_and_lkj(y_unc: Any) -> tuple[Any, Any]:
+            # Exact Stan cholesky_corr_constrain + lkj_corr_cholesky_lpdf(L | 2) + log|det J|
+            rows = []
+            log_jac = 0.0
+            lp_lkj = lkj_c
+            pos = 0
+            for r in range(m_dim):
+                row_vals = []
+                w = 1.0
+                log_w = 0.0
+                for c in range(r):
+                    yc = y_unc[pos]
+                    pos += 1
+                    tc = jnp.tanh(yc)
+                    ac = jnp.abs(yc)
+                    lsech = -(ac + jnp.log1p(jnp.exp(-2.0 * ac)) - math.log(2.0))
+                    row_vals.append(tc * w)
+                    log_jac = log_jac + log_w + 2.0 * lsech
+                    w = w * jnp.exp(lsech)
+                    log_w = log_w + lsech
+                row_vals.append(w)
+                if r > 0:
+                    exp_diag = float(m_dim - 1 - r) + 2.0
+                    lp_lkj = lp_lkj + exp_diag * log_w
+                for _ in range(r + 1, m_dim):
+                    row_vals.append(jnp.asarray(0.0, dtype=np.float64))
+                rows.append(jnp.stack(row_vals))
+            return jnp.stack(rows), lp_lkj + log_jac
+
+        def mv_reg(u: Any) -> Any:
+            idx = 0
+            alpha = u[idx : idx + m_dim]; idx += m_dim
+            beta_vec = u[idx : idx + k_dim * m_dim]; idx += k_dim * m_dim
+            log_tau_u = u[idx : idx + m_dim]; idx += m_dim
+            u_lu = u[idx : idx + n_lkj]; idx += n_lkj
+            z_u_vec = u[idx : idx + j_dim * m_dim]; idx += j_dim * m_dim
+            log_sy = u[idx : idx + m_dim]; idx += m_dim
+            u_ly = u[idx : idx + n_lkj]
+
+            beta = beta_vec.reshape((k_dim, m_dim))
+            tau_u = jnp.exp(log_tau_u)
+            L_u, lp_lu = _chol_corr_and_lkj(u_lu)
+            z_u = z_u_vec.reshape((j_dim, m_dim))
+            sy = jnp.exp(log_sy)
+            L_y, lp_ly = _chol_corr_and_lkj(u_ly)
+
+            L_cov_u = tau_u[:, None] * L_u
+            L_cov_y = sy[:, None] * L_y
+            u_mat = z_u @ L_cov_u.T
+            mu = alpha[None, :] + X @ beta + u_mat[group]
+            resid = (Y - mu).T  # (M, N)
+            w = solve_triangular(L_cov_y, resid, lower=True)
+            lp_obs = (
+                -0.5 * n_obs * m_dim * math.log(2.0 * math.pi)
+                - n_obs * jnp.sum(jnp.log(jnp.diag(L_cov_y)))
+                - 0.5 * jnp.sum(w * w)
+            )
+            return (
+                jnp.sum(normal_lpdf(alpha, 0.0, 2.0))
+                + jnp.sum(normal_lpdf(beta_vec, 0.0, 1.5))
+                - jnp.sum(tau_u)
+                + jnp.sum(log_tau_u)
+                + lp_lu
+                + jnp.sum(normal_lpdf(z_u_vec, 0.0, 1.0))
+                - jnp.sum(sy)
+                + jnp.sum(log_sy)
+                + lp_ly
+                + lp_obs
+            )
+
+        return mv_reg
+
+    if case_id == "pdb_multinomial_hier":
+        n_obs = int(data["N"])
+        j_dim = int(data["J"])
+        p_dim = int(data["P"])
+        k_dim = int(data["K"])
+        km1 = k_dim - 1
+        X = arr("X")
+        group = np.asarray(data["group"], dtype=np.int64) - 1
+        y_idx = np.asarray(data["y"], dtype=np.int64) - 1
+        row_idx = np.arange(n_obs, dtype=np.int64)
+        zeros_col = jnp.zeros((n_obs, 1), dtype=np.float64)
+
+        def multinomial_hier(u: Any) -> Any:
+            idx = 0
+            mu_a = u[idx : idx + km1]; idx += km1
+            log_tau_a = u[idx : idx + km1]; idx += km1
+            z_a_vec = u[idx : idx + j_dim * km1]; idx += j_dim * km1
+            beta_vec = u[idx : idx + p_dim * km1]
+
+            tau_a = jnp.exp(log_tau_a)
+            z_a = z_a_vec.reshape((j_dim, km1))
+            beta = beta_vec.reshape((p_dim, km1))
+            a = mu_a[None, :] + tau_a[None, :] * z_a
+            logits_free = a[group] + X @ beta
+            logits = jnp.concatenate([zeros_col, logits_free], axis=1)
+            m = jnp.max(logits, axis=1, keepdims=True)
+            lse_row = m[:, 0] + jnp.log(jnp.sum(jnp.exp(logits - m), axis=1))
+            lp_obs = jnp.sum(logits[row_idx, y_idx] - lse_row)
+            return (
+                jnp.sum(normal_lpdf(mu_a, 0.0, 1.5))
+                - jnp.sum(tau_a)
+                + jnp.sum(log_tau_a)
+                + jnp.sum(normal_lpdf(z_a_vec, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(beta_vec, 0.0, 1.5))
+                + lp_obs
+            )
+
+        return multinomial_hier
 
     raise ValueError(f"unknown PosteriorDB case {case_id!r}")
 

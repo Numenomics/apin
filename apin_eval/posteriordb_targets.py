@@ -15,7 +15,8 @@ POOL_DIR = models.ROOT / "models/reference/posteriordb"
 PDB_SPLITS = models.posteriordb_splits()
 PDB_CASE_IDS = PDB_SPLITS["posteriordb"] + PDB_SPLITS["posteriordb_holdout"]
 PDB_V08_PROMOTED_CASE_IDS = tuple(models.PDB_V08_PROMOTED_DIMENSIONS)
-ALL_PDB_CASE_IDS = PDB_CASE_IDS + PDB_V08_PROMOTED_CASE_IDS
+PDB_V08_PHASE2_CASE_IDS = tuple(models.PDB_V08_PHASE2_DIMENSIONS)
+ALL_PDB_CASE_IDS = PDB_CASE_IDS + PDB_V08_PROMOTED_CASE_IDS + PDB_V08_PHASE2_CASE_IDS
 
 # Canonical 43D scoring subspace for 3845D `bym2_offset_only`:
 # all 3 global hyperparameters (`beta0`, `sigma`, `rho`) plus 20 evenly-spaced

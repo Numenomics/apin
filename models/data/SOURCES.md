@@ -26,5 +26,12 @@ No posteriordb data info file has a licence field. apin ships a data set only wh
 | sat | hier_2pl | grade 12 science assessment (Wood et al. 2003, via the mirt R package) | fetched |
 | mcycle_gp | accel_gp | MASS mcycle data through brms::make_standata | fetched |
 | traffic_accident_nyc | bym2_offset_only | NYC traffic accidents, DiMaggio (2015) | fetched |
+| varying_intercepts | varying_intercepts | simulated (seed 20260801, `scripts/generate_v08_phase2_data.py`), Stan Discourse 42259 `bernoulli_logit_glm` benchmark (N=2000, J=50, K=5) | shipped |
+| stochastic_volatility | stochastic_volatility | simulated (seed 20260802, `scripts/generate_v08_phase2_data.py`), Stan User's Guide / *Bayesian Workflow* §6 latent AR(1) SV (T=200) | shipped |
+| roaches_zinb | roaches_zinb | simulated (seed 20260803, `scripts/generate_v08_phase2_data.py`), *Regression and Other Stories* Ch. 15 roaches-style ZINB overdispersed counts (N=262, B=20) | shipped |
+| r2d2m2_multilevel | r2d2m2_multilevel | simulated (seed 20260804, `scripts/generate_v08_phase2_data.py`), Aguilar & Bürkner (`arXiv:2208.07132`) R2D2M2 crossed multilevel regression (N=400, K=6, J1=20, J2=15) | shipped |
+| gdsem_heteroscedastic | gdsem_heteroscedastic | simulated (seed 20260805, `scripts/generate_v08_phase2_data.py`), Fazio & Bürkner (`arXiv:2404.14124`) Gaussian distributional SEM with latent heteroscedasticity (N=100, Px=3, Py=3) | shipped |
+| mv_regression_lkj | mv_regression_lkj | simulated (seed 20260806, `scripts/generate_v08_phase2_data.py`), *Statistical Rethinking* Ch. 14 / `brms::mvbind` multivariate hierarchical LKJ regression (N=300, J=25, K=3, M=3) | shipped |
+| multinomial_hier | multinomial_hier | simulated (seed 20260807, `scripts/generate_v08_phase2_data.py`), *Statistical Rethinking* Ch. 11 hierarchical unordered `categorical_logit` choice (N=600, J=20, P=3, K=4) | shipped |
 
 Fetched files land in `.cache/data/` (or `$APIN_DATA_CACHE`). With the `upstream/posteriordb` submodule checked out, `apin fetch-data` reads them from the checkout and does not use the network.
