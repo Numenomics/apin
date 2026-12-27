@@ -1,0 +1,13 @@
+model exact_funnel_10d[seq D](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    v_sd: positive
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    potential(z) += normal_lpdf(u[0], 0, v_sd) + log_abs_det_A
+    plate i in D {
+        potential(z) += select(i == 0, 0.0, normal_lpdf(u[i], 0, exp(0.5 * u[0])))
+    }
+}

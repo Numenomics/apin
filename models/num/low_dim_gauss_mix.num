@@ -1,0 +1,12 @@
+model low_dim_gauss_mix[N, seq K = 2](y: real[N]) {
+    mu: ordered[K] ~ normal(0, 2)
+    sigma: positive[K] ~ half_normal(2)
+    theta: unit ~ beta(5, 5)
+    plate n in N {
+        potential(theta, mu, sigma) += log_mix(
+            theta,
+            normal_lpdf(y[n], mu[0], sigma[0]),
+            normal_lpdf(y[n], mu[1], sigma[1])
+        )
+    }
+}

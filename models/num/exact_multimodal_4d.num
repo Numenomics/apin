@@ -1,0 +1,12 @@
+model exact_multimodal_4d[D, K](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    mu: real[K, D],
+    log_w: real[K],
+    Sigma: real[D, D]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    potential(z) += mv_normal_mix_lpdf(u, log_w, mu, Sigma) + log_abs_det_A
+}

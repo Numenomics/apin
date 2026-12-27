@@ -1,0 +1,8 @@
+model eight_schools_centered[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_cauchy(5)
+    plate g in J {
+        theta[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(theta[g], sigma[g])
+    }
+}

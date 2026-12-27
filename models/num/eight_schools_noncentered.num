@@ -1,0 +1,9 @@
+model eight_schools_noncentered[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_cauchy(5)
+    plate g in J {
+        theta_trans[g] ~ normal(0, 1)
+        observe y[g] ~ normal(mu + tau * theta_trans[g], sigma[g])
+    }
+    emit theta = mu + tau * theta_trans
+}

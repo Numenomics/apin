@@ -1,0 +1,20 @@
+model lotka_volterra[N, seq S = 2, seq P = 4](
+    ts: real[N],
+    y_init: positive[S],
+    y: positive[N, S]
+) {
+    theta: positive[P] ~ flat()
+    z_init: positive[S] ~ log_normal(log(10), 1)
+    sigma: positive[S] ~ log_normal(-1, 1)
+    potential(theta) += normal_lpdf(theta[0], 1, 0.5)
+        + normal_lpdf(theta[2], 1, 0.5)
+        + normal_lpdf(theta[1], 0.05, 0.05)
+        + normal_lpdf(theta[3], 0.05, 0.05)
+    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta)
+    plate k in S {
+        observe y_init[k] ~ log_normal(log(z_init[k]), sigma[k])
+        plate n in N {
+            observe y[n, k] ~ log_normal(log(z[n, k]), sigma[k])
+        }
+    }
+}

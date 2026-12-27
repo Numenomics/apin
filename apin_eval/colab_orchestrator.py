@@ -1502,7 +1502,8 @@ def score_cell(
                 if raw.get("constrained"):
                     mapped = x  # CmdStan CSV already selected the reference columns.
                 elif "trace_names" in raw:
-                    mapped = pdb.trace_draws(x, raw["trace_names"], receipt.bs)
+                    needs_bs = not all(n in raw["trace_names"] for n in pdb.param_names)
+                    mapped = pdb.trace_draws(x, raw["trace_names"], receipt.bs if needs_bs else None)
                     if not np.isfinite(mapped).all():
                         raise ValueError("empty, malformed or non-finite draws")
                 else:

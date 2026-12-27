@@ -1,0 +1,16 @@
+model garch11[seq T](y: real[T], sigma1: positive) {
+    mu ~ flat()
+    alpha0: positive ~ flat()
+    alpha1: unit ~ flat()
+    beta1: interval(0, 1 - alpha1) ~ flat()
+    sigma = scan_all t in T init sigma1 with |prev_s| {
+        select(
+            t == 0,
+            sigma1,
+            sqrt(alpha0 + alpha1 * (y[t - 1] - mu) ^ 2 + beta1 * prev_s ^ 2)
+        )
+    }
+    plate t in T {
+        observe y[t] ~ normal(mu, sigma[t])
+    }
+}

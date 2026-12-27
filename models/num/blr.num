@@ -1,0 +1,8 @@
+model blr[N, D](X: real[N, D], y: real[N]) {
+    beta: real[D] ~ normal(0, 10)
+    sigma: positive ~ half_normal(10)
+    mu = X @ beta
+    plate i in N {
+        observe y[i] ~ normal(mu[i], sigma)
+    }
+}

@@ -15,3 +15,8 @@ flywheel/seed.sql
 /.apin/
 /target/
 
+
+# BridgeStan compiled shared libraries
+*_model.so
+models/*.hpp
+models/frontier/*/*.hpp

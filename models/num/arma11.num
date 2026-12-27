@@ -1,0 +1,17 @@
+model arma11[seq T](y: real[T]) {
+    mu ~ normal(0, 10)
+    phi ~ normal(0, 2)
+    theta ~ normal(0, 2)
+    sigma: positive ~ half_cauchy(2.5)
+    err0 = y[0] - (mu + phi * mu)
+    err = scan_all t in T init err0 with |prev_err| {
+        select(
+            t == 0,
+            err0,
+            y[t] - (mu + phi * y[t - 1] + theta * prev_err)
+        )
+    }
+    plate t in T {
+        potential(mu, phi, theta, sigma) += normal_lpdf(err[t], 0, sigma)
+    }
+}

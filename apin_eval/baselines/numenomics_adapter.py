@@ -93,6 +93,21 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "total_evals",
     "max_evals",
     "total_seconds",
+    "regime",
+    "optimize_level",
+    "reduced_dim",
+    "original_dim",
+    "constrained_dim",
+    "passes_fired",
+    "certificates_verified",
+    "model_hash",
+    "n_faults",
+    "compile_s",
+    "reconstruct_s",
+    "log_z",
+    "log_z_se",
+    "normalization_provenance",
+    "coordinate_space",
 )
 THREAD_ENV_VARS: tuple[str, ...] = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
@@ -395,10 +410,212 @@ def run_numenomics_metered_stan(
         )
 
 
+def run_numenomics_native(
+    *,
+    case_id: str,
+    model_file: str | Path,
+    data_file: str | Path | None,
+    worker_binary: str | Path,
+    regime: str = "native",
+    rebase_1based: Sequence[str] = (),
+    with_evidence: bool = False,
+    max_evals: int = 1_000_000,
+    max_seconds: float = 60.0,
+    n_chains: int = 4,
+    draws_per_chain: int = 250,
+    seed: int = 1,
+    threads: int = 1,
+    worker_cpu: int | None = None,
+    config_file: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run `numenomics-worker` natively on a `.num` or `.stan` model (zero BridgeStan / stanc3).
+
+    Returns an orchestrator raw row with `(C, N, constrained_dim)` draws and `trace_names`
+    so `PosteriorDBTarget.trace_draws(..., bs=None)` scores without loading BridgeStan.
+    """
+    import struct
+
+    worker = Path(worker_binary).expanduser().resolve()
+    if not worker.is_file():
+        raise NumenomicsUnavailableError(
+            f"{worker} not found; build it with `cargo build --release -p numenomics-engine --bin numenomics-worker`"
+        )
+    model_path = Path(model_file).resolve()
+    if not model_path.is_file():
+        raise FileNotFoundError(f"model file not found: {model_path}")
+    data_path = Path(data_file).resolve() if data_file is not None else None
+    n_chains = max(1, int(n_chains))
+    draws_per_chain = max(2, int(draws_per_chain))
+    threads = max(1, int(threads))
+
+    norm_regime = regime.strip().lower()
+    if norm_regime in ("native", "full_native", "full-native", "whitebox"):
+        access_contract = "whitebox_native"
+        model_flag = ["--num-model", str(model_path), "--regime", "native"]
+    elif norm_regime in ("blackbox", "black_box", "black-box", "bb"):
+        access_contract = "blackbox_native"
+        model_flag = ["--num-model", str(model_path), "--regime", "blackbox"]
+    elif norm_regime in ("ported", "stan_import", "stan-import"):
+        access_contract = "whitebox_ported"
+        model_flag = ["--stan-import", str(model_path)]
+    else:
+        raise ValueError(f"unknown native regime {regime!r} (expected native, ported, or blackbox)")
+
+    env = os.environ.copy()
+    for k in THREAD_ENV_VARS:
+        env[k] = str(threads)
+    cpus = pinned_cpus(threads, first_cpu=worker_cpu)
+
+    def _pin() -> None:
+        if cpus and hasattr(os, "sched_setaffinity"):
+            os.sched_setaffinity(0, set(cpus))
+
+    with tempfile.TemporaryDirectory(prefix="apin-numenomics-native-") as td:
+        out_bin = Path(td) / "approx_v2.bin"
+        cmd = [
+            str(worker),
+            *model_flag,
+            "--max-draws", str(draws_per_chain),
+            "--max-evals", str(int(max_evals)),
+            "--max-seconds", f"{float(max_seconds):g}",
+            "--seed", str(int(seed)),
+            "--n-chains", str(n_chains),
+            "--threads", str(threads),
+            "--out", str(out_bin),
+        ]
+        if data_path is not None:
+            cmd += ["--data", str(data_path)]
+        if rebase_1based:
+            cmd += ["--rebase-1based", ",".join(rebase_1based)]
+        if with_evidence:
+            cmd += ["--with-evidence"]
+        if config_file is not None:
+            cmd += ["--config", str(Path(config_file).resolve())]
+        eff_timeout = (
+            float(max_seconds) * 2.0 + 30.0
+            if (float(max_seconds) > 0.0 and math.isfinite(float(max_seconds)))
+            else None
+        )
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                check=False,
+                preexec_fn=_pin if cpus else None,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return _row(
+                "timeout",
+                time.perf_counter() - t0,
+                0.0,
+                evals=0,
+                evals_source="native_engine_counter",
+                access_contract=access_contract,
+                error=f"native worker exceeded hard timeout: {exc}"[:500],
+            )
+        wall = time.perf_counter() - t0
+
+        sidecar = Path(f"{out_bin}.json")
+        diag: dict[str, Any] | None = None
+        if sidecar.is_file():
+            try:
+                diag = json.loads(sidecar.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                diag = None
+        compile_s = float((diag or {}).get("compile_s", 0.0) or 0.0)
+        evals_source = str((diag or {}).get("evals_source", "native_engine_counter"))
+        total_evals = int((diag or {}).get("total_evals", 0) or 0)
+        extra_top: dict[str, Any] = {
+            "access_contract": access_contract,
+            "evals_source": evals_source,
+            "worker_reported_evals": total_evals,
+            "meter_evals_diff": None,
+        }
+        compact = compact_diagnostics(diag) or {}
+
+        if proc.returncode != 0 or not out_bin.is_file():
+            err = (proc.stderr or proc.stdout or f"worker exited with {proc.returncode}")[-800:]
+            return _row("crash", wall, compile_s, evals=total_evals, diagnostics=compact, error=err, **extra_top)
+
+        payload = out_bin.read_bytes()
+        if len(payload) < 16:
+            return _row("crash", wall, compile_s, evals=total_evals, diagnostics=compact, error="truncated approx_v2.bin header", **extra_top)
+        _, _, hdr_dim, _ = struct.unpack_from("<IIII", payload, 0)
+        param_names = list((diag or {}).get("param_names") or [])
+        expected_dim = len(param_names) if param_names else int(hdr_dim)
+
+        from harness.v2_ipc import ProtocolError, decode_approx_v2_result
+
+        try:
+            res = decode_approx_v2_result(payload, expected_dim, n_chains * draws_per_chain)
+        except ProtocolError as exc:
+            return _row(
+                "crash",
+                wall,
+                compile_s,
+                evals=total_evals,
+                diagnostics=compact,
+                error=f"ProtocolError: {exc}"[:500],
+                **extra_top,
+            )
+
+        if res.diagnostics_json:
+            try:
+                embedded = json.loads(res.diagnostics_json)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                embedded = None
+            if isinstance(embedded, dict):
+                diag = {**embedded, **(diag or {})}
+                param_names = list(diag.get("param_names") or param_names)
+                compile_s = float(diag.get("compile_s", compile_s) or 0.0)
+                evals_source = str(diag.get("evals_source", evals_source))
+                total_evals = int(diag.get("total_evals", total_evals) or 0)
+                extra_top["evals_source"] = evals_source
+                extra_top["worker_reported_evals"] = total_evals
+                compact = compact_diagnostics(diag) or {}
+
+        if res.abstained:
+            return _row(
+                "abstain",
+                wall,
+                compile_s,
+                evals=total_evals,
+                diagnostics=compact,
+                abstain=True,
+                abstain_reason=res.abstain_reason,
+                **extra_top,
+            )
+
+        return _row(
+            "ok",
+            wall,
+            compile_s,
+            **{
+                k: diag[k]
+                for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")
+                if diag and diag.get(k) is not None
+            },
+            draws=res.draws,
+            log_weights=res.log_weights,
+            trace_names=param_names,
+            coordinate_space=str((diag or {}).get("coordinate_space", "constrained")),
+            evals=total_evals,
+            diagnostics=compact,
+            n_chains=int(res.n_chains),
+            draws_per_chain=int(res.draws_per_chain),
+            **extra_top,
+        )
+
+
 __all__ = [
     "DIAGNOSTIC_SUMMARY_FIELDS",
     "NumenomicsUnavailableError",
     "compact_diagnostics",
     "pinned_cpus",
     "run_numenomics_metered_stan",
+    "run_numenomics_native",
 ]

@@ -1,0 +1,17 @@
+model radon_varying_slopes[Group, K, Obs](
+    X: real[Obs, K],
+    group: index[Group][Obs],
+    y: real[Obs]
+) {
+    mu: real[K] ~ normal(0, 5)
+    tau: positive[K] ~ half_normal(2)
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2)
+    sigma: positive ~ half_normal(2)
+    l_cov = diag(tau) @ l_omega
+    plate g in Group {
+        beta[g]: real[K] ~ mv_normal_chol(mu, l_cov)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)
+    }
+}
