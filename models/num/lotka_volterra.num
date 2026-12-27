@@ -10,7 +10,7 @@ model lotka_volterra[N, seq S = 2, seq P = 4](
         + normal_lpdf(theta[2], 1, 0.5)
         + normal_lpdf(theta[1], 0.05, 0.05)
         + normal_lpdf(theta[3], 0.05, 0.05)
-    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta)
+    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 1e-5, 1e-3, 500)
     plate k in S {
         observe y_init[k] ~ log_normal(log(z_init[k]), sigma[k])
         plate n in N {
