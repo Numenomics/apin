@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from apin_eval.colab_orchestrator import resolve_split_cases
+from apin_eval.eval_orchestrator import resolve_split_cases
 from apin_eval.open_ended import suite_cell_open_score, wilson_ci
 from apin_eval.panels import FRONTIER_BOARD_SPECS, FRONTIER_CASE_NICHES
 from apin_eval.referee_v2 import _contrast_interval

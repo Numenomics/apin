@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.baselines._meter import _trace_phase_costs
 from apin_eval.baselines.nutpie_adapter import run_nutpie_blackbox, run_nutpie_whitebox_stan
 

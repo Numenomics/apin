@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.frontier_stan import _canonical_target
 
 CASES = ("exact_bimodal_2d", "exact_student_t_4d")

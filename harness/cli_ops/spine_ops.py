@@ -96,7 +96,7 @@ def _load(path: Path) -> dict[str, Any]:
 
 
 def cmd_bench_vs(args: argparse.Namespace) -> int:
-    from apin_eval import colab_orchestrator as co
+    from apin_eval import eval_orchestrator as co
     from apin_eval.panels import FRONTIER_BOARD_SPECS
 
     sub = Path(args.file)
@@ -193,7 +193,7 @@ def cmd_verify_remote(args: argparse.Namespace) -> int:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    from apin_eval import colab_orchestrator as co
+    from apin_eval import eval_orchestrator as co
 
     budget: dict[str, Any] = {"max_evaluations": args.max_evals, "max_seconds": args.max_seconds, "n_chains": args.n_chains, "threads": args.threads}
     if args.package_defaults:
@@ -221,7 +221,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_shard(args: argparse.Namespace) -> int:
-    from apin_eval import colab_orchestrator as co
+    from apin_eval import eval_orchestrator as co
 
     plan = _load(args.plan)
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -233,7 +233,7 @@ def cmd_shard(args: argparse.Namespace) -> int:
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
-    from apin_eval import colab_orchestrator as co
+    from apin_eval import eval_orchestrator as co
 
     run = co.collect(_load(args.plan), [_load(p) for p in args.results], include_quarantined=args.include_quarantined, require_complete=args.require_complete)
     data = co.dump_run(run)
@@ -243,7 +243,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
 
 def cmd_donate_compute(args: argparse.Namespace) -> int:
-    from apin_eval import colab_orchestrator as co
+    from apin_eval import eval_orchestrator as co
 
     plan = _load(args.plan)
     wd = Path(tempfile.mkdtemp(prefix="apin-donate-"))

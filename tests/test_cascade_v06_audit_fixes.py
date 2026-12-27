@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.baselines._jax_lane import LaneTiming
 from apin_eval.baselines._meter import ApinMeter, _run_walnuts_metered
 from apin_eval.baselines.numenomics_adapter import run_numenomics_metered_stan

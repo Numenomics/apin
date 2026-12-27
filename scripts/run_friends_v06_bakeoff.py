@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the metered Cascade v0.5.3 vs SOTA baseline bake-off on the expanded Friends v0.6 suite.
 
-Uses `apin_eval.colab_orchestrator` with `libapin_meter.so` (including `apin#79` HVP/Hessian
+Uses `apin_eval.eval_orchestrator` with `libapin_meter.so` (including `apin#79` HVP/Hessian
 gradient-equivalent metering) and `sota_bakeoff_budget(threads=4)` (`4` chains, `4` threads,
 `1000` warmup, `1000` draws/chain = `4000` draws, `block_split_ref=True`).
 """
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 
 
 CPU_DEFAULT_PEERS: tuple[str, ...] = (

@@ -262,7 +262,7 @@ def verify_remote_colab(
     sandbox: str = "process",
 ) -> dict[str, Any]:
     """Run the zero-secret runner on a named Colab session, score locally, stop only that session."""
-    from apin_eval.colab_orchestrator import RUNNER_PACK, ColabSession, pack_apin, run_cmd
+    from apin_eval.eval_orchestrator import RUNNER_PACK, ColabSession, pack_apin, run_cmd
 
     sess = ColabSession(session, Path(config) if config else None)
     wd = Path(work_dir or tempfile.mkdtemp(prefix="apin-verify-remote-"))

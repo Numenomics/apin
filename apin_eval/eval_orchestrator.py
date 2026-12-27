@@ -1122,7 +1122,7 @@ def _run_isolated_inproc_peer(
         cmd = list(cmd_override) if cmd_override is not None else [
             sys.executable,
             "-m",
-            "apin_eval.colab_orchestrator",
+            "apin_eval.eval_orchestrator",
             "peer-cell",
             str(req_file),
             str(out_dir),
@@ -1387,13 +1387,14 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             timing_policy="warm",
             timeout_seconds=cb.peer_timeout_seconds,
         )
+        pf_s = getattr(pf_metrics, "pathfinder_seconds", None)
         return {
             "status": sub.status,
             "constrained": bool(pdb),
             "draws": None if sub.draws is None else sub.draws[None],
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": compile_s,
-            "sampling_seconds": float(pf_metrics.pathfinder_seconds),
+            **({"sampling_seconds": float(pf_s)} if pf_s is not None else {}),
             "total_seconds": float(compile_s + sub.wall_seconds),
             "evals": 0,
             "error": sub.error,
@@ -2156,7 +2157,7 @@ def remote_worker_source(shard_name: str, out_name: str, submissions: Sequence[s
         "sys.path.insert(0, root + '/apin')\n"
         "env = import_module('harness.verify_policy').scrubbed_env(threads=1)\n"
         "env['PYTHONPATH'] = root + '/apin'\n"
-        f"cmd = [sys.executable, '-m', 'apin_eval.colab_orchestrator', 'worker', root + '/{shard_name}', '--out', root + '/{out_name}', '--work', root + '/work']\n"
+        f"cmd = [sys.executable, '-m', 'apin_eval.eval_orchestrator', 'worker', root + '/{shard_name}', '--out', root + '/{out_name}', '--work', root + '/work']\n"
         "p = subprocess.run(cmd, env=env, cwd=root + '/apin', capture_output=True, text=True)\n"
         "print(p.stdout[-4000:]); print(p.stderr[-4000:], file=sys.stderr)\n"
         "print('WORKER_EXIT', p.returncode)\n"
@@ -2234,14 +2235,14 @@ def pack_apin(apin_root: Path | str, out: Path | str, *, keep: Sequence[str] = S
 
 
 # ---------------------------------------------------------------------------
-# CLI (also used by the remote worker: `python -m apin_eval.colab_orchestrator worker ...`)
+# CLI (also used by remote/isolated workers: `python -m apin_eval.eval_orchestrator worker ...`)
 # ---------------------------------------------------------------------------
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     import argparse
 
-    ap = argparse.ArgumentParser(prog="python -m apin_eval.colab_orchestrator")
+    ap = argparse.ArgumentParser(prog="python -m apin_eval.eval_orchestrator")
     sub = ap.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("worker", help="run one shard file and write a shard result")
     w.add_argument("shard_file", type=Path)

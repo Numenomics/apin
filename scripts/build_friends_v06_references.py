@@ -27,7 +27,7 @@ import bridgestan as bs
 import numpy as np
 import nutpie
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.diagnostics import rank_normalized_split_rhat
 from apin_eval.friends_targets import FRIENDS_REF_DIR, verify_split_half_agreement
 from apin_eval.friends_v06 import (
