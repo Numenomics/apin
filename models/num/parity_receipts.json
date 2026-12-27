@@ -2,7 +2,7 @@
   "bridgestan_version": "2.9.0",
   "n_models": 14,
   "n_passed": 14,
-  "pdb_ported_coverage": "7/8",
+  "pdb_ported_coverage": "4/8",
   "total_stan_files_in_repo": 27,
   "receipts": [
     {
@@ -31,7 +31,7 @@
       "ported_max_grad_rel_err": 0.0,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 11.4
+      "elapsed_s": 11.461
     },
     {
       "case_id": "pdb_eight_schools_noncentered",
@@ -59,7 +59,7 @@
       "ported_max_grad_rel_err": 8.714567559515839e-17,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 10.623
+      "elapsed_s": 11.102
     },
     {
       "case_id": "pdb_blr",
@@ -87,7 +87,7 @@
       "ported_max_grad_rel_err": 7.518174170187809e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 10.288
+      "elapsed_s": 10.852
     },
     {
       "case_id": "pdb_gp_regr",
@@ -115,7 +115,7 @@
       "ported_max_grad_rel_err": 1.9913507642350088e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 16.408
+      "elapsed_s": 16.999
     },
     {
       "case_id": "pdb_garch11",
@@ -137,13 +137,13 @@
       "native_fd_max_rel_err": null,
       "native_vs_bb_max_err": 0.0,
       "native_grad_max_rel_err": 0.0,
-      "ported_status": "ok",
-      "ported_reduced_dim": 4,
-      "ported_max_lp_rel_err": 1.4050247541684856e-16,
-      "ported_max_grad_rel_err": 1.1174276953642582e-15,
-      "ported_error": null,
+      "ported_status": "unsupported",
+      "ported_reduced_dim": null,
+      "ported_max_lp_rel_err": null,
+      "ported_max_grad_rel_err": null,
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `reassignment of sigma` on line 13: `.num` bindings are immutable; write the final value as one expression",
       "passed": true,
-      "elapsed_s": 9.816
+      "elapsed_s": 10.27
     },
     {
       "case_id": "pdb_low_dim_gauss_mix",
@@ -165,13 +165,13 @@
       "native_fd_max_rel_err": null,
       "native_vs_bb_max_err": 0.0,
       "native_grad_max_rel_err": 0.0,
-      "ported_status": "ok",
-      "ported_reduced_dim": 5,
-      "ported_max_lp_rel_err": 1.3290250954372259e-15,
-      "ported_max_grad_rel_err": 9.526046781757443e-16,
-      "ported_error": null,
+      "ported_status": "unsupported",
+      "ported_reduced_dim": null,
+      "ported_max_lp_rel_err": null,
+      "ported_max_grad_rel_err": null,
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `normal_lpdf inside an expression` on line 15: a density is supported as its own `target +=` term, optionally wei",
       "passed": true,
-      "elapsed_s": 10.278
+      "elapsed_s": 10.692
     },
     {
       "case_id": "pdb_arma11",
@@ -193,13 +193,13 @@
       "native_fd_max_rel_err": null,
       "native_vs_bb_max_err": 0.0,
       "native_grad_max_rel_err": 0.0,
-      "ported_status": "ok",
-      "ported_reduced_dim": 4,
-      "ported_max_lp_rel_err": 1.4513348071718405e-15,
-      "ported_max_grad_rel_err": 2.896133042516429e-16,
-      "ported_error": null,
+      "ported_status": "unsupported",
+      "ported_reduced_dim": null,
+      "ported_max_lp_rel_err": null,
+      "ported_max_grad_rel_err": null,
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `reassignment of nu` on line 14: `.num` bindings are immutable; write the final value as one expression",
       "passed": true,
-      "elapsed_s": 9.783
+      "elapsed_s": 10.105
     },
     {
       "case_id": "pdb_lotka_volterra",
@@ -225,9 +225,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `functions` on line 1: custom Stan/C++ user-defined functions are not supported by the direct importer; rewrite t",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `vector literal` on line 38: `.num` has no `[a, b]` or `{a, b}` literal; pass the values as data",
       "passed": true,
-      "elapsed_s": 14.094
+      "elapsed_s": 14.353
     },
     {
       "case_id": "exact_bimodal_2d",
@@ -253,9 +253,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 21: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `cov_matrix` on line 10: use supported scalar/array/vector/matrix/simplex/ordered Stan types or author the model ",
       "passed": true,
-      "elapsed_s": 12.259
+      "elapsed_s": 0.077
     },
     {
       "case_id": "exact_multimodal_4d",
@@ -281,9 +281,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 21: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `cov_matrix` on line 10: use supported scalar/array/vector/matrix/simplex/ordered Stan types or author the model ",
       "passed": true,
-      "elapsed_s": 12.204
+      "elapsed_s": 0.078
     },
     {
       "case_id": "exact_student_t_4d",
@@ -309,9 +309,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 16: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `cov_matrix` on line 9: use supported scalar/array/vector/matrix/simplex/ordered Stan types or author the model d",
       "passed": true,
-      "elapsed_s": 11.906
+      "elapsed_s": 0.077
     },
     {
       "case_id": "exact_funnel_10d",
@@ -337,9 +337,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: Stan parse error on line 14: expected closing delimiter, found Colon",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `sampling statement on a transformed parameter` on line 14: `.num` declares parameters with `~`; put the prior on",
       "passed": true,
-      "elapsed_s": 10.719
+      "elapsed_s": 0.079
     },
     {
       "case_id": "ill_cond_gaussian_100d",
@@ -365,9 +365,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 15: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `cholesky_factor_cov` on line 8: use supported scalar/array/vector/matrix/simplex/ordered Stan types or author th",
       "passed": true,
-      "elapsed_s": 11.378
+      "elapsed_s": 0.112
     },
     {
       "case_id": "student_t_mix_10d",
@@ -393,9 +393,9 @@
       "ported_reduced_dim": null,
       "ported_max_lp_rel_err": null,
       "ported_max_grad_rel_err": null,
-      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 22: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
+      "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `cov_matrix` on line 11: use supported scalar/array/vector/matrix/simplex/ordered Stan types or author the model ",
       "passed": true,
-      "elapsed_s": 12.346
+      "elapsed_s": 0.08
     }
   ]
 }
