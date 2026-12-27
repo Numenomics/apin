@@ -134,7 +134,18 @@ PDB_V08_PROMOTED_DIMENSIONS = {
     "pdb_bym2_offset_only": 3845,
 }
 
-ALL_PDB_DIMENSIONS = {**PDB_DIMENSIONS, **PDB_V08_PROMOTED_DIMENSIONS}
+# Phase 2 v0.8 orthogonal models (Stan + deterministic data + JAX f64 + .num + Grade B).
+PDB_V08_PHASE2_DIMENSIONS = {
+    "pdb_varying_intercepts": 57,
+    "pdb_stochastic_volatility": 203,
+    "pdb_roaches_zinb": 28,
+    "pdb_r2d2m2_multilevel": 51,
+    "pdb_gdsem_heteroscedastic": 220,
+    "pdb_mv_regression_lkj": 99,
+    "pdb_multinomial_hier": 75,
+}
+
+ALL_PDB_DIMENSIONS = {**PDB_DIMENSIONS, **PDB_V08_PROMOTED_DIMENSIONS, **PDB_V08_PHASE2_DIMENSIONS}
 
 
 def posteriordb_splits() -> dict[str, tuple[str, ...]]:

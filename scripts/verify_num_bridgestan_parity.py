@@ -217,6 +217,13 @@ def _make_probes(case_id: str, dim: int, n_probes: int = 16) -> np.ndarray:
         "pdb_radon_variable_intercept_slope_noncentered",
         "radon_varying_slopes",
         "pdb_bym2_offset_only",
+        "pdb_varying_intercepts",
+        "pdb_stochastic_volatility",
+        "pdb_roaches_zinb",
+        "pdb_r2d2m2_multilevel",
+        "pdb_gdsem_heteroscedastic",
+        "pdb_mv_regression_lkj",
+        "pdb_multinomial_hier",
     ) or case_id.startswith("friends_"):
         return rng.normal(0.0, 0.25, size=(n_probes, dim))
     return rng.normal(0.0, 0.6, size=(n_probes, dim))
@@ -244,6 +251,62 @@ def _assert_finite_probe(probe: dict[str, Any], label: str) -> tuple[float, np.n
     return lp, grad
 
 
+def _simplex_sb_to_ilr(u_sb: np.ndarray) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
+    """Exact diffeomorphism T: stick-breaking (numenomics) -> forward-Helmert ILR (Stan 2.36+).
+
+    Returns `(u_ilr, log_abs_det_J_T, J_T, grad_log_abs_det_J_T)` where
+    `log p_num(u_sb) = log p_bs(T(u_sb)) + log|det J_T(u_sb)|`.
+    """
+    km1 = int(u_sb.shape[0])
+    k = km1 + 1
+    H = np.zeros((k, km1), dtype=np.float64)
+    for j in range(km1):
+        w_j = 1.0 / math.sqrt(float((j + 1) * (j + 2)))
+        H[: j + 1, j] = w_j
+        H[j + 1, j] = -float(j + 1) * w_j
+
+    log_phi = np.zeros(k, dtype=np.float64)
+    d_log_phi = np.zeros((k, km1), dtype=np.float64)
+    log_rem = 0.0
+    d_log_rem = np.zeros(km1, dtype=np.float64)
+    jac_sb = 0.0
+    d_jac_sb = np.zeros(km1, dtype=np.float64)
+    for j in range(km1):
+        lg = float(u_sb[j]) - math.log(float(km1 - j))
+        # stable sigmoid z and 1-z
+        if lg >= 0.0:
+            ez = math.exp(-lg)
+            z = 1.0 / (1.0 + ez)
+            omz = ez / (1.0 + ez)
+            lz = -math.log1p(ez)
+            l1mz = -lg - math.log1p(ez)
+        else:
+            ez = math.exp(lg)
+            z = ez / (1.0 + ez)
+            omz = 1.0 / (1.0 + ez)
+            lz = lg - math.log1p(ez)
+            l1mz = -math.log1p(ez)
+        log_phi[j] = log_rem + lz
+        d_log_phi[j, :] = d_log_rem
+        d_log_phi[j, j] += omz  # d(log z)/du_j = 1 - z
+
+        jac_sb += log_rem + lz + l1mz
+        d_jac_sb += d_log_rem
+        d_jac_sb[j] += omz - z  # d(log z + log(1-z))/du_j = 1 - 2z
+
+        log_rem += l1mz
+        d_log_rem[j] -= z  # d(log(1-z))/du_j = -z
+
+    log_phi[km1] = log_rem
+    d_log_phi[km1, :] = d_log_rem
+
+    u_ilr = H.T @ log_phi
+    J_T = H.T @ d_log_phi  # (km1, km1)
+    jac_ilr = 0.5 * math.log(float(k)) + float(np.sum(log_phi))
+    d_jac_ilr = np.sum(d_log_phi, axis=0)
+    return u_ilr, jac_sb - jac_ilr, J_T, d_jac_sb - d_jac_ilr
+
+
 def _verify_one_model(
     spec: dict[str, Any],
     num_bench: Path,
@@ -256,6 +319,7 @@ def _verify_one_model(
     num_data_path: Path = spec.get("num_data") or data_path
     rebase_1based: list[str] | None = spec.get("rebase_1based")
     identity_order: bool = bool(spec.get("identity_order", False))
+    simplex_slice: tuple[int, int] | None = spec.get("simplex_slice")
     n_probes: int = int(spec.get("n_probes", 16))
     c_trunc = spec["c_trunc_count"] * math.log(2.0)
     tol = float(spec["tol"])
@@ -308,10 +372,24 @@ def _verify_one_model(
     max_theta_err = 0.0
 
     for i in range(len(probes_bs)):
-        q_bs = np.ascontiguousarray(probes_bs[i], dtype=np.float64)
+        q_num_i = np.ascontiguousarray(probes_bs[i], dtype=np.float64)
+        if simplex_slice is not None:
+            s0, s1 = simplex_slice
+            q_bs = q_num_i.copy()
+            u_ilr, log_det_T, J_T, d_log_det_T = _simplex_sb_to_ilr(q_num_i[s0:s1])
+            q_bs[s0:s1] = u_ilr
+        else:
+            q_bs = q_num_i
+            log_det_T = 0.0
+            J_T = None
+            d_log_det_T = None
         lp_bs_raw, grad_bs_raw = bs.log_density_gradient(q_bs, propto=False, jacobian=True)
-        lp_bs = _assert_finite_scalar(lp_bs_raw, f"{case_id}[{i}].bs.logp")
+        lp_bs = _assert_finite_scalar(lp_bs_raw + log_det_T, f"{case_id}[{i}].bs.logp")
         grad_bs = _assert_finite_array(grad_bs_raw, f"{case_id}[{i}].bs.grad")
+        if simplex_slice is not None and J_T is not None and d_log_det_T is not None:
+            s0, s1 = simplex_slice
+            grad_bs = grad_bs.copy()
+            grad_bs[s0:s1] = J_T.T @ grad_bs[s0:s1] + d_log_det_T
         theta_bs = _assert_finite_array(
             bs.param_constrain(q_bs, include_tp=False, include_gq=False),
             f"{case_id}[{i}].bs.theta",
@@ -562,13 +640,18 @@ def _verify_one_model(
             ported_reduced_dim = int(port_meta["reduced_dim"])
             if ported_reduced_dim == bs_dim:
                 p_names = list(port_meta["reduced_param_names"])
-                p_bs_to_num = _name_permutation(bs_names, p_names)
-                p_num_to_bs = _name_permutation(p_names, bs_names)
+                if identity_order:
+                    p_bs_to_num = list(range(bs_dim))
+                    p_num_to_bs = list(range(bs_dim))
+                else:
+                    p_bs_to_num = _name_permutation(bs_names, p_names)
+                    p_num_to_bs = _name_permutation(p_names, bs_names)
                 p_rep = _probe_num_bench(
                     num_bench,
                     ["--stan-import", str(stan_path)],
                     data_path,
                     probes_bs[:4, p_bs_to_num].tolist(),
+                    rebase_1based=rebase_1based,
                 )
                 p_errs = []
                 p_g_errs = []
@@ -873,6 +956,33 @@ def _build_v08_extra_specs(cache_root: Path) -> list[dict[str, Any]]:
                 "n_probes": 8,
             }
         )
+
+    # 6. Seven v0.8 Phase 2 orthogonal models
+    phase2_defs: tuple[tuple[str, list[str], bool, tuple[int, int] | None], ...] = (
+        ("varying_intercepts", ["group"], False, None),
+        ("stochastic_volatility", [], False, None),
+        ("roaches_zinb", ["building"], False, None),
+        ("r2d2m2_multilevel", ["g1", "g2"], True, (3, 10)),
+        ("gdsem_heteroscedastic", [], False, None),
+        ("mv_regression_lkj", ["group"], True, None),
+        ("multinomial_hier", ["group", "y"], True, None),
+    )
+    for model_name, rebase, id_ord, simp_slice in phase2_defs:
+        specs.append(
+            {
+                "case_id": f"pdb_{model_name}",
+                "model": model_name,
+                "stan": APIN_ROOT / "models" / f"{model_name}.stan",
+                "num": NUM_DIR / f"{model_name}.num",
+                "data": APIN_ROOT / "models" / "data" / f"{model_name}.json",
+                "rebase_1based": rebase or None,
+                "identity_order": id_ord,
+                "simplex_slice": simp_slice,
+                "c_trunc_count": 0,
+                "tol": 1e-10,
+                "n_probes": 8,
+            }
+        )
     return specs
 
 
@@ -880,15 +990,18 @@ def _select_specs(all_specs: list[dict[str, Any]], only: list[str] | None) -> li
     """Filter parity specs by case_id or model name, failing closed on unknown or empty selections."""
     if not only:
         return all_specs
+    flat_only = [tok.strip() for raw in only for tok in raw.split(",") if tok.strip()]
+    if not flat_only:
+        raise ValueError(f"--only {only!r} selected 0 models")
     known_case_ids = {s["case_id"] for s in all_specs}
     known_models = {s["model"] for s in all_specs}
     known = known_case_ids | known_models
-    unknown = [sel for sel in only if sel not in known]
+    unknown = [sel for sel in flat_only if sel not in known]
     if unknown:
         raise ValueError(
             f"unknown --only selector(s): {unknown}; valid case_ids/models include {sorted(known_case_ids)[:8]}..."
         )
-    wanted = set(only)
+    wanted = set(flat_only)
     selected = [s for s in all_specs if s["case_id"] in wanted or s["model"] in wanted]
     if not selected:
         raise ValueError(f"--only {only!r} selected 0 models")
