@@ -412,17 +412,21 @@ def run_numenomics_metered_stan(
 
 
 def _is_clean_stan_import_refusal(returncode: int, stderr: str | None) -> bool:
-    """Return True iff the worker exited cleanly (rc=1) with an explicit `stan-import failed:` refusal."""
+    """Return True iff the worker exited cleanly (rc=1) with an explicit unsupported-construct refusal.
+
+    Importer compile/lowering/parse bugs (`StanImportError::Compile` / `Parse`) must NOT
+    be masked as `unsupported`; only `unsupported Stan construct` refusals qualify.
+    """
     if int(returncode) != 1 or not stderr:
         return False
     lines = stderr.lstrip().splitlines()
     first_line = lines[0].strip() if lines else ""
     return first_line.startswith(
         (
-            "stan-import failed:",
-            "numenomics-worker: stan-import failed:",
-            "numenomics-worker failed: stan-import failed:",
-            "num_bench failed: stan-import failed:",
+            "stan-import failed: unsupported Stan construct",
+            "numenomics-worker: stan-import failed: unsupported Stan construct",
+            "numenomics-worker failed: stan-import failed: unsupported Stan construct",
+            "num_bench failed: stan-import failed: unsupported Stan construct",
         )
     )
 

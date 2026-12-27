@@ -1664,9 +1664,47 @@ test("v08_* splits route to posteriordb and bnn sections and reportGroups while 
     ],
   );
 
-  // status === "unsupported" behaves cleanly like "unavailable" in outcome()
+  // status === "unsupported" behaves cleanly like "unavailable" in outcome() and adaptBakeoff()
   assert.equal(outcome({ status: "unsupported" }), "missing");
   assert.equal(outcome({ seeds: { status: ["unsupported", "unsupported"] } }), "missing");
+  const unsupAdapted = benchmarkRows({
+    schema: "apin.run.v1",
+    hardware_profile: "cpu-4",
+    split: "v08_posteriordb",
+    per_case: {
+      pdb_diamonds: {
+        numenomics: { status: { ok: 2 }, reliability: "ok", rungs: { Precision: 2 }, bias_ess: { bias_ess: 500 }, median_wall_s: 1.0, median_evals: 1000 },
+        numenomics_ported: { n: 2, status: { unsupported: 2 }, reliability: null },
+      },
+    },
+  });
+  assert.deepEqual(Object.keys(unsupAdapted[0].methods), ["numenomics"]);
+
+  // Mixed v08_frontier / v08_frontier_dev boards route by target prefix in both sectionOf() and reportGroups()
+  for (const mixedSplit of ["v08_frontier", "v08_frontier_dev"]) {
+    assert.equal(sectionOf({ suite: 0, split: mixedSplit, target: "pdb_diamonds" }), "posteriordb");
+    assert.equal(sectionOf({ suite: 0, split: mixedSplit, target: "bnn_diabetes_tanh3" }), "bnn");
+    assert.equal(sectionOf({ suite: 0, split: mixedSplit, target: "friends_breast_cancer_bnn" }), "bnn");
+    assert.equal(sectionOf({ suite: 0, split: mixedSplit, target: "friends_ordinal_j5_k4" }), "applied");
+    assert.equal(sectionOf({ suite: 0, split: mixedSplit, target: "exact_multimodal_4d" }), "synthetic");
+
+    const mixedRows = [
+      { suite: 0, lane: "cpu-4", split: mixedSplit, target: "exact_multimodal_4d", methods: {} },
+      { suite: 0, lane: "cpu-4", split: mixedSplit, target: "pdb_diamonds", methods: {} },
+      { suite: 0, lane: "cpu-4", split: mixedSplit, target: "friends_ordinal_j5_k4", methods: {} },
+      { suite: 0, lane: "cpu-4", split: mixedSplit, target: "bnn_diabetes_tanh3", methods: {} },
+      { suite: 0, lane: "cpu-4", split: mixedSplit, target: "friends_breast_cancer_bnn", methods: {} },
+    ];
+    assert.deepEqual(
+      reportGroups(mixedRows).map((g) => [g.split, g.targets.length]),
+      [
+        [`${mixedSplit}/synthetic`, 1],
+        [`${mixedSplit}/posteriordb`, 1],
+        [`${mixedSplit}/applied`, 1],
+        [`${mixedSplit}/bnn`, 2],
+      ],
+    );
+  }
 
   // All 10 new v0.8 models have clean display labels in app.js and non-null dims in benchmarkRows()
   const v08NewModels = [

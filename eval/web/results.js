@@ -753,7 +753,9 @@ const EvalResults = (() => {
     const targets = (doc.case_ids ?? Object.keys(doc.per_case)).map((target) => {
       const group = doc.per_case[target];
       const methods = Object.fromEntries(
-        (doc.methods ?? Object.keys(group)).filter((id) => group[id] && !group[id].status?.unavailable).map((id) => {
+        (doc.methods ?? Object.keys(group))
+          .filter((id) => group[id] && !group[id].status?.unavailable && !group[id].status?.unsupported)
+          .map((id) => {
           const a = group[id];
           const bias = a.bias_ess?.bias_ess ?? finiteNum(a.bias_ess);
           const wall = a.median_wall_s,
@@ -1346,9 +1348,16 @@ const EvalResults = (() => {
           split === "v08_orthogonal"),
     );
   const isBnnSplit = (split) => split === "bnn" || split === "v08_bnn";
+  const isMixedV08Split = (split) => split === "v08_frontier" || split === "v08_frontier_dev";
   function sectionOf({ suite, split, target }) {
     if (suite >= 3) return "simulation";
     if (suite === 2) return "gpu";
+    if (isMixedV08Split(split)) {
+      if (target.startsWith("pdb_")) return "posteriordb";
+      if (target.startsWith("bnn_") || (target.startsWith("friends_") && target.includes("bnn"))) return "bnn";
+      if (target.startsWith("friends_")) return "applied";
+      return "synthetic";
+    }
     if (isBnnSplit(split)) return "bnn";
     if (suite === 1 || target.startsWith("friends_")) return "applied";
     return isPosteriordbSplit(split) ? "posteriordb" : "synthetic";
@@ -1397,9 +1406,11 @@ const EvalResults = (() => {
     const groups = new Map();
     for (const row of rows) {
       const { suite, lane, split, track } = row;
-      const keepSplit = suite === 1 || isPosteriordbSplit(split) || isBnnSplit(split);
-      const key = [suite, lane, keepSplit ? split : track].join("/");
-      if (!groups.has(key)) groups.set(key, { suite, lane, split, track, targets: [] });
+      const mixed = isMixedV08Split(split);
+      const groupSplit = mixed ? `${split}/${sectionOf(row)}` : split;
+      const keepSplit = suite === 1 || isPosteriordbSplit(split) || isBnnSplit(split) || mixed;
+      const key = [suite, lane, keepSplit ? groupSplit : track].join("/");
+      if (!groups.has(key)) groups.set(key, { suite, lane, split: groupSplit, track, targets: [] });
       groups.get(key).targets.push(row);
     }
     return [...groups.values()].sort((a, b) =>

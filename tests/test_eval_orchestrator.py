@@ -768,3 +768,32 @@ def test_unsupported_status_treated_like_unavailable_not_silent_fail(tmp_path: P
     assert pc["ported_refusal"] == {"n": 2, "status": {"unsupported": 2}, "reliability": None}
     assert pc["good"]["reliability"] == "ok"
     assert run["rankings"]["exact_bimodal_2d"] == ["good"]
+
+
+def test_is_clean_stan_import_refusal_rejects_compile_and_parse_errors() -> None:
+    """Only explicit `unsupported Stan construct` refusals (rc=1) classify as `unsupported`."""
+    from apin_eval.baselines.numenomics_adapter import _is_clean_stan_import_refusal
+
+    assert _is_clean_stan_import_refusal(
+        1,
+        "numenomics-worker failed: stan-import failed: unsupported Stan construct `while` on line 12: rewrite\n",
+    )
+    assert _is_clean_stan_import_refusal(
+        1,
+        "num_bench failed: stan-import failed: unsupported Stan construct `vector literal` on line 38: pass as data\n",
+    )
+    # Importer compile/parse bugs MUST NOT be masked as `unsupported`!
+    assert not _is_clean_stan_import_refusal(
+        1,
+        "numenomics-worker failed: stan-import failed: failed to compile emitted .num model: parse error\n",
+    )
+    assert not _is_clean_stan_import_refusal(
+        1,
+        "num_bench failed: stan-import failed: Stan parse error on line 4: unexpected token\n",
+    )
+    assert not _is_clean_stan_import_refusal(
+        2,
+        "stan-import failed: unsupported Stan construct `while` on line 12: rewrite\n",
+    )
+    assert not _is_clean_stan_import_refusal(1, "stan-import failed: compile error in lower.rs\n")
+    assert not _is_clean_stan_import_refusal(1, "")

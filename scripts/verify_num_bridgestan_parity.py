@@ -39,6 +39,7 @@ PDB_SPECS: list[dict[str, Any]] = [
         "num": NUM_DIR / "eight_schools_centered.num",
         "data": APIN_ROOT / "models" / "data" / "eight_schools.json",
         "c_trunc_count": 1,  # tau ~ half_cauchy(5)
+        "expected_reduced_dim": 2,
         "tol": 1e-10,
     },
     {
@@ -48,6 +49,7 @@ PDB_SPECS: list[dict[str, Any]] = [
         "num": NUM_DIR / "eight_schools_noncentered.num",
         "data": APIN_ROOT / "models" / "data" / "eight_schools.json",
         "c_trunc_count": 1,  # tau ~ half_cauchy(5)
+        "expected_reduced_dim": 2,
         "tol": 1e-10,
     },
     {
@@ -530,6 +532,12 @@ def _verify_one_model(
         rebase_1based=rebase_1based,
     )
     nat_reduced_dim = int(nat_meta["reduced_dim"])
+    expected_reduced_dim = spec.get("expected_reduced_dim")
+    if expected_reduced_dim is not None and nat_reduced_dim != int(expected_reduced_dim):
+        raise AssertionError(
+            f"{case_id}: expected Pass-4 reduced_dim={expected_reduced_dim}, got {nat_reduced_dim} "
+            f"(unc_dim={bs_dim})"
+        )
     native_vs_bb_max_err = None
     native_grad_max_rel_err = None
     if nat_reduced_dim == bs_dim and nat_meta["reduced_param_names"] == num_names:
@@ -779,7 +787,7 @@ def _verify_one_model(
         ported_error = str(exc).splitlines()[0][:200]
         is_clean_stan_import_rejection = (
             exc.returncode == 1
-            and exc.stderr.lstrip().startswith("num_bench failed: stan-import failed:")
+            and exc.stderr.lstrip().startswith("num_bench failed: stan-import failed: unsupported Stan construct")
         )
         if not is_clean_stan_import_rejection:
             ported_status = "mismatch"
@@ -894,8 +902,8 @@ def _verify_one_model(
                 ported_ok = (
                     math.isfinite(ported_max_lp_rel_err)
                     and math.isfinite(ported_max_grad_rel_err)
-                    and ported_max_lp_rel_err <= 1e-11
-                    and ported_max_grad_rel_err <= 1e-11
+                    and ported_max_lp_rel_err <= 1e-12
+                    and ported_max_grad_rel_err <= 1e-12
                 )
                 ported_status = "ok" if ported_ok else "mismatch"
             else:
@@ -1052,6 +1060,7 @@ def _build_v08_extra_specs(cache_root: Path) -> list[dict[str, Any]]:
             "data": radon_data,
             "rebase_1based": ["county_idx"],
             "c_trunc_count": 3,  # sigma_y, sigma_alpha, sigma_beta ~ half_normal(1)
+            "expected_reduced_dim": 5,
             "tol": 1e-10,
             "n_probes": 8,
         }
@@ -1086,6 +1095,7 @@ def _build_v08_extra_specs(cache_root: Path) -> list[dict[str, Any]]:
             "rebase_1based": ["group"],
             "identity_order": True,
             "c_trunc_count": 0,  # Stan twin adds K*log2() + log2() explicitly
+            "expected_reduced_dim": 6,
             "tol": 1e-10,
             "n_probes": 8,
         }

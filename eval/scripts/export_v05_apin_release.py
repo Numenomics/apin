@@ -1396,7 +1396,7 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
             built: dict[str, tuple[dict[str, Any], dict[str, Any], float | None]] = {}
             for raw_method, (method, contract) in zip(tb_doc["methods"], tb_resolved):
                 agg = tb_doc["per_case"][case][raw_method]
-                if all(r["status"] == "unavailable" for r in tb_cells[case, raw_method]):
+                if all(r["status"] in _NON_APPLICABLE_STATUSES for r in tb_cells[case, raw_method]):
                     continue
                 cell, bias = cpu_cell(agg, tb_cells[(case, raw_method)], sizes=tb_sizes)
                 if contract is not None:
