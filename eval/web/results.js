@@ -428,9 +428,13 @@ const EvalResults = (() => {
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
     const bias = finiteNum(apin?.bias_ess) ?? out.min_ess;
     const nDraws = posNum(apin?.n_draws ?? cell.n_draws) ?? defaultNDraws;
+    const sampleS = finiteNum(apin?.sample_s ?? apin?.sampling_s);
+    const totalS = finiteNum(apin?.total_s);
     out.apin = {
       ...apin,
       ...(nDraws !== 1000 && { n_draws: nDraws }),
+      ...(sampleS !== null && { sample_s: sampleS }),
+      ...(totalS !== null && { total_s: totalS }),
       ...(cell.status && { status: cell.status }),
       ...(cell.timeout_count > 0 && { timeout_count: cell.timeout_count }),
       bias_ess: bias,
@@ -588,6 +592,11 @@ const EvalResults = (() => {
   const weakest = (cell) => equivalents(cell).at(-1)?.[0] ?? null;
   const lower = [
     "wall_s",
+    "compile_s",
+    "warmup_s",
+    "sample_s",
+    "sampling_s",
+    "total_s",
     "mean_std_risk",
     "mean_nll",
     "brier",
@@ -774,6 +783,8 @@ const EvalResults = (() => {
             jit_s: a.median_jit_s,
             warmup_s: a.median_warmup_s,
             sampling_s: a.median_sampling_s,
+            sample_s: finiteNum(a.median_sample_s ?? a.median_sampling_s),
+            total_s: finiteNum(a.median_total_s),
             warmup_evals: a.median_warmup_evals,
             sampling_evals: a.median_sampling_evals,
             min_ess_bulk: finiteNum(a.median_min_ess_bulk),
@@ -1269,6 +1280,7 @@ const EvalResults = (() => {
           if (!cases.has(c.case)) cases.set(c.case, Object.create(null));
           cases.get(c.case)[run.method] = {
             ...c,
+            ...(finiteNum(c.sample_s ?? c.sampling_s) !== null && { sample_s: finiteNum(c.sample_s ?? c.sampling_s) }),
             precision: run.precision,
             s_exploratory: run.s_exploratory,
             s_standard: run.s_standard,

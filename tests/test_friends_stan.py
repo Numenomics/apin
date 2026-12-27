@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.baselines._jax_lane import jax_bundle_logp
 from apin_eval.friends_data import (
     BREAST_CANCER_SHA256,

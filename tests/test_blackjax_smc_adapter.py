@@ -264,7 +264,7 @@ def test_invalid_chain_or_particle_counts_rejected():
 
 
 def test_score_cell_blocks_psis_certification_for_incremental_weights():
-    from apin_eval.colab_orchestrator import score_cell
+    from apin_eval.eval_orchestrator import score_cell
     from apin_eval.referee_v2 import RunVerdict
 
     rng = np.random.default_rng(19)

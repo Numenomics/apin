@@ -118,7 +118,7 @@ class StanBundle:
     @cached_property
     def bs(self):
         import bridgestan
-        from .colab_orchestrator import _precompiled_real_so
+        from .eval_orchestrator import _precompiled_real_so
 
         library, _ = _precompiled_real_so(self.out_dir / "model.stan")
         return bridgestan.StanModel(str(library), str(self.out_dir / "data.json"), warn=False)

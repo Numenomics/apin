@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.baselines import cmdstan, cmdstan_pathfinder_adapter as pathfinder
 from apin_eval.posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, get_posteriordb_target
 

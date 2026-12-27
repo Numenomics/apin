@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from apin_eval import bnn_metrics as m
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.bnn_paper_methods import is_paper_method, run_paper_method
 from apin_eval.bnn_suite import (
     BNN_CASE_IDS,

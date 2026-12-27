@@ -64,10 +64,11 @@ PEER_METHODS: tuple[str, ...] = (
     "cmdstan_dense_e",
     "pathfinder",
     "numpyro",
-    "blackjax_nuts",
     "blackjax_smc",
     "stanli",
 )
+# Legacy/explicit-only CPU peers kept callable for historical reproduction, excluded from CPU presets.
+_LEGACY_CPU_PEERS: tuple[str, ...] = ("cmdstan_pathfinder", "blackjax_nuts")
 # Only these adapters pass peer_max_evals to the BridgeStan meter.
 _CAPPED_PEERS = frozenset({"nutpie", "walnutpie"})
 DEFAULT_N_CHAINS = 4
@@ -269,7 +270,7 @@ def make_plan(
     if int(bud["n_chains"]) < 1 or int(bud["threads"]) < 1:
         raise ValueError(f"budget n_chains and threads must be >= 1, got {bud['n_chains']} / {bud['threads']}")
     if int(bud["peer_max_evals"]) > 0:
-        uncapped = sorted(set(methods).intersection((*PEER_METHODS, "cmdstan_pathfinder")) - _CAPPED_PEERS)
+        uncapped = sorted(set(methods).intersection((*PEER_METHODS, *_LEGACY_CPU_PEERS)) - _CAPPED_PEERS)
         if uncapped:
             raise ValueError(
                 f"peer_max_evals cannot be enforced for {', '.join(uncapped)}. "
@@ -611,7 +612,7 @@ def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus:
     if not is_peer_method(m):
         raise ValueError(
             f"unknown method {m!r}; expected submission:<path>, native:<path>, numenomics[:<worker>], "
-            f"bridgestan:<worker>, or one of {sorted(set(PEER_METHODS) | {'cmdstan_pathfinder'})}"
+            f"bridgestan:<worker>, or one of {sorted(set(PEER_METHODS) | set(_LEGACY_CPU_PEERS))}"
         )
     try:
         with pinned_to(cb.cpus):
@@ -706,7 +707,7 @@ def _numenomics_mode(m: str) -> bool | None:
 
 
 def is_peer_method(m: str) -> bool:
-    return m in PEER_METHODS or m == "cmdstan_pathfinder" or _is_numenomics_method(m)
+    return m in PEER_METHODS or m in _LEGACY_CPU_PEERS or _is_numenomics_method(m)
 
 
 class pinned_to:
@@ -907,6 +908,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "status": sub.status,
             "draws": r.draws_chains,
             **_phase_costs(r),
+            "setup_compile_seconds": float(r.compile_seconds),
             "wall_seconds": sub.wall_seconds,
             "evals": evals,
             "grad_evals": grad_evals,
@@ -949,6 +951,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "constrained": bool(pdb),
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": metrics.compile_seconds,
+            "total_seconds": metrics.total_seconds,
             **_phase_costs(metrics),
             "evals": metrics.total_evals,
             "grad_evals": metrics.total_evals,
@@ -1026,7 +1029,9 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "log_weights": sub.log_weights,
             "incremental_weights": m == "blackjax_smc",
             "wall_seconds": sub.wall_seconds,
-            "jit_seconds": r.timing.jit_s,
+            "compile_seconds": float(r.timing.jit_s),
+            "jit_seconds": float(r.timing.jit_s),
+            "total_seconds": float(r.timing.jit_s + sub.wall_seconds),
             **_phase_costs(r),
             "evals": evals,
             "grad_evals": grad_evals,
@@ -1117,7 +1122,7 @@ def _run_isolated_inproc_peer(
         cmd = list(cmd_override) if cmd_override is not None else [
             sys.executable,
             "-m",
-            "apin_eval.colab_orchestrator",
+            "apin_eval.eval_orchestrator",
             "peer-cell",
             str(req_file),
             str(out_dir),
@@ -1161,8 +1166,13 @@ def _run_isolated_inproc_peer(
         out["draws"] = np.load(out_dir / "draws.npy") if (out_dir / "draws.npy").is_file() else None
         if (out_dir / "log_weights.npy").is_file():
             out["log_weights"] = np.load(out_dir / "log_weights.npy")
-        out.setdefault("compile_seconds", compile_s)
+        setup_compile_s = float(out.pop("setup_compile_seconds", 0.0) or 0.0)
+        if out.get("compile_seconds") is None:
+            out["compile_seconds"] = float(compile_s) + setup_compile_s
         wall_s = float(out.get("wall_seconds") or 0.0)
+        if out.get("total_seconds") is None and out.get("status") != "unavailable":
+            # `wall_s` from `_metered_run` already includes `setup_compile_s`; avoid double-counting it.
+            out["total_seconds"] = float(out["compile_seconds"]) - setup_compile_s + wall_s
         if use_timeout and wall_s > timeout_s:
             out["status"] = "timeout"
             out["draws"] = None
@@ -1338,10 +1348,19 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             config_file=cb.numenomics_config,
             whitebox=_numenomics_mode(m),
         )
-        out["compile_seconds"] = compile_s
+        diag_raw = out.get("diagnostics")
+        ir_compile_s = (
+            float(diag_raw["compile_s"])
+            if isinstance(diag_raw, Mapping)
+            and isinstance(diag_raw.get("compile_s"), (int, float))
+            and not isinstance(diag_raw.get("compile_s"), bool)
+            and math.isfinite(float(diag_raw["compile_s"]))
+            else 0.0
+        )
+        out["compile_seconds"] = float(compile_s) + ir_compile_s
+        out["total_seconds"] = float(compile_s) + float(out.get("wall_seconds") or 0.0)
         out["worker_sha256"] = _file_sha256(worker_path)
         out["numenomics_git_sha"] = _resolve_numenomics_git_sha(worker_path)
-        diag_raw = out.get("diagnostics")
         if isinstance(diag_raw, Mapping) and diag_raw.get("n_divergent") is not None:
             out["divergences"] = int(diag_raw["n_divergent"])
         return out
@@ -1355,7 +1374,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
         from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
 
         exe, compile_s = _precompiled_cmdstan(stan_file, stan_threads=cb.threads > 1)
-        sub, _ = run_cmdstan_pathfinder(
+        sub, pf_metrics = run_cmdstan_pathfinder(
             case_id=cell.case_id,
             stan_file=stan_file,
             data_file=data_file,
@@ -1369,7 +1388,18 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             timing_policy="warm",
             timeout_seconds=cb.peer_timeout_seconds,
         )
-        return {"status": sub.status, "constrained": bool(pdb), "draws": None if sub.draws is None else sub.draws[None], "wall_seconds": sub.wall_seconds, "compile_seconds": compile_s, "evals": 0, "error": sub.error}
+        pf_s = getattr(pf_metrics, "pathfinder_seconds", None)
+        return {
+            "status": sub.status,
+            "constrained": bool(pdb),
+            "draws": None if sub.draws is None else sub.draws[None],
+            "wall_seconds": sub.wall_seconds,
+            "compile_seconds": compile_s,
+            **({"sampling_seconds": float(pf_s)} if pf_s is not None else {}),
+            "total_seconds": float(compile_s + sub.wall_seconds),
+            "evals": 0,
+            "error": sub.error,
+        }
     if m in ("cmdstan_diag_e", "cmdstan_dense_e"):
         from .baselines.cmdstan import run_cmdstan_baseline
 
@@ -1406,6 +1436,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             "constrained": bool(pdb),
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": compile_s,
+            "total_seconds": float(compile_s + sub.wall_seconds),
             "evals": evals,
             "grad_evals": evals,
             "density_evals": 0,
@@ -1462,7 +1493,14 @@ def score_cell(
     if raw.get("jit_seconds") is not None:
         row["jit_seconds"] = float(raw["jit_seconds"])
     if raw.get("compile_seconds") is not None:
-        row["compile_seconds"] = round(float(raw["compile_seconds"]), 3)
+        row["compile_seconds"] = round(float(raw["compile_seconds"]), 4)
+    sample_sec = raw.get("sample_seconds", row.get("sampling_seconds"))
+    if sample_sec is not None:
+        row["sample_seconds"] = float(sample_sec)
+    if raw.get("total_seconds") is not None:
+        row["total_seconds"] = round(float(raw["total_seconds"]), 4)
+    elif raw.get("compile_seconds") is not None and status != "unavailable":
+        row["total_seconds"] = round(float(raw["compile_seconds"]) + float(row["wall_seconds"]), 4)
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
     if raw.get("access_contract"):
@@ -1870,6 +1908,16 @@ def collect(
             values = [r[field] for r in avail if r.get(field) is not None]
             if values:
                 cell["median_" + field.replace("_seconds", "_s")] = float(np.median(values))
+        sample_vals = [
+            float(r["sample_seconds"] if r.get("sample_seconds") is not None else r["sampling_seconds"])
+            for r in avail
+            if r.get("sample_seconds") is not None or r.get("sampling_seconds") is not None
+        ]
+        if sample_vals:
+            cell["median_sample_s"] = float(np.median(sample_vals))
+        total_vals = [float(r["total_seconds"]) for r in avail if r.get("total_seconds") is not None]
+        if total_vals:
+            cell["median_total_s"] = float(np.median(total_vals))
         seed_divs = [int(r["divergences"]) if r.get("divergences") is not None else None for r in avail_sorted]
         if any(v is not None for v in seed_divs):
             per_cell[cid][m]["seed_divs"] = seed_divs
@@ -2110,7 +2158,7 @@ def remote_worker_source(shard_name: str, out_name: str, submissions: Sequence[s
         "sys.path.insert(0, root + '/apin')\n"
         "env = import_module('harness.verify_policy').scrubbed_env(threads=1)\n"
         "env['PYTHONPATH'] = root + '/apin'\n"
-        f"cmd = [sys.executable, '-m', 'apin_eval.colab_orchestrator', 'worker', root + '/{shard_name}', '--out', root + '/{out_name}', '--work', root + '/work']\n"
+        f"cmd = [sys.executable, '-m', 'apin_eval.eval_orchestrator', 'worker', root + '/{shard_name}', '--out', root + '/{out_name}', '--work', root + '/work']\n"
         "p = subprocess.run(cmd, env=env, cwd=root + '/apin', capture_output=True, text=True)\n"
         "print(p.stdout[-4000:]); print(p.stderr[-4000:], file=sys.stderr)\n"
         "print('WORKER_EXIT', p.returncode)\n"
@@ -2188,14 +2236,14 @@ def pack_apin(apin_root: Path | str, out: Path | str, *, keep: Sequence[str] = S
 
 
 # ---------------------------------------------------------------------------
-# CLI (also used by the remote worker: `python -m apin_eval.colab_orchestrator worker ...`)
+# CLI (also used by remote/isolated workers: `python -m apin_eval.eval_orchestrator worker ...`)
 # ---------------------------------------------------------------------------
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     import argparse
 
-    ap = argparse.ArgumentParser(prog="python -m apin_eval.colab_orchestrator")
+    ap = argparse.ArgumentParser(prog="python -m apin_eval.eval_orchestrator")
     sub = ap.add_subparsers(dest="cmd", required=True)
     w = sub.add_parser("worker", help="run one shard file and write a shard result")
     w.add_argument("shard_file", type=Path)

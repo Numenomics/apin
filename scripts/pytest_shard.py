@@ -20,7 +20,7 @@ KNOWN_WEIGHTS: dict[str, int] = {
     "test_v3_slice2.py": 12,
     "test_v3_slice1.py": 12,
     "test_prism_eval.py": 10,
-    "test_colab_orchestrator.py": 7,
+    "test_eval_orchestrator.py": 7,
     "test_v3_slice3.py": 6,
     "test_pfn_ppd.py": 4,
     "test_v3_slice5.py": 4,

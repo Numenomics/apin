@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from apin_eval import colab_orchestrator as co
+from apin_eval import eval_orchestrator as co
 from apin_eval.baselines._meter import _trace_phase_costs
 from apin_eval.baselines.cmdstan import _parse_cmdstan_csv
 from apin_eval.gpu_targets import GPUHierarchicalRegressionTarget, GPULogisticRegressionTarget

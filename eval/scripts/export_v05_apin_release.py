@@ -466,7 +466,7 @@ def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
     for key in ("open_score", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "debiased_worst_risk", "debiased_worst_risk_se"):
         if key in bias or key in agg:
             out[key] = bias.get(key, agg.get(key))
-    for key in ("jit_s", "warmup_s", "sampling_s", "warmup_evals", "sampling_evals", "min_ess_bulk", "min_ess_tail"):
+    for key in ("jit_s", "warmup_s", "sampling_s", "sample_s", "total_s", "warmup_evals", "sampling_evals", "min_ess_bulk", "min_ess_tail"):
         if "median_" + key in agg:
             out[key] = agg["median_" + key]
     if "paired_risk_vs_numenomics" in agg or "paired_risk" in agg:
@@ -633,7 +633,7 @@ def gpu_cell(rec: dict[str, Any], case: str) -> tuple[dict[str, Any], float | No
             "asinh_mmd", "min_ess_bulk", "min_ess_tail", "max_split_rhat", "ok",
         )},
     }
-    for key in ("n_draws", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "reference_audit", "paired_risk"):
+    for key in ("compile_s", "warmup_s", "sample_s", "sampling_s", "total_s", "n_draws", "debiased_bias_ess", "mean_std_risk", "worst_bias_share", "reference_audit", "paired_risk"):
         if key in row:
             cell["apin"][key] = row[key]
     if "seeds" in row:

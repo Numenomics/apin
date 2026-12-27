@@ -196,9 +196,12 @@ def _run_blackjax_nuts_t4(
     k_init, k_warm, k_samp = jax.random.split(key, 3)
     init_positions = jax.random.uniform(k_init, (n_chains, dim), minval=-2.0, maxval=2.0, dtype=jnp.float32)
 
-    def run_one_chain(init_pos, kw, ks):
+    def adapt_one(init_pos, kw):
         warmup = blackjax.window_adaptation(blackjax.nuts, lp_fn, max_num_doublings=6)
         (state, params), _ = warmup.run(kw, init_pos, num_steps=n_warmup)
+        return state, params
+
+    def sample_one(state, params, ks):
         kernel = blackjax.nuts(lp_fn, **params).step
 
         def one_step(st, k):
@@ -209,23 +212,49 @@ def _run_blackjax_nuts_t4(
         _, draws = jax.lax.scan(one_step, state, keys)
         return draws
 
-    run_vmap = jax.jit(jax.vmap(run_one_chain))
+    adapt_vmap = jax.jit(jax.vmap(adapt_one))
+    sample_vmap = jax.jit(jax.vmap(sample_one))
     kw_arr = jax.random.split(k_warm, n_chains)
     ks_arr = jax.random.split(k_samp, n_chains)
 
+    def _block(tree: Any) -> Any:
+        jax.tree_util.tree_map(lambda x: x.block_until_ready() if hasattr(x, "block_until_ready") else x, tree)
+        return tree
+
     # Execute strictly ONCE for cold timing so the parent timer is never charged for a second run.
     t_cold0 = time.perf_counter()
-    draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
+    tc0 = time.perf_counter()
+    adapt_exec = adapt_vmap.lower(init_positions, kw_arr).compile()
+    compile_s = time.perf_counter() - tc0
+
+    tw0 = time.perf_counter()
+    state, params = _block(adapt_exec(init_positions, kw_arr))
+    warmup_s = time.perf_counter() - tw0
+
+    tc1 = time.perf_counter()
+    sample_exec = sample_vmap.lower(state, params, ks_arr).compile()
+    compile_s += time.perf_counter() - tc1
+
+    ts0 = time.perf_counter()
+    draws = _block(sample_exec(state, params, ks_arr))
+    sample_s = time.perf_counter() - ts0
     cold_wall_s = time.perf_counter() - t_cold0
 
     warm_wall_s: float | None = None
     if measure_warm:
         t_warm0 = time.perf_counter()
-        draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
+        st_w, par_w = _block(adapt_exec(init_positions, kw_arr))
+        draws = _block(sample_exec(st_w, par_w, ks_arr))
         warm_wall_s = time.perf_counter() - t_warm0
     chains = np.asarray(draws, dtype=np.float64)
     arr = chains.reshape(-1, dim)
-    return arr, chains, cold_wall_s, warm_wall_s
+    timing = {
+        "compile_s": float(compile_s),
+        "warmup_s": float(warmup_s),
+        "sample_s": float(sample_s),
+        "total_s": float(cold_wall_s),
+    }
+    return arr, chains, cold_wall_s, warm_wall_s, timing
 
 
 def _run_jax_hmc_fp32(
@@ -245,9 +274,12 @@ def _run_jax_hmc_fp32(
     init_scale = 2.0 if isinstance(target, GPUHighDBimodalTarget) else 0.1
     init_positions = init_scale * jax.random.normal(k_init, (n_chains, dim), dtype=jnp.float32)
 
-    def run_one_chain(init_pos, kw, ks):
+    def adapt_one(init_pos, kw):
         warmup = blackjax.window_adaptation(blackjax.hmc, lp_fn, num_integration_steps=10)
         (state, params), _ = warmup.run(kw, init_pos, num_steps=n_warmup)
+        return state, params
+
+    def sample_one(state, params, ks):
         kernel = blackjax.hmc(lp_fn, **params).step
 
         def one_step(st, k):
@@ -258,22 +290,48 @@ def _run_jax_hmc_fp32(
         _, draws = jax.lax.scan(one_step, state, keys)
         return draws
 
-    run_vmap = jax.jit(jax.vmap(run_one_chain))
+    adapt_vmap = jax.jit(jax.vmap(adapt_one))
+    sample_vmap = jax.jit(jax.vmap(sample_one))
     kw_arr = jax.random.split(k_warm, n_chains)
     ks_arr = jax.random.split(k_samp, n_chains)
 
+    def _block(tree: Any) -> Any:
+        jax.tree_util.tree_map(lambda x: x.block_until_ready() if hasattr(x, "block_until_ready") else x, tree)
+        return tree
+
     t_cold0 = time.perf_counter()
-    draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
+    tc0 = time.perf_counter()
+    adapt_exec = adapt_vmap.lower(init_positions, kw_arr).compile()
+    compile_s = time.perf_counter() - tc0
+
+    tw0 = time.perf_counter()
+    state, params = _block(adapt_exec(init_positions, kw_arr))
+    warmup_s = time.perf_counter() - tw0
+
+    tc1 = time.perf_counter()
+    sample_exec = sample_vmap.lower(state, params, ks_arr).compile()
+    compile_s += time.perf_counter() - tc1
+
+    ts0 = time.perf_counter()
+    draws = _block(sample_exec(state, params, ks_arr))
+    sample_s = time.perf_counter() - ts0
     cold_wall_s = time.perf_counter() - t_cold0
 
     warm_wall_s: float | None = None
     if measure_warm:
         t_warm0 = time.perf_counter()
-        draws = run_vmap(init_positions, kw_arr, ks_arr).block_until_ready()
+        st_w, par_w = _block(adapt_exec(init_positions, kw_arr))
+        draws = _block(sample_exec(st_w, par_w, ks_arr))
         warm_wall_s = time.perf_counter() - t_warm0
     chains = np.asarray(draws, dtype=np.float64)
     arr = chains.reshape(-1, dim)
-    return arr, chains, cold_wall_s, warm_wall_s
+    timing = {
+        "compile_s": float(compile_s),
+        "warmup_s": float(warmup_s),
+        "sample_s": float(sample_s),
+        "total_s": float(cold_wall_s),
+    }
+    return arr, chains, cold_wall_s, warm_wall_s, timing
 
 
 def _adapt_paper02_plan(target: Any, seed: int, n_chains: int = 4):
@@ -321,6 +379,8 @@ def _run_paper02_spatial_jit_km(
     dim = target.dim
     t0 = time.perf_counter()
     p02, lp_fp64, lp_bf16, dyn_plan, q_warm, k_exec = _adapt_paper02_plan(target, seed, n_chains=n_chains)
+    warmup_s = time.perf_counter() - t0
+    ts0 = time.perf_counter()
     res = p02.execute_dynamic_jit_km(
         q_warm,
         lp_fp64,
@@ -332,6 +392,7 @@ def _run_paper02_spatial_jit_km(
     )
     draws_j = res["draws"] if isinstance(res, dict) else res[0]
     draws_j.block_until_ready()
+    sample_s = time.perf_counter() - ts0
     cold_wall_s = time.perf_counter() - t0
     raw = np.asarray(draws_j, dtype=np.float64)
     # Paper 02 `execute_dynamic_jit_km` returns (n_steps, n_chains, dim); transpose to (n_chains, n_steps, dim)
@@ -344,7 +405,8 @@ def _run_paper02_spatial_jit_km(
     else:
         chains = None
     arr = chains.reshape(-1, dim) if chains is not None else raw.reshape(-1, dim)
-    return arr, chains, cold_wall_s, None
+    timing = {"compile_s": None, "warmup_s": float(warmup_s), "sample_s": float(sample_s), "total_s": float(cold_wall_s)}
+    return arr, chains, cold_wall_s, None, timing
 
 
 def _run_paper11_speculative_hmc(
@@ -373,15 +435,20 @@ def _run_paper11_speculative_hmc(
     init_scale = 2.0 if isinstance(target, GPUHighDBimodalTarget) else 0.1
     init_pos = init_scale * jax.random.normal(k_init, (n_chains, dim), dtype=jnp.float64)
 
+    phase_times: dict[str, float | None] = {"compile_s": None, "warmup_s": None, "sample_s": None}
+
     def _run_full_speculative(kw, ke, ki):
         # Include adaptation + sampling in BOTH cold and warm repeats so warm workload matches BlackJAX timers
+        tw0 = time.perf_counter()
         warmup = blackjax.window_adaptation(blackjax.hmc, surr_lp, num_integration_steps=8)
         (st0, params), _ = warmup.run(kw, init_pos[0], num_steps=n_warmup)
+        phase_times["warmup_s"] = float(time.perf_counter() - tw0)
         eps = float(params["step_size"])
         inv_mass = jnp.asarray(params["inverse_mass_matrix"], dtype=jnp.float64)
         if inv_mass.ndim == 2:
             inv_mass = jnp.diag(inv_mass)
 
+        ts0 = time.perf_counter()
         spec_fn = p11.make_speculative_linear_hmc(
             log_prob=lp_fp64,
             surr_lp=surr_lp,
@@ -405,7 +472,9 @@ def _run_paper11_speculative_hmc(
             out = spec_fn(start_q[i], k_chains[i])
             samples = out[0] if isinstance(out, tuple) else out["samples"]
             outs.append(samples[100:])
-        return jnp.stack(outs, axis=0)
+        stacked = jnp.stack(outs, axis=0).block_until_ready()
+        phase_times["sample_s"] = float(time.perf_counter() - ts0)
+        return stacked
 
     t_cold0 = time.perf_counter()
     draws = _run_full_speculative(k_warm, k_exec, k_init).block_until_ready()
@@ -415,7 +484,8 @@ def _run_paper11_speculative_hmc(
     # Paper 11 compiles a specialized sampler per adapted (eps, inv_mass_diag), so warm
     # adaptation+sampling cannot reuse a single compiled executable apples-to-apples with
     # BlackJAX; report warm_wall_seconds=None rather than mixing recompilation into warm time.
-    return arr, chains, cold_wall_s, None
+    timing = {**phase_times, "total_s": float(cold_wall_s)}
+    return arr, chains, cold_wall_s, None, timing
 
 
 def _run_paper02_invariance_gate(target: GPUHighDBimodalTarget, seed: int) -> StationarityReport:
@@ -580,6 +650,7 @@ def _scorecard_to_payload(
     targets_by_case: dict[str, Any] | None = None,
     referee_cache: dict[str, Any] | None = None,
     expected_replicates: int = 2,
+    timing_by_case: dict[str, list[dict[str, float | None]]] | None = None,
 ) -> dict[str, Any]:
     rep = score_benchmark(
         cases,
@@ -661,6 +732,17 @@ def _scorecard_to_payload(
             "max_split_rhat": max_rhat_out,
             "split_rhat_status": worst_rhat_status,
         }
+        if timing_by_case and cid in timing_by_case:
+            for tk in ("compile_s", "warmup_s", "sample_s", "total_s"):
+                vals = [
+                    float(rec[tk])
+                    for rec in timing_by_case[cid]
+                    if isinstance(rec.get(tk), (int, float))
+                    and not isinstance(rec.get(tk), bool)
+                    and math.isfinite(float(rec[tk]))
+                ]
+                if vals:
+                    case_row[tk] = round(float(np.median(vals)), 4)
         if rep.open_ended and (method_id, cid) in rep.open_ended.case_summaries:
             case_row["open_score"] = rep.open_ended.case_summaries[method_id, cid].mean_open_score
         if scoring_err is not None:
@@ -1716,10 +1798,33 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
     w1_ch_list: list[np.ndarray] = []
     _chunk_times: list[float] = []
     parity_ctr = 0
+    _compile_s = 0.0
+    if hasattr(run_chunk, "lower"):
+        _tc_jit0 = _time.perf_counter()
+        run_chunk_exec = run_chunk.lower(
+            theta,
+            lp,
+            g,
+            chart,
+            key,
+            h_j,
+            jnp.asarray(w1_etas[0] if w1_etas else 0.0, dtype=jnp.float64),
+            jnp.asarray(0, dtype=jnp.int32),
+            mu_j,
+            s_j,
+            U_j,
+            lam_j,
+            hc_j,
+            r_j,
+            log1mr_j,
+        ).compile()
+        _compile_s = _time.perf_counter() - _tc_jit0
+    else:
+        run_chunk_exec = run_chunk
 
     for c_idx, eta_val in enumerate(w1_etas):
         _tc0 = _time.perf_counter()
-        (theta, lp, g, chart, key, h_j), (th_c, g_c, ch_c, _, _, _) = run_chunk(
+        (theta, lp, g, chart, key, h_j), (th_c, g_c, ch_c, _, _, _) = run_chunk_exec(
             theta,
             lp,
             g,
@@ -1804,7 +1909,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
     _w2_times: list[float] = []
     for eta_val in w2_etas:
         _tc0 = _time.perf_counter()
-        (theta, lp, g, chart, key, h_j), (th_c, _, _, _, _, _) = run_chunk(
+        (theta, lp, g, chart, key, h_j), (th_c, _, _, _, _, _) = run_chunk_exec(
             theta,
             lp,
             g,
@@ -1837,12 +1942,13 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
     _t_burn = _time.perf_counter() - t_start
 
     # Fixed production schedule. Slow devices run the same number of transitions.
+    _t_prod0 = _time.perf_counter()
     n_prod_chunks = 32 if B >= 2 else 24
     rec_chunks: list[np.ndarray] = []
     acc_total = 0.0
     mov_total = 0.0
     for _ in range(n_prod_chunks):
-        (theta, lp, g, chart, key, h_frozen_j), (th_c, _, _, acc_c, mov_c, _) = run_chunk(
+        (theta, lp, g, chart, key, h_frozen_j), (th_c, _, _, acc_c, mov_c, _) = run_chunk_exec(
             theta,
             lp,
             g,
@@ -1866,6 +1972,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         total_chunk_calls += 1
         parity_ctr += K_CHUNK
 
+    _sample_s = _time.perf_counter() - _t_prod0
     W_prod = len(rec_chunks) * K_CHUNK
     if rec_chunks:
         # Stack to (W_prod, n_cold, D), thin evenly across windows if total draws > cap
@@ -1908,6 +2015,9 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         "t_m1": float(_t_m1),
         "t_pilot": float(_t_pilot),
         "t_burn": float(_t_burn),
+        "compile_s": float(_compile_s),
+        "warmup_s": float(max(0.0, _t_burn - _compile_s)),
+        "sample_s": float(_sample_s),
         "elapsed_s": float(_time.perf_counter() - t_start),
         "draws_finite": bool(np.all(np.isfinite(draws))) if draws.size else False,
     }
@@ -1931,7 +2041,14 @@ def _run_numenomics_gpu_t4(
     t_start = time.perf_counter()
     lp_fn = make_jax_log_density(target, dtype="float64")
     draws, chains, _meta = _numenomics_gpu_t4_core(lp_fn, int(target.dim), int(seed), t_start=t_start)
-    return draws, chains, float(time.perf_counter() - t_start), None
+    total_s = float(time.perf_counter() - t_start)
+    timing = {
+        "compile_s": float(_meta.get("compile_s", 0.0)),
+        "warmup_s": float(_meta.get("warmup_s", 0.0)),
+        "sample_s": float(_meta.get("sample_s", 0.0)),
+        "total_s": total_s,
+    }
+    return draws, chains, total_s, None, timing
 
 
 
@@ -1997,7 +2114,9 @@ def _execute_cold_worker_mode(worker_req_path: Path) -> int:
     if method_id in {"blackjax_nuts_t4", "jax_hmc_baseline_fp32", "speculative_parallel_hmc"}:
         _ensure_blackjax()
     fn = _POSTERIOR_RUNNER_FNS[method_id]
-    draws, chains, inner_cold_s, warm_wall_s = fn(tgt, seed, measure_warm=measure_warm)
+    run_out = fn(tgt, seed, measure_warm=measure_warm)
+    draws, chains, inner_cold_s, warm_wall_s = run_out[:4]
+    timing_breakdown = run_out[4] if len(run_out) > 4 and isinstance(run_out[4], dict) else {}
     if not measure_warm:
         save_kwargs: dict[str, Any] = {"draws": np.asarray(draws, dtype=np.float64)}
         if chains is not None:
@@ -2008,6 +2127,10 @@ def _execute_cold_worker_mode(worker_req_path: Path) -> int:
             {
                 "inner_cold_s": float(inner_cold_s),
                 "warm_wall_s": float(warm_wall_s) if warm_wall_s is not None else None,
+                "compile_s": timing_breakdown.get("compile_s"),
+                "warmup_s": timing_breakdown.get("warmup_s"),
+                "sample_s": timing_breakdown.get("sample_s"),
+                "total_s": timing_breakdown.get("total_s", float(inner_cold_s)),
             }
         ),
         encoding="utf-8",
@@ -2093,6 +2216,7 @@ def run_gpu_posterior(
     for method_id, role, prec, tmode, access, summary, require_invariance in runners:
         print(f"\n=== GPU T4 posterior: {method_id} ===", flush=True)
         subs: list[RunSubmission] = []
+        timing_by_case: dict[str, list[dict[str, float | None]]] = {}
         verifier_reports: dict[tuple[str, str] | tuple[str, str, int], StationarityReport] = {}
         method_case_specs = []
         supports_dynamic_warm = method_id in {"blackjax_nuts_t4", "jax_hmc_baseline_fp32"}
@@ -2210,6 +2334,15 @@ def run_gpu_posterior(
                         npz = np.load(npz_p)
                         draws = np.asarray(npz["draws"], dtype=np.float64)
                         chains = np.asarray(npz["chains"], dtype=np.float64) if "chains" in npz else None
+                        cold_meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+                        timing_by_case.setdefault(tgt.case_id, []).append(
+                            {
+                                "compile_s": cold_meta.get("compile_s"),
+                                "warmup_s": cold_meta.get("warmup_s"),
+                                "sample_s": cold_meta.get("sample_s"),
+                                "total_s": float(c_res.wall_seconds),
+                            }
+                        )
                         warm_wall_s: float | None = None
                         if supports_dynamic_warm:
                             # Collect warm measurement in a separate subprocess call so cold parent wall time
@@ -2292,6 +2425,7 @@ def run_gpu_posterior(
             targets_by_case={t.case_id: t for t in targets},
             referee_cache=referee_cache,
             expected_replicates=n_reps,
+            timing_by_case=timing_by_case,
         )
         if any(c["ok"] != f"{n_reps}/{n_reps}" for c in payload["metrics"]["cases"]):
             raise ValueError(f"{method_id}: incomplete GPU evaluation")

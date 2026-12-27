@@ -8,6 +8,8 @@ objects compatible with `apin_eval.scorer`, while keeping `stanli` strictly opti
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import inspect
 import json
 import os
 import re
@@ -43,12 +45,93 @@ def _import_stanli() -> Any:
         return importlib.import_module("stanli")
     except ImportError as exc:
         raise StanliUnavailableError(
-            "optional peer baseline `stanli` is not installed; run with `uv run --with stanli ...`"
+            "optional peer baseline `stanli` is not installed; "
+            "install with `pip install stanli` or run with `uv run --with stanli ...`"
         ) from exc
 
 
 # Column positions in `Fit.sampler_stats`, which follows CmdStan's sampler columns.
 _LP, _N_LEAPFROG, _DIVERGENT = 0, 4, 5
+
+
+def _construct_stanli_model(
+    stanli: Any,
+    *,
+    stan_file: str | Path,
+    data_arg: Any,
+    seed: int,
+) -> Any:
+    """Construct `stanli.Model`, pinning single-threaded BLAS/chain execution when supported."""
+    kwargs: dict[str, Any] = {
+        "stan_file": str(stan_file),
+        "data": data_arg,
+        "seed": int(seed),
+    }
+    try:
+        sig = inspect.signature(stanli.Model)
+        params = sig.parameters
+        if "threads_per_chain" in params:
+            kwargs["threads_per_chain"] = 1
+        if "parallel_blas" in params:
+            kwargs["parallel_blas"] = False
+    except (TypeError, ValueError):
+        pass
+    return stanli.Model(**kwargs)
+
+
+def _extract_stanli_phase_metrics(
+    fit: Any,
+    *,
+    warmup: int,
+    parallel_chains: int,
+) -> dict[str, Any]:
+    """Extract warmup/sampling timings, leapfrog counts, and divergences from a `stanli.Fit`."""
+    n_warm = max(0, int(warmup))
+    stats_raw = getattr(fit, "sampler_stats", None)
+    warmup_evals: int | None = None
+    sampling_evals: int | None = None
+    total_evals = 0
+    divergences = 0
+    if stats_raw is not None:
+        stats = np.asarray(stats_raw, dtype=np.float64)
+        if stats.ndim == 3 and stats.shape[2] > _DIVERGENT:
+            if stats.shape[1] >= n_warm and n_warm > 0:
+                warmup_evals = int(stats[:, :n_warm, _N_LEAPFROG].sum())
+                sampling_evals = int(stats[:, n_warm:, _N_LEAPFROG].sum())
+                total_evals = warmup_evals + sampling_evals
+                divergences = int(stats[:, n_warm:, _DIVERGENT].sum())
+            else:
+                sampling_evals = int(stats[:, :, _N_LEAPFROG].sum())
+                total_evals = sampling_evals
+                divergences = int(stats[:, :, _DIVERGENT].sum())
+    if stats_raw is None:
+        raw_div = getattr(fit, "divergences", 0)
+        divergences = int(np.sum(raw_div)) if raw_div is not None else 0
+
+    phase = np.sum if int(parallel_chains) <= 1 else np.max  # sequential chains add up
+    raw_warm_s = getattr(fit, "warmup_seconds", None)
+    raw_samp_s = getattr(fit, "sampling_seconds", None)
+    warmup_seconds = (
+        float(phase(np.asarray(raw_warm_s, dtype=np.float64)))
+        if raw_warm_s is not None and np.size(raw_warm_s) > 0
+        else None
+    )
+    sampling_seconds = (
+        float(phase(np.asarray(raw_samp_s, dtype=np.float64)))
+        if raw_samp_s is not None and np.size(raw_samp_s) > 0
+        else None
+    )
+    raw_td = getattr(fit, "max_treedepth_hits", 0)
+    max_td = int(np.sum(raw_td)) if raw_td is not None else 0
+    return {
+        "warmup_seconds": warmup_seconds,
+        "sampling_seconds": sampling_seconds,
+        "warmup_evals": warmup_evals,
+        "sampling_evals": sampling_evals,
+        "total_evals": total_evals,
+        "divergences": divergences,
+        "max_treedepth_hits": max_td,
+    }
 
 
 @dataclass(frozen=True)
@@ -114,7 +197,13 @@ def _run_stanli_cold_subprocess(
     timeout_seconds: float,
 ) -> tuple[RunSubmission, StanliRunMetrics]:
     """Launch a fresh Python subprocess so the parent clock starts BEFORE `import stanli`."""
+    if importlib.util.find_spec("stanli") is None:
+        raise StanliUnavailableError(
+            "optional peer baseline `stanli` is not installed; "
+            "install with `pip install stanli` or run with `uv run --with stanli ...`"
+        )
     hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
+    parallel_chains = min(max(1, int(chains)), max(1, int(cpu_cores_pinned)))
     env = os.environ.copy()
     env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=(cpu_cores_pinned > 1)))
 
@@ -140,6 +229,7 @@ def _run_stanli_cold_subprocess(
             "seed": int(seed),
             "delta": float(delta),
             "max_depth": int(max_depth),
+            "parallel_chains": int(parallel_chains),
             "out_npz": str(out_npz),
             "out_meta": str(out_meta),
         }
@@ -149,19 +239,26 @@ def _run_stanli_cold_subprocess(
         child_code = (
             "import json, time, numpy as np\n"
             "from pathlib import Path\n"
-            "from apin_eval.baselines.stanli import _import_stanli, extract_aligned_draws\n"
+            "from apin_eval.baselines.stanli import (\n"
+            "    _construct_stanli_model,\n"
+            "    _extract_stanli_phase_metrics,\n"
+            "    _import_stanli,\n"
+            "    extract_aligned_draws,\n"
+            ")\n"
             "cfg = json.loads(Path(__import__('sys').argv[1]).read_text())\n"
             "stanli = _import_stanli()\n"
             "t_c0 = time.perf_counter()\n"
-            "model = stanli.Model(stan_file=cfg['stan_file'], data=cfg['data_file'], seed=cfg['seed'])\n"
+            "model = _construct_stanli_model(\n"
+            "    stanli, stan_file=cfg['stan_file'], data_arg=cfg['data_file'], seed=cfg['seed']\n"
+            ")\n"
             "compile_s = time.perf_counter() - t_c0\n"
             "t_s0 = time.perf_counter()\n"
             "fit = model.sample(chains=cfg['chains'], warmup=cfg['warmup'], samples=cfg['samples'], "
-            "seed=cfg['seed'], delta=cfg['delta'], max_depth=cfg['max_depth'], refresh=0, show_messages=False)\n"
+            "seed=cfg['seed'], delta=cfg['delta'], max_depth=cfg['max_depth'], "
+            "save_warmup=True, parallel_chains=cfg['parallel_chains'], refresh=0, show_messages=False)\n"
             "sample_s = time.perf_counter() - t_s0\n"
-            "draws, lp, _ = extract_aligned_draws(fit, param_names=cfg['param_names'])\n"
-            "raw_div = getattr(fit, 'divergences', 0)\n"
-            "raw_td = getattr(fit, 'max_treedepth_hits', 0)\n"
+            "draws, lp, _ = extract_aligned_draws(fit, param_names=cfg['param_names'], saved_warmup=cfg['warmup'])\n"
+            "phase = _extract_stanli_phase_metrics(fit, warmup=cfg['warmup'], parallel_chains=cfg['parallel_chains'])\n"
             "save_kw = {'draws': draws}\n"
             "if lp is not None:\n"
             "    save_kw['lp'] = lp\n"
@@ -169,8 +266,13 @@ def _run_stanli_cold_subprocess(
             "Path(cfg['out_meta']).write_text(json.dumps({\n"
             "    'compile_seconds': compile_s,\n"
             "    'sample_seconds': sample_s,\n"
-            "    'divergences': int(np.sum(raw_div)) if raw_div is not None else 0,\n"
-            "    'max_treedepth_hits': int(np.sum(raw_td)) if raw_td is not None else 0,\n"
+            "    'warmup_seconds': phase['warmup_seconds'],\n"
+            "    'sampling_seconds': phase['sampling_seconds'],\n"
+            "    'warmup_evals': phase['warmup_evals'],\n"
+            "    'sampling_evals': phase['sampling_evals'],\n"
+            "    'total_evals': phase['total_evals'],\n"
+            "    'divergences': phase['divergences'],\n"
+            "    'max_treedepth_hits': phase['max_treedepth_hits'],\n"
             "    'stanli_version': str(getattr(stanli, '__version__', 'unknown')),\n"
             "}))\n"
         )
@@ -237,6 +339,7 @@ def _run_stanli_cold_subprocess(
                 hardware_profile=hw_profile,
                 parent_clock_used=True,
             )
+            total_evals = int(meta.get("total_evals") or 0)
             return (
                 RunSubmission(
                     case_id=case_id,
@@ -247,6 +350,7 @@ def _run_stanli_cold_subprocess(
                     draws=draws,
                     log_weights=None,
                     lp=lp,
+                    oracle_counts={"log_density_gradient": total_evals} if total_evals > 0 else None,
                 ),
                 StanliRunMetrics(
                     case_id=case_id,
@@ -259,6 +363,15 @@ def _run_stanli_cold_subprocess(
                     max_treedepth_hits=int(meta["max_treedepth_hits"]),
                     stanli_version=ver,
                     protocol=proto,
+                    total_evals=total_evals,
+                    warmup_seconds=(
+                        float(meta["warmup_seconds"]) if meta.get("warmup_seconds") is not None else None
+                    ),
+                    sampling_seconds=(
+                        float(meta["sampling_seconds"]) if meta.get("sampling_seconds") is not None else None
+                    ),
+                    warmup_evals=(int(meta["warmup_evals"]) if meta.get("warmup_evals") is not None else None),
+                    sampling_evals=(int(meta["sampling_evals"]) if meta.get("sampling_evals") is not None else None),
                 ),
             )
         except subprocess.TimeoutExpired:
@@ -379,9 +492,15 @@ def run_stanli_baseline(
             data_arg: Any = data_file
             if isinstance(data_file, Path):
                 data_arg = str(data_file)
-            model = stanli.Model(stan_file=str(stan_file), data=data_arg, seed=int(seed))
+            model = _construct_stanli_model(
+                stanli,
+                stan_file=stan_file,
+                data_arg=data_arg,
+                seed=int(seed),
+            )
             compile_s = time.perf_counter() - t_c0
 
+        parallel_chains = min(max(1, int(chains)), max(1, int(cpu_cores_pinned)))
         t_s0 = time.perf_counter()
         fit = model.sample(
             chains=int(chains),
@@ -391,20 +510,14 @@ def run_stanli_baseline(
             delta=float(delta),
             max_depth=int(max_depth),
             save_warmup=True,  # the only source of warmup gradient counts; no measurable cost
-            parallel_chains=max(1, int(cpu_cores_pinned)),
+            parallel_chains=parallel_chains,
             refresh=0,
             show_messages=False,
         )
         sample_s = time.perf_counter() - t_s0
 
         draws, lp, _ = extract_aligned_draws(fit, param_names=param_names, saved_warmup=int(warmup))
-        stats = np.asarray(fit.sampler_stats, dtype=np.float64)
-        warmup_evals = int(stats[:, : int(warmup), _N_LEAPFROG].sum())
-        sampling_evals = int(stats[:, int(warmup) :, _N_LEAPFROG].sum())
-        divergences = int(stats[:, int(warmup) :, _DIVERGENT].sum())
-        phase = np.sum if cpu_cores_pinned == 1 else np.max  # sequential chains add up
-        raw_td = getattr(fit, "max_treedepth_hits", 0)
-        max_td = int(np.sum(raw_td)) if raw_td is not None else 0
+        phase = _extract_stanli_phase_metrics(fit, warmup=int(warmup), parallel_chains=parallel_chains)
         # Stop scored wall timer only after aligned submission arrays sit in host memory.
         total_s = time.perf_counter() - t_total_0
         extract_plus_sample_s = time.perf_counter() - t_s0
@@ -419,6 +532,7 @@ def run_stanli_baseline(
             draws=draws,
             log_weights=None,
             lp=lp,
+            oracle_counts={"log_density_gradient": phase["total_evals"]} if phase["total_evals"] > 0 else None,
         )
         metrics = StanliRunMetrics(
             case_id=case_id,
@@ -427,15 +541,15 @@ def run_stanli_baseline(
             total_seconds=float(total_s),
             n_chains=int(chains),
             n_draws=int(draws.shape[0]),
-            divergences=divergences,
-            max_treedepth_hits=max_td,
+            divergences=phase["divergences"],
+            max_treedepth_hits=phase["max_treedepth_hits"],
             stanli_version=stanli_ver,
             protocol=protocol,
-            total_evals=warmup_evals + sampling_evals,
-            warmup_seconds=float(phase(fit.warmup_seconds)),
-            sampling_seconds=float(phase(fit.sampling_seconds)),
-            warmup_evals=warmup_evals,
-            sampling_evals=sampling_evals,
+            total_evals=phase["total_evals"],
+            warmup_seconds=phase["warmup_seconds"],
+            sampling_seconds=phase["sampling_seconds"],
+            warmup_evals=phase["warmup_evals"],
+            sampling_evals=phase["sampling_evals"],
         )
         return sub, metrics
     except Exception as exc:
