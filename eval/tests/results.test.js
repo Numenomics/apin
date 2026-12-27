@@ -1437,6 +1437,89 @@ test("a tab without the chosen lane falls back and keeps the choice", () => {
   assert.match(render("overview", { lane: "cpu-1" }), /Only run on four threads/);
 });
 
+const buttons = (html, attr) => [...html.matchAll(new RegExp(`data-${attr}="([^"]+)" aria-pressed="(true|false)"( disabled)?`, "g"))]
+  .map(([, id, on, off]) => ({ id, pressed: on === "true", disabled: Boolean(off) }));
+const pressedIn = (html, attr) => buttons(html, attr).filter((b) => b.pressed).map((b) => b.id);
+const cpuTabs = ["overview", "synthetic", "posteriordb", "applied", "bnn", "versions"];
+
+test("every release defaults to per second on four threads and orders measures and lanes", () => {
+  for (const { rev } of manifest.releases) {
+    const render = viewer(bundle(rev));
+    for (const tab of cpuTabs) {
+      const html = render(tab);
+      assert.deepEqual(buttons(html, "measure").map((b) => b.id), ["bias_ess_per_s", "bias_ess_per_1k_evals", "bias_ess"], `${rev} ${tab}`);
+      assert.deepEqual(pressedIn(html, "measure"), ["bias_ess_per_s"], `${rev} ${tab}`);
+      assert.deepEqual(buttons(html, "scope").slice(0, 2).map((b) => b.id), ["cpu-4", "cpu-1"], `${rev} ${tab}`);
+      const four = buttons(html, "scope")[0];
+      assert.equal(four.pressed, !four.disabled, `${rev} ${tab}`);
+      assert.equal(pressedIn(html, "scope").length, 1, `${rev} ${tab}`);
+    }
+    assert.deepEqual(pressedIn(render("gpu"), "measure"), ["bias_ess_per_s"], rev);
+  }
+  const html = viewer(bundle(manifest.default_rev))();
+  assert.match(html, />Per second<\/button>\s*<button[^>]*>Per 1k evals<\/button>\s*<button[^>]*>Per run<\/button>/);
+  assert.match(html, />Four threads<\/button>\s*<button[^>]*>One thread<\/button>/);
+  assert.deepEqual(pressedIn(html, "scope"), ["cpu-4"]);
+});
+
+test("releases missing rate measures or four-thread data fall back to recorded options", () => {
+  const data = bundle("v0.7.2");
+  const without = (cell, keys) => cell && { ...cell, ...Object.fromEntries(keys.map((k) => [k, null])) };
+  const each = (cells, keys) => Object.fromEntries(Object.entries(cells ?? {}).map(([id, m]) => [id, without(m, keys)]));
+  const strip = (keys) => viewer({ ...data, cascade_versions: { ...data.cascade_versions,
+    targets: data.cascade_versions.targets.map((r) => ({ ...r, versions: each(r.versions, keys), nutpie: without(r.nutpie, keys) })) } },
+  benchmarkRows(data).map((r) => ({ ...r, methods: each(r.methods, keys) })));
+
+  const noSeconds = strip(["bias_ess_per_s"]);
+  const onlyRuns = strip(["bias_ess_per_s", "bias_ess_per_1k_evals"]);
+  for (const tab of cpuTabs) {
+    assert.match(noSeconds(tab), /data-measure="bias_ess_per_s" aria-pressed="false" disabled/, tab);
+    assert.deepEqual(pressedIn(noSeconds(tab), "measure"), ["bias_ess_per_1k_evals"], tab);
+    assert.deepEqual(pressedIn(onlyRuns(tab), "measure"), ["bias_ess"], tab);
+  }
+  assert.deepEqual(pressedIn(noSeconds("gpu"), "measure"), ["bias_ess"]);
+
+  const single = viewer({ ...data, cascade_versions: { ...data.cascade_versions,
+    targets: data.cascade_versions.targets.filter((r) => r.lane === "cpu-1") } },
+  benchmarkRows(data).filter((r) => r.lane === "cpu-1"));
+  for (const tab of ["overview", "synthetic", "versions"]) {
+    assert.match(single(tab), /data-scope="cpu-4" aria-pressed="false" disabled/, tab);
+    assert.deepEqual(pressedIn(single(tab), "scope"), ["cpu-1"], tab);
+  }
+});
+
+test("versions require nutpie and a version score on the same target and omit unrecorded runs", () => {
+  const data = bundle("v0.7.2");
+  const cell = { status: "ok", n_seeds: 1, diag_clean: 1, bias_ess: 4, bias_ess_per_s: 4 };
+  const bare = { ...cell, bias_ess_per_s: null };
+  const id = data.cascade_versions.versions[0].id;
+  const [base] = data.cascade_versions.targets.filter((r) => r.lane === "cpu-4");
+  const shown = (...pairs) => pressedIn(viewer({ ...data, cascade_versions: { ...data.cascade_versions,
+    targets: pairs.map(([version, nutpie], i) => ({ ...base, target: "t" + i, versions: { [id]: version }, nutpie })) } })("versions"), "measure");
+  assert.deepEqual(shown([cell, cell]), ["bias_ess_per_s"]);
+  assert.deepEqual(shown([cell, bare]), ["bias_ess"]);
+  assert.deepEqual(shown([bare, cell]), ["bias_ess"]);
+  assert.deepEqual(shown([cell, bare], [bare, cell]), ["bias_ess"]);
+  assert.deepEqual(shown([cell, null]), []);
+
+  const rows = [cell, bare, { ...bare, status: "crash" }].map((c) => ({ versions: { [id]: c }, nutpie: { ...cell, bias_ess_per_s: 2 } }));
+  const progress = versionProgress(rows, id, "bias_ess_per_s");
+  assert.equal(progress.n, 2);
+  assert.equal(progress.median, 1);
+});
+
+test("unrecorded measures leave no button active and extra CPU lanes follow four and one", () => {
+  const data = bundle("v0.7.2");
+  const rows = benchmarkRows(data).filter((r) => r.lane === "cpu-4" && r.suite === 0);
+  const empty = viewer(data, rows.map((r) => ({ ...r, methods: Object.fromEntries(Object.entries(r.methods)
+    .map(([id, m]) => [id, { ...m, bias_ess: null, bias_ess_per_s: null, bias_ess_per_1k_evals: null }])) })))("synthetic");
+  assert.deepEqual(pressedIn(empty, "measure"), []);
+  assert.ok(buttons(empty, "measure").every((b) => b.disabled));
+  const eight = rows.map((r) => ({ ...r, lane: "cpu-8" }));
+  assert.deepEqual(buttons(viewer(data, [...eight, ...rows])("synthetic"), "scope").map((b) => b.id), ["cpu-4", "cpu-1", "cpu-8"]);
+  assert.deepEqual(pressedIn(viewer(data, eight)("synthetic"), "scope"), ["cpu-8"]);
+});
+
 test("version comparison computes standings and progress, and respects failures", () => {
   const sampleTargets = [
     {

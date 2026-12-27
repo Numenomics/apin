@@ -1430,13 +1430,14 @@ const EvalResults = (() => {
     return text.replace('"cell_files":' + JSON.stringify(files), () => '"cells":{' + cells + "}");
   }
 
+  const versionScored = (cell) => ["ok", "flagged", "silent_fail"].includes(cell.status);
+
   function versionMeasure(cell, key) {
     if (!cell || typeof cell !== "object") return null;
     if (key === "wall_s" || key === "evals") {
       return posNum(cell[key]);
     }
-    if (!["ok", "flagged", "silent_fail"].includes(cell.status)) return null;
-    return finiteNum(cell[key]);
+    return versionScored(cell) ? finiteNum(cell[key]) : null;
   }
 
   function versionStanding(rows, versionIds, key) {
@@ -1467,10 +1468,13 @@ const EvalResults = (() => {
 
   // One version against nutpie on one suite and lane. A failed run scores zero,
   // so an early version cannot improve its median by failing on hard models.
+  // Skip finished runs that did not record this measure.
   function versionProgress(rows, id, key) {
     const ratios = rows.flatMap((r) => {
       const cell = r.versions?.[id], peer = versionMeasure(r.nutpie, key);
-      return cell && peer > 0 ? [(versionMeasure(cell, key) ?? 0) / peer] : [];
+      if (!cell || !(peer > 0)) return [];
+      const value = versionMeasure(cell, key);
+      return value == null && versionScored(cell) ? [] : [(value ?? 0) / peer];
     });
     const cells = rows.map((r) => r.versions?.[id]).filter(Boolean);
     const sum = (field) => cells.reduce((total, c) => total + (finiteNum(c[field]) ?? 0), 0);

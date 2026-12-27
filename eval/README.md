@@ -37,12 +37,12 @@ Use the seeds, draws, threads and timeout of the other `cpu-4` studies: the expo
 - `charts.js` draws marks on one shared scale per measure.
 - `app.js` holds the page state and renders one tab at a time.
 
-Every tab has the same order: tabs, one bar with the measure and the scope, Results, then Diagnostics. A measure or thread count that a tab lacks is disabled in place, so nothing moves.
+Every tab has the same order: tabs, one bar with the measure and the scope, Results, then Diagnostics. A measure or thread count that a tab lacks is disabled in place, so nothing moves. The page starts on Bias-ESS per second with four threads. If a tab lacks the selected measure or thread count, it selects the first available option.
 
 | Tab | Main measure | Also shown |
 | --- | --- | --- |
-| Overview, Synthetic, PosteriorDB, Applied & Textbook, BNN | Bias-ESS per run, second or 1,000 evaluations | clean runs; predictions for BNN |
-| GPU | Bias-ESS per run or second | moment errors, time, R̂, ESS |
+| Overview, Synthetic, PosteriorDB, Applied & Textbook, BNN | Bias-ESS per second, per 1,000 evaluations, or per run | clean runs; predictions for BNN |
+| GPU | Bias-ESS per second or per run | moment errors, time, R̂, ESS |
 | SBI & PFN | energy skill (SBI), energy score (PFN) | C2ST, log density, NLL, CRPS, time, 90% coverage |
 | Versions | Bias-ESS as a multiple of `nutpie` | clean runs |
 
