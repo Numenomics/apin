@@ -75,7 +75,7 @@ def build_v06_dual_mode_release(doc: dict[str, Any], *, source_name: str = "sota
         out_methods: dict[str, Any] = {}
         bias: dict[str, float | None] = {}
         for raw_method in doc["methods"]:
-            if all(r["status"] == "unavailable" for r in cells[(case, raw_method)]):
+            if all(r["status"] in v05._NON_APPLICABLE_STATUSES for r in cells[(case, raw_method)]):
                 continue
             agg = doc["per_case"][case][raw_method]
             method_id, contract = canonical_v06_method(raw_method, agg)

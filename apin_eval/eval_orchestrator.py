@@ -542,6 +542,9 @@ class RefereeCache:
 MethodRunner = Callable[[Cell, Mapping[str, Any], Path, tuple[int, int | None]], dict[str, Any]]
 
 
+_NON_APPLICABLE_STATUSES = frozenset(("unavailable", "unsupported"))
+
+
 def _unavailable(exc: BaseException) -> dict[str, Any]:
     return {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:500]}
 
@@ -1188,7 +1191,7 @@ def _run_isolated_inproc_peer(
         if out.get("compile_seconds") is None:
             out["compile_seconds"] = float(compile_s) + setup_compile_s
         wall_s = float(out.get("wall_seconds") or 0.0)
-        if out.get("total_seconds") is None and out.get("status") != "unavailable":
+        if out.get("total_seconds") is None and out.get("status") not in _NON_APPLICABLE_STATUSES:
             # `wall_s` from `_metered_run` already includes `setup_compile_s`; avoid double-counting it.
             out["total_seconds"] = float(out["compile_seconds"]) - setup_compile_s + wall_s
         if use_timeout and wall_s > timeout_s:
@@ -1522,7 +1525,7 @@ def score_cell(
         row["sample_seconds"] = float(sample_sec)
     if raw.get("total_seconds") is not None:
         row["total_seconds"] = round(float(raw["total_seconds"]), 4)
-    elif raw.get("compile_seconds") is not None and status != "unavailable":
+    elif raw.get("compile_seconds") is not None and status not in _NON_APPLICABLE_STATUSES:
         row["total_seconds"] = round(float(raw["compile_seconds"]) + float(row["wall_seconds"]), 4)
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
@@ -1544,7 +1547,7 @@ def score_cell(
         row["diagnostics"] = compact_diagnostics(raw["diagnostics"])
         if "divergences" not in row and isinstance(row["diagnostics"], Mapping) and row["diagnostics"].get("n_divergent") is not None:
             row["divergences"] = int(row["diagnostics"]["n_divergent"])
-    if status == "unavailable":
+    if status in _NON_APPLICABLE_STATUSES:
         row.update(verdict=None, functional_means=None)
         return row
     abstain = bool(raw.get("abstain", False)) or status == "abstain"
@@ -1776,7 +1779,7 @@ def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
         raise ValueError("incomplete evaluation: missing or duplicate seed cells")
     statuses = {row[0]: row[1] for row in cells}
     for row in cells:
-        if row[1] not in ("ok", "unavailable"):
+        if row[1] not in ("ok", *_NON_APPLICABLE_STATUSES):
             raise ValueError(f"{row[0]}: runtime failure {row[1]}, fix and rerun")
     for ci, cid in enumerate(cases):
         for mi, method in enumerate(methods):
@@ -1815,7 +1818,7 @@ def _score_blocks(plan, refs, groups, per_case):
             }
             block_bess = 1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / plan["n_draws"])
             by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
-            avail = (r for r in groups[cid, m] if r["status"] != "unavailable")
+            avail = (r for r in groups[cid, m] if r["status"] not in _NON_APPLICABLE_STATUSES)
             cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail)]
         hero = next((m for m in runs if _is_numenomics_method(m)), None)
         if hero:
@@ -1870,7 +1873,7 @@ def collect(
             expected = planned.get(r["cell_id"])
             if not expected or any(r[k] != expected[k] for k in ("case_id", "method", "seed")):
                 raise ValueError(f"seed cell does not match plan: {r['cell_id']}")
-            if r["status"] == "unavailable":
+            if r["status"] in _NON_APPLICABLE_STATUSES:
                 continue
             if (r["status"] != "ok" or (r.get("verdict") or {}).get("status") != "ok"
                     or np.shape(r.get("functional_means")) != (N_SECRET_FUNCTIONALS,) or not np.isfinite(r["functional_means"]).all()):
@@ -1898,7 +1901,7 @@ def collect(
     per_cell: dict[str, Any] = {}
     for (cid, m), rs in sorted(groups.items()):
         status = Counter(r["status"] for r in rs)
-        avail = [r for r in rs if r["status"] != "unavailable"]
+        avail = [r for r in rs if r["status"] not in _NON_APPLICABLE_STATUSES]
         if not avail:
             per_cell.setdefault(cid, {})[m] = {"n": len(rs), "status": dict(status), "reliability": None}
             continue
@@ -2024,7 +2027,7 @@ def collect(
     rankings = {}
     for cid, ms in per_cell.items():
         for cell in ms.values():
-            if cell["status"].get("unavailable") != cell["n"]:
+            if sum(cell["status"].get(s, 0) for s in _NON_APPLICABLE_STATUSES) != cell["n"]:
                 if is_friends_bnn(cid):
                     cell["functional_bnn"] = functional_bnn_score_summary(cell, case_id=cid)
                 cell["open_score"] = suite_cell_open_score(cell)

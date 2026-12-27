@@ -33,7 +33,7 @@ from typing import Any
 
 # Also works under the isolated system Python used by the release check.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-from harness.models import PDB_DIMENSIONS, posteriordb_splits
+from harness.models import ALL_PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
 REV = "v0.7.2"
@@ -137,6 +137,25 @@ TEXTBOOK_MODELS = (
 )
 BNN_FRIENDS = ("friends_bnn_xor_moons", "friends_breast_cancer_bnn", "friends_digits_bnn")
 BNN_DIMS = {"bnn_sinusoidal_tanh3": 11, "bnn_forest_fire_tanh3": 44, "bnn_diabetes_tanh3": 38}
+FRIENDS_DIMS = {
+    "friends_few_group_j4": 6,
+    "friends_ordinal_j5_k4": 17,
+    "friends_hmetad_sdt": 22,
+    "friends_gp_lengthscale_funnel": 27,
+    "friends_horseshoe_sparse": 244,
+    "friends_pk_ode_hier": 49,
+    "friends_meas_error_missing": 199,
+    "friends_dyadic_network": 188,
+    "friends_weibull_survival": 57,
+    "friends_mrp_crossed_logistic": 95,
+    "friends_hmm_regime": 42,
+    "friends_bnn_xor_moons": 28,
+    "friends_breast_cancer_bnn": 259,
+    "friends_digits_bnn": 612,
+    **BNN_DIMS,
+}
+KNOWN_CASE_DIMS = {**ALL_PDB_DIMENSIONS, **FRIENDS_DIMS}
+_NON_APPLICABLE_STATUSES = frozenset(("unavailable", "unsupported"))
 
 def iid_sizes_for(n_draws: int = 1000) -> dict[str, int]:
     n = max(32, int(n_draws))
@@ -218,9 +237,9 @@ def compact_counts(counts: dict[str, Any], ladder: tuple[str, ...] = RUNG_LADDER
 
 
 def dim_of(case_id: str) -> int | None:
-    """Dimension encoded in a case id such as ``ill_cond_gaussian_100d``; None when absent."""
-    if case_id in PDB_DIMENSIONS:
-        return PDB_DIMENSIONS[case_id]
+    """Dimension for a known model registry id or ``_<D>d`` suffix; None when absent."""
+    if case_id in KNOWN_CASE_DIMS:
+        return KNOWN_CASE_DIMS[case_id]
     match = re.search(r"_(\d+)d$", case_id)
     return int(match.group(1)) if match else None
 
@@ -275,7 +294,7 @@ def assert_no_runtime_failures(doc: dict[str, Any], label: str = "release") -> N
         for case in doc["cases"].values():
             for method, cell in case["methods"].items():
                 counts = cell.get("status", cell.get("counts"))
-                if (counts not in ({"ok": n}, {"unavailable": n}) or cell.get("n", n) != n
+                if (counts not in ({"ok": n}, {"unavailable": n}, {"unsupported": n}) or cell.get("n", n) != n
                         or cell.get("missing_seeds")):
                     raise ValueError(f"{label}: {method}: incomplete or failed seeds {counts}")
         if "cells" not in doc and doc["cases"] and n > 0:
@@ -290,7 +309,7 @@ def assert_no_runtime_failures(doc: dict[str, Any], label: str = "release") -> N
         raise ValueError(f"{label}: incomplete evaluation: missing or duplicate seed cells")
     statuses = {row[0]: row[1] for row in cells}
     for row in cells:
-        if row[1] not in ("ok", "unavailable"):
+        if row[1] not in ("ok", *_NON_APPLICABLE_STATUSES):
             raise ValueError(f"{label}: {row[0]}: runtime failure {row[1]}, fix and rerun")
     for ci, cid in enumerate(cases):
         for mi, method in enumerate(methods):
@@ -404,7 +423,7 @@ def cross_check(doc: dict[str, Any], cells: dict[tuple[str, str], list[dict[str,
             recorded = sorted(str(k) for k, n in (agg.get("status") or {}).items() for _ in range(int(n)))
             if decoded != recorded:
                 raise ValueError(f"{where}: seed statuses {decoded} disagree with per_case {agg.get('status')}")
-            usable = [r for r in rows if r["status"] != "unavailable"]
+            usable = [r for r in rows if r["status"] not in _NON_APPLICABLE_STATUSES]
             if not usable:
                 continue
             rungs: dict[str, int] = {}
@@ -574,7 +593,7 @@ def cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[str, An
         out: dict[str, Any] = {}
         bias: dict[str, float | None] = {}
         for raw_method, (method, contract) in zip(doc["methods"], resolved):
-            if all(r["status"] == "unavailable" for r in cells[case, raw_method]):
+            if all(r["status"] in _NON_APPLICABLE_STATUSES for r in cells[case, raw_method]):
                 continue
             out[method], bias[method] = cpu_cell(
                 doc["per_case"][case][raw_method], cells[(case, raw_method)], sizes=sizes
@@ -714,7 +733,7 @@ def friends_block(doc: dict[str, Any], name: str) -> dict[str, Any]:
         built: dict[str, tuple[dict[str, Any], dict[str, Any], float | None]] = {}
         for raw_method, (method, contract) in zip(doc["methods"], resolved):
             agg = doc["per_case"][case][raw_method]
-            if all(r["status"] == "unavailable" for r in cells[case, raw_method]):
+            if all(r["status"] in _NON_APPLICABLE_STATUSES for r in cells[case, raw_method]):
                 continue
             cell, bias = cpu_cell(agg, cells[(case, raw_method)], sizes=sizes)
             if contract is not None:
@@ -756,7 +775,7 @@ def bnn_study_rows(doc: dict[str, Any], name: str) -> tuple[list[dict[str, Any]]
     for case in doc["case_ids"]:
         for raw_method in doc["methods"]:
             rows = cells[case, raw_method]
-            if all(r["status"] == "unavailable" for r in rows):
+            if all(r["status"] in _NON_APPLICABLE_STATUSES for r in rows):
                 continue
             method, contract = _release_method(raw_method)
             agg = doc["per_case"][case][raw_method]
@@ -1377,7 +1396,7 @@ def build_release(apin_dir: pathlib.Path, *, require_complete=False) -> dict[str
             built: dict[str, tuple[dict[str, Any], dict[str, Any], float | None]] = {}
             for raw_method, (method, contract) in zip(tb_doc["methods"], tb_resolved):
                 agg = tb_doc["per_case"][case][raw_method]
-                if all(r["status"] == "unavailable" for r in tb_cells[case, raw_method]):
+                if all(r["status"] in _NON_APPLICABLE_STATUSES for r in tb_cells[case, raw_method]):
                     continue
                 cell, bias = cpu_cell(agg, tb_cells[(case, raw_method)], sizes=tb_sizes)
                 if contract is not None:
@@ -1682,23 +1701,7 @@ def build_cascade_versions(apin_dir: pathlib.Path, release_payload: dict[str, An
     for section_key in ("classical", "bnn_posterior"):
         for rec in friends.get(section_key) or []:
             friends_by_model.setdefault(rec["model"], {})[rec["method"]] = rec
-    friends_dims = {
-        "friends_few_group_j4": 6,
-        "friends_ordinal_j5_k4": 17,
-        "friends_hmetad_sdt": 22,
-        "friends_gp_lengthscale_funnel": 27,
-        "friends_horseshoe_sparse": 244,
-        "friends_pk_ode_hier": 49,
-        "friends_meas_error_missing": 199,
-        "friends_dyadic_network": 188,
-        "friends_weibull_survival": 57,
-        "friends_mrp_crossed_logistic": 95,
-        "friends_hmm_regime": 42,
-        "friends_bnn_xor_moons": 28,
-        "friends_breast_cancer_bnn": 259,
-        "friends_digits_bnn": 612,
-        **BNN_DIMS,
-    }
+    friends_dims = FRIENDS_DIMS
     ordered_friends = list(friends.get("classical_models") or CLASSICAL_FRIENDS) + list(friends.get("nn_datasets") or BNN_FRIENDS)
     for target in ordered_friends:
         split = "bnn" if target in BNN_FRIENDS or target in BNN_DIMS else "classical"

@@ -629,9 +629,9 @@ const EvalResults = (() => {
 
   // Execution evidence is separate from posterior accuracy and self-diagnostics.
   function outcome(m, key) {
-    if (!m || ["unavailable", "skipped"].includes(m.status)) return "missing";
+    if (!m || ["unavailable", "unsupported", "skipped"].includes(m.status)) return "missing";
     const statuses = m.seeds?.status ?? [m.status].flat().filter(Boolean);
-    if (statuses.length && statuses.every((x) => x === "unavailable")) return "missing";
+    if (statuses.length && statuses.every((x) => x === "unavailable" || x === "unsupported")) return "missing";
     // Some historical Friends files retained predictions from a completed seed
     // even though the joint posterior score could not be computed.
     if (key && finiteNum(m.predictive?.[key]) != null && statuses.includes("ok") &&
@@ -753,7 +753,9 @@ const EvalResults = (() => {
     const targets = (doc.case_ids ?? Object.keys(doc.per_case)).map((target) => {
       const group = doc.per_case[target];
       const methods = Object.fromEntries(
-        (doc.methods ?? Object.keys(group)).filter((id) => group[id] && !group[id].status?.unavailable).map((id) => {
+        (doc.methods ?? Object.keys(group))
+          .filter((id) => group[id] && !group[id].status?.unavailable && !group[id].status?.unsupported)
+          .map((id) => {
           const a = group[id];
           const bias = a.bias_ess?.bias_ess ?? finiteNum(a.bias_ess);
           const wall = a.median_wall_s,
@@ -1231,6 +1233,16 @@ const EvalResults = (() => {
       pdb_blr: 6,
       pdb_lotka_volterra: 8,
       pdb_arma11: 4,
+      pdb_diamonds: 26,
+      pdb_radon_variable_intercept_slope_noncentered: 175,
+      pdb_bym2_offset_only: 3845,
+      pdb_varying_intercepts: 57,
+      pdb_stochastic_volatility: 203,
+      pdb_roaches_zinb: 28,
+      pdb_r2d2m2_multilevel: 51,
+      pdb_gdsem_heteroscedastic: 220,
+      pdb_mv_regression_lkj: 99,
+      pdb_multinomial_hier: 75,
       friends_few_group_j4: 6,
       friends_ordinal_j5_k4: 17,
       friends_hmetad_sdt: 22,
@@ -1328,12 +1340,27 @@ const EvalResults = (() => {
 
   // The report groups models by subject. Development splits stay in the data.
   const sections = ["synthetic", "posteriordb", "applied", "bnn", "gpu", "simulation"];
+  const isPosteriordbSplit = (split) =>
+    Boolean(
+      split &&
+        (split.startsWith("posteriordb") ||
+          split.startsWith("v08_posteriordb") ||
+          split === "v08_orthogonal"),
+    );
+  const isBnnSplit = (split) => split === "bnn" || split === "v08_bnn";
+  const isMixedV08Split = (split) => split === "v08_frontier" || split === "v08_frontier_dev";
   function sectionOf({ suite, split, target }) {
     if (suite >= 3) return "simulation";
     if (suite === 2) return "gpu";
-    if (split === "bnn") return "bnn";
+    if (isMixedV08Split(split)) {
+      if (target.startsWith("pdb_")) return "posteriordb";
+      if (target.startsWith("bnn_") || (target.startsWith("friends_") && target.includes("bnn"))) return "bnn";
+      if (target.startsWith("friends_")) return "applied";
+      return "synthetic";
+    }
+    if (isBnnSplit(split)) return "bnn";
     if (suite === 1 || target.startsWith("friends_")) return "applied";
-    return split?.startsWith("posteriordb") ? "posteriordb" : "synthetic";
+    return isPosteriordbSplit(split) ? "posteriordb" : "synthetic";
   }
 
   // The methods this project develops, in display order. A release that never
@@ -1379,8 +1406,11 @@ const EvalResults = (() => {
     const groups = new Map();
     for (const row of rows) {
       const { suite, lane, split, track } = row;
-      const key = [suite, lane, suite === 1 || split?.startsWith("posteriordb") ? split : track].join("/");
-      if (!groups.has(key)) groups.set(key, { suite, lane, split, track, targets: [] });
+      const mixed = isMixedV08Split(split);
+      const groupSplit = mixed ? `${split}/${sectionOf(row)}` : split;
+      const keepSplit = suite === 1 || isPosteriordbSplit(split) || isBnnSplit(split) || mixed;
+      const key = [suite, lane, keepSplit ? groupSplit : track].join("/");
+      if (!groups.has(key)) groups.set(key, { suite, lane, split: groupSplit, track, targets: [] });
       groups.get(key).targets.push(row);
     }
     return [...groups.values()].sort((a, b) =>
@@ -1394,7 +1424,7 @@ const EvalResults = (() => {
       : track === "blind" ? "NumenomicsPFNAuto" : "NumenomicsPFN";
     const cells = targets.map((r) => r.methods[id] ?? (gpu ? r.methods.numenomics : undefined));
     const statuses = cells.flatMap((m) => m?.seeds?.status ?? (m?.status ? m.status : []))
-      .filter((status) => status !== "unavailable" && status !== "skipped");
+      .filter((status) => status !== "unavailable" && status !== "unsupported" && status !== "skipped");
     const ok = statuses.filter((x) => x === "ok").length;
     const measured = cells.filter((m) => m?.gate != null);
     const outcomes = cells.map((m) => outcome(m));

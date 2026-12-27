@@ -31,7 +31,7 @@
       "ported_max_grad_rel_err": 0.0,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.154
+      "elapsed_s": 12.924
     },
     {
       "case_id": "pdb_eight_schools_noncentered",
@@ -40,7 +40,7 @@
       "num_sha256": "af9896e9ddab0ddf",
       "data_sha256": "f06889e8cae3755c",
       "unc_dim": 10,
-      "native_reduced_dim": 10,
+      "native_reduced_dim": 2,
       "c_trunc_count": 1,
       "c_trunc_nats": 0.6931471805599453,
       "tol": 1e-10,
@@ -52,14 +52,14 @@
       "max_theta_err": 0.0,
       "native_fd_max_rel_err": null,
       "native_vs_bb_max_err": 0.0,
-      "native_grad_max_rel_err": 0.0,
+      "native_grad_max_rel_err": 2.220446049250313e-16,
       "ported_status": "ok",
-      "ported_reduced_dim": 10,
-      "ported_max_lp_rel_err": 3.1281686210274794e-16,
-      "ported_max_grad_rel_err": 8.714567559515839e-17,
+      "ported_reduced_dim": 2,
+      "ported_max_lp_rel_err": 0.0,
+      "ported_max_grad_rel_err": 0.0,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.084
+      "elapsed_s": 0.092
     },
     {
       "case_id": "pdb_blr",
@@ -87,7 +87,7 @@
       "ported_max_grad_rel_err": 7.518174170187809e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.086
+      "elapsed_s": 14.965
     },
     {
       "case_id": "pdb_gp_regr",
@@ -115,7 +115,7 @@
       "ported_max_grad_rel_err": 1.9913507642350088e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.085
+      "elapsed_s": 28.741
     },
     {
       "case_id": "pdb_garch11",
@@ -143,7 +143,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `parameter mu without a prior` on line 7: Stan gives it an improper flat prior, which `.num` cannot state; add a ",
       "passed": true,
-      "elapsed_s": 0.1
+      "elapsed_s": 26.152
     },
     {
       "case_id": "pdb_low_dim_gauss_mix",
@@ -157,21 +157,21 @@
       "c_trunc_nats": 1.3862943611198906,
       "tol": 1e-10,
       "n_probes": 16,
-      "max_lp_abs_err": 1.0913936421275139e-11,
-      "max_lp_rel_err": 1.8487552143933606e-15,
-      "max_grad_abs_err": 1.4551915228366852e-11,
-      "max_grad_rel_err": 2.177382121544558e-15,
+      "max_lp_abs_err": 9.094947017729282e-12,
+      "max_lp_rel_err": 1.7094652877798244e-15,
+      "max_grad_abs_err": 5.093170329928398e-11,
+      "max_grad_rel_err": 1.9255844776405387e-15,
       "max_theta_err": 5.551115123125783e-17,
-      "native_fd_max_rel_err": null,
+      "native_fd_max_rel_err": 6.008258597804008e-11,
       "native_vs_bb_max_err": 0.0,
       "native_grad_max_rel_err": 0.0,
       "ported_status": "ok",
       "ported_reduced_dim": 5,
-      "ported_max_lp_rel_err": 1.3290250954372259e-15,
-      "ported_max_grad_rel_err": 9.526046781757443e-16,
+      "ported_max_lp_rel_err": 1.7094652877798244e-15,
+      "ported_max_grad_rel_err": 1.0991943146959985e-15,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.686
+      "elapsed_s": 0.997
     },
     {
       "case_id": "pdb_arma11",
@@ -199,7 +199,7 @@
       "ported_max_grad_rel_err": 2.896133042516429e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.123
+      "elapsed_s": 17.455
     },
     {
       "case_id": "pdb_lotka_volterra",
@@ -227,7 +227,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `vector literal` on line 38: `.num` has no `[a, b]` or `{a, b}` literal; pass the values as data",
       "passed": true,
-      "elapsed_s": 0.117
+      "elapsed_s": 18.491
     },
     {
       "case_id": "exact_bimodal_2d",
@@ -255,7 +255,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `multi_normal_lpdf inside an expression` on line 19: only the scalar normalized form is supported inside an expre",
       "passed": true,
-      "elapsed_s": 0.085
+      "elapsed_s": 23.972
     },
     {
       "case_id": "exact_multimodal_4d",
@@ -283,7 +283,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `multi_normal_lpdf inside an expression` on line 19: only the scalar normalized form is supported inside an expre",
       "passed": true,
-      "elapsed_s": 0.088
+      "elapsed_s": 26.876
     },
     {
       "case_id": "exact_student_t_4d",
@@ -311,7 +311,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `distribution multi_student_t` on line 16: `.num` has no built-in family with this parameterization; write its lo",
       "passed": true,
-      "elapsed_s": 0.089
+      "elapsed_s": 14.68
     },
     {
       "case_id": "exact_funnel_10d",
@@ -339,7 +339,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `index range` on line 14: `.num` has no slices; pass the slice as its own data or parameter",
       "passed": true,
-      "elapsed_s": 0.086
+      "elapsed_s": 11.708
     },
     {
       "case_id": "ill_cond_gaussian_100d",
@@ -367,7 +367,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `sampling statement on a transformed parameter` on line 15: `.num` declares parameters with `~`; put the prior on",
       "passed": true,
-      "elapsed_s": 0.114
+      "elapsed_s": 14.401
     },
     {
       "case_id": "student_t_mix_10d",
@@ -395,7 +395,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `multi_student_t_lpdf inside an expression` on line 20: only the scalar normalized form is supported inside an ex",
       "passed": true,
-      "elapsed_s": 0.081
+      "elapsed_s": 15.052
     },
     {
       "case_id": "pdb_diamonds",
@@ -423,7 +423,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `for loop starting != 1` on line 17: only `for (i in 1:Dim)` loops over declared dimensions map directly to `.num",
       "passed": true,
-      "elapsed_s": 0.805
+      "elapsed_s": 16.447
     },
     {
       "case_id": "pdb_radon_variable_intercept_slope_noncentered",
@@ -432,7 +432,7 @@
       "num_sha256": "c01a1f2359724d7e",
       "data_sha256": "99c607bdd4e11d26",
       "unc_dim": 175,
-      "native_reduced_dim": 175,
+      "native_reduced_dim": 5,
       "c_trunc_count": 3,
       "c_trunc_nats": 2.0794415416798357,
       "tol": 1e-10,
@@ -443,15 +443,15 @@
       "max_grad_rel_err": 9.058620935641394e-16,
       "max_theta_err": 0.0,
       "native_fd_max_rel_err": null,
-      "native_vs_bb_max_err": 0.0,
-      "native_grad_max_rel_err": 0.0,
+      "native_vs_bb_max_err": 7.221581110471016e-16,
+      "native_grad_max_rel_err": 3.2723452981932456e-09,
       "ported_status": "ok",
-      "ported_reduced_dim": 175,
-      "ported_max_lp_rel_err": 7.96140520757376e-15,
-      "ported_max_grad_rel_err": 4.3395109352275124e-16,
+      "ported_reduced_dim": 5,
+      "ported_max_lp_rel_err": 0.0,
+      "ported_max_grad_rel_err": 0.0,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 0.164
+      "elapsed_s": 1.957
     },
     {
       "case_id": "radon_varying_slopes",
@@ -479,7 +479,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `function log2` on line 19: it has no exact `.num` form; compute it outside the model, or write it with supported",
       "passed": true,
-      "elapsed_s": 0.153
+      "elapsed_s": 21.755
     },
     {
       "case_id": "pdb_bym2_offset_only",
@@ -507,7 +507,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `sampling statement on a transformed parameter` on line 41: `.num` declares parameters with `~`; put the prior on",
       "passed": true,
-      "elapsed_s": 1.209
+      "elapsed_s": 16.125
     },
     {
       "case_id": "friends_hmm_regime",
@@ -535,7 +535,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `vector literal` on line 23: `.num` has no `[a, b]` or `{a, b}` literal; pass the values as data",
       "passed": true,
-      "elapsed_s": 77.63
+      "elapsed_s": 82.489
     },
     {
       "case_id": "friends_weibull_survival",
@@ -563,7 +563,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `index range` on line 27: `.num` has no slices; pass the slice as its own data or parameter",
       "passed": true,
-      "elapsed_s": 0.241
+      "elapsed_s": 14.724
     },
     {
       "case_id": "friends_meas_error_missing",
@@ -591,7 +591,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `index range` on line 29: `.num` has no slices; pass the slice as its own data or parameter",
       "passed": true,
-      "elapsed_s": 0.173
+      "elapsed_s": 14.305
     },
     {
       "case_id": "friends_mrp_crossed_logistic",
@@ -619,7 +619,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `index range` on line 33: `.num` has no slices; pass the slice as its own data or parameter",
       "passed": true,
-      "elapsed_s": 1.199
+      "elapsed_s": 18.868
     },
     {
       "case_id": "friends_horseshoe_sparse",
@@ -647,7 +647,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `index range` on line 42: `.num` has no slices; pass the slice as its own data or parameter",
       "passed": true,
-      "elapsed_s": 0.193
+      "elapsed_s": 15.217
     },
     {
       "case_id": "friends_dyadic_network",
@@ -675,7 +675,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `function cosh` on line 41: it has no exact `.num` form; compute it outside the model, or write it with supported",
       "passed": true,
-      "elapsed_s": 0.147
+      "elapsed_s": 21.784
     },
     {
       "case_id": "pdb_varying_intercepts",
@@ -703,7 +703,7 @@
       "ported_max_grad_rel_err": 1.1739922282730742e-15,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 18.69
+      "elapsed_s": 18.588
     },
     {
       "case_id": "pdb_stochastic_volatility",
@@ -731,7 +731,7 @@
       "ported_max_grad_rel_err": 5.663771655771998e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 13.027
+      "elapsed_s": 13.096
     },
     {
       "case_id": "pdb_roaches_zinb",
@@ -759,7 +759,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `if` on line 33: split the data by case (for censoring: `target += d_lccdf(y_cens | ...)` over the censored rows)",
       "passed": true,
-      "elapsed_s": 19.04
+      "elapsed_s": 18.513
     },
     {
       "case_id": "pdb_r2d2m2_multilevel",
@@ -787,7 +787,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `index range` on line 28: `.num` has no slices; pass the slice as its own data or parameter",
       "passed": true,
-      "elapsed_s": 15.878
+      "elapsed_s": 21.195
     },
     {
       "case_id": "pdb_gdsem_heteroscedastic",
@@ -815,7 +815,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `reassignment of nu_y` on line 26: `.num` bindings are immutable; write the final value as one expression",
       "passed": true,
-      "elapsed_s": 17.027
+      "elapsed_s": 25.279
     },
     {
       "case_id": "pdb_mv_regression_lkj",
@@ -843,7 +843,7 @@
       "ported_max_grad_rel_err": 1.6241318570620918e-15,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 21.396
+      "elapsed_s": 65.373
     },
     {
       "case_id": "pdb_multinomial_hier",
@@ -871,7 +871,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `reassignment of logits` on line 37: `.num` bindings are immutable; write the final value as one expression",
       "passed": true,
-      "elapsed_s": 16.925
+      "elapsed_s": 22.553
     }
   ]
 }
