@@ -1,9 +1,4 @@
-fn lse3(a: real, b: real, c: real) -> real {
-    m = select(a > b, select(a > c, a, c), select(b > c, b, c))
-    m + log(exp(a - m) + exp(b - m) + exp(c - m))
-}
-
-model friends_hmm_regime[seq D, seq S = 4, seq T = 150, seq K = 3](
+model friends_hmm_regime[seq D, seq S = 4, seq T = 150, seq K = 3, seq K_prev = 3](
     A: real[D, D],
     b: real[D],
     log_abs_det_A: real,
@@ -37,7 +32,9 @@ model friends_hmm_regime[seq D, seq S = 4, seq T = 150, seq K = 3](
 
     il1 = u[16]
     il2 = u[17]
-    lse_pi = lse3(0.0, il1, il2)
+    lse_pi = log_sum_exp(scan_all i in K init 0.0 with |_| {
+        select(i == 0, 0.0, select(i == 1, il1, il2))
+    })
     lpi0 = 0.0 - lse_pi
     lpi1 = il1 - lse_pi
     lpi2 = il2 - lse_pi
@@ -69,17 +66,23 @@ model friends_hmm_regime[seq D, seq S = 4, seq T = 150, seq K = 3](
             + normal_lpdf(tr4, u[13], tau_tr)
             + normal_lpdf(tr5, u[14], tau_tr)
 
-        lse0 = lse3(0.0, tr0, tr1)
+        lse0 = log_sum_exp(scan_all i in K init 0.0 with |_| {
+            select(i == 0, 0.0, select(i == 1, tr0, tr1))
+        })
         la00 = 0.0 - lse0
         la01 = tr0 - lse0
         la02 = tr1 - lse0
 
-        lse1 = lse3(tr2, 0.0, tr3)
+        lse1 = log_sum_exp(scan_all i in K init 0.0 with |_| {
+            select(i == 0, tr2, select(i == 1, 0.0, tr3))
+        })
         la10 = tr2 - lse1
         la11 = 0.0 - lse1
         la12 = tr3 - lse1
 
-        lse2 = lse3(tr4, tr5, 0.0)
+        lse2 = log_sum_exp(scan_all i in K init 0.0 with |_| {
+            select(i == 0, tr4, select(i == 1, tr5, 0.0))
+        })
         la20 = tr4 - lse2
         la21 = tr5 - lse2
         la22 = 0.0 - lse2
@@ -104,13 +107,19 @@ model friends_hmm_regime[seq D, seq S = 4, seq T = 150, seq K = 3](
                     select(
                         j == 0,
                         normal_lpdf(y[s, t], mu0 + phi0 * (y[s, t - 1] - mu0), sig0)
-                            + lse3(prev[0] + la00, prev[1] + la10, prev[2] + la20),
+                            + log_sum_exp(scan_all i in K_prev init 0.0 with |_| {
+                                select(i == 0, prev[0] + la00, select(i == 1, prev[1] + la10, prev[2] + la20))
+                            }),
                         select(
                             j == 1,
                             normal_lpdf(y[s, t], mu1 + phi1 * (y[s, t - 1] - mu1), sig1)
-                                + lse3(prev[0] + la01, prev[1] + la11, prev[2] + la21),
+                                + log_sum_exp(scan_all i in K_prev init 0.0 with |_| {
+                                    select(i == 0, prev[0] + la01, select(i == 1, prev[1] + la11, prev[2] + la21))
+                                }),
                             normal_lpdf(y[s, t], mu2 + phi2 * (y[s, t - 1] - mu2), sig2)
-                                + lse3(prev[0] + la02, prev[1] + la12, prev[2] + la22)
+                                + log_sum_exp(scan_all i in K_prev init 0.0 with |_| {
+                                    select(i == 0, prev[0] + la02, select(i == 1, prev[1] + la12, prev[2] + la22))
+                                })
                         )
                     )
                 }
