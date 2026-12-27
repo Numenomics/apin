@@ -1,0 +1,20 @@
+model pilots[N, n_groups, n_scenarios](
+    group_id: index[n_groups][N],
+    scenario_id: index[n_scenarios][N],
+    y: real[N]
+) {
+    mu_a ~ normal(0, 1)
+    mu_b ~ normal(0, 1)
+    sigma_a: interval(0, 100) ~ flat()
+    sigma_b: interval(0, 100) ~ flat()
+    sigma_y: interval(0, 100) ~ flat()
+    plate g in n_groups {
+        a[g] ~ normal(10 * mu_a, sigma_a)
+    }
+    plate s in n_scenarios {
+        b[s] ~ normal(10 * mu_b, sigma_b)
+    }
+    plate i in N {
+        observe y[i] ~ normal(a[group_id[i]] + b[scenario_id[i]], sigma_y)
+    }
+}

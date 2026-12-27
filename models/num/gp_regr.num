@@ -1,0 +1,7 @@
+model gp_regr[N](x: real[N], y: real[N]) {
+    rho: positive ~ gamma(25, 4)
+    alpha: positive ~ half_normal(2)
+    sigma: positive ~ half_normal(1)
+    cov = rbf(x, alpha, rho) + diag(sigma, N)
+    observe y ~ mv_normal(zeros(N), cov)
+}

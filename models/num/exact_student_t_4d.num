@@ -1,0 +1,12 @@
+model exact_student_t_4d[D](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    nu: positive,
+    mu: real[D],
+    Sigma: real[D, D]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    potential(z) += mv_student_t_lpdf(u, nu, mu, Sigma) + log_abs_det_A
+}

@@ -1,0 +1,11 @@
+model ill_cond_gaussian_100d[D](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    mu: real[D],
+    L: real[D, D]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    potential(z) += mv_normal_chol_lpdf(u, mu, L) + log_abs_det_A
+}
