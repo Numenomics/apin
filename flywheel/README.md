@@ -6,7 +6,7 @@ APIN Challenges projects the [Evaluation Suite](https://eval.numenomics.com/) on
 
 ## Website (`public/`)
 
-Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.css` and `public/assets/site.js`.
+Plain HTML, CSS, and JavaScript with no build step, sharing `public/assets/site.css` and `public/assets/site.js`. `tokens.css` (colours and fonts), `chrome.css` (header and footer) and `theme.js` match numenomics.com. Keep them identical to the copies in `eval/web/`.
 
 | URL | File | What it shows | Data |
 | --- | --- | --- | --- |

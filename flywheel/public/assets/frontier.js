@@ -462,13 +462,20 @@
     const choose = id => inspect(id, rows, view);
     const unopened = !part.records.length;
     const isMain = viewKey(view) === viewKey(flagship);
-    root.innerHTML = `<div class="plot"></div>
+    const budget = !(part.runs.length && part.refs.length) ? ""
+      : isMain ? "Contributors get 100,000 evaluations per target on 27 targets. Reference runs have no evaluation cap and cover 20 targets."
+      : "Contributors get 100,000 evaluations per target. Reference runs have no evaluation cap.";
+    const footnote = [
+      view.arena === "posterior" ? "Bias-ESS is debiased." : "",
+      rows.some(r => r.main_run) ? "Includes per-target scores from verified main challenge runs." : "",
+      live ? "" : `Live runs failed to load. Showing references from ${esc(label)}.`,
+    ].filter(Boolean).join(" ");
+    root.innerHTML = `<p class="note">${view.arena === "posterior" ? `Open Score, higher is better. ${budget}` : "Energy Score, lower is better."}</p>
+      <div class="plot"></div>
       ${unopened && isOpen(view) ? '<p class="empty">No contributor runs yet.</p>' : ""}
       ${part.pending.length ? `<p class="pending">${part.pending.length} self-reported ${part.pending.length === 1 ? "record claim awaiting" : "record claims awaiting"} verification.</p>` : ""}
       <h2>Ranking</h2><div class="ranking"></div>
-      <p class="note">${view.arena === "posterior" ? "Open Score, higher is better. " + (part.runs.length && part.refs.length ? (isMain ? "Budgets differ: contributor runs get 100,000 evaluations on 27 targets, reference runs are uncapped on 20 targets. " : "Budgets differ: contributor runs get 100,000 evaluations, reference runs are uncapped. ") : "") + "Bias-ESS is debiased." : "Energy Score, lower is better."}
-      ${rows.some(r => r.main_run) ? "Includes per-target scores from verified main challenge runs." : ""}
-      ${live ? "" : `Live runs failed to load. Showing references from ${esc(label)}.`}</p>`;
+      ${footnote ? `<p class="note">${footnote}</p>` : ""}`;
     const plot = root.querySelector(".plot");
     if (unopened) plot.remove();
     else observer = chart(plot, view, part, choose);

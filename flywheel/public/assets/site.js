@@ -252,22 +252,7 @@
     }, 1400);
   }
 
-  try {
-    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("apin-theme") : null;
-    if (["light", "dark"].includes(saved)) document.documentElement.dataset.theme = saved;
-  } catch { /* Follow the system theme if storage is disabled. */ }
-
   document.addEventListener("DOMContentLoaded", () => {
-    const theme = $("#theme-toggle");
-    if (theme) {
-      theme.hidden = false;
-      theme.onclick = () => {
-        const root = document.documentElement;
-        const next = getComputedStyle(root).colorScheme === "dark" ? "light" : "dark";
-        root.dataset.theme = next;
-        try { localStorage.setItem("apin-theme", next); } catch { /* Session only. */ }
-      };
-    }
     if ($("#prompt")) $("#prompt").textContent = AGENT_PROMPT;
     document.addEventListener("click", event => {
       const button = event.target.closest("button");

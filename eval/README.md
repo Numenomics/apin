@@ -29,6 +29,8 @@ Use the seeds, draws, threads and timeout of the other `cpu-4` studies: the expo
 
 ## The page
 
+`tokens.css` (colours and fonts), `chrome.css` (header and footer) and `theme.js` match numenomics.com. Keep them identical to the copies in `flywheel/public/assets/`.
+
 `web/` is plain HTML, CSS and JavaScript with no build step.
 
 - `results.js` reads releases and uploads and turns them into rows. It decides which tab a row belongs to (`sectionOf`), which methods are ours (`ownMethods`) and what counts as a clean run (`cleanRuns`).
