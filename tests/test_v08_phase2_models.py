@@ -158,7 +158,7 @@ def test_v08_orthogonal_default_plan_worker_and_collect(tmp_path: Path) -> None:
         return {
             "status": "ok",
             "draws": pool[idx],
-            "draws_in_target_space": True,
+            "constrained": True,
             "wall_seconds": 0.25,
             "evals": 1000,
             "divergences": 0,
@@ -173,7 +173,8 @@ def test_v08_orthogonal_default_plan_worker_and_collect(tmp_path: Path) -> None:
     collected = co.collect(small_plan, [res], include_quarantined=True)
     cell_out = collected["per_case"]["pdb_varying_intercepts"]["cmdstan_diag_e"]
     assert cell_out["status"] == {"ok": 2}
-    assert cell_out["bias_ess"] is not None and np.isfinite(cell_out["bias_ess"]["bias_ess"])
+    assert cell_out["reliability"] == "ok"
+    assert cell_out["bias_ess"] is not None and cell_out["bias_ess"]["bias_ess"] > 20.0
 
 
 def test_v08_phase2_jax_gradients_at_origin_match_bridgestan() -> None:
