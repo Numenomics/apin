@@ -1,0 +1,45 @@
+model friends_horseshoe_sparse[seq D, N, seq P = 120](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    X: real[N, P],
+    y: real[N],
+    tau0: positive,
+    slab_df: positive,
+    slab_scale: positive
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+
+    alpha = u[0]
+    log_sigma = u[1]
+    log_tau = u[2]
+    log_c2 = u[3]
+    sigma = exp(log_sigma)
+    a_ig = 0.5 * slab_df
+    b_ig = 0.5 * slab_df * slab_scale * slab_scale
+    d_tau = log_tau - log(tau0)
+
+    potential(z) += normal_lpdf(alpha, 0.0, 2.0)
+        + normal_lpdf(sigma, 0.0, 1.0) + log(2.0) + log_sigma
+        + log(2.0) - log(3.141592653589793) - log(tau0) + log_tau - log1p_exp(2.0 * d_tau)
+        + a_ig * log(b_ig) - lgamma(a_ig) - a_ig * log_c2 - b_ig * exp(-log_c2)
+        + log_abs_det_A
+
+    beta = scan_all j in P init 0.0 with |_| { u[124 + j] }
+
+    plate j in P {
+        log_lam_j = u[4 + j]
+        a_j = 2.0 * (log_tau + log_lam_j)
+        lo_j = select(log_c2 < a_j, log_c2, a_j)
+        log_s_j = 0.5 * (lo_j - log1p_exp(-abs(log_c2 - a_j)))
+        s_j = exp(log_s_j)
+        potential(z) += log(2.0) - log(3.141592653589793) + log_lam_j - log1p_exp(2.0 * log_lam_j)
+            + normal_lpdf(beta[j], 0.0, s_j)
+    }
+
+    mu = alpha + X @ beta
+    plate i in N {
+        potential(z) += normal_lpdf(y[i], mu[i], sigma)
+    }
+}

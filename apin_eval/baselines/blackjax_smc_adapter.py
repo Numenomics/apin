@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 import time
 from typing import Any
 
@@ -109,6 +110,7 @@ def run_blackjax_smc(
         raise ValueError(f"num_chains must be >= 1, got {num_chains}")
     if n_part < 1:
         raise ValueError(f"n_particles must be >= 1, got {n_particles}")
+    os.environ.setdefault("JAX_ENABLE_X64", "1")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     jnp = import_optional("jax.numpy")

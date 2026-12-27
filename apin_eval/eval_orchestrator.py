@@ -47,7 +47,7 @@ from typing import Any
 
 import numpy as np
 
-from .posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, StanBundle, get_posteriordb_target
+from .posteriordb_targets import ALL_PDB_CASE_IDS, PDB_CASE_IDS, PDB_SPLITS, StanBundle, get_posteriordb_target
 from .stan_toolchain import MAKE_LOCAL
 
 PLAN_SCHEMA = "apin.run_plan.v1"
@@ -261,9 +261,10 @@ def make_plan(
         raise ValueError("n_seeds and n_shards must be >= 1")
     case_ids, split = resolve_split_cases(case_ids, split)
     bud = {**DEFAULT_BUDGET, **dict(budget or {})}
-    if split in PDB_SPLITS and backend == "mirror":
+    is_pdb_split = split in PDB_SPLITS or split in ("v08_posteriordb", "v08_posteriordb_holdout")
+    if is_pdb_split and backend == "mirror":
         backend = "broker"
-    if block_split_ref or split in PDB_SPLITS:
+    if block_split_ref or is_pdb_split:
         bud["block_split_ref"] = True
     if bud.get("package_defaults"):
         bud.update(max_evaluations=0, peer_max_evals=0, max_seconds=0.0, peer_timeout_seconds=0.0)
@@ -309,15 +310,27 @@ def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tup
     from .friends_targets import FRIENDS_CASE_IDS
     from .friends_v06 import FRIENDS_V06_CASE_IDS
     from .frontier_stan import FRONTIER_BY_SPLIT
+    from .v08_suite import V08_HEADLINE_SPLITS
 
-    cases_by_split: dict[str, tuple[str, ...]] = {
+    legacy_cases_by_split: dict[str, tuple[str, ...]] = {
         **FRONTIER_BY_SPLIT,
         "applied": FRIENDS_CASE_IDS,
         "applied_v06": FRIENDS_V06_CASE_IDS,
         "applied_bnn": BNN_REFERENCED_CASE_IDS,
         **PDB_SPLITS,
     }
-    all_cases = {cid: name for name, ids in cases_by_split.items() for cid in ids}
+    cases_by_split: dict[str, tuple[str, ...]] = {
+        **legacy_cases_by_split,
+        **V08_HEADLINE_SPLITS,
+    }
+    # Legacy cases infer their legacy split when split=None; promoted v0.8-only cases infer their v08 split.
+    all_cases: dict[str, str] = {}
+    for name, ids in legacy_cases_by_split.items():
+        for cid in ids:
+            all_cases[cid] = name
+    for name, ids in V08_HEADLINE_SPLITS.items():
+        for cid in ids:
+            all_cases.setdefault(cid, name)
 
     cases = tuple(case_ids)
     dupes = sorted({c for c in cases if cases.count(c) > 1})
@@ -337,7 +350,8 @@ def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tup
         raise ValueError(f"unknown split {split!r}; expected one of {tuple(cases_by_split)}")
     if not cases:
         return cases_by_split[split], split
-    foreign = [c for c in cases if all_cases[c] != split]
+    allowed = set(cases_by_split[split])
+    foreign = [c for c in cases if c not in allowed]
     if foreign:
         raise ValueError(f"cases {foreign} are not in split {split!r} (they are {[all_cases[c] for c in foreign]})")
     return cases, split
@@ -486,7 +500,7 @@ class RefereeCache:
         if case_id not in self._refs:
             from .friends_targets import has_reference_pool, is_friends_case, load_or_bootstrap_friends_referee
 
-            if case_id in PDB_CASE_IDS:
+            if case_id in ALL_PDB_CASE_IDS:
                 self._refs[case_id] = get_posteriordb_target(case_id).referee(
                     int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
                 )
@@ -516,7 +530,7 @@ class RefereeCache:
 
         ref = self.get(cid)
         n = self.plan["n_seeds"]
-        if cid in PDB_CASE_IDS:
+        if cid in ALL_PDB_CASE_IDS:
             return get_posteriordb_target(cid).block_references(ref, n)
         if has_reference_pool(cid):
             pool = load_friends_reference_pool(cid, ref_dir=self.plan.get("friends_ref_dir"))
@@ -832,6 +846,7 @@ def _configure_jax_threads(threads: int) -> None:
 
     n_threads = max(1, int(threads))
     if "jax" not in sys.modules:
+        os.environ.setdefault("JAX_ENABLE_X64", "1")
         os.environ.setdefault("JAX_PLATFORMS", "cpu")
         flags = os.environ.get("XLA_FLAGS", "")
         add: list[str] = []
@@ -923,14 +938,14 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             out_peer["hessian_evals"] = hessian_evals
         if r.draws_chains is not None and np.asarray(r.draws_chains).ndim == 3:
             out_peer["n_chains"] = int(np.asarray(r.draws_chains).shape[0])
-            if case_id in PDB_CASE_IDS:
+            if case_id in ALL_PDB_CASE_IDS:
                 out_peer["trace_names"] = list(r.param_names)
         return out_peer
 
     if m == "stanli":
         from .baselines.stanli import run_stanli_baseline
 
-        pdb = get_posteriordb_target(case_id) if case_id in PDB_CASE_IDS else None
+        pdb = get_posteriordb_target(case_id) if case_id in ALL_PDB_CASE_IDS else None
         sub, metrics = run_stanli_baseline(
             case_id=case_id,
             stan_file=stan_file,
@@ -1088,9 +1103,12 @@ def _run_isolated_inproc_peer(
     py_path = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{py_path}" if py_path else str(repo_root)
     env["RAYON_NUM_THREADS"] = str(max(1, int(cb.threads)))
-    if int(cb.threads) <= 1:
-        for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-            env[k] = "1"
+    if int(cb.threads) > 1:
+        env["STAN_NUM_THREADS"] = str(int(cb.threads))
+    # Multi-chain peers (nutpie, walnutpie, stanli, JAX) parallelize across chains; always keep
+    # per-chain BLAS/OpenMP single-threaded to avoid N x nproc oversubscription on cpu-N.
+    for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env[k] = "1"
     timeout_s = float(cb.peer_timeout_seconds)
     use_timeout = timeout_s > 0.0 and math.isfinite(timeout_s)
 
@@ -1320,7 +1338,7 @@ def _extract_worker_provenance(
 
 
 def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
-    pdb = get_posteriordb_target(cell.case_id) if cell.case_id in PDB_CASE_IDS else None
+    pdb = get_posteriordb_target(cell.case_id) if cell.case_id in ALL_PDB_CASE_IDS else None
     if cell.case_id == "pdb_arma11" and m == "blackjax_smc":
         return {
             "status": "unavailable",
@@ -1632,9 +1650,9 @@ def run_worker(
     receipts: dict[int | str, Any] = {}
     for c in (Cell(**d) for d in shard_doc["cells"]):
         # Original posteriordb Stan programs are identical across seeds.
-        key = c.case_id if c.case_id in PDB_CASE_IDS else c.block
+        key = c.case_id if c.case_id in ALL_PDB_CASE_IDS else c.block
         if key not in receipts:
-            if c.case_id in PDB_CASE_IDS:
+            if c.case_id in ALL_PDB_CASE_IDS:
                 receipts[key] = get_posteriordb_target(c.case_id).materialize(wd / c.case_id)
             elif is_friends_v06_case(c.case_id):
                 receipts[key] = materialize_salted_friends_v06_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")

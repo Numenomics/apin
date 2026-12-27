@@ -453,6 +453,11 @@ def _run_walnuts_metered(
     if draws is not None:
         wp_kw["min_sampling_iter"] = int(draws)
         wp_kw["max_sampling_iter"] = int(draws)
+    else:
+        # Experienced-practitioner fairness: keep WALNUTS's adaptive warmup default (50..1000)
+        # but prevent adaptive early-stopping from truncating post-warmup sampling at 50 draws.
+        wp_kw["min_sampling_iter"] = 1000
+        wp_kw["max_sampling_iter"] = 1000
     t1 = time.perf_counter()
     try:
         outs = walnutpie.walnuts_stan(model, **wp_kw)

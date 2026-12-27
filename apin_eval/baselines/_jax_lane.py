@@ -179,6 +179,10 @@ def case_parity_spec(case_id: str, dim: int, seed: int) -> tuple[np.ndarray, flo
     if case_id == "pdb_lotka_volterra":
         center = np.array([-0.60, -3.58, -0.22, -3.73, 3.53, 1.78, -1.39, -1.38], dtype=np.float64)
         return parity_points(dim, seed=seed, scale=0.15, center=center), 1e-4, 1e-3
+    if case_id == "pdb_bym2_offset_only":
+        # Poisson-log likelihood overflows exp(eta) when unconstrained log-sigma * max(theta) > 709;
+        # scale=0.3 exercises the full unconstrained geometry while staying strictly finite in FP64.
+        return parity_points(dim, seed=seed, scale=0.3), LP_TOL, GRAD_TOL
     return parity_points(dim, seed=seed), LP_TOL, GRAD_TOL
 
 
@@ -310,6 +314,9 @@ _POSTERIORDB_CASES: frozenset[str] = frozenset(
         "pdb_blr",
         "pdb_lotka_volterra",
         "pdb_arma11",
+        "pdb_diamonds",
+        "pdb_radon_variable_intercept_slope_noncentered",
+        "pdb_bym2_offset_only",
     }
 )
 
@@ -656,6 +663,114 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
             return jnp.where(bad, -jnp.inf, lp)
 
         return lotka_volterra
+
+    if case_id == "pdb_diamonds":
+        n_obs = int(data["N"])
+        k_all = int(data["K"])
+        kc = k_all - 1
+        prior_only = bool(int(data.get("prior_only", 0)))
+        X_np = np.asarray(data["X"], dtype=np.float64)
+        Xc_np = X_np[:, 1:] - X_np[:, 1:].mean(axis=0, keepdims=True)
+        Xc = jnp.asarray(Xc_np, dtype=np.float64)
+        Y = arr("Y")
+        t3_const = float(gammaln(2.0) - gammaln(1.5)) - 0.5 * math.log(3.0 * math.pi) - math.log(10.0)
+        log_2 = math.log(2.0)
+
+        def student_t3_lpdf(x: Any, mu: float) -> Any:
+            return t3_const - 2.0 * jnp.log1p(((x - mu) / 10.0) ** 2 / 3.0)
+
+        def diamonds(u: Any) -> Any:
+            b = u[:kc]
+            intercept = u[kc]
+            log_sigma = u[kc + 1]
+            sigma = jnp.exp(log_sigma)
+            lp = (
+                jnp.sum(normal_lpdf(b, 0.0, 1.0))
+                + student_t3_lpdf(intercept, 8.0)
+                + student_t3_lpdf(sigma, 0.0)
+                + log_2
+                + log_sigma
+            )
+            if not prior_only:
+                resid = Y - (intercept + Xc @ b)
+                lp = lp - 0.5 * jnp.sum(resid * resid) * jnp.exp(-2.0 * log_sigma) - n_obs * (log_sigma + half_log_2pi)
+            return lp
+
+        return diamonds
+
+    if case_id == "pdb_radon_variable_intercept_slope_noncentered":
+        j_dim = int(data["J"])
+        county_idx = np.asarray(data["county_idx"], dtype=np.int64) - 1
+        floor_measure = arr("floor_measure")
+        log_radon = arr("log_radon")
+
+        def radon_nc(u: Any) -> Any:
+            log_sy, log_sa, log_sb = u[0], u[1], u[2]
+            sy, sa, sb = jnp.exp(log_sy), jnp.exp(log_sa), jnp.exp(log_sb)
+            alpha_raw = u[3 : 3 + j_dim]
+            beta_raw = u[3 + j_dim : 3 + 2 * j_dim]
+            mu_alpha = u[3 + 2 * j_dim]
+            mu_beta = u[4 + 2 * j_dim]
+            alpha = mu_alpha + sa * alpha_raw
+            beta = mu_beta + sb * beta_raw
+            mu = alpha[county_idx] + floor_measure * beta[county_idx]
+            return (
+                normal_lpdf(sy, 0.0, 1.0)
+                + normal_lpdf(sa, 0.0, 1.0)
+                + normal_lpdf(sb, 0.0, 1.0)
+                + normal_lpdf(mu_alpha, 0.0, 10.0)
+                + normal_lpdf(mu_beta, 0.0, 10.0)
+                + jnp.sum(normal_lpdf(alpha_raw, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(beta_raw, 0.0, 1.0))
+                + jnp.sum(normal_lpdf(log_radon, mu, sy))
+                + log_sy
+                + log_sa
+                + log_sb
+            )
+
+        return radon_nc
+
+    if case_id == "pdb_bym2_offset_only":
+        n_obs = int(data["N"])
+        node1 = np.asarray(data["node1"], dtype=np.int64) - 1
+        node2 = np.asarray(data["node2"], dtype=np.int64) - 1
+        y_np = np.asarray(data["y"], dtype=np.float64)
+        y = jnp.asarray(y_np, dtype=np.float64)
+        log_fact_sum = float(np.sum(gammaln(y_np + 1.0)))
+        log_E = jnp.asarray(np.log(np.asarray(data["E"], dtype=np.float64)), dtype=np.float64)
+        scaling_factor = float(data["scaling_factor"])
+        beta_half_const = float(gammaln(1.0) - 2.0 * gammaln(0.5))
+        soft_sum_sd = 0.001 * float(n_obs)
+
+        def bym2(u: Any) -> Any:
+            beta0 = u[0]
+            log_sigma = u[1]
+            logit_rho = u[2]
+            theta = u[3 : 3 + n_obs]
+            phi = u[3 + n_obs : 3 + 2 * n_obs]
+            sigma = jnp.exp(log_sigma)
+            log_rho = -sp(-logit_rho)
+            log_1m_rho = -sp(logit_rho)
+            rho = jnp.exp(log_rho)
+            one_m_rho = jnp.exp(log_1m_rho)
+            convolved_re = jnp.sqrt(one_m_rho) * theta + jnp.sqrt(rho / scaling_factor) * phi
+            eta = log_E + beta0 + convolved_re * sigma
+            diff_phi = phi[node1] - phi[node2]
+            lp_pois = jnp.sum(y * eta - jnp.exp(eta)) - log_fact_sum
+            lp_icar = -0.5 * jnp.sum(diff_phi * diff_phi)
+            lp_priors = (
+                normal_lpdf(beta0, 0.0, 1.0)
+                + jnp.sum(normal_lpdf(theta, 0.0, 1.0))
+                + normal_lpdf(sigma, 0.0, 1.0)
+                + beta_half_const
+                - 0.5 * log_rho
+                - 0.5 * log_1m_rho
+                + normal_lpdf(jnp.sum(phi), 0.0, soft_sum_sd)
+            )
+            jac = log_sigma + log_rho + log_1m_rho
+            return lp_pois + lp_icar + lp_priors + jac
+
+        return bym2
 
     raise ValueError(f"unknown PosteriorDB case {case_id!r}")
 

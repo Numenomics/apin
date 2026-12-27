@@ -9,6 +9,7 @@ host CPU devices rather than lockstep single-device `vmap`.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -69,8 +70,11 @@ def run_numpyro_nuts(
     num_chains: int = 1,
     seed: int = 1,
     cpu_cores_pinned: int = 1,
+    target_accept_prob: float = 0.8,
+    max_tree_depth: int = 10,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad`, then run NumPyro NUTS with `potential = -logp`."""
+    os.environ.setdefault("JAX_ENABLE_X64", "1")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     numpyro = import_optional("numpyro")
@@ -84,7 +88,11 @@ def run_numpyro_nuts(
         git_sha=None,
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile=hw_profile,
-        extra=(("jax", str(getattr(jax, "__version__", "unknown"))),),
+        extra=(
+            ("jax", str(getattr(jax, "__version__", "unknown"))),
+            ("target_accept_prob", str(float(target_accept_prob))),
+            ("max_tree_depth", str(int(max_tree_depth))),
+        ),
     )
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
     parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), pts, lp_tol=lp_tol, grad_tol=grad_tol)
@@ -128,7 +136,11 @@ def run_numpyro_nuts(
         else:
             chain_method = "sequential"
 
-        kernel = infer.NUTS(potential_fn=lambda z: -logp(z))
+        kernel = infer.NUTS(
+            potential_fn=lambda z: -logp(z),
+            target_accept_prob=float(target_accept_prob),
+            max_tree_depth=int(max_tree_depth),
+        )
         mcmc = infer.MCMC(
             kernel,
             num_warmup=int(num_warmup),

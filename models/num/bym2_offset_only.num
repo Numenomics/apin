@@ -1,0 +1,21 @@
+model bym2_offset_only[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive
+) {
+    beta0 ~ normal(0, 1)
+    sigma: positive ~ half_normal(1)
+    rho: unit ~ beta(0.5, 0.5)
+    theta: real[N] ~ normal(0, 1)
+    phi: real[N] ~ flat()
+    convolved_re = sqrt(1 - rho) * theta + sqrt(rho / scaling_factor) * phi
+    plate i in N {
+        observe y[i] ~ poisson_log(log(E[i]) + beta0 + convolved_re[i] * sigma)
+    }
+    plate e in N_edges {
+        potential(phi) += -0.5 * (phi[node1[e]] - phi[node2[e]]) ^ 2
+    }
+    potential(phi) += normal_lpdf(sum(phi), 0, 0.001 * sum(ones(N)))
+}

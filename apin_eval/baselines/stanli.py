@@ -206,6 +206,11 @@ def _run_stanli_cold_subprocess(
     parallel_chains = min(max(1, int(chains)), max(1, int(cpu_cores_pinned)))
     env = os.environ.copy()
     env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=(cpu_cores_pinned > 1)))
+    if parallel_chains > 1:
+        # Chains run concurrently via parallel_chains; keep per-chain BLAS/OpenMP single-threaded
+        # to match parallel_blas=False / threads_per_chain=1 and prevent N x N oversubscription.
+        for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env[key] = "1"
 
     with tempfile.TemporaryDirectory(prefix="apin_stanli_cold_") as tmp:
         tmp_dir = Path(tmp)

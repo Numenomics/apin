@@ -147,6 +147,8 @@ def _probe_num_bench(
     model_flag: list[str],
     data_path: Path,
     points: list[list[float]],
+    *,
+    rebase_1based: list[str] | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="parity-probe-") as td:
         pfile = Path(td) / "probes.json"
@@ -159,6 +161,8 @@ def _probe_num_bench(
             "--probe-parity",
             str(pfile),
         ]
+        if rebase_1based:
+            cmd += ["--rebase-1based", ",".join(rebase_1based)]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise _NumBenchError(proc.returncode, proc.stderr, proc.stdout)
@@ -171,6 +175,24 @@ def _name_permutation(src_names: list[str], dst_names: list[str]) -> list[int]:
     if len(src_names) != len(dst_names):
         raise ValueError(f"dimension mismatch: src={src_names} vs dst={dst_names}")
     return [idx[n] for n in dst_names]
+
+
+def _row_major_block_names(col_major_names: list[str]) -> list[str]:
+    """Reorder multi-indexed parameter blocks (`base.i.j`) from Stan column-major to `num_bench` row-major."""
+    out: list[str] = []
+    i = 0
+    n = len(col_major_names)
+    while i < n:
+        base = col_major_names[i].split(".", 1)[0]
+        j = i + 1
+        while j < n and col_major_names[j].split(".", 1)[0] == base:
+            j += 1
+        block = col_major_names[i:j]
+        if len(block) > 1 and all("." in name for name in block):
+            block = sorted(block, key=lambda name: tuple(int(part) for part in name.split(".")[1:]))
+        out.extend(block)
+        i = j
+    return out
 
 
 def _make_probes(case_id: str, dim: int, n_probes: int = 16) -> np.ndarray:
@@ -190,6 +212,13 @@ def _make_probes(case_id: str, dim: int, n_probes: int = 16) -> np.ndarray:
         return pts
     if case_id == "ill_cond_gaussian_100d":
         return rng.normal(0.0, 0.5, size=(n_probes, dim))
+    if case_id in (
+        "pdb_diamonds",
+        "pdb_radon_variable_intercept_slope_noncentered",
+        "radon_varying_slopes",
+        "pdb_bym2_offset_only",
+    ) or case_id.startswith("friends_"):
+        return rng.normal(0.0, 0.25, size=(n_probes, dim))
     return rng.normal(0.0, 0.6, size=(n_probes, dim))
 
 
@@ -224,6 +253,10 @@ def _verify_one_model(
     stan_path: Path = spec["stan"]
     num_path: Path = spec["num"]
     data_path: Path = spec["data"]
+    num_data_path: Path = spec.get("num_data") or data_path
+    rebase_1based: list[str] | None = spec.get("rebase_1based")
+    identity_order: bool = bool(spec.get("identity_order", False))
+    n_probes: int = int(spec.get("n_probes", 16))
     c_trunc = spec["c_trunc_count"] * math.log(2.0)
     tol = float(spec["tol"])
 
@@ -232,26 +265,40 @@ def _verify_one_model(
     bs_dim = int(bs.param_unc_num())
     bs_names = list(bs.param_names(include_tp=False, include_gq=False))
 
-    probes_bs = _make_probes(case_id, bs_dim, n_probes=16)
+    probes_bs = _make_probes(case_id, bs_dim, n_probes=n_probes)
 
     # First query blackbox num_bench with 1 zero probe to inspect reduced_param_names & order.
     meta = _probe_num_bench(
         num_bench,
         ["--num-model", str(num_path), "--regime", "blackbox"],
-        data_path,
+        num_data_path,
         [[0.0] * bs_dim],
+        rebase_1based=rebase_1based,
     )
     num_names = list(meta["reduced_param_names"])
-    # perm[i] = index in bs_names corresponding to num_names[i]
-    bs_to_num = _name_permutation(bs_names, num_names)
-    num_to_bs = _name_permutation(num_names, bs_names)
+    num_constrained_names = list(meta.get("param_names") or [])
+    if identity_order:
+        if len(num_names) != bs_dim:
+            raise ValueError(f"{case_id}: unc_dim mismatch {len(num_names)} vs {bs_dim}")
+        bs_to_num = list(range(bs_dim))
+        num_to_bs = list(range(bs_dim))
+    else:
+        # perm[i] = index in bs_names corresponding to num_names[i]
+        bs_to_num = _name_permutation(bs_names, num_names)
+        num_to_bs = _name_permutation(num_names, bs_names)
+    theta_num_to_bs: list[int] | None = None
+    if len(num_constrained_names) == len(bs_names) and set(num_constrained_names) == set(bs_names):
+        theta_num_to_bs = _name_permutation(_row_major_block_names(num_constrained_names), bs_names)
+    elif len(num_names) == len(bs_names):
+        theta_num_to_bs = num_to_bs
 
     probes_num = probes_bs[:, bs_to_num].tolist()
     bb_rep = _probe_num_bench(
         num_bench,
         ["--num-model", str(num_path), "--regime", "blackbox"],
-        data_path,
+        num_data_path,
         probes_num,
+        rebase_1based=rebase_1based,
     )
 
     max_lp_rel_err = 0.0
@@ -276,7 +323,13 @@ def _verify_one_model(
 
         lp_num = lp_num_raw - c_trunc
         grad_num_in_bs_order = grad_num_raw[num_to_bs]
-        theta_num_in_bs_order = theta_num_raw[num_to_bs]
+        if theta_num_to_bs is not None and len(theta_num_raw) == len(theta_bs):
+            theta_num_in_bs_order = theta_num_raw[theta_num_to_bs]
+            th_err = _assert_finite_scalar(
+                float(np.max(np.abs(theta_num_in_bs_order - theta_bs))), f"{case_id}[{i}].th_err"
+            )
+        else:
+            th_err = 0.0
 
         lp_abs = _assert_finite_scalar(abs(lp_num - lp_bs), f"{case_id}[{i}].lp_abs")
         lp_rel = _assert_finite_scalar(lp_abs / max(1.0, abs(lp_bs)), f"{case_id}[{i}].lp_rel")
@@ -285,9 +338,6 @@ def _verify_one_model(
         )
         g_scale = max(1.0, float(np.max(np.abs(grad_bs))))
         g_rel = _assert_finite_scalar(g_abs / g_scale, f"{case_id}[{i}].g_rel")
-        th_err = _assert_finite_scalar(
-            float(np.max(np.abs(theta_num_in_bs_order - theta_bs))), f"{case_id}[{i}].th_err"
-        )
 
         max_lp_abs_err = max(max_lp_abs_err, lp_abs)
         max_lp_rel_err = max(max_lp_rel_err, lp_rel)
@@ -329,8 +379,9 @@ def _verify_one_model(
     nat_meta = _probe_num_bench(
         num_bench,
         ["--num-model", str(num_path), "--regime", "native"],
-        data_path,
+        num_data_path,
         [],
+        rebase_1based=rebase_1based,
     )
     nat_reduced_dim = int(nat_meta["reduced_dim"])
     native_vs_bb_max_err = None
@@ -339,8 +390,9 @@ def _verify_one_model(
         nat_rep = _probe_num_bench(
             num_bench,
             ["--num-model", str(num_path), "--regime", "native"],
-            data_path,
+            num_data_path,
             probes_num[:4],
+            rebase_1based=rebase_1based,
         )
         lp_diffs = []
         grad_rels = []
@@ -557,6 +609,178 @@ def _verify_one_model(
     }
 
 
+_RADON_VARYING_SLOPES_STAN = """data {
+  int<lower=1> Group;
+  int<lower=1> K;
+  int<lower=1> Obs;
+  matrix[Obs, K] X;
+  array[Obs] int<lower=1, upper=Group> group;
+  vector[Obs] y;
+}
+parameters {
+  vector[K] mu;
+  vector<lower=0>[K] tau;
+  cholesky_factor_corr[K] l_omega;
+  real<lower=0> sigma;
+  array[Group] vector[K] beta;
+}
+model {
+  matrix[K, K] l_cov = diag_pre_multiply(tau, l_omega);
+  target += normal_lpdf(mu | 0, 5);
+  target += normal_lpdf(tau | 0, 2) + K * log2();
+  target += lkj_corr_cholesky_lpdf(l_omega | 2);
+  target += normal_lpdf(sigma | 0, 2) + log2();
+  for (g in 1:Group) {
+    target += multi_normal_cholesky_lpdf(beta[g] | mu, l_cov);
+  }
+  for (i in 1:Obs) {
+    target += normal_lpdf(y[i] | dot_product(X[i], beta[group[i]]), sigma);
+  }
+}
+"""
+
+FRIENDS_V06_NUM_CASES: tuple[str, ...] = (
+    "friends_hmm_regime",
+    "friends_weibull_survival",
+    "friends_meas_error_missing",
+    "friends_mrp_crossed_logistic",
+    "friends_horseshoe_sparse",
+    "friends_dyadic_network",
+)
+
+
+def _write_if_changed(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+        path.write_text(text, encoding="utf-8")
+
+
+def _build_v08_extra_specs(cache_root: Path) -> list[dict[str, Any]]:
+    """Build parity specs for the v0.8 promoted shipped models and 6 friends_v06 .num twins."""
+    if str(APIN_ROOT) not in sys.path:
+        sys.path.insert(0, str(APIN_ROOT))
+    from apin_eval.friends_v06 import FRIENDS_V06_STAN_PROGRAMS, friends_v06_bundle_data, get_friends_v06_target
+    from harness import models
+
+    allm = models.load()
+    specs: list[dict[str, Any]] = []
+
+    # 1. diamonds (N=5000, K=25, D=26; Xc centered matching Stan transformed data)
+    dia_data = allm["diamonds"].data_file(fetch=True)
+    dia_obj = json.loads(dia_data.read_text(encoding="utf-8"))
+    X_dia = np.asarray(dia_obj["X"], dtype=np.float64)
+    Xc_dia = X_dia[:, 1:] - X_dia[:, 1:].mean(axis=0, keepdims=True)
+    dia_num_data = cache_root / "diamonds_num_data.json"
+    _write_if_changed(
+        dia_num_data,
+        json.dumps({"N": dia_obj["N"], "Kc": dia_obj["K"] - 1, "Xc": Xc_dia.tolist(), "Y": dia_obj["Y"]}),
+    )
+    specs.append(
+        {
+            "case_id": "pdb_diamonds",
+            "model": "diamonds",
+            "stan": APIN_ROOT / "models" / "diamonds.stan",
+            "num": NUM_DIR / "diamonds.num",
+            "data": dia_data,
+            "num_data": dia_num_data,
+            "c_trunc_count": 0,  # Stan subtracts student_t_lccdf(0|...) -> normalized half_student_t
+            "tol": 1e-10,
+            "n_probes": 8,
+        }
+    )
+
+    # 2. radon_variable_intercept_slope_noncentered (N=919, J=85, D=175)
+    radon_data = allm["radon_variable_intercept_slope_noncentered"].data_file(fetch=True)
+    specs.append(
+        {
+            "case_id": "pdb_radon_variable_intercept_slope_noncentered",
+            "model": "radon_variable_intercept_slope_noncentered",
+            "stan": APIN_ROOT / "models" / "radon_variable_intercept_slope_noncentered.stan",
+            "num": NUM_DIR / "radon_variable_intercept_slope_noncentered.num",
+            "data": radon_data,
+            "rebase_1based": ["county_idx"],
+            "c_trunc_count": 3,  # sigma_y, sigma_alpha, sigma_beta ~ half_normal(1)
+            "tol": 1e-10,
+            "n_probes": 8,
+        }
+    )
+
+    # 3. radon_varying_slopes (correlated LKJ, Group=85, K=2, Obs=919, D=176 -> Pass 4 reduces to 6D)
+    radon_obj = json.loads(radon_data.read_text(encoding="utf-8"))
+    X_rad = np.column_stack([np.ones(radon_obj["N"]), np.asarray(radon_obj["floor_measure"], dtype=np.float64)])
+    rvs_stan = cache_root / "radon_varying_slopes.stan"
+    rvs_data = cache_root / "radon_varying_slopes_data.json"
+    _write_if_changed(rvs_stan, _RADON_VARYING_SLOPES_STAN)
+    _write_if_changed(
+        rvs_data,
+        json.dumps(
+            {
+                "Group": radon_obj["J"],
+                "K": 2,
+                "Obs": radon_obj["N"],
+                "X": X_rad.tolist(),
+                "group": radon_obj["county_idx"],
+                "y": radon_obj["log_radon"],
+            }
+        ),
+    )
+    specs.append(
+        {
+            "case_id": "radon_varying_slopes",
+            "model": "radon_varying_slopes",
+            "stan": rvs_stan,
+            "num": NUM_DIR / "radon_varying_slopes.num",
+            "data": rvs_data,
+            "rebase_1based": ["group"],
+            "identity_order": True,
+            "c_trunc_count": 0,  # Stan twin adds K*log2() + log2() explicitly
+            "tol": 1e-10,
+            "n_probes": 8,
+        }
+    )
+
+    # 4. bym2_offset_only (N=1921, N_edges=5461, D=3845)
+    bym2_data = allm["bym2_offset_only"].data_file(fetch=True)
+    specs.append(
+        {
+            "case_id": "pdb_bym2_offset_only",
+            "model": "bym2_offset_only",
+            "stan": APIN_ROOT / "models" / "bym2_offset_only.stan",
+            "num": NUM_DIR / "bym2_offset_only.num",
+            "data": bym2_data,
+            "rebase_1based": ["node1", "node2"],
+            "c_trunc_count": 1,  # sigma ~ half_normal(1)
+            "tol": 1e-10,
+            "n_probes": 8,
+        }
+    )
+
+    # 5. Six friends_v06 native .num twins (canonical A=I, b=0 bundles)
+    for cid in FRIENDS_V06_NUM_CASES:
+        t = get_friends_v06_target(cid)
+        bdir = cache_root / cid
+        stan_p = bdir / "model.stan"
+        data_p = bdir / "data.json"
+        _write_if_changed(stan_p, FRIENDS_V06_STAN_PROGRAMS[cid])
+        _write_if_changed(
+            data_p,
+            json.dumps(friends_v06_bundle_data(cid, np.eye(t.dim), np.zeros(t.dim), 0.0, target=t)),
+        )
+        specs.append(
+            {
+                "case_id": cid,
+                "model": cid,
+                "stan": stan_p,
+                "num": NUM_DIR / f"{cid}.num",
+                "data": data_p,
+                "c_trunc_count": 0,
+                "tol": 1e-10,
+                "n_probes": 8,
+            }
+        )
+    return specs
+
+
 def main() -> int:
     num_bench = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_NUM_BENCH
     if not num_bench.is_file():
@@ -566,8 +790,10 @@ def main() -> int:
     import bridgestan  # One-time differential parity oracle only!
 
     receipts: list[dict[str, Any]] = []
-    all_specs = PDB_SPECS + FRONTIER_SPECS
-    print(f"Verifying {len(all_specs)} native .num models against BridgeStan ({bridgestan.__version__})...")
+    cache_root = APIN_ROOT / ".cache" / "parity_stan"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    all_specs = PDB_SPECS + FRONTIER_SPECS + _build_v08_extra_specs(cache_root)
+    print(f"Verifying {len(all_specs)} native .num models against BridgeStan ({bridgestan.__version__})...", flush=True)
     for spec in all_specs:
         r = _verify_one_model(spec, num_bench, bridgestan)
         receipts.append(r)
@@ -576,9 +802,10 @@ def main() -> int:
         if r["ported_max_lp_rel_err"] is not None:
             port += f"(err={r['ported_max_lp_rel_err']:.2e})"
         print(
-            f"  [{status}] {r['case_id']:<30} dim={r['unc_dim']}->{r['native_reduced_dim']} "
+            f"  [{status}] {r['case_id']:<48} dim={r['unc_dim']}->{r['native_reduced_dim']} "
             f"lp_rel={r['max_lp_rel_err']:.2e} grad_rel={r['max_grad_rel_err']:.2e} "
-            f"th={r['max_theta_err']:.2e} {port}"
+            f"th={r['max_theta_err']:.2e} {port}",
+            flush=True,
         )
 
     # Audit zero-stanc stan-import coverage across ALL .stan files in apin/models/

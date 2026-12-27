@@ -183,7 +183,7 @@ def run_walnutpie_baseline(
                 seed=int(seed),
                 min_warmup_iter=min(50, int(warmup)),
                 max_warmup_iter=int(warmup),
-                min_sampling_iter=min(50, int(samples)),
+                min_sampling_iter=int(samples),
                 max_sampling_iter=int(samples),
             )
         else:
@@ -194,7 +194,7 @@ def run_walnutpie_baseline(
                 seed=int(seed),
                 min_warmup_iter=min(50, int(warmup)),
                 max_warmup_iter=int(warmup),
-                min_sampling_iter=min(50, int(samples)),
+                min_sampling_iter=int(samples),
                 max_sampling_iter=int(samples),
             )
         sample_s = time.perf_counter() - t_s0

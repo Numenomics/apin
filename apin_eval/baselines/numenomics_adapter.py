@@ -264,7 +264,7 @@ def run_numenomics_metered_stan(
     Draws are `(C, N, D)` in unconstrained Stan coordinates. The worker sees only
     the model and data, never the case ID used here to decode its result.
     """
-    from harness.models import PDB_DIMENSIONS
+    from harness.models import ALL_PDB_DIMENSIONS
     worker = Path(worker_binary).expanduser().resolve()
     meter = Path(meter_so or default_meter_path()).resolve()
     if not worker.is_file():
@@ -272,7 +272,7 @@ def run_numenomics_metered_stan(
     if not meter.is_file():
         raise NumenomicsUnavailableError(f"{meter} not found; build it with `cargo build --release -p apin-meter`")
     data_path = Path(data_file).resolve()
-    dim = PDB_DIMENSIONS.get(case_id) or int(json.loads(data_path.read_text(encoding="utf-8"))["D"])
+    dim = ALL_PDB_DIMENSIONS.get(case_id) or int(json.loads(data_path.read_text(encoding="utf-8"))["D"])
     n_chains = max(1, int(n_chains))
     draws_per_chain = max(2, int(draws_per_chain))
     threads = max(1, int(threads))

@@ -248,6 +248,23 @@ def _halves(n_chains: int, n_draws: int) -> tuple[slice, slice, int]:
     return slice(0, h), slice(h, None), 1
 
 
+def _direction_and_eval_splits(n_chains: int, n_draws: int) -> tuple[slice, slice, slice, int]:
+    """Split `(dir_slice, first_half, second_half, axis)`.
+
+    When `n_chains >= 12`, reserve a disjoint pilot slice of chains for estimating the PCA
+    correlation directions so both evaluation halves (`first_half`, `second_half`) are strictly
+    out-of-sample with respect to `directions`. This eliminates Marchenko-Pastur in-sample
+    eigenvalue inflation on high-dimensional models (e.g. D=175 radon, D=3845 bym2).
+    """
+    if n_chains >= 12:
+        n_pilot = max(2, (n_chains // 5) & ~1)
+        rem = n_chains - n_pilot
+        h = rem // 2
+        return slice(0, n_pilot), slice(n_pilot, n_pilot + h), slice(n_pilot + h, n_pilot + 2 * h), 2
+    first, second, axis = _halves(n_chains, n_draws)
+    return first, first, second, axis
+
+
 def _series_stats(s: np.ndarray, loc: float, scale: float) -> dict[str, float]:
     q05, q95 = (float(v) for v in _round(np.quantile(s, [0.05, 0.95])))
     out = {"loc": loc, "scale": scale}
@@ -308,9 +325,9 @@ def summarise(
     loc = _round(x.mean(axis=(1, 2)))
     scale = _round(x.std(axis=(1, 2), ddof=1))
     z = (x - loc[:, None, None]) / scale[:, None, None]
-    first, second, axis = _halves(z.shape[2], z.shape[1])
+    dir_slice, first, second, axis = _direction_and_eval_splits(z.shape[2], z.shape[1])
     pick = (lambda a, h: a[:, :, h]) if axis == 2 else (lambda a, h: a[:, h, :])
-    directions = _directions(pick(z, first))
+    directions = _directions(pick(z, dir_slice))
     rows, halves = [], []
     for i in range(len(names)):
         rows.append(_series_stats(z[i], float(loc[i]), float(scale[i])))
@@ -319,8 +336,14 @@ def summarise(
     if len(directions):
         proj = [np.einsum("kd,dnc->knc", directions, pick(z, h)) for h in (first, second)]
         for k, p in enumerate(proj[1]):
-            ploc, pscale = (float(v) for v in _round([p.mean(), p.std(ddof=1)]))
-            rows.append(_series_stats((p - ploc) / pscale, ploc, pscale))
+            if dir_slice != first:
+                # Both halves are out-of-sample w.r.t. `directions`: center/scale on combined eval halves.
+                both = np.concatenate([proj[0][k], p], axis=1 if axis == 2 else 0)
+                ploc, pscale = (float(v) for v in _round([both.mean(), both.std(ddof=1)]))
+                rows.append(_series_stats((both - ploc) / pscale, ploc, pscale))
+            else:
+                ploc, pscale = (float(v) for v in _round([p.mean(), p.std(ddof=1)]))
+                rows.append(_series_stats((p - ploc) / pscale, ploc, pscale))
             halves.append(((proj[0][k] - ploc) / pscale, (p - ploc) / pscale))
             series.append(f"proj.{k + 1}")
     if lp is not None:

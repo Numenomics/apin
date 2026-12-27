@@ -38,7 +38,7 @@ from .metrics import (
     weighted_spearman_corr,
 )
 from .mmd import calibrate_mmd
-from .posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, get_posteriordb_target
+from .posteriordb_targets import ALL_PDB_CASE_IDS, PDB_CASE_IDS, PDB_SPLITS, get_posteriordb_target
 from .scorer import CaseSpec
 from .slice0 import (
     ExactBimodalTarget,
@@ -1394,7 +1394,7 @@ def _reference_panel_case(case_id: str, seed: int, block: int = 0) -> PanelCase:
     """Use independent halves for reference functionals, batch-means MCSE, and MMD calibration."""
     from .friends_targets import get_friends_target, is_friends_bnn, load_friends_reference_pool
 
-    pdb = case_id in PDB_CASE_IDS
+    pdb = case_id in ALL_PDB_CASE_IDS
     if pdb:
         target = get_posteriordb_target(case_id)
     else:

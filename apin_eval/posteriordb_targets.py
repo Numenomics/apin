@@ -14,6 +14,8 @@ from harness.stan_targets import load_stan_target
 POOL_DIR = models.ROOT / "models/reference/posteriordb"
 PDB_SPLITS = models.posteriordb_splits()
 PDB_CASE_IDS = PDB_SPLITS["posteriordb"] + PDB_SPLITS["posteriordb_holdout"]
+PDB_V08_PROMOTED_CASE_IDS = tuple(models.PDB_V08_PROMOTED_DIMENSIONS)
+ALL_PDB_CASE_IDS = PDB_CASE_IDS + PDB_V08_PROMOTED_CASE_IDS
 
 
 @dataclass(frozen=True)
@@ -33,15 +35,16 @@ class PosteriorDBTarget:
 
     @property
     def dim(self) -> int:
-        return models.PDB_DIMENSIONS[self.case_id]
+        return models.ALL_PDB_DIMENSIONS[self.case_id]
 
     @staticmethod
-    def partition(block: int) -> np.ndarray:
-        return np.random.default_rng(block).permutation(10).reshape(2, 5)
+    def partition(block: int, n_chains: int = 10) -> np.ndarray:
+        half = n_chains // 2
+        return np.random.default_rng(block).permutation(n_chains).reshape(2, half)
 
     def halves(self, block: int) -> tuple[np.ndarray, np.ndarray]:
         """Whole chains only. Chains recur across blocks, never within a pair."""
-        left, right = self.partition(block)
+        left, right = self.partition(block, self.chains.shape[0])
         return self.chains[left], self.chains[right]
 
     def referee(self, n_draws, secret, n_null):
@@ -57,7 +60,8 @@ class PosteriorDBTarget:
     def block_references(self, ref, n_blocks):
         # Linear means can be computed once per chain, even for nonlinear functionals.
         means = np.stack([ref.functionals.means(ref.transform.transform(x), None) for x in self.chains])
-        indices = np.stack([self.partition(i) for i in range(n_blocks)])
+        n_chains = self.chains.shape[0]
+        indices = np.stack([self.partition(i, n_chains) for i in range(n_blocks)])
         pairs = means[indices].mean(axis=2)
         return pairs[:, 0], pairs[:, 1]
 
@@ -102,7 +106,7 @@ class PosteriorDBTarget:
         model = models.load()[self.case_id.removeprefix("pdb_")]
         out_dir.mkdir(parents=True, exist_ok=True)
         # Do not invalidate an existing compiled bundle just by touching its source.
-        for name, source in (("model.stan", model.stan_file), ("data.json", model.data_file(fetch=False))):
+        for name, source in (("model.stan", model.stan_file), ("data.json", model.data_file(fetch=not model.data_shipped))):
             dest = out_dir / name
             content = source.read_bytes()
             if not dest.is_file() or dest.read_bytes() != content:
@@ -126,7 +130,7 @@ class StanBundle:
 
 @cache
 def get_posteriordb_target(case_id: str) -> PosteriorDBTarget:
-    if case_id not in PDB_CASE_IDS:
+    if case_id not in ALL_PDB_CASE_IDS:
         raise ValueError(f"unknown posteriordb case {case_id}")
     ref = reference.load(case_id.removeprefix("pdb_"))
     if ref is None:
@@ -138,10 +142,15 @@ def load_pool(path: Path, expected_names: list[str]) -> PosteriorDBTarget:
     """Validate a shipped archive without consulting a cache or the upstream submodule."""
     case_id = path.stem
     with np.load(path, allow_pickle=False) as pool:
-        chains = pool["chains"]
+        chains = np.asarray(pool["chains"], dtype=np.float64)
         names = tuple(pool["param_names"].tolist())
-    if (names != tuple(expected_names) or chains.dtype != np.float64
-            or chains.shape != (10, 1000, len(names)) or not np.isfinite(chains).all()):
+    is_legacy = case_id in PDB_CASE_IDS
+    valid_shape = (
+        chains.shape == (10, 1000, len(names))
+        if is_legacy
+        else (chains.ndim == 3 and chains.shape[0] >= 4 and chains.shape[0] % 2 == 0 and chains.shape[1] >= 10 and chains.shape[2] == len(names))
+    )
+    if names != tuple(expected_names) or not valid_shape or not np.isfinite(chains).all():
         raise ValueError(f"{case_id}: invalid reference names or chains {chains.shape}")
     chains.flags.writeable = False
     return PosteriorDBTarget(case_id, names, chains)
