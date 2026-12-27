@@ -148,3 +148,28 @@ class Paper18ExportTests(unittest.TestCase):
         self.assertEqual(gcell["apin"]["warmup_s"], 1.1)
         self.assertEqual(gcell["apin"]["sample_s"], 1.6)
         self.assertEqual(gcell["apin"]["total_s"], 5.5)
+
+    def test_dim_of_covers_all_v08_models_bnn_and_applied_v06(self):
+        from harness.models import ALL_PDB_DIMENSIONS
+
+        for cid, expected in ALL_PDB_DIMENSIONS.items():
+            self.assertEqual(export.dim_of(cid), expected, cid)
+        for cid, expected in (
+            ("bnn_diabetes_tanh3", 38),
+            ("friends_breast_cancer_bnn", 259),
+            ("friends_ordinal_j5_k4", 17),
+            ("friends_hmetad_sdt", 22),
+            ("friends_gp_lengthscale_funnel", 27),
+            ("friends_horseshoe_sparse", 244),
+            ("friends_pk_ode_hier", 49),
+            ("friends_meas_error_missing", 199),
+            ("friends_dyadic_network", 188),
+            ("friends_weibull_survival", 57),
+            ("friends_mrp_crossed_logistic", 95),
+            ("friends_hmm_regime", 42),
+        ):
+            self.assertEqual(export.dim_of(cid), expected, cid)
+        for cid in export.TEXTBOOK_MODELS:
+            self.assertIsInstance(export.dim_of(cid), int, cid)
+        # Archived GPU case without suffix remains None for v0.7.2 byte-identity
+        self.assertIsNone(export.dim_of("gpu_hier_500g_20k"))

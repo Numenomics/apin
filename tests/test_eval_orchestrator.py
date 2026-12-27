@@ -730,3 +730,41 @@ def test_shared_stan_cache_dir_alias_default_and_opt_out(tmp_path, monkeypatch):
     expected = (tmp_path / "xdg" / "apin" / "stan-build-cache").resolve()
     assert co._shared_stan_cache_dir() == expected
     assert expected.is_dir()
+
+
+def test_unsupported_status_treated_like_unavailable_not_silent_fail(tmp_path: Path) -> None:
+    """Clean stan-import refusals (`status="unsupported"`) must never be graded `silent_fail`."""
+    plan = co.make_plan(("exact_bimodal_2d",), ["good", "ported_refusal"], n_seeds=2, n_draws=200, n_null=40)
+    shard = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+
+    def _runner(cell: co.Cell, plan_doc: Any, bundle_dir: Path, cpus: Any) -> dict[str, Any]:
+        if cell.method == "ported_refusal":
+            return {
+                "status": "unsupported",
+                "draws": None,
+                "wall_seconds": 0.02,
+                "compile_seconds": 0.01,
+                "evals": 0,
+                "access_contract": "whitebox_ported",
+                "error": "stan-import failed: unsupported Stan construct `functions`",
+            }
+        return _exact_runner(cell, plan_doc, bundle_dir, cpus)
+
+    res = co.run_worker(shard, tmp_path / "w_unsup", method_runner=_runner, probe=lambda: 1.0, pairs=[(0, 1)])
+    unsup_rows = [r for r in res["rows"] if r["method"] == "ported_refusal"]
+    assert len(unsup_rows) == 2
+    for row in unsup_rows:
+        assert row["status"] == "unsupported"
+        assert row["verdict"] is None
+        assert row["functional_means"] is None
+
+    run = co.collect(plan, [res], require_complete=True)
+    co.assert_no_runtime_failures(run)
+    pc = run["per_case"]["exact_bimodal_2d"]
+    assert pc["ported_refusal"] == {"n": 2, "status": {"unsupported": 2}, "reliability": None}
+    assert pc["good"]["reliability"] == "ok"
+    assert run["rankings"]["exact_bimodal_2d"] == ["good"]

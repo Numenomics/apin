@@ -1624,3 +1624,88 @@ test("split walltime (compile, warmup, sampling, total) renders in Diagnostics a
   const archivedHtml = viewer(v052)("synthetic");
   assert.doesNotMatch(archivedHtml.replace(/<[^>]+>/g, " "), /NaN|undefined|Infinity/);
 });
+
+test("v08_* splits route to posteriordb and bnn sections and reportGroups while keeping v0.7.2 unchanged", () => {
+  // v0.8 PosteriorDB / holdout / orthogonal splits -> posteriordb (not synthetic)
+  assert.equal(sectionOf({ suite: 0, split: "v08_posteriordb", target: "pdb_diamonds" }), "posteriordb");
+  assert.equal(
+    sectionOf({ suite: 0, split: "v08_posteriordb_holdout", target: "pdb_radon_variable_intercept_slope_noncentered" }),
+    "posteriordb",
+  );
+  assert.equal(sectionOf({ suite: 0, split: "v08_orthogonal", target: "pdb_varying_intercepts" }), "posteriordb");
+
+  // v0.8 BNN split -> bnn (both regression bnn_* and classification friends_*_bnn)
+  assert.equal(sectionOf({ suite: 0, split: "v08_bnn", target: "bnn_diabetes_tanh3" }), "bnn");
+  assert.equal(sectionOf({ suite: 0, split: "v08_bnn", target: "friends_breast_cancer_bnn" }), "bnn");
+
+  // v0.8 dev/val/holdout stay synthetic; v0.8 applied stays applied
+  assert.equal(sectionOf({ suite: 0, split: "v08_dev", target: "exact_multimodal_4d" }), "synthetic");
+  assert.equal(sectionOf({ suite: 0, split: "v08_applied", target: "friends_ordinal_j5_k4" }), "applied");
+  assert.equal(sectionOf({ suite: 0, split: "v08_applied_v06", target: "friends_hmm_regime" }), "applied");
+
+  // reportGroups keeps v08_posteriordb, v08_posteriordb_holdout, v08_orthogonal, and v08_bnn distinct
+  const v08Rows = [
+    { suite: 0, lane: "cpu-4", split: "v08_dev", target: "exact_multimodal_4d", methods: {} },
+    { suite: 0, lane: "cpu-4", split: "v08_posteriordb", target: "pdb_diamonds", methods: {} },
+    { suite: 0, lane: "cpu-4", split: "v08_posteriordb_holdout", target: "pdb_lotka_volterra", methods: {} },
+    { suite: 0, lane: "cpu-4", split: "v08_orthogonal", target: "pdb_varying_intercepts", methods: {} },
+    { suite: 0, lane: "cpu-4", split: "v08_bnn", target: "bnn_diabetes_tanh3", methods: {} },
+    { suite: 0, lane: "cpu-4", split: "v08_bnn", target: "friends_breast_cancer_bnn", methods: {} },
+  ];
+  const groups = reportGroups(v08Rows);
+  assert.deepEqual(
+    groups.map((g) => [g.split, g.targets.length]),
+    [
+      ["v08_dev", 1],
+      ["v08_posteriordb", 1],
+      ["v08_posteriordb_holdout", 1],
+      ["v08_orthogonal", 1],
+      ["v08_bnn", 2],
+    ],
+  );
+
+  // status === "unsupported" behaves cleanly like "unavailable" in outcome()
+  assert.equal(outcome({ status: "unsupported" }), "missing");
+  assert.equal(outcome({ seeds: { status: ["unsupported", "unsupported"] } }), "missing");
+
+  // All 10 new v0.8 models have clean display labels in app.js and non-null dims in benchmarkRows()
+  const v08NewModels = [
+    ["pdb_diamonds", 26, "Diamonds GLM"],
+    ["pdb_radon_variable_intercept_slope_noncentered", 175, "Radon varying slopes"],
+    ["pdb_bym2_offset_only", 3845, "BYM2 spatial ICAR"],
+    ["pdb_varying_intercepts", 57, "Varying intercepts logit"],
+    ["pdb_stochastic_volatility", 203, "Stochastic volatility"],
+    ["pdb_roaches_zinb", 28, "Roaches ZINB"],
+    ["pdb_r2d2m2_multilevel", 51, "R2D2M2 multilevel"],
+    ["pdb_gdsem_heteroscedastic", 220, "Heteroscedastic GDSEM"],
+    ["pdb_mv_regression_lkj", 99, "Multivariate LKJ regression"],
+    ["pdb_multinomial_hier", 75, "Hierarchical multinomial"],
+  ];
+  const sampleRun = {
+    schema: "apin.run.v1",
+    hardware_profile: "cpu-4",
+    split: "v08_orthogonal",
+    per_case: Object.fromEntries(
+      v08NewModels.map(([cid]) => [
+        cid,
+        { numenomics: { status: { ok: 2 }, reliability: "ok", rungs: { Precision: 2 }, bias_ess: { bias_ess: 500 }, median_wall_s: 1.0, median_evals: 1000 } },
+      ]),
+    ),
+  };
+  const parsedRows = benchmarkRows(sampleRun);
+  for (const [cid, expectedDim, expectedLabel] of v08NewModels) {
+    const row = parsedRows.find((r) => r.target === cid);
+    assert.ok(row, `missing row for ${cid}`);
+    assert.equal(row.dim, expectedDim, `${cid} dim`);
+    assert.equal(sectionOf(row), "posteriordb", `${cid} section`);
+    const html = viewer(v072, [row])("posteriordb");
+    assert.ok(html.includes(expectedLabel), `expected label ${expectedLabel} for ${cid}`);
+  }
+
+  // Archived v0.7.2 sectioning and reportGroups remain unchanged
+  const v072Rows = benchmarkRows(v072);
+  const bySection = Object.fromEntries(
+    ["synthetic", "posteriordb", "applied", "bnn", "gpu"].map((s) => [s, v072Rows.filter((r) => sectionOf(r) === s).length]),
+  );
+  assert.deepEqual(bySection, { synthetic: 24, posteriordb: 16, applied: 11, bnn: 6, gpu: 3 });
+});
