@@ -440,6 +440,60 @@ def test_v08_headline_boards_build_through_public_board_api_and_cli() -> None:
         assert plan["budget"]["block_split_ref"] is True
 
 
+def test_cmd_bench_vs_passes_v08_split_without_mixed_split_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harness.cli_ops import spine_ops
+
+    sub_file = tmp_path / "dummy_sub.py"
+    sub_file.write_text("def approximate(oracle, budget, rng): pass\n", encoding="utf-8")
+    captured_plans: list[dict[str, Any]] = []
+    real_make_plan = co.make_plan
+
+    def spy_make_plan(*a: Any, **kw: Any) -> dict[str, Any]:
+        plan = real_make_plan(*a, **kw)
+        captured_plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(co, "make_plan", spy_make_plan)
+    monkeypatch.setattr(
+        co,
+        "run_worker",
+        lambda shard, work_dir: {"shard": 0, "quarantined": False, "calibration": {"drift": 0.0}, "rows": []},
+    )
+    monkeypatch.setattr(
+        co,
+        "collect",
+        lambda plan, res, include_quarantined=True: {
+            "plan_id": plan["plan_id"],
+            "split": plan["split"],
+            "n_draws": plan["n_draws"],
+            "n_cells_collected": 0,
+            "n_cells_planned": len(plan["cells"]),
+            "quarantined_shards": [],
+            "per_case": {},
+            "rankings": {},
+        },
+    )
+    for board in ("v08_posteriordb", "v08_bnn"):
+        args = SimpleNamespace(
+            file=sub_file,
+            board=board,
+            vs=["nutpie"],
+            reps=1,
+            draws=100,
+            backend="mirror",
+            timeout=5.0,
+            out=None,
+            json_output=False,
+        )
+        rc = spine_ops.cmd_bench_vs(args)
+        assert rc == 0
+    assert [p["split"] for p in captured_plans] == ["v08_posteriordb", "v08_bnn"]
+    assert captured_plans[0]["backend"] == "broker"
+    assert captured_plans[0]["budget"]["block_split_ref"] is True
+
+
 def test_load_pool_enforces_canonical_bym2_names_and_raw_dtype(tmp_path: Path) -> None:
     ref = reference.load("bym2_offset_only")
     assert ref is not None
