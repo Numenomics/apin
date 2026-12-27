@@ -134,6 +134,14 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
+class _NumBenchError(RuntimeError):
+    def __init__(self, returncode: int, stderr: str, stdout: str) -> None:
+        self.returncode = returncode
+        self.stderr = stderr
+        self.stdout = stdout
+        super().__init__(f"num_bench failed ({returncode}): {stderr or stdout}")
+
+
 def _probe_num_bench(
     num_bench: Path,
     model_flag: list[str],
@@ -153,7 +161,7 @@ def _probe_num_bench(
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            raise RuntimeError(f"num_bench failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+            raise _NumBenchError(proc.returncode, proc.stderr, proc.stdout)
         return json.loads(proc.stdout)
 
 
@@ -405,10 +413,13 @@ def _verify_one_model(
             data_path,
             [],
         )
-    except RuntimeError as exc:
-        msg = str(exc)
-        ported_error = msg.splitlines()[0][:200]
-        if "stan-import" not in msg.lower() and "unsupported" not in msg.lower():
+    except _NumBenchError as exc:
+        ported_error = str(exc).splitlines()[0][:200]
+        is_clean_stan_import_rejection = (
+            exc.returncode == 1
+            and exc.stderr.lstrip().startswith("num_bench failed: stan-import failed:")
+        )
+        if not is_clean_stan_import_rejection:
             ported_status = "mismatch"
     except Exception as exc:
         ported_status = "mismatch"

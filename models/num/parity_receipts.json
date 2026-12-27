@@ -31,7 +31,7 @@
       "ported_max_grad_rel_err": 0.0,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 11.997
+      "elapsed_s": 11.4
     },
     {
       "case_id": "pdb_eight_schools_noncentered",
@@ -59,7 +59,7 @@
       "ported_max_grad_rel_err": 8.714567559515839e-17,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 11.673
+      "elapsed_s": 10.623
     },
     {
       "case_id": "pdb_blr",
@@ -87,7 +87,7 @@
       "ported_max_grad_rel_err": 7.518174170187809e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 11.454
+      "elapsed_s": 10.288
     },
     {
       "case_id": "pdb_gp_regr",
@@ -115,7 +115,7 @@
       "ported_max_grad_rel_err": 1.9913507642350088e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 17.914
+      "elapsed_s": 16.408
     },
     {
       "case_id": "pdb_garch11",
@@ -143,7 +143,7 @@
       "ported_max_grad_rel_err": 1.1174276953642582e-15,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 14.502
+      "elapsed_s": 9.816
     },
     {
       "case_id": "pdb_low_dim_gauss_mix",
@@ -171,7 +171,7 @@
       "ported_max_grad_rel_err": 9.526046781757443e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 13.29
+      "elapsed_s": 10.278
     },
     {
       "case_id": "pdb_arma11",
@@ -199,7 +199,7 @@
       "ported_max_grad_rel_err": 2.896133042516429e-16,
       "ported_error": null,
       "passed": true,
-      "elapsed_s": 12.539
+      "elapsed_s": 9.783
     },
     {
       "case_id": "pdb_lotka_volterra",
@@ -227,7 +227,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `functions` on line 1: custom Stan/C++ user-defined functions are not supported by the direct importer; rewrite t",
       "passed": true,
-      "elapsed_s": 18.295
+      "elapsed_s": 14.094
     },
     {
       "case_id": "exact_bimodal_2d",
@@ -255,7 +255,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 21: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
       "passed": true,
-      "elapsed_s": 18.723
+      "elapsed_s": 12.259
     },
     {
       "case_id": "exact_multimodal_4d",
@@ -283,7 +283,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 21: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
       "passed": true,
-      "elapsed_s": 16.889
+      "elapsed_s": 12.204
     },
     {
       "case_id": "exact_student_t_4d",
@@ -311,7 +311,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 16: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
       "passed": true,
-      "elapsed_s": 18.571
+      "elapsed_s": 11.906
     },
     {
       "case_id": "exact_funnel_10d",
@@ -339,7 +339,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: Stan parse error on line 14: expected closing delimiter, found Colon",
       "passed": true,
-      "elapsed_s": 12.311
+      "elapsed_s": 10.719
     },
     {
       "case_id": "ill_cond_gaussian_100d",
@@ -367,7 +367,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 15: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
       "passed": true,
-      "elapsed_s": 12.434
+      "elapsed_s": 11.378
     },
     {
       "case_id": "student_t_mix_10d",
@@ -395,7 +395,7 @@
       "ported_max_grad_rel_err": null,
       "ported_error": "num_bench failed (1): num_bench failed: stan-import failed: unsupported Stan construct `target +=` on line 22: arbitrary `target +=` expressions are not directly translatable; use `potential(scope) +=",
       "passed": true,
-      "elapsed_s": 14.739
+      "elapsed_s": 12.346
     }
   ]
 }
