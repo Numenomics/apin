@@ -8,6 +8,7 @@ objects compatible with `apin_eval.scorer`, while keeping `stanli` strictly opti
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import inspect
 import json
 import os
@@ -196,6 +197,11 @@ def _run_stanli_cold_subprocess(
     timeout_seconds: float,
 ) -> tuple[RunSubmission, StanliRunMetrics]:
     """Launch a fresh Python subprocess so the parent clock starts BEFORE `import stanli`."""
+    if importlib.util.find_spec("stanli") is None:
+        raise StanliUnavailableError(
+            "optional peer baseline `stanli` is not installed; "
+            "install with `pip install stanli` or run with `uv run --with stanli ...`"
+        )
     hw_profile = "cpu-1" if cpu_cores_pinned == 1 else "cpu-N"
     parallel_chains = min(max(1, int(chains)), max(1, int(cpu_cores_pinned)))
     env = os.environ.copy()

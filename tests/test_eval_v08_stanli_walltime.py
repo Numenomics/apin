@@ -192,6 +192,7 @@ def test_stanli_cold_subprocess_threads_phase_timings(tmp_path: Path, monkeypatc
         )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    monkeypatch.setattr(stanli_mod.importlib.util, "find_spec", lambda name: object() if name == "stanli" else None)
     monkeypatch.setattr(stanli_mod.subprocess, "run", fake_run)
     sub, met = run_stanli_baseline(
         case_id="exact_bimodal_2d",
@@ -210,6 +211,78 @@ def test_stanli_cold_subprocess_threads_phase_timings(tmp_path: Path, monkeypatc
     assert met.sampling_seconds == pytest.approx(0.24)
     assert (met.warmup_evals, met.sampling_evals, met.total_evals) == (120, 180, 300)
     assert met.total_seconds >= 0.0
+
+
+def test_stanli_cold_subprocess_raises_unavailable_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stan_file = tmp_path / "m.stan"
+    stan_file.write_text("parameters { real x; } model { x ~ std_normal(); }", encoding="utf-8")
+    monkeypatch.setattr(stanli_mod.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(
+        stanli_mod.subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("should not spawn subprocess when stanli is absent"),
+    )
+    with pytest.raises(StanliUnavailableError, match="pip install stanli"):
+        run_stanli_baseline(
+            case_id="exact_bimodal_2d",
+            stan_file=stan_file,
+            timing_policy="cold",
+            cold_subprocess=True,
+        )
+
+
+def test_isolated_inproc_peer_does_not_double_count_setup_compile_in_total_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeProc:
+        pid = 99999
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("", "")
+
+    def fake_popen(cmd, *, cwd, env, stdout, stderr, text, start_new_session):
+        out_dir = Path(cmd[-1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "result.json").write_text(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "wall_seconds": 1.5,
+                    "setup_compile_seconds": 0.3,
+                    "evals": 1000,
+                }
+            ),
+            encoding="utf-8",
+        )
+        np.save(out_dir / "draws.npy", np.zeros((2, 10, 2)))
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    stan = tmp_path / "m.stan"
+    data = tmp_path / "d.json"
+    so = tmp_path / "m.so"
+    for p in (stan, data, so):
+        p.write_text("{}", encoding="utf-8")
+    cell = co.Cell("b0000-m0", 0, "exact_bimodal_2d", 0, "nutpie", 0)
+    cb = co.CellBudget(
+        n_draws=20, n_chains=2, threads=1, draws_per_chain=10,
+        max_evals=1000, max_seconds=30.0, warmup=10, seed=1, cpus=(0,),
+    )
+    out = co._run_isolated_inproc_peer("nutpie", cell, cb, stan, data, so, compile_s=10.0)
+    assert out["status"] == "ok"
+    assert out["compile_seconds"] == pytest.approx(10.3)
+    assert out["total_seconds"] == pytest.approx(11.5)
+    assert "setup_compile_seconds" not in out
+
+
+def test_native_3regime_showcase_total_s_includes_compile_s() -> None:
+    from scripts import run_native_3regime_eval as r3
+
+    assert r3._showcase_total_s({"compile_s": 0.04, "wall_time_s": 0.02}) == pytest.approx(0.06)
+    assert r3._showcase_total_s({"compile_s": 0.04, "wall_time_s": 0.02, "total_s": 0.075}) == pytest.approx(0.075)
 
 
 # ---------------------------------------------------------------------------

@@ -1614,6 +1614,11 @@ test("split walltime (compile, warmup, sampling, total) renders in Diagnostics a
   for (const text of ["Compile", "Warmup", "Sampling", "Total", "1.80 s", "3.00 s"]) {
     assert.ok(gpuHtml.includes(text), text);
   }
+  // A null timing on one GPU peer must not coerce to 0 and block `best` on a finite peer.
+  const gpuNullPeerRows = structuredClone(gpuRows);
+  gpuNullPeerRows[0].methods.blackjax_nuts_t4.compile_s = null;
+  const gpuNullHtml = viewer(v072, gpuNullPeerRows)("gpu");
+  assert.match(gpuNullHtml, /class="best">1\.80 s<\/td>/);
 
   // Archived v0.5.2 without warmup/sampling/total renders cleanly with dashes where unrecorded.
   const archivedHtml = viewer(v052)("synthetic");

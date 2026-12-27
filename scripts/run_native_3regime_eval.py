@@ -198,6 +198,14 @@ def _score_frontier_run(
     return row
 
 
+def _showcase_total_s(b: dict[str, Any]) -> float:
+    """End-to-end walltime for a `num_bench` showcase record (`wall_time_s` excludes `compile_s`)."""
+    explicit = _round_opt(b.get("total_s"))
+    if explicit is not None:
+        return explicit
+    return round(float(b["compile_s"]) + float(b["wall_time_s"]), 4)
+
+
 def _run_structural_showcase(
     num_bench: Path,
     seed: int,
@@ -248,7 +256,7 @@ def _run_structural_showcase(
                 "compile_s": round(b["compile_s"], 4),
                 "warmup_s": _round_opt(b.get("warmup_s", b.get("warmup_seconds"))),
                 "sample_s": _round_opt(b.get("sample_s", b.get("sampling_seconds"))),
-                "total_s": round(b["wall_time_s"], 4),
+                "total_s": _showcase_total_s(b),
                 "reconstruct_s": round(b["reconstruct_s"], 4),
                 "n_evals": b["n_evals"],
                 "n_divergences": b["n_divergences"],
@@ -283,7 +291,7 @@ def _run_structural_showcase(
                 "compile_s": round(b["compile_s"], 4),
                 "warmup_s": _round_opt(b.get("warmup_s", b.get("warmup_seconds"))),
                 "sample_s": _round_opt(b.get("sample_s", b.get("sampling_seconds"))),
-                "total_s": round(b["wall_time_s"], 4),
+                "total_s": _showcase_total_s(b),
                 "reconstruct_s": round(b["reconstruct_s"], 4),
                 "n_evals": b["n_evals"],
                 "n_divergences": b["n_divergences"],

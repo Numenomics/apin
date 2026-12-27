@@ -1171,7 +1171,8 @@ def _run_isolated_inproc_peer(
             out["compile_seconds"] = float(compile_s) + setup_compile_s
         wall_s = float(out.get("wall_seconds") or 0.0)
         if out.get("total_seconds") is None and out.get("status") != "unavailable":
-            out["total_seconds"] = float(out["compile_seconds"]) + wall_s
+            # `wall_s` from `_metered_run` already includes `setup_compile_s`; avoid double-counting it.
+            out["total_seconds"] = float(out["compile_seconds"]) - setup_compile_s + wall_s
         if use_timeout and wall_s > timeout_s:
             out["status"] = "timeout"
             out["draws"] = None

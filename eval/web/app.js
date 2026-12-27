@@ -534,7 +534,7 @@ function gpuTables(v) {
     ${v.rows.map((r) => { const ids = ordered({ ...v, rows: [r] }); return `<tbody>${ids.map((id, i) => {
       const m = r.methods[id];
       return `<tr>${i ? "" : `<th scope="rowgroup" rowspan="${ids.length}">${esc(label(r))}</th>`}<th scope="row">${fullName(v, id)}</th>${fields.map(([k, , show]) => {
-        const x = m[k], best = lower.includes(k) && ids.every((o) => !(r.methods[o][k] < x)) && x != null;
+        const x = m[k], best = lower.includes(k) && ids.every((o) => r.methods[o][k] == null || !(r.methods[o][k] < x)) && x != null;
         return `<td class="${k === "max_rhat" && x > 1.05 ? "alert" : best && k !== "max_rhat" ? "best" : ""}">${x == null ? "–" : typeof show === "function" ? show(x, m) : fmt(x, show ?? k)}</td>`;
       }).join("")}</tr>`; }).join("")}</tbody>`; }).join("")}</table>`);
   const percent = (x) => Math.round(100 * x) + "%";
