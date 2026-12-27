@@ -261,7 +261,7 @@ def make_plan(
         raise ValueError("n_seeds and n_shards must be >= 1")
     case_ids, split = resolve_split_cases(case_ids, split)
     bud = {**DEFAULT_BUDGET, **dict(budget or {})}
-    is_pdb_split = split in PDB_SPLITS or split in ("v08_posteriordb", "v08_posteriordb_holdout")
+    is_pdb_split = bool(case_ids) and all(c in ALL_PDB_CASE_IDS for c in case_ids)
     if is_pdb_split and backend == "mirror":
         backend = "broker"
     if block_split_ref or is_pdb_split:
@@ -1492,7 +1492,12 @@ def _efficiency(row: Mapping[str, Any], *, n_draws: int) -> dict[str, float]:
 
 
 def score_cell(
-    raw: Mapping[str, Any], receipt: Any, referee: Any, *, allow_over_cap: bool = False
+    raw: Mapping[str, Any],
+    receipt: Any,
+    referee: Any,
+    *,
+    allow_over_cap: bool = False,
+    method: str | None = None,
 ) -> dict[str, Any]:
     """Compact scored row: z draws mapped to the target space, then Referee v2."""
     draws = raw.get("draws")
@@ -1594,12 +1599,17 @@ def score_cell(
         from .referee_v2 import judge_run, run_diagnostics
 
         inc_w = bool(raw.get("incremental_weights", False))
+        m_name = str(method or raw.get("method") or "")
+        req_div = (
+            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
+            or _is_numenomics_method(m_name)
+        )
         if bnn_scored is not None:
             func_diag = run_diagnostics(
-                bnn_scored, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w
+                bnn_scored, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w, require_divergences=req_div
             )
             weight_diag = run_diagnostics(
-                u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w
+                u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w, require_divergences=req_div
             )
             row["functional_max_rhat"] = func_diag.get("max_rhat")
             row["functional_diag_clean"] = func_diag.get("diag_clean")
@@ -1608,7 +1618,7 @@ def score_cell(
             row.update(func_diag)
         else:
             row.update(
-                run_diagnostics(u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w)
+                run_diagnostics(u, raw.get("log_weights"), row.get("divergences"), incremental_weights=inc_w, require_divergences=req_div)
             )
         v = judge_run(v, row)
         row.update(_efficiency(row, n_draws=int(np.prod(np.shape(u)[:-1]))))
@@ -1665,7 +1675,7 @@ def run_worker(
         rec = receipts[key]
         raw = method_runner(c, shard_doc, rec.out_dir, pair)
         allow_over = bool((shard_doc.get("budget") or {}).get("package_defaults", False))
-        row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over)
+        row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over, method=c.method)
         row.pop("_verdict", None)
         rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
     with pinned_to([pair[0]]):

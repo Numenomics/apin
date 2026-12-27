@@ -56,6 +56,8 @@ Cascade evaluations always preserve explicit regime and access-contract tags so 
 | **Regime 2: Ported `.stan` (White-Box)** | `whitebox_ported` | Unmodified `.stan` source imported via zero-`stanc` `--stan-import` with certified optimization passes enabled. Clean parser/importer refusals report `status="unsupported"`. |
 | **Regime 3: Native `.num` (White-Box)** | `whitebox_native` | Native `.num` model authored directly in Numenomics syntax, backed by a `< 1e-10` FP64 BridgeStan differential parity receipt in `models/num/parity_receipts.json`. |
 
+*Execution-path scope:* Explicit 3-regime provenance (`blackbox_native`, `whitebox_ported`, `whitebox_native`) is dispatched through `apin_eval/baselines/numenomics_adapter.py::run_numenomics_native` (and `scripts/run_native_3regime_eval.py`). The BridgeStan-metered Stan orchestrator path (`apin_eval/eval_orchestrator.py` → `run_numenomics_metered_stan`) dispatches the metered Stan `blackbox` / `whitebox` cells only.
+
 ## 5. v0.8 Adapter Audit Findings & Fixes
 
 All six active peer adapters and the orchestrator were audited against this protocol during the v0.8 refresh:

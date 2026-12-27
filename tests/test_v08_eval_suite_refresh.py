@@ -24,16 +24,24 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from apin_eval import eval_orchestrator as co, panels
-from apin_eval.baselines import _jax_lane, _meter, blackjax_nuts_adapter, cmdstan, numpyro_adapter, stanli, walnutpie_adapter
-from apin_eval.posteriordb_targets import ALL_PDB_CASE_IDS, PDB_V08_PROMOTED_CASE_IDS, get_posteriordb_target
-from apin_eval.referee_v2 import RefereeSecret
+from apin_eval.baselines import _jax_lane, _meter, blackjax_nuts_adapter, cmdstan, numpyro_adapter, nutpie_adapter, stanli, walnutpie_adapter
+from apin_eval.posteriordb_targets import (
+    ALL_PDB_CASE_IDS,
+    BYM2_CANONICAL_SCORING_NAMES,
+    PDB_V08_PROMOTED_CASE_IDS,
+    get_posteriordb_target,
+    load_pool,
+)
+from apin_eval.referee_v2 import RefereeSecret, run_diagnostics
 from apin_eval.split_registry import load_split_registry
 from apin_eval.v08_suite import (
     V08_ALL_ACTIVE_CASE_IDS,
     V08_BNN_CASE_IDS,
+    V08_HEADLINE_BOARDS,
     V08_HEADLINE_SPLITS,
     V08_PROMOTED_PDB_CASE_IDS,
     V08_RETIRED_CASE_IDS,
+    V08_SEALED_HOLDOUT_CASE_IDS,
     is_retired_in_v08,
 )
 from harness import models, reference
@@ -333,12 +341,30 @@ def test_promoted_models_are_grade_b_with_scorable_pools_and_numpy_jax_mirror(ci
     assert float(np.max(mean_drifts)) < 0.15, f"{cid} max mean drift {np.max(mean_drifts):.4f}"
     assert float(np.median(sd_drifts)) < 0.05, f"{cid} median sd drift {np.median(sd_drifts):.4f}"
 
-    # Actually execute BOTH RefereeV2 construction AND panels._reference_panel_case end-to-end!
+    # Actually execute BOTH RefereeV2 construction AND panels._reference_panel_case end-to-end,
+    # and assert out-of-sample radial calibration on disjoint evaluation chains!
     secret = RefereeSecret(b"v08-promoted-scoring-test-secret!")
     referee = target.referee(n_draws=256, secret=secret, n_null=20)
     assert referee.transform.dim == len(target.param_names)
+    roles = target._disjoint_role_chains()
+    assert roles is not None
+    _, _, eval_ch = roles
+    ev = np.vstack(eval_ch)
+    z_ev = referee.transform.transform(ev)
+    r_ev = np.linalg.norm(z_ev, axis=1)
+    assert 0.30 <= float(np.mean(r_ev <= referee._radial_thr[1])) <= 0.70, f"{cid} biased asinh radial q50"
+    assert 0.85 <= float(np.mean(r_ev <= referee._radial_thr[2])) <= 1.00, f"{cid} biased asinh radial q95"
+    y_ev = (ev - referee.transform.asinh.medians[None, :]) / referee._lin_scale[None, :]
+    lr_ev = np.linalg.norm(y_ev @ referee._lin_whitener, axis=1)
+    assert 0.30 <= float(np.mean(lr_ev <= referee._lin_radial_thr[1])) <= 0.70, f"{cid} biased linear radial q50"
+    assert 0.85 <= float(np.mean(lr_ev <= referee._lin_radial_thr[2])) <= 1.00, f"{cid} biased linear radial q95"
+
     pcase = panels._reference_panel_case(cid, seed=0)
     assert pcase.case_id == cid and len(pcase.case_spec.coord_refs) == len(target.param_names)
+    if cid in V08_SEALED_HOLDOUT_CASE_IDS:
+        assert pcase.difficulty == "sealed"
+    else:
+        assert pcase.difficulty == "posteriordb"
 
     # Check JAX mirror on NumPy backend without triggering any network fetch in offline CI.
     m = models.load()[model_name]
@@ -388,3 +414,136 @@ def test_v08_num_twins_and_parity_receipts_pass() -> None:
             assert rec["native_grad_max_rel_err"] < 1e-6
         num_file = ROOT / "models" / "num" / f"{rec['model']}.num"
         assert num_file.is_file(), f"missing .num file {num_file}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Audit Hardening Regressions (Boards, Subspace Contract, NaN Gate, Diagnostics)
+# ---------------------------------------------------------------------------
+
+
+def test_v08_headline_boards_build_through_public_board_api_and_cli() -> None:
+    from harness.cli import _v08_suites
+
+    assert _v08_suites() == panels.V08_FRONTIER_SUITES
+    for board in V08_HEADLINE_BOARDS:
+        panel = panels.build_frontier_board_panel(board.suite, seed=3200)
+        assert [c.case_id for c in panel] == list(board.case_ids)
+    sealed_panel = panels.build_frontier_board_panel("v08_frontier", seed=3200, include_holdout=True)
+    sealed_ids = {c.case_id for c in sealed_panel if c.difficulty == "sealed"}
+    assert "pdb_radon_variable_intercept_slope_noncentered" in sealed_ids
+    assert set(V08_SEALED_HOLDOUT_CASE_IDS).issubset(sealed_ids)
+
+    # Default make_plan routes every PDB-backed v0.8 split through broker + block_split_ref.
+    for split in ("v08_posteriordb", "v08_posteriordb_holdout"):
+        plan = co.make_plan((), ["nutpie"], split=split, n_seeds=1, n_draws=100, n_null=20)
+        assert plan["backend"] == "broker"
+        assert plan["budget"]["block_split_ref"] is True
+
+
+def test_load_pool_enforces_canonical_bym2_names_and_raw_dtype(tmp_path: Path) -> None:
+    ref = reference.load("bym2_offset_only")
+    assert ref is not None
+    # 1. Wrong 16-name subset (missing global hyperparameters) must be rejected.
+    bad_names = [f"theta.{k}" for k in range(1, 17)]
+    p_bad_names = tmp_path / "pdb_bym2_offset_only.npz"
+    np.savez_compressed(p_bad_names, chains=np.zeros((6, 100, len(bad_names)), dtype=np.float32), param_names=bad_names)
+    with pytest.raises(ValueError, match="invalid reference"):
+        load_pool(p_bad_names, ref.names)
+
+    # 2. float16 archive must be rejected even with exact canonical names.
+    p_f16 = tmp_path / "pdb_bym2_offset_only.npz"
+    np.savez_compressed(
+        p_f16,
+        chains=np.zeros((6, 100, len(BYM2_CANONICAL_SCORING_NAMES)), dtype=np.float16),
+        param_names=list(BYM2_CANONICAL_SCORING_NAMES),
+    )
+    with pytest.raises(ValueError, match="invalid reference"):
+        load_pool(p_f16, ref.names)
+
+
+def test_jax_parity_gate_rejects_nan_gradients() -> None:
+    pts = np.array([[0.0, 0.0], [1.0, -1.0]], dtype=np.float64)
+    ref_fn = lambda x: (float(-0.5 * np.sum(x * x)), -x)
+    cand_fn = lambda x: (float(-0.5 * np.sum(x * x)), -x if x[0] == 0.0 else np.array([np.nan, -x[1]]))
+    rep = _jax_lane.check_parity(ref_fn, cand_fn, pts)
+    assert rep.passed is False
+    assert not np.isfinite(rep.max_grad_err)
+
+
+def test_missing_divergences_never_fabricate_zero_or_clean_hmc() -> None:
+    class FakeDataArray:
+        def __init__(self, values: np.ndarray) -> None:
+            self.values = values
+
+    class FakePosterior:
+        data_vars = ("x",)
+
+        def __contains__(self, key: str) -> bool:
+            return key == "x"
+
+        def __iter__(self):
+            return iter(self.data_vars)
+
+        def __getitem__(self, key: str) -> FakeDataArray:
+            assert key == "x"
+            return FakeDataArray(np.zeros((2, 10, 1), dtype=np.float64))
+
+    trace_no_stats = SimpleNamespace(posterior=FakePosterior(), sample_stats=None)
+    _, _, div = _meter._peer_draws(trace_no_stats)
+    assert div is None
+
+    rng = np.random.default_rng(123)
+    good_chains = rng.standard_normal((4, 200, 2))
+    diag_missing = run_diagnostics(good_chains, divergences=None, require_divergences=True)
+    assert diag_missing["converged"] is True
+    assert diag_missing["diag_clean"] is None
+    diag_zero = run_diagnostics(good_chains, divergences=0, require_divergences=True)
+    assert diag_zero["diag_clean"] is True
+    diag_bad_rhat = run_diagnostics(np.zeros((4, 200, 2)), divergences=None, require_divergences=True)
+    assert diag_bad_rhat["converged"] is False
+    assert diag_bad_rhat["diag_clean"] is False
+
+    # Nutpie standalone blackbox without sample_stats must also report divergences=None.
+    mock_nutpie = SimpleNamespace(
+        __version__="0.14.0",
+        compiled_pyfunc=SimpleNamespace(from_pyfunc=lambda **kw: "compiled"),
+        sample=lambda compiled, **kw: trace_no_stats,
+    )
+    sub, metrics = nutpie_adapter.run_nutpie_blackbox(
+        case_id="test_np",
+        dim=1,
+        logp_grad=lambda x: (0.0, np.zeros_like(x)),
+        chains=2,
+        tune=10,
+        draws=10,
+        nutpie_module=mock_nutpie,
+    )
+    assert sub.status == "ok"
+    assert metrics.divergences is None
+
+
+def test_parity_script_rejects_unknown_only_selectors() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("verify_num_bridgestan_parity", ROOT / "scripts" / "verify_num_bridgestan_parity.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sample_specs = [{"case_id": "pdb_diamonds", "model": "diamonds"}]
+    assert mod._select_specs(sample_specs, ["pdb_diamonds"]) == sample_specs
+    assert mod._select_specs(sample_specs, ["diamonds"]) == sample_specs
+    with pytest.raises(ValueError, match="unknown --only"):
+        mod._select_specs(sample_specs, ["does_not_exist"])
+    with pytest.raises(ValueError, match="unknown --only"):
+        mod._select_specs(sample_specs, ["pdb_diamonds", "typo_model"])
+
+
+@pytest.mark.parametrize("model_name", ("radon_variable_intercept_slope_noncentered", "bym2_offset_only"))
+def test_local_grade_b_references_certify_thin1_divergences(model_name: str) -> None:
+    doc = json.loads((ROOT / "models" / "reference" / f"{model_name}.json").read_text(encoding="utf-8"))
+    meta = doc["meta"]
+    assert meta["settings"]["cmdstan_thin"] == 1
+    assert meta["checks"]["divergences"] == 0
+    assert meta["checks"]["transitions_checked"] >= 50_000
+    assert meta["checks"]["rhat_max"] <= 1.01
+    assert meta["checks"]["ess_bulk_min"] >= 1000.0

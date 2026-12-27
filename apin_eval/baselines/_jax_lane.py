@@ -94,7 +94,11 @@ def check_parity(reference: LpGrad, candidate: LpGrad, points: np.ndarray, *, lp
         lp_c, g_c = candidate(x)
         g_r = np.asarray(g_r, dtype=np.float64)
         g_c = np.asarray(g_c, dtype=np.float64)
-        if not (math.isfinite(lp_r) and math.isfinite(lp_c)) or g_r.shape != g_c.shape:
+        if (
+            not (math.isfinite(lp_r) and math.isfinite(lp_c))
+            or g_r.shape != g_c.shape
+            or not (np.all(np.isfinite(g_r)) and np.all(np.isfinite(g_c)))
+        ):
             return ParityReport(len(points), math.inf, math.inf, lp_tol, grad_tol)
         lp_err = max(lp_err, abs(lp_c - lp_r) / max(1.0, abs(lp_r)))
         g_err = max(g_err, float(np.max(np.abs(g_c - g_r))) / max(1.0, float(np.max(np.abs(g_r)))))
@@ -333,7 +337,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
         return jnp.asarray(np.asarray(data[key], dtype=dtype))
 
     def sp(t: Any) -> Any:
-        return jnp.maximum(t, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(t)))
+        return jnp.logaddexp(0.0, t)
 
     def normal_lpdf(x: Any, mu: Any, sigma: Any) -> Any:
         return -0.5 * ((x - mu) / sigma) ** 2 - jnp.log(sigma) - half_log_2pi
@@ -786,8 +790,8 @@ def _split_lp_u(case_id: str, data: dict[str, Any], jnp: Any, lse: Callable[[Any
     def arr(key: str) -> Any:
         return jnp.asarray(np.asarray(data[key], dtype=np.float64))
 
-    def sp(t: Any) -> Any:  # stable softplus == Stan log1p_exp
-        return jnp.maximum(t, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(t)))
+    def sp(t: Any) -> Any:  # stable softplus == Stan log1p_exp (exact derivative 0.5 at t=0)
+        return jnp.logaddexp(0.0, t)
 
     if case_id == "holdout_skew_anisotropic_64d":
         if str(getattr(jnp, "__name__", "")).startswith("jax"):
@@ -880,7 +884,7 @@ def _friends_lp_u(case_id: str, data: dict[str, Any], jnp: Any, lse: Callable[[A
         return jnp.asarray(np.asarray(data[key], dtype=dtype))
 
     def sp(t: Any) -> Any:
-        return jnp.maximum(t, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(t)))
+        return jnp.logaddexp(0.0, t)
 
     def log1m_exp(x: Any) -> Any:
         near = x > neg_log_2

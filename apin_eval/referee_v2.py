@@ -605,11 +605,20 @@ def importance_diagnostics(log_weights):
                 converged=converged, diag_clean=converged)
 
 
-def run_diagnostics(chains, log_weights=None, divergences=None, *, incremental_weights=False):
+def run_diagnostics(
+    chains,
+    log_weights=None,
+    divergences=None,
+    *,
+    incremental_weights=False,
+    require_divergences: bool = False,
+):
     """Self-diagnostics for one completed run. None means the method exposes neither test.
 
     `converged` is R-hat <= 1.05, or Pareto k-hat <= 0.5 for weighted draws. `diag_clean` also
-    requires no divergences.
+    requires no divergences. For HMC/NUTS/WALNUTS peers (`require_divergences=True`), missing
+    divergence evidence (`divergences is None`) never produces `diag_clean=True`: it returns
+    `False` if convergence failed and `None` otherwise.
 
     PSIS k-hat (`importance_diagnostics`) is only valid for global one-shot importance
     weights w_i ∝ pi(x_i)/q(x_i) from an i.i.d. proposal q. Pass `incremental_weights=True`
@@ -632,10 +641,14 @@ def run_diagnostics(chains, log_weights=None, divergences=None, *, incremental_w
         else:
             rh = ess_b = ess_t = math.nan
         converged = bool(math.isfinite(rh) and rh <= 1.05)
+        if divergences is None:
+            diag_clean: bool | None = (False if not converged else None) if require_divergences else converged
+        else:
+            diag_clean = bool(converged and divergences == 0)
         return dict(max_rhat=round(float(rh), 6) if math.isfinite(rh) else None,
                     min_ess_bulk=round(float(ess_b), 2) if math.isfinite(ess_b) else None,
                     min_ess_tail=round(float(ess_t), 2) if math.isfinite(ess_t) else None,
-                    converged=converged, diag_clean=converged and divergences in (None, 0))
+                    converged=converged, diag_clean=diag_clean)
     return {"converged": None, "diag_clean": None}
 
 
@@ -780,6 +793,7 @@ class RefereeV2:
         shared_reference: bool = True,
         calib_asinh_stats: Mapping[str, np.ndarray] | None = None,
         shrink_cov: bool = False,
+        ref_thresh: np.ndarray | None = None,
     ) -> RefereeV2:
         """Freeze the transform on `ref_calib`, summarize `ref_eval`, and calibrate the null.
 
@@ -820,16 +834,32 @@ class RefereeV2:
         phase = rrng.uniform(0.0, 2.0 * math.pi, size=omega.shape[1])
         ref_rff = _wmean(np.sqrt(2.0 / omega.shape[1]) * np.cos(z_eval @ omega + phase[None, :]), None)
 
-        radial = np.sqrt(np.sum(z_calib * z_calib, axis=1))
+        if ref_thresh is not None:
+            thresh_x = np.asarray(ref_thresh, dtype=np.float64)
+            if thresh_x.ndim != 2 or thresh_x.shape[1] != d or thresh_x.shape[0] < 16:
+                raise ValueError(f"ref_thresh must be (M>=16, {d}), got {thresh_x.shape}")
+            z_thresh = transform.transform(thresh_x)
+        else:
+            thresh_x = calib
+            z_thresh = z_calib
+
+        radial = np.sqrt(np.sum(z_thresh * z_thresh, axis=1))
         radial_thr = np.quantile(radial, [0.05, 0.5, 0.95])
         # Robust linear whitening (median, MAD scale, normal-score correlation) for Mahalanobis-type
         # radii: exact for Gaussians and finite for infinite-variance targets.
         lin_scale = transform.asinh.scales.copy()
         y_calib = (calib - transform.asinh.medians[None, :]) / lin_scale[None, :]
-        r_ns = np.atleast_2d(_weighted_corr(_normal_scores(y_calib, None), None))
+        ns_calib = _normal_scores(y_calib, None)
+        if shrink_cov:
+            c_ns = _ledoit_wolf_cov(ns_calib)
+            sd_ns = np.sqrt(np.maximum(np.diag(c_ns), 1e-30))
+            r_ns = np.atleast_2d(c_ns / np.outer(sd_ns, sd_ns))
+        else:
+            r_ns = np.atleast_2d(_weighted_corr(ns_calib, None))
         ev_r, evec_r = np.linalg.eigh(0.5 * (r_ns + r_ns.T))
         lin_whitener = (evec_r / np.sqrt(np.maximum(ev_r, 1e-6))[None, :]) @ evec_r.T
-        lin_radial = np.linalg.norm(y_calib @ lin_whitener, axis=1)
+        y_thresh = (thresh_x - transform.asinh.medians[None, :]) / lin_scale[None, :]
+        lin_radial = np.linalg.norm(y_thresh @ lin_whitener, axis=1)
         lin_thr = np.quantile(lin_radial, [0.05, 0.5, 0.95])
 
         names = [f"radial_le_q{q:02d}" for q in (5, 50)] + ["radial_gt_q95"]

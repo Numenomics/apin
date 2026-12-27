@@ -296,8 +296,8 @@ def make_metered_compiled_model(peer: Any, meter_so: Path | str, real_so: Path |
     return template.with_data(**env)
 
 
-def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, ...], int]:
-    """`(C, N, D)` draws, flattened parameter names and divergences from a nutpie-family trace."""
+def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, ...], int | None]:
+    """`(C, N, D)` draws, flattened parameter names and divergences (`None` if unmeasured) from a nutpie-family trace."""
     del chains
     import numpy as np
 
@@ -314,7 +314,7 @@ def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, 
         k = flat.shape[2]
         names.extend([str(var)] if k == 1 else [f"{var}.{i + 1}" for i in range(k)])
     draws = np.concatenate(cols, axis=2)
-    div = 0
+    div: int | None = None
     stats = getattr(trace, "sample_stats", None)
     if stats is not None and "diverging" in stats:
         div = int(np.sum(np.asarray(stats["diverging"].values) > 0))

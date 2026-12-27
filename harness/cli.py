@@ -604,10 +604,22 @@ _FRONTIER_SUITES: frozenset[str] = frozenset({
     "frontier_pdb_low_dim_gauss_mix",
     "frontier_pdb_blr",
 })
+_V08_FRONTIER_SUITES = frozenset({
+    "v08_dev",
+    "v08_applied",
+    "v08_applied_v06",
+    "v08_bnn",
+    "v08_posteriordb",
+    "v08_frontier",
+})
 
 
 def _frontier_suites() -> frozenset[str]:
     return _FRONTIER_SUITES
+
+
+def _v08_suites() -> frozenset[str]:
+    return _V08_FRONTIER_SUITES
 
 
 def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -649,6 +661,7 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     yd.add_argument("--json", action="store_true", dest="json_output")
 
     boards = sorted(_frontier_suites())
+    bench_boards = sorted(_frontier_suites() | _v08_suites())
     pl = sub.add_parser("pull", help="fetch frontier SOTA or sample diverse stepping-stone + crossover parents")
     pl.add_argument("submission_id", nargs="?", help="submission ID to pull (omit to pull leader or --diverse sample)")
     pl.add_argument("--board", default="frontier", choices=boards, help="Frontier board when submission_id is omitted (default: frontier)")
@@ -668,7 +681,7 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     bn = sub.add_parser("bench", help="score a sampler file locally on a public or fresh-salt Frontier board (continuous open_score)")
     bn.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
-    bn.add_argument("--board", default="frontier", choices=boards, help="Frontier board (default: frontier, all 19 public targets)")
+    bn.add_argument("--board", default="frontier", choices=bench_boards, help="Frontier board (default: frontier, all 19 public targets; also accepts v08_* headline boards)")
     bn.add_argument("--reps", type=int, default=3, help="independent replicates per case (default: 3)")
     bn.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
     bn.add_argument("--salt", default="public", help="affine transform salt: 'public' (default), 'random', or explicit hex bytes")

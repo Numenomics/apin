@@ -97,7 +97,7 @@ def _load(path: Path) -> dict[str, Any]:
 
 def cmd_bench_vs(args: argparse.Namespace) -> int:
     from apin_eval import eval_orchestrator as co
-    from apin_eval.panels import FRONTIER_BOARD_SPECS
+    from apin_eval.panels import ALL_BOARD_SPECS
 
     sub = Path(args.file)
     if not sub.is_file() or sub.suffix != ".py":
@@ -108,7 +108,7 @@ def cmd_bench_vs(args: argparse.Namespace) -> int:
         print(f"unknown --vs methods {unknown}; expected {list(co.BASELINE_METHODS)}", file=sys.stderr)
         return 2
     plan = co.make_plan(
-        FRONTIER_BOARD_SPECS[args.board].case_ids,
+        ALL_BOARD_SPECS[args.board].case_ids,
         [f"submission:{sub.resolve()}", *args.vs],
         n_seeds=args.reps,
         n_draws=args.draws,

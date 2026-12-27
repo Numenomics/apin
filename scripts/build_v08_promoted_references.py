@@ -29,9 +29,25 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from apin_eval.diagnostics import rank_normalized_split_rhat
-from apin_eval.posteriordb_targets import POOL_DIR
+from apin_eval.diagnostics import compute_bulk_tail_ess, rank_normalized_split_rhat
+from apin_eval.posteriordb_targets import BYM2_CANONICAL_SCORING_NAMES, POOL_DIR
 from harness import models, reference
+
+_TUNED_CMDSTAN_PATH: Path | None = None
+
+
+def _ensure_tuned_cmdstan() -> Path:
+    """Resolve and configure the host-tuned CmdStan tree at most once per process."""
+    global _TUNED_CMDSTAN_PATH
+    import cmdstanpy
+
+    from apin_eval.stan_toolchain import tuned_tree
+
+    if _TUNED_CMDSTAN_PATH is None:
+        stock_cmdstan = Path(cmdstanpy.cmdstan_path())
+        _TUNED_CMDSTAN_PATH = tuned_tree(stock_cmdstan)
+        cmdstanpy.set_cmdstan_path(str(_TUNED_CMDSTAN_PATH))
+    return _TUNED_CMDSTAN_PATH
 
 
 def build_diamonds_pool() -> dict[str, Any]:
@@ -62,16 +78,9 @@ def build_diamonds_pool() -> dict[str, Any]:
     }
 
 
-def bym2_canonical_scoring_names(n_tracts: int = 1921, n_grid: int = 20) -> list[str]:
-    """Canonical 43D scoring subspace for 3845D `bym2_offset_only`:
-    all 3 global hyperparameters (`beta0`, `sigma`, `rho`) plus 20 evenly-spaced
-    heterogeneous (`theta.k`) and 20 evenly-spaced spatial (`phi.k`) tract effects.
-
-    Every entry is an exact Stan `parameters`-block name present in `models/reference/bym2_offset_only.json`,
-    enabling full unshrunk covariance whitening (`M=2500 >> D+2=45`) and `< 0.05 SD` drift within 1 MiB.
-    """
-    idx = np.linspace(1, int(n_tracts), int(n_grid), dtype=int).tolist()
-    return ["beta0", "sigma", "rho", *[f"theta.{k}" for k in idx], *[f"phi.{k}" for k in idx]]
+def bym2_canonical_scoring_names() -> list[str]:
+    """Return the shared canonical 43D scoring subspace for 3845D `bym2_offset_only`."""
+    return list(BYM2_CANONICAL_SCORING_NAMES)
 
 
 def rebuild_local_grade_b(
@@ -89,18 +98,19 @@ def rebuild_local_grade_b(
     pool_dtype: Any = np.float32,
     pool_param_names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Sample `model_name` with CmdStan, verify 0 disputes + 0 divs, write ref JSON + compact pool."""
+    """Sample `model_name` with CmdStan at `thin=1`, verify 0 divs across ALL post-warmup
+    transitions + rank-normalized bulk ESS + 0 split-half disputes, then thin in Python
+    for the reference summary JSON and compact chain pool.
+    """
     import cmdstanpy
 
-    from apin_eval.stan_toolchain import STANC_ARGS, tuned_tree
+    from apin_eval.stan_toolchain import STANC_ARGS
 
     allm = models.load()
     m = allm[model_name]
     data_path = m.data_file(fetch=True)
 
-    stock_cmdstan = Path(cmdstanpy.cmdstan_path())
-    tuned = tuned_tree(stock_cmdstan)
-    cmdstanpy.set_cmdstan_path(str(tuned))
+    _ensure_tuned_cmdstan()
 
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix=f"apin-ref-{model_name}-") as td:
@@ -112,15 +122,18 @@ def rebuild_local_grade_b(
         )
         compile_s = time.perf_counter() - t0
         t_s0 = time.perf_counter()
+        # Always sample at thin=1 in CmdStan so divergent__ is observed on 100% of
+        # post-warmup transitions; thinning is applied in Python afterwards.
         fit = cm.sample(
             data=str(data_path),
             chains=int(chains),
             parallel_chains=min(int(parallel_chains), int(chains)),
             iter_warmup=int(warmup),
             iter_sampling=int(samples),
-            thin=int(thin),
+            thin=1,
             adapt_delta=float(adapt_delta),
             seed=int(seed),
+            sig_figs=14,
             show_progress=False,
             show_console=False,
         )
@@ -135,11 +148,16 @@ def rebuild_local_grade_b(
         bsm = bs.StanModel(str(lib), str(data_path), warn=False, capture_stan_prints=True)
         param_names = list(bsm.param_names(include_tp=False, include_gq=False))
 
-        # fit.draws(inc_warmup=False) has shape (n_kept, n_chains, n_cols)
+        # fit.draws(inc_warmup=False) has shape (samples, n_chains, n_cols) at thin=1.
         col_names = list(fit.column_names)
         col_idx = {reference.stan_name(c): i for i, c in enumerate(col_names)}
-        raw_draws = fit.draws(inc_warmup=False)  # (N_kept, C, K_all)
-        divs = int(np.sum(raw_draws[:, :, col_idx["divergent__"]] > 0.5))
+        raw_all = fit.draws(inc_warmup=False)  # (N_all, C, K_all)
+        divs = int(np.sum(raw_all[:, :, col_idx["divergent__"]] > 0.5))
+        transitions_checked = int(raw_all.shape[0] * raw_all.shape[1])
+
+        # Thin in Python after checking 100% of post-warmup transitions for divergences.
+        step = max(1, int(thin))
+        raw_draws = raw_all[::step]
         draws_dict = {
             name: np.asarray(raw_draws[:, :, col_idx[name]], dtype=np.float64)
             for name in param_names
@@ -147,12 +165,15 @@ def rebuild_local_grade_b(
         # Compute exact BridgeStan lp__ matching harness/reference.py convention.
         lp = reference.log_density(m, draws_dict, build_dir=ROOT / "build")
 
-        # Diagnostics on (C, N_kept, D)
+        # Diagnostics on thinned (C, N_kept, D) excluding structurally constant coords (e.g. Cholesky zeros).
         arr_cnd = np.stack([draws_dict[n].T for n in param_names], axis=-1)  # (C, N_kept, D)
-        rhat_res = rank_normalized_split_rhat(arr_cnd)
+        coord_sd = np.std(arr_cnd.reshape(-1, arr_cnd.shape[-1]), axis=0)
+        varying_idx = np.where(coord_sd > 0.0)[0]
+        arr_varying = arr_cnd[:, :, varying_idx]
+        rhat_res = rank_normalized_split_rhat(arr_varying)
         rhat_max = float(rhat_res.max_rhat)
-        ess_vals = [reference._ess_split(draws_dict[n]) for n in param_names]
-        ess_min = float(np.nanmin(ess_vals))
+        ess_res = compute_bulk_tail_ess(arr_varying)
+        ess_min = float(ess_res.min_ess_bulk)
 
         meta = {
             "cmdstan": f"cmdstan {cmdstanpy.cmdstan_version()}",
@@ -161,14 +182,18 @@ def rebuild_local_grade_b(
                 "chains": int(chains),
                 "warmup": int(warmup),
                 "samples": int(samples),
-                "thin": int(thin),
+                "thin": int(step),
+                "cmdstan_thin": 1,
+                "post_thin": int(step),
                 "adapt_delta": float(adapt_delta),
                 "seed": int(seed),
             },
             "checks": {
                 "rhat_max": rhat_max,
                 "ess_bulk_min": ess_min,
+                "ess_tail_min": float(ess_res.min_ess_tail),
                 "divergences": divs,
+                "transitions_checked": transitions_checked,
             },
             "compile_s": round(compile_s, 2),
             "wall_s": round(wall_s, 2),

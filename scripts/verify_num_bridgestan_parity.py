@@ -323,13 +323,16 @@ def _verify_one_model(
 
         lp_num = lp_num_raw - c_trunc
         grad_num_in_bs_order = grad_num_raw[num_to_bs]
-        if theta_num_to_bs is not None and len(theta_num_raw) == len(theta_bs):
-            theta_num_in_bs_order = theta_num_raw[theta_num_to_bs]
-            th_err = _assert_finite_scalar(
-                float(np.max(np.abs(theta_num_in_bs_order - theta_bs))), f"{case_id}[{i}].th_err"
+        if theta_num_to_bs is None or len(theta_num_raw) != len(theta_bs):
+            raise ValueError(
+                f"{case_id}[{i}]: missing or mismatched constrained theta mapping "
+                f"(num_theta={len(theta_num_raw)}, bs_theta={len(theta_bs)}, "
+                f"mapped={theta_num_to_bs is not None})"
             )
-        else:
-            th_err = 0.0
+        theta_num_in_bs_order = theta_num_raw[theta_num_to_bs]
+        th_err = _assert_finite_scalar(
+            float(np.max(np.abs(theta_num_in_bs_order - theta_bs))), f"{case_id}[{i}].th_err"
+        )
 
         lp_abs = _assert_finite_scalar(abs(lp_num - lp_bs), f"{case_id}[{i}].lp_abs")
         lp_rel = _assert_finite_scalar(lp_abs / max(1.0, abs(lp_bs)), f"{case_id}[{i}].lp_rel")
@@ -520,31 +523,9 @@ def _verify_one_model(
             f"{case_id}.nat_6d_grad_fd",
         )
     else:
-        # Generic reduced-model check: verify native AD gradient matches central finite differences.
-        q0 = np.zeros(nat_reduced_dim, dtype=np.float64)
-        h_fd = 1e-6
-        fd_pts = [q0.tolist()]
-        for j in range(nat_reduced_dim):
-            qp = q0.copy(); qp[j] += h_fd
-            qm = q0.copy(); qm[j] -= h_fd
-            fd_pts.append(qp.tolist())
-            fd_pts.append(qm.tolist())
-        nat_rep = _probe_num_bench(
-            num_bench,
-            ["--num-model", str(num_path), "--regime", "native"],
-            num_data_path,
-            fd_pts,
-            rebase_1based=rebase_1based,
-        )
-        _, g_ad = _assert_finite_probe(nat_rep["probes"][0], f"{case_id}.nat_red_ad")
-        g_fd = np.zeros(nat_reduced_dim, dtype=np.float64)
-        for j in range(nat_reduced_dim):
-            lp_p, _ = _assert_finite_probe(nat_rep["probes"][1 + 2 * j], f"{case_id}.nat_red_fdp[{j}]")
-            lp_m, _ = _assert_finite_probe(nat_rep["probes"][2 + 2 * j], f"{case_id}.nat_red_fdm[{j}]")
-            g_fd[j] = (lp_p - lp_m) / (2.0 * h_fd)
-        native_grad_max_rel_err = _assert_finite_scalar(
-            float(np.max(np.abs(g_ad - g_fd)) / max(1.0, float(np.max(np.abs(g_fd))))),
-            f"{case_id}.nat_red_grad_fd",
+        raise ValueError(
+            f"{case_id}: native regime reduced dimension {bs_dim} -> {nat_reduced_dim} "
+            "without an independent marginal-density oracle; add an explicit analytical check"
         )
 
     # Check Regime 2 (`--stan-import`) if supported (BOTH logp AND gradient!).
@@ -657,7 +638,8 @@ def _verify_one_model(
                 )
                 ported_status = "ok" if ported_ok else "mismatch"
             else:
-                ported_status = "ok_reduced"
+                ported_status = "mismatch"
+                ported_error = f"unverified reduced ported dim {ported_reduced_dim} != {bs_dim}"
         except Exception as exc:
             ported_status = "mismatch"
             ported_error = str(exc).splitlines()[0][:200]
@@ -674,8 +656,12 @@ def _verify_one_model(
         and math.isfinite(max_theta_err)
         and max_theta_err <= 1e-11
         and _ok_bound(native_fd_max_rel_err, 1e-6)
-        and _ok_bound(native_vs_bb_max_err, 1e-10)
-        and _ok_bound(native_grad_max_rel_err, nat_grad_limit)
+        and native_vs_bb_max_err is not None
+        and math.isfinite(native_vs_bb_max_err)
+        and native_vs_bb_max_err <= 1e-10
+        and native_grad_max_rel_err is not None
+        and math.isfinite(native_grad_max_rel_err)
+        and native_grad_max_rel_err <= nat_grad_limit
         and ported_status != "mismatch"
     )
 
@@ -890,8 +876,34 @@ def _build_v08_extra_specs(cache_root: Path) -> list[dict[str, Any]]:
     return specs
 
 
+def _select_specs(all_specs: list[dict[str, Any]], only: list[str] | None) -> list[dict[str, Any]]:
+    """Filter parity specs by case_id or model name, failing closed on unknown or empty selections."""
+    if not only:
+        return all_specs
+    known_case_ids = {s["case_id"] for s in all_specs}
+    known_models = {s["model"] for s in all_specs}
+    known = known_case_ids | known_models
+    unknown = [sel for sel in only if sel not in known]
+    if unknown:
+        raise ValueError(
+            f"unknown --only selector(s): {unknown}; valid case_ids/models include {sorted(known_case_ids)[:8]}..."
+        )
+    wanted = set(only)
+    selected = [s for s in all_specs if s["case_id"] in wanted or s["model"] in wanted]
+    if not selected:
+        raise ValueError(f"--only {only!r} selected 0 models")
+    return selected
+
+
 def main() -> int:
-    num_bench = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_NUM_BENCH
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Verify native .num models against BridgeStan FP64.")
+    ap.add_argument("num_bench", nargs="?", default=str(DEFAULT_NUM_BENCH), help="path to num_bench binary")
+    ap.add_argument("--only", nargs="+", default=None, help="restrict verification to specific case_id or model names")
+    args = ap.parse_args()
+
+    num_bench = Path(args.num_bench)
     if not num_bench.is_file():
         print(f"ERROR: num_bench not found at {num_bench}", file=sys.stderr)
         return 2
@@ -902,8 +914,13 @@ def main() -> int:
     cache_root = APIN_ROOT / ".cache" / "parity_stan"
     cache_root.mkdir(parents=True, exist_ok=True)
     all_specs = PDB_SPECS + FRONTIER_SPECS + _build_v08_extra_specs(cache_root)
-    print(f"Verifying {len(all_specs)} native .num models against BridgeStan ({bridgestan.__version__})...", flush=True)
-    for spec in all_specs:
+    try:
+        selected_specs = _select_specs(all_specs, args.only)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(f"Verifying {len(selected_specs)} native .num models against BridgeStan ({bridgestan.__version__})...", flush=True)
+    for spec in selected_specs:
         r = _verify_one_model(spec, num_bench, bridgestan)
         receipts.append(r)
         status = "PASS" if r["passed"] else "FAIL"
@@ -916,6 +933,11 @@ def main() -> int:
             f"th={r['max_theta_err']:.2e} {port}",
             flush=True,
         )
+
+    if args.only:
+        n_passed = sum(1 for r in receipts if r["passed"])
+        print(f"\nFiltered summary: {n_passed}/{len(receipts)} PASSED (receipt file not overwritten)")
+        return 0 if n_passed == len(receipts) else 1
 
     # Audit zero-stanc stan-import coverage across ALL .stan files in apin/models/
     all_stan_files = sorted(
