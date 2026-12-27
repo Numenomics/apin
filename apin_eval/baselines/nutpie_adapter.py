@@ -57,7 +57,7 @@ class NutpieRunMetrics:
     total_seconds: float
     n_chains: int
     n_draws: int
-    divergences: int
+    divergences: int | None
     protocol: BaselineProtocolMetadata
     warmup_seconds: float | None = None
     sampling_seconds: float | None = None
@@ -218,7 +218,7 @@ def run_nutpie_blackbox(
         total_s = time.perf_counter() - t_total_0
         wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
 
-        divergences = 0
+        divergences: int | None = None
         stats = getattr(trace, "sample_stats", None)
         if stats is not None and "diverging" in stats:
             divergences = int(np.sum(np.asarray(stats["diverging"].values) > 0))
@@ -264,7 +264,7 @@ def run_nutpie_blackbox(
                 total_seconds=float(total_s),
                 n_chains=int(chains or 0),
                 n_draws=0,
-                divergences=0,
+                divergences=None,
                 protocol=protocol,
             ),
         )
@@ -335,7 +335,7 @@ def run_nutpie_whitebox_stan(
         total_s = time.perf_counter() - t_total_0
         wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
 
-        divergences = 0
+        divergences: int | None = None
         stats = getattr(trace, "sample_stats", None)
         if stats is not None and "diverging" in stats:
             divergences = int(np.sum(np.asarray(stats["diverging"].values) > 0))
@@ -381,7 +381,7 @@ def run_nutpie_whitebox_stan(
                 total_seconds=float(total_s),
                 n_chains=int(chains or 0),
                 n_draws=0,
-                divergences=0,
+                divergences=None,
                 protocol=protocol,
             ),
         )
@@ -397,7 +397,7 @@ class MeteredPeerRun:
     oracle_counts: dict[str, int]
     compile_seconds: float
     sample_seconds: float
-    divergences: int
+    divergences: int | None
     protocol: BaselineProtocolMetadata
     warmup_seconds: float | None = None
     sampling_seconds: float | None = None

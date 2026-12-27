@@ -38,7 +38,7 @@ from .metrics import (
     weighted_spearman_corr,
 )
 from .mmd import calibrate_mmd
-from .posteriordb_targets import PDB_CASE_IDS, PDB_SPLITS, get_posteriordb_target
+from .posteriordb_targets import ALL_PDB_CASE_IDS, PDB_CASE_IDS, PDB_SPLITS, get_posteriordb_target
 from .scorer import CaseSpec
 from .slice0 import (
     ExactBimodalTarget,
@@ -1317,10 +1317,21 @@ FRONTIER_SEALED_HOLDOUT_CASE_IDS = tuple(_SEALED_TARGETS) + PDB_SPLITS["posterio
 
 
 def _reference_seed(case_id: str, panel_seed: int) -> int:
-    """Reserve separate seed ranges for public and sealed references."""
+    """Reserve separate seed ranges for public, sealed, and v0.8 headline references."""
     if case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS:
         return panel_seed + 1000 + 10 * FRONTIER_SEALED_HOLDOUT_CASE_IDS.index(case_id)
-    return panel_seed + 10 * FRONTIER_CASE_IDS.index(case_id)
+    if case_id in FRONTIER_CASE_IDS:
+        return panel_seed + 10 * FRONTIER_CASE_IDS.index(case_id)
+    from .v08_suite import V08_ALL_ACTIVE_CASE_IDS, V08_SEALED_HOLDOUT_CASE_IDS
+
+    if case_id in V08_SEALED_HOLDOUT_CASE_IDS:
+        return panel_seed + 2000 + 10 * V08_SEALED_HOLDOUT_CASE_IDS.index(case_id)
+    if case_id in V08_ALL_ACTIVE_CASE_IDS:
+        return panel_seed + 3000 + 10 * V08_ALL_ACTIVE_CASE_IDS.index(case_id)
+    import hashlib
+
+    digest = int.from_bytes(hashlib.sha256(case_id.encode("utf-8")).digest()[:2], "big")
+    return panel_seed + 4000 + 10 * (digest % 1000)
 
 
 _EXACT_REF_BLOCKS_PER_HALF = 100
@@ -1394,7 +1405,7 @@ def _reference_panel_case(case_id: str, seed: int, block: int = 0) -> PanelCase:
     """Use independent halves for reference functionals, batch-means MCSE, and MMD calibration."""
     from .friends_targets import get_friends_target, is_friends_bnn, load_friends_reference_pool
 
-    pdb = case_id in PDB_CASE_IDS
+    pdb = case_id in ALL_PDB_CASE_IDS
     if pdb:
         target = get_posteriordb_target(case_id)
     else:
@@ -1404,7 +1415,7 @@ def _reference_panel_case(case_id: str, seed: int, block: int = 0) -> PanelCase:
     if pdb:
         chains_a, chains_b = target.halves(block)
         a, b = np.vstack(chains_a), np.vstack(chains_b)
-        block_size = 100
+        block_size = min(100, max(10, chains_a.shape[1] // 4))
     elif hasattr(target, "sample_exact"):
         a, b = _sample_exact_reference(target, rng)
         chains_a = a[None, :, :]
@@ -1519,7 +1530,10 @@ def _reference_panel_case(case_id: str, seed: int, block: int = 0) -> PanelCase:
         def constrain(draws, log_weights, counts):
             return target.constrain(draws), log_weights, None, counts
 
-        difficulty = "sealed" if case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS else "posteriordb"
+        from .v08_suite import V08_SEALED_HOLDOUT_CASE_IDS
+
+        is_sealed = case_id in FRONTIER_SEALED_HOLDOUT_CASE_IDS or case_id in V08_SEALED_HOLDOUT_CASE_IDS
+        difficulty = "sealed" if is_sealed else "posteriordb"
         return PanelCase("frontier", case_id, difficulty, target, spec, is_stan=True, postprocess=constrain)
 
     def predictive(
@@ -1595,6 +1609,15 @@ FRONTIER_BOARD_SPECS = {
 }
 OPEN_ENDED_FRONTIER_SUITES = frozenset(FRONTIER_BOARD_SPECS)
 
+from .v08_suite import V08_HEADLINE_BOARDS, V08_SEALED_HOLDOUT_CASE_IDS  # noqa: E402
+
+V08_BOARD_SPECS: dict[str, FrontierBoardSpec] = {
+    b.suite: FrontierBoardSpec(b.suite, b.label, b.case_ids, b.glyph, b.is_generalist)
+    for b in V08_HEADLINE_BOARDS
+}
+V08_FRONTIER_SUITES: frozenset[str] = frozenset(V08_BOARD_SPECS)
+ALL_BOARD_SPECS: dict[str, FrontierBoardSpec] = {**FRONTIER_BOARD_SPECS, **V08_BOARD_SPECS}
+
 
 def build_frontier_board_panel(
     suite: str,
@@ -1603,14 +1626,15 @@ def build_frontier_board_panel(
     salted: bool = False,
     include_holdout: bool | None = None,
 ) -> list[PanelCase]:
-    """Only sealed verification of the combined board adds the generalization cases."""
-    spec = FRONTIER_BOARD_SPECS.get(suite)
+    """Only sealed verification of a generalist board adds its holdout cases."""
+    spec = ALL_BOARD_SPECS.get(suite)
     if spec is None:
-        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
+        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(ALL_BOARD_SPECS)}")
     ids = spec.case_ids
     add_holdout = bool(salted) if include_holdout is None else bool(include_holdout)
     if add_holdout and spec.is_generalist:
-        ids += FRONTIER_SEALED_HOLDOUT_CASE_IDS
+        holdout = V08_SEALED_HOLDOUT_CASE_IDS if suite in V08_BOARD_SPECS else FRONTIER_SEALED_HOLDOUT_CASE_IDS
+        ids += holdout
     return _normalize_panel_weights([_build_frontier_case(case_id, seed) for case_id in ids])
 
 
@@ -1664,6 +1688,7 @@ def _normalize_panel_weights(cases: list[PanelCase]) -> list[PanelCase]:
 
 
 __all__ = [
+    "ALL_BOARD_SPECS",
     "CORE_STAN_MODELS",
     "FRONTIER_BOARD_SPECS",
     "FRONTIER_CASE_IDS",
@@ -1671,6 +1696,8 @@ __all__ = [
     "FRONTIER_SEALED_HOLDOUT_CASE_IDS",
     "FRONTIER_STAN_MODELS",
     "OPEN_ENDED_FRONTIER_SUITES",
+    "V08_BOARD_SPECS",
+    "V08_FRONTIER_SUITES",
     "BetaLogitMultimodal10DTarget",
     "CrossedHierarchy20DTarget",
     "ExactBimodalTarget",

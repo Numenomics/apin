@@ -1,0 +1,44 @@
+model friends_meas_error_missing[seq D, seq N = 180, seq G = 12](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    group_idx: int[N],
+    z_cov: real[N],
+    is_obs: int[N],
+    x_obs: real[N],
+    x_se: positive[N],
+    y: real[N]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+
+    mu_x = u[0]
+    log_sx = u[1]
+    mu_a = u[2]
+    log_ta = u[3]
+    bx = u[4]
+    bz = u[5]
+    log_sy = u[6]
+
+    sx = exp(log_sx)
+    ta = exp(log_ta)
+    sy = exp(log_sy)
+
+    potential(z) += normal_lpdf(mu_x, 0.0, 2.0) + normal_lpdf(sx, 0.0, 1.5) + log(2.0) + log_sx
+        + normal_lpdf(mu_a, 0.0, 2.0) + normal_lpdf(ta, 0.0, 1.0) + log(2.0) + log_ta
+        + normal_lpdf(bx, 0.0, 2.0) + normal_lpdf(bz, 0.0, 2.0)
+        + normal_lpdf(sy, 0.0, 1.0) + log(2.0) + log_sy
+        + log_abs_det_A
+
+    plate g in G {
+        potential(z) += normal_lpdf(u[7 + g], mu_a, ta)
+    }
+    plate i in N {
+        x_true_i = u[19 + i]
+        alpha_i = u[6 + group_idx[i]]
+        mu_y_i = alpha_i + bx * x_true_i + bz * z_cov[i]
+        potential(z) += normal_lpdf(x_true_i, mu_x, sx)
+            + select(is_obs[i] == 1, normal_lpdf(x_obs[i], x_true_i, x_se[i]), 0.0)
+            + normal_lpdf(y[i], mu_y_i, sy)
+    }
+}

@@ -1,0 +1,22 @@
+model radon_variable_intercept_slope_noncentered[N, J](
+    county_idx: index[J][N],
+    floor_measure: real[N],
+    log_radon: real[N]
+) {
+    sigma_y: positive ~ half_normal(1)
+    sigma_alpha: positive ~ half_normal(1)
+    sigma_beta: positive ~ half_normal(1)
+    plate j in J {
+        alpha_raw[j] ~ normal(0, 1)
+        beta_raw[j] ~ normal(0, 1)
+    }
+    mu_alpha ~ normal(0, 10)
+    mu_beta ~ normal(0, 10)
+    alpha_vec = mu_alpha + sigma_alpha * alpha_raw
+    beta_vec = mu_beta + sigma_beta * beta_raw
+    plate n in N {
+        observe log_radon[n] ~ normal(alpha_vec[county_idx[n]] + floor_measure[n] * beta_vec[county_idx[n]], sigma_y)
+    }
+    emit alpha = alpha_vec
+    emit beta = beta_vec
+}

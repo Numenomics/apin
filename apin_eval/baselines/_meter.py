@@ -296,8 +296,8 @@ def make_metered_compiled_model(peer: Any, meter_so: Path | str, real_so: Path |
     return template.with_data(**env)
 
 
-def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, ...], int]:
-    """`(C, N, D)` draws, flattened parameter names and divergences from a nutpie-family trace."""
+def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, ...], int | None]:
+    """`(C, N, D)` draws, flattened parameter names and divergences (`None` if unmeasured) from a nutpie-family trace."""
     del chains
     import numpy as np
 
@@ -314,7 +314,7 @@ def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, 
         k = flat.shape[2]
         names.extend([str(var)] if k == 1 else [f"{var}.{i + 1}" for i in range(k)])
     draws = np.concatenate(cols, axis=2)
-    div = 0
+    div: int | None = None
     stats = getattr(trace, "sample_stats", None)
     if stats is not None and "diverging" in stats:
         div = int(np.sum(np.asarray(stats["diverging"].values) > 0))
@@ -453,6 +453,11 @@ def _run_walnuts_metered(
     if draws is not None:
         wp_kw["min_sampling_iter"] = int(draws)
         wp_kw["max_sampling_iter"] = int(draws)
+    else:
+        # Experienced-practitioner fairness: keep WALNUTS's adaptive warmup default (50..1000)
+        # but prevent adaptive early-stopping from truncating post-warmup sampling at 50 draws.
+        wp_kw["min_sampling_iter"] = 1000
+        wp_kw["max_sampling_iter"] = 1000
     t1 = time.perf_counter()
     try:
         outs = walnutpie.walnuts_stan(model, **wp_kw)

@@ -126,6 +126,16 @@ PDB_DIMENSIONS = {
     "pdb_arma11": 4,
 }
 
+# Promoted v0.8 shipped Stan models (kept separate from the 8 legacy v0.7.2
+# posteriordb cases so archived release exports stay byte-identical).
+PDB_V08_PROMOTED_DIMENSIONS = {
+    "pdb_diamonds": 26,
+    "pdb_radon_variable_intercept_slope_noncentered": 175,
+    "pdb_bym2_offset_only": 3845,
+}
+
+ALL_PDB_DIMENSIONS = {**PDB_DIMENSIONS, **PDB_V08_PROMOTED_DIMENSIONS}
+
 
 def posteriordb_splits() -> dict[str, tuple[str, ...]]:
     manifest = load()

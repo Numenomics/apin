@@ -118,13 +118,13 @@ def check_model_manifest() -> list[str]:
         for ref_file in sorted(ref_dir.glob("*.json")):
             if ref_file.stem not in expected_ref_models:
                 problems.append(f"orphaned reference posterior not in manifest: models/reference/{ref_file.name}")
-    from apin_eval.posteriordb_targets import PDB_CASE_IDS, load_pool
+    from apin_eval.posteriordb_targets import ALL_PDB_CASE_IDS, PDB_CASE_IDS, load_pool
 
     expected = {"pdb_" + e["model"] for e in entries
                 if e["data_shipped"] and e["reference"]["source"] == "posteriordb"}
     if set(PDB_CASE_IDS) != expected or len(expected) != 8:
         problems.append("posteriordb cases differ from the eight shipped manifest entries")
-    for cid in PDB_CASE_IDS:
+    for cid in ALL_PDB_CASE_IDS:
         try:
             names = json.loads((ref_dir / f"{cid[4:]}.json").read_text())["names"]
             load_pool(ref_dir / "posteriordb" / f"{cid}.npz", names)

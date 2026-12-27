@@ -36,12 +36,15 @@ import numpy as np
 
 from .contracts import DEFAULT_RUNGS, BudgetSpec, RunSubmission
 from .panels import (
+    ALL_BOARD_SPECS,
     FRONTIER_BOARD_SPECS,
     FRONTIER_SEALED_HOLDOUT_CASE_IDS,
     OPEN_ENDED_FRONTIER_SUITES,
+    V08_BOARD_SPECS,
     PanelCase,
     build_frontier_board_panel,
 )
+from .v08_suite import V08_SEALED_HOLDOUT_CASE_IDS
 from .scorer import EvaluatedRun, ScorecardReport, score_benchmark
 
 FRONTIER_BUDGETS: tuple[BudgetSpec, ...] = (
@@ -509,8 +512,8 @@ def evaluate_frontier_submission(
         _derive_keyed_u32,
     )
 
-    if suite not in OPEN_ENDED_FRONTIER_SUITES:
-        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(OPEN_ENDED_FRONTIER_SUITES)}")
+    if suite not in ALL_BOARD_SPECS:
+        raise ValueError(f"unknown Frontier board {suite!r}; expected one of {sorted(ALL_BOARD_SPECS)}")
     if n_replicates < 1:
         raise ValueError("n_replicates must be >= 1")
     pre_bin: Path | None = None
@@ -596,15 +599,17 @@ def evaluate_frontier_submission(
         expected_replicates=n_replicates,
         fixed_standard_panel=True,
     )
-    public = [c for c in cases if c.case_id not in FRONTIER_SEALED_HOLDOUT_CASE_IDS]
+    sealed_ids = V08_SEALED_HOLDOUT_CASE_IDS if suite in V08_BOARD_SPECS else FRONTIER_SEALED_HOLDOUT_CASE_IDS
+    public = [c for c in cases if c.case_id not in sealed_ids]
     result = _summarize(report, public, n_replicates)
     result["n_cases"] = len(cases)
-    if use_holdout and suite == "frontier":
+    spec = ALL_BOARD_SPECS[suite]
+    if use_holdout and spec.is_generalist:
         # Aggregate unrounded scores. Never pass sealed rows to the result formatter.
         assert report.open_ended is not None
         for split_name, ids in (
-            ("public", FRONTIER_BOARD_SPECS[suite].case_ids),
-            ("holdout", FRONTIER_SEALED_HOLDOUT_CASE_IDS),
+            ("public", spec.case_ids),
+            ("holdout", sealed_ids),
         ):
             scores = [report.open_ended.case_summaries[(METHOD_ID, cid)].mean_open_score for cid in ids]
             passes = [report.case_pass_rates[(METHOD_ID, cid, b.name, "Standard")] for cid in ids for b in FRONTIER_BUDGETS]
@@ -616,7 +621,7 @@ def evaluate_frontier_submission(
     result.update(
         {
             "suite": suite,
-            "label": FRONTIER_BOARD_SPECS[suite].label,
+            "label": spec.label,
             "language": lang,
             "salted": bool(salted),
             "pinned_cpu": cpu,

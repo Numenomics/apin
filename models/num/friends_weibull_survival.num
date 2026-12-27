@@ -1,0 +1,46 @@
+model friends_weibull_survival[seq D, N, seq J = 24, seq P_cov = 4](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    clinic_idx: int[N],
+    trt: real[N],
+    X: real[N, P_cov],
+    log_t: real[N],
+    event: int[N]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+
+    w_kappa = u[0]
+    kappa = log1p_exp(w_kappa)
+    log_kappa = log(kappa)
+    alpha0 = u[1]
+    b_trt = u[2]
+    beta = scan_all p in P_cov init 0.0 with |_| { u[3 + p] }
+    log_tu = u[7]
+    log_tv = u[8]
+    tu = exp(log_tu)
+    tv = exp(log_tv)
+
+    potential(z) += normal_lpdf(log_kappa, 0.0, 0.4) - log1p_exp(-w_kappa) - log_kappa
+        + normal_lpdf(alpha0, 0.0, 2.0)
+        + normal_lpdf(b_trt, 0.0, 1.0)
+        + normal_lpdf(tu, 0.0, 1.0) + log(2.0) + log_tu
+        + normal_lpdf(tv, 0.0, 0.5) + log(2.0) + log_tv
+        + log_abs_det_A
+
+    plate p in P_cov {
+        potential(z) += normal_lpdf(beta[p], 0.0, 1.0)
+    }
+    plate c in J {
+        potential(z) += normal_lpdf(u[9 + c], 0.0, tu)
+            + normal_lpdf(u[33 + c], 0.0, tv)
+    }
+
+    xb = X @ beta
+    plate i in N {
+        mu_i = alpha0 + u[8 + clinic_idx[i]] + (b_trt + u[32 + clinic_idx[i]]) * trt[i] + xb[i]
+        zv_i = kappa * (log_t[i] - mu_i)
+        potential(z) += -exp(zv_i) + select(event[i] == 1, log_kappa + zv_i - log_t[i], 0.0)
+    }
+}

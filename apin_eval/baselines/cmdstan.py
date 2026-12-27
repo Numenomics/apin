@@ -289,6 +289,8 @@ def run_cmdstan_baseline(
     timing_policy: TimingPolicy = "cold",
     cpu_cores_pinned: int = 1,
     metric: str = "diag_e",
+    adapt_delta: float | None = None,
+    max_treedepth: int | None = None,
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
     timeout_seconds: float = 300.0,
@@ -312,7 +314,12 @@ def run_cmdstan_baseline(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile=hw_profile,
         parent_clock_used=True,
-        extra=(("stan_threads", "true" if stan_threads else "false"), ("metric", metric)),
+        extra=(
+            ("stan_threads", "true" if stan_threads else "false"),
+            ("metric", metric),
+            ("adapt_delta", "default(0.8)" if adapt_delta is None else f"{float(adapt_delta):g}"),
+            ("max_treedepth", "default(10)" if max_treedepth is None else str(int(max_treedepth))),
+        ),
     )
 
     root = discover_cmdstan_path(cmdstan_path)
@@ -362,9 +369,11 @@ def run_cmdstan_baseline(
                 "save_warmup=1",
                 "algorithm=hmc",
                 "engine=nuts",
+                *( [f"max_depth={int(max_treedepth)}"] if max_treedepth is not None else [] ),
                 f"metric={metric}",
                 "adapt",
                 "engaged=1",
+                *( [f"delta={float(adapt_delta)}"] if adapt_delta is not None else [] ),
                 "random",
                 f"seed={int(seed)}",
                 "output",

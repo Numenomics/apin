@@ -1,0 +1,77 @@
+model friends_mrp_crossed_logistic[
+    seq D,
+    N,
+    seq G_state = 50,
+    seq G_age = 6,
+    seq G_edu = 5,
+    seq G_eth = 5,
+    seq G_re = 20
+](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    state_idx: int[N],
+    age_idx: int[N],
+    edu_idx: int[N],
+    eth_idx: int[N],
+    re_idx: int[N],
+    female: real[N],
+    vote: real[N],
+    inc: real[N],
+    y: int[N]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+
+    a0 = u[0]
+    b_fem = u[1]
+    b_vote = u[2]
+    b_inc = u[3]
+    lt0 = u[4]
+    lt1 = u[5]
+    lt2 = u[6]
+    lt3 = u[7]
+    lt4 = u[8]
+    t0 = exp(lt0)
+    t1 = exp(lt1)
+    t2 = exp(lt2)
+    t3 = exp(lt3)
+    t4 = exp(lt4)
+
+    potential(z) += normal_lpdf(a0, 0.0, 2.0)
+        + normal_lpdf(b_fem, 0.0, 1.5)
+        + normal_lpdf(b_vote, 0.0, 1.5)
+        + normal_lpdf(b_inc, 0.0, 1.5)
+        + normal_lpdf(t0, 0.0, 1.0) + log(2.0) + lt0
+        + normal_lpdf(t1, 0.0, 1.0) + log(2.0) + lt1
+        + normal_lpdf(t2, 0.0, 1.0) + log(2.0) + lt2
+        + normal_lpdf(t3, 0.0, 1.0) + log(2.0) + lt3
+        + normal_lpdf(t4, 0.0, 1.0) + log(2.0) + lt4
+        + log_abs_det_A
+
+    plate s in G_state {
+        potential(z) += normal_lpdf(u[9 + s], 0.0, t0)
+    }
+    plate a in G_age {
+        potential(z) += normal_lpdf(u[59 + a], 0.0, t1)
+    }
+    plate e in G_edu {
+        potential(z) += normal_lpdf(u[65 + e], 0.0, t2)
+    }
+    plate h in G_eth {
+        potential(z) += normal_lpdf(u[70 + h], 0.0, t3)
+    }
+    plate r in G_re {
+        potential(z) += normal_lpdf(u[75 + r], 0.0, t4)
+    }
+
+    plate i in N {
+        eta_i = a0 + b_fem * female[i] + b_vote * vote[i] + b_inc * inc[i]
+            + u[8 + state_idx[i]]
+            + u[58 + age_idx[i]]
+            + u[64 + edu_idx[i]]
+            + u[69 + eth_idx[i]]
+            + u[74 + re_idx[i]]
+        potential(z) += select(y[i] == 1, -log1p_exp(-eta_i), -log1p_exp(eta_i))
+    }
+}

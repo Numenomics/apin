@@ -1,0 +1,12 @@
+model diamonds[N, Kc](
+    Xc: real[N, Kc],
+    Y: real[N]
+) {
+    b: real[Kc] ~ normal(0, 1)
+    Intercept ~ student_t(3, 8, 10)
+    sigma: positive ~ half_student_t(3, 10)
+    mu = Intercept + Xc @ b
+    plate i in N {
+        observe Y[i] ~ normal(mu[i], sigma)
+    }
+}

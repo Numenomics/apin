@@ -56,9 +56,9 @@ class SplitRegistry:
         # Board aliases inherit the underlying model's leakage family and grade.
         # The bake-off groups these dev/holdout entries into dedicated studies.
         if target_id.startswith("pdb_"):
-            from harness.models import PDB_DIMENSIONS
+            from harness.models import ALL_PDB_DIMENSIONS
 
-            if target_id in PDB_DIMENSIONS:
+            if target_id in ALL_PDB_DIMENSIONS:
                 return replace(self.by_id[target_id[4:]], target_id=target_id)
         try:
             return self.by_id[target_id]
