@@ -116,14 +116,15 @@ const tabs = {
 };
 const cpuTabs = ["synthetic", "posteriordb", "applied", "bnn"];
 
-// Each family has one switch. Options are [button, full name].
+// Each family has one switch. Options list [button label, full name] in
+// button order; views fall back to the first recorded option when needed.
 const families = {
   ess: {
     title: "Bias-ESS",
     options: {
-      bias_ess: ["Per run", "Bias-ESS per run"],
       bias_ess_per_s: ["Per second", "Bias-ESS per second"],
       bias_ess_per_1k_evals: ["Per 1k evals", "Bias-ESS per 1,000 evaluations"],
+      bias_ess: ["Per run", "Bias-ESS per run"],
     },
   },
   sbi: {
@@ -165,7 +166,7 @@ const tracks = { sbi: "Simulation-based", amortized: "Amortized", declared: "PFN
 const CLEAN = "A run is clean with R̂ ≤ 1.05 and no divergences, or Pareto k̂ ≤ 0.5 for weighted samples. A clean run can still be inaccurate, which Bias-ESS measures. A dash means no diagnostic was recorded.";
 
 const state = () => ({
-  tab: "overview", ess: "bias_ess", sbi: "es_skill", pfn: "energy_score",
+  tab: "overview", ess: "bias_ess_per_s", sbi: "es_skill", pfn: "energy_score",
   prediction: "accuracy", paper: "lppd", lane: "cpu-4", study: null, open: null,
 });
 let s = state(),
@@ -222,16 +223,18 @@ function view(tab = s.tab) {
     scope = studies.has(s.study) ? s.study : scopes[0]?.id;
   } else {
     const has = new Set(all.map((r) => r.lane));
-    const listed = tab === "gpu" ? [...has] : [...new Set(["cpu-1", "cpu-4", ...has])];
-    listed.sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+    const extra = [...has].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+    const listed = tab === "gpu" ? extra : [...new Set(["cpu-4", "cpu-1", ...extra])];
     scopes = listed.map((id) => ({ id, text: laneName(id), on: has.has(id) }));
     scope = has.has(s.lane) ? s.lane : listed.find((id) => has.has(id));
   }
   const shown = all.filter((r) => (tab === "simulation" ? studyOf(r) : r.lane) === scope);
   const family = tab !== "simulation" ? "ess" : shown[0]?.suite === 4 ? "pfn" : "sbi";
   const options = families[family].options;
-  const measured = (k) => tab === "versions" ||
-    shown.some((r) => Object.values(r.methods).some((m) => valueOf(m, k) != null));
+  // Versions compare ratios to nutpie, so a target needs nutpie > 0 and one measured version.
+  const measured = (k) => shown.some((r) => tab === "versions"
+    ? versionMeasure(r.nutpie, k) > 0 && Object.values(r.versions ?? {}).some((c) => versionMeasure(c, k) != null)
+    : Object.values(r.methods).some((m) => valueOf(m, k) != null));
   const available = Object.keys(options).filter(measured);
   const key = available.includes(s[family]) ? s[family] : available[0] ?? Object.keys(options)[0];
   return { tab, rows: shown, scopes, scope, family, options, available, key, own: tab === "versions" ? [] : EvalResults.ownMethods(shown) };
@@ -261,7 +264,7 @@ const segment = (attr, name, items) => `<div class="seg" role="group" aria-label
 function controls(v) {
   return `<div class="controls"><span class="controls-title">${families[v.family].title}</span>
     ${segment("measure", "Measure", Object.entries(v.options).map(([id, [text]]) =>
-      ({ id, text, pressed: id === v.key, on: v.available.includes(id), why: "Not recorded here" })))}
+      ({ id, text, pressed: id === v.key && v.available.includes(id), on: v.available.includes(id), why: "Not recorded here" })))}
     ${segment("scope", v.tab === "simulation" ? "Study" : "Hardware", v.scopes.map((x) =>
       ({ ...x, pressed: x.id === v.scope, why: "Not run for this suite" })))}</div>`;
 }
