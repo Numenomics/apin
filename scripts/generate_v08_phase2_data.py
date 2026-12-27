@@ -136,7 +136,7 @@ def gen_gdsem_heteroscedastic() -> dict[str, Any]:
     nu_x = np.array([0.2, -0.1, 0.3])
     lambda_x = np.array([0.95, 1.10, 0.85])
     sigma_x = np.array([0.45, 0.50, 0.55])
-    nu_y = np.array([-0.2, 0.1, 0.4])
+    nu_y = np.array([0.0, 0.30, 0.60])
     lambda_y = np.array([1.0, 0.90, 1.15])
     sigma_y = np.array([0.45, 0.50, 0.48])
     gamma0, gamma1 = 0.15, 0.70
