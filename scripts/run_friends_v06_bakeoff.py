@@ -25,6 +25,17 @@ if str(ROOT) not in sys.path:
 from apin_eval import colab_orchestrator as co
 
 
+CPU_DEFAULT_PEERS: tuple[str, ...] = (
+    "nutpie",
+    "walnutpie",
+    "cmdstan_diag_e",
+    "cmdstan_dense_e",
+    "stanli",
+    "numpyro",
+    "blackjax_smc",
+)
+
+
 def _physical_core_pools(threads: int, parallel_shards: int) -> list[list[int]]:
     """Strictly disjoint physical core CPU pools (no overlapping CPU 0 or SMT siblings)."""
     pairs = co.cpu_pairs()
@@ -170,9 +181,9 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
     lines: list[str] = []
     silent_flags: list[dict[str, Any]] = []
     lines.append(
-        "| Target | Method | Contract | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean (R̂≤1.05) | R̂≤1.01 | R-hat | Divs | Wall (s) | Evals |"
+        "| Target | Method | Contract | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean (R̂≤1.05) | R̂≤1.01 | R-hat | Divs | Compile (s) | Warmup (s) | Sample (s) | Total (s) | Wall (s) | Evals |"
     )
-    lines.append("| :--- | :--- | :---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: |")
+    lines.append("| :--- | :--- | :---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     for cid in doc["case_ids"]:
         ms = doc.get("per_case", {}).get(cid, {})
@@ -187,12 +198,16 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
             n_seeds = int(v.get("n", 0) or 0)
             if n_seeds > 0 and status_map.get("unavailable", 0) == n_seeds:
                 lines.append(
-                    f"| `{cid}` | `{short}` | `{contract}` | — | — | — | N/A (unavail) | N/A (unavail) | — | — | — | — |"
+                    f"| `{cid}` | `{short}` | `{contract}` | — | — | — | N/A (unavail) | N/A (unavail) | — | — | — | — | — | — | — | — |"
                 )
                 continue
 
             bess = (v.get("bias_ess") or {}).get("bias_ess")
             wall = v.get("median_wall_s")
+            compile_s = v.get("median_compile_s")
+            warmup_s = v.get("median_warmup_s")
+            sample_s = v.get("median_sample_s") if v.get("median_sample_s") is not None else v.get("median_sampling_s")
+            total_s = v.get("median_total_s")
             ev = v.get("median_evals")
             rhat = v.get("median_max_rhat")
             divs = v.get("median_divs")
@@ -207,7 +222,8 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
             fmt = lambda x, p=1: f"{x:.{p}f}" if isinstance(x, (int, float)) and math.isfinite(x) else "—"
             lines.append(
                 f"| `{cid}` | `{short}` | `{contract}` | {fmt(bess, 1)} | {fmt(bess_s, 2)} | {fmt(bess_1k, 3)} | "
-                f"{n_clean}/{n_seeds} | {rhat_101_cell} | {fmt(rhat, 3)} | {fmt(divs, 0)} | {fmt(wall, 2)} | {fmt(ev, 0)} |"
+                f"{n_clean}/{n_seeds} | {rhat_101_cell} | {fmt(rhat, 3)} | {fmt(divs, 0)} | "
+                f"{fmt(compile_s, 2)} | {fmt(warmup_s, 2)} | {fmt(sample_s, 2)} | {fmt(total_s, 2)} | {fmt(wall, 2)} | {fmt(ev, 0)} |"
             )
 
             # Silent failure detector: require the SAME individual seed to both fail accuracy
@@ -358,11 +374,7 @@ def main() -> None:
     )
     default_methods = [
         *hero_specs,
-        "nutpie",
-        "cmdstan_diag_e",
-        "numpyro",
-        "blackjax_nuts",
-        "walnutpie",
+        *CPU_DEFAULT_PEERS,
     ]
     if args.methods:
         methods = [_expand_method_spec(m, worker_path) for m in args.methods]

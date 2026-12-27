@@ -82,6 +82,25 @@ def _extract_scored_fields(judged: Any, rdiag: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def _round_opt(val: Any, ndigits: int = 4) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return round(float(val), ndigits)
+    return None
+
+
+def _split_walltime(raw: dict[str, Any], diag: dict[str, Any]) -> dict[str, float | None]:
+    compile_s = _round_opt(raw.get("compile_seconds") if raw.get("compile_seconds") is not None else diag.get("compile_s"))
+    warmup_s = _round_opt(raw.get("warmup_seconds") if raw.get("warmup_seconds") is not None else diag.get("warmup_seconds"))
+    sample_s = _round_opt(raw.get("sampling_seconds") if raw.get("sampling_seconds") is not None else diag.get("sampling_seconds"))
+    total_s = _round_opt(raw.get("total_seconds") if raw.get("total_seconds") is not None else raw.get("wall_seconds"))
+    return {
+        "compile_s": compile_s,
+        "warmup_s": warmup_s,
+        "sample_s": sample_s,
+        "total_s": total_s,
+    }
+
+
 def _score_pdb_run(
     case_id: str,
     raw: dict[str, Any],
@@ -98,6 +117,7 @@ def _score_pdb_run(
         "status": raw["status"],
         "wall_seconds": round(float(raw["wall_seconds"]), 4),
         "compile_seconds": round(float(raw["compile_seconds"]), 4),
+        **_split_walltime(raw, diag),
         "evals": int(raw["evals"]),
         "evals_source": raw.get("evals_source"),
         "access_contract": raw.get("access_contract"),
@@ -147,6 +167,7 @@ def _score_frontier_run(
         "status": raw["status"],
         "wall_seconds": round(float(raw["wall_seconds"]), 4),
         "compile_seconds": round(float(raw["compile_seconds"]), 4),
+        **_split_walltime(raw, diag),
         "evals": int(raw["evals"]),
         "evals_source": raw.get("evals_source"),
         "access_contract": raw.get("access_contract"),
@@ -225,6 +246,9 @@ def _run_structural_showcase(
                 "completed": b["completed"],
                 "wall_time_s": round(b["wall_time_s"], 4),
                 "compile_s": round(b["compile_s"], 4),
+                "warmup_s": _round_opt(b.get("warmup_s", b.get("warmup_seconds"))),
+                "sample_s": _round_opt(b.get("sample_s", b.get("sampling_seconds"))),
+                "total_s": round(b["wall_time_s"], 4),
                 "reconstruct_s": round(b["reconstruct_s"], 4),
                 "n_evals": b["n_evals"],
                 "n_divergences": b["n_divergences"],
@@ -257,6 +281,9 @@ def _run_structural_showcase(
                 "completed": b["completed"],
                 "wall_time_s": round(b["wall_time_s"], 4),
                 "compile_s": round(b["compile_s"], 4),
+                "warmup_s": _round_opt(b.get("warmup_s", b.get("warmup_seconds"))),
+                "sample_s": _round_opt(b.get("sample_s", b.get("sampling_seconds"))),
+                "total_s": round(b["wall_time_s"], 4),
                 "reconstruct_s": round(b["reconstruct_s"], 4),
                 "n_evals": b["n_evals"],
                 "n_divergences": b["n_divergences"],
@@ -310,8 +337,8 @@ def _render_markdown(report: dict[str, Any]) -> str:
         "",
         "## Per-Model Comparison (`posteriordb` + `frontier_dev`)",
         "",
-        "| Case | Regime | Dim | Route | Reliability | Rung | MinESS | MaxRhat | Evals | Wall(s) | Divs |",
-        "|---|---|---:|---|---|---|---:|---:|---:|---:|---:|",
+        "| Case | Regime | Dim | Route | Reliability | Rung | MinESS | MaxRhat | Evals | Compile(s) | Warmup(s) | Sample(s) | Total(s) | Divs |",
+        "|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     all_cases = [c[0] for c in PDB_CASES] + list(FRONTIER_DEV_CASE_IDS)
     for case_id in all_cases:
@@ -324,10 +351,13 @@ def _render_markdown(report: dict[str, Any]) -> str:
             rung_s = str(row.get("rung") or "—")
             ess_s = f"{row['min_ess']:.0f}" if row.get("min_ess") is not None else "—"
             rh_s = f"{row['max_rhat']:.3f}" if row.get("max_rhat") is not None else "—"
+            fmt_s = lambda v: f"{v:.3f}" if isinstance(v, (int, float)) and math.isfinite(v) else "—"
+            tot_s = row.get("total_s") if row.get("total_s") is not None else row["wall_seconds"]
             lines.append(
                 f"| `{case_id}` | `{regime_name}` | {dim_str} | `{row.get('route') or '—'}` | "
                 f"{rel_s} | {rung_s} | {ess_s} | {rh_s} | {row['evals']:,} | "
-                f"{row['wall_seconds']:.3f} | {row.get('divergences', 0)} |"
+                f"{fmt_s(row.get('compile_s', row.get('compile_seconds')))} | {fmt_s(row.get('warmup_s'))} | "
+                f"{fmt_s(row.get('sample_s'))} | {fmt_s(tot_s)} | {row.get('divergences', 0)} |"
             )
 
     lines += [
@@ -391,8 +421,6 @@ def main() -> int:
                 seed=args.seed,
                 threads=args.threads,
             )
-            if reg_key == "ported" and raw["status"] == "crash" and raw.get("error") and "stan-import failed" in raw["error"]:
-                raw["status"] = "unsupported"
             scored = _score_pdb_run(case_id, raw, n_draws_total, secret, args.n_null)
             regimes[reg_key].append(scored)
             tag = f"{scored.get('reliability')}/{scored.get('rung')}" if scored["status"] == "ok" else scored["status"].upper()
@@ -432,8 +460,6 @@ def main() -> int:
                     seed=args.seed,
                     threads=args.threads,
                 )
-                if reg_key == "ported" and raw["status"] == "crash" and raw.get("error") and "stan-import failed" in raw["error"]:
-                    raw["status"] = "unsupported"
                 scored = _score_frontier_run(case_id, raw, receipt, n_draws_total, secret, args.n_null)
                 regimes[reg_key].append(scored)
                 tag = "PASS" if scored.get("passed") else scored["status"].upper()

@@ -267,7 +267,15 @@ def run_blackjax_smc(
             oracle_counts={"log_density_gradient": grad_evals, "log_density": lp_evals},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol)
+        return JaxPeerRun(
+            sub,
+            x,
+            parity,
+            timing,
+            protocol,
+            sampling_seconds=timing.sampling_s,
+            sampling_evals=grad_evals + lp_evals,
+        )
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"

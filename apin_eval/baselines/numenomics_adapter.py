@@ -398,6 +398,7 @@ def run_numenomics_metered_stan(
             "ok",
             wall,
             compile_s,
+            total_seconds=float(compile_s + wall),
             **{k: diag[k] for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")
                if diag and diag.get(k) is not None},
             draws=res.draws,
@@ -408,6 +409,22 @@ def run_numenomics_metered_stan(
             draws_per_chain=int(res.draws_per_chain),
             **extra_top,
         )
+
+
+def _is_clean_stan_import_refusal(returncode: int, stderr: str | None) -> bool:
+    """Return True iff the worker exited cleanly (rc=1) with an explicit `stan-import failed:` refusal."""
+    if int(returncode) != 1 or not stderr:
+        return False
+    lines = stderr.lstrip().splitlines()
+    first_line = lines[0].strip() if lines else ""
+    return first_line.startswith(
+        (
+            "stan-import failed:",
+            "numenomics-worker: stan-import failed:",
+            "numenomics-worker failed: stan-import failed:",
+            "num_bench failed: stan-import failed:",
+        )
+    )
 
 
 def run_numenomics_native(
@@ -539,7 +556,14 @@ def run_numenomics_native(
 
         if proc.returncode != 0 or not out_bin.is_file():
             err = (proc.stderr or proc.stdout or f"worker exited with {proc.returncode}")[-800:]
-            return _row("crash", wall, compile_s, evals=total_evals, diagnostics=compact, error=err, **extra_top)
+            status = (
+                "unsupported"
+                if access_contract == "whitebox_ported"
+                and not out_bin.is_file()
+                and _is_clean_stan_import_refusal(proc.returncode, proc.stderr)
+                else "crash"
+            )
+            return _row(status, wall, compile_s, evals=total_evals, diagnostics=compact, error=err, **extra_top)
 
         payload = out_bin.read_bytes()
         if len(payload) < 16:
@@ -594,6 +618,7 @@ def run_numenomics_native(
             "ok",
             wall,
             compile_s,
+            total_seconds=float(wall),
             **{
                 k: diag[k]
                 for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")

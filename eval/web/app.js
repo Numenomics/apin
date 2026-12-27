@@ -315,7 +315,7 @@ function overview(v) {
     scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
   section("Diagnostics", "Share of clean runs. " + CLEAN,
     scroller(`<table class="shaded">${tableHead(v, "Suite", ids)}<tbody>${groups.filter((g) => g.rs.length).map(({ tab, rs }) =>
-      `<tr><th scope="row"><button data-tab="${tab}">${esc(tabs[tab].name)}</button></th>${cleanCells(v, rs, ids)}</tr>`).join("")}</tbody></table>`));
+      `<tr><th scope="row"><button data-tab="${tab}">${esc(tabs[tab].name)}</button></th>${cleanCells(v, rs, ids)}</tr>`).join("")}</tbody></table>`) + walltimeSummary(v));
 }
 
 /* ---------- one line per model ---------- */
@@ -421,7 +421,7 @@ function fieldTable(v, entries, fields) {
 }
 const fold = (id, title, body) => (body ? `<details data-fold="${id}"><summary>${title}</summary>${body}</details>` : "");
 const costFields = [
-  ["wall_s", "Wall time", seconds], ["compile_s", "Compile", seconds], ["jit_s", "JIT", seconds], ["warmup_s", "Warmup", seconds], ["sampling_s", "Sampling", seconds],
+  ["wall_s", "Wall time", seconds], ["compile_s", "Compile", seconds], ["jit_s", "JIT", seconds], ["warmup_s", "Warmup", seconds], ["sample_s", "Sampling", seconds], ["total_s", "Total", seconds],
   ["evals", "Evaluations"], ["warmup_evals", "Warmup evals", "evals"], ["sampling_evals", "Sampling evals", "evals"],
   ["ess_bulk_per_s", "Bulk ESS/s"], ["ess_tail_per_s", "Tail ESS/s"], ["ess_bulk_per_1k_evals", "Bulk ESS per 1k evals"], ["evals_per_draw", "Evals per draw"],
 ];
@@ -538,8 +538,15 @@ function gpuTables(v) {
         return `<td class="${k === "max_rhat" && x > 1.05 ? "alert" : best && k !== "max_rhat" ? "best" : ""}">${x == null ? "–" : typeof show === "function" ? show(x, m) : fmt(x, show ?? k)}</td>`;
       }).join("")}</tr>`; }).join("")}</tbody>`; }).join("")}</table>`);
   const percent = (x) => Math.round(100 * x) + "%";
+  const allGpuCells = v.rows.flatMap((r) => Object.values(r.methods));
+  const gpuTimingFields = [
+    ["compile_s", "Compile", seconds],
+    ["warmup_s", "Warmup", seconds],
+    ["sample_s", "Sampling", seconds],
+    ["total_s", "Total", seconds],
+  ].filter(([k]) => allGpuCells.some((m) => Number.isFinite(m?.[k])));
   return section("Errors and time", "Distance from the reference posterior, lower is better. The last two columns show how many moment tests passed at a loose and a strict tolerance. Best errors and times in bold.",
-    table([["mean_err", "Mean", "error"], ["spread_err", "Spread", "error"], ["tail_err", "Tail", "error"], ["asinh_mmd", "MMD", "error"], ["wall_s", "Wall time", seconds],
+    table([["mean_err", "Mean", "error"], ["spread_err", "Spread", "error"], ["tail_err", "Tail", "error"], ["asinh_mmd", "MMD", "error"], ...gpuTimingFields, ["wall_s", "Wall time", seconds],
       ["s_exploratory", "Within 0.25", percent], ["s_standard", "Within 0.10", percent]])) +
   section("Diagnostics", CLEAN + " R̂ and ESS are the worst over all coordinates.",
     table([["seeds", "Clean runs", (_, m) => { const { k, n } = cleanRuns([m]); return n ? `<span class="${k < n ? "alert" : ""}">${k}/${n}</span>` : "–"; }], ["max_rhat", "R̂"], ["min_ess_bulk", "Bulk ESS"], ["min_ess_tail", "Tail ESS"], ["ok", "Finished runs", esc], ["precision", "Precision", (x) => esc(String(x).toUpperCase())]]));
@@ -568,13 +575,36 @@ function unwarned(v) {
   return body && fold("unwarned", "Clean runs that were still inaccurate", `<p>These runs passed their diagnostics but failed the smallest accuracy test or had a Bias-ESS of 2 or less. The range is a 95% Wilson interval and is descriptive, because runs share models.</p>` +
     scroller(`<table class="plain"><thead><tr><th scope="col">Sampler</th><th scope="col">Of clean runs</th><th scope="col">Of all runs</th></tr></thead><tbody>${body}</tbody></table>`));
 }
+function walltimeSummary(v) {
+  const phaseKeys = [
+    ["compile_s", "Compile"],
+    ["warmup_s", "Warmup"],
+    ["sample_s", "Sampling"],
+    ["total_s", "Total"],
+  ];
+  const allCells = v.rows.flatMap((r) => Object.values(r.methods));
+  if (!phaseKeys.some(([k]) => allCells.some((m) => Number.isFinite(m?.[k])))) return "";
+  const ids = ordered(v);
+  const cols = [...phaseKeys, ["wall_s", "Wall time"]];
+  const body = ids.map((id) => {
+    const cells = v.rows.map((r) => r.methods[id]).filter(Boolean);
+    if (!cells.length) return "";
+    return `<tr><th scope="row">${fullName(v, id)}</th>${cols.map(([k]) => {
+      const med = EvalResults.distribution(cells, k).median;
+      return `<td>${med == null ? "–" : seconds(med)}</td>`;
+    }).join("")}</tr>`;
+  }).join("");
+  return body && fold("walltime", "Walltime breakdown",
+    "<p>Median seconds per sampler across models in this view: model compile/JIT, warmup adaptation, post-warmup sampling, and end-to-end total. A dash means the phase was not recorded.</p>" +
+    scroller(`<table class="plain"><thead><tr><th scope="col">Sampler</th>${cols.map(([, title]) => `<th scope="col">${title}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`));
+}
 function suite(v) {
   if (v.tab === "gpu") return results(v) + gpuTables(v);
   if (v.tab === "simulation") return results(v) + pairedSection(v) + calibration(v);
   const ids = ordered(v);
   return results(v) + heldOut(v) + paperBenchmarks() + section("Diagnostics", "Share of clean runs. " + CLEAN,
     scroller(`<table class="shaded">${tableHead(v, "Model", ids)}<tbody>${v.rows.map((r) =>
-      `<tr><th scope="row">${esc(label(r))}</th>${cleanCells(v, [r], ids)}</tr>`).join("")}</tbody></table>`) + unwarned(v));
+      `<tr><th scope="row">${esc(label(r))}</th>${cleanCells(v, [r], ids)}</tr>`).join("")}</tbody></table>`) + walltimeSummary(v) + unwarned(v));
 }
 
 /* ---------- versions ---------- */

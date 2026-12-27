@@ -1507,3 +1507,115 @@ test("the BNN tab shows the papers' benchmarks once a release has them", () => {
   assert.match(block(render("bnn", { paper: "rmse" })), /best"[^>]*>0\.010</);
   assert.doesNotMatch(render("applied"), /Benchmarks from the papers/);
 });
+
+test("split walltime (compile, warmup, sampling, total) renders in Diagnostics and GPU tables with dashes when unrecorded", () => {
+  const cpuRows = benchmarkRows({
+    schema: "apin.run.v1",
+    hardware_profile: "cpu-4",
+    split: "dev",
+    per_case: {
+      exact_bimodal_2d: {
+        numenomics: {
+          status: { ok: 2 },
+          reliability: "ok",
+          rungs: { Precision: 2 },
+          bias_ess: { bias_ess: 800 },
+          median_compile_s: 0.004,
+          median_warmup_s: 0.12,
+          median_sample_s: 0.18,
+          median_total_s: 0.31,
+          median_wall_s: 0.3,
+          median_evals: 2000,
+        },
+        stanli: {
+          status: { ok: 2 },
+          reliability: "ok",
+          rungs: { Precision: 2 },
+          bias_ess: { bias_ess: 500 },
+          median_compile_s: 0.016,
+          median_warmup_s: 0.25,
+          median_sample_s: 0.45,
+          median_total_s: 0.72,
+          median_wall_s: 0.7,
+          median_evals: 5000,
+        },
+        walnutpie: {
+          status: { ok: 2 },
+          reliability: "ok",
+          rungs: { Precision: 2 },
+          bias_ess: { bias_ess: 420 },
+          median_compile_s: 12.5,
+          median_total_s: 14.0,
+          median_wall_s: 1.5,
+          median_evals: 6000,
+        },
+      },
+    },
+  });
+  assert.equal(cpuRows[0].methods.stanli.compile_s, 0.016);
+  assert.equal(cpuRows[0].methods.stanli.warmup_s, 0.25);
+  assert.equal(cpuRows[0].methods.stanli.sample_s, 0.45);
+  assert.equal(cpuRows[0].methods.stanli.total_s, 0.72);
+  assert.equal(cpuRows[0].methods.walnutpie.warmup_s, undefined);
+  assert.equal(cpuRows[0].methods.walnutpie.sample_s, null);
+
+  const html = viewer(v072, cpuRows)("synthetic", { open: "exact_bimodal_2d" });
+  for (const text of ["Walltime breakdown", "Compile", "Warmup", "Sampling", "Total", "Stanli", "12.5 s", "14.0 s", "<0.01 s"]) {
+    assert.ok(html.includes(text), text);
+  }
+  // walnutpie has no warmup/sampling recorded -> renders dashes in Walltime breakdown
+  const wallFold = html.split('data-fold="walltime"')[1].split("</details>")[0];
+  assert.match(wallFold, /walnutpie<\/th><td>12\.5 s<\/td><td>–<\/td><td>–<\/td><td>14\.0 s<\/td>/);
+
+  // GPU split walltime appears when present and stays absent on archived GPU releases.
+  const gpuRows = benchmarkRows({
+    schema_version: "v3.2-colab-gpu-t4",
+    split: "gpu",
+    runs: [
+      {
+        method: "numenomics_gpu_t4",
+        precision: "fp64",
+        s_exploratory: 1,
+        s_standard: 1,
+        metrics: {
+          cases: [{
+            case: "gpu_highd_bimodal_64d",
+            ok: "2/2",
+            bias_ess: 900,
+            wall_s: 4.5,
+            compile_s: 1.8,
+            warmup_s: 1.1,
+            sample_s: 1.6,
+            total_s: 4.5,
+          }],
+        },
+      },
+      {
+        method: "blackjax_nuts_t4",
+        precision: "fp32",
+        s_exploratory: 0.5,
+        s_standard: 0.5,
+        metrics: {
+          cases: [{
+            case: "gpu_highd_bimodal_64d",
+            ok: "2/2",
+            bias_ess: 200,
+            wall_s: 8.0,
+            compile_s: 3.0,
+            warmup_s: 2.0,
+            sample_s: 3.0,
+            total_s: 8.0,
+          }],
+        },
+      },
+    ],
+  });
+  const gpuHtml = viewer(v072, gpuRows)("gpu");
+  for (const text of ["Compile", "Warmup", "Sampling", "Total", "1.80 s", "3.00 s"]) {
+    assert.ok(gpuHtml.includes(text), text);
+  }
+
+  // Archived v0.5.2 without warmup/sampling/total renders cleanly with dashes where unrecorded.
+  const archivedHtml = viewer(v052)("synthetic");
+  assert.doesNotMatch(archivedHtml.replace(/<[^>]+>/g, " "), /NaN|undefined|Infinity/);
+});

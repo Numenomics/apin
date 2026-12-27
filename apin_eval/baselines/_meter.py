@@ -340,6 +340,19 @@ def _trace_phase_costs(trace, *, cores=1):
                 if np.all(np.isfinite(secs)):
                     costs[phase + "_seconds"] = float(secs.sum() if cores == 1 else secs.sum(axis=-1).max())
                 break
+        if phase + "_seconds" not in costs:
+            attrs = getattr(stats, "attrs", None)
+            if isinstance(attrs, Mapping):
+                attr_keys = (
+                    ("warmup_seconds", "tuning_time", "warmup_time")
+                    if phase == "warmup"
+                    else ("sampling_seconds", "sampling_time", "sample_time")
+                )
+                for key in attr_keys:
+                    val = attrs.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and np.isfinite(val) and val >= 0.0:
+                        costs[phase + "_seconds"] = float(val)
+                        break
     return costs
 
 
@@ -385,6 +398,7 @@ def run_metered_stan_peer(
             tune=tune,
             draws=draws,
             seed=seed,
+            cores=cores,
             bridgestan_module=bridgestan_module,
         )
     compiled = make_metered_compiled_model(peer, meter.path, real, read_data(data_file), code)
@@ -414,6 +428,7 @@ def _run_walnuts_metered(
     tune: int | None,
     draws: int | None,
     seed: int,
+    cores: int = 1,
     bridgestan_module: Any | None,
 ) -> MeteredSampleResult:
     """walnutpie dlopens `model.lib_path` itself: hand it a BridgeStan model whose library is the meter."""
@@ -495,4 +510,15 @@ def _run_walnuts_metered(
     if divergences is None and all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in outs):
         if all("divergent__" in getattr(o, "raw_parameters", ()) for o in outs):
             divergences = int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in outs))
-    return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, divergences)
+    phase_kw: dict[str, Any] = {}
+    phase_agg = sum if int(cores) <= 1 else max
+    for field_name, attrs in (
+        ("warmup_seconds", ("warmup_seconds", "warmup_time", "tuning_time")),
+        ("sampling_seconds", ("sampling_seconds", "sampling_time", "sample_time")),
+    ):
+        for attr in attrs:
+            vals = [getattr(o, attr, None) for o in outs]
+            if vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in vals):
+                phase_kw[field_name] = float(phase_agg(float(v) for v in vals))
+                break
+    return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, divergences, **phase_kw)

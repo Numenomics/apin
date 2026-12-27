@@ -58,7 +58,7 @@ CASE_TO_SUITE = {b.case_ids[0]: b.suite for b in FRONTIER_BOARD_SPECS.values() i
 ARENAS = ["posterior", "sbi", "amortized"]
 OTHER_REPORTS = [FRIENDS[1], *(name for _, name in GPU_FILES), PRISM_SBI_FILE, PFN_PPD_FILE]
 RUNG_ORDER = ("none", "Exploratory", "Intermediate", "Standard", "Precision")
-PHASES = ("compile_s", "jit_s", "warmup_s", "sampling_s")
+PHASES = ("compile_s", "jit_s", "warmup_s", "sampling_s", "sample_s", "total_s")
 EVALUATION_URL = "https://eval.numenomics.com/"
 
 
