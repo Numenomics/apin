@@ -1,0 +1,16 @@
+model stochastic_volatility[seq T](
+    y: real[T]
+) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}

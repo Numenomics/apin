@@ -1,0 +1,45 @@
+model r2d2m2_multilevel[N, seq K = 6, J1, J2, seq M = 8](
+    X: real[N, K],
+    g1: index[J1][N],
+    g2: index[J2][N],
+    y: real[N],
+    r2_a: positive,
+    r2_b: positive,
+    dir_alpha: positive[M]
+) {
+    intercept ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    R2: unit ~ beta(r2_a, r2_b)
+    phi: simplex[M] ~ dirichlet(dir_alpha)
+    z_beta: real[K] ~ normal(0, 1)
+    z_g1: real[J1] ~ normal(0, 1)
+    z_g2: real[J2] ~ normal(0, 1)
+
+    W = R2 / (1.0 - R2)
+
+    beta = scan_all k in K init 0.0 with |_| {
+        sigma * sqrt(
+            W * select(
+                k == 0,
+                phi[0],
+                select(
+                    k == 1,
+                    phi[1],
+                    select(
+                        k == 2,
+                        phi[2],
+                        select(k == 3, phi[3], select(k == 4, phi[4], phi[5]))
+                    )
+                )
+            )
+        ) * z_beta[k]
+    }
+    lam_g1 = sigma * sqrt(W * phi[6])
+    lam_g2 = sigma * sqrt(W * phi[7])
+    u1 = lam_g1 * z_g1
+    u2 = lam_g2 * z_g2
+    xb = X @ beta
+    plate i in N {
+        observe y[i] ~ normal(intercept + xb[i] + u1[g1[i]] + u2[g2[i]], sigma)
+    }
+}

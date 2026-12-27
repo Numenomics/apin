@@ -1,0 +1,15 @@
+model varying_intercepts[N, J, K](
+    group: index[J][N],
+    X: real[N, K],
+    y: int[N]
+) {
+    mu_alpha ~ normal(0, 1.5)
+    sigma_alpha: positive ~ exponential(1)
+    z_alpha: real[J] ~ normal(0, 1)
+    beta: real[K] ~ normal(0, 2)
+    alpha = mu_alpha + sigma_alpha * z_alpha
+    xb = X @ beta
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(alpha[group[i]] + xb[i])
+    }
+}

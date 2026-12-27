@@ -342,5 +342,124 @@
     "budget": {
       "draws": 5000
     }
+  },
+  {
+    "model": "varying_intercepts",
+    "family": "GLM",
+    "bench": "public",
+    "posterior": "varying_intercepts-varying_intercepts",
+    "data": "varying_intercepts",
+    "data_sha256": "8d10212806659d570e8838abf631aa57bcf211239a38a512bd55b549470151a1",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (Stan Discourse 42259 bernoulli_logit_glm); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
+  },
+  {
+    "model": "stochastic_volatility",
+    "family": "state-space",
+    "bench": "public",
+    "posterior": "stochastic_volatility-stochastic_volatility",
+    "data": "stochastic_volatility",
+    "data_sha256": "08c13329dbefd422437692fd7ea8bc057e883c4a241520c9e1f10c50387b01e0",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (Stan User's Guide / BW §6 latent AR(1) SV); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
+  },
+  {
+    "model": "roaches_zinb",
+    "family": "count/mixture",
+    "bench": "public",
+    "posterior": "roaches_zinb-roaches_zinb",
+    "data": "roaches_zinb",
+    "data_sha256": "18e6f5ad56b59953302a857b130b8795d27e14980a0817f0850ea0c5baf31b07",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (ROS Ch. 15 ZINB overdispersed counts via log_mix + neg_binomial_2_log); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
+  },
+  {
+    "model": "r2d2m2_multilevel",
+    "family": "hierarchical",
+    "bench": "public",
+    "posterior": "r2d2m2_multilevel-r2d2m2_multilevel",
+    "data": "r2d2m2_multilevel",
+    "data_sha256": "8d78233f72e92b418651a4ee9e18bb5b880ff59d15f8dd52e71f90bacf72cf9f",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (Aguilar & Bürkner arXiv:2208.07132 R2D2M2 beta R^2 + dirichlet simplex + beta_prime SNR); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
+  },
+  {
+    "model": "gdsem_heteroscedastic",
+    "family": "latent/SEM",
+    "bench": "public",
+    "posterior": "gdsem_heteroscedastic-gdsem_heteroscedastic",
+    "data": "gdsem_heteroscedastic",
+    "data_sha256": "ca6af2633b020079813dd9874f092b9abaabcbf7c49f48d6da91ae87ea66a5ab",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (Fazio & Bürkner arXiv:2404.14124 Gaussian distributional SEM with latent heteroscedasticity); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
+  },
+  {
+    "model": "mv_regression_lkj",
+    "family": "multivariate",
+    "bench": "public",
+    "posterior": "mv_regression_lkj-mv_regression_lkj",
+    "data": "mv_regression_lkj",
+    "data_sha256": "f8f2269f008882a44db437de58e1b52f1e35f37539276ac4b76bec307ba3e28c",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (SR2 Ch. 14 multivariate hierarchical LKJ + mv_normal_chol residual correlation); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
+  },
+  {
+    "model": "multinomial_hier",
+    "family": "categorical",
+    "bench": "public",
+    "posterior": "multinomial_hier-multinomial_hier",
+    "data": "multinomial_hier",
+    "data_sha256": "bc0c7450b2aebd6ad2ae36d7fce5368920fe29ed19820b3e964f5e4443239d33",
+    "data_shipped": true,
+    "reference": {
+      "source": "local",
+      "posteriordb": null,
+      "note": "v0.8 Phase 2 orthogonal benchmark (SR2 Ch. 11 hierarchical unordered categorical_logit / softmax K=4); Grade B split-half verified reference"
+    },
+    "budget": {
+      "draws": 5000
+    }
   }
 ]

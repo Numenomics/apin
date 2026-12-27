@@ -91,6 +91,7 @@ def rebuild_local_grade_b(
     samples: int = 5000,
     thin: int = 5,
     adapt_delta: float = 0.95,
+    max_treedepth: int = 10,
     seed: int = 202608,
     parallel_chains: int = 24,
     pool_chains: int = 10,
@@ -132,6 +133,7 @@ def rebuild_local_grade_b(
             iter_sampling=int(samples),
             thin=1,
             adapt_delta=float(adapt_delta),
+            max_treedepth=int(max_treedepth),
             seed=int(seed),
             sig_figs=14,
             show_progress=False,
@@ -165,10 +167,9 @@ def rebuild_local_grade_b(
         # Compute exact BridgeStan lp__ matching harness/reference.py convention.
         lp = reference.log_density(m, draws_dict, build_dir=ROOT / "build")
 
-        # Diagnostics on thinned (C, N_kept, D) excluding structurally constant coords (e.g. Cholesky zeros).
+        # Diagnostics on thinned (C, N_kept, D) excluding structurally constant coords (e.g. Cholesky 0/1 slots).
         arr_cnd = np.stack([draws_dict[n].T for n in param_names], axis=-1)  # (C, N_kept, D)
-        coord_sd = np.std(arr_cnd.reshape(-1, arr_cnd.shape[-1]), axis=0)
-        varying_idx = np.where(coord_sd > 0.0)[0]
+        varying_idx = [j for j in range(arr_cnd.shape[2]) if float(np.ptp(arr_cnd[:, :, j])) > 0.0]
         arr_varying = arr_cnd[:, :, varying_idx]
         rhat_res = rank_normalized_split_rhat(arr_varying)
         rhat_max = float(rhat_res.max_rhat)
@@ -212,7 +213,7 @@ def rebuild_local_grade_b(
         ref_path = reference.write(ref)
 
         # Save compact split-half chain pool under models/reference/posteriordb/pdb_<model>.npz
-        # Use the last `pool_chains` chains (independent of the pilot slice).
+        # Use the last `pool_chains` chains (independent of the pilot slice), aligned to `keep_names`.
         keep_names = list(pool_param_names) if pool_param_names is not None else list(ref.names)
         keep_idx = [param_names.index(n) for n in keep_names]
         pool_src = arr_cnd[-pool_chains:, :, :][:, :, keep_idx]

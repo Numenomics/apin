@@ -1,0 +1,25 @@
+model multinomial_hier[N, J, seq P = 3, seq Km1 = 3, seq K = 4](
+    X: real[N, P],
+    group: index[J][N],
+    y: int[N]
+) {
+    mu_a: real[Km1] ~ normal(0, 1.5)
+    tau_a: positive[Km1] ~ exponential(1)
+    plate j in J {
+        z_a[j]: real[Km1] ~ normal(0, 1)
+    }
+    plate p in P {
+        beta[p]: real[Km1] ~ normal(0, 1.5)
+    }
+    xb = X @ beta
+    plate i in N {
+        g = group[i]
+        l1 = mu_a[0] + tau_a[0] * z_a[g, 0] + xb[i, 0]
+        l2 = mu_a[1] + tau_a[1] * z_a[g, 1] + xb[i, 1]
+        l3 = mu_a[2] + tau_a[2] * z_a[g, 2] + xb[i, 2]
+        logits_i = scan_all c in K init 0.0 with |_| {
+            select(c == 0, 0.0, select(c == 1, l1, select(c == 2, l2, l3)))
+        }
+        observe y[i] ~ categorical_logit(logits_i)
+    }
+}
