@@ -2,9 +2,65 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <title>apin</title>
     <script>location.replace("/leaderboard/" + location.search + location.hash)</script>
     <noscript><meta http-equiv="refresh" content="0;url=/leaderboard/"></noscript>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <script>
+      // Apply the saved theme before the first paint.
+      try {
+        const theme = localStorage.getItem("apin-theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+    <title>Leaderboard | apin</title>
+    <link rel="canonical" href="https://apin.numenomics.com/leaderboard/">
+    <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+    <link rel="icon" type="image/png" sizes="32x32" href="/assets/brand/favicon-32.png">
+    <link rel="apple-touch-icon" href="/assets/brand/apple-touch-icon.png">
+    <link rel="stylesheet" href="/assets/tokens.css">
+    <link rel="stylesheet" href="/assets/chrome.css">
+    <link rel="stylesheet" href="/assets/site.css">
+    <script defer src="/assets/theme.js"></script>
   </head>
-  <body><a href="/leaderboard/">Leaderboard</a></body>
+  <body>
+    <header class="num-header">
+      <div class="num-nav">
+        <a class="num-brand" href="https://numenomics.com/">
+          <img src="/assets/brand/logo-80.webp" width="40" height="40" alt="">
+          <span>Numenomics</span>
+        </a>
+        <nav class="num-tabs" aria-label="Numenomics sites">
+          <a href="https://numenomics.com/docs/">Docs</a>
+          <a href="https://apin.numenomics.com/" aria-current="page">apin</a>
+          <a href="https://atlas.numenomics.com/">Atlas</a>
+          <a href="https://eval.numenomics.com/">Eval</a>
+          <a href="https://papers.numenomics.com/">Papers</a>
+          <a class="num-gh" href="https://github.com/Numenomics">GitHub</a>
+        </nav>
+        <label class="theme" hidden>
+          <span class="sr-only">Theme</span>
+          <select autocomplete="off">
+            <option value="">Auto</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+      </div>
+    </header>
+    <nav class="site-nav" aria-label="apin">
+      <a href="/">Overview</a>
+      <a href="/challenges/">Challenges</a>
+      <a href="/leaderboard/">Leaderboard</a>
+      <a href="/docs/">Docs</a>
+    </nav>
+    <main><p>This page moved to <a href="/leaderboard/">Leaderboard</a>.</p></main>
+    <footer class="num-footer">
+      <p>Logo painted by my <a href="https://www.artandfun.net/">lovely mom</a>.</p>
+      <nav aria-label="Project">
+        <a href="https://github.com/Numenomics/apin">apin on GitHub</a>
+        <a href="/join.txt">join.txt</a>
+      </nav>
+    </footer>
+  </body>
 </html>

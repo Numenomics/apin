@@ -10,7 +10,7 @@ uv run apin doctor
 
 ## Run an Agent on Frontier
 
-Paste this prompt into Claude Code, Codex, OpenCode, Antigravity, Cursor, or any terminal coding agent (see [README.md](README.md#agent-prompts) for the open-ended multi-hour `Unused tokens prompt`):
+Paste this prompt into Claude Code, Codex, OpenCode, Antigravity, Cursor, or any terminal coding agent (see [README.md](README.md#agent-prompts) for the open-ended multi-hour `Continuous research prompt`):
 
 ```text
 Push verified open_score higher on apin (https://github.com/Numenomics/apin, posterior / cpu-1 / frontier).

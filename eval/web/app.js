@@ -174,24 +174,6 @@ let s = state(),
   publishedRev,
   current,
   version = 0;
-const preference = matchMedia("(prefers-color-scheme: dark)");
-function theme(dark) {
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $("theme").innerHTML =
-    '<span class="' +
-    (!dark ? "on" : "") +
-    '">Light</span> / <span class="' +
-    (dark ? "on" : "") +
-    '">Dark</span>';
-  $("theme").setAttribute("aria-pressed", String(dark));
-}
-theme(preference.matches);
-preference.onchange = () => theme(preference.matches);
-$("theme").onclick = () => {
-  preference.onchange = null;
-  theme(document.documentElement.dataset.theme !== "dark");
-};
-
 const minus = (text) => text.replace("-", "−");
 function fmt(v, k) {
   if (v === Infinity || v === -Infinity) return v < 0 ? "−∞" : "∞";
@@ -236,7 +218,7 @@ function view(tab = s.tab) {
   if (tab === "simulation") {
     const studies = new Map(all.map((r) => [studyOf(r), r]));
     const several = (r) => [...studies.values()].filter((x) => x.track === r.track).length > 1;
-    scopes = [...studies].map(([id, r]) => ({ id, text: (tracks[r.track] ?? r.track) + (several(r) ? " · " + r.lane : ""), on: true }));
+    scopes = [...studies].map(([id, r]) => ({ id, text: (tracks[r.track] ?? r.track) + (several(r) ? ", " + r.lane : ""), on: true }));
     scope = studies.has(s.study) ? s.study : scopes[0]?.id;
   } else {
     const has = new Set(all.map((r) => r.lane));
@@ -294,6 +276,7 @@ const divider = (v, i) => (i === v.own.length && i ? " divide" : "");
 const tableHead = (v, first, ids) => `<thead><tr><th scope="col">${first}</th>${ids.map((id, i) =>
   `<th scope="col" class="${divider(v, i)}">${columnName(v, id)}</th>`).join("")}</tr></thead>`;
 const absent = (v, i, text = "N/A", title = "") => `<td class="absent${divider(v, i)}"${title ? ` title="${title}"` : ""}>${text}</td>`;
+const dagger = (label = "") => `<span class="dagger"${label ? ` role="img" aria-label="${label}"` : ""}>†</span>`;
 const failedRuns = (m) => { const { k, n } = cleanRuns([m]); return n > 0 && k < n; };
 
 function scoreCells(v, r, ids) {
@@ -304,8 +287,8 @@ function scoreCells(v, r, ids) {
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
     if (values[i] == null) return absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
     const { k, n } = cleanRuns([m]);
-    return `<td class="${failedRuns(m) ? "failed" : ""}${divider(v, i)}" title="${n ? `${k} of ${n} runs clean` : "Diagnostics not recorded"}"
-      ${tint(best > 0 ? values[i] / best : 0)}>${fmt(values[i], v.key)}</td>`;
+    return `<td class="${divider(v, i)}" title="${n ? `${k} of ${n} runs clean` : "Diagnostics not recorded"}"
+      ${tint(best > 0 ? values[i] / best : 0)}>${failedRuns(m) ? dagger("Some runs failed diagnostics") : ""}${fmt(values[i], v.key)}</td>`;
   }).join("");
 }
 function shareCell({ k, n }, extra = "") {
@@ -328,7 +311,7 @@ function overview(v) {
     ${rs.map((r) => `<tr><th scope="row"><button data-tab="${tab}" data-model="${esc(r.target)}">${esc(label(r))}</button></th>${scoreCells(v, r, ids)}</tr>`).join("") ||
       `<tr><td class="absent only" colspan="${ids.length + 1}">Only run on ${esc([...new Set(all.map((r) => laneWords(r.lane)))].join(" and "))}</td></tr>`}</tbody>`).join("");
   return section("Results",
-    `${v.options[v.key][1]}, higher is better. Stronger colour is closer to the best in the row. Red numbers include runs that failed diagnostics.`,
+    `${v.options[v.key][1]}, higher is better. Stronger colour is closer to the best in the row. ${dagger()} marks results where some runs failed diagnostics.`,
     scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
   section("Diagnostics", "Share of clean runs. " + CLEAN,
     scroller(`<table class="shaded">${tableHead(v, "Suite", ids)}<tbody>${groups.filter((g) => g.rs.length).map(({ tab, rs }) =>
@@ -608,7 +591,7 @@ function versions(v) {
   const best = groups.map((_, i) => Math.max(0, ...newest.map((x) => progress.get(x.id)[i].median ?? 0)));
   const body = newest.map((x) => {
     const open = s.open === x.id;
-    return `<tr><th scope="row"><button data-model="${esc(x.id)}" aria-expanded="${open}" title="${esc([x.label ?? x.id, x.git_sha, x.budget_note].filter(Boolean).join(" · "))}">${heading(x)}</button></th>
+    return `<tr><th scope="row"><button data-model="${esc(x.id)}" aria-expanded="${open}" title="${esc([x.label ?? x.id, x.git_sha, x.budget_note].filter(Boolean).join(", "))}">${heading(x)}</button></th>
       ${progress.get(x.id).map((p, i) => p.n ? `<td ${tint(best[i] ? p.median / best[i] : 0)}>${times(p.median)}<small>${p.ahead} of ${p.n} ahead</small></td>` : `<td class="absent">N/A</td>`).join("")}</tr>
       ${open ? `<tr class="expanded"><td colspan="${groups.length + 1}">${versionDetail(v, x, groups, kind(x.id))}</td></tr>` : ""}`;
   }).join("");
@@ -629,7 +612,7 @@ function versionDetail(v, x, groups, kind) {
     ${groups.flatMap((g) => g.rs.filter((r) => r.versions?.[x.id]).map((r) => {
       const c = r.versions[x.id], bad = c.diag_clean < c.n_seeds;
       const route = typeof c.kernel === "string" ? c.kernel : Object.entries(c.kernel ?? {}).map(([k, n]) => k + "×" + n).join("+");
-      return `<div class="row sub" title="${esc([kernel(route), Number.isFinite(c.wall_s) && seconds(c.wall_s), Number.isFinite(c.evals) && fmt(c.evals, "evals") + " evaluations", Number.isFinite(c.max_rhat) && "R̂ " + c.max_rhat.toFixed(3)].filter(Boolean).join(" · "))}">
+      return `<div class="row sub" title="${esc([kernel(route), Number.isFinite(c.wall_s) && seconds(c.wall_s), Number.isFinite(c.evals) && fmt(c.evals, "evals") + " evaluations", Number.isFinite(c.max_rhat) && "R̂ " + c.max_rhat.toFixed(3)].filter(Boolean).join(", "))}">
         <span class="name">${esc(label(r))}${status[c.status] ? ` <small class="aside alert">${status[c.status]}</small>` : ""}</span>
         ${charts.dots(scale, [{ kind: (kind || "own") + " solo", value: ratio(r) }], 1)}
         <span class="num">${fmt(versionMeasure(c, v.key), v.key)}</span><span class="num quiet">${fmt(versionMeasure(r.nutpie, v.key), v.key)}</span>
@@ -646,14 +629,14 @@ function budgetLine(b, lane) {
       ? [
           "native peer defaults",
           b.n_draws && "Cascade " + count(b.n_draws) + " draws",
-          "uncapped metered evals · no wall timeout",
+          "uncapped metered evals, no wall timeout",
         ].filter(Boolean)
       : [
           b.warmup && count(b.warmup) + " peer warmup/chain",
           b.n_draws && count(b.n_draws) + " kept draws",
-          "uncapped metered evals · no wall timeout",
+          "uncapped metered evals, no wall timeout",
         ].filter(Boolean);
-    return `<strong class="badge">${rule}</strong> ${esc(details.join(" · "))}`;
+    return `<strong class="badge">${rule}</strong> ${esc(details.join(", "))}`;
   }
   const own = [b.max_evaluations > 0 && count(b.max_evaluations) + " evals", b.max_seconds > 0 && b.max_seconds + " s"].filter(Boolean);
   const peer = [
@@ -664,7 +647,7 @@ function budgetLine(b, lane) {
   return `<strong class="badge">${rule}</strong> ${esc([
     own.length && "Cascade " + own.join(" / "),
     peer.length && "Peers " + peer.join(" / "),
-  ].filter(Boolean).join(" · "))}`;
+  ].filter(Boolean).join(", "))}`;
 }
 function budgetStrip(budget) {
   const rules = new Map();
@@ -724,8 +707,8 @@ function sbiProtocol({ protocol: p, track }) {
     .filter(([, value]) => value != null)
     .map(([name, value]) => `<b>${name}</b> ${esc(describe(value))}`);
   return `<details data-fold="scoring"><summary>How these scores are measured</summary>
-    ${bank.length ? `<p>${bank.join(" · ")}</p>` : ""}
-    ${settings.length ? `<p>${settings.join(" · ")}</p>` : ""}
+    ${bank.length ? `<p>${bank.join(", ")}</p>` : ""}
+    ${settings.length ? `<p>${settings.join(", ")}</p>` : ""}
     <p>Each estimator uses the same frozen simulation bank for a given task. Simulator-only SBI exposes the bank, parameter support bounds and observation schema.</p>
     <p>Training time is in seconds. Inference time is in milliseconds per observation. Where reported, the 1,000-observation cost combines training and inference at that workload.</p>
     <p>Energy skill is 1 − ES / ES<sub>prior</sub>. The prior-only control supplies the baseline and is excluded from Best. Held-out log <i>q</i> scores the density at the true parameters when available. Reference C2ST compares posterior draws to reference draws (0.500 is indistinguishable).</p>
@@ -752,7 +735,19 @@ function render() {
   $("main").innerHTML = navigation() + controls(v) +
     (v.tab === "overview" ? overview(v) : v.tab === "versions" ? versions(v) : suite(v)) + background(v);
   for (const d of $("main").querySelectorAll?.("details") ?? []) d.open = open.has(d.dataset.fold);
+  const tabs = $("main").querySelector?.(".tabs");
+  const active = tabs?.querySelector('[aria-pressed="true"]');
+  if (active) tabs.scrollLeft = active.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2;
+  scrollCues();
 }
+/* Fade the right edge of a tab strip or table while more of it is out of view. */
+function scrollCues() {
+  for (const el of $("main").querySelectorAll?.(".tabs, .scroll") ?? [])
+    el.toggleAttribute("data-more", el.scrollWidth - el.clientWidth - el.scrollLeft > 1);
+}
+$("main").addEventListener?.("scroll", scrollCues, { capture: true, passive: true });
+$("main").addEventListener?.("toggle", scrollCues, { capture: true });
+globalThis.addEventListener?.("resize", scrollCues);
 $("main").onclick = (ev) => {
   const b = ev.target.closest("button");
   if (!b || b.disabled) return;
@@ -791,7 +786,7 @@ function archiveTable(data) {
     )
     .join("");
   return `<div class="note"><b>Archived v0.3</b><span>These runs used self-diagnostics (R̂, divergences and bulk ESS). They predate Referee v2 and use a different scoring protocol.</span></div>
-    <div class="block-head"><h2>${esc(data.label)}</h2><span class="caption">${esc(data.rev)} · ${esc(data.date)} · ${esc(data.hardware_badge)}</span></div>
+    <div class="block-head"><h2>${esc(data.label)}</h2><span class="caption">${esc(data.rev)}, ${esc(data.date)}, ${esc(data.hardware_badge)}</span></div>
     <div class="scroll"><table class="plain archived"><thead><tr><th class="left">Measure</th><th>Result</th>
     <th class="left">Criterion</th><th class="left">Comparison</th></tr></thead><tbody>${body}</tbody></table></div>`;
 }
@@ -845,8 +840,8 @@ async function loadRelease(rev, file) {
     if (!file) publishedRev = rev;
     $("local").hidden = !file;
     $("filename").textContent = file?.name ?? "";
-    $("source").textContent = file ? "Local file · " + file.name
-      : [data.label, rev, data.date].filter(Boolean).join(" · ");
+    $("source").textContent = file ? "Local file, " + file.name
+      : [data.label?.split(" — ")[0] ?? rev, data.date].filter(Boolean).join(", ");
     $("release").querySelector('[value="local"]')?.remove();
     if (file) $("release").add(new Option(file.name, "local"));
     $("release").value = rev;
@@ -898,7 +893,7 @@ async function start() {
     manifest = JSON.parse(await fetchText("releases.json"));
     for (const r of manifest.releases) {
       const releaseLabel = r.label.split(" —")[0];
-      const title = r.archived ? r.rev + " · " + releaseLabel : releaseLabel + " · " + r.date;
+      const title = r.archived ? r.rev + ", " + releaseLabel : releaseLabel + ", " + r.date;
       $("release").add(new Option(title, r.rev));
     }
     if (request !== version) return;

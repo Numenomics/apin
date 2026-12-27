@@ -1,0 +1,101 @@
+/*
+ * Numenomics design tokens and fonts, copied from the numenomics.com repository
+ * (public/assets/tokens.css) with relative font paths. flywheel/public/assets and
+ * eval/web hold identical copies. Each value is light-dark(light, dark).
+ */
+@font-face {
+  font-family: Alegreya;
+  src: url("fonts/alegreya-roman.woff2") format("woff2");
+  font-weight: 400 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Alegreya;
+  src: url("fonts/alegreya-italic.woff2") format("woff2");
+  font-weight: 400 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Alegreya Sans";
+  src: url("fonts/alegreya-sans-400.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Alegreya Sans";
+  src: url("fonts/alegreya-sans-500.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Alegreya Sans";
+  src: url("fonts/alegreya-sans-700.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+
+/* Follow the system unless a theme was chosen in the header. */
+:root { color-scheme: light dark; }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+:root {
+  /* Surfaces */
+  --num-paper: light-dark(#faf8f5, #1f1526);
+  --num-wash: light-dark(#f3eff1, #291d31);
+  --num-sheet: light-dark(#fffefc, #18101e);
+  /* Text */
+  --num-ink: light-dark(#2c1a34, #f3ebe6);
+  --num-body: light-dark(#4c3d52, #d6c8d3);
+  --num-muted: light-dark(#6c5d70, #a998ab);
+  /* Rules are decorative; edge marks the boundary of a control */
+  --num-line: light-dark(#d9ced9, #49384f);
+  --num-edge: light-dark(#8a788d, #9a86a1);
+  /* Links and actions; verified; modes and caution; errors */
+  --num-plum: light-dark(#6d2f76, #d9a8dc);
+  --num-moss: light-dark(#54602a, #b3c07c);
+  --num-copper: light-dark(#94572b, #e8b27e);
+  --num-clay: light-dark(#a03c36, #f09c8d);
+  --num-on-accent: light-dark(#fffefc, #1f1526);
+  /* Tints */
+  --num-plum-wash: light-dark(#eee2ee, #432a49);
+  --num-moss-wash: light-dark(#e9ecd9, #303520);
+  --num-copper-wash: light-dark(#f5e6d8, #46301f);
+  --num-clay-wash: light-dark(#f7e2de, #4c2829);
+
+  --num-serif: Alegreya, Georgia, serif;
+  --num-sans: "Alegreya Sans", "Trebuchet MS", system-ui, sans-serif;
+  --num-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+
+/* Access marks: white-box is always the light box and black-box the dark one, in both themes. */
+:root {
+  --white-fill: #fffefc;
+  --white-edge: light-dark(#6d2f76, #fffefc);
+  --black-fill: #18101e;
+  --black-edge: light-dark(#18101e, #9a86a1);
+}
+
+/* Registration gives browsers without light-dark() the light palette. */
+@property --num-paper { syntax: "<color>"; inherits: true; initial-value: #faf8f5; }
+@property --num-wash { syntax: "<color>"; inherits: true; initial-value: #f3eff1; }
+@property --num-sheet { syntax: "<color>"; inherits: true; initial-value: #fffefc; }
+@property --num-ink { syntax: "<color>"; inherits: true; initial-value: #2c1a34; }
+@property --num-body { syntax: "<color>"; inherits: true; initial-value: #4c3d52; }
+@property --num-muted { syntax: "<color>"; inherits: true; initial-value: #6c5d70; }
+@property --num-line { syntax: "<color>"; inherits: true; initial-value: #d9ced9; }
+@property --num-edge { syntax: "<color>"; inherits: true; initial-value: #8a788d; }
+@property --num-plum { syntax: "<color>"; inherits: true; initial-value: #6d2f76; }
+@property --num-moss { syntax: "<color>"; inherits: true; initial-value: #54602a; }
+@property --num-copper { syntax: "<color>"; inherits: true; initial-value: #94572b; }
+@property --num-clay { syntax: "<color>"; inherits: true; initial-value: #a03c36; }
+@property --num-on-accent { syntax: "<color>"; inherits: true; initial-value: #fffefc; }
+@property --num-plum-wash { syntax: "<color>"; inherits: true; initial-value: #eee2ee; }
+@property --num-moss-wash { syntax: "<color>"; inherits: true; initial-value: #e9ecd9; }
+@property --num-copper-wash { syntax: "<color>"; inherits: true; initial-value: #f5e6d8; }
+@property --num-clay-wash { syntax: "<color>"; inherits: true; initial-value: #f7e2de; }

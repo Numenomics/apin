@@ -52,7 +52,7 @@
         ${top ? `<span><b>${formatPrimary(v, top.primary_score)}</b> ${esc(methodLabel(top.method))}</span>` : ""}</li>`;
     }).join("")}</ul>`;
     $("#catalog").innerHTML = table(["Target", "Best contributor, one core", "Best reference, one core", "Best reference, multicore"], rows, "Targets") +
-      `<p class="note"><span class="access"></span> Black-box (log density and gradient only) <span class="access white"></span> White-box (reads the model code). Open Score, higher is better. Contributors get 100,000 evaluations per target, references are uncapped.</p>
+      `<p class="note"><span class="access"></span> Black-box (log density and gradient only) <span class="access white"></span> White-box (reads the model code). Open Score, higher is better. Contributors get 100,000 evaluations per target. Reference runs have no evaluation cap.</p>
       <h2>Other arenas</h2><p>Cascade: Open Score, higher is better. Prism and Epistemic PFN: Energy Score, lower is better.</p>${list(others)}
       ${studies.length ? `<details class="studies"><summary>Paired release studies (${studies.length})</summary>${list(studies)}</details>` : ""}`;
   }

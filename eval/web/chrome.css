@@ -1,0 +1,128 @@
+/*
+ * Numenomics header, theme control and footer, matching numenomics.com.
+ * flywheel/public/assets and eval/web hold identical copies.
+ */
+body { font-synthesis-weight: none; }
+
+.num-nav,
+.num-footer {
+  width: min(89%, 74rem);
+  margin-inline: auto;
+}
+.num-header { border-bottom: 1px solid var(--num-line); }
+.num-nav {
+  display: flex;
+  align-items: stretch;
+  gap: clamp(1rem, 2.2vw, 1.9rem);
+  min-height: 4rem;
+}
+
+.num-brand {
+  margin-inline-end: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font: 650 1.4rem/1 var(--num-serif);
+  letter-spacing: -0.015em;
+  color: var(--num-ink);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.num-brand img { display: block; width: 2.5rem; height: 2.5rem; }
+
+.num-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: clamp(1rem, 2.2vw, 1.9rem);
+  font: 500 1.0625rem/1.5 var(--num-sans);
+}
+.num-tabs a {
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+  color: var(--num-body);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.num-tabs a:hover,
+.num-tabs a[aria-current] { color: var(--num-plum); }
+.num-tabs a[aria-current]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: var(--num-plum);
+}
+/* GitHub leaves the site, so a rule sets it apart from the tabs. */
+.num-tabs .num-gh { padding-inline-start: clamp(0.75rem, 2.2vw, 1.9rem); }
+.num-tabs .num-gh::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  height: 1.15rem;
+  border-left: 1px solid var(--num-edge);
+}
+
+.theme { display: flex; align-items: center; }
+.theme[hidden] { display: none; }
+.theme select {
+  height: 2rem;
+  padding-inline: 0.4rem;
+  border: 1px solid var(--num-edge);
+  border-radius: 4px;
+  background: var(--num-paper);
+  color: var(--num-body);
+  font: 500 0.9375rem/1 var(--num-sans);
+  cursor: pointer;
+}
+.theme select:hover { border-color: var(--num-plum); color: var(--num-plum); }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.num-footer {
+  padding-block: 1.5rem 2.5rem;
+  border-top: 1px solid var(--num-line);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 2rem;
+  font: 1rem/1.5 var(--num-sans);
+  color: var(--num-muted);
+}
+.num-footer p { margin: 0; color: inherit; }
+.num-footer nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; }
+.num-footer a {
+  color: var(--num-body);
+  text-decoration: underline;
+  text-decoration-color: var(--num-edge);
+  text-underline-offset: 0.2em;
+}
+.num-footer a:hover { color: var(--num-plum); text-decoration-color: currentColor; }
+
+:focus-visible {
+  outline: 2px solid var(--num-plum);
+  outline-offset: 3px;
+}
+
+@media (width < 46rem) {
+  .num-nav { flex-wrap: wrap; gap: 0 1rem; min-height: 0; }
+  .num-brand { min-height: 3.5rem; }
+  .num-tabs {
+    order: 1;
+    width: 100%;
+    min-height: 2.75rem;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .num-tabs .num-gh { padding-inline-start: 0.75rem; }
+}
+@media (width < 30rem) {
+  .num-tabs { font-size: 1rem; }
+}
