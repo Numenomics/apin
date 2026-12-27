@@ -1,6 +1,6 @@
 # Data sources
 
-Every data set comes from posteriordb at commit 28f8d3d6e975315f42aa274a8399f21e07a43b30 (`posterior_database/data/data/<name>.json.zip`). Its description is in `posterior_database/data/info/<name>.info.json` at the same commit. `models/manifest.json` records the sha256 of each unzipped JSON file, and the harness checks it.
+PosteriorDB datasets come from posteriordb at commit 28f8d3d6e975315f42aa274a8399f21e07a43b30 (`posterior_database/data/data/<name>.json.zip`), with descriptions in `posterior_database/data/info/<name>.info.json` at the same commit. The seven v0.8 Phase 2 orthogonal-corpus datasets (`varying_intercepts`, `stochastic_volatility`, `roaches_zinb`, `r2d2m2_multilevel`, `gdsem_heteroscedastic`, `mv_regression_lkj`, `multinomial_hier`) are deterministically simulated by `scripts/generate_v08_phase2_data.py` under Apache-2.0 and shipped directly in `models/data/`. `models/manifest.json` records the sha256 of every JSON file, and the harness verifies it.
 
 No posteriordb data info file has a licence field. apin ships a data set only when it is simulated, or is a short historical table (published in 1921 for the lynx and hare data, in 1981 for the eight schools data), or is the LSAT table from the WinBUGS examples. apin fetches the data sets taken from books, surveys and papers (`apin fetch-data`) and does not redistribute them. This split is a proposal. The owner must decide whether it is acceptable or whether all data must be fetched (see LICENSING.md).
 

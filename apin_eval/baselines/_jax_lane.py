@@ -917,8 +917,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
             log_theta = -sp(-zi_eta)
             log_1m_theta = -sp(zi_eta)
 
-            m = jnp.maximum(eta, log_phi)
-            log_mu_plus_phi = m + jnp.log(jnp.exp(eta - m) + jnp.exp(log_phi - m))
+            log_mu_plus_phi = jnp.logaddexp(eta, log_phi)
             lp_nb_all = (
                 lgamma_fn(y + phi)
                 - lgamma_yp1
@@ -928,8 +927,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
             )
             # Zero-inflated mixture: log(theta + (1 - theta) * exp(lp_nb0))
             b_term = log_1m_theta + lp_nb_all
-            m0 = jnp.maximum(log_theta, b_term)
-            lp_zero = m0 + jnp.log(jnp.exp(log_theta - m0) + jnp.exp(b_term - m0))
+            lp_zero = jnp.logaddexp(log_theta, b_term)
             lp_obs = jnp.sum(jnp.where(is_zero, lp_zero, b_term))
             return (
                 normal_lpdf(alpha, 0.0, 2.5)
@@ -1026,7 +1024,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
             nu_x = u[idx : idx + px]; idx += px
             log_lx = u[idx : idx + px]; idx += px
             log_sx = u[idx : idx + px]; idx += px
-            nu_y = u[idx : idx + py]; idx += py
+            nu_y_free = u[idx : idx + py - 1]; idx += py - 1
             log_ly_free = u[idx : idx + py - 1]; idx += py - 1
             log_sy = u[idx : idx + py]; idx += py
             gamma0, gamma1, delta0, delta1 = u[idx], u[idx + 1], u[idx + 2], u[idx + 3]; idx += 4
@@ -1035,6 +1033,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
 
             lx = jnp.exp(log_lx)
             sx = jnp.exp(log_sx)
+            nu_y = jnp.concatenate([jnp.asarray([0.0], dtype=np.float64), nu_y_free])
             ly = jnp.concatenate([jnp.asarray([1.0], dtype=np.float64), jnp.exp(log_ly_free)])
             sy = jnp.exp(log_sy)
             eta = (gamma0 + gamma1 * xi) + jnp.exp(delta0 + delta1 * xi) * z_eta
@@ -1046,7 +1045,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
                 + jnp.sum(normal_lpdf(log_lx, 0.0, 0.5))  # lognormal + log_lx Jacobian
                 - jnp.sum(sx)
                 + jnp.sum(log_sx)
-                + jnp.sum(normal_lpdf(nu_y, 0.0, 2.0))
+                + jnp.sum(normal_lpdf(nu_y_free, 0.0, 2.0))
                 + jnp.sum(normal_lpdf(log_ly_free, 0.0, 0.5))
                 - jnp.sum(sy)
                 + jnp.sum(log_sy)
@@ -1100,8 +1099,7 @@ def _posteriordb_logp(case_id: str, data: dict[str, Any], jnp: Any) -> Callable[
                     yc = y_unc[pos]
                     pos += 1
                     tc = jnp.tanh(yc)
-                    ac = jnp.abs(yc)
-                    lsech = -(ac + jnp.log1p(jnp.exp(-2.0 * ac)) - math.log(2.0))
+                    lsech = math.log(2.0) - jnp.logaddexp(yc, -yc)
                     row_vals.append(tc * w)
                     log_jac = log_jac + log_w + 2.0 * lsech
                     w = w * jnp.exp(lsech)

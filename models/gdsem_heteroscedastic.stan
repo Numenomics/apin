@@ -9,7 +9,7 @@ parameters {
   vector[Px] nu_x;
   vector<lower=0>[Px] lambda_x;
   vector<lower=0>[Px] sigma_x;
-  vector[Py] nu_y;
+  vector[Py - 1] nu_y_free;
   vector<lower=0>[Py - 1] lambda_y_free;
   vector<lower=0>[Py] sigma_y;
   real gamma0;
@@ -20,6 +20,12 @@ parameters {
   vector[N] z_eta;
 }
 transformed parameters {
+  // Marker-variable identification (Fazio & Bürkner, arXiv:2404.14124):
+  // fix both intercept (nu_y[1] = 0) and loading (lambda_y[1] = 1) of the first Y indicator
+  // so latent location gamma0 and latent scale delta0 are likelihood-identified.
+  vector[Py] nu_y;
+  nu_y[1] = 0.0;
+  nu_y[2:Py] = nu_y_free;
   vector[Py] lambda_y;
   lambda_y[1] = 1.0;
   lambda_y[2:Py] = lambda_y_free;
@@ -31,7 +37,7 @@ model {
   nu_x ~ normal(0, 2);
   lambda_x ~ lognormal(0, 0.5);
   sigma_x ~ exponential(1);
-  nu_y ~ normal(0, 2);
+  nu_y_free ~ normal(0, 2);
   lambda_y_free ~ lognormal(0, 0.5);
   sigma_y ~ exponential(1);
   gamma0 ~ normal(0, 1.5);

@@ -140,7 +140,7 @@ PDB_V08_PHASE2_DIMENSIONS = {
     "pdb_stochastic_volatility": 203,
     "pdb_roaches_zinb": 28,
     "pdb_r2d2m2_multilevel": 51,
-    "pdb_gdsem_heteroscedastic": 221,
+    "pdb_gdsem_heteroscedastic": 220,
     "pdb_mv_regression_lkj": 99,
     "pdb_multinomial_hier": 75,
 }

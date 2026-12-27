@@ -5,7 +5,7 @@ model gdsem_heteroscedastic[N, seq Px = 3, seq Py = 3, seq Py_free = 2](
     nu_x: real[Px] ~ normal(0, 2)
     lambda_x: positive[Px] ~ log_normal(0, 0.5)
     sigma_x: positive[Px] ~ exponential(1)
-    nu_y: real[Py] ~ normal(0, 2)
+    nu_y_free: real[Py_free] ~ normal(0, 2)
     lambda_y_free: positive[Py_free] ~ log_normal(0, 0.5)
     sigma_y: positive[Py] ~ exponential(1)
     gamma0 ~ normal(0, 1.5)
@@ -20,8 +20,8 @@ model gdsem_heteroscedastic[N, seq Px = 3, seq Py = 3, seq Py_free = 2](
         observe X[i, 0] ~ normal(nu_x[0] + lambda_x[0] * xi[i], sigma_x[0])
         observe X[i, 1] ~ normal(nu_x[1] + lambda_x[1] * xi[i], sigma_x[1])
         observe X[i, 2] ~ normal(nu_x[2] + lambda_x[2] * xi[i], sigma_x[2])
-        observe Y[i, 0] ~ normal(nu_y[0] + eta[i], sigma_y[0])
-        observe Y[i, 1] ~ normal(nu_y[1] + lambda_y_free[0] * eta[i], sigma_y[1])
-        observe Y[i, 2] ~ normal(nu_y[2] + lambda_y_free[1] * eta[i], sigma_y[2])
+        observe Y[i, 0] ~ normal(eta[i], sigma_y[0])
+        observe Y[i, 1] ~ normal(nu_y_free[0] + lambda_y_free[0] * eta[i], sigma_y[1])
+        observe Y[i, 2] ~ normal(nu_y_free[1] + lambda_y_free[1] * eta[i], sigma_y[2])
     }
 }

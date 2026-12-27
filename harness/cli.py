@@ -610,6 +610,7 @@ _V08_FRONTIER_SUITES = frozenset({
     "v08_applied_v06",
     "v08_bnn",
     "v08_posteriordb",
+    "v08_orthogonal",
     "v08_frontier",
 })
 

@@ -371,7 +371,7 @@
     "reference": {
       "source": "local",
       "posteriordb": null,
-      "note": "v0.8 Phase 2 orthogonal benchmark (Stan User's Guide / BW §6 latent AR(1) SV); Grade B split-half verified reference"
+      "note": "v0.8 Phase 2 orthogonal benchmark (Stan User's Guide / BW \u00a76 latent AR(1) SV); Grade B split-half verified reference"
     },
     "budget": {
       "draws": 5000
@@ -405,7 +405,7 @@
     "reference": {
       "source": "local",
       "posteriordb": null,
-      "note": "v0.8 Phase 2 orthogonal benchmark (Aguilar & Bürkner arXiv:2208.07132 R2D2M2 beta R^2 + dirichlet simplex + beta_prime SNR); Grade B split-half verified reference"
+      "note": "v0.8 Phase 2 orthogonal benchmark (Aguilar & B\u00fcrkner arXiv:2208.07132 R2D2M2 beta R^2 + dirichlet simplex + beta_prime SNR); Grade B split-half verified reference"
     },
     "budget": {
       "draws": 5000
@@ -417,12 +417,12 @@
     "bench": "public",
     "posterior": "gdsem_heteroscedastic-gdsem_heteroscedastic",
     "data": "gdsem_heteroscedastic",
-    "data_sha256": "ca6af2633b020079813dd9874f092b9abaabcbf7c49f48d6da91ae87ea66a5ab",
+    "data_sha256": "693f3b2d1d17d5fd661dd474bf556e122b73c93a08d6706947dfed2e10e904d4",
     "data_shipped": true,
     "reference": {
       "source": "local",
       "posteriordb": null,
-      "note": "v0.8 Phase 2 orthogonal benchmark (Fazio & Bürkner arXiv:2404.14124 Gaussian distributional SEM with latent heteroscedasticity); Grade B split-half verified reference"
+      "note": "v0.8 Phase 2 orthogonal benchmark (Fazio & B\u00fcrkner arXiv:2404.14124 Gaussian distributional SEM with latent heteroscedasticity); Grade B split-half verified reference"
     },
     "budget": {
       "draws": 5000
