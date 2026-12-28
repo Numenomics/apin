@@ -435,3 +435,197 @@ def test_nutpie_metered_run_preserves_counts_on_exception_and_timeout(tmp_path, 
     assert r_to.submission.status == "timeout"
     assert r_to.oracle_counts["log_density_gradient"] == 345
     assert r_to.submission.oracle_counts["log_density_gradient"] == 345
+
+
+def _make_fake_posterior(arrays: dict[str, np.ndarray]):
+    class _FakeDataArray:
+        def __init__(self, values: np.ndarray) -> None:
+            self.values = values
+            self.ndim = values.ndim
+            self.shape = values.shape
+
+    class _FakePosterior:
+        def __init__(self, mapping: dict[str, np.ndarray]) -> None:
+            self._map = {k: _FakeDataArray(v) for k, v in mapping.items()}
+            self.data_vars = tuple(mapping.keys())
+
+        def __contains__(self, key: str) -> bool:
+            return key in self._map
+
+        def __iter__(self):
+            return iter(self.data_vars)
+
+        def __getitem__(self, key: str) -> _FakeDataArray:
+            return self._map[key]
+
+    return _FakePosterior(arrays)
+
+
+def test_peer_draws_nd_parameter_names_and_exact_element_alignment() -> None:
+    """Verify 0D scalar, 1D (incl. length-1), non-square 2D, and 3D parameter names & values."""
+    from types import SimpleNamespace
+
+    c, n = 2, 3
+    chain_draw_base = (np.arange(c)[:, None] * 10000 + np.arange(n)[None, :] * 1000).astype(np.float64)
+
+    scalar = chain_draw_base + 5.0  # shape (2, 3)
+    vec1 = (chain_draw_base + 7.0)[..., None]  # shape (2, 3, 1) -> must emit "v1.1", not "v1"
+    vec3 = np.stack([chain_draw_base + 20.0 + (i + 1) for i in range(3)], axis=-1)  # (2, 3, 3)
+
+    # Non-square 2x3 matrix stored in Fortran order to verify C-order flattening matches ndindex.
+    mat23 = np.empty((c, n, 2, 3), dtype=np.float64)
+    for i in range(2):
+        for j in range(3):
+            mat23[:, :, i, j] = chain_draw_base + 100.0 + 10.0 * (i + 1) + (j + 1)
+    mat23_f = np.asfortranarray(mat23)
+
+    # Non-square 2x3x4 3D array.
+    arr234 = np.empty((c, n, 2, 3, 4), dtype=np.float64)
+    for i in range(2):
+        for j in range(3):
+            for k in range(4):
+                arr234[:, :, i, j, k] = chain_draw_base + 1000.0 + 100.0 * (i + 1) + 10.0 * (j + 1) + (k + 1)
+
+    post = _make_fake_posterior(
+        {
+            "sigma": scalar,
+            "v1": vec1,
+            "v3": vec3,
+            "beta": mat23_f,
+            "arr": arr234,
+        }
+    )
+    stats = {"diverging": SimpleNamespace(values=np.array([[0, 1, 0], [0, 0, 1]]))}
+    draws, names, div = _meter._peer_draws(SimpleNamespace(posterior=post, sample_stats=stats))
+
+    assert div == 2
+    assert draws.shape == (c, n, 1 + 1 + 3 + 6 + 24)
+    assert len(names) == draws.shape[2]
+    assert names[:11] == (
+        "sigma",
+        "v1.1",
+        "v3.1",
+        "v3.2",
+        "v3.3",
+        "beta.1.1",
+        "beta.1.2",
+        "beta.1.3",
+        "beta.2.1",
+        "beta.2.2",
+        "beta.2.3",
+    )
+    assert names[11] == "arr.1.1.1"
+    assert names[-1] == "arr.2.3.4"
+
+    col = {name: idx for idx, name in enumerate(names)}
+    np.testing.assert_array_equal(draws[:, :, col["sigma"]], scalar)
+    np.testing.assert_array_equal(draws[:, :, col["v1.1"]], vec1[:, :, 0])
+    for i in range(3):
+        np.testing.assert_array_equal(draws[:, :, col[f"v3.{i + 1}"]], vec3[:, :, i])
+    for i in range(2):
+        for j in range(3):
+            np.testing.assert_array_equal(
+                draws[:, :, col[f"beta.{i + 1}.{j + 1}"]],
+                chain_draw_base + 100.0 + 10.0 * (i + 1) + (j + 1),
+            )
+    for i in range(2):
+        for j in range(3):
+            for k in range(4):
+                np.testing.assert_array_equal(
+                    draws[:, :, col[f"arr.{i + 1}.{j + 1}.{k + 1}"]],
+                    chain_draw_base + 1000.0 + 100.0 * (i + 1) + 10.0 * (j + 1) + (k + 1),
+                )
+
+
+def test_peer_draws_matches_posteriordb_trace_draws_for_2d_models() -> None:
+    """Synthetic nutpie traces for `pdb_multinomial_hier` and `pdb_mv_regression_lkj` align via `trace_draws`."""
+    from types import SimpleNamespace
+
+    from apin_eval.posteriordb_targets import get_posteriordb_target
+
+    c, n = 2, 4
+    specs = {
+        "pdb_multinomial_hier": {
+            "mu_a": (3,),
+            "tau_a": (3,),
+            "z_a": (20, 3),
+            "beta": (3, 3),
+            "a": (20, 3),
+        },
+        "pdb_mv_regression_lkj": {
+            "alpha": (3,),
+            "beta": (3, 3),
+            "tau_u": (3,),
+            "L_u": (3, 3),
+            "z_u": (25, 3),
+            "sigma_y": (3,),
+            "L_y": (3, 3),
+            "L_cov_u": (3, 3),
+            "u": (25, 3),
+        },
+    }
+
+    for cid, var_shapes in specs.items():
+        target = get_posteriordb_target(cid)
+        expected_val: dict[str, float] = {}
+        arrays: dict[str, np.ndarray] = {}
+        code = 1.0
+        for var, shape in var_shapes.items():
+            arr = np.empty((c, n, *shape), dtype=np.float64)
+            for idx in np.ndindex(*shape):
+                dotted = f"{var}." + ".".join(str(i + 1) for i in idx)
+                expected_val[dotted] = code
+                arr[(slice(None), slice(None), *idx)] = code
+                code += 1.0
+            arrays[var] = arr
+
+        draws, names, div = _meter._peer_draws(SimpleNamespace(posterior=_make_fake_posterior(arrays), sample_stats=None))
+        assert div is None
+        assert all(p in names for p in target.param_names)
+
+        mapped = target.trace_draws(draws, names, bs=None)
+        assert mapped.shape == (c, n, len(target.param_names))
+        for j, pname in enumerate(target.param_names):
+            np.testing.assert_array_equal(mapped[:, :, j], np.full((c, n), expected_val[pname], dtype=np.float64))
+
+
+def test_nutpie_and_walnutpie_extract_draws_select_nd_param_names() -> None:
+    """`nutpie_adapter._extract_draws_from_trace` and `walnutpie_adapter._extract_walnutpie_draws` support dotted ND names."""
+    from types import SimpleNamespace
+
+    from apin_eval.baselines import nutpie_adapter, walnutpie_adapter
+
+    c, n = 2, 3
+    scalar = np.arange(c * n, dtype=np.float64).reshape(c, n) + 1.0
+    vec1 = (np.arange(c * n, dtype=np.float64).reshape(c, n) + 50.0)[..., None]
+    mat23 = np.empty((c, n, 2, 3), dtype=np.float64)
+    for i in range(2):
+        for j in range(3):
+            mat23[:, :, i, j] = 100.0 * (i + 1) + 10.0 * (j + 1) + np.arange(c * n, dtype=np.float64).reshape(c, n)
+
+    trace = SimpleNamespace(posterior=_make_fake_posterior({"sigma": scalar, "v1": vec1, "beta": mat23}))
+    requested = ["beta.2.1", "beta.1.3", "v1.1", "sigma"]
+    expected = np.column_stack(
+        [
+            mat23[:, :, 1, 0].reshape(-1),
+            mat23[:, :, 0, 2].reshape(-1),
+            vec1[:, :, 0].reshape(-1),
+            scalar.reshape(-1),
+        ]
+    )
+
+    np.testing.assert_array_equal(
+        nutpie_adapter._extract_draws_from_trace(trace, dim=len(requested), param_names=requested),
+        expected,
+    )
+    np.testing.assert_array_equal(
+        walnutpie_adapter._extract_walnutpie_draws(trace, dim=len(requested), param_names=requested),
+        expected,
+    )
+    # Legacy single-element (C, N, 1) variable selected by bare name still resolves cleanly.
+    np.testing.assert_array_equal(
+        nutpie_adapter._extract_draws_from_trace(trace, dim=1, param_names=["v1"]),
+        vec1.reshape(-1, 1),
+    )
+    with pytest.raises(KeyError, match="beta.9.9"):
+        nutpie_adapter._extract_draws_from_trace(trace, dim=1, param_names=["beta.9.9"])

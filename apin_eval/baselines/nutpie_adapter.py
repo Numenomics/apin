@@ -23,7 +23,7 @@ import numpy as np
 
 from ..contracts import AccessContract, RunSubmission
 from . import BaselineProtocolMetadata, TimingPolicy
-from ._meter import _trace_phase_costs
+from ._meter import _flatten_posterior, _select_posterior_draws, _trace_phase_costs
 
 
 class NutpieUnavailableError(RuntimeError):
@@ -81,14 +81,12 @@ def _extract_draws_from_trace(trace: Any, dim: int, param_names: Sequence[str] |
     if post is None:
         raise ValueError("nutpie trace missing `posterior` group")
     if param_names is not None:
-        cols = [np.asarray(post[name].values, dtype=np.float64).reshape(-1) for name in param_names]
-        return np.column_stack(cols)
+        return _select_posterior_draws(post, param_names)
     if "x" in post:
         arr = np.asarray(post["x"].values, dtype=np.float64)
         return arr.reshape(-1, dim)
-    # Concatenate all posterior data_vars
-    parts = [np.asarray(post[k].values, dtype=np.float64).reshape(-1, 1) if post[k].ndim <= 2 else np.asarray(post[k].values, dtype=np.float64).reshape(-1, int(np.prod(post[k].shape[2:]))) for k in post.data_vars]
-    return np.hstack(parts)
+    draws, _ = _flatten_posterior(post)
+    return draws.reshape(-1, draws.shape[-1])
 
 
 def _compile_nutpie_pyfunc(
