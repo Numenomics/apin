@@ -17,6 +17,7 @@ import numpy as np
 
 from ..contracts import AccessContract, RunSubmission
 from . import BaselineProtocolMetadata, ROOT, TimingPolicy, read_git_sha
+from ._meter import _flatten_posterior, _select_posterior_draws
 
 DEFAULT_UPSTREAM_WALNUTPIE = ROOT / "upstream" / "walnutpie"
 
@@ -105,10 +106,11 @@ def _extract_walnutpie_draws(result: Any, dim: int, param_names: Sequence[str] |
     post = getattr(result, "posterior", None)
     if post is not None:
         if param_names is not None:
-            cols = [np.asarray(post[n].values, dtype=np.float64).reshape(-1) for n in param_names]
-            return np.column_stack(cols)
+            return _select_posterior_draws(post, param_names)
         if "x" in post:
             return np.asarray(post["x"].values, dtype=np.float64).reshape(-1, dim)
+        draws, _ = _flatten_posterior(post)
+        return draws.reshape(-1, draws.shape[-1])
     raise ValueError(f"unsupported walnutpie result object: {type(result).__name__}")
 
 

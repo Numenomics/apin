@@ -296,6 +296,65 @@ def make_metered_compiled_model(peer: Any, meter_so: Path | str, real_so: Path |
     return template.with_data(**env)
 
 
+def _flatten_posterior(post: Any) -> tuple[Any, tuple[str, ...]]:
+    """Flatten an xarray/ArviZ `posterior` group into `(C, N, D)` draws and 1-based dotted Stan names.
+
+    Nutpie's Stan backend stores each Stan variable as a C-order `(chain, draw, *shape)` array where
+    `arr[c, n, i0, i1, ...]` corresponds to Stan's 1-based `var[i0 + 1, i1 + 1, ...]` (BridgeStan
+    name `var.{i0 + 1}.{i1 + 1}...`). Scalar variables (`ndim == 2`, `shape == (C, N)`) keep their
+    bare name `var`, while indexed variables (`ndim >= 3`, including length-1 trailing axes such as
+    `vector[1]` with shape `(C, N, 1)`) emit dotted 1-based multi-indices matching `arr.reshape(C, N, -1)`.
+    """
+    import numpy as np
+
+    var_names = post.data_vars if hasattr(post, "data_vars") else post.keys()
+    cols: list[Any] = []
+    names: list[str] = []
+    for var in var_names:
+        raw = post[var]
+        arr = np.asarray(raw.values if hasattr(raw, "values") else raw, dtype=np.float64)
+        if arr.ndim < 2:
+            raise ValueError(f"posterior variable {var!r} has shape {arr.shape}; expected at least (chains, draws)")
+        c, n = arr.shape[:2]
+        extra = arr.shape[2:]
+        cols.append(arr.reshape(c, n, -1))
+        if not extra:
+            names.append(str(var))
+        else:
+            names.extend(f"{var}." + ".".join(str(idx + 1) for idx in multi_idx) for multi_idx in np.ndindex(*extra))
+    if not cols:
+        raise ValueError("peer trace `posterior` group has no data variables")
+    return np.concatenate(cols, axis=2), tuple(names)
+
+
+def _select_posterior_draws(post: Any, param_names: Sequence[str]) -> Any:
+    """Select `(C * N, len(param_names))` columns by 1-based dotted Stan parameter names."""
+    import numpy as np
+
+    draws, names = _flatten_posterior(post)
+    flat = draws.reshape(-1, draws.shape[-1])
+    col_idx = {name: i for i, name in enumerate(names)}
+    selected: list[Any] = []
+    missing: list[str] = []
+    for name in param_names:
+        if name in col_idx:
+            selected.append(flat[:, col_idx[name]])
+        elif name in post:
+            raw = post[name]
+            arr = np.asarray(raw.values if hasattr(raw, "values") else raw, dtype=np.float64)
+            if arr.ndim >= 2 and int(np.prod(arr.shape[2:], dtype=int)) == 1:
+                selected.append(arr.reshape(-1))
+            else:
+                missing.append(name)
+        else:
+            missing.append(name)
+    if missing:
+        raise KeyError(f"parameters {missing} not found in posterior trace {names}")
+    if not selected:
+        return np.empty((flat.shape[0], 0), dtype=np.float64)
+    return np.column_stack(selected)
+
+
 def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, ...], int | None]:
     """`(C, N, D)` draws, flattened parameter names and divergences (`None` if unmeasured) from a nutpie-family trace."""
     del chains
@@ -304,21 +363,12 @@ def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, 
     post = getattr(trace, "posterior", None)
     if post is None:
         raise ValueError("peer trace has no `posterior` group")
-    cols: list[Any] = []
-    names: list[str] = []
-    for var in post.data_vars:
-        arr = np.asarray(post[var].values, dtype=np.float64)
-        c, n = arr.shape[:2]
-        flat = arr.reshape(c, n, -1)
-        cols.append(flat)
-        k = flat.shape[2]
-        names.extend([str(var)] if k == 1 else [f"{var}.{i + 1}" for i in range(k)])
-    draws = np.concatenate(cols, axis=2)
+    draws, names = _flatten_posterior(post)
     div: int | None = None
     stats = getattr(trace, "sample_stats", None)
     if stats is not None and "diverging" in stats:
         div = int(np.sum(np.asarray(stats["diverging"].values) > 0))
-    return draws, tuple(names), div
+    return draws, names, div
 
 
 def _trace_phase_costs(trace, *, cores=1):
