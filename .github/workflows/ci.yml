@@ -37,7 +37,7 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen
       - name: Cache BridgeStan source and precompiled headers
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.bridgestan
           key: bridgestan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('uv.lock') }}
