@@ -106,10 +106,8 @@ PDB_SPECS: list[dict[str, Any]] = [
         "num": NUM_DIR / "lotka_volterra.num",
         "data": APIN_ROOT / "models" / "data" / "hudson_lynx_hare.json",
         "c_trunc_count": 0,  # normal_lpdf in potential matches Stan untruncated normal
-        # Stan uses RK45 (rtol=1e-5, atol=1e-3, max_steps=500); native uses (1e-10, 1e-12, 100000).
-        # We verify both ODE solver agreement vs Stan AND internal FD gradient parity < 1e-7.
-        "tol": 5e-3,
-        "check_native_fd": True,
+        # Both Stan and native use RK45 (rtol=1e-5, atol=1e-3, max_steps=500), matching step-for-step.
+        "tol": 1e-10,
     },
 ]
 
