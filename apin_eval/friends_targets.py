@@ -1824,7 +1824,24 @@ def load_friends_reference_pool(
             }
             if "asinh_is_constant" in npz:
                 stats["is_constant"] = np.asarray(npz["asinh_is_constant"], dtype=bool)
+            if "asinh_radial_thr" in npz:
+                stats["radial_thr"] = np.asarray(npz["asinh_radial_thr"], dtype=np.float64)
             out["asinh_stats"] = stats
+        if any(k in npz for k in ("lin_corr", "lin_cov", "lin_whitener")):
+            lin_stats: dict[str, np.ndarray] = {}
+            if "lin_scale" in npz:
+                lin_stats["scale"] = np.asarray(npz["lin_scale"], dtype=np.float64)
+            elif "asinh_scales" in npz:
+                lin_stats["scale"] = np.asarray(npz["asinh_scales"], dtype=np.float64)
+            if "lin_corr" in npz:
+                lin_stats["corr"] = np.asarray(npz["lin_corr"], dtype=np.float64)
+            if "lin_cov" in npz:
+                lin_stats["cov"] = np.asarray(npz["lin_cov"], dtype=np.float64)
+            if "lin_whitener" in npz:
+                lin_stats["whitener"] = np.asarray(npz["lin_whitener"], dtype=np.float64)
+            if "lin_radial_thr" in npz:
+                lin_stats["radial_thr"] = np.asarray(npz["lin_radial_thr"], dtype=np.float64)
+            out["lin_stats"] = lin_stats
     if summary is not None:
         out["summary"] = summary
     return out
@@ -1996,19 +2013,39 @@ def load_or_bootstrap_friends_referee(
     chains = pool["chains"]
     d = int(chains.shape[-1])
     calib_asinh_stats = pool.get("asinh_stats")
+    calib_lin_stats = pool.get("lin_stats")
+    has_full_calib_stats = (calib_asinh_stats is not None) and (calib_lin_stats is not None)
+    ref_thresh: np.ndarray | None = None
     shrink_cov = False
     if shared_reference:
-        ref_calib = pool["pool_a"]
+        half = max(1, len(chains) // 2)
+        a_chains = chains[:half]
         ref_eval = pool["pool_b"]
-        null_chains = chains
+        if has_full_calib_stats:
+            ref_calib = pool["pool_a"]
+            null_chains = a_chains if len(a_chains) >= 2 else chains
+        elif len(a_chains) >= 4:
+            a_mid = len(a_chains) // 2
+            ref_calib = a_chains[:a_mid].reshape(-1, d)
+            null_chains = a_chains[a_mid:]
+            null_flat = null_chains.reshape(-1, d)
+            if null_flat.shape[0] >= 16:
+                ref_thresh = null_flat
+            shrink_cov = (ref_calib.shape[0] < d + 2) or (ref_calib.shape[0] < 10 * d)
+        else:
+            ref_calib = pool["pool_a"]
+            null_chains = chains
+            ref_thresh = ref_eval
+            shrink_cov = (ref_calib.shape[0] < d + 2) or (ref_calib.shape[0] < 10 * d)
     else:
         # Block mode reserves pool_b (chains[half:]) for disjoint risk pairs.
         # Keep ref_calib, ref_eval, and null_chains inside pool_a, and split chains
         # so null_chains is evaluated OUT-OF-SAMPLE relative to both ref_calib and ref_eval.
         half = max(1, len(chains) // 2)
         a_chains = chains[:half]
-        if calib_asinh_stats is not None:
-            # Precomputed full-pool-A asinh moments eliminate Marchenko-Pastur distortion.
+        if has_full_calib_stats:
+            # Both asinh_cov and lin_corr were precomputed from the full pre-thinning pool_a,
+            # eliminating Marchenko-Pastur and Hotelling leverage distortion in both whiteners.
             ref_calib = pool["pool_a"]
             if len(a_chains) >= 4:
                 a_mid = len(a_chains) // 2
@@ -2024,15 +2061,19 @@ def load_or_bootstrap_friends_referee(
                 ref_eval = pool["pool_a"]
                 null_chains = a_chains
         elif len(a_chains) >= 6:
-            k1 = len(a_chains) // 3
-            k2 = 2 * k1
-            c_part = a_chains[:k1].reshape(-1, d)
-            e_part = a_chains[k1:k2].reshape(-1, d)
-            n_part = a_chains[k2:]
+            # Disjoint 3-way split (calib, eval, null) so neither whitener nor radial thresholds
+            # have in-sample Hotelling leverage on ref_eval or null_chains.
+            n_calib = max(2, len(a_chains) // 3)
+            rest = a_chains[n_calib:]
+            mid = len(rest) // 2
+            c_part = a_chains[:n_calib].reshape(-1, d)
+            e_part = rest[:mid].reshape(-1, d)
+            n_part = rest[mid:]
             if e_part.shape[0] >= 64 and n_part.shape[0] >= 2:
                 ref_calib = c_part
                 ref_eval = e_part
                 null_chains = n_part
+                ref_thresh = n_part.reshape(-1, d)
             else:
                 a_mid = len(a_chains) // 2
                 ref_calib = a_chains[:a_mid].reshape(-1, d)
@@ -2056,12 +2097,14 @@ def load_or_bootstrap_friends_referee(
         n_draws=int(n_draws),
         ref_calib=ref_calib,
         ref_eval=ref_eval,
+        ref_thresh=ref_thresh,
         shared_reference=shared_reference,
         null_sampler=block_bootstrap_sampler(null_chains),
         secret=secret,
         n_null=n_null,
         null_seed=seed + 1,
         calib_asinh_stats=calib_asinh_stats,
+        calib_lin_stats=calib_lin_stats,
         shrink_cov=shrink_cov,
     )
 

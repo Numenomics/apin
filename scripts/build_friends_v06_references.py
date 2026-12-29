@@ -336,9 +336,10 @@ def build_one_reference(
     tail_b = (u_chains <= ref_q95[None, None, :]).mean(axis=1)
     tail_mcse = np.maximum(tail_a.std(axis=0, ddof=1), tail_b.std(axis=0, ddof=1)) / math.sqrt(c_ch)
 
-    # Precompute exact raw and asinh-space calibration moments from ALL pre-thinning pool_a draws
-    # (disjoint from pool_b) to eliminate Marchenko-Pastur distortion in WhitenedAsinhTransform.
-    from apin_eval.referee_v2 import AsinhTransform
+    # Precompute exact raw, asinh-space, and linear normal-score calibration moments from ALL
+    # pre-thinning pool_a draws (disjoint from pool_b) to eliminate Marchenko-Pastur and
+    # Hotelling leverage distortion in both WhitenedAsinhTransform and the linear whitener.
+    from apin_eval.referee_v2 import AsinhTransform, WhitenedAsinhTransform, fit_linear_calib_stats
 
     full_pool_a = u_chains[:half].reshape(-1, d)
     calib_mean = full_pool_a.mean(axis=0)
@@ -347,6 +348,19 @@ def build_one_reference(
     a_pool_a = asinh_fit.transform(full_pool_a)
     asinh_center = a_pool_a.mean(axis=0)
     asinh_cov = np.atleast_2d(np.cov(a_pool_a, rowvar=False))
+    asinh_wh = WhitenedAsinhTransform.fit(
+        full_pool_a[:4],
+        asinh_stats={
+            "medians": asinh_fit.medians,
+            "scales": asinh_fit.scales,
+            "is_constant": asinh_fit.is_constant,
+            "center": asinh_center,
+            "cov": asinh_cov,
+        },
+    )
+    z_pool_a = asinh_wh.transform(full_pool_a)
+    asinh_radial_thr = np.quantile(np.sqrt(np.sum(z_pool_a * z_pool_a, axis=1)), [0.05, 0.5, 0.95])
+    lin_fit = fit_linear_calib_stats(full_pool_a, asinh=asinh_fit)
 
     # Thin chains cleanly for compact storage while retaining >= 500 draws per half when possible.
     max_npz_bytes = 4_000_000
@@ -376,6 +390,10 @@ def build_one_reference(
             asinh_is_constant=asinh_fit.is_constant,
             asinh_center=asinh_center,
             asinh_cov=asinh_cov.astype(np.float32),
+            asinh_radial_thr=asinh_radial_thr,
+            lin_scale=lin_fit["scale"],
+            lin_corr=lin_fit["corr"].astype(np.float32),
+            lin_radial_thr=lin_fit["radial_thr"],
             ref_mean=ref_mean,
             ref_sd=ref_sd,
             ref_q05=ref_q05,

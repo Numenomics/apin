@@ -272,6 +272,44 @@ def _weighted_corr(s: np.ndarray, w: np.ndarray | None) -> np.ndarray:
     return np.where(denom > 0.0, cov / np.where(denom > 0.0, denom, 1.0), 0.0)
 
 
+def fit_linear_calib_stats(
+    ref_calib: np.ndarray,
+    *,
+    asinh: AsinhTransform | None = None,
+    shrink_cov: bool = False,
+) -> dict[str, np.ndarray]:
+    """Fit robust linear whitening statistics (MAD scale, normal-score correlation, radial quantiles).
+
+    Automatically applies Ledoit-Wolf shrinkage when `shrink_cov=True` or `M < 10 * D` to prevent
+    Marchenko-Pastur eigenvalue distortion in the linear whitener.
+    """
+    x = np.asarray(ref_calib, dtype=np.float64)
+    if x.ndim != 2 or x.shape[0] < 4:
+        raise ValueError(f"ref_calib must be (M>=4, D), got {x.shape}")
+    tr = AsinhTransform.fit(x) if asinh is None else asinh
+    lin_scale = tr.scales.copy()
+    y = (x - tr.medians[None, :]) / lin_scale[None, :]
+    ns = _normal_scores(y, None)
+    use_shrink = shrink_cov or (x.shape[0] < 10 * x.shape[1])
+    if use_shrink:
+        c_ns = _ledoit_wolf_cov(ns)
+        sd_ns = np.sqrt(np.maximum(np.diag(c_ns), 1e-30))
+        r_ns = np.atleast_2d(c_ns / np.outer(sd_ns, sd_ns))
+    else:
+        r_ns = np.atleast_2d(_weighted_corr(ns, None))
+    r_ns = 0.5 * (r_ns + r_ns.T)
+    ev_r, evec_r = np.linalg.eigh(r_ns)
+    whitener = (evec_r / np.sqrt(np.maximum(ev_r, 1e-6))[None, :]) @ evec_r.T
+    lin_radial = np.linalg.norm(y @ whitener, axis=1)
+    radial_thr = np.quantile(lin_radial, [0.05, 0.5, 0.95])
+    return {
+        "scale": lin_scale,
+        "corr": r_ns,
+        "whitener": whitener,
+        "radial_thr": radial_thr,
+    }
+
+
 def _quantiles_on_grid(proj: np.ndarray, w: np.ndarray | None, probs: np.ndarray) -> np.ndarray:
     """(G, K) weighted quantiles of each column of `proj` at `probs` (lower inverse CDF)."""
     n, k = proj.shape
@@ -792,6 +830,7 @@ class RefereeV2:
         null_seed: int = 0,
         shared_reference: bool = True,
         calib_asinh_stats: Mapping[str, np.ndarray] | None = None,
+        calib_lin_stats: Mapping[str, np.ndarray] | None = None,
         shrink_cov: bool = False,
         ref_thresh: np.ndarray | None = None,
     ) -> RefereeV2:
@@ -843,24 +882,57 @@ class RefereeV2:
             thresh_x = calib
             z_thresh = z_calib
 
-        radial = np.sqrt(np.sum(z_thresh * z_thresh, axis=1))
-        radial_thr = np.quantile(radial, [0.05, 0.5, 0.95])
+        if ref_thresh is None and calib_asinh_stats is not None and "radial_thr" in calib_asinh_stats:
+            radial_thr = np.asarray(calib_asinh_stats["radial_thr"], dtype=np.float64)
+            if radial_thr.shape != (3,):
+                raise ValueError(f"calib_asinh_stats['radial_thr'] must have shape (3,), got {radial_thr.shape}")
+        else:
+            radial = np.sqrt(np.sum(z_thresh * z_thresh, axis=1))
+            radial_thr = np.quantile(radial, [0.05, 0.5, 0.95])
+
         # Robust linear whitening (median, MAD scale, normal-score correlation) for Mahalanobis-type
         # radii: exact for Gaussians and finite for infinite-variance targets.
-        lin_scale = transform.asinh.scales.copy()
-        y_calib = (calib - transform.asinh.medians[None, :]) / lin_scale[None, :]
-        ns_calib = _normal_scores(y_calib, None)
-        if shrink_cov:
-            c_ns = _ledoit_wolf_cov(ns_calib)
-            sd_ns = np.sqrt(np.maximum(np.diag(c_ns), 1e-30))
-            r_ns = np.atleast_2d(c_ns / np.outer(sd_ns, sd_ns))
+        if calib_lin_stats is not None:
+            lin_scale = np.asarray(
+                calib_lin_stats["scale"] if "scale" in calib_lin_stats else transform.asinh.scales,
+                dtype=np.float64,
+            ).copy()
+            if lin_scale.shape != (d,):
+                raise ValueError(f"calib_lin_stats['scale'] must have shape ({d},), got {lin_scale.shape}")
+            if "whitener" in calib_lin_stats:
+                lin_whitener = np.atleast_2d(np.asarray(calib_lin_stats["whitener"], dtype=np.float64))
+            elif "corr" in calib_lin_stats:
+                r_ns = np.atleast_2d(np.asarray(calib_lin_stats["corr"], dtype=np.float64))
+                ev_r, evec_r = np.linalg.eigh(0.5 * (r_ns + r_ns.T))
+                lin_whitener = (evec_r / np.sqrt(np.maximum(ev_r, 1e-6))[None, :]) @ evec_r.T
+            elif "cov" in calib_lin_stats:
+                c_lin = np.atleast_2d(np.asarray(calib_lin_stats["cov"], dtype=np.float64))
+                sd_lin = np.sqrt(np.maximum(np.diag(c_lin), 1e-30))
+                r_ns = np.atleast_2d(c_lin / np.outer(sd_lin, sd_lin))
+                ev_r, evec_r = np.linalg.eigh(0.5 * (r_ns + r_ns.T))
+                lin_whitener = (evec_r / np.sqrt(np.maximum(ev_r, 1e-6))[None, :]) @ evec_r.T
+            else:
+                raise ValueError("calib_lin_stats must provide 'corr', 'cov', or 'whitener'")
+            if lin_whitener.shape != (d, d):
+                raise ValueError(f"linear whitener must have shape ({d}, {d}), got {lin_whitener.shape}")
+            if ref_thresh is None and "radial_thr" in calib_lin_stats:
+                lin_thr = np.asarray(calib_lin_stats["radial_thr"], dtype=np.float64)
+                if lin_thr.shape != (3,):
+                    raise ValueError(f"calib_lin_stats['radial_thr'] must have shape (3,), got {lin_thr.shape}")
+            else:
+                y_thresh = (thresh_x - transform.asinh.medians[None, :]) / lin_scale[None, :]
+                lin_radial = np.linalg.norm(y_thresh @ lin_whitener, axis=1)
+                lin_thr = np.quantile(lin_radial, [0.05, 0.5, 0.95])
         else:
-            r_ns = np.atleast_2d(_weighted_corr(ns_calib, None))
-        ev_r, evec_r = np.linalg.eigh(0.5 * (r_ns + r_ns.T))
-        lin_whitener = (evec_r / np.sqrt(np.maximum(ev_r, 1e-6))[None, :]) @ evec_r.T
-        y_thresh = (thresh_x - transform.asinh.medians[None, :]) / lin_scale[None, :]
-        lin_radial = np.linalg.norm(y_thresh @ lin_whitener, axis=1)
-        lin_thr = np.quantile(lin_radial, [0.05, 0.5, 0.95])
+            lin_fit = fit_linear_calib_stats(calib, asinh=transform.asinh, shrink_cov=shrink_cov)
+            lin_scale = lin_fit["scale"]
+            lin_whitener = lin_fit["whitener"]
+            if ref_thresh is not None:
+                y_thresh = (thresh_x - transform.asinh.medians[None, :]) / lin_scale[None, :]
+                lin_radial = np.linalg.norm(y_thresh @ lin_whitener, axis=1)
+                lin_thr = np.quantile(lin_radial, [0.05, 0.5, 0.95])
+            else:
+                lin_thr = lin_fit["radial_thr"]
 
         names = [f"radial_le_q{q:02d}" for q in (5, 50)] + ["radial_gt_q95"]
         names += [f"linear_radial_le_q{q:02d}" for q in (5, 50)] + ["linear_radial_gt_q95"]
@@ -1434,6 +1506,7 @@ __all__ = [
     "build_frontier_referee",
     "conformal_threshold",
     "evaluate_replicates",
+    "fit_linear_calib_stats",
     "funnel_neck_indicators",
     "gaussian_mixture_log_joint",
     "kaplan_meier_rmst",
