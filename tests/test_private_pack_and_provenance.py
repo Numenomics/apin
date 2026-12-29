@@ -1135,6 +1135,67 @@ def test_b2_rerun_counting_ledger_hash_time_ordering_and_in_memory_seal_check(tm
     with pytest.raises(ProvenanceError, match="post-run eval ledger rejected"):
         co.collect(p1, early_shards, shard_dir=dir_post)
 
+    # Post-#142 invariant: a peer crash on a private plan MUST be rejected even when require_complete=False,
+    # and passing allow_peer_failures=True on a private plan also fails closed!
+    p_crash = co.make_plan(
+        ["priv_test_alpha"],
+        ["numenomics", "nutpie"],
+        split=PRIMARY_PRIVATE_SPLIT,
+        pack_dir=pack_dir,
+        n_seeds=1,
+        n_shards=1,
+        n_draws=200,
+        n_null=40,
+        release_batch_id="batch-peer-crash",
+        numenomics_git_sha="deadbeef1234",
+    )
+
+    def _crashing_peer_runner(cell: co.Cell, _plan: Any, _bundle_dir: Path, _cpus: Any) -> dict[str, Any]:
+        if cell.method == "nutpie":
+            return {
+                "status": "crash",
+                "draws": None,
+                "wall_seconds": 0.05,
+                "evals": 0,
+                "error": "simulated peer crash",
+                "numenomics_git_sha": "deadbeef1234",
+                "worker_sha256": "b" * 64,
+            }
+        rng = np.random.default_rng(cell.seed * 19 + 1)
+        ref = pack.get_target(cell.case_id).load_reference_target()
+        flat = ref.chains.reshape(-1, ref.chains.shape[-1])
+        draws = flat[rng.integers(0, len(flat), size=(2, 100))]
+        return {
+            "status": "ok",
+            "draws": draws,
+            "constrained": True,
+            "wall_seconds": 0.1,
+            "evals": 300,
+            "numenomics_git_sha": "deadbeef1234",
+            "worker_sha256": "b" * 64,
+        }
+
+    dir_crash = tmp_path / "shards_peer_crash"
+    dir_crash.mkdir()
+    crash_shard_doc = {
+        **{k: v for k, v in p_crash.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(p_crash, 0)],
+    }
+    res_crash = co.run_worker(
+        crash_shard_doc,
+        tmp_path / "work_peer_crash",
+        method_runner=_crashing_peer_runner,
+        probe=lambda: 0.05,
+        pairs=[(0, 1)],
+    )
+    (dir_crash / "shard_000.json").write_bytes(co.dump_run(res_crash))
+    compute_raw_shard_checksums(dir_crash)
+    with pytest.raises(ValueError, match="runtime failure"):
+        co.collect(p_crash, [res_crash], require_complete=False, shard_dir=dir_crash)
+    with pytest.raises(ProvenanceError, match="cannot permit peer failures on private holdout plans"):
+        co.collect(p_crash, [res_crash], require_complete=False, allow_peer_failures=True, shard_dir=dir_crash)
+
 
 # ---------------------------------------------------------------------------
 # 4. 4-Point Provenance Contract (Anti-P0-1, Anti-P0-2, Anti-P0-3 / B3 / B4)
