@@ -290,7 +290,7 @@ const tableHead = (v, first, ids) => `<thead><tr><th scope="col">${first}</th>${
   `<th scope="col" class="${divider(v, i)}">${columnName(v, id)}</th>`).join("")}</tr></thead>`;
 const absent = (v, i, text = "N/A", title = "") => `<td class="absent${divider(v, i)}"${title ? ` title="${title}"` : ""}>${text}</td>`;
 const dagger = (label = "") => `<span class="dagger"${label ? ` role="img" aria-label="${label}"` : ""}>†</span>`;
-const failedRuns = (m) => { const { k, n } = cleanRuns([m]); return n > 0 && k < n; };
+const failedRuns = (m) => EvalResults.diagnosticHealth([m]).warnings > 0;
 
 function scoreCells(v, r, ids) {
   const values = ids.map((id) => valueOf(r.methods[id], v.key));
@@ -300,7 +300,16 @@ function scoreCells(v, r, ids) {
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
     if (values[i] == null) return absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
     const { k, n } = cleanRuns([m]);
-    return `<td class="${divider(v, i)}" title="${n ? `${k} of ${n} runs clean` : "Diagnostics not recorded"}"
+    const { runs, warnings } = EvalResults.diagnosticHealth([m]);
+    const divsUnrep = Boolean(m.divs_unreported || m.apin?.divs_unreported);
+    const title = n
+      ? `${k} of ${n} runs clean`
+      : warnings > 0
+        ? `${warnings} of ${runs} runs failed diagnostics${divsUnrep ? "; divergences not reported" : ""}`
+        : divsUnrep
+          ? "Divergences not reported"
+          : "Diagnostics not recorded";
+    return `<td class="${divider(v, i)}" title="${title}"
       ${tint(best > 0 ? values[i] / best : 0)}>${failedRuns(m) ? dagger("Some runs failed diagnostics") : ""}${fmt(values[i], v.key)}</td>`;
   }).join("");
 }
@@ -338,6 +347,8 @@ function warning(m) {
   if (legacy(m)) return "incomplete";
   const { k, n } = cleanRuns([m]);
   if (n) return k < n ? `${k}/${n}` : "";
+  const { runs, warnings } = EvalResults.diagnosticHealth([m]);
+  if (warnings > 0) return `${warnings}/${runs} failed`;
   return m.gpu && m.max_rhat > 1.05 ? "R̂ " + m.max_rhat.toFixed(2) : "";
 }
 function number(m, k, note = "") {
@@ -429,7 +440,10 @@ function fieldTable(v, entries, fields) {
     <tbody>${entries.map(([id, m]) => `<tr><th scope="row">${fullName(v, id)}</th>${used.map(([k, , show]) => {
       const x = isInfinite(m, k) ? Infinity : m[k];
       const bad = (k === "max_rhat" && x > 1.05) || (k === "divs" && x > 0);
-      return `<td class="${bad ? "alert" : ""}">${x == null ? "–" : typeof show === "function" ? show(x) : esc(fmt(x, show ?? k))}</td>`;
+      const cellText = x == null
+        ? (k === "divs" && (m.divs_unreported || m.apin?.divs_unreported) ? "n/a" : "–")
+        : typeof show === "function" ? show(x) : esc(fmt(x, show ?? k));
+      return `<td class="${bad ? "alert" : ""}">${cellText}</td>`;
     }).join("")}</tr>`).join("")}</tbody></table>`);
 }
 const fold = (id, title, body) => (body ? `<details data-fold="${id}"><summary>${title}</summary>${body}</details>` : "");
@@ -457,9 +471,12 @@ function runTable(v, entries) {
   const at = (seeds, k, i, show = k) => fmt(seeds[k]?.[i], show);
   const body = entries.flatMap(([id, m]) => (m.seeds?.diag_clean ?? []).map((flag, i) => {
     const n = m.seeds.rung?.[i] == null ? null : EvalResults.iidSize(m.seeds.rung[i], m.n_draws);
+    const divsUnrep = Boolean(m.divs_unreported || m.apin?.divs_unreported);
+    const divCell = m.seeds.divs?.[i] == null && divsUnrep ? "n/a" : at(m.seeds, "divs", i);
+    const diagLabel = flag === false ? "Failed" : divsUnrep ? "n/a" : flag == null ? "Not recorded" : "Clean";
     return `<tr><th scope="row">${fullName(v, id)}, run ${i + 1}</th><td>${at(m.seeds, "bias_ess", i)}</td><td>${n == null ? "–" : n ? fmt(n, "count") : "none"}</td>
-      <td>${at(m.seeds, "max_rhat", i)}</td><td>${at(m.seeds, "divs", i)}</td><td>${at(m.seeds, "pareto_k", i)}</td><td>${at(m.seeds, "kish_ess", i, "count")}</td>
-      <td class="${flag === false ? "alert" : ""}">${flag == null ? "Not recorded" : flag ? "Clean" : "Failed"}</td></tr>`;
+      <td>${at(m.seeds, "max_rhat", i)}</td><td>${divCell}</td><td>${at(m.seeds, "pareto_k", i)}</td><td>${at(m.seeds, "kish_ess", i, "count")}</td>
+      <td class="${flag === false ? "alert" : ""}">${diagLabel}</td></tr>`;
   }));
   return body.length && scroller(`<table class="plain"><thead><tr>${["Run", "Bias-ESS", "Matches i.i.d. at", "R̂", "Divergences", "Pareto k̂", "Kish ESS", "Diagnostics"]
     .map((t) => `<th scope="col">${t}</th>`).join("")}</tr></thead><tbody>${body.join("")}</tbody></table>`);
@@ -706,7 +723,9 @@ function budgetStrip(budget) {
 function provenance(data) {
   const { host = {}, engine = {}, gpu = {}, budget, scoring } = data.provenance ?? {};
   const sha = engine.git_sha ?? engine.numenomics_git_sha ?? data.numenomics_git_sha;
-  const cores = host.cpu_cores ?? host.physical_cores ?? host.cpu_count;
+  const cores = host.host_physical_cores !== undefined
+    ? host.host_physical_cores
+    : (host.cpu_cores ?? host.physical_cores ?? host.cpu_count);
   const device = host.gpu_model || gpu.nvidia_smi?.split(",")[0];
   const seeds = data.paper_evals?.n_seeds;
   const facts = [

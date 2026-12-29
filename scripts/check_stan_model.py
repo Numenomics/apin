@@ -1574,13 +1574,22 @@ def run_cmdstan_head_to_head(
             f"CmdStan returned draws shape {draws_arr.shape}, expected ({expected_rows}, {len(param_names)})"
         )
     chains_3d = draws_arr.reshape(int(chains), int(draws), len(param_names))
+    sampling_evals = (
+        metrics.sampling_leapfrog_evals
+        if getattr(metrics, "sampling_leapfrog_evals", None) is not None
+        else (
+            metrics.sampling_evals
+            if getattr(metrics, "sampling_evals", None) is not None
+            else metrics.total_evals
+        )
+    )
     diag = compute_sampler_diagnostics(
         chains_3d,
         compile_s=metrics.compile_seconds,
         sampling_s=metrics.sample_seconds,
         divergences=metrics.divergences,
         warmup_s=metrics.warmup_seconds,
-        sampling_evals=metrics.total_evals,
+        sampling_evals=sampling_evals,
         total_evals=None,  # save_warmup=0: CmdStan CSV records post-warmup leapfrogs only
         param_names=param_names,
     )

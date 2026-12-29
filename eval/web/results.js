@@ -420,11 +420,15 @@ const EvalResults = (() => {
     for (const key of ["time_s", "max_rhat", "divs", "min_ess"]) {
       out[key] = finiteNum(cell[key]) ?? out[key];
     }
-    out.gate = cell.diag_clean ?? convergence(out.max_rhat, out.divs);
+    const divsUnreported = Boolean(cell.divs_unreported || apin?.divs_unreported);
+    if (divsUnreported) out.divs_unreported = true;
+    out.gate = divsUnreported
+      ? (cell.diag_clean === false ? false : null)
+      : (cell.diag_clean ?? convergence(out.max_rhat, out.divs));
     out.evals = posNum(apin?.evals) ?? posNum(cell.evals) ?? out.evals;
     for (const key of ["n_rel", "diag_clean", "rung", "bias_ess", "pareto_k", "kish_ess"])
       if (seeds[key]) out.seeds[key] = seeds[key];
-    if (seeds.diag_clean) out.gate = diagnosticGate(seeds.diag_clean);
+    if (seeds.diag_clean) out.gate = diagnosticGate(seeds.diag_clean, divsUnreported);
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
     const bias = finiteNum(apin?.bias_ess) ?? out.min_ess;
     const nDraws = posNum(apin?.n_draws ?? cell.n_draws) ?? defaultNDraws;
@@ -645,7 +649,8 @@ const EvalResults = (() => {
     return key && measure(m, key) == null ? "missing" : "ok";
   }
   const outcomeLabels = { ok: "Completed", incomplete: "Incomplete (legacy)", missing: "—" };
-  function diagnosticGate(values) {
+  function diagnosticGate(values, divsUnreported = false) {
+    if (divsUnreported) return values.some((x) => x === false) ? false : null;
     const measured = values.filter((x) => typeof x === "boolean");
     return measured.length ? measured.every(Boolean) : null;
   }
@@ -661,11 +666,13 @@ const EvalResults = (() => {
       // Never match a histogram of rungs to ordered diagnostics in a legacy archive.
       const seeds = m?.seeds?.diag_clean !== undefined ? m.seeds : m;
       if (seeds?.diag_clean === undefined) continue;
+      const divsUnrep = Boolean(m?.divs_unreported || m?.apin?.divs_unreported);
       const flags = [seeds.diag_clean].flat();
       for (const [i, flag] of flags.entries()) {
         runs++;
         if (flag === false) warnings++;
-        if (flag !== true) continue;
+        // Never credit a run as divergence-free "clean" when divergences are unreported.
+        if (divsUnrep || flag !== true) continue;
         clean++;
         const at = (key) => Array.isArray(seeds[key]) ? seeds[key][i] : seeds[key];
         const rung = at("rung");
@@ -775,7 +782,7 @@ const EvalResults = (() => {
             timeout_count: a.timeout_count,
             max_rhat: maxRhat,
             divs,
-            gate: a.seed_diag_clean ? diagnosticGate(a.seed_diag_clean) : convergence(maxRhat, divs),
+            gate: a.seed_diag_clean ? diagnosticGate(a.seed_diag_clean, Boolean(a.divs_unreported)) : (a.divs_unreported ? null : convergence(maxRhat, divs)),
             seeds: Object.fromEntries(Object.entries(a).filter(([key]) => key.startsWith("seed_"))
               .map(([key, value]) => [key.slice(5), value])),
             debiased_bias_ess: a.bias_ess?.debiased_bias_ess ?? a.debiased_bias_ess,
@@ -807,6 +814,8 @@ const EvalResults = (() => {
             compile_s: a.median_compile_s,
             rmst_s: a.rmst_s,
             ...(a.evals_source ? { evals_source: a.evals_source } : {}),
+            ...(a.evals_scope ? { evals_scope: a.evals_scope } : {}),
+            ...(a.divs_unreported ? { divs_unreported: true } : {}),
             ...(gradEvals !== null ? { median_grad_evals: gradEvals } : {}),
             ...(densityEvals !== null ? { median_density_evals: densityEvals } : {}),
             routing_kernel: Object.entries(a.routing?.kernel ?? {})
@@ -814,7 +823,13 @@ const EvalResults = (() => {
               .join("+"),
             predictive: a.predictive_summary,
           };
-          return [canonical(id), { apin, min_ess: bias, time_s: wall, evals }];
+          return [canonical(id), {
+            apin,
+            min_ess: bias,
+            time_s: wall,
+            evals,
+            ...(a.divs_unreported ? { divs_unreported: true } : {}),
+          }];
         }),
       );
       return { target, suite: doc.hardware_profile + "/" + doc.split, methods };
@@ -1394,9 +1409,11 @@ const EvalResults = (() => {
     return Math.abs(own - peer - pair.mean_diff) <= 1e-6 * Math.max(1, Math.abs(own - peer)) ? pair : null;
   }
 
-  // Runs with a recorded verdict. A sampler that reports no diagnostic has n = 0.
+  // Runs with a recorded full cleanliness verdict. Samplers without divergence reporting
+  // (`divs_unreported`) are unknown / n/a (`n = 0`) rather than falsely credited as clean.
   function cleanRuns(cells) {
-    const { clean, warnings } = diagnosticHealth(cells);
+    const measurable = cells.filter((m) => !(m?.divs_unreported || m?.apin?.divs_unreported));
+    const { clean, warnings } = diagnosticHealth(measurable);
     return { k: clean, n: clean + warnings };
   }
 

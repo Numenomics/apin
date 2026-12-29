@@ -850,7 +850,9 @@ def test_b4_s3_s4_cmdstan_fairness_and_constraining_timer_included(
                 n_draws=160,
                 divergences=0,
                 protocol=proto,
-                total_evals=1000,
+                total_evals=None,
+                sampling_leapfrog_evals=1000,
+                evals_scope="sampling_only",
                 warmup_seconds=0.3,
                 sampling_seconds=0.5,
             ),
@@ -876,6 +878,8 @@ def test_b4_s3_s4_cmdstan_fairness_and_constraining_timer_included(
     assert cs_diag["toolchain_prewarm_s"] == pytest.approx(0.25)
     assert cs_diag["save_warmup"] is False
     assert cs_diag["pinned_cpus"] == [0, 2]
+    assert cs_diag["sampling_evals"] == 1000
+    assert cs_diag["total_evals"] is None
 
     # S4: verify `_run_stan_bench_fallback` stops `sampling_s` AFTER constraining draws AND uses exact `timeout`
     fake_sb = tmp_path / "stan_bench"

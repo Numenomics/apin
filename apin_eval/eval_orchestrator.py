@@ -39,9 +39,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +97,7 @@ _COLLECTED_BUDGET_KEYS: tuple[str, ...] = (
     "peer_max_evals",
     "peer_timeout_seconds",
     "package_defaults",
+    "nutpie_package_defaults",
     "block_split_ref",
 )
 
@@ -242,6 +245,7 @@ def make_plan(
     sandbox: str = "strict",
     split: str | None = None,
     block_split_ref: bool = False,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block.
 
@@ -303,6 +307,9 @@ def make_plan(
         "shards": {str(s): [b for b in range(len(blocks)) if b % n_shards == s] for s in range(n_shards)},
     }
     body["plan_id"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+    # Shared batch/session identifier across all shards of this plan; derived deterministically
+    # from `plan_id` when omitted so `make_plan` remains reproducible unless overridden.
+    body["session_id"] = str(session_id).strip() if session_id else f"plan-{body['plan_id']}"
     return body
 
 
@@ -665,6 +672,7 @@ class CellBudget:
     peer_max_evals: int = DEFAULT_PEER_MAX_EVALS
     peer_timeout_seconds: float = DEFAULT_PEER_TIMEOUT_SECONDS
     package_defaults: bool = False
+    nutpie_package_defaults: bool = False
     numenomics_worker: str | None = None
     numenomics_config: str | None = None
 
@@ -689,6 +697,7 @@ class CellBudget:
             peer_max_evals=int(budget.get("peer_max_evals", DEFAULT_PEER_MAX_EVALS)),
             peer_timeout_seconds=float(budget.get("peer_timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS)),
             package_defaults=bool(budget.get("package_defaults", False)),
+            nutpie_package_defaults=bool(budget.get("nutpie_package_defaults", False)),
             numenomics_worker=budget.get("numenomics_worker"),
             numenomics_config=budget.get("numenomics_config"),
         )
@@ -903,15 +912,29 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         from .baselines import nutpie_adapter, walnutpie_adapter
 
         fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
+        if m == "nutpie":
+            # Match the standard practitioner schedule (4 x (1,000 warmup + 1,000 draws))
+            # across nutpie, CmdStan, Stanli, and NumPyro; nutpie's upstream default is
+            # 6 x (400 + 1,000), which is only used if `nutpie_package_defaults=True`.
+            use_nutpie_defaults = bool(req.get("nutpie_package_defaults", False))
+            peer_chains = None if use_nutpie_defaults else n_chains
+            peer_draws = None if use_nutpie_defaults else draws_per_chain
+            peer_tune = None if use_nutpie_defaults else warmup
+        else:
+            # WALNUTS matches n_chains x draws_per_chain post-warmup while keeping its native
+            # adaptive warmup (50..1,000) under `package_defaults=True`.
+            peer_chains = n_chains
+            peer_draws = draws_per_chain
+            peer_tune = None if package_defaults else warmup
         r = fn(
             case_id=case_id,
             stan_file=stan_file,
             data_file=data_file,
             real_so=real_so,
             max_evals=peer_max_evals,
-            chains=None if package_defaults else n_chains,
-            draws=None if package_defaults else draws_per_chain,
-            tune=None if package_defaults else warmup,
+            chains=peer_chains,
+            draws=peer_draws,
+            tune=peer_tune,
             seed=seed,
             run_id=cell_seed,
             cpu_cores_pinned=threads,
@@ -1108,8 +1131,7 @@ def _run_isolated_inproc_peer(
     py_path = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{py_path}" if py_path else str(repo_root)
     env["RAYON_NUM_THREADS"] = str(max(1, int(cb.threads)))
-    if int(cb.threads) > 1:
-        env["STAN_NUM_THREADS"] = str(int(cb.threads))
+    env["STAN_NUM_THREADS"] = str(max(1, int(cb.threads)))
     # Multi-chain peers (nutpie, walnutpie, stanli, JAX) parallelize across chains; always keep
     # per-chain BLAS/OpenMP single-threaded to avoid N x nproc oversubscription on cpu-N.
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -1138,6 +1160,7 @@ def _run_isolated_inproc_peer(
                     "seed": int(cb.seed),
                     "peer_max_evals": int(cb.peer_max_evals),
                     "package_defaults": bool(cb.package_defaults),
+                    "nutpie_package_defaults": bool(cb.nutpie_package_defaults),
                 }
             ),
             encoding="utf-8",
@@ -1452,22 +1475,32 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
                 draws = arr.reshape(eff_chains, arr.shape[0] // eff_chains, arr.shape[1])
             else:
                 draws = arr[None] if arr.ndim == 2 else arr
-        evals = int((sub.oracle_counts or {}).get("log_density_gradient", 0))
-        return {
+        total_evals = getattr(_metrics, "total_evals", None)
+        if total_evals is None and sub.oracle_counts and "log_density_gradient" in sub.oracle_counts:
+            total_evals = sub.oracle_counts["log_density_gradient"]
+        evals_scope = getattr(_metrics, "evals_scope", None) or (
+            "warmup_and_sampling" if total_evals is not None else "sampling_only"
+        )
+        sampling_lf = getattr(_metrics, "sampling_leapfrog_evals", None)
+        out_cs: dict[str, Any] = {
             "status": sub.status,
             "draws": draws,
             "constrained": bool(pdb),
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": compile_s,
             "total_seconds": float(compile_s + sub.wall_seconds),
-            "evals": evals,
-            "grad_evals": evals,
+            "evals": int(total_evals) if total_evals is not None else None,
+            "grad_evals": int(total_evals) if total_evals is not None else None,
             "density_evals": 0,
             "divergences": int(_metrics.divergences) if getattr(_metrics, "divergences", None) is not None else None,
             "evals_source": "cmdstan_leapfrog_csv",
+            "evals_scope": evals_scope,
             **_phase_costs(_metrics),
             "error": sub.error,
         }
+        if sampling_lf is not None:
+            out_cs["sampling_leapfrog_evals"] = int(sampling_lf)
+        return out_cs
     raise ValueError(f"unknown peer method {m!r}")
 
 
@@ -1489,7 +1522,7 @@ def _efficiency(row: Mapping[str, Any], *, n_draws: int) -> dict[str, float]:
         if ess is not None and wall > 0:
             out[name] = ess / wall
     # Not `grad_evals`: the meter misses the gradients white-box Cascade takes on its own density.
-    if bulk is not None and row["evals"] > 0:
+    if bulk is not None and (row.get("evals") or 0) > 0:
         out["ess_bulk_per_1k_evals"] = 1000.0 * bulk / row["evals"]
     if row.get("sampling_evals") and n_draws > 0:
         out["evals_per_draw"] = row["sampling_evals"] / n_draws
@@ -1507,10 +1540,11 @@ def score_cell(
     """Compact scored row: z draws mapped to the target space, then Referee v2."""
     draws = raw.get("draws")
     status = str(raw.get("status", "crash"))
+    raw_evals = raw.get("evals")
     row: dict[str, Any] = {
         "status": status,
         "wall_seconds": float(raw.get("wall_seconds") or 0.0),
-        "evals": int(raw.get("evals") or 0),
+        "evals": None if (raw_evals is None and "evals" in raw) else int(raw_evals or 0),
         "error": (raw.get("error") or None) and str(raw["error"])[:200],
     }
     for key in _PHASE_FIELDS:
@@ -1531,6 +1565,10 @@ def score_cell(
         row["total_seconds"] = round(float(raw["compile_seconds"]) + float(row["wall_seconds"]), 4)
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
+    if raw.get("evals_scope"):
+        row["evals_scope"] = str(raw["evals_scope"])
+    if raw.get("sampling_leapfrog_evals") is not None:
+        row["sampling_leapfrog_evals"] = int(raw["sampling_leapfrog_evals"])
     if raw.get("access_contract"):
         row["access_contract"] = str(raw["access_contract"])
     if raw.get("worker_reported_evals") is not None:
@@ -1605,6 +1643,10 @@ def score_cell(
 
         inc_w = bool(raw.get("incremental_weights", False))
         m_name = str(method or raw.get("method") or "")
+        # Require divergence counts for all HMC/NUTS/WALNUTS backends so missing divergences
+        # never produce `diag_clean=True`. For `walnutpie` (whose API structurally omits
+        # divergences), `divergences=None` yields `diag_clean=None` (unknown/n/a) when
+        # converged and `diag_clean=False` when R-hat fails, alongside `divs_unreported=True`.
         req_div = (
             m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
             or _is_numenomics_method(m_name)
@@ -1645,6 +1687,7 @@ def run_worker(
     method_runner: MethodRunner = run_method_cell,
     probe: Callable[[], float] = calibration_probe,
     pairs: Sequence[tuple[int, int | None]] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute one shard's cells in order and score them. Returns the shard-result document."""
     from .bnn_suite import is_bnn_suite_case, materialize_salted_bnn_bundle
@@ -1655,6 +1698,11 @@ def run_worker(
 
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
+    sid = (
+        str(session_id).strip()
+        if session_id
+        else (str(shard_doc["session_id"]).strip() if shard_doc.get("session_id") else f"plan-{shard_doc['plan_id']}")
+    )
     cpus = list(pairs) if pairs is not None else cpu_pairs()
     pair = cpus[0] if cpus else (0, None)
     salt = bench_salt(shard_doc["plan_id"])
@@ -1679,10 +1727,24 @@ def run_worker(
                 receipts[key] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
         rec = receipts[key]
         raw = method_runner(c, shard_doc, rec.out_dir, pair)
+        ts_utc = str(raw.get("timestamp_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        row_sid = str(raw.get("session_id") or sid)
+        row_sha = raw.get("engine_sha") or raw.get("numenomics_git_sha")
         allow_over = bool((shard_doc.get("budget") or {}).get("package_defaults", False))
         row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over, method=c.method)
         row.pop("_verdict", None)
-        rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
+        rows.append({
+            "cell_id": c.cell_id,
+            "block": c.block,
+            "case_id": c.case_id,
+            "seed": c.seed,
+            "method": c.method,
+            "order": c.order,
+            "session_id": row_sid,
+            "timestamp_utc": ts_utc,
+            **({"engine_sha": str(row_sha)} if row_sha else {}),
+            **row,
+        })
     with pinned_to([pair[0]]):
         after = probe()
     drift = calibration_drift(before, after)
@@ -1691,10 +1753,15 @@ def run_worker(
         shard_doc.get("budget"),
         rows=rows,
     )
+    if numenomics_git_sha:
+        for r in rows:
+            if not r.get("engine_sha") and _is_numenomics_method(str(r.get("method") or "")):
+                r["engine_sha"] = numenomics_git_sha
     return {
         "schema": SHARD_RESULT_SCHEMA,
         "plan_id": shard_doc["plan_id"],
         "shard": int(shard_doc.get("shard", 0)),
+        "session_id": sid,
         "cpu_pair": list(pair),
         "calibration": {"before_s": before, "after_s": after, "drift": drift, "limit": DRIFT_LIMIT},
         "quarantined": bool(drift > DRIFT_LIMIT),
@@ -1708,22 +1775,182 @@ def run_worker(
     }
 
 
-def _runtime_meta() -> dict[str, Any]:
+def _discover_sysfs_cpus(sys_cpu: Path) -> list[int]:
+    """Return sorted host logical CPU indices present under `sys_cpu` (unfiltered by affinity)."""
+    if not sys_cpu.is_dir():
+        return []
+    cpus: list[int] = []
+    try:
+        for entry in sys_cpu.iterdir():
+            name = entry.name
+            if name.startswith("cpu") and name[3:].isdigit() and entry.is_dir():
+                cpus.append(int(name[3:]))
+    except OSError:
+        return []
+    return sorted(cpus)
+
+
+def _count_sysfs_physical_cores(cpus: Sequence[int], sys_cpu: Path) -> int | None:
+    """Count distinct physical cores covering `cpus` from Linux sysfs topology (without pairing singles)."""
+    cpu_list = sorted(set(int(c) for c in cpus))
+    if not cpu_list or not sys_cpu.is_dir():
+        return None
+    core_keys: set[tuple[str, str]] = set()
+    all_have_core_id = True
+    for c in cpu_list:
+        topo = sys_cpu / f"cpu{c}" / "topology"
+        core_file = topo / "core_id"
+        if not core_file.is_file():
+            all_have_core_id = False
+            break
+        try:
+            core_id = core_file.read_text(encoding="utf-8").strip()
+            pkg_file = topo / "physical_package_id"
+            pkg_id = pkg_file.read_text(encoding="utf-8").strip() if pkg_file.is_file() else "0"
+        except OSError:
+            all_have_core_id = False
+            break
+        core_keys.add((pkg_id, core_id))
+    if all_have_core_id and core_keys:
+        return len(core_keys)
+
+    cpu_set = set(cpu_list)
+    sibling_groups: set[frozenset[int]] = set()
+    all_have_siblings = True
+    for c in cpu_list:
+        sib_file = sys_cpu / f"cpu{c}" / "topology" / "thread_siblings_list"
+        if not sib_file.is_file():
+            all_have_siblings = False
+            break
+        try:
+            sibs = _parse_cpu_list(sib_file.read_text(encoding="utf-8"))
+        except OSError:
+            all_have_siblings = False
+            break
+        group = frozenset(s for s in sibs if s in cpu_set) or frozenset((c,))
+        sibling_groups.add(group)
+    if all_have_siblings and sibling_groups:
+        return len(sibling_groups)
+    return None
+
+
+def _parse_proc_cpuinfo(cpuinfo_path: Path) -> tuple[str | None, int, dict[int, tuple[str, str]], dict[str, int]]:
+    """Parse `/proc/cpuinfo` into `(cpu_model, n_processors, proc_to_core, pkg_cpu_cores)`."""
+    cpu_model: str | None = None
+    n_processors = 0
+    proc_core_map: dict[int, tuple[str, str]] = {}
+    pkg_cpu_cores: dict[str, int] = {}
+    try:
+        text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, 0, {}, {}
+
+    cur: dict[str, str] = {}
+
+    def _flush(stanza: dict[str, str]) -> None:
+        nonlocal cpu_model, n_processors
+        if not stanza:
+            return
+        if cpu_model is None and stanza.get("model name"):
+            cpu_model = stanza["model name"]
+        proc_raw = stanza.get("processor")
+        if proc_raw is not None and proc_raw.isdigit():
+            n_processors += 1
+            pkg_id = stanza.get("physical id", "0")
+            if "core id" in stanza:
+                proc_core_map[int(proc_raw)] = (pkg_id, stanza["core id"])
+            if "cpu cores" in stanza and stanza["cpu cores"].isdigit():
+                pkg_cpu_cores[pkg_id] = int(stanza["cpu cores"])
+
+    for line in text.splitlines():
+        if not line.strip():
+            _flush(cur)
+            cur = {}
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip().lower()
+            val = v.strip()
+            if key == "processor" and cur:
+                _flush(cur)
+                cur = {}
+            cur[key] = val
+    _flush(cur)
+    return cpu_model, n_processors, proc_core_map, pkg_cpu_cores
+
+
+def _runtime_meta(
+    *,
+    sys_cpu: Path | str = "/sys/devices/system/cpu",
+    cpuinfo_path: Path | str = "/proc/cpuinfo",
+    allowed_cpus: Sequence[int] | None = None,
+    host_cpu_count: int | None = None,
+) -> dict[str, Any]:
+    """Capture host CPU specs and pinned-shard CPU affinity unambiguously.
+
+    Distinguishes full-machine topology (`cpu_count`, `host_physical_cores`, and legacy alias
+    `physical_cores`) from this worker's CPU affinity (`assigned_logical_cpus`,
+    `assigned_physical_cores`), avoiding the pinned-shard bug where `len(cpu_pairs())` reported
+    the shard's 2 cores alongside a 12-core host CPU model.
+    """
     import platform
 
-    cpu_model = None
-    try:
-        for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ln.lower().startswith("model name"):
-                cpu_model = ln.split(":", 1)[1].strip()
-                break
-    except OSError:
-        pass
+    sys_root = Path(sys_cpu)
+    info_path = Path(cpuinfo_path)
+    default_sys = sys_root == Path("/sys/devices/system/cpu")
+    default_info = info_path == Path("/proc/cpuinfo")
+
+    cpu_model, info_procs, proc_core_map, pkg_cpu_cores = _parse_proc_cpuinfo(info_path)
+    all_sysfs_cpus = _discover_sysfs_cpus(sys_root)
+
+    if host_cpu_count is not None:
+        host_logical_cpus: int | None = int(host_cpu_count)
+    elif not default_sys and all_sysfs_cpus:
+        host_logical_cpus = len(all_sysfs_cpus)
+    elif not default_info and info_procs > 0:
+        host_logical_cpus = info_procs
+    else:
+        host_logical_cpus = os.cpu_count()
+
+    host_physical_cores: int | None = None
+    if all_sysfs_cpus:
+        host_physical_cores = _count_sysfs_physical_cores(all_sysfs_cpus, sys_root)
+    if host_physical_cores is None and proc_core_map:
+        host_physical_cores = len(set(proc_core_map.values()))
+    if host_physical_cores is None and pkg_cpu_cores:
+        host_physical_cores = sum(pkg_cpu_cores.values())
+    if host_physical_cores is None:
+        host_physical_cores = host_logical_cpus
+
+    if allowed_cpus is not None:
+        assigned_cpus = sorted(set(int(c) for c in allowed_cpus))
+    elif hasattr(os, "sched_getaffinity"):
+        assigned_cpus = sorted(os.sched_getaffinity(0))
+    else:
+        assigned_cpus = list(range(host_logical_cpus or 1))
+
+    assigned_logical_cpus = len(assigned_cpus)
+    assigned_physical_cores = _count_sysfs_physical_cores(assigned_cpus, sys_root)
+    if assigned_physical_cores is None and assigned_cpus and all(c in proc_core_map for c in assigned_cpus):
+        assigned_physical_cores = len({proc_core_map[c] for c in assigned_cpus})
+    if assigned_physical_cores is None:
+        if host_physical_cores is not None and host_logical_cpus and assigned_logical_cpus == host_logical_cpus:
+            assigned_physical_cores = host_physical_cores
+        elif host_physical_cores is not None:
+            assigned_physical_cores = min(assigned_logical_cpus, host_physical_cores)
+        else:
+            assigned_physical_cores = assigned_logical_cpus
+    if host_physical_cores is not None and assigned_physical_cores is not None:
+        assigned_physical_cores = min(assigned_physical_cores, host_physical_cores)
+
     meta: dict[str, Any] = {
         "python": platform.python_version(),
         "machine": platform.machine(),
-        "cpu_count": os.cpu_count(),
-        "physical_cores": len(cpu_pairs()),
+        "cpu_count": host_logical_cpus,
+        "host_physical_cores": host_physical_cores,
+        "physical_cores": host_physical_cores,
+        "assigned_logical_cpus": assigned_logical_cpus,
+        "assigned_physical_cores": assigned_physical_cores,
         "numpy": np.__version__,
     }
     if cpu_model:
@@ -1768,8 +1995,101 @@ def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
     )
 
 
-def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
-    """Require every scheduled seed, or a wholly inapplicable method/target pair."""
+def _shard_is_quarantined(sr: Mapping[str, Any], *, drift_limit: float = DRIFT_LIMIT) -> bool:
+    """Determine shard quarantine strictly from both flag and measured calibration drift.
+
+    Fails closed (`True`) whenever calibration evidence is missing/incomplete (requiring both
+    finite positive `before_s` and `after_s`), when recorded `calibration.drift` is negative,
+    non-finite, or exceeds `limit`, or when recomputed `calibration_drift(before_s, after_s)`
+    exceeds `limit`.
+    """
+    if bool(sr.get("quarantined")):
+        return True
+    cal = sr.get("calibration")
+    if not isinstance(cal, Mapping):
+        return True
+    raw_lim = cal.get("limit")
+    eff_limit = (
+        min(float(drift_limit), float(raw_lim))
+        if isinstance(raw_lim, (int, float))
+        and not isinstance(raw_lim, bool)
+        and math.isfinite(float(raw_lim))
+        and float(raw_lim) > 0.0
+        else float(drift_limit)
+    )
+    raw_drift = cal.get("drift")
+    if raw_drift is not None:
+        if (
+            not isinstance(raw_drift, (int, float))
+            or isinstance(raw_drift, bool)
+            or not math.isfinite(float(raw_drift))
+            or float(raw_drift) < 0.0
+            or float(raw_drift) > eff_limit
+        ):
+            return True
+    before = cal.get("before_s")
+    after = cal.get("after_s")
+    if not (
+        isinstance(before, (int, float))
+        and not isinstance(before, bool)
+        and math.isfinite(float(before))
+        and float(before) > 0.0
+        and isinstance(after, (int, float))
+        and not isinstance(after, bool)
+        and math.isfinite(float(after))
+        and float(after) > 0.0
+    ):
+        return True
+    recomputed = calibration_drift(float(before), float(after))
+    if not math.isfinite(recomputed) or recomputed > eff_limit:
+        return True
+    return False
+
+
+def verify_quarantine_integrity(doc: Mapping[str, Any], *, drift_limit: float | None = None) -> None:
+    """Verify `quarantined_shards` and `quarantine_policy` match shard calibration drift."""
+    policy = doc.get("quarantine_policy")
+    if policy not in ("excluded", "included"):
+        raise ValueError(f"invalid quarantine_policy {policy!r}; expected 'excluded' or 'included'")
+    raw_limit = doc.get("drift_limit")
+    eff_limit = (
+        float(drift_limit)
+        if drift_limit is not None
+        else (
+            float(raw_limit)
+            if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and math.isfinite(float(raw_limit)) and float(raw_limit) > 0.0
+            else DRIFT_LIMIT
+        )
+    )
+    recorded = {int(s) for s in (doc.get("quarantined_shards") or ())}
+    required: set[int] = set()
+    for sr in doc.get("shards") or ():
+        if isinstance(sr, Mapping) and "shard" in sr and _shard_is_quarantined(sr, drift_limit=eff_limit):
+            required.add(int(sr["shard"]))
+    missing_q = sorted(required - recorded)
+    if missing_q:
+        raise ValueError(
+            f"calibration drift exceeds limit ({eff_limit}) on shards {missing_q}, "
+            f"but quarantined_shards={sorted(recorded)} omits them"
+        )
+    # If all shards are quarantined and policy is 'excluded', per_case must not retain unquarantined results.
+    shards = [sr for sr in (doc.get("shards") or ()) if isinstance(sr, Mapping) and "shard" in sr]
+    if shards and len(recorded) >= len(shards) and policy == "excluded" and doc.get("per_case"):
+        raise ValueError("all shards are quarantined under quarantine_policy='excluded', but per_case is non-empty")
+
+
+def assert_no_runtime_failures(doc: Mapping[str, Any], *, allow_peer_failures: bool = False) -> None:
+    """Require every scheduled seed, or a wholly inapplicable method/target pair.
+
+    When `allow_peer_failures=True`, genuine runtime failures (`crash`, `timeout`, `abstain`,
+    `invalid`) on external peer methods are permitted as long as all cells were executed and
+    Cascade/hero methods have complete `ok` coverage. Always verifies quarantine integrity.
+    """
+    verify_quarantine_integrity(doc)
+    if doc.get("quarantined_shards"):
+        raise ValueError(
+            f"quarantined shards {doc['quarantined_shards']}: drift-quarantined runs fail completeness check"
+        )
     n = int(doc["n_seeds"])
     cases, methods = doc["case_ids"], doc["methods"]
     expected = {f"b{b:04d}-m{m}" for b in range(n * len(cases)) for m in range(len(methods))}
@@ -1780,15 +2100,31 @@ def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
             or len(cells) != len(expected) or {r[0] for r in cells} != expected):
         raise ValueError("incomplete evaluation: missing or duplicate seed cells")
     statuses = {row[0]: row[1] for row in cells}
+    method_by_cell = {
+        f"b{b * len(cases) + ci:04d}-m{mi}": method
+        for b in range(n)
+        for ci in range(len(cases))
+        for mi, method in enumerate(methods)
+    }
     for row in cells:
-        if row[1] not in ("ok", *_NON_APPLICABLE_STATUSES):
-            raise ValueError(f"{row[0]}: runtime failure {row[1]}, fix and rerun")
+        st = row[1]
+        if st in ("ok", *_NON_APPLICABLE_STATUSES):
+            continue
+        if allow_peer_failures and not _is_numenomics_method(method_by_cell.get(row[0], "")):
+            continue
+        raise ValueError(f"{row[0]}: runtime failure {st}, fix and rerun")
     for ci, cid in enumerate(cases):
         for mi, method in enumerate(methods):
             agg = doc.get("per_case", {}).get(cid, {}).get(method, {})
             counts = agg.get("status")
             actual = Counter(statuses[f"b{b * len(cases) + ci:04d}-m{mi}"] for b in range(n))
-            if counts != actual or len(actual) != 1 or agg.get("n", n) != n:
+            is_peer_allowed = allow_peer_failures and not _is_numenomics_method(method)
+            if is_peer_allowed:
+                # Non-applicable statuses (unavailable/unsupported) must still be all-or-nothing.
+                non_app_n = sum(actual.get(s, 0) for s in _NON_APPLICABLE_STATUSES)
+                if non_app_n not in (0, n) or counts != actual or agg.get("n", n) != n:
+                    raise ValueError(f"{cid}/{method}: incomplete or inconsistent seeds {counts}")
+            elif counts != actual or len(actual) != 1 or agg.get("n", n) != n:
                 raise ValueError(f"{cid}/{method}: incomplete or failed seeds {counts}")
 
 
@@ -1804,13 +2140,34 @@ def _score_blocks(plan, refs, groups, per_case):
         var = ref.calibration_var
         runs = {}
         for m in available:
-            rows = sorted((r for r in groups[cid, m] if r["status"] == "ok"), key=lambda r: r["seed"])
+            avail_rows = [r for r in groups[cid, m] if r["status"] not in _NON_APPLICABLE_STATUSES]
+            rows = sorted(
+                (
+                    r
+                    for r in avail_rows
+                    if r["status"] == "ok"
+                    and r.get("functional_means") is not None
+                    and np.all(np.isfinite(r["functional_means"]))
+                ),
+                key=lambda r: r["seed"],
+            )
+            if not rows:
+                continue
             indices = np.array([r["seed"] - plan["base_seed"] for r in rows])
             q = np.stack([r["functional_means"] for r in rows])
-            runs[m] = (indices, q)
             risk = block_split_reference_risk(q, a[indices], b[indices], var, plan["n_draws"])
             scores = risk["bias_ess_f"]
             cell = methods[m]
+            block_bess = 1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / plan["n_draws"])
+            by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
+            cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail_rows)]
+            # Prevent survivor bias (COMPETITOR_FAIRNESS_PROTOCOL §2.3): never publish a
+            # surviving-subset aggregate bias_ess or paired contrast when any seed failed.
+            expected_n = int(plan.get("n_seeds") or len(avail_rows))
+            if len(rows) < len(avail_rows) or len(rows) < expected_n:
+                cell["bias_ess"] = None
+                continue
+            runs[m] = (indices, q)
             cell["reliability"] = aggregate_reliability([cell["reliability"]], risk["bias_ess"])
             cell["bias_ess"] = {
                 "bias_ess": risk["bias_ess"], "bias_ess_median": float(np.median(scores)),
@@ -1818,10 +2175,6 @@ def _score_blocks(plan, refs, groups, per_case):
                 **{k: risk[k] for k in ("debiased_bias_ess", "mean_std_risk", "worst_bias_share",
                                         "debiased_worst_risk", "debiased_worst_risk_se") if k in risk},
             }
-            block_bess = 1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / plan["n_draws"])
-            by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
-            avail = (r for r in groups[cid, m] if r["status"] not in _NON_APPLICABLE_STATUSES)
-            cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail)]
         hero = next((m for m in runs if _is_numenomics_method(m)), None)
         if hero:
             qi, q = runs[hero]
@@ -1842,27 +2195,55 @@ def collect(
     max_bytes: int | None = RUN_JSON_MAX_BYTES,
     require_complete: bool = False,
     block_split_ref: bool = False,
+    allow_peer_failures: bool | None = None,
 ) -> dict[str, Any]:
     """Merge shard results into a compact `run.json` document (including all block evidence).
 
     Cells of drift-quarantined shards are listed but excluded from aggregates and rankings unless
-    `include_quarantined` (recorded in the document as `quarantine_policy`).
+    `include_quarantined` (recorded in the document as `quarantine_policy`). Shard quarantine is
+    always enforced from calibration drift as well as the shard flag, and per-row provenance
+    (`session_id`, `engine_sha`, `timestamp_utc`) is preserved in `cell_provenance`.
     """
     from .referee_v2 import N_SECRET_FUNCTIONALS, aggregate_reliability, rung_ladder
 
     for sr in shard_results:
         if sr.get("plan_id") != plan["plan_id"]:
             raise ValueError(f"shard result for plan {sr.get('plan_id')} does not match plan {plan['plan_id']}")
-    strict = require_complete or plan["budget"].get("package_defaults", False)
+    strict = require_complete or bool(plan["budget"].get("package_defaults", False))
+    permit_peer_failures = (not require_complete) if allow_peer_failures is None else bool(allow_peer_failures)
     block_split_ref = block_split_ref or _uses_block_references(plan)
     planned = {c["cell_id"]: c for c in plan["cells"]}
     rows: list[dict[str, Any]] = []
-    quarantined_shards = []
+    quarantined_shards: list[int] = []
+    shard_summaries: list[dict[str, Any]] = []
     for sr in shard_results:
-        if sr.get("quarantined"):
+        is_q = _shard_is_quarantined(sr)
+        if is_q:
             quarantined_shards.append(int(sr["shard"]))
+        sr_sid = sr.get("session_id")
+        sr_sha = (sr.get("provenance") or {}).get("numenomics_git_sha") if isinstance(sr.get("provenance"), Mapping) else None
+        shard_entry: dict[str, Any] = {
+            "shard": sr["shard"],
+            "calibration": sr["calibration"],
+            "quarantined": is_q,
+            "cpu_pair": sr.get("cpu_pair"),
+            "runtime": sr.get("runtime"),
+            "stan_build": sr.get("stan_build"),
+        }
+        if sr_sid:
+            shard_entry["session_id"] = str(sr_sid)
+        shard_summaries.append(shard_entry)
         for r in sr["rows"]:
-            rows.append({**r, "quarantined": bool(sr.get("quarantined"))})
+            row_copy: dict[str, Any] = {**r, "quarantined": is_q}
+            if not row_copy.get("session_id") and sr_sid:
+                row_copy["session_id"] = str(sr_sid)
+            if not row_copy.get("engine_sha"):
+                inferred_sha = r.get("numenomics_git_sha") or (
+                    sr_sha if _is_numenomics_method(str(r.get("method") or "")) else None
+                )
+                if inferred_sha:
+                    row_copy["engine_sha"] = str(inferred_sha)
+            rows.append(row_copy)
     seen = Counter(r["cell_id"] for r in rows)
     dupes = sorted(k for k, v in seen.items() if v > 1)
     if dupes:
@@ -1876,6 +2257,8 @@ def collect(
             if not expected or any(r[k] != expected[k] for k in ("case_id", "method", "seed")):
                 raise ValueError(f"seed cell does not match plan: {r['cell_id']}")
             if r["status"] in _NON_APPLICABLE_STATUSES:
+                continue
+            if permit_peer_failures and not _is_numenomics_method(str(r["method"])):
                 continue
             if (r["status"] != "ok" or (r.get("verdict") or {}).get("status") != "ok"
                     or np.shape(r.get("functional_means")) != (N_SECRET_FUNCTIONALS,) or not np.isfinite(r["functional_means"]).all()):
@@ -1907,22 +2290,34 @@ def collect(
         if not avail:
             per_cell.setdefault(cid, {})[m] = {"n": len(rs), "status": dict(status), "reliability": None}
             continue
-        rels = [r["verdict"]["reliability"] for r in avail]
-        rel = aggregate_reliability(rels)
+        rels = [
+            r["verdict"]["reliability"]
+            for r in avail
+            if isinstance(r.get("verdict"), Mapping) and r["verdict"].get("reliability") is not None
+        ]
+        rel = aggregate_reliability(rels) if rels else "abstain"
         bias = None
         if not block_split_ref:
-            rep = refs.get(cid).bias_ess([_verdict_from_row(r, int(plan["n_draws"])) for r in avail])
-            bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
-            rel = aggregate_reliability([rel, rep.reliability])
-        rung_counts = Counter(r["verdict"]["rung"] or "none" for r in avail)
-        eval_vals = [int(r["evals"]) for r in avail if int(r.get("evals") or 0) > 0]
+            verdict_rows = [_verdict_from_row(r, int(plan["n_draws"])) for r in avail if isinstance(r.get("verdict"), Mapping)]
+            if verdict_rows:
+                rep = refs.get(cid).bias_ess(verdict_rows)
+                bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
+                rel = aggregate_reliability([rel, rep.reliability])
+        rung_counts = Counter(((r.get("verdict") or {}).get("rung") or "none") for r in avail)
+        eval_vals = [int(r["evals"]) for r in avail if r.get("evals") is not None and int(r["evals"]) > 0]
+        wall_vals = [
+            float(r["wall_seconds"])
+            for r in avail
+            if isinstance(r.get("wall_seconds"), (int, float)) and math.isfinite(float(r["wall_seconds"]))
+        ]
+        n_rel_vals = [int((r.get("verdict") or {}).get("n_rel") or 0) for r in avail]
         per_cell.setdefault(cid, {})[m] = {
             "n": len(rs),
             "status": dict(status),
             "reliability": rel,
             "rungs": dict(rung_counts),
-            "median_n_rel": float(np.median([r["verdict"]["n_rel"] for r in avail])),
-            "median_wall_s": float(np.median([r["wall_seconds"] for r in avail])),
+            "median_n_rel": float(np.median(n_rel_vals)) if n_rel_vals else 0.0,
+            "median_wall_s": float(np.median(wall_vals)) if wall_vals else 0.0,
             "median_evals": float(np.median(eval_vals)) if eval_vals else 0.0,
             "rmst_s": _rmst_for(avail, tau, min_n_rung=std_rung),
             "rmst_precision_s": _rmst_for(avail, tau, min_n_rung=prec_rung),
@@ -1930,9 +2325,12 @@ def collect(
         }
         avail_sorted = sorted(avail, key=lambda r: int(r["seed"]))
         cell = per_cell[cid][m]
-        cell["seed_reliability"] = [r["verdict"]["reliability"] for r in avail_sorted]
+        cell["seed_reliability"] = [
+            (r.get("verdict") or {}).get("reliability") or "abstain"
+            for r in avail_sorted
+        ]
         if block_split_ref or any(r.get("diag_clean") is not None for r in avail_sorted):
-            cell["seed_rung"] = [r["verdict"]["rung"] or "none" for r in avail_sorted]
+            cell["seed_rung"] = [((r.get("verdict") or {}).get("rung") or "none") for r in avail_sorted]
             cell["seed_diag_clean"] = [r.get("diag_clean") for r in avail_sorted]
         for field in ("pareto_k", "kish_ess"):
             if any(field in r for r in avail_sorted):
@@ -1955,6 +2353,8 @@ def collect(
         if any(v is not None for v in seed_divs):
             per_cell[cid][m]["seed_divs"] = seed_divs
             per_cell[cid][m]["median_divs"] = float(np.median([v for v in seed_divs if v is not None]))
+        elif any(r.get("divs_unreported") is True for r in avail_sorted):
+            per_cell[cid][m]["divs_unreported"] = True
         seed_rhat = [float(r["max_rhat"]) if r.get("max_rhat") is not None else None for r in avail_sorted]
         if any(v is not None for v in seed_rhat):
             per_cell[cid][m]["seed_max_rhat"] = seed_rhat
@@ -1972,6 +2372,14 @@ def collect(
             per_cell[cid][m]["evals_source"] = sources[0]
         elif len(sources) > 1:
             per_cell[cid][m]["evals_source"] = "+".join(sources)
+        scopes = sorted({str(r["evals_scope"]) for r in avail if r.get("evals_scope")})
+        if len(scopes) == 1:
+            per_cell[cid][m]["evals_scope"] = scopes[0]
+        elif len(scopes) > 1:
+            per_cell[cid][m]["evals_scope"] = "+".join(scopes)
+        samp_lf_vals = [int(r["sampling_leapfrog_evals"]) for r in avail if r.get("sampling_leapfrog_evals") is not None]
+        if samp_lf_vals:
+            per_cell[cid][m]["median_sampling_leapfrog_evals"] = float(np.median(samp_lf_vals))
         grad_vals = [int(r["grad_evals"]) for r in avail if int(r.get("grad_evals") or 0) > 0]
         if grad_vals:
             per_cell[cid][m]["median_grad_evals"] = float(np.median(grad_vals))
@@ -2042,9 +2450,18 @@ def collect(
         rows=rows,
         shards=shard_results,
     )
+    cell_provenance: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        prov: dict[str, Any] = {}
+        for pkey in ("session_id", "engine_sha", "timestamp_utc"):
+            if r.get(pkey) is not None:
+                prov[pkey] = str(r[pkey])
+        if prov:
+            cell_provenance[str(r["cell_id"])] = prov
     doc: dict[str, Any] = {
         "schema": RUN_SCHEMA,
         "plan_id": plan["plan_id"],
+        **({"session_id": str(plan["session_id"])} if plan.get("session_id") else {}),
         "split": plan.get("split"),
         "hardware_profile": hardware_profile(int(plan["budget"].get("threads", DEFAULT_THREADS))),
         "numenomics_git_sha": numenomics_git_sha,
@@ -2061,17 +2478,31 @@ def collect(
         "quarantined_shards": sorted(quarantined_shards),
         "quarantine_policy": "included" if include_quarantined else "excluded",
         "drift_limit": DRIFT_LIMIT,
-        "shards": [{"shard": sr["shard"], "calibration": sr["calibration"], "cpu_pair": sr.get("cpu_pair"), "runtime": sr.get("runtime"), "stan_build": sr.get("stan_build")} for sr in shard_results],
+        "shards": shard_summaries,
         "per_case": per_cell,
         "rankings": rankings,
-        "cells": [[r["cell_id"], r["status"], (r.get("verdict") or {}).get("rung"), (r.get("verdict") or {}).get("n_rel"), round(float(r["wall_seconds"]), 4), r["evals"], int(r["quarantined"])] for r in rows],
+        "cells": [
+            [
+                r["cell_id"],
+                r["status"],
+                (r.get("verdict") or {}).get("rung"),
+                (r.get("verdict") or {}).get("n_rel"),
+                round(float(r["wall_seconds"]), 4) if isinstance(r.get("wall_seconds"), (int, float)) and math.isfinite(float(r["wall_seconds"])) else 0.0,
+                int(r["evals"]) if r.get("evals") is not None else None,
+                int(r["quarantined"]),
+            ]
+            for r in rows
+        ],
         "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
     }
+    if cell_provenance:
+        doc["cell_provenance"] = cell_provenance
     if block_split_ref:
         doc["budget"]["block_split_ref"] = True
     result = enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
+    verify_quarantine_integrity(result)
     if strict:
-        assert_no_runtime_failures(result)
+        assert_no_runtime_failures(result, allow_peer_failures=permit_peer_failures)
     return result
 
 
@@ -2348,6 +2779,7 @@ __all__ = [
     "shell_join",
     "sota_bakeoff_budget",
     "stop_session_cmd",
+    "verify_quarantine_integrity",
     "write_shard",
 ]
 
