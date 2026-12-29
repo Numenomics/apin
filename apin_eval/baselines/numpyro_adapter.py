@@ -95,8 +95,10 @@ def run_numpyro_nuts(
         ),
     )
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
-    parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), pts, lp_tol=lp_tol, grad_tol=grad_tol)
-    jit_s = compile_seconds(logp, dim, jax)
+    cand = jax_lp_grad(logp, jax)
+    parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
+    cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
+    jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     warm_evals = 0
     phase_compile_s: list[float] = []

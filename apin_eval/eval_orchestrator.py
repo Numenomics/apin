@@ -249,6 +249,7 @@ def make_plan(
     pack_dir: Path | str | None = None,
     release_batch_id: str | None = None,
     numenomics_git_sha: str | None = None,
+    balanced_peer_order: bool = True,
 ) -> dict[str, Any]:
     """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block.
 
@@ -326,12 +327,22 @@ def make_plan(
                 "Use peer_max_evals=0 for fixed-draw peers or restrict peers to nutpie and walnutpie."
             )
     blocks = [(c, int(base_seed) + s) for s in range(int(n_seeds)) for c in case_ids]
-    orders = latin_square_orders(len(methods), len(blocks))
     cells: list[Cell] = []
-    for bi, ((cid, seed), order) in enumerate(zip(blocks, orders, strict=True)):
-        for pos, mi in enumerate(order):
-            m = methods[mi]
-            cells.append(Cell(f"b{bi:04d}-m{mi}", bi, cid, seed, m, pos))
+    if balanced_peer_order and len(methods) > 1:
+        from .thermal_telemetry import balanced_peer_order as _balanced_peer_order
+
+        case_idx_map = {c: idx for idx, c in enumerate(case_ids)}
+        method_idx_map = {m: idx for idx, m in enumerate(methods)}
+        for bi, (cid, seed) in enumerate(blocks):
+            for pos, m in _balanced_peer_order(methods, case_idx_map[cid], seed):
+                mi = method_idx_map[m]
+                cells.append(Cell(f"b{bi:04d}-m{mi}", bi, cid, seed, m, pos))
+    else:
+        orders = latin_square_orders(len(methods), len(blocks))
+        for bi, ((cid, seed), order) in enumerate(zip(blocks, orders, strict=True)):
+            for pos, mi in enumerate(order):
+                m = methods[mi]
+                cells.append(Cell(f"b{bi:04d}-m{mi}", bi, cid, seed, m, pos))
     body: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "split": split,
@@ -492,23 +503,37 @@ def cpu_pairs(sys_cpu: Path | str = "/sys/devices/system/cpu", allowed: Sequence
     return pairs
 
 
-def calibration_probe(reps: int = 9, inner: int = 160) -> float:
+def calibration_probe(
+    reps: int = 9,
+    inner: int = 160,
+    *,
+    warmup_seconds: float = 1.2,
+    cpu_id: int | None = None,
+) -> float:
     """Minimum seconds over `reps` of a fixed single-threaded workload (~60 ms), after warm-up.
 
-    Pins BLAS/OpenMP threadpools to 1 thread (via `threadpoolctl` when available) and runs two
-    warm-up iterations so cold-start OpenBLAS multi-threading or frequency ramp does not trigger
-    spurious >5% drift quarantines on shard_000.
+    Pins execution to `cpu_id` (or the first active physical core from `cpu_pairs()`) and
+    BLAS/OpenMP threadpools to 1 thread (via `threadpoolctl` when available), then runs a
+    ~1.2 s warmup loop before recording timings so cold P-state wakeups do not trigger
+    spurious >5% drift quarantines on `shard_000`.
     """
     from contextlib import nullcontext
 
     try:
         from threadpoolctl import threadpool_limits
 
-        ctx = threadpool_limits(limits=1)
+        tp_ctx = threadpool_limits(limits=1)
     except Exception:
-        ctx = nullcontext()
+        tp_ctx = nullcontext()
 
-    with ctx:
+    target_cpu: int | None = int(cpu_id) if cpu_id is not None else None
+    if target_cpu is None and hasattr(os, "sched_getaffinity"):
+        pairs = cpu_pairs()
+        if pairs:
+            target_cpu = int(pairs[0][0])
+    pin_ctx = pinned_to([target_cpu]) if target_cpu is not None else nullcontext()
+
+    with pin_ctx, tp_ctx:
         rng = np.random.default_rng(1234)
         a = rng.standard_normal((160, 160))
         spd = a @ a.T + 160 * np.eye(160)
@@ -521,8 +546,12 @@ def calibration_probe(reps: int = 9, inner: int = 160) -> float:
             float(np.sum(np.log1p(np.exp(-np.abs(x)))))
             return time.perf_counter() - t0
 
+        warm_s = max(0.0, float(warmup_seconds)) if math.isfinite(float(warmup_seconds)) else 0.0
+        warm_deadline = time.perf_counter() + warm_s
         _once()
         _once()
+        while time.perf_counter() < warm_deadline:
+            _once()
         return float(min(_once() for _ in range(int(reps))))
 
 
@@ -1250,6 +1279,17 @@ def _run_isolated_inproc_peer(
     # per-chain BLAS/OpenMP single-threaded to avoid N x nproc oversubscription on cpu-N.
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env[k] = "1"
+    # JAX_COMPILATION_CACHE_DIR is strictly opt-in: propagate and create only when explicitly set.
+    jax_cache_raw = (env.get("JAX_COMPILATION_CACHE_DIR") or "").strip()
+    if jax_cache_raw:
+        jax_cache_path = Path(jax_cache_raw).expanduser().resolve()
+        env["JAX_COMPILATION_CACHE_DIR"] = str(jax_cache_path)
+        try:
+            jax_cache_path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    else:
+        env.pop("JAX_COMPILATION_CACHE_DIR", None)
     timeout_s = float(cb.peer_timeout_seconds)
     use_timeout = timeout_s > 0.0 and math.isfinite(timeout_s)
 
@@ -1832,13 +1872,17 @@ def run_worker(
     probe: Callable[[], float] = calibration_probe,
     pairs: Sequence[tuple[int, int | None]] | None = None,
     session_id: str | None = None,
+    prewarm_seconds: float = 0.0,
+    thermal_sys_root: Path | str = "/sys",
 ) -> dict[str, Any]:
     """Execute one shard's cells in order and score them. Returns the shard-result document."""
+    from .baselines.numenomics_adapter import pinned_cpus
     from .bnn_suite import is_bnn_suite_case, materialize_salted_bnn_bundle
     from .friends_stan import materialize_salted_friends_bundle
     from .friends_targets import is_friends_case
     from .friends_v06 import is_friends_v06_case, materialize_salted_friends_v06_bundle
     from .frontier_stan import materialize_salted_frontier_bundle
+    from .thermal_telemetry import ThermalMonitor, run_steady_state_prewarm
 
     from datetime import datetime, timezone
 
@@ -1851,6 +1895,13 @@ def run_worker(
     )
     cpus = list(pairs) if pairs is not None else cpu_pairs()
     pair = cpus[0] if cpus else (0, None)
+    threads = max(1, int((shard_doc.get("budget") or {}).get("threads", DEFAULT_THREADS)))
+    active_cpus = pinned_cpus(threads, first_cpu=pair[0]) or [pair[0]]
+    prewarm_summary: dict[str, Any] | None = None
+    if float(prewarm_seconds) > 0.0:
+        prewarm_summary = run_steady_state_prewarm(
+            active_cpus, seconds=float(prewarm_seconds), sys_root=thermal_sys_root
+        )
     salt = bench_salt(shard_doc["plan_id"])
     refs = RefereeCache(shard_doc)
 
@@ -1904,6 +1955,7 @@ def run_worker(
         before = probe()
     rows: list[dict[str, Any]] = []
     receipts: dict[int | str, Any] = {}
+    last_cell_end_monotonic: float | None = None
     for c in (Cell(**d) for d in shard_doc["cells"]):
         # Original posteriordb / private pack Stan programs are identical across seeds.
         key = c.case_id if (c.case_id in ALL_PDB_CASE_IDS or c.case_id.startswith("priv_")) else c.block
@@ -1921,8 +1973,15 @@ def run_worker(
             else:
                 receipts[key] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
         rec = receipts[key]
-        raw = method_runner(c, shard_doc, rec.out_dir, pair)
-        ts_utc = str(raw.get("timestamp_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if float(prewarm_seconds) > 0.0 and last_cell_end_monotonic is not None and (time.monotonic() - last_cell_end_monotonic) > 8.0:
+            run_steady_state_prewarm(active_cpus, seconds=10.0, sys_root=thermal_sys_root)
+        utc_start = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with ThermalMonitor(active_cpus, interval_s=1.0, sys_root=thermal_sys_root) as tmon:
+            raw = method_runner(c, shard_doc, rec.out_dir, pair)
+        last_cell_end_monotonic = time.monotonic()
+        utc_end = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        thermal_summary = raw.get("thermal") if isinstance(raw.get("thermal"), Mapping) else tmon.summary()
+        ts_utc = str(raw.get("timestamp_utc") or utc_end)
         row_sid = str(raw.get("session_id") or sid)
         row_sha = raw.get("engine_sha") or raw.get("numenomics_git_sha")
         if c.case_id.startswith("priv_") and isinstance(raw, Mapping):
@@ -1937,6 +1996,10 @@ def run_worker(
             "seed": c.seed,
             "method": c.method,
             "order": c.order,
+            "order_pos": c.order,
+            "utc_start": utc_start,
+            "utc_end": utc_end,
+            "thermal": dict(thermal_summary),
             "session_id": row_sid,
             "timestamp_utc": ts_utc,
             **({"engine_sha": str(row_sha)} if row_sha else {}),
@@ -1978,6 +2041,7 @@ def run_worker(
         "cpu_pair": list(pair),
         "calibration": {"before_s": before, "after_s": after, "drift": drift, "limit": DRIFT_LIMIT},
         "quarantined": bool(drift > DRIFT_LIMIT),
+        **({"prewarm": prewarm_summary} if prewarm_summary is not None else {}),
         "runtime": _runtime_meta(),
         "provenance": provenance_block,
         "stan_build": MAKE_LOCAL.split(),
@@ -2411,6 +2475,7 @@ def collect(
     shard_dir: Path | str | None = None,
     seal_shards: bool = False,
     expected_shard_files: Sequence[Path | str] | None = None,
+    thermal_audit_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Merge shard results into a compact `run.json` document (including all block evidence).
 
@@ -2519,6 +2584,7 @@ def collect(
                 batch_report=batch_report,
                 checksum_manifest=checksum_manifest,
                 pack_summary=pack.summary_dict(),
+                pack_dir=pack.pack_dir,
             )
 
     for sr in shard_results:
@@ -2820,6 +2886,20 @@ def collect(
     }
     if cell_provenance:
         doc["cell_provenance"] = cell_provenance
+    active_rows = [r for r in rows if include_quarantined or not r["quarantined"]]
+    if active_rows:
+        from .thermal_telemetry import compute_thermal_audit
+
+        thermal_audit = compute_thermal_audit(active_rows)
+        if not thermal_audit.get("skipped_no_sensors"):
+            doc["thermal_audit"] = thermal_audit
+            if thermal_audit_path is not None:
+                audit_p = Path(thermal_audit_path)
+                audit_p.parent.mkdir(parents=True, exist_ok=True)
+                audit_p.write_text(
+                    json.dumps(thermal_audit, indent=2, default=_json_default) + "\n",
+                    encoding="utf-8",
+                )
     if block_split_ref:
         doc["budget"]["block_split_ref"] = True
     if plan.get("private_pack"):
@@ -3047,6 +3127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument("shard_file", type=Path)
     w.add_argument("--out", type=Path, required=True)
     w.add_argument("--work", type=Path, default=Path(tempfile.gettempdir()) / "apin-worker")
+    w.add_argument("--prewarm-seconds", type=float, default=0.0, help="steady-state FP64 pre-warm seconds before timing (default 0.0)")
     pc = sub.add_parser("peer-cell", help="internal: run one isolated in-process peer cell")
     pc.add_argument("request_file", type=Path)
     pc.add_argument("out_dir", type=Path)
@@ -3062,7 +3143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"refusing to run: {exc}")
             return 3
         doc = json.loads(a.shard_file.read_text(encoding="utf-8"))
-        res = run_worker(doc, a.work)
+        res = run_worker(doc, a.work, prewarm_seconds=float(a.prewarm_seconds))
         a.out.write_bytes(dump_run(res))
         print(json.dumps({"shard": res["shard"], "rows": len(res["rows"]), "drift": res["calibration"]["drift"], "quarantined": res["quarantined"]}))
         return 0

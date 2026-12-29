@@ -126,21 +126,29 @@ def bridgestan_lp_grad(model: Any) -> LpGrad:
 
 
 def jax_lp_grad(logp: Callable[[Any], Any], jax: Any | None = None) -> LpGrad:
-    """Jitted float64 `(lp, grad)` of a JAX log density as NumPy values."""
+    """Jitted float64 `(lp, grad)` of a JAX log density as NumPy values.
+
+    Records the AOT compilation wall seconds on `_f.compile_seconds` so callers can reuse
+    the single compiled `value_and_grad(logp)` for both parity gating and `jit_s` reporting.
+    """
     jax = jax or import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     vg = jax.jit(jax.value_and_grad(logp))
     compiled: dict[tuple[int, int], Any] = {}
     logp_key = id(logp)
+    compile_s_box: list[float | None] = [None]
 
     def _f(x: np.ndarray) -> tuple[float, np.ndarray]:
         d = int(np.asarray(x).shape[0])
         key = (logp_key, d)
         if key not in compiled:
-            compiled[key] = vg.lower(np.zeros(d)).compile()
+            t0 = time.perf_counter()
+            compiled[key] = vg.lower(np.zeros(d, dtype=np.float64)).compile()
+            compile_s_box[0] = time.perf_counter() - t0
         lp, g = compiled[key](np.asarray(x, dtype=np.float64))
         return float(lp), np.asarray(g, dtype=np.float64)
 
+    _f.compile_seconds = lambda: compile_s_box[0]  # type: ignore[attr-defined]
     return _f
 
 
@@ -149,7 +157,7 @@ def compile_seconds(logp: Callable[[Any], Any], dim: int, jax: Any | None = None
     jax = jax or import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     t0 = time.perf_counter()
-    jax.jit(jax.value_and_grad(logp)).lower(np.zeros(dim)).compile()
+    jax.jit(jax.value_and_grad(logp)).lower(np.zeros(dim, dtype=np.float64)).compile()
     return time.perf_counter() - t0
 
 
