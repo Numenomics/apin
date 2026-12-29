@@ -58,7 +58,8 @@ def test_walnutpie_score_cell_honest_diag_clean_and_divs_unreported(tmp_path: Pa
     b = receipt.b
     z_good = np.linalg.solve(a, (u_good.reshape(-1, 2) - b).T).T.reshape(u_good.shape)
 
-    # 1a. walnutpie converged with unreported divergences -> diag_clean=True, divs_unreported=True, divergences=None.
+    # 1a. walnutpie converged with unreported divergences -> diag_clean=None (unknown/n/a, NEVER True!),
+    #     converged=True, divs_unreported=True, divergences=None.
     wp_ok = co.score_cell(
         {"status": "ok", "draws": z_good, "wall_seconds": 0.2, "evals": 1000, "divergences": None},
         receipt,
@@ -68,7 +69,7 @@ def test_walnutpie_score_cell_honest_diag_clean_and_divs_unreported(tmp_path: Pa
     assert wp_ok["status"] == "ok"
     assert wp_ok.get("divergences") is None
     assert wp_ok["converged"] is True
-    assert wp_ok["diag_clean"] is True
+    assert wp_ok["diag_clean"] is None
     assert wp_ok["divs_unreported"] is True
 
     # 1b. walnutpie non-converged with unreported divergences -> diag_clean=False, divs_unreported=True.
@@ -85,7 +86,15 @@ def test_walnutpie_score_cell_honest_diag_clean_and_divs_unreported(tmp_path: Pa
     assert wp_bad["diag_clean"] is False
     assert wp_bad["divs_unreported"] is True
 
-    # 1c. If a future walnutpie build DOES report divergences > 0, diag_clean MUST become False.
+    # 1c. If a future walnutpie build DOES report divergences == 0 / > 0, diag_clean reflects it honestly.
+    wp_zero = co.score_cell(
+        {"status": "ok", "draws": z_good, "wall_seconds": 0.2, "evals": 1000, "divergences": 0},
+        receipt,
+        ref,
+        method="walnutpie",
+    )
+    assert wp_zero["diag_clean"] is True
+    assert wp_zero["divs_unreported"] is False
     wp_div = co.score_cell(
         {"status": "ok", "draws": z_good, "wall_seconds": 0.2, "evals": 1000, "divergences": 3},
         receipt,
@@ -108,7 +117,7 @@ def test_walnutpie_score_cell_honest_diag_clean_and_divs_unreported(tmp_path: Pa
     assert np_missing_div["diag_clean"] is None
     assert np_missing_div["divs_unreported"] is True
 
-    # 1e. End-to-end collect() records divs_unreported=True and real seed_diag_clean without fabricating median_divs.
+    # 1e. End-to-end collect() records divs_unreported=True and never credits walnutpie as diag_clean=True.
     shard = {
         **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
         "shard": 0,
@@ -127,7 +136,7 @@ def test_walnutpie_score_cell_honest_diag_clean_and_divs_unreported(tmp_path: Pa
     sr = co.run_worker(shard, tmp_path / "w", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)])
     doc = co.collect(plan, [sr])
     wp_cell = doc["per_case"][case]["walnutpie"]
-    assert wp_cell["seed_diag_clean"] == [True, True]
+    assert all(x is None for x in (wp_cell.get("seed_diag_clean") or ()))
     assert wp_cell.get("divs_unreported") is True
     assert "median_divs" not in wp_cell
     np_cell = doc["per_case"][case]["nutpie"]
@@ -537,10 +546,17 @@ def test_export_v08_host_meta_prefers_host_physical_cores(tmp_path: Path, monkey
     assert wp_target["methods"]["walnutpie"]["divs_unreported"] is True
     assert wp_target["methods"]["walnutpie"]["apin"]["divs_unreported"] is True
 
-    # 3b. New shards with explicit host_physical_cores export both host and shard affinity specs cleanly.
+    # 3b. Legacy shard 0 followed by new shard 1 still picks up first non-null host_physical_cores!
     src_name = "sota_bakeoff_v08_dev.json"
-    doc = json.loads((ROOT / "flywheel" / "baselines" / src_name).read_text(encoding="utf-8"))
+    doc = json.loads((ROOT / "flywheel/baselines" / src_name).read_text(encoding="utf-8"))
     doc["shards"][0]["runtime"] = {
+        "python": "3.13.5",
+        "machine": "x86_64",
+        "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor",
+        "cpu_count": 24,
+        "physical_cores": 2,
+    }
+    doc["shards"][1]["runtime"] = {
         "python": "3.13.5",
         "machine": "x86_64",
         "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor",
@@ -728,6 +744,32 @@ def test_cmdstan_defaults_to_save_warmup_zero_and_keeps_phase_timings(
     assert "ess_bulk_per_1k_evals" not in scored_cs
     assert scored_cs["evals_per_draw"] == pytest.approx(24 / 200)
 
+    # collect() preserves unmeasured evals as None (null in JSON) in `cells`, not 0.
+    shard_cs = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+    sr_cs = co.run_worker(
+        shard_cs,
+        tmp_path / "w_cs",
+        method_runner=lambda *a: {
+            "status": "ok",
+            "draws": np.random.default_rng(1).normal(size=(4, 50, 2)),
+            "wall_seconds": 0.34,
+            "evals": None,
+            "grad_evals": None,
+            "evals_scope": "sampling_only",
+            "sampling_leapfrog_evals": 24,
+            "sampling_evals": 24,
+            "divergences": 0,
+        },
+        probe=lambda: 1.0,
+        pairs=[(0, None)],
+    )
+    doc_cs = co.collect(plan, [sr_cs])
+    assert doc_cs["cells"][0][5] is None
+
     # Opt-in save_warmup=True still strips warmup draws and counts both warmup & sampling leapfrogs.
     sub_w, met_w = cs.run_cmdstan_baseline(
         case_id="exact_bimodal_2d",
@@ -903,9 +945,14 @@ def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_p
     with pytest.raises(ValueError, match="quarantined shards"):
         co.collect(plan, [r0, r1], require_complete=True, include_quarantined=True)
 
-    # M3: Missing calibration data fails closed (quarantined=True).
+    # M3 + Nit 1: Missing/incomplete/invalid calibration fails closed (quarantined=True).
     assert co._shard_is_quarantined({"shard": 0}) is True
     assert co._shard_is_quarantined({"shard": 0, "calibration": {}}) is True
+    assert co._shard_is_quarantined({"shard": 0, "calibration": {"drift": 0.0}}) is True
+    assert co._shard_is_quarantined({"shard": 0, "calibration": {"before_s": 0.05, "drift": 0.0}}) is True
+    assert co._shard_is_quarantined({"shard": 0, "calibration": {"before_s": 0.0, "after_s": 0.05, "drift": 0.0}}) is True
+    assert co._shard_is_quarantined({"shard": 0, "calibration": {"before_s": 0.05, "after_s": 0.05, "drift": -0.01}}) is True
+    assert co._shard_is_quarantined({"shard": 0, "calibration": {"before_s": 0.05, "after_s": 0.05, "drift": 0.0}}) is False
     missing_cal_r1 = {k: v for k, v in r1.items() if k != "quarantined"}
     missing_cal_r1["calibration"] = {}
     doc_missing_cal = co.collect(plan, [r0, missing_cal_r1])

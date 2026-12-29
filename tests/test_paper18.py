@@ -256,7 +256,7 @@ def test_collect_records_seed_and_median_ess(monkeypatch):
         )
         for i, cell in enumerate(plan["cells"])
     ]
-    doc = co.collect(plan, [dict(plan_id=plan["plan_id"], shard=0, rows=rows, calibration={"drift": 0.0})], block_split_ref=True)
+    doc = co.collect(plan, [dict(plan_id=plan["plan_id"], shard=0, rows=rows, calibration={"before_s": 0.05, "after_s": 0.05, "drift": 0.0})], block_split_ref=True)
     pc = doc["per_case"]["exact_bimodal_2d"]["peer"]
     assert pc["seed_min_ess_bulk"] == bulks
     assert pc["median_min_ess_bulk"] == 180.0
@@ -284,7 +284,7 @@ def test_full_applied_eight_block_size_and_export(monkeypatch):
                  status="ok", wall_seconds=1.5, evals=1000, compile_seconds=1, warmup_evals=400, sampling_evals=600,
                  warmup_seconds=.5, sampling_seconds=1, diag_clean=True, max_rhat=1.01, divergences=0,
                  functional_means=rng.random(64).tolist()) for cell in plan["cells"]]
-    doc = co.collect(plan, [dict(plan_id=plan["plan_id"], shard=0, rows=rows, calibration={"drift": 0.0})])
+    doc = co.collect(plan, [dict(plan_id=plan["plan_id"], shard=0, rows=rows, calibration={"before_s": 0.05, "after_s": 0.05, "drift": 0.0})])
     n_methods = len(plan["methods"])
     assert len(doc["cells"]) == 8 * 7 * n_methods
     assert len(co.dump_run(doc)) < co.RUN_JSON_MAX_BYTES

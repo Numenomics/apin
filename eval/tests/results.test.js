@@ -1900,7 +1900,23 @@ test("divs_unreported renders n/a (never Clean) and legacy assigned_physical_cor
     },
   });
   assert.equal(rows[0].methods.walnutpie.divs_unreported, true);
+  // cleanRuns and diagnosticHealth MUST NEVER credit divs_unreported (walnutpie) as "clean"
+  assert.deepEqual(cleanRuns([rows[0].methods.walnutpie]), { k: 0, n: 0 });
+  assert.equal(diagnosticHealth([rows[0].methods.walnutpie]).clean, 0);
+  assert.equal(diagnosticHealth([rows[0].methods.walnutpie]).warnings, 1);
+  assert.equal(rows[0].methods.walnutpie.gate, false);
+  // Even when every walnutpie seed has diag_clean=true, divs_unreported still yields { k: 0, n: 0 } and gate=null
+  const allConvWp = { divs_unreported: true, seeds: { diag_clean: [true, true] } };
+  assert.deepEqual(cleanRuns([allConvWp]), { k: 0, n: 0 });
+  assert.equal(diagnosticHealth([allConvWp]).clean, 0);
+  assert.equal(diagnosticHealth([allConvWp]).warnings, 0);
+  // Published v0.8.0 walnutpie aggregate cleanRuns is { k: 0, n: 0 } (unknown / n/a, never 0% or clean)
+  const v080Wp = benchmarkRows(v080).map((r) => r.methods.walnutpie).filter(Boolean);
+  assert.equal(v080Wp.length, 32);
+  assert.deepEqual(cleanRuns(v080Wp), { k: 0, n: 0 });
+
   const html = viewer(v080, rows)("synthetic", { open: "exact_bimodal_2d" });
+  assert.ok(!html.includes("2 of 2 runs clean"), "walnutpie must never be credited as 2 of 2 runs clean");
   const runsFold = html.split('data-fold="runs"')[1].split("</details>")[0];
   // walnutpie run 1 (converged, divs unreported) MUST display n/a, NEVER Clean!
   assert.match(runsFold, /walnutpie, run 1<\/th>.*?<td>n\/a<\/td>.*?<td class="">n\/a<\/td>/s);

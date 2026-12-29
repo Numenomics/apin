@@ -1643,12 +1643,12 @@ def score_cell(
 
         inc_w = bool(raw.get("incremental_weights", False))
         m_name = str(method or raw.get("method") or "")
-        # Require divergence counts only for HMC/NUTS backends that actually expose them.
-        # `walnutpie` (WALNUTS) does not expose a divergence channel in its StanOutput API
-        # (so `divergences` is structurally None); if a future build exposes divergences,
-        # `run_diagnostics` still enforces `divergences == 0` automatically.
+        # Require divergence counts for all HMC/NUTS/WALNUTS backends so missing divergences
+        # never produce `diag_clean=True`. For `walnutpie` (whose API structurally omits
+        # divergences), `divergences=None` yields `diag_clean=None` (unknown/n/a) when
+        # converged and `diag_clean=False` when R-hat fails, alongside `divs_unreported=True`.
         req_div = (
-            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "numpyro", "blackjax_nuts"}
+            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
             or _is_numenomics_method(m_name)
         )
         if bnn_scored is not None:
@@ -1998,8 +1998,10 @@ def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
 def _shard_is_quarantined(sr: Mapping[str, Any], *, drift_limit: float = DRIFT_LIMIT) -> bool:
     """Determine shard quarantine strictly from both flag and measured calibration drift.
 
-    Fails closed (`True`) whenever calibration evidence is missing/incomplete or when recorded
-    `calibration.drift` or recomputed `calibration_drift(before_s, after_s)` exceeds `limit`.
+    Fails closed (`True`) whenever calibration evidence is missing/incomplete (requiring both
+    finite positive `before_s` and `after_s`), when recorded `calibration.drift` is negative,
+    non-finite, or exceeds `limit`, or when recomputed `calibration_drift(before_s, after_s)`
+    exceeds `limit`.
     """
     if bool(sr.get("quarantined")):
         return True
@@ -2016,22 +2018,30 @@ def _shard_is_quarantined(sr: Mapping[str, Any], *, drift_limit: float = DRIFT_L
         else float(drift_limit)
     )
     raw_drift = cal.get("drift")
-    has_drift = isinstance(raw_drift, (int, float)) and not isinstance(raw_drift, bool)
-    if has_drift and (not math.isfinite(float(raw_drift)) or float(raw_drift) > eff_limit):
-        return True
+    if raw_drift is not None:
+        if (
+            not isinstance(raw_drift, (int, float))
+            or isinstance(raw_drift, bool)
+            or not math.isfinite(float(raw_drift))
+            or float(raw_drift) < 0.0
+            or float(raw_drift) > eff_limit
+        ):
+            return True
     before = cal.get("before_s")
     after = cal.get("after_s")
-    has_bounds = (
+    if not (
         isinstance(before, (int, float))
         and not isinstance(before, bool)
+        and math.isfinite(float(before))
+        and float(before) > 0.0
         and isinstance(after, (int, float))
         and not isinstance(after, bool)
-    )
-    if has_bounds:
-        recomputed = calibration_drift(float(before), float(after))
-        if not math.isfinite(recomputed) or recomputed > eff_limit:
-            return True
-    if not has_drift and not has_bounds:
+        and math.isfinite(float(after))
+        and float(after) > 0.0
+    ):
+        return True
+    recomputed = calibration_drift(float(before), float(after))
+    if not math.isfinite(recomputed) or recomputed > eff_limit:
         return True
     return False
 
@@ -2478,7 +2488,7 @@ def collect(
                 (r.get("verdict") or {}).get("rung"),
                 (r.get("verdict") or {}).get("n_rel"),
                 round(float(r["wall_seconds"]), 4) if isinstance(r.get("wall_seconds"), (int, float)) and math.isfinite(float(r["wall_seconds"])) else 0.0,
-                int(r["evals"]) if r.get("evals") is not None else 0,
+                int(r["evals"]) if r.get("evals") is not None else None,
                 int(r["quarantined"]),
             ]
             for r in rows

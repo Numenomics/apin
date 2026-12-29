@@ -386,18 +386,19 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
                 if rt.get("cpu_count") and "logical_cpus" not in host_meta:
                     host_meta["logical_cpus"] = rt["cpu_count"]
                 if rt.get("host_physical_cores") is not None:
-                    host_meta.setdefault("host_physical_cores", rt["host_physical_cores"])
-                    host_meta.setdefault("physical_cores", rt["host_physical_cores"])
-                    if rt.get("assigned_logical_cpus") is not None:
-                        host_meta.setdefault("assigned_logical_cpus", rt["assigned_logical_cpus"])
-                    if rt.get("assigned_physical_cores") is not None:
-                        host_meta.setdefault("assigned_physical_cores", rt["assigned_physical_cores"])
+                    if host_meta.get("host_physical_cores") is None:
+                        host_meta["host_physical_cores"] = rt["host_physical_cores"]
+                        host_meta["physical_cores"] = rt["host_physical_cores"]
+                    if rt.get("assigned_logical_cpus") is not None and "assigned_logical_cpus" not in host_meta:
+                        host_meta["assigned_logical_cpus"] = rt["assigned_logical_cpus"]
+                    if rt.get("assigned_physical_cores") is not None and "assigned_physical_cores" not in host_meta:
+                        host_meta["assigned_physical_cores"] = rt["assigned_physical_cores"]
                 else:
                     # Legacy shard runtime recorded pinned-shard core count in `physical_cores`;
                     # export it strictly as `assigned_physical_cores` and never misreport it as host cores.
                     host_meta.setdefault("host_physical_cores", None)
-                    if rt.get("physical_cores") is not None:
-                        host_meta.setdefault("assigned_physical_cores", rt["physical_cores"])
+                    if rt.get("physical_cores") is not None and "assigned_physical_cores" not in host_meta:
+                        host_meta["assigned_physical_cores"] = rt["physical_cores"]
         canonical = [m for m, _ in (v05._release_method(x) for x in doc["methods"])]
         if cpu_methods is not None and canonical != cpu_methods:
             raise ValueError(f"{name}: methods {canonical} differ from {cpu_methods}")

@@ -439,13 +439,14 @@ def cross_check(doc: dict[str, Any], cells: dict[tuple[str, str], list[dict[str,
                 ("evals", "median_evals", EVALS_TOL),
                 ("n_rel", "median_n_rel", N_REL_TOL),
             ):
-                if any(r[field] is None for r in usable) or finite(agg.get(key)) is None:
-                    raise ValueError(f"{where}: the cells or per_case lack {field}")
                 if field == "evals":
-                    vals = [r[field] for r in usable if r[field] > 0]
+                    vals = [r[field] for r in usable if r[field] is not None and r[field] > 0]
                     got = statistics.median(vals) if vals else 0.0
-                    expected_val = float(agg[key]) if float(agg[key]) > 0 else 0.0
+                    raw_med = finite(agg.get(key))
+                    expected_val = float(raw_med) if (raw_med is not None and raw_med > 0) else 0.0
                 else:
+                    if any(r[field] is None for r in usable) or finite(agg.get(key)) is None:
+                        raise ValueError(f"{where}: the cells or per_case lack {field}")
                     got = statistics.median(r[field] for r in usable)
                     expected_val = float(agg[key])
                 if abs(got - expected_val) > tol:
