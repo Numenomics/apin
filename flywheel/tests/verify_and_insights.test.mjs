@@ -851,6 +851,325 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
   });
 });
 
+describe("Concurrent verify_leases TOCTOU hardening", () => {
+  it("prevents duplicate active leases for the same contributor under concurrent Promise.all claims", async () => {
+    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const bobTok = await mintKey(env, "bob", "contributor");
+
+    const s1 = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:race:same:1",
+        claimed_primary_score: 0.9,
+        source: "def solve_race_same_1():\n    return {'draws': [1]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(s1.status, 201, JSON.stringify(s1.json));
+
+    // Explicit submission_id: 4 concurrent claims by the same contributor -> strictly 1 wins, 3 get 409.
+    const explicitClaims = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        reqJson(
+          env,
+          "POST",
+          "/api/verify/claim",
+          { submission_id: "sub:race:same:1", tier: "community", backend: "donate" },
+          bearer(bobTok)
+        )
+      )
+    );
+    const explicitOk = explicitClaims.filter((r) => r.status === 200);
+    const explicitConflict = explicitClaims.filter((r) => r.status === 409);
+    assert.equal(explicitOk.length, 1, JSON.stringify(explicitClaims.map((r) => [r.status, r.json?.error])));
+    assert.equal(explicitConflict.length, 3);
+    assert.ok(explicitConflict.every((r) => r.json.error === "not_available"));
+
+    const activeForSub1 = sqlite
+      .prepare(
+        "SELECT leased_by FROM verify_leases WHERE submission_id = 'sub:race:same:1' AND status = 'active'"
+      )
+      .all();
+    assert.equal(activeForSub1.length, 1);
+    assert.equal(activeForSub1[0].leased_by, "bob");
+
+    // Open queue with 2 more submissions: 3 concurrent claims by the same contributor -> 2 distinct leases + 1 queue_empty.
+    for (const n of [2, 3]) {
+      const r = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({
+          id: `sub:race:same:${n}`,
+          claimed_primary_score: 0.9 - n * 0.05,
+          source: `def solve_race_same_${n}():\n    return {'draws': [${n}]}\n`,
+        }),
+        bearer(aliceTok)
+      );
+      assert.equal(r.status, 201, JSON.stringify(r.json));
+    }
+
+    const openClaims = await Promise.all(
+      Array.from({ length: 3 }, () =>
+        reqJson(
+          env,
+          "POST",
+          "/api/verify/claim",
+          { arena: "posterior", tier: "community", backend: "donate" },
+          bearer(bobTok)
+        )
+      )
+    );
+    const openOk = openClaims.filter((r) => r.status === 200);
+    const openEmpty = openClaims.filter((r) => r.status === 404);
+    assert.equal(openOk.length, 2, JSON.stringify(openClaims.map((r) => [r.status, r.json?.error])));
+    assert.equal(openEmpty.length, 1);
+    assert.equal(openEmpty[0].json.error, "queue_empty");
+    const leasedIds = openOk.map((r) => r.json.lease.submission_id).sort();
+    assert.deepEqual(leasedIds, ["sub:race:same:2", "sub:race:same:3"]);
+  });
+
+  it("enforces per-submission concurrency cap (limit=2 and disputed limit=3) across 4 concurrent contributors", async () => {
+    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const donors = await Promise.all(
+      ["bob", "carol", "dave", "erin"].map((h) => mintKey(env, h, "contributor"))
+    );
+
+    // 1. Standard claimed submission (limit = 2) with explicit submission_id: 4 concurrent donors -> 2 succeed, 2 get 409.
+    const sub2 = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:race:cap2:explicit",
+        claimed_primary_score: 0.95,
+        source: "def solve_cap2_explicit():\n    return {'draws': [10]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(sub2.status, 201, JSON.stringify(sub2.json));
+
+    const cap2Explicit = await Promise.all(
+      donors.map((tok) =>
+        reqJson(
+          env,
+          "POST",
+          "/api/verify/claim",
+          { submission_id: "sub:race:cap2:explicit", tier: "community", backend: "donate" },
+          bearer(tok)
+        )
+      )
+    );
+    assert.equal(cap2Explicit.filter((r) => r.status === 200).length, 2);
+    assert.equal(cap2Explicit.filter((r) => r.status === 409 && r.json.error === "not_available").length, 2);
+    const activeCap2 = sqlite
+      .prepare(
+        "SELECT DISTINCT leased_by FROM verify_leases WHERE submission_id = 'sub:race:cap2:explicit' AND status = 'active'"
+      )
+      .all();
+    assert.equal(activeCap2.length, 2);
+
+    // 2. Open queue with 2 new submissions (limit = 2 each): 4 concurrent donors spill cleanly onto the 2nd candidate.
+    for (const [id, score, code] of [
+      ["sub:race:cap2:a", 0.9, "def solve_cap2_a():\n    return {'draws': [11]}\n"],
+      ["sub:race:cap2:b", 0.8, "def solve_cap2_b():\n    return {'draws': [12]}\n"],
+    ]) {
+      const r = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({ id, claimed_primary_score: score, source: code }),
+        bearer(aliceTok)
+      );
+      assert.equal(r.status, 201, JSON.stringify(r.json));
+    }
+
+    const cap2Open = await Promise.all(
+      donors.map((tok) =>
+        reqJson(
+          env,
+          "POST",
+          "/api/verify/claim",
+          { arena: "posterior", tier: "community", backend: "donate" },
+          bearer(tok)
+        )
+      )
+    );
+    assert.equal(cap2Open.filter((r) => r.status === 200).length, 4);
+    const countsBySub = new Map();
+    for (const r of cap2Open) {
+      const sid = r.json.lease.submission_id;
+      countsBySub.set(sid, (countsBySub.get(sid) ?? 0) + 1);
+    }
+    assert.equal(countsBySub.get("sub:race:cap2:a"), 2);
+    assert.equal(countsBySub.get("sub:race:cap2:b"), 2);
+
+    // 3. Disputed submission (limit = 3): 4 concurrent donors -> strictly 3 succeed, 1 gets 409.
+    const sub3 = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:race:cap3:disputed",
+        claimed_primary_score: 0.7,
+        source: "def solve_cap3_disputed():\n    return {'draws': [13]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(sub3.status, 201, JSON.stringify(sub3.json));
+    sqlite.prepare("UPDATE submissions SET state = 'disputed' WHERE id = 'sub:race:cap3:disputed'").run();
+
+    const cap3Res = await Promise.all(
+      donors.map((tok) =>
+        reqJson(
+          env,
+          "POST",
+          "/api/verify/claim",
+          { submission_id: "sub:race:cap3:disputed", tier: "community", backend: "donate" },
+          bearer(tok)
+        )
+      )
+    );
+    assert.equal(cap3Res.filter((r) => r.status === 200).length, 3);
+    assert.equal(cap3Res.filter((r) => r.status === 409 && r.json.error === "not_available").length, 1);
+    const activeCap3 = sqlite
+      .prepare(
+        "SELECT DISTINCT leased_by FROM verify_leases WHERE submission_id = 'sub:race:cap3:disputed' AND status = 'active'"
+      )
+      .all();
+    assert.equal(activeCap3.length, 3);
+  });
+
+  it("allows legitimate new claims when prior active leases are expired (un-swept) and serializes crown/result races", async () => {
+    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const bobTok = await mintKey(env, "bob", "contributor");
+    const carolTok = await mintKey(env, "carol", "contributor");
+    const daveTok = await mintKey(env, "dave", "contributor");
+
+    const sub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:race:expired:1",
+        claimed_primary_score: 0.85,
+        source: "def solve_expired_1():\n    return {'draws': [20]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(sub.status, 201, JSON.stringify(sub.json));
+
+    // Bob and Carol both claim (filling limit = 2), then their leases expire without being swept.
+    const c1 = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { submission_id: "sub:race:expired:1", tier: "community", backend: "donate" },
+      bearer(bobTok)
+    );
+    const c2 = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { submission_id: "sub:race:expired:1", tier: "community", backend: "donate" },
+      bearer(carolTok)
+    );
+    assert.equal(c1.status, 200);
+    assert.equal(c2.status, 200);
+
+    // Expire both leases in-place while leaving status = 'active' (un-swept).
+    sqlite
+      .prepare("UPDATE verify_leases SET expires_at = '2020-01-01T00:00:00.000Z' WHERE submission_id = 'sub:race:expired:1'")
+      .run();
+
+    // Both Bob (same donor as expired lease) and Dave (new donor) must be able to claim cleanly!
+    const [bobRetry, daveNew] = await Promise.all([
+      reqJson(
+        env,
+        "POST",
+        "/api/verify/claim",
+        { submission_id: "sub:race:expired:1", tier: "community", backend: "donate" },
+        bearer(bobTok)
+      ),
+      reqJson(
+        env,
+        "POST",
+        "/api/verify/claim",
+        { submission_id: "sub:race:expired:1", tier: "community", backend: "donate" },
+        bearer(daveTok)
+      ),
+    ]);
+    assert.equal(bobRetry.status, 200, JSON.stringify(bobRetry.json));
+    assert.equal(daveNew.status, 200, JSON.stringify(daveNew.json));
+
+    // Concurrent replay of the exact same lease_token on /result: strictly 1 succeeds, 1 gets 409 lease_not_active.
+    const resultPayload = {
+      lease_token: bobRetry.json.lease.lease_token,
+      passed: true,
+      primary_score: 0.85,
+      s_standard: 0.85,
+      paired_log_ratio_median: 0.2,
+      paired_log_ratio_ci_lo: 0.1,
+      paired_log_ratio_ci_hi: 0.3,
+    };
+    const replayResults = await Promise.all([
+      reqJson(env, "POST", "/api/verify/sub:race:expired:1/result", resultPayload, bearer(bobTok)),
+      reqJson(env, "POST", "/api/verify/sub:race:expired:1/result", resultPayload, bearer(bobTok)),
+    ]);
+    assert.equal(replayResults.filter((r) => r.status === 200).length, 1);
+    assert.equal(
+      replayResults.filter((r) => r.status === 409 && r.json.error === "lease_not_active").length,
+      1
+    );
+
+    // Complete quorum with Dave so it becomes a community contender eligible for crown_only.
+    const davePass = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:race:expired:1/result",
+      {
+        lease_token: daveNew.json.lease.lease_token,
+        passed: true,
+        primary_score: 0.86,
+        s_standard: 0.86,
+        paired_log_ratio_median: 0.22,
+        paired_log_ratio_ci_lo: 0.12,
+        paired_log_ratio_ci_hi: 0.32,
+      },
+      bearer(daveTok)
+    );
+    assert.equal(davePass.status, 200, JSON.stringify(davePass.json));
+    assert.equal(davePass.json.submission.verification_tier, "community");
+
+    // 3 concurrent admin crown_only claims -> strictly 1 succeeds, 2 get 404 queue_empty.
+    const crownClaims = await Promise.all(
+      Array.from({ length: 3 }, () => reqJson(env, "POST", "/api/verify/claim", { crown_only: true }, ADMIN))
+    );
+    assert.equal(crownClaims.filter((r) => r.status === 200).length, 1);
+    assert.equal(crownClaims.filter((r) => r.status === 404 && r.json.error === "queue_empty").length, 2);
+
+    // Expiring the crown lease (leaving status='active' un-swept) + queue lease allows a fresh crown claim.
+    sqlite
+      .prepare(
+        "UPDATE verify_leases SET expires_at = '2020-01-01T00:00:00.000Z' WHERE submission_id = 'sub:race:expired:1' AND kind = 'crown'"
+      )
+      .run();
+    sqlite
+      .prepare(
+        "UPDATE verify_queue SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE submission_id = 'sub:race:expired:1'"
+      )
+      .run();
+    const crownRetry = await reqJson(env, "POST", "/api/verify/claim", { crown_only: true }, ADMIN);
+    assert.equal(crownRetry.status, 200, JSON.stringify(crownRetry.json));
+    assert.equal(crownRetry.json.lease.submission_id, "sub:race:expired:1");
+  });
+});
+
 describe("Verified solutions by view", () => {
   it("counts each owner once per view and ranks against baselines and controls", async () => {
     const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY });
