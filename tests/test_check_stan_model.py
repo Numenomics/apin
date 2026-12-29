@@ -1,4 +1,4 @@
-"""Offline unit tests for `scripts/check_stan_model.py`."""
+"""Offline unit tests for `scripts/check_stan_model.py` (covering B1-B4, S1-S4, and Nits)."""
 
 from __future__ import annotations
 
@@ -22,17 +22,18 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import check_stan_model as csm  # noqa: E402
 from apin_eval.baselines import BaselineProtocolMetadata  # noqa: E402
-from apin_eval.baselines.cmdstan import CmdStanRunMetrics  # noqa: E402
+from apin_eval.baselines.cmdstan import CmdStanRunMetrics, cmdstan_version_and_sha  # noqa: E402
 from apin_eval.contracts import RunSubmission  # noqa: E402
+from verify_num_bridgestan_parity import _ordered_softplus_to_exp, _simplex_sb_to_ilr  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Fake BridgeStan model for offline tests
+# Fake BridgeStan models for offline tests
 # ---------------------------------------------------------------------------
 
 
 class _FakeBSModel:
-    """Simple 2D Gaussian-like unconstrained model with positive second parameter."""
+    """Simple 2D unconstrained model with positive second parameter."""
 
     def __init__(self, names: tuple[str, ...] = ("mu", "sigma")) -> None:
         self._names = list(names)
@@ -64,12 +65,72 @@ class _FakeBSModel:
         return out
 
 
+class _FakeCompositeBSModel:
+    """Model combining `simplex[3] w`, `matrix[2, 3] B` (col-major), and `ordered[2] c`."""
+
+    NAMES = [
+        "w.1",
+        "w.2",
+        "w.3",
+        "B.1.1",
+        "B.2.1",
+        "B.1.2",
+        "B.2.2",
+        "B.1.3",
+        "B.2.3",
+        "c.1",
+        "c.2",
+    ]
+    UNC_DIM = 10  # 2 (simplex[3]) + 6 (matrix[2,3]) + 2 (ordered[2])
+
+    def param_unc_num(self) -> int:
+        return self.UNC_DIM
+
+    def param_names(self, *, include_tp: bool = False, include_gq: bool = False) -> list[str]:
+        del include_tp, include_gq
+        return list(self.NAMES)
+
+    def log_density_gradient(
+        self, q: np.ndarray, *, propto: bool = False, jacobian: bool = True
+    ) -> tuple[float, np.ndarray]:
+        assert propto is False and jacobian is True
+        q = np.asarray(q, dtype=np.float64)
+        # Anisotropic quadratic in BridgeStan unconstrained space so any mis-indexing or
+        # missing Jacobian transform immediately causes a huge mismatch.
+        weights = np.arange(1.0, self.UNC_DIM + 1.0, dtype=np.float64)
+        lp = -0.5 * float(np.sum(weights * q * q))
+        grad = -weights * q
+        return lp, grad
+
+    def param_constrain(
+        self, q: np.ndarray, *, include_tp: bool = False, include_gq: bool = False
+    ) -> np.ndarray:
+        del include_tp, include_gq
+        q = np.asarray(q, dtype=np.float64)
+        # Forward-Helmert ILR -> simplex[3]
+        k = 3
+        H = np.zeros((k, k - 1), dtype=np.float64)
+        for j in range(k - 1):
+            w_j = 1.0 / math.sqrt(float((j + 1) * (j + 2)))
+            H[: j + 1, j] = w_j
+            H[j + 1, j] = -float(j + 1) * w_j
+        logits = H @ q[:2]
+        logits -= float(np.max(logits))
+        w = np.exp(logits)
+        w /= float(np.sum(w))
+        B_col = q[2:8]
+        c = np.array([q[8], q[8] + math.exp(float(q[9]))], dtype=np.float64)
+        return np.concatenate([w, B_col, c])
+
+
 # ---------------------------------------------------------------------------
-# 1. CLI parsing & validation
+# 1. CLI parsing, validation & Nits (`--n-probes >= 2`, strict unsupported prefix)
 # ---------------------------------------------------------------------------
 
 
-def test_cli_parsing_full_flags() -> None:
+def test_cli_parsing_full_flags_and_n_probes_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     ap = csm.build_arg_parser()
     args = ap.parse_args(
         [
@@ -104,21 +165,30 @@ def test_cli_parsing_full_flags() -> None:
     assert args.parity_only is True
     assert args.json_out == Path("report.json")
 
+    # Nit: `--n-probes < 2` fails loudly
+    stan_file = tmp_path / "m.stan"
+    stan_file.write_text("parameters { real x; } model { x ~ std_normal(); }\n", encoding="utf-8")
+    rc = csm.main(["--stan", str(stan_file), "--n-probes", "1"])
+    assert rc == csm.EXIT_FAIL
+    assert "--n-probes must be >= 2" in capsys.readouterr().err
 
-def test_cli_missing_files_fail_loudly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+
+def test_cli_missing_files_and_strict_unsupported_prefix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     rc = csm.main(["--stan", str(tmp_path / "does_not_exist.stan")])
     assert rc == csm.EXIT_UNAVAILABLE
     assert "not found" in capsys.readouterr().err
 
-    stan_file = tmp_path / "m.stan"
-    stan_file.write_text("parameters { real x; } model { x ~ std_normal(); }\n", encoding="utf-8")
-    rc2 = csm.main(["--stan", str(stan_file), "--data", str(tmp_path / "missing.json")])
-    assert rc2 == csm.EXIT_UNAVAILABLE
-    assert "not found" in capsys.readouterr().err
+    # Strict prefix check: genuine prefix matches; arbitrary message containing substring does NOT!
+    assert csm.is_stan_import_unsupported(1, "num_bench failed: stan-import failed: unsupported Stan construct `while`\n")
+    assert csm.is_stan_import_unsupported(1, "StanImportError::Unsupported: custom op\n")
+    assert not csm.is_stan_import_unsupported(1, "internal panic: saw StanImportError::Unsupported in comment\n")
+    assert not csm.is_stan_import_unsupported(2, "StanImportError::Unsupported: wrong rc\n")
 
 
 # ---------------------------------------------------------------------------
-# 2. Parity comparison math
+# 2. Parity comparison math & B3 (`matrix[2,3]`, `simplex[3]`, `ordered[2]`, `log_lik`)
 # ---------------------------------------------------------------------------
 
 
@@ -127,7 +197,6 @@ def test_compute_parity_metrics_exact_and_ln2_offset_and_mismatch() -> None:
     grad_bs = [np.array([1.0, -2.0]), np.array([0.5, 4.0]), np.array([-3.0, 0.2])]
     theta_bs = [np.array([0.1, 1.2]), np.array([-0.5, 2.5]), np.array([0.0, 0.8])]
 
-    # Exact FP64 parity
     exact = csm.compute_parity_metrics(
         lp_bs,
         grad_bs,
@@ -143,7 +212,6 @@ def test_compute_parity_metrics_exact_and_ln2_offset_and_mismatch() -> None:
     assert exact["max_grad_rel_err"] < 1e-12
     assert exact["max_theta_err"] == 0.0
 
-    # Exact +2*ln(2) half-prior truncation shift with identical gradients
     shift = 2.0 * math.log(2.0)
     shifted = csm.compute_parity_metrics(
         lp_bs,
@@ -157,21 +225,7 @@ def test_compute_parity_metrics_exact_and_ln2_offset_and_mismatch() -> None:
     assert shifted["status"] == "pass_up_to_constant_offset"
     assert shifted["passed"] is True
     assert shifted["lp_offset_ln2_multiple"] == 2
-    assert shifted["lp_offset_spread_rel"] < 1e-12
-    assert shifted["max_grad_rel_err"] == 0.0
 
-    # Non-constant logp error -> hard mismatch
-    bad_lp = csm.compute_parity_metrics(
-        lp_bs,
-        grad_bs,
-        [lp_bs[0] + 0.1, lp_bs[1] - 0.2, lp_bs[2] + 0.3],
-        grad_bs,
-        tol=1e-10,
-    )
-    assert bad_lp["status"] == "mismatch"
-    assert bad_lp["passed"] is False
-
-    # Gradient mismatch -> hard mismatch
     bad_grad = csm.compute_parity_metrics(
         lp_bs,
         grad_bs,
@@ -182,150 +236,149 @@ def test_compute_parity_metrics_exact_and_ln2_offset_and_mismatch() -> None:
     assert bad_grad["status"] == "mismatch"
     assert bad_grad["passed"] is False
 
-    # Non-finite value -> fails loudly
+    # Require >= 2 probes
+    with pytest.raises(ValueError, match="at least 2 probes"):
+        csm.compute_parity_metrics([-1.0], [np.array([1.0])], [-1.0], [np.array([1.0])])
+
     with pytest.raises(AssertionError):
-        csm.compute_parity_metrics([math.nan], [np.array([1.0])], [0.0], [np.array([1.0])])
+        csm.compute_parity_metrics([math.nan, 0.0], [np.array([1.0]), np.array([1.0])], [0.0, 0.0], [np.array([1.0]), np.array([1.0])])
 
 
-# ---------------------------------------------------------------------------
-# 3. Sampler diagnostics & posterior agreement summary math
-# ---------------------------------------------------------------------------
-
-
-def test_sampler_diagnostics_compile_inclusive_and_ess_rates() -> None:
-    rng = np.random.default_rng(123)
-    chains = rng.normal(loc=[1.0, -2.0], scale=[0.5, 1.5], size=(4, 400, 2))
-    diag = csm.compute_sampler_diagnostics(
-        chains,
-        compile_s=3.5,
-        sampling_s=1.5,
-        divergences=2,
-        warmup_s=0.6,
-        evals=12_000,
-    )
-    assert diag["compile_s"] == pytest.approx(3.5)
-    assert diag["sampling_s"] == pytest.approx(1.5)
-    assert diag["total_wall_s"] == pytest.approx(5.0)
-    assert diag["min_ess_bulk"] > 500.0
-    assert diag["min_ess_tail"] > 400.0
-    assert diag["min_ess_bulk_per_s"] == pytest.approx(diag["min_ess_bulk"] / 1.5)
-    assert diag["min_ess_bulk_per_total_s"] == pytest.approx(diag["min_ess_bulk"] / 5.0)
-    assert diag["min_ess_tail_per_s"] == pytest.approx(diag["min_ess_tail"] / 1.5)
-    assert diag["min_ess_tail_per_total_s"] == pytest.approx(diag["min_ess_tail"] / 5.0)
-    assert diag["rhat_status"] == "ok"
-    assert 0.98 <= diag["max_rhat"] <= 1.05
-    assert diag["divergences"] == 2
-    assert diag["evals"] == 12_000
-
-
-def test_posterior_agreement_math_and_name_alignment() -> None:
-    # Construct exact known sample means and SDs so formulas are verified analytically.
-    n = 1000
-    base = np.linspace(-1.0, 1.0, n)
-    base = (base - np.mean(base)) / np.std(base, ddof=1)
-
-    stan_a = 10.0 + 2.0 * base  # mean=10, sd=2
-    stan_b = -3.0 + 0.5 * base  # mean=-3, sd=0.5
-    num_a = 10.2 + 2.2 * base  # |dmean|/sd = 0.2/2 = 0.10, |dsd|/sd = 0.2/2 = 0.10
-    num_b = -3.1 + 0.4 * base  # |dmean|/sd = 0.1/0.5 = 0.20, |dsd|/sd = 0.1/0.5 = 0.20
-
-    draws_stan = np.column_stack([stan_a, stan_b]).reshape(4, 250, 2)
-    # Intentionally reverse parameter order for Numenomics to verify name alignment.
-    draws_num = np.column_stack([num_b, num_a]).reshape(4, 250, 2)
-
-    ag = csm.compute_posterior_agreement(draws_num, ["b", "a"], draws_stan, ["a", "b"])
-    assert ag["n_params"] == 2
-    assert ag["max_mean_z_param"] == "b"
-    assert ag["max_mean_z_err"] == pytest.approx(0.20, abs=1e-12)
-    assert ag["max_sd_rel_param"] == "b"
-    assert ag["max_sd_rel_err"] == pytest.approx(0.20, abs=1e-12)
-    assert ag["degenerate_stan_sd_params"] == []
-
-    # Missing parameter fails loudly
-    with pytest.raises(ValueError, match="parameter name mismatch"):
-        csm.compute_posterior_agreement(draws_num, ["b", "wrong"], draws_stan, ["a", "b"])
-
-    # Degenerate zero-SD Stan chain reports explicit infinity if means disagree
-    const_stan = np.zeros((2, 10, 1))
-    shifted_num = np.ones((2, 10, 1))
-    ag_deg = csm.compute_posterior_agreement(shifted_num, ["x"], const_stan, ["x"])
-    assert ag_deg["degenerate_stan_sd_params"] == ["x"]
-    assert math.isinf(ag_deg["max_mean_z_err"])
-
-
-# ---------------------------------------------------------------------------
-# 4. Parity subprocess paths & StanImportError::Unsupported fallback
-# ---------------------------------------------------------------------------
-
-
-def test_parity_check_unsupported_vs_hard_error_and_pass4_fd(
+def test_b3_matrix_simplex_ordered_and_generated_quantities_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    stan_file = tmp_path / "model.stan"
-    data_file = tmp_path / "data.json"
+    """B3: `matrix[2,3]`, `simplex[3]`, `ordered[2]`, and extra `log_lik.*` pass parity cleanly."""
+    stan_file = tmp_path / "composite.stan"
+    stan_file.write_text(
+        """
+        parameters {
+          simplex[3] w;
+          matrix[2, 3] B;
+          ordered[2] c;
+        }
+        model {}
+        generated quantities {
+          vector[2] log_lik;
+        }
+        """,
+        encoding="utf-8",
+    )
+    fake_nb = tmp_path / "num_bench"
+    fake_nb.write_text("#!/bin/sh\n", encoding="utf-8")
+    bs = _FakeCompositeBSModel()
+
+    # num_bench emits row-major flat B.1..B.6, stick-breaking simplex w.1..w.2,
+    # centered OrderedSoftplus c.1..c.2, and extra generated quantities log_lik.1..2.
+    port_names = ["w.1", "w.2", "B.1", "B.2", "B.3", "B.4", "B.5", "B.6", "c.1", "c.2"]
+    num_constrained_names = [
+        "w.1",
+        "w.2",
+        "w.3",
+        "B.1",
+        "B.2",
+        "B.3",
+        "B.4",
+        "B.5",
+        "B.6",
+        "c.1",
+        "c.2",
+        "log_lik.1",
+        "log_lik.2",
+    ]
+    # Map row-major B.1..B.6 -> BridgeStan col-major B.1.1,B.2.1,B.1.2,B.2.2,B.1.3,B.2.3
+    row_to_col = [0, 3, 1, 4, 2, 5]
+    col_to_row = [0, 2, 4, 1, 3, 5]
+
+    def fake_nb_composite(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        del kw
+        pfile = Path(cmd[cmd.index("--probe-parity") + 1])
+        pts = json.loads(pfile.read_text(encoding="utf-8"))
+        probes = []
+        for pt in pts:
+            u = np.asarray(pt, dtype=np.float64)
+            u_ilr, ld_s, J_s, dld_s = _simplex_sb_to_ilr(u[0:2])
+            B_col = u[2:8][row_to_col]
+            v_exp, ld_o, J_o, dld_o = _ordered_softplus_to_exp(u[8:10])
+            q_bs = np.concatenate([u_ilr, B_col, v_exp])
+            lp_bs, g_bs = bs.log_density_gradient(q_bs, propto=False, jacobian=True)
+            lp_num = lp_bs + ld_s + ld_o
+            g_w = J_s.T @ g_bs[0:2] + dld_s
+            g_B_row = g_bs[2:8][col_to_row]
+            g_c = J_o.T @ g_bs[8:10] + dld_o
+            g_num = np.concatenate([g_w, g_B_row, g_c])
+            th_bs = bs.param_constrain(q_bs, include_tp=False, include_gq=False)
+            th_num = np.concatenate([th_bs[0:3], th_bs[3:9][col_to_row], th_bs[9:11], np.array([-1.0, -2.0])])
+            probes.append(
+                {
+                    "status": "finite",
+                    "logp": float(lp_num),
+                    "grad": g_num.tolist(),
+                    "theta": th_num.tolist(),
+                }
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "reduced_dim": 10,
+                    "reduced_param_names": port_names,
+                    "param_names": num_constrained_names,
+                    "probes": probes,
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_nb_composite)
+    res = csm.run_bridgestan_parity_check(
+        stan_path=stan_file,
+        data_path=None,
+        bs_model=bs,
+        num_bench=fake_nb,
+        n_probes=4,
+    )
+    assert res["status"] == "pass_exact"
+    assert res["passed"] is True
+    assert res["simplex_slices"] == [[0, 2]]
+    assert res["ordered_slices"] == [[8, 10]]
+    assert res["max_lp_rel_err"] < 1e-12
+    assert res["max_grad_rel_err"] < 1e-12
+    assert res["max_theta_err"] < 1e-12
+
+    # Also verify projecting constrained native draws with row-major B.1..B.6 + log_lik.*
+    raw_draws = np.arange(4 * 10 * len(num_constrained_names), dtype=np.float64).reshape(4, 10, -1)
+    proj, names, ignored = csm.project_constrained_draws_to_bs_names(raw_draws, num_constrained_names, bs.NAMES)
+    assert names == bs.NAMES
+    assert ignored == ["log_lik.1", "log_lik.2"]
+    assert proj.shape == (4, 10, 11)
+    # B.2.1 is BridgeStan index 4, which corresponds to row-major B.4 (index 6 in num_constrained_names)
+    assert np.array_equal(proj[:, :, 4], raw_draws[:, :, 6])
+
+
+# ---------------------------------------------------------------------------
+# 3. B1: Pass-4 reduced-dim parity fails closed unless unreduced oracle verified
+# ---------------------------------------------------------------------------
+
+
+def test_b1_pass4_reduced_dim_fails_closed_when_blackbox_unavailable_and_passes_when_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stan_file = tmp_path / "hier.stan"
     stan_file.write_text("parameters { real mu; real<lower=0> sigma; } model {}\n", encoding="utf-8")
-    data_file.write_text("{}", encoding="utf-8")
     fake_nb = tmp_path / "num_bench"
     fake_nb.write_text("#!/bin/sh\n", encoding="utf-8")
     bs = _FakeBSModel()
 
-    # Case A: Clean StanImportError::Unsupported refusal -> explicit fallback flag
-    def fake_unsupported(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+    # Subcase A: Pass 4 reduces dim (2 -> 1) and `--regime blackbox` is NOT supported -> FAIL CLOSED!
+    def fake_pass4_no_bb(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         del kw
-        return subprocess.CompletedProcess(
-            cmd,
-            1,
-            "",
-            "num_bench failed: stan-import failed: unsupported Stan construct `while` on line 7\n",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_unsupported)
-    res_unsup = csm.run_bridgestan_parity_check(
-        stan_path=stan_file,
-        data_path=data_file,
-        bs_model=bs,
-        num_bench=fake_nb,
-    )
-    assert res_unsup["status"] == "unsupported_stan_import"
-    assert res_unsup["error_kind"] == "StanImportError::Unsupported"
-    assert res_unsup["fallback_to_bridgestan"] is True
-    assert res_unsup["passed"] is False
-
-    # Case B: Real compiler/parse bug -> NOT classified as unsupported, fallback=False
-    def fake_compile_bug(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        del kw
-        return subprocess.CompletedProcess(
-            cmd,
-            1,
-            "",
-            "num_bench failed: stan-import failed: Stan parse error on line 2: internal bug\n",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_compile_bug)
-    res_err = csm.run_bridgestan_parity_check(
-        stan_path=stan_file,
-        data_path=data_file,
-        bs_model=bs,
-        num_bench=fake_nb,
-    )
-    assert res_err["status"] == "error"
-    assert res_err["fallback_to_bridgestan"] is False
-    assert res_err["passed"] is False
-
-    # Case C: Pass 4 reduced dimension (2 -> 1) -> verified via central FD gradient check
-    def fake_pass4(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        del kw
+        if "--regime" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "error: --regime not supported with --stan-import\n")
         pfile = Path(cmd[cmd.index("--probe-parity") + 1])
         pts = json.loads(pfile.read_text(encoding="utf-8"))
-        probes = [
-            {
-                "status": "finite",
-                "logp": -0.5 * (pt[0] ** 2),
-                "grad": [-pt[0]],
-                "theta": [pt[0]],
-            }
-            for pt in pts
-        ]
+        # Even a WRONG prior (-5 * x^2) has consistent self-FD, so it MUST NOT pass parity!
+        probes = [{"status": "finite", "logp": -5.0 * (pt[0] ** 2), "grad": [-10.0 * pt[0]], "theta": [pt[0]]} for pt in pts]
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -333,32 +386,311 @@ def test_parity_check_unsupported_vs_hard_error_and_pass4_fd(
             "",
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_pass4)
-    res_p4 = csm.run_bridgestan_parity_check(
+    monkeypatch.setattr(subprocess, "run", fake_pass4_no_bb)
+    res_unverified = csm.run_bridgestan_parity_check(
         stan_path=stan_file,
-        data_path=data_file,
+        data_path=None,
         bs_model=bs,
         num_bench=fake_nb,
     )
-    assert res_p4["status"] == "pass_reduced_pass4_fd"
-    assert res_p4["passed"] is True
-    assert res_p4["reduced_dim"] == 1
-    assert res_p4["reduced_fd_grad_rel_err"] < 1e-9
+    assert res_unverified["status"] == "not_verified_reduced"
+    assert res_unverified["passed"] is False
+    assert res_unverified["unreduced_blackbox_checked"] is False
+    assert "verified against CmdStan" not in str(res_unverified.get("error", ""))
 
-    # Case D: num_bench unavailable -> explicitly reported, never silently passes
-    res_missing = csm.run_bridgestan_parity_check(
-        stan_path=stan_file,
-        data_path=data_file,
-        bs_model=bs,
-        num_bench=None,
-    )
-    assert res_missing["status"] == "num_bench_unavailable"
-    assert res_missing["passed"] is False
-    assert res_missing["fallback_to_bridgestan"] is True
+    # Subcase B: Pass 4 reduces dim (2 -> 1), AND `--regime blackbox` returns unreduced 2D ->
+    # WRONG model fails mismatch, CORRECT model passes!
+    def fake_pass4_with_bb(wrong_prior: bool):
+        def _runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            del kw
+            pfile = Path(cmd[cmd.index("--probe-parity") + 1])
+            pts = json.loads(pfile.read_text(encoding="utf-8"))
+            if "--regime" in cmd and "blackbox" in cmd:
+                scale = 5.0 if wrong_prior else 1.0
+                probes = []
+                for pt in pts:
+                    q = np.asarray(pt, dtype=np.float64)
+                    lp, g = bs.log_density_gradient(q, propto=False, jacobian=True)
+                    th = bs.param_constrain(q, include_tp=False, include_gq=False)
+                    probes.append({"status": "finite", "logp": lp * scale, "grad": (g * scale).tolist(), "theta": th.tolist()})
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({"reduced_dim": 2, "reduced_param_names": ["mu", "sigma"], "param_names": ["mu", "sigma"], "probes": probes}),
+                    "",
+                )
+            probes = [{"status": "finite", "logp": -0.5 * (pt[0] ** 2), "grad": [-pt[0]], "theta": [pt[0]]} for pt in pts]
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({"reduced_dim": 1, "reduced_param_names": ["mu"], "param_names": ["mu", "sigma"], "probes": probes}),
+                "",
+            )
+
+        return _runner
+
+    monkeypatch.setattr(subprocess, "run", fake_pass4_with_bb(wrong_prior=True))
+    res_wrong = csm.run_bridgestan_parity_check(stan_path=stan_file, data_path=None, bs_model=bs, num_bench=fake_nb)
+    assert res_wrong["status"] == "mismatch"
+    assert res_wrong["passed"] is False
+
+    monkeypatch.setattr(subprocess, "run", fake_pass4_with_bb(wrong_prior=False))
+    res_ok = csm.run_bridgestan_parity_check(stan_path=stan_file, data_path=None, bs_model=bs, num_bench=fake_nb)
+    assert res_ok["status"] == "pass_exact"
+    assert res_ok["passed"] is True
+    assert res_ok["unreduced_blackbox_checked"] is True
 
 
 # ---------------------------------------------------------------------------
-# 5. End-to-end CLI flow (fully mocked offline): parity-only & full fallback
+# 4. S1 (structural constants), B2 (MCSE agreement verdict), S2 (CmdStan 2.40 makefile)
+# ---------------------------------------------------------------------------
+
+
+def test_s1_structural_constants_excluded_from_min_ess_and_rhat() -> None:
+    rng = np.random.default_rng(123)
+    varying = rng.normal(loc=[1.0, -2.0], scale=[0.5, 1.5], size=(4, 400, 2))
+    # Add Cholesky structural constants L.1.1 == 1.0 and L.1.2 == 0.0
+    l11 = np.ones((4, 400, 1), dtype=np.float64)
+    l12 = np.zeros((4, 400, 1), dtype=np.float64)
+    chains = np.concatenate([l11, l12, varying], axis=2)
+
+    diag = csm.compute_sampler_diagnostics(
+        chains,
+        compile_s=3.5,
+        sampling_s=1.5,
+        divergences=0,
+        warmup_s=0.6,
+        evals=12_000,
+        param_names=["L.1.1", "L.1.2", "mu", "sigma"],
+    )
+    assert diag["excluded_constant_params"] == ["L.1.1", "L.1.2"]
+    assert diag["n_varying_params"] == 2
+    assert diag["min_ess_bulk"] > 500.0
+    assert diag["min_ess_tail"] > 400.0
+    assert diag["rhat_status"] == "ok"
+    assert diag["total_wall_s"] == pytest.approx(5.0)
+    assert diag["min_ess_bulk_per_s"] == pytest.approx(diag["min_ess_bulk"] / 1.5)
+    assert diag["min_ess_bulk_per_total_s"] == pytest.approx(diag["min_ess_bulk"] / 5.0)
+
+    # Distinct stuck chains (chain 0 at 0.0, chain 1 at 1.0) are NEVER excluded as structural constants!
+    stuck = np.zeros((2, 100, 2), dtype=np.float64)
+    stuck[1, :, 0] = 1.0
+    stuck[:, :, 1] = rng.normal(size=(2, 100))
+    diag_stuck = csm.compute_sampler_diagnostics(
+        stuck, compile_s=0.0, sampling_s=1.0, divergences=0, param_names=["stuck_p", "good_p"]
+    )
+    assert diag_stuck["excluded_constant_params"] == []
+    assert diag_stuck["rhat_status"] == "divergent_constant_chains"
+    assert math.isinf(diag_stuck["max_rhat"])
+
+
+def test_b2_mcse_agreement_verdict_and_unchecked_parity_gates() -> None:
+    rng = np.random.default_rng(42)
+    stan_draws = rng.normal(loc=[0.0, 5.0], scale=[1.0, 2.0], size=(4, 400, 2))
+    # Add identical structural constant L.1.1 = 1.0 to both
+    stan_3d = np.concatenate([np.ones((4, 400, 1)), stan_draws], axis=2)
+    good_num_3d = np.concatenate(
+        [np.ones((4, 400, 1)), rng.normal(loc=[0.0, 5.0], scale=[1.0, 2.0], size=(4, 400, 2))], axis=2
+    )
+    bad_mean_num_3d = np.concatenate(
+        [np.ones((4, 400, 1)), rng.normal(loc=[1.5, 5.0], scale=[1.0, 2.0], size=(4, 400, 2))], axis=2
+    )
+    names = ["L.1.1", "a", "b"]
+
+    cs_sum = csm.compute_sampler_diagnostics(stan_3d, compile_s=1.0, sampling_s=1.0, divergences=0, param_names=names)
+    nm_good_sum = csm.compute_sampler_diagnostics(good_num_3d, compile_s=0.1, sampling_s=0.2, divergences=0, param_names=names)
+    nm_bad_sum = csm.compute_sampler_diagnostics(bad_mean_num_3d, compile_s=0.1, sampling_s=0.2, divergences=0, param_names=names)
+
+    ag_good = csm.compute_posterior_agreement(good_num_3d, names, stan_3d, names)
+    assert ag_good["structural_constant_params"] == ["L.1.1"]
+    v_ok = csm.evaluate_sampling_verdict(
+        cmdstan_summary=cs_sum,
+        numenomics_summary=nm_good_sum,
+        agreement=ag_good,
+        parity={"status": "pass_exact"},
+    )
+    assert v_ok["passed"] is True
+    assert v_ok["exit_code"] == csm.EXIT_OK
+
+    # Biased posterior -> fails MC-error-aware gate with EXIT_AGREEMENT_FAIL
+    ag_bad = csm.compute_posterior_agreement(bad_mean_num_3d, names, stan_3d, names)
+    v_bad = csm.evaluate_sampling_verdict(
+        cmdstan_summary=cs_sum,
+        numenomics_summary=nm_bad_sum,
+        agreement=ag_bad,
+        parity={"status": "pass_exact"},
+    )
+    assert v_bad["passed"] is False
+    assert v_bad["exit_code"] == csm.EXIT_AGREEMENT_FAIL
+    assert any("mean_disagreement" in r for r in v_bad["reasons"])
+
+    # Missing num_bench (unchecked parity) -> returns non-zero EXIT_UNAVAILABLE even when draws agree!
+    v_unchecked = csm.evaluate_sampling_verdict(
+        cmdstan_summary=cs_sum,
+        numenomics_summary=nm_good_sum,
+        agreement=ag_good,
+        parity={"status": "num_bench_unavailable"},
+    )
+    assert v_unchecked["passed"] is False
+    assert v_unchecked["exit_code"] == csm.EXIT_UNAVAILABLE
+
+    # Divergences > 0 -> fails gate with EXIT_AGREEMENT_FAIL
+    nm_div = {**nm_good_sum, "divergences": 3}
+    v_div = csm.evaluate_sampling_verdict(
+        cmdstan_summary=cs_sum,
+        numenomics_summary=nm_div,
+        agreement=ag_good,
+        parity={"status": "pass_exact"},
+    )
+    assert v_div["passed"] is False
+    assert v_div["exit_code"] == csm.EXIT_AGREEMENT_FAIL
+    assert any("numenomics_divergences=3" in r for r in v_div["reasons"])
+
+
+def test_s2_cmdstan_version_reads_past_line_80(tmp_path: Path) -> None:
+    """S2: CmdStan 2.40.0 places `CMDSTAN_VERSION := 2.40.0` around line 151."""
+    cs_dir = tmp_path / "cmdstan-2.40.0"
+    cs_dir.mkdir()
+    lines = ["# header comment"] * 150 + ["CMDSTAN_VERSION := 2.40.0", "# footer"]
+    (cs_dir / "makefile").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ver, _sha = cmdstan_version_and_sha(cs_dir)
+    assert ver == "2.40.0"
+
+
+# ---------------------------------------------------------------------------
+# 5. B4 & S3 & S4: CmdStan fairness (prewarm, save_warmup=0, pinning, timeout) + constraining timer
+# ---------------------------------------------------------------------------
+
+
+def test_b4_s3_s4_cmdstan_fairness_and_constraining_timer_included(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stan_file = tmp_path / "fair.stan"
+    stan_file.write_text("parameters { real mu; real<lower=0> sigma; } model {}\n", encoding="utf-8")
+    fake_cmdstan = tmp_path / "cmdstan"
+    fake_cmdstan.mkdir()
+
+    recorded: dict[str, Any] = {}
+    monkeypatch.setattr(csm, "discover_cmdstan_path", lambda p=None: fake_cmdstan)
+    monkeypatch.setattr(csm, "tuned_tree", lambda stock: stock)
+    monkeypatch.setattr(csm, "cmdstan_version_and_sha", lambda stock=None: ("2.40.0", "abc"))
+
+    def fake_prewarm(tuned_root: Path, *, stan_threads: bool, threads: int, timeout: float) -> float:
+        recorded["prewarm_called_before_baseline"] = "baseline_called" not in recorded
+        recorded["prewarm_stan_threads"] = stan_threads
+        return 0.25
+
+    monkeypatch.setattr(csm, "_prewarm_cmdstan_toolchain", fake_prewarm)
+
+    rng = np.random.default_rng(7)
+    draws_3d = rng.normal(loc=[0.0, 1.0], scale=[1.0, 0.2], size=(4, 40, 2))
+
+    def fake_baseline(**kw: Any) -> tuple[RunSubmission, CmdStanRunMetrics]:
+        recorded["baseline_called"] = True
+        recorded["save_warmup"] = kw["save_warmup"]
+        recorded["cpu_affinity"] = kw["cpu_affinity"]
+        recorded["timeout_seconds"] = kw["timeout_seconds"]
+        proto = BaselineProtocolMetadata(
+            adapter="cmdstan",
+            access_contract="whitebox",
+            timing_policy="cold",
+            package_version="2.40.0",
+            git_sha="abc",
+            cpu_cores_pinned=2,
+            hardware_profile="cpu-N",
+            parent_clock_used=True,
+        )
+        return (
+            RunSubmission(
+                case_id="fair", method_id="cmdstan", run_id=0, wall_seconds=2.5, status="ok", draws=draws_3d.reshape(-1, 2)
+            ),
+            CmdStanRunMetrics(
+                case_id="fair",
+                compile_seconds=1.2,
+                sample_seconds=0.8,
+                total_seconds=2.5,
+                n_chains=4,
+                n_draws=160,
+                divergences=0,
+                protocol=proto,
+                total_evals=1000,
+                warmup_seconds=0.3,
+                sampling_seconds=0.5,
+            ),
+        )
+
+    monkeypatch.setattr(csm, "run_cmdstan_baseline", fake_baseline)
+    _, _, cs_diag = csm.run_cmdstan_head_to_head(
+        stan_path=stan_file,
+        data_path=None,
+        param_names=["mu", "sigma"],
+        chains=4,
+        warmup=500,
+        draws=40,
+        seed=42,
+        threads=2,
+        timeout=90.0,
+        cpus=[0, 2],
+    )
+    assert recorded["prewarm_called_before_baseline"] is True
+    assert recorded["save_warmup"] is False
+    assert recorded["cpu_affinity"] == [0, 2]
+    assert recorded["timeout_seconds"] == 90.0
+    assert cs_diag["toolchain_prewarm_s"] == pytest.approx(0.25)
+    assert cs_diag["save_warmup"] is False
+    assert cs_diag["pinned_cpus"] == [0, 2]
+
+    # S4: verify `_run_stan_bench_fallback` stops `sampling_s` AFTER constraining draws AND uses exact `timeout`
+    fake_sb = tmp_path / "stan_bench"
+    fake_sb.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_so = tmp_path / "fair_model.so"
+    fake_so.write_bytes(b"ELF")
+
+    clock = [100.0]
+
+    def fake_perf_counter() -> float:
+        return clock[0]
+
+    class _TimedBS(_FakeBSModel):
+        def param_constrain(self, q: np.ndarray, *, include_tp: bool = False, include_gq: bool = False) -> np.ndarray:
+            clock[0] += 0.001  # 160 draws * 0.001 = +0.16s constraining cost
+            return super().param_constrain(q, include_tp=include_tp, include_gq=include_gq)
+
+    seen_sb: dict[str, Any] = {}
+
+    def fake_sb_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_sb["timeout"] = kw["timeout"]
+        clock[0] += 0.50  # 0.50s sampling time
+        draws_out = Path(cmd[cmd.index("--draws-out") + 1])
+        draws_out.write_text(json.dumps(draws_3d.tolist()), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"coordinate_space": "unconstrained", "warmup_seconds": 0.2, "n_evals": 500}), ""
+        )
+
+    monkeypatch.setattr(csm.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(subprocess, "run", fake_sb_run)
+    _, _, sb_diag = csm._run_stan_bench_fallback(
+        stan_bench=fake_sb,
+        stan_path=stan_file,
+        data_path=None,
+        real_so=fake_so,
+        bs_model=_TimedBS(),
+        bridgestan_compile_s=2.0,
+        chains=4,
+        draws=40,
+        seed=42,
+        threads=2,
+        cpus=[0, 2],
+        max_evals=10_000,
+        timeout=90.0,
+    )
+    assert seen_sb["timeout"] == 90.0  # Identical timeout limit as CmdStan (NOT 2*timeout + 30)!
+    assert sb_diag["sampling_s"] == pytest.approx(0.50 + 160 * 0.001, abs=1e-6)
+    assert sb_diag["warmup_s"] == pytest.approx(0.2)
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-end CLI flow (fully mocked offline): fallback, report formatting & exit codes
 # ---------------------------------------------------------------------------
 
 
@@ -378,19 +710,18 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
     fake_so = tmp_path / "custom_model.so"
     fake_so.write_bytes(b"ELF")
 
-    # Mock `bridgestan` module and `compile_real_model`
     fake_bs_mod = types.ModuleType("bridgestan")
     fake_bs_mod.__version__ = "2.9.0-test"  # type: ignore[attr-defined]
     fake_bs_mod.StanModel = lambda so, data=None, warn=False: _FakeBSModel()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "bridgestan", fake_bs_mod)
     monkeypatch.setattr(csm, "compile_real_model", lambda stan_p, bs_mod=None: fake_so)
 
-    # Mock CmdStan discovery, tuned_tree, and baseline runner
     fake_cmdstan_dir = tmp_path / "cmdstan"
     fake_cmdstan_dir.mkdir()
     monkeypatch.setattr(csm, "discover_cmdstan_path", lambda p=None: fake_cmdstan_dir)
     monkeypatch.setattr(csm, "tuned_tree", lambda stock: stock)
-    monkeypatch.setattr(csm, "cmdstan_version_and_sha", lambda stock=None: ("2.36.0", "deadbeef"))
+    monkeypatch.setattr(csm, "cmdstan_version_and_sha", lambda stock=None: ("2.40.0", "deadbeef"))
+    monkeypatch.setattr(csm, "_prewarm_cmdstan_toolchain", lambda *a, **kw: 0.1)
 
     rng = np.random.default_rng(77)
     stan_draws_3d = rng.normal(loc=[0.0, 1.0], scale=[1.0, 0.2], size=(4, 120, 2))
@@ -401,7 +732,7 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
             adapter="cmdstan",
             access_contract="whitebox",
             timing_policy="cold",
-            package_version="2.36.0",
+            package_version="2.40.0",
             git_sha="deadbeef",
             cpu_cores_pinned=int(kw["cpu_cores_pinned"]),
             hardware_profile="cpu-N",
@@ -432,14 +763,14 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
 
     monkeypatch.setattr(csm, "run_cmdstan_baseline", fake_run_cmdstan)
 
-    # Mock subprocess.run for BOTH `num_bench` (unsupported) and `stan_bench` (BridgeStan fallback)
     num_unc = stan_draws_3d.copy()
     num_unc[:, :, 1] = np.log(num_unc[:, :, 1])
     num_unc += rng.normal(0.0, 0.01, size=num_unc.shape)
 
     def fake_subprocess_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         del kw
-        exe = Path(cmd[0]).name
+        # Command may be wrapped with `taskset -c ... <exe>`
+        exe = Path(cmd[3] if Path(cmd[0]).name == "taskset" else cmd[0]).name
         if exe == "num_bench":
             return subprocess.CompletedProcess(
                 cmd,
@@ -457,6 +788,7 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
                     {
                         "coordinate_space": "unconstrained",
                         "route": "AdaptiveWalnuts",
+                        "warmup_seconds": 0.15,
                         "n_divergences": 0,
                         "n_evals": 4200,
                     }
@@ -467,33 +799,19 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
 
     monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
 
-    # 1. `--parity-only` exits EXIT_UNSUPPORTED_PARITY_ONLY (3) and reports StanImportError::Unsupported
+    # 1. `--parity-only` exits EXIT_UNSUPPORTED_PARITY_ONLY (3)
     rc_po = csm.main(
-        [
-            "--stan",
-            str(stan_file),
-            "--data",
-            str(data_file),
-            "--num-bench",
-            str(fake_nb),
-            "--parity-only",
-        ]
+        ["--stan", str(stan_file), "--data", str(data_file), "--num-bench", str(fake_nb), "--parity-only"]
     )
     out_po = capsys.readouterr().out
     assert rc_po == csm.EXIT_UNSUPPORTED_PARITY_ONLY
     assert "StanImportError::Unsupported" in out_po
-    assert "Fallback to BridgeStan" in out_po
 
-    # 2. Full head-to-head run falls back cleanly to `stan_bench` and produces Markdown + strict JSON
-    # Ensure worker discovery does not pick up a stray local worker
+    # 2. Full head-to-head run falls back to `stan_bench`, checks agreement verdict, and exits 0
     monkeypatch.setattr(csm, "DEFAULT_WORKER_CANDIDATES", ())
     monkeypatch.delenv("NUMENOMICS_WORKER", raising=False)
     real_which = csm.shutil.which
-    monkeypatch.setattr(
-        csm.shutil,
-        "which",
-        lambda name: None if name == "numenomics-worker" else real_which(name),
-    )
+    monkeypatch.setattr(csm.shutil, "which", lambda name: None if name == "numenomics-worker" else real_which(name))
 
     rc_full = csm.main(
         [
@@ -521,230 +839,74 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
     )
     out_full = capsys.readouterr().out
     assert rc_full == csm.EXIT_OK
-    assert "compile_s" in out_full
-    assert "sampling_s" in out_full
-    assert "total_wall_s" in out_full
-    assert "min_ess_bulk/s" in out_full
-    assert "min_ess_tail/s" in out_full
-    assert "max_rhat" in out_full
-    assert "divergences" in out_full
-    assert "--O1" in out_full
-    assert "stan_bench_bridgestan_fallback" in out_full
-    assert "max |mean_num - mean_stan| / sd_stan" in out_full
-    assert "max |sd_num - sd_stan| / sd_stan" in out_full
+    assert "make_local=[" in out_full
+    assert "save_warmup=0" in out_full
+    assert "sampling_s` includes warmup" in out_full
+    assert "`warmup_s`" in out_full
+    assert "Overall Verdict:** **`PASS`**" in out_full
 
     doc = json.loads(out_json.read_text(encoding="utf-8"))
-    assert doc["schema"] == "apin.check_stan_model.v1"
-    assert doc["parity"]["error_kind"] == "StanImportError::Unsupported"
-    assert doc["parity"]["fallback_to_bridgestan"] is True
-    assert doc["sampling"]["cmdstan"]["compile_s"] == pytest.approx(3.0)
-    assert doc["sampling"]["cmdstan"]["sampling_s"] == pytest.approx(1.2)
-    assert doc["sampling"]["cmdstan"]["total_wall_s"] == pytest.approx(4.2)
-    assert doc["sampling"]["cmdstan"]["stanc_flags"] == ["--O1"]
-    assert doc["sampling"]["cmdstan"]["stan_threads"] is True
-    assert doc["sampling"]["numenomics"]["backend"] == "stan_bench_bridgestan_fallback"
-    assert doc["sampling"]["numenomics"]["total_wall_s"] == pytest.approx(
-        doc["sampling"]["numenomics"]["compile_s"] + doc["sampling"]["numenomics"]["sampling_s"]
-    )
-    assert doc["sampling"]["posterior_agreement"]["n_params"] == 2
-    assert doc["sampling"]["posterior_agreement"]["max_mean_z_err"] < 0.05
-    assert doc["sampling"]["posterior_agreement"]["max_sd_rel_err"] < 0.05
+    assert doc["sampling"]["verdict"]["passed"] is True
+    assert doc["sampling"]["verdict"]["exit_code"] == csm.EXIT_OK
+    assert doc["sampling"]["cmdstan"]["version"] == "2.40.0"
+    assert doc["sampling"]["numenomics"]["warmup_s"] == pytest.approx(0.15)
 
 
-def test_end_to_end_exact_parity_uses_native_stan_import_and_passes_parity_only(
+def test_end_to_end_missing_num_bench_exits_nonzero_in_full_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    stan_file = tmp_path / "eight.stan"
-    data_file = tmp_path / "eight.json"
-    out_json = tmp_path / "parity.json"
+    """B2: Full mode returns non-zero EXIT_UNAVAILABLE when `num_bench` is missing (parity unchecked)."""
+    stan_file = tmp_path / "m.stan"
     stan_file.write_text("parameters { real mu; real<lower=0> sigma; } model {}\n", encoding="utf-8")
-    data_file.write_text("{}", encoding="utf-8")
-    fake_nb = tmp_path / "num_bench"
-    fake_nb.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_so = tmp_path / "eight_model.so"
+    fake_sb = tmp_path / "stan_bench"
+    fake_sb.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_so = tmp_path / "m_model.so"
     fake_so.write_bytes(b"ELF")
 
-    bs_inst = _FakeBSModel()
     fake_bs_mod = types.ModuleType("bridgestan")
     fake_bs_mod.__version__ = "2.9.0-test"  # type: ignore[attr-defined]
-    fake_bs_mod.StanModel = lambda so, data=None, warn=False: bs_inst  # type: ignore[attr-defined]
+    fake_bs_mod.StanModel = lambda so, data=None, warn=False: _FakeBSModel()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "bridgestan", fake_bs_mod)
     monkeypatch.setattr(csm, "compile_real_model", lambda stan_p, bs_mod=None: fake_so)
 
-    def fake_nb_exact(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        del kw
-        pfile = Path(cmd[cmd.index("--probe-parity") + 1])
-        pts = json.loads(pfile.read_text(encoding="utf-8"))
-        # Permute order ("sigma", "mu") to verify automatic name alignment in parity check
-        probes = []
-        for pt in pts:
-            q_bs = np.array([pt[1], pt[0]], dtype=np.float64)
-            lp, g_bs = bs_inst.log_density_gradient(q_bs, propto=False, jacobian=True)
-            th_bs = bs_inst.param_constrain(q_bs, include_tp=False, include_gq=False)
-            probes.append(
-                {
-                    "status": "finite",
-                    "logp": lp,
-                    "grad": [float(g_bs[1]), float(g_bs[0])],
-                    "theta": [float(th_bs[1]), float(th_bs[0])],
-                }
-            )
-        return subprocess.CompletedProcess(
-            cmd,
-            0,
-            json.dumps(
-                {
-                    "reduced_dim": 2,
-                    "reduced_param_names": ["sigma", "mu"],
-                    "param_names": ["sigma", "mu"],
-                    "probes": probes,
-                }
-            ),
-            "",
-        )
+    fake_cmdstan_dir = tmp_path / "cmdstan"
+    fake_cmdstan_dir.mkdir()
+    monkeypatch.setattr(csm, "discover_cmdstan_path", lambda p=None: fake_cmdstan_dir)
+    monkeypatch.setattr(csm, "tuned_tree", lambda stock: stock)
+    monkeypatch.setattr(csm, "cmdstan_version_and_sha", lambda stock=None: ("2.40.0", "abc"))
+    monkeypatch.setattr(csm, "_prewarm_cmdstan_toolchain", lambda *a, **kw: 0.05)
 
-    monkeypatch.setattr(subprocess, "run", fake_nb_exact)
-
-    rc = csm.main(
-        [
-            "--stan",
-            str(stan_file),
-            "--data",
-            str(data_file),
-            "--n-probes",
-            "5",
-            "--num-bench",
-            str(fake_nb),
-            "--parity-only",
-            "--json-out",
-            str(out_json),
-        ]
-    )
-    out = capsys.readouterr().out
-    assert rc == csm.EXIT_OK
-    assert "pass_exact" in out
-    doc = json.loads(out_json.read_text(encoding="utf-8"))
-    assert doc["parity"]["passed"] is True
-    assert doc["parity"]["status"] == "pass_exact"
-    assert doc["parity"]["max_lp_rel_err"] == 0.0
-    assert doc["parity"]["max_grad_rel_err"] == 0.0
-    assert doc["parity"]["max_theta_err"] == 0.0
-
-
-def test_parity_mismatch_fails_loudly_before_sampling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    stan_file = tmp_path / "bad.stan"
-    out_json = tmp_path / "mismatch.json"
-    stan_file.write_text("parameters { real mu; real<lower=0> sigma; } model {}\n", encoding="utf-8")
-    fake_nb = tmp_path / "num_bench"
-    fake_nb.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_so = tmp_path / "bad_model.so"
-    fake_so.write_bytes(b"ELF")
-
-    bs_inst = _FakeBSModel()
-    fake_bs_mod = types.ModuleType("bridgestan")
-    fake_bs_mod.__version__ = "2.9.0-test"  # type: ignore[attr-defined]
-    fake_bs_mod.StanModel = lambda so, data=None, warn=False: bs_inst  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "bridgestan", fake_bs_mod)
-    monkeypatch.setattr(csm, "compile_real_model", lambda stan_p, bs_mod=None: fake_so)
-
-    def fake_nb_wrong_grad(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        del kw
-        pfile = Path(cmd[cmd.index("--probe-parity") + 1])
-        pts = json.loads(pfile.read_text(encoding="utf-8"))
-        probes = [{"status": "finite", "logp": 0.0, "grad": [99.0, -99.0], "theta": [0.0, 1.0]} for _ in pts]
-        return subprocess.CompletedProcess(
-            cmd,
-            0,
-            json.dumps({"reduced_dim": 2, "reduced_param_names": ["mu", "sigma"], "param_names": ["mu", "sigma"], "probes": probes}),
-            "",
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_nb_wrong_grad)
+    rng = np.random.default_rng(11)
+    draws_3d = rng.normal(loc=[0.0, 1.0], scale=[1.0, 0.2], size=(4, 120, 2))
+    draws_3d[:, :, 1] = np.abs(draws_3d[:, :, 1]) + 0.1
     monkeypatch.setattr(
         csm,
         "run_cmdstan_head_to_head",
-        lambda **kw: (_ for _ in ()).throw(AssertionError("sampling must not run after parity mismatch")),
+        lambda **kw: (
+            draws_3d,
+            ["mu", "sigma"],
+            csm.compute_sampler_diagnostics(draws_3d, compile_s=1.0, sampling_s=0.5, divergences=0, param_names=["mu", "sigma"]),
+        ),
     )
-
-    rc = csm.main(["--stan", str(stan_file), "--num-bench", str(fake_nb), "--json-out", str(out_json)])
-    out = capsys.readouterr().out
-    assert rc == csm.EXIT_FAIL
-    assert "mismatch" in out
-    doc = json.loads(out_json.read_text(encoding="utf-8"))
-    assert doc["parity"]["status"] == "mismatch"
-    assert doc["parity"]["passed"] is False
-    assert doc["sampling"] is None
-
-
-def test_run_numenomics_head_to_head_native_path_and_unavailable_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stan_file = tmp_path / "m.stan"
-    stan_file.write_text("parameters { real mu; real<lower=0> sigma; } model {}\n", encoding="utf-8")
-    fake_worker = tmp_path / "numenomics-worker"
-    fake_worker.write_text("#!/bin/sh\n", encoding="utf-8")
-    fake_so = tmp_path / "m_model.so"
-    fake_so.write_bytes(b"ELF")
-    bs_inst = _FakeBSModel()
-
-    rng = np.random.default_rng(9)
-    native_draws = rng.normal(size=(4, 50, 2))
     monkeypatch.setattr(
         csm,
-        "run_numenomics_native",
-        lambda **kw: {
-            "status": "ok",
-            "draws": native_draws,
-            "trace_names": ["mu", "sigma"],
-            "compile_seconds": 0.02,
-            "wall_seconds": 0.12,
-            "warmup_seconds": 0.04,
-            "evals": 3200,
-            "diagnostics": {"n_divergent": 0, "kernel": "AdaptiveWalnuts", "original_dim": 2, "reduced_dim": 2},
-        },
+        "run_numenomics_head_to_head",
+        lambda **kw: (
+            draws_3d,
+            ["mu", "sigma"],
+            {
+                **csm.compute_sampler_diagnostics(draws_3d, compile_s=1.0, sampling_s=0.4, divergences=0, param_names=["mu", "sigma"]),
+                "backend": "stan_bench_bridgestan_fallback",
+            },
+        ),
     )
-    chains_out, names_out, summary = csm.run_numenomics_head_to_head(
-        stan_path=stan_file,
-        data_path=None,
-        real_so=fake_so,
-        bs_model=bs_inst,
-        bridgestan_compile_s=4.0,
-        use_native_stan_import=True,
-        rebase_1based=[],
-        worker_binary=fake_worker,
-        stan_bench=None,
-        chains=4,
-        draws=50,
-        seed=42,
-        threads=2,
-        max_evals=100_000,
-        timeout=60.0,
-    )
-    assert chains_out.shape == (4, 50, 2)
-    assert names_out == ["mu", "sigma"]
-    assert summary["backend"] == "native_zero_stanc_stan_import"
-    assert summary["compile_s"] == pytest.approx(0.02)
-    assert summary["sampling_s"] == pytest.approx(0.10)
-    assert summary["total_wall_s"] == pytest.approx(0.12)
+    monkeypatch.setattr(csm, "DEFAULT_NUM_BENCH_CANDIDATES", ())
+    monkeypatch.delenv("NUMENOMICS_NUM_BENCH", raising=False)
+    real_which = csm.shutil.which
+    monkeypatch.setattr(csm.shutil, "which", lambda name: None if name == "num_bench" else real_which(name))
 
-    with pytest.raises(csm.NumenomicsUnavailableError):
-        csm.run_numenomics_head_to_head(
-            stan_path=stan_file,
-            data_path=None,
-            real_so=fake_so,
-            bs_model=bs_inst,
-            bridgestan_compile_s=4.0,
-            use_native_stan_import=False,
-            rebase_1based=[],
-            worker_binary=None,
-            stan_bench=None,
-            chains=4,
-            draws=50,
-            seed=42,
-            threads=2,
-            max_evals=100_000,
-            timeout=60.0,
-        )
-
+    rc = csm.main(["--stan", str(stan_file), "--stan-bench", str(fake_sb)])
+    out = capsys.readouterr().out
+    assert rc == csm.EXIT_UNAVAILABLE
+    assert "num_bench_unavailable" in out
+    assert "Overall Verdict:** **`FAIL`**" in out

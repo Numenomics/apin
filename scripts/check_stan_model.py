@@ -4,20 +4,31 @@
 Given any user `.stan` program and optional `.json` data file, this script:
   1. Verifies exact log-density and gradient parity between zero-`stanc` Numenomics
      (`num_bench --stan-import`) and BridgeStan (`propto=False, jacobian=True`) across
-     random unconstrained probes. If the model uses constructs outside the zero-`stanc`
+     random unconstrained probes (handling `matrix`, `simplex`, `ordered`, and extra
+     generated quantities cleanly). If the model uses constructs outside the zero-`stanc`
      `.num` subset, explicitly reports `StanImportError::Unsupported` and falls back to
-     BridgeStan-backed Numenomics (`numenomics-worker` / `stan_bench`).
+     BridgeStan-backed Numenomics (`numenomics-worker` / `stan_bench`). If Pass 4 reduces
+     dimension and unreduced `--regime blackbox` probing is unavailable, fails closed as
+     `not_verified_reduced` rather than falsely claiming parity.
   2. Unless `--parity-only` is set, runs CmdStan (default diagonal HMC/NUTS with tuned
-     host flags, explicitly reported) and Numenomics Cascade head-to-head, reporting:
-       - `compile_s`, `sampling_s`, and compile-inclusive `total_wall_s` separately
+     host flags, pre-warmed shared toolchain, `save_warmup=0`, and identical CPU pinning
+     and timeout limits) and Numenomics Cascade head-to-head, reporting:
+       - `compile_s`, `sampling_s` (incl. warmup for both samplers, incl. constraining),
+         and compile-inclusive `total_wall_s` separately
        - Stan diagnostics: `min_ess_bulk`, `min_ess_bulk/s`, `min_ess_tail`,
-         `min_ess_tail/s`, `max_rhat`, `divergences`
+         `min_ess_tail/s`, `max_rhat`, `divergences` (excluding structural zero-variance
+         constants such as Cholesky `L.1.1`/`L.1.2` and listing them explicitly)
        - Posterior agreement across ALL constrained parameters:
-         `max |mean_num - mean_stan| / sd_stan` and `max |sd_num - sd_stan| / sd_stan`
+         `max |mean_num - mean_stan| / sd_stan`, MC-error-normalized
+         `max |mean_num - mean_stan| / sqrt(mcse_num^2 + mcse_stan^2)`, and
+         `max |sd_num - sd_stan| / sd_stan`
+       - Explicit pass/fail verdict with distinct non-zero exit codes on parity failure,
+         unchecked parity, or posterior/diagnostic disagreement.
   3. Prints a self-contained Markdown verification report and optionally writes a strict
      RFC-8259 JSON receipt (`--json-out`).
 
-All errors and fallbacks are reported explicitly; checks are never silently skipped.
+All errors, unchecked states, and fallbacks are reported explicitly; checks are never
+silently skipped or passed without verification.
 """
 
 from __future__ import annotations
@@ -26,6 +37,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +61,7 @@ from apin_eval.baselines.cmdstan import (
     cmdstan_version_and_sha,
     discover_cmdstan_path,
     run_cmdstan_baseline,
+    run_process_group,
 )
 from apin_eval.baselines.numenomics_adapter import (
     THREAD_ENV_VARS,
@@ -68,8 +81,9 @@ from verify_num_bridgestan_parity import (
     _assert_finite_probe,
     _assert_finite_scalar,
     _name_permutation,
-    _row_major_block_names,
+    _ordered_softplus_to_exp,
     _sha256,
+    _simplex_sb_to_ilr,
 )
 
 DEFAULT_NUM_BENCH_CANDIDATES: tuple[Path, ...] = (
@@ -89,10 +103,21 @@ EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_UNAVAILABLE = 2
 EXIT_UNSUPPORTED_PARITY_ONLY = 3
+EXIT_AGREEMENT_FAIL = 4
+
+_STRICT_UNSUPPORTED_PREFIXES: tuple[str, ...] = (
+    "stan-import failed: unsupported Stan construct",
+    "numenomics-worker: stan-import failed: unsupported Stan construct",
+    "numenomics-worker failed: stan-import failed: unsupported Stan construct",
+    "num_bench failed: stan-import failed: unsupported Stan construct",
+    "StanImportError::Unsupported",
+    "num_bench failed: StanImportError::Unsupported",
+    "numenomics-worker failed: StanImportError::Unsupported",
+)
 
 
 # ---------------------------------------------------------------------------
-# Pure helper functions (CLI parsing, binary discovery, math, rendering)
+# Pure helper functions (CLI parsing, Stan param inspection, math, rendering)
 # ---------------------------------------------------------------------------
 
 
@@ -141,8 +166,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run only BridgeStan vs native --stan-import log-density/gradient parity check (skip sampling)",
     )
-    ap.add_argument("--n-probes", type=int, default=8, help="Number of random unconstrained parity probes (default: 8)")
+    ap.add_argument(
+        "--n-probes",
+        type=int,
+        default=8,
+        help="Number of random unconstrained parity probes (must be >= 2; default: 8)",
+    )
     ap.add_argument("--parity-tol", type=float, default=1e-10, help="Relative tolerance for parity check (default: 1e-10)")
+    ap.add_argument(
+        "--mean-z-thresh",
+        type=float,
+        default=5.0,
+        help="MC-error-normalized mean agreement threshold |dmean|/sqrt(mcse_num^2+mcse_stan^2) (default: 5.0)",
+    )
+    ap.add_argument(
+        "--sd-rel-thresh",
+        type=float,
+        default=0.15,
+        help="Baseline relative SD agreement threshold |sd_num-sd_stan|/sd_stan (default: 0.15)",
+    )
+    ap.add_argument(
+        "--rhat-thresh",
+        type=float,
+        default=1.05,
+        help="Maximum acceptable split-Rhat for both samplers (default: 1.05)",
+    )
+    ap.add_argument(
+        "--max-divergences",
+        type=int,
+        default=0,
+        help="Maximum acceptable post-warmup divergences per sampler (default: 0)",
+    )
     ap.add_argument("--max-evals", type=int, default=1_000_000, help="Max target evaluations for Numenomics (default: 1000000)")
     ap.add_argument("--timeout", type=float, default=300.0, help="Per-sampler timeout in seconds (default: 300.0)")
     ap.add_argument("--num-bench", type=Path, default=None, help="Explicit path to num_bench binary")
@@ -181,36 +235,282 @@ def discover_binary(
 
 
 def is_stan_import_unsupported(returncode: int, stderr: str | None) -> bool:
-    """Return True iff `num_bench` cleanly rejected the model as outside the `.num` subset."""
+    """Return True iff `num_bench` cleanly rejected the model via a strict unsupported prefix."""
     if _is_clean_stan_import_refusal(returncode, stderr):
         return True
-    if int(returncode) == 1 and stderr:
-        first_line = stderr.lstrip().splitlines()[0].strip() if stderr.lstrip() else ""
-        if "StanImportError::Unsupported" in first_line or "unsupported Stan construct" in first_line:
-            return True
-    return False
+    if int(returncode) != 1 or not stderr:
+        return False
+    lines = stderr.lstrip().splitlines()
+    first_line = lines[0].strip() if lines else ""
+    return first_line.startswith(_STRICT_UNSUPPORTED_PREFIXES)
 
 
-def _align_parameter_names(
-    bs_names: Sequence[str],
+def _strip_stan_comments(source: str) -> str:
+    """Remove `/* ... */`, `// ...`, and legacy `# ...` comments from Stan source."""
+    no_block = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    return re.sub(r"(//|#).*?$", "", no_block, flags=re.MULTILINE)
+
+
+def _strip_angle_constraints(stmt: str) -> str:
+    """Remove `<...>` Stan type constraints (handling nested brackets cleanly)."""
+    out: list[str] = []
+    depth = 0
+    for ch in stmt:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def parse_stan_parameter_kinds(stan_source: str) -> dict[str, str]:
+    """Parse `parameters { ... }` declarations into `{param_name: stan_type_keyword}`."""
+    clean = _strip_stan_comments(stan_source)
+    match = re.search(r"\bparameters\s*\{", clean)
+    if not match:
+        return {}
+    start = match.end()
+    depth = 1
+    pos = start
+    while pos < len(clean) and depth > 0:
+        if clean[pos] == "{":
+            depth += 1
+        elif clean[pos] == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        return {}
+    body = clean[start : pos - 1]
+    kinds: dict[str, str] = {}
+    for raw_stmt in body.split(";"):
+        stmt = _strip_angle_constraints(raw_stmt).strip()
+        if not stmt:
+            continue
+        # Strip modern `array[...]` wrapper(s) before matching `<type>[dims] <name>[dims]`
+        while True:
+            updated = re.sub(r"^array\s*\[[^\]]*\]\s*", "", stmt)
+            if updated == stmt:
+                break
+            stmt = updated.strip()
+        m = re.match(
+            r"^([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?$",
+            stmt,
+        )
+        if m:
+            kinds[m.group(2)] = m.group(1)
+    return kinds
+
+
+def _group_param_blocks(names: Sequence[str]) -> list[tuple[str, list[str], list[int]]]:
+    """Group parameter names into contiguous blocks `(base_name, block_names, original_indices)`."""
+    blocks: list[tuple[str, list[str], list[int]]] = []
+    i = 0
+    n = len(names)
+    while i < n:
+        base = names[i].split(".", 1)[0]
+        j = i + 1
+        while j < n and names[j].split(".", 1)[0] == base:
+            j += 1
+        blocks.append((base, list(names[i:j]), list(range(i, j))))
+        i = j
+    return blocks
+
+
+def _infer_bs_block_shape(base: str, block_names: Sequence[str]) -> tuple[int, ...]:
+    """Infer 1-based Stan shape tuple from BridgeStan parameter names for one variable block."""
+    if len(block_names) == 1 and block_names[0] == base:
+        return ()
+    parsed: list[tuple[int, ...]] = []
+    for name in block_names:
+        parts = name.split(".")[1:]
+        if not parts or not all(p.isdigit() for p in parts):
+            return (len(block_names),)
+        parsed.append(tuple(int(p) for p in parts))
+    ndim = len(parsed[0])
+    if any(len(t) != ndim for t in parsed):
+        return (len(block_names),)
+    return tuple(max(t[k] for t in parsed) for k in range(ndim))
+
+
+def canonicalize_num_param_names(
     num_names: Sequence[str],
+    bs_names: Sequence[str],
+) -> list[str]:
+    """Map row-major flat `num_bench` matrix/array names (`B.1..B.6`) to BridgeStan dotted names (`B.1.1..B.2.3`)."""
+    bs_blocks_by_base: dict[str, tuple[list[str], tuple[int, ...]]] = {}
+    for base, b_names, _ in _group_param_blocks(bs_names):
+        bs_blocks_by_base[base] = (b_names, _infer_bs_block_shape(base, b_names))
+
+    out = list(num_names)
+    for base, n_names, idxs in _group_param_blocks(num_names):
+        if base not in bs_blocks_by_base:
+            continue
+        bs_block, shape = bs_blocks_by_base[base]
+        if len(n_names) != len(bs_block) or set(n_names) == set(bs_block):
+            continue
+        if len(shape) < 2 or int(math.prod(shape)) != len(n_names):
+            continue
+        # Check if `n_names` uses flat 1D indices `base.<k>` (1-based or 0-based)
+        flat_indices: list[int] = []
+        valid_flat = True
+        for nm in n_names:
+            parts = nm.split(".")
+            if len(parts) == 2 and parts[0] == base and parts[1].isdigit():
+                flat_indices.append(int(parts[1]))
+            else:
+                valid_flat = False
+                break
+        if not valid_flat:
+            continue
+        min_k, max_k = min(flat_indices), max(flat_indices)
+        if min_k == 1 and max_k == len(n_names):
+            offset = 1
+        elif min_k == 0 and max_k == len(n_names) - 1:
+            offset = 0
+        else:
+            continue
+        for pos, k in zip(idxs, flat_indices, strict=True):
+            multi = np.unravel_index(k - offset, shape, order="C")
+            out[pos] = f"{base}." + ".".join(str(int(c) + 1) for c in multi)
+    return out
+
+
+def align_unconstrained_and_transforms(
+    bs_names: Sequence[str],
+    num_unc_names: Sequence[str],
     unc_dim: int,
-) -> tuple[list[int], list[int], str]:
-    """Compute `(bs_to_num, num_to_bs, strategy)` index permutations between BridgeStan and Numenomics."""
+    stan_param_kinds: Mapping[str, str],
+) -> tuple[list[int], list[int], list[tuple[int, int]], list[tuple[int, int]], str]:
+    """Build `(bs_to_num, num_to_bs, simplex_slices, ordered_slices, strategy)` for parity probing.
+
+    Supports:
+      - Scalar, vector, and multi-dimensional matrix/array parameters (translating `num_bench`
+        row-major flat `B.1..B.6` to BridgeStan column-major `B.1.1..B.2.3`)
+      - `simplex[K]` (and arrays of simplexes) mapped via stick-breaking -> Helmert ILR
+      - `ordered[K]` (and arrays of ordered vectors) mapped via OrderedSoftplus -> OrderedExp
+      - Reordered parameter blocks between Stan and `num_bench`
+    """
     bs_list = list(bs_names)
-    num_list = list(num_names)
+    num_list = list(num_unc_names)
     if len(num_list) != unc_dim:
         raise ValueError(f"unconstrained dim mismatch: num_names has {len(num_list)}, BridgeStan unc_dim={unc_dim}")
+
+    canon_num = canonicalize_num_param_names(num_list, bs_list)
+    bs_blocks = _group_param_blocks(bs_list)
+    num_blocks_list = _group_param_blocks(canon_num)
+    num_blocks_by_base: dict[str, tuple[list[str], list[int]]] = {}
+    for base, b_names, b_idxs in num_blocks_list:
+        if base in num_blocks_by_base:
+            # Non-contiguous blocks with the same base name: fall back cleanly below.
+            num_blocks_by_base = {}
+            break
+        num_blocks_by_base[base] = (b_names, b_idxs)
+
+    simplex_slices: list[tuple[int, int]] = []
+    ordered_slices: list[tuple[int, int]] = []
+
+    if num_blocks_by_base and all(base in num_blocks_by_base for base, _, _ in bs_blocks):
+        bs_to_num_map: list[int] = []
+        cursor = 0
+        for base, bs_b_names, _ in bs_blocks:
+            n_b_names, n_b_idxs = num_blocks_by_base[base]
+            u_len = len(n_b_names)
+            shape = _infer_bs_block_shape(base, bs_b_names)
+            kind = stan_param_kinds.get(base, "")
+
+            if u_len == len(bs_b_names) and set(n_b_names) == set(bs_b_names):
+                local_perm = _name_permutation(n_b_names, bs_b_names)
+                bs_to_num_map.extend(n_b_idxs[p] for p in local_perm)
+            else:
+                bs_to_num_map.extend(n_b_idxs)
+
+            if kind == "simplex" and shape:
+                k = shape[-1]
+                n_items = int(math.prod(shape[:-1])) if len(shape) > 1 else 1
+                if k >= 2 and u_len == n_items * (k - 1):
+                    for m in range(n_items):
+                        simplex_slices.append((cursor + m * (k - 1), cursor + (m + 1) * (k - 1)))
+            elif kind == "ordered" and shape:
+                k = shape[-1]
+                n_items = int(math.prod(shape[:-1])) if len(shape) > 1 else 1
+                if k >= 2 and u_len == n_items * k:
+                    for m in range(n_items):
+                        ordered_slices.append((cursor + m * k, cursor + (m + 1) * k))
+            cursor += u_len
+
+        if cursor == unc_dim and len(bs_to_num_map) == unc_dim and len(set(bs_to_num_map)) == unc_dim:
+            # `bs_to_num_map[bs_i] = num_idx`: so `num_to_bs[bs_i] = bs_to_num_map[bs_i]`
+            # and `bs_to_num[num_i] = bs_idx` satisfies `probes_num[num_i] = probes_bs[bs_to_num[num_i]]`.
+            num_to_bs = list(bs_to_num_map)
+            bs_to_num = [0] * unc_dim
+            for bs_i, num_i in enumerate(num_to_bs):
+                bs_to_num[num_i] = bs_i
+            strategy = "block_name_with_transforms" if (simplex_slices or ordered_slices) else "block_name"
+            return bs_to_num, num_to_bs, simplex_slices, ordered_slices, strategy
+
     if len(bs_list) == unc_dim:
-        if set(bs_list) == set(num_list):
-            return _name_permutation(bs_list, num_list), _name_permutation(num_list, bs_list), "exact_name"
-        row_major = _row_major_block_names(bs_list)
-        if set(row_major) == set(num_list):
-            return _name_permutation(bs_list, num_list), _name_permutation(num_list, bs_list), "row_major_name"
+        if set(bs_list) == set(canon_num):
+            bs_to_num = _name_permutation(bs_list, canon_num)
+            num_to_bs = _name_permutation(canon_num, bs_list)
+            return bs_to_num, num_to_bs, simplex_slices, ordered_slices, "canonical_name"
         raise ValueError(f"cannot align parameter names: BridgeStan={bs_list[:10]} vs num_bench={num_list[:10]}")
-    # Constrained dim differs from unconstrained dim (e.g., simplex / correlation matrix):
-    # unconstrained coordinates follow declaration order.
-    return list(range(unc_dim)), list(range(unc_dim)), "unconstrained_index_order"
+
+    return list(range(unc_dim)), list(range(unc_dim)), simplex_slices, ordered_slices, "unconstrained_index_order"
+
+
+def _map_to_bs_unconstrained_multi(
+    q_num_in_bs_order: np.ndarray,
+    simplex_slices: Sequence[tuple[int, int]],
+    ordered_slices: Sequence[tuple[int, int]],
+) -> tuple[np.ndarray, float, list[tuple[int, int, np.ndarray, np.ndarray]]]:
+    """Map unconstrained coordinates across any number of `simplex` and `ordered` parameter slices."""
+    q_bs = q_num_in_bs_order.copy()
+    log_det_total = 0.0
+    transforms: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    for s0, s1 in simplex_slices:
+        u_ilr, log_det_T, J_T, d_log_det_T = _simplex_sb_to_ilr(q_num_in_bs_order[s0:s1])
+        q_bs[s0:s1] = u_ilr
+        log_det_total += log_det_T
+        transforms.append((s0, s1, J_T, d_log_det_T))
+    for o0, o1 in ordered_slices:
+        v_exp, log_det_T, J_T, d_log_det_T = _ordered_softplus_to_exp(q_num_in_bs_order[o0:o1])
+        q_bs[o0:o1] = v_exp
+        log_det_total += log_det_T
+        transforms.append((o0, o1, J_T, d_log_det_T))
+    return q_bs, log_det_total, transforms
+
+
+def project_constrained_draws_to_bs_names(
+    draws: np.ndarray,
+    num_names: Sequence[str],
+    bs_names: Sequence[str],
+) -> tuple[np.ndarray, list[str], list[str]]:
+    """Canonicalize matrix names and project `(C, N, D_num)` draws onto BridgeStan parameter names.
+
+    Ignores extra generated quantities / transformed parameters (e.g. `log_lik.*`) that are
+    absent from `bs_names`, and fails loudly if any required `bs_names` parameter is missing.
+    Returns `(projected_draws, list(bs_names), ignored_extra_names)`.
+    """
+    arr = np.asarray(draws, dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError(f"expected 3D draws (C, N, D), got {arr.shape}")
+    canon = canonicalize_num_param_names(num_names, bs_names)
+    if len(canon) != arr.shape[-1]:
+        raise ValueError(f"trace_names length {len(canon)} != draws dim {arr.shape[-1]}")
+    idx = {nm: i for i, nm in enumerate(canon)}
+    bs_list = list(bs_names)
+    missing = [nm for nm in bs_list if nm not in idx]
+    if missing:
+        raise ValueError(
+            f"missing required Stan parameter(s) in Numenomics draws: {missing[:10]} "
+            f"(available={canon[:10]})"
+        )
+    bs_set = set(bs_list)
+    ignored = [nm for nm in canon if nm not in bs_set]
+    perm = [idx[nm] for nm in bs_list]
+    return arr[:, :, perm], bs_list, ignored
 
 
 def compute_parity_metrics(
@@ -225,8 +525,8 @@ def compute_parity_metrics(
 ) -> dict[str, Any]:
     """Compute exact log-density, gradient, and constrained-transform parity statistics."""
     n = len(lp_bs)
-    if n == 0:
-        raise ValueError("parity comparison requires at least 1 probe")
+    if n < 2:
+        raise ValueError("parity comparison requires at least 2 probes to check constant-offset spread")
     if len(lp_num) != n or len(grad_bs) != n or len(grad_num) != n:
         raise ValueError("mismatched probe counts across lp/grad arrays")
     if (theta_bs is None) != (theta_num is None):
@@ -329,8 +629,15 @@ def compute_sampler_diagnostics(
     divergences: int,
     warmup_s: float | None = None,
     evals: int | None = None,
+    param_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute standard Stan diagnostics (`min_ess_bulk`, `min_ess_tail`, `max_rhat`, ESS/s) and compile-inclusive walltime."""
+    """Compute standard Stan diagnostics (`min_ess_bulk`, `min_ess_tail`, `max_rhat`, ESS/s) and compile-inclusive walltime.
+
+    Structural zero-variance constants (identical across every draw and every chain, e.g.,
+    Cholesky `L.1.1 == 1.0`, `L.1.2 == 0.0`) are excluded from `min_ess_bulk`, `min_ess_tail`,
+    and `max_rhat` when at least one varying parameter exists, and are explicitly listed in
+    `excluded_constant_params`. Distinct stuck chains are NEVER excluded (they yield `rhat=inf`).
+    """
     arr = np.asarray(chains_3d, dtype=np.float64)
     if arr.ndim != 3:
         raise ValueError(f"chains_3d must have shape (n_chains, n_draws, dim), got {arr.shape}")
@@ -347,9 +654,25 @@ def compute_sampler_diagnostics(
         raise ValueError(f"invalid sampling_s: {sampling_s!r}")
     total_wall_val = compile_val + sampling_val
 
-    ess = compute_bulk_tail_ess(arr)
-    if arr.shape[0] >= 2:
-        rhat = rank_normalized_split_rhat(arr)
+    dim = arr.shape[2]
+    names = list(param_names) if param_names is not None else [f"param[{j}]" for j in range(dim)]
+    if len(names) != dim:
+        raise ValueError(f"param_names length {len(names)} != chains dim {dim}")
+
+    const_indices = [j for j in range(dim) if bool(np.all(arr[:, :, j] == arr[0, 0, j]))]
+    varying_indices = [j for j in range(dim) if j not in const_indices]
+
+    if varying_indices and const_indices:
+        eval_arr = arr[:, :, varying_indices]
+        excluded_constants = [names[j] for j in const_indices]
+    else:
+        # Either no constants, or EVERY parameter is constant (totally stuck sampler -> must fail!)
+        eval_arr = arr
+        excluded_constants = []
+
+    ess = compute_bulk_tail_ess(eval_arr)
+    if eval_arr.shape[0] >= 2:
+        rhat = rank_normalized_split_rhat(eval_arr)
         max_rhat = float(rhat.max_rhat)
         rhat_status = str(rhat.status)
     else:
@@ -365,7 +688,9 @@ def compute_sampler_diagnostics(
         "n_chains": int(arr.shape[0]),
         "n_draws_per_chain": int(arr.shape[1]),
         "n_total_draws": int(arr.shape[0] * arr.shape[1]),
-        "dim": int(arr.shape[2]),
+        "dim": int(dim),
+        "n_varying_params": int(len(varying_indices)),
+        "excluded_constant_params": excluded_constants,
         "compile_s": compile_val,
         "warmup_s": float(warmup_s) if warmup_s is not None and math.isfinite(float(warmup_s)) else None,
         "sampling_s": sampling_val,
@@ -390,25 +715,31 @@ def compute_posterior_agreement(
     names_stan: Sequence[str],
     *,
     sd_floor: float = 1e-12,
+    ignore_extra_num_params: bool = False,
 ) -> dict[str, Any]:
-    """Compare posterior means and SDs across ALL parameters between Numenomics and CmdStan.
+    """Compare posterior means, SDs, and MC-error-normalized discrepancies across ALL parameters.
 
     Reports:
       - `max_mean_z_err = max_j |mean_num[j] - mean_stan[j]| / sd_stan[j]`
+      - `max_mean_mcse_z = max_j |mean_num[j] - mean_stan[j]| / sqrt(mcse_num[j]^2 + mcse_stan[j]^2)`
       - `max_sd_rel_err = max_j |sd_num[j] - sd_stan[j]| / sd_stan[j]`
     """
     arr_num = np.asarray(draws_num, dtype=np.float64)
     arr_stan = np.asarray(draws_stan, dtype=np.float64)
     if arr_num.ndim == 3:
+        chains_num_3d = arr_num
         flat_num = arr_num.reshape(-1, arr_num.shape[-1])
     elif arr_num.ndim == 2:
+        chains_num_3d = arr_num[None, :, :]
         flat_num = arr_num
     else:
         raise ValueError(f"draws_num must be 2D or 3D, got {arr_num.shape}")
 
     if arr_stan.ndim == 3:
+        chains_stan_3d = arr_stan
         flat_stan = arr_stan.reshape(-1, arr_stan.shape[-1])
     elif arr_stan.ndim == 2:
+        chains_stan_3d = arr_stan[None, :, :]
         flat_stan = arr_stan
     else:
         raise ValueError(f"draws_stan must be 2D or 3D, got {arr_stan.shape}")
@@ -418,34 +749,48 @@ def compute_posterior_agreement(
     if not bool(np.all(np.isfinite(flat_num))) or not bool(np.all(np.isfinite(flat_stan))):
         raise ValueError("non-finite values in draws during posterior agreement check")
 
-    num_names_list = list(names_num)
     stan_names_list = list(names_stan)
-    if len(num_names_list) != flat_num.shape[1]:
-        raise ValueError(f"names_num length {len(num_names_list)} != draws_num dim {flat_num.shape[1]}")
+    num_names_canon = canonicalize_num_param_names(names_num, stan_names_list)
+    if len(num_names_canon) != flat_num.shape[1]:
+        raise ValueError(f"names_num length {len(num_names_canon)} != draws_num dim {flat_num.shape[1]}")
     if len(stan_names_list) != flat_stan.shape[1]:
         raise ValueError(f"names_stan length {len(stan_names_list)} != draws_stan dim {flat_stan.shape[1]}")
 
-    if set(num_names_list) != set(stan_names_list) or len(num_names_list) != len(stan_names_list):
-        missing_in_num = sorted(set(stan_names_list) - set(num_names_list))
-        extra_in_num = sorted(set(num_names_list) - set(stan_names_list))
+    missing_in_num = sorted(set(stan_names_list) - set(num_names_canon))
+    extra_in_num = sorted(set(num_names_canon) - set(stan_names_list))
+    if missing_in_num or (extra_in_num and not ignore_extra_num_params):
         raise ValueError(
             f"parameter name mismatch between CmdStan and Numenomics "
             f"(missing_in_num={missing_in_num[:8]}, extra_in_num={extra_in_num[:8]})"
         )
 
-    perm_num_to_stan = _name_permutation(num_names_list, stan_names_list)
-    aligned_num = flat_num[:, perm_num_to_stan]
+    num_idx = {nm: i for i, nm in enumerate(num_names_canon)}
+    perm_num_to_stan = [num_idx[nm] for nm in stan_names_list]
+    aligned_num_flat = flat_num[:, perm_num_to_stan]
+    aligned_num_3d = chains_num_3d[:, :, perm_num_to_stan]
 
     mean_stan = np.mean(flat_stan, axis=0)
     sd_stan = np.std(flat_stan, axis=0, ddof=1)
-    mean_num = np.mean(aligned_num, axis=0)
-    sd_num = np.std(aligned_num, axis=0, ddof=1)
+    mean_num = np.mean(aligned_num_flat, axis=0)
+    sd_num = np.std(aligned_num_flat, axis=0, ddof=1)
+
+    if chains_stan_3d.shape[1] >= 4:
+        ess_stan_vec = compute_bulk_tail_ess(chains_stan_3d).ess_bulk
+    else:
+        ess_stan_vec = np.full(len(stan_names_list), float(flat_stan.shape[0]), dtype=np.float64)
+    if aligned_num_3d.shape[1] >= 4:
+        ess_num_vec = compute_bulk_tail_ess(aligned_num_3d).ess_bulk
+    else:
+        ess_num_vec = np.full(len(stan_names_list), float(aligned_num_flat.shape[0]), dtype=np.float64)
 
     per_param: list[dict[str, Any]] = []
+    structural_constants: list[str] = []
     degenerate_params: list[str] = []
-    max_mean_z_err = -1.0
+    max_mean_z_err = 0.0
     max_mean_z_param = ""
-    max_sd_rel_err = -1.0
+    max_mean_mcse_z = 0.0
+    max_mean_mcse_z_param = ""
+    max_sd_rel_err = 0.0
     max_sd_rel_param = ""
 
     for j, name in enumerate(stan_names_list):
@@ -453,39 +798,165 @@ def compute_posterior_agreement(
         ss = float(sd_stan[j])
         mn = float(mean_num[j])
         sn = float(sd_num[j])
-        if ss <= sd_floor:
+        es = float(ess_stan_vec[j])
+        en = float(ess_num_vec[j])
+
+        is_structural_const = ss <= sd_floor and sn <= sd_floor and abs(mn - ms) <= sd_floor
+        if is_structural_const:
+            structural_constants.append(name)
+            mz = 0.0
+            mcse_z = 0.0
+            sr = 0.0
+            mcse_s = 0.0
+            mcse_n = 0.0
+            combined_sd_se = 0.0
+        elif ss <= sd_floor:
             degenerate_params.append(name)
-            mz = 0.0 if abs(mn - ms) <= sd_floor else math.inf
-            sr = 0.0 if abs(sn - ss) <= sd_floor else math.inf
+            mz = math.inf
+            mcse_z = math.inf
+            sr = math.inf
+            mcse_s = 0.0
+            mcse_n = sn / math.sqrt(max(1.0, en)) if sn > 0 else 0.0
+            combined_sd_se = 0.0
         else:
             mz = abs(mn - ms) / ss
             sr = abs(sn - ss) / ss
-        if mz > max_mean_z_err:
+            eff_es = max(1.0, es)
+            eff_en = max(1.0, en)
+            mcse_s = ss / math.sqrt(eff_es)
+            mcse_n = sn / math.sqrt(eff_en)
+            comb_mcse = math.hypot(mcse_s, mcse_n)
+            mcse_z = abs(mn - ms) / comb_mcse if comb_mcse > 0.0 else (0.0 if abs(mn - ms) == 0.0 else math.inf)
+            combined_sd_se = math.sqrt(1.0 / (2.0 * eff_es) + 1.0 / (2.0 * eff_en))
+
+        if mz > max_mean_z_err or not max_mean_z_param:
             max_mean_z_err = mz
             max_mean_z_param = name
-        if sr > max_sd_rel_err:
+        if mcse_z > max_mean_mcse_z or not max_mean_mcse_z_param:
+            max_mean_mcse_z = mcse_z
+            max_mean_mcse_z_param = name
+        if sr > max_sd_rel_err or not max_sd_rel_param:
             max_sd_rel_err = sr
             max_sd_rel_param = name
+
         per_param.append(
             {
                 "name": name,
+                "structural_constant": is_structural_const,
                 "mean_stan": ms,
                 "sd_stan": ss,
+                "ess_bulk_stan": es,
+                "mcse_stan": mcse_s,
                 "mean_num": mn,
                 "sd_num": sn,
+                "ess_bulk_num": en,
+                "mcse_num": mcse_n,
                 "mean_z_err": mz,
+                "mean_mcse_z": mcse_z,
                 "sd_rel_err": sr,
+                "combined_sd_se": combined_sd_se,
             }
         )
 
     return {
         "n_params": len(stan_names_list),
-        "max_mean_z_err": float(max_mean_z_err if per_param else 0.0),
+        "n_varying_params": len(stan_names_list) - len(structural_constants),
+        "structural_constant_params": structural_constants,
+        "ignored_extra_num_params": extra_in_num if ignore_extra_num_params else [],
+        "max_mean_z_err": float(max_mean_z_err),
         "max_mean_z_param": max_mean_z_param,
-        "max_sd_rel_err": float(max_sd_rel_err if per_param else 0.0),
+        "max_mean_mcse_z": float(max_mean_mcse_z),
+        "max_mean_mcse_z_param": max_mean_mcse_z_param,
+        "max_sd_rel_err": float(max_sd_rel_err),
         "max_sd_rel_param": max_sd_rel_param,
         "degenerate_stan_sd_params": degenerate_params,
         "per_param": per_param,
+    }
+
+
+def evaluate_sampling_verdict(
+    *,
+    cmdstan_summary: Mapping[str, Any],
+    numenomics_summary: Mapping[str, Any],
+    agreement: Mapping[str, Any],
+    parity: Mapping[str, Any],
+    mean_mcse_z_thresh: float = 5.0,
+    sd_rel_thresh: float = 0.15,
+    rhat_thresh: float = 1.05,
+    max_divergences: int = 0,
+) -> dict[str, Any]:
+    """Evaluate MC-error-aware agreement, sampler diagnostics, and parity gates."""
+    parity_status = str(parity.get("status", "unknown"))
+    num_backend = str(numenomics_summary.get("backend", ""))
+    parity_checked_ok = parity_status in ("pass_exact", "pass_up_to_constant_offset") or (
+        parity_status == "unsupported_stan_import"
+        and num_backend in ("bridgestan_worker_fallback", "stan_bench_bridgestan_fallback")
+    )
+
+    sampling_reasons: list[str] = []
+    parity_reasons: list[str] = []
+    if not parity_checked_ok:
+        parity_reasons.append(f"parity_unchecked_or_failed:{parity_status}")
+
+    for label, summ in (("cmdstan", cmdstan_summary), ("numenomics", numenomics_summary)):
+        rh = summ.get("max_rhat")
+        rh_st = str(summ.get("rhat_status", "unknown"))
+        if rh_st != "ok" or not isinstance(rh, (int, float)) or not math.isfinite(float(rh)) or float(rh) > rhat_thresh:
+            sampling_reasons.append(f"{label}_rhat_failed(max_rhat={rh},status={rh_st},thresh={rhat_thresh})")
+        divs = int(summ.get("divergences", 0) or 0)
+        if divs > int(max_divergences):
+            sampling_reasons.append(f"{label}_divergences={divs}>{int(max_divergences)}")
+
+    if agreement.get("degenerate_stan_sd_params"):
+        sampling_reasons.append(
+            f"degenerate_stan_sd_disagreement:{','.join(agreement['degenerate_stan_sd_params'][:5])}"
+        )
+
+    worst_mean_fail: str | None = None
+    worst_sd_fail: str | None = None
+    for row in agreement.get("per_param", []):
+        if row.get("structural_constant"):
+            continue
+        mz = float(row["mean_mcse_z"])
+        if not math.isfinite(mz) or mz > float(mean_mcse_z_thresh):
+            if worst_mean_fail is None:
+                worst_mean_fail = f"{row['name']}(mcse_z={mz:.2f}>{mean_mcse_z_thresh:g})"
+        sr = float(row["sd_rel_err"])
+        sd_tol = max(float(sd_rel_thresh), float(mean_mcse_z_thresh) * float(row.get("combined_sd_se", 0.0)))
+        if not math.isfinite(sr) or sr > sd_tol:
+            if worst_sd_fail is None:
+                worst_sd_fail = f"{row['name']}(sd_rel={sr:.3f}>{sd_tol:.3f})"
+
+    if worst_mean_fail is not None:
+        sampling_reasons.append(f"mean_disagreement:{worst_mean_fail}")
+    if worst_sd_fail is not None:
+        sampling_reasons.append(f"sd_disagreement:{worst_sd_fail}")
+
+    sampling_passed = len(sampling_reasons) == 0
+    all_reasons = [*parity_reasons, *sampling_reasons]
+    passed = parity_checked_ok and sampling_passed
+
+    if passed:
+        exit_code = EXIT_OK
+    elif not sampling_passed:
+        exit_code = EXIT_AGREEMENT_FAIL
+    elif parity_status == "num_bench_unavailable":
+        exit_code = EXIT_UNAVAILABLE
+    else:
+        exit_code = EXIT_FAIL
+
+    return {
+        "passed": passed,
+        "parity_checked_ok": parity_checked_ok,
+        "sampling_passed": sampling_passed,
+        "exit_code": exit_code,
+        "thresholds": {
+            "mean_mcse_z_thresh": float(mean_mcse_z_thresh),
+            "sd_rel_thresh": float(sd_rel_thresh),
+            "rhat_thresh": float(rhat_thresh),
+            "max_divergences": int(max_divergences),
+        },
+        "reasons": all_reasons,
     }
 
 
@@ -534,6 +1005,100 @@ def _probe_num_bench_optional_data(
         return json.loads(proc.stdout)
 
 
+def _probe_full_dim_against_bridgestan(
+    *,
+    num_bench: Path,
+    model_flag: Sequence[str],
+    data_path: Path | None,
+    bs_model: Any,
+    bs_names: Sequence[str],
+    bs_unc_dim: int,
+    port_names: Sequence[str],
+    num_constrained_names: Sequence[str],
+    stan_param_kinds: Mapping[str, str],
+    probes_bs: np.ndarray,
+    tol: float,
+    rebase_1based: Sequence[str],
+) -> dict[str, Any]:
+    """Compare full-dimensional `num_bench` probes directly against BridgeStan (`propto=False, jacobian=True`)."""
+    bs_to_num, num_to_bs, simplex_slices, ordered_slices, alignment = align_unconstrained_and_transforms(
+        bs_names,
+        port_names,
+        bs_unc_dim,
+        stan_param_kinds,
+    )
+    bs_list = list(bs_names)
+    theta_num_to_bs: list[int] | None = None
+    if num_constrained_names:
+        canon_theta = canonicalize_num_param_names(num_constrained_names, bs_list)
+        if all(nm in canon_theta for nm in bs_list):
+            idx_t = {nm: i for i, nm in enumerate(canon_theta)}
+            theta_num_to_bs = [idx_t[nm] for nm in bs_list]
+    elif len(port_names) == len(bs_list):
+        canon_port = canonicalize_num_param_names(port_names, bs_list)
+        if set(canon_port) == set(bs_list):
+            theta_num_to_bs = _name_permutation(canon_port, bs_list)
+
+    rep = _probe_num_bench_optional_data(
+        num_bench,
+        model_flag,
+        data_path,
+        probes_bs[:, bs_to_num].tolist(),
+        rebase_1based=rebase_1based,
+    )
+
+    lp_bs_list: list[float] = []
+    grad_bs_list: list[np.ndarray] = []
+    lp_num_list: list[float] = []
+    grad_num_list: list[np.ndarray] = []
+    theta_bs_list: list[np.ndarray] | None = [] if theta_num_to_bs is not None else None
+    theta_num_list: list[np.ndarray] | None = [] if theta_num_to_bs is not None else None
+
+    for i in range(len(probes_bs)):
+        q_num_i = np.ascontiguousarray(probes_bs[i], dtype=np.float64)
+        q_bs, log_det_T, transforms = _map_to_bs_unconstrained_multi(q_num_i, simplex_slices, ordered_slices)
+        lp_b_raw, g_b_raw = bs_model.log_density_gradient(q_bs, propto=False, jacobian=True)
+        lp_b = _assert_finite_scalar(float(lp_b_raw) + log_det_T, f"bs[{i}].logp")
+        g_b = _assert_finite_array(g_b_raw, f"bs[{i}].grad")
+        if transforms:
+            g_b = g_b.copy()
+            for s0, s1, J_T, d_log_det_T in transforms:
+                g_b[s0:s1] = J_T.T @ g_b[s0:s1] + d_log_det_T
+
+        lp_bs_list.append(lp_b)
+        grad_bs_list.append(g_b)
+
+        p_i = rep["probes"][i]
+        lp_n, g_n_raw = _assert_finite_probe(p_i, f"num_bench[{i}]")
+        lp_num_list.append(lp_n)
+        grad_num_list.append(g_n_raw[num_to_bs])
+
+        if theta_num_to_bs is not None and theta_bs_list is not None and theta_num_list is not None:
+            th_b = _assert_finite_array(
+                bs_model.param_constrain(q_bs, include_tp=False, include_gq=False),
+                f"bs[{i}].theta",
+            )
+            th_n_raw = _assert_finite_array(p_i["theta"], f"num_bench[{i}].theta")
+            theta_bs_list.append(th_b)
+            theta_num_list.append(th_n_raw[theta_num_to_bs])
+
+    metrics = compute_parity_metrics(
+        lp_bs_list,
+        grad_bs_list,
+        lp_num_list,
+        grad_num_list,
+        theta_bs=theta_bs_list,
+        theta_num=theta_num_list,
+        tol=tol,
+    )
+    metrics["alignment"] = alignment
+    if simplex_slices:
+        metrics["simplex_slices"] = [list(s) for s in simplex_slices]
+    if ordered_slices:
+        metrics["ordered_slices"] = [list(s) for s in ordered_slices]
+    return metrics
+
+
 def run_bridgestan_parity_check(
     *,
     stan_path: Path,
@@ -548,6 +1113,7 @@ def run_bridgestan_parity_check(
     """Probe exact log-density & gradient parity (`propto=False, jacobian=True`) against BridgeStan."""
     bs_unc_dim = int(bs_model.param_unc_num())
     bs_names = list(bs_model.param_names(include_tp=False, include_gq=False))
+    stan_param_kinds = parse_stan_parameter_kinds(stan_path.read_text(encoding="utf-8", errors="ignore"))
 
     base: dict[str, Any] = {
         "stan_import_attempted": False,
@@ -608,67 +1174,29 @@ def run_bridgestan_parity_check(
     base["reduced_dim"] = reduced_dim
 
     rng = np.random.default_rng(int(seed))
-    probes_bs = rng.normal(0.0, 0.5, size=(max(1, int(n_probes)), bs_unc_dim))
+    probes_bs = rng.normal(0.0, 0.5, size=(max(2, int(n_probes)), bs_unc_dim))
 
     try:
         if reduced_dim == bs_unc_dim:
-            bs_to_num, num_to_bs, alignment = _align_parameter_names(bs_names, port_names, bs_unc_dim)
-            theta_num_to_bs: list[int] | None = None
-            if len(num_constrained_names) == len(bs_names) and set(num_constrained_names) == set(bs_names):
-                theta_num_to_bs = _name_permutation(_row_major_block_names(num_constrained_names), bs_names)
-            elif len(port_names) == len(bs_names) and set(port_names) == set(bs_names):
-                theta_num_to_bs = num_to_bs
-
-            rep = _probe_num_bench_optional_data(
-                num_bench,
-                ["--stan-import", str(stan_path)],
-                data_path,
-                probes_bs[:, bs_to_num].tolist(),
+            metrics = _probe_full_dim_against_bridgestan(
+                num_bench=num_bench,
+                model_flag=["--stan-import", str(stan_path)],
+                data_path=data_path,
+                bs_model=bs_model,
+                bs_names=bs_names,
+                bs_unc_dim=bs_unc_dim,
+                port_names=port_names,
+                num_constrained_names=num_constrained_names,
+                stan_param_kinds=stan_param_kinds,
+                probes_bs=probes_bs,
+                tol=tol,
                 rebase_1based=rebase_1based,
             )
-
-            lp_bs_list: list[float] = []
-            grad_bs_list: list[np.ndarray] = []
-            lp_num_list: list[float] = []
-            grad_num_list: list[np.ndarray] = []
-            theta_bs_list: list[np.ndarray] | None = [] if theta_num_to_bs is not None else None
-            theta_num_list: list[np.ndarray] | None = [] if theta_num_to_bs is not None else None
-
-            for i in range(len(probes_bs)):
-                q_i = np.ascontiguousarray(probes_bs[i], dtype=np.float64)
-                lp_b, g_b = bs_model.log_density_gradient(q_i, propto=False, jacobian=True)
-                lp_bs_list.append(_assert_finite_scalar(lp_b, f"bs[{i}].logp"))
-                grad_bs_list.append(_assert_finite_array(g_b, f"bs[{i}].grad"))
-
-                p_i = rep["probes"][i]
-                lp_n, g_n_raw = _assert_finite_probe(p_i, f"num_bench[{i}]")
-                lp_num_list.append(lp_n)
-                grad_num_list.append(g_n_raw[num_to_bs])
-
-                if theta_num_to_bs is not None and theta_bs_list is not None and theta_num_list is not None:
-                    th_b = _assert_finite_array(
-                        bs_model.param_constrain(q_i, include_tp=False, include_gq=False),
-                        f"bs[{i}].theta",
-                    )
-                    th_n_raw = _assert_finite_array(p_i["theta"], f"num_bench[{i}].theta")
-                    theta_bs_list.append(th_b)
-                    theta_num_list.append(th_n_raw[theta_num_to_bs])
-
-            metrics = compute_parity_metrics(
-                lp_bs_list,
-                grad_bs_list,
-                lp_num_list,
-                grad_num_list,
-                theta_bs=theta_bs_list,
-                theta_num=theta_num_list,
-                tol=tol,
-            )
             base.update(metrics)
-            base["alignment"] = alignment
             return base
 
         # Pass 4 analytical elimination reduced the dimension (`reduced_dim < bs_unc_dim`).
-        # Verify the reduced-space AD gradient via central finite differences.
+        # Run internal central-FD gradient check on the reduced space first.
         red_q0 = rng.normal(0.0, 0.3, size=reduced_dim)
         h = 1e-6
         fd_pts = [red_q0.tolist()]
@@ -692,16 +1220,68 @@ def run_bridgestan_parity_check(
             lp_p, _ = _assert_finite_probe(fd_rep["probes"][1 + 2 * j], f"reduced.fd.plus[{j}]")
             lp_m, _ = _assert_finite_probe(fd_rep["probes"][2 + 2 * j], f"reduced.fd.minus[{j}]")
             g_fd[j] = (lp_p - lp_m) / (2.0 * h)
-        fd_rel_err = float(np.max(np.abs(g_ad - g_fd)) / max(1.0, float(np.max(np.abs(g_fd))))) if reduced_dim > 0 else 0.0
+        fd_rel_err = (
+            float(np.max(np.abs(g_ad - g_fd)) / max(1.0, float(np.max(np.abs(g_fd))))) if reduced_dim > 0 else 0.0
+        )
         fd_ok = math.isfinite(fd_rel_err) and fd_rel_err <= 1e-5
+        base["reduced_fd_grad_rel_err"] = fd_rel_err
+        if not fd_ok:
+            base.update(
+                status="mismatch",
+                passed=False,
+                error_kind="reduced_fd_grad_mismatch",
+                error=f"Pass-4 reduced-space AD gradient failed central FD check (rel_err={fd_rel_err:.2e} > 1e-5)",
+            )
+            return base
+
+        # Attempt unreduced `--regime blackbox` probing so BridgeStan log-density/gradient parity
+        # is directly verified against the Stan oracle even when Pass 4 collapses dimensions.
+        bb_meta: dict[str, Any] | None = None
+        try:
+            bb_meta = _probe_num_bench_optional_data(
+                num_bench,
+                ["--stan-import", str(stan_path), "--regime", "blackbox"],
+                data_path,
+                [],
+                rebase_1based=rebase_1based,
+            )
+        except _NumBenchError:
+            bb_meta = None
+
+        if bb_meta is not None and int(bb_meta.get("reduced_dim", -1)) == bs_unc_dim:
+            metrics = _probe_full_dim_against_bridgestan(
+                num_bench=num_bench,
+                model_flag=["--stan-import", str(stan_path), "--regime", "blackbox"],
+                data_path=data_path,
+                bs_model=bs_model,
+                bs_names=bs_names,
+                bs_unc_dim=bs_unc_dim,
+                port_names=list(bb_meta.get("reduced_param_names") or []),
+                num_constrained_names=list(bb_meta.get("param_names") or []),
+                stan_param_kinds=stan_param_kinds,
+                probes_bs=probes_bs,
+                tol=tol,
+                rebase_1based=rebase_1based,
+            )
+            base.update(metrics)
+            base["unreduced_blackbox_checked"] = True
+            base["note"] = (
+                f"Pass 4 reduced dim {bs_unc_dim} -> {reduced_dim}; unreduced `--regime blackbox` "
+                f"density/gradient verified directly against BridgeStan AND reduced-space AD gradient "
+                f"verified via central FD (rel_err={fd_rel_err:.2e})."
+            )
+            return base
+
+        # Fail closed (B1): NEVER report `passed=True` without an independent BridgeStan oracle check!
         base.update(
-            status="pass_reduced_pass4_fd" if fd_ok else "mismatch",
-            passed=fd_ok,
-            reduced_fd_grad_rel_err=fd_rel_err,
-            note=(
-                f"Pass 4 structural marginalization reduced unconstrained dim {bs_unc_dim} -> {reduced_dim}; "
-                "direct full-space lp(q) comparison is bypassed by analytical elimination, "
-                "reduced-space AD gradient verified via central FD (h=1e-6) and full posterior verified against CmdStan."
+            status="not_verified_reduced",
+            passed=False,
+            unreduced_blackbox_checked=False,
+            error_kind="unverified_pass4_reduction",
+            error=(
+                f"Pass 4 reduced unconstrained dim {bs_unc_dim} -> {reduced_dim} and unreduced "
+                "`--regime blackbox` probing is unavailable; direct BridgeStan log-density parity "
+                f"was NOT verified (internal reduced-space FD grad rel_err={fd_rel_err:.2e})."
             ),
         )
         return base
@@ -721,6 +1301,25 @@ def run_bridgestan_parity_check(
 # ---------------------------------------------------------------------------
 
 
+def _prewarm_cmdstan_toolchain(
+    tuned_root: Path,
+    *,
+    stan_threads: bool,
+    threads: int,
+    timeout: float,
+) -> float:
+    """Build shared CmdStan runtime objects (`main*.o`, TBB, Sundials) before timing user model compilation."""
+    t0 = time.perf_counter()
+    cmd = ["make", "-C", str(tuned_root), f"-j{max(1, int(threads))}", "build"]
+    if stan_threads:
+        cmd.append("STAN_THREADS=true")
+    res = run_process_group(cmd, timeout=max(300.0, float(timeout)))
+    elapsed = time.perf_counter() - t0
+    if res.returncode != 0:
+        raise RuntimeError(f"CmdStan toolchain pre-warm (`make build`) failed: {res.stderr[-800:]}")
+    return elapsed
+
+
 def run_cmdstan_head_to_head(
     *,
     stan_path: Path,
@@ -732,6 +1331,7 @@ def run_cmdstan_head_to_head(
     seed: int,
     threads: int,
     timeout: float,
+    cpus: Sequence[int] | None = None,
     cmdstan_path: Path | None = None,
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
     """Run CmdStan (default diagonal HMC/NUTS with tuned flags) and return `(chains_3d, names, summary)`."""
@@ -742,6 +1342,14 @@ def run_cmdstan_head_to_head(
         )
     tuned_root = tuned_tree(stock)
     ver, sha = cmdstan_version_and_sha(stock)
+    stan_threads = int(threads) > 1
+    prewarm_s = _prewarm_cmdstan_toolchain(
+        tuned_root,
+        stan_threads=stan_threads,
+        threads=int(threads),
+        timeout=float(timeout),
+    )
+
     sub, metrics = run_cmdstan_baseline(
         case_id=stan_path.stem,
         stan_file=stan_path,
@@ -756,6 +1364,8 @@ def run_cmdstan_head_to_head(
         metric="diag_e",
         cmdstan_path=tuned_root,
         timeout_seconds=float(timeout),
+        save_warmup=False,
+        cpu_affinity=cpus,
     )
     if sub.status != "ok" or sub.draws is None:
         raise RuntimeError(f"CmdStan failed ({sub.status}): {sub.error}")
@@ -774,6 +1384,7 @@ def run_cmdstan_head_to_head(
         divergences=metrics.divergences,
         warmup_s=metrics.warmup_seconds,
         evals=metrics.total_evals,
+        param_names=param_names,
     )
     diag["sampler"] = "cmdstan"
     diag["version"] = ver
@@ -782,8 +1393,11 @@ def run_cmdstan_head_to_head(
     diag["algorithm"] = "hmc/nuts"
     diag["stanc_flags"] = list(STANC_ARGS)
     diag["make_local"] = [line for line in MAKE_LOCAL.strip().splitlines() if line]
-    diag["stan_threads"] = bool(int(threads) > 1)
+    diag["save_warmup"] = False
+    diag["stan_threads"] = stan_threads
     diag["threads"] = int(threads)
+    diag["pinned_cpus"] = [int(c) for c in cpus] if cpus else []
+    diag["toolchain_prewarm_s"] = float(prewarm_s)
     diag["warmup_iterations"] = int(warmup)
     diag["parent_total_s"] = float(metrics.total_seconds)
     return chains_3d, list(param_names), diag
@@ -821,6 +1435,7 @@ def _run_numenomics_bridgestan_worker(
     draws: int,
     seed: int,
     threads: int,
+    cpus: Sequence[int],
     max_evals: int,
     timeout: float,
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
@@ -830,7 +1445,6 @@ def _run_numenomics_bridgestan_worker(
     for k in THREAD_ENV_VARS:
         env[k] = str(int(threads))
     env["NUMENOMICS_V06_WHITEBOX"] = "1"
-    cpus = pinned_cpus(int(threads))
 
     with tempfile.TemporaryDirectory(prefix="check-stan-num-bs-") as td:
         out_bin = Path(td) / "approx_v2.bin"
@@ -862,7 +1476,7 @@ def _run_numenomics_bridgestan_worker(
             "env": env,
             "capture_output": True,
             "text": True,
-            "timeout": float(timeout) * 2.0 + 30.0 if timeout > 0 else None,
+            "timeout": float(timeout) if float(timeout) > 0.0 else None,
             "check": False,
         }
         if preexec_fn is not None:
@@ -870,7 +1484,6 @@ def _run_numenomics_bridgestan_worker(
 
         t0 = time.perf_counter()
         proc = subprocess.run(launch_cmd, **run_kwargs)
-        sampling_s = time.perf_counter() - t0
 
         sidecar = Path(f"{out_bin}.json")
         diag_raw: dict[str, Any] = {}
@@ -900,7 +1513,10 @@ def _run_numenomics_bridgestan_worker(
         if res.abstained or res.draws is None:
             raise RuntimeError(f"numenomics-worker abstained: {res.abstain_reason}")
 
+        # S4: include parameter constraining time in `sampling_s` so it matches CmdStan fairly.
         chains_constrained, names = _constrain_unconstrained_chains(res.draws, bs_model)
+        sampling_s = time.perf_counter() - t0
+
         divergences = int(diag_raw.get("n_divergent", 0) or 0)
         evals = int(diag_raw.get("total_evals", 0) or 0)
         warmup_s = diag_raw.get("warmup_seconds")
@@ -911,10 +1527,12 @@ def _run_numenomics_bridgestan_worker(
             divergences=divergences,
             warmup_s=float(warmup_s) if warmup_s is not None else None,
             evals=evals,
+            param_names=names,
         )
         summary["sampler"] = "numenomics_cascade"
         summary["backend"] = "bridgestan_worker_fallback"
         summary["threads"] = int(threads)
+        summary["pinned_cpus"] = [int(c) for c in cpus]
         summary["route"] = diag_raw.get("kernel") or diag_raw.get("route")
         summary["worker_diagnostics"] = compact_diagnostics(diag_raw)
         return chains_constrained, names, summary
@@ -932,6 +1550,7 @@ def _run_stan_bench_fallback(
     draws: int,
     seed: int,
     threads: int,
+    cpus: Sequence[int],
     max_evals: int,
     timeout: float,
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
@@ -959,15 +1578,20 @@ def _run_stan_bench_fallback(
         ]
         if data_path is not None:
             cmd += ["--data", str(data_path)]
+        launch_cmd = cmd
+        if cpus and sys.platform.startswith("linux"):
+            taskset = shutil.which("taskset")
+            if taskset:
+                launch_cmd = [taskset, "-c", ",".join(str(int(c)) for c in cpus), *cmd]
+
         t0 = time.perf_counter()
         proc = subprocess.run(
-            cmd,
+            launch_cmd,
             capture_output=True,
             text=True,
-            timeout=float(timeout) * 2.0 + 30.0 if timeout > 0 else None,
+            timeout=float(timeout) if float(timeout) > 0.0 else None,
             check=False,
         )
-        sampling_s = time.perf_counter() - t0
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"stan_bench exited with {proc.returncode}")[-800:]
             raise RuntimeError(f"stan_bench failed: {err}")
@@ -984,23 +1608,31 @@ def _run_stan_bench_fallback(
             )
         arr = np.asarray(raw_draws, dtype=np.float64)
         coord_space = str(meta.get("coordinate_space", "unconstrained"))
+        bs_names = list(bs_model.param_names(include_tp=False, include_gq=False))
         if coord_space == "unconstrained":
             chains_constrained, names = _constrain_unconstrained_chains(arr, bs_model)
         else:
-            names = list(meta.get("param_names") or bs_model.param_names(include_tp=False, include_gq=False))
-            chains_constrained = arr
+            raw_names = list(meta.get("param_names") or bs_names)
+            chains_constrained, names, _ = project_constrained_draws_to_bs_names(arr, raw_names, bs_names)
+        # S4: include constraining time in `sampling_s`.
+        sampling_s = time.perf_counter() - t0
+
         divergences = int(meta.get("n_divergences", meta.get("n_divergent", 0)) or 0)
         evals = int(meta.get("n_evals", meta.get("total_evals", 0)) or 0)
+        warmup_s = meta.get("warmup_seconds", meta.get("warmup_s"))
         summary = compute_sampler_diagnostics(
             chains_constrained,
             compile_s=float(bridgestan_compile_s),
             sampling_s=float(sampling_s),
             divergences=divergences,
+            warmup_s=float(warmup_s) if warmup_s is not None else None,
             evals=evals,
+            param_names=names,
         )
         summary["sampler"] = "numenomics_cascade"
         summary["backend"] = "stan_bench_bridgestan_fallback"
         summary["threads"] = int(threads)
+        summary["pinned_cpus"] = [int(c) for c in cpus]
         summary["route"] = meta.get("route") or meta.get("kernel")
         return chains_constrained, names, summary
 
@@ -1020,10 +1652,12 @@ def run_numenomics_head_to_head(
     draws: int,
     seed: int,
     threads: int,
+    cpus: Sequence[int],
     max_evals: int,
     timeout: float,
 ) -> tuple[np.ndarray, list[str], dict[str, Any]]:
     """Run Numenomics Cascade via native zero-`stanc` `--stan-import` or BridgeStan fallback."""
+    bs_names = list(bs_model.param_names(include_tp=False, include_gq=False))
     if use_native_stan_import and worker_binary is not None:
         raw = run_numenomics_native(
             case_id=stan_path.stem,
@@ -1038,10 +1672,16 @@ def run_numenomics_head_to_head(
             draws_per_chain=int(draws),
             seed=int(seed),
             threads=int(threads),
+            worker_cpu=int(cpus[0]) if cpus else None,
         )
         if raw["status"] == "ok" and raw["draws"] is not None:
-            chains_3d = np.asarray(raw["draws"], dtype=np.float64)
-            names = list(raw.get("trace_names") or bs_model.param_names(include_tp=False, include_gq=False))
+            raw_chains = np.asarray(raw["draws"], dtype=np.float64)
+            raw_names = list(raw.get("trace_names") or bs_names)
+            # B3: canonicalize matrix names and restrict native draws to BridgeStan parameter names
+            # (ignoring extra generated quantities such as `log_lik.*` that BridgeStan excludes).
+            chains_3d, names, ignored_extra = project_constrained_draws_to_bs_names(
+                raw_chains, raw_names, bs_names
+            )
             compile_s = float(raw.get("compile_seconds", 0.0) or 0.0)
             total_s = float(raw.get("wall_seconds", 0.0) or 0.0)
             sampling_s = max(0.0, total_s - compile_s)
@@ -1054,18 +1694,20 @@ def run_numenomics_head_to_head(
                 divergences=divergences,
                 warmup_s=raw.get("warmup_seconds"),
                 evals=raw.get("evals"),
+                param_names=names,
             )
             summary["sampler"] = "numenomics_cascade"
             summary["backend"] = "native_zero_stanc_stan_import"
             summary["threads"] = int(threads)
+            summary["pinned_cpus"] = [int(c) for c in cpus]
             summary["route"] = diag_raw.get("kernel")
             summary["reduced_dim"] = diag_raw.get("reduced_dim")
             summary["original_dim"] = diag_raw.get("original_dim")
+            summary["ignored_extra_params"] = ignored_extra
             summary["worker_diagnostics"] = diag_raw
             return chains_3d, names, summary
         if raw["status"] != "unsupported":
             raise RuntimeError(f"native --stan-import sampling failed ({raw['status']}): {raw.get('error')}")
-        # Clean unsupported refusal from worker: fall through to BridgeStan fallback explicitly.
 
     if worker_binary is not None:
         return _run_numenomics_bridgestan_worker(
@@ -1079,6 +1721,7 @@ def run_numenomics_head_to_head(
             draws=draws,
             seed=seed,
             threads=threads,
+            cpus=cpus,
             max_evals=max_evals,
             timeout=timeout,
         )
@@ -1095,6 +1738,7 @@ def run_numenomics_head_to_head(
             draws=draws,
             seed=seed,
             threads=threads,
+            cpus=cpus,
             max_evals=max_evals,
             timeout=timeout,
         )
@@ -1134,8 +1778,9 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
         f"- **Data file:** `{cfg['data'] or 'none'}`"
         + (f" (`sha256:{cfg['data_sha256']}`)" if cfg.get("data_sha256") else ""),
         f"- **BridgeStan:** `{cfg['bridgestan_version']}` (`compile_s={_fmt_float(cfg['bridgestan_compile_s'], '.3f')}s`)",
-        f"- **Sampling config:** `chains={cfg['chains']}`, `warmup={cfg['warmup']}`, "
+        f"- **Sampling config:** `chains={cfg['chains']}`, `warmup={cfg['warmup']}` (CmdStan), "
         f"`draws={cfg['draws']}`, `seed={cfg['seed']}`, `threads={cfg['threads']}`"
+        + (f", `pinned_cpus={cfg['pinned_cpus']}`" if cfg.get("pinned_cpus") else "")
         + (f", `rebase_1based={','.join(cfg['rebase_1based'])}`" if cfg.get("rebase_1based") else ""),
         "",
         "## 1. Exact Log-Density & Gradient Parity vs BridgeStan (`propto=False, jacobian=True`)",
@@ -1174,6 +1819,8 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
         cs = sampling["cmdstan"]
         nm = sampling["numenomics"]
         ag = sampling["posterior_agreement"]
+        verdict = sampling.get("verdict")
+        make_local_str = ", ".join(cs.get("make_local") or [])
         lines.extend(
             [
                 "",
@@ -1181,17 +1828,21 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
                 "",
                 f"- **CmdStan build & flags:** version `{cs.get('version')}`, `algorithm={cs.get('algorithm')}`, "
                 f"`metric={cs.get('metric')}`, `stanc_flags={' '.join(cs.get('stanc_flags') or [])}`, "
+                f"`make_local=[{make_local_str}]`, `save_warmup={0 if cs.get('save_warmup') is False else 1}`, "
                 f"`STAN_THREADS={'true' if cs.get('stan_threads') else 'false'}`, "
                 f"`chains={cs['n_chains']}`, `warmup={cs.get('warmup_iterations')}`, "
-                f"`draws={cs['n_draws_per_chain']}`, `threads={cs.get('threads')}`",
+                f"`draws={cs['n_draws_per_chain']}`, `threads={cs.get('threads')}`, "
+                f"`toolchain_prewarm_s={_fmt_float(cs.get('toolchain_prewarm_s'), '.3f')}s` (excluded from `compile_s`)",
                 f"- **Numenomics backend:** `{nm.get('backend')}`"
                 + (f", `route={nm['route']}`" if nm.get("route") else "")
                 + f", `chains={nm['n_chains']}`, `draws={nm['n_draws_per_chain']}`, `threads={nm.get('threads')}`",
+                "- **Timing convention:** `sampling_s` includes warmup and parameter constraining for BOTH samplers; `total_wall_s = compile_s + sampling_s`.",
                 "",
                 "| Metric | CmdStan (`diag_e` NUTS) | Numenomics Cascade |",
                 "|---|---:|---:|",
                 f"| `compile_s` | {_fmt_float(cs['compile_s'], '.3f')} | {_fmt_float(nm['compile_s'], '.3f')} |",
-                f"| `sampling_s` | {_fmt_float(cs['sampling_s'], '.3f')} | {_fmt_float(nm['sampling_s'], '.3f')} |",
+                f"| `warmup_s` (subset of `sampling_s`) | {_fmt_float(cs.get('warmup_s'), '.3f')} | {_fmt_float(nm.get('warmup_s'), '.3f')} |",
+                f"| `sampling_s` (incl. warmup) | {_fmt_float(cs['sampling_s'], '.3f')} | {_fmt_float(nm['sampling_s'], '.3f')} |",
                 f"| `total_wall_s` (compile-inclusive) | {_fmt_float(cs['total_wall_s'], '.3f')} | {_fmt_float(nm['total_wall_s'], '.3f')} |",
                 f"| `min_ess_bulk` | {_fmt_float(cs['min_ess_bulk'], '.1f')} | {_fmt_float(nm['min_ess_bulk'], '.1f')} |",
                 f"| `min_ess_bulk/s` (sampling) | {_fmt_float(cs['min_ess_bulk_per_s'], '.1f')} | {_fmt_float(nm['min_ess_bulk_per_s'], '.1f')} |",
@@ -1202,18 +1853,46 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
                 f"| `max_rhat` (`status`) | {_fmt_float(cs['max_rhat'], '.4f')} (`{cs['rhat_status']}`) | {_fmt_float(nm['max_rhat'], '.4f')} (`{nm['rhat_status']}`) |",
                 f"| `divergences` | {cs['divergences']} | {nm['divergences']} |",
                 f"| `evals` | {cs['evals'] if cs.get('evals') is not None else '—'} | {nm['evals'] if nm.get('evals') is not None else '—'} |",
+            ]
+        )
+        cs_const = cs.get("excluded_constant_params") or []
+        nm_const = nm.get("excluded_constant_params") or []
+        if cs_const or nm_const:
+            lines.append("")
+            if cs_const:
+                lines.append(f"- **CmdStan excluded structural constants (zero variance):** `{', '.join(cs_const[:16])}`")
+            if nm_const:
+                lines.append(f"- **Numenomics excluded structural constants (zero variance):** `{', '.join(nm_const[:16])}`")
+        if nm.get("ignored_extra_params"):
+            extra = nm["ignored_extra_params"]
+            lines.append(
+                f"- **Ignored non-parameter quantities (e.g. `generated quantities`):** `{len(extra)}` (`{', '.join(extra[:8])}`)"
+            )
+
+        lines.extend(
+            [
                 "",
                 "## 3. Posterior Agreement Across All Parameters",
                 "",
-                f"- **Parameters compared:** `{ag['n_params']}`",
+                f"- **Parameters compared:** `{ag['n_params']}` (`{ag.get('n_varying_params', ag['n_params'])}` varying)",
                 f"- **`max |mean_num - mean_stan| / sd_stan`:** `{_fmt_float(ag['max_mean_z_err'], '.4f')}` (`{ag['max_mean_z_param']}`)",
+                f"- **`max |mean_num - mean_stan| / sqrt(mcse_num^2 + mcse_stan^2)`:** `{_fmt_float(ag.get('max_mean_mcse_z'), '.4f')}` (`{ag.get('max_mean_mcse_z_param')}`)",
                 f"- **`max |sd_num - sd_stan| / sd_stan`:** `{_fmt_float(ag['max_sd_rel_err'], '.4f')}` (`{ag['max_sd_rel_param']}`)",
             ]
         )
+        if ag.get("structural_constant_params"):
+            lines.append(
+                f"- **Structural constant parameters (excluded from MCSE division):** `{', '.join(ag['structural_constant_params'][:16])}`"
+            )
         if ag.get("degenerate_stan_sd_params"):
             lines.append(
-                f"- **Warning (degenerate Stan SD <= 1e-12):** `{', '.join(ag['degenerate_stan_sd_params'][:10])}`"
+                f"- **Warning (degenerate Stan SD <= 1e-12 with disagreement):** `{', '.join(ag['degenerate_stan_sd_params'][:10])}`"
             )
+        if verdict is not None:
+            status_word = "PASS" if verdict["passed"] else "FAIL"
+            reason_str = "; ".join(verdict["reasons"]) if verdict["reasons"] else "all gates passed"
+            lines.append(f"- **Overall Verdict:** **`{status_word}`** (`exit_code={verdict['exit_code']}`; {reason_str})")
+
         worst = sorted(
             ag["per_param"],
             key=lambda r: (
@@ -1228,17 +1907,28 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
             lines.extend(
                 [
                     "",
-                    "| Parameter (top discrepancies) | `mean_stan` | `sd_stan` | `mean_num` | `sd_num` | `|Δmean|/sd_stan` | `|Δsd|/sd_stan` |",
-                    "|---|---:|---:|---:|---:|---:|---:|",
+                    "| Parameter (top discrepancies) | `mean_stan` | `sd_stan` | `mean_num` | `sd_num` | `|Δmean|/sd_stan` | `|Δmean|/mcse` | `|Δsd|/sd_stan` |",
+                    "|---|---:|---:|---:|---:|---:|---:|---:|",
                 ]
             )
             for row in worst:
                 lines.append(
                     f"| `{row['name']}` | {_fmt_float(row['mean_stan'], '.4f')} | {_fmt_float(row['sd_stan'], '.4f')} | "
                     f"{_fmt_float(row['mean_num'], '.4f')} | {_fmt_float(row['sd_num'], '.4f')} | "
-                    f"{_fmt_float(row['mean_z_err'], '.4f')} | {_fmt_float(row['sd_rel_err'], '.4f')} |"
+                    f"{_fmt_float(row['mean_z_err'], '.4f')} | {_fmt_float(row.get('mean_mcse_z'), '.2f')} | "
+                    f"{_fmt_float(row['sd_rel_err'], '.4f')} |"
                 )
     return "\n".join(lines) + "\n"
+
+
+def _write_json_out(path: Path | None, report: Mapping[str, Any]) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(_sanitize_json(report), indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1263,12 +1953,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_FAIL
+    if args.n_probes < 2:
+        print(f"ERROR: --n-probes must be >= 2 (got {args.n_probes})", file=sys.stderr)
+        return EXIT_FAIL
 
     rebase_1based = parse_rebase_1based(args.rebase_1based)
     threads = int(args.threads) if args.threads is not None else min(int(args.chains), max(1, os.cpu_count() or 1))
     if threads < 1:
         print(f"ERROR: --threads must be >= 1, got {threads}", file=sys.stderr)
         return EXIT_FAIL
+    cpus = pinned_cpus(threads)
 
     try:
         num_bench = discover_binary(
@@ -1343,6 +2037,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "draws": int(args.draws),
                 "seed": int(args.seed),
                 "threads": threads,
+                "pinned_cpus": cpus,
                 "rebase_1based": rebase_1based,
                 "parity_only": bool(args.parity_only),
                 "n_probes": int(args.n_probes),
@@ -1355,26 +2050,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Hard parity error or mismatch must ALWAYS fail loudly before sampling.
         if parity["status"] in ("mismatch", "error"):
             print(render_verification_report(report), end="")
-            if args.json_out is not None:
-                args.json_out.parent.mkdir(parents=True, exist_ok=True)
-                args.json_out.write_text(
-                    json.dumps(_sanitize_json(report), indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8",
-                )
+            _write_json_out(args.json_out, report)
             return EXIT_FAIL
 
         if args.parity_only:
             print(render_verification_report(report), end="")
-            if args.json_out is not None:
-                args.json_out.parent.mkdir(parents=True, exist_ok=True)
-                args.json_out.write_text(
-                    json.dumps(_sanitize_json(report), indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8",
-                )
+            _write_json_out(args.json_out, report)
             if parity["passed"]:
                 return EXIT_OK
             if parity["status"] == "unsupported_stan_import":
                 return EXIT_UNSUPPORTED_PARITY_ONLY
+            if parity["status"] == "not_verified_reduced":
+                return EXIT_FAIL
             return EXIT_UNAVAILABLE
 
         try:
@@ -1388,6 +2075,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=int(args.seed),
                 threads=threads,
                 timeout=float(args.timeout),
+                cpus=cpus,
                 cmdstan_path=args.cmdstan,
             )
             num_chains, num_names, num_summary = run_numenomics_head_to_head(
@@ -1404,10 +2092,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 draws=int(args.draws),
                 seed=int(args.seed),
                 threads=threads,
+                cpus=cpus,
                 max_evals=int(args.max_evals),
                 timeout=float(args.timeout),
             )
             agreement = compute_posterior_agreement(num_chains, num_names, stan_chains, stan_names)
+            verdict = evaluate_sampling_verdict(
+                cmdstan_summary=stan_summary,
+                numenomics_summary=num_summary,
+                agreement=agreement,
+                parity=parity,
+                mean_mcse_z_thresh=float(args.mean_z_thresh),
+                sd_rel_thresh=float(args.sd_rel_thresh),
+                rhat_thresh=float(args.rhat_thresh),
+                max_divergences=int(args.max_divergences),
+            )
         except (CmdStanUnavailableError, NumenomicsUnavailableError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return EXIT_UNAVAILABLE
@@ -1419,15 +2118,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "cmdstan": stan_summary,
             "numenomics": num_summary,
             "posterior_agreement": agreement,
+            "verdict": verdict,
         }
         print(render_verification_report(report), end="")
-        if args.json_out is not None:
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(
-                json.dumps(_sanitize_json(report), indent=2, allow_nan=False) + "\n",
-                encoding="utf-8",
-            )
-        return EXIT_OK
+        _write_json_out(args.json_out, report)
+        return int(verdict["exit_code"])
 
 
 if __name__ == "__main__":
