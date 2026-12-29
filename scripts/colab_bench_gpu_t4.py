@@ -929,6 +929,8 @@ _NUME_RMAX = 8
 _NUME_K_STARTS = 16
 _NUME_LBFGS_ITERS = 36
 _NUME_LADDER = (1.0, 0.5, 0.25, 0.0625)
+_NUME_LINF_DUP_TOL = 0.05
+_NUME_MAX_MODES = 6
 _NUME_L = 12
 _NUME_ETA = 0.5
 _NUME_K_CHUNK = 8
@@ -1213,6 +1215,12 @@ def _pack_chart_tables(
 
     Exact Gaussian log-normalizer in theta-space for precision Lambda:
     hc_j = -sum(log(s_j)) + 0.5 * sum(log(lam_j)).
+
+    For multimodal bridged mixtures (`n_ch >= 3`: bridge chart `0` (`none`) plus
+    `B = n_ch - 1 >= 2` mode charts `1..B`), the final returned table stores
+    `log(R_mode - r_j)` for mode charts `j = 1..B` (where `R_mode = sum(r[1:n_ch])`)
+    and `0.0` for bridge chart `0` (which self-loops with `q(0, 0) = 1`) and
+    unused padding slots, matching `FrozenReflection.Charts.bridged_mixture_invariant`.
     """
     n_ch = len(charts)
     ref_ch = charts[min(1, n_ch - 1)]
@@ -1237,33 +1245,303 @@ def _pack_chart_tables(
     else:
         r_all[0] = 1.0
     r_all[n_ch:] = 0.0
-    log1mr_all = np.log(np.maximum(1.0 - r_all, 1e-300))
-    return mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all
+    log_rmode_minus_r_all = np.zeros(_NUME_BMAX, dtype=np.float64)
+    if n_ch >= 3:
+        r_mode = float(np.sum(r_all[1:n_ch]))
+        log_rmode_minus_r_all[1:n_ch] = np.log(np.maximum(r_mode - r_all[1:n_ch], 1e-300))
+    return mu_all, s_all, U_all, lam_all, harm_const, r_all, log_rmode_minus_r_all
+
+
+def _numenomics_chord_valleys(
+    oracle: Any, X: np.ndarray, lp: np.ndarray, anchor: int, targets: list[int]
+) -> np.ndarray:
+    """Evaluate directional valley barrier along connecting rays from `anchor` to `targets`."""
+    if not targets:
+        return np.zeros(0, dtype=bool)
+    tgt_idx = np.asarray(targets, dtype=np.int64)
+    anchor_x = X[anchor]
+    delta = X[tgt_idx] - anchor_x[None, :]
+    t = np.array([0.25, 0.50, 0.75], dtype=np.float64)
+    chord = anchor_x[None, None, :] + t[None, :, None] * delta[:, None, :]
+    D = int(X.shape[1])
+    values, grads = oracle(chord.reshape(-1, D))
+    values = np.asarray(values, dtype=np.float64).reshape(len(targets), 3)
+    grads = np.asarray(grads, dtype=np.float64).reshape(len(targets), 3, D)
+    slopes = np.einsum("ptd,pd->pt", grads, delta)
+    min_end_lp = np.minimum(float(lp[anchor]), lp[tgt_idx])
+    dips = values.min(axis=1) < (min_end_lp - max(1.5, 0.015 * D))
+    return dips & (slopes[:, :2].min(axis=1) < 0.0) & (slopes[:, 1:].max(axis=1) > 0.0)
 
 
 def _numenomics_separated_modes(
-    oracle: _FlatOracle, X: np.ndarray, lp: np.ndarray, candidates: list[int]
+    oracle: Any,
+    X: np.ndarray,
+    lp: np.ndarray,
+    candidates: list[int],
+    *,
+    max_modes: int = _NUME_MAX_MODES,
 ) -> list[int]:
-    """Require a deep dip and descending then ascending slopes along each chord."""
+    """Greedy round-by-round valley-first separation along connecting rays.
+
+    For each newly accepted anchor mode, tests every remaining candidate against
+    it in a single vectorized oracle batch and immediately discards non-valley
+    duplicates before promoting the next highest-lp survivor. Equivalent to
+    all-pairs greedy filtering while evaluating strictly fewer chords and never
+    truncating candidates before valley verification.
+    """
     if len(candidates) < 2:
-        return candidates
-    # At most six candidates give 15 chords and 45 rows in a single batch.
-    pairs = [(a, b) for j, b in enumerate(candidates) for a in candidates[:j]]
-    a, b = np.asarray(pairs).T
-    delta = X[b] - X[a]
-    t = np.array([0.25, 0.50, 0.75])
-    chord = X[a, None, :] + t[None, :, None] * delta[:, None, :]
-    D = X.shape[1]
-    values, grads = oracle(chord.reshape(-1, D))
-    slopes = np.einsum("ptd,pd->pt", grads.reshape(chord.shape), delta)
-    dips = values.reshape(-1, 3).min(axis=1) < np.minimum(lp[a], lp[b]) - max(1.5, 0.015 * D)
-    valleys = dips & (slopes[:, :2].min(axis=1) < 0) & (slopes[:, 1:].max(axis=1) > 0)
-    separated = dict(zip(pairs, valleys))
-    keep = [candidates[0]]
-    for i in candidates[1:]:
-        if all(separated[j, i] for j in keep):
-            keep.append(i)
+        return list(candidates)
+    keep = [int(candidates[0])]
+    remaining = [int(c) for c in candidates[1:]]
+    while remaining and len(keep) < max_modes:
+        valleys = _numenomics_chord_valleys(oracle, X, lp, keep[-1], remaining)
+        remaining = [idx for idx, is_val in zip(remaining, valleys) if bool(is_val)]
+        if not remaining:
+            break
+        keep.append(remaining.pop(0))
     return keep
+
+
+def _numenomics_select_modes(
+    oracle: Any,
+    Xh: np.ndarray,
+    lp_end: np.ndarray,
+    s_ref: np.ndarray,
+    *,
+    GF: np.ndarray | None = None,
+    linf_dup_tol: float = _NUME_LINF_DUP_TOL,
+    max_modes: int = _NUME_MAX_MODES,
+    lp_window: float = 30.0,
+) -> list[int]:
+    """Valley-first mode deduplication replacing the broken high-D RMS distance filter.
+
+    In high dimensions, modes differing on a low-dimensional subspace have small
+    RMS distance (`O(1/sqrt(D))`) and were erroneously merged by `rms <= 1.25`.
+    Here we collapse only exact/near-exact numerical duplicates with scaled
+    `l_inf <= linf_dup_tol` (default `0.05` local SDs in every coordinate), then
+    rely on directional valley barrier verification across all surviving starts.
+    """
+    Xh = np.asarray(Xh, dtype=np.float64)
+    lp_end = np.asarray(lp_end, dtype=np.float64)
+    s_safe = np.maximum(np.asarray(s_ref, dtype=np.float64), 1e-12)
+    D = int(Xh.shape[1])
+
+    finite_lp = np.where(np.isfinite(lp_end), lp_end, -np.inf)
+    has_finite = bool(np.any(np.isfinite(finite_lp)))
+    if not has_finite:
+        return [0]
+    lp_max = float(np.max(finite_lp))
+    best_i = int(np.argmax(finite_lp))
+
+    score_rms = None
+    score_limit = math.inf
+    if GF is not None and D > 64:
+        score_rms = np.sqrt(np.mean((np.asarray(GF, dtype=np.float64) * s_safe[None, :]) ** 2, axis=1))
+        score_limit = min(max(3.0 * float(score_rms[best_i]), 1e-3), 0.1 / math.sqrt(D))
+
+    unique_cands: list[int] = []
+    for i in np.argsort(-finite_lp):
+        i_int = int(i)
+        if not np.isfinite(lp_end[i_int]) or lp_end[i_int] < lp_max - lp_window:
+            continue
+        if score_rms is not None and i_int != best_i and float(score_rms[i_int]) > score_limit:
+            continue
+        dup = any(
+            float(np.max(np.abs((Xh[i_int] - Xh[j]) / s_safe))) <= linf_dup_tol
+            for j in unique_cands
+        )
+        if not dup:
+            unique_cands.append(i_int)
+
+    if not unique_cands:
+        return [best_i]
+    return _numenomics_separated_modes(oracle, Xh, lp_end, unique_cands, max_modes=max_modes)
+
+
+def _frozen_affine_reflection(
+    x: np.ndarray,
+    mu_a: np.ndarray,
+    mu_b: np.ndarray,
+    kind: str = "point",
+) -> np.ndarray:
+    """Exact frozen affine reflection mapping `mu_a <-> mu_b` with `T(T(x)) = x` and `|det J| = 1`.
+
+    - `kind == "point"`: central reflection `T(x) = mu_a + mu_b - x` (`J = -I`, `|det J| = 1`).
+      Preserves any shared covariance `Sigma` identically (`(-I) Sigma (-I)^T = Sigma`).
+    - `kind == "hyperplane"`: Householder reflection across the perpendicular bisector of
+      `(mu_a, mu_b)`, `T(x) = x - 2 ((x - m).v / ||v||^2) v` (`J = I - 2 u u^T`, `|det J| = 1`),
+      with exact identity fallback when `||mu_b - mu_a||^2 <= 1e-30`.
+    Both maps are symmetric in `(mu_a, mu_b)` (`T_{a,b} = T_{b,a}`) and exact involutions.
+    """
+    x_arr = np.asarray(x, dtype=np.float64)
+    ma = np.asarray(mu_a, dtype=np.float64)
+    mb = np.asarray(mu_b, dtype=np.float64)
+    if kind == "point":
+        return ma + mb - x_arr
+    if kind == "hyperplane":
+        v = mb - ma
+        v_norm2 = np.sum(v * v, axis=-1, keepdims=True)
+        m = 0.5 * (ma + mb)
+        proj = np.sum((x_arr - m) * v, axis=-1, keepdims=True)
+        coeff = np.where(v_norm2 > 1e-30, 2.0 * proj / np.maximum(v_norm2, 1e-30), 0.0)
+        return x_arr - coeff * v
+    raise ValueError(f"unknown frozen affine reflection kind: {kind!r}")
+
+
+def _bridged_mixture_proposal_matrix(r: np.ndarray) -> np.ndarray:
+    """Exact chart proposal matrix `Q` over `Option (Fin B)` (`0 = none`, `1..B = modes`).
+
+    Matches `FrozenReflection.Charts.bridged_mixture_invariant`:
+    - Bridge chart `0` (`none`) has exact self-loop `Q[0, 0] = 1`.
+    - Mode charts `a in 1..B` jump to `b in 1..B, b != a` with `Q[a, b] = r_b / (R_mode - r_a)`,
+      where `R_mode = sum(r[1:])`.
+    """
+    r_arr = np.asarray(r, dtype=np.float64)
+    n_ch = int(r_arr.size)
+    Q = np.zeros((n_ch, n_ch), dtype=np.float64)
+    if n_ch == 0:
+        return Q
+    Q[0, 0] = 1.0
+    if n_ch < 3:
+        for a in range(1, n_ch):
+            Q[a, a] = 1.0
+        return Q
+    r_mode = float(np.sum(r_arr[1:]))
+    for a in range(1, n_ch):
+        denom = r_mode - float(r_arr[a])
+        if denom <= 0.0:
+            Q[a, a] = 1.0
+            continue
+        for b in range(1, n_ch):
+            if b != a:
+                Q[a, b] = float(r_arr[b]) / denom
+    return Q
+
+
+def _bridged_mixture_log_accept(
+    lp_x: np.ndarray | float,
+    lp_y: np.ndarray | float,
+    harm_x: np.ndarray | float,
+    harm_y: np.ndarray | float,
+    r_a: np.ndarray | float,
+    r_b: np.ndarray | float,
+    r_mode: float,
+    beta: np.ndarray | float,
+) -> np.ndarray | float:
+    """Exact tempered MH log-acceptance ratio for `FrozenReflection.Charts.bridged_mixture_invariant`:
+
+    `beta * (lp_y - lp_x) + (1 - beta) * (harm_y - harm_x) + log(R_mode - r_a) - log(R_mode - r_b)`.
+    """
+    return (
+        beta * (lp_y - lp_x)
+        + (1.0 - beta) * (harm_y - harm_x)
+        + np.log(np.maximum(r_mode - r_a, 1e-300))
+        - np.log(np.maximum(r_mode - r_b, 1e-300))
+    )
+
+
+def _bridged_mixture_harm_logpdf(
+    theta: np.ndarray,
+    chart: np.ndarray | int,
+    mu_all: np.ndarray,
+    s_all: np.ndarray,
+    U_all: np.ndarray,
+    lam_all: np.ndarray,
+    harm_const: np.ndarray,
+) -> np.ndarray | float:
+    """Normalized DPLR Gaussian harmonic log-density (up to chart-independent -(D/2)log(2pi))."""
+    th = np.asarray(theta, dtype=np.float64)
+    single = th.ndim == 1
+    if single:
+        th = th[None, :]
+        ch = np.asarray([int(chart)], dtype=np.int32)
+    else:
+        ch = np.asarray(chart, dtype=np.int32)
+    mu_b = mu_all[ch]
+    s_b = s_all[ch]
+    U_b = U_all[ch]
+    lam_b = lam_all[ch]
+    z = (th - mu_b) / s_b
+    if U_b.shape[2] > 0:
+        az = np.sum(U_b * z[:, :, None], axis=1)
+        quad = np.sum(z * z, axis=1) + np.sum((lam_b - 1.0) * az * az, axis=1)
+    else:
+        quad = np.sum(z * z, axis=1)
+    out = -0.5 * quad + harm_const[ch]
+    return float(out[0]) if single else out
+
+
+def _bridged_mixture_reflection_step_np(
+    theta: np.ndarray,
+    lp: np.ndarray,
+    grad: np.ndarray | None,
+    chart: np.ndarray,
+    beta: np.ndarray | float,
+    mu_all: np.ndarray,
+    s_all: np.ndarray,
+    U_all: np.ndarray,
+    lam_all: np.ndarray,
+    harm_const: np.ndarray,
+    r_all: np.ndarray,
+    parity: int,
+    oracle: Any,
+    rng: np.random.Generator,
+    *,
+    n_ch: int | None = None,
+    reflection_kind: str | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]:
+    """Pure-NumPy mirror of the JAX bridged-mixture alternating frozen affine reflection jump.
+
+    Alternates between central point reflection (even parity) and Householder hyperplane
+    reflection (odd parity) unless `reflection_kind` is explicitly specified.
+    """
+    th = np.asarray(theta, dtype=np.float64)
+    lp_arr = np.asarray(lp, dtype=np.float64)
+    g_arr = None if grad is None else np.asarray(grad, dtype=np.float64)
+    ch = np.asarray(chart, dtype=np.int32)
+    C = int(th.shape[0])
+    beta_arr = np.broadcast_to(np.asarray(beta, dtype=np.float64), (C,))
+    if n_ch is None:
+        n_ch = int(np.sum(np.asarray(r_all, dtype=np.float64) > 0.0))
+    if n_ch < 3:
+        return th.copy(), lp_arr.copy(), (None if g_arr is None else g_arr.copy()), ch.copy(), np.zeros(C, dtype=bool)
+
+    r_arr = np.asarray(r_all, dtype=np.float64)
+    r_mode = float(np.sum(r_arr[1:n_ch]))
+    log_rmode_minus_r = np.zeros(r_arr.size, dtype=np.float64)
+    log_rmode_minus_r[1:n_ch] = np.log(np.maximum(r_mode - r_arr[1:n_ch], 1e-300))
+
+    arB = np.arange(r_arr.size, dtype=np.int32)
+    is_mode = ch > 0
+    probs = np.where((arB[None, :] == 0) | (arB[None, :] == ch[:, None]), 0.0, r_arr[None, :])
+    cum_p = np.cumsum(probs, axis=1)
+    cum_p = cum_p / np.maximum(cum_p[:, -1:], 1e-300)
+    u_b = rng.random((C, 1))
+    b_mode = np.clip(np.sum(cum_p <= u_b, axis=1), 1, n_ch - 1).astype(np.int32)
+    b = np.where(is_mode, b_mode, ch)
+
+    kind = reflection_kind if reflection_kind is not None else ("hyperplane" if (int(parity) & 1) else "point")
+    th_refl = _frozen_affine_reflection(th, mu_all[ch], mu_all[b], kind=kind)
+    th_p = np.where(is_mode[:, None], th_refl, th)
+
+    lp_p, g_p = oracle(th_p)
+    lp_p = np.asarray(lp_p, dtype=np.float64)
+    harm_a = np.asarray(_bridged_mixture_harm_logpdf(th, ch, mu_all, s_all, U_all, lam_all, harm_const), dtype=np.float64)
+    harm_b = np.asarray(_bridged_mixture_harm_logpdf(th_p, b, mu_all, s_all, U_all, lam_all, harm_const), dtype=np.float64)
+    log_alpha = (
+        beta_arr * (lp_p - lp_arr)
+        + (1.0 - beta_arr) * (harm_b - harm_a)
+        + log_rmode_minus_r[ch]
+        - log_rmode_minus_r[b]
+    )
+    valid_b = is_mode & (b > 0) & (b != ch) & (r_arr[b] > 0.0) & np.isfinite(lp_p)
+    acc = valid_b & (np.log(np.maximum(rng.random(C), 1e-300)) < log_alpha)
+
+    th_new = np.where(acc[:, None], th_p, th)
+    lp_new = np.where(acc, lp_p, lp_arr)
+    g_new = None if g_arr is None else np.where(acc[:, None], np.asarray(g_p, dtype=np.float64), g_arr)
+    ch_new = np.where(acc, b, ch)
+    return th_new, lp_new, g_new, ch_new, acc
 
 
 def _numenomics_typical_start(
@@ -1383,32 +1661,13 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
     lp_end = -F
     _t_m1 = _time.perf_counter() - t_start
 
-    # ---------------- M1b: Rademacher probe + valley-verified mode dedup ----------------
+    # ---------------- M1b: Rademacher probe + valley-first mode dedup ----------------
     finite_lp = np.where(np.isfinite(lp_end), lp_end, -np.inf)
-    lp_max = float(np.max(finite_lp)) if np.any(np.isfinite(finite_lp)) else 0.0
     best_i = int(np.argmax(finite_lp)) if np.any(np.isfinite(finite_lp)) else 0
     s_ref = _numenomics_rademacher_scale(oracle, Xh[best_i], rng)
-    # A bent ridge can pass the chord test. Require additional high-D modes
-    # to be near stationary even when the best start has a large residual.
-    score_rms = np.sqrt(np.mean((GF * s_ref) ** 2, axis=1))
-    score_limit = min(max(3.0 * score_rms[best_i], 1e-3), 0.1 / math.sqrt(D))
-
-    cand_keep: list[int] = []
-    for i in np.argsort(-finite_lp):
-        if not np.isfinite(lp_end[i]) or lp_end[i] < lp_max - 30.0:
-            continue
-        if D > 64 and i != best_i and score_rms[i] > score_limit:
-            continue
-        dup = any(float(np.sqrt(np.mean(((Xh[i] - Xh[j]) / s_ref) ** 2))) <= 1.25 for j in cand_keep)
-        if not dup:
-            cand_keep.append(int(i))
-        if len(cand_keep) >= 6:
-            break
-    if not cand_keep:
-        cand_keep = [0]
+    keep = _numenomics_select_modes(oracle, Xh, lp_end, s_ref, GF=GF)
+    if not np.all(np.isfinite(lp_end[keep])):
         lp_end = np.where(np.isfinite(lp_end), lp_end, -1e300)
-
-    keep = _numenomics_separated_modes(oracle, Xh, lp_end, cand_keep)
 
     # Refine the diagonal scales for up to three discovered modes.
     sds: list[np.ndarray] = []
@@ -1436,20 +1695,21 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
 
     logmass = np.array([m["lp"] for m in modes], dtype=np.float64)
     logmass = logmass - logmass.max()
-    rm = np.exp(logmass)
-    # Keep proposal weights balanced across discovered modes (r cancels out of cold pi_1 = p!)
-    rm = np.maximum(rm / rm.sum(), 0.25 / float(B))
-    rm = rm / rm.sum()
+    rm_bar = np.exp(logmass)
+    rm_bar = np.maximum(rm_bar / rm_bar.sum(), 0.25 / float(B))
+    rm_bar = rm_bar / rm_bar.sum()
 
     if B == 1:
         # Unimodal / hierarchical / regression: single adaptive typical-set chart
         charts = [modes[0]]
         r_host = np.array([1.0], dtype=np.float64)
     else:
-        # Multimodal: symmetric mixture-barycenter bridge chart 0 + mode charts 1..B
-        mu_bar = np.sum(rm[:, None] * np.stack([m["mu"] for m in modes], axis=0), axis=0)
+        # Multimodal: symmetric mixture-barycenter bridge chart 0 (`none`) + mode charts 1..B.
+        # Equal mode chart weights keep the matched reflection orbit unbiased even when true
+        # mode masses are asymmetric and local barriers are insurmountable.
+        mu_bar = np.sum(rm_bar[:, None] * np.stack([m["mu"] for m in modes], axis=0), axis=0)
         var_bar = np.sum(
-            rm[:, None] * np.stack([(m["mu"] - mu_bar) ** 2 + m["s"] ** 2 for m in modes], axis=0),
+            rm_bar[:, None] * np.stack([(m["mu"] - mu_bar) ** 2 + m["s"] ** 2 for m in modes], axis=0),
             axis=0,
         )
         broad = {
@@ -1461,10 +1721,11 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         }
         charts = [broad] + modes
         w0 = 0.04
-        r_host = np.concatenate([[w0], (1.0 - w0) * rm])
+        rm_r = np.full(B, 1.0 / float(B), dtype=np.float64)
+        r_host = np.concatenate([[w0], (1.0 - w0) * rm_r])
 
     n_ch = len(charts)
-    mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all = _pack_chart_tables(charts, r_host, D)
+    mu_all, s_all, U_all, lam_all, harm_const, r_all, log_rmode_minus_r_all = _pack_chart_tables(charts, r_host, D)
 
     # ---------------- M1c: pilot PSIS gate (+ gentle inflation if k_hat > 0.3) ----------------
     def _host_harm_logpdf(theta_arr: np.ndarray, j: int) -> np.ndarray:
@@ -1490,7 +1751,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         for ch_idx in range(n_ch):
             mult = 1.35 if (B >= 2 and ch_idx == 0) else 1.20
             charts[ch_idx]["s"] = np.clip(charts[ch_idx]["s"] * mult, 1e-4, 1e2)
-        mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all = _pack_chart_tables(charts, r_host, D)
+        mu_all, s_all, U_all, lam_all, harm_const, r_all, log_rmode_minus_r_all = _pack_chart_tables(charts, r_host, D)
 
     _t_pilot = _time.perf_counter() - t_start
 
@@ -1550,7 +1811,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         lam_j,
         hc_j,
         r_j,
-        log1mr_j,
+        log_rmode_minus_r_j,
     ):
         key_w, k_row, k_jmp, k_deo = jax.random.split(key_w, 4)
 
@@ -1672,31 +1933,52 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         h_cand = jnp.clip(h_w * jnp.exp(eta_h * (h_cold - 0.72)), 5e-3, 1.0)
         h_next = jnp.where(eta_h > 0.0, h_cand, h_w)
 
-        if n_ch >= 2:
-            # ---- 2. Non-self DPLR-whitened chart jump ----
+        if n_ch >= 3:
+            # ---- 2. Bridged-mixture alternating frozen affine reflection jump ----
+            # Matches `FrozenReflection.Charts.bridged_mixture_invariant`:
+            # - Bridge chart 0 (`none`) has exact self-loop q(0, 0) = 1.
+            # - Mode charts 1..B jump to b != a in 1..B with probability r_b / (R_mode - r_a).
+            # - Alternating exact involutions with |det J| = 1:
+            #   even parity -> central point reflection `mu_a + mu_b - x`,
+            #   odd parity  -> Householder bisector reflection `x - 2 ((x - m).v / ||v||^2) v`.
+            # - Tempered MH log-acceptance:
+            #   beta * Δlog p + (1 - beta) * Δharm + log(R_mode - r_a) - log(R_mode - r_b).
             kb, ka_j = jax.random.split(k_jmp, 2)
-            probs = jnp.where(arB[None, :] == ch_w[:, None], 0.0, r_j[None, :])
+            is_mode = ch_w > 0
+            probs = jnp.where((arB[None, :] == 0) | (arB[None, :] == ch_w[:, None]), 0.0, r_j[None, :])
             cum_p = jnp.cumsum(probs, axis=1)
             cum_p = cum_p / jnp.maximum(cum_p[:, -1:], 1e-300)
             u_b = jax.random.uniform(kb, (C, 1), dtype=jnp.float64)
-            b = jnp.clip(jnp.sum(cum_p < u_b, axis=1), 0, n_ch - 1).astype(jnp.int32)
+            b_mode = jnp.clip(jnp.sum(cum_p <= u_b, axis=1), 1, n_ch - 1).astype(jnp.int32)
+            b = jnp.where(is_mode, b_mode, ch_w)
 
             mu_a, s_a, U_a, lam_a = mu_j[ch_w], s_j[ch_w], U_j[ch_w], lam_j[ch_w]
             mu_b, s_b, U_b, lam_b = mu_j[b], s_j[b], U_j[b], lam_j[b]
-            z_a = (th_w - mu_a) / s_a
-            az_a = _u_proj(U_a, z_a)
-            xi = z_a + _u_lift(U_a, (jnp.sqrt(lam_a) - 1.0) * az_a)
-            axi_b = _u_proj(U_b, xi)
-            z_b = xi + _u_lift(U_b, (1.0 / jnp.sqrt(lam_b) - 1.0) * axi_b)
-            th_p = mu_b + s_b * z_b
+
+            th_point = mu_a + mu_b - th_w
+            v_ab = mu_b - mu_a
+            v_norm2 = jnp.sum(v_ab * v_ab, axis=1, keepdims=True)
+            m_ab = 0.5 * (mu_a + mu_b)
+            proj_coeff = jnp.where(
+                v_norm2 > 1e-30,
+                2.0 * jnp.sum((th_w - m_ab) * v_ab, axis=1, keepdims=True) / jnp.maximum(v_norm2, 1e-30),
+                0.0,
+            )
+            th_hyper = th_w - proj_coeff * v_ab
+            use_hyper = (parity_w & 1) == 1
+            th_refl = jnp.where(use_hyper, th_hyper, th_point)
+            th_p = jnp.where(is_mode[:, None], th_refl, th_w)
+
             lp_p, g_p = lp_and_grad_batch(th_p)
             harm_a = harm_of(th_w, ch_w, mu_a, s_a, U_a, lam_a, hc_j)
             harm_b = harm_of(th_p, b, mu_b, s_b, U_b, lam_b, hc_j)
-            log_pi_ratio = (harm_b + beta_j * (lp_p - harm_b)) - (harm_a + beta_j * (lp_w - harm_a))
-            log_jac = hc_j[ch_w] - hc_j[b]
-            log_q_ratio = log1mr_j[ch_w] - log1mr_j[b]
-            log_alpha_j = log_pi_ratio + log_jac + log_q_ratio
-            valid_b = (b != ch_w) & (r_j[b] > 0.0) & jnp.isfinite(lp_p)
+            log_alpha_j = (
+                beta_j * (lp_p - lp_w)
+                + (1.0 - beta_j) * (harm_b - harm_a)
+                + log_rmode_minus_r_j[ch_w]
+                - log_rmode_minus_r_j[b]
+            )
+            valid_b = is_mode & (b > 0) & (b != ch_w) & (r_j[b] > 0.0) & jnp.isfinite(lp_p)
             acc_j = valid_b & (
                 jnp.log(jnp.maximum(jax.random.uniform(ka_j, (C,), dtype=jnp.float64), 1e-300)) < log_alpha_j
             )
@@ -1743,7 +2025,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
         lam_j,
         hc_j,
         r_j,
-        log1mr_j,
+        log_rmode_minus_r_j,
     ):
         init_state = (theta_in, lp_in, g_in, chart_in, key_in, h_in)
 
@@ -1758,7 +2040,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
                 lam_j,
                 hc_j,
                 r_j,
-                log1mr_j,
+                log_rmode_minus_r_j,
             )
 
         return jax.lax.scan(_chunk_scan_step, init_state, jnp.arange(K_CHUNK, dtype=jnp.int32))
@@ -1783,12 +2065,12 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
     lam_j = jnp.asarray(lam_all)
     hc_j = jnp.asarray(harm_const)
     r_j = jnp.asarray(r_all)
-    log1mr_j = jnp.asarray(log1mr_all)
+    log_rmode_minus_r_j = jnp.asarray(log_rmode_minus_r_all)
 
     key = jax.random.PRNGKey(int(seed) & 0x7FFFFFFF)
     h0 = 0.35 if D <= 128 else max(0.18, 0.35 * (128.0 / D) ** 0.25)
     h_j = jnp.asarray(h0, dtype=jnp.float64)
-    calls_per_win = L + (1 if n_ch >= 2 else 0)
+    calls_per_win = L + (1 if n_ch >= 3 else 0)
     total_chunk_calls = 0
 
     # ---------------- Warmup Stage W1: enter typical set & collect draws ----------------
@@ -1816,7 +2098,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             lam_j,
             hc_j,
             r_j,
-            log1mr_j,
+            log_rmode_minus_r_j,
         ).compile()
         _compile_s = _time.perf_counter() - _tc_jit0
     else:
@@ -1839,7 +2121,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             lam_j,
             hc_j,
             r_j,
-            log1mr_j,
+            log_rmode_minus_r_j,
         )
         th_c.block_until_ready()
         _chunk_times.append(round(_time.perf_counter() - _tc0, 4))
@@ -1886,23 +2168,23 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
                 orig_idx = keep[k_mode - 1]
                 U_use, lam_use = _numenomics_dplr_from_pairs(Sh[orig_idx], Yh[orig_idx], s_k)
                 charts[k_mode] = {"mu": mu_k, "lp": charts[k_mode]["lp"], "s": s_k, "U": U_use, "lam": lam_use}
-        mu_bar = np.sum(rm[:, None] * np.stack([charts[k + 1]["mu"] for k in range(B)], axis=0), axis=0)
+        mu_bar = np.sum(rm_bar[:, None] * np.stack([charts[k + 1]["mu"] for k in range(B)], axis=0), axis=0)
         var_bar = np.sum(
-            rm[:, None] * np.stack([(charts[k + 1]["mu"] - mu_bar) ** 2 + charts[k + 1]["s"] ** 2 for k in range(B)], axis=0),
+            rm_bar[:, None] * np.stack([(charts[k + 1]["mu"] - mu_bar) ** 2 + charts[k + 1]["s"] ** 2 for k in range(B)], axis=0),
             axis=0,
         )
         charts[0]["mu"] = mu_bar
         charts[0]["s"] = np.clip(1.35 * np.sqrt(np.maximum(var_bar, 1e-8)), 1e-3, 1e2)
 
     # Freeze chart tables for W2 and Production (same shapes -> ZERO XLA recompilation!)
-    mu_all, s_all, U_all, lam_all, harm_const, r_all, log1mr_all = _pack_chart_tables(charts, r_host, D)
+    mu_all, s_all, U_all, lam_all, harm_const, r_all, log_rmode_minus_r_all = _pack_chart_tables(charts, r_host, D)
     mu_j = jnp.asarray(mu_all)
     s_j = jnp.asarray(s_all)
     U_j = jnp.asarray(U_all)
     lam_j = jnp.asarray(lam_all)
     hc_j = jnp.asarray(harm_const)
     r_j = jnp.asarray(r_all)
-    log1mr_j = jnp.asarray(log1mr_all)
+    log_rmode_minus_r_j = jnp.asarray(log_rmode_minus_r_all)
 
     # ---------------- Warmup Stage W2: adapt ONLY h under frozen charts ----------------
     w2_etas = (0.35, 0.18)[:_NUME_W2_CHUNKS]
@@ -1924,7 +2206,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             lam_j,
             hc_j,
             r_j,
-            log1mr_j,
+            log_rmode_minus_r_j,
         )
         th_c.block_until_ready()
         dt_c = _time.perf_counter() - _tc0
@@ -1963,7 +2245,7 @@ def _numenomics_gpu_t4_core(lp_fn, dim: int, seed: int, t_start: float | None = 
             lam_j,
             hc_j,
             r_j,
-            log1mr_j,
+            log_rmode_minus_r_j,
         )
         th_h, acc_h, mov_h = jax.device_get((th_c, acc_c, mov_c))
         rec_chunks.append(np.asarray(th_h, dtype=np.float64))  # (K_CHUNK, n_cold, D)
