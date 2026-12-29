@@ -259,75 +259,125 @@ function leasePayload(lease: {
   };
 }
 
-async function insertVerifyLease(
-  db: Env["DB"],
-  lease: {
-    leaseTokenHash: string;
-    submissionId: string;
-    leasedBy: string;
-    verifierRole: "contributor" | "admin";
-    kind: VerifyKind;
-    backend: VerifyBackend;
-    mode: LeaseMode;
-    canaryTargetId: string | null;
-    expectedPassed: number | null;
-    expectedMedian: number | null;
-    expectedTol: number | null;
-    arena: string;
-    hardwareProfile: string;
-    suite: string;
-    sourceSha: string | null;
-    artifactRef: string | null;
-    leasedAt: string;
-    expiresAt: string;
-  }
-) {
-  await db
-    .prepare(
-      `INSERT INTO verify_leases (
-         lease_token_hash, submission_id, leased_by, verifier_role, kind, backend, lease_mode,
-         canary_target_id, expected_passed, expected_median, expected_tol,
-         lease_arena, lease_hardware_profile, lease_suite, lease_source_sha, lease_artifact_ref,
-         leased_at, expires_at, status
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
-    )
-    .bind(
-      lease.leaseTokenHash,
-      lease.submissionId,
-      lease.leasedBy,
-      lease.verifierRole,
-      lease.kind,
-      lease.backend,
-      lease.mode,
-      lease.canaryTargetId,
-      lease.expectedPassed,
-      lease.expectedMedian,
-      lease.expectedTol,
-      lease.arena,
-      lease.hardwareProfile,
-      lease.suite,
-      lease.sourceSha,
-      lease.artifactRef,
-      lease.leasedAt,
-      lease.expiresAt
-    )
-    .run();
+type AttemptInput = {
+  submissionId: string;
+  verifier: string;
+  verifierRole: "contributor" | "admin";
+  kind: VerifyKind;
+  backend: VerifyBackend;
+  incumbentId: string | null;
+  incumbentSha256: string | null;
+  vp: VerifiedPairedFields;
+  primaryScore: number | null;
+  passed: boolean;
+  evalDigest: string | null;
+  flagged: boolean;
+  now: string;
+};
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(msg);
 }
 
-async function completeActiveLease(
+function attemptUpsertClause(kind: VerifyKind): string {
+  return kind === "canary" || kind === "crown"
+    ? ` ON CONFLICT(submission_id, verifier, kind) DO UPDATE SET
+          id = excluded.id,
+          verifier_role = excluded.verifier_role,
+          backend = excluded.backend,
+          incumbent_id = excluded.incumbent_id,
+          incumbent_sha256 = excluded.incumbent_sha256,
+          paired_log_ratio_median = excluded.paired_log_ratio_median,
+          paired_log_ratio_ci_lo = excluded.paired_log_ratio_ci_lo,
+          paired_log_ratio_ci_hi = excluded.paired_log_ratio_ci_hi,
+          paired_vs_nutpie_median = excluded.paired_vs_nutpie_median,
+          paired_vs_nutpie_ci_lo = excluded.paired_vs_nutpie_ci_lo,
+          paired_vs_nutpie_ci_hi = excluded.paired_vs_nutpie_ci_hi,
+          bias_ess_per_1k_evals = excluded.bias_ess_per_1k_evals,
+          primary_score = excluded.primary_score,
+          passed = excluded.passed,
+          draws_sha256 = excluded.draws_sha256,
+          eval_digest = excluded.eval_digest,
+          flagged = excluded.flagged,
+          created_at = excluded.created_at`
+    : "";
+}
+
+function attemptBindValues(attempt: AttemptInput): unknown[] {
+  return [
+    crypto.randomUUID(),
+    attempt.submissionId,
+    attempt.verifier,
+    attempt.verifierRole,
+    attempt.kind,
+    attempt.backend,
+    attempt.incumbentId,
+    attempt.incumbentSha256,
+    attempt.vp.paired_log_ratio_provided ? attempt.vp.paired_log_ratio_median : null,
+    attempt.vp.paired_log_ratio_provided ? attempt.vp.paired_log_ratio_ci_lo : null,
+    attempt.vp.paired_log_ratio_provided ? attempt.vp.paired_log_ratio_ci_hi : null,
+    attempt.vp.paired_vs_nutpie_provided ? attempt.vp.paired_vs_nutpie_median : null,
+    attempt.vp.paired_vs_nutpie_provided ? attempt.vp.paired_vs_nutpie_ci_lo : null,
+    attempt.vp.paired_vs_nutpie_provided ? attempt.vp.paired_vs_nutpie_ci_hi : null,
+    attempt.vp.bias_ess_provided ? attempt.vp.bias_ess_per_1k_evals : null,
+    attempt.primaryScore,
+    attempt.passed ? 1 : 0,
+    attempt.vp.draws_sha256,
+    attempt.evalDigest,
+    attempt.flagged ? 1 : 0,
+    attempt.now,
+  ];
+}
+
+/**
+ * Atomically records a verification attempt and transitions the active lease to 'completed'
+ * in a single D1/SQLite transaction so concurrent /verify/claim requests never observe a gap
+ * where the donor holds neither an active lease nor a recorded attempt, and a failed attempt
+ * insert rolls back without burning the lease token.
+ */
+async function completeLeaseWithAttempt(
   db: Env["DB"],
   leaseHash: string,
-  now: string
+  now: string,
+  attempt: AttemptInput
 ): Promise<Outcome | null> {
-  const res = await db
-    .prepare(
-      `UPDATE verify_leases
-       SET status = 'completed'
-       WHERE lease_token_hash = ? AND status = 'active' AND expires_at > ?`
-    )
-    .bind(leaseHash, now)
-    .run();
-  if (Number(res.meta?.changes ?? 0) === 1) return null;
+  const upsertClause = attemptUpsertClause(attempt.kind);
+  let batchRes;
+  try {
+    batchRes = await runBatch(db, [
+      db
+        .prepare(
+          `INSERT INTO verification_attempts (
+             id, submission_id, verifier, verifier_role, kind, backend,
+             incumbent_id, incumbent_sha256,
+             paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
+             paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
+             bias_ess_per_1k_evals, primary_score, passed, draws_sha256, eval_digest, flagged, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           FROM verify_leases vl
+           WHERE vl.lease_token_hash = ? AND vl.status = 'active' AND vl.expires_at > ?${upsertClause}`
+        )
+        .bind(...attemptBindValues(attempt), leaseHash, now),
+      db
+        .prepare(
+          `UPDATE verify_leases
+           SET status = 'completed'
+           WHERE lease_token_hash = ? AND status = 'active' AND expires_at > ?`
+        )
+        .bind(leaseHash, now),
+    ]);
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      return out(409, { error: "duplicate_attempt", detail: "this verifier already recorded an attempt" });
+    }
+    throw err;
+  }
+  const attemptChanges = Number(batchRes[0]?.meta?.changes ?? 0);
+  const leaseChanges = Number(batchRes[1]?.meta?.changes ?? 0);
+  if (attemptChanges === 1 && leaseChanges === 1) return null;
+
   const current = await db
     .prepare("SELECT status, expires_at FROM verify_leases WHERE lease_token_hash = ?")
     .bind(leaseHash)
@@ -368,80 +418,28 @@ async function alreadyAttempted(
   return row !== null;
 }
 
-async function insertAttempt(
-  db: Env["DB"],
-  attempt: {
-    submissionId: string;
-    verifier: string;
-    verifierRole: "contributor" | "admin";
-    kind: VerifyKind;
-    backend: VerifyBackend;
-    incumbentId: string | null;
-    incumbentSha256: string | null;
-    vp: VerifiedPairedFields;
-    primaryScore: number | null;
-    passed: boolean;
-    evalDigest: string | null;
-    flagged: boolean;
-    now: string;
+async function insertAttempt(db: Env["DB"], attempt: AttemptInput): Promise<Outcome | null> {
+  const upsertClause = attemptUpsertClause(attempt.kind);
+  try {
+    await db
+      .prepare(
+        `INSERT INTO verification_attempts (
+           id, submission_id, verifier, verifier_role, kind, backend,
+           incumbent_id, incumbent_sha256,
+           paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
+           paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
+           bias_ess_per_1k_evals, primary_score, passed, draws_sha256, eval_digest, flagged, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${upsertClause}`
+      )
+      .bind(...attemptBindValues(attempt))
+      .run();
+    return null;
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      return out(409, { error: "duplicate_attempt", detail: "this verifier already recorded an attempt" });
+    }
+    throw err;
   }
-) {
-  const upsertClause =
-    attempt.kind === "canary" || attempt.kind === "crown"
-      ? ` ON CONFLICT(submission_id, verifier, kind) DO UPDATE SET
-            id = excluded.id,
-            verifier_role = excluded.verifier_role,
-            backend = excluded.backend,
-            incumbent_id = excluded.incumbent_id,
-            incumbent_sha256 = excluded.incumbent_sha256,
-            paired_log_ratio_median = excluded.paired_log_ratio_median,
-            paired_log_ratio_ci_lo = excluded.paired_log_ratio_ci_lo,
-            paired_log_ratio_ci_hi = excluded.paired_log_ratio_ci_hi,
-            paired_vs_nutpie_median = excluded.paired_vs_nutpie_median,
-            paired_vs_nutpie_ci_lo = excluded.paired_vs_nutpie_ci_lo,
-            paired_vs_nutpie_ci_hi = excluded.paired_vs_nutpie_ci_hi,
-            bias_ess_per_1k_evals = excluded.bias_ess_per_1k_evals,
-            primary_score = excluded.primary_score,
-            passed = excluded.passed,
-            draws_sha256 = excluded.draws_sha256,
-            eval_digest = excluded.eval_digest,
-            flagged = excluded.flagged,
-            created_at = excluded.created_at`
-      : "";
-  await db
-    .prepare(
-      `INSERT INTO verification_attempts (
-         id, submission_id, verifier, verifier_role, kind, backend,
-         incumbent_id, incumbent_sha256,
-         paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
-         paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
-         bias_ess_per_1k_evals, primary_score, passed, draws_sha256, eval_digest, flagged, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${upsertClause}`
-    )
-    .bind(
-      crypto.randomUUID(),
-      attempt.submissionId,
-      attempt.verifier,
-      attempt.verifierRole,
-      attempt.kind,
-      attempt.backend,
-      attempt.incumbentId,
-      attempt.incumbentSha256,
-      attempt.vp.paired_log_ratio_provided ? attempt.vp.paired_log_ratio_median : null,
-      attempt.vp.paired_log_ratio_provided ? attempt.vp.paired_log_ratio_ci_lo : null,
-      attempt.vp.paired_log_ratio_provided ? attempt.vp.paired_log_ratio_ci_hi : null,
-      attempt.vp.paired_vs_nutpie_provided ? attempt.vp.paired_vs_nutpie_median : null,
-      attempt.vp.paired_vs_nutpie_provided ? attempt.vp.paired_vs_nutpie_ci_lo : null,
-      attempt.vp.paired_vs_nutpie_provided ? attempt.vp.paired_vs_nutpie_ci_hi : null,
-      attempt.vp.bias_ess_provided ? attempt.vp.bias_ess_per_1k_evals : null,
-      attempt.primaryScore,
-      attempt.passed ? 1 : 0,
-      attempt.vp.draws_sha256,
-      attempt.evalDigest,
-      attempt.flagged ? 1 : 0,
-      attempt.now
-    )
-    .run();
 }
 
 /**
@@ -1053,84 +1051,98 @@ export const opVerifyClaim: Op = async ({ env, request, principal }, args) => {
     pickParams.push(submissionId);
   }
 
-  const leased = await db
-    .prepare(
-      `UPDATE verify_queue
-       SET status = 'leased',
-           lease_token_hash = ?,
-           leased_by = ?,
-           lease_expires_at = ?,
-           attempts = attempts + 1,
-           updated_at = ?,
-           arena = (SELECT s.arena FROM submissions s WHERE s.id = verify_queue.submission_id),
-           hardware_profile = (SELECT s.hardware_profile FROM submissions s WHERE s.id = verify_queue.submission_id),
-           suite = (SELECT s.suite FROM submissions s WHERE s.id = verify_queue.submission_id),
-           lease_arena = (SELECT s.arena FROM submissions s WHERE s.id = verify_queue.submission_id),
-           lease_hardware_profile = (SELECT s.hardware_profile FROM submissions s WHERE s.id = verify_queue.submission_id),
-           lease_suite = (SELECT s.suite FROM submissions s WHERE s.id = verify_queue.submission_id),
-           lease_source_sha = (SELECT s.source_sha FROM submissions s WHERE s.id = verify_queue.submission_id),
-           lease_artifact_ref = (SELECT s.artifact_ref FROM submissions s WHERE s.id = verify_queue.submission_id)
-       WHERE submission_id = (
-         SELECT q.submission_id
+  const legacyBatch = await runBatch(db, [
+    db
+      .prepare(
+        `UPDATE verify_queue
+         SET status = 'leased',
+             lease_token_hash = ?,
+             leased_by = ?,
+             lease_expires_at = ?,
+             attempts = attempts + 1,
+             updated_at = ?,
+             arena = (SELECT s.arena FROM submissions s WHERE s.id = verify_queue.submission_id),
+             hardware_profile = (SELECT s.hardware_profile FROM submissions s WHERE s.id = verify_queue.submission_id),
+             suite = (SELECT s.suite FROM submissions s WHERE s.id = verify_queue.submission_id),
+             lease_arena = (SELECT s.arena FROM submissions s WHERE s.id = verify_queue.submission_id),
+             lease_hardware_profile = (SELECT s.hardware_profile FROM submissions s WHERE s.id = verify_queue.submission_id),
+             lease_suite = (SELECT s.suite FROM submissions s WHERE s.id = verify_queue.submission_id),
+             lease_source_sha = (SELECT s.source_sha FROM submissions s WHERE s.id = verify_queue.submission_id),
+             lease_artifact_ref = (SELECT s.artifact_ref FROM submissions s WHERE s.id = verify_queue.submission_id)
+         WHERE submission_id = (
+           SELECT q.submission_id
+           FROM verify_queue q
+           JOIN submissions s ON s.id = q.submission_id
+           WHERE ${pick.join(" AND ")}
+           ORDER BY (s.claimed_primary_score IS NULL) ASC,
+                    CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
+                    q.created_at ASC
+           LIMIT 1
+         )
+         AND (status = 'queued' OR (status = 'leased' AND lease_expires_at <= ?))
+         AND NOT EXISTS (
+           SELECT 1 FROM verify_leases vl
+           WHERE vl.submission_id = verify_queue.submission_id
+             AND vl.status = 'active'
+             AND vl.expires_at > ?
+         )
+         RETURNING submission_id, lease_arena, lease_hardware_profile, lease_suite, lease_expires_at, attempts, lease_source_sha, lease_artifact_ref`
+      )
+      .bind(leaseHash, p.handle, expires, now, ...pickParams, now, now),
+    // Mirror the legacy queue lease into verify_leases in the exact same transaction so no
+    // concurrent community claim can observe a leased queue row without its verify_leases entry.
+    db
+      .prepare(
+        `INSERT INTO verify_leases (
+           lease_token_hash, submission_id, leased_by, verifier_role, kind, backend, lease_mode,
+           canary_target_id, expected_passed, expected_median, expected_tol,
+           lease_arena, lease_hardware_profile, lease_suite, lease_source_sha, lease_artifact_ref,
+           leased_at, expires_at, status
+         )
+         SELECT
+           q.lease_token_hash, q.submission_id, ?, ?, ?, ?, ?,
+           NULL, NULL, NULL, NULL,
+           q.lease_arena, q.lease_hardware_profile, q.lease_suite, q.lease_source_sha, q.lease_artifact_ref,
+           ?, q.lease_expires_at, 'active'
          FROM verify_queue q
-         JOIN submissions s ON s.id = q.submission_id
-         WHERE ${pick.join(" AND ")}
-         ORDER BY (s.claimed_primary_score IS NULL) ASC,
-                  CASE WHEN s.arena IN ('amortized', 'sbi') THEN s.claimed_primary_score ELSE -s.claimed_primary_score END ASC,
-                  q.created_at ASC
-         LIMIT 1
-       )
-       AND (status = 'queued' OR (status = 'leased' AND lease_expires_at <= ?))
-       AND NOT EXISTS (
-         SELECT 1 FROM verify_leases vl
-         WHERE vl.submission_id = verify_queue.submission_id
-           AND vl.status = 'active'
-           AND vl.expires_at > ?
-       )
-       RETURNING submission_id, lease_arena, lease_hardware_profile, lease_suite, lease_expires_at, attempts, lease_source_sha, lease_artifact_ref`
-    )
-    .bind(leaseHash, p.handle, expires, now, ...pickParams, now, now)
-    .first<{
-      submission_id: string;
-      lease_arena: string;
-      lease_hardware_profile: string;
-      lease_suite: string;
-      lease_expires_at: string;
-      attempts: number;
-      lease_source_sha: string | null;
-      lease_artifact_ref: string | null;
-    }>();
+         WHERE q.lease_token_hash = ? AND q.status = 'leased'`
+      )
+      .bind(
+        p.handle,
+        isAdmin ? "admin" : "contributor",
+        isAdmin ? "crown" : "challenger",
+        effectiveBackend,
+        isAdmin ? "crown" : "legacy",
+        now,
+        leaseHash
+      ),
+  ]);
+
+  type LegacyLeasedRow = {
+    submission_id: string;
+    lease_arena: string;
+    lease_hardware_profile: string;
+    lease_suite: string;
+    lease_expires_at: string;
+    attempts: number;
+    lease_source_sha: string | null;
+    lease_artifact_ref: string | null;
+  };
+  let leased = (legacyBatch[0]?.results?.[0] as LegacyLeasedRow | undefined) ?? null;
+  if (!leased && Number(legacyBatch[0]?.meta?.changes ?? 0) === 1) {
+    leased = await db
+      .prepare(
+        `SELECT submission_id, lease_arena, lease_hardware_profile, lease_suite,
+                lease_expires_at, attempts, lease_source_sha, lease_artifact_ref
+         FROM verify_queue WHERE lease_token_hash = ?`
+      )
+      .bind(leaseHash)
+      .first<LegacyLeasedRow>();
+  }
 
   if (!leased) {
     if (submissionId) return claimNotAvailable(submissionId);
     return out(404, { error: "queue_empty", arena, hardware_profile: profile, suite });
-  }
-
-  // Mirror the legacy queue lease into verify_leases so the result path can ledger every verdict.
-  // (Failure is non-fatal: the queue lease alone still validates via the legacy fallback path.)
-  try {
-    await insertVerifyLease(db, {
-      leaseTokenHash: leaseHash,
-      submissionId: leased.submission_id,
-      leasedBy: p.handle,
-      verifierRole: isAdmin ? "admin" : "contributor",
-      kind: isAdmin ? "crown" : "challenger",
-      backend: effectiveBackend,
-      mode: isAdmin ? "crown" : "legacy",
-      canaryTargetId: null,
-      expectedPassed: null,
-      expectedMedian: null,
-      expectedTol: null,
-      arena: leased.lease_arena,
-      hardwareProfile: leased.lease_hardware_profile,
-      suite: leased.lease_suite,
-      sourceSha: leased.lease_source_sha,
-      artifactRef: leased.lease_artifact_ref,
-      leasedAt: now,
-      expiresAt: expires,
-    });
-  } catch {
-    // Queue lease remains authoritative for this legacy claim.
   }
 
   const row = await getSubmissionRow(db, leased.submission_id);
@@ -1326,9 +1338,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
       leaseRow.expected_passed !== null && (passed ? 1 : 0) !== Number(leaseRow.expected_passed);
     const flagged = pairedFail || primaryFail || passedMismatch;
 
-    const leaseErr = await completeActiveLease(db, leaseHash, now);
-    if (leaseErr) return leaseErr;
-    await insertAttempt(db, {
+    const leaseErr = await completeLeaseWithAttempt(db, leaseHash, now, {
       submissionId: leaseRow.submission_id,
       verifier: p.handle,
       verifierRole: "contributor",
@@ -1343,6 +1353,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
       flagged,
       now,
     });
+    if (leaseErr) return leaseErr;
     if (flagged) {
       await flagVerifierAndRollback(db, p.handle, now);
     }
@@ -1382,11 +1393,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
     if (await alreadyAttempted(db, submissionId, p.handle, "challenger")) {
       return out(409, { error: "duplicate_attempt", detail: "this verifier already recorded a challenger attempt" });
     }
-    if (leaseRow) {
-      const leaseErr = await completeActiveLease(db, leaseHash, now);
-      if (leaseErr) return leaseErr;
-    }
-    await insertAttempt(db, {
+    const communityAttempt: AttemptInput = {
       submissionId,
       verifier: p.handle,
       verifierRole: "contributor",
@@ -1400,7 +1407,11 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
       evalDigest: vf.eval_digest,
       flagged: false,
       now,
-    });
+    };
+    const writeErr = leaseRow
+      ? await completeLeaseWithAttempt(db, leaseHash, now, communityAttempt)
+      : await insertAttempt(db, communityAttempt);
+    if (writeErr) return writeErr;
     await db
       .prepare(
         `UPDATE verify_queue
@@ -1441,11 +1452,7 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
     // (State checks above normally block this first for verified submissions.)
     return out(409, { error: "duplicate_attempt", detail: "this verifier already recorded an attempt" });
   }
-  if (leaseRow) {
-    const leaseErr = await completeActiveLease(db, leaseHash, now);
-    if (leaseErr) return leaseErr;
-  }
-  await insertAttempt(db, {
+  const officialAttempt: AttemptInput = {
     submissionId,
     verifier: p.handle,
     verifierRole: isAdmin ? "admin" : "contributor",
@@ -1459,7 +1466,11 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
     evalDigest: vf.eval_digest,
     flagged: false,
     now,
-  });
+  };
+  const writeErr = leaseRow
+    ? await completeLeaseWithAttempt(db, leaseHash, now, officialAttempt)
+    : await insertAttempt(db, officialAttempt);
+  if (writeErr) return writeErr;
 
   const pairedMed = vp.paired_log_ratio_provided ? vp.paired_log_ratio_median : existing.paired_log_ratio_median;
   const pairedLo = vp.paired_log_ratio_provided ? vp.paired_log_ratio_ci_lo : existing.paired_log_ratio_ci_lo;

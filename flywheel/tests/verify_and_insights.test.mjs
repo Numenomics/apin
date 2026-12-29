@@ -851,9 +851,49 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
   });
 });
 
+function withAsyncD1(db, maxJitterMs = 3) {
+  let seq = 0;
+  const yieldTick = () => {
+    const ms = 1 + ((++seq * 7) % maxJitterMs);
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  };
+  const wrapStmt = (stmt) => ({
+    bind(...values) {
+      return wrapStmt(stmt.bind(...values));
+    },
+    async first(colName) {
+      await yieldTick();
+      return stmt.first(colName);
+    },
+    async all() {
+      await yieldTick();
+      return stmt.all();
+    },
+    async run() {
+      await yieldTick();
+      return stmt.run();
+    },
+    _raw: stmt,
+  });
+  return {
+    prepare(query) {
+      return wrapStmt(db.prepare(query));
+    },
+    async batch(statements) {
+      await yieldTick();
+      return db.batch(statements.map((s) => s._raw ?? s));
+    },
+  };
+}
+
+function makeAsyncEnv(options = {}) {
+  const { sqlite, env } = makeEnv(options);
+  return { sqlite, env: { ...env, DB: withAsyncD1(env.DB) } };
+}
+
 describe("Concurrent verify_leases TOCTOU hardening", () => {
   it("prevents duplicate active leases for the same contributor under concurrent Promise.all claims", async () => {
-    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const { env, sqlite } = makeAsyncEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
     const aliceTok = await mintKey(env, "alice", "contributor");
     const bobTok = await mintKey(env, "bob", "contributor");
 
@@ -933,7 +973,7 @@ describe("Concurrent verify_leases TOCTOU hardening", () => {
   });
 
   it("enforces per-submission concurrency cap (limit=2 and disputed limit=3) across 4 concurrent contributors", async () => {
-    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const { env, sqlite } = makeAsyncEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
     const aliceTok = await mintKey(env, "alice", "contributor");
     const donors = await Promise.all(
       ["bob", "carol", "dave", "erin"].map((h) => mintKey(env, h, "contributor"))
@@ -1045,7 +1085,7 @@ describe("Concurrent verify_leases TOCTOU hardening", () => {
   });
 
   it("allows legitimate new claims when prior active leases are expired (un-swept) and serializes crown/result races", async () => {
-    const { env, sqlite } = makeEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const { env, sqlite } = makeAsyncEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
     const aliceTok = await mintKey(env, "alice", "contributor");
     const bobTok = await mintKey(env, "bob", "contributor");
     const carolTok = await mintKey(env, "carol", "contributor");
@@ -1167,6 +1207,150 @@ describe("Concurrent verify_leases TOCTOU hardening", () => {
     const crownRetry = await reqJson(env, "POST", "/api/verify/claim", { crown_only: true }, ADMIN);
     assert.equal(crownRetry.status, 200, JSON.stringify(crownRetry.json));
     assert.equal(crownRetry.json.lease.submission_id, "sub:race:expired:1");
+  });
+
+  it("closes /result vs rival /claim cap-breach window and rolls back lease completion on transient attempt failure", async () => {
+    const { env, sqlite } = makeAsyncEnv({ apiKey: ADMIN_KEY, vars: { CANARY_TEST_FORCE: "0" } });
+    const aliceTok = await mintKey(env, "alice", "contributor");
+    const bobTok = await mintKey(env, "bob", "contributor");
+    const carolTok = await mintKey(env, "carol", "contributor");
+    const daveTok = await mintKey(env, "dave", "contributor");
+
+    // 1. /result vs rival /claim race across 10 iterations under async D1 interleaving:
+    //    when limit=2 is full (Bob + Carol active), Bob posting /result concurrently with
+    //    Dave claiming and Bob re-claiming must NEVER breach (attempts + active <= 2).
+    for (let i = 0; i < 10; i++) {
+      const sid = `sub:race:resclaim:${i}`;
+      const created = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({
+          id: sid,
+          claimed_primary_score: 0.85,
+          source: `def solve_resclaim_${i}():\n    return {'draws': [${100 + i}]}\n`,
+        }),
+        bearer(aliceTok)
+      );
+      assert.equal(created.status, 201, JSON.stringify(created.json));
+
+      const [cBob, cCarol] = await Promise.all([
+        reqJson(env, "POST", "/api/verify/claim", { submission_id: sid, tier: "community", backend: "donate" }, bearer(bobTok)),
+        reqJson(env, "POST", "/api/verify/claim", { submission_id: sid, tier: "community", backend: "donate" }, bearer(carolTok)),
+      ]);
+      assert.equal(cBob.status, 200);
+      assert.equal(cCarol.status, 200);
+
+      const [resBob, rivalDave, rivalBob] = await Promise.all([
+        reqJson(
+          env,
+          "POST",
+          `/api/verify/${sid}/result`,
+          {
+            lease_token: cBob.json.lease.lease_token,
+            passed: true,
+            primary_score: 0.85,
+            s_standard: 0.85,
+            paired_log_ratio_median: 0.2,
+            paired_log_ratio_ci_lo: 0.1,
+            paired_log_ratio_ci_hi: 0.3,
+          },
+          bearer(bobTok)
+        ),
+        reqJson(env, "POST", "/api/verify/claim", { submission_id: sid, tier: "community", backend: "donate" }, bearer(daveTok)),
+        reqJson(env, "POST", "/api/verify/claim", { submission_id: sid, tier: "community", backend: "donate" }, bearer(bobTok)),
+      ]);
+
+      assert.equal(resBob.status, 200, JSON.stringify(resBob.json));
+      assert.equal(rivalDave.status, 409, `iter ${i}: Dave breached cap: ${JSON.stringify(rivalDave.json)}`);
+      assert.equal(rivalBob.status, 409, `iter ${i}: Bob re-claimed: ${JSON.stringify(rivalBob.json)}`);
+
+      const activeCnt = sqlite
+        .prepare("SELECT COUNT(*) AS c FROM verify_leases WHERE submission_id = ? AND status = 'active'")
+        .get(sid).c;
+      const attemptCnt = sqlite
+        .prepare("SELECT COUNT(*) AS c FROM verification_attempts WHERE submission_id = ? AND kind = 'challenger'")
+        .get(sid).c;
+      assert.equal(activeCnt, 1, `iter ${i}: expected 1 active lease (Carol), got ${activeCnt}`);
+      assert.equal(attemptCnt, 1, `iter ${i}: expected 1 attempt (Bob), got ${attemptCnt}`);
+    }
+
+    // 2. Transient DB failure mid-batch rolls back cleanly: lease stays 'active' and retry succeeds.
+    const rollbackSid = "sub:race:rollback:1";
+    const subRb = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: rollbackSid,
+        claimed_primary_score: 0.85,
+        source: "def solve_rollback_1():\n    return {'draws': [201]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(subRb.status, 201);
+    const rbClaim = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { submission_id: rollbackSid, tier: "community", backend: "donate" },
+      bearer(bobTok)
+    );
+    assert.equal(rbClaim.status, 200);
+
+    sqlite.exec(`
+      CREATE TEMP TRIGGER fail_attempt_once BEFORE INSERT ON verification_attempts
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated_transient_d1_error');
+      END;
+    `);
+    const rbPayload = {
+      lease_token: rbClaim.json.lease.lease_token,
+      passed: true,
+      primary_score: 0.85,
+      s_standard: 0.85,
+      paired_log_ratio_median: 0.2,
+      paired_log_ratio_ci_lo: 0.1,
+      paired_log_ratio_ci_hi: 0.3,
+    };
+    const failedRes = await reqJson(env, "POST", `/api/verify/${rollbackSid}/result`, rbPayload, bearer(bobTok));
+    assert.equal(failedRes.status, 500);
+    sqlite.exec("DROP TRIGGER fail_attempt_once;");
+
+    const leaseAfterFailure = sqlite
+      .prepare("SELECT status FROM verify_leases WHERE submission_id = ?")
+      .get(rollbackSid);
+    assert.equal(leaseAfterFailure.status, "active", "failed attempt insert must not burn the lease");
+
+    const retryRes = await reqJson(env, "POST", `/api/verify/${rollbackSid}/result`, rbPayload, bearer(bobTok));
+    assert.equal(retryRes.status, 200, JSON.stringify(retryRes.json));
+
+    // 3. Legacy claim + concurrent community claims never leave an orphaned leased queue row or exceed cap.
+    const legSid = "sub:race:legacy-vs-community:1";
+    const subLeg = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: legSid,
+        claimed_primary_score: 0.85,
+        source: "def solve_leg_comm_1():\n    return {'draws': [202]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(subLeg.status, 201);
+
+    const mixedClaims = await Promise.all([
+      reqJson(env, "POST", "/api/verify/claim", { submission_id: legSid }, bearer(bobTok)),
+      reqJson(env, "POST", "/api/verify/claim", { submission_id: legSid, tier: "community", backend: "donate" }, bearer(carolTok)),
+      reqJson(env, "POST", "/api/verify/claim", { submission_id: legSid, tier: "community", backend: "donate" }, bearer(daveTok)),
+    ]);
+    const mixedOk = mixedClaims.filter((r) => r.status === 200);
+    assert.ok(mixedOk.length <= 2, `expected at most 2 active leases, got ${mixedOk.length}`);
+    const activeMixed = sqlite
+      .prepare("SELECT COUNT(*) AS c FROM verify_leases WHERE submission_id = ? AND status = 'active'")
+      .get(legSid).c;
+    assert.equal(activeMixed, mixedOk.length);
   });
 });
 
