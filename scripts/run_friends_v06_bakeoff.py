@@ -338,8 +338,18 @@ def _format_provenance_header(doc: dict[str, Any], *, cascade_label: str) -> str
         f"- **worker_sha256:** `{doc.get('worker_sha256')}`",
         f"- **quarantined_shards:** `{doc.get('quarantined_shards')}` (`{doc.get('quarantine_policy')}`)",
         f"- **access_contract:** `{', '.join(contracts) if contracts else '—'}`",
-        "",
     ]
+    ta = doc.get("thermal_audit")
+    if isinstance(ta, dict):
+        status_str = "PASS" if ta.get("passed") else "FAIL"
+        lines.append(
+            f"- **thermal_audit:** `{status_str}` "
+            f"(freq_spread=`{ta.get('max_freq_spread_pct')}%`, "
+            f"temp_spread=`{ta.get('max_temp_spread_c')}C`, "
+            f"throttle_events=`{ta.get('throttle_events')}`, "
+            f"reason=`{ta.get('reason')}`)"
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -359,12 +369,19 @@ def main() -> None:
     p.add_argument("--include-quarantined", action="store_true", help="Include drift-quarantined shards in aggregates (default False)")
     p.add_argument("--prewarm-seconds", type=float, default=0.0, help="Steady-state FP64 pre-warm duration in seconds before timing (default 0.0; sweep CLI uses 60)")
     p.add_argument("--balanced-peer-order", action=argparse.BooleanOptionalAction, default=True, help="Use Williams balanced cyclic contender ordering across seeds (default True)")
+    p.add_argument("--jax-cache-dir", type=Path, default=None, help="Opt-in JAX_COMPILATION_CACHE_DIR for JAX peers (unset by default)")
+    p.add_argument("--allow-thermal-audit-fail", action="store_true", help="Allow exiting 0 even when thermal_audit fails (default False)")
     p.add_argument("--allow-dirty", action="store_true", help="Allow running with a dirty numenomics git working tree")
     p.add_argument("--timeout", type=float, default=240.0, help="Per-cell peer timeout seconds")
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/apin-friends-v06-bakeoff"))
     p.add_argument("--out-json", type=Path, default=ROOT / "flywheel" / "baselines" / "sota_bakeoff_friends_v06.json")
     p.add_argument("--out-md", type=Path, default=ROOT / "flywheel" / "baselines" / "sota_bakeoff_friends_v06_table.md")
     args = p.parse_args()
+
+    if args.jax_cache_dir is not None:
+        jax_dir = args.jax_cache_dir.expanduser().resolve()
+        jax_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["JAX_COMPILATION_CACHE_DIR"] = str(jax_dir)
 
     worker_path = str(Path(args.worker).expanduser().resolve())
     git_sha = co._resolve_numenomics_git_sha(Path(worker_path))
@@ -488,6 +505,12 @@ def main() -> None:
     print("\n" + table_md, flush=True)
     if silent:
         print("\nSILENT FAILURE CANDIDATES:", json.dumps(silent, indent=2), flush=True)
+    if isinstance(doc.get("thermal_audit"), dict) and not doc["thermal_audit"].get("passed", True):
+        if not args.allow_thermal_audit_fail:
+            raise SystemExit(
+                f"Thermal audit FAILED: {doc['thermal_audit'].get('reason')} "
+                f"(see {thermal_audit_out}; pass --allow-thermal-audit-fail to override)"
+            )
 
 
 if __name__ == "__main__":

@@ -1377,17 +1377,23 @@ def build_release_provenance_receipt(
             f"batch numenomics_git_sha {batch_report.numenomics_git_sha!r}"
         )
     total_private_eval_count = ledger_record.prior_private_eval_count + 1
+    split_private_eval_count: int | None = None
     ledger_head_sha256 = ledger_record.entry_sha256
     if pack_dir is not None:
         entries = read_eval_ledger(pack_dir)
         target_split = str(ledger_record.split or "")
-        matching = [
+        all_batches = [
             e
             for e in entries
             if str(e.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN) == LEDGER_KIND_BATCH_PRE_RUN
-            and (not target_split or str(e.get("split") or "") == target_split)
         ]
-        total_private_eval_count = len(matching)
+        split_batches = [
+            e
+            for e in all_batches
+            if not target_split or str(e.get("split") or "") == target_split
+        ]
+        total_private_eval_count = len(all_batches)
+        split_private_eval_count = len(split_batches)
         if entries:
             ledger_head_sha256 = str(entries[-1]["entry_sha256"])
     receipt: dict[str, Any] = {
@@ -1397,6 +1403,7 @@ def build_release_provenance_receipt(
         "worker_sha256": batch_report.worker_sha256,
         "prior_private_eval_count": ledger_record.prior_private_eval_count,
         "total_private_eval_count": total_private_eval_count,
+        **({"split_private_eval_count": split_private_eval_count} if split_private_eval_count is not None else {}),
         "ledger_entry_sha256": ledger_record.entry_sha256,
         "ledger_head_sha256": ledger_head_sha256,
         "ledger_recorded_at": ledger_record.recorded_at,

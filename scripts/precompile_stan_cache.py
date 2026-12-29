@@ -42,6 +42,9 @@ if str(ROOT) not in sys.path:
 from apin_eval import eval_orchestrator as co
 from apin_eval.stan_toolchain import STANC_ARGS, build_id, tuned_tree
 
+# >= 16 bytes required by frontier_stan / friends_stan / bnn_suite salted bundle materializers.
+_PRECOMPILE_SALT = "precompile-v081-stan-cache-salt"
+
 
 @dataclass(frozen=True)
 class StanProgramSpec:
@@ -138,13 +141,13 @@ def _materialize_case_stan(case_id: str, out_dir: Path) -> Path:
     if case_id in ALL_PDB_CASE_IDS:
         rec = get_posteriordb_target(case_id).materialize(case_dir)
     elif is_friends_v06_case(case_id):
-        rec = materialize_salted_friends_v06_bundle(case_id, "precompile", 0, case_dir)
+        rec = materialize_salted_friends_v06_bundle(case_id, _PRECOMPILE_SALT, 0, case_dir)
     elif is_bnn_suite_case(case_id):
-        rec = materialize_salted_bnn_bundle(case_id, "precompile", 0, case_dir)
+        rec = materialize_salted_bnn_bundle(case_id, _PRECOMPILE_SALT, 0, case_dir)
     elif is_friends_case(case_id):
-        rec = materialize_salted_friends_bundle(case_id, "precompile", 0, case_dir)
+        rec = materialize_salted_friends_bundle(case_id, _PRECOMPILE_SALT, 0, case_dir)
     else:
-        rec = materialize_salted_frontier_bundle(case_id, "precompile", 0, case_dir)
+        rec = materialize_salted_frontier_bundle(case_id, _PRECOMPILE_SALT, 0, case_dir)
     return rec.out_dir / "model.stan"
 
 
@@ -274,33 +277,39 @@ def precompile_cmdstan_targets(
 
     def _build_one(item: tuple[StanProgramSpec, Path, Path]) -> dict[str, Any]:
         spec, prog_path, meta_path = item
-        hit, art, comp_s = read_cache_hit(meta_path)
-        if hit and art is not None:
-            return {"kind": kind, "label": spec.label, "status": "cached", "path": str(art), "compile_s": comp_s}
-        prog_path.write_bytes(spec.src_bytes)
-        exe = prog_path.with_suffix("")
-        cmd = ["make", "-C", str(tuned), str(exe)]
-        if stan_threads:
-            cmd.append("STAN_THREADS=true")
-        t0 = time.perf_counter()
-        res = run_process_group(cmd, timeout=float(timeout))
-        compile_s = time.perf_counter() - t0
-        if res.returncode != 0 or not exe.is_file():
+        kind_lock_path = cache_dir / f"{kind}_make.lock"
+        model_lock_path = prog_path.with_suffix(".lock")
+        kind_lock_mode = fcntl.LOCK_EX if eff_jobs == 1 else fcntl.LOCK_SH
+        with kind_lock_path.open("w", encoding="utf-8") as klk, model_lock_path.open("w", encoding="utf-8") as mlk:
+            fcntl.flock(klk.fileno(), kind_lock_mode)
+            fcntl.flock(mlk.fileno(), fcntl.LOCK_EX)
+            hit, art, comp_s = read_cache_hit(meta_path)
+            if hit and art is not None:
+                return {"kind": kind, "label": spec.label, "status": "cached", "path": str(art), "compile_s": comp_s}
+            prog_path.write_bytes(spec.src_bytes)
+            exe = prog_path.with_suffix("")
+            cmd = ["make", "-C", str(tuned), str(exe)]
+            if stan_threads:
+                cmd.append("STAN_THREADS=true")
+            t0 = time.perf_counter()
+            res = run_process_group(cmd, timeout=float(timeout))
+            compile_s = time.perf_counter() - t0
+            if res.returncode != 0 or not exe.is_file():
+                return {
+                    "kind": kind,
+                    "label": spec.label,
+                    "status": "error",
+                    "error": f"CmdStan build failed: {res.stderr[-600:]}",
+                    "compile_s": round(compile_s, 3),
+                }
+            _write_cache_meta_atomic(meta_path, exe, compile_s)
             return {
                 "kind": kind,
                 "label": spec.label,
-                "status": "error",
-                "error": f"CmdStan build failed: {res.stderr[-600:]}",
+                "status": "built",
+                "path": str(exe),
                 "compile_s": round(compile_s, 3),
             }
-        _write_cache_meta_atomic(meta_path, exe, compile_s)
-        return {
-            "kind": kind,
-            "label": spec.label,
-            "status": "built",
-            "path": str(exe),
-            "compile_s": round(compile_s, 3),
-        }
 
     if eff_jobs == 1 or len(misses) == 1:
         for item in misses:
@@ -360,48 +369,61 @@ def precompile_bridgestan_targets(
     previous_bs = os.environ.get("BRIDGESTAN")
     os.environ["BRIDGESTAN"] = str(tuned)
     try:
-        def _build_one(item: tuple[StanProgramSpec, Path, Path], *, make_jobs: int = 1) -> dict[str, Any]:
+        def _build_one(
+            item: tuple[StanProgramSpec, Path, Path],
+            *,
+            make_jobs: int = 1,
+            lock_already_held: bool = False,
+        ) -> dict[str, Any]:
             spec, prog_path, meta_path = item
-            hit, art, comp_s = read_cache_hit(meta_path)
-            if hit and art is not None:
-                return {"kind": kind, "label": spec.label, "status": "cached", "path": str(art), "compile_s": comp_s}
-            prog_path.write_bytes(spec.src_bytes)
-            make_args = ["STAN_THREADS=true"]
-            if make_jobs > 1:
-                make_args.append(f"-j{make_jobs}")
-            t0 = time.perf_counter()
-            try:
-                so = Path(
-                    bridgestan.compile_model(
-                        str(prog_path.resolve()),
-                        make_args=make_args,
-                        stanc_args=list(STANC_ARGS),
-                    )
-                ).resolve()
-                compile_s = time.perf_counter() - t0
-            except Exception as exc:
-                compile_s = time.perf_counter() - t0
+            from contextlib import ExitStack
+
+            with ExitStack() as stack:
+                if not lock_already_held:
+                    klk = stack.enter_context((cache_dir / f"{kind}_make.lock").open("w", encoding="utf-8"))
+                    fcntl.flock(klk.fileno(), fcntl.LOCK_EX if eff_jobs == 1 else fcntl.LOCK_SH)
+                mlk = stack.enter_context(prog_path.with_suffix(".lock").open("w", encoding="utf-8"))
+                fcntl.flock(mlk.fileno(), fcntl.LOCK_EX)
+                hit, art, comp_s = read_cache_hit(meta_path)
+                if hit and art is not None:
+                    return {"kind": kind, "label": spec.label, "status": "cached", "path": str(art), "compile_s": comp_s}
+                prog_path.write_bytes(spec.src_bytes)
+                make_args = ["STAN_THREADS=true"]
+                if make_jobs > 1:
+                    make_args.append(f"-j{make_jobs}")
+                t0 = time.perf_counter()
+                try:
+                    so = Path(
+                        bridgestan.compile_model(
+                            str(prog_path.resolve()),
+                            make_args=make_args,
+                            stanc_args=list(STANC_ARGS),
+                        )
+                    ).resolve()
+                    compile_s = time.perf_counter() - t0
+                except Exception as exc:
+                    compile_s = time.perf_counter() - t0
+                    return {
+                        "kind": kind,
+                        "label": spec.label,
+                        "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}"[:600],
+                        "compile_s": round(compile_s, 3),
+                    }
+                _write_cache_meta_atomic(meta_path, so, compile_s)
                 return {
                     "kind": kind,
                     "label": spec.label,
-                    "status": "error",
-                    "error": f"{type(exc).__name__}: {exc}"[:600],
+                    "status": "built",
+                    "path": str(so),
                     "compile_s": round(compile_s, 3),
                 }
-            _write_cache_meta_atomic(meta_path, so, compile_s)
-            return {
-                "kind": kind,
-                "label": spec.label,
-                "status": "built",
-                "path": str(so),
-                "compile_s": round(compile_s, 3),
-            }
 
         # Build the first missing model serially under lock (using `-j<eff_jobs>` for shared
         # toolchain objects like `bridgestan.o`, TBB, and Sundials) before fanning out.
         with (cache_dir / f"{kind}_make.lock").open("w", encoding="utf-8") as lk:
             fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-            results.append(_build_one(misses[0], make_jobs=eff_jobs))
+            results.append(_build_one(misses[0], make_jobs=eff_jobs, lock_already_held=True))
 
         remaining = misses[1:]
         if remaining:
@@ -448,8 +470,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "-j",
         "--jobs",
         type=int,
-        default=max(1, min(os.cpu_count() or 1, 8)),
-        help="Parallel build concurrency (default: min(nproc, 8)).",
+        default=1,
+        help="Parallel build concurrency (default: 1 for uncontended cold compile_s timings).",
     )
     ap.add_argument(
         "--cache-dir",

@@ -166,7 +166,7 @@ def test_eight_blocks_export_seed_alignment_and_measured_medians(bakeoff):
 def test_assert_no_runtime_failures(bakeoff, bad):
     plan, res = bakeoff
     rows = list(res["rows"])
-    idx = next(i for i, r in enumerate(rows) if r["status"] == "ok")
+    idx = next(i for i, r in enumerate(rows) if r["method"] == "numenomics" and r["status"] == "ok")
     if bad == "missing":
         rows.pop(idx)
     else:

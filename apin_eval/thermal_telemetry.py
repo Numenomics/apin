@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import multiprocessing
 import os
+import signal
 import threading
 import time
 from collections import defaultdict
@@ -430,17 +431,47 @@ def run_steady_state_prewarm(
 
     t0 = time.monotonic()
     ctx = multiprocessing.get_context("spawn")
-    procs = [ctx.Process(target=_fp64_burn_worker, args=(c, secs)) for c in cpus]
-    for p in procs:
-        p.start()
-    try:
-        for p in procs:
-            p.join()
-    finally:
-        for p in procs:
+    procs = [(c, ctx.Process(target=_fp64_burn_worker, args=(c, secs))) for c in cpus]
+
+    def _terminate_children() -> None:
+        for _, p in procs:
             if p.is_alive():
                 p.terminate()
-                p.join(timeout=2.0)
+        for _, p in procs:
+            p.join(timeout=2.0)
+            if p.is_alive() and hasattr(p, "kill"):
+                p.kill()
+                p.join(timeout=1.0)
+
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(signum: int, frame: Any) -> None:
+            _terminate_children()
+            raise SystemExit(128 + signum)
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        installed_sigterm = True
+
+    try:
+        for _, p in procs:
+            p.start()
+        for _, p in procs:
+            p.join()
+    except BaseException:
+        _terminate_children()
+        raise
+    finally:
+        _terminate_children()
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+    failed = [(c, p.exitcode) for c, p in procs if p.exitcode != 0]
+    if failed:
+        detail = ", ".join(f"cpu{c}:exit={code}" for c, code in failed)
+        raise RuntimeError(f"steady-state prewarm burn worker(s) failed: {detail}")
+
     elapsed_s = time.monotonic() - t0
     end_snap = read_thermal_snapshot(sensors)
 
@@ -527,19 +558,27 @@ def compute_thermal_audit(
 ) -> dict[str, Any]:
     """Fail-closed thermal & frequency equity audit across contenders in a collected run.
 
-    Groups timed cells by `method`, computes per-method medians of `freq_mhz_mean` and
-    `pkg_temp_c_start`, checks `max_freq_spread_pct` and `max_temp_spread_c` against limits,
-    and computes Kruskal-Wallis `freq_p_value` across contenders.
+    Groups timed ``ok`` cells by ``method``, computes per-method medians of ``freq_mhz_mean``
+    and ``pkg_temp_c_start``, checks ``max_freq_spread_pct`` and ``max_temp_spread_c`` against
+    limits, and computes Kruskal-Wallis ``freq_p_value`` across contenders.
 
-    Passes trivially with `skipped_no_sensors=True` when no host thermal/frequency telemetry
-    was collected; fails closed whenever sensors are present and spread exceeds thresholds.
+    Sets ``skipped_no_sensors=True`` ONLY when zero timed ``ok`` rows report any sensor
+    telemetry. Whenever ANY telemetry is present on the host, fails closed (``passed=False``)
+    if:
+      - any method has missing/partial coverage (<100% of its ``ok`` cells have valid finite
+        frequency or temperature when that sensor class is present on the host),
+      - any method has non-finite (NaN/inf) or non-positive frequency / non-finite temperature,
+      - one method reports only frequency while another reports only temperature,
+      - any hardware ``throttle_events > 0`` occurred, OR
+      - ``max_freq_spread_pct`` or ``max_temp_spread_c`` exceeds its threshold.
     """
     freq_limit = float(max_freq_spread_pct)
     temp_limit = float(max_temp_spread_c)
 
     by_method: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for r in rows:
-        if str(r.get("status") or "") in _NON_APPLICABLE_STATUSES:
+        status = str(r.get("status", "ok") or "ok")
+        if status != "ok":
             continue
         method = str(r.get("method") or "unknown")
         by_method[method].append(r)
@@ -549,7 +588,11 @@ def compute_thermal_audit(
     freq_medians: dict[str, float] = {}
     temp_medians: dict[str, float] = {}
     total_throttle_events = 0
-    any_sensor_sample = False
+    any_sensor_telemetry = False
+    any_freq_seen = False
+    any_temp_seen = False
+    invalid_telemetry_methods: list[str] = []
+    method_valid_counts: dict[str, tuple[int, int, int]] = {}  # method -> (n_ok, n_valid_freq, n_valid_temp)
 
     for method in sorted(by_method):
         m_rows = by_method[method]
@@ -559,32 +602,74 @@ def compute_thermal_audit(
         temps_max: list[float] = []
         ppts: list[float] = []
         m_throttles = 0
+        has_invalid_value = False
 
         for r in m_rows:
             t = r.get("thermal") if isinstance(r.get("thermal"), Mapping) else r
-            fm = _finite_float(t.get("freq_mhz_mean"))
-            if fm is not None and fm > 0.0:
-                freqs.append(fm)
-                any_sensor_sample = True
-            ts = _finite_float(t.get("pkg_temp_c_start"))
-            if ts is not None:
-                temps_start.append(ts)
-                any_sensor_sample = True
-            tm = _finite_float(t.get("pkg_temp_c_mean"))
-            if tm is not None:
-                temps_mean.append(tm)
-            tmax = _finite_float(t.get("pkg_temp_c_max"))
-            if tmax is not None:
-                temps_max.append(tmax)
-            pw = _finite_float(t.get("ppt_w_mean"))
-            if pw is not None:
-                ppts.append(pw)
+
+            raw_fm = t.get("freq_mhz_mean")
+            if raw_fm is not None:
+                any_sensor_telemetry = True
+                any_freq_seen = True
+                fm = _finite_float(raw_fm)
+                if fm is not None and fm > 0.0:
+                    freqs.append(fm)
+                else:
+                    has_invalid_value = True
+
+            raw_ts = t.get("pkg_temp_c_start")
+            if raw_ts is not None:
+                any_sensor_telemetry = True
+                any_temp_seen = True
+                ts = _finite_float(raw_ts)
+                if ts is not None:
+                    temps_start.append(ts)
+                else:
+                    has_invalid_value = True
+
+            raw_tm = t.get("pkg_temp_c_mean")
+            if raw_tm is not None:
+                any_sensor_telemetry = True
+                tm = _finite_float(raw_tm)
+                if tm is not None:
+                    temps_mean.append(tm)
+                else:
+                    has_invalid_value = True
+
+            raw_tmax = t.get("pkg_temp_c_max")
+            if raw_tmax is not None:
+                any_sensor_telemetry = True
+                tmax = _finite_float(raw_tmax)
+                if tmax is not None:
+                    temps_max.append(tmax)
+                else:
+                    has_invalid_value = True
+
+            raw_pw = t.get("ppt_w_mean")
+            if raw_pw is not None:
+                any_sensor_telemetry = True
+                pw = _finite_float(raw_pw)
+                if pw is not None:
+                    ppts.append(pw)
+                else:
+                    has_invalid_value = True
+
+            if t.get("acpitz_c_start") is not None:
+                any_sensor_telemetry = True
+            raw_n_samples = t.get("n_samples")
+            if isinstance(raw_n_samples, (int, float)) and not isinstance(raw_n_samples, bool) and raw_n_samples > 0:
+                any_sensor_telemetry = True
+
             td = t.get("thermal_throttle_delta")
-            if isinstance(td, (int, float)) and not isinstance(td, bool) and math.isfinite(float(td)):
-                delta = int(td)
-                if delta > 0:
-                    m_throttles += delta
-                    any_sensor_sample = True
+            if td is not None:
+                any_sensor_telemetry = True
+                if isinstance(td, (int, float)) and not isinstance(td, bool) and math.isfinite(float(td)) and int(td) >= 0:
+                    m_throttles += int(td)
+                else:
+                    has_invalid_value = True
+
+        if has_invalid_value:
+            invalid_telemetry_methods.append(method)
 
         med_freq = float(np.median(freqs)) if freqs else None
         med_temp_start = float(np.median(temps_start)) if temps_start else None
@@ -592,6 +677,7 @@ def compute_thermal_audit(
         max_temp = float(max(temps_max)) if temps_max else None
         med_ppt = float(np.median(ppts)) if ppts else None
         total_throttle_events += m_throttles
+        method_valid_counts[method] = (len(m_rows), len(freqs), len(temps_start))
 
         if med_freq is not None:
             freq_medians[method] = med_freq
@@ -611,7 +697,7 @@ def compute_thermal_audit(
             "throttle_events": int(m_throttles),
         }
 
-    if not any_sensor_sample:
+    if not any_sensor_telemetry:
         return {
             "passed": True,
             "skipped_no_sensors": True,
@@ -652,6 +738,19 @@ def compute_thermal_audit(
     freq_p_value = _kruskal_p_value(freq_groups)
 
     failures: list[str] = []
+    if invalid_telemetry_methods:
+        failures.append(
+            f"non-finite or invalid thermal/frequency readings on method(s): {', '.join(invalid_telemetry_methods)}"
+        )
+    if not any_freq_seen and not any_temp_seen:
+        failures.append("host sensors present without valid frequency or temperature telemetry")
+    for method, (n_ok, n_f, n_t) in method_valid_counts.items():
+        if any_freq_seen and n_f < n_ok:
+            failures.append(f"incomplete frequency telemetry on {method!r}: {n_f}/{n_ok} ok cells")
+        if any_temp_seen and n_t < n_ok:
+            failures.append(f"incomplete temperature telemetry on {method!r}: {n_t}/{n_ok} ok cells")
+    if total_throttle_events > 0:
+        failures.append(f"detected {total_throttle_events} hardware thermal throttle event(s)")
     if freq_spread_pct is not None and (not math.isfinite(freq_spread_pct) or freq_spread_pct > freq_limit):
         failures.append(
             f"freq spread {freq_spread_pct:.3f}% exceeds limit {freq_limit:.3f}%"

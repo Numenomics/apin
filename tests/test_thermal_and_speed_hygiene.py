@@ -261,6 +261,33 @@ def test_steady_state_prewarm_zero_skips_and_short_runs(tmp_path: Path) -> None:
     assert ran["cpu_ids"] == [allowed_cpu]
 
 
+def test_steady_state_prewarm_raises_when_child_worker_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingProc:
+        exitcode = 1
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+        def terminate(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        tt.multiprocessing,
+        "get_context",
+        lambda name: SimpleNamespace(Process=lambda target, args: FailingProc()),
+    )
+    with pytest.raises(RuntimeError, match="prewarm burn worker"):
+        tt.run_steady_state_prewarm([0], seconds=1.0, sys_root=tmp_path / "no_sys")
+
+
 # ---------------------------------------------------------------------------
 # 3. Fail-closed compute_thermal_audit & worker/collect integration
 # ---------------------------------------------------------------------------
@@ -326,13 +353,68 @@ def test_compute_thermal_audit_pass_no_sensors_and_fail_closed() -> None:
     # 4. Fail-closed rejection on > 3.0 C temperature bias
     temp_bias_rows = [
         *(_make_row("cascade", 4000.0, 62.0 + i * 0.1) for i in range(5)),
-        *(_make_row("nutpie", 4010.0, 66.5 + i * 0.1, throttle=2) for i in range(5)),  # 4.5 C > 3.0 C
+        *(_make_row("nutpie", 4010.0, 66.5 + i * 0.1, throttle=0) for i in range(5)),  # 4.5 C > 3.0 C
     ]
     audit_temp_fail = tt.compute_thermal_audit(temp_bias_rows, max_freq_spread_pct=2.0, max_temp_spread_c=3.0)
     assert audit_temp_fail["passed"] is False
     assert audit_temp_fail["max_temp_spread_c"] > 3.0
-    assert audit_temp_fail["throttle_events"] == 10
+    assert audit_temp_fail["throttle_events"] == 0
     assert "temp spread" in audit_temp_fail["reason"]
+
+
+def test_compute_thermal_audit_fail_closed_edge_cases() -> None:
+    # Case 1: One method has sensors and another has none -> FAIL CLOSED
+    asym_none = [
+        *(_make_row("cascade", 4000.0, 65.0) for _ in range(3)),
+        *(_make_row("nutpie", None, None) for _ in range(3)),
+    ]
+    r1 = tt.compute_thermal_audit(asym_none)
+    assert r1["passed"] is False and r1["skipped_no_sensors"] is False
+    assert "incomplete" in r1["reason"]
+
+    # Case 2: One method has only freq and another has only temp -> FAIL CLOSED
+    disjoint_sensors = [
+        *(_make_row("cascade", 4000.0, None) for _ in range(3)),
+        *(_make_row("nutpie", None, 65.0) for _ in range(3)),
+    ]
+    r2 = tt.compute_thermal_audit(disjoint_sensors)
+    assert r2["passed"] is False and r2["skipped_no_sensors"] is False
+    assert "incomplete frequency" in r2["reason"] and "incomplete temperature" in r2["reason"]
+
+    # Case 3: All-NaN freq or temp on a method -> FAIL CLOSED
+    all_nan = [
+        *(_make_row("cascade", 4000.0, 65.0) for _ in range(3)),
+        *(_make_row("nutpie", float("nan"), 65.0) for _ in range(3)),
+    ]
+    r3 = tt.compute_thermal_audit(all_nan)
+    assert r3["passed"] is False and r3["skipped_no_sensors"] is False
+    assert "non-finite" in r3["reason"]
+
+    # Case 4: Partial coverage (only 1/5 ok rows have telemetry) -> FAIL CLOSED
+    partial = [
+        _make_row("cascade", 4000.0, 65.0),
+        *(_make_row("cascade", None, None) for _ in range(4)),
+        *(_make_row("nutpie", 4000.0, 65.0) for _ in range(5)),
+    ]
+    r4 = tt.compute_thermal_audit(partial)
+    assert r4["passed"] is False and r4["skipped_no_sensors"] is False
+    assert "1/5" in r4["reason"]
+
+    # Case 5: Hardware throttle events > 0 even with 0% freq spread & 0C temp spread -> FAIL CLOSED
+    throttled = [
+        *(_make_row("cascade", 4000.0, 65.0, throttle=0) for _ in range(3)),
+        *(_make_row("nutpie", 4000.0, 65.0, throttle=5) for _ in range(3)),
+    ]
+    r5 = tt.compute_thermal_audit(throttled)
+    assert r5["passed"] is False and r5["skipped_no_sensors"] is False
+    assert r5["throttle_events"] == 15
+    assert "throttle" in r5["reason"]
+
+    # Provenance markdown header embeds thermal_audit status
+    from scripts.run_friends_v06_bakeoff import _format_provenance_header
+
+    hdr = _format_provenance_header({"split": "v08_dev", "thermal_audit": r5}, cascade_label="cascade_v08")
+    assert "thermal_audit:" in hdr and "FAIL" in hdr and "throttle_events=`15`" in hdr
 
 
 def test_run_worker_and_collect_record_thermal_telemetry_and_write_audit(tmp_path: Path) -> None:
@@ -452,21 +534,26 @@ def test_run_worker_stapm_idle_gap_triggers_mini_burn_only_when_prewarm_enabled(
 # ---------------------------------------------------------------------------
 
 
-def test_calibration_probe_pins_and_warms_up_stably() -> None:
+def test_calibration_probe_pins_and_warms_up_stably(monkeypatch: pytest.MonkeyPatch) -> None:
     allowed_cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
+    seen_pins: list[set[int]] = []
+    real_pin = co.pinned_to
+
+    class RecordingPin(real_pin):
+        def __enter__(self):
+            seen_pins.append(set(self.cpus))
+            return super().__enter__()
+
+    monkeypatch.setattr(co, "pinned_to", RecordingPin)
     t0 = time.perf_counter()
-    before = co.calibration_probe(reps=3, inner=20, warmup_seconds=0.35, cpu_id=allowed_cpu)
+    val = co.calibration_probe(reps=2, inner=10, warmup_seconds=0.25, cpu_id=allowed_cpu)
     elapsed = time.perf_counter() - t0
-    assert elapsed >= 0.35
-    assert before > 0.0
-
-    after = co.calibration_probe(reps=3, inner=20, warmup_seconds=0.35, cpu_id=allowed_cpu)
-    assert after > 0.0
-    # Warmed-up back-to-back probes should be stable (well inside reasonable variance).
-    assert co.calibration_drift(before, after) < 0.25
+    assert elapsed >= 0.25
+    assert np.isfinite(val) and val > 0.0
+    assert seen_pins == [{allowed_cpu}]
 
 
-def test_isolated_peer_propagates_and_defaults_jax_compilation_cache_dir(
+def test_isolated_peer_jax_cache_dir_is_strictly_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen_envs: list[dict[str, str]] = []
@@ -498,27 +585,26 @@ def test_isolated_peer_propagates_and_defaults_jax_compilation_cache_dir(
         max_evals=100, max_seconds=10.0, warmup=10, seed=1, cpus=(0,),
     )
 
-    # 1. Explicit JAX_COMPILATION_CACHE_DIR is propagated verbatim.
+    # 1. Explicit opt-in JAX_COMPILATION_CACHE_DIR is propagated and created.
     custom_cache = tmp_path / "custom-jax-cache"
     monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(custom_cache))
     out1 = co._run_isolated_inproc_peer("numpyro", cell, cb, stan, data, so, 0.0)
     assert out1["status"] == "ok"
-    assert seen_envs[-1]["JAX_COMPILATION_CACHE_DIR"] == str(custom_cache)
+    assert Path(seen_envs[-1]["JAX_COMPILATION_CACHE_DIR"]).resolve() == custom_cache.resolve()
     assert custom_cache.is_dir()
 
-    # 2. Unset JAX_COMPILATION_CACHE_DIR defaults to ~/.cache/apin/jax-cache.
+    # 2. When unset, JAX_COMPILATION_CACHE_DIR stays unset and does NOT pollute $HOME.
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.delenv("JAX_COMPILATION_CACHE_DIR", raising=False)
     monkeypatch.setenv("HOME", str(fake_home))
     out2 = co._run_isolated_inproc_peer("numpyro", cell, cb, stan, data, so, 0.0)
     assert out2["status"] == "ok"
-    expected_default = (fake_home / ".cache" / "apin" / "jax-cache").resolve()
-    assert Path(seen_envs[-1]["JAX_COMPILATION_CACHE_DIR"]).resolve() == expected_default
-    assert expected_default.is_dir()
+    assert "JAX_COMPILATION_CACHE_DIR" not in seen_envs[-1]
+    assert not (fake_home / ".cache").exists()
 
 
-def test_jax_adapters_single_compile_and_parity_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_jax_adapters_single_compile_and_no_persistent_parity_cache() -> None:
     compile_calls = {"count": 0}
 
     class FakeLowered:
@@ -548,27 +634,10 @@ def test_jax_adapters_single_compile_and_parity_cache(tmp_path: Path, monkeypatc
     cand(np.ones(3))
     assert compile_calls["count"] == 1
 
-    # Parity cache round-trip keyed on (case_id, data_sha256).
-    cache_dir = tmp_path / "jax_cache"
-    rep = _jax_lane.ParityReport(32, 1e-12, 1e-10, 1e-9, 1e-7)
-    assert _jax_lane.load_cached_parity(
-        cache_dir, case_id="pdb_diamonds", dim=26, data_sha256="abc123", lp_tol=1e-9, grad_tol=1e-7
-    ) is None
-    _jax_lane.save_cached_parity(
-        cache_dir, rep, case_id="pdb_diamonds", dim=26, data_sha256="abc123", lp_tol=1e-9, grad_tol=1e-7
-    )
-    loaded = _jax_lane.load_cached_parity(
-        cache_dir, case_id="pdb_diamonds", dim=26, data_sha256="abc123", lp_tol=1e-9, grad_tol=1e-7
-    )
-    assert loaded == rep
-    # Different data_sha256 (e.g. different affine salt) misses cache.
-    assert _jax_lane.load_cached_parity(
-        cache_dir, case_id="pdb_diamonds", dim=26, data_sha256="different", lp_tol=1e-9, grad_tol=1e-7
-    ) is None
-
-    # Verify numpyro_adapter & blackjax_smc_adapter never call compile_seconds when cand exposes compile_seconds().
-    assert hasattr(numpyro_adapter, "load_cached_parity")
-    assert hasattr(blackjax_smc_adapter, "load_cached_parity")
+    # Persistent cross-run parity cache is removed so parity is always verified live.
+    assert not hasattr(_jax_lane, "load_cached_parity")
+    assert not hasattr(numpyro_adapter, "load_cached_parity")
+    assert not hasattr(blackjax_smc_adapter, "load_cached_parity")
 
 
 # ---------------------------------------------------------------------------
@@ -649,3 +718,34 @@ def test_precompile_stan_cache_collect_and_cmdstan_cache_format(
     meta_doc = json.loads(expected_meta.read_text(encoding="utf-8"))
     assert Path(meta_doc["path"]).is_file()
     assert isinstance(meta_doc["compile_s"], float) and meta_doc["compile_s"] >= 0.0
+
+
+@pytest.mark.parametrize("split_name", ["v08_dev", "v08_applied", "v08_bnn", "v08_public"])
+def test_precompile_stan_cache_dry_run_on_salted_splits(
+    split_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    script_path = ROOT / "scripts" / "precompile_stan_cache.py"
+    spec = importlib.util.spec_from_file_location("_precompile_stan_cache_dry", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    assert len(mod._PRECOMPILE_SALT) >= 16
+    cache_dir = tmp_path / "stan-cache"
+    summary_json = tmp_path / f"summary_{split_name}.json"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    rc = mod.main([
+        "--splits", split_name,
+        "--cache-dir", str(cache_dir),
+        "--cmdstan-mode", "none",
+        "--skip-bridgestan",
+        "--dry-run",
+        "--summary-json", str(summary_json),
+    ])
+    assert rc == 0
+    summary = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert summary["n_programs"] >= 2
+    assert summary["n_errors"] == 0

@@ -22,9 +22,7 @@ from ._jax_lane import (
     import_optional,
     is_available,
     jax_lp_grad,
-    load_cached_parity,
     require_parity,
-    save_cached_parity,
 )
 from .numpyro_adapter import JaxPeerRun
 
@@ -57,8 +55,6 @@ def run_blackjax_nuts(
     num_chains: int = 1,
     seed: int = 1,
     cpu_cores_pinned: int = 1,
-    data_sha256: str | None = None,
-    parity_cache_dir: str | None = None,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad`, then run BlackJAX window-adapted NUTS."""
     os.environ.setdefault("JAX_ENABLE_X64", "1")
@@ -78,35 +74,10 @@ def run_blackjax_nuts(
         extra=(("jax", str(getattr(jax, "__version__", "unknown"))),),
     )
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
-    parity = (
-        load_cached_parity(
-            parity_cache_dir,
-            case_id=case_id,
-            dim=dim,
-            data_sha256=data_sha256,
-            lp_tol=lp_tol,
-            grad_tol=grad_tol,
-        )
-        if (parity_cache_dir and data_sha256)
-        else None
-    )
-    if parity is None:
-        cand = jax_lp_grad(logp, jax)
-        parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
-        cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
-        jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
-        if parity_cache_dir and data_sha256 and getattr(parity, "passed", False):
-            save_cached_parity(
-                parity_cache_dir,
-                parity,
-                case_id=case_id,
-                dim=dim,
-                data_sha256=data_sha256,
-                lp_tol=lp_tol,
-                grad_tol=grad_tol,
-            )
-    else:
-        jit_s = 0.0
+    cand = jax_lp_grad(logp, jax)
+    parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
+    cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
+    jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     try:
         def adapt(init_pos: Any, kw: Any) -> tuple[Any, Any, Any]:

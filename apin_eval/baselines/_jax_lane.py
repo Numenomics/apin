@@ -13,13 +13,10 @@ Timing is reported as `jit_s` (ahead-of-time compile of the value-and-gradient) 
 
 from __future__ import annotations
 
-import hashlib
 import importlib
-import json
 import math
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -162,101 +159,6 @@ def compile_seconds(logp: Callable[[Any], Any], dim: int, jax: Any | None = None
     t0 = time.perf_counter()
     jax.jit(jax.value_and_grad(logp)).lower(np.zeros(dim, dtype=np.float64)).compile()
     return time.perf_counter() - t0
-
-
-_JAX_LANE_SHA: str | None = None
-
-
-def _jax_lane_source_sha() -> str:
-    global _JAX_LANE_SHA
-    if _JAX_LANE_SHA is None:
-        try:
-            _JAX_LANE_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
-        except OSError:
-            _JAX_LANE_SHA = "unknown"
-    return _JAX_LANE_SHA
-
-
-def _parity_cache_file(
-    cache_dir: Path | str,
-    *,
-    case_id: str,
-    dim: int,
-    data_sha256: str,
-    lp_tol: float,
-    grad_tol: float,
-) -> Path:
-    key_raw = f"{case_id}\0{int(dim)}\0{data_sha256}\0{lp_tol:.12e}\0{grad_tol:.12e}\0{_jax_lane_source_sha()}"
-    digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
-    return Path(cache_dir).expanduser() / "parity_cache" / f"{case_id}_{digest}.json"
-
-
-def load_cached_parity(
-    cache_dir: Path | str | None,
-    *,
-    case_id: str,
-    dim: int,
-    data_sha256: str | None,
-    lp_tol: float,
-    grad_tol: float,
-) -> ParityReport | None:
-    """Load a previously passed `ParityReport` for `(case_id, data_sha256)` if present and valid."""
-    if not cache_dir or not data_sha256:
-        return None
-    path = _parity_cache_file(
-        cache_dir,
-        case_id=case_id,
-        dim=dim,
-        data_sha256=data_sha256,
-        lp_tol=lp_tol,
-        grad_tol=grad_tol,
-    )
-    if not path.is_file():
-        return None
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if not doc.get("passed"):
-            return None
-        rep = ParityReport(
-            n_points=int(doc["n_points"]),
-            max_lp_err=float(doc["max_lp_err"]),
-            max_grad_err=float(doc["max_grad_err"]),
-            lp_tol=float(doc["lp_tol"]),
-            grad_tol=float(doc["grad_tol"]),
-        )
-        return rep if rep.passed else None
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-
-
-def save_cached_parity(
-    cache_dir: Path | str | None,
-    report: ParityReport,
-    *,
-    case_id: str,
-    dim: int,
-    data_sha256: str | None,
-    lp_tol: float,
-    grad_tol: float,
-) -> None:
-    """Atomically cache a passed `ParityReport` keyed by `(case_id, data_sha256)`."""
-    if not cache_dir or not data_sha256 or not report.passed:
-        return
-    path = _parity_cache_file(
-        cache_dir,
-        case_id=case_id,
-        dim=dim,
-        data_sha256=data_sha256,
-        lp_tol=lp_tol,
-        grad_tol=grad_tol,
-    )
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{time.time_ns()}.tmp")
-        tmp.write_text(json.dumps(report.to_json()), encoding="utf-8")
-        tmp.replace(path)
-    except OSError:
-        pass
 
 
 @dataclass(frozen=True)

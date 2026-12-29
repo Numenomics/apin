@@ -1152,8 +1152,6 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         from .baselines import _jax_lane
 
         data = json.loads(data_file.read_text(encoding="utf-8"))
-        data_sha256 = _file_sha256(data_file)
-        parity_cache_dir = (os.environ.get("JAX_COMPILATION_CACHE_DIR") or "").strip() or None
         model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
         logp = _jax_lane.jax_bundle_logp(case_id, data)
         ref = _jax_lane.bridgestan_lp_grad(model)
@@ -1172,8 +1170,6 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                 seed=seed,
                 run_id=cell_seed,
                 cpu_cores_pinned=threads,
-                data_sha256=data_sha256,
-                parity_cache_dir=parity_cache_dir,
             )
         elif m == "blackjax_nuts":
             from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
@@ -1189,8 +1185,6 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                 seed=seed,
                 run_id=cell_seed,
                 cpu_cores_pinned=threads,
-                data_sha256=data_sha256,
-                parity_cache_dir=parity_cache_dir,
             )
         else:
             from .baselines.blackjax_smc_adapter import run_blackjax_smc
@@ -1203,8 +1197,6 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
                 "seed": seed,
                 "run_id": cell_seed,
                 "cpu_cores_pinned": threads,
-                "data_sha256": data_sha256,
-                "parity_cache_dir": parity_cache_dir,
             }
             if not package_defaults:
                 smc_kw["num_chains"] = n_chains
@@ -1287,16 +1279,17 @@ def _run_isolated_inproc_peer(
     # per-chain BLAS/OpenMP single-threaded to avoid N x nproc oversubscription on cpu-N.
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env[k] = "1"
+    # JAX_COMPILATION_CACHE_DIR is strictly opt-in: propagate and create only when explicitly set.
     jax_cache_raw = (env.get("JAX_COMPILATION_CACHE_DIR") or "").strip()
-    if not jax_cache_raw:
-        jax_cache_path = (Path.home() / ".cache" / "apin" / "jax-cache").resolve()
+    if jax_cache_raw:
+        jax_cache_path = Path(jax_cache_raw).expanduser().resolve()
         env["JAX_COMPILATION_CACHE_DIR"] = str(jax_cache_path)
+        try:
+            jax_cache_path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
     else:
-        jax_cache_path = Path(jax_cache_raw).expanduser()
-    try:
-        jax_cache_path.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
+        env.pop("JAX_COMPILATION_CACHE_DIR", None)
     timeout_s = float(cb.peer_timeout_seconds)
     use_timeout = timeout_s > 0.0 and math.isfinite(timeout_s)
 
