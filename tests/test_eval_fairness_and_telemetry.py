@@ -4,6 +4,10 @@
 2. `full_native.cases` plain Stan diagnostics (`min_ess_bulk`, `min_ess_tail`, `max_rhat`, `divs`, ESS/s) and
    compile-inclusive timing disclosure in `eval/scripts/export_v08_apin_release.py`.
 3. `_runtime_meta()` host physical core vs pinned-shard affinity core reporting.
+4. `nutpie` matched `4 x (1,000 + 1,000)` schedule unless opt-in `nutpie_package_defaults`.
+5. CmdStan `save_warmup=0` default during timed runs with intact phase timings.
+6. Removal of `walnutpie`-only 100-try `param_initialize()` retry loop.
+7. `collect()` support for crashed/timed-out peer cells, per-row provenance, and tamper-proof quarantine.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -545,3 +550,299 @@ def test_export_v08_host_meta_prefers_host_physical_cores(tmp_path: Path, monkey
     assert host["physical_cores"] == 12
     assert host["assigned_logical_cpus"] == 4
     assert host["assigned_physical_cores"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 4. P0-4: nutpie matched 4 x (1,000 + 1,000) schedule unless opt-in defaults
+# ---------------------------------------------------------------------------
+
+
+def test_nutpie_uses_matched_4x1000_schedule_unless_nutpie_package_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from apin_eval.baselines import nutpie_adapter
+    from apin_eval.contracts import RunSubmission
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_nutpie_metered(**kw: Any) -> Any:
+        captured.append(dict(kw))
+        return SimpleNamespace(
+            submission=RunSubmission(
+                case_id=kw["case_id"],
+                method_id="nutpie_metered",
+                run_id=kw["run_id"],
+                wall_seconds=0.1,
+                status="ok",
+                draws=np.zeros((40, 2)),
+            ),
+            draws_chains=np.zeros((4, 10, 2)),
+            param_names=("x", "y"),
+            oracle_counts={"log_density_gradient": 100, "log_density": 0},
+            compile_seconds=0.01,
+            divergences=0,
+        )
+
+    monkeypatch.setattr(nutpie_adapter, "run_nutpie_metered_stan", fake_nutpie_metered)
+
+    base_req = {
+        "method": "nutpie",
+        "case_id": "exact_bimodal_2d",
+        "cell_seed": 0,
+        "stan_file": str(tmp_path / "m.stan"),
+        "data_file": str(tmp_path / "d.json"),
+        "real_so": str(tmp_path / "m.so"),
+        "n_draws": 4000,
+        "n_chains": 4,
+        "threads": 4,
+        "draws_per_chain": 1000,
+        "warmup": 1000,
+        "seed": 1,
+        "peer_max_evals": 0,
+        "package_defaults": True,
+    }
+
+    # Default package_defaults=True (SOTA bakeoff) MUST pass explicit 4 x (1000 + 1000) to nutpie.
+    co._exec_inproc_peer_request(base_req)
+    assert captured[-1]["chains"] == 4
+    assert captured[-1]["tune"] == 1000
+    assert captured[-1]["draws"] == 1000
+
+    # Opt-in nutpie_package_defaults=True delegates chains/tune/draws to nutpie's own upstream defaults.
+    co._exec_inproc_peer_request({**base_req, "nutpie_package_defaults": True})
+    assert captured[-1]["chains"] is None
+    assert captured[-1]["tune"] is None
+    assert captured[-1]["draws"] is None
+
+    # CellBudget.from_plan propagates nutpie_package_defaults cleanly.
+    plan = co.make_plan(
+        ("exact_bimodal_2d",),
+        ["nutpie"],
+        n_seeds=1,
+        budget={**co.sota_bakeoff_budget(4), "nutpie_package_defaults": True},
+    )
+    cb = co.CellBudget.from_plan(plan, co.shard_cells(plan, 0)[0], (0, None))
+    assert cb.nutpie_package_defaults is True
+
+
+# ---------------------------------------------------------------------------
+# 5. P1-8: CmdStan save_warmup=0 during timed run (no CSV I/O penalty)
+# ---------------------------------------------------------------------------
+
+
+def test_cmdstan_defaults_to_save_warmup_zero_and_keeps_phase_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from apin_eval.baselines import cmdstan as cs
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run_pg(cmd: list[str], *, env: Any = None, timeout: float = 0.0) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        out_arg = next(a for a in cmd if a.startswith("file="))
+        out_prefix = Path(out_arg.split("=", 1)[1])
+        save_w = "save_warmup=1" in cmd
+        rows = (["-1.0,0.8,0.1,2,3,0,1.0,0.5,0.2"] * 2) if save_w else []
+        rows += ["-1.0,0.8,0.1,2,5,0,1.0,0.1,0.2", "-1.1,0.9,0.1,2,7,1,1.0,0.3,0.4"]
+        body = "\n".join(
+            [
+                "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,divergent__,energy__,x,y",
+                *rows,
+                "#  Elapsed Time: 0.12 seconds (Warm-up)",
+                "#                0.34 seconds (Sampling)",
+            ]
+        )
+        for ch in (1, 2):
+            out_prefix.with_name(f"{out_prefix.stem}_{ch}.csv").write_text(body + "\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(cs, "run_process_group", fake_run_pg)
+    exe = tmp_path / "model"
+    exe.write_text("", encoding="utf-8")
+    stan = tmp_path / "model.stan"
+    stan.write_text("parameters { real x; real y; } model { x ~ std_normal(); y ~ std_normal(); }", encoding="utf-8")
+
+    # Default: save_warmup=0 during timed run; warmup_evals stays None (not fabricated as 0).
+    sub, met = cs.run_cmdstan_baseline(
+        case_id="exact_bimodal_2d",
+        stan_file=stan,
+        chains=2,
+        warmup=2,
+        samples=2,
+        timing_policy="warm",
+        cpu_cores_pinned=2,
+        prebuilt_binary=exe,
+    )
+    assert sub.status == "ok"
+    assert "save_warmup=0" in seen_cmds[0]
+    assert "save_warmup=1" not in seen_cmds[0]
+    assert dict(met.protocol.extra)["save_warmup"] == "0"
+    assert met.divergences == 2
+    assert met.warmup_evals is None
+    assert met.sampling_evals == 24
+    assert met.total_evals == 24
+    assert met.warmup_seconds == pytest.approx(0.12)
+    assert met.sampling_seconds == pytest.approx(0.34)
+    assert sub.draws is not None and sub.draws.shape == (4, 2)
+
+    # Opt-in save_warmup=True still strips warmup draws and counts both warmup & sampling leapfrogs.
+    sub_w, met_w = cs.run_cmdstan_baseline(
+        case_id="exact_bimodal_2d",
+        stan_file=stan,
+        chains=2,
+        warmup=2,
+        samples=2,
+        save_warmup=True,
+        timing_policy="warm",
+        cpu_cores_pinned=2,
+        prebuilt_binary=exe,
+    )
+    assert sub_w.status == "ok"
+    assert "save_warmup=1" in seen_cmds[1]
+    assert dict(met_w.protocol.extra)["save_warmup"] == "1"
+    assert met_w.warmup_evals == 12
+    assert met_w.sampling_evals == 24
+    assert met_w.total_evals == 36
+    assert sub_w.draws is not None and sub_w.draws.shape == (4, 2)
+
+
+# ---------------------------------------------------------------------------
+# 6. P1-7: No walnutpie-only 100-try param_initialize() retry loop
+# ---------------------------------------------------------------------------
+
+
+def test_walnutpie_meter_has_no_special_case_init_retry(tmp_path: Path) -> None:
+    calls = 0
+
+    def failing_walnuts_stan(model: Any, **kw: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("param_initialize() failed on ODE step limit")
+
+    class FakeMeter:
+        path = tmp_path / "meter.so"
+
+        def reset_counts(self) -> None:
+            pass
+
+        def ledger(self) -> dict[str, int]:
+            return {"log_density": 0, "log_density_gradient": 0}
+
+    with pytest.raises(RuntimeError, match="param_initialize\\(\\) failed"):
+        _meter._run_walnuts_metered(
+            SimpleNamespace(walnuts_stan=failing_walnuts_stan),
+            FakeMeter(),  # type: ignore[arg-type]
+            tmp_path / "real.so",
+            {},
+            0.0,
+            chains=2,
+            tune=50,
+            draws=10,
+            seed=1,
+            cores=1,
+            bridgestan_module=SimpleNamespace(StanModel=lambda *a, **kw: object()),
+        )
+    assert calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. P0-3 / P0-5: Crashed peer cells in collect(), per-row provenance, quarantine
+# ---------------------------------------------------------------------------
+
+
+def test_collect_handles_crashed_and_timed_out_peer_cells_cleanly(tmp_path: Path) -> None:
+    case = "exact_bimodal_2d"
+    plan = co.make_plan(
+        (case,),
+        ["numenomics", "stanli", "walnutpie"],
+        n_seeds=2,
+        n_draws=200,
+        n_null=20,
+        budget=co.sota_bakeoff_budget(4),
+        block_split_ref=True,
+    )
+    shard = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+
+    def runner(cell: co.Cell, sdoc: Mapping[str, Any], out_dir: Path, pair: tuple[int, int | None]) -> dict[str, Any]:
+        if cell.method == "walnutpie":
+            return {"status": "crash", "wall_seconds": 0.5, "evals": 0, "error": "init crash"}
+        if cell.method == "stanli" and cell.seed == 1:
+            return {"status": "timeout", "wall_seconds": 1800.0, "evals": 0, "error": "timed out"}
+        rng = np.random.default_rng(100 + cell.seed)
+        draws = rng.normal(size=(4, 50, 2))
+        return {"status": "ok", "draws": draws, "wall_seconds": 0.2, "evals": 1000, "divergences": 0}
+
+    sr = co.run_worker(shard, tmp_path / "w", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)])
+    doc = co.collect(plan, [sr])
+    pc = doc["per_case"][case]
+    assert pc["numenomics"]["status"] == {"ok": 2}
+    assert pc["stanli"]["status"] == {"ok": 1, "timeout": 1}
+    assert len(pc["stanli"]["seed_bias_ess"]) == 2
+    assert pc["stanli"]["seed_bias_ess"][0] is not None and pc["stanli"]["seed_bias_ess"][1] is None
+    assert pc["walnutpie"]["status"] == {"crash": 2}
+    assert pc["walnutpie"]["bias_ess"] is None
+    assert doc["rankings"][case] == ["numenomics"]
+
+    # Explicit require_complete=True still rejects peer runtime failures.
+    with pytest.raises(ValueError, match="runtime failure"):
+        co.collect(plan, [sr], require_complete=True)
+
+
+def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_path: Path) -> None:
+    case = "exact_bimodal_2d"
+    plan = co.make_plan((case,), ["numenomics", "nutpie"], n_seeds=2, n_draws=200, n_null=20, n_shards=2)
+    s0 = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
+    s1 = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 1, "cells": [c.to_json() for c in co.shard_cells(plan, 1)]}
+
+    def runner(cell: co.Cell, sdoc: Mapping[str, Any], out_dir: Path, pair: tuple[int, int | None]) -> dict[str, Any]:
+        rng = np.random.default_rng(50 + cell.seed)
+        return {
+            "status": "ok",
+            "draws": rng.normal(size=(4, 50, 2)),
+            "wall_seconds": 0.15,
+            "evals": 800,
+            "divergences": 0,
+            "engine_sha": f"sha_seed_{cell.seed}" if cell.method == "numenomics" else f"peer_sha_{cell.seed}",
+            "timestamp_utc": f"2026-12-29T12:00:0{cell.seed}Z",
+        }
+
+    r0 = co.run_worker(s0, tmp_path / "w0", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)], session_id="sess-alpha")
+    probe_vals = iter([1.0, 1.12])  # 12% calibration drift (> 5% DRIFT_LIMIT)
+    r1 = co.run_worker(s1, tmp_path / "w1", method_runner=runner, probe=lambda: next(probe_vals), pairs=[(0, None)], session_id="sess-beta")
+    assert r1["quarantined"] is True
+
+    # Tamper shard 1 to claim quarantined=False (and even forge drift=0.01 while keeping before_s/after_s).
+    tampered_r1 = {
+        **r1,
+        "quarantined": False,
+        "calibration": {**r1["calibration"], "drift": 0.01},
+    }
+    doc = co.collect(plan, [r0, tampered_r1])
+    # Quarantine MUST NOT be silently wiped to [].
+    assert doc["quarantined_shards"] == [1]
+    assert doc["quarantine_policy"] == "excluded"
+    assert doc["shards"][1]["quarantined"] is True
+    q_by_cell = {row[0]: row[6] for row in doc["cells"]}
+    for r in r1["rows"]:
+        assert q_by_cell[r["cell_id"]] == 1
+    for r in r0["rows"]:
+        assert q_by_cell[r["cell_id"]] == 0
+
+    # Per-row provenance (session_id, engine_sha, timestamp_utc) preserved exactly across sessions.
+    prov = doc["cell_provenance"]
+    for r in r0["rows"]:
+        assert prov[r["cell_id"]]["session_id"] == "sess-alpha"
+        assert prov[r["cell_id"]]["timestamp_utc"] == "2026-12-29T12:00:00Z"
+        assert prov[r["cell_id"]]["engine_sha"] == ("sha_seed_0" if r["method"] == "numenomics" else "peer_sha_0")
+    for r in r1["rows"]:
+        assert prov[r["cell_id"]]["session_id"] == "sess-beta"
+        assert prov[r["cell_id"]]["timestamp_utc"] == "2026-12-29T12:00:01Z"
+
+    # verify_quarantine_integrity rejects documents that silently wipe quarantined_shards to [].
+    wiped = {**doc, "quarantined_shards": []}
+    with pytest.raises(ValueError, match="calibration drift exceeds limit"):
+        co.verify_quarantine_integrity(wiped)

@@ -587,41 +587,7 @@ def _run_walnuts_metered(
         wp_kw["min_sampling_iter"] = 1000
         wp_kw["max_sampling_iter"] = 1000
     t1 = time.perf_counter()
-    try:
-        outs = _call_walnutpie_with_thread_budget(walnutpie.walnuts_stan, model, cores=cores, **wp_kw)
-    except RuntimeError as exc:
-        if "param_initialize() failed" not in str(exc) or "inits" in wp_kw:
-            raise
-        # Stan's C++ `initialize.hpp` retries `Uniform(-2, 2)` on `double` domain errors (line 138)
-        # but rethrows instead of continuing when autodiff `log_prob_grad` hits an ODE sensitivity
-        # step limit (line 179). Complete Stan's standard 100-try `Uniform(-2, 2)` rejection loop
-        # against both `double` and `autodiff` through the metered model, preserving all WALNUTS defaults.
-        import stanio
-
-        n_ch = int(wp_kw.get("num_chains", 4))
-        rng = np.random.default_rng(int(seed))
-        d = int(model.param_unc_num())
-        parsed = stanio.parse_header(",".join(model.param_names(include_tp=False, include_gq=False)))
-        inits: list[dict[str, Any]] = []
-        for _ in range(n_ch):
-            for _try in range(100):
-                u = rng.uniform(-2.0, 2.0, size=d)
-                try:
-                    c = model.param_constrain(u, include_tp=False, include_gq=False)
-                    if not np.all(np.isfinite(c)):
-                        continue
-                    d_map = {name: np.asarray(var.extract_reshape(c), dtype=np.float64) for name, var in parsed.items()}
-                    u2 = model.param_unconstrain_json(stanio.dump_stan_json(d_map))
-                    lp_dbl = model.log_density(u2, propto=False, jacobian=True)
-                    lp_ad, g_ad = model.log_density_gradient(u2, propto=True, jacobian=True)
-                    if np.isfinite(lp_dbl) and np.isfinite(lp_ad) and np.all(np.isfinite(g_ad)):
-                        inits.append(d_map)
-                        break
-                except Exception:
-                    continue
-            else:
-                raise exc
-        outs = _call_walnutpie_with_thread_budget(walnutpie.walnuts_stan, model, cores=cores, inits=inits, **wp_kw)
+    outs = _call_walnutpie_with_thread_budget(walnutpie.walnuts_stan, model, cores=cores, **wp_kw)
     sample_s = time.perf_counter() - t1
     # Walnutpie writes transformed parameters and generated quantities too.
     # Its full header must stay aligned with the data, including vector columns.

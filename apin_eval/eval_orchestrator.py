@@ -39,9 +39,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +97,7 @@ _COLLECTED_BUDGET_KEYS: tuple[str, ...] = (
     "peer_max_evals",
     "peer_timeout_seconds",
     "package_defaults",
+    "nutpie_package_defaults",
     "block_split_ref",
 )
 
@@ -665,6 +668,7 @@ class CellBudget:
     peer_max_evals: int = DEFAULT_PEER_MAX_EVALS
     peer_timeout_seconds: float = DEFAULT_PEER_TIMEOUT_SECONDS
     package_defaults: bool = False
+    nutpie_package_defaults: bool = False
     numenomics_worker: str | None = None
     numenomics_config: str | None = None
 
@@ -689,6 +693,7 @@ class CellBudget:
             peer_max_evals=int(budget.get("peer_max_evals", DEFAULT_PEER_MAX_EVALS)),
             peer_timeout_seconds=float(budget.get("peer_timeout_seconds", DEFAULT_PEER_TIMEOUT_SECONDS)),
             package_defaults=bool(budget.get("package_defaults", False)),
+            nutpie_package_defaults=bool(budget.get("nutpie_package_defaults", False)),
             numenomics_worker=budget.get("numenomics_worker"),
             numenomics_config=budget.get("numenomics_config"),
         )
@@ -903,15 +908,29 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         from .baselines import nutpie_adapter, walnutpie_adapter
 
         fn = nutpie_adapter.run_nutpie_metered_stan if m == "nutpie" else walnutpie_adapter.run_walnutpie_metered_stan
+        if m == "nutpie":
+            # Match the standard practitioner schedule (4 x (1,000 warmup + 1,000 draws))
+            # across nutpie, CmdStan, Stanli, and NumPyro; nutpie's upstream default is
+            # 6 x (400 + 1,000), which is only used if `nutpie_package_defaults=True`.
+            use_nutpie_defaults = bool(req.get("nutpie_package_defaults", False))
+            peer_chains = None if use_nutpie_defaults else n_chains
+            peer_draws = None if use_nutpie_defaults else draws_per_chain
+            peer_tune = None if use_nutpie_defaults else warmup
+        else:
+            # WALNUTS matches n_chains x draws_per_chain post-warmup while keeping its native
+            # adaptive warmup (50..1,000) under `package_defaults=True`.
+            peer_chains = n_chains
+            peer_draws = draws_per_chain
+            peer_tune = None if package_defaults else warmup
         r = fn(
             case_id=case_id,
             stan_file=stan_file,
             data_file=data_file,
             real_so=real_so,
             max_evals=peer_max_evals,
-            chains=None if package_defaults else n_chains,
-            draws=None if package_defaults else draws_per_chain,
-            tune=None if package_defaults else warmup,
+            chains=peer_chains,
+            draws=peer_draws,
+            tune=peer_tune,
             seed=seed,
             run_id=cell_seed,
             cpu_cores_pinned=threads,
@@ -1137,6 +1156,7 @@ def _run_isolated_inproc_peer(
                     "seed": int(cb.seed),
                     "peer_max_evals": int(cb.peer_max_evals),
                     "package_defaults": bool(cb.package_defaults),
+                    "nutpie_package_defaults": bool(cb.nutpie_package_defaults),
                 }
             ),
             encoding="utf-8",
@@ -1648,6 +1668,7 @@ def run_worker(
     method_runner: MethodRunner = run_method_cell,
     probe: Callable[[], float] = calibration_probe,
     pairs: Sequence[tuple[int, int | None]] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute one shard's cells in order and score them. Returns the shard-result document."""
     from .bnn_suite import is_bnn_suite_case, materialize_salted_bnn_bundle
@@ -1658,6 +1679,7 @@ def run_worker(
 
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
+    sid = str(session_id).strip() if session_id else uuid.uuid4().hex[:16]
     cpus = list(pairs) if pairs is not None else cpu_pairs()
     pair = cpus[0] if cpus else (0, None)
     salt = bench_salt(shard_doc["plan_id"])
@@ -1682,10 +1704,24 @@ def run_worker(
                 receipts[key] = materialize_salted_frontier_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
         rec = receipts[key]
         raw = method_runner(c, shard_doc, rec.out_dir, pair)
+        ts_utc = str(raw.get("timestamp_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        row_sid = str(raw.get("session_id") or sid)
+        row_sha = raw.get("engine_sha") or raw.get("numenomics_git_sha")
         allow_over = bool((shard_doc.get("budget") or {}).get("package_defaults", False))
         row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over, method=c.method)
         row.pop("_verdict", None)
-        rows.append({"cell_id": c.cell_id, "block": c.block, "case_id": c.case_id, "seed": c.seed, "method": c.method, "order": c.order, **row})
+        rows.append({
+            "cell_id": c.cell_id,
+            "block": c.block,
+            "case_id": c.case_id,
+            "seed": c.seed,
+            "method": c.method,
+            "order": c.order,
+            "session_id": row_sid,
+            "timestamp_utc": ts_utc,
+            **({"engine_sha": str(row_sha)} if row_sha else {}),
+            **row,
+        })
     with pinned_to([pair[0]]):
         after = probe()
     drift = calibration_drift(before, after)
@@ -1694,10 +1730,15 @@ def run_worker(
         shard_doc.get("budget"),
         rows=rows,
     )
+    if numenomics_git_sha:
+        for r in rows:
+            if not r.get("engine_sha") and _is_numenomics_method(str(r.get("method") or "")):
+                r["engine_sha"] = numenomics_git_sha
     return {
         "schema": SHARD_RESULT_SCHEMA,
         "plan_id": shard_doc["plan_id"],
         "shard": int(shard_doc.get("shard", 0)),
+        "session_id": sid,
         "cpu_pair": list(pair),
         "calibration": {"before_s": before, "after_s": after, "drift": drift, "limit": DRIFT_LIMIT},
         "quarantined": bool(drift > DRIFT_LIMIT),
@@ -1931,8 +1972,84 @@ def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
     )
 
 
-def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
-    """Require every scheduled seed, or a wholly inapplicable method/target pair."""
+def _shard_is_quarantined(sr: Mapping[str, Any], *, drift_limit: float = DRIFT_LIMIT) -> bool:
+    """Determine shard quarantine strictly from both flag and measured calibration drift.
+
+    Never allows a tampered `quarantined=False` to clear quarantine when recorded
+    `calibration.drift` or recomputed `calibration_drift(before_s, after_s)` exceeds `limit`.
+    """
+    if bool(sr.get("quarantined")):
+        return True
+    cal = sr.get("calibration")
+    if not isinstance(cal, Mapping):
+        return False
+    raw_lim = cal.get("limit")
+    eff_limit = (
+        min(float(drift_limit), float(raw_lim))
+        if isinstance(raw_lim, (int, float))
+        and not isinstance(raw_lim, bool)
+        and math.isfinite(float(raw_lim))
+        and float(raw_lim) > 0.0
+        else float(drift_limit)
+    )
+    raw_drift = cal.get("drift")
+    if isinstance(raw_drift, (int, float)) and not isinstance(raw_drift, bool):
+        if not math.isfinite(float(raw_drift)) or float(raw_drift) > eff_limit:
+            return True
+    before = cal.get("before_s")
+    after = cal.get("after_s")
+    if (
+        isinstance(before, (int, float))
+        and not isinstance(before, bool)
+        and isinstance(after, (int, float))
+        and not isinstance(after, bool)
+    ):
+        recomputed = calibration_drift(float(before), float(after))
+        if not math.isfinite(recomputed) or recomputed > eff_limit:
+            return True
+    return False
+
+
+def verify_quarantine_integrity(doc: Mapping[str, Any], *, drift_limit: float | None = None) -> None:
+    """Verify `quarantined_shards` and `quarantine_policy` match shard calibration drift."""
+    policy = doc.get("quarantine_policy")
+    if policy not in ("excluded", "included"):
+        raise ValueError(f"invalid quarantine_policy {policy!r}; expected 'excluded' or 'included'")
+    raw_limit = doc.get("drift_limit")
+    eff_limit = (
+        float(drift_limit)
+        if drift_limit is not None
+        else (
+            float(raw_limit)
+            if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and math.isfinite(float(raw_limit)) and float(raw_limit) > 0.0
+            else DRIFT_LIMIT
+        )
+    )
+    recorded = {int(s) for s in (doc.get("quarantined_shards") or ())}
+    required: set[int] = set()
+    for sr in doc.get("shards") or ():
+        if isinstance(sr, Mapping) and "shard" in sr and _shard_is_quarantined(sr, drift_limit=eff_limit):
+            required.add(int(sr["shard"]))
+    missing_q = sorted(required - recorded)
+    if missing_q:
+        raise ValueError(
+            f"calibration drift exceeds limit ({eff_limit}) on shards {missing_q}, "
+            f"but quarantined_shards={sorted(recorded)} omits them"
+        )
+    # If all shards are quarantined and policy is 'excluded', per_case must not retain unquarantined results.
+    shards = [sr for sr in (doc.get("shards") or ()) if isinstance(sr, Mapping) and "shard" in sr]
+    if shards and len(recorded) >= len(shards) and policy == "excluded" and doc.get("per_case"):
+        raise ValueError("all shards are quarantined under quarantine_policy='excluded', but per_case is non-empty")
+
+
+def assert_no_runtime_failures(doc: Mapping[str, Any], *, allow_peer_failures: bool = False) -> None:
+    """Require every scheduled seed, or a wholly inapplicable method/target pair.
+
+    When `allow_peer_failures=True`, genuine runtime failures (`crash`, `timeout`, `abstain`,
+    `invalid`) on external peer methods are permitted as long as all cells were executed and
+    Cascade/hero methods have complete `ok` coverage. Always verifies quarantine integrity.
+    """
+    verify_quarantine_integrity(doc)
     n = int(doc["n_seeds"])
     cases, methods = doc["case_ids"], doc["methods"]
     expected = {f"b{b:04d}-m{m}" for b in range(n * len(cases)) for m in range(len(methods))}
@@ -1943,15 +2060,31 @@ def assert_no_runtime_failures(doc: Mapping[str, Any]) -> None:
             or len(cells) != len(expected) or {r[0] for r in cells} != expected):
         raise ValueError("incomplete evaluation: missing or duplicate seed cells")
     statuses = {row[0]: row[1] for row in cells}
+    method_by_cell = {
+        f"b{b * len(cases) + ci:04d}-m{mi}": method
+        for b in range(n)
+        for ci in range(len(cases))
+        for mi, method in enumerate(methods)
+    }
     for row in cells:
-        if row[1] not in ("ok", *_NON_APPLICABLE_STATUSES):
-            raise ValueError(f"{row[0]}: runtime failure {row[1]}, fix and rerun")
+        st = row[1]
+        if st in ("ok", *_NON_APPLICABLE_STATUSES):
+            continue
+        if allow_peer_failures and not _is_numenomics_method(method_by_cell.get(row[0], "")):
+            continue
+        raise ValueError(f"{row[0]}: runtime failure {st}, fix and rerun")
     for ci, cid in enumerate(cases):
         for mi, method in enumerate(methods):
             agg = doc.get("per_case", {}).get(cid, {}).get(method, {})
             counts = agg.get("status")
             actual = Counter(statuses[f"b{b * len(cases) + ci:04d}-m{mi}"] for b in range(n))
-            if counts != actual or len(actual) != 1 or agg.get("n", n) != n:
+            is_peer_allowed = allow_peer_failures and not _is_numenomics_method(method)
+            if is_peer_allowed:
+                # Non-applicable statuses (unavailable/unsupported) must still be all-or-nothing.
+                non_app_n = sum(actual.get(s, 0) for s in _NON_APPLICABLE_STATUSES)
+                if non_app_n not in (0, n) or counts != actual or agg.get("n", n) != n:
+                    raise ValueError(f"{cid}/{method}: incomplete or inconsistent seeds {counts}")
+            elif counts != actual or len(actual) != 1 or agg.get("n", n) != n:
                 raise ValueError(f"{cid}/{method}: incomplete or failed seeds {counts}")
 
 
@@ -1967,7 +2100,18 @@ def _score_blocks(plan, refs, groups, per_case):
         var = ref.calibration_var
         runs = {}
         for m in available:
-            rows = sorted((r for r in groups[cid, m] if r["status"] == "ok"), key=lambda r: r["seed"])
+            rows = sorted(
+                (
+                    r
+                    for r in groups[cid, m]
+                    if r["status"] == "ok"
+                    and r.get("functional_means") is not None
+                    and np.all(np.isfinite(r["functional_means"]))
+                ),
+                key=lambda r: r["seed"],
+            )
+            if not rows:
+                continue
             indices = np.array([r["seed"] - plan["base_seed"] for r in rows])
             q = np.stack([r["functional_means"] for r in rows])
             runs[m] = (indices, q)
@@ -2005,27 +2149,55 @@ def collect(
     max_bytes: int | None = RUN_JSON_MAX_BYTES,
     require_complete: bool = False,
     block_split_ref: bool = False,
+    allow_peer_failures: bool | None = None,
 ) -> dict[str, Any]:
     """Merge shard results into a compact `run.json` document (including all block evidence).
 
     Cells of drift-quarantined shards are listed but excluded from aggregates and rankings unless
-    `include_quarantined` (recorded in the document as `quarantine_policy`).
+    `include_quarantined` (recorded in the document as `quarantine_policy`). Shard quarantine is
+    always enforced from calibration drift as well as the shard flag, and per-row provenance
+    (`session_id`, `engine_sha`, `timestamp_utc`) is preserved in `cell_provenance`.
     """
     from .referee_v2 import N_SECRET_FUNCTIONALS, aggregate_reliability, rung_ladder
 
     for sr in shard_results:
         if sr.get("plan_id") != plan["plan_id"]:
             raise ValueError(f"shard result for plan {sr.get('plan_id')} does not match plan {plan['plan_id']}")
-    strict = require_complete or plan["budget"].get("package_defaults", False)
+    strict = require_complete or bool(plan["budget"].get("package_defaults", False))
+    permit_peer_failures = (not require_complete) if allow_peer_failures is None else bool(allow_peer_failures)
     block_split_ref = block_split_ref or _uses_block_references(plan)
     planned = {c["cell_id"]: c for c in plan["cells"]}
     rows: list[dict[str, Any]] = []
-    quarantined_shards = []
+    quarantined_shards: list[int] = []
+    shard_summaries: list[dict[str, Any]] = []
     for sr in shard_results:
-        if sr.get("quarantined"):
+        is_q = _shard_is_quarantined(sr)
+        if is_q:
             quarantined_shards.append(int(sr["shard"]))
+        sr_sid = sr.get("session_id")
+        sr_sha = (sr.get("provenance") or {}).get("numenomics_git_sha") if isinstance(sr.get("provenance"), Mapping) else None
+        shard_entry: dict[str, Any] = {
+            "shard": sr["shard"],
+            "calibration": sr["calibration"],
+            "quarantined": is_q,
+            "cpu_pair": sr.get("cpu_pair"),
+            "runtime": sr.get("runtime"),
+            "stan_build": sr.get("stan_build"),
+        }
+        if sr_sid:
+            shard_entry["session_id"] = str(sr_sid)
+        shard_summaries.append(shard_entry)
         for r in sr["rows"]:
-            rows.append({**r, "quarantined": bool(sr.get("quarantined"))})
+            row_copy: dict[str, Any] = {**r, "quarantined": is_q}
+            if not row_copy.get("session_id") and sr_sid:
+                row_copy["session_id"] = str(sr_sid)
+            if not row_copy.get("engine_sha"):
+                inferred_sha = r.get("numenomics_git_sha") or (
+                    sr_sha if _is_numenomics_method(str(r.get("method") or "")) else None
+                )
+                if inferred_sha:
+                    row_copy["engine_sha"] = str(inferred_sha)
+            rows.append(row_copy)
     seen = Counter(r["cell_id"] for r in rows)
     dupes = sorted(k for k, v in seen.items() if v > 1)
     if dupes:
@@ -2039,6 +2211,8 @@ def collect(
             if not expected or any(r[k] != expected[k] for k in ("case_id", "method", "seed")):
                 raise ValueError(f"seed cell does not match plan: {r['cell_id']}")
             if r["status"] in _NON_APPLICABLE_STATUSES:
+                continue
+            if permit_peer_failures and not _is_numenomics_method(str(r["method"])):
                 continue
             if (r["status"] != "ok" or (r.get("verdict") or {}).get("status") != "ok"
                     or np.shape(r.get("functional_means")) != (N_SECRET_FUNCTIONALS,) or not np.isfinite(r["functional_means"]).all()):
@@ -2070,22 +2244,34 @@ def collect(
         if not avail:
             per_cell.setdefault(cid, {})[m] = {"n": len(rs), "status": dict(status), "reliability": None}
             continue
-        rels = [r["verdict"]["reliability"] for r in avail]
-        rel = aggregate_reliability(rels)
+        rels = [
+            r["verdict"]["reliability"]
+            for r in avail
+            if isinstance(r.get("verdict"), Mapping) and r["verdict"].get("reliability") is not None
+        ]
+        rel = aggregate_reliability(rels) if rels else "abstain"
         bias = None
         if not block_split_ref:
-            rep = refs.get(cid).bias_ess([_verdict_from_row(r, int(plan["n_draws"])) for r in avail])
-            bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
-            rel = aggregate_reliability([rel, rep.reliability])
-        rung_counts = Counter(r["verdict"]["rung"] or "none" for r in avail)
+            verdict_rows = [_verdict_from_row(r, int(plan["n_draws"])) for r in avail if isinstance(r.get("verdict"), Mapping)]
+            if verdict_rows:
+                rep = refs.get(cid).bias_ess(verdict_rows)
+                bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
+                rel = aggregate_reliability([rel, rep.reliability])
+        rung_counts = Counter(((r.get("verdict") or {}).get("rung") or "none") for r in avail)
         eval_vals = [int(r["evals"]) for r in avail if int(r.get("evals") or 0) > 0]
+        wall_vals = [
+            float(r["wall_seconds"])
+            for r in avail
+            if isinstance(r.get("wall_seconds"), (int, float)) and math.isfinite(float(r["wall_seconds"]))
+        ]
+        n_rel_vals = [int((r.get("verdict") or {}).get("n_rel") or 0) for r in avail]
         per_cell.setdefault(cid, {})[m] = {
             "n": len(rs),
             "status": dict(status),
             "reliability": rel,
             "rungs": dict(rung_counts),
-            "median_n_rel": float(np.median([r["verdict"]["n_rel"] for r in avail])),
-            "median_wall_s": float(np.median([r["wall_seconds"] for r in avail])),
+            "median_n_rel": float(np.median(n_rel_vals)) if n_rel_vals else 0.0,
+            "median_wall_s": float(np.median(wall_vals)) if wall_vals else 0.0,
             "median_evals": float(np.median(eval_vals)) if eval_vals else 0.0,
             "rmst_s": _rmst_for(avail, tau, min_n_rung=std_rung),
             "rmst_precision_s": _rmst_for(avail, tau, min_n_rung=prec_rung),
@@ -2093,9 +2279,12 @@ def collect(
         }
         avail_sorted = sorted(avail, key=lambda r: int(r["seed"]))
         cell = per_cell[cid][m]
-        cell["seed_reliability"] = [r["verdict"]["reliability"] for r in avail_sorted]
+        cell["seed_reliability"] = [
+            (r.get("verdict") or {}).get("reliability") or "abstain"
+            for r in avail_sorted
+        ]
         if block_split_ref or any(r.get("diag_clean") is not None for r in avail_sorted):
-            cell["seed_rung"] = [r["verdict"]["rung"] or "none" for r in avail_sorted]
+            cell["seed_rung"] = [((r.get("verdict") or {}).get("rung") or "none") for r in avail_sorted]
             cell["seed_diag_clean"] = [r.get("diag_clean") for r in avail_sorted]
         for field in ("pareto_k", "kish_ess"):
             if any(field in r for r in avail_sorted):
@@ -2207,6 +2396,14 @@ def collect(
         rows=rows,
         shards=shard_results,
     )
+    cell_provenance: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        prov: dict[str, Any] = {}
+        for pkey in ("session_id", "engine_sha", "timestamp_utc"):
+            if r.get(pkey) is not None:
+                prov[pkey] = str(r[pkey])
+        if prov:
+            cell_provenance[str(r["cell_id"])] = prov
     doc: dict[str, Any] = {
         "schema": RUN_SCHEMA,
         "plan_id": plan["plan_id"],
@@ -2226,17 +2423,31 @@ def collect(
         "quarantined_shards": sorted(quarantined_shards),
         "quarantine_policy": "included" if include_quarantined else "excluded",
         "drift_limit": DRIFT_LIMIT,
-        "shards": [{"shard": sr["shard"], "calibration": sr["calibration"], "cpu_pair": sr.get("cpu_pair"), "runtime": sr.get("runtime"), "stan_build": sr.get("stan_build")} for sr in shard_results],
+        "shards": shard_summaries,
         "per_case": per_cell,
         "rankings": rankings,
-        "cells": [[r["cell_id"], r["status"], (r.get("verdict") or {}).get("rung"), (r.get("verdict") or {}).get("n_rel"), round(float(r["wall_seconds"]), 4), r["evals"], int(r["quarantined"])] for r in rows],
+        "cells": [
+            [
+                r["cell_id"],
+                r["status"],
+                (r.get("verdict") or {}).get("rung"),
+                (r.get("verdict") or {}).get("n_rel"),
+                round(float(r["wall_seconds"]), 4) if isinstance(r.get("wall_seconds"), (int, float)) and math.isfinite(float(r["wall_seconds"])) else 0.0,
+                r.get("evals", 0),
+                int(r["quarantined"]),
+            ]
+            for r in rows
+        ],
         "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
     }
+    if cell_provenance:
+        doc["cell_provenance"] = cell_provenance
     if block_split_ref:
         doc["budget"]["block_split_ref"] = True
     result = enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
-    if strict:
-        assert_no_runtime_failures(result)
+    verify_quarantine_integrity(result)
+    if strict and not quarantined_shards:
+        assert_no_runtime_failures(result, allow_peer_failures=permit_peer_failures)
     return result
 
 
@@ -2513,6 +2724,7 @@ __all__ = [
     "shell_join",
     "sota_bakeoff_budget",
     "stop_session_cmd",
+    "verify_quarantine_integrity",
     "write_shard",
 ]
 

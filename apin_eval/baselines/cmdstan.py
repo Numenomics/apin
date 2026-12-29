@@ -267,7 +267,12 @@ def _parse_cmdstan_csv(
 
     if phase_costs is not None:
         if "n_leapfrog__" in col_idx:
-            phase_costs.update(warmup_evals=warmup_evals, sampling_evals=total_leapfrog_evals - warmup_evals)
+            if n_warm > 0:
+                phase_costs.update(warmup_evals=warmup_evals, sampling_evals=total_leapfrog_evals - warmup_evals)
+            else:
+                # `save_warmup=0` omits warmup rows from CSV so CmdStan's timed wall-clock is not
+                # penalized by warmup CSV I/O; keep warmup_evals unmeasured (None) instead of 0.
+                phase_costs["sampling_evals"] = total_leapfrog_evals
         # Sequential chains add. Concurrent chains use the longest elapsed phase as a proxy.
         for phase, values in elapsed.items():
             if len(values) == parsed_files:
@@ -292,15 +297,17 @@ def run_cmdstan_baseline(
     metric: str = "diag_e",
     adapt_delta: float | None = None,
     max_treedepth: int | None = None,
+    save_warmup: bool = False,
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
     timeout_seconds: float = 300.0,
-    save_warmup: bool = True,
     cpu_affinity: Sequence[int] | None = None,
 ) -> tuple[RunSubmission, CmdStanRunMetrics]:
     """Run CmdStan HMC-NUTS as a whitebox CPU baseline (`cpu-1` or `cpu-N` with `STAN_THREADS=true`).
 
     Parent wall-clock timer starts immediately before subprocess launch for `timing_policy="cold"`.
+    Defaults to `save_warmup=False` (`save_warmup=0`) so timed runs do not pay warmup CSV I/O
+    overhead; CmdStan still emits `# Elapsed Time` comments for both warmup and sampling phases.
     """
     if metric not in {"diag_e", "dense_e"}:
         raise ValueError(f"metric must be 'diag_e' or 'dense_e', got {metric!r}")
@@ -322,6 +329,7 @@ def run_cmdstan_baseline(
             ("metric", metric),
             ("adapt_delta", "default(0.8)" if adapt_delta is None else f"{float(adapt_delta):g}"),
             ("max_treedepth", "default(10)" if max_treedepth is None else str(int(max_treedepth))),
+            ("save_warmup", "1" if save_warmup else "0"),
         ),
     )
 
@@ -369,7 +377,7 @@ def run_cmdstan_baseline(
                 f"num_chains={int(chains)}",
                 *( [f"num_warmup={int(warmup)}"] if warmup is not None else [] ),
                 *( [f"num_samples={int(samples)}"] if samples is not None else [] ),
-                f"save_warmup={1 if save_warmup else 0}",
+                "save_warmup=1" if save_warmup else "save_warmup=0",
                 "algorithm=hmc",
                 "engine=nuts",
                 *( [f"max_depth={int(max_treedepth)}"] if max_treedepth is not None else [] ),
@@ -403,14 +411,14 @@ def run_cmdstan_baseline(
             if res_run.returncode != 0:
                 raise RuntimeError(f"CmdStan sample failed: {res_run.stderr[-800:]}")
 
-            eff_warmup = (1000 if warmup is None else int(warmup)) if save_warmup else 0
+            eff_warmup = 1000 if warmup is None else int(warmup)
             eff_samples = 1000 if samples is None else int(samples)
             csv_files = sorted(tmp_dir.glob("draws*.csv"))
             phase_costs = {}
             draws, lp, divergences, total_leapfrog_evals = _parse_cmdstan_csv(
                 csv_files,
                 param_names=param_names,
-                warmup_rows_per_file=eff_warmup,
+                warmup_rows_per_file=eff_warmup if save_warmup else 0,
                 phase_costs=phase_costs,
                 serial_chains=cpu_cores_pinned == 1,
                 expected_chains=int(chains),
