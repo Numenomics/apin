@@ -601,6 +601,7 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
           primary_score: item.score,
           s_standard: item.s_std,
           wall_s_median: 0.25,
+          reliability: "ok",
         },
         bearer(bobTok)
       );
@@ -811,6 +812,7 @@ describe("Open-ended Frontier boards, Hutter tie-breaking, duplicate_source & /a
         method: "tempered_bridge",
         suite: "frontier_bimodal_2d",
         state: "verified",
+        reliability: "ok",
         primary_score: 1.4,
         s_standard: 0.88,
         wall_s_median: 0.15,

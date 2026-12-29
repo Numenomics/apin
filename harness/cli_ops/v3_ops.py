@@ -588,7 +588,12 @@ def _run_frontier_bench(
     salt: str | None = None,
     salt_label: str | None = None,
 ) -> dict[str, Any] | None:
-    from apin_eval.frontier_eval import detect_language, evaluate_frontier_submission, resolve_bench_salt
+    from apin_eval.frontier_eval import (
+        detect_language,
+        evaluate_frontier_submission,
+        resolve_bench_salt,
+        resolve_suite_budget,
+    )
 
     path = Path(file_path if file_path is not None else args.file)
     if not path.is_file():
@@ -603,6 +608,15 @@ def _run_frontier_bench(
             return None
     raw_seed = getattr(args, "seed", None)
     panel_seed = 3200 if raw_seed is None else int(raw_seed)
+    budget_cfg = resolve_suite_budget(
+        args.board,
+        timeout_s=getattr(args, "timeout", None),
+        max_evaluations=getattr(args, "max_evals", None),
+        threads=getattr(args, "threads", None),
+    )
+    eff_timeout = float(budget_cfg["max_seconds"])
+    eff_evals = int(budget_cfg["max_evaluations"])
+    eff_threads = int(budget_cfg["threads"])
     lang = detect_language(path)
     remote_url = (os.environ.get("APIN_REMOTE_BENCH_URL") or "").strip()
     if remote_url:
@@ -614,7 +628,9 @@ def _run_frontier_bench(
             "language": lang,
             "suite": args.board,
             "n_replicates": int(args.reps),
-            "timeout_s": float(args.timeout),
+            "timeout_s": eff_timeout,
+            "max_evaluations": eff_evals,
+            "threads": eff_threads,
             "panel_seed": panel_seed,
         }
         if salted:
@@ -629,7 +645,7 @@ def _run_frontier_bench(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=max(300.0, float(args.timeout) * int(args.reps) * 20.0)) as resp:
+            with urllib.request.urlopen(req, timeout=max(300.0, eff_timeout * int(args.reps) * 20.0)) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 if salt_label is not None:
                     res["salt"] = salt_label
@@ -645,7 +661,9 @@ def _run_frontier_bench(
         salt=salt,
         include_holdout=False,
         n_replicates=args.reps,
-        timeout_s=args.timeout,
+        timeout_s=eff_timeout,
+        max_evaluations=eff_evals,
+        threads=eff_threads,
         strict_sandbox=False,
         panel_seed=panel_seed,
     )
@@ -883,6 +901,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "s_exploratory", "s_standard", "s_precision", "n_replicates", "open_ended",
             "debiased_bias_ess", "bias_ess_per_s", "min_ess_bulk", "min_ess_tail",
             "max_rhat", "divergences", "diag_clean", "reliability", "official_record_eligible",
+            "total_cells", "ok_cells", "abstain_cells", "flagged_cells", "silent_fail_cells",
+            "flagged_passing_cells", "silent_fail_rate", "flagged_rate", "budget",
             "compile_s", "warmup_s", "sample_s", "total_s", "ebfmi", "ebfmi_warning",
         )
         if k in result and result[k] is not None

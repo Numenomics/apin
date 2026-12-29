@@ -390,6 +390,30 @@ export function isChallengeSuite(arena: Arena, suite: string): boolean {
   return CHALLENGE_SUITES[arena].has(suite);
 }
 
+/**
+ * Canonical allowed hardware profiles for a `(arena, suite)` pair.
+ * Enforces strict lane separation so callers cannot submit e.g. `cpu-1 / frontier_v08`
+ * or `gpu-T4 / frontier_v08_fast`.
+ */
+export function allowedHardwareProfilesForSuite(arena: Arena, suite: string): readonly HardwareProfile[] {
+  if (arena !== "posterior") return HARDWARE_PROFILES;
+  if (suite === "frontier_v08_fast") return ["cpu-1"];
+  if (suite === "frontier_v08" || suite.startsWith("frontier_v08_")) return ["cpu-N"];
+  if (
+    suite === "frontier" ||
+    suite === "frontier_dev" ||
+    suite === "frontier_val" ||
+    suite === "frontier_holdout"
+  ) {
+    return ["cpu-1", "cpu-N", "gpu-T4"];
+  }
+  return ["cpu-1", "cpu-N"];
+}
+
+export function isCompatibleHardwareSuite(arena: Arena, hardwareProfile: string, suite: string): boolean {
+  return (allowedHardwareProfilesForSuite(arena, suite) as readonly string[]).includes(hardwareProfile);
+}
+
 export function isOpenEndedView(arena: string, suite: string): boolean {
   return arena === "posterior" && OPEN_ENDED_SUITES.has(suite);
 }

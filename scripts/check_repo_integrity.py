@@ -337,6 +337,49 @@ def check_d1_schema_replay() -> list[str]:
         counter = conn.execute("SELECT value FROM flywheel_counters WHERE name='submissions'").fetchone()
         if counter != (len(payload["runs"]) + 1,):
             problems.append("D1 submissions counter drifted during pruning")
+
+        # Verify in-place production deploy migration: pre-0005 submissions schema + ci.yml
+        # additive ALTER TABLE statements (applied twice for idempotency) + schema.sql + seed.sql.
+        ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+        if not ci_path.is_file():
+            problems.append("missing .github/workflows/ci.yml for deploy migration parity check")
+        else:
+            ci_text = ci_path.read_text(encoding="utf-8")
+            import re as _re
+            alters = _re.findall(r'ALTER TABLE submissions ADD COLUMN [^"\n]+;', ci_text)
+            mig0005_cols = (
+                "rhat", "ess_bulk", "ess_tail", "divergences", "diag_clean",
+                "reliability", "compile_s", "warmup_s", "sample_s", "ebfmi",
+            )
+            missing_ci_cols = [c for c in mig0005_cols if not any(f"ADD COLUMN {c} " in a for a in alters)]
+            if missing_ci_cols:
+                problems.append(f".github/workflows/ci.yml deploy-flywheel missing 0005 ALTER TABLE for: {missing_ci_cols}")
+            else:
+                schema_text = schema_path.read_text(encoding="utf-8")
+                pre_lines = [
+                    ln for ln in schema_text.splitlines()
+                    if not _re.match(r"^\s*(?:" + "|".join(mig0005_cols) + r")\s+(?:REAL|INTEGER|TEXT)\b", ln)
+                ]
+                upg = sqlite3.connect(":memory:")
+                try:
+                    upg.executescript("\n".join(pre_lines))
+                    # Apply twice to verify idempotency (second pass must only hit duplicate column name).
+                    for pass_idx in range(2):
+                        for stmt in alters:
+                            try:
+                                upg.execute(stmt)
+                            except sqlite3.OperationalError as exc:
+                                if pass_idx == 1 and "duplicate column name" in str(exc).lower():
+                                    continue
+                                raise
+                    upg.executescript(schema_text)
+                    upg.executescript(sql)
+                    upg_cols = {row[1] for row in upg.execute("PRAGMA table_info(submissions)")}
+                    still_missing = [c for c in mig0005_cols if c not in upg_cols]
+                    if still_missing:
+                        problems.append(f"in-place D1 upgrade replay missing columns: {still_missing}")
+                finally:
+                    upg.close()
     except sqlite3.Error as exc:
         problems.append(f"D1 schema replay failed: {exc}")
     finally:

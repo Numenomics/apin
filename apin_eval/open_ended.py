@@ -238,6 +238,7 @@ def score_open_ended_run(
     cert_valid: bool | None = None,
     cert_width_ratio: float | None = None,
     cleared_standard_override: bool | None = None,
+    diag_clean: bool | None = None,
     config: OpenEndedConfig = DEFAULT_OPEN_ENDED_CONFIG,
 ) -> OpenEndedRunScore:
     """Compute unbounded, accuracy-gated open-ended score for a single independent run."""
@@ -281,9 +282,12 @@ def score_open_ended_run(
     clamped_err = min(max(float(normalized_error), eff_floor), config.max_error_cap)
     acc_bits = -math.log10(clamped_err)
     cleared = bool(normalized_error <= 1.0) if cleared_standard_override is None else bool(cleared_standard_override)
+    # Award zero speed credit when self-diagnostics explicitly fail (`diag_clean is False`)
+    # to close the unconverged I[e <= 1] speed-cliff exploit.
+    speed_eligible = cleared and (diag_clean is not False)
 
     def _speed_bits(t_s: float) -> float:
-        if not cleared or not math.isfinite(t_s) or t_s < 0.0:
+        if not speed_eligible or not math.isfinite(t_s) or t_s < 0.0:
             return 0.0
         return max(0.0, math.log10(config.reference_budget_s / max(t_s, config.wall_floor_s)))
 

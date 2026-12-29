@@ -324,21 +324,34 @@
   function chart(root, view, part, choose) {
     const { refs, runs, records, best } = part;
     const format = v => formatPrimary(view, v);
-    // Strict 1:1 lane & denominator parity: never plot mismatched-denominator references
-    // (e.g. 20-target cpu-1 lines onto 27-target frontier or 32-target frontier_v08 hero charts).
-    const expectedCases =
+    const caseCountOf = r => {
+      const n = Number(r?.n_cases ?? r?.metrics?.n_cases);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    // Strict 1:1 lane & denominator parity: never silently plot mismatched-denominator
+    // references onto contributor trajectories (e.g. 20-target cpu-1 lines onto 27/32-target
+    // charts, or 32-target v0.8.0 snapshot baselines as 1:1 against 38-target sealed runs).
+    const verifiedRunCases = records.map(caseCountOf).filter(n => n != null);
+    const anyRunCases = runs.map(caseCountOf).filter(n => n != null);
+    const activeContenderCases = verifiedRunCases[0] ?? anyRunCases[0] ?? null;
+    const snapshotCases =
       view.suite === "frontier_v08" ? 32 :
       view.suite === "frontier_v08_fast" ? 27 :
       (view.suite === "frontier" && view.hardware_profile === "cpu-1") ? 27 :
       null;
-    const matchedRefs = expectedCases == null
+    const requiredRefCases = activeContenderCases ?? snapshotCases;
+    const strictMatchedRefs = requiredRefCases == null
       ? refs
-      : refs.filter(r => {
-          const n = Number(r.n_cases ?? r.metrics?.n_cases);
-          return Number.isFinite(n) && n === expectedCases;
-        });
-    // Label the strongest white-box reference and the strongest black-box ones.
-    const labeled = [...matchedRefs.filter(isWhiteBox).slice(0, 1), ...matchedRefs.filter(r => !isWhiteBox(r)).slice(0, 3)].sort(rank);
+      : refs.filter(r => caseCountOf(r) === requiredRefCases);
+    // When verified/public contributor runs have a distinct denominator from the release snapshot
+    // (e.g. 38-target sealed or 30-target public on frontier_v08 vs 32-target v0.8.0 snapshot),
+    // do NOT plot unmatched snapshot lines as 1:1 references; surface the exact denominator note.
+    const denomMismatchNote =
+      !strictMatchedRefs.length && snapshotCases != null && activeContenderCases != null && activeContenderCases !== snapshotCases
+        ? `Reference lines omitted from chart (${snapshotCases}-target release snapshot vs ${activeContenderCases}-target board runs — not 1:1 comparable)`
+        : "";
+    // Label the strongest white-box reference and the strongest black-box ones (strict 1:1 denominator only).
+    const labeled = [...strictMatchedRefs.filter(isWhiteBox).slice(0, 1), ...strictMatchedRefs.filter(r => !isWhiteBox(r)).slice(0, 3)].sort(rank);
 
     function draw() {
       const width = Math.floor(root.clientWidth);
@@ -383,6 +396,7 @@
           ${runs.some(r => !verified(r)) ? '<span><i class="dot-claim"></i>Self-reported</span>' : ""}
           ${view.arena === "posterior" && labeled.some(r => !isWhiteBox(r)) ? '<span><span class="access"></span>Black-box reference (log density and gradient)</span>' : ""}
           ${labeled.some(isWhiteBox) ? '<span><span class="access white"></span>White-box reference (reads model code)</span>' : ""}
+          ${denomMismatchNote ? `<span>${esc(denomMismatchNote)}</span>` : ""}
           ${hidden ? `<span>${hidden} ${hidden === 1 ? "run" : "runs"} off the scale</span>` : ""}</p>`;
     }
     root.onclick = e => { const g = e.target.closest("[data-run]"); if (g) choose(g.dataset.run); };
@@ -436,16 +450,22 @@
         const prov = provenanceBadge(r);
         const rel = r.reliability ?? m.reliability ?? null;
         const relNote = rel && !isRecordEligible(r) ? ` · ${rel} (no record)` : "";
+        const totCells = Number(m.total_cells ?? r.total_cells);
+        const sfCells = Number(m.silent_fail_cells ?? r.silent_fail_cells);
+        const flCells = Number(m.flagged_cells ?? r.flagged_cells);
+        const cellRelNote = Number.isFinite(totCells) && totCells > 1 && (Number.isFinite(sfCells) || Number.isFinite(flCells))
+          ? ` · silent_fail ${Number.isFinite(sfCells) ? sfCells : 0}/${totCells}, flagged ${Number.isFinite(flCells) ? flCells : 0}/${totCells}`
+          : "";
         const eb = r.ebfmi ?? m.ebfmi;
         const ebNote = Number.isFinite(eb) && eb < 0.3 ? ` · E-BFMI ${eb.toFixed(2)}<0.3` : "";
         const who = own ? `${r.author}, ${agent(r) === "Undisclosed" ? "model undisclosed" : agent(r)}`
           : r.code_sha ? `Numenomics, commit ${r.code_sha.slice(0, 7)}${prov ? ` (${prov})` : ""}`
           : /^(numenomics|prism|cascade)/i.test(r.method) ? `Numenomics${prov ? ` (${prov})` : ""}`
           : `${posterior ? "Package defaults" : "Reference"}${prov ? ` (${prov})` : ""}`;
-        const covNote = Number.isFinite(nCases) && posterior && (view.suite === "frontier" || view.suite === "frontier_v08")
+        const covNote = Number.isFinite(nCases) && posterior && (view.suite === "frontier" || view.suite === "frontier_v08" || view.suite === "frontier_v08_fast")
           ? ` · ${nCases} targets` : "";
         return `<tr data-id="${esc(r.id)}" class="${own ? "own" : ""}"><td>${verified(r) && hasScore && isRecordEligible(r) ? ++place : "—"}</td>
-          <td><button class="link">${methodName(r.method, r)}</button><small>${esc(who)}${esc(covNote)}${verified(r) ? "" : ", self-reported"}${esc(relNote)}${esc(ebNote)}</small></td>
+          <td><button class="link">${methodName(r.method, r)}</button><small>${esc(who)}${esc(covNote)}${verified(r) ? "" : ", self-reported"}${esc(relNote)}${esc(cellRelNote)}${esc(ebNote)}</small></td>
           <td class="bar-cell">${hasScore ? `<i style="left:${from}%;width:${to - from}%"${isWhiteBox(r) ? ' class="white"' : ""}></i>` : ""}</td>
           <td class="value">${hasScore ? formatPrimary(view, v) : "—"}</td>
           ${posterior ? `<td>${whole(m.debiased_bias_ess)}</td><td>${whole(r.ess_bulk ?? m.min_ess_bulk ?? m.ess_bulk)}</td><td>${percent(r.diag_clean ?? m.diag_clean)}</td>`

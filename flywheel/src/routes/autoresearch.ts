@@ -1329,18 +1329,25 @@ export const opCheckArenaFrontier: Op = async ({ env }, args) => {
 
   let incumbent: ReturnType<typeof deserializeSubmission> | null = null;
   if (arena && profile && suite) {
-    const row = await env.DB
+    const candRes = await env.DB
       .prepare(
         `SELECT * FROM submissions
          WHERE arena = ? AND hardware_profile = ? AND suite = ?
            AND state = 'verified' AND verification_tier = 'official'
            AND role <> 'negative_control' AND primary_score IS NOT NULL
+           AND (reliability IS NULL OR reliability NOT IN ('silent_fail', 'flagged'))
          ${orderSqlFor(arena, false)}
-         LIMIT 1`
+         LIMIT 20`
       )
       .bind(arena, profile, suite)
-      .first<SubmissionRow>();
-    incumbent = row ? deserializeSubmission(row) : null;
+      .all<SubmissionRow>();
+    for (const row of candRes.results ?? []) {
+      const rec = deserializeSubmission(row);
+      if (rec.official_record_eligible) {
+        incumbent = rec;
+        break;
+      }
+    }
   }
 
   const claims = await queryActiveClaims(

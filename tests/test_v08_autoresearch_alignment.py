@@ -319,3 +319,210 @@ def test_prompt_role_isolation_and_repo_integrity_checks() -> None:
     assert cri.check_prompt_role_isolation() == []
     assert cri.check_join_parity() == []
     assert cri.check_v3_release_parity() == []
+    assert cri.check_d1_schema_replay() == []
+
+
+def test_b3_non_vacuous_panel_reliability_and_zero_speed_credit_when_unclean(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apin_eval import frontier_eval as fe
+    from apin_eval.contracts import DEFAULT_RUNGS, RunSubmission
+    from apin_eval.open_ended import score_open_ended_run
+    from apin_eval.panels import build_frontier_board_panel
+    from apin_eval.scorer import score_benchmark
+
+    # 1. open_ended awards zero speed credit when diag_clean is False (closes I[e <= 1] speed-cliff exploit).
+    clean_fast = score_open_ended_run(
+        case_id="c", method_id="m", run_id=0, status="ok", wall_seconds=0.05, normalized_error=0.5, diag_clean=True
+    )
+    unclean_fast = score_open_ended_run(
+        case_id="c", method_id="m", run_id=0, status="ok", wall_seconds=0.05, normalized_error=0.5, diag_clean=False
+    )
+    assert clean_fast.speed_bits > 0.0
+    assert unclean_fast.speed_bits == 0.0
+    assert unclean_fast.open_score < clean_fast.open_score
+
+    # Helper to run _summarize on a 2-target panel with controlled per-case RefereeV2 diagnostics.
+    c1 = build_frontier_board_panel("frontier_bimodal_2d", seed=10, salted=False, include_holdout=False)[0]
+    c2 = build_frontier_board_panel("frontier_funnel_10d", seed=11, salted=False, include_holdout=False)[0]
+    rng = np.random.default_rng(123)
+    good_draws_1 = rng.normal(size=(400, c1.target.dim))
+    good_draws_2 = rng.normal(size=(400, c2.target.dim))
+    subs = [
+        RunSubmission(case_id=c1.case_id, method_id=fe.METHOD_ID, run_id=0, wall_seconds=0.1, status="ok", draws=good_draws_1),
+        RunSubmission(case_id=c2.case_id, method_id=fe.METHOD_ID, run_id=0, wall_seconds=0.1, status="ok", draws=good_draws_2),
+    ]
+    report = score_benchmark(
+        [c1.case_spec, c2.case_spec],
+        subs,
+        budgets=fe.FRONTIER_BUDGETS,
+        rungs=DEFAULT_RUNGS,
+        expected_replicates=1,
+        fixed_standard_panel=True,
+    )
+
+    # 2a. Multi-target panel with 1 passing `flagged` cell (e <= 1 && !diag_clean) MUST block official panel record!
+    diag_seq_exploit = iter(
+        [
+            {
+                "min_ess_bulk": 500.0, "min_ess_tail": 450.0, "max_rhat": 1.002, "divergences": 0,
+                "diag_clean": True, "reliability": "ok", "cleared_standard": True, "flagged_passing": False,
+                "official_record_eligible": True, "warmup_s": 0.02, "sample_s": 0.08, "ebfmi": None, "ebfmi_warning": False,
+            },
+            {
+                "min_ess_bulk": 12.0, "min_ess_tail": 9.0, "max_rhat": 1.38, "divergences": 14,
+                "diag_clean": False, "reliability": "flagged", "cleared_standard": True, "flagged_passing": True,
+                "official_record_eligible": False, "warmup_s": 0.02, "sample_s": 0.08, "ebfmi": None, "ebfmi_warning": False,
+            },
+        ]
+    )
+    monkeypatch.setattr(fe, "_compute_case_referee_diagnostics", lambda *a, **kw: next(diag_seq_exploit))
+    res_exploit = fe._summarize(report, [c1, c2], 1, submissions=subs)
+    assert res_exploit["total_cells"] == 2
+    assert res_exploit["flagged_cells"] == 1
+    assert res_exploit["flagged_passing_cells"] == 1
+    assert res_exploit["reliability"] == "flagged"
+    assert res_exploit["official_record_eligible"] is False
+
+    # 2b. Multi-target panel with 1 unsolved `silent_fail` hard target and 0 passing `flagged` cells
+    #     STAYS eligible for official panel records while surfacing `silent_fail_cells / total_cells`!
+    diag_seq_bnn_miss = iter(
+        [
+            {
+                "min_ess_bulk": 500.0, "min_ess_tail": 450.0, "max_rhat": 1.002, "divergences": 0,
+                "diag_clean": True, "reliability": "ok", "cleared_standard": True, "flagged_passing": False,
+                "official_record_eligible": True, "warmup_s": 0.02, "sample_s": 0.08, "ebfmi": None, "ebfmi_warning": False,
+            },
+            {
+                "min_ess_bulk": 420.0, "min_ess_tail": 380.0, "max_rhat": 1.005, "divergences": 0,
+                "diag_clean": True, "reliability": "silent_fail", "cleared_standard": False, "flagged_passing": False,
+                "official_record_eligible": False, "warmup_s": 0.02, "sample_s": 0.08, "ebfmi": None, "ebfmi_warning": False,
+            },
+        ]
+    )
+    monkeypatch.setattr(fe, "_compute_case_referee_diagnostics", lambda *a, **kw: next(diag_seq_bnn_miss))
+    res_bnn = fe._summarize(report, [c1, c2], 1, submissions=subs)
+    assert res_bnn["total_cells"] == 2
+    assert res_bnn["ok_cells"] == 1
+    assert res_bnn["silent_fail_cells"] == 1
+    assert res_bnn["flagged_cells"] == 0
+    assert res_bnn["flagged_passing_cells"] == 0
+    assert res_bnn["silent_fail_rate"] == pytest.approx(0.5)
+    assert res_bnn["flagged_rate"] == pytest.approx(0.0)
+    assert res_bnn["reliability"] == "ok"
+    assert res_bnn["official_record_eligible"] is True
+    res_bnn.update({"suite": "frontier_v08", "label": "Cascade v0.8.0", "language": "rust", "salted": True})
+    rendered = fe.format_frontier_result(res_bnn)
+    assert "silent_fail=1/2" in rendered
+    assert "flagged=0/2 (passing_flagged=0)" in rendered
+
+
+def test_b2_b4_colab_verifier_v08_lanes_diagnostics_and_budgets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import colab_verify_worker as cvw
+    from apin_eval import frontier_eval as fe
+    from harness import cli
+
+    # B4: colab_verify_worker supports frontier_v08 (cpu-N) and frontier_v08_fast (cpu-1).
+    assert ("posterior", "cpu-N", "frontier_v08") in cvw.SUPPORTED_LANES
+    assert ("posterior", "cpu-1", "frontier_v08_fast") in cvw.SUPPORTED_LANES
+    assert ("posterior", "cpu-N", "frontier_v08") in cvw.lanes_for("cpu-N", "all")
+    assert ("posterior", "cpu-1", "frontier_v08_fast") in cvw.lanes_for("cpu-1", "all")
+    assert ("posterior", "cpu-1", "frontier_v08") not in cvw.SUPPORTED_LANES
+
+    # B4: resolve_suite_budget wires V08_BUDGET_DEFAULTS & V08_FAST_BUDGET_DEFAULTS end-to-end.
+    b_v08 = fe.resolve_suite_budget("frontier_v08")
+    assert b_v08 == {"hardware_profile": "cpu-N", "threads": 4, "max_seconds": 30.0, "max_evaluations": 200_000}
+    b_fast = fe.resolve_suite_budget("frontier_v08_fast")
+    assert b_fast == {"hardware_profile": "cpu-1", "threads": 1, "max_seconds": 15.0, "max_evaluations": 100_000}
+
+    # B2 & B4: _evaluate_frontier_sealed passes resolved v08 budget and forwards ALL RefereeV2 diagnostics.
+    seen_eval: dict = {}
+
+    def fake_eval(src, **kw):
+        seen_eval.update(kw)
+        return {
+            "primary_score": 1.25,
+            "open_score": 1.25,
+            "s_exploratory": 1.0,
+            "s_standard": 0.95,
+            "s_precision": 0.7,
+            "wall_s_median": 1.4,
+            "n_replicates": kw["n_replicates"],
+            "n_ok_runs": 10,
+            "n_cases": 38,
+            "pinned_cpu": [0, 1, 2, 3],
+            "max_rhat": 1.004,
+            "min_ess_bulk": 880.0,
+            "min_ess_tail": 710.0,
+            "divergences": 0,
+            "diag_clean": 1.0,
+            "reliability": "ok",
+            "official_record_eligible": True,
+            "total_cells": 38,
+            "ok_cells": 37,
+            "abstain_cells": 0,
+            "flagged_cells": 0,
+            "silent_fail_cells": 1,
+            "flagged_passing_cells": 0,
+            "compile_s": 0.35,
+            "warmup_s": 0.4,
+            "sample_s": 1.0,
+            "total_s": 1.75,
+            "ebfmi": 0.85,
+            "ebfmi_warning": False,
+            "cases": [],
+            "open_ended": {"reference_budget_s": 5.0},
+            "budget": b_v08,
+        }
+
+    monkeypatch.setattr(fe, "evaluate_frontier_submission", fake_eval)
+    verdict = cvw._evaluate_frontier_sealed(
+        source_code="def approximate(o, b, r): pass\n",
+        suite="frontier_v08",
+        profile="cpu-N",
+        n_replicates=3,
+        max_seconds=None,
+    )
+    assert verdict is not None and verdict["passed"] is True
+    assert seen_eval["timeout_s"] == 30.0
+    assert seen_eval["max_evaluations"] == 200_000
+    assert seen_eval["threads"] == 4
+    for fld in ("reliability", "rhat", "ess_bulk", "ess_tail", "divergences", "diag_clean", "compile_s", "warmup_s", "sample_s", "ebfmi"):
+        assert fld in verdict, f"colab_verify_worker omitted {fld}"
+    assert verdict["reliability"] == "ok"
+    assert verdict["metrics"]["flagged_passing_cells"] == 0
+    assert verdict["metrics"]["silent_fail_cells"] == 1
+    assert "posterior/cpu-N/frontier_v08" in verdict["note"]
+
+    # B4: CLI `apin bench` forwards resolved v08 vs v08_fast budgets cleanly.
+    sub_py = tmp_path / "s.py"
+    sub_py.write_text("def approximate(o, b, r): pass\n", encoding="utf-8")
+    seen_cli: list[dict] = []
+
+    def fake_cli_eval(path, **kw):
+        seen_cli.append(dict(kw))
+        return {
+            "suite": kw["suite"], "label": "v08", "language": "python", "salted": kw["salted"],
+            "n_replicates": kw["n_replicates"], "open_score": 0.5, "primary_score": 0.5,
+            "s_exploratory": 1.0, "s_standard": 1.0, "s_precision": 0.5, "wall_s_median": 0.2,
+            "compile_s": 0.0, "total_s": 0.2, "reliability": "ok", "official_record_eligible": True,
+            "n_ok_runs": kw["n_replicates"], "n_crashes": 0, "cases": [],
+        }
+
+    monkeypatch.setattr(fe, "evaluate_frontier_submission", fake_cli_eval)
+    assert cli.main(["bench", str(sub_py), "--board", "frontier_v08", "--json"]) == 0
+    assert cli.main(["bench", str(sub_py), "--board", "frontier_v08_fast", "--json"]) == 0
+    _ = capsys.readouterr()
+    assert (seen_cli[0]["timeout_s"], seen_cli[0]["max_evaluations"], seen_cli[0]["threads"]) == (30.0, 200_000, 4)
+    assert (seen_cli[1]["timeout_s"], seen_cli[1]["max_evaluations"], seen_cli[1]["threads"]) == (15.0, 100_000, 1)
+
+
+def test_non_posterior_arenas_retain_1s_reference_budget() -> None:
+    from apin_eval import genbayes, open_ended, pfn_ppd, queries_arena
+
+    assert open_ended.DEFAULT_OPEN_ENDED_CONFIG.reference_budget_s == 5.0
+    assert pfn_ppd.DEFAULT_BUDGETS.open_config.reference_budget_s == 1.0
+    assert queries_arena.DEFAULT_QUERY_OPEN_ENDED_CONFIG.reference_budget_s == 1.0
+    assert genbayes.DEFAULT_GENBAYES_OPEN_ENDED_CONFIG.reference_budget_s == 1.0
+

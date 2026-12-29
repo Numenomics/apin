@@ -20,9 +20,11 @@ import {
   FLAG_STATES,
   HARDWARE_PROFILES,
   ID_RULE,
+  allowedHardwareProfilesForSuite,
   isArchivedView,
   isChallengeSuite,
   isCompatibleContract,
+  isCompatibleHardwareSuite,
   V08_HEADLINE_SUITES,
   LIMITS,
   OPEN_ENDED_FAILURE_FLOOR,
@@ -155,18 +157,37 @@ async function evaluateFrontierVerificationNeed(
   if (opts.claimedPairedCiLo !== null && opts.claimedPairedCiLo > 0) {
     return { queue: true, reason: "paired_win_claim" };
   }
-  const leaderRow = await db
+  const leaderCandidates = await db
     .prepare(
-      `SELECT id, primary_score, metrics_json
+      `SELECT id, role, state, verification_tier, primary_score, reliability, metrics_json
        FROM submissions
        WHERE arena = ? AND hardware_profile = ? AND suite = ?
-         AND state = 'verified' AND primary_score IS NOT NULL
+         AND state = 'verified' AND verification_tier = 'official' AND primary_score IS NOT NULL
          AND role <> 'negative_control' AND id <> ?
+         AND (reliability IS NULL OR reliability NOT IN ('silent_fail', 'flagged'))
        ${orderSqlFor(opts.arena, false)}
-       LIMIT 1`
+       LIMIT 20`
     )
     .bind(opts.arena, opts.hardwareProfile, opts.suite, opts.id)
-    .first<{ id: string; primary_score: number; metrics_json: string | null }>();
+    .all<{
+      id: string;
+      role: string;
+      state: string;
+      verification_tier: string | null;
+      primary_score: number;
+      reliability: string | null;
+      metrics_json: string | null;
+    }>();
+
+  const leaderRow = (leaderCandidates.results ?? []).find((r) =>
+    isOfficialRecordEligible(r.reliability, parseJsonSafe<Record<string, unknown> | null>(r.metrics_json, null), {
+      arena: opts.arena,
+      id: r.id,
+      role: r.role,
+      state: r.state,
+      verification_tier: r.verification_tier,
+    })
+  ) ?? null;
 
   if (!leaderRow || toFiniteNumber(leaderRow.primary_score) === null) {
     return { queue: true, reason: "empty_verified_board" };
@@ -646,6 +667,10 @@ export const opProgression: Op = async ({ env }, args) => {
     ? `, json_extract(metrics_json, '$.n_cases') AS n_cases,
          json_extract(metrics_json, '$.debiased_bias_ess') AS debiased_bias_ess,
          json_extract(metrics_json, '$.diag_clean') AS diag_clean,
+         json_extract(metrics_json, '$.total_cells') AS total_cells,
+         json_extract(metrics_json, '$.silent_fail_cells') AS silent_fail_cells,
+         json_extract(metrics_json, '$.flagged_cells') AS flagged_cells,
+         json_extract(metrics_json, '$.flagged_passing_cells') AS flagged_passing_cells,
          (SELECT json_group_object(json_extract(c.value, '$.case_id'), json_extract(c.value, '$.open_score'))
           FROM json_each(submissions.metrics_json, '$.cases') c) AS case_scores`
     : "";
@@ -729,6 +754,12 @@ export const opProgression: Op = async ({ env }, args) => {
           n_cases: toFiniteNumber(r.n_cases),
           debiased_bias_ess: toFiniteNumber(r.debiased_bias_ess),
           diag_clean: toFiniteNumber(r.diag_clean),
+          ...(toFiniteNumber(r.total_cells) !== null ? { total_cells: toFiniteNumber(r.total_cells) } : {}),
+          ...(toFiniteNumber(r.silent_fail_cells) !== null ? { silent_fail_cells: toFiniteNumber(r.silent_fail_cells) } : {}),
+          ...(toFiniteNumber(r.flagged_cells) !== null ? { flagged_cells: toFiniteNumber(r.flagged_cells) } : {}),
+          ...(toFiniteNumber(r.flagged_passing_cells) !== null
+            ? { flagged_passing_cells: toFiniteNumber(r.flagged_passing_cells) }
+            : {}),
         },
       }),
       method: String(r.method),
@@ -757,7 +788,17 @@ export const opProgression: Op = async ({ env }, args) => {
       divergences: toFiniteNumber(r.divergences),
       diag_clean: toFiniteNumber(r.diag_clean),
       reliability: toNullableString(r.reliability),
-      official_record_eligible: isOfficialRecordEligible(toNullableString(r.reliability), null),
+      official_record_eligible: isOfficialRecordEligible(
+        toNullableString(r.reliability),
+        caseColumns ? { flagged_passing_cells: toFiniteNumber(r.flagged_passing_cells) } : null,
+        {
+          arena,
+          id: String(r.id),
+          role: String(r.role),
+          state: String(r.state),
+          verification_tier: toNullableString(r.verification_tier),
+        }
+      ),
       compile_s: toFiniteNumber(r.compile_s),
       warmup_s: toFiniteNumber(r.warmup_s),
       sample_s: toFiniteNumber(r.sample_s),
@@ -1142,6 +1183,15 @@ export const opPostSubmission: Op = async (ctx, args) => {
     });
   }
   if (!isChallengeSuite(arena, suite)) return out(400, { error: "invalid_challenge_suite", arena, suite });
+  if (!isCompatibleHardwareSuite(arena, hardwareProfile, suite)) {
+    return out(400, {
+      error: "incompatible_hardware_suite",
+      arena,
+      hardware_profile: hardwareProfile,
+      suite,
+      allowed_profiles: [...allowedHardwareProfilesForSuite(arena, suite)],
+    });
+  }
   if (!method) return out(400, { error: "missing_field", field: "method" });
   if (!methodSummary) {
     return out(400, {

@@ -53,7 +53,7 @@ from .panels import (
     build_frontier_board_panel,
 )
 from .referee_v2 import RELIABILITY_ORDER, RunVerdict, judge_run, run_diagnostics
-from .v08_suite import V08_SEALED_HOLDOUT_CASE_IDS
+from .v08_suite import V08_BUDGET_DEFAULTS, V08_FAST_BUDGET_DEFAULTS, V08_SEALED_HOLDOUT_CASE_IDS
 from .scorer import EvaluatedRun, ScorecardReport, score_benchmark
 
 FRONTIER_BUDGETS: tuple[BudgetSpec, ...] = (
@@ -71,6 +71,46 @@ RUSTC_TIMEOUT_S = 30.0
 MAX_DRAWS_PER_RUN = 8000
 DRAWS_PER_RUN = MAX_DRAWS_PER_RUN  # backwards-compatible alias
 NATIVE_MAX_EVALUATIONS = 100_000
+
+
+def resolve_suite_budget(
+    suite: str,
+    *,
+    timeout_s: float | None = None,
+    max_evaluations: int | None = None,
+    threads: int | None = None,
+) -> dict[str, Any]:
+    """Resolve canonical `(hardware_profile, threads, max_seconds, max_evaluations)` for a Frontier board.
+
+    Wires ``V08_BUDGET_DEFAULTS`` (cpu-N: 4 threads, 30s cap, 200k evals) on ``frontier_v08`` /
+    ``v08_*`` boards and ``V08_FAST_BUDGET_DEFAULTS`` (cpu-1: 1 thread, 15s cap, 100k evals) on
+    ``frontier_v08_fast`` while preserving 1-core / 15s / 100k defaults on legacy ``cpu-1`` boards.
+    """
+    if suite == "frontier_v08_fast":
+        base_profile = str(V08_FAST_BUDGET_DEFAULTS["hardware_profile"])
+        base_threads = int(V08_FAST_BUDGET_DEFAULTS["threads"])
+        base_timeout = float(V08_FAST_BUDGET_DEFAULTS["max_seconds"])
+        base_evals = int(V08_FAST_BUDGET_DEFAULTS["max_evaluations"])
+    elif suite in V08_BOARD_SPECS:
+        base_profile = str(V08_BUDGET_DEFAULTS["hardware_profile"])
+        base_threads = int(V08_BUDGET_DEFAULTS["threads"])
+        base_timeout = float(V08_BUDGET_DEFAULTS["max_seconds"])
+        base_evals = int(V08_BUDGET_DEFAULTS["max_evaluations"])
+    else:
+        base_profile = "cpu-1"
+        base_threads = 1
+        base_timeout = 15.0
+        base_evals = NATIVE_MAX_EVALUATIONS
+
+    eff_timeout = float(timeout_s) if timeout_s is not None else base_timeout
+    eff_evals = int(max_evaluations) if max_evaluations is not None else base_evals
+    eff_threads = max(1, int(threads)) if threads is not None else base_threads
+    return {
+        "hardware_profile": base_profile,
+        "threads": eff_threads,
+        "max_seconds": eff_timeout,
+        "max_evaluations": eff_evals,
+    }
 
 
 def is_official_record_eligible(reliability: str | None) -> bool:
@@ -277,6 +317,8 @@ def _broker_runner(
     lang: str,
     timeout_s: float,
     strict_sandbox: bool,
+    workers: int = 1,
+    max_evaluations: int = NATIVE_MAX_EVALUATIONS,
     run_meta_out: dict[tuple[str, int], dict[str, Any]] | None = None,
 ) -> Callable[[PanelCase, Any, int, Path], RunOutcome]:
     """Run a Python or compiled Rust worker under the OS-confined `apin-broker` (PID/net/Landlock/seccomp)."""
@@ -304,9 +346,9 @@ def _broker_runner(
         common = dict(
             **target_args,
             affine_json=affine_path,
-            workers=1,
+            workers=max(1, int(workers)),
             max_draws=MAX_DRAWS_PER_RUN,
-            max_evaluations=NATIVE_MAX_EVALUATIONS,
+            max_evaluations=int(max_evaluations),
             max_seconds=timeout_s,
             seed=rep_seed,
             strict_sandbox=strict_sandbox,
@@ -336,13 +378,35 @@ def _broker_runner(
     return run
 
 
-@contextlib.contextmanager
-def _pinned_to_one_cpu(enabled: bool) -> Iterator[int | None]:
-    """Pin this process (and so every worker it spawns) to one CPU; no-op where unsupported.
+def _select_distinct_cpus(ordered: list[int], count: int) -> list[int]:
+    """Pick `count` CPUs preferring distinct physical cores on SMT hosts, spread by PID."""
+    k = max(1, min(int(count), len(ordered)))
+    by_core: dict[tuple[str, str], list[int]] = {}
+    for cpu in ordered:
+        topo = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            pkg = (topo / "physical_package_id").read_text(encoding="utf-8").strip()
+            core = (topo / "core_id").read_text(encoding="utf-8").strip()
+            by_core.setdefault((pkg, core), []).append(cpu)
+        except OSError:
+            by_core.setdefault(("?", str(cpu)), []).append(cpu)
+    # Round-robin first sibling of each physical core, then remaining siblings.
+    preferred: list[int] = []
+    buckets = [list(v) for v in by_core.values()]
+    while any(buckets):
+        for b in buckets:
+            if b:
+                preferred.append(b.pop(0))
+    if not preferred:
+        preferred = list(ordered)
+    offset = os.getpid() % len(preferred)
+    rotated = preferred[offset:] + preferred[:offset]
+    return rotated[:k]
 
-    Spreads concurrent benchmark sessions across available CPUs via PID modulo while
-    still confining each session strictly to a single logical core (`cpu-1`).
-    """
+
+@contextlib.contextmanager
+def _pinned_to_cpus(enabled: bool, n_cpus: int = 1) -> Iterator[int | list[int] | None]:
+    """Pin this process (and spawned workers) to `n_cpus` distinct cores; no-op where unsupported."""
     if not enabled or not hasattr(os, "sched_setaffinity"):
         yield None
         return
@@ -352,16 +416,23 @@ def _pinned_to_one_cpu(enabled: bool) -> Iterator[int | None]:
         if not ordered:
             yield None
             return
-        cpu = ordered[os.getpid() % len(ordered)]
-        os.sched_setaffinity(0, {cpu})
+        chosen = _select_distinct_cpus(ordered, n_cpus)
+        os.sched_setaffinity(0, set(chosen))
     except OSError:
         yield None
         return
     try:
-        yield cpu
+        yield chosen[0] if len(chosen) == 1 else chosen
     finally:
         with contextlib.suppress(OSError):
             os.sched_setaffinity(0, before)
+
+
+@contextlib.contextmanager
+def _pinned_to_one_cpu(enabled: bool) -> Iterator[int | None]:
+    """Pin this process to one CPU (`cpu-1` lane); backwards-compatible alias."""
+    with _pinned_to_cpus(enabled, n_cpus=1) as pinned:
+        yield pinned if isinstance(pinned, int) else (pinned[0] if isinstance(pinned, list) and pinned else None)
 
 
 def _resolve_salt(salt: str | None) -> str:
@@ -496,7 +567,11 @@ def _compute_case_referee_diagnostics(
         }
 
     # Combine per-replicate accuracy with self-diagnostics via RefereeV2's `judge_run`.
+    # Track `flagged_passing` (e <= 1 && !diag_clean -> "flagged" on a passing replicate),
+    # which is the exact unconverged speed-cliff exploit gated on multi-target panels.
     rep_reliabilities: list[str] = []
+    rep_flagged_passing = False
+    rep_any_cleared = False
     for rep_id, ev in sorted(by_rep_ev.items()):
         rmeta = meta_by_rep.get(rep_id, {})
         if rmeta.get("abstained"):
@@ -509,6 +584,8 @@ def _compute_case_referee_diagnostics(
         cleared_std = bool(rs.cleared_standard) if rs is not None else any(
             ev.passes.get((b.name, "Standard"), False) for b in FRONTIER_BUDGETS
         )
+        if cleared_std:
+            rep_any_cleared = True
         base_verdict = RunVerdict(
             status="ok",
             n_draws=0,
@@ -521,6 +598,8 @@ def _compute_case_referee_diagnostics(
         )
         judged = judge_run(base_verdict, diag_info)
         rep_reliabilities.append(judged.reliability)
+        if cleared_std and judged.reliability == "flagged":
+            rep_flagged_passing = True
 
     if not rep_reliabilities:
         case_reliability = "flagged"
@@ -534,6 +613,8 @@ def _compute_case_referee_diagnostics(
         "divergences": divergences,
         "diag_clean": diag_info.get("diag_clean"),
         "reliability": case_reliability,
+        "cleared_standard": rep_any_cleared,
+        "flagged_passing": rep_flagged_passing,
         "official_record_eligible": is_official_record_eligible(case_reliability),
         "warmup_s": statistics.median(warmup_vals) if warmup_vals else None,
         "sample_s": statistics.median(sample_vals) if sample_vals else None,
@@ -693,6 +774,7 @@ def _summarize(
                 "divergences": c_diag["divergences"],
                 "diag_clean": c_diag["diag_clean"],
                 "reliability": c_diag["reliability"],
+                "flagged_passing": bool(c_diag.get("flagged_passing")),
                 "official_record_eligible": c_diag["official_record_eligible"],
                 "ebfmi": num(c_diag["ebfmi"]),
                 "ebfmi_warning": bool(c_diag["ebfmi_warning"]),
@@ -715,11 +797,35 @@ def _summarize(
     rel_counts = {k: 0 for k in ("ok", "abstain", "flagged", "silent_fail")}
     for d in all_case_diags:
         rel_counts[d["reliability"]] = rel_counts.get(d["reliability"], 0) + 1
-    panel_reliability = (
-        max((d["reliability"] for d in all_case_diags), key=lambda r: RELIABILITY_ORDER.get(r, 3))
-        if all_case_diags
-        else "flagged"
-    )
+    total_cells = len(all_case_diags)
+    ok_cells = rel_counts["ok"]
+    abstain_cells = rel_counts["abstain"]
+    flagged_cells = rel_counts["flagged"]
+    silent_fail_cells = rel_counts["silent_fail"]
+    flagged_passing_cells = sum(1 for d in all_case_diags if d.get("flagged_passing"))
+
+    # Non-vacuous panel vs single-target official record gate:
+    # - Single-target / niche board (total_cells == 1): strict per-case gate (`silent_fail` and
+    #   `flagged` both block official niche records).
+    # - Multi-target panel (total_cells > 1, e.g. `frontier_v08` / `frontier_v08_fast` / `frontier`):
+    #   do NOT collapse the whole panel to `silent_fail` because of an unsolved hard target (which
+    #   already pays the accuracy penalty in `open_score`); block official panel records iff
+    #   `flagged_passing_cells > 0` (`e <= 1 && !diag_clean` speed-cliff exploit) or 0 healthy cells.
+    if total_cells == 0:
+        panel_reliability = "flagged"
+        panel_record_eligible = False
+    elif total_cells == 1:
+        panel_reliability = all_case_diags[0]["reliability"]
+        panel_record_eligible = is_official_record_eligible(panel_reliability)
+    elif flagged_passing_cells > 0:
+        panel_reliability = "flagged"
+        panel_record_eligible = False
+    elif ok_cells == 0 and abstain_cells == 0:
+        panel_reliability = "flagged" if flagged_cells > 0 else "silent_fail"
+        panel_record_eligible = False
+    else:
+        panel_reliability = "ok" if ok_cells > 0 else "abstain"
+        panel_record_eligible = True
     panel_deb_bess = report.geomean_debiased_bias_ess.get(METHOD_ID)
     panel_bess = (
         round(float(report.method_bias_ess[METHOD_ID]), 6)
@@ -750,7 +856,15 @@ def _summarize(
         "diag_clean": (round(float(statistics.mean(clean_flags)), 6) if clean_flags else None),
         "reliability": panel_reliability,
         "reliability_counts": rel_counts,
-        "official_record_eligible": is_official_record_eligible(panel_reliability),
+        "total_cells": total_cells,
+        "ok_cells": ok_cells,
+        "abstain_cells": abstain_cells,
+        "flagged_cells": flagged_cells,
+        "silent_fail_cells": silent_fail_cells,
+        "flagged_passing_cells": flagged_passing_cells,
+        "silent_fail_rate": round(silent_fail_cells / total_cells, 6) if total_cells else 0.0,
+        "flagged_rate": round(flagged_cells / total_cells, 6) if total_cells else 0.0,
+        "official_record_eligible": panel_record_eligible,
         "ebfmi": num(panel_ebfmi),
         "ebfmi_warning": ebfmi_warning(panel_ebfmi),
         "compile_s": round(float(compile_s), 6),
@@ -783,7 +897,9 @@ def evaluate_frontier_submission(
     salt: str | None = None,
     include_holdout: bool | None = None,
     n_replicates: int = 3,
-    timeout_s: float = 15.0,
+    timeout_s: float | None = None,
+    max_evaluations: int | None = None,
+    threads: int | None = None,
     strict_sandbox: bool = True,
     pin_cpus: bool = True,
     panel_seed: int = 3200,
@@ -830,23 +946,41 @@ def evaluate_frontier_submission(
 
     use_holdout = bool(salted) if include_holdout is None else bool(include_holdout)
     cases = build_frontier_board_panel(suite, seed=panel_seed, salted=salted, include_holdout=use_holdout)
+    budget_cfg = resolve_suite_budget(
+        suite, timeout_s=timeout_s, max_evaluations=max_evaluations, threads=threads
+    )
+    eff_timeout = float(budget_cfg["max_seconds"])
+    eff_max_evals = int(budget_cfg["max_evaluations"])
+    eff_threads = int(budget_cfg["threads"])
 
     submissions: list[RunSubmission] = []
     compile_error: str | None = None
     compile_s = 0.0
     raw_run_meta: dict[tuple[str, int], dict[str, Any]] = {}
     rep_run_meta: dict[tuple[str, int], dict[str, Any]] = {}
-    with tempfile.TemporaryDirectory(prefix="apin_frontier_") as tmp, _pinned_to_one_cpu(pin_cpus) as cpu:
+    with tempfile.TemporaryDirectory(prefix="apin_frontier_") as tmp, _pinned_to_cpus(pin_cpus, n_cpus=eff_threads) as cpu:
         if pre_bin is not None:
             run_one = _broker_runner(
-                pre_bin, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox, run_meta_out=raw_run_meta
+                pre_bin,
+                lang="rust",
+                timeout_s=eff_timeout,
+                strict_sandbox=strict_sandbox,
+                workers=eff_threads,
+                max_evaluations=eff_max_evals,
+                run_meta_out=raw_run_meta,
             )
         else:
             sub_file = Path(tmp) / ("submission.rs" if lang == "rust" else "submission.py")
             sub_file.write_bytes(source)
 
             run_one = _broker_runner(
-                sub_file, lang="python", timeout_s=timeout_s, strict_sandbox=strict_sandbox, run_meta_out=raw_run_meta
+                sub_file,
+                lang="python",
+                timeout_s=eff_timeout,
+                strict_sandbox=strict_sandbox,
+                workers=eff_threads,
+                max_evaluations=eff_max_evals,
+                run_meta_out=raw_run_meta,
             )
             if lang == "rust":
                 build_dir = Path(tmp) / "build"
@@ -857,7 +991,13 @@ def evaluate_frontier_submission(
                 compile_s = max(0.0, time.perf_counter() - t_c0)
                 if compile_error is None:
                     run_one = _broker_runner(
-                        bin_path, lang="rust", timeout_s=timeout_s, strict_sandbox=strict_sandbox, run_meta_out=raw_run_meta
+                        bin_path,
+                        lang="rust",
+                        timeout_s=eff_timeout,
+                        strict_sandbox=strict_sandbox,
+                        workers=eff_threads,
+                        max_evaluations=eff_max_evals,
+                        run_meta_out=raw_run_meta,
                     )
 
         for case in cases:
@@ -942,6 +1082,7 @@ def evaluate_frontier_submission(
             "language": lang,
             "salted": bool(salted),
             "pinned_cpu": cpu,
+            "budget": budget_cfg,
         }
     )
     return result
@@ -1077,8 +1218,12 @@ def compare_frontier_paired(
     cand_open = float(cand_result.get("open_score", FAILURE_FLOOR))
     inc_open = float(inc_result.get("open_score", FAILURE_FLOOR))
     cand_reliability = cand_result.get("reliability")
+    cand_flagged_passing = int(cand_result.get("flagged_passing_cells") or 0)
     cand_record_eligible = bool(
-        cand_result.get("official_record_eligible", is_official_record_eligible(cand_reliability))
+        cand_result.get(
+            "official_record_eligible",
+            cand_flagged_passing == 0 and is_official_record_eligible(cand_reliability),
+        )
     )
     beats_se = (mean_delta > float(paired_se)) if paired_se is not None else (mean_delta > 0.0)
     promoted = bool(
@@ -1223,12 +1368,21 @@ def format_frontier_result(result: dict[str, Any]) -> str:
     )
     comp_s = float(result.get("compile_s") or 0.0)
     tot_s = float(result.get("total_s") or result.get("wall_s_median") or 0.0)
+    tot_cells = int(result.get("total_cells") or len(result.get("cases") or []))
+    sf_cells = int(result.get("silent_fail_cells") or 0)
+    fl_cells = int(result.get("flagged_cells") or 0)
+    fp_cells = int(result.get("flagged_passing_cells") or 0)
+    cell_rel_s = (
+        f"   silent_fail={sf_cells}/{tot_cells}   flagged={fl_cells}/{tot_cells} (passing_flagged={fp_cells})"
+        if tot_cells > 1
+        else ""
+    )
     lines = [
         (
             f"Board {result['suite']} ({result['label']})  {result.get('language', 'python')}  reps={result['n_replicates']}"
             + ("  [salted]" if result.get("salted") else "  [public transforms]")
         ),
-        f"  open_score = {result['open_score']:+.3f}{se_str}   reliability={rel}{rec_tag}   (primary, higher is better, floor {FAILURE_FLOOR:+.0f})",
+        f"  open_score = {result['open_score']:+.3f}{se_str}   reliability={rel}{rec_tag}{cell_rel_s}   (primary, higher is better, floor {FAILURE_FLOOR:+.0f})",
         (
             f"  S(b, Standard) = {result['s_standard']:.3f}   Exploratory = {result['s_exploratory']:.3f}"
             f"   Precision = {result['s_precision']:.3f}   wall={result['wall_s_median']:.2f}s (compile={comp_s:.2f}s, total={tot_s:.2f}s)"
@@ -1274,4 +1428,5 @@ __all__ = [
     "format_paired_comparison",
     "is_official_record_eligible",
     "resolve_bench_salt",
+    "resolve_suite_budget",
 ]

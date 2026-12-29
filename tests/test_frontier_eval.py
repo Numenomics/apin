@@ -155,10 +155,14 @@ def test_verify_worker_supports_only_frontier_lanes() -> None:
         sys.path.remove(str(ROOT / "scripts"))
     for suite in OPEN_ENDED_FRONTIER_SUITES:
         assert ("posterior", "cpu-1", suite) in worker.SUPPORTED_LANES
-    lanes = worker.lanes_for("cpu-1", "all")
-    assert set(lanes) == worker.SUPPORTED_LANES
-    assert len(lanes) == 20
-    assert worker.lanes_for("cpu-N", "all") == []
+    assert ("posterior", "cpu-1", "frontier_v08_fast") in worker.SUPPORTED_LANES
+    assert ("posterior", "cpu-N", "frontier_v08") in worker.SUPPORTED_LANES
+    lanes_cpu1 = worker.lanes_for("cpu-1", "all")
+    lanes_cpun = worker.lanes_for("cpu-N", "all")
+    assert set(lanes_cpu1) | set(lanes_cpun) == worker.SUPPORTED_LANES
+    assert len(lanes_cpu1) == 21
+    assert lanes_cpun == [("posterior", "cpu-N", "frontier_v08")]
+    assert worker.lanes_for("gpu-T4", "all") == []
 
 
 @pytest.mark.parametrize("case_id", [c for c in EXPECTED_CASES + EXPECTED_SEALED if not c.startswith("pdb_")])

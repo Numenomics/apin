@@ -446,13 +446,16 @@ def evaluate_query_submission(case: QueryCase, sub: QuerySubmission) -> Evaluate
     )
 
 
+DEFAULT_QUERY_OPEN_ENDED_CONFIG = OpenEndedConfig(reference_budget_s=1.0)
+
+
 def score_queries_benchmark(
     cases: Sequence[QueryCase],
     submissions: Sequence[QuerySubmission],
     *,
     budgets: Sequence[BudgetSpec] = DEFAULT_QUERY_BUDGETS,
     rungs: Sequence[QueryRung] = DEFAULT_QUERY_RUNGS,
-    open_ended_config: OpenEndedConfig = DEFAULT_OPEN_ENDED_CONFIG,
+    open_ended_config: OpenEndedConfig = DEFAULT_QUERY_OPEN_ENDED_CONFIG,
 ) -> QueryScorecard:
     """Score direct & certified posterior query submissions with S(b, r) + OpenEndedScore."""
     case_map = {c.case_id: c for c in cases}

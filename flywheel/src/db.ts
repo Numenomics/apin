@@ -63,12 +63,38 @@ export function resolveReliability(
   return raw && RELIABILITY_SET.has(raw) ? (raw as ReliabilityState) : null;
 }
 
+export interface RecordEligibilityContext {
+  arena?: string | null;
+  id?: string | null;
+  role?: string | null;
+  state?: string | null;
+  verification_tier?: string | null;
+}
+
 export function isOfficialRecordEligible(
   reliability: string | null | undefined,
-  metrics?: Record<string, unknown> | null
+  metrics?: Record<string, unknown> | null,
+  ctx?: RecordEligibilityContext
 ): boolean {
+  if (metrics && typeof metrics === "object") {
+    if (metrics.official_record_eligible === false) return false;
+    const fp = toFiniteNumber(metrics.flagged_passing_cells);
+    if (fp !== null && fp > 0) return false;
+  }
   const rel = resolveReliability(reliability, metrics ?? null);
-  return rel === null || !INELIGIBLE_RELIABILITIES.has(rel);
+  if (rel !== null) {
+    return !INELIGIBLE_RELIABILITIES.has(rel);
+  }
+  // Fail-closed for official posterior passes: a missing `reliability` field MUST NOT
+  // claim official frontier or MAP-Elites niche records (except legacy `snap:*` seeds & baselines).
+  const isOfficialPosteriorPass =
+    ctx?.arena === "posterior" &&
+    ctx?.state === "verified" &&
+    (ctx?.verification_tier === undefined || ctx?.verification_tier === null || ctx?.verification_tier === "official") &&
+    ctx?.role !== "baseline" &&
+    !(ctx?.id ?? "").startsWith("snap:");
+  if (isOfficialPosteriorPass) return false;
+  return true;
 }
 
 export const SUBMISSION_SEARCH_TEXT =
@@ -308,7 +334,13 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
       row.diag_clean ?? (typeof metrics?.diag_clean === "boolean" ? (metrics.diag_clean ? 1 : 0) : metrics?.diag_clean)
     ),
     reliability: resolveReliability(row.reliability, metrics),
-    official_record_eligible: isOfficialRecordEligible(row.reliability, metrics),
+    official_record_eligible: isOfficialRecordEligible(row.reliability, metrics, {
+      arena: row.arena,
+      id: row.id,
+      role: row.role,
+      state: row.state,
+      verification_tier: row.verification_tier,
+    }),
     compile_s: toFiniteNumber(row.compile_s ?? metrics?.compile_s),
     warmup_s: toFiniteNumber(row.warmup_s ?? metrics?.warmup_s),
     sample_s: toFiniteNumber(row.sample_s ?? metrics?.sample_s ?? metrics?.sampling_s),
@@ -1144,7 +1176,17 @@ export async function recomputeViewFrontier(
         r.verification_tier === "official" &&
         r.role === "contender" &&
         r.primary_score !== null && Number.isFinite(Number(r.primary_score)) &&
-        isOfficialRecordEligible(r.reliability, parseJsonSafe<Record<string, unknown> | null>(r.metrics_json, null))
+        isOfficialRecordEligible(
+          r.reliability,
+          parseJsonSafe<Record<string, unknown> | null>(r.metrics_json, null),
+          {
+            arena,
+            id: r.id,
+            role: r.role,
+            state: r.state,
+            verification_tier: r.verification_tier,
+          }
+        )
     );
     if (!eligible.length) continue;
 

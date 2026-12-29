@@ -129,8 +129,20 @@
     return "";
   };
   const isRecordEligible = r => {
+    if (r?.official_record_eligible === false) return false;
+    if (Number(r?.metrics?.flagged_passing_cells ?? 0) > 0) return false;
     const rel = r?.reliability ?? r?.metrics?.reliability ?? null;
-    return rel !== "silent_fail" && rel !== "flagged";
+    if (rel === "silent_fail" || rel === "flagged") return false;
+    if (
+      rel === null &&
+      r?.arena === "posterior" &&
+      r?.state === "verified" &&
+      (r?.verification_tier == null || r.verification_tier === "official") &&
+      !isSeed(r)
+    ) {
+      return false;
+    }
+    return true;
   };
   // Seeded rows are references measured by Numenomics, not contributor submissions.
   const isSeed = r => r.role === "baseline" || r.source === "baseline_snapshot" ||

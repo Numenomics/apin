@@ -110,6 +110,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         method_summary: "Tempered SMC with random-walk Metropolis rejuvenation.",
         delta_summary: null,
         state: "verified",
+        reliability: "ok",
         s_standard: 0.35,
         primary_score: 0.35,
         wall_s_median: 0.12,
@@ -132,6 +133,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         method_summary: "Tempered SMC with diagonal-preconditioned HMC rejuvenation.",
         delta_summary: "Replaced RWM rejuvenation with diagonal HMC, improving 4D mixture reliability.",
         state: "verified",
+        reliability: "ok",
         s_standard: 0.60,
         primary_score: 0.60,
         wall_s_median: 0.08,
@@ -154,6 +156,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         method_summary: "Tempered SMC with rank-ordered resampling and diagonal HMC rejuvenation.",
         delta_summary: "Added rank-ordered resampling to cut particle degeneracy across distant modes.",
         state: "verified",
+        reliability: "ok",
         s_standard: 0.80,
         primary_score: 0.80,
         wall_s_median: 0.05,
@@ -486,7 +489,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     for (const [id, score, precision] of [["base", 1, 1], ["slow", 1.02, 1], ["best", 1.2, 0], ["tie", 1.2, 1]]) {
       const result = await reqJson(env, "POST", "/api/submissions", sampleSubmission({
         id: `sub:sim:${id}`, arena: "posterior", suite: "frontier_bnn_digits", method: id,
-        role: id === "base" ? "baseline" : "contender", state: "verified", source: `# ${id}`,
+        role: id === "base" ? "baseline" : "contender", state: "verified", reliability: "ok", source: `# ${id}`,
         primary_score: score, s_standard: 0, s_precision: precision, wall_s_median: id === "best" ? 5 : 1,
         created_at: "2026-12-05T00:00:00Z",
       }), ADMIN);
@@ -797,5 +800,108 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
       /CHECK constraint failed/
     );
     migDb.exec("INSERT INTO submissions (id, method, reliability, ebfmi) VALUES ('ok1', 'm', 'ok', 0.25);");
+
+    // 6. B2 fail-closed: an official posterior verifier pass WITHOUT `reliability` MUST mark
+    //    `official_record_eligible: false`, earn `frontier_step: false`, and stay excluded from elites & check-frontier incumbent!
+    const noRelSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:v08:no_rel",
+        hardware_profile: "cpu-N",
+        suite: "frontier_v08",
+        method: "missing_reliability_sampler",
+        claimed_primary_score: 3.5,
+        source: "def solve_no_rel(oracle, budget, rng):\n    return 3.5\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(noRelSub.status, 201, JSON.stringify(noRelSub.json));
+    const claimNoRel = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { submission_id: "sub:v08:no_rel" },
+      bearer(bobTok)
+    );
+    assert.equal(claimNoRel.status, 200, JSON.stringify(claimNoRel.json));
+    const resNoRel = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:v08:no_rel/result",
+      {
+        lease_token: claimNoRel.json.lease.lease_token,
+        passed: true,
+        primary_score: 3.5,
+        metrics: { cases: [{ case_id: "exact_funnel_10d", open_score: 3.5 }] },
+      },
+      bearer(bobTok)
+    );
+    assert.equal(resNoRel.status, 200, JSON.stringify(resNoRel.json));
+    assert.equal(resNoRel.json.official_record_eligible, false);
+    assert.equal(resNoRel.json.submission.official_record_eligible, false);
+    assert.equal(resNoRel.json.submission.frontier_step, false);
+
+    // 7. B3 multi-target speed-cliff gate: flagged_passing_cells > 0 is blocked even if reliability="ok".
+    const fpSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:v08:flagged_passing",
+        hardware_profile: "cpu-N",
+        suite: "frontier_v08",
+        method: "speed_cliff_exploit",
+        state: "verified",
+        reliability: "ok",
+        primary_score: 4.0,
+        metrics: {
+          flagged_passing_cells: 1,
+          total_cells: 30,
+          cases: [{ case_id: "exact_funnel_10d", open_score: 4.0 }],
+        },
+        source: "def solve_exploit(oracle, budget, rng):\n    return 4.0\n",
+      }),
+      ADMIN
+    );
+    assert.equal(fpSub.status, 201, JSON.stringify(fpSub.json));
+    assert.equal(fpSub.json.submission.official_record_eligible, false);
+    assert.equal(fpSub.json.submission.frontier_step, false);
+
+    // Polish #1: check-frontier incumbent skips flagged, silent_fail, flagged_passing, and missing-reliability runs
+    // and returns `sub:v08:ok` (primary_score 1.15) instead of higher-scoring ineligible rows (2.5 / 2.8 / 3.5 / 4.0)!
+    const cf = await reqJson(
+      env,
+      "GET",
+      "/api/check-frontier?arena=posterior&profile=cpu-N&suite=frontier_v08"
+    );
+    assert.equal(cf.status, 200, JSON.stringify(cf.json));
+    assert.equal(cf.json.incumbent?.id, "sub:v08:ok");
+    const elitesFinal = await reqJson(env, "GET", "/api/elites?arena=posterior&profile=cpu-N&suite=frontier_v08&niche=funnel");
+    assert.equal(elitesFinal.json.by_niche.funnel.official.id, "sub:v08:ok");
+
+    // 8. B4 strict (hardware_profile, suite) matching: reject cpu-1/frontier_v08 and gpu-T4/frontier_v08_fast with 400!
+    for (const [prof, suiteName] of [
+      ["cpu-1", "frontier_v08"],
+      ["gpu-T4", "frontier_v08"],
+      ["gpu-T4", "frontier_v08_fast"],
+      ["cpu-N", "frontier_v08_fast"],
+    ]) {
+      const badLane = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({
+          id: `sub:bad:${prof}:${suiteName}`,
+          hardware_profile: prof,
+          suite: suiteName,
+          source: `def solve_${prof}_${suiteName}(): pass\n`,
+        }),
+        bearer(aliceTok)
+      );
+      assert.equal(badLane.status, 400, JSON.stringify(badLane.json));
+      assert.equal(badLane.json.error, "incompatible_hardware_suite");
+    }
   });
 });

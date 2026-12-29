@@ -1493,7 +1493,14 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
   const updated = (await getSubmissionRow(db, submissionId)) as SubmissionRow;
   const recordEligible = isOfficialRecordEligible(
     updated.reliability,
-    parseJsonSafe<Record<string, unknown> | null>(updated.metrics_json, null)
+    parseJsonSafe<Record<string, unknown> | null>(updated.metrics_json, null),
+    {
+      arena: updated.arena,
+      id: updated.id,
+      role: updated.role,
+      state: updated.state,
+      verification_tier: updated.verification_tier,
+    }
   );
   return out(200, {
     ok: true,
