@@ -25,7 +25,18 @@ import numpy as np
 
 from ..contracts import RunSubmission
 from . import BaselineProtocolMetadata
-from ._jax_lane import LaneTiming, LpGrad, case_parity_spec, compile_seconds, import_optional, is_available, jax_lp_grad, require_parity
+from ._jax_lane import (
+    LaneTiming,
+    LpGrad,
+    case_parity_spec,
+    compile_seconds,
+    import_optional,
+    is_available,
+    jax_lp_grad,
+    load_cached_parity,
+    require_parity,
+    save_cached_parity,
+)
 from .numpyro_adapter import JaxPeerRun
 
 
@@ -103,6 +114,8 @@ def run_blackjax_smc(
     seed: int = 1,
     max_iterations: int = 500,
     cpu_cores_pinned: int = 1,
+    data_sha256: str | None = None,
+    parity_cache_dir: str | None = None,
 ) -> JaxPeerRun:
     n_chains = int(num_chains)
     n_part = int(n_particles)
@@ -132,8 +145,35 @@ def run_blackjax_smc(
         ),
     )
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
-    parity = require_parity(reference_lp_grad, jax_lp_grad(logp, jax), pts, lp_tol=lp_tol, grad_tol=grad_tol)
-    jit_s = compile_seconds(logp, dim, jax)
+    parity = (
+        load_cached_parity(
+            parity_cache_dir,
+            case_id=case_id,
+            dim=dim,
+            data_sha256=data_sha256,
+            lp_tol=lp_tol,
+            grad_tol=grad_tol,
+        )
+        if (parity_cache_dir and data_sha256)
+        else None
+    )
+    if parity is None:
+        cand = jax_lp_grad(logp, jax)
+        parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
+        cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
+        jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
+        if parity_cache_dir and data_sha256 and getattr(parity, "passed", False):
+            save_cached_parity(
+                parity_cache_dir,
+                parity,
+                case_id=case_id,
+                dim=dim,
+                data_sha256=data_sha256,
+                lp_tol=lp_tol,
+                grad_tol=grad_tol,
+            )
+    else:
+        jit_s = 0.0
     log_norm = -0.5 * dim * math.log(2.0 * math.pi * prior_scale**2)
 
     def logprior(z: Any) -> Any:

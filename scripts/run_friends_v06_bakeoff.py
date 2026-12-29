@@ -118,7 +118,12 @@ def _run_one_shard(args: tuple[dict[str, Any], str, str, list[tuple[int, int | N
         os.environ["NUMENOMICS_CASCADE_ARM"] = arm
     if pin_cpus and hasattr(os, "sched_setaffinity"):
         os.sched_setaffinity(0, set(pin_cpus))
-    res = co.run_worker(shard_doc, Path(work_dir), pairs=pairs)
+    res = co.run_worker(
+        shard_doc,
+        Path(work_dir),
+        pairs=pairs,
+        prewarm_seconds=float(shard_doc.get("prewarm_seconds") or 0.0),
+    )
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(res, default=co._json_default), encoding="utf-8")
     return out_path
@@ -352,6 +357,8 @@ def main() -> None:
     p.add_argument("--n-shards", type=int, default=None, help="Override shard count (default: number of cases)")
     p.add_argument("--parallel-shards", type=int, default=1, help="Number of concurrent shards (default 1 = uncontended sequential)")
     p.add_argument("--include-quarantined", action="store_true", help="Include drift-quarantined shards in aggregates (default False)")
+    p.add_argument("--prewarm-seconds", type=float, default=0.0, help="Steady-state FP64 pre-warm duration in seconds before timing (default 0.0; sweep CLI uses 60)")
+    p.add_argument("--balanced-peer-order", action=argparse.BooleanOptionalAction, default=True, help="Use Williams balanced cyclic contender ordering across seeds (default True)")
     p.add_argument("--allow-dirty", action="store_true", help="Allow running with a dirty numenomics git working tree")
     p.add_argument("--timeout", type=float, default=240.0, help="Per-cell peer timeout seconds")
     p.add_argument("--work-dir", type=Path, default=Path("/tmp/apin-friends-v06-bakeoff"))
@@ -409,6 +416,7 @@ def main() -> None:
         n_shards=n_shards,
         budget=bud,
         n_null=200,
+        balanced_peer_order=bool(args.balanced_peer_order),
     )
     args.work_dir.mkdir(parents=True, exist_ok=True)
     (args.work_dir / "plan.json").write_text(json.dumps(plan, indent=1), encoding="utf-8")
@@ -427,8 +435,21 @@ def main() -> None:
             **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
             "shard": s,
             "cells": [c.to_json() for c in co.shard_cells(plan, s)],
+            **({"prewarm_seconds": 10.0} if float(args.prewarm_seconds) > 0.0 else {}),
         }
         shard_specs.append((shard_doc, str(args.work_dir / f"w_{s:03d}"), str(out_p), args.arm))
+
+    if shard_specs and float(args.prewarm_seconds) > 0.0:
+        from apin_eval.thermal_telemetry import run_steady_state_prewarm
+
+        prewarm_cpus = sorted({c for pool in core_pools[:effective_parallel] for c in pool})
+        print(f"Pre-warming CPUs {prewarm_cpus} for {args.prewarm_seconds:g}s...", flush=True)
+        pw = run_steady_state_prewarm(prewarm_cpus, seconds=float(args.prewarm_seconds))
+        print(
+            f"  pre-warm done ({pw['elapsed_s']}s): Tctl {pw['pkg_temp_c_start']} -> {pw['pkg_temp_c_end']} C, "
+            f"freq {pw['freq_mhz_start']} -> {pw['freq_mhz_end']} MHz",
+            flush=True,
+        )
 
     t0 = time.perf_counter()
     print(f"Running {len(shard_specs)}/{n_shards} shards (parallel={effective_parallel}, methods={len(methods)})...", flush=True)
@@ -440,13 +461,23 @@ def main() -> None:
     )
 
     shard_results = [json.loads(p.read_text(encoding="utf-8")) for p in shard_paths]
+    thermal_audit_out = args.out_json.parent / "thermal_audit.json"
     doc = co.collect(
         plan,
         shard_results,
         include_quarantined=bool(args.include_quarantined),
         require_complete=False,
         max_bytes=None,
+        thermal_audit_path=thermal_audit_out,
     )
+    if "thermal_audit" in doc:
+        ta = doc["thermal_audit"]
+        print(
+            f"Thermal audit ({'PASS' if ta['passed'] else 'FAIL'}): "
+            f"freq_spread={ta['max_freq_spread_pct']}%, temp_spread={ta['max_temp_spread_c']}C, "
+            f"p={ta['freq_p_value']} -> {thermal_audit_out}",
+            flush=True,
+        )
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_bytes(co.dump_run(doc))
     table_md, silent = format_gap_table(doc, cascade_label=cascade_label)
