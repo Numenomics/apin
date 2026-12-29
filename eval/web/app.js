@@ -104,7 +104,7 @@ const names = {
   frontier_ill_posed_inverse_64d: "Ill-posed inverse",
   frontier_damped_spectral_24d: "Damped spectroscopy",
 };
-const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, sectionOf, versionMeasure } = EvalResults;
+const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, sectionOf, versionMeasure } = EvalResults;
 const esc = (v) =>
   String(v ?? "")
     .replaceAll("&", "&amp;")
@@ -257,7 +257,9 @@ const samplers = (rs) => [...new Set(rs.flatMap((r) => Object.keys(r.methods)))]
 const ownOf = (v, id) => v.own.find((o) => o.id === id);
 const columnName = (v, id) => {
   const own = ownOf(v, id);
-  return own ? mark(own.mark) + esc(own.name) : esc(engineName(id));
+  if (!own) return esc(engineName(id));
+  const page = { white: "passes", black: "cascade" }[own.mark];
+  return mark(own.mark) + (page ? EvalSource.doc(page, esc(own.name)) : esc(own.name));
 };
 const fullName = (v, id) => {
   if (id === "native") return "<b>Cascade, native</b>";
@@ -296,16 +298,6 @@ const DAGGER = `<span class="dagger">†</span>`;
 const DIVS_UNREPORTED = "Upstream <code>walnutpie</code> does not emit per-draw divergence flags; excluded from the divergence-free (<code>clean</code>) rate.";
 const plain = (html) => html.replace(/<[^>]+>/g, "");
 const plural = (n, one) => `${fmt(n, "count")} ${one}${n === 1 ? "" : "s"}`;
-/* What the diagnostics say about one cell. Convergence and divergences stay apart: a run with
- * R̂ = 1.00 and one divergence is not in the same state as a run with R̂ = 2.40. */
-const signs = {
-  far: { glyph: "▲", text: "some runs did not converge" },
-  near: { glyph: "△", text: "all runs converged, some with divergences" },
-};
-const sign = (state) => signs[state] ? `<span class="sign ${state}" role="img" aria-label="${signs[state].text}">${signs[state].glyph}</span>` : "";
-// An unfinished run shows as such. For the reader it has not converged either.
-const stateOf = (m) => { const { state } = EvalResults.breakdown([m]); return state === "failed" ? "far" : state; };
-const SIGN_KEY = `${sign("far")} means some runs did not converge (R̂ above 1.05). ${sign("near")} means all runs converged, but some draws diverged.`;
 // Particle and variational methods follow no Hamiltonian trajectory that could diverge.
 const noTrajectory = (id) => /smc|pathfinder/.test(id);
 function describe(m, id = "") {
@@ -313,10 +305,38 @@ function describe(m, id = "") {
   if (!b.runs) return "Diagnostics not recorded";
   const { k, n } = b.headline;
   return [
+    b.clean.n && `${b.clean.k} of ${b.clean.n} runs clean`,
     b.completed.k < b.runs && `${b.completed.k} of ${b.runs} runs finished`,
-    b.converged.n ? `${k} of ${n} runs converged${b.worstRhat == null ? "" : ` (worst R̂ ${b.worstRhat.toFixed(2)})`}` : n ? `${k} of ${n} runs passed their diagnostics` : "R̂ not recorded",
+    b.converged.n ? `${k} of ${n} runs converged${b.worstRhat == null ? "" : ` (worst R̂ ${b.worstRhat.toFixed(2)})`}` : b.clean.n ? "" : n ? `${k} of ${n} runs passed their diagnostics` : "R̂ not recorded",
     b.unreported ? "divergences not reported" : b.divergences != null ? plural(b.divergences, "divergence") : noTrajectory(id) ? "divergences do not apply" : "divergences not recorded",
   ].filter(Boolean).join(", ");
+}
+
+/* How many runs were clean, in words. A bare warning mark beside a score reads as "this sampler
+ * failed", so every score carries its fraction, also when all runs were clean. */
+const fraction = ({ k, n, word }) => `${k}/${n}${NBSP}<span class="unit">${word}</span>`;
+const pill = (x) => `<span class="ratio ${x.kind}${x.kind === "unknown" && x.k < x.n ? " short" : ""}">${fraction(x)}${x.kind === "unknown" ? NBSP + DAGGER : ""}</span>`;
+function ratio(m, id = "") {
+  if (!m || m.sbi || m.pfn) return "";
+  const x = verdict(m);
+  return x ? `<span title="${describe(m, id)}">${pill(x)}</span>` : `<span class="ratio" title="Diagnostics not recorded">N/A</span>`;
+}
+// Explains only the kinds of fraction that this view shows, at its own number of runs.
+function cleanKey(v) {
+  const cells = v.rows.flatMap((r) => Object.values(r.methods)).filter((m) => outcome(m) !== "missing" && !m.sbi && !m.pfn);
+  const seen = cells.map(verdict), n = Math.max(1, ...seen.map((x) => x?.n ?? 0));
+  const items = [
+    ["clean", n, "clean", "Every run converged without a divergence"],
+    ["some", n - 1, "clean", "Some runs were clean"],
+    ["diverged", 0, "clean", "No run was clean, but all converged. Each had divergences"],
+    ["none", 0, "clean", "No run was clean, and some did not converge or finish"],
+    ["unfinished", 0, "finished", "No run finished"],
+    ["unknown", n, "converged", "Clean is N/A, because this sampler does not report divergences"],
+  ].filter(([kind]) => seen.some((x) => x?.kind === kind)).map(([kind, k, word, text]) => `<li>${pill({ kind, k, n, word })} ${text}</li>`);
+  if (!items.length) return "";
+  if (seen.includes(null)) items.push(`<li><span class="ratio">N/A</span> No diagnostic was recorded</li>`);
+  return `<div class="clean-key"><p><b>Clean runs.</b> The fraction with each score counts the runs that converged (R̂ ≤ 1.05) without a divergence. It is not a count of crashes: runs that were not clean are scored too.</p>
+    <ul>${items.join("")}</ul></div>`;
 }
 
 function scoreCells(v, r, ids) {
@@ -325,14 +345,14 @@ function scoreCells(v, r, ids) {
   return ids.map((id, i) => {
     const m = r.methods[id];
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
-    if (values[i] == null) return absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
-    return `<td class="${divider(v, i)}" title="${describe(m, id)}"
-      ${tint(best > 0 ? values[i] / best : 0)}>${sign(stateOf(m))}${fmt(values[i], v.key)}</td>`;
+    if (values[i] == null) return verdict(m) ? absent(v, i, `–<small>${ratio(m, id)}</small>`)
+      : absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
+    return `<td class="${divider(v, i)}" ${tint(best > 0 ? values[i] / best : 0)}>${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
   }).join("");
 }
 function shareCell({ k, n }, extra = "") {
   if (!n) return `<td class="absent${extra}" title="Not recorded">–</td>`;
-  return `<td class="${extra}" ${tint((k / n) ** 2)}>${Math.round((100 * k) / n)}%<small>${k}/${n}</small></td>`;
+  return `<td class="${extra}" ${tint((k / n) ** 2)}>${fraction({ k, n, word: "clean" })}<small>${Math.round((100 * k) / n)}%</small></td>`;
 }
 const scroller = (table) => `<div class="scroll" tabindex="0" role="group" aria-label="Table, scrolls sideways">${table}</div>`;
 const section = (title, caption, body, aside = "") => `<section class="block"><div class="block-head"><h2>${title}</h2>${aside}</div>
@@ -346,34 +366,28 @@ function overview(v) {
     ${rs.map((r) => `<tr><th scope="row"><button data-tab="${tab}" data-model="${esc(r.target)}">${esc(label(r))}</button></th>${scoreCells(v, r, ids)}</tr>`).join("") ||
       `<tr><td class="absent only" colspan="${ids.length + 1}">Only run on ${esc([...new Set(all.map((r) => laneWords(r.lane)))].join(" and "))}</td></tr>`}</tbody>`).join("");
   return modeLegend(v) + section("Results",
-    `${v.options[v.key][1]}, higher is better. Stronger colour is closer to the best in the row. ${SIGN_KEY}`,
-    scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
+    `${v.options[v.key][1]}, higher is better. Stronger colour is closer to the best in the row.`,
+    cleanKey(v) + scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
   diagnostics(v);
 }
 
 /* ---------- what the words mean ---------- */
+const { doc } = EvalSource;
 function modeLegend(v) {
   if (!v.own.some((o) => ["white", "black"].includes(o.mark))) return "";
   const hasNative = v.rows.some((r) => r.native);
   const lines = [
-    ["black", "Black-Box (BridgeStan)", "Samples the <code>.stan</code> program that CmdStan and nutpie run, through BridgeStan’s compiled log density and gradient. No compiler rewrites."],
-    ["white", "White-Box (Stan → .num)", "Imports the <code>.stan</code> file automatically, applies exact algebraic compiler passes, then runs a compiled Rust/AVX2 density."],
-    hasNative && ["native", "Native (.num)", "Starts from a model written in <code>.num</code>, with the same passes and compiled Rust/AVX2 density. Listed when you select a model."],
+    ["black", "Black-Box (BridgeStan)", `${doc("cascade", "Cascade")} samples the <code>.stan</code> program that CmdStan and nutpie run, through BridgeStan. No compiler rewrites.`],
+    ["white", "White-Box (Stan → .num)", `${doc("importStan", "Imports")} the <code>.stan</code> file automatically, applies exact algebraic ${doc("passes", "compiler passes")}, then runs a compiled Rust/AVX2 density.`],
+    hasNative && ["native", "Native (.num)", `Starts from a model written in ${doc("syntax", "<code>.num</code>")}, with the same passes and compiled Rust/AVX2 density. Listed when you select a model.`],
   ].filter(Boolean);
   return `<section class="modes" aria-label="What the modes mean"><dl>${lines.map(([kind, name, text]) =>
     `<div><dt>${mark(kind)}${name}</dt><dd>${text}</dd></div>`).join("")}</dl>
-    ${fold("how", "How speedups and verification work", `<div class="explain"><div><h3>Where speedups come from</h3><ol>
-      <li><b>Structure.</b> The compiler removes or reparameterizes parameters exactly (passes 4, 5 and 6). For example, it integrates out linear-Gaussian latents analytically.</li>
-      <li><b>Density.</b> The model runs as compiled Rust with AVX2, without the C++ allocator and autodiff work that BridgeStan does.</li>
-      <li><b>Sampling.</b> Cascade adapts its geometry and warmup to the model.</li></ol>
-      <p>White-Box and Native use all three. Black-Box uses only the third.</p></div>
-      <div><h3>What Lean 4 proves, and what it does not</h3>
-      <p>Lean 4 checks the algebraic rewrite rules (<code>SoundRewrite</code>), the measure-preserving transforms, and the envelope and invariance theorems. The proofs are in <a href="https://github.com/Numenomics/pudding">Numenomics/pudding</a> and contain no <code>sorry</code>.</p>
-      <p>Lean does not cover the lowering to Rust, floating-point <code>libm</code> calls or the running program. Those are tested: each ported model is compared with BridgeStan (relative error near 10<sup>−14</sup>), and <code>numenomics audit</code> checks a compiled model.</p></div></div>`)}</section>`;
+    <nav class="docs" aria-label="Explained in the docs">${["passes", "certificates", "cascade"].map((id) =>
+      `<p>${doc(id)}<span>${esc(EvalSource.docs[id].text)}</span></p>`).join("")}</nav></section>`;
 }
 
 /* ---------- diagnostics ---------- */
-const swatch = (state) => `<i class="swatch ${state}" aria-hidden="true"></i>`;
 const footnotes = (v) => {
   const cells = v.rows.flatMap((r) => Object.entries(r.methods));
   return [
@@ -391,49 +405,48 @@ const missingDivs = (id, m) => {
 /* One line per sampler. Each column answers one question, so no single red fraction has to
  * stand for convergence, divergences and accuracy together. */
 function samplerHealth(v) {
-  const cell = ({ k, n }, title) => n ? `<td ${tint((k / n) ** 2)} title="${k} of ${n} runs ${title}">${Math.round(100 * k / n)}%<small>${k}/${n}</small></td>` : `<td class="absent" title="Not recorded">–</td>`;
+  const cell = ({ k, n }, title, word = "") => n ? `<td ${tint((k / n) ** 2)} title="${k} of ${n} runs ${title}">${word ? fraction({ k, n, word }) : `${k}/${n}`}<small>${Math.round(100 * k / n)}%</small></td>` : `<td class="absent" title="Not recorded">–</td>`;
   const body = ordered(v).map((id) => {
     const cells = v.rows.map((r) => r.methods[id]).filter(Boolean);
     const b = EvalResults.breakdown(cells);
     if (!b.runs) return "";
     const gap = !b.divergenceFree.n && missingDivs(id, cells.find((m) => m.divs_unreported) ?? cells[0]);
     const silent = b.silent;
-    return `<tr><th scope="row">${fullName(v, id)}</th>${cell(b.completed, "finished")}${cell(b.converged, "have R̂ ≤ 1.05")}${cell(b.strict, "have R̂ ≤ 1.01")}
-      ${gap ? `<td class="absent">${gap}</td>` : cell(b.divergenceFree, "had no divergences")}
-      ${b.unreported ? `<td class="absent">${missingDivs(id, { divs_unreported: true })}</td>` : cell(b.clean, "are clean")}${cell(b.accurate, "passed the Standard size of the referee")}
+    return `<tr><th scope="row">${fullName(v, id)}</th>${b.unreported ? `<td class="absent">${missingDivs(id, { divs_unreported: true })}</td>` : cell(b.clean, "are clean", "clean")}${cell(b.completed, "finished")}${cell(b.converged, "have R̂ ≤ 1.05")}${cell(b.strict, "have R̂ ≤ 1.01")}
+      ${gap ? `<td class="absent">${gap}</td>` : cell(b.divergenceFree, "had no divergences")}${cell(b.accurate, "passed the Standard size of the referee")}
       <td class="flat silent">${silent ? `<b class="${silent.k ? "alert" : "good"}">${plural(silent.k, "silent failure")}</b><small>among ${plural(silent.n, "clean run")}</small>` : "–"}</td></tr>`;
   }).join("");
-  const columns = ["Finished", "Converged<small>R̂ ≤ 1.05</small>", "Strict<small>R̂ ≤ 1.01</small>", "Divergence-free<small>0 divergences</small>", "Clean<small>both</small>", "Accurate<small>RefereeV2</small>", "Silent failures<small>clean but wrong</small>"];
+  const columns = ["Clean<small>converged, 0 divergences</small>", "Finished", "Converged<small>R̂ ≤ 1.05</small>", "Strict<small>R̂ ≤ 1.01</small>", "Divergence-free<small>0 divergences</small>", "Accurate<small>RefereeV2</small>", "Silent failures<small>clean but wrong</small>"];
   return body && scroller(`<table class="shaded health"><thead><tr><th scope="col">Sampler</th>${columns.map((t) => `<th scope="col">${t}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`);
 }
-/* One cell per model and sampler: runs converged, then what else a reader should know. */
+/* One cell per model and sampler: its clean runs, then the reason why the others were not. */
 function healthCell(v, r, id, i) {
   const m = r.methods[id];
   if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
-  const b = EvalResults.breakdown([m]);
-  const { k, n } = b.headline;
-  if (!b.runs || !n) return absent(v, i, "–", "Not recorded");
-  const state = b.state === "failed" ? "far" : b.state;
-  const small = b.completed.k < b.runs ? `${b.runs - b.completed.k} unfinished`
-    : state === "far" && b.worstRhat != null ? `R̂ ${b.worstRhat.toFixed(2)}`
-    : b.divergences == null ? notApplicable(id, m) ? missingDivs(id, m) : "" : b.divergences ? `${fmt(b.divergences, "count")} div.` : "";
-  return `<td class="state ${state ?? ""}${divider(v, i)}" title="${describe(m, id)}">${k}/${n}${small ? `<small>${small}</small>` : ""}</td>`;
+  const x = verdict(m);
+  if (!x) return absent(v, i, "–", "Not recorded");
+  const b = EvalResults.breakdown([m]), stopped = b.runs - b.completed.k;
+  const reason = x.kind === "unknown" ? `<span class="${x.k < x.n ? "alert" : ""}">${fraction(x)}</span>`
+    : x.kind === "clean" || x.kind === "unfinished" ? ""
+    : stopped ? `${stopped} unfinished`
+    : b.worstRhat > EvalResults.RHAT.clean ? `R̂ ${b.worstRhat.toFixed(2)}`
+    : b.divergences ? plural(b.divergences, "divergence") : "";
+  return `<td class="state ${x.kind}${divider(v, i)}" title="${describe(m, id)}">${x.kind === "unknown" ? `N/A${NBSP}${DAGGER}` : fraction(x)}${reason ? `<small>${reason}</small>` : ""}</td>`;
 }
 function modelHealth(v) {
   const ids = ordered(v);
-  return `<h3>Runs that converged, by model</h3>
-    <div class="legend"><span>${swatch("clean")}All converged, no divergences</span><span>${swatch("near")}All converged, some divergences</span>
-      <span>${swatch("far")}Some did not converge or finish</span>
-      ${v.rows.some((r) => Object.values(r.methods).some((m) => m.divs_unreported)) ? `<span>${swatch("partial")}All converged, divergences not reported</span>` : ""}</div>` +
+  return `<h3>Clean runs, by model</h3>
+    <p class="caption">The second line says why a run was not clean: the worst R̂, the number of divergences, or runs that did not finish.</p>` +
     scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}<tbody>${v.rows.map((r) =>
       `<tr><th scope="row">${esc(label(r))}</th>${ids.map((id, i) => healthCell(v, r, id, i)).join("")}</tr>`).join("")}</tbody></table>`);
 }
 function diagnostics(v) {
   const terms = [
+    ["Clean", "The run converged without a divergence. A run that is not clean can still be accurate. Finished counts crashes and timeouts."],
     ["Converged", "R̂ is at most 1.05, so the chains agree with each other. Strict uses 1.01."],
     ["Divergence-free", "No draw diverged. One divergence among 4,000 draws fails this column, but the run can still have converged."],
     ["Accurate", "The run matches the reference posterior at the Standard size of RefereeV2 or better, whatever its diagnostics say."],
-    ["Silent failure", "A clean run (converged and divergence-free) whose answer is still wrong. Zero is best."],
+    ["Silent failure", "A clean run whose answer is still wrong. Zero is best."],
   ];
   return section("Diagnostics", "Did the samplers work? Each column answers one question, counted over runs.",
     `<dl class="terms">${terms.map(([name, text]) => `<div><dt>${name}</dt><dd>${text}</dd></div>`).join("")}</dl>` +
@@ -442,20 +455,10 @@ function diagnostics(v) {
 
 /* ---------- one line per model ---------- */
 const size = (r) => !r.dim ? "" : r.suite === 4 ? r.dim + " queries" : r.dim + (r.suite === 3 ? " parameters" : " dimensions");
-function warning(m) {
-  if (!m) return "";
-  if (legacy(m)) return `<span class="alert">incomplete</span>`;
-  if (m.gpu) {
-    const { k, n } = cleanRuns([m]);
-    return k < n ? `<span class="alert">${k}/${n}</span>` : !n && m.max_rhat > 1.05 ? `<span class="alert">R̂ ${m.max_rhat.toFixed(2)}</span>` : "";
-  }
-  const { state, divergences, headline: { k, n } } = EvalResults.breakdown([m]);
-  if (state === "far") return `<span class="alert" title="${describe(m)}">${sign("far")}${NBSP}${n ? `${k}/${n}` : ""}</span>`;
-  return state === "near" ? `<span class="caution" title="${describe(m)}">${sign("near")}${NBSP}${divergences == null ? `${k}/${n}` : fmt(divergences, "count")}</span>` : "";
-}
 function number(m, k, note = "") {
-  const flag = warning(m);
-  const small = [note && esc(note), flag].filter(Boolean).join(" ");
+  const runs = !m || verdict(m) ? ratio(m) : legacy(m) ? `<span class="alert">incomplete</span>`
+    : m.gpu && m.max_rhat > 1.05 ? `<span class="alert">R̂ ${m.max_rhat.toFixed(2)}</span>` : ratio(m);
+  const small = [note && esc(note), runs].filter(Boolean).join(" ");
   const exact = valueOf(m, k);
   return `<span class="num"${Number.isFinite(exact) ? ` title="${exact}"` : ""}>${m ? fmt(exact, k) : "–"}${small ? `<small>${small}</small>` : ""}</span>`;
 }
@@ -510,13 +513,11 @@ function results(v) {
     declared: "Joint predictions for a block of queries, with the model family declared.",
     blind: "Joint predictions from raw tables, without any hint about their structure.",
   }[first.track] ?? "" : tabs[v.tab].about;
-  const red = v.family !== "ess" ? "" : v.tab === "gpu" ? " Red fractions show clean runs where some failed."
-    : ` ${sign("far")} counts the runs that converged where some did not. ${sign("near")} counts divergences where all runs converged.`;
   const head = `<div class="row row-head"><span>Model</span>${charts.axis(scale)}
     ${v.own.map((o) => `<span class="num">${esc(o.name)}</span>`).join("")}<span class="num peer-cell">Best other</span><span></span></div>`;
   return section("Results",
-    `${about} ${v.options[v.key][1]}, ${better(v.key)}.${red} Select a model to see every ${v.family === "ess" ? "sampler" : "method"}.`,
-    `${legend(v)}<div class="rows own-${v.own.length}">${head}${v.rows.map((r) => modelRow(v, r, scale)).join("")}</div>`);
+    `${about} ${v.options[v.key][1]}, ${better(v.key)}. Select a model to see every ${v.family === "ess" ? "sampler" : "method"}.`,
+    `${v.family === "ess" ? cleanKey(v) : ""}${legend(v)}<div class="rows own-${v.own.length}">${head}${v.rows.map((r) => modelRow(v, r, scale)).join("")}</div>`);
 }
 
 /* ---------- one model, every method ---------- */
@@ -527,10 +528,7 @@ function detailColumns(v, hasEss) {
   const score = { title: v.family === "ess" ? "Bias-ESS" : v.options[v.key][0], text: (m) => fmt(valueOf(m, v.key), v.key) };
   if (v.family === "ess") return [score,
     hasEss ? { title: "ESS", quiet: true, text: (m) => fmt(chainEss(m, v.key), v.key) } : { title: "Wall time", quiet: true, text: (m) => seconds(m.wall_s) },
-    { title: "Converged", text: (m) => {
-      const { k, n } = EvalResults.breakdown([m]).headline;
-      return n ? `<span class="${k < n ? "alert" : ""}" title="${describe(m)}">${k}/${n}</span>` : "–";
-    } }];
+    { title: "Clean runs", always: true, text: (m) => verdict(m) ? ratio(m) : "–" }];
   return [score, { title: "90% coverage", quiet: true, text: (m) => fmt(valueOf(m, "coverage_90"), "coverage_90") },
     v.family === "pfn" ? { title: "Basis", text: basis } : { title: "Training", text: (m) => seconds(valueOf(m, "train_s")) }];
 }
@@ -587,7 +585,7 @@ function methodLines(v, r, entries, scale) {
     const note = legacy(m) ? "Incomplete (legacy)" : reference(id) ? "reference" : hasEss ? seconds(m.wall_s) : "";
     return `<div class="row sub"><span class="name">${fullName(v, id)}${note ? ` <small class="aside">${note}</small>` : ""}</span>
       ${charts.dots(scale, [{ kind: (own?.mark ?? "peer") + " solo", value: valueOf(m, v.key), alt: hasEss ? chainEss(m, v.key) : null }])}
-      ${columns.map((c) => `<span class="num${c.quiet ? " quiet" : ""}">${done || c === columns[0] || c.title === "Basis" ? c.text(m) : "–"}</span>`).join("")}<span></span></div>`;
+      ${columns.map((c) => `<span class="num${c.quiet ? " quiet" : ""}">${done || c.always || c === columns[0] || c.title === "Basis" ? c.text(m) : "–"}</span>`).join("")}<span></span></div>`;
   }).join("");
   const essNote = !hasEss ? "" : " The circle is the usual ESS, calculated from the chains alone." + (v.tab === "gpu"
     ? " It counts every kept draw, while Bias-ESS stops at 1,024 draws." : " A circle well to the right means the chains look better than the answer is.");
@@ -604,6 +602,7 @@ function detail(v, r, scale) {
 }
 
 /* ---------- one model: diagnostics and source ---------- */
+const compiled = (r) => Object.entries(r.methods).some(([id, m]) => ["white", "native"].includes(EvalSource.mode(id, m)?.kind));
 const panes = { diagnostics: "Detailed diagnostics", source: "Model source" };
 function drawer(v, r, scale) {
   // The .num model is one more contender here. It has no column in the tables above.
@@ -611,7 +610,8 @@ function drawer(v, r, scale) {
   const from = EvalSource.provenance(r);
   const pane = Object.hasOwn(panes, s.pane) ? s.pane : "diagnostics";
   return `<div class="detail drawer"><div class="drawer-head">
-      ${from ? `<p><span class="tag ${from.id}">${esc(from.label)}</span> ${esc(from.text)}</p>` : ""}<p class="quiet">${budgetNote(row)}</p></div>
+      ${from ? `<p><span class="tag ${from.id}">${esc(from.label)}</span> ${esc(from.text)}</p>` : ""}<p class="quiet">${budgetNote(row)}</p>
+      ${compiled(row) ? `<p>In the docs: what the ${doc("passes", "compiler passes")} rewrite, what ${doc("certificates", "Lean 4 certifies")}, and what ${doc("cascade", "Cascade")} adapts at run time.</p>` : ""}</div>
     <div class="panes" role="group" aria-label="Details of ${esc(label(r))}">${Object.entries(panes).map(([id, name]) =>
       `<button data-pane="${id}" data-w="${name}" aria-pressed="${id === pane}">${name}</button>`).join("")}</div>
     ${pane === "source" ? `<div data-slot="source">${EvalSource.panel(r, sources)}</div>` : diagnosticsPane(v, row, scale)}</div>`;
@@ -675,11 +675,11 @@ function metricTable(v, entries) {
     <tr><th scope="col">Sampler</th>${cells.map((columns) => columns.map(([name, title], i) => `<th scope="col"${edge(i)} title="${title}">${name}</th>`).join("")).join("")}</tr></thead>
     <tbody>${entries.map(([id, m]) => {
       const mode = EvalSource.mode(id, m), done = outcome(m) !== "missing";
-      return `<tr><th scope="row">${fullName(v, id)}${mode ? `<small title="${esc(mode.text)}">${mark(mode.kind)}${mode.name}</small>` : ""}</th>
+      return `<tr><th scope="row">${fullName(v, id)}${mode ? `<small title="${esc(mode.text)}">${mark(mode.kind)}${mode.kind === "black" ? mode.name : doc("passes", mode.name, mode.text)}</small>` : ""}</th>
         ${cells.map((columns) => columns.map(([, , show], i) => `<td${edge(i)}>${done ? show(m, id) : "–"}</td>`).join("")).join("")}</tr>`;
     }).join("")}</tbody></table>`);
 }
-const FLAGS = { clean: ["good", "clean"], flagged: ["caution", "flagged"], silent_fail: ["alert", "silent failure"] };
+const FLAGS = { clean: ["good", "clean"], flagged: ["caution", "not clean"], silent_fail: ["alert", "silent failure"] };
 const REFEREE_TESTS = [
   ["T1_location", "T1 Location", "whitened means"], ["T2_copula", "T2 Dependence", "rank copula"], ["T3_sliced_w1", "T3 Shape", "sliced W₁ over marginals and projections"],
   ["T4_mmd2", "T4 Joint", "asinh-MMD² of the joint distribution"], ["T5_domain", "T5 Modes and tails", "mode or tail mass"],
@@ -729,7 +729,8 @@ function runCard(r) {
   const audit = r.thermal_audit ?? thermal?.[r.source] ?? (thermal && "passed" in thermal ? thermal : null) ?? current.data.thermal_audit;
   const lines = [...machineFacts(current.data), ["Heat and clock", audit && thermalText(audit)]].filter(([, text]) => text);
   return `<h3>How these runs were made</h3><dl class="facts">${lines.map(([name, text]) => `<div><dt>${name}</dt><dd>${text}</dd></div>`).join("")}
-    <div data-slot="parity"${EvalSource.parity(r, sources) ? "" : " hidden"}><dt>Parity</dt><dd>${EvalSource.parity(r, sources)}</dd></div></dl>`;
+    <div data-slot="parity"${EvalSource.parity(r, sources) ? "" : " hidden"}><dt>Parity</dt><dd>${EvalSource.parity(r, sources)}</dd></div>
+    ${compiled(r) ? `<div><dt>Proofs</dt><dd>Each exact rewrite of the compiler carries a certificate. ${doc("certificates")} says what is proven. Convergence is measured here, not proven.</dd></div>` : ""}</dl>`;
 }
 function thermalText(a) {
   const verdict = a.skipped_no_sensors ? "No sensors were available" : a.passed ? `<span class="good">Passed</span>` : `<span class="alert">Did not pass</span>`;
@@ -807,7 +808,7 @@ function gpuTables(v) {
     table([["mean_err", "Mean", "error"], ["spread_err", "Spread", "error"], ["tail_err", "Tail", "error"], ["asinh_mmd", "MMD", "error"], ...gpuTimingFields, ["wall_s", "Wall time", seconds],
       ["s_exploratory", "Within 0.25", percent], ["s_standard", "Within 0.10", percent]])) +
   section("Diagnostics", CLEAN + " R̂ and ESS are the worst over all coordinates.",
-    table([["seeds", "Clean runs", (_, m) => { const { k, n } = cleanRuns([m]); return n ? `<span class="${k < n ? "alert" : ""}">${k}/${n}</span>` : "–"; }], ["max_rhat", "R̂"], ["min_ess_bulk", "Bulk ESS"], ["min_ess_tail", "Tail ESS"], ["ok", "Finished runs", esc], ["precision", "Precision", (x) => esc(String(x).toUpperCase())]]));
+    table([["seeds", "Clean runs", (_, m) => { return verdict(m) ? ratio(m) : "–"; }], ["max_rhat", "R̂"], ["min_ess_bulk", "Bulk ESS"], ["min_ess_tail", "Tail ESS"], ["ok", "Finished runs", esc], ["precision", "Precision", (x) => esc(String(x).toUpperCase())]]));
 }
 function calibration(v) {
   const ids = ordered(v);
@@ -884,7 +885,7 @@ function versions(v) {
     <tbody>${groups.flatMap((g) => g.rs).map((r) => { const xs = list.map((x) => versionMeasure(r.versions?.[x.id], v.key)), top = Math.max(...xs.filter(Number.isFinite), 0);
       return `<tr><th scope="row">${esc(label(r))}</th>${xs.map((x) => `<td class="${x != null && x === top ? "best" : ""}">${fmt(x, v.key)}</td>`).join("")}<td>${fmt(versionMeasure(r.nutpie, v.key), v.key)}</td></tr>`; }).join("")}</tbody></table>`);
   return section("Results", `${v.options[v.key][1]} as a multiple of nutpie on the same model, then the median over each suite. Above 1× is better than nutpie, and a failed run counts as zero. Stronger colour is closer to the best version. Select a version to see every model.`,
-    `<div class="legend"><span>${mark("white")}White-box</span><span>${mark("black")}Black-box</span></div>` +
+    `<div class="legend"><span>${mark("white")}${doc("passes", "White-box")}</span><span>${mark("black")}${doc("cascade", "Black-box")}</span></div>` +
     scroller(`<table class="shaded versions">${head}<tbody>${body}</tbody></table>`) + fold("versions", "Every model and version", every)) +
   section("Diagnostics", "Share of clean runs. " + CLEAN, scroller(`<table class="shaded versions">${head}<tbody>${newest.map((x) =>
     `<tr><th scope="row">${heading(x)}</th>${progress.get(x.id).map((p) => p.n ? shareCell(p.clean) : `<td class="absent">N/A</td>`).join("")}</tr>`).join("")}</tbody></table>`));
@@ -892,16 +893,16 @@ function versions(v) {
 function versionDetail(v, x, groups, kind) {
   const ratio = (r) => { const a = versionMeasure(r.versions?.[x.id], v.key), b = versionMeasure(r.nutpie, v.key); return a == null || !(b > 0) ? null : a / b; };
   const scale = charts.scale("ratio", groups.flatMap((g) => g.rs.map(ratio)));
-  const status = { flagged: "failed diagnostics", silent_fail: "inaccurate", abstain: "abstained", timeout: "timed out", crash: "crashed" };
+  const status = { flagged: "not all runs clean", silent_fail: "inaccurate", abstain: "abstained", timeout: "timed out", crash: "crashed" };
   return `<div class="rows"><div class="row sub row-head"><span>Model</span>${charts.axis(scale)}<span class="num">${esc((x.label ?? x.id).replace(/-(black|white)box$/, ""))}</span><span class="num">nutpie</span><span class="num">Clean runs</span><span></span></div>
     ${groups.flatMap((g) => g.rs.filter((r) => r.versions?.[x.id]).map((r) => {
-      const c = r.versions[x.id], bad = c.diag_clean < c.n_seeds;
+      const c = r.versions[x.id], k = c.diag_clean, n = c.n_seeds;
       const route = typeof c.kernel === "string" ? c.kernel : Object.entries(c.kernel ?? {}).map(([k, n]) => k + "×" + n).join("+");
       return `<div class="row sub" title="${esc([kernel(route), Number.isFinite(c.wall_s) && seconds(c.wall_s), Number.isFinite(c.evals) && fmt(c.evals, "evals") + " evaluations", Number.isFinite(c.max_rhat) && "R̂ " + c.max_rhat.toFixed(3)].filter(Boolean).join(", "))}">
         <span class="name">${esc(label(r))}${status[c.status] ? ` <small class="aside alert">${status[c.status]}</small>` : ""}</span>
         ${charts.dots(scale, [{ kind: (kind || "own") + " solo", value: ratio(r) }], 1)}
         <span class="num">${fmt(versionMeasure(c, v.key), v.key)}</span><span class="num quiet">${fmt(versionMeasure(r.nutpie, v.key), v.key)}</span>
-        <span class="num"><span class="${bad ? "alert" : ""}">${c.diag_clean ?? "–"}/${c.n_seeds}</span></span><span></span></div>`;
+        <span class="num">${k == null ? "–" : pill({ kind: k >= n ? "clean" : k ? "some" : "none", k, n, word: "clean" })}</span><span></span></div>`;
     })).join("")}</div><p class="caption">The scale shows the multiple of nutpie, with 1× marked.</p>`;
 }
 

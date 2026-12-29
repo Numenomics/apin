@@ -5,6 +5,7 @@
  *   provenance(row)          { id, label, text }, or null for models outside the Stan suites
  *   isSealed(row)            true for every held-out target, whatever the data says
  *   mode(id, cell)           { name, text } of a sampler's access to the model, or null
+ *   doc(id, text, title)     a link to the page of the docs that explains a term
  *   panel(row, bundle)       HTML of the source tab; bundle is model_sources.json, null or an Error
  *   parity(row, bundle)      one sentence about the BridgeStan check, or ""
  *   playgroundUrl(row, bundle, raw)  a promise of the deep link, or null
@@ -12,13 +13,28 @@
  * A held-out target never reaches the bundle lookup, so a bad bundle cannot show its source.
  * eval/scripts/export_public_model_sources.py keeps such sources out of the bundle as well. */
 const EvalSource = (() => {
-  const PLAYGROUND = "https://numenomics.com/docs/playground/";
+  const DOCS = "https://numenomics.com/docs/";
+  const PLAYGROUND = DOCS + "playground/";
+  // The docs explain these subjects. This page links to them and keeps one line on each.
+  const docs = {
+    passes: { path: "compiler/passes/", name: "Compiler Pipeline",
+      text: "What White-Box and Native rewrite. The passes remove or reparameterize parameters exactly." },
+    certificates: { path: "compiler/certificates/", name: "Certificates & Lean 4",
+      text: "What is proven and what is tested. Lean 4 checks the rewrite rules, not the lowering to Rust." },
+    cascade: { path: "compiler/passes/#compile-time-passes-and-cascade-runtime", name: "Cascade runtime",
+      text: "What the sampler does at run time. It fits step sizes, mass matrices and partial non-centering." },
+    importStan: { path: "tooling/cli/#import-stan", name: "import-stan", text: "How a .stan file becomes .num source" },
+    syntax: { path: "language/syntax/", name: ".num syntax", text: "How to write a model in .num" },
+  };
   const SEALED = new Set([
     "val_rotated_multidriver_funnel_16d", "val_twisted_banana_12d", "val_logistic_tail_bimodal_8d",
     "holdout_crossed_hierarchy_20d", "holdout_skew_anisotropic_64d", "holdout_laplace_multimodal_10d",
     "pdb_lotka_volterra", "pdb_radon_variable_intercept_slope_noncentered",
   ]);
   const esc = (v) => String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+
+  const doc = (id, text = esc(docs[id].name), title = docs[id].text) =>
+    `<a class="doc" href="${DOCS}${docs[id].path}" target="_blank" rel="noopener" title="${esc(title)}">${text}</a>`;
 
   const isPrivate = (target) => /(?:^|[^a-z0-9])priv(?:ate)?[_-]/i.test(target);
   const isSealed = ({ target = "", split = "", suite, sealed_holdout }) => suite == null || suite < 2
@@ -172,6 +188,6 @@ const EvalSource = (() => {
     }
   }
 
-  return { SEALED, isSealed, provenance, kinds, mode, highlight, panel, parity, textOf, payload, playgroundUrl };
+  return { SEALED, docs, doc, isSealed, provenance, kinds, mode, highlight, panel, parity, textOf, payload, playgroundUrl };
 })();
 if (typeof module !== "undefined") module.exports = EvalSource;

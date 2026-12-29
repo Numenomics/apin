@@ -758,6 +758,20 @@ const EvalResults = (() => {
     };
   }
 
+  /* The one fraction a small cell shows, as { kind, k, n, word }. Null where nothing was recorded.
+   * "clean", "some", "diverged" (none clean, yet all converged) and "none" count clean runs.
+   * "unfinished" means that no run finished. "unknown" has no clean rate, because the sampler
+   * reports no divergences, so its converged runs are counted under their own word. */
+  function verdict(m) {
+    if (!m || outcome(m) === "missing") return null;
+    const b = breakdown([m]);
+    if (b.runs && !b.completed.k) return { kind: "unfinished", k: 0, n: b.runs, word: "finished" };
+    const { k, n } = b.runs ? b.clean : cleanRuns([m]);
+    if (n) return { kind: k === n ? "clean" : k ? "some" : b.state === "near" && b.divergences > 0 ? "diverged" : "none", k, n, word: "clean" };
+    if (b.converged.n) return { kind: "unknown", ...b.converged, word: "converged" };
+    return b.headline.n ? { kind: "unknown", ...b.headline, word: "passed" } : null;
+  }
+
   // Only raw speed needs a convergence guard. Accuracy and throughput are measured directly.
   function certified(m) {
     if (outcome(m) !== "ok") return false;
@@ -1679,6 +1693,7 @@ const EvalResults = (() => {
     tierOf,
     runsOf,
     breakdown,
+    verdict,
     wilson,
     candidatesFor,
     winners,

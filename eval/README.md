@@ -51,7 +51,8 @@ Select a model to open its drawer. **Detailed diagnostics** compares every sampl
 
 Rules the page keeps:
 
-- Convergence, divergences and accuracy never share one fraction. ▲ marks a cell where some runs did not converge, △ one where all converged and some draws diverged. An unfinished run counts against every column.
+- Every score shows its fraction of clean runs (`4/4 clean`, `3/4 clean`, `0/4 clean`). Clean means R̂ ≤ 1.05 and no divergences. `0/4 clean` is amber where all runs converged and red where some did not. A cell where no run finished reads `0/4 finished`. `walnutpie` reports no divergences, so its clean rate is N/A and its cells count converged runs instead. An unfinished run counts against every column.
+- The page links to the docs for the compiler passes, the certificates and Cascade (`docs` in `web/source.js`). It keeps one line on each.
 - `walnutpie` emits no divergence flags, so its divergences and clean rate are “N/A †” in every release, including older ones that stored zeros.
 - White-box Cascade is always the light box and black-box the dark one, in both themes. A release that did not record its access contract shows plain “Cascade”.
 - A diagnostic that was not recorded shows a dash. It is never counted as a pass or a failure.

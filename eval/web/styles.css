@@ -347,9 +347,9 @@ h3 {
   margin-top: 14px;
 }
 .row {
-  --own: 64px 64px;
+  --own: 68px 68px;
   display: grid;
-  grid-template-columns: minmax(150px, 1.1fr) 2.2fr var(--own) 118px 16px;
+  grid-template-columns: minmax(150px, 1.1fr) 2.2fr var(--own) 156px 16px;
   gap: 0 16px;
   align-items: center;
   width: 100%;
@@ -499,20 +499,92 @@ button.row:hover {
   margin: 0;
   color: var(--num-body);
 }
-.explain {
+/* The three pages that explain the modes, one click away */
+.docs {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px 48px;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px 32px;
+  margin-top: 14px;
+  padding: 14px 18px 16px;
+  background: var(--num-wash);
 }
-.explain h3 {
-  margin-top: 16px;
+.docs a {
+  font: 600 20px/1.25 var(--num-serif);
 }
-.explain ol {
-  margin: 10px 0 0;
-  padding-left: 1.2em;
+.docs span {
+  display: block;
+  margin-top: 3px;
+  font-size: 15px;
+  line-height: 1.35;
+  color: var(--num-body);
 }
-.explain li + li {
-  margin-top: 6px;
+.doc {
+  color: var(--num-plum);
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.doc:hover {
+  text-decoration-color: currentColor;
+}
+
+/* Clean runs. Colour says how bad, weight says that no run was clean. All clean stays quiet. */
+.ratio {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 3px;
+  white-space: nowrap;
+  color: var(--num-body);
+}
+.ratio:is(.clean, .unknown) {
+  padding-inline: 0;
+}
+.ratio.clean {
+  color: color-mix(in srgb, var(--num-moss) 62%, var(--num-ink));
+}
+.ratio:is(.some, .diverged) {
+  color: var(--num-copper);
+  background: var(--num-copper-wash);
+}
+.ratio:is(.none, .unfinished) {
+  color: var(--num-clay);
+  background: var(--num-clay-wash);
+}
+.ratio:is(.diverged, .none, .unfinished),
+td.state:is(.diverged, .none, .unfinished) {
+  font-weight: 700;
+}
+td.state small {
+  font-weight: 400;
+}
+td .unit {
+  font-size: 13px;
+}
+.ratio.short {
+  color: var(--num-clay);
+}
+.row small .ratio {
+  margin-left: 3px;
+}
+.ratio .unit {
+  font-size: inherit;
+}
+.clean-key {
+  margin-top: 14px;
+  font-size: 15px;
+  color: var(--num-body);
+}
+.clean-key p {
+  max-width: 88ch;
+}
+.clean-key ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 26px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.clean-key .ratio {
+  margin-right: 5px;
 }
 
 /* Diagnostics: the words, then one question per column */
@@ -528,30 +600,22 @@ button.row:hover {
   font-size: 15px;
   color: var(--num-body);
 }
-.swatch {
-  width: 22px;
-  height: 14px;
-}
-.swatch.clean,
-.shaded td.clean {
+.shaded td.state.clean {
   background: color-mix(in srgb, var(--shade) 62%, transparent);
 }
-.swatch.near,
-.shaded td.near {
+.shaded td.state:is(.some, .diverged) {
   background: var(--num-copper-wash);
 }
-.swatch.far,
-.shaded td.far {
+.shaded td.state:is(.none, .unfinished) {
   background: var(--num-clay-wash);
 }
-.shaded td.near small {
+.shaded td.state:is(.some, .diverged) small {
   color: var(--num-copper);
 }
-.shaded td.far small {
+.shaded td.state:is(.none, .unfinished) small {
   color: var(--num-clay);
 }
-.swatch.partial,
-.shaded td.partial {
+.shaded td.state.unknown {
   background: var(--num-wash);
 }
 .shaded thead th small {
@@ -564,20 +628,6 @@ button.row:hover {
   min-width: 132px;
   background: none;
 }
-.sign {
-  font-size: 0.72em;
-}
-/* The sign hangs in the cell padding, so it does not widen the column. */
-.shaded td .sign {
-  margin: 0 3px 0 -9px;
-}
-.sign.far {
-  color: var(--num-clay);
-}
-.sign.near {
-  color: var(--num-copper);
-}
-
 /* One model, opened */
 .drawer {
   padding: 14px 0 34px;
@@ -1062,7 +1112,7 @@ details p {
 }
 @container (width < 760px) {
   .codes-2,
-  .explain,
+  .docs,
   .terms {
     grid-template-columns: minmax(0, 1fr);
   }
