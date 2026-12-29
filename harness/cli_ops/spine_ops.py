@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-SPINE_CMDS: tuple[str, ...] = ("verify-remote", "donate-compute", "plan", "shard", "collect")
+SPINE_CMDS: tuple[str, ...] = ("verify-remote", "donate-compute", "plan", "shard", "collect", "private-pack")
 
 
 def add_bench_vs_arguments(bn: argparse.ArgumentParser) -> None:
@@ -51,7 +51,16 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
 
     pl = sub.add_parser("plan", help="write a Latin-square paired benchmark plan")
     pl.add_argument("--methods", required=True, help="comma list: submission:<path>, native:<path>, numenomics:<worker>, and/or peer names")
-    pl.add_argument("--split", choices=plan_splits, default="dev", help="the one split this plan covers (default: dev; zero leakage: splits never share a plan)")
+    pl.add_argument(
+        "--split",
+        default=None,
+        help=(
+            f"the one split this plan covers (public: {', '.join(plan_splits)}; "
+            "or a private_* split when --pack-dir / APIN_PRIVATE_HOLDOUT_DIR is set; default: dev)"
+        ),
+    )
+    pl.add_argument("--pack-dir", type=Path, default=None, help="optional external private holdout pack directory (or set APIN_PRIVATE_HOLDOUT_DIR)")
+    pl.add_argument("--release-batch-id", default=None, help="optional single-session release batch ID for provenance enforcement")
     pl.add_argument("--cases", default=None, help="comma list of Frontier cases inside --split (default: every case of --split)")
     pl.add_argument("--seeds", type=int, default=8)
     pl.add_argument("--base-seed", type=int, default=0)
@@ -78,8 +87,17 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
     co.add_argument("plan", type=Path)
     co.add_argument("results", type=Path, nargs="+")
     co.add_argument("--out", type=Path, required=True)
+    co.add_argument("--pack-dir", type=Path, default=None, help="optional external private holdout pack directory (or set APIN_PRIVATE_HOLDOUT_DIR)")
     co.add_argument("--require-complete", action="store_true", help="reject runtime failures and missing seeds")
     co.add_argument("--include-quarantined", action="store_true", help="aggregate cells of drift-quarantined shards too (recorded in run.json)")
+    co.add_argument("--enforce-release-batch", action="store_true", help="enforce single-session, single-SHA, <=48h window, and anti-stitching checks")
+    co.add_argument("--seal-shard-dir", type=Path, default=None, help="write/verify write-once raw_shard_checksums.json in this shard directory (aborts if max_drift > 0.15)")
+
+    pp = sub.add_parser("private-pack", help="inspect and strictly validate an opt-in external private holdout pack")
+    pp_sub = pp.add_subparsers(dest="private_pack_cmd", required=True)
+    pp_val = pp_sub.add_parser("validate", help="validate pack_manifest.json, SHA-256 digests, split isolation, and optional logz_manifest.json")
+    pp_val.add_argument("--pack-dir", type=Path, default=None, help="external private holdout pack directory (or set APIN_PRIVATE_HOLDOUT_DIR)")
+    pp_val.add_argument("--json", action="store_true", dest="json_output")
 
     dc = sub.add_parser("donate-compute", help="run one plan shard on your own Colab session (or locally)")
     dc.add_argument("--plan", type=Path, required=True)
@@ -204,6 +222,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         budget["block_split_ref"] = True
     if args.warmup is not None:
         budget["warmup"] = args.warmup
+    split = args.split
+    if split is None and getattr(args, "pack_dir", None) is None:
+        split = "dev"
     plan = co.make_plan(
         [c for c in (args.cases or "").split(",") if c],
         [m for m in args.methods.split(",") if m],
@@ -215,7 +236,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         budget=budget,
         n_null=args.n_null,
         sandbox=args.sandbox,
-        split=args.split,
+        split=split,
+        pack_dir=getattr(args, "pack_dir", None),
+        release_batch_id=getattr(args, "release_batch_id", None),
     )
     Path(args.out).write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
     print(json.dumps({"plan_id": plan["plan_id"], "split": plan["split"], "cells": len(plan["cells"]), "shards": plan["n_shards"], "hardware_profile": co.hardware_profile(args.threads)}))
@@ -237,10 +260,54 @@ def cmd_shard(args: argparse.Namespace) -> int:
 def cmd_collect(args: argparse.Namespace) -> int:
     from apin_eval import eval_orchestrator as co
 
-    run = co.collect(_load(args.plan), [_load(p) for p in args.results], include_quarantined=args.include_quarantined, require_complete=args.require_complete)
+    if getattr(args, "seal_shard_dir", None) is not None:
+        from apin_eval.provenance import compute_raw_shard_checksums
+
+        compute_raw_shard_checksums(args.seal_shard_dir)
+
+    plan = _load(args.plan)
+    if getattr(args, "pack_dir", None) is not None:
+        plan = {
+            **plan,
+            "private_pack": {**(plan.get("private_pack") or {}), "pack_dir": str(Path(args.pack_dir).expanduser().resolve())},
+        }
+    run = co.collect(
+        plan,
+        [_load(p) for p in args.results],
+        include_quarantined=args.include_quarantined,
+        require_complete=args.require_complete,
+        enforce_release_batch=bool(getattr(args, "enforce_release_batch", False)),
+    )
     data = co.dump_run(run)
     Path(args.out).write_bytes(data)
     print(json.dumps({"plan_id": run["plan_id"], "bytes": len(data), "missing": run["n_missing"], "quarantined_shards": run["quarantined_shards"]}))
+    return 0
+
+
+def cmd_private_pack(args: argparse.Namespace) -> int:
+    from apin_eval.private_pack import PRIVATE_PACK_ENV_VAR, PrivatePackError, load_private_pack
+
+    try:
+        pack = load_private_pack(getattr(args, "pack_dir", None))
+    except PrivatePackError as exc:
+        print(f"private-pack validation failed: {exc}", file=sys.stderr)
+        return 1
+    if pack is None:
+        print(
+            f"no private pack configured (pass --pack-dir <path> or set {PRIVATE_PACK_ENV_VAR})",
+            file=sys.stderr,
+        )
+        return 2
+    summary = pack.summary_dict()
+    if getattr(args, "json_output", False):
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"private-pack valid: {pack.pack_id} v{pack.pack_version} "
+            f"primary={pack.primary_split} ({len(pack.primary_targets)} targets)"
+            + (f" salted={pack.salted_split} ({len(pack.salted_targets)} targets)" if pack.salted_targets else "")
+            + (f" logz={len(pack.logz_manifest.models)} models" if pack.logz_manifest else "")
+        )
     return 0
 
 
@@ -271,6 +338,7 @@ def dispatch_spine_cmd(cmd: str, args: argparse.Namespace) -> int:
         "shard": cmd_shard,
         "collect": cmd_collect,
         "donate-compute": cmd_donate_compute,
+        "private-pack": cmd_private_pack,
     }[cmd](args)
 
 
