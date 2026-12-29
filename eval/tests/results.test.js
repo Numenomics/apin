@@ -1914,6 +1914,29 @@ test("divs_unreported renders n/a (never Clean) and legacy assigned_physical_cor
   const v080Wp = benchmarkRows(v080).map((r) => r.methods.walnutpie).filter(Boolean);
   assert.equal(v080Wp.length, 32);
   assert.deepEqual(cleanRuns(v080Wp), { k: 0, n: 0 });
+  assert.equal(v080Wp.filter((m) => diagnosticHealth([m]).warnings > 0).length, 26);
+
+  // Overview scoreCells shows † and failure tooltip for walnutpie with R-hat failures, and NO † without failures
+  const twoModelRows = benchmarkRows({
+    schema: "apin.run.v1",
+    hardware_profile: "cpu-4",
+    split: "v08_dev",
+    per_case: {
+      exact_bimodal_2d: {
+        numenomics: { status: { ok: 2 }, reliability: "ok", rungs: { Precision: 2 }, bias_ess: { bias_ess: 800 }, median_wall_s: 0.2, median_evals: 2000, seed_diag_clean: [true, true] },
+        walnutpie: { status: { ok: 2 }, reliability: "flagged", rungs: { Precision: 2 }, bias_ess: { bias_ess: 600 }, median_wall_s: 1.0, median_evals: 4000, divs_unreported: true, seed_diag_clean: [null, false] },
+      },
+      exact_student_t_4d: {
+        numenomics: { status: { ok: 2 }, reliability: "ok", rungs: { Precision: 2 }, bias_ess: { bias_ess: 800 }, median_wall_s: 0.2, median_evals: 2000, seed_diag_clean: [true, true] },
+        walnutpie: { status: { ok: 2 }, reliability: "ok", rungs: { Precision: 2 }, bias_ess: { bias_ess: 600 }, median_wall_s: 1.0, median_evals: 4000, divs_unreported: true, seed_diag_clean: [null, null] },
+      },
+    },
+  });
+  const overviewHtml = viewer(v080, twoModelRows)();
+  assert.match(overviewHtml, /title="1 of 2 runs failed diagnostics; divergences not reported"[^>]*><span class="dagger"[^>]*>†<\/span>/);
+  assert.match(overviewHtml, /title="Divergences not reported"[^>]*>(?!<span class="dagger")/);
+  const synthHtml = viewer(v080, twoModelRows)("synthetic");
+  assert.ok(synthHtml.includes("1/2 failed"), "row view should show 1/2 failed warning for failing walnutpie cell");
 
   const html = viewer(v080, rows)("synthetic", { open: "exact_bimodal_2d" });
   assert.ok(!html.includes("2 of 2 runs clean"), "walnutpie must never be credited as 2 of 2 runs clean");

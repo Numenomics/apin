@@ -290,7 +290,7 @@ const tableHead = (v, first, ids) => `<thead><tr><th scope="col">${first}</th>${
   `<th scope="col" class="${divider(v, i)}">${columnName(v, id)}</th>`).join("")}</tr></thead>`;
 const absent = (v, i, text = "N/A", title = "") => `<td class="absent${divider(v, i)}"${title ? ` title="${title}"` : ""}>${text}</td>`;
 const dagger = (label = "") => `<span class="dagger"${label ? ` role="img" aria-label="${label}"` : ""}>†</span>`;
-const failedRuns = (m) => { const { k, n } = cleanRuns([m]); return n > 0 && k < n; };
+const failedRuns = (m) => EvalResults.diagnosticHealth([m]).warnings > 0;
 
 function scoreCells(v, r, ids) {
   const values = ids.map((id) => valueOf(r.methods[id], v.key));
@@ -300,7 +300,16 @@ function scoreCells(v, r, ids) {
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
     if (values[i] == null) return absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
     const { k, n } = cleanRuns([m]);
-    return `<td class="${divider(v, i)}" title="${n ? `${k} of ${n} runs clean` : "Diagnostics not recorded"}"
+    const { runs, warnings } = EvalResults.diagnosticHealth([m]);
+    const divsUnrep = Boolean(m.divs_unreported || m.apin?.divs_unreported);
+    const title = n
+      ? `${k} of ${n} runs clean`
+      : warnings > 0
+        ? `${warnings} of ${runs} runs failed diagnostics${divsUnrep ? "; divergences not reported" : ""}`
+        : divsUnrep
+          ? "Divergences not reported"
+          : "Diagnostics not recorded";
+    return `<td class="${divider(v, i)}" title="${title}"
       ${tint(best > 0 ? values[i] / best : 0)}>${failedRuns(m) ? dagger("Some runs failed diagnostics") : ""}${fmt(values[i], v.key)}</td>`;
   }).join("");
 }
@@ -338,6 +347,8 @@ function warning(m) {
   if (legacy(m)) return "incomplete";
   const { k, n } = cleanRuns([m]);
   if (n) return k < n ? `${k}/${n}` : "";
+  const { runs, warnings } = EvalResults.diagnosticHealth([m]);
+  if (warnings > 0) return `${warnings}/${runs} failed`;
   return m.gpu && m.max_rhat > 1.05 ? "R̂ " + m.max_rhat.toFixed(2) : "";
 }
 function number(m, k, note = "") {
