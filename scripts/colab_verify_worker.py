@@ -69,6 +69,54 @@ SUPPORTED_LANES = frozenset(FRONTIER_LANES)
 SUPPORTED_SUITES: tuple[str, ...] = tuple(sorted({lane[2] for lane in FRONTIER_LANES}))
 SUPPORTED_PROFILES: tuple[str, ...] = ("cpu-1", "cpu-N")
 
+LEASE_MINUTES_MIN = 20
+LEASE_MINUTES_MAX = 480  # Matches LIMITS.leaseMinutesMax in flywheel/src/config.ts
+LEASE_OVERHEAD_MINUTES = 15
+
+
+def sealed_target_count(suite: str) -> int:
+    """Return the number of targets evaluated during sealed verification for ``suite``."""
+    from apin_eval.panels import ALL_BOARD_SPECS, FRONTIER_SEALED_HOLDOUT_CASE_IDS, V08_BOARD_SPECS
+    from apin_eval.v08_suite import V08_SEALED_HOLDOUT_CASE_IDS
+
+    spec = ALL_BOARD_SPECS.get(suite)
+    if spec is None:
+        raise ValueError(f"Unknown Frontier suite {suite!r}")
+    count = len(spec.case_ids)
+    if spec.is_generalist:
+        holdout = V08_SEALED_HOLDOUT_CASE_IDS if suite in V08_BOARD_SPECS else FRONTIER_SEALED_HOLDOUT_CASE_IDS
+        count += len(holdout)
+    return count
+
+
+def compute_lease_ttl_minutes(
+    suite: str,
+    *,
+    n_replicates: int,
+    max_seconds: float | None = None,
+    target_count: int | None = None,
+    overhead_minutes: int = LEASE_OVERHEAD_MINUTES,
+    min_minutes: int = LEASE_MINUTES_MIN,
+    max_minutes: int = LEASE_MINUTES_MAX,
+) -> int:
+    """Compute verifier lease TTL (minutes) from target count, replicates, and timeout budget.
+
+    Adds an overhead margin for compilation, sandbox setup, reference loading, and scoring,
+    clamped to ``[min_minutes, max_minutes]`` (matching Flywheel's ``LIMITS.leaseMinutesMax``).
+    """
+    from apin_eval.frontier_eval import resolve_suite_budget
+
+    eff_max_seconds = float(resolve_suite_budget(suite, timeout_s=max_seconds)["max_seconds"])
+    n_targets = sealed_target_count(suite) if target_count is None else int(target_count)
+    n_reps = max(1, int(n_replicates))
+    if n_targets < 1:
+        raise ValueError(f"target_count must be >= 1, got {n_targets}")
+    if eff_max_seconds <= 0:
+        raise ValueError(f"max_seconds must be > 0, got {eff_max_seconds}")
+    worst_case_seconds = n_targets * n_reps * eff_max_seconds
+    raw_minutes = math.ceil(worst_case_seconds / 60.0) + max(0, int(overhead_minutes))
+    return max(int(min_minutes), min(int(max_minutes), raw_minutes))
+
 
 def lanes_for(profile: str, suite: str) -> list[tuple[str, str, str]]:
     """Return canonical sealed Frontier boards matching `(profile, suite)`."""
@@ -310,11 +358,12 @@ def process_one_lease(
     )
     claim_crown_only: bool | None = True if crown_only else None
 
-    from apin_eval.frontier_eval import resolve_suite_budget
-
-    eff_max_seconds = float(resolve_suite_budget(suite, timeout_s=max_seconds)["max_seconds"])
     claimed: dict[str, Any] | None = None
-    ttl_minutes = max(20, int((eff_max_seconds * n_replicates * 6) // 60) + 15)
+    ttl_minutes = compute_lease_ttl_minutes(
+        suite,
+        n_replicates=n_replicates,
+        max_seconds=max_seconds,
+    )
     for candidate_id in eligible_ids:
         try:
             resp = flywheel.verify_v3_claim(
