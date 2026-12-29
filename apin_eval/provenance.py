@@ -1356,11 +1356,15 @@ def build_release_provenance_receipt(
     batch_report: ReleaseBatchValidationReport,
     checksum_manifest: RawShardChecksumManifest,
     pack_summary: Mapping[str, Any] | None = None,
+    pack_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Combine pre-run ledger, release batch validation, and immutable shard checksums into one receipt.
 
     Verifies cross-artifact consistency between ``ledger_record`` and ``batch_report``
-    (matching ``release_batch_id`` and ``numenomics_git_sha``).
+    (matching ``release_batch_id`` and ``numenomics_git_sha``). When ``pack_dir`` is given,
+    reads and hash-verifies the full ledger to expose ``total_private_eval_count`` (total
+    matching split batch entries across the entire ledger, catching any later reruns even when
+    collecting an earlier batch) and ``ledger_head_sha256`` (the final ledger entry's hash).
     """
     if ledger_record.release_batch_id != batch_report.release_batch_id:
         raise ProvenanceError(
@@ -1372,13 +1376,29 @@ def build_release_provenance_receipt(
             f"ledger numenomics_git_sha {ledger_record.numenomics_git_sha!r} != "
             f"batch numenomics_git_sha {batch_report.numenomics_git_sha!r}"
         )
+    total_private_eval_count = ledger_record.prior_private_eval_count + 1
+    ledger_head_sha256 = ledger_record.entry_sha256
+    if pack_dir is not None:
+        entries = read_eval_ledger(pack_dir)
+        target_split = str(ledger_record.split or "")
+        matching = [
+            e
+            for e in entries
+            if str(e.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN) == LEDGER_KIND_BATCH_PRE_RUN
+            and (not target_split or str(e.get("split") or "") == target_split)
+        ]
+        total_private_eval_count = len(matching)
+        if entries:
+            ledger_head_sha256 = str(entries[-1]["entry_sha256"])
     receipt: dict[str, Any] = {
         "schema": RELEASE_PROVENANCE_SCHEMA,
         "release_batch_id": batch_report.release_batch_id,
         "numenomics_git_sha": batch_report.numenomics_git_sha,
         "worker_sha256": batch_report.worker_sha256,
         "prior_private_eval_count": ledger_record.prior_private_eval_count,
+        "total_private_eval_count": total_private_eval_count,
         "ledger_entry_sha256": ledger_record.entry_sha256,
+        "ledger_head_sha256": ledger_head_sha256,
         "ledger_recorded_at": ledger_record.recorded_at,
         "batch": batch_report.to_dict(),
         "raw_shard_checksums": {

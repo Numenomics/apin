@@ -2591,6 +2591,7 @@ def collect(
                 batch_report=batch_report,
                 checksum_manifest=checksum_manifest,
                 pack_summary=pack.summary_dict(),
+                pack_dir=pack.pack_dir,
             )
 
     for sr in shard_results:

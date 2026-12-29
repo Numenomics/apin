@@ -1531,11 +1531,37 @@ def test_b3_anti_p0_3_recomputes_drift_blocks_quarantine_bypass_and_wipe(tmp_pat
         batch_report=batch_rep,
         checksum_manifest=checksum_man,
         pack_summary=pack.summary_dict(),
+        pack_dir=pack_dir,
     )
     assert receipt["prior_private_eval_count"] == 0
+    assert receipt["total_private_eval_count"] == 1
+    assert receipt["ledger_head_sha256"] == ledger_rec.entry_sha256
     assert receipt["release_batch_id"] == "b2"
     assert receipt["raw_shard_checksums"]["quarantined_shards"] == ["shard_001.json"]
     assert receipt["private_pack"]["pack_id"] == "private_holdout_v09_test"
+
+    # A later rerun on the same split exposes total_private_eval_count=2 and updated ledger_head_sha256
+    # even when collecting the earlier batch's receipt.
+    later_rec = append_eval_ledger(
+        pack_dir,
+        {
+            "release_batch_id": "b3-later-rerun",
+            "numenomics_git_sha": "abcdef1234",
+            "split": PRIMARY_PRIVATE_SPLIT,
+        },
+    )
+    receipt_after_rerun = build_release_provenance_receipt(
+        ledger_record=ledger_rec,
+        batch_report=batch_rep,
+        checksum_manifest=checksum_man,
+        pack_summary=pack.summary_dict(),
+        pack_dir=pack_dir,
+    )
+    assert receipt_after_rerun["prior_private_eval_count"] == 0
+    assert receipt_after_rerun["total_private_eval_count"] == 2
+    assert receipt_after_rerun["ledger_entry_sha256"] == ledger_rec.entry_sha256
+    assert receipt_after_rerun["ledger_head_sha256"] == later_rec.entry_sha256
+    assert receipt_after_rerun["ledger_head_sha256"] != receipt_after_rerun["ledger_entry_sha256"]
 
 
 # ---------------------------------------------------------------------------
