@@ -61,6 +61,7 @@ def add_spine_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentParse
     )
     pl.add_argument("--pack-dir", type=Path, default=None, help="optional external private holdout pack directory (or set APIN_PRIVATE_HOLDOUT_DIR)")
     pl.add_argument("--release-batch-id", default=None, help="optional single-session release batch ID for provenance enforcement")
+    pl.add_argument("--numenomics-git-sha", default=None, help="optional pinned numenomics git SHA for pre-run private holdout ledger")
     pl.add_argument("--cases", default=None, help="comma list of Frontier cases inside --split (default: every case of --split)")
     pl.add_argument("--seeds", type=int, default=8)
     pl.add_argument("--base-seed", type=int, default=0)
@@ -222,11 +223,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
         budget["block_split_ref"] = True
     if args.warmup is not None:
         budget["warmup"] = args.warmup
+    cases = [c for c in (args.cases or "").split(",") if c]
     split = args.split
-    if split is None and getattr(args, "pack_dir", None) is None:
+    if split is None and getattr(args, "pack_dir", None) is None and not cases:
         split = "dev"
     plan = co.make_plan(
-        [c for c in (args.cases or "").split(",") if c],
+        cases,
         [m for m in args.methods.split(",") if m],
         n_seeds=args.seeds,
         n_draws=args.draws,
@@ -239,6 +241,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         split=split,
         pack_dir=getattr(args, "pack_dir", None),
         release_batch_id=getattr(args, "release_batch_id", None),
+        numenomics_git_sha=getattr(args, "numenomics_git_sha", None),
     )
     Path(args.out).write_text(json.dumps(plan, indent=1) + "\n", encoding="utf-8")
     print(json.dumps({"plan_id": plan["plan_id"], "split": plan["split"], "cells": len(plan["cells"]), "shards": plan["n_shards"], "hardware_profile": co.hardware_profile(args.threads)}))
@@ -260,23 +263,31 @@ def cmd_shard(args: argparse.Namespace) -> int:
 def cmd_collect(args: argparse.Namespace) -> int:
     from apin_eval import eval_orchestrator as co
 
-    if getattr(args, "seal_shard_dir", None) is not None:
-        from apin_eval.provenance import compute_raw_shard_checksums
-
-        compute_raw_shard_checksums(args.seal_shard_dir)
-
     plan = _load(args.plan)
     if getattr(args, "pack_dir", None) is not None:
         plan = {
             **plan,
             "private_pack": {**(plan.get("private_pack") or {}), "pack_dir": str(Path(args.pack_dir).expanduser().resolve())},
         }
+    is_private_plan = bool(plan.get("private_pack")) or any(
+        str(c).startswith("priv_") for c in plan.get("case_ids") or ()
+    )
+    seal_dir = getattr(args, "seal_shard_dir", None)
+    if seal_dir is not None and not is_private_plan:
+        from apin_eval.provenance import compute_raw_shard_checksums
+
+        # Verify that --seal-shard-dir matches the exact collected shard file set.
+        compute_raw_shard_checksums(seal_dir, expected_files=args.results)
+
     run = co.collect(
         plan,
         [_load(p) for p in args.results],
         include_quarantined=args.include_quarantined,
         require_complete=args.require_complete,
-        enforce_release_batch=bool(getattr(args, "enforce_release_batch", False)),
+        enforce_release_batch=True if is_private_plan else bool(getattr(args, "enforce_release_batch", False)),
+        shard_dir=seal_dir,
+        seal_shards=bool(seal_dir is not None),
+        expected_shard_files=args.results if seal_dir is not None else None,
     )
     data = co.dump_run(run)
     Path(args.out).write_bytes(data)

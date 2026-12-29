@@ -199,10 +199,27 @@ class PrivatePackTarget:
     data_path: Path
     reference_npz_path: Path
     reference_npz_sha256: str
+    stan_sha256: str = ""
+    data_sha256: str = ""
+    num_sha256: str | None = None
     salted: bool = False
     param_names: tuple[str, ...] | None = None
     grade_note: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.split == PRIMARY_PRIVATE_SPLIT and self.salted:
+            raise PrivatePackError(
+                f"{self.target_id}: primary split {PRIMARY_PRIVATE_SPLIT!r} must have salted=False"
+            )
+        if self.split == SALTED_PRIVATE_SPLIT and not self.salted:
+            raise PrivatePackError(
+                f"{self.target_id}: salted split {SALTED_PRIVATE_SPLIT!r} must have salted=True"
+            )
+        if not self.salted and self.num_path is None:
+            raise PrivatePackError(
+                f"{self.target_id}: unsalted primary target requires a paired .num file"
+            )
 
     def load_reference_target(self) -> PrivateHoldoutPosteriorTarget:
         """Load and validate the SHA-256-verified reference ``.npz`` pool."""
@@ -558,10 +575,10 @@ def load_logz_manifest(
                 f"{tid}: invalid normalization_provenance {raw_prov!r}; expected one of {valid}"
             ) from None
 
-        if item.get("propto", False) is not False:
-            raise PrivatePackError(f"{tid}: logz entry must have propto=false")
-        if item.get("jacobian", True) is not True:
-            raise PrivatePackError(f"{tid}: logz entry must have jacobian=true")
+        if "propto" not in item or item["propto"] is not False:
+            raise PrivatePackError(f"{tid}: logz entry must explicitly set propto=false")
+        if "jacobian" not in item or item["jacobian"] is not True:
+            raise PrivatePackError(f"{tid}: logz entry must explicitly set jacobian=true")
 
         raw_c_trunc = item.get("c_trunc_nats")
         if raw_c_trunc is None or isinstance(raw_c_trunc, bool) or not isinstance(raw_c_trunc, (int, float)):
@@ -696,6 +713,15 @@ def _parse_pack_target(
     if split != expected_split:
         raise PrivatePackError(f"{tid}: target split {split!r} does not match expected split {expected_split!r}")
 
+    if "salted" in item:
+        raw_salted_flag = item["salted"]
+        if not isinstance(raw_salted_flag, bool):
+            raise PrivatePackError(f"{tid}: salted flag must be a boolean, got {raw_salted_flag!r}")
+        if raw_salted_flag is not salted:
+            raise PrivatePackError(
+                f"{tid}: salted={raw_salted_flag} conflicts with lane {expected_split!r} (expected salted={salted})"
+            )
+
     grade = item.get("reference_grade", "B")
     if grade not in ("A", "B"):
         raise PrivatePackError(f"{tid}: private target reference_grade must be 'A' or 'B', got {grade!r}")
@@ -705,7 +731,17 @@ def _parse_pack_target(
         raise PrivatePackError(f"{tid}: dim must be a positive int, got {dim!r}")
 
     stan_path = _resolve_inside_pack(pack_root, item.get("stan"), field_name=f"{tid}.stan", expected_suffix=".stan")
+    verified_stan_sha = _verify_file_sha256(
+        stan_path,
+        item.get("stan_sha256"),  # type: ignore[arg-type]
+        label=f"{tid}.stan",
+    )
     data_path = _resolve_inside_pack(pack_root, item.get("data"), field_name=f"{tid}.data", expected_suffix=".json")
+    verified_data_sha = _verify_file_sha256(
+        data_path,
+        item.get("data_sha256"),  # type: ignore[arg-type]
+        label=f"{tid}.data",
+    )
     try:
         parsed_data = json.loads(data_path.read_text(encoding="utf-8"))
         if not isinstance(parsed_data, Mapping):
@@ -714,18 +750,30 @@ def _parse_pack_target(
         raise PrivatePackError(f"{tid}: invalid data JSON ({data_path.name}): {exc}") from exc
 
     raw_num = item.get("num")
+    verified_num_sha: str | None = None
     if not salted:
         if raw_num is None:
             raise PrivatePackError(
                 f"{tid}: unsalted primary target in {expected_split!r} requires a paired .num file"
             )
         num_path: Path | None = _resolve_inside_pack(pack_root, raw_num, field_name=f"{tid}.num", expected_suffix=".num")
+        verified_num_sha = _verify_file_sha256(
+            num_path,
+            item.get("num_sha256"),  # type: ignore[arg-type]
+            label=f"{tid}.num",
+        )
     else:
         num_path = (
             _resolve_inside_pack(pack_root, raw_num, field_name=f"{tid}.num", expected_suffix=".num")
             if raw_num is not None
             else None
         )
+        if num_path is not None:
+            verified_num_sha = _verify_file_sha256(
+                num_path,
+                item.get("num_sha256"),  # type: ignore[arg-type]
+                label=f"{tid}.num",
+            )
 
     ref_npz = _resolve_inside_pack(
         pack_root,
@@ -739,14 +787,6 @@ def _parse_pack_target(
         expected_npz_sha,  # type: ignore[arg-type]
         label=f"{tid}.reference_npz",
     )
-
-    for opt_file, opt_key, label_suffix in (
-        (stan_path, "stan_sha256", "stan"),
-        (data_path, "data_sha256", "data"),
-        (num_path, "num_sha256", "num"),
-    ):
-        if item.get(opt_key) is not None and opt_file is not None:
-            _verify_file_sha256(opt_file, item[opt_key], label=f"{tid}.{label_suffix}")
 
     raw_names = item.get("param_names")
     param_names: tuple[str, ...] | None = None
@@ -766,6 +806,9 @@ def _parse_pack_target(
         data_path=data_path,
         reference_npz_path=ref_npz,
         reference_npz_sha256=verified_npz_sha,
+        stan_sha256=verified_stan_sha,
+        data_sha256=verified_data_sha,
+        num_sha256=verified_num_sha,
         salted=salted,
         param_names=param_names,
         grade_note=str(item.get("grade_note", "")),

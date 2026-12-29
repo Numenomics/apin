@@ -42,9 +42,11 @@ RAW_SHARD_CHECKSUMS_SCHEMA = "apin.raw_shard_checksums.v1"
 RELEASE_PROVENANCE_SCHEMA = "apin.release_provenance.v1"
 
 DEFAULT_MAX_BATCH_WINDOW_HOURS = 48.0
+QUARANTINE_DRIFT_THRESHOLD = 0.05
 MAX_ALLOWED_DRIFT = 0.15
 _GENESIS_SHA256 = "0" * 64
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHARD_SCHEMA = "apin.shard_result.v1"
 
 
@@ -172,6 +174,155 @@ def _parse_and_verify_ledger_lines(ledger_path: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def _normalize_sha256(value: Any, *, field_name: str = "worker_sha256") -> str:
+    if not isinstance(value, str) or not _SHA256_HEX_RE.match(value.strip()):
+        raise ProvenanceError(f"{field_name} must be a 64-char hex SHA-256 digest, got {value!r}")
+    return value.strip().lower()
+
+
+def _recompute_and_validate_calibration(
+    doc: Mapping[str, Any],
+    *,
+    label: str,
+    quarantine_threshold: float = QUARANTINE_DRIFT_THRESHOLD,
+) -> tuple[float, bool]:
+    """Recompute calibration drift from raw ``before_s`` / ``after_s`` timings; never trust stored flags."""
+    cal = doc.get("calibration")
+    if not isinstance(cal, Mapping):
+        raise ProvenanceError(f"{label} missing calibration block")
+    raw_before = cal.get("before_s")
+    raw_after = cal.get("after_s")
+    if (
+        raw_before is None
+        or raw_after is None
+        or isinstance(raw_before, bool)
+        or isinstance(raw_after, bool)
+        or not isinstance(raw_before, (int, float))
+        or not isinstance(raw_after, (int, float))
+    ):
+        raise ProvenanceError(
+            f"{label} calibration missing numeric before_s/after_s: before_s={raw_before!r}, after_s={raw_after!r}"
+        )
+    before_s = float(raw_before)
+    after_s = float(raw_after)
+    if not (before_s > 0.0 and math.isfinite(before_s) and after_s >= 0.0 and math.isfinite(after_s)):
+        raise ProvenanceError(
+            f"{label} calibration has invalid before_s={before_s!r} / after_s={after_s!r}"
+        )
+    recomputed = abs(after_s / before_s - 1.0)
+    if not math.isfinite(recomputed):
+        raise ProvenanceError(f"{label} recomputed calibration drift is non-finite")
+
+    raw_stored_drift = cal.get("drift")
+    if raw_stored_drift is not None:
+        if isinstance(raw_stored_drift, bool) or not isinstance(raw_stored_drift, (int, float)):
+            raise ProvenanceError(f"{label} non-numeric stored calibration.drift: {raw_stored_drift!r}")
+        stored_drift = float(raw_stored_drift)
+        if not math.isfinite(stored_drift) or abs(stored_drift - recomputed) > max(1e-6, 1e-5 * recomputed):
+            raise ProvenanceError(
+                f"{label} calibration.drift mismatch: stored={stored_drift!r} != "
+                f"recomputed={recomputed:.8f} from before_s={before_s}, after_s={after_s}"
+            )
+
+    raw_limit = cal.get("limit", quarantine_threshold)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, (int, float)) or not math.isfinite(float(raw_limit)):
+        raise ProvenanceError(f"{label} invalid calibration.limit: {raw_limit!r}")
+    eff_threshold = min(float(raw_limit), float(quarantine_threshold))
+    if eff_threshold <= 0.0:
+        raise ProvenanceError(f"{label} invalid calibration.limit: {raw_limit!r}")
+
+    is_quarantined = bool(doc.get("quarantined", False))
+    if recomputed > eff_threshold and not is_quarantined:
+        raise ProvenanceError(
+            f"{label} unflagged quarantine bypass: recomputed drift={recomputed:.4f} > "
+            f"{eff_threshold:.4f} but quarantined={is_quarantined!r}"
+        )
+    return recomputed, is_quarantined
+
+
+def _record_from_entry_dict(entry: Mapping[str, Any], ledger_path: Path) -> EvalLedgerRecord:
+    return EvalLedgerRecord(
+        schema=str(entry["schema"]),
+        entry_index=int(entry["entry_index"]),
+        prior_private_eval_count=int(entry["prior_private_eval_count"]),
+        release_batch_id=str(entry["release_batch_id"]),
+        numenomics_git_sha=str(entry["numenomics_git_sha"]),
+        split=str(entry["split"]),
+        phase=str(entry["phase"]),
+        recorded_at=str(entry["recorded_at"]),
+        prev_entry_sha256=str(entry["prev_entry_sha256"]),
+        entry_sha256=str(entry["entry_sha256"]),
+        ledger_path=ledger_path,
+        metadata=dict(entry.get("metadata") or {}),
+    )
+
+
+def find_eval_ledger_entry(
+    pack_dir: Path | str,
+    *,
+    release_batch_id: str,
+    numenomics_git_sha: str | None = None,
+    split: str | None = None,
+) -> EvalLedgerRecord:
+    """Locate and verify a pre-run ledger record matching ``release_batch_id`` (fail closed if absent/mismatched)."""
+    pack_root = Path(pack_dir).expanduser().resolve()
+    ledger_path = pack_root / EVAL_LEDGER_RELPATH
+    entries = _parse_and_verify_ledger_lines(ledger_path)
+    matches = [e for e in entries if e.get("release_batch_id") == release_batch_id]
+    if not matches:
+        raise ProvenanceError(
+            f"missing pre-run eval ledger record for release_batch_id={release_batch_id!r} in {ledger_path}"
+        )
+    entry = matches[0]
+    if numenomics_git_sha is not None:
+        norm_sha = _normalize_git_sha(numenomics_git_sha)
+        if entry.get("numenomics_git_sha") != norm_sha:
+            raise ProvenanceError(
+                f"eval ledger numenomics_git_sha mismatch for {release_batch_id!r}: "
+                f"ledger={entry.get('numenomics_git_sha')!r} != {norm_sha!r}"
+            )
+    if split is not None and entry.get("split") != split:
+        raise ProvenanceError(
+            f"eval ledger split mismatch for {release_batch_id!r}: "
+            f"ledger={entry.get('split')!r} != {split!r}"
+        )
+    return _record_from_entry_dict(entry, ledger_path)
+
+
+def ensure_eval_ledger_entry(
+    pack_dir: Path | str,
+    batch_meta: Mapping[str, Any],
+) -> EvalLedgerRecord:
+    """Atomically append a pre-run ledger entry on first shard launch, or verify exact match for sibling shards.
+
+    Unlike :func:`append_eval_ledger` (which rejects duplicate ``release_batch_id``), this helper
+    supports multi-shard workers executing the same ``release_batch_id`` while still failing closed
+    on any ``numenomics_git_sha`` or ``split`` conflict.
+    """
+    pack_root = Path(pack_dir).expanduser().resolve()
+    if not pack_root.exists() or not pack_root.is_dir():
+        raise ProvenanceError(f"pack_dir does not exist or is not a directory: {pack_root}")
+    release_batch_id = batch_meta.get("release_batch_id")
+    if not isinstance(release_batch_id, str) or not release_batch_id.strip():
+        raise ProvenanceError("batch_meta.release_batch_id must be a non-empty string")
+    release_batch_id = release_batch_id.strip()
+    git_sha = _normalize_git_sha(batch_meta.get("numenomics_git_sha"), field_name="batch_meta.numenomics_git_sha")
+    split = batch_meta.get("split")
+    if not isinstance(split, str) or not split.strip():
+        raise ProvenanceError("batch_meta.split must be a non-empty string")
+    split = split.strip()
+
+    try:
+        return append_eval_ledger(pack_root, batch_meta)
+    except ProvenanceError as exc:
+        if "duplicate release_batch_id" not in str(exc):
+            raise
+    return find_eval_ledger_entry(
+        pack_root,
+        release_batch_id=release_batch_id,
+        numenomics_git_sha=git_sha,
+        split=split,
+    )
 def read_eval_ledger(pack_dir: Path | str) -> list[dict[str, Any]]:
     """Read and hash-chain verify ``<pack_dir>/ledger/eval_ledger.jsonl``."""
     ledger_path = Path(pack_dir).expanduser().resolve() / EVAL_LEDGER_RELPATH
@@ -402,18 +553,22 @@ def validate_release_batch(
     shards: Sequence[Mapping[str, Any] | Path | str],
     *,
     max_window_hours: float = DEFAULT_MAX_BATCH_WINDOW_HOURS,
+    max_drift_limit: float = MAX_ALLOWED_DRIFT,
     expected_methods: Sequence[str] | None = None,
+    expected_shards: Sequence[int] | None = None,
     require_multi_peer: bool = True,
+    require_worker_sha256: bool = True,
 ) -> ReleaseBatchValidationReport:
     """Enforce Anti-P0-2 single-session, single-SHA, bounded-window, non-stitched release batch.
 
     Fails closed (:class:`ProvenanceError`) on:
-    - Empty shard list.
+    - Empty shard list or missing/extra shards relative to ``expected_shards``.
     - Missing or mismatched ``release_batch_id`` across shards.
-    - Missing or mixed ``numenomics_git_sha`` across shards or within shard rows.
-    - Mixed ``worker_sha256`` or mixed ``plan_id`` across shards.
-    - Duplicate shard indices.
+    - Missing or mixed ``numenomics_git_sha`` / ``engine_sha`` across shards or rows.
+    - Missing (when ``require_worker_sha256=True``) or mixed ``worker_sha256`` across shards or rows.
+    - Mixed ``plan_id`` or duplicate shard indices.
     - Missing timestamps or total batch window exceeding ``max_window_hours`` (default 48h).
+    - Recomputed calibration drift exceeding ``max_drift_limit`` (default 0.15) or unflagged quarantine.
     - Stitched single-peer shards (a shard containing only one peer when the batch compares
       multiple peers, or a ``(case_id, seed)`` block split across multiple shards / missing peers).
     """
@@ -421,6 +576,8 @@ def validate_release_batch(
         raise ProvenanceError("release batch has zero shards")
     if not math.isfinite(max_window_hours) or max_window_hours <= 0.0:
         raise ProvenanceError(f"max_window_hours must be positive finite, got {max_window_hours!r}")
+    if not math.isfinite(max_drift_limit) or max_drift_limit <= 0.0:
+        raise ProvenanceError(f"max_drift_limit must be positive finite, got {max_drift_limit!r}")
 
     docs = [_load_shard_doc(s, i) for i, s in enumerate(shards)]
 
@@ -446,10 +603,12 @@ def validate_release_batch(
         git_shas.add(norm_sha)
 
         raw_wsha = _extract_shard_field(doc, "worker_sha256")
+        shard_wsha: str | None = None
         if raw_wsha is not None:
-            if not isinstance(raw_wsha, str) or not raw_wsha.strip():
-                raise ProvenanceError(f"shard[{idx}] invalid worker_sha256 {raw_wsha!r}")
-            worker_shas.add(raw_wsha.strip().lower())
+            shard_wsha = _normalize_sha256(raw_wsha, field_name=f"shard[{idx}].worker_sha256")
+            worker_shas.add(shard_wsha)
+        elif require_worker_sha256:
+            raise ProvenanceError(f"shard[{idx}] missing required worker_sha256")
 
         raw_pid = doc.get("plan_id")
         if raw_pid is not None:
@@ -457,10 +616,21 @@ def validate_release_batch(
 
         raw_sidx = doc.get("shard")
         if raw_sidx is not None:
+            if isinstance(raw_sidx, bool) or not isinstance(raw_sidx, int):
+                raise ProvenanceError(f"shard[{idx}] invalid shard index {raw_sidx!r}")
             sidx = int(raw_sidx)
             if sidx in seen_shard_indices:
                 raise ProvenanceError(f"duplicate shard index {sidx} in release batch")
             seen_shard_indices.add(sidx)
+        elif expected_shards is not None:
+            raise ProvenanceError(f"shard[{idx}] missing shard index")
+
+        # Always recompute calibration drift from raw timings and enforce drift + quarantine gates.
+        recomputed_drift, _ = _recompute_and_validate_calibration(doc, label=f"shard[{idx}]")
+        if recomputed_drift > max_drift_limit:
+            raise ProvenanceError(
+                f"shard[{idx}] recomputed drift={recomputed_drift:.4f} exceeds limit {max_drift_limit:.4f}"
+            )
 
         t_start, t_end = _extract_shard_timestamps(doc, idx)
         all_timestamps.extend((t_start, t_end))
@@ -480,14 +650,38 @@ def validate_release_batch(
         for r_idx, row in enumerate(rows):
             if not isinstance(row, Mapping):
                 raise ProvenanceError(f"shard[{idx}].rows[{r_idx}] must be a mapping")
-            r_sha = row.get("numenomics_git_sha")
-            if r_sha is not None:
-                row_norm_sha = _normalize_git_sha(r_sha, field_name=f"shard[{idx}].rows[{r_idx}].numenomics_git_sha")
-                if row_norm_sha != norm_sha:
-                    raise ProvenanceError(
-                        f"mixed numenomics_git_sha inside shard[{idx}]: "
-                        f"shard={norm_sha}, row[{r_idx}]={row_norm_sha}"
+            diags = row.get("diagnostics") if isinstance(row.get("diagnostics"), Mapping) else {}
+            for sha_key, raw_row_sha in (
+                ("numenomics_git_sha", row.get("numenomics_git_sha")),
+                ("engine_sha", row.get("engine_sha")),
+                ("diagnostics.numenomics_git_sha", diags.get("numenomics_git_sha")),
+                ("diagnostics.engine_sha", diags.get("engine_sha")),
+            ):
+                if raw_row_sha is not None:
+                    row_norm_sha = _normalize_git_sha(
+                        raw_row_sha,
+                        field_name=f"shard[{idx}].rows[{r_idx}].{sha_key}",
                     )
+                    if row_norm_sha != norm_sha:
+                        raise ProvenanceError(
+                            f"mixed numenomics_git_sha/engine_sha inside shard[{idx}]: "
+                            f"shard={norm_sha}, row[{r_idx}].{sha_key}={row_norm_sha}"
+                        )
+            for w_key, raw_row_wsha in (
+                ("worker_sha256", row.get("worker_sha256")),
+                ("diagnostics.worker_sha256", diags.get("worker_sha256")),
+            ):
+                if raw_row_wsha is not None:
+                    row_norm_wsha = _normalize_sha256(
+                        raw_row_wsha,
+                        field_name=f"shard[{idx}].rows[{r_idx}].{w_key}",
+                    )
+                    if shard_wsha is not None and row_norm_wsha != shard_wsha:
+                        raise ProvenanceError(
+                            f"mixed worker_sha256 inside shard[{idx}]: "
+                            f"shard={shard_wsha}, row[{r_idx}].{w_key}={row_norm_wsha}"
+                        )
+                    worker_shas.add(row_norm_wsha)
             m = row.get("method")
             if not isinstance(m, str) or not m.strip():
                 raise ProvenanceError(f"shard[{idx}].rows[{r_idx}] missing method")
@@ -517,10 +711,20 @@ def validate_release_batch(
         raise ProvenanceError(f"mixed release_batch_id across shards: {sorted(batch_ids)}")
     if len(git_shas) != 1:
         raise ProvenanceError(f"mixed numenomics_git_sha across shards: {sorted(git_shas)}")
+    if require_worker_sha256 and len(worker_shas) != 1:
+        raise ProvenanceError(f"expected exactly one worker_sha256 across batch, got {sorted(worker_shas)}")
     if len(worker_shas) > 1:
         raise ProvenanceError(f"mixed worker_sha256 across shards: {sorted(worker_shas)}")
     if len(plan_ids) > 1:
         raise ProvenanceError(f"mixed plan_id across shards: {sorted(plan_ids)}")
+    if expected_shards is not None:
+        exp_shard_set = {int(s) for s in expected_shards}
+        if seen_shard_indices != exp_shard_set:
+            missing_s = sorted(exp_shard_set - seen_shard_indices)
+            extra_s = sorted(seen_shard_indices - exp_shard_set)
+            raise ProvenanceError(
+                f"incomplete or mismatched shard set: missing={missing_s}, extra={extra_s}"
+            )
 
     win_start = min(all_timestamps)
     win_end = max(all_timestamps)
@@ -671,17 +875,8 @@ def _scan_raw_shards(
         if not isinstance(doc, Mapping):
             raise ProvenanceError(f"shard file {path.name} must be a JSON object")
 
-        cal = doc.get("calibration")
-        if not isinstance(cal, Mapping) or cal.get("drift") is None:
-            raise ProvenanceError(f"shard file {path.name} missing calibration.drift")
-        raw_drift = cal["drift"]
-        if isinstance(raw_drift, bool) or not isinstance(raw_drift, (int, float)):
-            raise ProvenanceError(f"shard file {path.name} non-numeric calibration.drift: {raw_drift!r}")
-        drift = float(raw_drift)
-        if not math.isfinite(drift) or drift < 0.0:
-            raise ProvenanceError(f"shard file {path.name} invalid calibration.drift: {drift!r}")
-
-        is_quarantined = bool(doc.get("quarantined", False))
+        # Always recompute drift directly from raw before_s/after_s timings and enforce quarantine parity.
+        drift, is_quarantined = _recompute_and_validate_calibration(doc, label=f"shard file {path.name}")
         raw_shard_idx = doc.get("shard")
         shard_idx = int(raw_shard_idx) if isinstance(raw_shard_idx, int) and not isinstance(raw_shard_idx, bool) else None
 
@@ -784,15 +979,18 @@ def compute_raw_shard_checksums(
     *,
     max_drift_limit: float = MAX_ALLOWED_DRIFT,
     verify_only: bool = False,
+    expected_files: Sequence[Path | str] | None = None,
 ) -> RawShardChecksumManifest:
     """Write write-once ``raw_shard_checksums.json``, block silent quarantine wiping, and abort if ``max_drift > 0.15``.
 
-    - On first run (when ``raw_shard_checksums.json`` does not yet exist): scans all raw shards
-      in ``shard_dir``, aborts if ``max_drift > max_drift_limit`` (default ``0.15``), and writes
+    - Always recomputes drift directly from raw ``before_s`` / ``after_s`` timings (never trusts
+      stored ``drift`` or ``quarantined: false``).
+    - When ``expected_files`` is provided, verifies every collected shard file matches the sealed
+      file set in ``shard_dir`` by exact resolved path and SHA-256 digest.
+    - On first run: aborts if ``max_drift > max_drift_limit`` (default ``0.15``), then writes
       ``raw_shard_checksums.json`` atomically with ``O_CREAT | O_EXCL`` (write-once).
-    - On subsequent runs (when ``raw_shard_checksums.json`` already exists): refuses to overwrite;
-      instead verifies every sealed shard's presence, SHA-256 digest, and quarantine status,
-      failing closed if any quarantined shard was silently wiped or modified.
+    - On subsequent runs: refuses to overwrite; verifies every sealed shard's presence, SHA-256
+      digest, recomputed drift, and quarantine status.
     """
     shard_root = Path(shard_dir).expanduser().resolve()
     if not shard_root.exists() or not shard_root.is_dir():
@@ -809,51 +1007,87 @@ def compute_raw_shard_checksums(
     )
 
     if has_existing:
-        return _verify_against_existing_checksums(
+        manifest = _verify_against_existing_checksums(
             checksums_path,
             observed,
             max_drift,
             max_drift_limit=max_drift_limit,
         )
+    else:
+        if verify_only:
+            raise ProvenanceError(f"missing write-once {RAW_SHARD_CHECKSUMS_FILENAME} in {shard_root}")
 
-    if verify_only:
-        raise ProvenanceError(f"missing write-once {RAW_SHARD_CHECKSUMS_FILENAME} in {shard_root}")
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        manifest = RawShardChecksumManifest(
+            schema=RAW_SHARD_CHECKSUMS_SCHEMA,
+            checksums_path=checksums_path,
+            recorded_at=recorded_at,
+            max_drift=max_drift,
+            max_drift_limit=float(max_drift_limit),
+            quarantined_shards=quarantined,
+            files=observed,
+            verified_existing=False,
+        )
+        payload_bytes = (json.dumps(manifest.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
 
-    recorded_at = datetime.now(timezone.utc).isoformat()
-    manifest = RawShardChecksumManifest(
-        schema=RAW_SHARD_CHECKSUMS_SCHEMA,
-        checksums_path=checksums_path,
-        recorded_at=recorded_at,
-        max_drift=max_drift,
-        max_drift_limit=float(max_drift_limit),
-        quarantined_shards=quarantined,
-        files=observed,
-        verified_existing=False,
-    )
-    payload_bytes = (json.dumps(manifest.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+        try:
+            fd = os.open(str(checksums_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                manifest = _verify_against_existing_checksums(
+                    checksums_path,
+                    observed,
+                    max_drift,
+                    max_drift_limit=max_drift_limit,
+                )
+            else:
+                raise ProvenanceError(f"failed to create write-once {checksums_path}: {exc}") from exc
+        else:
+            try:
+                written = 0
+                while written < len(payload_bytes):
+                    n = os.write(fd, payload_bytes[written:])
+                    if n <= 0:
+                        raise ProvenanceError(f"short write while writing {checksums_path}")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
-    try:
-        fd = os.open(str(checksums_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
-    except OSError as exc:
-        if exc.errno == errno.EEXIST:
-            return _verify_against_existing_checksums(
-                checksums_path,
-                observed,
-                max_drift,
-                max_drift_limit=max_drift_limit,
+    if expected_files is not None:
+        exp_map: dict[str, Path] = {}
+        for raw_p in expected_files:
+            rp = Path(raw_p).expanduser().resolve()
+            if not rp.is_file():
+                raise ProvenanceError(f"collected shard file missing: {rp}")
+            try:
+                rel = rp.relative_to(shard_root)
+            except ValueError:
+                raise ProvenanceError(
+                    f"collected shard {rp} does not reside inside sealed shard_dir {shard_root}"
+                ) from None
+            if len(rel.parts) != 1:
+                raise ProvenanceError(
+                    f"collected shard {rp} must reside directly inside sealed shard_dir {shard_root}"
+                )
+            if rel.name in exp_map:
+                raise ProvenanceError(f"duplicate collected shard file: {rel.name}")
+            exp_map[rel.name] = rp
+        sealed_names = set(manifest.files)
+        collected_names = set(exp_map)
+        if collected_names != sealed_names:
+            raise ProvenanceError(
+                f"collected shard set mismatch vs sealed {shard_root}: "
+                f"missing_from_collect={sorted(sealed_names - collected_names)}, "
+                f"unsealed_collected={sorted(collected_names - sealed_names)}"
             )
-        raise ProvenanceError(f"failed to create write-once {checksums_path}: {exc}") from exc
-
-    try:
-        written = 0
-        while written < len(payload_bytes):
-            n = os.write(fd, payload_bytes[written:])
-            if n <= 0:
-                raise ProvenanceError(f"short write while writing {checksums_path}")
-            written += n
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        for name, rp in sorted(exp_map.items()):
+            actual_sha = _sha256_file(rp)
+            if actual_sha != manifest.files[name].sha256:
+                raise ProvenanceError(
+                    f"collected shard {name!r} SHA-256 mismatch against seal: "
+                    f"expected {manifest.files[name].sha256}, got {actual_sha}"
+                )
 
     return manifest
 
@@ -862,9 +1096,15 @@ def verify_raw_shard_checksums(
     shard_dir: Path | str,
     *,
     max_drift_limit: float = MAX_ALLOWED_DRIFT,
+    expected_files: Sequence[Path | str] | None = None,
 ) -> RawShardChecksumManifest:
     """Verify an existing write-once ``raw_shard_checksums.json`` without creating one."""
-    return compute_raw_shard_checksums(shard_dir, max_drift_limit=max_drift_limit, verify_only=True)
+    return compute_raw_shard_checksums(
+        shard_dir,
+        max_drift_limit=max_drift_limit,
+        verify_only=True,
+        expected_files=expected_files,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +1162,7 @@ __all__ = [
     "EVAL_LEDGER_RELPATH",
     "EVAL_LEDGER_SCHEMA",
     "MAX_ALLOWED_DRIFT",
+    "QUARANTINE_DRIFT_THRESHOLD",
     "RAW_SHARD_CHECKSUMS_FILENAME",
     "RAW_SHARD_CHECKSUMS_SCHEMA",
     "RELEASE_PROVENANCE_SCHEMA",
@@ -933,6 +1174,8 @@ __all__ = [
     "append_eval_ledger",
     "build_release_provenance_receipt",
     "compute_raw_shard_checksums",
+    "ensure_eval_ledger_entry",
+    "find_eval_ledger_entry",
     "read_eval_ledger",
     "validate_release_batch",
     "verify_raw_shard_checksums",

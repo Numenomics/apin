@@ -49,10 +49,6 @@ PRIVATE_LEAK_FORBIDDEN_FILENAMES = frozenset({
     "raw_shard_checksums.json",
 })
 PRIVATE_LEAK_ARTIFACT_SUFFIXES = frozenset({".stan", ".num", ".npz"})
-PRIVATE_LEAK_TEXT_SUFFIXES = frozenset({
-    ".py", ".json", ".jsonl", ".yaml", ".yml", ".md", ".ts", ".js",
-    ".stan", ".num", ".rs", ".toml", ".txt", ".sql", ".sh",
-})
 # Only schema/guard tests, the guard module itself, and docs may contain synthetic `priv_test_*` fixtures.
 PRIVATE_LEAK_SYNTHETIC_ALLOWLIST_FILES = frozenset({
     "tests/test_private_pack_and_provenance.py",
@@ -60,10 +56,13 @@ PRIVATE_LEAK_SYNTHETIC_ALLOWLIST_FILES = frozenset({
     "scripts/check_repo_integrity.py",
 })
 PRIVATE_LEAK_SYNTHETIC_ALLOWLIST_PREFIXES = ("docs/",)
-_PRIV_ANY_ID_RE = re.compile(r"\bpriv_[a-z0-9][a-z0-9_]*\b")
-_PRIV_REAL_ID_RE = re.compile(r"\bpriv_(?!test_)[a-z0-9][a-z0-9_]*\b")
-_PRIV_REF_NPZ_HASH_RE = re.compile(r'"reference_npz_sha256"\s*:\s*"([0-9a-fA-F]{64})"')
-_PRIV_NPZ_REF_RE = re.compile(r"\bpriv_[a-z0-9_]+\.npz\b")
+_PRIVATE_ANY_ID_RE = re.compile(r"(?<![a-z0-9])(?:pdb_)?priv_[a-z0-9][a-z0-9_]*\b", re.IGNORECASE)
+_PRIVATE_REAL_ID_RE = re.compile(r"(?<![a-z0-9])(?:pdb_)?priv_(?!test_)[a-z0-9][a-z0-9_]*\b", re.IGNORECASE)
+_PRIVATE_REF_NPZ_HASH_RE = re.compile(
+    r"""(?:['"]?reference_npz_sha256['"]?\s*[:=]\s*['"]?([0-9a-f]{64})['"]?)""",
+    re.IGNORECASE,
+)
+_PRIVATE_NPZ_REF_RE = re.compile(r"(?<![a-z0-9])(?:pdb_)?priv_[a-z0-9_]+\.npz\b", re.IGNORECASE)
 
 
 def check_forbidden_tracked() -> list[str]:
@@ -451,8 +450,10 @@ def _tracked_repo_files() -> list[str]:
             capture_output=True,
             text=True,
         )
-        return [rel for rel in res.stdout.splitlines() if rel and not rel.startswith("upstream/")]
-    skip_dirs = {".git", ".venv", "__pycache__", "upstream", "node_modules", "target"}
+        # Keep tracked files under upstream/ (e.g. upstream/*.md); git submodule gitlinks are
+        # directories and are naturally skipped by `path.is_file()`.
+        return [rel for rel in res.stdout.splitlines() if rel]
+    skip_dirs = {".git", ".venv", "__pycache__", "node_modules", "target"}
     rels: list[str] = []
     for path in sorted(ROOT.rglob("*")):
         if not path.is_file():
@@ -464,10 +465,20 @@ def _tracked_repo_files() -> list[str]:
     return rels
 
 
-def _is_synthetic_priv_test_allowlisted(rel: str) -> bool:
+def _is_synthetic_test_allowlisted(rel: str) -> bool:
     return rel in PRIVATE_LEAK_SYNTHETIC_ALLOWLIST_FILES or any(
         rel.startswith(prefix) for prefix in PRIVATE_LEAK_SYNTHETIC_ALLOWLIST_PREFIXES
     )
+
+
+def _read_text_if_not_binary(path: Path) -> str | None:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw[:8192]:
+        return None
+    return raw.decode("utf-8", errors="ignore")
 
 
 def check_private_holdout_zero_leak(
@@ -476,7 +487,9 @@ def check_private_holdout_zero_leak(
 ) -> list[str]:
     """Fail closed if private holdout target IDs, model files, or reference `.npz` hashes leak into public `apin`.
 
-    Synthetic `priv_test_*` fixture IDs are permitted ONLY inside allowlisted schema/guard tests and docs.
+    Scans ALL git-tracked text files (any extension, including extensionless files and tracked
+    files under `upstream/`) case-insensitively. Synthetic `priv_test_*` fixture IDs are permitted
+    ONLY inside allowlisted schema/guard tests and docs.
     """
     problems: list[str] = []
     extra_hashes = {h.strip().lower() for h in forbidden_npz_hashes if h and h.strip()}
@@ -489,12 +502,13 @@ def check_private_holdout_zero_leak(
             problems.append(f"unreadable apin_eval/split_registry.json: {exc}")
         else:
             for s in split_reg.get("splits") or ():
-                if isinstance(s, str) and s.startswith("private_"):
+                if isinstance(s, str) and s.lower().startswith("private_"):
                     problems.append(f"private split leaked into apin_eval/split_registry.json: {s!r}")
             for entry in split_reg.get("targets") or ():
                 tid = str(entry.get("target_id") or "")
                 sp = str(entry.get("split") or "")
-                if tid.startswith("priv_") or sp.startswith("private_"):
+                tid_l = tid.lower()
+                if tid_l.startswith(("priv_", "pdb_priv_")) or sp.lower().startswith("private_"):
                     problems.append(f"private target leaked into apin_eval/split_registry.json: {tid!r} ({sp!r})")
 
     manifest_path = ROOT / "models" / "manifest.json"
@@ -506,7 +520,7 @@ def check_private_holdout_zero_leak(
         else:
             for entry in entries if isinstance(entries, list) else ():
                 model = str(entry.get("model") or "")
-                if model.startswith("priv_"):
+                if model.lower().startswith(("priv_", "pdb_priv_")):
                     problems.append(f"private model leaked into models/manifest.json: {model!r}")
 
     for rel in _tracked_repo_files():
@@ -517,34 +531,33 @@ def check_private_holdout_zero_leak(
         name = p.name
         lower_rel = rel.lower()
 
-        if name in PRIVATE_LEAK_FORBIDDEN_FILENAMES:
+        if name.lower() in PRIVATE_LEAK_FORBIDDEN_FILENAMES:
             problems.append(f"private holdout manifest/ledger artifact tracked in public repo: {rel}")
-        if p.stem.startswith("priv_") or any(part.startswith("priv_") for part in p.parts):
+        if p.stem.lower().startswith(("priv_", "pdb_priv_")) or any(
+            part.lower().startswith(("priv_", "pdb_priv_")) for part in p.parts
+        ):
             problems.append(f"private holdout file path tracked in public repo: {rel}")
         if (
-            p.suffix in PRIVATE_LEAK_ARTIFACT_SUFFIXES
-            or rel.startswith("models/data/")
-            or rel.startswith("models/reference/")
+            p.suffix.lower() in PRIVATE_LEAK_ARTIFACT_SUFFIXES
+            or lower_rel.startswith("models/data/")
+            or lower_rel.startswith("models/reference/")
         ) and "private_holdout" in lower_rel:
             problems.append(f"private holdout model/reference artifact tracked in public repo: {rel}")
 
-        if p.suffix.lower() not in PRIVATE_LEAK_TEXT_SUFFIXES:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        text = _read_text_if_not_binary(path)
+        if text is None:
             continue
 
-        allowlisted = _is_synthetic_priv_test_allowlisted(rel)
-        pat = _PRIV_REAL_ID_RE if allowlisted else _PRIV_ANY_ID_RE
+        allowlisted = _is_synthetic_test_allowlisted(rel)
+        pat = _PRIVATE_REAL_ID_RE if allowlisted else _PRIVATE_ANY_ID_RE
         hits = sorted(set(pat.findall(text)))
         if hits:
             problems.append(f"private target ID leak in {rel}: {hits[:8]}")
 
         if not allowlisted:
-            if _PRIV_REF_NPZ_HASH_RE.search(text):
+            if _PRIVATE_REF_NPZ_HASH_RE.search(text):
                 problems.append(f"private reference_npz_sha256 digest leaked in {rel}")
-            npz_hits = sorted(set(_PRIV_NPZ_REF_RE.findall(text)))
+            npz_hits = sorted(set(_PRIVATE_NPZ_REF_RE.findall(text)))
             if npz_hits:
                 problems.append(f"private reference .npz path leaked in {rel}: {npz_hits[:8]}")
 
