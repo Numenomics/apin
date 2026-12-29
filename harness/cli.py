@@ -414,6 +414,8 @@ def _strip_untrusted_prose(record: dict[str, Any]) -> dict[str, Any]:
 def _cmd_pull(a: argparse.Namespace) -> int:
     sub_id = a.submission_id
     clean = bool(getattr(a, "clean", True))
+    board = "frontier_v08" if a.board == "v08_frontier" else a.board
+    profile = getattr(a, "profile", None) or ("cpu-N" if board == "frontier_v08" else "cpu-1")
     sampled_doc: dict[str, Any] | None = None
     inspire_meta: dict[str, Any] | None = None
     inspire_sub: dict[str, Any] | None = None
@@ -424,8 +426,8 @@ def _cmd_pull(a: argparse.Namespace) -> int:
         if not sub_id and getattr(a, "diverse", False):
             sampled_doc = flywheel.sample_parents(
                 arena="posterior",
-                profile="cpu-1",
-                suite=a.board,
+                profile=profile,
+                suite=board,
                 language=None if getattr(a, "lang", "any") == "any" else a.lang,
                 temperature=getattr(a, "temperature", None),
                 seed=getattr(a, "seed", None),
@@ -447,14 +449,14 @@ def _cmd_pull(a: argparse.Namespace) -> int:
                 }
             inspire_meta = sampled_doc.get("inspiration") or None
         if not sub_id:
-            front = flywheel.check_frontier(arena="posterior", profile="cpu-1", suite=a.board, url=a.url) or {}
+            front = flywheel.check_frontier(arena="posterior", profile=profile, suite=board, url=a.url) or {}
             inc = front.get("incumbent")
             if not inc or not inc.get("id"):
-                lb = flywheel.get_leaderboard(arena="posterior", profile="cpu-1", suite=a.board, limit=1, url=a.url) or {}
+                lb = flywheel.get_leaderboard(arena="posterior", profile=profile, suite=board, limit=1, url=a.url) or {}
                 rows = lb.get("submissions") or lb.get("entries") or []
                 inc = rows[0] if rows else None
             if not inc or not inc.get("id"):
-                print(f"No verified incumbent found on posterior / cpu-1 / {a.board}.", file=sys.stderr)
+                print(f"No verified incumbent found on posterior / {profile} / {board}.", file=sys.stderr)
                 return 1
             sub_id = str(inc["id"])
         # 1-call fast path: skip get_submission + get_submission_source when sample-parents inlined source.
@@ -605,6 +607,14 @@ _FRONTIER_SUITES: frozenset[str] = frozenset({
     "frontier_pdb_blr",
 })
 _V08_FRONTIER_SUITES = frozenset({
+    "frontier_v08",
+    "frontier_v08_fast",
+    "frontier_v08_dev",
+    "frontier_v08_applied",
+    "frontier_v08_applied_v06",
+    "frontier_v08_bnn",
+    "frontier_v08_posteriordb",
+    "frontier_v08_orthogonal",
     "v08_dev",
     "v08_applied",
     "v08_applied_v06",
@@ -699,11 +709,12 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     rel.add_argument("--seed", type=int, default=0, help="RNG seed for split-sample selection and bootstrap (default: 0)")
     rel.add_argument("--json", action="store_true", dest="json_output")
 
-    boards = sorted(_frontier_suites())
-    bench_boards = sorted(_frontier_suites() | _v08_suites())
+    boards = sorted(_frontier_suites() | _v08_suites())
+    bench_boards = boards
     pl = sub.add_parser("pull", help="fetch frontier SOTA or sample diverse stepping-stone + crossover parents")
     pl.add_argument("submission_id", nargs="?", help="submission ID to pull (omit to pull leader or --diverse sample)")
-    pl.add_argument("--board", default="frontier", choices=boards, help="Frontier board when submission_id is omitted (default: frontier)")
+    pl.add_argument("--board", default="frontier", choices=boards, help="Frontier board when submission_id is omitted (default: frontier; also accepts frontier_v08, frontier_v08_fast, v08_*)")
+    pl.add_argument("--profile", choices=("cpu-1", "cpu-N", "gpu-T4"), default=None, help="override hardware profile (defaults to cpu-N for frontier_v08, cpu-1 otherwise)")
     pl.add_argument("--diverse", action="store_true", help="sample a diverse primary parent + complementary crossover elite (Boltzmann + MAP-Elites + visitation discount)")
     pl.add_argument("--lang", default="any", choices=("any", "python", "rust"), help="preferred primary parent language when --diverse is set")
     pl.add_argument("--temperature", type=float, default=None, help="Boltzmann selection temperature for --diverse (default: 0.30)")
@@ -720,10 +731,12 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     bn = sub.add_parser("bench", help="score a sampler file locally on a public or fresh-salt Frontier board (continuous open_score)")
     bn.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
-    bn.add_argument("--board", default="frontier", choices=bench_boards, help="Frontier board (default: frontier, all 19 public targets; also accepts v08_* headline boards)")
-    bn.add_argument("--reps", type=int, default=3, help="independent replicates per case (default: 3)")
-    bn.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
-    bn.add_argument("--salt", default="public", help="affine transform salt: 'public' (default), 'random', or explicit hex bytes")
+    bn.add_argument("--board", default="frontier", choices=bench_boards, help="Frontier board (default: frontier; also accepts frontier_v08, frontier_v08_fast, and v08_* headline boards)")
+    bn.add_argument("--reps", type=int, default=10, help="independent replicates per case (default: 10)")
+    bn.add_argument("--timeout", type=float, default=None, help="per-run wall limit in seconds (default: suite budget — 30s on frontier_v08, 15s on frontier_v08_fast / cpu-1)")
+    bn.add_argument("--threads", type=int, default=None, help="worker thread count (default: suite budget — 4 on frontier_v08, 1 on frontier_v08_fast / cpu-1)")
+    bn.add_argument("--max-evals", type=int, default=None, help="per-run evaluation cap (default: suite budget — 200000 on frontier_v08, 100000 on frontier_v08_fast / cpu-1)")
+    bn.add_argument("--salt", default="random", help="affine transform salt: 'random' (default), 'public', or explicit hex bytes")
     bn.add_argument("--vs-incumbent", type=Path, default=None, help="paired evaluation against an incumbent .py or .rs sampler under identical (salt, board, reps, seed)")
     bn.add_argument("--seed", type=int, default=3200, help="panel seed for reproducible paired runs (default: 3200)")
     bn.add_argument("--json", action="store_true", dest="json_output")
@@ -731,7 +744,7 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
 
     sm = sub.add_parser("submit", help="bench a sampler locally, then publish it to Flywheel for sealed verification")
     sm.add_argument("file", type=Path, help="sampler: Python file defining approximate(oracle, budget, rng), or a std-only Rust .rs file")
-    sm.add_argument("--board", required=True, choices=boards, help="Frontier board to enter")
+    sm.add_argument("--board", required=True, choices=boards, help="Frontier board to enter (e.g. frontier_v08, frontier_v08_fast, or cpu-1 frontier)")
     sm.add_argument("--name", required=True, help="method name (also used as method_family unless --family is set)")
     sm.add_argument("--family", help="mechanism family / island (e.g. precond_hmc, mala_slice, smc_tempering, variational_is)")
     sm.add_argument("--summary", required=True, help="elevator pitch of the complete method (<= 600 chars)")
@@ -739,8 +752,11 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     sm.add_argument("--parent", action="append", help="parent submission id for DAG lineage (repeat for multi-parent crossover)")
     sm.add_argument("--agent", help="agent harness running this submission, e.g. codex, claude-code, t3-code")
     sm.add_argument("--model", help="exact model doing the work, e.g. claude-sonnet-4-6")
-    sm.add_argument("--reps", type=int, default=3, help="local replicates per case (default: 3)")
-    sm.add_argument("--timeout", type=float, default=15.0, help="per-run wall limit in seconds (default: 15)")
+    sm.add_argument("--reps", type=int, default=10, help="local replicates per case (default: 10)")
+    sm.add_argument("--salt", default="random", help="local bench affine transform salt: 'random' (default), 'public', or explicit hex bytes")
+    sm.add_argument("--timeout", type=float, default=None, help="per-run wall limit in seconds (default: suite budget — 30s on frontier_v08, 15s on frontier_v08_fast / cpu-1)")
+    sm.add_argument("--threads", type=int, default=None, help="worker thread count (default: suite budget — 4 on frontier_v08, 1 on frontier_v08_fast / cpu-1)")
+    sm.add_argument("--max-evals", type=int, default=None, help="per-run evaluation cap (default: suite budget — 200000 on frontier_v08, 100000 on frontier_v08_fast / cpu-1)")
     sm.add_argument("--no-wait", action="store_true", help="do not wait for the verifier verdict")
     sm.add_argument("--force", action="store_true", help="bypass the local baseline / niche-advancement submission gate")
     sm.add_argument("--dry-run", action="store_true", help="bench and validate, print the payload, send nothing")

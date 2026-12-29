@@ -149,6 +149,7 @@ describe("Flywheel v3 core: health, auth, registration, rate caps & full purge/p
         s_standard: 0.75,
         primary_score: 0.75,
         wall_s_median: 0.05,
+        reliability: "ok",
       },
       bearer(charlieTok)
     );

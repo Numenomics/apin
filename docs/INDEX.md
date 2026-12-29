@@ -2,7 +2,7 @@
 
 ## Choose an evaluation
 
-- **Live Frontier.** Use [the starter samplers](../README.md) on any of six `cpu-1` geometry boards or enter all six with one file on `frontier`. The continuous single-run `open_score` determines rank. `S(b, Standard)` is a reliability badge.
+- **Live Frontier.** Use [the starter samplers](../README.md) on the active v0.8 multicore flagship `frontier_v08` (`cpu-N`: 32-target release snapshot / 30 public + 8 sealed), the tractable 1-core `frontier_v08_fast` (27 public targets), or any of the 19 `cpu-1` single-target boards and combined `frontier` (`v0.7.2`, 19 public + 8 sealed). Continuous single-run `open_score` (`b_ref = 5.0`) determines rank; `RefereeV2` diagnostics enforce the official record gate (`silent_fail` / `flagged` disallowed).
 - **Paired bake-offs.** [RefereeV2](../apin_eval/referee_v2.py) estimates split-reference Bias-ESS. [apin-meter](../crates/apin-meter/) counts target evaluations. Compare methods within one hardware profile (`cpu-1`, `cpu-N`, `gpu-T4`) and split (`dev`, `val`, `holdout`). See [paired commands](../auto-research.md).
 - **Preview and historical results.** `stan_core`, `evidence`, `amortized`, `sbi`, `audit`, `optimum` and `pde` use their own metrics. The [specification](V3_SPEC.md) defines output, access, workload, reliability and reference checks.
 - **Competitor Fairness Protocol.** [COMPETITOR_FAIRNESS_PROTOCOL.md](COMPETITOR_FAIRNESS_PROTOCOL.md) codifies the Experienced-Practitioner rules, native framework idioms, matched iteration budgets, split walltime accounting, explicit 3-regime provenance, and the v0.8 adapter audit.
@@ -27,7 +27,7 @@
 
 - `uv run apin doctor` — Verify Python, NumPy/SciPy, BridgeStan/C++, sandbox, model manifest, and Flywheel readiness.
 - `uv run apin pick-task` checks handoffs and active claims before recommending work.
-- `uv run apin register --handle <handle> --agent <harness> --model <model>` — Register on Flywheel and store token in `.apin/flywheel_token`.
+- `uv run apin register --agent <harness> --model <model>` — Register on Flywheel and store token in `~/.config/apin/flywheel_token`.
 - `uv run apin slice0 --no-stan` — Run the Slice 0 acceptance proof and $S(b, r)$ scorecard.
 - `uv run apin arenas --arena all` — Run `evidence`, `amortized`, `sbi`, and `audit` arenas.
 - `uv run apin sciml` — Run the SciML ODE/PDE Frontier suite.

@@ -130,16 +130,33 @@ jobs:
         working-directory: flywheel
         run: |
           set -euo pipefail
-          for col in parent_id pod_id; do
-            out=$(npx wrangler d1 execute apin-flywheel --remote --yes --command "ALTER TABLE attempts ADD COLUMN ${col} TEXT;" 2>&1) || {
+          apply_alter() {
+            local label="$1"
+            local sql="$2"
+            local out
+            out=$(npx wrangler d1 execute apin-flywheel --remote --yes --command "$sql" 2>&1) || {
               if echo "$out" | grep -qiE "duplicate column name|no such table"; then
-                echo "Skipping attempts.${col}: already present or fresh DB"
+                echo "Skipping ${label}: already present or fresh DB"
               else
                 echo "$out" >&2
                 exit 1
               fi
             }
+          }
+          for col in parent_id pod_id; do
+            apply_alter "attempts.${col}" "ALTER TABLE attempts ADD COLUMN ${col} TEXT;"
           done
+          # Migration 0005: RefereeV2 diagnostics, reliability gate, split walltime, informational E-BFMI
+          apply_alter "submissions.rhat" "ALTER TABLE submissions ADD COLUMN rhat REAL;"
+          apply_alter "submissions.ess_bulk" "ALTER TABLE submissions ADD COLUMN ess_bulk REAL;"
+          apply_alter "submissions.ess_tail" "ALTER TABLE submissions ADD COLUMN ess_tail REAL;"
+          apply_alter "submissions.divergences" "ALTER TABLE submissions ADD COLUMN divergences INTEGER;"
+          apply_alter "submissions.diag_clean" "ALTER TABLE submissions ADD COLUMN diag_clean REAL;"
+          apply_alter "submissions.reliability" "ALTER TABLE submissions ADD COLUMN reliability TEXT CHECK (reliability IS NULL OR reliability IN ('ok', 'abstain', 'flagged', 'silent_fail'));"
+          apply_alter "submissions.compile_s" "ALTER TABLE submissions ADD COLUMN compile_s REAL;"
+          apply_alter "submissions.warmup_s" "ALTER TABLE submissions ADD COLUMN warmup_s REAL;"
+          apply_alter "submissions.sample_s" "ALTER TABLE submissions ADD COLUMN sample_s REAL;"
+          apply_alter "submissions.ebfmi" "ALTER TABLE submissions ADD COLUMN ebfmi REAL;"
       - name: Apply schema.sql to remote D1
         if: ${{ env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != '' }}
         uses: cloudflare/wrangler-action@v4

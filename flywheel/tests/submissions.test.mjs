@@ -110,6 +110,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         method_summary: "Tempered SMC with random-walk Metropolis rejuvenation.",
         delta_summary: null,
         state: "verified",
+        reliability: "ok",
         s_standard: 0.35,
         primary_score: 0.35,
         wall_s_median: 0.12,
@@ -132,6 +133,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         method_summary: "Tempered SMC with diagonal-preconditioned HMC rejuvenation.",
         delta_summary: "Replaced RWM rejuvenation with diagonal HMC, improving 4D mixture reliability.",
         state: "verified",
+        reliability: "ok",
         s_standard: 0.60,
         primary_score: 0.60,
         wall_s_median: 0.08,
@@ -154,6 +156,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
         method_summary: "Tempered SMC with rank-ordered resampling and diagonal HMC rejuvenation.",
         delta_summary: "Added rank-ordered resampling to cut particle degeneracy across distant modes.",
         state: "verified",
+        reliability: "ok",
         s_standard: 0.80,
         primary_score: 0.80,
         wall_s_median: 0.05,
@@ -486,7 +489,7 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
     for (const [id, score, precision] of [["base", 1, 1], ["slow", 1.02, 1], ["best", 1.2, 0], ["tie", 1.2, 1]]) {
       const result = await reqJson(env, "POST", "/api/submissions", sampleSubmission({
         id: `sub:sim:${id}`, arena: "posterior", suite: "frontier_bnn_digits", method: id,
-        role: id === "base" ? "baseline" : "contender", state: "verified", source: `# ${id}`,
+        role: id === "base" ? "baseline" : "contender", state: "verified", reliability: "ok", source: `# ${id}`,
         primary_score: score, s_standard: 0, s_precision: precision, wall_s_median: id === "best" ? 5 : 1,
         created_at: "2026-12-05T00:00:00Z",
       }), ADMIN);
@@ -607,5 +610,298 @@ describe("Flywheel v3 submissions: elevator pitches, lineage, strict invariants,
       q2.json.items.map((i) => i.submission_id).sort(),
       ["sub:selective:frontier", "sub:selective:niche"]
     );
+  });
+
+  it("persists RefereeV2 diagnostics + informational E-BFMI, enforces silent_fail/flagged record gate, and archives legacy cpu-N/frontier", async () => {
+    const { env } = makeEnv({ apiKey: ADMIN_KEY });
+    const aliceTok = await mintKey(env, "alice");
+    const bobTok = await mintKey(env, "bob");
+
+    // 1. Legacy posterior/cpu-N/frontier is archived read-only for non-admin contenders; frontier_v08 & frontier_v08_fast are open.
+    const archivedLegacy = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:archived:legacy",
+        hardware_profile: "cpu-N",
+        suite: "frontier",
+        method: "legacy_attempt",
+        claimed_primary_score: 0.9,
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(archivedLegacy.status, 403);
+    assert.equal(archivedLegacy.json.error, "archived_suite");
+
+    const v08Sub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:v08:ok",
+        hardware_profile: "cpu-N",
+        suite: "frontier_v08",
+        method: "v08_contender",
+        claimed_primary_score: 0.85,
+        source: "def solve_v08(oracle, budget, rng):\n    return {'draws': [10]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(v08Sub.status, 201, JSON.stringify(v08Sub.json));
+    assert.equal(v08Sub.json.verify_queued, true);
+
+    const v08FastSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:v08fast:ok",
+        hardware_profile: "cpu-1",
+        suite: "frontier_v08_fast",
+        method: "v08_fast_contender",
+        claimed_primary_score: 0.72,
+        source: "def solve_v08_fast(oracle, budget, rng):\n    return {'draws': [11]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(v08FastSub.status, 201, JSON.stringify(v08FastSub.json));
+
+    // 2. Claimed silent_fail/flagged reliability does NOT auto-queue as a frontier record claim.
+    const claimedSilent = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:claimed:silent",
+        suite: "frontier",
+        method: "unconverged_speed_cliff",
+        claimed_primary_score: 9.9,
+        claimed_metrics: { reliability: "silent_fail" },
+        source: "def solve_silent(oracle, budget, rng):\n    return {'draws': [12]}\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(claimedSilent.status, 201, JSON.stringify(claimedSilent.json));
+    assert.equal(claimedSilent.json.verify_queued, false);
+    assert.equal(claimedSilent.json.verify_reason, "ineligible_reliability");
+
+    // 3. Official record gate on verified submissions: silent_fail / flagged CANNOT earn frontier_step or MAP-Elites niche record.
+    for (const [subId, rel, score] of [
+      ["sub:ver:silent", "silent_fail", 2.5],
+      ["sub:ver:flagged", "flagged", 2.8],
+    ]) {
+      const posted = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({
+          id: subId,
+          hardware_profile: "cpu-N",
+          suite: "frontier_v08",
+          method: subId,
+          state: "verified",
+          primary_score: score,
+          rhat: 1.42,
+          ess_bulk: 12.5,
+          ess_tail: 8.0,
+          divergences: 17,
+          diag_clean: 0,
+          reliability: rel,
+          compile_s: 0.4,
+          warmup_s: 1.1,
+          sample_s: 2.3,
+          ebfmi: 0.19,
+          metrics: { cases: [{ case_id: "exact_funnel_10d", open_score: score }] },
+          source: `def solve_${rel}(oracle, budget, rng):\n    return '${subId}'\n`,
+        }),
+        ADMIN
+      );
+      assert.equal(posted.status, 201, JSON.stringify(posted.json));
+      assert.equal(posted.json.submission.frontier_step, false);
+      assert.equal(posted.json.submission.official_record_eligible, false);
+      assert.equal(posted.json.submission.reliability, rel);
+      assert.equal(posted.json.submission.rhat, 1.42);
+      assert.equal(posted.json.submission.ess_bulk, 12.5);
+      assert.equal(posted.json.submission.ess_tail, 8.0);
+      assert.equal(posted.json.submission.divergences, 17);
+      assert.equal(posted.json.submission.diag_clean, 0);
+      assert.equal(posted.json.submission.compile_s, 0.4);
+      assert.equal(posted.json.submission.warmup_s, 1.1);
+      assert.equal(posted.json.submission.sample_s, 2.3);
+      assert.equal(posted.json.submission.ebfmi, 0.19);
+      assert.equal(posted.json.submission.ebfmi_warning, true);
+    }
+
+    // Neither silent_fail nor flagged appears on MAP-Elites niche elites board!
+    const elitesBefore = await reqJson(env, "GET", "/api/elites?arena=posterior&profile=cpu-N&suite=frontier_v08&niche=funnel");
+    assert.equal(elitesBefore.status, 200);
+    assert.equal(elitesBefore.json.by_niche.funnel.official, null);
+
+    // 4. Clean `reliability: "ok"` submission verified via /api/verify/claim + result with informational E-BFMI < 0.3
+    //    DOES persist all diagnostics and DOES earn frontier_step=true (E-BFMI is informational only, never a hard gate!).
+    const claim = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { submission_id: "sub:v08:ok" },
+      bearer(bobTok)
+    );
+    assert.equal(claim.status, 200, JSON.stringify(claim.json));
+    const resOk = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:v08:ok/result",
+      {
+        lease_token: claim.json.lease.lease_token,
+        passed: true,
+        primary_score: 1.15,
+        rhat: 1.003,
+        ess_bulk: 950.5,
+        ess_tail: 810.2,
+        divergences: 0,
+        diag_clean: 1,
+        reliability: "ok",
+        compile_s: 0.25,
+        warmup_s: 0.6,
+        sample_s: 1.2,
+        ebfmi: 0.24,
+        metrics: { cases: [{ case_id: "exact_funnel_10d", open_score: 1.15 }] },
+      },
+      bearer(bobTok)
+    );
+    assert.equal(resOk.status, 200, JSON.stringify(resOk.json));
+    assert.equal(resOk.json.official_record_eligible, true);
+    assert.equal(resOk.json.submission.frontier_step, true);
+    assert.equal(resOk.json.submission.reliability, "ok");
+    assert.equal(resOk.json.submission.ebfmi, 0.24);
+    assert.equal(resOk.json.submission.ebfmi_warning, true);
+    assert.equal(resOk.json.submission.compile_s, 0.25);
+
+    const elitesAfter = await reqJson(env, "GET", "/api/elites?arena=posterior&profile=cpu-N&suite=frontier_v08&niche=funnel");
+    assert.equal(elitesAfter.json.by_niche.funnel.official.id, "sub:v08:ok");
+
+    // 5. Verify migrations/0005_referee_v2_diagnostics.sql applies cleanly to a pre-0005 submissions table.
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { DatabaseSync } = await import("node:sqlite");
+    const { fileURLToPath } = await import("node:url");
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const migSql = fs.readFileSync(path.resolve(here, "../migrations/0005_referee_v2_diagnostics.sql"), "utf8");
+    const migDb = new DatabaseSync(":memory:");
+    migDb.exec("CREATE TABLE submissions (id TEXT PRIMARY KEY, method TEXT NOT NULL);");
+    migDb.exec(migSql);
+    const cols = migDb.prepare("PRAGMA table_info(submissions)").all().map((c) => c.name);
+    for (const col of ["rhat", "ess_bulk", "ess_tail", "divergences", "diag_clean", "reliability", "compile_s", "warmup_s", "sample_s", "ebfmi"]) {
+      assert.ok(cols.includes(col), `migration 0005 missing column ${col}`);
+    }
+    assert.throws(
+      () => migDb.exec("INSERT INTO submissions (id, method, reliability) VALUES ('x', 'm', 'invalid_state');"),
+      /CHECK constraint failed/
+    );
+    migDb.exec("INSERT INTO submissions (id, method, reliability, ebfmi) VALUES ('ok1', 'm', 'ok', 0.25);");
+
+    // 6. B2 fail-closed: an official posterior verifier pass WITHOUT `reliability` MUST mark
+    //    `official_record_eligible: false`, earn `frontier_step: false`, and stay excluded from elites & check-frontier incumbent!
+    const noRelSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:v08:no_rel",
+        hardware_profile: "cpu-N",
+        suite: "frontier_v08",
+        method: "missing_reliability_sampler",
+        claimed_primary_score: 3.5,
+        source: "def solve_no_rel(oracle, budget, rng):\n    return 3.5\n",
+      }),
+      bearer(aliceTok)
+    );
+    assert.equal(noRelSub.status, 201, JSON.stringify(noRelSub.json));
+    const claimNoRel = await reqJson(
+      env,
+      "POST",
+      "/api/verify/claim",
+      { submission_id: "sub:v08:no_rel" },
+      bearer(bobTok)
+    );
+    assert.equal(claimNoRel.status, 200, JSON.stringify(claimNoRel.json));
+    const resNoRel = await reqJson(
+      env,
+      "POST",
+      "/api/verify/sub:v08:no_rel/result",
+      {
+        lease_token: claimNoRel.json.lease.lease_token,
+        passed: true,
+        primary_score: 3.5,
+        metrics: { cases: [{ case_id: "exact_funnel_10d", open_score: 3.5 }] },
+      },
+      bearer(bobTok)
+    );
+    assert.equal(resNoRel.status, 200, JSON.stringify(resNoRel.json));
+    assert.equal(resNoRel.json.official_record_eligible, false);
+    assert.equal(resNoRel.json.submission.official_record_eligible, false);
+    assert.equal(resNoRel.json.submission.frontier_step, false);
+
+    // 7. B3 multi-target speed-cliff gate: flagged_passing_cells > 0 is blocked even if reliability="ok".
+    const fpSub = await reqJson(
+      env,
+      "POST",
+      "/api/submissions",
+      sampleSubmission({
+        id: "sub:v08:flagged_passing",
+        hardware_profile: "cpu-N",
+        suite: "frontier_v08",
+        method: "speed_cliff_exploit",
+        state: "verified",
+        reliability: "ok",
+        primary_score: 4.0,
+        metrics: {
+          flagged_passing_cells: 1,
+          total_cells: 30,
+          cases: [{ case_id: "exact_funnel_10d", open_score: 4.0 }],
+        },
+        source: "def solve_exploit(oracle, budget, rng):\n    return 4.0\n",
+      }),
+      ADMIN
+    );
+    assert.equal(fpSub.status, 201, JSON.stringify(fpSub.json));
+    assert.equal(fpSub.json.submission.official_record_eligible, false);
+    assert.equal(fpSub.json.submission.frontier_step, false);
+
+    // Polish #1: check-frontier incumbent skips flagged, silent_fail, flagged_passing, and missing-reliability runs
+    // and returns `sub:v08:ok` (primary_score 1.15) instead of higher-scoring ineligible rows (2.5 / 2.8 / 3.5 / 4.0)!
+    const cf = await reqJson(
+      env,
+      "GET",
+      "/api/check-frontier?arena=posterior&profile=cpu-N&suite=frontier_v08"
+    );
+    assert.equal(cf.status, 200, JSON.stringify(cf.json));
+    assert.equal(cf.json.incumbent?.id, "sub:v08:ok");
+    const elitesFinal = await reqJson(env, "GET", "/api/elites?arena=posterior&profile=cpu-N&suite=frontier_v08&niche=funnel");
+    assert.equal(elitesFinal.json.by_niche.funnel.official.id, "sub:v08:ok");
+
+    // 8. B4 strict (hardware_profile, suite) matching: reject cpu-1/frontier_v08 and gpu-T4/frontier_v08_fast with 400!
+    for (const [prof, suiteName] of [
+      ["cpu-1", "frontier_v08"],
+      ["gpu-T4", "frontier_v08"],
+      ["gpu-T4", "frontier_v08_fast"],
+      ["cpu-N", "frontier_v08_fast"],
+    ]) {
+      const badLane = await reqJson(
+        env,
+        "POST",
+        "/api/submissions",
+        sampleSubmission({
+          id: `sub:bad:${prof}:${suiteName}`,
+          hardware_profile: prof,
+          suite: suiteName,
+          source: `def solve_${prof}_${suiteName}(): pass\n`,
+        }),
+        bearer(aliceTok)
+      );
+      assert.equal(badLane.status, 400, JSON.stringify(badLane.json));
+      assert.equal(badLane.json.error, "incompatible_hardware_suite");
+    }
   });
 });

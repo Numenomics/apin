@@ -67,7 +67,25 @@ V08_NATIVE_FILES: tuple[tuple[str, str], ...] = (
 )
 V08_SHOWCASE_FILE = "sota_bakeoff_v08_radon_varying_slopes_showcase.json"
 
-V08_HOLDOUT_SPLITS = frozenset(("v08_posteriordb_holdout", "v08_orthogonal"))
+# Honest historical transfer-OOD splits (9 targets: 2 posteriordb_holdout + 7 orthogonal)
+# vs. canonical sealed holdouts (8 targets total in apin_eval/v08_suite.py; 2 present in the
+# 32-target CPU release: pdb_lotka_volterra + pdb_radon_variable_intercept_slope_noncentered).
+# `v08_orthogonal` is PUBLIC on the `frontier_v08` autoresearch board (`transfer_ood: true`,
+# `sealed_holdout: false`).
+V08_TRANSFER_OOD_SPLITS = frozenset(("v08_posteriordb_holdout", "v08_orthogonal"))
+V08_SEALED_HOLDOUT_SPLITS = frozenset(("v08_val", "v08_holdout", "v08_posteriordb_holdout"))
+V08_SEALED_HOLDOUT_CASE_IDS = frozenset((
+    "val_rotated_multidriver_funnel_16d",
+    "val_twisted_banana_12d",
+    "val_logistic_tail_bimodal_8d",
+    "holdout_crossed_hierarchy_20d",
+    "holdout_skew_anisotropic_64d",
+    "holdout_laplace_multimodal_10d",
+    "pdb_lotka_volterra",
+    "pdb_radon_variable_intercept_slope_noncentered",
+))
+# Canonical sealed-holdout splits used by site/board exports (`v08_orthogonal` is public).
+V08_HOLDOUT_SPLITS = V08_SEALED_HOLDOUT_SPLITS
 V08_APPLIED_CLASSICAL_SPLITS = frozenset(("v08_applied", "v08_applied_v06"))
 V08_BNN_SPLITS = frozenset(("v08_bnn",))
 
@@ -135,7 +153,9 @@ def _v08_cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[st
             "suite": suite,
             "target": case,
             "dim": v05.dim_of(case),
-            "locked_ood": split in V08_HOLDOUT_SPLITS,
+            "locked_ood": split in V08_TRANSFER_OOD_SPLITS,
+            "transfer_ood": split in V08_TRANSFER_OOD_SPLITS,
+            "sealed_holdout": case in V08_SEALED_HOLDOUT_CASE_IDS,
             "methods": out,
             "rel": v05.rel_block(bias, v05.CPU_HERO, v05.CPU_COMPARATOR),
         })
@@ -468,6 +488,8 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "n_targets": len(targets),
             "n_paper": sum(1 for t in targets if not t["locked_ood"]),
             "n_ood_targets": sum(1 for t in targets if t["locked_ood"]),
+            "n_transfer_ood_targets": sum(1 for t in targets if t.get("transfer_ood")),
+            "n_sealed_holdout_targets": sum(1 for t in targets if t.get("sealed_holdout")),
             "n_seeds": release_seeds,
             "suites": suites,
             "suite_counts": {s: sum(1 for t in targets if t["suite"] == s) for s in suites},

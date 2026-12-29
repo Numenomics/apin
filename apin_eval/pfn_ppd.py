@@ -226,7 +226,7 @@ class Budgets:
     tau: float = 0.05
     alpha: float = 0.1
     hardware_profile: str = "cpu"
-    open_config: open_ended.OpenEndedConfig = open_ended.DEFAULT_OPEN_ENDED_CONFIG
+    open_config: open_ended.OpenEndedConfig = open_ended.OpenEndedConfig(reference_budget_s=1.0)
 
     def __post_init__(self):
         if (

@@ -179,6 +179,9 @@ def build_genbayes_panel() -> tuple[GenBayesRegime, ...]:
     )
 
 
+DEFAULT_GENBAYES_OPEN_ENDED_CONFIG = OpenEndedConfig(reference_budget_s=1.0)
+
+
 def evaluate_genbayes_methods(
     regimes: Sequence[GenBayesRegime],
     methods: Sequence[tuple[str, Callable[[GenBayesInput, np.random.Generator], GenBayesFit]]],
@@ -186,7 +189,7 @@ def evaluate_genbayes_methods(
     n_datasets: int = 24,
     seed: int | None = None,
     method_seed: int | None = None,
-    open_ended_config: OpenEndedConfig = DEFAULT_OPEN_ENDED_CONFIG,
+    open_ended_config: OpenEndedConfig = DEFAULT_GENBAYES_OPEN_ENDED_CONFIG,
 ) -> GenBayesScorecard:
     """Evaluate generalized-Bayes calibration methods across fresh misspecified datasets."""
     from scipy.stats import chi2

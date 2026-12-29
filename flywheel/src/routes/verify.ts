@@ -45,6 +45,7 @@ import {
   ARENA_SET,
   deserializeSubmission,
   getSubmissionRow,
+  isOfficialRecordEligible,
   recomputeCommunityQuorum,
   recomputeViewFrontier,
   runBatch,
@@ -1410,7 +1411,10 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
              verified_by = ?, verified_at = ?,
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
-             t_train_s = ?, t_infer_s = ?, metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = ?,
+             t_train_s = ?, t_infer_s = ?,
+             rhat = ?, ess_bulk = ?, ess_tail = ?, divergences = ?, diag_clean = ?, reliability = ?,
+             compile_s = ?, warmup_s = ?, sample_s = ?, ebfmi = ?,
+             metrics_json = ?, niche_scores_json = ?, eval_digest = ?, failure_mode = ?,
              timing_mode = ?, incumbent_id = ?, incumbent_sha256 = ?,
              paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
              paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
@@ -1435,6 +1439,16 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
         vf.evals_median,
         vf.t_train_s,
         vf.t_infer_s,
+        vf.rhat,
+        vf.ess_bulk,
+        vf.ess_tail,
+        vf.divergences,
+        vf.diag_clean,
+        vf.reliability,
+        vf.compile_s,
+        vf.warmup_s,
+        vf.sample_s,
+        vf.ebfmi,
         effectiveMetrics,
         effectiveNicheScoresJson,
         vf.eval_digest,
@@ -1477,12 +1491,24 @@ export const opVerifyResult: Op = async ({ env, principal }, args) => {
 
   await recomputeViewFrontier(db, existing.arena, existing.hardware_profile, existing.suite);
   const updated = (await getSubmissionRow(db, submissionId)) as SubmissionRow;
+  const recordEligible = isOfficialRecordEligible(
+    updated.reliability,
+    parseJsonSafe<Record<string, unknown> | null>(updated.metrics_json, null),
+    {
+      arena: updated.arena,
+      id: updated.id,
+      role: updated.role,
+      state: updated.state,
+      verification_tier: updated.verification_tier,
+    }
+  );
   return out(200, {
     ok: true,
     submission_id: submissionId,
     result: passed ? "pass" : "fail",
     state: updated.state,
     verification_tier: updated.verification_tier,
+    official_record_eligible: recordEligible,
     backend: effectiveBackend,
     submission: deserializeSubmission(updated),
   });

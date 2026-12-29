@@ -35,6 +35,8 @@ RENAMED_SNAPSHOT_METHODS = {
     "numenomics_cascade_v070_blackbox": "numenomics_cascade_v072_blackbox",
     "numenomics_cascade_v071_whitebox": "numenomics_cascade_v072_whitebox",
     "numenomics_cascade_v071_blackbox": "numenomics_cascade_v072_blackbox",
+    "numenomics_cascade_v072_whitebox": "numenomics_cascade_v080_whitebox",
+    "numenomics_cascade_v072_blackbox": "numenomics_cascade_v080_blackbox",
 }
 SNAPSHOT_REFERENCES = (
     ("submission_parents", "parent"),
@@ -46,13 +48,21 @@ SNAPSHOT_REFERENCES = (
 )
 
 
-def _rename_references_sql() -> list[str]:
-    return [
-        f"UPDATE OR IGNORE {table} SET {column} = replace({column}, ':{old}', ':{new}') "
-        f"WHERE {column} LIKE 'snap:%:{old}';"
-        for old, new in RENAMED_SNAPSHOT_METHODS.items()
-        for table, column in SNAPSHOT_REFERENCES
-    ]
+def _rename_references_sql(snapshot_ids_json: str | None = None) -> list[str]:
+    # Only rewrite snapshot references when the target renamed id exists in the current
+    # snapshot, so v0.7.2 -> v0.8.0 advances on cpu-N while preserving live cpu-1 v0.7.2 edges.
+    stmts: list[str] = []
+    for old, new in RENAMED_SNAPSHOT_METHODS.items():
+        for table, column in SNAPSHOT_REFERENCES:
+            extra = ""
+            if snapshot_ids_json is not None:
+                ids_sql = _sql_val(snapshot_ids_json)
+                extra = f" AND replace({column}, ':{old}', ':{new}') IN (SELECT value FROM json_each({ids_sql}))"
+            stmts.append(
+                f"UPDATE OR IGNORE {table} SET {column} = replace({column}, ':{old}', ':{new}') "
+                f"WHERE {column} LIKE 'snap:%:{old}'{extra};"
+            )
+    return stmts
 
 
 def _sql_val(v: Any) -> str:
@@ -81,7 +91,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         f"WITH snapshot(id) AS (SELECT value FROM json_each({_sql_val(ids)})), "
         f"stale(id) AS (SELECT id FROM submissions WHERE {retired} OR (id LIKE 'snap:%' AND id NOT IN snapshot)) "
     )
-    lines.extend(_rename_references_sql())
+    lines.extend(_rename_references_sql(ids))
     lines.extend(
         [
             stale_cte + f"DELETE FROM verify_queue WHERE {retired} OR submission_id IN stale;",
@@ -186,13 +196,19 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             "claimed_primary_score", "claimed_wall_s", "claimed_metrics_json",
             "primary_score", "s_exploratory", "s_standard", "s_precision",
             "score_se", "n_replicates", "wall_s_median", "evals_median",
-            "t_train_s", "t_infer_s", "metrics_json", "eval_digest", "verification_tier", "failure_mode",
+            "t_train_s", "t_infer_s",
+            "rhat", "ess_bulk", "ess_tail", "divergences", "diag_clean", "reliability",
+            "compile_s", "warmup_s", "sample_s", "ebfmi",
+            "metrics_json", "eval_digest", "verification_tier", "failure_mode",
             "state", "state_reason", "state_by", "state_at",
             "verified_by", "verified_at", "frontier_step",
             "created_at", "updated_at",
         ]
         verified_by = r.get("verified_by") or ("apin-colab" if state == "verified" else None)
         verified_at = r.get("verified_at") or ((r.get("created_at") or default_ts) if state == "verified" else None)
+        m = r.get("metrics") if isinstance(r.get("metrics"), dict) else {}
+        diag_clean_raw = r.get("diag_clean") if r.get("diag_clean") is not None else m.get("diag_clean")
+        diag_clean_val = (1.0 if diag_clean_raw else 0.0) if isinstance(diag_clean_raw, bool) else diag_clean_raw
         vals = [
             r["id"], arena, r["output_contract"], r["access_contract"], r["workload"],
             profile, suite, r.get("release_id") or payload.get("release_id") or "v3-arena-v1",
@@ -210,6 +226,16 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             ps, r.get("s_exploratory"), r.get("s_standard"), r.get("s_precision"),
             r.get("score_se"), r.get("n_replicates"), r.get("wall_s_median"), r.get("evals_median"),
             r.get("t_train_s"), r.get("t_infer_s"),
+            r.get("rhat") if r.get("rhat") is not None else m.get("rhat"),
+            r.get("ess_bulk") if r.get("ess_bulk") is not None else m.get("ess_bulk", m.get("min_ess_bulk")),
+            r.get("ess_tail") if r.get("ess_tail") is not None else m.get("ess_tail", m.get("min_ess_tail")),
+            r.get("divergences") if r.get("divergences") is not None else m.get("divergences"),
+            diag_clean_val,
+            r.get("reliability") if r.get("reliability") is not None else m.get("reliability"),
+            r.get("compile_s") if r.get("compile_s") is not None else m.get("compile_s"),
+            r.get("warmup_s") if r.get("warmup_s") is not None else m.get("warmup_s"),
+            r.get("sample_s") if r.get("sample_s") is not None else m.get("sample_s", m.get("sampling_s")),
+            r.get("ebfmi") if r.get("ebfmi") is not None else m.get("ebfmi"),
             json.dumps(r["metrics"], separators=(",", ":")) if r.get("metrics") is not None else None,
             r.get("eval_digest"), r.get("verification_tier") or ("official" if state == "verified" else "claimed"), r.get("failure_mode"),
             state, r.get("state_reason"), verified_by, verified_at,

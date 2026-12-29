@@ -1,6 +1,6 @@
 {
   "version": "v3-arena-v1",
-  "updated_at": "2026-12-13",
+  "updated_at": "2026-12-29",
   "session_policy": {
     "default_minutes": 60,
     "verification_reserve_pct": 25,
@@ -13,24 +13,39 @@
     "hardware_profile": "cpu-1",
     "suite": "frontier",
     "target_score": 0.5,
-    "metric": "Open-ended score (bits, unbounded)",
+    "metric": "Open-ended score (bits, unbounded, b_ref=5.0)",
     "open_ended": true,
     "baseline_method": "nutpie_nuts"
   },
   "tasks": [
     {
+      "id": "frontier-v08-posterior-cpun",
+      "arena": "posterior",
+      "hardware_profile": "cpu-N",
+      "suite": "frontier_v08",
+      "title": "Cascade v0.8.0 General Posterior Headline (cpu-N)",
+      "bottleneck": "Maximize open_score with clean RefereeV2 reliability across 30 public (incl. v08_orthogonal) and 8 sealed holdout posteriors (32-target v0.8.0 snapshot).",
+      "target_score": 0.5,
+      "direction": "desc",
+      "repro_cmd": "uv run apin bench examples/frontier_seeds/cascade_sota.rs --board frontier_v08_fast --reps 10 --salt random",
+      "weight": 40,
+      "existing_checks": [
+        "uv run apin bench examples/frontier_seeds/cascade_sota.rs --board frontier_v08_fast --reps 10 --salt random"
+      ]
+    },
+    {
       "id": "frontier-posterior-cpu1",
       "arena": "posterior",
       "hardware_profile": "cpu-1",
       "suite": "frontier",
-      "title": "General Posterior Approximation",
-      "bottleneck": "Maximize open_score across 12 public and 6 sealed holdout posteriors with a single sampler.",
+      "title": "General Posterior Approximation (cpu-1, v0.7.2)",
+      "bottleneck": "Maximize open_score with clean RefereeV2 reliability across 19 public and 8 sealed holdout posteriors with a single sampler.",
       "target_score": 0.5,
       "direction": "desc",
-      "repro_cmd": "uv run apin bench examples/starter_sampler.py --board frontier",
+      "repro_cmd": "uv run apin bench examples/starter_sampler.py --board frontier --reps 10 --salt random",
       "weight": 40,
       "existing_checks": [
-        "uv run apin bench examples/starter_sampler.py --board frontier"
+        "uv run apin bench examples/starter_sampler.py --board frontier --reps 10 --salt random"
       ]
     },
     {

@@ -588,7 +588,12 @@ def _run_frontier_bench(
     salt: str | None = None,
     salt_label: str | None = None,
 ) -> dict[str, Any] | None:
-    from apin_eval.frontier_eval import detect_language, evaluate_frontier_submission, resolve_bench_salt
+    from apin_eval.frontier_eval import (
+        detect_language,
+        evaluate_frontier_submission,
+        resolve_bench_salt,
+        resolve_suite_budget,
+    )
 
     path = Path(file_path if file_path is not None else args.file)
     if not path.is_file():
@@ -603,6 +608,15 @@ def _run_frontier_bench(
             return None
     raw_seed = getattr(args, "seed", None)
     panel_seed = 3200 if raw_seed is None else int(raw_seed)
+    budget_cfg = resolve_suite_budget(
+        args.board,
+        timeout_s=getattr(args, "timeout", None),
+        max_evaluations=getattr(args, "max_evals", None),
+        threads=getattr(args, "threads", None),
+    )
+    eff_timeout = float(budget_cfg["max_seconds"])
+    eff_evals = int(budget_cfg["max_evaluations"])
+    eff_threads = int(budget_cfg["threads"])
     lang = detect_language(path)
     remote_url = (os.environ.get("APIN_REMOTE_BENCH_URL") or "").strip()
     if remote_url:
@@ -614,7 +628,9 @@ def _run_frontier_bench(
             "language": lang,
             "suite": args.board,
             "n_replicates": int(args.reps),
-            "timeout_s": float(args.timeout),
+            "timeout_s": eff_timeout,
+            "max_evaluations": eff_evals,
+            "threads": eff_threads,
             "panel_seed": panel_seed,
         }
         if salted:
@@ -629,7 +645,7 @@ def _run_frontier_bench(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=max(300.0, float(args.timeout) * int(args.reps) * 20.0)) as resp:
+            with urllib.request.urlopen(req, timeout=max(300.0, eff_timeout * int(args.reps) * 20.0)) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 if salt_label is not None:
                     res["salt"] = salt_label
@@ -645,7 +661,9 @@ def _run_frontier_bench(
         salt=salt,
         include_holdout=False,
         n_replicates=args.reps,
-        timeout_s=args.timeout,
+        timeout_s=eff_timeout,
+        max_evaluations=eff_evals,
+        threads=eff_threads,
         strict_sandbox=False,
         panel_seed=panel_seed,
     )
@@ -700,6 +718,7 @@ SUBMIT_POLL_SECONDS = 90.0
 
 def _derive_local_niche_scores(cases: Any) -> dict[str, float]:
     from apin_eval.panels import FRONTIER_CASE_NICHES
+    from apin_eval.v08_suite import V08_CASE_NICHES
 
     if not isinstance(cases, list):
         return {}
@@ -710,9 +729,16 @@ def _derive_local_niche_scores(cases: Any) -> dict[str, float]:
         cid = item.get("case_id") or item.get("case")
         sc = item.get("open_score")
         if isinstance(cid, str) and isinstance(sc, (int, float)) and math.isfinite(float(sc)):
-            for niche in FRONTIER_CASE_NICHES.get(cid, ()):
+            niches = FRONTIER_CASE_NICHES.get(cid) or V08_CASE_NICHES.get(cid, ())
+            for niche in niches:
                 buckets.setdefault(niche, []).append(float(sc))
     return {k: sum(v) / len(v) for k, v in buckets.items() if v}
+
+
+def _canonical_submit_board_and_profile(board: str) -> tuple[str, str]:
+    suite = "frontier_v08" if board == "v08_frontier" else board
+    profile = "cpu-N" if suite == "frontier_v08" else "cpu-1"
+    return suite, profile
 
 
 def _comparable_public_score(sub: dict[str, Any] | None, suite: str) -> float | None:
@@ -744,18 +770,27 @@ def _comparable_public_score(sub: dict[str, Any] | None, suite: str) -> float | 
 
 
 def _check_submission_advancement_gate(args: argparse.Namespace, result: dict[str, Any]) -> tuple[bool, str]:
-    """Refuse sub-baseline or non-advancing submissions unless they set a new MAP-Elites geometry-niche record."""
+    """Refuse sub-baseline, non-advancing, or record-ineligible (`silent_fail`/`flagged`) submissions."""
     if getattr(args, "force", False) or getattr(args, "dry_run", False):
         return True, ""
+    if result.get("official_record_eligible") is False or result.get("reliability") in ("silent_fail", "flagged"):
+        rel = result.get("reliability")
+        return (
+            False,
+            f"Submission blocked by official record gate: local reliability={rel!r} (`silent_fail`/`flagged` "
+            "runs cannot claim official frontier or niche records). Fix convergence/accuracy failures first, "
+            "or pass `--force` to publish an unverified diagnostic run.",
+        )
     cand_score = float(result["open_score"])
     if cand_score <= -7.5:
         return (
             False,
             f"Submission blocked: local open_score={cand_score:+.3f} hit the failure floor. Fix crashes/timeouts first.",
         )
+    submit_suite, submit_profile = _canonical_submit_board_and_profile(args.board)
     try:
-        front = flywheel.check_frontier(arena="posterior", profile="cpu-1", suite=args.board, url=args.url) or {}
-        lb = flywheel.get_leaderboard(arena="posterior", profile="cpu-1", suite=args.board, limit=30, url=args.url) or {}
+        front = flywheel.check_frontier(arena="posterior", profile=submit_profile, suite=submit_suite, url=args.url) or {}
+        lb = flywheel.get_leaderboard(arena="posterior", profile=submit_profile, suite=submit_suite, limit=30, url=args.url) or {}
     except Exception:
         return True, ""
 
@@ -791,9 +826,9 @@ def _check_submission_advancement_gate(args: argparse.Namespace, result: dict[st
         except Exception:
             parent_score = None
 
-    # Check MAP-Elites geometry-niche breakthrough on `frontier` (stepping-stone method advancement).
+    # Check MAP-Elites geometry-niche breakthrough on generalist boards (stepping-stone method advancement).
     niche_wins: list[str] = []
-    if args.board == "frontier" and cand_score > -4.0:
+    if submit_suite in ("frontier", "frontier_v08", "frontier_v08_fast") and cand_score > -4.0:
         cand_niches = _derive_local_niche_scores(result.get("cases"))
         for entry in front.get("elites") or []:
             if not isinstance(entry, dict):
@@ -846,13 +881,40 @@ def cmd_submit(args: argparse.Namespace) -> int:
     if not gate_ok:
         print(gate_msg, file=sys.stderr)
         return 1
+    submit_suite, submit_profile = _canonical_submit_board_and_profile(args.board)
+    compact_cases = [
+        {
+            k: c.get(k)
+            for k in (
+                "case_id", "open_score", "s_standard", "wall_s", "diagnosis",
+                "debiased_bias_ess", "bias_ess_per_s", "min_ess_bulk", "max_rhat",
+                "divergences", "diag_clean", "reliability", "ebfmi",
+            )
+            if c.get(k) is not None
+        }
+        for c in (result.get("cases") or [])
+        if isinstance(c, dict)
+    ]
+    claimed_metrics: dict[str, Any] = {
+        k: result[k]
+        for k in (
+            "s_exploratory", "s_standard", "s_precision", "n_replicates", "open_ended",
+            "debiased_bias_ess", "bias_ess_per_s", "min_ess_bulk", "min_ess_tail",
+            "max_rhat", "divergences", "diag_clean", "reliability", "official_record_eligible",
+            "total_cells", "ok_cells", "abstain_cells", "flagged_cells", "silent_fail_cells",
+            "flagged_passing_cells", "silent_fail_rate", "flagged_rate", "budget",
+            "compile_s", "warmup_s", "sample_s", "total_s", "ebfmi", "ebfmi_warning",
+        )
+        if k in result and result[k] is not None
+    }
+    claimed_metrics["cases"] = compact_cases
     payload: dict[str, Any] = {
         "arena": "posterior",
         "output_contract": "distribution",
         "access_contract": "blackbox",
         "workload": "single",
-        "hardware_profile": "cpu-1",
-        "suite": args.board,
+        "hardware_profile": submit_profile,
+        "suite": submit_suite,
         "language": result["language"],
         "method": args.name,
         "method_family": getattr(args, "family", None) or args.name,
@@ -861,10 +923,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         "source": Path(args.file).read_text(encoding="utf-8"),
         "claimed_primary_score": result["open_score"],
         "claimed_wall_s": result["wall_s_median"],
-        "claimed_metrics": {
-            k: result[k]
-            for k in ("s_exploratory", "s_standard", "s_precision", "n_replicates", "cases", "open_ended")
-        },
+        "claimed_metrics": claimed_metrics,
     }
     if getattr(args, "agent", None):
         payload["agent_harness"] = args.agent.strip()

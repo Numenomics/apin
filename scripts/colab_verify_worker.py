@@ -53,14 +53,25 @@ from harness import flywheel  # noqa: E402
 
 EVAL_DIGEST = "v3-arena-v1"
 FRONTIER_EVAL_DIGEST = "v3-suite-open"
+V08_VERIFIER_LANES: tuple[tuple[str, str, str], ...] = (
+    ("posterior", "cpu-N", "frontier_v08"),
+    ("posterior", "cpu-1", "frontier_v08_fast"),
+)
 FRONTIER_LANES: tuple[tuple[str, str, str], ...] = tuple(
-    ("posterior", "cpu-1", suite) for suite in sorted(OPEN_ENDED_FRONTIER_SUITES)
+    sorted(
+        {
+            *(("posterior", "cpu-1", suite) for suite in OPEN_ENDED_FRONTIER_SUITES),
+            *V08_VERIFIER_LANES,
+        }
+    )
 )
 SUPPORTED_LANES = frozenset(FRONTIER_LANES)
+SUPPORTED_SUITES: tuple[str, ...] = tuple(sorted({lane[2] for lane in FRONTIER_LANES}))
+SUPPORTED_PROFILES: tuple[str, ...] = ("cpu-1", "cpu-N")
 
 
 def lanes_for(profile: str, suite: str) -> list[tuple[str, str, str]]:
-    """Only sealed, canonical boards are executable by this single-core worker."""
+    """Return canonical sealed Frontier boards matching `(profile, suite)`."""
     return [lane for lane in FRONTIER_LANES if lane[1] == profile and suite in ("all", lane[2])]
 
 
@@ -105,8 +116,9 @@ def _evaluate_frontier_sealed(
     *,
     source_code: str,
     suite: str,
+    profile: str = "cpu-1",
     n_replicates: int,
-    max_seconds: float,
+    max_seconds: float | None,
     language: str = "python",
     sub: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -115,8 +127,9 @@ def _evaluate_frontier_sealed(
     Returns ``None`` when the host cannot provide network + Landlock confinement, so the lease is
     left for a verifier that can rather than posting a false dispute.
     """
-    from apin_eval.frontier_eval import evaluate_frontier_submission
+    from apin_eval.frontier_eval import evaluate_frontier_submission, resolve_suite_budget
 
+    budget_cfg = resolve_suite_budget(suite, timeout_s=max_seconds)
     try:
         res = evaluate_frontier_submission(
             source_code.encode("utf-8"),
@@ -124,7 +137,9 @@ def _evaluate_frontier_sealed(
             language=language,
             salted=True,
             n_replicates=n_replicates,
-            timeout_s=max_seconds,
+            timeout_s=float(budget_cfg["max_seconds"]),
+            max_evaluations=int(budget_cfg["max_evaluations"]),
+            threads=int(budget_cfg["threads"]),
             strict_sandbox=True,
             pin_cpus=True,
         )
@@ -135,15 +150,64 @@ def _evaluate_frontier_sealed(
         mode = "timeout" if any(str(c["diagnosis"]).startswith("timeout") for c in res["cases"]) else "invalid"
         return {"passed": False, "failure_mode": mode, "note": f"All sealed runs failed: {res['cases'][0]['diagnosis']}"}
     paired = _paired_frontier_payload(res, sub)
+    diag_fields: dict[str, Any] = {
+        "rhat": res.get("max_rhat"),
+        "ess_bulk": res.get("min_ess_bulk"),
+        "ess_tail": res.get("min_ess_tail"),
+        "divergences": res.get("divergences"),
+        "diag_clean": res.get("diag_clean"),
+        "reliability": res.get("reliability"),
+        "compile_s": res.get("compile_s"),
+        "warmup_s": res.get("warmup_s"),
+        "sample_s": res.get("sample_s"),
+        "ebfmi": res.get("ebfmi"),
+    }
     return {
         "passed": True,
         **{k: res[k] for k in ("primary_score", "s_exploratory", "s_standard", "s_precision", "wall_s_median", "n_replicates")},
+        **{k: v for k, v in diag_fields.items() if v is not None},
         **paired,
-        "metrics": {k: res[k] for k in ("cases", "open_ended", "n_cases", "debiased_bias_ess", "bias_ess", "open_score") if k in res},
+        "metrics": {
+            k: res[k]
+            for k in (
+                "cases",
+                "open_ended",
+                "n_cases",
+                "debiased_bias_ess",
+                "bias_ess",
+                "bias_ess_per_s",
+                "open_score",
+                "reliability",
+                "reliability_counts",
+                "official_record_eligible",
+                "total_cells",
+                "ok_cells",
+                "abstain_cells",
+                "flagged_cells",
+                "silent_fail_cells",
+                "flagged_passing_cells",
+                "silent_fail_rate",
+                "flagged_rate",
+                "min_ess_bulk",
+                "min_ess_tail",
+                "max_rhat",
+                "divergences",
+                "diag_clean",
+                "compile_s",
+                "warmup_s",
+                "sample_s",
+                "total_s",
+                "ebfmi",
+                "ebfmi_warning",
+                "budget",
+            )
+            if k in res
+        },
         "eval_digest": FRONTIER_EVAL_DIGEST,
         "note": (
-            f"Verified on salted posterior/cpu-1/{suite} in the sealed pipe-oracle worker "
-            f"({res['n_cases']} cases x {n_replicates} reps, pinned cpu={res['pinned_cpu']}); "
+            f"Verified on salted posterior/{profile}/{suite} in the sealed pipe-oracle worker "
+            f"({res['n_cases']} cases x {n_replicates} reps, threads={budget_cfg['threads']}, "
+            f"pinned cpu={res['pinned_cpu']}, reliability={res.get('reliability')}); "
             f"primary_score = continuous open_score."
         ),
     }
@@ -155,7 +219,7 @@ def process_one_lease(
     profile: str,
     suite: str,
     n_replicates: int,
-    max_seconds: float,
+    max_seconds: float | None,
     url: str | None,
     token: str | None,
     dry_run: bool,
@@ -246,8 +310,11 @@ def process_one_lease(
     )
     claim_crown_only: bool | None = True if crown_only else None
 
+    from apin_eval.frontier_eval import resolve_suite_budget
+
+    eff_max_seconds = float(resolve_suite_budget(suite, timeout_s=max_seconds)["max_seconds"])
     claimed: dict[str, Any] | None = None
-    ttl_minutes = max(20, int((max_seconds * n_replicates * 6) // 60) + 15)
+    ttl_minutes = max(20, int((eff_max_seconds * n_replicates * 6) // 60) + 15)
     for candidate_id in eligible_ids:
         try:
             resp = flywheel.verify_v3_claim(
@@ -329,6 +396,7 @@ def process_one_lease(
     verdict = _evaluate_frontier_sealed(
         source_code=source_body,
         suite=sub_suite,
+        profile=sub_profile,
         n_replicates=n_replicates,
         max_seconds=max_seconds,
         language=language_of.get(sub_id, "python"),
@@ -350,6 +418,16 @@ def process_one_lease(
             "s_precision",
             "wall_s_median",
             "n_replicates",
+            "rhat",
+            "ess_bulk",
+            "ess_tail",
+            "divergences",
+            "diag_clean",
+            "reliability",
+            "compile_s",
+            "warmup_s",
+            "sample_s",
+            "ebfmi",
             "metrics",
             "paired_log_ratio_median",
             "paired_log_ratio_ci_lo",
@@ -420,15 +498,20 @@ def main(argv: list[str] | None = None) -> int:
         description="Automated OS-confined apin Flywheel verification worker (Colab CPU or Linux host)."
     )
     ap.add_argument("--arena", default="posterior", choices=("posterior",), help="Arena to verify (default: posterior)")
-    ap.add_argument("--profile", default="cpu-1", choices=("cpu-1",), help="Hardware profile (default: cpu-1)")
+    ap.add_argument("--profile", default="cpu-1", choices=SUPPORTED_PROFILES, help="Hardware profile (default: cpu-1; cpu-N for frontier_v08)")
     ap.add_argument(
         "--suite",
         default="all",
-        choices=("all", *sorted(OPEN_ENDED_FRONTIER_SUITES)),
-        help="Suite to verify; 'all' drains every Frontier board (default: all)",
+        choices=("all", *SUPPORTED_SUITES),
+        help="Suite to verify; 'all' drains every supported Frontier board for the selected profile (default: all)",
     )
     ap.add_argument("--replicates", type=int, default=3, help="Replicates per case (default: 3)")
-    ap.add_argument("--max-seconds", type=float, default=16.0, help="Per-run wall limit in seconds (default: 16.0 to cover 15s b_high budget)")
+    ap.add_argument(
+        "--max-seconds",
+        type=float,
+        default=None,
+        help="Per-run wall limit in seconds (default: suite budget — 30s on frontier_v08, 15s on frontier_v08_fast / cpu-1 frontier)",
+    )
     ap.add_argument("--poll-seconds", type=int, default=60, help="Base sleep interval when queue is empty (default: 60)")
     ap.add_argument(
         "--max-poll-seconds",
