@@ -661,6 +661,44 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     yd.add_argument("--noise-multiplier", type=float, default=1.0)
     yd.add_argument("--json", action="store_true", dest="json_output")
 
+    rel = sub.add_parser(
+        "reliability",
+        help="compute G-theory reliability (G, Phi, SNR) and D-study replication budgets by (arena, hardware, split)",
+    )
+    rel.add_argument("files", type=Path, nargs="+", help="apin.run.v1 JSON file(s) or directory")
+    rel.add_argument(
+        "--metric",
+        default="open_score",
+        choices=("open_score", "log10_ess_per_s", "log10_speedup", "raw"),
+        help="response scale to analyze (default: open_score)",
+    )
+    rel.add_argument(
+        "--seed-structure",
+        default="target_seed",
+        choices=("none", "target_seed", "crossed"),
+        help="shared RNG seed covariance structure (default: target_seed)",
+    )
+    rel.add_argument("--arena", default=None, help="override arena label when absent in JSON")
+    rel.add_argument("--baseline-method", default=None, help="baseline method id for --metric log10_speedup")
+    rel.add_argument(
+        "--baseline-failure-policy",
+        default="censor",
+        choices=("censor", "exclude", "error"),
+        help="how to handle failed baseline cells under --metric log10_speedup (default: censor)",
+    )
+    rel.add_argument(
+        "--thresholds",
+        type=float,
+        nargs="+",
+        default=[0.80, 0.90, 0.95],
+        help="target G-theory reliability thresholds for D-study (default: 0.80 0.90 0.95)",
+    )
+    rel.add_argument("--target-cost-ratio", type=float, default=1.0, help="relative cost c_T / c_R of adding a target vs a replicate")
+    rel.add_argument("--top-k", type=int, nargs="*", default=[], help="optional top-k cohort sizes for variance-collapse diagnostics")
+    rel.add_argument("--bootstrap", type=int, default=100, help="target-cluster bootstrap replicates for top-k CIs (default: 100)")
+    rel.add_argument("--seed", type=int, default=0, help="RNG seed for split-sample selection and bootstrap (default: 0)")
+    rel.add_argument("--json", action="store_true", dest="json_output")
+
     boards = sorted(_frontier_suites())
     bench_boards = sorted(_frontier_suites() | _v08_suites())
     pl = sub.add_parser("pull", help="fetch frontier SOTA or sample diverse stepping-stone + crossover parents")
@@ -740,6 +778,8 @@ def _dispatch_arena_cmd(cmd: str, a: argparse.Namespace) -> int:
         return _v3_ops.cmd_v3_pde(a)
     if cmd == "yardstick":
         return _v3_ops.cmd_v3_yardstick(a)
+    if cmd == "reliability":
+        return _v3_ops.cmd_v3_reliability(a)
     if cmd == "publish":
         return _v3_ops.cmd_v3_publish(a)
     if cmd == "bench":
@@ -990,7 +1030,7 @@ def _main(argv: list[str] | None = None) -> int:
                 failed.append(m.name)
                 print(f"{m.name}: FAILED: {exc}", file=sys.stderr)
         return 1 if failed else 0
-    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "publish", "bench", "submit", *_spine_ops.SPINE_CMDS):
+    if a.cmd in ("slice0", "arenas", "sciml", "optimum", "pde", "yardstick", "reliability", "publish", "bench", "submit", *_spine_ops.SPINE_CMDS):
         return _dispatch_arena_cmd(a.cmd, a)
     if a.cmd == "leaderboard":
         try:

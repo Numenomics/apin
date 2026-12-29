@@ -316,6 +316,58 @@ def cmd_v3_yardstick(args: argparse.Namespace) -> int:
     return 1 if report.status == "drifted" else 0
 
 
+def cmd_v3_reliability(args: argparse.Namespace) -> int:
+    """Compute G-theory reliability (G, Phi, SNR) and D-study diagnostics by profile."""
+    from apin_eval.g_theory import (
+        analyze_by_profile,
+        format_g_theory_report,
+        load_apin_run_v1_files,
+    )
+
+    try:
+        observations = load_apin_run_v1_files(
+            args.files,
+            metric=args.metric,
+            arena=args.arena,
+            baseline_method=args.baseline_method,
+        )
+        if not observations:
+            print("error: no apin.run.v1 observations found in the specified path(s)", file=sys.stderr)
+            return 2
+
+        notes: list[str] = []
+        if args.metric == "open_score":
+            notes.append(
+                "Per-seed open_score is computed from per-seed seed_bias_ess and wall_s; "
+                "averages may differ from published cell-level open_score (which uses pooled debiased_bias_ess and median_wall_s)."
+            )
+        higher_is_better = False if args.metric == "raw" else True
+        reports = analyze_by_profile(
+            observations,
+            metric=args.metric,
+            seed_structure=args.seed_structure,
+            higher_is_better=higher_is_better,
+            baseline_failure_policy=getattr(args, "baseline_failure_policy", "censor"),
+            thresholds=tuple(args.thresholds),
+            target_cost_ratio=args.target_cost_ratio,
+            top_k_values=tuple(args.top_k or ()),
+            n_bootstrap=args.bootstrap,
+            bootstrap_seed=args.seed,
+            notes=notes,
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    ordered = list(reports.values())
+    if args.json_output:
+        payload = {"profiles": [r.to_dict() for r in ordered]}
+        print(json.dumps(payload, indent=2, allow_nan=False))
+    else:
+        print(format_g_theory_report(ordered))
+    return 0
+
+
 def _is_compatible_contract(
     arena: str,
     output_contract: str,
