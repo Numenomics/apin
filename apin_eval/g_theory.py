@@ -765,7 +765,7 @@ def _fit_profiled_reml_core(
     bounds = [(0.0, psi_upper)] * k_blocks
 
     best_dev = math.inf
-    best_lam = lam_warm
+    best_psi = psi_warm.copy()
     best_converged = False
 
     for x0 in starts:
@@ -777,13 +777,59 @@ def _fit_profiled_reml_core(
             bounds=bounds,
             options={"ftol": 1e-11, "gtol": 1e-7, "maxiter": 400},
         )
-        if math.isfinite(res.fun) and res.fun < best_dev:
-            best_dev = float(res.fun)
-            best_lam = np.expm1(np.maximum(res.x, 0.0))
-            best_converged = bool(res.success)
+        if not math.isfinite(res.fun):
+            continue
+        fun = float(res.fun)
+        ok = bool(res.success)
+        # Never let an unconverged start overwrite a converged one on float roundoff noise.
+        if (
+            fun < best_dev - 1e-6
+            or (abs(fun - best_dev) <= 1e-6 and ok and not best_converged)
+            or (ok == best_converged and fun < best_dev)
+        ):
+            best_dev = fun
+            best_psi = np.clip(res.x, 0.0, psi_upper)
+            best_converged = ok
+
+    best_lam = np.expm1(best_psi)
+    bound_hit = bool(np.any(best_lam >= 0.99 * _LAMBDA_UPPER_BOUND))
+
+    # If L-BFGS-B hit line-search noise at extreme condition numbers (e.g. near-noiseless
+    # lambda ~ 1e10 across different BLAS implementations), polish with derivative-free Powell
+    # and verify KKT stationarity in psi-space.
+    if not best_converged and not bound_hit:
+        def _obj_only_psi(psi: np.ndarray) -> float:
+            psi_pos = np.clip(psi, 0.0, psi_upper)
+            d_val, _, _, _ = _eval(np.expm1(psi_pos))
+            return d_val
+
+        res_p = minimize(
+            _obj_only_psi,
+            best_psi,
+            method="Powell",
+            bounds=bounds,
+            options={"ftol": 1e-10, "xtol": 1e-7, "maxiter": 400},
+        )
+        if math.isfinite(res_p.fun) and float(res_p.fun) <= best_dev + 1e-8:
+            best_dev = float(res_p.fun)
+            best_psi = np.clip(res_p.x, 0.0, psi_upper)
+            best_lam = np.expm1(best_psi)
+            bound_hit = bool(np.any(best_lam >= 0.99 * _LAMBDA_UPPER_BOUND))
+        if not bound_hit:
+            _, g_lam_chk, _, _ = _eval(best_lam)
+            g_psi_chk = g_lam_chk * np.exp(best_psi)
+            proj_grad = np.empty_like(g_psi_chk)
+            for idx_k in range(k_blocks):
+                if best_psi[idx_k] <= 1e-12:
+                    proj_grad[idx_k] = min(0.0, float(g_psi_chk[idx_k]))
+                elif best_psi[idx_k] >= psi_upper - 1e-12:
+                    proj_grad[idx_k] = max(0.0, float(g_psi_chk[idx_k]))
+                else:
+                    proj_grad[idx_k] = float(g_psi_chk[idx_k])
+            if bool(res_p.success) and float(np.max(np.abs(proj_grad))) <= 1e-3:
+                best_converged = True
 
     dev, _, beta_s, sigma_e_s = _eval(best_lam)
-    bound_hit = bool(np.any(best_lam >= 0.99 * _LAMBDA_UPPER_BOUND))
     converged = best_converged and not bound_hit
     var_scale = y_scale**2
     sigma_e_sq = float(sigma_e_s * var_scale)
