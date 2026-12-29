@@ -8,12 +8,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import export_v05_apin_release as export
+import export_v08_apin_release as export_v08
 
 
 class Paper18ExportTests(unittest.TestCase):
     @unittest.skipUnless(Path("/usr/bin/python3").exists(), "system Python unavailable")
     def test_stdlib_export(self):
         subprocess.run(["/usr/bin/python3", "-IS", export.__file__, "--check"], env={}, check=True)
+        subprocess.run(["/usr/bin/python3", "-IS", export_v08.__file__, "--check"], env={}, check=True)
 
     def test_strict_is_automatic_for_package_defaults_and_optional_for_archives(self):
         doc = {
