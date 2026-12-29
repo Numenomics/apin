@@ -268,6 +268,16 @@ h2 {
 .alert {
   color: var(--num-clay);
 }
+.caution {
+  color: var(--num-copper);
+}
+.good {
+  color: var(--num-moss);
+}
+h3 {
+  margin: 30px 0 0;
+  font: 600 20px/1.2 var(--num-serif);
+}
 .scroll {
   overflow-x: auto;
   scrollbar-width: thin;
@@ -291,6 +301,10 @@ h2 {
 }
 .mark.own {
   background: var(--num-plum);
+}
+.mark.native {
+  background: var(--num-moss);
+  clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
 }
 .mark.own2 {
   border: 2.5px solid var(--num-plum);
@@ -377,6 +391,9 @@ button.row:hover {
 .row small .alert {
   color: var(--num-clay);
 }
+.row small .caution {
+  color: var(--num-copper);
+}
 .quiet {
   color: var(--num-body);
 }
@@ -454,6 +471,315 @@ button.row:hover {
   padding: 4px 0 26px;
 }
 
+/* What the modes mean, above the results */
+.modes {
+  margin-top: 24px;
+}
+.modes dl,
+.terms {
+  margin: 0;
+}
+.modes dl > div {
+  display: grid;
+  grid-template-columns: 13.5rem 1fr;
+  gap: 2px 20px;
+  padding: 5px 0;
+}
+.modes dt,
+.terms dt {
+  font-weight: 700;
+}
+.modes dt {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+.modes dd,
+.terms dd {
+  margin: 0;
+  color: var(--num-body);
+}
+.explain {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 48px;
+}
+.explain h3 {
+  margin-top: 16px;
+}
+.explain ol {
+  margin: 10px 0 0;
+  padding-left: 1.2em;
+}
+.explain li + li {
+  margin-top: 6px;
+}
+
+/* Diagnostics: the words, then one question per column */
+.terms {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 40px;
+  margin-top: 16px;
+}
+.footnote {
+  max-width: 88ch;
+  margin-top: 10px;
+  font-size: 15px;
+  color: var(--num-body);
+}
+.swatch {
+  width: 22px;
+  height: 14px;
+}
+.swatch.clean,
+.shaded td.clean {
+  background: color-mix(in srgb, var(--shade) 62%, transparent);
+}
+.swatch.near,
+.shaded td.near {
+  background: var(--num-copper-wash);
+}
+.swatch.far,
+.shaded td.far {
+  background: var(--num-clay-wash);
+}
+.shaded td.near small {
+  color: var(--num-copper);
+}
+.shaded td.far small {
+  color: var(--num-clay);
+}
+.swatch.partial,
+.shaded td.partial {
+  background: var(--num-wash);
+}
+.shaded thead th small {
+  display: block;
+  margin-top: 3px;
+  font-size: 13px;
+  font-weight: 400;
+}
+.health td.silent {
+  min-width: 132px;
+  background: none;
+}
+.sign {
+  font-size: 0.72em;
+}
+/* The sign hangs in the cell padding, so it does not widen the column. */
+.shaded td .sign {
+  margin: 0 3px 0 -9px;
+}
+.sign.far {
+  color: var(--num-clay);
+}
+.sign.near {
+  color: var(--num-copper);
+}
+
+/* One model, opened */
+.drawer {
+  padding: 14px 0 34px;
+}
+.drawer-head p {
+  max-width: 88ch;
+}
+.drawer-head p + p {
+  margin-top: 8px;
+}
+.tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 8px;
+  border-radius: 3px;
+  font-weight: 700;
+  font-size: 15px;
+}
+.tag.standard {
+  color: var(--num-moss);
+  background: var(--num-moss-wash);
+}
+.tag.rotated {
+  color: var(--num-copper);
+  background: var(--num-copper-wash);
+}
+.tag.sealed {
+  color: var(--num-plum);
+  background: var(--num-plum-wash);
+}
+.panes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 22px;
+  margin-top: 18px;
+  border-bottom: 1px solid var(--num-line);
+}
+.panes button {
+  margin-bottom: -1px;
+  padding: 5px 0;
+  color: var(--num-body);
+  border-bottom: 2px solid transparent;
+}
+.panes button::after {
+  content: attr(data-w);
+  display: block;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: 700;
+}
+.panes [aria-pressed="true"] {
+  color: var(--num-ink);
+  font-weight: 700;
+  border-color: var(--num-plum);
+}
+.drawer .seg {
+  margin-top: 12px;
+}
+.plain.metrics {
+  font-size: 15px;
+}
+.metrics thead tr:first-child th {
+  padding-bottom: 0;
+  text-align: left;
+  font-weight: 700;
+}
+.metrics th,
+.metrics td {
+  padding-right: 11px;
+}
+.metrics tbody th:first-child,
+.metrics thead > tr > :first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--num-paper);
+}
+.metrics thead td {
+  border: 0;
+}
+.metrics tbody td {
+  vertical-align: top;
+}
+.metrics .edge-left {
+  padding-left: 15px;
+}
+.metrics th small {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--num-body);
+  font-size: 14px;
+}
+.metrics th small .mark {
+  width: 10px;
+  height: 10px;
+}
+
+/* Model source */
+.play {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 18px;
+}
+.play span {
+  color: var(--num-body);
+}
+.action {
+  padding: 7px 12px;
+  border-radius: 4px;
+  background: var(--num-plum);
+  color: var(--num-on-accent);
+  font-weight: 500;
+  text-decoration: none;
+}
+.action:hover {
+  background: var(--num-ink);
+  color: var(--num-paper);
+}
+.codes {
+  display: grid;
+  gap: 18px 24px;
+  margin-top: 18px;
+}
+.codes-2 {
+  grid-template-columns: 1fr 1fr;
+}
+.code {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+}
+.code figcaption {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding-bottom: 6px;
+}
+.code figcaption a {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.code figcaption button {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--num-edge);
+  border-radius: 4px;
+  font-size: 15px;
+}
+.code figcaption button:hover {
+  background: var(--num-wash);
+}
+.code pre {
+  flex: 1;
+  max-height: 34rem;
+  margin: 0;
+  padding: 14px 16px;
+  overflow: auto;
+  scrollbar-width: thin;
+  background: var(--num-sheet);
+  border: 1px solid var(--num-line);
+  font: 13.5px/1.55 var(--num-mono);
+  tab-size: 2;
+}
+.code code {
+  font: inherit;
+}
+.tok-comment {
+  color: var(--num-muted);
+  font-style: italic;
+}
+.tok-keyword {
+  color: var(--num-plum);
+}
+.tok-type {
+  color: var(--num-moss);
+}
+.tok-number {
+  color: var(--num-copper);
+}
+.sealed-card {
+  max-width: 62ch;
+  margin-top: 18px;
+  padding: 16px 20px;
+  background: var(--num-wash);
+}
+.sealed-card b {
+  font: 600 20px var(--num-serif);
+}
+.sealed-card button {
+  margin-top: 8px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 /* Shaded tables */
 table {
   width: 100%;
@@ -522,10 +848,6 @@ th {
 .dagger {
   color: var(--num-clay);
   font-weight: 700;
-}
-/* The mark hangs in the cell padding, so it does not widen the column. */
-.shaded td .dagger {
-  margin: 0 3px 0 -9px;
 }
 .shaded .divide {
   border-left: 10px solid var(--num-paper);
@@ -628,6 +950,13 @@ details p {
 }
 .facts dd {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.facts dd small {
+  display: block;
+  color: var(--num-body);
+  font-size: 14px;
 }
 
 /* Paired differences around zero */
@@ -732,6 +1061,14 @@ details p {
   }
 }
 @container (width < 760px) {
+  .codes-2,
+  .explain,
+  .terms {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .modes dl > div {
+    grid-template-columns: 1fr;
+  }
   .tabs {
     flex-wrap: nowrap;
     overflow-x: auto;

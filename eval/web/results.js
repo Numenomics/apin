@@ -426,7 +426,8 @@ const EvalResults = (() => {
       ? (cell.diag_clean === false ? false : null)
       : (cell.diag_clean ?? convergence(out.max_rhat, out.divs));
     out.evals = posNum(apin?.evals) ?? posNum(cell.evals) ?? out.evals;
-    for (const key of ["n_rel", "diag_clean", "rung", "bias_ess", "pareto_k", "kish_ess"])
+    for (const key of ["n_rel", "diag_clean", "rung", "bias_ess", "pareto_k", "kish_ess",
+      "min_ess_bulk", "min_ess_tail", "compile_s", "ebfmi", "reliability", "referee"])
       if (seeds[key]) out.seeds[key] = seeds[key];
     if (seeds.diag_clean) out.gate = diagnosticGate(seeds.diag_clean, divsUnreported);
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
@@ -684,6 +685,77 @@ const EvalResults = (() => {
       }
     }
     return { runs, clean, warnings, unwarned, all: wilson(unwarned, runs), amongClean: wilson(unwarned, clean) };
+  }
+
+  // The limits this report uses for R-hat: the usual strict one and the one behind "clean".
+  const RHAT = { strict: 1.01, clean: 1.05 };
+  const unreported = (m) => Boolean(m?.divs_unreported || m?.apin?.divs_unreported);
+  // Referee sizes as readers meet them. A run below Standard but above nothing is suspect.
+  const tiers = { Precision: "Precision", Standard: "Standard", Intermediate: "Suspect", Exploratory: "Suspect", none: "Failed", Fail: "Failed" };
+  const tierOf = (rung) => tiers[rung] ?? "Not scored";
+
+  /* Every recorded run of one cell, with null where the release has no value.
+   * `state` is what the diagnostics say: "far" did not converge, "near" converged with some
+   * divergences, "clean" passed, and "partial" converged but reports no divergences at all. */
+  function runsOf(m) {
+    const seeds = m?.seeds;
+    if (!seeds || Array.isArray(seeds)) return [];
+    const lists = Object.values(seeds).filter(Array.isArray);
+    const statuses = Array.isArray(seeds.status) ? seeds.status : [m.status].flat();
+    return Array.from({ length: Math.max(0, ...lists.map((x) => x.length)) }, (_, i) => {
+      const at = (key) => (Array.isArray(seeds[key]) ? seeds[key][i] ?? null : null);
+      const [rhat, divs, pareto, clean] = [finiteNum(at("max_rhat")), finiteNum(at("divs")), finiteNum(at("pareto_k")), at("diag_clean")];
+      const rung = at("rung"), bias = finiteNum(at("bias_ess"));
+      const wall = finiteNum(at("time_s")) ?? finiteNum(at("wall_s"));
+      const rate = (key) => { const x = finiteNum(at(key)); return x != null && wall > 0 ? x / wall : null; };
+      const ok = ["ok", "unverified"].includes(statuses[i] ?? "ok");
+      const far = rhat != null ? rhat > RHAT.clean : clean === false && !(divs > 0);
+      const state = !ok ? "failed" : far ? "far" : divs > 0 || clean === false ? "near"
+        : clean === true && !unreported(m) ? "clean" : rhat != null ? "partial" : null;
+      const silent = state === "clean" && ((rung != null && iidSize(rung, m.n_draws) < cellSizes(m).Exploratory) || (bias != null && bias <= 2));
+      return {
+        seed: at("seed") ?? i, status: statuses[i] ?? "ok", ok, rhat, divs, pareto, clean, rung, bias, wall, state,
+        tier: tierOf(rung), n: rung == null ? null : iidSize(rung, m.n_draws),
+        bulk: finiteNum(at("min_ess_bulk")), tail: finiteNum(at("min_ess_tail")),
+        bulkRate: rate("min_ess_bulk"), tailRate: rate("min_ess_tail"), biasRate: rate("bias_ess"),
+        compile: finiteNum(at("compile_s")), ebfmi: finiteNum(at("ebfmi")), kish: finiteNum(at("kish_ess")), referee: at("referee"),
+        flag: silent ? "silent_fail" : state === "clean" ? "clean" : ["far", "near", "failed"].includes(state) ? "flagged" : null,
+      };
+    });
+  }
+
+  /* The separate questions behind "did it work?", each as k of the n runs that answer it.
+   * Convergence, divergences and accuracy never share one fraction. An unfinished run answers
+   * no to all of them. */
+  function breakdown(cells) {
+    const present = cells.filter((m) => outcome(m) !== "missing");
+    const runs = present.flatMap(runsOf);
+    const count = (key, pass) => {
+      if (runs.every((x) => x[key] == null)) return { k: 0, n: 0 };
+      const seen = runs.filter((x) => x[key] != null || !x.ok);
+      return { k: seen.filter((x) => x.ok && pass(x[key])).length, n: seen.length };
+    };
+    const rhats = runs.map((x) => x.rhat).filter((x) => x != null);
+    const divs = runs.map((x) => x.divs).filter((x) => x != null);
+    const state = !runs.length ? null : ["failed", "far", "near", "partial", "clean"].find((x) => runs.some((run) => run.state === x)) ?? null;
+    const converged = count("rhat", (x) => x <= RHAT.clean);
+    const verdicts = cleanRuns(present), stopped = runs.filter((x) => !x.ok && x.clean == null).length;
+    const clean = { k: verdicts.k, n: verdicts.n && verdicts.n + stopped }, { warnings } = diagnosticHealth(present);
+    return {
+      runs: runs.length, state,
+      completed: { k: runs.filter((x) => x.ok).length, n: runs.length },
+      strict: count("rhat", (x) => x <= RHAT.strict),
+      converged,
+      // One fraction for a small cell: convergence, or the release's own verdict where R-hat is missing.
+      headline: converged.n ? converged : clean.n ? clean : { k: runs.length - warnings - stopped, n: (warnings || stopped) && runs.length },
+      divergenceFree: count("divs", (x) => x === 0),
+      clean,
+      accurate: count("rung", (x) => ["Precision", "Standard"].includes(x)),
+      silent: diagnosticHealth(present.filter((m) => !unreported(m))).amongClean,
+      divergences: divs.length ? divs.reduce((a, b) => a + b, 0) : null,
+      worstRhat: rhats.length ? Math.max(...rhats) : null,
+      unreported: present.some(unreported),
+    };
   }
 
   // Only raw speed needs a convergence guard. Accuracy and throughput are measured directly.
@@ -1278,19 +1350,32 @@ const EvalResults = (() => {
       gpu_hier_500g_20k: 507,
     }),
   );
+  // The same models written directly in `.num`, one Cascade run each, in the shape of the other cells.
+  // Their wall time already includes compiling.
+  const nativeCells = (block) => new Map((block?.cases ?? []).map((c) => [c.target, {
+    ...c, access_contract: "native", bias_ess_per_1k_evals: c.evals > 0 ? (c.bias_ess * 1000) / c.evals : null, n_draws: block.n_draws,
+    ess_bulk_per_s: c.min_ess_bulk_per_s, ess_tail_per_s: c.min_ess_tail_per_s, sample_s: c.sampling_s,
+    status: c.seeds?.status ?? "ok", wall_includes_compile: Boolean(block.wall_s_includes_compile),
+  }]));
   function benchmarkRows(data) {
     const uploadedSbi = sbiRowsFromBenchUpload(data);
     if (uploadedSbi) return uploadedSbi;
     const uploadedPfn = pfnRowsFromUpload(data);
     if (uploadedPfn) return uploadedPfn;
     const rows = [];
-    function add(target, suite, methods, dim) {
+    function add(target, suite, methods, dim, extra) {
       const [lane, split] = suite.split("/");
       const applied = /^(applied|textbook)/.test(split);
       const bnn = applied && (target.includes("bnn") || Object.values(methods).some((m) => m.predictive));
       if (lane.startsWith("gpu-")) {
         methods = Object.fromEntries(Object.entries(methods).map(([id, m]) => [id, { ...m, gpu: true }]));
       }
+      // walnutpie never emits divergence flags. Older releases stored that silence as zeros, which
+      // would credit it with divergence-free runs.
+      const walnut = methods.walnutpie;
+      if (walnut && !walnut.divs_unreported && [walnut.seeds?.divs ?? walnut.divs].flat().every((x) => !x))
+        methods = { ...methods, walnutpie: { ...walnut, divs: null, divs_unreported: true,
+          ...(walnut.seeds?.divs && { seeds: { ...walnut.seeds, divs: walnut.seeds.divs.map(() => null) } }) } };
       rows.push({
         target,
         lane,
@@ -1298,6 +1383,7 @@ const EvalResults = (() => {
         suite: lane.startsWith("gpu-") ? 2 : applied ? 1 : 0,
         methods,
         dim: dim ?? dimensions.get(target) ?? (Number(/_(\d+)d$/.exec(target)?.[1]) || null),
+        ...extra,
       });
     }
     if (data.schema_version === "v3.2-colab-gpu-t4") {
@@ -1319,12 +1405,20 @@ const EvalResults = (() => {
     }
     const release = normalizeRelease(data);
     if (!["apin_case_summary", BAKEOFF_FORMAT].includes(release.source_format)) return [];
+    const native = nativeCells(release.full_native);
     for (const t of release.paper_evals?.targets ?? []) {
       add(
         t.target,
         t.suite,
         Object.fromEntries(Object.entries(t.methods).map(([id, cell]) => [id, cell.apin])),
         t.dim,
+        {
+          source: t.suite,
+          ...(t.parity_receipt && { parity_receipt: t.parity_receipt }),
+          ...(t.thermal_audit && { thermal_audit: t.thermal_audit }),
+          ...(t.sealed_holdout != null && { sealed_holdout: t.sealed_holdout }),
+          ...(native.has(t.target) && t.suite.startsWith("cpu-") && { native: native.get(t.target) }),
+        },
       );
     }
     const friends = release.friends;
@@ -1581,6 +1675,10 @@ const EvalResults = (() => {
     outcome,
     outcomeLabels,
     diagnosticHealth,
+    RHAT,
+    tierOf,
+    runsOf,
+    breakdown,
     wilson,
     candidatesFor,
     winners,

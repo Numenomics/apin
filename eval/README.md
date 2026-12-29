@@ -33,27 +33,46 @@ Use the seeds, draws, threads and timeout of the other `cpu-4` studies: the expo
 
 `web/` is plain HTML, CSS and JavaScript with no build step.
 
-- `results.js` reads releases and uploads and turns them into rows. It decides which tab a row belongs to (`sectionOf`), which methods are ours (`ownMethods`) and what counts as a clean run (`cleanRuns`).
+- `results.js` reads releases and uploads and turns them into rows. It decides which tab a row belongs to (`sectionOf`), which methods are ours (`ownMethods`) and what each run says about itself (`runsOf`, `breakdown`).
 - `charts.js` draws marks on one shared scale per measure.
+- `source.js` says where a model comes from: its provenance badge, how each sampler reaches it, its `.num` and `.stan` source, and the playground link. It decides that a target is held out before it looks at any source.
 - `app.js` holds the page state and renders one tab at a time.
 
 Every tab has the same order: tabs, one bar with the measure and the scope, Results, then Diagnostics. A measure or thread count that a tab lacks is disabled in place, so nothing moves. The page starts on Bias-ESS per second with four threads. If a tab lacks the selected measure or thread count, it selects the first available option.
 
 | Tab | Main measure | Also shown |
 | --- | --- | --- |
-| Overview, Synthetic, PosteriorDB, Applied & Textbook, BNN | Bias-ESS per second, per 1,000 evaluations, or per run | clean runs; predictions for BNN |
+| Overview, Synthetic, PosteriorDB, Applied & Textbook, BNN | Bias-ESS per second, per 1,000 evaluations, or per run | convergence, divergences and accuracy as separate columns; predictions for BNN |
 | GPU | Bias-ESS per second or per run | moment errors, time, R̂, ESS |
 | SBI & PFN | energy skill (SBI), energy score (PFN) | C2ST, log density, NLL, CRPS, time, 90% coverage |
 | Versions | Bias-ESS as a multiple of `nutpie` | clean runs |
 
+Select a model to open its drawer. **Detailed diagnostics** compares every sampler, then lists every seed of one sampler. **Model source** shows the public `.num` and `.stan` files with a link that opens the model in the playground.
+
 Rules the page keeps:
 
+- Convergence, divergences and accuracy never share one fraction. ▲ marks a cell where some runs did not converge, △ one where all converged and some draws diverged. An unfinished run counts against every column.
+- `walnutpie` emits no divergence flags, so its divergences and clean rate are “N/A †” in every release, including older ones that stored zeros.
 - White-box Cascade is always the light box and black-box the dark one, in both themes. A release that did not record its access contract shows plain “Cascade”.
 - A diagnostic that was not recorded shows a dash. It is never counted as a pass or a failure.
 - Ordinary ESS appears once a run records `median_min_ess_bulk` (and optionally `median_min_ess_tail`) per case and method in `apin.run.v1`. The exporter passes both through.
 - A paired risk contrast is shown only if it agrees with the Cascade result of the same release. Peers carried over from an older release keep contrasts against the older Cascade.
 - Versions are summarised within one suite and thread count, and a failed run counts as zero.
 - Development splits (dev, val, holdout) are not shown as groups.
+
+### Fields that light up on their own
+
+The v0.8.0 documents do not record these. The exporter and the drawer pass them through as soon as a run document has them: `seed_ebfmi`, `seed_compile_s`, `seed_referee` (each entry a `RunVerdict.to_json()`, whose `stats` hold T1 to T5), and `thermal_audit` (the output of `compute_thermal_audit`).
+
+### Model sources and held-out targets
+
+`web/data/model_sources.json` comes from `eval/scripts/export_public_model_sources.py`. It holds only the models that the script lists by name in `PUBLIC_MODELS`, read from files that git tracks. Data goes along when it is at most 24 KB, with 1-based Stan indexes changed to the 0-based ones of `.num`. A parity receipt is shown only while its hashes match both files.
+
+Held-out targets have scores on the page, but no source. The export fails if a private id, a held-out id or the text of a held-out file turns up in the bundle, or if a held-out result row in any file under `web/data` carries source or data. `export_v08_apin_release.py` (with and without `--check`), `scripts/check_repo_integrity.py` and `tests/test_public_model_sources.py` all run that check. To add a public model, add it to `PUBLIC_MODELS` and run:
+
+```bash
+python3 eval/scripts/export_public_model_sources.py
+```
 
 ## Auditability & independent verification
 

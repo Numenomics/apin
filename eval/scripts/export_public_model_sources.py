@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Export the public model sources that eval.numenomics.com shows beside each result.
+
+Writes ``eval/web/data/model_sources.json``: the ``.num`` and ``.stan`` text of every public
+CPU model in the published releases, a link to each file on GitHub, the shape of its data, the
+data itself where it is small enough for a playground link, and its BridgeStan parity receipt.
+
+Nothing sealed may enter this file or any other file the site serves. Three rules enforce that,
+and each one fails closed:
+
+* A model is exported only if it is listed in ``PUBLIC_MODELS`` below. Nothing is discovered.
+* A listed model is refused if any registry calls it a held-out target (``sealed_ids``).
+* The finished bytes are searched again for private ids, sealed ids and the text of sealed
+  files (``bundle_leaks``), and so is every other file under ``eval/web/data`` (``asset_leaks``).
+
+    python3 eval/scripts/export_public_model_sources.py           # write the bundle
+    python3 eval/scripts/export_public_model_sources.py --check   # compare it, write nothing
+
+``export_v08_apin_release.py`` calls ``build_bytes`` and ``asset_leaks`` for every export and
+check, ``scripts/check_repo_integrity.py`` calls ``problems``, and CI runs both.
+Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+from collections.abc import Iterable, Iterator
+from typing import Any, NamedTuple
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+WEB_DATA = ROOT / "eval" / "web" / "data"
+DEFAULT_OUT = WEB_DATA / "model_sources.json"
+SCHEMA = "apin.model_sources.v1"
+GITHUB = "https://github.com/Numenomics/apin/blob/main/"
+DATA_NOTES = "models/data/SOURCES.md"
+MAX_BYTES = 600_000
+MAX_INLINE_DATA_BYTES = 24 * 1024
+
+
+class Model(NamedTuple):
+    """One public model. Paths are relative to the repository root."""
+
+    target: str
+    num: str | None
+    stan: str
+    data: str | None = None
+    rebase: tuple[str, ...] = ()  # 1-based Stan index arrays that `.num` reads as 0-based
+    data_note: str | None = None
+
+
+def _posteriordb(name: str, data: str | None, rebase: tuple[str, ...] = (), note: str | None = None) -> Model:
+    return Model(f"pdb_{name}", f"models/num/{name}.num", f"models/{name}.stan",
+                 data and f"models/data/{data}.json", rebase, note)
+
+
+def _synthetic(name: str) -> Model:
+    folder = f"models/frontier/{name}"
+    return Model(name, f"models/num/{name}.num", f"{folder}/model.stan", f"{folder}/data.json",
+                 data_note="This file holds the unrotated case. Each benchmark run draws its own rotation A, b.")
+
+
+def _applied(name: str, module: str, num: bool = False) -> Model:
+    return Model(name, f"models/num/{name}.num" if num else None, f"apin_eval/{module}.py",
+                 data_note="The harness simulates the data and draws the rotation A, b for each run.")
+
+
+FETCHED = "The data set is fetched from posteriordb and is not redistributed here."
+PUBLIC_MODELS: tuple[Model, ...] = (
+    *(_synthetic(name) for name in (
+        "exact_bimodal_2d", "exact_multimodal_4d", "exact_student_t_4d", "exact_funnel_10d",
+        "ill_cond_gaussian_100d", "student_t_mix_10d")),
+    _posteriordb("eight_schools_centered", "eight_schools"),
+    _posteriordb("eight_schools_noncentered", "eight_schools"),
+    _posteriordb("gp_regr", "gp_pois_regr"),
+    _posteriordb("garch11", "garch"),
+    _posteriordb("low_dim_gauss_mix", "low_dim_gauss_mix"),
+    _posteriordb("blr", "sblrc"),
+    _posteriordb("diamonds", None, note=FETCHED),
+    _posteriordb("bym2_offset_only", None, note=FETCHED),
+    _posteriordb("varying_intercepts", "varying_intercepts", ("group",)),
+    _posteriordb("stochastic_volatility", "stochastic_volatility"),
+    _posteriordb("roaches_zinb", "roaches_zinb", ("building",)),
+    _posteriordb("r2d2m2_multilevel", "r2d2m2_multilevel", ("g1", "g2")),
+    _posteriordb("gdsem_heteroscedastic", "gdsem_heteroscedastic"),
+    _posteriordb("mv_regression_lkj", "mv_regression_lkj", ("group",)),
+    _posteriordb("multinomial_hier", "multinomial_hier", ("group", "y")),
+    *(_applied(name, "friends_v06", num=name != "friends_pk_ode_hier") for name in (
+        "friends_horseshoe_sparse", "friends_pk_ode_hier", "friends_meas_error_missing",
+        "friends_dyadic_network", "friends_weibull_survival", "friends_mrp_crossed_logistic",
+        "friends_hmm_regime")),
+    *(_applied(name, "friends_stan") for name in (
+        "friends_few_group_j4", "friends_ordinal_j5_k4", "friends_hmetad_sdt",
+        "friends_gp_lengthscale_funnel", "friends_bnn_xor_moons", "friends_breast_cancer_bnn",
+        "friends_digits_bnn")),
+)
+# Public models whose Stan program the harness writes at run time, so there is no file to show.
+GENERATED = {
+    name: "apin_eval/bnn_suite.py"
+    for name in ("bnn_sinusoidal_tanh3", "bnn_forest_fire_tanh3", "bnn_diabetes_tanh3")
+}
+STAN_TABLES = {
+    "apin_eval/friends_v06.py": "FRIENDS_V06_STAN_PROGRAMS",
+    "apin_eval/friends_stan.py": "FRIENDS_STAN_PROGRAMS",
+}
+
+
+# ---------------------------------------------------------------------------
+# What must never be published
+# ---------------------------------------------------------------------------
+
+# Held-out targets of the v0.8 suite. tests/test_public_model_sources.py keeps this set, the
+# exporter's, the viewer's (eval/web/source.js) and apin_eval/v08_suite.py equal.
+SEALED_IDS = frozenset((
+    "val_rotated_multidriver_funnel_16d",
+    "val_twisted_banana_12d",
+    "val_logistic_tail_bimodal_8d",
+    "holdout_crossed_hierarchy_20d",
+    "holdout_skew_anisotropic_64d",
+    "holdout_laplace_multimodal_10d",
+    "pdb_lotka_volterra",
+    "pdb_radon_variable_intercept_slope_noncentered",
+))
+_PRIVATE = re.compile(r"(?<![a-z0-9])(?:priv[_-]+[a-z0-9]|private[_-]+holdout|apin[_-]+private)", re.IGNORECASE)
+_SEALED_PREFIX = re.compile(r"^(?:pdb_)?(?:priv|private|val|holdout)_", re.IGNORECASE)
+# A result row may carry scores for a sealed target. It may not carry any of these.
+_SOURCE_KEYS = frozenset(("num", "stan", "source", "sources", "code", "data", "inline", "model_source", "stan_source",
+                          "num_source", "data_json"))
+
+
+def _bare(target: str) -> str:
+    return target.removeprefix("pdb_")
+
+
+def sealed_ids(root: pathlib.Path = ROOT) -> frozenset[str]:
+    """Every target some registry holds out: the sealed set plus all `val` and `holdout` entries."""
+    registry = json.loads((root / "apin_eval" / "split_registry.json").read_text(encoding="utf-8"))
+    held = {str(t["target_id"]) for t in registry["targets"]
+            if t.get("sealed_holdout") or str(t["split"]).startswith(("val", "holdout", "private"))}
+    if not held:
+        raise ValueError("split_registry.json names no held-out targets, so nothing can be checked against it")
+    names = {_bare(t) for t in held | SEALED_IDS}
+    return frozenset(names | {f"pdb_{n}" for n in names})
+
+
+def is_sealed(target: str, sealed: Iterable[str]) -> bool:
+    return target in sealed or bool(_SEALED_PREFIX.match(target)) or bool(_PRIVATE.search(target))
+
+
+def _walk(node: Any, path: str = "$") -> Iterator[tuple[str, str | None, Any]]:
+    """(path, key, value) for every value of a JSON document, keys included."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield f"{path}.{key}", str(key), value
+            yield from _walk(value, f"{path}.{key}")
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield f"{path}[{i}]", None, value
+            yield from _walk(value, f"{path}[{i}]")
+
+
+def _private_strings(document: Any) -> list[str]:
+    found = []
+    for path, key, value in _walk(document):
+        for text in (key, value):
+            if isinstance(text, str) and _PRIVATE.search(text):
+                found.append(f"private holdout id or path at {path[:120]}")
+                break
+    return found
+
+
+def _sealed_files(root: pathlib.Path, sealed: Iterable[str]) -> dict[str, str]:
+    """Text of each sealed model that this repository tracks, by path."""
+    out = {}
+    for name in sorted({_bare(t) for t in sealed}):
+        for path in (root / "models" / f"{name}.stan", root / "models" / "num" / f"{name}.num",
+                     *sorted((root / "models" / "frontier" / name).glob("*"))):
+            if path.is_file():
+                out[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
+    return out
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def bundle_leaks(data: bytes, *, root: pathlib.Path = ROOT) -> list[str]:
+    """Reasons why these bytes may not be published as model_sources.json. Empty means none."""
+    try:
+        bundle = json.loads(data)
+        models = bundle["models"]
+        entries = dict(models)
+    except (ValueError, KeyError, TypeError) as exc:
+        return [f"unreadable model source bundle: {exc!r}"]
+    sealed = sealed_ids(root)
+    allowed = {m.target for m in PUBLIC_MODELS} | set(GENERATED)
+    found = _private_strings(bundle)
+    found += [f"{t} is not on the public allowlist" for t in entries if t not in allowed]
+    found += [f"{t} is a held-out target" for t in entries if is_sealed(t, sealed)]
+    for path, key, value in _walk(bundle):
+        if key == "sealed_holdout":
+            found.append(f"sealed_holdout flag at {path}")
+        if isinstance(value, str):
+            tokens = set(re.findall(r"\w+", value)) | ({key} if key else set())
+            found += [f"held-out target {t} named at {path}" for t in sorted(tokens & sealed)]
+    texts = [_squash(e[lang]["text"]) for e in entries.values() for lang in ("num", "stan")
+             if isinstance(e.get(lang), dict) and isinstance(e[lang].get("text"), str)]
+    for name, text in _sealed_files(root, sealed).items():
+        body = _squash(text)
+        if len(body) >= 40 and any(body in t for t in texts):
+            found.append(f"the text of held-out file {name} is in the bundle")
+    return found
+
+
+def asset_leaks(data_dir: pathlib.Path = WEB_DATA, *, root: pathlib.Path = ROOT) -> list[str]:
+    """The same question for every file the site serves from its data directory."""
+    sealed = sealed_ids(root)
+    files = sorted(p for p in data_dir.rglob("*") if p.is_file() or p.is_symlink())
+    if not files:
+        return [f"{data_dir} holds no files to check"]
+    found: list[str] = []
+    for path in files:
+        name = path.relative_to(data_dir).as_posix()
+        if path.is_symlink() or path.suffix != ".json":
+            found.append(f"{name}: only regular .json files belong here")
+            continue
+        raw = path.read_bytes()
+        if _PRIVATE.search(name) or _PRIVATE.search(raw.decode("utf-8", errors="replace")):
+            found.append(f"{name}: private holdout id or path")
+        if name == DEFAULT_OUT.name:
+            found += [f"{name}: {x}" for x in bundle_leaks(raw, root=root)]
+            continue
+        try:
+            document = json.loads(raw)
+        except ValueError as exc:
+            found.append(f"{name}: unreadable JSON: {exc}")
+            continue
+        found += [f"{name}: {x}" for x in _private_strings(document)]
+        for where, _, node in _walk({"root": document}):
+            if not isinstance(node, dict):
+                continue
+            target = next((node[k] for k in ("target", "case_id", "model") if isinstance(node.get(k), str)), "")
+            if (node.get("sealed_holdout") is True or is_sealed(target, sealed)) and _SOURCE_KEYS & node.keys():
+                found.append(f"{name}: held-out target {target or '?'} carries "
+                             f"{sorted(_SOURCE_KEYS & node.keys())} at {where[:120]}")
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Building the bundle
+# ---------------------------------------------------------------------------
+
+def _tracked(root: pathlib.Path) -> frozenset[str]:
+    """Files under version control. Only those can be public, so git is required."""
+    done = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "models", "apin_eval"],
+                          capture_output=True, check=False)
+    names = frozenset(done.stdout.decode("utf-8").split("\0")) - {""}
+    if done.returncode or not names:
+        raise ValueError(f"git ls-files failed in {root}; cannot tell which sources are public")
+    return names
+
+
+def _stan_programs(path: pathlib.Path, table: str) -> dict[str, str]:
+    """A module-level dict of Stan programs, read without importing the module.
+
+    The programs are string constants joined with ``+``. Anything else is skipped, and a program
+    that cannot be resolved raises.
+    """
+    known: dict[str, str] = {}
+
+    def text(node: ast.expr) -> str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return text(node.left) + text(node.right)
+        if isinstance(node, ast.Name):
+            return known[node.id]
+        raise ValueError(f"{path.name}: not a string constant")
+
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        target = node.targets[0] if isinstance(node, ast.Assign) else getattr(node, "target", None)
+        value = getattr(node, "value", None)
+        if not isinstance(target, ast.Name) or value is None:
+            continue
+        if target.id == table:
+            return {ast.literal_eval(k): text(v) for k, v in zip(value.keys, value.values)}
+        try:
+            known[target.id] = text(value)
+        except (KeyError, ValueError):
+            pass
+    raise ValueError(f"{path.name} does not define {table}")
+
+
+def _shape(value: Any) -> str:
+    dims = []
+    while isinstance(value, list):
+        dims.append(f"{len(value):,}")
+        value = value[0] if value else None
+    return " × ".join(dims) if dims else f"{value:,}" if isinstance(value, int) else str(value)
+
+
+def _signature(num_text: str) -> set[str]:
+    """Names a `.num` model takes: its sizes and its arguments."""
+    head = re.search(r"\bmodel\s+\w+\s*(?:\[([^\]]*)\])?\s*\((.*?)\)\s*\{", num_text, re.DOTALL)
+    if not head:
+        raise ValueError("no `model name[sizes](arguments) {` header")
+    sizes = {part.split("=")[0].split()[-1] for part in (head[1] or "").split(",") if part.strip()}
+    return sizes | set(re.findall(r"(\w+)\s*:", head[2]))
+
+
+def _minus_one(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_minus_one(v) for v in value]
+    if not isinstance(value, int) or value < 1:
+        raise ValueError(f"expected a 1-based index, got {value!r}")
+    return value - 1
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _data_entry(model: Model, num_text: str | None, read: Any) -> dict[str, Any]:
+    if model.data is None:
+        return {"note": model.data_note, "url": GITHUB + (DATA_NOTES if model.data_note == FETCHED else model.stan)}
+    raw = read(model.data)
+    values = json.loads(raw)
+    entry: dict[str, Any] = {
+        "path": model.data, "url": GITHUB + model.data, "bytes": len(raw.encode("utf-8")),
+        "shape": [[name, _shape(value)] for name, value in values.items()],
+        **({"note": model.data_note} if model.data_note else {}),
+    }
+    if num_text is None:
+        return entry
+    missing = set(model.rebase) - values.keys()
+    if missing:
+        raise ValueError(f"{model.target}: no index arrays {sorted(missing)} in {model.data}")
+    wanted = _signature(num_text)
+    inline = {k: _minus_one(v) if k in model.rebase else v for k, v in values.items() if k in wanted}
+    if len(_compact(inline).encode("utf-8")) <= MAX_INLINE_DATA_BYTES:
+        entry["inline"] = inline
+        if model.rebase:
+            entry["rebased"] = list(model.rebase)
+    return entry
+
+
+def _parity(receipt: dict[str, Any] | None, num_text: str, stan_text: str) -> dict[str, Any] | None:
+    """The receipt's numbers, but only while it describes these two files."""
+    def digest(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    if receipt is None:
+        return None
+    if not (digest(num_text).startswith(receipt["num_sha256"]) and digest(stan_text).startswith(receipt["stan_sha256"])):
+        return {"stale": True}
+    if receipt.get("passed") is not True:
+        return None
+    return {k: receipt[k] for k in ("n_probes", "max_lp_rel_err", "max_grad_rel_err", "max_theta_err", "unc_dim")}
+
+
+def build(root: pathlib.Path = ROOT) -> dict[str, Any]:
+    tracked, sealed = _tracked(root), sealed_ids(root)
+
+    def read(rel: str) -> str:
+        path = root / rel
+        if rel not in tracked or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError(f"{rel} is not a regular file tracked by this repository")
+        return path.read_text(encoding="utf-8")
+
+    programs = {path: _stan_programs(root / path, table) for path, table in STAN_TABLES.items() if read(path)}
+    receipts_path = "models/num/parity_receipts.json"
+    receipts = json.loads(read(receipts_path))
+    by_case = {r["case_id"]: r for r in receipts["receipts"]}
+
+    models: dict[str, Any] = {}
+    for model in PUBLIC_MODELS:
+        if is_sealed(model.target, sealed) or model.target in models:
+            raise ValueError(f"{model.target} is held out or listed twice")
+        num = read(model.num) if model.num else None
+        stan = programs[model.stan][model.target] if model.stan in programs else read(model.stan)
+        parity = _parity(by_case.get(model.target), num, stan) if num is not None else None
+        models[model.target] = {
+            **({"num": {"path": model.num, "url": GITHUB + model.num, "text": num}} if num is not None else {}),
+            "stan": {"path": model.stan, "url": GITHUB + model.stan, "text": stan},
+            "data": _data_entry(model, num, read),
+            **({"parity": parity} if parity else {}),
+        }
+    for target, path in GENERATED.items():
+        read(path)
+        if is_sealed(target, sealed):
+            raise ValueError(f"{target} is held out")
+        models[target] = {"generated": {"path": path, "url": GITHUB + path}}
+    return {
+        "schema": SCHEMA,
+        "parity": {
+            "url": GITHUB + receipts_path, "bridgestan": receipts["bridgestan_version"],
+            "propto": False, "jacobian": True,
+        },
+        "models": models,
+    }
+
+
+def build_bytes(root: pathlib.Path = ROOT) -> bytes:
+    """The finished bundle. Raises instead of returning anything that fails the leak check."""
+    bundle = build(root)
+    models = bundle.pop("models")
+    # One line per model keeps the file small and its diffs readable.
+    rows = ",\n".join(f"{_compact(target)}:{_compact(entry)}" for target, entry in models.items())
+    data = f'{_compact(bundle)[:-1]},"models":{{\n{rows}\n}}}}\n'.encode()
+    if len(data) >= MAX_BYTES:
+        raise ValueError(f"model sources are {len(data):,} bytes; they must stay below {MAX_BYTES:,}")
+    found = bundle_leaks(data, root=root)
+    if found:
+        raise ValueError("model sources failed the zero-leak check: " + "; ".join(found[:5]))
+    return data
+
+
+def problems(root: pathlib.Path = ROOT) -> list[str]:
+    """Everything wrong with the published assets: leaks first, then a stale or missing bundle."""
+    try:
+        found = asset_leaks(root / "eval" / "web" / "data", root=root)
+        expected = build_bytes(root)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return [f"model sources cannot be built: {exc}"]
+    path = root / "eval" / "web" / "data" / DEFAULT_OUT.name
+    if not path.is_file() or path.read_bytes() != expected:
+        found.append(f"{path} does not match its sources; run eval/scripts/export_public_model_sources.py")
+    return found
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Export the public model sources shown by the evaluation viewer.")
+    parser.add_argument("--check", action="store_true", help="compare the bundle with its sources and write nothing")
+    args = parser.parse_args(argv)
+    if args.check:
+        found = problems()
+    else:
+        try:
+            data = build_bytes()
+            DEFAULT_OUT.write_bytes(data)
+            found = asset_leaks()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            found = [str(exc)]
+    if found:
+        for item in found:
+            print(f"model sources: {item}", file=sys.stderr)
+        return 1
+    print(f"OK {DEFAULT_OUT} ({DEFAULT_OUT.stat().st_size:,} bytes, no held-out sources)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
