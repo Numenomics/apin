@@ -38,6 +38,7 @@ from apin_eval.referee_v2 import (
     build_exact_referee,
     conformal_threshold,
     evaluate_replicates,
+    fit_linear_calib_stats,
     kaplan_meier_rmst,
     rank_methods,
     rung_ladder,
@@ -357,3 +358,128 @@ def test_null_table_does_not_depend_on_core_count(monkeypatch) -> None:
         t = ref.calibrate_null(_canonical_target("exact_bimodal_2d").sample_exact, n_null=[20, 21, 33, 40], seed=5)
         tables.append(np.vstack([*t.null_stats, t.thresholds]))
     assert all(np.array_equal(tables[0], t) for t in tables[1:])
+
+
+def test_high_d_linear_whitener_no_hotelling_leverage_bias() -> None:
+    """High-D (D=200, N=1800) regression test for T5 linear-whitener Hotelling leverage.
+
+    Verifies both paths:
+    1. Precomputed full-sample `calib_lin_stats` (via corr / cov / whitener + radial_thr).
+    2. Un-precomputed `calib_lin_stats=None` with disjoint (ref_calib, ref_eval, null_chains)
+       and `ref_thresh=null_x` (automatic Ledoit-Wolf shrinkage when M < 10 * D).
+    In both cases, out-of-sample draws match the null distribution (`linear_radial_gt_q95 ~ 0.05`)
+    and pass `T5_domain` / `Precision`, while a material scale-shrink defect fails `Precision`.
+    """
+    from apin_eval.mmd import AsinhTransform
+
+    rng = np.random.default_rng(202604)
+    d = 200
+    # Correlated 200D Gaussian (block-AR1 correlation rho=0.6) so whitening is non-trivial.
+    idx = np.arange(d)
+    cov_true = 0.6 ** np.abs(idx[:, None] - idx[None, :])
+    chol = np.linalg.cholesky(cov_true)
+
+    def sample(n: int) -> np.ndarray:
+        return rng.standard_normal((n, d)) @ chol.T
+
+    full_a = sample(48_000)
+    asinh_fit = AsinhTransform.fit(full_a)
+    a_full = asinh_fit.transform(full_a)
+    asinh_stats = {
+        "medians": asinh_fit.medians,
+        "scales": asinh_fit.scales,
+        "is_constant": asinh_fit.is_constant,
+        "center": a_full.mean(axis=0),
+        "cov": np.atleast_2d(np.cov(a_full, rowvar=False)),
+    }
+    lin_fit = fit_linear_calib_stats(full_a, asinh=asinh_fit)
+
+    # Thinned directly from full_a (8 chains x 225 = 1800, D/N = 0.111) + independent pool_b.
+    a_chains = full_a.reshape(8, 6000, d)[:, ::26, :][:, :225, :]
+    pool_b = sample(8 * 225)
+
+    # Path 1: Precomputed full-sample asinh_stats + lin_stats (corr + scale + radial_thr).
+    ref_pre = RefereeV2.build(
+        case_id="synth_hd_pre",
+        n_draws=1000,
+        ref_calib=a_chains.reshape(-1, d),
+        ref_eval=a_chains[:4].reshape(-1, d),
+        null_sampler=block_bootstrap_sampler(a_chains[4:]),
+        secret=SECRET,
+        n_null=120,
+        null_seed=11,
+        shared_reference=False,
+        calib_asinh_stats=asinh_stats,
+        calib_lin_stats={
+            "scale": lin_fit["scale"],
+            "corr": lin_fit["corr"],
+            "radial_thr": lin_fit["radial_thr"],
+        },
+    )
+
+    # Path 2: No calib_lin_stats -> disjoint (calib, eval, null) + ref_thresh=null_x (auto-shrink).
+    ref_disjoint = RefereeV2.build(
+        case_id="synth_hd_disjoint",
+        n_draws=1000,
+        ref_calib=a_chains[:2].reshape(-1, d),
+        ref_eval=a_chains[2:5].reshape(-1, d),
+        ref_thresh=a_chains[5:].reshape(-1, d),
+        null_sampler=block_bootstrap_sampler(a_chains[5:]),
+        secret=SECRET,
+        n_null=120,
+        null_seed=11,
+        shared_reference=False,
+        calib_asinh_stats=asinh_stats,
+        shrink_cov=False,  # RefereeV2 must still auto-shrink lin_whitener since 450 < 10*200
+    )
+
+    for label, ref in (("precomputed", ref_pre), ("disjoint", ref_disjoint)):
+        assert ref.null is not None and np.all(np.isfinite(ref.null.thresholds))
+        lin95_vals = []
+        t5_passes = []
+        prec_passes = []
+        for i in range(10):
+            x = pool_b[rng.choice(len(pool_b), size=1000, replace=False)]
+            v = ref.evaluate_run(x)
+            dom = ref._domain_per_draw(x, ref.transform.transform(x)).mean(axis=0)  # noqa: SLF001
+            lin95_vals.append(float(dom[5]))
+            t5_passes.append(v.stats["T5_domain"] <= ref.null.thresholds[-1, 4])
+            prec_passes.append(v.rung_passes["Precision"])
+        mean_lin95 = float(np.mean(lin95_vals))
+        assert 0.025 <= mean_lin95 <= 0.080, f"{label}: pool_b linear_radial_gt_q95={mean_lin95:.4f} inflated"
+        assert sum(t5_passes) >= 9, f"{label}: T5_domain pass rate {sum(t5_passes)}/10 < 9/10"
+        assert sum(prec_passes) >= 8, f"{label}: Precision pass rate {sum(prec_passes)}/10 < 8/10"
+
+        # Material defect (0.85x scale shrink) must still fail Precision.
+        x_def = 0.85 * pool_b[:1000]
+        v_def = ref.evaluate_run(x_def)
+        assert not v_def.rung_passes["Precision"], f"{label}: 0.85x scale-shrink defect passed Precision"
+
+    # Also verify calib_lin_stats accepts 'cov' and 'whitener' keys cleanly.
+    ref_cov = RefereeV2.build(
+        case_id="synth_hd_cov",
+        n_draws=100,
+        ref_calib=a_chains[:2].reshape(-1, d),
+        ref_eval=a_chains[2:5].reshape(-1, d),
+        null_sampler=block_bootstrap_sampler(a_chains[5:]),
+        secret=SECRET,
+        n_null=20,
+        null_seed=12,
+        shared_reference=False,
+        calib_asinh_stats=asinh_stats,
+        calib_lin_stats={"scale": lin_fit["scale"], "cov": lin_fit["corr"]},
+    )
+    ref_wh = RefereeV2.build(
+        case_id="synth_hd_wh",
+        n_draws=100,
+        ref_calib=a_chains[:2].reshape(-1, d),
+        ref_eval=a_chains[2:5].reshape(-1, d),
+        null_sampler=block_bootstrap_sampler(a_chains[5:]),
+        secret=SECRET,
+        n_null=20,
+        null_seed=12,
+        shared_reference=False,
+        calib_asinh_stats=asinh_stats,
+        calib_lin_stats={"scale": lin_fit["scale"], "whitener": lin_fit["whitener"]},
+    )
+    np.testing.assert_allclose(ref_cov._lin_whitener, ref_wh._lin_whitener, rtol=1e-10, atol=1e-10)  # noqa: SLF001
