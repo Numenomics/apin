@@ -1519,6 +1519,7 @@ def _run_peer(
             worker_cpu=cb.cpus[0] if cb.cpus else None,
             config_file=cb.numenomics_config,
             whitebox=_numenomics_mode(m),
+            dim=int(pdb.dim) if pdb is not None else None,
         )
         diag_raw = out.get("diagnostics")
         ir_compile_s = (
@@ -1841,7 +1842,6 @@ def run_worker(
 
     from datetime import datetime, timezone
 
-    started_at = datetime.now(timezone.utc).isoformat()
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
     sid = (
@@ -1855,7 +1855,7 @@ def run_worker(
     refs = RefereeCache(shard_doc)
 
     # Anti-P0-1: for private holdout plans, verify pack manifest_sha256 and atomically record
-    # the pre-run evaluation ledger entry BEFORE any calibration or sampling begins.
+    # the pre-run evaluation ledger entry BEFORE started_at / calibration / sampling begins.
     is_private_shard = bool(shard_doc.get("private_pack")) or any(
         str(d.get("case_id", "")).startswith("priv_") for d in shard_doc.get("cells") or ()
     )
@@ -1893,9 +1893,12 @@ def run_worker(
                 "plan_id": str(shard_doc["plan_id"]),
                 "pack_id": pack.pack_id,
                 "manifest_sha256": pack.manifest_sha256,
+                "shard": int(shard_doc.get("shard", 0)),
                 "phase": "pre_run",
             },
         )
+
+    started_at = datetime.now(timezone.utc).isoformat()
 
     with pinned_to([pair[0]]):
         before = probe()
@@ -2466,20 +2469,50 @@ def collect(
                 if seal_shards
                 else verify_raw_shard_checksums(shard_dir, expected_files=expected_shard_files)
             )
-            sealed_shard_indices = {
-                entry.shard for entry in checksum_manifest.files.values() if entry.shard is not None
-            }
+            sealed_by_shard_idx: dict[int, Path] = {}
+            for fname, entry in checksum_manifest.files.items():
+                if entry.shard is not None:
+                    sealed_by_shard_idx[entry.shard] = checksum_manifest.checksums_path.parent / fname
             collected_shard_indices = {int(sr["shard"]) for sr in shard_results if sr.get("shard") is not None}
-            if sealed_shard_indices != collected_shard_indices:
+            if set(sealed_by_shard_idx) != collected_shard_indices:
                 raise ProvenanceError(
                     f"collected shard indices {sorted(collected_shard_indices)} != "
-                    f"sealed raw_shard_checksums indices {sorted(sealed_shard_indices)}"
+                    f"sealed raw_shard_checksums indices {sorted(sealed_by_shard_idx)}"
                 )
+            # Minor tightening 1: verify in-memory shard payloads match the sealed files byte/payload-for-payload.
+            for sr in shard_results:
+                sidx = int(sr["shard"])
+                sealed_path = sealed_by_shard_idx[sidx]
+                sealed_doc = json.loads(sealed_path.read_text(encoding="utf-8"))
+                if json.dumps(sr, sort_keys=True, separators=(",", ":"), default=_json_default) != json.dumps(
+                    sealed_doc, sort_keys=True, separators=(",", ":"), default=_json_default
+                ):
+                    raise ProvenanceError(
+                        f"in-memory shard {sidx} payload does not match sealed shard file {sealed_path.name}"
+                    )
+
+            # Blocker 2: verify every shard carries matching ledger_entry_sha256 and recorded_at <= batch_start!
+            shard_ledger_shas: set[str] = set()
+            for idx, sr in enumerate(shard_results):
+                prov = sr.get("provenance") if isinstance(sr.get("provenance"), Mapping) else {}
+                lsha = prov.get("ledger_entry_sha256")
+                if not isinstance(lsha, str) or not lsha.strip():
+                    raise ProvenanceError(f"private shard[{idx}] missing provenance.ledger_entry_sha256")
+                shard_ledger_shas.add(lsha.strip().lower())
+            if len(shard_ledger_shas) != 1:
+                raise ProvenanceError(
+                    f"mixed provenance.ledger_entry_sha256 across shards: {sorted(shard_ledger_shas)}"
+                )
+            ledger_sha = next(iter(shard_ledger_shas))
             ledger_record = find_eval_ledger_entry(
                 pack.pack_dir,
                 release_batch_id=batch_report.release_batch_id,
                 numenomics_git_sha=batch_report.numenomics_git_sha,
                 split=plan.get("split"),
+                plan_id=str(plan["plan_id"]),
+                manifest_sha256=pack.manifest_sha256,
+                ledger_entry_sha256=ledger_sha,
+                batch_start_at=batch_report.window_start,
             )
             release_provenance_receipt = build_release_provenance_receipt(
                 ledger_record=ledger_record,

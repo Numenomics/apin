@@ -774,10 +774,11 @@ def test_b2_b4_private_plan_enforces_pre_run_ledger_seal_and_receipt(
     def _runner(cell: co.Cell, _plan: Any, bundle_dir: Path, _cpus: Any) -> dict[str, Any]:
         # B2: Verify pre-run ledger was ALREADY written BEFORE sampling started!
         entries = read_eval_ledger(pack_dir)
-        assert len(entries) == 1
-        assert entries[0]["release_batch_id"] == "batch-priv-001"
-        assert entries[0]["phase"] == "pre_run"
-        ledger_saw_pre_run.append(entries[0]["prior_private_eval_count"])
+        batch_entries = [e for e in entries if e["entry_kind"] == "batch_pre_run"]
+        assert len(batch_entries) == 1
+        assert batch_entries[0]["release_batch_id"] == "batch-priv-001"
+        assert batch_entries[0]["phase"] == "pre_run"
+        ledger_saw_pre_run.append(batch_entries[0]["prior_private_eval_count"])
 
         assert (bundle_dir / "model.stan").is_file()
         assert (bundle_dir / "model.num").is_file()
@@ -819,7 +820,10 @@ def test_b2_b4_private_plan_enforces_pre_run_ledger_seal_and_receipt(
         shard_paths.append(sp)
 
     assert len(ledger_saw_pre_run) == len(plan["cells"])
-    assert len(read_eval_ledger(pack_dir)) == 1  # Multi-shard batch recorded once pre-run!
+    ledger_entries = read_eval_ledger(pack_dir)
+    assert len(ledger_entries) == 2  # 1 batch_pre_run (shard 0) + 1 shard_launch (shard 1)
+    assert sum(1 for e in ledger_entries if e["entry_kind"] == "batch_pre_run") == 1
+    assert sum(1 for e in ledger_entries if e["entry_kind"] == "shard_launch") == 1
 
     # B4: Private collect() CANNOT disable enforcement, CANNOT omit shard_dir, CANNOT drop a planned shard!
     with pytest.raises(ProvenanceError, match="cannot disable release-batch provenance enforcement"):
@@ -873,6 +877,263 @@ def test_b2_b4_private_plan_enforces_pre_run_ledger_seal_and_receipt(
     assert run["release_provenance"]["raw_shard_checksums"]["n_files"] == 2
     assert (shard_dir / RAW_SHARD_CHECKSUMS_FILENAME).is_file()
     assert run["per_case"]["priv_test_alpha"]["good_peer"]["reliability"] == "ok"
+
+
+def test_b1_numenomics_metered_stan_accepts_private_target_without_D_in_data_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocker 1: Numenomics metered Stan lane must use stan_target.dim and never crash with KeyError('D')."""
+    import subprocess
+    from apin_eval.baselines import numenomics_adapter as na
+    from harness.v2_ipc import encode_approx_v2_result
+
+    pack_dir = tmp_path / "pack_num_nod"
+    (pack_dir / "models").mkdir(parents=True)
+    (pack_dir / "num").mkdir(parents=True)
+    (pack_dir / "data").mkdir(parents=True)
+    (pack_dir / "reference").mkdir(parents=True)
+
+    slug = "priv_test_no_d_key"
+    stan_p = pack_dir / "models" / f"{slug}.stan"
+    num_p = pack_dir / "num" / f"{slug}.num"
+    data_p = pack_dir / "data" / f"{slug}.json"
+    npz_p = pack_dir / "reference" / f"{slug}.npz"
+    stan_p.write_text("data { int N; } parameters { vector[2] theta; } model { theta ~ std_normal(); }\n", encoding="utf-8")
+    num_p.write_text("model { param theta[2]; theta ~ normal(0, 1); }\n", encoding="utf-8")
+    # Deliberately NO "D" key in data.json!
+    data_p.write_text(json.dumps({"N": 25, "y": [0.1, -0.2, 0.3]}), encoding="utf-8")
+
+    rng_ref = np.random.default_rng(314)
+    ref_chains = rng_ref.normal(loc=0.0, scale=1.0, size=(12, 500, 2))
+    npz_sha = _write_reference_npz(npz_p, chains=ref_chains, param_names=["theta.1", "theta.2"])
+
+    manifest = {
+        "schema": PACK_MANIFEST_SCHEMA,
+        "pack_id": "priv_test_num_nod_pack",
+        "pack_version": "0.9.0-test",
+        "primary_split": PRIMARY_PRIVATE_SPLIT,
+        "targets": [
+            {
+                "target_id": slug,
+                "family_key": "priv_test_no_d_family",
+                "split": PRIMARY_PRIVATE_SPLIT,
+                "salted": False,
+                "reference_grade": "B",
+                "dim": 2,
+                "stan": f"models/{slug}.stan",
+                "stan_sha256": sha256_file(stan_p),
+                "num": f"num/{slug}.num",
+                "num_sha256": sha256_file(num_p),
+                "data": f"data/{slug}.json",
+                "data_sha256": sha256_file(data_p),
+                "reference_npz": f"reference/{slug}.npz",
+                "reference_npz_sha256": npz_sha,
+                "param_names": ["theta.1", "theta.2"],
+            }
+        ],
+    }
+    (pack_dir / "pack_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    fake_worker = tmp_path / "numenomics-worker"
+    fake_worker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_worker.chmod(0o755)
+    fake_meter = tmp_path / "libapin_meter.so"
+    fake_meter.write_bytes(b"ELF-fake-meter")
+    fake_real_so = tmp_path / "model.so"
+    fake_real_so.write_bytes(b"ELF-fake-model")
+
+    plan = co.make_plan(
+        [slug],
+        [f"numenomics:{fake_worker}"],
+        split=PRIMARY_PRIVATE_SPLIT,
+        pack_dir=pack_dir,
+        n_seeds=1,
+        n_draws=1000,
+        n_null=200,
+        release_batch_id="b1-num-001",
+        numenomics_git_sha="abcdef123456",
+    )
+    cell = co.Cell(**plan["cells"][0])
+    pack = load_private_pack(pack_dir)
+    assert pack is not None
+    private_target = pack.get_target(slug).load_reference_target()
+    bundle_dir = tmp_path / "bundle_num"
+    rec = private_target.materialize(bundle_dir)
+
+    def fake_subprocess_run(cmd: list[str], **kw: Any):
+        out_path = Path(cmd[cmd.index("--out") + 1])
+        counts_path = Path(kw["env"]["APIN_METER_COUNTS_FILE"])
+        draws = np.random.default_rng(2718).normal(loc=0.0, scale=1.0, size=(4, 250, 2))
+        out_path.write_bytes(
+            encode_approx_v2_result(
+                draws,
+                log_weights=None,
+                diagnostics={"n_divergent": 0, "total_evals": 2000, "warmup_evals": 800, "sampling_evals": 1200},
+            )
+        )
+        counts_path.write_text(
+            json.dumps({"log_density_gradient": 2000, "log_density": 0, "log_density_hvp": 0, "log_density_hessian": 0}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(co, "_precompiled_real_so", lambda *_a, **_kw: (fake_real_so, 0.01))
+    monkeypatch.setattr(na, "default_meter_path", lambda: fake_meter)
+    monkeypatch.setattr(na, "_prepare_pinned_command", lambda cmd, **_kw: (cmd, None))
+    monkeypatch.setattr(na.subprocess, "run", fake_subprocess_run)
+
+    # Call REAL run_method_cell -> REAL _run_peer -> REAL run_numenomics_metered_stan!
+    raw = co.run_method_cell(cell, plan, bundle_dir, (0, None))
+    assert raw["status"] == "ok", f"numenomics adapter failed: {raw}"
+    assert np.asarray(raw["draws"]).shape == (4, 250, 2)
+
+    class _IdentityBS:
+        def param_unc_num(self) -> int:
+            return 2
+
+        def param_names(self, include_tp: bool = False, include_gq: bool = False) -> list[str]:
+            del include_tp, include_gq
+            return ["theta.1", "theta.2"]
+
+        def param_constrain(self, row: np.ndarray, include_tp: bool = False, include_gq: bool = False) -> np.ndarray:
+            del include_tp, include_gq
+            return np.asarray(row, dtype=np.float64)
+
+    rec.__dict__["bs"] = _IdentityBS()
+    referee = co.RefereeCache(plan).get(slug)
+    scored = co.score_cell({**raw, "_private_target": private_target}, rec, referee, method=cell.method)
+    assert scored["verdict"]["rung"] == "Precision"
+    assert scored["verdict"]["n_rel"] > 0
+
+
+def test_b2_rerun_counting_ledger_hash_time_ordering_and_in_memory_seal_check(tmp_path: Path) -> None:
+    """Blocker 2 + Minor Tightening 1: distinct plan_id, shard reruns, post-run ledger, hash mismatch, and in-memory tamper."""
+    pack_dir = tmp_path / "pack_b2"
+    _build_synthetic_pack(pack_dir, include_salted=False, include_logz=False)
+    pack = load_private_pack(pack_dir)
+    assert pack is not None
+
+    def _run_plan_shards(plan: dict[str, Any], out_dir: Path, *, shard_indices: list[int] | None = None) -> list[dict[str, Any]]:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        indices = list(range(int(plan["n_shards"]))) if shard_indices is None else shard_indices
+
+        def _runner(cell: co.Cell, _plan: Any, _bundle_dir: Path, _cpus: Any) -> dict[str, Any]:
+            rng = np.random.default_rng(cell.seed * 13 + (cell.method == "bad_peer"))
+            ref = pack.get_target(cell.case_id).load_reference_target()
+            flat = ref.chains.reshape(-1, ref.chains.shape[-1])
+            draws = flat[rng.integers(0, len(flat), size=(2, 100))]
+            return {
+                "status": "ok",
+                "draws": draws,
+                "constrained": True,
+                "wall_seconds": 0.1,
+                "evals": 300,
+                "numenomics_git_sha": "deadbeef1234",
+                "worker_sha256": "b" * 64,
+            }
+
+        results = []
+        for s_idx in indices:
+            shard = {
+                **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+                "shard": s_idx,
+                "cells": [c.to_json() for c in co.shard_cells(plan, s_idx)],
+            }
+            res = co.run_worker(shard, tmp_path / f"work_{out_dir.name}_{s_idx}_{len(results)}", method_runner=_runner, probe=lambda: 0.05, pairs=[(0, 1)])
+            (out_dir / f"shard_{s_idx:03d}.json").write_bytes(co.dump_run(res))
+            results.append(res)
+        return results
+
+    # Run 1: Plan P1 (2 shards) under batch "shared-batch" -> prior_private_eval_count == 0.
+    p1 = co.make_plan(
+        ["priv_test_alpha"],
+        ["good_peer", "bad_peer"],
+        split=PRIMARY_PRIVATE_SPLIT,
+        pack_dir=pack_dir,
+        n_seeds=2,
+        n_shards=2,
+        base_seed=0,
+        n_draws=200,
+        n_null=40,
+        release_batch_id="shared-batch",
+        numenomics_git_sha="deadbeef1234",
+    )
+    dir_p1 = tmp_path / "shards_p1"
+    res_p1 = _run_plan_shards(p1, dir_p1)
+    assert res_p1[0]["provenance"]["prior_private_eval_count"] == 0
+    assert res_p1[1]["provenance"]["prior_private_eval_count"] == 0
+    assert res_p1[0]["provenance"]["ledger_entry_sha256"] == res_p1[1]["provenance"]["ledger_entry_sha256"]
+    compute_raw_shard_checksums(dir_p1)
+
+    # Minor tightening 1: Mutating an in-memory shard dict vs sealed file on disk MUST fail closed!
+    tampered_in_mem = json.loads(json.dumps(res_p1))
+    tampered_in_mem[0]["rows"][0]["wall_seconds"] = 0.001
+    with pytest.raises(ProvenanceError, match="in-memory shard 0 payload does not match sealed shard file"):
+        co.collect(p1, tampered_in_mem, shard_dir=dir_p1)
+
+    # Blocker 2a: Second plan P2 with DIFFERENT seeds (different plan_id) under the SAME release_batch_id & git SHA
+    # MUST append a new batch_pre_run entry and report prior_private_eval_count == 1!
+    p2 = co.make_plan(
+        ["priv_test_alpha"],
+        ["good_peer", "bad_peer"],
+        split=PRIMARY_PRIVATE_SPLIT,
+        pack_dir=pack_dir,
+        n_seeds=2,
+        n_shards=2,
+        base_seed=100,
+        n_draws=200,
+        n_null=40,
+        release_batch_id="shared-batch",
+        numenomics_git_sha="deadbeef1234",
+    )
+    assert p2["plan_id"] != p1["plan_id"]
+    dir_p2 = tmp_path / "shards_p2"
+    res_p2 = _run_plan_shards(p2, dir_p2)
+    assert res_p2[0]["provenance"]["prior_private_eval_count"] == 1
+    assert res_p2[1]["provenance"]["prior_private_eval_count"] == 1
+    assert res_p2[0]["provenance"]["ledger_entry_sha256"] != res_p1[0]["provenance"]["ledger_entry_sha256"]
+    compute_raw_shard_checksums(dir_p2)
+    collected_p2 = co.collect(p2, res_p2, shard_dir=dir_p2)
+    assert collected_p2["release_provenance"]["prior_private_eval_count"] == 1
+
+    # Blocker 2b: Rerunning shard 0 of P1 (same plan_id, manifest, batch_id, sha) MUST be counted (prior_count == 2)
+    # and get a fresh ledger_entry_sha256 so it CANNOT be cherry-picked / mixed with original shard 1!
+    dir_rerun = tmp_path / "shards_p1_rerun"
+    res_p1_rerun_s0 = _run_plan_shards(p1, dir_rerun, shard_indices=[0])
+    assert res_p1_rerun_s0[0]["provenance"]["prior_private_eval_count"] == 2
+    assert res_p1_rerun_s0[0]["provenance"]["ledger_entry_sha256"] != res_p1[0]["provenance"]["ledger_entry_sha256"]
+    # Mixing rerun shard 0 with original shard 1 fails closed on mixed ledger_entry_sha256!
+    dir_mixed = tmp_path / "shards_mixed"
+    dir_mixed.mkdir()
+    (dir_mixed / "shard_000.json").write_bytes(co.dump_run(res_p1_rerun_s0[0]))
+    (dir_mixed / "shard_001.json").write_bytes(co.dump_run(res_p1[1]))
+    compute_raw_shard_checksums(dir_mixed)
+    with pytest.raises(ProvenanceError, match="mixed provenance.ledger_entry_sha256"):
+        co.collect(p1, [res_p1_rerun_s0[0], res_p1[1]], shard_dir=dir_mixed)
+
+    # Blocker 2c: Mismatched shard ledger_entry_sha256 is rejected by collect().
+    dir_bad_lsha = tmp_path / "shards_bad_lsha"
+    dir_bad_lsha.mkdir()
+    bad_lsha_shards = json.loads(json.dumps(res_p1))
+    for sr in bad_lsha_shards:
+        sr["provenance"]["ledger_entry_sha256"] = "f" * 64
+        (dir_bad_lsha / f"shard_{sr['shard']:03d}.json").write_bytes(co.dump_run(sr))
+    compute_raw_shard_checksums(dir_bad_lsha)
+    with pytest.raises(ProvenanceError, match="not found as a batch_pre_run record"):
+        co.collect(p1, bad_lsha_shards, shard_dir=dir_bad_lsha)
+
+    # Blocker 2d: Post-run ledger entry (recorded_at > batch window_start) is rejected by collect()!
+    dir_post = tmp_path / "shards_post_run"
+    dir_post.mkdir()
+    early_shards = json.loads(json.dumps(res_p1))
+    early_start = datetime(2020, 1, 1, 0, 0, tzinfo=timezone.utc)
+    for idx, sr in enumerate(early_shards):
+        sr["provenance"]["started_at"] = (early_start + timedelta(minutes=idx)).isoformat()
+        sr["provenance"]["completed_at"] = (early_start + timedelta(minutes=idx + 5)).isoformat()
+        (dir_post / f"shard_{sr['shard']:03d}.json").write_bytes(co.dump_run(sr))
+    compute_raw_shard_checksums(dir_post)
+    with pytest.raises(ProvenanceError, match="post-run eval ledger rejected"):
+        co.collect(p1, early_shards, shard_dir=dir_post)
 
 
 # ---------------------------------------------------------------------------
@@ -1280,16 +1541,31 @@ def test_zero_leak_guard_catches_leaks_across_all_text_files_and_case_variants(
     assert any("private holdout file path tracked" in p for p in problems_file)
     leaked_stan.unlink()
 
-    # Leaked reference_npz_sha256 in single-quoted, double-quoted, or YAML format fails closed!
+    # Leaked reference_npz_sha256 in single-quoted, double-quoted, YAML, or docs/ files fails closed!
     fake_hash = hashlib.sha256(b"private-npz-bytes").hexdigest()
     for rel_str, body in (
         ("apin_eval/hash_leak.json", json.dumps({"reference_npz_sha256": fake_hash})),
         ("apin_eval/hash_leak.py", f"H = {{'reference_npz_sha256': '{fake_hash}'}}\n"),
         ("apin_eval/hash_leak.yaml", f"reference_npz_sha256: '{fake_hash}'\n"),
+        ("docs/protocol_notes.md", f'example: "reference_npz_sha256": "{fake_hash}"\n'),
     ):
         f = tmp_path / rel_str
+        f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(body, encoding="utf-8")
         problems_hash = mod.check_private_holdout_zero_leak(forbidden_npz_hashes=[fake_hash])
         assert any("reference_npz_sha256 digest leaked" in p for p in problems_hash), f"missed {rel_str}: {problems_hash}"
         assert any("SHA-256 hash leaked" in p for p in problems_hash)
+        f.unlink()
+
+    # UTF-16 encoded files (with BOM and BOM-less LE/BE) containing leaked private IDs are caught!
+    for rel_str, enc in (
+        ("notes/utf16_bom.txt", "utf-16"),
+        ("notes/utf16_le.txt", "utf-16-le"),
+        ("notes/utf16_be.txt", "utf-16-be"),
+    ):
+        f = tmp_path / rel_str
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(f"leaked model identifier: {leaked_id}\n".encode(enc))
+        probs_u16 = mod.check_private_holdout_zero_leak()
+        assert any("private target ID leak" in p and rel_str in p for p in probs_u16), f"missed {enc} leak: {probs_u16}"
         f.unlink()

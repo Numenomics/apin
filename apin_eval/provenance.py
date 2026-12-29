@@ -37,6 +37,8 @@ from typing import Any
 
 EVAL_LEDGER_RELPATH = Path("ledger") / "eval_ledger.jsonl"
 EVAL_LEDGER_SCHEMA = "apin.eval_ledger_entry.v1"
+LEDGER_KIND_BATCH_PRE_RUN = "batch_pre_run"
+LEDGER_KIND_SHARD_LAUNCH = "shard_launch"
 RAW_SHARD_CHECKSUMS_FILENAME = "raw_shard_checksums.json"
 RAW_SHARD_CHECKSUMS_SCHEMA = "apin.raw_shard_checksums.v1"
 RELEASE_PROVENANCE_SCHEMA = "apin.release_provenance.v1"
@@ -114,10 +116,16 @@ class EvalLedgerRecord:
     entry_sha256: str
     ledger_path: Path
     metadata: Mapping[str, Any]
+    entry_kind: str = LEDGER_KIND_BATCH_PRE_RUN
+    plan_id: str | None = None
+    manifest_sha256: str | None = None
+    shard: int | None = None
+    parent_entry_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema": self.schema,
+            "entry_kind": self.entry_kind,
             "entry_index": self.entry_index,
             "prior_private_eval_count": self.prior_private_eval_count,
             "release_batch_id": self.release_batch_id,
@@ -129,6 +137,15 @@ class EvalLedgerRecord:
             "entry_sha256": self.entry_sha256,
             "metadata": dict(self.metadata),
         }
+        if self.plan_id is not None:
+            out["plan_id"] = self.plan_id
+        if self.manifest_sha256 is not None:
+            out["manifest_sha256"] = self.manifest_sha256
+        if self.shard is not None:
+            out["shard"] = self.shard
+        if self.parent_entry_sha256 is not None:
+            out["parent_entry_sha256"] = self.parent_entry_sha256
+        return out
 
 
 def _parse_and_verify_ledger_lines(ledger_path: Path) -> list[dict[str, Any]]:
@@ -138,7 +155,9 @@ def _parse_and_verify_ledger_lines(ledger_path: Path) -> list[dict[str, Any]]:
     if not raw_text.strip():
         return []
     entries: list[dict[str, Any]] = []
+    batch_count = 0
     expected_prev = _GENESIS_SHA256
+    batch_entries_by_sha: dict[str, dict[str, Any]] = {}
     for idx, line in enumerate(raw_text.splitlines()):
         if not line.strip():
             raise ProvenanceError(f"eval ledger contains blank line at index {idx}: {ledger_path}")
@@ -152,11 +171,26 @@ def _parse_and_verify_ledger_lines(ledger_path: Path) -> list[dict[str, Any]]:
             raise ProvenanceError(
                 f"eval ledger index discontinuity at line {idx}: got {obj.get('entry_index')!r}"
             )
-        if obj.get("prior_private_eval_count") != idx:
-            raise ProvenanceError(
-                f"eval ledger prior_private_eval_count mismatch at line {idx}: "
-                f"expected {idx}, got {obj.get('prior_private_eval_count')!r}"
-            )
+        entry_kind = str(obj.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN)
+        if entry_kind not in (LEDGER_KIND_BATCH_PRE_RUN, LEDGER_KIND_SHARD_LAUNCH):
+            raise ProvenanceError(f"invalid eval ledger entry_kind at line {idx}: {entry_kind!r}")
+        if entry_kind == LEDGER_KIND_BATCH_PRE_RUN:
+            if obj.get("prior_private_eval_count") != batch_count:
+                raise ProvenanceError(
+                    f"eval ledger prior_private_eval_count mismatch at line {idx}: "
+                    f"expected {batch_count}, got {obj.get('prior_private_eval_count')!r}"
+                )
+        else:
+            parent_sha = obj.get("parent_entry_sha256")
+            if not isinstance(parent_sha, str) or parent_sha not in batch_entries_by_sha:
+                raise ProvenanceError(
+                    f"eval ledger shard_launch at line {idx} references unknown parent_entry_sha256 {parent_sha!r}"
+                )
+            parent = batch_entries_by_sha[parent_sha]
+            if obj.get("prior_private_eval_count") != parent.get("prior_private_eval_count"):
+                raise ProvenanceError(
+                    f"eval ledger shard_launch prior_private_eval_count mismatch at line {idx}"
+                )
         if obj.get("prev_entry_sha256") != expected_prev:
             raise ProvenanceError(
                 f"eval ledger hash chain broken at line {idx}: "
@@ -169,6 +203,9 @@ def _parse_and_verify_ledger_lines(ledger_path: Path) -> list[dict[str, Any]]:
                 f"eval ledger entry_sha256 tamper detected at line {idx}: "
                 f"expected {recomputed}, got {obj.get('entry_sha256')!r}"
             )
+        if entry_kind == LEDGER_KIND_BATCH_PRE_RUN:
+            batch_entries_by_sha[recomputed] = obj
+            batch_count += 1
         expected_prev = recomputed
         entries.append(obj)
     return entries
@@ -241,8 +278,18 @@ def _recompute_and_validate_calibration(
 
 
 def _record_from_entry_dict(entry: Mapping[str, Any], ledger_path: Path) -> EvalLedgerRecord:
+    meta = dict(entry.get("metadata") or {})
+    plan_id = entry.get("plan_id") if entry.get("plan_id") is not None else meta.get("plan_id")
+    manifest_sha = (
+        entry.get("manifest_sha256")
+        if entry.get("manifest_sha256") is not None
+        else meta.get("manifest_sha256")
+    )
+    raw_shard = entry.get("shard") if entry.get("shard") is not None else meta.get("shard")
+    shard_val = int(raw_shard) if isinstance(raw_shard, int) and not isinstance(raw_shard, bool) else None
     return EvalLedgerRecord(
         schema=str(entry["schema"]),
+        entry_kind=str(entry.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN),
         entry_index=int(entry["entry_index"]),
         prior_private_eval_count=int(entry["prior_private_eval_count"]),
         release_batch_id=str(entry["release_batch_id"]),
@@ -253,8 +300,62 @@ def _record_from_entry_dict(entry: Mapping[str, Any], ledger_path: Path) -> Eval
         prev_entry_sha256=str(entry["prev_entry_sha256"]),
         entry_sha256=str(entry["entry_sha256"]),
         ledger_path=ledger_path,
-        metadata=dict(entry.get("metadata") or {}),
+        metadata=meta,
+        plan_id=str(plan_id) if plan_id is not None else None,
+        manifest_sha256=str(manifest_sha) if manifest_sha is not None else None,
+        shard=shard_val,
+        parent_entry_sha256=str(entry["parent_entry_sha256"]) if entry.get("parent_entry_sha256") is not None else None,
     )
+
+
+def _entry_field(entry: Mapping[str, Any], key: str) -> Any:
+    if entry.get(key) is not None:
+        return entry[key]
+    meta = entry.get("metadata")
+    if isinstance(meta, Mapping):
+        return meta.get(key)
+    return None
+
+
+def _count_batch_entries(entries: Sequence[Mapping[str, Any]]) -> int:
+    return sum(
+        1
+        for e in entries
+        if str(e.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN) == LEDGER_KIND_BATCH_PRE_RUN
+    )
+
+
+def _launched_shards_for_batch(entries: Sequence[Mapping[str, Any]], batch_entry_sha: str) -> set[int]:
+    launched: set[int] = set()
+    for e in entries:
+        kind = str(e.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN)
+        if kind == LEDGER_KIND_BATCH_PRE_RUN and e.get("entry_sha256") == batch_entry_sha:
+            sh = _entry_field(e, "shard")
+            if isinstance(sh, int) and not isinstance(sh, bool):
+                launched.add(sh)
+        elif kind == LEDGER_KIND_SHARD_LAUNCH and e.get("parent_entry_sha256") == batch_entry_sha:
+            sh = _entry_field(e, "shard")
+            if isinstance(sh, int) and not isinstance(sh, bool):
+                launched.add(sh)
+    return launched
+
+
+def _write_ledger_line(ledger_path: Path, body: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
+    entry_sha = _sha256_bytes(_canonical_json_bytes(body))
+    full_entry = {**body, "entry_sha256": entry_sha}
+    line_bytes = _canonical_json_bytes(full_entry) + b"\n"
+    fd = os.open(str(ledger_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        written = 0
+        while written < len(line_bytes):
+            n = os.write(fd, line_bytes[written:])
+            if n <= 0:
+                raise ProvenanceError(f"short write while appending to {ledger_path}")
+            written += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return full_entry, entry_sha
 
 
 def find_eval_ledger_entry(
@@ -263,17 +364,47 @@ def find_eval_ledger_entry(
     release_batch_id: str,
     numenomics_git_sha: str | None = None,
     split: str | None = None,
+    plan_id: str | None = None,
+    manifest_sha256: str | None = None,
+    ledger_entry_sha256: str | None = None,
+    batch_start_at: str | datetime | None = None,
 ) -> EvalLedgerRecord:
-    """Locate and verify a pre-run ledger record matching ``release_batch_id`` (fail closed if absent/mismatched)."""
+    """Locate and verify a pre-run batch ledger record (fail closed if absent, mismatched, or post-run)."""
     pack_root = Path(pack_dir).expanduser().resolve()
     ledger_path = pack_root / EVAL_LEDGER_RELPATH
     entries = _parse_and_verify_ledger_lines(ledger_path)
-    matches = [e for e in entries if e.get("release_batch_id") == release_batch_id]
-    if not matches:
-        raise ProvenanceError(
-            f"missing pre-run eval ledger record for release_batch_id={release_batch_id!r} in {ledger_path}"
-        )
-    entry = matches[0]
+    batch_entries = [
+        e for e in entries
+        if str(e.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN) == LEDGER_KIND_BATCH_PRE_RUN
+    ]
+
+    if ledger_entry_sha256 is not None:
+        norm_lsha = _normalize_sha256(ledger_entry_sha256, field_name="ledger_entry_sha256")
+        matches = [e for e in batch_entries if e.get("entry_sha256") == norm_lsha]
+        if not matches:
+            raise ProvenanceError(
+                f"eval ledger entry_sha256 {norm_lsha!r} not found as a batch_pre_run record in {ledger_path}"
+            )
+        entry = matches[0]
+        if entry.get("release_batch_id") != release_batch_id:
+            raise ProvenanceError(
+                f"eval ledger release_batch_id mismatch for entry {norm_lsha!r}: "
+                f"ledger={entry.get('release_batch_id')!r} != {release_batch_id!r}"
+            )
+    else:
+        matches = [
+            e for e in batch_entries
+            if e.get("release_batch_id") == release_batch_id
+            and (plan_id is None or _entry_field(e, "plan_id") == plan_id)
+            and (manifest_sha256 is None or _entry_field(e, "manifest_sha256") == manifest_sha256)
+        ]
+        if not matches:
+            raise ProvenanceError(
+                f"missing pre-run eval ledger record for release_batch_id={release_batch_id!r} "
+                f"(plan_id={plan_id!r}, manifest_sha256={manifest_sha256!r}) in {ledger_path}"
+            )
+        entry = matches[-1]
+
     if numenomics_git_sha is not None:
         norm_sha = _normalize_git_sha(numenomics_git_sha)
         if entry.get("numenomics_git_sha") != norm_sha:
@@ -286,6 +417,30 @@ def find_eval_ledger_entry(
             f"eval ledger split mismatch for {release_batch_id!r}: "
             f"ledger={entry.get('split')!r} != {split!r}"
         )
+    if plan_id is not None and _entry_field(entry, "plan_id") != plan_id:
+        raise ProvenanceError(
+            f"eval ledger plan_id mismatch for {release_batch_id!r}: "
+            f"ledger={_entry_field(entry, 'plan_id')!r} != {plan_id!r}"
+        )
+    if manifest_sha256 is not None and _entry_field(entry, "manifest_sha256") != manifest_sha256:
+        raise ProvenanceError(
+            f"eval ledger manifest_sha256 mismatch for {release_batch_id!r}: "
+            f"ledger={_entry_field(entry, 'manifest_sha256')!r} != {manifest_sha256!r}"
+        )
+
+    if batch_start_at is not None:
+        ledger_dt = _parse_utc_timestamp(entry.get("recorded_at"), label="eval_ledger.recorded_at")
+        start_dt = (
+            batch_start_at.astimezone(timezone.utc)
+            if isinstance(batch_start_at, datetime)
+            else _parse_utc_timestamp(batch_start_at, label="batch.window_start")
+        )
+        if ledger_dt > start_dt:
+            raise ProvenanceError(
+                f"post-run eval ledger rejected: ledger recorded_at ({ledger_dt.isoformat()}) > "
+                f"batch window_start ({start_dt.isoformat()})"
+            )
+
     return _record_from_entry_dict(entry, ledger_path)
 
 
@@ -293,36 +448,146 @@ def ensure_eval_ledger_entry(
     pack_dir: Path | str,
     batch_meta: Mapping[str, Any],
 ) -> EvalLedgerRecord:
-    """Atomically append a pre-run ledger entry on first shard launch, or verify exact match for sibling shards.
+    """Atomically record a pre-run evaluation or attach a first-time sibling shard launch.
 
-    Unlike :func:`append_eval_ledger` (which rejects duplicate ``release_batch_id``), this helper
-    supports multi-shard workers executing the same ``release_batch_id`` while still failing closed
-    on any ``numenomics_git_sha`` or ``split`` conflict.
+    Anti-cherry-picking invariants:
+    - Ledger reuse is strictly keyed on ``(release_batch_id, numenomics_git_sha, split, plan_id, manifest_sha256)``.
+      Any distinct ``plan_id`` or ``manifest_sha256`` (even under the same ``release_batch_id`` and
+      ``numenomics_git_sha``) appends a new ``batch_pre_run`` entry and increments ``prior_private_eval_count``.
+    - Each sibling shard's first launch appends a ``shard_launch`` line referencing the active
+      ``batch_pre_run`` entry without double-counting sibling shards of one run.
+    - Rerunning an already-launched shard of the same plan/batch starts a **new** ``batch_pre_run``
+      entry with incremented ``prior_private_eval_count`` and a fresh ``entry_sha256``, so repeat
+      runs are always counted and cannot be silently mixed with prior shard outputs.
     """
     pack_root = Path(pack_dir).expanduser().resolve()
     if not pack_root.exists() or not pack_root.is_dir():
         raise ProvenanceError(f"pack_dir does not exist or is not a directory: {pack_root}")
+    if not isinstance(batch_meta, Mapping):
+        raise ProvenanceError("batch_meta must be a mapping")
+
     release_batch_id = batch_meta.get("release_batch_id")
     if not isinstance(release_batch_id, str) or not release_batch_id.strip():
         raise ProvenanceError("batch_meta.release_batch_id must be a non-empty string")
     release_batch_id = release_batch_id.strip()
+
     git_sha = _normalize_git_sha(batch_meta.get("numenomics_git_sha"), field_name="batch_meta.numenomics_git_sha")
+
     split = batch_meta.get("split")
     if not isinstance(split, str) or not split.strip():
         raise ProvenanceError("batch_meta.split must be a non-empty string")
     split = split.strip()
 
-    try:
-        return append_eval_ledger(pack_root, batch_meta)
-    except ProvenanceError as exc:
-        if "duplicate release_batch_id" not in str(exc):
-            raise
-    return find_eval_ledger_entry(
-        pack_root,
-        release_batch_id=release_batch_id,
-        numenomics_git_sha=git_sha,
-        split=split,
+    plan_id = batch_meta.get("plan_id")
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        raise ProvenanceError("batch_meta.plan_id must be a non-empty string")
+    plan_id = plan_id.strip()
+
+    manifest_sha256 = _normalize_sha256(batch_meta.get("manifest_sha256"), field_name="batch_meta.manifest_sha256")
+
+    raw_shard = batch_meta.get("shard")
+    if raw_shard is None or isinstance(raw_shard, bool) or not isinstance(raw_shard, int) or raw_shard < 0:
+        raise ProvenanceError(f"batch_meta.shard must be a non-negative int, got {raw_shard!r}")
+    shard_idx = int(raw_shard)
+
+    phase = str(batch_meta.get("phase") or "pre_run").strip()
+    if phase != "pre_run":
+        raise ProvenanceError(f"eval ledger entries must be recorded pre-run (phase='pre_run'), got {phase!r}")
+
+    recorded_raw = batch_meta.get("recorded_at")
+    recorded_at = (
+        datetime.now(timezone.utc).isoformat()
+        if recorded_raw is None
+        else _parse_utc_timestamp(recorded_raw, label="batch_meta.recorded_at").isoformat()
     )
+
+    reserved_keys = {
+        "release_batch_id", "numenomics_git_sha", "split", "phase",
+        "recorded_at", "plan_id", "manifest_sha256", "shard",
+    }
+    extra_meta = {k: v for k, v in batch_meta.items() if k not in reserved_keys}
+    try:
+        _canonical_json_bytes(extra_meta)
+    except (TypeError, ValueError) as exc:
+        raise ProvenanceError(f"batch_meta contains non-JSON-serializable values: {exc}") from exc
+
+    ledger_dir = pack_root / EVAL_LEDGER_RELPATH.parent
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = pack_root / EVAL_LEDGER_RELPATH
+    lock_path = ledger_dir / ".eval_ledger.lock"
+
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        existing = _parse_and_verify_ledger_lines(ledger_path)
+        prev_sha = existing[-1]["entry_sha256"] if existing else _GENESIS_SHA256
+        next_index = len(existing)
+
+        matching_batches = [
+            e
+            for e in existing
+            if str(e.get("entry_kind") or LEDGER_KIND_BATCH_PRE_RUN) == LEDGER_KIND_BATCH_PRE_RUN
+            and e.get("release_batch_id") == release_batch_id
+            and e.get("numenomics_git_sha") == git_sha
+            and e.get("split") == split
+            and _entry_field(e, "plan_id") == plan_id
+            and _entry_field(e, "manifest_sha256") == manifest_sha256
+        ]
+
+        if matching_batches:
+            latest_batch = matching_batches[-1]
+            batch_sha = str(latest_batch["entry_sha256"])
+            launched = _launched_shards_for_batch(existing, batch_sha)
+            if shard_idx not in launched:
+                shard_body: dict[str, Any] = {
+                    "schema": EVAL_LEDGER_SCHEMA,
+                    "entry_kind": LEDGER_KIND_SHARD_LAUNCH,
+                    "entry_index": next_index,
+                    "prior_private_eval_count": int(latest_batch["prior_private_eval_count"]),
+                    "release_batch_id": release_batch_id,
+                    "numenomics_git_sha": git_sha,
+                    "split": split,
+                    "plan_id": plan_id,
+                    "manifest_sha256": manifest_sha256,
+                    "shard": shard_idx,
+                    "phase": phase,
+                    "recorded_at": recorded_at,
+                    "parent_entry_sha256": batch_sha,
+                    "prev_entry_sha256": prev_sha,
+                    "metadata": extra_meta,
+                }
+                _write_ledger_line(ledger_path, shard_body)
+                return _record_from_entry_dict(latest_batch, ledger_path)
+
+        prior_count = _count_batch_entries(existing)
+        batch_meta_out = dict(extra_meta)
+        if matching_batches:
+            batch_meta_out["rerun_of_entry_sha256"] = str(matching_batches[-1]["entry_sha256"])
+        batch_body: dict[str, Any] = {
+            "schema": EVAL_LEDGER_SCHEMA,
+            "entry_kind": LEDGER_KIND_BATCH_PRE_RUN,
+            "entry_index": next_index,
+            "prior_private_eval_count": prior_count,
+            "release_batch_id": release_batch_id,
+            "numenomics_git_sha": git_sha,
+            "split": split,
+            "plan_id": plan_id,
+            "manifest_sha256": manifest_sha256,
+            "shard": shard_idx,
+            "phase": phase,
+            "recorded_at": recorded_at,
+            "prev_entry_sha256": prev_sha,
+            "metadata": batch_meta_out,
+        }
+        full_entry, _ = _write_ledger_line(ledger_path, batch_body)
+        return _record_from_entry_dict(full_entry, ledger_path)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 def read_eval_ledger(pack_dir: Path | str) -> list[dict[str, Any]]:
     """Read and hash-chain verify ``<pack_dir>/ledger/eval_ledger.jsonl``."""
     ledger_path = Path(pack_dir).expanduser().resolve() / EVAL_LEDGER_RELPATH
@@ -391,12 +656,13 @@ def append_eval_ledger(
             raise ProvenanceError(
                 f"duplicate release_batch_id {release_batch_id!r} already recorded in eval ledger"
             )
-        prior_count = len(existing)
+        prior_count = _count_batch_entries(existing)
         prev_sha = existing[-1]["entry_sha256"] if existing else _GENESIS_SHA256
 
         body: dict[str, Any] = {
             "schema": EVAL_LEDGER_SCHEMA,
-            "entry_index": prior_count,
+            "entry_kind": LEDGER_KIND_BATCH_PRE_RUN,
+            "entry_index": len(existing),
             "prior_private_eval_count": prior_count,
             "release_batch_id": release_batch_id,
             "numenomics_git_sha": git_sha,
@@ -406,41 +672,13 @@ def append_eval_ledger(
             "prev_entry_sha256": prev_sha,
             "metadata": extra_meta,
         }
-        entry_sha = _sha256_bytes(_canonical_json_bytes(body))
-        full_entry = {**body, "entry_sha256": entry_sha}
-        line_bytes = _canonical_json_bytes(full_entry) + b"\n"
-
-        fd = os.open(str(ledger_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            written = 0
-            while written < len(line_bytes):
-                n = os.write(fd, line_bytes[written:])
-                if n <= 0:
-                    raise ProvenanceError(f"short write while appending to {ledger_path}")
-                written += n
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        full_entry, _ = _write_ledger_line(ledger_path, body)
+        return _record_from_entry_dict(full_entry, ledger_path)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
             os.close(lock_fd)
-
-    return EvalLedgerRecord(
-        schema=EVAL_LEDGER_SCHEMA,
-        entry_index=prior_count,
-        prior_private_eval_count=prior_count,
-        release_batch_id=release_batch_id,
-        numenomics_git_sha=git_sha,
-        split=split,
-        phase=phase,
-        recorded_at=recorded_at,
-        prev_entry_sha256=prev_sha,
-        entry_sha256=entry_sha,
-        ledger_path=ledger_path,
-        metadata=extra_meta,
-    )
 
 
 # ---------------------------------------------------------------------------

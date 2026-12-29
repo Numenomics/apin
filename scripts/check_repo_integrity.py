@@ -476,7 +476,24 @@ def _read_text_if_not_binary(path: Path) -> str | None:
         raw = path.read_bytes()
     except OSError:
         return None
-    if b"\x00" in raw[:8192]:
+    if not raw:
+        return ""
+    # Detect UTF-16 (BOM or BOM-less alternating NUL bytes) before rejecting binary NULs.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return raw.decode("utf-16", errors="ignore")
+    head = raw[:8192]
+    if b"\x00" in head:
+        if len(head) >= 4 and len(head) % 2 == 0:
+            even_nuls = sum(1 for b in head[0::2] if b == 0)
+            odd_nuls = sum(1 for b in head[1::2] if b == 0)
+            half = len(head) // 2
+            if odd_nuls >= 0.7 * half and even_nuls <= 0.1 * half:
+                return raw.decode("utf-16-le", errors="ignore")
+            if even_nuls >= 0.7 * half and odd_nuls <= 0.1 * half:
+                return raw.decode("utf-16-be", errors="ignore")
         return None
     return raw.decode("utf-8", errors="ignore")
 
@@ -554,9 +571,10 @@ def check_private_holdout_zero_leak(
         if hits:
             problems.append(f"private target ID leak in {rel}: {hits[:8]}")
 
+        # Never allowlist docs/ (or any file) for literal reference_npz_sha256 digests!
+        if _PRIVATE_REF_NPZ_HASH_RE.search(text):
+            problems.append(f"private reference_npz_sha256 digest leaked in {rel}")
         if not allowlisted:
-            if _PRIVATE_REF_NPZ_HASH_RE.search(text):
-                problems.append(f"private reference_npz_sha256 digest leaked in {rel}")
             npz_hits = sorted(set(_PRIVATE_NPZ_REF_RE.findall(text)))
             if npz_hits:
                 problems.append(f"private reference .npz path leaked in {rel}: {npz_hits[:8]}")

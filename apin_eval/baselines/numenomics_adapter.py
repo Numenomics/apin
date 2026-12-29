@@ -388,6 +388,7 @@ def run_numenomics_metered_stan(
     config_file: str | Path | None = None,
     bridgestan_module: Any | None = None,
     whitebox: bool | None = None,
+    dim: int | None = None,
 ) -> dict[str, Any]:
     """Run `numenomics-worker` on one bundle through the meter; return an orchestrator raw row.
 
@@ -402,7 +403,23 @@ def run_numenomics_metered_stan(
     if not meter.is_file():
         raise NumenomicsUnavailableError(f"{meter} not found; build it with `cargo build --release -p apin-meter`")
     data_path = Path(data_file).resolve()
-    dim = ALL_PDB_DIMENSIONS.get(case_id) or int(json.loads(data_path.read_text(encoding="utf-8"))["D"])
+    if dim is not None:
+        resolved_dim = int(dim)
+        if resolved_dim < 1:
+            raise ValueError(f"{case_id}: explicit dim must be >= 1, got {dim!r}")
+    else:
+        pdb_dim = ALL_PDB_DIMENSIONS.get(case_id)
+        if pdb_dim is not None:
+            resolved_dim = int(pdb_dim)
+        else:
+            data_doc = json.loads(data_path.read_text(encoding="utf-8"))
+            if not isinstance(data_doc, dict) or "D" not in data_doc:
+                raise ValueError(
+                    f"{case_id}: unconstrained dim unknown (not in ALL_PDB_DIMENSIONS and "
+                    f"{data_path.name} has no 'D' field; pass explicit dim=)"
+                )
+            resolved_dim = int(data_doc["D"])
+    dim = resolved_dim
     n_chains = max(1, int(n_chains))
     draws_per_chain = max(2, int(draws_per_chain))
     threads = max(1, int(threads))
