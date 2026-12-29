@@ -28,11 +28,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ._meter import compile_real_model, default_meter_path
 
@@ -127,14 +129,142 @@ def compact_diagnostics(diag: Any) -> dict[str, Any] | None:
     return out
 
 
-def pinned_cpus(threads: int, *, first_cpu: int | None = None, allowed: Sequence[int] | None = None) -> list[int]:
-    """`threads` CPUs from the allowed set, starting at `first_cpu` (the cell's worker CPU)."""
-    pool = sorted(allowed if allowed is not None else (os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else range(os.cpu_count() or 1)))
+_WORKER_CPU_AFFINITY_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _parse_cpu_list(text: str) -> list[int]:
+    out: list[int] = []
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo:
+                raise ValueError(f"invalid cpu range: {part!r}")
+            out.extend(range(lo, hi + 1))
+        else:
+            out.append(int(part))
+    return out
+
+
+def pinned_cpus(
+    threads: int,
+    *,
+    first_cpu: int | None = None,
+    allowed: Sequence[int] | None = None,
+    sys_cpu: Path | str = "/sys/devices/system/cpu",
+) -> list[int]:
+    """Select `threads` CPUs from the allowed set, preferring distinct physical cores first.
+
+    Reads Linux sysfs `thread_siblings_list` (under `sys_cpu`) so multi-thread runs map onto
+    one logical CPU per physical core before filling SMT sibling threads. Falls back cleanly
+    to sorted allowed CPUs when sysfs topology is unavailable.
+    """
+    if allowed is not None:
+        pool = sorted({int(c) for c in allowed})
+    elif hasattr(os, "sched_getaffinity"):
+        pool = sorted(os.sched_getaffinity(0))
+    else:
+        pool = list(range(os.cpu_count() or 1))
     if not pool:
         return []
-    start = pool.index(first_cpu) if first_cpu in pool else 0
-    rotated = pool[start:] + pool[:start]
-    return rotated[: max(1, min(int(threads), len(rotated)))]
+    need = max(1, min(int(threads), len(pool)))
+
+    root = Path(sys_cpu)
+    allowed_set = set(pool)
+    seen: set[int] = set()
+    cores: list[list[int]] = []
+    for cpu in pool:
+        if cpu in seen:
+            continue
+        sib: list[int] = [cpu]
+        topo_file = root / f"cpu{cpu}" / "topology" / "thread_siblings_list"
+        try:
+            if topo_file.is_file():
+                parsed = _parse_cpu_list(topo_file.read_text(encoding="utf-8"))
+                filtered = [c for c in parsed if c in allowed_set and c not in seen]
+                if filtered:
+                    sib = sorted({cpu, *filtered})
+        except (OSError, ValueError):
+            sib = [cpu]
+        seen.update(sib)
+        cores.append(sib)
+
+    if first_cpu is not None and first_cpu in allowed_set:
+        for idx, core in enumerate(cores):
+            if first_cpu in core:
+                pos = core.index(first_cpu)
+                rotated_core = core[pos:] + core[:pos]
+                cores = [rotated_core, *cores[idx + 1 :], *cores[:idx]]
+                break
+
+    ordered: list[int] = []
+    max_width = max(len(core) for core in cores)
+    for slot in range(max_width):
+        for core in cores:
+            if slot < len(core):
+                ordered.append(core[slot])
+    return ordered[:need]
+
+
+def _worker_supports_cpu_affinity(worker: Path) -> bool:
+    """Return True if `worker --help` advertises `--cpu-affinity` (cached by path/mtime/size)."""
+    try:
+        st = worker.stat()
+        key = (str(worker), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return False
+    cached = _WORKER_CPU_AFFINITY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            [str(worker), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        supported = "--cpu-affinity" in f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    _WORKER_CPU_AFFINITY_CACHE[key] = supported
+    return supported
+
+
+def _prepare_pinned_command(
+    cmd: Sequence[str],
+    *,
+    worker: Path,
+    cpus: Sequence[int],
+) -> tuple[list[str], Callable[[], None] | None]:
+    """Attach CPU affinity pinning to `cmd` while avoiding `preexec_fn` whenever possible.
+
+    Priority:
+    1. Worker-native `--cpu-affinity <csv>` (no wrapper process, allows `posix_spawn`).
+    2. Linux `taskset -c <csv>` wrapper (allows `posix_spawn`, avoids Python `fork()`).
+    3. `preexec_fn` calling `os.sched_setaffinity` (last-resort fallback).
+    """
+    launch_cmd = list(cmd)
+    if not cpus:
+        return launch_cmd, None
+    cpu_csv = ",".join(str(int(c)) for c in cpus)
+    if _worker_supports_cpu_affinity(worker):
+        return [*launch_cmd, "--cpu-affinity", cpu_csv], None
+    if sys.platform.startswith("linux"):
+        taskset = shutil.which("taskset")
+        if taskset:
+            return [taskset, "-c", cpu_csv, *launch_cmd], None
+    if hasattr(os, "sched_setaffinity"):
+        cpu_set = {int(c) for c in cpus}
+
+        def _pin() -> None:
+            os.sched_setaffinity(0, cpu_set)
+
+        return launch_cmd, _pin
+    return launch_cmd, None
 
 
 def _read_meter_counts_ledger(path: Path) -> dict[str, int] | None:
@@ -292,10 +422,6 @@ def run_numenomics_metered_stan(
         env[k] = str(threads)
     cpus = pinned_cpus(threads, first_cpu=worker_cpu)
 
-    def _pin() -> None:
-        if cpus and hasattr(os, "sched_setaffinity"):
-            os.sched_setaffinity(0, set(cpus))
-
     stan_path = Path(stan_file).resolve()
     if whitebox is None:
         want_whitebox = env.get("NUMENOMICS_V06_WHITEBOX", "1").strip() != "0"
@@ -330,17 +456,19 @@ def run_numenomics_metered_stan(
             if (float(max_seconds) > 0.0 and math.isfinite(float(max_seconds)))
             else None
         )
+        launch_cmd, preexec_fn = _prepare_pinned_command(cmd, worker=worker, cpus=cpus)
+        run_kwargs: dict[str, Any] = {
+            "env": env,
+            "capture_output": True,
+            "text": True,
+            "timeout": eff_timeout,
+            "check": False,
+        }
+        if preexec_fn is not None:
+            run_kwargs["preexec_fn"] = preexec_fn
         t0 = time.perf_counter()
         try:
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=eff_timeout,
-                check=False,
-                preexec_fn=_pin if cpus else None,
-            )
+            proc = subprocess.run(launch_cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
             meter_ledger = _read_meter_counts_ledger(counts_file)
             evals, _, _, _, extra_top, compact = _resolve_eval_accounting(None, meter_ledger, access_contract)
@@ -487,10 +615,6 @@ def run_numenomics_native(
         env[k] = str(threads)
     cpus = pinned_cpus(threads, first_cpu=worker_cpu)
 
-    def _pin() -> None:
-        if cpus and hasattr(os, "sched_setaffinity"):
-            os.sched_setaffinity(0, set(cpus))
-
     with tempfile.TemporaryDirectory(prefix="apin-numenomics-native-") as td:
         out_bin = Path(td) / "approx_v2.bin"
         cmd = [
@@ -517,17 +641,19 @@ def run_numenomics_native(
             if (float(max_seconds) > 0.0 and math.isfinite(float(max_seconds)))
             else None
         )
+        launch_cmd, preexec_fn = _prepare_pinned_command(cmd, worker=worker, cpus=cpus)
+        run_kwargs: dict[str, Any] = {
+            "env": env,
+            "capture_output": True,
+            "text": True,
+            "timeout": eff_timeout,
+            "check": False,
+        }
+        if preexec_fn is not None:
+            run_kwargs["preexec_fn"] = preexec_fn
         t0 = time.perf_counter()
         try:
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=eff_timeout,
-                check=False,
-                preexec_fn=_pin if cpus else None,
-            )
+            proc = subprocess.run(launch_cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
             return _row(
                 "timeout",
