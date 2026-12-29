@@ -66,7 +66,7 @@ class _FakeBSModel:
 
 
 class _FakeCompositeBSModel:
-    """Model combining `simplex[3] w`, `matrix[2, 3] B` (col-major), and `ordered[2] c`."""
+    """Model combining `simplex[3] w`, `matrix[2, 3] B` (col-major), `cholesky_factor_corr[2] L`, and `ordered[2] c`."""
 
     NAMES = [
         "w.1",
@@ -78,10 +78,14 @@ class _FakeCompositeBSModel:
         "B.2.2",
         "B.1.3",
         "B.2.3",
+        "L.1.1",
+        "L.2.1",
+        "L.1.2",
+        "L.2.2",
         "c.1",
         "c.2",
     ]
-    UNC_DIM = 10  # 2 (simplex[3]) + 6 (matrix[2,3]) + 2 (ordered[2])
+    UNC_DIM = 11  # 2 (simplex[3]) + 6 (matrix[2,3]) + 1 (cholesky_factor_corr[2]) + 2 (ordered[2])
 
     def param_unc_num(self) -> int:
         return self.UNC_DIM
@@ -119,8 +123,59 @@ class _FakeCompositeBSModel:
         w = np.exp(logits)
         w /= float(np.sum(w))
         B_col = q[2:8]
-        c = np.array([q[8], q[8] + math.exp(float(q[9]))], dtype=np.float64)
-        return np.concatenate([w, B_col, c])
+        # cholesky_factor_corr[2] in column-major order: [L.1.1, L.2.1, L.1.2, L.2.2]
+        rho = math.tanh(float(q[8]))
+        L_col = np.array([1.0, rho, 0.0, math.sqrt(max(1e-12, 1.0 - rho * rho))], dtype=np.float64)
+        c = np.array([q[9], q[9] + math.exp(float(q[10]))], dtype=np.float64)
+        return np.concatenate([w, B_col, L_col, c])
+
+
+class _FakeArrayVectorBSModel:
+    """BridgeStan model for `array[2] vector[3] v` and `array[2] row_vector[3] rv`.
+
+    Mirrors real BridgeStan 2.9.0 behavior: unconstrained `q` is row-major (contiguous per array
+    element), whereas `param_names()` and `param_constrain(q)` emit column-major order
+    (`param_constrain([1,2,3,4,5,6]) == [1,4,2,5,3,6]`).
+    """
+
+    NAMES = [
+        "v.1.1",
+        "v.2.1",
+        "v.1.2",
+        "v.2.2",
+        "v.1.3",
+        "v.2.3",
+        "rv.1.1",
+        "rv.2.1",
+        "rv.1.2",
+        "rv.2.2",
+        "rv.1.3",
+        "rv.2.3",
+    ]
+    UNC_DIM = 12
+    ROW_TO_COL = [0, 3, 1, 4, 2, 5]
+
+    def param_unc_num(self) -> int:
+        return self.UNC_DIM
+
+    def param_names(self, *, include_tp: bool = False, include_gq: bool = False) -> list[str]:
+        del include_tp, include_gq
+        return list(self.NAMES)
+
+    def log_density_gradient(
+        self, q: np.ndarray, *, propto: bool = False, jacobian: bool = True
+    ) -> tuple[float, np.ndarray]:
+        assert propto is False and jacobian is True
+        q = np.asarray(q, dtype=np.float64)
+        weights = np.arange(1.0, self.UNC_DIM + 1.0, dtype=np.float64)
+        return -0.5 * float(np.sum(weights * q * q)), -weights * q
+
+    def param_constrain(
+        self, q: np.ndarray, *, include_tp: bool = False, include_gq: bool = False
+    ) -> np.ndarray:
+        del include_tp, include_gq
+        q = np.asarray(q, dtype=np.float64)
+        return np.concatenate([q[0:6][self.ROW_TO_COL], q[6:12][self.ROW_TO_COL]])
 
 
 # ---------------------------------------------------------------------------
@@ -165,12 +220,16 @@ def test_cli_parsing_full_flags_and_n_probes_validation(
     assert args.parity_only is True
     assert args.json_out == Path("report.json")
 
-    # Nit: `--n-probes < 2` fails loudly
+    # Nit: `--n-probes < 2` and `--chains < 2` fail loudly
     stan_file = tmp_path / "m.stan"
     stan_file.write_text("parameters { real x; } model { x ~ std_normal(); }\n", encoding="utf-8")
     rc = csm.main(["--stan", str(stan_file), "--n-probes", "1"])
     assert rc == csm.EXIT_FAIL
     assert "--n-probes must be >= 2" in capsys.readouterr().err
+
+    rc_c1 = csm.main(["--stan", str(stan_file), "--chains", "1"])
+    assert rc_c1 == csm.EXIT_FAIL
+    assert "chains>=2" in capsys.readouterr().err
 
 
 def test_cli_missing_files_and_strict_unsupported_prefix(
@@ -244,16 +303,19 @@ def test_compute_parity_metrics_exact_and_ln2_offset_and_mismatch() -> None:
         csm.compute_parity_metrics([math.nan, 0.0], [np.array([1.0]), np.array([1.0])], [0.0, 0.0], [np.array([1.0]), np.array([1.0])])
 
 
-def test_b3_matrix_simplex_ordered_and_generated_quantities_parity(
+def test_b3_matrix_cholesky_simplex_ordered_and_generated_quantities_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B3: `matrix[2,3]`, `simplex[3]`, `ordered[2]`, and extra `log_lik.*` pass parity cleanly."""
+    """B3 + Blocker 1: real `num_bench` col-major `param_names` + row-major `theta` for `matrix[2,3]`,
+    `cholesky_factor_corr[2]`, `simplex[3]`, `ordered[2]`, and extra `log_lik.*` pass parity cleanly.
+    """
     stan_file = tmp_path / "composite.stan"
     stan_file.write_text(
         """
         parameters {
           simplex[3] w;
           matrix[2, 3] B;
+          cholesky_factor_corr[2] L;
           ordered[2] c;
         }
         model {}
@@ -267,27 +329,32 @@ def test_b3_matrix_simplex_ordered_and_generated_quantities_parity(
     fake_nb.write_text("#!/bin/sh\n", encoding="utf-8")
     bs = _FakeCompositeBSModel()
 
-    # num_bench emits row-major flat B.1..B.6, stick-breaking simplex w.1..w.2,
-    # centered OrderedSoftplus c.1..c.2, and extra generated quantities log_lik.1..2.
-    port_names = ["w.1", "w.2", "B.1", "B.2", "B.3", "B.4", "B.5", "B.6", "c.1", "c.2"]
-    num_constrained_names = [
+    # Real `num_bench` emits row-major flat B.1..B.6 for reduced_param_names,
+    # column-major dotted `param_names` (B.1.1, B.2.1, ..., L.1.1, L.2.1, L.1.2, L.2.2),
+    # AND row-major `theta` values ([B11,B12,B13,B21,B22,B23], [L11,L12,L21,L22])!
+    port_names = ["w.1", "w.2", "B.1", "B.2", "B.3", "B.4", "B.5", "B.6", "L.1", "c.1", "c.2"]
+    num_constrained_names_col_major = [
         "w.1",
         "w.2",
         "w.3",
-        "B.1",
-        "B.2",
-        "B.3",
-        "B.4",
-        "B.5",
-        "B.6",
+        "B.1.1",
+        "B.2.1",
+        "B.1.2",
+        "B.2.2",
+        "B.1.3",
+        "B.2.3",
+        "L.1.1",
+        "L.2.1",
+        "L.1.2",
+        "L.2.2",
         "c.1",
         "c.2",
         "log_lik.1",
         "log_lik.2",
     ]
-    # Map row-major B.1..B.6 -> BridgeStan col-major B.1.1,B.2.1,B.1.2,B.2.2,B.1.3,B.2.3
-    row_to_col = [0, 3, 1, 4, 2, 5]
-    col_to_row = [0, 2, 4, 1, 3, 5]
+    row_to_col_B = [0, 3, 1, 4, 2, 5]
+    col_to_row_B = [0, 2, 4, 1, 3, 5]
+    col_to_row_L = [0, 2, 1, 3]
 
     def fake_nb_composite(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         del kw
@@ -297,17 +364,28 @@ def test_b3_matrix_simplex_ordered_and_generated_quantities_parity(
         for pt in pts:
             u = np.asarray(pt, dtype=np.float64)
             u_ilr, ld_s, J_s, dld_s = _simplex_sb_to_ilr(u[0:2])
-            B_col = u[2:8][row_to_col]
-            v_exp, ld_o, J_o, dld_o = _ordered_softplus_to_exp(u[8:10])
-            q_bs = np.concatenate([u_ilr, B_col, v_exp])
+            B_col = u[2:8][row_to_col_B]
+            L_unc = u[8:9]
+            v_exp, ld_o, J_o, dld_o = _ordered_softplus_to_exp(u[9:11])
+            q_bs = np.concatenate([u_ilr, B_col, L_unc, v_exp])
             lp_bs, g_bs = bs.log_density_gradient(q_bs, propto=False, jacobian=True)
             lp_num = lp_bs + ld_s + ld_o
             g_w = J_s.T @ g_bs[0:2] + dld_s
-            g_B_row = g_bs[2:8][col_to_row]
-            g_c = J_o.T @ g_bs[8:10] + dld_o
-            g_num = np.concatenate([g_w, g_B_row, g_c])
+            g_B_row = g_bs[2:8][col_to_row_B]
+            g_L = g_bs[8:9]
+            g_c = J_o.T @ g_bs[9:11] + dld_o
+            g_num = np.concatenate([g_w, g_B_row, g_L, g_c])
             th_bs = bs.param_constrain(q_bs, include_tp=False, include_gq=False)
-            th_num = np.concatenate([th_bs[0:3], th_bs[3:9][col_to_row], th_bs[9:11], np.array([-1.0, -2.0])])
+            # Emit theta in row-major order for both B and L, plus extra log_lik.*!
+            th_num = np.concatenate(
+                [
+                    th_bs[0:3],
+                    th_bs[3:9][col_to_row_B],
+                    th_bs[9:13][col_to_row_L],
+                    th_bs[13:15],
+                    np.array([-1.0, -2.0]),
+                ]
+            )
             probes.append(
                 {
                     "status": "finite",
@@ -321,9 +399,9 @@ def test_b3_matrix_simplex_ordered_and_generated_quantities_parity(
             0,
             json.dumps(
                 {
-                    "reduced_dim": 10,
+                    "reduced_dim": 11,
                     "reduced_param_names": port_names,
-                    "param_names": num_constrained_names,
+                    "param_names": num_constrained_names_col_major,
                     "probes": probes,
                 }
             ),
@@ -341,19 +419,102 @@ def test_b3_matrix_simplex_ordered_and_generated_quantities_parity(
     assert res["status"] == "pass_exact"
     assert res["passed"] is True
     assert res["simplex_slices"] == [[0, 2]]
-    assert res["ordered_slices"] == [[8, 10]]
+    assert res["ordered_slices"] == [[9, 11]]
     assert res["max_lp_rel_err"] < 1e-12
     assert res["max_grad_rel_err"] < 1e-12
     assert res["max_theta_err"] < 1e-12
 
-    # Also verify projecting constrained native draws with row-major B.1..B.6 + log_lik.*
-    raw_draws = np.arange(4 * 10 * len(num_constrained_names), dtype=np.float64).reshape(4, 10, -1)
-    proj, names, ignored = csm.project_constrained_draws_to_bs_names(raw_draws, num_constrained_names, bs.NAMES)
+    # Also verify projecting constrained native draws with flat row-major B.1..B.6 + log_lik.*
+    flat_names = [
+        "w.1", "w.2", "w.3",
+        "B.1", "B.2", "B.3", "B.4", "B.5", "B.6",
+        "L.1", "L.2", "L.3", "L.4",
+        "c.1", "c.2",
+        "log_lik.1", "log_lik.2",
+    ]
+    raw_draws = np.arange(4 * 10 * len(flat_names), dtype=np.float64).reshape(4, 10, -1)
+    proj, names, ignored = csm.project_constrained_draws_to_bs_names(raw_draws, flat_names, bs.NAMES)
     assert names == bs.NAMES
     assert ignored == ["log_lik.1", "log_lik.2"]
-    assert proj.shape == (4, 10, 11)
-    # B.2.1 is BridgeStan index 4, which corresponds to row-major B.4 (index 6 in num_constrained_names)
+    assert proj.shape == (4, 10, len(bs.NAMES))
+    # B.2.1 is BridgeStan index 4, which corresponds to row-major B.4 (index 6 in flat_names)
     assert np.array_equal(proj[:, :, 4], raw_draws[:, :, 6])
+
+
+def test_array_of_vectors_unconstrained_order_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocker 2: `array[2] vector[3]` and `array[2] row_vector[3]` are row-major in BridgeStan
+    unconstrained `q` while `param_names()` / `param_constrain()` are column-major.
+    """
+    stan_file = tmp_path / "arr_vec.stan"
+    stan_file.write_text(
+        """
+        parameters {
+          array[2] vector[3] v;
+          array[2] row_vector[3] rv;
+        }
+        model {}
+        """,
+        encoding="utf-8",
+    )
+    fake_nb = tmp_path / "num_bench"
+    fake_nb.write_text("#!/bin/sh\n", encoding="utf-8")
+    bs = _FakeArrayVectorBSModel()
+
+    # Sanity-check our fake matches Opus's BridgeStan observation:
+    assert bs.param_constrain(np.array([1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6], dtype=np.float64))[:6].tolist() == [
+        1.0, 4.0, 2.0, 5.0, 3.0, 6.0
+    ]
+
+    # Real num_bench stores both unconstrained q and probe theta row-major, while emitting col-major labels
+    port_names = ["v.1", "v.2", "v.3", "v.4", "v.5", "v.6", "rv.1", "rv.2", "rv.3", "rv.4", "rv.5", "rv.6"]
+    col_major_names = list(bs.NAMES)
+
+    def fake_nb_arr_vec(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        del kw
+        pfile = Path(cmd[cmd.index("--probe-parity") + 1])
+        pts = json.loads(pfile.read_text(encoding="utf-8"))
+        probes = []
+        for pt in pts:
+            q_row = np.asarray(pt, dtype=np.float64)
+            # In BridgeStan unconstrained space, array[2] vector[3] IS row-major (same as num_bench!)
+            lp, g = bs.log_density_gradient(q_row, propto=False, jacobian=True)
+            probes.append(
+                {
+                    "status": "finite",
+                    "logp": float(lp),
+                    "grad": g.tolist(),
+                    "theta": q_row.tolist(),  # num_bench emits theta row-major!
+                }
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            json.dumps(
+                {
+                    "reduced_dim": 12,
+                    "reduced_param_names": port_names,
+                    "param_names": col_major_names,
+                    "probes": probes,
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_nb_arr_vec)
+    res = csm.run_bridgestan_parity_check(
+        stan_path=stan_file,
+        data_path=None,
+        bs_model=bs,
+        num_bench=fake_nb,
+        n_probes=4,
+    )
+    assert res["status"] == "pass_exact"
+    assert res["passed"] is True
+    assert res["max_lp_rel_err"] < 1e-12
+    assert res["max_grad_rel_err"] < 1e-12
+    assert res["max_theta_err"] < 1e-12
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +706,82 @@ def test_b2_mcse_agreement_verdict_and_unchecked_parity_gates() -> None:
     assert v_div["passed"] is False
     assert v_div["exit_code"] == csm.EXIT_AGREEMENT_FAIL
     assert any("numenomics_divergences=3" in r for r in v_div["reasons"])
+
+
+def test_blocker3_frozen_parameter_in_one_sampler_fails_and_sd_tol_capped() -> None:
+    """Blocker 3: A parameter frozen at 0.0 in Numenomics while CmdStan samples N(0, 1)
+    must NEVER be masked as a structural constant and must fail with EXIT_AGREEMENT_FAIL.
+    Low ESS must also never inflate SD tolerance to accept a 100% SD error.
+    """
+    rng = np.random.default_rng(99)
+    names = ["L.1.1", "a", "b"]
+    # L.1.1 == 1.0 in BOTH samplers (true structural constant); a ~ N(0, 1) in BOTH;
+    # b ~ N(0, 1) in CmdStan, but FROZEN at 0.0 in Numenomics!
+    stan_3d = np.stack(
+        [np.ones((4, 300)), rng.normal(0.0, 1.0, size=(4, 300)), rng.normal(0.0, 1.0, size=(4, 300))],
+        axis=2,
+    )
+    num_3d = np.stack(
+        [np.ones((4, 300)), rng.normal(0.0, 1.0, size=(4, 300)), np.zeros((4, 300))],
+        axis=2,
+    )
+
+    cs_raw = csm.compute_sampler_diagnostics(stan_3d, compile_s=1.0, sampling_s=0.5, divergences=0, param_names=names)
+    nm_raw = csm.compute_sampler_diagnostics(num_3d, compile_s=0.1, sampling_s=0.2, divergences=0, param_names=names)
+    cs_rec, nm_rec, joint = csm.reconcile_head_to_head_diagnostics(
+        stan_chains=stan_3d,
+        stan_names=names,
+        stan_summary=cs_raw,
+        num_chains=num_3d,
+        num_names=names,
+        num_summary=nm_raw,
+    )
+    # Only L.1.1 is a joint structural constant; frozen `b` is NOT excluded!
+    assert joint == ["L.1.1"]
+    assert cs_rec["excluded_constant_params"] == ["L.1.1"]
+    assert nm_rec["excluded_constant_params"] == ["L.1.1"]
+    assert nm_rec["min_ess_bulk"] == 0.0
+    assert nm_rec["rhat_status"] == "undefined_identical_constants"
+
+    ag = csm.compute_posterior_agreement(num_3d, names, stan_3d, names)
+    assert ag["structural_constant_params"] == ["L.1.1"]
+    assert ag["frozen_in_one_sampler_params"] == ["b"]
+
+    verdict = csm.evaluate_sampling_verdict(
+        cmdstan_summary=cs_rec,
+        numenomics_summary=nm_rec,
+        agreement=ag,
+        parity={"status": "pass_exact"},
+    )
+    assert verdict["passed"] is False
+    assert verdict["exit_code"] == csm.EXIT_AGREEMENT_FAIL
+    assert any("frozen_in_one_sampler:b" in r for r in verdict["reasons"])
+    assert any("sd_disagreement:b" in r for r in verdict["reasons"])
+
+    # Also test capped SD tolerance directly on a low-ESS non-frozen row with 100% SD error:
+    fake_ag_low_ess = {
+        "n_params": 1,
+        "frozen_in_one_sampler_params": [],
+        "degenerate_stan_sd_params": [],
+        "per_param": [
+            {
+                "name": "x",
+                "structural_constant": False,
+                "mean_mcse_z": 0.1,
+                "sd_rel_err": 1.0,
+                "combined_sd_se": 0.71,  # 5 * 0.71 = 3.55 uncapped, but capped at 0.50!
+            }
+        ],
+    }
+    v_cap = csm.evaluate_sampling_verdict(
+        cmdstan_summary=cs_rec,
+        numenomics_summary={**cs_rec},
+        agreement=fake_ag_low_ess,
+        parity={"status": "pass_exact"},
+    )
+    assert v_cap["passed"] is False
+    assert v_cap["exit_code"] == csm.EXIT_AGREEMENT_FAIL
+    assert any("sd_disagreement:x(sd_rel=1.000>0.500)" in r for r in v_cap["reasons"])
 
 
 def test_s2_cmdstan_version_reads_past_line_80(tmp_path: Path) -> None:
@@ -840,9 +1077,12 @@ def test_end_to_end_unsupported_fallback_to_stan_bench_and_json_report(
     out_full = capsys.readouterr().out
     assert rc_full == csm.EXIT_OK
     assert "make_local=[" in out_full
+    assert "PRECOMPILED_HEADERS=false" in out_full
     assert "save_warmup=0" in out_full
     assert "sampling_s` includes warmup" in out_full
     assert "`warmup_s`" in out_full
+    assert "`sampling_evals` (post-warmup)" in out_full
+    assert "— (save_warmup=0)" in out_full
     assert "Overall Verdict:** **`PASS`**" in out_full
 
     doc = json.loads(out_json.read_text(encoding="utf-8"))
@@ -910,3 +1150,56 @@ def test_end_to_end_missing_num_bench_exits_nonzero_in_full_mode(
     assert rc == csm.EXIT_UNAVAILABLE
     assert "num_bench_unavailable" in out
     assert "Overall Verdict:** **`FAIL`**" in out
+
+
+def test_native_worker_receives_symmetric_subprocess_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Should-fix: native worker receives the exact same subprocess timeout as CmdStan."""
+    stan_file = tmp_path / "sym.stan"
+    stan_file.write_text("parameters { real mu; real<lower=0> sigma; } model {}\n", encoding="utf-8")
+    fake_worker = tmp_path / "numenomics-worker"
+    fake_worker.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_so = tmp_path / "sym_model.so"
+    fake_so.write_bytes(b"ELF")
+
+    seen: dict[str, Any] = {}
+    rng = np.random.default_rng(5)
+    draws_3d = rng.normal(size=(4, 40, 2))
+
+    def fake_native(**kw: Any) -> dict[str, Any]:
+        seen["subprocess_timeout"] = kw["subprocess_timeout"]
+        return {
+            "status": "ok",
+            "draws": draws_3d,
+            "trace_names": ["mu", "sigma"],
+            "compile_seconds": 0.01,
+            "wall_seconds": 0.11,
+            "warmup_seconds": 0.04,
+            "evals": 2000,
+            "sampling_evals": 1200,
+            "diagnostics": {"n_divergent": 0, "kernel": "AdaptiveWalnuts"},
+        }
+
+    monkeypatch.setattr(csm, "run_numenomics_native", fake_native)
+    _, _, summ = csm.run_numenomics_head_to_head(
+        stan_path=stan_file,
+        data_path=None,
+        real_so=fake_so,
+        bs_model=_FakeBSModel(),
+        bridgestan_compile_s=2.0,
+        use_native_stan_import=True,
+        rebase_1based=[],
+        worker_binary=fake_worker,
+        stan_bench=None,
+        chains=4,
+        draws=40,
+        seed=42,
+        threads=2,
+        cpus=[0, 1],
+        max_evals=100_000,
+        timeout=75.0,
+    )
+    assert seen["subprocess_timeout"] == 75.0
+    assert summ["sampling_evals"] == 1200
+    assert summ["total_evals"] == 2000

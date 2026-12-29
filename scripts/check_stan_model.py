@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -82,6 +83,7 @@ from verify_num_bridgestan_parity import (
     _assert_finite_scalar,
     _name_permutation,
     _ordered_softplus_to_exp,
+    _row_major_block_names,
     _sha256,
     _simplex_sb_to_ilr,
 )
@@ -265,8 +267,30 @@ def _strip_angle_constraints(stmt: str) -> str:
     return "".join(out)
 
 
-def parse_stan_parameter_kinds(stan_source: str) -> dict[str, str]:
-    """Parse `parameters { ... }` declarations into `{param_name: stan_type_keyword}`."""
+@dataclass(frozen=True)
+class StanParamSpec:
+    """Parsed Stan parameter declaration kind and outer array rank."""
+
+    kind: str
+    array_ndim: int = 0
+
+
+def _count_bracket_dims(bracket_expr: str) -> int:
+    """Count top-level comma-separated dimensions inside `[...]`."""
+    depth = 0
+    commas = 0
+    for ch in bracket_expr:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            commas += 1
+    return 1 + commas if bracket_expr.strip() else 0
+
+
+def parse_stan_parameter_specs(stan_source: str) -> dict[str, StanParamSpec]:
+    """Parse `parameters { ... }` declarations into `{param_name: StanParamSpec(kind, array_ndim)}`."""
     clean = _strip_stan_comments(stan_source)
     match = re.search(r"\bparameters\s*\{", clean)
     if not match:
@@ -283,24 +307,68 @@ def parse_stan_parameter_kinds(stan_source: str) -> dict[str, str]:
     if depth != 0:
         return {}
     body = clean[start : pos - 1]
-    kinds: dict[str, str] = {}
+    specs: dict[str, StanParamSpec] = {}
     for raw_stmt in body.split(";"):
         stmt = _strip_angle_constraints(raw_stmt).strip()
         if not stmt:
             continue
-        # Strip modern `array[...]` wrapper(s) before matching `<type>[dims] <name>[dims]`
+        array_ndim = 0
+        # Count modern `array[d1, d2, ...]` wrapper(s) before `<type>[dims] <name>[legacy_dims]`
         while True:
-            updated = re.sub(r"^array\s*\[[^\]]*\]\s*", "", stmt)
-            if updated == stmt:
+            arr_m = re.match(r"^array\s*\[([^\]]*)\]\s*", stmt)
+            if not arr_m:
                 break
-            stmt = updated.strip()
+            array_ndim += _count_bracket_dims(arr_m.group(1))
+            stmt = stmt[arr_m.end() :].strip()
         m = re.match(
-            r"^([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?$",
+            r"^([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s+([A-Za-z_]\w*)\s*(?:\[([^\]]*)\])?$",
             stmt,
         )
         if m:
-            kinds[m.group(2)] = m.group(1)
-    return kinds
+            if m.group(3):
+                array_ndim += _count_bracket_dims(m.group(3))
+            specs[m.group(2)] = StanParamSpec(kind=m.group(1), array_ndim=array_ndim)
+    return specs
+
+
+def parse_stan_parameter_kinds(stan_source: str) -> dict[str, str]:
+    """Parse `parameters { ... }` declarations into `{param_name: stan_type_keyword}`."""
+    return {name: spec.kind for name, spec in parse_stan_parameter_specs(stan_source).items()}
+
+
+def _bs_unconstrained_block_names(
+    base: str,
+    bs_shape: tuple[int, ...],
+    spec: StanParamSpec | None,
+) -> list[str]:
+    """Return dotted parameter names in BridgeStan's exact unconstrained `q` storage order.
+
+    Stan's `deserializer` reads outer `array[...]` dimensions in row-major order (contiguous per
+    array element), inner `matrix[R, C]` in column-major order, and `vector`/`row_vector`/`real`
+    in row-major order. Thus `array[2] vector[3]` is row-major in unconstrained `q` (even though
+    `param_names()` / `param_constrain()` emit it column-major), while `matrix[2, 3]` is
+    column-major in both unconstrained `q` and `param_constrain()`.
+    """
+    if not bs_shape:
+        return [base]
+    kind = spec.kind if spec is not None else ""
+    array_ndim = min(spec.array_ndim, len(bs_shape)) if spec is not None else 0
+    array_shape = bs_shape[:array_ndim]
+    elem_shape = bs_shape[array_ndim:]
+
+    coords: list[tuple[int, ...]] = []
+    outer_iter = list(np.ndindex(*array_shape)) if array_shape else [()]
+    for arr_idx in outer_iter:
+        if kind == "matrix" and len(elem_shape) == 2:
+            for col in range(elem_shape[1]):
+                for row in range(elem_shape[0]):
+                    coords.append((*arr_idx, row, col))
+        elif elem_shape:
+            for elem_idx in np.ndindex(*elem_shape):
+                coords.append((*arr_idx, *elem_idx))
+        else:
+            coords.append(arr_idx)
+    return [f"{base}." + ".".join(str(int(c) + 1) for c in t) for t in coords]
 
 
 def _group_param_blocks(names: Sequence[str]) -> list[tuple[str, list[str], list[int]]]:
@@ -381,13 +449,15 @@ def align_unconstrained_and_transforms(
     bs_names: Sequence[str],
     num_unc_names: Sequence[str],
     unc_dim: int,
-    stan_param_kinds: Mapping[str, str],
+    stan_param_specs: Mapping[str, StanParamSpec | str],
 ) -> tuple[list[int], list[int], list[tuple[int, int]], list[tuple[int, int]], str]:
     """Build `(bs_to_num, num_to_bs, simplex_slices, ordered_slices, strategy)` for parity probing.
 
     Supports:
-      - Scalar, vector, and multi-dimensional matrix/array parameters (translating `num_bench`
-        row-major flat `B.1..B.6` to BridgeStan column-major `B.1.1..B.2.3`)
+      - Scalar, vector, `matrix[R, C]` (col-major in BridgeStan `q`, row-major in `num_bench`),
+        `array[M] vector[K]` / `array[M] row_vector[K]` / `array[M, K] real` (row-major in both
+        BridgeStan `q` and `num_bench`, even though BridgeStan `param_names()` lists col-major),
+        and `array[M] matrix[R, C]`
       - `simplex[K]` (and arrays of simplexes) mapped via stick-breaking -> Helmert ILR
       - `ordered[K]` (and arrays of ordered vectors) mapped via OrderedSoftplus -> OrderedExp
       - Reordered parameter blocks between Stan and `num_bench`
@@ -418,11 +488,30 @@ def align_unconstrained_and_transforms(
             n_b_names, n_b_idxs = num_blocks_by_base[base]
             u_len = len(n_b_names)
             shape = _infer_bs_block_shape(base, bs_b_names)
-            kind = stan_param_kinds.get(base, "")
+            raw_spec = stan_param_specs.get(base)
+            spec = (
+                raw_spec
+                if isinstance(raw_spec, StanParamSpec)
+                else (StanParamSpec(kind=raw_spec, array_ndim=0) if isinstance(raw_spec, str) else None)
+            )
+            kind = spec.kind if spec is not None else ""
 
             if u_len == len(bs_b_names) and set(n_b_names) == set(bs_b_names):
-                local_perm = _name_permutation(n_b_names, bs_b_names)
-                bs_to_num_map.extend(n_b_idxs[p] for p in local_perm)
+                # Use BridgeStan's exact unconstrained `q` storage order for this block
+                # (handles `matrix[R, C]` col-major vs `array[M] vector[K]` row-major).
+                if spec is not None and len(shape) >= 2:
+                    bs_unc_order = _bs_unconstrained_block_names(base, shape, spec)
+                else:
+                    bs_unc_order = bs_b_names
+                # `num_bench` stores multi-indexed unconstrained blocks in row-major order even
+                # if its labels are emitted in column-major order.
+                n_b_row_major = _row_major_block_names(n_b_names) if len(shape) >= 2 else n_b_names
+                if set(n_b_row_major) == set(bs_unc_order):
+                    local_perm = _name_permutation(n_b_row_major, bs_unc_order)
+                    bs_to_num_map.extend(n_b_idxs[p] for p in local_perm)
+                else:
+                    local_perm = _name_permutation(n_b_names, bs_b_names)
+                    bs_to_num_map.extend(n_b_idxs[p] for p in local_perm)
             else:
                 bs_to_num_map.extend(n_b_idxs)
 
@@ -441,8 +530,6 @@ def align_unconstrained_and_transforms(
             cursor += u_len
 
         if cursor == unc_dim and len(bs_to_num_map) == unc_dim and len(set(bs_to_num_map)) == unc_dim:
-            # `bs_to_num_map[bs_i] = num_idx`: so `num_to_bs[bs_i] = bs_to_num_map[bs_i]`
-            # and `bs_to_num[num_i] = bs_idx` satisfies `probes_num[num_i] = probes_bs[bs_to_num[num_i]]`.
             num_to_bs = list(bs_to_num_map)
             bs_to_num = [0] * unc_dim
             for bs_i, num_i in enumerate(num_to_bs):
@@ -621,6 +708,41 @@ def compute_parity_metrics(
     }
 
 
+def find_joint_structural_constants(
+    draws_num: np.ndarray,
+    names_num: Sequence[str],
+    draws_stan: np.ndarray,
+    names_stan: Sequence[str],
+    *,
+    sd_floor: float = 1e-12,
+) -> list[str]:
+    """Return ONLY parameters that are constant with identical value in BOTH samplers.
+
+    A parameter frozen in only one sampler (e.g., stuck chain/sampler at 0.0 while the other
+    samples N(0, 1)) is NEVER classified as a structural constant.
+    """
+    arr_num = np.asarray(draws_num, dtype=np.float64)
+    arr_stan = np.asarray(draws_stan, dtype=np.float64)
+    flat_num = arr_num.reshape(-1, arr_num.shape[-1])
+    flat_stan = arr_stan.reshape(-1, arr_stan.shape[-1])
+    stan_list = list(names_stan)
+    canon_num = canonicalize_num_param_names(names_num, stan_list)
+    num_idx = {nm: i for i, nm in enumerate(canon_num)}
+    out: list[str] = []
+    for j, name in enumerate(stan_list):
+        if name not in num_idx:
+            continue
+        col_s = flat_stan[:, j]
+        col_n = flat_num[:, num_idx[name]]
+        if not (bool(np.all(np.isfinite(col_s))) and bool(np.all(np.isfinite(col_n)))):
+            continue
+        ss = float(np.std(col_s, ddof=1)) if col_s.size >= 2 else 0.0
+        sn = float(np.std(col_n, ddof=1)) if col_n.size >= 2 else 0.0
+        if ss <= sd_floor and sn <= sd_floor and abs(float(np.mean(col_n)) - float(np.mean(col_s))) <= sd_floor:
+            out.append(name)
+    return out
+
+
 def compute_sampler_diagnostics(
     chains_3d: np.ndarray,
     *,
@@ -629,14 +751,17 @@ def compute_sampler_diagnostics(
     divergences: int,
     warmup_s: float | None = None,
     evals: int | None = None,
+    sampling_evals: int | None = None,
+    total_evals: int | None = None,
     param_names: Sequence[str] | None = None,
+    structural_constants: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compute standard Stan diagnostics (`min_ess_bulk`, `min_ess_tail`, `max_rhat`, ESS/s) and compile-inclusive walltime.
 
-    Structural zero-variance constants (identical across every draw and every chain, e.g.,
-    Cholesky `L.1.1 == 1.0`, `L.1.2 == 0.0`) are excluded from `min_ess_bulk`, `min_ess_tail`,
-    and `max_rhat` when at least one varying parameter exists, and are explicitly listed in
-    `excluded_constant_params`. Distinct stuck chains are NEVER excluded (they yield `rhat=inf`).
+    When `structural_constants` is explicitly provided (head-to-head mode), ONLY those jointly
+    verified constant parameters are excluded from `min_ess_bulk`, `min_ess_tail`, and `max_rhat`
+    so a parameter frozen in only one sampler is NEVER masked. Distinct stuck chains are NEVER
+    excluded (they yield `rhat=inf`).
     """
     arr = np.asarray(chains_3d, dtype=np.float64)
     if arr.ndim != 3:
@@ -659,7 +784,15 @@ def compute_sampler_diagnostics(
     if len(names) != dim:
         raise ValueError(f"param_names length {len(names)} != chains dim {dim}")
 
-    const_indices = [j for j in range(dim) if bool(np.all(arr[:, :, j] == arr[0, 0, j]))]
+    if structural_constants is not None:
+        allowed_const = set(structural_constants)
+        const_indices = [
+            j
+            for j in range(dim)
+            if names[j] in allowed_const and bool(np.all(arr[:, :, j] == arr[0, 0, j]))
+        ]
+    else:
+        const_indices = [j for j in range(dim) if bool(np.all(arr[:, :, j] == arr[0, 0, j]))]
     varying_indices = [j for j in range(dim) if j not in const_indices]
 
     if varying_indices and const_indices:
@@ -684,6 +817,9 @@ def compute_sampler_diagnostics(
     ess_bulk_total_s = float(ess.min_ess_bulk / total_wall_val) if total_wall_val > 0.0 else math.nan
     ess_tail_total_s = float(ess.min_ess_tail / total_wall_val) if total_wall_val > 0.0 else math.nan
 
+    eff_total_evals = int(total_evals) if total_evals is not None else (int(evals) if evals is not None else None)
+    eff_sampling_evals = int(sampling_evals) if sampling_evals is not None else None
+
     return {
         "n_chains": int(arr.shape[0]),
         "n_draws_per_chain": int(arr.shape[1]),
@@ -704,8 +840,49 @@ def compute_sampler_diagnostics(
         "max_rhat": max_rhat,
         "rhat_status": rhat_status,
         "divergences": int(divergences),
-        "evals": int(evals) if evals is not None else None,
+        "evals": eff_total_evals if eff_total_evals is not None else eff_sampling_evals,
+        "sampling_evals": eff_sampling_evals,
+        "total_evals": eff_total_evals,
     }
+
+
+def reconcile_head_to_head_diagnostics(
+    *,
+    stan_chains: np.ndarray,
+    stan_names: Sequence[str],
+    stan_summary: dict[str, Any],
+    num_chains: np.ndarray,
+    num_names: Sequence[str],
+    num_summary: dict[str, Any],
+    sd_floor: float = 1e-12,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Recompute CmdStan and Numenomics ESS/R-hat excluding ONLY joint structural constants."""
+    joint_consts = find_joint_structural_constants(
+        num_chains, num_names, stan_chains, stan_names, sd_floor=sd_floor
+    )
+    cs_upd = compute_sampler_diagnostics(
+        stan_chains,
+        compile_s=float(stan_summary["compile_s"]),
+        sampling_s=float(stan_summary["sampling_s"]),
+        divergences=int(stan_summary["divergences"]),
+        warmup_s=stan_summary.get("warmup_s"),
+        sampling_evals=stan_summary.get("sampling_evals"),
+        total_evals=stan_summary.get("total_evals"),
+        param_names=stan_names,
+        structural_constants=joint_consts,
+    )
+    nm_upd = compute_sampler_diagnostics(
+        num_chains,
+        compile_s=float(num_summary["compile_s"]),
+        sampling_s=float(num_summary["sampling_s"]),
+        divergences=int(num_summary["divergences"]),
+        warmup_s=num_summary.get("warmup_s"),
+        sampling_evals=num_summary.get("sampling_evals"),
+        total_evals=num_summary.get("total_evals"),
+        param_names=num_names,
+        structural_constants=joint_consts,
+    )
+    return {**stan_summary, **cs_upd}, {**num_summary, **nm_upd}, joint_consts
 
 
 def compute_posterior_agreement(
@@ -785,6 +962,7 @@ def compute_posterior_agreement(
 
     per_param: list[dict[str, Any]] = []
     structural_constants: list[str] = []
+    frozen_in_one_sampler: list[str] = []
     degenerate_params: list[str] = []
     max_mean_z_err = 0.0
     max_mean_z_param = ""
@@ -801,7 +979,10 @@ def compute_posterior_agreement(
         es = float(ess_stan_vec[j])
         en = float(ess_num_vec[j])
 
-        is_structural_const = ss <= sd_floor and sn <= sd_floor and abs(mn - ms) <= sd_floor
+        stan_const = ss <= sd_floor
+        num_const = sn <= sd_floor
+        is_structural_const = stan_const and num_const and abs(mn - ms) <= sd_floor
+        is_frozen_mismatch = (stan_const != num_const) or (stan_const and num_const and abs(mn - ms) > sd_floor)
         if is_structural_const:
             structural_constants.append(name)
             mz = 0.0
@@ -810,8 +991,9 @@ def compute_posterior_agreement(
             mcse_s = 0.0
             mcse_n = 0.0
             combined_sd_se = 0.0
-        elif ss <= sd_floor:
+        elif stan_const:
             degenerate_params.append(name)
+            frozen_in_one_sampler.append(name)
             mz = math.inf
             mcse_z = math.inf
             sr = math.inf
@@ -819,6 +1001,8 @@ def compute_posterior_agreement(
             mcse_n = sn / math.sqrt(max(1.0, en)) if sn > 0 else 0.0
             combined_sd_se = 0.0
         else:
+            if num_const:
+                frozen_in_one_sampler.append(name)
             mz = abs(mn - ms) / ss
             sr = abs(sn - ss) / ss
             eff_es = max(1.0, es)
@@ -843,6 +1027,7 @@ def compute_posterior_agreement(
             {
                 "name": name,
                 "structural_constant": is_structural_const,
+                "frozen_in_one_sampler": is_frozen_mismatch,
                 "mean_stan": ms,
                 "sd_stan": ss,
                 "ess_bulk_stan": es,
@@ -862,6 +1047,7 @@ def compute_posterior_agreement(
         "n_params": len(stan_names_list),
         "n_varying_params": len(stan_names_list) - len(structural_constants),
         "structural_constant_params": structural_constants,
+        "frozen_in_one_sampler_params": frozen_in_one_sampler,
         "ignored_extra_num_params": extra_in_num if ignore_extra_num_params else [],
         "max_mean_z_err": float(max_mean_z_err),
         "max_mean_z_param": max_mean_z_param,
@@ -882,6 +1068,7 @@ def evaluate_sampling_verdict(
     parity: Mapping[str, Any],
     mean_mcse_z_thresh: float = 5.0,
     sd_rel_thresh: float = 0.15,
+    sd_rel_cap: float = 0.50,
     rhat_thresh: float = 1.05,
     max_divergences: int = 0,
 ) -> dict[str, Any]:
@@ -907,11 +1094,16 @@ def evaluate_sampling_verdict(
         if divs > int(max_divergences):
             sampling_reasons.append(f"{label}_divergences={divs}>{int(max_divergences)}")
 
+    if agreement.get("frozen_in_one_sampler_params"):
+        sampling_reasons.append(
+            f"frozen_in_one_sampler:{','.join(agreement['frozen_in_one_sampler_params'][:5])}"
+        )
     if agreement.get("degenerate_stan_sd_params"):
         sampling_reasons.append(
             f"degenerate_stan_sd_disagreement:{','.join(agreement['degenerate_stan_sd_params'][:5])}"
         )
 
+    eff_sd_cap = max(float(sd_rel_thresh), float(sd_rel_cap))
     worst_mean_fail: str | None = None
     worst_sd_fail: str | None = None
     for row in agreement.get("per_param", []):
@@ -922,7 +1114,8 @@ def evaluate_sampling_verdict(
             if worst_mean_fail is None:
                 worst_mean_fail = f"{row['name']}(mcse_z={mz:.2f}>{mean_mcse_z_thresh:g})"
         sr = float(row["sd_rel_err"])
-        sd_tol = max(float(sd_rel_thresh), float(mean_mcse_z_thresh) * float(row.get("combined_sd_se", 0.0)))
+        # Cap the ESS-scaled SD tolerance so very low ESS can never accept a 100% SD error.
+        sd_tol = min(eff_sd_cap, max(float(sd_rel_thresh), float(mean_mcse_z_thresh) * float(row.get("combined_sd_se", 0.0))))
         if not math.isfinite(sr) or sr > sd_tol:
             if worst_sd_fail is None:
                 worst_sd_fail = f"{row['name']}(sd_rel={sr:.3f}>{sd_tol:.3f})"
@@ -953,6 +1146,7 @@ def evaluate_sampling_verdict(
         "thresholds": {
             "mean_mcse_z_thresh": float(mean_mcse_z_thresh),
             "sd_rel_thresh": float(sd_rel_thresh),
+            "sd_rel_cap": eff_sd_cap,
             "rhat_thresh": float(rhat_thresh),
             "max_divergences": int(max_divergences),
         },
@@ -1015,7 +1209,7 @@ def _probe_full_dim_against_bridgestan(
     bs_unc_dim: int,
     port_names: Sequence[str],
     num_constrained_names: Sequence[str],
-    stan_param_kinds: Mapping[str, str],
+    stan_param_specs: Mapping[str, StanParamSpec | str],
     probes_bs: np.ndarray,
     tol: float,
     rebase_1based: Sequence[str],
@@ -1025,19 +1219,22 @@ def _probe_full_dim_against_bridgestan(
         bs_names,
         port_names,
         bs_unc_dim,
-        stan_param_kinds,
+        stan_param_specs,
     )
     bs_list = list(bs_names)
     theta_num_to_bs: list[int] | None = None
     if num_constrained_names:
-        canon_theta = canonicalize_num_param_names(num_constrained_names, bs_list)
-        if all(nm in canon_theta for nm in bs_list):
-            idx_t = {nm: i for i, nm in enumerate(canon_theta)}
+        # Real `num_bench` labels `param_names` in Stan column-major order while emitting `theta`
+        # values in row-major order (and flat `B.1..B.6` blocks canonicalize to row-major as well).
+        # Applying `_row_major_block_names` aligns both forms accurately to BridgeStan's `bs_names`.
+        row_major_theta = _row_major_block_names(canonicalize_num_param_names(num_constrained_names, bs_list))
+        if all(nm in row_major_theta for nm in bs_list):
+            idx_t = {nm: i for i, nm in enumerate(row_major_theta)}
             theta_num_to_bs = [idx_t[nm] for nm in bs_list]
     elif len(port_names) == len(bs_list):
-        canon_port = canonicalize_num_param_names(port_names, bs_list)
-        if set(canon_port) == set(bs_list):
-            theta_num_to_bs = _name_permutation(canon_port, bs_list)
+        row_major_port = _row_major_block_names(canonicalize_num_param_names(port_names, bs_list))
+        if set(row_major_port) == set(bs_list):
+            theta_num_to_bs = _name_permutation(row_major_port, bs_list)
 
     rep = _probe_num_bench_optional_data(
         num_bench,
@@ -1113,7 +1310,7 @@ def run_bridgestan_parity_check(
     """Probe exact log-density & gradient parity (`propto=False, jacobian=True`) against BridgeStan."""
     bs_unc_dim = int(bs_model.param_unc_num())
     bs_names = list(bs_model.param_names(include_tp=False, include_gq=False))
-    stan_param_kinds = parse_stan_parameter_kinds(stan_path.read_text(encoding="utf-8", errors="ignore"))
+    stan_param_specs = parse_stan_parameter_specs(stan_path.read_text(encoding="utf-8", errors="ignore"))
 
     base: dict[str, Any] = {
         "stan_import_attempted": False,
@@ -1187,7 +1384,7 @@ def run_bridgestan_parity_check(
                 bs_unc_dim=bs_unc_dim,
                 port_names=port_names,
                 num_constrained_names=num_constrained_names,
-                stan_param_kinds=stan_param_kinds,
+                stan_param_specs=stan_param_specs,
                 probes_bs=probes_bs,
                 tol=tol,
                 rebase_1based=rebase_1based,
@@ -1258,7 +1455,7 @@ def run_bridgestan_parity_check(
                 bs_unc_dim=bs_unc_dim,
                 port_names=list(bb_meta.get("reduced_param_names") or []),
                 num_constrained_names=list(bb_meta.get("param_names") or []),
-                stan_param_kinds=stan_param_kinds,
+                stan_param_specs=stan_param_specs,
                 probes_bs=probes_bs,
                 tol=tol,
                 rebase_1based=rebase_1based,
@@ -1383,7 +1580,8 @@ def run_cmdstan_head_to_head(
         sampling_s=metrics.sample_seconds,
         divergences=metrics.divergences,
         warmup_s=metrics.warmup_seconds,
-        evals=metrics.total_evals,
+        sampling_evals=metrics.total_evals,
+        total_evals=None,  # save_warmup=0: CmdStan CSV records post-warmup leapfrogs only
         param_names=param_names,
     )
     diag["sampler"] = "cmdstan"
@@ -1519,6 +1717,7 @@ def _run_numenomics_bridgestan_worker(
 
         divergences = int(diag_raw.get("n_divergent", 0) or 0)
         evals = int(diag_raw.get("total_evals", 0) or 0)
+        samp_evals = diag_raw.get("sampling_evals")
         warmup_s = diag_raw.get("warmup_seconds")
         summary = compute_sampler_diagnostics(
             chains_constrained,
@@ -1526,7 +1725,8 @@ def _run_numenomics_bridgestan_worker(
             sampling_s=float(sampling_s),
             divergences=divergences,
             warmup_s=float(warmup_s) if warmup_s is not None else None,
-            evals=evals,
+            sampling_evals=int(samp_evals) if samp_evals is not None else None,
+            total_evals=evals,
             param_names=names,
         )
         summary["sampler"] = "numenomics_cascade"
@@ -1619,6 +1819,7 @@ def _run_stan_bench_fallback(
 
         divergences = int(meta.get("n_divergences", meta.get("n_divergent", 0)) or 0)
         evals = int(meta.get("n_evals", meta.get("total_evals", 0)) or 0)
+        samp_evals = meta.get("sampling_evals")
         warmup_s = meta.get("warmup_seconds", meta.get("warmup_s"))
         summary = compute_sampler_diagnostics(
             chains_constrained,
@@ -1626,7 +1827,8 @@ def _run_stan_bench_fallback(
             sampling_s=float(sampling_s),
             divergences=divergences,
             warmup_s=float(warmup_s) if warmup_s is not None else None,
-            evals=evals,
+            sampling_evals=int(samp_evals) if samp_evals is not None else None,
+            total_evals=evals,
             param_names=names,
         )
         summary["sampler"] = "numenomics_cascade"
@@ -1673,6 +1875,7 @@ def run_numenomics_head_to_head(
             seed=int(seed),
             threads=int(threads),
             worker_cpu=int(cpus[0]) if cpus else None,
+            subprocess_timeout=float(timeout),
         )
         if raw["status"] == "ok" and raw["draws"] is not None:
             raw_chains = np.asarray(raw["draws"], dtype=np.float64)
@@ -1687,13 +1890,15 @@ def run_numenomics_head_to_head(
             sampling_s = max(0.0, total_s - compile_s)
             diag_raw = raw.get("diagnostics") or {}
             divergences = int(diag_raw.get("n_divergent", 0) or 0)
+            samp_evals = raw.get("sampling_evals", diag_raw.get("sampling_evals"))
             summary = compute_sampler_diagnostics(
                 chains_3d,
                 compile_s=compile_s,
                 sampling_s=sampling_s,
                 divergences=divergences,
                 warmup_s=raw.get("warmup_seconds"),
-                evals=raw.get("evals"),
+                sampling_evals=int(samp_evals) if samp_evals is not None else None,
+                total_evals=raw.get("evals"),
                 param_names=names,
             )
             summary["sampler"] = "numenomics_cascade"
@@ -1832,7 +2037,7 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
                 f"`STAN_THREADS={'true' if cs.get('stan_threads') else 'false'}`, "
                 f"`chains={cs['n_chains']}`, `warmup={cs.get('warmup_iterations')}`, "
                 f"`draws={cs['n_draws_per_chain']}`, `threads={cs.get('threads')}`, "
-                f"`toolchain_prewarm_s={_fmt_float(cs.get('toolchain_prewarm_s'), '.3f')}s` (excluded from `compile_s`)",
+                f"`toolchain_prewarm_s={_fmt_float(cs.get('toolchain_prewarm_s'), '.3f')}s` (excluded from `compile_s`; note `PRECOMPILED_HEADERS=false` adds ~5–15s to per-model C++ compile time vs a PCH-enabled CmdStan build)",
                 f"- **Numenomics backend:** `{nm.get('backend')}`"
                 + (f", `route={nm['route']}`" if nm.get("route") else "")
                 + f", `chains={nm['n_chains']}`, `draws={nm['n_draws_per_chain']}`, `threads={nm.get('threads')}`",
@@ -1852,7 +2057,8 @@ def render_verification_report(report: Mapping[str, Any]) -> str:
                 f"| `min_ess_tail/s` (total wall) | {_fmt_float(cs['min_ess_tail_per_total_s'], '.1f')} | {_fmt_float(nm['min_ess_tail_per_total_s'], '.1f')} |",
                 f"| `max_rhat` (`status`) | {_fmt_float(cs['max_rhat'], '.4f')} (`{cs['rhat_status']}`) | {_fmt_float(nm['max_rhat'], '.4f')} (`{nm['rhat_status']}`) |",
                 f"| `divergences` | {cs['divergences']} | {nm['divergences']} |",
-                f"| `evals` | {cs['evals'] if cs.get('evals') is not None else '—'} | {nm['evals'] if nm.get('evals') is not None else '—'} |",
+                f"| `sampling_evals` (post-warmup) | {cs['sampling_evals'] if cs.get('sampling_evals') is not None else '—'} | {nm['sampling_evals'] if nm.get('sampling_evals') is not None else '—'} |",
+                f"| `total_evals` (incl. warmup) | {'— (save_warmup=0)' if cs.get('total_evals') is None else cs['total_evals']} | {nm['total_evals'] if nm.get('total_evals') is not None else '—'} |",
             ]
         )
         cs_const = cs.get("excluded_constant_params") or []
@@ -1946,10 +2152,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ERROR: .json data file not found: {data_path}", file=sys.stderr)
             return EXIT_UNAVAILABLE
 
-    if args.chains < 1 or args.draws < 4 or args.warmup < 0:
+    if args.chains < 2 or args.draws < 4 or args.warmup < 0:
         print(
             f"ERROR: invalid sampling args (chains={args.chains}, warmup={args.warmup}, draws={args.draws}); "
-            "require chains>=1, warmup>=0, draws>=4",
+            "require chains>=2 (for split-Rhat), warmup>=0, draws>=4",
             file=sys.stderr,
         )
         return EXIT_FAIL
@@ -2095,6 +2301,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cpus=cpus,
                 max_evals=int(args.max_evals),
                 timeout=float(args.timeout),
+            )
+            stan_summary, num_summary, _joint_consts = reconcile_head_to_head_diagnostics(
+                stan_chains=stan_chains,
+                stan_names=stan_names,
+                stan_summary=stan_summary,
+                num_chains=num_chains,
+                num_names=num_names,
+                num_summary=num_summary,
             )
             agreement = compute_posterior_agreement(num_chains, num_names, stan_chains, stan_names)
             verdict = evaluate_sampling_verdict(

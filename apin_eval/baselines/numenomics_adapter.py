@@ -576,6 +576,7 @@ def run_numenomics_native(
     threads: int = 1,
     worker_cpu: int | None = None,
     config_file: str | Path | None = None,
+    subprocess_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Run `numenomics-worker` natively on a `.num` or `.stan` model (zero BridgeStan / stanc3).
 
@@ -636,11 +637,18 @@ def run_numenomics_native(
             cmd += ["--with-evidence"]
         if config_file is not None:
             cmd += ["--config", str(Path(config_file).resolve())]
-        eff_timeout = (
-            float(max_seconds) * 2.0 + 30.0
-            if (float(max_seconds) > 0.0 and math.isfinite(float(max_seconds)))
-            else None
-        )
+        if subprocess_timeout is not None:
+            eff_timeout = (
+                float(subprocess_timeout)
+                if (float(subprocess_timeout) > 0.0 and math.isfinite(float(subprocess_timeout)))
+                else None
+            )
+        else:
+            eff_timeout = (
+                float(max_seconds) * 2.0 + 30.0
+                if (float(max_seconds) > 0.0 and math.isfinite(float(max_seconds)))
+                else None
+            )
         launch_cmd, preexec_fn = _prepare_pinned_command(cmd, worker=worker, cpus=cpus)
         run_kwargs: dict[str, Any] = {
             "env": env,
