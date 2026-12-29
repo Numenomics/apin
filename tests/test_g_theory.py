@@ -1042,3 +1042,94 @@ def test_raw_metric_lower_is_better_orientation_and_cli_error_handling(
         rc = cli_main(bad_args)
         assert rc == 2
         assert "error:" in capsys.readouterr().err
+
+
+def test_partial_missing_telemetry_for_one_method_raises_error() -> None:
+    from apin_eval.g_theory import observations_from_apin_run_v1
+
+    # Remove seed_ess_bulk_per_s from ONLY m1 while m0 still has it.
+    doc_ess = _synthetic_apin_run_v1(include_ess=True)
+    per_case_ess = doc_ess["per_case"]
+    assert isinstance(per_case_ess, dict)
+    for cid in ("c0", "c1"):
+        per_case_ess[cid]["m1"].pop("seed_ess_bulk_per_s")
+    with pytest.raises(ValueError, match="seed_ess_bulk_per_s.*m1"):
+        observations_from_apin_run_v1(doc_ess, metric="log10_ess_per_s")
+
+    # Same for open_score: removing seed_bias_ess from ONLY m1 must raise.
+    doc_open = _synthetic_apin_run_v1(include_ess=True)
+    per_case_open = doc_open["per_case"]
+    assert isinstance(per_case_open, dict)
+    for cid in ("c0", "c1"):
+        per_case_open[cid]["m1"].pop("seed_bias_ess")
+    with pytest.raises(ValueError, match="seed_bias_ess.*m1"):
+        observations_from_apin_run_v1(doc_open, metric="open_score")
+
+
+def test_disjoint_target_unbalanced_d_study_never_recommends_replicates_or_already_met() -> None:
+    # Disjoint target sets across methods A and B with large sigma_T^2, tiny sigma_MT^2, and small sigma_e^2:
+    # Balanced plug-in G > 0.90, but exact unbalanced G ~ 0.72 < 0.90 because non-overlapping
+    # targets leak sigma_T^2 into pairwise contrast variance (irreducible by adding replicates r!).
+    rng = np.random.default_rng(55)
+    t_eff = {f"t{i}": float(rng.normal(0.0, 4.0)) for i in range(8)}
+    m_eff = {"A": 2.0, "B": 0.0, "C": -2.0}
+    coverage = {
+        "A": [f"t{i}" for i in range(4)],
+        "B": [f"t{i}" for i in range(4, 8)],
+        "C": [f"t{i}" for i in range(8)],
+    }
+    obs = [
+        GTheoryObservation(m, t, s, m_eff[m] + t_eff[t] + float(rng.normal(0.0, 0.3)))
+        for m, t_list in coverage.items()
+        for t in t_list
+        for s in range(3)
+    ]
+    rep = analyze_g_theory(obs, metric="raw", seed_structure="none", thresholds=(0.80, 0.90))
+    assert not rep.is_balanced
+    assert rep.g_coeff is not None and rep.balanced_g_coeff is not None
+    assert rep.g_coeff < 0.90 < rep.balanced_g_coeff
+    assert rep.d_study is not None
+
+    t90 = next(t for t in rep.d_study.thresholds if abs(t.target_g - 0.90) < 1e-6)
+    assert t90.asymptotic_g_at_current_n < 0.90
+    assert t90.achievable_by_replicates_only is False
+    assert t90.r_star_at_current_n is None
+    assert t90.n_star_at_current_r is not None and t90.n_star_at_current_r > rep.effective_n
+    assert rep.d_study.recommendation == "add_targets"
+
+
+def test_unavailable_baseline_excluded_as_non_applicable_in_log10_speedup() -> None:
+    from apin_eval.g_theory import observations_from_apin_run_v1
+
+    # Baseline m0 is 'unavailable' on target c0 (both seeds), ok on c1.
+    cells = [
+        ["b0000-m0", "unavailable", None, 0, 0.0, 0, 0],
+        ["b0000-m1", "ok", "Standard", 1000, 0.5, 800, 0],
+        ["b0001-m0", "ok", "Standard", 1000, 0.3, 600, 0],
+        ["b0001-m1", "ok", "Standard", 1000, 0.6, 900, 0],
+        ["b0002-m0", "unavailable", None, 0, 0.0, 0, 0],
+        ["b0002-m1", "ok", "Standard", 1000, 0.55, 850, 0],
+        ["b0003-m0", "ok", "Standard", 1000, 0.35, 650, 0],
+        ["b0003-m1", "ok", "Standard", 1000, 0.65, 950, 0],
+    ]
+    doc = _synthetic_apin_run_v1(include_ess=True, cells=cells)
+    obs = observations_from_apin_run_v1(doc, metric="log10_speedup", baseline_method="m0")
+    # Only c1 rows (2 methods x 2 seeds = 4 observations) should remain; c0 is excluded as non-applicable!
+    assert len(obs) == 4
+    assert all(o.target_id == "c1" for o in obs)
+    assert all(o.baseline_status == "ok" for o in obs)
+
+    # Also verify _encode_values_with_failures excludes direct GTheoryObservation with baseline_status='unavailable'.
+    direct_obs = [
+        GTheoryObservation("m0", "t0", 0, 100.0, status="ok", baseline_value=None, baseline_status="unavailable"),
+        GTheoryObservation("m0", "t1", 0, 200.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("m0", "t2", 0, 220.0, status="ok", baseline_value=110.0, baseline_status="ok"),
+        GTheoryObservation("m1", "t0", 0, 400.0, status="ok", baseline_value=None, baseline_status="unavailable"),
+        GTheoryObservation("m1", "t1", 0, 400.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("m1", "t2", 0, 440.0, status="ok", baseline_value=110.0, baseline_status="ok"),
+    ]
+    rep = analyze_g_theory(direct_obs, metric="log10_speedup", baseline_failure_policy="censor")
+    assert rep.n_observations == 4
+    assert rep.failures.n_failed == 0
+    assert rep.failures.n_baseline_censored == 0
+    assert rep.failures.n_baseline_excluded == 2

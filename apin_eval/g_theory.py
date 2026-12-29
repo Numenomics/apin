@@ -826,7 +826,11 @@ def _fit_profiled_reml_core(
                     proj_grad[idx_k] = max(0.0, float(g_psi_chk[idx_k]))
                 else:
                     proj_grad[idx_k] = float(g_psi_chk[idx_k])
-            if bool(res_p.success) and float(np.max(np.abs(proj_grad))) <= 1e-3:
+            # Scale KKT tolerance with condition number / objective magnitude so float64
+            # roundoff at extreme lambda (~1e10) does not cause CPU/BLAS-dependent false negatives.
+            max_lam = float(np.max(best_lam)) if len(best_lam) else 0.0
+            kkt_tol = max(1e-3, 1e-11 * max_lam, 1e-6 * max(1.0, abs(best_dev)))
+            if bool(res_p.success) and float(np.max(np.abs(proj_grad))) <= kkt_tol:
                 best_converged = True
 
     dev, _, beta_s, sigma_e_s = _eval(best_lam)
@@ -1145,26 +1149,46 @@ def _method_weight_matrix(
     return w_mat, method_means, effective_n, effective_r
 
 
-def _error_covariance_matrix(enc: _DesignEncoding, vc: VarianceComponents, w_mat: np.ndarray) -> np.ndarray:
-    """Compute exact n_M x n_M error covariance ``Omega = W^T Sigma_err W`` without forming N x N."""
+def _error_covariance_components(
+    enc: _DesignEncoding, vc: VarianceComponents, w_mat: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decompose ``Omega = Omega_target + Omega_rep`` into replicate-invariant and replicate-reducible parts."""
     assert vc.sigma_e_sq is not None and vc.sigma_t_sq is not None and vc.sigma_mt_sq is not None
     assert vc.sigma_s_sq is not None and vc.sigma_ts_sq is not None
     n_m = w_mat.shape[1]
-    omega = vc.sigma_e_sq * (w_mat.T @ w_mat)
+    omega_target = np.zeros((n_m, n_m), dtype=np.float64)
+    omega_rep = vc.sigma_e_sq * (w_mat.T @ w_mat)
 
-    def _add_term(sigma_sq: float, idx: np.ndarray, n_levels: int) -> None:
-        nonlocal omega
+    def _add_term(mat: np.ndarray, sigma_sq: float, idx: np.ndarray, n_levels: int) -> np.ndarray:
         if sigma_sq <= 0.0:
-            return
+            return mat
         zt_w = np.zeros((n_levels, n_m), dtype=np.float64)
         np.add.at(zt_w, idx, w_mat)
-        omega = omega + sigma_sq * (zt_w.T @ zt_w)
+        return mat + sigma_sq * (zt_w.T @ zt_w)
 
-    _add_term(vc.sigma_t_sq, enc.t_idx, len(enc.targets))
-    _add_term(vc.sigma_mt_sq, enc.mt_idx, enc.n_mt)
-    _add_term(vc.sigma_s_sq, enc.s_idx, len(enc.seeds))
-    _add_term(vc.sigma_ts_sq, enc.ts_idx, enc.n_ts)
-    return 0.5 * (omega + omega.T)
+    omega_target = _add_term(omega_target, vc.sigma_t_sq, enc.t_idx, len(enc.targets))
+    omega_target = _add_term(omega_target, vc.sigma_mt_sq, enc.mt_idx, enc.n_mt)
+    omega_rep = _add_term(omega_rep, vc.sigma_s_sq, enc.s_idx, len(enc.seeds))
+    omega_rep = _add_term(omega_rep, vc.sigma_ts_sq, enc.ts_idx, enc.n_ts)
+    return 0.5 * (omega_target + omega_target.T), 0.5 * (omega_rep + omega_rep.T)
+
+
+def _error_covariance_matrix(enc: _DesignEncoding, vc: VarianceComponents, w_mat: np.ndarray) -> np.ndarray:
+    """Compute exact n_M x n_M error covariance ``Omega = W^T Sigma_err W`` without forming N x N."""
+    omega_target, omega_rep = _error_covariance_components(enc, vc, w_mat)
+    return omega_target + omega_rep
+
+
+def _avg_half_contrast_variance(omega: np.ndarray) -> float:
+    n_m = omega.shape[0]
+    if n_m < 2:
+        return 0.0
+    pair_vars = [
+        max(0.0, float(omega[i, i] + omega[j, j] - 2.0 * omega[i, j]))
+        for i in range(n_m)
+        for j in range(i + 1, n_m)
+    ]
+    return 0.5 * float(np.mean(pair_vars))
 
 
 def _compute_paired_contrasts(
@@ -1373,6 +1397,8 @@ def compute_d_study(
     thresholds: Sequence[float] = DEFAULT_RELIABILITY_THRESHOLDS,
     target_cost_ratio: float = 1.0,
     current_g: float | None = None,
+    sigma_delta_inf_sq: float | None = None,
+    sigma_delta_rep_sq: float | None = None,
 ) -> DStudyReport:
     """Compute D-study target/replicate budgets ``(n*, r*)`` and cost-normalized marginal SNR gains.
 
@@ -1380,9 +1406,11 @@ def compute_d_study(
     target relative to running one additional seed evaluation on an existing target
     (total cost modeled as ``n * (c_T + r)``, with ``c_R = 1``).
 
-    When ``current_g`` is supplied (e.g. exact unbalanced ``G`` from ``Omega``), it is used
-    to determine ``already_met`` so unbalanced designs are never falsely marked met via
-    mean-``(n, r)`` plug-in.
+    When ``sigma_delta_inf_sq`` and ``sigma_delta_rep_sq`` are supplied from the exact
+    unbalanced REML covariance decomposition ``Omega = Omega_target + Omega_rep``, all
+    budgets (``n*``, ``r*``, asymptotic ceiling, marginal SNR, and recommendations) reflect
+    the exact unbalanced error structure (including leaked ``sigma_T^2`` from non-overlapping
+    target coverage) rather than balanced plug-in formulas.
     """
     if current_n <= 0.0 or current_r <= 0.0:
         raise ValueError(f"current_n and current_r must be positive, got ({current_n}, {current_r})")
@@ -1420,12 +1448,23 @@ def compute_d_study(
         )
 
     assert vc.sigma_t_sq is not None and vc.sigma_s_sq is not None and vc.sigma_ts_sq is not None
-    cur_delta, _ = _balanced_error_variances(vc, current_n, current_r)
-    bal_g, cur_snr = _ratio_reliability(vc.sigma_m_sq, cur_delta)
-    actual_g = float(current_g) if current_g is not None else bal_g
+    # Effective per-target-unit irreducible and replicate-reducible error components:
+    # For balanced designs: eff_target_err = sigma_mt_sq, eff_rep_err = sigma_e_sq.
+    # For unbalanced designs: derived directly from Omega = Omega_target + Omega_rep so
+    # leaked sigma_T^2 from unequal target coverage is preserved in n*, r*, and G(n0, inf).
+    if sigma_delta_inf_sq is not None and sigma_delta_rep_sq is not None:
+        eff_target_err = max(0.0, float(sigma_delta_inf_sq) * current_n)
+        eff_rep_err = max(0.0, float(sigma_delta_rep_sq) * current_n * current_r)
+    else:
+        eff_target_err = vc.sigma_mt_sq
+        eff_rep_err = vc.sigma_e_sq
+
+    cur_delta = eff_target_err / current_n + eff_rep_err / (current_n * current_r)
+    derived_g, cur_snr = _ratio_reliability(vc.sigma_m_sq, cur_delta)
+    actual_g = float(current_g) if current_g is not None else derived_g
 
     # Marginal SNR gain of +1 target vs +1 replicate at current (n, r).
-    next_t_delta, _ = _balanced_error_variances(vc, current_n + 1.0, current_r)
+    next_t_delta = eff_target_err / (current_n + 1.0) + eff_rep_err / ((current_n + 1.0) * current_r)
     _, snr_plus_t = _ratio_reliability(vc.sigma_m_sq, next_t_delta)
     if math.isfinite(cur_snr) and math.isfinite(snr_plus_t):
         marg_t = max(0.0, snr_plus_t - cur_snr)
@@ -1435,14 +1474,14 @@ def compute_d_study(
     if vc.residual_confounded:
         marg_r: float | None = None
     else:
-        next_r_delta, _ = _balanced_error_variances(vc, current_n, current_r + 1.0)
+        next_r_delta = eff_target_err / current_n + eff_rep_err / (current_n * (current_r + 1.0))
         _, snr_plus_r = _ratio_reliability(vc.sigma_m_sq, next_r_delta)
         if math.isfinite(cur_snr) and math.isfinite(snr_plus_r):
             marg_r = max(0.0, snr_plus_r - cur_snr)
         else:
             marg_r = 0.0
 
-    asymp_g, _ = _ratio_reliability(vc.sigma_m_sq, vc.sigma_mt_sq / current_n)
+    asymp_g, _ = _ratio_reliability(vc.sigma_m_sq, eff_target_err / current_n)
 
     rows: list[DStudyThreshold] = []
     for raw_g in thresholds:
@@ -1469,7 +1508,7 @@ def compute_d_study(
             continue
 
         # 1. Targets needed at current r:
-        req_n = snr_star * (vc.sigma_mt_sq + vc.sigma_e_sq / current_r) / vc.sigma_m_sq
+        req_n = snr_star * (eff_target_err + eff_rep_err / current_r) / vc.sigma_m_sq
         n_star = max(1, int(math.ceil(req_n - 1e-12))) if req_n > 0.0 else 1
 
         # 2. Replicates needed at current n:
@@ -1477,15 +1516,15 @@ def compute_d_study(
             r_star: int | None = None
             achievable_r = False
         else:
-            slack = vc.sigma_m_sq / snr_star - vc.sigma_mt_sq / current_n
+            slack = vc.sigma_m_sq / snr_star - eff_target_err / current_n
             if slack <= 0.0:
                 r_star = None
                 achievable_r = False
-            elif vc.sigma_e_sq <= 0.0:
+            elif eff_rep_err <= 0.0:
                 r_star = 1
                 achievable_r = True
             else:
-                r_star = max(1, int(math.ceil((vc.sigma_e_sq / (current_n * slack)) - 1e-12)))
+                r_star = max(1, int(math.ceil((eff_rep_err / (current_n * slack)) - 1e-12)))
                 achievable_r = True
 
         # 3. Targets needed for absolute dependability Phi >= g_star at current r:
@@ -1499,8 +1538,8 @@ def compute_d_study(
         # 4. Exact cost-aware optimal (n*, r*) minimizing cost(n, r) = n * (target_cost_ratio + r):
         opt_n, opt_r, opt_cost = _exact_optimal_nr(
             vc.sigma_m_sq,
-            vc.sigma_mt_sq,
-            vc.sigma_e_sq,
+            eff_target_err,
+            eff_rep_err,
             snr_star,
             target_cost_ratio,
             residual_confounded=vc.residual_confounded,
@@ -1634,14 +1673,18 @@ def _encode_values_with_failures(
     n_base_excluded = 0
 
     for obs in observations:
-        if metric == "log10_speedup" and _is_failed_baseline(obs):
-            if baseline_failure_policy == "error":
-                raise ValueError(
-                    f"baseline failed on ({obs.target_id!r}, seed={obs.seed_id!r}) with status={obs.baseline_status!r}"
-                )
-            if baseline_failure_policy == "exclude":
+        if metric == "log10_speedup":
+            if obs.baseline_status in _NON_APPLICABLE_STATUSES:
                 n_base_excluded += 1
                 continue
+            if _is_failed_baseline(obs):
+                if baseline_failure_policy == "error":
+                    raise ValueError(
+                        f"baseline failed on ({obs.target_id!r}, seed={obs.seed_id!r}) with status={obs.baseline_status!r}"
+                    )
+                if baseline_failure_policy == "exclude":
+                    n_base_excluded += 1
+                    continue
 
         retained_obs.append(obs)
         method_tot[obs.method_id] = method_tot.get(obs.method_id, 0) + 1
@@ -2002,6 +2045,10 @@ def analyze_g_theory(
         bal_phi: float | None
         bal_g, _ = _ratio_reliability(vc.sigma_m_sq, bal_delta)
         bal_phi, _ = _ratio_reliability(vc.sigma_m_sq, bal_delta_abs)
+        w_mat, _, _, _ = _method_weight_matrix(enc, target_weights=target_weights)
+        omega_target, omega_rep = _error_covariance_components(enc, vc, w_mat)
+        s_delta_inf = _avg_half_contrast_variance(omega_target)
+        s_delta_rep = _avg_half_contrast_variance(omega_rep)
         d_study: DStudyReport | None = compute_d_study(
             vc,
             current_n=max(eff_n, 1.0),
@@ -2009,6 +2056,8 @@ def analyze_g_theory(
             thresholds=thresholds,
             target_cost_ratio=target_cost_ratio,
             current_g=g_coeff,
+            sigma_delta_inf_sq=s_delta_inf,
+            sigma_delta_rep_sq=s_delta_rep,
         )
     else:
         bal_g = None
@@ -2191,6 +2240,7 @@ def observations_from_apin_run_v1(
     # Decode retained cells respecting quarantine_policy, grouped by (case_id, raw_method).
     decoded: dict[tuple[str, str, int], dict[str, Any]] = {}
     avail_seeds_by_cm: dict[tuple[str, str], list[int]] = {}
+    non_applicable_keys: set[tuple[str, str, int]] = set()
     for row in rows:
         if len(row) != len(cols):
             continue
@@ -2207,9 +2257,10 @@ def observations_from_apin_run_v1(
         if ci >= n_cases or mi >= n_methods:
             raise ValueError(f"cell_id {cid_str!r} outside plan bounds")
         status = str(row[col_idx["status"]])
-        if status in _NON_APPLICABLE_STATUSES:
-            continue
         key = (case_ids[ci], raw_methods[mi], seed)
+        if status in _NON_APPLICABLE_STATUSES:
+            non_applicable_keys.add(key)
+            continue
         if key in decoded:
             raise ValueError(f"duplicate cell {cid_str!r} in apin.run.v1 document")
         decoded[key] = {
@@ -2227,28 +2278,27 @@ def observations_from_apin_run_v1(
         for pos, s_val in enumerate(sorted(s_list)):
             seed_pos[(case_id, raw_m, s_val)] = pos
 
-    # Validate that requested per-seed telemetry exists when ok cells are present.
+    # Validate that EVERY ok cell has the requested per-seed telemetry (never silently treat
+    # missing telemetry on one method as 100% failure rate).
     ok_keys = [k for k, v in decoded.items() if v["status"] == "ok"]
     if ok_keys and metric in ("log10_ess_per_s", "log10_speedup"):
-        has_any_ess = any(
-            isinstance(((per_case.get(c) or {}).get(m) or {}).get("seed_ess_bulk_per_s"), list)
-            for c, m, _ in ok_keys
-        )
-        if not has_any_ess:
-            raise ValueError(
-                f"document ({hw}/{split}) lacks per-seed 'seed_ess_bulk_per_s' telemetry "
-                f"required for metric={metric!r}"
-            )
+        for c, m, s in ok_keys:
+            ess_list = ((per_case.get(c) or {}).get(m) or {}).get("seed_ess_bulk_per_s")
+            pos = seed_pos[(c, m, s)]
+            if not isinstance(ess_list, list) or pos >= len(ess_list):
+                raise ValueError(
+                    f"document ({hw}/{split}) lacks per-seed 'seed_ess_bulk_per_s' telemetry "
+                    f"for ok cell ({c!r}, {m!r}, seed={s}) required for metric={metric!r}"
+                )
     if ok_keys and metric == "open_score":
-        has_any_bess = any(
-            isinstance(((per_case.get(c) or {}).get(m) or {}).get("seed_bias_ess"), list)
-            for c, m, _ in ok_keys
-        )
-        if not has_any_bess:
-            raise ValueError(
-                f"document ({hw}/{split}) lacks per-seed 'seed_bias_ess' telemetry "
-                f"required for metric='open_score'"
-            )
+        for c, m, s in ok_keys:
+            bess_list = ((per_case.get(c) or {}).get(m) or {}).get("seed_bias_ess")
+            pos = seed_pos[(c, m, s)]
+            if not isinstance(bess_list, list) or pos >= len(bess_list):
+                raise ValueError(
+                    f"document ({hw}/{split}) lacks per-seed 'seed_bias_ess' telemetry "
+                    f"for ok cell ({c!r}, {m!r}, seed={s}) required for metric='open_score'"
+                )
 
     # Resolve baseline method for log10_speedup.
     resolved_names = [_canonical_method_name(m) if canonicalize_methods else m for m in raw_methods]
@@ -2309,6 +2359,9 @@ def observations_from_apin_run_v1(
         base_val: float | None = None
         base_st = "ok"
         if metric == "log10_speedup" and base_raw is not None:
+            if (case_id, base_raw, seed) in non_applicable_keys:
+                # Baseline is structurally unavailable/unsupported on this target: exclude as non-applicable.
+                continue
             if (case_id, base_raw, seed) in decoded:
                 base_val, base_st = _seed_metric_value(case_id, base_raw, seed)
             else:
