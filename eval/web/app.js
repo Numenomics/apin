@@ -706,7 +706,7 @@ function budgetStrip(budget) {
 function provenance(data) {
   const { host = {}, engine = {}, gpu = {}, budget, scoring } = data.provenance ?? {};
   const sha = engine.git_sha ?? engine.numenomics_git_sha ?? data.numenomics_git_sha;
-  const cores = host.cpu_cores ?? host.physical_cores ?? host.cpu_count;
+  const cores = host.host_physical_cores ?? host.cpu_cores ?? host.physical_cores ?? host.cpu_count;
   const device = host.gpu_model || gpu.nvidia_smi?.split(",")[0];
   const seeds = data.paper_evals?.n_seeds;
   const facts = [

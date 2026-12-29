@@ -36,13 +36,15 @@ model destruction and process exit (see `numenomics_adapter`).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import dataclasses
+import inspect
 import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from . import ROOT
 
@@ -467,6 +469,82 @@ def run_metered_stan_peer(
     return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, div, **_trace_phase_costs(trace, cores=cores))
 
 
+_WALNUTPIE_THREAD_PARAM_NAMES: tuple[str, ...] = ("cores", "num_threads", "n_threads", "max_threads")
+
+
+def _walnutpie_thread_kwargs(fn: Any, cores: int) -> tuple[dict[str, int], bool]:
+    """Resolve the thread-budget kwarg for `walnuts_stan` / `walnuts_pyfunc`, if supported.
+
+    Current upstream `walnutpie` does not accept a `cores`/`num_threads` kwarg on `walnuts_stan`
+    (it launches one `std::jthread` per chain and respects `STAN_NUM_THREADS` inside Stan Math).
+    Inspect the callable signature so:
+    - builds exposing `cores` / `num_threads` / `n_threads` / `max_threads` receive `max(1, cores)`;
+    - `**kwargs` wrappers/stubs receive `cores=max(1, cores)` with safe `TypeError` fallback;
+    - strict upstream builds without a thread kwarg are called cleanly without raising `TypeError`.
+    """
+    n_cores = max(1, int(cores))
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {}, False
+    params = sig.parameters
+    for name in _WALNUTPIE_THREAD_PARAM_NAMES:
+        if name in params:
+            return {name: n_cores}, False
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {"cores": n_cores}, True
+    return {}, False
+
+
+@contextmanager
+def _scoped_stan_threads(cores: int) -> Iterator[None]:
+    """Scope `STAN_NUM_THREADS` to the lane's thread budget for the duration of a call."""
+    n_cores = max(1, int(cores))
+    prev = os.environ.get("STAN_NUM_THREADS")
+    os.environ["STAN_NUM_THREADS"] = str(n_cores)
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("STAN_NUM_THREADS", None)
+        else:
+            os.environ["STAN_NUM_THREADS"] = prev
+
+
+def _extract_walnutpie_divergences(result: Any) -> int | None:
+    """Extract divergences from a walnutpie result only when actually exposed; never fabricate 0."""
+    import numpy as np
+
+    if result is None:
+        return None
+    for attr in ("divergences", "num_divergent", "n_divergent"):
+        val = getattr(result, attr, None)
+        if val is not None and not isinstance(val, bool):
+            return int(val)
+    if isinstance(result, (list, tuple)) and result:
+        for attr in ("divergences", "num_divergent", "n_divergent"):
+            vals = [getattr(o, attr, None) for o in result]
+            if any(v is not None and not isinstance(v, bool) for v in vals):
+                return int(sum(int(v or 0) for v in vals))
+        if all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in result):
+            if all("divergent__" in getattr(o, "raw_parameters", ()) for o in result):
+                return int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in result))
+    return None
+
+
+def _call_walnutpie_with_thread_budget(fn: Any, *args: Any, cores: int, **kwargs: Any) -> Any:
+    """Call `walnuts_stan` / `walnuts_pyfunc` with lane thread budget (`STAN_NUM_THREADS` + kwarg if accepted)."""
+    thread_kw, allow_kw_fallback = _walnutpie_thread_kwargs(fn, cores)
+    call_kw = {**kwargs, **thread_kw}
+    with _scoped_stan_threads(cores):
+        try:
+            return fn(*args, **call_kw)
+        except TypeError as exc:
+            if allow_kw_fallback and thread_kw and any(k in str(exc) for k in thread_kw):
+                return fn(*args, **kwargs)
+            raise
+
+
 def _run_walnuts_metered(
     walnutpie: Any,
     meter: ApinMeter,
@@ -510,7 +588,7 @@ def _run_walnuts_metered(
         wp_kw["max_sampling_iter"] = 1000
     t1 = time.perf_counter()
     try:
-        outs = walnutpie.walnuts_stan(model, **wp_kw)
+        outs = _call_walnutpie_with_thread_budget(walnutpie.walnuts_stan, model, cores=cores, **wp_kw)
     except RuntimeError as exc:
         if "param_initialize() failed" not in str(exc) or "inits" in wp_kw:
             raise
@@ -543,7 +621,7 @@ def _run_walnuts_metered(
                     continue
             else:
                 raise exc
-        outs = walnutpie.walnuts_stan(model, inits=inits, **wp_kw)
+        outs = _call_walnutpie_with_thread_budget(walnutpie.walnuts_stan, model, cores=cores, inits=inits, **wp_kw)
     sample_s = time.perf_counter() - t1
     # Walnutpie writes transformed parameters and generated quantities too.
     # Its full header must stay aligned with the data, including vector columns.
@@ -556,15 +634,7 @@ def _run_walnuts_metered(
     n = min(a.shape[0] for a in per_chain)
     x = np.stack([a[:n] for a in per_chain])
     # Report divergences only when walnutpie actually exposes them; never hardcode 0.
-    divergences: int | None = None
-    for attr in ("divergences", "num_divergent", "n_divergent"):
-        vals = [getattr(o, attr, None) for o in outs]
-        if any(v is not None for v in vals):
-            divergences = int(sum(int(v or 0) for v in vals))
-            break
-    if divergences is None and all(hasattr(o, "get") and hasattr(o, "raw_parameters") for o in outs):
-        if all("divergent__" in getattr(o, "raw_parameters", ()) for o in outs):
-            divergences = int(sum(np.sum(np.asarray(o.get("divergent__")) > 0) for o in outs))
+    divergences = _extract_walnutpie_divergences(outs)
     phase_kw: dict[str, Any] = {}
     phase_agg = sum if int(cores) <= 1 else max
     for field_name, attrs in (

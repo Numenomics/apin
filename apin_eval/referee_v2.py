@@ -654,9 +654,13 @@ def run_diagnostics(
     """Self-diagnostics for one completed run. None means the method exposes neither test.
 
     `converged` is R-hat <= 1.05, or Pareto k-hat <= 0.5 for weighted draws. `diag_clean` also
-    requires no divergences. For HMC/NUTS/WALNUTS peers (`require_divergences=True`), missing
-    divergence evidence (`divergences is None`) never produces `diag_clean=True`: it returns
-    `False` if convergence failed and `None` otherwise.
+    requires no divergences. For HMC/NUTS peers that expose divergence counts
+    (`require_divergences=True`), missing divergence evidence (`divergences is None`) never
+    produces `diag_clean=True`: it returns `False` if convergence failed and `None` otherwise.
+    For samplers whose API structurally omits divergence counts (e.g. `walnutpie` WALNUTS,
+    `require_divergences=False`), `divs_unreported=True` is recorded transparently while
+    `diag_clean` reflects convergence (and still enforces `divergences == 0` if divergences are
+    provided).
 
     PSIS k-hat (`importance_diagnostics`) is only valid for global one-shot importance
     weights w_i ∝ pi(x_i)/q(x_i) from an i.i.d. proposal q. Pass `incremental_weights=True`
@@ -686,7 +690,8 @@ def run_diagnostics(
         return dict(max_rhat=round(float(rh), 6) if math.isfinite(rh) else None,
                     min_ess_bulk=round(float(ess_b), 2) if math.isfinite(ess_b) else None,
                     min_ess_tail=round(float(ess_t), 2) if math.isfinite(ess_t) else None,
-                    converged=converged, diag_clean=diag_clean)
+                    converged=converged, diag_clean=diag_clean,
+                    divs_unreported=bool(divergences is None))
     return {"converged": None, "diag_clean": None}
 
 

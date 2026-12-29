@@ -17,7 +17,12 @@ import numpy as np
 
 from ..contracts import AccessContract, RunSubmission
 from . import BaselineProtocolMetadata, ROOT, TimingPolicy, read_git_sha
-from ._meter import _flatten_posterior, _select_posterior_draws
+from ._meter import (
+    _call_walnutpie_with_thread_budget,
+    _extract_walnutpie_divergences,
+    _flatten_posterior,
+    _select_posterior_draws,
+)
 
 DEFAULT_UPSTREAM_WALNUTPIE = ROOT / "upstream" / "walnutpie"
 
@@ -179,8 +184,10 @@ def run_walnutpie_baseline(
 
         t_s0 = time.perf_counter()
         if access_contract == "whitebox":
-            res = wp.walnuts_stan(
+            res = _call_walnutpie_with_thread_budget(
+                wp.walnuts_stan,
                 resolved_stan_model,
+                cores=int(cpu_cores_pinned),
                 num_chains=int(chains),
                 seed=int(seed),
                 min_warmup_iter=min(50, int(warmup)),
@@ -189,8 +196,10 @@ def run_walnutpie_baseline(
                 max_sampling_iter=int(samples),
             )
         else:
-            res = wp.walnuts_pyfunc(
+            res = _call_walnutpie_with_thread_budget(
+                wp.walnuts_pyfunc,
                 logp_grad,
+                cores=int(cpu_cores_pinned),
                 num_params=int(dim),
                 num_chains=int(chains),
                 seed=int(seed),
@@ -204,8 +213,7 @@ def run_walnutpie_baseline(
         total_s = time.perf_counter() - t_total_0
         wall_s = total_s if timing_policy == "cold" else (time.perf_counter() - t_s0)
 
-        raw_div = getattr(res, "divergences", None)
-        divergences = None if raw_div is None else int(raw_div)
+        divergences = _extract_walnutpie_divergences(res)
         return (
             RunSubmission(
                 case_id=case_id,

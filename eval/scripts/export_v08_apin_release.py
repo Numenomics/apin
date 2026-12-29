@@ -168,6 +168,8 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
     walls: list[float] = []
     compiles: list[float] = []
     bess_rates: list[float] = []
+    ess_bulk_rates: list[float] = []
+    ess_tail_rates: list[float] = []
     total_ok = 0
     total_cells = 0
     total_std_plus = 0
@@ -196,6 +198,17 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
             bess = v05.finite((agg.get("bias_ess") or {}).get("bias_ess"))
             wall = v05.finite(agg.get("median_wall_s"))
             comp = v05.finite(agg.get("median_compile_s"))
+            warmup_s = v05.finite(agg.get("median_warmup_s"))
+            sampling_s = v05.finite(agg.get("median_sampling_s"))
+            ess_bulk = v05.finite(agg.get("median_min_ess_bulk"))
+            ess_tail = v05.finite(agg.get("median_min_ess_tail"))
+            max_rhat = v05.finite(agg.get("median_max_rhat"))
+            raw_divs = v05.finite(agg.get("median_divs"))
+            divs: int | float | None = (
+                int(raw_divs)
+                if raw_divs is not None and float(raw_divs).is_integer()
+                else v05.r6(raw_divs)
+            )
             rungs = agg.get("rungs") or {}
             std_n = int(rungs.get("Standard", 0)) + int(rungs.get("Precision", 0))
             prec_n = int(rungs.get("Precision", 0))
@@ -214,6 +227,16 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
             rate = (bess / wall) if (bess is not None and wall and wall > 0) else None
             if rate is not None:
                 bess_rates.append(rate)
+            ess_bulk_rate = v05.finite(agg.get("median_ess_bulk_per_s"))
+            if ess_bulk_rate is None and ess_bulk is not None and wall and wall > 0:
+                ess_bulk_rate = ess_bulk / wall
+            if ess_bulk_rate is not None:
+                ess_bulk_rates.append(ess_bulk_rate)
+            ess_tail_rate = v05.finite(agg.get("median_ess_tail_per_s"))
+            if ess_tail_rate is None and ess_tail is not None and wall and wall > 0:
+                ess_tail_rate = ess_tail / wall
+            if ess_tail_rate is not None:
+                ess_tail_rates.append(ess_tail_rate)
             cases.append({
                 "split": expected_split,
                 "target": cid,
@@ -225,7 +248,15 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
                 "diag_clean": clean_n,
                 "bias_ess": v05.r6(bess),
                 "bias_ess_per_s": v05.r6(rate),
+                "min_ess_bulk": v05.r6(ess_bulk),
+                "min_ess_tail": v05.r6(ess_tail),
+                "min_ess_bulk_per_s": v05.r6(ess_bulk_rate),
+                "min_ess_tail_per_s": v05.r6(ess_tail_rate),
+                "max_rhat": v05.r6(max_rhat),
+                "divs": divs,
                 "compile_s": v05.r6(comp),
+                **({"warmup_s": v05.r6(warmup_s)} if warmup_s is not None else {}),
+                **({"sampling_s": v05.r6(sampling_s)} if sampling_s is not None else {}),
                 "wall_s": v05.r6(wall),
                 "total_s": v05.r6(agg.get("median_total_s")),
                 "evals": v05.r6(v05.pos_finite(agg.get("median_evals"))),
@@ -245,6 +276,14 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
         "median_compile_s": v05.r6(statistics.median(compiles)) if compiles else None,
         "median_wall_s": v05.r6(statistics.median(walls)) if walls else None,
         "median_bias_ess_per_s": v05.r6(statistics.median(bess_rates)) if bess_rates else None,
+        "median_min_ess_bulk_per_s": v05.r6(statistics.median(ess_bulk_rates)) if ess_bulk_rates else None,
+        "median_min_ess_tail_per_s": v05.r6(statistics.median(ess_tail_rates)) if ess_tail_rates else None,
+        "wall_s_includes_compile": True,
+        "timing_note": (
+            "full_native wall_s equals compile-inclusive end-to-end total_s "
+            "(compile_s + warmup_s + sampling_s + process overhead); "
+            "compile_s, warmup_s, and sampling_s are reported separately for transparency."
+        ),
         "sources": sources,
         "cases": cases,
         **({"radon_varying_slopes_showcase": showcase} if showcase is not None else {}),
@@ -336,10 +375,15 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
         for sh in doc.get("shards") or ():
             rt = sh.get("runtime") if isinstance(sh, dict) else None
             if isinstance(rt, dict):
+                host_phys = rt.get("host_physical_cores") or rt.get("physical_cores")
+                if host_phys and "physical_cores" not in host_meta:
+                    host_meta["physical_cores"] = host_phys
                 for rk, hk in (
                     ("cpu_model", "cpu_model"),
-                    ("physical_cores", "physical_cores"),
+                    ("host_physical_cores", "host_physical_cores"),
                     ("cpu_count", "logical_cpus"),
+                    ("assigned_logical_cpus", "assigned_logical_cpus"),
+                    ("assigned_physical_cores", "assigned_physical_cores"),
                 ):
                     if rt.get(rk) and hk not in host_meta:
                         host_meta[hk] = rt[rk]

@@ -1108,8 +1108,7 @@ def _run_isolated_inproc_peer(
     py_path = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{py_path}" if py_path else str(repo_root)
     env["RAYON_NUM_THREADS"] = str(max(1, int(cb.threads)))
-    if int(cb.threads) > 1:
-        env["STAN_NUM_THREADS"] = str(int(cb.threads))
+    env["STAN_NUM_THREADS"] = str(max(1, int(cb.threads)))
     # Multi-chain peers (nutpie, walnutpie, stanli, JAX) parallelize across chains; always keep
     # per-chain BLAS/OpenMP single-threaded to avoid N x nproc oversubscription on cpu-N.
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -1605,8 +1604,12 @@ def score_cell(
 
         inc_w = bool(raw.get("incremental_weights", False))
         m_name = str(method or raw.get("method") or "")
+        # Require divergence counts only for HMC/NUTS backends that actually expose them.
+        # `walnutpie` (WALNUTS) does not expose a divergence channel in its StanOutput API
+        # (so `divergences` is structurally None); if a future build exposes divergences,
+        # `run_diagnostics` still enforces `divergences == 0` automatically.
         req_div = (
-            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
+            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "numpyro", "blackjax_nuts"}
             or _is_numenomics_method(m_name)
         )
         if bnn_scored is not None:
@@ -1708,22 +1711,182 @@ def run_worker(
     }
 
 
-def _runtime_meta() -> dict[str, Any]:
+def _discover_sysfs_cpus(sys_cpu: Path) -> list[int]:
+    """Return sorted host logical CPU indices present under `sys_cpu` (unfiltered by affinity)."""
+    if not sys_cpu.is_dir():
+        return []
+    cpus: list[int] = []
+    try:
+        for entry in sys_cpu.iterdir():
+            name = entry.name
+            if name.startswith("cpu") and name[3:].isdigit() and entry.is_dir():
+                cpus.append(int(name[3:]))
+    except OSError:
+        return []
+    return sorted(cpus)
+
+
+def _count_sysfs_physical_cores(cpus: Sequence[int], sys_cpu: Path) -> int | None:
+    """Count distinct physical cores covering `cpus` from Linux sysfs topology (without pairing singles)."""
+    cpu_list = sorted(set(int(c) for c in cpus))
+    if not cpu_list or not sys_cpu.is_dir():
+        return None
+    core_keys: set[tuple[str, str]] = set()
+    all_have_core_id = True
+    for c in cpu_list:
+        topo = sys_cpu / f"cpu{c}" / "topology"
+        core_file = topo / "core_id"
+        if not core_file.is_file():
+            all_have_core_id = False
+            break
+        try:
+            core_id = core_file.read_text(encoding="utf-8").strip()
+            pkg_file = topo / "physical_package_id"
+            pkg_id = pkg_file.read_text(encoding="utf-8").strip() if pkg_file.is_file() else "0"
+        except OSError:
+            all_have_core_id = False
+            break
+        core_keys.add((pkg_id, core_id))
+    if all_have_core_id and core_keys:
+        return len(core_keys)
+
+    cpu_set = set(cpu_list)
+    sibling_groups: set[frozenset[int]] = set()
+    all_have_siblings = True
+    for c in cpu_list:
+        sib_file = sys_cpu / f"cpu{c}" / "topology" / "thread_siblings_list"
+        if not sib_file.is_file():
+            all_have_siblings = False
+            break
+        try:
+            sibs = _parse_cpu_list(sib_file.read_text(encoding="utf-8"))
+        except OSError:
+            all_have_siblings = False
+            break
+        group = frozenset(s for s in sibs if s in cpu_set) or frozenset((c,))
+        sibling_groups.add(group)
+    if all_have_siblings and sibling_groups:
+        return len(sibling_groups)
+    return None
+
+
+def _parse_proc_cpuinfo(cpuinfo_path: Path) -> tuple[str | None, int, dict[int, tuple[str, str]], dict[str, int]]:
+    """Parse `/proc/cpuinfo` into `(cpu_model, n_processors, proc_to_core, pkg_cpu_cores)`."""
+    cpu_model: str | None = None
+    n_processors = 0
+    proc_core_map: dict[int, tuple[str, str]] = {}
+    pkg_cpu_cores: dict[str, int] = {}
+    try:
+        text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, 0, {}, {}
+
+    cur: dict[str, str] = {}
+
+    def _flush(stanza: dict[str, str]) -> None:
+        nonlocal cpu_model, n_processors
+        if not stanza:
+            return
+        if cpu_model is None and stanza.get("model name"):
+            cpu_model = stanza["model name"]
+        proc_raw = stanza.get("processor")
+        if proc_raw is not None and proc_raw.isdigit():
+            n_processors += 1
+            pkg_id = stanza.get("physical id", "0")
+            if "core id" in stanza:
+                proc_core_map[int(proc_raw)] = (pkg_id, stanza["core id"])
+            if "cpu cores" in stanza and stanza["cpu cores"].isdigit():
+                pkg_cpu_cores[pkg_id] = int(stanza["cpu cores"])
+
+    for line in text.splitlines():
+        if not line.strip():
+            _flush(cur)
+            cur = {}
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip().lower()
+            val = v.strip()
+            if key == "processor" and cur:
+                _flush(cur)
+                cur = {}
+            cur[key] = val
+    _flush(cur)
+    return cpu_model, n_processors, proc_core_map, pkg_cpu_cores
+
+
+def _runtime_meta(
+    *,
+    sys_cpu: Path | str = "/sys/devices/system/cpu",
+    cpuinfo_path: Path | str = "/proc/cpuinfo",
+    allowed_cpus: Sequence[int] | None = None,
+    host_cpu_count: int | None = None,
+) -> dict[str, Any]:
+    """Capture host CPU specs and pinned-shard CPU affinity unambiguously.
+
+    Distinguishes full-machine topology (`cpu_count`, `host_physical_cores`, and legacy alias
+    `physical_cores`) from this worker's CPU affinity (`assigned_logical_cpus`,
+    `assigned_physical_cores`), avoiding the pinned-shard bug where `len(cpu_pairs())` reported
+    the shard's 2 cores alongside a 12-core host CPU model.
+    """
     import platform
 
-    cpu_model = None
-    try:
-        for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ln.lower().startswith("model name"):
-                cpu_model = ln.split(":", 1)[1].strip()
-                break
-    except OSError:
-        pass
+    sys_root = Path(sys_cpu)
+    info_path = Path(cpuinfo_path)
+    default_sys = sys_root == Path("/sys/devices/system/cpu")
+    default_info = info_path == Path("/proc/cpuinfo")
+
+    cpu_model, info_procs, proc_core_map, pkg_cpu_cores = _parse_proc_cpuinfo(info_path)
+    all_sysfs_cpus = _discover_sysfs_cpus(sys_root)
+
+    if host_cpu_count is not None:
+        host_logical_cpus: int | None = int(host_cpu_count)
+    elif not default_sys and all_sysfs_cpus:
+        host_logical_cpus = len(all_sysfs_cpus)
+    elif not default_info and info_procs > 0:
+        host_logical_cpus = info_procs
+    else:
+        host_logical_cpus = os.cpu_count()
+
+    host_physical_cores: int | None = None
+    if all_sysfs_cpus:
+        host_physical_cores = _count_sysfs_physical_cores(all_sysfs_cpus, sys_root)
+    if host_physical_cores is None and proc_core_map:
+        host_physical_cores = len(set(proc_core_map.values()))
+    if host_physical_cores is None and pkg_cpu_cores:
+        host_physical_cores = sum(pkg_cpu_cores.values())
+    if host_physical_cores is None:
+        host_physical_cores = host_logical_cpus
+
+    if allowed_cpus is not None:
+        assigned_cpus = sorted(set(int(c) for c in allowed_cpus))
+    elif hasattr(os, "sched_getaffinity"):
+        assigned_cpus = sorted(os.sched_getaffinity(0))
+    else:
+        assigned_cpus = list(range(host_logical_cpus or 1))
+
+    assigned_logical_cpus = len(assigned_cpus)
+    assigned_physical_cores = _count_sysfs_physical_cores(assigned_cpus, sys_root)
+    if assigned_physical_cores is None and assigned_cpus and all(c in proc_core_map for c in assigned_cpus):
+        assigned_physical_cores = len({proc_core_map[c] for c in assigned_cpus})
+    if assigned_physical_cores is None:
+        if host_physical_cores is not None and host_logical_cpus and assigned_logical_cpus == host_logical_cpus:
+            assigned_physical_cores = host_physical_cores
+        elif host_physical_cores is not None:
+            assigned_physical_cores = min(assigned_logical_cpus, host_physical_cores)
+        else:
+            assigned_physical_cores = assigned_logical_cpus
+    if host_physical_cores is not None and assigned_physical_cores is not None:
+        assigned_physical_cores = min(assigned_physical_cores, host_physical_cores)
+
     meta: dict[str, Any] = {
         "python": platform.python_version(),
         "machine": platform.machine(),
-        "cpu_count": os.cpu_count(),
-        "physical_cores": len(cpu_pairs()),
+        "cpu_count": host_logical_cpus,
+        "host_physical_cores": host_physical_cores,
+        "physical_cores": host_physical_cores,
+        "assigned_logical_cpus": assigned_logical_cpus,
+        "assigned_physical_cores": assigned_physical_cores,
         "numpy": np.__version__,
     }
     if cpu_model:
@@ -1955,6 +2118,8 @@ def collect(
         if any(v is not None for v in seed_divs):
             per_cell[cid][m]["seed_divs"] = seed_divs
             per_cell[cid][m]["median_divs"] = float(np.median([v for v in seed_divs if v is not None]))
+        elif any(r.get("divs_unreported") is True for r in avail_sorted):
+            per_cell[cid][m]["divs_unreported"] = True
         seed_rhat = [float(r["max_rhat"]) if r.get("max_rhat") is not None else None for r in avail_sorted]
         if any(v is not None for v in seed_rhat):
             per_cell[cid][m]["seed_max_rhat"] = seed_rhat
