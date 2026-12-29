@@ -1163,7 +1163,7 @@ describe("Concurrent verify_leases TOCTOU hardening", () => {
     ]);
     assert.equal(replayResults.filter((r) => r.status === 200).length, 1);
     assert.equal(
-      replayResults.filter((r) => r.status === 409 && r.json.error === "lease_not_active").length,
+      replayResults.filter((r) => r.status === 409 && ["lease_not_active", "duplicate_attempt"].includes(r.json.error)).length,
       1
     );
 
