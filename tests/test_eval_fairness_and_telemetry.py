@@ -524,7 +524,20 @@ def test_export_v08_host_meta_prefers_host_physical_cores(tmp_path: Path, monkey
     import export_v05_apin_release as v05
     import export_v08_apin_release as v08
 
-    # Copy one canonical v08 split and inject updated _runtime_meta() fields into shard 0.
+    # 3a. Published v0.8.0.json (from legacy shards) never misreports pinned physical_cores=2 as host cores,
+    #     and tags walnutpie cells with divs_unreported=True.
+    published = json.loads((ROOT / "eval" / "web" / "data" / "releases" / "v0.8.0.json").read_text(encoding="utf-8"))
+    pub_host = published["provenance"]["host"]
+    assert pub_host["cpu_model"] == "AMD Ryzen 9 5900X 12-Core Processor"
+    assert pub_host["logical_cpus"] == 24
+    assert pub_host["host_physical_cores"] is None
+    assert "physical_cores" not in pub_host
+    assert pub_host["assigned_physical_cores"] == 2
+    wp_target = next(t for t in published["paper_evals"]["targets"] if "walnutpie" in t["methods"])
+    assert wp_target["methods"]["walnutpie"]["divs_unreported"] is True
+    assert wp_target["methods"]["walnutpie"]["apin"]["divs_unreported"] is True
+
+    # 3b. New shards with explicit host_physical_cores export both host and shard affinity specs cleanly.
     src_name = "sota_bakeoff_v08_dev.json"
     doc = json.loads((ROOT / "flywheel" / "baselines" / src_name).read_text(encoding="utf-8"))
     doc["shards"][0]["runtime"] = {
@@ -662,7 +675,7 @@ def test_cmdstan_defaults_to_save_warmup_zero_and_keeps_phase_timings(
     stan = tmp_path / "model.stan"
     stan.write_text("parameters { real x; real y; } model { x ~ std_normal(); y ~ std_normal(); }", encoding="utf-8")
 
-    # Default: save_warmup=0 during timed run; warmup_evals stays None (not fabricated as 0).
+    # Default: save_warmup=0 during timed run; NEVER populates total evals with sampling-only counts!
     sub, met = cs.run_cmdstan_baseline(
         case_id="exact_bimodal_2d",
         stan_file=stan,
@@ -678,12 +691,42 @@ def test_cmdstan_defaults_to_save_warmup_zero_and_keeps_phase_timings(
     assert "save_warmup=1" not in seen_cmds[0]
     assert dict(met.protocol.extra)["save_warmup"] == "0"
     assert met.divergences == 2
+    assert sub.oracle_counts is None
+    assert met.total_evals is None
+    assert met.sampling_leapfrog_evals == 24
+    assert met.evals_scope == "sampling_only"
     assert met.warmup_evals is None
     assert met.sampling_evals == 24
-    assert met.total_evals == 24
     assert met.warmup_seconds == pytest.approx(0.12)
     assert met.sampling_seconds == pytest.approx(0.34)
     assert sub.draws is not None and sub.draws.shape == (4, 2)
+
+    # Scoring a sampling-only CmdStan cell keeps evals=None and never fabricates ess_bulk_per_1k_evals.
+    plan = co.make_plan(("exact_bimodal_2d",), ["cmdstan_diag_e"], n_seeds=1, n_draws=200, n_null=20)
+    refs = co.RefereeCache(plan, n_null=20)
+    receipt = materialize_salted_frontier_bundle("exact_bimodal_2d", co.bench_salt(plan["plan_id"]), 0, tmp_path / "b0")
+    scored_cs = co.score_cell(
+        {
+            "status": "ok",
+            "draws": np.random.default_rng(1).normal(size=(4, 50, 2)),
+            "wall_seconds": 0.34,
+            "evals": None,
+            "grad_evals": None,
+            "evals_scope": "sampling_only",
+            "sampling_leapfrog_evals": 24,
+            "sampling_evals": 24,
+            "divergences": 0,
+        },
+        receipt,
+        refs.get("exact_bimodal_2d"),
+        method="cmdstan_diag_e",
+    )
+    assert scored_cs["evals"] is None
+    assert scored_cs.get("grad_evals") is None
+    assert scored_cs["evals_scope"] == "sampling_only"
+    assert scored_cs["sampling_leapfrog_evals"] == 24
+    assert "ess_bulk_per_1k_evals" not in scored_cs
+    assert scored_cs["evals_per_draw"] == pytest.approx(24 / 200)
 
     # Opt-in save_warmup=True still strips warmup draws and counts both warmup & sampling leapfrogs.
     sub_w, met_w = cs.run_cmdstan_baseline(
@@ -700,9 +743,12 @@ def test_cmdstan_defaults_to_save_warmup_zero_and_keeps_phase_timings(
     assert sub_w.status == "ok"
     assert "save_warmup=1" in seen_cmds[1]
     assert dict(met_w.protocol.extra)["save_warmup"] == "1"
+    assert sub_w.oracle_counts == {"log_density_gradient": 36}
     assert met_w.warmup_evals == 12
     assert met_w.sampling_evals == 24
+    assert met_w.sampling_leapfrog_evals == 24
     assert met_w.total_evals == 36
+    assert met_w.evals_scope == "warmup_and_sampling"
     assert sub_w.draws is not None and sub_w.draws.shape == (4, 2)
 
 
@@ -780,9 +826,13 @@ def test_collect_handles_crashed_and_timed_out_peer_cells_cleanly(tmp_path: Path
     doc = co.collect(plan, [sr])
     pc = doc["per_case"][case]
     assert pc["numenomics"]["status"] == {"ok": 2}
+    assert pc["numenomics"]["bias_ess"] is not None
     assert pc["stanli"]["status"] == {"ok": 1, "timeout": 1}
     assert len(pc["stanli"]["seed_bias_ess"]) == 2
     assert pc["stanli"]["seed_bias_ess"][0] is not None and pc["stanli"]["seed_bias_ess"][1] is None
+    # Prevent survivor bias: partial surviving seeds must NOT publish aggregate bias_ess or paired contrast.
+    assert pc["stanli"]["bias_ess"] is None
+    assert "paired_risk_vs_numenomics" not in pc["stanli"]
     assert pc["walnutpie"]["status"] == {"crash": 2}
     assert pc["walnutpie"]["bias_ess"] is None
     assert doc["rankings"][case] == ["numenomics"]
@@ -794,7 +844,8 @@ def test_collect_handles_crashed_and_timed_out_peer_cells_cleanly(tmp_path: Path
 
 def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_path: Path) -> None:
     case = "exact_bimodal_2d"
-    plan = co.make_plan((case,), ["numenomics", "nutpie"], n_seeds=2, n_draws=200, n_null=20, n_shards=2)
+    plan = co.make_plan((case,), ["numenomics", "nutpie"], n_seeds=2, n_draws=200, n_null=20, n_shards=2, session_id="batch-v08")
+    assert plan["session_id"] == "batch-v08"
     s0 = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 0, "cells": [c.to_json() for c in co.shard_cells(plan, 0)]}
     s1 = {**{k: v for k, v in plan.items() if k not in ("cells", "shards")}, "shard": 1, "cells": [c.to_json() for c in co.shard_cells(plan, 1)]}
 
@@ -810,9 +861,12 @@ def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_p
             "timestamp_utc": f"2026-12-29T12:00:0{cell.seed}Z",
         }
 
-    r0 = co.run_worker(s0, tmp_path / "w0", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)], session_id="sess-alpha")
+    # Shards from the same plan inherit the shared plan-level session_id automatically.
+    r0 = co.run_worker(s0, tmp_path / "w0", method_runner=runner, probe=lambda: 1.0, pairs=[(0, None)])
     probe_vals = iter([1.0, 1.12])  # 12% calibration drift (> 5% DRIFT_LIMIT)
-    r1 = co.run_worker(s1, tmp_path / "w1", method_runner=runner, probe=lambda: next(probe_vals), pairs=[(0, None)], session_id="sess-beta")
+    r1 = co.run_worker(s1, tmp_path / "w1", method_runner=runner, probe=lambda: next(probe_vals), pairs=[(0, None)])
+    assert r0["session_id"] == "batch-v08"
+    assert r1["session_id"] == "batch-v08"
     assert r1["quarantined"] is True
 
     # Tamper shard 1 to claim quarantined=False (and even forge drift=0.01 while keeping before_s/after_s).
@@ -823,6 +877,7 @@ def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_p
     }
     doc = co.collect(plan, [r0, tampered_r1])
     # Quarantine MUST NOT be silently wiped to [].
+    assert doc["session_id"] == "batch-v08"
     assert doc["quarantined_shards"] == [1]
     assert doc["quarantine_policy"] == "excluded"
     assert doc["shards"][1]["quarantined"] is True
@@ -832,15 +887,29 @@ def test_collect_preserves_per_row_provenance_and_blocks_quarantine_wiping(tmp_p
     for r in r0["rows"]:
         assert q_by_cell[r["cell_id"]] == 0
 
-    # Per-row provenance (session_id, engine_sha, timestamp_utc) preserved exactly across sessions.
+    # Per-row provenance (session_id, engine_sha, timestamp_utc) preserved exactly across shards.
     prov = doc["cell_provenance"]
     for r in r0["rows"]:
-        assert prov[r["cell_id"]]["session_id"] == "sess-alpha"
+        assert prov[r["cell_id"]]["session_id"] == "batch-v08"
         assert prov[r["cell_id"]]["timestamp_utc"] == "2026-12-29T12:00:00Z"
         assert prov[r["cell_id"]]["engine_sha"] == ("sha_seed_0" if r["method"] == "numenomics" else "peer_sha_0")
     for r in r1["rows"]:
-        assert prov[r["cell_id"]]["session_id"] == "sess-beta"
+        assert prov[r["cell_id"]]["session_id"] == "batch-v08"
         assert prov[r["cell_id"]]["timestamp_utc"] == "2026-12-29T12:00:01Z"
+
+    # B2: 1 quarantined shard out of 2 MUST be REJECTED under require_complete=True!
+    with pytest.raises(ValueError, match="quarantined shards"):
+        co.collect(plan, [r0, r1], require_complete=True)
+    with pytest.raises(ValueError, match="quarantined shards"):
+        co.collect(plan, [r0, r1], require_complete=True, include_quarantined=True)
+
+    # M3: Missing calibration data fails closed (quarantined=True).
+    assert co._shard_is_quarantined({"shard": 0}) is True
+    assert co._shard_is_quarantined({"shard": 0, "calibration": {}}) is True
+    missing_cal_r1 = {k: v for k, v in r1.items() if k != "quarantined"}
+    missing_cal_r1["calibration"] = {}
+    doc_missing_cal = co.collect(plan, [r0, missing_cal_r1])
+    assert doc_missing_cal["quarantined_shards"] == [1]
 
     # verify_quarantine_integrity rejects documents that silently wipe quarantined_shards to [].
     wiped = {**doc, "quarantined_shards": []}

@@ -163,7 +163,9 @@ class CmdStanRunMetrics:
     n_draws: int
     divergences: int
     protocol: BaselineProtocolMetadata
-    total_evals: int = 0
+    total_evals: int | None = None
+    sampling_leapfrog_evals: int | None = None
+    evals_scope: str | None = None
     warmup_seconds: float | None = None
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
@@ -429,6 +431,16 @@ def run_cmdstan_baseline(
             # CmdStan's cost: it took up to half of the recorded wall on small models.
             wall_s = total_s if timing_policy == "cold" else sample_s
 
+            # When save_warmup=False (`save_warmup=0`), CSV n_leapfrog__ covers post-warmup sampling
+            # only; never write sampling-only counts into total `oracle_counts` / `total_evals`
+            # (which would inflate apparent ESS/1k evals relative to peers counting warmup+sampling).
+            evals_scope = "warmup_and_sampling" if save_warmup else "sampling_only"
+            total_evals: int | None = total_leapfrog_evals if save_warmup else None
+            sampling_lf_evals: int | None = (
+                phase_costs.get("sampling_evals")
+                if save_warmup
+                else total_leapfrog_evals
+            )
             sub = RunSubmission(
                 case_id=case_id,
                 method_id=resolved_method,
@@ -438,7 +450,7 @@ def run_cmdstan_baseline(
                 draws=draws,
                 log_weights=None,
                 lp=lp,
-                oracle_counts={"log_density_gradient": total_leapfrog_evals},
+                oracle_counts={"log_density_gradient": total_evals} if total_evals is not None else None,
             )
             metrics = CmdStanRunMetrics(
                 case_id=case_id,
@@ -449,7 +461,9 @@ def run_cmdstan_baseline(
                 n_draws=int(draws.shape[0]),
                 divergences=divergences,
                 protocol=protocol,
-                total_evals=total_leapfrog_evals,
+                total_evals=total_evals,
+                sampling_leapfrog_evals=sampling_lf_evals,
+                evals_scope=evals_scope,
                 **phase_costs,
             )
             return sub, metrics

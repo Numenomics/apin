@@ -425,6 +425,7 @@ const EvalResults = (() => {
     for (const key of ["n_rel", "diag_clean", "rung", "bias_ess", "pareto_k", "kish_ess"])
       if (seeds[key]) out.seeds[key] = seeds[key];
     if (seeds.diag_clean) out.gate = diagnosticGate(seeds.diag_clean);
+    if (cell.divs_unreported || apin?.divs_unreported) out.divs_unreported = true;
     if (apin?.wall_s != null) out.time_s = apin.wall_s;
     const bias = finiteNum(apin?.bias_ess) ?? out.min_ess;
     const nDraws = posNum(apin?.n_draws ?? cell.n_draws) ?? defaultNDraws;
@@ -807,6 +808,8 @@ const EvalResults = (() => {
             compile_s: a.median_compile_s,
             rmst_s: a.rmst_s,
             ...(a.evals_source ? { evals_source: a.evals_source } : {}),
+            ...(a.evals_scope ? { evals_scope: a.evals_scope } : {}),
+            ...(a.divs_unreported ? { divs_unreported: true } : {}),
             ...(gradEvals !== null ? { median_grad_evals: gradEvals } : {}),
             ...(densityEvals !== null ? { median_density_evals: densityEvals } : {}),
             routing_kernel: Object.entries(a.routing?.kernel ?? {})
@@ -814,7 +817,13 @@ const EvalResults = (() => {
               .join("+"),
             predictive: a.predictive_summary,
           };
-          return [canonical(id), { apin, min_ess: bias, time_s: wall, evals }];
+          return [canonical(id), {
+            apin,
+            min_ess: bias,
+            time_s: wall,
+            evals,
+            ...(a.divs_unreported ? { divs_unreported: true } : {}),
+          }];
         }),
       );
       return { target, suite: doc.hardware_profile + "/" + doc.split, methods };

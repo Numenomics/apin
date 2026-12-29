@@ -492,6 +492,10 @@ def apin_context(agg: dict[str, Any]) -> dict[str, Any]:
         out["paired_risk"] = agg.get("paired_risk_vs_numenomics", agg.get("paired_risk"))
     if agg.get("evals_source"):
         out["evals_source"] = str(agg["evals_source"])
+    if agg.get("evals_scope"):
+        out["evals_scope"] = str(agg["evals_scope"])
+    if agg.get("divs_unreported") is True:
+        out["divs_unreported"] = True
     if agg.get("access_contract"):
         out["access_contract"] = str(agg["access_contract"])
     for key in ("median_worker_reported_evals", "median_meter_evals_diff"):

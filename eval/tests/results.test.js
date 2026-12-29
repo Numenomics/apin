@@ -1863,3 +1863,55 @@ test("v08_* splits route to posteriordb and bnn sections and reportGroups while 
   );
   assert.deepEqual(bySection, { synthetic: 24, posteriordb: 16, applied: 11, bnn: 6, gpu: 3 });
 });
+
+test("divs_unreported renders n/a (never Clean) and legacy assigned_physical_cores never renders as host cores", () => {
+  const rows = benchmarkRows({
+    schema: "apin.run.v1",
+    hardware_profile: "cpu-4",
+    split: "v08_dev",
+    per_case: {
+      exact_bimodal_2d: {
+        numenomics: {
+          status: { ok: 2 },
+          reliability: "ok",
+          rungs: { Precision: 2 },
+          bias_ess: { bias_ess: 800 },
+          median_wall_s: 0.2,
+          median_evals: 2000,
+          median_max_rhat: 1.001,
+          median_divs: 0,
+          seed_diag_clean: [true, true],
+          seed_max_rhat: [1.001, 1.002],
+          seed_divs: [0, 0],
+        },
+        walnutpie: {
+          status: { ok: 2 },
+          reliability: "ok",
+          rungs: { Precision: 2 },
+          bias_ess: { bias_ess: 600 },
+          median_wall_s: 1.0,
+          median_evals: 4000,
+          median_max_rhat: 1.003,
+          divs_unreported: true,
+          seed_diag_clean: [true, false],
+          seed_max_rhat: [1.003, 1.12],
+        },
+      },
+    },
+  });
+  assert.equal(rows[0].methods.walnutpie.divs_unreported, true);
+  const html = viewer(v080, rows)("synthetic", { open: "exact_bimodal_2d" });
+  const runsFold = html.split('data-fold="runs"')[1].split("</details>")[0];
+  // walnutpie run 1 (converged, divs unreported) MUST display n/a, NEVER Clean!
+  assert.match(runsFold, /walnutpie, run 1<\/th>.*?<td>n\/a<\/td>.*?<td class="">n\/a<\/td>/s);
+  // walnutpie run 2 (failed R-hat) still displays Failed
+  assert.match(runsFold, /walnutpie, run 2<\/th>.*?<td class="alert">Failed<\/td>/s);
+  // numenomics (0 reported divergences) still displays Clean
+  assert.match(runsFold, /Cascade<\/b>, run 1<\/th>.*?<td class="">Clean<\/td>/s);
+
+  // v0.8.0 provenance never displays "2 cores" from legacy pinned-shard physical_cores
+  assert.equal(v080.provenance.host.host_physical_cores, null);
+  assert.equal(v080.provenance.host.assigned_physical_cores, 2);
+  assert.equal("physical_cores" in v080.provenance.host, false);
+  assert.ok(!html.includes("2 cores"), "v0.8.0 hardware provenance must not display pinned 2 cores as host cores");
+});

@@ -429,7 +429,10 @@ function fieldTable(v, entries, fields) {
     <tbody>${entries.map(([id, m]) => `<tr><th scope="row">${fullName(v, id)}</th>${used.map(([k, , show]) => {
       const x = isInfinite(m, k) ? Infinity : m[k];
       const bad = (k === "max_rhat" && x > 1.05) || (k === "divs" && x > 0);
-      return `<td class="${bad ? "alert" : ""}">${x == null ? "–" : typeof show === "function" ? show(x) : esc(fmt(x, show ?? k))}</td>`;
+      const cellText = x == null
+        ? (k === "divs" && (m.divs_unreported || m.apin?.divs_unreported) ? "n/a" : "–")
+        : typeof show === "function" ? show(x) : esc(fmt(x, show ?? k));
+      return `<td class="${bad ? "alert" : ""}">${cellText}</td>`;
     }).join("")}</tr>`).join("")}</tbody></table>`);
 }
 const fold = (id, title, body) => (body ? `<details data-fold="${id}"><summary>${title}</summary>${body}</details>` : "");
@@ -457,9 +460,12 @@ function runTable(v, entries) {
   const at = (seeds, k, i, show = k) => fmt(seeds[k]?.[i], show);
   const body = entries.flatMap(([id, m]) => (m.seeds?.diag_clean ?? []).map((flag, i) => {
     const n = m.seeds.rung?.[i] == null ? null : EvalResults.iidSize(m.seeds.rung[i], m.n_draws);
+    const divsUnrep = Boolean(m.divs_unreported || m.apin?.divs_unreported);
+    const divCell = m.seeds.divs?.[i] == null && divsUnrep ? "n/a" : at(m.seeds, "divs", i);
+    const diagLabel = flag === false ? "Failed" : divsUnrep ? "n/a" : flag == null ? "Not recorded" : "Clean";
     return `<tr><th scope="row">${fullName(v, id)}, run ${i + 1}</th><td>${at(m.seeds, "bias_ess", i)}</td><td>${n == null ? "–" : n ? fmt(n, "count") : "none"}</td>
-      <td>${at(m.seeds, "max_rhat", i)}</td><td>${at(m.seeds, "divs", i)}</td><td>${at(m.seeds, "pareto_k", i)}</td><td>${at(m.seeds, "kish_ess", i, "count")}</td>
-      <td class="${flag === false ? "alert" : ""}">${flag == null ? "Not recorded" : flag ? "Clean" : "Failed"}</td></tr>`;
+      <td>${at(m.seeds, "max_rhat", i)}</td><td>${divCell}</td><td>${at(m.seeds, "pareto_k", i)}</td><td>${at(m.seeds, "kish_ess", i, "count")}</td>
+      <td class="${flag === false ? "alert" : ""}">${diagLabel}</td></tr>`;
   }));
   return body.length && scroller(`<table class="plain"><thead><tr>${["Run", "Bias-ESS", "Matches i.i.d. at", "R̂", "Divergences", "Pareto k̂", "Kish ESS", "Diagnostics"]
     .map((t) => `<th scope="col">${t}</th>`).join("")}</tr></thead><tbody>${body.join("")}</tbody></table>`);
@@ -706,7 +712,9 @@ function budgetStrip(budget) {
 function provenance(data) {
   const { host = {}, engine = {}, gpu = {}, budget, scoring } = data.provenance ?? {};
   const sha = engine.git_sha ?? engine.numenomics_git_sha ?? data.numenomics_git_sha;
-  const cores = host.host_physical_cores ?? host.cpu_cores ?? host.physical_cores ?? host.cpu_count;
+  const cores = host.host_physical_cores !== undefined
+    ? host.host_physical_cores
+    : (host.cpu_cores ?? host.physical_cores ?? host.cpu_count);
   const device = host.gpu_model || gpu.nvidia_smi?.split(",")[0];
   const seeds = data.paper_evals?.n_seeds;
   const facts = [

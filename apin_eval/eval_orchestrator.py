@@ -245,6 +245,7 @@ def make_plan(
     sandbox: str = "strict",
     split: str | None = None,
     block_split_ref: bool = False,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block.
 
@@ -306,6 +307,9 @@ def make_plan(
         "shards": {str(s): [b for b in range(len(blocks)) if b % n_shards == s] for s in range(n_shards)},
     }
     body["plan_id"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+    # Shared batch/session identifier across all shards of this plan; derived deterministically
+    # from `plan_id` when omitted so `make_plan` remains reproducible unless overridden.
+    body["session_id"] = str(session_id).strip() if session_id else f"plan-{body['plan_id']}"
     return body
 
 
@@ -1471,22 +1475,32 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
                 draws = arr.reshape(eff_chains, arr.shape[0] // eff_chains, arr.shape[1])
             else:
                 draws = arr[None] if arr.ndim == 2 else arr
-        evals = int((sub.oracle_counts or {}).get("log_density_gradient", 0))
-        return {
+        total_evals = getattr(_metrics, "total_evals", None)
+        if total_evals is None and sub.oracle_counts and "log_density_gradient" in sub.oracle_counts:
+            total_evals = sub.oracle_counts["log_density_gradient"]
+        evals_scope = getattr(_metrics, "evals_scope", None) or (
+            "warmup_and_sampling" if total_evals is not None else "sampling_only"
+        )
+        sampling_lf = getattr(_metrics, "sampling_leapfrog_evals", None)
+        out_cs: dict[str, Any] = {
             "status": sub.status,
             "draws": draws,
             "constrained": bool(pdb),
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": compile_s,
             "total_seconds": float(compile_s + sub.wall_seconds),
-            "evals": evals,
-            "grad_evals": evals,
+            "evals": int(total_evals) if total_evals is not None else None,
+            "grad_evals": int(total_evals) if total_evals is not None else None,
             "density_evals": 0,
             "divergences": int(_metrics.divergences) if getattr(_metrics, "divergences", None) is not None else None,
             "evals_source": "cmdstan_leapfrog_csv",
+            "evals_scope": evals_scope,
             **_phase_costs(_metrics),
             "error": sub.error,
         }
+        if sampling_lf is not None:
+            out_cs["sampling_leapfrog_evals"] = int(sampling_lf)
+        return out_cs
     raise ValueError(f"unknown peer method {m!r}")
 
 
@@ -1508,7 +1522,7 @@ def _efficiency(row: Mapping[str, Any], *, n_draws: int) -> dict[str, float]:
         if ess is not None and wall > 0:
             out[name] = ess / wall
     # Not `grad_evals`: the meter misses the gradients white-box Cascade takes on its own density.
-    if bulk is not None and row["evals"] > 0:
+    if bulk is not None and (row.get("evals") or 0) > 0:
         out["ess_bulk_per_1k_evals"] = 1000.0 * bulk / row["evals"]
     if row.get("sampling_evals") and n_draws > 0:
         out["evals_per_draw"] = row["sampling_evals"] / n_draws
@@ -1526,10 +1540,11 @@ def score_cell(
     """Compact scored row: z draws mapped to the target space, then Referee v2."""
     draws = raw.get("draws")
     status = str(raw.get("status", "crash"))
+    raw_evals = raw.get("evals")
     row: dict[str, Any] = {
         "status": status,
         "wall_seconds": float(raw.get("wall_seconds") or 0.0),
-        "evals": int(raw.get("evals") or 0),
+        "evals": None if (raw_evals is None and "evals" in raw) else int(raw_evals or 0),
         "error": (raw.get("error") or None) and str(raw["error"])[:200],
     }
     for key in _PHASE_FIELDS:
@@ -1550,6 +1565,10 @@ def score_cell(
         row["total_seconds"] = round(float(raw["compile_seconds"]) + float(row["wall_seconds"]), 4)
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
+    if raw.get("evals_scope"):
+        row["evals_scope"] = str(raw["evals_scope"])
+    if raw.get("sampling_leapfrog_evals") is not None:
+        row["sampling_leapfrog_evals"] = int(raw["sampling_leapfrog_evals"])
     if raw.get("access_contract"):
         row["access_contract"] = str(raw["access_contract"])
     if raw.get("worker_reported_evals") is not None:
@@ -1679,7 +1698,11 @@ def run_worker(
 
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
-    sid = str(session_id).strip() if session_id else uuid.uuid4().hex[:16]
+    sid = (
+        str(session_id).strip()
+        if session_id
+        else (str(shard_doc["session_id"]).strip() if shard_doc.get("session_id") else f"plan-{shard_doc['plan_id']}")
+    )
     cpus = list(pairs) if pairs is not None else cpu_pairs()
     pair = cpus[0] if cpus else (0, None)
     salt = bench_salt(shard_doc["plan_id"])
@@ -1975,14 +1998,14 @@ def _verdict_from_row(row: Mapping[str, Any], n_draws: int) -> Any:
 def _shard_is_quarantined(sr: Mapping[str, Any], *, drift_limit: float = DRIFT_LIMIT) -> bool:
     """Determine shard quarantine strictly from both flag and measured calibration drift.
 
-    Never allows a tampered `quarantined=False` to clear quarantine when recorded
+    Fails closed (`True`) whenever calibration evidence is missing/incomplete or when recorded
     `calibration.drift` or recomputed `calibration_drift(before_s, after_s)` exceeds `limit`.
     """
     if bool(sr.get("quarantined")):
         return True
     cal = sr.get("calibration")
     if not isinstance(cal, Mapping):
-        return False
+        return True
     raw_lim = cal.get("limit")
     eff_limit = (
         min(float(drift_limit), float(raw_lim))
@@ -1993,20 +2016,23 @@ def _shard_is_quarantined(sr: Mapping[str, Any], *, drift_limit: float = DRIFT_L
         else float(drift_limit)
     )
     raw_drift = cal.get("drift")
-    if isinstance(raw_drift, (int, float)) and not isinstance(raw_drift, bool):
-        if not math.isfinite(float(raw_drift)) or float(raw_drift) > eff_limit:
-            return True
+    has_drift = isinstance(raw_drift, (int, float)) and not isinstance(raw_drift, bool)
+    if has_drift and (not math.isfinite(float(raw_drift)) or float(raw_drift) > eff_limit):
+        return True
     before = cal.get("before_s")
     after = cal.get("after_s")
-    if (
+    has_bounds = (
         isinstance(before, (int, float))
         and not isinstance(before, bool)
         and isinstance(after, (int, float))
         and not isinstance(after, bool)
-    ):
+    )
+    if has_bounds:
         recomputed = calibration_drift(float(before), float(after))
         if not math.isfinite(recomputed) or recomputed > eff_limit:
             return True
+    if not has_drift and not has_bounds:
+        return True
     return False
 
 
@@ -2050,6 +2076,10 @@ def assert_no_runtime_failures(doc: Mapping[str, Any], *, allow_peer_failures: b
     Cascade/hero methods have complete `ok` coverage. Always verifies quarantine integrity.
     """
     verify_quarantine_integrity(doc)
+    if doc.get("quarantined_shards"):
+        raise ValueError(
+            f"quarantined shards {doc['quarantined_shards']}: drift-quarantined runs fail completeness check"
+        )
     n = int(doc["n_seeds"])
     cases, methods = doc["case_ids"], doc["methods"]
     expected = {f"b{b:04d}-m{m}" for b in range(n * len(cases)) for m in range(len(methods))}
@@ -2100,10 +2130,11 @@ def _score_blocks(plan, refs, groups, per_case):
         var = ref.calibration_var
         runs = {}
         for m in available:
+            avail_rows = [r for r in groups[cid, m] if r["status"] not in _NON_APPLICABLE_STATUSES]
             rows = sorted(
                 (
                     r
-                    for r in groups[cid, m]
+                    for r in avail_rows
                     if r["status"] == "ok"
                     and r.get("functional_means") is not None
                     and np.all(np.isfinite(r["functional_means"]))
@@ -2114,10 +2145,19 @@ def _score_blocks(plan, refs, groups, per_case):
                 continue
             indices = np.array([r["seed"] - plan["base_seed"] for r in rows])
             q = np.stack([r["functional_means"] for r in rows])
-            runs[m] = (indices, q)
             risk = block_split_reference_risk(q, a[indices], b[indices], var, plan["n_draws"])
             scores = risk["bias_ess_f"]
             cell = methods[m]
+            block_bess = 1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / plan["n_draws"])
+            by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
+            cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail_rows)]
+            # Prevent survivor bias (COMPETITOR_FAIRNESS_PROTOCOL §2.3): never publish a
+            # surviving-subset aggregate bias_ess or paired contrast when any seed failed.
+            expected_n = int(plan.get("n_seeds") or len(avail_rows))
+            if len(rows) < len(avail_rows) or len(rows) < expected_n:
+                cell["bias_ess"] = None
+                continue
+            runs[m] = (indices, q)
             cell["reliability"] = aggregate_reliability([cell["reliability"]], risk["bias_ess"])
             cell["bias_ess"] = {
                 "bias_ess": risk["bias_ess"], "bias_ess_median": float(np.median(scores)),
@@ -2125,10 +2165,6 @@ def _score_blocks(plan, refs, groups, per_case):
                 **{k: risk[k] for k in ("debiased_bias_ess", "mean_std_risk", "worst_bias_share",
                                         "debiased_worst_risk", "debiased_worst_risk_se") if k in risk},
             }
-            block_bess = 1 / np.maximum(risk["block_std_risk"].max(axis=1), 1 / plan["n_draws"])
-            by_seed = {int(r["seed"]): float(v) for r, v in zip(rows, block_bess)}
-            avail = (r for r in groups[cid, m] if r["status"] not in _NON_APPLICABLE_STATUSES)
-            cell["seed_bias_ess"] = [by_seed.get(seed) for seed in sorted(int(r["seed"]) for r in avail)]
         hero = next((m for m in runs if _is_numenomics_method(m)), None)
         if hero:
             qi, q = runs[hero]
@@ -2258,7 +2294,7 @@ def collect(
                 bias = {"bias_ess": rep.bias_ess, "bias_ess_median": rep.bias_ess_median, "worst_group": rep.worst_group, "reliability": rep.reliability}
                 rel = aggregate_reliability([rel, rep.reliability])
         rung_counts = Counter(((r.get("verdict") or {}).get("rung") or "none") for r in avail)
-        eval_vals = [int(r["evals"]) for r in avail if int(r.get("evals") or 0) > 0]
+        eval_vals = [int(r["evals"]) for r in avail if r.get("evals") is not None and int(r["evals"]) > 0]
         wall_vals = [
             float(r["wall_seconds"])
             for r in avail
@@ -2326,6 +2362,14 @@ def collect(
             per_cell[cid][m]["evals_source"] = sources[0]
         elif len(sources) > 1:
             per_cell[cid][m]["evals_source"] = "+".join(sources)
+        scopes = sorted({str(r["evals_scope"]) for r in avail if r.get("evals_scope")})
+        if len(scopes) == 1:
+            per_cell[cid][m]["evals_scope"] = scopes[0]
+        elif len(scopes) > 1:
+            per_cell[cid][m]["evals_scope"] = "+".join(scopes)
+        samp_lf_vals = [int(r["sampling_leapfrog_evals"]) for r in avail if r.get("sampling_leapfrog_evals") is not None]
+        if samp_lf_vals:
+            per_cell[cid][m]["median_sampling_leapfrog_evals"] = float(np.median(samp_lf_vals))
         grad_vals = [int(r["grad_evals"]) for r in avail if int(r.get("grad_evals") or 0) > 0]
         if grad_vals:
             per_cell[cid][m]["median_grad_evals"] = float(np.median(grad_vals))
@@ -2407,6 +2451,7 @@ def collect(
     doc: dict[str, Any] = {
         "schema": RUN_SCHEMA,
         "plan_id": plan["plan_id"],
+        **({"session_id": str(plan["session_id"])} if plan.get("session_id") else {}),
         "split": plan.get("split"),
         "hardware_profile": hardware_profile(int(plan["budget"].get("threads", DEFAULT_THREADS))),
         "numenomics_git_sha": numenomics_git_sha,
@@ -2433,7 +2478,7 @@ def collect(
                 (r.get("verdict") or {}).get("rung"),
                 (r.get("verdict") or {}).get("n_rel"),
                 round(float(r["wall_seconds"]), 4) if isinstance(r.get("wall_seconds"), (int, float)) and math.isfinite(float(r["wall_seconds"])) else 0.0,
-                r.get("evals", 0),
+                int(r["evals"]) if r.get("evals") is not None else 0,
                 int(r["quarantined"]),
             ]
             for r in rows
@@ -2446,7 +2491,7 @@ def collect(
         doc["budget"]["block_split_ref"] = True
     result = enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
     verify_quarantine_integrity(result)
-    if strict and not quarantined_shards:
+    if strict:
         assert_no_runtime_failures(result, allow_peer_failures=permit_peer_failures)
     return result
 
