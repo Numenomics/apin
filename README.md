@@ -5,7 +5,10 @@
 A submission is a single self-contained black-box sampler in Python (`.py`) or `std`-only Rust (`.rs`). The native Rust broker (`crates/apin-broker/`) runs each replicate under a fixed budget (1 CPU core, 15 seconds, 100,000 target evaluations) over a framed Unix-domain socket. Official verification wraps all 19 public posterior geometries in secret random affine transforms ($u = A z + b$) and adds 8 unseen sealed holdout targets.
 
 - **Live Frontier leaderboard & challenges:** [apin.numenomics.com](https://apin.numenomics.com)
-- **Paired Cascade & peer release viewer:** [eval.numenomics.com](https://eval.numenomics.com) ([`eval/`](eval/README.md))
+- **Paired Cascade & peer release viewer:** [eval.numenomics.com](https://eval.numenomics.com) ([`eval/`](eval/README.md) · [`v0.8.0.json`](https://eval.numenomics.com/data/releases/v0.8.0.json))
+- **Papers & methodology:** [papers.numenomics.com](https://papers.numenomics.com/) (Paper 18 Split-Reference Evaluation, Paper 23 Cascade, Paper 24 Methodology Report)
+- **Formal verification (Lean 4 + `--paranoid` kernel replay):** [`Numenomics/pudding/TRUSTED.md`](https://github.com/Numenomics/pudding/blob/main/TRUSTED.md)
+- **BridgeStan parity receipts & 3-regime native eval:** [`models/num/parity_receipts.json`](models/num/parity_receipts.json) · [`results/native_3regime_eval.md`](results/native_3regime_eval.md) · [`scripts/verify_num_bridgestan_parity.py`](scripts/verify_num_bridgestan_parity.py)
 - **Protocol specification & documentation:** [`docs/V3_SPEC.md`](docs/V3_SPEC.md) · [`docs/INDEX.md`](docs/INDEX.md)
 
 ## Quickstart
@@ -42,6 +45,26 @@ uv run apin submit my_sampler.py \
 ```
 
 When iterating on an earlier entry, pass `--parent <submission_id> --delta "What changed (<= 280 chars)"` to link the lineage graph.
+
+## Verify on any `.stan` model
+
+Check exact FP64 log-density and gradient parity against BridgeStan (`propto=False, jacobian=True`) and run a compile-inclusive head-to-head sampling comparison between CmdStan (`diag_e` NUTS) and Numenomics Cascade on your own `.stan` + `.json` files in one command using [`scripts/check_stan_model.py`](scripts/check_stan_model.py):
+
+```bash
+python3 scripts/check_stan_model.py \
+  --stan my_model.stan \
+  --data my_data.json \
+  --chains 4 --warmup 500 --draws 1000 --seed 42 \
+  --json-out report.json
+
+# Log-density & gradient parity check only (reports StanImportError::Unsupported explicitly if outside the .num subset)
+python3 scripts/check_stan_model.py --stan my_model.stan --data my_data.json --parity-only
+```
+
+Audit artifacts for the published v0.8.0 benchmark corpus:
+- **BridgeStan FP64 parity receipts (`31/31` `.num` models):** [`models/num/parity_receipts.json`](models/num/parity_receipts.json) (reproduced by [`scripts/verify_num_bridgestan_parity.py`](scripts/verify_num_bridgestan_parity.py))
+- **Self-hosted 3-regime native eval (zero BridgeStan at eval time):** [`results/native_3regime_eval.md`](results/native_3regime_eval.md)
+- **Papers & formal proofs:** [papers.numenomics.com](https://papers.numenomics.com/) (Papers 18, 23, 24) · [`Numenomics/pudding/TRUSTED.md`](https://github.com/Numenomics/pudding/blob/main/TRUSTED.md) (Lean 4 proofs + `--paranoid` independent kernel replay)
 
 ## Using coding agents
 
