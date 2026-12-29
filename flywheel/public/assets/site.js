@@ -83,13 +83,14 @@
   const viewKey = r => [r.arena, r.hardware_profile, r.suite].join("/");
   const params = r => ({ arena: r.arena, profile: r.hardware_profile, suite: r.suite });
   const isOpen = r => r.arena === "posterior" && BOARDS.some(b => b.suite === r.suite);
-  const archived = r => r.arena === "posterior" && /^frontier_(dev|val|holdout|applied|posteriordb|posteriordb_holdout)$/.test(r.suite);
+  const archived = r => r.arena === "posterior" && /^frontier_(dev|val|holdout|applied|posteriordb|posteriordb_holdout|v08_(dev|applied|applied_v06|bnn|posteriordb|posteriordb_holdout|orthogonal))$/.test(r.suite);
   // Slugs stay the stable API identity. Mirrors method_label in scripts/export_v3_site_data.py.
   const methodLabel = name => String(name ?? "").replace(
     /^numenomics_cascade_v(\d)(\d)(\d?)_(white|black)box$/,
     (_, major, minor, patch, box) => `Cascade v${[major, minor, patch].filter(Boolean).join(".")} (${box}-box)`
   ).replace(/^numenomics_gpu_t4$/, "Cascade v0.5.2 (GPU)")
     .replace(/^cmdstan_(diag|dense)_e$/, "CmdStan ($1)").replace(/^pathfinder$/, "Pathfinder")
+    .replace(/^stanli$/, "Stanli")
     .replace(/^blackjax_(nuts|smc)(_t4)?$/, (_, kind) => `BlackJAX ${kind.toUpperCase()}`).replace(/^numpyro$/, "NumPyro");
   // Seeded rows are references measured by Numenomics, not contributor submissions.
   const isSeed = r => r.role === "baseline" || r.source === "baseline_snapshot" ||
@@ -116,6 +117,9 @@
 
   function describeView(view) {
     const { arena, suite } = view;
+    if (suite === "frontier_v08" && view.hardware_profile === "cpu-N") {
+      return ["Cascade v0.8.0, multicore", "32 targets", "32 targets across the v0.8.0 evaluation suite (dev, applied, textbook, BNN, posteriordb, orthogonal)."];
+    }
     if (suite === "frontier" && view.hardware_profile === "gpu-T4") {
       return ["Cascade, GPU", "3 workloads", "3 GPU workloads on an RTX 5090."];
     }
@@ -131,7 +135,7 @@
       ];
     }
     if (archived(view)) {
-      const split = suite.slice("frontier_".length).replace("posteriordb_holdout", "posteriordb holdout");
+      const split = suite.slice("frontier_".length).replaceAll("_", " ");
       return ["Cascade, " + split, "Paired study", "Matched Evaluation Suite cases."];
     }
     return SECONDARY_DESCRIPTIONS[suite] ?? SECONDARY_DESCRIPTIONS[arena] ??
@@ -144,7 +148,7 @@
     if (view.arena === "sbi") return "Prism, SBI";
     if (view.arena === "amortized") return "Epistemic PFN, Amortized";
     if (archived(view)) return "Paired studies";
-    if (view.suite === "frontier") return "Cascade, Posterior";
+    if (view.suite === "frontier" || view.suite === "frontier_v08") return "Cascade, Posterior";
     const id = BOARDS.find(b => b.suite === view.suite)?.case_id;
     if (id?.startsWith("friends_")) return "Applied & BNN";
     if (id?.startsWith("pdb_")) return "posteriordb";

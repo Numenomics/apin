@@ -829,6 +829,8 @@ def test_suite_snapshot_projects_measured_cases_and_hardware():
     assert export.canonical_method("numenomics_whitebox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v062_whitebox"
     assert export.canonical_method("numenomics_blackbox:/new/worker", "4dfd93a", {}) == "numenomics_cascade_v062_blackbox"
     assert export.canonical_method("numenomics_whitebox", "65c0e91", {}) == "numenomics_cascade_v060_whitebox"
+    assert export.method_label("numenomics_cascade_v080_whitebox") == "Cascade v0.8.0 (white-box)"
+    assert export.method_label("numenomics_cascade_v080_blackbox") == "Cascade v0.8.0 (black-box)"
     assert export.method_label("numenomics_cascade_v072_whitebox") == "Cascade v0.7.2 (white-box)"
     assert export.method_label("numenomics_cascade_v071_whitebox") == "Cascade v0.7.1 (white-box)"
     assert export.method_label("numenomics_cascade_v070_whitebox") == "Cascade v0.7.0 (white-box)"
@@ -836,7 +838,10 @@ def test_suite_snapshot_projects_measured_cases_and_hardware():
     payload = export.build_v3_baseline_payload(keep_full_metrics=True)
     assert payload["generated_at"] == export.SNAPSHOT_DATE
     for r in payload["runs"]:
-        if r["method"].startswith("numenomics_cascade_v072_"):
+        if r["method"].startswith("numenomics_cascade_v080_"):
+            assert r["code_sha"].startswith("bcc1771") and r["created_at"].startswith("2026-12-29")
+            assert r["hardware_profile"] == "cpu-N"
+        elif r["method"].startswith("numenomics_cascade_v072_"):
             assert r["code_sha"].startswith("58d46c2") and r["created_at"].startswith("2026-12-23")
         elif r["method"] == "numenomics_gpu_t4":
             assert r["code_sha"].startswith("9b07f01")
@@ -845,6 +850,25 @@ def test_suite_snapshot_projects_measured_cases_and_hardware():
     by_key = {(r["hardware_profile"], r["suite"], r["method"]): r for r in payload["runs"]}
     assert len(by_key) == len(payload["runs"])
     assert "silent_fail" not in json.dumps(payload)
+    # v0.8.0 covers the 32-model cpu-N headline suite and all 13 overlapping single-target cpu-N boards,
+    # while never fabricating cpu-1 or gpu-T4 runs.
+    v08_wb = by_key["cpu-N", "frontier_v08", "numenomics_cascade_v080_whitebox"]
+    v08_bb = by_key["cpu-N", "frontier_v08", "numenomics_cascade_v080_blackbox"]
+    assert v08_wb["n_cases"] == len(v08_wb["metrics"]["cases"]) == 32
+    assert v08_bb["n_cases"] == len(v08_bb["metrics"]["cases"]) == 32
+    assert not any(
+        r["method"].startswith("numenomics_cascade_v080_") and r["hardware_profile"] != "cpu-N"
+        for r in payload["runs"]
+    )
+    for suite in (
+        "frontier_multimodal_4d", "frontier_student_t_4d", "frontier_funnel_10d",
+        "frontier_student_t_mix_10d", "frontier_ill_cond_100d", "frontier_ordinal_17d",
+        "frontier_hmetad_22d", "frontier_gp_funnel_27d", "frontier_bnn_breast_cancer",
+        "frontier_pdb_eight_schools_centered", "frontier_pdb_eight_schools_noncentered",
+        "frontier_pdb_garch11", "frontier_pdb_low_dim_gauss_mix",
+    ):
+        assert ("cpu-N", suite, "numenomics_cascade_v080_whitebox") in by_key
+        assert ("cpu-N", suite, "numenomics_cascade_v080_blackbox") in by_key
     method = "numenomics_cascade_v072_whitebox"
     assert ("cpu-1", "frontier", "numenomics_cascade_v072_blackbox") in by_key
     assert ("cpu-N", "frontier", "numenomics_cascade_v072_blackbox") in by_key

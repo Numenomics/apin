@@ -44,7 +44,7 @@
         return `<tr data-href="${esc(href(open))}"><td><a href="${esc(href(open))}">${esc(title)}</a><small>${esc(dim)}</small></td>
           ${cell(one, bestRun(one), true)}${cell(one, bestReference(one))}${cell(many, bestReference(many))}</tr>`;
       }).join("")).join("");
-    const others = views.filter(v => !archived(v) && (v.arena !== "posterior" || (v.suite === "frontier" && v.hardware_profile !== "cpu-1")));
+    const others = views.filter(v => !archived(v) && (v.arena !== "posterior" || ((v.suite === "frontier" || v.suite === "frontier_v08") && v.hardware_profile !== "cpu-1")));
     const studies = views.filter(archived);
     const list = items => `<ul class="board-list">${items.map(v => {
       const [title, dim] = describeView(v), top = bestReference(v);

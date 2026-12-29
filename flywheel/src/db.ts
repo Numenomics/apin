@@ -16,6 +16,7 @@ import {
   ARENA_RANKING,
   CHALLENGE_SUITES,
   SPLIT_STUDIES,
+  V08_HEADLINE_SUITES,
   ARENAS,
   type Arena,
   FAILURE_MODES,
@@ -43,7 +44,7 @@ export const ARENA_SET = new Set<string>(ARENAS);
 // Only static registry values enter this predicate. Keep historical submissions
 // in D1 for lineage without surfacing obsolete boards after an in-place upgrade.
 export const SUITE_VIEW_SQL = "(" + ARENAS.map(arena => {
-  const suites = [...CHALLENGE_SUITES[arena], ...(arena === "posterior" ? SPLIT_STUDIES : [])];
+  const suites = [...CHALLENGE_SUITES[arena], ...(arena === "posterior" ? [...V08_HEADLINE_SUITES, ...SPLIT_STUDIES] : [])];
   return `(arena = '${arena}' AND suite IN ('${suites.join("','")}'))`;
 }).join(" OR ") + ")";
 
