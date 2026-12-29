@@ -14,18 +14,20 @@ Core statistical model:
 
 Statistical guardrails:
   1. Never drop failures, timeouts, or zero-ESS runs before fitting (avoids selection
-     bias from conditioning on successful runs).
+     bias from conditioning on successful runs). Non-applicable statuses
+     (``unavailable`` / ``unsupported``) are excluded as structurally inapplicable.
   2. Analyze positive speedups and ESS/s on the log10 scale while keeping Open Score
      on its existing scale.
   3. Compute exact contrast variances from the fitted REML covariance structure
      ``Omega = W^T Sigma_err W`` for unbalanced target/replicate coverage rather than
      plugging mean ``(n, r)`` into balanced formulas.
   4. Avoid post-selection bias in top-k variance-collapse diagnostics by using an
-     independently selected cohort or split-sample selection, paired differences, and
-     target-cluster bootstrap CIs; treat boundary ``sigma_M^2 = 0`` as low power, not
-     proof of equality.
-  5. Report D-study target/replicate budgets ``(n*, r*)`` and marginal SNR gains for
-     adding targets vs adding replicates.
+     independently selected cohort or split-target selection (``split_seeds`` guards
+     only against seed-level noise when targets < 4), paired differences, and
+     approximate target-cluster bootstrap CIs; treat boundary ``sigma_M^2 = 0`` as
+     low power, not proof of equality.
+  5. Report D-study target/replicate budgets ``(n*, r*)`` and cost-normalized marginal
+     SNR gains for adding targets vs adding replicates.
 """
 
 from __future__ import annotations
@@ -46,18 +48,22 @@ from .open_ended import DEFAULT_OPEN_ENDED_CONFIG, OpenEndedBenchmarkSummary, co
 
 SeedStructure = Literal["none", "target_seed", "crossed"]
 MetricKind = Literal["open_score", "log10_ess_per_s", "log10_speedup", "raw"]
+BaselineFailurePolicy = Literal["censor", "exclude", "error"]
 DStudyRecommendation = Literal[
     "already_met",
     "add_targets",
     "add_replicates",
     "unidentifiable_residual",
+    "unidentifiable_design",
     "zero_method_variance",
 ]
 TopKSelectionMode = Literal["external_cohort", "split_targets", "split_seeds"]
 
 DEFAULT_RELIABILITY_THRESHOLDS: tuple[float, ...] = (0.80, 0.90, 0.95)
+_NON_APPLICABLE_STATUSES = frozenset(("unavailable", "unsupported"))
 _CELL_ID_RE = re.compile(r"b(\d+)-m(\d+)")
 _EPS_ZERO = 1e-12
+_LAMBDA_UPPER_BOUND = 1e12
 
 
 @dataclass(frozen=True)
@@ -109,34 +115,40 @@ class VarianceComponents:
     """Fitted REML variance components for a crossed random-effects model."""
 
     grand_mean: float
-    sigma_m_sq: float
-    sigma_t_sq: float
-    sigma_mt_sq: float
-    sigma_s_sq: float
-    sigma_ts_sq: float
-    sigma_e_sq: float
-    total_variance: float
-    reml_log_likelihood: float
+    sigma_m_sq: float | None
+    sigma_t_sq: float | None
+    sigma_mt_sq: float | None
+    sigma_s_sq: float | None
+    sigma_ts_sq: float | None
+    sigma_e_sq: float | None
+    total_variance: float | None
+    reml_log_likelihood: float | None
     converged: bool
     seed_structure: SeedStructure
     residual_confounded: bool
     boundary_sigma_m_zero: bool
+    identifiable: bool = True
+    unidentifiable_reason: str | None = None
+    bound_hit: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "grand_mean": self.grand_mean,
-            "sigma_m_sq": self.sigma_m_sq,
-            "sigma_t_sq": self.sigma_t_sq,
-            "sigma_mt_sq": self.sigma_mt_sq,
-            "sigma_s_sq": self.sigma_s_sq,
-            "sigma_ts_sq": self.sigma_ts_sq,
-            "sigma_e_sq": self.sigma_e_sq,
-            "total_variance": self.total_variance,
-            "reml_log_likelihood": self.reml_log_likelihood,
+            "grand_mean": _json_float(self.grand_mean),
+            "sigma_m_sq": _json_float_opt(self.sigma_m_sq),
+            "sigma_t_sq": _json_float_opt(self.sigma_t_sq),
+            "sigma_mt_sq": _json_float_opt(self.sigma_mt_sq),
+            "sigma_s_sq": _json_float_opt(self.sigma_s_sq),
+            "sigma_ts_sq": _json_float_opt(self.sigma_ts_sq),
+            "sigma_e_sq": _json_float_opt(self.sigma_e_sq),
+            "total_variance": _json_float_opt(self.total_variance),
+            "reml_log_likelihood": _json_float_opt(self.reml_log_likelihood),
             "converged": self.converged,
             "seed_structure": self.seed_structure,
             "residual_confounded": self.residual_confounded,
             "boundary_sigma_m_zero": self.boundary_sigma_m_zero,
+            "identifiable": self.identifiable,
+            "unidentifiable_reason": self.unidentifiable_reason,
+            "bound_hit": self.bound_hit,
         }
 
 
@@ -150,6 +162,7 @@ class ContrastSummary:
     mean_b: float
     diff: float
     reml_se: float
+    paired_diff: float | None
     paired_se: float | None
     paired_ci_low: float | None
     paired_ci_high: float | None
@@ -159,13 +172,14 @@ class ContrastSummary:
         return {
             "method_a": self.method_a,
             "method_b": self.method_b,
-            "mean_a": self.mean_a,
-            "mean_b": self.mean_b,
-            "diff": self.diff,
-            "reml_se": self.reml_se,
-            "paired_se": self.paired_se,
-            "paired_ci_low": self.paired_ci_low,
-            "paired_ci_high": self.paired_ci_high,
+            "mean_a": _json_float(self.mean_a),
+            "mean_b": _json_float(self.mean_b),
+            "diff": _json_float(self.diff),
+            "reml_se": _json_float(self.reml_se),
+            "paired_diff": _json_float_opt(self.paired_diff),
+            "paired_se": _json_float_opt(self.paired_se),
+            "paired_ci_low": _json_float_opt(self.paired_ci_low),
+            "paired_ci_high": _json_float_opt(self.paired_ci_high),
             "n_shared_targets": self.n_shared_targets,
         }
 
@@ -187,16 +201,16 @@ class DStudyThreshold:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "target_g": self.target_g,
-            "target_snr": self.target_snr,
+            "target_g": _json_float(self.target_g),
+            "target_snr": _json_float(self.target_snr),
             "n_star_at_current_r": self.n_star_at_current_r,
             "r_star_at_current_n": self.r_star_at_current_n,
             "achievable_by_replicates_only": self.achievable_by_replicates_only,
-            "asymptotic_g_at_current_n": self.asymptotic_g_at_current_n,
+            "asymptotic_g_at_current_n": _json_float(self.asymptotic_g_at_current_n),
             "phi_n_star_at_current_r": self.phi_n_star_at_current_r,
             "optimal_n": self.optimal_n,
             "optimal_r": self.optimal_r,
-            "optimal_cost": self.optimal_cost,
+            "optimal_cost": _json_float_opt(self.optimal_cost),
         }
 
 
@@ -214,11 +228,11 @@ class DStudyReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "current_n": self.current_n,
-            "current_r": self.current_r,
-            "target_cost_ratio": self.target_cost_ratio,
-            "marginal_snr_per_target": self.marginal_snr_per_target,
-            "marginal_snr_per_replicate": self.marginal_snr_per_replicate,
+            "current_n": _json_float(self.current_n),
+            "current_r": _json_float(self.current_r),
+            "target_cost_ratio": _json_float(self.target_cost_ratio),
+            "marginal_snr_per_target": _json_float(self.marginal_snr_per_target),
+            "marginal_snr_per_replicate": _json_float_opt(self.marginal_snr_per_replicate),
             "recommendation": self.recommendation,
             "thresholds": [t.to_dict() for t in self.thresholds],
         }
@@ -234,21 +248,25 @@ class FailureSummary:
     failure_rate: float
     failure_encoding: str
     per_method_failure_rate: dict[str, float]
+    n_baseline_censored: int = 0
+    n_baseline_excluded: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "n_total": self.n_total,
             "n_ok": self.n_ok,
             "n_failed": self.n_failed,
-            "failure_rate": self.failure_rate,
+            "failure_rate": _json_float(self.failure_rate),
             "failure_encoding": self.failure_encoding,
             "per_method_failure_rate": dict(self.per_method_failure_rate),
+            "n_baseline_censored": self.n_baseline_censored,
+            "n_baseline_excluded": self.n_baseline_excluded,
         }
 
 
 @dataclass(frozen=True)
 class TopKDiagnostic:
-    """Top-k variance-collapse diagnostic using independent or split-sample selection."""
+    """Top-k variance-collapse diagnostic with approximate target-cluster bootstrap CIs."""
 
     k: int
     cohort_methods: tuple[str, ...]
@@ -256,15 +274,16 @@ class TopKDiagnostic:
     n_selection_units: int
     n_eval_units: int
     variance_components: VarianceComponents
-    g_coeff: float
-    phi_coeff: float
-    snr: float
+    g_coeff: float | None
+    phi_coeff: float | None
+    snr: float | None
     bootstrap_g_ci: tuple[float, float] | None
     bootstrap_snr_ci: tuple[float, float] | None
     bootstrap_sigma_m_sq_ci: tuple[float, float] | None
     boundary_sigma_m_zero: bool
     low_power_note: str | None
     paired_contrasts: tuple[ContrastSummary, ...]
+    bootstrap_is_approximate: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -274,18 +293,25 @@ class TopKDiagnostic:
             "n_selection_units": self.n_selection_units,
             "n_eval_units": self.n_eval_units,
             "variance_components": self.variance_components.to_dict(),
-            "g_coeff": self.g_coeff,
-            "phi_coeff": self.phi_coeff,
-            "snr": _json_float(self.snr),
-            "bootstrap_g_ci": list(self.bootstrap_g_ci) if self.bootstrap_g_ci is not None else None,
+            "g_coeff": _json_float_opt(self.g_coeff),
+            "phi_coeff": _json_float_opt(self.phi_coeff),
+            "snr": _json_float_opt(self.snr),
+            "bootstrap_g_ci": (
+                [_json_float(self.bootstrap_g_ci[0]), _json_float(self.bootstrap_g_ci[1])]
+                if self.bootstrap_g_ci is not None
+                else None
+            ),
             "bootstrap_snr_ci": (
                 [_json_float(self.bootstrap_snr_ci[0]), _json_float(self.bootstrap_snr_ci[1])]
                 if self.bootstrap_snr_ci is not None
                 else None
             ),
             "bootstrap_sigma_m_sq_ci": (
-                list(self.bootstrap_sigma_m_sq_ci) if self.bootstrap_sigma_m_sq_ci is not None else None
+                [_json_float(self.bootstrap_sigma_m_sq_ci[0]), _json_float(self.bootstrap_sigma_m_sq_ci[1])]
+                if self.bootstrap_sigma_m_sq_ci is not None
+                else None
             ),
+            "bootstrap_is_approximate": self.bootstrap_is_approximate,
             "boundary_sigma_m_zero": self.boundary_sigma_m_zero,
             "low_power_note": self.low_power_note,
             "paired_contrasts": [c.to_dict() for c in self.paired_contrasts],
@@ -306,19 +332,21 @@ class GTheoryReport:
     effective_n: float
     effective_r: float
     variance_components: VarianceComponents
-    sigma_delta_sq: float
-    sigma_delta_abs_sq: float
-    g_coeff: float
-    phi_coeff: float
-    snr: float
-    snr_phi: float
-    balanced_g_coeff: float
-    balanced_phi_coeff: float
+    sigma_delta_sq: float | None
+    sigma_delta_abs_sq: float | None
+    g_coeff: float | None
+    phi_coeff: float | None
+    snr: float | None
+    snr_phi: float | None
+    balanced_g_coeff: float | None
+    balanced_phi_coeff: float | None
     method_means: dict[str, float]
     pairwise_contrasts: tuple[ContrastSummary, ...]
     failures: FailureSummary
-    d_study: DStudyReport
+    d_study: DStudyReport | None
     top_k: tuple[TopKDiagnostic, ...]
+    unidentifiable_reason: str | None = None
+    notes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -329,22 +357,24 @@ class GTheoryReport:
             "n_targets": self.n_targets,
             "n_seeds_max": self.n_seeds_max,
             "is_balanced": self.is_balanced,
-            "effective_n": self.effective_n,
-            "effective_r": self.effective_r,
+            "effective_n": _json_float(self.effective_n),
+            "effective_r": _json_float(self.effective_r),
             "variance_components": self.variance_components.to_dict(),
-            "sigma_delta_sq": self.sigma_delta_sq,
-            "sigma_delta_abs_sq": self.sigma_delta_abs_sq,
-            "g_coeff": self.g_coeff,
-            "phi_coeff": self.phi_coeff,
-            "snr": _json_float(self.snr),
-            "snr_phi": _json_float(self.snr_phi),
-            "balanced_g_coeff": self.balanced_g_coeff,
-            "balanced_phi_coeff": self.balanced_phi_coeff,
-            "method_means": dict(self.method_means),
+            "sigma_delta_sq": _json_float_opt(self.sigma_delta_sq),
+            "sigma_delta_abs_sq": _json_float_opt(self.sigma_delta_abs_sq),
+            "g_coeff": _json_float_opt(self.g_coeff),
+            "phi_coeff": _json_float_opt(self.phi_coeff),
+            "snr": _json_float_opt(self.snr),
+            "snr_phi": _json_float_opt(self.snr_phi),
+            "balanced_g_coeff": _json_float_opt(self.balanced_g_coeff),
+            "balanced_phi_coeff": _json_float_opt(self.balanced_phi_coeff),
+            "method_means": {k: _json_float(v) for k, v in self.method_means.items()},
             "pairwise_contrasts": [c.to_dict() for c in self.pairwise_contrasts],
             "failures": self.failures.to_dict(),
-            "d_study": self.d_study.to_dict(),
+            "d_study": self.d_study.to_dict() if self.d_study is not None else None,
             "top_k": [tk.to_dict() for tk in self.top_k],
+            "unidentifiable_reason": self.unidentifiable_reason,
+            "notes": list(self.notes),
         }
 
 
@@ -354,6 +384,12 @@ def _json_float(val: float) -> float | str:
     if math.isnan(val):
         return "nan"
     return float(val)
+
+
+def _json_float_opt(val: float | None) -> float | str | None:
+    if val is None:
+        return None
+    return _json_float(val)
 
 
 def _ratio_reliability(signal: float, noise: float) -> tuple[float, float]:
@@ -373,8 +409,11 @@ def _balanced_error_variances(
     r: float,
 ) -> tuple[float, float]:
     """Balanced relative (sigma_delta_sq) and absolute (sigma_Delta_sq) error variances."""
+    if not vc.identifiable or vc.sigma_mt_sq is None or vc.sigma_e_sq is None:
+        raise ValueError(f"cannot compute balanced error variances for unidentifiable model: {vc.unidentifiable_reason}")
     if n <= 0.0 or r <= 0.0:
         raise ValueError(f"n and r must be positive, got n={n}, r={r}")
+    assert vc.sigma_t_sq is not None and vc.sigma_s_sq is not None and vc.sigma_ts_sq is not None
     sigma_delta_sq = vc.sigma_mt_sq / n + vc.sigma_e_sq / (n * r)
     sigma_delta_abs_sq = (
         vc.sigma_t_sq / n
@@ -414,6 +453,8 @@ def _encode_design(
     target_ids: Sequence[str],
     seed_ids: Sequence[int | str],
     values: Sequence[float],
+    *,
+    allow_duplicate_keys: bool = False,
 ) -> _DesignEncoding:
     n = len(values)
     if not (len(method_ids) == len(target_ids) == len(seed_ids) == n):
@@ -440,15 +481,28 @@ def _encode_design(
     mt_idx = np.empty(n, dtype=np.int64)
     ts_idx = np.empty(n, dtype=np.int64)
     cell_counts: dict[tuple[int, int], int] = {}
+    seeds_by_mt: dict[tuple[int, int], set[int]] = {}
+    seen_mts: set[tuple[int, int, int]] = set()
 
     for i in range(n):
-        mt_key = (int(m_idx[i]), int(t_idx[i]))
+        mi, ti, si = int(m_idx[i]), int(t_idx[i]), int(s_idx[i])
+        if not allow_duplicate_keys:
+            mts_key = (mi, ti, si)
+            if mts_key in seen_mts:
+                raise ValueError(
+                    f"duplicate (method, target, seed) observation: "
+                    f"({methods[mi]!r}, {targets[ti]!r}, {seeds[si]!r})"
+                )
+            seen_mts.add(mts_key)
+
+        mt_key = (mi, ti)
         if mt_key not in mt_map:
             mt_map[mt_key] = len(mt_map)
         mt_idx[i] = mt_map[mt_key]
         cell_counts[mt_key] = cell_counts.get(mt_key, 0) + 1
+        seeds_by_mt.setdefault(mt_key, set()).add(si)
 
-        ts_key = (int(t_idx[i]), int(s_idx[i]))
+        ts_key = (ti, si)
         if ts_key not in ts_map:
             ts_map[ts_key] = len(ts_map)
         ts_idx[i] = ts_map[ts_key]
@@ -457,7 +511,15 @@ def _encode_design(
     n_t = len(targets)
     counts = list(cell_counts.values())
     max_reps = max(counts)
-    is_balanced = len(cell_counts) == n_m * n_t and len(set(counts)) == 1
+    is_cell_balanced = len(cell_counts) == n_m * n_t and len(set(counts)) == 1
+    # A design is only truly balanced if every method also shares the same seed set on each target.
+    is_seed_balanced = False
+    if is_cell_balanced:
+        is_seed_balanced = all(
+            len({frozenset(seeds_by_mt[(m_i, t_i)]) for m_i in range(n_m)}) == 1
+            for t_i in range(n_t)
+        )
+    is_balanced = is_cell_balanced and is_seed_balanced
 
     return _DesignEncoding(
         y=y,
@@ -481,6 +543,25 @@ def _indicator_matrix(idx: np.ndarray, n_levels: int) -> np.ndarray:
     z = np.zeros((len(idx), n_levels), dtype=np.float64)
     z[np.arange(len(idx)), idx] = 1.0
     return z
+
+
+def _check_identifiability(enc: _DesignEncoding) -> str | None:
+    """Return an explicit reason if method variance sigma_M^2 is confounded/unidentifiable."""
+    n_m = len(enc.methods)
+    n_t = len(enc.targets)
+    if n_m < 2:
+        return f"single-method design (n_methods={n_m}): between-method variance sigma_M^2 is unidentifiable"
+    if n_t < 2:
+        return (
+            f"single-target design (n_targets={n_t}): method (M) and method-by-target (MT) "
+            "variance components are completely confounded"
+        )
+    if enc.n_mt <= n_m:
+        return (
+            f"each method covers at most 1 target (n_mt={enc.n_mt}, n_methods={n_m}): "
+            "method (M) and method-by-target (MT) variance components are confounded"
+        )
+    return None
 
 
 def _anova_warm_start(
@@ -545,21 +626,21 @@ def _fit_profiled_reml_core(
     init_sigma_e: float,
     *,
     n_starts: int = 3,
-) -> tuple[float, dict[str, float], float, float, bool]:
+) -> tuple[float, dict[str, float], float, float, bool, bool]:
     """Minimize profiled REML deviance via q x q Woodbury/Cholesky with analytical gradient.
 
-    Returns ``(grand_mean, {name: sigma_k_sq}, sigma_e_sq, reml_log_likelihood, converged)``.
+    Returns ``(grand_mean, {name: sigma_k_sq}, sigma_e_sq, reml_log_likelihood, converged, bound_hit)``.
     """
     n = len(y)
     if n <= 1:
-        return float(y[0]) if n == 1 else 0.0, {name: 0.0 for name in names}, 0.0, 0.0, True
+        return float(y[0]) if n == 1 else 0.0, {name: 0.0 for name in names}, 0.0, 0.0, True, False
 
     # Center y for numerical stability (REML is shift-invariant for fixed intercept).
     y_shift = float(np.mean(y))
     yc = y - y_shift
     y_norm2 = float(np.dot(yc, yc))
     if y_norm2 <= 0.0:
-        return y_shift, {name: 0.0 for name in names}, 0.0, 0.0, True
+        return y_shift, {name: 0.0 for name in names}, 0.0, 0.0, True, False
 
     # Standardize scale so optimizer tolerances are scale-invariant.
     y_scale = math.sqrt(y_norm2 / (n - 1))
@@ -568,7 +649,7 @@ def _fit_profiled_reml_core(
     if k_blocks == 0:
         s_e = float(np.dot(ys, ys) / (n - 1)) * (y_scale**2)
         ll = -0.5 * (n - 1) * (math.log(2.0 * math.pi * s_e) + 1.0) - 0.5 * math.log(n)
-        return y_shift, {}, s_e, ll, True
+        return y_shift, {}, s_e, ll, True, False
 
     z = np.hstack(z_blocks)
     q = z.shape[1]
@@ -609,30 +690,48 @@ def _fit_profiled_reml_core(
         b_inv_u1 = cho_solve(cf, u_1, check_finite=False)
         b_inv_uy = cho_solve(cf, u_y, check_finite=False)
 
-        x_hinv_x = float(n) - float(np.dot(u_1, b_inv_u1))
+        # Cancellation-free sum-of-squares forms:
+        #   a^T H^{-1} a = ||a - Z D^{1/2} v_a||^2 + ||v_a||^2  where v_a = B^{-1} D^{1/2} Z^T a
+        hinv_1 = 1.0 - z @ (d_sqrt * b_inv_u1)
+        x_hinv_x = float(np.dot(hinv_1, hinv_1) + np.dot(b_inv_u1, b_inv_u1))
         if x_hinv_x <= 1e-15:
             return 1e30, np.zeros(k_blocks, dtype=np.float64), 0.0, 1.0
 
-        x_hinv_y = float(np.sum(ys)) - float(np.dot(u_1, b_inv_uy))
+        hinv_y = ys - z @ (d_sqrt * b_inv_uy)
+        x_hinv_y = float(np.dot(hinv_1, ys))
         beta = x_hinv_y / x_hinv_x
-        y_hinv_y = y_t_y - float(np.dot(u_y, b_inv_uy))
-        q_val = max(1e-30, y_hinv_y - x_hinv_y * beta)
+
+        v_r = b_inv_uy - beta * b_inv_u1
+        p_y = hinv_y - beta * hinv_1
+        q_val = max(1e-30, float(np.dot(p_y, p_y) + np.dot(v_r, v_r)))
         sigma_e_hat = q_val / df
 
         dev = df * (1.0 + math.log(sigma_e_hat)) + logdet_h + math.log(x_hinv_x)
 
         # Analytical gradient: d(dev)/d(lam_k) = tr(Z_k^T P Z_k) - ||Z_k^T P y||^2 / sigma_e_hat
-        # where P = H^{-1} - H^{-1} 1 (1^T H^{-1} 1)^{-1} 1^T H^{-1}.
-        # Using Z^T H^{-1} v = Z^T v - G_{ZZ} D^{1/2} B^{-1} D^{1/2} Z^T v:
-        z_hinv_1 = z_t_1 - g_zz @ (d_sqrt * b_inv_u1)
-        z_hinv_y = z_t_y - g_zz @ (d_sqrt * b_inv_uy)
-        z_p_y = z_hinv_y - z_hinv_1 * beta
+        z_hinv_1 = z.T @ hinv_1
+        z_p_y = z.T @ p_y
 
-        # Compute diag(Z^T H^{-1} Z) efficiently with a single triangular solve:
-        # Z^T H^{-1} Z = G_{ZZ} - (G_{ZZ} D^{1/2}) (L L^T)^{-1} (D^{1/2} G_{ZZ})
-        # so diag(...) = diag(G_{ZZ}) - colsum((L^{-1} (D^{1/2} G_{ZZ}))^2).
-        l_inv_mt = solve_triangular(cf[0], d_sqrt[:, None] * g_zz, lower=True, check_finite=False)
-        diag_z_hinv_z = np.diag(g_zz) - np.sum(l_inv_mt * l_inv_mt, axis=0)
+        # Cancellation-free diag(Z^T H^{-1} Z):
+        # For lam_k > 1e-6, D^{1/2} Z^T H^{-1} Z D^{1/2} = I - B^{-1}, so
+        #   diag(Z_k^T H^{-1} Z_k) = (1 - diag(B^{-1})_k) / lam_k  (no large-number subtraction!).
+        # For lam_k <= 1e-6, use diag(G_zz) - colsum((L^{-1} D^{1/2} G_zz)^2) (also cancellation-free).
+        diag_z_hinv_z = np.empty(q, dtype=np.float64)
+        need_small = [idx_k for idx_k in range(k_blocks) if float(lam_pos[idx_k]) <= 1e-6]
+        need_large = [idx_k for idx_k in range(k_blocks) if float(lam_pos[idx_k]) > 1e-6]
+        if need_large:
+            l_inv = solve_triangular(cf[0], np.eye(q, dtype=np.float64), lower=True, check_finite=False)
+            diag_binv = np.sum(l_inv * l_inv, axis=0)
+            for idx_k in need_large:
+                sl = slices[idx_k]
+                diag_z_hinv_z[sl] = np.maximum(0.0, 1.0 - diag_binv[sl]) / float(lam_pos[idx_k])
+        if need_small:
+            small_cols = np.concatenate([np.arange(slices[k].start, slices[k].stop) for k in need_small])
+            rhs = d_sqrt[:, None] * g_zz[:, small_cols]
+            l_inv_mt = solve_triangular(cf[0], rhs, lower=True, check_finite=False)
+            diag_z_hinv_z[small_cols] = np.maximum(
+                0.0, np.diag(g_zz)[small_cols] - np.sum(l_inv_mt * l_inv_mt, axis=0)
+            )
         diag_z_p_z = diag_z_hinv_z - (z_hinv_1 * z_hinv_1) / x_hinv_x
 
         grad = np.empty(k_blocks, dtype=np.float64)
@@ -643,22 +742,27 @@ def _fit_profiled_reml_core(
 
         return dev, grad, beta, sigma_e_hat
 
-    def _obj_and_grad(lam: np.ndarray) -> tuple[float, np.ndarray]:
-        dev, grad, _, _ = _eval(lam)
-        return dev, grad
+    def _obj_and_grad_psi(psi: np.ndarray) -> tuple[float, np.ndarray]:
+        psi_pos = np.maximum(psi, 0.0)
+        lam = np.expm1(psi_pos)
+        dev, grad_lam, _, _ = _eval(lam)
+        grad_psi = grad_lam * np.exp(psi_pos)
+        return dev, grad_psi
 
-    # Build multi-start initializations in lambda = sigma_k^2 / sigma_e^2 space.
-    denom = max(init_sigma_e, 1e-6 * (y_scale**2))
+    # Optimize in psi_k = log(1 + lambda_k) >= 0 so lambda spans [0, 1e12] cleanly in [0, ~27.6].
+    psi_upper = math.log1p(_LAMBDA_UPPER_BOUND)
+    denom = max(init_sigma_e, 1e-12 * (y_scale**2))
     lam_warm = np.array([max(0.0, init_sigmas.get(name, 0.0) / denom) for name in names], dtype=np.float64)
-    lam_warm = np.clip(lam_warm, 0.0, 1e6)
+    lam_warm = np.clip(lam_warm, 0.0, _LAMBDA_UPPER_BOUND * 0.5)
+    psi_warm = np.log1p(lam_warm)
 
     all_starts = [
-        lam_warm,
-        np.ones(k_blocks, dtype=np.float64),
-        np.full(k_blocks, 0.1, dtype=np.float64),
+        psi_warm,
+        np.full(k_blocks, math.log(2.0), dtype=np.float64),
+        np.full(k_blocks, math.log(1.1), dtype=np.float64),
     ]
     starts = all_starts[: max(1, int(n_starts))]
-    bounds = [(0.0, 1e8)] * k_blocks
+    bounds = [(0.0, psi_upper)] * k_blocks
 
     best_dev = math.inf
     best_lam = lam_warm
@@ -666,26 +770,71 @@ def _fit_profiled_reml_core(
 
     for x0 in starts:
         res = minimize(
-            _obj_and_grad,
+            _obj_and_grad_psi,
             x0,
             method="L-BFGS-B",
             jac=True,
             bounds=bounds,
-            options={"ftol": 1e-13, "gtol": 1e-9, "maxiter": 300},
+            options={"ftol": 1e-11, "gtol": 1e-7, "maxiter": 400},
         )
         if math.isfinite(res.fun) and res.fun < best_dev:
             best_dev = float(res.fun)
-            best_lam = np.maximum(res.x, 0.0)
+            best_lam = np.expm1(np.maximum(res.x, 0.0))
             best_converged = bool(res.success)
 
     dev, _, beta_s, sigma_e_s = _eval(best_lam)
+    bound_hit = bool(np.any(best_lam >= 0.99 * _LAMBDA_UPPER_BOUND))
+    converged = best_converged and not bound_hit
     var_scale = y_scale**2
     sigma_e_sq = float(sigma_e_s * var_scale)
     sigmas = {name: float(best_lam[idx] * sigma_e_sq) for idx, name in enumerate(names)}
     grand_mean = float(y_shift + beta_s * y_scale)
-    # Full REML log-likelihood (including constant term -0.5 * (N - 1) * log(2*pi) and scale shift)
     reml_ll = -0.5 * (dev + df * math.log(var_scale) + df * math.log(2.0 * math.pi))
-    return grand_mean, sigmas, sigma_e_sq, reml_ll, best_converged
+    return grand_mean, sigmas, sigma_e_sq, reml_ll, converged, bound_hit
+
+
+def _additive_noiseless_components(
+    c_enc: _DesignEncoding,
+    *,
+    seed_structure: SeedStructure,
+    residual_confounded: bool,
+) -> VarianceComponents:
+    """Compute exact target-adjusted least-squares main effects for noiseless additive data."""
+    n_m = len(c_enc.methods)
+    n_t = len(c_enc.targets)
+    z_m = _indicator_matrix(c_enc.m_idx, n_m)
+    z_t = _indicator_matrix(c_enc.t_idx, n_t)
+    # Solve min ||y - (mu + Z_M a + Z_T b)||_2 with sum(a)=0, sum(b)=0 via lstsq + centering.
+    # Dropping last column via sum-to-zero contrast gives exact target-adjusted main effects
+    # even on unbalanced coverage!
+    c_m = np.vstack([np.eye(n_m - 1, dtype=np.float64), np.full((1, n_m - 1), -1.0)])
+    c_t = np.vstack([np.eye(n_t - 1, dtype=np.float64), np.full((1, n_t - 1), -1.0)])
+    design = np.hstack([np.ones((len(c_enc.y), 1), dtype=np.float64), z_m @ c_m, z_t @ c_t])
+    coef, *_ = np.linalg.lstsq(design, c_enc.y, rcond=None)
+    grand = float(coef[0])
+    m_eff = c_m @ coef[1 : n_m]
+    t_eff = c_t @ coef[n_m : n_m + n_t - 1]
+    s_m = float(np.var(m_eff, ddof=1)) if n_m > 1 else 0.0
+    s_t = float(np.var(t_eff, ddof=1)) if n_t > 1 else 0.0
+    tot = s_m + s_t
+    return VarianceComponents(
+        grand_mean=grand,
+        sigma_m_sq=s_m,
+        sigma_t_sq=s_t,
+        sigma_mt_sq=0.0,
+        sigma_s_sq=0.0,
+        sigma_ts_sq=0.0,
+        sigma_e_sq=0.0,
+        total_variance=tot,
+        reml_log_likelihood=math.inf,
+        converged=True,
+        seed_structure=seed_structure,
+        residual_confounded=residual_confounded,
+        boundary_sigma_m_zero=(s_m <= _EPS_ZERO * max(tot, 1.0)),
+        identifiable=True,
+        unidentifiable_reason=None,
+        bound_hit=False,
+    )
 
 
 def fit_crossed_reml(
@@ -696,27 +845,59 @@ def fit_crossed_reml(
     *,
     seed_structure: SeedStructure = "none",
     _n_starts: int = 3,
+    _allow_duplicate_keys: bool = False,
 ) -> VarianceComponents:
     """Fit exact REML variance components for a crossed (method, target, seed) design.
 
     Handles:
-      - Balanced and unbalanced designs (unequal target coverage or replicate counts)
+      - Unidentifiable/confounded designs (e.g. single-target or single-method), returning
+        ``identifiable=False``, ``converged=False``, ``sigma_*_sq=None``, and an explicit
+        ``unidentifiable_reason``.
+      - Balanced and unbalanced designs (unequal target coverage or replicate counts).
       - Single-replicate designs (``max_reps == 1``), flagging ``residual_confounded=True``
-        and assigning the confounded ``(MT, e)`` variance to ``sigma_mt_sq`` (conservative:
-        does not claim adding replicates reduces confounded variance)
-      - Zero-variance / noiseless regimes (exact collapse when within-cell variance is 0)
+        and assigning the confounded ``(MT, e)`` variance to ``sigma_mt_sq``.
+      - Zero-variance / noiseless regimes across all ``seed_structure`` modes, using exact
+        target-adjusted least-squares main effects when purely additive.
       - Shared RNG seeds (``seed_structure="target_seed"`` adds ``sigma_ts_sq``;
-        ``seed_structure="crossed"`` adds both ``sigma_s_sq`` and ``sigma_ts_sq``)
+        ``seed_structure="crossed"`` adds both ``sigma_s_sq`` and ``sigma_ts_sq``).
     """
     if seed_structure not in ("none", "target_seed", "crossed"):
         raise ValueError(f"invalid seed_structure: {seed_structure!r}")
 
-    enc = _encode_design(method_ids, target_ids, seed_ids, values)
+    enc = _encode_design(
+        method_ids,
+        target_ids,
+        seed_ids,
+        values,
+        allow_duplicate_keys=_allow_duplicate_keys,
+    )
     y = enc.y
     n = len(y)
     n_m = len(enc.methods)
     n_t = len(enc.targets)
     n_s = len(enc.seeds)
+
+    unident_reason = _check_identifiability(enc)
+    if unident_reason is not None:
+        return VarianceComponents(
+            grand_mean=float(np.mean(y)),
+            sigma_m_sq=None,
+            sigma_t_sq=None,
+            sigma_mt_sq=None,
+            sigma_s_sq=None,
+            sigma_ts_sq=None,
+            sigma_e_sq=None,
+            total_variance=None,
+            reml_log_likelihood=None,
+            converged=False,
+            seed_structure=seed_structure,
+            residual_confounded=(enc.max_reps <= 1),
+            boundary_sigma_m_zero=False,
+            identifiable=False,
+            unidentifiable_reason=unident_reason,
+            bound_hit=False,
+        )
+
     y_var = float(np.var(y, ddof=1)) if n > 1 else 0.0
 
     # Degenerate zero-variance case: all observations identical.
@@ -735,22 +916,26 @@ def fit_crossed_reml(
             seed_structure=seed_structure,
             residual_confounded=(enc.max_reps <= 1),
             boundary_sigma_m_zero=True,
+            identifiable=True,
+            unidentifiable_reason=None,
+            bound_hit=False,
         )
 
     residual_confounded = enc.max_reps <= 1
 
-    # Check if within-cell variance is identically zero (noiseless replicates) when not using shared seeds.
+    # Check if within-cell variance is identically zero (noiseless replicates across ANY seed_structure).
     cell_sums = np.zeros(enc.n_mt, dtype=np.float64)
     cell_cnts = np.zeros(enc.n_mt, dtype=np.float64)
     np.add.at(cell_sums, enc.mt_idx, y)
     np.add.at(cell_cnts, enc.mt_idx, 1.0)
     cell_means = cell_sums / cell_cnts
     ss_within = float(np.sum((y - cell_means[enc.mt_idx]) ** 2))
-    noiseless_within = (not residual_confounded) and (ss_within <= 1e-24 * n * y_var) and (seed_structure == "none")
+    noiseless_within = (not residual_confounded) and (ss_within <= 1e-24 * n * y_var)
 
     if residual_confounded or noiseless_within:
         # Collapse to unique (method, target) cells and treat MT as the cell-level residual.
-        # In both cases sigma_e_sq = 0.0 (either confounded with MT or identically zero).
+        # In both cases sigma_e_sq = 0.0 (either confounded with MT or identically zero, and
+        # if replicates are identical within every cell then sigma_S^2 = sigma_TS^2 = 0 too).
         cell_m: list[str] = []
         cell_t: list[str] = []
         cell_y: list[float] = []
@@ -764,51 +949,29 @@ def fit_crossed_reml(
                 cell_y.append(float(cell_means[mt_i]))
 
         c_enc = _encode_design(cell_m, cell_t, ["0"] * len(cell_y), cell_y)
-        blocks: list[np.ndarray] = []
-        names_list: list[str] = []
-        if len(c_enc.methods) > 1:
-            blocks.append(_indicator_matrix(c_enc.m_idx, len(c_enc.methods)))
-            names_list.append("m")
-        if len(c_enc.targets) > 1:
-            blocks.append(_indicator_matrix(c_enc.t_idx, len(c_enc.targets)))
-            names_list.append("t")
-        names = tuple(names_list)
+        blocks: list[np.ndarray] = [
+            _indicator_matrix(c_enc.m_idx, len(c_enc.methods)),
+            _indicator_matrix(c_enc.t_idx, len(c_enc.targets)),
+        ]
+        names: tuple[str, ...] = ("m", "t")
 
-        # Check if cell means are purely additive (M_m + T_t with zero interaction MT):
-        # Project c_enc.y onto span([1, Z_M, Z_T]) to check exact zero interaction.
-        design_mt = np.hstack([np.ones((len(c_enc.y), 1), dtype=np.float64), *blocks]) if blocks else np.ones((len(c_enc.y), 1))
+        # Check if cell means are purely additive (M_m + T_t with zero interaction MT).
+        design_mt = np.hstack([np.ones((len(c_enc.y), 1), dtype=np.float64), *blocks])
         coef, *_ = np.linalg.lstsq(design_mt, c_enc.y, rcond=None)
         resid_mt = c_enc.y - design_mt @ coef
         ss_mt = float(np.dot(resid_mt, resid_mt))
         df_mt = len(c_enc.y) - int(np.linalg.matrix_rank(design_mt))
 
         if df_mt > 0 and ss_mt <= 1e-24 * len(c_enc.y) * y_var:
-            # Purely additive noiseless model: sigma_mt_sq = 0, sigma_e_sq = 0.
-            grand = float(np.mean(c_enc.y))
-            m_eff = np.array([float(np.mean(c_enc.y[c_enc.m_idx == m])) for m in range(len(c_enc.methods))])
-            t_eff = np.array([float(np.mean(c_enc.y[c_enc.t_idx == t])) for t in range(len(c_enc.targets))])
-            s_m = float(np.var(m_eff, ddof=1)) if len(m_eff) > 1 else 0.0
-            s_t = float(np.var(t_eff, ddof=1)) if len(t_eff) > 1 else 0.0
-            tot = s_m + s_t
-            return VarianceComponents(
-                grand_mean=grand,
-                sigma_m_sq=s_m,
-                sigma_t_sq=s_t,
-                sigma_mt_sq=0.0,
-                sigma_s_sq=0.0,
-                sigma_ts_sq=0.0,
-                sigma_e_sq=0.0,
-                total_variance=tot,
-                reml_log_likelihood=math.inf,
-                converged=True,
+            return _additive_noiseless_components(
+                c_enc,
                 seed_structure=seed_structure,
                 residual_confounded=residual_confounded,
-                boundary_sigma_m_zero=(s_m <= _EPS_ZERO * max(tot, 1.0)),
             )
 
         init_s = {name: float(np.var(c_enc.y, ddof=1)) * 0.25 for name in names}
         init_e = max(1e-6, float(np.var(c_enc.y, ddof=1)) * 0.5)
-        grand, sigmas, s_mt, ll, conv = _fit_profiled_reml_core(
+        grand, sigmas, s_mt, ll, conv, bound_hit = _fit_profiled_reml_core(
             c_enc.y, blocks, names, init_s, init_e, n_starts=_n_starts
         )
         s_m = sigmas.get("m", 0.0)
@@ -828,17 +991,17 @@ def fit_crossed_reml(
             seed_structure=seed_structure,
             residual_confounded=residual_confounded,
             boundary_sigma_m_zero=(s_m <= _EPS_ZERO * max(tot, 1.0)),
+            identifiable=True,
+            unidentifiable_reason=None,
+            bound_hit=bound_hit,
         )
 
     # Full multi-replicate model.
-    z_blocks: list[np.ndarray] = []
-    names_list = []
-    if n_m > 1:
-        z_blocks.append(_indicator_matrix(enc.m_idx, n_m))
-        names_list.append("m")
-    if n_t > 1:
-        z_blocks.append(_indicator_matrix(enc.t_idx, n_t))
-        names_list.append("t")
+    z_blocks: list[np.ndarray] = [
+        _indicator_matrix(enc.m_idx, n_m),
+        _indicator_matrix(enc.t_idx, n_t),
+    ]
+    names_list = ["m", "t"]
     if enc.n_mt > 1 and enc.n_mt < n:
         z_blocks.append(_indicator_matrix(enc.mt_idx, enc.n_mt))
         names_list.append("mt")
@@ -851,7 +1014,7 @@ def fit_crossed_reml(
 
     names = tuple(names_list)
     init_sigmas, init_sigma_e = _anova_warm_start(enc, names)
-    grand, sigmas, s_e, ll, conv = _fit_profiled_reml_core(
+    grand, sigmas, s_e, ll, conv, bound_hit = _fit_profiled_reml_core(
         y, z_blocks, names, init_sigmas, init_sigma_e, n_starts=_n_starts
     )
 
@@ -876,6 +1039,9 @@ def fit_crossed_reml(
         seed_structure=seed_structure,
         residual_confounded=False,
         boundary_sigma_m_zero=(s_m <= _EPS_ZERO * max(tot, 1.0)),
+        identifiable=True,
+        unidentifiable_reason=None,
+        bound_hit=bound_hit,
     )
 
 
@@ -898,7 +1064,6 @@ def _method_weight_matrix(
     n_m = len(enc.methods)
     w_mat = np.zeros((n, n_m), dtype=np.float64)
 
-    # Group observation indices by (m, t).
     mt_obs: dict[tuple[int, int], list[int]] = {}
     for i in range(n):
         mt_obs.setdefault((int(enc.m_idx[i]), int(enc.t_idx[i])), []).append(i)
@@ -922,7 +1087,6 @@ def _method_weight_matrix(
         tw = raw_tw / tw_sum
         eff_ns.append(1.0 / float(np.sum(tw * tw)))
         reps_m = [len(mt_obs[(m_i, t_i)]) for t_i in covered_t]
-        # Harmonic mean replicate count for method m.
         eff_rs.append(len(reps_m) / sum(1.0 / r for r in reps_m))
         for t_i, wt in zip(covered_t, tw):
             idxs = mt_obs[(m_i, t_i)]
@@ -937,6 +1101,8 @@ def _method_weight_matrix(
 
 def _error_covariance_matrix(enc: _DesignEncoding, vc: VarianceComponents, w_mat: np.ndarray) -> np.ndarray:
     """Compute exact n_M x n_M error covariance ``Omega = W^T Sigma_err W`` without forming N x N."""
+    assert vc.sigma_e_sq is not None and vc.sigma_t_sq is not None and vc.sigma_mt_sq is not None
+    assert vc.sigma_s_sq is not None and vc.sigma_ts_sq is not None
     n_m = w_mat.shape[1]
     omega = vc.sigma_e_sq * (w_mat.T @ w_mat)
 
@@ -944,7 +1110,6 @@ def _error_covariance_matrix(enc: _DesignEncoding, vc: VarianceComponents, w_mat
         nonlocal omega
         if sigma_sq <= 0.0:
             return
-        # Z_k^T W has shape (n_levels, n_m)
         zt_w = np.zeros((n_levels, n_m), dtype=np.float64)
         np.add.at(zt_w, idx, w_mat)
         omega = omega + sigma_sq * (zt_w.T @ zt_w)
@@ -959,11 +1124,10 @@ def _error_covariance_matrix(enc: _DesignEncoding, vc: VarianceComponents, w_mat
 def _compute_paired_contrasts(
     enc: _DesignEncoding,
     method_means: Mapping[str, float],
-    omega: np.ndarray,
+    omega: np.ndarray | None,
 ) -> tuple[ContrastSummary, ...]:
     """Compute pairwise REML contrast SEs and paired target-level 95% CIs."""
     n_m = len(enc.methods)
-    # Build per-(method, target) cell mean lookup.
     cell_vals: dict[tuple[int, int], list[float]] = {}
     for i in range(len(enc.y)):
         cell_vals.setdefault((int(enc.m_idx[i]), int(enc.t_idx[i])), []).append(float(enc.y[i]))
@@ -973,8 +1137,11 @@ def _compute_paired_contrasts(
     for i in range(n_m):
         for j in range(i + 1, n_m):
             ma, mb = enc.methods[i], enc.methods[j]
-            var_diff = max(0.0, float(omega[i, i] + omega[j, j] - 2.0 * omega[i, j]))
-            reml_se = math.sqrt(var_diff)
+            if omega is not None:
+                var_diff = max(0.0, float(omega[i, i] + omega[j, j] - 2.0 * omega[i, j]))
+                reml_se = math.sqrt(var_diff)
+            else:
+                reml_se = math.nan
 
             shared_diffs = [
                 cell_mean[(i, t_i)] - cell_mean[(j, t_i)]
@@ -982,13 +1149,19 @@ def _compute_paired_contrasts(
                 if (i, t_i) in cell_mean and (j, t_i) in cell_mean
             ]
             n_shared = len(shared_diffs)
+            if n_shared >= 1:
+                arr = np.asarray(shared_diffs, dtype=np.float64)
+                p_mean: float | None = float(np.mean(arr))
+            else:
+                p_mean = None
+
             if n_shared >= 2:
                 arr = np.asarray(shared_diffs, dtype=np.float64)
-                p_mean = float(np.mean(arr))
-                p_se = float(np.std(arr, ddof=1) / math.sqrt(n_shared))
+                assert p_mean is not None
+                p_se: float | None = float(np.std(arr, ddof=1) / math.sqrt(n_shared))
                 t_crit = float(student_t.ppf(0.975, df=n_shared - 1))
-                ci_lo = p_mean - t_crit * p_se
-                ci_hi = p_mean + t_crit * p_se
+                ci_lo: float | None = p_mean - t_crit * p_se
+                ci_hi: float | None = p_mean + t_crit * p_se
             else:
                 p_se = None
                 ci_lo = None
@@ -1002,6 +1175,7 @@ def _compute_paired_contrasts(
                     mean_b=method_means[mb],
                     diff=method_means[ma] - method_means[mb],
                     reml_se=reml_se,
+                    paired_diff=p_mean,
                     paired_se=p_se,
                     paired_ci_low=ci_lo,
                     paired_ci_high=ci_hi,
@@ -1016,15 +1190,31 @@ def compute_unbalanced_reliability(
     vc: VarianceComponents,
     *,
     target_weights: Mapping[str, float] | None = None,
-) -> tuple[float, float, float, float, float, float, dict[str, float], float, float, tuple[ContrastSummary, ...]]:
+) -> tuple[
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    dict[str, float],
+    float,
+    float,
+    tuple[ContrastSummary, ...],
+]:
     """Compute exact unbalanced ``(sigma_delta_sq, sigma_delta_abs_sq, G, Phi, SNR, SNR_phi, ...)``.
 
     Uses the exact REML error covariance ``Omega = W^T Sigma_err W``:
       - ``sigma_delta_sq = mean_{m < m'} 0.5 * (Omega_{mm} + Omega_{m'm'} - 2 Omega_{mm'})``
       - ``sigma_delta_abs_sq = mean_m Omega_{mm}``
     Reduces identically to the closed-form balanced formulas when coverage is balanced.
+    Returns ``None`` for reliability scalars if ``vc.identifiable`` is False.
     """
     w_mat, method_means, eff_n, eff_r = _method_weight_matrix(enc, target_weights=target_weights)
+    if not vc.identifiable or vc.sigma_m_sq is None:
+        contrasts = _compute_paired_contrasts(enc, method_means, omega=None)
+        return None, None, None, None, None, None, method_means, eff_n, eff_r, contrasts
+
     omega = _error_covariance_matrix(enc, vc, w_mat)
     n_m = len(enc.methods)
 
@@ -1060,6 +1250,75 @@ def compute_unbalanced_reliability(
 # ---------------------------------------------------------------------------
 
 
+def _exact_optimal_nr(
+    sigma_m_sq: float,
+    sigma_mt_sq: float,
+    sigma_e_sq: float,
+    snr_star: float,
+    target_cost_ratio: float,
+    *,
+    residual_confounded: bool,
+) -> tuple[int, int, float]:
+    """Find the exact integer pair ``(n*, r*)`` minimizing ``n * (target_cost_ratio + r)``
+    subject to ``sigma_mt_sq / n + sigma_e_sq / (n * r) <= sigma_m_sq / snr_star``.
+    """
+    tau = sigma_m_sq / snr_star
+    if residual_confounded or sigma_e_sq <= 0.0:
+        req_n = (sigma_mt_sq / tau) if sigma_mt_sq > 0.0 else 0.0
+        n_opt = max(1, int(math.ceil(req_n - 1e-12))) if req_n > 0.0 else 1
+        return n_opt, 1, float(n_opt * (target_cost_ratio + 1.0))
+
+    if sigma_mt_sq <= 0.0:
+        # Constraint is n * r >= sigma_e_sq / tau.
+        # Cost = n * c_T + n * r is minimized at n = 1 when c_T >= 0.
+        r_opt = max(1, int(math.ceil((sigma_e_sq / tau) - 1e-12)))
+        return 1, r_opt, float(1.0 * (target_cost_ratio + r_opt))
+
+    # Both sigma_mt_sq > 0 and sigma_e_sq > 0.
+    # For any feasible integer n >= n_min:
+    #   n * tau - sigma_mt_sq > 0  =>  n_min = max(1, floor(sigma_mt_sq / tau) + 1)
+    # And for r = 1:
+    #   n_max = max(n_min, ceil((sigma_mt_sq + sigma_e_sq) / tau))
+    # Any n > n_max is strictly dominated by (n_max, 1).
+    n_min = max(1, int(math.floor(sigma_mt_sq / tau + 1e-12)) + 1)
+    n_max = max(n_min, int(math.ceil((sigma_mt_sq + sigma_e_sq) / tau - 1e-12)))
+
+    best_cost = math.inf
+    best_pair = (n_max, 1)
+
+    def _eval_n(n_cand: int) -> None:
+        nonlocal best_cost, best_pair
+        slack_n = n_cand * tau - sigma_mt_sq
+        if slack_n <= 0.0:
+            return
+        r_cand = max(1, int(math.ceil((sigma_e_sq / slack_n) - 1e-12)))
+        cost = float(n_cand * (target_cost_ratio + r_cand))
+        if cost < best_cost - 1e-12 or (abs(cost - best_cost) <= 1e-12 and n_cand < best_pair[0]):
+            best_cost = cost
+            best_pair = (n_cand, r_cand)
+
+    if n_max - n_min <= 50_000:
+        for n_cand in range(n_min, n_max + 1):
+            _eval_n(n_cand)
+    else:
+        # Very large span: combine exact enumeration of small r with local integer window around continuous optimum.
+        r_cont = math.sqrt(max(0.0, target_cost_ratio * sigma_e_sq / sigma_mt_sq)) if target_cost_ratio > 0.0 else 1.0
+        n_cont = (sigma_mt_sq + sigma_e_sq / max(r_cont, 1e-12)) / tau
+        n_lo = max(n_min, int(math.floor(n_cont)) - 5000)
+        n_hi = min(n_max, int(math.ceil(n_cont)) + 5000)
+        for n_cand in range(n_min, min(n_max, n_min + 2000) + 1):
+            _eval_n(n_cand)
+        for n_cand in range(n_lo, n_hi + 1):
+            _eval_n(n_cand)
+        for r_cand in range(1, 5001):
+            n_cand = max(n_min, int(math.ceil((sigma_mt_sq + sigma_e_sq / r_cand) / tau - 1e-12)))
+            if n_cand <= n_max:
+                _eval_n(n_cand)
+        _eval_n(n_max)
+
+    return best_pair[0], best_pair[1], best_cost
+
+
 def compute_d_study(
     vc: VarianceComponents,
     *,
@@ -1067,20 +1326,57 @@ def compute_d_study(
     current_r: float,
     thresholds: Sequence[float] = DEFAULT_RELIABILITY_THRESHOLDS,
     target_cost_ratio: float = 1.0,
+    current_g: float | None = None,
 ) -> DStudyReport:
-    """Compute D-study target/replicate budgets ``(n*, r*)`` and marginal SNR gains.
+    """Compute D-study target/replicate budgets ``(n*, r*)`` and cost-normalized marginal SNR gains.
 
     ``target_cost_ratio = c_T / c_R`` specifies the cost of authoring/maintaining a new
     target relative to running one additional seed evaluation on an existing target
-    (total cost modeled as ``c_T * n + c_R * n * r``, with ``c_R = 1``).
+    (total cost modeled as ``n * (c_T + r)``, with ``c_R = 1``).
+
+    When ``current_g`` is supplied (e.g. exact unbalanced ``G`` from ``Omega``), it is used
+    to determine ``already_met`` so unbalanced designs are never falsely marked met via
+    mean-``(n, r)`` plug-in.
     """
     if current_n <= 0.0 or current_r <= 0.0:
         raise ValueError(f"current_n and current_r must be positive, got ({current_n}, {current_r})")
     if target_cost_ratio < 0.0 or not math.isfinite(target_cost_ratio):
         raise ValueError(f"target_cost_ratio must be finite >= 0, got {target_cost_ratio}")
 
+    if not vc.identifiable or vc.sigma_m_sq is None or vc.sigma_mt_sq is None or vc.sigma_e_sq is None:
+        rows_unident = []
+        for raw_g in thresholds:
+            g_star = float(raw_g)
+            if not (0.0 < g_star < 1.0):
+                raise ValueError(f"reliability threshold must lie in (0, 1), got {g_star}")
+            rows_unident.append(
+                DStudyThreshold(
+                    target_g=g_star,
+                    target_snr=g_star / (1.0 - g_star),
+                    n_star_at_current_r=None,
+                    r_star_at_current_n=None,
+                    achievable_by_replicates_only=False,
+                    asymptotic_g_at_current_n=0.0,
+                    phi_n_star_at_current_r=None,
+                    optimal_n=None,
+                    optimal_r=None,
+                    optimal_cost=None,
+                )
+            )
+        return DStudyReport(
+            current_n=float(current_n),
+            current_r=float(current_r),
+            target_cost_ratio=float(target_cost_ratio),
+            marginal_snr_per_target=0.0,
+            marginal_snr_per_replicate=None,
+            recommendation="unidentifiable_design",
+            thresholds=tuple(rows_unident),
+        )
+
+    assert vc.sigma_t_sq is not None and vc.sigma_s_sq is not None and vc.sigma_ts_sq is not None
     cur_delta, _ = _balanced_error_variances(vc, current_n, current_r)
-    cur_g, cur_snr = _ratio_reliability(vc.sigma_m_sq, cur_delta)
+    bal_g, cur_snr = _ratio_reliability(vc.sigma_m_sq, cur_delta)
+    actual_g = float(current_g) if current_g is not None else bal_g
 
     # Marginal SNR gain of +1 target vs +1 replicate at current (n, r).
     next_t_delta, _ = _balanced_error_variances(vc, current_n + 1.0, current_r)
@@ -1147,7 +1443,6 @@ def compute_d_study(
                 achievable_r = True
 
         # 3. Targets needed for absolute dependability Phi >= g_star at current r:
-        # sigma_Delta^2(n, r) = (sigma_T^2 + sigma_MT^2 + (sigma_TS^2 + sigma_e^2)/r) / n + sigma_S^2 / r
         phi_slack = vc.sigma_m_sq / snr_star - vc.sigma_s_sq / current_r
         if phi_slack <= 0.0:
             phi_n_star: int | None = None
@@ -1155,42 +1450,15 @@ def compute_d_study(
             phi_num = vc.sigma_t_sq + vc.sigma_mt_sq + (vc.sigma_ts_sq + vc.sigma_e_sq) / current_r
             phi_n_star = max(1, int(math.ceil((phi_num / phi_slack) - 1e-12))) if phi_num > 0.0 else 1
 
-        # 4. Cost-aware optimal (n*, r*) minimizing cost(n, r) = n * (target_cost_ratio + r):
-        if vc.residual_confounded:
-            opt_n: int | None = n_star
-            opt_r: int | None = 1
-            opt_cost: float | None = float(n_star * (target_cost_ratio + 1.0))
-        elif vc.sigma_e_sq <= 0.0:
-            opt_n = max(1, int(math.ceil((snr_star * vc.sigma_mt_sq / vc.sigma_m_sq) - 1e-12)))
-            opt_r = 1
-            opt_cost = float(opt_n * (target_cost_ratio + 1.0))
-        elif vc.sigma_mt_sq <= 0.0:
-            # Pure residual error: n * r >= snr_star * sigma_e_sq / sigma_m_sq.
-            # Cost = n * target_cost_ratio + n * r is minimized at n = 1!
-            opt_n = 1
-            opt_r = max(1, int(math.ceil((snr_star * vc.sigma_e_sq / vc.sigma_m_sq) - 1e-12)))
-            opt_cost = float(opt_n * (target_cost_ratio + opt_r))
-        else:
-            # Continuous optimum of f(r) = (target_cost_ratio + r) * (sigma_mt_sq + sigma_e_sq / r)
-            # is r_cont = sqrt(target_cost_ratio * sigma_e_sq / sigma_mt_sq).
-            r_cont = math.sqrt(max(0.0, target_cost_ratio * vc.sigma_e_sq / vc.sigma_mt_sq))
-            candidates_r = {1, max(1, int(math.floor(r_cont))), max(1, int(math.ceil(r_cont)))}
-            # Also check neighbors around r_cont for integer ceiling effects.
-            for delta_r in (-2, -1, 1, 2):
-                cand = int(round(r_cont)) + delta_r
-                if cand >= 1:
-                    candidates_r.add(cand)
-            best_cost = math.inf
-            best_pair = (n_star, max(1, int(round(current_r))))
-            for r_cand in sorted(candidates_r):
-                req_nc = snr_star * (vc.sigma_mt_sq + vc.sigma_e_sq / r_cand) / vc.sigma_m_sq
-                n_cand = max(1, int(math.ceil(req_nc - 1e-12)))
-                c_val = float(n_cand * (target_cost_ratio + r_cand))
-                if c_val < best_cost - 1e-12:
-                    best_cost = c_val
-                    best_pair = (n_cand, r_cand)
-            opt_n, opt_r = best_pair
-            opt_cost = best_cost
+        # 4. Exact cost-aware optimal (n*, r*) minimizing cost(n, r) = n * (target_cost_ratio + r):
+        opt_n, opt_r, opt_cost = _exact_optimal_nr(
+            vc.sigma_m_sq,
+            vc.sigma_mt_sq,
+            vc.sigma_e_sq,
+            snr_star,
+            target_cost_ratio,
+            residual_confounded=vc.residual_confounded,
+        )
 
         rows.append(
             DStudyThreshold(
@@ -1208,14 +1476,23 @@ def compute_d_study(
         )
 
     # Actionable recommendation based on primary threshold (0.90 if present, else max threshold).
-    primary_g = 0.90 if 0.90 in thresholds else max(thresholds) if thresholds else 0.90
+    primary_row = next((t for t in rows if abs(t.target_g - 0.90) < 1e-6), None)
+    if primary_row is None and rows:
+        primary_row = rows[-1]
+    primary_g = primary_row.target_g if primary_row is not None else 0.90
+
     if vc.sigma_m_sq <= 0.0:
         rec: DStudyRecommendation = "zero_method_variance"
-    elif cur_g >= primary_g:
+    elif actual_g >= primary_g:
         rec = "already_met"
     elif vc.residual_confounded:
         rec = "unidentifiable_residual"
-    elif marg_r is not None and marg_r > marg_t:
+    elif (
+        primary_row is not None
+        and primary_row.achievable_by_replicates_only
+        and marg_r is not None
+        and (marg_r / current_n) > (marg_t / max(target_cost_ratio + current_r, 1e-12))
+    ):
         rec = "add_replicates"
     else:
         rec = "add_targets"
@@ -1236,72 +1513,135 @@ def compute_d_study(
 # ---------------------------------------------------------------------------
 
 
-def _is_failed_observation(obs: GTheoryObservation, metric: MetricKind) -> bool:
+def _is_failed_contender(obs: GTheoryObservation, metric: MetricKind) -> bool:
     if obs.status != "ok" or obs.value is None or not math.isfinite(obs.value):
         return True
-    if metric in ("log10_ess_per_s", "log10_speedup"):
-        if obs.value <= 0.0:
-            return True
-    if metric == "log10_speedup":
-        if obs.baseline_status != "ok" or obs.baseline_value is None or not math.isfinite(obs.baseline_value):
-            return True
-        if obs.baseline_value <= 0.0:
-            return True
+    if metric in ("log10_ess_per_s", "log10_speedup") and obs.value <= 0.0:
+        return True
     return False
+
+
+def _is_failed_baseline(obs: GTheoryObservation) -> bool:
+    return (
+        obs.baseline_status != "ok"
+        or obs.baseline_value is None
+        or not math.isfinite(obs.baseline_value)
+        or obs.baseline_value <= 0.0
+    )
 
 
 def _encode_values_with_failures(
     observations: Sequence[GTheoryObservation],
     *,
     metric: MetricKind,
-    failure_score: float = DEFAULT_OPEN_ENDED_CONFIG.failure_score,
+    higher_is_better: bool = True,
+    failure_score: float | None = None,
     log_failure_penalty: float = 1.0,
-) -> tuple[list[float], FailureSummary]:
-    """Transform observations onto the target analysis scale while retaining every failure.
+    baseline_failure_policy: BaselineFailurePolicy = "censor",
+    baseline_censor_value: float | None = None,
+) -> tuple[list[GTheoryObservation], list[float], FailureSummary]:
+    """Transform observations onto the target analysis scale while retaining every contender failure.
 
-    - ``open_score`` / ``raw``: keeps existing scale; failures map to ``failure_score``.
-    - ``log10_ess_per_s``: positive ok values map to ``log10(value)``; failures/timeouts/zero-ESS
-      map to ``min_observed_log10 - log_failure_penalty`` (or ``-log_failure_penalty`` if no ok runs).
-    - ``log10_speedup``: positive ok pairs map to ``log10(value / baseline_value)``; failures
-      map to ``min_observed_log10 - log_failure_penalty``.
+    - ``open_score``: keeps existing scale; failures map to ``failure_score`` (default ``-8.0``).
+    - ``raw``: keeps existing scale; when ``higher_is_better=False`` (e.g. wall seconds),
+      failures map to ``failure_score`` if supplied else ``max(ok_vals) * 2.0`` (worse = higher).
+      When ``higher_is_better=True``, failures map to ``failure_score`` if supplied else ``-8.0``.
+    - ``log10_ess_per_s``: positive ok values map to ``log10(value)``; contender failures/timeouts/
+      zero-ESS map to ``min_observed_log10 - log_failure_penalty``.
+    - ``log10_speedup``: positive ok pairs map to ``log10(value / baseline_value)``. When a
+      contender succeeds while the baseline fails, ``baseline_failure_policy`` controls handling:
+        - ``"censor"`` (default): censor the failed baseline explicitly at ``baseline_censor_value``
+          or ``min_ok_baseline / 10**log_failure_penalty`` so succeeding contenders are NOT falsely
+          marked as failures.
+        - ``"exclude"``: exclude cells where the baseline failed (counted in ``n_baseline_excluded``).
+        - ``"error"``: raise ``ValueError`` refusing invalid baseline cells.
     """
     if log_failure_penalty <= 0.0 or not math.isfinite(log_failure_penalty):
         raise ValueError(f"log_failure_penalty must be positive finite, got {log_failure_penalty}")
+    if baseline_failure_policy not in ("censor", "exclude", "error"):
+        raise ValueError(f"invalid baseline_failure_policy: {baseline_failure_policy!r}")
+    if baseline_censor_value is not None and (baseline_censor_value <= 0.0 or not math.isfinite(baseline_censor_value)):
+        raise ValueError(f"baseline_censor_value must be positive finite, got {baseline_censor_value}")
 
+    # For log10_speedup, compute baseline censor floor from positive ok baseline values if needed.
+    base_floor: float | None = None
+    if metric == "log10_speedup":
+        if baseline_censor_value is not None:
+            base_floor = float(baseline_censor_value)
+        else:
+            ok_bases = [
+                float(o.baseline_value)
+                for o in observations
+                if not _is_failed_baseline(o) and o.baseline_value is not None
+            ]
+            if ok_bases:
+                base_floor = min(ok_bases) / (10.0**log_failure_penalty)
+            else:
+                base_floor = 10.0 ** (-log_failure_penalty)
+
+    retained_obs: list[GTheoryObservation] = []
     raw_ok_transformed: list[float | None] = []
     ok_vals: list[float] = []
     method_tot: dict[str, int] = {}
     method_fail: dict[str, int] = {}
+    n_base_censored = 0
+    n_base_excluded = 0
 
     for obs in observations:
+        if metric == "log10_speedup" and _is_failed_baseline(obs):
+            if baseline_failure_policy == "error":
+                raise ValueError(
+                    f"baseline failed on ({obs.target_id!r}, seed={obs.seed_id!r}) with status={obs.baseline_status!r}"
+                )
+            if baseline_failure_policy == "exclude":
+                n_base_excluded += 1
+                continue
+
+        retained_obs.append(obs)
         method_tot[obs.method_id] = method_tot.get(obs.method_id, 0) + 1
-        if _is_failed_observation(obs, metric):
+        if _is_failed_contender(obs, metric):
             raw_ok_transformed.append(None)
             method_fail[obs.method_id] = method_fail.get(obs.method_id, 0) + 1
             continue
+
         assert obs.value is not None
         if metric in ("open_score", "raw"):
             t_val = float(obs.value)
         elif metric == "log10_ess_per_s":
             t_val = math.log10(float(obs.value))
         elif metric == "log10_speedup":
-            assert obs.baseline_value is not None
-            t_val = math.log10(float(obs.value) / float(obs.baseline_value))
+            if _is_failed_baseline(obs):
+                assert base_floor is not None
+                n_base_censored += 1
+                t_val = math.log10(float(obs.value) / base_floor)
+            else:
+                assert obs.baseline_value is not None
+                t_val = math.log10(float(obs.value) / float(obs.baseline_value))
         else:
             raise ValueError(f"unknown metric: {metric!r}")
         raw_ok_transformed.append(t_val)
         ok_vals.append(t_val)
 
-    if metric in ("open_score", "raw"):
-        fail_fill = float(failure_score)
-        encoding_desc = f"{metric}_failure_score={fail_fill:.4g}"
+    if metric == "open_score":
+        fail_fill = float(DEFAULT_OPEN_ENDED_CONFIG.failure_score if failure_score is None else failure_score)
+        encoding_desc = f"open_score_failure_score={fail_fill:.4g}"
+    elif metric == "raw":
+        if failure_score is not None:
+            fail_fill = float(failure_score)
+        elif not higher_is_better:
+            fail_fill = float(max(ok_vals) * 2.0) if ok_vals else 1.0
+        else:
+            fail_fill = float(DEFAULT_OPEN_ENDED_CONFIG.failure_score)
+        orient = "lower_is_better" if not higher_is_better else "higher_is_better"
+        encoding_desc = f"raw_{orient}_failure_value={fail_fill:.4g}"
     else:
         floor_base = min(ok_vals) if ok_vals else 0.0
         fail_fill = float(floor_base - log_failure_penalty)
-        encoding_desc = f"{metric}_failure_floor={fail_fill:.4g}"
+        extra = f", baseline_censored={n_base_censored}" if n_base_censored else ""
+        encoding_desc = f"{metric}_failure_floor={fail_fill:.4g}{extra}"
 
     encoded = [fail_fill if v is None else v for v in raw_ok_transformed]
-    n_total = len(observations)
+    n_total = len(retained_obs)
     n_ok = len(ok_vals)
     n_failed = n_total - n_ok
     per_method_rate = {
@@ -1314,8 +1654,10 @@ def _encode_values_with_failures(
         failure_rate=(float(n_failed / n_total) if n_total > 0 else 0.0),
         failure_encoding=encoding_desc,
         per_method_failure_rate=per_method_rate,
+        n_baseline_censored=n_base_censored,
+        n_baseline_excluded=n_base_excluded,
     )
-    return encoded, summary
+    return retained_obs, encoded, summary
 
 
 # ---------------------------------------------------------------------------
@@ -1361,18 +1703,22 @@ def compute_top_k_diagnostic(
     k: int,
     seed_structure: SeedStructure = "none",
     cohort_methods: Sequence[str] | None = None,
+    higher_is_better: bool = True,
     n_bootstrap: int = 100,
     bootstrap_seed: int = 0,
     target_weights: Mapping[str, float] | None = None,
 ) -> TopKDiagnostic | None:
-    """Compute top-k variance-collapse diagnostic avoiding post-selection bias.
+    """Compute top-k variance-collapse diagnostic with approximate target-cluster bootstrap CIs.
 
     Selection strategy:
-      - If ``cohort_methods`` is explicitly supplied (e.g. selected on an independent
-        split), evaluates those methods on all provided targets.
-      - Otherwise, splits targets into a selection half and a disjoint evaluation half
-        (or splits seeds when ``n_targets < 4`` and ``n_seeds >= 2``) so top-k selection
-        never uses the same noisy scores used to estimate ``sigma_M^2``, ``G``, and ``SNR``.
+      - ``external_cohort``: evaluates an independently selected cohort on all targets
+        (eliminates post-selection bias).
+      - ``split_targets`` (when ``n_targets >= 4``): splits targets into disjoint selection
+        and evaluation halves (eliminates both target-by-method ``MT`` and seed-level
+        post-selection bias).
+      - ``split_seeds`` (fallback when ``n_targets < 4`` and ``n_seeds >= 2``): splits seeds
+        into disjoint halves while sharing targets; guards against seed-level residual noise
+        but does NOT eliminate target-by-method ``MT`` selection bias.
     """
     if k < 2:
         raise ValueError(f"k must be >= 2, got {k}")
@@ -1386,6 +1732,9 @@ def compute_top_k_diagnostic(
     eval_seeds: set[str] | None = None
     n_sel_units = 0
 
+    def _rank_key(kv: tuple[str, float]) -> tuple[float, str]:
+        return (-kv[1], kv[0]) if higher_is_better else (kv[1], kv[0])
+
     if cohort_methods is not None:
         cohort = tuple(m for m in cohort_methods if m in set(enc.methods))
         if len(cohort) < 2:
@@ -1393,7 +1742,6 @@ def compute_top_k_diagnostic(
         selection_mode = "external_cohort"
         n_eval_units = len(enc.targets)
     elif len(enc.targets) >= 4:
-        # Split targets into disjoint selection and evaluation halves.
         perm_t = list(enc.targets)
         rng.shuffle(perm_t)
         n_sel = len(perm_t) // 2
@@ -1403,16 +1751,14 @@ def compute_top_k_diagnostic(
         n_eval_units = len(eval_targets)
         selection_mode = "split_targets"
 
-        # Rank methods on selection targets only.
         sel_m, sel_t_list, sel_s, sel_v = _subset_observations(
             method_ids, target_ids, seed_ids, values, keep_methods=set(enc.methods), keep_targets=sel_t
         )
         sel_enc = _encode_design(sel_m, sel_t_list, sel_s, sel_v)
         _, sel_means, _, _ = _method_weight_matrix(sel_enc, target_weights=target_weights)
-        ranked = sorted(sel_means.items(), key=lambda kv: (-kv[1], kv[0]))
+        ranked = sorted(sel_means.items(), key=_rank_key)
         cohort = tuple(m for m, _ in ranked[:k])
     elif len(enc.seeds) >= 2:
-        # Fallback when target count is small (<4): split seeds into selection/eval halves.
         perm_s = list(enc.seeds)
         rng.shuffle(perm_s)
         n_sel = len(perm_s) // 2
@@ -1427,7 +1773,7 @@ def compute_top_k_diagnostic(
         )
         sel_enc = _encode_design(sel_m, sel_t_list, sel_s, sel_v)
         _, sel_means, _, _ = _method_weight_matrix(sel_enc, target_weights=target_weights)
-        ranked = sorted(sel_means.items(), key=lambda kv: (-kv[1], kv[0]))
+        ranked = sorted(sel_means.items(), key=_rank_key)
         cohort = tuple(m for m, _ in ranked[:k])
     else:
         return None
@@ -1450,12 +1796,12 @@ def compute_top_k_diagnostic(
         eval_enc, vc, target_weights=target_weights
     )
 
-    # Target-cluster bootstrap for uncertainty on (G, SNR, sigma_M^2).
+    # Approximate target-cluster bootstrap for uncertainty on (G, SNR, sigma_M^2).
     boot_g_ci: tuple[float, float] | None = None
     boot_snr_ci: tuple[float, float] | None = None
     boot_sm_ci: tuple[float, float] | None = None
 
-    if n_bootstrap >= 10 and len(eval_enc.targets) >= 2:
+    if vc.identifiable and n_bootstrap >= 10 and len(eval_enc.targets) >= 2:
         by_target: dict[str, list[tuple[str, str, float]]] = {}
         for m_v, t_v, s_v, y_v in zip(em, et, es, ev):
             by_target.setdefault(t_v, []).append((m_v, s_v, y_v))
@@ -1465,16 +1811,18 @@ def compute_top_k_diagnostic(
         bg_vals: list[float] = []
         bsnr_vals: list[float] = []
         bsm_vals: list[float] = []
-        for b_idx in range(n_bootstrap):
+        for _ in range(n_bootstrap):
             sampled_idx = rng.integers(0, n_t_eval, size=n_t_eval)
             bm: list[str] = []
             bt: list[str] = []
             bs: list[str] = []
             by: list[float] = []
+            boot_weights: dict[str, float] | None = {} if target_weights is not None else None
             for draw_pos, t_i in enumerate(sampled_idx):
                 t_name = target_list[int(t_i)]
-                # Give each resampled target cluster a distinct synthetic ID so targets stay distinct.
                 synth_t = f"{t_name}__b{draw_pos}"
+                if boot_weights is not None and target_weights is not None and t_name in target_weights:
+                    boot_weights[synth_t] = float(target_weights[t_name])
                 for m_v, s_v, y_v in by_target[t_name]:
                     bm.append(m_v)
                     bt.append(synth_t)
@@ -1482,25 +1830,32 @@ def compute_top_k_diagnostic(
                     by.append(y_v)
             b_enc = _encode_design(bm, bt, bs, by)
             b_vc = fit_crossed_reml(bm, bt, bs, by, seed_structure=seed_structure, _n_starts=1)
-            _, _, bg, _, bsnr, _, _, _, _, _ = compute_unbalanced_reliability(b_enc, b_vc)
-            bg_vals.append(bg)
-            bsnr_vals.append(bsnr)
-            bsm_vals.append(b_vc.sigma_m_sq)
+            if not b_vc.identifiable or b_vc.sigma_m_sq is None:
+                continue
+            _, _, bg, _, bsnr, _, _, _, _, _ = compute_unbalanced_reliability(
+                b_enc, b_vc, target_weights=boot_weights
+            )
+            if bg is not None and bsnr is not None:
+                bg_vals.append(bg)
+                bsnr_vals.append(bsnr)
+                bsm_vals.append(b_vc.sigma_m_sq)
 
-        boot_g_ci = (float(np.quantile(bg_vals, 0.025)), float(np.quantile(bg_vals, 0.975)))
-        boot_sm_ci = (float(np.quantile(bsm_vals, 0.025)), float(np.quantile(bsm_vals, 0.975)))
-        finite_snr = [x for x in bsnr_vals if math.isfinite(x)]
-        if len(finite_snr) == len(bsnr_vals):
-            boot_snr_ci = (float(np.quantile(bsnr_vals, 0.025)), float(np.quantile(bsnr_vals, 0.975)))
-        else:
-            sorted_snr = sorted(bsnr_vals)
-            lo_idx = max(0, int(math.floor(0.025 * (len(sorted_snr) - 1))))
-            hi_idx = min(len(sorted_snr) - 1, int(math.ceil(0.975 * (len(sorted_snr) - 1))))
-            boot_snr_ci = (float(sorted_snr[lo_idx]), float(sorted_snr[hi_idx]))
+        if len(bg_vals) >= 10:
+            boot_g_ci = (float(np.quantile(bg_vals, 0.025)), float(np.quantile(bg_vals, 0.975)))
+            boot_sm_ci = (float(np.quantile(bsm_vals, 0.025)), float(np.quantile(bsm_vals, 0.975)))
+            if all(math.isfinite(x) for x in bsnr_vals):
+                boot_snr_ci = (float(np.quantile(bsnr_vals, 0.025)), float(np.quantile(bsnr_vals, 0.975)))
+            else:
+                sorted_snr = sorted(bsnr_vals)
+                lo_idx = max(0, int(math.floor(0.025 * (len(sorted_snr) - 1))))
+                hi_idx = min(len(sorted_snr) - 1, int(math.ceil(0.975 * (len(sorted_snr) - 1))))
+                boot_snr_ci = (float(sorted_snr[lo_idx]), float(sorted_snr[hi_idx]))
 
     low_power_note: str | None = None
-    if vc.boundary_sigma_m_zero:
-        upper_sm = f" (bootstrap 97.5% upper bound sigma_M^2 <= {boot_sm_ci[1]:.4g})" if boot_sm_ci else ""
+    if not vc.identifiable:
+        low_power_note = vc.unidentifiable_reason
+    elif vc.boundary_sigma_m_zero:
+        upper_sm = f" (approx bootstrap 97.5% upper bound sigma_M^2 <= {boot_sm_ci[1]:.4g})" if boot_sm_ci else ""
         low_power_note = (
             "Boundary REML estimate sigma_M^2 = 0 indicates low discriminative power among "
             f"top-{len(cohort)} contenders{upper_sm}, not proof of equality."
@@ -1522,6 +1877,7 @@ def compute_top_k_diagnostic(
         boundary_sigma_m_zero=vc.boundary_sigma_m_zero,
         low_power_note=low_power_note,
         paired_contrasts=contrasts,
+        bootstrap_is_approximate=True,
     )
 
 
@@ -1535,8 +1891,11 @@ def analyze_g_theory(
     *,
     metric: MetricKind = "open_score",
     seed_structure: SeedStructure = "none",
-    failure_score: float = DEFAULT_OPEN_ENDED_CONFIG.failure_score,
+    higher_is_better: bool | None = None,
+    failure_score: float | None = None,
     log_failure_penalty: float = 1.0,
+    baseline_failure_policy: BaselineFailurePolicy = "censor",
+    baseline_censor_value: float | None = None,
     thresholds: Sequence[float] = DEFAULT_RELIABILITY_THRESHOLDS,
     target_cost_ratio: float = 1.0,
     target_weights: Mapping[str, float] | None = None,
@@ -1544,6 +1903,7 @@ def analyze_g_theory(
     top_k_cohorts: Mapping[int, Sequence[str]] | None = None,
     n_bootstrap: int = 100,
     bootstrap_seed: int = 0,
+    notes: Sequence[str] = (),
 ) -> GTheoryReport:
     """Run full G-theory reliability, unbalanced contrast, D-study, and top-k analysis."""
     if not observations:
@@ -1558,15 +1918,22 @@ def analyze_g_theory(
         )
     profile = next(iter(profiles))
 
-    encoded_vals, fail_summary = _encode_values_with_failures(
+    hib = True if higher_is_better is None else bool(higher_is_better)
+    retained_obs, encoded_vals, fail_summary = _encode_values_with_failures(
         observations,
         metric=metric,
+        higher_is_better=hib,
         failure_score=failure_score,
         log_failure_penalty=log_failure_penalty,
+        baseline_failure_policy=baseline_failure_policy,
+        baseline_censor_value=baseline_censor_value,
     )
-    m_ids = [obs.method_id for obs in observations]
-    t_ids = [obs.target_id for obs in observations]
-    s_ids = [obs.seed_id for obs in observations]
+    if not retained_obs:
+        raise ValueError("no observations remain after applying baseline_failure_policy")
+
+    m_ids = [obs.method_id for obs in retained_obs]
+    t_ids = [obs.target_id for obs in retained_obs]
+    s_ids = [obs.seed_id for obs in retained_obs]
 
     enc = _encode_design(m_ids, t_ids, s_ids, encoded_vals)
     vc = fit_crossed_reml(m_ids, t_ids, s_ids, encoded_vals, seed_structure=seed_structure)
@@ -1583,40 +1950,49 @@ def analyze_g_theory(
         contrasts,
     ) = compute_unbalanced_reliability(enc, vc, target_weights=target_weights)
 
-    bal_delta, bal_delta_abs = _balanced_error_variances(vc, max(eff_n, 1e-12), max(eff_r, 1e-12))
-    bal_g, _ = _ratio_reliability(vc.sigma_m_sq, bal_delta)
-    bal_phi, _ = _ratio_reliability(vc.sigma_m_sq, bal_delta_abs)
-
-    d_study = compute_d_study(
-        vc,
-        current_n=max(eff_n, 1.0),
-        current_r=max(eff_r, 1.0),
-        thresholds=thresholds,
-        target_cost_ratio=target_cost_ratio,
-    )
+    if vc.identifiable and vc.sigma_m_sq is not None:
+        bal_delta, bal_delta_abs = _balanced_error_variances(vc, max(eff_n, 1e-12), max(eff_r, 1e-12))
+        bal_g: float | None
+        bal_phi: float | None
+        bal_g, _ = _ratio_reliability(vc.sigma_m_sq, bal_delta)
+        bal_phi, _ = _ratio_reliability(vc.sigma_m_sq, bal_delta_abs)
+        d_study: DStudyReport | None = compute_d_study(
+            vc,
+            current_n=max(eff_n, 1.0),
+            current_r=max(eff_r, 1.0),
+            thresholds=thresholds,
+            target_cost_ratio=target_cost_ratio,
+            current_g=g_coeff,
+        )
+    else:
+        bal_g = None
+        bal_phi = None
+        d_study = None
 
     top_k_reports: list[TopKDiagnostic] = []
-    for k_val in top_k_values:
-        ext_cohort = top_k_cohorts.get(k_val) if top_k_cohorts else None
-        tk = compute_top_k_diagnostic(
-            m_ids,
-            t_ids,
-            s_ids,
-            encoded_vals,
-            k=int(k_val),
-            seed_structure=seed_structure,
-            cohort_methods=ext_cohort,
-            n_bootstrap=n_bootstrap,
-            bootstrap_seed=bootstrap_seed + int(k_val),
-            target_weights=target_weights,
-        )
-        if tk is not None:
-            top_k_reports.append(tk)
+    if vc.identifiable:
+        for k_val in top_k_values:
+            ext_cohort = top_k_cohorts.get(k_val) if top_k_cohorts else None
+            tk = compute_top_k_diagnostic(
+                m_ids,
+                t_ids,
+                s_ids,
+                encoded_vals,
+                k=int(k_val),
+                seed_structure=seed_structure,
+                cohort_methods=ext_cohort,
+                higher_is_better=hib,
+                n_bootstrap=n_bootstrap,
+                bootstrap_seed=bootstrap_seed + int(k_val),
+                target_weights=target_weights,
+            )
+            if tk is not None:
+                top_k_reports.append(tk)
 
     return GTheoryReport(
         profile=profile,
         metric=metric,
-        n_observations=len(observations),
+        n_observations=len(retained_obs),
         n_methods=len(enc.methods),
         n_targets=len(enc.targets),
         n_seeds_max=enc.max_reps,
@@ -1637,6 +2013,8 @@ def analyze_g_theory(
         failures=fail_summary,
         d_study=d_study,
         top_k=tuple(top_k_reports),
+        unidentifiable_reason=vc.unidentifiable_reason,
+        notes=tuple(notes),
     )
 
 
@@ -1645,13 +2023,17 @@ def analyze_by_profile(
     *,
     metric: MetricKind = "open_score",
     seed_structure: SeedStructure = "none",
-    failure_score: float = DEFAULT_OPEN_ENDED_CONFIG.failure_score,
+    higher_is_better: bool | None = None,
+    failure_score: float | None = None,
     log_failure_penalty: float = 1.0,
+    baseline_failure_policy: BaselineFailurePolicy = "censor",
+    baseline_censor_value: float | None = None,
     thresholds: Sequence[float] = DEFAULT_RELIABILITY_THRESHOLDS,
     target_cost_ratio: float = 1.0,
     top_k_values: Sequence[int] = (),
     n_bootstrap: int = 100,
     bootstrap_seed: int = 0,
+    notes: Sequence[str] = (),
 ) -> dict[ProfileKey, GTheoryReport]:
     """Stratify observations by ``(arena, hardware_profile, split)`` and fit each profile."""
     grouped: dict[ProfileKey, list[GTheoryObservation]] = {}
@@ -1664,13 +2046,17 @@ def analyze_by_profile(
             grouped[key],
             metric=metric,
             seed_structure=seed_structure,
+            higher_is_better=higher_is_better,
             failure_score=failure_score,
             log_failure_penalty=log_failure_penalty,
+            baseline_failure_policy=baseline_failure_policy,
+            baseline_censor_value=baseline_censor_value,
             thresholds=thresholds,
             target_cost_ratio=target_cost_ratio,
             top_k_values=top_k_values,
             n_bootstrap=n_bootstrap,
             bootstrap_seed=bootstrap_seed,
+            notes=notes,
         )
     return reports
 
@@ -1727,7 +2113,11 @@ def observations_from_apin_run_v1(
 ) -> list[GTheoryObservation]:
     """Extract run-level observations from a v0.8.0+ ``apin.run.v1`` JSON document.
 
-    Retains every scheduled cell including crashes, timeouts, and zero-ESS runs.
+    Respects ``quarantine_policy`` (``"included"`` vs ``"excluded"``), excludes
+    structurally non-applicable statuses (``"unavailable"``, ``"unsupported"``),
+    aligns ``seed_bias_ess`` / ``seed_ess_bulk_per_s`` by sorted applicable-seed
+    position (matching ``eval_orchestrator.py``), and raises a clear ``ValueError``
+    when requested per-seed telemetry is absent from all ``ok`` cells.
     """
     schema = doc.get("schema")
     if schema != "apin.run.v1":
@@ -1741,6 +2131,7 @@ def observations_from_apin_run_v1(
     hw = str(doc.get("hardware_profile") or "unknown")
     split = str(doc.get("split") or "unknown")
     arena_name = str(arena or doc.get("arena") or "posterior")
+    include_quarantined = doc.get("quarantine_policy") == "included"
     per_case = doc.get("per_case") or {}
     cols = list(doc.get("cells_columns") or ())
     rows = list(doc.get("cells") or ())
@@ -1751,12 +2142,14 @@ def observations_from_apin_run_v1(
     n_cases = len(case_ids)
     n_methods = len(raw_methods)
 
-    # Decode cells into (case_id, raw_method, seed) -> cell dict.
+    # Decode retained cells respecting quarantine_policy, grouped by (case_id, raw_method).
     decoded: dict[tuple[str, str, int], dict[str, Any]] = {}
+    avail_seeds_by_cm: dict[tuple[str, str], list[int]] = {}
     for row in rows:
         if len(row) != len(cols):
             continue
-        if "quarantined" in col_idx and row[col_idx["quarantined"]]:
+        is_q = bool(row[col_idx["quarantined"]]) if "quarantined" in col_idx else False
+        if is_q and not include_quarantined:
             continue
         cid_str = str(row[col_idx["cell_id"]])
         match = _CELL_ID_RE.fullmatch(cid_str)
@@ -1767,12 +2160,49 @@ def observations_from_apin_run_v1(
         ci = block % n_cases
         if ci >= n_cases or mi >= n_methods:
             raise ValueError(f"cell_id {cid_str!r} outside plan bounds")
-        decoded[(case_ids[ci], raw_methods[mi], seed)] = {
-            "status": str(row[col_idx["status"]]),
+        status = str(row[col_idx["status"]])
+        if status in _NON_APPLICABLE_STATUSES:
+            continue
+        key = (case_ids[ci], raw_methods[mi], seed)
+        if key in decoded:
+            raise ValueError(f"duplicate cell {cid_str!r} in apin.run.v1 document")
+        decoded[key] = {
+            "status": status,
             "wall_s": row[col_idx["wall_s"]],
             "n_rel": row[col_idx["n_rel"]],
             "evals": row[col_idx["evals"]],
         }
+        avail_seeds_by_cm.setdefault((case_ids[ci], raw_methods[mi]), []).append(seed)
+
+    # Map each (case_id, raw_method, seed) -> positional index in sorted applicable seeds
+    # (exact match to eval_orchestrator.py's avail_sorted indexing).
+    seed_pos: dict[tuple[str, str, int], int] = {}
+    for (case_id, raw_m), s_list in avail_seeds_by_cm.items():
+        for pos, s_val in enumerate(sorted(s_list)):
+            seed_pos[(case_id, raw_m, s_val)] = pos
+
+    # Validate that requested per-seed telemetry exists when ok cells are present.
+    ok_keys = [k for k, v in decoded.items() if v["status"] == "ok"]
+    if ok_keys and metric in ("log10_ess_per_s", "log10_speedup"):
+        has_any_ess = any(
+            isinstance(((per_case.get(c) or {}).get(m) or {}).get("seed_ess_bulk_per_s"), list)
+            for c, m, _ in ok_keys
+        )
+        if not has_any_ess:
+            raise ValueError(
+                f"document ({hw}/{split}) lacks per-seed 'seed_ess_bulk_per_s' telemetry "
+                f"required for metric={metric!r}"
+            )
+    if ok_keys and metric == "open_score":
+        has_any_bess = any(
+            isinstance(((per_case.get(c) or {}).get(m) or {}).get("seed_bias_ess"), list)
+            for c, m, _ in ok_keys
+        )
+        if not has_any_bess:
+            raise ValueError(
+                f"document ({hw}/{split}) lacks per-seed 'seed_bias_ess' telemetry "
+                f"required for metric='open_score'"
+            )
 
     # Resolve baseline method for log10_speedup.
     resolved_names = [_canonical_method_name(m) if canonicalize_methods else m for m in raw_methods]
@@ -1791,11 +2221,12 @@ def observations_from_apin_run_v1(
         cell = decoded[(case_id, raw_m, seed)]
         status = cell["status"]
         agg = (per_case.get(case_id) or {}).get(raw_m) or {}
+        pos = seed_pos[(case_id, raw_m, seed)]
         if metric == "open_score":
             seed_bess_list = agg.get("seed_bias_ess")
             seed_bess = (
-                seed_bess_list[seed]
-                if isinstance(seed_bess_list, list) and seed < len(seed_bess_list)
+                seed_bess_list[pos]
+                if isinstance(seed_bess_list, list) and pos < len(seed_bess_list)
                 else None
             )
             if status != "ok" or seed_bess is None:
@@ -1812,14 +2243,14 @@ def observations_from_apin_run_v1(
         if metric in ("log10_ess_per_s", "log10_speedup"):
             seed_ess_list = agg.get("seed_ess_bulk_per_s")
             val = (
-                seed_ess_list[seed]
-                if isinstance(seed_ess_list, list) and seed < len(seed_ess_list)
+                seed_ess_list[pos]
+                if isinstance(seed_ess_list, list) and pos < len(seed_ess_list)
                 else None
             )
             if status != "ok" or val is None or not math.isfinite(float(val)) or float(val) <= 0.0:
                 return None, status
             return float(val), "ok"
-        # raw: default to per-seed wall_s
+        # raw: per-seed wall_s (lower is better).
         wall_s = cell["wall_s"]
         if status != "ok" or wall_s is None or not math.isfinite(float(wall_s)):
             return None, status
@@ -1861,7 +2292,11 @@ def load_apin_run_v1_files(
     baseline_method: str | None = None,
     canonicalize_methods: bool = True,
 ) -> list[GTheoryObservation]:
-    """Load one or more ``apin.run.v1`` JSON files (or directories of them)."""
+    """Load one or more ``apin.run.v1`` JSON files (or directories of them).
+
+    Raises ``ValueError`` if duplicate ``(profile, method, target, seed)`` keys appear
+    across files rather than silently pooling distinct versions or snapshots.
+    """
     resolved_files: list[Path] = []
     for p in paths:
         if p.is_dir():
@@ -1872,19 +2307,29 @@ def load_apin_run_v1_files(
             raise FileNotFoundError(f"path not found: {p}")
 
     out: list[GTheoryObservation] = []
+    seen_sources: dict[tuple[ProfileKey, str, str, str], Path] = {}
     for fp in resolved_files:
         doc = json.loads(fp.read_text(encoding="utf-8"))
         if not isinstance(doc, dict) or doc.get("schema") != "apin.run.v1":
             continue
-        out.extend(
-            observations_from_apin_run_v1(
-                doc,
-                metric=metric,
-                arena=arena,
-                baseline_method=baseline_method,
-                canonicalize_methods=canonicalize_methods,
-            )
+        file_obs = observations_from_apin_run_v1(
+            doc,
+            metric=metric,
+            arena=arena,
+            baseline_method=baseline_method,
+            canonicalize_methods=canonicalize_methods,
         )
+        for obs in file_obs:
+            k = (obs.profile, obs.method_id, obs.target_id, str(obs.seed_id))
+            prev = seen_sources.get(k)
+            if prev is not None:
+                raise ValueError(
+                    f"duplicate observation key ({obs.profile.label}, {obs.method_id}, "
+                    f"{obs.target_id}, seed={obs.seed_id}) found in both {prev.name} and {fp.name}; "
+                    "pass distinct release/split files rather than pooling duplicates"
+                )
+            seen_sources[k] = fp
+        out.extend(file_obs)
     return out
 
 
@@ -1898,36 +2343,67 @@ def format_g_theory_report(reports: Sequence[GTheoryReport]) -> str:
     lines: list[str] = []
     for rep in reports:
         vc = rep.variance_components
-        snr_s = "inf" if math.isinf(rep.snr) else f"{rep.snr:.2f}"
-        t90 = next((t for t in rep.d_study.thresholds if abs(t.target_g - 0.90) < 1e-6), None)
-        if t90 is None and rep.d_study.thresholds:
-            t90 = rep.d_study.thresholds[-1]
-        n90_s = str(t90.n_star_at_current_r) if (t90 and t90.n_star_at_current_r is not None) else "n/a"
-        r90_s = str(t90.r_star_at_current_n) if (t90 and t90.r_star_at_current_n is not None) else "unachievable"
+        flags: list[str] = []
+        if not vc.identifiable:
+            flags.append("UNIDENTIFIABLE")
+        elif not vc.converged:
+            flags.append("BOUND_HIT" if vc.bound_hit else "NOT_CONVERGED")
+        flag_s = f" [{' '.join(flags)}]" if flags else ""
+
         lines.append(
-            f"[{rep.profile.label}] metric={rep.metric}  "
+            f"[{rep.profile.label}] metric={rep.metric}{flag_s}  "
             f"M={rep.n_methods} T={rep.n_targets} (eff_n={rep.effective_n:.1f}, eff_r={rep.effective_r:.1f}, "
             f"{'balanced' if rep.is_balanced else 'unbalanced'})"
         )
+        if not vc.identifiable:
+            lines.append(f"  Unidentifiable: {rep.unidentifiable_reason}")
+            continue
+
+        assert rep.g_coeff is not None and rep.phi_coeff is not None and rep.snr is not None
+        assert (
+            vc.sigma_m_sq is not None
+            and vc.sigma_t_sq is not None
+            and vc.sigma_mt_sq is not None
+            and vc.sigma_s_sq is not None
+            and vc.sigma_ts_sq is not None
+            and vc.sigma_e_sq is not None
+        )
+        snr_s = "inf" if math.isinf(rep.snr) else f"{rep.snr:.2f}"
+        s_part = f"  sigma_S^2={vc.sigma_s_sq:.4g}" if (vc.seed_structure == "crossed" or vc.sigma_s_sq > 0.0) else ""
         lines.append(
             f"  G={rep.g_coeff:.4f}  Phi={rep.phi_coeff:.4f}  SNR={snr_s}  "
             f"sigma_M^2={vc.sigma_m_sq:.4g}  sigma_T^2={vc.sigma_t_sq:.4g}  "
-            f"sigma_MT^2={vc.sigma_mt_sq:.4g}  sigma_TS^2={vc.sigma_ts_sq:.4g}  sigma_e^2={vc.sigma_e_sq:.4g}"
+            f"sigma_MT^2={vc.sigma_mt_sq:.4g}{s_part}  sigma_TS^2={vc.sigma_ts_sq:.4g}  sigma_e^2={vc.sigma_e_sq:.4g}"
         )
         lines.append(
             f"  Failures: {rep.failures.n_failed}/{rep.failures.n_total} ({100.0 * rep.failures.failure_rate:.1f}%, "
             f"{rep.failures.failure_encoding})"
         )
-        mr_s = "n/a" if rep.d_study.marginal_snr_per_replicate is None else f"{rep.d_study.marginal_snr_per_replicate:.3f}"
-        lines.append(
-            f"  D-study (G>=0.90): n*(r={rep.effective_r:.0f})={n90_s}  r*(n={rep.effective_n:.0f})={r90_s}  "
-            f"dSNR/dT={rep.d_study.marginal_snr_per_target:.3f}  dSNR/dR={mr_s}  "
-            f"rec={rep.d_study.recommendation}"
-        )
+        if rep.d_study is not None:
+            t90 = next((t for t in rep.d_study.thresholds if abs(t.target_g - 0.90) < 1e-6), None)
+            if t90 is None and rep.d_study.thresholds:
+                t90 = rep.d_study.thresholds[-1]
+            n90_s = str(t90.n_star_at_current_r) if (t90 and t90.n_star_at_current_r is not None) else "n/a"
+            if vc.residual_confounded:
+                r90_s = "unidentifiable"
+            elif t90 and t90.r_star_at_current_n is not None:
+                r90_s = str(t90.r_star_at_current_n)
+            else:
+                r90_s = "unachievable"
+            mr_s = "n/a" if rep.d_study.marginal_snr_per_replicate is None else f"{rep.d_study.marginal_snr_per_replicate:.3f}"
+            lines.append(
+                f"  D-study (G>={t90.target_g if t90 else 0.90:.2f}): n*(r={rep.effective_r:.0f})={n90_s}  "
+                f"r*(n={rep.effective_n:.0f})={r90_s}  "
+                f"dSNR/dT={rep.d_study.marginal_snr_per_target:.3f}  dSNR/dR={mr_s}  "
+                f"rec={rep.d_study.recommendation}"
+            )
         for tk in rep.top_k:
+            if tk.g_coeff is None or tk.snr is None or tk.variance_components.sigma_m_sq is None:
+                lines.append(f"  Top-{tk.k} ({tk.selection_mode}): unidentifiable ({tk.low_power_note})")
+                continue
             tk_snr = "inf" if math.isinf(tk.snr) else f"{tk.snr:.2f}"
             ci_s = (
-                f" 95%CI=[{tk.bootstrap_g_ci[0]:.3f}, {tk.bootstrap_g_ci[1]:.3f}]"
+                f" approx-95%CI=[{tk.bootstrap_g_ci[0]:.3f}, {tk.bootstrap_g_ci[1]:.3f}]"
                 if tk.bootstrap_g_ci is not None
                 else ""
             )
@@ -1937,10 +2413,13 @@ def format_g_theory_report(reports: Sequence[GTheoryReport]) -> str:
             )
             if tk.low_power_note:
                 lines.append(f"    note: {tk.low_power_note}")
+        for note in rep.notes:
+            lines.append(f"  Note: {note}")
     return "\n".join(lines)
 
 
 __all__ = [
+    "BaselineFailurePolicy",
     "ContrastSummary",
     "DEFAULT_RELIABILITY_THRESHOLDS",
     "DStudyRecommendation",

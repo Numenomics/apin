@@ -615,3 +615,430 @@ def test_v08_baseline_json_integration_and_cli(capsys: pytest.CaptureFixture[str
     assert prof_out["profile"]["split"] == "v08_dev"
     assert 0.0 <= prof_out["g_coeff"] <= 1.0
     assert prof_out["d_study"]["thresholds"][1]["target_g"] == pytest.approx(0.90)
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression tests for cross-model review findings
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_apin_run_v1(
+    *,
+    quarantine_policy: str = "excluded",
+    include_ess: bool = True,
+    cells: list[list[object]] | None = None,
+    per_case: dict[str, object] | None = None,
+    split: str = "v08_dev",
+) -> dict[str, object]:
+    case_ids = ["c0", "c1"]
+    methods = ["m0", "m1"]
+    default_cells = [
+        ["b0000-m0", "ok", "Standard", 1000, 0.2, 500, 0],
+        ["b0000-m1", "ok", "Standard", 1000, 0.5, 800, 0],
+        ["b0001-m0", "ok", "Standard", 1000, 0.3, 600, 0],
+        ["b0001-m1", "ok", "Standard", 1000, 0.6, 900, 0],
+        ["b0002-m0", "ok", "Standard", 1000, 0.25, 550, 0],
+        ["b0002-m1", "ok", "Standard", 1000, 0.55, 850, 0],
+        ["b0003-m0", "ok", "Standard", 1000, 0.35, 650, 0],
+        ["b0003-m1", "ok", "Standard", 1000, 0.65, 950, 0],
+    ]
+    default_per_case: dict[str, dict[str, dict[str, object]]] = {}
+    for ci, cid in enumerate(case_ids):
+        default_per_case[cid] = {}
+        for mi, m in enumerate(methods):
+            entry: dict[str, object] = {
+                "seed_bias_ess": [400.0 + 50.0 * ci + 100.0 * mi, 420.0 + 50.0 * ci + 100.0 * mi],
+            }
+            if include_ess:
+                entry["seed_ess_bulk_per_s"] = [
+                    1000.0 + 200.0 * ci + 500.0 * mi,
+                    1100.0 + 200.0 * ci + 500.0 * mi,
+                ]
+            default_per_case[cid][m] = entry
+    return {
+        "schema": "apin.run.v1",
+        "hardware_profile": "cpu-4",
+        "split": split,
+        "arena": "posterior",
+        "quarantine_policy": quarantine_policy,
+        "case_ids": case_ids,
+        "methods": methods,
+        "cells_columns": ["cell_id", "status", "rung", "n_rel", "wall_s", "evals", "quarantined"],
+        "cells": default_cells if cells is None else cells,
+        "per_case": default_per_case if per_case is None else per_case,
+    }
+
+
+def test_apin_run_v1_quarantine_unavailable_and_seed_alignment() -> None:
+    from apin_eval.g_theory import observations_from_apin_run_v1
+
+    # Seed 0 for (c0, m0) is 'unavailable' -> seed_bias_ess has length 1 (for seed 1 only!).
+    # Seed 0 for (c1, m1) is quarantined -> excluded when quarantine_policy='excluded',
+    # retained when quarantine_policy='included'.
+    cells = [
+        ["b0000-m0", "unavailable", None, 0, 0.0, 0, 0],  # seed=0, c0, m0 -> non-applicable
+        ["b0000-m1", "ok", "Standard", 1000, 0.5, 800, 0],
+        ["b0001-m0", "ok", "Standard", 1000, 0.3, 600, 0],
+        ["b0001-m1", "ok", "Standard", 1000, 0.6, 900, 1],  # seed=0, c1, m1 -> quarantined
+        ["b0002-m0", "ok", "Standard", 1000, 0.25, 550, 0],  # seed=1, c0, m0 -> pos 0 in avail_sorted!
+        ["b0002-m1", "ok", "Standard", 1000, 0.55, 850, 0],
+        ["b0003-m0", "ok", "Standard", 1000, 0.35, 650, 0],
+        ["b0003-m1", "ok", "Standard", 1000, 0.65, 950, 0],
+    ]
+    per_case_excl = {
+        "c0": {
+            "m0": {"seed_bias_ess": [600.0]},  # aligned to seed 1 (pos 0), NOT seed 0!
+            "m1": {"seed_bias_ess": [500.0, 520.0]},
+        },
+        "c1": {
+            "m0": {"seed_bias_ess": [450.0, 460.0]},
+            "m1": {"seed_bias_ess": [700.0]},  # seed 0 quarantined -> aligned to seed 1!
+        },
+    }
+    doc_excl = _synthetic_apin_run_v1(quarantine_policy="excluded", cells=cells, per_case=per_case_excl)
+    obs_excl = observations_from_apin_run_v1(doc_excl, metric="open_score")
+    # 8 total - 1 unavailable - 1 quarantined = 6 retained observations, ALL ok (none scored as -8!).
+    assert len(obs_excl) == 6
+    assert all(o.status == "ok" and o.value is not None and o.value > 0.0 for o in obs_excl)
+    assert not any(o.method_id == "m0" and o.target_id == "c0" and o.seed_id == 0 for o in obs_excl)
+    assert not any(o.method_id == "m1" and o.target_id == "c1" and o.seed_id == 0 for o in obs_excl)
+
+    # With quarantine_policy='included', quarantined row is retained (7 observations).
+    per_case_incl = {
+        "c0": {
+            "m0": {"seed_bias_ess": [600.0]},
+            "m1": {"seed_bias_ess": [500.0, 520.0]},
+        },
+        "c1": {
+            "m0": {"seed_bias_ess": [450.0, 460.0]},
+            "m1": {"seed_bias_ess": [680.0, 700.0]},
+        },
+    }
+    doc_incl = _synthetic_apin_run_v1(quarantine_policy="included", cells=cells, per_case=per_case_incl)
+    obs_incl = observations_from_apin_run_v1(doc_incl, metric="open_score")
+    assert len(obs_incl) == 7
+    assert any(o.method_id == "m1" and o.target_id == "c1" and o.seed_id == 0 for o in obs_incl)
+
+
+def test_duplicate_keys_across_files_raise_clear_error(tmp_path: Path) -> None:
+    doc = _synthetic_apin_run_v1()
+    f1 = tmp_path / "snap_v1.json"
+    f2 = tmp_path / "snap_v2.json"
+    f1.write_text(json.dumps(doc), encoding="utf-8")
+    f2.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate observation key"):
+        load_apin_run_v1_files([f1, f2], metric="open_score")
+
+
+def test_missing_seed_ess_raises_clear_error() -> None:
+    from apin_eval.g_theory import observations_from_apin_run_v1
+
+    doc = _synthetic_apin_run_v1(include_ess=False)
+    with pytest.raises(ValueError, match="seed_ess_bulk_per_s"):
+        observations_from_apin_run_v1(doc, metric="log10_ess_per_s")
+
+
+def test_failed_baseline_in_log10_speedup_does_not_penalize_ok_contenders() -> None:
+    obs = [
+        GTheoryObservation("fast", "t0", 0, 1000.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("fast", "t0", 1, 1000.0, status="ok", baseline_value=None, baseline_status="timeout"),
+        GTheoryObservation("fast", "t1", 0, 1000.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("fast", "t1", 1, 1000.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("slow", "t0", 0, 50.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("slow", "t0", 1, None, status="timeout", baseline_value=None, baseline_status="timeout"),
+        GTheoryObservation("slow", "t1", 0, 50.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+        GTheoryObservation("slow", "t1", 1, 50.0, status="ok", baseline_value=100.0, baseline_status="ok"),
+    ]
+    # Default 'censor' policy: 'fast' has 0 failures and gets censored positive speedup when baseline times out.
+    rep_censor = analyze_g_theory(obs, metric="log10_speedup", baseline_failure_policy="censor")
+    assert rep_censor.failures.per_method_failure_rate["fast"] == 0.0
+    assert rep_censor.failures.per_method_failure_rate["slow"] == 0.25
+    assert rep_censor.failures.n_baseline_censored == 1
+    assert rep_censor.method_means["fast"] > 1.0  # > 1.0 because censored baseline gives > 10x speedup
+
+    # 'exclude' policy drops the 2 observations where baseline timed out.
+    rep_excl = analyze_g_theory(obs, metric="log10_speedup", baseline_failure_policy="exclude")
+    assert rep_excl.n_observations == 6
+    assert rep_excl.failures.n_baseline_excluded == 2
+    assert rep_excl.failures.n_failed == 0
+
+    # 'error' policy raises clearly.
+    with pytest.raises(ValueError, match="baseline failed"):
+        analyze_g_theory(obs, metric="log10_speedup", baseline_failure_policy="error")
+
+
+def test_near_noiseless_target_seed_and_unbalanced_additive_shortcut() -> None:
+    rng = np.random.default_rng(77)
+    n_m, n_t, r = 4, 6, 3
+    m_eff = np.array([-2.0, -0.5, 0.5, 2.0])
+    t_eff = np.array([-3.0, -1.5, -0.5, 0.5, 1.5, 3.0])
+    obs: list[GTheoryObservation] = []
+    for m in range(n_m):
+        for t in range(n_t):
+            # Make coverage unbalanced by omitting (m=0, t=5) and (m=3, t=0).
+            if (m == 0 and t == 5) or (m == 3 and t == 0):
+                continue
+            for s in range(r):
+                val = 5.0 + m_eff[m] + t_eff[t] + float(rng.normal(0.0, 1e-5))
+                obs.append(GTheoryObservation(f"m{m}", f"t{t}", s, val))
+
+    rep = analyze_g_theory(obs, metric="raw", seed_structure="target_seed")
+    vc = rep.variance_components
+    assert vc.identifiable is True
+    assert vc.converged is True
+    assert vc.bound_hit is False
+    assert vc.sigma_m_sq is not None and vc.sigma_m_sq > 2.0
+    assert vc.sigma_e_sq is not None and vc.sigma_e_sq < 1e-8
+
+    # Exact noiseless additive on unbalanced coverage under target_seed must recover target-adjusted
+    # main effects (NOT biased unadjusted group means!).
+    obs_exact = [
+        GTheoryObservation(
+            f"m{m}", f"t{t}", s, float(5.0 + m_eff[m] + t_eff[t])
+        )
+        for m in range(n_m)
+        for t in range(n_t)
+        if not ((m == 0 and t == 5) or (m == 3 and t == 0))
+        for s in range(r)
+    ]
+    rep_exact = analyze_g_theory(obs_exact, metric="raw", seed_structure="target_seed")
+    vc_ex = rep_exact.variance_components
+    assert vc_ex.converged is True
+    assert vc_ex.sigma_m_sq == pytest.approx(float(np.var(m_eff, ddof=1)), rel=1e-6)
+    assert vc_ex.sigma_t_sq == pytest.approx(float(np.var(t_eff, ddof=1)), rel=1e-6)
+    assert vc_ex.sigma_mt_sq == 0.0
+    assert vc_ex.sigma_e_sq == 0.0
+    # Valid RFC 8259 JSON even though reml_log_likelihood is +inf.
+    json_text = json.dumps(rep_exact.to_dict(), allow_nan=False)
+    assert '"inf"' in json_text
+
+
+def test_single_target_unidentifiable_design_returns_none_and_reason() -> None:
+    obs = [
+        GTheoryObservation("m0", "t0", 0, 1.0),
+        GTheoryObservation("m0", "t0", 1, 1.2),
+        GTheoryObservation("m1", "t0", 0, 2.0),
+        GTheoryObservation("m1", "t0", 1, 2.3),
+    ]
+    vc = fit_crossed_reml(
+        [o.method_id for o in obs],
+        [o.target_id for o in obs],
+        [o.seed_id for o in obs],
+        [float(o.value or 0.0) for o in obs],
+    )
+    assert vc.identifiable is False
+    assert vc.converged is False
+    assert vc.sigma_m_sq is None
+    assert vc.unidentifiable_reason is not None and "single-target" in vc.unidentifiable_reason
+
+    rep = analyze_g_theory(obs, metric="raw")
+    assert rep.g_coeff is None
+    assert rep.phi_coeff is None
+    assert rep.snr is None
+    assert rep.d_study is None
+    assert rep.unidentifiable_reason is not None and "single-target" in rep.unidentifiable_reason
+    assert "UNIDENTIFIABLE" in format_g_theory_report([rep])
+
+
+def test_d_study_unbalanced_exact_g_and_disjoint_seed_balance_check() -> None:
+    # Disjoint seed sets across methods must NOT be marked balanced!
+    obs_disjoint_seeds = [
+        GTheoryObservation("m0", "t0", 0, 1.0),
+        GTheoryObservation("m0", "t0", 1, 1.2),
+        GTheoryObservation("m0", "t1", 0, 2.0),
+        GTheoryObservation("m0", "t1", 1, 2.2),
+        GTheoryObservation("m1", "t0", 2, 0.5),
+        GTheoryObservation("m1", "t0", 3, 0.7),
+        GTheoryObservation("m1", "t1", 2, 1.5),
+        GTheoryObservation("m1", "t1", 3, 1.7),
+    ]
+    rep_ds = analyze_g_theory(obs_disjoint_seeds, metric="raw", seed_structure="target_seed")
+    assert rep_ds.is_balanced is False
+
+    # Unbalanced target coverage where naive balanced G >= 0.90 but exact unbalanced G < 0.90:
+    # D-study must NOT report 'already_met'!
+    vc = VarianceComponents(
+        grand_mean=0.0,
+        sigma_m_sq=1.0,
+        sigma_t_sq=5.0,
+        sigma_mt_sq=0.05,
+        sigma_s_sq=0.0,
+        sigma_ts_sq=0.0,
+        sigma_e_sq=0.05,
+        total_variance=6.1,
+        reml_log_likelihood=0.0,
+        converged=True,
+        seed_structure="none",
+        residual_confounded=False,
+        boundary_sigma_m_zero=False,
+    )
+    ds_unbal = compute_d_study(vc, current_n=4.0, current_r=2.0, thresholds=(0.90,), current_g=0.60)
+    assert ds_unbal.recommendation != "already_met"
+
+    # Never recommend add_replicates when G(n0, inf) < 0.90 even if marginal SNR per replicate is high.
+    vc_ceil = VarianceComponents(
+        grand_mean=0.0,
+        sigma_m_sq=1.0,
+        sigma_t_sq=0.1,
+        sigma_mt_sq=0.6,  # at n0=4, G(4, inf) = 1/(1 + 0.15) = 0.8696 < 0.90!
+        sigma_s_sq=0.0,
+        sigma_ts_sq=0.0,
+        sigma_e_sq=10.0,
+        total_variance=11.7,
+        reml_log_likelihood=0.0,
+        converged=True,
+        seed_structure="none",
+        residual_confounded=False,
+        boundary_sigma_m_zero=False,
+    )
+    ds_ceil = compute_d_study(vc_ceil, current_n=4.0, current_r=1.0, thresholds=(0.90,), target_cost_ratio=100.0)
+    assert ds_ceil.thresholds[0].achievable_by_replicates_only is False
+    assert ds_ceil.recommendation == "add_targets"
+
+
+def test_cost_optimal_nr_matches_brute_force_enumeration() -> None:
+    from apin_eval.g_theory import _exact_optimal_nr
+
+    rng = np.random.default_rng(31415)
+    for _ in range(200):
+        s_m = float(10.0 ** rng.uniform(-1.0, 1.0))
+        s_mt = float(10.0 ** rng.uniform(-2.0, 0.5))
+        s_e = float(10.0 ** rng.uniform(-2.0, 1.0))
+        g_star = float(rng.choice([0.70, 0.80, 0.90, 0.95]))
+        snr_star = g_star / (1.0 - g_star)
+        c_ratio = float(10.0 ** rng.uniform(-1.0, 2.0))
+
+        opt_n, opt_r, opt_cost = _exact_optimal_nr(
+            s_m, s_mt, s_e, snr_star, c_ratio, residual_confounded=False
+        )
+        # Verify feasibility of returned (opt_n, opt_r).
+        tau = s_m / snr_star
+        assert s_mt / opt_n + s_e / (opt_n * opt_r) <= tau * (1.0 + 1e-11)
+
+        # Brute-force check over all feasible n up to n_max (skip huge spans > 5000).
+        n_min = max(1, int(math.floor(s_mt / tau + 1e-12)) + 1)
+        n_max = max(n_min, int(math.ceil((s_mt + s_e) / tau - 1e-12)))
+        if n_max - n_min > 5000:
+            continue
+        bf_best = math.inf
+        for n in range(n_min, n_max + 1):
+            r = max(1, int(math.ceil((s_e / (n * tau - s_mt)) - 1e-12)))
+            bf_best = min(bf_best, n * (c_ratio + r))
+        assert opt_cost <= bf_best + 1e-9
+
+
+def test_reml_analytical_gradient_matches_finite_differences() -> None:
+    from apin_eval.g_theory import _indicator_matrix
+
+    rng = np.random.default_rng(2718)
+    n_m, n_t, r = 4, 5, 3
+    m_ids, t_ids, s_ids, vals = [], [], [], []
+    for m in range(n_m):
+        for t in range(n_t):
+            if m == 0 and t == 4:
+                continue  # unbalanced
+            for s in range(r):
+                m_ids.append(f"m{m}")
+                t_ids.append(f"t{t}")
+                s_ids.append(s)
+                vals.append(float(rng.normal(0.0, 1.0)))
+
+    enc = _encode_design(m_ids, t_ids, s_ids, vals)
+    z_blocks = [
+        _indicator_matrix(enc.m_idx, len(enc.methods)),
+        _indicator_matrix(enc.t_idx, len(enc.targets)),
+        _indicator_matrix(enc.mt_idx, enc.n_mt),
+        _indicator_matrix(enc.ts_idx, enc.n_ts),
+    ]
+    y = enc.y - float(np.mean(enc.y))
+    n = len(y)
+    z = np.hstack(z_blocks)
+    q = z.shape[1]
+    slices = []
+    off = 0
+    for blk in z_blocks:
+        slices.append(slice(off, off + blk.shape[1]))
+        off += blk.shape[1]
+    g_zz = z.T @ z
+    z_t_1 = np.sum(z, axis=0)
+    z_t_y = z.T @ y
+    y_t_y = float(np.dot(y, y))
+    df = float(n - 1)
+
+    from scipy.linalg import cho_factor, cho_solve, solve_triangular
+
+    def eval_dev_and_grad(lam: np.ndarray) -> tuple[float, np.ndarray]:
+        d_sqrt = np.empty(q, dtype=np.float64)
+        for k, sl in enumerate(slices):
+            d_sqrt[sl] = math.sqrt(float(lam[k]))
+        b_mat = (d_sqrt[:, None] * g_zz) * d_sqrt[None, :]
+        b_mat[np.diag_indices(q)] += 1.0
+        cf = cho_factor(b_mat, lower=True)
+        logdet_h = 2.0 * float(np.sum(np.log(np.diag(cf[0]))))
+        u_1 = d_sqrt * z_t_1
+        u_y = d_sqrt * z_t_y
+        b_inv_u1 = cho_solve(cf, u_1)
+        b_inv_uy = cho_solve(cf, u_y)
+        x_hinv_x = float(n) - float(np.dot(u_1, b_inv_u1))
+        x_hinv_y = float(np.sum(y)) - float(np.dot(u_1, b_inv_uy))
+        beta = x_hinv_y / x_hinv_x
+        q_val = (y_t_y - float(np.dot(u_y, b_inv_uy))) - x_hinv_y * beta
+        se = q_val / df
+        dev = df * (1.0 + math.log(se)) + logdet_h + math.log(x_hinv_x)
+        z_hinv_1 = z_t_1 - g_zz @ (d_sqrt * b_inv_u1)
+        z_hinv_y = z_t_y - g_zz @ (d_sqrt * b_inv_uy)
+        z_p_y = z_hinv_y - z_hinv_1 * beta
+        l_inv_mt = solve_triangular(cf[0], d_sqrt[:, None] * g_zz, lower=True)
+        diag_z_p_z = (np.diag(g_zz) - np.sum(l_inv_mt * l_inv_mt, axis=0)) - (z_hinv_1 * z_hinv_1) / x_hinv_x
+        grad = np.array(
+            [float(np.sum(diag_z_p_z[sl])) - float(np.dot(z_p_y[sl], z_p_y[sl])) / se for sl in slices],
+            dtype=np.float64,
+        )
+        return dev, grad
+
+    lam0 = np.array([1.7, 0.8, 0.4, 0.25], dtype=np.float64)
+    _, grad_exact = eval_dev_and_grad(lam0)
+    eps = 1e-6
+    grad_fd = np.empty_like(lam0)
+    for k in range(len(lam0)):
+        lp = lam0.copy()
+        lm = lam0.copy()
+        lp[k] += eps
+        lm[k] -= eps
+        grad_fd[k] = (eval_dev_and_grad(lp)[0] - eval_dev_and_grad(lm)[0]) / (2.0 * eps)
+    assert np.allclose(grad_exact, grad_fd, rtol=1e-6, atol=1e-6)
+
+
+def test_raw_metric_lower_is_better_orientation_and_cli_error_handling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Lower is better (wall seconds): failures map to > max(ok), NOT -8.0, and top-k picks fastest!
+    obs = []
+    for t in range(4):
+        for s in range(2):
+            obs.append(GTheoryObservation("fast", f"t{t}", s, 0.1 + 0.01 * t, status="ok"))
+            obs.append(GTheoryObservation("med", f"t{t}", s, 0.5 + 0.01 * t, status="ok"))
+            obs.append(GTheoryObservation("slow", f"t{t}", s, 2.0 + 0.01 * t, status="ok"))
+            obs.append(GTheoryObservation("timeout_m", f"t{t}", s, None, status="timeout"))
+
+    rep = analyze_g_theory(obs, metric="raw", higher_is_better=False, top_k_values=(2,), n_bootstrap=15)
+    assert rep.method_means["timeout_m"] > rep.method_means["slow"] > rep.method_means["med"] > rep.method_means["fast"]
+    assert rep.top_k and set(rep.top_k[0].cohort_methods) == {"fast", "med"}
+    # paired_diff matches paired_ci midpoint.
+    c0 = rep.pairwise_contrasts[0]
+    assert c0.paired_diff is not None and c0.paired_ci_low is not None and c0.paired_ci_high is not None
+    assert c0.paired_diff == pytest.approx(0.5 * (c0.paired_ci_low + c0.paired_ci_high), abs=1e-12)
+
+    # CLI invalid-arg error handling (clean exit code 2, no unhandled traceback).
+    from harness.cli import main as cli_main
+
+    doc_file = tmp_path / "run.json"
+    doc_file.write_text(json.dumps(_synthetic_apin_run_v1()), encoding="utf-8")
+    for bad_args in (
+        ["reliability", str(doc_file), "--thresholds", "1.5"],
+        ["reliability", str(doc_file), "--top-k", "1"],
+        ["reliability", str(doc_file), "--target-cost-ratio", "-1.0"],
+    ):
+        rc = cli_main(bad_args)
+        assert rc == 2
+        assert "error:" in capsys.readouterr().err

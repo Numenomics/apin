@@ -681,6 +681,12 @@ def _add_arena_subcommands(sub: argparse._SubParsersAction[argparse.ArgumentPars
     rel.add_argument("--arena", default=None, help="override arena label when absent in JSON")
     rel.add_argument("--baseline-method", default=None, help="baseline method id for --metric log10_speedup")
     rel.add_argument(
+        "--baseline-failure-policy",
+        default="censor",
+        choices=("censor", "exclude", "error"),
+        help="how to handle failed baseline cells under --metric log10_speedup (default: censor)",
+    )
+    rel.add_argument(
         "--thresholds",
         type=float,
         nargs="+",
