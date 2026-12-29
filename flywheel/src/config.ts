@@ -359,9 +359,13 @@ export const CHALLENGE_SUITES: Record<Arena, ReadonlySet<string>> = {
   sbi: new Set(["sbi_lighthouse"]),
   amortized: new Set(["pfn_ppd", "pfn_ppd_blind"]),
 };
+export const V08_HEADLINE_SUITES = new Set(["frontier_v08"]);
 export const SPLIT_STUDIES = new Set([
   "frontier_dev", "frontier_val", "frontier_holdout", "frontier_applied",
   "frontier_posteriordb", "frontier_posteriordb_holdout",
+  "frontier_v08_dev", "frontier_v08_applied", "frontier_v08_applied_v06",
+  "frontier_v08_bnn", "frontier_v08_posteriordb", "frontier_v08_posteriordb_holdout",
+  "frontier_v08_orthogonal",
 ]);
 
 export function isChallengeSuite(arena: Arena, suite: string): boolean {

@@ -19,6 +19,7 @@ from apin_eval.open_ended import suite_cell_open_score, wilson_ci
 from apin_eval.panels import FRONTIER_BOARD_SPECS, FRONTIER_CASE_NICHES
 from apin_eval.referee_v2 import _contrast_interval
 from eval.scripts.export_v05_apin_release import FRIENDS, GPU_FILES, PFN_PPD_FILE, PRISM_SBI_FILE, cpu_file_specs, load_run_dynamic
+from eval.scripts.export_v08_apin_release import V08_CPU_FILES, V08_HOLDOUT_SPLITS, load_v08_run
 
 ROOT = Path(__file__).resolve().parents[1]
 COLAB_DIR = ROOT / "flywheel" / "baselines"
@@ -35,7 +36,7 @@ CASCADE_RELEASES = {
     "65c0e91": ("v0.6.0", "2026-12-21T21:55:19Z"),
     "9b07f01": ("v0.5.2", "2026-12-15T11:51:31Z"),
 }
-SNAPSHOT_DATE = CASCADE_RELEASES["58d46c2"][1]
+SNAPSHOT_DATE = CASCADE_RELEASES["bcc1771"][1]
 # External CPU packages were not re-run for v0.6.2; the PFN report has no date of its own.
 CPU_BASELINE_DATE = "2026-12-17T09:37:05Z"
 PFN_REPORT_DATE = "2026-12-15T04:50:20Z"
@@ -247,7 +248,7 @@ def _posterior():
     shas = {}
     devices = {}
 
-    def add(profile, method, case, doc):
+    def add(profile, method, case, doc, *, suites=None):
         cid = case["case_id"]
         source = case["source_file"]
         cascade = method.startswith("numenomics")
@@ -258,9 +259,10 @@ def _posterior():
             raise ValueError(f"{profile}/{method} mixes engine commits")
         if profile == "gpu-T4":
             devices[source] = doc["gpu"]["nvidia_smi"].split(",")[0]
-        suites = ["frontier", "frontier_" + case["split"]]
-        if cid in CASE_TO_SUITE:
-            suites.append(CASE_TO_SUITE[cid])
+        if suites is None:
+            suites = ["frontier", "frontier_" + case["split"]]
+            if cid in CASE_TO_SUITE:
+                suites.append(CASE_TO_SUITE[cid])
         for suite in suites:
             rows = groups[profile, suite, method]
             if cid in rows:
@@ -282,6 +284,25 @@ def _posterior():
                 if raw.startswith(("numenomics_whitebox", "numenomics_blackbox")) or cell.get("access_contract"):
                     case_doc["access_contract"] = _detect_access_contract(raw, cell, profile=profile)
                 add(profile, method, case_doc, doc)
+    for split, source in V08_CPU_FILES:
+        doc, _ = load_v08_run(COLAB_DIR / source, split)
+        profile = "cpu-1" if doc["hardware_profile"] == "cpu-1" else "cpu-N"
+        expected, _ = resolve_split_cases((), split)
+        if set(doc["per_case"]) != set(expected):
+            raise ValueError(f"{source}: target set differs from the {split} split")
+        for cid, methods in doc["per_case"].items():
+            for raw, cell in methods.items():
+                status_counts = cell["status"]
+                if status_counts.get("unavailable") == cell["n"] or status_counts.get("unsupported") == cell["n"]:
+                    continue
+                method = canonical_method(raw, doc.get("numenomics_git_sha"), doc, cell=cell)
+                case_doc = _cpu_case(cid, cell, split, source)
+                if raw.startswith(("numenomics_whitebox", "numenomics_blackbox")) or cell.get("access_contract"):
+                    case_doc["access_contract"] = _detect_access_contract(raw, cell, profile=profile)
+                v08_suites = ["frontier_v08", "frontier_" + split]
+                if method.startswith("numenomics_cascade_v080_") and cid in CASE_TO_SUITE:
+                    v08_suites.append(CASE_TO_SUITE[cid])
+                add(profile, method, case_doc, doc, suites=v08_suites)
     for view, source in GPU_FILES:
         doc = json.loads((COLAB_DIR / source).read_text())
         for run in doc["runs"]:
@@ -334,6 +355,15 @@ def _posterior():
                 metrics["open_ended"][label + "_open_score"] = _summary(
                     [c for c in rows if c["split"] in splits], "open_score", statistics.mean
                 )
+        elif suite == "frontier_v08" and profile != "gpu-T4":
+            metrics["open_ended"] = {
+                "public_open_score": _summary(
+                    [c for c in rows if c["split"] not in V08_HOLDOUT_SPLITS], "open_score", statistics.mean
+                ),
+                "holdout_open_score": _summary(
+                    [c for c in rows if c["split"] in V08_HOLDOUT_SPLITS], "open_score", statistics.mean
+                ),
+            }
         if profile == "gpu-T4":
             metrics["hardware_device"] = ", ".join(sorted({devices[c["source_file"]] for c in rows}))
         case_contracts = {c["access_contract"] for c in rows if c.get("access_contract") in ("whitebox", "blackbox")}
@@ -426,7 +456,11 @@ def _compact_floats(obj: Any, digits: int = 5) -> Any:
 
 
 def build_v3_baseline_payload(*, keep_full_metrics: bool = False) -> dict[str, Any]:
-    reports = [name for _, name, _ in cpu_file_specs(COLAB_DIR)] + OTHER_REPORTS
+    reports = (
+        [name for _, name, _ in cpu_file_specs(COLAB_DIR)]
+        + [name for _, name in V08_CPU_FILES]
+        + OTHER_REPORTS
+    )
     runs = [*_posterior(), *_sbi(), *_pfn()]
     runs.sort(key=lambda r: (ARENAS.index(r["arena"]), r["hardware_profile"], r["suite"],
                              (-1 if r["arena"] == "posterior" else 1) * r["primary_score"], r["method"]))
@@ -435,7 +469,7 @@ def build_v3_baseline_payload(*, keep_full_metrics: bool = False) -> dict[str, A
         if not keep_full_metrics:
             metrics.pop("families", None)
             if r["arena"] == "posterior":
-                if r["suite"] == "frontier":
+                if r["suite"] in ("frontier", "frontier_v08"):
                     metrics["cases"] = [{k: c.get(k) for k in ("case_id", "split", "open_score", "wall_s")}
                                         for c in metrics["cases"]]
                 else:
