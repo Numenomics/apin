@@ -4,7 +4,7 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 
 ## Releases
 
-**Numenomics v0.8.0 (`v0.8.0.json`)** exports the verified 32-model (`bcc1771`) 7-split dual-mode (`numenomics` white-box + `cascade_v06_blackbox` black-box) CPU evaluation suite alongside 7 peers (`nutpie`, `walnutpie`, `cmdstan_diag_e`, `cmdstan_dense_e`, `stanli`, `numpyro`, `blackjax_smc`) and 26-model zero-C++ `.num` `full_native` benchmarks from `flywheel/baselines/sota_bakeoff_v08_*.json`, with `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
+**Numenomics v0.8.0 ([`v0.8.0.json`](https://eval.numenomics.com/data/releases/v0.8.0.json))** exports the verified 32-model (`bcc1771`) 7-split dual-mode (`numenomics` white-box + `cascade_v06_blackbox` black-box) CPU evaluation suite alongside 7 peers (`nutpie`, `walnutpie`, `cmdstan_diag_e`, `cmdstan_dense_e`, `stanli`, `numpyro`, `blackjax_smc`) and 26-model zero-C++ `.num` `full_native` benchmarks from `flywheel/baselines/sota_bakeoff_v08_*.json`, with `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
 - **Cascade**: `cpu-4` (32 models across `v08_dev` 5, `v08_posteriordb` 6, `v08_posteriordb_holdout` 2, `v08_orthogonal` 7, `v08_applied` 3, `v08_applied_v06` 7, `v08_bnn` 2; 4 seeds × 4,000 draws; 9 locked canary/holdout models), 26 `.num` `full_native` models + `radon_varying_slopes` structural showcase, and GPU workloads (`gpu-T4` lane on RTX 5090).
 - **Cascade versions (`v0.8.0_cascade_versions.json`)**: Paired comparison of Cascade `v0.2.0` through `v0.7.2`, `v0.8.0-blackbox`, and `v0.8.0` against `nutpie`.
 - **Prism (`v0.8.0_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
@@ -54,6 +54,13 @@ Rules the page keeps:
 - A paired risk contrast is shown only if it agrees with the Cascade result of the same release. Peers carried over from an older release keep contrasts against the older Cascade.
 - Versions are summarised within one suite and thread count, and a failed run counts as zero.
 - Development splits (dev, val, holdout) are not shown as groups.
+
+## Auditability & independent verification
+
+- **Papers & methodology:** [papers.numenomics.com](https://papers.numenomics.com/) (Paper 18 Split-Reference Evaluation, Paper 23 Cascade, Paper 24 Methodology Report)
+- **Lean 4 proofs & `--paranoid` independent kernel replay:** [`Numenomics/pudding/TRUSTED.md`](https://github.com/Numenomics/pudding/blob/main/TRUSTED.md)
+- **BridgeStan FP64 parity receipts & 3-regime native eval:** [`models/num/parity_receipts.json`](../models/num/parity_receipts.json) · [`results/native_3regime_eval.md`](../results/native_3regime_eval.md) · [`scripts/verify_num_bridgestan_parity.py`](../scripts/verify_num_bridgestan_parity.py)
+- **1-command arbitrary `.stan` verifier & CmdStan comparison:** [`scripts/check_stan_model.py`](../scripts/check_stan_model.py) (`python3 scripts/check_stan_model.py --stan my_model.stan --data my_data.json`)
 
 ## Verify and test
 

@@ -21,6 +21,7 @@ import importlib
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -139,8 +140,8 @@ def cmdstan_version_and_sha(cmdstan_path: str | Path | None = None) -> tuple[str
         makefile = root / "Makefile"
     if makefile.is_file():
         try:
-            for line in makefile.read_text(encoding="utf-8", errors="ignore").splitlines()[:80]:
-                if line.startswith("CMDSTAN_VERSION"):
+            for line in makefile.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().startswith("CMDSTAN_VERSION"):
                     parts = line.split(":=")
                     if len(parts) == 2:
                         ver = parts[1].strip()
@@ -294,6 +295,8 @@ def run_cmdstan_baseline(
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
     timeout_seconds: float = 300.0,
+    save_warmup: bool = True,
+    cpu_affinity: Sequence[int] | None = None,
 ) -> tuple[RunSubmission, CmdStanRunMetrics]:
     """Run CmdStan HMC-NUTS as a whitebox CPU baseline (`cpu-1` or `cpu-N` with `STAN_THREADS=true`).
 
@@ -366,7 +369,7 @@ def run_cmdstan_baseline(
                 f"num_chains={int(chains)}",
                 *( [f"num_warmup={int(warmup)}"] if warmup is not None else [] ),
                 *( [f"num_samples={int(samples)}"] if samples is not None else [] ),
-                "save_warmup=1",
+                f"save_warmup={1 if save_warmup else 0}",
                 "algorithm=hmc",
                 "engine=nuts",
                 *( [f"max_depth={int(max_treedepth)}"] if max_treedepth is not None else [] ),
@@ -384,8 +387,15 @@ def run_cmdstan_baseline(
             if data_file is not None:
                 run_cmd.extend(["data", f"file={Path(data_file).resolve()}"])
 
+            launch_cmd = run_cmd
+            if cpu_affinity:
+                taskset = shutil.which("taskset")
+                if taskset:
+                    cpu_csv = ",".join(str(int(c)) for c in cpu_affinity)
+                    launch_cmd = [taskset, "-c", cpu_csv, *run_cmd]
+
             res_run = run_process_group(
-                run_cmd,
+                launch_cmd,
                 env=env,
                 timeout=timeout_seconds,
             )
@@ -393,7 +403,7 @@ def run_cmdstan_baseline(
             if res_run.returncode != 0:
                 raise RuntimeError(f"CmdStan sample failed: {res_run.stderr[-800:]}")
 
-            eff_warmup = 1000 if warmup is None else int(warmup)
+            eff_warmup = (1000 if warmup is None else int(warmup)) if save_warmup else 0
             eff_samples = 1000 if samples is None else int(samples)
             csv_files = sorted(tmp_dir.glob("draws*.csv"))
             phase_costs = {}
