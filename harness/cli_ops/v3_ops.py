@@ -316,6 +316,48 @@ def cmd_v3_yardstick(args: argparse.Namespace) -> int:
     return 1 if report.status == "drifted" else 0
 
 
+def cmd_v3_reliability(args: argparse.Namespace) -> int:
+    """Compute G-theory reliability (G, Phi, SNR) and D-study diagnostics by profile."""
+    from apin_eval.g_theory import (
+        analyze_by_profile,
+        format_g_theory_report,
+        load_apin_run_v1_files,
+    )
+
+    try:
+        observations = load_apin_run_v1_files(
+            args.files,
+            metric=args.metric,
+            arena=args.arena,
+            baseline_method=args.baseline_method,
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not observations:
+        print("error: no apin.run.v1 observations found in the specified path(s)", file=sys.stderr)
+        return 2
+
+    reports = analyze_by_profile(
+        observations,
+        metric=args.metric,
+        seed_structure=args.seed_structure,
+        thresholds=tuple(args.thresholds),
+        target_cost_ratio=args.target_cost_ratio,
+        top_k_values=tuple(args.top_k or ()),
+        n_bootstrap=args.bootstrap,
+        bootstrap_seed=args.seed,
+    )
+    ordered = list(reports.values())
+    if args.json_output:
+        payload = {"profiles": [r.to_dict() for r in ordered]}
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_g_theory_report(ordered))
+    return 0
+
+
 def _is_compatible_contract(
     arena: str,
     output_contract: str,
