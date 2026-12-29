@@ -246,6 +246,9 @@ def make_plan(
     split: str | None = None,
     block_split_ref: bool = False,
     session_id: str | None = None,
+    pack_dir: Path | str | None = None,
+    release_batch_id: str | None = None,
+    numenomics_git_sha: str | None = None,
 ) -> dict[str, Any]:
     """Deterministic plan: blocks `(case, seed)` x methods in Latin-square order, sharded by block.
 
@@ -253,6 +256,11 @@ def make_plan(
     must then all belong to one split); with `split` given, empty `case_ids` means every case of
     that split. `budget` gets explicit `n_chains` / `threads` (defaults 4 / 1) so every cell of the
     plan, and every peer, runs under the same numbers.
+
+    Private holdout packs are strictly opt-in: when `pack_dir` is provided or a `private_*` split /
+    `priv_*` case is requested with `APIN_PRIVATE_HOLDOUT_DIR` set, the pack is loaded and validated
+    fail-closed without ever pooling primary and salted splits or mixing public and private targets.
+    `plan_id` is computed from `manifest_sha256` (never from the local filesystem `pack_dir`).
     """
     if len(set(methods)) != len(methods) or not methods:
         raise ValueError("methods must be non-empty and unique")
@@ -263,12 +271,46 @@ def make_plan(
         n_draws = DEFAULT_SOTA_N_DRAWS if defaults else 1000
     if n_seeds < 1 or n_shards < 1:
         raise ValueError("n_seeds and n_shards must be >= 1")
-    case_ids, split = resolve_split_cases(case_ids, split)
+    private_pack_hash_meta: dict[str, Any] | None = None
+    private_pack_dir_str: str | None = None
+    wants_private = (
+        pack_dir is not None
+        or (isinstance(split, str) and split.startswith("private_"))
+        or any(str(c).startswith("priv_") for c in case_ids)
+    )
+    if wants_private:
+        from .private_pack import PrivatePackError, load_private_pack
+
+        pack = load_private_pack(pack_dir)
+        if pack is None:
+            raise PrivatePackError(
+                "private holdout split/cases requested but neither --pack-dir nor "
+                "APIN_PRIVATE_HOLDOUT_DIR is configured"
+            )
+        if split is not None and not split.startswith("private_"):
+            raise PrivatePackError(
+                f"cannot combine --pack-dir with public split {split!r}; private and public splits never mix"
+            )
+        if any(not str(c).startswith("priv_") for c in case_ids):
+            raise PrivatePackError(
+                f"cannot mix public and private case_ids in one plan: {list(case_ids)}"
+            )
+        case_ids, split = pack.resolve_cases(case_ids, split)
+        private_pack_hash_meta = {
+            "pack_id": pack.pack_id,
+            "pack_version": pack.pack_version,
+            "manifest_sha256": pack.manifest_sha256,
+            "salted": bool(pack.salted_split is not None and split == pack.salted_split),
+        }
+        private_pack_dir_str = str(pack.pack_dir)
+    else:
+        case_ids, split = resolve_split_cases(case_ids, split)
     bud = {**DEFAULT_BUDGET, **dict(budget or {})}
     is_pdb_split = bool(case_ids) and all(c in ALL_PDB_CASE_IDS for c in case_ids)
-    if is_pdb_split and backend == "mirror":
+    is_private_split = private_pack_hash_meta is not None
+    if (is_pdb_split or is_private_split) and backend == "mirror":
         backend = "broker"
-    if block_split_ref or is_pdb_split:
+    if block_split_ref or is_pdb_split or is_private_split:
         bud["block_split_ref"] = True
     if bud.get("package_defaults"):
         raw_bud = budget or {}
@@ -290,7 +332,7 @@ def make_plan(
         for pos, mi in enumerate(order):
             m = methods[mi]
             cells.append(Cell(f"b{bi:04d}-m{mi}", bi, cid, seed, m, pos))
-    body = {
+    body: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "split": split,
         "case_ids": list(case_ids),
@@ -306,10 +348,23 @@ def make_plan(
         "cells": [c.to_json() for c in cells],
         "shards": {str(s): [b for b in range(len(blocks)) if b % n_shards == s] for s in range(n_shards)},
     }
+    if private_pack_hash_meta is not None:
+        # Hash ONLY portable manifest metadata (manifest_sha256, never local pack_dir) into plan_id.
+        body["private_pack"] = dict(private_pack_hash_meta)
+    if release_batch_id is not None:
+        if not isinstance(release_batch_id, str) or not release_batch_id.strip():
+            raise ValueError("release_batch_id must be a non-empty string when provided")
+        body["release_batch_id"] = release_batch_id.strip()
+    if numenomics_git_sha is not None:
+        from .provenance import _normalize_git_sha
+
+        body["numenomics_git_sha"] = _normalize_git_sha(numenomics_git_sha)
     body["plan_id"] = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
     # Shared batch/session identifier across all shards of this plan; derived deterministically
     # from `plan_id` when omitted so `make_plan` remains reproducible unless overridden.
     body["session_id"] = str(session_id).strip() if session_id else f"plan-{body['plan_id']}"
+    if private_pack_dir_str is not None:
+        body["private_pack"]["pack_dir"] = private_pack_dir_str
     return body
 
 
@@ -497,6 +552,36 @@ def _uses_block_references(plan):
     return bool(plan.get("block_split_ref") or budget.get("package_defaults") or budget.get("block_split_ref"))
 
 
+def _load_verified_private_pack(plan: Mapping[str, Any]) -> Any:
+    """Load the external private pack for ``plan`` and enforce ``manifest_sha256`` parity."""
+    from .private_pack import PrivatePackError, load_private_pack
+
+    raw_meta = plan.get("private_pack") if isinstance(plan, Mapping) else None
+    pdir = raw_meta.get("pack_dir") if isinstance(raw_meta, Mapping) else None
+    pack = load_private_pack(pdir)
+    if pack is None:
+        raise PrivatePackError(
+            "private holdout target requires --pack-dir or APIN_PRIVATE_HOLDOUT_DIR"
+        )
+    expected_sha = raw_meta.get("manifest_sha256") if isinstance(raw_meta, Mapping) else None
+    if expected_sha is not None and pack.manifest_sha256 != expected_sha:
+        raise PrivatePackError(
+            f"private pack manifest_sha256 mismatch: plan expects {expected_sha!r}, "
+            f"worker loaded {pack.manifest_sha256!r} from {pack.pack_dir}"
+        )
+    return pack
+
+
+def _resolve_stan_target(case_id: str, plan: Mapping[str, Any] | None = None) -> Any:
+    """Return constrained Stan target metadata (`PosteriorDBTarget` or `PrivateHoldoutPosteriorTarget`), else None."""
+    if case_id in ALL_PDB_CASE_IDS:
+        return get_posteriordb_target(case_id)
+    if case_id.startswith("priv_"):
+        pack = _load_verified_private_pack(plan or {})
+        return pack.get_target(case_id).load_reference_target()
+    return None
+
+
 class RefereeCache:
     """One exact Referee v2 per case (null calibration is the expensive part)."""
 
@@ -504,12 +589,29 @@ class RefereeCache:
         self.plan = plan
         self.n_null = int(plan["n_null"] if n_null is None else n_null)
         self._refs: dict[str, Any] = {}
+        self._private_pack: Any = None
+        self._private_targets: dict[str, Any] = {}
+
+    def _get_private_pack(self) -> Any:
+        if self._private_pack is None:
+            self._private_pack = _load_verified_private_pack(self.plan)
+        return self._private_pack
+
+    def _get_private_target(self, case_id: str) -> Any:
+        if case_id not in self._private_targets:
+            pack = self._get_private_pack()
+            self._private_targets[case_id] = pack.get_target(case_id).load_reference_target()
+        return self._private_targets[case_id]
 
     def get(self, case_id: str) -> Any:
         if case_id not in self._refs:
             from .friends_targets import has_reference_pool, is_friends_case, load_or_bootstrap_friends_referee
 
-            if case_id in ALL_PDB_CASE_IDS:
+            if case_id.startswith("priv_"):
+                self._refs[case_id] = self._get_private_target(case_id).referee(
+                    int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
+                )
+            elif case_id in ALL_PDB_CASE_IDS:
                 self._refs[case_id] = get_posteriordb_target(case_id).referee(
                     int(self.plan["n_draws"]), bench_secret(self.plan["plan_id"]), self.n_null,
                 )
@@ -539,6 +641,8 @@ class RefereeCache:
 
         ref = self.get(cid)
         n = self.plan["n_seeds"]
+        if cid.startswith("priv_"):
+            return self._get_private_target(cid).block_references(ref, n)
         if cid in ALL_PDB_CASE_IDS:
             return get_posteriordb_target(cid).block_references(ref, n)
         if has_reference_pool(cid):
@@ -642,7 +746,7 @@ def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus:
         )
     try:
         with pinned_to(cb.cpus):
-            out = _run_peer(m, cell, cb, stan_file, data_file)
+            out = _run_peer(m, cell, cb, stan_file, data_file, plan=plan)
     except (ImportError, ModuleNotFoundError) as exc:
         return _unavailable(exc)
     except Exception as exc:
@@ -966,19 +1070,27 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             out_peer["hessian_evals"] = hessian_evals
         if r.draws_chains is not None and np.asarray(r.draws_chains).ndim == 3:
             out_peer["n_chains"] = int(np.asarray(r.draws_chains).shape[0])
-            if case_id in ALL_PDB_CASE_IDS:
+            if bool(req.get("is_stan_target")) or case_id in ALL_PDB_CASE_IDS or case_id.startswith("priv_"):
                 out_peer["trace_names"] = list(r.param_names)
         return out_peer
 
     if m == "stanli":
         from .baselines.stanli import run_stanli_baseline
 
-        pdb = get_posteriordb_target(case_id) if case_id in ALL_PDB_CASE_IDS else None
+        is_stan_target = bool(req.get("is_stan_target")) or case_id in ALL_PDB_CASE_IDS or case_id.startswith("priv_")
+        req_param_names = req.get("param_names")
+        if req_param_names is not None:
+            param_names: tuple[str, ...] | None = tuple(str(n) for n in req_param_names)
+        elif is_stan_target:
+            stan_t = _resolve_stan_target(case_id, req.get("plan_private_pack_ctx"))
+            param_names = stan_t.param_names if stan_t is not None else None
+        else:
+            param_names = None
         sub, metrics = run_stanli_baseline(
             case_id=case_id,
             stan_file=stan_file,
             data_file=data_file,
-            param_names=pdb.param_names if pdb else None,
+            param_names=param_names,
             run_id=cell_seed,
             method_id=m,
             chains=4 if package_defaults else n_chains,
@@ -991,7 +1103,7 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "status": sub.status,
             "draws": None if sub.draws is None else sub.draws.reshape(metrics.n_chains, -1, sub.draws.shape[-1]),
-            "constrained": bool(pdb),
+            "constrained": bool(is_stan_target),
             "wall_seconds": sub.wall_seconds,
             "compile_seconds": metrics.compile_seconds,
             "total_seconds": metrics.total_seconds,
@@ -1124,6 +1236,8 @@ def _run_isolated_inproc_peer(
     compile_s: float,
     *,
     cmd_override: Sequence[str] | None = None,
+    stan_target: Any = None,
+    plan_private_pack: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run an in-process baseline in a child process group so parent OS timeout kills stalled native code."""
     repo_root = Path(__file__).resolve().parents[1]
@@ -1161,6 +1275,9 @@ def _run_isolated_inproc_peer(
                     "peer_max_evals": int(cb.peer_max_evals),
                     "package_defaults": bool(cb.package_defaults),
                     "nutpie_package_defaults": bool(cb.nutpie_package_defaults),
+                    "is_stan_target": bool(stan_target is not None or cell.case_id in ALL_PDB_CASE_IDS or cell.case_id.startswith("priv_")),
+                    "param_names": list(stan_target.param_names) if stan_target is not None else None,
+                    "plan_private_pack_ctx": {"private_pack": dict(plan_private_pack)} if plan_private_pack else None,
                 }
             ),
             encoding="utf-8",
@@ -1365,8 +1482,17 @@ def _extract_worker_provenance(
     return git_sha, worker_sha
 
 
-def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Path) -> dict[str, Any]:
-    pdb = get_posteriordb_target(cell.case_id) if cell.case_id in ALL_PDB_CASE_IDS else None
+def _run_peer(
+    m: str,
+    cell: Cell,
+    cb: CellBudget,
+    stan_file: Path,
+    data_file: Path,
+    *,
+    plan: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    pdb = _resolve_stan_target(cell.case_id, plan)
+    plan_private_pack = plan.get("private_pack") if isinstance(plan, Mapping) and isinstance(plan.get("private_pack"), Mapping) else None
     if cell.case_id == "pdb_arma11" and m == "blackjax_smc":
         return {
             "status": "unavailable",
@@ -1393,6 +1519,7 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
             worker_cpu=cb.cpus[0] if cb.cpus else None,
             config_file=cb.numenomics_config,
             whitebox=_numenomics_mode(m),
+            dim=int(pdb.dim) if pdb is not None else None,
         )
         diag_raw = out.get("diagnostics")
         ir_compile_s = (
@@ -1412,10 +1539,16 @@ def _run_peer(m: str, cell: Cell, cb: CellBudget, stan_file: Path, data_file: Pa
         return out
     if m == "stanli":
         # Stanli compiles the model itself; the child reports that as `compile_seconds`.
-        return _run_isolated_inproc_peer(m, cell, cb, stan_file, data_file, stan_file, 0.0)
+        return _run_isolated_inproc_peer(
+            m, cell, cb, stan_file, data_file, stan_file, 0.0,
+            stan_target=pdb, plan_private_pack=plan_private_pack,
+        )
     if m in ("nutpie", "walnutpie", "numpyro", "blackjax_smc", "blackjax_nuts"):
         real_so, compile_s = _precompiled_real_so(stan_file)
-        return _run_isolated_inproc_peer(m, cell, cb, stan_file, data_file, real_so, compile_s)
+        return _run_isolated_inproc_peer(
+            m, cell, cb, stan_file, data_file, real_so, compile_s,
+            stan_target=pdb, plan_private_pack=plan_private_pack,
+        )
     if m in ("pathfinder", "cmdstan_pathfinder"):
         from .baselines.cmdstan_pathfinder_adapter import run_cmdstan_pathfinder
 
@@ -1581,6 +1714,12 @@ def score_cell(
         row["density_evals"] = int(raw["density_evals"])
     if raw.get("divergences") is not None:
         row["divergences"] = int(raw["divergences"])
+    if raw.get("numenomics_git_sha"):
+        row["numenomics_git_sha"] = str(raw["numenomics_git_sha"])
+    if raw.get("engine_sha"):
+        row["engine_sha"] = str(raw["engine_sha"])
+    if raw.get("worker_sha256"):
+        row["worker_sha256"] = str(raw["worker_sha256"])
     if raw.get("diagnostics"):
         from .baselines.numenomics_adapter import compact_diagnostics
 
@@ -1602,7 +1741,12 @@ def score_cell(
             if not has_trace_cols and not np.isfinite(x).all():
                 raise ValueError("empty, malformed or non-finite draws")
             if isinstance(receipt, StanBundle):
-                pdb = get_posteriordb_target(receipt.case_id)
+                if receipt.case_id.startswith("priv_"):
+                    pdb = raw.get("_private_target")
+                    if pdb is None:
+                        raise ValueError(f"{receipt.case_id}: missing private pack target reference")
+                else:
+                    pdb = get_posteriordb_target(receipt.case_id)
                 if raw.get("constrained"):
                     mapped = x  # CmdStan CSV already selected the reference columns.
                 elif "trace_names" in raw:
@@ -1696,6 +1840,8 @@ def run_worker(
     from .friends_v06 import is_friends_v06_case, materialize_salted_friends_v06_bundle
     from .frontier_stan import materialize_salted_frontier_bundle
 
+    from datetime import datetime, timezone
+
     wd = Path(work_dir)
     wd.mkdir(parents=True, exist_ok=True)
     sid = (
@@ -1707,15 +1853,64 @@ def run_worker(
     pair = cpus[0] if cpus else (0, None)
     salt = bench_salt(shard_doc["plan_id"])
     refs = RefereeCache(shard_doc)
+
+    # Anti-P0-1: for private holdout plans, verify pack manifest_sha256 and atomically record
+    # the pre-run evaluation ledger entry BEFORE started_at / calibration / sampling begins.
+    is_private_shard = bool(shard_doc.get("private_pack")) or any(
+        str(d.get("case_id", "")).startswith("priv_") for d in shard_doc.get("cells") or ()
+    )
+    pre_ledger_rec = None
+    pre_git_sha: str | None = None
+    pre_worker_sha: str | None = None
+    if is_private_shard:
+        from .provenance import ProvenanceError, ensure_eval_ledger_entry
+
+        pack = refs._get_private_pack()
+        raw_bid = shard_doc.get("release_batch_id") or (
+            shard_doc.get("provenance").get("release_batch_id")
+            if isinstance(shard_doc.get("provenance"), Mapping)
+            else None
+        )
+        if not isinstance(raw_bid, str) or not raw_bid.strip():
+            raise ProvenanceError("private holdout shard missing required release_batch_id before sampling")
+        pre_git_sha, pre_worker_sha = _extract_worker_provenance(
+            shard_doc.get("methods") or (),
+            shard_doc.get("budget"),
+            shards=(shard_doc,),
+        )
+        if pre_git_sha is None and shard_doc.get("numenomics_git_sha"):
+            pre_git_sha = str(shard_doc["numenomics_git_sha"])
+        if not pre_git_sha:
+            raise ProvenanceError(
+                "private holdout shard missing required numenomics_git_sha before pre-run ledger append"
+            )
+        pre_ledger_rec = ensure_eval_ledger_entry(
+            pack.pack_dir,
+            {
+                "release_batch_id": raw_bid.strip(),
+                "numenomics_git_sha": pre_git_sha,
+                "split": str(shard_doc.get("split") or pack.primary_split),
+                "plan_id": str(shard_doc["plan_id"]),
+                "pack_id": pack.pack_id,
+                "manifest_sha256": pack.manifest_sha256,
+                "shard": int(shard_doc.get("shard", 0)),
+                "phase": "pre_run",
+            },
+        )
+
+    started_at = datetime.now(timezone.utc).isoformat()
+
     with pinned_to([pair[0]]):
         before = probe()
     rows: list[dict[str, Any]] = []
     receipts: dict[int | str, Any] = {}
     for c in (Cell(**d) for d in shard_doc["cells"]):
-        # Original posteriordb Stan programs are identical across seeds.
-        key = c.case_id if c.case_id in ALL_PDB_CASE_IDS else c.block
+        # Original posteriordb / private pack Stan programs are identical across seeds.
+        key = c.case_id if (c.case_id in ALL_PDB_CASE_IDS or c.case_id.startswith("priv_")) else c.block
         if key not in receipts:
-            if c.case_id in ALL_PDB_CASE_IDS:
+            if c.case_id.startswith("priv_"):
+                receipts[key] = refs._get_private_target(c.case_id).materialize(wd / c.case_id)
+            elif c.case_id in ALL_PDB_CASE_IDS:
                 receipts[key] = get_posteriordb_target(c.case_id).materialize(wd / c.case_id)
             elif is_friends_v06_case(c.case_id):
                 receipts[key] = materialize_salted_friends_v06_bundle(c.case_id, salt, c.block, wd / f"block{c.block:04d}")
@@ -1730,6 +1925,8 @@ def run_worker(
         ts_utc = str(raw.get("timestamp_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
         row_sid = str(raw.get("session_id") or sid)
         row_sha = raw.get("engine_sha") or raw.get("numenomics_git_sha")
+        if c.case_id.startswith("priv_") and isinstance(raw, Mapping):
+            raw = {**raw, "_private_target": refs._get_private_target(c.case_id)}
         allow_over = bool((shard_doc.get("budget") or {}).get("package_defaults", False))
         row = score_cell(raw, rec, refs.get(c.case_id), allow_over_cap=allow_over, method=c.method)
         row.pop("_verdict", None)
@@ -1747,16 +1944,32 @@ def run_worker(
         })
     with pinned_to([pair[0]]):
         after = probe()
+    completed_at = datetime.now(timezone.utc).isoformat()
     drift = calibration_drift(before, after)
     numenomics_git_sha, worker_sha256 = _extract_worker_provenance(
         shard_doc.get("methods") or (),
         shard_doc.get("budget"),
         rows=rows,
     )
+    if numenomics_git_sha is None and pre_git_sha is not None:
+        numenomics_git_sha = pre_git_sha
+    if worker_sha256 is None and pre_worker_sha is not None:
+        worker_sha256 = pre_worker_sha
     if numenomics_git_sha:
         for r in rows:
             if not r.get("engine_sha") and _is_numenomics_method(str(r.get("method") or "")):
                 r["engine_sha"] = numenomics_git_sha
+    provenance_block: dict[str, Any] = {
+        "numenomics_git_sha": numenomics_git_sha,
+        "worker_sha256": worker_sha256,
+        "started_at": started_at,
+        "completed_at": completed_at,
+    }
+    if shard_doc.get("release_batch_id"):
+        provenance_block["release_batch_id"] = str(shard_doc["release_batch_id"])
+    if pre_ledger_rec is not None:
+        provenance_block["prior_private_eval_count"] = pre_ledger_rec.prior_private_eval_count
+        provenance_block["ledger_entry_sha256"] = pre_ledger_rec.entry_sha256
     return {
         "schema": SHARD_RESULT_SCHEMA,
         "plan_id": shard_doc["plan_id"],
@@ -1766,10 +1979,7 @@ def run_worker(
         "calibration": {"before_s": before, "after_s": after, "drift": drift, "limit": DRIFT_LIMIT},
         "quarantined": bool(drift > DRIFT_LIMIT),
         "runtime": _runtime_meta(),
-        "provenance": {
-            "numenomics_git_sha": numenomics_git_sha,
-            "worker_sha256": worker_sha256,
-        },
+        "provenance": provenance_block,
         "stan_build": MAKE_LOCAL.split(),
         "rows": rows,
     }
@@ -2196,6 +2406,11 @@ def collect(
     require_complete: bool = False,
     block_split_ref: bool = False,
     allow_peer_failures: bool | None = None,
+    enforce_release_batch: bool | None = None,
+    max_window_hours: float = 48.0,
+    shard_dir: Path | str | None = None,
+    seal_shards: bool = False,
+    expected_shard_files: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Merge shard results into a compact `run.json` document (including all block evidence).
 
@@ -2203,14 +2418,122 @@ def collect(
     `include_quarantined` (recorded in the document as `quarantine_policy`). Shard quarantine is
     always enforced from calibration drift as well as the shard flag, and per-row provenance
     (`session_id`, `engine_sha`, `timestamp_utc`) is preserved in `cell_provenance`.
+
+    For private holdout plans, ALL 4 provenance checks are enforced automatically and cannot be
+    bypassed: complete planned shard/cell coverage, single-session/single-SHA/`worker_sha256`
+    release batch validation, pre-run eval ledger verification, and write-once raw-shard seal
+    verification (`max_drift <= 0.15`), attaching a combined ``release_provenance`` receipt.
     """
     from .referee_v2 import N_SECRET_FUNCTIONALS, aggregate_reliability, rung_ladder
+
+    is_private_plan = bool(plan.get("private_pack")) or any(
+        str(c).startswith("priv_") for c in plan.get("case_ids") or ()
+    )
+    if is_private_plan and enforce_release_batch is False:
+        from .provenance import ProvenanceError
+
+        raise ProvenanceError("cannot disable release-batch provenance enforcement on private holdout plans")
+    do_enforce_batch = True if is_private_plan else bool(enforce_release_batch)
+
+    batch_report_dict: dict[str, Any] | None = None
+    release_provenance_receipt: dict[str, Any] | None = None
+    if do_enforce_batch:
+        from .provenance import (
+            ProvenanceError,
+            build_release_provenance_receipt,
+            compute_raw_shard_checksums,
+            find_eval_ledger_entry,
+            validate_release_batch,
+            verify_raw_shard_checksums,
+        )
+
+        expected_shards = list(range(int(plan.get("n_shards", len(shard_results))))) if is_private_plan else None
+        batch_report = validate_release_batch(
+            shard_results,
+            max_window_hours=max_window_hours,
+            expected_methods=plan.get("methods"),
+            expected_shards=expected_shards,
+            require_multi_peer=len(plan.get("methods") or ()) >= 2,
+            require_worker_sha256=True,
+        )
+        batch_report_dict = batch_report.to_dict()
+
+        if is_private_plan:
+            pack = _load_verified_private_pack(plan)
+            if shard_dir is None:
+                raise ProvenanceError(
+                    "private holdout collect() requires shard_dir with sealed raw_shard_checksums.json"
+                )
+            checksum_manifest = (
+                compute_raw_shard_checksums(shard_dir, expected_files=expected_shard_files)
+                if seal_shards
+                else verify_raw_shard_checksums(shard_dir, expected_files=expected_shard_files)
+            )
+            sealed_by_shard_idx: dict[int, Path] = {}
+            for fname, entry in checksum_manifest.files.items():
+                if entry.shard is not None:
+                    sealed_by_shard_idx[entry.shard] = checksum_manifest.checksums_path.parent / fname
+            collected_shard_indices = {int(sr["shard"]) for sr in shard_results if sr.get("shard") is not None}
+            if set(sealed_by_shard_idx) != collected_shard_indices:
+                raise ProvenanceError(
+                    f"collected shard indices {sorted(collected_shard_indices)} != "
+                    f"sealed raw_shard_checksums indices {sorted(sealed_by_shard_idx)}"
+                )
+            # Minor tightening 1: verify in-memory shard payloads match the sealed files byte/payload-for-payload.
+            for sr in shard_results:
+                sidx = int(sr["shard"])
+                sealed_path = sealed_by_shard_idx[sidx]
+                sealed_doc = json.loads(sealed_path.read_text(encoding="utf-8"))
+                if json.dumps(sr, sort_keys=True, separators=(",", ":"), default=_json_default) != json.dumps(
+                    sealed_doc, sort_keys=True, separators=(",", ":"), default=_json_default
+                ):
+                    raise ProvenanceError(
+                        f"in-memory shard {sidx} payload does not match sealed shard file {sealed_path.name}"
+                    )
+
+            # Blocker 2: verify every shard carries matching ledger_entry_sha256 and recorded_at <= batch_start!
+            shard_ledger_shas: set[str] = set()
+            for idx, sr in enumerate(shard_results):
+                prov = sr.get("provenance") if isinstance(sr.get("provenance"), Mapping) else {}
+                lsha = prov.get("ledger_entry_sha256")
+                if not isinstance(lsha, str) or not lsha.strip():
+                    raise ProvenanceError(f"private shard[{idx}] missing provenance.ledger_entry_sha256")
+                shard_ledger_shas.add(lsha.strip().lower())
+            if len(shard_ledger_shas) != 1:
+                raise ProvenanceError(
+                    f"mixed provenance.ledger_entry_sha256 across shards: {sorted(shard_ledger_shas)}"
+                )
+            ledger_sha = next(iter(shard_ledger_shas))
+            ledger_record = find_eval_ledger_entry(
+                pack.pack_dir,
+                release_batch_id=batch_report.release_batch_id,
+                numenomics_git_sha=batch_report.numenomics_git_sha,
+                split=plan.get("split"),
+                plan_id=str(plan["plan_id"]),
+                manifest_sha256=pack.manifest_sha256,
+                ledger_entry_sha256=ledger_sha,
+                batch_start_at=batch_report.window_start,
+            )
+            release_provenance_receipt = build_release_provenance_receipt(
+                ledger_record=ledger_record,
+                batch_report=batch_report,
+                checksum_manifest=checksum_manifest,
+                pack_summary=pack.summary_dict(),
+            )
 
     for sr in shard_results:
         if sr.get("plan_id") != plan["plan_id"]:
             raise ValueError(f"shard result for plan {sr.get('plan_id')} does not match plan {plan['plan_id']}")
-    strict = require_complete or bool(plan["budget"].get("package_defaults", False))
-    permit_peer_failures = (not require_complete) if allow_peer_failures is None else bool(allow_peer_failures)
+    strict = require_complete or is_private_plan or bool(plan["budget"].get("package_defaults", False))
+    if is_private_plan and allow_peer_failures is True:
+        from .provenance import ProvenanceError
+
+        raise ProvenanceError("cannot permit peer failures on private holdout plans")
+    permit_peer_failures = (
+        (not (require_complete or is_private_plan))
+        if allow_peer_failures is None
+        else bool(allow_peer_failures)
+    )
     block_split_ref = block_split_ref or _uses_block_references(plan)
     planned = {c["cell_id"]: c for c in plan["cells"]}
     rows: list[dict[str, Any]] = []
@@ -2499,6 +2822,17 @@ def collect(
         doc["cell_provenance"] = cell_provenance
     if block_split_ref:
         doc["budget"]["block_split_ref"] = True
+    if plan.get("private_pack"):
+        pp = plan["private_pack"]
+        doc["private_pack"] = {
+            k: pp[k]
+            for k in ("pack_id", "pack_version", "manifest_sha256", "salted")
+            if k in pp
+        }
+    if batch_report_dict is not None:
+        doc["release_batch"] = batch_report_dict
+    if release_provenance_receipt is not None:
+        doc["release_provenance"] = release_provenance_receipt
     result = enforce_size(doc, limit=max_bytes) if max_bytes is not None else doc
     verify_quarantine_integrity(result)
     if strict:

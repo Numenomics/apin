@@ -109,3 +109,8 @@ def test_integrity_rejects_duplicate_manifest_and_orphan_references(tmp_path: Pa
     assert any("duplicate model id" in p for p in problems)
     assert any("orphan.json" in p for p in problems)
     assert any("orphan_half.json" in p for p in problems)
+
+
+def test_integrity_zero_leak_guard_passes_on_public_repo() -> None:
+    mod = _load_integrity_mod()
+    assert mod.check_private_holdout_zero_leak() == []
