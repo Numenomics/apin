@@ -27,6 +27,7 @@ RELEASE_ID = "v3-arena-v1"
 # Cascade engine commit -> (release, date its cells were published). Artifacts carry the
 # commit; their `cascade_version` diagnostic lags patch releases (v0.6.2 workers report 0.6.0).
 CASCADE_RELEASES = {
+    "bcc1771": ("v0.8.0", "2026-12-29T00:00:00Z"),
     "58d46c2": ("v0.7.2", "2026-12-23T20:00:00Z"),
     "7180f2f": ("v0.7.1", "2026-12-23T10:00:00Z"),
     "94a5807": ("v0.7.0", "2026-12-22T13:00:00Z"),

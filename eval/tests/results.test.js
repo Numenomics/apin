@@ -40,6 +40,7 @@ const {
   pairedRisk,
   cleanRuns,
 } = require("../web/results.js");
+const v080 = require("../web/data/releases/v0.8.0.json");
 const v072 = require("../web/data/releases/v0.7.2.json");
 const v072PrismSbi = require("../web/data/releases/v0.7.2_prism_sbi.json");
 const v072PfnPpd = require("../web/data/releases/v0.7.2_pfn_ppd.json");
@@ -366,17 +367,49 @@ test("v0.7.2 friends split into 110 applied/textbook rows and 60 BNN predictions
   }
 });
 
-test("release index defaults to v0.7.2 with v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
-  assert.equal(manifest.releases.length, 7);
+test("release index defaults to v0.8.0 with v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
+  assert.equal(manifest.releases.length, 8);
   const [latest, ...archived] = manifest.releases;
-  assert.equal(manifest.default_rev, "v0.7.2");
+  assert.equal(manifest.default_rev, "v0.8.0");
   assert.equal(manifest.baseline_rev, undefined);
-  assert.equal(latest.rev, "v0.7.2");
+  assert.equal(latest.rev, "v0.8.0");
   assert.equal(latest.archived, false);
-  assert.deepEqual(archived.map((r) => r.rev), ["v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
+  assert.deepEqual(archived.map((r) => r.rev), ["v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
   assert.ok(archived.every((r) => r.archived === true));
   assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
-  assert.deepEqual(latest.summary, v072.summary);
+  assert.deepEqual(latest.summary, v080.summary);
+});
+
+test("v0.8.0 exports all 32 CPU + 3 GPU targets, 9 locked OOD models, BNN predictions, full_native, and cascade versions", () => {
+  assert.equal(v080.rev, "v0.8.0");
+  assert.equal(v080.provenance.engine.numenomics_git_sha.slice(0, 7), "bcc1771");
+  assert.equal(v080.paper_evals.n_targets, 35);
+  assert.equal(v080.paper_evals.n_ood_targets, 9);
+  assert.equal(v080.paper_evals.n_seeds, 4);
+  const v080Rows = benchmarkRows(v080);
+  const bySection = Object.fromEntries(
+    ["synthetic", "posteriordb", "applied", "bnn", "gpu"].map((s) => [s, v080Rows.filter((r) => sectionOf(r) === s).length]),
+  );
+  assert.deepEqual(bySection, { synthetic: 5, posteriordb: 15, applied: 10, bnn: 2, gpu: 3 });
+  assert.deepEqual(
+    ownMethods(v080Rows.filter((r) => r.suite < 2)).map(({ id, name, mark }) => [id, name, mark]),
+    [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]],
+  );
+  // BNN predictive scores are present and render the held-out Predictions section.
+  const bnnHtml = viewer(bundle("v0.8.0"))("bnn");
+  assert.match(bnnHtml, /<h2>Predictions<\/h2>/);
+  assert.match(bnnHtml, /<h2>Benchmarks from the papers<\/h2>/);
+  // Full-native zero-C++ 26-model block + radon_varying_slopes showcase.
+  assert.equal(v080.full_native.n_models, 26);
+  assert.equal(v080.full_native.n_ok, 104);
+  assert.equal(v080.full_native.n_cells, 104);
+  assert.equal(v080.full_native.radon_varying_slopes_showcase.case_id, "radon_varying_slopes");
+  // Cascade versions companion includes v0.7.2-whitebox, v0.8.0-blackbox, and v0.8.0.
+  const v080Versions = require("../web/data/releases/v0.8.0_cascade_versions.json");
+  assert.equal(v080Versions.latest, "v0.8.0");
+  const vids = v080Versions.versions.map((v) => v.id);
+  assert.ok(vids.includes("v0.7.2-whitebox") && vids.includes("v0.8.0-blackbox") && vids.includes("v0.8.0"));
+  assert.equal(vids.at(-1), "v0.8.0");
 });
 
 test("restoreArchive reassembles split atlas cell payloads cleanly", () => {

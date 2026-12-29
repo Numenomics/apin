@@ -4,11 +4,11 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 
 ## Releases
 
-**Numenomics v0.7.2 (`v0.7.2.json`)** reads measured 8-block dual-mode (`numenomics` white-box hero + `cascade_v06_blackbox` peer) evaluation studies from `flywheel/baselines/` (recording ordinary bulk/tail ESS alongside Bias-ESS), with `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
-- **Cascade**: `cpu-1` (20 targets), `cpu-4` (37 targets including 4 applied hierarchical/GP models, 7 textbook applied models from `sota_bakeoff_friends_v06_v072.json`, 3 classification BNN models, 3 regression BNN models from `sota_bakeoff_bnn.json` plus `bnn_protocol.json`, and 8 `posteriordb` models), and GPU workloads (`gpu-T4` lane on RTX 5090).
-- **Cascade versions (`v0.7.2_cascade_versions.json`)**: Paired comparison of Cascade `v0.2.0` through `v0.5.3`, `v0.6.0`, `v0.6.2`, `v0.7.0`, `v0.7.1`, `v0.7.2-blackbox`, and `v0.7.2` against `nutpie`.
-- **Prism (`v0.7.2_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
-- **Epistemic PFN (`v0.7.2_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
+**Numenomics v0.8.0 (`v0.8.0.json`)** exports the verified 32-model (`bcc1771`) 7-split dual-mode (`numenomics` white-box + `cascade_v06_blackbox` black-box) CPU evaluation suite alongside 7 peers (`nutpie`, `walnutpie`, `cmdstan_diag_e`, `cmdstan_dense_e`, `stanli`, `numpyro`, `blackjax_smc`) and 26-model zero-C++ `.num` `full_native` benchmarks from `flywheel/baselines/sota_bakeoff_v08_*.json`, with `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
+- **Cascade**: `cpu-4` (32 models across `v08_dev` 5, `v08_posteriordb` 6, `v08_posteriordb_holdout` 2, `v08_orthogonal` 7, `v08_applied` 3, `v08_applied_v06` 7, `v08_bnn` 2; 4 seeds × 4,000 draws; 9 locked canary/holdout models), 26 `.num` `full_native` models + `radon_varying_slopes` structural showcase, and GPU workloads (`gpu-T4` lane on RTX 5090).
+- **Cascade versions (`v0.8.0_cascade_versions.json`)**: Paired comparison of Cascade `v0.2.0` through `v0.7.2`, `v0.8.0-blackbox`, and `v0.8.0` against `nutpie`.
+- **Prism (`v0.8.0_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
+- **Epistemic PFN (`v0.8.0_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
 
 Use `--require-complete` on the release exporter to require all four `posteriordb` studies and both BNN documents below, and to check seed coverage before publication.
 
@@ -60,6 +60,7 @@ Rules the page keeps:
 Run from the `apin` repository root:
 
 ```bash
+python3 eval/scripts/export_v08_apin_release.py --check
 python3 eval/scripts/export_v05_apin_release.py --check
 node --test eval/tests/results.test.js
 python3 -m unittest discover -s eval/tests

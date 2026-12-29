@@ -818,6 +818,8 @@ def test_suite_snapshot_projects_measured_cases_and_hardware():
 
     assert export.canonical_method("numenomics", "cc4df62", {}) == "numenomics_sota_v050"
     assert export.canonical_method("numenomics:/new/worker", "9b07f01", {}) == "numenomics_cascade_v052"
+    assert export.canonical_method("numenomics_whitebox:/new/worker", "bcc1771", {"cascade_version": "0.8.0"}) == "numenomics_cascade_v080_whitebox"
+    assert export.canonical_method("numenomics_blackbox:/new/worker", "bcc1771", {"cascade_version": "0.8.0"}) == "numenomics_cascade_v080_blackbox"
     assert export.canonical_method("numenomics_whitebox:/new/worker", "58d46c2", {"cascade_version": "0.7.2"}) == "numenomics_cascade_v072_whitebox"
     assert export.canonical_method("numenomics_blackbox:/new/worker", "58d46c2", {"cascade_version": "0.7.2"}) == "numenomics_cascade_v072_blackbox"
     assert export.canonical_method("numenomics_whitebox:/new/worker", "7180f2f", {"cascade_version": "0.7.1"}) == "numenomics_cascade_v071_whitebox"

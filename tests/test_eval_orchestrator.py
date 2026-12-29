@@ -797,3 +797,36 @@ def test_is_clean_stan_import_refusal_rejects_compile_and_parse_errors() -> None
     )
     assert not _is_clean_stan_import_refusal(1, "stan-import failed: compile error in lower.rs\n")
     assert not _is_clean_stan_import_refusal(1, "")
+
+
+def test_package_defaults_preserves_explicit_positive_peer_timeout_seconds() -> None:
+    """Under package_defaults=True, explicit positive peer/max timeout is preserved while omitted defaults stay 0.0."""
+    # Omitted timeout stays 0.0 (no timeout).
+    p_default = co.make_plan(("exact_bimodal_2d",), ["nutpie"], n_seeds=1, budget={"package_defaults": True})
+    assert p_default["budget"]["peer_timeout_seconds"] == 0.0
+    assert p_default["budget"]["max_seconds"] == 0.0
+    assert p_default["budget"]["max_evaluations"] == 0
+    assert p_default["budget"]["peer_max_evals"] == 0
+
+    # Explicit positive peer_timeout_seconds is preserved.
+    p_peer_to = co.make_plan(
+        ("exact_bimodal_2d",),
+        ["nutpie"],
+        n_seeds=1,
+        budget={**co.sota_bakeoff_budget(4), "peer_timeout_seconds": 1800.0},
+    )
+    assert p_peer_to["budget"]["package_defaults"] is True
+    assert p_peer_to["budget"]["max_seconds"] == 0.0
+    assert p_peer_to["budget"]["peer_timeout_seconds"] == 1800.0
+    cb = co.CellBudget.from_plan(p_peer_to, co.shard_cells(p_peer_to, 0)[0], (0, None))
+    assert cb.peer_timeout_seconds == 1800.0
+
+    # Explicit positive max_seconds via sota_bakeoff_budget(4, max_seconds=1800.0) also preserves peer_timeout_seconds.
+    p_max_s = co.make_plan(
+        ("exact_bimodal_2d",),
+        ["nutpie"],
+        n_seeds=1,
+        budget=co.sota_bakeoff_budget(4, max_seconds=1800.0),
+    )
+    assert p_max_s["budget"]["max_seconds"] == 0.0
+    assert p_max_s["budget"]["peer_timeout_seconds"] == 1800.0

@@ -1,0 +1,81 @@
+{
+  "case_id": "radon_varying_slopes",
+  "seeds": [
+    {
+      "seed": 0,
+      "status": "ok",
+      "wall_seconds": 0.25590109000040684,
+      "compile_seconds": 0.000986567,
+      "warmup_seconds": 0.064699961,
+      "sampling_seconds": 0.058599067000000005,
+      "evals": 50590,
+      "original_dim": 176,
+      "reduced_dim": 6,
+      "passes_fired": [
+        "pass2:sufficient_stats",
+        "pass4:logquad.block_diag_mv_eliminate",
+        "pass6:bijectors"
+      ],
+      "certificates_verified": 1,
+      "divergences": 0,
+      "kernel": "AdaptiveWalnuts"
+    },
+    {
+      "seed": 1,
+      "status": "ok",
+      "wall_seconds": 0.25214114699338097,
+      "compile_seconds": 0.001046997,
+      "warmup_seconds": 0.059405839,
+      "sampling_seconds": 0.067380007,
+      "evals": 51692,
+      "original_dim": 176,
+      "reduced_dim": 6,
+      "passes_fired": [
+        "pass2:sufficient_stats",
+        "pass4:logquad.block_diag_mv_eliminate",
+        "pass6:bijectors"
+      ],
+      "certificates_verified": 1,
+      "divergences": 0,
+      "kernel": "AdaptiveWalnuts"
+    },
+    {
+      "seed": 2,
+      "status": "ok",
+      "wall_seconds": 0.243945010995958,
+      "compile_seconds": 0.000951648,
+      "warmup_seconds": 0.060021758,
+      "sampling_seconds": 0.056801751000000004,
+      "evals": 47430,
+      "original_dim": 176,
+      "reduced_dim": 6,
+      "passes_fired": [
+        "pass2:sufficient_stats",
+        "pass4:logquad.block_diag_mv_eliminate",
+        "pass6:bijectors"
+      ],
+      "certificates_verified": 1,
+      "divergences": 0,
+      "kernel": "AdaptiveWalnuts"
+    },
+    {
+      "seed": 3,
+      "status": "ok",
+      "wall_seconds": 0.24588164599845186,
+      "compile_seconds": 0.000972008,
+      "warmup_seconds": 0.063563354,
+      "sampling_seconds": 0.057108255999999996,
+      "evals": 48612,
+      "original_dim": 176,
+      "reduced_dim": 6,
+      "passes_fired": [
+        "pass2:sufficient_stats",
+        "pass4:logquad.block_diag_mv_eliminate",
+        "pass6:bijectors"
+      ],
+      "certificates_verified": 1,
+      "divergences": 0,
+      "kernel": "AdaptiveWalnuts"
+    }
+  ]
+}

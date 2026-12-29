@@ -267,7 +267,9 @@ def make_plan(
     if block_split_ref or is_pdb_split:
         bud["block_split_ref"] = True
     if bud.get("package_defaults"):
-        bud.update(max_evaluations=0, peer_max_evals=0, max_seconds=0.0, peer_timeout_seconds=0.0)
+        raw_bud = budget or {}
+        eff_peer_to = max(0.0, float(raw_bud.get("peer_timeout_seconds") or raw_bud.get("max_seconds") or 0.0))
+        bud.update(max_evaluations=0, peer_max_evals=0, max_seconds=0.0, peer_timeout_seconds=eff_peer_to)
     if int(bud["n_chains"]) < 1 or int(bud["threads"]) < 1:
         raise ValueError(f"budget n_chains and threads must be >= 1, got {bud['n_chains']} / {bud['threads']}")
     if int(bud["peer_max_evals"]) > 0:
