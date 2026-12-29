@@ -20,8 +20,10 @@ import {
   FLAG_STATES,
   HARDWARE_PROFILES,
   ID_RULE,
+  isArchivedView,
   isChallengeSuite,
   isCompatibleContract,
+  V08_HEADLINE_SUITES,
   LIMITS,
   OPEN_ENDED_FAILURE_FLOOR,
   LOCKED_STATES,
@@ -67,6 +69,7 @@ import {
   deserializeSubmission,
   getSubmissionLineage,
   getSubmissionRow,
+  isOfficialRecordEligible,
   likePattern,
   orderSqlFor,
   parseCodexRefs,
@@ -105,7 +108,7 @@ function extractLeaderComparableScore(
   leaderPrimary: number,
   leaderMetricsJson: string | null
 ): number {
-  if (arena !== "posterior" || suite !== "frontier") return leaderPrimary;
+  if (arena !== "posterior" || (suite !== "frontier" && !V08_HEADLINE_SUITES.has(suite))) return leaderPrimary;
   const metrics = parseJsonSafe<Record<string, unknown> | null>(leaderMetricsJson, null);
   if (!metrics) return leaderPrimary;
   const oe = metrics.open_ended;
@@ -144,6 +147,11 @@ async function evaluateFrontierVerificationNeed(
   }
 ): Promise<{ queue: boolean; reason: string }> {
   if (opts.requestVerification) return { queue: true, reason: "explicit_verification_request" };
+  // Official record gate: silent_fail / flagged runs MUST NOT claim official frontier or niche records.
+  const claimedMetricsPre = parseJsonSafe<Record<string, unknown> | null>(opts.effectiveClaimedMetrics, null);
+  if (!isOfficialRecordEligible(null, claimedMetricsPre)) {
+    return { queue: false, reason: "ineligible_reliability" };
+  }
   if (opts.claimedPairedCiLo !== null && opts.claimedPairedCiLo > 0) {
     return { queue: true, reason: "paired_win_claim" };
   }
@@ -183,7 +191,7 @@ async function evaluateFrontierVerificationNeed(
     return { queue: true, reason: "frontier_claim" };
   }
 
-  if (opts.arena === "posterior" && opts.suite === "frontier" && opts.claimedPrimary > -4.0) {
+  if (opts.arena === "posterior" && (opts.suite === "frontier" || V08_HEADLINE_SUITES.has(opts.suite)) && opts.claimedPrimary > -4.0) {
     const claimedMetricsObj = parseJsonSafe<Record<string, unknown> | null>(opts.effectiveClaimedMetrics, null);
     const claimedNiches =
       deriveNicheScoresFromMetrics(claimedMetricsObj) ??
@@ -667,7 +675,9 @@ export const opProgression: Op = async ({ env }, args) => {
                 decision, state, verification_tier,
                 primary_score, claimed_primary_score, claimed_wall_s,
                 s_exploratory, s_standard, s_precision,
-                wall_s_median, frontier_step, delta_summary, method_summary, created_at${caseColumns}
+                wall_s_median, rhat, ess_bulk, ess_tail, divergences, diag_clean, reliability,
+                compile_s, warmup_s, sample_s, ebfmi,
+                frontier_step, delta_summary, method_summary, created_at${caseColumns}
          FROM submissions
          WHERE arena = ? AND hardware_profile = ? AND suite = ? AND ${SUITE_VIEW_SQL} AND state <> 'retracted' ${afterSql}
          ORDER BY created_at ASC, id ASC
@@ -741,6 +751,17 @@ export const opProgression: Op = async ({ env }, args) => {
       s_standard: toFiniteNumber(r.s_standard),
       s_precision: toFiniteNumber(r.s_precision),
       wall_s_median: toFiniteNumber(r.wall_s_median),
+      rhat: toFiniteNumber(r.rhat),
+      ess_bulk: toFiniteNumber(r.ess_bulk),
+      ess_tail: toFiniteNumber(r.ess_tail),
+      divergences: toFiniteNumber(r.divergences),
+      diag_clean: toFiniteNumber(r.diag_clean),
+      reliability: toNullableString(r.reliability),
+      official_record_eligible: isOfficialRecordEligible(toNullableString(r.reliability), null),
+      compile_s: toFiniteNumber(r.compile_s),
+      warmup_s: toFiniteNumber(r.warmup_s),
+      sample_s: toFiniteNumber(r.sample_s),
+      ebfmi: toFiniteNumber(r.ebfmi),
       step: Number(r.frontier_step) === 1,
       parents: parentsByChild.get(String(r.id)) ?? [],
       delta_summary: (r.delta_summary as string | null) ?? null,
@@ -1108,6 +1129,18 @@ export const opPostSubmission: Op = async (ctx, args) => {
   const releaseId = toNullableString(args.release_id) ?? V3_RELEASE_ID;
 
   if (!suite) return out(400, { error: "missing_field", field: "suite" });
+  if (!isAdmin && isArchivedView(arena, hardwareProfile, suite)) {
+    return out(403, {
+      error: "archived_suite",
+      arena,
+      hardware_profile: hardwareProfile,
+      suite,
+      detail:
+        hardwareProfile === "cpu-N" && suite === "frontier"
+          ? "legacy posterior/cpu-N/frontier is read-only archived for v0.7.2 provenance; submit multicore contenders to suite='frontier_v08'"
+          : "archived split studies are read-only",
+    });
+  }
   if (!isChallengeSuite(arena, suite)) return out(400, { error: "invalid_challenge_suite", arena, suite });
   if (!method) return out(400, { error: "missing_field", field: "method" });
   if (!methodSummary) {
@@ -1541,7 +1574,10 @@ export const opPostSubmission: Op = async (ctx, args) => {
              claimed_bias_ess_per_1k_evals = ?,
              primary_score = ?, s_exploratory = ?, s_standard = ?, s_precision = ?,
              score_se = ?, n_replicates = ?, wall_s_median = ?, evals_median = ?,
-             t_train_s = ?, t_infer_s = ?, metrics_json = ?, eval_digest = ?,
+             t_train_s = ?, t_infer_s = ?,
+             rhat = ?, ess_bulk = ?, ess_tail = ?, divergences = ?, diag_clean = ?, reliability = ?,
+             compile_s = ?, warmup_s = ?, sample_s = ?, ebfmi = ?,
+             metrics_json = ?, eval_digest = ?,
              incumbent_id = ?, incumbent_sha256 = ?,
              paired_log_ratio_median = ?, paired_log_ratio_ci_lo = ?, paired_log_ratio_ci_hi = ?,
              paired_vs_nutpie_median = ?, paired_vs_nutpie_ci_lo = ?, paired_vs_nutpie_ci_hi = ?,
@@ -1574,6 +1610,16 @@ export const opPostSubmission: Op = async (ctx, args) => {
           vf ? vf.evals_median : existing.evals_median,
           vf ? vf.t_train_s : existing.t_train_s,
           vf ? vf.t_infer_s : existing.t_infer_s,
+          vf ? vf.rhat : (existing.rhat ?? null),
+          vf ? vf.ess_bulk : (existing.ess_bulk ?? null),
+          vf ? vf.ess_tail : (existing.ess_tail ?? null),
+          vf ? vf.divergences : (existing.divergences ?? null),
+          vf ? vf.diag_clean : (existing.diag_clean ?? null),
+          vf ? vf.reliability : (existing.reliability ?? null),
+          vf ? vf.compile_s : (existing.compile_s ?? null),
+          vf ? vf.warmup_s : (existing.warmup_s ?? null),
+          vf ? vf.sample_s : (existing.sample_s ?? null),
+          vf ? vf.ebfmi : (existing.ebfmi ?? null),
           effectiveMetrics,
           vf ? vf.eval_digest : existing.eval_digest,
           vp && vp.incumbent_id_provided ? vp.incumbent_id : existing.incumbent_id,
@@ -1625,14 +1671,17 @@ export const opPostSubmission: Op = async (ctx, args) => {
              claimed_bias_ess_per_1k_evals,
              primary_score, s_exploratory, s_standard, s_precision,
              score_se, n_replicates, wall_s_median, evals_median,
-             t_train_s, t_infer_s, metrics_json, eval_digest,
+             t_train_s, t_infer_s,
+             rhat, ess_bulk, ess_tail, divergences, diag_clean, reliability,
+             compile_s, warmup_s, sample_s, ebfmi,
+             metrics_json, eval_digest,
              incumbent_id, incumbent_sha256,
              paired_log_ratio_median, paired_log_ratio_ci_lo, paired_log_ratio_ci_hi,
              paired_vs_nutpie_median, paired_vs_nutpie_ci_lo, paired_vs_nutpie_ci_hi,
              bias_ess_per_1k_evals, verification_tier, community_verified_at,
              failure_mode,
              state, verified_by, verified_at, frontier_step, write_nonce, created_at, updated_at
-           ) VALUES (${placeholders(77)})`
+           ) VALUES (${placeholders(87)})`
         )
         .bind(
           id, arena, outputContract, accessContract, workload, hardwareProfile,
@@ -1658,6 +1707,16 @@ export const opPostSubmission: Op = async (ctx, args) => {
           vf?.evals_median ?? null,
           vf?.t_train_s ?? null,
           vf?.t_infer_s ?? null,
+          vf?.rhat ?? null,
+          vf?.ess_bulk ?? null,
+          vf?.ess_tail ?? null,
+          vf?.divergences ?? null,
+          vf?.diag_clean ?? null,
+          vf?.reliability ?? null,
+          vf?.compile_s ?? null,
+          vf?.warmup_s ?? null,
+          vf?.sample_s ?? null,
+          vf?.ebfmi ?? null,
           vf?.metrics_json ?? null,
           vf?.eval_digest ?? null,
           vp?.incumbent_id ?? null,

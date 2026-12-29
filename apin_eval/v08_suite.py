@@ -19,6 +19,22 @@ while defining the pruned and refreshed v0.8 headline boards:
     separate 176D correlated-LKJ showcase `models/num/radon_varying_slopes.num`),
     `pdb_bym2_offset_only` (3845D spatial ICAR + soft zero-sum, scored on its canonical 43D
     global-hyperparameter + 20-tract `theta`/`phi` subspace).
+
+**Target-count & lane reconciliation (canonical single source of truth):**
+- `V08_PUBLIC_CASE_IDS` (**30 targets**): `v08_dev` (5) + `v08_applied` (3) + `v08_applied_v06` (7)
+  + `v08_bnn` (2) + `v08_posteriordb` (6) + `v08_orthogonal` (7, **public** on `frontier_v08`;
+  historically tagged `transfer_ood: true` in `v0.8.0.json`, NOT a sealed holdout).
+- `V08_SEALED_HOLDOUT_CASE_IDS` (**8 targets**): `v08_val` (3) + `v08_holdout` (3)
+  + `v08_posteriordb_holdout` (2: `pdb_lotka_volterra`, `pdb_radon_variable_intercept_slope_noncentered`).
+- `V08_ALL_ACTIVE_CASE_IDS` (**38 targets**): 30 public + 8 sealed holdouts (official `frontier_v08` /
+  `v08_frontier` verification panel).
+- `V08_SNAPSHOT_CASE_IDS` (**32 targets**): 30 public + 2 `v08_posteriordb_holdout` targets exported in
+  the `v0.8.0` `cpu-N` (`cpu-4`) release snapshot (`flywheel/public/data/boards/posterior__cpu-N__frontier_v08.json`).
+- `V08_FAST_PUBLIC_CASE_IDS` (**27 targets**, `frontier_v08_fast`): 1-core tractable fast subset
+  excluding `V08_FAST_EXCLUDED_CASE_IDS` (`pdb_bym2_offset_only`, `friends_breast_cancer_bnn`,
+  `friends_pk_ode_hier`) where black-box `v0.8.0.json` walltimes reached ~11s / 47–205s / 16–32s;
+  on `frontier_v08` (`cpu-N`), 30s-cap eligibility on heavy BNN/ODE models is piloted/verified before
+  locking hard caps.
 """
 
 from __future__ import annotations
@@ -118,6 +134,72 @@ V08_SEALED_HOLDOUT_CASE_IDS: tuple[str, ...] = (
 )
 V08_ALL_ACTIVE_CASE_IDS: tuple[str, ...] = V08_PUBLIC_CASE_IDS + V08_SEALED_HOLDOUT_CASE_IDS
 
+# Reconciles the 32-target v0.8.0 cpu-N release snapshot (30 public + 2 posteriordb holdout)
+# with the 30-public / 38-total autoresearch panel (`V08_PUBLIC_CASE_IDS` + `V08_SEALED_HOLDOUT_CASE_IDS`).
+V08_SNAPSHOT_CASE_IDS: tuple[str, ...] = V08_PUBLIC_CASE_IDS + V08_PDB_HOLDOUT_CASE_IDS
+
+# 1-core tractable fast v0.8 suite (`frontier_v08_fast`): excludes heavy BNN/ODE/spatial targets
+# where v0.8.0 black-box walltimes reached ~11s (`pdb_bym2_offset_only`), 16–32s
+# (`friends_pk_ode_hier`), and 47–205s (`friends_breast_cancer_bnn`).
+V08_FAST_EXCLUDED_CASE_IDS: tuple[str, ...] = (
+    "pdb_bym2_offset_only",
+    "friends_breast_cancer_bnn",
+    "friends_pk_ode_hier",
+)
+V08_FAST_PUBLIC_CASE_IDS: tuple[str, ...] = tuple(
+    cid for cid in V08_PUBLIC_CASE_IDS if cid not in V08_FAST_EXCLUDED_CASE_IDS
+)
+
+# Canonical lane budgets (note: on `frontier_v08` / `cpu-N`, 30s-cap eligibility on heavy
+# BNN/ODE models is piloted and verified before locking hard per-target caps).
+V08_BUDGET_DEFAULTS: dict[str, object] = {
+    "hardware_profile": "cpu-N",
+    "threads": 4,
+    "max_seconds": 30.0,
+    "max_evaluations": 200_000,
+    "heavy_cap_policy": "piloted_before_lock",
+}
+V08_FAST_BUDGET_DEFAULTS: dict[str, object] = {
+    "hardware_profile": "cpu-1",
+    "threads": 1,
+    "max_seconds": 15.0,
+    "max_evaluations": 100_000,
+    "excluded_case_ids": V08_FAST_EXCLUDED_CASE_IDS,
+}
+
+V08_CASE_NICHES: dict[str, tuple[str, ...]] = {
+    "exact_multimodal_4d": ("multimodal",),
+    "exact_student_t_4d": ("heavy_tail",),
+    "exact_funnel_10d": ("funnel",),
+    "ill_cond_gaussian_100d": ("stiff_high_d",),
+    "student_t_mix_10d": ("multimodal", "heavy_tail"),
+    "friends_ordinal_j5_k4": ("glmm_non_gaussian",),
+    "friends_hmetad_sdt": ("glmm_non_gaussian",),
+    "friends_gp_lengthscale_funnel": ("funnel",),
+    "friends_horseshoe_sparse": ("funnel", "stiff_high_d"),
+    "friends_pk_ode_hier": ("funnel", "stiff_high_d"),
+    "friends_meas_error_missing": ("stiff_high_d",),
+    "friends_dyadic_network": ("glmm_non_gaussian", "stiff_high_d"),
+    "friends_weibull_survival": ("glmm_non_gaussian",),
+    "friends_mrp_crossed_logistic": ("glmm_non_gaussian",),
+    "friends_hmm_regime": ("multimodal", "glmm_non_gaussian"),
+    "bnn_diabetes_tanh3": ("glmm_non_gaussian",),
+    "friends_breast_cancer_bnn": ("glmm_non_gaussian", "stiff_high_d"),
+    "pdb_eight_schools_centered": ("funnel",),
+    "pdb_eight_schools_noncentered": ("funnel",),
+    "pdb_garch11": ("heavy_tail",),
+    "pdb_low_dim_gauss_mix": ("multimodal",),
+    "pdb_diamonds": ("stiff_high_d",),
+    "pdb_bym2_offset_only": ("stiff_high_d",),
+    "pdb_varying_intercepts": ("glmm_non_gaussian",),
+    "pdb_stochastic_volatility": ("funnel", "stiff_high_d"),
+    "pdb_roaches_zinb": ("glmm_non_gaussian", "heavy_tail"),
+    "pdb_r2d2m2_multilevel": ("funnel", "glmm_non_gaussian"),
+    "pdb_gdsem_heteroscedastic": ("funnel", "stiff_high_d"),
+    "pdb_mv_regression_lkj": ("stiff_high_d",),
+    "pdb_multinomial_hier": ("glmm_non_gaussian",),
+}
+
 
 @dataclass(frozen=True)
 class V08BoardSpec:
@@ -131,6 +213,16 @@ class V08BoardSpec:
 
 
 V08_HEADLINE_BOARDS: tuple[V08BoardSpec, ...] = (
+    # Canonical #135 flagship & split boards (`frontier_v08` / `frontier_v08_*`)
+    V08BoardSpec("frontier_v08", "Cascade v0.8.0 General Posterior Headline (30 public / 38 sealed)", V08_PUBLIC_CASE_IDS, "generalist", True),
+    V08BoardSpec("frontier_v08_fast", "Cascade v0.8.0 Fast 1-Core Headline (27 tractable public)", V08_FAST_PUBLIC_CASE_IDS, "generalist", True),
+    V08BoardSpec("frontier_v08_dev", "v0.8 Structural Dev (5D–100D)", V08_DEV_CASE_IDS, "multimodal"),
+    V08BoardSpec("frontier_v08_applied", "v0.8 Applied Classical (Ordinal / SDT / GP)", V08_APPLIED_CASE_IDS, "ordinal"),
+    V08BoardSpec("frontier_v08_applied_v06", "v0.8 Textbook Compute-Bound (7 models)", V08_APPLIED_V06_CASE_IDS, "funnel"),
+    V08BoardSpec("frontier_v08_bnn", "v0.8 Bayesian Neural Networks (2 models)", V08_BNN_CASE_IDS, "bnn"),
+    V08BoardSpec("frontier_v08_posteriordb", "v0.8 PosteriorDB Public (6 models)", V08_PDB_PUBLIC_CASE_IDS, "hierarchical"),
+    V08BoardSpec("frontier_v08_orthogonal", "v0.8 Orthogonal Corpus (7 models)", V08_ORTHOGONAL_CASE_IDS, "multivariate"),
+    # Backwards-compatible `v08_*` aliases
     V08BoardSpec("v08_dev", "v0.8 Structural Dev (5D–100D)", V08_DEV_CASE_IDS, "multimodal"),
     V08BoardSpec("v08_applied", "v0.8 Applied Classical (Ordinal / SDT / GP)", V08_APPLIED_CASE_IDS, "ordinal"),
     V08BoardSpec("v08_applied_v06", "v0.8 Textbook Compute-Bound (7 models)", V08_APPLIED_V06_CASE_IDS, "funnel"),
@@ -152,7 +244,12 @@ __all__ = [
     "V08_APPLIED_CASE_IDS",
     "V08_APPLIED_V06_CASE_IDS",
     "V08_BNN_CASE_IDS",
+    "V08_BUDGET_DEFAULTS",
+    "V08_CASE_NICHES",
     "V08_DEV_CASE_IDS",
+    "V08_FAST_BUDGET_DEFAULTS",
+    "V08_FAST_EXCLUDED_CASE_IDS",
+    "V08_FAST_PUBLIC_CASE_IDS",
     "V08_HEADLINE_BOARDS",
     "V08_HEADLINE_SPLITS",
     "V08_HOLDOUT_CASE_IDS",
@@ -164,6 +261,7 @@ __all__ = [
     "V08_RETIRED_CASE_IDS",
     "V08_RETIRED_TARGETS",
     "V08_SEALED_HOLDOUT_CASE_IDS",
+    "V08_SNAPSHOT_CASE_IDS",
     "V08_VAL_CASE_IDS",
     "is_retired_in_v08",
 ]

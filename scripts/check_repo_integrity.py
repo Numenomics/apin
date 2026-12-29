@@ -164,7 +164,9 @@ def check_v3_release_parity() -> list[str]:
     from apin_eval.panels import FRONTIER_BOARD_SPECS, FRONTIER_CASE_NICHES, FRONTIER_SEALED_HOLDOUT_CASE_IDS
     from apin_eval.friends_targets import FRIENDS_CASE_IDS
     from apin_eval.frontier_stan import FRONTIER_DEV_CASE_IDS, FRONTIER_VAL_CASE_IDS, FRONTIER_HOLDOUT_CASE_IDS
+    from apin_eval.open_ended import DEFAULT_OPEN_ENDED_CONFIG, DEFAULT_REFERENCE_BUDGET_S
     from apin_eval.posteriordb_targets import PDB_SPLITS
+    from apin_eval.v08_suite import V08_PUBLIC_CASE_IDS, V08_SEALED_HOLDOUT_CASE_IDS
 
     public = set(FRONTIER_DEV_CASE_IDS + FRIENDS_CASE_IDS + PDB_SPLITS["posteriordb"])
     boards = [(b.suite, b.case_ids[0]) for b in FRONTIER_BOARD_SPECS.values() if not b.is_generalist]
@@ -172,6 +174,38 @@ def check_v3_release_parity() -> list[str]:
         problems.append("public challenge targets differ from the Evaluation Suite")
     if FRONTIER_SEALED_HOLDOUT_CASE_IDS != FRONTIER_VAL_CASE_IDS + FRONTIER_HOLDOUT_CASE_IDS + PDB_SPLITS["posteriordb_holdout"]:
         problems.append("sealed challenge targets differ from the Evaluation Suite")
+
+    # Single-source-of-truth parity across apin_eval, export_v08, split_registry, Worker, and site.js
+    if DEFAULT_REFERENCE_BUDGET_S != 5.0 or DEFAULT_OPEN_ENDED_CONFIG.reference_budget_s != 5.0:
+        problems.append("OpenEndedConfig.reference_budget_s must equal 5.0")
+    split_reg = json.loads((ROOT / "apin_eval" / "split_registry.json").read_text(encoding="utf-8"))
+    declared_splits = set(split_reg.get("splits") or [])
+    used_splits = {t.get("split") for t in split_reg.get("targets") or []}
+    missing_header_splits = sorted(s for s in used_splits if s and s not in declared_splits)
+    if missing_header_splits:
+        problems.append(f"apin_eval/split_registry.json header splits missing: {missing_header_splits}")
+    v08_exp_spec = importlib.util.spec_from_file_location(
+        "_export_v08_apin_release", ROOT / "eval" / "scripts" / "export_v08_apin_release.py"
+    )
+    assert v08_exp_spec and v08_exp_spec.loader
+    v08_exp_mod = importlib.util.module_from_spec(v08_exp_spec)
+    v08_exp_spec.loader.exec_module(v08_exp_mod)
+    if set(v08_exp_mod.V08_SEALED_HOLDOUT_CASE_IDS) != set(V08_SEALED_HOLDOUT_CASE_IDS):
+        problems.append("export_v08_apin_release.V08_SEALED_HOLDOUT_CASE_IDS drifted from apin_eval.v08_suite")
+    if "v08_orthogonal" in v08_exp_mod.V08_HOLDOUT_SPLITS:
+        problems.append("v08_orthogonal must be public (not in V08_HOLDOUT_SPLITS)")
+    if len(V08_PUBLIC_CASE_IDS) != 30 or len(V08_SEALED_HOLDOUT_CASE_IDS) != 8:
+        problems.append("v08_suite target counts must be 30 public and 8 sealed holdouts")
+    if '"frontier_v08"' not in cfg_src or '"frontier_v08_fast"' not in cfg_src:
+        problems.append("flywheel/src/config.ts missing frontier_v08 / frontier_v08_fast in V08_HEADLINE_SUITES")
+    db_src = (ROOT / "flywheel" / "src" / "db.ts").read_text(encoding="utf-8")
+    if "V08_HEADLINE_SUITES" not in db_src or "isOfficialRecordEligible" not in db_src:
+        problems.append("flywheel/src/db.ts missing V08_HEADLINE_SUITES or official record gate")
+    site_src = (ROOT / "flywheel" / "public" / "assets" / "site.js").read_text(encoding="utf-8")
+    if "frontier_v08" not in site_src or "frontier_v08_fast" not in site_src:
+        problems.append("flywheel/public/assets/site.js missing frontier_v08 / frontier_v08_fast")
+    if '.replace(/^numenomics_gpu_t4$/, "Cascade v0.5.2 (GPU)")' in site_src:
+        problems.append("flywheel/public/assets/site.js still contains hardcoded Cascade v0.5.2 (GPU) regex")
     # Verify every embedded report path exists on disk.
     for rel in baseline.get("reports") or []:
         if not isinstance(rel, str) or not (ROOT / rel).is_file():
@@ -310,11 +344,42 @@ def check_d1_schema_replay() -> list[str]:
     return problems
 
 
+def check_prompt_role_isolation() -> list[str]:
+    """Verify AGENT_PROMPT and UNUSED_TOKENS_PROMPT in site.js enforce Role-A/B isolation and --reps 10 --salt random."""
+    problems: list[str] = []
+    site_js = (ROOT / "flywheel" / "public" / "assets" / "site.js").read_text(encoding="utf-8")
+    for const_name in ("AGENT_PROMPT", "UNUSED_TOKENS_PROMPT"):
+        marker = f"const {const_name} = "
+        if marker not in site_js:
+            problems.append(f"missing {const_name} in flywheel/public/assets/site.js")
+            continue
+        raw = site_js.split(marker, 1)[1].split(";\n", 1)[0]
+        try:
+            prompt_text = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            problems.append(f"could not parse {const_name} JSON string in site.js: {exc}")
+            continue
+        for required in ("--diverse --clean", "--reps 10", "--salt random", "Role-A", "Role-B", "include_ledger=1"):
+            if required not in prompt_text:
+                problems.append(f"{const_name} in site.js missing required Role-A/B / screening directive: {required!r}")
+        for forbidden in ("read `GET /api/notes", "and `GET /api/notes", "Harvest `salvage` insights and `/api/notes`", "--reps 3"):
+            if forbidden in prompt_text:
+                problems.append(f"{const_name} in site.js leaks forbidden Role-A graveyard/notes directive: {forbidden!r}")
+    # Confirm auto-research.md and join.txt carry the same core directives
+    for doc_name in ("auto-research.md", "join.txt"):
+        doc_text = (ROOT / doc_name).read_text(encoding="utf-8")
+        for required in ("--diverse --clean", "--reps 10", "--salt random", "Role-A", "Role-B", "include_ledger=1"):
+            if required not in doc_text:
+                problems.append(f"{doc_name} missing Role-A/B / screening directive: {required!r}")
+    return problems
+
+
 def main() -> int:
     all_problems: list[str] = []
     for name, fn in (
         ("forbidden_tracked", check_forbidden_tracked),
         ("join_parity", check_join_parity),
+        ("prompt_role_isolation", check_prompt_role_isolation),
         ("model_manifest", check_model_manifest),
         ("v3_release_parity", check_v3_release_parity),
         ("d1_schema_replay", check_d1_schema_replay),

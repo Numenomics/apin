@@ -81,6 +81,11 @@ export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 export const VERIFICATION_TIERS = ["claimed", "community", "official"] as const;
 export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
 
+export const RELIABILITY_STATES = ["ok", "abstain", "flagged", "silent_fail"] as const;
+export type ReliabilityState = (typeof RELIABILITY_STATES)[number];
+export const INELIGIBLE_RELIABILITIES = new Set<string>(["silent_fail", "flagged"]);
+export const EBFMI_WARNING_THRESHOLD = 0.3;
+
 export const VERIFY_BACKENDS = ["local", "colab-remote", "donate"] as const;
 export type VerifyBackend = (typeof VERIFY_BACKENDS)[number];
 
@@ -213,6 +218,16 @@ export const VERIFIER_OWNED_FIELDS = [
   "evals_median",
   "t_train_s",
   "t_infer_s",
+  "rhat",
+  "ess_bulk",
+  "ess_tail",
+  "divergences",
+  "diag_clean",
+  "reliability",
+  "compile_s",
+  "warmup_s",
+  "sample_s",
+  "ebfmi",
   "metrics",
   "metrics_json",
   "eval_digest",
@@ -352,14 +367,17 @@ export const FRONTIER_BOARDS: readonly FrontierBoard[] = [
   { suite: "frontier", case_id: "all_public", label: "General Posterior Approximation", glyph: "generalist", is_generalist: true },
 ] as const;
 
-export const OPEN_ENDED_SUITES = new Set<string>(FRONTIER_BOARDS.map((b) => b.suite));
+export const V08_HEADLINE_SUITES = new Set(["frontier_v08", "frontier_v08_fast"]);
+export const OPEN_ENDED_SUITES = new Set<string>([
+  ...FRONTIER_BOARDS.map((b) => b.suite),
+  ...V08_HEADLINE_SUITES,
+]);
 
 export const CHALLENGE_SUITES: Record<Arena, ReadonlySet<string>> = {
   posterior: OPEN_ENDED_SUITES,
   sbi: new Set(["sbi_lighthouse"]),
   amortized: new Set(["pfn_ppd", "pfn_ppd_blind"]),
 };
-export const V08_HEADLINE_SUITES = new Set(["frontier_v08"]);
 export const SPLIT_STUDIES = new Set([
   "frontier_dev", "frontier_val", "frontier_holdout", "frontier_applied",
   "frontier_posteriordb", "frontier_posteriordb_holdout",
@@ -374,6 +392,17 @@ export function isChallengeSuite(arena: Arena, suite: string): boolean {
 
 export function isOpenEndedView(arena: string, suite: string): boolean {
   return arena === "posterior" && OPEN_ENDED_SUITES.has(suite);
+}
+
+/**
+ * Legacy `posterior / cpu-N / frontier` (v0.7.2 27-target multicore) and all split-study
+ * boards are read-only archives for historical Paper 18/23 provenance. Active multicore
+ * challenges run on `posterior / cpu-N / frontier_v08`, while `cpu-1` boards stay on `v0.7.2`
+ * (or the tractable 1-core `frontier_v08_fast` board).
+ */
+export function isArchivedView(arena: string, hardwareProfile: string, suite: string | null | undefined): boolean {
+  if (isArchivedSuite(suite)) return true;
+  return arena === "posterior" && hardwareProfile === "cpu-N" && suite === "frontier";
 }
 
 export const OPEN_ENDED_STEP_MIN_ABS_DELTA = ARENA_RANKING.posterior.stepMinAbsDelta;

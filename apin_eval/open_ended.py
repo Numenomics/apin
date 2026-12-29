@@ -27,6 +27,9 @@ from typing import Mapping, Sequence
 import numpy as np
 
 
+DEFAULT_REFERENCE_BUDGET_S: float = 5.0
+
+
 @dataclass(frozen=True)
 class OpenEndedConfig:
     """Configuration for unbounded per-run accuracy-speed-certificate scoring.
@@ -38,7 +41,7 @@ class OpenEndedConfig:
     reference resolution or repeat workload.
     """
 
-    reference_budget_s: float = 1.0
+    reference_budget_s: float = DEFAULT_REFERENCE_BUDGET_S
     error_floor: float = 1e-15
     max_error_cap: float = 1e6
     wall_floor_s: float = 1e-9
@@ -341,7 +344,7 @@ def compute_open_score(
         case_id="", method_id="", run_id=0, status=status,
         wall_seconds=wall_seconds if wall_seconds is not None else math.inf,
         normalized_error=normalized_error, ref_mcse_ratio=ref_mcse_ratio,
-        config=OpenEndedConfig(reference_budget_s=5.0),
+        config=DEFAULT_OPEN_ENDED_CONFIG,
     ).open_score
 
 

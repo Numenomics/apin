@@ -15,6 +15,9 @@ import type {
 import {
   ARENA_RANKING,
   CHALLENGE_SUITES,
+  EBFMI_WARNING_THRESHOLD,
+  INELIGIBLE_RELIABILITIES,
+  RELIABILITY_STATES,
   SPLIT_STUDIES,
   V08_HEADLINE_SUITES,
   ARENAS,
@@ -26,6 +29,7 @@ import {
   LIMITS,
   OPEN_ENDED_FAILURE_FLOOR,
   PARENT_RELATIONS,
+  type ReliabilityState,
   SIMPLE_ID_RE,
   type VerificationTier,
 } from "./config.ts";
@@ -49,6 +53,23 @@ export const SUITE_VIEW_SQL = "(" + ARENAS.map(arena => {
 }).join(" OR ") + ")";
 
 export const FAILURE_MODE_SET = new Set<string>(FAILURE_MODES);
+export const RELIABILITY_SET = new Set<string>(RELIABILITY_STATES);
+
+export function resolveReliability(
+  topLevel: string | null | undefined,
+  metrics: Record<string, unknown> | null
+): ReliabilityState | null {
+  const raw = toNullableString(topLevel ?? metrics?.reliability);
+  return raw && RELIABILITY_SET.has(raw) ? (raw as ReliabilityState) : null;
+}
+
+export function isOfficialRecordEligible(
+  reliability: string | null | undefined,
+  metrics?: Record<string, unknown> | null
+): boolean {
+  const rel = resolveReliability(reliability, metrics ?? null);
+  return rel === null || !INELIGIBLE_RELIABILITIES.has(rel);
+}
 
 export const SUBMISSION_SEARCH_TEXT =
   "(coalesce(method, '') || ' ' || coalesce(method_family, '') || ' ' || coalesce(method_summary, '') || ' ' || " +
@@ -92,6 +113,26 @@ export const FRONTIER_CASE_NICHES: Record<string, ReadonlyArray<string>> = {
   pdb_blr: ["stiff_high_d"],
 };
 
+const V08_EXTRA_CASE_NICHES: Record<string, ReadonlyArray<string>> = {
+  friends_horseshoe_sparse: ["funnel", "stiff_high_d"],
+  friends_pk_ode_hier: ["funnel", "stiff_high_d"],
+  friends_meas_error_missing: ["stiff_high_d"],
+  friends_dyadic_network: ["glmm_non_gaussian", "stiff_high_d"],
+  friends_weibull_survival: ["glmm_non_gaussian"],
+  friends_mrp_crossed_logistic: ["glmm_non_gaussian"],
+  friends_hmm_regime: ["multimodal", "glmm_non_gaussian"],
+  bnn_diabetes_tanh3: ["glmm_non_gaussian"],
+  pdb_diamonds: ["stiff_high_d"],
+  pdb_bym2_offset_only: ["stiff_high_d"],
+  pdb_varying_intercepts: ["glmm_non_gaussian"],
+  pdb_stochastic_volatility: ["funnel", "stiff_high_d"],
+  pdb_roaches_zinb: ["glmm_non_gaussian", "heavy_tail"],
+  pdb_r2d2m2_multilevel: ["funnel", "glmm_non_gaussian"],
+  pdb_gdsem_heteroscedastic: ["funnel", "stiff_high_d"],
+  pdb_mv_regression_lkj: ["stiff_high_d"],
+  pdb_multinomial_hier: ["glmm_non_gaussian"],
+};
+
 /** Derive canonical MAP-Elites geometry-niche means from open-ended `metrics.cases` when present. */
 export function deriveNicheScoresFromMetrics(metrics: Record<string, unknown> | null): Record<string, number> | null {
   if (!metrics || !Array.isArray(metrics.cases)) return null;
@@ -102,7 +143,7 @@ export function deriveNicheScoresFromMetrics(metrics: Record<string, unknown> | 
     const caseId = typeof item.case_id === "string" ? item.case_id : typeof item.case === "string" ? item.case : null;
     const openScore = toFiniteNumber(item.open_score);
     if (!caseId || openScore === null || Math.abs(openScore) > 100) continue;
-    const niches = FRONTIER_CASE_NICHES[caseId];
+    const niches = FRONTIER_CASE_NICHES[caseId] ?? V08_EXTRA_CASE_NICHES[caseId];
     if (!niches) continue;
     for (const niche of niches) {
       const acc = sums[niche] ?? { sum: 0, count: 0 };
@@ -259,6 +300,23 @@ export function deserializeSubmission(row: SubmissionRow, rank?: number): Submis
     evals_median: toFiniteNumber(row.evals_median),
     t_train_s: toFiniteNumber(row.t_train_s),
     t_infer_s: toFiniteNumber(row.t_infer_s),
+    rhat: toFiniteNumber(row.rhat ?? metrics?.rhat ?? metrics?.max_rhat),
+    ess_bulk: toFiniteNumber(row.ess_bulk ?? metrics?.ess_bulk ?? metrics?.min_ess_bulk),
+    ess_tail: toFiniteNumber(row.ess_tail ?? metrics?.ess_tail ?? metrics?.min_ess_tail),
+    divergences: toFiniteInt(row.divergences ?? metrics?.divergences),
+    diag_clean: toFiniteNumber(
+      row.diag_clean ?? (typeof metrics?.diag_clean === "boolean" ? (metrics.diag_clean ? 1 : 0) : metrics?.diag_clean)
+    ),
+    reliability: resolveReliability(row.reliability, metrics),
+    official_record_eligible: isOfficialRecordEligible(row.reliability, metrics),
+    compile_s: toFiniteNumber(row.compile_s ?? metrics?.compile_s),
+    warmup_s: toFiniteNumber(row.warmup_s ?? metrics?.warmup_s),
+    sample_s: toFiniteNumber(row.sample_s ?? metrics?.sample_s ?? metrics?.sampling_s),
+    ebfmi: toFiniteNumber(row.ebfmi ?? metrics?.ebfmi),
+    ebfmi_warning: (() => {
+      const eb = toFiniteNumber(row.ebfmi ?? metrics?.ebfmi);
+      return eb !== null && eb < EBFMI_WARNING_THRESHOLD;
+    })(),
     metrics,
     eval_digest: row.eval_digest ?? null,
     incumbent_id: row.incumbent_id ?? null,
@@ -432,6 +490,16 @@ export interface VerifiedScoreFields {
   evals_median: number | null;
   t_train_s: number | null;
   t_infer_s: number | null;
+  rhat: number | null;
+  ess_bulk: number | null;
+  ess_tail: number | null;
+  divergences: number | null;
+  diag_clean: number | null;
+  reliability: ReliabilityState | null;
+  compile_s: number | null;
+  warmup_s: number | null;
+  sample_s: number | null;
+  ebfmi: number | null;
   metrics_json: string | null;
   metrics_provided: boolean;
   eval_digest: string | null;
@@ -819,6 +887,61 @@ export function validateVerifiedScores(
   if (!tInfer.ok) return tInfer;
   const metricsCheck = validateMetricsJson(args, "metrics", "metrics_json");
   if (!metricsCheck.ok) return metricsCheck;
+  const metricsObj = parseJsonSafe<Record<string, unknown> | null>(metricsCheck.value, null);
+
+  const rhat = optNonNeg(args, "rhat");
+  if (!rhat.ok) return rhat;
+  const essBulk = optNonNeg(args, "ess_bulk");
+  if (!essBulk.ok) return essBulk;
+  const essTail = optNonNeg(args, "ess_tail");
+  if (!essTail.ok) return essTail;
+  const divergences = optNonNegInt(args, "divergences", 0);
+  if (!divergences.ok) return divergences;
+
+  let diagCleanVal: number | null = null;
+  if (args.diag_clean !== undefined && args.diag_clean !== null && args.diag_clean !== "") {
+    if (typeof args.diag_clean === "boolean") {
+      diagCleanVal = args.diag_clean ? 1 : 0;
+    } else {
+      const n = toFiniteNumber(args.diag_clean);
+      if (n === null || n < 0 || n > 1) {
+        return { ok: false, outcome: out(400, { error: "invalid_score_range", field: "diag_clean", range: [0, 1] }) };
+      }
+      diagCleanVal = n;
+    }
+  } else if (metricsObj?.diag_clean !== undefined && metricsObj.diag_clean !== null) {
+    if (typeof metricsObj.diag_clean === "boolean") {
+      diagCleanVal = metricsObj.diag_clean ? 1 : 0;
+    } else {
+      const n = toFiniteNumber(metricsObj.diag_clean);
+      if (n !== null && n >= 0 && n <= 1) diagCleanVal = n;
+    }
+  }
+
+  const rawRel = toNullableString(args.reliability ?? metricsObj?.reliability);
+  if (rawRel !== null && !RELIABILITY_SET.has(rawRel)) {
+    return { ok: false, outcome: out(400, { error: "invalid_reliability", allowed: [...RELIABILITY_STATES] }) };
+  }
+  const reliabilityVal = (rawRel as ReliabilityState | null) ?? null;
+
+  const compileS = optNonNeg(args, "compile_s");
+  if (!compileS.ok) return compileS;
+  const warmupS = optNonNeg(args, "warmup_s");
+  if (!warmupS.ok) return warmupS;
+  const sampleS = optNonNeg(args, "sample_s");
+  if (!sampleS.ok) return sampleS;
+  // Informational HMC-family E-BFMI (NEVER a hard pass/fail gate; >= 0 finite only).
+  const ebfmi = optNonNeg(args, "ebfmi");
+  if (!ebfmi.ok) return ebfmi;
+
+  const resolvedRhat = rhat.value ?? toFiniteNumber(metricsObj?.rhat ?? metricsObj?.max_rhat);
+  const resolvedEssBulk = essBulk.value ?? toFiniteNumber(metricsObj?.ess_bulk ?? metricsObj?.min_ess_bulk);
+  const resolvedEssTail = essTail.value ?? toFiniteNumber(metricsObj?.ess_tail ?? metricsObj?.min_ess_tail);
+  const resolvedDivs = divergences.value ?? toFiniteInt(metricsObj?.divergences);
+  const resolvedCompileS = compileS.value ?? toFiniteNumber(metricsObj?.compile_s);
+  const resolvedWarmupS = warmupS.value ?? toFiniteNumber(metricsObj?.warmup_s);
+  const resolvedSampleS = sampleS.value ?? toFiniteNumber(metricsObj?.sample_s ?? metricsObj?.sampling_s);
+  const resolvedEbfmi = ebfmi.value ?? toFiniteNumber(metricsObj?.ebfmi);
 
   const evalDigest = toNullableString(args.eval_digest);
   if (evalDigest !== null && !SIMPLE_ID_RE.test(evalDigest)) {
@@ -882,6 +1005,16 @@ export function validateVerifiedScores(
       evals_median: evalsMed.value,
       t_train_s: tTrain.value,
       t_infer_s: tInfer.value,
+      rhat: resolvedRhat,
+      ess_bulk: resolvedEssBulk,
+      ess_tail: resolvedEssTail,
+      divergences: resolvedDivs,
+      diag_clean: diagCleanVal,
+      reliability: reliabilityVal,
+      compile_s: resolvedCompileS,
+      warmup_s: resolvedWarmupS,
+      sample_s: resolvedSampleS,
+      ebfmi: resolvedEbfmi,
       metrics_json: metricsCheck.value,
       metrics_provided: metricsCheck.provided,
       eval_digest: evalDigest,
@@ -946,7 +1079,7 @@ export async function recomputeViewFrontier(
   if (!rank) return;
   const res = await db
     .prepare(
-      `SELECT id, state, verification_tier, role, primary_score, wall_s_median, frontier_step, created_at
+      `SELECT id, state, verification_tier, role, primary_score, wall_s_median, frontier_step, reliability, metrics_json, created_at
        FROM submissions
        WHERE arena = ? AND hardware_profile = ? AND suite = ?
        ORDER BY created_at ASC, id ASC`
@@ -960,6 +1093,8 @@ export async function recomputeViewFrontier(
       primary_score: number | null;
       wall_s_median: number | null;
       frontier_step: number;
+      reliability: string | null;
+      metrics_json: string | null;
       created_at: string;
     }>();
 
@@ -1008,7 +1143,8 @@ export async function recomputeViewFrontier(
         r.state === "verified" &&
         r.verification_tier === "official" &&
         r.role === "contender" &&
-        r.primary_score !== null && Number.isFinite(Number(r.primary_score))
+        r.primary_score !== null && Number.isFinite(Number(r.primary_score)) &&
+        isOfficialRecordEligible(r.reliability, parseJsonSafe<Record<string, unknown> | null>(r.metrics_json, null))
     );
     if (!eligible.length) continue;
 

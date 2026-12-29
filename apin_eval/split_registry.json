@@ -4,7 +4,9 @@
   "dev",
   "val",
   "holdout",
-  "applied"
+  "applied",
+  "applied_v06",
+  "applied_bnn"
  ],
  "grades": {
   "A": "exact analytic truth",

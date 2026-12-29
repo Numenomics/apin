@@ -540,10 +540,17 @@ def test_resolve_bench_salt_modes() -> None:
         resolve_bench_salt("   ")
 
 
-def test_compare_frontier_paired_no_2sigma_gate_and_crash_guard() -> None:
+def test_compare_frontier_paired_se_gate_standard_and_crash_guards() -> None:
     from apin_eval.frontier_eval import compare_frontier_paired, format_paired_comparison
 
-    def make_res(lang: str, rep_scores: list[float], n_crashes: int = 0) -> dict:
+    def make_res(
+        lang: str,
+        rep_scores: list[float],
+        n_crashes: int = 0,
+        *,
+        s_standard: float = 1.0,
+        reliability: str = "ok",
+    ) -> dict:
         return {
             "suite": "frontier_bimodal_2d",
             "language": lang,
@@ -551,29 +558,62 @@ def test_compare_frontier_paired_no_2sigma_gate_and_crash_guard() -> None:
             "n_replicates": len(rep_scores),
             "open_score": sum(rep_scores) / len(rep_scores),
             "n_crashes": n_crashes,
+            "reliability": reliability,
             "cases": [
                 {
                     "case_id": "exact_bimodal_2d",
                     "open_score": sum(rep_scores) / len(rep_scores),
                     "rep_scores": rep_scores,
+                    "s_standard": s_standard,
                     "n_crashes": n_crashes,
                     "diagnosis": "ok" if n_crashes == 0 else "crash: boom",
                 }
             ],
         }
 
-    # Tiny positive mean_delta (< 1 SE, definitely < 2 SE) MUST still promote!
-    cand = make_res("rust", [0.10, 0.00, 0.02])
-    inc = make_res("python", [0.00, 0.06, 0.04])
+    # Positive mean_delta strictly exceeding 1 paired SE (even if < 2 SE) promotes locally.
+    cand = make_res("rust", [0.22, 0.14, 0.18])
+    inc = make_res("python", [0.10, 0.12, 0.10])
     paired = compare_frontier_paired(cand, inc, salt_label="abcd1234", panel_seed=3200)
-    assert paired["mean_delta"] == pytest.approx(0.006667, abs=1e-5)
-    assert paired["paired_se"] is not None and paired["mean_delta"] < 2.0 * paired["paired_se"]
+    assert paired["mean_delta"] == pytest.approx(0.073333, abs=1e-5)
+    assert paired["paired_se"] is not None and paired["mean_delta"] > paired["paired_se"]
     assert paired["promoted"] is True
+    assert paired["screening_promoted"] is True
+    assert paired["official_confirmation_required"] is True
     assert paired["cand_language"] == "rust" and paired["inc_language"] == "python"
     rendered = format_paired_comparison(paired)
     assert "PROMOTED" in rendered and "exact_bimodal_2d" in rendered
 
-    # New crash blocks promotion even when mean_delta > 0.
+    # Noisy tiny positive mean_delta <= paired_se does NOT promote.
+    noisy = compare_frontier_paired(
+        make_res("rust", [0.10, 0.00, 0.02]),
+        make_res("python", [0.00, 0.06, 0.04]),
+        salt_label="abcd1234",
+        panel_seed=3200,
+    )
+    assert noisy["mean_delta"] > 0.0
+    assert noisy["paired_se"] is not None and noisy["mean_delta"] <= noisy["paired_se"]
+    assert noisy["promoted"] is False
+
+    # Any Standard-tier regression blocks promotion even when mean_delta > paired_se.
+    std_reg = compare_frontier_paired(
+        make_res("rust", [0.5, 0.52, 0.51], s_standard=0.8),
+        make_res("rust", [0.1, 0.11, 0.09], s_standard=1.0),
+    )
+    assert std_reg["mean_delta"] > (std_reg["paired_se"] or 0.0)
+    assert std_reg["n_standard_regressions"] == 1
+    assert std_reg["promoted"] is False
+
+    # Unreliable (silent_fail / flagged) candidate is blocked from official promotion.
+    for bad_rel in ("silent_fail", "flagged"):
+        bad = compare_frontier_paired(
+            make_res("rust", [0.5, 0.52, 0.51], reliability=bad_rel),
+            make_res("rust", [0.1, 0.11, 0.09], reliability="ok"),
+        )
+        assert bad["cand_official_record_eligible"] is False
+        assert bad["promoted"] is False
+
+    # New crash blocks promotion even when mean_delta > paired_se.
     paired_crash = compare_frontier_paired(make_res("rust", [0.5, 0.5], n_crashes=1), make_res("rust", [0.1, 0.1], n_crashes=0))
     assert paired_crash["mean_delta"] > 0.0
     assert paired_crash["promoted"] is False

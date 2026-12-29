@@ -698,15 +698,62 @@ def compute_hurwitz_psis_diagnostics(
     )
 
 
+# ---------------------------------------------------------------------------
+# Informational HMC-Family E-BFMI Diagnostic (NEVER a hard gate)
+# ---------------------------------------------------------------------------
+
+EBFMI_WARNING_THRESHOLD: float = 0.3
+
+
+def compute_ebfmi(energies: np.ndarray | Sequence[float] | None) -> float | None:
+    """Compute Betancourt (2016) Energy-Bayesian Fraction of Missing Information (E-BFMI).
+
+    Accepts 1D `(N,)` or 2D `(C, N)` Hamiltonian energy transition traces and returns the
+    minimum across chains (worst-chain E-BFMI, matching Stan/ArviZ), or `None` for
+    non-Hamiltonian samplers / missing / degenerate traces.
+
+    Strictly informational (`< 0.3` warning badge) — NEVER a hard pass/fail gate.
+    """
+    if energies is None:
+        return None
+    arr = np.asarray(energies, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    elif arr.ndim != 2:
+        return None
+    vals: list[float] = []
+    for row in arr:
+        finite = row[np.isfinite(row)]
+        if finite.size < 2:
+            continue
+        centered = finite - float(np.mean(finite))
+        denom = float(np.dot(centered, centered))
+        if denom <= 0.0 or not math.isfinite(denom):
+            continue
+        diffs = np.diff(finite)
+        num = float(np.dot(diffs, diffs))
+        if math.isfinite(num):
+            vals.append(num / denom)
+    return float(min(vals)) if vals else None
+
+
+def ebfmi_warning(ebfmi: float | None) -> bool:
+    """Return True if an informational E-BFMI reading is below the 0.3 warning threshold."""
+    return ebfmi is not None and math.isfinite(float(ebfmi)) and float(ebfmi) < EBFMI_WARNING_THRESHOLD
+
+
 __all__ = [
     "BulkTailESSResult",
+    "EBFMI_WARNING_THRESHOLD",
     "HurwitzPSISDiagnostics",
     "RhatStatus",
     "SplitRhatResult",
     "StragglerTelemetry",
     "compute_bulk_tail_ess",
+    "compute_ebfmi",
     "compute_hurwitz_psis_diagnostics",
     "compute_straggler_telemetry",
+    "ebfmi_warning",
     "hurwitz_k_star_threshold",
     "preserve_chain_identity",
     "rank_normalized_split_rhat",

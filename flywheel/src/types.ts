@@ -6,6 +6,7 @@ import type {
   FailureMode,
   HardwareProfile,
   OutputContract,
+  ReliabilityState,
   SubmissionRole,
   SubmissionState,
   VerificationTier,
@@ -151,6 +152,16 @@ export interface SubmissionRow {
   evals_median: number | null;
   t_train_s: number | null;
   t_infer_s: number | null;
+  rhat?: number | null;
+  ess_bulk?: number | null;
+  ess_tail?: number | null;
+  divergences?: number | null;
+  diag_clean?: number | null;
+  reliability?: ReliabilityState | null;
+  compile_s?: number | null;
+  warmup_s?: number | null;
+  sample_s?: number | null;
+  ebfmi?: number | null;
   metrics_json: string | null;
   eval_digest: string | null;
   incumbent_id: string | null;
@@ -244,6 +255,18 @@ export interface SubmissionRecord {
   evals_median: number | null;
   t_train_s: number | null;
   t_infer_s: number | null;
+  rhat: number | null;
+  ess_bulk: number | null;
+  ess_tail: number | null;
+  divergences: number | null;
+  diag_clean: number | null;
+  reliability: ReliabilityState | null;
+  official_record_eligible: boolean;
+  compile_s: number | null;
+  warmup_s: number | null;
+  sample_s: number | null;
+  ebfmi: number | null;
+  ebfmi_warning: boolean;
   metrics: Record<string, unknown> | null;
   eval_digest: string | null;
   incumbent_id: string | null;

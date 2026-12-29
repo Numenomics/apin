@@ -1,4 +1,13 @@
-"""Offline Model Autoresearch Benchmark Harness (`apin model-bench` & `apin bench-bundle`).
+"""Archived / Deprecated Offline Model Autoresearch Benchmark Harness (`apin model-bench`).
+
+.. deprecated::
+    Active posterior scoring and verification are now unified in
+    ``apin_eval.frontier_eval.evaluate_frontier_submission`` (via ``apin bench`` /
+    ``apin submit``) and ``apin_eval.referee_v2`` (``RefereeV2``). Use
+    ``evaluate_posterior_via_frontier(...)`` below rather than adding new scoring logic
+    here. This module retains ``UnconstrainedAffineTransform``,
+    ``AffineTransformedOracle``, sandbox probes, and historical offline campaign replay
+    fixtures strictly for backward compatibility and reproducibility.
 
 Starts with brokered `posterior` (`approximate(oracle, budget, rng) -> (draws, log_weights | None)`):
 1. `UnconstrainedAffineTransform` + `AffineTransformedOracle`:
@@ -71,7 +80,38 @@ from apin_eval.scorer import CaseSpec, score_benchmark
 from . import sandbox
 
 PROTOCOL_ID = "apin-model-bench-v1"
+MODEL_BENCH_DEPRECATED = True
 _SIMPLE_ID_INVALID_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+def evaluate_posterior_via_frontier(
+    submission: str | os.PathLike[str] | bytes,
+    *,
+    suite: str = "frontier_v08_fast",
+    salted: bool = True,
+    salt: str | None = None,
+    n_replicates: int = 10,
+    timeout_s: float = 15.0,
+    strict_sandbox: bool = True,
+    panel_seed: int = 3200,
+) -> dict[str, Any]:
+    """Delegate active posterior scoring to the canonical ``apin_eval.frontier_eval`` harness.
+
+    Preferred replacement for legacy ``model_bench`` posterior scoring so all Frontier
+    and v0.8 boards share one affine-transformed broker + ``RefereeV2`` scorer.
+    """
+    from apin_eval.frontier_eval import evaluate_frontier_submission
+
+    return evaluate_frontier_submission(
+        submission,
+        suite=suite,
+        salted=salted,
+        salt=salt,
+        n_replicates=n_replicates,
+        timeout_s=timeout_s,
+        strict_sandbox=strict_sandbox,
+        panel_seed=panel_seed,
+    )
 
 ROOT = Path(__file__).resolve().parent.parent
 

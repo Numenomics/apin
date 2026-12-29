@@ -1,7 +1,15 @@
 # Self-Hosted Native Cascade 3-Regime Evaluation
 
+> **Reconciliation with [`models/num/parity_receipts.json`](../models/num/parity_receipts.json) (v0.8.0):**
+> The table below preserves the historical 14-model (`posteriordb` 8 + `frontier_dev` 6) single-seed (`seed=1`) v0.7 3-regime snapshot.
+> Authoritative v0.8.0 native `.num` lowering & gradient parity receipts live in `models/num/parity_receipts.json` (`bridgestan_version: "2.9.0"`):
+> - **Total verified `.num` models:** `31 / 31` passed (`tol = 1e-10`, relative lp & gradient errors `< 1e-10`; covers `v08_dev`, `v08_posteriordb`, `v08_posteriordb_holdout`, `v08_orthogonal`, `v08_applied_v06`, and `radon_varying_slopes` showcase).
+> - **Updated structural Pass 4 reductions (vs. historical table below):** `pdb_eight_schools_noncentered` now also lowers `10 -> 2` (matching `pdb_eight_schools_centered`), `pdb_radon_variable_intercept_slope_noncentered` lowers `175 -> 5`, and `radon_varying_slopes` lowers `176 -> 6`.
+> - **Updated `ported` (Stan-importer) coverage on `posteriordb`:** `6 / 8` (`pdb_garch11` is `ported_status: "unsupported"` due to improper flat prior on `mu`, and `pdb_lotka_volterra` is `ported_status: "unsupported"` due to vector literal; the historical `7 / 8` figure below predated the stricter flat-prior import check).
+> - **Compile-inclusive timing:** All v0.8.0 `full_native` and `whitebox` release tables in `eval/web/data/releases/v0.8.0.json` report compile-inclusive `total_s` alongside `compile_s` and `wall_s`.
+
 - **Zero BridgeStan at eval time:** verified (`bridgestan` never imported)
-- **Config:** single-seed run (`seed=1`), `n_chains=4`, `draws_per_chain=500`, `max_evals=500000`, `threads=4`
+- **Historical v0.7 snapshot config:** single-seed run (`seed=1`), `n_chains=4`, `draws_per_chain=500`, `max_evals=500000`, `threads=4`
 - **Disclosure:** Among the 14 standard benchmark models, structural elimination (Pass 4) fires on `pdb_eight_schools_centered` (`10 -> 2`); the remaining 13 models exercise identical reduced dimensions in `full_native` and `blackbox` (confirming lowering parity). On `frontier_dev`, 4/6 reach `Precision` and 2/6 (`exact_multimodal_4d`, `exact_funnel_10d`) reach `Standard`. Showcase rows report runtime, evals, and divergences (no external reference ESS/accuracy).
 
 ## Summary by Regime

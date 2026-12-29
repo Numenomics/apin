@@ -3,11 +3,11 @@
   "use strict";
   const {
     $, BOARDS, flagship, esc, percent, viewKey, params, isOpen, lower, verified, isSeed, isWhiteBox, access,
-    metricLabel, primaryMetric, metric, formatPrimary, methodLabel,
+    metricLabel, primaryMetric, metric, formatPrimary, methodLabel, provenanceBadge, isRecordEligible,
     beats, chronological, rank, api, snapshot, table, copy,
   } = window.apin;
 
-  const methodName = name => esc(methodLabel(name)).replaceAll("_", "_<wbr>");
+  const methodName = (name, row) => esc(methodLabel(name, row)).replaceAll("_", "_<wbr>");
   const language = name => {
     const lo = String(name || "").toLowerCase();
     return lo === "python" ? "Python" : lo === "rust" ? "Rust" : esc(name || "—");
@@ -50,10 +50,16 @@
   const metricNames = {
     case_id: "Target", case: "Target", family: "Family", split: "Split", status: "Status",
     debiased_bias_ess: "Debiased Bias-ESS", debiased_bias_ess_median: "Median Debiased Bias-ESS",
-    bias_ess: "Bias-ESS", rhat: "R-hat", divergences: "Divergences", n_blocks: "Blocks",
-    diag_clean: "Clean diagnostics", s_standard: "Standard pass", s_precision: "Precision pass",
-    compile_s: "Compile (s)", jit_s: "JIT (s)", warmup_s: "Warmup (s)", sampling_s: "Sample (s)",
+    bias_ess: "Bias-ESS", bias_ess_per_s: "Bias-ESS/s",
+    min_ess_bulk: "Min Bulk ESS", ess_bulk: "Min Bulk ESS", min_ess_tail: "Min Tail ESS", ess_tail: "Min Tail ESS",
+    max_rhat: "Max R-hat", rhat: "R-hat", divergences: "Divergences", n_blocks: "Blocks",
+    diag_clean: "Clean diagnostics", reliability: "Reliability", official_record_eligible: "Record eligible",
+    ebfmi: "E-BFMI (informational)", ebfmi_warning: "E-BFMI < 0.3 warning",
+    s_standard: "Standard pass", s_precision: "Precision pass",
+    compile_s: "Compile (s)", jit_s: "JIT (s)", warmup_s: "Warmup (s)", sample_s: "Sample (s)", sampling_s: "Sample (s)", total_s: "Total (s)",
+    accuracy_cap: "MCSE accuracy cap", mcse_floor_hit: "MCSE floor hit",
     mean_diff: "Mean difference", se: "Standard error", paired_risk_vs_numenomics: "Paired risk vs Numenomics",
+    paired_bias_ess_ratio: "Paired Bias-ESS ratio",
     ci95_low: "95% CI low", ci95_high: "95% CI high", eval_contract: "Evaluation contract",
     evals: "Evaluations", mean_std_risk: "Mean standardized risk", debiased_worst_risk_se: "Debiased worst risk SE",
     energy: "Energy Score ↓", energy_score: "Energy Score ↓", mean_energy_score: "Mean Energy Score ↓",
@@ -216,6 +222,22 @@
     const provLabel = verified(row)
       ? `Officially verified${row.verification_tier && row.verification_tier !== "official" ? ` (${row.verification_tier})` : ""}`
       : "Self-reported";
+    const carriedBadge = provenanceBadge(row);
+    const rel = row.reliability ?? row.metrics?.reliability ?? null;
+    const relBadge = rel
+      ? `<span class="status">${esc(rel)}${!isRecordEligible(row) ? " · record-ineligible" : ""}</span>`
+      : "";
+    const ebfmiVal = row.ebfmi ?? row.metrics?.ebfmi ?? null;
+    const ebfmiBadge = Number.isFinite(ebfmiVal)
+      ? `<span class="status">E-BFMI ${reading(ebfmiVal, 2)}${ebfmiVal < 0.3 ? " (warn < 0.3, informational)" : " (informational)"}</span>`
+      : "";
+    const compileVal = row.compile_s ?? row.metrics?.compile_s ?? null;
+    const totalVal = row.metrics?.total_s ?? (Number.isFinite(compileVal) && Number.isFinite(row.wall_s_median) ? compileVal + row.wall_s_median : null);
+    const trackBadge = row.arena === "posterior"
+      ? (isWhiteBox(row)
+          ? `Non-black-box reference (${esc(row.access_contract || "whitebox")}${Number.isFinite(compileVal) ? `, compile ${walls(compileVal)}` : ""}; <a href="https://github.com/Numenomics/apin/blob/main/models/num/parity_receipts.json">parity receipts</a>)`
+          : "Black-box apin-broker track (log density & gradient only)")
+      : "";
     const wallVal = verified(row) ? row.wall_s_median : (row.claimed_wall_s ?? row.wall_s_median);
     const sPrec = row.s_precision ?? row.claimed_metrics?.s_precision;
     const sStd = row.s_standard ?? row.claimed_metrics?.s_standard;
@@ -223,11 +245,13 @@
       Number.isFinite(sStd) ? `${metricLabel("s_standard")} ${percent(sStd)}` : "",
       Number.isFinite(sPrec) ? `${metricLabel("s_precision")} ${percent(sPrec)}` : "",
     ].filter(Boolean).join(", ");
-    content.innerHTML = `<h2>${methodName(row.method)}</h2>
+    content.innerHTML = `<h2>${methodName(row.method, row)}</h2>
       <p>${identity(row)}</p>
-      <p>${esc(viewKey(row))}${hwNote}, ${esc(provLabel)}, <strong>${metric(row)} ${value}</strong></p>
+      <p>${esc(viewKey(row))}${hwNote}, ${esc(provLabel)}, <strong>${metric(row)} ${value}</strong> ${relBadge} ${ebfmiBadge}</p>
+      ${trackBadge ? `<p class="meta">${trackBadge}</p>` : ""}
+      ${carriedBadge ? `<p class="meta">${esc(carriedBadge)}</p>` : ""}
       ${rungSummary ? `<p>${rungSummary}</p>` : ""}
-      <p>${metricLabel("wall_s")} ${walls(wallVal)}, ${language(row.language || "Language unavailable")}</p>
+      <p>${metricLabel("wall_s")} ${walls(wallVal)}${Number.isFinite(compileVal) ? `, compile ${walls(compileVal)}` : ""}${Number.isFinite(totalVal) ? `, total ${walls(totalVal)}` : ""}, ${language(row.language || "Language unavailable")}</p>
       ${row.code_sha ? `<p class="meta">Engine commit <code>${esc(row.code_sha.slice(0, 7))}</code>, published ${esc(row.created_at?.slice(0, 10))}</p>` : ""}
       <button id="citation">Copy citation</button>
       ${local?.main_run ? '<p class="meta">From a main challenge run; scores below cover the full panel.</p>' : ""}${lineage(row, rows)}${diagnostics(row)}
@@ -262,17 +286,18 @@
   }
 
   // References stay separate from contributor runs. A record beats every earlier verified
-  // contributor run; white-box runs answer a different question and never set one.
+  // contributor run; white-box runs and reliability-ineligible (silent_fail / flagged) runs
+  // never set an official record.
   function partition(rows) {
     const live = rows.filter(r => r.role !== "negative_control" && !["retracted", "disputed"].includes(r.state));
     const refs = live.filter(r => isSeed(r) && verified(r)).sort(rank);
     const runs = live.filter(r => !isSeed(r) && r.role === "contender" && Number.isFinite(runScore(r))).sort(chronological);
     const records = [];
     for (const r of runs) {
-      if (verified(r) && !isWhiteBox(r) && (!records.length || beats(r, records.at(-1)))) records.push(r);
+      if (verified(r) && !isWhiteBox(r) && isRecordEligible(r) && (!records.length || beats(r, records.at(-1)))) records.push(r);
     }
     const best = records.at(-1) ?? null;
-    return { refs, runs, records, best, pending: runs.filter(r => !verified(r) && (!best || beats(r, best))) };
+    return { refs, runs, records, best, pending: runs.filter(r => !verified(r) && isRecordEligible(r) && (!best || beats(r, best))) };
   }
 
   function ticks(low, high) {
@@ -299,8 +324,21 @@
   function chart(root, view, part, choose) {
     const { refs, runs, records, best } = part;
     const format = v => formatPrimary(view, v);
+    // Strict 1:1 lane & denominator parity: never plot mismatched-denominator references
+    // (e.g. 20-target cpu-1 lines onto 27-target frontier or 32-target frontier_v08 hero charts).
+    const expectedCases =
+      view.suite === "frontier_v08" ? 32 :
+      view.suite === "frontier_v08_fast" ? 27 :
+      (view.suite === "frontier" && view.hardware_profile === "cpu-1") ? 27 :
+      null;
+    const matchedRefs = expectedCases == null
+      ? refs
+      : refs.filter(r => {
+          const n = Number(r.n_cases ?? r.metrics?.n_cases);
+          return Number.isFinite(n) && n === expectedCases;
+        });
     // Label the strongest white-box reference and the strongest black-box ones.
-    const labeled = [...refs.filter(isWhiteBox).slice(0, 1), ...refs.filter(r => !isWhiteBox(r)).slice(0, 3)].sort(rank);
+    const labeled = [...matchedRefs.filter(isWhiteBox).slice(0, 1), ...matchedRefs.filter(r => !isWhiteBox(r)).slice(0, 3)].sort(rank);
 
     function draw() {
       const width = Math.floor(root.clientWidth);
@@ -327,7 +365,7 @@
         svg += `<path class="ref${white ? " white" : ""}" d="M${left} ${at}H${right}"/>`;
         if (!compact) svg += `<path class="leader" d="M${right} ${at}L${right + 14} ${last}"/>
           <rect class="mark${white ? " white" : ""}" x="${right + 20}" y="${last - 5}" width="10" height="10"/>
-          <text class="name" x="${right + 37}" y="${last + 5}">${esc(methodLabel(r.method).replace(/ \((white|black)-box\)/, ", $1-box"))}</text>
+          <text class="name" x="${right + 37}" y="${last + 5}">${esc(methodLabel(r.method, r).replace(/ \((white|black)-box\)/, ", $1-box"))}</text>
           <text class="name" x="${width}" y="${last + 5}" text-anchor="end">${format(runScore(r))}</text>`;
       });
       svg += `<path class="curve" d="${stepPath(records, time.x, y, right)}"/>`;
@@ -340,7 +378,7 @@
       }
       const hidden = runs.length - inside.length;
       root.innerHTML = `<svg width="${width}" height="${height}" role="group" aria-label="Best verified ${esc(primaryMetric(view).name)} over time, now ${format(runScore(best))}">${svg}</svg>
-        ${compact ? `<ul class="ref-list">${labeled.map(r => `<li>${access(r)}<span>${methodName(r.method)}</span><b>${format(runScore(r))}</b></li>`).join("")}</ul>` : ""}
+        ${compact ? `<ul class="ref-list">${labeled.map(r => `<li>${access(r)}<span>${methodName(r.method, r)}</span><b>${format(runScore(r))}</b></li>`).join("")}</ul>` : ""}
         <p class="key"><span><i class="dot-record"></i>Record</span><span><i class="dot-run"></i>Verified run</span>
           ${runs.some(r => !verified(r)) ? '<span><i class="dot-claim"></i>Self-reported</span>' : ""}
           ${view.arena === "posterior" && labeled.some(r => !isWhiteBox(r)) ? '<span><span class="access"></span>Black-box reference (log density and gradient)</span>' : ""}
@@ -378,33 +416,44 @@
 
   function ranking(root, view, rows, choose) {
     const posterior = view.arena === "posterior";
-    const usable = rows.filter(r => r.role !== "negative_control" && !["retracted", "disputed"].includes(r.state) && Number.isFinite(runScore(r)));
+    const usable = rows.filter(r => r.role !== "negative_control" && !["retracted", "disputed"].includes(r.state) && (Number.isFinite(runScore(r)) || view.hardware_profile === "gpu-T4"));
     const order = (a, b) => Number(verified(b)) - Number(verified(a)) ||
-      (lower(view) ? 1 : -1) * (runScore(a) - runScore(b)) || chronological(a, b);
+      Number(Number.isFinite(runScore(b))) - Number(Number.isFinite(runScore(a))) ||
+      (lower(view) ? 1 : -1) * ((runScore(a) ?? 0) - (runScore(b) ?? 0)) || chronological(a, b);
     const contributed = usable.filter(r => !isSeed(r));
     let all = false;
 
     function section(title, note, list, values) {
       if (!list.length) return "";
-      const low = Math.min(0, ...values), high = Math.max(0, ...values, low + 1e-6);
+      const finiteValues = values.filter(Number.isFinite);
+      const low = Math.min(0, ...finiteValues), high = Math.max(0, ...finiteValues, low + 1e-6);
       const at = v => Math.max(0, Math.min(100, (v - low) / (high - low) * 100));
       let place = 0;
       const body = list.map(r => {
-        const v = runScore(r), m = r.metrics ?? {}, own = !isSeed(r);
-        const from = at(Math.min(0, v)), to = at(Math.max(0, v));
+        const v = runScore(r), hasScore = Number.isFinite(v), m = r.metrics ?? {}, own = !isSeed(r);
+        const from = hasScore ? at(Math.min(0, v)) : 0, to = hasScore ? at(Math.max(0, v)) : 0;
+        const nCases = r.n_cases ?? m.n_cases;
+        const prov = provenanceBadge(r);
+        const rel = r.reliability ?? m.reliability ?? null;
+        const relNote = rel && !isRecordEligible(r) ? ` · ${rel} (no record)` : "";
+        const eb = r.ebfmi ?? m.ebfmi;
+        const ebNote = Number.isFinite(eb) && eb < 0.3 ? ` · E-BFMI ${eb.toFixed(2)}<0.3` : "";
         const who = own ? `${r.author}, ${agent(r) === "Undisclosed" ? "model undisclosed" : agent(r)}`
-          : r.code_sha ? `Numenomics, commit ${r.code_sha.slice(0, 7)}`
-          : /^(numenomics|prism|cascade)/i.test(r.method) ? "Numenomics" : posterior ? "Package defaults" : "Reference";
-        return `<tr data-id="${esc(r.id)}" class="${own ? "own" : ""}"><td>${verified(r) ? ++place : "—"}</td>
-          <td><button class="link">${methodName(r.method)}</button><small>${esc(who)}${verified(r) ? "" : ", self-reported"}</small></td>
-          <td class="bar-cell"><i style="left:${from}%;width:${to - from}%"${isWhiteBox(r) ? ' class="white"' : ""}></i></td>
-          <td class="value">${formatPrimary(view, v)}</td>
-          ${posterior ? `<td>${whole(m.debiased_bias_ess)}</td><td>${percent(m.diag_clean)}</td>`
+          : r.code_sha ? `Numenomics, commit ${r.code_sha.slice(0, 7)}${prov ? ` (${prov})` : ""}`
+          : /^(numenomics|prism|cascade)/i.test(r.method) ? `Numenomics${prov ? ` (${prov})` : ""}`
+          : `${posterior ? "Package defaults" : "Reference"}${prov ? ` (${prov})` : ""}`;
+        const covNote = Number.isFinite(nCases) && posterior && (view.suite === "frontier" || view.suite === "frontier_v08")
+          ? ` · ${nCases} targets` : "";
+        return `<tr data-id="${esc(r.id)}" class="${own ? "own" : ""}"><td>${verified(r) && hasScore && isRecordEligible(r) ? ++place : "—"}</td>
+          <td><button class="link">${methodName(r.method, r)}</button><small>${esc(who)}${esc(covNote)}${verified(r) ? "" : ", self-reported"}${esc(relNote)}${esc(ebNote)}</small></td>
+          <td class="bar-cell">${hasScore ? `<i style="left:${from}%;width:${to - from}%"${isWhiteBox(r) ? ' class="white"' : ""}></i>` : ""}</td>
+          <td class="value">${hasScore ? formatPrimary(view, v) : "—"}</td>
+          ${posterior ? `<td>${whole(m.debiased_bias_ess)}</td><td>${whole(r.ess_bulk ?? m.min_ess_bulk ?? m.ess_bulk)}</td><td>${percent(r.diag_clean ?? m.diag_clean)}</td>`
             : `<td>${percent(m.coverage_90 ?? m.mean_coverage_90)}</td>`}
-          <td>${walls(r.main_run ? NaN : verified(r) ? r.wall_s_median : r.claimed_wall_s)}</td></tr>`;
+          <td>${walls(r.main_run ? NaN : verified(r) ? (m.total_s ?? r.wall_s_median) : r.claimed_wall_s)}</td></tr>`;
       }).join("");
       return `${title ? `<h3 class="group-title">${title}<small>${note}</small></h3>` : ""}` +
-        table(["", "Sampler", "", primaryMetric(view).name, ...(posterior ? ["Bias-ESS", "Clean seeds"] : ["90% coverage"]), "Median wall"], body, title ? note : "Ranking");
+        table(["", "Sampler", "", primaryMetric(view).name, ...(posterior ? ["Bias-ESS", "Bulk ESS", "Clean seeds"] : ["90% coverage"]), "Total / wall"], body, title ? note : "Ranking");
     }
 
     function render() {
@@ -415,11 +464,11 @@
         if (!verified(r) || seen.has(r.author)) return false;
         return seen.add(r.author);
       });
-      const values = shown.filter(verified).map(runScore);
+      const values = shown.filter(verified).map(runScore).filter(Number.isFinite);
       const [white, black] = [shown.filter(isWhiteBox), shown.filter(r => !isWhiteBox(r))];
       root.innerHTML = (posterior
-        ? section(`<span><span class="access"></span>Black-box</span>`, "Log density and gradient only", black, values) +
-          section(`<span><span class="access white"></span>White-box</span>`, "Reads model code, reference only", white, values)
+        ? section(`<span><span class="access"></span>Black-box (apin-broker)</span>`, "Log density and gradient only (.py / std-only .rs)", black, values) +
+          section(`<span><span class="access white"></span>Non-black-box references</span>`, "Reads model code / full native (compile-inclusive total time & parity receipts)", white, values)
         : section("", "", shown, values)) || '<p class="empty">No runs yet.</p>';
       if (contributed.length > seen.size || all) {
         root.insertAdjacentHTML("beforeend", `<button data-all aria-pressed="${all}">${all ? "Show each contributor’s best run" : `Show all ${contributed.length} contributor runs`}</button>`);
@@ -463,10 +512,11 @@
     const unopened = !part.records.length;
     const isMain = viewKey(view) === viewKey(flagship);
     const budget = !(part.runs.length && part.refs.length) ? ""
-      : isMain ? "Contributors get 100,000 evaluations per target on 27 targets. Reference runs have no evaluation cap and cover 20 targets."
+      : isMain ? "Contributors get 100,000 evaluations per target on 27 targets (1 CPU core). 20-target reference snapshots appear in the table below with explicit coverage and are never plotted on the 27-target hero chart."
+      : view.suite === "frontier_v08" ? "Active v0.8.0 multicore flagship (cpu-N): 32-target release snapshot (30 public incl. v08_orthogonal + 2 posteriordb holdout; 38 total with sealed holdouts). Strict 1:1 lane & denominator parity."
       : "Contributors get 100,000 evaluations per target. Reference runs have no evaluation cap.";
     const footnote = [
-      view.arena === "posterior" ? "Bias-ESS is debiased." : "",
+      view.arena === "posterior" ? "Bias-ESS is debiased; Bulk ESS and compile-inclusive total times are shown alongside. Runs with silent_fail or flagged reliability cannot claim official records; E-BFMI < 0.3 is informational only." : "",
       rows.some(r => r.main_run) ? "Includes per-target scores from verified main challenge runs." : "",
       live ? "" : `Live runs failed to load. Showing references from ${esc(label)}.`,
     ].filter(Boolean).join(" ");
