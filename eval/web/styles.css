@@ -2,6 +2,8 @@
 :root {
   /* Strongest cell of a shaded table. */
   --shade: light-dark(#bccb9b, #395536);
+  /* Best cell of a log-scale table. It is deeper, so that every factor of 10 is a visible step. */
+  --heat: light-dark(#8ca75b, #4b6e3a);
 }
 html,
 body {
@@ -882,6 +884,39 @@ th {
   font-size: 13px;
   line-height: 1.15;
   color: var(--num-body);
+}
+/* Mixed in OKLab over the opaque page colour, so equal ratios are equal steps for the eye. */
+.heat,
+.shaded td.heat {
+  background: color-mix(in oklab, var(--heat) var(--tint), var(--num-paper));
+}
+.heat :is(small, .ratio.clean) {
+  color: var(--num-ink);
+}
+.heat .ratio.unknown {
+  padding-inline: 5px;
+  background: var(--num-wash);
+}
+.heat-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px 12px;
+  margin-top: 16px;
+  font-size: 14px;
+  color: var(--num-body);
+}
+.heat-key + .scroll {
+  margin-top: 8px;
+}
+.heat-ramp {
+  display: flex;
+  gap: 2px;
+}
+.heat-ramp .heat {
+  padding: 1px 9px;
+  color: var(--num-ink);
 }
 .shaded td.flat {
   background: none;

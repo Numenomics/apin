@@ -289,6 +289,14 @@ function navigation() {
 }
 
 /* ---------- shaded tables ---------- */
+// Bias-ESS and speedups span orders of magnitude: log scale. Shares and coverage are bounded: tint() is linear.
+const heatCell = (strength, extra = "") => `class="heat${extra}" style="--tint:${(6 + 94 * strength).toFixed(1)}%"`;
+function heatKey() {
+  const factors = Array.from({ length: EvalResults.HEAT_DECADES + 1 }, (_, d) => 10 ** d);
+  const strengths = EvalResults.heat(factors.map((x) => 1 / x));
+  return `<p class="heat-key">Times below the best, log scale <span class="heat-ramp">${factors.map((x, i) =>
+    `<span ${heatCell(strengths[i])}>${i ? x.toLocaleString("en-US") + "×" + (i === factors.length - 1 ? "+" : "") : "Best"}</span>`).join("")}</span></p>`;
+}
 const tint = (strength) => `style="--tint:${(100 * (0.03 + 0.42 * Math.max(0, Math.min(1, strength)))).toFixed(1)}%"`;
 const divider = (v, i) => (i === v.own.length && i ? " divide" : "");
 const tableHead = (v, first, ids) => `<thead><tr><th scope="col">${first}</th>${ids.map((id, i) =>
@@ -346,13 +354,13 @@ function keyFor(seen, wording = {}) {
 
 function scoreCells(v, r, ids) {
   const values = ids.map((id) => valueOf(r.methods[id], v.key));
-  const best = Math.max(...values.filter(Number.isFinite), 0);
+  const strengths = EvalResults.heat(values);
   return ids.map((id, i) => {
     const m = r.methods[id];
     if (!m || outcome(m) === "missing") return absent(v, i, "N/A", "Not run on this model");
     if (values[i] == null) return verdict(m) ? absent(v, i, `–<small>${ratio(m, id)}</small>`)
       : absent(v, i, "–", legacy(m) ? "Incomplete (legacy)" : "Not recorded");
-    return `<td class="${divider(v, i)}" ${tint(best > 0 ? values[i] / best : 0)}>${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
+    return `<td ${heatCell(strengths[i], divider(v, i))}>${fmt(values[i], v.key)}<small>${ratio(m, id)}</small></td>`;
   }).join("");
 }
 function shareCell({ k, n }, extra = "") {
@@ -372,7 +380,7 @@ function overview(v) {
       `<tr><td class="absent only" colspan="${ids.length + 1}">Only run on ${esc([...new Set(all.map((r) => laneWords(r.lane)))].join(" and "))}</td></tr>`}</tbody>`).join("");
   return modeLegend(v) + section("Results",
     `${v.options[v.key][1]}, higher is better. Stronger colour is closer to the best in the row.`,
-    cleanKey(v) + scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
+    cleanKey(v) + heatKey() + scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}${scores}</table>`)) +
   diagnostics(v);
 }
 
@@ -879,19 +887,19 @@ function versions(v) {
   const heading = (x) => `${kind(x.id) ? mark(kind(x.id)) : `<i class="mark blank"></i>`}${esc((x.label ?? x.id).replace(/-(black|white)box$/, ""))}`;
   const head = `<thead><tr><th scope="col">Version</th>${groups.map((g) => `<th scope="col">${esc(tabs[g.tab].name)}</th>`).join("")}</tr></thead>`;
   const progress = new Map(newest.map((x) => [x.id, groups.map((g) => EvalResults.versionProgress(g.rs, x.id, v.key))]));
-  const best = groups.map((_, i) => Math.max(0, ...newest.map((x) => progress.get(x.id)[i].median ?? 0)));
-  const body = newest.map((x) => {
+  const strengths = groups.map((_, i) => EvalResults.heat(newest.map((x) => progress.get(x.id)[i].median)));
+  const body = newest.map((x, row) => {
     const open = s.open === x.id;
     return `<tr><th scope="row"><button data-model="${esc(x.id)}" aria-expanded="${open}" title="${esc([x.label ?? x.id, x.git_sha, x.budget_note].filter(Boolean).join(", "))}">${heading(x)}</button></th>
-      ${progress.get(x.id).map((p, i) => p.n ? `<td ${tint(best[i] ? p.median / best[i] : 0)}>${times(p.median)}<small>${p.ahead} of ${p.n} ahead</small></td>` : `<td class="absent">N/A</td>`).join("")}</tr>
+      ${progress.get(x.id).map((p, i) => p.n ? `<td ${heatCell(strengths[i][row])}>${times(p.median)}<small>${p.ahead} of ${p.n} ahead</small></td>` : `<td class="absent">N/A</td>`).join("")}</tr>
       ${open ? `<tr class="expanded"><td colspan="${groups.length + 1}">${versionDetail(v, x, groups, kind(x.id))}</td></tr>` : ""}`;
   }).join("");
   const every = scroller(`<table class="plain"><thead><tr><th scope="col">Model</th>${list.map((x) => `<th scope="col">${esc(x.label ?? x.id)}</th>`).join("")}<th scope="col">nutpie</th></tr></thead>
     <tbody>${groups.flatMap((g) => g.rs).map((r) => { const xs = list.map((x) => versionMeasure(r.versions?.[x.id], v.key)), top = Math.max(...xs.filter(Number.isFinite), 0);
       return `<tr><th scope="row">${esc(label(r))}</th>${xs.map((x) => `<td class="${x != null && x === top ? "best" : ""}">${fmt(x, v.key)}</td>`).join("")}<td>${fmt(versionMeasure(r.nutpie, v.key), v.key)}</td></tr>`; }).join("")}</tbody></table>`);
-  return section("Results", `${v.options[v.key][1]} as a multiple of nutpie on the same model, then the median over each suite. Above 1× is better than nutpie, and a failed run counts as zero. Stronger colour is closer to the best version. Select a version to see every model.`,
+  return section("Results", `${v.options[v.key][1]} as a multiple of nutpie on the same model, then the median over each suite. Above 1× is better than nutpie, and a failed run counts as zero. Stronger colour is closer to the best version in the column. Select a version to see every model.`,
     `<div class="legend"><span>${mark("white")}${doc("passes", "White-box")}</span><span>${mark("black")}${doc("cascade", "Black-box")}</span></div>` +
-    scroller(`<table class="shaded versions">${head}<tbody>${body}</tbody></table>`) + fold("versions", "Every model and version", every)) +
+    heatKey() + scroller(`<table class="shaded versions">${head}<tbody>${body}</tbody></table>`) + fold("versions", "Every model and version", every)) +
   section("Diagnostics", "Share of clean runs. " + CLEAN, scroller(`<table class="shaded versions">${head}<tbody>${newest.map((x) =>
     `<tr><th scope="row">${heading(x)}</th>${progress.get(x.id).map((p) => p.n ? shareCell(p.clean) : `<td class="absent">N/A</td>`).join("")}</tr>`).join("")}</tbody></table>`));
 }
