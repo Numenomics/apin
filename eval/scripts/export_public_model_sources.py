@@ -12,12 +12,16 @@ and each one fails closed:
 * A listed model is refused if any registry calls it a held-out target (``sealed_ids``).
 * The finished bytes are searched again for private ids, sealed ids and the text of sealed
   files (``bundle_leaks``), and so is every other file under ``eval/web/data`` (``asset_leaks``).
+  A held-out row is searched to its full depth (``_sealed_row_leaks``).
+
+Every exporter writes through ``publish``. It searches the bytes in memory first, so a refused
+export leaves the directory as it was.
 
     python3 eval/scripts/export_public_model_sources.py           # write the bundle
     python3 eval/scripts/export_public_model_sources.py --check   # compare it, write nothing
 
-``export_v08_apin_release.py`` calls ``build_bytes`` and ``asset_leaks`` for every export and
-check, ``scripts/check_repo_integrity.py`` calls ``problems``, and CI runs both.
+``scripts/check_repo_integrity.py`` calls ``problems``, and the release exporters search their
+files on every export and check. CI runs both.
 Standard library only.
 """
 from __future__ import annotations
@@ -26,11 +30,13 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, NamedTuple
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -128,9 +134,24 @@ SEALED_IDS = frozenset((
 ))
 _PRIVATE = re.compile(r"(?<![a-z0-9])(?:priv[_-]+[a-z0-9]|private[_-]+holdout|apin[_-]+private)", re.IGNORECASE)
 _SEALED_PREFIX = re.compile(r"^(?:pdb_)?(?:priv|private|val|holdout)_", re.IGNORECASE)
-# A result row may carry scores for a sealed target. It may not carry any of these.
+# A result row may carry scores for a sealed target. At no depth may it carry any of these keys.
 _SOURCE_KEYS = frozenset(("num", "stan", "source", "sources", "code", "data", "inline", "model_source", "stan_source",
                           "num_source", "data_json"))
+# Any other key made of one of these words, such as `modelCode` or `source_path`, unless it holds a plain number.
+_SOURCE_WORDS = frozenset(("stan", "source", "sources", "code", "inline", "data", "dataset", "path", "paths", "file",
+                           "files", "filename", "url", "urls", "uri", "program", "text", "src"))
+_SCORE_KEYS = frozenset(("evals_source",))  # how evaluations were counted, e.g. "meter"
+# The whole of a referee record: RunVerdict.to_json(), its statistics and its rungs.
+_REFEREE_KEYS = frozenset((
+    "status", "n_draws", "stats", "rung_passes", "n_rung", "n_rel", "rung", "reliability", "reason",
+    "T1_location", "T2_copula", "T3_sliced_w1", "T4_mmd2", "T5_domain",
+    "Exploratory", "Intermediate", "Standard", "Precision",
+))
+_PATH = re.compile(r"\.(?:stan|num|jsonl?|py|csv|rds|rda|parquet|np[yz]|[hc]pp|so)\b|://|\\\\|(?:^|[\s\"'=:(])(?:~|\.{0,2})/\w"
+                   r"|\b(?:models|apin_eval|harness|crates)/", re.IGNORECASE)
+_CODE = re.compile(r"[\n\r{}]|\+=|<-|~\s*\w+\s*\(|\w_lp[dm]f\b|\btransformed (?:data|parameters)\b|\bgenerated quantities\b")
+MAX_SEALED_STRING = 400  # the longest label in a held-out row has 175 characters
+MAX_SEALED_LIST = 64  # rows hold one value for each seed, never a data vector
 
 
 def _bare(target: str) -> str:
@@ -189,12 +210,23 @@ def _squash(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def _held_out_text(document: Any, bodies: Mapping[str, str]) -> list[str]:
+    """Names of the sealed files whose text appears in any string of the document."""
+    texts = [_squash(value) for _, _, value in _walk(document) if isinstance(value, str) and len(value) >= 40]
+    return [f"the text of held-out file {name} is in the document" for name, body in bodies.items()
+            if any(body in text for text in texts)]
+
+
+def _bodies(root: pathlib.Path, sealed: Iterable[str]) -> dict[str, str]:
+    squashed = {name: _squash(text) for name, text in _sealed_files(root, sealed).items()}
+    return {name: body for name, body in squashed.items() if len(body) >= 40}
+
+
 def bundle_leaks(data: bytes, *, root: pathlib.Path = ROOT) -> list[str]:
     """Reasons why these bytes may not be published as model_sources.json. Empty means none."""
     try:
         bundle = json.loads(data)
-        models = bundle["models"]
-        entries = dict(models)
+        entries = dict(bundle["models"])
     except (ValueError, KeyError, TypeError) as exc:
         return [f"unreadable model source bundle: {exc!r}"]
     sealed = sealed_ids(root)
@@ -205,50 +237,131 @@ def bundle_leaks(data: bytes, *, root: pathlib.Path = ROOT) -> list[str]:
     for path, key, value in _walk(bundle):
         if key == "sealed_holdout":
             found.append(f"sealed_holdout flag at {path}")
-        if isinstance(value, str):
-            tokens = set(re.findall(r"\w+", value)) | ({key} if key else set())
-            found += [f"held-out target {t} named at {path}" for t in sorted(tokens & sealed)]
-    texts = [_squash(e[lang]["text"]) for e in entries.values() for lang in ("num", "stan")
-             if isinstance(e.get(lang), dict) and isinstance(e[lang].get("text"), str)]
-    for name, text in _sealed_files(root, sealed).items():
-        body = _squash(text)
-        if len(body) >= 40 and any(body in t for t in texts):
-            found.append(f"the text of held-out file {name} is in the bundle")
+        tokens = {w for text in (key, value) if isinstance(text, str) for w in re.findall(r"\w+", text)}
+        found += [f"held-out target {t} named at {path}" for t in sorted(tokens & sealed)]
+    return found + _held_out_text(bundle, _bodies(root, sealed))
+
+
+def _source_key(key: str, value: Any) -> bool:
+    """Whether this key of a held-out row could name source, data or a file."""
+    if key in _SCORE_KEYS:
+        return False
+    if key.lower() in _SOURCE_KEYS:
+        return True
+    words = set(re.findall(r"[a-z]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()))
+    plain = value is None or isinstance(value, (bool, int, float))
+    return not plain and bool(words & _SOURCE_WORDS or "num" in re.split(r"[^a-z0-9]+", key.lower()))
+
+
+def _sealed_row_leaks(row: Any) -> list[str]:
+    """What a held-out row carries besides scores, at any depth. `$` is the row itself."""
+    found = []
+    for path, key, value in _walk(row):
+        where = path[:120]
+        if key is not None and _source_key(key, value):
+            found.append(f"source key {key!r} at {where}")
+        if isinstance(value, list) and len(value) > MAX_SEALED_LIST:
+            found.append(f"a list of {len(value)} values at {where}")
+        for text in (key, value):
+            if isinstance(text, str):
+                kind = "a path" if _PATH.search(text) else "code" if _CODE.search(text) else \
+                    "a long text" if len(text) > MAX_SEALED_STRING else None
+                if kind:
+                    found.append(f"{kind} at {where}")
+        if key == "referee":
+            records = value if isinstance(value, list) else [value]
+            if any(record is not None and not isinstance(record, dict) for record in records):
+                found.append(f"a referee value that is not a record at {where}")
+            for inner, name, leaf in _walk(records, path):
+                if name is not None and (name not in _REFEREE_KEYS or isinstance(leaf, list)):
+                    found.append(f"unknown referee field at {inner[:120]}")
     return found
 
 
-def asset_leaks(data_dir: pathlib.Path = WEB_DATA, *, root: pathlib.Path = ROOT) -> list[str]:
-    """The same question for every file the site serves from its data directory."""
+def _names_sealed(node: dict[str, Any], sealed: Iterable[str]) -> str | None:
+    """The held-out target that this object describes. Any field may name it."""
+    named = next((v for v in node.values() if isinstance(v, str) and is_sealed(v, sealed)), None)
+    return named or ("?" if node.get("sealed_holdout") not in (None, False) else None)
+
+
+def _file_leaks(name: str, raw: bytes, root: pathlib.Path, sealed: frozenset[str], bodies: Mapping[str, str]) -> list[str]:
+    """Reasons why these bytes may not be published under this name."""
+    found = []
+    if _PRIVATE.search(name) or _PRIVATE.search(raw.decode("utf-8", errors="replace")):
+        found.append("private holdout id or path")
+    if name.rsplit("/", 1)[-1] == DEFAULT_OUT.name:
+        return found + bundle_leaks(raw, root=root)
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        return [*found, f"unreadable JSON: {exc}"]
+    found += _private_strings(document) + _held_out_text(document, bodies)
+    seen: set[int] = set()  # rows inside a row that was searched already
+    for where, key, node in _walk({"root": document}):
+        target = key if key and is_sealed(key, sealed) else _names_sealed(node, sealed) if isinstance(node, dict) else None
+        if target is None or id(node) in seen:
+            continue
+        seen.update(id(value) for _, _, value in _walk(node) if isinstance(value, (dict, list)))
+        found += [f"held-out target {target} at {where[:120]} carries {x}" for x in _sealed_row_leaks(node if isinstance(node, dict) else [node])]
+    return found
+
+
+def payload_leaks(files: Mapping[str, bytes], *, root: pathlib.Path = ROOT) -> list[str]:
+    """The same question for files that exist only in memory, by name."""
     sealed = sealed_ids(root)
-    files = sorted(p for p in data_dir.rglob("*") if p.is_file() or p.is_symlink())
-    if not files:
-        return [f"{data_dir} holds no files to check"]
-    found: list[str] = []
-    for path in files:
+    bodies = _bodies(root, sealed)
+    return [f"{name}: {x}" for name, raw in files.items() for x in _file_leaks(name, raw, root, sealed, bodies)]
+
+
+def asset_leaks(data_dir: pathlib.Path = WEB_DATA, *, root: pathlib.Path = ROOT,
+                pending: Mapping[pathlib.Path, bytes] | None = None) -> list[str]:
+    """The same question for every file the site serves from its data directory.
+
+    ``pending`` holds files that are about to be written there. They count as if they were."""
+    new = {path.resolve().relative_to(data_dir.resolve()).as_posix(): raw for path, raw in (pending or {}).items()}
+    found, files = [], dict(new)
+    for path in sorted(p for p in data_dir.rglob("*") if p.is_file() or p.is_symlink()):
         name = path.relative_to(data_dir).as_posix()
-        if path.is_symlink() or path.suffix != ".json":
+        if path.is_symlink():
             found.append(f"{name}: only regular .json files belong here")
-            continue
-        raw = path.read_bytes()
-        if _PRIVATE.search(name) or _PRIVATE.search(raw.decode("utf-8", errors="replace")):
-            found.append(f"{name}: private holdout id or path")
-        if name == DEFAULT_OUT.name:
-            found += [f"{name}: {x}" for x in bundle_leaks(raw, root=root)]
-            continue
-        try:
-            document = json.loads(raw)
-        except ValueError as exc:
-            found.append(f"{name}: unreadable JSON: {exc}")
-            continue
-        found += [f"{name}: {x}" for x in _private_strings(document)]
-        for where, _, node in _walk({"root": document}):
-            if not isinstance(node, dict):
-                continue
-            target = next((node[k] for k in ("target", "case_id", "model") if isinstance(node.get(k), str)), "")
-            if (node.get("sealed_holdout") is True or is_sealed(target, sealed)) and _SOURCE_KEYS & node.keys():
-                found.append(f"{name}: held-out target {target or '?'} carries "
-                             f"{sorted(_SOURCE_KEYS & node.keys())} at {where[:120]}")
-    return found
+        elif name not in new:
+            files[name] = path.read_bytes()
+    if not files:
+        return [*found, f"{data_dir} holds no files to check"]
+    found += [f"{name}: only regular .json files belong here" for name in files if not name.endswith(".json")]
+    return found + payload_leaks({n: raw for n, raw in files.items() if n.endswith(".json")}, root=root)
+
+
+def _output_leaks(files: Mapping[pathlib.Path, bytes]) -> list[str]:
+    """Search these files, together with everything the site serves if one of them belongs to it."""
+    served = {p: raw for p, raw in files.items() if p.resolve().is_relative_to(WEB_DATA.resolve())}
+    found = payload_leaks({str(p): raw for p, raw in files.items() if p not in served})
+    return found + (asset_leaks(WEB_DATA, pending=served) if served else [])
+
+
+def require_no_leaks(files: Mapping[pathlib.Path, bytes]) -> None:
+    found = _output_leaks(files)
+    if found:
+        raise ValueError("zero-leak check failed: " + "; ".join(found[:5]))
+
+
+def publish(files: Mapping[pathlib.Path, bytes]) -> None:
+    """Write all files, or raise and write none. The zero-leak check runs on the bytes in memory."""
+    require_no_leaks(files)
+    staged: list[tuple[str, pathlib.Path]] = []
+    try:
+        for path, raw in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            staged.append((temporary, path))
+            with os.fdopen(handle, "wb") as out:
+                out.write(raw)
+            os.chmod(temporary, 0o644)
+        for temporary, path in staged:
+            os.replace(temporary, path)
+    finally:
+        for temporary, _ in staged:
+            pathlib.Path(temporary).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -441,9 +554,8 @@ def main(argv: list[str] | None = None) -> int:
         found = problems()
     else:
         try:
-            data = build_bytes()
-            DEFAULT_OUT.write_bytes(data)
-            found = asset_leaks()
+            publish({DEFAULT_OUT: build_bytes()})
+            found = []
         except (OSError, ValueError, KeyError, TypeError) as exc:
             found = [str(exc)]
     if found:

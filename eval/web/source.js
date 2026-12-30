@@ -138,7 +138,8 @@ const EvalSource = (() => {
       ["parameters", first(receipt, "max_theta_err")],
     ].filter(([, x]) => x !== undefined).map(([name, x]) => `${name} ${small(x)}`);
     if (!errors.length) return "";
-    const settings = [receipt.n_probes && `${receipt.n_probes} probes`, "<code>propto=False</code>", "<code>jacobian=True</code>"].filter(Boolean).join(", ");
+    const probes = receipt.n_probes;
+    const settings = [Number.isInteger(probes) && probes >= 0 && `${probes} probes`, "<code>propto=False</code>", "<code>jacobian=True</code>"].filter(Boolean).join(", ");
     return `The .num model matches the .stan program in BridgeStan. Largest error: ${errors.join(", ")} (${settings}).`;
   }
 

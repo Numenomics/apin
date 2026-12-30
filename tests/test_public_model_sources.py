@@ -120,6 +120,143 @@ def test_release_files_may_score_a_held_out_target_but_not_carry_its_source(tmp_
     assert sources.asset_leaks(tmp_path)
 
 
+def _nested_leaks() -> dict[str, dict]:
+    """Held-out rows with a leak below their first level. Each one escaped the check of the row's own keys."""
+    stan = (ROOT / "models" / "lotka_volterra.stan").read_text(encoding="utf-8")
+
+    def seeds(**fields: object) -> dict:
+        return {"methods": {"numenomics": {"seeds": {"status": ["ok"], **fields}}}}
+
+    def referee(**fields: object) -> dict:
+        return seeds(referee=[{"stats": {"T1_location": 0.1}, **fields}])
+
+    return {
+        "source under a method": {"methods": {"numenomics": {"stan": "model"}}},
+        "source under the seeds": seeds(source="x"),
+        "source in a list of lists": {"extra": [[{"num_source": "x"}]]},
+        "another spelling": {"meta": {"modelCode": "x"}},
+        "upper case": {"meta": {"STAN": "x"}},
+        "a path key": {"meta": {"file_path": "x"}},
+        "a path value": {"meta": {"note": "see models/lotka_volterra.stan"}},
+        "an absolute path": {"meta": {"note": "/home/user/holdouts/x"}},
+        "a link": {"meta": {"note": "https://example.org/x"}},
+        "code under a plain key": {"meta": {"note": "y ~ normal(mu, sigma)"}},
+        "a block of code": {"meta": {"note": "model { }"}},
+        "code as a key": {"meta": {"parameters { real x; }": 1}},
+        "the sealed program": {"meta": {"note": stan}},
+        "a long text": {"meta": {"note": "abc " * 200}},
+        "a data vector": {"meta": {"y": [0.5] * 200}},
+        "source in the referee": referee(source="x"),
+        "source in the referee statistics": seeds(referee=[{"stats": {"T1_location": 0.1, "stan": "x"}}]),
+        "a path in the referee": referee(reason="failed on models/num/x.num"),
+        "data in the referee": referee(y=[28, 8, -3]),
+        "data under a known referee name": referee(stats=[28, 8, -3]),
+        "text instead of a referee record": seeds(referee=["mu tau theta"]),
+        "a private id in the referee": referee(reason=PRIVATE_ID),
+    }
+
+
+@pytest.mark.parametrize("name", list(_nested_leaks()))
+def test_a_leak_inside_a_held_out_row_is_found_at_any_depth(name: str) -> None:
+    extra = _nested_leaks()[name]
+    for row in ({"target": SEALED, **extra}, {"target": "pdb_other", "sealed_holdout": True, **extra},
+                {"target": "pdb_garch11", "case_id": SEALED, **extra}):
+        assert sources.payload_leaks({"v9.json": json.dumps({"targets": [row]}).encode()}), name
+    # The held-out id can also be the key that holds the row.
+    assert sources.payload_leaks({"v9.json": json.dumps({"by_target": {SEALED: extra}}).encode()}), name
+
+
+def test_a_complete_referee_record_is_allowed_in_a_held_out_row() -> None:
+    from apin_eval import referee_v2
+
+    record = referee_v2.RunVerdict(
+        status="ok", n_draws=4000, stats=dict.fromkeys(referee_v2.STAT_NAMES, 0.1),
+        rung_passes=dict.fromkeys(("Exploratory", "Intermediate", "Standard", "Precision"), True),
+        n_rung=4000, n_rel=4000, rung="Precision", reliability="ok").to_json()
+    row = {"target": SEALED, "sealed_holdout": True, "evals_source": "meter", "num_warmup": 1000,
+           "methods": {"numenomics": {"kernel": "WB-LSE-T1(d=10)", "seeds": {"referee": [record, None]}}}}
+    assert sources.payload_leaks({"v9.json": json.dumps({"targets": [row]}).encode()}) == []
+
+
+def test_a_sealed_program_is_found_in_a_public_row_and_under_a_nested_key(bundle: dict) -> None:
+    stan = (ROOT / "models" / "lotka_volterra.stan").read_text(encoding="utf-8")
+    public = {"targets": [{"target": "pdb_garch11", "meta": {"note": "// renamed\n" + stan}}]}
+    assert sources.payload_leaks({"v9.json": json.dumps(public).encode()})
+    clean = bundle["models"]["pdb_garch11"]
+    assert _leaks(_with(bundle, "pdb_garch11", {**clean, "data": {"note": stan}}))
+    assert _leaks(_with(bundle, "pdb_garch11", {**clean, "data": {SEALED: {"n": 1}}}))
+
+
+def _tree(folder: Path) -> dict[str, bytes]:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+LEAKING = json.dumps({"targets": [{"target": SEALED, "meta": {"stan_code": "x"}}]}).encode()
+
+
+def test_publish_writes_every_file_or_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sources, "WEB_DATA", tmp_path)
+    old, new = tmp_path / "old.json", tmp_path / "releases" / "new.json"
+    old.write_bytes(b"{}")
+    # The leak is in the last file, so a check after each write would leave the first ones behind.
+    with pytest.raises(ValueError, match="zero-leak"):
+        sources.publish({old: b"[1]", new: b"[2]", tmp_path / "z.json": LEAKING})
+    assert _tree(tmp_path) == {"old.json": b"{}"} and not new.parent.exists()
+    # A leak that is already served stops an unrelated export, unless this export replaces it.
+    old.write_bytes(LEAKING)
+    with pytest.raises(ValueError, match="zero-leak"):
+        sources.publish({new: b"[2]"})
+    assert _tree(tmp_path) == {"old.json": LEAKING}
+    sources.publish({old: b"[1]", new: b"[2]"})
+    assert _tree(tmp_path) == {"old.json": b"[1]", "releases/new.json": b"[2]"}
+    # A disk error while the files are prepared leaves the old ones and no temporary file.
+    monkeypatch.setattr(sources.os, "chmod", lambda *_: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(OSError):
+        sources.publish({old: b"[3]", new: b"[4]"})
+    assert _tree(tmp_path) == {"old.json": b"[1]", "releases/new.json": b"[2]"}
+
+
+@pytest.mark.parametrize("exporter", [v08, v08.v05], ids=["v0.8.0", "v0.7.2"])
+@pytest.mark.parametrize("present", [False, True], ids=["new", "existing"])
+def test_a_refused_release_export_leaves_the_directory_alone(
+    exporter, present: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    release = json.loads((sources.WEB_DATA / "releases" / f"{exporter.REV}.json").read_bytes())
+    row = next(t for t in release["paper_evals"]["targets"] if t["target"] == SEALED or t.get("sealed_holdout")
+               or sources.is_sealed(t["target"], sources.sealed_ids()))
+    next(iter(row["methods"].values()))["seeds"]["referee"] = [{"stats": {"T1_location": 0.1, "source_path": "x"}}]
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"releases": []}', encoding="utf-8")
+    monkeypatch.setattr(exporter, "build_release", lambda *_, **__: release)
+    monkeypatch.setattr(exporter, "RELEASES_MANIFEST", manifest)
+    out = tmp_path / "out" / "release.json"
+    if present:
+        out.parent.mkdir()
+        out.write_bytes(b"{}")
+    before = _tree(tmp_path)
+    assert exporter.main(["--out", str(out), "--update-manifest"]) == 1
+    assert "zero-leak check failed" in capsys.readouterr().err
+    assert _tree(tmp_path) == before
+    assert out.parent.exists() is present
+    assert exporter.main(["--out", str(out), "--check"]) == 1
+    assert "zero-leak check failed" in capsys.readouterr().err
+
+
+def test_an_accepted_release_export_writes_all_files_and_the_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes((sources.WEB_DATA / "releases.json").read_bytes())
+    for module in (v08, v08.v05):
+        monkeypatch.setattr(module, "RELEASES_MANIFEST", manifest)
+    published = sources.WEB_DATA / "releases"
+    out = tmp_path / "v0.8.0.json"
+    assert v08.main(["--out", str(out), "--update-manifest"]) == 0
+    for name in ("v0.8.0.json", "v0.8.0_cascade_versions.json", "v0.8.0_prism_sbi.json", "v0.8.0_pfn_ppd.json"):
+        assert (tmp_path / name).read_bytes() == (published / name).read_bytes()
+    assert (tmp_path / "model_sources.json").read_bytes() == sources.DEFAULT_OUT.read_bytes()
+    assert json.loads(manifest.read_bytes())["default_rev"] == "v0.8.0"
+    assert v08.main(["--out", str(out), "--check"]) == 0
+
+
 def test_build_refuses_a_held_out_or_untracked_model(monkeypatch: pytest.MonkeyPatch) -> None:
     public = sources.PUBLIC_MODELS
     held_out = sources._posteriordb("lotka_volterra", "hudson_lynx_hare")

@@ -104,7 +104,7 @@ const names = {
   frontier_ill_posed_inverse_64d: "Ill-posed inverse",
   frontier_damped_spectral_24d: "Damped spectroscopy",
 };
-const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, sectionOf, versionMeasure } = EvalResults;
+const { engineName, outcome, lower, measure, benchmarkRows, winners, cleanRuns, verdict, versionVerdict, sectionOf, versionMeasure } = EvalResults;
 const esc = (v) =>
   String(v ?? "")
     .replaceAll("&", "&amp;")
@@ -322,9 +322,9 @@ function ratio(m, id = "") {
   return x ? `<span title="${describe(m, id)}">${pill(x)}</span>` : `<span class="ratio" title="Diagnostics not recorded">N/A</span>`;
 }
 // Explains only the kinds of fraction that this view shows, at its own number of runs.
-function cleanKey(v) {
-  const cells = v.rows.flatMap((r) => Object.values(r.methods)).filter((m) => outcome(m) !== "missing" && !m.sbi && !m.pfn);
-  const seen = cells.map(verdict), n = Math.max(1, ...seen.map((x) => x?.n ?? 0));
+const cleanKey = (v) => keyFor(v.rows.flatMap((r) => Object.values(r.methods)).filter((m) => outcome(m) !== "missing" && !m.sbi && !m.pfn).map(verdict));
+function keyFor(seen) {
+  const n = Math.max(1, ...seen.map((x) => x?.n ?? 0));
   const items = [
     ["clean", n, "clean", "Every run converged without a divergence"],
     ["some", n - 1, "clean", "Some runs were clean"],
@@ -621,7 +621,7 @@ function budgetNote(r) {
   const runs = Math.max(0, ...Object.values(r.methods).map((m) => EvalResults.runsOf(m).length));
   const count = (n) => n.toLocaleString("en-US");
   const schedule = b?.n_chains > 0 && b.n_draws > 0
-    && `${b.n_chains} chains × (${b.warmup ? count(b.warmup) + " warmup + " : ""}${count(b.n_draws / b.n_chains)} draws)`;
+    && `${b.n_chains} chains × (${b.warmup > 0 ? count(+b.warmup) + " warmup + " : ""}${count(b.n_draws / b.n_chains)} draws)`;
   return [
     runs && `${plural(runs, "run")} per sampler${schedule ? `, each ${schedule}` : ""}.`,
     schedule && r.methods.blackjax_smc && `BlackJAX SMC keeps ${count(b.n_draws)} particles instead.`,
@@ -816,7 +816,7 @@ function calibration(v) {
     const x = valueOf(r.methods[id], "coverage_90");
     return x == null ? absent(v, i, "–", "Not run or not applicable") : `<td class="${divider(v, i)}" ${tint(1 - Math.abs(x - 0.9) / 0.3)}>${Math.round(100 * x)}%</td>`;
   }).join("")}</tr>`).join("");
-  const cases = v.rows[0].protocol?.n_eval;
+  const cases = esc(v.rows[0].protocol?.n_eval);
   return section("Diagnostics", `How often a 90% interval contains the true value. Stronger colour is closer to 90%.${cases ? ` Each number comes from ${cases} test cases, so small gaps mean little.` : ""}`,
     scroller(`<table class="shaded tight">${tableHead(v, "Model", ids)}<tbody>${body}</tbody></table>`));
 }
@@ -894,16 +894,17 @@ function versionDetail(v, x, groups, kind) {
   const ratio = (r) => { const a = versionMeasure(r.versions?.[x.id], v.key), b = versionMeasure(r.nutpie, v.key); return a == null || !(b > 0) ? null : a / b; };
   const scale = charts.scale("ratio", groups.flatMap((g) => g.rs.map(ratio)));
   const status = { flagged: "not all runs clean", silent_fail: "inaccurate", abstain: "abstained", timeout: "timed out", crash: "crashed" };
-  return `<div class="rows"><div class="row sub row-head"><span>Model</span>${charts.axis(scale)}<span class="num">${esc((x.label ?? x.id).replace(/-(black|white)box$/, ""))}</span><span class="num">nutpie</span><span class="num">Clean runs</span><span></span></div>
+  return `${keyFor(v.rows.filter((r) => r.versions?.[x.id]).map((r) => versionVerdict(r.versions[x.id])))}
+    <div class="rows"><div class="row sub row-head"><span>Model</span>${charts.axis(scale)}<span class="num">${esc((x.label ?? x.id).replace(/-(black|white)box$/, ""))}</span><span class="num">nutpie</span><span class="num">Clean runs</span><span></span></div>
     ${groups.flatMap((g) => g.rs.filter((r) => r.versions?.[x.id]).map((r) => {
-      const c = r.versions[x.id], k = c.diag_clean, n = c.n_seeds;
+      const c = r.versions[x.id], runs = versionVerdict(c);
       const route = typeof c.kernel === "string" ? c.kernel : Object.entries(c.kernel ?? {}).map(([k, n]) => k + "×" + n).join("+");
       return `<div class="row sub" title="${esc([kernel(route), Number.isFinite(c.wall_s) && seconds(c.wall_s), Number.isFinite(c.evals) && fmt(c.evals, "evals") + " evaluations", Number.isFinite(c.max_rhat) && "R̂ " + c.max_rhat.toFixed(3)].filter(Boolean).join(", "))}">
         <span class="name">${esc(label(r))}${status[c.status] ? ` <small class="aside alert">${status[c.status]}</small>` : ""}</span>
         ${charts.dots(scale, [{ kind: (kind || "own") + " solo", value: ratio(r) }], 1)}
         <span class="num">${fmt(versionMeasure(c, v.key), v.key)}</span><span class="num quiet">${fmt(versionMeasure(r.nutpie, v.key), v.key)}</span>
-        <span class="num">${k == null ? "–" : pill({ kind: k >= n ? "clean" : k ? "some" : "none", k, n, word: "clean" })}</span><span></span></div>`;
-    })).join("")}</div><p class="caption">The scale shows the multiple of nutpie, with 1× marked.</p>`;
+        <span class="num">${runs ? pill(runs) : "–"}</span><span></span></div>`;
+    })).join("")}</div><p class="caption">The scale shows the multiple of nutpie, with 1× marked. This table stores the median R̂ and divergences of each cell, so “converged” means that the median run did.</p>`;
 }
 
 /* ---------- how it was run and scored ---------- */

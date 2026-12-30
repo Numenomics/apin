@@ -160,8 +160,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"OK {args.out} matches the export ({len(data):,} bytes)")
         return 0
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
+    try:
+        v05.model_sources.publish({args.out: data})
+    except (OSError, ValueError) as exc:
+        print(f"{REV}: nothing published: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote {args.out} ({len(data):,} bytes)")
     return 0
 

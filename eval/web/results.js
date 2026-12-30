@@ -758,18 +758,34 @@ const EvalResults = (() => {
     };
   }
 
-  /* The one fraction a small cell shows, as { kind, k, n, word }. Null where nothing was recorded.
+  /* The one fraction a small cell shows, as { kind, k, n, word }, for every tab.
    * "clean", "some", "diverged" (none clean, yet all converged) and "none" count clean runs.
-   * "unfinished" means that no run finished. "unknown" has no clean rate, because the sampler
-   * reports no divergences, so its converged runs are counted under their own word. */
+   * "unfinished" means that no run finished. */
+  function classify({ k, n }, { runs, finished, allConverged, divergences }) {
+    if (runs && !finished) return { kind: "unfinished", k: 0, n: runs, word: "finished" };
+    if (!n) return null;
+    return { kind: k >= n ? "clean" : k ? "some" : allConverged && divergences > 0 ? "diverged" : "none", k, n, word: "clean" };
+  }
+  /* The verdict on a sampler. "unknown" has no clean rate, because the sampler reports no
+   * divergences, so its converged runs are counted under their own word. Null: nothing recorded. */
   function verdict(m) {
     if (!m || outcome(m) === "missing") return null;
     const b = breakdown([m]);
-    if (b.runs && !b.completed.k) return { kind: "unfinished", k: 0, n: b.runs, word: "finished" };
-    const { k, n } = b.runs ? b.clean : cleanRuns([m]);
-    if (n) return { kind: k === n ? "clean" : k ? "some" : b.state === "near" && b.divergences > 0 ? "diverged" : "none", k, n, word: "clean" };
+    const known = classify(b.runs ? b.clean : cleanRuns([m]),
+      { runs: b.runs, finished: b.completed.k, allConverged: b.state === "near", divergences: b.divergences });
+    if (known) return known;
     if (b.converged.n) return { kind: "unknown", ...b.converged, word: "converged" };
     return b.headline.n ? { kind: "unknown", ...b.headline, word: "passed" } : null;
+  }
+  /* The same verdict on a cell of the Versions tab. It stores counts, and the median R-hat and
+   * divergences of its finished runs, so there "converged" means that the median run did. */
+  function versionVerdict(cell) {
+    const n = finiteNum(cell?.n_seeds), k = finiteNum(cell?.diag_clean), rhat = finiteNum(cell?.max_rhat);
+    if (!(n > 0)) return null;
+    const statuses = Array.isArray(cell.seed_status) ? cell.seed_status : null;
+    const finished = finiteNum(cell.ok_seeds) ?? (statuses?.length ? statuses.filter((x) => x === "ok").length : versionScored(cell) ? n : 0);
+    return classify({ k: k ?? 0, n: k == null ? 0 : n },
+      { runs: n, finished, allConverged: finished >= n && rhat != null && rhat <= RHAT.clean, divergences: finiteNum(cell.divs) });
   }
 
   // Only raw speed needs a convergence guard. Accuracy and throughput are measured directly.
@@ -1694,6 +1710,7 @@ const EvalResults = (() => {
     runsOf,
     breakdown,
     verdict,
+    versionVerdict,
     wilson,
     candidatesFor,
     winners,

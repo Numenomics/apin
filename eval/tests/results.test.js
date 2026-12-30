@@ -40,6 +40,7 @@ const {
   pairedRisk,
   cleanRuns,
   verdict,
+  versionVerdict,
 } = require("../web/results.js");
 const v080 = require("../web/data/releases/v0.8.0.json");
 const v072 = require("../web/data/releases/v0.7.2.json");
@@ -2022,6 +2023,70 @@ test("every score carries its fraction of clean runs before a model is opened", 
   for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn", "gpu", "versions"]) assert.doesNotMatch(render(tab), /[▲△]/, tab);
   assert.match(results(render("gpu")), />0\/8\u00a0<span class="unit">clean</);
   assert.doesNotMatch(results(render("simulation")), /clean-key|class="ratio/);
+});
+
+test("the Versions tab uses the same verdicts as the other tabs", () => {
+  const data = bundle("v0.8.0");
+  const cell = (target, lane, id) => data.cascade_versions.targets.find((r) => r.target === target && r.lane === lane).versions[id];
+  const short = (x) => x && `${x.kind} ${x.k}/${x.n} ${x.word}`;
+  // Eight timeouts, and eight converged runs with a median of 710 divergences.
+  assert.equal(short(versionVerdict(cell("friends_breast_cancer_bnn", "cpu-4", "v0.3.0"))), "unfinished 0/8 finished");
+  assert.equal(short(versionVerdict(cell("exact_funnel_10d", "cpu-1", "v0.3.0"))), "diverged 0/8 clean");
+  // On four threads two of the eight runs timed out, so not all converged.
+  assert.equal(short(versionVerdict(cell("exact_funnel_10d", "cpu-4", "v0.3.0"))), "none 0/8 clean");
+  const base = { status: "ok", ok_seeds: 4, n_seeds: 4, diag_clean: 0, max_rhat: 1.01, divs: 3 };
+  assert.equal(short(versionVerdict(base)), "diverged 0/4 clean");
+  assert.equal(short(versionVerdict({ ...base, max_rhat: 1.2 })), "none 0/4 clean");
+  assert.equal(short(versionVerdict({ ...base, max_rhat: null })), "none 0/4 clean");
+  assert.equal(short(versionVerdict({ ...base, diag_clean: 4 })), "clean 4/4 clean");
+  assert.equal(short(versionVerdict({ ...base, diag_clean: 3 })), "some 3/4 clean");
+  assert.equal(short(versionVerdict({ ...base, ok_seeds: undefined, seed_status: Array(4).fill("crash") })), "unfinished 0/4 finished");
+  for (const x of [null, {}, { ...base, diag_clean: null }, { ...base, n_seeds: "4" }]) assert.equal(versionVerdict(x), null);
+
+  // Where both tabs show the same runs, they agree.
+  let compared = 0;
+  for (const r of benchmarkRows(v080).filter((r) => r.suite < 2 && r.lane === "cpu-4")) {
+    const versions = data.cascade_versions.targets.find((t) => t.target === r.target && t.lane === "cpu-4").versions;
+    for (const [id, version] of [["numenomics", "v0.8.0"], ["cascade_v06_blackbox", "v0.8.0-blackbox"]]) {
+      assert.deepEqual(versionVerdict(versions[version]), verdict(r.methods[id]), `${r.target} ${version}`);
+      compared++;
+    }
+  }
+  assert.equal(compared, 64);
+
+  const shown = (html, name) => html.split('class="expanded"')[1].split(`<span class="name">${name}`)[1].split('class="row sub"')[0];
+  const four = viewer(data)("versions", { open: "v0.3.0" });
+  assert.match(shown(four, "Breast cancer"), /<span class="ratio unfinished">0\/8\u00a0<span class="unit">finished</);
+  const one = viewer(data)("versions", { open: "v0.3.0", lane: "cpu-1" });
+  assert.match(shown(one, "Funnel"), /<span class="ratio diverged">0\/8\u00a0<span class="unit">clean</);
+  // The legend explains the kinds that this table shows.
+  const key = four.split('class="expanded"')[1].split('class="clean-key"')[1].split("</ul>")[0];
+  for (const kind of ["clean", "some", "diverged", "none", "unfinished"]) assert.ok(key.includes(`<span class="ratio ${kind}">`), kind);
+});
+
+test("no field of an inspected file reaches the page as markup", () => {
+  const { parity } = require("../web/source.js");
+  const evil = "<img src=x onerror=alert(1)>";
+  const receipt = { max_lp_rel: 1e-14, max_grad_rel: 2e-14, max_theta_err: 1e-15, n_probes: 16 };
+  const row = (extra) => ({ target: "pdb_garch11", split: "v08_posteriordb", suite: 0, parity_receipt: { ...receipt, ...extra } });
+  assert.match(parity(row({}), null), /\(16 probes, /);
+  assert.match(parity(row({ n_probes: 0 }), null), /\(0 probes, /);
+  for (const n_probes of [evil, [evil], { toString: () => evil }, "16", -1, 1.5, NaN, Infinity, null, true])
+    assert.doesNotMatch(parity(row({ n_probes }), null), /probes|<img/, String(n_probes));
+  for (const key of ["max_lp_rel", "max_grad_rel", "max_theta_err", "stale", "url", "note"])
+    assert.doesNotMatch(parity(row({ [key]: evil }), null), /<img/, key);
+  // The same receipt from the bundle instead of the row.
+  assert.doesNotMatch(parity({ target: "pdb_garch11", split: "", suite: 0 }, { models: { pdb_garch11: { parity: { ...receipt, n_probes: evil } } } }), /<img/);
+
+  const hostile = (change) => { const data = structuredClone(bundle("v0.8.0")); change(data); return viewer(data); };
+  const target = (data, name) => data.paper_evals.targets.find((t) => t.target === name);
+  const pages = {
+    n_probes: hostile((d) => { target(d, "pdb_garch11").parity_receipt = { ...receipt, n_probes: evil }; })("posteriordb", { open: "pdb_garch11" }),
+    warmup: hostile((d) => { d.provenance.budget["cpu-4"].warmup = evil; })("posteriordb", { open: "pdb_garch11" }),
+    n_eval: hostile((d) => { for (const t of d.prism_sbi.targets) t.protocol = { ...t.protocol, n_eval: evil }; })("simulation"),
+    versions: hostile((d) => { for (const t of d.cascade_versions.targets) for (const c of Object.values(t.versions)) Object.assign(c, { diag_clean: evil, n_seeds: evil, ok_seeds: evil, max_rhat: evil, divs: evil, seed_status: [evil] }); })("versions", { open: "v0.3.0" }),
+  };
+  for (const [name, html] of Object.entries(pages)) { assert.ok(html.length > 5000, name); assert.ok(!html.includes("<img src=x"), name); }
 });
 
 test("the page links to the docs instead of repeating them", () => {

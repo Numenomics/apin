@@ -701,14 +701,6 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
     }
 
 
-def _report_leaks() -> bool:
-    """Search every published data file for held-out sources and print what turns up."""
-    found = model_sources.asset_leaks()
-    for item in found:
-        print(f"{REV}: zero-leak check failed: {item}", file=sys.stderr)
-    return bool(found)
-
-
 def assert_sources_cover(release: dict[str, Any], sources: bytes) -> None:
     """Every public CPU model of the release has an entry, so a new one cannot be forgotten."""
     models = json.loads(sources)["models"]
@@ -763,63 +755,35 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     size = f"{len(data):,} bytes < {MAX_BYTES:,}"
+    outputs = (
+        (args.out, data), (sbi_out, sbi_data), (pfn_out, pfn_data), (versions_out, versions_data), (sources_out, sources_data),
+    )
+    files = {path: raw for path, raw in outputs if raw is not None}
     if args.check:
-        if not args.out.is_file() or args.out.read_bytes() != data:
-            print(f"{REV}: {args.out} does not match the export", file=sys.stderr)
+        try:
+            model_sources.require_no_leaks(files)
+        except (OSError, ValueError) as exc:
+            print(f"{REV}: {exc}", file=sys.stderr)
             return 1
-        if sbi_data is not None and (not sbi_out.is_file() or sbi_out.read_bytes() != sbi_data):
-            print(f"{REV}: {sbi_out} does not match the companion SBI export", file=sys.stderr)
-            return 1
-        if pfn_data is not None and (not pfn_out.is_file() or pfn_out.read_bytes() != pfn_data):
-            print(f"{REV}: {pfn_out} does not match the companion PFN export", file=sys.stderr)
-            return 1
-        if versions_data is not None and (not versions_out.is_file() or versions_out.read_bytes() != versions_data):
-            print(f"{REV}: {versions_out} does not match the companion Cascade versions export", file=sys.stderr)
-            return 1
-        if not sources_out.is_file() or sources_out.read_bytes() != sources_data:
-            print(f"{REV}: {sources_out} does not match the public model sources", file=sys.stderr)
-            return 1
-        if published and _report_leaks():
-            return 1
+        for path, raw in files.items():
+            if not path.is_file() or path.read_bytes() != raw:
+                print(f"{REV}: {path} does not match the export", file=sys.stderr)
+                return 1
         print(f"OK {args.out} matches the export ({size})")
         return 0
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
-    if sbi_data is not None:
-        sbi_out.write_bytes(sbi_data)
-    if pfn_data is not None:
-        pfn_out.write_bytes(pfn_data)
-    if versions_data is not None:
-        versions_out.write_bytes(versions_data)
-    sources_out.write_bytes(sources_data)
     if args.update_manifest and RELEASES_MANIFEST.is_file():
-        manifest = _read(RELEASES_MANIFEST)
-        manifest["default_rev"] = release_payload["rev"]
-        manifest.pop("baseline_rev", None)
-        entry = {
-            "rev": release_payload["rev"],
-            "label": release_payload["label"],
-            "date": release_payload["date"],
-            "archived": False,
-            "hardware_badge": release_payload["hardware_badge"],
-            "summary": release_payload["summary"],
-        }
-        releases_dir = args.out.parent
-        existing = [
-            r
-            for r in manifest.get("releases", [])
-            if r.get("rev") != release_payload["rev"] and (releases_dir / f"{r.get('rev')}.json").is_file()
-        ]
-        for r in existing:
-            r["archived"] = True
-        manifest["releases"] = [entry, *existing]
-        RELEASES_MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        files[RELEASES_MANIFEST] = v05.manifest_bytes(release_payload, args.out.parent)
+    try:
+        model_sources.publish(files)
+    except (OSError, ValueError) as exc:
+        print(f"{REV}: nothing published: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote {args.out} ({size}) from {args.apin_dir}")
     if versions_data is not None:
         print(f"Wrote {versions_out} ({len(versions_data):,} bytes < {MAX_CASCADE_VERSIONS_BYTES:,})")
     print(f"Wrote {sources_out} ({len(sources_data):,} bytes, no held-out sources)")
-    return 1 if published and _report_leaks() else 0
+    return 0
 
 
 if __name__ == "__main__":

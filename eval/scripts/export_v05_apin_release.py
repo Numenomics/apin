@@ -32,7 +32,8 @@ from collections import Counter
 from typing import Any
 
 # Also works under the isolated system Python used by the release check.
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[2]), str(pathlib.Path(__file__).resolve().parent)]
+import export_public_model_sources as model_sources
 from harness.models import ALL_PDB_DIMENSIONS, posteriordb_splits
 
 PDB_SPLITS = posteriordb_splits()
@@ -1759,6 +1760,23 @@ def serialize(payload: dict[str, Any], max_bytes: int = MAX_BYTES, label: str = 
     return data
 
 
+def manifest_bytes(release_payload: dict[str, Any], releases_dir: pathlib.Path) -> bytes:
+    """releases.json with this release as the default and every other one archived."""
+    manifest = _read(RELEASES_MANIFEST)
+    manifest["default_rev"] = release_payload["rev"]
+    manifest.pop("baseline_rev", None)
+    entry = {key: release_payload[key] for key in ("rev", "label", "date")}
+    entry |= {"archived": False} | {key: release_payload[key] for key in ("hardware_badge", "summary")}
+    existing = [
+        r for r in manifest.get("releases", [])
+        if r.get("rev") != release_payload["rev"] and (releases_dir / f"{r.get('rev')}.json").is_file()
+    ]
+    for r in existing:
+        r["archived"] = True
+    manifest["releases"] = [entry, *existing]
+    return (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Export the apin evaluation suite as release {REV}.")
     parser.add_argument("--apin-dir", type=pathlib.Path, default=DEFAULT_APIN_DIR,
@@ -1807,7 +1825,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{REV}: export failed: {exc}", file=sys.stderr)
         return 1
     size = f"{len(data):,} bytes < {MAX_BYTES:,}"
+    files = {path: raw for path, raw in ((args.out, data), (sbi_out, sbi_data), (pfn_out, pfn_data), (versions_out, versions_data))
+             if raw is not None}
     if args.check:
+        try:
+            model_sources.require_no_leaks(files)
+        except (OSError, ValueError) as exc:
+            print(f"{REV}: {exc}", file=sys.stderr)
+            return 1
         if not args.out.is_file():
             print(f"{REV}: {args.out} is missing; run without --check to write it", file=sys.stderr)
             return 1
@@ -1830,38 +1855,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         print(f"OK {args.out} matches the export ({size})")
         return 0
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
-    if sbi_data is not None:
-        sbi_out.parent.mkdir(parents=True, exist_ok=True)
-        sbi_out.write_bytes(sbi_data)
-    if pfn_data is not None:
-        pfn_out.parent.mkdir(parents=True, exist_ok=True)
-        pfn_out.write_bytes(pfn_data)
-    if versions_data is not None:
-        versions_out.parent.mkdir(parents=True, exist_ok=True)
-        versions_out.write_bytes(versions_data)
     if args.update_manifest and RELEASES_MANIFEST.is_file():
-        manifest = _read(RELEASES_MANIFEST)
-        manifest["default_rev"] = release_payload["rev"]
-        manifest.pop("baseline_rev", None)
-        entry = {
-            "rev": release_payload["rev"],
-            "label": release_payload["label"],
-            "date": release_payload["date"],
-            "archived": False,
-            "hardware_badge": release_payload["hardware_badge"],
-            "summary": release_payload["summary"],
-        }
-        releases_dir = args.out.parent
-        existing = [
-            r for r in manifest.get("releases", [])
-            if r.get("rev") != release_payload["rev"] and (releases_dir / f"{r.get('rev')}.json").is_file()
-        ]
-        for r in existing:
-            r["archived"] = True
-        manifest["releases"] = [entry, *existing]
-        RELEASES_MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        files[RELEASES_MANIFEST] = manifest_bytes(release_payload, args.out.parent)
+    try:
+        model_sources.publish(files)
+    except (OSError, ValueError) as exc:
+        print(f"{REV}: nothing published: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote {args.out} ({size}) from {args.apin_dir}")
     return 0
 
