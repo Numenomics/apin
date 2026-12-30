@@ -38,16 +38,18 @@ from apin_eval.baselines.stanli import (
 def test_cpu_method_rosters_drop_blackjax_nuts_and_keep_required_peers() -> None:
     from scripts import run_friends_v06_bakeoff as bakeoff
 
-    assert "blackjax_nuts" not in co.PEER_METHODS
-    assert "blackjax_nuts" not in co.BASELINE_METHODS
-    assert "blackjax_nuts" not in bakeoff.CPU_DEFAULT_PEERS
+    # Bucket A2 promoted `blackjax_nuts` back into the default CPU peer roster after fixing
+    # `max_num_doublings` stripping, finite-init retry, and max_treedepth telemetry.
+    assert "blackjax_nuts" in co.PEER_METHODS
+    assert "blackjax_nuts" in co.BASELINE_METHODS
+    assert "blackjax_nuts" in bakeoff.CPU_DEFAULT_PEERS
 
-    for keep in ("cmdstan_diag_e", "cmdstan_dense_e", "blackjax_smc", "stanli", "nutpie", "walnutpie", "numpyro"):
+    for keep in ("cmdstan_diag_e", "cmdstan_dense_e", "blackjax_nuts", "blackjax_smc", "stanli", "nutpie", "walnutpie", "numpyro"):
         assert keep in co.PEER_METHODS
         assert keep in bakeoff.CPU_DEFAULT_PEERS
 
-    # Explicit peer_max_evals cap still rejects uncapped peers including stanli and legacy blackjax_nuts.
-    for peer in ("stanli", "blackjax_nuts", "blackjax_smc", "cmdstan_diag_e", "cmdstan_dense_e"):
+    # Explicit peer_max_evals cap still rejects uncapped peers including stanli, blackjax_nuts, and pymc_nutpie.
+    for peer in ("stanli", "blackjax_nuts", "blackjax_smc", "cmdstan_diag_e", "cmdstan_dense_e", "pymc_nutpie"):
         with pytest.raises(ValueError, match=f"peer_max_evals.*{peer}"):
             co.make_plan(("exact_bimodal_2d",), [peer], budget={"peer_max_evals": 50_000})
 
@@ -274,7 +276,9 @@ def test_isolated_inproc_peer_does_not_double_count_setup_compile_in_total_secon
     out = co._run_isolated_inproc_peer("nutpie", cell, cb, stan, data, so, compile_s=10.0)
     assert out["status"] == "ok"
     assert out["compile_seconds"] == pytest.approx(10.3)
-    assert out["total_seconds"] == pytest.approx(11.5)
+    assert out["wall_seconds"] == pytest.approx(1.5)
+    assert out["total_seconds"] == pytest.approx(11.8)
+    assert out["total_seconds"] == pytest.approx(out["compile_seconds"] + out["wall_seconds"])
     assert "setup_compile_seconds" not in out
 
 

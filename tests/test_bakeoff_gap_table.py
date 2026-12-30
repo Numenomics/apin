@@ -119,6 +119,7 @@ def test_aggregate_fallback_when_per_seed_records_absent() -> None:
         "median_evals": 4000.0,
         "median_max_rhat": 1.005,
         "median_divs": 0.0,
+        "diag_clean": True,
     }
     _, silent_flags = format_gap_table(_make_doc(cell), cascade_label="cascade_v07")
     assert len(silent_flags) == 1

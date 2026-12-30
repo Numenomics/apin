@@ -161,7 +161,7 @@ class CmdStanRunMetrics:
     total_seconds: float
     n_chains: int
     n_draws: int
-    divergences: int
+    divergences: int | None
     protocol: BaselineProtocolMetadata
     total_evals: int | None = None
     sampling_leapfrog_evals: int | None = None
@@ -170,6 +170,8 @@ class CmdStanRunMetrics:
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
     sampling_evals: int | None = None
+    max_treedepth_hits: int | None = None
+    max_treedepth_pct: float | None = None
 
 
 def _parse_cmdstan_csv(
@@ -181,6 +183,7 @@ def _parse_cmdstan_csv(
     serial_chains: bool = False,
     expected_chains: int | None = None,
     expected_samples_per_file: int | None = None,
+    max_treedepth: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, int, int]:
     """Parse CmdStan output CSV files into `(draws, lp, divergences, total_leapfrog_steps)`.
 
@@ -268,6 +271,11 @@ def _parse_cmdstan_csv(
         draws = mat[:, keep]
 
     if phase_costs is not None:
+        if "treedepth__" in col_idx and len(mat) > 0:
+            eff_max_depth = 10 if max_treedepth is None else int(max_treedepth)
+            td_hits = int(np.sum(np.round(mat[:, col_idx["treedepth__"]]) >= eff_max_depth))
+            phase_costs["max_treedepth_hits"] = td_hits
+            phase_costs["max_treedepth_pct"] = round(100.0 * td_hits / len(mat), 4)
         if "n_leapfrog__" in col_idx:
             if n_warm > 0:
                 phase_costs.update(warmup_evals=warmup_evals, sampling_evals=total_leapfrog_evals - warmup_evals)
@@ -299,6 +307,7 @@ def run_cmdstan_baseline(
     metric: str = "diag_e",
     adapt_delta: float | None = None,
     max_treedepth: int | None = None,
+    init_radius: float | None = None,
     save_warmup: bool = False,
     cmdstan_path: str | Path | None = None,
     prebuilt_binary: str | Path | None = None,
@@ -331,6 +340,7 @@ def run_cmdstan_baseline(
             ("metric", metric),
             ("adapt_delta", "default(0.8)" if adapt_delta is None else f"{float(adapt_delta):g}"),
             ("max_treedepth", "default(10)" if max_treedepth is None else str(int(max_treedepth))),
+            ("init_radius", "default(2)" if init_radius is None else f"{float(init_radius):g}"),
             ("save_warmup", "1" if save_warmup else "0"),
         ),
     )
@@ -343,6 +353,10 @@ def run_cmdstan_baseline(
 
     env = os.environ.copy()
     env.update(cpu_pin_env(cpu_cores_pinned, stan_threads=stan_threads))
+    # CmdStan parallelizes chains via TBB (`num_threads` / `STAN_NUM_THREADS`); keep nested
+    # BLAS/OpenMP single-threaded to match peer-cell / stanli and prevent N x N oversubscription.
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env[key] = "1"
 
     t_parent_0 = time.perf_counter()
     compile_s = 0.0
@@ -392,6 +406,8 @@ def run_cmdstan_baseline(
                 "output",
                 f"file={out_prefix}",
             ]
+            if init_radius is not None:
+                run_cmd.append(f"init={float(init_radius):g}")
             if stan_threads:
                 run_cmd.append(f"num_threads={int(cpu_cores_pinned)}")
             if data_file is not None:
@@ -425,6 +441,7 @@ def run_cmdstan_baseline(
                 serial_chains=cpu_cores_pinned == 1,
                 expected_chains=int(chains),
                 expected_samples_per_file=eff_samples,
+                max_treedepth=max_treedepth,
             )
             total_s = time.perf_counter() - t_parent_0
             # Warm wall covers the CmdStan process, CSV output included. Our Python CSV parser is not
@@ -485,7 +502,7 @@ def run_cmdstan_baseline(
                 total_seconds=float(total_s),
                 n_chains=int(chains),
                 n_draws=0,
-                divergences=0,
+                divergences=None,
                 protocol=protocol,
             ),
         )
@@ -507,7 +524,7 @@ def run_cmdstan_baseline(
                 total_seconds=float(total_s),
                 n_chains=int(chains),
                 n_draws=0,
-                divergences=0,
+                divergences=None,
                 protocol=protocol,
             ),
         )

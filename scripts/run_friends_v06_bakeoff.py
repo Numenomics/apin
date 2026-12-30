@@ -27,11 +27,13 @@ from apin_eval import eval_orchestrator as co
 
 CPU_DEFAULT_PEERS: tuple[str, ...] = (
     "nutpie",
+    "nutpie_low_rank",
     "walnutpie",
     "cmdstan_diag_e",
     "cmdstan_dense_e",
     "stanli",
     "numpyro",
+    "blackjax_nuts",
     "blackjax_smc",
 )
 
@@ -144,19 +146,29 @@ def _seed_diag_clean_for_silent_fail(
     s_clean: Any,
     s_rhat: Any,
     s_divs: Any,
+    *,
+    divs_unreported: bool = False,
 ) -> bool:
-    """Return True iff an individual seed has clean diagnostics (diag_clean not False, R-hat <= 1.01, divs == 0)."""
-    if s_clean is False:
+    """Return True iff an individual seed has affirmative clean diagnostics for silent_fail.
+
+    Requires `not divs_unreported`, `s_clean is True`, finite `s_rhat <= 1.01`, AND a real
+    non-None divergence count `s_divs == 0`. Missing divergence evidence or `s_clean is None`
+    never qualifies as a verified silent failure.
+    """
+    if divs_unreported or s_clean is not True:
         return False
     has_rhat = isinstance(s_rhat, (int, float)) and not isinstance(s_rhat, bool) and math.isfinite(s_rhat)
-    if s_rhat is not None and not has_rhat:
+    if not has_rhat or s_rhat > 1.01:
         return False
-    if has_rhat and s_rhat > 1.01:
+    if (
+        s_divs is None
+        or isinstance(s_divs, bool)
+        or not isinstance(s_divs, (int, float))
+        or not math.isfinite(s_divs)
+        or s_divs != 0
+    ):
         return False
-    if s_divs is not None:
-        if isinstance(s_divs, bool) or not isinstance(s_divs, (int, float)) or not math.isfinite(s_divs) or s_divs != 0:
-            return False
-    return (s_clean is True) or has_rhat
+    return True
 
 
 def _seed_failed_accuracy(
@@ -166,7 +178,12 @@ def _seed_failed_accuracy(
     *,
     has_rung: bool,
 ) -> bool:
-    """Return True iff an individual seed failed accuracy (rung=='none', silent_fail, or seed bias_ess <= 15)."""
+    """Return True iff an individual seed failed accuracy (rung=='none', silent_fail, or seed bias_ess <= 15).
+
+    Explicit runtime errors/timeouts (`s_rel in ("error", "timeout")`) are never silent failures.
+    """
+    if s_rel in ("error", "timeout"):
+        return False
     if has_rung and (s_rung is None or str(s_rung).strip().lower() in ("none", "")):
         return True
     if s_rel == "silent_fail":
@@ -186,9 +203,9 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
     lines: list[str] = []
     silent_flags: list[dict[str, Any]] = []
     lines.append(
-        "| Target | Method | Contract | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean (R̂≤1.05) | R̂≤1.01 | R-hat | Divs | Compile (s) | Warmup (s) | Sample (s) | Total (s) | Wall (s) | Evals |"
+        "| Target | Method | Contract | Bias-ESS | Bias-ESS/s | Bias-ESS/1k evals | diag_clean (R̂≤1.05) | R̂≤1.01 | R-hat | Divs | MaxTD | Compile (s) | Warmup (s) | Sample (s) | Total (s) | Wall (s) | Evals |"
     )
-    lines.append("| :--- | :--- | :---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| :--- | :--- | :---: | ---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     for cid in doc["case_ids"]:
         ms = doc.get("per_case", {}).get(cid, {})
@@ -203,7 +220,7 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
             n_seeds = int(v.get("n", 0) or 0)
             if n_seeds > 0 and status_map.get("unavailable", 0) == n_seeds:
                 lines.append(
-                    f"| `{cid}` | `{short}` | `{contract}` | — | — | — | N/A (unavail) | N/A (unavail) | — | — | — | — | — | — | — | — |"
+                    f"| `{cid}` | `{short}` | `{contract}` | — | — | — | N/A (unavail) | N/A (unavail) | — | — | — | — | — | — | — | — | — |"
                 )
                 continue
 
@@ -216,18 +233,37 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
             ev = v.get("median_evals")
             rhat = v.get("median_max_rhat")
             divs = v.get("median_divs")
+            td_hits = v.get("median_max_treedepth_hits")
+            td_pct = v.get("median_max_treedepth_pct")
+            divs_unreported = bool(v.get("divs_unreported") or diag_meta.get("divs_unreported"))
             clean_list = v.get("seed_diag_clean") or []
             n_clean = sum(1 for x in clean_list if x is True)
+            if divs_unreported:
+                all_failed_conv = bool(clean_list) and all(x is False for x in clean_list)
+                diag_clean_cell = f"0/{n_seeds} (no divs)" if all_failed_conv else "N/A (no divs)"
+            else:
+                diag_clean_cell = f"{n_clean}/{n_seeds}"
             rhat_list = v.get("seed_max_rhat") or []
             n_rhat_101 = sum(1 for x in rhat_list if isinstance(x, (int, float)) and math.isfinite(x) and x <= 1.01)
             rhat_101_cell = f"{n_rhat_101}/{len(rhat_list)}" if rhat_list else "—"
             bess_s = (bess / wall) if (bess is not None and wall and wall > 0) else None
             bess_1k = (1000.0 * bess / ev) if (bess is not None and ev and ev > 0) else None
 
-            fmt = lambda x, p=1: f"{x:.{p}f}" if isinstance(x, (int, float)) and math.isfinite(x) else "—"
+            has_td_hits = isinstance(td_hits, (int, float)) and not isinstance(td_hits, bool) and math.isfinite(td_hits)
+            has_td_pct = isinstance(td_pct, (int, float)) and not isinstance(td_pct, bool) and math.isfinite(td_pct)
+            if has_td_hits and has_td_pct:
+                max_td_cell = f"{td_hits:.0f} ({td_pct:.1f}%)"
+            elif has_td_hits:
+                max_td_cell = f"{td_hits:.0f}"
+            elif has_td_pct:
+                max_td_cell = f"{td_pct:.1f}%"
+            else:
+                max_td_cell = "—"
+
+            fmt = lambda x, p=1: f"{x:.{p}f}" if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) else "—"
             lines.append(
                 f"| `{cid}` | `{short}` | `{contract}` | {fmt(bess, 1)} | {fmt(bess_s, 2)} | {fmt(bess_1k, 3)} | "
-                f"{n_clean}/{n_seeds} | {rhat_101_cell} | {fmt(rhat, 3)} | {fmt(divs, 0)} | "
+                f"{diag_clean_cell} | {rhat_101_cell} | {fmt(rhat, 3)} | {fmt(divs, 0)} | {max_td_cell} | "
                 f"{fmt(compile_s, 2)} | {fmt(warmup_s, 2)} | {fmt(sample_s, 2)} | {fmt(total_s, 2)} | {fmt(wall, 2)} | {fmt(ev, 0)} |"
             )
 
@@ -253,7 +289,9 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                     s_divs = divs_list[idx] if idx < len(divs_list) else None
                     if _seed_failed_accuracy(
                         s_rung, s_rel, s_bess, has_rung=(idx < len(rung_list))
-                    ) and _seed_diag_clean_for_silent_fail(s_clean, s_rhat, s_divs):
+                    ) and _seed_diag_clean_for_silent_fail(
+                        s_clean, s_rhat, s_divs, divs_unreported=divs_unreported
+                    ):
                         silent_seed_indices.append(idx)
                 if silent_seed_indices:
                     first = silent_seed_indices[0]
@@ -282,16 +320,21 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                                 if isinstance(flag_rhat, (int, float)) and math.isfinite(flag_rhat)
                                 else None
                             ),
-                            "divs": 0 if flag_divs is None else int(flag_divs),
+                            "divs": None if flag_divs is None else int(flag_divs),
                             "reliability": v.get("reliability"),
                             "silent_fail_seeds": silent_seed_indices,
                         }
                     )
             elif (
-                rhat is not None
+                not divs_unreported
+                and (v.get("diag_clean") is True or (bool(clean_list) and any(x is True for x in clean_list)))
+                and rhat is not None
                 and math.isfinite(rhat)
                 and rhat <= 1.01
-                and (divs is None or divs == 0)
+                and divs is not None
+                and not isinstance(divs, bool)
+                and math.isfinite(divs)
+                and divs == 0
                 and bess is not None
                 and (bess <= 15.0 or v.get("reliability") == "silent_fail")
             ):
@@ -302,7 +345,7 @@ def format_gap_table(doc: dict[str, Any], *, cascade_label: str = "cascade_v06")
                         "access_contract": contract,
                         "bias_ess": round(float(bess), 2),
                         "max_rhat": round(float(rhat), 4),
-                        "divs": 0 if divs is None else int(divs),
+                        "divs": int(divs),
                         "reliability": v.get("reliability"),
                     }
                 )

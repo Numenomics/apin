@@ -303,7 +303,8 @@ def test_score_cell_blocks_psis_certification_for_incremental_weights():
     }
     row_multi = score_cell(raw_multi, receipt, _FakeReferee())
     assert row_multi["diag_clean"] is False
-    assert row_inc["verdict"]["reliability"] == "silent_fail"
+    # Missing diagnostics (diag_clean=None) never produces silent_fail; requires affirmative clean diagnostics.
+    assert row_inc["verdict"]["reliability"] == "flagged"
     assert row_multi["verdict"]["reliability"] == "flagged"
     assert row_multi["max_rhat"] is not None and row_multi["max_rhat"] > 2.0
 

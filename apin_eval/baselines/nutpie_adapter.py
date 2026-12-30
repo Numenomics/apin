@@ -23,7 +23,7 @@ import numpy as np
 
 from ..contracts import AccessContract, RunSubmission
 from . import BaselineProtocolMetadata, TimingPolicy
-from ._meter import _flatten_posterior, _select_posterior_draws, _trace_phase_costs
+from ._meter import _flatten_posterior, _nutpie_sample_extra_kwargs, _select_posterior_draws, _trace_phase_costs
 
 
 class NutpieUnavailableError(RuntimeError):
@@ -63,6 +63,8 @@ class NutpieRunMetrics:
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
     sampling_evals: int | None = None
+    max_treedepth_hits: int | None = None
+    max_treedepth_pct: float | None = None
 
 
 def _trace_chains(trace: Any, requested: int | None) -> int:
@@ -401,6 +403,8 @@ class MeteredPeerRun:
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
     sampling_evals: int | None = None
+    max_treedepth_hits: int | None = None
+    max_treedepth_pct: float | None = None
 
 
 def _metered_run(
@@ -422,10 +426,26 @@ def _metered_run(
     cpu_cores_pinned: int,
     git_sha: str | None,
     bridgestan_module: Any | None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
 ) -> MeteredPeerRun:
     from ._meter import ApinMeter, run_metered_stan_peer
 
     budget_evals = 0 if max_evals is None else max(0, int(max_evals))
+    extra_meta: list[tuple[str, str]] = [
+        ("mode", "metered_bridgestan_c_abi"),
+        ("max_evals", str(budget_evals)),
+    ]
+    if low_rank:
+        extra_meta.append(("adaptation", "low_rank"))
+    if target_accept is not None:
+        extra_meta.append(("target_accept", f"{float(target_accept):g}"))
+    if maxdepth is not None:
+        extra_meta.append(("maxdepth", str(int(maxdepth))))
+    if init_radius is not None:
+        extra_meta.append(("init_radius", f"{float(init_radius):g}"))
     protocol = BaselineProtocolMetadata(
         adapter=adapter,
         access_contract="whitebox",
@@ -435,7 +455,7 @@ def _metered_run(
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile="cpu-1" if int(cpu_cores_pinned) == 1 else "cpu-N",
         parent_clock_used=True,
-        extra=(("mode", "metered_bridgestan_c_abi"), ("max_evals", str(budget_evals))),
+        extra=tuple(extra_meta),
     )
     t0 = time.perf_counter()
     try:
@@ -452,6 +472,10 @@ def _metered_run(
             cores=cpu_cores_pinned,
             real_so=real_so,
             bridgestan_module=bridgestan_module,
+            low_rank=low_rank,
+            target_accept=target_accept,
+            maxdepth=maxdepth,
+            init_radius=init_radius,
         )
     except Exception as exc:
         wall = time.perf_counter() - t0
@@ -471,24 +495,39 @@ def _metered_run(
             oracle_counts=dict(counts),
             error=f"{type(exc).__name__}: {exc}",
         )
-        return MeteredPeerRun(sub, None, (), dict(counts), 0.0, 0.0, 0, protocol)
-    wall = time.perf_counter() - t0
+        return MeteredPeerRun(sub, None, (), dict(counts), 0.0, 0.0, None, protocol)
+    # Keep `wall_seconds` strictly non-overlapping with `compile_seconds` (setup/compile):
+    # `wall_seconds` is sampling wall time (`res.sample_seconds`), so `total == compile + wall`.
+    wall = float(res.sample_seconds)
     x = np.asarray(res.draws, dtype=np.float64)
     over = res.counts.get("budget_rejects", 0) > 0
     sub = RunSubmission(
         case_id=case_id,
         method_id=method_id,
         run_id=int(run_id),
-        wall_seconds=float(wall),
+        wall_seconds=wall,
         status="invalid" if over else "ok",
         draws=x.reshape(-1, x.shape[-1]),
         oracle_counts=dict(res.counts),
         error="budget_exceeded: meter refused evaluations past max_evals" if over else None,
         chains=x,
     )
-    return MeteredPeerRun(sub, x, res.param_names, dict(res.counts), res.compile_seconds, res.sample_seconds,
-                          res.divergences, protocol, res.warmup_seconds, res.sampling_seconds,
-                          res.warmup_evals, res.sampling_evals)
+    return MeteredPeerRun(
+        sub,
+        x,
+        res.param_names,
+        dict(res.counts),
+        res.compile_seconds,
+        res.sample_seconds,
+        res.divergences,
+        protocol,
+        res.warmup_seconds,
+        res.sampling_seconds,
+        res.warmup_evals,
+        res.sampling_evals,
+        res.max_treedepth_hits,
+        res.max_treedepth_pct,
+    )
 
 
 def run_nutpie_metered_stan(
@@ -508,6 +547,10 @@ def run_nutpie_metered_stan(
     cpu_cores_pinned: int = 1,
     nutpie_module: Any | None = None,
     bridgestan_module: Any | None = None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
 ) -> MeteredPeerRun:
     """Run nutpie on a Stan bundle through `libapin_meter.so` (`StanLibrary` = the meter).
 
@@ -517,7 +560,7 @@ def run_nutpie_metered_stan(
     """
     nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
     return _metered_run(
-        "nutpie",
+        "nutpie_low_rank" if low_rank else "nutpie",
         nutpie,
         case_id=case_id,
         stan_file=stan_file,
@@ -534,7 +577,162 @@ def run_nutpie_metered_stan(
         cpu_cores_pinned=cpu_cores_pinned,
         git_sha=None,
         bridgestan_module=bridgestan_module,
+        low_rank=low_rank,
+        target_accept=target_accept,
+        maxdepth=maxdepth,
+        init_radius=init_radius,
     )
+
+
+def run_pymc_nutpie(
+    *,
+    case_id: str,
+    model: Any | None = None,
+    data: dict[str, Any] | None = None,
+    param_names: Sequence[str] | None = None,
+    run_id: int = 0,
+    method_id: str = "pymc_nutpie",
+    chains: int | None = 4,
+    tune: int | None = 1000,
+    draws: int | None = 1000,
+    seed: int = 1,
+    cpu_cores_pinned: int = 1,
+    nutpie_module: Any | None = None,
+    extract_draws_fn: Callable[[Any], np.ndarray] | None = None,
+    low_rank: bool = False,
+    target_accept: float | None = None,
+    maxdepth: int | None = None,
+    init_radius: float | None = None,
+) -> dict[str, Any]:
+    """Compile a PyMC model with `nutpie.compile_pymc_model` and sample via `nutpie.sample`.
+
+    Returns a standard orchestrator raw row with separated `compile_seconds`, `wall_seconds`
+    (sampling wall time), `total_seconds`, `draws` `(C, N, D)`, `evals`, `divergences`,
+    `max_treedepth_hits`, and `max_treedepth_pct`. Never requires a `.stan` file or BridgeStan.
+    """
+    del run_id, method_id
+    nutpie = nutpie_module if nutpie_module is not None else _import_nutpie()
+    t_total_0 = time.perf_counter()
+    compile_s = 0.0
+    sample_s = 0.0
+    try:
+        t_c0 = time.perf_counter()
+        pm_model = model
+        if pm_model is None:
+            if not case_id.startswith("v09_"):
+                return {
+                    "status": "unavailable",
+                    "error": f"pymc_nutpie requires a PyMC model (no PyMC model registered for {case_id!r})",
+                }
+            from ..v09_pymc_jax import build_pymc_model
+
+            pm_model = build_pymc_model(case_id, data, constrained=False)
+        compiled = nutpie.compile_pymc_model(pm_model)
+        compile_s = time.perf_counter() - t_c0
+
+        sample_kw: dict[str, Any] = {
+            "cores": int(cpu_cores_pinned),
+            "seed": int(seed),
+            "progress_bar": False,
+        }
+        if chains is not None:
+            sample_kw["chains"] = int(chains)
+        if tune is not None:
+            sample_kw["tune"] = int(tune)
+        if draws is not None:
+            sample_kw["draws"] = int(draws)
+        sample_kw.update(
+            _nutpie_sample_extra_kwargs(
+                nutpie.sample,
+                low_rank=low_rank,
+                target_accept=target_accept,
+                maxdepth=maxdepth,
+                init_radius=init_radius,
+            )
+        )
+
+        t_s0 = time.perf_counter()
+        trace = nutpie.sample(compiled, **sample_kw)
+        sample_s = time.perf_counter() - t_s0
+        total_s = compile_s + sample_s
+
+        if extract_draws_fn is not None:
+            draws_chains = np.asarray(extract_draws_fn(trace), dtype=np.float64)
+        elif case_id.startswith("v09_"):
+            from ..v09_pymc_jax import pack_v09_posterior_draws
+
+            draws_chains = pack_v09_posterior_draws(case_id, trace.posterior)
+        elif param_names is not None:
+            flat = _select_posterior_draws(trace.posterior, param_names)
+            n_ch = _trace_chains(trace, chains)
+            draws_chains = flat.reshape(n_ch, -1, len(param_names))
+        else:
+            draws_chains, _ = _flatten_posterior(trace.posterior)
+
+        divergences: int | None = None
+        stats = getattr(trace, "sample_stats", None)
+        if stats is not None and "diverging" in stats:
+            raw_div = stats["diverging"]
+            divergences = int(np.sum(np.asarray(getattr(raw_div, "values", raw_div)) > 0))
+
+        phase = _trace_phase_costs(trace, cores=cpu_cores_pinned)
+        warm_ev = phase.get("warmup_evals")
+        samp_ev = phase.get("sampling_evals")
+        if warm_ev is not None or samp_ev is not None:
+            total_evals: int | None = int(warm_ev or 0) + int(samp_ev or 0)
+        else:
+            total_evals = None
+
+        out: dict[str, Any] = {
+            "status": "ok",
+            "draws": draws_chains,
+            "constrained": True,
+            "wall_seconds": float(sample_s),
+            "compile_seconds": float(compile_s),
+            "sample_seconds": float(sample_s),
+            "total_seconds": float(total_s),
+            "evals": total_evals,
+            "grad_evals": total_evals,
+            "density_evals": 0,
+            "divergences": divergences,
+            "evals_source": "sampler_steps",
+            "access_contract": "whitebox",
+            "n_chains": int(draws_chains.shape[0]) if draws_chains.ndim == 3 else int(chains or 1),
+            "error": None,
+        }
+        for key in (
+            "warmup_seconds",
+            "sampling_seconds",
+            "warmup_evals",
+            "sampling_evals",
+            "max_treedepth_hits",
+            "max_treedepth_pct",
+        ):
+            if phase.get(key) is not None:
+                out[key] = phase[key]
+        return out
+    except (ImportError, ModuleNotFoundError) as exc:
+        return {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:500]}
+    except Exception as exc:
+        if type(exc).__name__.endswith("UnavailableError"):
+            return {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:500]}
+        wall_s = time.perf_counter() - t_total_0
+        status = "timeout" if isinstance(exc, TimeoutError) else "crash"
+        return {
+            "status": status,
+            "draws": None,
+            "constrained": True,
+            "wall_seconds": float(wall_s),
+            "compile_seconds": float(compile_s),
+            "sample_seconds": float(sample_s),
+            "total_seconds": float(wall_s),
+            "evals": 0,
+            "divergences": None,
+            "max_treedepth_hits": None,
+            "max_treedepth_pct": None,
+            "access_contract": "whitebox",
+            "error": f"{type(exc).__name__}: {exc}"[:500],
+        }
 
 
 __all__ = [
@@ -545,4 +743,5 @@ __all__ = [
     "run_nutpie_blackbox",
     "run_nutpie_metered_stan",
     "run_nutpie_whitebox_stan",
+    "run_pymc_nutpie",
 ]

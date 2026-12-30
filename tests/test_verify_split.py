@@ -127,11 +127,33 @@ def test_scrubbed_subprocess_hides_host_secrets(tmp_path: Path, bundle: Path, mo
 # ---- driver ---------------------------------------------------------------------------------
 
 
-def _write_run(out: Path, draws: np.ndarray, bundle: Path, seed: int, status: str = "ok") -> None:
+def _write_run(
+    out: Path,
+    draws: np.ndarray,
+    bundle: Path,
+    seed: int,
+    status: str = "ok",
+    *,
+    diagnostics: dict[str, Any] | None = None,
+) -> None:
     out.mkdir(parents=True)
     (out / "draws.bin").write_bytes(np.ascontiguousarray(draws, dtype="<f8").tobytes())
     c, n, d = draws.shape
-    man = {"bundle_sha256": vr.bundle_digest(bundle), "seed": seed, "status": status, "n_chains": c, "draws_per_chain": n, "dim": d, "has_log_weights": False, "wall_seconds": 0.1, "oracle_counts": {}, "abstain_reason": None, "error": None}
+    man: dict[str, Any] = {
+        "bundle_sha256": vr.bundle_digest(bundle),
+        "seed": seed,
+        "status": status,
+        "n_chains": c,
+        "draws_per_chain": n,
+        "dim": d,
+        "has_log_weights": False,
+        "wall_seconds": 0.1,
+        "oracle_counts": {},
+        "abstain_reason": None,
+        "error": None,
+    }
+    if diagnostics is not None:
+        man["diagnostics"] = diagnostics
     (out / "manifest.json").write_text(json.dumps(man))
 
 
@@ -149,7 +171,14 @@ def test_score_runs_exact_ok_and_fake_silent_fail(tmp_path: Path) -> None:
         dirs["exact_bimodal_2d__b5"].append(tmp_path / "ok" / str(s))
         one_mode = t.sample_single_mode(np.random.default_rng(200 + s), 400, 0)
         zb = np.linalg.solve(rec.A, (np.asarray(one_mode)[:400] - rec.b).T).T
-        _write_run(tmp_path / "bad" / str(s), zb[None], rec.out_dir, s)
+        # Multi-chain single-mode collapse with 0 divergences -> affirmative clean diagnostics -> silent_fail.
+        _write_run(
+            tmp_path / "bad" / str(s),
+            zb.reshape(4, 100, 2),
+            rec.out_dir,
+            s,
+            diagnostics={"divergences": 0},
+        )
         bad_dirs["exact_bimodal_2d__b5"].append(tmp_path / "bad" / str(s))
     rep = vd.score_runs("crown", receipts, dirs, n_draws=400, env=SALTS, n_null=100)
     blk = rep["blocks"]["exact_bimodal_2d__b5"]
