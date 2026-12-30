@@ -41,6 +41,8 @@ const {
   cleanRuns,
   verdict,
   versionVerdict,
+  HEAT_DECADES,
+  heat,
 } = require("../web/results.js");
 const v081 = require("../web/data/releases/v0.8.1.json");
 const v080 = require("../web/data/releases/v0.8.0.json");
@@ -2206,4 +2208,53 @@ test("fields of later releases appear without a change to the page", () => {
   assert.match(html, /Did not pass<\/span>: clock speed differed by 3\.20% between samplers, temperature by 1\.50 °C, 1 throttle event\. clock &lt;drift&gt;/);
   assert.match(html, /4,200\u00a0MHz/);
   assert.match(html, /log density 1\.0 × 10<sup>−14<\/sup>, gradient 2\.0 × 10<sup>−14<\/sup> \(16 probes/);
+});
+
+test("heat separates orders of magnitude evenly and keeps the order of the values", () => {
+  const near = (actual, expected) => actual.forEach((x, i) => assert.ok(Math.abs(x - expected[i]) < 1e-12, `${actual} against ${expected}`));
+  assert.equal(HEAT_DECADES, 4);
+  const values = [1, 3, 10, 100, 10000];
+  const strengths = heat(values);
+  near(strengths, [0, Math.log10(3) / 4, 0.25, 0.5, 1]);
+  strengths.slice(1).forEach((x, i) => assert.ok(x - strengths[i] > 0.1, `${values[i]} and ${values[i + 1]}`));
+  // Colour encodes the ratio to the best, whatever the unit and the order of the columns.
+  near(heat([10000, 1, 100, 3, 10]), [1, 0, 0.5, Math.log10(3) / 4, 0.25]);
+  near(heat(values.map((v) => v * 1e-9)), strengths);
+  // A near tie does not become a contrast between the two ends of the ramp.
+  assert.ok(heat([100, 98])[1] > 0.99);
+});
+
+test("heat is finite and calm for ties, zeros and missing values", () => {
+  assert.deepEqual(heat([7, 7, 7]), [1, 1, 1]);
+  assert.deepEqual(heat([1e-9, 1e-9]), [1, 1]);
+  assert.deepEqual(heat([5]), [1]);
+  assert.deepEqual(heat([]), []);
+  assert.deepEqual(heat([0, 0]), [0, 0]);
+  assert.deepEqual(heat([null, undefined, NaN, Infinity, -Infinity, -3, 0, "9", 2]), [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+  // Beyond the window, and at the ends of the number range, strength stays within 0 and 1.
+  assert.deepEqual(heat([1e-7, 1e3]), [0, 1]);
+  assert.deepEqual(heat([Number.MIN_VALUE, Number.MAX_VALUE]), [0, 1]);
+});
+
+test("score and version tables use the log scale, and shares stay linear", () => {
+  const render = viewer(bundle("v0.8.1"));
+  const [results, diagnostics] = render().split("<h2>Results</h2>")[1].split("<h2>Diagnostics</h2>");
+  const key = results.split('class="heat-key"')[1].split("</p>")[0];
+  assert.match(key, /log scale/);
+  assert.deepEqual([...key.matchAll(/--tint:([\d.]+)%">([^<]+)</g)].map((x) => [Number(x[1]), x[2]]),
+    [[100, "Best"], [76.5, "10×"], [53, "100×"], [29.5, "1,000×"], [6, "10,000×+"]]);
+  // The HMM row runs from 419 to 0.0004 per second. The linear scale gave 2.83 the lowest tint.
+  const hmm = results.split("HMM regime switching")[1].split("</tr>")[0];
+  const tints = [...hmm.matchAll(/class="heat[^"]*" style="--tint:([\d.]+)%">([\d.,]+)</g)].map((x) => ({ tint: Number(x[1]), value: Number(x[2].replace(",", "")) }));
+  assert.ok(tints.length >= 6);
+  const sorted = [...tints].sort((a, b) => b.value - a.value);
+  assert.equal(sorted[0].tint, 100);
+  assert.ok(sorted[1].tint > 45 && sorted[1].tint < 53, `${sorted[1].tint}`);
+  sorted.slice(1).forEach((x, i) => assert.ok(x.tint <= sorted[i].tint));
+  assert.doesNotMatch(diagnostics, /heat-key|class="heat/);
+
+  const versions = render("versions").split("<h2>Results</h2>")[1].split("<h2>Diagnostics</h2>");
+  assert.match(versions[0], /class="heat-key"[\s\S]*<td class="heat" style="--tint:100\.0%"/);
+  assert.doesNotMatch(versions[1], /class="heat/);
+  for (const tab of ["gpu", "simulation"]) assert.doesNotMatch(render(tab), /class="heat/, tab);
 });

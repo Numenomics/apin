@@ -1637,6 +1637,18 @@ const EvalResults = (() => {
     });
   }
 
+  // Heat strength, 0 to 1, for a set of higher-is-better values that spans orders
+  // of magnitude. Each step is a ratio to the best value in the set, so 10× behind
+  // looks the same in every row, and near ties stay near in colour. The window is
+  // fixed: HEAT_DECADES or more behind the best is 0, as is a value without a logarithm.
+  // Bounded measures, such as shares and coverage, stay linear and do not belong here.
+  const HEAT_DECADES = 4;
+  function heat(values) {
+    const logs = values.map((v) => (posNum(v) === null ? -Infinity : Math.log10(v)));
+    const best = Math.max(...logs);
+    return logs.map((x) => (x === -Infinity ? 0 : Math.max(0, 1 - (best - x) / HEAT_DECADES)));
+  }
+
   // One version against nutpie on one suite and lane. A failed run scores zero,
   // so an early version cannot improve its median by failing on hard models.
   // Skip finished runs that did not record this measure.
@@ -1727,6 +1739,8 @@ const EvalResults = (() => {
     versionMeasure,
     versionStanding,
     versionProgress,
+    HEAT_DECADES,
+    heat,
     sections,
     sectionOf,
     ownMethods,
