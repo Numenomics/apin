@@ -513,10 +513,11 @@ function results(v) {
     declared: "Joint predictions for a block of queries, with the model family declared.",
     blind: "Joint predictions from raw tables, without any hint about their structure.",
   }[first.track] ?? "" : tabs[v.tab].about;
+  const mix = EvalSource.composition(v.rows);
   const head = `<div class="row row-head"><span>Model</span>${charts.axis(scale)}
     ${v.own.map((o) => `<span class="num">${esc(o.name)}</span>`).join("")}<span class="num peer-cell">Best other</span><span></span></div>`;
   return section("Results",
-    `${about} ${v.options[v.key][1]}, ${better(v.key)}. Select a model to see every ${v.family === "ess" ? "sampler" : "method"}.`,
+    `${about}${mix ? ` This table has ${mix}.` : ""} ${v.options[v.key][1]}, ${better(v.key)}. Select a model to see every ${v.family === "ess" ? "sampler" : "method"}.`,
     `${v.family === "ess" ? cleanKey(v) : ""}${legend(v)}<div class="rows own-${v.own.length}">${head}${v.rows.map((r) => modelRow(v, r, scale)).join("")}</div>`);
 }
 
@@ -626,7 +627,6 @@ function budgetNote(r) {
     runs && `${plural(runs, "run")} per sampler${schedule ? `, each ${schedule}` : ""}.`,
     schedule && r.methods.blackjax_smc && `BlackJAX SMC keeps ${count(b.n_draws)} particles instead.`,
     b?.package_defaults && "Other settings are the defaults of each package.",
-    r.split?.includes("holdout") && !EvalSource.isSealed(r) && "Held out while Cascade was being developed.",
   ].filter(Boolean).join(" ");
 }
 const TIERS = {

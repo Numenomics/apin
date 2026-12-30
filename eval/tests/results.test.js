@@ -1450,8 +1450,8 @@ test("every tab of every release renders the same controls first and no broken v
     const render = viewer(bundle(rev));
     for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn", "gpu", "simulation", "versions"]) {
       const html = render(tab);
-      // The provenance badge is the one place where the page says "holdout".
-      assert.doesNotMatch(html.replaceAll("Private holdout (sealed)", "").replace(/<[^>]+>/g, " "), /NaN|undefined|\[object|Infinity|\b(holdout|dev|val)\b/, `${rev} ${tab}`);
+      // The page says "holdout" only in the provenance badge and in the count of private holdout models.
+      assert.doesNotMatch(html.replace(/Private holdout \(sealed\)|private holdout models?/g, "").replace(/<[^>]+>/g, " "), /NaN|undefined|\[object|Infinity|\b(holdout|dev|val)\b/, `${rev} ${tab}`);
       assert.match(html, /^<nav class="tabs"[\s\S]*?<\/nav><div class="controls">[\s\S]*?<h2>Results<\/h2>/);
       assert.match(html, /<h2>Diagnostics<\/h2>/);
       assert.equal(html.split("</nav>")[0].match(/<button/g).length, 8);
@@ -2121,7 +2121,7 @@ test("the drawer compares all contenders and lists every seed of the chosen one"
   const render = viewer(bundle("v0.8.0"));
   const html = render("posteriordb", { open: "pdb_gdsem_heteroscedastic", run: "cmdstan_diag_e" });
   const drawer = html.split('class="detail drawer"')[1].split('<button class="row"')[0];
-  assert.match(drawer, /Standard Stan/);
+  assert.match(drawer, /Untransformed public Stan/);
   assert.match(drawer, /4 runs per sampler, each 4 chains × \(1,000 warmup \+ 1,000 draws\)/);
   const heads = [...drawer.split("</thead>")[0].matchAll(/<th scope="col"[^>]*>([^<]+)</g)].map((x) => x[1]);
   assert.deepEqual(heads, ["Sampler", "max R̂", "Bulk-ESS", "Tail-ESS", "Bulk-ESS/s", "Tail-ESS/s", "Bias-ESS/s", "RefereeV2", "Divergences", "E-BFMI", "Wall", "Compile", "Total"]);

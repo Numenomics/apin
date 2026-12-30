@@ -135,18 +135,53 @@ SEALED_IDS = frozenset((
 _PRIVATE = re.compile(r"(?<![a-z0-9])(?:priv[_-]+[a-z0-9]|private[_-]+holdout|apin[_-]+private)", re.IGNORECASE)
 _SEALED_PREFIX = re.compile(r"^(?:pdb_)?(?:priv|private|val|holdout)_", re.IGNORECASE)
 # A result row may carry scores for a sealed target. At no depth may it carry any of these keys.
-_SOURCE_KEYS = frozenset(("num", "stan", "source", "sources", "code", "data", "inline", "model_source", "stan_source",
-                          "num_source", "data_json"))
-# Any other key made of one of these words, such as `modelCode` or `source_path`, unless it holds a plain number.
-_SOURCE_WORDS = frozenset(("stan", "source", "sources", "code", "inline", "data", "dataset", "path", "paths", "file",
-                           "files", "filename", "url", "urls", "uri", "program", "text", "src"))
-_SCORE_KEYS = frozenset(("evals_source",))  # how evaluations were counted, e.g. "meter"
+# The schema of a held-out row. A field may appear at any depth, but only if it is listed here, and only with these
+# kinds of value: "score" is a number, boolean or null (or lists of them), "label" a short text, "record" an object
+# whose fields are checked in turn, "map" an object whose keys are method, version or kernel names.
+# A new field in the exports fails the check until somebody adds it here.
+def _fields(kinds: str, names: str) -> dict[str, frozenset[str]]:
+    return dict.fromkeys(names.split(), frozenset(kinds.split()))
+
+
+_ROW_FIELDS = {
+    **_fields("score", """
+        accuracy asinh_mmd bias_ess bias_ess_draw_cap bias_ess_median bias_ess_per_1k_evals bias_ess_per_s binary bounded
+        brier ci95_high ci95_low compile_s coverage90 coverage_90 debiased_bias_ess debiased_worst_risk
+        debiased_worst_risk_se decision_crps diag_clean dim divs divs_unreported ebfmi ece elpd energy_score es_skill
+        evals excess_nll excess_nll_infinite feature_dim function_rhat gate has_decision heldout_log_q infer_ms jit_s
+        joint_nll_infinite k k1000_s kish_ess latent locked_ood lppd marginal_nll max_kept_draws max_rhat max_split_rhat
+        mean_diff mean_err mean_nll mean_std_risk median_density_evals median_grad_evals median_meter_evals_diff
+        median_n_rel median_worker_reported_evals min_ess min_ess_bulk min_ess_bulk_per_s min_ess_tail
+        min_ess_tail_per_s n_blocks n_chains n_context n_draws n_draws_total n_ok n_rel n_samples_per_chain n_seeds
+        n_warmup obs_dim ok_seeds open_score oracle_batch_c pareto_k primary_score query_err ref_c2st ref_sw1 rmse
+        rmst_precision_s rmst_s s_exploratory s_precision s_standard sample_s sampling_evals sampling_s sbc_ks_stat se
+        sealed_holdout seed_bias_ess spread_err tail_err time_s total_s train_s transfer_ood tv wall_s warmup_evals
+        warmup_s weight_rhat whitebox_active whitebox_funnel_edges whitebox_schur_eliminated worst_bias_share worst_es
+    """),
+    **_fields("label", """
+        access_contract arena backend cascade_version case_id comparator contrast_mode evals_source family grade
+        hardware_used hero lane method method_summary obs_kind ok output_contract precision provenance reliability
+        routing_kernel rung rungs schedule seed_status skip_reason split status target track whitebox_lift_level workload
+        worst_group
+    """),
+    **_fields("record", "apin cross_fitted_worst energy nutpie paired_risk predictive protocol reference_audit seeds"),
+    **_fields("map", "methods rel versions"),
+    **_fields("score record", "joint_nll marginal_crps"),
+    **_fields("score label", "suite"),
+    **_fields("label map", "kernel"),
+    **_fields("referee", "referee"),
+}
 # The whole of a referee record: RunVerdict.to_json(), its statistics and its rungs.
-_REFEREE_KEYS = frozenset((
-    "status", "n_draws", "stats", "rung_passes", "n_rung", "n_rel", "rung", "reliability", "reason",
-    "T1_location", "T2_copula", "T3_sliced_w1", "T4_mmd2", "T5_domain",
-    "Exploratory", "Intermediate", "Standard", "Precision",
-))
+_RUNG_FIELDS = _fields("score", "Exploratory Intermediate Standard Precision")
+_REFEREE_FIELDS = {
+    **_fields("score", "n_draws n_rung n_rel"),
+    **_fields("label", "status rung reliability reason"),
+    **_fields("stats", "stats"),
+    **_fields("rungs", "rung_passes"),
+}
+_STAT_FIELDS = _fields("score", "T1_location T2_copula T3_sliced_w1 T4_mmd2 T5_domain")
+_SCHEMAS = {"record": _ROW_FIELDS, "referee": _REFEREE_FIELDS, "stats": _STAT_FIELDS, "rungs": _RUNG_FIELDS}
+_MAP_KEY = re.compile(r"[\w.:=>()+-]{1,64}")
 _PATH = re.compile(r"\.(?:stan|num|jsonl?|py|csv|rds|rda|parquet|np[yz]|[hc]pp|so)\b|://|\\\\|(?:^|[\s\"'=:(])(?:~|\.{0,2})/\w"
                    r"|\b(?:models|apin_eval|harness|crates)/", re.IGNORECASE)
 _CODE = re.compile(r"[\n\r{}]|\+=|<-|~\s*\w+\s*\(|\w_lp[dm]f\b|\btransformed (?:data|parameters)\b|\bgenerated quantities\b")
@@ -242,40 +277,37 @@ def bundle_leaks(data: bytes, *, root: pathlib.Path = ROOT) -> list[str]:
     return found + _held_out_text(bundle, _bodies(root, sealed))
 
 
-def _source_key(key: str, value: Any) -> bool:
-    """Whether this key of a held-out row could name source, data or a file."""
-    if key in _SCORE_KEYS:
-        return False
-    if key.lower() in _SOURCE_KEYS:
-        return True
-    words = set(re.findall(r"[a-z]+", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()))
-    plain = value is None or isinstance(value, (bool, int, float))
-    return not plain and bool(words & _SOURCE_WORDS or "num" in re.split(r"[^a-z0-9]+", key.lower()))
+def _text_leak(text: str) -> str | None:
+    return "a path" if _PATH.search(text) else "code" if _CODE.search(text) else \
+        "a long text" if len(text) > MAX_SEALED_STRING else None
 
 
-def _sealed_row_leaks(row: Any) -> list[str]:
-    """What a held-out row carries besides scores, at any depth. `$` is the row itself."""
-    found = []
-    for path, key, value in _walk(row):
-        where = path[:120]
-        if key is not None and _source_key(key, value):
-            found.append(f"source key {key!r} at {where}")
-        if isinstance(value, list) and len(value) > MAX_SEALED_LIST:
-            found.append(f"a list of {len(value)} values at {where}")
-        for text in (key, value):
-            if isinstance(text, str):
-                kind = "a path" if _PATH.search(text) else "code" if _CODE.search(text) else \
-                    "a long text" if len(text) > MAX_SEALED_STRING else None
-                if kind:
-                    found.append(f"{kind} at {where}")
-        if key == "referee":
-            records = value if isinstance(value, list) else [value]
-            if any(record is not None and not isinstance(record, dict) for record in records):
-                found.append(f"a referee value that is not a record at {where}")
-            for inner, name, leaf in _walk(records, path):
-                if name is not None and (name not in _REFEREE_KEYS or isinstance(leaf, list)):
-                    found.append(f"unknown referee field at {inner[:120]}")
-    return found
+def _row_leaks(value: Any, kinds: Iterable[str], where: str = "$") -> Iterator[str]:
+    """What this part of a held-out row carries besides the listed scores and labels. `$` is the row itself."""
+    at = where[:120]
+    if isinstance(value, list):
+        if len(value) > MAX_SEALED_LIST:
+            yield f"a list of {len(value)} values at {at}"
+        for i, item in enumerate(value):
+            yield from _row_leaks(item, kinds, f"{where}[{i}]")
+    elif isinstance(value, dict):
+        schema = next((_SCHEMAS[kind] for kind in kinds if kind in _SCHEMAS), None)
+        if schema is None and "map" not in kinds:
+            yield f"an object at {at}"
+            return
+        for key, inner in value.items():
+            if schema is None and _MAP_KEY.fullmatch(key):
+                yield from _row_leaks(inner, ("score", "record"), f"{where}.{key}")
+            elif schema is not None and key in schema:
+                yield from _row_leaks(inner, schema[key], f"{where}.{key}")
+            else:
+                yield f"field {key[:60]!r}, which is not on the allowlist, at {at}"
+    elif isinstance(value, str):
+        leak = _text_leak(value) if "label" in kinds else "a text"
+        if leak:
+            yield f"{leak} at {at}"
+    elif value is not None and "score" not in kinds:
+        yield f"a number at {at}"
 
 
 def _names_sealed(node: dict[str, Any], sealed: Iterable[str]) -> str | None:
@@ -302,7 +334,7 @@ def _file_leaks(name: str, raw: bytes, root: pathlib.Path, sealed: frozenset[str
         if target is None or id(node) in seen:
             continue
         seen.update(id(value) for _, _, value in _walk(node) if isinstance(value, (dict, list)))
-        found += [f"held-out target {target} at {where[:120]} carries {x}" for x in _sealed_row_leaks(node if isinstance(node, dict) else [node])]
+        found += [f"held-out target {target} at {where[:120]} carries {x}" for x in _row_leaks(node, ("score", "record"))]
     return found
 
 

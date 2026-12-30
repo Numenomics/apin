@@ -5,7 +5,7 @@ Static release comparison viewer served at [eval.numenomics.com](https://eval.nu
 ## Releases
 
 **Numenomics v0.8.0 ([`v0.8.0.json`](https://eval.numenomics.com/data/releases/v0.8.0.json))** exports the verified 32-model (`bcc1771`) 7-split dual-mode (`numenomics` white-box + `cascade_v06_blackbox` black-box) CPU evaluation suite alongside 7 peers (`nutpie`, `walnutpie`, `cmdstan_diag_e`, `cmdstan_dense_e`, `stanli`, `numpyro`, `blackjax_smc`) and 26-model zero-C++ `.num` `full_native` benchmarks from `flywheel/baselines/sota_bakeoff_v08_*.json`, with `v0.7.2`, `v0.7.1`, `v0.7.0`, `v0.6.2`, `v0.6.0`, `v0.5.3`, and `v0.5.2` archived:
-- **Cascade**: `cpu-4` (32 models across `v08_dev` 5, `v08_posteriordb` 6, `v08_posteriordb_holdout` 2, `v08_orthogonal` 7, `v08_applied` 3, `v08_applied_v06` 7, `v08_bnn` 2; 4 seeds × 4,000 draws; 9 locked canary/holdout models), 26 `.num` `full_native` models + `radon_varying_slopes` structural showcase, and GPU workloads (`gpu-T4` lane on RTX 5090).
+- **Cascade**: `cpu-4` (32 models across `v08_dev` 5, `v08_posteriordb` 6, `v08_posteriordb_holdout` 2, `v08_orthogonal` 7, `v08_applied` 3, `v08_applied_v06` 7, `v08_bnn` 2; 4 seeds × 4,000 draws; 30 public models and 2 private holdouts), 26 `.num` `full_native` models + `radon_varying_slopes` structural showcase, and GPU workloads (`gpu-T4` lane on RTX 5090).
 - **Cascade versions (`v0.8.0_cascade_versions.json`)**: Paired comparison of Cascade `v0.2.0` through `v0.7.2`, `v0.8.0-blackbox`, and `v0.8.0` against `nutpie`.
 - **Prism (`v0.8.0_prism_sbi.json`)**: Simulation-based inference and amortized posterior tasks.
 - **Epistemic PFN (`v0.8.0_pfn_ppd.json`)**: Joint posterior predictive distributions on declared and blind-discovery families.
@@ -66,11 +66,23 @@ Rules the page keeps:
 
 The v0.8.0 documents do not record these. The exporter and the drawer pass them through as soon as a run document has them: `seed_ebfmi`, `seed_compile_s`, `seed_referee` (each entry a `RunVerdict.to_json()`, whose `stats` hold T1 to T5), and `thermal_audit` (the output of `compute_thermal_audit`).
 
+### The three kinds of model
+
+The page and this file use these names, and no others, for where a CPU model comes from:
+
+| Kind | In v0.8.0 | Splits |
+| --- | --- | --- |
+| **Untransformed public Stan models** | 13 | `v08_posteriordb`, `v08_orthogonal` (seven more PosteriorDB models; the name does not mean a rotation) |
+| **Affine-rotated public benchmarks** | 17 | `v08_dev`, `v08_applied`, `v08_applied_v06`, `v08_bnn` |
+| **Private holdout models** | 2 | `v08_posteriordb_holdout` |
+
+Affine-rotated benchmarks are public: anyone can read their programs, and only the rotation is drawn at random. Do not call them hidden or held out. `source.js` picks the kind of each row and counts the kinds above each table.
+
 ### Model sources and held-out targets
 
 `web/data/model_sources.json` comes from `eval/scripts/export_public_model_sources.py`. It holds only the models that the script lists by name in `PUBLIC_MODELS`, read from files that git tracks. Data goes along when it is at most 24 KB, with 1-based Stan indexes changed to the 0-based ones of `.num`. A parity receipt is shown only while its hashes match both files.
 
-Held-out targets have scores on the page, but no source. The export fails if a private id, a held-out id or the text of a held-out file turns up in the bundle, or if a held-out result row in any file under `web/data` carries source or data. `export_v08_apin_release.py` (with and without `--check`), `scripts/check_repo_integrity.py` and `tests/test_public_model_sources.py` all run that check. To add a public model, add it to `PUBLIC_MODELS` and run:
+Held-out targets have scores on the page, but no source. The export fails if a private id, a held-out id or the text of a held-out file turns up in the bundle, or if a held-out result row in any file under `web/data` carries source or data. Held-out rows are checked to any depth against a list of allowed fields and value types (`_ROW_FIELDS`), so a new field stops the export until it is added there. The exporters check all files in memory first and write none of them if one fails. `export_v08_apin_release.py` (with and without `--check`), `scripts/check_repo_integrity.py` and `tests/test_public_model_sources.py` all run that check. To add a public model, add it to `PUBLIC_MODELS` and run:
 
 ```bash
 python3 eval/scripts/export_public_model_sources.py

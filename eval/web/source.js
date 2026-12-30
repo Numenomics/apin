@@ -42,22 +42,27 @@ const EvalSource = (() => {
       /^(?:pdb_)?(?:val|holdout)_/i.test(target) || /(?:^|_)(?:val|holdout)$/i.test(split)
     : sealed_holdout === true || isPrivate(target);
 
+  // Three kinds of CPU model. Rotated ones are public: only the last kind may be called held out.
   const kinds = {
     standard: {
-      label: "Standard Stan",
+      label: "Untransformed public Stan",
+      noun: "untransformed public Stan model",
       text: "Canonical untransformed Stan model and .num parity model. The full .stan and .num source is inspectable.",
     },
     rotated: {
-      label: "Affine-rotated",
-      text: "A random orthogonal or affine reparameterization is applied to prevent model-name memorization. White-box compiles the structure before the rotation, while black-box samplers see the rotated density.",
+      label: "Affine-rotated public",
+      noun: "affine-rotated public benchmark",
+      text: "A public benchmark. A random orthogonal or affine reparameterization is applied to prevent model-name memorization. White-box compiles the structure before the rotation, while black-box samplers see the rotated density.",
     },
     sealed: {
       label: "Private holdout (sealed)",
+      noun: "private holdout model",
       text: "Evaluation-only model held outside public repos to prevent test-set leakage. No source or data ships in this bundle (build-time verified).",
     },
     // Two sealed targets are older public PosteriorDB programs, so "outside public repos" would be untrue.
     withheld: {
       label: "Private holdout (sealed)",
+      noun: "private holdout model",
       text: "Evaluation-only model, held out while Cascade was being developed. No source or data ships in this bundle (build-time verified).",
     },
   };
@@ -66,6 +71,12 @@ const EvalSource = (() => {
     if (row.suite > 1) return null;
     const id = row.target.startsWith("pdb_") ? "standard" : /^(exact|ill_cond|student_t_mix|friends|bnn)_/.test(row.target) ? "rotated" : null;
     return id && { id, ...kinds[id] };
+  }
+  // How many models of each kind a table holds, such as "13 untransformed public Stan models and 2 private holdout models".
+  function composition(rows) {
+    const found = rows.map(provenance);
+    return ["standard", "rotated", "sealed"].map((id) => found.filter((p) => p?.id === id)).filter((all) => all.length)
+      .map((all) => `${all.length} ${all[0].noun}${all.length === 1 ? "" : "s"}`).join(", ").replace(/, (?=[^,]*$)/, " and ");
   }
 
   const modes = {
@@ -189,6 +200,6 @@ const EvalSource = (() => {
     }
   }
 
-  return { SEALED, docs, doc, isSealed, provenance, kinds, mode, highlight, panel, parity, textOf, payload, playgroundUrl };
+  return { SEALED, docs, doc, isSealed, provenance, composition, kinds, mode, highlight, panel, parity, textOf, payload, playgroundUrl };
 })();
 if (typeof module !== "undefined") module.exports = EvalSource;

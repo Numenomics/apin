@@ -133,19 +133,26 @@ def _nested_leaks() -> dict[str, dict]:
     return {
         "source under a method": {"methods": {"numenomics": {"stan": "model"}}},
         "source under the seeds": seeds(source="x"),
-        "source in a list of lists": {"extra": [[{"num_source": "x"}]]},
-        "another spelling": {"meta": {"modelCode": "x"}},
-        "upper case": {"meta": {"STAN": "x"}},
-        "a path key": {"meta": {"file_path": "x"}},
-        "a path value": {"meta": {"note": "see models/lotka_volterra.stan"}},
-        "an absolute path": {"meta": {"note": "/home/user/holdouts/x"}},
-        "a link": {"meta": {"note": "https://example.org/x"}},
-        "code under a plain key": {"meta": {"note": "y ~ normal(mu, sigma)"}},
-        "a block of code": {"meta": {"note": "model { }"}},
-        "code as a key": {"meta": {"parameters { real x; }": 1}},
-        "the sealed program": {"meta": {"note": stan}},
-        "a long text": {"meta": {"note": "abc " * 200}},
-        "a data vector": {"meta": {"y": [0.5] * 200}},
+        "source in a list of lists": {"apin": {"reference_audit": [[{"num_source": "x"}]]}},
+        "another spelling": {"apin": {"modelCode": "x"}},
+        "upper case": {"apin": {"STAN": "x"}},
+        "a path key": {"apin": {"file_path": "x"}},
+        "a path value": {"worst_group": "see models/lotka_volterra.stan"},
+        "an absolute path": {"worst_group": "/home/user/holdouts/x"},
+        "a link": {"worst_group": "https://example.org/x"},
+        "code under a plain key": {"worst_group": "y ~ normal(mu, sigma)"},
+        "a block of code": {"worst_group": "model { }"},
+        "code as a key": {"apin": {"parameters { real x; }": 1}},
+        "the sealed program": {"worst_group": stan},
+        "a long text": {"worst_group": "abc " * 200},
+        "a data vector": {"apin": {"y": [0.5] * 20}},
+        "a long vector under a known name": seeds(bias_ess=[0.5] * 200),
+        "an unknown field with a harmless name": {"methods": {"numenomics": {"apin": {"remark": 1}}}},
+        "an unknown field at the first level": {"remark": None},
+        "an object where a number belongs": {"apin": {"wall_s": {"y": 1}}},
+        "a text where a number belongs": {"apin": {"wall_s": "mu tau theta"}},
+        "a number where a label belongs": {"apin": {"worst_group": 28}},
+        "a method name that is not one": {"methods": {"mu tau theta": {}}},
         "source in the referee": referee(source="x"),
         "source in the referee statistics": seeds(referee=[{"stats": {"T1_location": 0.1, "stan": "x"}}]),
         "a path in the referee": referee(reason="failed on models/num/x.num"),
@@ -173,9 +180,28 @@ def test_a_complete_referee_record_is_allowed_in_a_held_out_row() -> None:
         status="ok", n_draws=4000, stats=dict.fromkeys(referee_v2.STAT_NAMES, 0.1),
         rung_passes=dict.fromkeys(("Exploratory", "Intermediate", "Standard", "Precision"), True),
         n_rung=4000, n_rel=4000, rung="Precision", reliability="ok").to_json()
-    row = {"target": SEALED, "sealed_holdout": True, "evals_source": "meter", "num_warmup": 1000,
-           "methods": {"numenomics": {"kernel": "WB-LSE-T1(d=10)", "seeds": {"referee": [record, None]}}}}
+    row = {"target": SEALED, "sealed_holdout": True, "methods": {"numenomics": {
+        "kernel": {"WB-LSE-T1(d=10)": 8}, "apin": {"evals_source": "meter"}, "seeds": {"referee": [record, None]}}}}
     assert sources.payload_leaks({"v9.json": json.dumps({"targets": [row]}).encode()}) == []
+
+
+def test_a_held_out_row_is_refused_for_one_unlisted_field_anywhere() -> None:
+    """Every published held-out row passes. The same row fails once any object in it has an unlisted field."""
+    release = json.loads((sources.WEB_DATA / "releases" / "v0.8.0.json").read_bytes())
+    row = next(t for t in release["paper_evals"]["targets"] if t["target"] == SEALED)
+
+    def leaks() -> list[str]:
+        return sources.payload_leaks({"v9.json": json.dumps(row).encode()})
+
+    assert leaks() == []
+    objects = [row, *(value for _, _, value in sources._walk(row) if isinstance(value, dict))]
+    assert len(objects) > 20
+    for node in objects:
+        # Methods and kernels are named freely, so there a value of the wrong kind stands for the unlisted field.
+        node["remark"] = "x"
+        assert leaks(), list(node)
+        del node["remark"]
+    assert leaks() == []
 
 
 def test_a_sealed_program_is_found_in_a_public_row_and_under_a_nested_key(bundle: dict) -> None:

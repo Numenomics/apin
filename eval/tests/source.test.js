@@ -31,13 +31,26 @@ test("a held-out target shows no source, even when the bundle has one", async ()
 });
 
 test("provenance names the plain Stan programs and the rotated ones", () => {
-  assert.equal(Source.provenance(row("pdb_garch11")).label, "Standard Stan");
+  assert.equal(Source.provenance(row("pdb_garch11")).label, "Untransformed public Stan");
   for (const id of ["exact_funnel_10d", "friends_hmm_regime", "bnn_diabetes_tanh3"])
-    assert.equal(Source.provenance(row(id)).label, "Affine-rotated");
+    assert.equal(Source.provenance(row(id)).label, "Affine-rotated public");
   assert.equal(Source.provenance(row("two_moons", { suite: 3 })), null);
   assert.equal(Source.provenance(row("my_upload")), null);
   // The transfer suite is public, although its release calls it out of distribution.
   assert.equal(Source.isSealed(row("pdb_gdsem_heteroscedastic", { split: "v08_orthogonal", sealed_holdout: false })), false);
+});
+
+test("rotated benchmarks are public and only private holdouts are called held out", () => {
+  for (const id of ["exact_funnel_10d", "friends_hmm_regime", "bnn_diabetes_tanh3", "pdb_garch11"]) {
+    const { label, noun, text: about } = Source.provenance(row(id));
+    assert.match(label, /public/i);
+    assert.match(noun, /public/);
+    assert.doesNotMatch(`${label} ${noun} ${about}`, /hidden|holdout|held.out|sealed|secret|private/i, id);
+  }
+  assert.equal(Source.composition([row("pdb_garch11"), row("pdb_diamonds"), row("exact_funnel_10d"), row("pdb_lotka_volterra")]),
+    "2 untransformed public Stan models, 1 affine-rotated public benchmark and 1 private holdout model");
+  assert.equal(Source.composition([row("pdb_garch11"), row(PRIVATE_ID)]), "1 untransformed public Stan model and 1 private holdout model");
+  assert.equal(Source.composition([row("two_moons", { suite: 3 })]), "");
 });
 
 test("modes follow the recorded contract, then how the peer reaches the program", () => {
