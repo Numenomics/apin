@@ -3,7 +3,8 @@
 
 Builds ``eval/web/data/releases/v0.8.0.json`` plus its companion sidecars
 (``v0.8.0_cascade_versions.json``, ``v0.8.0_prism_sbi.json``, and
-``v0.8.0_pfn_ppd.json``) from the canonical ``apin.run.v1`` v0.8.0 artifacts
+``v0.8.0_pfn_ppd.json``) and the public model sources (``model_sources.json``)
+from the canonical ``apin.run.v1`` v0.8.0 artifacts
 in ``flywheel/baselines/`` while keeping ``v0.7.2`` and all earlier releases
 untouched.
 
@@ -27,6 +28,7 @@ from typing import Any
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+import export_public_model_sources as model_sources
 import export_v05_apin_release as v05
 
 REV = "v0.8.0"
@@ -90,6 +92,25 @@ V08_APPLIED_CLASSICAL_SPLITS = frozenset(("v08_applied", "v08_applied_v06"))
 V08_BNN_SPLITS = frozenset(("v08_bnn",))
 
 
+# Per-run diagnostics that the viewer shows for each seed. A run document without one of them
+# exports nothing for it, and the viewer prints a dash. `ebfmi` and `referee` (the five
+# discrepancies and the sizes they passed at) are not in the v0.8.0 documents.
+SEED_NUMBERS = ("min_ess_bulk", "min_ess_tail", "compile_s", "ebfmi")
+SEED_VALUES = ("reliability", "referee")
+
+
+def _seed_details(agg: dict[str, Any], n: int) -> dict[str, list[Any]]:
+    out: dict[str, list[Any]] = {}
+    for key in (*SEED_NUMBERS, *SEED_VALUES):
+        values = agg.get(f"seed_{key}")
+        if not isinstance(values, list) or all(v is None for v in values):
+            continue
+        if len(values) != n:
+            raise ValueError(f"misaligned seed_{key} evidence")
+        out[key] = [v05.r6(v) for v in values] if key in SEED_NUMBERS else values
+    return out
+
+
 def _read(path: pathlib.Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -138,6 +159,7 @@ def _v08_cpu_targets(doc: dict[str, Any], suite: str, name: str) -> list[dict[st
                 continue
             agg = doc["per_case"][case][raw_method]
             cell, raw_bias = v05.cpu_cell(agg, cells[(case, raw_method)], sizes=sizes)
+            cell["seeds"].update(_seed_details(agg, len(cells[(case, raw_method)])))
             if contract is not None:
                 cell["apin"]["access_contract"] = contract
             if agg.get("divs_unreported") is True or (
@@ -181,6 +203,7 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
     total_std_plus = 0
     total_prec = 0
     total_diag_clean = 0
+    n_draws: int | None = None
 
     for expected_split, name in V08_NATIVE_FILES:
         path = apin_dir / name
@@ -190,6 +213,7 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
         cells = v05.decode_cells(doc, name)
         v05.cross_check(doc, cells, name)
         raw_m = doc["methods"][0]
+        n_draws = int(doc.get("n_draws") or 1000)
         sources.append({
             "file": name,
             "suite": suite,
@@ -266,6 +290,8 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
                 "wall_s": v05.r6(wall),
                 "total_s": v05.r6(agg.get("median_total_s")),
                 "evals": v05.r6(v05.pos_finite(agg.get("median_evals"))),
+                "seeds": {**v05.cpu_cell(agg, srows, sizes=v05.iid_sizes_for(int(doc.get("n_draws") or 1000)))[0]["seeds"],
+                          **_seed_details(agg, n_seed)},
             })
 
     if not cases:
@@ -285,6 +311,7 @@ def _build_full_native_block(apin_dir: pathlib.Path) -> dict[str, Any] | None:
         "median_min_ess_bulk_per_s": v05.r6(statistics.median(ess_bulk_rates)) if ess_bulk_rates else None,
         "median_min_ess_tail_per_s": v05.r6(statistics.median(ess_tail_rates)) if ess_tail_rates else None,
         "wall_s_includes_compile": True,
+        "n_draws": n_draws,
         "timing_note": (
             "full_native wall_s equals compile-inclusive end-to-end total_s "
             "(compile_s + warmup_s + sampling_s + process overhead); "
@@ -353,6 +380,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
     engine_meta: dict[str, Any] = {"version": REV.lstrip("v"), "apin_git_sha": "3277c35"}
     raw_aliases: dict[str, str] = dict(v05.METHOD_ALIASES)
     detected_seeds: list[int] = []
+    thermal: dict[str, Any] = {}
 
     def add(built: list[dict[str, Any]]) -> None:
         for target in built:
@@ -370,6 +398,8 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
     for expected_split, name in V08_CPU_FILES:
         doc, suite = load_v08_run(apin_dir / name, expected_split)
         detected_seeds.append(v05.doc_seeds(doc))
+        if doc.get("thermal_audit"):
+            thermal[suite] = doc["thermal_audit"]
         for raw_m in doc["methods"]:
             rm = str(raw_m)
             if rm.startswith(("numenomics:", "numenomics_whitebox:", "numenomics_blackbox:")):
@@ -521,6 +551,7 @@ def build_release(apin_dir: pathlib.Path) -> dict[str, Any]:
             "budget": budgets,
             **({"host": host_meta} if host_meta else {}),
             **({"engine": engine_meta} if engine_meta else {}),
+            **({"thermal_audit": thermal} if thermal else {}),
             **({"gpu": gpu} if gpu else {}),
             **({"gpu_protocol": gpu_protocols} if gpu_protocols else {}),
             "dim": "Stan unconstrained dimension for posteriordb, otherwise the _<n>d suffix when present",
@@ -670,6 +701,15 @@ def build_cascade_versions(release_payload: dict[str, Any]) -> dict[str, Any] | 
     }
 
 
+def assert_sources_cover(release: dict[str, Any], sources: bytes) -> None:
+    """Every public CPU model of the release has an entry, so a new one cannot be forgotten."""
+    models = json.loads(sources)["models"]
+    missing = [t["target"] for t in release["paper_evals"]["targets"]
+               if t["suite"].startswith("cpu-") and not t["sealed_holdout"] and t["target"] not in models]
+    if missing:
+        raise ValueError(f"add {missing} to export_public_model_sources.PUBLIC_MODELS")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Export the v0.8.0 32-model apin suite as release {REV}.")
     parser.add_argument("--apin-dir", type=pathlib.Path, default=DEFAULT_APIN_DIR)
@@ -685,6 +725,8 @@ def main(argv: list[str] | None = None) -> int:
     sbi_out = args.sbi_out or (args.out.parent / PRISM_SBI_OUT_NAME)
     pfn_out = args.pfn_out or (args.out.parent / PFN_PPD_OUT_NAME)
     versions_out = args.versions_out or (args.out.parent / CASCADE_VERSIONS_OUT_NAME)
+    published = args.out.resolve() == DEFAULT_OUT.resolve()
+    sources_out = model_sources.DEFAULT_OUT if published else args.out.parent / model_sources.DEFAULT_OUT.name
     try:
         release_payload = build_release(args.apin_dir)
         data = v05.serialize(release_payload, max_bytes=MAX_BYTES, label=f"{REV}.json")
@@ -706,60 +748,41 @@ def main(argv: list[str] | None = None) -> int:
             if versions_payload is not None
             else None
         )
+        sources_data = model_sources.build_bytes()
+        assert_sources_cover(release_payload, sources_data)
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         print(f"{REV}: export failed: {exc}", file=sys.stderr)
         return 1
 
     size = f"{len(data):,} bytes < {MAX_BYTES:,}"
+    outputs = (
+        (args.out, data), (sbi_out, sbi_data), (pfn_out, pfn_data), (versions_out, versions_data), (sources_out, sources_data),
+    )
+    files = {path: raw for path, raw in outputs if raw is not None}
     if args.check:
-        if not args.out.is_file() or args.out.read_bytes() != data:
-            print(f"{REV}: {args.out} does not match the export", file=sys.stderr)
+        try:
+            model_sources.require_no_leaks(files)
+        except (OSError, ValueError) as exc:
+            print(f"{REV}: {exc}", file=sys.stderr)
             return 1
-        if sbi_data is not None and (not sbi_out.is_file() or sbi_out.read_bytes() != sbi_data):
-            print(f"{REV}: {sbi_out} does not match the companion SBI export", file=sys.stderr)
-            return 1
-        if pfn_data is not None and (not pfn_out.is_file() or pfn_out.read_bytes() != pfn_data):
-            print(f"{REV}: {pfn_out} does not match the companion PFN export", file=sys.stderr)
-            return 1
-        if versions_data is not None and (not versions_out.is_file() or versions_out.read_bytes() != versions_data):
-            print(f"{REV}: {versions_out} does not match the companion Cascade versions export", file=sys.stderr)
-            return 1
+        for path, raw in files.items():
+            if not path.is_file() or path.read_bytes() != raw:
+                print(f"{REV}: {path} does not match the export", file=sys.stderr)
+                return 1
         print(f"OK {args.out} matches the export ({size})")
         return 0
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
-    if sbi_data is not None:
-        sbi_out.write_bytes(sbi_data)
-    if pfn_data is not None:
-        pfn_out.write_bytes(pfn_data)
-    if versions_data is not None:
-        versions_out.write_bytes(versions_data)
     if args.update_manifest and RELEASES_MANIFEST.is_file():
-        manifest = _read(RELEASES_MANIFEST)
-        manifest["default_rev"] = release_payload["rev"]
-        manifest.pop("baseline_rev", None)
-        entry = {
-            "rev": release_payload["rev"],
-            "label": release_payload["label"],
-            "date": release_payload["date"],
-            "archived": False,
-            "hardware_badge": release_payload["hardware_badge"],
-            "summary": release_payload["summary"],
-        }
-        releases_dir = args.out.parent
-        existing = [
-            r
-            for r in manifest.get("releases", [])
-            if r.get("rev") != release_payload["rev"] and (releases_dir / f"{r.get('rev')}.json").is_file()
-        ]
-        for r in existing:
-            r["archived"] = True
-        manifest["releases"] = [entry, *existing]
-        RELEASES_MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        files[RELEASES_MANIFEST] = v05.manifest_bytes(release_payload, args.out.parent)
+    try:
+        model_sources.publish(files)
+    except (OSError, ValueError) as exc:
+        print(f"{REV}: nothing published: {exc}", file=sys.stderr)
+        return 1
     print(f"Wrote {args.out} ({size}) from {args.apin_dir}")
     if versions_data is not None:
         print(f"Wrote {versions_out} ({len(versions_data):,} bytes < {MAX_CASCADE_VERSIONS_BYTES:,})")
+    print(f"Wrote {sources_out} ({len(sources_data):,} bytes, no held-out sources)")
     return 0
 
 

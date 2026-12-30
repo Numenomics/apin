@@ -588,11 +588,23 @@ def check_private_holdout_zero_leak(
     return problems
 
 
+def check_eval_model_sources() -> list[str]:
+    """No held-out source in any file eval.numenomics.com serves, and a bundle that matches its sources."""
+    spec = importlib.util.spec_from_file_location(
+        "_export_public_model_sources", ROOT / "eval" / "scripts" / "export_public_model_sources.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.problems(ROOT)
+
+
 def main() -> int:
     all_problems: list[str] = []
     for name, fn in (
         ("forbidden_tracked", check_forbidden_tracked),
         ("private_holdout_zero_leak", check_private_holdout_zero_leak),
+        ("eval_model_sources", check_eval_model_sources),
         ("join_parity", check_join_parity),
         ("prompt_role_isolation", check_prompt_role_isolation),
         ("model_manifest", check_model_manifest),

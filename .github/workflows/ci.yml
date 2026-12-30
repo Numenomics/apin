@@ -81,7 +81,7 @@ jobs:
           node --test tests/scale.test.mjs
       - name: Verify eval release viewer and deterministic artifact export
         run: |
-          node --test eval/tests/results.test.js
+          node --test eval/tests/*.test.js
           uv run python -m unittest discover -s eval/tests
           uv run python eval/scripts/export_v05_apin_release.py --check
           uv run python eval/scripts/export_v08_apin_release.py --check

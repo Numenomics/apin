@@ -39,6 +39,8 @@ const {
   ownMethods,
   pairedRisk,
   cleanRuns,
+  verdict,
+  versionVerdict,
 } = require("../web/results.js");
 const v080 = require("../web/data/releases/v0.8.0.json");
 const v072 = require("../web/data/releases/v0.7.2.json");
@@ -1158,7 +1160,7 @@ function viewer(data, dataset = benchmarkRows(data)) {
     ResizeObserver: class { observe() {} },
     fetch: () => new Promise(() => {}),
   };
-  for (const file of ["charts.js", "app.js"])
+  for (const file of ["charts.js", "source.js", "app.js"])
     runInNewContext(readFileSync(join(__dirname, "../web", file), "utf8"), ctx, { filename: file });
   // Render one tab. The chosen state is any subset of the page state.
   return runInNewContext(`
@@ -1260,7 +1262,7 @@ test("legacy incomplete runs have one muted note and no runtime badges", () => {
   const render = viewer(v052, rows);
   const page = render("synthetic", { open: "timeout" });
   assert.match(page, /Incomplete \(legacy\)/);
-  assert.doesNotMatch(page + render(), /⏱|‡|Silent failure|execution errors|abstentions/);
+  assert.doesNotMatch(page + render(), /⏱|execution errors|abstentions/);
   assert.equal(reportStats({ suite: 0, targets: rows }).score, 100);
 });
 
@@ -1429,7 +1431,7 @@ test("ordinary ESS appears only when the run recorded it", () => {
     per_case: { test: { nutpie: { status: { ok: 1 }, bias_ess: 100, median_wall_s: 2, ...extra } } } });
   const shown = (rows, chosen) => viewer(v052, rows)("synthetic", { open: "test", ...chosen });
   assert.doesNotMatch(shown(upload({})), /ESS from the chains/);
-  assert.match(shown(upload({ median_min_ess_bulk: 640 })), /ESS from the chains[\s\S]*>640</);
+  assert.match(shown(upload({ median_min_ess_bulk: 640 })), />640<[\s\S]*ESS from the chains/);
   assert.match(shown(upload({ median_min_ess_bulk: 640 }), { ess: "bias_ess_per_s" }), />320</);
   // v0.6.2 did not record ordinary ESS; v0.7.2 records it on Cascade and freshly-run textbook/BNN peers.
   const v062Archived = require("../web/data/releases/v0.6.2.json");
@@ -1448,7 +1450,8 @@ test("every tab of every release renders the same controls first and no broken v
     const render = viewer(bundle(rev));
     for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn", "gpu", "simulation", "versions"]) {
       const html = render(tab);
-      assert.doesNotMatch(html.replace(/<[^>]+>/g, " "), /NaN|undefined|\[object|Infinity|\b(holdout|dev|val)\b/, `${rev} ${tab}`);
+      // The page says "holdout" only in the provenance badge and in the count of private holdout models.
+      assert.doesNotMatch(html.replace(/Private holdout \(sealed\)|private holdout models?/g, "").replace(/<[^>]+>/g, " "), /NaN|undefined|\[object|Infinity|\b(holdout|dev|val)\b/, `${rev} ${tab}`);
       assert.match(html, /^<nav class="tabs"[\s\S]*?<\/nav><div class="controls">[\s\S]*?<h2>Results<\/h2>/);
       assert.match(html, /<h2>Diagnostics<\/h2>/);
       assert.equal(html.split("</nav>")[0].match(/<button/g).length, 8);
@@ -1916,7 +1919,7 @@ test("divs_unreported renders n/a (never Clean) and legacy assigned_physical_cor
   assert.deepEqual(cleanRuns(v080Wp), { k: 0, n: 0 });
   assert.equal(v080Wp.filter((m) => diagnosticHealth([m]).warnings > 0).length, 26);
 
-  // Overview scoreCells shows † and failure tooltip for walnutpie with R-hat failures, and NO † without failures
+  // Without divergence flags, a score carries the runs that passed and †, never a clean fraction.
   const twoModelRows = benchmarkRows({
     schema: "apin.run.v1",
     hardware_profile: "cpu-4",
@@ -1933,24 +1936,226 @@ test("divs_unreported renders n/a (never Clean) and legacy assigned_physical_cor
     },
   });
   const overviewHtml = viewer(v080, twoModelRows)();
-  assert.match(overviewHtml, /title="1 of 2 runs failed diagnostics; divergences not reported"[^>]*><span class="dagger"[^>]*>†<\/span>/);
-  assert.match(overviewHtml, /title="Divergences not reported"[^>]*>(?!<span class="dagger")/);
+  assert.match(overviewHtml, /title="1 of 2 runs passed their diagnostics, divergences not reported"><span class="ratio unknown short">1\/2\u00a0<span class="unit">passed<\/span>\u00a0<span class="dagger">†/);
+  assert.match(overviewHtml, /<span class="ratio" title="Diagnostics not recorded">N\/A<\/span>/);
   const synthHtml = viewer(v080, twoModelRows)("synthetic");
-  assert.ok(synthHtml.includes("1/2 failed"), "row view should show 1/2 failed warning for failing walnutpie cell");
+  assert.match(synthHtml, /class="state unknown divide" title="1 of 2 runs passed their diagnostics, divergences not reported">N\/A\u00a0<span class="dagger">†<\/span><small><span class="alert">1\/2/);
 
+  const seeds = (run) => viewer(v080, rows)("synthetic", { open: "exact_bimodal_2d", run }).split("<h3>Every run</h3>")[1].split("</table>")[0];
   const html = viewer(v080, rows)("synthetic", { open: "exact_bimodal_2d" });
-  assert.ok(!html.includes("2 of 2 runs clean"), "walnutpie must never be credited as 2 of 2 runs clean");
-  const runsFold = html.split('data-fold="runs"')[1].split("</details>")[0];
-  // walnutpie run 1 (converged, divs unreported) MUST display n/a, NEVER Clean!
-  assert.match(runsFold, /walnutpie, run 1<\/th>.*?<td>n\/a<\/td>.*?<td class="">n\/a<\/td>/s);
-  // walnutpie run 2 (failed R-hat) still displays Failed
-  assert.match(runsFold, /walnutpie, run 2<\/th>.*?<td class="alert">Failed<\/td>/s);
-  // numenomics (0 reported divergences) still displays Clean
-  assert.match(runsFold, /Cascade<\/b>, run 1<\/th>.*?<td class="">Clean<\/td>/s);
+  assert.doesNotMatch(html, /runs clean[^"]*divergences not reported/, "walnutpie must never be credited as 2 of 2 runs clean");
+  // A converged walnutpie run has no divergence count, so it is N/A and never clean.
+  const [, first, second] = seeds("walnutpie").split("<tbody>")[1].split("<tr>");
+  assert.match(first, /N\/A.*†[\s\S]*N\/A.*†/);
+  assert.doesNotMatch(first, /clean</);
+  assert.match(second, />not clean</);
+  assert.match(seeds("numenomics").split("<tbody>")[1], />clean</);
 
   // v0.8.0 provenance never displays "2 cores" from legacy pinned-shard physical_cores
   assert.equal(v080.provenance.host.host_physical_cores, null);
   assert.equal(v080.provenance.host.assigned_physical_cores, 2);
   assert.equal("physical_cores" in v080.provenance.host, false);
   assert.ok(!html.includes("2 cores"), "v0.8.0 hardware provenance must not display pinned 2 cores as host cores");
+});
+
+test("convergence, divergences and accuracy are separate questions", () => {
+  const { runsOf, breakdown } = require("../web/results.js");
+  const cell = (seeds, extra) => ({ n_draws: 4000, seeds: { status: Array(4).fill("ok"), ...seeds }, ...extra });
+  const near = cell({ max_rhat: [1, 1, 1, 1], divs: [0, 1, 0, 0], diag_clean: [true, false, true, true], rung: Array(4).fill("Precision"), bias_ess: [90, 90, 90, 90] });
+  const far = cell({ max_rhat: [2.4, 2.1, 1.9, 2.2], divs: [900, 700, 500, 538], diag_clean: Array(4).fill(false), rung: Array(4).fill("none") });
+  assert.equal(breakdown([near]).state, "near");
+  assert.deepEqual(breakdown([near]).converged, { k: 4, n: 4 });
+  assert.deepEqual(breakdown([near]).divergenceFree, { k: 3, n: 4 });
+  assert.equal(breakdown([far]).state, "far");
+  assert.equal(breakdown([far]).divergences, 2638);
+  assert.deepEqual(breakdown([near, far]).accurate, { k: 4, n: 8 });
+  // Precise but wrong: clean diagnostics with a failed referee.
+  const silent = cell({ max_rhat: [1, 1, 1, 1], divs: [0, 0, 0, 0], diag_clean: Array(4).fill(true), rung: ["none", "Precision", "Precision", "Precision"] });
+  assert.deepEqual(runsOf(silent).map((run) => run.flag), ["silent_fail", "clean", "clean", "clean"]);
+  assert.deepEqual([breakdown([silent]).silent.k, breakdown([silent]).silent.n], [1, 4]);
+  // An unfinished run counts against every question, also one that recorded zero divergences.
+  const stopped = cell({ status: ["ok", "ok", "ok", "timeout"], max_rhat: [1, 1, 1, null], divs: [0, 0, 0, 0], diag_clean: [true, true, true, null] });
+  for (const key of ["completed", "converged", "divergenceFree", "clean"]) assert.deepEqual(breakdown([stopped])[key], { k: 3, n: 4 }, key);
+  // A sampler without divergence flags is neither clean nor divergence-free.
+  const silentOnDivs = cell({ max_rhat: [1, 1, 1, 1], divs: Array(4).fill(null), diag_clean: Array(4).fill(null) }, { divs_unreported: true });
+  assert.equal(breakdown([silentOnDivs]).state, "partial");
+  assert.equal(breakdown([silentOnDivs]).divergenceFree.n + breakdown([silentOnDivs]).clean.n, 0);
+  assert.deepEqual(breakdown([]).converged, { k: 0, n: 0 });
+});
+
+test("the diagnostics section does not turn one divergence or zero silent failures into a red zero", () => {
+  const render = viewer(bundle("v0.8.0"));
+  const section = (html) => html.split("<h2>Diagnostics</h2>")[1];
+  const overview = section(render());
+  assert.match(overview, /<b class="good">0 silent failures<\/b><small>among 127 clean runs<\/small>/);
+  assert.doesNotMatch(overview.replace(/<[^>]+>/g, " "), /\b0\/127\b/);
+  assert.match(overview, /N\/A\u00a0<span class="dagger">†<\/span>/);
+  assert.match(overview, /Upstream <code>walnutpie<\/code> does not emit per-draw divergence flags; excluded from the divergence-free \(<code>clean<\/code>\) rate\./);
+  const gdsem = section(render("posteriordb")).split("Heteroscedastic GDSEM")[1].split("</tr>")[0];
+  assert.match(gdsem, /class="state some"[^>]*3 of 4 runs clean, 4 of 4 runs converged \(worst R̂ 1\.01\), 1 divergence">3\/4\u00a0<span class="unit">clean<\/span><small>1 divergence<\/small>/);
+  const bym2 = section(render("posteriordb")).split("BYM2 spatial ICAR")[1].split("</tr>")[0];
+  assert.match(bym2, /class="state unfinished"[^>]*>0\/4\u00a0<span class="unit">finished<\/span><\/td>/);
+  // Older releases stored walnutpie's silence as zeros. It is unknown there too.
+  assert.match(section(viewer(bundle("v0.7.2"))()).split("walnutpie</th>")[1].split("</tr>")[0], /N\/A/);
+});
+
+test("every score carries its fraction of clean runs before a model is opened", () => {
+  const seeds = (extra) => ({ n_draws: 4000, seeds: { status: Array(4).fill("ok"), max_rhat: [1, 1, 1, 1], divs: [0, 0, 0, 0], diag_clean: Array(4).fill(true), ...extra } });
+  const kind = (extra, more) => { const x = verdict({ ...seeds(extra), ...more }); return x && `${x.kind} ${x.k}/${x.n} ${x.word}`; };
+  assert.equal(kind({}), "clean 4/4 clean");
+  assert.equal(kind({ divs: [0, 3, 0, 0], diag_clean: [true, false, true, true] }), "some 3/4 clean");
+  // No clean run, but a sampler that converged is not in the same state as one that did not.
+  assert.equal(kind({ divs: [1, 3, 2, 5], diag_clean: Array(4).fill(false) }), "diverged 0/4 clean");
+  assert.equal(kind({ max_rhat: [2, 2, 1, 2], divs: [1, 3, 2, 5], diag_clean: Array(4).fill(false) }), "none 0/4 clean");
+  assert.equal(kind({ status: Array(4).fill("timeout"), max_rhat: Array(4).fill(null), divs: Array(4).fill(null), diag_clean: Array(4).fill(null) }), "unfinished 0/4 finished");
+  assert.equal(kind({ max_rhat: [1, 1, 1.2, 1], divs: Array(4).fill(null), diag_clean: [null, null, false, null] }, { divs_unreported: true }), "unknown 3/4 converged");
+  assert.equal(verdict({ n_draws: 4000 }), null);
+
+  const render = viewer(bundle("v0.8.0"));
+  const results = (html) => html.split("<h2>Results</h2>")[1].split("<h2>Diagnostics</h2>")[0];
+  const overview = results(render());
+  const scored = [...overview.matchAll(/<td class="[^"]*" style="--tint[^>]*>([\s\S]*?)<\/td>/g)].map((x) => x[1]);
+  assert.ok(scored.length > 250);
+  for (const cell of scored) assert.match(cell, /<small><span title="[^"]+"><span class="ratio (clean|some|diverged|none|unknown)( short)?">\d\/4\u00a0/);
+  // The legend shows each kind on the page, and no bare warning mark is left on any tab.
+  const key = overview.split('class="clean-key"')[1].split("</ul>")[0];
+  for (const name of ["clean", "some", "diverged", "none", "unfinished", "unknown"]) assert.ok(key.includes(`<span class="ratio ${name}">`), name);
+  for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn", "gpu", "versions"]) assert.doesNotMatch(render(tab), /[▲△]/, tab);
+  assert.match(results(render("gpu")), />0\/8\u00a0<span class="unit">clean</);
+  assert.doesNotMatch(results(render("simulation")), /clean-key|class="ratio/);
+});
+
+test("the Versions tab uses the same verdicts as the other tabs", () => {
+  const data = bundle("v0.8.0");
+  const cell = (target, lane, id) => data.cascade_versions.targets.find((r) => r.target === target && r.lane === lane).versions[id];
+  const short = (x) => x && `${x.kind} ${x.k}/${x.n} ${x.word}`;
+  // Eight timeouts, and eight converged runs with a median of 710 divergences.
+  assert.equal(short(versionVerdict(cell("friends_breast_cancer_bnn", "cpu-4", "v0.3.0"))), "unfinished 0/8 finished");
+  assert.equal(short(versionVerdict(cell("exact_funnel_10d", "cpu-1", "v0.3.0"))), "diverged 0/8 clean");
+  // On four threads two of the eight runs timed out, so not all converged.
+  assert.equal(short(versionVerdict(cell("exact_funnel_10d", "cpu-4", "v0.3.0"))), "none 0/8 clean");
+  const base = { status: "ok", ok_seeds: 4, n_seeds: 4, diag_clean: 0, max_rhat: 1.01, divs: 3 };
+  assert.equal(short(versionVerdict(base)), "diverged 0/4 clean");
+  assert.equal(short(versionVerdict({ ...base, max_rhat: 1.2 })), "none 0/4 clean");
+  assert.equal(short(versionVerdict({ ...base, max_rhat: null })), "none 0/4 clean");
+  assert.equal(short(versionVerdict({ ...base, diag_clean: 4 })), "clean 4/4 clean");
+  assert.equal(short(versionVerdict({ ...base, diag_clean: 3 })), "some 3/4 clean");
+  assert.equal(short(versionVerdict({ ...base, ok_seeds: undefined, seed_status: Array(4).fill("crash") })), "unfinished 0/4 finished");
+  for (const x of [null, {}, { ...base, diag_clean: null }, { ...base, n_seeds: "4" }]) assert.equal(versionVerdict(x), null);
+
+  // Where both tabs show the same runs, they agree.
+  let compared = 0;
+  for (const r of benchmarkRows(v080).filter((r) => r.suite < 2 && r.lane === "cpu-4")) {
+    const versions = data.cascade_versions.targets.find((t) => t.target === r.target && t.lane === "cpu-4").versions;
+    for (const [id, version] of [["numenomics", "v0.8.0"], ["cascade_v06_blackbox", "v0.8.0-blackbox"]]) {
+      assert.deepEqual(versionVerdict(versions[version]), verdict(r.methods[id]), `${r.target} ${version}`);
+      compared++;
+    }
+  }
+  assert.equal(compared, 64);
+
+  const shown = (html, name) => html.split('class="expanded"')[1].split(`<span class="name">${name}`)[1].split('class="row sub"')[0];
+  const four = viewer(data)("versions", { open: "v0.3.0" });
+  assert.match(shown(four, "Breast cancer"), /<span class="ratio unfinished">0\/8\u00a0<span class="unit">finished</);
+  const one = viewer(data)("versions", { open: "v0.3.0", lane: "cpu-1" });
+  assert.match(shown(one, "Funnel"), /<span class="ratio diverged">0\/8\u00a0<span class="unit">clean</);
+  // The legend explains the kinds that this table shows.
+  const key = four.split('class="expanded"')[1].split('class="clean-key"')[1].split("</ul>")[0];
+  for (const kind of ["clean", "some", "diverged", "none", "unfinished"]) assert.ok(key.includes(`<span class="ratio ${kind}">`), kind);
+  // It speaks of medians here, because the cell does not say what every run did. The other tabs know every run.
+  const meaning = (html, kind) => html.split('class="clean-key"')[1].split("</ul>")[0].split(`<span class="ratio ${kind}">`)[1].split("</li>")[0].replace(/^.*<\/span>/, "").trim();
+  const versionsPage = four.split('class="expanded"')[1];
+  assert.match(meaning(versionsPage, "diverged"), /All finished, with a median R̂ of at most 1\.05 and a median of more than 0 divergences/);
+  assert.match(meaning(versionsPage, "none"), /Some did not finish, or the medians/);
+  assert.doesNotMatch(key, /all converged|Each had divergences|some did not converge/);
+  assert.match(meaning(viewer(data)("posteriordb"), "diverged"), /all converged\. Each had divergences/);
+});
+
+test("no field of an inspected file reaches the page as markup", () => {
+  const { parity } = require("../web/source.js");
+  const evil = "<img src=x onerror=alert(1)>";
+  const receipt = { max_lp_rel: 1e-14, max_grad_rel: 2e-14, max_theta_err: 1e-15, n_probes: 16 };
+  const row = (extra) => ({ target: "pdb_garch11", split: "v08_posteriordb", suite: 0, parity_receipt: { ...receipt, ...extra } });
+  assert.match(parity(row({}), null), /\(16 probes, /);
+  assert.match(parity(row({ n_probes: 0 }), null), /\(0 probes, /);
+  for (const n_probes of [evil, [evil], { toString: () => evil }, "16", -1, 1.5, NaN, Infinity, null, true])
+    assert.doesNotMatch(parity(row({ n_probes }), null), /probes|<img/, String(n_probes));
+  for (const key of ["max_lp_rel", "max_grad_rel", "max_theta_err", "stale", "url", "note"])
+    assert.doesNotMatch(parity(row({ [key]: evil }), null), /<img/, key);
+  // The same receipt from the bundle instead of the row.
+  assert.doesNotMatch(parity({ target: "pdb_garch11", split: "", suite: 0 }, { models: { pdb_garch11: { parity: { ...receipt, n_probes: evil } } } }), /<img/);
+
+  const hostile = (change) => { const data = structuredClone(bundle("v0.8.0")); change(data); return viewer(data); };
+  const target = (data, name) => data.paper_evals.targets.find((t) => t.target === name);
+  const pages = {
+    n_probes: hostile((d) => { target(d, "pdb_garch11").parity_receipt = { ...receipt, n_probes: evil }; })("posteriordb", { open: "pdb_garch11" }),
+    warmup: hostile((d) => { d.provenance.budget["cpu-4"].warmup = evil; })("posteriordb", { open: "pdb_garch11" }),
+    n_eval: hostile((d) => { for (const t of d.prism_sbi.targets) t.protocol = { ...t.protocol, n_eval: evil }; })("simulation"),
+    versions: hostile((d) => { for (const t of d.cascade_versions.targets) for (const c of Object.values(t.versions)) Object.assign(c, { diag_clean: evil, n_seeds: evil, ok_seeds: evil, max_rhat: evil, divs: evil, seed_status: [evil] }); })("versions", { open: "v0.3.0" }),
+  };
+  for (const [name, html] of Object.entries(pages)) { assert.ok(html.length > 5000, name); assert.ok(!html.includes("<img src=x"), name); }
+});
+
+test("the page links to the docs instead of repeating them", () => {
+  const { docs, doc } = require("../web/source.js");
+  const render = viewer(bundle("v0.8.0"));
+  const links = (html) => new Set([...html.matchAll(/<a class="doc" href="([^"]+)"/g)].map((x) => x[1]));
+  const root = "https://numenomics.com/docs/";
+  const main = ["compiler/passes/", "compiler/certificates/", "compiler/passes/#compile-time-passes-and-cascade-runtime"].map((x) => root + x);
+  for (const link of main) {
+    assert.ok(links(render()).has(link), link);
+    assert.ok(links(render("posteriordb", { open: "pdb_garch11" }).split('class="detail drawer"')[1]).has(link), `drawer ${link}`);
+  }
+  assert.ok(links(render("versions")).has(main[0]));
+  // Astro serves these pages with a trailing slash. A fragment follows it.
+  for (const { path, text } of Object.values(docs)) { assert.match(path, /^[a-z/-]+\/(#[a-z0-9-]+)?$/); assert.ok(text.length < 110); }
+  assert.match(doc("certificates"), /target="_blank" rel="noopener" title="[^"]+">Certificates &amp; Lean 4<\/a>$/);
+});
+
+test("mode legend and docs links sit above the results and no page says unsalted", () => {
+  const render = viewer(bundle("v0.8.0"));
+  for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn"]) {
+    const above = render(tab).split("<h2>Results</h2>")[0];
+    for (const text of ["Black-Box (BridgeStan)", "White-Box (Stan → .num)", "Compiler Pipeline</a>", "Certificates &amp; Lean 4</a>", "Cascade runtime</a>"]) assert.ok(above.includes(text), tab);
+    // No BNN has a .num version yet, so its tab does not explain a mode it cannot show.
+    assert.equal(above.includes("Native (.num)"), tab !== "bnn", tab);
+  }
+  for (const tab of ["overview", "synthetic", "posteriordb", "applied", "bnn", "gpu", "simulation", "versions"])
+    assert.doesNotMatch(render(tab), /salted/i);
+});
+
+test("the drawer compares all contenders and lists every seed of the chosen one", () => {
+  const render = viewer(bundle("v0.8.0"));
+  const html = render("posteriordb", { open: "pdb_gdsem_heteroscedastic", run: "cmdstan_diag_e" });
+  const drawer = html.split('class="detail drawer"')[1].split('<button class="row"')[0];
+  assert.match(drawer, /Untransformed public Stan/);
+  assert.match(drawer, /4 runs per sampler, each 4 chains × \(1,000 warmup \+ 1,000 draws\)/);
+  const heads = [...drawer.split("</thead>")[0].matchAll(/<th scope="col"[^>]*>([^<]+)</g)].map((x) => x[1]);
+  assert.deepEqual(heads, ["Sampler", "max R̂", "Bulk-ESS", "Tail-ESS", "Bulk-ESS/s", "Tail-ESS/s", "Bias-ESS/s", "RefereeV2", "Divergences", "E-BFMI", "Wall", "Compile", "Total"]);
+  assert.match(drawer, /<b>Cascade, native<\/b>/);
+  const seeds = drawer.split("<h3>Every run</h3>")[1].split("</table>")[0];
+  assert.deepEqual(buttons(seeds, "run").filter((b) => b.pressed).map((b) => b.id), ["cmdstan_diag_e"]);
+  assert.equal(seeds.split("<tbody>")[1].match(/<tr>/g).length, 4);
+  assert.match(seeds, />not clean</);
+  assert.match(drawer, /records the tier, not the five values/);
+  assert.doesNotMatch(drawer, /Heat and clock/);
+  const sealed = render("posteriordb", { open: "pdb_lotka_volterra", pane: "source" });
+  assert.match(sealed, /class="sealed-card"><b>Private holdout \(sealed\)/);
+  assert.doesNotMatch(sealed, /<pre|data-playground/);
+});
+
+test("fields of later releases appear without a change to the page", () => {
+  const data = structuredClone(bundle("v0.8.0"));
+  const target = data.paper_evals.targets.find((t) => t.target === "pdb_garch11");
+  const stats = { T1_location: 0.0123, T2_copula: 0.02, T3_sliced_w1: 0.03, T4_mmd2: 0.04, T5_domain: 0.05 };
+  Object.assign(target.methods.numenomics.seeds, { ebfmi: [0.91, 0.87, 1.1, 1], referee: Array(4).fill({ stats }), compile_s: [1, 1, 1, 1] });
+  target.parity_receipt = { max_lp_rel: 1e-14, max_grad_rel: 2e-14, n_probes: 16 };
+  data.provenance.thermal_audit = { [target.suite]: { passed: false, reason: "clock <drift>", max_freq_spread_pct: 3.2, max_temp_spread_c: 1.5, throttle_events: 1,
+    per_method: { nutpie: { median_freq_mhz: 4200, median_pkg_temp_c_mean: 61 } } } };
+  const html = viewer(data)("posteriordb", { open: "pdb_garch11" });
+  assert.match(html, /<td>0\.87<\/td>/);
+  assert.match(html, /T1 Location<\/th>[\s\S]*<td>0\.012<\/td>/);
+  assert.match(html, /Did not pass<\/span>: clock speed differed by 3\.20% between samplers, temperature by 1\.50 °C, 1 throttle event\. clock &lt;drift&gt;/);
+  assert.match(html, /4,200\u00a0MHz/);
+  assert.match(html, /log density 1\.0 × 10<sup>−14<\/sup>, gradient 2\.0 × 10<sup>−14<\/sup> \(16 probes/);
 });
