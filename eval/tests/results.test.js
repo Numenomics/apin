@@ -42,6 +42,7 @@ const {
   verdict,
   versionVerdict,
 } = require("../web/results.js");
+const v081 = require("../web/data/releases/v0.8.1.json");
 const v080 = require("../web/data/releases/v0.8.0.json");
 const v072 = require("../web/data/releases/v0.7.2.json");
 const v072PrismSbi = require("../web/data/releases/v0.7.2_prism_sbi.json");
@@ -369,17 +370,64 @@ test("v0.7.2 friends split into 110 applied/textbook rows and 60 BNN predictions
   }
 });
 
-test("release index defaults to v0.8.0 with v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
-  assert.equal(manifest.releases.length, 8);
+test("release index defaults to v0.8.1 with v0.8.0, v0.7.2, v0.7.1, v0.7.0, v0.6.2, v0.6.0, v0.5.3, and v0.5.2 archived", () => {
+  assert.equal(manifest.releases.length, 9);
   const [latest, ...archived] = manifest.releases;
-  assert.equal(manifest.default_rev, "v0.8.0");
+  assert.equal(manifest.default_rev, "v0.8.1");
   assert.equal(manifest.baseline_rev, undefined);
-  assert.equal(latest.rev, "v0.8.0");
+  assert.equal(latest.rev, "v0.8.1");
   assert.equal(latest.archived, false);
-  assert.deepEqual(archived.map((r) => r.rev), ["v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
+  assert.deepEqual(archived.map((r) => r.rev), ["v0.8.0", "v0.7.2", "v0.7.1", "v0.7.0", "v0.6.2", "v0.6.0", "v0.5.3", "v0.5.2"]);
   assert.ok(archived.every((r) => r.archived === true));
   assert.equal(require(`../web/data/releases/${latest.rev}.json`).source_format, "apin_sota_bakeoff");
-  assert.deepEqual(latest.summary, v080.summary);
+  assert.deepEqual(latest.summary, v081.summary);
+});
+
+test("v0.8.1 exports all 32 m0pad flat-2270 MHz CPU + 3 GPU targets, thermal audit, forensic notes, and cascade versions", () => {
+  assert.equal(v081.rev, "v0.8.1");
+  assert.equal(v081.date, "2026-12-30");
+  assert.equal(v081.provenance.engine.numenomics_git_sha.slice(0, 8), "5bbc285e");
+  assert.equal(v081.provenance.host.hostname, "m0pad");
+  assert.equal(v081.provenance.host.host_physical_cores, 6);
+  assert.equal(v081.provenance.host.logical_cpus, 12);
+  assert.equal(v081.provenance.host.throttle_events, 0);
+  assert.match(v081.provenance.methodology_note, /2270 MHz/);
+  assert.match(v081.provenance.forensic_note, /libscipy_openblas/);
+  assert.equal(v081.full_native, undefined);
+  assert.equal(v081.paper_evals.n_targets, 35);
+  assert.equal(v081.paper_evals.n_ood_targets, 9);
+  assert.equal(v081.paper_evals.n_sealed_holdout_targets, 2);
+  assert.equal(v081.paper_evals.n_seeds, 4);
+  const v081Rows = benchmarkRows(v081);
+  const bySection = Object.fromEntries(
+    ["synthetic", "posteriordb", "applied", "bnn", "gpu"].map((s) => [s, v081Rows.filter((r) => sectionOf(r) === s).length]),
+  );
+  assert.deepEqual(bySection, { synthetic: 5, posteriordb: 15, applied: 10, bnn: 2, gpu: 3 });
+  assert.deepEqual(
+    ownMethods(v081Rows.filter((r) => r.suite < 2)).map(({ id, name, mark }) => [id, name, mark]),
+    [["numenomics", "White-box", "white"], ["cascade_v06_blackbox", "Black-box", "black"]],
+  );
+  // Thermal audit is recorded for all 7 CPU splits (6/7 PASS, 0 throttle events across all 7).
+  const audits = Object.entries(v081.provenance.thermal_audit);
+  assert.equal(audits.length, 7);
+  assert.equal(audits.filter(([, a]) => a.passed).length, 6);
+  assert.ok(audits.every(([, a]) => a.throttle_events === 0));
+  assert.equal(v081.provenance.thermal_audit["cpu-4/v08_posteriordb_holdout"].max_temp_spread_c, 4.25);
+  // Drawer renders Heat and clock, m0pad 6 cores, and BNN predictions cleanly without full_native.
+  const render = viewer(bundle("v0.8.1"));
+  const drawerHtml = render("posteriordb", { open: "pdb_garch11" });
+  assert.match(drawerHtml, /Heat and clock/);
+  assert.match(drawerHtml, /Passed<\/span>: clock speed differed by 0\.43% between samplers/);
+  assert.match(drawerHtml, /6 cores, 12 logical CPUs/);
+  const bnnHtml = render("bnn");
+  assert.match(bnnHtml, /<h2>Predictions<\/h2>/);
+  assert.match(bnnHtml, /<h2>Benchmarks from the papers<\/h2>/);
+  // Cascade versions companion renames v0.8.0 -> v0.8.0-whitebox and appends v0.8.1-blackbox and v0.8.1.
+  const v081Versions = require("../web/data/releases/v0.8.1_cascade_versions.json");
+  assert.equal(v081Versions.latest, "v0.8.1");
+  const vids = v081Versions.versions.map((v) => v.id);
+  assert.ok(vids.includes("v0.8.0-whitebox") && vids.includes("v0.8.1-blackbox") && vids.includes("v0.8.1"));
+  assert.equal(vids.at(-1), "v0.8.1");
 });
 
 test("v0.8.0 exports all 32 CPU + 3 GPU targets, 9 locked OOD models, BNN predictions, full_native, and cascade versions", () => {

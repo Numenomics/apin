@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "eval" / "scripts"))
 
 import export_public_model_sources as sources  # noqa: E402
 import export_v08_apin_release as v08  # noqa: E402
+import export_v081_apin_release as v081  # noqa: E402
 
 # Built from parts, so that the repository-wide scan for private ids does not flag this file.
 PRIVATE_ID = "priv" + "_test_model"
@@ -267,7 +268,7 @@ def test_every_scalar_field_of_a_held_out_row_refuses_a_list() -> None:
     assert lists == {*sources._SEED_FIELDS, "reference_audit", "seed_bias_ess", "seed_status"}
 
 
-@pytest.mark.parametrize("exporter", [v08, v08.v05], ids=["v0.8.0", "v0.7.2"])
+@pytest.mark.parametrize("exporter", [v081, v08, v08.v05], ids=["v0.8.1", "v0.8.0", "v0.7.2"])
 @pytest.mark.parametrize("present", [False, True], ids=["new", "existing"])
 def test_a_refused_release_export_leaves_the_directory_alone(
     exporter, present: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
