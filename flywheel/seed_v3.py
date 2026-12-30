@@ -209,6 +209,8 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
         m = r.get("metrics") if isinstance(r.get("metrics"), dict) else {}
         diag_clean_raw = r.get("diag_clean") if r.get("diag_clean") is not None else m.get("diag_clean")
         diag_clean_val = (1.0 if diag_clean_raw else 0.0) if isinstance(diag_clean_raw, bool) else diag_clean_raw
+        rel_raw = r.get("reliability") if r.get("reliability") is not None else m.get("reliability")
+        rel_val = rel_raw if rel_raw in ("ok", "abstain", "flagged", "silent_fail") else None
         vals = [
             r["id"], arena, r["output_contract"], r["access_contract"], r["workload"],
             profile, suite, r.get("release_id") or payload.get("release_id") or "v3-arena-v1",
@@ -231,7 +233,7 @@ def generate_seed_sql(payload: dict[str, Any]) -> str:
             r.get("ess_tail") if r.get("ess_tail") is not None else m.get("ess_tail", m.get("min_ess_tail")),
             r.get("divergences") if r.get("divergences") is not None else m.get("divergences"),
             diag_clean_val,
-            r.get("reliability") if r.get("reliability") is not None else m.get("reliability"),
+            rel_val,
             r.get("compile_s") if r.get("compile_s") is not None else m.get("compile_s"),
             r.get("warmup_s") if r.get("warmup_s") is not None else m.get("warmup_s"),
             r.get("sample_s") if r.get("sample_s") is not None else m.get("sample_s", m.get("sampling_s")),

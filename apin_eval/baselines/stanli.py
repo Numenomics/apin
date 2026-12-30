@@ -144,8 +144,8 @@ class StanliRunMetrics:
     total_seconds: float
     n_chains: int
     n_draws: int
-    divergences: int
-    max_treedepth_hits: int
+    divergences: int | None
+    max_treedepth_hits: int | None
     stanli_version: str
     protocol: BaselineProtocolMetadata | None = None
     total_evals: int = 0
@@ -153,6 +153,7 @@ class StanliRunMetrics:
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
     sampling_evals: int | None = None
+    max_treedepth_pct: float | None = None
 
 
 def extract_aligned_draws(
@@ -321,8 +322,8 @@ def _run_stanli_cold_subprocess(
                         total_seconds=float(parent_wall),
                         n_chains=int(chains),
                         n_draws=0,
-                        divergences=0,
-                        max_treedepth_hits=0,
+                        divergences=None,
+                        max_treedepth_hits=None,
                         stanli_version="unknown",
                         protocol=proto,
                     ),
@@ -345,6 +346,12 @@ def _run_stanli_cold_subprocess(
                 parent_clock_used=True,
             )
             total_evals = int(meta.get("total_evals") or 0)
+            td_hits = int(meta["max_treedepth_hits"]) if meta.get("max_treedepth_hits") is not None else None
+            td_pct = (
+                round(100.0 * td_hits / int(draws.shape[0]), 4)
+                if (td_hits is not None and int(draws.shape[0]) > 0)
+                else None
+            )
             return (
                 RunSubmission(
                     case_id=case_id,
@@ -365,7 +372,7 @@ def _run_stanli_cold_subprocess(
                     n_chains=int(chains),
                     n_draws=int(draws.shape[0]),
                     divergences=int(meta["divergences"]),
-                    max_treedepth_hits=int(meta["max_treedepth_hits"]),
+                    max_treedepth_hits=td_hits,
                     stanli_version=ver,
                     protocol=proto,
                     total_evals=total_evals,
@@ -377,6 +384,7 @@ def _run_stanli_cold_subprocess(
                     ),
                     warmup_evals=(int(meta["warmup_evals"]) if meta.get("warmup_evals") is not None else None),
                     sampling_evals=(int(meta["sampling_evals"]) if meta.get("sampling_evals") is not None else None),
+                    max_treedepth_pct=td_pct,
                 ),
             )
         except subprocess.TimeoutExpired:
@@ -407,8 +415,8 @@ def _run_stanli_cold_subprocess(
                     total_seconds=float(parent_wall),
                     n_chains=int(chains),
                     n_draws=0,
-                    divergences=0,
-                    max_treedepth_hits=0,
+                    divergences=None,
+                    max_treedepth_hits=None,
                     stanli_version="unknown",
                     protocol=proto,
                 ),
@@ -539,6 +547,12 @@ def run_stanli_baseline(
             lp=lp,
             oracle_counts={"log_density_gradient": phase["total_evals"]} if phase["total_evals"] > 0 else None,
         )
+        td_hits = phase["max_treedepth_hits"]
+        td_pct = (
+            round(100.0 * td_hits / int(draws.shape[0]), 4)
+            if (td_hits is not None and int(draws.shape[0]) > 0)
+            else None
+        )
         metrics = StanliRunMetrics(
             case_id=case_id,
             compile_seconds=float(compile_s),
@@ -547,7 +561,7 @@ def run_stanli_baseline(
             n_chains=int(chains),
             n_draws=int(draws.shape[0]),
             divergences=phase["divergences"],
-            max_treedepth_hits=phase["max_treedepth_hits"],
+            max_treedepth_hits=td_hits,
             stanli_version=stanli_ver,
             protocol=protocol,
             total_evals=phase["total_evals"],
@@ -555,6 +569,7 @@ def run_stanli_baseline(
             sampling_seconds=phase["sampling_seconds"],
             warmup_evals=phase["warmup_evals"],
             sampling_evals=phase["sampling_evals"],
+            max_treedepth_pct=td_pct,
         )
         return sub, metrics
     except Exception as exc:
@@ -574,8 +589,8 @@ def run_stanli_baseline(
             total_seconds=float(total_s),
             n_chains=int(chains),
             n_draws=0,
-            divergences=0,
-            max_treedepth_hits=0,
+            divergences=None,
+            max_treedepth_hits=None,
             stanli_version=stanli_ver,
             protocol=protocol,
         )

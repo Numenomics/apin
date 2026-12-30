@@ -267,6 +267,8 @@ class MeteredSampleResult:
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
     sampling_evals: int | None = None
+    max_treedepth_hits: int | None = None
+    max_treedepth_pct: float | None = None
 
 
 def make_metered_compiled_model(peer: Any, meter_so: Path | str, real_so: Path | str, data: Mapping[str, Any] | None, code: str) -> Any:
@@ -373,8 +375,28 @@ def _peer_draws(trace: Any, chains: int | None = None) -> tuple[Any, tuple[str, 
     return draws, names, div
 
 
+def _trace_max_treedepth(trace: Any) -> dict[str, Any]:
+    """Extract post-warmup max-treedepth hits and percentage when exposed in `sample_stats`."""
+    import numpy as np
+
+    stats = getattr(trace, "sample_stats", None)
+    if stats is None:
+        return {}
+    for key in ("maxdepth_reached", "reached_max_treedepth", "max_treedepth_reached"):
+        if key in stats:
+            raw = stats[key]
+            arr = np.asarray(getattr(raw, "values", raw))
+            if arr.size > 0:
+                hits = int(np.sum(arr > 0))
+                return {
+                    "max_treedepth_hits": hits,
+                    "max_treedepth_pct": round(100.0 * hits / int(arr.size), 4),
+                }
+    return {}
+
+
 def _trace_phase_costs(trace, *, cores=1):
-    """Use recorded integrator steps and elapsed timings only when exposed by nutpie."""
+    """Use recorded integrator steps, elapsed timings, and treedepth stats when exposed by nutpie."""
     import numpy as np
 
     costs = {}
@@ -405,6 +427,7 @@ def _trace_phase_costs(trace, *, cores=1):
                     if isinstance(val, (int, float)) and not isinstance(val, bool) and np.isfinite(val) and val >= 0.0:
                         costs[phase + "_seconds"] = float(val)
                         break
+    costs.update(_trace_max_treedepth(trace))
     return costs
 
 
@@ -612,4 +635,19 @@ def _run_walnuts_metered(
             if vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v) for v in vals):
                 phase_kw[field_name] = float(phase_agg(float(v) for v in vals))
                 break
+    for attr in ("max_treedepth_hits", "maxdepth_reached", "n_max_treedepth"):
+        vals = [getattr(o, attr, None) for o in outs]
+        if any(v is not None and not isinstance(v, bool) for v in vals):
+            hits = int(
+                sum(
+                    int(np.sum(np.asarray(v) > 0)) if np.ndim(v) > 0 else int(v or 0)
+                    for v in vals
+                    if v is not None
+                )
+            )
+            n_post = int(x.shape[0] * x.shape[1])
+            phase_kw["max_treedepth_hits"] = hits
+            if n_post > 0:
+                phase_kw["max_treedepth_pct"] = round(100.0 * hits / n_post, 4)
+            break
     return MeteredSampleResult(x, names, meter.ledger(), compile_s, sample_s, divergences, **phase_kw)

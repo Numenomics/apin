@@ -641,7 +641,7 @@ const EvalResults = (() => {
     // even though the joint posterior score could not be computed.
     if (key && finiteNum(m.predictive?.[key]) != null && statuses.includes("ok") &&
         statuses.some((x) => x !== "ok")) return "ok";
-    if (m.abstain || m.reliability === "abstain" || ["invalid", "abstain"].includes(m.worst_group)
+    if (m.abstain || ["abstain", "error", "timeout"].includes(m.reliability) || ["invalid", "abstain"].includes(m.worst_group)
         || m.timeout_count > 0 || statuses.some((x) => x !== "ok")) return "incomplete";
     if (typeof m.ok === "string") {
       const match = /^(\d+)\/(\d+)$/.exec(m.ok);
@@ -918,6 +918,8 @@ const EvalResults = (() => {
             ...(a.evals_source ? { evals_source: a.evals_source } : {}),
             ...(a.evals_scope ? { evals_scope: a.evals_scope } : {}),
             ...(a.divs_unreported ? { divs_unreported: true } : {}),
+            ...(finiteNum(a.median_max_treedepth_hits) !== null ? { max_treedepth_hits: finiteNum(a.median_max_treedepth_hits) } : {}),
+            ...(finiteNum(a.median_max_treedepth_pct) !== null ? { max_treedepth_pct: finiteNum(a.median_max_treedepth_pct) } : {}),
             ...(gradEvals !== null ? { median_grad_evals: gradEvals } : {}),
             ...(densityEvals !== null ? { median_density_evals: densityEvals } : {}),
             routing_kernel: Object.entries(a.routing?.kernel ?? {})
@@ -931,6 +933,8 @@ const EvalResults = (() => {
             time_s: wall,
             evals,
             ...(a.divs_unreported ? { divs_unreported: true } : {}),
+            ...(finiteNum(a.median_max_treedepth_hits) !== null ? { max_treedepth_hits: finiteNum(a.median_max_treedepth_hits) } : {}),
+            ...(finiteNum(a.median_max_treedepth_pct) !== null ? { max_treedepth_pct: finiteNum(a.median_max_treedepth_pct) } : {}),
           }];
         }),
       );

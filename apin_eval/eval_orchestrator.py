@@ -58,7 +58,7 @@ RUN_SCHEMA = "apin.run.v1"
 DRIFT_LIMIT = 0.05
 RUN_JSON_MAX_BYTES = 400_000
 DEFAULT_COLAB_BIN = Path.home() / ".local" / "bin" / "colab"
-BASELINE_METHODS: tuple[str, ...] = ("nutpie", "walnutpie", "pathfinder", "numpyro", "blackjax_smc")
+BASELINE_METHODS: tuple[str, ...] = ("nutpie", "walnutpie", "pathfinder", "numpyro", "blackjax_nuts", "blackjax_smc")
 PEER_METHODS: tuple[str, ...] = (
     "nutpie",
     "walnutpie",
@@ -66,11 +66,13 @@ PEER_METHODS: tuple[str, ...] = (
     "cmdstan_dense_e",
     "pathfinder",
     "numpyro",
+    "blackjax_nuts",
     "blackjax_smc",
     "stanli",
 )
-# Legacy/explicit-only CPU peers kept callable for historical reproduction, excluded from CPU presets.
-_LEGACY_CPU_PEERS: tuple[str, ...] = ("cmdstan_pathfinder", "blackjax_nuts")
+# Track 1 native-PPL peers (zero Stan / BridgeStan requirement) plus legacy explicit-only peers.
+_TRACK1_PEERS: tuple[str, ...] = ("pymc_nutpie",)
+_LEGACY_CPU_PEERS: tuple[str, ...] = ("cmdstan_pathfinder",)
 # Only these adapters pass peer_max_evals to the BridgeStan meter.
 _CAPPED_PEERS = frozenset({"nutpie", "walnutpie"})
 DEFAULT_N_CHAINS = 4
@@ -320,7 +322,7 @@ def make_plan(
     if int(bud["n_chains"]) < 1 or int(bud["threads"]) < 1:
         raise ValueError(f"budget n_chains and threads must be >= 1, got {bud['n_chains']} / {bud['threads']}")
     if int(bud["peer_max_evals"]) > 0:
-        uncapped = sorted(set(methods).intersection((*PEER_METHODS, *_LEGACY_CPU_PEERS)) - _CAPPED_PEERS)
+        uncapped = sorted(set(methods).intersection((*PEER_METHODS, *_TRACK1_PEERS, *_LEGACY_CPU_PEERS)) - _CAPPED_PEERS)
         if uncapped:
             raise ValueError(
                 f"peer_max_evals cannot be enforced for {', '.join(uncapped)}. "
@@ -386,12 +388,14 @@ def resolve_split_cases(case_ids: Sequence[str], split: str | None) -> tuple[tup
     from .friends_v06 import FRIENDS_V06_CASE_IDS
     from .frontier_stan import FRONTIER_BY_SPLIT
     from .v08_suite import V08_HEADLINE_SPLITS
+    from .v09_pymc_jax import V09_CASE_IDS, V09_PYMC_JAX_SPLIT
 
     legacy_cases_by_split: dict[str, tuple[str, ...]] = {
         **FRONTIER_BY_SPLIT,
         "applied": FRIENDS_CASE_IDS,
         "applied_v06": FRIENDS_V06_CASE_IDS,
         "applied_bnn": BNN_REFERENCED_CASE_IDS,
+        V09_PYMC_JAX_SPLIT: V09_CASE_IDS,
         **PDB_SPLITS,
     }
     cases_by_split: dict[str, tuple[str, ...]] = {
@@ -733,6 +737,54 @@ def _unavailable(exc: BaseException) -> dict[str, Any]:
     return {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"[:500]}
 
 
+@dataclass(frozen=True)
+class V09Bundle:
+    """Lightweight Track 1 `v09_pymc_jax` bundle (zero `.stan` file / zero BridgeStan `.so`)."""
+
+    case_id: str
+    out_dir: Path
+    data_file: Path
+    num_data_file: Path
+    num_file: Path
+    dim: int
+    constrained_dim: int
+    param_names: tuple[str, ...]
+
+    def z_to_u(self, x: np.ndarray) -> np.ndarray:
+        return np.asarray(x, dtype=np.float64)
+
+
+def _json_data_default(o: Any) -> Any:
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return _json_default(o)
+
+
+def _materialize_v09_bundle(case_id: str, out_dir: Path) -> V09Bundle:
+    from .v09_pymc_jax import get_v09_spec
+    from .v09_pymc_jax_data import num_data_for_case
+
+    spec = get_v09_spec(case_id)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    data = spec.load_data()
+    data_file = out / "data.json"
+    data_file.write_text(json.dumps(data, default=_json_data_default), encoding="utf-8")
+    num_data = num_data_for_case(case_id, data)
+    num_data_file = out / "num_data.json"
+    num_data_file.write_text(json.dumps(num_data, default=_json_data_default), encoding="utf-8")
+    return V09Bundle(
+        case_id=case_id,
+        out_dir=out,
+        data_file=data_file,
+        num_data_file=num_data_file,
+        num_file=spec.num_file,
+        dim=spec.unconstrained_dim,
+        constrained_dim=spec.constrained_dim,
+        param_names=spec.param_names,
+    )
+
+
 def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus: tuple[int, int | None]) -> dict[str, Any]:
     """Run one method on one bundle. Returns `status`, `draws` (z space, `(C, N, D)`), timings, counts."""
     n = int(plan["n_draws"])
@@ -813,7 +865,7 @@ def run_method_cell(cell: Cell, plan: Mapping[str, Any], bundle_dir: Path, cpus:
     if not is_peer_method(m):
         raise ValueError(
             f"unknown method {m!r}; expected submission:<path>, native:<path>, numenomics[:<worker>], "
-            f"bridgestan:<worker>, or one of {sorted(set(PEER_METHODS) | set(_LEGACY_CPU_PEERS))}"
+            f"bridgestan:<worker>, or one of {sorted(set(PEER_METHODS) | set(_TRACK1_PEERS) | set(_LEGACY_CPU_PEERS))}"
         )
     try:
         with pinned_to(cb.cpus):
@@ -910,7 +962,7 @@ def _numenomics_mode(m: str) -> bool | None:
 
 
 def is_peer_method(m: str) -> bool:
-    return m in PEER_METHODS or m in _LEGACY_CPU_PEERS or _is_numenomics_method(m)
+    return m in PEER_METHODS or m in _TRACK1_PEERS or m in _LEGACY_CPU_PEERS or _is_numenomics_method(m)
 
 
 class pinned_to:
@@ -1055,13 +1107,16 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
 
 
 def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
-    """Execute one library-backed peer (`nutpie`, `walnutpie`, `numpyro`, `blackjax_*`) inside the child."""
+    """Execute one library-backed peer (`nutpie`, `walnutpie`, `pymc_nutpie`, `stanli`, `numpyro`, `blackjax_*`) inside the child."""
     m = str(req["method"])
     case_id = str(req["case_id"])
     cell_seed = int(req["cell_seed"])
-    stan_file = Path(req["stan_file"])
-    data_file = Path(req["data_file"])
-    real_so = Path(req["real_so"])
+    raw_stan = req.get("stan_file")
+    stan_file = Path(raw_stan) if raw_stan else None
+    raw_data = req.get("data_file")
+    data_file = Path(raw_data) if raw_data else None
+    raw_so = req.get("real_so")
+    real_so = Path(raw_so) if raw_so else None
     n_draws = int(req["n_draws"])
     n_chains = int(req["n_chains"])
     threads = int(req["threads"])
@@ -1070,6 +1125,22 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
     seed = int(req["seed"])
     peer_max_evals = int(req["peer_max_evals"])
     package_defaults = bool(req.get("package_defaults", False))
+
+    if m == "pymc_nutpie":
+        from .baselines.nutpie_adapter import run_pymc_nutpie
+
+        data = json.loads(data_file.read_text(encoding="utf-8")) if (data_file is not None and data_file.is_file()) else None
+        use_nutpie_defaults = bool(req.get("nutpie_package_defaults", False))
+        return run_pymc_nutpie(
+            case_id=case_id,
+            data=data,
+            chains=None if use_nutpie_defaults else n_chains,
+            tune=None if use_nutpie_defaults else warmup,
+            draws=None if use_nutpie_defaults else draws_per_chain,
+            seed=seed,
+            run_id=cell_seed,
+            cpu_cores_pinned=threads,
+        )
 
     if m in _CAPPED_PEERS:
         from .baselines import nutpie_adapter, walnutpie_adapter
@@ -1123,6 +1194,10 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "evals_source": "meter",
             "error": sub.error,
         }
+        if getattr(r, "max_treedepth_hits", None) is not None:
+            out_peer["max_treedepth_hits"] = int(r.max_treedepth_hits)
+        if getattr(r, "max_treedepth_pct", None) is not None:
+            out_peer["max_treedepth_pct"] = float(r.max_treedepth_pct)
         if hvp_evals > 0:
             out_peer["hvp_evals"] = hvp_evals
         if hessian_evals > 0:
@@ -1173,6 +1248,16 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "divergences": metrics.divergences,
             "evals_source": "sampler_steps",
             "error": sub.error,
+            **(
+                {"max_treedepth_hits": int(metrics.max_treedepth_hits)}
+                if getattr(metrics, "max_treedepth_hits", None) is not None
+                else {}
+            ),
+            **(
+                {"max_treedepth_pct": float(metrics.max_treedepth_pct)}
+                if getattr(metrics, "max_treedepth_pct", None) is not None
+                else {}
+            ),
         }
 
     if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
@@ -1180,67 +1265,140 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             _configure_jax_threads(threads, n_chains=n_chains)
         except TypeError:
             _configure_jax_threads(threads)
-        import bridgestan
-
         from .baselines import _jax_lane
 
-        data = json.loads(data_file.read_text(encoding="utf-8"))
-        model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
-        logp = _jax_lane.jax_bundle_logp(case_id, data)
-        ref = _jax_lane.bridgestan_lp_grad(model)
-        dim = int(model.param_unc_num())
-        if m == "numpyro":
-            from .baselines.numpyro_adapter import run_numpyro_nuts
+        is_v09 = case_id.startswith("v09_")
+        data = json.loads(data_file.read_text(encoding="utf-8")) if (data_file is not None and data_file.is_file()) else {}
+        constrain_draws_fn: Any | None = None
+        if is_v09 and real_so is None:
+            from .v09_pymc_jax import build_numpyro_model, get_v09_spec
 
-            r = run_numpyro_nuts(
-                case_id=case_id,
-                logp=logp,
-                dim=dim,
-                reference_lp_grad=ref,
-                num_warmup=warmup,
-                num_samples=draws_per_chain,
-                num_chains=n_chains,
-                seed=seed,
-                run_id=cell_seed,
-                cpu_cores_pinned=threads,
-            )
-        elif m == "blackjax_nuts":
-            from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
+            spec = get_v09_spec(case_id)
+            if not data:
+                data = spec.load_data()
+            ref = None
+            if m == "numpyro":
+                from .baselines.numpyro_adapter import run_numpyro_nuts
 
-            r = run_blackjax_nuts(
-                case_id=case_id,
-                logp=logp,
-                dim=dim,
-                reference_lp_grad=ref,
-                num_warmup=None if package_defaults else warmup,
-                num_samples=draws_per_chain,
-                num_chains=n_chains,
-                seed=seed,
-                run_id=cell_seed,
-                cpu_cores_pinned=threads,
-            )
+                native_model = build_numpyro_model(case_id, data)
+                r = run_numpyro_nuts(
+                    case_id=case_id,
+                    model=native_model,
+                    dim=spec.constrained_dim,
+                    num_warmup=warmup,
+                    num_samples=draws_per_chain,
+                    num_chains=n_chains,
+                    seed=seed,
+                    run_id=cell_seed,
+                    cpu_cores_pinned=threads,
+                )
+            else:
+                u_target = _jax_lane.jax_bundle_logp(case_id, data)
+                constrain_draws_fn = getattr(u_target, "constrain_fn", None)
+                dim = int(getattr(u_target, "dim", spec.unconstrained_dim))
+                if m == "blackjax_nuts":
+                    from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
+
+                    r = run_blackjax_nuts(
+                        case_id=case_id,
+                        logp=u_target,
+                        dim=dim,
+                        reference_lp_grad=None,
+                        num_warmup=None if package_defaults else warmup,
+                        num_samples=draws_per_chain,
+                        num_chains=n_chains,
+                        seed=seed,
+                        run_id=cell_seed,
+                        cpu_cores_pinned=threads,
+                    )
+                else:
+                    from .baselines.blackjax_smc_adapter import run_blackjax_smc
+
+                    smc_kw: dict[str, Any] = {
+                        "case_id": case_id,
+                        "logp": u_target,
+                        "dim": dim,
+                        "reference_lp_grad": None,
+                        "seed": seed,
+                        "run_id": cell_seed,
+                        "cpu_cores_pinned": threads,
+                    }
+                    if not package_defaults:
+                        smc_kw["num_chains"] = n_chains
+                        smc_kw["n_particles"] = draws_per_chain
+                    prior_spec_fn = getattr(_jax_lane, "jax_bundle_prior_spec", None)
+                    if callable(prior_spec_fn):
+                        prior_spec = prior_spec_fn(case_id, data)
+                        if prior_spec is not None:
+                            smc_kw["prior_spec"] = prior_spec
+                    r = run_blackjax_smc(**smc_kw)
         else:
-            from .baselines.blackjax_smc_adapter import run_blackjax_smc
+            import bridgestan
 
-            smc_kw: dict[str, Any] = {
-                "case_id": case_id,
-                "logp": logp,
-                "dim": dim,
-                "reference_lp_grad": ref,
-                "seed": seed,
-                "run_id": cell_seed,
-                "cpu_cores_pinned": threads,
-            }
-            if not package_defaults:
-                smc_kw["num_chains"] = n_chains
-                smc_kw["n_particles"] = draws_per_chain
-            prior_spec_fn = getattr(_jax_lane, "jax_bundle_prior_spec", None)
-            if callable(prior_spec_fn):
-                prior_spec = prior_spec_fn(case_id, data)
-                if prior_spec is not None:
-                    smc_kw["prior_spec"] = prior_spec
-            r = run_blackjax_smc(**smc_kw)
+            assert real_so is not None and data_file is not None
+            model = bridgestan.StanModel(str(real_so), str(data_file), warn=False)
+            logp = _jax_lane.jax_bundle_logp(case_id, data)
+            ref = _jax_lane.bridgestan_lp_grad(model)
+            dim = int(model.param_unc_num())
+            if m == "numpyro":
+                from .baselines.numpyro_adapter import run_numpyro_nuts
+
+                r = run_numpyro_nuts(
+                    case_id=case_id,
+                    logp=logp,
+                    dim=dim,
+                    reference_lp_grad=ref,
+                    num_warmup=warmup,
+                    num_samples=draws_per_chain,
+                    num_chains=n_chains,
+                    seed=seed,
+                    run_id=cell_seed,
+                    cpu_cores_pinned=threads,
+                )
+            elif m == "blackjax_nuts":
+                from .baselines.blackjax_nuts_adapter import run_blackjax_nuts
+
+                r = run_blackjax_nuts(
+                    case_id=case_id,
+                    logp=logp,
+                    dim=dim,
+                    reference_lp_grad=ref,
+                    num_warmup=None if package_defaults else warmup,
+                    num_samples=draws_per_chain,
+                    num_chains=n_chains,
+                    seed=seed,
+                    run_id=cell_seed,
+                    cpu_cores_pinned=threads,
+                )
+            else:
+                from .baselines.blackjax_smc_adapter import run_blackjax_smc
+
+                smc_kw = {
+                    "case_id": case_id,
+                    "logp": logp,
+                    "dim": dim,
+                    "reference_lp_grad": ref,
+                    "seed": seed,
+                    "run_id": cell_seed,
+                    "cpu_cores_pinned": threads,
+                }
+                if not package_defaults:
+                    smc_kw["num_chains"] = n_chains
+                    smc_kw["n_particles"] = draws_per_chain
+                prior_spec_fn = getattr(_jax_lane, "jax_bundle_prior_spec", None)
+                if callable(prior_spec_fn):
+                    prior_spec = prior_spec_fn(case_id, data)
+                    if prior_spec is not None:
+                        smc_kw["prior_spec"] = prior_spec
+                r = run_blackjax_smc(**smc_kw)
         sub = r.submission
+        draws_chains = r.draws_chains
+        if draws_chains is not None and constrain_draws_fn is not None:
+            arr_u = np.asarray(draws_chains, dtype=np.float64)
+            c_sh = arr_u.shape[:-1]
+            flat_u = arr_u.reshape(-1, arr_u.shape[-1])
+            mapped_rows = [np.asarray(constrain_draws_fn(u_row)[0], dtype=np.float64) for u_row in flat_u]
+            draws_chains = np.stack(mapped_rows, axis=0).reshape(*c_sh, -1)
         counts = sub.oracle_counts or {}
         grad_evals = int(counts.get("log_density_gradient", 0))
         density_evals = int(counts.get("log_density", 0))
@@ -1260,7 +1418,8 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             jax_diag["tempering_mode"] = str(tempering_mode)
         out: dict[str, Any] = {
             "status": sub.status,
-            "draws": r.draws_chains,
+            "draws": draws_chains,
+            **({"constrained": True} if (is_v09 and real_so is None) else {}),
             "log_weights": sub.log_weights,
             "incremental_weights": m == "blackjax_smc",
             "wall_seconds": sub.wall_seconds,
@@ -1274,6 +1433,10 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "divergences": int(r.divergences) if getattr(r, "divergences", None) is not None else None,
             "error": sub.error,
         }
+        if getattr(r, "max_treedepth_hits", None) is not None:
+            out["max_treedepth_hits"] = int(r.max_treedepth_hits)
+        if getattr(r, "max_treedepth_pct", None) is not None:
+            out["max_treedepth_pct"] = float(r.max_treedepth_pct)
         if jax_dev_cnt is not None:
             out["jax_device_count"] = int(jax_dev_cnt)
         if jax_exec_mode is not None:
@@ -1318,9 +1481,9 @@ def _run_isolated_inproc_peer(
     m: str,
     cell: Cell,
     cb: CellBudget,
-    stan_file: Path,
-    data_file: Path,
-    real_so: Path,
+    stan_file: Path | None,
+    data_file: Path | None,
+    real_so: Path | None,
     compile_s: float,
     *,
     cmd_override: Sequence[str] | None = None,
@@ -1366,9 +1529,9 @@ def _run_isolated_inproc_peer(
                     "method": m,
                     "case_id": cell.case_id,
                     "cell_seed": int(cell.seed),
-                    "stan_file": str(Path(stan_file).resolve()),
-                    "data_file": str(Path(data_file).resolve()),
-                    "real_so": str(Path(real_so).resolve()),
+                    "stan_file": str(Path(stan_file).resolve()) if stan_file is not None else None,
+                    "data_file": str(Path(data_file).resolve()) if data_file is not None else None,
+                    "real_so": str(Path(real_so).resolve()) if real_so is not None else None,
                     "n_draws": int(cb.n_draws),
                     "n_chains": int(cb.n_chains),
                     "threads": int(cb.threads),
@@ -1596,6 +1759,67 @@ def _run_peer(
 ) -> dict[str, Any]:
     pdb = _resolve_stan_target(cell.case_id, plan)
     plan_private_pack = plan.get("private_pack") if isinstance(plan, Mapping) and isinstance(plan.get("private_pack"), Mapping) else None
+    if cell.case_id.startswith("v09_"):
+        from .v09_pymc_jax import get_v09_spec
+        from .v09_pymc_jax_data import num_data_for_case
+
+        spec = get_v09_spec(cell.case_id)
+        if _is_numenomics_method(m):
+            from .baselines.numenomics_adapter import run_numenomics_native
+
+            worker = m.split(":", 1)[1] if ":" in m else (cb.numenomics_worker or "numenomics-worker")
+            worker_path = _resolve_worker_binary(worker)
+            num_data_path = data_file.parent / "num_data.json"
+            if not num_data_path.is_file():
+                raw_data = json.loads(data_file.read_text(encoding="utf-8")) if data_file.is_file() else spec.load_data()
+                num_data_path.parent.mkdir(parents=True, exist_ok=True)
+                num_data_path.write_text(
+                    json.dumps(num_data_for_case(cell.case_id, raw_data), default=_json_data_default),
+                    encoding="utf-8",
+                )
+            out = run_numenomics_native(
+                case_id=cell.case_id,
+                model_file=spec.num_file,
+                data_file=num_data_path,
+                worker_binary=worker,
+                regime="blackbox" if _numenomics_mode(m) is False else "native",
+                max_evals=cb.max_evals,
+                max_seconds=cb.max_seconds,
+                n_chains=cb.n_chains,
+                draws_per_chain=cb.draws_per_chain,
+                seed=cb.seed,
+                threads=cb.threads,
+                worker_cpu=cb.cpus[0] if cb.cpus else None,
+                config_file=cb.numenomics_config,
+            )
+            out["constrained"] = True
+            out["worker_sha256"] = _file_sha256(worker_path)
+            out["numenomics_git_sha"] = _resolve_numenomics_git_sha(worker_path)
+            diag_raw = out.get("diagnostics")
+            if isinstance(diag_raw, Mapping) and diag_raw.get("n_divergent") is not None:
+                out["divergences"] = int(diag_raw["n_divergent"])
+            return out
+        if m in ("pymc_nutpie", "numpyro", "blackjax_nuts", "blackjax_smc"):
+            return _run_isolated_inproc_peer(
+                m,
+                cell,
+                cb,
+                None,
+                data_file if data_file.is_file() else None,
+                None,
+                0.0,
+                stan_target=None,
+                plan_private_pack=plan_private_pack,
+            )
+        return {
+            "status": "unavailable",
+            "error": f"{m} requires a Stan model (not applicable to Track 1 {cell.case_id})",
+        }
+    if m == "pymc_nutpie":
+        return {
+            "status": "unavailable",
+            "error": f"pymc_nutpie requires a PyMC model (no PyMC model registered for {cell.case_id})",
+        }
     if cell.case_id == "pdb_arma11" and m == "blackjax_smc":
         return {
             "status": "unavailable",
@@ -1736,6 +1960,10 @@ def _run_peer(
         }
         if sampling_lf is not None:
             out_cs["sampling_leapfrog_evals"] = int(sampling_lf)
+        if getattr(_metrics, "max_treedepth_hits", None) is not None:
+            out_cs["max_treedepth_hits"] = int(_metrics.max_treedepth_hits)
+        if getattr(_metrics, "max_treedepth_pct", None) is not None:
+            out_cs["max_treedepth_pct"] = float(_metrics.max_treedepth_pct)
         return out_cs
     raise ValueError(f"unknown peer method {m!r}")
 
@@ -1819,6 +2047,10 @@ def score_cell(
         row["density_evals"] = int(raw["density_evals"])
     if raw.get("divergences") is not None:
         row["divergences"] = int(raw["divergences"])
+    if raw.get("max_treedepth_hits") is not None:
+        row["max_treedepth_hits"] = int(raw["max_treedepth_hits"])
+    if raw.get("max_treedepth_pct") is not None:
+        row["max_treedepth_pct"] = float(raw["max_treedepth_pct"])
     if raw.get("numenomics_git_sha"):
         row["numenomics_git_sha"] = str(raw["numenomics_git_sha"])
     if raw.get("engine_sha"):
@@ -1868,7 +2100,7 @@ def score_cell(
                 else:
                     mapped = pdb.constrain(x, receipt.bs)
             else:
-                mapped = receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+                mapped = x if raw.get("constrained") else receipt.z_to_u(x.reshape(-1, x.shape[-1])).reshape(x.shape)
             if not np.isfinite(mapped).all():
                 raise ValueError("non-finite transformed draws")
             u = mapped
@@ -1892,7 +2124,7 @@ def score_cell(
             v = referee.evaluate_run(u, raw.get("log_weights"), allow_over_cap=allow_over_cap)
     else:
         reason = raw.get("abstain_reason") or row["error"] or ("run returned no draws" if status == "ok" else status)
-        v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=reason)
+        v = referee.evaluate_run(None, None, abstain=abstain, abstain_reason=reason, run_status=status)
     if v.status == "ok":
         from .referee_v2 import judge_run, run_diagnostics
 
@@ -1903,7 +2135,8 @@ def score_cell(
         # divergences), `divergences=None` yields `diag_clean=None` (unknown/n/a) when
         # converged and `diag_clean=False` when R-hat fails, alongside `divs_unreported=True`.
         req_div = (
-            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
+            m_name in {"cmdstan", "cmdstan_diag_e", "cmdstan_dense_e", "stanli", "nutpie", "pymc_nutpie", "walnutpie", "numpyro", "blackjax_nuts"}
+            or m_name.startswith(("cmdstan", "stanli", "nutpie", "pymc_nutpie", "walnutpie", "numpyro", "blackjax_nuts"))
             or _is_numenomics_method(m_name)
         )
         if bnn_scored is not None:
@@ -2034,10 +2267,12 @@ def run_worker(
     receipts: dict[int | str, Any] = {}
     last_cell_end_monotonic: float | None = None
     for c in (Cell(**d) for d in shard_doc["cells"]):
-        # Original posteriordb / private pack Stan programs are identical across seeds.
-        key = c.case_id if (c.case_id in ALL_PDB_CASE_IDS or c.case_id.startswith("priv_")) else c.block
+        # Original posteriordb / private pack / v09_pymc_jax models are identical across seeds.
+        key = c.case_id if (c.case_id in ALL_PDB_CASE_IDS or c.case_id.startswith(("priv_", "v09_"))) else c.block
         if key not in receipts:
-            if c.case_id.startswith("priv_"):
+            if c.case_id.startswith("v09_"):
+                receipts[key] = _materialize_v09_bundle(c.case_id, wd / c.case_id)
+            elif c.case_id.startswith("priv_"):
                 receipts[key] = refs._get_private_target(c.case_id).materialize(wd / c.case_id)
             elif c.case_id in ALL_PDB_CASE_IDS:
                 receipts[key] = get_posteriordb_target(c.case_id).materialize(wd / c.case_id)
@@ -2784,7 +3019,7 @@ def collect(
             "rungs": dict(rung_counts),
             "median_n_rel": float(np.median(n_rel_vals)) if n_rel_vals else 0.0,
             "median_wall_s": float(np.median(wall_vals)) if wall_vals else 0.0,
-            "median_evals": float(np.median(eval_vals)) if eval_vals else 0.0,
+            "median_evals": float(np.median(eval_vals)) if eval_vals else None,
             "rmst_s": _rmst_for(avail, tau, min_n_rung=std_rung),
             "rmst_precision_s": _rmst_for(avail, tau, min_n_rung=prec_rung),
             "bias_ess": bias,
@@ -2795,7 +3030,7 @@ def collect(
             (r.get("verdict") or {}).get("reliability") or "abstain"
             for r in avail_sorted
         ]
-        if block_split_ref or any(r.get("diag_clean") is not None for r in avail_sorted):
+        if block_split_ref or any(r.get("diag_clean") is not None or r.get("divs_unreported") is True for r in avail_sorted):
             cell["seed_rung"] = [((r.get("verdict") or {}).get("rung") or "none") for r in avail_sorted]
             cell["seed_diag_clean"] = [r.get("diag_clean") for r in avail_sorted]
         for field in ("pareto_k", "kish_ess"):
@@ -2821,6 +3056,14 @@ def collect(
             per_cell[cid][m]["median_divs"] = float(np.median([v for v in seed_divs if v is not None]))
         elif any(r.get("divs_unreported") is True for r in avail_sorted):
             per_cell[cid][m]["divs_unreported"] = True
+        seed_td_hits = [int(r["max_treedepth_hits"]) if r.get("max_treedepth_hits") is not None else None for r in avail_sorted]
+        if any(v is not None for v in seed_td_hits):
+            per_cell[cid][m]["seed_max_treedepth_hits"] = seed_td_hits
+            per_cell[cid][m]["median_max_treedepth_hits"] = float(np.median([v for v in seed_td_hits if v is not None]))
+        seed_td_pct = [float(r["max_treedepth_pct"]) if r.get("max_treedepth_pct") is not None else None for r in avail_sorted]
+        if any(v is not None for v in seed_td_pct):
+            per_cell[cid][m]["seed_max_treedepth_pct"] = seed_td_pct
+            per_cell[cid][m]["median_max_treedepth_pct"] = float(np.median([v for v in seed_td_pct if v is not None]))
         seed_rhat = [float(r["max_rhat"]) if r.get("max_rhat") is not None else None for r in avail_sorted]
         if any(v is not None for v in seed_rhat):
             per_cell[cid][m]["seed_max_rhat"] = seed_rhat

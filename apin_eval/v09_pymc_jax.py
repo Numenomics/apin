@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -557,6 +557,109 @@ def verify_v09_constrained_parity(
     return receipts
 
 
+def pack_v09_posterior_draws(case_id: str, posterior: Any) -> np.ndarray:
+    """Pack constrained draws from a PyMC/ArviZ `posterior` or NumPyro sample dict into `(C, N, D)`.
+
+    Aligns every variable to `V09ModelSpec.param_specs` order (including unpacking PyMC's
+    `chol` or NumPyro's `(sigma, L_Rho)` for `v09_ucb_admit_glmm` into `(sigma0, sigma1, rho)`,
+    and concatenating NumPyro's `(latents_0, latents_rest)` for `v09_lorenz_bridge`).
+    """
+    spec = get_v09_spec(case_id)
+
+    def _get(name: str) -> np.ndarray | None:
+        if posterior is None:
+            return None
+        if hasattr(posterior, "data_vars") and name in posterior.data_vars:
+            return np.asarray(posterior[name].values, dtype=np.float64)
+        if isinstance(posterior, Mapping) and name in posterior:
+            raw = posterior[name]
+            return np.asarray(getattr(raw, "values", raw), dtype=np.float64)
+        if hasattr(posterior, "__contains__") and name in posterior:
+            raw = posterior[name]
+            return np.asarray(getattr(raw, "values", raw), dtype=np.float64)
+        return None
+
+    # Infer (C, N) from the first available site.
+    first_arr: np.ndarray | None = None
+    keys = list(posterior.data_vars) if hasattr(posterior, "data_vars") else list(posterior.keys())
+    for k in keys:
+        a = _get(str(k))
+        if a is not None and a.ndim >= 2:
+            first_arr = a
+            break
+    if first_arr is None:
+        raise ValueError(f"{case_id}: posterior contains no (chain, draw, ...) variables")
+    n_chains, n_draws = int(first_arr.shape[0]), int(first_arr.shape[1])
+
+    # Pre-extract special compound sites for models with idiomatic backend reparameterizations.
+    derived: dict[str, np.ndarray] = {}
+    if case_id == "v09_ucb_admit_glmm":
+        v_mu0 = _get("v_mu0")
+        v_mu1 = _get("v_mu1")
+        if _get("v_mu") is None and v_mu0 is not None and v_mu1 is not None:
+            derived["v_mu"] = np.stack([v_mu0, v_mu1], axis=-1)
+        chol = _get("chol")
+        chol_stds = _get("chol_stds")
+        chol_corr = _get("chol_corr")
+        sigma_vec = _get("sigma")
+        l_rho = _get("L_Rho")
+        if chol_stds is not None and chol_corr is not None:
+            derived["sigma"] = chol_stds
+            derived["rho"] = chol_corr[..., 1, 0]
+        elif chol is not None:
+            c_flat = chol.reshape(n_chains, n_draws, -1)
+            if c_flat.shape[-1] == 3:
+                s0 = c_flat[..., 0]
+                c10 = c_flat[..., 1]
+                c11 = c_flat[..., 2]
+                s1 = np.sqrt(c10 * c10 + c11 * c11)
+                derived["sigma"] = np.stack([s0, s1], axis=-1)
+                derived["rho"] = np.where(s1 > 0.0, c10 / s1, 0.0)
+            elif c_flat.shape[-1] == 4:
+                s0 = c_flat[..., 0]
+                c10 = c_flat[..., 2]
+                c11 = c_flat[..., 3]
+                s1 = np.sqrt(c10 * c10 + c11 * c11)
+                derived["sigma"] = np.stack([s0, s1], axis=-1)
+                derived["rho"] = np.where(s1 > 0.0, c10 / s1, 0.0)
+        elif sigma_vec is not None and l_rho is not None:
+            derived["sigma"] = sigma_vec
+            derived["rho"] = l_rho[..., 1, 0]
+    elif case_id == "v09_semi_supervised_hmm":
+        t_mat = _get("transition_prob")
+        e_mat = _get("emission_prob")
+        if t_mat is not None and t_mat.ndim == 4:
+            for k in range(t_mat.shape[2]):
+                derived[f"transition_prob_{k}"] = t_mat[:, :, k, :]
+        if e_mat is not None and e_mat.ndim == 4:
+            for k in range(e_mat.shape[2]):
+                derived[f"emission_prob_{k}"] = e_mat[:, :, k, :]
+    elif case_id == "v09_lorenz_bridge":
+        if _get("latents") is None:
+            lat0 = _get("latents_0")
+            lat_rest = _get("latents_rest")
+            if lat0 is not None and lat_rest is not None:
+                derived["latents"] = np.concatenate([lat0[:, :, None, :], lat_rest], axis=2)
+
+    parts: list[np.ndarray] = []
+    for pspec in spec.param_specs:
+        arr = derived.get(pspec.name)
+        if arr is None:
+            arr = _get(pspec.name)
+        if arr is None:
+            raise KeyError(f"{case_id}: missing constrained parameter {pspec.name!r} in posterior keys {keys}")
+        flat = np.asarray(arr, dtype=np.float64).reshape(n_chains, n_draws, -1)
+        if flat.shape[-1] != pspec.constrained_size:
+            raise ValueError(
+                f"{case_id}: parameter {pspec.name!r} has size {flat.shape[-1]}, expected {pspec.constrained_size}"
+            )
+        parts.append(flat)
+    out = np.concatenate(parts, axis=2)
+    if out.shape != (n_chains, n_draws, spec.constrained_dim):
+        raise ValueError(f"{case_id}: packed draws shape {out.shape} != {(n_chains, n_draws, spec.constrained_dim)}")
+    return out
+
+
 __all__ = [
     "SourceEcosystem",
     "V09Backend",
@@ -577,6 +680,7 @@ __all__ = [
     "jax_constrained_lp_grad",
     "num_constrained_lp_grad",
     "numpyro_constrained_lp_grad",
+    "pack_v09_posterior_draws",
     "pymc_constrained_lp_grad",
     "reference_constrained_lp_grad",
     "v09_prior_likelihood_spec",

@@ -344,8 +344,55 @@ def case_parity_spec(case_id: str, dim: int, seed: int) -> tuple[np.ndarray, flo
     return parity_points(dim, seed=seed), LP_TOL, GRAD_TOL
 
 
+def sample_finite_init_points(
+    lp_grad_fn: LpGrad,
+    *,
+    n_chains: int,
+    dim: int,
+    seed: int,
+    radius: float = 2.0,
+    max_tries: int = 100,
+) -> np.ndarray:
+    """Sample `(n_chains, dim)` initial points in `Uniform(-radius, radius)` with finite `(logp, grad)`.
+
+    Matches Stan / NumPyro `init_to_uniform(radius=2.0)` rejection initialization (up to `max_tries`
+    per chain) so a single unlucky out-of-domain or overflow draw never crashes a peer run.
+    """
+    n_ch = max(1, int(n_chains))
+    d = max(1, int(dim))
+    rad = float(radius)
+    tries = max(1, int(max_tries))
+    rng = np.random.default_rng(int(seed))
+    pts = np.empty((n_ch, d), dtype=np.float64)
+    for c in range(n_ch):
+        last_err: str | None = None
+        for _ in range(tries):
+            cand = rng.uniform(-rad, rad, size=(d,)).astype(np.float64)
+            try:
+                lp, grad = lp_grad_fn(cand)
+                lp_f = float(lp)
+                g_arr = np.asarray(grad, dtype=np.float64)
+                if math.isfinite(lp_f) and g_arr.shape == (d,) and bool(np.all(np.isfinite(g_arr))):
+                    pts[c] = cand
+                    break
+                last_err = f"non-finite logp={lp_f} or grad"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+        else:
+            raise RuntimeError(
+                f"Initialization failed for chain {c}: no finite (logp, grad) found in "
+                f"{tries} Uniform(-{rad:g}, {rad:g}) draws ({last_err})"
+            )
+    return pts
+
+
 def jax_bundle_logp(case_id: str, data: dict[str, Any], jnp: Any | None = None) -> Callable[[Any], Any]:
-    """JAX log density `log p_u(A z + b) + log|det A|` of a Frontier/Friends/PosteriorDB Stan bundle."""
+    """JAX log density `log p_u(A z + b) + log|det A|` of a Frontier/Friends/PosteriorDB/v09 bundle."""
+    if case_id.startswith("v09_"):
+        from ..v09_pymc_jax import V09_MODELS_BY_ID, build_jax_target
+
+        if case_id in V09_MODELS_BY_ID:
+            return build_jax_target(case_id, data or None).unconstrained_target()
     if jnp is None:
         jax = import_optional("jax")
         jax.config.update("jax_enable_x64", True)
@@ -1793,4 +1840,5 @@ __all__ = [
     "require_parity",
     "resolve_jax_device_count",
     "resolve_xla_host_device_count",
+    "sample_finite_init_points",
 ]

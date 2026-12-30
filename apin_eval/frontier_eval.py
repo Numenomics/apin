@@ -66,7 +66,7 @@ PUBLIC_KEY = "public-frontier-v1"
 METHOD_ID = "candidate"
 LANGUAGES = ("python", "rust")
 CRASH_STATUSES = ("timeout", "crash", "oom", "invalid", "missing")
-INELIGIBLE_RELIABILITIES: frozenset[str] = frozenset({"silent_fail", "flagged"})
+INELIGIBLE_RELIABILITIES: frozenset[str] = frozenset({"silent_fail", "flagged", "error", "timeout"})
 RUSTC_TIMEOUT_S = 30.0
 MAX_DRAWS_PER_RUN = 8000
 DRAWS_PER_RUN = MAX_DRAWS_PER_RUN  # backwards-compatible alias
@@ -794,7 +794,7 @@ def _summarize(
     ebfmi_case_vals = [d["ebfmi"] for d in all_case_diags if d["ebfmi"] is not None]
     panel_ebfmi = min(ebfmi_case_vals) if ebfmi_case_vals else None
 
-    rel_counts = {k: 0 for k in ("ok", "abstain", "flagged", "silent_fail")}
+    rel_counts = {k: 0 for k in ("ok", "abstain", "flagged", "error", "timeout", "silent_fail")}
     for d in all_case_diags:
         rel_counts[d["reliability"]] = rel_counts.get(d["reliability"], 0) + 1
     total_cells = len(all_case_diags)
@@ -821,7 +821,11 @@ def _summarize(
         panel_reliability = "flagged"
         panel_record_eligible = False
     elif ok_cells == 0 and abstain_cells == 0:
-        panel_reliability = "flagged" if flagged_cells > 0 else "silent_fail"
+        panel_reliability = (
+            "flagged"
+            if (flagged_cells > 0 or rel_counts["error"] > 0 or rel_counts["timeout"] > 0)
+            else "silent_fail"
+        )
         panel_record_eligible = False
     else:
         panel_reliability = "ok" if ok_cells > 0 else "abstain"

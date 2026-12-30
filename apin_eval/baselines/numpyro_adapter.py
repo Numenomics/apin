@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +32,7 @@ from ._jax_lane import (
     jax_lp_grad,
     require_parity,
     resolve_jax_device_count,
+    sample_finite_init_points,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -55,6 +57,8 @@ class JaxPeerRun:
     jax_device_count: int | None = None
     jax_execution_mode: str | None = None
     tempering_mode: str | None = None
+    max_treedepth_hits: int | None = None
+    max_treedepth_pct: float | None = None
 
 
 def _block_tree(jax: Any, tree: Any) -> Any:
@@ -65,12 +69,62 @@ def _block_tree(jax: Any, tree: Any) -> Any:
     return tree
 
 
+def _extract_numpyro_max_treedepth(
+    samp_fields: Mapping[str, Any], max_tree_depth: int
+) -> tuple[int | None, float | None]:
+    """Compute post-warmup max-treedepth hit count and percentage from NumPyro extra fields."""
+    for key in ("maxdepth_reached", "reached_max_treedepth", "max_tree_depth_reached"):
+        if key in samp_fields:
+            arr = np.asarray(samp_fields[key])
+            if arr.size > 0:
+                hits = int(np.sum(arr > 0))
+                return hits, round(100.0 * hits / int(arr.size), 4)
+    if "num_steps" in samp_fields:
+        steps = np.asarray(samp_fields["num_steps"])
+        if steps.size > 0:
+            thresh = ((1 << int(max_tree_depth)) - 1) if int(max_tree_depth) >= 2 else 2
+            hits = int(np.sum(steps >= thresh))
+            return hits, round(100.0 * hits / int(steps.size), 4)
+    return None, None
+
+
+def _pack_numpyro_model_samples(
+    case_id: str,
+    raw_samples: Any,
+    *,
+    n_chains: int,
+    dim: int,
+    extract_draws_fn: Any | None = None,
+) -> np.ndarray:
+    if extract_draws_fn is not None:
+        return np.asarray(extract_draws_fn(raw_samples), dtype=np.float64).reshape(n_chains, -1, dim)
+    if isinstance(raw_samples, Mapping):
+        if case_id.startswith("v09_"):
+            from ..v09_pymc_jax import pack_v09_posterior_draws
+
+            return pack_v09_posterior_draws(case_id, raw_samples)
+        parts: list[np.ndarray] = []
+        for val in raw_samples.values():
+            arr = np.asarray(val, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr.reshape(n_chains, -1, 1)
+            elif arr.ndim == 2:
+                arr = arr[:, :, None]
+            else:
+                arr = arr.reshape(arr.shape[0], arr.shape[1], -1)
+            parts.append(arr)
+        return np.concatenate(parts, axis=2)
+    return np.asarray(raw_samples, dtype=np.float64).reshape(n_chains, -1, dim)
+
+
 def run_numpyro_nuts(
     *,
     case_id: str,
-    logp: Any,
+    logp: Any | None = None,
     dim: int,
-    reference_lp_grad: LpGrad,
+    reference_lp_grad: LpGrad | None = None,
+    model: Any | None = None,
+    extract_draws_fn: Any | None = None,
     run_id: int = 0,
     method_id: str = "numpyro_nuts",
     num_warmup: int = 500,
@@ -80,8 +134,17 @@ def run_numpyro_nuts(
     cpu_cores_pinned: int = 1,
     target_accept_prob: float = 0.8,
     max_tree_depth: int = 10,
+    init_max_tries: int = 100,
 ) -> JaxPeerRun:
-    """Gate `logp` against `reference_lp_grad`, then run NumPyro NUTS with `potential = -logp`."""
+    """Run NumPyro NUTS via either idiomatic `model=` or `potential_fn = -logp`.
+
+    When `logp` and `reference_lp_grad` are both provided, gates `logp` against
+    `reference_lp_grad` before sampling. Uses finite-(logp, grad) rejection initialization
+    (up to `init_max_tries` Uniform(-2, 2) draws per chain) and records `max_treedepth_hits` /
+    `max_treedepth_pct`.
+    """
+    if (logp is None) == (model is None):
+        raise ValueError("run_numpyro_nuts requires exactly one of `logp` or `model`")
     n_chains = int(num_chains)
     jax_env = configure_jax_cpu_env(threads=int(cpu_cores_pinned), n_chains=n_chains)
     os.environ.setdefault("JAX_ENABLE_X64", "1")
@@ -121,13 +184,19 @@ def run_numpyro_nuts(
             ("xla_host_device_count_requested", str(jax_env["requested_device_count"])),
             ("target_accept_prob", str(float(target_accept_prob))),
             ("max_tree_depth", str(int(max_tree_depth))),
+            ("interface", "native_model" if model is not None else "potential_fn"),
         ),
     )
-    pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
-    cand = jax_lp_grad(logp, jax)
-    parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
-    cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
-    jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
+    parity: ParityReport | None = None
+    cand: LpGrad | None = None
+    jit_s = 0.0
+    if logp is not None:
+        cand = jax_lp_grad(logp, jax)
+        if reference_lp_grad is not None:
+            pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
+            parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
+        cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
+        jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
     t0 = time.perf_counter()
     warm_evals = 0
     phase_compile_s: list[float] = []
@@ -165,11 +234,21 @@ def run_numpyro_nuts(
         else:
             chain_method = "sequential"
 
-        kernel = infer.NUTS(
-            potential_fn=lambda z: -logp(z),
-            target_accept_prob=float(target_accept_prob),
-            max_tree_depth=int(max_tree_depth),
-        )
+        if model is not None:
+            nuts_kw: dict[str, Any] = {
+                "target_accept_prob": float(target_accept_prob),
+                "max_tree_depth": int(max_tree_depth),
+            }
+            init_to_uniform = getattr(infer, "init_to_uniform", None)
+            if callable(init_to_uniform):
+                nuts_kw["init_strategy"] = init_to_uniform(radius=2.0)
+            kernel = infer.NUTS(model, **nuts_kw)
+        else:
+            kernel = infer.NUTS(
+                potential_fn=lambda z: -logp(z),
+                target_accept_prob=float(target_accept_prob),
+                max_tree_depth=int(max_tree_depth),
+            )
         mcmc = infer.MCMC(
             kernel,
             num_warmup=int(num_warmup),
@@ -178,10 +257,21 @@ def run_numpyro_nuts(
             progress_bar=False,
             chain_method=chain_method,
         )
-        rng = np.random.default_rng(int(seed))
-        init = rng.uniform(-2.0, 2.0, size=(n_chains, dim)) if n_chains > 1 else rng.uniform(-2.0, 2.0, size=(dim,))
         k_warm, k_samp = jax.random.split(jax.random.PRNGKey(int(seed)), 2)
-        mcmc.warmup(k_warm, init_params=init, collect_warmup=True, extra_fields=("num_steps",))
+        if model is not None:
+            mcmc.warmup(k_warm, collect_warmup=True, extra_fields=("num_steps",))
+        else:
+            assert cand is not None
+            init_pts = sample_finite_init_points(
+                cand,
+                n_chains=n_chains,
+                dim=int(dim),
+                seed=int(seed),
+                radius=2.0,
+                max_tries=int(init_max_tries),
+            )
+            init = init_pts if n_chains > 1 else init_pts[0]
+            mcmc.warmup(k_warm, init_params=init, collect_warmup=True, extra_fields=("num_steps",))
         warm_fields = mcmc.get_extra_fields() or {}
         warm_evals = int(np.sum(np.asarray(warm_fields.get("num_steps", 0))))
         t_sample = time.perf_counter()
@@ -189,7 +279,18 @@ def run_numpyro_nuts(
         samp_fields = mcmc.get_extra_fields() or {}
         samp_evals = int(np.sum(np.asarray(samp_fields.get("num_steps", 0))))
         divergences = int(np.sum(np.asarray(samp_fields.get("diverging", 0)) > 0))
-        x = np.asarray(mcmc.get_samples(group_by_chain=True), dtype=np.float64).reshape(n_chains, -1, dim)
+        max_td_hits, max_td_pct = _extract_numpyro_max_treedepth(samp_fields, int(max_tree_depth))
+        raw_samples = mcmc.get_samples(group_by_chain=True)
+        if model is not None:
+            x = _pack_numpyro_model_samples(
+                case_id,
+                raw_samples,
+                n_chains=n_chains,
+                dim=int(dim),
+                extract_draws_fn=extract_draws_fn,
+            )
+        else:
+            x = np.asarray(raw_samples, dtype=np.float64).reshape(n_chains, -1, dim)
         if len(phase_exec_s) >= 2:
             total_jit_s = jit_s + sum(phase_compile_s)
             warm_s = phase_exec_s[0]
@@ -222,6 +323,8 @@ def run_numpyro_nuts(
             sampling_evals=samp_evals,
             jax_device_count=jax_device_count,
             jax_execution_mode=jax_exec_mode,
+            max_treedepth_hits=max_td_hits,
+            max_treedepth_pct=max_td_pct,
         )
     except Exception as exc:
         timing = LaneTiming(jit_s + sum(phase_compile_s), time.perf_counter() - t0)

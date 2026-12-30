@@ -81,9 +81,17 @@ BIAS_ESS_SILENT_FLOOR = 2.0
 MIN_LADDER_N = 32
 
 # ok: accurate and converged. flagged: the run's own diagnostics warn that it cannot be trusted.
-# silent_fail: inaccurate without such a warning.
-Reliability = Literal["ok", "abstain", "flagged", "silent_fail"]
-RELIABILITY_ORDER: dict[str, int] = {"ok": 0, "abstain": 1, "flagged": 2, "silent_fail": 3}
+# timeout / error: explicit runtime failure (no completed finite draws — NEVER a silent_fail).
+# silent_fail: completed with finite draws and clean diagnostics, yet failed accuracy.
+Reliability = Literal["ok", "abstain", "flagged", "timeout", "error", "silent_fail"]
+RELIABILITY_ORDER: dict[str, int] = {
+    "ok": 0,
+    "abstain": 1,
+    "flagged": 2,
+    "timeout": 3,
+    "error": 4,
+    "silent_fail": 5,
+}
 
 NullSampler = Callable[[np.random.Generator, int], np.ndarray]
 ComponentLogJoint = Callable[[np.ndarray], np.ndarray]
@@ -654,13 +662,13 @@ def run_diagnostics(
     """Self-diagnostics for one completed run. None means the method exposes neither test.
 
     `converged` is R-hat <= 1.05, or Pareto k-hat <= 0.5 for weighted draws. `diag_clean` also
-    requires no divergences. For HMC/NUTS peers that expose divergence counts
-    (`require_divergences=True`), missing divergence evidence (`divergences is None`) never
-    produces `diag_clean=True`: it returns `False` if convergence failed and `None` otherwise.
-    For samplers whose API structurally omits divergence counts (e.g. `walnutpie` WALNUTS,
-    `require_divergences=False`), `divs_unreported=True` is recorded transparently while
-    `diag_clean` reflects convergence (and still enforces `divergences == 0` if divergences are
-    provided).
+    requires no divergences. For HMC/NUTS/WALNUTS peers (`require_divergences=True`, including
+    `walnutpie` whose API structurally omits divergence counts), missing divergence evidence
+    (`divergences is None`) records `divs_unreported=True` and never produces `diag_clean=True`:
+    it returns `False` when convergence failed (`R-hat > 1.05`) and `None` (`N/A`) when
+    converged. For non-HMC multi-chain methods (`require_divergences=False`), `divs_unreported=True`
+    is recorded while `diag_clean` reflects convergence (and still enforces `divergences == 0`
+    if divergences are provided).
 
     PSIS k-hat (`importance_diagnostics`) is only valid for global one-shot importance
     weights w_i ∝ pi(x_i)/q(x_i) from an i.i.d. proposal q. Pass `incremental_weights=True`
@@ -1066,16 +1074,31 @@ class RefereeV2:
         abstain: bool = False,
         abstain_reason: str | None = None,
         allow_over_cap: bool = False,
+        run_status: str | None = None,
     ) -> RunVerdict:
-        """Score one run. `draws` may be `(N, D)` or chain-major `(C, N, D)`."""
+        """Score one run. `draws` may be `(N, D)` or chain-major `(C, N, D)`.
+
+        `reliability="silent_fail"` is strictly for runs that completed with finite draws (or
+        violated draw/weight contract while claiming completion) without warning. Explicit
+        runtime failures (`run_status` in `{"timeout", "crash", "error"}` or `draws is None`)
+        report `"timeout"` or `"error"`, never `"silent_fail"`.
+        """
         assert self.null is not None, "null table not calibrated"
         empty_stats = {k: math.nan for k in STAT_NAMES}
         no_pass = {name: False for name in RUNG_NAMES}
         if abstain:
             return RunVerdict("abstain", 0, empty_stats, no_pass, 0, 0, None, "abstain", abstain_reason)
+        norm_status = str(run_status).strip().lower() if run_status is not None else None
+        if norm_status == "timeout":
+            return RunVerdict("invalid", 0, empty_stats, no_pass, 0, 0, None, "timeout", abstain_reason or "timeout")
+        if norm_status in ("crash", "error"):
+            return RunVerdict("invalid", 0, empty_stats, no_pass, 0, 0, None, "error", abstain_reason or norm_status)
+        if draws is None:
+            reason_str = str(abstain_reason or "run returned no draws")
+            is_timeout = "timeout" in reason_str.lower() or "timed out" in reason_str.lower()
+            fail_rel: Reliability = "timeout" if is_timeout else "error"
+            return RunVerdict("invalid", 0, empty_stats, no_pass, 0, 0, None, fail_rel, reason_str)
         try:
-            if draws is None:
-                raise ValueError(abstain_reason or "run returned no draws")
             x = np.asarray(draws, dtype=np.float64)
             if x.ndim == 3:
                 x = x.reshape(-1, x.shape[-1])
@@ -1154,7 +1177,8 @@ class RefereeV2:
         groups = self.functionals.groups
         zeros = np.zeros(N_SECRET_FUNCTIONALS)
         if any(v.status == "invalid" for v in verdicts):
-            return BiasESSReport(self.seed_id, len(verdicts), self.n_draws, 0.0, 0.0, 0.0, "invalid", {}, zeros, zeros, self._f_var_ref, zeros, "silent_fail")
+            invalid_rel = aggregate_reliability([v.reliability for v in verdicts])
+            return BiasESSReport(self.seed_id, len(verdicts), self.n_draws, 0.0, 0.0, 0.0, "invalid", {}, zeros, zeros, self._f_var_ref, zeros, invalid_rel)
         if any(v.status == "abstain" for v in verdicts):
             return BiasESSReport(self.seed_id, len(verdicts), self.n_draws, 0.0, 0.0, 0.0, "abstain", {}, zeros, zeros, self._f_var_ref, zeros, "abstain")
         f_hat = np.vstack([v.functional_means for v in verdicts])  # type: ignore[list-item]
@@ -1236,15 +1260,15 @@ def block_bootstrap_sampler(pool: np.ndarray, *, block_len: int | None = None) -
 
 
 def aggregate_reliability(labels: Sequence[str], bias_ess: float | None = None) -> Reliability:
-    """Worst label over replicates: silent_fail > flagged > abstain > ok.
+    """Worst label over replicates: silent_fail > error > timeout > flagged > abstain > ok.
 
     A worst-case Bias-ESS at or below `BIAS_ESS_SILENT_FLOOR` is a silent failure of the whole
-    set, unless a replicate was flagged.
+    set, unless a replicate was explicitly flagged or failed with a loud runtime error/timeout.
     """
     if not labels:
         return "silent_fail"
     worst = max(labels, key=lambda s: RELIABILITY_ORDER[s])
-    if bias_ess is not None and bias_ess <= BIAS_ESS_SILENT_FLOOR and worst != "flagged":
+    if bias_ess is not None and bias_ess <= BIAS_ESS_SILENT_FLOOR and worst not in ("flagged", "timeout", "error"):
         return "silent_fail"
     return worst  # type: ignore[return-value]
 
@@ -1475,6 +1499,7 @@ def evaluate_replicates(
                     run.get("log_weights"),
                     abstain=bool(run.get("abstain", False)),
                     abstain_reason=run.get("abstain_reason"),
+                    run_status=run.get("status"),
                 )
             )
         else:
