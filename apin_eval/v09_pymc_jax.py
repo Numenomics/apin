@@ -24,6 +24,7 @@ from ._v09_jax_numpyro import (
     build_numpyro_model_and_unpacker,
     make_numpyro_constrained_lp_grad,
 )
+from ._v09_num_native import find_num_bench, verify_num_constrained_parity
 from ._v09_pymc import build_pymc_model as _build_pymc_model_impl
 from ._v09_pymc import make_pymc_constrained_lp_grad
 from ._v09_scipy_ref import SCIPY_REF_BUILDERS
@@ -62,7 +63,7 @@ from .v09_pymc_jax_data import (
 ROOT = Path(__file__).resolve().parent.parent
 V09_PYMC_JAX_SPLIT = "v09_pymc_jax"
 SourceEcosystem = Literal["pymc", "numpyro", "blackjax_inference_gym"]
-V09Backend = Literal["scipy_ref", "jax_blackjax", "numpyro", "pymc_nutpie"]
+V09Backend = Literal["scipy_ref", "num", "jax_blackjax", "numpyro", "pymc_nutpie"]
 
 
 @dataclass(frozen=True)
@@ -420,6 +421,8 @@ def get_v09_spec(case_id: str) -> V09ModelSpec:
 def available_v09_backends() -> tuple[V09Backend, ...]:
     """Return all locally installed native PPL backends for `v09_pymc_jax`."""
     found: list[V09Backend] = ["scipy_ref"]
+    if find_num_bench() is not None:
+        found.append("num")
     if is_available("jax"):
         found.append("jax_blackjax")
         if is_available("numpyro"):
@@ -514,6 +517,21 @@ def verify_v09_constrained_parity(
     for b in cand_backends:
         if b == reference_backend:
             continue
+        if b == "num":
+            receipts[b] = verify_num_constrained_parity(
+                case_id,
+                spec.num_file,
+                spec.param_specs,
+                d,
+                ref_fn,
+                param_names=spec.param_names,
+                n_points=n_points,
+                seed=seed,
+                scale=scale,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+            continue
         cand_fn = constrained_lp_grad_for_backend(case_id, b, d)
         receipts[b] = require_constrained_parity(
             case_id,
@@ -545,11 +563,13 @@ __all__ = [
     "build_numpyro_model",
     "build_pymc_model",
     "constrained_lp_grad_for_backend",
+    "find_num_bench",
     "get_v09_spec",
     "jax_constrained_lp_grad",
     "numpyro_constrained_lp_grad",
     "pymc_constrained_lp_grad",
     "reference_constrained_lp_grad",
     "v09_prior_likelihood_spec",
+    "verify_num_constrained_parity",
     "verify_v09_constrained_parity",
 ]

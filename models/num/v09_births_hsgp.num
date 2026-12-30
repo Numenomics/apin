@@ -1,24 +1,38 @@
 // v09_pymc_jax #2: USA Daily Births HSGP (GP-Births Model 3, D=70, MIT / NVSS Public Domain)
-model v09_births_hsgp[N, seq M_tr = 20, seq M_per = 20, seq M_sin = 19](
+model v09_births_hsgp[
+    N,
+    seq M_tr = 20,
+    seq M_per = 20,
+    seq M_sin = 19,
+    seq D_dow = 7,
+    seq D_nm = 6,
+    seq K_ser = 70,
+    seq Q_pts = 64
+](
     y: real[N],
-    dow: index[7][N],
+    dow: index[D_dow][N],
     omega_trend: positive[M_tr],
     phi_trend: real[N, M_tr],
     phi_cos: real[N, M_per],
     phi_sin: real[N, M_sin],
     ls_trend_mu: real,
-    ls_year_mu: real
+    ls_year_mu: real,
+    j_per: real[M_per],
+    c_per: real[M_per],
+    ive_exp_jk: real[M_per, K_ser],
+    ive_lgamma_jk: real[M_per, K_ser],
+    q_mid: real[Q_pts]
 ) {
     amplitude_trend: positive ~ half_normal(1.0)
-    ls_trend: positive ~ lognormal(ls_trend_mu, 1.0)
+    ls_trend: positive ~ log_normal(ls_trend_mu, 1.0)
     beta_trend: real[M_tr] ~ normal(0.0, 1.0)
 
     amplitude_year_periodic: positive ~ half_normal(1.0)
-    ls_year_periodic: positive ~ lognormal(ls_year_mu, 1.0)
+    ls_year_periodic: positive ~ log_normal(ls_year_mu, 1.0)
     beta_year_cos: real[M_per] ~ normal(0.0, 1.0)
     beta_year_sin: real[M_sin] ~ normal(0.0, 1.0)
 
-    b_dow_no_monday: real[6] ~ normal(0.0, 1.0)
+    b_dow_no_monday: real[D_nm] ~ normal(0.0, 1.0)
     sigma: positive ~ half_normal(0.5)
 
     // Trend HSGP: variance = amplitude_trend (matching PyMC ExpQuad scaling)
@@ -26,14 +40,51 @@ model v09_births_hsgp[N, seq M_tr = 20, seq M_per = 20, seq M_sin = 19](
     f_trend = phi_trend @ (s_trend * beta_trend)
 
     // Periodic HSGP (matching PyMC >= 6.5.0 HSGPPeriodic: a = 1 / (4 * ls^2), q2_j = c_j * ive(j, a))
+    // Two-branch exact ive(j, a):
+    //   a <= 30: 70-term exact positive power series
+    //   a >  30: 64-point localized midpoint quadrature on u = sqrt(a)*theta in [0, min(pi*sqrt(a), 9.5)]
     a_per = 1.0 / (4.0 * ls_year_periodic * ls_year_periodic)
-    s_year = scan_all j in M_per init 0.0 with |_| {
-        c_j = select(j == 0, 1.0, 2.0)
-        amplitude_year_periodic * sqrt(c_j * bessel_ive(j, a_per))
-    }
-    f_year = phi_cos @ (s_year * beta_year_cos) + phi_sin @ (s_year[1:] * beta_year_sin)
+    a_lo = select(a_per <= 30.0, a_per, 30.0)
+    log_half_a = log(0.5 * a_lo)
+    a_hi = select(a_per > 30.0, a_per, 30.0)
+    sqrt_a_hi = sqrt(a_hi)
+    pi_sqrt_a = 3.141592653589793 * sqrt_a_hi
+    u_max = select(pi_sqrt_a < 9.5, pi_sqrt_a, 9.5)
+    du_scale = u_max / (64.0 * 3.141592653589793 * sqrt_a_hi)
 
-    b_dow = scan_all d in 7 init 0.0 with |_| { select(d == 0, 0.0, b_dow_no_monday[d - 1]) }
+    s_year = scan_all j in M_per init 0.0 with |_| {
+        amplitude_year_periodic * sqrt(
+            select(
+                c_per[j] * select(
+                    a_per <= 30.0,
+                    sum(scan_all k in K_ser init 0.0 with |_| {
+                        exp(-a_lo + ive_exp_jk[j, k] * log_half_a - ive_lgamma_jk[j, k])
+                    }),
+                    sum(scan_all q in Q_pts init 0.0 with |_| {
+                        cos(j_per[j] * q_mid[q] * u_max / sqrt_a_hi)
+                            * exp(-2.0 * a_hi * square(sin(0.5 * q_mid[q] * u_max / sqrt_a_hi)))
+                            * du_scale
+                    })
+                ) > 2.2250738585072014e-308,
+                c_per[j] * select(
+                    a_per <= 30.0,
+                    sum(scan_all k in K_ser init 0.0 with |_| {
+                        exp(-a_lo + ive_exp_jk[j, k] * log_half_a - ive_lgamma_jk[j, k])
+                    }),
+                    sum(scan_all q in Q_pts init 0.0 with |_| {
+                        cos(j_per[j] * q_mid[q] * u_max / sqrt_a_hi)
+                            * exp(-2.0 * a_hi * square(sin(0.5 * q_mid[q] * u_max / sqrt_a_hi)))
+                            * du_scale
+                    })
+                ),
+                2.2250738585072014e-308
+            )
+        )
+    }
+    s_year_sin = scan_all j in M_sin init 0.0 with |_| { s_year[j + 1] }
+    f_year = phi_cos @ (s_year * beta_year_cos) + phi_sin @ (s_year_sin * beta_year_sin)
+
+    b_dow = scan_all d in D_dow init 0.0 with |_| { select(d == 0, 0.0, b_dow_no_monday[d - 1]) }
     plate i in N {
         observe y[i] ~ normal(f_trend[i] + f_year[i] + b_dow[dow[i]], sigma)
     }

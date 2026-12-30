@@ -1,20 +1,20 @@
 // v09_pymc_jax #1: PyMC-Marketing MMM (mmm_quickstart, D=15, Apache-2.0)
-model v09_pymc_mmm[seq T, seq L = 8](
+model v09_pymc_mmm[seq T, seq L = 8, seq C_ch = 2, seq K_ctrl = 3, seq K_four = 4](
     y_s: real[T],
     X_lag_0: real[T, L],
     X_lag_1: real[T, L],
-    C: real[T, 3],
-    F: real[T, 4],
-    prior_sigma: positive[2]
+    C: real[T, K_ctrl],
+    F: real[T, K_four],
+    prior_sigma: positive[C_ch]
 ) {
     intercept ~ normal(0.5, 0.2)
-    adstock_alpha: unit[2] ~ beta(1.0, 3.0)
-    saturation_lam: positive[2] ~ gamma(3.0, 1.0)
-    plate c in 2 {
+    adstock_alpha: unit[C_ch] ~ beta(1.0, 3.0)
+    saturation_lam: positive[C_ch] ~ gamma(3.0, 1.0)
+    plate c in C_ch {
         saturation_beta[c]: positive ~ half_normal(prior_sigma[c])
     }
-    gamma_control: real[3] ~ normal(0.0, 0.05)
-    gamma_fourier: real[4] ~ laplace(0.0, 0.2)
+    gamma_control: real[K_ctrl] ~ normal(0.0, 0.05)
+    gamma_fourier: real[K_four] ~ laplace(0.0, 0.2)
     sigma: positive ~ half_normal(6.0)
 
     w0 = scan_all l in L init 1.0 with |prev| { select(l == 0, 1.0, prev * adstock_alpha[0]) }

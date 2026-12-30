@@ -3,7 +3,8 @@
 Imports `jax` and `numpyro` lazily so pure NumPy/SciPy environments remain dependency-free.
 Every model supports:
 - 32-point constrained-space `(logp, grad)` parity in FP64 (`jax_enable_x64=True`).
-- Explicit `(logprior, loglik, sample_prior)` split in unconstrained space so `blackjax_smc`
+- Explicit `(logprior, loglik, sample_prior)` split in unconstrained space with **exact unbiased
+  log-space prior sampling** (zero artificial truncation or simplex clipping) so `blackjax_smc`
   uses true `"prior_to_posterior"` tempering automatically.
 - Idiomatic NumPyro generative specification (`numpyro.sample` / `numpyro.factor`).
 """
@@ -71,7 +72,6 @@ def _constrain_specs_jax(
             span = hi - lo
             sig = jax.nn.sigmoid(sl)
             chunks.append(lo + span * sig)
-            # log(span * sig * (1 - sig)) = log(span) - softplus(-sl) - softplus(sl)
             log_det = log_det + jnp.sum(math.log(span) - jax.nn.softplus(-sl) - jax.nn.softplus(sl))
         elif s.domain == "simplex":
             logits = jnp.concatenate([sl, jnp.zeros((1,), dtype=jnp.float64)])
@@ -83,40 +83,45 @@ def _constrain_specs_jax(
     return jnp.concatenate(chunks), log_det
 
 
-def _unconstrain_specs_jax(
-    theta: Any, specs: Sequence[ConstrainedParamSpec], jnp: Any
-) -> Any:
-    """Inverse map constrained `theta` -> unconstrained `u` (shape `(D,)`)."""
-    chunks: list[Any] = []
-    offset = 0
-    eps = 1e-12
-    for s in specs:
-        k = s.constrained_size
-        sl = theta[offset : offset + k]
-        offset += k
-        if s.domain == "real":
-            chunks.append(sl)
-        elif s.domain == "positive":
-            chunks.append(jnp.log(jnp.maximum(sl, eps)))
-        elif s.domain == "lower":
-            assert s.lower is not None
-            chunks.append(jnp.log(jnp.maximum(sl - float(s.lower), eps)))
-        elif s.domain == "upper":
-            assert s.upper is not None
-            chunks.append(jnp.log(jnp.maximum(float(s.upper) - sl, eps)))
-        elif s.domain == "interval":
-            assert s.lower is not None and s.upper is not None
-            lo = float(s.lower)
-            span = float(s.upper) - lo
-            p = jnp.clip((sl - lo) / span, eps, 1.0 - eps)
-            chunks.append(jnp.log(p) - jnp.log1p(-p))
-        elif s.domain == "simplex":
-            p = jnp.clip(sl, eps, 1.0)
-            p = p / jnp.sum(p)
-            chunks.append(jnp.log(p[:-1]) - jnp.log(p[-1]))
-        else:
-            raise ValueError(f"unsupported domain for JAX unconstrain: {s.domain!r}")
-    return jnp.concatenate(chunks)
+# ---------------------------------------------------------------------------
+# Exact unbiased log-space sampling helpers (zero clipping, zero truncation)
+# ---------------------------------------------------------------------------
+
+
+def _sample_log_gamma(key: Any, alpha: Any, shape: tuple[int, ...], jax: Any, jnp: Any) -> Any:
+    """Exact log(Gamma(alpha, rate=1)) sample without underflow for small alpha (e.g. alpha=0.1, 0.5).
+
+    Uses the exact identity: if G1 ~ Gamma(alpha + 1, 1) and E ~ Exponential(1) independently,
+    then G = G1 * exp(-E / alpha) ~ Gamma(alpha, 1), so log(G) = log(G1) - E / alpha.
+    Because alpha + 1 > 1, G1 never underflows to 0, and E > 0 is strictly finite.
+    """
+    k1, k2 = jax.random.split(key, 2)
+    alpha_arr = jnp.asarray(alpha, dtype=jnp.float64)
+    g_plus_1 = jax.random.gamma(k1, alpha_arr + 1.0, shape=shape, dtype=jnp.float64)
+    exp1 = jax.random.exponential(k2, shape=shape, dtype=jnp.float64)
+    return jnp.log(g_plus_1) - exp1 / alpha_arr
+
+
+def _sample_logit_beta(key: Any, a: Any, b: Any, shape: tuple[int, ...], jax: Any, jnp: Any) -> Any:
+    """Exact logit(Beta(a, b)) sample in R via log(G_a) - log(G_b), zero clipping/underflow."""
+    k1, k2 = jax.random.split(key, 2)
+    log_ga = _sample_log_gamma(k1, a, shape, jax, jnp)
+    log_gb = _sample_log_gamma(k2, b, shape, jax, jnp)
+    return log_ga - log_gb
+
+
+def _sample_unconstrained_dirichlet(key: Any, alpha: Any, batch_shape: tuple[int, ...], jax: Any, jnp: Any) -> Any:
+    """Exact additive-logistic unconstrained Dirichlet(alpha) draws: u_i = log(G_i) - log(G_{K-1})."""
+    alpha_arr = jnp.asarray(alpha, dtype=jnp.float64)
+    full_shape = (*batch_shape, int(alpha_arr.shape[-1]))
+    log_g = _sample_log_gamma(key, alpha_arr, full_shape, jax, jnp)
+    return log_g[..., :-1] - log_g[..., -1:]
+
+
+def _sample_log_half_normal(key: Any, sigma: Any, shape: tuple[int, ...], jax: Any, jnp: Any) -> Any:
+    """Exact log(|N(0, sigma)|) via exact Chi(1) = sqrt(2 * Gamma(0.5)) -> 0.5*(log(2) + log_gamma(0.5)) + log(sigma)."""
+    log_g_half = _sample_log_gamma(key, 0.5, shape, jax, jnp)
+    return 0.5 * (LOG_2 + log_g_half) + jnp.log(jnp.asarray(sigma, dtype=jnp.float64))
 
 
 # ---------------------------------------------------------------------------
@@ -124,13 +129,53 @@ def _unconstrain_specs_jax(
 # ---------------------------------------------------------------------------
 
 
-def _jax_ive_int(J: Any, a: Any, jnp: Any, jsp: Any, n_terms: int = 100) -> Any:
-    """Exact exponentially scaled modified Bessel I_j(a) = exp(-a) I_j(a) for integer j >= 0, a > 0."""
-    J_col = jnp.asarray(J, dtype=jnp.float64)[:, None]
-    k_row = jnp.arange(n_terms, dtype=jnp.float64)[None, :]
-    log_half_a = jnp.log(0.5 * a)
-    log_terms = -a + (J_col + 2.0 * k_row) * log_half_a - jsp.gammaln(k_row + 1.0) - jsp.gammaln(J_col + k_row + 1.0)
-    return jnp.sum(jnp.exp(log_terms), axis=1)
+def _jax_ive_int(J: Any, a: Any, jnp: Any, jsp: Any) -> Any:
+    """Exact exponentially scaled modified Bessel I_j(a) = exp(-a) I_j(a) for integer j >= 0, all a > 0.
+
+    Three smooth regions with masked branch inputs so reverse-mode AD never sees NaN:
+    - a <= 30.0  : 70-term exact positive power series (< 1e-14 rel err)
+    - 30 < a <= 2000 : 64-point localized midpoint quadrature on u = sqrt(a)*theta in [0, min(pi*sqrt(a), 9.5)]
+    - a > 2000.0 : 8-term Hankel large-argument asymptotic expansion (< 1e-15 rel err for all a > 2000)
+    """
+    J_arr = jnp.asarray(J, dtype=jnp.float64)
+
+    # Branch 1: a <= 30.0 (exact positive power series)
+    a_lo = jnp.minimum(a, 30.0)
+    k = jnp.arange(70, dtype=jnp.float64)[None, :]
+    log_half_a = jnp.log(0.5 * a_lo)
+    log_terms = (
+        -a_lo
+        + (J_arr[:, None] + 2.0 * k) * log_half_a
+        - jsp.gammaln(k + 1.0)
+        - jsp.gammaln(J_arr[:, None] + k + 1.0)
+    )
+    val_lo = jnp.sum(jnp.exp(log_terms), axis=1)
+
+    # Branch 2: 30.0 < a <= 2000.0 (localized midpoint quadrature; zero cancellation)
+    a_mid = jnp.clip(a, 30.0, 2000.0)
+    sqrt_a_mid = jnp.sqrt(a_mid)
+    u_max = jnp.minimum(jnp.pi * sqrt_a_mid, 9.5)
+    n_q = 64
+    du = u_max / float(n_q)
+    u = (jnp.arange(n_q, dtype=jnp.float64) + 0.5) * du
+    theta = u / sqrt_a_mid
+    s = jnp.sin(0.5 * theta)
+    w = jnp.exp(-2.0 * a_mid * s * s) * (du / (jnp.pi * sqrt_a_mid))
+    val_mid = jnp.cos(J_arr[:, None] * theta[None, :]) @ w
+
+    # Branch 3: a > 2000.0 (Hankel asymptotic expansion, m = 0..8)
+    a_hi = jnp.maximum(a, 2000.0)
+    mu = 4.0 * J_arr * J_arr
+    inv_8a = 1.0 / (8.0 * a_hi)
+    term = jnp.ones_like(J_arr)
+    acc = term
+    for m in range(1, 9):
+        odd = float(2 * m - 1)
+        term = -term * (mu - odd * odd) * (inv_8a / float(m))
+        acc = acc + term
+    val_hi = acc / jnp.sqrt(2.0 * jnp.pi * a_hi)
+
+    return jnp.where(a <= 30.0, val_lo, jnp.where(a <= 2000.0, val_mid, val_hi))
 
 
 def _lp_normal(x: Any, mu: Any, sigma: Any, jnp: Any) -> Any:
@@ -171,7 +216,6 @@ def _lp_pareto(x: Any, scale: float, alpha: float, jnp: Any) -> Any:
 
 
 def _lp_dirichlet(p: Any, alpha: Any, jnp: Any, jsp: Any) -> Any:
-    # Supports 1D (K,) or 2D (M, K)
     return jnp.sum(
         jsp.gammaln(jnp.sum(alpha, axis=-1))
         - jnp.sum(jsp.gammaln(alpha), axis=-1)
@@ -193,6 +237,7 @@ class V09UnconstrainedJaxTarget:
     logprior: Callable[[Any], Any]
     loglik: Callable[[Any], Any]
     sample_prior: Callable[[Any, int], Any]
+    constrain_fn: Callable[[Any], tuple[Any, Any]]
 
     def __call__(self, u: Any) -> Any:
         return self.logprior(u) + self.loglik(u)
@@ -214,10 +259,17 @@ class V09JaxTarget:
     param_specs: tuple[ConstrainedParamSpec, ...]
     logprior_constrained: Callable[[Any], Any]
     loglik_constrained: Callable[[Any], Any]
-    sample_prior_constrained: Callable[[Any, int], Any]
+    sample_prior_unconstrained: Callable[[Any, int], Any]
+    logprior_unconstrained_override: Callable[[Any], Any] | None = None
+    loglik_unconstrained_override: Callable[[Any], Any] | None = None
 
     def logp_constrained(self, theta: Any) -> Any:
         return self.logprior_constrained(theta) + self.loglik_constrained(theta)
+
+    def sample_prior_constrained(self, key: Any, n: int) -> Any:
+        jax, jnp, _ = _ensure_jax_x64()
+        u_draws = self.sample_prior_unconstrained(key, int(n))
+        return jax.vmap(lambda u: _constrain_specs_jax(u, self.param_specs, jnp, jax)[0])(u_draws)
 
     def constrained_lp_grad(self) -> ConstrainedLpGrad:
         jax, jnp, _ = _ensure_jax_x64()
@@ -234,26 +286,33 @@ class V09JaxTarget:
         specs = self.param_specs
         lp_c = self.logprior_constrained
         ll_c = self.loglik_constrained
-        sp_c = self.sample_prior_constrained
 
-        def _logprior_u(u: Any) -> Any:
-            th, ldj = _constrain_specs_jax(jnp.asarray(u, dtype=jnp.float64), specs, jnp, jax)
-            return lp_c(th) + ldj
+        def _constrain(u: Any) -> tuple[Any, Any]:
+            return _constrain_specs_jax(jnp.asarray(u, dtype=jnp.float64), specs, jnp, jax)
 
-        def _loglik_u(u: Any) -> Any:
-            th, _ = _constrain_specs_jax(jnp.asarray(u, dtype=jnp.float64), specs, jnp, jax)
-            return ll_c(th)
+        if self.logprior_unconstrained_override is not None:
+            _logprior_u = self.logprior_unconstrained_override
+        else:
 
-        def _sample_prior_u(key: Any, n: int) -> Any:
-            draws_c = sp_c(key, int(n))
-            return jax.vmap(lambda th: _unconstrain_specs_jax(th, specs, jnp))(draws_c)
+            def _logprior_u(u: Any) -> Any:
+                th, ldj = _constrain(u)
+                return lp_c(th) + ldj
+
+        if self.loglik_unconstrained_override is not None:
+            _loglik_u = self.loglik_unconstrained_override
+        else:
+
+            def _loglik_u(u: Any) -> Any:
+                th, _ = _constrain(u)
+                return ll_c(th)
 
         return V09UnconstrainedJaxTarget(
             case_id=self.case_id,
             dim=self.dim,
             logprior=_logprior_u,
             loglik=_loglik_u,
-            sample_prior=_sample_prior_u,
+            sample_prior=self.sample_prior_unconstrained,
+            constrain_fn=_constrain,
         )
 
     def prior_likelihood_spec(self) -> PriorLikelihoodSpec:
@@ -261,24 +320,19 @@ class V09JaxTarget:
 
 
 # ---------------------------------------------------------------------------
-# Per-model JAX/BlackJAX builders (all 13 models)
+# Per-model JAX/BlackJAX builders (all 13 models) — exact unbiased unconstrained prior samplers
 # ---------------------------------------------------------------------------
 
 
 def _build_jax_mmm(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
     jax, jnp, jsp = _ensure_jax_x64()
-    T = int(data["T"])
     l_max = int(data["l_max"])
     y_s = jnp.asarray(data["y_s"], dtype=jnp.float64)
-    x_sc = np.asarray(data["x_sc"], dtype=np.float64)
+    X_lag_0 = jnp.asarray(data["X_lag_0"], dtype=jnp.float64)
+    X_lag_1 = jnp.asarray(data["X_lag_1"], dtype=jnp.float64)
     C = jnp.asarray(data["C"], dtype=jnp.float64)
     F = jnp.asarray(data["F"], dtype=jnp.float64)
     prior_sigma = jnp.asarray(data["prior_sigma"], dtype=jnp.float64)
-    X_lag = np.zeros((2, T, l_max), dtype=np.float64)
-    for c in range(2):
-        for lag in range(l_max):
-            X_lag[c, lag:, lag] = x_sc[: T - lag, c]
-    X_lag_j = jnp.asarray(X_lag, dtype=jnp.float64)
     lags = jnp.arange(l_max, dtype=jnp.float64)
 
     def logprior(th: Any) -> Any:
@@ -300,27 +354,25 @@ def _build_jax_mmm(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]
         gamma_c = th[7:10]
         gamma_f = th[10:14]
         sigma = th[14]
-        w0 = alpha[0] ** lags
-        w1 = alpha[1] ** lags
-        a0 = X_lag_j[0] @ w0
-        a1 = X_lag_j[1] @ w1
+        a0 = X_lag_0 @ (alpha[0] ** lags)
+        a1 = X_lag_1 @ (alpha[1] ** lags)
         m0 = beta[0] * jnp.tanh(0.5 * lam[0] * a0)
         m1 = beta[1] * jnp.tanh(0.5 * lam[1] * a1)
         mu = intercept + m0 + m1 + C @ gamma_c + F @ gamma_f
         return _lp_normal(y_s, mu, sigma, jnp)
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 7)
         intercept = 0.5 + 0.2 * jax.random.normal(ks[0], (n, 1), dtype=jnp.float64)
-        alpha = jax.random.beta(ks[1], 1.0, 3.0, shape=(n, 2), dtype=jnp.float64)
-        lam = jax.random.gamma(ks[2], 3.0, shape=(n, 2), dtype=jnp.float64)
-        beta = jnp.abs(jax.random.normal(ks[3], (n, 2), dtype=jnp.float64)) * prior_sigma[None, :]
+        u_alpha = _sample_logit_beta(ks[1], 1.0, 3.0, (n, 2), jax, jnp)
+        u_lam = _sample_log_gamma(ks[2], 3.0, (n, 2), jax, jnp)
+        u_beta = _sample_log_half_normal(ks[3], prior_sigma[None, :], (n, 2), jax, jnp)
         gamma_c = 0.05 * jax.random.normal(ks[4], (n, 3), dtype=jnp.float64)
         gamma_f = 0.2 * jax.random.laplace(ks[5], shape=(n, 4), dtype=jnp.float64)
-        sigma = 6.0 * jnp.abs(jax.random.normal(ks[6], (n, 1), dtype=jnp.float64))
-        return jnp.concatenate([intercept, alpha, lam, beta, gamma_c, gamma_f, sigma], axis=1)
+        u_sigma = _sample_log_half_normal(ks[6], 6.0, (n, 1), jax, jnp)
+        return jnp.concatenate([intercept, u_alpha, u_lam, u_beta, gamma_c, gamma_f, u_sigma], axis=1)
 
-    return V09JaxTarget("v09_pymc_mmm", 15, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_pymc_mmm", 15, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_births_hsgp(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -368,19 +420,18 @@ def _build_jax_births_hsgp(data: dict[str, Any], specs: tuple[ConstrainedParamSp
         mu = f_tr + f_yr + b_dow[dow]
         return _lp_normal(y, mu, sigma, jnp)
 
-    def sample_prior(key: Any, n: int) -> Any:
-        ks = jax.random.split(key, 6)
-        amp_tr = jnp.abs(jax.random.normal(ks[0], (n, 1), dtype=jnp.float64))
-        ls_tr = jnp.exp(ls_tr_mu + jax.random.normal(ks[1], (n, 1), dtype=jnp.float64))
+    def sample_prior_u(key: Any, n: int) -> Any:
+        ks = jax.random.split(key, 7)
+        u_amp_tr = _sample_log_half_normal(ks[0], 1.0, (n, 1), jax, jnp)
+        u_ls_tr = ls_tr_mu + jax.random.normal(ks[1], (n, 1), dtype=jnp.float64)
         b_tr = jax.random.normal(ks[2], (n, 20), dtype=jnp.float64)
-        amp_yr = jnp.abs(jax.random.normal(ks[3], (n, 1), dtype=jnp.float64))
-        ls_yr = jnp.exp(ls_yr_mu + jax.random.normal(ks[4], (n, 1), dtype=jnp.float64))
-        rest = jax.random.normal(ks[5], (n, 46), dtype=jnp.float64)
-        b_per_dow = rest[:, :45]
-        sigma = 0.5 * jnp.abs(rest[:, 45:46])
-        return jnp.concatenate([amp_tr, ls_tr, b_tr, amp_yr, ls_yr, b_per_dow, sigma], axis=1)
+        u_amp_yr = _sample_log_half_normal(ks[3], 1.0, (n, 1), jax, jnp)
+        u_ls_yr = ls_yr_mu + jax.random.normal(ks[4], (n, 1), dtype=jnp.float64)
+        b_per_dow = jax.random.normal(ks[5], (n, 45), dtype=jnp.float64)
+        u_sigma = _sample_log_half_normal(ks[6], 0.5, (n, 1), jax, jnp)
+        return jnp.concatenate([u_amp_tr, u_ls_tr, b_tr, u_amp_yr, u_ls_yr, b_per_dow, u_sigma], axis=1)
 
-    return V09JaxTarget("v09_births_hsgp", 70, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_births_hsgp", 70, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_rugby(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -390,7 +441,9 @@ def _build_jax_rugby(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ..
     away_idx = jnp.asarray(data["away_idx"], dtype=jnp.int64)
     home_score = jnp.asarray(data["home_score"], dtype=jnp.float64)
     away_score = jnp.asarray(data["away_score"], dtype=jnp.float64)
-    const_pois = float(-np.sum(np.asarray(jsp.gammaln(home_score + 1.0))) - np.sum(np.asarray(jsp.gammaln(away_score + 1.0))))
+    const_pois = float(
+        -np.sum(np.asarray(jsp.gammaln(home_score + 1.0))) - np.sum(np.asarray(jsp.gammaln(away_score + 1.0)))
+    )
 
     def logprior(th: Any) -> Any:
         home, sd_att, sd_def, intercept = th[0], th[1], th[2], th[3]
@@ -415,17 +468,17 @@ def _build_jax_rugby(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ..
         eta_a = intercept + atts[away_idx] + defs[home_idx]
         return jnp.sum(home_score * eta_h - jnp.exp(eta_h)) + jnp.sum(away_score * eta_a - jnp.exp(eta_a)) + const_pois
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 6)
         home = jax.random.normal(ks[0], (n, 1), dtype=jnp.float64)
-        sd_att = 2.0 * jnp.abs(jax.random.normal(ks[1], (n, 1), dtype=jnp.float64))
-        sd_def = 2.0 * jnp.abs(jax.random.normal(ks[2], (n, 1), dtype=jnp.float64))
+        u_sd_att = _sample_log_half_normal(ks[1], 2.0, (n, 1), jax, jnp)
+        u_sd_def = _sample_log_half_normal(ks[2], 2.0, (n, 1), jax, jnp)
         intercept = 3.0 + jax.random.normal(ks[3], (n, 1), dtype=jnp.float64)
-        atts_star = jax.random.normal(ks[4], (n, T), dtype=jnp.float64) * sd_att
-        defs_star = jax.random.normal(ks[5], (n, T), dtype=jnp.float64) * sd_def
-        return jnp.concatenate([home, sd_att, sd_def, intercept, atts_star, defs_star], axis=1)
+        atts_star = jax.random.normal(ks[4], (n, T), dtype=jnp.float64) * jnp.exp(u_sd_att)
+        defs_star = jax.random.normal(ks[5], (n, T), dtype=jnp.float64) * jnp.exp(u_sd_def)
+        return jnp.concatenate([home, u_sd_att, u_sd_def, intercept, atts_star, defs_star], axis=1)
 
-    return V09JaxTarget("v09_six_nations_rugby", 16, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_six_nations_rugby", 16, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_coal(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -435,8 +488,7 @@ def _build_jax_coal(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...
     n_late = jnp.asarray(data["n_late"], dtype=jnp.float64)
     sum_y_early = jnp.asarray(data["sum_y_early"], dtype=jnp.float64)
     sum_y_late = jnp.asarray(data["sum_y_late"], dtype=jnp.float64)
-    obs_counts = jnp.asarray(data["obs_counts"], dtype=jnp.float64)
-    const_pois = float(-np.sum(np.asarray(jsp.gammaln(obs_counts + 1.0))))
+    const_pois = float(data["const_pois"])
     log_prior_s = -math.log(float(T))
 
     def logprior(th: Any) -> Any:
@@ -447,10 +499,11 @@ def _build_jax_coal(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...
         ll_s = log_prior_s + sum_y_early * jnp.log(r_e) - n_early * r_e + sum_y_late * jnp.log(r_l) - n_late * r_l + const_pois
         return jsp.logsumexp(ll_s)
 
-    def sample_prior(key: Any, n: int) -> Any:
-        return jax.random.exponential(key, shape=(n, 2), dtype=jnp.float64)
+    def sample_prior_u(key: Any, n: int) -> Any:
+        # Exponential(1) == Gamma(1, 1); log(Exponential(1)) exact via _sample_log_gamma(1.0)
+        return _sample_log_gamma(key, 1.0, (n, 2), jax, jnp)
 
-    return V09JaxTarget("v09_coal_mining_disasters", 2, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_coal_mining_disasters", 2, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_german_sparse_logistic(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -471,14 +524,15 @@ def _build_jax_german_sparse_logistic(data: dict[str, Any], specs: tuple[Constra
         eta = X @ w
         return jnp.sum(y * eta - jax.nn.softplus(eta))
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 3)
-        g_scale = jax.random.gamma(ks[0], 0.5, shape=(n, 1), dtype=jnp.float64) / 0.5
-        loc_scales = jax.random.gamma(ks[1], 0.5, shape=(n, P), dtype=jnp.float64) / 0.5
+        # Gamma(0.5, rate=0.5) -> log(G) = log_gamma(0.5, 1) - log(0.5)
+        u_g = _sample_log_gamma(ks[0], 0.5, (n, 1), jax, jnp) + LOG_2
+        u_loc = _sample_log_gamma(ks[1], 0.5, (n, P), jax, jnp) + LOG_2
         u_w = jax.random.normal(ks[2], shape=(n, P), dtype=jnp.float64)
-        return jnp.concatenate([g_scale, loc_scales, u_w], axis=1)
+        return jnp.concatenate([u_g, u_loc, u_w], axis=1)
 
-    return V09JaxTarget("v09_german_credit_sparse_logistic", 51, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_german_credit_sparse_logistic", 51, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_baseball(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -499,15 +553,56 @@ def _build_jax_baseball(data: dict[str, Any], specs: tuple[ConstrainedParamSpec,
         phi = th[2 : 2 + N]
         return jnp.sum(hits * jnp.log(phi) + (at_bats - hits) * jnp.log1p(-phi)) + const_bin
 
-    def sample_prior(key: Any, n: int) -> Any:
-        ks = jax.random.split(key, 3)
-        m = jax.random.uniform(ks[0], shape=(n, 1), dtype=jnp.float64, minval=1e-4, maxval=1.0 - 1e-4)
-        u_par = jax.random.uniform(ks[1], shape=(n, 1), dtype=jnp.float64, minval=1e-6, maxval=1.0)
-        kappa = u_par ** (-1.0 / 1.5)
-        phi = jax.random.beta(ks[2], m * kappa, (1.0 - m) * kappa, shape=(n, N), dtype=jnp.float64)
-        return jnp.concatenate([m, kappa, phi], axis=1)
+    def logprior_u(u: Any) -> Any:
+        # Numerically stable unconstrained evaluation using log_sigmoid directly (zero underflow at extreme logits).
+        u_m = u[0]
+        u_k = u[1]
+        u_phi = u[2 : 2 + N]
+        m = jax.nn.sigmoid(u_m)
+        kappa = 1.0 + jnp.exp(u_k)
+        a = m * kappa
+        b = (1.0 - m) * kappa
+        # Jacobian for m = sigmoid(u_m): -softplus(-u_m) - softplus(u_m)
+        lp_m = -jax.nn.softplus(-u_m) - jax.nn.softplus(u_m)
+        # Pareto(1, 1.5) + Jacobian (+u_k): log(1.5) - 2.5*log(1 + exp(u_k)) + u_k
+        lp_k = math.log(1.5) - 2.5 * jax.nn.softplus(u_k) + u_k
+        # Beta(a, b) + logit Jacobian: gammaln(a+b) - gammaln(a) - gammaln(b) + a*log_sig(u_phi) + b*log_sig(-u_phi)
+        lp_phi = (
+            N * (jsp.gammaln(a + b) - jsp.gammaln(a) - jsp.gammaln(b))
+            + a * jnp.sum(jax.nn.log_sigmoid(u_phi))
+            + b * jnp.sum(jax.nn.log_sigmoid(-u_phi))
+        )
+        return lp_m + lp_k + lp_phi
 
-    return V09JaxTarget("v09_efron_morris_baseball", 20, specs, logprior, loglik, sample_prior)
+    def loglik_u(u: Any) -> Any:
+        u_phi = u[2 : 2 + N]
+        return jnp.sum(hits * jax.nn.log_sigmoid(u_phi) + (at_bats - hits) * jax.nn.log_sigmoid(-u_phi)) + const_bin
+
+    def sample_prior_u(key: Any, n: int) -> Any:
+        ks = jax.random.split(key, 3)
+        # Exact logit(Uniform(0, 1)) == Logistic(0, 1) (zero truncation!)
+        u_m = jax.random.logistic(ks[0], shape=(n, 1), dtype=jnp.float64)
+        # Exact log(Pareto(1, 1.5) - 1) == log(expm1(E / 1.5)) where E ~ Exponential(1)
+        e_par = jax.random.exponential(ks[1], shape=(n, 1), dtype=jnp.float64)
+        # For large e_par / 1.5, log(expm1(x)) = x + log1p(-exp(-x)) avoids expm1 overflow
+        x_par = e_par / 1.5
+        u_k = jnp.where(x_par > 30.0, x_par + jnp.log1p(-jnp.exp(-x_par)), jnp.log(jnp.expm1(x_par)))
+        m = jax.nn.sigmoid(u_m)
+        kappa = 1.0 + jnp.exp(u_k)
+        # Exact logit(Beta(m*kappa, (1-m)*kappa)) in log-space (zero underflow/clipping!)
+        u_phi = _sample_logit_beta(ks[2], m * kappa, (1.0 - m) * kappa, (n, N), jax, jnp)
+        return jnp.concatenate([u_m, u_k, u_phi], axis=1)
+
+    return V09JaxTarget(
+        "v09_efron_morris_baseball",
+        20,
+        specs,
+        logprior,
+        loglik,
+        sample_prior_u,
+        logprior_unconstrained_override=logprior_u,
+        loglik_unconstrained_override=loglik_u,
+    )
 
 
 def _build_jax_ucb_admit(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -545,16 +640,17 @@ def _build_jax_ucb_admit(data: dict[str, Any], specs: tuple[ConstrainedParamSpec
         logits = v_mu[0] + v0[dept] + (v_mu[1] + v1[dept]) * male
         return jnp.sum(admit * logits - apps * jax.nn.softplus(logits)) + const_bin
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 5)
         v_mu0 = 4.0 * jax.random.normal(ks[0], (n, 1), dtype=jnp.float64)
         v_mu1 = jax.random.normal(ks[1], (n, 1), dtype=jnp.float64)
-        sigma = jnp.abs(jax.random.normal(ks[2], (n, 2), dtype=jnp.float64))
-        rho = 2.0 * jax.random.beta(ks[3], 2.0, 2.0, shape=(n, 1), dtype=jnp.float64) - 1.0
+        u_sigma = _sample_log_half_normal(ks[2], 1.0, (n, 2), jax, jnp)
+        # rho = 2*p - 1 where p ~ Beta(2, 2); interval(-1, 1) unconstrained u_rho = logit((rho+1)/2) = logit(p)
+        u_rho = _sample_logit_beta(ks[3], 2.0, 2.0, (n, 1), jax, jnp)
         z = jax.random.normal(ks[4], (n, 12), dtype=jnp.float64)
-        return jnp.concatenate([v_mu0, v_mu1, sigma, rho, z], axis=1)
+        return jnp.concatenate([v_mu0, v_mu1, u_sigma, u_rho, z], axis=1)
 
-    return V09JaxTarget("v09_ucb_admit_glmm", 17, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_ucb_admit_glmm", 17, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_semi_supervised_hmm(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -567,6 +663,8 @@ def _build_jax_semi_supervised_hmm(data: dict[str, Any], specs: tuple[Constraine
     trans_alpha = jnp.asarray(data["trans_alpha"], dtype=jnp.float64)
     emit_alpha = jnp.asarray(data["emit_alpha"], dtype=jnp.float64)
     log_pi0 = -math.log(float(K))
+    dir_trans_const = float(K * (np.asarray(jsp.gammaln(jnp.sum(trans_alpha))) - np.sum(np.asarray(jsp.gammaln(trans_alpha)))))
+    dir_emit_const = float(K * (np.asarray(jsp.gammaln(jnp.sum(emit_alpha))) - np.sum(np.asarray(jsp.gammaln(emit_alpha)))))
 
     def logprior(th: Any) -> Any:
         T_mat = th[: K * K].reshape(K, K)
@@ -575,13 +673,8 @@ def _build_jax_semi_supervised_hmm(data: dict[str, Any], specs: tuple[Constraine
             E_mat, jnp.broadcast_to(emit_alpha, (K, V)), jnp, jsp
         )
 
-    def loglik(th: Any) -> Any:
-        T_mat = th[: K * K].reshape(K, K)
-        E_mat = th[K * K : K * K + K * V].reshape(K, V)
-        logT = jnp.log(T_mat)
-        logE = jnp.log(E_mat)
+    def _loglik_from_logs(logT: Any, logE: Any) -> Any:
         ll_sup = jnp.sum(logT[sup_cats[:-1], sup_cats[1:]]) + jnp.sum(logE[sup_cats, sup_words])
-
         init_alpha = log_pi0 + logE[:, unsup_words[0]]
 
         def _step(prev_alpha: Any, w_t: Any) -> tuple[Any, None]:
@@ -591,13 +684,50 @@ def _build_jax_semi_supervised_hmm(data: dict[str, Any], specs: tuple[Constraine
         final_alpha, _ = jax.lax.scan(_step, init_alpha, unsup_words[1:])
         return ll_sup + jsp.logsumexp(final_alpha)
 
-    def sample_prior(key: Any, n: int) -> Any:
-        ks = jax.random.split(key, 2)
-        T_s = jax.random.dirichlet(ks[0], trans_alpha, shape=(n, K)).astype(jnp.float64).reshape(n, K * K)
-        E_s = jax.random.dirichlet(ks[1], emit_alpha, shape=(n, K)).astype(jnp.float64).reshape(n, K * V)
-        return jnp.concatenate([T_s, E_s], axis=1)
+    def loglik(th: Any) -> Any:
+        T_mat = th[: K * K].reshape(K, K)
+        E_mat = th[K * K : K * K + K * V].reshape(K, V)
+        return _loglik_from_logs(jnp.log(T_mat), jnp.log(E_mat))
 
-    return V09JaxTarget("v09_semi_supervised_hmm", 33, specs, logprior, loglik, sample_prior)
+    def _unpack_log_simplices(u: Any) -> tuple[Any, Any]:
+        # Exact log_softmax directly from unconstrained additive-logistic coordinates (zero exp/log underflow!)
+        u_T = u[: K * (K - 1)].reshape(K, K - 1)
+        u_E = u[K * (K - 1) : K * (K - 1) + K * (V - 1)].reshape(K, V - 1)
+        logits_T = jnp.concatenate([u_T, jnp.zeros((K, 1), dtype=jnp.float64)], axis=1)
+        logits_E = jnp.concatenate([u_E, jnp.zeros((K, 1), dtype=jnp.float64)], axis=1)
+        return jax.nn.log_softmax(logits_T, axis=1), jax.nn.log_softmax(logits_E, axis=1)
+
+    def logprior_u(u: Any) -> Any:
+        # Dirichlet(alpha) + additive-logistic Jacobian sum(log_p) == const + sum(alpha * log_p)
+        logT, logE = _unpack_log_simplices(u)
+        return (
+            dir_trans_const
+            + dir_emit_const
+            + jnp.sum(trans_alpha[None, :] * logT)
+            + jnp.sum(emit_alpha[None, :] * logE)
+        )
+
+    def loglik_u(u: Any) -> Any:
+        logT, logE = _unpack_log_simplices(u)
+        return _loglik_from_logs(logT, logE)
+
+    def sample_prior_u(key: Any, n: int) -> Any:
+        ks = jax.random.split(key, 2)
+        # Exact log-space Dirichlet sampling without ANY clipping or underflow!
+        u_T = _sample_unconstrained_dirichlet(ks[0], trans_alpha, (n, K), jax, jnp).reshape(n, K * (K - 1))
+        u_E = _sample_unconstrained_dirichlet(ks[1], emit_alpha, (n, K), jax, jnp).reshape(n, K * (V - 1))
+        return jnp.concatenate([u_T, u_E], axis=1)
+
+    return V09JaxTarget(
+        "v09_semi_supervised_hmm",
+        33,
+        specs,
+        logprior,
+        loglik,
+        sample_prior_u,
+        logprior_unconstrained_override=logprior_u,
+        loglik_unconstrained_override=loglik_u,
+    )
 
 
 def _build_jax_brownian(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -617,15 +747,15 @@ def _build_jax_brownian(data: dict[str, Any], specs: tuple[ConstrainedParamSpec,
         locs = th[2 : 2 + T]
         return _lp_normal(obs_val, locs[obs_idx], s_obs, jnp)
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 3)
-        s_in = jnp.exp(2.0 * jax.random.normal(ks[0], (n, 1), dtype=jnp.float64))
-        s_obs = jnp.exp(2.0 * jax.random.normal(ks[1], (n, 1), dtype=jnp.float64))
-        eps = jax.random.normal(ks[2], (n, T), dtype=jnp.float64) * s_in
+        u_in = 2.0 * jax.random.normal(ks[0], (n, 1), dtype=jnp.float64)
+        u_obs = 2.0 * jax.random.normal(ks[1], (n, 1), dtype=jnp.float64)
+        eps = jax.random.normal(ks[2], (n, T), dtype=jnp.float64) * jnp.exp(u_in)
         locs = jnp.cumsum(eps, axis=1)
-        return jnp.concatenate([s_in, s_obs, locs], axis=1)
+        return jnp.concatenate([u_in, u_obs, locs], axis=1)
 
-    return V09JaxTarget("v09_brownian_motion_missing", 32, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_brownian_motion_missing", 32, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_lorenz(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -655,10 +785,11 @@ def _build_jax_lorenz(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, .
         lat = th[2 : 2 + 3 * T].reshape(T, 3)
         return _lp_normal(obs_y, lat[obs_idx, 0], s_obs, jnp)
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 4)
-        s_in = jnp.exp(-1.0 + jax.random.normal(ks[0], (n, 1), dtype=jnp.float64))
-        s_obs = jnp.exp(-1.0 + jax.random.normal(ks[1], (n, 1), dtype=jnp.float64))
+        u_in = -1.0 + jax.random.normal(ks[0], (n, 1), dtype=jnp.float64)
+        u_obs = -1.0 + jax.random.normal(ks[1], (n, 1), dtype=jnp.float64)
+        s_in = jnp.exp(u_in)
         lat0 = jax.random.normal(ks[2], (n, 3), dtype=jnp.float64)
         eps = jax.random.normal(ks[3], (T - 1, n, 3), dtype=jnp.float64)
 
@@ -668,11 +799,11 @@ def _build_jax_lorenz(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, .
             nxt = prev + h * drift + sqrt_h * s_in * e_t
             return nxt, nxt
 
-        _, rest = jax.lax.scan(_step, lat0, eps)  # (T-1, n, 3)
+        _, rest = jax.lax.scan(_step, lat0, eps)
         lat = jnp.concatenate([lat0[:, None, :], jnp.swapaxes(rest, 0, 1)], axis=1).reshape(n, 3 * T)
-        return jnp.concatenate([s_in, s_obs, lat], axis=1)
+        return jnp.concatenate([u_in, u_obs, lat], axis=1)
 
-    return V09JaxTarget("v09_lorenz_bridge", 92, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_lorenz_bridge", 92, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_irt(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -697,13 +828,13 @@ def _build_jax_irt(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]
         logits = stud_ab[s_ids] - q_diff[q_ids] + mean_ab
         return jnp.sum(correct * logits - jax.nn.softplus(logits))
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 2)
         mean_ab = 0.75 + jax.random.normal(ks[0], (n, 1), dtype=jnp.float64)
         rest = jax.random.normal(ks[1], (n, n_s + n_q), dtype=jnp.float64)
         return jnp.concatenate([mean_ab, rest], axis=1)
 
-    return V09JaxTarget("v09_synthetic_irt", 501, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_synthetic_irt", 501, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_lgcp(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -737,10 +868,12 @@ def _build_jax_lgcp(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...
         log_rate = log_extents + log_int
         return jnp.sum(counts * log_rate - jnp.exp(log_rate)) + const_pois
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         ks = jax.random.split(key, 3)
-        amp = jnp.exp(-1.0 + 0.5 * jax.random.normal(ks[0], (n,), dtype=jnp.float64))
-        ls = jnp.exp(-1.0 + 1.0 * jax.random.normal(ks[1], (n,), dtype=jnp.float64))
+        u_amp = -1.0 + 0.5 * jax.random.normal(ks[0], (n,), dtype=jnp.float64)
+        u_ls = -1.0 + 1.0 * jax.random.normal(ks[1], (n,), dtype=jnp.float64)
+        amp = jnp.exp(u_amp)
+        ls = jnp.exp(u_ls)
         z = jax.random.normal(ks[2], (n, N), dtype=jnp.float64)
 
         def _one(a_i: Any, l_i: Any, z_i: Any) -> Any:
@@ -748,9 +881,9 @@ def _build_jax_lgcp(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...
             return mean_log_int + L @ z_i
 
         log_int = jax.vmap(_one)(amp, ls, z)
-        return jnp.concatenate([amp[:, None], ls[:, None], log_int], axis=1)
+        return jnp.concatenate([u_amp[:, None], u_ls[:, None], log_int], axis=1)
 
-    return V09JaxTarget("v09_synthetic_lgcp", 102, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_synthetic_lgcp", 102, specs, logprior, loglik, sample_prior_u)
 
 
 def _build_jax_german_probit(data: dict[str, Any], specs: tuple[ConstrainedParamSpec, ...]) -> V09JaxTarget:
@@ -766,10 +899,10 @@ def _build_jax_german_probit(data: dict[str, Any], specs: tuple[ConstrainedParam
         eta = X @ th
         return jnp.sum(y * jsp.log_ndtr(eta) + (1.0 - y) * jsp.log_ndtr(-eta))
 
-    def sample_prior(key: Any, n: int) -> Any:
+    def sample_prior_u(key: Any, n: int) -> Any:
         return jax.random.normal(key, (n, P), dtype=jnp.float64)
 
-    return V09JaxTarget("v09_german_credit_probit", 25, specs, logprior, loglik, sample_prior)
+    return V09JaxTarget("v09_german_credit_probit", 25, specs, logprior, loglik, sample_prior_u)
 
 
 JAX_TARGET_BUILDERS: dict[str, Callable[[dict[str, Any], tuple[ConstrainedParamSpec, ...]], V09JaxTarget]] = {
@@ -827,18 +960,13 @@ def build_numpyro_model_and_unpacker(case_id: str, data: dict[str, Any]) -> tupl
     dist = import_optional("numpyro.distributions")
 
     if case_id == "v09_pymc_mmm":
-        T = int(data["T"])
         l_max = int(data["l_max"])
         y_s = jnp.asarray(data["y_s"], dtype=jnp.float64)
-        x_sc = np.asarray(data["x_sc"], dtype=np.float64)
+        X_lag_0 = jnp.asarray(data["X_lag_0"], dtype=jnp.float64)
+        X_lag_1 = jnp.asarray(data["X_lag_1"], dtype=jnp.float64)
         C = jnp.asarray(data["C"], dtype=jnp.float64)
         F = jnp.asarray(data["F"], dtype=jnp.float64)
         prior_sigma = jnp.asarray(data["prior_sigma"], dtype=jnp.float64)
-        X_lag = np.zeros((2, T, l_max), dtype=np.float64)
-        for c in range(2):
-            for lag in range(l_max):
-                X_lag[c, lag:, lag] = x_sc[: T - lag, c]
-        X_lag_j = jnp.asarray(X_lag, dtype=jnp.float64)
         lags = jnp.arange(l_max, dtype=jnp.float64)
 
         def model() -> None:
@@ -849,8 +977,8 @@ def build_numpyro_model_and_unpacker(case_id: str, data: dict[str, Any]) -> tupl
             gamma_c = numpyro.sample("gamma_control", dist.Normal(jnp.zeros(3), 0.05))
             gamma_f = numpyro.sample("gamma_fourier", dist.Laplace(jnp.zeros(4), 0.2))
             sigma = numpyro.sample("sigma", dist.HalfNormal(6.0))
-            a0 = X_lag_j[0] @ (alpha[0] ** lags)
-            a1 = X_lag_j[1] @ (alpha[1] ** lags)
+            a0 = X_lag_0 @ (alpha[0] ** lags)
+            a1 = X_lag_1 @ (alpha[1] ** lags)
             m0 = beta[0] * jnp.tanh(0.5 * lam[0] * a0)
             m1 = beta[1] * jnp.tanh(0.5 * lam[1] * a1)
             mu = intercept + m0 + m1 + C @ gamma_c + F @ gamma_f
@@ -953,8 +1081,7 @@ def build_numpyro_model_and_unpacker(case_id: str, data: dict[str, Any]) -> tupl
         n_late = jnp.asarray(data["n_late"], dtype=jnp.float64)
         sum_y_early = jnp.asarray(data["sum_y_early"], dtype=jnp.float64)
         sum_y_late = jnp.asarray(data["sum_y_late"], dtype=jnp.float64)
-        obs_counts = jnp.asarray(data["obs_counts"], dtype=jnp.float64)
-        const_pois = float(-np.sum(np.asarray(jsp.gammaln(obs_counts + 1.0))))
+        const_pois = float(data["const_pois"])
         log_prior_s = -math.log(float(T))
 
         def model() -> None:
@@ -1078,7 +1205,6 @@ def build_numpyro_model_and_unpacker(case_id: str, data: dict[str, Any]) -> tupl
             s_in = numpyro.sample("innovation_noise_scale", dist.LogNormal(0.0, 2.0))
             s_obs = numpyro.sample("observation_noise_scale", dist.LogNormal(0.0, 2.0))
             locs = numpyro.sample("locs", dist.Normal(jnp.zeros(T), s_in))
-            # Correct shifted AR(1) prior: adjust locs[1:] from N(0, s_in) to N(locs[:-1], s_in)
             numpyro.factor(
                 "random_walk_shift",
                 jnp.sum(dist.Normal(locs[:-1], s_in).log_prob(locs[1:]) - dist.Normal(0.0, s_in).log_prob(locs[1:])),

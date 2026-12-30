@@ -1,20 +1,19 @@
 // v09_pymc_jax #12: SyntheticLogGaussianCoxProcess 2D Matern-3/2 (D=102, Apache-2.0 TFP inference_gym)
-model v09_synthetic_lgcp[seq N = 100](
-    dist_mat: real[N, N],
+model v09_synthetic_lgcp[seq N = 100, seq CoordDim = 2](
+    coords: real[N, CoordDim],
     log_extents: real[N],
     counts: int[N],
     mean_log_intensity: real
 ) {
-    amplitude: positive ~ lognormal(-1.0, 0.5)
-    length_scale: positive ~ lognormal(-1.0, 1.0)
+    amplitude: positive ~ log_normal(-1.0, 0.5)
+    length_scale: positive ~ log_normal(-1.0, 1.0)
 
     a = amplitude + 0.001
     ell = length_scale + 0.001
-    u = 1.7320508075688772 * dist_mat / ell
-    K = (a * a) * (1.0 + u) * exp(-u) + 1e-6 * eye(N)
-    L = cholesky(K)
+    cov = matern32(coords, a, ell) + diag(1e-6, N)
+    mu = mean_log_intensity * ones(N)
 
-    log_intensity: real[N] ~ mv_normal_chol(mean_log_intensity * ones(N), L)
+    log_intensity: real[N] ~ mv_normal(mu, cov)
     plate i in N {
         observe counts[i] ~ poisson_log(log_extents[i] + log_intensity[i])
     }

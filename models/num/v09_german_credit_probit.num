@@ -1,11 +1,27 @@
 // v09_pymc_jax #13: GermanCreditNumericProbitRegression (D=25, Apache-2.0 / UCI CC-BY-4.0)
 model v09_german_credit_probit[N, seq P = 25](
     X: real[N, P],
-    y: int[N]
+    y: real[N]
 ) {
     weights: real[P] ~ normal(0.0, 1.0)
     eta = X @ weights
     plate n in N {
-        potential(weights) += select(y[n] == 1, std_normal_lcdf(eta[n]), std_normal_lcdf(-eta[n]))
+        z_pos = eta[n]
+        z_neg = -eta[n]
+        iz2_pos = 1.0 / (z_pos * z_pos)
+        iz2_neg = 1.0 / (z_neg * z_neg)
+        lp_pos = select(
+            z_pos >= -20.0,
+            log(normal_cdf(z_pos)),
+            -0.5 * z_pos * z_pos - 0.9189385332046727 - log(-z_pos)
+                + log(1.0 - iz2_pos * (1.0 - iz2_pos * (3.0 - iz2_pos * (15.0 - iz2_pos * (105.0 - iz2_pos * 945.0)))))
+        )
+        lp_neg = select(
+            z_neg >= -20.0,
+            log(normal_cdf(z_neg)),
+            -0.5 * z_neg * z_neg - 0.9189385332046727 - log(-z_neg)
+                + log(1.0 - iz2_neg * (1.0 - iz2_neg * (3.0 - iz2_neg * (15.0 - iz2_neg * (105.0 - iz2_neg * 945.0)))))
+        )
+        potential(weights) += y[n] * lp_pos + (1.0 - y[n]) * lp_neg
     }
 }
