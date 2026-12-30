@@ -23,12 +23,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
@@ -46,10 +46,93 @@ PARITY_REPORT_SCHEMA = "apin.cross_ppl_importer_parity_report.v1"
 DEFAULT_PARITY_TOL = 1e-10
 VALID_IMPORTERS: tuple[str, ...] = ("import-stan", "import-pymc", "import-numpyro")
 VALID_CORPORA: tuple[str, ...] = ("stan", "v09_pymc_jax")
+VALID_PORTED_STATUSES: frozenset[str] = frozenset({"ok", "unsupported", "mismatch"})
+
+# Independent Stan eval corpus inventory (31 models paired with `.num` twins in `models/num/`).
+# Checked against `models/num/parity_receipts.json` AND `models/num/*.num` on disk so receipts
+# can never silently drop models or contain duplicates.
+STAN_CORPUS_CASE_TO_MODEL: Mapping[str, str] = {
+    # 8 posteriordb shipped-reference models
+    "pdb_eight_schools_centered": "eight_schools_centered",
+    "pdb_eight_schools_noncentered": "eight_schools_noncentered",
+    "pdb_blr": "blr",
+    "pdb_gp_regr": "gp_regr",
+    "pdb_garch11": "garch11",
+    "pdb_low_dim_gauss_mix": "low_dim_gauss_mix",
+    "pdb_arma11": "arma11",
+    "pdb_lotka_volterra": "lotka_volterra",
+    # 6 frontier dev models
+    "exact_bimodal_2d": "exact_bimodal_2d",
+    "exact_multimodal_4d": "exact_multimodal_4d",
+    "exact_student_t_4d": "exact_student_t_4d",
+    "exact_funnel_10d": "exact_funnel_10d",
+    "ill_cond_gaussian_100d": "ill_cond_gaussian_100d",
+    "student_t_mix_10d": "student_t_mix_10d",
+    # 4 v0.8 promoted hierarchical / spatial / GLM models
+    "pdb_diamonds": "diamonds",
+    "pdb_radon_variable_intercept_slope_noncentered": "radon_variable_intercept_slope_noncentered",
+    "radon_varying_slopes": "radon_varying_slopes",
+    "pdb_bym2_offset_only": "bym2_offset_only",
+    # 6 friends_v06 native .num twins
+    "friends_hmm_regime": "friends_hmm_regime",
+    "friends_weibull_survival": "friends_weibull_survival",
+    "friends_meas_error_missing": "friends_meas_error_missing",
+    "friends_mrp_crossed_logistic": "friends_mrp_crossed_logistic",
+    "friends_horseshoe_sparse": "friends_horseshoe_sparse",
+    "friends_dyadic_network": "friends_dyadic_network",
+    # 7 v0.8 Phase 2 orthogonal models
+    "pdb_varying_intercepts": "varying_intercepts",
+    "pdb_stochastic_volatility": "stochastic_volatility",
+    "pdb_roaches_zinb": "roaches_zinb",
+    "pdb_r2d2m2_multilevel": "r2d2m2_multilevel",
+    "pdb_gdsem_heteroscedastic": "gdsem_heteroscedastic",
+    "pdb_mv_regression_lkj": "mv_regression_lkj",
+    "pdb_multinomial_hier": "multinomial_hier",
+}
+
+# Non-v09 `.num` files in `models/num/` that are explicitly outside the 31-model Stan parity corpus.
+EXPLICITLY_EXCLUDED_NON_CORPUS_NUM_MODELS: frozenset[str] = frozenset({"pilots"})
+
+# Explicit allowlist of corpus case_ids whose `.stan` source is embedded in Python rather than
+# checked into `models/*.stan` or `models/frontier/*/model.stan`. Every other model MUST have
+# its checked-in `.stan` file on disk (missing -> hard fail).
+EMBEDDED_STAN_CASE_IDS: frozenset[str] = frozenset(
+    {
+        "radon_varying_slopes",
+        "friends_hmm_regime",
+        "friends_weibull_survival",
+        "friends_meas_error_missing",
+        "friends_mrp_crossed_logistic",
+        "friends_horseshoe_sparse",
+        "friends_dyadic_network",
+    }
+)
+
+# Explicit allowlist of corpus case_ids whose data JSON is fetched from posteriordb or generated
+# synthetically at verification time rather than shipped in `models/data/` or `models/frontier/`.
+# Every other model MUST have its shipped data JSON file on disk (missing -> hard fail).
+FETCHED_OR_GENERATED_DATA_CASE_IDS: frozenset[str] = frozenset(
+    {
+        "pdb_diamonds",
+        "pdb_radon_variable_intercept_slope_noncentered",
+        "radon_varying_slopes",
+        "pdb_bym2_offset_only",
+        "friends_hmm_regime",
+        "friends_weibull_survival",
+        "friends_meas_error_missing",
+        "friends_mrp_crossed_logistic",
+        "friends_horseshoe_sparse",
+        "friends_dyadic_network",
+    }
+)
 
 ImporterName = Literal["import-stan", "import-pymc", "import-numpyro"]
 CorpusName = Literal["stan", "v09_pymc_jax"]
 CheckStatus = Literal["pass", "unsupported", "mismatch", "error", "skipped"]
+
+
+class BrokenOptionalBindingError(RuntimeError):
+    """Raised when an installed optional PPL or `numenomics` Python binding fails to import cleanly."""
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +249,7 @@ class RatchetViolation:
     importer: str
     case_id: str
     message: str
+    source: str = "live"
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -178,6 +262,7 @@ class ImporterParityReport:
     mode: str
     schema: str = PARITY_REPORT_SCHEMA
     available_tools: dict[str, Any] = field(default_factory=dict)
+    tool_errors: list[str] = field(default_factory=list)
     manifest_problems: list[str] = field(default_factory=list)
     receipt_problems: list[str] = field(default_factory=list)
     backend_rows: list[BackendParityRow] = field(default_factory=list)
@@ -188,7 +273,8 @@ class ImporterParityReport:
     @property
     def passed(self) -> bool:
         return (
-            not self.manifest_problems
+            not self.tool_errors
+            and not self.manifest_problems
             and not self.receipt_problems
             and not self.ratchet_violations
             and all(r.passed for r in self.backend_rows)
@@ -215,6 +301,7 @@ class ImporterParityReport:
             "mode": self.mode,
             "passed": self.passed,
             "available_tools": dict(self.available_tools),
+            "tool_errors": list(self.tool_errors),
             "importer_summary": self.importer_summary(),
             "manifest_problems": list(self.manifest_problems),
             "receipt_problems": list(self.receipt_problems),
@@ -230,6 +317,7 @@ class ImporterParityReport:
             "",
             f"- **Status:** {'PASS' if self.passed else 'FAIL'} (`mode={self.mode}`)",
             f"- **Tools:** {', '.join(f'`{k}={v}`' for k, v in sorted(self.available_tools.items())) or 'none'}",
+            f"- **Tool errors:** {len(self.tool_errors)}",
             f"- **Manifest problems:** {len(self.manifest_problems)}",
             f"- **Receipt drift problems:** {len(self.receipt_problems)}",
             f"- **Ratchet violations:** {len(self.ratchet_violations)}",
@@ -270,14 +358,16 @@ class ImporterParityReport:
                     f"{sum(1 for r in grp if r.passed)} | {w_lp} | {w_g} |"
                 )
 
-        if self.manifest_problems or self.receipt_problems or self.ratchet_violations:
+        if self.tool_errors or self.manifest_problems or self.receipt_problems or self.ratchet_violations:
             lines.extend(["", "### Failures"])
+            for p in self.tool_errors:
+                lines.append(f"- **Tool error:** {p}")
             for p in self.manifest_problems:
                 lines.append(f"- **Manifest:** {p}")
             for p in self.receipt_problems:
                 lines.append(f"- **Receipt drift:** {p}")
             for v in self.ratchet_violations:
-                lines.append(f"- **Ratchet ({v.kind})** `{v.importer}` / `{v.case_id}`: {v.message}")
+                lines.append(f"- **Ratchet ({v.kind}, {v.source})** `{v.importer}` / `{v.case_id}`: {v.message}")
 
         return "\n".join(lines) + "\n"
 
@@ -294,11 +384,9 @@ def load_expected_importer_gaps(path: str | Path = EXPECTED_GAPS_PATH) -> tuple[
     return doc, gaps
 
 
-def _stan_corpus_case_ids(receipts_path: Path = STAN_PARITY_RECEIPTS_PATH) -> set[str]:
-    if not receipts_path.is_file():
-        return set()
-    doc = json.loads(receipts_path.read_text(encoding="utf-8"))
-    return {str(r["case_id"]) for r in doc.get("receipts", ())}
+def expected_stan_corpus_case_ids() -> set[str]:
+    """Return the independent expected Stan eval corpus case IDs (not derived from receipts)."""
+    return set(STAN_CORPUS_CASE_TO_MODEL.keys())
 
 
 def validate_expected_importer_gaps(
@@ -316,7 +404,7 @@ def validate_expected_importer_gaps(
         problems.append(f"importers list must equal {list(VALID_IMPORTERS)!r}, got {doc.get('importers')!r}")
 
     if stan_case_ids is None:
-        stan_case_ids = _stan_corpus_case_ids()
+        stan_case_ids = expected_stan_corpus_case_ids()
     if v09_case_ids is None:
         from .v09_pymc_jax import V09_CASE_IDS
 
@@ -370,6 +458,7 @@ def evaluate_importer_ratchet(
     expected_gaps: Sequence[ExpectedImporterGap],
     *,
     full_corpus_importers: Sequence[str] = (),
+    source: str = "live",
 ) -> list[RatchetViolation]:
     """Enforce the strict bidirectional ratchet over evaluated importer rows.
 
@@ -396,6 +485,7 @@ def evaluate_importer_ratchet(
         k = (row.importer, row.case_id)
         seen_keys.add(k)
         gap = gap_map.get(k)
+        row_source = row.source or source
 
         if row.status == "mismatch":
             violations.append(
@@ -407,6 +497,7 @@ def evaluate_importer_ratchet(
                         f"importer emitted .num that failed parity (lp_rel={row.max_lp_rel_err}, "
                         f"grad_rel={row.max_grad_rel_err}, error={row.error!r})"
                     ),
+                    source=row_source,
                 )
             )
             continue
@@ -423,6 +514,7 @@ def evaluate_importer_ratchet(
                             f"(lp_rel={row.max_lp_rel_err}, grad_rel={row.max_grad_rel_err}); "
                             "remove it from apin_eval/expected_importer_gaps.json to tighten the ratchet!"
                         ),
+                        source=row_source,
                     )
                 )
             continue
@@ -437,6 +529,7 @@ def evaluate_importer_ratchet(
                     message=(
                         f"passing model regressed with status={row.status!r}: {row.error or 'no error text'}"
                     ),
+                    source=row_source,
                 )
             )
         elif row.status != "unsupported":
@@ -449,6 +542,7 @@ def evaluate_importer_ratchet(
                         f"tracked gap ({gap.category}) crashed with status={row.status!r} instead of clean "
                         f"unsupported refusal: {row.error!r}"
                     ),
+                    source=row_source,
                 )
             )
         elif not gap.matches_error(row.error):
@@ -461,6 +555,7 @@ def evaluate_importer_ratchet(
                         f"tracked gap ({gap.category}) refused with unexpected error {row.error!r}; "
                         f"expected substring {gap.error_pattern!r}"
                     ),
+                    source=row_source,
                 )
             )
 
@@ -473,6 +568,7 @@ def evaluate_importer_ratchet(
                         importer=gap.importer,
                         case_id=gap.case_id,
                         message="tracked gap was not evaluated during full-corpus run",
+                        source=source,
                     )
                 )
 
@@ -488,9 +584,46 @@ def _sha256_prefix16(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
-def _stan_file_paths_for_receipt(receipt: Mapping[str, Any], root: Path = ROOT) -> tuple[Path | None, Path | None, Path | None]:
+def _sha256_text_prefix16(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_non_negative_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _within_strict_rel_tol(max_lp_rel: float | None, max_grad_rel: float | None, tol: float) -> bool:
+    """Verify both reported relative errors are finite and strictly `<= tol` (no loose additive slack)."""
+    return (
+        max_lp_rel is not None
+        and max_grad_rel is not None
+        and _is_finite_number(max_lp_rel)
+        and _is_finite_number(max_grad_rel)
+        and float(max_lp_rel) <= float(tol)
+        and float(max_grad_rel) <= float(tol)
+    )
+
+
+def _embedded_stan_source(case_id: str) -> str | None:
+    if case_id == "radon_varying_slopes":
+        vp_mod = _load_verify_stan_module()
+        return str(vp_mod._RADON_VARYING_SLOPES_STAN)
+    if case_id.startswith("friends_"):
+        from .friends_v06 import FRIENDS_V06_STAN_PROGRAMS
+
+        return FRIENDS_V06_STAN_PROGRAMS.get(case_id)
+    return None
+
+
+def _stan_file_paths_for_receipt(
+    receipt: Mapping[str, Any],
+    root: Path = ROOT,
+) -> tuple[Path | None, Path | None, Path | None]:
     """Resolve checked-in `.stan`, `.num`, and shipped `.json` data paths for a receipt."""
-    case_id = str(receipt["case_id"])
     model = str(receipt["model"])
     num_path = root / "models" / "num" / f"{model}.num"
     if not num_path.is_file():
@@ -527,8 +660,10 @@ def verify_stan_receipts_integrity(
     expected_gaps: Sequence[ExpectedImporterGap],
     root: Path = ROOT,
     tol: float = DEFAULT_PARITY_TOL,
+    expected_case_ids: set[str] | None = None,
+    check_corpus_coverage: bool = True,
 ) -> tuple[list[str], list[BackendParityRow], list[ImporterCheckRow]]:
-    """Verify zero model drift in `models/num/parity_receipts.json` and build offline Stan rows."""
+    """Verify zero model drift, unique/complete coverage, and field consistency in `parity_receipts.json`."""
     problems: list[str] = []
     backend_rows: list[BackendParityRow] = []
     importer_rows: list[ImporterCheckRow] = []
@@ -546,32 +681,68 @@ def verify_stan_receipts_integrity(
     if int(doc.get("n_passed", -1)) != len(receipts):
         problems.append(f"parity_receipts.json n_passed={doc.get('n_passed')} != {len(receipts)}")
 
-    for r in receipts:
-        cid = str(r["case_id"])
-        r_tol = float(r.get("tol", tol))
-        if r_tol > tol:
-            problems.append(f"{cid}: receipt tolerance {r_tol:.2e} exceeds CI gate {tol:.2e}")
+    seen_case_ids: set[str] = set()
+    seen_models: set[str] = set()
 
-        # Verify exact c_trunc_nats accounting (zero silent fudge!)
-        c_count = int(r.get("c_trunc_count", 0))
-        c_nats = float(r.get("c_trunc_nats", 0.0))
-        expected_nats = c_count * math.log(2.0)
-        if not math.isclose(c_nats, expected_nats, rel_tol=0.0, abs_tol=1e-12):
-            problems.append(
-                f"{cid}: c_trunc_nats={c_nats!r} != c_trunc_count({c_count}) * ln(2) ({expected_nats!r})"
-            )
+    for idx, r in enumerate(receipts):
+        cid = str(r.get("case_id") or "")
+        model = str(r.get("model") or "")
+        if not cid:
+            problems.append(f"receipt[{idx}]: missing case_id")
+            continue
+        if cid in seen_case_ids:
+            problems.append(f"{cid}: duplicate receipt case_id in parity_receipts.json")
+            continue
+        seen_case_ids.add(cid)
+        if not model:
+            problems.append(f"{cid}: missing model field in receipt")
+        elif model in seen_models:
+            problems.append(f"{cid}: duplicate receipt model name {model!r}")
+        else:
+            seen_models.add(model)
 
-        lp_rel = float(r["max_lp_rel_err"])
-        g_rel = float(r["max_grad_rel_err"])
-        th_err = float(r["max_theta_err"])
+        # Require explicit finite tolerance
+        if "tol" not in r or not _is_finite_number(r["tol"]) or float(r["tol"]) <= 0.0:
+            problems.append(f"{cid}: missing or invalid receipt `tol`: {r.get('tol')!r}")
+            r_tol = math.inf
+        else:
+            r_tol = float(r["tol"])
+            if r_tol > tol:
+                problems.append(f"{cid}: receipt tolerance {r_tol:.2e} exceeds CI gate {tol:.2e}")
+
+        # Strict truncation-field accounting: require explicit finite fields + exact IEEE-754 ULP match
+        if "c_trunc_count" not in r or not _is_non_negative_int(r["c_trunc_count"]):
+            problems.append(f"{cid}: missing or invalid `c_trunc_count`: {r.get('c_trunc_count')!r}")
+            c_count = -1
+        else:
+            c_count = int(r["c_trunc_count"])
+
+        if "c_trunc_nats" not in r or not _is_finite_number(r["c_trunc_nats"]):
+            problems.append(f"{cid}: missing or invalid `c_trunc_nats`: {r.get('c_trunc_nats')!r}")
+            c_nats = math.nan
+        else:
+            c_nats = float(r["c_trunc_nats"])
+
+        if c_count >= 0 and math.isfinite(c_nats):
+            expected_nats = c_count * math.log(2.0)
+            ulp_tol = 4.0 * math.ulp(max(1.0, abs(expected_nats)))
+            if abs(c_nats - expected_nats) > ulp_tol:
+                problems.append(
+                    f"{cid}: c_trunc_nats={c_nats!r} != c_trunc_count({c_count}) * ln(2) "
+                    f"({expected_nats!r}, ulp_tol={ulp_tol:.3e})"
+                )
+
+        # Core numerical parity fields
+        lp_rel = float(r["max_lp_rel_err"]) if _is_finite_number(r.get("max_lp_rel_err")) else math.inf
+        g_rel = float(r["max_grad_rel_err"]) if _is_finite_number(r.get("max_grad_rel_err")) else math.inf
+        th_err = float(r["max_theta_err"]) if _is_finite_number(r.get("max_theta_err")) else math.inf
         passed = (
             bool(r.get("passed"))
-            and math.isfinite(lp_rel)
-            and lp_rel <= tol
-            and math.isfinite(g_rel)
-            and g_rel <= tol
+            and _within_strict_rel_tol(lp_rel, g_rel, tol)
             and math.isfinite(th_err)
             and th_err <= 1e-11
+            and c_count >= 0
+            and math.isfinite(c_nats)
         )
         if not passed:
             problems.append(
@@ -579,24 +750,45 @@ def verify_stan_receipts_integrity(
                 f"lp_rel={lp_rel:.3e}, grad_rel={g_rel:.3e}, theta={th_err:.3e})"
             )
 
-        # Verify cryptographic SHA-256 prefixes against checked-in files on disk (zero drift!)
+        # Verify cryptographic SHA-256 prefixes against required files on disk (never silently skip!)
         stan_p, num_p, data_p = _stan_file_paths_for_receipt(r, root=root)
         if num_p is None:
-            problems.append(f"{cid}: missing checked-in native .num file models/num/{r['model']}.num")
+            problems.append(f"{cid}: missing required checked-in native .num file models/num/{model}.num")
         elif _sha256_prefix16(num_p) != str(r.get("num_sha256")):
             problems.append(
                 f"{cid}: native .num SHA-256 drift ({num_p.name}: disk={_sha256_prefix16(num_p)} "
                 f"!= receipt={r.get('num_sha256')}); re-run verify_num_bridgestan_parity.py"
             )
-        if stan_p is not None and _sha256_prefix16(stan_p) != str(r.get("stan_sha256")):
+
+        if stan_p is not None:
+            if _sha256_prefix16(stan_p) != str(r.get("stan_sha256")):
+                problems.append(
+                    f"{cid}: .stan SHA-256 drift ({stan_p.name}: disk={_sha256_prefix16(stan_p)} "
+                    f"!= receipt={r.get('stan_sha256')}); re-run verify_num_bridgestan_parity.py"
+                )
+        elif cid in EMBEDDED_STAN_CASE_IDS:
+            emb_src = _embedded_stan_source(cid)
+            if emb_src is None:
+                problems.append(f"{cid}: embedded .stan source not found in repository")
+            elif _sha256_text_prefix16(emb_src) != str(r.get("stan_sha256")):
+                problems.append(
+                    f"{cid}: embedded .stan SHA-256 drift (src={_sha256_text_prefix16(emb_src)} "
+                    f"!= receipt={r.get('stan_sha256')}); re-run verify_num_bridgestan_parity.py"
+                )
+        else:
             problems.append(
-                f"{cid}: .stan SHA-256 drift ({stan_p.name}: disk={_sha256_prefix16(stan_p)} "
-                f"!= receipt={r.get('stan_sha256')}); re-run verify_num_bridgestan_parity.py"
+                f"{cid}: missing required checked-in .stan file (models/{model}.stan or models/frontier/{model}/model.stan)"
             )
-        if data_p is not None and _sha256_prefix16(data_p) != str(r.get("data_sha256")):
+
+        if data_p is not None:
+            if _sha256_prefix16(data_p) != str(r.get("data_sha256")):
+                problems.append(
+                    f"{cid}: data JSON SHA-256 drift ({data_p.name}: disk={_sha256_prefix16(data_p)} "
+                    f"!= receipt={r.get('data_sha256')}); re-run verify_num_bridgestan_parity.py"
+                )
+        elif cid not in FETCHED_OR_GENERATED_DATA_CASE_IDS:
             problems.append(
-                f"{cid}: data JSON SHA-256 drift ({data_p.name}: disk={_sha256_prefix16(data_p)} "
-                f"!= receipt={r.get('data_sha256')}); re-run verify_num_bridgestan_parity.py"
+                f"{cid}: missing required shipped data JSON file (not in FETCHED_OR_GENERATED_DATA_CASE_IDS allowlist)"
             )
 
         backend_rows.append(
@@ -610,30 +802,56 @@ def verify_stan_receipts_integrity(
                 max_lp_rel_err=lp_rel,
                 max_grad_rel_err=g_rel,
                 max_theta_err=th_err,
-                c_trunc_nats=c_nats,
+                c_trunc_nats=c_nats if math.isfinite(c_nats) else 0.0,
                 n_points=int(r.get("n_probes", 0)),
                 tol=tol,
                 source="receipt",
             )
         )
 
-        p_status_raw = str(r.get("ported_status") or "unsupported")
+        # Strict validation of `ported_*` fields: reject missing/unknown status and contradictory combinations
+        p_status_raw = r.get("ported_status")
         p_lp = r.get("ported_max_lp_rel_err")
         p_g = r.get("ported_max_grad_rel_err")
+        p_dim = r.get("ported_reduced_dim")
         p_err = r.get("ported_error")
-        if p_status_raw == "ok":
-            p_ok = (
-                p_lp is not None
-                and p_g is not None
-                and math.isfinite(float(p_lp))
-                and math.isfinite(float(p_g))
-                and float(p_lp) <= tol
-                and float(p_g) <= tol
-            )
-            imp_status: CheckStatus = "pass" if p_ok else "mismatch"
+
+        imp_status: CheckStatus
+        imp_error: str | None = str(p_err) if p_err is not None else None
+        if not isinstance(p_status_raw, str) or p_status_raw not in VALID_PORTED_STATUSES:
+            problems.append(f"{cid}: missing or invalid `ported_status`: {p_status_raw!r}")
+            imp_status = "mismatch"
+            imp_error = f"invalid ported_status: {p_status_raw!r}"
+        elif p_status_raw == "ok":
+            contradictory = p_err is not None and str(p_err).strip() != ""
+            dim_ok = _is_non_negative_int(p_dim) and int(p_dim) >= 1
+            err_ok = _within_strict_rel_tol(p_lp, p_g, tol)
+            if contradictory or not dim_ok or not err_ok:
+                problems.append(
+                    f"{cid}: contradictory/invalid `ported_status='ok'` receipt "
+                    f"(lp={p_lp!r}, grad={p_g!r}, dim={p_dim!r}, err={p_err!r})"
+                )
+                imp_status = "mismatch"
+                imp_error = f"invalid ported_status='ok' receipt (lp={p_lp!r}, grad={p_g!r}, err={p_err!r})"
+            else:
+                imp_status = "pass"
         elif p_status_raw == "unsupported":
-            imp_status = "unsupported"
-        else:
+            has_numeric_ported = any(val is not None for val in (p_lp, p_g, p_dim))
+            has_reason = isinstance(p_err, str) and bool(p_err.strip())
+            if has_numeric_ported or not has_reason:
+                problems.append(
+                    f"{cid}: contradictory `ported_status='unsupported'` receipt "
+                    f"(lp={p_lp!r}, grad={p_g!r}, dim={p_dim!r}, err={p_err!r})"
+                )
+                imp_status = "mismatch"
+                imp_error = (
+                    f"contradictory ported_status='unsupported' receipt "
+                    f"(lp={p_lp!r}, grad={p_g!r}, dim={p_dim!r}, err={p_err!r})"
+                )
+            else:
+                imp_status = "unsupported"
+        else:  # "mismatch"
+            problems.append(f"{cid}: receipt records `ported_status='mismatch'`: {p_err!r}")
             imp_status = "mismatch"
 
         importer_rows.append(
@@ -642,14 +860,37 @@ def verify_stan_receipts_integrity(
                 corpus="stan",
                 case_id=cid,
                 status=imp_status,
-                max_lp_rel_err=float(p_lp) if p_lp is not None else None,
-                max_grad_rel_err=float(p_g) if p_g is not None else None,
+                max_lp_rel_err=float(p_lp) if _is_finite_number(p_lp) else None,
+                max_grad_rel_err=float(p_g) if _is_finite_number(p_g) else None,
                 n_points=4 if imp_status == "pass" else 0,
                 tol=tol,
-                error=str(p_err) if p_err is not None else None,
+                error=imp_error,
                 source="receipt",
             )
         )
+
+    # Independent corpus completeness check
+    if check_corpus_coverage:
+        exp_ids = expected_stan_corpus_case_ids() if expected_case_ids is None else set(expected_case_ids)
+        missing_ids = sorted(exp_ids - seen_case_ids)
+        extra_ids = sorted(seen_case_ids - exp_ids)
+        if missing_ids:
+            problems.append(f"parity_receipts.json missing required Stan corpus receipt(s): {missing_ids}")
+        if extra_ids:
+            problems.append(f"parity_receipts.json contains unexpected non-corpus receipt(s): {extra_ids}")
+
+        num_dir = root / "models" / "num"
+        if num_dir.is_dir():
+            on_disk_stan_models = {
+                p.stem
+                for p in num_dir.glob("*.num")
+                if not p.stem.startswith("v09_") and p.stem not in EXPLICITLY_EXCLUDED_NON_CORPUS_NUM_MODELS
+            }
+            unreceipted_num = sorted(on_disk_stan_models - seen_models)
+            if unreceipted_num:
+                problems.append(
+                    f"models/num/*.num contains unreceipted Stan model(s) not in parity_receipts.json: {unreceipted_num}"
+                )
 
     return problems, backend_rows, importer_rows
 
@@ -659,55 +900,151 @@ def verify_stan_receipts_integrity(
 # ---------------------------------------------------------------------------
 
 
+def _is_module_available(name: str) -> bool:
+    """Return True if module `name` is importable, False if absent, and raise on broken installs."""
+    top = name.split(".", 1)[0]
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError as exc:
+        if exc.name in (name, top):
+            return False
+        raise BrokenOptionalBindingError(
+            f"optional module {name!r} has a broken dependency {exc.name!r}: {exc}"
+        ) from exc
+    except Exception as exc:
+        raise BrokenOptionalBindingError(
+            f"optional module {name!r} failed spec discovery ({type(exc).__name__}): {exc}"
+        ) from exc
+
+
+def _package_version_label(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except Exception:
+        return None
+
+
 def discover_numenomics_py_bindings(extra_path: str | Path | None = None) -> dict[str, Any] | None:
     """Locate `numenomics` Python importer callables (`from_pymc`, `from_numpyro`, `export_num`).
 
-    Checks:
-    1. Already-importable `numenomics` package with `from_pymc` and `from_numpyro`.
-    2. Explicit `extra_path` or `APIN_NUMENOMICS_PY_PATH` env var.
-    3. Sibling workspace `../numenomics/bindings/numenomics-py` (read-only import).
+    Distinguishes missing optional bindings (returns `None`) from broken installed bindings
+    (raises `BrokenOptionalBindingError`).
     """
-    candidates: list[Path | None] = [None]
+    candidates: list[tuple[Path | None, str]] = [(None, "installed")]
     if extra_path is not None:
-        candidates.append(Path(extra_path))
+        candidates.append((Path(extra_path), "configured"))
     env_p = (os.environ.get("APIN_NUMENOMICS_PY_PATH") or "").strip()
     if env_p:
-        candidates.append(Path(env_p))
-    candidates.append(ROOT.parent / "numenomics" / "bindings" / "numenomics-py")
+        candidates.append((Path(env_p), "env"))
+    candidates.append((ROOT.parent / "numenomics" / "bindings" / "numenomics-py", "workspace"))
 
-    for cand in candidates:
-        added = False
+    for cand, origin in candidates:
+        added_str: str | None = None
         if cand is not None:
             if not (cand / "numenomics" / "import_pymc.py").is_file():
                 continue
             cand_str = str(cand.resolve())
             if cand_str not in sys.path:
                 sys.path.insert(0, cand_str)
-                added = True
+                added_str = cand_str
         try:
             mod = importlib.import_module("numenomics")
-            if all(hasattr(mod, attr) for attr in ("from_pymc", "from_numpyro", "export_num")):
-                return {
-                    "from_pymc": getattr(mod, "from_pymc"),
-                    "from_numpyro": getattr(mod, "from_numpyro"),
-                    "export_num": getattr(mod, "export_num"),
-                    "unsupported_numpyro_error": getattr(mod, "UnsupportedNumPyroModelError", NotImplementedError),
-                    "path": getattr(mod, "__file__", str(cand or "installed")),
-                }
-            # Namespace package shadowing (e.g. directory named `numenomics` without bindings): retry next candidate.
-            if added:
-                sys.modules.pop("numenomics", None)
-        except Exception:
-            if added:
-                sys.modules.pop("numenomics", None)
+        except ModuleNotFoundError as exc:
+            if added_str is not None and added_str in sys.path:
+                sys.path.remove(added_str)
+            sys.modules.pop("numenomics", None)
+            if exc.name == "numenomics":
+                # Not installed at this candidate; try next candidate.
+                continue
+            # Missing transitive dependency inside an installed/present `numenomics` binding -> broken!
+            raise BrokenOptionalBindingError(
+                f"broken numenomics Python binding ({origin}): missing dependency {exc.name!r}: {exc}"
+            ) from exc
+        except Exception as exc:
+            if added_str is not None and added_str in sys.path:
+                sys.path.remove(added_str)
+            sys.modules.pop("numenomics", None)
+            raise BrokenOptionalBindingError(
+                f"broken numenomics Python binding ({origin}) failed to import ({type(exc).__name__}): {exc}"
+            ) from exc
+
+        if all(hasattr(mod, attr) for attr in ("from_pymc", "from_numpyro", "export_num")):
+            ver = getattr(mod, "__version__", None) or _package_version_label("numenomics")
+            return {
+                "from_pymc": getattr(mod, "from_pymc"),
+                "from_numpyro": getattr(mod, "from_numpyro"),
+                "export_num": getattr(mod, "export_num"),
+                "unsupported_numpyro_error": getattr(mod, "UnsupportedNumPyroModelError", NotImplementedError),
+                "origin": origin,
+                "version": str(ver) if ver else None,
+            }
+
+        # Distinguish an empty namespace directory (`__file__ is None`, e.g. repo root `numenomics/`)
+        # from a real broken/incomplete `numenomics` package with a `__file__`.
+        mod_file = getattr(mod, "__file__", None)
+        if added_str is not None and added_str in sys.path:
+            sys.path.remove(added_str)
+        sys.modules.pop("numenomics", None)
+        if mod_file is not None:
+            missing_attrs = [a for a in ("from_pymc", "from_numpyro", "export_num") if not hasattr(mod, a)]
+            raise BrokenOptionalBindingError(
+                f"broken numenomics Python binding ({origin}): missing required exports {missing_attrs}"
+            )
     return None
 
 
-def _is_module_available(name: str) -> bool:
+def resolve_runtime_tools(
+    *,
+    num_bench: Path | None = None,
+    numenomics_py_path: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve runtime tool paths/bindings (internal; contains local paths, do not serialize to reports)."""
+    from ._v09_num_native import find_num_bench
+
+    bench = find_num_bench() if num_bench is None else (Path(num_bench) if Path(num_bench).is_file() else None)
+    bindings = discover_numenomics_py_bindings(numenomics_py_path)
+    has_bridgestan = _is_module_available("bridgestan")
+    has_pymc = _is_module_available("pymc") and _is_module_available("pytensor")
+    has_jax = _is_module_available("jax")
+    has_numpyro = has_jax and _is_module_available("numpyro")
+    return {
+        "num_bench_path": bench,
+        "bindings": bindings,
+        "bridgestan": has_bridgestan,
+        "pymc": has_pymc,
+        "jax": has_jax,
+        "numpyro": has_numpyro,
+    }
+
+
+def _redacted_num_bench_label(bench: Path | None) -> str:
+    if bench is None:
+        return "unavailable"
     try:
-        return importlib.util.find_spec(name) is not None
-    except (ImportError, ValueError):
-        return False
+        rel = bench.resolve().relative_to(ROOT.resolve())
+        return f"available ({rel.as_posix()})"
+    except ValueError:
+        return "available"
+
+
+def _redacted_bindings_label(bindings: Mapping[str, Any] | None) -> str:
+    if bindings is None:
+        return "unavailable"
+    origin = str(bindings.get("origin") or "installed")
+    ver = bindings.get("version")
+    return f"available ({origin}, v{ver})" if ver else f"available ({origin})"
+
+
+def redact_tool_summary(runtime_tools: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a path-redacted tool availability summary safe for JSON/Markdown CI reports."""
+    return {
+        "num_bench": _redacted_num_bench_label(runtime_tools.get("num_bench_path")),
+        "bridgestan": bool(runtime_tools.get("bridgestan")),
+        "pymc": bool(runtime_tools.get("pymc")),
+        "jax": bool(runtime_tools.get("jax")),
+        "numpyro": bool(runtime_tools.get("numpyro")),
+        "numenomics_py": _redacted_bindings_label(runtime_tools.get("bindings")),
+    }
 
 
 def detect_available_tools(
@@ -715,18 +1052,10 @@ def detect_available_tools(
     num_bench: Path | None = None,
     numenomics_py_path: Path | None = None,
 ) -> dict[str, Any]:
-    from ._v09_num_native import find_num_bench
-
-    bench = find_num_bench() if num_bench is None else (Path(num_bench) if Path(num_bench).is_file() else None)
-    bindings = discover_numenomics_py_bindings(numenomics_py_path)
-    return {
-        "num_bench": str(bench) if bench is not None else None,
-        "bridgestan": _is_module_available("bridgestan"),
-        "pymc": _is_module_available("pymc") and _is_module_available("pytensor"),
-        "jax": _is_module_available("jax"),
-        "numpyro": _is_module_available("jax") and _is_module_available("numpyro"),
-        "numenomics_py": bindings["path"] if bindings is not None else None,
-    }
+    """Return redacted tool availability metadata (never exposes machine-local absolute paths)."""
+    return redact_tool_summary(
+        resolve_runtime_tools(num_bench=num_bench, numenomics_py_path=numenomics_py_path)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -867,7 +1196,7 @@ def _probe_import_stan_vs_native(
 
         max_lp = max(lp_errs)
         max_g = max(g_errs)
-        ok = math.isfinite(max_lp) and math.isfinite(max_g) and max_lp <= tol and max_g <= tol
+        ok = _within_strict_rel_tol(max_lp, max_g, tol)
         return ImporterCheckRow(
             importer="import-stan",
             corpus="stan",
@@ -919,8 +1248,7 @@ def run_stan_corpus_parity(
             cid = str(r["case_id"])
             native_ok = (
                 bool(r["passed"])
-                and float(r["max_lp_rel_err"]) <= tol
-                and float(r["max_grad_rel_err"]) <= tol
+                and _within_strict_rel_tol(r["max_lp_rel_err"], r["max_grad_rel_err"], tol)
                 and float(r["max_theta_err"]) <= 1e-11
             )
             backend_rows.append(
@@ -939,15 +1267,13 @@ def run_stan_corpus_parity(
                     tol=tol,
                 )
             )
-            # Also directly cross-check import-stan vs native .num when ported_status == "ok".
             p_status_raw = str(r["ported_status"])
             if p_status_raw == "ok":
                 nat_cross = _probe_import_stan_vs_native(spec, num_bench, vp_mod, tol=tol)
                 bs_lp = float(r["ported_max_lp_rel_err"])
                 bs_g = float(r["ported_max_grad_rel_err"])
                 both_ok = (
-                    bs_lp <= tol
-                    and bs_g <= tol
+                    _within_strict_rel_tol(bs_lp, bs_g, tol)
                     and nat_cross.status == "pass"
                 )
                 importer_rows.append(
@@ -1178,6 +1504,7 @@ def evaluate_imported_v09_num_parity(
         allow_constant_offset=False,
         seed=seed,
     )
+    ref_ok = ref_rec.passed and _within_strict_rel_tol(ref_rec.max_lp_rel_err, ref_rec.max_grad_rel_err, tol)
 
     nat_lp_err: float | None = None
     nat_g_err: float | None = None
@@ -1219,13 +1546,13 @@ def evaluate_imported_v09_num_parity(
         )
         nat_lp_err = nat_rec.max_lp_rel_err
         nat_g_err = nat_rec.max_grad_rel_err
-        nat_ok = nat_rec.passed
+        nat_ok = nat_rec.passed and _within_strict_rel_tol(nat_lp_err, nat_g_err, tol)
 
-    ok = ref_rec.passed and nat_ok
+    ok = ref_ok and nat_ok
     err_msg = None
     if not ok:
         err_msg = (
-            f"parity mismatch (vs scipy_ref: lp_rel={ref_rec.max_lp_rel_err:.3e}, "
+            f"parity mismatch vs tol={tol:.1e} (vs scipy_ref: lp_rel={ref_rec.max_lp_rel_err:.3e}, "
             f"grad_rel={ref_rec.max_grad_rel_err:.3e}; vs native: lp_rel={nat_lp_err}, grad_rel={nat_g_err})"
         )
     return ImporterCheckRow(
@@ -1265,7 +1592,7 @@ def verify_v09_offline_integrity(
                     reference="finite_diff",
                     passed=False,
                     status="missing_num_file",
-                    error=f"missing or invalid native .num file {spec.num_file}",
+                    error=f"missing or invalid native .num file models/num/{cid}.num",
                     source="offline",
                 )
             )
@@ -1322,7 +1649,6 @@ def run_v09_cross_ppl_and_importer_parity(
 ) -> tuple[list[BackendParityRow], list[ImporterCheckRow], list[str]]:
     """Run live `v09_pymc_jax` cross-PPL parity + `import-pymc` / `import-numpyro` verification."""
     from ._v09_num_native import find_num_bench
-    from .native_ppl_parity import CONSTRAINED_ABS_TOL, CONSTRAINED_REL_TOL
     from .v09_pymc_jax import (
         V09_CASE_IDS,
         available_v09_backends,
@@ -1334,7 +1660,8 @@ def run_v09_cross_ppl_and_importer_parity(
 
     targets = tuple(case_ids) if case_ids else V09_CASE_IDS
     bench = find_num_bench() if num_bench is None else (Path(num_bench) if Path(num_bench).is_file() else None)
-    bindings = discover_numenomics_py_bindings(numenomics_py_path)
+    need_live_bindings = run_importers and (import_pymc_fn is None or import_numpyro_fn is None)
+    bindings = discover_numenomics_py_bindings(numenomics_py_path) if need_live_bindings else None
 
     backend_rows: list[BackendParityRow] = []
     importer_rows: list[ImporterCheckRow] = []
@@ -1361,8 +1688,8 @@ def run_v09_cross_ppl_and_importer_parity(
                             reference_constrained_lp_grad(cid, d),
                             reference_ppl="scipy_ref",
                             param_names=spec.param_names,
-                            rel_tol=CONSTRAINED_REL_TOL,
-                            abs_tol=CONSTRAINED_ABS_TOL,
+                            rel_tol=tol,
+                            abs_tol=tol,
                             num_bench=bench,
                         )
                     else:
@@ -1371,21 +1698,30 @@ def run_v09_cross_ppl_and_importer_parity(
                             backends=(b,),
                             reference_backend="scipy_ref",
                             data=d,
-                            rel_tol=CONSTRAINED_REL_TOL,
-                            abs_tol=CONSTRAINED_ABS_TOL,
+                            rel_tol=tol,
+                            abs_tol=tol,
                         )[b]
+                    strict_ok = rec.passed and _within_strict_rel_tol(rec.max_lp_rel_err, rec.max_grad_rel_err, tol)
                     backend_rows.append(
                         BackendParityRow(
                             corpus="v09_pymc_jax",
                             case_id=cid,
                             backend=b,
                             reference="scipy_ref",
-                            passed=rec.passed,
-                            status=rec.status,
+                            passed=strict_ok,
+                            status=rec.status if strict_ok else "mismatch",
                             max_lp_rel_err=rec.max_lp_rel_err,
                             max_grad_rel_err=rec.max_grad_rel_err,
                             n_points=rec.n_points,
-                            tol=CONSTRAINED_REL_TOL,
+                            tol=tol,
+                            error=(
+                                None
+                                if strict_ok
+                                else (
+                                    f"strict relative tolerance {tol:.1e} exceeded: "
+                                    f"lp_rel={rec.max_lp_rel_err:.3e}, grad_rel={rec.max_grad_rel_err:.3e}"
+                                )
+                            ),
                         )
                     )
                 except Exception as exc:
@@ -1398,7 +1734,7 @@ def run_v09_cross_ppl_and_importer_parity(
                             passed=False,
                             status="error",
                             error=str(exc).splitlines()[0][:240],
-                            tol=CONSTRAINED_REL_TOL,
+                            tol=tol,
                         )
                     )
 
@@ -1546,50 +1882,77 @@ def run_parity_ci_gate(
     numenomics_py_path: Path | None = None,
     gaps_path: Path = EXPECTED_GAPS_PATH,
     receipts_path: Path = STAN_PARITY_RECEIPTS_PATH,
+    root: Path = ROOT,
     tol: float = DEFAULT_PARITY_TOL,
 ) -> ImporterParityReport:
     """Run the full Cross-PPL & Importer Parity CI Gate and return a structured report."""
     doc, expected_gaps = load_expected_importer_gaps(gaps_path)
-    tools = detect_available_tools(num_bench=num_bench, numenomics_py_path=numenomics_py_path)
-    bench_path = Path(tools["num_bench"]) if tools["num_bench"] else None
+    tool_errors: list[str] = []
+    try:
+        runtime_tools = resolve_runtime_tools(num_bench=num_bench, numenomics_py_path=numenomics_py_path)
+    except BrokenOptionalBindingError as exc:
+        tool_errors.append(str(exc))
+        runtime_tools = {
+            "num_bench_path": Path(num_bench) if (num_bench and Path(num_bench).is_file()) else None,
+            "bindings": None,
+            "bridgestan": False,
+            "pymc": False,
+            "jax": False,
+            "numpyro": False,
+        }
 
+    bench_path: Path | None = runtime_tools.get("num_bench_path")
     report = ImporterParityReport(
         mode=mode,
-        available_tools=tools,
+        available_tools=redact_tool_summary(runtime_tools),
+        tool_errors=tool_errors,
         expected_gaps=expected_gaps,
     )
     report.manifest_problems.extend(validate_expected_importer_gaps(doc, expected_gaps))
 
-    full_importers: list[str] = []
+    live_rows_to_ratchet: list[ImporterCheckRow] = []
+    live_full_importers: list[str] = []
 
     if include_stan:
         r_probs, r_backend, r_imp = verify_stan_receipts_integrity(
             receipts_path=receipts_path,
             expected_gaps=expected_gaps,
+            root=root,
             tol=tol,
         )
         report.receipt_problems.extend(r_probs)
+        # Always ratchet the offline receipt-derived `import-stan` inventory independently,
+        # even when live `num_bench` also executes, so stale/corrupted receipts can never slip through!
+        report.ratchet_violations.extend(
+            evaluate_importer_ratchet(
+                r_imp,
+                expected_gaps,
+                full_corpus_importers=("import-stan",),
+                source="receipt",
+            )
+        )
 
         run_live_stan = mode == "live" or (mode == "auto" and bench_path is not None)
         if run_live_stan:
             if bench_path is None:
                 report.receipt_problems.append("live Stan parity requested but `num_bench` binary was not found")
+                report.backend_rows.extend(r_backend)
+                report.importer_rows.extend(r_imp)
             else:
                 live_b, live_i = run_stan_corpus_parity(
                     num_bench=bench_path,
                     only=only,
-                    use_bridgestan=use_bridgestan and bool(tools["bridgestan"]),
+                    use_bridgestan=use_bridgestan and bool(runtime_tools["bridgestan"]),
                     tol=tol,
                 )
                 report.backend_rows.extend(live_b if live_b else r_backend)
                 report.importer_rows.extend(live_i)
+                live_rows_to_ratchet.extend(live_i)
                 if not only:
-                    full_importers.append("import-stan")
+                    live_full_importers.append("import-stan")
         else:
             report.backend_rows.extend(r_backend)
             report.importer_rows.extend(r_imp)
-            if not only:
-                full_importers.append("import-stan")
 
     if include_v09:
         v09_only: list[str] | None = None
@@ -1599,12 +1962,18 @@ def run_parity_ci_gate(
             v09_only = [c for c in only if c in V09_CASE_IDS]
         if not only or v09_only:
             report.backend_rows.extend(verify_v09_offline_integrity(case_ids=v09_only))
-            run_live_v09 = mode == "live" or (
-                mode == "auto"
+            run_live_v09 = (
+                not tool_errors
                 and (
-                    bench_path is not None
-                    or bool(tools["jax"])
-                    or bool(tools["pymc"])
+                    mode == "live"
+                    or (
+                        mode == "auto"
+                        and (
+                            bench_path is not None
+                            or bool(runtime_tools["jax"])
+                            or bool(runtime_tools["pymc"])
+                        )
+                    )
                 )
             )
             if run_live_v09:
@@ -1618,27 +1987,36 @@ def run_parity_ci_gate(
                 )
                 report.backend_rows.extend(v_b)
                 report.importer_rows.extend(v_i)
-                full_importers.extend(v_full)
+                live_rows_to_ratchet.extend(v_i)
+                live_full_importers.extend(v_full)
 
-    report.ratchet_violations.extend(
-        evaluate_importer_ratchet(
-            report.importer_rows,
-            expected_gaps,
-            full_corpus_importers=full_importers,
+    if live_rows_to_ratchet or live_full_importers:
+        report.ratchet_violations.extend(
+            evaluate_importer_ratchet(
+                live_rows_to_ratchet,
+                expected_gaps,
+                full_corpus_importers=live_full_importers,
+                source="live",
+            )
         )
-    )
     return report
 
 
 __all__ = [
     "DEFAULT_PARITY_TOL",
+    "EMBEDDED_STAN_CASE_IDS",
     "EXPECTED_GAPS_PATH",
     "EXPECTED_GAPS_SCHEMA",
+    "EXPLICITLY_EXCLUDED_NON_CORPUS_NUM_MODELS",
+    "FETCHED_OR_GENERATED_DATA_CASE_IDS",
     "PARITY_REPORT_SCHEMA",
+    "STAN_CORPUS_CASE_TO_MODEL",
     "STAN_PARITY_RECEIPTS_PATH",
     "VALID_CORPORA",
     "VALID_IMPORTERS",
+    "VALID_PORTED_STATUSES",
     "BackendParityRow",
+    "BrokenOptionalBindingError",
     "CheckStatus",
     "CorpusName",
     "ExpectedImporterGap",
@@ -1650,8 +2028,11 @@ __all__ = [
     "discover_numenomics_py_bindings",
     "evaluate_imported_v09_num_parity",
     "evaluate_importer_ratchet",
+    "expected_stan_corpus_case_ids",
     "flatten_importer_extracted_data",
     "load_expected_importer_gaps",
+    "redact_tool_summary",
+    "resolve_runtime_tools",
     "run_parity_ci_gate",
     "run_stan_corpus_parity",
     "run_v09_cross_ppl_and_importer_parity",
