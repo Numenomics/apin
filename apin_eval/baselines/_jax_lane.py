@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import importlib
 import math
+import os
+import shlex
+import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, MutableMapping
 
 import numpy as np
 
@@ -28,6 +31,137 @@ LP_TOL = 1e-9
 GRAD_TOL = 1e-7
 
 LpGrad = Callable[[np.ndarray], tuple[float, np.ndarray]]
+
+
+@dataclass(frozen=True)
+class PriorLikelihoodSpec:
+    """Explicit `(logprior, loglik, sample_prior)` split for true prior-to-posterior SMC tempering."""
+
+    logprior_fn: Callable[[Any], Any]
+    sample_prior_fn: Callable[[Any, int], Any]
+    loglik_fn: Callable[[Any], Any] | None = None
+
+
+def resolve_xla_host_device_count(threads: int, n_chains: int | None = None) -> int:
+    """Return the XLA host CPU device count capped by both `threads` and `n_chains`."""
+    n_threads = max(1, int(threads))
+    if n_chains is None:
+        return n_threads
+    return max(1, min(int(n_chains), n_threads))
+
+
+def _is_int_token(tok: str) -> bool:
+    try:
+        int(tok)
+        return True
+    except ValueError:
+        return False
+
+
+def configure_xla_flags(
+    existing: str,
+    *,
+    device_count: int,
+    single_thread_eigen: bool = True,
+) -> str:
+    """Return updated `XLA_FLAGS` with a single `--xla_force_host_platform_device_count` flag.
+
+    Uses `shlex.split` / `shlex.join` so quoted arguments containing spaces or flag-like text
+    are preserved intact. Strips duplicate or stale `--xla_force_host_platform_device_count`
+    flags (consuming a following separate token only when it parses as an integer).
+    """
+    n_dev = max(1, int(device_count))
+    if existing and existing.strip():
+        try:
+            raw_tokens = shlex.split(existing)
+        except ValueError:
+            raw_tokens = existing.strip().split()
+    else:
+        raw_tokens = []
+    tokens: list[str] = []
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok == "--xla_force_host_platform_device_count":
+            if i + 1 < len(raw_tokens) and _is_int_token(raw_tokens[i + 1]):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("--xla_force_host_platform_device_count="):
+            i += 1
+            continue
+        tokens.append(tok)
+        i += 1
+
+    if single_thread_eigen and not any(
+        t == "--xla_cpu_multi_thread_eigen" or t.startswith("--xla_cpu_multi_thread_eigen=")
+        for t in tokens
+    ):
+        tokens.append("--xla_cpu_multi_thread_eigen=false")
+
+    tokens.append(f"--xla_force_host_platform_device_count={n_dev}")
+    return shlex.join(tokens)
+
+
+def configure_jax_cpu_env(
+    env: MutableMapping[str, str] | None = None,
+    *,
+    threads: int = 1,
+    n_chains: int | None = None,
+    single_thread_eigen: bool = True,
+    pin_blas: bool = True,
+) -> dict[str, Any]:
+    """Configure `JAX_ENABLE_X64`, `JAX_PLATFORMS=cpu`, and `XLA_FLAGS` prior to `import jax`.
+
+    When `env` is `None`, mutates `os.environ` only if `jax` is not yet imported (still pinning
+    BLAS/OpenMP threads to 1 when `pin_blas=True`). When an explicit subprocess `env` mapping is
+    passed, always configures it unconditionally for the child process.
+    """
+    target_env: MutableMapping[str, str] = os.environ if env is None else env
+    requested_devices = resolve_xla_host_device_count(threads, n_chains)
+    jax_imported = env is None and ("jax" in sys.modules)
+    if not jax_imported:
+        target_env.setdefault("JAX_ENABLE_X64", "1")
+        target_env.setdefault("JAX_PLATFORMS", "cpu")
+        target_env["XLA_FLAGS"] = configure_xla_flags(
+            target_env.get("XLA_FLAGS", ""),
+            device_count=requested_devices,
+            single_thread_eigen=single_thread_eigen,
+        )
+    if pin_blas:
+        for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            target_env[k] = "1"
+    return {
+        "xla_flags": target_env.get("XLA_FLAGS", ""),
+        "requested_device_count": requested_devices,
+        "jax_already_imported": jax_imported,
+    }
+
+
+def resolve_jax_device_count(jax: Any) -> int:
+    """Safely query `len(jax.devices())`, falling back to 1 for minimal test stubs."""
+    devices_fn = getattr(jax, "devices", None)
+    if callable(devices_fn):
+        try:
+            return len(devices_fn())
+        except Exception:
+            return 1
+    return 1
+
+
+def jax_bundle_prior_spec(
+    case_id: str,
+    data: dict[str, Any],
+    jnp: Any | None = None,
+) -> PriorLikelihoodSpec | None:
+    """Return an explicit `(logprior, loglik, sample_prior)` spec when available for `case_id`.
+
+    Black-box Stan/Frontier bundles without an explicit prior-likelihood factorization return
+    `None`, causing `blackjax_smc` to fall back cleanly to `"gaussian_reference"` tempering.
+    """
+    _ = (case_id, data, jnp)
+    return None
 
 
 class ParityGateError(RuntimeError):
@@ -1636,14 +1770,20 @@ __all__ = [
     "LaneTiming",
     "ParityGateError",
     "ParityReport",
+    "PriorLikelihoodSpec",
     "bridgestan_lp_grad",
     "case_parity_spec",
     "check_parity",
     "compile_seconds",
+    "configure_jax_cpu_env",
+    "configure_xla_flags",
     "import_optional",
     "is_available",
     "jax_bundle_logp",
+    "jax_bundle_prior_spec",
     "jax_lp_grad",
     "parity_points",
     "require_parity",
+    "resolve_jax_device_count",
+    "resolve_xla_host_device_count",
 ]

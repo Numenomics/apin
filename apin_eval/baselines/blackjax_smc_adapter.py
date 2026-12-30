@@ -1,7 +1,12 @@
 """BlackJAX adaptive-tempered SMC peer on a Frontier Stan bundle, behind the JAX parity gate.
 
-Tempering runs from a broad Gaussian reference `N(0, prior_scale^2 I)` on the sampled `z`
-scale to the bundle density, with an HMC mutation kernel and systematic resampling.
+Supports two explicit tempering modes:
+- `"prior_to_posterior"`: when separate `(logprior_fn, sample_prior_fn)` (and optional `loglik_fn`,
+  or a `PriorLikelihoodSpec` / native model object exposing those callables) is provided, tempers
+  directly from the true prior `p_0(z) = exp(logprior(z))` along `logprior(z) + beta * loglik(z)`
+  to `beta = 1`.
+- `"gaussian_reference"`: when only a black-box `logp` density oracle is available, tempers from
+  a broad Gaussian reference `N(0, prior_scale^2 I)` on the sampled `z` scale to `logp`.
 
 BlackJAX executes `resample -> mutate -> reweight`, so `state.weights` at `lambda = 1`
 holds the final single-step incremental tempering weights (whose ESS is forced to
@@ -19,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 import math
 import os
 import time
-from typing import Any
+from typing import Any, Callable, Literal
 
 import numpy as np
 
@@ -28,14 +33,19 @@ from . import BaselineProtocolMetadata
 from ._jax_lane import (
     LaneTiming,
     LpGrad,
+    PriorLikelihoodSpec,
     case_parity_spec,
     compile_seconds,
+    configure_jax_cpu_env,
     import_optional,
     is_available,
     jax_lp_grad,
     require_parity,
+    resolve_jax_device_count,
 )
 from .numpyro_adapter import JaxPeerRun
+
+TemperingMode = Literal["prior_to_posterior", "gaussian_reference"]
 
 
 def is_blackjax_available() -> bool:
@@ -94,6 +104,44 @@ def _resample_final_particles(
     return np.asarray(particles, dtype=np.float64)
 
 
+def _resolve_tempering_spec(
+    logp: Any,
+    *,
+    logprior_fn: Callable[[Any], Any] | None = None,
+    loglik_fn: Callable[[Any], Any] | None = None,
+    sample_prior_fn: Callable[[Any, int], Any] | None = None,
+    prior_spec: PriorLikelihoodSpec | None = None,
+) -> tuple[
+    TemperingMode,
+    Callable[[Any], Any] | None,
+    Callable[[Any], Any] | None,
+    Callable[[Any, int], Any] | None,
+]:
+    """Resolve prior-to-posterior tempering functions or fall back cleanly to Gaussian reference."""
+    explicit = any(x is not None for x in (logprior_fn, loglik_fn, sample_prior_fn, prior_spec))
+    if explicit:
+        lp = logprior_fn if logprior_fn is not None else (prior_spec.logprior_fn if prior_spec is not None else None)
+        ll = loglik_fn if loglik_fn is not None else (prior_spec.loglik_fn if prior_spec is not None else None)
+        sp = (
+            sample_prior_fn
+            if sample_prior_fn is not None
+            else (prior_spec.sample_prior_fn if prior_spec is not None else None)
+        )
+        if lp is None or sp is None:
+            raise ValueError(
+                "prior_to_posterior tempering requires both `logprior_fn` and `sample_prior_fn`"
+            )
+        return "prior_to_posterior", lp, ll, sp
+
+    obj_lp = getattr(logp, "logprior_fn", None) or getattr(logp, "logprior", None)
+    obj_ll = getattr(logp, "loglik_fn", None) or getattr(logp, "loglik", None)
+    obj_sp = getattr(logp, "sample_prior_fn", None) or getattr(logp, "sample_prior", None)
+    if callable(obj_lp) and callable(obj_sp):
+        return "prior_to_posterior", obj_lp, obj_ll if callable(obj_ll) else None, obj_sp
+
+    return "gaussian_reference", None, None, None
+
+
 def run_blackjax_smc(
     *,
     case_id: str,
@@ -112,6 +160,10 @@ def run_blackjax_smc(
     seed: int = 1,
     max_iterations: int = 500,
     cpu_cores_pinned: int = 1,
+    logprior_fn: Callable[[Any], Any] | None = None,
+    loglik_fn: Callable[[Any], Any] | None = None,
+    sample_prior_fn: Callable[[Any, int], Any] | None = None,
+    prior_spec: PriorLikelihoodSpec | None = None,
 ) -> JaxPeerRun:
     n_chains = int(num_chains)
     n_part = int(n_particles)
@@ -119,39 +171,74 @@ def run_blackjax_smc(
         raise ValueError(f"num_chains must be >= 1, got {num_chains}")
     if n_part < 1:
         raise ValueError(f"n_particles must be >= 1, got {n_particles}")
+    tempering_mode, resolved_logprior, resolved_loglik, resolved_sample_prior = _resolve_tempering_spec(
+        logp,
+        logprior_fn=logprior_fn,
+        loglik_fn=loglik_fn,
+        sample_prior_fn=sample_prior_fn,
+        prior_spec=prior_spec,
+    )
+    jax_env = configure_jax_cpu_env(threads=int(cpu_cores_pinned), n_chains=n_chains)
     os.environ.setdefault("JAX_ENABLE_X64", "1")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     jnp = import_optional("jax.numpy")
     blackjax = import_optional("blackjax")
+    jax_device_count = resolve_jax_device_count(jax)
     hw_profile = "cpu-1" if int(cpu_cores_pinned) <= 1 else "cpu-N"
-    protocol = BaselineProtocolMetadata(
-        adapter="blackjax_smc",
-        access_contract="whitebox",
-        timing_policy="cold",
-        package_version=str(getattr(blackjax, "__version__", "unknown")),
-        git_sha=None,
-        cpu_cores_pinned=int(cpu_cores_pinned),
-        hardware_profile=hw_profile,
-        extra=(
-            ("jax", str(getattr(jax, "__version__", "unknown"))),
-            ("num_chains", str(n_chains)),
-            ("n_particles_per_chain", str(n_part)),
-            ("n_particles", str(n_chains * n_part)),
-        ),
-    )
+    jax_exec_mode = "single_cloud" if n_chains == 1 else "sequential_clouds"
+
+    def _build_protocol(exec_mode: str) -> BaselineProtocolMetadata:
+        return BaselineProtocolMetadata(
+            adapter="blackjax_smc",
+            access_contract="whitebox",
+            timing_policy="cold",
+            package_version=str(getattr(blackjax, "__version__", "unknown")),
+            git_sha=None,
+            cpu_cores_pinned=int(cpu_cores_pinned),
+            hardware_profile=hw_profile,
+            extra=(
+                ("jax", str(getattr(jax, "__version__", "unknown"))),
+                ("jax_device_count", str(jax_device_count)),
+                ("jax_execution_mode", exec_mode),
+                ("xla_host_device_count_requested", str(jax_env["requested_device_count"])),
+                ("tempering_mode", tempering_mode),
+                ("num_chains", str(n_chains)),
+                ("n_particles_per_chain", str(n_part)),
+                ("n_particles", str(n_chains * n_part)),
+            ),
+        )
+
+    protocol = _build_protocol(jax_exec_mode)
+    if tempering_mode == "prior_to_posterior":
+        assert resolved_logprior is not None and resolved_sample_prior is not None
+        logprior = resolved_logprior
+        if resolved_loglik is not None:
+            loglik = resolved_loglik
+        else:
+            loglik = lambda z: logp(z) - logprior(z)
+        # Always gate the reconstructed endpoint `logprior(z) + loglik(z)` (density and gradient)
+        # in both explicit-likelihood and derived-likelihood modes so non-finite `logprior` or
+        # catastrophic cancellation in `logp - logprior` is caught before SMC runs.
+        parity_logp: Callable[[Any], Any] = lambda z: logprior(z) + loglik(z)
+    else:
+        log_norm = -0.5 * dim * math.log(2.0 * math.pi * prior_scale**2)
+
+        def logprior(z: Any) -> Any:
+            return log_norm - 0.5 * jnp.sum(z**2) / prior_scale**2
+
+        def loglik(z: Any) -> Any:
+            return logp(z) - logprior(z)
+
+        parity_logp = logp
+
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
-    cand = jax_lp_grad(logp, jax)
+    cand = jax_lp_grad(parity_logp, jax)
     parity = require_parity(reference_lp_grad, cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
+    if tempering_mode == "prior_to_posterior" and callable(logp):
+        require_parity(jax_lp_grad(logp, jax), cand, pts, lp_tol=lp_tol, grad_tol=grad_tol)
     cached_compile_s = getattr(cand, "compile_seconds", lambda: None)()
-    jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(logp, dim, jax)
-    log_norm = -0.5 * dim * math.log(2.0 * math.pi * prior_scale**2)
-
-    def logprior(z: Any) -> Any:
-        return log_norm - 0.5 * jnp.sum(z**2) / prior_scale**2
-
-    def loglik(z: Any) -> Any:
-        return logp(z) - logprior(z)
+    jit_s = float(cached_compile_s) if cached_compile_s is not None else compile_seconds(parity_logp, dim, jax)
 
     t0 = time.perf_counter()
     total_it = 0
@@ -219,6 +306,14 @@ def run_blackjax_smc(
                 next_eps = eps_scalar
             return next_state, next_inv_mass, next_eps
 
+        use_threadpool = int(cpu_cores_pinned) > 1 and n_chains > 1 and hasattr(smc_one_step, "lower")
+        jax_exec_mode = (
+            "single_cloud"
+            if n_chains == 1
+            else ("threadpool_clouds" if use_threadpool else "sequential_clouds")
+        )
+        protocol = _build_protocol(jax_exec_mode)
+
         root_key = jax.random.PRNGKey(int(seed))
         chain_keys = (
             [root_key] if n_chains == 1 else list(jax.random.split(root_key, n_chains))
@@ -230,7 +325,16 @@ def run_blackjax_smc(
         if hasattr(smc_one_step, "lower"):
             tc0 = time.perf_counter()
             dummy_key, dummy_sk = jax.random.split(chain_keys[0])
-            dummy_state = init_smc.init(jnp.zeros((n_part, dim), dtype=jnp.float64))
+            if tempering_mode == "prior_to_posterior":
+                assert resolved_sample_prior is not None
+                dummy_particles = jnp.asarray(resolved_sample_prior(dummy_key, n_part), dtype=jnp.float64)
+                if dummy_particles.shape != (n_part, dim):
+                    raise ValueError(
+                        f"sample_prior_fn returned shape {dummy_particles.shape}, expected {(n_part, dim)}"
+                    )
+            else:
+                dummy_particles = jnp.zeros((n_part, dim), dtype=jnp.float64)
+            dummy_state = init_smc.init(dummy_particles)
             smc_step_fn = smc_one_step.lower(dummy_sk, dummy_state, init_inv_mass, init_step_size).compile()
             jit_s += time.perf_counter() - tc0
 
@@ -238,9 +342,21 @@ def run_blackjax_smc(
 
         def _run_cloud(chain_idx: int, key: Any) -> tuple[np.ndarray, int]:
             key, k0 = jax.random.split(key)
-            inv_mass = init_inv_mass
             cur_step_size = init_step_size
-            state = init_smc.init(prior_scale * jax.random.normal(k0, (n_part, dim), dtype=jnp.float64))
+            if tempering_mode == "prior_to_posterior":
+                assert resolved_sample_prior is not None
+                init_particles = jnp.asarray(resolved_sample_prior(k0, n_part), dtype=jnp.float64)
+                if init_particles.shape != (n_part, dim):
+                    raise ValueError(
+                        f"sample_prior_fn returned shape {init_particles.shape}, expected {(n_part, dim)}"
+                    )
+                init_var = jnp.var(init_particles, axis=0)
+                init_var = jnp.where(jnp.isfinite(init_var) & (init_var > 0.0), init_var, float(prior_scale) ** 2)
+                inv_mass = jnp.clip(init_var + 1e-6, 1e-8, 1e6)
+            else:
+                init_particles = prior_scale * jax.random.normal(k0, (n_part, dim), dtype=jnp.float64)
+                inv_mass = init_inv_mass
+            state = init_smc.init(init_particles)
             it = 0
             while _tempering(state) < 1.0 and it < max_iterations:
                 key, sk = jax.random.split(key)
@@ -254,7 +370,7 @@ def run_blackjax_smc(
             particles = _resample_final_particles(blackjax, jnp, rk, state, n_particles=n_part)
             return particles.reshape(n_part, dim), it
 
-        if int(cpu_cores_pinned) > 1 and n_chains > 1 and hasattr(smc_one_step, "lower"):
+        if use_threadpool:
             # Compiled XLA releases the GIL; run independent clouds concurrently across CPU cores.
             with ThreadPoolExecutor(max_workers=min(n_chains, int(cpu_cores_pinned))) as pool:
                 futs = [pool.submit(_run_cloud, idx, k) for idx, k in enumerate(chain_keys)]
@@ -288,6 +404,9 @@ def run_blackjax_smc(
             protocol,
             sampling_seconds=timing.sampling_s,
             sampling_evals=grad_evals + lp_evals,
+            jax_device_count=jax_device_count,
+            jax_execution_mode=jax_exec_mode,
+            tempering_mode=tempering_mode,
         )
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
@@ -304,7 +423,16 @@ def run_blackjax_smc(
             oracle_counts=counts,
             error=f"{type(exc).__name__}: {exc}",
         )
-        return JaxPeerRun(sub, None, parity, timing, protocol)
+        return JaxPeerRun(
+            sub,
+            None,
+            parity,
+            timing,
+            protocol,
+            jax_device_count=jax_device_count,
+            jax_execution_mode=jax_exec_mode,
+            tempering_mode=tempering_mode,
+        )
 
 
-__all__ = ["is_blackjax_available", "run_blackjax_smc"]
+__all__ = ["PriorLikelihoodSpec", "TemperingMode", "is_blackjax_available", "run_blackjax_smc"]

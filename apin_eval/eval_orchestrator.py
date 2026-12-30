@@ -982,29 +982,17 @@ def _precompiled_cmdstan(stan_file: Path, *, stan_threads: bool) -> tuple[Path, 
     return _build_stan_once("cmdstan_threads" if stan_threads else "cmdstan", stan_file, stock, make)
 
 
-def _configure_jax_threads(threads: int) -> None:
+def _configure_jax_threads(threads: int, n_chains: int | None = None) -> None:
     """Force CPU backend & configure XLA CPU host devices before JAX initializes on CPU lanes.
 
-    On `cpu-N` (`threads > 1`), expose `threads` XLA host devices so `pmap` / `chain_method="parallel"`
-    execute independent chains across physical cores without lockstep tree-depth padding or
-    `threads x threads` BLAS/Eigen oversubscription.
+    On `cpu-N` (`threads > 1`), expose `min(n_chains, threads)` (or `threads` when `n_chains` is
+    unspecified) XLA host devices so `pmap` / `chain_method="parallel"` execute independent chains
+    across physical cores without lockstep tree-depth padding or `threads x threads` BLAS/Eigen
+    oversubscription.
     """
-    import sys
+    from .baselines._jax_lane import configure_jax_cpu_env
 
-    n_threads = max(1, int(threads))
-    if "jax" not in sys.modules:
-        os.environ.setdefault("JAX_ENABLE_X64", "1")
-        os.environ.setdefault("JAX_PLATFORMS", "cpu")
-        flags = os.environ.get("XLA_FLAGS", "")
-        add: list[str] = []
-        if "xla_cpu_multi_thread_eigen" not in flags:
-            add.append("--xla_cpu_multi_thread_eigen=false")
-        if n_threads > 1 and "xla_force_host_platform_device_count" not in flags:
-            add.append(f"--xla_force_host_platform_device_count={n_threads}")
-        if add:
-            os.environ["XLA_FLAGS"] = f"{flags} {' '.join(add)}".strip()
-    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-        os.environ[k] = "1"
+    configure_jax_cpu_env(threads=threads, n_chains=n_chains)
 
 
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
@@ -1146,7 +1134,10 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
-        _configure_jax_threads(threads)
+        try:
+            _configure_jax_threads(threads, n_chains=n_chains)
+        except TypeError:
+            _configure_jax_threads(threads)
         import bridgestan
 
         from .baselines import _jax_lane
@@ -1201,12 +1192,30 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             if not package_defaults:
                 smc_kw["num_chains"] = n_chains
                 smc_kw["n_particles"] = draws_per_chain
+            prior_spec_fn = getattr(_jax_lane, "jax_bundle_prior_spec", None)
+            if callable(prior_spec_fn):
+                prior_spec = prior_spec_fn(case_id, data)
+                if prior_spec is not None:
+                    smc_kw["prior_spec"] = prior_spec
             r = run_blackjax_smc(**smc_kw)
         sub = r.submission
         counts = sub.oracle_counts or {}
         grad_evals = int(counts.get("log_density_gradient", 0))
         density_evals = int(counts.get("log_density", 0))
         evals = grad_evals + density_evals
+        proto_extra = dict(getattr(r.protocol, "extra", ()) or ())
+        jax_diag: dict[str, Any] = {}
+        jax_dev_cnt = getattr(r, "jax_device_count", None)
+        jax_exec_mode = getattr(r, "jax_execution_mode", None)
+        tempering_mode = getattr(r, "tempering_mode", None)
+        if jax_dev_cnt is not None:
+            jax_diag["jax_device_count"] = int(jax_dev_cnt)
+        if jax_exec_mode is not None:
+            jax_diag["jax_execution_mode"] = str(jax_exec_mode)
+        if "jax_pmap_fallback" in proto_extra:
+            jax_diag["jax_pmap_fallback"] = proto_extra["jax_pmap_fallback"] == "true"
+        if tempering_mode is not None:
+            jax_diag["tempering_mode"] = str(tempering_mode)
         out: dict[str, Any] = {
             "status": sub.status,
             "draws": r.draws_chains,
@@ -1223,6 +1232,14 @@ def _exec_inproc_peer_request(req: Mapping[str, Any]) -> dict[str, Any]:
             "divergences": int(r.divergences) if getattr(r, "divergences", None) is not None else None,
             "error": sub.error,
         }
+        if jax_dev_cnt is not None:
+            out["jax_device_count"] = int(jax_dev_cnt)
+        if jax_exec_mode is not None:
+            out["jax_execution_mode"] = str(jax_exec_mode)
+        if tempering_mode is not None:
+            out["tempering_mode"] = str(tempering_mode)
+        if jax_diag:
+            out["diagnostics"] = jax_diag
         if evals > 0:
             # Independent-chain pmap / lax.map executes exact per-chain NUTS trees with no
             # masked SIMD lockstep padding across chains.
@@ -1279,6 +1296,10 @@ def _run_isolated_inproc_peer(
     # per-chain BLAS/OpenMP single-threaded to avoid N x nproc oversubscription on cpu-N.
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env[k] = "1"
+    if m in ("numpyro", "blackjax_smc", "blackjax_nuts"):
+        from .baselines._jax_lane import configure_jax_cpu_env
+
+        configure_jax_cpu_env(env, threads=cb.threads, n_chains=cb.n_chains)
     # JAX_COMPILATION_CACHE_DIR is strictly opt-in: propagate and create only when explicitly set.
     jax_cache_raw = (env.get("JAX_COMPILATION_CACHE_DIR") or "").strip()
     if jax_cache_raw:
@@ -1728,14 +1749,16 @@ def score_cell(
     if raw.get("jit_seconds") is not None:
         row["jit_seconds"] = float(raw["jit_seconds"])
     if raw.get("compile_seconds") is not None:
-        row["compile_seconds"] = round(float(raw["compile_seconds"]), 4)
+        row["compile_seconds"] = float(raw["compile_seconds"])
+    if raw.get("compile_seconds_scope"):
+        row["compile_seconds_scope"] = str(raw["compile_seconds_scope"])
     sample_sec = raw.get("sample_seconds", row.get("sampling_seconds"))
     if sample_sec is not None:
         row["sample_seconds"] = float(sample_sec)
     if raw.get("total_seconds") is not None:
-        row["total_seconds"] = round(float(raw["total_seconds"]), 4)
+        row["total_seconds"] = float(raw["total_seconds"])
     elif raw.get("compile_seconds") is not None and status not in _NON_APPLICABLE_STATUSES:
-        row["total_seconds"] = round(float(raw["compile_seconds"]) + float(row["wall_seconds"]), 4)
+        row["total_seconds"] = float(row["compile_seconds"]) + float(row["wall_seconds"])
     if raw.get("evals_source"):
         row["evals_source"] = str(raw["evals_source"])
     if raw.get("evals_scope"):
@@ -1760,6 +1783,12 @@ def score_cell(
         row["engine_sha"] = str(raw["engine_sha"])
     if raw.get("worker_sha256"):
         row["worker_sha256"] = str(raw["worker_sha256"])
+    if raw.get("jax_device_count") is not None:
+        row["jax_device_count"] = int(raw["jax_device_count"])
+    if raw.get("jax_execution_mode"):
+        row["jax_execution_mode"] = str(raw["jax_execution_mode"])
+    if raw.get("tempering_mode"):
+        row["tempering_mode"] = str(raw["tempering_mode"])
     if raw.get("diagnostics"):
         from .baselines.numenomics_adapter import compact_diagnostics
 

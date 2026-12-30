@@ -6,6 +6,7 @@ Uses `blackjax.window_adaptation(blackjax.nuts, logp)` for warmup/adaptation and
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from typing import Any
@@ -19,12 +20,16 @@ from ._jax_lane import (
     LpGrad,
     case_parity_spec,
     compile_seconds,
+    configure_jax_cpu_env,
     import_optional,
     is_available,
     jax_lp_grad,
     require_parity,
+    resolve_jax_device_count,
 )
 from .numpyro_adapter import JaxPeerRun
+
+_LOG = logging.getLogger(__name__)
 
 
 def is_blackjax_nuts_available() -> bool:
@@ -57,11 +62,28 @@ def run_blackjax_nuts(
     cpu_cores_pinned: int = 1,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad`, then run BlackJAX window-adapted NUTS."""
+    n = int(num_chains)
+    jax_env = configure_jax_cpu_env(threads=int(cpu_cores_pinned), n_chains=n)
     os.environ.setdefault("JAX_ENABLE_X64", "1")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     jnp = import_optional("jax.numpy")
     blackjax = import_optional("blackjax")
+    jax_device_count = resolve_jax_device_count(jax)
+    use_pmap = n > 1 and int(cpu_cores_pinned) > 1 and jax_device_count >= n
+    jax_exec_mode = "sequential" if n <= 1 else ("pmap" if use_pmap else "lax.map")
+    pmap_fallback = bool(n > 1 and int(cpu_cores_pinned) > 1 and not use_pmap)
+    if pmap_fallback:
+        _LOG.warning(
+            "BlackJAX NUTS multi-core pmap fallback to serial lax.map on case=%s: "
+            "n_chains=%d cpu_cores_pinned=%d jax_device_count=%d (requested=%d, jax_already_imported=%s)",
+            case_id,
+            n,
+            int(cpu_cores_pinned),
+            jax_device_count,
+            jax_env["requested_device_count"],
+            jax_env["jax_already_imported"],
+        )
     hw_profile = "cpu-1" if int(cpu_cores_pinned) <= 1 else "cpu-N"
     protocol = BaselineProtocolMetadata(
         adapter="blackjax_nuts",
@@ -71,7 +93,13 @@ def run_blackjax_nuts(
         git_sha=None,
         cpu_cores_pinned=int(cpu_cores_pinned),
         hardware_profile=hw_profile,
-        extra=(("jax", str(getattr(jax, "__version__", "unknown"))),),
+        extra=(
+            ("jax", str(getattr(jax, "__version__", "unknown"))),
+            ("jax_device_count", str(jax_device_count)),
+            ("jax_execution_mode", jax_exec_mode),
+            ("jax_pmap_fallback", str(pmap_fallback).lower()),
+            ("xla_host_device_count_requested", str(jax_env["requested_device_count"])),
+        ),
     )
     pts, lp_tol, grad_tol = case_parity_spec(case_id, dim, seed)
     cand = jax_lp_grad(logp, jax)
@@ -108,9 +136,7 @@ def run_blackjax_nuts(
 
         key = jax.random.PRNGKey(int(seed))
         k_init, k_warm, k_samp = jax.random.split(key, 3)
-        init_positions = jax.random.uniform(k_init, (int(num_chains), dim), dtype=jnp.float64, minval=-2.0, maxval=2.0)
-        n = int(num_chains)
-        use_pmap = n > 1 and int(cpu_cores_pinned) > 1 and len(jax.devices()) >= n
+        init_positions = jax.random.uniform(k_init, (n, dim), dtype=jnp.float64, minval=-2.0, maxval=2.0)
 
         def _block_tree(tree: Any) -> Any:
             jax.tree_util.tree_map(
@@ -168,14 +194,33 @@ def run_blackjax_nuts(
             oracle_counts={"log_density_gradient": total_evals},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=total_divs,
-                          warmup_seconds=timing.warmup_s, sampling_seconds=timing.sampling_s,
-                          warmup_evals=warm_evals, sampling_evals=samp_evals)
+        return JaxPeerRun(
+            sub,
+            x,
+            parity,
+            timing,
+            protocol,
+            divergences=total_divs,
+            warmup_seconds=timing.warmup_s,
+            sampling_seconds=timing.sampling_s,
+            warmup_evals=warm_evals,
+            sampling_evals=samp_evals,
+            jax_device_count=jax_device_count,
+            jax_execution_mode=jax_exec_mode,
+        )
     except Exception as exc:
         timing = LaneTiming(jit_s, time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"
         sub = RunSubmission(case_id, method_id, int(run_id), timing.sample_wall_s, status, error=f"{type(exc).__name__}: {exc}")
-        return JaxPeerRun(sub, None, parity, timing, protocol)
+        return JaxPeerRun(
+            sub,
+            None,
+            parity,
+            timing,
+            protocol,
+            jax_device_count=jax_device_count,
+            jax_execution_mode=jax_exec_mode,
+        )
 
 
 __all__ = ["JaxPeerRun", "is_blackjax_nuts_available", "run_blackjax_nuts"]
