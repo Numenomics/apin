@@ -17,10 +17,14 @@ Provides four self-contained primitives for thermal-fairness hygiene during CPU 
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import multiprocessing
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -399,6 +403,125 @@ def _fp64_burn_worker(cpu_id: int, duration_s: float) -> None:
             a = c * (1.0 / (1.0 + abs(acc) * 1e-12))
 
 
+def _main_file_is_spawnable() -> bool:
+    """Return True when ``__main__.__file__`` points to a real file usable by ``spawn``."""
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
+    if not isinstance(main_file, str) or not main_file:
+        return False
+    if main_file.startswith("<") and main_file.endswith(">"):
+        return False
+    return Path(main_file).is_file()
+
+
+def _parse_cpu_ids_arg(raw: str | None) -> list[int] | None:
+    """Parse a comma-separated CPU list/range string (e.g. ``'0,2,4,6'`` or ``'0-3'``)."""
+    if raw is None or not raw.strip():
+        return None
+    out: list[int] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo < 0 or hi < lo:
+                raise ValueError(f"invalid CPU range {tok!r}")
+            out.extend(range(lo, hi + 1))
+        else:
+            cpu = int(tok)
+            if cpu < 0:
+                raise ValueError(f"invalid CPU id {tok!r}")
+            out.append(cpu)
+    if not out:
+        return None
+    return sorted(set(out))
+
+
+def _run_steady_state_prewarm_subprocess(
+    cpus: tuple[int, ...],
+    seconds: float,
+    *,
+    sys_root: Path | str = "/sys",
+) -> dict[str, Any]:
+    """Delegate prewarm to ``python -m apin_eval.thermal_telemetry`` when ``__main__`` cannot spawn."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+    if repo_root not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([repo_root, *parts])
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "apin_eval.thermal_telemetry",
+        "--cpus",
+        ",".join(str(c) for c in cpus),
+        "--seconds",
+        repr(float(seconds)),
+        "--sys-root",
+        str(sys_root),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def _terminate_child() -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(signum: int, frame: Any) -> None:
+            _terminate_child()
+            raise SystemExit(128 + signum)
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        installed_sigterm = True
+
+    try:
+        stdout, stderr = proc.communicate()
+    except BaseException:
+        _terminate_child()
+        raise
+    finally:
+        _terminate_child()
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if proc.returncode != 0:
+        detail = ((stderr or "") + "\n" + (stdout or "")).strip()[-400:]
+        raise RuntimeError(
+            f"steady-state prewarm subprocess failed (exit={proc.returncode}): {detail}"
+        )
+
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        detail = ((stderr or "") + "\n" + (stdout or "")).strip()[-400:]
+        raise RuntimeError(
+            f"steady-state prewarm subprocess returned invalid JSON: {exc}: {detail}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(
+            f"steady-state prewarm subprocess returned non-object JSON: {type(payload).__name__}"
+        )
+    return payload
+
+
 def run_steady_state_prewarm(
     cpu_ids: Sequence[int] | None,
     seconds: float = 60.0,
@@ -408,15 +531,19 @@ def run_steady_state_prewarm(
     """Run a multi-process pinned FP64 burn across `cpu_ids` to reach thermal steady state.
 
     Early-exits immediately without spawning processes when `seconds <= 0`.
+    When invoked from a non-file ``__main__`` (such as ``python -c`` or a ``<stdin>``
+    heredoc where ``multiprocessing`` ``spawn`` cannot re-execute ``__main__``),
+    transparently delegates to ``python -m apin_eval.thermal_telemetry`` and parses its
+    JSON output.
     Returns start/end `pkg_temp_c` (`Tctl`) and `freq_mhz` readings alongside elapsed time.
     """
     cpus = _normalize_cpu_ids(cpu_ids)
     secs = float(seconds)
-    sensors = discover_sensors(cpus, sys_root=sys_root)
-    policy = read_host_clock_policy(cpus, sys_root=sys_root)
-    start_snap = read_thermal_snapshot(sensors)
 
     if not math.isfinite(secs) or secs <= 0.0:
+        sensors = discover_sensors(cpus, sys_root=sys_root)
+        policy = read_host_clock_policy(cpus, sys_root=sys_root)
+        start_snap = read_thermal_snapshot(sensors)
         return {
             "skipped": True,
             "seconds": 0.0,
@@ -428,6 +555,13 @@ def run_steady_state_prewarm(
             "freq_mhz_end": round(float(start_snap["freq_mhz"]), 3) if start_snap["freq_mhz"] is not None else None,
             "host_clock_policy": policy,
         }
+
+    if not _main_file_is_spawnable():
+        return _run_steady_state_prewarm_subprocess(cpus, secs, sys_root=sys_root)
+
+    sensors = discover_sensors(cpus, sys_root=sys_root)
+    policy = read_host_clock_policy(cpus, sys_root=sys_root)
+    start_snap = read_thermal_snapshot(sensors)
 
     t0 = time.monotonic()
     ctx = multiprocessing.get_context("spawn")
@@ -780,13 +914,52 @@ def compute_thermal_audit(
     }
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``python -m apin_eval.thermal_telemetry`` steady-state prewarm."""
+    parser = argparse.ArgumentParser(
+        prog="python -m apin_eval.thermal_telemetry",
+        description="Run a multi-process pinned FP64 steady-state thermal prewarm and print JSON summary.",
+    )
+    parser.add_argument(
+        "--cpus",
+        type=str,
+        default=None,
+        help="Comma-separated CPU IDs or ranges to pin burn workers to (e.g. '0,2,4,6' or '0-3').",
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=60.0,
+        help="Prewarm burn duration in seconds (default: 60.0; <=0 skips burn).",
+    )
+    parser.add_argument(
+        "--sys-root",
+        type=str,
+        default="/sys",
+        help="Linux sysfs root directory for thermal/frequency telemetry (default: /sys).",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        cpu_ids = _parse_cpu_ids_arg(args.cpus)
+    except ValueError as exc:
+        parser.error(str(exc))
+    summary = run_steady_state_prewarm(cpu_ids, seconds=args.seconds, sys_root=args.sys_root)
+    print(json.dumps(summary, sort_keys=True))
+    return 0
+
+
 __all__ = [
     "SensorPaths",
     "ThermalMonitor",
     "balanced_peer_order",
     "compute_thermal_audit",
     "discover_sensors",
+    "main",
     "read_host_clock_policy",
     "read_thermal_snapshot",
     "run_steady_state_prewarm",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
