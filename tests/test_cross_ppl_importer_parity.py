@@ -195,6 +195,117 @@ def test_stan_receipts_strict_truncation_fields_and_ulp_tolerance(tmp_path: Path
     )
     assert any("ulp_tol" in p for p in probs_ulp)
 
+    # 4) count == 0 MUST require exact 0.0 (reject even 1e-16!).
+    zero_fudge = dict(blr_rec, c_trunc_count=0, c_trunc_nats=1e-16)
+    rec_path.write_text(json.dumps({"n_models": 1, "n_passed": 1, "receipts": [zero_fudge]}), encoding="utf-8")
+    probs_zero, _, _ = verify_stan_receipts_integrity(
+        receipts_path=rec_path, expected_gaps=(), root=tmp_path, expected_case_ids={"pdb_blr"}
+    )
+    assert any("exact 0.0 required" in p for p in probs_zero)
+
+    # 5) True 4-ULP boundary on count == 1 (unclamped against math.log(2.0)):
+    #    4 * ulp(ln(2)) passes, 5 * ulp(ln(2)) fails!
+    ln2 = math.log(2.0)
+    u = math.ulp(ln2)
+    at_4ulp = dict(blr_rec, c_trunc_count=1, c_trunc_nats=ln2 + 4.0 * u)
+    rec_path.write_text(json.dumps({"n_models": 1, "n_passed": 1, "receipts": [at_4ulp]}), encoding="utf-8")
+    probs_4ulp, _, _ = verify_stan_receipts_integrity(
+        receipts_path=rec_path, expected_gaps=(), root=tmp_path, expected_case_ids={"pdb_blr"}
+    )
+    assert probs_4ulp == [], probs_4ulp
+
+    at_5ulp = dict(blr_rec, c_trunc_count=1, c_trunc_nats=ln2 + 5.0 * u)
+    rec_path.write_text(json.dumps({"n_models": 1, "n_passed": 1, "receipts": [at_5ulp]}), encoding="utf-8")
+    probs_5ulp, _, _ = verify_stan_receipts_integrity(
+        receipts_path=rec_path, expected_gaps=(), root=tmp_path, expected_case_ids={"pdb_blr"}
+    )
+    assert any("ulp_tol" in p for p in probs_5ulp)
+
+
+def test_stan_receipts_reject_swapped_case_ids_and_model_mismatch(tmp_path: Path) -> None:
+    """P1 #3 regression: swapping two supported receipt case_ids fails STAN_CORPUS_CASE_TO_MODEL check."""
+    rec_path, blr_rec = _copy_blr_fixture(tmp_path)
+    shutil.copy2(ROOT / "models" / "eight_schools_centered.stan", tmp_path / "models" / "eight_schools_centered.stan")
+    shutil.copy2(ROOT / "models" / "num" / "eight_schools_centered.num", tmp_path / "models" / "num" / "eight_schools_centered.num")
+    shutil.copy2(ROOT / "models" / "data" / "eight_schools.json", tmp_path / "models" / "data" / "eight_schools.json")
+
+    orig = json.loads(STAN_PARITY_RECEIPTS_PATH.read_text(encoding="utf-8"))
+    es_rec = dict(next(r for r in orig["receipts"] if r["case_id"] == "pdb_eight_schools_centered"))
+
+    swapped_blr = dict(blr_rec, case_id="pdb_eight_schools_centered")
+    swapped_es = dict(es_rec, case_id="pdb_blr")
+    rec_path.write_text(
+        json.dumps({"n_models": 2, "n_passed": 2, "receipts": [swapped_blr, swapped_es]}),
+        encoding="utf-8",
+    )
+    probs, _, _ = verify_stan_receipts_integrity(
+        receipts_path=rec_path,
+        expected_gaps=(),
+        root=tmp_path,
+        expected_case_ids={"pdb_blr", "pdb_eight_schools_centered"},
+    )
+    assert any("pdb_eight_schools_centered: receipt model mismatch" in p for p in probs), probs
+    assert any("pdb_blr: receipt model mismatch" in p for p in probs), probs
+
+
+def test_malformed_receipt_fields_serialize_with_allow_nan_false(tmp_path: Path) -> None:
+    """P2 regression: malformed/non-finite receipt error fields emit null (never math.inf) in strict JSON."""
+    rec_path, blr_rec = _copy_blr_fixture(tmp_path)
+    malformed = dict(
+        blr_rec,
+        max_lp_rel_err="not-a-float",
+        max_grad_rel_err=None,
+        max_theta_err="NaN",
+        c_trunc_nats=None,
+    )
+    rec_path.write_text(json.dumps({"n_models": 1, "n_passed": 1, "receipts": [malformed]}), encoding="utf-8")
+
+    report = run_parity_ci_gate(
+        mode="offline",
+        include_stan=True,
+        include_v09=False,
+        receipts_path=rec_path,
+        root=tmp_path,
+    )
+    assert not report.passed
+    assert report.backend_rows[0].passed is False
+    assert report.backend_rows[0].max_lp_rel_err is None
+    assert report.backend_rows[0].max_grad_rel_err is None
+    assert report.backend_rows[0].max_theta_err is None
+    rendered = json.dumps(report.to_json(), allow_nan=False)
+    parsed = json.loads(rendered)
+    assert parsed["backend_rows"][0]["max_lp_rel_err"] is None
+    assert parsed["backend_rows"][0]["max_grad_rel_err"] is None
+    assert parsed["backend_rows"][0]["max_theta_err"] is None
+
+
+def test_failure_reports_redact_absolute_paths_in_json_and_markdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 #5 regression: missing absolute receipt paths and binding error paths are redacted in JSON & Markdown."""
+    missing_receipts = tmp_path / "secret_workstation_dir" / "parity_receipts.json"
+    fake_binding_err = BrokenOptionalBindingError(
+        "broken numenomics Python binding (workspace): failed loading /home/alice/private_env/lib/_numenomics.so"
+    )
+    monkeypatch.setattr(ip, "resolve_runtime_tools", lambda **_kw: (_ for _ in ()).throw(fake_binding_err))
+
+    report = run_parity_ci_gate(
+        mode="offline",
+        include_stan=True,
+        include_v09=False,
+        receipts_path=missing_receipts,
+    )
+    assert not report.passed
+    raw_json = json.dumps(report.to_json(), allow_nan=False)
+    raw_md = report.to_markdown()
+
+    for rendered in (raw_json, raw_md):
+        assert "/home/alice" not in rendered
+        assert "secret_workstation_dir" not in rendered
+        assert str(tmp_path) not in rendered
+        assert str(Path.home()) not in rendered
+        assert "<redacted-path>" in rendered
+
 
 def test_stan_receipts_reject_contradictory_or_invalid_ported_fields(tmp_path: Path) -> None:
     """P1.2 regression: unsupported cannot mask numeric ported errors; missing/unknown status fails."""

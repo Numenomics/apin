@@ -29,6 +29,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -131,6 +132,37 @@ CorpusName = Literal["stan", "v09_pymc_jax"]
 CheckStatus = Literal["pass", "unsupported", "mismatch", "error", "skipped"]
 
 
+_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/-])"
+    r"(?:/(?:home|Users|tmp|var|private|opt|usr|etc|root|mnt|srv|run)/[^\s'\",;)\]}]+"
+    r"|[A-Za-z]:\\[^\s'\",;)\]}]+)"
+)
+
+
+def _json_finite(val: float | None) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def redact_local_paths(text: str, *, root: Path = ROOT) -> str:
+    """Rewrite repo-root paths to relative form and redact any remaining absolute filesystem paths."""
+    if not text:
+        return text
+    out = text
+    for prefix in sorted({str(root.resolve()), str(root)}, key=len, reverse=True):
+        if prefix:
+            out = out.replace(prefix + os.sep, "")
+            out = out.replace(prefix + "/", "")
+            out = out.replace(prefix, "<repo>")
+    home = str(Path.home())
+    if home and home in out:
+        out = re.sub(re.escape(home) + r"[^\s'\",;)\]}]*", "<redacted-path>", out)
+    out = _ABS_PATH_RE.sub("<redacted-path>", out)
+    return out
+
+
 class BrokenOptionalBindingError(RuntimeError):
     """Raised when an installed optional PPL or `numenomics` Python binding fails to import cleanly."""
 
@@ -200,13 +232,13 @@ class ImporterCheckRow:
             "corpus": self.corpus,
             "case_id": self.case_id,
             "status": self.status,
-            "max_lp_rel_err": self.max_lp_rel_err,
-            "max_grad_rel_err": self.max_grad_rel_err,
-            "max_native_lp_rel_err": self.max_native_lp_rel_err,
-            "max_native_grad_rel_err": self.max_native_grad_rel_err,
+            "max_lp_rel_err": _json_finite(self.max_lp_rel_err),
+            "max_grad_rel_err": _json_finite(self.max_grad_rel_err),
+            "max_native_lp_rel_err": _json_finite(self.max_native_lp_rel_err),
+            "max_native_grad_rel_err": _json_finite(self.max_native_grad_rel_err),
             "n_points": int(self.n_points),
             "tol": float(self.tol),
-            "error": self.error,
+            "error": redact_local_paths(self.error) if self.error is not None else None,
             "elapsed_s": round(float(self.elapsed_s), 4),
             "source": self.source,
         }
@@ -232,7 +264,22 @@ class BackendParityRow:
     source: str = "live"
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "corpus": self.corpus,
+            "case_id": self.case_id,
+            "backend": self.backend,
+            "reference": self.reference,
+            "passed": bool(self.passed),
+            "status": self.status,
+            "max_lp_rel_err": _json_finite(self.max_lp_rel_err),
+            "max_grad_rel_err": _json_finite(self.max_grad_rel_err),
+            "max_theta_err": _json_finite(self.max_theta_err),
+            "c_trunc_nats": _json_finite(self.c_trunc_nats),
+            "n_points": int(self.n_points),
+            "tol": float(self.tol),
+            "error": redact_local_paths(self.error) if self.error is not None else None,
+            "source": self.source,
+        }
 
 
 @dataclass(frozen=True)
@@ -252,7 +299,13 @@ class RatchetViolation:
     source: str = "live"
 
     def to_json(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            "kind": self.kind,
+            "importer": self.importer,
+            "case_id": self.case_id,
+            "message": redact_local_paths(self.message),
+            "source": self.source,
+        }
 
 
 @dataclass
@@ -301,10 +354,10 @@ class ImporterParityReport:
             "mode": self.mode,
             "passed": self.passed,
             "available_tools": dict(self.available_tools),
-            "tool_errors": list(self.tool_errors),
+            "tool_errors": [redact_local_paths(p) for p in self.tool_errors],
             "importer_summary": self.importer_summary(),
-            "manifest_problems": list(self.manifest_problems),
-            "receipt_problems": list(self.receipt_problems),
+            "manifest_problems": [redact_local_paths(p) for p in self.manifest_problems],
+            "receipt_problems": [redact_local_paths(p) for p in self.receipt_problems],
             "ratchet_violations": [v.to_json() for v in self.ratchet_violations],
             "backend_rows": [r.to_json() for r in self.backend_rows],
             "importer_rows": [r.to_json() for r in self.importer_rows],
@@ -361,13 +414,16 @@ class ImporterParityReport:
         if self.tool_errors or self.manifest_problems or self.receipt_problems or self.ratchet_violations:
             lines.extend(["", "### Failures"])
             for p in self.tool_errors:
-                lines.append(f"- **Tool error:** {p}")
+                lines.append(f"- **Tool error:** {redact_local_paths(p)}")
             for p in self.manifest_problems:
-                lines.append(f"- **Manifest:** {p}")
+                lines.append(f"- **Manifest:** {redact_local_paths(p)}")
             for p in self.receipt_problems:
-                lines.append(f"- **Receipt drift:** {p}")
+                lines.append(f"- **Receipt drift:** {redact_local_paths(p)}")
             for v in self.ratchet_violations:
-                lines.append(f"- **Ratchet ({v.kind}, {v.source})** `{v.importer}` / `{v.case_id}`: {v.message}")
+                lines.append(
+                    f"- **Ratchet ({v.kind}, {v.source})** `{v.importer}` / `{v.case_id}`: "
+                    f"{redact_local_paths(v.message)}"
+                )
 
         return "\n".join(lines) + "\n"
 
@@ -701,16 +757,23 @@ def verify_stan_receipts_integrity(
         else:
             seen_models.add(model)
 
+        expected_model = STAN_CORPUS_CASE_TO_MODEL.get(cid)
+        if expected_model is not None and model != expected_model:
+            problems.append(
+                f"{cid}: receipt model mismatch (got model={model!r}, expected {expected_model!r} "
+                "from STAN_CORPUS_CASE_TO_MODEL)"
+            )
+
         # Require explicit finite tolerance
         if "tol" not in r or not _is_finite_number(r["tol"]) or float(r["tol"]) <= 0.0:
             problems.append(f"{cid}: missing or invalid receipt `tol`: {r.get('tol')!r}")
-            r_tol = math.inf
+            r_tol = None
         else:
             r_tol = float(r["tol"])
             if r_tol > tol:
                 problems.append(f"{cid}: receipt tolerance {r_tol:.2e} exceeds CI gate {tol:.2e}")
 
-        # Strict truncation-field accounting: require explicit finite fields + exact IEEE-754 ULP match
+        # Strict truncation-field accounting: require explicit finite fields + true 4-ULP check
         if "c_trunc_count" not in r or not _is_non_negative_int(r["c_trunc_count"]):
             problems.append(f"{cid}: missing or invalid `c_trunc_count`: {r.get('c_trunc_count')!r}")
             c_count = -1
@@ -719,35 +782,47 @@ def verify_stan_receipts_integrity(
 
         if "c_trunc_nats" not in r or not _is_finite_number(r["c_trunc_nats"]):
             problems.append(f"{cid}: missing or invalid `c_trunc_nats`: {r.get('c_trunc_nats')!r}")
-            c_nats = math.nan
+            c_nats: float | None = None
         else:
             c_nats = float(r["c_trunc_nats"])
 
-        if c_count >= 0 and math.isfinite(c_nats):
+        c_trunc_ok = False
+        if c_count == 0 and c_nats is not None:
+            c_trunc_ok = c_nats == 0.0
+            if not c_trunc_ok:
+                problems.append(
+                    f"{cid}: c_trunc_nats={c_nats!r} != 0.0 for c_trunc_count=0 (exact 0.0 required)"
+                )
+        elif c_count > 0 and c_nats is not None:
             expected_nats = c_count * math.log(2.0)
-            ulp_tol = 4.0 * math.ulp(max(1.0, abs(expected_nats)))
-            if abs(c_nats - expected_nats) > ulp_tol:
+            ulp_tol = 4.0 * math.ulp(expected_nats)
+            c_trunc_ok = abs(c_nats - expected_nats) <= ulp_tol
+            if not c_trunc_ok:
                 problems.append(
                     f"{cid}: c_trunc_nats={c_nats!r} != c_trunc_count({c_count}) * ln(2) "
                     f"({expected_nats!r}, ulp_tol={ulp_tol:.3e})"
                 )
 
-        # Core numerical parity fields
-        lp_rel = float(r["max_lp_rel_err"]) if _is_finite_number(r.get("max_lp_rel_err")) else math.inf
-        g_rel = float(r["max_grad_rel_err"]) if _is_finite_number(r.get("max_grad_rel_err")) else math.inf
-        th_err = float(r["max_theta_err"]) if _is_finite_number(r.get("max_theta_err")) else math.inf
+        # Core numerical parity fields (store None rather than math.inf for invalid/non-finite fields)
+        lp_rel: float | None = float(r["max_lp_rel_err"]) if _is_finite_number(r.get("max_lp_rel_err")) else None
+        g_rel: float | None = float(r["max_grad_rel_err"]) if _is_finite_number(r.get("max_grad_rel_err")) else None
+        th_err: float | None = float(r["max_theta_err"]) if _is_finite_number(r.get("max_theta_err")) else None
         passed = (
             bool(r.get("passed"))
+            and r_tol is not None
+            and r_tol <= tol
             and _within_strict_rel_tol(lp_rel, g_rel, tol)
-            and math.isfinite(th_err)
+            and th_err is not None
             and th_err <= 1e-11
-            and c_count >= 0
-            and math.isfinite(c_nats)
+            and c_trunc_ok
         )
         if not passed:
+            lp_s = f"{lp_rel:.3e}" if lp_rel is not None else repr(r.get("max_lp_rel_err"))
+            g_s = f"{g_rel:.3e}" if g_rel is not None else repr(r.get("max_grad_rel_err"))
+            th_s = f"{th_err:.3e}" if th_err is not None else repr(r.get("max_theta_err"))
             problems.append(
                 f"{cid}: receipt parity check failed (passed={r.get('passed')}, "
-                f"lp_rel={lp_rel:.3e}, grad_rel={g_rel:.3e}, theta={th_err:.3e})"
+                f"lp_rel={lp_s}, grad_rel={g_s}, theta={th_s})"
             )
 
         # Verify cryptographic SHA-256 prefixes against required files on disk (never silently skip!)
@@ -802,7 +877,7 @@ def verify_stan_receipts_integrity(
                 max_lp_rel_err=lp_rel,
                 max_grad_rel_err=g_rel,
                 max_theta_err=th_err,
-                c_trunc_nats=c_nats if math.isfinite(c_nats) else 0.0,
+                c_trunc_nats=c_nats if c_nats is not None else 0.0,
                 n_points=int(r.get("n_probes", 0)),
                 tol=tol,
                 source="receipt",
@@ -1624,8 +1699,8 @@ def verify_v09_offline_integrity(
                 reference="finite_diff",
                 passed=ok,
                 status="pass_exact" if ok else "mismatch",
-                max_lp_rel_err=0.0 if ok else math.inf,
-                max_grad_rel_err=max_fd_rel,
+                max_lp_rel_err=0.0 if ok else None,
+                max_grad_rel_err=max_fd_rel if math.isfinite(max_fd_rel) else None,
                 n_points=len(indices),
                 tol=1e-5,
                 source="offline",
@@ -2031,6 +2106,7 @@ __all__ = [
     "expected_stan_corpus_case_ids",
     "flatten_importer_extracted_data",
     "load_expected_importer_gaps",
+    "redact_local_paths",
     "redact_tool_summary",
     "resolve_runtime_tools",
     "run_parity_ci_gate",
