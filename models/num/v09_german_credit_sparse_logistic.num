@@ -1,0 +1,15 @@
+// v09_pymc_jax #5: German Credit Sparse Logistic Stacked Funnel (D=51, Apache-2.0 / UCI CC-BY-4.0)
+model v09_german_credit_sparse_logistic[N, seq P = 25](
+    X: real[N, P],
+    y: int[N]
+) {
+    global_scale: positive ~ gamma(0.5, 0.5)
+    local_scales: positive[P] ~ gamma(0.5, 0.5)
+    unscaled_weights: real[P] ~ normal(0.0, 1.0)
+
+    weights = unscaled_weights * local_scales * global_scale
+    logits = X @ weights
+    plate n in N {
+        observe y[n] ~ bernoulli_logit(logits[n])
+    }
+}

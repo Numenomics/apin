@@ -157,10 +157,17 @@ def jax_bundle_prior_spec(
 ) -> PriorLikelihoodSpec | None:
     """Return an explicit `(logprior, loglik, sample_prior)` spec when available for `case_id`.
 
-    Black-box Stan/Frontier bundles without an explicit prior-likelihood factorization return
-    `None`, causing `blackjax_smc` to fall back cleanly to `"gaussian_reference"` tempering.
+    All 13 `v09_pymc_jax` models provide exact `(logprior, loglik, sample_prior)` splits so
+    `blackjax_smc` runs true `"prior_to_posterior"` tempering automatically. Black-box
+    Stan/Frontier bundles without an explicit prior-likelihood factorization return `None`,
+    causing `blackjax_smc` to fall back cleanly to `"gaussian_reference"` tempering.
     """
-    _ = (case_id, data, jnp)
+    _ = jnp
+    if case_id.startswith("v09_"):
+        from ..v09_pymc_jax import V09_MODELS_BY_ID, v09_prior_likelihood_spec
+
+        if case_id in V09_MODELS_BY_ID:
+            return v09_prior_likelihood_spec(case_id, data or None)
     return None
 
 

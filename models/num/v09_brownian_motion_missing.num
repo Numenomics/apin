@@ -1,0 +1,17 @@
+// v09_pymc_jax #9: BrownianMotionUnknownScalesMissingMiddle (D=32, Apache-2.0 TFP inference_gym)
+model v09_brownian_motion_missing[seq T = 30, N_obs](
+    obs_indices: index[T][N_obs],
+    obs_values: real[N_obs]
+) {
+    innovation_noise_scale: positive ~ lognormal(0.0, 2.0)
+    observation_noise_scale: positive ~ lognormal(0.0, 2.0)
+    locs: real[T] ~ flat()
+
+    potential(locs, innovation_noise_scale) += normal_lpdf(locs[0], 0.0, innovation_noise_scale)
+    plate t in T - 1 {
+        potential(locs, innovation_noise_scale) += normal_lpdf(locs[t + 1], locs[t], innovation_noise_scale)
+    }
+    plate n in N_obs {
+        observe obs_values[n] ~ normal(locs[obs_indices[n]], observation_noise_scale)
+    }
+}

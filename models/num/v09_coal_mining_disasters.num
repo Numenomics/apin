@@ -1,0 +1,24 @@
+// v09_pymc_jax #4: Coal Mining Disasters Changepoint Marginalized (D=2, MIT / CRAN Unlimited)
+model v09_coal_mining_disasters[seq T = 111](
+    n_early: real[T],
+    n_late: real[T],
+    sum_y_early: real[T],
+    sum_y_late: real[T],
+    const_pois: real
+) {
+    early_rate: positive ~ exponential(1.0)
+    late_rate: positive ~ exponential(1.0)
+
+    log_r_e = log(early_rate)
+    log_r_l = log(late_rate)
+    log_prior_s = -log(111.0)
+
+    potential(early_rate, late_rate) += log_sum_exp(
+        scan_all s in T init 0.0 with |_| {
+            log_prior_s
+                + sum_y_early[s] * log_r_e - n_early[s] * early_rate
+                + sum_y_late[s] * log_r_l - n_late[s] * late_rate
+                + const_pois
+        }
+    )
+}

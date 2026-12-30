@@ -19,10 +19,10 @@ from pathlib import Path
 from typing import Literal
 
 REGISTRY_PATH = Path(__file__).resolve().parent / "split_registry.json"
-SPLITS: tuple[str, ...] = ("dev", "val", "holdout", "applied", "applied_v06", "applied_bnn")
+SPLITS: tuple[str, ...] = ("dev", "val", "holdout", "applied", "applied_v06", "applied_bnn", "v09_pymc_jax")
 GRADES: tuple[str, ...] = ("A", "B", "C")
 
-Split = Literal["dev", "val", "holdout", "applied", "applied_v06", "applied_bnn"]
+Split = Literal["dev", "val", "holdout", "applied", "applied_v06", "applied_bnn", "v09_pymc_jax"]
 Grade = Literal["A", "B", "C"]
 
 
@@ -35,6 +35,13 @@ class SplitEntry:
     reference_grade: Grade
     grade_note: str
     bench: str
+    license: str = ""
+    data_license: str = ""
+    upstream_url: str = ""
+    source_ecosystem: str = ""
+    dim: int | None = None
+    track: str = ""
+    reference_source: str = ""
 
     @property
     def quarantined(self) -> bool:
@@ -119,6 +126,13 @@ def parse_registry(doc: dict) -> SplitRegistry:
             reference_grade=t["reference_grade"],
             grade_note=str(t.get("grade_note", "")),
             bench=str(t.get("bench", "")),
+            license=str(t.get("license", "")),
+            data_license=str(t.get("data_license", "")),
+            upstream_url=str(t.get("upstream_url", "")),
+            source_ecosystem=str(t.get("source_ecosystem", "")),
+            dim=int(t["dim"]) if t.get("dim") is not None else None,
+            track=str(t.get("track", "")),
+            reference_source=str(t.get("reference_source", "")),
         )
         for t in doc["targets"]
     )

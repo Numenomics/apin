@@ -1,0 +1,40 @@
+// v09_pymc_jax #2: USA Daily Births HSGP (GP-Births Model 3, D=70, MIT / NVSS Public Domain)
+model v09_births_hsgp[N, seq M_tr = 20, seq M_per = 20, seq M_sin = 19](
+    y: real[N],
+    dow: index[7][N],
+    omega_trend: positive[M_tr],
+    phi_trend: real[N, M_tr],
+    phi_cos: real[N, M_per],
+    phi_sin: real[N, M_sin],
+    ls_trend_mu: real,
+    ls_year_mu: real
+) {
+    amplitude_trend: positive ~ half_normal(1.0)
+    ls_trend: positive ~ lognormal(ls_trend_mu, 1.0)
+    beta_trend: real[M_tr] ~ normal(0.0, 1.0)
+
+    amplitude_year_periodic: positive ~ half_normal(1.0)
+    ls_year_periodic: positive ~ lognormal(ls_year_mu, 1.0)
+    beta_year_cos: real[M_per] ~ normal(0.0, 1.0)
+    beta_year_sin: real[M_sin] ~ normal(0.0, 1.0)
+
+    b_dow_no_monday: real[6] ~ normal(0.0, 1.0)
+    sigma: positive ~ half_normal(0.5)
+
+    // Trend HSGP: variance = amplitude_trend (matching PyMC ExpQuad scaling)
+    s_trend = sqrt(amplitude_trend * 2.5066282746310002 * ls_trend * exp(-0.5 * (ls_trend * omega_trend) ^ 2))
+    f_trend = phi_trend @ (s_trend * beta_trend)
+
+    // Periodic HSGP (matching PyMC >= 6.5.0 HSGPPeriodic: a = 1 / (4 * ls^2), q2_j = c_j * ive(j, a))
+    a_per = 1.0 / (4.0 * ls_year_periodic * ls_year_periodic)
+    s_year = scan_all j in M_per init 0.0 with |_| {
+        c_j = select(j == 0, 1.0, 2.0)
+        amplitude_year_periodic * sqrt(c_j * bessel_ive(j, a_per))
+    }
+    f_year = phi_cos @ (s_year * beta_year_cos) + phi_sin @ (s_year[1:] * beta_year_sin)
+
+    b_dow = scan_all d in 7 init 0.0 with |_| { select(d == 0, 0.0, b_dow_no_monday[d - 1]) }
+    plate i in N {
+        observe y[i] ~ normal(f_trend[i] + f_year[i] + b_dow[dow[i]], sigma)
+    }
+}

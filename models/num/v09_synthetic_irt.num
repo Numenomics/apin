@@ -1,0 +1,15 @@
+// v09_pymc_jax #11: SyntheticItemResponseTheory 1PL Rasch (D=501, Apache-2.0 TFP inference_gym)
+model v09_synthetic_irt[N, seq S = 400, seq Q = 100](
+    student_ids: index[S][N],
+    question_ids: index[Q][N],
+    correct: int[N]
+) {
+    mean_student_ability ~ normal(0.75, 1.0)
+    centered_student_ability: real[S] ~ normal(0.0, 1.0)
+    question_difficulty: real[Q] ~ normal(0.0, 1.0)
+
+    plate n in N {
+        logit_n = centered_student_ability[student_ids[n]] - question_difficulty[question_ids[n]] + mean_student_ability
+        observe correct[n] ~ bernoulli_logit(logit_n)
+    }
+}

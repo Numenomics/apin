@@ -1,0 +1,11 @@
+// v09_pymc_jax #13: GermanCreditNumericProbitRegression (D=25, Apache-2.0 / UCI CC-BY-4.0)
+model v09_german_credit_probit[N, seq P = 25](
+    X: real[N, P],
+    y: int[N]
+) {
+    weights: real[P] ~ normal(0.0, 1.0)
+    eta = X @ weights
+    plate n in N {
+        potential(weights) += select(y[n] == 1, std_normal_lcdf(eta[n]), std_normal_lcdf(-eta[n]))
+    }
+}
