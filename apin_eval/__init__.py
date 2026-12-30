@@ -325,6 +325,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "read_eval_ledger": (".provenance", "read_eval_ledger"),
     "validate_release_batch": (".provenance", "validate_release_batch"),
     "verify_raw_shard_checksums": (".provenance", "verify_raw_shard_checksums"),
+    "CONSTRAINED_ABS_TOL": (".native_ppl_parity", "CONSTRAINED_ABS_TOL"),
+    "CONSTRAINED_PARITY_POINTS": (".native_ppl_parity", "CONSTRAINED_PARITY_POINTS"),
+    "CONSTRAINED_PARITY_SCHEMA": (".native_ppl_parity", "CONSTRAINED_PARITY_SCHEMA"),
+    "CONSTRAINED_REL_TOL": (".native_ppl_parity", "CONSTRAINED_REL_TOL"),
+    "NATIVE_PPL_BACKENDS": (".native_ppl_parity", "NATIVE_PPL_BACKENDS"),
+    "NATIVE_PPL_TRACK": (".native_ppl_parity", "NATIVE_PPL_TRACK"),
+    "ConstrainedParamSpec": (".native_ppl_parity", "ConstrainedParamSpec"),
+    "ConstrainedParityError": (".native_ppl_parity", "ConstrainedParityError"),
+    "ConstrainedParityReceipt": (".native_ppl_parity", "ConstrainedParityReceipt"),
+    "check_constrained_parity": (".native_ppl_parity", "check_constrained_parity"),
+    "constrained_parity_points": (".native_ppl_parity", "constrained_parity_points"),
+    "dump_constrained_parity_receipts": (".native_ppl_parity", "dump_constrained_parity_receipts"),
+    "load_constrained_parity_receipts": (".native_ppl_parity", "load_constrained_parity_receipts"),
+    "require_constrained_parity": (".native_ppl_parity", "require_constrained_parity"),
 }
 
 __all__ = [
@@ -647,6 +661,20 @@ __all__ = [
     "read_eval_ledger",
     "validate_release_batch",
     "verify_raw_shard_checksums",
+    "CONSTRAINED_ABS_TOL",
+    "CONSTRAINED_PARITY_POINTS",
+    "CONSTRAINED_PARITY_SCHEMA",
+    "CONSTRAINED_REL_TOL",
+    "NATIVE_PPL_BACKENDS",
+    "NATIVE_PPL_TRACK",
+    "ConstrainedParamSpec",
+    "ConstrainedParityError",
+    "ConstrainedParityReceipt",
+    "check_constrained_parity",
+    "constrained_parity_points",
+    "dump_constrained_parity_receipts",
+    "load_constrained_parity_receipts",
+    "require_constrained_parity",
 ]
 
 def __getattr__(name: str) -> Any:

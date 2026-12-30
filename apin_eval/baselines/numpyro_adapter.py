@@ -9,6 +9,7 @@ host CPU devices rather than lockstep single-device `vmap`.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from dataclasses import dataclass
@@ -24,11 +25,15 @@ from ._jax_lane import (
     ParityReport,
     case_parity_spec,
     compile_seconds,
+    configure_jax_cpu_env,
     import_optional,
     is_available,
     jax_lp_grad,
     require_parity,
+    resolve_jax_device_count,
 )
+
+_LOG = logging.getLogger(__name__)
 
 
 def is_numpyro_available() -> bool:
@@ -47,6 +52,9 @@ class JaxPeerRun:
     sampling_seconds: float | None = None
     warmup_evals: int | None = None
     sampling_evals: int | None = None
+    jax_device_count: int | None = None
+    jax_execution_mode: str | None = None
+    tempering_mode: str | None = None
 
 
 def _block_tree(jax: Any, tree: Any) -> Any:
@@ -74,11 +82,28 @@ def run_numpyro_nuts(
     max_tree_depth: int = 10,
 ) -> JaxPeerRun:
     """Gate `logp` against `reference_lp_grad`, then run NumPyro NUTS with `potential = -logp`."""
+    n_chains = int(num_chains)
+    jax_env = configure_jax_cpu_env(threads=int(cpu_cores_pinned), n_chains=n_chains)
     os.environ.setdefault("JAX_ENABLE_X64", "1")
     jax = import_optional("jax")
     jax.config.update("jax_enable_x64", True)
     numpyro = import_optional("numpyro")
     infer = import_optional("numpyro.infer")
+    jax_device_count = resolve_jax_device_count(jax)
+    use_pmap = n_chains > 1 and int(cpu_cores_pinned) > 1 and jax_device_count >= n_chains
+    jax_exec_mode = "sequential" if n_chains <= 1 else ("pmap" if use_pmap else "lax.map")
+    pmap_fallback = bool(n_chains > 1 and int(cpu_cores_pinned) > 1 and not use_pmap)
+    if pmap_fallback:
+        _LOG.warning(
+            "NumPyro multi-core pmap fallback to serial lax.map on case=%s: "
+            "n_chains=%d cpu_cores_pinned=%d jax_device_count=%d (requested=%d, jax_already_imported=%s)",
+            case_id,
+            n_chains,
+            int(cpu_cores_pinned),
+            jax_device_count,
+            jax_env["requested_device_count"],
+            jax_env["jax_already_imported"],
+        )
     hw_profile = "cpu-1" if int(cpu_cores_pinned) <= 1 else "cpu-N"
     protocol = BaselineProtocolMetadata(
         adapter="numpyro",
@@ -90,6 +115,10 @@ def run_numpyro_nuts(
         hardware_profile=hw_profile,
         extra=(
             ("jax", str(getattr(jax, "__version__", "unknown"))),
+            ("jax_device_count", str(jax_device_count)),
+            ("jax_execution_mode", jax_exec_mode),
+            ("jax_pmap_fallback", str(pmap_fallback).lower()),
+            ("xla_host_device_count_requested", str(jax_env["requested_device_count"])),
             ("target_accept_prob", str(float(target_accept_prob))),
             ("max_tree_depth", str(int(max_tree_depth))),
         ),
@@ -104,8 +133,6 @@ def run_numpyro_nuts(
     phase_compile_s: list[float] = []
     phase_exec_s: list[float] = []
     try:
-        n_chains = int(num_chains)
-        use_pmap = n_chains > 1 and int(cpu_cores_pinned) > 1 and len(jax.devices()) >= n_chains
 
         def _make_aot_chain_method(base_xform: Any) -> Any:
             def _wrap(fn: Any) -> Any:
@@ -182,9 +209,20 @@ def run_numpyro_nuts(
             oracle_counts={"log_density_gradient": warm_evals + samp_evals + n_chains},
             chains=x,
         )
-        return JaxPeerRun(sub, x, parity, timing, protocol, divergences=divergences,
-                          warmup_seconds=timing.warmup_s, sampling_seconds=timing.sampling_s,
-                          warmup_evals=warm_evals + n_chains, sampling_evals=samp_evals)
+        return JaxPeerRun(
+            sub,
+            x,
+            parity,
+            timing,
+            protocol,
+            divergences=divergences,
+            warmup_seconds=timing.warmup_s,
+            sampling_seconds=timing.sampling_s,
+            warmup_evals=warm_evals + n_chains,
+            sampling_evals=samp_evals,
+            jax_device_count=jax_device_count,
+            jax_execution_mode=jax_exec_mode,
+        )
     except Exception as exc:
         timing = LaneTiming(jit_s + sum(phase_compile_s), time.perf_counter() - t0)
         status = "timeout" if isinstance(exc, TimeoutError) else "crash"
@@ -198,7 +236,15 @@ def run_numpyro_nuts(
             oracle_counts=counts,
             error=f"{type(exc).__name__}: {exc}",
         )
-        return JaxPeerRun(sub, None, parity, timing, protocol)
+        return JaxPeerRun(
+            sub,
+            None,
+            parity,
+            timing,
+            protocol,
+            jax_device_count=jax_device_count,
+            jax_execution_mode=jax_exec_mode,
+        )
 
 
 __all__ = ["JaxPeerRun", "is_numpyro_available", "run_numpyro_nuts"]

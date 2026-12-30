@@ -110,6 +110,10 @@ DIAGNOSTIC_SUMMARY_FIELDS: tuple[str, ...] = (
     "log_z_se",
     "normalization_provenance",
     "coordinate_space",
+    "jax_device_count",
+    "jax_execution_mode",
+    "jax_pmap_fallback",
+    "tempering_mode",
 )
 THREAD_ENV_VARS: tuple[str, ...] = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
@@ -680,16 +684,27 @@ def run_numenomics_native(
         try:
             proc = subprocess.run(launch_cmd, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
+            timeout_wall = time.perf_counter() - t0
             return _row(
                 "timeout",
-                time.perf_counter() - t0,
+                timeout_wall,
                 0.0,
+                total_seconds=float(timeout_wall),
                 evals=0,
                 evals_source="native_engine_counter",
                 access_contract=access_contract,
                 error=f"native worker exceeded hard timeout: {exc}"[:500],
             )
-        wall = time.perf_counter() - t0
+        raw_wall = time.perf_counter() - t0
+
+        def _split_native_wall(compile_raw: Any) -> tuple[float, float, float]:
+            try:
+                c_val = float(compile_raw or 0.0)
+            except (TypeError, ValueError):
+                c_val = 0.0
+            c_s = c_val if (math.isfinite(c_val) and c_val > 0.0) else 0.0
+            sample_w = max(0.0, raw_wall - c_s)
+            return sample_w, c_s, float(c_s + sample_w)
 
         sidecar = Path(f"{out_bin}.json")
         diag: dict[str, Any] | None = None
@@ -698,7 +713,7 @@ def run_numenomics_native(
                 diag = json.loads(sidecar.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 diag = None
-        compile_s = float((diag or {}).get("compile_s", 0.0) or 0.0)
+        sample_wall, compile_s, total_s = _split_native_wall((diag or {}).get("compile_s", 0.0))
         evals_source = str((diag or {}).get("evals_source", "native_engine_counter"))
         total_evals = int((diag or {}).get("total_evals", 0) or 0)
         extra_top: dict[str, Any] = {
@@ -718,11 +733,29 @@ def run_numenomics_native(
                 and _is_clean_stan_import_refusal(proc.returncode, proc.stderr)
                 else "crash"
             )
-            return _row(status, wall, compile_s, evals=total_evals, diagnostics=compact, error=err, **extra_top)
+            return _row(
+                status,
+                sample_wall,
+                compile_s,
+                total_seconds=total_s,
+                evals=total_evals,
+                diagnostics=compact,
+                error=err,
+                **extra_top,
+            )
 
         payload = out_bin.read_bytes()
         if len(payload) < 16:
-            return _row("crash", wall, compile_s, evals=total_evals, diagnostics=compact, error="truncated approx_v2.bin header", **extra_top)
+            return _row(
+                "crash",
+                sample_wall,
+                compile_s,
+                total_seconds=total_s,
+                evals=total_evals,
+                diagnostics=compact,
+                error="truncated approx_v2.bin header",
+                **extra_top,
+            )
         _, _, hdr_dim, _ = struct.unpack_from("<IIII", payload, 0)
         param_names = list((diag or {}).get("param_names") or [])
         expected_dim = len(param_names) if param_names else int(hdr_dim)
@@ -734,8 +767,9 @@ def run_numenomics_native(
         except ProtocolError as exc:
             return _row(
                 "crash",
-                wall,
+                sample_wall,
                 compile_s,
+                total_seconds=total_s,
                 evals=total_evals,
                 diagnostics=compact,
                 error=f"ProtocolError: {exc}"[:500],
@@ -750,7 +784,7 @@ def run_numenomics_native(
             if isinstance(embedded, dict):
                 diag = {**embedded, **(diag or {})}
                 param_names = list(diag.get("param_names") or param_names)
-                compile_s = float(diag.get("compile_s", compile_s) or 0.0)
+                sample_wall, compile_s, total_s = _split_native_wall(diag.get("compile_s", compile_s))
                 evals_source = str(diag.get("evals_source", evals_source))
                 total_evals = int(diag.get("total_evals", total_evals) or 0)
                 extra_top["evals_source"] = evals_source
@@ -760,8 +794,9 @@ def run_numenomics_native(
         if res.abstained:
             return _row(
                 "abstain",
-                wall,
+                sample_wall,
                 compile_s,
+                total_seconds=total_s,
                 evals=total_evals,
                 diagnostics=compact,
                 abstain=True,
@@ -771,9 +806,9 @@ def run_numenomics_native(
 
         return _row(
             "ok",
-            wall,
+            sample_wall,
             compile_s,
-            total_seconds=float(wall),
+            total_seconds=total_s,
             **{
                 k: diag[k]
                 for k in ("warmup_seconds", "sampling_seconds", "warmup_evals", "sampling_evals")

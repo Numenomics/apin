@@ -1895,8 +1895,7 @@ def run_numenomics_head_to_head(
                 raw_chains, raw_names, bs_names
             )
             compile_s = float(raw.get("compile_seconds", 0.0) or 0.0)
-            total_s = float(raw.get("wall_seconds", 0.0) or 0.0)
-            sampling_s = max(0.0, total_s - compile_s)
+            sampling_s = float(raw.get("wall_seconds", 0.0) or 0.0)
             diag_raw = raw.get("diagnostics") or {}
             divergences = int(diag_raw.get("n_divergent", 0) or 0)
             samp_evals = raw.get("sampling_evals", diag_raw.get("sampling_evals"))
