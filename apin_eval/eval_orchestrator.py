@@ -503,6 +503,45 @@ def cpu_pairs(sys_cpu: Path | str = "/sys/devices/system/cpu", allowed: Sequence
     return pairs
 
 
+_CALIBRATION_RUNTIME_PRIMED = False
+
+
+def _prime_calibration_runtime() -> bool:
+    """One-time SciPy/OpenBLAS import and single-threaded warm-up before calibration timing.
+
+    Importing SciPy mid-shard (e.g. via ``RefereeCache.get``) loads SciPy's bundled
+    OpenBLAS shared library and mutates in-process BLAS/glibc state, which can shift
+    ``calibration_probe`` by >5% between ``before`` and ``after`` even on a flat-clock
+    host. Priming SciPy once before the warm-up timer ensures both probes see identical
+    loaded-library state.
+    """
+    global _CALIBRATION_RUNTIME_PRIMED
+    if _CALIBRATION_RUNTIME_PRIMED:
+        return False
+    from contextlib import nullcontext
+
+    try:
+        import scipy.linalg
+        import scipy.stats
+    except ImportError:
+        _CALIBRATION_RUNTIME_PRIMED = True
+        return False
+
+    try:
+        from threadpoolctl import threadpool_limits
+
+        tp_ctx: Any = threadpool_limits(limits=1)
+    except Exception:
+        tp_ctx = nullcontext()
+
+    with tp_ctx:
+        spd = np.eye(8, dtype=np.float64) * 2.0
+        scipy.linalg.cholesky(spd, lower=True, check_finite=False)
+        float(scipy.stats.norm.cdf(0.0))
+    _CALIBRATION_RUNTIME_PRIMED = True
+    return True
+
+
 def calibration_probe(
     reps: int = 9,
     inner: int = 160,
@@ -512,19 +551,13 @@ def calibration_probe(
 ) -> float:
     """Minimum seconds over `reps` of a fixed single-threaded workload (~60 ms), after warm-up.
 
-    Pins execution to `cpu_id` (or the first active physical core from `cpu_pairs()`) and
-    BLAS/OpenMP threadpools to 1 thread (via `threadpoolctl` when available), then runs a
-    ~1.2 s warmup loop before recording timings so cold P-state wakeups do not trigger
-    spurious >5% drift quarantines on `shard_000`.
+    Pins execution to `cpu_id` (or the first active physical core from `cpu_pairs()`),
+    primes SciPy/OpenBLAS once before timing, caps BLAS/OpenMP threadpools to 1 thread
+    (via `threadpoolctl` when available), and runs a ~1.2 s warmup loop before recording
+    timings so cold P-state wakeups or mid-shard OpenBLAS loads do not trigger spurious
+    >5% drift quarantines on `shard_000`.
     """
     from contextlib import nullcontext
-
-    try:
-        from threadpoolctl import threadpool_limits
-
-        tp_ctx = threadpool_limits(limits=1)
-    except Exception:
-        tp_ctx = nullcontext()
 
     target_cpu: int | None = int(cpu_id) if cpu_id is not None else None
     if target_cpu is None and hasattr(os, "sched_getaffinity"):
@@ -533,26 +566,35 @@ def calibration_probe(
             target_cpu = int(pairs[0][0])
     pin_ctx = pinned_to([target_cpu]) if target_cpu is not None else nullcontext()
 
-    with pin_ctx, tp_ctx:
-        rng = np.random.default_rng(1234)
-        a = rng.standard_normal((160, 160))
-        spd = a @ a.T + 160 * np.eye(160)
-        x = rng.standard_normal(1_000_000)
+    with pin_ctx:
+        _prime_calibration_runtime()
+        try:
+            from threadpoolctl import threadpool_limits
 
-        def _once() -> float:
-            t0 = time.perf_counter()
-            for _ in range(int(inner)):
-                np.linalg.cholesky(spd)
-            float(np.sum(np.log1p(np.exp(-np.abs(x)))))
-            return time.perf_counter() - t0
+            tp_ctx: Any = threadpool_limits(limits=1)
+        except Exception:
+            tp_ctx = nullcontext()
 
-        warm_s = max(0.0, float(warmup_seconds)) if math.isfinite(float(warmup_seconds)) else 0.0
-        warm_deadline = time.perf_counter() + warm_s
-        _once()
-        _once()
-        while time.perf_counter() < warm_deadline:
+        with tp_ctx:
+            rng = np.random.default_rng(1234)
+            a = rng.standard_normal((160, 160))
+            spd = a @ a.T + 160 * np.eye(160)
+            x = rng.standard_normal(1_000_000)
+
+            def _once() -> float:
+                t0 = time.perf_counter()
+                for _ in range(int(inner)):
+                    np.linalg.cholesky(spd)
+                float(np.sum(np.log1p(np.exp(-np.abs(x)))))
+                return time.perf_counter() - t0
+
+            warm_s = max(0.0, float(warmup_seconds)) if math.isfinite(float(warmup_seconds)) else 0.0
+            warm_deadline = time.perf_counter() + warm_s
             _once()
-        return float(min(_once() for _ in range(int(reps))))
+            _once()
+            while time.perf_counter() < warm_deadline:
+                _once()
+            return float(min(_once() for _ in range(int(reps))))
 
 
 def calibration_drift(before: float, after: float) -> float:
@@ -1979,6 +2021,12 @@ def run_worker(
         )
 
     started_at = datetime.now(timezone.utc).isoformat()
+
+    # Prime per-case referees BEFORE the initial calibration probe (and strictly AFTER
+    # private pre-run ledger recording above) so one-time SciPy/OpenBLAS loading and
+    # reference setup cannot shift `before` vs `after` calibration timings.
+    for cid in dict.fromkeys(str(d["case_id"]) for d in shard_doc["cells"]):
+        refs.get(cid)
 
     with pinned_to([pair[0]]):
         before = probe()

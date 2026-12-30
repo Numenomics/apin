@@ -1688,3 +1688,94 @@ def test_zero_leak_guard_catches_leaks_across_all_text_files_and_case_variants(
         probs_u16 = mod.check_private_holdout_zero_leak()
         assert any("private target ID leak" in p and rel_str in p for p in probs_u16), f"missed {enc} leak: {probs_u16}"
         f.unlink()
+
+
+def test_run_worker_private_shard_primes_referees_after_pre_run_ledger_and_before_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anti-P0-1 ordering: private pre_run ledger precedes referee priming, which precedes calibration probe."""
+    import os
+
+    from apin_eval import provenance as prov_mod
+
+    pack_dir = tmp_path / "pack_order"
+    _build_synthetic_pack(pack_dir, include_salted=False, include_logz=False)
+    pack = load_private_pack(pack_dir)
+    assert pack is not None
+
+    plan = co.make_plan(
+        ["priv_test_alpha"],
+        ["good_peer"],
+        split=PRIMARY_PRIVATE_SPLIT,
+        pack_dir=pack_dir,
+        n_seeds=1,
+        n_shards=1,
+        n_draws=100,
+        n_null=20,
+        release_batch_id="batch-ref-prime-order-001",
+        numenomics_git_sha="deadbeef1234",
+    )
+    shard = {
+        **{k: v for k, v in plan.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan, 0)],
+    }
+
+    events: list[str] = []
+    real_ensure = prov_mod.ensure_eval_ledger_entry
+    real_ref_get = co.RefereeCache.get
+
+    def tracking_ensure(pdir: Any, entry: Any) -> Any:
+        rec = real_ensure(pdir, entry)
+        events.append(f"ledger:{entry['phase']}")
+        return rec
+
+    def tracking_ref_get(self: co.RefereeCache, case_id: str) -> Any:
+        was_cached = case_id in self._refs
+        assert len(read_eval_ledger(pack_dir)) == 1
+        events.append(f"{'ref_hit' if was_cached else 'ref_prime'}:{case_id}")
+        return real_ref_get(self, case_id)
+
+    monkeypatch.setattr(prov_mod, "ensure_eval_ledger_entry", tracking_ensure)
+    monkeypatch.setattr(co.RefereeCache, "get", tracking_ref_get)
+
+    probe_calls = {"n": 0}
+
+    def probe_fn() -> float:
+        probe_calls["n"] += 1
+        events.append("probe:before" if probe_calls["n"] == 1 else "probe:after")
+        return 0.05
+
+    def runner_fn(cell: co.Cell, _sdoc: Any, _bdir: Path, _cpus: Any) -> dict[str, Any]:
+        events.append(f"runner:{cell.method}")
+        ref = pack.get_target(cell.case_id).load_reference_target()
+        flat = ref.chains.reshape(-1, ref.chains.shape[-1])
+        draws = flat[np.random.default_rng(7).integers(0, len(flat), size=(2, 50))]
+        return {
+            "status": "ok",
+            "draws": draws,
+            "constrained": True,
+            "wall_seconds": 0.05,
+            "evals": 200,
+            "numenomics_git_sha": "deadbeef1234",
+            "worker_sha256": "b" * 64,
+        }
+
+    allowed_cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
+    res = co.run_worker(
+        shard,
+        tmp_path / "work_order",
+        method_runner=runner_fn,
+        probe=probe_fn,
+        pairs=[(allowed_cpu, None)],
+        thermal_sys_root=tmp_path / "no_sys",
+    )
+    assert res["provenance"]["prior_private_eval_count"] == 0
+    assert events == [
+        "ledger:pre_run",
+        "ref_prime:priv_test_alpha",
+        "probe:before",
+        "runner:good_peer",
+        "ref_hit:priv_test_alpha",
+        "probe:after",
+    ]

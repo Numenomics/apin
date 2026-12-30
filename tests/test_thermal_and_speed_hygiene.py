@@ -288,6 +288,265 @@ def test_steady_state_prewarm_raises_when_child_worker_fails(
         tt.run_steady_state_prewarm([0], seconds=1.0, sys_root=tmp_path / "no_sys")
 
 
+def test_main_file_is_spawnable_and_parse_cpu_ids_arg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_script = tmp_path / "script.py"
+    real_script.write_text("pass\n", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__file__=str(real_script)))
+    assert tt._main_file_is_spawnable() is True
+
+    for fake_main in (
+        SimpleNamespace(),
+        SimpleNamespace(__file__=None),
+        SimpleNamespace(__file__=""),
+        SimpleNamespace(__file__="<stdin>"),
+        SimpleNamespace(__file__="<string>"),
+        SimpleNamespace(__file__=str(tmp_path / "does_not_exist.py")),
+    ):
+        monkeypatch.setitem(sys.modules, "__main__", fake_main)
+        assert tt._main_file_is_spawnable() is False
+
+    assert tt._parse_cpu_ids_arg(None) is None
+    assert tt._parse_cpu_ids_arg("0,2,4,6") == [0, 2, 4, 6]
+    assert tt._parse_cpu_ids_arg("0-2,6,2") == [0, 1, 2, 6]
+    for bad_cpus in ("", "  ", ",", "0,,2", "0,", ",0", "3-1", "-1", "a-b", "0-1-2", "foo"):
+        with pytest.raises(ValueError):
+            tt._parse_cpu_ids_arg(bad_cpus)
+
+
+def test_steady_state_prewarm_cli_and_api_reject_malformed_args(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sys_mock = tmp_path / "no_sys"
+
+    # CLI rejects malformed --cpus and non-finite / negative --seconds with non-zero exit code.
+    bad_cli_invocations = [
+        ["--cpus", "", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", ",", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "0,,2", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "3-1", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "-1", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "a-b", "--seconds", "0", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "nan", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "inf", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "-inf", "--sys-root", str(sys_mock)],
+        ["--cpus", "0", "--seconds", "-1", "--sys-root", str(sys_mock)],
+    ]
+    for argv in bad_cli_invocations:
+        with pytest.raises(SystemExit) as exc_info:
+            tt.main(argv)
+        assert exc_info.value.code != 0
+        _ = capsys.readouterr()
+
+    # Python API also rejects negative/non-finite seconds and empty/negative explicit cpu_ids.
+    for bad_sec in (float("nan"), float("inf"), float("-inf"), -0.5, -1.0):
+        with pytest.raises(ValueError, match="finite non-negative"):
+            tt.run_steady_state_prewarm([0], seconds=bad_sec, sys_root=sys_mock)
+    with pytest.raises(ValueError, match="empty"):
+        tt.run_steady_state_prewarm([], seconds=0.0, sys_root=sys_mock)
+    with pytest.raises(ValueError, match="negative CPU id"):
+        tt.run_steady_state_prewarm([-1], seconds=0.0, sys_root=sys_mock)
+
+
+def test_steady_state_prewarm_recursion_guard_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "__main__", SimpleNamespace(__file__="<stdin>"))
+    monkeypatch.setenv(tt._PREWARM_SUBPROCESS_ENV_GUARD, "1")
+
+    popen_called = False
+
+    def fail_if_popen(*args: Any, **kwargs: Any) -> Any:
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("subprocess.Popen must not be called when recursion guard is set")
+
+    monkeypatch.setattr(tt.subprocess, "Popen", fail_if_popen)
+
+    with pytest.raises(RuntimeError, match="already inside delegated subprocess"):
+        tt.run_steady_state_prewarm([0], seconds=0.1, sys_root=tmp_path / "no_sys")
+    with pytest.raises(RuntimeError, match="refusing recursive"):
+        tt._run_steady_state_prewarm_subprocess((0,), 0.1, sys_root=tmp_path / "no_sys")
+    assert popen_called is False
+
+
+def test_steady_state_prewarm_subprocess_timeout_and_interrupt_kill_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_popen = subprocess.Popen
+    seen_start_new_session: list[bool] = []
+    seen_env_guards: list[str | None] = []
+
+    def _wait_for_pid_file(path: Path, deadline_s: float = 5.0) -> int:
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8").strip()
+                if text.isdigit():
+                    return int(text)
+            time.sleep(0.02)
+        raise AssertionError(f"grandchild PID file {path} was not written in time")
+
+    def _pid_is_gone(pid: int, deadline_s: float = 2.0) -> bool:
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.02)
+        return False
+
+    # 1. Timeout path: child spawns a SIGTERM-ignoring grandchild in the same process group.
+    #    Bounded wait must time out, SIGTERM/SIGKILL the entire process group, reap child, and raise RuntimeError.
+    gc_pid_timeout = tmp_path / "gc_timeout.pid"
+    sleeper_script = (
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        f"pathlib.Path({str(gc_pid_timeout)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n"
+    )
+    spawned_procs: list[subprocess.Popen[str]] = []
+
+    def fake_popen_timeout(cmd: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        seen_start_new_session.append(bool(kwargs.get("start_new_session")))
+        seen_env_guards.append((kwargs.get("env") or {}).get(tt._PREWARM_SUBPROCESS_ENV_GUARD))
+        proc = real_popen([sys.executable, "-c", sleeper_script], **kwargs)
+        spawned_procs.append(proc)
+        _wait_for_pid_file(gc_pid_timeout)
+        return proc
+
+    monkeypatch.setattr(tt.subprocess, "Popen", fake_popen_timeout)
+    with pytest.raises(RuntimeError, match="timed out"):
+        tt._run_steady_state_prewarm_subprocess(
+            (0,), 0.1, sys_root=tmp_path / "no_sys", timeout_s=0.15
+        )
+    assert seen_start_new_session == [True]
+    assert seen_env_guards == ["1"]
+    assert spawned_procs[-1].poll() is not None
+    assert _pid_is_gone(int(gc_pid_timeout.read_text(encoding="utf-8").strip()))
+
+    # 2. Interruption path (KeyboardInterrupt during communicate): entire process group including
+    #    grandchild must be terminated and KeyboardInterrupt re-raised cleanly.
+    gc_pid_interrupt = tmp_path / "gc_interrupt.pid"
+    sleeper_interrupt = (
+        "import pathlib, signal, subprocess, sys, time\n"
+        "gc = subprocess.Popen([sys.executable, '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        f"pathlib.Path({str(gc_pid_interrupt)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n"
+    )
+    interrupt_procs: list[subprocess.Popen[str]] = []
+
+    def fake_popen_interrupt(cmd: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        seen_start_new_session.append(bool(kwargs.get("start_new_session")))
+        proc = real_popen([sys.executable, "-c", sleeper_interrupt], **kwargs)
+        interrupt_procs.append(proc)
+        _wait_for_pid_file(gc_pid_interrupt)
+
+        def raise_kb(*_a: Any, **_kw: Any) -> tuple[str, str]:
+            raise KeyboardInterrupt("simulated ctrl-c")
+
+        proc.communicate = raise_kb  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(tt.subprocess, "Popen", fake_popen_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="simulated ctrl-c"):
+        tt._run_steady_state_prewarm_subprocess(
+            (0,), 0.1, sys_root=tmp_path / "no_sys", timeout_s=5.0
+        )
+    assert seen_start_new_session == [True, True]
+    assert interrupt_procs[-1].poll() is not None
+    assert _pid_is_gone(int(gc_pid_interrupt.read_text(encoding="utf-8").strip()))
+
+
+def test_steady_state_prewarm_cli_python_c_and_stdin_heredoc(tmp_path: Path) -> None:
+    allowed_cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
+    sys_mock = tmp_path / "sys_cli"
+    _build_mock_sysfs(sys_mock, cpu_freqs_khz={allowed_cpu: 4_000_000}, tctl_mc=62_500)
+
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT)
+
+    # 1. Direct CLI invocation: `python -m apin_eval.thermal_telemetry --cpus ... --seconds 0.2`
+    cli_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "apin_eval.thermal_telemetry",
+            "--cpus",
+            str(allowed_cpu),
+            "--seconds",
+            "0.2",
+            "--sys-root",
+            str(sys_mock),
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr or cli_proc.stdout
+    cli_doc = json.loads(cli_proc.stdout)
+    assert cli_doc["skipped"] is False
+    assert cli_doc["cpu_ids"] == [allowed_cpu]
+    assert cli_doc["elapsed_s"] >= 0.15
+    assert cli_doc["pkg_temp_c_start"] == pytest.approx(62.5)
+    assert cli_doc["freq_mhz_start"] == pytest.approx(4000.0)
+
+    # 2. `python -c` invocation (__main__ has no __file__) delegates cleanly via subprocess.
+    code = (
+        "import json; "
+        "from apin_eval.thermal_telemetry import run_steady_state_prewarm; "
+        f"res = run_steady_state_prewarm([{allowed_cpu}], seconds=0.2, sys_root={str(sys_mock)!r}); "
+        "print(json.dumps(res))"
+    )
+    dash_c_proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),  # intentionally outside repo root to verify PYTHONPATH propagation
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dash_c_proc.returncode == 0, dash_c_proc.stderr or dash_c_proc.stdout
+    dash_c_doc = json.loads(dash_c_proc.stdout)
+    assert dash_c_doc["skipped"] is False
+    assert dash_c_doc["cpu_ids"] == [allowed_cpu]
+    assert dash_c_doc["elapsed_s"] >= 0.15
+    assert dash_c_doc["pkg_temp_c_start"] == pytest.approx(62.5)
+
+    # 3. Heredoc / stdin invocation (`python -`, where __main__.__file__ == '<stdin>').
+    stdin_script = (
+        "import json, sys\n"
+        "assert getattr(sys.modules['__main__'], '__file__', None) == '<stdin>'\n"
+        "from apin_eval.thermal_telemetry import run_steady_state_prewarm\n"
+        f"res = run_steady_state_prewarm([{allowed_cpu}], seconds=0.2, sys_root={str(sys_mock)!r})\n"
+        "print(json.dumps(res))\n"
+    )
+    stdin_proc = subprocess.run(
+        [sys.executable, "-"],
+        input=stdin_script,
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stdin_proc.returncode == 0, stdin_proc.stderr or stdin_proc.stdout
+    stdin_doc = json.loads(stdin_proc.stdout)
+    assert stdin_doc["skipped"] is False
+    assert stdin_doc["cpu_ids"] == [allowed_cpu]
+    assert stdin_doc["elapsed_s"] >= 0.15
+    assert stdin_doc["freq_mhz_start"] == pytest.approx(4000.0)
+
+
 # ---------------------------------------------------------------------------
 # 3. Fail-closed compute_thermal_audit & worker/collect integration
 # ---------------------------------------------------------------------------
@@ -551,6 +810,149 @@ def test_calibration_probe_pins_and_warms_up_stably(monkeypatch: pytest.MonkeyPa
     assert elapsed >= 0.25
     assert np.isfinite(val) and val > 0.0
     assert seen_pins == [{allowed_cpu}]
+
+
+def test_calibration_probe_primes_scipy_openblas_under_threadpool_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scipy.linalg
+    import scipy.stats
+    import threadpoolctl
+
+    allowed_cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
+    monkeypatch.setattr(co, "_CALIBRATION_RUNTIME_PRIMED", False)
+
+    active_limits: list[int] = []
+    limit_calls: list[int] = []
+    prime_events: list[tuple[str, list[int]]] = []
+
+    real_tp_limits = threadpoolctl.threadpool_limits
+
+    class RecordingLimits:
+        def __init__(self, limits: int = 1, **kw: Any) -> None:
+            self.limits = int(limits)
+            self._inner = real_tp_limits(limits=limits, **kw)
+
+        def __enter__(self) -> Any:
+            limit_calls.append(self.limits)
+            active_limits.append(self.limits)
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc: Any) -> Any:
+            active_limits.pop()
+            return self._inner.__exit__(*exc)
+
+    real_scipy_chol = scipy.linalg.cholesky
+    real_norm_cdf = scipy.stats.norm.cdf
+
+    def rec_scipy_chol(*args: Any, **kwargs: Any) -> Any:
+        prime_events.append(("scipy.linalg.cholesky", list(active_limits)))
+        return real_scipy_chol(*args, **kwargs)
+
+    def rec_norm_cdf(*args: Any, **kwargs: Any) -> Any:
+        prime_events.append(("scipy.stats.norm.cdf", list(active_limits)))
+        return real_norm_cdf(*args, **kwargs)
+
+    monkeypatch.setattr(threadpoolctl, "threadpool_limits", RecordingLimits)
+    monkeypatch.setattr(scipy.linalg, "cholesky", rec_scipy_chol)
+    monkeypatch.setattr(scipy.stats.norm, "cdf", rec_norm_cdf)
+
+    v1 = co.calibration_probe(reps=1, inner=2, warmup_seconds=0.0, cpu_id=allowed_cpu)
+    assert np.isfinite(v1) and v1 > 0.0
+    # First call primes SciPy under threadpool_limits(1), then enters threadpool_limits(1) for probe timing.
+    assert prime_events == [
+        ("scipy.linalg.cholesky", [1]),
+        ("scipy.stats.norm.cdf", [1]),
+    ]
+    assert limit_calls == [1, 1]
+    assert co._CALIBRATION_RUNTIME_PRIMED is True
+
+    # Second call skips one-time SciPy prime while still enforcing threadpool_limits(1) during the probe.
+    v2 = co.calibration_probe(reps=1, inner=2, warmup_seconds=0.0, cpu_id=allowed_cpu)
+    assert np.isfinite(v2) and v2 > 0.0
+    assert len(prime_events) == 2
+    assert limit_calls == [1, 1, 1]
+
+    # Fresh interpreter check: scipy stays lazy on import, then calibration_probe loads scipy.linalg & scipy.stats.
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(ROOT)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, apin_eval.eval_orchestrator as co; "
+                "assert 'scipy.linalg' not in sys.modules and 'scipy.stats' not in sys.modules; "
+                "val = co.calibration_probe(reps=1, inner=2, warmup_seconds=0.0); "
+                "assert val > 0; "
+                "assert 'scipy.linalg' in sys.modules and 'scipy.stats' in sys.modules"
+            ),
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_run_worker_primes_referees_before_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed_cpu = min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
+
+    plan_pub = co.make_plan(
+        ("exact_bimodal_2d", "exact_student_t_4d"),
+        ["m0", "m1"],
+        n_seeds=1,
+        n_draws=80,
+        n_null=20,
+    )
+    shard_pub = {
+        **{k: v for k, v in plan_pub.items() if k not in ("cells", "shards")},
+        "shard": 0,
+        "cells": [c.to_json() for c in co.shard_cells(plan_pub, 0)],
+    }
+    pub_events: list[str] = []
+    real_ref_get = co.RefereeCache.get
+
+    def tracking_ref_get(self: co.RefereeCache, case_id: str) -> Any:
+        was_cached = case_id in self._refs
+        pub_events.append(f"{'ref_hit' if was_cached else 'ref_prime'}:{case_id}")
+        return real_ref_get(self, case_id)
+
+    monkeypatch.setattr(co.RefereeCache, "get", tracking_ref_get)
+
+    probe_idx = {"n": 0}
+
+    def pub_probe() -> float:
+        probe_idx["n"] += 1
+        pub_events.append("probe:before" if probe_idx["n"] == 1 else "probe:after")
+        return 0.05
+
+    def pub_runner(cell: co.Cell, _sdoc: Any, _bdir: Path, _cpus: Any) -> dict[str, Any]:
+        pub_events.append(f"runner:{cell.case_id}:{cell.method}")
+        return {"status": "unavailable", "error": "mock"}
+
+    co.run_worker(
+        shard_pub,
+        tmp_path / "w_pub",
+        method_runner=pub_runner,
+        probe=pub_probe,
+        pairs=[(allowed_cpu, None)],
+        thermal_sys_root=tmp_path / "no_sys",
+    )
+    before_pos = pub_events.index("probe:before")
+    after_pos = pub_events.index("probe:after")
+    assert pub_events[:before_pos] == [
+        "ref_prime:exact_bimodal_2d",
+        "ref_prime:exact_student_t_4d",
+    ]
+    # No cold referee construction happens between `probe:before` and `probe:after`.
+    assert not any(ev.startswith("ref_prime:") for ev in pub_events[before_pos:after_pos])
+    assert after_pos == len(pub_events) - 1
 
 
 def test_isolated_peer_jax_cache_dir_is_strictly_opt_in(
