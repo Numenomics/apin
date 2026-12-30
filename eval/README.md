@@ -53,7 +53,7 @@ Rules the page keeps:
 
 - Every score shows its fraction of clean runs (`4/4 clean`, `3/4 clean`, `0/4 clean`). Clean means R̂ ≤ 1.05 and no divergences. `0/4 clean` is amber where all runs converged and red where some did not. A cell where no run finished reads `0/4 finished`. `walnutpie` reports no divergences, so its clean rate is N/A and its cells count converged runs instead. An unfinished run counts against every column.
 - The page links to the docs for the compiler passes, the certificates and Cascade (`docs` in `web/source.js`). It keeps one line on each.
-- The Versions tab uses the same verdicts. It stores medians, so there `0/4 clean` is amber where every run finished and the median run converged.
+- The Versions tab uses the same verdicts. It stores medians, so there `0/4 clean` is amber where every run finished, the median R̂ is at most 1.05 and the median divergence count is above zero. The legend says so.
 - `walnutpie` emits no divergence flags, so its divergences and clean rate are “N/A †” in every release, including older ones that stored zeros.
 - White-box Cascade is always the light box and black-box the dark one, in both themes. A release that did not record its access contract shows plain “Cascade”.
 - A diagnostic that was not recorded shows a dash. It is never counted as a pass or a failure.
@@ -82,7 +82,7 @@ Affine-rotated benchmarks are public: anyone can read their programs, and only t
 
 `web/data/model_sources.json` comes from `eval/scripts/export_public_model_sources.py`. It holds only the models that the script lists by name in `PUBLIC_MODELS`, read from files that git tracks. Data goes along when it is at most 24 KB, with 1-based Stan indexes changed to the 0-based ones of `.num`. A parity receipt is shown only while its hashes match both files.
 
-Held-out targets have scores on the page, but no source. The export fails if a private id, a held-out id or the text of a held-out file turns up in the bundle, or if a held-out result row in any file under `web/data` carries source or data. Held-out rows are checked to any depth against a list of allowed fields and value types (`_ROW_FIELDS`), so a new field stops the export until it is added there. The exporters check all files in memory first and write none of them if one fails. `export_v08_apin_release.py` (with and without `--check`), `scripts/check_repo_integrity.py` and `tests/test_public_model_sources.py` all run that check. To add a public model, add it to `PUBLIC_MODELS` and run:
+Held-out targets have scores on the page, but no source. The export fails if a private id, a held-out id or the text of a held-out file turns up in the bundle, or if a held-out result row in any file under `web/data` carries source or data. Held-out rows are checked to any depth against a list of allowed fields and value types (`_ROW_FIELDS`), and only fields declared as lists may hold one. So a new field stops the export until it is added there. The exporters check all files in memory first and write none of them if one fails. `export_v08_apin_release.py` (with and without `--check`), `scripts/check_repo_integrity.py` and `tests/test_public_model_sources.py` all run that check. To add a public model, add it to `PUBLIC_MODELS` and run:
 
 ```bash
 python3 eval/scripts/export_public_model_sources.py

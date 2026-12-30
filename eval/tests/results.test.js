@@ -2062,6 +2062,13 @@ test("the Versions tab uses the same verdicts as the other tabs", () => {
   // The legend explains the kinds that this table shows.
   const key = four.split('class="expanded"')[1].split('class="clean-key"')[1].split("</ul>")[0];
   for (const kind of ["clean", "some", "diverged", "none", "unfinished"]) assert.ok(key.includes(`<span class="ratio ${kind}">`), kind);
+  // It speaks of medians here, because the cell does not say what every run did. The other tabs know every run.
+  const meaning = (html, kind) => html.split('class="clean-key"')[1].split("</ul>")[0].split(`<span class="ratio ${kind}">`)[1].split("</li>")[0].replace(/^.*<\/span>/, "").trim();
+  const versionsPage = four.split('class="expanded"')[1];
+  assert.match(meaning(versionsPage, "diverged"), /All finished, with a median R̂ of at most 1\.05 and a median of more than 0 divergences/);
+  assert.match(meaning(versionsPage, "none"), /Some did not finish, or the medians/);
+  assert.doesNotMatch(key, /all converged|Each had divergences|some did not converge/);
+  assert.match(meaning(viewer(data)("posteriordb"), "diverged"), /all converged\. Each had divergences/);
 });
 
 test("no field of an inspected file reaches the page as markup", () => {

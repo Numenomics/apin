@@ -136,8 +136,9 @@ _PRIVATE = re.compile(r"(?<![a-z0-9])(?:priv[_-]+[a-z0-9]|private[_-]+holdout|ap
 _SEALED_PREFIX = re.compile(r"^(?:pdb_)?(?:priv|private|val|holdout)_", re.IGNORECASE)
 # A result row may carry scores for a sealed target. At no depth may it carry any of these keys.
 # The schema of a held-out row. A field may appear at any depth, but only if it is listed here, and only with these
-# kinds of value: "score" is a number, boolean or null (or lists of them), "label" a short text, "record" an object
-# whose fields are checked in turn, "map" an object whose keys are method, version or kernel names.
+# kinds of value: "score" is one number or boolean, "label" one short text, "record" an object whose fields are checked
+# in turn, "map:x" an object whose keys are method, version or kernel names and whose values are of kind x. "x[]" is a
+# list of x, and no other kind accepts a list. Null is always allowed.
 # A new field in the exports fails the check until somebody adds it here.
 def _fields(kinds: str, names: str) -> dict[str, frozenset[str]]:
     return dict.fromkeys(names.split(), frozenset(kinds.split()))
@@ -155,21 +156,31 @@ _ROW_FIELDS = {
         min_ess_tail_per_s n_blocks n_chains n_context n_draws n_draws_total n_ok n_rel n_samples_per_chain n_seeds
         n_warmup obs_dim ok_seeds open_score oracle_batch_c pareto_k primary_score query_err ref_c2st ref_sw1 rmse
         rmst_precision_s rmst_s s_exploratory s_precision s_standard sample_s sampling_evals sampling_s sbc_ks_stat se
-        sealed_holdout seed_bias_ess spread_err tail_err time_s total_s train_s transfer_ood tv wall_s warmup_evals
+        sealed_holdout spread_err tail_err time_s total_s train_s transfer_ood tv wall_s warmup_evals
         warmup_s weight_rhat whitebox_active whitebox_funnel_edges whitebox_schur_eliminated worst_bias_share worst_es
     """),
     **_fields("label", """
         access_contract arena backend cascade_version case_id comparator contrast_mode evals_source family grade
         hardware_used hero lane method method_summary obs_kind ok output_contract precision provenance reliability
-        routing_kernel rung rungs schedule seed_status skip_reason split status target track whitebox_lift_level workload
+        routing_kernel rungs schedule skip_reason split status target track whitebox_lift_level workload
         worst_group
     """),
-    **_fields("record", "apin cross_fitted_worst energy nutpie paired_risk predictive protocol reference_audit seeds"),
-    **_fields("map", "methods rel versions"),
+    **_fields("record", "apin cross_fitted_worst energy nutpie paired_risk predictive protocol"),
+    **_fields("map:record", "methods rel versions"),
     **_fields("score record", "joint_nll marginal_crps"),
     **_fields("score label", "suite"),
-    **_fields("label map", "kernel"),
-    **_fields("referee", "referee"),
+    **_fields("label map:score", "kernel"),
+    **_fields("record[][]", "reference_audit"),  # one record for each block and half
+    **_fields("score[]", "seed_bias_ess"),
+    **_fields("label[]", "seed_status"),
+    **_fields("seeds", "seeds"),
+}
+# One value for each seed.
+_SEED_FIELDS = {
+    **_fields("score[]", "bias_ess compile_s diag_clean divs ebfmi evals kish_ess max_rhat min_ess_bulk min_ess_tail"
+                         " n_rel pareto_k time_s"),
+    **_fields("label[]", "reliability rung status"),
+    **_fields("referee[]", "referee"),
 }
 # The whole of a referee record: RunVerdict.to_json(), its statistics and its rungs.
 _RUNG_FIELDS = _fields("score", "Exploratory Intermediate Standard Precision")
@@ -180,7 +191,7 @@ _REFEREE_FIELDS = {
     **_fields("rungs", "rung_passes"),
 }
 _STAT_FIELDS = _fields("score", "T1_location T2_copula T3_sliced_w1 T4_mmd2 T5_domain")
-_SCHEMAS = {"record": _ROW_FIELDS, "referee": _REFEREE_FIELDS, "stats": _STAT_FIELDS, "rungs": _RUNG_FIELDS}
+_SCHEMAS = {"record": _ROW_FIELDS, "seeds": _SEED_FIELDS, "referee": _REFEREE_FIELDS, "stats": _STAT_FIELDS, "rungs": _RUNG_FIELDS}
 _MAP_KEY = re.compile(r"[\w.:=>()+-]{1,64}")
 _PATH = re.compile(r"\.(?:stan|num|jsonl?|py|csv|rds|rda|parquet|np[yz]|[hc]pp|so)\b|://|\\\\|(?:^|[\s\"'=:(])(?:~|\.{0,2})/\w"
                    r"|\b(?:models|apin_eval|harness|crates)/", re.IGNORECASE)
@@ -288,16 +299,21 @@ def _row_leaks(value: Any, kinds: Iterable[str], where: str = "$") -> Iterator[s
     if isinstance(value, list):
         if len(value) > MAX_SEALED_LIST:
             yield f"a list of {len(value)} values at {at}"
+        items = [kind.removesuffix("[]") for kind in kinds if kind.endswith("[]")]
+        if not items:
+            yield f"a list where one value belongs at {at}"
+            return
         for i, item in enumerate(value):
-            yield from _row_leaks(item, kinds, f"{where}[{i}]")
+            yield from _row_leaks(item, items, f"{where}[{i}]")
     elif isinstance(value, dict):
         schema = next((_SCHEMAS[kind] for kind in kinds if kind in _SCHEMAS), None)
-        if schema is None and "map" not in kinds:
+        named = [kind.removeprefix("map:") for kind in kinds if kind.startswith("map:")]
+        if schema is None and not named:
             yield f"an object at {at}"
             return
         for key, inner in value.items():
             if schema is None and _MAP_KEY.fullmatch(key):
-                yield from _row_leaks(inner, ("score", "record"), f"{where}.{key}")
+                yield from _row_leaks(inner, named, f"{where}.{key}")
             elif schema is not None and key in schema:
                 yield from _row_leaks(inner, schema[key], f"{where}.{key}")
             else:

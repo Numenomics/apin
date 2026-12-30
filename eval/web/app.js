@@ -323,7 +323,12 @@ function ratio(m, id = "") {
 }
 // Explains only the kinds of fraction that this view shows, at its own number of runs.
 const cleanKey = (v) => keyFor(v.rows.flatMap((r) => Object.values(r.methods)).filter((m) => outcome(m) !== "missing" && !m.sbi && !m.pfn).map(verdict));
-function keyFor(seen) {
+// The Versions tab knows only the medians of a cell, so it cannot say what every run did.
+const medianKey = {
+  diverged: "No run was clean. All finished, with a median R̂ of at most 1.05 and a median of more than 0 divergences",
+  none: "No run was clean. Some did not finish, or the medians do not show convergence with divergences",
+};
+function keyFor(seen, wording = {}) {
   const n = Math.max(1, ...seen.map((x) => x?.n ?? 0));
   const items = [
     ["clean", n, "clean", "Every run converged without a divergence"],
@@ -332,7 +337,7 @@ function keyFor(seen) {
     ["none", 0, "clean", "No run was clean, and some did not converge or finish"],
     ["unfinished", 0, "finished", "No run finished"],
     ["unknown", n, "converged", "Clean is N/A, because this sampler does not report divergences"],
-  ].filter(([kind]) => seen.some((x) => x?.kind === kind)).map(([kind, k, word, text]) => `<li>${pill({ kind, k, n, word })} ${text}</li>`);
+  ].filter(([kind]) => seen.some((x) => x?.kind === kind)).map(([kind, k, word, text]) => `<li>${pill({ kind, k, n, word })} ${wording[kind] ?? text}</li>`);
   if (!items.length) return "";
   if (seen.includes(null)) items.push(`<li><span class="ratio">N/A</span> No diagnostic was recorded</li>`);
   return `<div class="clean-key"><p><b>Clean runs.</b> The fraction with each score counts the runs that converged (R̂ ≤ 1.05) without a divergence. It is not a count of crashes: runs that were not clean are scored too.</p>
@@ -894,7 +899,7 @@ function versionDetail(v, x, groups, kind) {
   const ratio = (r) => { const a = versionMeasure(r.versions?.[x.id], v.key), b = versionMeasure(r.nutpie, v.key); return a == null || !(b > 0) ? null : a / b; };
   const scale = charts.scale("ratio", groups.flatMap((g) => g.rs.map(ratio)));
   const status = { flagged: "not all runs clean", silent_fail: "inaccurate", abstain: "abstained", timeout: "timed out", crash: "crashed" };
-  return `${keyFor(v.rows.filter((r) => r.versions?.[x.id]).map((r) => versionVerdict(r.versions[x.id])))}
+  return `${keyFor(v.rows.filter((r) => r.versions?.[x.id]).map((r) => versionVerdict(r.versions[x.id])), medianKey)}
     <div class="rows"><div class="row sub row-head"><span>Model</span>${charts.axis(scale)}<span class="num">${esc((x.label ?? x.id).replace(/-(black|white)box$/, ""))}</span><span class="num">nutpie</span><span class="num">Clean runs</span><span></span></div>
     ${groups.flatMap((g) => g.rs.filter((r) => r.versions?.[x.id]).map((r) => {
       const c = r.versions[x.id], runs = versionVerdict(c);

@@ -147,6 +147,20 @@ def _nested_leaks() -> dict[str, dict]:
         "a long text": {"worst_group": "abc " * 200},
         "a data vector": {"apin": {"y": [0.5] * 20}},
         "a long vector under a known name": seeds(bias_ess=[0.5] * 200),
+        "a list in a referee statistic": referee(stats={"T1_location": [28, 8, -3]}),
+        "a list in a referee rung": referee(rung_passes={"Standard": [28, 8, -3]}),
+        "a list in a referee count": referee(n_draws=[28, 8, -3]),
+        "a list in a referee label": referee(reason=["mu", "tau"]),
+        "a list of lists of seed values": seeds(bias_ess=[[28, 8, -3]]),
+        "one value instead of one for each seed": seeds(bias_ess=28),
+        "a list in a score": {"apin": {"wall_s": [28, 8, -3]}},
+        "a list in a score outside the seeds": {"apin": {"bias_ess": [28, 8, -3]}},
+        "a list in a label": {"worst_group": ["mu", "tau"]},
+        "a list in a kernel count": {"methods": {"numenomics": {"kernel": {"Tce": [28, 8, -3]}}}},
+        "a list of methods": {"methods": [{"numenomics": {}}]},
+        "a number as a method": {"methods": {"numenomics": 28}},
+        "a list of records where one belongs": {"apin": [{"wall_s": 1}]},
+        "a flat audit list": {"apin": {"reference_audit": [28, 8, -3]}},
         "an unknown field with a harmless name": {"methods": {"numenomics": {"apin": {"remark": 1}}}},
         "an unknown field at the first level": {"remark": None},
         "an object where a number belongs": {"apin": {"wall_s": {"y": 1}}},
@@ -240,6 +254,17 @@ def test_publish_writes_every_file_or_none(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(OSError):
         sources.publish({old: b"[3]", new: b"[4]"})
     assert _tree(tmp_path) == {"old.json": b"[1]", "releases/new.json": b"[2]"}
+
+
+def test_every_scalar_field_of_a_held_out_row_refuses_a_list() -> None:
+    """Nothing but the fields declared as lists accepts one, in any schema."""
+    lists = set()
+    for schema in sources._SCHEMAS.values():
+        for name, kinds in schema.items():
+            wrapped = any(kind.endswith("[]") for kind in kinds)
+            assert wrapped or list(sources._row_leaks([28, 8, -3], kinds)), name
+            lists |= {name} if wrapped else set()
+    assert lists == {*sources._SEED_FIELDS, "reference_audit", "seed_bias_ess", "seed_status"}
 
 
 @pytest.mark.parametrize("exporter", [v08, v08.v05], ids=["v0.8.0", "v0.7.2"])
