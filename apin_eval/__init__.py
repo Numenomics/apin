@@ -339,6 +339,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "dump_constrained_parity_receipts": (".native_ppl_parity", "dump_constrained_parity_receipts"),
     "load_constrained_parity_receipts": (".native_ppl_parity", "load_constrained_parity_receipts"),
     "require_constrained_parity": (".native_ppl_parity", "require_constrained_parity"),
+    "V09JaxTarget": (".v09_pymc_jax", "V09JaxTarget"),
+    "V09ModelSpec": (".v09_pymc_jax", "V09ModelSpec"),
+    "V09UnconstrainedJaxTarget": (".v09_pymc_jax", "V09UnconstrainedJaxTarget"),
+    "V09_CASE_IDS": (".v09_pymc_jax", "V09_CASE_IDS"),
+    "V09_MODELS_BY_ID": (".v09_pymc_jax", "V09_MODELS_BY_ID"),
+    "V09_MODEL_SPECS": (".v09_pymc_jax", "V09_MODEL_SPECS"),
+    "V09_PYMC_JAX_SPLIT": (".v09_pymc_jax", "V09_PYMC_JAX_SPLIT"),
+    "available_v09_backends": (".v09_pymc_jax", "available_v09_backends"),
+    "build_jax_target": (".v09_pymc_jax", "build_jax_target"),
+    "build_numpyro_model": (".v09_pymc_jax", "build_numpyro_model"),
+    "build_pymc_model": (".v09_pymc_jax", "build_pymc_model"),
+    "get_v09_spec": (".v09_pymc_jax", "get_v09_spec"),
+    "v09_prior_likelihood_spec": (".v09_pymc_jax", "v09_prior_likelihood_spec"),
+    "verify_v09_constrained_parity": (".v09_pymc_jax", "verify_v09_constrained_parity"),
 }
 
 __all__ = [
@@ -675,6 +689,20 @@ __all__ = [
     "dump_constrained_parity_receipts",
     "load_constrained_parity_receipts",
     "require_constrained_parity",
+    "V09JaxTarget",
+    "V09ModelSpec",
+    "V09UnconstrainedJaxTarget",
+    "V09_CASE_IDS",
+    "V09_MODELS_BY_ID",
+    "V09_MODEL_SPECS",
+    "V09_PYMC_JAX_SPLIT",
+    "available_v09_backends",
+    "build_jax_target",
+    "build_numpyro_model",
+    "build_pymc_model",
+    "get_v09_spec",
+    "v09_prior_likelihood_spec",
+    "verify_v09_constrained_parity",
 ]
 
 def __getattr__(name: str) -> Any:

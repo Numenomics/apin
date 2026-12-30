@@ -1,0 +1,50 @@
+// v09_pymc_jax #8: NumPyro Semi-Supervised HMM Forward Algorithm (D=33, Apache-2.0)
+model v09_semi_supervised_hmm[seq N_sup, seq N_sup_m1, seq N_unsup, seq K = 3, seq K_prev = 3, seq V = 10](
+    sup_cats: index[K][N_sup],
+    sup_cats_prev: index[K][N_sup_m1],
+    sup_cats_next: index[K][N_sup_m1],
+    sup_words: index[V][N_sup],
+    unsup_words: index[V][N_unsup],
+    trans_alpha: positive[K],
+    emit_alpha: positive[V]
+) {
+    plate k in K {
+        transition_prob[k]: simplex[K] ~ dirichlet(trans_alpha)
+        emission_prob[k]: simplex[V] ~ dirichlet(emit_alpha)
+    }
+
+    // Supervised emissions & transitions
+    plate t in N_sup {
+        observe sup_words[t] ~ categorical(emission_prob[sup_cats[t]])
+    }
+    plate t in N_sup_m1 {
+        observe sup_cats_next[t] ~ categorical(transition_prob[sup_cats_prev[t]])
+    }
+
+    // Unsupervised forward marginalization (uniform initial state 1/K)
+    log_pi0 = -log(3.0)
+    init_alpha = scan_all k in K init 0.0 with |_| {
+        log_pi0 + log(emission_prob[k, unsup_words[0]])
+    }
+    final_alpha = scan t in N_unsup init init_alpha with |prev| {
+        select(
+            t == 0,
+            prev,
+            scan_all j in K init 0.0 with |_| {
+                log(emission_prob[j, unsup_words[t]])
+                    + log_sum_exp(scan_all i in K_prev init 0.0 with |_| {
+                        select(
+                            i == 0,
+                            prev[0] + log(transition_prob[0, j]),
+                            select(
+                                i == 1,
+                                prev[1] + log(transition_prob[1, j]),
+                                prev[2] + log(transition_prob[2, j])
+                            )
+                        )
+                    })
+            }
+        )
+    }
+    potential(transition_prob, emission_prob) += log_sum_exp(final_alpha)
+}

@@ -1,0 +1,15 @@
+// v09_pymc_jax #6: Efron-Morris Baseball Partially Pooled Beta-Binomial (D=20, Apache-2.0 / MIT data)
+model v09_efron_morris_baseball[N](
+    at_bats: int[N],
+    hits: int[N]
+) {
+    m: unit ~ uniform(0.0, 1.0)
+    // Pareto(scale=1.0, alpha=1.5): density = 1.5 * kappa^(-2.5) on (1, inf)
+    kappa: lower(1.0) ~ flat()
+    potential(kappa) += log(1.5) - 2.5 * log(kappa)
+
+    plate i in N {
+        phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+        observe hits[i] ~ binomial(at_bats[i], phi[i])
+    }
+}

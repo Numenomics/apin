@@ -1,0 +1,585 @@
+"""`v09_pymc_jax` 13-Model Cross-PPL Community Evaluation Split.
+
+Defines the 13 license-audited community models drawn from PyMC / PyMC-Marketing, NumPyro,
+and BlackJAX / TFP `inference_gym`, complete with:
+- Full SPDX/public-domain code & dataset provenance metadata (zero unlicensed dataset repos).
+- `ConstrainedParamSpec` schemas for Track 1 32-point constrained-space parity verification.
+- Exact analytical NumPy/SciPy reference oracles (zero optional dependencies for CI).
+- Native idiomatic JAX/BlackJAX (`(logprior, loglik, sample_prior)` for `"prior_to_posterior"`
+  SMC tempering), NumPyro, PyMC (>= 6.5.0), and `.num` model specifications.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Literal, Sequence
+
+import numpy as np
+
+from ._v09_jax_numpyro import (
+    JAX_TARGET_BUILDERS,
+    V09JaxTarget,
+    V09UnconstrainedJaxTarget,
+    build_numpyro_model_and_unpacker,
+    make_numpyro_constrained_lp_grad,
+)
+from ._v09_num_native import find_num_bench, make_num_constrained_lp_grad, verify_num_constrained_parity
+from ._v09_pymc import build_pymc_model as _build_pymc_model_impl
+from ._v09_pymc import make_pymc_constrained_lp_grad
+from ._v09_scipy_ref import SCIPY_REF_BUILDERS
+from .baselines._jax_lane import PriorLikelihoodSpec, is_available
+from .native_ppl_parity import (
+    CONSTRAINED_ABS_TOL,
+    CONSTRAINED_PARITY_POINTS,
+    CONSTRAINED_REL_TOL,
+    NATIVE_PPL_TRACK,
+    ConstrainedLpGrad,
+    ConstrainedParamSpec,
+    ConstrainedParityReceipt,
+    constrained_parity_points,
+    require_constrained_parity,
+)
+from .v09_pymc_jax_data import (
+    BASEBALL_TSV_URL,
+    BIRTHS_USA_URL,
+    MMM_EXAMPLE_URL,
+    RUGBY_CSV_URL,
+    UCI_GERMAN_CREDIT_URL,
+    load_births_hsgp_data,
+    load_brownian_motion_missing_data,
+    load_coal_mining_disasters_data,
+    load_efron_morris_baseball_data,
+    load_german_credit_data,
+    load_lorenz_bridge_data,
+    load_mmm_data,
+    load_semi_supervised_hmm_data,
+    load_six_nations_rugby_data,
+    load_synthetic_irt_data,
+    load_synthetic_lgcp_data,
+    load_ucb_admit_data,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+V09_PYMC_JAX_SPLIT = "v09_pymc_jax"
+SourceEcosystem = Literal["pymc", "numpyro", "blackjax_inference_gym"]
+V09Backend = Literal["scipy_ref", "num", "jax_blackjax", "numpyro", "pymc_nutpie"]
+
+
+@dataclass(frozen=True)
+class V09ModelSpec:
+    """Canonical specification, provenance, and schema for one `v09_pymc_jax` community model."""
+
+    case_id: str
+    display_name: str
+    family_key: str
+    source_ecosystem: SourceEcosystem
+    code_license: str
+    data_license: str
+    upstream_url: str
+    data_source_url: str
+    dim: int
+    param_specs: tuple[ConstrainedParamSpec, ...]
+    reference_source: str
+    has_tfp_ground_truth: bool
+    num_path: str
+    load_data: Callable[..., dict[str, Any]]
+    track: str = NATIVE_PPL_TRACK
+    track2_compatible: bool = True
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        unc_dim = sum(s.unconstrained_size for s in self.param_specs)
+        if unc_dim != self.dim:
+            raise ValueError(
+                f"{self.case_id}: declared dim={self.dim} != sum(param_specs.unconstrained_size)={unc_dim}"
+            )
+
+    @property
+    def constrained_dim(self) -> int:
+        return sum(s.constrained_size for s in self.param_specs)
+
+    @property
+    def unconstrained_dim(self) -> int:
+        return self.dim
+
+    @property
+    def param_names(self) -> tuple[str, ...]:
+        names: list[str] = []
+        for s in self.param_specs:
+            k = s.constrained_size
+            if k == 1:
+                names.append(s.name)
+            else:
+                names.extend(f"{s.name}[{i}]" for i in range(k))
+        return tuple(names)
+
+    @property
+    def num_file(self) -> Path:
+        return ROOT / self.num_path
+
+
+V09_MODEL_SPECS: tuple[V09ModelSpec, ...] = (
+    V09ModelSpec(
+        case_id="v09_pymc_mmm",
+        display_name="PyMC-Marketing MMM (mmm_quickstart)",
+        family_key="v09_pymc_marketing_mmm",
+        source_ecosystem="pymc",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/pymc-labs/pymc-marketing/blob/main/docs/source/notebooks/mmm/mmm_quickstart.ipynb",
+        data_source_url=MMM_EXAMPLE_URL,
+        dim=15,
+        param_specs=(
+            ConstrainedParamSpec("intercept", "real", 1),
+            ConstrainedParamSpec("adstock_alpha", "interval", 2, lower=0.0, upper=1.0),
+            ConstrainedParamSpec("saturation_lam", "positive", 2),
+            ConstrainedParamSpec("saturation_beta", "positive", 2),
+            ConstrainedParamSpec("gamma_control", "real", 3),
+            ConstrainedParamSpec("gamma_fourier", "real", 4),
+            ConstrainedParamSpec("sigma", "positive", 1),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_pymc_mmm.num",
+        load_data=load_mmm_data,
+        notes="Frozen mmm_quickstart prior set; l_max=8, normalize=False, ConvMode.After; T=179.",
+    ),
+    V09ModelSpec(
+        case_id="v09_births_hsgp",
+        display_name="USA Daily Births HSGP (GP-Births Model 3)",
+        family_key="v09_nvss_births_hsgp",
+        source_ecosystem="pymc",
+        code_license="MIT",
+        data_license="Public-Domain-US-NVSS",
+        upstream_url="https://github.com/pymc-devs/pymc-examples/blob/main/examples/gaussian_processes/GP-Births.myst.md",
+        data_source_url=BIRTHS_USA_URL,
+        dim=70,
+        param_specs=(
+            ConstrainedParamSpec("amplitude_trend", "positive", 1),
+            ConstrainedParamSpec("ls_trend", "positive", 1),
+            ConstrainedParamSpec("beta_trend", "real", 20),
+            ConstrainedParamSpec("amplitude_year_periodic", "positive", 1),
+            ConstrainedParamSpec("ls_year_periodic", "positive", 1),
+            ConstrainedParamSpec("beta_year_cos", "real", 20),
+            ConstrainedParamSpec("beta_year_sin", "real", 19),
+            ConstrainedParamSpec("b_dow_no_monday", "real", 6),
+            ConstrainedParamSpec("sigma", "positive", 1),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_births_hsgp.num",
+        load_data=load_births_hsgp_data,
+        notes="NVSS fetch-only with SHA-256 + offline deterministic fallback (N=7,305); matches PyMC >= 6.5.0 HSGPPeriodic.",
+    ),
+    V09ModelSpec(
+        case_id="v09_six_nations_rugby",
+        display_name="Six Nations Rugby Hierarchical Poisson",
+        family_key="v09_six_nations_rugby_poisson",
+        source_ecosystem="pymc",
+        code_license="MIT",
+        data_license="MIT",
+        upstream_url="https://github.com/pymc-devs/pymc-examples/blob/main/examples/case_studies/rugby_analytics.ipynb",
+        data_source_url=RUGBY_CSV_URL,
+        dim=16,
+        param_specs=(
+            ConstrainedParamSpec("home", "real", 1),
+            ConstrainedParamSpec("sd_att", "positive", 1),
+            ConstrainedParamSpec("sd_def", "positive", 1),
+            ConstrainedParamSpec("intercept", "real", 1),
+            ConstrainedParamSpec("atts_star", "real", 6),
+            ConstrainedParamSpec("defs_star", "real", 6),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_six_nations_rugby.num",
+        load_data=load_six_nations_rugby_data,
+        notes="6 teams, 60 matches; centered hierarchical attack/defense with soft sum-to-zero centering.",
+    ),
+    V09ModelSpec(
+        case_id="v09_coal_mining_disasters",
+        display_name="Coal Mining Disasters Changepoint (Marginalized)",
+        family_key="v09_coal_mining_changepoint",
+        source_ecosystem="pymc",
+        code_license="MIT",
+        data_license="CRAN-Unlimited",
+        upstream_url="https://github.com/pymc-devs/pymc-examples/blob/main/examples/howto/marginalizing-models.ipynb",
+        data_source_url="https://cran.r-project.org/package=boot",
+        dim=2,
+        param_specs=(
+            ConstrainedParamSpec("early_rate", "positive", 1),
+            ConstrainedParamSpec("late_rate", "positive", 1),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_coal_mining_disasters.num",
+        load_data=load_coal_mining_disasters_data,
+        notes="Exact 111-year Jarrett (1979) table with 2 NaN entries at 0-based indices 39 and 83 (109 observed).",
+    ),
+    V09ModelSpec(
+        case_id="v09_german_credit_sparse_logistic",
+        display_name="German Credit Sparse Logistic (Stacked Funnel)",
+        family_key="v09_german_credit_sparse_logistic",
+        source_ecosystem="blackjax_inference_gym",
+        code_license="Apache-2.0",
+        data_license="CC-BY-4.0",
+        upstream_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/targets/sparse_logistic_regression.py",
+        data_source_url=UCI_GERMAN_CREDIT_URL,
+        dim=51,
+        param_specs=(
+            ConstrainedParamSpec("global_scale", "positive", 1),
+            ConstrainedParamSpec("local_scales", "positive", 25),
+            ConstrainedParamSpec("unscaled_weights", "real", 25),
+        ),
+        reference_source="tfp_inference_gym_ground_truth",
+        has_tfp_ground_truth=True,
+        num_path="models/num/v09_german_credit_sparse_logistic.num",
+        load_data=load_german_credit_data,
+        notes="TFP inference_gym GermanCreditNumericSparseLogisticRegression; ddof=0 standardization + bias; labels=1-tfds_label.",
+    ),
+    V09ModelSpec(
+        case_id="v09_efron_morris_baseball",
+        display_name="Efron-Morris Baseball (Partially Pooled Beta-Binomial)",
+        family_key="v09_efron_morris_baseball",
+        source_ecosystem="numpyro",
+        code_license="Apache-2.0",
+        data_license="MIT",
+        upstream_url="https://github.com/pyro-ppl/numpyro/blob/master/examples/baseball.py",
+        data_source_url=BASEBALL_TSV_URL,
+        dim=20,
+        param_specs=(
+            ConstrainedParamSpec("m", "interval", 1, lower=0.0, upper=1.0),
+            ConstrainedParamSpec("kappa", "lower", 1, lower=1.0),
+            ConstrainedParamSpec("phi", "interval", 18, lower=0.0, upper=1.0),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_efron_morris_baseball.num",
+        load_data=load_efron_morris_baseball_data,
+        notes="18-player Efron & Morris (1975) table sourced via MIT pymc-examples mirror.",
+    ),
+    V09ModelSpec(
+        case_id="v09_ucb_admit_glmm",
+        display_name="UC Berkeley Admissions GLMM (LKJCholesky)",
+        family_key="v09_ucb_admit_glmm",
+        source_ecosystem="numpyro",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/pyro-ppl/numpyro/blob/master/examples/ucbadmit.py",
+        data_source_url="https://github.com/pyro-ppl/numpyro/blob/master/examples/ucbadmit.py",
+        dim=17,
+        param_specs=(
+            ConstrainedParamSpec("v_mu", "real", 2),
+            ConstrainedParamSpec("sigma", "positive", 2),
+            ConstrainedParamSpec("rho", "interval", 1, lower=-1.0, upper=1.0),
+            ConstrainedParamSpec("z", "real", 12),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_ucb_admit_glmm.num",
+        load_data=load_ucb_admit_data,
+        notes="12-cell Bickel et al. (1975) table embedded from Apache-2.0 NumPyro ucbadmit.py; 2x2 LKJCholesky(eta=2).",
+    ),
+    V09ModelSpec(
+        case_id="v09_semi_supervised_hmm",
+        display_name="NumPyro Semi-Supervised HMM (Forward Algorithm)",
+        family_key="v09_numpyro_semi_supervised_hmm",
+        source_ecosystem="numpyro",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/pyro-ppl/numpyro/blob/master/examples/hmm.py",
+        data_source_url="https://github.com/pyro-ppl/numpyro/blob/master/examples/hmm.py",
+        dim=33,
+        param_specs=(
+            ConstrainedParamSpec("transition_prob_0", "simplex", 3),
+            ConstrainedParamSpec("transition_prob_1", "simplex", 3),
+            ConstrainedParamSpec("transition_prob_2", "simplex", 3),
+            ConstrainedParamSpec("emission_prob_0", "simplex", 10),
+            ConstrainedParamSpec("emission_prob_1", "simplex", 10),
+            ConstrainedParamSpec("emission_prob_2", "simplex", 10),
+        ),
+        reference_source="long_chain_mcmc",
+        has_tfp_ground_truth=False,
+        num_path="models/num/v09_semi_supervised_hmm.num",
+        load_data=load_semi_supervised_hmm_data,
+        notes="1st-party Apache-2.0 synthetic swap over unlicensed European Dipper; K=3, V=10, N_sup=100, N_unsup=500.",
+    ),
+    V09ModelSpec(
+        case_id="v09_brownian_motion_missing",
+        display_name="BrownianMotionUnknownScalesMissingMiddle",
+        family_key="v09_tfp_brownian_motion_missing",
+        source_ecosystem="blackjax_inference_gym",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/targets/brownian_motion.py",
+        data_source_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/internal/datasets/brownian_motion_missing_middle_observations.py",
+        dim=32,
+        param_specs=(
+            ConstrainedParamSpec("innovation_noise_scale", "positive", 1),
+            ConstrainedParamSpec("observation_noise_scale", "positive", 1),
+            ConstrainedParamSpec("locs", "real", 30),
+        ),
+        reference_source="tfp_inference_gym_ground_truth",
+        has_tfp_ground_truth=True,
+        num_path="models/num/v09_brownian_motion_missing.num",
+        load_data=load_brownian_motion_missing_data,
+        notes="TFP inference_gym; T=30 with middle [10:20] missing; constrained parity handles Softplus vs Exp bijectors.",
+    ),
+    V09ModelSpec(
+        case_id="v09_lorenz_bridge",
+        display_name="ConvectionLorenzBridgeUnknownScales",
+        family_key="v09_tfp_lorenz_bridge",
+        source_ecosystem="blackjax_inference_gym",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/targets/lorenz_system.py",
+        data_source_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/internal/datasets/convection_lorenz_bridge.py",
+        dim=92,
+        param_specs=(
+            ConstrainedParamSpec("innovation_scale", "positive", 1),
+            ConstrainedParamSpec("observation_scale", "positive", 1),
+            ConstrainedParamSpec("latents", "real", 90),
+        ),
+        reference_source="tfp_inference_gym_ground_truth",
+        has_tfp_ground_truth=True,
+        num_path="models/num/v09_lorenz_bridge.num",
+        load_data=load_lorenz_bridge_data,
+        notes="TFP inference_gym Euler-Maruyama Lorenz-63 bridge; T=30, h=0.02, middle [10:20] missing.",
+    ),
+    V09ModelSpec(
+        case_id="v09_synthetic_irt",
+        display_name="SyntheticItemResponseTheory (1PL Rasch)",
+        family_key="v09_tfp_synthetic_irt",
+        source_ecosystem="blackjax_inference_gym",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/targets/item_response_theory.py",
+        data_source_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/internal/datasets/synthetic_item_response_theory.py",
+        dim=501,
+        param_specs=(
+            ConstrainedParamSpec("mean_student_ability", "real", 1),
+            ConstrainedParamSpec("centered_student_ability", "real", 400),
+            ConstrainedParamSpec("question_difficulty", "real", 100),
+        ),
+        reference_source="tfp_inference_gym_ground_truth",
+        has_tfp_ground_truth=True,
+        num_path="models/num/v09_synthetic_irt.num",
+        load_data=load_synthetic_irt_data,
+        notes="TFP inference_gym 1PL Rasch IRT; 400 students x 100 questions, N=30,012 observed triples.",
+    ),
+    V09ModelSpec(
+        case_id="v09_synthetic_lgcp",
+        display_name="SyntheticLogGaussianCoxProcess (2D Matern-3/2)",
+        family_key="v09_tfp_synthetic_lgcp",
+        source_ecosystem="blackjax_inference_gym",
+        code_license="Apache-2.0",
+        data_license="Apache-2.0",
+        upstream_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/targets/log_gaussian_cox_process.py",
+        data_source_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/internal/datasets/synthetic_log_gaussian_cox_process.py",
+        dim=102,
+        param_specs=(
+            ConstrainedParamSpec("amplitude", "positive", 1),
+            ConstrainedParamSpec("length_scale", "positive", 1),
+            ConstrainedParamSpec("log_intensity", "real", 100),
+        ),
+        reference_source="tfp_inference_gym_ground_truth",
+        has_tfp_ground_truth=True,
+        num_path="models/num/v09_synthetic_lgcp.num",
+        load_data=load_synthetic_lgcp_data,
+        notes="TFP inference_gym float64 10x10 grid Matern-3/2 with +0.001 kernel shift and 1e-6 diagonal jitter.",
+    ),
+    V09ModelSpec(
+        case_id="v09_german_credit_probit",
+        display_name="GermanCreditNumericProbitRegression",
+        family_key="v09_german_credit_probit",
+        source_ecosystem="blackjax_inference_gym",
+        code_license="Apache-2.0",
+        data_license="CC-BY-4.0",
+        upstream_url="https://github.com/tensorflow/probability/blob/main/spinoffs/inference_gym/inference_gym/targets/probit_regression.py",
+        data_source_url=UCI_GERMAN_CREDIT_URL,
+        dim=25,
+        param_specs=(ConstrainedParamSpec("weights", "real", 25),),
+        reference_source="tfp_inference_gym_ground_truth",
+        has_tfp_ground_truth=True,
+        num_path="models/num/v09_german_credit_probit.num",
+        load_data=load_german_credit_data,
+        notes="Clean swap over discontinuous SyntheticPlasmaSpectroscopy; smooth Probit link with TFP ground_truth.",
+    ),
+)
+
+V09_CASE_IDS: tuple[str, ...] = tuple(s.case_id for s in V09_MODEL_SPECS)
+V09_MODELS_BY_ID: dict[str, V09ModelSpec] = {s.case_id: s for s in V09_MODEL_SPECS}
+
+
+def get_v09_spec(case_id: str) -> V09ModelSpec:
+    try:
+        return V09_MODELS_BY_ID[case_id]
+    except KeyError:
+        raise KeyError(f"unknown v09_pymc_jax case_id {case_id!r}") from None
+
+
+def available_v09_backends() -> tuple[V09Backend, ...]:
+    """Return all locally installed native PPL backends for `v09_pymc_jax`."""
+    found: list[V09Backend] = ["scipy_ref"]
+    if find_num_bench() is not None:
+        found.append("num")
+    if is_available("jax"):
+        found.append("jax_blackjax")
+        if is_available("numpyro"):
+            found.append("numpyro")
+    if is_available("pymc") and is_available("pytensor"):
+        found.append("pymc_nutpie")
+    return tuple(found)
+
+
+def reference_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -> ConstrainedLpGrad:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    return SCIPY_REF_BUILDERS[case_id](d)
+
+
+def build_jax_target(case_id: str, data: dict[str, Any] | None = None) -> V09JaxTarget:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    return JAX_TARGET_BUILDERS[case_id](d, spec.param_specs)
+
+
+def jax_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -> ConstrainedLpGrad:
+    return build_jax_target(case_id, data).constrained_lp_grad()
+
+
+def v09_prior_likelihood_spec(case_id: str, data: dict[str, Any] | None = None) -> PriorLikelihoodSpec:
+    """Return explicit `(logprior, loglik, sample_prior)` spec for `blackjax_smc` prior-to-posterior tempering."""
+    return build_jax_target(case_id, data).prior_likelihood_spec()
+
+
+def build_numpyro_model(case_id: str, data: dict[str, Any] | None = None) -> Callable[[], None]:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    model_fn, _ = build_numpyro_model_and_unpacker(case_id, d)
+    return model_fn
+
+
+def numpyro_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -> ConstrainedLpGrad:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    return make_numpyro_constrained_lp_grad(case_id, d)
+
+
+def build_pymc_model(case_id: str, data: dict[str, Any] | None = None, *, constrained: bool = False) -> Any:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    model, _ = _build_pymc_model_impl(case_id, d, constrained=constrained)
+    return model
+
+
+def pymc_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -> ConstrainedLpGrad:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    return make_pymc_constrained_lp_grad(case_id, d)
+
+
+def num_constrained_lp_grad(case_id: str, data: dict[str, Any] | None = None) -> ConstrainedLpGrad:
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    return make_num_constrained_lp_grad(case_id, spec.num_file, spec.param_specs, d)
+
+
+def constrained_lp_grad_for_backend(
+    case_id: str,
+    backend: V09Backend,
+    data: dict[str, Any] | None = None,
+) -> ConstrainedLpGrad:
+    if backend == "scipy_ref":
+        return reference_constrained_lp_grad(case_id, data)
+    if backend == "num":
+        return num_constrained_lp_grad(case_id, data)
+    if backend == "jax_blackjax":
+        return jax_constrained_lp_grad(case_id, data)
+    if backend == "numpyro":
+        return numpyro_constrained_lp_grad(case_id, data)
+    if backend == "pymc_nutpie":
+        return pymc_constrained_lp_grad(case_id, data)
+    raise ValueError(f"unsupported v09 backend {backend!r}")
+
+
+def verify_v09_constrained_parity(
+    case_id: str,
+    *,
+    backends: Sequence[V09Backend] | None = None,
+    reference_backend: V09Backend = "scipy_ref",
+    data: dict[str, Any] | None = None,
+    n_points: int = CONSTRAINED_PARITY_POINTS,
+    seed: int = 0,
+    scale: float = 0.35,
+    rel_tol: float = CONSTRAINED_REL_TOL,
+    abs_tol: float = CONSTRAINED_ABS_TOL,
+) -> dict[str, ConstrainedParityReceipt]:
+    """Run 32-point constrained-space parity across every candidate backend vs `reference_backend`."""
+    spec = get_v09_spec(case_id)
+    d = spec.load_data() if data is None else data
+    pts = constrained_parity_points(spec.param_specs, n_points=n_points, seed=seed, scale=scale)
+    ref_fn = constrained_lp_grad_for_backend(case_id, reference_backend, d)
+    cand_backends = tuple(available_v09_backends() if backends is None else backends)
+    receipts: dict[str, ConstrainedParityReceipt] = {}
+    for b in cand_backends:
+        if b == reference_backend:
+            continue
+        if b == "num":
+            receipts[b] = verify_num_constrained_parity(
+                case_id,
+                spec.num_file,
+                spec.param_specs,
+                d,
+                ref_fn,
+                reference_ppl=reference_backend,
+                param_names=spec.param_names,
+                n_points=n_points,
+                seed=seed,
+                scale=scale,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+            continue
+        cand_fn = constrained_lp_grad_for_backend(case_id, b, d)
+        receipts[b] = require_constrained_parity(
+            case_id,
+            ref_fn,
+            cand_fn,
+            pts,
+            reference_ppl=reference_backend,
+            candidate_ppl=b,
+            param_names=spec.param_names,
+            rel_tol=rel_tol,
+            abs_tol=abs_tol,
+            seed=seed,
+        )
+    return receipts
+
+
+__all__ = [
+    "SourceEcosystem",
+    "V09Backend",
+    "V09JaxTarget",
+    "V09ModelSpec",
+    "V09UnconstrainedJaxTarget",
+    "V09_CASE_IDS",
+    "V09_MODELS_BY_ID",
+    "V09_MODEL_SPECS",
+    "V09_PYMC_JAX_SPLIT",
+    "available_v09_backends",
+    "build_jax_target",
+    "build_numpyro_model",
+    "build_pymc_model",
+    "constrained_lp_grad_for_backend",
+    "find_num_bench",
+    "get_v09_spec",
+    "jax_constrained_lp_grad",
+    "num_constrained_lp_grad",
+    "numpyro_constrained_lp_grad",
+    "pymc_constrained_lp_grad",
+    "reference_constrained_lp_grad",
+    "v09_prior_likelihood_spec",
+    "verify_num_constrained_parity",
+    "verify_v09_constrained_parity",
+]

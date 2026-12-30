@@ -1,0 +1,39 @@
+// v09_pymc_jax #10: ConvectionLorenzBridgeUnknownScales (D=92, Apache-2.0 TFP inference_gym)
+model v09_lorenz_bridge[seq T = 30, seq S = 3, N_obs](
+    step_size: positive,
+    obs_indices: index[T][N_obs],
+    obs_y: real[N_obs]
+) {
+    innovation_scale: positive ~ log_normal(-1.0, 1.0)
+    observation_scale: positive ~ log_normal(-1.0, 1.0)
+    latents: real[T, S] ~ flat()
+
+    step_sd = sqrt(step_size) * innovation_scale
+    plate t in T {
+        potential(latents, innovation_scale) += select(
+            t == 0,
+            normal_lpdf(latents[0, 0], 0.0, 1.0)
+                + normal_lpdf(latents[0, 1], 0.0, 1.0)
+                + normal_lpdf(latents[0, 2], 0.0, 1.0),
+            normal_lpdf(
+                latents[t, 0],
+                latents[t - 1, 0] + step_size * 10.0 * (latents[t - 1, 1] - latents[t - 1, 0]),
+                step_sd
+            )
+                + normal_lpdf(
+                    latents[t, 1],
+                    latents[t - 1, 1] + step_size * (latents[t - 1, 0] * (28.0 - latents[t - 1, 2]) - latents[t - 1, 1]),
+                    step_sd
+                )
+                + normal_lpdf(
+                    latents[t, 2],
+                    latents[t - 1, 2] + step_size * (latents[t - 1, 0] * latents[t - 1, 1] - (8.0 / 3.0) * latents[t - 1, 2]),
+                    step_sd
+                )
+        )
+    }
+
+    plate n in N_obs {
+        observe obs_y[n] ~ normal(latents[obs_indices[n], 0], observation_scale)
+    }
+}

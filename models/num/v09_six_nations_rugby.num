@@ -1,0 +1,23 @@
+// v09_pymc_jax #3: Six Nations Rugby Hierarchical Poisson (D=16, MIT pymc-examples)
+model v09_six_nations_rugby[N, seq T = 6](
+    home_idx: index[T][N],
+    away_idx: index[T][N],
+    home_score: int[N],
+    away_score: int[N]
+) {
+    home ~ normal(0.0, 1.0)
+    sd_att: positive ~ half_normal(2.0)
+    sd_def: positive ~ half_normal(2.0)
+    intercept ~ normal(3.0, 1.0)
+
+    atts_star: real[T] ~ normal(0.0, sd_att)
+    defs_star: real[T] ~ normal(0.0, sd_def)
+
+    atts = atts_star - mean(atts_star)
+    defs = defs_star - mean(defs_star)
+
+    plate g in N {
+        observe home_score[g] ~ poisson_log(intercept + home + atts[home_idx[g]] + defs[away_idx[g]])
+        observe away_score[g] ~ poisson_log(intercept + atts[away_idx[g]] + defs[home_idx[g]])
+    }
+}

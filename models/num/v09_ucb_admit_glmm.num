@@ -1,0 +1,22 @@
+// v09_pymc_jax #7: UC Berkeley Admissions GLMM with LKJCholesky (D=17, Apache-2.0)
+model v09_ucb_admit_glmm[N, seq D_dept = 6, seq M = 2](
+    dept: index[D_dept][N],
+    male: real[N],
+    applications: int[N],
+    admit: int[N]
+) {
+    v_mu0 ~ normal(0.0, 4.0)
+    v_mu1 ~ normal(0.0, 1.0)
+    sigma: positive[M] ~ half_normal(1.0)
+    L_Rho: chol_corr[M] ~ lkj_corr_chol(2.0)
+    plate d in D_dept {
+        z[d]: real[M] ~ normal(0.0, 1.0)
+    }
+
+    scale_tril = diag(sigma) @ L_Rho
+    plate i in N {
+        v_i = scale_tril @ z[dept[i]]
+        logits_i = v_mu0 + v_i[0] + (v_mu1 + v_i[1]) * male[i]
+        observe admit[i] ~ binomial_logit(applications[i], logits_i)
+    }
+}
